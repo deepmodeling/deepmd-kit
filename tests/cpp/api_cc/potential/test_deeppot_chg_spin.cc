@@ -2,9 +2,11 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "DeepPot.h"
+#include "DeepSpin.h"
 #include "deeppot_multiframe_test_common.h"
 
 namespace {
@@ -26,6 +28,64 @@ class TestInferDeepPotChgSpin : public ::testing::Test {
 
 TYPED_TEST_SUITE(TestInferDeepPotChgSpin, ValueTypes);
 
+TEST(ChargeSpin, base_assignment_replaces_the_evaluator) {
+  struct ObservedPotential : deepmd::DeepPot {
+    using DeepPot::DeepPot;
+    using DeepPot::dpbase;
+  };
+  ObservedPotential target(DP_TEST_MODELS "/deeppot_sea.pt2");
+  std::weak_ptr<deepmd::DeepBaseModelBackend> original = target.dpbase;
+  ASSERT_EQ(target.dim_chg_spin(), 0);
+  deepmd::DeepPot conditioned(DP_TEST_MODELS "/chg_spin.pt2");
+  static_cast<deepmd::DeepBaseModel&>(target) = conditioned;
+  EXPECT_TRUE(original.expired());
+  ASSERT_EQ(target.dim_chg_spin(), 2);
+  deepmd_test::ExpectedRef file;
+  file.load(DP_TEST_MODELS "/chg_spin.expected");
+  Frame<double>{}.check(target, read_reference(file, "explicit"), 1e-10, false,
+                        std::vector<double>{1., 2.});
+
+  // Assigning an empty base resets the model and allows re-initialization.
+  deepmd::DeepPot empty;
+  static_cast<deepmd::DeepBaseModel&>(target) = empty;
+  EXPECT_THROW(target.dim_chg_spin(), deepmd::deepmd_exception);
+  EXPECT_EQ(target.canonical_slab().hops, 0);
+  target.init(DP_TEST_MODELS "/deeppot_sea.pt2");
+  EXPECT_EQ(target.dim_chg_spin(), 0);
+
+  // Cross-type base assignment must reject mismatched concrete operations
+  // without undefined behavior, while noexcept queries return empty state.
+  deepmd::DeepSpin spin(DP_TEST_MODELS "/deeppot_dpa_spin.pt2");
+  ASSERT_FALSE(spin.virtual_scale().empty());
+  static_cast<deepmd::DeepBaseModel&>(spin) = conditioned;
+  EXPECT_THROW(spin.dim_chg_spin(), deepmd::deepmd_exception);
+  EXPECT_THROW(spin.get_use_spin(), deepmd::deepmd_exception);
+  EXPECT_TRUE(spin.virtual_scale().empty());
+
+  deepmd::DeepSpin fresh_spin(DP_TEST_MODELS "/deeppot_dpa_spin.pt2");
+  static_cast<deepmd::DeepBaseModel&>(target) = fresh_spin;
+  EXPECT_THROW(target.dim_chg_spin(), deepmd::deepmd_exception);
+  EXPECT_THROW(target.has_long_range(), deepmd::deepmd_exception);
+  EXPECT_EQ(target.canonical_slab().hops, 0);
+}
+
+TEST(ChargeSpin, rejected_ensemble_condition_preserves_every_default) {
+  deepmd::DeepPotModelDevi ensemble(
+      {DP_TEST_MODELS "/chg_spin.pt2", DP_TEST_MODELS "/deeppot_sea.pt2"});
+  const Frame<double> frame;
+  const auto energies = [&] {
+    std::vector<double> energy;
+    std::vector<std::vector<double>> force, virial;
+    ensemble.compute(energy, force, virial, frame.coord, frame.types,
+                     frame.box);
+    return energy;
+  };
+  const auto defaults = energies();
+  ASSERT_EQ(defaults.size(), 2u);
+  EXPECT_THROW(ensemble.set_charge_spin({1., 2.}), deepmd::deepmd_exception);
+  EXPECT_EQ(energies(), defaults);
+}
+
 TYPED_TEST(TestInferDeepPotChgSpin, explicit_and_default_inputs) {
   using VALUETYPE = TypeParam;
   EXPECT_EQ(this->dp.dim_chg_spin(), 2);
@@ -42,9 +102,11 @@ TYPED_TEST(TestInferDeepPotChgSpin, explicit_and_default_inputs) {
       const auto state = explicit_state ? std::vector<double>{1.0, 2.0}
                                         : std::vector<double>{};
       for (bool atomic : {false, true}) {
-        frame.check(this->dp, ref, EPSILON, atomic, state);
+        frame.check(this->dp, ref, deepmd_test::epsilon<TypeParam>, atomic,
+                    state);
         frame.template check_external<deepmd::InputNlist>(
-            this->dp, ref, EPSILON, this->dp.cutoff(), periodic, atomic, state);
+            this->dp, ref, deepmd_test::epsilon<TypeParam>, this->dp.cutoff(),
+            periodic, atomic, state);
       }
     }
   }
@@ -80,7 +142,7 @@ TYPED_TEST(TestInferDeepPotChgSpin, installed_state) {
 
   Frame<VALUETYPE> frame;
   const auto ref = read_reference(this->refs, "explicit");
-  frame.check(dp, ref, EPSILON, false);
+  frame.check(dp, ref, deepmd_test::epsilon<TypeParam>, false);
   double installed, after_refusal;
   std::vector<VALUETYPE> force, virial;
   dp.compute(installed, force, virial, frame.coord, frame.types, frame.box);

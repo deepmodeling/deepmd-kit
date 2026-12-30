@@ -28,11 +28,17 @@ from deepmd.config.compat import (
 from deepmd.config.input import (
     normalize,
 )
+from deepmd.data.progress import (
+    preserve_training_data_progress,
+)
 from deepmd.execution.runtime import (
     env,
 )
 from deepmd.execution.runtime.precision import (
     resolve_amp_mode,
+)
+from deepmd.train.progress.checkpoint import (
+    TrainingSource,
 )
 from deepmd.train.run import (
     Trainer,
@@ -42,10 +48,11 @@ from deepmd.train.update.amp import (
 )
 from deepmd.train.workflow import (
     get_trainer,
+    resolve_training,
 )
 
 from ...cases.paths import (
-    WATER_DATA,
+    WATER_TRAIN,
 )
 from ...cases.training.config import (
     _make_config,
@@ -83,11 +90,13 @@ def test_trainer_amp_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_precision_scope(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An explicit schedule overrides the model only in the training context."""
+    """Training precision follows the schedule and leaves evaluation independent."""
     device = torch.device("cuda")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (8, 0))
-    model = SimpleNamespace(training=True, use_amp=True, use_amp_infer=False)
+    model = SimpleNamespace(training=True, use_amp_infer=False)
     with TrainingAmpPolicy(None, device).applied():
+        assert resolve_amp_mode(model) is None
+    with TrainingAmpPolicy("bf16", device).applied():
         assert resolve_amp_mode(model) is torch.bfloat16
     policy = TrainingAmpPolicy("fp16:0.5", device)
     policy.bind_steps(2)
@@ -95,11 +104,13 @@ def test_precision_scope(monkeypatch: pytest.MonkeyPatch) -> None:
         assert resolve_amp_mode(model) is torch.float16
         model.training = False
         assert resolve_amp_mode(model) is None
+        model.use_amp_infer = True
+        assert resolve_amp_mode(model) is torch.bfloat16
         model.training = True
     policy.set_step(1)
     with policy.applied():
         assert resolve_amp_mode(model) is None
-    assert resolve_amp_mode(model) is torch.bfloat16
+    assert resolve_amp_mode(model) is None
     with pytest.warns(UserWarning, match="requires CUDA") as warnings:
         cpu = TrainingAmpPolicy("bf16", torch.device("cpu"))
         cpu.bind_steps(2)
@@ -173,7 +184,7 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     if torch.cuda.get_device_capability()[0] < 7:
         pytest.skip("FP16 requires compute capability 7.0")
     monkeypatch.chdir(tmp_path)
-    cfg = _make_config(WATER_DATA, numb_steps=4)
+    cfg = _make_config(WATER_TRAIN, numb_steps=4)
     cfg["training"].pop("validation_data")
     for name in ("descriptor", "fitting_net"):
         cfg["model"][name]["precision"] = "float32"
@@ -206,14 +217,23 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 
     descriptor_modes = observe(model.atomic_model.descriptor)
     fitting_modes = observe(model.atomic_model.fitting_net)
-    p = next(p for p in model.parameters() if p.requires_grad)
-    saved = p.detach().clone()
+    saved = {p: p.detach().clone() for p in model.parameters() if p.requires_grad}
+    with preserve_training_data_progress({task.key: task.training_data}):
+        first, second = (trainer.get_data().inputs["coord"] for _ in range(2))
+    assert not torch.equal(first, second)
+    batches = []
+
+    def record(module: torch.nn.Module, args: tuple, kwargs: dict[str, Any]) -> None:
+        batches.append(kwargs["coord"].detach().clone())
+
+    trainer.wrapper.register_forward_pre_hook(record, with_kwargs=True)
     shadow = {k: t.clone() for k, t in trainer.model_ema.shadow_params.items()}
+    p = next(iter(saved))
     hook = p.register_hook(lambda grad: torch.full_like(grad, float("inf")))
     scale = trainer.training_amp.scaler.get_scale()
     with (
-        patch.object(trainer, "tensorboard_dir", str(tmp_path)),
-        patch.object(trainer, "_write_train_event") as write,
+        patch.object(trainer.tensorboard, "directory", str(tmp_path)),
+        patch.object(trainer.tensorboard, "write_train") as write,
     ):
         skipped = trainer.train_step(task, 0)
         assert not skipped.step_applied and skipped.train_results is None
@@ -223,19 +243,34 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert fitting_modes and not any(fitting_modes)
     assert trainer.scheduler.last_epoch == 0
     assert trainer.training_amp.scaler.get_scale() < scale
-    torch.testing.assert_close(p, saved, atol=0, rtol=0)
+    for param, initial in saved.items():
+        torch.testing.assert_close(param, initial, atol=0, rtol=0)
+    for slot in trainer.optimizer.state.values():
+        for key in ("exp_avg", "exp_avg_sq", "momentum_buffer"):
+            if key in slot:
+                assert not torch.count_nonzero(slot[key])
     torch.testing.assert_close(trainer.model_ema.shadow_params, shadow, atol=0, rtol=0)
     trainer.save_checkpoint(1)
     path = tmp_path / "model.ckpt-1.pt"
     state = torch.load(path, map_location="cpu", weights_only=True)
     assert state["scheduler_step"] == 0
-    resumed = get_trainer(deepcopy(cfg), restart_model=str(path))
+    source = TrainingSource.load(restart_model=str(path))
+    resumed = get_trainer(*resolve_training(deepcopy(cfg), source))
     assert resumed.training_amp.scaler.state_dict() == state["grad_scaler"]
     assert resumed.scheduler.get_last_lr() == trainer.scheduler.get_last_lr()
+    resumed.on_train_begin()
+    resumed.wrapper.register_forward_pre_hook(record, with_kwargs=True)
     for run in (trainer, resumed):
-        run.on_train_begin()
         assert run.train_step(run.tasks["Default"], 1).step_applied
         assert run.scheduler.last_epoch == 1
+    torch.testing.assert_close(batches, [first, second, second], rtol=0, atol=0)
+    expected = trainer.optimizer.state_dict()
+    actual = resumed.optimizer.state_dict()
+    assert actual["param_groups"] == expected["param_groups"]
+    torch.testing.assert_close(actual["state"], expected["state"], rtol=0, atol=0)
+    torch.testing.assert_close(
+        trainer.model_ema.shadow_params, resumed.model_ema.shadow_params, rtol=0, atol=0
+    )
     for a, b in zip(
         trainer.wrapper.parameters(), resumed.wrapper.parameters(), strict=True
     ):
@@ -248,3 +283,5 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         tmp_path / "model.ckpt-3.pt", map_location="cpu", weights_only=True
     )
     assert "grad_scaler" not in tuned and tuned["scheduler_step"] == 2
+    resumed.close()
+    trainer.close()

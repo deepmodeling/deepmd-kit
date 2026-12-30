@@ -274,33 +274,23 @@ Var invariant_fitting(Program& p, Var x, bool gated) {
     film.shift = p.weight();
   }
   const bool output_bias = !gated || p.integer();
-  for (int i = 0; i <= depth; ++i) {
-    const bool last = i == depth;
+  Var code = film.code ? nullptr : embedding;
+  for (int i = 0; i < depth; ++i) {
     x = film.apply(p, x, i);
     Var w = p.weight();
-    Var bias = (!last || output_bias) ? p.weight() : nullptr;
-    Var code = !i && !film.code ? embedding : nullptr;
+    Var bias = p.weight();
     const auto input = w->rows;
     const bool residual =
-        !gated && !last && (input == w->width || 2 * input == w->width);
+        !gated && (input == w->width || 2 * input == w->width);
     Var skip = residual ? residual_input(p, x, code) : nullptr;
-    {
+    if (code) {
       auto constants = p.parameters();
-      Var offset = code ? case_offset(p, x->width, code, w) : nullptr;
-      if (last && p.graph.real != p.graph.nodes) {
-        // Reference subtraction cancels the output bias. A linear gated
-        // head includes the case projection in the value before subtraction.
-        bias = gated ? offset : nullptr;
-      } else if (offset) {
-        bias = bias ? p.add(bias, offset) : offset;
-      }
+      Var offset = case_offset(p, x->width, code, w);
+      bias = p.add(bias, offset);
+      code = nullptr;
     }
     if (skip && 2 * input == w->width) {
       skip = p.cat({skip, skip});
-    }
-    if (last) {
-      Var value = p.mm(x, w);
-      return bias ? p.add(value, bias) : value;
     }
     // SwiGLU retains the FP32 projection for its two coupled derivatives.
     // The residual MLP replays its projection in the selected precision.
@@ -313,7 +303,24 @@ Var invariant_fitting(Program& p, Var x, bool gated) {
     }
     x = fitting_activation(p, projection, bias, activation, skip);
   }
-  return x;
+
+  x = film.apply(p, x, depth);
+  Var w = p.weight();
+  Var bias = output_bias ? p.weight() : nullptr;
+  {
+    auto constants = p.parameters();
+    // With no hidden layers, the output projection consumes the case code.
+    Var offset = code ? case_offset(p, x->width, code, w) : nullptr;
+    if (p.graph.real != p.graph.nodes) {
+      // Reference subtraction cancels the output bias. A linear gated
+      // head includes the case projection in the value before subtraction.
+      bias = gated ? offset : nullptr;
+    } else if (offset) {
+      bias = bias ? p.add(bias, offset) : offset;
+    }
+  }
+  Var value = p.mm(x, w);
+  return bias ? p.add(value, bias) : value;
 }
 
 }  // namespace deepmd::training

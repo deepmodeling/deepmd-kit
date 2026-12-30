@@ -1,13 +1,28 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
+from pathlib import (
+    Path,
+)
+
+import numpy as np
 import pytest
 import torch
 
+from deepmd.data.paths import (
+    DPPath,
+)
+from deepmd.dpmodel.descriptor.dpa3 import DescrptDPA3 as DPDescrptDPA3
 from deepmd.dpmodel.descriptor.dpa3 import (
     RepFlowArgs,
 )
+from deepmd.dpmodel.neighbor.env_mat import (
+    compute_exp_sw,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
+)
+from deepmd.dpmodel.stats.env_mat import (
+    EnvMatStat,
 )
 from deepmd.execution.descriptors.dpa3 import (
     DescrptDPA3,
@@ -36,9 +51,11 @@ def _descriptor(
     precision: str = "float64",
     *,
     update_angle: bool = True,
+    angle_width: int = 8,
     compress: int = 0,
     edge_rate: int = 1,
     split: bool = False,
+    optim_update: bool = True,
     messages: int = 1,
     dynamic: bool = False,
     residual: str = "const",
@@ -48,7 +65,7 @@ def _descriptor(
     repflow = RepFlowArgs(
         n_dim=20,
         e_dim=10,
-        a_dim=8,
+        a_dim=angle_width,
         nlayers=3,
         e_rcut=RCUT,
         e_rcut_smth=RCUT_SMTH,
@@ -64,6 +81,7 @@ def _descriptor(
         update_angle=update_angle,
         update_style="res_residual",
         update_residual_init=residual,
+        optim_update=optim_update,
         smooth_edge_update=True,
         use_dynamic_sel=dynamic,
     )
@@ -78,32 +96,48 @@ def _descriptor(
 
 
 @pytest.mark.parametrize(
-    ("update_angle", "compress", "edge_rate", "split", "messages", "residual"),
+    "options",
     [
-        (False, 0, 1, False, 1, "norm"),
-        (True, 0, 1, False, 2, "const"),
-        (True, 1, 1, False, 1, "const"),
-        (True, 1, 2, False, 2, "norm"),
-        (True, 1, 1, True, 2, "const"),
-        (True, 1, 2, True, 1, "norm"),
+        pytest.param({"update_angle": False, "residual": "norm"}, id="fixed-angle"),
+        pytest.param({"messages": 2}, id="two-messages"),
+        pytest.param({"compress": 1}, id="compress"),
+        pytest.param(
+            {"compress": 1, "edge_rate": 2, "messages": 2, "residual": "norm"},
+            id="compress-edge",
+        ),
+        pytest.param({"compress": 1, "split": True, "messages": 2}, id="split"),
+        pytest.param(
+            {"compress": 1, "edge_rate": 2, "split": True, "residual": "norm"},
+            id="split-edge",
+        ),
+        pytest.param(
+            {"angle_width": 6, "compress": 2, "edge_rate": 2, "split": True},
+            id="split-odd-projection",
+        ),
+        pytest.param(
+            {
+                "angle_width": 4,
+                "compress": 8,
+                "edge_rate": 4,
+                "split": True,
+                "optim_update": False,
+            },
+            id="split-zero-width-unoptimized",
+        ),
+        pytest.param(
+            {
+                "angle_width": 4,
+                "compress": 8,
+                "edge_rate": 4,
+                "split": False,
+                "optim_update": False,
+            },
+            id="compress-zero-width-unoptimized",
+        ),
     ],
 )
-def test_consistency(
-    update_angle: bool,
-    compress: int,
-    edge_rate: int,
-    split: bool,
-    messages: int,
-    residual: str,
-) -> None:
-    descriptor = _descriptor(
-        update_angle=update_angle,
-        compress=compress,
-        edge_rate=edge_rate,
-        split=split,
-        messages=messages,
-        residual=residual,
-    )
+def test_consistency(options: dict) -> None:
+    descriptor = _descriptor(**options)
     check_consistency(descriptor, atol=1e-8)
 
 
@@ -129,6 +163,37 @@ def test_consistency_chg_spin(default: list[float] | None) -> None:
 @pytest.mark.parametrize("prec", ["float64", "float32"])
 def test_exportable(prec: str) -> None:
     check_export(_descriptor(prec), prec)
+
+
+def test_image_owners_are_frame_local() -> None:
+    """An unmapped image is a vacant slot even next to another charged frame."""
+    flow = RepFlowArgs(
+        n_dim=8,
+        e_dim=4,
+        a_dim=4,
+        nlayers=1,
+        e_sel=1,
+        a_sel=1,
+        axis_neuron=2,
+        smooth_edge_update=True,
+        use_dynamic_sel=True,
+    )
+    descriptor = DPDescrptDPA3(1, flow, seed=5, add_chg_spin_ebd=True)
+    coord = np.array([[[0.0, 0, 0], [1.5, 0, 0]]] * 2)
+    types = np.zeros((2, 2), dtype=np.int64)
+    slots = np.ones((2, 1, 1), dtype=np.int64)
+    charge_spin = np.array([[1, 1], [0, 1]])
+    mapping = np.array([[0, 0], [0, -1]])
+    actual = descriptor.call(coord, types, slots, mapping, charge_spin=charge_spin)
+    expected = descriptor.call(
+        coord[1:], types[1:], -slots[1:], mapping[:1], charge_spin=charge_spin[1:]
+    )
+    for index in (0, 1):
+        np.testing.assert_allclose(
+            actual[index][1:], expected[index], atol=1e-14, rtol=0
+        )
+    assert actual[-1].shape == (1,)
+    assert actual[-1][0] > 0
 
 
 def test_empty_angular_prefix() -> None:
@@ -176,3 +241,123 @@ def test_make_fx(messages: int, dynamic: bool) -> None:
     descriptor = _descriptor(messages=messages, dynamic=dynamic)
     set_statistics(descriptor)
     check_gradients(descriptor, atol=1e-8)
+
+
+@pytest.mark.parametrize("split", [True, False])
+def test_zero_width_angle_compression_parity(split: bool) -> None:
+    """Zero-width compressed channels agree between optimized and direct paths."""
+    optimized = _descriptor(
+        angle_width=4, compress=8, edge_rate=4, split=split, optim_update=True
+    )
+    direct = _descriptor(
+        angle_width=4, compress=8, edge_rate=4, split=split, optim_update=False
+    )
+    set_statistics(optimized)
+    set_statistics(direct)
+    graph, types = sample_graph(optimized, "float64")
+    torch.testing.assert_close(
+        direct.call_graph(graph, types),
+        optimized.call_graph(graph, types),
+        rtol=0.0,
+        atol=1e-12,
+    )
+
+
+def test_exp_switch_input_stats_and_archive_preservation(tmp_path: Path) -> None:
+    """Exponential switch stats match raw environment rows and keep saved weights."""
+    coord = np.array([[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]])
+    atype = np.zeros((1, 2), dtype=np.int64)
+    nlist = np.array([[[1, -1], [0, -1]]])
+    cache = DPPath(str(tmp_path), "a")
+
+    hashes = {}
+    fitted = {}
+    for use_exp in (False, True):
+        flow = RepFlowArgs(
+            e_rcut=3.0,
+            e_rcut_smth=2.0,
+            e_sel=2,
+            a_rcut=2.0,
+            a_rcut_smth=1.0,
+            a_sel=1,
+            n_dim=8,
+            e_dim=6,
+            a_dim=4,
+            nlayers=1,
+            use_exp_switch=use_exp,
+            fix_stat_std=0.0,
+        )
+        descriptor = DPDescrptDPA3(1, flow, env_protection=0.1, seed=GLOBAL_SEED)
+        block = descriptor.repflows
+        hashes[use_exp] = EnvMatStat(block).get_hash()
+        descriptor.compute_input_stats([{"coord": coord, "atype": atype}], cache)
+        raw = block.env_mat_edge.call(coord, atype, nlist)[0]
+        np.testing.assert_allclose(
+            block.stddev[0, :, 0], raw[..., 0].std(), rtol=1e-14, atol=1e-14
+        )
+        np.testing.assert_allclose(
+            block.stddev[0, :, 1:], raw[..., 1:].std(), rtol=1e-14, atol=1e-14
+        )
+        fitted[use_exp] = block.stddev.copy()
+
+        # Reloading from the shared cache retrieves the matching switch statistics.
+        cached = DPDescrptDPA3(1, flow, env_protection=0.1, seed=GLOBAL_SEED)
+        cached.compute_input_stats([], cache)
+        np.testing.assert_array_equal(cached.repflows.stddev, fitted[use_exp])
+
+        record = descriptor.serialize()
+        assert record["repflow_variable"]["env_mat"]["use_exp_switch"] is use_exp
+        assert record["repflow_variable"]["env_mat"]["protection"] == 0.1
+
+    assert hashes[True] != hashes[False]
+    sw = float(compute_exp_sw(np.array(2.0), 2.0, 3.0))
+    radial_val = sw / (2.0 + 0.1)
+    angular_val = sw * 2.0 / ((2.0 + 0.1) ** 2)
+    np.testing.assert_allclose(fitted[True][0, :, 0], radial_val / 2.0, rtol=1e-14)
+    np.testing.assert_allclose(
+        fitted[True][0, :, 1:], angular_val / np.sqrt(6.0), rtol=1e-14
+    )
+
+    # Restoring a legacy record keeps its recorded normalization and weights.
+    pt_flow = RepFlowArgs(
+        e_rcut=3.0,
+        e_rcut_smth=2.0,
+        e_sel=2,
+        a_rcut=2.0,
+        a_rcut_smth=1.0,
+        a_sel=1,
+        n_dim=8,
+        e_dim=6,
+        a_dim=4,
+        nlayers=1,
+        use_exp_switch=True,
+        fix_stat_std=0.0,
+    )
+    pt_descriptor = DescrptDPA3(1, pt_flow, seed=GLOBAL_SEED).to(env.DEVICE)
+    legacy_std = torch.as_tensor(
+        fitted[False], dtype=pt_descriptor.repflows.stddev.dtype, device=env.DEVICE
+    )
+    with torch.no_grad():
+        pt_descriptor.repflows.stddev.copy_(legacy_std)
+    legacy_record = pt_descriptor.serialize()
+    legacy_record["repflow_variable"]["env_mat"]["use_exp_switch"] = False
+    restored = DescrptDPA3.deserialize(legacy_record).to(env.DEVICE)
+    assert restored.repflows.use_exp_switch is True
+    assert restored.repflows.env_mat_edge.use_exp_switch is True
+    torch.testing.assert_close(restored.repflows.stddev, legacy_std, rtol=0.0, atol=0.0)
+    graph = build_bounded_graph(
+        torch.as_tensor(coord, dtype=torch.float64, device=env.DEVICE),
+        torch.as_tensor(atype, dtype=torch.int64, device=env.DEVICE),
+        None,
+        3.0,
+        2,
+        edge_dtype=torch.float64,
+    )
+    torch.testing.assert_close(
+        restored.call_graph(graph, torch.as_tensor(atype.ravel(), device=env.DEVICE)),
+        pt_descriptor.call_graph(
+            graph, torch.as_tensor(atype.ravel(), device=env.DEVICE)
+        ),
+        rtol=0.0,
+        atol=0.0,
+    )

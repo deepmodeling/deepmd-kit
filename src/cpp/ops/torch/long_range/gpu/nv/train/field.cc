@@ -6,8 +6,9 @@
 #include <limits>
 #include <utility>
 
-#include "graph/gpu/nv/edge_force_virial.h"
-#include "long_range/gpu/nv/charge_sum.h"
+#include "graph/gpu/nv/frame.h"
+#include "long_range/gpu/nv/kernel.h"
+#include "long_range/gpu/nv/mesh/order.h"
 
 namespace deepmd::long_range::training {
 
@@ -81,9 +82,7 @@ void bind_geometry(FieldBatch& batch,
 
   batch.box = input(5, at::kDouble, {frames, 3, 3}, "box");
   batch.periodic = input(6, at::kBool, {frames}, "periodic mask");
-  TORCH_CHECK(config[2] >= 2 && config[2] <= 12, "Invalid spline order ",
-              config[2]);
-  batch.order = static_cast<int>(config[2]);
+  batch.order = pme::spline_order(config[2]);
   for (size_t axis = 0; axis < batch.mesh.size(); ++axis) {
     const auto size = config[3 + axis];
     TORCH_CHECK(
@@ -112,12 +111,12 @@ std::unique_ptr<Field> prepare_field(FieldBatch& batch,
   check_tensor(batch.frame, device, at::kLong, {nodes}, "frame index");
   check_tensor(batch.coefficient, device, at::kDouble,
                {batch.coefficient.numel()}, "kernel coefficients");
-  validate_kernel(batch.coefficient, config[0]);
+  batch.gaussians = validate_kernel(config[0], batch.coefficient.numel());
   batch.kernel = static_cast<int>(config[0]);
   bind_geometry(batch, geometry, config);
 
   batch.stream = c10::cuda::getCurrentCUDAStream(device.index());
-  batch.offsets = frame_row_pointer(batch.counts, nodes);
+  batch.offsets = counts_to_offsets(batch.counts, nodes);
 
   if (config[1] == 0) {
     return direct_field(batch);

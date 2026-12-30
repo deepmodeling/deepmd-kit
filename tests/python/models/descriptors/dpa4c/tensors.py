@@ -14,6 +14,9 @@ from deepmd.execution.runtime import (
     env,
 )
 
+from .....cases.models.dpa4c import (
+    activate_blocks,
+)
 from .support import (
     ATYPE,
     CONFIG,
@@ -38,14 +41,5 @@ def tensor_descriptor(**structure: Any) -> DescrptDPA4C:
     descriptor = DescrptDPA4C(**{**CONFIG, "channels": 16, **structure}).to(env.DEVICE)
     if descriptor.contact_clamp is not None:
         descriptor.contact_clamp.edges.fill_(CLAMP_EDGE)
-    # Zero output maps would turn the message-passing blocks into identities.
-    generator = torch.Generator().manual_seed(17)
-    with torch.no_grad():
-        for block in descriptor.attentions:
-            for weight in block.parameters():
-                if not torch.any(weight):
-                    values = torch.randn(
-                        weight.shape, generator=generator, dtype=weight.dtype
-                    )
-                    weight.copy_(values)
+    activate_blocks(descriptor)
     return descriptor

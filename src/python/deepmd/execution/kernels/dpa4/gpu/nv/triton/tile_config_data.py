@@ -1,26 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Built-in launch-configuration data for the shape-tuned SeZM Triton kernels.
+"""Built-in launch configurations for DPA4 Triton kernels.
 
-This module is pure data: one nested mapping per GPU model, keyed by either
-the exact device name reported by :func:`torch.cuda.get_device_name` or a
-stable model-name prefix.  The query layer in :mod:`.tile_configs` prefers
-an exact match, then the longest prefix ending at a space boundary.  Devices
-without an entry here fall back to the conservative defaults of every kernel
-family (correct on any CUDA device, merely not tuned).
+A present key marks a completed sweep. ``None`` keeps the default path,
+including when no candidate qualified. An absent key has no recorded
+decision. See ``tile_configs`` for key order and fallback rules.
 
-Entry semantics
----------------
-Every per-family table maps an exact shape key to either a launch
-configuration tuple or ``None``:
-
-- a tuple is the winning configuration measured by the sweep;
-- ``None`` records that the family default won the sweep;
-- an absent key means the shape was never swept on this GPU.  The freeze
-  auto-tuner (:func:`.tuning.tune_missing_configs`) treats only
-  absent keys as work.
-
-Key conventions and value layouts are documented in :mod:`.tile_configs`;
-regeneration is documented in ``tools/kernels/sweep_triton_dpa4.py``.  Winning and
+Regenerate with ``tools/kernels/sweep_triton_dpa4.py``. Winning and
 marginal schedules were confirmed at production edge counts (3e5 to 6.5e5
 edges).  Decisive fused-schedule losses at wide, high-degree shapes were
 recorded after width-scaled memory-safe sweeps.  ``(C_wide, lmax)``-keyed
@@ -31,7 +16,9 @@ from __future__ import (
     annotations,
 )
 
-__all__ = ["BUILTIN_TILE_CONFIGS"]
+import torch
+
+__all__ = ["BUILTIN_TILE_CONFIGS", "GRID_PAIR_CONFIGS"]
 
 # fmt: off
 BUILTIN_TILE_CONFIGS: dict[
@@ -143,8 +130,7 @@ BUILTIN_TILE_CONFIGS: dict[
             (64, 5): (8, 4, 2),
             (64, 6): (16, 8, 2),
         },
-        # (C_wide, lmax) -> (num_warps, num_stages); None records keys where
-        # the upstream default (2, 2) itself won the sweep.
+        # (C_wide, lmax) -> (num_warps, num_stages). None retains the default.
         "rotate_mix_fwd": {
             (32, 1): None,
             (32, 2): (1, 2),
@@ -579,7 +565,7 @@ BUILTIN_TILE_CONFIGS: dict[
             (128, 5): None,
             (128, 6): None,
         },
-        # Validated fp16x3 win list against the tuned whole fp32 force path.
+        # The fp16x3 and fp32 comparisons cover mixing-stack forward and backward passes.
         "stack_fp16x3": {
             (32, 1): None,
             (32, 2): None,
@@ -606,7 +592,7 @@ BUILTIN_TILE_CONFIGS: dict[
             (128, 5): ((128, 64, 32, 4, 3), (128, 128, 32, 8, 3), (64, 64, 32, 4, 3), (128, 64, 32, 4, 3)),
             (128, 6): ((128, 128, 32, 8, 3), (128, 128, 32, 8, 3), (128, 64, 32, 4, 3), (128, 64, 32, 4, 3)),
         },
-        # Validated fp16x3 win list of the parity weights against the whole fp32 path.
+        # The parity comparison uses reflection-preserving mixing stacks.
         "stack_fp16x3_parity": {
             (32, 1): None,
             (32, 2): None,
@@ -621,3 +607,21 @@ BUILTIN_TILE_CONFIGS: dict[
     },
 }
 # fmt: on
+
+# Grid-pair differentiation orders use different numbers of accumulator tiles.
+# (order, P, C, F, frames, packed, grid, dtype) -> (C_BLK, BLOCK_G, stages)
+GRID_PAIR_CONFIGS = {
+    "NVIDIA RTX PRO 6000 Blackwell": {
+        ("bwd", 12, 32, 1, 1, True, 24, torch.bfloat16): (32, 128, 2),
+        ("bwd2", 27, 32, 1, 1, True, 104, torch.bfloat16): (32, 32, 1),
+        ("bwd", 75, 64, 1, 1, True, 296, torch.bfloat16): (32, 16, 1),
+        ("bwd2", 75, 64, 1, 1, True, 296, torch.bfloat16): (16, 64, 2),
+        ("fwd", 108, 64, 2, 3, False, 344, torch.bfloat16): (32, 64, 1),
+        ("bwd", 108, 64, 2, 3, False, 344, torch.bfloat16): (32, 64, 1),
+        ("bwd", 147, 96, 2, 3, False, 584, torch.bfloat16): (64, 32, 1),
+        ("bwd2", 147, 96, 2, 3, False, 584, torch.bfloat16): (16, 32, 2),
+        ("fwd", 147, 256, 1, 1, True, 584, torch.bfloat16): (64, 64, 1),
+        ("bwd", 147, 256, 1, 1, True, 584, torch.bfloat16): (64, 32, 1),
+        ("bwd2", 147, 256, 1, 1, True, 584, torch.bfloat16): (16, 32, 1),
+    },
+}

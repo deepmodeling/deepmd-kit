@@ -7,7 +7,7 @@ from pathlib import (
 
 import numpy as np
 
-from ..models import (
+from ....cases.deployment.expected import (
     read_expected_ref,
 )
 from ..systems import (

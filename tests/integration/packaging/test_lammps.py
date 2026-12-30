@@ -3,6 +3,7 @@
 
 import os
 import subprocess
+import sys
 from pathlib import (
     Path,
 )
@@ -27,6 +28,9 @@ def test_lammps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from deepmd.export.serialization import (
         deserialize_to_file,
     )
+    from deepmd.resources import (
+        resource,
+    )
 
     monkeypatch.chdir(tmp_path)
     main(["skills", "example", "water"])
@@ -35,7 +39,7 @@ def test_lammps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     deserialize_to_file(str(water / "model.pt2"), data, do_atomic_virial=True)
     # Continue from the packaged static frame to exercise a second force call.
     subprocess.run(
-        ["lmp"],
+        ["lmp", "-var", "tag", "static", "-log", "static.log"],
         cwd=water,
         input=(
             "include deployment/lammps/in.lammps\n"
@@ -46,4 +50,8 @@ def test_lammps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         ),
         text=True,
         check=True,
+    )
+    checker = resource("_skills") / "lammps-deepmd/assets/check_water.py"
+    subprocess.run(
+        [sys.executable, checker, "model.pt2", "static"], cwd=water, check=True
     )

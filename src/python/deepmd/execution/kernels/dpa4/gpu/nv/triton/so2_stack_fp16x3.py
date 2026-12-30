@@ -1,81 +1,20 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # ruff: noqa: ANN001, ANN202
-"""fp16x3 split-compensated SO(2) mixing-stack operators.
+"""Inference-only SO(2) mixing stack with compensated fp16 dot products.
 
-This module provides a tensor-core implementation of the SO(2) mixing stack
-that is numerically interchangeable with the fp32 ``sezm_triton::
-so2_mixing_stack`` operator while running the block GEMMs on fp16 tensor
-cores.  It is selected at ``DP_TRITON_INFER >= 3`` for ``(focus_dim, lmax)``
-keys of the plain or the reflection-preserving (parity) weight layout, resolved
-by :func:`~.tile_configs.stack_fp16x3_configs`; all other shapes keep the fp32
-stack.
+Each operand splits into a rounded head and a residual tail. The head-head
+product accumulates separately from the head-tail and tail-head corrections
+in float32. Tails are scaled by 2**11 to limit underflow. The activation
+is scaled by 2**-4 before splitting and the epilogue reverses both scales.
+Inputs and weights must fit the fp16 head after scaling.
 
-Numerical scheme
-----------------
-Each fp32 GEMM ``C = A @ B`` is evaluated as three fp16 tensor-core products
-with fp32 accumulation (a two-term Ootomo split)::
+The three-dot loop depends on Triton pipeline scheduling. Changes to these
+kernels require renewed finite-output and float64 checks of every schedule
+in stack_fp16x3_configs, including both plain and parity layouts.
 
-    A = A_hi + A_lo,  B = B_hi + B_lo        (fp16 head + fp16 tail)
-    C ~= A_hi B_hi + A_hi B_lo + A_lo B_hi   (the A_lo B_lo term, ~2^-22
-                                              relative, is dropped)
-
-An fp16 multiply feeding an fp32 accumulator is exact (11 x 11 -> 22-bit
-products), so the only error sources are the two split truncations.  The
-head product and the two tail corrections accumulate in *separate* fp32
-accumulators merged once per tile: chaining all three into one accumulator
-absorbs the small tail terms against the large head partial sums each
-k-step and doubles the error.  Measured against fp64 on production shapes,
-the per-GEMM maximum relative error is indistinguishable from the fp32 FFMA
-reference (~5e-7), at roughly 1.6x the FFMA GEMM throughput on H20.
-
-Dynamic-range handling
-----------------------
-fp16 spans ~[6e-5, 65504] against fp32's ~[1e-38, 3e38]; both ends are
-protected with exact power-of-two scalings:
-
-- *Tail underflow.*  The tail of an element below ~1.2e-4 falls out of the
-  fp16 subnormal range and the correction silently vanishes (local
-  degradation to bare fp16 accuracy).  Tails are therefore stored pre-scaled
-  by ``2^11`` (the fp16 mantissa width) and the accumulated correction is
-  scaled back in the epilogue; the scaled tail never overflows where the
-  head itself does not (``|x_lo * 2^11| <= |x|``).
-- *Head overflow.*  The stack input rides the unnormalized residual stream
-  (the default SeZM layout applies the equivariant norm after the SO(2)
-  update, not before), so the activation operand is pre-scaled by ``2^-4``
-  before the split and the merged accumulator is scaled back by ``2^4``.
-  Layer inputs measured on production checkpoints peak near 13 with roughly
-  6x per-block growth, so the prescale keeps four orders of magnitude of
-  headroom below the fp16 maximum for realistic depths.  Weights are static
-  and of order one after training and stay unscaled; a checkpoint whose
-  stack weights or activations exceed the fp16 head range surfaces loudly
-  as NaN on the first evaluation rather than as silent error.
-
-Accuracy contract
------------------
-The scheme perturbs a trained model's outputs at the level of the fp32
-rounding itself per GEMM; through a full force evaluation the accumulated
-deviation against the fp32 stack is of order 1e-6 on forces (measured
-~4e-6 eV/A maximum on a 4096-atom system) and ~1e-7 eV per atom on the
-energy.  The rounding step of the scheme is 2^-22 relative -- three orders
-of magnitude finer than TF32 -- so the smoothness character of the
-potential-energy surface matches fp32.  The level-3 gate exists so this
-trade is always an explicit opt-in.
-
-Launch-configuration discipline
--------------------------------
-Some ``(num_warps, num_stages)`` combinations of the three-``tl.dot`` k-loop
-are miscompiled by the Triton software pipeliner into silent NaN rows at
-production edge counts, and the affected set shifts with any change to the
-kernel body.  Launch configurations therefore come exclusively from
-:func:`~.tile_configs.stack_fp16x3_configs`, whose entries are regenerated
-by the fp64-validated sweeps (``tools/kernels/sweep_triton_dpa4.py --kernels fp16x3`` for
-plain weights and ``--kernels fp16x3_parity`` for reflection-preserving ones).
-Any edit to a kernel body in this module invalidates every table entry.
-
-Layout and semantics are identical to ``sezm_triton::so2_mixing_stack``
-(m-major focus-major rows, raw pre-activations saved for the backward, the
-competition weight folded into the final store); the gate, recompute and
-pointwise-backward kernels are shared with the fp32 operator.
+The stack returns edge-major local features and saved pre-activations.
+It omits the final layer input returned by the FP32 stack. The backward
+computes input and optional competition-weight gradients.
 """
 
 from __future__ import (
@@ -91,15 +30,20 @@ from torch.library import (
 )
 
 from . import (
+    TRITON_AVAILABLE,
+    has_no_edges,
     supports_tensor,
 )
-from .so2_value_path import (
-    SO2_VALUE_PATH_TRITON_AVAILABLE,
-    _has_no_edges,
+from .gated_activation import (
+    _launch_gate,
     _launch_stack_point_backward,
+    _point_backward_schedule,
+)
+from .so2_stack import (
+    _GemmConfig,
+    _launch_grad_alpha,
     _mixing_stack_backward_reference,
     _mixing_stack_reference,
-    _point_backward_schedule,
 )
 from .tile_configs import (
     GATE_BMM_MIN_FOCUS_DIM,
@@ -107,21 +51,11 @@ from .tile_configs import (
     stack_fp16x3_configs,
 )
 
-__all__ = [
-    "STACK_FP16X3_TRITON_AVAILABLE",
-    "mixing_stack_fp16x3",
-]
+__all__ = ["mixing_stack_fp16x3"]
 
-STACK_FP16X3_TRITON_AVAILABLE = SO2_VALUE_PATH_TRITON_AVAILABLE
-
-if STACK_FP16X3_TRITON_AVAILABLE:
+if TRITON_AVAILABLE:
     import triton
     import triton.language as tl
-
-    from .so2_value_path import (
-        _stack_gate_kernel,
-        _stack_grad_alpha_kernel,
-    )
 
     @triton.jit
     def _split_fp16_kernel(
@@ -427,17 +361,7 @@ if STACK_FP16X3_TRITON_AVAILABLE:
 
 
 def _split_fp16(w: Tensor) -> tuple[Tensor, Tensor]:
-    """Two-term fp16 split ``w ~= hi + lo * 2^-11`` (contiguous halves).
-
-    The tail is stored pre-scaled by ``2^11`` so it stays representable in
-    fp16 over the whole fp32-relevant magnitude range; the kernels apply the
-    matching inverse factor in their epilogues (exact powers of two).
-
-    The split runs as a Triton kernel rather than as aten operations: the
-    tail is *defined* by an ``fp32 -> fp16 -> fp32`` rounding round-trip, and
-    Inductor's pointwise fusion keeps such intermediates in fp32 registers,
-    which folds the round-trip away and zeroes the tail on the compiled path.
-    """
+    """Split contiguous weights into a head and a tail scaled by 2**11."""
     w = w.contiguous()
     hi = torch.empty(w.shape, device=w.device, dtype=torch.float16)
     lo = torch.empty(w.shape, device=w.device, dtype=torch.float16)
@@ -447,6 +371,143 @@ def _split_fp16(w: Tensor) -> tuple[Tensor, Tensor]:
         w.view(-1), hi.view(-1), lo.view(-1), numel, BLOCK=block
     )
     return hi, lo
+
+
+def _validated_configs(
+    w1: Tensor, focus_dim: int, lmax: int
+) -> tuple[_GemmConfig, _GemmConfig, _GemmConfig, _GemmConfig]:
+    """Require validated forward and backward tiles for the selected layout."""
+    parity = w1.shape[-1] != 2 * lmax * focus_dim
+    configs = stack_fp16x3_configs(focus_dim, lmax, parity, device=w1.device)
+    if configs is None:
+        raise RuntimeError(
+            f"No validated fp16x3 schedule for {w1.device}, focus_dim={focus_dim}, "
+            f"lmax={lmax}, parity={parity}. Use the FP32 mixing stack for this shape."
+        )
+    return configs
+
+
+def _launch_m0(
+    u: Tensor,
+    w0: tuple[Tensor, Tensor],
+    alpha: Tensor,
+    out: Tensor,
+    layer: int,
+    lmax: int,
+    focus_dim: int,
+    config: _GemmConfig,
+    *,
+    final: bool,
+    apply_alpha: bool,
+) -> None:
+    bm, bn, bk, warps, stages = config
+    n_focus, n_edge = u.shape[:2]
+    tiles = triton.cdiv((lmax + 1) * focus_dim, bn)
+    wrap_triton(_stack_fp16x3_m0_kernel)[(triton.cdiv(n_edge, bm) * tiles, n_focus)](
+        u,
+        *w0,
+        alpha,
+        out,
+        n_edge,
+        layer,
+        L=lmax,
+        CF=focus_dim,
+        EPILOGUE=int(final),
+        V_EDGE_MAJOR=final,
+        APPLY_ALPHA=apply_alpha,
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        num_warps=warps,
+        num_stages=stages,
+    )
+
+
+def _launch_m1(
+    u: Tensor,
+    w1: tuple[Tensor, Tensor],
+    sig: Tensor,
+    alpha: Tensor,
+    out: Tensor,
+    z_all: Tensor,
+    layer: int,
+    lmax: int,
+    focus_dim: int,
+    config: _GemmConfig,
+    *,
+    final: bool,
+    apply_alpha: bool,
+) -> None:
+    bm, bn, bk, warps, stages = config
+    n_focus, n_edge = u.shape[:2]
+    width = int(w1[0].shape[-1])
+    parity = width != 2 * lmax * focus_dim
+    tiles = (2 if parity else 1) * triton.cdiv(width, bn)
+    wrap_triton(_stack_fp16x3_m1_kernel)[(triton.cdiv(n_edge, bm) * tiles, n_focus)](
+        u,
+        *w1,
+        sig,
+        alpha,
+        out,
+        z_all,
+        n_edge,
+        layer,
+        L=lmax,
+        CF=focus_dim,
+        PARITY=parity,
+        HAS_GATE=not final,
+        V_EDGE_MAJOR=final,
+        SAVE_Z=not final,
+        APPLY_ALPHA=apply_alpha,
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        num_warps=warps,
+        num_stages=stages,
+    )
+
+
+def _launch_bwd(
+    gz: Tensor,
+    res: Tensor,
+    wt: tuple[Tensor, Tensor],
+    alpha: Tensor,
+    gu: Tensor,
+    layer: int,
+    lmax: int,
+    focus_dim: int,
+    config: _GemmConfig,
+    *,
+    final: bool,
+    apply_alpha: bool,
+    is_m1: bool,
+) -> None:
+    bm, bn, bk, warps, stages = config
+    n_focus, n_edge = gu.shape[:2]
+    width = int(wt[0].shape[-1])
+    parity = is_m1 and width != 2 * lmax * focus_dim
+    tiles = (2 if parity else 1) * triton.cdiv(width, bn)
+    wrap_triton(_stack_fp16x3_bwd_kernel)[(triton.cdiv(n_edge, bm) * tiles, n_focus)](
+        gz,
+        res,
+        *wt,
+        alpha,
+        gu,
+        n_edge,
+        layer,
+        L=lmax,
+        CF=focus_dim,
+        IS_M1=is_m1,
+        PARITY=parity,
+        G_EDGE_MAJOR=final,
+        RES_IS_GZ=final,
+        FOLD_ALPHA=apply_alpha,
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        num_warps=warps,
+        num_stages=stages,
+    )
 
 
 def _mixing_stack_fp16x3_impl(
@@ -466,157 +527,80 @@ def _mixing_stack_fp16x3_impl(
     n_focus, n_edge, row = u0.shape
     lmax = int(lmax)
     focus_dim = int(focus_dim)
-    parity = w1_all.shape[-1] != 2 * lmax * focus_dim
-    configs = stack_fp16x3_configs(focus_dim, lmax, parity, device=u0.device)
-    if configs is None:
-        raise RuntimeError(
-            f"no validated fp16x3 configuration for (focus_dim={focus_dim}, "
-            f"lmax={lmax}, parity={parity}); the caller must route unswept "
-            "shapes to the fp32 mixing stack"
-        )
+    m0_config, m1_config, _, _ = _validated_configs(w1_all, focus_dim, lmax)
     n_gated = gw_all.shape[0]
     z_all = torch.empty(
         (n_gated, n_focus, n_edge, row), device=u0.device, dtype=u0.dtype
     )
     x_local = torch.empty((n_edge, n_focus, row), device=u0.device, dtype=u0.dtype)
-    if _has_no_edges(n_edge):
+    if has_no_edges(n_edge):
         return x_local, z_all
 
-    # Weight splits are parameter-only and negligible next to the GEMMs.
-    w0h, w0l = _split_fp16(w0_all)
-    w1h, w1l = _split_fp16(w1_all)
-
-    (bm0, bn0, bk0, w0_warps, w0_stages), (bm1, bn1, bk1, w1_warps, w1_stages) = (
-        configs[0],
-        configs[1],
-    )
-    m0 = (lmax + 1) * focus_dim
-    m1 = int(w1_all.shape[-1])
-    gate_bm, gate_w, gate_s = gate_config(focus_dim, lmax)
-    sig_by_bmm = focus_dim >= GATE_BMM_MIN_FOCUS_DIM
+    w0 = _split_fp16(w0_all)
+    w1 = _split_fp16(w1_all)
+    gate = gate_config(focus_dim, lmax)
     sig = torch.empty(
         (n_focus, n_edge, lmax * focus_dim), device=u0.device, dtype=torch.float32
     )
-    grid_m0 = (triton.cdiv(n_edge, bm0) * triton.cdiv(m0, bn0), n_focus)
-    grid_m1 = (
-        triton.cdiv(n_edge, bm1) * ((2 if parity else 1) * triton.cdiv(m1, bn1)),
-        n_focus,
-    )
-
     u = u0
     for layer in range(n_gated):
         out = torch.empty_like(u)
-        wrap_triton(_stack_fp16x3_m0_kernel)[grid_m0](
+        _launch_m0(
             u,
-            w0h,
-            w0l,
-            u,
-            z_all,
-            n_edge,
-            layer,
-            L=lmax,
-            CF=focus_dim,
-            EPILOGUE=0,
-            V_EDGE_MAJOR=False,
-            APPLY_ALPHA=False,
-            BLOCK_M=bm0,
-            BLOCK_N=bn0,
-            BLOCK_K=bk0,
-            num_warps=w0_warps,
-            num_stages=w0_stages,
-        )
-        if sig_by_bmm:
-            # Wide-channel regime: sigmoid projection as a cuBLAS bmm on the
-            # freshly written l = 0 scalar rows of the pre-activation.
-            torch.sigmoid(
-                torch.bmm(z_all[layer, :, :, :focus_dim], gw_all[layer]), out=sig
-            )
-        wrap_triton(_stack_gate_kernel)[(triton.cdiv(n_edge, gate_bm), n_focus)](
+            w0,
             u,
             z_all,
-            gw_all,
-            out,
-            sig,
-            n_edge,
             layer,
-            L=lmax,
-            CF=focus_dim,
-            SIG_IN=sig_by_bmm,
-            BLOCK_M=gate_bm,
-            num_warps=gate_w,
-            num_stages=gate_s,
+            lmax,
+            focus_dim,
+            m0_config,
+            final=False,
+            apply_alpha=False,
         )
-        wrap_triton(_stack_fp16x3_m1_kernel)[grid_m1](
+        _launch_gate(u, z_all, gw_all, out, sig, layer, lmax, focus_dim, gate)
+        _launch_m1(
             u,
-            w1h,
-            w1l,
+            w1,
             sig,
             u,
             out,
             z_all,
-            n_edge,
             layer,
-            L=lmax,
-            CF=focus_dim,
-            PARITY=parity,
-            HAS_GATE=True,
-            V_EDGE_MAJOR=False,
-            APPLY_ALPHA=False,
-            SAVE_Z=True,
-            BLOCK_M=bm1,
-            BLOCK_N=bn1,
-            BLOCK_K=bk1,
-            num_warps=w1_warps,
-            num_stages=w1_stages,
+            lmax,
+            focus_dim,
+            m1_config,
+            final=False,
+            apply_alpha=False,
         )
         u = out
 
-    # Final identity layer streams straight into the edge-major output layout.
-    wrap_triton(_stack_fp16x3_m0_kernel)[grid_m0](
+    # The final layer writes edge-major output directly.
+    _launch_m0(
         u,
-        w0h,
-        w0l,
+        w0,
         alpha,
         x_local,
-        n_edge,
         n_gated,
-        L=lmax,
-        CF=focus_dim,
-        EPILOGUE=1,
-        V_EDGE_MAJOR=True,
-        APPLY_ALPHA=apply_alpha,
-        BLOCK_M=bm0,
-        BLOCK_N=bn0,
-        BLOCK_K=bk0,
-        num_warps=w0_warps,
-        num_stages=w0_stages,
+        lmax,
+        focus_dim,
+        m0_config,
+        final=True,
+        apply_alpha=apply_alpha,
     )
-    wrap_triton(_stack_fp16x3_m1_kernel)[grid_m1](
+    _launch_m1(
         u,
-        w1h,
-        w1l,
+        w1,
         sig,
         alpha,
         x_local,
         u,
-        n_edge,
         n_gated,
-        L=lmax,
-        CF=focus_dim,
-        PARITY=parity,
-        HAS_GATE=False,
-        V_EDGE_MAJOR=True,
-        APPLY_ALPHA=apply_alpha,
-        SAVE_Z=False,
-        BLOCK_M=bm1,
-        BLOCK_N=bn1,
-        BLOCK_K=bk1,
-        num_warps=w1_warps,
-        num_stages=w1_stages,
+        lmax,
+        focus_dim,
+        m1_config,
+        final=True,
+        apply_alpha=apply_alpha,
     )
-    # The level-3 operator is inference-only. The final gated activation is
-    # private parameter-gradient state of the fp32 training operator and does
-    # not belong to this operator's output contract.
     return x_local, z_all
 
 
@@ -638,111 +622,53 @@ def _mixing_stack_fp16x3_bwd_impl(
             grad_out,
             x_local,
             z_all,
+            None,
             alpha,
             w0t_all,
             w1t_all,
             gw_all,
             gwt_all,
+            None,
+            None,
             lmax,
             focus_dim,
             apply_alpha,
-        )[:2]
+        )
     n_gated, n_focus, n_edge, row = z_all.shape
     lmax = int(lmax)
     focus_dim = int(focus_dim)
-    parity = w1t_all.shape[-1] != 2 * lmax * focus_dim
-    configs = stack_fp16x3_configs(focus_dim, lmax, parity, device=grad_out.device)
-    if configs is None:
-        raise RuntimeError(
-            f"no validated fp16x3 configuration for (focus_dim={focus_dim}, "
-            f"lmax={lmax}, parity={parity}); the caller must route unswept "
-            "shapes to the fp32 mixing stack"
-        )
+    _, _, bwd0, bwd1 = _validated_configs(w1t_all, focus_dim, lmax)
     device, dtype = grad_out.device, grad_out.dtype
     grad_alpha = torch.empty((n_edge, n_focus), device=device, dtype=dtype)
-    grad_u0 = torch.empty((n_focus, n_edge, row), device=device, dtype=dtype)
-    if _has_no_edges(n_edge):
-        return grad_u0, grad_alpha
-
-    w0h, w0l = _split_fp16(w0t_all)
-    w1h, w1l = _split_fp16(w1t_all)
-
-    m0 = (lmax + 1) * focus_dim
-    m1 = int(w1t_all.shape[-1])
-    (bm0, bn0, bk0, w0_warps, w0_stages), (bm1, bn1, bk1, w1_warps, w1_stages) = (
-        configs[2],
-        configs[3],
-    )
-    grid_bwd0 = (triton.cdiv(n_edge, bm0) * triton.cdiv(m0, bn0), n_focus)
-    grid_bwd1 = (
-        triton.cdiv(n_edge, bm1) * ((2 if parity else 1) * triton.cdiv(m1, bn1)),
-        n_focus,
-    )
+    g_cur = torch.empty((n_focus, n_edge, row), device=device, dtype=dtype)
+    if has_no_edges(n_edge):
+        return g_cur, grad_alpha
+    w0t = _split_fp16(w0t_all)
+    w1t = _split_fp16(w1t_all)
     point_schedule = _point_backward_schedule(focus_dim, lmax)
 
-    def launch_bwd_gemms(gz, res, gu, layer, g_edge_major, fold, res_is_gz):
-        wrap_triton(_stack_fp16x3_bwd_kernel)[grid_bwd0](
-            gz,
-            res,
-            w0h,
-            w0l,
-            alpha,
-            gu,
-            n_edge,
-            layer,
-            L=lmax,
-            CF=focus_dim,
-            IS_M1=False,
-            PARITY=False,
-            G_EDGE_MAJOR=g_edge_major,
-            FOLD_ALPHA=fold,
-            RES_IS_GZ=res_is_gz,
-            BLOCK_M=bm0,
-            BLOCK_N=bn0,
-            BLOCK_K=bk0,
-            num_warps=w0_warps,
-            num_stages=w0_stages,
-        )
-        wrap_triton(_stack_fp16x3_bwd_kernel)[grid_bwd1](
-            gz,
-            res,
-            w1h,
-            w1l,
-            alpha,
-            gu,
-            n_edge,
-            layer,
-            L=lmax,
-            CF=focus_dim,
-            IS_M1=True,
-            PARITY=parity,
-            G_EDGE_MAJOR=g_edge_major,
-            FOLD_ALPHA=fold,
-            RES_IS_GZ=res_is_gz,
-            BLOCK_M=bm1,
-            BLOCK_N=bn1,
-            BLOCK_K=bk1,
-            num_warps=w1_warps,
-            num_stages=w1_stages,
-        )
+    def launch_bwd_gemms(
+        gz: Tensor, res: Tensor, gu: Tensor, layer: int, *, final: bool
+    ) -> None:
+        for is_m1, weight, config in ((False, w0t, bwd0), (True, w1t, bwd1)):
+            _launch_bwd(
+                gz,
+                res,
+                weight,
+                alpha,
+                gu,
+                layer,
+                lmax,
+                focus_dim,
+                config,
+                final=final,
+                apply_alpha=final and apply_alpha,
+                is_m1=is_m1,
+            )
 
-    # === Final layer: g = gz + gz @ W^T with gz = grad [* alpha] on the fly ===
-    g_cur = torch.empty((n_focus, n_edge, row), device=device, dtype=dtype)
-    launch_bwd_gemms(grad_out, grad_out, g_cur, n_gated, True, apply_alpha, True)
+    launch_bwd_gemms(grad_out, grad_out, g_cur, n_gated, final=True)
     if apply_alpha:
-        a_bm, a_w, a_s = gate_config(focus_dim, lmax)
-        wrap_triton(_stack_grad_alpha_kernel)[(triton.cdiv(n_edge, a_bm), n_focus)](
-            grad_out,
-            x_local,
-            alpha,
-            grad_alpha,
-            n_edge,
-            L=lmax,
-            CF=focus_dim,
-            BLOCK_M=a_bm,
-            num_warps=a_w,
-            num_stages=a_s,
-        )
+        _launch_grad_alpha(grad_out, x_local, alpha, grad_alpha, lmax, focus_dim)
 
     # === Gated layers in reverse; scratch buffers are reused across layers ===
     # Parameter cotangents are outside the inference-only contract. Keeping the
@@ -778,7 +704,7 @@ def _mixing_stack_fp16x3_bwd_impl(
             # Gate-logit contraction back to the scalar rows via cuBLAS.
             gz[:, :, :focus_dim] += torch.bmm(glogit, gwt_all[layer])
         g_next = torch.empty((n_focus, n_edge, row), device=device, dtype=dtype)
-        launch_bwd_gemms(gz, g_cur, g_next, layer, False, False, False)
+        launch_bwd_gemms(gz, g_cur, g_next, layer, final=False)
         g_cur = g_next
     return g_cur, grad_alpha
 
@@ -827,6 +753,8 @@ def _(
 def _setup_context(ctx, inputs, output):
     u0, alpha, w0_all, w1_all, gw_all, lmax, focus_dim, apply_alpha = inputs
     x_local, z_all = output
+    ctx.mark_non_differentiable(z_all)
+    ctx.set_materialize_grads(False)
     ctx.save_for_backward(alpha, x_local, z_all, w0_all, w1_all, gw_all)
     ctx.lmax = lmax
     ctx.focus_dim = focus_dim
@@ -875,9 +803,7 @@ def mixing_stack_fp16x3(
 ) -> tuple[Tensor, Tensor]:
     """Run the SO(2) mixing stack through the fp16x3 tensor-core operator.
 
-    Drop-in replacement for ``sezm_triton::so2_mixing_stack`` on shapes whose
-    launch configuration passed the fp64 validation sweep (see the module
-    docstring for the numerical scheme and its accuracy contract).
+    The backward computes input and optional competition-weight gradients.
 
     Parameters
     ----------

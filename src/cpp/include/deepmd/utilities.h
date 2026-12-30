@@ -8,6 +8,7 @@
 
 namespace deepmd {
 
+/// Store prefix offsets starting at zero, including the final total.
 void cum_sum(std::vector<int>& sec, const std::vector<int>& n_sel);
 
 template <typename TYPE>
@@ -21,7 +22,10 @@ inline TYPE dot2(const TYPE* r0, const TYPE* r1) {
 }
 
 template <typename TYPE>
-inline TYPE dot3(const TYPE* r0, const TYPE* r1) {
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+    inline TYPE dot3(const TYPE* r0, const TYPE* r1) {
   return r0[0] * r1[0] + r0[1] * r1[1] + r0[2] * r1[2];
 }
 
@@ -30,11 +34,26 @@ inline TYPE dot4(const TYPE* r0, const TYPE* r1) {
   return r0[0] * r1[0] + r0[1] * r1[1] + r0[2] * r1[2] + r0[3] * r1[3];
 }
 
+// Multiply a row-major matrix or its transpose by a separate input vector.
 template <typename TYPE>
-inline void dotmv3(TYPE* vec_o, const TYPE* tensor, const TYPE* vec_i) {
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+    inline void dotmv3(TYPE* vec_o, const TYPE* tensor, const TYPE* vec_i) {
   vec_o[0] = dot3(tensor + 0, vec_i);
   vec_o[1] = dot3(tensor + 3, vec_i);
   vec_o[2] = dot3(tensor + 6, vec_i);
+}
+
+template <typename TYPE>
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+    inline void dotmtv3(TYPE* vec_o, const TYPE* tensor, const TYPE* vec_i) {
+  for (int d = 0; d < 3; ++d) {
+    vec_o[d] = tensor[d] * vec_i[0] + tensor[d + 3] * vec_i[1] +
+               tensor[d + 6] * vec_i[2];
+  }
 }
 
 template <typename TYPE>

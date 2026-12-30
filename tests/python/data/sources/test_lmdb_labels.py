@@ -26,7 +26,6 @@ from deepmd.data.lmdb import (
 from deepmd.data.lmdb import legacy as scalar_plans
 from deepmd.data.lmdb.batch import (
     _merge_lmdb_chunks,
-    collate_lmdb_frames,
 )
 from deepmd.data.lmdb.reader import (
     LmdbDataReader,
@@ -47,6 +46,25 @@ from ....cases.data.lmdb import (
     _create_lmdb_with_extra_keys,
     _make_frame,
 )
+from ...support.lmdb import (
+    incomplete_atomic_labels,
+)
+
+
+def test_incomplete_atomic_column_in_either_order(tmp_path: Path) -> None:
+    path = incomplete_atomic_labels(tmp_path)
+    with closing(LmdbDataReader(path, ["O", "H"], batch_size=2)) as reader:
+        reader.add_data_requirements([DataRequirementItem("energy", 1)])
+        for order in ([0, 1], [1, 0]):
+            for batch in (
+                reader.decode_batch(order),
+                _merge_lmdb_chunks([reader.decode_batch([i]) for i in order]),
+            ):
+                assert "atom_energy" not in batch
+                assert batch["find_atom_energy"] == 0.0
+                np.testing.assert_array_equal(
+                    batch["energy"].ravel(), 2.0 + 2 * np.array(order)
+                )
 
 
 def test_mandatory_fields_require_available_payloads(tmp_path: Path) -> None:
@@ -63,11 +81,7 @@ def test_mandatory_fields_require_available_payloads(tmp_path: Path) -> None:
 
     requirement = [DataRequirementItem("spin", 3, atomic=True, must=True)]
     with closing(LmdbDataReader(path, ["O", "H"])) as reader:
-        reader.add_data_requirement(requirement)
-        with mock.patch.object(
-            scalar_plans, "_raw_frame_availability", side_effect=AssertionError
-        ):
-            assert len(collect_lmdb_sampling_groups(reader)) == 1
+        reader.add_data_requirements(requirement)
         reasons = ["field is absent", "find_spin=0", "despite find_spin=1"]
         for index, reason in enumerate(reasons):
             message = rf"spin.*frame {index}.*mandatory_spin\.lmdb.*{reason}"
@@ -75,7 +89,7 @@ def test_mandatory_fields_require_available_payloads(tmp_path: Path) -> None:
                 reader[index]
 
     data = LmdbTestData(path, type_map=["O", "H"], shuffle_test=False)
-    data.add_data_requirement(requirement)
+    data.add_data_requirements(requirement)
     with pytest.raises(
         RuntimeError, match=r"spin.*frame 0.*mandatory_spin\.lmdb.*field is absent"
     ):
@@ -86,9 +100,7 @@ def test_mandatory_fields_require_available_payloads(tmp_path: Path) -> None:
 
 def test_sparse_labels_follow_frame_order_across_chunks(tmp_path: Path) -> None:
     """An unindexed pass can mix real zeros, missing payloads and masked labels."""
-    # The missing and masked frames lie between consecutive scalar probe keys.
-    nframes = 3 * scalar_plans._AVAILABILITY_PROBE_FRAMES
-    path = _create_lmdb(str(tmp_path / "sparse.lmdb"), nframes=nframes)
+    path = _create_lmdb(str(tmp_path / "sparse.lmdb"), nframes=4)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for index in range(3):
             frame = _make_frame(seed=index)
@@ -102,19 +114,18 @@ def test_sparse_labels_follow_frame_order_across_chunks(tmp_path: Path) -> None:
             txn.put(f"{index:012d}".encode(), msgpack.packb(frame))
 
     with closing(LmdbDataReader(path, ["O", "H"], batch_size=4)) as reader:
-        reader.add_data_requirement(
+        reader.add_data_requirements(
             [DataRequirementItem("force", 3, atomic=True, default=7.0)]
         )
         with mock.patch.object(reader, "_transaction", side_effect=AssertionError):
             assert len(collect_lmdb_sampling_groups(reader)) == 1
-            assert len(LmdbBatchSampler(reader)) == nframes // 4
+            assert len(LmdbBatchSampler(reader)) == 1
 
         order = [1, 0, 2, 0, 3]
         raw = np.frombuffer(_make_frame(seed=3)["forces"]["data"])
         expected = raw.reshape(6, 3).astype(GLOBAL_NP_FLOAT_PRECISION)
         for batch in (
             reader.decode_batch(order),
-            collate_lmdb_frames([reader[index] for index in order]),
             _merge_lmdb_chunks(
                 [reader.decode_batch(order[:3]), reader.decode_batch(order[3:])]
             ),
@@ -167,18 +178,13 @@ def test_valid_default_does_not_trigger_exact_partition(tmp_path: Path) -> None:
         ),
     ]
     order = [0, 1, 2]
-    with (
-        mock.patch.object(
-            scalar_plans, "_raw_frame_availability", side_effect=AssertionError
-        ),
-        closing(LmdbDataReader(path, ["O", "H"], batch_size=3)) as reader,
-    ):
-        reader.add_data_requirement(requirements)
+    with closing(LmdbDataReader(path, ["O", "H"], batch_size=3)) as reader:
+        reader.add_data_requirements(requirements)
         ((_, indices),) = collect_lmdb_sampling_groups(reader)
         np.testing.assert_array_equal(indices, order)
         data = LmdbTestData(path, type_map=["O", "H"], shuffle_test=False)
-        data.add_data_requirement(requirements)
-        assert len(data.availability_groups(indices)) == 1
+        data.add_data_requirements(requirements)
+        assert len(list(data.iter_test(chunk_atoms=18))) == 1
         for batch in (reader.decode_batch(order), data.get_test_by_indices(order)):
             np.testing.assert_array_equal(batch["atom_pref"][0], np.full(18, 2.0))
             np.testing.assert_array_equal(batch["atom_pref"][1:], np.ones((2, 18)))
@@ -231,8 +237,8 @@ def test_dynamic_keys_and_repeat(tmp_path: Path) -> None:
         DataRequirementItem("aux", 2, repeat=3, default=-2.0, dtype=np.float32),
     ]
     with closing(LmdbDataReader(path, names)) as reader:
-        reader.add_data_requirement(requirements)
-        data.add_data_requirement(requirements)
+        reader.add_data_requirements(requirements)
+        data.add_data_requirements(requirements)
         frame = reader[0]
         batch = data.get_test()
         assert frame["atom_pref"].dtype == GLOBAL_NP_FLOAT_PRECISION
@@ -251,6 +257,51 @@ def test_dynamic_keys_and_repeat(tmp_path: Path) -> None:
                 np.testing.assert_array_equal(result[key], fill)
 
 
+def test_default_labels_follow_the_grid_and_hessian_extents(tmp_path: Path) -> None:
+    """Infer default widths from grid points and Cartesian degrees of freedom."""
+    path = _create_lmdb(str(tmp_path / "defaults"), nframes=2, natoms=2)
+    with lmdb.open(path) as env, env.begin(write=True) as txn:
+        for index in range(2):
+            frame = _make_frame(2, seed=index)
+            frame["grid"] = {
+                "type": "<f8",
+                "shape": (4, 3),
+                "data": np.arange(12.0).tobytes(),
+            }
+            if index:
+                frame["curvature"] = {
+                    "type": "<f8",
+                    "shape": (6, 6),
+                    "data": np.eye(6).tobytes(),
+                }
+            txn.put(f"{index:012d}".encode(), msgpack.packb(frame))
+    with closing(LmdbDataReader(path, ["O", "H"], batch_size=2)) as reader:
+        reader.add_data_requirements(
+            [
+                DataRequirementItem("grid", 3, special_shape="frame_major"),
+                DataRequirementItem(
+                    "density",
+                    1,
+                    special_shape="frame_major",
+                    default=7.0,
+                    source_policy="default",
+                ),
+                DataRequirementItem(
+                    "curvature",
+                    1,
+                    special_shape="hessian",
+                    default=3.0,
+                    source_policy="default",
+                ),
+            ],
+            select_fields=True,
+        )
+        for batch in (reader.decode_batch([0, 1]), reader.test_data().get_test()):
+            np.testing.assert_array_equal(batch["curvature"][0], np.full(36, 3.0))
+            np.testing.assert_array_equal(batch["curvature"][1], np.eye(6).ravel())
+            np.testing.assert_array_equal(batch["density"].ravel(), np.full(8, 7.0))
+
+
 def test_unregistered_force_keeps_mask_and_atom_axes(tmp_path: Path) -> None:
     """Masked force payloads cannot supply values or axes to statistics."""
     path = _create_lmdb(str(tmp_path / "masked.lmdb"), nframes=3, natoms=2)
@@ -263,7 +314,7 @@ def test_unregistered_force_keeps_mask_and_atom_axes(tmp_path: Path) -> None:
             txn.put(format(index, "012d").encode(), msgpack.packb(frame))
 
     with closing(LmdbDataReader(path, ["O", "H"], batch_size=3)) as reader:
-        reader.add_data_requirement(
+        reader.add_data_requirements(
             [DataRequirementItem("energy", 1)], select_fields=True
         )
         for order in ([0, 1, 2], [2, 1, 0]):
@@ -296,13 +347,17 @@ def test_atomic_labels_share_field_names_and_axes(tmp_path: Path) -> None:
         frame["atom_ener"]["shape"] = (6, 1)
         txn.put(key, msgpack.packb(frame, use_bin_type=True))
     td = LmdbTestData(path, type_map=["O", "H"], shuffle_test=False)
-    td.add("atom_dipole", 3, atomic=True, must=True)
-    td.add("atomic_volume", 1, must=True)
+    td.add_data_requirements(
+        [
+            DataRequirementItem("atom_dipole", 3, atomic=True, must=True),
+            DataRequirementItem("atomic_volume", 1, must=True),
+        ]
+    )
     result = td.get_test_by_indices([0, 0])
     assert result["find_atom_dipole"] == 1.0
     assert result["atom_dipole"].shape == (2, 18)
     with closing(LmdbDataReader(path, ["O", "H"])) as reader:
-        reader.add_data_requirement(
+        reader.add_data_requirements(
             [
                 DataRequirementItem("atomic_dipole", 3, atomic=True),
                 DataRequirementItem("atomic_volume", 1),
@@ -358,15 +413,18 @@ def test_stored_availability_projects_active_labels_without_probing(
             frame.pop(field, None)
             txn.put(key, msgpack.packb(frame, use_bin_type=True))
     with closing(LmdbDataReader(path, ["O", "H"])) as reader:
-        data = LmdbTestData(path, type_map=["O", "H"], shuffle_test=False)
-        reader.add_data_requirement(
+        reader.add_data_requirements(
             [DataRequirementItem("force", 3, atomic=True, must=False)]
         )
         with mock.patch.object(reader, "_transaction", side_effect=AssertionError):
             groups = reader.availability_groups(np.arange(4))
-        data.add_data_requirement(reader.data_requirements)
-        for partition in (groups, data.availability_groups(np.arange(4))):
-            assert [group.tolist() for group in partition] == [[0, 2, 3], [1]]
+        assert [group.tolist() for group in groups] == [[0, 2, 3], [1]]
+        # Training groups like labels. Validation caps the original frame
+        # order once per atom count, then splits runs by label availability.
+        (view,) = reader.data_systems
+        chunks = list(view.iter_test(chunk_atoms=24, numb_test=2))
+        assert [len(chunk["coord"]) for chunk in chunks] == [1, 1]
+        assert [chunk["find_force"] for chunk in chunks] == [1, 0]
 
 
 def test_stored_signature_encoding() -> None:
@@ -426,10 +484,10 @@ def test_failed_exact_scan_restores_random_read_environment(tmp_path: Path) -> N
         transaction.put(key, msgpack.packb(frame, use_bin_type=True))
 
     with closing(LmdbDataReader(path, ["O", "H"], batch_size=1)) as reader:
-        reader.add_data_requirement(
+        reader.add_data_requirements(
             [DataRequirementItem("force", 3, atomic=True, must=False)]
         )
-        reader._use_scalar_groups(True)
+        reader.use_scalar_groups(True)
         with mock.patch.object(
             scalar_plans,
             "_scan_availability_index",
@@ -464,5 +522,4 @@ def test_availability_groups_skip_an_empty_group(tmp_path: Path) -> None:
     with closing(LmdbDataReader(path, ["O", "H"])) as reader:
         assert reader.availability_groups(np.array([], dtype=np.int64)) == []
     empty = LmdbTestData(path, ["O", "H"], max_frames=0, shuffle_test=False)
-    for indices in empty.nloc_groups.values():
-        assert empty.availability_groups(indices) == []
+    assert list(empty.iter_test(chunk_atoms=6)) == []

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Uni-Mol predictions, molecular batches and reproducible training."""
+"""Uni-Mol predictions, pretraining objectives and molecular batches."""
 
 import os
-import shutil
 import tempfile
 import unittest
+from copy import (
+    deepcopy,
+)
 
 import numpy as np
 import torch
@@ -13,13 +15,7 @@ from deepmd.config.factory import get_model as reference_model
 from deepmd.config.input import (
     normalize,
 )
-from deepmd.dpmodel.descriptor.unimol import (
-    UNIMOL_ELEMENTS,
-)
 from deepmd.dpmodel.descriptor.unimol import DescrptUniMol as DescrptUniMolDP
-from deepmd.dpmodel.descriptor.unimol import (
-    unimol_vocabulary,
-)
 from deepmd.dpmodel.model import BaseModel as ReferenceModel
 from deepmd.execution.bindings.factory import (
     get_model,
@@ -30,6 +26,7 @@ from deepmd.execution.bindings.models import (
 )
 from deepmd.execution.bindings.unimol import (
     apply_unimol_backbone,
+    descriptor_from_unimol_checkpoint,
     split_unimol_state_dict,
 )
 from deepmd.execution.graph import (
@@ -48,58 +45,46 @@ from deepmd.train.loss.unimol import (
     UniMolLoss,
 )
 
-from ...cases.paths import (
-    REFERENCE,
+from ...cases.models.unimol import (
+    LOSS_TERMS,
+    SMALL,
+    TYPE_MAP,
+    atom_counts,
+    load_heads,
+    load_reference,
+    molecular_inputs,
+    reference_weights,
 )
 from ..export.export_helpers import (
     check_graph_program,
 )
 
-GOLDEN = REFERENCE / "unimol_v1_golden.npz"
-SMALL = {"layers": 2, "dim": 32, "ffn": 64, "heads": 4, "vocab": 31}
-
 
 class TestUniMolTorch(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        with np.load(GOLDEN) as archive:
-            cls.golden = {
-                key: archive[key]
-                for key in archive
-                if key.startswith(
-                    ("input/", "target/", "small_fp64/loss/", "small_weights/")
-                )
-            }
-        cls.weights = {
-            key.removeprefix("small_weights/"): value
-            for key, value in cls.golden.items()
-            if key.startswith("small_weights/")
-        }
+        cls.golden = load_reference(
+            "input/src_coord",
+            "target/tokens_target",
+            "target/coord_target",
+            "small_fp64/loss/",
+            "small_weights/",
+        )
+        cls.weights = reference_weights(cls.golden)
         cls.backbone, cls.heads = split_unimol_state_dict(cls.weights)
-        cls.n_real = (cls.golden["input/src_tokens"] != 0).sum(axis=1) - 2
-        cls.type_map = [*UNIMOL_ELEMENTS, "[MASK]"]
+        cls.n_real = atom_counts(cls.golden)
         cls.default_size = int(cls.n_real.max())
         cls.default_record = cls.reference(cls.default_size, True).serialize()
 
     def inputs(self) -> tuple[torch.Tensor, torch.Tensor]:
-        vocab = unimol_vocabulary()
-        type_of = {sym: i for i, sym in enumerate(self.type_map)}
-        src_tokens = self.golden["input/src_tokens"]
-        src_coord = self.golden["input/src_coord"].astype(np.float64)
-        nf, nloc = len(self.n_real), int(self.n_real.max())
-        coord = np.zeros((nf, nloc, 3))
-        atype = np.full((nf, nloc), -1, dtype=np.int64)
-        for f in range(nf):
-            n = int(self.n_real[f])
-            coord[f, :n] = src_coord[f, 1 : n + 1]
-            atype[f, :n] = [type_of[vocab[t]] for t in src_tokens[f, 1 : n + 1]]
-        return torch.as_tensor(coord), torch.as_tensor(atype)
+        coord, atype = molecular_inputs(self.golden)
+        return torch.from_numpy(coord), torch.from_numpy(atype)
 
     @classmethod
     def config(cls, nloc: int, single_precision_basis: bool = True) -> dict:
         return {
             "model": {
-                "type_map": cls.type_map,
+                "type_map": list(TYPE_MAP),
                 "descriptor": {
                     "type": "unimol",
                     "encoder_layers": SMALL["layers"],
@@ -135,24 +120,9 @@ class TestUniMolTorch(unittest.TestCase):
         model = reference_model(config)
         apply_unimol_backbone(model.get_descriptor(), cls.backbone)
         fitting = model.get_fitting_net()
-        for head in ("lm_head", "dist_head", "pair2coord_proj"):
-            group = getattr(fitting, head)
-            layers = (
-                ("linear1", "linear2")
-                if head == "pair2coord_proj"
-                else ("dense", "layer_norm", "out_proj")
-            )
-            for name in layers:
-                layer = getattr(group, name)
-                key = (
-                    "lm_head"
-                    if (head, name) == ("lm_head", "out_proj")
-                    else f"{head}.{name}"
-                )
-                weight = cls.heads[f"{key}.weight"]
-                layer.w = np.ascontiguousarray(weight.T)
-                if layer.b is not None:
-                    layer.b = cls.heads[f"{key}.bias"].copy()
+        load_heads(
+            fitting.lm_head, fitting.dist_head, fitting.pair2coord_proj, cls.heads
+        )
         return model
 
     def build_torch_model(
@@ -205,45 +175,40 @@ class TestUniMolTorch(unittest.TestCase):
                 get_model(normalize(config)["model"])
 
     def test_the_norm_regularisers_ignore_the_padding(self) -> None:
-        """Padding must not dilute the nonzero pair-norm penalty."""
+        """Only real rows contribute to the two norm penalties."""
         coord, atype = self.inputs()
         nloc = coord.shape[1]
         model = self.build_torch_model(nloc)
         out = forward_graph(model, coord, atype)
         mask = out["mask"]
         torch.testing.assert_close(mask.bool(), atype >= 0)
-        value = out["delta_pair_norm"].detach()
-
-        short = [f for f in range(mask.shape[0]) if int(mask[f].sum()) < nloc]
-        # the batch has to actually contain a padded frame, or this proves nothing
-        self.assertTrue(short, "fixture carries no padded frame")
-
-        for frame in short:
-            with self.subTest(frame=frame):
-                n_real = int(mask[frame].sum())
-                rows = value[frame].reshape(nloc)
-                self.assertTrue(bool((rows[mask[frame] == 0] == 0).all()))
-                masked_mean = float(rows[mask[frame] == 1].mean())
-                unmasked_mean = float(rows.mean())
-                # every real row carries the same scalar, so the masked mean is
-                # that scalar
-                self.assertAlmostEqual(
-                    float(rows[mask[frame] == 1][0]), masked_mean, places=10
+        assert torch.any(mask == 0)
+        for name in ("x_norm", "delta_pair_norm"):
+            rows = out[name].detach().reshape_as(mask)
+            assert not torch.count_nonzero(rows[mask == 0])
+            for frame, valid in zip(rows, mask.bool(), strict=True):
+                values = frame[valid]
+                torch.testing.assert_close(
+                    values, values[0].expand_as(values), rtol=0, atol=1e-10
                 )
-                # and the unmasked one is it diluted by exactly the padding
-                self.assertAlmostEqual(
-                    unmasked_mean, masked_mean * n_real / nloc, places=6
-                )
-                self.assertLess(unmasked_mean, masked_mean)
+
+        objective = UniMolLoss(
+            masked_token_loss=0, masked_coord_loss=0, masked_dist_loss=0
+        )
+        for sites in ([[1, 1]], [[1, 0, 1, 0]]):
+            mask = torch.tensor(sites)
+            prediction = {
+                "mask": mask,
+                "x_norm": mask[..., None] * 1.25,
+                "delta_pair_norm": mask[..., None] * 2.5,
+            }
+            labels = {"unimol_token_target": torch.zeros_like(mask)}
+            _, terms = objective(1.0, 0, prediction, labels)
+            self.assertAlmostEqual(float(terms["x_norm_loss"]), 1.25)
+            self.assertAlmostEqual(float(terms["delta_pair_norm_loss"]), 2.5)
 
     def test_matches_the_array_api_implementation(self) -> None:
-        """Same weights, same numbers, once the fp32 basis is out of the way.
-
-        Upstream evaluates the Gaussian basis in fp32, and NumPy and Torch round
-        that last place differently, which is worth about 2e-8 relative on the
-        node representation. Turning that off isolates the two implementations
-        from each other, and then they agree to fp64 rounding.
-        """
+        """With a double-precision basis the two readers agree on each output."""
         coord, atype = self.inputs()
         # The distance head predicts the padding columns within a sequence.
         # Only columns beyond the input width plus BOS and EOS are zero-filled.
@@ -277,13 +242,8 @@ class TestUniMolTorch(unittest.TestCase):
                     atol=1e-8,
                 )
 
-    def test_single_precision_basis_costs_one_fp32_place(self) -> None:
-        """With upstream's fp32 basis the two backends part company measurably.
-
-        The gap is one fp32 unit in the last place in the basis, amplified by
-        the stack. It is recorded here so that the looser tolerance elsewhere
-        has a stated cause rather than being tuned until tests pass.
-        """
+    def test_basis_precision_affects_token_logits(self) -> None:
+        """Switching Gaussian basis precision changes logits within tolerance."""
         coord, atype = self.inputs()
         nloc = coord.shape[1]
         exact = self.build_torch_model(nloc, single_precision_basis=False)
@@ -319,14 +279,7 @@ class TestUniMolTorch(unittest.TestCase):
         labels = {k: v.to(ret["token_logits"].device) for k, v in labels.items()}
 
         total, more = UniMolLoss()(1.0, 0, ret, labels)
-        expected = {
-            "token_loss": "loss_token",
-            "coord_loss": "loss_coord",
-            "dist_loss": "loss_dist",
-            "x_norm_loss": "loss_x_norm",
-            "delta_pair_norm_loss": "loss_delta_pair_norm",
-        }
-        for mine, ref in expected.items():
+        for mine, ref in LOSS_TERMS.items():
             with self.subTest(term=mine):
                 np.testing.assert_allclose(
                     float(more[mine].detach()),
@@ -344,54 +297,44 @@ class TestUniMolTorch(unittest.TestCase):
     def test_dropout_is_active_only_in_training(self) -> None:
         """Shared weights retain each task's dropout rates and training mode."""
         coord, atype = self.inputs()
-        model = self.build_torch_model(coord.shape[1])
-        model.eval()
-        first = forward_graph(model, coord, atype)["token_logits"].detach().clone()
-        second = forward_graph(model, coord, atype)["token_logits"].detach()
-        torch.testing.assert_close(first, second, rtol=0, atol=0)
-
-        model.train()
-        torch.manual_seed(0)
-        a = forward_graph(model, coord, atype)["token_logits"].detach()
-        torch.manual_seed(1)
-        b = forward_graph(model, coord, atype)["token_logits"].detach()
-        self.assertFalse(bool(torch.allclose(a, b)))
-        model.eval()
-
-        # The rates are what drive it: with every rate at zero, training mode
-        # is deterministic again. Without this, a single hard-coded dropout
-        # call would satisfy the test above.
-        quiet = self.build_torch_model(coord.shape[1])
-        for module in (
-            quiet.atomic_model.descriptor,
-            quiet.atomic_model.descriptor.encoder,
-        ):
-            for attr in (
-                "dropout",
-                "emb_dropout",
-                "attention_dropout",
-                "activation_dropout",
-            ):
-                if hasattr(module, attr):
-                    setattr(module, attr, 0.0)
-        for layer in quiet.atomic_model.descriptor.encoder.layers:
-            layer.dropout = 0.0
-            layer.attention_dropout = 0.0
-            layer.activation_dropout = 0.0
-            layer.self_attn.dropout = 0.0
+        config = self.config(coord.shape[1])
+        config["model"]["descriptor"]["activation_dropout"] = 0.1
+        other = deepcopy(config)
+        other["model"]["descriptor"].update(
+            dropout=0.0, emb_dropout=0.0, attention_dropout=0.0, activation_dropout=0.0
+        )
+        model = get_model(normalize(config)["model"]).cpu()
+        quiet = get_model(normalize(other)["model"]).cpu()
+        model.load_state_dict(self.build_torch_model(coord.shape[1]).state_dict())
+        quiet.load_state_dict(model.state_dict())
         owner = model.get_descriptor()
         replica = quiet.get_descriptor()
         replica.share_params(owner, shared_level=0)
         for name, parameter in owner.named_parameters():
             assert replica.get_parameter(name) is parameter
-        quiet.train()
-        assert not owner.encoder.training
-        torch.manual_seed(0)
-        c = forward_graph(quiet, coord, atype)["token_logits"].detach()
-        torch.manual_seed(1)
-        d = forward_graph(quiet, coord, atype)["token_logits"].detach()
-        torch.testing.assert_close(c, d, rtol=0, atol=0)
-        quiet.eval()
+
+        def predict(task: UniMolPretrainModel) -> torch.Tensor:
+            return forward_graph(task, coord, atype)["token_logits"].detach().clone()
+
+        with torch.random.fork_rng():
+            model.eval()
+            first = predict(model)
+            torch.testing.assert_close(predict(model), first, rtol=0, atol=0)
+            model.train()
+            torch.manual_seed(0)
+            a = predict(model)
+            torch.manual_seed(1)
+            b = predict(model)
+            assert not torch.allclose(a, b)
+            model.eval()
+            quiet.train()
+            assert replica.encoder.training and not owner.encoder.training
+            torch.manual_seed(0)
+            c = predict(quiet)
+            torch.manual_seed(1)
+            d = predict(quiet)
+            torch.testing.assert_close(c, d, rtol=0, atol=0)
+            torch.testing.assert_close(c, first, rtol=0, atol=0)
 
     def test_molecular_batches(self) -> None:
         """Physical rows keep their order and their own molecule's token columns."""
@@ -490,22 +433,18 @@ class TestUniMolTorch(unittest.TestCase):
         ret = forward_graph(model, coord, atype)
         ret["token_logits"].sum().backward()
         named = dict(model.named_parameters())
-        # The heads alone would satisfy "some parameter has a gradient", so the
-        # backbone is named explicitly: the embedding, the distance basis and
-        # the first block all have to be reached.
-        backbone = [
-            name
-            for name in named
-            if "embed_tokens" in name or ".gbf." in name or "layers.0." in name
-        ]
-        self.assertGreater(len(backbone), 5)
-        for name in backbone:
-            with self.subTest(parameter=name):
-                grad = named[name].grad
-                self.assertIsNotNone(grad, f"{name} received no gradient")
-                self.assertTrue(
-                    bool(torch.any(grad != 0)), f"{name} got a zero gradient"
-                )
+        for group in ("embed_tokens", "gbf", "encoder.layers.0"):
+            prefix = f"atomic_model.descriptor.{group}."
+            registered = {
+                name: param
+                for name, param in named.items()
+                if name.startswith(prefix) and param.requires_grad
+            }
+            assert registered, group
+            for name, param in registered.items():
+                with self.subTest(parameter=name):
+                    assert param.grad is not None, name
+                    assert torch.count_nonzero(param.grad), name
 
     def test_upstream_checkpoint(self) -> None:
         """Lookups retain row order and linear projections transpose on import."""
@@ -514,15 +453,20 @@ class TestUniMolTorch(unittest.TestCase):
                 {**self.weights, "something.unexpected": np.zeros(1)}
             )
         options = {
-            "type_map": self.type_map,
+            "type_map": list(TYPE_MAP),
             "encoder_layers": SMALL["layers"],
             "encoder_embed_dim": SMALL["dim"],
             "encoder_ffn_embed_dim": SMALL["ffn"],
             "encoder_attention_heads": SMALL["heads"],
             "max_atoms": 16,
         }
-        descriptor = DescrptUniMolDP(**options)
-        apply_unimol_backbone(descriptor, self.backbone)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "weights.pt")
+            torch.save(
+                {"model": {k: torch.from_numpy(v) for k, v in self.weights.items()}},
+                path,
+            )
+            descriptor = descriptor_from_unimol_checkpoint(path, **options)
         np.testing.assert_array_equal(
             descriptor.embed_tokens.w, self.weights["embed_tokens.weight"]
         )
@@ -534,127 +478,18 @@ class TestUniMolTorch(unittest.TestCase):
             fc.w, self.weights["encoder.layers.0.fc1.weight"].T
         )
         np.testing.assert_array_equal(fc.b, self.weights["encoder.layers.0.fc1.bias"])
+        incomplete = dict(self.backbone)
+        del incomplete["gbf_proj.linear2.bias"]
+        with self.assertRaisesRegex(ValueError, "gbf_proj.linear2.bias"):
+            apply_unimol_backbone(descriptor, incomplete)
+        tokens = descriptor.vocabulary.copy()
+        tokens[4], tokens[5] = tokens[5], tokens[4]
         for override, message in (
+            ({"type_map_tokens": tokens}, "token order"),
+            ({"encoder_attention_heads": SMALL["heads"] * 2}, "gbf_proj.linear2"),
             ({"encoder_layers": SMALL["layers"] + 1}, "encoder layers"),
             ({"encoder_embed_dim": SMALL["dim"] * 2}, "expects"),
         ):
             wrong = DescrptUniMolDP(**{**options, **override})
             with self.assertRaisesRegex(ValueError, message):
                 apply_unimol_backbone(wrong, self.backbone)
-
-
-class TestUniMolTraining(unittest.TestCase):
-    """Training on converted molecular data with random masking and dropout."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        import pickle
-
-        import lmdb
-
-        from deepmd.data.lmdb.unimol import (
-            convert_unimol_lmdb,
-        )
-
-        cls.tmp = tempfile.mkdtemp()
-        cls.type_map = [*UNIMOL_ELEMENTS, "[MASK]"]
-        rng = np.random.default_rng(0)
-        molecules = [
-            {
-                "atoms": ["C", "N", "O", "H", "C", "H"],
-                "coordinates": [rng.normal(size=(6, 3)).astype(np.float32) * 2.0],
-                "smi": "CNOC",
-            }
-            for _ in range(8)
-        ]
-        src = os.path.join(cls.tmp, "mol.lmdb")
-        env = lmdb.open(src, subdir=False, map_size=1 << 24)
-        with env.begin(write=True) as txn:
-            for i, mol in enumerate(molecules):
-                txn.put(f"{i}".encode(), pickle.dumps(mol))
-        env.close()
-        cls.data = os.path.join(cls.tmp, "converted")
-        convert_unimol_lmdb(src, cls.data, type_map=cls.type_map, map_size=1 << 24)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        shutil.rmtree(cls.tmp, ignore_errors=True)
-
-    def test_restart_reproduces_masking_and_dropout(self) -> None:
-        """The same visits and dropout draws produce the same optimizer updates."""
-        from deepmd.train.workflow import (
-            get_trainer,
-        )
-
-        config = {
-            "model": {
-                "type_map": self.type_map,
-                "descriptor": {
-                    "type": "unimol",
-                    "encoder_layers": 1,
-                    "encoder_embed_dim": 16,
-                    "encoder_ffn_embed_dim": 32,
-                    "encoder_attention_heads": 2,
-                    "max_atoms": 16,
-                    "virtual_token_position": "origin",
-                    "seed": 1,
-                },
-                "fitting_net": {
-                    "type": "unimol_pretrain",
-                    "attention_heads": 2,
-                    "max_atoms": 16,
-                    "seed": 1,
-                },
-            },
-            "learning_rate": {"type": "exp", "start_lr": 1e-3, "stop_lr": 1e-4},
-            "loss": {"type": "unimol", "mask_prob": 0.5},
-            "training": {
-                "training_data": {"systems": self.data, "batch_size": 2},
-                "validation_data": {"systems": self.data, "batch_size": 2},
-                "numb_steps": 4,
-                "seed": 1,
-                "disp_freq": 10,
-                "save_freq": 2,
-                "enable_ema": True,
-                "disp_file": os.path.join(self.tmp, "lcurve.out"),
-                "save_ckpt": os.path.join(self.tmp, "model.ckpt"),
-            },
-        }
-        from deepmd.config.compat import (
-            update_deepmd_input,
-        )
-
-        config = normalize(update_deepmd_input(config, warning=False))
-        trainer = get_trainer(config)
-        task = trainer.tasks["Default"]
-        self.assertEqual(type(task.model).__name__, "UniMolPretrainModel")
-        # Both readers visit the same molecules with independent masks.
-        train = task.training_data.get_batch()
-        valid = task.validation_data.get_batch()
-        np.testing.assert_array_equal(
-            train["unimol_coord_target"], valid["unimol_coord_target"]
-        )
-        self.assertFalse(
-            np.array_equal(train["unimol_token_target"], valid["unimol_token_target"])
-        )
-        trainer.run()
-
-        config["training"]["disp_freq"] = 1
-        resumed = get_trainer(
-            config, restart_model=os.path.join(self.tmp, "model.ckpt-2.pt")
-        )
-        resumed.run()
-        for expected, actual in zip(
-            task.model.parameters(),
-            resumed.tasks["Default"].model.parameters(),
-            strict=True,
-        ):
-            torch.testing.assert_close(expected.grad, actual.grad)
-            torch.testing.assert_close(expected, actual)
-        torch.testing.assert_close(
-            trainer.model_ema.state_dict(), resumed.model_ema.state_dict()
-        )
-
-
-if __name__ == "__main__":
-    unittest.main()

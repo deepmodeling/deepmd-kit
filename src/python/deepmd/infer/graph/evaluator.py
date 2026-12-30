@@ -13,7 +13,7 @@ from typing import (
     Any,
 )
 
-import torch
+import numpy as np
 
 from deepmd.execution.geometry.batch import (
     BatchGraph,
@@ -21,8 +21,11 @@ from deepmd.execution.geometry.batch import (
 from deepmd.execution.graph import (
     forward_graph,
 )
-from deepmd.execution.kernels.dispatch import (
-    kernel_target,
+from deepmd.execution.neighbor.graph_builder import (
+    compact_rectangular_graph,
+)
+from deepmd.execution.runtime import (
+    torch,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
@@ -30,7 +33,11 @@ from deepmd.execution.runtime.device import (
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
 )
-from deepmd.infer.graph.frames import (
+from deepmd.execution.runtime.tensor import (
+    host_tensor,
+)
+from deepmd.infer.frames import (
+    InputVersions,
     frame_types,
 )
 from deepmd.infer.graph.inputs import (
@@ -51,12 +58,11 @@ from deepmd.infer.graph.replay import (
 
 if TYPE_CHECKING:
     import ase.neighborlist
-    import numpy as np
 
     from deepmd.dpmodel.output_def import (
         OutputVariableDef,
     )
-    from deepmd.execution.runtime.budget import (
+    from deepmd.evaluation.budget import (
         AutoBatchSize,
     )
 
@@ -78,6 +84,7 @@ class GraphEvaluator:
         neighbor_skin: float,
     ) -> None:
         self.runner = runner
+        self.precision = MatmulPrecisionPolicy(False, device=device)
         self.device = device
         self.outputs = outputs
         self._requests: dict[tuple[str, ...], GraphRequest] = {}
@@ -128,7 +135,7 @@ class GraphEvaluator:
             self._session = None
         verlet = self.inputs.search.verlet
         if verlet is not None:
-            verlet.pairs = None
+            verlet.release_pairs()
 
     def replay(self, *, device_outputs: bool) -> GraphSession | None:
         """Bind a graph source to the evaluator's persistent CUDA storage."""
@@ -148,7 +155,9 @@ class GraphEvaluator:
     def request(self, keys: tuple[str, ...]) -> GraphRequest:
         """Reuse the resolved tally and output axes while the request stays constant."""
         if keys not in self._requests:
-            self._requests[keys] = GraphRequest.select(keys, self.outputs)
+            self._requests[keys] = GraphRequest.select(
+                keys, self.outputs, self.precision
+            )
         return self._requests[keys]
 
     def evaluate(
@@ -159,11 +168,11 @@ class GraphEvaluator:
         fparam: np.ndarray | None,
         aparam: np.ndarray | None,
         keys: tuple[str, ...],
-        charge_spin: np.ndarray | None = None,
-        spins: np.ndarray | None = None,
-        versions: tuple[object | None, object | None] = (None, None),
-        grid: np.ndarray | None = None,
         *,
+        charge_spin: np.ndarray | None,
+        spins: np.ndarray | None,
+        versions: InputVersions,
+        grid: np.ndarray | None,
         batch_size: AutoBatchSize | None = None,
     ) -> dict[str, torch.Tensor] | dict[str, np.ndarray]:
         """Evaluate the requested frame, atom and query outputs."""
@@ -171,10 +180,9 @@ class GraphEvaluator:
         request = self.request(keys)
         if request.hessian and isinstance(self.runner, LiveGraph):
             with (
-                kernel_target(self.device),
                 torch.inference_mode(False),
                 torch.enable_grad(),
-                MatmulPrecisionPolicy(False, device=self.device).projected("exact"),
+                self.precision.projected("exact"),
             ):
                 return self._hessian(
                     coords,
@@ -199,12 +207,20 @@ class GraphEvaluator:
             pairs = verlet.update(
                 coords,
                 cells,
-                versions[1],
+                versions.cell_version,
                 self.inputs.wants_source_csr(atomic),
                 atom_types.reshape(-1),
             )
         if pairs is None:
             self._release_graph()
+            # A traced compact graph has guard edges even without neighbors.
+            # Give those edges a masked endpoint when the atom axis is empty.
+            pad_empty = natoms == 0 and self.inputs.canonical
+            if pad_empty:
+                coords = np.zeros((nframes, 1, 3), dtype=coords.dtype)
+                atom_types = np.full((nframes, 1), -1, dtype=atom_types.dtype)
+                if spins is not None:
+                    spins = np.zeros(coords.shape, dtype=spins.dtype)
             inputs, batch = self.inputs.prepare(
                 coords,
                 cells,
@@ -226,15 +242,20 @@ class GraphEvaluator:
                 bind_tally=self._bind_tally and natoms > 0,
                 batch_size=batch_size,
             )
+            if pad_empty:
+                return {
+                    key: value[:0] if self.outputs[key].atomic else value
+                    for key, value in result.items()
+                }
             if batch is not None and batch.node_index is not None:
                 result = batch.restore(result, self.outputs, natoms, grid=grid)
         else:
             session = self.replay(device_outputs=False)
             types = atom_types.reshape(-1)
             atype = (
-                session.stage_types(types, versions[0])
+                session.stage_types(types, versions.types_version)
                 if session is not None
-                else torch.as_tensor(types, dtype=torch.int64, device=self.device)
+                else host_tensor(types, dtype=torch.int64, device=self.device)
             )
             result = self.evaluate_graph(
                 pairs,
@@ -301,12 +322,13 @@ class GraphEvaluator:
         """Use the inference neighborhood and the live model's coordinate pullback."""
         assert isinstance(self.runner, LiveGraph)
 
-        def tensor(value: np.ndarray) -> torch.Tensor:
-            return torch.as_tensor(value, dtype=torch.float64, device=self.device)
-
-        positions = tensor(coords)
+        positions = host_tensor(coords, dtype=torch.float64, device=self.device)
         nf, nloc = coords.shape[:2]
-        moments = tensor(spins) if spins is not None else None
+        moments = (
+            host_tensor(spins, dtype=torch.float64, device=self.device)
+            if spins is not None
+            else None
+        )
         if self.inputs.metadata["bounded_neighbors"]:
             batch = self.inputs.search.bounded_batch(
                 coords, cells, atom_types, spins, positions=positions, moments=moments
@@ -318,7 +340,7 @@ class GraphEvaluator:
                 batch = batch._replace(node_index=index)
                 types = batch.atype
             else:
-                types = torch.as_tensor(
+                types = host_tensor(
                     frame_types(atom_types, nf),
                     dtype=torch.int64,
                     device=self.device,
@@ -327,13 +349,17 @@ class GraphEvaluator:
             graph, types = self.inputs.search.full_graph(
                 coords, cells, atom_types, canonical=False, device_coords=positions
             )
-            batch = BatchGraph.from_rectangular(replace(graph, n_local=None), types)
+            batch = BatchGraph(
+                *compact_rectangular_graph(replace(graph, n_local=None), types)
+            )
         fp, ap = self.inputs.parameters(fparam, aparam, nf, self.device)
         return forward_graph(
             self.runner.model,
             positions,
             types.reshape(nf, nloc),
-            tensor(cells) if cells is not None else None,
+            host_tensor(cells, dtype=torch.float64, device=self.device)
+            if cells is not None
+            else None,
             fp,
             ap,
             self.inputs.charge_spin(charge_spin),

@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for descriptor cache (desc_cache.py)."""
+"""Descriptor identity, invalidation and reuse across adaptation workflows."""
 
+import hashlib
+import json
 import os
+import subprocess
+import sys
 from pathlib import (
     Path,
 )
@@ -21,6 +25,8 @@ from dpa_adapt.data.desc_cache import (
     _cache_dir,
     _system_fingerprint,
     descriptor_key,
+    descriptor_path,
+    save_descriptors,
 )
 from dpa_adapt.data.loader import (
     load_data,
@@ -29,42 +35,20 @@ from dpa_adapt.descriptors import (
     cache_descriptors,
 )
 
-
-def _make_system(tmp_path, name="sys", natoms=2, nframes=3, elements=None):
-    """Create a minimal deepmd/npy system dir and load it via dpdata."""
-    if elements is None:
-        elements = ["H", "O"]
-    root = tmp_path / name
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "type.raw").write_text(
-        "\n".join(str(i % len(elements)) for i in range(natoms)) + "\n"
-    )
-    (root / "type_map.raw").write_text("\n".join(elements) + "\n")
-    sd = root / "set.000"
-    sd.mkdir(exist_ok=True)
-    np.save(sd / "coord.npy", np.random.default_rng().random((nframes, natoms * 3)))
-    np.save(sd / "box.npy", np.tile(np.eye(3).ravel(), (nframes, 1)))
-    return load_data(str(root))[0]
+from .systems import (
+    write_system,
+)
 
 
-class TestSystemFingerprint:
-    def test_same_data_same_fp(self, tmp_path):
-        s = _make_system(tmp_path, "s1")
-        fp1 = _system_fingerprint(s)
-        fp2 = _system_fingerprint(s)
-        assert fp1 == fp2
-        s.data["nopbc"] = True
-        assert _system_fingerprint(s) != fp1
-
-    def test_different_data_different_fp(self, tmp_path):
-        s1 = _make_system(tmp_path, "s1", nframes=3)
-        s2 = _make_system(tmp_path, "s2", nframes=5)
-        assert _system_fingerprint(s1) != _system_fingerprint(s2)
-
-    def test_different_elements_different_fp(self, tmp_path):
-        s1 = _make_system(tmp_path, "s1", elements=["H", "O"])
-        s2 = _make_system(tmp_path, "s2", elements=["Cu", "O"])
-        assert _system_fingerprint(s1) != _system_fingerprint(s2)
+@pytest.mark.parametrize(
+    ("field", "value"), [("atom_names", ["Cu", "O"]), ("nopbc", True)]
+)
+def test_system_identity(tmp_path: Path, field: str, value: list[str] | bool) -> None:
+    (system,) = load_data(write_system(tmp_path / "sys"))
+    path = descriptor_path(system, "model")
+    assert descriptor_path(system, "model") == path
+    system.data[field] = value
+    assert descriptor_path(system, "model") != path
 
 
 def test_descriptor_identity(tmp_path: Path) -> None:
@@ -98,8 +82,12 @@ def test_shared_cache(
 ) -> None:
     """Extract once for training, shuffled requests and lazy cross-validation."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    first = _make_system(tmp_path, "first", nframes=2)
-    second = _make_system(tmp_path, "second", nframes=4)
+    first, second = load_data(
+        [
+            write_system(tmp_path / "first", nframes=2),
+            write_system(tmp_path / "second", nframes=4),
+        ]
+    )
     checkpoint = tmp_path / "model.pt"
     checkpoint.touch()
     source = str(checkpoint)
@@ -118,7 +106,8 @@ def test_shared_cache(
     restored = DPAPredictor(bundle).predict([second, first, second]).predictions
     np.testing.assert_array_equal(fitted, restored)
     paths = cache_descriptors([first, second], source)
-    assert all(path.parent.parent == _cache_dir() for path in paths)
+    cache = tmp_path / "dpa_adapt" / "desc_cache"
+    assert all(path.is_relative_to(cache) for path in paths)
     descriptor_session.assert_not_called()
 
     second.data["coords"][0, 1, 0] += 0.5
@@ -134,3 +123,52 @@ def test_shared_cache(
     repaired = cache_descriptors([first, second], source)
     np.testing.assert_array_equal(np.load(repaired[0]), expected[:2])
     descriptor_session.return_value.eval_descriptor.assert_called_once()
+
+
+def test_descriptor_cache_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, descriptor_session: Mock
+) -> None:
+    """A v1 descriptor with the correct shape must not supply a current row."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    (system,) = load_data(write_system(tmp_path / "sys"))
+    checkpoint = tmp_path / "source.pt"
+    checkpoint.touch()
+    source = str(checkpoint)
+    stale = np.full((3, 8), -1.0)
+
+    # Populate the exact legacy v1 layout and key format on disk.
+    resolved = checkpoint.resolve()
+    stat = resolved.stat()
+    revision = (
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ctime_ns,
+    )
+    v1_key = json.dumps((str(resolved), revision, None, "descriptor", "mean", ()))
+    v1_fp = hashlib.sha1(
+        f"{_system_fingerprint(system)}|{v1_key}".encode()
+    ).hexdigest()[:16]
+    v1_path = _cache_dir() / "per_system" / f"{v1_fp}.npy"
+    save_descriptors(v1_path, stale)
+
+    fresh = extract_descriptors(system, source)
+    descriptor_session.assert_called_once()
+    assert np.all(fresh != stale)
+    descriptor_session.reset_mock()
+    np.testing.assert_array_equal(extract_descriptors(system, source), fresh)
+    descriptor_session.assert_not_called()
+
+
+def test_cache_modules_do_not_import_torch() -> None:
+    """Importing descriptor caching helpers must not trigger PyTorch initialization."""
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import dpa_adapt.data.desc_cache, dpa_adapt.descriptors; "
+            "assert 'torch' not in sys.modules",
+        ],
+        check=True,
+    )

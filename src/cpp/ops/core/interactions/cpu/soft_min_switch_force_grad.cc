@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "soft_min_switch_force_grad.h"
 
-#include <iostream>
+#include <algorithm>
 
 template <typename FPTYPE>
 void deepmd::soft_min_switch_force_grad_cpu(FPTYPE* grad_net,
@@ -9,38 +9,22 @@ void deepmd::soft_min_switch_force_grad_cpu(FPTYPE* grad_net,
                                             const FPTYPE* sw_deriv,
                                             const int* nlist,
                                             const int nloc,
-                                            const int nnei)
-//
-//	grad_net :	nloc
-//	grad :		nloc * 3
-//	sw_deriv :	nloc * nnei * 3
-//	nlist:		nloc * nnei
-//
-{
-  // reset the frame to 0
-  for (int ii = 0; ii < nloc; ++ii) {
-    grad_net[ii] = (FPTYPE)0.;
-  }
-
-  // compute grad of one frame
-  for (int ii = 0; ii < nloc; ++ii) {
-    int i_idx = ii;
-    // deriv wrt center atom
-    for (int jj = 0; jj < nnei; ++jj) {
-      int j_idx = nlist[i_idx * nnei + jj];
-      if (j_idx >= nloc) {
-        j_idx = j_idx % nloc;
-      }
-      if (j_idx < 0) {
+                                            const int nnei) {
+  std::fill_n(grad_net, nloc, FPTYPE(0));
+  for (int i = 0; i < nloc; ++i) {
+    for (int slot = i * nnei; slot < (i + 1) * nnei; ++slot) {
+      const int j = nlist[slot];
+      if (j < 0) {
         continue;
       }
-      int rij_idx_shift = (ii * nnei + jj) * 3;
-      grad_net[i_idx] += grad[i_idx * 3 + 0] * sw_deriv[rij_idx_shift + 0];
-      grad_net[i_idx] += grad[i_idx * 3 + 1] * sw_deriv[rij_idx_shift + 1];
-      grad_net[i_idx] += grad[i_idx * 3 + 2] * sw_deriv[rij_idx_shift + 2];
-      grad_net[i_idx] -= grad[j_idx * 3 + 0] * sw_deriv[rij_idx_shift + 0];
-      grad_net[i_idx] -= grad[j_idx * 3 + 1] * sw_deriv[rij_idx_shift + 1];
-      grad_net[i_idx] -= grad[j_idx * 3 + 2] * sw_deriv[rij_idx_shift + 2];
+      const FPTYPE* deriv = sw_deriv + 3 * slot;
+      const int owner = j >= nloc ? j % nloc : j;
+      for (int d = 0; d < 3; ++d) {
+        grad_net[i] += grad[3 * i + d] * deriv[d];
+      }
+      for (int d = 0; d < 3; ++d) {
+        grad_net[i] -= grad[3 * owner + d] * deriv[d];
+      }
     }
   }
 }

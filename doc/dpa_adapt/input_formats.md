@@ -2,19 +2,24 @@
 
 ## Use DeePMD systems
 
-Pass system directories or quoted globs. For example, `'datasets/qm9/gap/train/*'`
-selects the five training systems in `examples/`. A parent
-directory containing multiple systems needs the wildcard. Check the
-structures before fitting.
+Run these examples from a fresh copy of `examples/`. For fitting,
+prediction and validation, pass a system directory or quote a glob that
+matches system directories. For example, `'datasets/qm9/gap/train/*'`
+selects five training systems. For `data attach-labels`, pass the parent
+directory itself.
+
+Check the structures before fitting.
 
 ```sh
 dpa-adapt data validate --data 'datasets/qm9/gap/train/*' 'datasets/qm9/gap/test/*'
 ```
 
-The check reports nonfinite values, inconsistent frame counts, singular
-periodic cells and unusually large energies or forces. `--strict` also
-treats warnings as failures. Check custom label units and atom order
-against the calculation that produced the data.
+Validation checks coordinates, cells and any loaded energies and forces.
+It reports nonfinite values, inconsistent frame counts, singular periodic
+cells and unusually large energies or forces. `--strict` treats warnings
+as failures. Neither mode reads `gap.npy`. Check that file separately for
+one finite value per frame, frame order and units. Verify atom order
+against the original calculation.
 
 | File                          | Meaning                                                                                                  |
 | ----------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -28,7 +33,10 @@ A scalar label has shape `(n_frames,)` or `(n_frames, 1)`. A vector label
 has shape `(n_frames, task_dim)`. Store labels alongside the coordinates
 of the same set and in the same order. Multiple scalar labels can be
 fitted together with `--target-key homo,lumo` for `frozen_sklearn`.
-The prediction columns follow the requested order.
+Use a distinct name for each scalar. The prediction columns follow the
+requested order. Label names are plain file stems without the `.npy`
+suffix. Reserve structural fields such as `coord`, `box` and `stru_id`
+for the data reader.
 
 To attach labels to existing data, work on a copy. The following example
 uses the supplied training array in sorted system order. The command
@@ -52,9 +60,15 @@ parameters per frame. `aparam.npy` contains per-atom parameters in coordinate
 order. An omitted optional input uses the model default for that set.
 An explicit zero supplies a measured value.
 
+For unnamed elements, pass the data's zero-based element order to
+`fit`, `cv` and `extract-descriptors`, for example `--type-map O,H`.
+For fixed descriptors, names in the data take precedence over this list.
+
 To include context such as temperature in the downstream fit, set
-`--fparam-dim` to the column count of `set.*/fparam.npy`. Supply the same
-columns, units and order for training and prediction. Scikit-learn fits
+`--fparam-dim` to the column count of `set.*/fparam.npy` for `fit` and
+`cv`. The `extract-descriptors` command returns only the pooled features.
+Supply the same columns, units and order for training and prediction.
+Scikit-learn fits
 standardize them using the training systems. A neural property model
 passes them to the fitting network. For joint energy training a positive
 width must equal the source fitting network's `numb_fparam`.
@@ -64,13 +78,22 @@ width must equal the source fitting network's `numb_fparam`.
 Use `data convert` with a structure format supported by dpdata. For
 example, choose `--fmt vasp/poscar` for a POSCAR. A quoted input glob
 such as `'calcs/**/OUTCAR'` with `--fmt vasp/outcar` writes one system per
-file and a `manifest.json` listing successful and skipped inputs. Use
+file and a `manifest.json` listing successful and skipped inputs. Files
+in one directory must have distinct stems to keep their outputs separate. Use
 `--strict` to stop on a failed conversion.
 
+Choose an empty destination for each system. For structure files,
+`--overwrite` replaces existing `set.*` directories, type files and the
+batch manifest. This discards labels stored in those sets. Keep the input
+files outside the destination systems.
+
 For molecules, provide a CSV with one SMILES string and one scalar target
-per row. RDKit generates the three-dimensional structures. This example
-uses illustrative labels in eV. Replace them with measured or computed
-values before fitting.
+per row. The `--property-col` name must match exactly one header after
+trimming surrounding spaces and ignoring case. Supply one finite scalar
+per row in the desired units. The converter preserves its value. Set
+`--train-ratio` strictly between 0 and 1. RDKit generates the
+three-dimensional structures. Replace these illustrative labels in eV
+with measured or computed values before fitting.
 
 ```sh
 printf 'SMILES,gap\nCCO,1.5\nCN,2.0\n' > molecules.csv

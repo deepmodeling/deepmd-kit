@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""The Uni-Mol v1 pretraining head set, as a deepmd fitting.
+"""Uni-Mol v1 pretraining heads.
 
 Ported from Uni-Mol (https://github.com/deepmodeling/Uni-Mol) at commit 90f52c4,
 MIT licensed:
@@ -8,23 +8,24 @@ MIT licensed:
     This source code is licensed under the MIT license found in the LICENSE
     file in the root directory of that source tree.
 
-Three heads sit on the Uni-Mol backbone: the element head reads the node
-representation, the coordinate head reads the pair delta, and the distance head
-reads the pair representation. None of the three is reducible to a frame total
-and none is differentiated with respect to the coordinates, because this task
-denoises structures rather than predicting a potential energy surface.
-
-The distance head predicts a full row per atom, and upstream's objective counts
-the two virtual tokens among the columns, so the output is padded to
-``max_atoms + 2`` columns and the loss masks it back down.
+The element head reads node features, the coordinate head reads the pair
+update and the distance head reads the accumulated pair representation.
+Each distance row includes columns for both virtual tokens. The loss masks
+unused columns in the fixed output width of ``max_atoms + 2``.
 """
 
+from collections.abc import (
+    Callable,
+)
 from typing import (
     ClassVar,
 )
 
 import array_api_compat
 
+from deepmd.data.paths import (
+    DPPath,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -50,6 +51,9 @@ from deepmd.dpmodel.precision import (
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
+from deepmd.dpmodel.stats import (
+    DEFAULT_STAT_PROTECT,
+)
 
 
 @BaseFitting.register("unimol_pretrain")
@@ -67,10 +71,10 @@ class UniMolPretrainFitting(BaseFitting):
     attention_heads : int
         Width of the pair channel, which both pair-reading heads consume.
     max_atoms : int
-        Largest molecule accepted, which fixes the column count of the distance
-        head at ``max_atoms + 2``.
+        Maximum frame width in atoms. Applies only when ``dist_head`` is
+        enabled. The distance head predicts ``max_atoms + 2`` columns.
     activation_function : str
-        Activation of the heads; Uni-Mol uses the exact GELU.
+        Activation of the heads. Uni-Mol uses the exact GELU.
     mask_token_head : bool
         Build the element head.
     coord_head : bool
@@ -79,11 +83,20 @@ class UniMolPretrainFitting(BaseFitting):
         Build the distance head.
     precision : str
         Floating-point precision of the parameters.
-    seed : int, optional
+    seed : int or list[int], optional
         Random seed for initialization.
+    type_map : list[str], optional
+        Element names in model order.
+    mixed_types : bool, optional
+        Neighbor layout supplied by the model factory. All heads operate on
+        tokens independently of the neighbor layout.
+    layer_records : dict, optional
+        Serialized prediction heads supplied by :meth:`deserialize`.
     """
 
     output_kind: ClassVar[str] = "unimol_pretrain"
+    # Token logits and geometry predictions have no per-element offset.
+    calibrate_output = None
 
     _lm_head_cls = MaskLMHead
     _coord_head_cls = NonLinearHead
@@ -103,9 +116,11 @@ class UniMolPretrainFitting(BaseFitting):
         precision: str = "float64",
         seed: int | list[int] | None = None,
         type_map: list[str] | None = None,
-        **kwargs: float | str | bool,
+        *,
+        mixed_types: bool = True,
+        layer_records: dict | None = None,
     ) -> None:
-        del kwargs
+        del mixed_types
         self.type_map = list(type_map) if type_map is not None else None
         self.ntypes = ntypes
         self.dim_descrpt = dim_descrpt
@@ -114,6 +129,21 @@ class UniMolPretrainFitting(BaseFitting):
         self.max_atoms = max_atoms
         self.activation_function = activation_function
         self.precision = precision
+        if layer_records is not None:
+            logits = layer_records["lm_head"]
+            coord = layer_records["pair2coord_proj"]
+            dist = layer_records["dist_head_net"]
+            self.lm_head = (
+                None if logits is None else self._lm_head_cls.deserialize(logits)
+            )
+            self.pair2coord_proj = (
+                None if coord is None else self._coord_head_cls.deserialize(coord)
+            )
+            self.dist_head = (
+                None if dist is None else self._distance_head_cls.deserialize(dist)
+            )
+            return
+
         self.lm_head = (
             self._lm_head_cls(
                 dim_descrpt,
@@ -152,104 +182,37 @@ class UniMolPretrainFitting(BaseFitting):
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: object = None
     ) -> None:
-        """Adopt a new element list.
-
-        The heads are indexed by Uni-Mol token, not by deepmd type, so nothing
-        but the recorded names changes.
-        """
+        """Update the model type names while preserving token-indexed weights."""
         del model_with_new_type_stat
         self.type_map = list(type_map)
         self.ntypes = len(type_map)
 
-    def compute_input_stats(self, merged, stat_file_path=None, **kwargs) -> None:  # noqa: ANN001, ANN003
-        """No input statistics: the heads read a learned representation.
-
-        Nothing here is normalized against the training set, so there is
-        nothing to accumulate.
-        """
-
-    def get_dim_fparam(self) -> int:
-        """No frame parameters: the objective reads structure only."""
-        return 0
-
-    def get_dim_aparam(self) -> int:
-        """No atomic parameters."""
-        return 0
-
-    def has_default_fparam(self) -> bool:
-        """There are no frame parameters, so there is no default either."""
-        return False
-
-    def get_default_fparam(self):  # noqa: ANN201
-        """There are no frame parameters."""
-        return None
-
-    def get_sel_type(self) -> list[int]:
-        """Every element takes part in the objective."""
-        return []
-
-    def reinit_exclude(self, exclude_types: list[int] | None = None) -> None:
-        """Type exclusion is meaningless here: every atom is predicted."""
-        if exclude_types:
-            raise NotImplementedError(
-                "unimol_pretrain predicts every atom and does not support "
-                "excluded types"
-            )
+    def compute_input_stats(
+        self,
+        merged: Callable[[], list[dict]] | list[dict],
+        stat_file_path: DPPath | None = None,
+        *,
+        protection: float = DEFAULT_STAT_PROTECT,
+    ) -> None:
+        """The heads read learned features without dataset normalization."""
 
     def set_case_embd(self, case_idx: int) -> None:
         """Case embeddings are a multi-task feature this fitting does not use."""
         raise NotImplementedError("unimol_pretrain does not support case embeddings")
 
     def output_def(self) -> FittingOutputDef:
-        """Declare the three head outputs.
-
-        All three are per-atom, none reduces to a frame total, and none is
-        differentiated with respect to coordinates or cell.
-        """
+        """Declare the enabled atomic predictions and both norm regularizers."""
         variables = []
         if self.lm_head is not None:
-            variables.append(
-                OutputVariableDef(
-                    "token_logits",
-                    [self.n_token],
-                    reducible=False,
-                    r_differentiable=False,
-                    c_differentiable=False,
-                )
-            )
+            variables.append(OutputVariableDef("token_logits", [self.n_token]))
         if self.pair2coord_proj is not None:
-            variables.append(
-                OutputVariableDef(
-                    "coord_update",
-                    [3],
-                    reducible=False,
-                    r_differentiable=False,
-                    c_differentiable=False,
-                )
-            )
+            variables.append(OutputVariableDef("coord_update", [3]))
         if self.dist_head is not None:
-            variables.append(
-                OutputVariableDef(
-                    "pair_dist",
-                    [self.max_atoms + 2],
-                    reducible=False,
-                    r_differentiable=False,
-                    c_differentiable=False,
-                )
-            )
-        # The two regularisers are frame scalars, but only per-atom variables
-        # survive the atomic-output machinery, so each is broadcast over the
-        # local atoms and the loss averages it back with the real-atom mask.
+            variables.append(OutputVariableDef("pair_dist", [self.max_atoms + 2]))
+        # The atomic output interface carries each batch mean on every real
+        # atom row. The loss recovers it by averaging over those rows.
         for name in ("x_norm", "delta_pair_norm"):
-            variables.append(
-                OutputVariableDef(
-                    name,
-                    [1],
-                    reducible=False,
-                    r_differentiable=False,
-                    c_differentiable=False,
-                )
-            )
+            variables.append(OutputVariableDef(name, [1]))
         return FittingOutputDef(variables)
 
     def call(self, backbone: dict[str, Array]) -> dict[str, Array]:
@@ -264,16 +227,12 @@ class UniMolPretrainFitting(BaseFitting):
         Returns
         -------
         dict
-            ``token_logits`` and ``coord_update`` carry one row per local atom,
-            with the two virtual tokens dropped; ``pair_dist`` keeps the virtual
-            columns, padded out to ``max_atoms + 2``; the two norm regularisers
-            are passed through for the loss.
+            Each enabled head returns packed atom rows. ``pair_dist`` retains
+            both virtual columns and pads its last axis to ``max_atoms + 2``.
+            Both norm regularizers are broadcast over the atom rows.
         """
-        # The backbone hands its output back at the global precision, because
-        # its own forward is wrapped in ``cast_precision``. These heads may be
-        # configured at a different one, so the dictionary is cast here and the
-        # results cast back on the way out. ``cast_precision`` cannot do it: it
-        # casts arrays it is handed directly, and this argument is a dictionary.
+        # cast_precision handles direct array arguments. The token features
+        # arrive in a dictionary and may use a different precision from the heads.
         backbone = {
             kk: safe_cast_array(vv, "global", self.precision)
             for kk, vv in backbone.items()
@@ -309,10 +268,9 @@ class UniMolPretrainFitting(BaseFitting):
             width = self.max_atoms + 2
             if dist.shape[-1] > width:
                 raise ValueError(
-                    f"a frame of {nloc} atoms exceeds max_atoms={self.max_atoms}; "
-                    "the distance head declares a fixed width, so larger frames "
-                    "cannot be expressed. Convert the data with a matching "
-                    "max_atoms, or raise it here"
+                    f"Frame has {nloc} atom slots, exceeding "
+                    f"fitting_net.max_atoms={self.max_atoms}. "
+                    "Increase fitting_net.max_atoms or use smaller frames."
                 )
             pad = xp.zeros(
                 (nf, nloc, width - dist.shape[-1]),
@@ -357,16 +315,6 @@ class UniMolPretrainFitting(BaseFitting):
         check_version_compatibility(data.pop("@version"), 1, 1)
         data.pop("@class", None)
         data.pop("type", None)
-        parts = {
-            k: data.pop(k) for k in ("lm_head", "pair2coord_proj", "dist_head_net")
-        }
-        obj = cls(**data)
-        if parts["lm_head"] is not None:
-            obj.lm_head = cls._lm_head_cls.deserialize(parts["lm_head"])
-        if parts["pair2coord_proj"] is not None:
-            obj.pair2coord_proj = cls._coord_head_cls.deserialize(
-                parts["pair2coord_proj"]
-            )
-        if parts["dist_head_net"] is not None:
-            obj.dist_head = cls._distance_head_cls.deserialize(parts["dist_head_net"])
-        return obj
+        names = ("lm_head", "pair2coord_proj", "dist_head_net")
+        records = {name: data.pop(name) for name in names}
+        return cls(**data, layer_records=records)

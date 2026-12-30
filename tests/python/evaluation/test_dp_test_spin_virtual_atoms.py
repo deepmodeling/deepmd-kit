@@ -24,11 +24,15 @@ from deepmd.evaluation.reduction import (
     merge_weighted_errors,
 )
 
+from .predictions import (
+    predict_columns,
+)
+
 
 def test_spin_force_selection(tmp_path: Path) -> None:
     """Independent missing labels, padding and spin masks survive uneven chunks."""
     types = np.array([[0, -1, 1], [1, 0, 2], [0, 1, -1], [-1, -1, -1]])
-    nframes, natoms = types.shape
+    nframes = len(types)
     valid = types >= 0
     # The model includes padding in its magnetic mask. Physical and magnetic
     # validity must both hold before a component enters an error sum.
@@ -43,6 +47,7 @@ def test_spin_force_selection(tmp_path: Path) -> None:
     }
     labels = {
         "type": types,
+        "coord": np.zeros_like(force),
         "spin": np.zeros_like(force),
         "energy": np.zeros((nframes, 1)),
         "virial": np.zeros((nframes, 9)),
@@ -52,21 +57,33 @@ def test_spin_force_selection(tmp_path: Path) -> None:
         "find_force_mag": np.array([False, True, True, True]),
     }
 
-    def evaluate(rows: slice, detail: str | None = None) -> dict:
+    def evaluate(rows: slice, expected: set[str], detail: Path | None = None) -> dict:
         batch = {key: value[rows] for key, value in labels.items()}
         outputs = {key: value[rows] for key, value in predictions.items()}
-        tester = EnergyTester(predict=lambda *args, **kwargs: outputs, has_spin=True)
+
+        tester = EnergyTester(
+            predict=predict_columns(outputs, expected),
+            has_spin=True,
+            available_outputs=frozenset(outputs),
+        )
         sums = tester.evaluate_chunk(
-            SimpleNamespace(pbc=False), batch, ChunkContext("spin", detail)
+            SimpleNamespace(pbc=False, mixed_type=True),
+            batch,
+            ChunkContext("spin", detail),
         )
         validation = SPIN_FULL_VALIDATION_PROFILE.compute_system_metrics(
-            outputs, batch, natoms, has_pbc=False
+            outputs, batch, has_pbc=False
         )
         assert validation == sums
         return sums
 
-    full = evaluate(slice(None), str(tmp_path / "spin"))
-    split = [evaluate(slice(1)), evaluate(slice(1, 3)), evaluate(slice(3, 4))]
+    full = evaluate(slice(None), set(predictions), tmp_path / "spin")
+    both = {"force", "force_mag", "mask_mag"}
+    split = [
+        evaluate(slice(1), {"force"}),
+        evaluate(slice(1, 3), both),
+        evaluate(slice(3, 4), both),
+    ]
     assert split[0].keys() == {"mae_fr", "rmse_fr"}
     assert split[-1] == {}
     for actual in (merge_weighted_errors([full]), merge_weighted_errors(split)):
@@ -96,7 +113,7 @@ def test_spin_force_selection(tmp_path: Path) -> None:
 
 
 def test_spin_fixed_types_without_magnetic_sites() -> None:
-    """Broadcast a fixed type row and omit magnetic errors on excluded sites."""
+    """Identical type rows omit magnetic errors on excluded sites."""
     result = SPIN_FULL_VALIDATION_PROFILE.compute_system_metrics(
         {
             "force": np.ones((2, 2, 3)),
@@ -104,13 +121,12 @@ def test_spin_fixed_types_without_magnetic_sites() -> None:
             "mask_mag": np.array([[False, True], [False, True]]),
         },
         {
-            "type": np.array([1, -1]),
+            "type": np.array([[1, -1], [1, -1]]),
             "force": np.zeros((2, 2, 3)),
             "force_mag": np.zeros((2, 2, 3)),
             "find_force": True,
             "find_force_mag": True,
         },
-        natoms=2,
         has_pbc=False,
     )
     assert merge_weighted_errors([result]) == {"mae_fr": (1, 6), "rmse_fr": (1, 6)}
@@ -122,6 +138,5 @@ def test_spin_missing_magnetic_arrays_still_raises() -> None:
         SPIN_FULL_VALIDATION_PROFILE.compute_system_metrics(
             {"force": np.zeros((1, 6))},
             {"type": np.array([[0, -1]]), "find_force_mag": 1.0},
-            natoms=2,
             has_pbc=False,
         )

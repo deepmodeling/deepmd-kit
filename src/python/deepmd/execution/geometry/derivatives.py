@@ -23,8 +23,6 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     PairGraph,
     edge_force_virial,
-    frame_id_from_n_node,
-    segment_sum,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
@@ -45,26 +43,15 @@ from deepmd.execution.geometry.virial import (
     coordinate_force_virial,
 )
 from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
     fused_operators_enabled,
-    triton_infer_level,
-    use_cutile_infer,
-)
-from deepmd.execution.kernels.graph.edge_force_virial import (
-    edge_force_virial as fused_edge_force_virial,
 )
 from deepmd.execution.kernels.graph.edge_force_virial import (
     frame_scalar_sum,
     frame_scalar_sum_available,
-)
-from deepmd.execution.kernels.graph.edge_force_virial import (
-    op_available as fused_scatter_available,
+    try_csr_force_virial,
 )
 from deepmd.execution.runtime import (
     env,
-)
-from deepmd.execution.runtime.device import (
-    is_nvidia,
 )
 
 
@@ -122,7 +109,6 @@ def edge_energy_deriv(
     compute_virial: bool = True,
     do_atomic_virial: bool = False,
     create_graph: bool = False,
-    force_precision: torch.dtype | None = None,
     topologies: Sequence[PairGraph | KGrid | MeshGrid] = (),
     node_mask: torch.Tensor | None = None,
     spin_leaf: torch.Tensor | None = None,
@@ -143,24 +129,21 @@ def edge_energy_deriv(
     Parameters
     ----------
     energy
-        the reduced per-frame energy to differentiate. ``(nf,)`` (or scalar).
+        Reduced energy with shape (nf,) or a scalar.
     graph
         Geometry and ownership of the batch. The energy depends on the
         displacement leaf ``graph.edge_vec`` with shape (E, 3). Selected
         images retain their strain displacements in ``graph.selection``.
     node_capacity
-        Static node-axis size ``N``.  ``None`` (eager default) falls back to
-        ``int(n_node.sum())``.  Pass a static value (e.g. ``atype.shape[0]``)
-        to keep this function trace-safe under ``make_fx``/``torch.export``.
+        Node-axis length N, defaulting to the sum of the frame counts.
+        Supply the symbolic input extent during tracing to avoid reading
+        a tensor value on the host.
     compute_virial
         Whether to differentiate cell strain and assemble virials.
     do_atomic_virial
-        whether to materialize the per-atom virial (else ``None`` is returned).
+        Whether to materialize the per-atom virial.
     create_graph
         Whether to retain derivatives of the force for training or curvature.
-    force_precision
-        Optional scatter precision for first-order inference. A retained
-        derivative uses the precision of the displacement leaf.
     topologies
         Topologies on the same node axis whose ``LEAVES`` are further
         autograd leaves of ``energy``.
@@ -183,13 +166,11 @@ def edge_energy_deriv(
         (N, 3) gradient of ``energy`` with respect to ``spin_leaf``, or
         ``None`` without it.
     """
-    edge_vec, edge_index, edge_mask = graph.edge_vec, graph.edge_index, graph.edge_mask
-    n_node, selection = graph.n_node, graph.selection
-    destination_order = graph.destination_order
-    destination_row_ptr = graph.destination_row_ptr
-    source_order, source_row_ptr = graph.source_order, graph.source_row_ptr
+    edge_vec, n_node, selection = graph.edge_vec, graph.n_node, graph.selection
     if do_atomic_virial and not compute_virial:
         raise ValueError("Atomic virials require compute_virial=True")
+    if node_capacity is None:
+        node_capacity = int(n_node.sum())
     topologies, leaves = active_topology_leaves(
         topologies, compute_virial=compute_virial
     )
@@ -206,88 +187,33 @@ def edge_energy_deriv(
         if selection.displacements is not None:
             edge_vec = selection.displacements
             g_e = g_e.to(edge_vec.dtype)
-            force_precision = edge_vec.dtype
         virial_precision = env.GLOBAL_PT_ENER_FLOAT_PRECISION
     correction = project(g_e) if do_atomic_virial and project is not None else None
-    if (
-        force_precision is not None
-        and not create_graph
-        and g_e.dtype != force_precision
-    ):
-        g_e = g_e.to(force_precision)
-        if compute_virial:
-            edge_vec = edge_vec.to(force_precision)
-    # Fused CSR kernels use the same gradient and dtype for both reductions.
-    # Ranked graphs omit same-owner edges from forces but keep their virials.
-    use_csr = (
-        compute_virial
-        and not create_graph
-        and selection is None
-        and (destination_order is not None or graph.destination_sorted)
-        and destination_row_ptr is not None
-        and source_order is not None
-        and source_row_ptr is not None
-    )
-    if use_csr and graph.destination_sorted:
-        destination_order = edge_index.new_empty(0)
-    nv_csr = use_csr and is_nvidia(backend_device_type())
-    use_cutile_assembly = nv_csr and g_e.is_cuda and use_cutile_infer()
-    if use_csr and fused_operators_enabled() and fused_scatter_available():
-        n_cap = node_capacity if node_capacity is not None else int(n_node.sum())
-        force, atom_virial, virial, _ = fused_edge_force_virial(
+    # Ranked graphs cancel same-owner images in the force scatter while
+    # retaining their strain contributions. Higher derivatives require the
+    # differentiable array operations.
+    assembled = None
+    if compute_virial and not create_graph and selection is None:
+        assembled = try_csr_force_virial(
             g_e,
             edge_vec,
-            edge_index,
-            edge_mask,
-            destination_order,
-            destination_row_ptr,
-            source_order,
-            source_row_ptr,
-            n_node,
-            edge_vec.new_empty(0),
-            n_cap,
-            do_atomic_virial,
+            graph,
+            node_capacity=node_capacity,
+            do_atomic_virial=do_atomic_virial,
         )
-    elif nv_csr and (triton_infer_level() >= 1 or use_cutile_assembly):
-        # Inference: assemble force and per-atom virial with two CSR segment
-        # reductions instead of three ``index_add`` scatters (which serialize
-        # on colliding edges) and a materialized ``(E, 9)`` outer product. The
-        # graph already owns both stable endpoint views, so no topology sort is
-        # repeated here.
-        if use_cutile_assembly:
-            from deepmd.execution.kernels.graph.gpu.nv.cutile_force import (
-                edge_force_assembly,
-            )
-        else:
-            from deepmd.execution.kernels.graph.gpu.nv.triton_force import (
-                edge_force_assembly,
-            )
-
-        g = torch.where(edge_mask[:, None], g_e, torch.zeros_like(g_e))
-        force, atom_virial_flat = edge_force_assembly(
-            g.contiguous(),
-            edge_vec.detach().contiguous(),
-            destination_order,
-            destination_row_ptr,
-            source_order,
-            source_row_ptr,
-        )
-        atom_virial = atom_virial_flat.reshape(-1, 3, 3)
-        n_cap = node_capacity if node_capacity is not None else force.shape[0]
-        frame_id = frame_id_from_n_node(n_node, n_cap)
-        virial = segment_sum(atom_virial, frame_id, n_node.shape[0])
-    else:
-        force, atom_virial, virial = edge_force_virial(
+    if assembled is None:
+        assembled = edge_force_virial(
             g_e,
             edge_vec,
-            edge_index,
-            edge_mask,
+            graph.edge_index,
+            graph.edge_mask,
             n_node,
             node_capacity=node_capacity,
             compute_virial=compute_virial,
             virial_precision=virial_precision,
             ignore_self_force=selection is not None,
         )
+    force, atom_virial, virial = assembled
     if correction is not None:
         assert atom_virial is not None
         atom_virial = atom_virial + correction.to(atom_virial.dtype)
@@ -323,7 +249,6 @@ def fit_output_to_model_output_graph(
     mask: torch.Tensor | None = None,
     node_capacity: int | None = None,
     n_local: torch.Tensor | None = None,
-    force_precision: torch.dtype | None = None,
     spin_leaf: torch.Tensor | None = None,
     topologies: dict[str, PairGraph | KGrid | MeshGrid] | None = None,
     *,
@@ -362,8 +287,6 @@ def fit_output_to_model_output_graph(
         symbol preserves this bound across exported graphs of different sizes.
     n_local
         Optional override for the owned prefix length of each frame.
-    force_precision
-        Scatter precision for first-order inference.
     spin_leaf
         Magnetic moments with shape (N, 3) for a magnetic force request.
     topologies
@@ -408,10 +331,10 @@ def fit_output_to_model_output_graph(
     use_scalar_sum = (
         not force_graph and fused_operators_enabled() and frame_scalar_sum_available()
     )
-    # The atomic model zeroes non-owned rows after calibration.
-    # Raw fitting rows and explicit ownership overrides still require it.
-    if n_local is None and (mask is not None or "mask" not in fit_ret):
-        n_local = graph.n_local
+    site_centered = graph.coord is not None or coordinate_virial is not None
+    moment_rows: dict[str, torch.Tensor] | None = (
+        {} if do_atomic_virial and site_centered else None
+    )
     model_ret = reduce_atomic_outputs(
         fit_ret,
         fit_output_def,
@@ -419,16 +342,20 @@ def fit_output_to_model_output_graph(
         mask=mask,
         node_capacity=n,
         n_local=n_local,
+        graph_n_local=graph.n_local,
         scalar_sum=frame_scalar_sum if use_scalar_sum else None,
+        moment_rows=moment_rows,
     )
-    for name, field in fit_output_def.get_data().items():
+    for name, field in fit_output_def.items():
         if not field.reducible or not field.r_differentiable:
             continue
-        atomic = fit_ret[name]
         project = hvp_probes is not None and name == "energy"
         hessian = hessian_layout is not None and (field.r_hessian or name == "energy")
         virial = compute_virial and field.c_differentiable
         atomic_virial = virial and do_atomic_virial
+        atomic = (
+            moment_rows[name] if atomic_virial and moment_rows is not None else None
+        )
         spatial = compute_force or virial or hessian or project
         if not spatial and spin_leaf is None:
             continue
@@ -457,7 +384,7 @@ def fit_output_to_model_output_graph(
                     graph.coord,
                     n_node,
                     atomic=atomic.reshape(n, field.size)[:, column]
-                    if atomic_virial
+                    if atomic is not None
                     else None,
                     compute_virial=virial,
                     create_graph=force_graph,
@@ -471,7 +398,6 @@ def fit_output_to_model_output_graph(
                     compute_virial=virial,
                     do_atomic_virial=atomic_virial,
                     create_graph=force_graph,
-                    force_precision=force_precision,
                     topologies=geometry,
                     node_mask=mask if mask is not None else fit_ret.get("mask"),
                     spin_leaf=spin_leaf,
@@ -482,7 +408,7 @@ def fit_output_to_model_output_graph(
                         intensive=field.intensive,
                         create_graph=force_graph,
                     )
-                    if atomic_virial and coordinate_virial is not None
+                    if atomic is not None and coordinate_virial is not None
                     else None,
                 )
             if compute_force:

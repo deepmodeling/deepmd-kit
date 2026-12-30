@@ -267,12 +267,12 @@ def unflatten_topologies(
 
 
 def cast_topology_geometry(topology: Topology, dtype: Any) -> Topology:
-    """A copy of a topology with its geometry fields cast to ``dtype``."""
+    """Cast geometry fields to ``dtype``, sharing arrays of the requested precision."""
     xp = array_api_compat.array_namespace(getattr(topology, topology.GEOMETRY[0]))
     return dataclasses.replace(
         topology,
         **{
-            name: xp.astype(getattr(topology, name), dtype)
+            name: xp.astype(getattr(topology, name), dtype, copy=False)
             for name in topology.GEOMETRY
         },
     )

@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
+from collections.abc import (
+    Iterable,
+)
+
 import array_api_compat
 import numpy as np
 
@@ -23,6 +27,29 @@ def _type_table(table: np.ndarray, like: Array | None) -> Array:
     return xp.asarray(table, device=array_api_compat.device(like))
 
 
+def _check_type(index: int, ntypes: int) -> None:
+    if (
+        not isinstance(index, (int, np.integer))
+        or isinstance(index, bool)
+        or not 0 <= index < ntypes
+    ):
+        raise ValueError(
+            f"Excluded type must be an integer in [0, {ntypes}), got {index!r}"
+        )
+
+
+def pair_keep_table(
+    ntypes: int, exclude_types: Iterable[tuple[int, int]]
+) -> np.ndarray:
+    """Return a symmetric boolean table of allowed type pairs."""
+    keep = np.ones((ntypes, ntypes), dtype=bool)
+    for first, second in exclude_types:
+        _check_type(first, ntypes)
+        _check_type(second, ntypes)
+        keep[first, second] = keep[second, first] = False
+    return keep
+
+
 class AtomExcludeMask(NativeOP):
     """Look up the keep mask for each atom type."""
 
@@ -31,26 +58,32 @@ class AtomExcludeMask(NativeOP):
     def __init__(
         self,
         ntypes: int,
-        exclude_types: list[int] = [],
+        exclude_types: Iterable[int] = (),
         *,
         like: Array | None = None,
     ) -> None:
         self.reinit(ntypes, exclude_types, like=like)
 
     def reinit(
-        self, ntypes: int, exclude_types: list[int], *, like: Array | None = None
+        self,
+        ntypes: int,
+        exclude_types: Iterable[int],
+        *,
+        like: Array | None = None,
     ) -> None:
         """Rebuild the table on its current device or the device of ``like``."""
-        self.ntypes = ntypes
-        self.exclude_types = list(exclude_types)
-        type_mask = np.array(
-            [1 if tt_i not in self.exclude_types else 0 for tt_i in range(ntypes)],
-            dtype=np.int32,
-        )
+        excluded = tuple(exclude_types)
+        type_mask = np.ones(ntypes, dtype=np.int32)
+        for index in excluded:
+            _check_type(index, ntypes)
+            type_mask[index] = 0
         set_buffer(self, "type_mask", _type_table(type_mask, like))
+        self.ntypes = ntypes
+        self._exclude_types = excluded
 
     def get_exclude_types(self) -> list[int]:
-        return self.exclude_types
+        """Return a copy of the configured excluded atom types."""
+        return list(self._exclude_types)
 
     def get_type_mask(self) -> Array:
         return self.type_mask
@@ -84,7 +117,7 @@ class PairExcludeMask(NativeOP):
     def __init__(
         self,
         ntypes: int,
-        exclude_types: list[tuple[int, int]] = [],
+        exclude_types: Iterable[tuple[int, int]] = (),
         *,
         like: Array | None = None,
     ) -> None:
@@ -93,32 +126,46 @@ class PairExcludeMask(NativeOP):
     def reinit(
         self,
         ntypes: int,
-        exclude_types: list[tuple[int, int]],
+        exclude_types: Iterable[tuple[int, int]],
         *,
         like: Array | None = None,
     ) -> None:
         """Rebuild both type axes without replacing the exclusion module."""
+        ordered = tuple((i, j) for i, j in exclude_types)
+        # Only real types can be excluded. The final row and column of
+        # the stored table represent the padding type of vacant slots.
+        table = np.ones((ntypes + 1, ntypes + 1), dtype=np.int32)
+        table[:ntypes, :ntypes] = pair_keep_table(ntypes, ordered)
+        set_buffer(self, "type_mask", _type_table(table.reshape(-1), like))
         self.ntypes = ntypes
-        self.exclude_types = set()
-        for tt in exclude_types:
-            assert len(tt) == 2
-            self.exclude_types.add((tt[0], tt[1]))
-            self.exclude_types.add((tt[1], tt[0]))
-        # The final row and column represent the padding type of empty slots.
-        type_mask = np.array(
-            [
-                [
-                    1 if (tt_i, tt_j) not in self.exclude_types else 0
-                    for tt_i in range(ntypes + 1)
-                ]
-                for tt_j in range(ntypes + 1)
-            ],
-            dtype=np.int32,
+        self._ordered_pairs = ordered
+        self._exclude_types = frozenset(
+            pair for i, j in ordered for pair in ((i, j), (j, i))
         )
-        set_buffer(self, "type_mask", _type_table(type_mask.reshape(-1), like))
+
+    @property
+    def ordered_pairs(self) -> list[tuple[int, int]]:
+        """Return the configured exclusions in input order for serialization."""
+        return list(self._ordered_pairs)
+
+    @property
+    def table(self) -> Array:
+        """View the keep mask on both type axes, including the padding type."""
+        xp = array_api_compat.array_namespace(self.type_mask)
+        return xp.reshape(self.type_mask, (self.ntypes + 1, self.ntypes + 1))
 
     def get_exclude_types(self) -> set[tuple[int, int]]:
-        return self.exclude_types
+        """Return both directions of each excluded pair."""
+        return set(self._exclude_types)
+
+    def _lookup(self, center: Array, neighbor: Array) -> Array:
+        xp = array_api_compat.array_namespace(center)
+        index = center * (self.ntypes + 1) + neighbor
+        table = xp_asarray_nodetach(
+            xp, self.type_mask, device=array_api_compat.device(center)
+        )
+        values = xp.take(table, xp.reshape(index, (-1,)), axis=0)
+        return xp.reshape(values, index.shape)
 
     def call(self, nlist: Array, atype_ext: Array) -> Array:
         """Return the keep mask for dense neighbor rows.
@@ -137,7 +184,7 @@ class PairExcludeMask(NativeOP):
             pairs and one for all other pairs.
         """
         xp = array_api_compat.array_namespace(nlist, atype_ext)
-        if len(self.exclude_types) == 0:
+        if not self._exclude_types:
             return xp.ones_like(nlist, dtype=xp.int32)
         nf, nloc, nnei = nlist.shape
         nall = atype_ext.shape[1]
@@ -154,23 +201,14 @@ class PairExcludeMask(NativeOP):
             ],
             axis=-1,
         )
-        type_i = xp.reshape(xp_take_first_n(atype_ext, 1, nloc), (nf, nloc)) * (
-            self.ntypes + 1
-        )
+        type_i = xp_take_first_n(atype_ext, 1, nloc)
         nlist_for_type = xp.where(nlist == -1, xp.full_like(nlist, nall), nlist)
-        # Gather neighbor types using xp_take_along_axis along axis=1.
-        # This avoids flat (nf*(nall+1),) indexing that creates Ne(nall, nloc)
-        # constraints in torch.export, breaking NoPbc (nall == nloc).
+        # Per-frame gathers keep nall == nloc valid in exported nonperiodic
+        # graphs without a symbolic constraint between the two widths.
         nlist_for_gather = xp.reshape(nlist_for_type, (nf, nloc * nnei))
         type_j = xp_take_along_axis(ae, nlist_for_gather, axis=1)
         type_j = xp.reshape(type_j, (nf, nloc, nnei))
-        type_ij = type_i[:, :, None] + type_j
-        table = xp_asarray_nodetach(
-            xp, self.type_mask, device=array_api_compat.device(nlist)
-        )
-        return xp.reshape(
-            xp.take(table, xp.reshape(type_ij, (-1,)), axis=0), nlist.shape
-        )
+        return self._lookup(type_i[:, :, None], type_j)
 
     def build_edge_exclude_mask(self, edge_index: Array, atype: Array) -> Array:
         """Graph-native pair exclusion: per-edge keep mask (1 keep, 0 exclude).
@@ -189,7 +227,7 @@ class PairExcludeMask(NativeOP):
 
         """
         xp = array_api_compat.array_namespace(atype)
-        if len(self.exclude_types) == 0:
+        if not self._exclude_types:
             return xp.ones(
                 (edge_index.shape[1],),
                 dtype=xp.int32,
@@ -197,11 +235,7 @@ class PairExcludeMask(NativeOP):
             )
         src_t = xp.take(atype, edge_index[0, :], axis=0)
         dst_t = xp.take(atype, edge_index[1, :], axis=0)
-        type_ij = dst_t * (self.ntypes + 1) + src_t
-        table = xp_asarray_nodetach(
-            xp, self.type_mask, device=array_api_compat.device(atype)
-        )
-        return xp.take(table, type_ij, axis=0)
+        return self._lookup(dst_t, src_t)
 
     def __contains__(self, item: tuple[int, int]) -> bool:
-        return item in self.exclude_types
+        return item in self._exclude_types

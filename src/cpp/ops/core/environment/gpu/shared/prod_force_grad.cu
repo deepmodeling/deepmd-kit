@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "device.h"
 #include "prod_force_grad.h"
+#include "utilities.h"
 
 namespace {
-
-template <typename FPTYPE>
-__device__ inline FPTYPE dev_dot(const FPTYPE* arr1, const FPTYPE* arr2) {
-  return arr1[0] * arr2[0] + arr1[1] * arr2[1] + arr1[2] * arr2[2];
-}
 
 template <typename FPTYPE>
 __global__ void force_grad_wrt_center_atom(FPTYPE* grad_net,
@@ -23,7 +19,7 @@ __global__ void force_grad_wrt_center_atom(FPTYPE* grad_net,
   __syncthreads();
   unsigned int descrpt_idx = blockIdx.y * blockDim.x + tid;
   if (descrpt_idx < ndescrpt) {
-    grad_net[center_idx * ndescrpt + descrpt_idx] -= dev_dot(
+    grad_net[center_idx * ndescrpt + descrpt_idx] -= deepmd::dot3(
         grad_one, env_deriv + center_idx * ndescrpt * 3 + descrpt_idx * 3);
   }
 }
@@ -50,7 +46,7 @@ __global__ void force_grad_wrt_neighbors(T* grad_net,
   }
   const int_64 a = slot * Components + threadIdx.y;
   const int_64 neighbor = row / nloc * nloc + j;
-  grad_net[a] += dev_dot(grad + neighbor * 3, env_deriv + a * 3);
+  grad_net[a] += deepmd::dot3(grad + neighbor * 3, env_deriv + a * 3);
 }
 
 template <int Components, typename FPTYPE>

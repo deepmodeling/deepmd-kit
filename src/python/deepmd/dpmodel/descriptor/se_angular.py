@@ -37,6 +37,17 @@ class AngularRows(NamedTuple):
     index: Array | None
 
 
+def angular_terms(dot: Array, embedding: Array) -> Array:
+    """Weight embeddings at the precision of the unnormalized pair sum.
+
+    A single center with 256 slots has 65,536 ordered pairs. Products and
+    their sum can exceed the half-precision range before normalization.
+    """
+    xp = array_api_compat.array_namespace(dot)
+    dtype = xp.result_type(dot.dtype, xp.float32)
+    return xp.astype(dot, dtype, copy=False) * embedding
+
+
 class AngularPairs(NamedTuple):
     """Ordered pairs of angular rows with a common center."""
 
@@ -48,17 +59,11 @@ class AngularPairs(NamedTuple):
 
     def reduce(self, embedding: Array, n_nodes: int) -> Array:
         """Sum the dot-product weighted embeddings at each center."""
-        # Each pair contributes at the embedding precision. A run of 256
-        # vacant rows represents 65,536 ordered pairs, so both the count
-        # and the accumulation require at least float32.
-        values = self.dot * embedding
+        values = angular_terms(self.dot, embedding)
         xp = array_api_compat.array_namespace(values)
-        dtype = values.dtype
-        values = xp.astype(values, xp.result_type(dtype, xp.float32), copy=False)
         if self.multiplicity is not None:
             values = values * xp.astype(self.multiplicity[:, None], values.dtype)
-        total = segment_sum(values, self.dst, n_nodes)
-        return xp.astype(total, dtype, copy=False)
+        return segment_sum(values, self.dst, n_nodes)
 
 
 def has_angular_mean(mean: Array) -> bool:

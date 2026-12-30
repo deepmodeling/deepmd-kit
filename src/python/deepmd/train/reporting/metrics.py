@@ -3,7 +3,6 @@
 
 from collections.abc import (
     Mapping,
-    Sequence,
 )
 from typing import (
     TYPE_CHECKING,
@@ -11,6 +10,7 @@ from typing import (
 )
 
 from deepmd.evaluation.reduction import (
+    Diagnostic,
     WeightedMetrics,
     accumulate_weighted,
     has_labels,
@@ -26,23 +26,46 @@ from deepmd.train.loss.reduction import (
 if TYPE_CHECKING:
     import torch
 
-MetricLabels = Mapping[str, tuple[str, ...]]
+
+MetricResults = dict[str, tuple[float, float]]
 
 
-def metric_available(
-    fields: MetricLabels, name: str, labels: Mapping[str, Any] | None
-) -> Any:
-    """Return the label availability for one diagnostic on the batch device."""
-    required = fields.get(name)
-    if required and labels is not None:
-        return has_labels(label_frames(labels, *required))
-    return True
+def metric_availability(
+    fields: Mapping[str, Diagnostic], labels: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Count a training objective only if at least one term has observations."""
+    if labels is None:
+        return dict.fromkeys(fields, True)
+    available = {
+        name: has_labels(label_frames(labels, *field.labels))
+        for name, field in fields.items()
+        if field.sample != "objective"
+    }
+    if len(available) != len(fields):
+        # Device flags stay on the batch stream until the display boundary.
+        observed = False
+        for valid in available.values():
+            observed = observed | valid
+        for name, field in fields.items():
+            if field.sample == "objective":
+                available[name] = observed
+    return available
 
 
-def _mean(total: Any, count: Any) -> float:
-    """Convert device scalars only at the display boundary."""
-    weight = int(count)
-    return float(total) / weight if weight else float("nan")
+def metric_values(metrics: Mapping[str, tuple[float, float]]) -> dict[str, float]:
+    """Extract display values from weighted metric results."""
+    return {name: value for name, (value, _) in metrics.items()}
+
+
+def observed_metrics(metrics: Mapping[str, tuple[float, float]]) -> dict[str, float]:
+    """Extract values for metrics with at least one effective observation."""
+    return {name: value for name, (value, count) in metrics.items() if count > 0}
+
+
+def _metric_result(total: Any, count: Any) -> tuple[float, float]:
+    """Convert device scalars to a mean and effective count at display."""
+    weight = float(count)
+    return (float(total) / weight if weight else float("nan")), weight
 
 
 class TrainingMetricAccumulator:
@@ -54,10 +77,8 @@ class TrainingMetricAccumulator:
 
     Parameters
     ----------
-    metric_names : Mapping[str, Sequence[str]]
-        Display metric names for each task, excluding internal loss terms.
-    metric_labels : Mapping[str, MetricLabels], optional
-        Optional fields required by each metric of each task.
+    metrics : Mapping[str, Mapping[str, Diagnostic]]
+        Each task's diagnostics in the order declared by its loss.
     disp_freq : int, optional
         Display interval in training steps. Changing the interval starts
         a fresh accumulation window on restart.
@@ -65,18 +86,16 @@ class TrainingMetricAccumulator:
 
     def __init__(
         self,
-        metric_names: Mapping[str, Sequence[str]],
-        metric_labels: Mapping[str, MetricLabels] | None = None,
+        metrics: Mapping[str, Mapping[str, Diagnostic]],
         *,
         disp_freq: int | None = None,
     ) -> None:
         self._disp_freq = disp_freq
-        self._labels = metric_labels or {}
+        self._metrics = metrics
         self._totals: dict[str, dict[str, tuple[Any, Any]]] = {
-            task: dict.fromkeys(sorted(names), (0.0, 0))
-            for task, names in metric_names.items()
+            task: dict.fromkeys(names, (0.0, 0)) for task, names in metrics.items()
         }
-        self._counts = dict.fromkeys(metric_names, 0)
+        self._counts = dict.fromkeys(metrics, 0)
 
     def add(
         self,
@@ -96,9 +115,9 @@ class TrainingMetricAccumulator:
             raise ValueError(
                 f"Undeclared display metrics for task {task_key!r}: {sorted(unknown)}"
             )
-        fields = self._labels.get(task_key, {})
+        available = metric_availability(self._metrics[task_key], labels)
         for name, previous in totals.items():
-            weight = metric_available(fields, name, labels)
+            weight = available[name]
             value = metrics.get(name, float("nan"))
             totals[name] = accumulate_weighted(previous, value, weight)
         self._counts[task_key] += 1
@@ -107,9 +126,18 @@ class TrainingMetricAccumulator:
         """Return the number of recorded optimizer steps for one task."""
         return self._counts[task_key]
 
-    def average(self, task_key: str) -> dict[str, float]:
-        """Return interval averages, or NaN for every unsampled metric."""
-        return {name: _mean(*pair) for name, pair in self._totals[task_key].items()}
+    def result(self, task_key: str) -> MetricResults:
+        """Return interval averages and observed step counts for one task."""
+        return {
+            name: _metric_result(*pair) for name, pair in self._totals[task_key].items()
+        }
+
+    def _definitions(self, task: str) -> dict[str, tuple]:
+        """Store primitive values readable by the checkpoint tensor loader."""
+        return {
+            name: (field.sample, field.labels, field.convention)
+            for name, field in self._metrics[task].items()
+        }
 
     def state_dict(self) -> dict[str, Any]:
         """Snapshot pending sums, label counts and successful updates."""
@@ -118,7 +146,13 @@ class TrainingMetricAccumulator:
             for key, count in self._counts.items()
             if count
         }
-        return {"disp_freq": self._disp_freq, "tasks": tasks} if tasks else {}
+        if not tasks:
+            return {}
+        return {
+            "disp_freq": self._disp_freq,
+            "tasks": tasks,
+            "definitions": {task: self._definitions(task) for task in tasks},
+        }
 
     def load_state_dict(
         self, state: Mapping[str, Any], *, device: "torch.device"
@@ -134,11 +168,15 @@ class TrainingMetricAccumulator:
         for key, (steps, totals) in state["tasks"].items():
             if key not in self._totals or totals.keys() != self._totals[key].keys():
                 continue
+            if "definitions" in state and state["definitions"][
+                key
+            ] != self._definitions(key):
+                continue
             self._counts[key] = steps
-            self._totals[key] = {
-                name: (local(total), local(count))
-                for name, (total, count) in totals.items()
-            }
+            # A saved window may list the same diagnostics in a different order.
+            for name in self._totals[key]:
+                total, count = totals[name]
+                self._totals[key][name] = (local(total), local(count))
 
     def reset(self) -> None:
         """Clear interval values and counts while preserving metric names."""
@@ -208,6 +246,6 @@ class ValidationMetricAccumulator:
             weight = weights[name] if name in weights else (atoms * supervised).sum()
             self._errors.add(name, value, weight)
 
-    def average(self) -> dict[str, float]:
-        """Return validation metrics, including NaN for unobserved labels."""
-        return {name: pair[0] for name, pair in self._errors.result().items()}
+    def result(self) -> MetricResults:
+        """Return pooled validation metrics with their effective sample counts."""
+        return self._errors.result()

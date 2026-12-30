@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
+from typing import (
+    Any,
+)
+
 import array_api_compat
 
 from deepmd.config.loss import (
@@ -32,13 +36,8 @@ from deepmd.train.loss.reduction import (
 class PropertyLoss(Loss):
     r"""Loss on property predictions.
 
-    Except for MAPE, the residual is evaluated in normalized property space,
-
-    .. math::
-
-       e_k=\frac{y_k-\hat y_k}{s_k}.
-
-    Extensive properties are first divided by the number of real atoms.
+    Residuals use label units unless explicit scales are supplied.
+    Extensive properties are first divided by the number of included atoms.
     ``smooth_mae`` uses
 
     .. math::
@@ -66,12 +65,21 @@ class PropertyLoss(Loss):
         Finite, nonnegative transition point for ``smooth_mae``. Zero gives
         the absolute error.
     out_std : list or None
-        Nonzero scales for normalization. ``None`` uses the standard
-        deviations from ``model_dict["_out_std"]`` when available. A
-        missing scale or a constant column uses unit scale.
+        Optional nonzero component scales for the objective. Diagnostics
+        and MAPE always use the unscaled residuals.
     intensive : bool
         Whether the property is intensive.
     """
+
+    @classmethod
+    def from_config(cls, model: Any, start_lr: float, **params: Any) -> "PropertyLoss":
+        """Read the property shape, field name and reduction from the model."""
+        params.update(
+            task_dim=model.get_task_dim(),
+            var_name=model.get_var_name(),
+            intensive=model.get_intensive(),
+        )
+        return cls(**params)
 
     def __init__(
         self,
@@ -90,16 +98,12 @@ class PropertyLoss(Loss):
             metric = ["mae"]
         self.task_dim = task_dim
         self.var_name = var_name
+        self.required_outputs = frozenset((var_name,))
         self.loss_func = loss_func
         self.metric = metric
         self.beta = beta
         self.out_std = out_std
         self.intensive = intensive
-
-    @property
-    def required_outputs(self) -> frozenset[str]:
-        """The objective reads the frame property under its configured name."""
-        return frozenset((self.var_name,))
 
     def __call__(
         self,
@@ -109,7 +113,7 @@ class PropertyLoss(Loss):
         label_dict: dict[str, Array],
         mae: bool = False,
     ) -> tuple[Array, dict[str, Array]]:
-        r"""Evaluate the configured normalized property error.
+        r"""Evaluate the configured property error.
 
         For extensive targets, both prediction and label are divided by the
         real atom count before the equations in :class:`PropertyLoss` are
@@ -145,12 +149,6 @@ class PropertyLoss(Loss):
         diff = residual
         if self.out_std is not None:
             diff = diff / xp.asarray(self.out_std, dtype=pred.dtype, device=dev)
-        elif "_out_std" in model_dict:
-            # Constant columns retain unit weight.
-            std = model_dict["_out_std"]
-            diff = diff / xp.where(
-                std == 0, 1.0, xp.astype(std, pred.dtype, copy=False)
-            )
 
         def error(name: str, value: Array, *, objective: bool) -> Array:
             if name == "rmse":

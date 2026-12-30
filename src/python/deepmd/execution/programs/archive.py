@@ -5,8 +5,13 @@ from __future__ import (
     annotations,
 )
 
+import copy
 import json
+import math
 import zipfile
+from collections.abc import (
+    Mapping,
+)
 from contextlib import (
     contextmanager,
 )
@@ -21,6 +26,9 @@ from typing import (
     Any,
 )
 
+from deepmd.dpmodel.neighbor.graph import (
+    PME_MESH,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     ModelOutputDef,
@@ -38,16 +46,22 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterator,
-        Mapping,
     )
 
     import torch
 
 LOWER_INPUT_KINDS = frozenset({"graph", CANONICAL_LOWER_KIND})
+COMPACT_INDEX_LAYOUT = {
+    "canonical_index_dtype": "auto",
+    "canonical_index_storage": "byte_words",
+}
 
 # PyTorch decodes extra files as UTF-8. Nested programs contain binary ZIP data.
 PT2_EXTRA_PREFIX = "model/extra/"
 PT2_BINARY_PREFIX = "model/data/deepmd/"
+CHECKPOINT_PROGRAM = "forward_lower_checkpointed.pt2"
+COMM_PROGRAM = "forward_lower_with_comm.pt2"
+CHARGE_STATE_PROGRAM = "charge_state.pt2"
 
 
 def archive_extra_files(data: dict, metadata: dict) -> tuple[dict[str, str], list[str]]:
@@ -59,7 +73,7 @@ def archive_extra_files(data: dict, metadata: dict) -> tuple[dict[str, str], lis
     # Runtime programs, construction parameters and weights have independent
     # entries. Only model variables and the measured distance belong in model.json.
     snapshot = {"model": data["model"]}
-    minimum, _ = read_saved_min_nbor_dist(None, data)
+    minimum = read_saved_min_nbor_dist(None, data)
     if minimum is not None:
         snapshot["min_nbor_dist"] = minimum
     if (biases := (data.get("@variables") or {}).get("unfolded_bias")) is not None:
@@ -102,11 +116,20 @@ class ArchiveRecords:
     checkpoint: bytes | None = None
     charge_state: bytes | None = None
 
-    def model_record(self) -> dict[str, Any]:
-        """Restore the portable model with the program's declared interface."""
+    def model_record(self, *, deployment: bool = False) -> dict[str, Any]:
+        """Restore portable weights with the program's declared interface.
+
+        By default, returns the source portable record alongside the archive's
+        neighborhood and feature flags for extraction, compression or
+        fine-tuning. Set ``deployment=True`` to include the program's effective
+        evaluation topology settings so eager restoration reproduces deployed
+        predictions.
+        """
         if not self.model_json:
             raise ValueError("The deployment records contain no portable weights.")
-        record = decode_model_record(self.model_json, self.metadata)
+        record = decode_model_record(
+            self.model_json, self.metadata, deployment=deployment
+        )
         record.pop("training", None)
         if self.model_def_script is not None:
             record["model_def_script"] = self.model_def_script
@@ -121,10 +144,45 @@ class ArchiveRecords:
         return ModelOutputDef(FittingOutputDef(fields))
 
 
+def pme_mesh_spacing(
+    metadata: Mapping[str, Any], *, label: str | None = None
+) -> float | None:
+    """Return the validated PME mesh spacing declared by deployment metadata."""
+    prefix = f"{label}: " if label else ""
+    topologies = metadata.get("topologies")
+    if topologies is None:
+        return None
+    if not isinstance(topologies, (list, tuple)) or not all(
+        isinstance(name, str) for name in topologies
+    ):
+        raise ValueError(
+            f"{prefix}expected 'topologies' to be a list of strings, got {topologies!r}"
+        )
+    if PME_MESH not in topologies:
+        return None
+    params = metadata.get("topology_params")
+    mesh = params.get(PME_MESH) if isinstance(params, Mapping) else None
+    spacing = mesh.get("spacing") if isinstance(mesh, Mapping) else None
+    if (
+        isinstance(spacing, bool)
+        or not isinstance(spacing, (int, float))
+        or not math.isfinite(spacing)
+        or spacing <= 0.0
+    ):
+        raise ValueError(
+            f"{prefix}topology {PME_MESH!r} requires a finite positive spacing, "
+            f"got {spacing!r}"
+        )
+    return float(spacing)
+
+
 def decode_model_record(
-    model_json: str | bytes, metadata: Mapping[str, Any] | None = None
+    model_json: str | bytes,
+    metadata: Mapping[str, Any] | None = None,
+    *,
+    deployment: bool = False,
 ) -> dict[str, Any]:
-    """Decode portable weights with the deployment program's neighborhood."""
+    """Decode portable weights with the deployment program's interface."""
     record = traverse_model_dict(json.loads(model_json), record_to_array)
     if metadata is not None:
         # The executable defines the neighborhood and feature interface.
@@ -135,6 +193,10 @@ def decode_model_record(
         for key in ("auxiliary_tables", "supports_embedding"):
             if key in metadata:
                 record[key] = metadata[key]
+        if deployment:
+            for key in ("topologies", "topology_params"):
+                if key in metadata:
+                    record[key] = copy.deepcopy(metadata[key])
     return record
 
 
@@ -173,7 +235,39 @@ def _deployment_metadata(raw: str | bytes, model_file: str) -> dict[str, Any]:
             raise ValueError(f"{label}: virtual_scale is required only for deepspin")
     if metadata.get("graph_main_halo") and metadata.get("has_comm_artifact"):
         raise ValueError(f"{label}: conflicting primary and separate halo programs")
+    pme_mesh_spacing(metadata, label=label)
     return metadata
+
+
+def _check_program_inputs(metadata: Mapping[str, Any], model_file: str) -> None:
+    """Check the compact graph layout only when loading an executable."""
+    if metadata["lower_input_kind"] != CANONICAL_LOWER_KIND:
+        return
+    for field, expected in (
+        *COMPACT_INDEX_LAYOUT.items(),
+        ("graph_edge_dtype", "float32"),
+        ("canonical_has_long_range", bool(metadata.get("topologies"))),
+        ("dim_fparam", 0),
+        ("dim_aparam", 0),
+    ):
+        value = metadata.get(field)
+        if type(value) is not type(expected) or value != expected:
+            raise ValueError(
+                f"Invalid compact graph in {model_file!r}. Expected {field}="
+                f"{expected!r}, got {value!r}. Re-freeze the model with "
+                "the current DeePMD-kit version."
+            )
+    for field in (
+        "canonical_requires_source_csr",
+        "canonical_requires_reciprocal",
+        "graph_replicated_domain",
+        "graph_main_halo",
+    ):
+        if not isinstance(metadata.get(field), bool):
+            raise ValueError(
+                f"Invalid compact graph in {model_file!r}. Expected a boolean "
+                f"{field}, got {metadata.get(field)!r}."
+            )
 
 
 def _model_script(raw: str | bytes, model_file: str) -> dict[str, Any] | None:
@@ -237,11 +331,13 @@ def read_archive(
         script = _model_script(raw_script, model_file)
         if metadata_only is not None and metadata_only(script or {}):
             return ArchiveRecords(metadata, b"", script)
+        if for_inference:
+            _check_program_inputs(metadata, model_file)
         model = read(prefix + "model.json", required=not for_inference)
         checkpoint = None
         charge_state = None
         if for_inference and metadata.get("canonical_checkpoint"):
-            checkpoint = read(PT2_BINARY_PREFIX + "forward_lower_checkpointed.pt2")
+            checkpoint = read(PT2_BINARY_PREFIX + CHECKPOINT_PROGRAM)
         if for_inference and "charge_state_constants" in metadata:
             # The lower consumes folded tables, so the default condition
             # defines the input width of the separate rebuild program.
@@ -250,7 +346,7 @@ def read_archive(
                     f"Invalid .pt2 file '{model_file}': a charge-state fold "
                     "requires default_chg_spin to define the charge-state width"
                 )
-            charge_state = read(PT2_BINARY_PREFIX + "charge_state.pt2")
+            charge_state = read(PT2_BINARY_PREFIX + CHARGE_STATE_PROGRAM)
         return ArchiveRecords(
             metadata,
             model,
@@ -262,7 +358,9 @@ def read_archive(
 
 def load_pte(model_file: str) -> tuple[torch.export.ExportedProgram, ArchiveRecords]:
     """Load an inference program and its deployment records with CPU storage staging."""
-    import torch
+    from deepmd.execution.runtime import (
+        torch,
+    )
 
     extra = {"model.json": "", "model_def_script.json": "", "metadata.json": ""}
     # PyTorch accepts a .pt2 path or a seekable stream. Stage the raw
@@ -273,6 +371,7 @@ def load_pte(model_file: str) -> tuple[torch.export.ExportedProgram, ArchiveReco
         raise ValueError(f"Invalid .pte file '{model_file}': missing 'metadata.json'")
     script = _model_script(extra["model_def_script.json"], model_file)
     metadata = _deployment_metadata(extra["metadata.json"], model_file)
+    _check_program_inputs(metadata, model_file)
     return program, ArchiveRecords(metadata, extra["model.json"], script)
 
 

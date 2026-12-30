@@ -2,21 +2,16 @@
 //
 // Invariant readout of the compressed DPA4C descriptor, forward and backward.
 //
-// The readout is node local and its matrices are small -- the widest degree
-// carries sixteen channels and the widest probe rank is eight -- so it is
-// written as plain scalar arithmetic on stack workspaces. Vectorizing it
-// would fight the block shapes for a part of the step that the edge scan
-// dominates by two orders of magnitude.
-//
-// Included by kernel.h inside the per-instruction-set
-// namespace.
+// Each destination uses a stack workspace sized for the largest geometric
+// profile. Harmonic components are contiguous along the channel axis.
 
 namespace {
 
-/// Widest degree channel width and probe rank the profile family reaches.
-constexpr int kMaxWidth = 16;
-constexpr int kMaxRank = 16;
-constexpr int kMaxComponents = 9;
+constexpr int kMaxWidth =
+    deepmd_dpa4c::degree_one_width(deepmd_dpa4c::kMaxChannels);
+constexpr int kMaxRank =
+    deepmd_dpa4c::degree_two_width(deepmd_dpa4c::kMaxChannels);
+constexpr int kMaxComponents = components(kMaxDegree);
 
 /// Stack workspace of one node's readout.
 struct ReadoutWorkspace {
@@ -36,6 +31,7 @@ struct ReadoutWorkspace {
 /// \param source Degree block with shape `(components, rows)`.
 /// \param matrix Packed matrix with row stride `stride`.
 /// \param out Result with shape `(components, columns)`.
+template <bool Accumulate = false>
 inline void project(const float* source,
                     int source_stride,
                     const float* matrix,
@@ -48,8 +44,8 @@ inline void project(const float* source,
   for (int component = 0; component < component_count; ++component) {
     const float* in = source + component * source_stride;
     float* result = out + component * out_stride;
-    for (int column = 0; column < columns; ++column) {
-      result[column] = 0.0f;
+    if constexpr (!Accumulate) {
+      std::fill(result, result + columns, 0.0f);
     }
     for (int row = 0; row < rows; ++row) {
       const float weight = in[row];
@@ -98,15 +94,15 @@ inline void packed_to_tensor_backward(const float cotangent[3][3],
   packed[4 * stride] += (cotangent[0][0] - cotangent[1][1]) * inv_sqrt_two;
 }
 
-/// Isometric scale of one symmetric 222 probe multiset.
+/// Isometric scale of a 222 probe multiset ordered first <= second <= third.
 inline float multiset_scale(int first, int second, int third) {
   if (first == second && second == third) {
     return 1.0f;
   }
-  if (first == second || second == third || first == third) {
+  if (first == second || second == third) {
     return kSqrtThree;
   }
-  return 2.44948974968f;  // sqrt(6)
+  return kSqrtSix;
 }
 
 /// Build the aligned and probe blocks of every non-scalar degree.
@@ -115,8 +111,7 @@ inline void build_blocks(const Layout& layout,
                          const float* readout,
                          const float* moments,
                          ReadoutWorkspace& work) {
-  const int width_one = layout.degree_channels[1];
-  const int stride = width_one;
+  const int stride = layout.degree_channels[1];
   for (int degree = 1; degree <= LMAX; ++degree) {
     const int width = layout.degree_channels[degree];
     const int rank = layout.ranks[degree - 1];
@@ -125,9 +120,11 @@ inline void build_blocks(const Layout& layout,
     float* aligned = &work.aligned[degree - 1][0][0];
     float* probe = &work.probe[degree - 1][0][0];
     if (degree <= 2) {
-      project(block, width, readout + (2 * (degree - 1)) * stride * stride, stride,
+      const int alignment = matrix_slot(Projection::Alignment, degree);
+      const int projection = matrix_slot(Projection::Probe, degree);
+      project(block, width, readout + alignment * stride * stride, stride,
               width, width, count, aligned, kMaxWidth);
-      project(aligned, kMaxWidth, readout + (4 + 2 * (degree - 1)) * stride * stride,
+      project(aligned, kMaxWidth, readout + projection * stride * stride,
               stride, width, rank, count, probe, kMaxRank);
     } else {
       for (int component = 0; component < count; ++component) {
@@ -143,7 +140,6 @@ inline void build_blocks(const Layout& layout,
 }
 
 /// Build the probe vectors, tensors and their product.
-template <int LMAX>
 inline void build_probe_products(const Layout& layout, ReadoutWorkspace& work) {
   const int rank_one = layout.ranks[0];
   const int rank_two = layout.ranks[1];
@@ -196,7 +192,7 @@ inline void readout_forward(const Arguments& arguments,
                             ReadoutWorkspace& work,
                             float* row) {
   build_blocks<LMAX>(layout, arguments.readout, moments, work);
-  build_probe_products<LMAX>(layout, work);
+  build_probe_products(layout, work);
 
   for (int channel = 0; channel < layout.channels; ++channel) {
     row[channel] = moments[channel];
@@ -242,40 +238,31 @@ inline void readout_forward(const Arguments& arguments,
   for (int first = 0; first < rank_two; ++first) {
     for (int second = first; second < rank_two; ++second) {
       for (int third = second; third < rank_two; ++third) {
-        row[index++] = -kBis222Scale * multiset_scale(first, second, third) *
+        row[index++] = kBis222Scale * multiset_scale(first, second, third) *
                        triple_trace(work.tensors[first], work.tensors[second],
                                     work.tensors[third]);
       }
     }
   }
 
-  for (int record = 0; record < arguments.coupling_count; ++record) {
-    const int32_t* meta = arguments.coupling_meta + 8 * record;
-    const int degree_one = meta[0];
-    const int degree_two = meta[1];
-    const int degree_three = meta[2];
-    const int nonzero_begin = meta[3];
-    const int nonzero_count = meta[4];
-    const int probe_begin = meta[5];
-    const int probe_count = meta[6];
-    const int base = meta[7];
-    const float* first_block = &work.probe[degree_one - 1][0][0];
-    const float* second_block = &work.probe[degree_two - 1][0][0];
-    const float* third_block = &work.probe[degree_three - 1][0][0];
+  for (int record = 0; record < layout.coupling_count; ++record) {
+    const auto [degrees, nonzero_begin, nonzero_count, probe_begin,
+                probe_count, base] =
+        coupling_record(arguments.coupling_meta, record);
+    const float* first_block = &work.probe[degrees[0] - 1][0][0];
+    const float* second_block = &work.probe[degrees[1] - 1][0][0];
+    const float* third_block = &work.probe[degrees[2] - 1][0][0];
     for (int entry = 0; entry < probe_count; ++entry) {
-      const int32_t packed = arguments.coupling_entry[probe_begin + entry];
-      const int first = packed & 0xFF;
-      const int second = (packed >> 8) & 0xFF;
-      const int third = (packed >> 16) & 0xFF;
+      const auto probe = decode_triple(arguments.coupling_entry[probe_begin + entry]);
       float accumulator = 0.0f;
       for (int nonzero = 0; nonzero < nonzero_count; ++nonzero) {
-        const int32_t components_packed =
-            arguments.coupling_entry[nonzero_begin + nonzero];
+        const auto component =
+            decode_triple(arguments.coupling_entry[nonzero_begin + nonzero]);
         accumulator +=
             arguments.coupling_value[nonzero_begin + nonzero] *
-            first_block[(components_packed & 0xFF) * kMaxRank + first] *
-            second_block[((components_packed >> 8) & 0xFF) * kMaxRank + second] *
-            third_block[((components_packed >> 16) & 0xFF) * kMaxRank + third];
+            first_block[component.index[0] * kMaxRank + probe.index[0]] *
+            second_block[component.index[1] * kMaxRank + probe.index[1]] *
+            third_block[component.index[2] * kMaxRank + probe.index[2]];
       }
       row[base + entry] = arguments.coupling_value[probe_begin + entry] * accumulator;
     }
@@ -307,9 +294,8 @@ inline void readout_forward(const Arguments& arguments,
 ///
 /// \param cotangent Descriptor cotangent of this node, already calibrated.
 /// \param moments Normalized moments saved by the forward.
-/// \param moment_cotangent Receives the cotangent of the normalized moments.
-/// \param divisor_cotangent Receives the two divisor cotangents, including the
-///        contribution the normalization itself makes.
+/// \param moment_cotangent Gradient of the unnormalized moment sums.
+/// \param mass_cotangent Gradients of the two envelope masses.
 template <int LMAX>
 inline void readout_backward(const Arguments& arguments,
                              const Layout& layout,
@@ -319,9 +305,9 @@ inline void readout_backward(const Arguments& arguments,
                              float angular_divisor,
                              ReadoutWorkspace& work,
                              float* moment_cotangent,
-                             float* divisor_cotangent) {
+                             float* mass_cotangent) {
   build_blocks<LMAX>(layout, arguments.readout, moments, work);
-  build_probe_products<LMAX>(layout, work);
+  build_probe_products(layout, work);
 
   std::memset(work.aligned_cotangent, 0, sizeof(work.aligned_cotangent));
   std::memset(work.probe_cotangent, 0, sizeof(work.probe_cotangent));
@@ -362,7 +348,7 @@ inline void readout_backward(const Arguments& arguments,
   for (int first = 0; first < rank_two; ++first) {
     for (int second = first; second < rank_two; ++second) {
       for (int third = second; third < rank_two; ++third) {
-        const float weight = -kBis222Scale * multiset_scale(first, second, third) *
+        const float weight = kBis222Scale * multiset_scale(first, second, third) *
                              cotangent[index++];
         const int order[3][3] = {{first, second, third},
                                  {second, third, first},
@@ -386,38 +372,29 @@ inline void readout_backward(const Arguments& arguments,
     }
   }
 
-  for (int record = 0; record < arguments.coupling_count; ++record) {
-    const int32_t* meta = arguments.coupling_meta + 8 * record;
-    const int degree_one = meta[0];
-    const int degree_two = meta[1];
-    const int degree_three = meta[2];
-    const int nonzero_begin = meta[3];
-    const int nonzero_count = meta[4];
-    const int probe_begin = meta[5];
-    const int probe_count = meta[6];
-    const int base = meta[7];
-    const float* first_block = &work.probe[degree_one - 1][0][0];
-    const float* second_block = &work.probe[degree_two - 1][0][0];
-    const float* third_block = &work.probe[degree_three - 1][0][0];
-    float* first_cotangent = &work.probe_cotangent[degree_one - 1][0][0];
-    float* second_cotangent = &work.probe_cotangent[degree_two - 1][0][0];
-    float* third_cotangent = &work.probe_cotangent[degree_three - 1][0][0];
+  for (int record = 0; record < layout.coupling_count; ++record) {
+    const auto [degrees, nonzero_begin, nonzero_count, probe_begin,
+                probe_count, base] =
+        coupling_record(arguments.coupling_meta, record);
+    const float* first_block = &work.probe[degrees[0] - 1][0][0];
+    const float* second_block = &work.probe[degrees[1] - 1][0][0];
+    const float* third_block = &work.probe[degrees[2] - 1][0][0];
+    float* first_cotangent = &work.probe_cotangent[degrees[0] - 1][0][0];
+    float* second_cotangent = &work.probe_cotangent[degrees[1] - 1][0][0];
+    float* third_cotangent = &work.probe_cotangent[degrees[2] - 1][0][0];
     for (int entry = 0; entry < probe_count; ++entry) {
-      const int32_t packed = arguments.coupling_entry[probe_begin + entry];
-      const int first = packed & 0xFF;
-      const int second = (packed >> 8) & 0xFF;
-      const int third = (packed >> 16) & 0xFF;
+      const auto probe = decode_triple(arguments.coupling_entry[probe_begin + entry]);
       const float weight =
           arguments.coupling_value[probe_begin + entry] * cotangent[base + entry];
       if (weight == 0.0f) {
         continue;
       }
       for (int nonzero = 0; nonzero < nonzero_count; ++nonzero) {
-        const int32_t components_packed =
-            arguments.coupling_entry[nonzero_begin + nonzero];
-        const int first_index = (components_packed & 0xFF) * kMaxRank + first;
-        const int second_index = ((components_packed >> 8) & 0xFF) * kMaxRank + second;
-        const int third_index = ((components_packed >> 16) & 0xFF) * kMaxRank + third;
+        const auto component =
+            decode_triple(arguments.coupling_entry[nonzero_begin + nonzero]);
+        const int first_index = component.index[0] * kMaxRank + probe.index[0];
+        const int second_index = component.index[1] * kMaxRank + probe.index[1];
+        const int third_index = component.index[2] * kMaxRank + probe.index[2];
         const float value =
             weight * arguments.coupling_value[nonzero_begin + nonzero];
         first_cotangent[first_index] +=
@@ -479,22 +456,14 @@ inline void readout_backward(const Arguments& arguments,
     if (degree <= 2) {
       // The probe projection and the residual alignment are both stored with
       // their transpose, so the pullback is another packed projection.
-      const float* probe_transpose =
-          arguments.readout + (5 + 2 * (degree - 1)) * stride * stride;
-      for (int component = 0; component < count; ++component) {
-        const float* seed = probe_cotangent + component * kMaxRank;
-        float* accumulator = aligned_cotangent + component * kMaxWidth;
-        for (int index = 0; index < rank; ++index) {
-          const float weight = seed[index];
-          const float* line = probe_transpose + index * stride;
-          for (int channel = 0; channel < width; ++channel) {
-            accumulator[channel] += weight * line[channel];
-          }
-        }
-      }
+      const int projection = matrix_slot(Projection::Probe, degree, true);
+      const int alignment = matrix_slot(Projection::Alignment, degree, true);
+      project<true>(probe_cotangent, kMaxRank,
+                    arguments.readout + projection * stride * stride, stride,
+                    rank, width, count, aligned_cotangent, kMaxWidth);
       project(aligned_cotangent, kMaxWidth,
-              arguments.readout + (1 + 2 * (degree - 1)) * stride * stride, stride,
-              width, width, count, target, width);
+              arguments.readout + alignment * stride * stride, stride, width,
+              width, count, target, width);
     } else {
       for (int component = 0; component < count; ++component) {
         for (int channel = 0; channel < width; ++channel) {
@@ -513,8 +482,8 @@ inline void readout_backward(const Arguments& arguments,
     moment_cotangent[channel] = cotangent[channel];
   }
 
-  // The normalization is irreversible only in the forward: its cotangent
-  // splits into the unnormalized moment and the divisor that produced it.
+  // Differentiate the quotient through the moments and both divisors.
+  // Each divisor is the square root of the corresponding mass plus a floor.
   float scalar_pullback = cotangent[layout.divisor_base];
   float angular_pullback = cotangent[layout.divisor_base + 1];
   const float inverse_scalar = 1.0f / scalar_divisor;
@@ -527,8 +496,8 @@ inline void readout_backward(const Arguments& arguments,
     angular_pullback -= moment_cotangent[entry] * moments[entry] * inverse_angular;
     moment_cotangent[entry] *= inverse_angular;
   }
-  divisor_cotangent[0] = 0.5f * scalar_pullback * inverse_scalar;
-  divisor_cotangent[1] = 0.5f * angular_pullback * inverse_angular;
+  mass_cotangent[0] = 0.5f * scalar_pullback * inverse_scalar;
+  mass_cotangent[1] = 0.5f * angular_pullback * inverse_angular;
 }
 
 }  // namespace

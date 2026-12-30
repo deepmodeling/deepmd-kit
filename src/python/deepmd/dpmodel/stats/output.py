@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Output statistics."""
+"""Frame reductions and per-type calibration of atomic outputs."""
 
 from collections.abc import (
     Callable,
@@ -8,9 +8,30 @@ from collections.abc import (
 
 import numpy as np
 
+from deepmd.dpmodel.array_api import (
+    to_numpy_array,
+)
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
+
+
+def output_scale(std: np.ndarray, bias: np.ndarray) -> np.ndarray:
+    """Keep a trainable unit scale for constant or exactly fitted components.
+
+    A least-squares fit can leave a few rounding units of residual even
+    for an exactly representable target. Only the calibrated model needs
+    a positive multiplier. The measured deviations remain in the cache.
+    """
+    if not np.all(np.isfinite(std)) or np.any(std < 0):
+        raise ValueError("Output standard deviations must be finite and nonnegative.")
+    # A frame residual has one scale per component, including the rows
+    # of elements absent from the fit. Atomic scales refer to their own row.
+    offsets = np.abs(bias)
+    shared = np.all(std == std[:1], axis=0)
+    reference = np.where(shared, offsets.max(axis=0, initial=0), offsets)
+    tolerance = 8 * np.spacing(reference)
+    return np.where(std <= tolerance, np.ones_like(std), std)
 
 
 def resolve_stat_exclusions(
@@ -22,18 +43,6 @@ def resolve_stat_exclusions(
         return merged, excluded
     sampled = merged() if callable(merged) else merged
     return sampled, sampled[0].get("atom_exclude_types") if sampled else None
-
-
-def output_stat_mask(
-    retained: np.ndarray | None,
-    samples: list[dict],
-    ntypes: int,
-) -> np.ndarray | None:
-    """Use sample exclusions only when the caller supplied no mask."""
-    if retained is not None:
-        return None if retained.all() else retained
-    excluded = samples[0].get("atom_exclude_types") if samples else None
-    return retained_type_mask(ntypes, excluded) if excluded else None
 
 
 def retained_type_mask(ntypes: int, excluded: list[int] | None) -> np.ndarray:
@@ -55,17 +64,16 @@ def retained_stat_frames(
     return counts[keep], keep
 
 
-def _sample_counts(system: dict, to_numpy: Callable) -> np.ndarray:
+def _sample_counts(system: dict) -> np.ndarray:
     """Return per-type counts for one source, excluding padded slots."""
     field = "real_natoms_vec" if "real_natoms_vec" in system else "natoms"
-    return to_numpy(system[field])[:, 2:]
+    return to_numpy_array(system[field])[:, 2:]
 
 
 def sampled_redu_stats(
     sampled: list[dict],
     keys: Sequence[str],
-    indices: dict,
-    to_numpy: Callable,
+    indices: dict[str, list[int]],
     intensive: bool,
     type_mask: np.ndarray | None,
     predictions: dict[str, np.ndarray] | None,
@@ -78,8 +86,8 @@ def sampled_redu_stats(
         systems = indices.get(key, [])
         if not systems:
             continue
-        atoms = np.concatenate([_sample_counts(sampled[i], to_numpy) for i in systems])
-        values = np.concatenate([to_numpy(sampled[i][key]) for i in systems])
+        atoms = np.concatenate([_sample_counts(sampled[i]) for i in systems])
+        values = np.concatenate([to_numpy_array(sampled[i][key]) for i in systems])
         if predictions is not None:
             values = values - predictions[key].reshape(values.shape)
         if intensive or not distinguish_types:
@@ -112,122 +120,91 @@ def compute_stats_from_redu(
     rcond: float | None = None,
     intensive: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute the output statistics.
-
-    Given the reduced output value and the number of atoms for each atom,
-    compute the least-squares solution as the atomic output bias and std.
+    """Fit per-type biases to frame labels by least squares.
 
     Parameters
     ----------
     output_redu
-        The reduced output value, shape is [nframes, *(odim0, odim1, ...)].
+        Frame labels with shape (nframes, *output_shape).
     natoms
-        The number of atoms for each atom, shape is [nframes, ntypes].
+        Atom counts per frame and type, with shape (nframes, ntypes).
     assigned_bias
-        The assigned output bias, shape is [ntypes, *(odim0, odim1, ...)].
-        Set to a tensor of shape (odim0, odim1, ...) filled with nan if the bias
-        of the type is not assigned.
+        Fixed biases with shape (ntypes, *output_shape). A row of NaNs
+        leaves the coefficient for that type free.
     rcond
-        Cut-off ratio for small singular values of a.
+        Relative cutoff for small singular values in the least-squares fit.
     intensive
-        Whether the output is intensive or extensive.
+        Use type fractions for a frame mean and counts for a frame sum.
 
     Returns
     -------
     np.ndarray
-        The computed output bias, shape is [ntypes, *(odim0, odim1, ...)].
+        Per-type biases with shape (ntypes, *output_shape).
     np.ndarray
-        The computed output std, shape is [*(odim0, odim1, ...)].
+        Standard deviation of the frame residuals with shape (*output_shape,).
     """
-    natoms = np.array(natoms)
-    nf, _ = natoms.shape
-    output_redu = np.array(output_redu)
-    var_shape = list(output_redu.shape[1:])
-    output_redu = output_redu.reshape(nf, -1)
+    counts = np.array(natoms)
+    nframes, ntypes = counts.shape
+    labels = np.array(output_redu)
+    output_shape = labels.shape[1:]
+    labels = labels.reshape(nframes, -1)
     if intensive:
-        natoms = natoms / np.sum(natoms, axis=1, keepdims=True)
-    # check shape
-    assert output_redu.ndim == 2
-    assert natoms.ndim == 2
-    assert output_redu.shape[0] == natoms.shape[0]  # nframes
-    if assigned_bias is not None:
-        assigned_bias = np.array(assigned_bias).reshape(
-            natoms.shape[1], output_redu.shape[1]
-        )
-    # compute output bias
-    if assigned_bias is not None:
-        # Atomic energies stats are incorrect if atomic energies are assigned.
-        # In this situation, we directly use these assigned energies instead of computing stats.
-        # This will make the loss decrease quickly
-        assigned_bias_atom_mask = ~np.isnan(assigned_bias).any(axis=1)
-        # assigned_bias_masked: nmask, ndim
-        assigned_bias_masked = assigned_bias[assigned_bias_atom_mask]
-        # assigned_bias_natoms: nframes, nmask
-        assigned_bias_natoms = natoms[:, assigned_bias_atom_mask]
-        # output_redu: nframes, ndim
-        output_redu -= np.einsum(
-            "ij,jk->ik", assigned_bias_natoms, assigned_bias_masked
-        )
-        # remove assigned atom
-        natoms[:, assigned_bias_atom_mask] = 0
+        counts = counts / counts.sum(axis=1, keepdims=True)
 
-    # computed_output_bias: ntypes, ndim
-    computed_output_bias, _, _, _ = np.linalg.lstsq(natoms, output_redu, rcond=rcond)
     if assigned_bias is not None:
-        # add back assigned atom; this might not be required
-        computed_output_bias[assigned_bias_atom_mask] = assigned_bias_masked
-    # rest_redu: nframes, ndim
-    rest_redu = output_redu - np.einsum("ij,jk->ik", natoms, computed_output_bias)
-    output_std = rest_redu.std(axis=0)
-    computed_output_bias = computed_output_bias.reshape([natoms.shape[1]] + var_shape)  # noqa: RUF005
-    output_std = output_std.reshape(var_shape)
-    return computed_output_bias, output_std
+        # Subtract the fixed contributions before fitting the free coefficients.
+        assigned = np.asarray(assigned_bias).reshape(ntypes, labels.shape[1])
+        fixed = ~np.isnan(assigned).any(axis=1)
+        fixed_bias = assigned[fixed]
+        labels -= np.einsum("ij,jk->ik", counts[:, fixed], fixed_bias)
+        counts[:, fixed] = 0
+
+    bias, _, _, _ = np.linalg.lstsq(counts, labels, rcond=rcond)
+    residual = labels - np.einsum("ij,jk->ik", counts, bias)
+    if assigned_bias is not None:
+        bias[fixed] = fixed_bias
+    scale = residual.std(axis=0).reshape(output_shape)
+    return bias.reshape(ntypes, *output_shape), scale
 
 
 def compute_stats_from_atomic(
     output: np.ndarray,
     atype: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute the output statistics.
-
-    Given the output value and the type of atoms,
-    compute the atomic output bias and std.
+    """Estimate per-type means and standard deviations from atomic labels.
 
     Parameters
     ----------
     output
-        The output value, shape is [nframes, nloc, ndim].
+        Atomic observations with shape (nframes, nloc, ndim).
     atype
-        The type of atoms, shape is [nframes, nloc].
+        Atom types with shape (nframes, nloc). Negative types denote padding.
 
     Returns
     -------
-    np.ndarray
-        The computed output bias, shape is [ntypes, ndim].
-    np.ndarray
-        The computed output std, shape is [ntypes, ndim].
+    tuple[np.ndarray, np.ndarray]
+        Means and standard deviations with shape (ntypes, ndim), indexed
+        through the largest observed type. Missing types have NaN rows.
     """
-    output = np.array(output)
-    atype = np.array(atype)
-    # check shape
+    output = np.asarray(output)
+    atype = np.asarray(atype)
     assert output.ndim == 3
-    assert atype.ndim == 2
     assert output.shape[:2] == atype.shape
 
-    # compute output bias
-    nframes, nloc, ndim = output.shape
-    ntypes = atype.max() + 1
-    output_bias = np.zeros((ntypes, ndim), dtype=GLOBAL_NP_FLOAT_PRECISION)
-    output_std = np.zeros((ntypes, ndim), dtype=GLOBAL_NP_FLOAT_PRECISION)
-    for type_i in range(ntypes):
-        mask = atype == type_i
-        output_bias[type_i] = (
-            output[mask].mean(axis=0) if output[mask].size > 0 else np.nan
-        )
-        output_std[type_i] = (
-            output[mask].std(axis=0) if output[mask].size > 0 else np.nan
-        )
-    return output_bias, output_std
+    shape = (atype.max() + 1, output.shape[-1])
+    bias = np.full(shape, np.nan, dtype=GLOBAL_NP_FLOAT_PRECISION)
+    std = np.full_like(bias, np.nan)
+    for type_i in range(shape[0]):
+        values = output[atype == type_i]
+        if values.size:
+            bias[type_i] = values.mean(axis=0)
+            std[type_i] = values.std(axis=0)
+    return bias, std
+
+
+def broadcast_output_scale(scale: np.ndarray, bias: np.ndarray) -> np.ndarray:
+    """Give each type a writable scale row for subsequent atomic observations."""
+    return np.broadcast_to(scale, bias.shape).copy()
 
 
 def compute_stats_do_not_distinguish_types(
@@ -235,56 +212,35 @@ def compute_stats_do_not_distinguish_types(
     natoms: np.ndarray,
     intensive: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute element-independent statistics for property fitting.
-
-    Computes mean and standard deviation of the output, treating all elements equally.
-    For extensive properties, the output is normalized by the total number of atoms
-    before computing statistics. The statistics do not resolve atom types, so a
-    per-type preset bias cannot be assigned here.
+    """Estimate a common offset and scale for all atom types.
 
     Parameters
     ----------
     output_redu
-        The reduced output value, shape is [nframes, *(odim0, odim1, ...)].
+        Frame labels with shape (nframes, *output_shape).
     natoms
-        The number of atoms for each atom, shape is [nframes, ntypes].
-        Used for normalization of extensive properties and generating uniform bias.
+        Atom counts per frame and type, with shape (nframes, ntypes).
     intensive
-        Whether the output is intensive or extensive.
-        If False, the output will be normalized by the total number of atoms before computing statistics.
+        Use frame means directly. Divide extensive labels by the total
+        number of atoms in each frame before averaging over frames.
 
     Returns
     -------
-    np.ndarray
-        The computed output mean(fake bias), shape is [ntypes, *(odim0, odim1, ...)].
-        The same bias is used for all atom types.
-    np.ndarray
-        The computed output standard deviation, shape is [ntypes, *(odim0, odim1, ...)].
-        The same standard deviation is used for all atom types.
+    tuple[np.ndarray, np.ndarray]
+        Means and standard deviations with shape (ntypes, *output_shape).
+        All types receive the same statistics.
     """
-    natoms = np.array(natoms)  # [nf, ntypes]
-    nf, ntypes = natoms.shape
-    output_redu = np.array(output_redu)
-    var_shape = list(output_redu.shape[1:])
-    output_redu = output_redu.reshape(nf, -1)
+    counts = np.asarray(natoms)
+    nframes, ntypes = counts.shape
+    labels = np.asarray(output_redu)
+    output_shape = labels.shape[1:]
+    values = labels.reshape(nframes, -1)
     if not intensive:
-        total_atoms = natoms.sum(axis=1)
-        output_redu = output_redu / total_atoms[:, np.newaxis]
-    # check shape
-    assert output_redu.ndim == 2
-    assert natoms.ndim == 2
-    assert output_redu.shape[0] == natoms.shape[0]  # [nf,1]
-
-    computed_output_bias = np.repeat(
-        np.mean(output_redu, axis=0)[np.newaxis, :], ntypes, axis=0
-    )
-    output_std = np.std(output_redu, axis=0)
-
-    computed_output_bias = computed_output_bias.reshape([natoms.shape[1]] + var_shape)  # noqa: RUF005
-    output_std = output_std.reshape(var_shape)
-    output_std = np.tile(output_std, (computed_output_bias.shape[0], 1))
-
-    return computed_output_bias, output_std
+        values = values / counts.sum(axis=1, keepdims=True)
+    mean = values.mean(axis=0).reshape(output_shape)
+    bias = np.repeat(mean[None], ntypes, axis=0)
+    scale = values.std(axis=0).reshape(output_shape)
+    return bias, broadcast_output_scale(scale, bias)
 
 
 def reduce_model_predictions(
@@ -294,19 +250,23 @@ def reduce_model_predictions(
     sampled: list[dict],
     retained: np.ndarray,
     intensive: bool,
-    to_numpy: Callable,
-) -> dict[str, list[np.ndarray]]:
+) -> dict[str, np.ndarray]:
     """Reduce labeled systems with the same retained counts for every output."""
     counts = {}
     if intensive and not retained.all():
-        for idx, system in enumerate(sampled):
-            counts[idx] = _sample_counts(system, to_numpy) @ retained
+        # A row with only atomic labels needs no frame counts.
+        systems = {idx for rows in indices.values() for idx in rows}
+        counts = {idx: _sample_counts(sampled[idx]) @ retained for idx in systems}
     return {
-        key: [
-            reduce_model_prediction(values[idx], masks[idx], intensive, counts.get(idx))
-            for idx in indices[key]
-        ]
-        for key, values in predictions.items()
+        key: np.concatenate(
+            [
+                reduce_model_prediction(
+                    predictions[key][idx], masks[idx], intensive, counts.get(idx)
+                )
+                for idx in rows
+            ]
+        )
+        for key, rows in indices.items()
     }
 
 

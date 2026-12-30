@@ -6,19 +6,39 @@ from __future__ import (
 )
 
 import argparse
+import glob
 import json
 import logging
 import os
 import sys
+from contextlib import (
+    ExitStack,
+)
+from itertools import (
+    chain,
+)
+from pathlib import (
+    Path,
+)
 from typing import (
     TYPE_CHECKING,
 )
 
+from deepmd.cli.arguments import (
+    add_log_arguments,
+    get_ll,
+)
+from deepmd.files import (
+    check_output_paths,
+)
 from dpa_adapt import (
     __version__,
 )
 from dpa_adapt._validation import (
     POOLING_METHODS,
+    REGRESSORS,
+    STRATEGIES,
+    label_key,
 )
 from dpa_adapt.data.errors import (
     DPADataError,
@@ -50,6 +70,66 @@ def _command_handlers(level: int, log_path: str | None) -> list[logging.Handler]
     return handlers
 
 
+def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
+    """Resolve inputs once and protect them before opening any command output."""
+    sources = []
+    if hasattr(args, "model"):
+        from dpa_adapt.predictor import (
+            FittedRegressor,
+        )
+
+        args.bundle = FittedRegressor.load(args.model)
+        resources.callback(args.bundle.extractor.close)
+        sources.extend([args.model, args.bundle.extractor.pretrained])
+
+    outputs = [args.log_path] if args.log_path else []
+    if args.command in ("predict", "extract-descriptors"):
+        if not args.output.endswith(".npy"):
+            args.output += ".npy"
+        outputs.append(args.output)
+    elif args.command == "fit" and args.strategy == "frozen_sklearn":
+        outputs.append(args.output)
+    if not outputs:
+        return
+
+    from deepmd.data.paths import (
+        system_files,
+    )
+    from deepmd.pretrained import (
+        resolve_model_path,
+    )
+
+    if args.command == "data" and args.data_command == "convert":
+        sources.extend(glob.glob(args.input, recursive=True))
+        sources.append(args.output)
+        patterns = []
+    elif args.command == "data" and args.data_command == "attach-labels":
+        sources.append(args.values)
+        patterns = [args.data, str(Path(args.data) / "*")]
+    elif args.command == "fit":
+        patterns = _maybe_split_list(
+            [*args.train_data, *(args.valid_data or []), *(args.aux_data or [])]
+        )
+    else:
+        patterns = args.data
+    if hasattr(args, "pretrained"):
+        if args.command == "fit" and args.strategy != "frozen_sklearn":
+            from dpa_adapt.training import (
+                check_training_log,
+                resolve_pretrained,
+            )
+
+            check_training_log(
+                args.log_path, args.output_dir, joint=args.strategy == "mft"
+            )
+            args.pretrained = resolve_pretrained(args.pretrained)
+        else:
+            args.pretrained = resolve_model_path(args.pretrained)
+        sources.append(args.pretrained)
+    systems = (path for pattern in patterns for path in glob.iglob(pattern))
+    check_output_paths(outputs, chain(sources, system_files(systems, outputs=outputs)))
+
+
 def _maybe_split_list(val: str | Sequence[str] | None) -> list[str] | None:
     """Normalize comma-separated strings or string sequences to a flat list."""
     if val is None:
@@ -77,6 +157,19 @@ def _parse_batch_size(val: str) -> str | int:
         return text
 
 
+def _parse_cv(value: str) -> int | str:
+    if value == "holdout":
+        return value
+    message = "Use holdout or an integer of at least 2 for --cv."
+    try:
+        folds = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(message) from exc
+    if folds < 2:
+        raise argparse.ArgumentTypeError(message)
+    return folds
+
+
 def _cmd_fit(args: argparse.Namespace) -> int:
     from dpa_adapt import (
         DPAFineTuner,
@@ -84,7 +177,9 @@ def _cmd_fit(args: argparse.Namespace) -> int:
 
     train = _maybe_split_list(args.train_data) or []
     valid = _maybe_split_list(args.valid_data) if args.valid_data else None
-    type_map = _maybe_split_list(args.type_map)
+    type_map = _maybe_split_list(
+        args.type_map if args.type_map is not None else args.mft_type_map
+    )
 
     keys = _maybe_split_list(args.target_key)
     if not keys:
@@ -112,28 +207,28 @@ def _cmd_fit(args: argparse.Namespace) -> int:
         output_dir=args.output_dir,
         save_freq=args.save_freq,
         disp_freq=args.disp_freq,
-        # MFT
         aux_branch=args.aux_branch,
         aux_prob=args.aux_prob,
-        type_map=_maybe_split_list(args.mft_type_map),
+        type_map=type_map,
         downstream_task_type=args.downstream_task_type,
         aux_batch_size=args.aux_batch_size,
         downstream_batch_size=args.downstream_batch_size,
         fparam_dim=args.fparam_dim,
     )
     aux_data = _maybe_split_list(args.aux_data) if args.aux_data else None
-    model.fit(
-        train_data=train,
-        valid_data=valid,
-        type_map=type_map,
-        target_key=keys[0] if len(keys) == 1 else keys,
-        aux_data=aux_data,
-    )
-    if args.strategy == "frozen_sklearn":
-        out = model.freeze(args.output)
-        _LOG.info("Frozen model → %s", out)
-    else:
-        _LOG.info("Checkpoint → %s", args.output_dir)
+    with model:
+        artifact = model.fit(
+            train_data=train,
+            valid_data=valid,
+            target_key=keys[0] if len(keys) == 1 else keys,
+            aux_data=aux_data,
+        )
+        if args.strategy == "frozen_sklearn":
+            model.freeze(args.output)
+        elif args.strategy == "mft":
+            _LOG.info("Training directory: %s", artifact)
+        else:
+            _LOG.info("Checkpoint: %s", artifact)
     return 0
 
 
@@ -153,12 +248,14 @@ def _cmd_cv(args: argparse.Namespace) -> int:
         predictor=args.predictor,
         pooling=args.pooling,
         seed=args.seed,
+        type_map=_maybe_split_list(args.type_map),
+        fparam_dim=args.fparam_dim,
     )
     result = cross_validate(
         model,
         systems,
         label_key=args.label_key,
-        cv=args.cv if args.cv == "holdout" else int(args.cv),
+        cv=args.cv,
         group_by=None if args.group_by == "system" else args.group_by,
         granularity=args.granularity,
         seed=args.seed,
@@ -172,7 +269,7 @@ def _cmd_cv(args: argparse.Namespace) -> int:
                 aggregate[f"{key}_mean"],
                 aggregate[f"{key}_std"],
             )
-    _LOG.info("n   = %s independent groups", result["n_independent"])
+    _LOG.info("n   = %s groups", result["n_independent"])
     for w in result.get("warnings", []):
         _LOG.warning("%s", w)
     return 0
@@ -191,6 +288,7 @@ def _cmd_extract_descriptors(args: argparse.Namespace) -> int:
         model_branch=args.model_branch,
         pooling=args.pooling,
         cache=not args.no_cache,
+        type_map=_maybe_split_list(args.type_map),
     )
     np.save(args.output, features)
     _LOG.info("Descriptors shape=%s → %s", features.shape, args.output)
@@ -200,24 +298,22 @@ def _cmd_extract_descriptors(args: argparse.Namespace) -> int:
 def _cmd_predict(args: argparse.Namespace) -> int:
     import numpy as np
 
-    from dpa_adapt import (
-        DPAPredictor,
+    from dpa_adapt.data.loader import (
+        load_data,
     )
 
-    predictor = DPAPredictor(args.model)
-    result = predictor.predict(args.data)
+    result = args.bundle.predict(load_data(args.data))
     np.save(args.output, result.predictions)
     _LOG.info("Predictions shape=%s → %s", result.predictions.shape, args.output)
     return 0
 
 
 def _cmd_evaluate(args: argparse.Namespace) -> int:
-    from dpa_adapt import (
-        DPAPredictor,
+    from dpa_adapt.data.loader import (
+        load_data,
     )
 
-    predictor = DPAPredictor(args.model)
-    metrics = predictor.evaluate(args.data)
+    metrics = args.bundle.evaluate(load_data(args.data))
     for name, values in (
         ("MAE", metrics.mae),
         ("RMSE", metrics.rmse),
@@ -289,7 +385,8 @@ def _cmd_data_validate(args: argparse.Namespace) -> int:
     n_err = sum(1 for i in issues if i.severity == "error")
     for i in issues:
         log = _LOG.error if i.severity == "error" else _LOG.warning
-        log("%s/%s :: %s", i.system, i.set_dir, i.description)
+        source = f"{i.system}/{i.set_dir}" if i.set_dir else i.system
+        log("%s: %s", source, i.description)
     _LOG.info(
         "%s issue(s): %s error, %s warning", len(issues), n_err, len(issues) - n_err
     )
@@ -303,12 +400,7 @@ def _cmd_data_attach_labels(args: argparse.Namespace) -> int:
         attach_labels,
     )
 
-    values = np.load(args.values)
-    if args.head_json:
-        head = json.loads(args.head)
-    else:
-        head = args.head
-    attach_labels(args.data, head=head, values=values)
+    attach_labels(args.data, head=args.head, values=np.load(args.values))
     _LOG.info("Labels attached to %s", args.data)
     return 0
 
@@ -320,25 +412,9 @@ def get_parser() -> argparse.ArgumentParser:
         epilog="Run dpa-adapt COMMAND --help for the inputs and outputs of a command.",
     )
     parser_log = argparse.ArgumentParser(add_help=False)
-    parser_log.add_argument(
-        "-v",
-        "--log-level",
-        choices=["DEBUG", "3", "INFO", "2", "WARNING", "1", "ERROR", "0"],
-        default="INFO",
-        help="set verbosity level by string or number, 0=ERROR, 1=WARNING, "
-        "2=INFO and 3=DEBUG",
-    )
-    parser_log.add_argument(
-        "-l",
-        "--log-path",
-        type=str,
-        default=None,
-        help="set log file to log messages to disk, if not specified, "
-        "the logs will only be output to console",
-    )
-
+    add_log_arguments(parser_log)
     parser.add_argument(
-        "--version", action="version", version=f"dpa-adapt v{__version__}"
+        "--version", action="version", version=f"dpa-adapt (DeePMD-kit {__version__})"
     )
 
     subparsers = parser.add_subparsers(title="subcommands", dest="command")
@@ -357,14 +433,25 @@ def get_parser() -> argparse.ArgumentParser:
         choices=POOLING_METHODS,
         help="Pool atomic descriptors within each frame (default: mean).",
     )
+    source.add_argument(
+        "--type-map",
+        help="Comma-separated element order for neural training or for inputs "
+        "without element names when extracting fixed features.",
+    )
     regressor = argparse.ArgumentParser(add_help=False, parents=[source])
     regressor.add_argument(
         "--predictor",
         default="rf",
-        choices=["rf", "linear", "ridge", "mlp"],
+        choices=REGRESSORS,
         help="Scikit-learn regressor (default: rf). Both linear and ridge use Ridge.",
     )
     regressor.add_argument("--seed", type=int, default=42, help="Random seed.")
+    regressor.add_argument(
+        "--fparam-dim",
+        type=int,
+        default=0,
+        help="Width of the per-frame context in set.*/fparam.npy (default 0).",
+    )
     bundle = argparse.ArgumentParser(add_help=False, parents=[parser_log])
     bundle.add_argument(
         "--model", required=True, help="Path to a trusted predictor bundle (.pth)."
@@ -395,12 +482,14 @@ def get_parser() -> argparse.ArgumentParser:
         "--train-data", required=True, nargs="+", help="Training system directories."
     )
     parser_fit.add_argument(
-        "--valid-data", default=None, nargs="+", help="Validation system directories."
+        "--valid-data",
+        nargs="+",
+        help="Validation systems, required for frozen_head and finetune.",
     )
     parser_fit.add_argument(
         "--strategy",
         default="frozen_sklearn",
-        choices=["frozen_sklearn", "frozen_head", "finetune", "mft"],
+        choices=STRATEGIES,
         help="Fit a scikit-learn regressor (default), train a head only, "
         "update the full model, or jointly train an auxiliary task.",
     )
@@ -410,77 +499,68 @@ def get_parser() -> argparse.ArgumentParser:
         help="Label filename without .npy. Use a comma-separated list for "
         "multiple scalar targets with frozen_sklearn.",
     )
-    parser_fit.add_argument(
+    fixed = parser_fit.add_argument_group("Fixed features (frozen_sklearn)")
+    fixed.add_argument(
         "--output", default="frozen_model.pth", help="Scikit-learn predictor bundle."
     )
-    parser_fit.add_argument(
-        "--type-map", help="Comma-separated symbols in local type order."
+    neural = parser_fit.add_argument_group(
+        "Neural training (frozen_head, finetune and mft)"
     )
-    parser_fit.add_argument(
+    neural.add_argument(
         "--task-dim", type=int, default=1, help="Values per frame in a neural target."
     )
-    parser_fit.add_argument(
+    neural.add_argument(
         "--intensive",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Average atomic properties. Use --no-intensive for their sum.",
     )
-    parser_fit.add_argument("--max-steps", type=int, default=100_000)
-    parser_fit.add_argument("--learning-rate", type=float, default=1e-3)
-    parser_fit.add_argument("--stop-lr", type=float, default=1e-5)
-    parser_fit.add_argument("--batch-size", type=_parse_batch_size, default="auto:512")
-    parser_fit.add_argument("--output-dir", default="./dpa_output")
-    parser_fit.add_argument("--save-freq", type=int, default=10_000)
-    parser_fit.add_argument("--disp-freq", type=int, default=1_000)
-    # MFT-only flags
-    parser_fit.add_argument(
-        "--aux-data",
-        default=None,
-        nargs="+",
-        help="(mft) Auxiliary system directories.",
+    neural.add_argument("--max-steps", type=int, default=100_000)
+    neural.add_argument("--learning-rate", type=float, default=1e-3)
+    neural.add_argument("--stop-lr", type=float, default=1e-5)
+    neural.add_argument(
+        "--batch-size",
+        type=_parse_batch_size,
+        default="auto:512",
+        help="Batch size for single-task training or both energy branches. "
+        "Property MFT uses the branch-specific batch sizes below.",
     )
-    parser_fit.add_argument(
-        "--aux-branch",
-        default="Default",
-        help="(mft) Aux branch name in checkpoint.",
+    neural.add_argument("--output-dir", default="./dpa_output")
+    neural.add_argument("--save-freq", type=int, default=10_000)
+    neural.add_argument("--disp-freq", type=int, default=1_000)
+    joint = parser_fit.add_argument_group("Joint training (mft)")
+    joint.add_argument(
+        "--aux-data", nargs="+", help="Auxiliary energy systems, required for mft."
     )
-    parser_fit.add_argument(
+    joint.add_argument(
+        "--aux-branch", default="Default", help="Checkpoint energy task."
+    )
+    joint.add_argument(
         "--aux-prob",
         type=float,
         default=0.5,
-        help="(mft) Sampling weight for aux branch.",
+        help="Sampling weight for the energy task.",
     )
-    parser_fit.add_argument(
+    joint.add_argument(
         "--mft-type-map",
-        default=None,
-        help="(mft) Global (shared) type map for MFT. Must be the union of "
-        "elements in both aux and downstream datasets. "
-        "Comma-separated, e.g. 'H,C,N,O'. "
-        "Auto-detected from checkpoint if omitted.",
+        help="Shared element order covering both datasets, separated by commas. "
+        "Defaults to the selected energy task's type map.",
     )
-    parser_fit.add_argument(
+    joint.add_argument(
         "--downstream-task-type",
         default="property",
         choices=["ener", "property"],
-        help="(mft) Downstream head type.",
+        help="Downstream head type.",
     )
-    parser_fit.add_argument(
+    joint.add_argument(
         "--aux-batch-size",
         type=_parse_batch_size,
-        default=None,
-        help="(mft) Batch size for aux branch.",
+        help="Auxiliary batch size (default auto:128 for property MFT).",
     )
-    parser_fit.add_argument(
+    joint.add_argument(
         "--downstream-batch-size",
         type=_parse_batch_size,
-        default=None,
-        help="(mft) Batch size for downstream.",
-    )
-    parser_fit.add_argument(
-        "--fparam-dim",
-        type=int,
-        default=0,
-        help="Width of the per-frame context in set.*/fparam.npy (default: 0).",
+        help="Downstream batch size (default auto:512 for property MFT).",
     )
 
     parser_cv = subparsers.add_parser(
@@ -494,17 +574,24 @@ def get_parser() -> argparse.ArgumentParser:
     )
     parser_cv.add_argument("--label-key", default="energy")
     parser_cv.add_argument(
-        "--cv", default="5", help="Number of folds (default: 5) or holdout."
+        "--cv",
+        type=_parse_cv,
+        default=5,
+        help="Number of folds (default: 5) or holdout.",
     )
     parser_cv.add_argument(
         "--group-by",
         choices=["formula", "system"],
         default="formula",
         help="Keep systems under the same parent directory together (formula) "
-        "or treat each input system as an independent group (system).",
+        "or group by distinct system path (system).",
     )
     parser_cv.add_argument(
-        "--granularity", default="composition", choices=["frame", "composition"]
+        "--granularity",
+        default="composition",
+        choices=["frame", "composition"],
+        help="Fit and score individual frames (frame) or average features and labels "
+        "within each group before fitting and scoring (composition, the CLI default).",
     )
 
     parser_predict = subparsers.add_parser(
@@ -532,11 +619,12 @@ def get_parser() -> argparse.ArgumentParser:
         required=True,
     )
 
-    # data convert
+    data_log = argparse.ArgumentParser(add_help=False)
+    add_log_arguments(data_log, suppress_defaults=True)
     parser_data_convert = data_subparsers.add_parser(
         "convert",
         help="Convert structure/CSV file → deepmd/npy (format auto-detected)",
-        parents=[parser_log],
+        parents=[data_log],
     )
     parser_data_convert.set_defaults(handler=_cmd_data_convert)
     parser_data_convert.add_argument("--input", required=True)
@@ -544,15 +632,21 @@ def get_parser() -> argparse.ArgumentParser:
     parser_data_convert.add_argument(
         "--fmt",
         default=None,
-        help="Format hint (auto-detected if omitted). "
-        "Use 'smiles' for CSV+SMILES, otherwise "
-        "dpdata format string (vasp/poscar, vasp/outcar, …).",
+        help="Override format detection with a dpdata format or 'smiles' for "
+        "a molecular table. Use 'smiles' with --mol-dir for pre-generated structures.",
     )
     parser_data_convert.add_argument("--type-map", default=None)
     parser_data_convert.add_argument(
-        "--no-validate", dest="validate", action="store_false"
+        "--no-validate",
+        dest="validate",
+        action="store_false",
+        help="Skip validation of converted structure files.",
     )
-    parser_data_convert.add_argument("--strict", action="store_true")
+    parser_data_convert.add_argument(
+        "--strict",
+        action="store_true",
+        help="For structure files, stop at the first conversion or validation issue.",
+    )
     parser_data_convert.add_argument("--property-name", default=None)
     parser_data_convert.add_argument("--property-col", default="Property")
     parser_data_convert.add_argument("--smiles-col", default="SMILES")
@@ -560,7 +654,7 @@ def get_parser() -> argparse.ArgumentParser:
     parser_data_convert.add_argument(
         "--mol-template",
         default="id{row}.mol",
-        help="Filename template under --mol-dir; use {row} for the CSV row index.",
+        help="Template under --mol-dir. Use {row} for the zero-based data row index.",
     )
     parser_data_convert.add_argument("--train-ratio", type=float, default=0.9)
     parser_data_convert.add_argument(
@@ -575,29 +669,42 @@ def get_parser() -> argparse.ArgumentParser:
         default=None,
         help="Random seed for RDKit conformer generation (SMILES input).",
     )
-    parser_data_convert.add_argument("--overwrite", action="store_true")
+    parser_data_convert.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace existing structure sets, type files and the batch manifest. "
+        "For molecular tables, remove the entire output directory.",
+    )
 
     # data validate
     parser_data_validate = data_subparsers.add_parser(
         "validate",
         help="Sanity-check deepmd/npy directories",
-        parents=[parser_log],
+        parents=[data_log],
     )
     parser_data_validate.set_defaults(handler=_cmd_data_validate)
     parser_data_validate.add_argument("--data", required=True, nargs="+")
-    parser_data_validate.add_argument("--strict", action="store_true")
+    parser_data_validate.add_argument(
+        "--strict", action="store_true", help="Fail on warnings as well as errors."
+    )
 
     # data attach-labels
     parser_data_attach = data_subparsers.add_parser(
         "attach-labels",
         help="Attach .npy labels to deepmd/npy directory",
-        parents=[parser_log],
+        parents=[data_log],
     )
     parser_data_attach.set_defaults(handler=_cmd_data_attach_labels)
     parser_data_attach.add_argument("--data", required=True)
-    parser_data_attach.add_argument("--head", required=True)
-    parser_data_attach.add_argument("--head-json", action="store_true")
-    parser_data_attach.add_argument("--values", required=True)
+    parser_data_attach.add_argument(
+        "--head", required=True, help="Label name without .npy."
+    )
+    parser_data_attach.add_argument(
+        "--head-json", action="store_true", help="Parse --head as JSON."
+    )
+    parser_data_attach.add_argument(
+        "--values", required=True, help="Read label values from this .npy file."
+    )
 
     return parser
 
@@ -609,21 +716,26 @@ def main(args: Sequence[str] | None = None) -> None:
     if options.command is None:
         parser.print_help()
         return
-    level = options.log_level
-    level = (4 - int(level)) * 10 if level.isdigit() else getattr(logging, level)
-    previous = _LOG.level
-    handlers = _command_handlers(level, options.log_path)
-    _LOG.setLevel(level)
-    for handler in handlers:
-        _LOG.addHandler(handler)
-    try:
-        status = options.handler(options)
-    except DPADataError as exc:
-        _LOG.error("%s", exc)
-        status = 1
-    finally:
-        _LOG.setLevel(previous)
-        for handler in handlers:
-            _LOG.removeHandler(handler)
-            handler.close()
+    if getattr(options, "head_json", False):
+        try:
+            options.head = label_key(json.loads(options.head))
+        except (TypeError, ValueError):
+            parser.error(
+                "With --head-json, pass a valid JSON fitting definition "
+                "or a JSON string naming the label."
+            )
+    with ExitStack() as resources:
+        _prepare_command(options, resources)
+        level = get_ll(options.log_level)
+        resources.callback(_LOG.setLevel, _LOG.level)
+        _LOG.setLevel(level)
+        for handler in _command_handlers(level, options.log_path):
+            resources.callback(handler.close)
+            _LOG.addHandler(handler)
+            resources.callback(_LOG.removeHandler, handler)
+        try:
+            status = options.handler(options)
+        except DPADataError as exc:
+            _LOG.error("%s", exc)
+            status = 1
     sys.exit(status)

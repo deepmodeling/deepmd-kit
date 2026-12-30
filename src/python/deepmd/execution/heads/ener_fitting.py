@@ -10,7 +10,8 @@ from deepmd.execution.kernels.dispatch import (
     fused_operators_enabled,
 )
 from deepmd.execution.kernels.fitting.graph import (
-    fitting_eligible,
+    FittingLayout,
+    fitting_layout,
     graph_fitting,
 )
 from deepmd.execution.kernels.fitting.graph import (
@@ -35,37 +36,31 @@ class EnergyFittingNet(InvariantFittingModule, EnergyFittingNetDP):
         vacuum_descriptor: torch.Tensor | None = None,
         return_middle_output: bool = False,
         condition: Any = None,
+        node_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Graph-native fitting forward, fused when the backend supports it.
+        """Evaluate an eligible inference network with the fused fitting operator.
 
-        An inference-mode call on an eligible network (see
-        :func:`~deepmd.execution.kernels.fitting.graph.fitting_eligible`)
-        routes through the fused operator of the backend device; anything else
-        keeps the dpmodel reference. Routing resolves against the backend
-        device rather than a traced tensor, because every export traces on CPU
-        and moves the program afterwards. A vacuum reference per type is a
-        constant that enters the operator through the bias; references that
-        follow the atoms (an MoE descriptor) keep the reference path, as does
-        an MoE network. The fused operator returns the output alone, so a call
-        that also asks for the middle output keeps the reference.
+        Resolve the layout for the deployment device. The operator accepts
+        a bias per type, including an isolated reference shared by that type.
+        Node-specific references and requests for intermediate activations
+        require the ordinary network.
         """
         if (
             not self.training
-            and self.moe is None
             and not return_middle_output
             and fparam is None
             and aparam is None
             and (vacuum_descriptor is None or vacuum_descriptor.ndim == 2)
             and fused_operators_enabled()
             and fused_fitting_available()
-            and fitting_eligible(self)
+            and isinstance(layout := fitting_layout(self), FittingLayout)
         ):
             atom_bias = self.bias_atom_e
             if self.vacuum_ref:
                 atom_bias = atom_bias - self.vacuum_property(vacuum_descriptor).to(
                     atom_bias.dtype
                 )
-            return graph_fitting(self, descriptor, atype, atom_bias)
+            return graph_fitting(self, descriptor, atype, atom_bias, layout=layout)
         return EnergyFittingNetDP.call_graph(
             self,
             descriptor,
@@ -78,4 +73,5 @@ class EnergyFittingNet(InvariantFittingModule, EnergyFittingNetDP):
             vacuum_descriptor=vacuum_descriptor,
             return_middle_output=return_middle_output,
             condition=condition,
+            node_mask=node_mask,
         )

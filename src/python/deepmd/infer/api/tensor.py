@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from typing import (
-    Any,
-)
-
 import numpy as np
 
 from deepmd.infer.api.evaluator import (
@@ -28,7 +24,9 @@ class DeepTensor(DeepEval):
         fparam: np.ndarray | None = None,
         aparam: np.ndarray | None = None,
         mixed_type: bool = False,
-        **kwargs: Any,
+        *,
+        charge_spin: np.ndarray | None = None,
+        spin: np.ndarray | None = None,
     ) -> np.ndarray:
         """Evaluate the tensor at each atom or for the entire frame.
 
@@ -51,7 +49,8 @@ class DeepTensor(DeepEval):
             fparam=fparam,
             aparam=aparam,
             output=name,
-            **kwargs,
+            charge_spin=charge_spin,
+            spin=spin,
         )[name]
 
     def eval_full(
@@ -63,13 +62,16 @@ class DeepTensor(DeepEval):
         fparam: np.ndarray | None = None,
         aparam: np.ndarray | None = None,
         mixed_type: bool = False,
-        **kwargs: Any,
+        *,
+        charge_spin: np.ndarray | None = None,
+        spin: np.ndarray | None = None,
     ) -> tuple[np.ndarray, ...]:
         """Return the global tensor and its force and virial components.
 
         The model must declare both coordinate and cell derivatives.
         Inputs follow :meth:`eval`. Set ``atomic=True`` to include the
-        atomic tensor and atomic virial contributions.
+        atomic tensor and atomic virial contributions. Use ``predict()``
+        to select named outputs or omit the virial.
 
         Returns
         -------
@@ -84,7 +86,7 @@ class DeepTensor(DeepEval):
         atom_virial : np.ndarray
             Atomic virial with shape (nframes, nout, natoms, 9), if requested.
         """
-        fields = self.session.graph_outputs
+        fields = self.available_outputs
         if "force" not in fields or "virial" not in fields:
             raise NotImplementedError(
                 "This tensor model does not provide coordinate and cell derivatives. "
@@ -97,7 +99,8 @@ class DeepTensor(DeepEval):
             atomic=atomic,
             fparam=fparam,
             aparam=aparam,
-            **kwargs,
+            charge_spin=charge_spin,
+            spin=spin,
         )
 
         atom, frame = self._readout

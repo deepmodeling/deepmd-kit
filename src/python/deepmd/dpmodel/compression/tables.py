@@ -20,13 +20,20 @@ from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
     xp_asarray_nodetach,
+    xp_sigmoid,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
     compute_smooth_weight,
 )
 from deepmd.dpmodel.nn.network import (
+    GELU_CUBIC,
+    GELU_SCALE,
     EmbeddingNet,
     get_activation_fn,
+)
+from deepmd.dpmodel.precision import (
+    get_promoted_dtype,
+    get_xp_precision,
 )
 
 if TYPE_CHECKING:
@@ -66,7 +73,9 @@ def build_tables(
         on the device of the weights.
     list of np.ndarray
         Host metadata containing the lower and upper fine bounds, the outer
-        bound, the two strides and the overflow check frequency.
+        bound, the two strides and the configured frequency. The frequency
+        is stored as metadata. Evaluation uses endpoint tangents outside
+        the table without periodic range checks.
     """
     if stride_1 <= 0 or stride_2 <= 0 or extrapolate < 1:
         raise ValueError(
@@ -75,6 +84,11 @@ def build_tables(
         )
     mean = to_numpy_array(block["davg"]).reshape(block.ntypes, block.nnei, -1)
     std = to_numpy_array(block["dstd"]).reshape(mean.shape)
+    # The native layout and its coefficient arrays share one storage type.
+    # Half precision cannot resolve the knots of a typical fine grid.
+    dtype = get_promoted_dtype(mean.dtype)
+    mean = mean.astype(dtype, copy=False)
+    std = std.astype(dtype, copy=False)
     weight = compute_smooth_weight(
         np.asarray(min_nbor_dist, dtype=np.float64), block.rcut_smth, block.rcut
     )
@@ -124,7 +138,7 @@ def build_tables(
             info.append(np.zeros(6, dtype=mean.dtype))
             continue
         knots, bounds = grids[center if len(grids) > 1 else 0]
-        data.append(_coefficients(networks[index], knots))
+        data.append(_coefficients(networks[index], knots, dtype))
         info.append(bounds.copy())
     return data, info
 
@@ -170,6 +184,13 @@ def _grid(
         if angular:
             lo = -hi
         end = cast(float(hi) * extrapolate)
+    if int((hi - lo) / cast(fine)) != left + right or (
+        angular and int((end - hi) / cast(coarse)) != prefix
+    ):
+        raise ValueError(
+            f"The requested spline intervals cannot be represented in {dtype}. "
+            "Increase the strides or the descriptor precision."
+        )
 
     # The last coarse interval may extend beyond the extrapolation point.
     # Native lookup uses the predecessor of that point in the stored dtype.
@@ -188,7 +209,7 @@ def _grid(
     return knots, info
 
 
-def _coefficients(network: EmbeddingNet, knots: np.ndarray) -> Array:
+def _coefficients(network: EmbeddingNet, knots: np.ndarray, dtype: np.dtype) -> Array:
     """Match values, slopes and curvatures at both ends of each interval."""
     weight = network.layers[0].w
     xp = array_api_compat.array_namespace(weight)
@@ -197,7 +218,25 @@ def _coefficients(network: EmbeddingNet, knots: np.ndarray) -> Array:
     # by powers of the interval width, even for single-precision tables.
     x = xp.asarray(knots[:, None], dtype=xp.float64, device=device)
     value, slope, curvature = embedding_derivatives(network, x)
-    h = x[1:] - x[:-1]
+    coeff = xp.stack(
+        quintic_coefficients(value, slope, curvature, x[1:] - x[:-1]), axis=-1
+    )
+    return xp.astype(
+        xp.reshape(coeff, (len(knots) - 1, -1)),
+        get_xp_precision(xp, dtype.name),
+        copy=False,
+    )
+
+
+def quintic_coefficients(
+    value: Array, slope: Array, curvature: Array, h: Array | float
+) -> tuple[Array, Array, Array, Array, Array, Array]:
+    """Match the value and first two derivatives at both ends of each interval.
+
+    Knot arrays have shape (S + 1, W). The interval width ``h`` is uniform
+    or has shape (S, 1). Each returned coefficient has shape (S, W), in
+    ascending powers of the distance from the left knot.
+    """
     a0 = value[:-1]
     a1 = slope[:-1]
     a2 = curvature[:-1] * 0.5
@@ -209,8 +248,7 @@ def _coefficients(network: EmbeddingNet, knots: np.ndarray) -> Array:
     a3 = (10 * dv - 4 * ds + dc) / h**3
     a4 = (-15 * dv + 7 * ds - 2 * dc) / h**4
     a5 = (6 * dv - 3 * ds + dc) / h**5
-    coeff = xp.stack((a0, a1, a2, a3, a4, a5), axis=-1)
-    return xp.astype(xp.reshape(coeff, (len(knots) - 1, -1)), weight.dtype, copy=False)
+    return a0, a1, a2, a3, a4, a5
 
 
 def embedding_derivatives(
@@ -235,14 +273,9 @@ def embedding_derivatives(
         if layer.idt is not None:
             scale = xp_asarray_nodetach(xp, layer.idt, dtype=x.dtype, device=device)
             y, dy, d2y = y * scale, dy * scale, d2y * scale
-        width_in, width_out = w.shape
-        if layer.resnet and width_out in (width_in, 2 * width_in):
-            if width_out == 2 * width_in:
-                x = xp.concat((x, x), axis=-1)
-                dx = xp.concat((dx, dx), axis=-1)
-                d2x = xp.concat((d2x, d2x), axis=-1)
-            y, dy, d2y = y + x, dy + dx, d2y + d2x
-        x, dx, d2x = y, dy, d2y
+        x = layer.add_residual(x, y)
+        dx = layer.add_residual(dx, dy)
+        d2x = layer.add_residual(d2x, d2y)
     return x, dx, d2x
 
 
@@ -256,12 +289,10 @@ def activation_derivatives(name: str, x: Array, y: Array) -> tuple[Array, Array]
         return slope, -2 * y * slope
     if name in ("gelu", "gelu_tf"):
         # GELU uses x * (1 + tanh(g(x))) / 2 with a cubic argument g.
-        scale = math.sqrt(2 / math.pi)
-        cubic = 0.044715
-        t = xp.tanh(scale * (x + cubic * x**3))
-        dg = scale * (1 + 3 * cubic * x**2)
+        t = xp.tanh(GELU_SCALE * (x + GELU_CUBIC * x**3))
+        dg = GELU_SCALE * (1 + 3 * GELU_CUBIC * x**2)
         dt = (1 - t**2) * dg
-        d2t = (1 - t**2) * (6 * cubic * scale * x - 2 * t * dg**2)
+        d2t = (1 - t**2) * (6 * GELU_CUBIC * GELU_SCALE * x - 2 * t * dg**2)
         return 0.5 * (1 + t + x * dt), dt + 0.5 * x * d2t
     if name in ("relu", "relu6"):
         active = x > 0 if name == "relu" else (x > 0) & (x < 6)
@@ -270,9 +301,7 @@ def activation_derivatives(name: str, x: Array, y: Array) -> tuple[Array, Array]
         slope = y * (1 - y)
         return slope, slope * (1 - 2 * y)
     if name in ("softplus", "silu"):
-        # The extrapolation region can contain large negative inputs.
-        tail = xp.exp(-xp.abs(x))
-        sigmoid = xp.where(x >= 0, 1 / (1 + tail), tail / (1 + tail))
+        sigmoid = xp_sigmoid(x)
         slope = sigmoid * (1 - sigmoid)
         if name == "softplus":
             return sigmoid, slope

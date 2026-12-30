@@ -12,9 +12,6 @@ import pytest
 from deepmd.config.factory import (
     get_model,
 )
-from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-    DPAtomicModel,
-)
 from deepmd.dpmodel.atomic_model.inner_potential import (
     InnerPotentialAtomicModel,
 )
@@ -32,8 +29,9 @@ from ....cases.models.bridging import (
     TRUNCATION,
     TYPE_MAP,
     ZBL_CONFIG,
+    periodic_zbl_dimer,
 )
-from .zbl import (
+from ....cases.reference.zbl import (
     ZBLReference,
 )
 
@@ -78,11 +76,6 @@ def test_bridged_energies_and_portable_records(tmp_path: Path) -> None:
     assert learned.descriptor.contact_clamp.inner == CLAMP
     assert inner.potential.truncation == TRUNCATION
     assert inner.potential.pair_table.dtype == np.float64
-    assert atomic.atom_exclude_types == [] and atomic.atom_excl is None
-    assert atomic.pair_exclude_types == []
-    assert not model.has_chg_spin_ebd()
-    assert model.get_dim_chg_spin() == 0
-
     baseline = EnergyModel(atomic_model_=learned)
     pair_sum = ZBLReference(TYPE_MAP, TRUNCATION).total(coord[0], atype[0])
     assert pair_sum > 1e-3
@@ -92,11 +85,14 @@ def test_bridged_energies_and_portable_records(tmp_path: Path) -> None:
         rtol=1e-10,
         atol=1e-10,
     )
+    x, types, cell, expected = periodic_zbl_dimer()
+    np.testing.assert_allclose(
+        model(x, types, box=cell)["energy"] - baseline(x, types, box=cell)["energy"],
+        expected,
+        rtol=1e-10,
+        atol=1e-10,
+    )
     periodic = model(coord, atype, box=box)
-    assert (
-        periodic["energy"] - baseline(coord, atype, box=box)["energy"]
-    ).item() > 1e-3
-
     nlh = get_model({**ZBL_CONFIG, "bridging_method": "nlh"})
     nlh_energy = nlh(coord, atype, box=box)["energy"]
     assert abs((periodic["energy"] - nlh_energy).item()) > 1e-6
@@ -122,6 +118,13 @@ def test_bridged_energies_and_portable_records(tmp_path: Path) -> None:
         np.testing.assert_allclose(
             public["atom_energy"].sum(axis=1), energy, rtol=1e-12
         )
+
+    with pytest.raises(ValueError, match="No pretrained weights"):
+        model.change_type_map(["O", "Ni", "Cs"])
+    assert model.get_type_map() == TYPE_MAP
+    np.testing.assert_array_equal(
+        model(coord, atype, box=box)["energy"], periodic["energy"]
+    )
 
     path = str(tmp_path / "bridged.dp")
     save_dp_model(path, {"model": model.serialize()})
@@ -164,34 +167,12 @@ def test_bridged_preset_belongs_to_output_statistics() -> None:
     np.testing.assert_allclose(loaded.atomic_model.out_bias, am.out_bias)
 
 
-def test_linear_graph_requires_compatible_neighborhoods() -> None:
-    """A bounded component cannot truncate an analytical full-cutoff term."""
-
-    class BoundedTerm(InnerPotentialAtomicModel):
-        def requires_full_neighbor_list(self) -> bool:
-            return False
-
-        def uses_graph_lower(self) -> bool:
-            return False
-
-    inputs = {"type_map": ["Ni", "O"], "rcut": 4.0, "sel": [8]}
-    full = InnerPotentialAtomicModel(**inputs)
-    compatible = LinearEnergyAtomicModel(
-        [full, InnerPotentialAtomicModel(**inputs)], type_map=["Ni", "O"], weights="sum"
-    )
-    assert compatible.uses_graph_lower()
-    assert not compatible.supports_native_spin()
-    mixed = LinearEnergyAtomicModel(
-        [full, BoundedTerm(**inputs)], type_map=["Ni", "O"], weights="sum"
-    )
-    assert not mixed.uses_graph_lower()
-    assert mixed.requires_full_neighbor_list()
-    with pytest.raises(ValueError, match="full neighbor list"):
-        LinearEnergyModel(atomic_model_=mixed)
-
-
 def test_conditioning_and_exclusions() -> None:
     """The bridge exposes all inputs and exclusions of the physical model."""
+    plain = get_model(ZBL_CONFIG)
+    assert plain.atomic_model.atom_exclude_types == []
+    assert plain.atomic_model.pair_exclude_types == []
+    assert not plain.has_chg_spin_ebd() and plain.get_dim_chg_spin() == 0
     config = copy.deepcopy(ZBL_CONFIG)
     config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[1.0, 2.0])
     config["pair_exclude_types"] = [[0, 1]]
@@ -222,43 +203,14 @@ def test_bridged_spin_consumer() -> None:
     assert atomic.pair_exclude_types == [[0, 1]]
 
 
-def _learned(dim: int, default: list[float] | None) -> DPAtomicModel:
-    config = copy.deepcopy(ZBL_CONFIG)
-    config.pop("bridging_method")
-    config["fitting_net"].update(numb_fparam=dim, default_fparam=default)
-    return get_model(config).atomic_model
-
-
-def test_composition_frame_parameters() -> None:
-    """Only children consuming frame parameters constrain their common default."""
-    first = _learned(1, [1.0])
-    with pytest.raises(ValueError, match="fparam dimension"):
-        LinearEnergyAtomicModel(
-            [first, _learned(2, None)], type_map=TYPE_MAP, weights="sum"
-        )
-    for default in ([1.0], [0.0], None):
-        model = LinearEnergyAtomicModel(
-            [first, _learned(1, default)], type_map=TYPE_MAP, weights="sum"
-        )
-        shared = default == [1.0]
-        assert model.has_default_fparam() is shared
-        assert model.get_default_fparam() == ([1.0] if shared else None)
-
+def test_bridged_frame_parameters() -> None:
+    """The analytical child preserves the learned model's frame defaults."""
     config = copy.deepcopy(ZBL_CONFIG)
     config["fitting_net"].update(numb_fparam=3, default_fparam=[0.1, 0.2, 0.3])
     bridged = get_model(config)
     assert bridged.get_dim_fparam() == 3
     assert bridged.has_default_fparam()
     assert bridged.get_default_fparam() == [0.1, 0.2, 0.3]
-
-
-def test_incompatible_intensive_terms(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Linear combinations require consistent intensive or extensive outputs."""
-    first = InnerPotentialAtomicModel(type_map=TYPE_MAP, rcut=4.0)
-    second = InnerPotentialAtomicModel(type_map=TYPE_MAP, rcut=4.0)
-    monkeypatch.setattr(second, "get_intensive", lambda: True)
-    with pytest.raises(ValueError, match="intensive and extensive"):
-        LinearEnergyAtomicModel([first, second], type_map=TYPE_MAP, weights="sum")
 
 
 def test_set_by_statistic_fits_raw_labels() -> None:

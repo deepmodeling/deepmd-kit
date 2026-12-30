@@ -43,7 +43,7 @@ sites[:, 0] = frame
 data = Path("molecule/set.000")
 np.save(data / f"{field}.npy", frame)
 np.save(data / f"atomic_{field}.npy", sites)
-config = json.loads(Path("property.json").read_text())
+config = json.loads(Path("base.json").read_text())
 config["model"]["atom_exclude_types"] = [1]
 config["model"]["fitting_net"] = {"type": kind, "neuron": [16, 16], "seed": 2}
 config["loss"] = {"type": "tensor", "pref": 1, "pref_atomic": 1}
@@ -102,9 +102,10 @@ frame array. Check symmetry after reshaping polarizabilities to
 cell vectors should rotate a dipole to Qμ and a polarizability to QαQᵀ.
 
 For the dipole checkpoint, `model.eval_full(xyz, None, types)` returns
-the frame dipole, its negative coordinate derivative with shape
-`(F, 3, N, 3)` and the component virials with shape `(F, 3, 9)`.
+the frame dipole, derivatives with shape `(F, 3, N, 3)` and component
+virials with shape `(F, 3, 9)`.
 The first axis after the frame indexes the dipole component. For
 labels in e·Å, these derivatives have units of e and e·Å respectively.
-The field named `force` in this response differentiates the dipole.
+The second item of the `eval_full` tuple is the negative coordinate
+derivative of the dipole. `predict` returns it under the key `force`.
 The polarizability head supplies only fitted tensors. Use `eval` for it.

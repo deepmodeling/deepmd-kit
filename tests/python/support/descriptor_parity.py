@@ -21,8 +21,8 @@ from deepmd.dpmodel.neighbor.nlist import (
     extend_coord_with_ghosts,
 )
 
-from .model_parity import (
-    _water_inputs,
+from ...cases.data.water import (
+    water_inputs,
 )
 from .serialization import (
     PortableRecordTest,
@@ -37,7 +37,7 @@ class DescriptorTest(PortableRecordTest):
 
     def setUp(self) -> None:
         self.ntypes = 2
-        self.coords, self.atype, self.box = _water_inputs()
+        self.coords, self.atype, self.box = water_inputs()
         self.nloc = self.atype.shape[1]
         precision = self.data.get("precision", "float64")
         if precision == "float32":
@@ -56,12 +56,16 @@ class DescriptorTest(PortableRecordTest):
         coord = asarray(self.coords)
         atype = asarray(self.atype)
         box = asarray(self.box.reshape(1, 3, 3))
+        conditions = {}
+        if self.charge_spin is not None:
+            conditions["charge_spin"] = asarray(self.charge_spin)
+        full = model.requires_full_neighbor_list()
         if array_api_compat.is_torch_array(coord):
             from deepmd.execution.runtime.env import (
                 PRECISION_DICT,
             )
 
-            if model.requires_full_neighbor_list():
+            if full:
                 graph = build_neighbor_graph(coord, atype, box, model.get_rcut())
             else:
                 graph = build_bounded_graph(
@@ -72,9 +76,6 @@ class DescriptorTest(PortableRecordTest):
                     model.get_nsel(),
                     edge_dtype=PRECISION_DICT.get(model.ranked_edge_precision()),
                 )
-            conditions = {}
-            if self.charge_spin is not None:
-                conditions["charge_spin"] = asarray(self.charge_spin)
             features = model(graph, atype.flatten(), **conditions)
             return tuple(
                 None if value is None else to_numpy_array(value)[None]
@@ -89,14 +90,12 @@ class DescriptorTest(PortableRecordTest):
             ext_atype,
             self.nloc,
             model.get_rcut(),
-            model.get_sel(),
+            ext_atype.shape[1] if full else model.get_sel(),
             distinguish_types=not self.mixed_types,
         )
-        kwargs = {"nlist": nlist, "mapping": mapping, "fparam": None}
-        if hasattr(model, "get_dim_chg_spin") and model.get_dim_chg_spin() > 0:
-            kwargs["charge_spin"] = (
-                asarray(self.charge_spin) if self.charge_spin is not None else None
-            )
         return tuple(
-            to_numpy_array(value) for value in model(ext_coords, ext_atype, **kwargs)
+            to_numpy_array(value)
+            for value in model(
+                ext_coords, ext_atype, nlist=nlist, mapping=mapping, **conditions
+            )
         )

@@ -4,8 +4,10 @@
 import copy
 import json
 import os
-import shutil
 import zipfile
+from collections.abc import (
+    Callable,
+)
 from functools import (
     cache,
 )
@@ -28,14 +30,55 @@ from ...paths import (
 )
 
 
-def model_record(config: dict) -> dict:
+def model_record(config: dict, *, jitter_seed: int | None = None) -> dict:
     """Build NumPy weights while preserving the model definition for export."""
     from deepmd.config.factory import (
         get_model,
     )
 
-    model = get_model(copy.deepcopy(config))
-    return {"model": model.serialize(), "model_def_script": config}
+    definition = copy.deepcopy(config)
+    weights = get_model(definition).serialize()
+    if jitter_seed is not None:
+        from ...models.dpa4 import (
+            jitter_zero_arrays,
+        )
+
+        # Only the learned child has residual projections. The analytical
+        # interaction and the combination layer retain their original biases.
+        rng = np.random.default_rng(jitter_seed)
+        if definition.get("bridging_method"):
+            weights["models"][0] = jitter_zero_arrays(weights["models"][0], rng)
+        else:
+            weights = jitter_zero_arrays(weights, rng)
+    return {"model": weights, "model_def_script": definition}
+
+
+def atomic_reference(
+    energy: np.ndarray, force: np.ndarray, virial: np.ndarray
+) -> dict[str, np.ndarray]:
+    """Store site energies, forces and site virials of one frame."""
+    return {
+        "expected_e": energy[0, :, 0],
+        "expected_f": force[0],
+        "expected_v": virial[0],
+    }
+
+
+def spin_reference(
+    energy: np.ndarray,
+    force: np.ndarray,
+    force_mag: np.ndarray,
+    virial: np.ndarray,
+    atomic_virial: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Keep magnetic forces and distinguish total and site virials."""
+    return {
+        "expected_e": energy[0, :, 0],
+        "expected_f": force[0],
+        "expected_fm": force_mag[0],
+        "expected_tot_v": virial[0],
+        "expected_atom_v": atomic_virial[0],
+    }
 
 
 @cache
@@ -72,11 +115,7 @@ def write_dpa_reference(archive: str, model: str, source_script: str) -> None:
         for section, cell in (("pbc", box), ("nopbc", None)):
             e, f, v, ae, av = potential.eval(coord, cell, atype, atomic=True)
             check_reference(model, section, energy=e, force=f, virial=v)
-            sections[section] = {
-                "expected_e": ae[0, :, 0],
-                "expected_f": f[0],
-                "expected_v": av[0],
-            }
+            sections[section] = atomic_reference(ae, f, av)
 
     write_expected_ref(
         Path(archive).with_suffix(".expected"),
@@ -97,61 +136,62 @@ def export_yaml(source: str, target: str) -> None:
     deserialize_to_file(target, load_dp_model(source), do_atomic_virial=True)
 
 
+def archive_entries(path: str | Path) -> tuple[dict, set[str]]:
+    """Read the metadata and entry names for independent archive layout checks."""
+    with zipfile.ZipFile(path) as archive:
+        metadata = json.loads(archive.read("model/extra/metadata.json"))
+        return metadata, set(archive.namelist())
+
+
+def rewrite_entries(
+    source: str | Path,
+    target: str | Path,
+    replacements: dict[str, Callable[[bytes], bytes]],
+) -> None:
+    """Copy the archive one entry at a time, replacing only the named records."""
+    with zipfile.ZipFile(source) as original:
+        absent = replacements.keys() - set(original.namelist())
+        if absent:
+            raise RuntimeError(f"{source} does not contain {sorted(absent)}")
+        with zipfile.ZipFile(target, "w") as result:
+            for entry in original.infolist():
+                blob = original.read(entry)
+                if entry.filename in replacements:
+                    blob = replacements[entry.filename](blob)
+                result.writestr(entry, blob)
+
+
 def derive_pair_exclude_pt2(
-    src_pt2: str, dst_pt2: str, exclude_types: list[list[int]]
+    src_pt2: str | Path, dst_pt2: str | Path, exclude_types: list[list[int]]
 ) -> None:
-    """Derive a model-level ``pair_exclude_types`` variant of a ``.pt2`` archive.
+    """Update graph masks in the three model records and preserve compiled programs."""
 
-    Parameters
-    ----------
-    src_pt2 : str
-        Path to the no-exclusion baseline ``.pt2``. Must have the same weights
-        and neighborhood selection as the desired variant.
-    dst_pt2 : str
-        Path to write the derived ``.pt2``.
-    exclude_types : list[list[int]]
-        The ``pair_exclude_types`` list to inject, e.g. ``[[0, 1]]``.
+    def update(data: bytes, *, nested: bool = False) -> bytes:
+        record = json.loads(data)
+        model = record["model"] if nested else record
+        model["pair_exclude_types"] = exclude_types
+        return json.dumps(record).encode()
 
-    Notes
-    -----
-    Both C++ and Python apply model-level pair exclusions while building
-    the graph. Only the metadata, the serialized model and the training
-    configuration depend on the exclusion list. The compiled program and
-    any nested communication program consume the resulting masked edges.
-    """
-    with zipfile.ZipFile(src_pt2) as zin:
-        entries = [(info, zin.read(info.filename)) for info in zin.infolist()]
-    with zipfile.ZipFile(dst_pt2, "w") as zout:
-        for info, blob in entries:
-            if info.filename == "model/extra/metadata.json":
-                meta = json.loads(blob)
-                meta["pair_exclude_types"] = exclude_types
-                blob = json.dumps(meta).encode()
-            elif info.filename == "model/extra/model.json":
-                mdl = json.loads(blob)
-                mdl["model"]["pair_exclude_types"] = exclude_types
-                blob = json.dumps(mdl).encode()
-            elif info.filename == "model/extra/model_def_script.json":
-                config = json.loads(blob)
-                config["pair_exclude_types"] = exclude_types
-                blob = json.dumps(config).encode()
-            zout.writestr(info, blob)
+    rewrite_entries(
+        src_pt2,
+        dst_pt2,
+        {
+            "model/extra/metadata.json": update,
+            "model/extra/model.json": lambda data: update(data, nested=True),
+            "model/extra/model_def_script.json": update,
+        },
+    )
 
 
-def reuse_pt2(
-    src_pt2: str, dst_pt2: str, model_data: dict, *, bounded_neighbors: bool
+def check_baseline(
+    src_pt2: str | Path, model_data: dict, *, bounded_neighbors: bool
 ) -> None:
-    """Reuse an explicitly selected fixture after checking its complete model.
-
-    Check the graph layout, neighbor selection, atomic virials and every
-    serialized weight before copying an archive from the same run.
-    Creation timestamps may differ between equivalent source records.
-    """
+    """Check the graph layout, atomic virials and weights before deriving a model."""
     from deepmd.export.serialization import (
         serialize_from_file,
     )
 
-    source = serialize_from_file(src_pt2)
+    source = serialize_from_file(str(src_pt2))
 
     def equal(left: Any, right: Any) -> bool:
         if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
@@ -179,7 +219,14 @@ def reuse_pt2(
         raise ValueError(f"Incompatible lower/atomic-virial contract in {src_pt2}")
     if not equal(source["model"], model_data["model"]):
         raise ValueError(f"Model architecture or weights differ from {src_pt2}")
-    shutil.copyfile(src_pt2, dst_pt2)
+
+
+def under_lsan() -> bool:
+    """Detect standalone sanitizer runs before compiler setup clears LD_PRELOAD."""
+    return (
+        os.environ.get("DP_GEN_UNDER_SANITIZER") == "lsan"
+        or "lsan" in os.environ.get("LD_PRELOAD", "").lower()
+    )
 
 
 def prepare_runtime() -> None:

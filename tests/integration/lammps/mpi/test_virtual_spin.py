@@ -15,6 +15,9 @@ import pytest
 from ....cases.data import (
     water,
 )
+from .. import (
+    constants,
+)
 from ..launch import (
     run_pair,
 )
@@ -66,8 +69,11 @@ def _evaluate(
 
 def _check_spin_outputs(actual: dict, reference: dict) -> None:
     assert actual["pe"] == pytest.approx(reference["pe"], rel=1e-10, abs=1e-12)
-    for name in ("forces", "force_mag", "virials"):
+    for name in ("forces", "force_mag"):
         np.testing.assert_allclose(actual[name], reference[name], atol=1e-8, rtol=0)
+    np.testing.assert_allclose(
+        actual["virials"], reference["virials"], atol=1e-8 / constants.nktv2p, rtol=0
+    )
 
 
 @pytest.fixture(scope="module")
@@ -169,10 +175,11 @@ def test_interleaved_null_ghosts(tmp_path: Path) -> None:
     np.testing.assert_array_equal(multi["force_mag"][4:], 0.0)
 
 
-def test_owner_map_without_exchange(data_file: Path) -> None:
+def test_owner_map_without_exchange(data_file: Path, reference: dict) -> None:
     output = _evaluate(data_file, 1, model=SINGLE)
     for name in ("pe", "forces", "force_mag"):
         assert np.isfinite(output[name]).all()
+    _check_spin_outputs(output, reference)
 
 
 @pytest.mark.parametrize("model", [SINGLE, EXCHANGE])
@@ -187,4 +194,9 @@ def test_single_rank_requires_atom_map(data_file: Path, model: Path) -> None:
 
 
 def test_multiple_ranks_require_exchange(data_file: Path) -> None:
-    _evaluate(data_file, 2, model=SINGLE, diagnostic="use_loc_mapping=False")
+    _evaluate(
+        data_file,
+        2,
+        model=SINGLE,
+        diagnostic="This model has no multi-rank communication program.",
+    )

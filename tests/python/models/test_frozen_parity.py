@@ -101,10 +101,11 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
     np.testing.assert_allclose(
         numpy_result[field], expected[field].detach().cpu().numpy()
     )
-    reference = InferenceSession(str(checkpoint))
     observations = {"type_num": 2, "observed_type": ["H", "O"]}
-    assert reference.get_observed_types() == observations
-    outputs = reference.eval(coords, None, types, atomic=True)
+    with InferenceSession(str(checkpoint)) as reference:
+        assert reference.get_observed_types() == observations
+        input_kind = reference.metadata["lower_input_kind"]
+        outputs = reference.eval(coords, None, types, atomic=True)
     for path in (portable, checkpoint):
         frozen = get_model({"type": "frozen", "model_file": str(path)}).eval()
         assert not any(parameter.requires_grad for parameter in frozen.parameters())
@@ -124,15 +125,12 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
         actual = frozen(coord, atype, do_atomic_virial=True)
         torch.testing.assert_close(actual, expected)
 
-        evaluator = InferenceSession(frozen)
-        assert evaluator.get_model_def_script() == script
-        assert evaluator.get_observed_types() == observations
-        assert (
-            evaluator.metadata["lower_input_kind"]
-            == reference.metadata["lower_input_kind"]
-        )
-        assert evaluator.metadata["bounded_neighbors"] == bounded
-        result = evaluator.eval(coords, None, types, atomic=True)
+        with InferenceSession(frozen) as evaluator:
+            assert evaluator.get_model_def_script() == script
+            assert evaluator.get_observed_types() == observations
+            assert evaluator.metadata["lower_input_kind"] == input_kind
+            assert evaluator.metadata["bounded_neighbors"] == bounded
+            result = evaluator.eval(coords, None, types, atomic=True)
         assert result.keys() == outputs.keys()
         for name, value in outputs.items():
             np.testing.assert_allclose(

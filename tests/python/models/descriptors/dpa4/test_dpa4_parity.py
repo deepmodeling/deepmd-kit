@@ -10,12 +10,24 @@ import pytest
 import torch
 
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import SO2Linear as DPSO2Linear
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.descriptors.dpa4_nn.grid_net import (
     S2GridNet,
     SO3GridNet,
 )
 from deepmd.execution.descriptors.dpa4_nn.so2 import (
     SO2Linear,
+)
+
+from .....cases.models.dpa4 import (
+    four_atom_spin_inputs,
+    nio_model_config,
+)
+from ....support.dpa4_parity import (
+    check_inversion,
+    perturb_parameters,
 )
 
 
@@ -382,10 +394,70 @@ def test_plain_projector_load_preserves_archived_constants() -> None:
 
     source = S2GridProjector(lmax=2, precision="float64", parity=False)
     state = source.state_dict()
-    assert "to_grid_mat" in state and "from_grid_mat" in state
-    state["to_grid_mat"] = state["to_grid_mat"] * 1.00001
+    matrices = ("to_grid_mat", "from_grid_mat")
+    for name in matrices:
+        state[name] = state[name] * 1.00001
     restored = S2GridProjector(lmax=2, precision="float64", parity=False)
     restored.load_state_dict(state, strict=True)
-    torch.testing.assert_close(
-        restored.to_grid_mat, state["to_grid_mat"], atol=0, rtol=0
-    )
+    for name in matrices:
+        torch.testing.assert_close(getattr(restored, name), state[name], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {
+            "use_env_seed": False,
+            "s2_activation": [False, False],
+            "glu_activation": False,
+        },
+        {"s2_activation": [True, True], "lebedev_quadrature": False},
+        {"s2_activation": [True, True], "grid_mlp": True},
+        {"s2_activation": [True, True], "grid_branch": [2, 2, 2]},
+        {"node_wise_s2": True, "message_node_s2": True},
+        {
+            "node_wise_so3": True,
+            "message_node_so3": True,
+            "grid_mlp": True,
+            "grid_branch": [0, 2, 0],
+        },
+        {"ffn_so3_grid": True, "kmax": 1, "grid_mlp": True},
+        {"ffn_so3_grid": True, "kmax": 2, "grid_branch": [0, 0, 2]},
+        {"so3_readout": "glu", "readout_layers": 2, "readout_norm": True},
+        {"so3_readout": "mlp", "readout_layers": 2, "kmax": 2},
+        {"edge_cartesian": True, "node_cartesian": "default:2"},
+        {
+            "n_focus": 2,
+            "atten_f_mix": True,
+            "atten_v_proj": True,
+            "atten_o_proj": True,
+            "n_atten_head": 2,
+        },
+        {"radial_so2_mode": "degree", "radial_so2_rank": 0},
+        {
+            "radial_so2_mode": "degree_channel",
+            "radial_so2_rank": 0,
+            "so2_attn_res": "dependent",
+            "mixing_layers": 2,
+        },
+        {
+            "full_attn_res": "dependent",
+            "extra_node_l": 1,
+            "l_schedule": [2, 1],
+            "so3_readout": "mlp",
+        },
+        {"extra_node_l": 1, "l_schedule": [1, 2], "so3_readout": "mlp"},
+        {"block_attn_res": "independent", "l_schedule": [2, 1]},
+        {"n_blocks": 0, "extra_node_l": 1, "so3_readout": "mlp"},
+    ],
+)
+def test_o3_spin_free_physical_symmetries(options: dict) -> None:
+    """Every descriptor branch preserves inversion for nonzero trained weights."""
+    config = {"type": "dpa4", **nio_model_config()}
+    config["descriptor"].update(parity=True, channels=8, **options)
+    model = get_model(config)
+    model = model.to(device="cpu", dtype=torch.float64).eval()
+    perturb_parameters(model, 517)
+    coord, atype, _, _ = (torch.from_numpy(value) for value in four_atom_spin_inputs())
+    check_inversion(model(coord, atype), model(-coord, atype), energy_tol=2e-10)

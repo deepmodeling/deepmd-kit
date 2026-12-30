@@ -9,11 +9,14 @@ import pytest
 import torch
 
 from deepmd.execution.kernels.dpa4c.graph_compress import (
-    _reference_descriptor,
-    build_compression_artifacts,
-    compressed_operator_arguments,
-    contact_edges_input,
     dpa4c_graph_compress,
+)
+from deepmd.execution.kernels.dpa4c.reference import (
+    from_graph,
+)
+from deepmd.execution.kernels.dpa4c.tables import (
+    build_compression_artifacts,
+    contact_edges_input,
 )
 
 from .support import (
@@ -24,48 +27,26 @@ from .support import (
     _build_graph,
     _cotangent,
     _descriptor_backward,
-    _spin_free,
+    _graph_slots,
 )
-
-
-@_CPU
-def test_prepared_table_is_reused_across_calls() -> None:
-    """A second call on the same artifacts reuses the re-laid-out tables.
-
-    The re-layout costs a pass over a few megabytes, which is amortized only
-    if it happens once per model rather than once per step. The observable
-    consequence is that two calls agree exactly, since a rebuilt table would
-    still agree; the assertion here is on the cost, measured as the ratio of
-    the second call to the first on a system small enough that the table
-    dominates.
-    """
-    import time
-
-    descriptor = _build_descriptor(128, device="cpu")
-    graph, atype = _build_graph(descriptor, canonical=True, node_count=8)
-    arguments = _arguments(descriptor, graph, atype)
-
-    start = time.perf_counter()
-    first, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
-    first_seconds = time.perf_counter() - start
-
-    start = time.perf_counter()
-    second, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
-    second_seconds = time.perf_counter() - start
-
-    torch.testing.assert_close(first, second)
-    assert second_seconds < 0.5 * first_seconds
 
 
 @_CPU
 def test_leading_table_views_keep_their_interval_count() -> None:
     """A short leading view must not supply the prepared table for a full one."""
-    descriptor = _build_descriptor(16, radial_modes=2, device="cpu")
+    descriptor = _build_descriptor(16, radial_modes=2, rcut=6.0, device="cpu")
     graph, atype = _build_graph(descriptor, canonical=True)
-    arguments = _arguments(descriptor, graph, atype)
-    table = arguments[5]
-    short_arguments = (*arguments[:5], table[:1], *arguments[6:])
-    assert short_arguments[5].data_ptr() == table.data_ptr()
+    # The last knot at 1250 times 0.0048 Å rounds just below the cutoff.
+    artifacts = build_compression_artifacts(descriptor, stride=0.0048)
+    arguments = _arguments(descriptor, graph, atype, artifacts)
+    slots = _graph_slots()
+    slot = slots["table"]
+    table = arguments[slot]
+    short_arguments = list(arguments)
+    short_arguments[slot] = table[:1]
+    short_arguments[slots["table_max"]] = arguments[slots["table_stride"]]
+    short_arguments[slots["rcut"]] = arguments[slots["table_stride"]]
+    assert short_arguments[slot].data_ptr() == table.data_ptr()
     # Populate the cache using only the first interval. The subsequent call
     # needs later intervals from the same storage and the same data address.
     torch.ops.deepmd.dpa4c_graph_compress(
@@ -74,7 +55,7 @@ def test_leading_table_views_keep_their_interval_count() -> None:
     output, state = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
 
     reference_edge = graph.edge_vec.detach().clone().requires_grad_(True)
-    reference = _reference_descriptor(reference_edge, *_spin_free(arguments))
+    reference = from_graph(reference_edge, *arguments).descriptor()
     torch.testing.assert_close(output, reference, atol=3.0e-5, rtol=3.0e-5)
     cotangent = _cotangent(output)
     (reference_gradient,) = torch.autograd.grad(
@@ -87,8 +68,12 @@ def test_leading_table_views_keep_their_interval_count() -> None:
 def _check_cached_table_views(graph: Any, arguments: tuple) -> None:
     """Compare shared-storage views with freshly prepared native tables."""
     output, state = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+    repeated = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+    torch.testing.assert_close(repeated, (output, state), atol=0, rtol=0)
+    slots = _graph_slots()
+    copied = {slots[key] for key in ("table", "pair_film", "pair_mixing")}
     fresh = tuple(
-        argument.clone() if index in (5, 8, 9) else argument
+        argument.clone() if index in copied else argument
         for index, argument in enumerate(arguments)
     )
     reference, reference_state = torch.ops.deepmd.dpa4c_graph_compress(
@@ -114,12 +99,18 @@ def test_leading_pair_table_views_keep_their_type_count(radial_modes: int) -> No
     short = list(arguments)
     # The smaller configuration has one real type and one padding type.
     # Its warm-up graph contains only the real type, so every read is valid.
-    short[4] = torch.zeros_like(atype)
-    short[8] = arguments[8][:4]
-    short[9] = arguments[9][:4]
-    short[10] = arguments[10][:2]
-    short[20] = arguments[20][:2]
-    for index in (5, 8, 9):
+    slots = _graph_slots()
+    short[slots["atype"]] = torch.zeros_like(atype)
+    for name, rows in (
+        ("pair_film", 4),
+        ("pair_mixing", 4),
+        ("type_embedding", 2),
+        ("contact_edges", 2),
+    ):
+        index = slots[name]
+        short[index] = arguments[index][:rows]
+    for name in ("table", "pair_film", "pair_mixing"):
+        index = slots[name]
         assert short[index].is_contiguous()
         assert short[index].data_ptr() == arguments[index].data_ptr()
     torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *short)
@@ -145,13 +136,16 @@ def test_reshaped_table_views_keep_their_layout(
             atype,
         )
     )
-    for index in (5, 8, 9):
+    slots = _graph_slots()
+    for name in ("table", "pair_film", "pair_mixing"):
+        index = slots[name]
         original = arguments[index]
         target = smaller[index]
         smaller[index] = original.flatten()[: target.numel()].view(target.shape)
         assert smaller[index].is_contiguous()
         assert smaller[index].data_ptr() == original.data_ptr()
-    assert smaller[5].shape[0] == arguments[5].shape[0]
+    slot = slots["table"]
+    assert smaller[slot].shape[0] == arguments[slot].shape[0]
     # Warm the larger layout first: even a stale cache leaves sufficient
     # buffer space for the smaller call, but its coefficient packing is wrong.
     torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
@@ -161,8 +155,8 @@ def test_reshaped_table_views_keep_their_layout(
 
 @_CPU
 @pytest.mark.parametrize("rewrite", ["rebound", "in_place"])
-@pytest.mark.parametrize("table", [8, 9], ids=["pair_film", "pair_mixing"])
-def test_new_pair_tables_reach_the_kernel(table: int, rewrite: str) -> None:
+@pytest.mark.parametrize("table", ["pair_film", "pair_mixing"])
+def test_new_pair_tables_reach_the_kernel(table: str, rewrite: str) -> None:
     """New ordered pair tables reach the kernel beside the same radial table.
 
     A charge-state rebuild leaves the radial table bound and brings new
@@ -177,14 +171,15 @@ def test_new_pair_tables_reach_the_kernel(table: int, rewrite: str) -> None:
     graph, atype = _build_graph(descriptor, canonical=False)
     arguments = list(_arguments(descriptor, graph, atype))
     first, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
-    contents = 1.5 * arguments[table] + 0.2
+    slot = _graph_slots()[table]
+    contents = 1.5 * arguments[slot] + 0.2
     if rewrite == "in_place":
-        arguments[table] = torch.from_dlpack(arguments[table].copy_(contents))
+        arguments[slot] = torch.from_dlpack(arguments[slot].copy_(contents))
     else:
-        arguments[table] = contents
+        arguments[slot] = contents
     second, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
 
-    reference = _reference_descriptor(graph.edge_vec, *_spin_free(tuple(arguments)))
+    reference = from_graph(graph.edge_vec, *arguments).descriptor()
     torch.testing.assert_close(second, reference, atol=3.0e-5, rtol=3.0e-5)
     assert (second - first).abs().max() > 1.0e-3
 
@@ -219,20 +214,9 @@ def test_loaded_compression_tables_replace_prepared_tables(
         )
         assert descriptor.compress_data.is_inference() == inference
 
-        def arguments() -> tuple:
-            return (
-                graph.edge_index,
-                graph.edge_mask,
-                graph.destination_order,
-                graph.destination_row_ptr,
-                atype,
-                *compressed_operator_arguments(descriptor),
-                bool(graph.destination_sorted),
-                descriptor.lmax,
-                *descriptor._compression_scalars,
-            )
-
-        before, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments())
+        before, _ = torch.ops.deepmd.dpa4c_graph_compress(
+            graph.edge_vec, *_arguments(descriptor, graph, atype)
+        )
         state = descriptor.state_dict()
         if load != "assign_alias":
             state = {name: value.clone() for name, value in state.items()}
@@ -240,8 +224,9 @@ def test_loaded_compression_tables_replace_prepared_tables(
         # including when assign=True restores those very tensors.
         state[f"compress_{table}"].mul_(1.5).add_(0.2)
         descriptor.load_state_dict(state, assign=load != "copy")
-        after, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments())
-        _check_cached_table_views(graph, arguments())
+        current = _arguments(descriptor, graph, atype)
+        after, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *current)
+        _check_cached_table_views(graph, current)
         assert (after - before).abs().max() > 1.0e-3
 
 
@@ -312,6 +297,9 @@ def test_compression_state_can_load_after_inference_mode(assign: bool) -> None:
     state = {name: value.clone() for name, value in parent.state_dict().items()}
     with torch.inference_mode():
         parent.load_state_dict(state, assign=assign)
-    parent.load_state_dict(state)
-    for name, value in parent.state_dict().items():
-        torch.testing.assert_close(value, state[name], atol=0, rtol=0)
+    replacement = {name: value.clone() for name, value in state.items()}
+    key = "0.compress_data"
+    replacement[key].view(-1)[0] += 1.0
+    assert not torch.equal(parent.state_dict()[key], replacement[key])
+    parent.load_state_dict(replacement)
+    torch.testing.assert_close(dict(parent.state_dict()), replacement, atol=0, rtol=0)

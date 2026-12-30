@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Shared parameters and task-specific settings for multi-task models."""
 
-from collections.abc import (
-    Collection,
-    Iterator,
-    Mapping,
-    Sequence,
+from __future__ import (
+    annotations,
 )
+
 from copy import (
     deepcopy,
 )
@@ -21,17 +19,34 @@ SHARED_SETTINGS = ("type_map", "spin", "preset_out_bias")
 SHARED_ENTRIES = (*SHARED_SETTINGS, *SHARED_COMPONENTS)
 
 
+def split_shared_reference(reference: str) -> tuple[str, str | None]:
+    """Split a shared name and its optional level before resolving the component."""
+    name, separator, level = reference.partition(":")
+    return name, level if separator else None
+
+
+def parse_shared_type(name: str) -> tuple[str, int | None]:
+    """Resolve the component and optional hybrid index of a sharing link."""
+    if name in SHARED_COMPONENTS:
+        return name, None
+    kind, _, index = name.partition("_hybrid_")
+    if kind == "descriptor" and index.isdecimal():
+        return kind, int(index)
+    raise ValueError(f"Unknown shared component {name!r}.")
+
+
 def cascade_top_level_defaults(model_config: dict[str, Any]) -> None:
-    """Lower model-wide entries into each multi-task branch in-place."""
-    reserved_top_level = ("model_dict", "shared_dict")
-    top_level_defaults = {
-        k: deepcopy(v) for k, v in model_config.items() if k not in reserved_top_level
+    """Give each branch its own settings before resolving shared references."""
+    defaults = {
+        key: model_config.pop(key)
+        for key in tuple(model_config)
+        if key not in ("model_dict", "shared_dict")
     }
-    for branch in model_config["model_dict"].values():
-        for k, v in top_level_defaults.items():
-            branch.setdefault(k, deepcopy(v))
-    for k in top_level_defaults:
-        model_config.pop(k, None)
+    # YAML aliases can point several tasks at one mapping. Resolving one
+    # task's references must leave the other tasks' names available.
+    branches = model_config["model_dict"]
+    for task, branch in branches.items():
+        branches[task] = deepcopy(defaults | branch)
 
 
 def preprocess_shared_params(
@@ -58,7 +73,8 @@ def preprocess_shared_params(
     Raises
     ------
     ValueError
-        If branches do not all define the same type map in the same order.
+        If a reference is missing, a sharing level is invalid or tasks do
+        not define the same type map in the same order.
     """
     cascade_top_level_defaults(model_config)
     branches = model_config["model_dict"]
@@ -66,18 +82,25 @@ def preprocess_shared_params(
     shared_links: dict[str, Any] = {}
 
     def resolve(reference: str, task: str, field: str, suffix: str = "") -> Any:
-        name, separator, level = reference.partition(":")
+        name, level = split_shared_reference(reference)
         if name not in shared_dict:
             raise ValueError(
                 f"Task {task!r} references {field} {name!r} missing from shared_dict."
             )
         if field in SHARED_COMPONENTS:
+            try:
+                sharing_level = 0 if level is None else int(level)
+            except ValueError as error:
+                raise ValueError(
+                    f"Task {task!r} has an invalid sharing level in "
+                    f"{field}={reference!r}. Use name or name:integer."
+                ) from error
             group = shared_links.setdefault(name, {"links": []})
             group["links"].append(
                 {
                     "model_key": task,
                     "shared_type": field + suffix,
-                    "shared_level": int(level) if separator else 0,
+                    "shared_level": sharing_level,
                 }
             )
         return deepcopy(shared_dict[name])
@@ -115,102 +138,3 @@ def preprocess_shared_params(
             "Multitask models must define the same type_map, including element order."
         )
     return model_config, shared_links
-
-
-def case_indices(
-    keys: list[str],
-    dimension: int,
-    *,
-    inherited: Sequence[Sequence[float]] = (),
-) -> dict[str, int]:
-    """Assign unused one-hot codes to tasks in alphabetical order.
-
-    A fine-tuning group assigns different codes to its new tasks and
-    prefers columns that no inherited task uses. Existing codes remain
-    valid even when several branches select the same checkpoint head.
-    """
-    if dimension == 0:
-        return {}
-    occupied = {
-        code.index(1.0)
-        for code in inherited
-        if code.count(0.0) == dimension - 1 and 1.0 in code
-    }
-    if len(keys) > dimension:
-        raise ValueError(
-            f"dim_case_embd={dimension} is too small for "
-            f"{len(keys)} tasks requiring distinct case indices."
-        )
-    columns = sorted(range(dimension), key=occupied.__contains__)
-    return dict(zip(sorted(keys), columns, strict=False))
-
-
-def shared_finetune_groups(
-    rules: Mapping[str, Any],
-    groups: Mapping[str, Any] | None,
-    *,
-    fresh_long_range: Collection[str] = (),
-) -> Iterator[tuple[str, list[str], list[str]]]:
-    """Partition shared readouts by the source of their parameters.
-
-    A task can add a long-range module to an inherited local fitting.
-    Only the weight transfer identifies which long-range modules are new.
-    """
-    for name, group in (groups or {}).items():
-        links = group["links"]
-        if len(links) < 2:
-            continue
-        component = links[0]["shared_type"]
-        if component not in ("fitting_net", "long_range") or any(
-            link["shared_type"] != component or link["shared_level"] != 0
-            for link in links
-        ):
-            continue
-        inherited, fresh = [], []
-        for link in links:
-            key = link["model_key"]
-            is_new = (
-                key in fresh_long_range
-                if component == "long_range"
-                else rules[key].random_fitting
-            )
-            if is_new:
-                fresh.append(key)
-            else:
-                inherited.append(key)
-        if fresh:
-            yield name, inherited, fresh
-
-
-def get_case_embd_config(
-    model_params: dict[str, Any],
-    *,
-    finetune_links: Mapping[str, Any] | None = None,
-    shared_links: Mapping[str, Any] | None = None,
-) -> tuple[bool, dict[str, int]]:
-    """Select initial one-hot case codes for a multi-task model.
-
-    A fresh model uses alphabetically ordered task names. Fine-tuning preserves
-    this initialization when it fits, but inherited codes come from the source
-    weights and need no new slots. Only new tasks sharing one fitting require
-    distinct initial codes when the target has more names than case columns.
-    """
-    branches = model_params["model_dict"]
-    dimensions = [
-        branch.get("fitting_net", {}).get("dim_case_embd", 0)
-        for branch in branches.values()
-    ]
-    if len(set(dimensions)) != 1:
-        raise ValueError(
-            "All models must have the same dimension of case embedding, "
-            f"while the settings are: {dimensions}"
-        )
-    dimension = dimensions[0]
-    if finetune_links is None or dimension >= len(branches):
-        indices = case_indices(list(branches), dimension)
-    else:
-        indices = {}
-        for _, _, keys in shared_finetune_groups(finetune_links, shared_links):
-            if len(keys) > 1:
-                indices.update(case_indices(keys, dimension))
-    return bool(indices), indices

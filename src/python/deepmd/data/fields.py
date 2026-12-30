@@ -37,7 +37,10 @@ class DataRequirementItem:
     Parameters
     ----------
     key
-        Field name in the input or label dictionary.
+        Field name in the input or label dictionary. The ``hessian`` field
+        uses the Cartesian matrix layout. The derived ``pair_margin`` field
+        uses its default as the distance threshold in Å and stores the
+        dimensionless ratio in the resolved field precision.
     ndof
         Number of components per frame or atom.
     atomic
@@ -91,6 +94,12 @@ class DataRequirementItem:
                 "source_policy must be 'tracked', 'default', or 'derived', "
                 f"got {self.source_policy!r}"
             )
+        if self.key == "hessian" and self.special_shape is None:
+            object.__setattr__(self, "special_shape", "hessian")
+        if self.key == "pair_margin":
+            object.__setattr__(self, "source_policy", "derived")
+        elif self.source_policy == "derived":
+            raise ValueError(f"Unknown derived field {self.key!r}")
         if self.must and self.source_policy != "tracked":
             raise ValueError(
                 f"mandatory data requirement {self.key!r} cannot use "
@@ -208,6 +217,21 @@ def availability_requirement_keys(
     )
 
 
+def validate_atom_types(
+    values: np.ndarray, source: str, limit: int | None, *, dtype: type
+) -> None:
+    """Validate stored indices before conversion to the reader's integer dtype."""
+    upper = int(np.iinfo(dtype).max) + 1 if limit is None else limit
+    if (
+        values.dtype.kind not in "iuf"
+        or not np.all((values >= -1) & (values < upper))
+        or (values.dtype.kind == "f" and not np.all(values == np.floor(values)))
+    ):
+        raise ValueError(
+            f"{source} must be integer indices equal to -1 or in [0, {upper})."
+        )
+
+
 def type_remap(source: list[str] | None, target: list[str] | None) -> np.ndarray | None:
     """Map source element indices to model rows, marking unsupported elements.
 
@@ -262,7 +286,11 @@ def frame_type_counts(
 
 
 class SampledFrameTransform(ABC):
-    """A pure frame transform keyed by the logical draw, safe to prefetch."""
+    """Transform a sampled frame, replayable for a nonempty logical draw.
+
+    Prefetchers provide a draw identifier so repeated decoding gives the
+    same result. Direct reads without a draw may advance local state.
+    """
 
     @abstractmethod
     def for_source(self, index: int) -> "SampledFrameTransform":
@@ -277,7 +305,7 @@ class SampledFrameTransform(ABC):
         dataset: str = "",
         draw: tuple[int, ...] = (),
     ) -> dict[str, Any]:
-        """Return transformed fields independently of the decoder process."""
+        """For a nonempty draw, return the same fields in every decoder."""
 
 
 class DataBatch(dict[str, Any]):
@@ -293,9 +321,6 @@ class DataBatch(dict[str, Any]):
     ) -> None:
         super().__init__(values)
         self.pair_filter_enabled = pair_filter_enabled
-        if isinstance(values, DataBatch):
-            per_atom_strides = values.per_atom_strides
-            optional_labels = values.optional_labels
         self.per_atom_strides = per_atom_strides
         self.optional_labels = optional_labels
 
@@ -326,7 +351,7 @@ def min_pair_dist_requirement(min_pair_dist: float) -> DataRequirementItem | Non
         1,
         atomic=False,
         must=False,
-        high_prec=False,
+        high_prec=True,
         default=min_pair_dist,
         source_policy="derived",
     )

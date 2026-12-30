@@ -7,6 +7,9 @@ from typing import (
     Any,
 )
 
+from deepmd.components import (
+    DPA4_DESCRIPTOR_TYPES,
+)
 from deepmd.config.multi_task import (
     SHARED_ENTRIES,
 )
@@ -15,17 +18,40 @@ from deepmd.config.preset_data import (
 )
 
 
+def _repeat_dict_values(section: dict[str, Any]) -> dict[str, Any]:
+    """Move a repeated dictionary's value schema from ``items`` to ``additionalProperties``."""
+    # dargs describes the values of a repeated argument under ``items``,
+    # which JSON Schema applies to arrays only. The values of a repeated
+    # dictionary are constrained by ``additionalProperties``.
+    if "items" in section:
+        section["additionalProperties"] = section.pop("items")
+    return section["additionalProperties"]
+
+
+def _normalize_default_variant_clauses(section: dict[str, Any]) -> None:
+    """Match aliased default variant tags when the flag key is omitted.
+
+    dargs emits ``oneOf`` over each alias with ``required: []``. When the flag
+    key is absent, every alias branch matches vacantly, so ``oneOf`` fails and
+    the default branch's ``then`` schema is skipped.
+    """
+    for clause in section.get("allOf", ()):
+        condition = clause.get("if")
+        if not isinstance(condition, dict):
+            continue
+        cases = condition.get("oneOf")
+        if not cases or condition.get("required") != [] or len(cases) < 2:
+            continue
+        flag = next(iter(cases[0]["properties"]))
+        tags = [case["properties"][flag]["const"] for case in cases]
+        clause["if"] = {"properties": {flag: {"enum": tags}}, "required": []}
+
+
 def with_data_groups(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]:
     """Describe the same training-data fields for dictionaries and list items."""
     training = schema["properties"]["training"]
     if multi_task:
-        data_dict = training["properties"]["data_dict"]
-        # dargs describes the values of a repeated argument under ``items``,
-        # which JSON Schema applies to arrays only. The values of a repeated
-        # dictionary are constrained by ``additionalProperties``.
-        if "items" in data_dict:
-            data_dict["additionalProperties"] = data_dict.pop("items")
-        training = data_dict["additionalProperties"]
+        training = _repeat_dict_values(training["properties"]["data_dict"])
     data = training["properties"]["training_data"]
     data["items"] = {
         "type": "object",
@@ -36,6 +62,18 @@ def with_data_groups(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]
         data["items"]["allOf"] = data["allOf"]
     data["minItems"] = 1
     data["properties"]["prob"].update(minimum=0, maximum=1)
+    return schema
+
+
+def with_loss_schema(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]:
+    """Validate loss entries in single-task and keyed multi-task schemas."""
+    if multi_task:
+        loss_dict = schema["properties"]["loss_dict"]
+        loss_dict["minProperties"] = 1
+        loss = _repeat_dict_values(loss_dict)
+    else:
+        loss = schema["properties"]["loss"]
+    _normalize_default_variant_clauses(loss)
     return schema
 
 
@@ -165,6 +203,49 @@ def _model_selector(
     }
 
 
+def _linear_model_schema(model: dict[str, Any]) -> None:
+    """Close inline terms to their declared fields and require a summed bridge.
+
+    dargs leaves unknown fields open in JSON Schema. The child variant
+    evaluates the fields of the selected term, including its aliases.
+    """
+    clause = next(
+        clause
+        for clause in model["allOf"]
+        if "models" in clause.get("then", {}).get("properties", {})
+    )
+    linear = clause["then"]
+    fields = linear["properties"]
+    terms = fields["models"]
+    terms["minItems"] = 1
+    terms["items"].update(patternProperties={"^_": {}}, unevaluatedProperties=False)
+    fields["weights"]["oneOf"] = [
+        {"enum": ["sum", "mean"]},
+        {"type": "array", "items": {"type": "number"}, "minItems": 1},
+    ]
+    linear["not"] = {
+        "anyOf": [
+            {"required": [key]} for key in ("shared_dict", "use_srtab", "long_range")
+        ]
+    }
+    inner = {"required": ["type"], "properties": {"type": {"const": "inner_potential"}}}
+    linear["if"] = {"properties": {"models": {"contains": inner}}}
+    learned = {
+        "required": ["descriptor"],
+        "properties": {
+            "descriptor": {
+                "properties": {"type": {"enum": list(DPA4_DESCRIPTOR_TYPES)}}
+            }
+        },
+    }
+    linear["then"] = {
+        "properties": {
+            "weights": {"const": "sum"},
+            "models": {"minItems": 2, "maxItems": 2, "contains": learned},
+        }
+    }
+
+
 def with_model_presets(
     schema: dict[str, Any], model_schema: dict[str, Any], multi_task: bool
 ) -> dict[str, Any]:
@@ -190,6 +271,7 @@ def with_model_presets(
         for key, value in model_schema.items()
         if key not in ("$schema", "$id", "title")
     }
+    _linear_model_schema(base)
     if multi_task:
         branches = {
             "type": "object",
@@ -227,10 +309,14 @@ def with_model_presets(
         )
         return schema
 
-    # Object-valued repeat arguments use additionalProperties, not array items.
-    # Non-preset branches retain the existing multi-task schema's permissiveness;
-    # their shared references and cascaded fields are resolved at training time.
-    branches["additionalProperties"] = _model_selector(choices, {})
+    # A task can inherit a whole field from the parent. Explicit components
+    # retain their own variant constraints or name a shared component.
+    defaults = {
+        name: {}
+        for clause in base["allOf"]
+        for name in clause.get("then", {}).get("required", ())
+    }
+    plain = _with_defaults(base, defaults, "#/$defs/model", multi_task=True)
     model["properties"]["preset"] = {"$ref": "#/$defs/model_preset_name"}
     inherited = [
         (
@@ -252,5 +338,10 @@ def with_model_presets(
         )
         for group, selected in choices
     ]
-    model.update(_when_preset(inherited, {}))
+    fallback = {
+        "properties": {
+            "model_dict": {"additionalProperties": _model_selector(choices, plain)}
+        }
+    }
+    model.update(_when_preset(inherited, fallback))
     return schema

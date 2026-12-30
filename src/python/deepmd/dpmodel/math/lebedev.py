@@ -87,17 +87,27 @@ def load_lebedev_rule(precision: int) -> tuple[np.ndarray, np.ndarray]:
     return points, weights
 
 
+def product_lebedev_rule(lmax: int) -> tuple[int, int]:
+    """Return the smallest Lebedev precision and point count for triple products."""
+    required_precision = 3 * int(lmax)
+    for precision, n_points in LEBEDEV_PRECISION_TO_NPOINTS.items():
+        if precision >= required_precision:
+            return precision, n_points
+    raise ValueError(f"No packaged Lebedev rule has precision >= {required_precision}")
+
+
 def product_quadrature(lmax: int) -> tuple[np.ndarray, np.ndarray]:
-    """Return an antipodal rule integrating degree `3 * lmax` to fp64 precision.
+    """Return an antipodal quadrature for products of three degree-L expansions.
 
     The packaged rows store one unit direction and its per-point weight for
     each antipodal pair. A product of two degree-L fields projected back to
     degree L integrates products of three harmonics. Odd moments vanish by
-    inversion and the weights integrate all even moments through degree 3L.
+    inversion. For L from 2 through 6 the absolute error in each normalized
+    Cartesian monomial moment through degree 3L is less than 1e-12.
     """
     if 2 <= lmax <= 6:
         with np.load(Path(__file__).with_name("sphere_product_rules.npz")) as archive:
             pairs = archive[f"l{lmax}"]
         return np.concatenate((pairs[:, :3], -pairs[:, :3])), np.tile(pairs[:, 3], 2)
-    precision = next(p for p in LEBEDEV_PRECISION_TO_NPOINTS if p >= 3 * lmax)
+    precision, _ = product_lebedev_rule(lmax)
     return load_lebedev_rule(precision)

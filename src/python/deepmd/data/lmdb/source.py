@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Structural metadata shared by LMDB readers and dataset merging."""
+
+from dataclasses import (
+    dataclass,
+)
+from typing import (
+    Any,
+)
+
+import lmdb
+import numpy as np
+
+from deepmd.data.fields import (
+    type_remap,
+)
+
+from .availability import (
+    _StoredAvailability,
+)
+from .fields import (
+    LmdbDecodeConfig,
+)
+from .storage import (
+    _frame_key,
+    _frame_table,
+    _parse_metadata,
+    _read_frame,
+    _read_metadata_of,
+    _read_optional_frame,
+    _scan_frame_nlocs,
+)
+
+
+@dataclass(frozen=True)
+class LmdbSource:
+    """File-wide frame identity and type mapping, independent of field selection."""
+
+    path: str
+    nframes: int
+    frame_format: str
+    availability: _StoredAvailability | None
+    natoms: int
+    ntypes: int
+    stored_types: tuple[str, ...] | None
+
+    @classmethod
+    def from_metadata(cls, path: str, metadata: dict[str, Any]) -> "LmdbSource":
+        """Validate structural metadata without retaining per-frame count tables."""
+        count, fmt, counts = _parse_metadata(metadata, source=path)
+        stored = metadata.get("type_map")
+        if stored is not None and (
+            not isinstance(stored, (list, tuple))
+            or any(not isinstance(name, str) or not name for name in stored)
+        ):
+            raise ValueError(
+                f"Invalid LMDB type_map in {path!r}: expected non-empty element names"
+            )
+        return cls(
+            path=path,
+            nframes=count,
+            frame_format=fmt,
+            availability=_StoredAvailability.from_metadata(metadata, count),
+            natoms=sum(counts),
+            ntypes=len(stored or counts),
+            stored_types=tuple(stored) if stored is not None else None,
+        )
+
+    def frame_key(self, frame_index: int) -> bytes:
+        """Encode one original frame index using this source's key format."""
+        return _frame_key(frame_index, self.frame_format)
+
+    def get_frame(
+        self, transaction: lmdb.Transaction, frame_index: int
+    ) -> bytes | None:
+        """Read one record from a caller-owned transaction, or ``None`` if absent."""
+        return _read_optional_frame(transaction, frame_index, self.frame_format)
+
+    def read_frame(self, transaction: lmdb.Transaction, frame_index: int) -> bytes:
+        """Read one required record from a caller-owned transaction."""
+        return _read_frame(
+            transaction,
+            frame_index,
+            self.frame_format,
+            dataset=self.path,
+        )
+
+    def decoder(self, model_types: list[str] | None) -> LmdbDecodeConfig:
+        """Map stored types to model rows, retaining unused types in the counts."""
+        stored = list(self.stored_types) if self.stored_types is not None else None
+        remap = type_remap(stored, model_types)
+        if remap is not None:
+            remap.setflags(write=False)
+        return LmdbDecodeConfig(
+            ntypes=len(model_types) if model_types else self.ntypes,
+            natoms=self.natoms,
+            type_remap=remap,
+            data_requirements={},
+            dataset=self.path,
+            type_map=list(model_types or stored or []),
+            lmdb_type_map=stored,
+        )
+
+
+@dataclass(frozen=True)
+class LmdbIndex:
+    """File metadata and optional planning tables in the original frame order."""
+
+    source: LmdbSource
+    system_info: dict[str, Any] | list[dict[str, Any]]
+    nlocs: np.ndarray | None
+    system_ids: np.ndarray | None
+
+    @classmethod
+    def read(cls, path: str) -> "LmdbIndex":
+        metadata = _read_metadata_of(path)
+        source = LmdbSource.from_metadata(path, metadata)
+        return cls(
+            source=source,
+            system_info=metadata.get("system_info") or {},
+            nlocs=_frame_table(
+                metadata, "frame_nlocs", nframes=source.nframes, source=path
+            ),
+            system_ids=_frame_table(
+                metadata, "frame_system_ids", nframes=source.nframes, source=path
+            ),
+        )
+
+    def atom_counts(self, env: lmdb.Environment) -> np.ndarray:
+        """Use the stored counts, scanning the source only if the table is absent."""
+        if self.nlocs is not None:
+            return self.nlocs
+        return _scan_frame_nlocs(
+            self.source.nframes, env, self.source.frame_format, self.source.natoms
+        )

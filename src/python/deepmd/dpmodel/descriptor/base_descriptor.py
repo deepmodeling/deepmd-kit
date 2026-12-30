@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import dataclasses
 from abc import (
     abstractmethod,
 )
 from collections.abc import (
+    Iterable,
     Iterator,
 )
 from typing import (
@@ -10,6 +12,9 @@ from typing import (
     Any,
     ClassVar,
 )
+
+import array_api_compat
+import numpy as np
 
 from deepmd.components import (
     DESCRIPTOR_TYPE_ALIASES,
@@ -31,15 +36,42 @@ from deepmd.dpmodel.descriptor.features import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
+from deepmd.dpmodel.nn.type_embed import (
+    validate_econf_types,
+)
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
     RESERVED_PRECISION_DICT,
+    get_xp_precision,
 )
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.update_sel import (
         UpdateSel,
     )
+
+
+def common_default(
+    defaults: Iterable[Array | list[float] | None], *, continuous: bool = False
+) -> Array | list[float] | None:
+    """Return the shared default of the selected consumers, if any.
+
+    Integer conditions must agree exactly. Continuous values can differ
+    within floating-point tolerance. Keep the first consumer's layout.
+    """
+    compare = np.allclose if continuous else np.array_equal
+    values = iter(defaults)
+    first = next(values, None)
+    if first is None:
+        return None
+    reference = np.asarray(first, dtype=float).reshape(-1)
+    for value in values:
+        if value is None:
+            return None
+        row = np.asarray(value, dtype=float).reshape(-1)
+        if row.shape != reference.shape or not compare(row, reference):
+            return None
+    return first
 
 
 class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
@@ -49,9 +81,13 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
 
     # Slot-based descriptors consume a ranked neighborhood with a finite
     # capacity. This is independent of the default execution protocol.
-    uses_neighbor_slots: ClassVar[bool] = False
+    uses_neighbor_slots: bool = False
+    # The constructor accepts native spin options. An instance reports
+    # whether those options are active through supports_native_spin().
+    accepts_native_spin: ClassVar[bool] = False
     manages_amp: ClassVar[bool] = False
     requires_global_count: bool = False
+    use_econf_tebd: bool = False
 
     @staticmethod
     def _validate_plugin(cls: type) -> None:
@@ -64,21 +100,17 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         """Returns the radius where the neighbor information starts to smoothly decay to 0."""
         pass
 
-    def get_nsel(self) -> int:
-        """Returns the total number of selected neighboring atoms in the cut-off radius."""
-        return sum(self.get_sel())
-
     def get_nnei(self) -> int:
-        """Returns the total number of selected neighboring atoms in the cut-off radius."""
+        """Return the configured neighborhood width."""
         return self.get_nsel()
 
     @abstractmethod
-    def get_type_map(self) -> list[str]:
-        """Get the name to each type of atoms."""
+    def get_type_map(self) -> list[str] | None:
+        """Return the element names in type-index order, or None if unavailable."""
         pass
 
     def get_dim_chg_spin(self) -> int:
-        """Returns the dimension of charge_spin input (0 if not supported)."""
+        """Number of charge and multiplicity values read at runtime."""
         return 0
 
     def get_default_chg_spin(self) -> Any:
@@ -86,15 +118,25 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         return None
 
     def has_chg_spin_ebd(self) -> bool:
-        """Returns whether the descriptor carries a charge/spin condition.
+        """Whether the model includes charge and multiplicity conditioning.
 
-        This asks whether the condition is part of the model at all, which
-        :meth:`get_dim_chg_spin` does not: that reports the width of the
-        conditioning input a compiled forward reads, and a compressed
-        descriptor folds the condition into frozen tables and so reads
-        none. The two agree everywhere else.
+        Compression can fold a fixed condition into tables, reducing the
+        runtime input width to zero without removing the conditioning.
         """
         return False
+
+    @property
+    def neutral_requires_global_count(self) -> bool:
+        """Whether a neutral singlet needs the global atom count at inference.
+
+        A charged or open-shell reference produces a nonzero deviation
+        scaled by the reciprocal atom count even for a neutral singlet.
+        """
+        reference = getattr(self, "reference_charge_spin", None)
+        if not self.requires_global_count or reference is None:
+            return False
+        xp = array_api_compat.array_namespace(reference)
+        return bool(xp.any((reference[:, 0] != 0) | (reference[:, 1] != 1)))
 
     def set_reference_charge_spin(self, conditions: Any) -> None:
         """Receive the charge/spin condition the isolated atoms reference.
@@ -116,8 +158,11 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
 
     @abstractmethod
     def mixed_types(self) -> bool:
-        """Returns if the descriptor requires a neighbor list that distinguish different
-        atomic types or not.
+        """Whether the neighbor list mixes atom types or groups them by type.
+
+        True indicates a mixed list with the total atom count aligned
+        across frames. False indicates grouped neighbors with the count
+        of each species aligned across frames.
         """
         pass
 
@@ -142,39 +187,18 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         return self.has_message_passing()
 
     def has_message_passing_across_ranks(self) -> bool:
-        """Returns whether the descriptor's message passing extends across rank
-        boundaries — i.e. whether it requires cross-rank exchange of intermediate
-        atomic features (per-layer node embeddings) during the forward pass.
+        """Whether each rank needs intermediate features from other ranks.
 
-        Distinct from generic ghost-coord/force exchange that every LAMMPS
-        pair_style does. This question gates whether the exporter
-        compiles a second "with-comm" AOTI artifact for multi-rank deployment.
-
-        Descriptors that exchange ghost features, such as DPA2 and DPA3
-        with ``use_loc_mapping=False``, override this method.
+        This excludes the exchange of ghost coordinates and forces.
         """
         return False
 
     def supports_edge_parallel(self) -> bool:
-        """Whether this descriptor can run under MPI domain decomposition.
-
-        Distinct from :meth:`has_message_passing_across_ranks` (whether
-        multi-rank inference NEEDS a per-block ghost exchange): this asks
-        whether any part of the computation folds state that a single
-        rank cannot observe. Default ``True``: an ordinary descriptor
-        reads only rank-local neighbourhoods.
-        """
+        """Whether the descriptor supports MPI domain decomposition."""
         return True
 
     def supports_native_spin(self) -> bool:
-        """Returns whether the descriptor natively conditions on per-atom spin.
-
-        Declaring ``True`` obliges the descriptor's ``call_graph`` to
-        accept a per-node ``spin`` keyword; the atomic model only
-        forwards the keyword to descriptors that declare the capability,
-        since an unconditional ``spin=`` kwarg would be a ``TypeError``
-        on a ``call_graph`` signature that does not declare it.
-        """
+        """Whether ``call_graph`` accepts a per-node ``spin`` keyword."""
         return False
 
     def has_additive_spin_energy(self) -> bool:
@@ -183,7 +207,10 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
 
     @property
     def has_direct_soc(self) -> bool:
-        """Whether the site energy couples spin orientation to local geometry."""
+        """Whether the site energy couples spin orientation directly to geometry.
+
+        This flag is independent of the descriptor's ``spin_mode``.
+        """
         return False
 
     def has_onsite_spin_energy(self) -> bool:
@@ -208,6 +235,16 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
 
     def supports_compressed_l1(self) -> bool:
         """Whether compression preserves all vectors requested by ``return_l1``."""
+        return False
+
+    def supports_long_range(self) -> bool:
+        """Whether this descriptor is validated for public long-range models.
+
+        Exposing invariant or degree-one graph features does not admit a
+        descriptor on its own. Public long-range support requires explicit
+        opt-in after verifying the graph domain, node ownership, cutoff
+        exclusions, vacuum reference and derivative contracts.
+        """
         return False
 
     @abstractmethod
@@ -245,15 +282,7 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         """
 
     def supports_charge_spin(self) -> bool:
-        """Returns whether the descriptor conditions on a frame-level ``charge_spin`` input.
-
-        Declaring ``True`` obliges the descriptor's ``call_graph`` to
-        accept a frame-level ``charge_spin`` keyword; the atomic model
-        only forwards the keyword to descriptors that declare the
-        capability. Concrete default ``False`` (see
-        ``supports_native_spin``); descriptors that condition on this
-        input override this method to return ``True``.
-        """
+        """Whether the atomic model may pass ``charge_spin`` to ``call_graph``."""
         return False
 
     def iter_leaf_descriptors(self) -> Iterator["BaseDescriptor"]:
@@ -284,10 +313,6 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
                 "a bounded neighborhood."
             )
 
-    def uses_compact_edge_pairs(self) -> bool:
-        """Whether tracing enumerates edge pairs with data-dependent sizes."""
-        return False
-
     def graph_output_dtype(self, xp: Any, edge_dtype: Any) -> Any:
         """Return the invariant feature dtype for the given edge-vector dtype."""
         return edge_dtype
@@ -309,14 +334,11 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         return True
 
     def supports_canonical_graph(self) -> bool:
-        """Whether the graph lower evaluates the compact canonical graph.
+        """Whether the descriptor accepts a compact canonical graph.
 
-        A compact canonical lower that runs the graph forward of a model
-        views its graph, whose bond vectors are single precision, as a
-        destination-major ``NeighborGraph`` and passes the border plan of
-        a decomposed node set as ``comm_dict``, through which a descriptor
-        that reads features of ghost nodes refreshes them. Concrete
-        default ``False``.
+        The graph has destination-major edges with single-precision bond
+        vectors. Descriptors that exchange ghost features receive the
+        border plan in ``comm_dict``.
         """
         return False
 
@@ -359,35 +381,76 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         """Returns the protection of building environment matrix."""
         pass
 
-    @abstractmethod
     def share_params(
-        self, base_class: Any, shared_level: Any, resume: bool = False
+        self,
+        base_class: "BaseDescriptor",
+        shared_level: int,
+        model_prob: float | None = 1.0,
+        resume: bool = False,
     ) -> None:
-        """
-        Share the parameters of self to the base_class with shared_level during multitask training.
-        If not start from checkpoint (resume is False),
-        some separated parameters (e.g. mean and stddev) will be re-calculated across different classes.
-        """
-        pass
+        """Bind parameters and optional shared statistics during multitask training."""
+        raise NotImplementedError(
+            "This descriptor does not implement parameter sharing."
+        )
+
+    def _environment_blocks(self) -> tuple[DescriptorOp, ...]:
+        """Return the owners of environment statistics in transfer order."""
+        return ()
+
+    def validate_type_map(
+        self, type_map: list[str], model_with_new_type_stat: Any | None = None
+    ) -> None:
+        """Check all sources of element rows before changing descriptor state."""
+        current = self.get_type_map()
+        if current is None:
+            raise ValueError("A type_map is required to remap descriptor types.")
+        if self.use_econf_tebd:
+            validate_econf_types(type_map)
+        source = model_with_new_type_stat
+        if source is None or not set(type_map).difference(current):
+            return
+        names = source.get_type_map()
+        if names is not None and names != type_map:
+            raise ValueError(
+                f"Expected statistics in target type order {type_map}, got {names}."
+            )
+        blocks = self._environment_blocks()
+        sources = source._environment_blocks()
+        if len(blocks) != len(sources):
+            raise ValueError(
+                f"Expected {len(blocks)} environment blocks, got {len(sources)}."
+            )
+        for block, other in zip(blocks, sources, strict=True):
+            if type(block) is not type(other):
+                raise ValueError(
+                    f"Expected {type(block).__name__} statistics, got {type(other).__name__}."
+                )
+            mean, _ = block.get_stat_mean_and_stddev()
+            expected = (len(type_map), *mean.shape[1:])
+            for value in other.get_stat_mean_and_stddev():
+                if value.shape != expected:
+                    raise ValueError(
+                        f"Expected {type(block).__name__} statistics with shape "
+                        f"{expected}, got {value.shape}."
+                    )
 
     @abstractmethod
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
     ) -> None:
-        """Change the type related params to new ones, according to `type_map` and the original one in the model.
-        If there are new types in `type_map`, statistics will be updated accordingly to `model_with_new_type_stat` for these new types.
+        """Reorder element-dependent parameters and statistics.
+
+        For unseen types, an optional ``model_with_new_type_stat`` supplies
+        normalization rows in target type order. Its environment blocks
+        must have the same slot and component dimensions.
         """
         pass
 
-    @abstractmethod
-    def set_stat_mean_and_stddev(self, mean: Any, stddev: Any) -> None:
-        """Update mean and stddev for descriptor."""
-        pass
-
-    @abstractmethod
-    def get_stat_mean_and_stddev(self) -> Any:
-        """Get mean and stddev for descriptor."""
-        pass
+    def validate_compression(self) -> None:
+        """Check tabulation support before building any tables in a composition."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support compression."
+        )
 
     def enable_compression(
         self,
@@ -397,22 +460,22 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         table_stride_2: float = 0.1,
         check_frequency: int = -1,
     ) -> None:
-        """Receive the statistics (distance, max_nbor_size and env_mat_range) of the training data.
+        """Prepare the descriptor's lookup tables for inference.
 
         Parameters
         ----------
         min_nbor_dist
-            The nearest distance between atoms
+            Minimum interatomic distance in Å.
         table_extrapolate
-            The scale of model extrapolation
+            Factor extending the tabulation range.
         table_stride_1
-            The uniform stride of the first table
+            Grid spacing within the fitted range.
         table_stride_2
-            The uniform stride of the second table
+            Grid spacing in the extrapolation range.
         check_frequency
-            The overflow check frequency
+            Interval between table overflow checks.
         """
-        raise NotImplementedError("This descriptor doesn't support compression!")
+        self.validate_compression()
 
     def compression_needs_min_nbor_dist(self) -> bool:
         """Whether :meth:`enable_compression` consumes ``min_nbor_dist``.
@@ -479,7 +542,7 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
     @classmethod
     def resolve_selection(cls, config: dict, selector: "UpdateSel") -> dict:
         """Apply the selected descriptor's neighborhood requirements."""
-        descriptor = cls.get_class_by_type(j_get_type(config, cls.__name__))
+        descriptor = cls.get_class_by_type(j_get_type(config, cls._registry_name))
         return descriptor.update_sel(config, selector)
 
     @classmethod
@@ -491,3 +554,58 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         and requests counts from the task's shared selector.
         """
         return config
+
+
+class SelectableDescriptor(BaseDescriptor):
+    """Attention descriptors with a choice of full or ranked neighborhoods."""
+
+    _graph_lower_disabled = False
+
+    @abstractmethod
+    def supports_graph_lower(self) -> bool:
+        """Whether the configured weights can evaluate the full neighborhood."""
+
+    def uses_graph_lower(self) -> bool:
+        """Select all neighbors unless finite ranks are required or requested."""
+        return not self._graph_lower_disabled and self.supports_graph_lower()
+
+    def disable_graph_lower(self) -> None:
+        """Retain bounded neighbor ranks across serialization."""
+        self._graph_lower_disabled = True
+
+    @property
+    def uses_neighbor_slots(self) -> bool:
+        """Whether the model uses a finite set of ranked neighbor slots."""
+        return not self.uses_graph_lower()
+
+    def supports_ranked_graph(self) -> bool:
+        """Evaluate the same descriptor with explicit neighbor ranks."""
+        return True
+
+    def supports_graph_vacuum(self) -> bool:
+        """Only a ranked graph retains the normalized rows of vacant slots."""
+        return self.uses_neighbor_slots
+
+    def graph_type_embedding_table(self) -> Array:
+        """Return the type embeddings including the final padding row."""
+        return self.type_embedding()
+
+    def _cast_graph_edges(self, graph: NeighborGraph, xp: Any) -> NeighborGraph:
+        """Evaluate displacements at descriptor precision before applying cutoffs."""
+        dtype = get_xp_precision(xp, self.precision)
+        if graph.edge_vec.dtype == dtype:
+            return graph
+        return dataclasses.replace(graph, edge_vec=xp.astype(graph.edge_vec, dtype))
+
+    def _graph_features(
+        self, graph: NeighborGraph, invariant: Array, rotation: Array, edge_dtype: Any
+    ) -> GraphFeatures:
+        """Ranked features follow the fitting precision, full graphs the output policy."""
+        if graph.selection is not None:
+            return GraphFeatures.for_fitting(invariant, rotation)
+        xp = array_api_compat.array_namespace(invariant)
+        dtype = self.graph_output_dtype(xp, edge_dtype)
+        if dtype != graph.edge_vec.dtype:
+            invariant = xp.astype(invariant, dtype)
+            rotation = xp.astype(rotation, dtype)
+        return GraphFeatures(invariant, rotation)

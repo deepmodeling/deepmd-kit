@@ -23,6 +23,7 @@ from tempfile import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
 )
 
 from deepmd.citation import (
@@ -77,7 +78,7 @@ def load_single_model(
     source: Any,
     loader: Callable[..., DeepPot],
     *,
-    head: str | int | None,
+    head: str | Literal[0] | None,
     freeze: bool,
     interface: str,
     hint: str,
@@ -108,10 +109,8 @@ def load_single_model(
         return potential, None
     if not freeze:
         logger.warning(
-            "%s inference directly from a .pt checkpoint can be SUBSTANTIALLY "
-            "slower than a frozen .pt2 model. Use %s, or freeze the checkpoint "
-            "manually and load the .pt2 file. Use freeze=False for debugging "
-            "or short runs that avoid compilation.",
+            "Direct checkpoint inference skips export but can be slower on "
+            "repeated %s predictions. Use %s or load a frozen .pt2 file.",
             interface,
             hint,
         )
@@ -137,9 +136,7 @@ def load_single_model(
     published = None
     if source_path is not None:
         published = source_path.with_name(f"{source_path.stem}-{suffix}_single.pt2")
-        logger.info(
-            "Freezing %s checkpoint %s to %s", interface, source_path, published
-        )
+        logger.info("Freezing %s model %s to %s", interface, source_path, published)
 
     with ExitStack() as cleanup:
         directory = TemporaryDirectory(

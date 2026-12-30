@@ -3,24 +3,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <string>
 #include <vector>
 
-#include "deeppot_universal_test_common.h"
+#include "spin_reference.h"
 
 namespace deepmd_test {
-
-template <typename T>
-void check_values(const std::vector<T>& actual,
-                  const std::vector<T>& expected,
-                  double tolerance) {
-  ASSERT_EQ(actual.size(), expected.size());
-  for (std::size_t i = 0; i < actual.size(); ++i) {
-    EXPECT_LT(std::abs(actual[i] - expected[i]), tolerance) << "index " << i;
-  }
-}
 
 // All rows refer to the same two members in the same order. A standalone
 // member supplies the reference for each public ensemble overload.
@@ -56,6 +47,9 @@ struct PairOutput {
         }
       };
       if (atomic) {
+        energy.clear();
+        forces.clear();
+        virials.clear();
         // Missing copies must remain distinguishable from physical zeros.
         tensors.assign(2, std::vector<T>(3 * coord.size(),
                                          std::numeric_limits<T>::quiet_NaN()));
@@ -79,42 +73,56 @@ struct PairOutput {
         std::vector<T> f, fm, v, ae, av;
         evaluate(members[i], e, f, fm, v, ae, av);
         EXPECT_LT(std::abs(energy[i] - e), tolerance);
-        check_values(forces[i], f, tolerance);
-        check_values(virials[i], v, tolerance);
+        compare_field("force", forces[i], f, {tolerance});
+        compare_field("virial", virials[i], v, {tolerance});
         if constexpr (Spin) {
-          check_values(magnetic[i], fm, tolerance);
+          compare_field("magnetic force", magnetic[i], fm, {tolerance});
         }
         if (atomic) {
-          check_values(sites[i], ae, tolerance);
-          check_values(tensors[i], av, tolerance);
+          compare_field("atomic energy", sites[i], ae, {tolerance});
+          compare_field("atomic virial", tensors[i], av, {tolerance});
         }
       }
+    }
+  }
+
+  void fold_onto_owners(int nloc, const std::vector<int>& mapping) {
+    const int nall = static_cast<int>(mapping.size());
+    ASSERT_LE(nloc, nall);
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_EQ(forces[i].size(), 3u * nall);
+      ASSERT_EQ(sites[i].size(), static_cast<std::size_t>(nall));
+      ASSERT_EQ(tensors[i].size(), 9u * nall);
+      std::vector<T> force, atomic_virial;
+      ASSERT_NO_FATAL_FAILURE(
+          _fold_back(force, forces[i], mapping, nloc, nall, 3));
+      ASSERT_NO_FATAL_FAILURE(
+          _fold_back(atomic_virial, tensors[i], mapping, nloc, nall, 9));
+      forces[i] = std::move(force);
+      tensors[i] = std::move(atomic_virial);
+      for (int ghost = nloc; ghost < nall; ++ghost) {
+        EXPECT_EQ(sites[i][ghost], 0) << "ghost atom " << ghost;
+      }
+      sites[i].resize(nloc);
     }
   }
 
   template <typename Ensemble>
   void check_statistics(Ensemble& ensemble,
                         const PairOutput& standalone,
-                        int nloc,
-                        const std::vector<int>& mapping,
                         double tolerance) {
-    const int nall = static_cast<int>(mapping.size());
-    std::vector<std::vector<T>> folded(2);
+    const int nloc = standalone.sites[0].size();
     for (int i = 0; i < 2; ++i) {
-      ASSERT_EQ(forces[i].size(), 3u * nall);
-      ASSERT_EQ(sites[i].size(), static_cast<std::size_t>(nall));
-      ASSERT_EQ(tensors[i].size(), 9u * nall);
-      std::vector<T> atomic_virial;
-      _fold_back(folded[i], forces[i], mapping, nloc, nall, 3);
-      _fold_back(atomic_virial, tensors[i], mapping, nloc, nall, 9);
-      sites[i].resize(nloc);
-      check_values(folded[i], standalone.forces[i], tolerance);
-      check_values(atomic_virial, standalone.tensors[i], tolerance);
-      check_values(sites[i], standalone.sites[i], tolerance);
+      SCOPED_TRACE(i);
+      compare_field("force", forces[i], standalone.forces[i], {tolerance});
+      compare_field("atomic virial", tensors[i], standalone.tensors[i],
+                    {tolerance});
+      compare_field("atomic energy", sites[i], standalone.sites[i],
+                    {tolerance});
     }
     std::vector<T> average;
-    ensemble.compute_avg(average, folded);
-    ensemble.compute_std_f(force_deviation, average, folded);
+    ensemble.compute_avg(average, forces);
+    ensemble.compute_std_f(force_deviation, average, forces);
     const T offset = 0.2;
     auto relative = force_deviation;
     ensemble.compute_relative_std_f(relative, average, offset);
@@ -126,7 +134,7 @@ struct PairOutput {
     for (int atom = 0; atom < nloc; ++atom) {
       double distance2 = 0, norm2 = 0;
       for (int k = 3 * atom; k < 3 * atom + 3; ++k) {
-        const double a = folded[0][k], b = folded[1][k];
+        const double a = forces[0][k], b = forces[1][k];
         distance2 += (a - b) * (a - b);
         norm2 += (a + b) * (a + b) / 4;
       }
@@ -141,8 +149,9 @@ struct PairOutput {
 
 template <typename Potential, typename Ensemble>
 void check_members(Potential (&members)[2], Ensemble& ensemble) {
+  EXPECT_EQ(ensemble.cutoff(),
+            std::max(members[0].cutoff(), members[1].cutoff()));
   for (auto& member : members) {
-    EXPECT_EQ(ensemble.cutoff(), member.cutoff());
     EXPECT_EQ(ensemble.numb_types(), member.numb_types());
     EXPECT_EQ(ensemble.dim_fparam(), member.dim_fparam());
     EXPECT_EQ(ensemble.dim_aparam(), member.dim_aparam());
@@ -160,50 +169,35 @@ void check_pair(Potential (&members)[2],
   ASSERT_NO_FATAL_FAILURE(standalone.check(members, ensemble, tolerance,
                                            frame.coord, frame.types, frame.box,
                                            frame.fparam, frame.aparam));
-  std::vector<T> extended;
-  std::vector<int> types, mapping;
-  std::vector<std::vector<int>> rows;
-  _build_nlist(rows, extended, types, mapping, frame.coord, frame.types,
-               frame.box, ensemble.cutoff());
-  const int nloc = static_cast<int>(frame.types.size());
-  const int nghost = static_cast<int>(types.size()) - nloc;
-  std::vector<int> centers(nloc), counts(nloc);
-  std::vector<int*> neighbors(nloc);
-  List list(nloc, centers.data(), counts.data(), neighbors.data());
-  convert_nlist(list, rows);
+  PeriodicNeighbors<T> input(frame.coord, frame.types, frame.box,
+                             ensemble.cutoff());
+  NeighborRows rows(std::move(input.neighbors));
+  auto list = rows.view<List>();
   SCOPED_TRACE("external neighbor list");
-  ASSERT_NO_FATAL_FAILURE(output.check(members, ensemble, tolerance, extended,
-                                       types, frame.box, nghost, list, 0,
-                                       frame.fparam, frame.aparam));
-  output.check_statistics(ensemble, standalone, nloc, mapping, tolerance);
-}
-
-template <typename T>
-universal::Frame<T> parameter_frame() {
-  universal::Frame<T> frame;
-  frame.types = fparam_aparam_atype();
-  frame.fparam = universal::cast_values<T>(fparam_value());
-  frame.aparam = universal::cast_values<T>(aparam_value());
-  return frame;
+  ASSERT_NO_FATAL_FAILURE(output.check(
+      members, ensemble, tolerance, input.coord, input.types, frame.box,
+      input.nall - input.nloc, list, 0, frame.fparam, frame.aparam));
+  ASSERT_NO_FATAL_FAILURE(output.fold_onto_owners(input.nloc, input.mapping));
+  output.check_statistics(ensemble, standalone, tolerance);
 }
 
 template <typename T, typename Potential, typename Ensemble>
 void check_spin_pair(Potential (&members)[2],
                      Ensemble& ensemble,
                      double tolerance) {
-  const universal::Frame<T> frame;
-  const std::vector<T> spin = {0.13, 0.02, 0.03, 0., 0., 0., 0., 0., 0.,
-                               0.14, 0.10, 0.12, 0., 0., 0., 0., 0., 0.};
+  const auto frame = virtual_frame<T>();
   PairOutput<T> output;
-  output.template check<true>(members, ensemble, tolerance, frame.coord, spin,
-                              frame.types, frame.box);
+  output.template check<true>(members, ensemble, tolerance, frame.coord,
+                              frame.spin, frame.types, frame.box);
 }
+
+inline constexpr const char* spin_models[] = {
+    DP_TEST_MODELS "/deeppot_dpa_spin.pt2",
+    DP_TEST_MODELS "/deeppot_dpa_spin_md1.pt2"};
 
 template <typename Potential, typename Ensemble>
 void check_spin_ensemble(double double_tolerance, double float_tolerance) {
-  const std::vector<std::string> paths = {
-      DP_TEST_MODELS "/deeppot_dpa_spin_md0.pt2",
-      DP_TEST_MODELS "/deeppot_dpa_spin_md1.pt2"};
+  const std::vector<std::string> paths = {spin_models[0], spin_models[1]};
   Potential members[2] = {Potential(paths[0]), Potential(paths[1])};
   Ensemble ensemble(paths);
   check_members(members, ensemble);

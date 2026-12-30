@@ -11,25 +11,26 @@ Use `dp freeze` to export one task from a training checkpoint. Keep the original
 
 Specify the suffix explicitly. With a bare output prefix, the default is `.pte` for a bounded neighborhood and `.pt2` for a full neighborhood. Export a compiled package on the intended device type. When changing the deployment environment, check [model compatibility](../troubleshooting/model-compatibility.md) and rebuild the package from the checkpoint as needed.
 
+For [multi-block DPA4C compression](../model/representations/dpa4c.md#check-whether-the-model-can-be-compressed) on NVIDIA GPUs, use `.pt2` and keep `--lower-kind auto`. An explicit `--lower-kind graph` prevents selection of the required compact layout.
+
 ## Export the water checkpoint
 
-After training and restarting the DPA4C Nano model in the {ref}`water example <water-example>`, run these commands in `water`. Setting `DEVICE=cpu` targets the CPU even on hosts with GPUs. If the example already produced `model.pt2`, reuse it and proceed to the checks.
+Run in `water/` after training the DPA4C Nano model in the {ref}`water example <water-example>`. Run `export DEVICE=cpu` if you opened a fresh shell. If the example already produced `model.pt2`, reuse it and proceed to the checks.
 
-```sh
-export DEVICE=cpu
-dp freeze -c model.ckpt-2.pt -o model.pt2
+```{include} ../../examples/quickstart/README.md
+---
+start-after: <!-- water-freeze -->
+end-before: <!-- /water-freeze -->
+---
 ```
 
-The command writes the compiled package and logs the model's citations. If `-c` names a directory, it reads `model.ckpt.pt` in that directory. Pass a numbered checkpoint to reproduce a specific training step.
+The first command writes the compiled package and logs the model's citations. If `-c` names a directory, it reads `model.ckpt.pt` in that directory. Pass a numbered checkpoint to reproduce a specific training step.
 
 ## Check the package
 
-```sh
-dp show model.pt2 type-map
-dp test -m model.pt2 -s datasets/water/tiny -n 1
-```
+Run `dp show model.pt2 type-map` and confirm that O comes before H. Check the single frame from `dp test` against the {ref}`CPU reference errors <water-rmse>`. Then [compare the checkpoint and package in Python](../inference/python.md#check-the-export) for the same coordinates, cell and type indices. This checks the energy, all forces and the full virial, including components without reference labels.
 
-Confirm that the model lists O before H and the test reports one frame with finite energy and force errors. Then [compare the checkpoint and package in Python](../inference/python.md#check-the-export) for the same coordinates, cell and type indices. This checks the energy, all forces and the full virial, including components without reference labels.
+`dp freeze` includes per-atom virials for energy models. Compare total virials first. Models can distribute the same total differently among atoms.
 
 ## Select a task
 
@@ -45,7 +46,7 @@ The default `--lower-kind auto` preserves the task's neighborhood and selects a 
 - A full neighborhood includes all eligible neighbors within the cutoff. [DPA4 and DPA4.5](../model/representations/dpa4.md) and [DPA4C](../model/representations/dpa4c.md) require full neighborhoods, including for native spin.
 - For [DPA-1](../model/representations/dpa1.md#neighbor-selection) and [DPA-2](../model/representations/dpa2.md#neighbor-selection), `--lower-kind nlist` requests bounded neighbors. Truncation and normalization can change predictions. Test the result on representative structures.
 
-For [Uni-Mol](../model/representations/unimol.md), supply a complete nonperiodic molecule. Frozen energy models include per-atom virials. Compare totals first, since different models can distribute the same virial differently among atoms.
+For [Uni-Mol](../model/representations/unimol.md), supply a complete nonperiodic molecule.
 
 ## Prepare for a simulation
 

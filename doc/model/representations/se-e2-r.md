@@ -17,14 +17,15 @@ With $N_c$ slots in total, the descriptor uses a fixed scale of $1/5$,
 \mathcal D^i = \frac{1}{5 N_c}\sum_{j=1}^{N_c}\mathcal N_{t_j}(q_{ij}).
 ```
 
-The sum includes vacant slots with normalized empty inputs.
+The sum includes vacant slots. A vacancy has zero input before normalization.
+A descriptor exclusion sets the normalized input to zero. These values differ when the mean is nonzero.
 The divisor uses the configured capacity, so changing `sel` can change the result even if every real neighbor still fits.
 The last entry in `neuron` gives the output width, 16 in this example.
 SE-R alone supplies no rotation basis for a dipole or polarizability.
 
 ## Model compression
 
-Each embedding has one scalar input and can be [tabulated for inference](../../freeze/compress.md).
+Each embedding has one scalar input. Check [which programs use the radial tables](../../freeze/compress.md#choose-a-compatible-model) before timing inference.
 
 See {cite:p}`Zhang_JChemPhys_2022_v156_p124107` for the radial formulation.
 The explanation adapts Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

@@ -2,13 +2,8 @@
 //
 // Work partitioning for CSR-grouped edge reductions.
 //
-// Every CPU kernel of the graph lower reduces a contiguous run of edges onto
-// the node that owns them, so a thread must receive whole nodes. Splitting
-// the node axis evenly is wrong whenever the degree distribution is not: a
-// slab surface, a molecular box, or a padded frame leaves some threads with
-// several times the work of others, and the reduction is a barrier. The
-// partition below equalizes the edge count instead, which is what the kernel
-// cost is proportional to.
+// Split complete CSR rows into tasks with roughly equal edge counts.
+// A high-degree row or repeated offsets can leave a task empty.
 
 #pragma once
 
@@ -18,7 +13,7 @@
 
 namespace deepmd_cpu {
 
-/// Contiguous half-open node range assigned to one thread.
+/// Contiguous half-open node range of one task.
 struct NodeRange {
   int64_t begin;
   int64_t end;
@@ -28,8 +23,7 @@ struct NodeRange {
 ///
 /// The row pointers are non-decreasing, so the node that owns edge `k` is
 /// found by one binary search. Ranges are emitted in node order and cover
-/// `[0, node_count)` exactly; a range may be empty when the requested part
-/// count exceeds the node count.
+/// `[0, node_count)` exactly.
 ///
 /// \param row_ptr CSR offsets with `node_count + 1` entries.
 /// \param node_count Number of nodes.

@@ -20,15 +20,18 @@ from deepmd.config.branches import (
     CheckpointHead,
     resolve_checkpoint_head,
 )
+from deepmd.dpmodel.output_def import (
+    check_deriv,
+)
 from deepmd.dpmodel.serialization import (
     deserialize_model,
     load_dp_model,
     model_constants,
 )
-from deepmd.execution.runtime.budget import (
+from deepmd.evaluation.budget import (
     AutoBatchSize,
 )
-from deepmd.infer.graph.frames import (
+from deepmd.infer.frames import (
     frame_types,
 )
 from deepmd.infer.session.base import (
@@ -50,8 +53,8 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.model.base_model import (
         BaseModel,
     )
-    from deepmd.dpmodel.model.spin_model import (
-        SpinModel,
+    from deepmd.infer.frames import (
+        InputVersions,
     )
 
 
@@ -63,23 +66,21 @@ class ReferenceSession(ModelEvaluator):
     model_file : str or model
         A portable model file or NumPy model instance.
     auto_batch_size : bool or int or AutoBatchSize, default: True
-        If True, automatic batch size will be used. If int, it will be used
-        as the initial batch size.
+        Host atom budget as in :class:`deepmd.infer.DeepEval`. The reference
+        evaluator does not automatically grow the budget after a successful batch.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        Optional ASE candidate search for bounded neighborhoods. Models
-        requiring every neighbor inside the cutoff build their own graphs.
-    **kwargs : dict
-        Keyword arguments.
+        Supply an ASE neighbor-list instance only when loading a portable
+        file that supports bounded neighborhoods. Live NumPy models build
+        their own lists.
     """
 
     def __init__(
         self,
-        model_file: str | BaseModel | SpinModel,
+        model_file: str | BaseModel,
         *,
         auto_batch_size: bool | int | AutoBatchSize = True,
         neighbor_list: ase.neighborlist.NewPrimitiveNeighborList | None = None,
         head: CheckpointHead = None,
-        **kwargs: Any,
     ) -> None:
         resolve_checkpoint_head(None, head)
         if isinstance(model_file, str):
@@ -92,17 +93,42 @@ class ReferenceSession(ModelEvaluator):
                 raise ValueError("A live NumPy model builds its own neighbor list.")
             self.model_path = None
             model = deepcopy(model_file)
-        self._model: BaseModel | SpinModel | None = model
+        self._model: BaseModel | None = model
         self.neighbor_list = neighbor_list
         self.output_def = model.model_output_def()
         self.metadata = model_constants(model)
-        self._bind_interface()
+        self._bind_interface(self.get_model_def_script())
         self.auto_batch_size = AutoBatchSize.from_option(auto_batch_size)
 
     def close(self) -> None:
         """Release the session's model and reference to the caller's search."""
         self._model = None
         self.neighbor_list = None
+
+    def _supported_outputs(self) -> frozenset[str]:
+        """NumPy reference evaluation computes non-derivative outputs only."""
+        return frozenset(
+            key for key, field in self.graph_outputs.items() if not check_deriv(field)
+        )
+
+    def _unavailable_outputs_error(
+        self, missing: tuple[str, ...]
+    ) -> NotImplementedError:
+        """Explain that derivative outputs require a PyTorch session."""
+        names = ", ".join(missing)
+        available = ", ".join(
+            key for key in self.graph_outputs if key in self._available_outputs
+        )
+        return NotImplementedError(
+            f"NumPy reference evaluation does not compute {names}. "
+            f"Available outputs are ({available}). "
+            "Use a PyTorch checkpoint or exported program for derivatives."
+        )
+
+    def _validate_request(self, keys: tuple[str, ...], *, explicit: bool) -> None:
+        """Reject explicit derivative requests while keeping shorthand placeholders."""
+        if explicit:
+            super()._validate_request(keys, explicit=explicit)
 
     def prepare_charge_spin(
         self, nframes: int, charge_spin: np.ndarray | None
@@ -132,26 +158,35 @@ class ReferenceSession(ModelEvaluator):
         aparam: Array | None,
         keys: tuple[str, ...],
         *,
-        versions: tuple[object | None, object | None] | None = None,
-        **model_kwargs: Any,
+        charge_spin: np.ndarray | None,
+        spin: np.ndarray | None,
+        versions: InputVersions,
+        grid: np.ndarray | None,
     ) -> dict[str, np.ndarray]:
+        """Pass only the optional inputs accepted by the selected reference model."""
         nframes, natoms = coords.shape[:2]
-        model_kwargs.update(
+        conditions = {}
+        if charge_spin is not None:
+            conditions["charge_spin"] = charge_spin
+        if spin is not None:
+            conditions["spin"] = spin
+        if grid is not None:
+            conditions["grid"] = grid
+        if self.neighbor_list is not None:
+            conditions["neighbor_list"] = self.neighbor_list
+        batch_output = self.get_model()(
+            coords,
+            frame_types(atom_types, nframes),
             box=cells,
             fparam=fparam,
             aparam=aparam,
-            do_atomic_virial="atom_virial" in keys,
+            do_atomic_virial=self._requests_atomic_virial(keys),
             request=frozenset(keys),
-        )
-        if self.neighbor_list is not None:
-            model_kwargs["neighbor_list"] = self.neighbor_list
-        batch_output = self.get_model()(
-            coords, frame_types(atom_types, nframes), **model_kwargs
+            **conditions,
         )
         if isinstance(batch_output, tuple):
             batch_output = batch_output[0]
 
-        grid = model_kwargs.get("grid")
         return self._collect_outputs(
             batch_output,
             keys,
@@ -173,7 +208,7 @@ class ReferenceSession(ModelEvaluator):
         """Read recorded element coverage or the portable model's bias mask."""
         return observed_types(self.get_model_def_script(), self.get_model)
 
-    def get_model(self) -> BaseModel | SpinModel:
+    def get_model(self) -> BaseModel:
         """Return the live NumPy model."""
         if self._model is None:
             raise RuntimeError("The inference session is closed.")

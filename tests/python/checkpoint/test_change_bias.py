@@ -24,6 +24,9 @@ from deepmd.execution.bindings.factory import (
     get_model,
     restore_model_state,
 )
+from deepmd.execution.bindings.state import (
+    ModelState,
+)
 from deepmd.execution.checkpoint import (
     load_model_state,
     select_checkpoint_head,
@@ -33,6 +36,9 @@ from deepmd.execution.runtime.env import (
 )
 from deepmd.infer import (
     DeepPot,
+)
+from deepmd.train.loss.ener import (
+    EnergyLoss,
 )
 from deepmd.train.prepare.bias import (
     change_model_out_bias,
@@ -52,6 +58,10 @@ from ...cases.paths import (
 from ...cases.training.config import (
     _make_config,
 )
+from ...cases.training.multitask import (
+    _descriptor_se_e2_a,
+    _make_multitask_config,
+)
 
 _WATER = EXAMPLES / "datasets" / "water" / "tiny"
 
@@ -63,40 +73,10 @@ def _water_config() -> dict:
     return config
 
 
-def _make_multitask_config() -> dict:
-    """Split the single-task config into two branches that share its descriptor."""
-    config = _water_config()
-    model = config.pop("model")
-    loss = config.pop("loss")
-    training = config["training"]
-    data = {"training_data": training.pop("training_data")}
-    branches = ("model_1", "model_2")
-    config["model"] = {
-        "shared_dict": {
-            "type_map": model["type_map"],
-            "descriptor": model["descriptor"],
-        },
-        "model_dict": {
-            branch: {
-                "type_map": "type_map",
-                "descriptor": "descriptor",
-                "fitting_net": deepcopy(model["fitting_net"]),
-                "data_stat_nbatch": 1,
-            }
-            for branch in branches
-        },
-    }
-    config["loss_dict"] = {branch: deepcopy(loss) for branch in branches}
-    training["model_prob"] = dict.fromkeys(branches, 1.0)
-    training["data_dict"] = {branch: deepcopy(data) for branch in branches}
-    return config
-
-
 def _train(config: dict, directory: str) -> None:
     with pytest.MonkeyPatch.context() as patch:
         patch.chdir(directory)
-        config, links, _ = resolve_training(config)
-        get_trainer(config, shared_links=links).run()
+        get_trainer(*resolve_training(config)).run()
 
 
 def _load_model(path: str) -> torch.nn.Module:
@@ -207,13 +187,13 @@ class TestChangeBias(unittest.TestCase):
         for checkpoint in (self.model_path, output_path):
             frozen = checkpoint + ".pte"
             main(["freeze", "-c", checkpoint, "-o", frozen])
-            energy, _, _ = DeepPot(frozen).eval(coords, None, types)
-            energies.append(energy)
+            with DeepPot(frozen) as potential:
+                energies.append(potential.eval(coords, None, types)[0])
         shift = (expected_bias - self.original_bias).ravel()[types].sum()
         np.testing.assert_allclose(energies[1] - energies[0], shift, atol=1e-6)
 
     def test_change_bias_rejects_frozen_output(self) -> None:
-        for suffix in (".pte", ".pt2"):
+        for suffix in (".pte", ".pt2", ".dp", ".yaml"):
             with self.subTest(suffix=suffix):
                 output = Path(self.tmpdir) / ("existing" + suffix)
                 output.write_bytes(b"existing deployment")
@@ -294,6 +274,46 @@ def test_change_bias_rejects_frozen_input(
         assert not output.exists()
 
 
+def test_physical_spin_bias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A bias edit shifts energy by physical counts and preserves virtual rows."""
+    folder = tmp_path / "runs.pt"
+    folder.mkdir()
+    original = folder / "input.pt"
+    output = folder / "input_updated.pt"
+    config = _water_config()["model"]
+    config["spin"] = {"use_spin": [True, False], "virtual_scale": [0.314]}
+    model = get_model(config)
+    bias = model.get_out_bias()
+    bias[0, 2:, 0] = bias.new_tensor([8.0, 9.0])
+    torch.save(ModelState(model, config).state_dict(), original)
+    initial = original.read_bytes()
+    args = ["change-bias", str(original), "-b", "1", "-2"]
+    main(args)
+    edited = _load_model(str(output))
+    torch.testing.assert_close(edited.get_out_bias()[0, 2:], bias[0, 2:])
+    coords = bias.new_tensor([[[0, 0, 0], [0, 1, 0], [1, 0, 0]]])
+    types = torch.tensor([[0, 1, 1]], device=bias.device)
+    spins = torch.zeros_like(coords)
+    spins[0, 0, 2] = 1
+    before = model(coords, types, spin=spins)
+    after = edited(coords, types, spin=spins)
+    torch.testing.assert_close(after["energy"], before["energy"] - 3)
+    for key in ("force", "virial", "force_mag"):
+        torch.testing.assert_close(after[key], before[key])
+
+    expected = output.read_bytes()
+
+    def interrupted(state: dict, path: str) -> None:
+        Path(path).write_bytes(b"partial")
+        raise OSError("interrupted save")
+
+    monkeypatch.setattr(torch, "save", interrupted)
+    with pytest.raises(OSError, match="interrupted save"):
+        main(args)
+    assert original.read_bytes() == initial
+    assert output.read_bytes() == expected
+
+
 def test_bias_adjustment_with_frame_parameters() -> None:
     """Only absolute bias fitting recomputes the frame parameter statistics."""
     config = _water_config()["model"]
@@ -327,8 +347,8 @@ def test_bias_adjustment_with_frame_parameters() -> None:
     )
     energy = to_numpy_array(prediction["energy"])
     residual = np.array([[0.0], [3.0]])
-    first = TrainingTask("first", model, None)
-    second = TrainingTask("second", deepcopy(model), None)
+    first = TrainingTask("first", model, EnergyLoss(1.0))
+    second = TrainingTask("second", deepcopy(model), EnergyLoss(1.0))
     first.sample = lambda: [{**sample, "energy": energy + residual}]
     second.sample = lambda: [{**sample, "energy": energy - residual}]
     change_model_out_bias_by_task([first, second])
@@ -348,7 +368,10 @@ class TestChangeBiasMultiTask(unittest.TestCase):
         cls.tmpdir = tempfile.mkdtemp()
         cls.addClassCleanup(shutil.rmtree, cls.tmpdir)
         cls.data_file = str(_WATER)
-        _train(_make_multitask_config(), cls.tmpdir)
+        config = _make_multitask_config(_descriptor_se_e2_a, data_dir=cls.data_file)
+        for data in config["training"]["data_dict"].values():
+            del data["validation_data"], data["stat_file"]
+        _train(config, cls.tmpdir)
         cls.model_path = os.path.join(cls.tmpdir, "model.ckpt.pt")
         cls.state = load_model_state(cls.model_path)
 
@@ -362,7 +385,7 @@ class TestChangeBiasMultiTask(unittest.TestCase):
         return sorted(sorted(keys) for keys in groups.values() if len(keys) > 1)
 
     def _changed(self, output_path: str) -> dict[str, torch.Tensor]:
-        """The tensors that a changed checkpoint does not share with the input."""
+        """Check storage aliases and return tensors whose values changed."""
         updated = load_model_state(output_path)
         self.assertEqual(set(updated), set(self.state))
         self.assertEqual(updated["_extra_state"], self.state["_extra_state"])
@@ -400,9 +423,12 @@ class TestChangeBiasMultiTask(unittest.TestCase):
 
     def test_branch_is_required(self) -> None:
         output_path = os.path.join(self.tmpdir, "model_refused.pt")
-        for branch in ([], ["--head", "model_3"]):
+        for branch, reason in (
+            ([], "Select a task from"),
+            (["--head", "model_3"], "Unknown task"),
+        ):
             args = ["change-bias", self.model_path, *branch]
-            with self.assertRaisesRegex(ValueError, "--task"):
+            with self.assertRaisesRegex(ValueError, reason):
                 main([*args, "-b", "0.1", "3.2", "-o", output_path])
 
 

@@ -6,13 +6,8 @@
 //   h_l = act(h_{l-1} @ W_l + b_l)
 //   e   = h_{L-1} @ w_head + b_head + bias_atom_e[atype]        (fp64 output)
 //
-// The layer products go to the BLAS the runtime already links, which is where
-// the arithmetic belongs: a hand-written GEMM would have to beat a tuned
-// library on its own ground. What the operator adds is the epilogue -- bias,
-// activation and residual collapse into one pass over the layer output
-// instead of three aten kernels each writing a node-scale tensor -- and the
-// saved state, which is the pre-activation the GEMM already wrote, so the
-// backward re-derives the activation derivative rather than storing it.
+// The GEMM epilogue combines bias, activation and the optional residual.
+// The backward pass uses the tanh output or the biased SiLU input.
 
 #include <ATen/Parallel.h>
 #include <torch/torch.h>
@@ -28,42 +23,26 @@
 
 namespace {
 
-/// Activation codes shared with the Triton and CUDA paths.
-enum : int64_t { kTanh = 0, kSilu = 1 };
-
 /// Nodes per parallel chunk of an elementwise epilogue.
-///
-/// The epilogues are bandwidth bound, so the chunk only has to be large
-/// enough that the fork cost disappears against a row of a few hundred
-/// floats.
 constexpr int64_t kEpilogueGrain = 64;
 
-/// Activation value.
-///
-/// The transcendentals come from ``activation.h`` rather than from the C
-/// library, because a libm call is opaque to the vectorizer and would leave
-/// every epilogue below running one channel at a time.
 template <int64_t Act>
 inline float activation(float z) {
-  return Act == kTanh ? deepmd::fast_tanh(z) : z * deepmd::fast_sigmoid(z);
+  return Act == kFittingTanh ? deepmd::fast_tanh(z)
+                             : z * deepmd::fast_sigmoid(z);
 }
 
-/// The state the forward leaves behind for the backward's derivative.
-///
-/// Tanh's derivative is algebraic in its own output, so storing the output
-/// removes one transcendental evaluation per layer from the backward. Silu's
-/// needs its argument, so the stored state is the biased pre-activation, which
-/// also spares the backward the bias addition. Either way the forward leaves
-/// exactly what ``derivative_from_state`` reads.
+/// Tanh has an algebraic derivative in terms of its output. SiLU needs
+/// the biased input to recompute its sigmoid.
 template <int64_t Act>
 inline float activation_state(float biased, float value) {
-  return Act == kTanh ? value : biased;
+  return Act == kFittingTanh ? value : biased;
 }
 
 /// Activation derivative, from the state the forward stored.
 template <int64_t Act>
 inline float derivative_from_state(float state) {
-  if (Act == kTanh) {
+  if (Act == kFittingTanh) {
     return 1.0f - state * state;
   }
   const float s = deepmd::fast_sigmoid(state);
@@ -85,27 +64,18 @@ void layer_epilogue(int64_t nodes,
     for (int64_t node = begin; node < end; ++node) {
       float* DEEPMD_RESTRICT row = pre + node * width;
       float* DEEPMD_RESTRICT target = out + node * width;
-      if (residual != nullptr) {
-        const float* DEEPMD_RESTRICT skip = residual + node * width;
-        for (int64_t channel = 0; channel < width; ++channel) {
-          const float biased = row[channel] + bias[channel];
-          const float value = activation<Act>(biased);
-          row[channel] = activation_state<Act>(biased, value);
-          target[channel] = value + skip[channel];
-        }
-      } else {
-        for (int64_t channel = 0; channel < width; ++channel) {
-          const float biased = row[channel] + bias[channel];
-          const float value = activation<Act>(biased);
-          row[channel] = activation_state<Act>(biased, value);
-          target[channel] = value;
-        }
+      const float* skip = residual ? residual + node * width : nullptr;
+      for (int64_t channel = 0; channel < width; ++channel) {
+        const float biased = row[channel] + (bias ? bias[channel] : 0.0f);
+        const float value = activation<Act>(biased);
+        row[channel] = activation_state<Act>(biased, value);
+        target[channel] = skip ? value + skip[channel] : value;
       }
     }
   });
 }
 
-/// Per-atom energy of the linear head, accumulated in double.
+/// Compute the head dot product in float32 and add both biases in float64.
 void head(int64_t nodes,
           int64_t width,
           const float* DEEPMD_RESTRICT activation_in,
@@ -145,18 +115,13 @@ void seed_epilogue(int64_t nodes,
       const float seed = static_cast<float>(energy_cotangent[node]);
       const float* DEEPMD_RESTRICT row = state + node * width;
       float* DEEPMD_RESTRICT target = pre_cotangent + node * width;
-      if (residual_out != nullptr) {
-        float* DEEPMD_RESTRICT skip = residual_out + node * width;
-        for (int64_t channel = 0; channel < width; ++channel) {
-          const float upstream = seed * head_weight[channel];
+      float* skip = residual_out ? residual_out + node * width : nullptr;
+      for (int64_t channel = 0; channel < width; ++channel) {
+        const float upstream = seed * head_weight[channel];
+        if (skip) {
           skip[channel] = upstream;
-          target[channel] = upstream * derivative_from_state<Act>(row[channel]);
         }
-      } else {
-        for (int64_t channel = 0; channel < width; ++channel) {
-          target[channel] = seed * head_weight[channel] *
-                            derivative_from_state<Act>(row[channel]);
-        }
+        target[channel] = upstream * derivative_from_state<Act>(row[channel]);
       }
     }
   });
@@ -184,16 +149,6 @@ void backward_epilogue(int64_t nodes,
       }
     }
   });
-}
-
-/// Dispatch over the two supported activations.
-template <typename Body>
-void dispatch_activation(int64_t act, Body&& body) {
-  if (act == kTanh) {
-    body(std::integral_constant<int64_t, kTanh>{});
-  } else {
-    body(std::integral_constant<int64_t, kSilu>{});
-  }
 }
 
 /// Wrap a raw buffer as a node-major matrix without copying.
@@ -234,7 +189,7 @@ void fitting_forward_range(const FittingLayerPlan& plan,
                                    {nodes, width_in}, options),
                   ws[layer]);
     const bool residual = resnets[layer] && width_out == width_in;
-    dispatch_activation(act, [&](auto tag) {
+    dispatch_fitting_activation(act, [&](auto tag) {
       layer_epilogue<decltype(tag)::value>(
           nodes, width_out, pre,
           bs[layer].numel() ? bs[layer].const_data_ptr<float>() : nullptr,
@@ -268,7 +223,7 @@ void fitting_backward_range(const FittingLayerPlan& plan,
     const float* state = saved + plan.offset[layer] * nodes;
     float* out = layer > 0 ? cotangent_next : input_cotangent;
     const bool residual = resnets[layer] && width_out == width_in;
-    dispatch_activation(act, [&](auto tag) {
+    dispatch_fitting_activation(act, [&](auto tag) {
       constexpr int64_t kAct = decltype(tag)::value;
       if (layer == plan.n_layer - 1) {
         seed_epilogue<kAct>(nodes, width_out, energy_cotangent,
@@ -292,28 +247,20 @@ void fitting_backward_range(const FittingLayerPlan& plan,
   }
 }
 
-/// Validate the inputs the operator's arithmetic assumes.
 FittingLayerPlan validate(const char* operation,
                           const torch::Tensor& x,
                           const torch::Tensor& atype,
                           const std::vector<torch::Tensor>& ws,
-                          const torch::Tensor& bias_atom_e) {
-  TORCH_CHECK(x.dim() == 2 && x.device().is_cpu() && x.is_contiguous() &&
-                  x.scalar_type() == torch::kFloat32,
-              operation, ": x must be contiguous CPU fp32 with shape (N, D)");
-  TORCH_CHECK(atype.dim() == 1 && atype.size(0) == x.size(0) &&
-                  atype.device().is_cpu() && atype.is_contiguous() &&
-                  atype.scalar_type() == torch::kInt64,
-              operation,
-              ": atype must be contiguous CPU int64 with shape (N,)");
-  const FittingLayerPlan plan = fitting_layer_plan(ws);
-  TORCH_CHECK(
-      plan.n_layer > 0 && ws[0].dim() == 2 && ws[0].size(0) == x.size(1),
-      operation, ": the first fitting weight must match the input width");
-  TORCH_CHECK(bias_atom_e.dim() == 1 && bias_atom_e.device().is_cpu() &&
-                  bias_atom_e.is_contiguous() &&
-                  bias_atom_e.scalar_type() == torch::kFloat64,
-              operation, ": bias_atom_e must be contiguous CPU fp64");
+                          const std::vector<torch::Tensor>& bs,
+                          const std::vector<int64_t>& resnets,
+                          const torch::Tensor& w_head,
+                          const torch::Tensor& b_head,
+                          const torch::Tensor& bias_atom_e,
+                          int64_t act) {
+  auto plan = fitting_layer_plan(ws, act, FittingActivations::Elementwise);
+  check_fitting_inputs(operation, x, atype, ws, torch::kCPU);
+  check_fitting_parameters(plan, ws, bs, resnets, w_head, x.device());
+  check_fitting_biases(b_head, bias_atom_e, x.device());
   // Validate every index before the tiled energy-gradient operator overwrites
   // descriptor rows with their cotangents. Checking in the head epilogue could
   // leave the input partially modified when a later tile contains an invalid
@@ -340,24 +287,20 @@ std::tuple<torch::Tensor, torch::Tensor> graph_fitting(
     torch::Tensor b_head,
     torch::Tensor bias_atom_e,
     int64_t act) {
-  const FittingLayerPlan plan =
-      validate("graph_fitting", x, atype, ws, bias_atom_e);
+  const auto plan = validate("graph_fitting", x, atype, ws, bs, resnets, w_head,
+                             b_head, bias_atom_e, act);
   const int64_t nodes = x.size(0);
   auto options = x.options();
   auto energy = torch::empty({nodes, 1}, options.dtype(torch::kFloat64));
   auto saved = torch::empty({nodes * plan.saved_width()}, options);
-  const int slots = plan.n_layer > 1 ? 2 : 1;
-  auto scratch = torch::empty({slots, nodes, plan.width_max}, options);
   if (nodes == 0) {
     return {energy, saved};
   }
-  float* slot[2] = {
-      scratch[0].data_ptr<float>(),
-      slots > 1 ? scratch[1].data_ptr<float>() : scratch[0].data_ptr<float>()};
+  FittingScratch scratch(plan.n_layer, nodes, plan.width_max, options);
   fitting_forward_range(plan, x.const_data_ptr<float>(), x.size(1),
                         atype.const_data_ptr<int64_t>(), ws, bs, resnets,
                         w_head, b_head, bias_atom_e, act, nodes,
-                        saved.data_ptr<float>(), slot,
+                        saved.data_ptr<float>(), scratch.slot,
                         energy.data_ptr<double>());
   return {energy, saved};
 }
@@ -369,26 +312,20 @@ torch::Tensor graph_fitting_backward(torch::Tensor d_e,
                                      std::vector<int64_t> resnets,
                                      torch::Tensor w_head,
                                      int64_t act) {
-  const FittingLayerPlan plan = fitting_layer_plan(ws);
-  TORCH_CHECK(plan.saved_width() > 0 && saved.numel() % plan.saved_width() == 0,
-              "graph_fitting_backward: the saved buffer does not match the "
-              "layer widths");
-  const int64_t nodes = saved.numel() / plan.saved_width();
+  const auto plan =
+      fitting_layer_plan(ws, act, FittingActivations::Elementwise);
+  const auto nodes = fitting_backward_nodes(plan, saved, d_e, torch::kCPU);
+  check_fitting_parameters(plan, ws, bs, resnets, w_head, saved.device());
   auto options = saved.options();
   auto input_cotangent = torch::empty({nodes, ws[0].size(0)}, options);
   if (nodes == 0) {
     return input_cotangent;
   }
-  auto cotangent = torch::empty({nodes, plan.width_max}, options);
-  auto cotangent_next = plan.n_layer > 1
-                            ? torch::empty({nodes, plan.width_max}, options)
-                            : torch::empty({0}, options);
+  FittingScratch scratch(plan.n_layer, nodes, plan.width_max, options);
   fitting_backward_range(
       plan, d_e.to(torch::kFloat64).contiguous().const_data_ptr<double>(),
       saved.const_data_ptr<float>(), ws, resnets, w_head, act, nodes,
-      cotangent.data_ptr<float>(),
-      plan.n_layer > 1 ? cotangent_next.data_ptr<float>() : nullptr,
-      input_cotangent.data_ptr<float>());
+      scratch.slot[0], scratch.slot[1], input_cotangent.data_ptr<float>());
   return input_cotangent;
 }
 
@@ -407,8 +344,8 @@ torch::Tensor graph_fitting_energy_gradient(torch::Tensor x,
                                             int64_t act,
                                             torch::Tensor seed,
                                             int64_t tile) {
-  const FittingLayerPlan plan =
-      validate("graph_fitting_energy_gradient", x, atype, ws, bias_atom_e);
+  const auto plan = validate("graph_fitting_energy_gradient", x, atype, ws, bs,
+                             resnets, w_head, b_head, bias_atom_e, act);
   const int64_t nodes = x.size(0);
   auto options = x.options();
   auto energy = torch::empty({nodes, 1}, options.dtype(torch::kFloat64));
@@ -416,21 +353,14 @@ torch::Tensor graph_fitting_energy_gradient(torch::Tensor x,
     return energy;
   }
   auto seed_contiguous = seed.to(torch::kFloat64).contiguous();
-  TORCH_CHECK(seed_contiguous.numel() == nodes,
+  TORCH_CHECK(seed_contiguous.numel() == nodes && seed.device() == x.device(),
               "graph_fitting_energy_gradient: seed must carry one entry per "
-              "node");
-  const int64_t run =
-      tile > 0 ? std::max<int64_t>(1, std::min<int64_t>(tile, nodes)) : nodes;
-  const int slots = plan.n_layer > 1 ? 2 : 1;
+              "node on the device of x");
+  const int64_t run = tile > 0 ? std::min(tile, nodes) : nodes;
   auto saved = torch::empty({run * plan.saved_width()}, options);
-  auto scratch = torch::empty({slots, run, plan.width_max}, options);
-  auto cotangent = torch::empty({run, plan.width_max}, options);
-  auto cotangent_next = plan.n_layer > 1
-                            ? torch::empty({run, plan.width_max}, options)
-                            : torch::empty({0}, options);
-  float* slot[2] = {
-      scratch[0].data_ptr<float>(),
-      slots > 1 ? scratch[1].data_ptr<float>() : scratch[0].data_ptr<float>()};
+  // Only the saved state survives the forward pass. The backward pass
+  // reuses the activation slots for its two alternating cotangents.
+  FittingScratch scratch(plan.n_layer, run, plan.width_max, options);
   const int64_t width = x.size(1);
   float* descriptor = x.data_ptr<float>();
   for (int64_t begin = 0; begin < nodes; begin += run) {
@@ -438,14 +368,12 @@ torch::Tensor graph_fitting_energy_gradient(torch::Tensor x,
     fitting_forward_range(plan, descriptor + begin * width, width,
                           atype.const_data_ptr<int64_t>() + begin, ws, bs,
                           resnets, w_head, b_head, bias_atom_e, act, count,
-                          saved.data_ptr<float>(), slot,
+                          saved.data_ptr<float>(), scratch.slot,
                           energy.data_ptr<double>() + begin);
     fitting_backward_range(
         plan, seed_contiguous.const_data_ptr<double>() + begin,
         saved.const_data_ptr<float>(), ws, resnets, w_head, act, count,
-        cotangent.data_ptr<float>(),
-        plan.n_layer > 1 ? cotangent_next.data_ptr<float>() : nullptr,
-        descriptor + begin * width);
+        scratch.slot[0], scratch.slot[1], descriptor + begin * width);
   }
   return energy;
 }

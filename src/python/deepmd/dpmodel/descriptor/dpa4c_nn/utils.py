@@ -19,16 +19,46 @@ from deepmd.dpmodel.array_api import (
     xp_sigmoid,
 )
 
+from ..dpa4_nn.mlp import (
+    SwiGLUMLP,
+)
+
 if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import (
         Array,
     )
-    from deepmd.dpmodel.descriptor.dpa4_nn.mlp import (
-        SwiGLUMLP,
-    )
     from deepmd.dpmodel.nn.network import (
         NativeLayer,
     )
+
+
+def deserialize_projection(target: Any, record: dict | None, name: str) -> Any:
+    """Require the restored projection to implement the configured map."""
+    if target is None and record is None:
+        return None
+    if target is None or not isinstance(record, dict):
+        raise ValueError(f"Unexpected or missing projection for {name}.")
+    loaded = type(target).deserialize(record)
+    if isinstance(target, SwiGLUMLP):
+        if (
+            loaded.mlp_layers != target.mlp_layers
+            or loaded.output_scale != target.output_scale
+        ):
+            raise ValueError(f"Invalid mlp_layers or output scale for {name}.")
+        return loaded
+    if loaded.w.shape != target.w.shape:
+        raise ValueError(
+            f"Invalid shape for {name}.w: expected {target.w.shape}, got {loaded.w.shape}."
+        )
+    if (loaded.b is None) != (target.b is None):
+        raise ValueError(f"Invalid bias for {name}.")
+    if (
+        loaded.activation_function != target.activation_function
+        or loaded.resnet != target.resnet
+        or (loaded.idt is None) != (target.idt is None)
+    ):
+        raise ValueError(f"Invalid activation, residual or timestep for {name}.")
+    return loaded
 
 
 def soft_saturate(value: Any, knee: float) -> Any:
@@ -175,7 +205,7 @@ def rescale_weight(layer: NativeLayer, scale: float) -> None:
     factor = xp.asarray(
         scale, dtype=weight.dtype, device=array_api_compat.device(weight)
     )
-    layer["w"] = weight * factor
+    layer.set_weight("w", weight * factor)
 
 
 def init_swiglu_unit_var(mlp: SwiGLUMLP, *, out_scale: float = 0.7) -> SwiGLUMLP:
@@ -245,8 +275,8 @@ def half_gram_layout(
 
 def half_gram(
     block: Array,
-    index: np.ndarray,
-    scale: np.ndarray,
+    index: Array,
+    scale: Array,
     xp: Any,
 ) -> Array:
     """Return the Frobenius-isometric upper-triangular channel Gram."""

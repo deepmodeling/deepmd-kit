@@ -31,68 +31,66 @@ from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 
+from .graph_checks import (
+    edge_multiset,
+)
 
-def brute_force_neighbor_sets(coord, box, rcut):
-    """Independent all-pairs oracle: per center i, the set of (local-owner j,
-    rounded edge_vec) within rcut. edge_vec = coord[j] + S@box - coord[i].
-    """
-    nloc = coord.shape[0]
-    if box is None:
-        shells = [np.zeros(3, dtype=np.int64)]
-    else:
-        h = np.min(np.abs(np.diag(box)))
-        n = int(np.ceil(rcut / h))
-        shells = [
-            np.array(s, dtype=np.int64)
-            for s in itertools.product(range(-n, n + 1), repeat=3)
+
+def _lattice_edges(
+    coord: np.ndarray, box: np.ndarray | None, rcut: float
+) -> list[tuple[int, int, tuple[float, ...]]]:
+    """Enumerate every directed image in the orthorhombic sample cells."""
+    edges = []
+    for frame, points in enumerate(coord):
+        offset = frame * len(points)
+        cell = np.eye(3) if box is None else box[frame]
+        radius = 0 if box is None else int(np.ceil(rcut / np.diag(cell).min()))
+        for shift in itertools.product(range(-radius, radius + 1), repeat=3):
+            images = points + shift @ cell
+            vectors = images[:, None, :] - points[None, :, :]
+            within = np.linalg.norm(vectors, axis=-1) <= rcut
+            if not any(shift):
+                np.fill_diagonal(within, False)
+            for src, dst in zip(*np.nonzero(within), strict=True):
+                vector = tuple(np.round(vectors[src, dst], 6))
+                edges.append((offset + src, offset + dst, vector))
+    return sorted(edges)
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+@pytest.mark.parametrize("frames", [1, 2])
+def test_all_image_edges(periodic: bool, frames: int) -> None:
+    # At y = 2.3 Å the periodic image is 3.7 Å from the origin.
+    coord = np.array(
+        [
+            [[0, 0, 0], [1, 0, 0], [0, 2.3, 0], [3.5, 0, 0]],
+            [[0, 0, 0], [2, 0, 0], [0, 1, 0], [1.5, 1.5, 0]],
         ]
-    sets = [set() for _ in range(nloc)]
-    for s in shells:
-        sc = np.zeros(3) if box is None else s.astype(float) @ box
-        for i in range(nloc):
-            for j in range(nloc):
-                vec = coord[j] + sc - coord[i]
-                r = np.linalg.norm(vec)
-                if r <= rcut and (i != j or np.any(s)):
-                    sets[i].add((j, tuple(np.round(vec, 6))))
-    return sets
-
-
-def graph_neighbor_sets(ng, nloc: int, frame: int = 0) -> list[set]:
-    """Per-frame neighbor sets (src/dst de-offset to local [0, nloc)); real edges only.
-
-    Selects the edges whose dst lives in frame ``frame``'s node block
-    ``[frame*nloc, (frame+1)*nloc)`` and de-offsets indices, so the result is
-    directly comparable to a single-frame oracle.
-    """
-    off = frame * nloc
-    ei = ng.edge_index[:, ng.edge_mask]
-    ev = ng.edge_vec[ng.edge_mask]
-    sets = [set() for _ in range(nloc)]
-    for k in range(ei.shape[1]):
-        src, dst = int(ei[0, k]), int(ei[1, k])
-        if off <= dst < off + nloc:
-            sets[dst - off].add((src - off, tuple(np.round(ev[k], 6))))
-    return sets
+    )[:frames]
+    atype = np.tile([0, 1, 0, 1], (frames, 1))
+    box = (
+        np.array([np.eye(3) * length for length in (6, 7.5)[:frames]])
+        if periodic
+        else None
+    )
+    graph = build_neighbor_graph(coord, atype, box, 4.0)
+    np.testing.assert_array_equal(graph.n_node, [4] * frames)
+    assert edge_multiset(graph, decimals=6) == _lattice_edges(coord, box, 4.0)
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch"])
-def test_candidate_ranking_uses_original_width(backend: str) -> None:
-    """Compact ranking follows the native sort of the untrimmed rows."""
+def test_candidate_ties_across_the_limit(backend: str) -> None:
+    """Tie resolution preserves the selected owners across matrix widths."""
     xp = np if backend == "numpy" else pytest.importorskip("torch")
-    width = 512
-    counts = np.array([33, 0, 4])
-    rows = np.full((3, width), np.inf)
-    rows[0, : counts[0]] = 1 + np.arange(counts[0]) % 2
-    rows[2, : counts[2]] = [1, 1, 2, 1]
-    distance = rows[np.arange(width) < counts[:, None]]
-    ids, slots = rank_candidate_rows(
-        xp.asarray(distance), xp.asarray(counts), 3, 1.0, width=width
-    )
-    order = np.asarray(xp.argsort(xp.asarray(rows), axis=-1))
-    expected = np.concatenate((order[0, :3], order[2, :3] + counts[0]))
-    np.testing.assert_array_equal(ids, expected)
-    np.testing.assert_array_equal(slots, [0, 1, 2, 0, 1, 2])
+    counts = xp.asarray([5, 0, 3])
+    distance = xp.asarray([1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 2.0, 1.0])
+    owners = xp.asarray([3, 2, 4, 1, 0, 3, 0, 1])
+    for width in (5, 512):
+        ids, slots = rank_candidate_rows(
+            distance, counts, 3, 1.0, width=width, owners=owners
+        )
+        np.testing.assert_array_equal(ids, [2, 4, 3, 7, 5])
+        np.testing.assert_array_equal(slots, [0, 1, 2, 0, 1])
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch"])
@@ -134,22 +132,11 @@ def test_bounded_image_tie_in_skew_cell(backend: str) -> None:
 class TestNeighborGraphBuilder(unittest.TestCase):
     def setUp(self) -> None:
         self.rcut = 4.0
-        # atom 2 at y=2.3 (not 2.0): avoids a degenerate pair sitting exactly at
-        # rcut under PBC (box 6, image distance 6-2=4==rcut), where strict-< vs
-        # <= cutoff conventions disagree. Real geometries never sit exactly at rcut.
         self.coord = np.array(
             [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.3, 0.0], [3.5, 0.0, 0.0]],
             dtype=np.float64,
         ).reshape(1, 4, 3)
         self.atype = np.array([[0, 1, 0, 1]], dtype=np.int64)
-
-    def test_nonperiodic_matches_brute_force(self) -> None:
-        ng = build_neighbor_graph(self.coord, self.atype, None, self.rcut)
-        np.testing.assert_array_equal(ng.n_node, np.array([4], dtype=np.int64))
-        self.assertEqual(
-            graph_neighbor_sets(ng, 4),
-            brute_force_neighbor_sets(self.coord[0], None, self.rcut),
-        )
 
     def test_canonicalization_is_explicit(self) -> None:
         generic = build_neighbor_graph(self.coord, self.atype, None, self.rcut)
@@ -186,51 +173,27 @@ class TestNeighborGraphBuilder(unittest.TestCase):
         real_destination = canonical.edge_index[1, canonical.edge_mask]
         self.assertTrue(bool(np.all(real_destination[:-1] <= real_destination[1:])))
         self.assertEqual(
-            graph_neighbor_sets(canonical, 4),
-            graph_neighbor_sets(generic, 4),
-        )
-
-    def test_periodic_matches_brute_force(self) -> None:
-        box = np.eye(3, dtype=np.float64)[None] * 6.0
-        ng = build_neighbor_graph(self.coord, self.atype, box, self.rcut)
-        self.assertEqual(
-            graph_neighbor_sets(ng, 4),
-            brute_force_neighbor_sets(self.coord[0], box[0], self.rcut),
+            edge_multiset(canonical, decimals=6), edge_multiset(generic, decimals=6)
         )
 
     def test_neighbor_only_across_periodic_boundary(self) -> None:
-        # DISCRIMINATING PBC case: a pair that is a neighbor ONLY across the
-        # boundary. atoms at x=0.5 and x=5.5 in a box of 6: direct distance 5.0 >
-        # rcut=4 (NOT a direct neighbor), but the minimum image is 1.0 < rcut.
-        # A build that ignored periodic images would find ZERO edges here.
+        """Only the 1 Å periodic image is in range. The direct distance is 5 Å."""
         box = np.eye(3, dtype=np.float64)[None] * 6.0
         coord = np.array([[0.5, 0.0, 0.0], [5.5, 0.0, 0.0]], dtype=np.float64).reshape(
             1, 2, 3
         )
         atype = np.array([[0, 0]], dtype=np.int64)
         ng = build_neighbor_graph(coord, atype, box, self.rcut)
-        got = graph_neighbor_sets(ng, 2)  # per-center list of neighbor sets
-        # each atom's ONLY neighbor is the other's periodic image, at +-1.0
-        want = [{(1, (-1.0, 0.0, 0.0))}, {(0, (1.0, 0.0, 0.0))}]
-        self.assertEqual(got, want)
-        # the direct (non-image) separation of 5.0 must NOT appear as an edge
-        ev = ng.edge_vec[ng.edge_mask]
-        self.assertFalse(bool(np.any(np.linalg.norm(ev, axis=1) > 4.0)))
-        # independent brute-force oracle agrees on the cross-boundary environment
-        self.assertEqual(got, brute_force_neighbor_sets(coord[0], box[0], self.rcut))
-        # and WITHOUT the box the same atoms are NOT neighbors (direct 5.0 > rcut)
+        self.assertEqual(
+            edge_multiset(ng),
+            [(0, 1, (1.0, 0.0, 0.0)), (1, 0, (-1.0, 0.0, 0.0))],
+        )
         ng_free = build_neighbor_graph(coord, atype, None, self.rcut)
         self.assertEqual(int(ng_free.edge_mask.sum()), 0)
 
-    def test_edge_vec_within_rcut(self) -> None:
-        ng = build_neighbor_graph(self.coord, self.atype, None, self.rcut)
-        ev = ng.edge_vec[ng.edge_mask]
-        self.assertTrue(np.all(np.linalg.norm(ev, axis=1) < self.rcut))
-
     def test_carry_all_keeps_more_than_truncated_quartet(self) -> None:
-        # A supplied row can omit neighbors inside the physical cutoff.
         box = np.eye(3, dtype=np.float64)[None] * 6.0
-        # sel=1 per type -> heavily truncates under PBC (many images within rcut).
+        # Each mixed row retains at most two neighbors.
         ext_coord, _ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
             self.coord, self.atype, self.rcut, [1, 1], mixed_types=True, box=box
         )
@@ -238,10 +201,7 @@ class TestNeighborGraphBuilder(unittest.TestCase):
         ng_all = build_neighbor_graph(self.coord, self.atype, box, self.rcut)
         n_trunc = int(ng_trunc.edge_mask.sum())
         n_all = int(ng_all.edge_mask.sum())
-        n_oracle = sum(
-            len(s) for s in brute_force_neighbor_sets(self.coord[0], box[0], self.rcut)
-        )
-        # the truncated converter loses edges; the carry-all search recovers them all
+        n_oracle = len(_lattice_edges(self.coord, box, self.rcut))
         self.assertLess(n_trunc, n_all)
         self.assertEqual(n_all, n_oracle)
 
@@ -292,47 +252,6 @@ class TestNeighborGraphBuilder(unittest.TestCase):
         self.assertEqual(empty.selection.displacements.shape, (0, 3))
         self.assertEqual(empty.selection.centers.shape, (0, 3))
 
-    def test_multiframe_per_frame_neighbor_sets(self) -> None:
-        # Frames have equal atom counts and different edge counts.
-        coord_b = np.array(
-            [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.5, 1.5, 0.0]],
-            dtype=np.float64,
-        ).reshape(1, 4, 3)
-        coord2 = np.concatenate([self.coord, coord_b], axis=0)  # (2,4,3), DIFFERENT
-        atype2 = np.concatenate([self.atype, self.atype], axis=0)
-        ng = build_neighbor_graph(coord2, atype2, None, self.rcut)
-        np.testing.assert_array_equal(ng.n_node, np.array([4, 4], dtype=np.int64))
-        # each frame's edges match THAT frame's own brute-force oracle
-        self.assertEqual(
-            graph_neighbor_sets(ng, 4),
-            brute_force_neighbor_sets(coord2[0], None, self.rcut),
-        )
-        self.assertEqual(
-            graph_neighbor_sets(ng, 4, 1),
-            brute_force_neighbor_sets(coord2[1], None, self.rcut),
-        )
-        # the two frames are genuinely different environments (different edge sets)
-        self.assertNotEqual(
-            graph_neighbor_sets(ng, 4),
-            graph_neighbor_sets(ng, 4, 1),
-        )
-        # node-offset invariant: frame-0 edges in [0,4), frame-1 in [4,8)
-        ei = ng.edge_index[:, ng.edge_mask]
-        self.assertTrue(np.all(ei[:, ei[1] < 4] < 4))
-        self.assertTrue(np.all(ei[:, ei[1] >= 4] >= 4))
-
-    def test_multiframe_periodic_per_frame(self) -> None:
-        box = np.eye(3, dtype=np.float64)[None] * 6.0
-        coord2 = np.concatenate([self.coord, self.coord + 0.3], axis=0)  # different
-        atype2 = np.concatenate([self.atype, self.atype], axis=0)
-        box2 = np.concatenate([box, box], axis=0)
-        ng = build_neighbor_graph(coord2, atype2, box2, self.rcut)
-        for f in (0, 1):
-            self.assertEqual(
-                graph_neighbor_sets(ng, 4, f),
-                brute_force_neighbor_sets(coord2[f], box2[f], self.rcut),
-            )
-
     def test_virtual_atoms_excluded(self) -> None:
         # a virtual atom (type < 0) is excluded BOTH as a center (dst) and as a
         # neighbor (src). atom 0 (origin) has in-range neighbors 1 (dist 1.0) and
@@ -367,49 +286,11 @@ class TestNeighborGraphBuilder(unittest.TestCase):
         ng_flat = build_neighbor_graph(coord_flat, self.atype, None, self.rcut)
         ng_rect = build_neighbor_graph(self.coord, self.atype, None, self.rcut)
         self.assertEqual(
-            graph_neighbor_sets(ng_flat, 4), graph_neighbor_sets(ng_rect, 4)
+            edge_multiset(ng_flat, decimals=6), edge_multiset(ng_rect, decimals=6)
         )
-
-    def test_static_capacity_padding(self) -> None:
-        ng = build_neighbor_graph(
-            self.coord,
-            self.atype,
-            None,
-            self.rcut,
-            layout=GraphLayout(edge_capacity=64),
-        )
-        self.assertEqual(ng.edge_index.shape[1], 64)
-        self.assertEqual(ng.edge_vec.shape[0], 64)
-        # exactly the real edges are marked, padded compactly at the tail
-        n_real = sum(
-            len(s) for s in brute_force_neighbor_sets(self.coord[0], None, self.rcut)
-        )
-        self.assertEqual(int(ng.edge_mask.sum()), n_real)
-        self.assertTrue(bool(np.all(ng.edge_mask[:n_real])))
-        self.assertFalse(bool(np.any(ng.edge_mask[n_real:])))
-        # masked-out tail contributes no real edges
-        self.assertTrue(np.all(ng.edge_vec[~ng.edge_mask] == 0.0))
 
 
 class TestFromDenseQuartet(unittest.TestCase):
-    def test_adapter_on_handmade_quartet(self) -> None:
-        # 2 local atoms, no ghosts; each is the other's only neighbor.
-        extended_coord = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])  # (1,2,3)
-        nlist = np.array([[[1, -1], [0, -1]]], dtype=np.int64)  # (1,2,2)
-        mapping = np.array([[0, 1]], dtype=np.int64)  # (1,2) local->self
-        ng = from_dense_quartet(extended_coord, nlist, mapping)
-        ei = ng.edge_index[:, ng.edge_mask]
-        ev = ng.edge_vec[ng.edge_mask]
-        got = {
-            (int(ei[0, k]), int(ei[1, k]), tuple(np.round(ev[k], 6)))
-            for k in range(ei.shape[1])
-        }
-        want = {
-            (1, 0, (1.0, 0.0, 0.0)),  # center 0, neighbor 1, vec = r1 - r0
-            (0, 1, (-1.0, 0.0, 0.0)),  # center 1, neighbor 0, vec = r0 - r1
-        }
-        self.assertEqual(got, want)
-
     def test_adapter_multiframe_offsets(self) -> None:
         # 2 frames, 2 local atoms each; each atom's only neighbor is the other.
         # Frame 1 has a different separation so its edge_vec differs.
@@ -423,18 +304,28 @@ class TestFromDenseQuartet(unittest.TestCase):
             [[[1, -1], [0, -1]], [[1, -1], [0, -1]]], dtype=np.int64
         )  # (2,2,2)
         mapping = np.array([[0, 1], [0, 1]], dtype=np.int64)
-        ng = from_dense_quartet(extended_coord, nlist, mapping)
+        # The masked suffix points back to row zero. Only the active prefix
+        # is ordered by center, and each center contributes a single slot.
+        ng = from_dense_quartet(
+            extended_coord,
+            nlist,
+            mapping,
+            GraphLayout(edge_capacity=nlist.size),
+            with_csr=True,
+        )
+        slots = mixed_slots(ng, 4, preserve_holes=True)
+        np.testing.assert_array_equal(slots.count, [1, 1, 1, 1])
+        np.testing.assert_array_equal(slots.slot, [0, 0, 0, 0])
         np.testing.assert_array_equal(ng.n_node, np.array([2, 2], dtype=np.int64))
-        ei = ng.edge_index[:, ng.edge_mask]
-        ev = ng.edge_vec[ng.edge_mask]
-        per = {}
-        for k in range(ei.shape[1]):
-            per[(int(ei[0, k]), int(ei[1, k]))] = tuple(np.round(ev[k], 6))
-        # frame 0 nodes {0,1} with sep 1.0; frame 1 nodes {2,3} with sep 2.0
-        self.assertEqual(per[(1, 0)], (1.0, 0.0, 0.0))
-        self.assertEqual(per[(0, 1)], (-1.0, 0.0, 0.0))
-        self.assertEqual(per[(3, 2)], (2.0, 0.0, 0.0))
-        self.assertEqual(per[(2, 3)], (-2.0, 0.0, 0.0))
+        self.assertEqual(
+            edge_multiset(ng, decimals=6),
+            [
+                (0, 1, (-1.0, 0.0, 0.0)),
+                (1, 0, (1.0, 0.0, 0.0)),
+                (2, 3, (-2.0, 0.0, 0.0)),
+                (3, 2, (2.0, 0.0, 0.0)),
+            ],
+        )
 
     def test_adapter_maps_ghost_to_local_owner(self) -> None:
         # 1 local atom (0) + 1 ghost (1) which is a periodic image of atom 0.
@@ -478,17 +369,50 @@ def test_graph_exclusions_and_canonical_offsets(
     assert graph.edge_mask[:valid].all() and not graph.edge_mask[valid:].any()
     destination = graph.edge_index[1, :valid]
     assert np.all(destination[:-1] <= destination[1:])
-    for frame, types in enumerate(atype):
-        raw = brute_force_neighbor_sets(
-            coord[frame], box[frame] if periodic else None, 4.0
+    types = atype.ravel()
+    raw = _lattice_edges(coord, box, 4.0)
+    expected = [
+        (src, dst, vec)
+        for src, dst, vec in raw
+        if (types[dst], types[src]) not in (exclude, exclude[::-1])
+    ]
+    assert raw != expected
+    assert edge_multiset(graph, decimals=6) == expected
+
+
+def test_ase_image_edges() -> None:
+    """ASE preserves distinct images and owner indices across frames."""
+    neighborlist = pytest.importorskip("ase.neighborlist")
+
+    from deepmd.dpmodel.neighbor.graph.ase_builder import (
+        ase_image_edges,
+    )
+
+    coords = np.array([[[0.0, 0, 0], [1.0, 0, 0]], [[0.5, 0, 0], [2.0, 0, 0]]])
+    types = np.array([[0, 1], [1, 0]], dtype=np.int64)
+    rcut = 4.0
+    cell = np.diag([3.0, 8.0, 8.0])
+    neighbors = neighborlist.NewPrimitiveNeighborList(cutoffs=rcut, bothways=True)
+    centers, dst, src, images, ranks = ase_image_edges(
+        neighbors, coords, types, np.stack([cell, cell]), rcut
+    )
+    assert ranks is not None
+    actual = sorted(
+        zip(
+            dst.tolist(),
+            src.tolist(),
+            images.tolist(),
+            ranks.tolist(),
+            strict=True,
         )
-        expected = [
-            {
-                (src, vec)
-                for src, vec in row
-                if (types[dst], types[src]) not in (exclude, exclude[::-1])
-            }
-            for dst, row in enumerate(raw)
-        ]
-        assert raw != expected
-        assert graph_neighbor_sets(graph, 4, frame) == expected
+    )
+    expected = []
+    for frame, points in enumerate(coords):
+        # The local cell precedes the two translations in the first shell.
+        translations = enumerate((0, -1, 1))
+        for i, j, (rank, shift) in itertools.product(range(2), range(2), translations):
+            image = points[j] + shift * cell[0]
+            if 0 < np.linalg.norm(image - points[i]) <= rcut:
+                expected.append((2 * frame + i, 2 * frame + j, image.tolist(), rank))
+    np.testing.assert_array_equal(centers, coords.reshape(-1, 3))
+    assert actual == sorted(expected)

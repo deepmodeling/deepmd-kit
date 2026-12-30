@@ -6,6 +6,7 @@ from collections.abc import (
 )
 
 import numpy as np
+import torch
 
 from deepmd.dpmodel import atomic_model as dp
 from deepmd.dpmodel.atomic_model.inner_potential import (
@@ -13,6 +14,10 @@ from deepmd.dpmodel.atomic_model.inner_potential import (
 )
 from deepmd.execution.bindings.module import (
     Module,
+)
+from deepmd.execution.bindings.vacuum import (
+    can_fold_vacuum_in_fp64,
+    static_vacuum_bias,
 )
 from deepmd.execution.descriptors import (
     BaseDescriptor,
@@ -58,6 +63,15 @@ class DPAtomicModel(BaseAtomicModel, dp.DPAtomicModel):
     base_fitting_cls = BaseFitting
     base_long_range_cls = BaseLongRange
     _descriptor_amp_context = staticmethod(descriptor_amp_context)
+
+    @torch.no_grad()
+    def fold_vacuum_reference(self) -> None:
+        """Fold uniform low-precision references in FP64 before deployment."""
+        if can_fold_vacuum_in_fp64(self):
+            self.fitting_net.bias_atom_e = static_vacuum_bias(self)
+            self.fitting_net.vacuum_ref = False
+        else:
+            super().fold_vacuum_reference()
 
 
 class DPUniMolAtomicModel(DPAtomicModel, dp.DPUniMolAtomicModel):

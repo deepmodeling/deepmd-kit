@@ -1,43 +1,20 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # ruff: noqa: ANN001, ANN202
-"""Fused grid pair product for training, on tensor cores.
+"""Training derivatives of the bilinear grid pair product.
 
-Every grid operator of the model evaluates
-``out = from_grid(to_grid(left) * to_grid(right))`` on coefficient operands
-(``GridProduct`` directly, ``GridBranch`` at a single branch through a
-softmax over one element). Unfused, the training graph materializes the grid
-field -- several times larger than its coefficient operand -- for the
-forward, the backward and the force-loss second order, and surrounds each
-einsum with full-size layout copies.
-
-The composition is a GEMM-pointwise-GEMM sandwich, structurally the flash
-attention pattern with the grid axis in the sequence role: one program owns
-one ``(pair, channel-block)`` output tile, walks the grid in blocks, and per
-block evaluates the two projection ``tl.dot`` products, the pointwise
-product, and the back-projection outer ``tl.dot`` into a resident fp32
-accumulator. The grid field never reaches device memory on any
-differentiation order, and every contraction runs on the tensor cores --
-the register-resident CUDA form of the inference operator evaluates the
-same walk at FFMA rate, an order of magnitude below, and loses to the dense
-composition on the wide SO(3) shapes this operator serves.
-
-The first order is one kernel (five dots per grid block); the second order
-of the force-loss regime is one further kernel: the backward is trilinear
-in ``(grad_out, left, right)``, so each curvature term is a traversal with
-one operand replaced by its cotangent,
+One program per pair and channel block walks the grid in tiles.
+For fixed synthesis and analysis matrices T and F, the pair product
+is F^T[(T left) (T right)]. Each input gradient is bilinear in the
+output cotangent go and the opposite input. The three second-order
+terms share one grid traversal.
 
     ggo  = F^T[(T h_gl) (T r)] + F^T[(T l) (T h_gr)]
     g2_l = T^T[(F go) (T h_gr)]
     g2_r = T^T[(F go) (T h_gl)]
 
-and all three share one walk (five projection dots, three outer dots). The
-projectors are fixed quadrature matrices, so no parameter gradient exists.
-
-Numerics follow the ambient dtype exactly as the dense einsum composition
-does under autocast: the operators carry a CUDA autocast rule, so AMP hands
-the kernels bf16 operands with fp32 accumulators (the tensor-core
-contract); fp32 operands run IEEE fp32 dots (TF32 disabled), matching the
-non-autocast dense path.
+The projection matrices are fixed. CUDA autocast supplies bfloat16
+operands. Float32 products use IEEE precision. Both paths accumulate
+in float32. Inversion-symmetric projections separate even and odd slots.
 """
 
 from __future__ import (
@@ -63,8 +40,19 @@ from torch.library import (
     wrap_triton,
 )
 
+from deepmd.execution.kernels.launch.autotune import (
+    device_table,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+
+from . import (
+    TRITON_AVAILABLE,
+    tile_width,
+)
+from .tile_config_data import (
+    GRID_PAIR_CONFIGS,
 )
 
 _Shape = tuple[int | torch.SymInt, ...]
@@ -77,20 +65,34 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
-    "GRID_PAIR_TRITON_AVAILABLE",
     "grid_pair_train",
 ]
 
-try:
+
+if TRITON_AVAILABLE:
     import triton
     import triton.language as tl
 
-    GRID_PAIR_TRITON_AVAILABLE = True
-except ImportError:  # pragma: no cover - triton ships with torch cuda builds
-    GRID_PAIR_TRITON_AVAILABLE = False
+    @triton.jit
+    def _slots(
+        order_ptr,
+        START: tl.constexpr,
+        STOP: tl.constexpr,
+        WIDTH: tl.constexpr,
+        EVEN_COUNT: tl.constexpr,
+    ):
+        """Select a coefficient tile or a parity-ordered range of slots."""
+        slot = START + tl.arange(0, WIDTH)
+        valid = slot < STOP
+        if EVEN_COUNT:
+            slot = tl.load(order_ptr + slot, mask=valid, other=0)
+        return slot, valid
 
-
-if GRID_PAIR_TRITON_AVAILABLE:
+    @triton.jit
+    def _projection_offsets(grid, grid_mask, slot, valid, P_DIM: tl.constexpr):
+        return grid[:, None] * P_DIM + slot[None, :], grid_mask[:, None] & valid[
+            None, :
+        ]
 
     @triton.jit
     def _coeff_offsets(
@@ -145,7 +147,6 @@ if GRID_PAIR_TRITON_AVAILABLE:
         out_s1,
         out_s2,
         out_s3,
-        n_pair,
         n_grid,
         PACKED: tl.constexpr,
         N_FOCUS: tl.constexpr,
@@ -155,26 +156,23 @@ if GRID_PAIR_TRITON_AVAILABLE:
         P_LO: tl.constexpr,
         C_ALL: tl.constexpr,
         C_BLK: tl.constexpr,
-        ALLOW_TF32: tl.constexpr,
         BLOCK_G: tl.constexpr,
         EVEN_COUNT: tl.constexpr = 0,
     ):
         """Evaluate ``out = F^T[(T l) (T r)]``, one output tile per program.
 
         The slot axis is covered by a power-of-two high segment and an
-        optional low segment (``P_LO == 0`` compiles it away), so a slot
-        count just past a power of two pads to the next 32 instead of the
-        next power of two.
+        optional low segment for the remainder, e.g. 75 slots use 64 + 16. With
+        parity ordering the segments cover even and odd slots separately.
         """
         pair = tl.program_id(0).to(tl.int64)
         cb = tl.program_id(1)
         c_idx = cb * C_BLK + tl.arange(0, C_BLK)
         c_mask = c_idx < C_ALL
 
-        p_hi = tl.arange(0, P_HI)
-        hi_mask = p_hi < (EVEN_COUNT if EVEN_COUNT else P_DIM)
-        if EVEN_COUNT:
-            p_hi = tl.load(order_ptr + p_hi, mask=hi_mask, other=0)
+        p_hi, hi_mask = _slots(
+            order_ptr, 0, EVEN_COUNT if EVEN_COUNT else P_DIM, P_HI, EVEN_COUNT
+        )
         left_hi = _coeff_offsets(
             pair,
             p_hi,
@@ -219,10 +217,9 @@ if GRID_PAIR_TRITON_AVAILABLE:
         rv_hi = tl.load(right_ptr + right_hi, mask=m_hi, other=0.0)
         acc_hi = tl.zeros((P_HI, C_BLK), dtype=tl.float32)
         if P_LO > 0:
-            p_lo = (EVEN_COUNT if EVEN_COUNT else P_HI) + tl.arange(0, P_LO)
-            lo_mask = p_lo < P_DIM
-            if EVEN_COUNT:
-                p_lo = tl.load(order_ptr + p_lo, mask=lo_mask, other=0)
+            p_lo, lo_mask = _slots(
+                order_ptr, EVEN_COUNT if EVEN_COUNT else P_HI, P_DIM, P_LO, EVEN_COUNT
+            )
             left_lo = _coeff_offsets(
                 pair,
                 p_lo,
@@ -270,36 +267,34 @@ if GRID_PAIR_TRITON_AVAILABLE:
         for g0 in range(0, n_grid, BLOCK_G):
             g_idx = g0 + tl.arange(0, BLOCK_G)
             g_mask = g_idx < n_grid
-            prj_hi = g_idx[:, None] * P_DIM + p_hi[None, :]
-            pm_hi = g_mask[:, None] & hi_mask[None, :]
+            prj_hi, pm_hi = _projection_offsets(g_idx, g_mask, p_hi, hi_mask, P_DIM)
             tg_hi = tl.load(tg_ptr + prj_hi, mask=pm_hi, other=0.0)
-            lg = tl.dot(tg_hi, lv_hi, allow_tf32=ALLOW_TF32)
-            rg = tl.dot(tg_hi, rv_hi, allow_tf32=ALLOW_TF32)
+            lg = tl.dot(tg_hi, lv_hi, input_precision="ieee")
+            rg = tl.dot(tg_hi, rv_hi, input_precision="ieee")
             if P_LO > 0:
-                prj_lo = g_idx[:, None] * P_DIM + p_lo[None, :]
-                pm_lo = g_mask[:, None] & lo_mask[None, :]
+                prj_lo, pm_lo = _projection_offsets(g_idx, g_mask, p_lo, lo_mask, P_DIM)
                 tg_lo = tl.load(tg_ptr + prj_lo, mask=pm_lo, other=0.0)
                 if EVEN_COUNT:
-                    lg_odd = tl.dot(tg_lo, lv_lo, allow_tf32=ALLOW_TF32)
+                    lg_odd = tl.dot(tg_lo, lv_lo, input_precision="ieee")
                 else:
-                    lg += tl.dot(tg_lo, lv_lo, allow_tf32=ALLOW_TF32)
+                    lg += tl.dot(tg_lo, lv_lo, input_precision="ieee")
                 if EVEN_COUNT:
-                    rg_odd = tl.dot(tg_lo, rv_lo, allow_tf32=ALLOW_TF32)
+                    rg_odd = tl.dot(tg_lo, rv_lo, input_precision="ieee")
                 else:
-                    rg += tl.dot(tg_lo, rv_lo, allow_tf32=ALLOW_TF32)
+                    rg += tl.dot(tg_lo, rv_lo, input_precision="ieee")
             fg_hi = tl.load(fg_ptr + prj_hi, mask=pm_hi, other=0.0)
             if EVEN_COUNT:
                 prod = (lg * rg + lg_odd * rg_odd).to(fg_hi.dtype)
                 prod_odd = (lg * rg_odd + lg_odd * rg).to(fg_hi.dtype)
             else:
                 prod = (lg * rg).to(fg_hi.dtype)
-            acc_hi += tl.dot(tl.trans(fg_hi), prod, allow_tf32=ALLOW_TF32)
+            acc_hi += tl.dot(tl.trans(fg_hi), prod, input_precision="ieee")
             if P_LO > 0:
                 fg_lo = tl.load(fg_ptr + prj_lo, mask=pm_lo, other=0.0)
                 acc_lo += tl.dot(
                     tl.trans(fg_lo),
                     prod_odd if EVEN_COUNT else prod,
-                    allow_tf32=ALLOW_TF32,
+                    input_precision="ieee",
                 )
 
         tl.store(out_ptr + out_hi, acc_hi.to(out_ptr.dtype.element_ty), mask=m_hi)
@@ -336,7 +331,6 @@ if GRID_PAIR_TRITON_AVAILABLE:
         gr_s1,
         gr_s2,
         gr_s3,
-        n_pair,
         n_grid,
         PACKED: tl.constexpr,
         N_FOCUS: tl.constexpr,
@@ -346,7 +340,6 @@ if GRID_PAIR_TRITON_AVAILABLE:
         P_LO: tl.constexpr,
         C_ALL: tl.constexpr,
         C_BLK: tl.constexpr,
-        ALLOW_TF32: tl.constexpr,
         BLOCK_G: tl.constexpr,
         EVEN_COUNT: tl.constexpr = 0,
     ):
@@ -356,10 +349,9 @@ if GRID_PAIR_TRITON_AVAILABLE:
         c_idx = cb * C_BLK + tl.arange(0, C_BLK)
         c_mask = c_idx < C_ALL
 
-        p_hi = tl.arange(0, P_HI)
-        hi_mask = p_hi < (EVEN_COUNT if EVEN_COUNT else P_DIM)
-        if EVEN_COUNT:
-            p_hi = tl.load(order_ptr + p_hi, mask=hi_mask, other=0)
+        p_hi, hi_mask = _slots(
+            order_ptr, 0, EVEN_COUNT if EVEN_COUNT else P_DIM, P_HI, EVEN_COUNT
+        )
         go_hi_offset = _coeff_offsets(
             pair,
             p_hi,
@@ -432,10 +424,9 @@ if GRID_PAIR_TRITON_AVAILABLE:
         gl_hi = tl.zeros((P_HI, C_BLK), dtype=tl.float32)
         gr_hi = tl.zeros((P_HI, C_BLK), dtype=tl.float32)
         if P_LO > 0:
-            p_lo = (EVEN_COUNT if EVEN_COUNT else P_HI) + tl.arange(0, P_LO)
-            lo_mask = p_lo < P_DIM
-            if EVEN_COUNT:
-                p_lo = tl.load(order_ptr + p_lo, mask=lo_mask, other=0)
+            p_lo, lo_mask = _slots(
+                order_ptr, EVEN_COUNT if EVEN_COUNT else P_HI, P_DIM, P_LO, EVEN_COUNT
+            )
             go_lo_offset = _coeff_offsets(
                 pair,
                 p_lo,
@@ -511,30 +502,28 @@ if GRID_PAIR_TRITON_AVAILABLE:
         for g0 in range(0, n_grid, BLOCK_G):
             g_idx = g0 + tl.arange(0, BLOCK_G)
             g_mask = g_idx < n_grid
-            prj_hi = g_idx[:, None] * P_DIM + p_hi[None, :]
-            pm_hi = g_mask[:, None] & hi_mask[None, :]
+            prj_hi, pm_hi = _projection_offsets(g_idx, g_mask, p_hi, hi_mask, P_DIM)
             tg_hi = tl.load(tg_ptr + prj_hi, mask=pm_hi, other=0.0)
             fg_hi = tl.load(fg_ptr + prj_hi, mask=pm_hi, other=0.0)
-            lg = tl.dot(tg_hi, lv_hi, allow_tf32=ALLOW_TF32)
-            rg = tl.dot(tg_hi, rv_hi, allow_tf32=ALLOW_TF32)
-            gv = tl.dot(fg_hi, go_hi, allow_tf32=ALLOW_TF32)
+            lg = tl.dot(tg_hi, lv_hi, input_precision="ieee")
+            rg = tl.dot(tg_hi, rv_hi, input_precision="ieee")
+            gv = tl.dot(fg_hi, go_hi, input_precision="ieee")
             if P_LO > 0:
-                prj_lo = g_idx[:, None] * P_DIM + p_lo[None, :]
-                pm_lo = g_mask[:, None] & lo_mask[None, :]
+                prj_lo, pm_lo = _projection_offsets(g_idx, g_mask, p_lo, lo_mask, P_DIM)
                 tg_lo = tl.load(tg_ptr + prj_lo, mask=pm_lo, other=0.0)
                 fg_lo = tl.load(fg_ptr + prj_lo, mask=pm_lo, other=0.0)
                 if EVEN_COUNT:
-                    lg_odd = tl.dot(tg_lo, lv_lo, allow_tf32=ALLOW_TF32)
+                    lg_odd = tl.dot(tg_lo, lv_lo, input_precision="ieee")
                 else:
-                    lg += tl.dot(tg_lo, lv_lo, allow_tf32=ALLOW_TF32)
+                    lg += tl.dot(tg_lo, lv_lo, input_precision="ieee")
                 if EVEN_COUNT:
-                    rg_odd = tl.dot(tg_lo, rv_lo, allow_tf32=ALLOW_TF32)
+                    rg_odd = tl.dot(tg_lo, rv_lo, input_precision="ieee")
                 else:
-                    rg += tl.dot(tg_lo, rv_lo, allow_tf32=ALLOW_TF32)
+                    rg += tl.dot(tg_lo, rv_lo, input_precision="ieee")
                 if EVEN_COUNT:
-                    gv_odd = tl.dot(fg_lo, go_lo, allow_tf32=ALLOW_TF32)
+                    gv_odd = tl.dot(fg_lo, go_lo, input_precision="ieee")
                 else:
-                    gv += tl.dot(fg_lo, go_lo, allow_tf32=ALLOW_TF32)
+                    gv += tl.dot(fg_lo, go_lo, input_precision="ieee")
             if EVEN_COUNT:
                 wl = (gv * rg + gv_odd * rg_odd).to(tg_hi.dtype)
                 wr = (gv * lg + gv_odd * lg_odd).to(tg_hi.dtype)
@@ -544,15 +533,15 @@ if GRID_PAIR_TRITON_AVAILABLE:
                 wl = (gv * rg).to(tg_hi.dtype)
                 wr = (gv * lg).to(tg_hi.dtype)
             tgt_hi = tl.trans(tg_hi)
-            gl_hi += tl.dot(tgt_hi, wl, allow_tf32=ALLOW_TF32)
-            gr_hi += tl.dot(tgt_hi, wr, allow_tf32=ALLOW_TF32)
+            gl_hi += tl.dot(tgt_hi, wl, input_precision="ieee")
+            gr_hi += tl.dot(tgt_hi, wr, input_precision="ieee")
             if P_LO > 0:
                 tgt_lo = tl.trans(tg_lo)
                 gl_lo += tl.dot(
-                    tgt_lo, wl_odd if EVEN_COUNT else wl, allow_tf32=ALLOW_TF32
+                    tgt_lo, wl_odd if EVEN_COUNT else wl, input_precision="ieee"
                 )
                 gr_lo += tl.dot(
-                    tgt_lo, wr_odd if EVEN_COUNT else wr, allow_tf32=ALLOW_TF32
+                    tgt_lo, wr_odd if EVEN_COUNT else wr, input_precision="ieee"
                 )
 
         tl.store(gl_ptr + gl_hi_offset, gl_hi.to(gl_ptr.dtype.element_ty), mask=m_hi)
@@ -610,7 +599,6 @@ if GRID_PAIR_TRITON_AVAILABLE:
         g2r_s1,
         g2r_s2,
         g2r_s3,
-        n_pair,
         n_grid,
         PACKED: tl.constexpr,
         N_FOCUS: tl.constexpr,
@@ -620,7 +608,6 @@ if GRID_PAIR_TRITON_AVAILABLE:
         P_LO: tl.constexpr,
         C_ALL: tl.constexpr,
         C_BLK: tl.constexpr,
-        ALLOW_TF32: tl.constexpr,
         BLOCK_G: tl.constexpr,
         EVEN_COUNT: tl.constexpr = 0,
     ):
@@ -630,10 +617,9 @@ if GRID_PAIR_TRITON_AVAILABLE:
         c_idx = cb * C_BLK + tl.arange(0, C_BLK)
         c_mask = c_idx < C_ALL
 
-        p_hi = tl.arange(0, P_HI)
-        hi_mask = p_hi < (EVEN_COUNT if EVEN_COUNT else P_DIM)
-        if EVEN_COUNT:
-            p_hi = tl.load(order_ptr + p_hi, mask=hi_mask, other=0)
+        p_hi, hi_mask = _slots(
+            order_ptr, 0, EVEN_COUNT if EVEN_COUNT else P_DIM, P_HI, EVEN_COUNT
+        )
         hgl_hi = _coeff_offsets(
             pair,
             p_hi,
@@ -748,10 +734,9 @@ if GRID_PAIR_TRITON_AVAILABLE:
         al_hi = tl.zeros((P_HI, C_BLK), dtype=tl.float32)
         ar_hi = tl.zeros((P_HI, C_BLK), dtype=tl.float32)
         if P_LO > 0:
-            p_lo = (EVEN_COUNT if EVEN_COUNT else P_HI) + tl.arange(0, P_LO)
-            lo_mask = p_lo < P_DIM
-            if EVEN_COUNT:
-                p_lo = tl.load(order_ptr + p_lo, mask=lo_mask, other=0)
+            p_lo, lo_mask = _slots(
+                order_ptr, EVEN_COUNT if EVEN_COUNT else P_HI, P_DIM, P_LO, EVEN_COUNT
+            )
             hgl_lo = _coeff_offsets(
                 pair,
                 p_lo,
@@ -869,40 +854,38 @@ if GRID_PAIR_TRITON_AVAILABLE:
         for g0 in range(0, n_grid, BLOCK_G):
             g_idx = g0 + tl.arange(0, BLOCK_G)
             g_mask = g_idx < n_grid
-            prj_hi = g_idx[:, None] * P_DIM + p_hi[None, :]
-            pm_hi = g_mask[:, None] & hi_mask[None, :]
+            prj_hi, pm_hi = _projection_offsets(g_idx, g_mask, p_hi, hi_mask, P_DIM)
             tg_hi = tl.load(tg_ptr + prj_hi, mask=pm_hi, other=0.0)
             fg_hi = tl.load(fg_ptr + prj_hi, mask=pm_hi, other=0.0)
-            lg = tl.dot(tg_hi, lv_hi, allow_tf32=ALLOW_TF32)
-            rg = tl.dot(tg_hi, rv_hi, allow_tf32=ALLOW_TF32)
-            gv = tl.dot(fg_hi, go_hi, allow_tf32=ALLOW_TF32)
-            hlg = tl.dot(tg_hi, hl_hi, allow_tf32=ALLOW_TF32)
-            hrg = tl.dot(tg_hi, hr_hi, allow_tf32=ALLOW_TF32)
+            lg = tl.dot(tg_hi, lv_hi, input_precision="ieee")
+            rg = tl.dot(tg_hi, rv_hi, input_precision="ieee")
+            gv = tl.dot(fg_hi, go_hi, input_precision="ieee")
+            hlg = tl.dot(tg_hi, hl_hi, input_precision="ieee")
+            hrg = tl.dot(tg_hi, hr_hi, input_precision="ieee")
             if P_LO > 0:
-                prj_lo = g_idx[:, None] * P_DIM + p_lo[None, :]
-                pm_lo = g_mask[:, None] & lo_mask[None, :]
+                prj_lo, pm_lo = _projection_offsets(g_idx, g_mask, p_lo, lo_mask, P_DIM)
                 tg_lo = tl.load(tg_ptr + prj_lo, mask=pm_lo, other=0.0)
                 fg_lo = tl.load(fg_ptr + prj_lo, mask=pm_lo, other=0.0)
                 if EVEN_COUNT:
-                    lg_odd = tl.dot(tg_lo, lv_lo, allow_tf32=ALLOW_TF32)
+                    lg_odd = tl.dot(tg_lo, lv_lo, input_precision="ieee")
                 else:
-                    lg += tl.dot(tg_lo, lv_lo, allow_tf32=ALLOW_TF32)
+                    lg += tl.dot(tg_lo, lv_lo, input_precision="ieee")
                 if EVEN_COUNT:
-                    rg_odd = tl.dot(tg_lo, rv_lo, allow_tf32=ALLOW_TF32)
+                    rg_odd = tl.dot(tg_lo, rv_lo, input_precision="ieee")
                 else:
-                    rg += tl.dot(tg_lo, rv_lo, allow_tf32=ALLOW_TF32)
+                    rg += tl.dot(tg_lo, rv_lo, input_precision="ieee")
                 if EVEN_COUNT:
-                    gv_odd = tl.dot(fg_lo, go_lo, allow_tf32=ALLOW_TF32)
+                    gv_odd = tl.dot(fg_lo, go_lo, input_precision="ieee")
                 else:
-                    gv += tl.dot(fg_lo, go_lo, allow_tf32=ALLOW_TF32)
+                    gv += tl.dot(fg_lo, go_lo, input_precision="ieee")
                 if EVEN_COUNT:
-                    hlg_odd = tl.dot(tg_lo, hl_lo, allow_tf32=ALLOW_TF32)
+                    hlg_odd = tl.dot(tg_lo, hl_lo, input_precision="ieee")
                 else:
-                    hlg += tl.dot(tg_lo, hl_lo, allow_tf32=ALLOW_TF32)
+                    hlg += tl.dot(tg_lo, hl_lo, input_precision="ieee")
                 if EVEN_COUNT:
-                    hrg_odd = tl.dot(tg_lo, hr_lo, allow_tf32=ALLOW_TF32)
+                    hrg_odd = tl.dot(tg_lo, hr_lo, input_precision="ieee")
                 else:
-                    hrg += tl.dot(tg_lo, hr_lo, allow_tf32=ALLOW_TF32)
+                    hrg += tl.dot(tg_lo, hr_lo, input_precision="ieee")
             if EVEN_COUNT:
                 wo = (hlg * rg + hlg_odd * rg_odd + lg * hrg + lg_odd * hrg_odd).to(
                     fg_hi.dtype
@@ -919,19 +902,21 @@ if GRID_PAIR_TRITON_AVAILABLE:
                 wl = (gv * hrg).to(tg_hi.dtype)
                 wr = (gv * hlg).to(tg_hi.dtype)
             tgt_hi = tl.trans(tg_hi)
-            ao_hi += tl.dot(tl.trans(fg_hi), wo, allow_tf32=ALLOW_TF32)
-            al_hi += tl.dot(tgt_hi, wl, allow_tf32=ALLOW_TF32)
-            ar_hi += tl.dot(tgt_hi, wr, allow_tf32=ALLOW_TF32)
+            ao_hi += tl.dot(tl.trans(fg_hi), wo, input_precision="ieee")
+            al_hi += tl.dot(tgt_hi, wl, input_precision="ieee")
+            ar_hi += tl.dot(tgt_hi, wr, input_precision="ieee")
             if P_LO > 0:
                 tgt_lo = tl.trans(tg_lo)
                 ao_lo += tl.dot(
-                    tl.trans(fg_lo), wo_odd if EVEN_COUNT else wo, allow_tf32=ALLOW_TF32
+                    tl.trans(fg_lo),
+                    wo_odd if EVEN_COUNT else wo,
+                    input_precision="ieee",
                 )
                 al_lo += tl.dot(
-                    tgt_lo, wl_odd if EVEN_COUNT else wl, allow_tf32=ALLOW_TF32
+                    tgt_lo, wl_odd if EVEN_COUNT else wl, input_precision="ieee"
                 )
                 ar_lo += tl.dot(
-                    tgt_lo, wr_odd if EVEN_COUNT else wr, allow_tf32=ALLOW_TF32
+                    tgt_lo, wr_odd if EVEN_COUNT else wr, input_precision="ieee"
                 )
 
         tl.store(ggo_ptr + ggo_hi, ao_hi.to(ggo_ptr.dtype.element_ty), mask=m_hi)
@@ -978,138 +963,15 @@ def _unpack(value: Tensor, shape: _Shape, n_frames: int) -> Tensor:
     )
 
 
-#: Device family whose tensor-core tiles the built-in table was swept on.
-_BLACKWELL_DEVICE = "NVIDIA RTX PRO 6000 Blackwell"
 #: Operand dtypes that reach the 16-bit tensor-core path.
 _HALF_PRECISION = (torch.float16, torch.bfloat16)
-
-# Exact production-shape winners on RTX PRO 6000 Blackwell.  The grid-pair
-# kernels hold one, two or three ``(P_PAD, C_BLK)`` accumulator tiles, so the
-# best channel width and grid tile change independently across differentiation
-# orders.  Other devices and uncovered shapes retain the spill-safe launch
-# search below.
-_BLACKWELL_LAUNCH_CONFIGS = {
-    # (kernel, P, C, F, frames, packed, grid, dtype) -> (C_BLK, BLOCK_G, stages)
-    (
-        "_grid_pair_bwd_kernel",
-        12,
-        32,
-        1,
-        1,
-        True,
-        24,
-        torch.bfloat16,
-    ): (32, 128, 2),
-    (
-        "_grid_pair_bwd2_kernel",
-        27,
-        32,
-        1,
-        1,
-        True,
-        104,
-        torch.bfloat16,
-    ): (32, 32, 1),
-    (
-        "_grid_pair_bwd_kernel",
-        75,
-        64,
-        1,
-        1,
-        True,
-        296,
-        torch.bfloat16,
-    ): (32, 16, 1),
-    (
-        "_grid_pair_bwd2_kernel",
-        75,
-        64,
-        1,
-        1,
-        True,
-        296,
-        torch.bfloat16,
-    ): (16, 64, 2),
-    (
-        "_grid_pair_fwd_kernel",
-        108,
-        64,
-        2,
-        3,
-        False,
-        344,
-        torch.bfloat16,
-    ): (32, 64, 1),
-    (
-        "_grid_pair_bwd_kernel",
-        108,
-        64,
-        2,
-        3,
-        False,
-        344,
-        torch.bfloat16,
-    ): (32, 64, 1),
-    (
-        "_grid_pair_bwd_kernel",
-        147,
-        96,
-        2,
-        3,
-        False,
-        584,
-        torch.bfloat16,
-    ): (64, 32, 1),
-    (
-        "_grid_pair_bwd2_kernel",
-        147,
-        96,
-        2,
-        3,
-        False,
-        584,
-        torch.bfloat16,
-    ): (16, 32, 2),
-    (
-        "_grid_pair_fwd_kernel",
-        147,
-        256,
-        1,
-        1,
-        True,
-        584,
-        torch.bfloat16,
-    ): (64, 64, 1),
-    (
-        "_grid_pair_bwd_kernel",
-        147,
-        256,
-        1,
-        1,
-        True,
-        584,
-        torch.bfloat16,
-    ): (64, 32, 1),
-    (
-        "_grid_pair_bwd2_kernel",
-        147,
-        256,
-        1,
-        1,
-        True,
-        584,
-        torch.bfloat16,
-    ): (16, 32, 1),
-}
 
 
 def _built_in_launch_config(
     device_name: str, shape_key: _ShapeKey
 ) -> _LaunchConfig | None:
     """Return the built-in launch for one exact grid-pair shape."""
-    if device_name.startswith(_BLACKWELL_DEVICE):
-        return _BLACKWELL_LAUNCH_CONFIGS.get(shape_key)
-    return None
+    return device_table(device_name, GRID_PAIR_CONFIGS).get(shape_key)
 
 
 def _wide_tile_needs_two_warpgroups(
@@ -1128,14 +990,16 @@ def _wide_tile_needs_two_warpgroups(
     return torch.cuda.get_device_capability(device) < (10, 0)
 
 
-def _slot_partition(p_dim: int) -> tuple[int, int]:
+def _slot_partition(p_dim: int, even_count: int) -> tuple[int, int]:
     """Split the coefficient axis into power-of-two contraction tiles."""
     # The slot axis is covered by the largest power of two below the count
     # plus an optional low segment for the remainder, so 147 (degree six)
     # pads to 128 + 32 and 75 (degree four) to 64 + 16 instead of the next
     # power of two. The high segment keeps the tensor-core minimum of 16.
+    if even_count:
+        return tile_width(even_count), tile_width(p_dim - even_count)
     p_hi = max(16, 1 << (p_dim.bit_length() - 1))
-    p_lo = max(16, _next_pow2(p_dim - p_hi)) if p_dim > p_hi else 0
+    p_lo = tile_width(p_dim - p_hi) if p_dim > p_hi else 0
     return p_hi, p_lo
 
 
@@ -1147,11 +1011,7 @@ def _launch_kwargs(
 ) -> dict[str, int | bool]:
     """Share static geometry and tile parameters between validation and execution."""
     _, p_dim, c_per, n_focus, n_frames, packed, n_grid, dtype = shape_key
-    p_hi, p_lo = (
-        (max(16, _next_pow2(even_count)), max(16, _next_pow2(p_dim - even_count)))
-        if even_count
-        else _slot_partition(p_dim)
-    )
+    p_hi, p_lo = _slot_partition(p_dim, even_count)
     c_blk, block_g, stages = config
     wide = _wide_tile_needs_two_warpgroups(device, block_g, dtype)
     return {
@@ -1165,7 +1025,6 @@ def _launch_kwargs(
         "P_LO": p_lo,
         "C_ALL": c_per,
         "C_BLK": c_blk,
-        "ALLOW_TF32": False,
         "BLOCK_G": block_g,
         "num_warps": 8 if c_blk >= 64 or wide else 4,
         "num_stages": stages,
@@ -1184,8 +1043,7 @@ def _select_launch_config(
     """Compile and load candidates without allocating or executing their inputs.
 
     Tile resources depend on the static coefficient geometry and operand
-    dtypes. The leading pair count and physical strides only address rows;
-    their non-unit placeholders avoid specializing a dynamic batch size.
+    dtypes. Non-unit stride placeholders avoid specializing a dynamic batch size.
     Triton's ``warmup`` accepts dtypes in place of tensor operands and
     compiles the real device binary without dereferencing a pointer. Loading
     its handles checks the device's resource limits before a configuration
@@ -1203,11 +1061,7 @@ def _select_launch_config(
     ``None`` records that the reference composition must serve this layout.
     """
     _, p_dim, c_per, *_ = shape_key
-    p_hi, p_lo = (
-        (max(16, _next_pow2(even_count)), max(16, _next_pow2(p_dim - even_count)))
-        if even_count
-        else _slot_partition(p_dim)
-    )
+    p_hi, p_lo = _slot_partition(p_dim, even_count)
     p_eff = p_hi + p_lo
     c_top = min(64, _next_pow2(c_per), max(16, _next_pow2(4096 // (n_acc * p_eff))))
     preferred = _built_in_launch_config(torch.cuda.get_device_name(device), shape_key)
@@ -1224,7 +1078,6 @@ def _select_launch_config(
             try:
                 compiled = kernel.warmup(
                     *signature,
-                    2,
                     grid=(1, 1),
                     **_launch_kwargs(shape_key, config, even_count, device),
                 )
@@ -1244,7 +1097,9 @@ def _launch(
     args: tuple[Tensor | int | torch.SymInt, ...],
     n_acc: int,
     even_count: int = 0,
-) -> None:
+    *,
+    op: str,
+) -> bool:
     """Record or execute a launch whose tile has passed device validation."""
     n_grid = guard_int(n_grid)
     n_frames = guard_int(n_frames)
@@ -1253,7 +1108,7 @@ def _launch(
     p_dim = coeff_dim * n_frames
     c_per = packed_channels // n_frames
     shape_key = (
-        kernel.fn.__name__,
+        op,
         p_dim,
         c_per,
         n_focus,
@@ -1267,12 +1122,13 @@ def _launch(
         kernel, value.device, shape_key, signature, n_acc, even_count
     )
     if config is None:
-        raise _NoViableConfig(p_dim, c_per)
+        return False
     c_blk = config[0]
     grid = (n_pair, (c_per + c_blk - 1) // c_blk)
     wrap_triton(kernel)[grid](
-        *args, n_pair, **_launch_kwargs(shape_key, config, even_count, value.device)
+        *args, **_launch_kwargs(shape_key, config, even_count, value.device)
     )
+    return True
 
 
 def _strides(*values: Tensor) -> _Shape:
@@ -1310,13 +1166,6 @@ def _restore_layout(
     if shape is None:
         return value
     return _unpack(value.squeeze(2), shape, n_frames)
-
-
-class _NoViableConfig(Exception):
-    """No launch configuration fits the shared-memory budget."""
-
-    def __init__(self, p_dim: int, c_per: int) -> None:
-        super().__init__(f"P={p_dim}, C={c_per}")
 
 
 def _eager_packed(
@@ -1422,6 +1271,55 @@ def _eager_projected(
     )
 
 
+def _grid_product(
+    op: str,
+    kernel: JITFunction,
+    values: tuple[Tensor, ...],
+    n_outputs: int,
+    to_grid: Tensor,
+    from_grid: Tensor,
+    n_frames: int,
+    parity_order: Tensor | None,
+    even_count: int,
+) -> tuple[Tensor, ...]:
+    """Run a grid product or its derivatives, sharing layout and resource checks."""
+    tg = to_grid.contiguous()
+    fg = from_grid.contiguous()
+    inputs, kernel_frames, shape = _kernel_layout(values, n_frames)
+    outputs = tuple(
+        torch.empty_like(value, memory_format=torch.contiguous_format)
+        for value in inputs[-n_outputs:]
+    )
+    args = (
+        *inputs,
+        tg,
+        fg,
+        parity_order if parity_order is not None else tg,
+        *outputs,
+        *_strides(*inputs, *outputs),
+    )
+    if _launch(
+        kernel,
+        inputs[-2],
+        int(tg.shape[0]),
+        kernel_frames,
+        shape is not None,
+        args,
+        n_outputs,
+        even_count,
+        op=op,
+    ):
+        return tuple(_restore_layout(out, shape, n_frames) for out in outputs)
+
+    if shape is None:
+        shape = tuple(values[0].shape)
+        packed = tuple(_pack(value, n_frames)[0] for value in values)
+    else:
+        packed = tuple(value.squeeze(2) for value in inputs)
+    result = _eager_projected(op, tg, fg, parity_order, even_count, *packed)
+    return tuple(_unpack(out, shape, n_frames) for out in result)
+
+
 def _train_impl(
     left: Tensor,
     right: Tensor,
@@ -1431,36 +1329,17 @@ def _train_impl(
     parity_order: Tensor | None = None,
     even_count: int = 0,
 ) -> Tensor:
-    tg = to_grid.contiguous()
-    fg = from_grid.contiguous()
-    (kernel_values, kernel_frames, shape) = _kernel_layout((left, right), n_frames)
-    kernel_left, kernel_right = kernel_values
-    out = torch.empty_like(kernel_left, memory_format=torch.contiguous_format)
-    try:
-        _launch(
-            _grid_pair_fwd_kernel,
-            kernel_left,
-            int(tg.shape[0]),
-            kernel_frames,
-            shape is not None,
-            (
-                kernel_left,
-                kernel_right,
-                tg,
-                fg,
-                parity_order if parity_order is not None else tg,
-                out,
-                *_strides(kernel_left, kernel_right, out),
-            ),
-            1,
-            even_count,
-        )
-    except _NoViableConfig:
-        lp, kernel_shape = _pack(kernel_left, kernel_frames)
-        rp, _ = _pack(kernel_right, kernel_frames)
-        (out,) = _eager_projected("fwd", tg, fg, parity_order, even_count, lp, rp)
-        out = _unpack(out, kernel_shape, kernel_frames)
-    return _restore_layout(out, shape, n_frames)
+    return _grid_product(
+        "fwd",
+        _grid_pair_fwd_kernel,
+        (left, right),
+        1,
+        to_grid,
+        from_grid,
+        n_frames,
+        parity_order,
+        even_count,
+    )[0]
 
 
 _train_op = torch.library.triton_op(
@@ -1486,43 +1365,17 @@ def _train_bwd_impl(
     parity_order: Tensor | None = None,
     even_count: int = 0,
 ) -> tuple[Tensor, Tensor]:
-    tg = to_grid.contiguous()
-    fg = from_grid.contiguous()
-    (kernel_values, kernel_frames, shape) = _kernel_layout(
-        (grad_out, left, right), n_frames
+    return _grid_product(
+        "bwd",
+        _grid_pair_bwd_kernel,
+        (grad_out, left, right),
+        2,
+        to_grid,
+        from_grid,
+        n_frames,
+        parity_order,
+        even_count,
     )
-    kernel_grad_out, kernel_left, kernel_right = kernel_values
-    gl = torch.empty_like(kernel_left, memory_format=torch.contiguous_format)
-    gr = torch.empty_like(kernel_right, memory_format=torch.contiguous_format)
-    try:
-        _launch(
-            _grid_pair_bwd_kernel,
-            kernel_left,
-            int(tg.shape[0]),
-            kernel_frames,
-            shape is not None,
-            (
-                kernel_grad_out,
-                kernel_left,
-                kernel_right,
-                tg,
-                fg,
-                parity_order if parity_order is not None else tg,
-                gl,
-                gr,
-                *_strides(kernel_grad_out, kernel_left, kernel_right, gl, gr),
-            ),
-            2,
-            even_count,
-        )
-    except _NoViableConfig:
-        gp, kernel_shape = _pack(kernel_grad_out, kernel_frames)
-        lp, _ = _pack(kernel_left, kernel_frames)
-        rp, _ = _pack(kernel_right, kernel_frames)
-        gl, gr = _eager_projected("bwd", tg, fg, parity_order, even_count, gp, lp, rp)
-        gl = _unpack(gl, kernel_shape, kernel_frames)
-        gr = _unpack(gr, kernel_shape, kernel_frames)
-    return _restore_layout(gl, shape, n_frames), _restore_layout(gr, shape, n_frames)
 
 
 _train_bwd_op = torch.library.triton_op(
@@ -1552,65 +1405,16 @@ def _train_bwd2_impl(
     parity_order: Tensor | None = None,
     even_count: int = 0,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    tg = to_grid.contiguous()
-    fg = from_grid.contiguous()
-    (kernel_values, kernel_frames, shape) = _kernel_layout(
-        (h_gl, h_gr, grad_out, left, right), n_frames
-    )
-    kernel_h_gl, kernel_h_gr, kernel_grad_out, kernel_left, kernel_right = kernel_values
-    ggo = torch.empty_like(kernel_grad_out, memory_format=torch.contiguous_format)
-    g2l = torch.empty_like(kernel_left, memory_format=torch.contiguous_format)
-    g2r = torch.empty_like(kernel_right, memory_format=torch.contiguous_format)
-    kernel_args = (
-        kernel_h_gl,
-        kernel_h_gr,
-        kernel_grad_out,
-        kernel_left,
-        kernel_right,
-        tg,
-        fg,
-        parity_order if parity_order is not None else tg,
-        ggo,
-        g2l,
-        g2r,
-        *_strides(
-            kernel_h_gl,
-            kernel_h_gr,
-            kernel_grad_out,
-            kernel_left,
-            kernel_right,
-            ggo,
-            g2l,
-            g2r,
-        ),
-    )
-    try:
-        _launch(
-            _grid_pair_bwd2_kernel,
-            kernel_left,
-            int(tg.shape[0]),
-            kernel_frames,
-            shape is not None,
-            kernel_args,
-            3,
-            even_count,
-        )
-    except _NoViableConfig:
-        hlp, kernel_shape = _pack(kernel_h_gl, kernel_frames)
-        hrp, _ = _pack(kernel_h_gr, kernel_frames)
-        gp, _ = _pack(kernel_grad_out, kernel_frames)
-        lp, _ = _pack(kernel_left, kernel_frames)
-        rp, _ = _pack(kernel_right, kernel_frames)
-        ggo, g2l, g2r = _eager_projected(
-            "bwd2", tg, fg, parity_order, even_count, hlp, hrp, gp, lp, rp
-        )
-        ggo = _unpack(ggo, kernel_shape, kernel_frames)
-        g2l = _unpack(g2l, kernel_shape, kernel_frames)
-        g2r = _unpack(g2r, kernel_shape, kernel_frames)
-    return (
-        _restore_layout(ggo, shape, n_frames),
-        _restore_layout(g2l, shape, n_frames),
-        _restore_layout(g2r, shape, n_frames),
+    return _grid_product(
+        "bwd2",
+        _grid_pair_bwd2_kernel,
+        (h_gl, h_gr, grad_out, left, right),
+        3,
+        to_grid,
+        from_grid,
+        n_frames,
+        parity_order,
+        even_count,
     )
 
 
@@ -1656,9 +1460,8 @@ def _train_bwd_setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> 
 def _train_bwd_backward(ctx: Any, h_gl: Tensor | None, h_gr: Tensor | None) -> tuple:
     """Second order of the pair product, force-loss regime.
 
-    The backward is trilinear in ``(grad_out, left, right)``, so the three
-    curvatures against the incoming gradient cotangents run as one kernel;
-    the projectors are constants and carry none.
+    Each input gradient is bilinear in the output cotangent and the
+    opposite input. The projection matrices are constant.
     """
     if h_gl is None and h_gr is None:
         return (None,) * 8

@@ -13,23 +13,26 @@ from typing import (
 )
 
 from deepmd.components import (
-    DPA4_DESCRIPTOR_TYPES,
-    DPA4_FITTINGS,
+    DESCRIPTOR_TYPE_ALIASES,
+    DPA4_ENERGY_FITTINGS,
     DPA4_TYPES,
 )
 from deepmd.config.bridging import (
     composition_pairs_for_child,
-    contact_descriptor,
     expand_bridging_method,
-    resolve_bridging_options,
+    prepare_bridge,
     resolve_sezm_pair_exclude_types,
-    route_canonical_learned_options,
 )
 from deepmd.config.model import (
+    FITTING_FIELD_ALIASES,
+    canonical_fields,
     descriptor_leaves,
     env_protection_descriptors,
-    has_bridging,
+    fitting_output_kind,
+    model_components,
+    owns_vacuum_reference,
     protect_grid_centers,
+    validate_linear_model,
     validate_srtab,
 )
 from deepmd.config.output_bias import (
@@ -44,6 +47,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.elements.output_bias import (
     project_preset_out_bias,
 )
+from deepmd.dpmodel.fitting.dpa4_ener import (
+    resolve_auto_neuron,
+)
 from deepmd.dpmodel.model import (
     BaseModel,
 )
@@ -53,16 +59,13 @@ from deepmd.dpmodel.neighbor.short_range import (
 )
 from deepmd.dpmodel.serialization import (
     deserialize_model,
-    serialize_from_file,
+    load_dp_model,
 )
 from deepmd.dpmodel.spin import (
-    DEFAULT_SPIN_SCHEME,
-    Spin,
     SpinSelection,
-    is_native_spin_scheme,
-    normalize_spin_use_spin,
     spin_selection,
     virtual_neighbor_slots,
+    virtual_type_map,
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
@@ -88,45 +91,19 @@ def _model_options(data: dict) -> dict:
     }
 
 
-def _prepare_bridge(data: dict) -> tuple[int, dict] | None:
-    """Bind the analytical window and learned options to one learned sibling."""
-    children = data["models"]
-    inner = [
-        i for i, sub in enumerate(children) if sub.get("type") == "inner_potential"
-    ]
-    if not inner:
-        return None
-    if len(inner) > 1:
-        raise ValueError(
-            "A linear_ener composition supports at most one `inner_potential` sub-model."
-        )
-    index = inner[0]
-    if "descriptor" in children[index]:
-        raise ValueError(
-            "An `inner_potential` sub-model must not carry a `descriptor`."
-        )
-    if len(children) != 2 or "descriptor" not in children[1 - index]:
-        raise ValueError(
-            "An `inner_potential` sub-model bridges exactly one learned sibling."
-        )
-    if data.get("weights", "mean") != "sum":
-        raise ValueError('A bridged linear_ener composition requires `weights: "sum"`.')
-    learned = children[1 - index]
-    if any(child["type_map"] != data["type_map"] for child in children):
-        raise ValueError(
-            "A bridged linear_ener composition requires each child's type_map "
-            "to match the composition type_map."
-        )
-    descriptor = learned["descriptor"]
-    if descriptor.get("type", "dpa4") not in DPA4_DESCRIPTOR_TYPES:
-        raise NotImplementedError(
-            "Analytical bridging requires a DPA4/SeZM or DPA4C descriptor."
-        )
-    options = resolve_bridging_options(children[index])
-    learned["descriptor"] = contact_descriptor(descriptor, options)
-    route_canonical_learned_options(data, learned)
-    data["preset_out_bias"] = learned.get("preset_out_bias")
-    return index, options
+def expand_model_composition(data: dict, *, fitting_base: type | None = None) -> dict:
+    """Expand presets and short-range bridging into canonical component order."""
+    data = expand_model_preset(data)
+    validate_srtab(data)
+    return expand_bridging_method(data, fitting_base=fitting_base)
+
+
+def prepare_model_config(data: dict, *, fitting_base: type | None = None) -> dict:
+    """Resolve a single task into component order before binding stored weights."""
+    data = expand_model_composition(data, fitting_base=fitting_base)
+    if data.get("lora") is not None:
+        raise NotImplementedError("`lora` is not supported.")
+    return resolve_preset_out_bias_tables(data)
 
 
 @dataclass(frozen=True)
@@ -142,30 +119,40 @@ class ModelFactory:
     atomic_models: ModuleType
 
     def get_model(self, data: dict) -> Any:
-        """Construct a model from one training configuration without modifying it."""
-        data = resolve_preset_out_bias_tables(expand_model_preset(data))
-        validate_srtab(data)
-        if data.get("lora") is not None:
-            raise NotImplementedError("`lora` is not supported.")
-        is_property = data.get("fitting_net", {}).get("type") == "property"
-        data = expand_bridging_method(data, add_potential=not is_property)
-        kind = data.get("type", "standard")
+        """Construct a prepared model from live component definitions."""
+        kind, descriptor = model_components(data)
+        if descriptor is not data.get("descriptor"):
+            data = {**data, "descriptor": descriptor}
+        if kind == "standard":
+            data = self._prepare_learned(data)
+        elif kind != "linear_ener":
+            return self.model_base.get_class_by_type(kind).get_model(data)
+        selection = spin_selection(data)
+        if selection is not None:
+            if selection.mode is not None:
+                return self._native_spin_model(data, selection)
+            if kind == "linear_ener":
+                raise NotImplementedError(
+                    "Spin linear_ener models support only spin scheme 'native'."
+                )
+            return self._spin_model(data, selection)
         if kind == "linear_ener":
-            if "spin" in data:
-                return self._native_spin_model(data)
             atomic = self._linear_atomic_model(data)
             return self.model_base.get_class_by_type(kind)(atomic_model_=atomic)
-        if kind in DPA4_TYPES:
-            data = self._dpa4_config(data)
-        elif kind != "standard":
-            return self.model_base.get_class_by_type(kind).get_model(data)
-        if "spin" in data:
-            if is_native_spin_scheme(data["spin"].get("scheme", DEFAULT_SPIN_SCHEME)):
-                return self._native_spin_model(data)
-            return self._spin_model(data)
         if "use_srtab" in data:
             return self._zbl_model(data)
         return self._standard_model(data)
+
+    def _descriptor(self, options: dict, type_map: list[str]) -> Any:
+        """Bind the element order to a private copy of the descriptor options."""
+        kind = options.pop("type")
+        descriptor_cls = self.model_base._descriptor_base.get_class_by_type(kind)
+        if "use_spin" in options and not descriptor_cls.accepts_native_spin:
+            raise NotImplementedError(
+                f"Descriptor {kind!r} does not support native spin (spin.scheme='native')."
+            )
+        options.update(ntypes=len(type_map), type_map=list(type_map))
+        return descriptor_cls(**options)
 
     def _model_components(self, data: dict) -> tuple[Any, Any]:
         """Bind descriptor dimensions and conditioning to the fitting network."""
@@ -181,25 +168,11 @@ class ModelFactory:
         type_map = data["type_map"]
         fitting_data = copy.deepcopy(data.get("fitting_net", {}))
         fitting_type = fitting_data.pop("type", "ener")
-        if "use_srtab" in data and fitting_type != "ener":
-            raise ValueError(f"Unknown fitting type {fitting_type}")
         fitting_cls = self.model_base._fitting_base.get_class_by_type(fitting_type)
         descriptor_data = copy.deepcopy(data["descriptor"])
-        if fitting_type == "density":
+        if getattr(fitting_cls, "output_kind", None) == "density":
             protect_grid_centers(descriptor_data)
-        descriptor_cls = self.model_base._descriptor_base.get_class_by_type(
-            descriptor_data.pop("type")
-        )
-        descriptor_data.update(ntypes=len(type_map), type_map=list(type_map))
-        try:
-            descriptor = descriptor_cls(**descriptor_data)
-        except TypeError as err:
-            if "use_spin" not in descriptor_data or "use_spin" not in str(err):
-                raise
-            raise NotImplementedError(
-                "The native spin scheme requires a descriptor with native spin "
-                f"support. {data['descriptor']['type']!r} does not accept `use_spin`."
-            ) from err
+        descriptor = self._descriptor(descriptor_data, type_map)
 
         fitting_data.update(
             ntypes=descriptor.get_ntypes(),
@@ -250,41 +223,56 @@ class ModelFactory:
         components = self._learned_components(data)
         return self.atomic_models.DPAtomicModel(**components, **_model_options(data))
 
-    @staticmethod
-    def _dpa4_config(
-        data: dict, *, composition_pairs: list[list[int]] | None = None
-    ) -> dict:
-        """Bind the DPA4 descriptor, fitting defaults and model-wide exclusions."""
-        descriptor = {"type": "dpa4", **data.get("descriptor", {})}
+    def _dpa4_config(self, data: dict) -> dict:
+        """Bind the DPA4 family's descriptor and fitting defaults and constraints."""
+        descriptor = data["descriptor"]
         fitting = {"type": "dpa4_ener", **data.get("fitting_net", {})}
         if descriptor["type"] not in DPA4_TYPES:
             raise ValueError(
                 "Model type 'dpa4' requires a DPA4/SeZM descriptor, but got "
                 f"descriptor type '{descriptor['type']}'."
             )
-        if fitting["type"] not in DPA4_FITTINGS:
+        fitting_type = fitting["type"]
+        if (
+            fitting_type not in DPA4_ENERGY_FITTINGS
+            and fitting_output_kind(
+                fitting_type,
+                fitting_base=self.model_base._fitting_base,
+            )
+            != "property"
+        ):
             raise ValueError(
                 "Model type 'dpa4' requires a 'dpa4_ener' or 'property' fitting, but "
-                f"got fitting_net type '{fitting['type']}'."
+                f"got fitting_net type '{fitting_type}'."
             )
         return {
             **data,
             "descriptor": descriptor,
             "fitting_net": fitting,
-            "pair_exclude_types": resolve_sezm_pair_exclude_types(
-                data, composition_pairs=composition_pairs
-            ),
         }
+
+    def _prepare_learned(
+        self, data: dict, *, composition_pairs: list[list[int]] | None = None
+    ) -> dict:
+        """Apply model-family rules and descriptor-level pair-exclusion checks."""
+        if data.get("type") in DPA4_TYPES:
+            data = self._dpa4_config(data)
+        descriptor = data.get("descriptor")
+        if isinstance(descriptor, dict) and descriptor.get("type") in DPA4_TYPES:
+            data = {
+                **data,
+                "pair_exclude_types": resolve_sezm_pair_exclude_types(
+                    data, composition_pairs=composition_pairs
+                ),
+            }
+        return data
 
     def _zbl_model(self, data: dict) -> Any:
         """Switch a learned energy to the configured short-range pair table."""
-        if data.get("long_range") is not None:
-            raise NotImplementedError(
-                "a long-range module is not supported with the tabulated ZBL "
-                "potential (`use_srtab`)"
-            )
         learned = self.atomic_models.DPAtomicModel(
-            **self._learned_components(data), type_map=data["type_map"]
+            **self._learned_components(data),
+            type_map=data["type_map"],
+            preset_out_bias=data.get("preset_out_bias"),
         )
         descriptor = learned.descriptor
         pairtab = self.atomic_models.PairTabAtomicModel(
@@ -326,15 +314,10 @@ class ModelFactory:
                 raise NotImplementedError(
                     "`atom_exclude_types` is not supported with a long-range module."
                 )
-        descriptor_type = child["descriptor"].get("type")
-        if child.get("type") in DPA4_TYPES or descriptor_type in DPA4_TYPES:
-            # A DPA4 child owns its reference, even when no preset is assigned.
-            child = self._dpa4_config(
-                child, composition_pairs=composition_pairs_for_child(parent, child)
-            )
-        else:
-            # Standard fittings reference the composition's isolated atoms,
-            # expressed in the child descriptor's element order.
+        child = self._prepare_learned(
+            child, composition_pairs=composition_pairs_for_child(parent, child)
+        )
+        if not owns_vacuum_reference(child):
             child["preset_out_bias"] = project_preset_out_bias(
                 parent.get("preset_out_bias"), parent["type_map"], child["type_map"]
             )
@@ -344,28 +327,18 @@ class ModelFactory:
         self, data: dict, *, spin: SpinSelection | None = None
     ) -> Any:
         """Compose atomic energies in input order, deriving the contact geometry once."""
-        if data.get("shared_dict"):
-            raise NotImplementedError("`shared_dict` is not supported for linear_ener.")
-        if data.get("long_range") is not None:
-            raise ValueError("Set `long_range` on a learned linear_ener sub-model.")
+        validate_linear_model(data)
         data = {**data, "models": [dict(child) for child in data["models"]]}
         for child in data["models"]:
             child.setdefault("type_map", list(data["type_map"]))
-            if spin is not None and "descriptor" in child:
-                child["descriptor"] = _spin_descriptor(child, spin)
-            if has_bridging(child):
-                raise ValueError(
-                    "`bridging_method` is not supported on a linear_ener sub-model. "
-                    "Add an `inner_potential` child to the composition."
-                )
-            for option in ("lora", "spin"):
-                if child.get(option) is not None:
-                    raise NotImplementedError(
-                        f"`{option}` is not supported on a linear_ener sub-model."
-                    )
-        bridge = _prepare_bridge(data)
-        # The learned sibling defines precision and cutoff for the analytical
-        # term. Construct it first even if the analytical term is listed first.
+            _, descriptor = model_components(child)
+            if descriptor is not None:
+                child["descriptor"] = descriptor
+                if spin is not None:
+                    child["descriptor"] = _spin_descriptor(child, spin)
+        bridge = prepare_bridge(data)
+        # Build the learned model first to obtain the precision and cutoff
+        # of the analytical term. Preserve the input order of both terms.
         models = [
             self._build_child(data, child)
             for child in data["models"]
@@ -389,21 +362,8 @@ class ModelFactory:
             **_model_options(data),
         )
 
-    def _native_spin_model(self, data: dict) -> Any:
+    def _native_spin_model(self, data: dict, selection: SpinSelection) -> Any:
         """Condition each learned descriptor and wrap the resulting atomic model."""
-        config = data["spin"]
-        selection = spin_selection(data)
-        if selection is None or selection.mode is None:
-            raise NotImplementedError(
-                "Spin linear_ener models support only spin scheme 'native'."
-            )
-        spin = Spin(
-            use_spin=selection.mask(data["type_map"]),
-            virtual_scale=config.get("virtual_scale", 1.0)
-            if "models" in data
-            else None,
-            allow_missing_label=config.get("allow_missing_label", False),
-        )
         if "models" in data:
             atomic = self._linear_atomic_model(data, spin=selection)
         else:
@@ -411,24 +371,18 @@ class ModelFactory:
             atomic = self._learned_atomic_model({**data, "descriptor": descriptor})
         if not atomic.supports_native_spin():
             raise NotImplementedError(
-                "spin scheme 'native' requires an atomic model declaring "
-                "supports_native_spin()"
+                "Native spin requires at least one learned model with spin support."
             )
         return self.model_base.get_class_by_type("native_spin")(
-            atomic_model_=atomic, spin=spin
+            atomic_model_=atomic, spin=selection.spin
         )
 
-    def _spin_model(self, data: dict) -> Any:
+    def _spin_model(self, data: dict, selection: SpinSelection) -> Any:
         """Build a DeepSpin backbone with virtual types and pair exclusions."""
-        spin = Spin(
-            use_spin=normalize_spin_use_spin(
-                data["spin"]["use_spin"], data["type_map"]
-            ),
-            virtual_scale=data["spin"].get("virtual_scale"),
-        )
+        spin = selection.spin
         data = copy.deepcopy(data)
         elements = data["type_map"]
-        data["type_map"] = elements + [item + "_spin" for item in elements]
+        data["type_map"] = virtual_type_map(elements)
         data["preset_out_bias"] = project_preset_out_bias(
             data.get("preset_out_bias"), elements, data["type_map"]
         )
@@ -458,8 +412,33 @@ class ModelFactory:
 _FACTORY = ModelFactory(BaseModel, atomic_model)
 
 
+def resolve_fitting_widths(
+    source: dict, *, resolve_auto: bool = True
+) -> list[int] | None:
+    """Read the DPA4C energy widths, optionally resolving zeros before spin transfer.
+
+    The source is a single learned term with its inherited type map. Other
+    descriptors and fitting heads do not use this transfer rule.
+    """
+    descriptor = source.get("descriptor", {})
+    fitting = source.get("fitting_net", {})
+    if descriptor.get("type") not in ("dpa4c", *DESCRIPTOR_TYPE_ALIASES["dpa4c"]):
+        return None
+    if fitting.get("type") not in DPA4_ENERGY_FITTINGS:
+        return None
+    fitting = canonical_fields(fitting, FITTING_FIELD_ALIASES["dpa4_ener"])
+    widths = fitting.get("neuron")
+    widths = [0] if widths is None else list(widths)
+    if not resolve_auto or 0 not in widths:
+        return widths
+    component = _FACTORY._descriptor(copy.deepcopy(descriptor), source["type_map"])
+    return resolve_auto_neuron(dim_descrpt=component.get_dim_out(), **fitting)
+
+
 def get_model(data: dict) -> BaseModel:
     """Construct a reference model or open a portable model by filename."""
     if data.get("type") == "frozen":
-        return deserialize_model(serialize_from_file(data["model_file"]))
-    return _FACTORY.get_model(data)
+        return deserialize_model(load_dp_model(data["model_file"]))
+    return _FACTORY.get_model(
+        prepare_model_config(data, fitting_base=_FACTORY.model_base._fitting_base)
+    )

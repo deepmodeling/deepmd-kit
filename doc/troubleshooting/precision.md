@@ -27,12 +27,14 @@ Additional steps can increase validation error even as training error falls.
 
 ## Errors grow in dense configurations
 
-[Measure the neighbor counts](../model/selection/neighbors.md#measure-the-counts) at the
-model cutoff on the densest configurations you expect. For a bounded
-descriptor, compare the maxima with `sel` in model element order.
-A shortage of slots can truncate a neighborhood. The DPA4C model in the
-[water example](../getting-started/quick_start.rst) uses a full neighborhood
-and retains all eligible neighbors within 6 Å.
+[Measure the neighbor counts](../model/selection/neighbors.md#measure-the-counts)
+at each cutoff on the densest configurations you expect. Compare each
+species count with its own limit, or use `--mixed-type` to check a shared
+limit. In the water example, a shared limit of 80 would miss neighbors
+at 6 Å. The separate maxima are 35 and 67, but one center has 101
+neighbors in total. Choose [slot capacities](../model/selection/neighbors.md#apply-the-count-to-the-descriptor)
+before training because they can affect normalization. DPA4 and DPA4C
+retain all eligible neighbors within each cutoff.
 
 For periodic data, the neighbor search can include several images of
 the same atom. A cutoff larger than half the cell width can therefore

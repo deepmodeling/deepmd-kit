@@ -3,10 +3,6 @@
 
 from typing import (
     Any,
-)
-
-import array_api_compat
-from typing_extensions import (
     Self,
 )
 
@@ -24,9 +20,9 @@ from deepmd.dpmodel.model.base_model import (
 )
 from deepmd.dpmodel.model.ener_model import (
     EnergyModel,
+    MagneticEnergyOutput,
 )
 from deepmd.dpmodel.output_def import (
-    ModelOutputDef,
     translate_output,
 )
 from deepmd.dpmodel.spin import (
@@ -34,7 +30,7 @@ from deepmd.dpmodel.spin import (
 )
 
 
-class NativeSpinModelBase:
+class NativeSpinModelBase(MagneticEnergyOutput):
     """Condition the descriptor on real atomic moments without virtual sites.
 
     The physical atom types, neighborhood and ownership stay unchanged.
@@ -69,42 +65,13 @@ class NativeSpinModelBase:
         model_with_new_type_stat
             Optional statistics source for the atomic model.
         """
-        source = self.get_type_map()
+        spin = self.spin.remap(self.get_type_map(), type_map)
         super().change_type_map(type_map, model_with_new_type_stat)
-        self._set_spin(self.spin.remap(source, type_map))
-
-    @staticmethod
-    def has_spin() -> bool:
-        """Returns whether it has spin input and output."""
-        return True
-
-    def model_output_def(self) -> ModelOutputDef:
-        """Get the spin-aware output def for the model."""
-        atomic_output_def = self.atomic_output_def().copy()
-        atomic_output_def["energy"].magnetic = True
-        return ModelOutputDef(atomic_output_def)
-
-    def _spin_active_mask(self, atype: Array) -> Array:
-        """Return the per-atom spin activity with a final singleton axis."""
-        xp = array_api_compat.array_namespace(atype)
-        real_atom = atype >= 0
-        safe_atype = xp.where(real_atom, atype, xp.zeros_like(atype))
-        spin_mask = xp.asarray(
-            self.spin_mask,
-            device=array_api_compat.device(atype),
-        )
-        spin_active = (
-            xp.reshape(
-                xp.take(spin_mask, xp.reshape(safe_atype, (-1,)), axis=0),
-                atype.shape,
-            )
-            > 0
-        )
-        return xp.logical_and(spin_active, real_atom)[..., None]
+        self._set_spin(spin)
 
     def _translate_eager_call(
         self,
-        model_ret: dict[str, Array],
+        model_ret: dict[str, Array | None],
         atype: Array,
         do_atomic_virial: bool = False,
         *,
@@ -112,7 +79,7 @@ class NativeSpinModelBase:
     ) -> dict[str, Array | None]:
         """Supply the activity mask for the requested native-spin outputs."""
         mask = (
-            self._spin_active_mask(atype)
+            self.magnetic_mask(atype)
             if request is None or "mask_mag" in request
             else None
         )
@@ -137,7 +104,7 @@ class NativeSpinModelBase:
         charge_spin: Array | None = None,
         *,
         request: frozenset[str] | None = None,
-    ) -> dict[str, Array]:
+    ) -> dict[str, Array | None]:
         """Evaluate positions and magnetic moments with shape (nf, nloc, 3).
 
         Each spin belongs to a physical atom. Its negative energy gradient

@@ -21,9 +21,6 @@ from deepmd.dpmodel.neighbor.graph.ase_builder import (
     ase_candidates,
     ase_image_edges,
 )
-from deepmd.dpmodel.neighbor.graph.graph import (
-    compact_nodes,
-)
 
 
 def test_packed_frame_offsets_and_images() -> None:
@@ -78,17 +75,19 @@ def test_packed_invalid_axes() -> None:
         )
 
 
-def test_virtual_atoms_and_exclusions() -> None:
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_virtual_atoms_and_exclusions(backend: str) -> None:
     """Virtual sites are absent from both endpoints before pair exclusion."""
-    torch = pytest.importorskip("torch")
-    types = np.array([-3, 0, 1])
-    coord = np.arange(9, dtype=float).reshape(3, 3) / 10
+    asarray = (
+        np.asarray if backend == "numpy" else pytest.importorskip("torch").as_tensor
+    )
+    types = asarray([-3, 0, 1])
+    coord = asarray(np.arange(9, dtype=float).reshape(3, 3) / 10)
     exclude = PairExcludeMask(2, [(0, 1)])
     for positions, atype, counts, edges in (
-        (coord[:1], types[:1], np.array([1]), 0),
-        (coord, types, np.array([3]), 2),
-        (torch.from_numpy(coord), torch.from_numpy(types), torch.tensor([3]), 2),
-        (torch.from_numpy(coord[None]), torch.from_numpy(types[None]), None, 2),
+        (coord[:1], types[:1], asarray([1]), 0),
+        (coord, types, asarray([3]), 2),
+        (coord[None], types[None], None, 2),
     ):
         native = build_neighbor_graph_ase(positions, atype, None, 1.0, n_node=counts)
         masked = build_neighbor_graph_ase(
@@ -100,7 +99,6 @@ def test_virtual_atoms_and_exclusions() -> None:
 
 def test_empty_graphs() -> None:
     """Empty frames preserve valid CSR pointers and packed node offsets."""
-    torch = pytest.importorskip("torch")
     for packed in (False, True):
         shape = (0,) if packed else (2, 0)
         graph = build_neighbor_graph_ase(
@@ -117,6 +115,9 @@ def test_empty_graphs() -> None:
         np.testing.assert_array_equal(graph.destination_row_ptr, [0])
         np.testing.assert_array_equal(graph.source_row_ptr, [0])
 
+
+def test_empty_packed_torch_frame() -> None:
+    torch = pytest.importorskip("torch")
     for size in (0, 2):
         counts = torch.tensor([0, size])
         graph = build_neighbor_graph_ase(
@@ -125,16 +126,12 @@ def test_empty_graphs() -> None:
             None,
             1.0,
             n_node=counts,
+            canonicalize=True,
         )
-        compacted, kept = compact_nodes(graph, torch.ones(size, dtype=torch.bool))
-        torch.testing.assert_close(compacted.n_node, counts)
-        torch.testing.assert_close(kept, torch.arange(size))
-        if size:
-            torch.testing.assert_close(compacted.edge_index, graph.edge_index)
-        else:
-            assert compacted.edge_index.shape == (2, 0)
-            assert compacted.edge_vec.shape == (0, 3)
-        assert compacted.edge_mask.sum().item() == size
+        torch.testing.assert_close(graph.n_node, counts)
+        assert graph.edge_mask.sum().item() == size
+        for ptr in (graph.destination_row_ptr, graph.source_row_ptr):
+            torch.testing.assert_close(ptr, torch.arange(size + 1), check_dtype=False)
 
 
 def test_full_neighbors_match_dense_search() -> None:
@@ -150,6 +147,25 @@ def test_full_neighbors_match_dense_search() -> None:
             vectors = graph.edge_vec[graph.edge_mask]
             records.append(sorted(map(tuple, np.column_stack((edges, vectors)))))
         np.testing.assert_allclose(*records, rtol=0, atol=1e-12)
+
+
+def test_full_neighbor_cutoff() -> None:
+    """Flat frames include the cutoff and exclude the next larger distance."""
+    types = np.array([[0, 1, 1], [0, 1, 1]])
+    box = np.tile(16 * np.eye(3, dtype=np.float32), (2, 1, 1))
+    # Atom 2 is either at +6 or at -6 through a periodic image of x=10.
+    for dtype, cell, x, sign in ((np.float64, None, 6, 1), (np.float32, box, 10, -1)):
+        coords = np.zeros((2, 9), dtype=dtype)
+        coords[:, 3] = 1
+        coords[0, 6] = x
+        coords[1, 6] = np.nextafter(dtype(x), dtype(x + sign))
+        graph = build_neighbor_graph_ase(coords, types, cell, rcut=6.0)
+        src, dst = graph.edge_index
+        endpoints = graph.edge_mask & (np.abs(src - dst) == 2)
+        np.testing.assert_array_equal(graph.edge_index[:, endpoints], [[2, 0], [0, 2]])
+        np.testing.assert_array_equal(
+            graph.edge_vec[endpoints, 0], [6 * sign, -6 * sign]
+        )
 
 
 def test_ase_reuses_complete_neighborhoods() -> None:

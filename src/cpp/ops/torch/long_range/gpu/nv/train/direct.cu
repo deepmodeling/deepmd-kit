@@ -7,7 +7,7 @@
 
 #include "jet.cuh"
 #include "long_range/gpu/nv/direct/multipole_direct.cuh"
-#include "long_range/gpu/nv/multipole.cuh"
+#include "long_range/gpu/nv/response.h"
 
 namespace deepmd::long_range::training {
 namespace {
@@ -277,15 +277,10 @@ class DirectField final : public Field {
  public:
   explicit DirectField(const FieldBatch& b)
       : batch_(b),
-        pairs_{
-            b.pair_mask.numel(),
-            b.pair_index.data_ptr<int64_t>(),
-            b.frame.data_ptr<int64_t>(),
-            output_data(b.pair_vector),
-            output_data(b.coefficient),
-            b.pair_mask.data_ptr<bool>(),
-            b.mask.data_ptr<bool>(),
-            b.kernel == kSog ? static_cast<int>(b.coefficient.numel() / 2) : 0},
+        pairs_{b.pair_mask.numel(),         b.pair_index.data_ptr<int64_t>(),
+               b.frame.data_ptr<int64_t>(), output_data(b.pair_vector),
+               output_data(b.coefficient),  b.pair_mask.data_ptr<bool>(),
+               b.mask.data_ptr<bool>(),     b.gaussians},
         blocks_((pairs_.count + kThreads - 1) / kThreads) {
     if (!blocks_) {
       return;

@@ -13,7 +13,6 @@ from __future__ import (
 )
 
 import dataclasses
-import os
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -27,14 +26,14 @@ from torch.utils.checkpoint import (
 from deepmd.dpmodel.descriptor.dpa4_nn.block import (
     SeZMInteractionBlock as SeZMInteractionBlockDP,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.utils import (
-    kernels_enabled,
-)
 from deepmd.execution.bindings.module import (
     Module,
 )
 from deepmd.execution.geometry.communication import (
     exchange_graph_rows,
+)
+from deepmd.execution.runtime.policy import (
+    infer_activation_checkpointing,
 )
 
 from .attn_res import (
@@ -58,12 +57,9 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
         EdgeCache,
     )
-    from deepmd.execution.neighbor.canonical_graph import (
+    from deepmd.execution.geometry.communication import (
         BorderPlan,
     )
-
-# Environment values that enable an inference flag.
-_TRUTHY = {"1", "true", "yes", "on"}
 
 
 def exchange_ghost_features(
@@ -74,6 +70,8 @@ def exchange_ghost_features(
 
     The input and result have shape (N, D, 1, C). A translation leaves the
     coefficients unchanged because all ranks use the same Cartesian frame.
+    The communication plan selects owner rows for the forward exchange.
+    Its adjoint accumulates ghost gradients back on their owners.
     """
     rows = x.flatten(start_dim=1)
     return exchange_graph_rows(rows, comm_dict).reshape(x.shape)
@@ -89,10 +87,7 @@ class SeZMInteractionBlock(Module, SeZMInteractionBlockDP):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._act_infer = (
-            os.environ.get("DP_ACT_INFER", "").strip().lower() in _TRUTHY
-            and os.environ.get("DP_COMPILE_INFER", "").strip().lower() not in _TRUTHY
-        )
+        self._act_infer = infer_activation_checkpointing()
 
     def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
         if self.adam_ffn_layer_scales is not None:
@@ -128,15 +123,7 @@ class SeZMInteractionBlock(Module, SeZMInteractionBlockDP):
             # packed Wigner runs are differentiable and shared across blocks
             # of one degree; populate them outside the checkpoint so the first
             # pass and its replay see the same cached tensors.
-            provider = self.so2_conv._cuda_conv_fn
-            if provider is None and edge_cache.D_full is None:
-                provider = self.so2_conv._inference_runs
-            if (
-                provider is not None
-                and edge_cache.csr_cache is not None
-                and kernels_enabled(self.so2_conv)
-            ):
-                provider.edge_runs(edge_cache)
+            self.so2_conv.prepare_checkpoint_runs(edge_cache)
             cache = dataclasses.replace(
                 edge_cache,
                 D_to_m_cache=None,
@@ -158,11 +145,14 @@ class SeZMInteractionBlock(Module, SeZMInteractionBlockDP):
         unit_idx: int,
         route: Any = None,
     ) -> torch.Tensor:
+        run_ffn = super()._run_ffn_unit
         if self._use_infer_activation_checkpoint(x):
             return checkpoint(
-                lambda x_: self._run_ffn_unit_impl(x_, unit_idx, route),
+                run_ffn,
                 x,
+                unit_idx,
+                route,
                 use_reentrant=False,
                 preserve_rng_state=True,
             )
-        return self._run_ffn_unit_impl(x, unit_idx, route)
+        return run_ffn(x, unit_idx, route)

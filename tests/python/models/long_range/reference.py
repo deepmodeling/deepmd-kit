@@ -12,6 +12,10 @@ from deepmd.dpmodel.long_range import (
     LESKernel,
 )
 
+from ....cases.models.long_range import (
+    KERNELS,
+)
+
 
 def _long_range(*, numb_fparam: int = 0, **options: object) -> LatentChargeLongRange:
     charge_net = LatentChargeFitting(
@@ -30,15 +34,6 @@ def _cells() -> np.ndarray:
     )
 
 
-def _periodic_case() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """A compact cluster (all atoms within rcut of each other) in a large triclinic cell."""
-    box = np.array([[9.0, 0.4, 0.0], [0.0, 8.5, 0.3], [0.0, 0.0, 9.5]])
-    rng = np.random.default_rng(7)
-    coord = 3.0 + rng.uniform(0.0, 1.4, (6, 3))
-    atype = np.array([0, 1, 0, 1, 1, 0], dtype=np.int64)
-    return coord[None], atype[None], box[None]
-
-
 def _kspace_reference(
     coord: np.ndarray,
     charge: np.ndarray,
@@ -47,7 +42,7 @@ def _kspace_reference(
     tolerance: float = 1e-8,
     bounds: np.ndarray | None = None,
     *,
-    alpha: float = 0.8,
+    alpha: float = KERNELS["les"]["alpha"],
 ) -> float:
     """Independent k-space evaluation of the periodic long-range energy, in eV.
 
@@ -59,7 +54,8 @@ def _kspace_reference(
     if kernel == "les":
         k_max = 2.0 * alpha * np.sqrt(np.log(1.0 / tolerance))
     else:
-        k_max = np.sqrt(2.0 * np.log(1.0 / tolerance)) / 0.8
+        width = np.asarray(KERNELS["sog"]["width"])
+        k_max = np.sqrt(2.0 * np.log(1.0 / tolerance)) / width.min()
     if bounds is None:
         bounds = np.ceil(k_max * np.linalg.norm(box, axis=1) / (2 * np.pi)).astype(int)
     grids = np.meshgrid(
@@ -77,8 +73,7 @@ def _kspace_reference(
         k_hat = 4.0 * np.pi * np.exp(-k2 / (4.0 * alpha**2)) / k2
         k0 = 2.0 * alpha / np.sqrt(np.pi)
     else:
-        amplitude = np.array([0.7, -0.2, 0.1])
-        width = np.array([0.8, 1.7, 3.2])
+        amplitude = np.asarray(KERNELS["sog"]["amplitude"])
         k_hat = np.sum(
             amplitude[None, :]
             * (2.0 * np.pi) ** 1.5

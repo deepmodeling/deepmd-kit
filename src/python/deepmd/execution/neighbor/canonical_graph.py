@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Compact graph layout and halo exchange for DPA4 deployment."""
+"""Compact graph layout and source ordering for deployment."""
 
 from __future__ import (
     annotations,
@@ -7,9 +7,7 @@ from __future__ import (
 
 from dataclasses import (
     dataclass,
-)
-from functools import (
-    cache,
+    replace,
 )
 from itertools import (
     pairwise,
@@ -27,6 +25,7 @@ if TYPE_CHECKING:
     )
 
 INT32_MAX = (1 << 31) - 1
+SOURCE_CSR_PLACEHOLDER_SIZE = 2
 
 
 def canonical_index_dtype(node_count: int) -> torch.dtype:
@@ -42,6 +41,13 @@ def canonical_index_bytes(index: torch.Tensor) -> torch.Tensor:
     return index.view(torch.uint8).reshape(*index.shape, index.element_size())
 
 
+def _check_index_width(width: int) -> None:
+    if width not in (4, 8):
+        raise ValueError(
+            f"canonical index word width must be 4 or 8 bytes, got {width}"
+        )
+
+
 def canonical_index_words(storage: torch.Tensor) -> torch.Tensor:
     """Restore a canonical byte carrier to integer words without copying."""
     if storage.dtype != torch.uint8:
@@ -51,10 +57,7 @@ def canonical_index_words(storage: torch.Tensor) -> torch.Tensor:
             "canonical index bytes require contiguous storage and a word axis"
         )
     width = storage.shape[-1]
-    if width not in (4, 8):
-        raise ValueError(
-            f"canonical index word width must be 4 or 8 bytes, got {width}"
-        )
+    _check_index_width(width)
     dtype = torch.int64 if width == 8 else torch.uint32
     return storage.view(dtype).squeeze(-1)
 
@@ -103,9 +106,9 @@ class CanonicalGraph:
     tensor. The storage edge axis has length at least ``max(E, 2)``; entries
     past the physical edges are guards excluded from every CSR row.
 
-    DPA4 uses the source CSR for graph evaluation and force assembly.
-    DPA4C requires it only for the source-attributed per-atom virial.
-    Other DPA4C requests may use two-entry placeholders instead.
+    DPA4 and the composite long-range DPA4C readout require source
+    ordering. Both source arrays may use two-entry placeholders only if
+    the evaluator permits it and per-atom virials are not requested.
 
     Parameters
     ----------
@@ -141,130 +144,10 @@ class CanonicalGraph:
     source_order: torch.Tensor
     n_global: torch.Tensor | None = None
 
-
-@dataclass(frozen=True)
-class BorderPlan:
-    """Store the border plan of the node set of one domain of a decomposed frame.
-
-    The node set holds the owned nodes first, then the halo nodes, images of
-    atoms that other swaps of a LAMMPS brick decomposition deliver. A model
-    whose further message-passing blocks read features of the edge sources
-    refreshes the halo rows of those features from their owners with this
-    plan (``cpp/ops/torch/comm/border_exchange.h``), and evaluates the owned nodes
-    alone. A node set without halo nodes carries a plan without swaps.
-
-    Parameters
-    ----------
-    send_nodes
-        Nodes that the swaps send, the swaps concatenated in order, with shape
-        ``(M,)``, int32, on the device of the graph; entries past the rows of
-        the swaps are unused.
-    swaps
-        Swap table with shape ``(nswap, 5)``, int32, on the CPU: the rank that
-        swap ``s`` sends to, the rank it receives from, the counts of the rows
-        it sends and receives, and the first halo row it receives into.
-    communicator
-        Address of the MPI_Comm handle of the decomposition, an int64 CPU
-        tensor of one element, zero for a single process.
-    """
-
-    send_nodes: torch.Tensor
-    swaps: torch.Tensor
-    communicator: torch.Tensor
-
-    @classmethod
-    def single_domain(cls, device: torch.device) -> BorderPlan:
-        """Return the plan of a node set without halo nodes."""
-        return cls(
-            send_nodes=torch.zeros(2, dtype=torch.int32, device=device),
-            swaps=torch.zeros(0, 5, dtype=torch.int32, device="cpu"),
-            communicator=torch.zeros(1, dtype=torch.int64, device="cpu"),
-        )
-
-    def exchange(self, rows: torch.Tensor) -> torch.Tensor:
-        """Refresh the halo rows of a node feature from their owners.
-
-        The exchange is differentiable: its backward adds the gradient of
-        every halo row onto the row of the atom it images, on the rank that
-        owns it, and leaves none on the halo rows.
-
-        Parameters
-        ----------
-        rows
-            Node feature with shape ``(N, W)``, float32 or float64, on the
-            device of the send list.
-
-        Returns
-        -------
-        torch.Tensor
-            A contiguous copy of ``rows`` whose halo rows hold the rows of
-            the atoms they image.
-        """
-        _register_border_exchange()
-        return torch.ops.deepmd.border_exchange(
-            rows, self.send_nodes, self.swaps, self.communicator
-        )
-
-
-def _border_exchange_fake(
-    rows: torch.Tensor,
-    send_nodes: torch.Tensor,
-    swaps: torch.Tensor,
-    communicator: torch.Tensor,
-) -> torch.Tensor:
-    del send_nodes, swaps, communicator
-    return rows.new_empty(rows.shape)
-
-
-def _border_exchange_setup_context(
-    ctx: torch.autograd.function.FunctionCtx,
-    inputs: tuple[torch.Tensor, ...],
-    output: torch.Tensor,
-) -> None:
-    del output
-    _, send_nodes, swaps, communicator = inputs
-    ctx.save_for_backward(send_nodes, swaps, communicator)
-
-
-def _border_exchange_backward(
-    ctx: torch.autograd.function.FunctionCtx, gradient: torch.Tensor
-) -> tuple[torch.Tensor, None, None, None]:
-    send_nodes, swaps, communicator = ctx.saved_tensors
-    return (
-        torch.ops.deepmd.border_exchange_backward(
-            gradient, send_nodes, swaps, communicator
-        ),
-        None,
-        None,
-        None,
-    )
-
-
-@cache
-def _register_border_exchange() -> None:
-    """Register the shapes and the gradient of the border exchange operators.
-
-    The operator library implements both directions on the host and on CUDA
-    devices; the export tracer needs their shapes, and autograd the backward
-    operator as the gradient of the forward one.
-    """
-    import deepmd.execution.runtime.cxx_op  # noqa: F401
-
-    if not hasattr(torch.ops.deepmd, "border_exchange"):
-        raise RuntimeError(
-            "the loaded DeePMD-kit operator library lacks deepmd::border_exchange, "
-            "which refreshes the halo rows of a decomposed node set; reinstall "
-            "DeePMD-kit so that its operator library matches the Python package"
-        )
-    torch.library.register_fake("deepmd::border_exchange")(_border_exchange_fake)
-    torch.library.register_fake("deepmd::border_exchange_backward")(
-        _border_exchange_fake
-    )
-    torch.library.register_autograd(
-        "deepmd::border_exchange",
-        _border_exchange_backward,
-        setup_context=_border_exchange_setup_context,
-    )
+    def without_source_csr(self) -> CanonicalGraph:
+        """Omit source ordering for an evaluator and outputs that do not use it."""
+        placeholder = self.destination_row_ptr.new_zeros(SOURCE_CSR_PLACEHOLDER_SIZE)
+        return replace(self, source_row_ptr=placeholder, source_order=placeholder)
 
 
 def validate_reciprocal_canonical_graph(graph: CanonicalGraph) -> None:
@@ -315,7 +198,8 @@ def validate_reciprocal_canonical_graph(graph: CanonicalGraph) -> None:
         source[forward] == destination[reverse]
     )
     actual, expected = vector[forward], -vector[reverse]
-    aligned = torch.isclose(actual, expected, rtol=2e-6, atol=2e-6).all(dim=1)
+    rtol, atol = 2e-6, 2e-6
+    aligned = torch.isclose(actual, expected, rtol=rtol, atol=atol).all(dim=1)
     if bool((same_pair & aligned).all()):
         return
     if not bool(same_pair.all()):
@@ -338,7 +222,7 @@ def validate_reciprocal_canonical_graph(graph: CanonicalGraph) -> None:
     starts = np.cumsum([0, *sizes[pending].cpu().tolist()])
     for begin, end in pairwise(starts):
         adjacent = np.isclose(
-            actual[begin:end, None], expected[None, begin:end], rtol=2e-6, atol=2e-6
+            actual[begin:end, None], expected[None, begin:end], rtol=rtol, atol=atol
         ).all(axis=-1)
         if not _match_images(adjacent):
             raise ValueError(message)
@@ -369,8 +253,8 @@ def validate_canonical_graph_shapes(
     """Validate shape, dtype, and device invariants without reading tensor data.
 
     The extents of the source CSR are left to the operators that read it,
-    because a placeholder is a valid source CSR for a DPA4C graph and the
-    deployment trace keeps its extents independent of the node and edge axes.
+    since some requests permit two-entry placeholders. The deployment
+    trace keeps these extents independent of the node and edge axes.
     """
     index_dtype = graph.source.dtype
     byte_storage = index_dtype == torch.uint8
@@ -400,10 +284,9 @@ def validate_canonical_graph_shapes(
         raise ValueError("canonical graph row pointers must be int64")
     if graph.source.ndim != (2 if byte_storage else 1) or graph.source_order.ndim != 1:
         raise ValueError("canonical graph source arrays have invalid rank")
-    # A traced word width is a symbol of range [4, 8]: a bound adds no guard,
-    # and the operators that read the words accept only four or eight bytes.
-    if byte_storage and not 4 <= graph.source.shape[-1] <= 8:
-        raise ValueError("canonical index word width must be four or eight bytes")
+    # Export keeps the width symbolic so a single program serves both layouts.
+    if byte_storage and isinstance(graph.source.shape[-1], int):
+        _check_index_width(graph.source.shape[-1])
     if index_dtype == torch.uint32 and node_count > INT32_MAX + 1:
         raise ValueError("canonical graph nodes require int64 indices")
     if graph.edge_vec.shape != (graph.source.shape[0], 3):
@@ -429,6 +312,21 @@ def validate_canonical_graph_shapes(
         raise ValueError("canonical graph tensors must reside on one device")
     if not all(tensor.is_contiguous() for tensor in tensors):
         raise ValueError("canonical graph tensors must be contiguous")
+
+
+def _canonical_storage(
+    source: torch.Tensor, edge_vec: torch.Tensor, source_order: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reserve two storage slots without extending either physical CSR."""
+    count = source.shape[0]
+    if count < 2:
+        source = torch.cat((source, source.new_zeros(2 - count)))
+        edge_vec = torch.cat((edge_vec, edge_vec.new_zeros((2 - count, 3))))
+        # Zero or one edge has identity order. A two-entry source placeholder
+        # already has its full extent and must retain its zero values.
+        if source_order.shape[0] < 2:
+            source_order = torch.arange(2, dtype=torch.int64, device=source.device)
+    return source, edge_vec, source_order
 
 
 def canonical_graph_from_neighbor_graph(
@@ -474,34 +372,21 @@ def canonical_graph_from_neighbor_graph(
 
     node_count = graph.destination_row_ptr.shape[0] - 1
 
-    storage_edge_count = max(physical_edge_count, 2)
-    source = torch.zeros(
-        storage_edge_count,
-        dtype=canonical_index_dtype(node_count),
-        device=graph.edge_index.device,
+    # Copy only the valid prefix. The input may have additional guard slots
+    # and its source permutation already accounts for destination ordering.
+    source, edge_vec, source_order = _canonical_storage(
+        graph.edge_index[0, :physical_edge_count].to(
+            canonical_index_dtype(node_count),
+            copy=True,
+            memory_format=torch.contiguous_format,
+        ),
+        graph.edge_vec[:physical_edge_count].to(
+            torch.float32, copy=True, memory_format=torch.contiguous_format
+        ),
+        graph.source_order[:physical_edge_count].to(
+            torch.int64, copy=True, memory_format=torch.contiguous_format
+        ),
     )
-    edge_vec = torch.zeros(
-        storage_edge_count,
-        3,
-        dtype=torch.float32,
-        device=graph.edge_vec.device,
-    )
-    source_order = torch.arange(
-        storage_edge_count,
-        dtype=torch.int64,
-        device=graph.edge_index.device,
-    )
-    if physical_edge_count:
-        source[:physical_edge_count] = graph.edge_index[0, :physical_edge_count].to(
-            source.dtype
-        )
-        edge_vec[:physical_edge_count] = graph.edge_vec[:physical_edge_count].to(
-            torch.float32
-        )
-        source_order[:physical_edge_count] = graph.source_order[
-            :physical_edge_count
-        ].to(torch.int64)
-
     result = CanonicalGraph(
         n_node=graph.n_node.contiguous(),
         n_local=graph.n_local.contiguous(),
@@ -581,10 +466,15 @@ def neighbor_graph_from_canonical(
 
 
 def _node_rows(ordered: torch.Tensor, node_count: int) -> torch.Tensor:
-    # The upper boundary can exceed the largest representable node index.
-    dtype = torch.int64 if node_count > INT32_MAX else ordered.dtype
-    boundaries = torch.arange(node_count + 1, dtype=dtype, device=ordered.device)
-    return torch.searchsorted(ordered, boundaries)
+    """Convert sorted, in-range endpoints directly to int64 row offsets."""
+    # The compact conversion uses 32-bit launch indices and adds one to
+    # the final node ID. A wide graph also needs a wide terminal offset.
+    if node_count > INT32_MAX or ordered.numel() > INT32_MAX:
+        boundaries = torch.arange(
+            node_count + 1, dtype=torch.int64, device=ordered.device
+        )
+        return torch.searchsorted(ordered.contiguous(), boundaries)
+    return torch._convert_indices_from_coo_to_csr(ordered.contiguous(), node_count)
 
 
 def canonical_graph_from_pairs(
@@ -611,9 +501,9 @@ def canonical_graph_from_pairs(
     node_count : int
         Total number of local nodes across frames, equal to ``n_node.sum()``.
     with_source_csr : bool
-        Whether to build the source CSR. ``False`` skips the source sort and
-        leaves two-entry zero placeholders for consumers that decline the
-        per-atom virial.
+        Build the source CSR when the evaluator requires source ordering
+        or the request includes per-atom virials. Otherwise, ``False`` skips
+        the source sort and leaves two-entry zero placeholders.
     destination_sorted : bool
         Whether centers ascend across the full frame-major edge stream.
         Stable filtering of a sorted search preserves this property.
@@ -659,10 +549,10 @@ def canonical_graph_from_rows(
     The source indices and vectors have shapes (E,) and (E, 3). The final
     destination offset is E, so neither row counting nor a host read of that
     offset is necessary. CSR offsets and edge permutations remain int64 even
-    when node indices fit in four bytes.
+    when node indices fit in four bytes. Disable ``with_source_csr`` only if
+    neither the evaluator nor the requested outputs need source ordering.
     """
     node_count = destination_row_ptr.shape[0] - 1
-    edge_count = source.shape[0]
     index_dtype = canonical_index_dtype(node_count)
     source = source.to(index_dtype).contiguous()
     if with_source_csr:
@@ -673,16 +563,11 @@ def canonical_graph_from_rows(
         source_row_ptr = _node_rows(ordered_source, node_count)
         del ordered_source
     else:
-        source_row_ptr = source_order = destination_row_ptr.new_zeros(2)
+        source_row_ptr = source_order = destination_row_ptr.new_zeros(
+            SOURCE_CSR_PLACEHOLDER_SIZE
+        )
     edge_vec = edge_vec.to(torch.float32).contiguous()
-    # Canonical storage reserves two slots even on an empty rank. At most
-    # one physical edge makes the source permutation the identity.
-    if edge_count < 2:
-        padding = 2 - edge_count
-        source = torch.cat((source, source.new_zeros(padding)))
-        edge_vec = torch.cat((edge_vec, edge_vec.new_zeros((padding, 3))))
-        if with_source_csr:
-            source_order = torch.arange(2, dtype=torch.int64, device=source.device)
+    source, edge_vec, source_order = _canonical_storage(source, edge_vec, source_order)
     n_node = n_node.contiguous()
     return CanonicalGraph(
         n_node=n_node,
@@ -697,7 +582,7 @@ def canonical_graph_from_rows(
 
 __all__ = [
     "INT32_MAX",
-    "BorderPlan",
+    "SOURCE_CSR_PLACEHOLDER_SIZE",
     "CanonicalGraph",
     "canonical_graph_from_neighbor_graph",
     "canonical_graph_from_pairs",

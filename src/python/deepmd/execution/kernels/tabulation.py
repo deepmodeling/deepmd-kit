@@ -10,9 +10,6 @@ from torch.fx.experimental.proxy_tensor import (
 )
 
 from deepmd.dpmodel.compression.tabulate import tabulate_points as _tabulate_points
-from deepmd.execution.bindings.module import (
-    cached_inference_weights,
-)
 from deepmd.execution.runtime.precision import (
     hvp_method,
 )
@@ -24,19 +21,22 @@ def _host_table_info(table_info: torch.nn.ParameterList, index: int) -> torch.Te
     if info.is_cpu or table_info.training:
         return info.cpu().contiguous()
 
-    def prepare() -> tuple[torch.Tensor, ...]:
-        # A later force evaluation can save these constants for backward,
-        # even when the first lookup runs in inference mode.
-        with torch.inference_mode(False):
-            return tuple(item.detach().cpu().contiguous() for item in table_info)
+    # Each species pair uses one grid. A module transfer can replace its
+    # storage without changing the parameter identity or version.
+    cache = table_info.__dict__.setdefault("_host_grids", {})
+    stamp = None
+    if not info.is_inference():
+        stamp = (id(info), info.untyped_storage(), info._version)
+        entry = cache.get(index)
+        if entry is not None and entry[0] == stamp:
+            return entry[1]
 
-    # Module.to can replace parameter storage without changing the parameter
-    # identity or version. Storage objects distinguish a dtype round trip even
-    # when the allocator would otherwise reuse the same addresses.
-    layout = tuple(item.untyped_storage() for item in table_info)
-    return cached_inference_weights(
-        table_info, prepare, device=info.device, layout=layout
-    )[index]
+    # Backward can save this constant even after an inference-only first call.
+    with torch.inference_mode(False):
+        grid = info.detach().cpu().contiguous()
+    if stamp is not None:
+        cache[index] = stamp, grid
+    return grid
 
 
 def tabulate_points(
@@ -58,27 +58,22 @@ def tabulate_points(
         has_op,
     )
 
-    op = "tabulate_fusion_se_t_tebd" if angular else "tabulate_fusion_se_r"
     if (
         torch.compiler.is_compiling()
         or get_proxy_mode() is not None
         or torch._C._are_functorch_transforms_active()
         or is_fake(x)
         or hvp_method() == "exact"
-        or not has_op(op, x.device)
+        or not has_op("tabulate_points", x.device)
     ):
         return _tabulate_points(tables, table_info, x, index=index, angular=angular)
 
-    # Singleton neighbor dimensions preserve each point's embedding without
-    # padding centers or reducing adjacent entries.
-    table = tables[index].contiguous()
-    width = table.shape[1] // 6
-    info = _host_table_info(table_info, index)
-    points = x.reshape(x.shape[0], 1).contiguous()
-    if angular:
-        values = torch.ops.deepmd.tabulate_fusion_se_t_tebd(
-            table, info, points, points.unsqueeze(-1), width
-        )[0]
-    else:
-        values = torch.ops.deepmd.tabulate_fusion_se_r(table, info, points, width)[0]
-    return values.reshape(x.shape[0], width)
+    points = x.reshape(x.shape[0])
+    if x.dtype in (torch.float16, torch.bfloat16):
+        points = points.float()
+    return torch.ops.deepmd.tabulate_points(
+        tables[index].contiguous(),
+        _host_table_info(table_info, index),
+        points.contiguous(),
+        angular,
+    ).to(dtype=x.dtype)

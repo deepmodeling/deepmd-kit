@@ -4,6 +4,9 @@
 import numpy as np
 import pytest
 
+from deepmd.train.loss import (
+    EnergyLoss,
+)
 from deepmd.train.schedule import (
     resolve_step_schedule,
 )
@@ -19,16 +22,25 @@ class SamplingData:
     def get_model_sampling_size(self) -> int:
         return self.size
 
+    sys_probs = np.ones(1)
+
+    def get_epoch_batch_counts(self, world_size: int) -> list[float]:
+        return [self.size / world_size]
+
     def __len__(self) -> int:
         return 99
 
 
-def _tasks(*keys: str) -> dict[str, TrainingTask]:
-    return {key: TrainingTask(key, None, None) for key in keys}
-
-
-def _unreachable_epoch_length(model_key: str) -> int:
-    raise AssertionError(f"epoch length of '{model_key}' must not be needed")
+def _tasks(*keys: str, batches: int | None = None) -> dict[str, TrainingTask]:
+    return {
+        key: TrainingTask(
+            key,
+            None,
+            EnergyLoss(1.0),
+            training_data=SamplingData(batches) if batches is not None else None,
+        )
+        for key in keys
+    }
 
 
 def test_explicit_steps_bypass_the_data() -> None:
@@ -36,7 +48,6 @@ def test_explicit_steps_bypass_the_data() -> None:
         {"numb_steps": 7},
         multi_task=False,
         tasks=_tasks("Default"),
-        epoch_length=_unreachable_epoch_length,
     )
 
     assert schedule.num_steps == 7
@@ -49,7 +60,6 @@ def test_single_task_rejects_steps_and_epochs() -> None:
             {"numb_steps": 7, "numb_epoch": 1.0},
             multi_task=False,
             tasks=_tasks("Default"),
-            epoch_length=_unreachable_epoch_length,
         )
 
 
@@ -61,8 +71,8 @@ def test_single_task_epochs_round_up(num_epoch: float, expected: int) -> None:
     schedule = resolve_step_schedule(
         {"numb_epoch": num_epoch},
         multi_task=False,
-        tasks=_tasks("Default"),
-        epoch_length=lambda _: 40,
+        tasks=_tasks("Default", batches=80),
+        world_size=2,
     )
 
     assert schedule.num_steps == expected
@@ -75,7 +85,6 @@ def test_single_task_requires_a_run_length() -> None:
             {},
             multi_task=False,
             tasks=_tasks("Default"),
-            epoch_length=_unreachable_epoch_length,
         )
 
 
@@ -88,7 +97,6 @@ def test_single_task_rejects_invalid_epochs(epochs: float) -> None:
             {"numb_epoch": epochs},
             multi_task=False,
             tasks=_tasks("Default"),
-            epoch_length=_unreachable_epoch_length,
         )
 
 
@@ -97,8 +105,7 @@ def test_empty_training_data_is_rejected() -> None:
         resolve_step_schedule(
             {"numb_epoch": 1.0},
             multi_task=False,
-            tasks=_tasks("Default"),
-            epoch_length=lambda _: 0,
+            tasks=_tasks("Default", batches=0),
         )
 
 
@@ -107,8 +114,7 @@ def test_epoch_lengths_are_pinned_to_rank_zero() -> None:
     schedule = resolve_step_schedule(
         {"numb_epoch": 2.0},
         multi_task=False,
-        tasks=_tasks("Default"),
-        epoch_length=lambda _: 41,
+        tasks=_tasks("Default", batches=41),
         broadcast=lambda lengths: [40] * len(lengths),
     )
 
@@ -123,8 +129,7 @@ def test_multi_task_budgets_use_epoch_lengths_from_rank_zero() -> None:
             "model_prob_policy": "epoch_length",
         },
         multi_task=True,
-        tasks=_tasks("model_1", "model_2"),
-        epoch_length=lambda _: 11,
+        tasks=_tasks("model_1", "model_2", batches=11),
         broadcast=lambda lengths: [40, 10],
     )
     assert schedule.num_steps == 60
@@ -136,8 +141,7 @@ def test_multi_task_epoch_dict_rejects_explicit_steps() -> None:
         resolve_step_schedule(
             {"numb_steps": 10, "num_epoch_dict": {"model_1": 1.0}},
             multi_task=True,
-            tasks=_tasks("model_1"),
-            epoch_length=lambda _: 40,
+            tasks=_tasks("model_1", batches=40),
         )
 
 
@@ -151,7 +155,6 @@ def test_native_sampling_weights(model_prob: dict[str, float] | None) -> None:
         {"numb_steps": 12, "model_prob": model_prob},
         multi_task=True,
         tasks=tasks,
-        epoch_length=_unreachable_epoch_length,
     )
     assert schedule.num_steps == 12
     np.testing.assert_allclose(schedule.model_prob, [5 / 9, 3 / 9, 1 / 9])
@@ -163,7 +166,6 @@ def test_multi_task_requires_a_run_length() -> None:
             {},
             multi_task=True,
             tasks=_tasks("model_1"),
-            epoch_length=_unreachable_epoch_length,
         )
 
 
@@ -171,8 +173,7 @@ def test_fixed_step_epoch_weighting_uses_broadcast_batch_counts() -> None:
     schedule = resolve_step_schedule(
         {"numb_steps": 12, "model_prob_policy": "epoch_length"},
         multi_task=True,
-        tasks=_tasks("a", "b"),
-        epoch_length=lambda key: 1,
+        tasks=_tasks("a", "b", batches=1),
         broadcast=lambda counts: [6, 2],
     )
     assert schedule.num_steps == 12
@@ -188,7 +189,6 @@ def test_explicit_prob_overrides_epoch_policy() -> None:
         },
         multi_task=True,
         tasks=_tasks("a", "b"),
-        epoch_length=_unreachable_epoch_length,
     )
     np.testing.assert_allclose(schedule.model_prob, [0.25, 0.75])
 
@@ -199,8 +199,7 @@ def test_invalid_fixed_step_policy(policy: str | None) -> None:
         resolve_step_schedule(
             {"numb_steps": 1, "model_prob_policy": policy},
             multi_task=True,
-            tasks=_tasks("a", "b"),
-            epoch_length=lambda _: 1,
+            tasks=_tasks("a", "b", batches=1),
         )
 
 
@@ -209,8 +208,7 @@ def test_step_count_overflow() -> None:
         resolve_step_schedule(
             {"numb_epoch": 1e308},
             multi_task=False,
-            tasks=_tasks("a"),
-            epoch_length=lambda _: 2,
+            tasks=_tasks("a", batches=2),
         )
 
 
@@ -223,6 +221,18 @@ def test_multitask_overflow(key: str) -> None:
         resolve_step_schedule(
             params,
             multi_task=True,
-            tasks=_tasks("a", "b"),
-            epoch_length=lambda _: 1,
+            tasks=_tasks("a", "b", batches=1),
+        )
+
+
+def test_named_task_budget_uses_its_key() -> None:
+    tasks = _tasks("water", batches=4)
+    schedule = resolve_step_schedule(
+        {"num_epoch_dict": {"water": 1.5}}, multi_task=True, tasks=tasks
+    )
+    assert schedule.num_steps == 6
+    np.testing.assert_array_equal(schedule.model_prob, [1.0])
+    with pytest.raises(ValueError, match=r"num_epoch_dict.*missing.*water"):
+        resolve_step_schedule(
+            {"num_epoch_dict": {"other": 1.5}}, multi_task=True, tasks=tasks
         )

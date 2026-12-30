@@ -13,6 +13,7 @@ from contextlib import (
     redirect_stdout,
 )
 from io import (
+    BytesIO,
     StringIO,
 )
 from pathlib import (
@@ -38,44 +39,38 @@ from deepmd.pretrained.registry import (
 class TestPretrainedDownload(unittest.TestCase):
     """Test download helper behavior."""
 
-    def test_rank_download_urls(self) -> None:
-        with patch.object(
-            dl,
-            "_probe_download_url",
-            side_effect=lambda url: {
-                "https://a": 0.3,
-                "https://b": 0.1,
-                "https://c": None,
-            }[url],
-        ) as probe:
-            ranked = dl._rank_download_urls(
-                ["https://a", "https://b", "https://a", "https://c"]
-            )
-
-        self.assertEqual(probe.call_count, 3)
-        self.assertEqual(ranked, ["https://b", "https://a", "https://c"])
-
-    def test_download_model_fallback_on_failure(self) -> None:
+    def test_verified_mirror_replacement(self) -> None:
+        """A cache entry changes only after a complete, verified response."""
         payload = b"payload"
         entry = {
             "filename": "model.pt",
             "sha256": hashlib.sha256(payload).hexdigest(),
-            "urls": ["https://a", "https://b"],
+            "urls": ["https://a", "https://b", "https://b", "https://c"],
         }
-
-        def download(url: str, destination: Path) -> None:
-            if url == "https://a":
-                raise urllib.error.URLError("timeout")
-            destination.write_bytes(payload)
-
         with (
             tempfile.TemporaryDirectory() as td,
             patch.dict(dl.MODEL_REGISTRY, {"Example": entry}, clear=True),
-            patch.object(dl, "_rank_download_urls", return_value=entry["urls"]),
-            patch.object(dl, "_download_file", side_effect=download) as fetch,
+            patch("urllib.request.urlopen") as fetch,
         ):
+            target = Path(td) / entry["filename"]
+            target.write_bytes(b"existing")
+            fetch.side_effect = urllib.error.URLError("timeout")
+            with self.assertRaisesRegex(RuntimeError, "all sources"):
+                dl.download_model("Example", cache_dir=Path(td))
+            self.assertEqual(target.read_bytes(), b"existing")
+            self.assertEqual(list(Path(td).iterdir()), [target])
+
+            fetch.reset_mock()
+            fetch.side_effect = [
+                urllib.error.URLError("timeout"),
+                BytesIO(b"corrupt"),
+                BytesIO(payload),
+            ]
             path = dl.download_model("Example", cache_dir=Path(td))
-            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(
+                [call.args[0] for call in fetch.call_args_list],
+                ["https://a", "https://b", "https://c"],
+            )
             self.assertEqual(path.read_bytes(), payload)
 
     def test_empty_registry(self) -> None:
@@ -118,12 +113,15 @@ class TestPretrainedDownload(unittest.TestCase):
                 for path in ("Example.pretrained", "models/Example"):
                     with self.assertRaises(FileNotFoundError):
                         resolve_model_path(path)
-                prefix = str(target.with_suffix(""))
-                self.assertEqual(resolve_model_path(prefix), str(target))
-                target.with_suffix(".pt2").touch()
-                with self.assertRaisesRegex(ValueError, "Ambiguous model prefix"):
-                    resolve_model_path(prefix)
-                self.assertEqual(
-                    resolve_model_path(prefix, suffixes=(".pt",)), str(target)
-                )
             download.assert_not_called()
+
+    def test_local_model_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "model.pt"
+            target.touch()
+            prefix = str(target.with_suffix(""))
+            self.assertEqual(resolve_model_path(prefix), str(target))
+            target.with_suffix(".pt2").touch()
+            with self.assertRaisesRegex(ValueError, "Ambiguous model prefix"):
+                resolve_model_path(prefix)
+            self.assertEqual(resolve_model_path(prefix, suffixes=(".pt",)), str(target))

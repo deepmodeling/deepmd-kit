@@ -11,6 +11,8 @@ from deepmd.dpmodel.long_range.kernel import (
 )
 from deepmd.dpmodel.long_range.latent_charge import (
     CHARGE_NET_NEURON,
+    CHARGE_TARGET_SOURCES,
+    PME_ORDER,
     LatentChargeLongRange,
 )
 
@@ -30,13 +32,15 @@ interaction_kernel_args_plugin = ArgsPlugin()
 
 @interaction_kernel_args_plugin.register(
     "les",
-    doc="The latent Ewald summation kernel erf(alpha r) / r, the interaction of "
-    "two Gaussian charge clouds: it reaches 1/r beyond a few 1/alpha and stays "
-    "finite at contact.",
+    doc=(
+        "The latent Ewald summation kernel erf(alpha r)/r describes the interaction "
+        "between two Gaussian charge clouds. It approaches 2 alpha / sqrt(pi) at contact "
+        "and 1/r at large distances."
+    ),
 )
 def interaction_kernel_les() -> list[Argument]:
     field = component_field(LESKernel)
-    doc_alpha = "The inverse width alpha of the kernel, in Å^-1. Must be positive."
+    doc_alpha = "Positive inverse width alpha in Å⁻¹."
     doc_trainable = "Whether alpha is trained."
     return [
         field("alpha", float, doc=doc_alpha),
@@ -46,29 +50,30 @@ def interaction_kernel_les() -> list[Argument]:
 
 @interaction_kernel_args_plugin.register(
     "sog",
-    doc="The sum-of-Gaussians kernel sum_k a_k exp(-r^2 / (2 sigma_k^2)).",
+    doc=(
+        "The sum-of-Gaussians kernel is a sum of terms a_k exp(-r²/(2 sigma_k²)). "
+        "The default kernel approximates 1/r minus a nearly constant offset "
+        "at distances from several base widths to a fraction of the widest "
+        "Gaussian. A constant offset exerts no force between fixed charges, "
+        "but can affect forces when charges depend on positions."
+    ),
 )
 def interaction_kernel_sog() -> list[Argument]:
     field = component_field(SOGKernel)
     doc_amplitude = (
-        "The amplitudes a_k of the Gaussians, in Å^-1, of either sign: one value "
-        "shared by every Gaussian or one value per Gaussian. Required with "
-        "`width`; with the default widths it defaults to "
-        "sqrt(2 / pi) ln(`width_ratio`) / sigma_k, the weights of a discretized "
-        "1 / r, so that the default kernel follows 1 / r, less a nearly "
-        "constant offset, from a few `base_width` to a fraction of the widest "
-        "Gaussian. The offset exerts no force between fixed charges; through "
-        "charges that respond to the positions it does."
+        "Supply one amplitude in Å⁻¹ for all Gaussians or one per width. "
+        "Negative amplitudes are allowed. Explicit widths require amplitudes.\n\n"
+        "For the default geometric widths sigma_k, the default amplitude is "
+        "``sqrt(2/pi) * ln(width_ratio) / sigma_k``."
     )
     doc_width = (
-        "The widths sigma_k of the Gaussians, in Å, each positive. Defaults to "
-        "the geometric sequence `base_width` * `width_ratio`^k for "
-        "k = 0, ..., `n_gaussian` - 1."
+        "Positive Gaussian widths in Å. The default sequence is "
+        "``base_width * width_ratio^k`` for ``k = 0, ..., n_gaussian - 1``."
     )
-    doc_n_gaussian = "The number of Gaussians of the default widths."
-    doc_base_width = "The width of the first default Gaussian, in Å."
-    doc_width_ratio = "The ratio of consecutive default widths. Must exceed one."
-    doc_trainable = "Whether the amplitudes and widths are trained."
+    doc_n_gaussian = "Number of Gaussians in the default sequence."
+    doc_base_width = "Width of the first default Gaussian in Å."
+    doc_width_ratio = "Ratio of successive default widths. Must exceed one."
+    doc_trainable = "Train the amplitudes and widths."
     return [
         field("amplitude", [float, list[float], type(None)], doc=doc_amplitude),
         field("width", [list[float], type(None)], doc=doc_width),
@@ -88,22 +93,30 @@ def interaction_kernel_arg() -> Argument:
             ComponentVariant(
                 interaction_kernel_args_plugin,
                 default_tag="les",
-                doc="The type of the kernel.",
+                doc="Choose the radial interaction between charges.",
             )
         ],
         optional=True,
         default={"type": "les"},
-        doc="The pair interaction kernel in Å^-1.",
+        doc="Pair interaction kernel in Å⁻¹.",
     )
 
 
 def latent_charge_net_args() -> list[Argument]:
-    doc_neuron = "The number of neurons in each hidden layer of the charge network."
-    doc_activation_function = f"The activation function in the charge network. Supported activation functions are {ACTIVATION_CHOICES} Defaults to the activation function of the energy fitting."
-    doc_resnet_dt = 'Whether to use a "Timestep" in the skip connection. Defaults to the setting of the energy fitting.'
-    doc_precision = f"The precision of the charge network and kernel parameters, supported options are {PRECISION_CHOICES} Defaults to the precision of the energy fitting."
-    doc_trainable = "Whether the parameters of the charge network are trained. A list sets every hidden layer and the output layer separately."
-    doc_seed = "Random seed for parameter initialization of the charge network. Defaults to a seed derived from the seed of the energy fitting."
+    doc_neuron = "Number of neurons in each hidden layer."
+    doc_activation_function = (
+        f"Hidden activation. Supported values are {ACTIVATION_CHOICES}"
+    )
+    doc_resnet_dt = "Use a trainable step size for skip connections."
+    doc_precision = (
+        "Precision of the charge network and kernel parameters. "
+        f"Supported values are {PRECISION_CHOICES}"
+    )
+    doc_trainable = (
+        "Train the charge network. A list sets each hidden layer and the output "
+        "layer separately, in order."
+    )
+    doc_seed = "Parameter initialization seed for the charge network."
     return [
         Argument(
             "neuron",
@@ -130,12 +143,14 @@ def latent_charge_net_args() -> list[Argument]:
 
 def charge_target_args() -> list[Argument]:
     doc_source = (
-        "The source of the total charge of a frame: `neutral` for zero, "
-        "`charge_spin` for the charge of the frame charge/spin condition, which "
-        "requires a descriptor with `add_chg_spin_ebd`, or `fparam` for the frame "
-        "parameter at `fparam_index`."
+        "Use ``neutral`` for zero total charge or ``fparam`` to read the column "
+        "at ``fparam_index``. To read the charge from ``charge_spin``, enable "
+        "``add_chg_spin_ebd`` on the descriptor and set ``source`` to ``charge_spin``."
     )
-    doc_fparam_index = "The column of the frame parameters holding the total charge, used when `source` is `fparam`."
+    doc_fparam_index = (
+        "Zero-based column of ``fparam`` containing the total charge when "
+        "``source`` is ``fparam``."
+    )
     return [
         Argument(
             "source",
@@ -143,8 +158,8 @@ def charge_target_args() -> list[Argument]:
             optional=True,
             default="neutral",
             doc=doc_source,
-            extra_check=lambda x: x in ("neutral", "charge_spin", "fparam"),
-            extra_check_errmsg="must be one of 'neutral', 'charge_spin' or 'fparam'",
+            extra_check=lambda x: x in CHARGE_TARGET_SOURCES,
+            extra_check_errmsg=f"must be one of {CHARGE_TARGET_SOURCES}",
         ),
         Argument("fparam_index", int, optional=True, default=0, doc=doc_fparam_index),
     ]
@@ -160,45 +175,37 @@ def periodic_interaction_args() -> list[Argument]:
         "without a cell use the direct sum."
     )
     doc_kspace_tolerance = (
-        "The relative weight of the slowest-decaying kernel mode at the "
-        "wave-number cutoff k_max of a periodic system."
+        "Relative weight of the slowest-decaying kernel mode at the wave-number "
+        "cutoff k_max. Use a value strictly between 0 and 1."
     )
     doc_k_grid_mode = (
-        "How training evaluates the reciprocal sum of a periodic batch: "
-        "'pme', the default of a periodic module, by the smooth particle-mesh "
-        "Ewald method on a mesh sized by the cells of the batch at "
-        "`pme_spacing`, whose cost grows nearly linearly with the system; "
-        "'ragged' over the wave numbers "
-        "of every frame within k_max, enumerated per batch, so that the k axis "
-        "is a dynamic dimension; or 'fixed' over one integer grid shared by "
-        "the frames, sized by the largest cell of the data statistics or by "
-        "`k_grid_bounds`, with the points a frame does not reach masked, so "
-        "that the k axis has a static length (a frame whose cell needs points "
-        "beyond the grid is truncated to it, with a warning). A frozen model "
-        "evaluates every periodic frame on the mesh of its cell, whatever the "
-        "mode. 'fixed' and 'pme' require `periodic: true`."
+        "Choose how to evaluate the reciprocal sum during training.\n\n"
+        "- ``pme`` (default for periodic models) sizes the mesh from the batch "
+        "cells and ``pme_spacing``.\n"
+        "- ``ragged`` enumerates wave vectors up to each frame's cutoff, so the "
+        "number of points varies by batch.\n"
+        "- ``fixed`` shares one grid sized from periodic samples or "
+        "``k_grid_bounds``. If a frame needs points outside the grid, they "
+        "are omitted and a warning is issued.\n\n"
+        "Both ``pme`` and ``fixed`` require ``periodic: true``. Frozen models use "
+        "a mesh for each periodic frame regardless of the training mode."
     )
     doc_k_grid_bounds = (
-        "The per-axis integer bounds [n1, n2, n3] of the fixed k grid, in "
-        "place of the data statistics; only meaningful with "
-        "`k_grid_mode: fixed`."
+        "Per-axis bounds for ``k_grid_mode: fixed``. Provide three nonnegative "
+        "integers with at least one positive entry."
     )
     doc_decouple_k_grid = (
-        "Decouple the wave-number cutoff of a periodic system from the kernel "
-        "parameters: it is derived once from the initial parameters and kept "
-        "for the life of the model, so that the k grid and the mesh stay put "
-        "while the kernel trains (the kernel values still follow the live "
-        "parameters). The frozen cutoff is serialized with the model. "
-        "Requires `periodic: true`."
+        "Compute the wave-number cutoff once from the initial kernel and save "
+        "it with the model. Kernel values can still change during training. "
+        "Mesh dimensions can change with the cell. Requires ``periodic: true``."
     )
     doc_pme_spacing = (
-        "The largest spacing of the mesh of a periodic frame, in Angstrom; "
-        "the default is three quarters of the Nyquist spacing of the "
-        "wave-number cutoff, 0.75 pi / k_max. Requires `periodic: true`."
+        "Maximum mesh spacing in Å. Must be finite and positive. Defaults to "
+        "0.75 pi / k_max. Requires ``periodic: true``."
     )
     doc_pme_order = (
-        "The order of the B-splines that spread the sources to the mesh, 8 "
-        "by default. Requires `periodic: true`."
+        "B-spline order for spreading sources onto the mesh, at least 2. "
+        f"Defaults to {PME_ORDER}. Requires ``periodic: true``."
     )
     return [
         field("periodic", bool, doc=doc_periodic),
@@ -219,19 +226,20 @@ def periodic_interaction_args() -> list[Argument]:
 
 @long_range_args_plugin.register(
     "latent_charge",
-    doc="Interaction of latent charges predicted from the descriptor. "
-    "For a non-periodic system the kernel is summed directly over every pair "
-    "of atoms; for a periodic system (``periodic: true``) it is summed over "
-    "the images of the cell in reciprocal space. Every channel interacts "
-    "through the same kernel; every atom carries half of the interaction of "
-    "its charges with all others.",
+    doc=(
+        "Predict latent charges from the descriptor. Each channel interacts "
+        "independently through the same kernel. Each atom carries half of "
+        "the interaction energy of its charges with all others."
+    ),
 )
 def long_range_latent_charge() -> list[Argument]:
-    doc_channels = "The number of latent charge channels predicted per atom."
+    doc_channels = "Number of latent charge channels predicted per atom."
     doc_charge_net = (
-        "The network predicting the latent charges, in units of the elementary "
-        "charge, from the descriptor; it takes the frame and atomic parameters "
-        "of the energy fitting."
+        "Predict charges in units of the elementary charge from the descriptor. "
+        "Use the same frame parameters, atomic parameters and task embedding as "
+        "the energy fitting network. By default the charge network inherits "
+        "``activation_function``, ``resnet_dt`` and ``precision``, and its seed is "
+        "derived from the fitting seed."
     )
     doc_charge_constraint = (
         "Shift one latent charge channel uniformly over the atoms of every frame "
@@ -258,7 +266,7 @@ def long_range_latent_charge() -> list[Argument]:
                     int,
                     optional=True,
                     default=0,
-                    doc="The latent charge channel constrained to the total charge.",
+                    doc="Zero-based index of the latent channel constrained to the total charge.",
                 ),
             ],
             optional=True,
@@ -271,22 +279,15 @@ def long_range_latent_charge() -> list[Argument]:
 
 def long_range_args() -> Argument:
     doc_long_range = (
-        "A long-range module added to the atomic energy of the energy fitting. "
-        "It reads the same descriptor and is evaluated on complete systems: "
-        "non-periodic ones directly, periodic ones in reciprocal space when "
-        "the module serves them. Currently validated with the DPA4 and DPA4C "
-        "descriptors."
+        "Add a long-range contribution to atomic energies. "
+        "Use a DPA4 or DPA4C descriptor and an extensive, differentiable "
+        "energy head. Supply complete systems."
     )
     return Argument(
         "long_range",
         dict,
         [],
-        [
-            ComponentVariant(
-                long_range_args_plugin,
-                doc="The type of the long-range module.",
-            )
-        ],
+        [ComponentVariant(long_range_args_plugin)],
         optional=True,
         doc=doc_long_range,
     )

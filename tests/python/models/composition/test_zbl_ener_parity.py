@@ -15,26 +15,27 @@ from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
 
+from ....cases.data.water import (
+    water_inputs,
+)
 from ....cases.paths import (
-    WATER_TABLE,
+    SYNTHETIC_THREE_TYPE_TABLE,
 )
 from ...support.model_parity import (
     ModelStatTest,
     ModelTest,
     OutputStatTest,
-    _water_inputs,
     attention_energy_config,
+)
+from ...support.parameterized import (
+    parameterized_cases,
 )
 from ...support.serialization import (
     INSTALLED_TORCH,
-    parameterized_cases,
 )
 
 if INSTALLED_TORCH:
     from deepmd.execution.bindings.models import DPZBLModel as DPZBLModelTorch
-    from deepmd.execution.runtime.tensor import (
-        to_torch_tensor,
-    )
 else:
     DPZBLModelTorch = None
 
@@ -42,7 +43,7 @@ else:
 def _zbl_config() -> dict:
     return {
         "type_map": ["O", "H", "B"],
-        "use_srtab": WATER_TABLE,
+        "use_srtab": SYNTHETIC_THREE_TYPE_TABLE,
         "smin_alpha": 0.1,
         "sw_rmin": 0.2,
         "sw_rmax": 4.0,
@@ -77,7 +78,7 @@ class TestZBLEnerModelAPIs(OutputStatTest, unittest.TestCase):
         serialized = self.dp_model.serialize()
         self.torch_model = DPZBLModelTorch.deserialize(serialized)
 
-        self.coords, self.atype, self.box = _water_inputs()
+        self.coords, self.atype, self.box = water_inputs()
 
 
 @unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
@@ -90,7 +91,7 @@ class TestZBLComputeOrLoadStat(ModelStatTest, unittest.TestCase):
         data = model_args().normalize_value(config, trim_pattern="_*")
         self._build_models(data, DPZBLModelTorch)
 
-        self.coords, self.atype, self.box = _water_inputs()
+        self.coords, self.atype, self.box = water_inputs()
 
         natoms = 6
         nframes = 3
@@ -120,21 +121,9 @@ class TestZBLComputeOrLoadStat(ModelStatTest, unittest.TestCase):
         }
         self.np_sample = np_sample
 
-    def _eval_dp(self) -> dict:
-        return self.dp_model(self.coords, self.atype, box=self.box)
-
-    def _eval_torch(self) -> dict:
-        coord_t = to_torch_tensor(self.coords)
-        coord_t.requires_grad_(True)
-        return {
-            k: v.detach().cpu().numpy()
-            for k, v in self.torch_model(
-                coord_t,
-                to_torch_tensor(self.atype),
-                box=to_torch_tensor(self.box),
-                do_atomic_virial=True,
-            ).items()
-        }
-
     def test_compute_stat(self) -> None:
-        self._check_statistics(self.np_sample, self.np_sample)
+        self._check_statistics(
+            self.np_sample,
+            self.np_sample,
+            {"coord": self.coords, "atype": self.atype, "box": self.box},
+        )

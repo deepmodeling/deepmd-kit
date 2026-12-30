@@ -1,0 +1,265 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Delayed Adam clock activation, CUDA graph restart, and FSDP2 damping in HybridMuon."""
+
+from __future__ import (
+    annotations,
+)
+
+from copy import (
+    deepcopy,
+)
+from pathlib import (
+    Path,
+)
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from deepmd.execution.kernels.dispatch import (
+    triton_available,
+)
+from deepmd.train.update.hybrid_muon import (
+    HybridMuonOptimizer,
+)
+
+_LR = 0.1
+_DECAY = 0.01
+_STEP1_ADAMW = 1.0 * (1.0 - _LR * _DECAY) - _LR
+
+
+def _make(
+    *,
+    multiple_tasks: bool = False,
+    use_cuda_graph: bool = False,
+    device: str | torch.device = "cpu",
+    source: tuple[list[torch.nn.Parameter], HybridMuonOptimizer] | None = None,
+) -> tuple[list[torch.nn.Parameter], HybridMuonOptimizer]:
+    params = [
+        torch.nn.Parameter(torch.zeros((2, 2), device=device)),
+        torch.nn.Parameter(torch.zeros((2,), device=device)),
+        torch.nn.Parameter(torch.ones((2, 2), device=device)),
+    ]
+    opt = HybridMuonOptimizer(
+        params, lr=_LR, weight_decay=_DECAY, use_cuda_graph=use_cuda_graph
+    )
+    opt.bind_parameters(
+        params, ("muon", "adam", "adamw"), multiple_tasks=multiple_tasks
+    )
+    if source is not None:
+        with torch.no_grad():
+            for dst, src in zip(params, source[0], strict=True):
+                dst.copy_(src)
+        opt.load_state_dict(deepcopy(source[1].state_dict()))
+    return params, opt
+
+
+def _step(
+    params: list[torch.nn.Parameter],
+    opt: HybridMuonOptimizer,
+    active: slice,
+    grad: float = 1.0,
+    skip: torch.Tensor | None = None,
+) -> None:
+    opt.zero_grad(set_to_none=True)
+    for param in params[active]:
+        param.grad = torch.linspace(
+            1.0, grad, param.numel(), dtype=param.dtype, device=param.device
+        ).reshape_as(param)
+    if skip is not None:
+        opt.set_next_grad_scale(None, skip=skip)
+    opt.step()
+
+
+@pytest.mark.parametrize("multiple_tasks", [False, True], ids=["single", "multi"])
+def test_delayed_adam_activation_matches_restart(multiple_tasks: bool) -> None:
+    """First Adam/AdamW update after a Muon-only step uses step-1 bias correction."""
+    params, opt = _make(multiple_tasks=multiple_tasks)
+    _step(params, opt, slice(0, 1))
+    resumed_p, resumed_opt = _make(multiple_tasks=multiple_tasks, source=(params, opt))
+
+    for grad in (1.0, 2.0):
+        _step(params, opt, slice(None), grad)
+        _step(resumed_p, resumed_opt, slice(None), grad)
+        if grad == 1.0:
+            torch.testing.assert_close(
+                resumed_p[1], torch.full_like(resumed_p[1], -_LR)
+            )
+            torch.testing.assert_close(
+                resumed_p[2], torch.full_like(resumed_p[2], _STEP1_ADAMW)
+            )
+        torch.testing.assert_close(resumed_p, params, rtol=0.0, atol=0.0)
+
+
+def test_adam_bias_correction_constraints() -> None:
+    """Finite gradients require nonzero bias correction in FP32."""
+    param = torch.nn.Parameter(torch.ones(2))
+    for betas in ((1.0, 0.9), (0.0, 0.99999999), (float("nan"), 0.1)):
+        with pytest.raises(ValueError, match="Adam betas"):
+            HybridMuonOptimizer([param], adam_betas=betas)
+    opt = HybridMuonOptimizer([param], lr=_LR, adam_betas=(0.0, 0.0))
+    _step([param], opt, slice(None))
+    torch.testing.assert_close(param, torch.full_like(param, 1.0 - _LR))
+    state = deepcopy(opt.state_dict())
+    state["state"][0]["bias_correction1"] = torch.tensor(1.0)
+    with pytest.raises(ValueError, match="incomplete per-parameter Adam correction"):
+        opt.load_state_dict(state)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_cuda_graph_delayed_adam_restart_and_hot_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CUDA graph capture and hot skip preserve delayed Adam restart parity."""
+    device = torch.device("cuda")
+    if not triton_available(device):
+        pytest.skip("HybridMuon CUDA graphs require Triton")
+    replay = torch.cuda.CUDAGraph.replay
+    replays = []
+
+    def record(graph: torch.cuda.CUDAGraph) -> None:
+        replay(graph)
+        replays.append(graph)
+
+    monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", record)
+    graph_p, graph_opt = _make(use_cuda_graph=True, device=device)
+    eager_p, eager_opt = _make(use_cuda_graph=False, device=device)
+    skip = torch.zeros((), dtype=torch.bool, device=device)
+
+    for skip_flag, grad in ((False, 1.0), (False, 2.0), (False, 2.0), (True, 10.0)):
+        skip.fill_(skip_flag)
+        _step(graph_p, graph_opt, slice(0, 1), grad, skip)
+        if not skip_flag:
+            _step(eager_p, eager_opt, slice(0, 1), grad)
+
+    resumed_p, resumed_opt = _make(
+        use_cuda_graph=True, device=device, source=(graph_p, graph_opt)
+    )
+
+    schedule = ((False, 1.0), (False, 2.0), (False, 2.0), (True, 10.0), (False, 2.0))
+    for step_idx, (skip_flag, grad) in enumerate(schedule):
+        skip.fill_(skip_flag)
+        _step(graph_p, graph_opt, slice(None), grad, skip)
+        before = deepcopy(resumed_opt.state_dict()) if skip_flag else None
+        replays.clear()
+        _step(resumed_p, resumed_opt, slice(None), grad, skip)
+        if step_idx >= 3:
+            assert replays
+        if skip_flag:
+            after = resumed_opt.state_dict()
+            assert after["param_groups"] == before["param_groups"]
+            torch.testing.assert_close(after["state"], before["state"], rtol=0, atol=0)
+        if not skip_flag:
+            _step(eager_p, eager_opt, slice(None), grad)
+        if step_idx == 0:
+            torch.testing.assert_close(
+                resumed_p[1], torch.full_like(resumed_p[1], -_LR)
+            )
+            torch.testing.assert_close(
+                resumed_p[2], torch.full_like(resumed_p[2], _STEP1_ADAMW)
+            )
+
+    torch.testing.assert_close(graph_p, eager_p, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(resumed_p, eager_p, rtol=0.0, atol=0.0)
+
+
+class _ShardedMuonModule(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        gen = torch.Generator().manual_seed(7)
+        self.even = torch.nn.Parameter(torch.randn((4, 4), generator=gen))
+        self.odd = torch.nn.Parameter(torch.randn((5, 4), generator=gen))
+        self.singleton = torch.nn.Parameter(torch.randn((5, 1, 4), generator=gen))
+        self.batched = torch.nn.Parameter(torch.randn((3, 5, 4), generator=gen))
+
+    def forward(self, weights: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        return torch.stack(
+            [
+                (param * weight).sum()
+                for param, weight in zip(self.parameters(), weights, strict=True)
+            ]
+        ).sum()
+
+
+def _check_fsdp2_magma_damping(rank: int, store: str) -> None:
+    from torch.distributed.device_mesh import (
+        init_device_mesh,
+    )
+    from torch.distributed.fsdp import (
+        fully_shard,
+    )
+    from torch.distributed.tensor import (
+        DTensor,
+    )
+
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=Path(store).as_uri(), rank=rank, world_size=2
+    )
+    try:
+        ref = _ShardedMuonModule()
+        sharded = _ShardedMuonModule()
+        fully_shard(
+            sharded, mesh=init_device_mesh("cpu", (2,)), reshard_after_forward=False
+        )
+        ref_opt = HybridMuonOptimizer(
+            ref.parameters(),
+            lr=0.05,
+            weight_decay=0.01,
+            magma_muon=True,
+            use_foreach=False,
+        )
+        sharded_opt = HybridMuonOptimizer(
+            sharded.parameters(),
+            lr=0.05,
+            weight_decay=0.01,
+            magma_muon=True,
+            use_foreach=False,
+        )
+        for step_idx in range(2):
+            gen = torch.Generator().manual_seed(100 + step_idx)
+            sign = -1.0 if step_idx else 1.0
+            weights = tuple(
+                sign * torch.randn(p.shape, generator=gen) for p in ref.parameters()
+            )
+            ref_opt.zero_grad(set_to_none=True)
+            ref(weights).backward()
+            ref_opt.step()
+
+            sharded_opt.zero_grad(set_to_none=True)
+            sharded(weights).backward()
+            sharded_opt.step()
+
+        for p_ref, p_sharded in zip(
+            ref.parameters(), sharded.parameters(), strict=True
+        ):
+            actual = (
+                p_sharded.full_tensor() if isinstance(p_sharded, DTensor) else p_sharded
+            )
+            torch.testing.assert_close(actual, p_ref, rtol=1e-3, atol=5e-4)
+            score_ref = ref_opt.state[p_ref]["magma_score"]
+            score_sharded = sharded_opt.state[p_sharded]["magma_score"]
+            score_actual = (
+                score_sharded.full_tensor()
+                if isinstance(score_sharded, DTensor)
+                else score_sharded
+            )
+            torch.testing.assert_close(score_actual, score_ref, rtol=1e-6, atol=1e-6)
+            assert not torch.allclose(score_actual, torch.full_like(score_actual, 0.5))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp2_magma_damping_matches_unsharded_on_uneven_shards(
+    tmp_path: Path,
+) -> None:
+    """FSDP2 Magma damping matches unsharded updates on even and uneven shards."""
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("Gloo process groups are unavailable")
+    mp.spawn(
+        _check_fsdp2_magma_damping,
+        args=(str(tmp_path / "store"),),
+        nprocs=2,
+        join=True,
+    )

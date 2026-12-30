@@ -76,7 +76,10 @@ LAMMPS reports `xx yy zz xy xz yz`. The pair style takes these from the
 row-major Python virial at zero-based indices `0 4 8 3 6 7`. Six pressure
 components cannot verify all nine entries independently.
 
-For atomic virials use `compute cv all centroid/stress/atom NULL pair`,
+For per-atom stress, open the export with `DeepPot` and check that
+`model.metadata["do_atomic_virial"]` is true. Otherwise use the pair
+pressure check above. To obtain all nine components per atom, use
+`compute cv all centroid/stress/atom NULL pair`,
 then include `c_cv[*]` in a custom dump during a run. The nine columns
 correspond to model indices `0 4 8 3 6 7 1 2 5`. Divide by
 `-1.6021765e6` in `metal` units because this stress has the opposite sign.
@@ -107,33 +110,49 @@ See `dp skills read deepmd-python-inference references/model-artifacts.md`.
 Omission can select a stored default such as the neutral singlet `0 1`.
 Omit this option for an unconditioned model.
 
-For per-atom magnetic moments read
-`dp skills read deepmd-interactions`. Use the SPIN package, `atom_style spin`,
-and `deepspin` for virtual atoms or `dpa4spin` with `units metal` for
-native moments. Supply the physical atoms and their moments. Lattice
-integration alone leaves the moments fixed.
+For magnetic models, use the SPIN package and `atom_style spin`.
+Select `deepspin` for virtual atoms or `dpa4spin` with `units metal` for
+native moments. Supply the physical atoms and their moments. For moment
+conversions, see `dp skills read deepmd-interactions references/spin.md`.
+Lattice integration alone leaves the moments fixed.
 
 For other model parameters, use the dimensions, order and units used in
 training. Choose one source per parameter. For instance, if the scalar
 frame input is instantaneous temperature in K, define `compute bath all temp`
 before `pair_style deepmd temperature.pt2 fparam_from_compute bath`.
 
-| Option                                               | Supplied values                                                                           |
-| ---------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `fparam values...` or `aparam values...`             | Fixed frame vector or the same fixed vector on every atom                                 |
-| `fparam_from_compute ID` or `aparam_from_compute ID` | Global scalar or vector, or a per-atom vector or array                                    |
-| `fparam_from_fix ID [index]`                         | Global scalar or a vector with a one-based starting index for `deepmd` or host `dpa4spin` |
-| `aparam_from_fix ID`                                 | Per-atom values for host `dpa4spin`                                                       |
-| `ttm ID`                                             | Electronic temperature from a replicated `fix ttm` grid in a TTM-enabled build            |
+Let `P` and `Q` be the frame and atomic widths returned by
+`model.get_dim_fparam()` and `model.get_dim_aparam()` in Python.
 
-Avoid compute-derived parameters during minimization. Fix values must
-already be available at force evaluation. For `ttm` use a scalar per-atom
-input, or a scalar frame input for the mean over nonzero grid cells.
+| Option                       | Values used at each force evaluation                                                                     |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `fparam values...`           | One fixed vector of length `P` for the system                                                            |
+| `aparam values...`           | The same fixed vector of length `Q` for every atom                                                       |
+| `fparam_from_compute ID`     | Global scalar for `P=1`, first `P` entries of a global vector for `P>1`                                  |
+| `aparam_from_compute ID`     | Per-atom vector for `Q=1`, first `Q` columns of a per-atom array for `Q>1`                               |
+| `fparam_from_fix ID [index]` | A scalar repeated `P` times or `P` vector entries from a one-based index for `deepmd` or host `dpa4spin` |
+| `aparam_from_fix ID`         | Per-atom vector or array as for `aparam_from_compute`, for host `dpa4spin`                               |
+| `ttm ID`                     | Electronic temperature from a replicated `fix ttm` grid in a TTM-enabled build                           |
+
+Minimization does not support compute-derived parameters. Supply
+constants if the values are known. Fix outputs must be available when
+forces are evaluated. A per-atom fix must supply values at every such
+step.
+
+With `ttm` and `Q=1`, atoms in the fix group receive their grid cell's
+temperature. Other atoms receive zero. With `Q=0` and `P=1`, the frame
+input is the mean over nonzero cells, or zero if there are none. The
+pair style passes grid values through unchanged. Check training units.
+For example, if a model expects `k_B T` in eV, use `fparam 0.25852028`
+for a fixed 3000 K.
 
 ## Monitor disagreement during dynamics
 
 Use independently trained models with matching element indices and
-conditions. Replace the single-model pair commands with
+conditions. For an isolated system, if one model includes long-range
+interactions, every member of the ensemble must include them. For
+`deepmd/kk` restrictions, see `dp skills read lammps-deepmd references/gpu.md`.
+Replace the single-model pair commands with
 
 ```lammps
 pair_style deepmd m0.pt2 m1.pt2 m2.pt2 out_file devi.out out_freq 10 atomic
@@ -147,13 +166,24 @@ minimum, mean over atoms) and, with `atomic`, individual force deviations
 in ID order. Model disagreement can flag unusual frames. Check flagged
 structures against independent labels.
 
+Use a new deviation file for each independent run. LAMMPS truncates it
+on a fresh start and appends on restart. The Python `dp model-devi`
+command always appends. Calibrate relative thresholds in the same unit
+style. LAMMPS normalizes each virial component separately and applies
+unit conversions even to relative deviations.
+
 ## Test the integrator
 
-For a two-step CPU interface test, run inside `water/` with `model.pt2`.
-Use a fresh trajectory filename if one already exists.
+Extract the input once inside `water/` for both CPU and GPU runs.
 
 ```sh
 dp skills read lammps-deepmd assets/input.nvt.lammps > input.nvt.lammps
+```
+
+For a two-step CPU check use `model.pt2`. To preserve a previous
+trajectory, add `-var trajectory other.lammpstrj` with an unused path.
+
+```sh
 lmp -log nvt.log -in input.nvt.lammps > nvt.screen 2>&1
 ```
 

@@ -14,13 +14,12 @@ from .ener_model import (
 @BaseModel.register("linear_ener")
 @BaseModel.register("linear")
 class LinearEnergyModel(EnergyModel):
-    r"""Energy model over a linear combination of atomic models.
+    """Combine atomic energies from components sharing one neighbor graph.
 
-    The atomic energy is the weighted sum of the children's atomic
-    energies; on the NeighborGraph route every child consumes the same
-    graph, so the summed energy differentiates through one shared edge
-    backward. Used e.g. for analytical bridging compositions
-    (learned model + :class:`~deepmd.dpmodel.atomic_model.inner_potential.InnerPotentialAtomicModel`).
+    Each atomic energy is a weighted sum of component energies. Each component
+    selects its neighborhood from the shared graph. In a differentiable backend
+    all terms contribute to the gradient of the same edge vectors. An analytical
+    bridge, for example, adds an inner potential to a learned energy.
     """
 
     atomic_model_cls = LinearEnergyAtomicModel

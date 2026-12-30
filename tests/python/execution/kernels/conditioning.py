@@ -1,39 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Arbitration of a fused training operator against its eager reference.
+"""Compare fused and eager results against a float64 reference.
 
-A fused operator and the eager expression it replaces reduce in different
-orders, so they never agree bitwise and a golden value would only record one
-machine's rounding. What is verifiable is *conditioning*: both sides compute
-the same mathematical function, so evaluating both in the working precision
-and comparing each against the same expression evaluated in float64 separates
-a logic error (orders of magnitude) from a reduction-order difference (a small
-multiple of what the eager side already carries).
-
-Every check here therefore runs three evaluations of one quantity -- the
-float64 ground truth, the eager reference in the working precision, and the
-fused operator in the working precision -- and bounds the fused error by a
-multiple of the eager error. That multiple is the only tolerance knob, and it
-is a statement about the operator's numerics, not about a platform. In
-particular there is no operator-specific absolute tolerance: a bound that does
-not reference the eager error would record one machine's rounding and would
-mask a real precision regression the moment it is loosened to make a run pass.
-
-The one exception is degenerate: where the eager reference happens to be exact
-in the working precision, a multiple of zero would reject any reduction-order
-difference at all. A single rounding of the working precision is admitted for
-that case, which is a property of the format rather than of the operator.
-
-Both errors are extremes over a tensor, so for a quantity with few elements --
-a per-focus bias with two entries, say -- a single draw of the operands is a
-poor estimate: the ratio of two small-sample extremes swings by an order of
-magnitude between draws even when both sides carry the same rounding. The
-verdict is therefore taken on the median over independent draws, which is what
-:func:`median_deviations` is for.
-
-For operators with an analytic second order the same treatment applies to the
-differentiated quantities: a force loss differentiates the convolution twice,
-so the second-order projection is arbitrated by the eager autograd of the
-same expression, which is exact for a fixed multilinear composition.
+Divide each maximum absolute error by max(1, max(abs(reference64))).
+For each quantity the bound is max(factor * eager_error, eps), where eps
+is the machine epsilon of the working dtype. For repeated draws compare
+the median fused error with the median bound.
 """
 
 from __future__ import (
@@ -59,6 +30,10 @@ if TYPE_CHECKING:
         Mapping,
         Sequence,
     )
+
+
+# Independent draws reduce the sensitivity to extremes of small tensors.
+DRAW_SEEDS = (11, 2027, 40529)
 
 
 @dataclass(frozen=True)
@@ -130,9 +105,8 @@ def deviations(
         Quantity-specific factors for arithmetic with a distinct conditioning
         bound. Unlisted quantities use ``factor``.
     working_dtype : torch.dtype
-        Precision both evaluations under test ran in. One rounding of this
-        format is admitted where the eager reference came out exact, which is
-        the only case a multiple of the eager error cannot express.
+        Precision of the eager and fused evaluations. Its machine epsilon
+        sets the lower limit on the bound for every quantity.
     project : Callable, optional
         Restriction applied to both sides before comparing, for quantities
         defined only on a subdomain (a gradient the kernels populate on the
@@ -149,7 +123,7 @@ def deviations(
         def project(name: str, tensor: torch.Tensor) -> torch.Tensor:
             return tensor
 
-    unit_roundoff = float(torch.finfo(working_dtype).eps)
+    epsilon = float(torch.finfo(working_dtype).eps)
     measured = []
     for name, truth, ref, got in zip(names, gold, eager, fused, strict=True):
         truth, ref, got = (project(name, t) for t in (truth, ref, got))
@@ -168,7 +142,7 @@ def deviations(
                 name=name,
                 eager=eager_error,
                 fused=(got - truth).abs().max().item() / scale,
-                bound=max(quantity_factor * eager_error, unit_roundoff),
+                bound=max(quantity_factor * eager_error, epsilon),
             )
         )
     return measured
@@ -178,11 +152,7 @@ def median_deviations(runs: Sequence[Sequence[Deviation]]) -> list[Deviation]:
     """
     Reduce independent draws of the same comparison to their median.
 
-    Each draw reports the extreme error over a tensor, which for a quantity
-    with few elements is itself a noisy statistic. Taking the median of both
-    sides across draws removes that sampling noise without touching the
-    criterion: the bound is still a multiple of the eager reference's own
-    error, now estimated from several draws instead of one.
+    Take separate medians of the eager errors, fused errors and bounds.
 
     Parameters
     ----------

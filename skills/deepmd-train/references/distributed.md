@@ -114,13 +114,13 @@ runs use stage 0.
 
 | Stage | Distribution and cost                                                                                                                      |
 | ----- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| 0     | DistributedDataParallel (DDP) replicates parameters, gradients and optimizer state.                                                        |
-| 1     | DDP partitions optimizer state and keeps full parameters and gradients. Multi-task training is supported.                                  |
+| 0     | Each DistributedDataParallel (DDP) rank keeps its own parameters, gradients and optimizer state.                                           |
+| 1     | Each DDP rank keeps full parameters and gradients. `ZeroRedundancyOptimizer` shards optimizer state. Multi-task training is supported.     |
 | 2     | Fully Sharded Data Parallel (FSDP2) shards optimizer state, gradients and parameters. Gathered parameters stay available through backward. |
 | 3     | FSDP2 also releases gathered parameters after forward and gathers them again for backward, trading communication for memory.               |
 
 For stages 1–3 keep `training.change_bias_after_training` false. Stages
-2 and 3 require FSDP2 (PyTorch 2.6 or later), a single task, and
+2 and 3 require FSDP2, a single task and
 `training.enable_ema` and `training.enable_compile` disabled. They skip
 sampled validation and exclude `validating.full_validation` and
 `validating.ema_full_validation`. Evaluate saved models separately with

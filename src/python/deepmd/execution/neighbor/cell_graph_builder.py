@@ -49,8 +49,8 @@ def require_cell_search() -> None:
     """Require the threaded CPU search for a forced cell-list request."""
     if not is_cell_search_available():
         raise ImportError(
-            "build_neighbor_graph_cell requires the DeePMD-kit PyTorch "
-            "operator library; use neighbor_graph_method='dense'."
+            "neighbor_graph_method='cell' requires the native CPU neighbor operators. "
+            "Install DeePMD-kit with these operators or set neighbor_graph_method='dense'."
         )
 
 
@@ -105,7 +105,6 @@ def build_neighbor_graph_fused(
             "the fused graph builder has no virtual-atom filter; use "
             "build_neighbor_graph_cell for a system carrying atype < 0"
         )
-    empty_cell = torch.zeros((3, 3), dtype=coord.dtype, device=coord.device)
     (
         edge_index,
         edge_vec,
@@ -115,7 +114,7 @@ def build_neighbor_graph_fused(
         source_row_ptr,
     ) = torch.ops.deepmd.neighbor_graph(
         coord.detach(),
-        box.detach() if box is not None else empty_cell,
+        box.detach() if box is not None else coord.new_zeros((3, 3)),
         box is not None,
         float(rcut),
         edge_dtype,
@@ -138,7 +137,6 @@ def build_neighbor_graph_fused(
 def cell_search_ijs(
     positions: torch.Tensor,
     cell: torch.Tensor | None,
-    periodic: bool,
     rcut: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the native cell-list search for one frame.
@@ -146,12 +144,10 @@ def cell_search_ijs(
     Parameters
     ----------
     positions : torch.Tensor
-        Detached coordinates with shape ``(nloc, 3)``.
+        Coordinates with shape ``(nloc, 3)``.
     cell : torch.Tensor or None
         Lattice matrix with shape ``(3, 3)``, rows being the lattice vectors.
-        Ignored when the system is not periodic.
-    periodic : bool
-        Whether the lattice wraps.
+        None selects non-periodic boundaries.
     rcut : float
         Cutoff radius.
 
@@ -164,11 +160,10 @@ def cell_search_ijs(
     ss : torch.Tensor
         Integer lattice image of each pair with shape ``(E, 3)``.
     """
-    empty_cell = torch.zeros((3, 3), dtype=positions.dtype, device=positions.device)
     return torch.ops.deepmd.neighbor_search(
-        positions,
-        cell if periodic else empty_cell,
-        periodic,
+        positions.detach(),
+        cell.detach() if cell is not None else positions.new_zeros((3, 3)),
+        cell is not None,
         float(rcut),
     )
 
@@ -187,9 +182,8 @@ def build_neighbor_graph_cell(
 ) -> NeighborGraph:
     """Build a carry-all NeighborGraph with the native CPU cell list.
 
-    Emits the same neighbor set as every other builder; the choice is
-    performance-only. Frames are searched one at a time, which is what the
-    single-frame inference call this builder serves needs.
+    The search runs on detached coordinates one frame at a time. Displacements
+    retain the derivatives of the input coordinates and periodic cells.
 
     Parameters
     ----------
@@ -213,7 +207,8 @@ def build_neighbor_graph_cell(
         Model-level ``pair_exclude_types`` mask, applied after the geometric
         search.
     compact : bool
-        Passed to :func:`apply_pair_exclusion`.
+        With a nonempty exclusion list, remove masked edges from storage
+        if True. If False, retain the slots and mark excluded pairs inactive.
 
     Returns
     -------
@@ -230,12 +225,7 @@ def build_neighbor_graph_cell(
     def search(
         _frame: int, positions: torch.Tensor, cell: torch.Tensor | None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return cell_search_ijs(
-            positions.detach(),
-            cell.detach() if cell is not None else None,
-            cell is not None,
-            rcut,
-        )
+        return cell_search_ijs(positions, cell, rcut)
 
     return build_neighbor_graph_from_frames(
         coord,

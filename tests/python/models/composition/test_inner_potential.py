@@ -13,10 +13,14 @@ from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.dpmodel.atomic_model.inner_potential import (
-    ELEMENT_TO_Z,
     InnerPotential,
     InnerPotentialAtomicModel,
+    atomic_pair_energies,
     nlh_provenance,
+)
+from deepmd.dpmodel.elements import (
+    PERIODIC_TABLE,
+    atomic_number,
 )
 from deepmd.dpmodel.elements.radii import (
     covalent_radii_from_type_map,
@@ -25,7 +29,7 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
 
-from .zbl import (
+from ....cases.reference.zbl import (
     AMPLITUDES,
     BOHR,
     COULOMB,
@@ -33,7 +37,6 @@ from .zbl import (
     ZBLReference,
     series_derivative,
     truncated,
-    zbl_series,
 )
 
 
@@ -52,29 +55,25 @@ def _two_atom_inputs(r: float):
 
 
 @pytest.mark.parametrize(
-    ("type_map", "atypes", "zi", "zj"),
-    [
-        (["O"], [0, 0], 8.0, 8.0),  # O-O pair
-        (["O", "H"], [0, 1], 8.0, 1.0),  # O-H pair
-    ],
+    ("type_map", "atypes"), [(["O"], [0, 0]), (["O", "H"], [0, 1])]
 )
-def test_zbl_known_value(type_map, atypes, zi, zj):
+def test_zbl_known_value(type_map: list[str], atypes: list[int]) -> None:
     r = 0.8
     pot = InnerPotential(type_map=type_map)
-    end = _end_radius(pot, atypes[0], atypes[1])
     edge_vec, edge_index, edge_mask = _two_atom_inputs(r)
-    out = pot.call(
+    out = atomic_pair_energies(
         edge_vec,
         edge_index,
         np.asarray(atypes, dtype=np.int64),
         edge_mask,
+        pot.pair_table,
         n_node=2,
     )
-    assert out.shape == (1, 2, 1)
-    # Half per directed edge -> the total is the full analytic pair energy.
-    expected = truncated(*zbl_series(zi, zj), r, end)
+    assert out.shape == (2, 1)
+    # Each endpoint receives half the pair energy, including unlike species.
+    expected = ZBLReference(type_map, pot.truncation).pair(r, *atypes)
     assert expected > 0.0
-    np.testing.assert_allclose(float(np.sum(out)), expected, rtol=1e-12)
+    np.testing.assert_allclose(out[:, 0], [expected / 2, expected / 2], rtol=1e-12)
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
@@ -93,11 +92,12 @@ def test_energy_and_force_at_the_cutoff(mode: str, precision: str) -> None:
         r = evaluation_end * fraction
         edges, index, mask = _two_atom_inputs(r)
         vec = torch.tensor(edges, dtype=torch.float64, device="cpu", requires_grad=True)
-        energy = pot.call(
+        energy = atomic_pair_energies(
             vec,
             torch.tensor(index, device="cpu"),
             torch.zeros(2, dtype=torch.long, device="cpu"),
             torch.tensor(mask, device="cpu"),
+            pot.pair_table,
             2,
         ).sum()
         grad = torch.autograd.grad(energy, vec)[0]
@@ -113,25 +113,28 @@ def test_pair_table_must_be_representable_in_compute_precision() -> None:
         InnerPotential(["H"], truncation=1e-12, precision="float32")
     pot = InnerPotential(["H"], truncation=1e-12, precision="float64")
     edges, index, mask = _two_atom_inputs(1.0)
-    energy = pot.call(edges, index, np.zeros(2, dtype=np.int64), mask, 2)
+    energy = atomic_pair_energies(
+        edges, index, np.zeros(2, dtype=np.int64), mask, pot.pair_table, 2
+    )
     np.testing.assert_array_equal(energy, 0.0)
 
 
 def test_edge_mask_zeroes_edges():
     pot = InnerPotential(type_map=["O"])
     edge_vec, edge_index, _ = _two_atom_inputs(0.8)
-    out = pot.call(
+    out = atomic_pair_energies(
         edge_vec,
         edge_index,
         np.zeros(2, dtype=np.int64),
         np.array([False, False]),
+        pot.pair_table,
         n_node=2,
     )
     np.testing.assert_array_equal(np.asarray(out), 0.0)
 
 
 def test_unknown_element_raises():
-    with pytest.raises(ValueError, match="Unknown element symbol"):
+    with pytest.raises(ValueError, match="Unknown chemical element symbol"):
         InnerPotential(type_map=["O", "Xx"])
 
 
@@ -147,16 +150,21 @@ def test_torch_namespace_smoke_and_gradient():
     pot = InnerPotential(type_map=["O", "H"])
     edge_vec_np, edge_index, edge_mask = _two_atom_inputs(0.8)
     atypes = np.array([0, 1], dtype=np.int64)
-    ref = np.asarray(pot.call(edge_vec_np, edge_index, atypes, edge_mask, 2))
+    ref = np.asarray(
+        atomic_pair_energies(
+            edge_vec_np, edge_index, atypes, edge_mask, pot.pair_table, 2
+        )
+    )
 
     ev = torch.tensor(
         edge_vec_np, dtype=torch.float64, device="cpu", requires_grad=True
     )
-    out = pot.call(
+    out = atomic_pair_energies(
         ev,
         torch.tensor(edge_index, device="cpu"),
         torch.tensor(atypes, device="cpu"),
         torch.tensor(edge_mask, device="cpu"),
+        pot.pair_table,
         2,
     )
     np.testing.assert_allclose(out.detach().numpy(), ref, rtol=1e-12)
@@ -168,7 +176,7 @@ def test_torch_namespace_smoke_and_gradient():
 # ---------------------------------------------------------------------------
 # NLH mode: the bundled coefficient table and the conditions it guarantees
 # ---------------------------------------------------------------------------
-_ALL_ELEMENTS = list(ELEMENT_TO_Z)
+_ALL_ELEMENTS = list(PERIODIC_TABLE)
 
 
 def _pair_series(
@@ -186,10 +194,17 @@ def test_nlh_matches_its_table():
     pot = InnerPotential(type_map=["O", "H"], mode="nlh")
     assert pot.mode == "NLH"
     edge_vec, edge_index, edge_mask = _two_atom_inputs(r)
-    out = pot.call(edge_vec, edge_index, np.array([0, 1], dtype=np.int64), edge_mask, 2)
+    out = atomic_pair_energies(
+        edge_vec,
+        edge_index,
+        np.array([0, 1], dtype=np.int64),
+        edge_mask,
+        pot.pair_table,
+        2,
+    )
     amp, rate = _pair_series(pot, 0, 1)
     expected = truncated(amp, rate, r, _end_radius(pot, 0, 1))
-    np.testing.assert_allclose(float(np.sum(out)), expected, rtol=1e-12)
+    np.testing.assert_allclose(out[:, 0], [expected / 2, expected / 2], rtol=1e-12)
 
 
 def test_nlh_differs_from_zbl():
@@ -206,7 +221,7 @@ def test_nlh_differs_from_zbl():
 def test_nlh_screening_and_decay() -> None:
     """Every active exponential has positive rate and the correct Coulomb limit."""
     pot = InnerPotential(type_map=_ALL_ELEMENTS, mode="nlh")
-    charge = np.asarray([ELEMENT_TO_Z[symbol] for symbol in _ALL_ELEMENTS], dtype=float)
+    charge = np.arange(1, 119, dtype=float)
     ntypes = len(_ALL_ELEMENTS)
     table = np.asarray(pot.pair_table)[:, :8].reshape(ntypes + 1, ntypes + 1, 8)
     amp, rate = table[:ntypes, :ntypes, :4], table[:ntypes, :ntypes, 4:]
@@ -234,39 +249,6 @@ def test_nlh_damaged_archive_pairs_match_their_neighbors():
     """Pairs with damaged or gapped raw DMol files stay smooth across atomic number."""
     # Check Xe-Pb (54, 82), Xe-Pr (54, 59), Sc-Dy (21, 66), Dy-Pa (66, 91),
     # and Nd-Rn (60, 86) against their immediate Z-neighbors on [0.01, 0.2] A.
-    symbols = [
-        "Sc",
-        "Ti",
-        "Ca",
-        "I",
-        "Xe",
-        "Cs",
-        "Ce",
-        "Pr",
-        "Nd",
-        "Pm",
-        "Tb",
-        "Dy",
-        "Ho",
-        "Tl",
-        "Pb",
-        "Bi",
-        "At",
-        "Rn",
-        "Fr",
-        "Th",
-        "Pa",
-        "U",
-    ]
-    pot = InnerPotential(type_map=symbols, mode="nlh")
-    idx = {s: i for i, s in enumerate(symbols)}
-    radii = np.array([0.01, 0.05, 0.1, 0.2])
-
-    def phi(a: str, b: str) -> np.ndarray:
-        amp, rate = _pair_series(pot, idx[a], idx[b])
-        scale = COULOMB * ELEMENT_TO_Z[a] * ELEMENT_TO_Z[b]
-        return (amp * np.exp(-rate * radii[:, None])).sum(-1) / scale
-
     checks = [
         (("Xe", "Pb"), [("I", "Pb"), ("Cs", "Pb"), ("Xe", "Tl"), ("Xe", "Bi")]),
         (("Xe", "Pr"), [("I", "Pr"), ("Cs", "Pr"), ("Xe", "Ce"), ("Xe", "Nd")]),
@@ -274,6 +256,23 @@ def test_nlh_damaged_archive_pairs_match_their_neighbors():
         (("Dy", "Pa"), [("Tb", "Pa"), ("Ho", "Pa"), ("Dy", "Th"), ("Dy", "U")]),
         (("Nd", "Rn"), [("Pr", "Rn"), ("Pm", "Rn"), ("Nd", "At"), ("Nd", "Fr")]),
     ]
+    symbols = list(
+        dict.fromkeys(
+            symbol
+            for pair, neighbors in checks
+            for row in (pair, *neighbors)
+            for symbol in row
+        )
+    )
+    pot = InnerPotential(type_map=symbols, mode="nlh")
+    idx = {s: i for i, s in enumerate(symbols)}
+    radii = np.array([0.01, 0.05, 0.1, 0.2])
+
+    def phi(a: str, b: str) -> np.ndarray:
+        amp, rate = _pair_series(pot, idx[a], idx[b])
+        scale = COULOMB * atomic_number(a) * atomic_number(b)
+        return (amp * np.exp(-rate * radii[:, None])).sum(-1) / scale
+
     for pair, neighbors in checks:
         nb_mean = np.mean([phi(*n) for n in neighbors], axis=0)
         rel_diff = np.max(np.abs(phi(*pair) / nb_mean - 1.0))
@@ -290,19 +289,19 @@ def test_symmetric_pairs_and_zero_padding(mode: str) -> None:
     np.testing.assert_array_equal(table[:, 3], 0.0)
 
 
-def test_nlh_change_type_map_rebuilds_from_symbols():
-    """Reordering, adding and dropping elements all rebuild the right rows."""
-    pot = InnerPotential(type_map=["O", "H"], mode="nlh")
+@pytest.mark.parametrize("options", [{}, {"truncation": 1.2}])
+def test_nlh_change_type_map_rebuilds_from_symbols(options: dict) -> None:
+    """Reorder, extend and reduce the type map while preserving pair coefficients."""
+    pot = InnerPotential(type_map=["O", "H"], mode="nlh", **options)
     original = np.asarray(_pair_series(pot, 0, 1)[0]).copy()
-    pot.change_type_map(["H", "O", "Fe"])
-    assert pot.type_map == ["H", "O", "Fe"]
-    assert pot.ntypes == 3
-    assert np.asarray(pot.pair_table).shape == (16, 16)
-    np.testing.assert_allclose(_pair_series(pot, 1, 0)[0], original, rtol=1e-12)
-    fresh = InnerPotential(type_map=["H", "O", "Fe"], mode="nlh")
-    np.testing.assert_allclose(
-        np.asarray(pot.pair_table), np.asarray(fresh.pair_table), rtol=1e-12
-    )
+    for symbols in (["H", "O", "Fe"], ["H", "O"]):
+        pot.change_type_map(symbols)
+        assert pot.type_map == symbols
+        assert pot.ntypes == len(symbols)
+        assert pot.pair_table.shape == ((len(symbols) + 1) ** 2, 16)
+        np.testing.assert_allclose(_pair_series(pot, 1, 0)[0], original, rtol=1e-12)
+        fresh = InnerPotential(type_map=symbols, mode="nlh", **options)
+        np.testing.assert_array_equal(pot.pair_table, fresh.pair_table)
 
 
 def test_nlh_provenance_records_the_source_and_the_modification():
@@ -329,11 +328,12 @@ def _pair_derivatives(pot: InnerPotential, r: float, atypes: list[int]) -> list[
     edge_vec = torch.stack(
         [torch.stack([x, zero, zero]), torch.stack([-x, zero, zero])]
     )
-    out = pot.call(
+    out = atomic_pair_energies(
         edge_vec,
         torch.tensor([[0, 1], [1, 0]], device="cpu"),
         torch.tensor(atypes, dtype=torch.int64, device="cpu"),
         torch.tensor([True, True], device="cpu"),
+        pot.pair_table,
         2,
     ).sum()
     values = [out]
@@ -396,11 +396,12 @@ def test_truncated_term_is_positive_decreasing_and_convex(mode: str) -> None:
     vector = radius[:, None] * radius.new_tensor([1.0, 0.0, 0.0])
     types = torch.from_numpy(pairs.repeat(len(fractions), axis=0).ravel())
     nodes = torch.arange(types.numel(), device="cpu")
-    atomic = pot.call(
+    atomic = atomic_pair_energies(
         torch.stack((vector, -vector), dim=1).reshape(-1, 3),
         torch.stack((nodes, nodes ^ 1)),
         types,
         torch.ones_like(nodes, dtype=torch.bool),
+        pot.pair_table,
         types.numel(),
     )
     energy = atomic.reshape(-1, 2).sum(dim=1)
@@ -423,11 +424,12 @@ def test_padded_zero_length_edge_has_a_finite_hessian():
     ev = torch.tensor(
         edge_vec_np, dtype=torch.float64, device="cpu", requires_grad=True
     )
-    out = pot.call(
+    out = atomic_pair_energies(
         ev,
         torch.tensor(edge_index, device="cpu"),
         torch.tensor(np.array([0, 1], dtype=np.int64), device="cpu"),
         torch.tensor(edge_mask, device="cpu"),
+        pot.pair_table,
         2,
     )
     grad = torch.autograd.grad(out.sum(), ev, create_graph=True)[0]
@@ -447,11 +449,12 @@ def test_contact_curvature_in_single_precision(distance: float) -> None:
         [distance, 0.0, 0.0], device="cpu", dtype=torch.float32, requires_grad=True
     )
     _, index, mask = _two_atom_inputs(distance)
-    energy = pot.call(
+    energy = atomic_pair_energies(
         torch.stack((x, -x)),
         torch.tensor(index, device="cpu"),
         torch.zeros(2, dtype=torch.long, device="cpu"),
         torch.tensor(mask, device="cpu"),
+        pot.pair_table,
         2,
     ).sum()
     gradient = torch.autograd.grad(energy, x, create_graph=True)[0]
@@ -471,13 +474,6 @@ def test_contact_curvature_in_single_precision(distance: float) -> None:
 def test_truncation_must_be_finite_and_positive(truncation):
     with pytest.raises(ValueError, match="finite and positive"):
         InnerPotential(type_map=["O"], truncation=truncation)
-
-
-def test_change_type_map_rebuilds_the_truncation():
-    pot = InnerPotential(type_map=["O", "H"], mode="nlh", truncation=1.2)
-    pot.change_type_map(["H", "O", "Fe"])
-    fresh = InnerPotential(type_map=["H", "O", "Fe"], mode="nlh", truncation=1.2)
-    np.testing.assert_array_equal(pot.pair_table, fresh.pair_table)
 
 
 def test_rejected_type_map_change_leaves_the_model_unchanged():

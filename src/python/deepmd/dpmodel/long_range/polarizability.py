@@ -22,7 +22,12 @@ _POLARIZABILITY: tuple[float, ...] = (
     109.0, 110.0, 320.0, 112.0, 42.0, 40.0, 38.0, 36.0, 34.0, 32.0,
     32.0, 28.0, 29.0, 31.0, 71.0, 76.0, 76.0, 58.0,
 )
-"""Mendeleev static dipole polarizabilities in bohr³, indexed by atomic number minus one."""
+"""Static dipole polarizabilities in bohr³, indexed by atomic number minus one.
+
+The values match ``elements.dipole_polarizability`` in Mendeleev 1.2.0 except
+for Ti (100), Ho (156) and Lv (76). The corresponding database values are
+87, 165 and 67 bohr³.
+"""
 # fmt: on
 
 

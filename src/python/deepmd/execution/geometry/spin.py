@@ -10,14 +10,7 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.model.spin_graph import (
-    SiteIndex,
-)
-from deepmd.dpmodel.model.spin_graph import build_site_graph as rank_site_graph
 from deepmd.dpmodel.model.spin_graph import build_spin_graph as expand_spin_graph
-from deepmd.dpmodel.model.spin_graph import (
-    site_selection,
-)
 from deepmd.dpmodel.model.spin_model import (
     SpinModelBase,
 )
@@ -30,6 +23,13 @@ from deepmd.dpmodel.neighbor.graph.builder import (
 from deepmd.dpmodel.neighbor.region import (
     cell_indices,
 )
+from deepmd.dpmodel.neighbor.spin import (
+    SiteIndex,
+)
+from deepmd.dpmodel.neighbor.spin import build_site_graph as rank_site_graph
+from deepmd.dpmodel.neighbor.spin import (
+    site_selection,
+)
 from deepmd.execution.geometry.batch import (
     SiteBatchGraph,
 )
@@ -40,9 +40,6 @@ from deepmd.execution.geometry.derivatives import (
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import (
         PairExcludeMask,
-    )
-    from deepmd.execution.bindings.models import (
-        SpinModel,
     )
 
 
@@ -110,7 +107,7 @@ def project_site_geometry(
 
 @torch.no_grad()
 def build_spin_graph(
-    model: "SpinModel",
+    model: SpinModelBase,
     coord: torch.Tensor,
     atype: torch.Tensor,
     spin: torch.Tensor,

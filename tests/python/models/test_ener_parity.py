@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
+from collections.abc import (
+    Callable,
+)
 from typing import (
     Any,
     ClassVar,
@@ -10,7 +13,6 @@ import numpy as np
 from deepmd.config.arguments.model import (
     model_args,
 )
-from deepmd.config.factory import get_model as get_model_dp
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -32,12 +34,14 @@ from ..support.model_parity import (
     ModelTest,
     StandardModelAPITest,
     StandardModelStatTest,
-    _water_inputs,
+    dpa3_descriptor_config,
     standard_model_config,
+)
+from ..support.parameterized import (
+    parameterized_cases,
 )
 from ..support.serialization import (
     INSTALLED_TORCH,
-    parameterized_cases,
 )
 
 if INSTALLED_TORCH:
@@ -47,13 +51,6 @@ if INSTALLED_TORCH:
     )
 else:
     EnergyModelTorch = None
-
-
-ENER_CHG_SPIN_EBD_FPARAM_CURATED_CASES = (
-    ("no_chg_spin",),
-    ("explicit_chg_spin",),
-    ("default_chg_spin",),
-)
 
 
 class EnergyCase(ModelTest):
@@ -108,8 +105,7 @@ class TestEnerExternalNeighbors(EnergyCase, unittest.TestCase):
             GraphInputs,
         )
 
-        # Keep each periodic image on its own row until derivatives are taken.
-        # Only local centers contribute to the differentiated frame energy.
+        # Each image has its own row, but only local centers contribute energy.
         nloc = self.atype.shape[1]
         nall = self.neighbors.types.shape[1]
         images = FixedNeighbors(
@@ -124,7 +120,7 @@ class TestEnerExternalNeighbors(EnergyCase, unittest.TestCase):
         )
         graph, types = images.graph(model.atomic_model, to_torch_tensor)
         inputs = GraphInputs.from_graph(graph, types, n_local=types.new_tensor([nloc]))
-        result = inputs.evaluate(model, {}, do_atomic_virial=True)
+        result = inputs.evaluate(model, {}, request=frozenset(self.output_keys))
         output = {name: to_numpy_array(value) for name, value in result.items()}
         output["atom_energy"] = output["atom_energy"][None, :nloc]
         return output
@@ -177,86 +173,53 @@ class TestEnerComputeOrLoadStat(_EnerHead, StandardModelStatTest, unittest.TestC
     """Check DPA3 statistics with the ener fitting network."""
 
 
-@parameterized_cases(*ENER_CHG_SPIN_EBD_FPARAM_CURATED_CASES)
-@unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
-class TestEnerChgSpinEbdFparam(unittest.TestCase):
-    """Check DPA3 predictions with absent, explicit and default charge and spin."""
+@parameterized_cases((True,), (False,))
+class TestEnerChargeSpin(ModelTest, unittest.TestCase):
+    """Compare both readers on the same weights and electronic conditions."""
+
+    dp_class = EnergyModelDP
+    torch_class = EnergyModelTorch
+    args = model_args()
 
     def setUp(self) -> None:
-        (self.cs_mode,) = self.param
-
-        add_chg_spin_ebd = self.cs_mode != "no_chg_spin"
-        fitting_cfg: dict[str, Any] = {
-            "neuron": [10, 10],
-            "precision": "float64",
-            "seed": 1,
+        super().setUp()
+        (self.conditioned,) = self.param
+        descriptor = dpa3_descriptor_config()
+        descriptor["add_chg_spin_ebd"] = self.conditioned
+        if self.conditioned:
+            descriptor["default_chg_spin"] = [5.0, 1.0]
+        self.data = {
+            "type_map": ["O", "H"],
+            "descriptor": descriptor,
+            "fitting_net": {"neuron": [10, 10], "precision": "float64", "seed": 1},
         }
-        descriptor_cfg: dict[str, Any] = {
-            "type": "dpa3",
-            "repflow": {
-                "n_dim": 20,
-                "e_dim": 10,
-                "a_dim": 8,
-                "nlayers": 3,
-                "e_rcut": 6.0,
-                "e_rcut_smth": 5.0,
-                "e_sel": 10,
-                "a_rcut": 4.0,
-                "a_rcut_smth": 3.5,
-                "a_sel": 8,
-                "axis_neuron": 4,
-                "update_angle": True,
-                "update_style": "res_residual",
-                "update_residual": 0.1,
-                "update_residual_init": "const",
-            },
-            "precision": "float64",
-            "seed": 1,
-            "add_chg_spin_ebd": add_chg_spin_ebd,
-        }
-        if self.cs_mode == "default_chg_spin":
-            descriptor_cfg["default_chg_spin"] = [5.0, 1.0]
 
-        data = model_args().normalize_value(
-            {
-                "type_map": ["O", "H"],
-                "descriptor": descriptor_cfg,
-                "fitting_net": fitting_cfg,
-            },
-            trim_pattern="_*",
+    def eval_dp(self, model: Any) -> dict:
+        return self._predictions(model, np.asarray)
+
+    def eval_torch(self, model: Any) -> dict:
+        return self._predictions(
+            model, to_torch_tensor, request=frozenset(self.output_keys)
         )
 
-        self.dp_model = get_model_dp(data)
-        serialized = self.dp_model.serialize()
-        self.torch_model = EnergyModelTorch.deserialize(serialized)
+    def _predictions(self, model: Any, convert: Callable, **options: Any) -> dict:
+        inputs = tuple(convert(x) for x in (self.coords, self.atype, self.box))
 
-        self.coords, self.atype, self.box = _water_inputs()
-        if self.cs_mode == "explicit_chg_spin":
-            self.charge_spin_np = np.array([[5, 1]], dtype=GLOBAL_NP_FLOAT_PRECISION)
-        else:
-            self.charge_spin_np = None
+        def evaluate(condition: list[float] | None = None) -> dict:
+            fields = {}
+            if condition is not None:
+                fields["charge_spin"] = convert(
+                    np.array([condition], dtype=GLOBAL_NP_FLOAT_PRECISION)
+                )
+            result = model(*inputs, **fields, **options)
+            return {key: to_numpy_array(result[key]) for key in self.output_keys}
 
-    def test_forward_consistency(self) -> None:
-        dp_ret = self.dp_model(
-            self.coords, self.atype, box=self.box, charge_spin=self.charge_spin_np
+        default = evaluate()
+        if not self.conditioned:
+            return default
+        self._compare(default, evaluate([5.0, 1.0]))
+        changed = evaluate([1.0, 2.0])
+        assert not np.allclose(
+            default["energy"], changed["energy"], rtol=1e-10, atol=1e-10
         )
-        coord_t = to_torch_tensor(self.coords)
-        coord_t.requires_grad_(True)
-        pe_ret = {
-            k: v.detach().cpu().numpy()
-            for k, v in self.torch_model(
-                coord_t,
-                to_torch_tensor(self.atype),
-                box=to_torch_tensor(self.box),
-                charge_spin=to_torch_tensor(self.charge_spin_np),
-                do_atomic_virial=True,
-            ).items()
-        }
-        for key in ("energy", "atom_energy"):
-            np.testing.assert_allclose(
-                dp_ret[key],
-                pe_ret[key],
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"dp vs torch mismatch in {key} (mode={self.cs_mode})",
-            )
+        return {key: (default[key], changed[key]) for key in self.output_keys}

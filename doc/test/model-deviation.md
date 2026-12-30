@@ -10,7 +10,9 @@ From the `water` directory of the {ref}`water example <water-example>`, use the 
 dp model-devi -m model.ckpt-1.pt model.ckpt-2.pt -s datasets/water/tiny -o spread.out --atomic
 ```
 
-Use `-m` to list energy models with the same type map. For a multi-task checkpoint, [export each selected task](../freeze/freeze.md) first. If the models require frame or atom parameters, include them in the [system](../data/system.md). Use a fresh output filename for each comparison because the command appends results.
+Use `-m` to list energy models with the same type map. For a multi-task checkpoint, [export each selected task](../freeze/freeze.md) first. Use a fresh output filename for each comparison because the command appends results.
+
+Use a NumPy or HDF5 [system](../data/system.md) with the same [input fields](../inference/python.md#supply-model-conditions) for every model. Supply any required frame parameters, atomic parameters, charge and multiplicity, or magnetic moments. For spin models, the force columns describe spatial forces only.
 
 The example produces two data rows in `spread.out`. The first eight columns have fixed meanings. With `--atomic`, another 192 columns give force deviations in atom order.
 

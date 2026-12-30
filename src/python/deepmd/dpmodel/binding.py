@@ -10,9 +10,6 @@ from types import (
 from typing import (
     TYPE_CHECKING,
     Any,
-)
-
-from typing_extensions import (
     Self,
 )
 
@@ -38,7 +35,7 @@ class AtomicComponent(PluginVariant, PluginRegistry):
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Self:
         if cls is cls._registry_owner:
-            cls = cls.get_class_by_type(j_get_type(kwargs, cls.__name__))
+            cls = cls.get_class_by_type(j_get_type(kwargs, cls._registry_name))
         return object.__new__(cls)
 
     @classmethod
@@ -55,6 +52,14 @@ class AtomicComponent(PluginVariant, PluginRegistry):
     def has_expert_router(self) -> bool:
         """Whether a learned router combines experts for each condition."""
         return False
+
+    def router_reads_state(self) -> bool:
+        """Whether routing depends on the electronic state of the frame."""
+        return False
+
+    def slot_elements(self) -> list[str] | None:
+        """Return elements in slot order, or None without element increments."""
+        return None
 
     def merge_experts(self, scenario: "ExpertScenario") -> Self:
         """Fold task and expert increments into the weights for one scenario.

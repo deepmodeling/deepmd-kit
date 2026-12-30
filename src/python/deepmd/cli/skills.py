@@ -91,10 +91,7 @@ def _copy_example(name: str) -> str:
         shutil.copytree(source, destination)
     else:
         # Editable installs share the source distribution's selection.
-        if sys.version_info >= (3, 11):
-            import tomllib
-        else:
-            import tomli as tomllib
+        import tomllib
 
         with (source.parent / "pyproject.toml").open("rb") as stream:
             build = tomllib.load(stream)["tool"]["scikit-build"]
@@ -120,14 +117,3 @@ def _run(args: argparse.Namespace) -> None:
         sys.stderr.write(f"dp skills: {exc}\n")
         raise SystemExit(2) from exc
     sys.stdout.write(content)
-
-
-def workflow_help(name: str) -> str:
-    """Point help readers to an available, version-matched workflow guide."""
-    try:
-        available = resource("_skills").joinpath(name, "SKILL.md").is_file()
-    except (ValueError, OSError):
-        return ""
-    if not available:
-        return ""
-    return f"Read the workflow guide with 'dp skills read {name}'."

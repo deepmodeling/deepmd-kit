@@ -15,20 +15,16 @@ from typing import (
 
 import torch
 
+from deepmd.cache import (
+    BoundedCache,
+)
 from deepmd.dpmodel.neighbor.graph import (
     PME_MESH,
     flatten_topologies,
 )
-from deepmd.execution.programs.compat import (
-    apply_global_compile_patches,
-    build_inductor_compile_options,
-)
 from deepmd.execution.programs.fx import (
     differentiable_graph,
     graph_decompositions,
-)
-from deepmd.execution.runtime.cache import (
-    BoundedCache,
 )
 from deepmd.execution.runtime.precision import (
     training_dtype,
@@ -158,28 +154,36 @@ class _SplitHessian(torch.nn.Module):
 
 def compile_lower(
     traced_lower: torch.fx.GraphModule,
-    compile_opts: dict[str, Any] | None,
-    extra_options: dict[str, Any] | None = None,
     *,
+    device: torch.device,
+    training: bool,
     direction_arg: int | None = None,
 ) -> torch.nn.Module:
     """Compile a traced lower with differentiable geometry and dynamic strides."""
+    from deepmd.execution.programs.compat import (
+        configure_inductor,
+    )
+
     traced_lower = differentiable_graph(traced_lower)
-
-    # Keep eager imports independent of process-global patches and install
-    # them before Dynamo and Inductor read their configuration.
-    apply_global_compile_patches()
-
-    inductor_options = build_inductor_compile_options(inference=False)
-    if direction_arg is not None and "triton.persistent_reductions" in inductor_options:
+    inductor_options = configure_inductor()
+    if direction_arg is not None:
         # Reductions over the direction axis gather through atom indices.
         # A tiled reduction can issue out-of-range indirect loads on its
         # partial tile. Persistent kernels keep the short reduction intact.
         inductor_options["triton.persistent_reductions"] = True
-    if extra_options:
-        inductor_options.update(extra_options)
-    if compile_opts:
-        inductor_options.update(compile_opts)
+    # Dynamic edge-to-frame reductions use scalar indices that Inductor's
+    # CPU vectorizer cannot lower as a vector scatter.
+    inductor_options["cpp.simdlen"] = 0
+    if device.type == "cpu":
+        if training:
+            # Peak-memory scheduling can read a node gradient after its zero
+            # fill but before index_add accumulates the edge contributions.
+            inductor_options["reorder_for_peak_memory"] = False
+        if direction_arg is not None:
+            # With a fixed single thread, CPU Inductor can fuse the read of a
+            # batched scatter result with its zero fill, before the accumulation.
+            # Dynamic threading keeps scatter-add as an ordered ATen reduction.
+            inductor_options["cpp.dynamic_threads"] = True
 
     if direction_arg is not None and any(
         node.meta.get("unbacked_bindings") for node in traced_lower.graph.nodes
@@ -202,11 +206,7 @@ def compile_lower(
 class CompiledRegion:
     """Compile the differentiable part of one task adjoining a CUDA descriptor."""
 
-    def __init__(
-        self, model: torch.nn.Module, compile_opts: dict[str, Any] | None = None
-    ) -> None:
-        self.model = model
-        self.compile_opts = compile_opts
+    def __init__(self) -> None:
         self._graphs: BoundedCache[tuple, torch.nn.Module] = BoundedCache()
         self._readout: torch.nn.Module | None = None
         self._slots: list[tuple[str, torch.nn.Module, str]] = []
@@ -236,7 +236,9 @@ class CompiledRegion:
         """Release compiled training graphs at the precision boundary."""
         self._graphs.clear()
 
-    def trace(self, fn: Callable, *sample: torch.Tensor | None) -> torch.nn.Module:
+    def trace(
+        self, fn: Callable, first: torch.Tensor, *sample: torch.Tensor | None
+    ) -> torch.nn.Module:
         """Trace symbolic batch axes and explicit tensor state."""
         from torch.fx.experimental.proxy_tensor import (
             make_fx,
@@ -247,8 +249,8 @@ class CompiledRegion:
             tracing_mode="symbolic",
             _allow_non_fake_inputs=True,
             decomposition_table=graph_decompositions(),
-        )(*sample)
-        return compile_lower(traced, self.compile_opts, {"cpp.simdlen": 0})
+        )(first, *sample)
+        return compile_lower(traced, device=first.device, training=True)
 
     def run(
         self,
@@ -262,11 +264,15 @@ class CompiledRegion:
             config,
         )
 
+        from deepmd.execution.programs.compat import (
+            live_graph_tracing,
+        )
+
         key = first.device, trace_precision(first.device), key
         graph = self._graphs.get(key)
         # AOTAutograd may specialize lazily. A retained long-range pullback
         # needs each of its saved tensors for every subsequent invocation.
-        with config.patch(donated_buffer=False):
+        with live_graph_tracing, config.patch(donated_buffer=False):
             if graph is not None:
                 return graph(first, *inputs)
             graph = trace()

@@ -30,6 +30,9 @@ from deepmd.data.lmdb.fields import (
 from deepmd.data.lmdb.reader import (
     LmdbDataReader,
 )
+from deepmd.data.lmdb.system import (
+    LmdbDataSystem,
+)
 from deepmd.data.lmdb.validation import (
     LmdbTestData,
     LmdbTestDataNlocView,
@@ -46,13 +49,20 @@ from ....cases.data.lmdb import (
     _create_mixed_nloc_lmdb,
     _make_frame,
 )
+from ...support.sampling import preserve_data_rng as preserve_data_rng
+
+pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 
 def test_validation_frames_by_atom_count(tmp_path: Path) -> None:
     path = _create_mixed_nloc_lmdb(str(tmp_path / "mixed"))
     data = LmdbTestData(path, type_map=["O", "H"], shuffle_test=False)
-    data.add("energy", 1, high_prec=True)
-    data.add("force", 3, atomic=True)
+    data.add_data_requirements(
+        [
+            DataRequirementItem("energy", 1, high_prec=True),
+            DataRequirementItem("force", 3, atomic=True),
+        ]
+    )
     assert set(data.nloc_groups) == {6, 9, 12}
     for nloc, size in ((6, 4), (9, 4), (12, 2)):
         batch = LmdbTestDataNlocView(data, nloc).get_test()
@@ -83,14 +93,10 @@ def test_validation_frames_by_atom_count(tmp_path: Path) -> None:
 
 def test_test_data_shuffle_uses_global_seed(tmp_path: Path) -> None:
     path = _create_mixed_nloc_lmdb(str(tmp_path / "shuffled"))
-    previous = dp_random.get_state()
-    try:
-        dp_random.seed(123)
-        first = LmdbTestData(path, ["O", "H"], shuffle_test=True)
-        dp_random.seed(123)
-        second = LmdbTestData(path, ["O", "H"], shuffle_test=True)
-    finally:
-        dp_random.set_state(previous)
+    dp_random.seed(123)
+    first = LmdbTestData(path, ["O", "H"], shuffle_test=True)
+    dp_random.seed(123)
+    second = LmdbTestData(path, ["O", "H"], shuffle_test=True)
     assert first.nloc_groups.keys() == second.nloc_groups.keys()
     assert not np.array_equal(first.nloc_groups[6], np.arange(4))
     for nloc, indices in first.nloc_groups.items():
@@ -128,7 +134,7 @@ def test_probe_uses_batch_precision(tmp_path: Path) -> None:
         (np.float32, False),
         (np.float64, True),
     ]:
-        data.add("box", 9, dtype=dtype)
+        data.add_data_requirements([DataRequirementItem("box", 9, dtype=dtype)])
         assert data.pbc == periodic
         assert data.get_test()["box"].dtype == dtype
 
@@ -184,9 +190,13 @@ def test_optional_hessian_runs_follow_selected_frames(tmp_path: Path) -> None:
                 frame["fparam"] = frame["energies"]
             txn.put(format(index, "012d").encode(), msgpack.packb(frame))
     data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
-    data.add("hessian", 1, must=False, special_shape="hessian")
-    data.add("force", 3, atomic=True, must=False)
-    data.add("fparam", 1, must=False)
+    data.add_data_requirements(
+        [
+            DataRequirementItem("hessian", 1, special_shape="hessian"),
+            DataRequirementItem("force", 3, atomic=True),
+            DataRequirementItem("fparam", 1),
+        ]
+    )
     view = LmdbTestDataNlocView(data, 2, [5, 5, 4, 3, 2, 1, 6, 0])
     with mock.patch.object(
         validation, "decode_lmdb_frame", wraps=decode_lmdb_frame
@@ -235,13 +245,21 @@ def test_frame_major_runs_use_the_selected_grid_extent(tmp_path: Path) -> None:
             }
             txn.put(format(index, "012d").encode(), msgpack.packb(frame))
     data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
-    data.add("grid", 3, must=True, special_shape="frame_major")
+    data.add_data_requirements(
+        [DataRequirementItem("grid", 3, must=True, special_shape="frame_major")]
+    )
+    energy = LmdbTestDataNlocView(data, 2).for_evaluation(
+        [DataRequirementItem("energy", 1)]
+    )
+    (chunk,) = energy.iter_test(chunk_atoms=10)
+    assert chunk["energy"].shape == (5, 1)
+    assert "density" not in chunk and "grid" not in chunk
     grids = [chunk["grid"] for chunk in data.iter_test(chunk_atoms=10)]
     assert [g.shape for g in grids] == [(2, 15), (1, 15), (1, 18), (1, 18)]
     np.testing.assert_array_equal(np.concatenate([g[:, 0] for g in grids]), range(5))
 
     with closing(LmdbDataReader(path, ["O", "H"], batch_size=2)) as reader:
-        reader.add_data_requirement(
+        reader.add_data_requirements(
             [
                 DataRequirementItem(key, width, must=True, special_shape="frame_major")
                 for key, width in (("grid", 3), ("density", 1))
@@ -253,3 +271,162 @@ def test_frame_major_runs_use_the_selected_grid_extent(tmp_path: Path) -> None:
         np.testing.assert_array_equal(batch["density"][:, 0, 0], [1, 0])
         with pytest.raises(ValueError, match="inconsistent extents"):
             reader.decode_batch([4])
+
+
+def test_missing_structure_names_original_frame(tmp_path: Path) -> None:
+    path = _create_lmdb(str(tmp_path / "incomplete"), nframes=3)
+    with lmdb.open(path) as env, env.begin(write=True) as txn:
+        for index, key in enumerate(("coords", "atom_types"), start=1):
+            frame = _make_frame(seed=index)
+            del frame[key]
+            txn.put(f"{index:012d}".encode(), msgpack.packb(frame))
+    data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
+    for index, key in enumerate(("coord", "atype"), start=1):
+        with pytest.raises(ValueError, match=f"{key}.*frame {index}.*incomplete"):
+            data.get_test_by_indices([0, index])
+
+
+def test_missing_frame_keys_diagnostics_distinguish_labels_and_zeros(
+    tmp_path: Path,
+) -> None:
+    """Training and validation share missing-key errors without undercounting."""
+    path = _create_lmdb(str(tmp_path / "mixed_missing.lmdb"), nframes=4, natoms=6)
+    with lmdb.open(path) as env, env.begin(write=True) as txn:
+        meta = msgpack.unpackb(txn.get(b"__metadata__"), raw=False)
+        meta["frame_nlocs"] = [6] * 4
+        txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+
+        zero_frame = _make_frame(natoms=6, seed=0)
+        zero_frame["energies"]["data"] = np.array([0.0], dtype=np.float64).tobytes()
+        zero_frame["forces"]["data"] = np.zeros((6, 3), dtype=np.float64).tobytes()
+        txn.put(b"000000000000", msgpack.packb(zero_frame, use_bin_type=True))
+
+        no_energy = _make_frame(natoms=6, seed=1)
+        del no_energy["energies"]
+        txn.put(b"000000000001", msgpack.packb(no_energy, use_bin_type=True))
+
+        masked_force = _make_frame(natoms=6, seed=2)
+        masked_force["energies"]["data"] = np.array([-5.0], dtype=np.float64).tobytes()
+        masked_force["find_force"] = 0.0
+        txn.put(b"000000000002", msgpack.packb(masked_force, use_bin_type=True))
+
+        # Remove frame 3 entirely to separate missing records from missing labels.
+        txn.delete(b"000000000003")
+
+    optional_reqs = [
+        DataRequirementItem("energy", 1, high_prec=True, default=7.0),
+        DataRequirementItem("force", 3, atomic=True, default=9.0),
+    ]
+    missing_pattern = (
+        r"LMDB frame 3 \(key '000000000003'\) not found in '.*mixed_missing\.lmdb'"
+    )
+
+    with closing(LmdbDataReader(path, ["O", "H"], batch_size=4)) as reader:
+        reader.add_data_requirements(optional_reqs, select_fields=True)
+        with pytest.raises(IndexError, match=missing_pattern):
+            reader[3]
+        train_readable = reader.decode_batch([0, 1, 2])
+        val_from_reader = reader.test_data()
+        val_readable = val_from_reader.get_test_by_indices([0, 1, 2])
+
+        for batch in (train_readable, val_readable):
+            np.testing.assert_array_equal(batch["find_energy"], [1.0, 0.0, 1.0])
+            np.testing.assert_array_equal(batch["find_force"], [1.0, 1.0, 0.0])
+            np.testing.assert_array_equal(batch["energy"].ravel(), [0.0, 7.0, -5.0])
+            force = batch["force"].reshape(3, 6, 3)
+            np.testing.assert_array_equal(force[0], 0.0)
+            np.testing.assert_array_equal(force[2], 9.0)
+
+        # Validation keeps independent short-lived transactions across yields.
+        stream = val_from_reader.iter_test(chunk_atoms=6, frame_indices=[0, 1, 2])
+        first_chunk = next(stream)
+        assert first_chunk["find_energy"] == 1.0
+        assert first_chunk["energy"].item() == 0.0
+        assert reader.decode_batch([0, 2])["coord"].shape == (2, 6, 3)
+        with mock.patch.object(reader, "_transaction", side_effect=AssertionError):
+            rest = list(stream)
+        assert [len(chunk["type"]) for chunk in rest] == [1, 1]
+        assert rest[0]["find_energy"] == 0.0
+        assert rest[1]["find_force"] == 0.0
+
+        # Both training and validation report missing records consistently.
+        with pytest.raises(IndexError, match=missing_pattern):
+            reader.decode_batch([0, 3])
+        with pytest.raises(IndexError, match=missing_pattern):
+            val_from_reader.get_test()
+        with pytest.raises(IndexError, match=missing_pattern):
+            list(val_from_reader.iter_test(chunk_atoms=6))
+        with pytest.raises(IndexError, match=missing_pattern):
+            val_from_reader.get_test_by_indices([0, 3])
+        with pytest.raises(IndexError, match=missing_pattern):
+            val_from_reader.get_test_by_indices([3])
+        (view,) = reader.data_systems
+        with pytest.raises(IndexError, match=missing_pattern):
+            view.get_test()
+        with pytest.raises(IndexError, match=missing_pattern):
+            list(view.iter_test(chunk_atoms=24))
+
+    # Validation stays functional on its own transaction after the reader closes.
+    assert val_from_reader.get_test_by_indices([0, 2])["type"].shape == (2, 6)
+
+    # Worker-pool training batches report the same missing-key diagnostic.
+    with closing(
+        LmdbDataSystem(path, ["O", "H"], batch_size=4, seed=0, num_workers=2)
+    ) as data_system:
+        data_system.add_data_requirements(optional_reqs)
+        with pytest.raises(IndexError, match=missing_pattern):
+            data_system.get_batch()
+
+    # Mandatory labels still accept true zeros while failing on missing labels.
+    direct = LmdbTestData(path, ["O", "H"], shuffle_test=False)
+    with pytest.raises(IndexError, match=missing_pattern):
+        direct.get_test()
+    with pytest.raises(IndexError, match=missing_pattern):
+        list(direct.iter_test(chunk_atoms=6))
+    mandatory_req = [DataRequirementItem("energy", 1, must=True, high_prec=True)]
+    direct.add_data_requirements(mandatory_req)
+    assert direct.get_test_by_indices([0])["energy"].item() == 0.0
+    with pytest.raises(
+        RuntimeError, match=r"energy.*frame 1.*mixed_missing\.lmdb.*field is absent"
+    ):
+        direct.get_test_by_indices([1])
+    with pytest.raises(IndexError, match=missing_pattern):
+        direct.get_test_by_indices([0, 2, 3])
+
+
+@pytest.mark.parametrize("with_table", [True, False])
+def test_missing_first_key_preserves_pbc_probe_and_fails_when_selected(
+    tmp_path: Path, with_table: bool
+) -> None:
+    """A missing first record cannot clear periodicity or disappear from selection."""
+    path = _create_lmdb(str(tmp_path / f"first_missing_{with_table}.lmdb"), nframes=3)
+    with lmdb.open(path) as env, env.begin(write=True) as txn:
+        meta = msgpack.unpackb(txn.get(b"__metadata__"), raw=False)
+        if with_table:
+            meta["frame_nlocs"] = [6, 6, 6]
+        else:
+            meta["system_info"] = {}
+        txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+        txn.delete(b"000000000000")
+
+    missing_pattern = (
+        rf"LMDB frame 0 \(key '000000000000'\) not found in "
+        rf"'.*first_missing_{with_table}\.lmdb'"
+    )
+    data = LmdbTestData(path, ["O", "H"], shuffle_test=False)
+    assert data.pbc
+    assert data.get_test_by_indices([1, 2])["coord"].shape == (2, 18)
+    with pytest.raises(IndexError, match=missing_pattern):
+        data.get_test()
+    with pytest.raises(IndexError, match=missing_pattern):
+        list(data.iter_test(chunk_atoms=18))
+    with pytest.raises(IndexError, match=missing_pattern):
+        data.get_test_by_indices([0, 1])
+
+    with closing(LmdbDataReader(path, ["O", "H"], batch_size=2)) as reader:
+        reader.add_data_requirements(
+            [DataRequirementItem("energy", 1)], select_fields=True
+        )
+        assert reader.decode_batch([1, 2])["coord"].shape == (2, 6, 3)
+        with pytest.raises(IndexError, match=missing_pattern):
+            reader.decode_batch([0, 1])

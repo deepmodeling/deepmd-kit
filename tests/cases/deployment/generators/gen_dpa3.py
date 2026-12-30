@@ -5,6 +5,9 @@
 import copy
 import os
 
+from ...models.dpa3 import (
+    deployment_config,
+)
 from ...paths import (
     model_dir,
 )
@@ -16,37 +19,6 @@ from .gen_common import (
 )
 
 
-def dpa3_config() -> dict:
-    """Return the two-layer DPA3 configuration shared with charge-spin tests."""
-    return {
-        "type_map": ["O", "H"],
-        "descriptor": {
-            "type": "dpa3",
-            "repflow": {
-                "n_dim": 8,
-                "e_dim": 5,
-                "a_dim": 4,
-                "nlayers": 2,
-                "e_rcut": 6.0,
-                "e_rcut_smth": 2.0,
-                "e_sel": 30,
-                "a_rcut": 4.0,
-                "a_rcut_smth": 2.0,
-                "a_sel": 20,
-                "axis_neuron": 4,
-                "update_angle": True,
-                "update_style": "res_residual",
-                "update_residual_init": "const",
-                "smooth_edge_update": True,
-            },
-            "concat_output_tebd": True,
-            "precision": "float64",
-            "seed": 1,
-        },
-        "fitting_net": {"neuron": [5, 5, 5], "resnet_dt": True, "seed": 1},
-    }
-
-
 def main() -> None:
     prepare_runtime()
 
@@ -55,7 +27,7 @@ def main() -> None:
     )
 
     base_dir = model_dir(create=True)
-    config = dpa3_config()
+    config = deployment_config()
 
     pt2_path = os.path.join(base_dir, "deeppot_dpa3.pt2")
     print(f"Exporting to {pt2_path} ...")  # noqa: T201

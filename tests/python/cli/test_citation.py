@@ -28,12 +28,35 @@ def test_composition_references_only_active_components() -> None:
         == model_citation_keys({"type": "dpa4"})
         == ["Li_2026_DPA4"]
     )
-    compact = {"descriptor": {"type": "dpa4c"}}
-    assert model_citation_keys(compact) == ["Li_2026_DPA4C"]
+    virtual = {
+        "type": "spin_ener",
+        "backbone_model": {"descriptor": {"type": "dpa2"}},
+    }
+    assert model_citation_keys(virtual) == [
+        "Zhang_npjComputMater_2024_v10_p293",
+        "Yang_PhysRevB_2024_v110_p64427",
+    ]
+    compact = {
+        "type": "linear",
+        "models": [
+            {"descriptor": {"type": "dpa4c"}},
+            {"type": "inner_potential", "mode": "NLH"},
+        ],
+    }
+    assert model_citation_keys(compact) == [
+        "Li_2026_DPA4C",
+        "Nordlund_PhysRevA_2025_v111_p32818",
+        "Nordlund_PhysRevA_2025_v112_p59901",
+        "Nordlund_Zenodo_2024_v1",
+    ]
+    assert model_citation_keys({"descriptor": {"type": "unimol"}}) == [
+        "Zhou_ICLR_2023_UniMol"
+    ]
 
 
-def test_shared_components_keep_first_use_order() -> None:
-    """Shared and inline descriptors contribute each applicable reference once."""
+@pytest.mark.parametrize("angular", ["se_t", "se_e3"])
+def test_shared_components_keep_first_use_order(angular: str) -> None:
+    """Historical shared_dict records retain citation order across aliases."""
     config = {
         "type": "linear_ener",
         "shared_dict": {
@@ -41,7 +64,7 @@ def test_shared_components_keep_first_use_order() -> None:
             "unused": {"type": "dpa2"},
         },
         "models": [
-            {"descriptor": {"type": "hybrid", "list": ["radial", {"type": "se_e3"}]}},
+            {"descriptor": {"type": "hybrid", "list": ["radial", {"type": angular}]}},
             {"descriptor": "radial:1", "fitting_net": {"numb_fparam": 1}},
         ],
     }
@@ -53,7 +76,7 @@ def test_shared_components_keep_first_use_order() -> None:
     ]
 
 
-def test_freeze_reports_the_selected_papers_once(
+def test_log_citations_deduplicates_selected_papers(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A serialized property model identifies its descriptor and fitting papers."""
@@ -71,7 +94,10 @@ def test_freeze_reports_the_selected_papers_once(
     entries = bibliography()
     for key in (SOFTWARE_KEY, *keys):
         assert message.count(entries[key].strip()) == 1
-    for key, entry in entries.items():
+
+
+def test_bibliography_entries() -> None:
+    for key, entry in bibliography().items():
         header, bibtex = entry.split("\n\n", 1)
         assert "\n" not in header and "https://" in header
         assert f"{{{key}," in bibtex and bibtex.rstrip().endswith("}")

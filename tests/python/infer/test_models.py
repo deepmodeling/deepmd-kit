@@ -12,14 +12,12 @@ from deepmd.infer import (
 from ...cases.deployment.case import (
     get_cases,
 )
-from ..support.serialization import (
-    INSTALLED_TORCH,
+from ..support.parameterized import (
     parameterized_cases,
 )
-
-# The parameterized water reference has a measured fp64 difference of
-# 1.8e-8. The unconditioned model agrees to machine precision.
-_PLACES = {"se_e2_a": 12, "fparam_aparam": 7}
+from ..support.serialization import (
+    INSTALLED_TORCH,
+)
 
 
 @unittest.skipUnless(INSTALLED_TORCH, "Exported inference requires Torch")
@@ -29,10 +27,11 @@ class DeepPotTestMixin:
     @classmethod
     def setUpClass(cls) -> None:
         cls.extension, cls.external = cls.param
-        cls.places = _PLACES[cls.key]
         cls.case = get_cases()[cls.key]
+        cls.places = cls.case.places
         cls.model_name = cls.case.get_model(cls.extension)
         cls.dp = DeepEval(cls.model_name, neighbor_list=cls._neighbor_list())
+        cls.addClassCleanup(cls.dp.close)
 
     @classmethod
     def _neighbor_list(cls) -> ase.neighborlist.NewPrimitiveNeighborList | None:
@@ -41,10 +40,6 @@ class DeepPotTestMixin:
                 cutoffs=cls.case.rcut, bothways=True
             )
         return None
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.dp.close()
 
     def test_attrs(self) -> None:
         assert isinstance(self.dp, DeepPot)
@@ -65,34 +60,48 @@ class DeepPotTestMixin:
                 self.case.model_def_script, self.dp.get_model_def_script()
             )
 
-    def test_1frame(self) -> None:
-        """Check total and per-atom values for every reference geometry."""
-        for ii, result in enumerate(self.case.results):
-            expected = (
+    def test_predictions(self) -> None:
+        """Keep every frame and atom in order under shared input conditions."""
+        for index, result in enumerate(self.case.results):
+            params = {"fparam": result.fparam, "aparam": result.aparam}
+            first = (
                 result.energy,
                 result.force,
                 result.virial,
                 result.atomic_energy,
                 result.atomic_virial,
             )
-            for atomic in (False, True):
-                outputs = self.dp.eval(
-                    result.coord,
-                    result.box,
-                    result.atype,
-                    atomic=atomic,
-                    fparam=result.fparam,
-                    aparam=result.aparam,
+            shifted = result.coord.copy()
+            shifted[0, 0] += 0.05
+            second = self.dp.eval(
+                shifted, result.box, result.atype, atomic=True, **params
+            )
+            assert not np.allclose(
+                first[1], second[1][0], rtol=0, atol=10**-self.places
+            )
+            for frames, atomic in ((1, False), (1, True), (2, True)):
+                coords = np.stack((result.coord, shifted))[:frames]
+                cells = (
+                    None
+                    if result.box is None
+                    else np.repeat(result.box[None], frames, axis=0)
                 )
-                size = 5 if atomic else 3
-                for index, reference in enumerate(expected[:size]):
-                    actual = outputs[index]
-                    self.assertEqual(actual.shape, (1, *reference.shape))
+                outputs = self.dp.eval(
+                    coords, cells, result.atype, atomic=atomic, **params
+                )
+                expected = tuple(
+                    np.concatenate((reference[None], other))[:frames]
+                    for reference, other in zip(first, second, strict=True)
+                )
+                if not atomic:
+                    expected = expected[:3]
+                for actual, reference in zip(outputs, expected, strict=True):
+                    self.assertEqual(actual.shape, reference.shape)
                     np.testing.assert_almost_equal(
-                        actual[0],
+                        actual,
                         reference,
                         self.places,
-                        err_msg=f"Result {ii}, atomic={atomic}, output {index}",
+                        err_msg=f"Result {index}, frames={frames}, atomic={atomic}",
                     )
 
             # Repeated feature requests must not change the loaded model.
@@ -111,37 +120,8 @@ class DeepPotTestMixin:
                         aparam=result.aparam,
                     )
                     np.testing.assert_almost_equal(
-                        actual.ravel(), feature.ravel(), self.places
+                        actual.ravel(), feature.ravel(), self.case.feature_places
                     )
-
-    def test_2frame_atm(self) -> None:
-        for ii, result in enumerate(self.case.results):
-            outputs = self.dp.eval(
-                np.concatenate((result.coord, result.coord)),
-                None
-                if result.box is None
-                else np.concatenate((result.box, result.box)),
-                result.atype,
-                atomic=True,
-                fparam=result.fparam,
-                aparam=result.aparam,
-            )
-            expected = (
-                result.energy,
-                result.force,
-                result.virial,
-                result.atomic_energy,
-                result.atomic_virial,
-            )
-            for index, reference in enumerate(expected):
-                actual = outputs[index]
-                self.assertEqual(actual.shape, (2, *reference.shape))
-                np.testing.assert_almost_equal(
-                    actual,
-                    np.stack((reference, reference)),
-                    self.places,
-                    err_msg=f"Result {ii}, output {index}",
-                )
 
     def test_zero_input(self) -> None:
         nframes = 1
@@ -157,13 +137,11 @@ class DeepPotTestMixin:
                 aparam=np.zeros([0, self.case.dim_aparam], dtype=np.float64)
                 if self.case.dim_aparam
                 else None,
-            )[:3]
-            # check shape of the returns
+            )
             natoms = 0
             self.assertEqual(ee.shape, (nframes, 1))
             self.assertEqual(ff.shape, (nframes, natoms, 3))
             self.assertEqual(vv.shape, (nframes, 9))
-            # check values
             np.testing.assert_almost_equal(ee.ravel(), 0, self.places)
             np.testing.assert_almost_equal(vv.ravel(), 0, self.places)
 

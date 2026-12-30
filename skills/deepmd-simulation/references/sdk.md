@@ -88,14 +88,16 @@ frame. For charge-conditioned models, query `DP_DeepPotGetDimChgSpin`
 and set the charge and multiplicity with `DP_DeepPotSetChargeSpin` in C
 or `set_charge_spin` in C++. A model with the state folded into its tables,
 such as compressed DPA4C, serves one state at a time. Group frames by state
-and call the setter before each change. Only models that read charge and
-multiplicity as runtime inputs accept different per-frame conditions in
-`DP_DeepPotCompute3`.
+and call the setter before each change if the archive can rebuild its
+tables. For a fixed table use only its stored state. Only models that
+read charge and multiplicity as runtime inputs accept different per-frame
+conditions in `DP_DeepPotCompute3`.
 
-Magnetic models use `DeepSpin` with one moment vector per atom, including zeros on
-nonmagnetic atoms. See `dp skills read deepmd-interactions`.
+Magnetic models use `DeepSpin` with one moment vector per atom, including
+zeros on nonmagnetic atoms. For units and conversions, see
+`dp skills read deepmd-interactions references/spin.md`.
 
-## Supply neighbors or device buffers
+## Supply an external neighbor list
 
 `infer_water_nlist.cpp` provides two neighbors per center. With this
 geometry and a 6 Å cutoff no periodic image is in range. In the
@@ -105,12 +107,26 @@ The final zero, `ago`, signals a rebuilt list.
 For an external list, evaluate one frame per call. Keep the center indices,
 counts and neighbor rows alive. Include every candidate within the cutoff,
 even if a model applies a smaller quota. Append any required image atoms
-as ghosts, supply their owner mapping and return ghost force contributions
-to their owners. Use `ago=0` whenever membership or indexing changes.
+as ghosts and supply their owner mapping. Use `ago=0` whenever membership
+or indexing changes.
+
+Allocate every per-atom output for all input rows, including ghosts.
+Complete single-domain graphs already fold periodic images onto owners.
+For bounded or distributed graphs that retain ghost rows, add their
+forces, magnetic forces and atomic virials to their owners exactly once.
+
+If the model uses atomic parameters, supply one row per owned atom.
+Include ghost rows as well if `DP_DeepPotIsAParamNAll(dp)` returns true.
+For `DeepSpin`, query `DP_DeepSpinIsAParamNAll` instead.
+
 To batch frames, let the model build the lists internally. For distributed
 dynamics, see `dp skills read lammps-deepmd`.
 
-For the device interfaces `DP_DPA4ComputeCanonicalGraphGPU2` and
+## Supply a graph in GPU memory
+
+If your application builds the graph in GPU memory, check the graph and
+buffer requirements in `deepmd/c_api.h`. For
+`DP_DPA4ComputeCanonicalGraphGPU2` and
 `DP_DPA4SpinComputeCanonicalGraphGPU2`, passing a null stream waits for
 the current stream before return. With an external stream, keep the
 model and borrowed buffers alive until the submitted work finishes.

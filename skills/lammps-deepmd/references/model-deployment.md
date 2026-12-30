@@ -32,8 +32,7 @@ runtime, LibTorch and any GPU libraries in this job. Check that both
 `ldd` reports resolve all dependencies. A successful `plugin list` only
 confirms registration. The first model load exercises these libraries.
 
-On Linux with LAMMPS 24 March 2022 or later, set `plugin_root` to the
-absolute installation prefix containing
+On Linux set `plugin_root` to the absolute installation prefix containing
 `lib/libdeepmd_lmp.so`. Enable autoload in every job.
 
 ```sh
@@ -49,15 +48,16 @@ printf 'plugin list\n' | lmp -log none
 ```
 
 Expect `pair style plugin deepmd`. Check `deepmd/kk` separately for Kokkos.
-For an older plugin host or to isolate loading errors, disable autoload
-and load the absolute library path before any pair command. The following
-creates an alternative input for the native Linux plugin and the CPU
-example from `dp skills read lammps-deepmd`.
+To isolate loading errors, disable autoload and load the absolute
+library path before any pair command. The native
+Linux example below uses `model.pt2` and `check_water.py` from
+`dp skills read lammps-deepmd`. Run it in `water/`.
 
 ```sh
 (
     unset LAMMPS_PLUGIN_PATH
-    printf 'plugin load "%s/lib/libdeepmd_lmp.so"\nplugin list\ninclude in.check\n' "$plugin_root" > in.explicit
+    printf 'plugin load "%s/lib/libdeepmd_lmp.so"\n' "$plugin_root" > in.explicit
+    printf 'plugin list\ninclude deployment/lammps/in.lammps\n' >> in.explicit
     lmp -var style deepmd -var model model.pt2 -var tag explicit \
         -log explicit.log -in in.explicit > explicit.screen 2>&1
 ) && DEVICE=cpu python check_water.py model.pt2 explicit
@@ -75,22 +75,34 @@ the files prepared by `dp skills read lammps-deepmd`. For a GPU job, use
 the same two `LD_DEBUG` settings on its actual `lmp` command instead.
 
 ```sh
-LD_DEBUG=libs LD_DEBUG_OUTPUT="$PWD/loader" \
+trace=$(mktemp -d)
+LD_DEBUG=libs LD_DEBUG_OUTPUT="$trace/loader" \
     lmp -var style deepmd -var model model.pt2 -var tag trace \
-    -log trace.log -in in.check > trace.screen 2>&1
-grep -E 'calling init: .*(dpplugin|deepmd|liblammps|libmpi\.|libtorch\.)' loader.*
+    -log trace.log -in deployment/lammps/in.lammps > trace.screen 2>&1
+grep -E 'calling init: .*(dpplugin|deepmd|liblammps|libmpi\.|libtorch\.)' "$trace"/loader.*
 ```
 
 Inspect the initialized library paths for the process that opened the model.
 Look for the intended plugin, `libdeepmd_runtime`, `libdeepmd_op_pt`, LibTorch
 and MPI. A split install can have separate plugin and SDK prefixes. Confirm
 they belong to the same build set. Check `trace.screen` for the model name,
-target, cutoff and type count. A CUDA build can load a CPU model.
+target, cutoff and type count. Compare `SDK library path` with the
+loaded SDK directory. A CUDA build can load a CPU model.
+
+Check dependencies with `ldd` on the file that this job loaded.
+
+- For a wheel, set `wheel_lib` to the directory from the entry point and
+  run `ldd "$wheel_lib/libdeepmd_lmpplugin.so"`.
+- For a standalone plugin, follow the `dpplugin.so` link and run
+  `ldd "$plugin_root/lib/libdeepmd_lmp.so"`.
+- For a built-in style, run `ldd "$(command -v lmp)"` if the command
+  resolves to the executable. For a launcher script, inspect the binary
+  it runs. Include the linked LAMMPS library in the check.
 
 | Symptom                                                              | Check first                                                                                                                                                                                                                                                     |
 | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Unknown pair style or missing registration                           | Check the executable and `PLUGIN` package. Use explicit loading to reveal a wrong directory or missing dependency.                                                                                                                                              |
-| Missing library, undefined symbol or duplicate operator registration | Check the initialized paths and `ldd "$plugin_root/lib/libdeepmd_lmp.so"`. Remove stale SDK or wheel overrides from the job environment. Match LibTorch, MPI and the host ABI.                                                                                  |
+| Missing library, undefined symbol or duplicate operator registration | Check the initialized paths and dependencies above. Remove stale SDK or wheel overrides from the job environment. Match LibTorch, MPI and the host ABI.                                                                                                         |
 | Style exists but model cannot load                                   | Check the archive in Python. `LAMMPS_PLUGIN_PATH` locates pair styles. For a separately installed model runtime, set `DP_BACKEND_PLUGIN_PATH` to the directory containing `libdeepmd_runtime.so`. Keep its operators and matching LibTorch on the library path. |
 | Unsupported archive, operator or device                              | Match the model producer, native runtime, device and precision. Regenerate the package from the original checkpoint on the target stack if necessary.                                                                                                           |
 
@@ -105,7 +117,7 @@ Avoid `--single-rank` for a model that exchanges features. Start with
 export DEVICE=cpu OMP_NUM_THREADS=1
 export DP_INTRA_OP_PARALLELISM_THREADS=1 DP_INTER_OP_PARALLELISM_THREADS=1
 mpiexec -n 2 lmp -var style deepmd -var model model.pt2 -var tag cpu2 \
-    -log cpu2.log -in in.check > cpu2.screen 2>&1 &&
+    -log cpu2.log -in deployment/lammps/in.lammps > cpu2.screen 2>&1 &&
 python check_water.py model.pt2 cpu2
 ```
 

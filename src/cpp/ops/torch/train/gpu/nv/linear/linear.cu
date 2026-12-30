@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include "cublaslt_train.cuh"
 #include "dispatch/gpu/nv/device_profile.h"
+#include "math/gpu/nv/linear/cublaslt_train.cuh"
 #include "math/gpu/nv/linear/transpose_planes.cuh"
 #include "train/gpu/nv/program.cuh"
 
@@ -123,13 +123,14 @@ Operands operands_for(
   bool vector = true;
   Index count = 0;
   auto select = [&](Sheet a) -> Copy {
-    if (!a.data || a.packed) {
+    const auto size = Program::packed_size(a.count, !a.data || a.packed);
+    if (!size) {
       return {};
     }
     vector &= !((a.count | a.columns | a.pitch) & 3) &&
               !(reinterpret_cast<uintptr_t>(a.data) & 15);
     auto* dst = buf;
-    buf += (a.count + 7) & ~Index(7);
+    buf += size;
     count += a.count;
     return {a, dst};
   };
@@ -360,16 +361,14 @@ __global__ void order_matrices(const void* x,
                                const void** pointers,
                                const void* residual,
                                OrderLayout layout) {
-  const int q = threadIdx.x;
-  if (q >= dim) {
-    return;
-  }
-  const int l = layout.owner(q);
-  pointers[q] = static_cast<const char*>(x) + q * sx;
-  pointers[dim + q] = static_cast<const char*>(w) + l * sw;
-  pointers[2 * dim + q] = static_cast<char*>(y) + q * sy;
-  if (residual) {
-    pointers[3 * dim + q] = static_cast<const char*>(residual) + q * sy;
+  for (Index q = threadIdx.x; q < dim; q += blockDim.x) {
+    const int l = layout.owner(q);
+    pointers[q] = static_cast<const char*>(x) + q * sx;
+    pointers[dim + q] = static_cast<const char*>(w) + l * sw;
+    pointers[2 * dim + q] = static_cast<char*>(y) + q * sy;
+    if (residual) {
+      pointers[3 * dim + q] = static_cast<const char*>(residual) + q * sy;
+    }
   }
 }
 #endif
@@ -683,21 +682,6 @@ Var Program::prepare_weight(Var w, Index count) {
   return y;
 }
 
-Index Program::weight_bytes() const {
-  WorkspaceArena tape;
-  for (const auto& w : weights_) {
-    tape.take<uint16_t>(w.converted->size());
-  }
-  return tape.peak();
-}
-
-void Program::allocate_weights(WorkspaceArena& tape) {
-  for (const auto& w : weights_) {
-    w.converted->v =
-        reinterpret_cast<float*>(tape.take<uint16_t>(w.converted->size()));
-  }
-}
-
 void Program::pack_weights(Run run) const {
   if (run.pass != Pass::Forward || weights_.empty()) {
     return;
@@ -818,8 +802,8 @@ Var Program::mm_columns(
   auto y = matrix_result(x, w, x->rows, n);
   Var panel = reduced(precision) ? prepare_weight(w, k * w->width) : nullptr;
   if (reduced(precision)) {
-    operands(y,
-             8 + (x->packed() ? 0 : x->rows * k) + (panel ? 0 : k * w->width));
+    operands(y, packed_size(x->rows * k, x->packed()) +
+                    packed_size(k * w->width, panel || w->packed()));
   }
   Contraction op{batch,
                  m,
@@ -860,7 +844,8 @@ Var Program::bmm(Var x,
   auto y = matrix_result(x, w, batch * m, n);
   Var panel = reduced(precision) ? prepare_weight(w, w->size()) : nullptr;
   if (reduced(precision)) {
-    operands(y, 8 + (x->packed() ? 0 : x->size()) + (panel ? 0 : w->size()));
+    operands(y, packed_size(x->size(), x->packed()) +
+                    packed_size(w->size(), panel || w->packed()));
   }
   Contraction op{batch,
                  m,
@@ -896,7 +881,7 @@ Var Program::ffn_compose(Var up, Var left, Var right, Precision precision) {
     b = prepare_weight(left, left->size());
     c = prepare_weight(right, right->size());
     require(a && b && c, "CUDA branches require parameter matrices");
-    operands(output, 8);
+    operands(output, 0);
   }
   const Layout pair{2 * h, 0}, branch{h, 0};
   step(output, [=](Run run) {
@@ -947,8 +932,8 @@ Var Program::angular(
   op.residual = skip;
   Var panel = reduced(precision) ? prepare_weight(w, (l + 1) * k * n) : nullptr;
   if (reduced(precision)) {
-    operands(y, 8 + (x->packed() ? 0 : x->size()) +
-                    (panel || w->packed() ? 0 : (l + 1) * k * n));
+    operands(y, packed_size(x->size(), x->packed()) +
+                    packed_size((l + 1) * k * n, panel || w->packed()));
   }
   const Index pointers = (skip ? 4 : 3) * dim * sizeof(void*) / sizeof(float);
   op.dx_map.plan(*this, precision, w, x->rows, k, n, l + 1, pointers);

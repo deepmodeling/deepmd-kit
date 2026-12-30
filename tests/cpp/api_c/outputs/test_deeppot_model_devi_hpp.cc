@@ -31,10 +31,10 @@ TEST(DeepPotModelDeviHpp, frame_and_atom_parameters) {
   DeepPotModelDevi ensemble(paths);
   PairOutput<double> doubles;
   PairOutput<float> floats;
-  check_pair<InputNlist>(members, ensemble, parameter_frame<double>(), doubles,
-                         1e-10);
-  check_pair<InputNlist>(members, ensemble, parameter_frame<float>(), floats,
-                         1e-4);
+  check_pair<InputNlist>(members, ensemble,
+                         universal::parameter_frame<double>(), doubles, 1e-10);
+  check_pair<InputNlist>(members, ensemble, universal::parameter_frame<float>(),
+                         floats, 1e-4);
 }
 
 TEST(DeepSpinModelDeviHpp, model_order_and_atomic_virials) {

@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Helpers for enhanced per-module export tests.
-
-Provides symbolic tracing, torch.export with dynamic shapes, and .pte
-save/load round-trip verification used by descriptor, fitting, and model
-tests.
-"""
+"""Trace symbolic export programs with dynamic shapes and compare reloaded outputs with eager models."""
 
 from __future__ import (
     annotations,
@@ -141,7 +136,7 @@ def export_save_load_and_compare(
     rtol: float = 0.0,
     atol: float = 1e-12,
     *,
-    extra_inputs: tuple | None = None,
+    extra_inputs: tuple,
 ) -> torch.nn.Module:
     """Compare eager execution with the symbolic trace and the reloaded program.
 
@@ -157,9 +152,8 @@ def export_save_load_and_compare(
         Dynamic shape specs for torch.export.export.
     rtol, atol : float
         Tolerances for torch.testing.assert_close.
-    extra_inputs : tuple, optional
-        Additional dynamic inputs. Rectangular fitting batches default to
-        their first frame. Graphs require a separately constructed batch.
+    extra_inputs : tuple
+        A second batch with different dynamic dimensions.
 
     Returns
     -------
@@ -180,8 +174,6 @@ def export_save_load_and_compare(
         loaded = torch.export.load(f.name).module()
 
     torch.testing.assert_close(loaded(*inputs), eager_outputs, rtol=rtol, atol=atol)
-    if extra_inputs is None:
-        extra_inputs = tuple(t[:1] if t is not None else None for t in inputs)
     torch.testing.assert_close(
         loaded(*extra_inputs), fn(*extra_inputs), rtol=rtol, atol=atol
     )
@@ -297,39 +289,3 @@ def check_graph_export(
         charge_spin=charge_spin,
     )
     return loaded, inputs
-
-
-def make_fitting_dynamic_shapes(
-    has_gr: bool = False,
-    has_fparam: bool = False,
-    has_aparam: bool = False,
-) -> tuple:
-    """Build dynamic shapes for fitting inputs (descriptor, atype[, gr][, fparam][, aparam]).
-
-    Only nframes is marked dynamic. Fitting nets tested in isolation may
-    specialize on nloc during symbolic tracing, making nloc incompatible
-    with dynamic dim specs. In the full model pipeline, nloc comes from
-    the descriptor output and remains dynamic; here we only test nframes.
-
-    Parameters
-    ----------
-    has_gr : bool
-        Whether the fitting takes a gr (rotation matrix) argument.
-    has_fparam : bool
-        Whether the fitting takes fparam.
-    has_aparam : bool
-        Whether the fitting takes aparam.
-    """
-    nframes_dim = torch.export.Dim("nframes", min=1)
-
-    shapes: list = [
-        {0: nframes_dim},  # descriptor: (nframes, nloc, dim_descrpt)
-        {0: nframes_dim},  # atype: (nframes, nloc)
-    ]
-    if has_gr:
-        shapes.append({0: nframes_dim})  # gr: (nframes, nloc, nnei, 3)
-    if has_fparam:
-        shapes.append({0: nframes_dim})  # fparam: (nframes, nfp)
-    if has_aparam:
-        shapes.append({0: nframes_dim})  # aparam: (nframes, nloc, nap)
-    return tuple(shapes)

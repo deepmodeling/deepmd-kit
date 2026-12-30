@@ -806,7 +806,7 @@
     }
   },
   "openmd": {
-    "source": "OpenMD ABACUS PBE PW atomic reference energies in eV; ABACUS_PBE_PW_atom_E0.json, H-Bi (83 elements), ABACUS 3.9.0 !FINAL_ETOT_IS; non-spin-polarized, 100 Ry cutoff, 30 Angstrom cell, Gaussian smearing 0.01 Ry; La uses an accepted unconverged final-step energy",
+    "source": "OpenMD ABACUS PBE PW atomic reference energies in eV; ABACUS_PBE_PW_atom_E0.json, H-Bi (83 elements), ABACUS 3.9.0 !FINAL_ETOT_IS; non-spin-polarized, 100 Ry cutoff, 30 Angstrom cell, Gaussian smearing 0.01 Ry; La uses the final energy from an unconverged calculation.",
     "values": {
       "H": -12.560490553805243,
       "He": -75.93894279525861,
@@ -894,7 +894,7 @@
     }
   },
   "domain_cluster": {
-    "source": "Domain_cluster atomic energy reference biases in eV; user-provided nine-element table",
+    "source": "The user-supplied Domain_cluster table contains atomic reference energies in eV for nine elements. The calculation method is unspecified.",
     "values": {
       "Al": -52.96613964130058,
       "Si": -102.54342787198362,

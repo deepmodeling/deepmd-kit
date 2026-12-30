@@ -3,53 +3,69 @@
 
 import copy
 import json
+from pathlib import (
+    Path,
+)
 from unittest.mock import (
     patch,
 )
 
-import h5py
 import numpy as np
 import pytest
 
 from deepmd.data import random as dp_random
+from deepmd.data.array.columns import (
+    SetRows,
+)
 from deepmd.data.array.reader import (
     DeepmdData,
 )
 from deepmd.data.array.system import (
     DeepmdDataSystem,
 )
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+
+from ....cases.data.columns import (
+    write_system,
+)
+from ...support.sampling import preserve_data_rng as preserve_data_rng
+
+pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 
-def _write_system(root, *, hdf5=False, nsets=1, copies=False, offset=0, nframes=7):
-    """Write uniquely identifiable frames with optional zero/repeated copies."""
-    arrays = {"type.raw": np.array([0, 0], dtype=np.int32)}
+def _write_system(
+    root: Path,
+    *,
+    hdf5: bool = False,
+    nsets: int = 1,
+    copies: bool = False,
+    offset: int = 0,
+    nframes: int = 7,
+) -> str:
+    """Write uniquely identifiable frames with optional zero or repeated copies."""
+    sets = []
     for index in range(nsets):
         size = nframes + index
         frame_ids = offset + index * 100 + np.arange(size)
-        prefix = f"set.{index:03d}/"
-        arrays[prefix + "coord.npy"] = np.repeat(frame_ids[:, None], 6, axis=1)
-        arrays[prefix + "box.npy"] = np.tile(np.eye(3).reshape(1, 9), (size, 1))
-        arrays[prefix + "energy.npy"] = frame_ids[:, None] * 10
+        columns = {
+            "coord": np.repeat(frame_ids[:, None], 6, axis=1),
+            "box": np.tile(np.eye(3).reshape(1, 9), (size, 1)),
+            "energy": frame_ids[:, None] * 10,
+        }
         if copies:
-            arrays[prefix + "numb_copy.npy"] = (np.arange(size) % 4)[:, None]
-    if hdf5:
-        filename = root.with_suffix(".h5")
-        with h5py.File(filename, "w") as handle:
-            for name, array in arrays.items():
-                handle.create_dataset("system/" + name, data=array)
-        return str(filename) + "#/system"
-    root.mkdir()
-    for name, array in arrays.items():
-        target = root / name
-        target.parent.mkdir(exist_ok=True)
-        if name.endswith(".raw"):
-            np.savetxt(target, array, fmt="%d")
-        else:
-            np.save(target, array)
-    return str(root)
+            columns["numb_copy"] = (np.arange(size) % 4)[:, None]
+        sets.append(columns)
+    return write_system(
+        root.with_suffix(".h5") if hdf5 else root,
+        np.zeros(2, dtype=np.int32),
+        sets,
+        group="system" if hdf5 else "",
+    )
 
 
-def _assert_batch_equal(actual, expected):
+def _assert_batch_equal(actual: dict, expected: dict) -> None:
     assert actual.keys() == expected.keys()
     for name in actual:
         np.testing.assert_array_equal(actual[name], expected[name], err_msg=name)
@@ -70,7 +86,7 @@ def test_reader_resume_multiple_rounds(tmp_path, hdf5, nsets, copies, consumed):
     """Resume before/within/after sets, including previously reshuffled caches."""
     path = _write_system(tmp_path / "data", hdf5=hdf5, nsets=nsets, copies=copies)
     original = DeepmdData(path)
-    original.add("energy", 1)
+    original.add_data_requirements([DataRequirementItem("energy", 1)])
     dp_random.seed(482)
     for _ in range(consumed):
         original.get_batch(2)
@@ -81,7 +97,7 @@ def test_reader_resume_multiple_rounds(tmp_path, hdf5, nsets, copies, consumed):
     restored = DeepmdData(path)
     restored.load_state_dict(progress)
     # Requirements can be installed after logical state restoration.
-    restored.add("energy", 1)
+    restored.add_data_requirements([DataRequirementItem("energy", 1)])
     dp_random.set_state(rng_state)
     for batch, random_value in expected:
         _assert_batch_equal(restored.get_batch(2), batch)
@@ -89,26 +105,30 @@ def test_reader_resume_multiple_rounds(tmp_path, hdf5, nsets, copies, consumed):
 
 
 @pytest.mark.parametrize("hdf5", [False, True], ids=["directory", "hdf5"])
-def test_restore_is_lazy_and_invalidates_changed_requirements(tmp_path, hdf5):
+def test_restore_is_lazy_and_invalidates_changed_requirements(
+    tmp_path: Path, hdf5: bool
+) -> None:
     path = _write_system(tmp_path / "data", hdf5=hdf5)
     data = DeepmdData(path)
     data.get_batch(2)
     progress = data.state_dict()
-    data.get_test()
-    data.add("energy", 1)
+    original_order = data.get_test()["coord"].copy()
+    before = dp_random.get_state()
+    data.add_data_requirements([DataRequirementItem("energy", 1)])
     with (
         patch.object(data, "_load_set", side_effect=AssertionError("decoded set")),
         patch(
             "deepmd.data.array.reader.frame_count",
             side_effect=AssertionError("scanned set"),
         ),
-        patch.object(
-            type(data.dirs[0]), "load_numpy", side_effect=AssertionError("read data")
-        ),
+        patch.object(SetRows, "read", side_effect=AssertionError("read data")),
     ):
         data.load_state_dict(progress)
 
-    for batch in (data.get_batch(2), data.get_test(2)):
+    test = data.get_test()
+    np.testing.assert_array_equal(test["coord"], original_order)
+    assert dp_random.get_state() == before
+    for batch in (data.get_batch(2), test):
         np.testing.assert_array_equal(batch["energy"][:, 0], batch["coord"][:, 0] * 10)
 
 
@@ -122,11 +142,9 @@ def test_in_process_restore_reuses_canonical_cache(tmp_path, extra_batches):
     expected = data.get_batch(2)
     for _ in range(extra_batches):
         data.get_batch(2)
-    cached_set = data.batch_set
     with patch.object(data, "_load_set", side_effect=AssertionError("decoded set")):
         data.load_state_dict(state)
         _assert_batch_equal(data.get_batch(2), expected)
-    assert data.batch_set is cached_set
 
 
 def test_in_process_restore_discards_other_set_cache(tmp_path):
@@ -139,7 +157,6 @@ def test_in_process_restore_discards_other_set_cache(tmp_path):
         data.get_batch(2)
     assert data.get_batch(2)["coord"][0, 0] >= 100
     data.load_state_dict(state)
-    assert not hasattr(data, "batch_set")
     _assert_batch_equal(data.get_batch(2), expected)
 
 
@@ -164,7 +181,6 @@ def test_numb_copy_does_not_compound_between_rounds(tmp_path):
     for _ in range(5):
         batch = data.get_batch(len(expected_ids))
         np.testing.assert_array_equal(np.sort(batch["coord"][:, 0]), expected_ids)
-        assert data.batch_set["coord"].shape[0] == 7
 
 
 @pytest.mark.parametrize("copies", [False, True])
@@ -198,14 +214,14 @@ def test_system_resume_random_choices(tmp_path, hdf5, batch_size):
         )
         for index in range(2)
     ]
-    original = DeepmdDataSystem(paths, batch_size, 1, sys_probs=[0.3, 0.7])
+    original = DeepmdDataSystem(paths, batch_size, sys_probs=[0.3, 0.7])
     dp_random.seed(918)
     for _ in range(13):
         original.get_batch()
     progress = original.state_dict()
     rng_state = dp_random.get_state()
     expected = [original.get_batch() for _ in range(19)]
-    restored = DeepmdDataSystem(paths, batch_size, 1, sys_probs=[0.3, 0.7])
+    restored = DeepmdDataSystem(paths, batch_size, sys_probs=[0.3, 0.7])
     with patch.object(DeepmdData, "_load_set", side_effect=AssertionError("decoded")):
         restored.load_state_dict(progress)
     dp_random.set_state(rng_state)
@@ -233,16 +249,14 @@ def test_system_resume_restores_exact_probabilities_after_roundoff(
     dp_random.seed(1)
     assert dp_random.choice(2, p=recomputed_probs) == 0
 
-    original = DeepmdDataSystem(paths, batch_size, 1, sys_probs=saved_probs.tolist())
+    original = DeepmdDataSystem(paths, batch_size, sys_probs=saved_probs.tolist())
     state = original.state_dict()
     dp_random.seed(1)
     rng_state = dp_random.get_state()
     expected = [original.get_batch() for _ in range(20)]
     expected_rng_state = dp_random.get_state()
 
-    restored = DeepmdDataSystem(
-        paths, batch_size, 1, sys_probs=recomputed_probs.tolist()
-    )
+    restored = DeepmdDataSystem(paths, batch_size, sys_probs=recomputed_probs.tolist())
     with patch.object(DeepmdData, "_load_set", side_effect=AssertionError("decoded")):
         restored.load_state_dict(state)
     np.testing.assert_array_equal(restored.sys_probs, saved_probs)
@@ -264,13 +278,13 @@ def test_system_resume_preserves_exactly_matching_probability_dtype(tmp_path, dt
     # Float32 thirds are valid for NumPy choice but their float64 sum is
     # outside its tighter float64 normalization tolerance.
     probabilities = list(np.full(3, 1 / 3, dtype=dtype))
-    original = DeepmdDataSystem(paths, 2, 1, sys_probs=probabilities)
+    original = DeepmdDataSystem(paths, 2, sys_probs=probabilities)
     state = original.state_dict()
     dp_random.seed(193)
     rng_state = dp_random.get_state()
     expected = [original.get_batch() for _ in range(20)]
 
-    restored = DeepmdDataSystem(paths, 2, 1, sys_probs=probabilities)
+    restored = DeepmdDataSystem(paths, 2, sys_probs=probabilities)
     restored.load_state_dict(state)
     assert restored.sys_probs.dtype == dtype
     np.testing.assert_array_equal(restored.sys_probs, probabilities)
@@ -295,7 +309,7 @@ def test_invalid_system_probabilities_are_rejected_without_mutation(
     tmp_path, saved_probs
 ):
     paths = [_write_system(tmp_path / f"data{index}") for index in range(2)]
-    data = DeepmdDataSystem(paths, 2, 1, sys_probs=[0.3, 0.7])
+    data = DeepmdDataSystem(paths, 2, sys_probs=[0.3, 0.7])
     data.get_batch()
     initial = data.state_dict()
     invalid = copy.deepcopy(initial)
@@ -312,7 +326,7 @@ def test_system_probability_roundoff_does_not_change_excluded_systems(
     paths = [_write_system(tmp_path / f"data{index}") for index in range(2)]
     positive = np.nextafter(0.0, 1.0)
     current_probs = [positive if saved_zero else 0.0, 1.0]
-    data = DeepmdDataSystem(paths, 2, 1, sys_probs=current_probs)
+    data = DeepmdDataSystem(paths, 2, sys_probs=current_probs)
     initial = data.state_dict()
     invalid = copy.deepcopy(initial)
     invalid["sys_probs"] = [0.0 if saved_zero else positive, 1.0]
@@ -323,7 +337,7 @@ def test_system_probability_roundoff_does_not_change_excluded_systems(
 
 def test_system_probabilities_are_not_restored_before_source_validation(tmp_path):
     paths = [_write_system(tmp_path / f"data{index}") for index in range(2)]
-    data = DeepmdDataSystem(paths, 2, 1, sys_probs=[0.3, 0.7])
+    data = DeepmdDataSystem(paths, 2, sys_probs=[0.3, 0.7])
     initial = data.state_dict()
     invalid = copy.deepcopy(initial)
     invalid["sys_probs"][0] = np.nextafter(0.3, 1.0)
@@ -333,28 +347,36 @@ def test_system_probabilities_are_not_restored_before_source_validation(tmp_path
     assert data.state_dict() == initial
 
 
-def test_checkpoint_is_compact_and_detached(tmp_path):
-    path = _write_system(tmp_path / "data", nframes=10000)
-    data = DeepmdData(path)
-    data.get_batch(2)
-    state = data.state_dict()
-    # The fixed-size RNG state is JSON-serializable; no frame permutation or
-    # label arrays should scale this snapshot with the number of frames.
-    assert len(json.dumps(state)) < 12000
-    assert state["set_size"] == 10000
-    state["identity"]["prefix_sum"][0] = -1
-    state["shuffle_state"][1][0] = 0
-    assert data.state_dict()["identity"]["prefix_sum"][0] == 10000
-    assert data.state_dict()["shuffle_state"][1][0] != 0
+def test_checkpoint_is_compact_and_detached(tmp_path: Path) -> None:
+    sizes = (10, 10000)
+    lengths = []
+    for nframes, name in zip(sizes, ("small", "large"), strict=True):
+        data = DeepmdData(_write_system(tmp_path / name, nframes=nframes))
+        dp_random.seed(17)
+        data.get_batch(2)
+        state = data.state_dict()
+        assert state["set_size"] == nframes
+        lengths.append(len(json.dumps(state)))
+
+        original = state["shuffle_state"][1][0]
+        state["shuffle_state"][1][0] ^= 1
+        state["identity"]["prefix_sum"][0] = -1
+        current = data.state_dict()
+        assert current["identity"]["prefix_sum"][0] == nframes
+        assert current["shuffle_state"][1][0] == original
+
+    # Only the set size and its cumulative frame count gain decimal digits.
+    extra_digits = len(str(sizes[1])) - len(str(sizes[0]))
+    assert lengths[1] - lengths[0] <= 2 * extra_digits
 
 
 @pytest.mark.parametrize("change", ["source", "batch_size", "sys_probs", "order"])
 def test_incompatible_system_progress_is_rejected(tmp_path, change):
     paths = [_write_system(tmp_path / f"data{index}") for index in range(2)]
-    original = DeepmdDataSystem(paths, 2, 1, sys_probs=[0.3, 0.7])
+    original = DeepmdDataSystem(paths, 2, sys_probs=[0.3, 0.7])
     original.get_batch()
     state = original.state_dict()
-    kwargs = {"batch_size": 2, "test_size": 1, "sys_probs": [0.3, 0.7]}
+    kwargs = {"batch_size": 2, "sys_probs": [0.3, 0.7]}
     if change == "source":
         paths[0] = _write_system(tmp_path / "other")
     elif change == "batch_size":

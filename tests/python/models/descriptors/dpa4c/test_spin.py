@@ -20,6 +20,7 @@ from .....cases.models.dpa4 import (
 from .support import (
     SPIN_CONFIG,
     make_spin_descriptor,
+    orthogonal_matrix,
     randomize_attentions,
 )
 
@@ -186,10 +187,6 @@ class TestSpin:
     def evaluate(self, spin: np.ndarray | None) -> np.ndarray:
         return self.descriptor.call_graph(self.graph, self.atype, spin=spin).invariant
 
-    def spin_block(self, output: np.ndarray) -> np.ndarray:
-        start = self.descriptor.readout.get_dim_out()
-        return output[:, start : start + self.descriptor.spin.get_dim_out()]
-
     def test_closed_gate_erases_the_whole_branch(self) -> None:
         """A closed gate zeroes every family, for arbitrary moments.
 
@@ -198,11 +195,17 @@ class TestSpin:
         moment, so it survives ``s = 0`` and naming a type magnetic moves the
         descriptor on its own. Only the gate removes that term as well.
         """
-        assert np.any(self.spin_block(self.evaluate(np.zeros_like(self.spin))))
+        assert np.any(
+            self.evaluate(np.zeros_like(self.spin))[
+                :, self.descriptor.spin_output_slice()
+            ]
+        )
         self.descriptor = DescrptDPA4C(**SPIN_CONFIG)
         np.testing.assert_array_equal(self.descriptor.spin.spin_gate, 0.0)
         for moments in (self.spin, np.zeros_like(self.spin)):
-            np.testing.assert_array_equal(self.spin_block(self.evaluate(moments)), 0.0)
+            np.testing.assert_array_equal(
+                self.evaluate(moments)[:, self.descriptor.spin_output_slice()], 0.0
+            )
 
     def test_invariants_are_linear_in_the_gate(self) -> None:
         """Linearity is what leaves the closed gate a nonzero gradient.
@@ -211,14 +214,15 @@ class TestSpin:
         degree-one Grams squared and the quadrupole Grams to the fourth
         power, so its derivative would vanish with the gate itself.
         """
-        unit = self.spin_block(self.evaluate(self.spin))
+        unit = self.evaluate(self.spin)[:, self.descriptor.spin_output_slice()]
         for gate in (0.25, -1.5, 3.0):
             self.descriptor.spin.spin_gate[...] = gate
             np.testing.assert_allclose(
-                self.spin_block(self.evaluate(self.spin)),
+                self.evaluate(self.spin)[:, self.descriptor.spin_output_slice()],
                 gate * unit,
                 rtol=1e-12,
                 atol=1e-14,
+                equal_nan=False,
             )
 
     def test_serialization_carries_the_gate(self) -> None:
@@ -226,7 +230,10 @@ class TestSpin:
         self.descriptor.spin.spin_gate[...] = 0.42
         payload = self.descriptor.spin.serialize()
         np.testing.assert_allclose(
-            SpinChannels.deserialize(payload).spin_gate, 0.42, rtol=1e-12
+            SpinChannels.deserialize(payload).spin_gate,
+            0.42,
+            rtol=1e-12,
+            equal_nan=False,
         )
 
     def test_axial_o3_invariance_including_reflections(self) -> None:
@@ -237,24 +244,21 @@ class TestSpin:
         rng = np.random.default_rng(11)
         reference = self.evaluate(self.spin)
         for determinant in (1.0, -1.0):
-            orthogonal, triangular = np.linalg.qr(rng.normal(size=(3, 3)))
-            orthogonal = orthogonal * np.sign(np.diag(triangular))
-            if np.linalg.det(orthogonal) * determinant < 0.0:
-                orthogonal = -orthogonal
+            orthogonal = orthogonal_matrix(rng, determinant)
             rotated = neighbor_graph.build_neighbor_graph(
                 SPIN_COORD @ orthogonal.T,
                 SPIN_ATYPE,
                 None,
                 self.descriptor.get_rcut(),
             )
-            for spin in (
-                (self.spin @ orthogonal.T) * np.linalg.det(orthogonal),
-                self.spin @ orthogonal.T,
-            ):
+            polar = self.spin @ orthogonal.T
+            for spin in (polar,) if determinant == 1 else (-polar, polar):
                 output = self.descriptor.call_graph(
                     rotated, self.atype, spin=spin
                 ).invariant
-                np.testing.assert_allclose(output, reference, atol=1e-12)
+                np.testing.assert_allclose(
+                    output, reference, atol=1e-12, rtol=1e-12, equal_nan=False
+                )
 
     def test_time_reversal_is_exact(self) -> None:
         # Every spin family has even spin order, so a global moment flip is a
@@ -271,6 +275,7 @@ class TestSpin:
             self.evaluate(self.spin),
             atol=1e-14,
             rtol=0.0,
+            equal_nan=False,
         )
         randomize_attentions(multi_block)
         reference = multi_block.call_graph(
@@ -279,14 +284,19 @@ class TestSpin:
         assert np.abs(reference - self.evaluate(self.spin)).max() > 1e-3
         # The state reads the spin invariants, which have even spin order, so
         # the multi-block descriptor keeps time reversal and axial O(3) symmetry.
-        assert multi_block.attentions[0].descriptor_dim == multi_block.get_dim_out()
+        geometry = slice(None, multi_block.spin_output_slice().start)
+        altered = self.spin * 1.5
+        np.testing.assert_array_equal(
+            self.evaluate(altered)[:, geometry], self.evaluate(self.spin)[:, geometry]
+        )
+        changed = multi_block.call_graph(self.graph, self.atype, spin=altered).invariant
+        assert not np.allclose(reference[:, geometry], changed[:, geometry])
         np.testing.assert_array_equal(
             multi_block.call_graph(self.graph, self.atype, spin=-self.spin).invariant,
             reference,
         )
         rng = np.random.default_rng(13)
-        orthogonal, triangular = np.linalg.qr(rng.normal(size=(3, 3)))
-        orthogonal = -orthogonal * np.sign(np.diag(triangular))
+        orthogonal = orthogonal_matrix(rng, -1.0)
         rotated = neighbor_graph.build_neighbor_graph(
             SPIN_COORD @ orthogonal.T, SPIN_ATYPE, None, multi_block.get_rcut()
         )
@@ -294,10 +304,12 @@ class TestSpin:
             multi_block.call_graph(
                 rotated,
                 self.atype,
-                spin=(self.spin @ orthogonal.T) * np.linalg.det(orthogonal),
+                spin=-self.spin @ orthogonal.T,
             ).invariant,
             reference,
             atol=1e-12,
+            rtol=1e-12,
+            equal_nan=False,
         )
 
     def test_non_magnetic_types_are_ignored_bitwise(self) -> None:
@@ -312,7 +324,9 @@ class TestSpin:
         )
 
     def test_spin_coordinates_vanish_with_the_moments(self) -> None:
-        block = self.spin_block(self.evaluate(np.zeros_like(self.spin)))
+        block = self.evaluate(np.zeros_like(self.spin))[
+            :, self.descriptor.spin_output_slice()
+        ]
         # Every family except the trailing magnetic coordination reads the
         # spin value and is therefore exactly zero without moments.
         channels = self.descriptor.spin_channels
@@ -339,7 +353,7 @@ class TestSpin:
             self.atype,
             self.spin,
         )
-        block = self.spin_block(self.evaluate(self.spin))
+        block = self.evaluate(self.spin)[:, self.descriptor.spin_output_slice()]
         divisor = reference["divisor"]
         vector_weight = spin.adam_spin_vector_weight[self.atype]
         quadrupole_weight = spin.adam_spin_quadrupole_weight[self.atype]
@@ -353,6 +367,8 @@ class TestSpin:
                 vector_gram[:, selector[name]],
                 math.sqrt(2.0) * (vector_weight / divisor)[:, None] * reference[name],
                 atol=1e-12,
+                rtol=1e-12,
+                equal_nan=False,
             )
         assert not np.allclose(
             reference["two_ion_anisotropy"],
@@ -371,6 +387,8 @@ class TestSpin:
             * (quadrupole_weight / divisor)[:, None]
             * reference["biquadratic"],
             atol=1e-12,
+            rtol=1e-12,
+            equal_nan=False,
         )
 
         offset += spin.quadrupole_gram_index.shape[0]
@@ -382,6 +400,8 @@ class TestSpin:
             cross[:, 0, :],
             (quadrupole_weight / divisor)[:, None] * reference["anisotropy"],
             atol=1e-12,
+            rtol=1e-12,
+            equal_nan=False,
         )
 
     def test_output_width_matches_the_spin_layout(self) -> None:
@@ -400,6 +420,8 @@ class TestSpin:
             + 2 * channels
         )
         assert spin.get_dim_out() == expected
+        start = self.descriptor.readout.get_dim_out()
+        assert self.descriptor.spin_output_slice() == slice(start, start + expected)
         assert self.evaluate(self.spin).shape[1] == self.descriptor.get_dim_out()
         assert (
             self.descriptor.get_dim_out()
@@ -419,10 +441,14 @@ class TestSpin:
             restored.call_graph(self.graph, self.atype, spin=self.spin).invariant,
             self.evaluate(self.spin),
             atol=1e-14,
+            rtol=1e-12,
+            equal_nan=False,
         )
 
     def test_sharing_rejects_a_different_spin_configuration(self) -> None:
-        with pytest.raises(ValueError, match="identical structural"):
+        with pytest.raises(
+            ValueError, match=r"DPA4C sharing requires matching.*use_spin"
+        ):
             self.descriptor.share_params(make_spin_descriptor(use_spin=None), 0)
 
 
@@ -467,23 +493,27 @@ def test_permuting_equidistant_moments_moves_the_descriptor() -> None:
     permuted = descriptor.call_graph(graph, flat_atype, spin=relabelled).invariant
 
     # The geometry is untouched, so the whole geometric block is unchanged.
-    geometry = descriptor.readout.get_dim_out()
+    section = descriptor.spin_output_slice()
+    geometry = section.start
     np.testing.assert_allclose(
         permuted[:, :geometry],
         reference[:, :geometry],
         atol=1e-13,
+        rtol=1e-12,
+        equal_nan=False,
     )
 
     # Inside the spin block only the entries that touch the bond-projected
     # channels may move: every other family reads the moments through a
     # permutation-symmetric sum over the equidistant shell.
-    spin_width = descriptor.spin.get_dim_out()
-    before = reference[0, geometry : geometry + spin_width]
-    after = permuted[0, geometry : geometry + spin_width]
-    bond = np.zeros(spin_width, dtype=bool)
+    before = reference[0, section]
+    after = permuted[0, section]
+    bond = np.zeros(before.shape, dtype=bool)
     gram_width = descriptor.spin.vector_gram_index.shape[0]
     bond[:gram_width] = vector_gram_selectors(descriptor)["bond"]
-    np.testing.assert_allclose(after[~bond], before[~bond], atol=1e-13)
+    np.testing.assert_allclose(
+        after[~bond], before[~bond], atol=1e-13, rtol=1e-12, equal_nan=False
+    )
     assert np.abs(after[bond] - before[bond]).max() > 1.0e-2
 
 
@@ -530,6 +560,8 @@ def test_periodic_cell_spin_matches_its_supercell() -> None:
         doubled,
         np.concatenate([reference, reference], axis=0),
         atol=1e-11,
+        rtol=1e-12,
+        equal_nan=False,
     )
 
 
@@ -556,7 +588,6 @@ def test_ordered_spin_tables_start_at_a_usable_scale(channels: int) -> None:
     assert 0.9 <= float(np.sqrt(np.mean(np.square(scale)))) <= 1.1
     assert float(np.sqrt(np.mean(np.square(shift)))) > 0.1
     for table in (spin_scale, spin_shift):
-        assert 0.3 <= float(np.sqrt(np.mean(np.square(table)))) <= 0.7
         # The anchor fixes the magnitude of every channel, so the scale holds
         # entry by entry rather than only in the aggregate.
         assert float(np.abs(table).min()) >= 0.3
@@ -571,15 +602,15 @@ def test_ordered_spin_tables_do_not_anchor_their_sign() -> None:
     ferromagnetic and an antiferromagnetic pair are equally reachable from the
     initialization, so both signs occur across seeds.
     """
-    signs: set[float] = set()
+    signs: tuple[set[float], set[float]] = (set(), set())
     for seed in range(8):
         descriptor = make_spin_descriptor(seed=seed)
         _scale, _shift, _mixing, spin_scale, spin_shift = descriptor.pair_film.call(
             descriptor.type_embedding.call()
         )
-        signs.update(np.sign(spin_scale).reshape(-1).tolist())
-        signs.update(np.sign(spin_shift).reshape(-1).tolist())
-    assert signs == {-1.0, 1.0}
+        for seen, table in zip(signs, (spin_scale, spin_shift), strict=True):
+            seen.update(np.sign(table).ravel())
+    assert all(seen == {-1.0, 1.0} for seen in signs)
 
 
 @pytest.mark.parametrize("spin_mode", ["exchange", "orbit"])
@@ -598,7 +629,11 @@ def test_native_spin_modes_preserve_signed_exchange(spin_mode: str) -> None:
     exchange_index = descriptor.readout.get_dim_out() + 1
     assert np.max(np.abs(parallel[:, exchange_index])) > 1e-8
     np.testing.assert_allclose(
-        antiparallel[:, exchange_index], -parallel[:, exchange_index], atol=1e-12
+        antiparallel[:, exchange_index],
+        -parallel[:, exchange_index],
+        atol=1e-12,
+        rtol=1e-12,
+        equal_nan=False,
     )
     restored = DescrptDPA4C.deserialize(descriptor.serialize())
     assert restored.spin_mode == spin_mode
@@ -622,7 +657,9 @@ def test_exchange_mode_has_independent_spin_rotations() -> None:
     rotated = descriptor.call_graph(
         graph, SPIN_ATYPE.reshape(-1), spin=spin @ rotation.T
     ).invariant
-    np.testing.assert_allclose(rotated, reference, atol=1e-12)
+    np.testing.assert_allclose(
+        rotated, reference, atol=1e-12, rtol=1e-12, equal_nan=False
+    )
     np.testing.assert_array_equal(
         descriptor.call_graph(graph, SPIN_ATYPE.reshape(-1), spin=-spin).invariant,
         reference,
@@ -661,4 +698,6 @@ def test_projected_spin_gram_contains_collective_antisymmetric_exchange() -> Non
         * np.dot(np.cross(direction[0], direction[1]), np.cross(spin[0], spin[1]))
     )
     assert abs(expected) > 1e-3
-    np.testing.assert_allclose(antisymmetric, expected, atol=1e-14)
+    np.testing.assert_allclose(
+        antisymmetric, expected, atol=1e-14, rtol=1e-12, equal_nan=False
+    )

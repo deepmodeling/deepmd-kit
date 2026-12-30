@@ -8,11 +8,14 @@ MIT licensed:
     This source code is licensed under the MIT license found in the LICENSE
     file in the root directory of that source tree.
 
-Five terms, with upstream's default weights from its README pretraining recipe:
-element prediction (1), coordinate denoising (5), distance prediction (10), and
-the two norm regularisers (0.01 each). The regularisers are produced by the
-backbone, so the loss only weights them.
+The default weights are 1 for element prediction, 5 for coordinate denoising,
+10 for distance prediction and 0.01 for each of the two norm regularizers
+computed by the backbone.
 """
+
+from typing import (
+    Any,
+)
 
 import array_api_compat
 
@@ -41,8 +44,7 @@ from deepmd.train.loss.unimol_transform import (
     UniMolFrameTransform,
 )
 
-# Upstream normalises the distance target with these two constants
-# (unimol/losses/unimol.py:17-18). They are hard-coded there, not fitted.
+# Uni-Mol v1 uses fixed distance statistics for every training set.
 DIST_MEAN = 6.312581655060595
 DIST_STD = 3.3899264663911888
 
@@ -53,12 +55,11 @@ def _mean_smooth_l1(pred: Array, label: Array, beta: float) -> Array:
     return observed_mean(elementwise, None)
 
 
-def _frame_scalar(value: Array, mask: Array | None) -> Array:
-    """Recover a frame scalar that was broadcast over the local atoms.
+def _batch_scalar(value: Array, mask: Array | None) -> Array:
+    """Recover the batch mean of a norm regularizer from its real atom rows.
 
-    The two norm regularisers are frame quantities, but the model can only emit
-    per-atom variables, so each real atom carries the same value and padded ones
-    are zeroed. Averaging over the real atoms returns the original scalar.
+    The backbone averages within each frame and then across frames. The
+    atomic output interface broadcasts that scalar over the local atoms.
     """
     xp = array_api_compat.array_namespace(value)
     if value.ndim <= 1:
@@ -101,11 +102,7 @@ def _clean_distances(coord_target: Array, mask: Array, ncol: int) -> Array:
 
 
 def _masked_nll(logits: Array, target: Array) -> Array:
-    """Negative log likelihood over the selected positions.
-
-    Upstream evaluates ``log_softmax`` in fp32 (``losses/unimol.py:36``) because
-    it pretrains an fp16 model; the cast is kept so the value matches.
-    """
+    """Evaluate log-softmax in float32 for half-precision pretraining."""
     xp = array_api_compat.array_namespace(logits)
     logits = xp.astype(logits, xp.float32)
     x_max = xp.max(logits, axis=-1, keepdims=True)
@@ -124,8 +121,8 @@ class UniMolLoss(Loss):
        L = w_t L_\text{token} + w_c L_\text{coord} + w_d L_\text{dist}
            + w_x L_{\|x\|} + w_p L_{\|\Delta p\|}
 
-    Every term is a flat mean over the positions it covers, so molecules with
-    more corrupted atoms weigh more, exactly as upstream.
+    Prediction losses average over selected positions across the batch.
+    The norm regularizers average the per-frame penalties.
 
     Parameters
     ----------
@@ -136,15 +133,39 @@ class UniMolLoss(Loss):
     masked_dist_loss : float
         Weight of the distance-prediction term.
     x_norm_loss : float
-        Weight of the node-norm regulariser.
+        Weight of the node-norm regularizer.
     delta_pair_repr_norm_loss : float
-        Weight of the pair-delta-norm regulariser.
+        Weight of the pair-delta-norm regularizer.
     beta : float
         Finite, nonnegative smooth L1 transition point for the coordinate
         and distance terms. Zero gives the absolute error.
     pad_idx : int
-        Token id that marks padding, excluded from every term.
+        Token ID for unselected or padded sites in direct calls. Training
+        uses the padding ID from the descriptor's vocabulary.
+    mask_prob : float
+        Expected fraction of atoms selected as prediction targets.
+    leave_unmasked_prob, random_token_prob : float
+        Probabilities of retaining the original token or sampling a random
+        element at a selected site. Other selected sites receive ``[MASK]``.
+    noise_type : str
+        Coordinate noise distribution for replaced atoms, as defined by
+        :func:`deepmd.train.loss.unimol_transform.mask_points`.
+    noise : float
+        Scale of the coordinate noise in Å.
+    data_seed : int
+        Seed for frame corruption, independent of the model initialization.
     """
+
+    _type_map_tokens: list[str] | None = None
+
+    @classmethod
+    def from_config(cls, model: Any, start_lr: float, **params: Any) -> "UniMolLoss":
+        """Use the model's token order for label generation and selection."""
+        descriptor = model.get_descriptor()
+        params["pad_idx"] = descriptor.pad_idx
+        objective = cls(**params)
+        objective._type_map_tokens = descriptor.vocabulary
+        return objective
 
     def __init__(
         self,
@@ -170,25 +191,29 @@ class UniMolLoss(Loss):
         self.delta_pair_repr_norm_loss = delta_pair_repr_norm_loss
         self.beta = beta
         self.pad_idx = pad_idx
-        # The corruption settings live here because the objective owns them:
-        # the labels are whatever the corruption produced.
         self.mask_prob = mask_prob
         self.leave_unmasked_prob = leave_unmasked_prob
         self.random_token_prob = random_token_prob
         self.noise_type = noise_type
         self.noise = noise
         self.data_seed = data_seed
-        if not self.training_metric_names:
+        self._metrics = {
+            name: Diagnostic("step")
+            for name, weight in (
+                ("token_loss", masked_token_loss),
+                ("coord_loss", masked_coord_loss),
+                ("dist_loss", masked_dist_loss),
+                ("x_norm_loss", x_norm_loss),
+                ("delta_pair_norm_loss", delta_pair_repr_norm_loss),
+            )
+            if weight > 0
+        }
+        if not self._metrics:
             raise ValueError(
                 "UniMol training requires at least one positive loss weight."
             )
-
-    @property
-    def uses_all_heads(self) -> bool:
-        """Whether all three prediction heads participate in the loss."""
-        return (
-            min(self.masked_token_loss, self.masked_coord_loss, self.masked_dist_loss)
-            > 0
+        self.may_have_unused_parameters = not (
+            masked_token_loss > 0 and masked_coord_loss > 0 and masked_dist_loss > 0
         )
 
     def __call__(
@@ -199,7 +224,25 @@ class UniMolLoss(Loss):
         label_dict: dict[str, Array],
         mae: bool = False,
     ) -> tuple[Array, dict[str, Array]]:
-        """Evaluate the five terms and their weighted sum."""
+        """Evaluate the enabled prediction and regularization terms.
+
+        Training uses rectangular batches. ``token_logits`` has shape
+        ``(nf, nloc, n_token)`` and each norm regularizer has shape
+        ``(nf, nloc, 1)``. The real-atom ``mask`` has shape ``(nf, nloc)``.
+        Prediction terms select real rows whose token target differs from
+        ``pad_idx``. The real-atom mask excludes padding from the norm terms.
+
+        Training derives distance targets from clean ``unimol_coord_target``
+        coordinates and the real-atom mask. Distance columns include the
+        initial token, the real atoms in order and the final token. Both
+        virtual tokens are at the origin.
+
+        Direct callers may supply two-dimensional logits already gathered
+        in selection order, scalar regularizers, a column selection
+        ``unimol_token_mask`` with shape ``(nf, ncol)`` and unnormalized
+        ``unimol_dist_target`` distances with shape ``(nf, nloc, ncol)``.
+        Deriving either distance field requires the real-atom mask.
+        """
         del learning_rate, natoms, mae
         mask = model_dict.get("mask")
         token_target = label_dict["unimol_token_target"]
@@ -216,8 +259,6 @@ class UniMolLoss(Loss):
             loss = weight * term if loss is None else loss + weight * term
 
         if self.masked_token_loss > 0:
-            # The model emits one row per local atom; the objective covers only
-            # the corrupted ones, so they are gathered here.
             logits = model_dict["token_logits"]
             if logits.ndim == 3:
                 logits = logits[masked]
@@ -239,8 +280,8 @@ class UniMolLoss(Loss):
                 "coord_loss",
             )
         if self.masked_dist_loss > 0:
-            # Rows are the corrupted atoms; columns are every non-padding token,
-            # BOS, EOS and the diagonal included (losses/unimol.py:159-180).
+            # Each selected atom contributes its entire unpadded row,
+            # including the diagonal and both virtual token columns.
             ncol = model_dict["pair_dist"].shape[-1]
             token_mask = label_dict.get("unimol_token_mask")
             if token_mask is None:
@@ -261,20 +302,20 @@ class UniMolLoss(Loss):
             )
         if self.x_norm_loss > 0:
             add(
-                _frame_scalar(model_dict["x_norm"], mask),
+                _batch_scalar(model_dict["x_norm"], mask),
                 self.x_norm_loss,
                 "x_norm_loss",
             )
         if self.delta_pair_repr_norm_loss > 0:
             add(
-                _frame_scalar(model_dict["delta_pair_norm"], mask),
+                _batch_scalar(model_dict["delta_pair_norm"], mask),
                 self.delta_pair_repr_norm_loss,
                 "delta_pair_norm_loss",
             )
         return loss, more_loss
 
     def frame_transform(
-        self, type_map: list[str], stream: str = "default"
+        self, type_map: list[str], stream: str = "default", *, validation: bool = False
     ) -> UniMolFrameTransform:
         """Build Uni-Mol's corruption, which also produces the labels.
 
@@ -283,6 +324,7 @@ class UniMolLoss(Loss):
         """
         return UniMolFrameTransform(
             type_map,
+            type_map_tokens=self._type_map_tokens,
             seed=self.data_seed,
             stream=stream,
             mask_prob=self.mask_prob,
@@ -295,17 +337,7 @@ class UniMolLoss(Loss):
     @property
     def training_metrics(self) -> dict[str, Diagnostic]:
         """Return the enabled pretraining diagnostics in evaluation order."""
-        return {
-            name: Diagnostic("step")
-            for name, weight in (
-                ("token_loss", self.masked_token_loss),
-                ("coord_loss", self.masked_coord_loss),
-                ("dist_loss", self.masked_dist_loss),
-                ("x_norm_loss", self.x_norm_loss),
-                ("delta_pair_norm_loss", self.delta_pair_repr_norm_loss),
-            )
-            if weight > 0
-        }
+        return self._metrics
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:

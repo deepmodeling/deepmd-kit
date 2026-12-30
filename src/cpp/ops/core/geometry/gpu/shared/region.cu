@@ -1,19 +1,20 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 #include "device.h"
-#include "region.cuh"
 #include "region.h"
+#include "utilities.h"
 
 template <typename FPTYPE>
 __global__ void _phys2Inter(FPTYPE* inter,
                             const FPTYPE* phys,
                             const FPTYPE* rec_boxt) {
-  phys2Inter(inter, phys, rec_boxt);
+  deepmd::dotmv3(inter, rec_boxt, phys);
 }
 
 template <typename FPTYPE>
 __global__ void _inter2Phys(FPTYPE* phys,
                             const FPTYPE* inter,
                             const FPTYPE* boxt) {
-  inter2Phys(phys, inter, boxt);
+  deepmd::dotmtv3(phys, boxt, inter);
 }
 
 template <typename FPTYPE>
@@ -22,7 +23,6 @@ __global__ void _compute_volume(FPTYPE* volume, const FPTYPE* boxt) {
 }
 
 namespace deepmd {
-// only for unittest
 template <typename FPTYPE>
 void convert_to_inter_gpu(FPTYPE* ri,
                           const Region<FPTYPE>& region,

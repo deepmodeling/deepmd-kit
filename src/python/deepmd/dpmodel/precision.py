@@ -67,6 +67,26 @@ def precision_maps(xp: Any) -> tuple[dict[str, Any], dict[Any, str]]:
 PRECISION_DICT, RESERVED_PRECISION_DICT = precision_maps(np)
 
 
+def precision_name(precision: str) -> str:
+    """Resolve a configured precision to a concrete dtype name for storage."""
+    return RESERVED_PRECISION_DICT[PRECISION_DICT[precision.lower()]]
+
+
+def coordinate_dtype(xp: Any, dtype: Any) -> Any:
+    """Preserve fractional cells and conditions for integral atom positions."""
+    return xp.float64 if xp.isdtype(dtype, "integral") else dtype
+
+
+def is_half_precision(dtype: Any) -> bool:
+    """Recognize float16 and bfloat16 across array namespaces."""
+    return "float16" in str(dtype)
+
+
+def get_promoted_dtype(dtype: Any) -> Any:
+    """Use float32 for computations and tables with half-precision weights."""
+    return np.dtype(np.float32) if is_half_precision(dtype) else dtype
+
+
 def cast_precision(func: Callable[..., Any]) -> Callable[..., Any]:
     """Cast matching input arrays to component precision and outputs back.
 
@@ -107,5 +127,5 @@ def safe_cast_array(
     if array_api_compat.is_array_api_obj(input):
         xp = array_api_compat.array_namespace(input)
         if input.dtype == get_xp_precision(xp, from_precision):
-            return xp.astype(input, get_xp_precision(xp, to_precision))
+            return xp.astype(input, get_xp_precision(xp, to_precision), copy=False)
     return input

@@ -31,13 +31,13 @@ std::vector<T> values(const nlohmann::json& field) {
   return result;
 }
 
-template <typename VALUETYPE>
-void check(const std::vector<VALUETYPE>& actual, const std::string& name) {
+template <typename T>
+void check(const std::vector<T>& actual, const std::string& name) {
   SCOPED_TRACE(name);
   const auto expected = values<double>(reference().at(name));
   ASSERT_EQ(actual.size(), expected.size());
   for (std::size_t i = 0; i < expected.size(); ++i) {
-    EXPECT_NEAR(actual[i], expected[i], EPSILON) << "element " << i;
+    EXPECT_NEAR(actual[i], expected[i], epsilon<T>) << "element " << i;
   }
 }
 
@@ -61,6 +61,7 @@ void check_model(const std::string& task) {
   std::vector<T> atomic, global, force, virial, atom_virial;
   model.compute(atomic, coord, types, box);
   check(atomic, task);
+  atomic.clear();
   if (task == "dipole") {
     model.compute(global, force, virial, atomic, atom_virial, coord, types,
                   box);
@@ -70,6 +71,7 @@ void check_model(const std::string& task) {
   } else {
     EXPECT_THROW(model.compute(global, force, virial, coord, types, box),
                  Error);
+    global.clear();
     model.compute(global, atomic, coord, types, box);
   }
   check(global, "global_" + task);
@@ -91,12 +93,13 @@ void check_model(const std::string& task) {
       }
     }
   }
-  auto neighbors = data.at("nlist").get<std::vector<std::vector<int>>>();
-  std::vector<int> centers(owned), counts(owned);
-  std::vector<int*> rows(owned);
-  List list(owned, centers.data(), counts.data(), rows.data());
-  convert_nlist(list, neighbors);
-  list.set_mapping(mapping.data());
+  NeighborRows rows(data.at("nlist").get<std::vector<std::vector<int>>>());
+  auto list = rows.view<List>(mapping.data());
+  global.clear();
+  force.clear();
+  virial.clear();
+  atomic.clear();
+  atom_virial.clear();
   const int ghosts = total - owned;
   if (task == "dipole") {
     model.compute(global, force, virial, atomic, atom_virial, xyz, extended,

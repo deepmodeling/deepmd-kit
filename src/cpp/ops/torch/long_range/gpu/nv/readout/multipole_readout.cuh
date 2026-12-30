@@ -1,72 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <ATen/ops/empty.h>
+#include <c10/cuda/CUDAException.h>
+
 #include "long_range/gpu/nv/multipole.cuh"
-#include "math/gpu/nv/reduction.cuh"
+#include "long_range/gpu/nv/weighted_charge.cuh"
 
 namespace deepmd::long_range {
 namespace {
 
-// A warp contracts one active row. The caller selects either a shared
-// coefficient vector or the coefficients of this row. Keeping the row
-// operations local lets a source kernel write the charge in the same pass.
-__device__ __forceinline__ void contract_vectors(
-    const FeatureTile<const float>& tile,
-    int64_t row,
-    int channels,
-    const float* coefficients,
-    double* dipole) {
-  const int lane = threadIdx.x % 32;
-  double value[3] = {};
-  for (int j = lane; j < channels; j += 32) {
-    const double weight = coefficients[j];
-#pragma unroll
-    for (int axis = 0; axis < 3; ++axis) {
-      value[axis] += weight * tile.layout.value(tile.vectors, row, axis, j);
-    }
-  }
-#pragma unroll
-  for (int axis = 0; axis < 3; ++axis) {
-    const double sum = warp_reduce(value[axis]);
-    if (lane == 0) {
-      dipole[axis] = sum;
-    }
-  }
-}
-
-// Each transpose has one writer per active (row, channel). Coefficient
-// derivatives use the forward layout. Vector derivatives accumulate into
-// an independent tile, which may have different strides and axis scales.
-__device__ __forceinline__ double vector_coefficient_gradient(
-    const FeatureTile<const float>& tile,
-    int64_t row,
-    int channel,
-    const double* gradient) {
-  double sum = 0.;
-#pragma unroll
-  for (int axis = 0; axis < 3; ++axis) {
-    sum += gradient[axis] * tile.layout.value(tile.vectors, row, axis, channel);
-  }
-  return sum;
-}
-
-__device__ __forceinline__ void accumulate_vector_gradient(
-    const FeatureTile<float>& tile,
-    int64_t row,
-    int channel,
-    float coefficient,
-    const double* gradient) {
-#pragma unroll
-  for (int axis = 0; axis < 3; ++axis) {
-    tile.layout.accumulate(tile.vectors, row, axis, channel,
-                           static_cast<float>(gradient[axis] * coefficient));
-  }
-}
-
-// With a fixed target Q and positive weights w on active owners, the
-// projection is q' = q - w s, s = (sum(q) - Q) / sum(w). Its pullback
-// maps g to dq = g - sum(w g) / sum(w) and dw = -s dq. The source and
-// cotangent are multipole rows. Only the charge component is overwritten.
+// Only the charge component of a multipole row is overwritten.
 struct WeightedChargeProjection {
   const double* weight;  // One positive weight per active owner slot.
   const double* target;  // One prescribed charge per frame.
@@ -113,16 +57,14 @@ __global__ void weighted_charge_rows(MultipoleRows nodes,
     }
     return;
   }
-  // Only a nonempty frame reaches this division. Its mass is positive
-  // but can be less than one.
   const int f = nodes.frame(i);
-  const double mass = projection.sums[2 * f + 1];
-  const double shift = (projection.sums[2 * f] - projection.target[f]) / mass;
+  const WeightedCharge<double> constraint(
+      projection.sums[2 * f], projection.target[f], projection.sums[2 * f + 1]);
   if constexpr (Transpose) {
-    q -= projection.sums[2LL * nodes.frames + f] / mass;
-    weight_gradient[i] = -shift * q;
+    weight_gradient[i] =
+        constraint.pullback(q, projection.sums[2LL * nodes.frames + f]);
   } else {
-    q -= projection.weight[i] * shift;
+    q = constraint.project(q, projection.weight[i]);
   }
 }
 

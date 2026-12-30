@@ -6,12 +6,19 @@ Install the adaptation dependencies in the environment that runs DeePMD-kit.
 python -m pip install 'deepmd-kit[dpa-adapt]'
 ```
 
-Start in a fresh copy of `examples/`. The included QM9 data gives
-one HOMO–LUMO gap per molecule in eV. Train a DPA4C Nano source model on
-two molecules, then inspect the checkpoint.
+Start in a fresh copy of `examples/`. The QM9 dataset provides one
+HOMO–LUMO gap per molecule in eV. Train a DPA4C Nano source model, then
+inspect the checkpoint. Each of the two steps samples one molecule from
+the training systems `sys_0000` and `sys_0001`.
+
+```{include} ../../examples/training/adaptation/README.md
+---
+start-after: <!-- adapt-train -->
+end-before: <!-- /adapt-train -->
+---
+```
 
 ```sh
-dp train training/adaptation/input.json -o adapt-source.out.json
 dp show adapt-source-2.pt --json
 ```
 
@@ -23,14 +30,15 @@ multi-task checkpoint, choose a task name or alias with `--model-branch`
 
 ## Fit a regressor on fixed descriptors
 
-Each molecule contributes a row of features. Fit on the next two training
-molecules and reserve `datasets/qm9/gap/test` for the final evaluation.
+The random forest uses the mean atomic descriptor of each molecule,
+with 70 components. Fit on the next two training molecules and reserve
+`datasets/qm9/gap/test` for the final evaluation.
 
-```sh
-dpa-adapt fit --pretrained adapt-source-2.pt --train-data 'datasets/qm9/gap/train/sys_000[23]' \
-    --target-key gap --predictor rf --output adapt-gap.pth
-dpaad predict --model adapt-gap.pth --data 'datasets/qm9/gap/test/*' --output adapt-gaps.npy
-dpaad evaluate --model adapt-gap.pth --data 'datasets/qm9/gap/test/*'
+```{include} ../../examples/training/adaptation/README.md
+---
+start-after: <!-- adapt-fit -->
+end-before: <!-- /adapt-fit -->
+---
 ```
 
 `adapt-gaps.npy` contains three rows and one column, in sorted directory order.
@@ -39,14 +47,21 @@ variance explained and can be negative. This small split checks the
 workflow only.
 
 The `.pth` bundle stores the fitted scikit-learn estimator and a reference
-to its source checkpoint. Keep the weights and their path unchanged. Load
-only trusted bundles, since deserialization can execute Python code.
+to its source checkpoint. Keep the source weights unchanged. This bundle
+resolves `adapt-source-2.pt` relative to the working directory. Run
+predictions from the same directory, or pass an absolute checkpoint path
+when fitting. Load only trusted bundles, since deserialization can execute
+Python code.
+
+Evaluate the forest in Python. The separate `mean+std` extraction doubles
+the feature width from 70 to 140 by adding one standard deviation per
+component.
 
 ```python
 from dpa_adapt import DPAPredictor, extract_descriptors
 
-model = DPAPredictor("adapt-gap.pth")
-result = model.evaluate("datasets/qm9/gap/test/*")
+with DPAPredictor("adapt-gap.pth") as model:
+    result = model.evaluate("datasets/qm9/gap/test/*")
 assert result.predictions.shape == result.labels.shape == (3, 1)
 features = extract_descriptors(
     "datasets/qm9/gap/test/*", "adapt-source-2.pt", pooling="mean+std"
@@ -62,20 +77,29 @@ cached rows for matching systems, checkpoint, task, element order,
 conditions and pooling. Set `cache=False` or use `extract-descriptors --no-cache` to compute them afresh.
 
 Choose `rf` for a random forest, `ridge` or `linear` for Ridge regression,
-and `mlp` for a multilayer perceptron. A forest reports the standard
-deviation across trees when `predict(..., return_uncertainty=True)` is
-requested. For an MLP, load the bundle with `n_committee` greater than one
-and call `fit` on the training systems to train independently seeded
-members. The spread measures disagreement in label units. Ridge does not
-provide this estimate.
+and `mlp` for a multilayer perceptron. For uncertainty estimates, call
+`predict` with `return_uncertainty=True`. For a random forest this returns
+the mean and standard deviation across trees in the saved forest, even
+after fitting a committee. In that case ordinary prediction uses the
+committee mean. A threshold calibrated on differences between committee
+members does not apply to the spread across trees.
+
+For an MLP, load a bundle fitted with
+`--predictor mlp` and set `n_committee` greater than one in `DPAPredictor`.
+Before predicting, call `model.fit(train_data, target_key="gap")` or pass
+`labels` instead of `target_key` to fit independently seeded members.
+The spread measures disagreement in label units. Ridge does not provide
+this estimate.
 
 ## Train a neural property head
 
 `frozen_head` trains the new fitting network while keeping the source
 descriptor fixed. Choose `finetune` to update both. Supply separate
 validation systems and use a fresh `output_dir` for each experiment. These
-two strategies reuse a numbered checkpoint when its step reaches or exceeds
-`max_steps`. A larger step limit starts a fresh fit from the source.
+two strategies reuse a matching numbered checkpoint when its step reaches
+or exceeds `max_steps`. Check the source task, property, element order and
+dataset before reusing a directory. A larger step limit starts a fresh
+fit from the source.
 
 ```python
 from dpa_adapt import DPAFineTuner
@@ -107,6 +131,13 @@ dp test -m adapt-head/model.ckpt-2.pt -s datasets/qm9/gap/test
 dp test -m adapt-gap.pte -s datasets/qm9/gap/test
 ```
 
+For unlabeled molecules, open `adapt-gap.pte` with
+{py:class}`~deepmd.infer.DeepProperty` and call
+`model.eval(coords, cells, atom_types)` using the
+[model's element order](../inference/python.md#prepare-your-own-frames).
+The neural `DPAFineTuner.predict` also reads the property labels.
+Use `dpa-adapt predict` for the scikit-learn bundle.
+
 ## Train jointly with an auxiliary potential
 
 Use `strategy="mft"` to train a shared descriptor on two tasks
@@ -118,21 +149,31 @@ auxiliary potential.
 Pass the auxiliary systems as `aux_data` to `fit` or `--aux-data` on the
 command line. Both tasks use a common element list, inferred from the
 selected energy task unless `type_map` is supplied. Keep the original
-element order for a switched pair table. The two task batch sizes can be
-set independently with `aux_batch_size` and `downstream_batch_size`.
+element order for a switched pair table.
+
+For a property target, the auxiliary and downstream
+[batch sizes](../train/training-advanced.md#choose-batches) default to
+`auto:128` and `auto:512`, respectively. For an energy target, both
+default to `batch_size`. Override either with `aux_batch_size` or
+`downstream_batch_size`.
 
 | Downstream task | Initialization and labels                                                    | Sampling weights (auxiliary, downstream) | Task for `dp test --task` |
 | --------------- | ---------------------------------------------------------------------------- | ---------------------------------------- | ------------------------- |
 | `property`      | Fresh head supervised by `property_name`                                     | `aux_prob`, `1 - aux_prob`               | `property`                |
 | `ener`          | Transferred energy fitting network with energy, force and virial supervision | `aux_prob`, `1`                          | `DOWNSTREAM`              |
 
-`aux_prob` defaults to 0.5. Use `evaluate` for predictions and metrics on
-the downstream labels. Energy evaluation compares total energies in eV.
+The trainer normalizes the weights to choose a task at each step. At the
+default `aux_prob` of 0.5, the probability of drawing the auxiliary task
+is 1/2 for a property target and 1/3 for an energy target.
+
+Use `evaluate` for predictions and metrics on the downstream labels.
+Energy evaluation compares total energies in eV.
 `freeze` exports the downstream task.
 
 ## Check generalization across systems
 
-Keep related structures in the same fold. For a hierarchy such as
+Keep related structures in the same fold. Assign each system to one
+group, including when input globs overlap. For a hierarchy such as
 `data/CH4/run_1` and `data/CH4/run_2`, the default `formula` grouping uses
 the parent directory name. For independent molecules in a flat directory,
 select `system` or pass `group_by=None` to `cross_validate`. Here the three
@@ -143,10 +184,18 @@ dpa-adapt cv --pretrained adapt-source-2.pt --predictor rf \
     --data 'datasets/qm9/gap/train/sys_000[234]' --label-key gap --group-by system --cv 3
 ```
 
-Cross-validation fits a fresh scikit-learn regressor per fold.
-`composition` averages the features and scalar label over frames in each
-group. `frame` scores individual frames while keeping groups together.
+Cross-validation fits a fresh scikit-learn regressor per fold and keeps
+each group in one fold. The CLI defaults to `--granularity composition`.
+It averages features and scalar labels over the frames of each group
+before fitting and scoring. Python's `cross_validate` defaults to
+`granularity="frame"` and fits and scores individual frames. Choose the
+same granularity explicitly when comparing the two interfaces.
+
 The reported mean and standard deviation summarize fold scores. R² is
-omitted for folds with fewer than three targets or constant labels.
-For custom groupings, pass one group name per loaded system to
-`cross_validate` or `train_test_split` in Python.
+omitted from the aggregate for folds with fewer than three targets or
+constant labels.
+
+For custom groups in Python, pass one `group_by` entry per system to
+`cross_validate` or `train_test_split`. `load_dataset` reports and skips
+systems without the requested label. Match the group names to the
+remaining systems in the order returned.

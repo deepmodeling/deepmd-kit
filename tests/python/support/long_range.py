@@ -1,52 +1,48 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Small charge models and prediction checks for open and periodic systems."""
 
+import copy
+
 import numpy as np
 import torch
 
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.descriptors.dpa4 import (
-    DescrptDPA4,
-)
 from deepmd.execution.runtime import (
     env,
 )
 
-from ...cases.models.dpa4 import (
-    jitter_zero_arrays,
-)
 from ...cases.models.dpa4c import (
     _compressed_config,
 )
 from ...cases.models.long_range import (
     NEUTRAL,
     _config,
+    long_range_config,
 )
-
-OUTPUT_NAMES = ("energy", "force", "virial", "atom_energy", "atom_virial")
 
 
 def _model(kernel: str = "les", **kwargs: object) -> torch.nn.Module:
     return get_model(_config(kernel, **kwargs)).to(env.DEVICE).eval()
 
 
-def _message_sensitive(model: torch.nn.Module, seed: int = 99) -> torch.nn.Module:
-    """Replace the DPA4 descriptor of ``model`` with one whose zero-init residuals are jittered.
-
-    DPA4 zero-initializes its residual output projections, which leaves a
-    freshly constructed descriptor independent of its neighbor edges; a
-    derivative check of the learned energy that route would then be vacuous.
-    Jittering every exactly-zero float array of the serialized descriptor
-    makes its read-out depend on the geometry, so the charges respond to it.
-    The descriptor is replaced in place; the same model object is returned.
-    """
-    descriptor = model.atomic_model.descriptor
-    data = jitter_zero_arrays(descriptor.serialize(), np.random.default_rng(seed))
-    model.atomic_model.descriptor = (
-        DescrptDPA4.deserialize(data).to(env.DEVICE).train(descriptor.training)
-    )
+def _periodic_model(
+    kernel: str,
+    mode: str = "ragged",
+    *,
+    boxes: np.ndarray | None = None,
+    descriptor: str = "dpa4c",
+    constraint: dict | None = NEUTRAL,
+    **options: object,
+) -> torch.nn.Module:
+    """Build the periodic model and size a fixed grid from the supplied cells."""
+    config = _config(kernel, constraint=constraint, descriptor=descriptor)
+    config["long_range"].update(periodic=True, k_grid_mode=mode, **options)
+    model = get_model(config).to(env.DEVICE).eval()
+    if mode == "fixed" and boxes is not None:
+        cells = torch.as_tensor(boxes, dtype=torch.float64).reshape(-1, 9)
+        model.atomic_model.long_range.compute_input_stats([{"box": cells}])
     return model
 
 
@@ -96,7 +92,7 @@ def _compressible_config(
     """A float32 descriptor and two networks of known hidden widths."""
     config = _compressed_config()
     config["fitting_net"]["neuron"] = [width, width]
-    config["long_range"] = _config(kernel, constraint=constraint)["long_range"]
+    config["long_range"] = long_range_config(kernel, constraint=constraint)
     config["long_range"]["charge_net"] = {"neuron": list(charge), "seed": 23}
     return config
 
@@ -107,7 +103,7 @@ def _fused_config(
     *,
     width: int = 32,
     charge: tuple[int, ...] = (16, 16),
-    blocks: int = 1,
+    dual_block: bool = False,
 ) -> dict:
     """A scalar charge projection eligible for the fused operator."""
     config = _compressible_config(
@@ -116,7 +112,7 @@ def _fused_config(
     config["long_range"].update(channels=1, periodic=periodic)
     if kernel == "sog":
         config["long_range"]["kernel"] = {"type": "sog", "n_gaussian": 4}
-    if blocks == 2:
+    if dual_block:
         config["descriptor"].update(channels=32, n_blocks=2, rcut=[3.0, 2.5])
     return config
 
@@ -132,16 +128,68 @@ def _perturbed_model(config: dict) -> torch.nn.Module:
     return model
 
 
-def _assert_inference_outputs(
-    actual: tuple[np.ndarray, ...],
-    expected: dict[str, torch.Tensor],
-    tol: float = 1e-10,
+def _assert_energy_derivatives(
+    model: torch.nn.Module,
+    coord: np.ndarray,
+    atype: np.ndarray,
+    box: np.ndarray | None = None,
+    *,
+    force_atol: float,
+    step: float = 1e-5,
+    hessian_step: float | None = None,
+    output: dict[str, torch.Tensor] | None = None,
+    virial_atol: float | None = None,
+    hessian_atol: float | None = None,
 ) -> None:
-    for name, value in zip(OUTPUT_NAMES, actual, strict=True):
-        np.testing.assert_allclose(
-            value,
-            expected[name].detach().cpu().numpy(),
-            rtol=tol,
-            atol=tol,
-            err_msg=name,
+    """Batch the two signs of every Cartesian or strain perturbation."""
+    types = _tensor(atype, torch.int64)
+    cell = None if box is None else _tensor(box)
+    out = model(_tensor(coord), types, box=cell) if output is None else output
+
+    def negative_slope(samples: torch.Tensor, step: float) -> np.ndarray:
+        minus, plus = samples.detach().chunk(2)
+        return ((minus - plus) / (2 * step)).cpu().numpy()
+
+    def displace(step: float) -> dict[str, torch.Tensor]:
+        delta = np.eye(coord.size).reshape(coord.size, -1, 3) * step
+        positions = np.concatenate((coord - delta, coord + delta))
+        cells = None if cell is None else cell.repeat(len(positions), 1, 1)
+        return model(_tensor(positions), types.repeat(len(positions), 1), box=cells)
+
+    displaced = displace(step)
+    force_fd = negative_slope(displaced["energy"], step).reshape(coord.shape)
+    assert np.isfinite(force_fd).all() and np.any(force_fd)
+    np.testing.assert_allclose(
+        out["force"].detach().cpu().numpy(), force_fd, atol=force_atol
+    )
+
+    if virial_atol is not None:
+        # Positions and cell vectors transform together at fixed fractional
+        # coordinates. The first virial index is the displaced component.
+        delta = np.eye(9).reshape(9, 3, 3) * step
+        strain = np.concatenate((np.eye(3) - delta, np.eye(3) + delta))
+        transform = strain.transpose(0, 2, 1)
+        samples = model(
+            _tensor(coord @ transform),
+            types.repeat(len(strain), 1),
+            box=None if box is None else _tensor(box @ transform),
         )
+        virial_fd = negative_slope(samples["energy"], step)
+        np.testing.assert_allclose(
+            out["virial"].detach().cpu().numpy().reshape(3, 3),
+            virial_fd.reshape(3, 3),
+            atol=virial_atol,
+        )
+
+    if hessian_atol is not None:
+        hessian_model = copy.deepcopy(model)
+        hessian_model.enable_hessian()
+        hessian = hessian_model(_tensor(coord), types, box=cell)["hessian"]
+        hessian = hessian.detach().cpu().numpy().reshape(coord.size, coord.size)
+        if hessian_step is not None and hessian_step != step:
+            step = hessian_step
+            displaced = displace(step)
+        hessian_fd = negative_slope(displaced["force"], step)
+        hessian_fd = hessian_fd.reshape(coord.size, coord.size).T
+        np.testing.assert_allclose(hessian, hessian_fd, atol=hessian_atol)
+        np.testing.assert_allclose(hessian, hessian.T, atol=1e-10)

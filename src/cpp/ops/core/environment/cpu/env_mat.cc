@@ -13,10 +13,10 @@ void evaluate_center(std::vector<T>& values,
                      int center,
                      const std::vector<int>& neighbors,
                      const std::vector<int>& sec,
-                     float rmin,
-                     float rmax,
+                     deepmd::detail::type_identity_t<T> rmin,
+                     deepmd::detail::type_identity_t<T> rmax,
                      const SimulationRegion<T>* region = nullptr) {
-  const int nnei = sec.back();
+  const std::size_t nnei = sec.back();
   values.resize(nnei * Components);
   deriv.resize(nnei * Components * 3);
   rij.resize(nnei * 3);

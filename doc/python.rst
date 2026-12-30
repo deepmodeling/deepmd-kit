@@ -39,6 +39,11 @@ Other observables
 .. autoclass:: deepmd.infer.DeepDensity
    :members: eval
 
+For named density outputs, call :meth:`~deepmd.infer.DeepEval.predict` on
+the density model with ``grid`` and optionally ``grid_batch_size``. Request
+``output=("density", "mask")`` to include the point validity mask. See the
+:doc:`grid example <model/outputs/density>` for the point order and units.
+
 .. autoclass:: deepmd.infer.DeepProperty
    :members: eval, task_dim
 
@@ -54,6 +59,8 @@ the model definition and arrays from a ``.dp`` file.
 .. autofunction:: deepmd.execution.checkpoint.select_checkpoint_head
 
 .. autofunction:: deepmd.dpmodel.serialization.load_dp_model
+
+.. autofunction:: deepmd.export.serialization.serialize_from_file
 
 .. autofunction:: deepmd.dpmodel.serialization.save_dp_model
 

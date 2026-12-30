@@ -14,67 +14,47 @@ from deepmd.execution.kernels.fitting.gpu.nv import (
 )
 
 
-def _route_stand_in(
-    alternating: dict[int, float | tuple[float, ...]],
-    trains: dict[str, dict[int, tuple]],
-    type_count: int = 3,
-) -> tuple[Any, list[int], list[tuple[str, int]]]:
-    """Return a route bench whose timings are those of the given stand-ins.
+class _TimedRoutes(fitting_routes._BlockBench):
+    """Replay fixed alternating and sustained times for each composition."""
 
-    ``alternating`` holds the replay time of every route in the alternating
-    replays of a sample, one time for every capture or one per capture after
-    the untimed round. ``trains`` holds the times of the trains of one route
-    at a time, one per capture, for each composition: every node of one type
-    (``"one type"``) and the node types of the sample (``"sample"``), drawn
-    among ``type_count`` types. The two lists returned with the bench record
-    the routes of the alternating replays, the untimed round included, and the
-    compositions and routes of the trains, in the order in which the bench
-    times them.
-    """
-    replayed: list[int] = []
-    trained: list[tuple[str, int]] = []
-    calls = 0
+    def __init__(
+        self,
+        alternating: dict[int, float],
+        trains: dict[str, dict[int, tuple]],
+        type_count: int = 3,
+    ) -> None:
+        self.alternating = alternating
+        self.trains = {
+            nodes: {choice: iter(times) for choice, times in routes.items()}
+            for nodes, routes in trains.items()
+        }
+        self.replayed: list[int] = []
+        self.trained: list[tuple[str, int]] = []
+        self.samples = self.checked = self.overturned = self.replays = 0
+        self.types = type_count
+        self.one_type = torch.zeros(64, dtype=torch.long)
 
-    def replay(graphs: dict, replays: int, times: dict[int, list[float]]) -> None:
-        nonlocal calls
-        # The first call of a sample is its untimed round, which takes the
-        # times of the first capture; call k > 0 times capture k - 1.
-        capture = max(calls - 1, 0)
-        calls += 1
-        for choice in graphs:
-            replayed.append(choice)
-            value = alternating[choice]
-            ms = value[capture] if isinstance(value, tuple) else value
-            times[choice].extend([ms] * replays)
+    def _inputs(self, node_count: int) -> tuple:
+        return None, torch.arange(64) % self.types, None
 
-    def capture(inputs: tuple, choices: list[int], rotation: int) -> dict:
+    def _capture(self, inputs: tuple, choices: list[int], rotation: int) -> dict:
         nodes = "sample" if bool(inputs[1].any()) else "one type"
         return {choice: (nodes, choice) for choice in choices}
 
-    def train_ms(graph: tuple[str, int]) -> float:
-        trained.append(graph)
+    def _replay_ms(self, graph: Any, count: int = 1) -> float:
+        return 5.0 * count
+
+    def _replay(
+        self, graphs: dict, replays: int, times: dict[int, list[float]]
+    ) -> None:
+        for choice in graphs:
+            self.replayed.append(choice)
+            times[choice].extend([self.alternating[choice]] * replays)
+
+    def _train_ms(self, graph: tuple[str, int]) -> float:
+        self.trained.append(graph)
         nodes, choice = graph
-        return remaining[nodes][choice].pop(0)
-
-    remaining = {
-        nodes: {choice: list(times) for choice, times in routes.items()}
-        for nodes, routes in trains.items()
-    }
-    bench = object.__new__(fitting_routes._BlockBench)
-    bench.samples = bench.checked = bench.overturned = bench.replays = 0
-    bench.types = type_count
-    bench.one_type = torch.zeros(64, dtype=torch.long)
-    bench._inputs = lambda node_count: (None, torch.arange(64) % type_count, None)
-    bench._capture = capture
-    bench._replay_ms = lambda graph: 5.0
-    bench._replay = replay
-    bench._train_ms = train_ms
-    return bench, replayed, trained
-
-
-def _alternating_ms(*gains: float) -> tuple[float, ...]:
-    """Return per-capture replay times whose gains over 1 ms are ``gains``, in percent."""
-    return tuple(1.0 / (1.0 + gain / 100.0) for gain in gains)
+        return next(self.trains[nodes][choice])
 
 
 def _train_order(nodes: str, rule: int, route: int) -> list[tuple[str, int]]:
@@ -106,7 +86,7 @@ def test_candidate_must_hold_for_both_compositions(
 ) -> None:
     """Reject a route if its median loss exceeds the tie on either composition."""
     rule, per_layer = 7, fitting_routes.PER_LAYER
-    bench, replayed, trained = _route_stand_in(
+    bench = _TimedRoutes(
         {per_layer: alternating_ms, rule: 1.0},
         {
             "one type": {per_layer: one_type_ms, rule: (1.0, 1.0)},
@@ -118,59 +98,25 @@ def test_candidate_must_hold_for_both_compositions(
     assert bench.samples == 1
     # The untimed round and the captures of the sample, two routes each.
     captures = 1 if alternating_ms > 1.0 else 3
-    assert len(replayed) == 2 * (1 + captures)
+    assert len(bench.replayed) == 2 * (1 + captures)
     checked = int(compositions > 0)
     assert (bench.checked, bench.overturned) == (checked, checked - per_layer_wins)
     order = _train_order("one type", rule, per_layer) + _train_order(
         "sample", rule, per_layer
     )
-    assert trained == order[: 4 * compositions]
+    assert bench.trained == order[: 4 * compositions]
 
 
-@pytest.mark.parametrize(
-    ("gains", "other", "expected", "captures"),
-    [
-        pytest.param((2, 2, 10, 2, 2, 10, 2), None, "rules", 3, id="high-variance"),
-        pytest.param(
-            (2.5, 2.5, -6, 2.5, 2.5, -6, 2.5), (2,) * 7, "shape", 7, id="stable-rival"
-        ),
-        pytest.param(
-            (2.2, 2.2, -6, 0, 0, 0, 0),
-            (1.9, 2, 2.1, 0, 0, 0, 0),
-            "rules",
-            7,
-            id="unsettled-rival",
-        ),
-        pytest.param((6,) * 7, (-6,) * 7, "per-layer", 3, id="settled"),
-        pytest.param(
-            (6, 5, 0, 6, 5, 0, 5), (4,) * 7, "per-layer", 3, id="gain-before-margin"
-        ),
-    ],
-)
-def test_candidates_must_exceed_their_own_variation(
-    gains: tuple[float, ...],
-    other: tuple[float, ...] | None,
-    expected: str,
-    captures: int,
-) -> None:
-    """Reject noisy gains, wait for unsettled rivals and rank by median gain."""
-    rule, shape, per_layer = 7, 5, fitting_routes.PER_LAYER
-    alternating: dict[int, float | tuple[float, ...]] = {rule: 1.0}
-    if other is not None:
-        alternating[shape] = _alternating_ms(*other)
-    alternating[per_layer] = _alternating_ms(*gains)
-    level = dict.fromkeys(alternating, (1.0, 1.0))
-    bench, replayed, trained = _route_stand_in(
-        alternating, {"one type": level, "sample": level}
-    )
-    winner = {"rules": rule, "per-layer": per_layer, "shape": shape}[expected]
-    assert bench.winner(4096, rule, list(alternating)) == winner
-    assert len(replayed) == len(alternating) * (1 + captures)
-    assert bench.checked == int(winner != rule)
-    if winner != rule:
-        assert trained == _train_order("one type", rule, winner) + _train_order(
-            "sample", rule, winner
-        )
+def test_candidates_must_exceed_their_own_variation() -> None:
+    """Sample uncertain gains and rank admitted routes by median speedup."""
+    rank = fitting_routes._rank_candidates
+    assert rank({1: [0.06]}, 0) is None
+    assert rank({1: [-0.06]}, 0) == []
+    assert rank({1: [0.06], 2: [0.02]}, 1) is None
+    assert rank({1: [0.02, 0.02, 0.10]}, 1) == []
+    assert rank({1: [0.025, 0.025, -0.06], 2: [0.02]}, 2) == [2]
+    # The first candidate has a higher median but a smaller margin.
+    assert rank({1: [0.06, 0.05, 0.0], 2: [0.04]}, 1) == [1, 2]
 
 
 @pytest.mark.parametrize(
@@ -186,7 +132,7 @@ def test_candidates_are_tried_in_gain_order(
     candidates = [fitting_routes.PER_LAYER, 5, 6][: len(one_type_ms)]
     alternating = {choice: 0.95 + 0.01 * i for i, choice in enumerate(candidates)}
     one_type = dict(zip(candidates, ((ms, ms) for ms in one_type_ms), strict=True))
-    bench, _, trained = _route_stand_in(
+    bench = _TimedRoutes(
         {**alternating, rule: 1.0},
         {
             "one type": {**one_type, rule: (1.0,) * (2 * len(candidates))},
@@ -200,7 +146,7 @@ def test_candidates_are_tried_in_gain_order(
     order = [train for c in tried for train in _train_order("one type", rule, c)]
     if expected is not None:
         order += _train_order("sample", rule, winner)
-    assert trained == order
+    assert bench.trained == order
 
 
 @pytest.mark.parametrize(
@@ -219,12 +165,12 @@ def test_strict_gain_bound_and_inclusive_train_tie(
     monkeypatch.setattr(fitting_routes, "TIE", 0.125)
     rule, per_layer = 7, fitting_routes.PER_LAYER
     level = {per_layer: (1.0, 1.0), rule: (rule_train_ms, rule_train_ms)}
-    bench, _, trained = _route_stand_in(
+    bench = _TimedRoutes(
         {per_layer: 1.0, rule: rule_ms}, {"one type": level, "sample": level}
     )
     expected = per_layer if per_layer_wins else rule
     assert bench.winner(4096, rule, [per_layer, rule]) == expected
-    assert len(trained) == 4 * compositions
+    assert len(bench.trained) == 4 * compositions
 
 
 def test_equal_margin_requires_another_stage(
@@ -233,14 +179,8 @@ def test_equal_margin_requires_another_stage(
     """Every rival must clear the stage margin to finish early."""
     monkeypatch.setattr(fitting_routes, "TIE", 0.125)
     monkeypatch.setattr(fitting_routes, "STAGE_MARGINS", (0.25, 0.125))
-    rule, per_layer = 7, fitting_routes.PER_LAYER
-    level = {per_layer: (1.0, 1.0), rule: (1.0, 1.0)}
-    bench, replayed, _ = _route_stand_in(
-        {per_layer: 1.0, rule: 1.25}, {"one type": level, "sample": level}
-    )
-    assert bench.winner(4096, rule, [per_layer, rule]) == per_layer
-    # The untimed round and the captures of the three stages, two routes each.
-    assert len(replayed) == 2 * (1 + sum(fitting_routes.STAGE_CAPTURES))
+    assert fitting_routes._rank_candidates({1: [0.25]}, 1) is None
+    assert fitting_routes._rank_candidates({1: [0.25]}, 2) == [1]
 
 
 @pytest.mark.parametrize(("span_ms", "replays"), [(24.0, 12), (0.5, 9)])
@@ -279,8 +219,13 @@ def test_train_excludes_lead_in_and_times_a_median(
 
     monkeypatch.setattr(torch.cuda, "Event", Event)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
-    bench = object.__new__(fitting_routes._RouteBench)
-    bench.device, bench.replays = torch.device("cuda"), 0
+
+    class Timer(fitting_routes._RouteBench):
+        def __init__(self) -> None:
+            self.device = torch.device("cuda")
+            self.replays = 0
+
+    bench = Timer()
     assert bench._train_ms(types.SimpleNamespace(replay=replay)) == 7.0
     assert calls == bench.replays == 10 + replays
 
@@ -289,12 +234,12 @@ def test_one_element_is_timed_once() -> None:
     """The uniform and sampled compositions coincide for a single element."""
     rule, per_layer = 7, fitting_routes.PER_LAYER
     level = {per_layer: (0.95, 0.95), rule: (1.0, 1.0)}
-    bench, _, trained = _route_stand_in(
+    bench = _TimedRoutes(
         {per_layer: 0.95, rule: 1.0}, {"one type": level}, type_count=1
     )
     assert bench.winner(4096, rule, [per_layer, rule]) == per_layer
     assert (bench.checked, bench.overturned) == (1, 0)
-    assert trained == _train_order("one type", rule, per_layer)
+    assert bench.trained == _train_order("one type", rule, per_layer)
 
 
 @pytest.mark.parametrize(
@@ -312,7 +257,7 @@ def test_bisection_uses_mean_gain_across_compositions(
 ) -> None:
     """Bisection between two alternatives uses only consecutive replays."""
     rule, shape, per_layer = 7, 5, fitting_routes.PER_LAYER
-    bench, replayed, trained = _route_stand_in(
+    bench = _TimedRoutes(
         {per_layer: 0.95, shape: 1.0},
         {
             "one type": {per_layer: one_type_ms, shape: (1.0, 1.0)},
@@ -322,7 +267,7 @@ def test_bisection_uses_mean_gain_across_compositions(
     expected = shape if second_wins else per_layer
     assert bench.winner(4096, rule, [per_layer, shape]) == expected
     assert (bench.samples, bench.checked, bench.overturned) == (1, 1, 0)
-    assert replayed == []
-    assert trained == _train_order("one type", per_layer, shape) + _train_order(
+    assert bench.replayed == []
+    assert bench.trained == _train_order("one type", per_layer, shape) + _train_order(
         "sample", per_layer, shape
     )

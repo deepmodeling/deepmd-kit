@@ -6,9 +6,6 @@ from __future__ import (
 )
 
 import io
-from contextvars import (
-    ContextVar,
-)
 from dataclasses import (
     dataclass,
 )
@@ -16,29 +13,31 @@ from enum import (
     IntEnum,
 )
 from functools import (
-    cache,
     cached_property,
 )
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
-
-import torch
 
 from deepmd.dpmodel.output_def import (
     OutputVariableCategory,
     OutputVariableDef,
 )
 from deepmd.execution.kernels.dispatch import (
-    kernel_target,
+    cuda_device,
+)
+from deepmd.execution.programs.contract import (
+    CanonicalInputs,
+)
+from deepmd.execution.runtime import (
+    torch,
+)
+from deepmd.execution.runtime.submission import (
+    GraphSubmission,
+    graph_session_type,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import (
-        Callable,
-    )
-
     from torch._inductor.package import (
         AOTICompiledModel,
     )
@@ -46,14 +45,17 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
     )
+    from deepmd.evaluation.budget import (
+        AutoBatchSize,
+    )
     from deepmd.execution.graph import (
         GraphInputs,
     )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
     )
-    from deepmd.execution.runtime.budget import (
-        AutoBatchSize,
+    from deepmd.execution.runtime.precision import (
+        MatmulPrecisionPolicy,
     )
 
 
@@ -63,11 +65,12 @@ def load_package(source: str | bytes, device: torch.device) -> AOTICompiledModel
         aoti_load_package,
     )
 
-    return aoti_load_package(
-        io.BytesIO(source) if isinstance(source, bytes) else source,
-        run_single_threaded=True,
-        device_index=device.index if device.index is not None else -1,
-    )
+    with cuda_device(device):
+        return aoti_load_package(
+            io.BytesIO(source) if isinstance(source, bytes) else source,
+            run_single_threaded=True,
+            device_index=device.index if device.index is not None else -1,
+        )
 
 
 @dataclass
@@ -75,7 +78,6 @@ class LiveGraph:
     """Evaluate named graph inputs with the selected head's live weights."""
 
     model: torch.nn.Module
-    device: torch.device
     compile_eval: bool
 
     @cached_property
@@ -83,14 +85,10 @@ class LiveGraph:
         """Share compiled predictions and derivative traces within this session."""
         if not self.compile_eval:
             return None
-        from deepmd.execution.programs.capabilities import (
-            check_compile_torch_version,
-        )
         from deepmd.execution.programs.executor import (
             ModelExecutor,
         )
 
-        check_compile_torch_version()
         return ModelExecutor(self.model, compile_eval=True)
 
     def __call__(
@@ -102,24 +100,15 @@ class LiveGraph:
         request: frozenset[str],
         do_atomic_virial: bool,
     ) -> dict[str, torch.Tensor]:
-        # Python coordinates enter a bounded search in double precision,
-        # independently of the working precision of the selected endpoints.
-        graph = inputs.graph
-        input_precision = (
-            torch.float64
-            if graph.selection is not None or graph.coord is not None
-            else None
+        return inputs.evaluate(
+            self.model,
+            topologies,
+            executor=self.executor,
+            do_atomic_virial=do_atomic_virial,
+            request=request,
+            n_global=n_global,
+            input_precision=inputs.external_precision,
         )
-        with kernel_target(self.device):
-            return inputs.evaluate(
-                self.model,
-                topologies,
-                executor=self.executor,
-                do_atomic_virial=do_atomic_virial,
-                request=request,
-                n_global=n_global,
-                input_precision=input_precision,
-            )
 
 
 class BoxedGraph:
@@ -139,7 +128,8 @@ class BoxedGraph:
 
     def __call__(self, *args: torch.Tensor | None) -> dict[str, torch.Tensor]:
         # boxed_run steals the list. The persistent inputs keep their owners.
-        out = self.loader.boxed_run([x for x in args if x is not None])
+        with cuda_device(self.device):
+            out = self.loader.boxed_run([x for x in args if x is not None])
         return dict(zip(self.output_keys, out, strict=True))
 
     @cached_property
@@ -167,18 +157,20 @@ class GraphRequest:
 
     keys: tuple[str, ...]
     requested: frozenset[str]
-    frame_keys: frozenset[str]
+    per_frame_keys: frozenset[str]
     tally: _Tally
     hessian: bool
+    precision: MatmulPrecisionPolicy
 
     @classmethod
     def select(
         cls,
         keys: tuple[str, ...],
         fields: dict[str, OutputVariableDef],
+        precision: MatmulPrecisionPolicy,
     ) -> GraphRequest:
         """Bind a request to the model's physical output definitions."""
-        frame_keys = frozenset(key for key in keys if not fields[key].atomic)
+        per_frame_keys = frozenset(key for key in keys if not fields[key].atomic)
         categories = {fields[key].category for key in keys}
         if OutputVariableCategory.DERV_C in categories:
             tally = _Tally.ATOMIC
@@ -193,9 +185,10 @@ class GraphRequest:
         return cls(
             keys,
             frozenset(keys),
-            frame_keys,
+            per_frame_keys,
             tally,
             OutputVariableCategory.DERV_R_DERV_R in categories,
+            precision,
         )
 
     @property
@@ -211,52 +204,61 @@ class GraphRequest:
         batch_size: AutoBatchSize | None = None,
     ) -> dict[str, torch.Tensor]:
         """Limit live derivatives without changing an exported program's ABI."""
-        if isinstance(program, LiveGraph):
-            with torch.set_grad_enabled(self.tally != _Tally.ENERGY_ONLY):
-                return program(
-                    *inputs,
-                    request=self.requested,
-                    do_atomic_virial=self.atomic_virial,
-                )
-        if not bind_tally or (self.atomic_virial and batch_size is None):
-            return program(*inputs)
-
-        # Complete canonical frames share one count tensor for n_node and
-        # n_local. The fused operator looks up its request by that address.
-        types, _, local = inputs[:3]
-        assert types is not None and local is not None
-        # Without a source transpose, the native default already stops at
-        # the frame virial. Automatic batching still needs workspace feedback.
-        if batch_size is None and self.tally is _Tally.GLOBAL:
-            source_ptr = inputs[6]
-            assert source_ptr is not None
-            if source_ptr.numel() != types.numel() + 1:
+        # AOTInductor fixes matrix precision at compilation. Its loader
+        # consumes optional slots directly when building the argument list.
+        if isinstance(program, BoxedGraph):
+            if not bind_tally:
                 return program(*inputs)
+            return self._submit(program, inputs, inputs, batch_size)
+
+        with self.precision.applied(training=False):
+            if isinstance(program, LiveGraph):
+                with torch.set_grad_enabled(self.tally != _Tally.ENERGY_ONLY):
+                    return program(
+                        *inputs,
+                        request=self.requested,
+                        do_atomic_virial=self.atomic_virial,
+                    )
+            args = (
+                inputs.tensor_args() if isinstance(inputs, CanonicalInputs) else inputs
+            )
+            if not bind_tally:
+                return program(*args)
+            return self._submit(program, inputs, args, batch_size)
+
+    def _submit(
+        self,
+        program: BoxedGraph | torch.nn.Module,
+        inputs: CanonicalInputs,
+        args: tuple,
+        batch_size: AutoBatchSize | None,
+    ) -> dict[str, torch.Tensor]:
+        """Bind the requested tally to the canonical graph's owned atom counts."""
+        if self.atomic_virial and batch_size is None:
+            return program(*args)
+
+        # Without a source transpose, the native default already stops at
+        # the frame virial. Automatic batching can still request an estimate.
+        nodes = inputs.atype.numel()
+        if (
+            batch_size is None
+            and self.tally is _Tally.GLOBAL
+            and inputs.source_row_ptr.numel() != nodes + 1
+        ):
+            return program(*args)
         result: dict[str, torch.Tensor]
 
         def submit(checkpoint: bool) -> None:
             nonlocal result
-            result = program(*inputs)
+            result = program(*args)
 
-        token = _submission.set(submit)
-        try:
-            fraction = _session_type().submit(local, types.numel(), int(self.tally))
-        finally:
-            _submission.reset(token)
+        # The fused operator identifies the request by the address of n_local.
+        with GraphSubmission(submit):
+            fraction = graph_session_type().submit(
+                inputs.n_local, nodes, int(self.tally)
+            )
         if batch_size is not None:
+            # An operator may report its peak workspace fraction. Zero
+            # indicates that no estimate is available for this submission.
             batch_size.observe_workspace(fraction)
         return result
-
-
-# Direct calls, warmup and capture enter Python. Replay runs on the device.
-# The context belongs to the submitting thread and holds no model between calls.
-_submission: ContextVar[Callable[[bool], None]] = ContextVar("graph_submission")
-
-
-@cache
-def _session_type() -> Any:
-    @torch.library.impl("deepmd::_graph_submit", "CUDA")
-    def submit(n_local: torch.Tensor, checkpoint: bool) -> None:
-        _submission.get()(checkpoint)
-
-    return torch.classes.deepmd.GraphSession

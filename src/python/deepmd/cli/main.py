@@ -2,10 +2,6 @@
 """Command-line interface for DeePMD-kit."""
 
 import argparse
-import logging
-from pathlib import (
-    Path,
-)
 
 from deepmd import (
     __version__,
@@ -20,13 +16,9 @@ from deepmd.cli import (
     skills,
     training,
 )
-
-
-def get_ll(log_level: str) -> int:
-    """Convert a verbosity number or logging name to a logging level."""
-    if log_level.isdigit():
-        return (4 - int(log_level)) * 10
-    return getattr(logging, log_level)
+from deepmd.cli.arguments import (
+    get_ll,
+)
 
 
 def main_parser() -> argparse.ArgumentParser:
@@ -72,16 +64,5 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
 def main(args: list[str] | None = None) -> None:
     """Execute the selected command."""
     options = parse_args(args)
-    if options.command is None:
-        return
-    if hasattr(options, "log_level"):
-        from deepmd.loggers import (
-            set_log_handles,
-        )
-
-        set_log_handles(
-            options.log_level,
-            Path(options.log_path) if options.log_path else None,
-            mpi_log=getattr(options, "mpi_log", None),
-        )
-    options.handler(options)
+    if options.command is not None:
+        options.handler(options)

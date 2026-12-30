@@ -2,34 +2,24 @@
 # ruff: noqa: ANN001, ANN202
 """Bindings and model entry for the fused SO(2) value path, training form.
 
-The CUDA operator ``deepmd::sezm_so2_value_fwd`` (see
-``cpp/ops/torch/dpa4/gpu/nv/so2_conv_train/dispatch.cu``) evaluates the value stream of one
-``SO2Convolution`` up to the attention aggregation behind one differentiable
-boundary: the gather into the edge frame over the structural block-diagonal non-zeros of
-the Wigner-D matrix, the edge-conditioned radial degree mixing, the
-cross-focus competition weight from the ``l = 0`` scalars, every gated
-mixing layer, and the final identity layer with its edge-major store. Narrow
-layouts keep the rotated input and all inter-layer activations in a
-resident tile kernel; wide layouts compose the rotation kernels and strided
-cuBLASLt contractions inside the operator. In both cases only the operator
-outputs and backward anchors cross the dispatcher boundary (the stacked
-pre-activations ``z_all``, the final gated activation ``u_final``, and the
-competition weight ``alpha``).
+The CUDA operator ``deepmd::sezm_so2_value_fwd`` gathers node features,
+rotates them into the edge frame, mixes radial degrees, computes the
+cross-focus competition weight from the ``l = 0`` scalars and evaluates the
+gated stack with its final residual linear layer. The descriptor selects
+attention aggregation separately. Narrow layouts retain activations in a
+resident tile. Wide layouts use rotation kernels and strided cuBLASLt
+contractions. The operator returns local features and three backward
+anchors (``z_all``, ``u_final`` and ``alpha``).
 
-The backward is one CUDA operator (``deepmd::sezm_so2_value_bwd``): the
-rotated input is recomputed by the fused rotate-mix forward, the mixing
-traversal runs with its weight contractions, the competition head is
-differentiated in closed form from the stored ``alpha``, and the rotation
-gradients flow through the fused rotation backward with the contention-free
-CSR segment reduction. The weight contractions run only when a parameter
-gradient is requested: the force pass (``autograd.grad(E, coord)``)
-differentiates the coordinate chain alone, and its parameter-gradient GEMMs
-would be discarded. The second order a force loss requires is likewise one
-CUDA operator (``deepmd::sezm_so2_value_bwd2``), analytic for the
-force-loss regime where the cotangent enters only through the node-feature
-gradient. Once the packed Wigner runs have been built, the value path itself
-therefore never leaves the CUDA library. The shared run builder evaluates its
-quaternion monomials with Triton and contracts them with one framework matmul.
+The first backward (``deepmd::sezm_so2_value_bwd``) recomputes the rotated
+input, differentiates the stack and the competition head and reduces node
+gradients over the endpoint CSR views. It skips weight contractions when
+parameter gradients are unnecessary. The second backward
+(``deepmd::sezm_so2_value_bwd2``) differentiates source and destination
+feature gradients, packed Wigner gradients and radial kernel gradients
+for force losses. It requires the incoming gradients of all three backward
+anchors to be None. The Wigner run builder uses Triton monomials and one
+matrix multiplication.
 
 A two-source block gathers ``x[src] + x_dst[dst]`` as the message of every
 edge, with ``x_dst`` the destination feature buffer of the edge cache. The
@@ -37,10 +27,6 @@ operator takes ``x_dst`` and ``dst`` as optional inputs, adds the destination
 row in the gather of every edge, reduces the destination gradient over the
 destination CSR view (the trailing ``grad_x_dst`` output of the backward), and
 carries the destination cotangent of the force loss through the second order.
-
-The downstream attention operations (segmented softmax, flash aggregation
-and head gating) run as Triton operators in the traced graph, where the
-compiler can fuse them with neighboring operations.
 
 Supported configuration
 -----------------------
@@ -67,6 +53,7 @@ from __future__ import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    NamedTuple,
 )
 
 import torch
@@ -89,11 +76,18 @@ from deepmd.execution.kernels.dpa4.so2 import (
     value_path_supported,
     value_radial_inputs,
 )
+from deepmd.execution.kernels.dpa4.topology import (
+    cached_edge_csr,
+)
 from deepmd.execution.kernels.dpa4.wigner_tables import (
+    cached_wigner_runs,
     wigner_run_tables,
 )
 
 if TYPE_CHECKING:
+    from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
+        EdgeCache,
+    )
     from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
         SO2Convolution,
     )
@@ -246,7 +240,7 @@ def _bwd_fake(
             x.new_empty(0),
             x.new_empty(0),
             x.new_empty(0),
-            x.new_empty(0),
+            alpha.new_empty((0, n_focus_z)),
         )
     return (
         x.new_empty(x.shape),
@@ -532,12 +526,11 @@ def _value_train_bwd_impl(
 
     Under ``keep_state`` (the force regime) the mixing traversal's per-layer
     surfaces, the total input gradient and the scalar competition contraction
-    ride out as trailing outputs; the second order consumes them and replays
-    nothing. The weight contractions run only under ``with_weights``; with
-    the competition norm active they include the norm scales, whose gradient
-    leaves through the ``grad_scale`` output (zero-sized otherwise). The
-    trailing ``grad_x_dst`` output carries the destination-operand gradient
-    of a two-source call and is zero-sized otherwise.
+    form the five saved outputs used by the second backward. Weight contractions
+    run only under ``with_weights``. With a competition norm they include the
+    learnable scales, whose gradient appears in the ``grad_scale`` output
+    (zero-sized otherwise). The trailing ``grad_x_dst`` output carries the
+    destination gradient of a two-source call and is zero-sized otherwise.
     """
     return torch.ops.deepmd.sezm_so2_value_bwd(
         grad_x_local,
@@ -587,7 +580,40 @@ _value_train_bwd_op = torch.library.custom_op(
 _value_train_bwd_op.register_fake(_bwd_fake)
 
 
-def _value_train_bwd_setup_context(ctx, inputs, output):
+class _ValueGradients(NamedTuple):
+    """Output slots of deepmd::sezm_so2_value_bwd and their cotangents."""
+
+    grad_x: Tensor | None
+    grad_runs: Tensor | None
+    grad_kc: Tensor | None
+    grad_cb: Tensor | None
+    grad_w_fc: Tensor | None
+    grad_bias: Tensor | None
+    grad_w0_all: Tensor | None
+    grad_w1_all: Tensor | None
+    grad_gw_all: Tensor | None
+    kept_grad_u0: Tensor | None
+    kept_upstream: Tensor | None
+    kept_grad_z: Tensor | None
+    kept_gate_logit: Tensor | None
+    kept_grad_alpha_mix: Tensor | None
+    grad_scale: Tensor | None
+    grad_x_dst: Tensor | None
+
+    def saved_state(self) -> tuple[Tensor | None, ...]:
+        """Pack the five linearization tensors in the second backward's order."""
+        return (
+            self.kept_grad_u0,
+            self.kept_upstream,
+            self.kept_grad_z,
+            self.kept_gate_logit,
+            self.kept_grad_alpha_mix,
+        )
+
+
+def _value_train_bwd_setup_context(
+    ctx: Any, inputs: tuple[Any, ...], output: tuple[Tensor, ...]
+) -> None:
     (
         grad_x_local,
         x,
@@ -618,13 +644,13 @@ def _value_train_bwd_setup_context(ctx, inputs, output):
         label_smoothing,
         norm_eps,
         keep_state,
-        with_weights,
+        _with_weights,
         x_dst,
         dst,
         dst_order,
         dst_rowptr,
     ) = inputs
-    kept = output[9:14] if keep_state else (None, None, None, None, None)
+    kept = _ValueGradients(*output).saved_state() if keep_state else ()
     ctx.save_for_backward(
         grad_x_local,
         x,
@@ -652,7 +678,7 @@ def _value_train_bwd_setup_context(ctx, inputs, output):
     )
     ctx.set_materialize_grads(False)
     ctx.had_upstream = h_z is not None or h_uf is not None or h_alpha is not None
-    ctx.keep_state = keep_state
+    ctx.input_count = len(inputs)
     ctx.lmax = lmax
     ctx.n_focus = n_focus
     ctx.rank = rank
@@ -662,7 +688,9 @@ def _value_train_bwd_setup_context(ctx, inputs, output):
     ctx.norm_eps = norm_eps
 
 
-def _value_train_bwd_backward(ctx, h_gx, *h_rest: Tensor | None):
+def _value_train_bwd_backward(
+    ctx: Any, *cotangents: Tensor | None
+) -> tuple[Tensor | None, ...]:
     """Analytic second order, force-loss regime.
 
     The force graph sends cotangents through the node-feature, packed-run
@@ -671,13 +699,28 @@ def _value_train_bwd_backward(ctx, h_gx, *h_rest: Tensor | None):
     two-source call; the parameter gradients feed the optimizer and carry
     none. The whole linearization runs as one CUDA operator call.
     """
-    h_gruns, h_gkc, h_gxd = h_rest[0], h_rest[1], h_rest[-1]
-    if h_gx is None and all(h is None for h in h_rest):
-        return (None,) * 34
-    if any(h is not None for h in h_rest[2:-1]) or ctx.had_upstream:
+    if all(h is None for h in cotangents):
+        return (None,) * ctx.input_count
+    if ctx.had_upstream:
         raise NotImplementedError(
-            "sezm_so2_value_bwd second order supports the force-loss regime "
-            "only: cotangents on parameter gradients are not implemented"
+            "Double backward requires the incoming gradients for z_all, "
+            "u_final and alpha to be None."
+        )
+    h = _ValueGradients(*cotangents)
+    unsupported = (
+        h.grad_cb,
+        h.grad_w_fc,
+        h.grad_bias,
+        h.grad_w0_all,
+        h.grad_w1_all,
+        h.grad_gw_all,
+        h.grad_scale,
+        *h.saved_state(),
+    )
+    if any(value is not None for value in unsupported):
+        raise NotImplementedError(
+            "sezm_so2_value_bwd supports double backward only through "
+            "grad_x, grad_runs, grad_kc and grad_x_dst."
         )
     (
         grad_x_local,
@@ -702,11 +745,7 @@ def _value_train_bwd_backward(ctx, h_gx, *h_rest: Tensor | None):
         dst,
         dst_order,
         dst_rowptr,
-        kept_grad_u0,
-        kept_upstream,
-        kept_grad_z,
-        kept_gate_logit,
-        kept_grad_alpha_mix,
+        *kept,
     ) = ctx.saved_tensors
     apply_alpha = bool(ctx.apply_alpha)
     rank = int(ctx.rank)
@@ -728,9 +767,9 @@ def _value_train_bwd_backward(ctx, h_gx, *h_rest: Tensor | None):
         _guf2,
         gxd2,
     ) = torch.ops.deepmd.sezm_so2_value_bwd2(
-        h_gx.contiguous() if h_gx is not None else torch.zeros_like(x),
-        h_gruns,
-        h_gkc,
+        h.grad_x.contiguous() if h.grad_x is not None else torch.zeros_like(x),
+        h.grad_runs,
+        h.grad_kc,
         grad_x_local,
         x,
         src,
@@ -749,11 +788,7 @@ def _value_train_bwd_backward(ctx, h_gx, *h_rest: Tensor | None):
         z_all,
         u_final,
         alpha,
-        kept_grad_u0,
-        kept_upstream,
-        kept_grad_z,
-        kept_gate_logit,
-        kept_grad_alpha_mix,
+        *kept,
         int(ctx.lmax),
         int(ctx.n_focus),
         rank,
@@ -761,7 +796,7 @@ def _value_train_bwd_backward(ctx, h_gx, *h_rest: Tensor | None):
         float(ctx.softmax_tau),
         float(ctx.label_smoothing),
         float(ctx.norm_eps),
-        h_gxd.contiguous() if h_gxd is not None else None,
+        h.grad_x_dst.contiguous() if h.grad_x_dst is not None else None,
         None if x_dst is None else x_dst.contiguous(),
         dst,
         dst_order,
@@ -957,39 +992,22 @@ def _value_train_backward(ctx, grad_x_local, h_z, h_uf, h_alpha):
         dst_order,
         dst_rowptr,
     )
-    (
-        grad_x,
-        grad_runs,
-        grad_kc,
-        grad_cb,
-        grad_w_fc,
-        grad_bias,
-        grad_w0,
-        grad_w1,
-        grad_gw,
-    ) = res[:9]
-    # inputs: x, src, src_order, src_rowptr, runs, kc, cb, w_fc, fc_bias,
-    # norm_scale, w0_all, w1_all, gw_all, lmax, n_focus, rank, apply_alpha,
-    # softmax_tau, label_smoothing, norm_eps, x_dst, dst, dst_order,
-    # dst_rowptr.
+    grads = _ValueGradients(*res)
+    weighted_head = with_weights and apply_alpha
     return (
-        grad_x,
+        grads.grad_x,
         None,
         None,
         None,
-        grad_runs,
-        grad_kc,
-        grad_cb if rank > 0 else None,
-        grad_w_fc if (with_weights and apply_alpha and w_fc is not None) else None,
-        (grad_bias if (with_weights and apply_alpha and fc_bias is not None) else None),
-        (
-            res[14]
-            if (with_weights and apply_alpha and norm_scale is not None)
-            else None
-        ),
-        grad_w0 if with_weights else None,
-        grad_w1 if with_weights else None,
-        grad_gw if with_weights else None,
+        grads.grad_runs,
+        grads.grad_kc,
+        grads.grad_cb if rank > 0 else None,
+        grads.grad_w_fc if weighted_head and w_fc is not None else None,
+        grads.grad_bias if weighted_head and fc_bias is not None else None,
+        grads.grad_scale if weighted_head and norm_scale is not None else None,
+        grads.grad_w0_all if with_weights else None,
+        grads.grad_w1_all if with_weights else None,
+        grads.grad_gw_all if with_weights else None,
         None,
         None,
         None,
@@ -997,7 +1015,7 @@ def _value_train_backward(ctx, grad_x_local, h_z, h_uf, h_alpha):
         None,
         None,
         None,
-        res[15] if x_dst is not None else None,
+        grads.grad_x_dst if x_dst is not None else None,
         None,
         None,
         None,
@@ -1010,11 +1028,9 @@ _value_train_op.register_autograd(
 
 # Under autocast the node features arrive in bfloat16 while the Wigner
 # buffer and the parameters are float32, a mix the kernel cannot consume.
-# Align every floating-point input to the autocast dtype exactly as the
-# built-in matmuls do; the casts are recorded by autograd, so parameters
-# still accumulate float32 gradients. Inert outside an autocast region.
+# Cast only the forward inputs. The adjoint consumes the saved competition
+# weights in accumulator precision even inside an autocast region.
 _value_train_op.register_autocast("cuda", torch.bfloat16)
-_value_train_bwd_op.register_autocast("cuda", torch.bfloat16)
 
 
 class SO2ValueTrainCuda:
@@ -1040,7 +1056,7 @@ class SO2ValueTrainCuda:
     def __init__(self, conv: SO2Convolution) -> None:
         self._conv = conv
 
-        run_coeff, _, run_exponents, _ = wigner_run_tables(conv.lmax)
+        run_coeff, run_exponents = wigner_run_tables(conv.lmax).host
         # The table is a non-persistent buffer of the convolution: it moves
         # with the module and every trace captures it as a real tensor.
         conv.register_buffer(
@@ -1050,34 +1066,22 @@ class SO2ValueTrainCuda:
         )
         self._run_exponents = [int(value) for value in run_exponents.reshape(-1)]
 
-    def _run_coefficients(self, dtype: torch.dtype) -> Tensor:
-        """Return the packed-run coefficient table in the compute dtype."""
-        return self._conv._cuda_run_coeff.to(dtype=dtype)
-
     @torch.amp.autocast("cuda", enabled=False)
-    def edge_runs(self, edge_cache: Any) -> Tensor:
-        """Build and cache the packed Wigner rows shared by every block."""
-        store = getattr(edge_cache, "csr_cache", None)
-        key = f"runs:{self._conv.lmax}"
-        runs = None if store is None else store.get(key)
-        if runs is None:
-            from deepmd.execution.kernels.dpa4.gpu.nv.triton.wigner_monomials import (
-                wigner_monomials,
-            )
+    def _build_runs(self, quaternion: Tensor) -> Tensor:
+        """Evaluate the training rotation in the quaternion's precision."""
+        from deepmd.execution.kernels.dpa4.gpu.nv.triton.wigner_monomials import (
+            wigner_monomials,
+        )
 
-            quaternion = edge_cache.edge_quat
-            monomials = wigner_monomials(
-                quaternion,
-                self._run_exponents,
-                2 * self._conv.lmax,
-            )
-            runs = torch.matmul(
-                monomials,
-                self._run_coefficients(monomials.dtype).transpose(0, 1),
-            )
-            if store is not None:
-                store[key] = runs
-        return runs
+        monomials = wigner_monomials(
+            quaternion, self._run_exponents, 2 * self._conv.lmax
+        )
+        coeff = self._conv._cuda_run_coeff.to(dtype=monomials.dtype)
+        return torch.matmul(monomials, coeff.transpose(0, 1))
+
+    def edge_runs(self, edge_cache: EdgeCache) -> Tensor:
+        """Return the packed Wigner rows shared by the training blocks."""
+        return cached_wigner_runs(edge_cache, self._conv.lmax, self._build_runs)
 
     def __call__(
         self,
@@ -1105,21 +1109,13 @@ class SO2ValueTrainCuda:
         rad_feat : Tensor
             Projected radial features with shape (E, lmax+1, C_wide).
         """
-        from deepmd.execution.descriptors.dpa4_nn.edge_cache import (
-            cached_edge_csr,
-        )
-
         conv = self._conv
         src = edge_cache.src
         runs = self.edge_runs(edge_cache)
         w0_all, w1_all, gw_all = mixing_weights(conv, differentiable=conv.training)
         rad_feat, kc, cb, rank = value_radial_inputs(conv, radial_feat)
 
-        # The endpoint CSR views are built once per step and kept on the edge
-        # cache (the caller normally pre-populates the source view); a
-        # cache-less caller pays for its own. A two-source block adds the
-        # destination rows of ``destination_message`` to every gathered
-        # source row, so its gradient reduces over the destination view.
+        # A two-source block also reduces gradients over destination rows.
         src_order, src_rowptr = cached_edge_csr(edge_cache, "src", x.shape[0])
         x_dst = destination_operand(conv, edge_cache)
         dst, dst_order, dst_rowptr = None, None, None

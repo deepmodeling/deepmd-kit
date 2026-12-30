@@ -9,23 +9,24 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "../../ops/core/geometry/neighbors.h"
 #include "SimulationRegion.h"
 #include "common.h"
 #include "errors.h"
 #include "graph/assembly.h"
-#include "graph/tensors.h"
+#include "graph/cell.h"
+#include "graph/ranked.h"
 #include "neighbor_list.h"
-#include "region.h"
-#include "utilities.h"
 
 namespace deepmd::runtime {
 
-/// One directed edge: local endpoints and the extended neighbor's coordinates.
+/// One directed edge: local endpoints and the extended neighbor index.
 struct ReciprocalEdge {
   int center;
   int source;
@@ -110,23 +111,14 @@ inline bool reciprocal_images_match(const ReciprocalEdge* forward,
  * Domain-decomposed lists are checked by their producer across ranks instead.
  */
 template <typename Value>
-inline void check_reciprocal_nlist(const std::vector<std::vector<int>>& nlist,
-                                   const std::vector<int>& centers,
-                                   const std::vector<std::int64_t>& mapping,
-                                   const std::vector<Value>& coord,
-                                   int nloc,
-                                   int nall) {
+inline void check_reciprocal_nlist(const SkinTopology& topology,
+                                   const std::vector<Value>& coord) {
   const auto visit = [&](auto consume) {
-    for (size_t row = 0; row < nlist.size() && row < centers.size(); ++row) {
-      const int center = centers[row];
-      if (center < 0 || center >= nloc) {
-        continue;
-      }
-      for (const int neighbor : nlist[row]) {
-        if (neighbor >= 0 && neighbor < nall) {
-          consume(ReciprocalEdge{center, static_cast<int>(mapping[neighbor]),
-                                 neighbor});
-        }
+    for (int center = 0; center < topology.node_count; ++center) {
+      for (auto edge = topology.row_ptr[center];
+           edge < topology.row_ptr[center + 1]; ++edge) {
+        consume(ReciprocalEdge{center, topology.source_node[edge],
+                               topology.source_ext[edge]});
       }
     }
   };
@@ -139,7 +131,7 @@ inline void check_reciprocal_nlist(const std::vector<std::vector<int>>& nlist,
   };
   // The upper endpoint and direction form the minor key. Both histograms
   // can be counted on the original list before either scatter.
-  const auto nodes = static_cast<size_t>(nloc);
+  const auto nodes = static_cast<size_t>(topology.node_count);
   std::vector<size_t> hi(2 * nodes + 1), lo(nodes + 1);
   visit([&](const ReciprocalEdge& e) {
     ++hi[upper(e) + 1];
@@ -210,47 +202,6 @@ inline void check_frame_size(const char* name,
   }
 }
 
-inline void check_frame_box(std::size_t size) {
-  if (size) {
-    check_frame_size("box", size, 9);
-  }
-}
-
-// Normalize by the product of the lattice lengths to test independence
-// without imposing a length scale.
-inline void checked_cell_volume(const std::vector<double>& cell) {
-  const double volume = std::abs(deepmd::detail::cell_determinant(cell.data()));
-  double lengths = 1.;
-  for (int axis = 0; axis < 3; ++axis) {
-    const double* vector = cell.data() + 3 * axis;
-    lengths *= std::sqrt(dot3(vector, vector));
-  }
-  if (!std::isfinite(volume) || !(volume > 1e-6 * lengths)) {
-    throw deepmd_exception(
-        "A periodic cell requires three finite, independent lattice vectors. "
-        "Pass no cell for a non-periodic system.");
-  }
-}
-
-inline void check_long_range_box(const std::vector<double>& box,
-                                 bool periodic) {
-  if (!box.empty() && box.size() != 9) {
-    throw deepmd::deepmd_exception(
-        "a model with a long-range module evaluates one frame with a cell of "
-        "nine values, or without one, but got " +
-        std::to_string(box.size()) + " values.");
-  }
-  if (!box.empty() && !periodic) {
-    throw deepmd::deepmd_exception(
-        "the long-range module of this model serves complete non-periodic "
-        "systems only; pass no cell (in LAMMPS, a non-periodic boundary f, s "
-        "or m in every dimension), or train the module with periodic: true.");
-  }
-  if (!box.empty()) {
-    checked_cell_volume(box);
-  }
-}
-
 template <typename T>
 bool finite_position(const T* position) {
   return std::isfinite(position[0]) && std::isfinite(position[1]) &&
@@ -273,10 +224,8 @@ std::vector<T> gather_rows(const std::vector<T>& input,
 // Both host entry points retain the neighbor list's destination grouping.
 // Apply type exclusions with the cutoff so that each CSR view is built once.
 struct HostGraph {
+  const ProgramMetadata& program;
   const std::vector<int>& exclusions;
-  int ntypes;
-  double cutoff;
-  bool fp32;
   bool source_csr;
 
   template <typename T>
@@ -286,10 +235,14 @@ struct HostGraph {
                            const at::Tensor& nodes,
                            const at::Tensor& owned) const {
     const auto host = type_tensor(types, topology.node_count, torch::kCPU);
-    auto pack = assembleGraph(topology, coord.data(),
-                              host.const_data_ptr<std::int64_t>(),
-                              exclusions.empty() ? nullptr : exclusions.data(),
-                              ntypes, cutoff, fp32, source_csr, nodes.device());
+    // Compact programs upload the surviving source words and displacements
+    // only. Keep the offsets on the host until the live prefix is sliced.
+    const auto device =
+        program.canonical ? torch::Device(torch::kCPU) : nodes.device();
+    auto pack = assembleGraph(
+        topology, coord.data(), host.const_data_ptr<std::int64_t>(),
+        exclusions.empty() ? nullptr : exclusions.data(), program.ntypes,
+        program.rcut, program.edge_fp32, source_csr, device);
     pack.atype = host.to(nodes.device());
     pack.n_node = nodes;
     pack.n_local = owned;
@@ -297,8 +250,8 @@ struct HostGraph {
   }
 };
 
-// The auxiliary cell is local to neighbor construction. A non-periodic
-// long-range program must still receive the caller's empty cell.
+// Real atoms occupy the leading rows. Periodic images refer to those atoms
+// through the owner map and share their input and output slots.
 struct StandaloneFrame {
   std::vector<double> coord;
   std::vector<int> types, mapping;
@@ -372,7 +325,12 @@ struct StandaloneFrame {
     }
     // The two sites of a spin pair can move toward each other.
     rcut += 2 * std::sqrt(max_offset_squared);
-    if (rcut == 0) {
+    // Cell lists use a strict cutoff. The graph applies the model's
+    // inclusive bound to the current displacements.
+    if (rcut > 0) {
+      rcut = std::nextafter(rcut, std::numeric_limits<double>::infinity());
+    }
+    if (box.empty() || rcut == 0) {
       coord = std::move(xyz);
       types = original.empty() ? atype : std::move(real_types);
       owners.resize(owned);
@@ -382,58 +340,39 @@ struct StandaloneFrame {
       } else {
         mapping = std::move(original);
       }
+      if (rcut > 0) {
+        build_open_neighbors(neighbors, coord, rcut);
+      }
       return;
     }
-    // The cell list tests a strict upper bound. Graph assembly applies
-    // the inclusive model cutoff to the current physical displacements.
-    rcut = std::nextafter(rcut, std::numeric_limits<double>::infinity());
-    std::vector<double> cell(box.begin(), box.end());
-    if (cell.empty()) {
-      // A cutoff on each side isolates the cluster from its periodic images.
-      cell.resize(9, 0.0);
-      for (int axis = 0; axis < 3; ++axis) {
-        double lo = xyz[axis], hi = lo;
-        for (std::size_t i = axis; i < xyz.size(); i += 3) {
-          lo = std::min(lo, xyz[i]);
-          hi = std::max(hi, xyz[i]);
-        }
-        for (std::size_t i = axis; i < xyz.size(); i += 3) {
-          xyz[i] += rcut - lo;
-        }
-        cell[4 * axis] = hi - lo + 2.0 * rcut;
-      }
-    }
-
+    const std::vector<double> cell(box.begin(), box.end());
     checked_cell_volume(cell);
     SimulationRegion<double> region;
     region.reinitBox(cell.data());
-    if (!box.empty()) {
-      // Image generation assumes every owner lies in the primary cell.
-      // Subtract whole lattice vectors so in-cell positions stay unchanged.
-      for (std::size_t i = 0; i < xyz.size(); i += 3) {
-        double image[3];
-        region.phys2Inter(image, xyz.data() + i);
-        for (int axis = 0; axis < 3; ++axis) {
-          image[axis] =
-              ranked ? site_cell_index(image[axis], xyz.data() + i,
-                                       region.getRecBoxTensor() + 3 * axis)
-                     : std::floor(image[axis]);
-        }
-        if (image[0] == 0 && image[1] == 0 && image[2] == 0) {
-          continue;
-        }
-        double shift[3];
-        region.inter2Phys(shift, image);
-        for (int d = 0; d < 3; ++d) {
-          xyz[i + d] -= shift[d];
-        }
+    // Image generation assumes every owner lies in the primary cell.
+    // Subtract whole lattice vectors so in-cell positions stay unchanged.
+    for (std::size_t i = 0; i < xyz.size(); i += 3) {
+      double image[3];
+      region.phys2Inter(image, xyz.data() + i);
+      for (int axis = 0; axis < 3; ++axis) {
+        image[axis] = ranked
+                          ? site_cell_index(image[axis], xyz.data() + i,
+                                            region.getRecBoxTensor() + 3 * axis)
+                          : std::floor(image[axis]);
+      }
+      if (image[0] == 0 && image[1] == 0 && image[2] == 0) {
+        continue;
+      }
+      double shift[3];
+      region.inter2Phys(shift, image);
+      for (int d = 0; d < 3; ++d) {
+        xyz[i + d] -= shift[d];
       }
     }
     std::vector<int> cells, ghosts;
     copy_coord(coord, types, mapping, cells, ghosts, xyz,
                original.empty() ? atype : real_types, rcut, region);
-    if (ranked && !box.empty() &&
-        mapping.size() > static_cast<std::size_t>(owned)) {
+    if (ranked && mapping.size() > static_cast<std::size_t>(owned)) {
       rank_translations(region);
     }
     // The model indexes the compact node axis. Host fields and outputs
@@ -445,21 +384,7 @@ struct StandaloneFrame {
       }
     }
 
-    std::vector<int> start(3, 0), begin(3), end(3);
-    for (int axis = 0; axis < 3; ++axis) {
-      begin[axis] = -ghosts[axis];
-      end[axis] = cells[axis] + ghosts[axis];
-    }
-    std::vector<std::vector<int>> outer;
-    build_nlist(neighbors, outer, coord, owned, rcut, rcut, start, cells, begin,
-                end, region, cells);
-    if (box.empty()) {
-      // Only the search uses the auxiliary origin. Rounding translated
-      // endpoints to descriptor precision can change their difference.
-      for (int i = 0; i < owned; ++i) {
-        std::copy_n(positions.data() + 3 * mapping[i], 3, coord.data() + 3 * i);
-      }
-    }
+    build_image_neighbors(neighbors, coord, owned, rcut, region, cells, ghosts);
   }
 
   // Rank only translations present in the search halo. Equal integer
@@ -527,8 +452,21 @@ struct StandaloneFrame {
 
   SkinTopology skin() const {
     return buildSkinTopology(neighbors, owners, owned,
-                             static_cast<int>(types.size()), owned, nullptr,
+                             static_cast<int>(types.size()),
                              /*fold_to_local=*/true);
+  }
+
+  RankedGraphTensorPack ranked_graph(const RankedGraph& model,
+                                     const at::Tensor& positions,
+                                     const torch::Device& device) {
+    const auto [index, images] = model.upload(skin(), device);
+    auto graph = model.assemble(index, images, positions,
+                                type_tensor(types, types.size(), device), owned,
+                                owned, &shift_rank);
+    if (model.program.reads_owner) {
+      graph.owner_index = at::arange(owned, graph.atype.options());
+    }
+    return graph;
   }
 
   GraphTensorPack graph(const HostGraph& model, const torch::Device& device) {
@@ -569,8 +507,7 @@ struct ExternalFrame {
     // Check both strides before selection changes the row counts.
     check_frame_size("coord", positions.size(), atype.size() * 3);
     check_frame_size("aparam", atomic.size(), (atype.size() - nghost) * width);
-    select_real_atoms(selected, original, ghosts, positions, atype, nghost,
-                      ntypes);
+    select_real_atoms(selected, original, ghosts, atype, nghost, ntypes);
     total = static_cast<int>(original.size());
     owned = total - ghosts;
     types.resize(total);
@@ -613,11 +550,9 @@ struct ExternalFrame {
     const auto rows = rebuild(list, nghost, layout);
     const auto owners =
         local ? map_owners(list.mapping) : std::vector<std::int64_t>{};
-    auto topology = buildSkinTopology(rows.jlist, owners, owned, total,
-                                      local ? owned : total, nullptr, local);
+    auto topology = buildSkinTopology(rows, owners, owned, total, local);
     if (reciprocal && local) {
-      check_reciprocal_nlist(rows.jlist, rows.ilist, owners, coord, owned,
-                             total);
+      check_reciprocal_nlist(topology, coord);
     }
     return topology;
   }
@@ -626,8 +561,8 @@ struct ExternalFrame {
   std::vector<std::int64_t> map_owners(const int* mapping) const {
     if (ghosts > 0 && !mapping) {
       throw deepmd_exception(
-          "Single-rank inference with ghosts requires 'atom_modify map yes' "
-          "or an explicit InputNlist.mapping to resolve their local owners.");
+          "Single-rank inference with ghosts requires InputNlist.mapping "
+          "to resolve each local owner. In LAMMPS, use 'atom_modify map yes'.");
     }
     std::vector<std::int64_t> owners(total);
     if (!mapping) {
@@ -640,8 +575,7 @@ struct ExternalFrame {
           selected[owner] < 0 || selected[owner] >= owned) {
         throw deepmd_exception("Extended atom " + std::to_string(original[i]) +
                                " requires a retained local owner, got " +
-                               std::to_string(owner) +
-                               ". Under LAMMPS enable 'atom_modify map yes'.");
+                               std::to_string(owner) + ".");
       }
       owners[i] = selected[owner];
     }
@@ -650,21 +584,31 @@ struct ExternalFrame {
 
   // InputNlist rows may be permuted or omit centers. Restore center order
   // without changing the relative order of candidates in the same row.
-  NeighborListData rebuild(const InputNlist& list,
-                           int nghost,
-                           SourceRows layout) const {
+  std::vector<std::vector<int>> rebuild(const InputNlist& list,
+                                        int nghost,
+                                        SourceRows layout) const {
     const int nlocal = static_cast<int>(selected.size()) - nghost;
-    NeighborListData rows;
-    rows.ilist.resize(owned);
-    std::iota(rows.ilist.begin(), rows.ilist.end(), 0);
-    rows.jlist.resize(owned);
+    if (list.inum < 0 ||
+        (list.inum && (!list.ilist || !list.numneigh || !list.firstneigh))) {
+      throw deepmd_exception(
+          "A neighbor list requires a nonnegative row count and arrays "
+          "for all nonempty lists.");
+    }
+    std::vector<std::vector<int>> rows(owned);
     for (int row = 0; row < list.inum; ++row) {
       const int i = list.ilist[row];
       if (i < 0 || i >= nlocal || selected[i] < 0) {
         continue;
       }
-      auto& neighbors = rows.jlist[selected[i]];
+      auto& neighbors = rows[selected[i]];
       const int count = list.numneigh[row];
+      if (count < 0) {
+        throw deepmd_exception("Neighbor count must be nonnegative.");
+      }
+      if (count > 0 && !list.firstneigh[row]) {
+        throw deepmd_exception(
+            "A nonempty neighbor row requires a non-null neighbor array.");
+      }
       neighbors.reserve(count);
       for (int k = 0; k < count; ++k) {
         const int j = list.firstneigh[row][k] & list.mask;

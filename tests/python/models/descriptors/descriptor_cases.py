@@ -31,14 +31,14 @@ from deepmd.export.inputs import (
     graph_inputs,
 )
 
-from ....cases.data.neighbor_lists import (
-    get_tols,
-)
 from ....cases.seed import (
     GLOBAL_SEED,
 )
 from ...export.export_helpers import (
     export_save_load_and_compare,
+)
+from ...support.precision import (
+    get_tols,
 )
 
 RCUT = 2.2

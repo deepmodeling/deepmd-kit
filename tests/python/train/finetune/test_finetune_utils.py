@@ -12,7 +12,7 @@ import pytest
 from deepmd.train.prepare import (
     inheritance,
 )
-from deepmd.train.prepare.finetune import (
+from deepmd.train.prepare.inheritance import (
     get_finetune_rules,
 )
 from deepmd.train.progress.checkpoint import (
@@ -49,10 +49,19 @@ def _model_config(
     }
 
 
+def _dpa4_config(type_map: list[str]) -> dict:
+    return {
+        "type": "dpa4",
+        "type_map": type_map,
+        "descriptor": {"type": "dpa4", "sel": 8, "n_blocks": 1},
+        "fitting_net": {"type": "dpa4_ener", "neuron": [8]},
+    }
+
+
 def _native_spin_model_config(
     type_map: list[str], use_spin: list[bool | int | str]
 ) -> dict:
-    config = _model_config(type_map)
+    config = _dpa4_config(type_map)
     config["spin"] = {"scheme": "native", "use_spin": use_spin}
     return config
 
@@ -106,18 +115,16 @@ def test_finetune_warnings_distinguish_runtime_options_and_exclusions(
     target = _model_config(["H", "O"])
     pretrained["descriptor"] = {
         "type": "dpa4",
-        "use_amp": True,
         "seed": 42,
         "exclude_types": [[0, 0]],
     }
-    target["descriptor"] = {"type": "dpa4", "use_amp": False, "seed": None}
+    target["descriptor"] = {"type": "dpa4", "seed": None}
 
     with caplog.at_level(logging.WARNING):
         normal, rules = _rules(pretrained, target, change_model_params=False)
         rules["Default"].warn_config_mismatch(normal, pretrained)
         assert "exclude_types: input=[], pretrained=[[1, 1]]" in caplog.text
         assert "seed:" not in caplog.text
-        assert "use_amp:" not in caplog.text
         caplog.clear()
         normal["descriptor"]["exclude_types"] = [[1, 1]]
         rules["Default"].warn_config_mismatch(normal, pretrained)
@@ -126,13 +133,10 @@ def test_finetune_warnings_distinguish_runtime_options_and_exclusions(
         copied, rules = _rules(pretrained, target, change_model_params=True)
         rules["Default"].warn_config_mismatch(copied, pretrained)
 
-    assert normal["descriptor"]["use_amp"] is False
     assert normal["descriptor"]["seed"] is None
-    assert copied["descriptor"]["use_amp"] is True
     assert copied["descriptor"]["seed"] == 42
     assert copied["descriptor"]["exclude_types"] == [[1, 1]]
     assert "exclude_types" not in caplog.text
-    assert "use_amp: False -> True" in caplog.text
     assert "seed: None -> 42" in caplog.text
 
 
@@ -187,8 +191,8 @@ def test_finetune_updates_single_task_config_preserving_trainable(
 ) -> None:
     pretrained = _model_config(["O", "H"], descriptor_sel=[8, 16], fitting_neuron=[32])
     target = _model_config(
-        ["O", "H", "B"],
-        descriptor_sel=[1, 1, 1],
+        ["O", "H"],
+        descriptor_sel=[1, 1],
         fitting_neuron=[2],
         trainable=False,
     )
@@ -209,11 +213,8 @@ def test_finetune_updates_single_task_config_preserving_trainable(
     assert updated["descriptor"]["trainable"] is False
     assert updated["descriptor"]["exclude_types"] == []
     assert updated["fitting_net"]["neuron"] == [32]
-    assert updated["fitting_net"]["atom_ener"] == [1.5, None, None]
+    assert updated["fitting_net"]["atom_ener"] == [1.5, None]
     assert updated["fitting_net"]["trainable"] is False
-    assert rule.type_map == ["O", "H", "B"]
-    assert rule.source_types == ["O", "H"]
-    assert rule.has_new_type
 
 
 def test_finetune_keeps_the_shared_zero_descriptor_reference() -> None:
@@ -228,6 +229,8 @@ def test_finetune_keeps_the_shared_zero_descriptor_reference() -> None:
         return config["fitting_net"]["atom_ener"]
 
     assert inherited() == [0.0, None]
+    target["type_map"] = ["H", "C", "O"]
+    assert inherited() == [0.0, None, None]
     target["type_map"] = ["B", "O"]
     with pytest.raises(ValueError, match=r"atom_ener.*zero descriptor"):
         inherited()
@@ -290,9 +293,9 @@ def test_finetune_inherits_unset_default_chg_spin(
     expected: list[float],
     change_model_params: bool,
 ) -> None:
-    pretrained = _model_config(["O", "H"])
+    pretrained = _dpa4_config(["O", "H"])
     pretrained["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[1.0, 2.0])
-    target = _model_config(["O", "H"])
+    target = _dpa4_config(["O", "H"])
     target["descriptor"]["add_chg_spin_ebd"] = True
     if target_default is not None:
         target["descriptor"]["default_chg_spin"] = target_default
@@ -303,9 +306,9 @@ def test_finetune_inherits_unset_default_chg_spin(
 
 
 def test_finetune_keeps_default_chg_spin_off_unconditioned_targets() -> None:
-    pretrained = _model_config(["O", "H"])
+    pretrained = _dpa4_config(["O", "H"])
     pretrained["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[1.0, 2.0])
-    target = _model_config(["O", "H"])
+    target = _dpa4_config(["O", "H"])
 
     updated, _ = _rules(pretrained, target, change_model_params=False)
 
@@ -420,7 +423,7 @@ def test_finetune_accepts_compatible_native_spin_transfers() -> None:
 
 
 def test_finetune_accepts_spin_free_pretraining() -> None:
-    pretrained = _model_config(["Fe", "C"])
+    pretrained = _dpa4_config(["Fe", "C"])
     target = _native_spin_model_config(["Fe", "C"], ["Fe"])
     target["preset_out_bias"] = {"energy": {"Fe": -1.0, "C": -2.0}}
     target["bridging_method"] = "zbl"
@@ -437,7 +440,7 @@ def test_finetune_accepts_spin_free_pretraining() -> None:
 
 
 def test_spin_free_multitask_branch_requires_finetune_statistics() -> None:
-    pretrained = {"model_dict": {"magnetic": _model_config(["Fe", "C"])}}
+    pretrained = {"model_dict": {"magnetic": _dpa4_config(["Fe", "C"])}}
     target = {
         "model_dict": {"magnetic": _native_spin_model_config(["Fe", "C"], ["Fe"])}
     }
@@ -450,7 +453,7 @@ def test_spin_free_multitask_branch_requires_finetune_statistics() -> None:
 def test_spin_free_conversion_rejects_changed_type_map(type_map: list[str]) -> None:
     with pytest.raises(ValueError, match="identical ordered type maps"):
         _rules(
-            _model_config(["Fe", "C"]),
+            _dpa4_config(["Fe", "C"]),
             _native_spin_model_config(type_map, ["Fe"]),
             change_model_params=False,
         )
@@ -478,16 +481,15 @@ def test_finetune_rejects_changed_magnetic_element_set() -> None:
         )
 
 
-def _moe_config(moe: dict | None, region: str = "descriptor") -> dict:
-    """Return a model config that states ``moe`` in one region."""
-    config = _model_config(["O", "H"])
-    config[region]["moe"] = deepcopy(moe)
+def _moe_config(moe: dict) -> dict:
+    config = _dpa4_config(["O", "H"])
+    config["descriptor"]["moe"] = deepcopy(moe)
     return config
 
 
 def test_finetune_rule_adds_the_target_moe_to_a_plain_pretrained_model() -> None:
     """An input may add MoE to a pretrained model that has none."""
-    pretrained = _model_config(["O", "H"])
+    pretrained = _dpa4_config(["O", "H"])
     target = _moe_config({"n_experts": 3})
     target["fitting_net"]["moe"] = {"n_experts": 3}
 
@@ -529,7 +531,7 @@ def test_finetune_rule_leaves_moe_out_of_the_configuration_warnings(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Adding MoE is not a descriptor mismatch, since its terms start at zero."""
-    plain = _model_config(["O", "H"])
+    plain = _dpa4_config(["O", "H"])
     target = _moe_config({"n_experts": 3})
     with caplog.at_level(logging.WARNING, logger="deepmd.train.prepare.inheritance"):
         inheritance.warn_configuration_mismatch_during_finetune(

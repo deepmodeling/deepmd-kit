@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from collections.abc import (
+    Mapping,
+)
 from typing import (
     Any,
 )
@@ -8,9 +11,6 @@ import torch
 from deepmd.dpmodel.descriptor import BaseDescriptor as BaseDescriptorDP
 from deepmd.dpmodel.descriptor.descriptor import (
     DescriptorOp,
-)
-from deepmd.dpmodel.stats.env_mat import (
-    merge_env_stat,
 )
 from deepmd.execution.bindings.module import (
     Module,
@@ -34,10 +34,6 @@ class EnvironmentDescriptor(DescriptorModule):
 
     _type_embedding_cls: type | None = None
 
-    def _environment_blocks(self) -> tuple[DescriptorModule, ...]:
-        """Return the owners of the environment normalization buffers."""
-        return (self,)
-
     def share_params(
         self,
         base_class: "EnvironmentDescriptor",
@@ -48,7 +44,8 @@ class EnvironmentDescriptor(DescriptorModule):
         """Bind weights and normalization while keeping each task's exclusions.
 
         Level zero shares all weights. Level one shares only the type embedding
-        when present. A restart reads the pooled statistics from the checkpoint.
+        when present. Each compatible block shares its owner's buffers. The
+        task group pools raw moments once, except during restart.
         """
         if type(self) is not type(base_class):
             raise TypeError("Only descriptors of the same type can share parameters.")
@@ -66,8 +63,6 @@ class EnvironmentDescriptor(DescriptorModule):
             # Independently selected quotas have distinct slot layouts.
             if block.get_sel() != base.get_sel():
                 continue
-            if not resume:
-                merge_env_stat(base, block, model_prob)
             block.set_stat_mean_and_stddev(*base.get_stat_mean_and_stddev())
 
 
@@ -82,10 +77,23 @@ class GraphLowerState:
     constant during tracing, including when the model tensors are fake.
     """
 
+    _state_key = "graph_lower_disabled"
+
+    @staticmethod
+    def disabled_paths(state_dict: Mapping[str, Any], task: str) -> set[str]:
+        """Return task-relative descriptor paths using bounded neighbors."""
+        prefix = f"model.{task}."
+        suffix = "." + GraphLowerState._state_key
+        return {
+            name.removeprefix(prefix).removesuffix(suffix)
+            for name, value in state_dict.items()
+            if name.startswith(prefix) and name.endswith(suffix) and value
+        }
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.register_buffer(
-            "graph_lower_disabled", torch.tensor(False, device="cpu", dtype=torch.bool)
+            self._state_key, torch.tensor(False, device="cpu", dtype=torch.bool)
         )
 
     def disable_graph_lower(self) -> None:
@@ -95,7 +103,7 @@ class GraphLowerState:
     def _load_from_state_dict(
         self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
     ) -> None:
-        key = prefix + "graph_lower_disabled"
+        key = prefix + self._state_key
         if key not in state_dict:
             state_dict[key] = self.graph_lower_disabled.detach().clone()
         self._graph_lower_disabled = bool(state_dict[key])

@@ -19,6 +19,9 @@ from pathlib import (
 from typing import (
     Any,
 )
+from weakref import (
+    ref,
+)
 
 import h5py
 import numpy as np
@@ -45,20 +48,22 @@ def _mapping_capacity() -> int:
     limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
     if limit == resource.RLIM_INFINITY:
         return 512
-    return limit - 128 if limit > 512 + 128 else limit // 2
+    return min(512, limit // 2)
 
 
 @lru_cache(maxsize=_mapping_capacity())
-def _mmap(path: Path, mtime_ns: int) -> np.memmap:
+def _mmap(path: Path, device: int, inode: int, mtime_ns: int) -> np.memmap:
     """Reuse a read-only mapping until the source file changes."""
     return np.load(path, mmap_mode="r")
 
 
 def _array(path: DPPath) -> np.memmap | h5py.Dataset:
     if isinstance(path, DPH5Path):
-        return path.root[path._name]
+        return path.dataset()
     name = Path(str(path)).absolute()
-    return _mmap(name, name.stat().st_mtime_ns)
+    # Replacing a column can preserve its modification time.
+    info = name.stat()
+    return _mmap(name, info.st_dev, info.st_ino, info.st_mtime_ns)
 
 
 def frame_count(directory: DPPath) -> int:
@@ -76,13 +81,16 @@ def column_path(
     directory: DPPath, key: str, must: bool, names: dict[str, tuple[str, ...]]
 ) -> DPPath | None:
     """Resolve the first available source in the field's search order."""
-    for name in names.get(key, (key,)):
+    candidates = names.get(key, (key,))
+    for name in candidates:
         path = directory / f"{name}.npy"
         if path.is_file():
             return path
     if must:
-        path = directory / f"{key}.npy"
-        raise RuntimeError(f"{path} not found!")
+        expected = " or ".join(f"{name}.npy" for name in candidates)
+        raise RuntimeError(
+            f"Missing required field {key!r} in {directory}. Expected {expected}."
+        )
     return None
 
 
@@ -109,18 +117,30 @@ Column = tuple[DPPath, np.memmap | h5py.Dataset]
 
 @dataclass
 class SetColumns:
-    """Open each requested column once during a training pass over a set."""
+    """Resolve names once per set. Only the bounded cache owns file mappings."""
 
     directory: DPPath
     nframes: int
     names: dict[str, tuple[str, ...]]
-    _columns: dict[str, Column | None] = field(default_factory=dict, init=False)
+    _paths: dict[str, DPPath | None] = field(default_factory=dict, init=False)
+    _arrays: dict[str, ref[np.memmap] | h5py.Dataset] = field(
+        default_factory=dict, init=False
+    )
 
     def column(self, key: str, must: bool) -> Column | None:
-        if key not in self._columns:
-            path = column_path(self.directory, key, must, self.names)
-            self._columns[key] = (path, _array(path)) if path else None
-        return self._columns[key]
+        if key not in self._paths:
+            self._paths[key] = column_path(self.directory, key, must, self.names)
+        path = self._paths[key]
+        if path is None:
+            return None
+        cached = self._arrays.get(key)
+        array = cached() if isinstance(cached, ref) else cached
+        if array is None:
+            # An HDF5 dataset borrows the path's shared file. A NumPy mapping
+            # owns a descriptor and must be releasable on LRU eviction.
+            array = _array(path)
+            self._arrays[key] = ref(array) if isinstance(array, np.memmap) else array
+        return path, array
 
 
 @dataclass(frozen=True)
@@ -217,7 +237,7 @@ class SetRows:
             path, array = column
             npoints = grid_extent(path, self.source.nframes, ndof, array.shape)
             values = self.read(array).reshape(self.count, npoints, ndof)
-        elif special == "hessian" or key == "hessian":
+        elif special == "hessian":
             values = self._hessian(column, requirement.default, dtype, order)
         elif requirement.atomic:
             values = self._atomic(column, requirement, dtype, atom_type, order)
@@ -231,9 +251,10 @@ class SetRows:
         if requirement.repeat != 1:
             values = np.repeat(values, requirement.repeat, axis=-1)
         available = column is not None or requirement.source_policy == "default"
-        return np.float32(available), values.astype(
-            dtype, copy=not values.flags.writeable
-        )
+        if key == "numb_copy" and column is not None:
+            _validate_numb_copy(values, dtype, self.source.directory)
+        values = values.astype(dtype, copy=not values.flags.writeable)
+        return np.float32(available), values
 
     def _hessian(
         self,
@@ -308,6 +329,38 @@ class SetRows:
         return values.reshape(self.count, count * ndof)
 
 
+def _validate_numb_copy(
+    values: np.ndarray,
+    dtype: np.dtype,
+    directory: DPPath,
+) -> None:
+    """Ensure stored copy weights are exact non-negative integers in range."""
+    kind = values.dtype.kind
+    if kind not in "iuf":
+        raise ValueError(
+            f"Invalid numb_copy dtype {values.dtype} in {directory}: "
+            "expected non-negative integer counts."
+        )
+    if kind == "f":
+        if not np.all(np.isfinite(values)):
+            raise ValueError(f"Non-finite numb_copy in {directory}")
+        if np.any(values < 0):
+            raise ValueError(f"Negative numb_copy in {directory}")
+        if np.any(np.floor(values) != values):
+            raise ValueError(f"Non-integer numb_copy in {directory}")
+        if np.issubdtype(dtype, np.integer):
+            # Signed integer upper bound + 1 is an exact power of two in binary
+            # floating point, so strict inequality prevents overflow on cast.
+            limit = float(np.iinfo(dtype).max + 1)
+            if float(np.finfo(values.dtype).max) >= limit and np.any(values >= limit):
+                raise ValueError(f"Out-of-range numb_copy in {directory}")
+        return
+    if kind == "i" and np.any(values < 0):
+        raise ValueError(f"Negative numb_copy in {directory}")
+    if np.issubdtype(dtype, np.integer) and np.any(values > np.iinfo(dtype).max):
+        raise ValueError(f"Out-of-range numb_copy in {directory}")
+
+
 def _merged_column(
     value: np.ndarray,
     nframes: int,
@@ -323,7 +376,7 @@ def _merged_column(
     if pad_atoms is not None:
         if key == "type":
             return np.full((nframes, pad_atoms), -1, dtype=value.dtype)
-        if key == "hessian" or (field is not None and field.special_shape == "hessian"):
+        if field is not None and field.special_shape == "hessian":
             return np.zeros((nframes, (3 * pad_atoms) ** 2), dtype=value.dtype)
         if field is not None and field.atomic:
             width = pad_atoms * field.ndof * field.repeat
@@ -363,7 +416,7 @@ def assemble_rows(
                     f"The data {key} has inconsistent extents "
                     f"{dest.shape[1:]} and {value.shape[1:]}"
                 )
-            if pad_atoms is not None and (key == "hessian" or special == "hessian"):
+            if pad_atoms is not None and special == "hessian":
                 width = 3 * pad_atoms
                 size = 3 * data["type"].shape[1]
                 square = dest.reshape(nframes, width, width)

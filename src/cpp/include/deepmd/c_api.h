@@ -15,69 +15,87 @@ extern "C" {
  * @file
  * @brief Model inference with the C API.
  *
- * Call the matching CheckOK function after construction and computation.
- * An empty string indicates success. Release every returned status string
- * with DP_DeleteChar, including an empty one. On failure, read the message
- * and release the handle with its matching DP_Delete function.
+ * @par Status and ownership
+ * Call the matching CheckOK function after construction, configuration
+ * and evaluation. Check errors before relying on a false capability query.
+ * An empty string means success. Passing NULL to a CheckOK function
+ * returns a non-empty diagnostic. Treat a NULL status string as a failure.
+ * Free every status string with DP_DeleteChar, including empty ones.
+ * If construction fails, read the message and release the handle with
+ * its matching DP_Delete function.
+ * On an initialized handle, each subsequent successful call clears any
+ * prior recoverable error, including retries with valid inputs or
+ * supported outputs. The GetBase functions borrow a view of a concrete
+ * handle and share its status. Delete only the original handle.
  *
- * Coordinates use angstroms, energies use eV, forces use eV per angstrom
- * and virials use eV. Arrays use row-major order. Type indices start at
- * zero in model type-map order. Supply a cell with the three lattice vectors
- * as rows for periodic systems and a null cell for open systems.
+ * @par Loading models
+ * Pass paths to .pt2 files. Models run on the target they were compiled for.
+ * For CUDA, pass a nonnegative gpu_rank. The device index is gpu_rank modulo
+ * the visible device count. The default is zero. CPU models ignore gpu_rank.
  *
- * Host calls to DeepPot and DeepSpin request atomic energies and atomic
- * virials independently. Pass a null pointer for each unneeded field.
- * Requesting atomic virials requires a model exported with that output.
+ * @par Units and layout
+ * Use angstroms for coordinates and cell lengths. Energies and virials use
+ * eV and Cartesian forces use eV per angstrom. Spin models take atomic
+ * moments in Bohr magnetons and return magnetic forces in eV per Bohr
+ * magneton. Give nonmagnetic sites zero moments. A two-value charge_spin
+ * row contains total charge in elementary charge units, then spin
+ * multiplicity. Arrays are row-major. Type indices start at zero in model
+ * order. For periodic frames supply cells with lattice vectors as rows.
+ * For nonperiodic frames pass NULL.
+ *
+ * @par Host evaluation of energy models
+ * Allocate each requested output and pass NULL for the others. System
+ * energies always use double precision. Request atomic energies and
+ * virials independently. Atomic virials require a model exported with
+ * this output. Pass NULL for absent parameters. Supply fparam when its
+ * width is positive and the model has no default. Supply aparam when its
+ * width is positive.
+ *
+ * Omitting charge_spin selects the current condition, initially the archive
+ * default if present. Without a default, supply the condition or use
+ * SetChargeSpin. For a model restricted to one condition per call, each
+ * explicit row must match the current condition. Omit charge_spin when
+ * its width is zero.
+ *
+ * @par GPU API migration
+ * Replace DP_DeepPotComputeCanonicalGraphGPU (versions 28 through 30)
+ * with DP_DPA4ComputeCanonicalGraphGPU2, and
+ * DP_DeepSpinComputeCanonicalGraphGPU (version 30) with
+ * DP_DPA4SpinComputeCanonicalGraphGPU2. Recompile callers with the
+ * corresponding argument list.
  */
 
-/** C API version. Bumped whenever the API is changed.
+/** C API version.
  * @since API version 22
  */
 #define DP_C_API_VERSION 36
 
 /**
- * @brief Neighbor list.
+ * @brief Borrowed neighbor list and optional communication plan.
+ * Keep the index arrays, neighbor rows, owner map and communication
+ * buffers valid at stable addresses while using the list.
  */
 typedef struct DP_Nlist DP_Nlist;
 
 /**
- * @brief Create a new neighbor list.
- * @param[in] inum_ Number of center atoms.
- * @param[in] ilist_ Center atom indices in row order.
- * @param[in] numneigh_ Neighbor count for each row of ilist_.
- * @param[in] firstneigh_ Neighbor indices for each row of ilist_.
- * @returns A pointer to the neighbor list.
- **/
+ * @brief Describe inum_ central atoms in row order.
+ * For row r, ilist_[r] is the center. Its numneigh_[r] neighbor indices
+ * are in firstneigh_[r]. See DP_Nlist for the lifetime of these arrays.
+ */
 extern DP_Nlist* DP_NewNlist(int inum_,
                              int* ilist_,
                              int* numneigh_,
                              int** firstneigh_);
+
 /**
- * @brief Create a new neighbor list with communication capabilities.
- * @details This function extends DP_NewNlist by adding support for parallel
- * communication, allowing the neighbor list to be used in distributed
- * environments.
- * @param[in] inum_ Number of core region atoms.
- * @param[in] ilist_ Array storing the core region atom's index.
- * @param[in] numneigh_ Array storing the core region atom's neighbor atom
- * number.
- * @param[in] firstneigh_ Array storing the core region atom's neighbor index.
- * @param[in] nswap Number of swaps to be performed in communication.
- * @param[in] sendnum Array storing the number of atoms to send for each swap.
- * @param[in] recvnum Array storing the number of atoms to receive for each
- * swap.
- * @param[in] firstrecv Index of the first receive operation for each swap.
- * @param[in] sendlist List of atoms to be sent for each swap.
- * @param[in] sendproc Array of processor IDs to send atoms to for each swap.
- * @param[in] recvproc Array of processor IDs from which atoms are received for
- * each swap.
- * @param[in] world Pointer to the MPI communicator or similar communication
- * world used for the operation.
- * @param[in] nprocs Number of MPI ranks. A value of one selects the
- * single-rank program. Distributed execution may require a separate
- * communication program.
- * @returns A pointer to the initialized neighbor list with communication
- * capabilities.
+ * @brief Extend DP_NewNlist with a plan of nswap exchanges.
+ * The first four arguments and array lifetimes follow DP_NewNlist.
+ * Swap s sends sendnum[s] atoms from sendlist[s] to rank sendproc[s]
+ * and receives recvnum[s] atoms from rank recvproc[s]. firstrecv[s]
+ * is the first ghost atom index written by swap s. Pass the address
+ * of the partition's MPI_Comm in world and its size in nprocs. One
+ * rank selects the single-rank program. Distributed execution may
+ * require a communication-capable model.
  */
 extern DP_Nlist* DP_NewNlist_comm(int inum_,
                                   int* ilist_,
@@ -94,136 +112,88 @@ extern DP_Nlist* DP_NewNlist_comm(int inum_,
                                   int nprocs);
 
 /**
- * @brief Set mask for a neighbor list.
- *
- * @param nl Neighbor list.
- * @param mask mask.
+ * The neighbor index in row r is firstneigh[r][k] & mask.
  * @since API version 23
- *
- **/
+ */
 extern void DP_NlistSetMask(DP_Nlist* nl, int mask);
 
 /**
- * @brief Set mapping for a neighbor list.
- *
- * @param nl Neighbor list.
- * @param mapping mapping from all atoms to real atoms, in size nall.
+ * Supply an owner index per input atom, ghosts included, when folding
+ * periodic images or reading local owner features. For every retained
+ * atom i, mapping[i] is the original index of its retained local owner.
+ * The map is optional without ghosts. Reading owner features alone
+ * does not fold ghost forces.
  * @since API version 25
- *
- **/
+ */
 extern void DP_NlistSetMapping(DP_Nlist* nl, int* mapping);
 
-/**
- * @brief Delete a neighbor list.
- *
- * @param nl Neighbor list to delete.
- *
- **/
+/// Release the list handle. The caller owns the arrays.
 extern void DP_DeleteNlist(DP_Nlist* nl);
 
-/**
- * @brief Return the error message, or an empty string on success.
- *
- * @param dp The neighbor list to use.
- * @return const char* error message.
- */
+/// Return a copy of the status. Release it with DP_DeleteChar.
 const char* DP_NlistCheckOK(DP_Nlist* dp);
 
-/**
- * @brief The deep potential base model.
+/** Base view of a potential or spin model.
  * @since API version 24
- **/
+ */
 typedef struct DP_DeepBaseModel DP_DeepBaseModel;
 
 /**
- * @brief Delete a Deep Potential Base Model.
- *
- * @param dp Deep Potential Base Model to delete.
+ * Release an owned base handle. Never delete a borrowed GetBase view.
  * @since API version 24
  */
 extern void DP_DeleteDeepBaseModel(DP_DeepBaseModel* dp);
 
-/**
- * @brief The deep potential base model deviation.
+/** Base view of an ensemble.
  * @since API version 24
- **/
+ */
 typedef struct DP_DeepBaseModelDevi DP_DeepBaseModelDevi;
 
 /**
- * @brief Delete a Deep Potential Base Model Deviation.
- *
- * @param dp Deep Potential Base Model Deviation to delete.
+ * Release an owned base handle. Never delete a borrowed GetBase view.
  * @since API version 24
  */
 extern void DP_DeleteDeepBaseModelDevi(DP_DeepBaseModelDevi* dp);
 
-/**
- * @brief The deep potential.
- **/
+/** Potential model. */
 typedef struct DP_DeepPot DP_DeepPot;
 
-/**
- * @brief DP constructor with initialization.
- * @param[in] c_model Path to the frozen .pt2 model.
- * @returns A pointer to the deep potential.
- **/
+/// Load the .pt2 model by path.
 extern DP_DeepPot* DP_NewDeepPot(const char* c_model);
 
-/**
- * @brief DP constructor with initialization.
- *
- * @param c_model Path to the frozen .pt2 model.
- * @param gpu_rank The rank of the GPU.
- * @param c_file_content Must be an empty string.
- * @return DP_DeepPot* A pointer to the deep potential.
- */
+/// Load the model by path. Pass NULL or an empty string as file content.
 extern DP_DeepPot* DP_NewDeepPotWithParam(const char* c_model,
                                           const int gpu_rank,
                                           const char* c_file_content);
 
-/**
- * @brief DP constructor with initialization.
- * @version 2
- * @param c_model Path to the frozen .pt2 model.
- * @param gpu_rank The rank of the GPU.
- * @param c_file_content Must be empty. The runtime reads the .pt2 file.
- * @param size_file_content Must be zero.
- * @return DP_DeepPot* A pointer to the deep potential.
- */
+/// Load the .pt2 model by path. Pass NULL and zero for file content and size.
 extern DP_DeepPot* DP_NewDeepPotWithParam2(const char* c_model,
                                            const int gpu_rank,
                                            const char* c_file_content,
                                            const int size_file_content);
 
 /**
- * @brief Delete a Deep Potential.
- *
- * @param dp Deep Potential to delete.
+ * Borrow a base view until the concrete handle is deleted.
+ * @since API version 36
  */
+DP_DeepBaseModel* DP_DeepPotGetBase(DP_DeepPot* dp);
+
+/// Release the handle and invalidate any borrowed views.
 extern void DP_DeleteDeepPot(DP_DeepPot* dp);
 
-/**
- * @brief The deep potential spin model.
+/** Spin model.
  * @since API version 24
- **/
+ */
 typedef struct DP_DeepSpin DP_DeepSpin;
 
 /**
- * @brief DP constructor with initialization.
- * @param[in] c_model Path to the frozen .pt2 model.
- * @returns A pointer to the deep potential spin model.
+ * Load the .pt2 model by path.
  * @since API version 24
- **/
+ */
 extern DP_DeepSpin* DP_NewDeepSpin(const char* c_model);
 
 /**
- * @brief DP constructor with initialization.
- * @version 2
- * @param c_model Path to the frozen .pt2 model.
- * @param gpu_rank The rank of the GPU.
- * @param c_file_content Must be empty. The runtime reads the .pt2 file.
- * @param size_file_content Must be zero.
- * @return DP_DeepSpin* A pointer to the deep potential spin model.
+ * Load the .pt2 model by path. Pass NULL and zero for file content and size.
  * @since API version 24
  */
 extern DP_DeepSpin* DP_NewDeepSpinWithParam2(const char* c_model,
@@ -232,33 +202,780 @@ extern DP_DeepSpin* DP_NewDeepSpinWithParam2(const char* c_model,
                                              const int size_file_content);
 
 /**
- * @brief Delete a Deep Potential Spin Model.
- *
- * @param dp Deep Potential Spin Model to delete.
+ * Borrow a base view until the concrete handle is deleted.
+ * @since API version 36
+ */
+DP_DeepBaseModel* DP_DeepSpinGetBase(DP_DeepSpin* dp);
+
+/**
+ * Release the handle and invalidate any borrowed views.
  * @since API version 24
  */
 extern void DP_DeleteDeepSpin(DP_DeepSpin* dp);
 
-// deprecated interface version1
+/** Ensemble of potentials. */
+typedef struct DP_DeepPotModelDevi DP_DeepPotModelDevi;
+
+/// Load the .pt2 files in model order.
+extern DP_DeepPotModelDevi* DP_NewDeepPotModelDevi(const char** c_models,
+                                                   int n_models);
+
 /**
- * @brief Evaluate the energy, force and virial by using a DP. (double version)
- * @attention The number of frames is assumed to be 1.
- * @param[in] dp The DP to use.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
+ * Load n_models paths. Pass NULL for c_file_contents and size_file_contents
+ * and zero for n_file_contents.
+ */
+extern DP_DeepPotModelDevi* DP_NewDeepPotModelDeviWithParam(
+    const char** c_model,
+    const int n_models,
+    const int gpu_rank,
+    const char** c_file_contents,
+    const int n_file_contents,
+    const int* size_file_contents);
+
+/**
+ * Borrow a base view until the concrete handle is deleted.
+ * @since API version 36
+ */
+DP_DeepBaseModelDevi* DP_DeepPotModelDeviGetBase(DP_DeepPotModelDevi* dp);
+
+/// Release the handle and invalidate any borrowed views.
+extern void DP_DeleteDeepPotModelDevi(DP_DeepPotModelDevi* dp);
+
+/** Ensemble of spin models.
+ * @since API version 24
+ */
+typedef struct DP_DeepSpinModelDevi DP_DeepSpinModelDevi;
+
+/**
+ * Load the .pt2 files in model order.
+ * @since API version 24
+ */
+extern DP_DeepSpinModelDevi* DP_NewDeepSpinModelDevi(const char** c_models,
+                                                     int n_models);
+
+/**
+ * Load n_models paths. Pass NULL for c_file_contents and size_file_contents
+ * and zero for n_file_contents.
+ * @since API version 24
+ */
+extern DP_DeepSpinModelDevi* DP_NewDeepSpinModelDeviWithParam(
+    const char** c_model,
+    const int n_models,
+    const int gpu_rank,
+    const char** c_file_contents,
+    const int n_file_contents,
+    const int* size_file_contents);
+
+/**
+ * Borrow a base view until the concrete handle is deleted.
+ * @since API version 36
+ */
+DP_DeepBaseModelDevi* DP_DeepSpinModelDeviGetBase(DP_DeepSpinModelDevi* dp);
+
+/**
+ * Release the handle and invalidate any borrowed views.
+ * @since API version 24
+ */
+extern void DP_DeleteDeepSpinModelDevi(DP_DeepSpinModelDevi* dp);
+
+/**
+ * @name Frames with shared atom types
+ *
+ * For F = nframes and N = natoms, both positive, supply coord (F, N, 3),
+ * atype (N) and, for periodic frames, cell (F, 9). Spin models also take
+ * spin (F, N, 3). Parameters have shapes (F, dim_fparam) and
+ * (F, N, dim_aparam). The Compute3 variants also accept charge_spin
+ * (F, dim_chg_spin) in the precision of coord. Pass a complete batch for
+ * each supplied array. The Compute2 variants use the current condition.
+ *
+ * Outputs are energy (F), force (F, N, 3), virial (F, 9), atomic_energy
+ * (F, N) and atomic_virial (F, N, 9). For spin models, force_mag has
+ * the shape of force.
+ * @{
+ */
+
+/// @since API version 27
+extern void DP_DeepPotCompute3(DP_DeepPot* dp,
+                               const int nframes,
+                               const int natoms,
+                               const double* coord,
+                               const int* atype,
+                               const double* cell,
+                               const double* fparam,
+                               const double* aparam,
+                               const double* charge_spin,
+                               double* energy,
+                               double* force,
+                               double* virial,
+                               double* atomic_energy,
+                               double* atomic_virial);
+
+/// @since API version 27
+extern void DP_DeepPotComputef3(DP_DeepPot* dp,
+                                const int nframes,
+                                const int natoms,
+                                const float* coord,
+                                const int* atype,
+                                const float* cell,
+                                const float* fparam,
+                                const float* aparam,
+                                const float* charge_spin,
+                                double* energy,
+                                float* force,
+                                float* virial,
+                                float* atomic_energy,
+                                float* atomic_virial);
+
+extern void DP_DeepPotCompute2(DP_DeepPot* dp,
+                               const int nframes,
+                               const int natom,
+                               const double* coord,
+                               const int* atype,
+                               const double* cell,
+                               const double* fparam,
+                               const double* aparam,
+                               double* energy,
+                               double* force,
+                               double* virial,
+                               double* atomic_energy,
+                               double* atomic_virial);
+
+extern void DP_DeepPotComputef2(DP_DeepPot* dp,
+                                const int nframes,
+                                const int natom,
+                                const float* coord,
+                                const int* atype,
+                                const float* cell,
+                                const float* fparam,
+                                const float* aparam,
+                                double* energy,
+                                float* force,
+                                float* virial,
+                                float* atomic_energy,
+                                float* atomic_virial);
+
+/// @since API version 29
+extern void DP_DeepSpinCompute3(DP_DeepSpin* dp,
+                                const int nframes,
+                                const int natoms,
+                                const double* coord,
+                                const double* spin,
+                                const int* atype,
+                                const double* cell,
+                                const double* fparam,
+                                const double* aparam,
+                                const double* charge_spin,
+                                double* energy,
+                                double* force,
+                                double* force_mag,
+                                double* virial,
+                                double* atomic_energy,
+                                double* atomic_virial);
+
+/// @since API version 29
+extern void DP_DeepSpinComputef3(DP_DeepSpin* dp,
+                                 const int nframes,
+                                 const int natoms,
+                                 const float* coord,
+                                 const float* spin,
+                                 const int* atype,
+                                 const float* cell,
+                                 const float* fparam,
+                                 const float* aparam,
+                                 const float* charge_spin,
+                                 double* energy,
+                                 float* force,
+                                 float* force_mag,
+                                 float* virial,
+                                 float* atomic_energy,
+                                 float* atomic_virial);
+
+/// @since API version 24
+extern void DP_DeepSpinCompute2(DP_DeepSpin* dp,
+                                const int nframes,
+                                const int natom,
+                                const double* coord,
+                                const double* spin,
+                                const int* atype,
+                                const double* cell,
+                                const double* fparam,
+                                const double* aparam,
+                                double* energy,
+                                double* force,
+                                double* force_mag,
+                                double* virial,
+                                double* atomic_energy,
+                                double* atomic_virial);
+
+/// @since API version 24
+extern void DP_DeepSpinComputef2(DP_DeepSpin* dp,
+                                 const int nframes,
+                                 const int natom,
+                                 const float* coord,
+                                 const float* spin,
+                                 const int* atype,
+                                 const float* cell,
+                                 const float* fparam,
+                                 const float* aparam,
+                                 double* energy,
+                                 float* force,
+                                 float* force_mag,
+                                 float* virial,
+                                 float* atomic_energy,
+                                 float* atomic_virial);
+
+/** @} */
+
+/**
+ * @name Frames with separate atom types
+ *
+ * Supply a separate type array for each frame, with the same number
+ * of atoms in every frame. The type array has shape (nframes, natoms).
+ * Other shapes follow DP_DeepPotCompute2. This call uses the current
+ * condition for every frame. For distinct conditions, group the frames
+ * and call DP_DeepPotSetChargeSpin before each group.
+ * @{
+ */
+
+extern void DP_DeepPotComputeMixedType(DP_DeepPot* dp,
+                                       const int nframes,
+                                       const int natoms,
+                                       const double* coord,
+                                       const int* atype,
+                                       const double* cell,
+                                       const double* fparam,
+                                       const double* aparam,
+                                       double* energy,
+                                       double* force,
+                                       double* virial,
+                                       double* atomic_energy,
+                                       double* atomic_virial);
+
+extern void DP_DeepPotComputeMixedTypef(DP_DeepPot* dp,
+                                        const int nframes,
+                                        const int natoms,
+                                        const float* coord,
+                                        const int* atype,
+                                        const float* cell,
+                                        const float* fparam,
+                                        const float* aparam,
+                                        double* energy,
+                                        float* force,
+                                        float* virial,
+                                        float* atomic_energy,
+                                        float* atomic_virial);
+
+/** @} */
+
+/**
+ * @name Single frame with an external neighbor list
+ *
+ * Use the shared-type layout with nframes = 1, including for an empty
+ * partition. The final nghost of natoms input rows are ghosts. Supply
+ * nsites * dim_aparam values, where nsites equals natoms if the model's
+ * IsAParamNAll query returns true and natoms - nghost otherwise.
+ *
+ * Set ago to zero when rebuilding the list or changing atom order.
+ * The runtime checks the mask, retained rows and required owner map
+ * on each call. Outputs retain input order. Only owners contribute
+ * energy. Complete single-domain graphs fold periodic images onto owners.
+ * Bounded or distributed graphs may retain image rows. Return their force,
+ * magnetic force and atomic virial contributions to the owners.
+ *
+ * @see DP_DeepPotIsAParamNAll
+ * @see DP_DeepSpinIsAParamNAll
+ * @{
+ */
+
+/// @since API version 27
+extern void DP_DeepPotComputeNList3(DP_DeepPot* dp,
+                                    const int nframes,
+                                    const int natoms,
+                                    const double* coord,
+                                    const int* atype,
+                                    const double* cell,
+                                    const int nghost,
+                                    const DP_Nlist* nlist,
+                                    const int ago,
+                                    const double* fparam,
+                                    const double* aparam,
+                                    const double* charge_spin,
+                                    double* energy,
+                                    double* force,
+                                    double* virial,
+                                    double* atomic_energy,
+                                    double* atomic_virial);
+
+/// @since API version 27
+extern void DP_DeepPotComputeNListf3(DP_DeepPot* dp,
+                                     const int nframes,
+                                     const int natoms,
+                                     const float* coord,
+                                     const int* atype,
+                                     const float* cell,
+                                     const int nghost,
+                                     const DP_Nlist* nlist,
+                                     const int ago,
+                                     const float* fparam,
+                                     const float* aparam,
+                                     const float* charge_spin,
+                                     double* energy,
+                                     float* force,
+                                     float* virial,
+                                     float* atomic_energy,
+                                     float* atomic_virial);
+
+extern void DP_DeepPotComputeNList2(DP_DeepPot* dp,
+                                    const int nframes,
+                                    const int natom,
+                                    const double* coord,
+                                    const int* atype,
+                                    const double* cell,
+                                    const int nghost,
+                                    const DP_Nlist* nlist,
+                                    const int ago,
+                                    const double* fparam,
+                                    const double* aparam,
+                                    double* energy,
+                                    double* force,
+                                    double* virial,
+                                    double* atomic_energy,
+                                    double* atomic_virial);
+
+extern void DP_DeepPotComputeNListf2(DP_DeepPot* dp,
+                                     const int nframes,
+                                     const int natom,
+                                     const float* coord,
+                                     const int* atype,
+                                     const float* cell,
+                                     const int nghost,
+                                     const DP_Nlist* nlist,
+                                     const int ago,
+                                     const float* fparam,
+                                     const float* aparam,
+                                     double* energy,
+                                     float* force,
+                                     float* virial,
+                                     float* atomic_energy,
+                                     float* atomic_virial);
+
+/// @since API version 29
+extern void DP_DeepSpinComputeNList3(DP_DeepSpin* dp,
+                                     const int nframes,
+                                     const int natoms,
+                                     const double* coord,
+                                     const double* spin,
+                                     const int* atype,
+                                     const double* cell,
+                                     const int nghost,
+                                     const DP_Nlist* nlist,
+                                     const int ago,
+                                     const double* fparam,
+                                     const double* aparam,
+                                     const double* charge_spin,
+                                     double* energy,
+                                     double* force,
+                                     double* force_mag,
+                                     double* virial,
+                                     double* atomic_energy,
+                                     double* atomic_virial);
+
+/// @since API version 29
+extern void DP_DeepSpinComputeNListf3(DP_DeepSpin* dp,
+                                      const int nframes,
+                                      const int natoms,
+                                      const float* coord,
+                                      const float* spin,
+                                      const int* atype,
+                                      const float* cell,
+                                      const int nghost,
+                                      const DP_Nlist* nlist,
+                                      const int ago,
+                                      const float* fparam,
+                                      const float* aparam,
+                                      const float* charge_spin,
+                                      double* energy,
+                                      float* force,
+                                      float* force_mag,
+                                      float* virial,
+                                      float* atomic_energy,
+                                      float* atomic_virial);
+
+/// @since API version 24
+extern void DP_DeepSpinComputeNList2(DP_DeepSpin* dp,
+                                     const int nframes,
+                                     const int natoms,
+                                     const double* coord,
+                                     const double* spin,
+                                     const int* atype,
+                                     const double* cell,
+                                     const int nghost,
+                                     const DP_Nlist* nlist,
+                                     const int ago,
+                                     const double* fparam,
+                                     const double* aparam,
+                                     double* energy,
+                                     double* force,
+                                     double* force_mag,
+                                     double* virial,
+                                     double* atomic_energy,
+                                     double* atomic_virial);
+
+/// @since API version 24
+extern void DP_DeepSpinComputeNListf2(DP_DeepSpin* dp,
+                                      const int nframes,
+                                      const int natoms,
+                                      const float* coord,
+                                      const float* spin,
+                                      const int* atype,
+                                      const float* cell,
+                                      const int nghost,
+                                      const DP_Nlist* nlist,
+                                      const int ago,
+                                      const float* fparam,
+                                      const float* aparam,
+                                      double* energy,
+                                      float* force,
+                                      float* force_mag,
+                                      float* virial,
+                                      float* atomic_energy,
+                                      float* atomic_virial);
+
+/** @} */
+
+/**
+ * @name Ensemble predictions for one frame
+ *
+ * Set nframes = 1. Each member evaluates the same frame. For N atoms,
+ * supply 3N coordinates and a cell of nine values or NULL. Provide
+ * 3N moments for spin models. Type indices must have the same meaning
+ * for every member. Metadata describes the first model, except that
+ * the cutoff is the maximum. Explicit parameters must match every
+ * member's widths and ghost layout. Omit a required frame parameter
+ * only when each member that needs it provides its own default.
+ *
+ * Outputs are in model order, with one contiguous block per member.
+ * Each block has one energy, 3N forces and nine virial components,
+ * plus 3N magnetic force components for spin models. Optional atomic
+ * fields have N energy and 9N virial values per member.
+ * @{
+ */
+
+/// @since API version 27
+void DP_DeepPotModelDeviCompute3(DP_DeepPotModelDevi* dp,
+                                 const int nframes,
+                                 const int natoms,
+                                 const double* coord,
+                                 const int* atype,
+                                 const double* cell,
+                                 const double* fparam,
+                                 const double* aparam,
+                                 const double* charge_spin,
+                                 double* energy,
+                                 double* force,
+                                 double* virial,
+                                 double* atomic_energy,
+                                 double* atomic_virial);
+
+/// @since API version 27
+void DP_DeepPotModelDeviComputef3(DP_DeepPotModelDevi* dp,
+                                  const int nframes,
+                                  const int natoms,
+                                  const float* coord,
+                                  const int* atype,
+                                  const float* cell,
+                                  const float* fparam,
+                                  const float* aparam,
+                                  const float* charge_spin,
+                                  double* energy,
+                                  float* force,
+                                  float* virial,
+                                  float* atomic_energy,
+                                  float* atomic_virial);
+
+void DP_DeepPotModelDeviCompute2(DP_DeepPotModelDevi* dp,
+                                 const int nframes,
+                                 const int natoms,
+                                 const double* coord,
+                                 const int* atype,
+                                 const double* cell,
+                                 const double* fparam,
+                                 const double* aparam,
+                                 double* energy,
+                                 double* force,
+                                 double* virial,
+                                 double* atomic_energy,
+                                 double* atomic_virial);
+
+void DP_DeepPotModelDeviComputef2(DP_DeepPotModelDevi* dp,
+                                  const int nframes,
+                                  const int natoms,
+                                  const float* coord,
+                                  const int* atype,
+                                  const float* cell,
+                                  const float* fparam,
+                                  const float* aparam,
+                                  double* energy,
+                                  float* force,
+                                  float* virial,
+                                  float* atomic_energy,
+                                  float* atomic_virial);
+
+/// @since API version 29
+void DP_DeepSpinModelDeviCompute3(DP_DeepSpinModelDevi* dp,
+                                  const int nframes,
+                                  const int natoms,
+                                  const double* coord,
+                                  const double* spin,
+                                  const int* atype,
+                                  const double* cell,
+                                  const double* fparam,
+                                  const double* aparam,
+                                  const double* charge_spin,
+                                  double* energy,
+                                  double* force,
+                                  double* force_mag,
+                                  double* virial,
+                                  double* atomic_energy,
+                                  double* atomic_virial);
+
+/// @since API version 29
+void DP_DeepSpinModelDeviComputef3(DP_DeepSpinModelDevi* dp,
+                                   const int nframes,
+                                   const int natoms,
+                                   const float* coord,
+                                   const float* spin,
+                                   const int* atype,
+                                   const float* cell,
+                                   const float* fparam,
+                                   const float* aparam,
+                                   const float* charge_spin,
+                                   double* energy,
+                                   float* force,
+                                   float* force_mag,
+                                   float* virial,
+                                   float* atomic_energy,
+                                   float* atomic_virial);
+
+/// @since API version 24
+void DP_DeepSpinModelDeviCompute2(DP_DeepSpinModelDevi* dp,
+                                  const int nframes,
+                                  const int natoms,
+                                  const double* coord,
+                                  const double* spin,
+                                  const int* atype,
+                                  const double* cell,
+                                  const double* fparam,
+                                  const double* aparam,
+                                  double* energy,
+                                  double* force,
+                                  double* force_mag,
+                                  double* virial,
+                                  double* atomic_energy,
+                                  double* atomic_virial);
+
+/// @since API version 24
+void DP_DeepSpinModelDeviComputef2(DP_DeepSpinModelDevi* dp,
+                                   const int nframes,
+                                   const int natoms,
+                                   const float* coord,
+                                   const float* spin,
+                                   const int* atype,
+                                   const float* cell,
+                                   const float* fparam,
+                                   const float* aparam,
+                                   double* energy,
+                                   float* force,
+                                   float* force_mag,
+                                   float* virial,
+                                   float* atomic_energy,
+                                   float* atomic_virial);
+
+/** @} */
+
+/**
+ * @name Ensembles with an external neighbor list
+ *
+ * The single-frame external layout, ago, ghost rows and per-model output
+ * blocks apply. For each model supply the same nsites * dim_aparam values.
+ * With an empty cell, use long-range interactions in every potential or
+ * in none. In a domain decomposition requiring global normalization,
+ * evaluate each member individually and set the total number of mapped
+ * physical atoms on each model before evaluation.
+ *
+ * @see DP_DeepPotModelDeviIsAParamNAll
+ * @see DP_DeepSpinModelDeviIsAParamNAll
+ * @see DP_DeepBaseModelSetGlobalNatoms
+ * @{
+ */
+
+/// @since API version 27
+void DP_DeepPotModelDeviComputeNList3(DP_DeepPotModelDevi* dp,
+                                      const int nframes,
+                                      const int natoms,
+                                      const double* coord,
+                                      const int* atype,
+                                      const double* cell,
+                                      const int nghost,
+                                      const DP_Nlist* nlist,
+                                      const int ago,
+                                      const double* fparam,
+                                      const double* aparam,
+                                      const double* charge_spin,
+                                      double* energy,
+                                      double* force,
+                                      double* virial,
+                                      double* atomic_energy,
+                                      double* atomic_virial);
+
+/// @since API version 27
+void DP_DeepPotModelDeviComputeNListf3(DP_DeepPotModelDevi* dp,
+                                       const int nframes,
+                                       const int natoms,
+                                       const float* coord,
+                                       const int* atype,
+                                       const float* cell,
+                                       const int nghost,
+                                       const DP_Nlist* nlist,
+                                       const int ago,
+                                       const float* fparam,
+                                       const float* aparam,
+                                       const float* charge_spin,
+                                       double* energy,
+                                       float* force,
+                                       float* virial,
+                                       float* atomic_energy,
+                                       float* atomic_virial);
+
+void DP_DeepPotModelDeviComputeNList2(DP_DeepPotModelDevi* dp,
+                                      const int nframes,
+                                      const int natoms,
+                                      const double* coord,
+                                      const int* atype,
+                                      const double* cell,
+                                      const int nghost,
+                                      const DP_Nlist* nlist,
+                                      const int ago,
+                                      const double* fparam,
+                                      const double* aparam,
+                                      double* energy,
+                                      double* force,
+                                      double* virial,
+                                      double* atomic_energy,
+                                      double* atomic_virial);
+
+void DP_DeepPotModelDeviComputeNListf2(DP_DeepPotModelDevi* dp,
+                                       const int nframes,
+                                       const int natoms,
+                                       const float* coord,
+                                       const int* atype,
+                                       const float* cell,
+                                       const int nghost,
+                                       const DP_Nlist* nlist,
+                                       const int ago,
+                                       const float* fparam,
+                                       const float* aparam,
+                                       double* energy,
+                                       float* force,
+                                       float* virial,
+                                       float* atomic_energy,
+                                       float* atomic_virial);
+
+/// @since API version 29
+void DP_DeepSpinModelDeviComputeNList3(DP_DeepSpinModelDevi* dp,
+                                       const int nframes,
+                                       const int natoms,
+                                       const double* coord,
+                                       const double* spin,
+                                       const int* atype,
+                                       const double* cell,
+                                       const int nghost,
+                                       const DP_Nlist* nlist,
+                                       const int ago,
+                                       const double* fparam,
+                                       const double* aparam,
+                                       const double* charge_spin,
+                                       double* energy,
+                                       double* force,
+                                       double* force_mag,
+                                       double* virial,
+                                       double* atomic_energy,
+                                       double* atomic_virial);
+
+/// @since API version 29
+void DP_DeepSpinModelDeviComputeNListf3(DP_DeepSpinModelDevi* dp,
+                                        const int nframes,
+                                        const int natoms,
+                                        const float* coord,
+                                        const float* spin,
+                                        const int* atype,
+                                        const float* cell,
+                                        const int nghost,
+                                        const DP_Nlist* nlist,
+                                        const int ago,
+                                        const float* fparam,
+                                        const float* aparam,
+                                        const float* charge_spin,
+                                        double* energy,
+                                        float* force,
+                                        float* force_mag,
+                                        float* virial,
+                                        float* atomic_energy,
+                                        float* atomic_virial);
+
+/// @since API version 24
+void DP_DeepSpinModelDeviComputeNList2(DP_DeepSpinModelDevi* dp,
+                                       const int nframes,
+                                       const int natoms,
+                                       const double* coord,
+                                       const double* spin,
+                                       const int* atype,
+                                       const double* cell,
+                                       const int nghost,
+                                       const DP_Nlist* nlist,
+                                       const int ago,
+                                       const double* fparam,
+                                       const double* aparam,
+                                       double* energy,
+                                       double* force,
+                                       double* force_mag,
+                                       double* virial,
+                                       double* atomic_energy,
+                                       double* atomic_virial);
+
+/// @since API version 24
+void DP_DeepSpinModelDeviComputeNListf2(DP_DeepSpinModelDevi* dp,
+                                        const int nframes,
+                                        const int natoms,
+                                        const float* coord,
+                                        const float* spin,
+                                        const int* atype,
+                                        const float* cell,
+                                        const int nghost,
+                                        const DP_Nlist* nlist,
+                                        const int ago,
+                                        const float* fparam,
+                                        const float* aparam,
+                                        double* energy,
+                                        float* force,
+                                        float* force_mag,
+                                        float* virial,
+                                        float* atomic_energy,
+                                        float* atomic_virial);
+
+/** @} */
+
+/**
+ * @name Single-frame calls without parameter arrays
+ *
+ * Use the corresponding parameterized operation for explicit frame counts.
+ * @{
+ */
+
+/**
+ * @deprecated Use DP_DeepPotCompute2 with nframes = 1 and
+ * NULL for unused parameters.
+ */
 extern void DP_DeepPotCompute(DP_DeepPot* dp,
                               const int natoms,
                               const double* coord,
@@ -271,24 +988,9 @@ extern void DP_DeepPotCompute(DP_DeepPot* dp,
                               double* atomic_virial);
 
 /**
- * @brief Evaluate the energy, force and virial by using a DP. (float version)
- * @attention The number of frames is assumed to be 1.
- * @param[in] dp The DP to use.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
+ * @deprecated Use DP_DeepPotComputef2 with nframes = 1 and
+ * NULL for unused parameters.
+ */
 extern void DP_DeepPotComputef(DP_DeepPot* dp,
                                const int natoms,
                                const float* coord,
@@ -301,28 +1003,9 @@ extern void DP_DeepPotComputef(DP_DeepPot* dp,
                                float* atomic_virial);
 
 /**
- * @brief Evaluate the energy, force and virial by using a DP with the neighbor
- *list. (double version)
- * @attention The number of frames is assumed to be 1.
- * @param[in] dp The DP to use.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
+ * @deprecated Use DP_DeepPotComputeNList2 with nframes = 1 and
+ * NULL for unused parameters.
+ */
 extern void DP_DeepPotComputeNList(DP_DeepPot* dp,
                                    const int natoms,
                                    const double* coord,
@@ -338,28 +1021,9 @@ extern void DP_DeepPotComputeNList(DP_DeepPot* dp,
                                    double* atomic_virial);
 
 /**
- * @brief Evaluate the energy, force and virial by using a DP with the neighbor
- *list. (float version)
- * @attention The number of frames is assumed to be 1.
- * @param[in] dp The DP to use.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
+ * @deprecated Use DP_DeepPotComputeNListf2 with nframes = 1 and
+ * NULL for unused parameters.
+ */
 extern void DP_DeepPotComputeNListf(DP_DeepPot* dp,
                                     const int natoms,
                                     const float* coord,
@@ -375,30 +1039,111 @@ extern void DP_DeepPotComputeNListf(DP_DeepPot* dp,
                                     float* atomic_virial);
 
 /**
- * @brief Evaluate a device-resident edge graph with FP64 edge vectors.
+ * @deprecated Use DP_DeepPotModelDeviCompute2 with nframes = 1 and
+ * NULL for unused parameters.
+ */
+extern void DP_DeepPotModelDeviCompute(DP_DeepPotModelDevi* dp,
+                                       const int natoms,
+                                       const double* coord,
+                                       const int* atype,
+                                       const double* cell,
+                                       double* energy,
+                                       double* force,
+                                       double* virial,
+                                       double* atomic_energy,
+                                       double* atomic_virial);
+
+/**
+ * @deprecated Use DP_DeepPotModelDeviComputef2 with nframes = 1 and
+ * NULL for unused parameters.
+ */
+extern void DP_DeepPotModelDeviComputef(DP_DeepPotModelDevi* dp,
+                                        const int natoms,
+                                        const float* coord,
+                                        const int* atype,
+                                        const float* cell,
+                                        double* energy,
+                                        float* force,
+                                        float* virial,
+                                        float* atomic_energy,
+                                        float* atomic_virial);
+
+/**
+ * @deprecated Use DP_DeepPotModelDeviComputeNList2 with nframes = 1 and
+ * NULL for unused parameters.
+ */
+extern void DP_DeepPotModelDeviComputeNList(DP_DeepPotModelDevi* dp,
+                                            const int natoms,
+                                            const double* coord,
+                                            const int* atype,
+                                            const double* cell,
+                                            const int nghost,
+                                            const DP_Nlist* nlist,
+                                            const int ago,
+                                            double* energy,
+                                            double* force,
+                                            double* virial,
+                                            double* atomic_energy,
+                                            double* atomic_virial);
+
+/**
+ * @deprecated Use DP_DeepPotModelDeviComputeNListf2 with nframes = 1 and
+ * NULL for unused parameters.
+ */
+extern void DP_DeepPotModelDeviComputeNListf(DP_DeepPotModelDevi* dp,
+                                             const int natoms,
+                                             const float* coord,
+                                             const int* atype,
+                                             const float* cell,
+                                             const int nghost,
+                                             const DP_Nlist* nlist,
+                                             const int ago,
+                                             double* energy,
+                                             float* force,
+                                             float* virial,
+                                             float* atomic_energy,
+                                             float* atomic_virial);
+
+/** @} */
+
+/**
+ * Use host evaluation if false. Otherwise, check
+ * DP_DeepPotUsesCanonicalGraphInference for the compact graph layout.
+ * For other graphs use DP_DeepPotUsesFP32EdgeVectors to select
+ * DP_DeepPotComputeEdgesGPUFloat32 or DP_DeepPotComputeEdgesGPU.
+ * @since API version 28
+ */
+extern bool DP_DeepPotSupportsDeviceEdgeInference(DP_DeepPot* dp);
+
+/**
+ * Return true if ordinary GPU edge vectors must be FP32.
+ * @since API version 28
+ */
+extern bool DP_DeepPotUsesFP32EdgeVectors(DP_DeepPot* dp);
+
+/**
+ * @brief Evaluate a complete graph with FP64 edge vectors.
+ * Device arrays use the model device. Supply edges in nondecreasing order
+ * of destination index. Keep the displacement vectors in the same order.
+ * d_edge_index (2, nedge) stores sources then destinations. Each vector in
+ * d_edge_vec (nedge, 3) points from the destination to the chosen source
+ * image in angstroms. Supply one d_atype per node.
  *
- * All ``d_*`` pointers reference accelerator memory on the model device.
- * Frame and atomic parameters are host-resident arrays; pass NULL with size 0
- * to use the model defaults.
+ * Use nall_nodes = 0 or nloc for a folded graph. For an extended
+ * graph include ghost nodes in nall_nodes. Allocate d_atom_energy
+ * for nloc owners and d_force for three values per node. Optional
+ * d_atom_virial holds nine values per node. Return ghost contributions
+ * to their owners. Distributed message passing requires a model with
+ * communication support and comm_nlist on every rank, including those
+ * without ghosts. A long-range model requires a complete nonperiodic
+ * frame on one rank with d_coord (nloc, 3) and no comm_nlist.
  *
- * @param[in] dp The DP to use.
- * @param[out] d_atom_energy Per-local-atom energy, shape ``(nloc)``.
- * @param[out] d_force Per-node force, shape ``(nall_nodes, 3)``.
- * @param[out] d_atom_virial Per-node virial, shape ``(nall_nodes, 9)``, or
- * null.
- * @param[in] d_coord Per-node coordinates, shape ``(nall_nodes, 3)``.
- * @param[in] d_atype Per-node atom types, shape ``(nall_nodes)``.
- * @param[in] d_edge_index Destination-major ``[source, destination]`` edges,
- * shape ``(2, nedge)``.
- * @param[in] d_edge_vec Edge vectors, shape ``(nedge, 3)``.
- * @param[in] nloc Number of owned local nodes.
- * @param[in] nedge Number of physical edges.
- * @param[in] fparam Host frame parameters.
- * @param[in] fparam_size Number of values in ``fparam``.
- * @param[in] aparam Host per-atom parameters.
- * @param[in] aparam_size Number of values in ``aparam``.
- * @param[in] nall_nodes Total local-plus-halo node count.
- * @param[in] comm_nlist Communication metadata, or NULL.
+ * On the host supply dim_fparam values unless the model provides a
+ * default, and nloc * dim_aparam values for owned atoms. Specify
+ * sizes in elements. Pass NULL and zero for an absent field.
+ * @see DP_DeepPotHasDefaultFParam
+ * @see DP_DeepPotGetDimFParam
+ * @see DP_DeepPotGetDimAParam
  * @since API version 28
  */
 extern void DP_DeepPotComputeEdgesGPU(DP_DeepPot* dp,
@@ -419,10 +1164,7 @@ extern void DP_DeepPotComputeEdgesGPU(DP_DeepPot* dp,
                                       const DP_Nlist* comm_nlist);
 
 /**
- * @brief Evaluate a device-resident edge graph with FP32 edge vectors.
- *
- * The pointer and shape contract matches DP_DeepPotComputeEdgesGPU.
- *
+ * Use FP32 d_edge_vec with the layout of DP_DeepPotComputeEdgesGPU.
  * @since API version 28
  */
 extern void DP_DeepPotComputeEdgesGPUFloat32(DP_DeepPot* dp,
@@ -443,101 +1185,47 @@ extern void DP_DeepPotComputeEdgesGPUFloat32(DP_DeepPot* dp,
                                              const DP_Nlist* comm_nlist);
 
 /**
- * @brief Evaluate a compact canonical graph on the model device.
- * Use DP_DeepPotUsesCanonicalGraphInference to check the model layout.
- *
- * @param[in] dp The DP to use.
- * @param[out] d_atom_energy Per-local-atom energy, shape ``(nloc)``.
- * @param[out] d_force Per-node force, shape ``(nall_nodes, 3)``.
- * @param[out] d_virial Virial of the graph, nine components, or NULL when it
- * is not requested.
- * @param[out] d_atom_virial Per-node virial, shape ``(nall_nodes, 9)``, or
- * NULL when the per-atom virial is not requested.
- * @param[in] d_atype Per-node atom types, shape ``(nall_nodes)``.
- * @param[in] d_source Source node per edge storage slot.
- * @param[in] index_width Width of each source index, four or eight bytes.
- * @param[in] d_edge_vec FP32 edge vectors, shape ``(edge_storage, 3)``.
- * @param[in] d_destination_row_ptr Destination CSR offsets.
- * @param[in] d_source_row_ptr Source CSR offsets. May be NULL together with
- * ``d_source_order`` and ``d_atom_virial`` unless
- * DP_DeepPotCanonicalGraphRequiresSourceCSR reports otherwise.
- * @param[in] d_source_order Source-grouped int64 edge storage positions.
- * @param[in] d_coord Node positions in the length unit of the model, shape
- * ``(nall_nodes, 3)``, in the order of ``d_atype``, or NULL. Only a model
- * with a long-range module (DP_DeepPotHasLongRange) reads them, and it
- * requires them; every other model ignores them.
- * @param[in] world Pointer to the MPI communicator of the caller (an
- * ``MPI_Comm``), as the ``world`` argument of DP_NewNlist_comm, when the
- * system spans several ranks, or NULL on a single rank. A model with a
- * long-range module evaluates a complete system: a single rank holds every
- * node of a non-periodic system (``nall_nodes == nloc``), and the halo nodes
- * of a periodic one are images of its owned nodes; on several ranks it
- * requires the communicator, reads the positions of the nodes each rank owns,
- * and is evaluated on every rank at every step, a rank without nodes included
- * (``nall_nodes``, ``nloc`` and ``edge_storage`` zero), whose buffers sized by
- * the nodes or by the edge storage may then be NULL. A model with further
- * message-passing blocks (DP_DeepPotCanonicalGraphRequiresHalo) exchanges the
- * features of halo nodes through it with the ranks of ``halo``. Every other
- * model ignores it. Overlapping distributed evaluations must use distinct
- * communicators, duplicated collectively by the caller in the same order on
- * every rank. Concurrent MPI calls require MPI_THREAD_MULTIPLE. Calls sharing
- * a communicator must be serialized in the same order on all ranks.
- * @param[in] halo The halo exchange of the node set, in host memory with its
- * send list on the model device, or NULL for a node set without halo nodes. A
- * model with further message-passing blocks reads features of the sources of
- * its edges, so a node set with halo nodes requires it: the model refreshes
- * the halo nodes from their owners before every block that reads them and
- * evaluates the owned nodes alone, that is the energies of the owned nodes,
- * the virial of the edges they own and the force of these edges on both of
- * their nodes, so that the forces on the halo nodes are the contributions of
- * this rank, which the caller folds onto their owners. Every rank of the
- * decomposition then calls the model at every step, a rank without owned
- * nodes included, and the messages travel on ``world``. This entry point
- * reads only the seven swap fields through ``d_sendlist``. Halo exchanges
- * run eagerly. MPI waits for the stream per group of independent transfers.
- * Pass NULL for a model that does not read halo features.
- * @param[in] box The cell of a periodic system in host memory, nine values in
- * the length unit of the model, row-major with the lattice vectors as rows,
- * or NULL for a non-periodic system. A model with a long-range module that
- * serves periodic systems evaluates the system over the images of the cell,
- * one whose module serves none rejects a cell, and every other model ignores
- * it.
- * @param[in] nloc Number of owned local nodes.
- * @param[in] nall_nodes Total local-plus-halo node count.
- * @param[in] edge_storage Number of edge storage slots.
- * @param[in] stream Accelerator stream (``cudaStream_t``) of the model device
- * on which the inputs were produced and the outputs will be consumed; a
- * non-NULL stream requires a CUDA build. The evaluation is ordered on that
- * stream and may still be in flight on return. Without a halo exchange,
- * eligible evaluations can be captured on the second consecutive call with
- * the same stream, buffers and extents and replayed while they stay the same.
- * Distributed long-range evaluations run eagerly with this entry point.
- * A periodic long-range model keeps a copy of the cell for replay. Changing
- * the cell waits for prior evaluations to finish reading it. Evaluations on
- * different streams run in call order. A mesh change suspends single-domain
- * replay for 64 calls. Before capture the host waits for the caller's stream.
- * Releasing a graph after a change of buffers or extents waits only for
- * work on this model. DP_DeepPotSetChargeSpin waits for previous evaluations
- * of this model before replacing its constants and completes the update
- * before return. Complete the work on the caller stream before releasing
- * input or output buffers or deleting the model. A NULL stream selects the
- * calling thread's current stream for the model device and waits for that
- * stream before returning. Different models can evaluate concurrently.
- * A device-wide wait outside DeePMD-kit during capture can invalidate it.
- * The model then evaluates without replay. The communicator-isolation
- * requirement above also applies to models evaluated by different threads.
- * @note Multi-block DPA4C requires a globally bidirectional neighbor graph:
- *       every u-to-v edge has a v-to-u edge with the opposite displacement,
- *       including periodic images. A domain need store only its owned
- *       destination rows; reciprocal rows may belong to another rank. The
- *       caller establishes this invariant when building or updating the graph.
- *       This zero-copy entry point does not sort or copy graph data to verify
- * it.
- * @note API versions 28 to 30 named this function
- *       DP_DeepPotComputeCanonicalGraphGPU, without ``d_virial``, ``d_coord``,
- *       ``world``, ``halo``, ``box`` and ``stream``; a binary built against
- *       that name fails to load rather than call a function of another
- *       argument list.
+ * Return true if the model includes a long-range module. Such models
+ * require a complete system.
+ * @see DP_DeepPotComputeEdgesGPU
+ * @see DP_DPA4ComputeCanonicalGraphGPU2
+ * @since API version 31
+ */
+extern bool DP_DeepPotHasLongRange(DP_DeepPot* dp);
+
+/**
+ * Return the subdivision plan, with zero hops when unavailable.
+ * @since API version 36
+ */
+extern DP_CanonicalSlab DP_DeepPotGetCanonicalSlab(const DP_DeepPot* dp);
+
+/**
+ * Return true if the model requires compact canonical graphs on the GPU.
+ * @since API version 28
+ */
+extern bool DP_DeepPotUsesCanonicalGraphInference(DP_DeepPot* dp);
+
+/**
+ * Return true if calls without atomic virials still require the source CSR.
+ * @since API version 31
+ */
+extern bool DP_DeepPotCanonicalGraphRequiresSourceCSR(DP_DeepPot* dp);
+
+/**
+ * Return true if halo nodes require a feature exchange with their owners.
+ * @since API version 31
+ */
+extern bool DP_DeepPotCanonicalGraphRequiresHalo(DP_DeepPot* dp);
+
+/**
+ * @brief Evaluate a compact canonical graph on the GPU.
+ * Long-range models require d_coord with one position per node and
+ * a host cell for periodic systems. Other models ignore both arrays.
+ * See canonical_graph.h for array layouts, stream lifetime, collective
+ * participation and ghost contributions. This function reads only the
+ * seven exchange fields through d_sendlist. Pass NULL for an unused halo.
+ * @see DP_DeepPotCanonicalGraphRequiresSourceCSR
+ * @see DP_DeepPotCanonicalGraphRequiresHalo
  * @since API version 32
  */
 extern void DP_DPA4ComputeCanonicalGraphGPU2(
@@ -563,19 +1251,11 @@ extern void DP_DPA4ComputeCanonicalGraphGPU2(
     void* stream);
 
 /**
- * @brief Evaluate the canonical graph with stream-ordered engine callbacks.
- *
- * This entry point accepts a fully initialized halo plan. With a partition
- * communicator, a nonzero ``plan_generation`` and ``collective`` set on every
- * rank, the ranks can coordinate replay with NCCL for each mesh size.
- * A partition with an empty domain exchanges eagerly.
- * A non-null step replaces the force target and permits null energy
- * and virial targets. The step and its context live through this call.
- * The consumer borrows the outputs and enqueues its reads on the bound
- * execution stream before returning. An engine step explicitly
- * bound to a collective force return can supply a halo even for a local
- * model. The consumer then reads only the owned rows. A per-atom virial
- * requires the caller to fold the ghost contributions instead.
+ * Evaluate with an optional engine step and a fully initialized halo
+ * plan. See DP_CanonicalStep for callback outputs and force ownership.
+ * A partition communicator with collective set and a nonzero
+ * plan_generation on every rank permits coordinated replay.
+ * @see DP_DPA4ComputeCanonicalGraphGPU2
  * @since API version 33
  */
 extern void DP_DPA4ComputeCanonicalGraphGPUStep(
@@ -602,10 +1282,8 @@ extern void DP_DPA4ComputeCanonicalGraphGPUStep(
     const DP_CanonicalStep* step);
 
 /**
- * @brief API 31 canonical GPU evaluation without a halo exchange plan.
- *
- * The parameter order is preserved for existing binaries. A model that needs
- * halo exchange requires DP_DPA4ComputeCanonicalGraphGPU2.
+ * Evaluate without a halo exchange plan. If the model requires one,
+ * use DP_DPA4ComputeCanonicalGraphGPU2.
  * @since API version 31
  */
 extern void DP_DPA4ComputeCanonicalGraphGPU(
@@ -630,797 +1308,32 @@ extern void DP_DPA4ComputeCanonicalGraphGPU(
     void* stream);
 
 /**
- * @brief Query whether the loaded artifact supports device-edge inference.
- * @since API version 28
+ * Return true if the model requires compact canonical graphs on the GPU.
+ * @since API version 30
  */
-extern bool DP_DeepPotSupportsDeviceEdgeInference(DP_DeepPot* dp);
+extern bool DP_DeepSpinUsesCanonicalGraphInference(DP_DeepSpin* dp);
 
 /**
- * @brief Query whether device edge vectors use FP32.
- * @since API version 28
+ * Return true if calls without atomic virials still require the source CSR.
+ * @since API version 32
  */
-extern bool DP_DeepPotUsesFP32EdgeVectors(DP_DeepPot* dp);
+extern bool DP_DeepSpinCanonicalGraphRequiresSourceCSR(DP_DeepSpin* dp);
 
 /**
- * @brief Query whether the compact canonical graph ABI is active.
- * @since API version 28
- */
-extern bool DP_DeepPotUsesCanonicalGraphInference(DP_DeepPot* dp);
-
-/**
- * @brief Query whether every compact canonical evaluation reads the source
- * CSR, rather than only an evaluation that requests the per-atom virial.
+ * Return true if halo nodes require a feature exchange with their owners.
  * @since API version 31
  */
-extern bool DP_DeepPotCanonicalGraphRequiresSourceCSR(DP_DeepPot* dp);
+extern bool DP_DeepSpinCanonicalGraphRequiresHalo(DP_DeepSpin* dp);
 
 /**
- * @brief Query whether a compact canonical evaluation of a node set with halo
- * nodes requires its halo exchange.
- *
- * A model with further message-passing blocks reads features of the sources
- * of its edges, which DP_DPA4ComputeCanonicalGraphGPU2 refreshes on the halo
- * nodes from their owners through the halo exchange of the node set.
- * @since API version 31
- */
-extern bool DP_DeepPotCanonicalGraphRequiresHalo(DP_DeepPot* dp);
-
-/**
- * @brief Return the loaded model's canonical subdivision plan.
- * @returns A plan with zero hops when subdivision is unavailable.
- * @since API version 36
- */
-extern DP_CanonicalSlab DP_DeepPotGetCanonicalSlab(const DP_DeepPot* dp);
-
-/**
- * @brief Query whether the model carries a long-range module.
- *
- * Such a module sums its interaction over every pair of atoms, and over the
- * images of the cell of a periodic system when it serves periodic systems, so
- * the model evaluates complete systems, and the device-resident entry
- * DP_DPA4ComputeCanonicalGraphGPU2 passes it the node positions, the cell and,
- * on several ranks, the communicator.
- * @since API version 31
- */
-extern bool DP_DeepPotHasLongRange(DP_DeepPot* dp);
-
-/**
- * @brief Evaluate the energy, force and virial by using a DP. (double version)
- * @version 2
- * @param[in] dp The DP to use.
- * @param[in] nframes The number of frames.
- * @param[in] natom Number of atoms per frame.
- * @param[in] coord Coordinates of size nframes x natom x 3.
- * @param[in] atype Array of natom atom types shared by all frames.
- * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
- * nonperiodic system.
- * @param[in] fparam Frame parameters of size nframes x dim_fparam.
- * @param[in] aparam Atomic parameters of size nframes x natom x dim_aparam.
- * @param[out] energy System energies of size nframes.
- * @param[out] force Forces of size nframes x natom x 3.
- * @param[out] virial Virials of size nframes x 9.
- * @param[out] atomic_energy Atomic energies of size nframes x natom.
- * @param[out] atomic_virial Atomic virials of size nframes x natom x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-extern void DP_DeepPotCompute2(DP_DeepPot* dp,
-                               const int nframes,
-                               const int natom,
-                               const double* coord,
-                               const int* atype,
-                               const double* cell,
-                               const double* fparam,
-                               const double* aparam,
-                               double* energy,
-                               double* force,
-                               double* virial,
-                               double* atomic_energy,
-                               double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- * spin model. (double version)
- * @version 2
- * @param[in] dp The DP spin model to use.
- * @param[in] nframes The number of frames.
- * @param[in] natom Number of atoms per frame.
- * @param[in] coord Coordinates of size nframes x natom x 3.
- * @param[in] spin Spins of size nframes x natom x 3. Use a zero vector
- * for each nonmagnetic atom.
- * @param[in] atype Array of natom atom types shared by all frames.
- * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
- * nonperiodic system.
- * @param[in] fparam Frame parameters of size nframes x dim_fparam.
- * @param[in] aparam Atomic parameters of size nframes x natom x dim_aparam.
- * @param[out] energy System energies of size nframes.
- * @param[out] force Forces of size nframes x natom x 3.
- * @param[out] force_mag Magnetic forces of size nframes x natom x 3.
- * @param[out] virial Virials of size nframes x 9.
- * @param[out] atomic_energy Atomic energies of size nframes x natom.
- * @param[out] atomic_virial Atomic virials of size nframes x natom x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 24
- **/
-extern void DP_DeepSpinCompute2(DP_DeepSpin* dp,
-                                const int nframes,
-                                const int natom,
-                                const double* coord,
-                                const double* spin,
-                                const int* atype,
-                                const double* cell,
-                                const double* fparam,
-                                const double* aparam,
-                                double* energy,
-                                double* force,
-                                double* force_mag,
-                                double* virial,
-                                double* atomic_energy,
-                                double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force and virial by using a DP. (float version)
- * @version 2
- * @param[in] dp The DP to use.
- * @param[in] nframes The number of frames.
- * @param[in] natom Number of atoms per frame.
- * @param[in] coord Coordinates of size nframes x natom x 3.
- * @param[in] atype Array of natom atom types shared by all frames.
- * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
- * nonperiodic system.
- * @param[in] fparam Frame parameters of size nframes x dim_fparam.
- * @param[in] aparam Atomic parameters of size nframes x natom x dim_aparam.
- * @param[out] energy System energies of size nframes.
- * @param[out] force Forces of size nframes x natom x 3.
- * @param[out] virial Virials of size nframes x 9.
- * @param[out] atomic_energy Atomic energies of size nframes x natom.
- * @param[out] atomic_virial Atomic virials of size nframes x natom x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-extern void DP_DeepPotComputef2(DP_DeepPot* dp,
-                                const int nframes,
-                                const int natom,
-                                const float* coord,
-                                const int* atype,
-                                const float* cell,
-                                const float* fparam,
-                                const float* aparam,
-                                double* energy,
-                                float* force,
-                                float* virial,
-                                float* atomic_energy,
-                                float* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- * spin model. (float version)
- * @version 2
- * @param[in] dp The DP to use.
- * @param[in] nframes The number of frames.
- * @param[in] natom Number of atoms per frame.
- * @param[in] coord Coordinates of size nframes x natom x 3.
- * @param[in] spin Spins of size nframes x natom x 3. Use a zero vector
- * for each nonmagnetic atom.
- * @param[in] atype Array of natom atom types shared by all frames.
- * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
- * nonperiodic system.
- * @param[in] fparam Frame parameters of size nframes x dim_fparam.
- * @param[in] aparam Atomic parameters of size nframes x natom x dim_aparam.
- * @param[out] energy System energies of size nframes.
- * @param[out] force Forces of size nframes x natom x 3.
- * @param[out] force_mag Magnetic forces of size nframes x natom x 3.
- * @param[out] virial Virials of size nframes x 9.
- * @param[out] atomic_energy Atomic energies of size nframes x natom.
- * @param[out] atomic_virial Atomic virials of size nframes x natom x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 24
- **/
-extern void DP_DeepSpinComputef2(DP_DeepSpin* dp,
-                                 const int nframes,
-                                 const int natom,
-                                 const float* coord,
-                                 const float* spin,
-                                 const int* atype,
-                                 const float* cell,
-                                 const float* fparam,
-                                 const float* aparam,
-                                 double* energy,
-                                 float* force,
-                                 float* force_mag,
-                                 float* virial,
-                                 float* atomic_energy,
-                                 float* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force and virial by using a DP with the neighbor
- *list. (double version)
- * @version 2
- * @param[in] dp The DP to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natom Number of atoms, including ghosts.
- * @param[in] coord Coordinates of size natom x 3.
- * @param[in] atype Array of natom atom types.
- * @param[in] cell Cell vectors of size 9, or NULL for a
- * nonperiodic system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam Frame parameters of size dim_fparam.
- * @param[in] aparam Atomic parameters of size nsites x dim_aparam.
- * nsites is natom if DP_DeepPotIsAParamNAll(dp) is true and
- * natom - nghost otherwise.
- * @param[out] energy System energy.
- * @param[out] force Forces of size natom x 3.
- * @param[out] virial Virial of size 9.
- * @param[out] atomic_energy Atomic energies of size natom.
- * @param[out] atomic_virial Atomic virials of size natom x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-extern void DP_DeepPotComputeNList2(DP_DeepPot* dp,
-                                    const int nframes,
-                                    const int natom,
-                                    const double* coord,
-                                    const int* atype,
-                                    const double* cell,
-                                    const int nghost,
-                                    const DP_Nlist* nlist,
-                                    const int ago,
-                                    const double* fparam,
-                                    const double* aparam,
-                                    double* energy,
-                                    double* force,
-                                    double* virial,
-                                    double* atomic_energy,
-                                    double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- *spin model with the neighbor list. (double version)
- * @version 2
- * @param[in] dp The DP spin model to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms Number of atoms, including ghosts.
- * @param[in] coord Coordinates of size natoms x 3.
- * @param[in] spin Spins of size natoms x 3. Use a zero vector
- * for each nonmagnetic atom.
- * @param[in] atype Array of natoms atom types.
- * @param[in] cell Cell vectors of size 9, or NULL for a
- * nonperiodic system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam Frame parameters of size dim_fparam.
- * @param[in] aparam Atomic parameters of size nsites x dim_aparam.
- * nsites is natoms if DP_DeepSpinIsAParamNAll(dp) is true and
- * natoms - nghost otherwise.
- * @param[out] energy System energy.
- * @param[out] force Forces of size natoms x 3.
- * @param[out] force_mag Magnetic forces of size natoms x 3.
- * @param[out] virial Virial of size 9.
- * @param[out] atomic_energy Atomic energies of size natoms.
- * @param[out] atomic_virial Atomic virials of size natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 24
- **/
-extern void DP_DeepSpinComputeNList2(DP_DeepSpin* dp,
-                                     const int nframes,
-                                     const int natoms,
-                                     const double* coord,
-                                     const double* spin,
-                                     const int* atype,
-                                     const double* cell,
-                                     const int nghost,
-                                     const DP_Nlist* nlist,
-                                     const int ago,
-                                     const double* fparam,
-                                     const double* aparam,
-                                     double* energy,
-                                     double* force,
-                                     double* force_mag,
-                                     double* virial,
-                                     double* atomic_energy,
-                                     double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force and virial by using a DP with the neighbor
- *list. (float version)
- * @version 2
- * @param[in] dp The DP to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natom Number of atoms, including ghosts.
- * @param[in] coord Coordinates of size natom x 3.
- * @param[in] atype Array of natom atom types.
- * @param[in] cell Cell vectors of size 9, or NULL for a
- * nonperiodic system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam Frame parameters of size dim_fparam.
- * @param[in] aparam Atomic parameters of size nsites x dim_aparam.
- * nsites is natom if DP_DeepPotIsAParamNAll(dp) is true and
- * natom - nghost otherwise.
- * @param[out] energy System energy.
- * @param[out] force Forces of size natom x 3.
- * @param[out] virial Virial of size 9.
- * @param[out] atomic_energy Atomic energies of size natom.
- * @param[out] atomic_virial Atomic virials of size natom x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-extern void DP_DeepPotComputeNListf2(DP_DeepPot* dp,
-                                     const int nframes,
-                                     const int natom,
-                                     const float* coord,
-                                     const int* atype,
-                                     const float* cell,
-                                     const int nghost,
-                                     const DP_Nlist* nlist,
-                                     const int ago,
-                                     const float* fparam,
-                                     const float* aparam,
-                                     double* energy,
-                                     float* force,
-                                     float* virial,
-                                     float* atomic_energy,
-                                     float* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force and virial by using a DP. (double version,
- *with charge_spin)
- * @version 3
- * @param[in] dp The DP to use.
- * @param[in] nframes The number of frames.
- * @param[in] natoms Number of atoms per frame.
- * @param[in] coord Coordinates of size nframes x natoms x 3.
- * @param[in] atype Array of natoms atom types shared by all frames.
- * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
- * nonperiodic system.
- * @param[in] fparam Frame parameters of size nframes x dim_fparam.
- * @param[in] aparam Atomic parameters of size nframes x natoms x dim_aparam.
- * @param[in] charge_spin Charge/spin input of size nframes x dim_chg_spin.
- * Pass NULL to use the stored default_chg_spin.
- * @param[out] energy System energies of size nframes.
- * @param[out] force Forces of size nframes x natoms x 3.
- * @param[out] virial Virials of size nframes x 9.
- * @param[out] atomic_energy Atomic energies of size nframes x natoms.
- * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 27
- **/
-extern void DP_DeepPotCompute3(DP_DeepPot* dp,
-                               const int nframes,
-                               const int natoms,
-                               const double* coord,
-                               const int* atype,
-                               const double* cell,
-                               const double* fparam,
-                               const double* aparam,
-                               const double* charge_spin,
-                               double* energy,
-                               double* force,
-                               double* virial,
-                               double* atomic_energy,
-                               double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force and virial by using a DP. (float version,
- *with charge_spin)
- * @version 3
- * @param[in] dp The DP to use.
- * @param[in] nframes The number of frames.
- * @param[in] natoms Number of atoms per frame.
- * @param[in] coord Coordinates of size nframes x natoms x 3.
- * @param[in] atype Array of natoms atom types shared by all frames.
- * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
- * nonperiodic system.
- * @param[in] fparam Frame parameters of size nframes x dim_fparam.
- * @param[in] aparam Atomic parameters of size nframes x natoms x dim_aparam.
- * @param[in] charge_spin Charge/spin input of size nframes x dim_chg_spin.
- * Pass NULL to use the stored default_chg_spin.
- * @param[out] energy System energies of size nframes.
- * @param[out] force Forces of size nframes x natoms x 3.
- * @param[out] virial Virials of size nframes x 9.
- * @param[out] atomic_energy Atomic energies of size nframes x natoms.
- * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 27
- **/
-extern void DP_DeepPotComputef3(DP_DeepPot* dp,
-                                const int nframes,
-                                const int natoms,
-                                const float* coord,
-                                const int* atype,
-                                const float* cell,
-                                const float* fparam,
-                                const float* aparam,
-                                const float* charge_spin,
-                                double* energy,
-                                float* force,
-                                float* virial,
-                                float* atomic_energy,
-                                float* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force and virial by using a DP with the neighbor
- *list. (double version, with charge_spin)
- * @version 3
- * @param[in] dp The DP to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms Number of atoms, including ghosts.
- * @param[in] coord Coordinates of size natoms x 3.
- * @param[in] atype Array of natoms atom types.
- * @param[in] cell Cell vectors of size 9, or NULL for a
- * nonperiodic system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam Frame parameters of size dim_fparam.
- * @param[in] aparam Atomic parameters of size nsites x dim_aparam.
- * nsites is natoms if DP_DeepPotIsAParamNAll(dp) is true and
- * natoms - nghost otherwise.
- * @param[in] charge_spin Charge/spin input of size dim_chg_spin.
- * Pass NULL to use the stored default_chg_spin.
- * @param[out] energy System energy.
- * @param[out] force Forces of size natoms x 3.
- * @param[out] virial Virial of size 9.
- * @param[out] atomic_energy Atomic energies of size natoms.
- * @param[out] atomic_virial Atomic virials of size natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 27
- **/
-extern void DP_DeepPotComputeNList3(DP_DeepPot* dp,
-                                    const int nframes,
-                                    const int natoms,
-                                    const double* coord,
-                                    const int* atype,
-                                    const double* cell,
-                                    const int nghost,
-                                    const DP_Nlist* nlist,
-                                    const int ago,
-                                    const double* fparam,
-                                    const double* aparam,
-                                    const double* charge_spin,
-                                    double* energy,
-                                    double* force,
-                                    double* virial,
-                                    double* atomic_energy,
-                                    double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force and virial by using a DP with the neighbor
- *list. (float version, with charge_spin)
- * @version 3
- * @param[in] dp The DP to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms Number of atoms, including ghosts.
- * @param[in] coord Coordinates of size natoms x 3.
- * @param[in] atype Array of natoms atom types.
- * @param[in] cell Cell vectors of size 9, or NULL for a
- * nonperiodic system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam Frame parameters of size dim_fparam.
- * @param[in] aparam Atomic parameters of size nsites x dim_aparam.
- * nsites is natoms if DP_DeepPotIsAParamNAll(dp) is true and
- * natoms - nghost otherwise.
- * @param[in] charge_spin Charge/spin input of size dim_chg_spin.
- * Pass NULL to use the stored default_chg_spin.
- * @param[out] energy System energy.
- * @param[out] force Forces of size natoms x 3.
- * @param[out] virial Virial of size 9.
- * @param[out] atomic_energy Atomic energies of size natoms.
- * @param[out] atomic_virial Atomic virials of size natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 27
- **/
-extern void DP_DeepPotComputeNListf3(DP_DeepPot* dp,
-                                     const int nframes,
-                                     const int natoms,
-                                     const float* coord,
-                                     const int* atype,
-                                     const float* cell,
-                                     const int nghost,
-                                     const DP_Nlist* nlist,
-                                     const int ago,
-                                     const float* fparam,
-                                     const float* aparam,
-                                     const float* charge_spin,
-                                     double* energy,
-                                     float* force,
-                                     float* virial,
-                                     float* atomic_energy,
-                                     float* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- *spin model with the neighbor list. (float version)
- * @version 2
- * @param[in] dp The DP spin model to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms Number of atoms, including ghosts.
- * @param[in] coord Coordinates of size natoms x 3.
- * @param[in] spin Spins of size natoms x 3. Use a zero vector
- * for each nonmagnetic atom.
- * @param[in] atype Array of natoms atom types.
- * @param[in] cell Cell vectors of size 9, or NULL for a
- * nonperiodic system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam Frame parameters of size dim_fparam.
- * @param[in] aparam Atomic parameters of size nsites x dim_aparam.
- * nsites is natoms if DP_DeepSpinIsAParamNAll(dp) is true and
- * natoms - nghost otherwise.
- * @param[out] energy System energy.
- * @param[out] force Forces of size natoms x 3.
- * @param[out] force_mag Magnetic forces of size natoms x 3.
- * @param[out] virial Virial of size 9.
- * @param[out] atomic_energy Atomic energies of size natoms.
- * @param[out] atomic_virial Atomic virials of size natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 24
- **/
-extern void DP_DeepSpinComputeNListf2(DP_DeepSpin* dp,
-                                      const int nframes,
-                                      const int natoms,
-                                      const float* coord,
-                                      const float* spin,
-                                      const int* atype,
-                                      const float* cell,
-                                      const int nghost,
-                                      const DP_Nlist* nlist,
-                                      const int ago,
-                                      const float* fparam,
-                                      const float* aparam,
-                                      double* energy,
-                                      float* force,
-                                      float* force_mag,
-                                      float* virial,
-                                      float* atomic_energy,
-                                      float* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- *spin model. (double version, with charge_spin)
- * @param[in] dp The DP spin model to use.
- * @param[in] nframes The number of frames.
- * @param[in] natoms Number of atoms per frame.
- * @param[in] coord Coordinates of size nframes x natoms x 3.
- * @param[in] spin Spins of size nframes x natoms x 3. Use a zero vector
- * for each nonmagnetic atom.
- * @param[in] atype Array of natoms atom types shared by all frames.
- * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
- * nonperiodic system.
- * @param[in] fparam Frame parameters of size nframes x dim_fparam.
- * @param[in] aparam Atomic parameters of size nframes x natoms x dim_aparam.
- * @param[in] charge_spin Charge/spin input of size nframes x dim_chg_spin.
- * Pass NULL to use the stored default_chg_spin.
- * @param[out] energy System energies of size nframes.
- * @param[out] force Forces of size nframes x natoms x 3.
- * @param[out] force_mag Magnetic forces of size nframes x natoms x 3.
- * @param[out] virial Virials of size nframes x 9.
- * @param[out] atomic_energy Atomic energies of size nframes x natoms.
- * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 29
- **/
-extern void DP_DeepSpinCompute3(DP_DeepSpin* dp,
-                                const int nframes,
-                                const int natoms,
-                                const double* coord,
-                                const double* spin,
-                                const int* atype,
-                                const double* cell,
-                                const double* fparam,
-                                const double* aparam,
-                                const double* charge_spin,
-                                double* energy,
-                                double* force,
-                                double* force_mag,
-                                double* virial,
-                                double* atomic_energy,
-                                double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- *spin model. (float version, with charge_spin)
- * @param[in] dp The DP spin model to use.
- * @param[in] nframes The number of frames.
- * @param[in] natoms Number of atoms per frame.
- * @param[in] coord Coordinates of size nframes x natoms x 3.
- * @param[in] spin Spins of size nframes x natoms x 3. Use a zero vector
- * for each nonmagnetic atom.
- * @param[in] atype Array of natoms atom types shared by all frames.
- * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
- * nonperiodic system.
- * @param[in] fparam Frame parameters of size nframes x dim_fparam.
- * @param[in] aparam Atomic parameters of size nframes x natoms x dim_aparam.
- * @param[in] charge_spin Charge/spin input of size nframes x dim_chg_spin.
- * Pass NULL to use the stored default_chg_spin.
- * @param[out] energy System energies of size nframes.
- * @param[out] force Forces of size nframes x natoms x 3.
- * @param[out] force_mag Magnetic forces of size nframes x natoms x 3.
- * @param[out] virial Virials of size nframes x 9.
- * @param[out] atomic_energy Atomic energies of size nframes x natoms.
- * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 29
- **/
-extern void DP_DeepSpinComputef3(DP_DeepSpin* dp,
-                                 const int nframes,
-                                 const int natoms,
-                                 const float* coord,
-                                 const float* spin,
-                                 const int* atype,
-                                 const float* cell,
-                                 const float* fparam,
-                                 const float* aparam,
-                                 const float* charge_spin,
-                                 double* energy,
-                                 float* force,
-                                 float* force_mag,
-                                 float* virial,
-                                 float* atomic_energy,
-                                 float* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- *spin model with the neighbor list. (double version, with charge_spin)
- * @param[in] dp The DP spin model to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms Number of atoms, including ghosts.
- * @param[in] coord Coordinates of size natoms x 3.
- * @param[in] spin Spins of size natoms x 3. Use a zero vector
- * for each nonmagnetic atom.
- * @param[in] atype Array of natoms atom types.
- * @param[in] cell Cell vectors of size 9, or NULL for a
- * nonperiodic system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam Frame parameters of size dim_fparam.
- * @param[in] aparam Atomic parameters of size nsites x dim_aparam.
- * nsites is natoms if DP_DeepSpinIsAParamNAll(dp) is true and
- * natoms - nghost otherwise.
- * @param[in] charge_spin Charge/spin input of size dim_chg_spin.
- * Pass NULL to use the stored default_chg_spin.
- * @param[out] energy System energy.
- * @param[out] force Forces of size natoms x 3.
- * @param[out] force_mag Magnetic forces of size natoms x 3.
- * @param[out] virial Virial of size 9.
- * @param[out] atomic_energy Atomic energies of size natoms.
- * @param[out] atomic_virial Atomic virials of size natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 29
- **/
-extern void DP_DeepSpinComputeNList3(DP_DeepSpin* dp,
-                                     const int nframes,
-                                     const int natoms,
-                                     const double* coord,
-                                     const double* spin,
-                                     const int* atype,
-                                     const double* cell,
-                                     const int nghost,
-                                     const DP_Nlist* nlist,
-                                     const int ago,
-                                     const double* fparam,
-                                     const double* aparam,
-                                     const double* charge_spin,
-                                     double* energy,
-                                     double* force,
-                                     double* force_mag,
-                                     double* virial,
-                                     double* atomic_energy,
-                                     double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- *spin model with the neighbor list. (float version, with charge_spin)
- * @param[in] dp The DP spin model to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms Number of atoms, including ghosts.
- * @param[in] coord Coordinates of size natoms x 3.
- * @param[in] spin Spins of size natoms x 3. Use a zero vector
- * for each nonmagnetic atom.
- * @param[in] atype Array of natoms atom types.
- * @param[in] cell Cell vectors of size 9, or NULL for a
- * nonperiodic system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam Frame parameters of size dim_fparam.
- * @param[in] aparam Atomic parameters of size nsites x dim_aparam.
- * nsites is natoms if DP_DeepSpinIsAParamNAll(dp) is true and
- * natoms - nghost otherwise.
- * @param[in] charge_spin Charge/spin input of size dim_chg_spin.
- * Pass NULL to use the stored default_chg_spin.
- * @param[out] energy System energy.
- * @param[out] force Forces of size natoms x 3.
- * @param[out] force_mag Magnetic forces of size natoms x 3.
- * @param[out] virial Virial of size 9.
- * @param[out] atomic_energy Atomic energies of size natoms.
- * @param[out] atomic_virial Atomic virials of size natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 29
- **/
-extern void DP_DeepSpinComputeNListf3(DP_DeepSpin* dp,
-                                      const int nframes,
-                                      const int natoms,
-                                      const float* coord,
-                                      const float* spin,
-                                      const int* atype,
-                                      const float* cell,
-                                      const int nghost,
-                                      const DP_Nlist* nlist,
-                                      const int ago,
-                                      const float* fparam,
-                                      const float* aparam,
-                                      const float* charge_spin,
-                                      double* energy,
-                                      float* force,
-                                      float* force_mag,
-                                      float* virial,
-                                      float* atomic_energy,
-                                      float* atomic_virial);
-
-/**
- * @brief Evaluate a compact canonical graph on the model device with a DP spin
- * model: the device-resident inference of native-spin archives of the DPA4
- * family frozen with the compact canonical lower.
- *
- * @param[in] dp The DP spin model to use.
- * @param[out] d_atom_energy Per-local-atom energy, shape ``(nloc)``.
- * @param[out] d_force Per-node force, shape ``(nall_nodes, 3)``.
- * @param[out] d_force_mag Per-node magnetic force, shape ``(nall_nodes, 3)``.
- * @param[out] d_virial Virial of the graph, nine components, or NULL when it
- * is not requested.
- * @param[out] d_atom_virial Per-node virial, shape ``(nall_nodes, 9)``, or
- * NULL when the per-atom virial is not requested.
- * @param[in] d_atype Per-node atom types, shape ``(nall_nodes)``.
- * @param[in] d_source Source node per edge storage slot.
- * @param[in] index_width Width of each source index, four or eight bytes.
- * @param[in] d_edge_vec FP32 edge vectors, shape ``(edge_storage, 3)``.
- * @param[in] d_destination_row_ptr Destination CSR offsets.
- * @param[in] d_source_row_ptr Source CSR offsets. May be NULL together with
- * ``d_source_order`` and ``d_atom_virial`` unless
- * DP_DeepSpinCanonicalGraphRequiresSourceCSR reports otherwise.
- * @param[in] d_source_order Source-grouped int64 edge storage positions.
- * @param[in] d_spin FP32 per-node magnetic moment, shape ``(nall_nodes, 3)``;
- * halo rows carry their owner's moment.
- * @param[in] world Pointer to the MPI communicator of the caller (an
- * ``MPI_Comm``) when the system spans several ranks, or NULL on a single rank,
- * under the contract described for DP_DPA4ComputeCanonicalGraphGPU2.
- * @param[in] halo The halo exchange of the node set, or NULL for a node set
- * without halo nodes, under the contract described for
- * DP_DPA4ComputeCanonicalGraphGPU2; DP_DeepSpinCanonicalGraphRequiresHalo
- * reports whether the model reads it.
- * @param[in] nloc Number of owned local nodes.
- * @param[in] nall_nodes Total local-plus-halo node count.
- * @param[in] edge_storage Number of edge storage slots.
- * @param[in] stream Accelerator stream (``cudaStream_t``) of the model device
- * on which the inputs were produced and the outputs will be consumed, under
- * the contract described for DP_DPA4ComputeCanonicalGraphGPU2.
- * DP_DeepSpinSetChargeSpin waits for previous evaluations of this model
- * before replacing its constants and completes the update before return.
- * @note API version 30 named this function DP_DeepSpinComputeCanonicalGraphGPU,
- *       without ``d_virial``, ``world``, ``halo`` and ``stream``; a binary
- *       built against that name fails to load rather than call a function of
- *       another argument list.
+ * @brief Evaluate a native-spin DPA4 model with a compact graph on the GPU.
+ * Supply FP32 d_spin (nall_nodes, 3) in Bohr magnetons, including each
+ * owner's moment on halo nodes. d_force_mag has the same shape.
+ * See canonical_graph.h for array layouts, stream lifetime, collective
+ * participation and ghost contributions. This function reads only the
+ * seven exchange fields through d_sendlist. Pass NULL for an unused halo.
+ * @see DP_DeepSpinCanonicalGraphRequiresSourceCSR
+ * @see DP_DeepSpinCanonicalGraphRequiresHalo
  * @since API version 32
  */
 extern void DP_DPA4SpinComputeCanonicalGraphGPU2(
@@ -1446,13 +1359,11 @@ extern void DP_DPA4SpinComputeCanonicalGraphGPU2(
     void* stream);
 
 /**
- * @brief Evaluate a canonical graph with spatial and magnetic force fields.
- *
- * The consumer receives both fields on the execution stream in that order.
- * The plan, callbacks and optional targets follow the ordinary step API.
- * A step with only mapped types populated uses the supplied force buffers
- * and retains the same species layout for trial evaluations.
- * @see DP_DPA4ComputeCanonicalGraphGPUStep
+ * Evaluate with an optional engine step and a fully initialized halo
+ * plan. See DP_CanonicalStep for callback outputs and force ownership.
+ * A partition communicator with collective set and a nonzero
+ * plan_generation on every rank permits coordinated replay.
+ * @see DP_DPA4SpinComputeCanonicalGraphGPU2
  * @since API version 33
  */
 extern void DP_DPA4SpinComputeCanonicalGraphGPUStep(
@@ -1479,10 +1390,8 @@ extern void DP_DPA4SpinComputeCanonicalGraphGPUStep(
     const DP_CanonicalStep* step);
 
 /**
- * @brief API 31 canonical GPU evaluation without a halo exchange plan.
- *
- * The parameter order is preserved for existing binaries. A model that needs
- * halo exchange requires DP_DPA4SpinComputeCanonicalGraphGPU2.
+ * Evaluate without a halo exchange plan. If the model requires one,
+ * use DP_DPA4SpinComputeCanonicalGraphGPU2.
  * @since API version 31
  */
 extern void DP_DPA4SpinComputeCanonicalGraphGPU(
@@ -1506,1537 +1415,308 @@ extern void DP_DPA4SpinComputeCanonicalGraphGPU(
     void* stream);
 
 /**
- * @brief Query whether the compact canonical graph ABI is active for a DP spin
- * model.
- * @since API version 30
- */
-extern bool DP_DeepSpinUsesCanonicalGraphInference(DP_DeepSpin* dp);
-
-/**
- * @brief Query whether every compact canonical evaluation of a DP spin model
- * reads the source CSR, as DP_DeepPotCanonicalGraphRequiresSourceCSR reports
- * for a DP.
- * @since API version 32
- */
-extern bool DP_DeepSpinCanonicalGraphRequiresSourceCSR(DP_DeepSpin* dp);
-
-/**
- * @brief Query whether a compact canonical evaluation of a node set with halo
- * nodes requires its halo exchange for a DP spin model, as
- * DP_DeepPotCanonicalGraphRequiresHalo does for a DP.
- * @since API version 31
- */
-extern bool DP_DeepSpinCanonicalGraphRequiresHalo(DP_DeepSpin* dp);
-
-/**
- * @brief Query whether a DP spin model is served under the native spin scheme
- * rather than the virtual-atom scheme.
+ * Return true if the model uses native spin.
  * @since API version 30
  */
 extern bool DP_DeepSpinUsesNativeSpinScheme(DP_DeepSpin* dp);
 
 /**
- * @brief Return the displacement multiplier for each real atom type.
- * @returns A borrowed array of DP_DeepSpinGetNumbTypes(dp) values in type-map
- * order, or NULL for native spin. The array remains valid until the model is
- * destroyed. The caller must not free it.
+ * Return a borrowed displacement multiplier per model type or NULL
+ * for native spin. Do not modify or free the array. It remains valid
+ * until the model is deleted.
  * @since API version 36
  */
 extern const double* DP_DeepSpinGetVirtualScale(const DP_DeepSpin* dp);
 
 /**
- * @brief Evaluate the energy, force and virial by using a DP with the mixed
- *type. (double version)
- * @param[in] dp The DP to use.
- * @param[in] nframes The number of frames.
- * @param[in] natoms Number of atoms per frame.
- * @param[in] coord Coordinates of size nframes x natoms x 3.
- * @param[in] atype Atom types of size nframes x natoms.
- * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
- * nonperiodic system.
- * @param[in] fparam Frame parameters of size nframes x dim_fparam.
- * @param[in] aparam Atomic parameters of size nframes x natoms x dim_aparam.
- * @param[out] energy System energies of size nframes.
- * @param[out] force Forces of size nframes x natoms x 3.
- * @param[out] virial Virials of size nframes x 9.
- * @param[out] atomic_energy Atomic energies of size nframes x natoms.
- * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-extern void DP_DeepPotComputeMixedType(DP_DeepPot* dp,
-                                       const int nframes,
-                                       const int natoms,
-                                       const double* coord,
-                                       const int* atype,
-                                       const double* cell,
-                                       const double* fparam,
-                                       const double* aparam,
-                                       double* energy,
-                                       double* force,
-                                       double* virial,
-                                       double* atomic_energy,
-                                       double* atomic_virial);
-/**
- * @brief Evaluate the energy, force and virial by using a DP with the mixed
- *type. (float version)
- * @param[in] dp The DP to use.
- * @param[in] nframes The number of frames.
- * @param[in] natoms Number of atoms per frame.
- * @param[in] coord Coordinates of size nframes x natoms x 3.
- * @param[in] atype Atom types of size nframes x natoms.
- * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
- * nonperiodic system.
- * @param[in] fparam Frame parameters of size nframes x dim_fparam.
- * @param[in] aparam Atomic parameters of size nframes x natoms x dim_aparam.
- * @param[out] energy System energies of size nframes.
- * @param[out] force Forces of size nframes x natoms x 3.
- * @param[out] virial Virials of size nframes x 9.
- * @param[out] atomic_energy Atomic energies of size nframes x natoms.
- * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-extern void DP_DeepPotComputeMixedTypef(DP_DeepPot* dp,
-                                        const int nframes,
-                                        const int natoms,
-                                        const float* coord,
-                                        const int* atype,
-                                        const float* cell,
-                                        const float* fparam,
-                                        const float* aparam,
-                                        double* energy,
-                                        float* force,
-                                        float* virial,
-                                        float* atomic_energy,
-                                        float* atomic_virial);
-
-/**
- * @brief The deep potential model deviation.
- **/
-typedef struct DP_DeepPotModelDevi DP_DeepPotModelDevi;
-
-/**
- * @brief DP model deviation constructor with initialization.
- * @param[in] c_models Paths to the frozen .pt2 models.
- * @param[in] n_models The number of models.
- **/
-extern DP_DeepPotModelDevi* DP_NewDeepPotModelDevi(const char** c_models,
-                                                   int n_models);
-
-/**
- * @brief DP model deviation constructor with initialization.
+ * @name DeepBaseModel queries and status
  *
- * @param[in] c_model Paths to the frozen .pt2 models.
- * @param[in] n_models The number of models.
- * @param[in] gpu_rank The rank of the GPU.
- * @param[in] c_file_contents Each entry must be empty.
- * @param[in] n_file_contents Number of entries in c_file_contents.
- * @param[in] size_file_contents Each size must be zero.
- * @return DP_DeepPotModelDevi* A pointer to the deep potential model deviation.
+ * Check the handle after changing model settings.
+ * @{
  */
-extern DP_DeepPotModelDevi* DP_NewDeepPotModelDeviWithParam(
-    const char** c_model,
-    const int n_models,
-    const int gpu_rank,
-    const char** c_file_contents,
-    const int n_file_contents,
-    const int* size_file_contents);
 
 /**
- * @brief Delete a Deep Potential Model Deviation.
- *
- * @param dp Deep Potential to delete.
- */
-extern void DP_DeleteDeepPotModelDevi(DP_DeepPotModelDevi* dp);
-
-/**
- * @brief The deep potential spin model deviation.
- * @since API version 24
- **/
-typedef struct DP_DeepSpinModelDevi DP_DeepSpinModelDevi;
-
-/**
- * @brief DP spin model deviation constructor with initialization.
- * @param[in] c_models Paths to the frozen .pt2 models.
- * @param[in] n_models The number of models.
- * @since API version 24
- **/
-extern DP_DeepSpinModelDevi* DP_NewDeepSpinModelDevi(const char** c_models,
-                                                     int n_models);
-
-/**
- * @brief DP spin model deviation constructor with initialization.
- *
- * @param[in] c_model Paths to the frozen .pt2 models.
- * @param[in] n_models The number of models.
- * @param[in] gpu_rank The rank of the GPU.
- * @param[in] c_file_contents Each entry must be empty.
- * @param[in] n_file_contents Number of entries in c_file_contents.
- * @param[in] size_file_contents Each size must be zero.
- * @return DP_DeepSpinModelDevi* A pointer to the deep potential model
- * deviation.
- * @since API version 24
- */
-extern DP_DeepSpinModelDevi* DP_NewDeepSpinModelDeviWithParam(
-    const char** c_model,
-    const int n_models,
-    const int gpu_rank,
-    const char** c_file_contents,
-    const int n_file_contents,
-    const int* size_file_contents);
-
-/**
- * @brief Delete a Deep Potential Spin Model Deviation.
- *
- * @param dp Deep Potential Spin Model to delete.
- * @since API version 24
- */
-extern void DP_DeleteDeepSpinModelDevi(DP_DeepSpinModelDevi* dp);
-
-// deprecated interface version1
-/**
- * @brief Evaluate the energy, force and virial by using a DP model deviation
- *with neighbor list. (double version)
- * @param[in] dp The DP model deviation to use.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[out] energy One energy per model.
- * @param[out] force Forces with shape (nmodels, natoms, 3).
- * @param[out] virial Virials with shape (nmodels, 9).
- * @param[out] atomic_energy Atomic energies with shape (nmodels, natoms).
- * @param[out] atomic_virial Atomic virials with shape (nmodels, natoms, 9).
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-extern void DP_DeepPotModelDeviCompute(DP_DeepPotModelDevi* dp,
-                                       const int natoms,
-                                       const double* coord,
-                                       const int* atype,
-                                       const double* cell,
-                                       double* energy,
-                                       double* force,
-                                       double* virial,
-                                       double* atomic_energy,
-                                       double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force and virial by using a DP model deviation
- *with neighbor list. (float version)
- * @param[in] dp The DP model deviation to use.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[out] energy One energy per model.
- * @param[out] force Forces with shape (nmodels, natoms, 3).
- * @param[out] virial Virials with shape (nmodels, 9).
- * @param[out] atomic_energy Atomic energies with shape (nmodels, natoms).
- * @param[out] atomic_virial Atomic virials with shape (nmodels, natoms, 9).
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-extern void DP_DeepPotModelDeviComputef(DP_DeepPotModelDevi* dp,
-                                        const int natoms,
-                                        const float* coord,
-                                        const int* atype,
-                                        const float* cell,
-                                        double* energy,
-                                        float* force,
-                                        float* virial,
-                                        float* atomic_energy,
-                                        float* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force and virial by using a DP model deviation
- *with neighbor list. (double version)
- * @version 2
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[out] energy One energy per model.
- * @param[out] force Forces with shape (nmodels, natoms, 3).
- * @param[out] virial Virials with shape (nmodels, 9).
- * @param[out] atomic_energy Atomic energies with shape (nmodels, natoms).
- * @param[out] atomic_virial Atomic virials with shape (nmodels, natoms, 9).
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-void DP_DeepPotModelDeviCompute2(DP_DeepPotModelDevi* dp,
-                                 const int nframes,
-                                 const int natoms,
-                                 const double* coord,
-                                 const int* atype,
-                                 const double* cell,
-                                 const double* fparam,
-                                 const double* aparam,
-                                 double* energy,
-                                 double* force,
-                                 double* virial,
-                                 double* atomic_energy,
-                                 double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- * spin model deviation. (double version)
- * @version 2
- * @param[in] dp The DP spin model deviation to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should be
- *of size nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[out] energy Output energies of all models. The array should be of size
- *nmodels.
- * @param[out] force Output forces of all models. The array should be of size
- *nmodels x natoms x 3.
- * @param[out] force_mag Output magnetic forces of all models. The array should
- *be of size nmodels x natoms x 3.
- * @param[out] virial Output virials of all models. The array should be of size
- *nmodels x 9.
- * @param[out] atomic_energy Output atomic energies of all models. The array
- *should be of size nmodels x natoms.
- * @param[out] atomic_virial Output atomic virials of all models. The array
- *should be of size nmodels x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 24
- **/
-void DP_DeepSpinModelDeviCompute2(DP_DeepSpinModelDevi* dp,
-                                  const int nframes,
-                                  const int natoms,
-                                  const double* coord,
-                                  const double* spin,
-                                  const int* atype,
-                                  const double* cell,
-                                  const double* fparam,
-                                  const double* aparam,
-                                  double* energy,
-                                  double* force,
-                                  double* force_mag,
-                                  double* virial,
-                                  double* atomic_energy,
-                                  double* atomic_virial);
-/**
- * @brief Evaluate the energy, force and virial by using a DP model deviation
- *with neighbor list. (float version)
- * @version 2
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[out] energy One energy per model.
- * @param[out] force Forces with shape (nmodels, natoms, 3).
- * @param[out] virial Virials with shape (nmodels, 9).
- * @param[out] atomic_energy Atomic energies with shape (nmodels, natoms).
- * @param[out] atomic_virial Atomic virials with shape (nmodels, natoms, 9).
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-void DP_DeepPotModelDeviComputef2(DP_DeepPotModelDevi* dp,
-                                  const int nframes,
-                                  const int natoms,
-                                  const float* coord,
-                                  const int* atype,
-                                  const float* cell,
-                                  const float* fparam,
-                                  const float* aparam,
-                                  double* energy,
-                                  float* force,
-                                  float* virial,
-                                  float* atomic_energy,
-                                  float* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- * spin model deviation. (float version)
- * @version 2
- * @param[in] dp The DP spin model deviation to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should be
- *of size nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[out] energy Output energies of all models. The array should be of size
- *nmodels.
- * @param[out] force Output forces of all models. The array should be of size
- *nmodels x natoms x 3.
- * @param[out] force_mag Output magnetic forces of all models. The array should
- *be of size nmodels x natoms x 3.
- * @param[out] virial Output virials of all models. The array should be of size
- *nmodels x 9.
- * @param[out] atomic_energy Output atomic energies of all models. The array
- *should be of size nmodels x natoms.
- * @param[out] atomic_virial Output atomic virials of all models. The array
- *should be of size nmodels x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 24
- **/
-void DP_DeepSpinModelDeviComputef2(DP_DeepSpinModelDevi* dp,
-                                   const int nframes,
-                                   const int natoms,
-                                   const float* coord,
-                                   const float* spin,
-                                   const int* atype,
-                                   const float* cell,
-                                   const float* fparam,
-                                   const float* aparam,
-                                   double* energy,
-                                   float* force,
-                                   float* force_mag,
-                                   float* virial,
-                                   float* atomic_energy,
-                                   float* atomic_virial);
-
-// deprecated interface version1
-/**
- * @brief Evaluate the energy, force and virial by using a DP model deviation
- *with neighbor list. (double version)
- * @param[in] dp The DP model deviation to use.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[out] energy One energy per model.
- * @param[out] force Forces with shape (nmodels, natoms, 3).
- * @param[out] virial Virials with shape (nmodels, 9).
- * @param[out] atomic_energy Atomic energies with shape (nmodels, natoms).
- * @param[out] atomic_virial Atomic virials with shape (nmodels, natoms, 9).
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-extern void DP_DeepPotModelDeviComputeNList(DP_DeepPotModelDevi* dp,
-                                            const int natoms,
-                                            const double* coord,
-                                            const int* atype,
-                                            const double* cell,
-                                            const int nghost,
-                                            const DP_Nlist* nlist,
-                                            const int ago,
-                                            double* energy,
-                                            double* force,
-                                            double* virial,
-                                            double* atomic_energy,
-                                            double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force and virial by using a DP model deviation
- *with neighbor list. (float version)
- * @param[in] dp The DP model deviation to use.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[out] energy One energy per model.
- * @param[out] force Forces with shape (nmodels, natoms, 3).
- * @param[out] virial Virials with shape (nmodels, 9).
- * @param[out] atomic_energy Atomic energies with shape (nmodels, natoms).
- * @param[out] atomic_virial Atomic virials with shape (nmodels, natoms, 9).
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-extern void DP_DeepPotModelDeviComputeNListf(DP_DeepPotModelDevi* dp,
-                                             const int natoms,
-                                             const float* coord,
-                                             const int* atype,
-                                             const float* cell,
-                                             const int nghost,
-                                             const DP_Nlist* nlist,
-                                             const int ago,
-                                             double* energy,
-                                             float* force,
-                                             float* virial,
-                                             float* atomic_energy,
-                                             float* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force and virial by using a DP model deviation
- *with neighbor list. (double version)
- * @version 2
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[out] energy One energy per model.
- * @param[out] force Forces with shape (nmodels, natoms, 3).
- * @param[out] virial Virials with shape (nmodels, 9).
- * @param[out] atomic_energy Atomic energies with shape (nmodels, natoms).
- * @param[out] atomic_virial Atomic virials with shape (nmodels, natoms, 9).
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-void DP_DeepPotModelDeviComputeNList2(DP_DeepPotModelDevi* dp,
-                                      const int nframes,
-                                      const int natoms,
-                                      const double* coord,
-                                      const int* atype,
-                                      const double* cell,
-                                      const int nghost,
-                                      const DP_Nlist* nlist,
-                                      const int ago,
-                                      const double* fparam,
-                                      const double* aparam,
-                                      double* energy,
-                                      double* force,
-                                      double* virial,
-                                      double* atomic_energy,
-                                      double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- *spin model deviation with neighbor list. (double version)
- * @version 2
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should be
- *of size nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[out] energy Output energies of all models. The array should be of size
- *nmodels.
- * @param[out] force Output forces of all models. The array should be of size
- *nmodels x natoms x 3.
- * @param[out] force_mag Output magnetic forces of all models. The array should
- *be of size nmodels x natoms x 3.
- * @param[out] virial Output virials of all models. The array should be of size
- *nmodels x 9.
- * @param[out] atomic_energy Output atomic energies of all models. The array
- *should be of size nmodels x natoms.
- * @param[out] atomic_virial Output atomic virials of all models. The array
- *should be of size nmodels x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 24
- **/
-void DP_DeepSpinModelDeviComputeNList2(DP_DeepSpinModelDevi* dp,
-                                       const int nframes,
-                                       const int natoms,
-                                       const double* coord,
-                                       const double* spin,
-                                       const int* atype,
-                                       const double* cell,
-                                       const int nghost,
-                                       const DP_Nlist* nlist,
-                                       const int ago,
-                                       const double* fparam,
-                                       const double* aparam,
-                                       double* energy,
-                                       double* force,
-                                       double* force_mag,
-                                       double* virial,
-                                       double* atomic_energy,
-                                       double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force and virial by using a DP model deviation
- *with neighbor list. (float version)
- * @version 2
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[out] energy One energy per model.
- * @param[out] force Forces with shape (nmodels, natoms, 3).
- * @param[out] virial Virials with shape (nmodels, 9).
- * @param[out] atomic_energy Atomic energies with shape (nmodels, natoms).
- * @param[out] atomic_virial Atomic virials with shape (nmodels, natoms, 9).
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- **/
-void DP_DeepPotModelDeviComputeNListf2(DP_DeepPotModelDevi* dp,
-                                       const int nframes,
-                                       const int natoms,
-                                       const float* coord,
-                                       const int* atype,
-                                       const float* cell,
-                                       const int nghost,
-                                       const DP_Nlist* nlist,
-                                       const int ago,
-                                       const float* fparam,
-                                       const float* aparam,
-                                       double* energy,
-                                       float* force,
-                                       float* virial,
-                                       float* atomic_energy,
-                                       float* atomic_virial);
-
-/**
- * @brief Evaluate energy, force and virial with a DP model deviation.
- *(double version, with charge_spin)
- * @version 3
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes The number of frames. Only 1 is supported.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array should be
- *of size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energy of all models.
- * @param[out] force Output force of all models. The array should be of size
- *nmodels x natoms x 3.
- * @param[out] virial Output virial of all models. The array should be of size
- *nmodels x 9.
- * @param[out] atomic_energy Output atomic energy of all models. The array
- *should be of size nmodels x natoms.
- * @param[out] atomic_virial Output atomic virial of all models. The array
- *should be of size nmodels x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 27
- **/
-void DP_DeepPotModelDeviCompute3(DP_DeepPotModelDevi* dp,
-                                 const int nframes,
-                                 const int natoms,
-                                 const double* coord,
-                                 const int* atype,
-                                 const double* cell,
-                                 const double* fparam,
-                                 const double* aparam,
-                                 const double* charge_spin,
-                                 double* energy,
-                                 double* force,
-                                 double* virial,
-                                 double* atomic_energy,
-                                 double* atomic_virial);
-
-/**
- * @brief Evaluate energy, force and virial with a DP model deviation.
- *(float version, with charge_spin)
- * @version 3
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes The number of frames. Only 1 is supported.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array should be
- *of size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energy of all models.
- * @param[out] force Output force of all models. The array should be of size
- *nmodels x natoms x 3.
- * @param[out] virial Output virial of all models. The array should be of size
- *nmodels x 9.
- * @param[out] atomic_energy Output atomic energy of all models. The array
- *should be of size nmodels x natoms.
- * @param[out] atomic_virial Output atomic virial of all models. The array
- *should be of size nmodels x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 27
- **/
-void DP_DeepPotModelDeviComputef3(DP_DeepPotModelDevi* dp,
-                                  const int nframes,
-                                  const int natoms,
-                                  const float* coord,
-                                  const int* atype,
-                                  const float* cell,
-                                  const float* fparam,
-                                  const float* aparam,
-                                  const float* charge_spin,
-                                  double* energy,
-                                  float* force,
-                                  float* virial,
-                                  float* atomic_energy,
-                                  float* atomic_virial);
-
-/**
- * @brief Evaluate energy, force and virial with a DP model deviation and a
- *neighbor list. (double version, with charge_spin)
- * @version 3
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes The number of frames. Only 1 is supported.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array should be
- *of size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energy of all models.
- * @param[out] force Output force of all models. The array should be of size
- *nmodels x natoms x 3.
- * @param[out] virial Output virial of all models. The array should be of size
- *nmodels x 9.
- * @param[out] atomic_energy Output atomic energy of all models. The array
- *should be of size nmodels x natoms.
- * @param[out] atomic_virial Output atomic virial of all models. The array
- *should be of size nmodels x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 27
- **/
-void DP_DeepPotModelDeviComputeNList3(DP_DeepPotModelDevi* dp,
-                                      const int nframes,
-                                      const int natoms,
-                                      const double* coord,
-                                      const int* atype,
-                                      const double* cell,
-                                      const int nghost,
-                                      const DP_Nlist* nlist,
-                                      const int ago,
-                                      const double* fparam,
-                                      const double* aparam,
-                                      const double* charge_spin,
-                                      double* energy,
-                                      double* force,
-                                      double* virial,
-                                      double* atomic_energy,
-                                      double* atomic_virial);
-
-/**
- * @brief Evaluate energy, force and virial with a DP model deviation and a
- *neighbor list. (float version, with charge_spin)
- * @version 3
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes The number of frames. Only 1 is supported.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array should be
- *of size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energy of all models.
- * @param[out] force Output force of all models. The array should be of size
- *nmodels x natoms x 3.
- * @param[out] virial Output virial of all models. The array should be of size
- *nmodels x 9.
- * @param[out] atomic_energy Output atomic energy of all models. The array
- *should be of size nmodels x natoms.
- * @param[out] atomic_virial Output atomic virial of all models. The array
- *should be of size nmodels x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 27
- **/
-void DP_DeepPotModelDeviComputeNListf3(DP_DeepPotModelDevi* dp,
-                                       const int nframes,
-                                       const int natoms,
-                                       const float* coord,
-                                       const int* atype,
-                                       const float* cell,
-                                       const int nghost,
-                                       const DP_Nlist* nlist,
-                                       const int ago,
-                                       const float* fparam,
-                                       const float* aparam,
-                                       const float* charge_spin,
-                                       double* energy,
-                                       float* force,
-                                       float* virial,
-                                       float* atomic_energy,
-                                       float* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- *spin model deviation with neighbor list. (float version)
- * @version 2
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should be
- *of size nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell Nine cell components or NULL for an open system.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[out] energy Output energies of all models. The array should be of size
- *nmodels.
- * @param[out] force Output forces of all models. The array should be of size
- *nmodels x natoms x 3.
- * @param[out] force_mag Output magnetic forces of all models. The array should
- *be of size nmodels x natoms x 3.
- * @param[out] virial Output virials of all models. The array should be of size
- *nmodels x 9.
- * @param[out] atomic_energy Output atomic energies of all models. The array
- *should be of size nmodels x natoms.
- * @param[out] atomic_virial Output atomic virials of all models. The array
- *should be of size nmodels x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 24
- **/
-void DP_DeepSpinModelDeviComputeNListf2(DP_DeepSpinModelDevi* dp,
-                                        const int nframes,
-                                        const int natoms,
-                                        const float* coord,
-                                        const float* spin,
-                                        const int* atype,
-                                        const float* cell,
-                                        const int nghost,
-                                        const DP_Nlist* nlist,
-                                        const int ago,
-                                        const float* fparam,
-                                        const float* aparam,
-                                        double* energy,
-                                        float* force,
-                                        float* force_mag,
-                                        float* virial,
-                                        float* atomic_energy,
-                                        float* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- *spin model deviation. (double version, with charge_spin)
- * @version 3
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should be
- *of size nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array can be of
- *size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energies of all models. The array should be of size
- *nmodels.
- * @param[out] force Output forces of all models. The array should be of size
- *nmodels x natoms x 3.
- * @param[out] force_mag Output magnetic forces of all models. The array should
- *be of size nmodels x natoms x 3.
- * @param[out] virial Output virials of all models. The array should be of size
- *nmodels x 9.
- * @param[out] atomic_energy Output atomic energies of all models. The array
- *should be of size nmodels x natoms.
- * @param[out] atomic_virial Output atomic virials of all models. The array
- *should be of size nmodels x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 29
- **/
-void DP_DeepSpinModelDeviCompute3(DP_DeepSpinModelDevi* dp,
-                                  const int nframes,
-                                  const int natoms,
-                                  const double* coord,
-                                  const double* spin,
-                                  const int* atype,
-                                  const double* cell,
-                                  const double* fparam,
-                                  const double* aparam,
-                                  const double* charge_spin,
-                                  double* energy,
-                                  double* force,
-                                  double* force_mag,
-                                  double* virial,
-                                  double* atomic_energy,
-                                  double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- *spin model deviation. (float version, with charge_spin)
- * @version 3
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should be
- *of size nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array can be of
- *size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energies of all models. The array should be of size
- *nmodels.
- * @param[out] force Output forces of all models. The array should be of size
- *nmodels x natoms x 3.
- * @param[out] force_mag Output magnetic forces of all models. The array should
- *be of size nmodels x natoms x 3.
- * @param[out] virial Output virials of all models. The array should be of size
- *nmodels x 9.
- * @param[out] atomic_energy Output atomic energies of all models. The array
- *should be of size nmodels x natoms.
- * @param[out] atomic_virial Output atomic virials of all models. The array
- *should be of size nmodels x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 29
- **/
-void DP_DeepSpinModelDeviComputef3(DP_DeepSpinModelDevi* dp,
-                                   const int nframes,
-                                   const int natoms,
-                                   const float* coord,
-                                   const float* spin,
-                                   const int* atype,
-                                   const float* cell,
-                                   const float* fparam,
-                                   const float* aparam,
-                                   const float* charge_spin,
-                                   double* energy,
-                                   float* force,
-                                   float* force_mag,
-                                   float* virial,
-                                   float* atomic_energy,
-                                   float* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- *spin model deviation with neighbor list. (double version, with charge_spin)
- * @version 3
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should be
- *of size nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array can be of
- *size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energies of all models. The array should be of size
- *nmodels.
- * @param[out] force Output forces of all models. The array should be of size
- *nmodels x natoms x 3.
- * @param[out] force_mag Output magnetic forces of all models. The array should
- *be of size nmodels x natoms x 3.
- * @param[out] virial Output virials of all models. The array should be of size
- *nmodels x 9.
- * @param[out] atomic_energy Output atomic energies of all models. The array
- *should be of size nmodels x natoms.
- * @param[out] atomic_virial Output atomic virials of all models. The array
- *should be of size nmodels x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 29
- **/
-void DP_DeepSpinModelDeviComputeNList3(DP_DeepSpinModelDevi* dp,
-                                       const int nframes,
-                                       const int natoms,
-                                       const double* coord,
-                                       const double* spin,
-                                       const int* atype,
-                                       const double* cell,
-                                       const int nghost,
-                                       const DP_Nlist* nlist,
-                                       const int ago,
-                                       const double* fparam,
-                                       const double* aparam,
-                                       const double* charge_spin,
-                                       double* energy,
-                                       double* force,
-                                       double* force_mag,
-                                       double* virial,
-                                       double* atomic_energy,
-                                       double* atomic_virial);
-
-/**
- * @brief Evaluate the energy, force, magnetic force and virial by using a DP
- *spin model deviation with neighbor list. (float version, with charge_spin)
- * @version 3
- * @param[in] dp The DP model deviation to use.
- * @param[in] nframes Number of frames. Must be one.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should be
- *of size nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] nlist The neighbor list.
- * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array can be of
- *size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energies of all models. The array should be of size
- *nmodels.
- * @param[out] force Output forces of all models. The array should be of size
- *nmodels x natoms x 3.
- * @param[out] force_mag Output magnetic forces of all models. The array should
- *be of size nmodels x natoms x 3.
- * @param[out] virial Output virials of all models. The array should be of size
- *nmodels x 9.
- * @param[out] atomic_energy Output atomic energies of all models. The array
- *should be of size nmodels x natoms.
- * @param[out] atomic_virial Output atomic virials of all models. The array
- *should be of size nmodels x natoms x 9.
- * @warning The output arrays should be allocated before calling this function.
- *Pass NULL if not required.
- * @since API version 29
- **/
-void DP_DeepSpinModelDeviComputeNListf3(DP_DeepSpinModelDevi* dp,
-                                        const int nframes,
-                                        const int natoms,
-                                        const float* coord,
-                                        const float* spin,
-                                        const int* atype,
-                                        const float* cell,
-                                        const int nghost,
-                                        const DP_Nlist* nlist,
-                                        const int ago,
-                                        const float* fparam,
-                                        const float* aparam,
-                                        const float* charge_spin,
-                                        double* energy,
-                                        float* force,
-                                        float* force_mag,
-                                        float* virial,
-                                        float* atomic_energy,
-                                        float* atomic_virial);
-
-// Deep Base Model methods
-/**
- * @brief Get the cutoff of a DP.
- * @param[in] dpbase The DP to use.
- * @return The cutoff radius.
- * @since API version 24
- */
-double DP_DeepBaseModelGetCutoff(DP_DeepBaseModel* dpbase);
-
-/**
- * @brief Get the number of types of a DP.
- * @param[in] dpbase The DP to use.
- * @return The number of types of the DP.
- * @since API version 24
- */
-int DP_DeepBaseModelGetNumbTypes(DP_DeepBaseModel* dpbase);
-
-/**
- * @brief Get the number of types with spin of a DP.
- * @param[in] dpbase The DP to use.
- * @return The number of types with spin of the DP.
- * @since API version 24
- */
-int DP_DeepBaseModelGetNumbTypesSpin(DP_DeepBaseModel* dpbase);
-
-/**
- * @brief Get the dimension of frame parameters of a DP.
- * @param[in] dpbase The DP to use.
- * @return The dimension of frame parameters of the DP.
+ * Number of parameter values per frame.
  * @since API version 24
  */
 int DP_DeepBaseModelGetDimFParam(DP_DeepBaseModel* dpbase);
 
 /**
- * @brief Get the dimension of atomic parameters of a DP.
- * @param[in] dpbase The DP to use.
- * @return The dimension of atomic parameters of the DP.
+ * Number of parameter values per atom.
  * @since API version 24
  */
 int DP_DeepBaseModelGetDimAParam(DP_DeepBaseModel* dpbase);
 
 /**
- * @brief Check whether the atomic dimension of atomic parameters is nall
- * instead of nloc.
- *
- * @param[in] dpbase The DP to use.
- * @return true the atomic dimension of atomic parameters is nall
- * @return false the atomic dimension of atomic parameters is nloc
+ * Cutoff radius in angstroms.
+ * @since API version 24
+ */
+double DP_DeepBaseModelGetCutoff(DP_DeepBaseModel* dpbase);
+
+/**
+ * Number of atom types.
+ * @since API version 24
+ */
+int DP_DeepBaseModelGetNumbTypes(DP_DeepBaseModel* dpbase);
+
+/**
+ * Number of magnetic atom types.
+ * @since API version 24
+ */
+int DP_DeepBaseModelGetNumbTypesSpin(DP_DeepBaseModel* dpbase);
+
+/**
+ * Return true if aparam includes ghost atoms.
  * @since API version 24
  */
 bool DP_DeepBaseModelIsAParamNAll(DP_DeepBaseModel* dpbase);
 
 /**
- * @brief Check if the model has default frame parameters.
- *
- * @param[in] dpbase The DP to use.
- * @return true the model has default frame parameters
- * @return false the model does not have default frame parameters
+ * Return true if the model supplies default frame parameters.
  * @since API version 26
  */
 bool DP_DeepBaseModelHasDefaultFParam(DP_DeepBaseModel* dpbase);
 
-/** Whether the current condition requires a global model-atom count.
- * @since API version 33
- */
-bool DP_DeepBaseModelRequiresGlobalNatoms(DP_DeepBaseModel* dpbase);
-
-/** Set the number of model atoms in the global frame, excluding ghosts and
- * virtual types. A nonpositive value restores the per-frame fallback.
- * @since API version 33
- */
-void DP_DeepBaseModelSetGlobalNatoms(DP_DeepBaseModel* dpbase, int64_t count);
-
 /**
- * @brief Get the type map of a DP.
- * @param[in] dpbase The DP to use.
- * @return The type map of the DP.
+ * Return a space-separated copy of the type names in model order.
+ * Free it with DP_DeleteChar.
  * @since API version 24
  */
 const char* DP_DeepBaseModelGetTypeMap(DP_DeepBaseModel* dpbase);
 
 /**
- * @brief Get one method citation key supplied by the model.
- * @param[in] dpbase The model to query.
- * @param[in] index Zero-based index in archive order.
- * @return A borrowed key valid for the lifetime of the model, or NULL at
- * the end of the list. The caller must not free the key.
- * @since API version 33
- */
-const char* DP_DeepBaseModelGetCitationKey(const DP_DeepBaseModel* dpbase,
-                                           size_t index);
-
-/**
- * @brief Return the error message, or an empty string on success.
- *
- * @param dpbase The DP to use.
- * @return const char* error message.
+ * Return a copy of the status. Release it with DP_DeleteChar.
  * @since API version 24
  */
 const char* DP_DeepBaseModelCheckOK(DP_DeepBaseModel* dpbase);
 
 /**
- * @brief Get the dimension of frame parameters of a DP Model Deviation.
- * @param[in] dpbase The DP Model Deviation to use.
- * @return The dimension of frame parameters of the DP Model Deviation.
+ * Return true if the current condition requires a global atom count.
+ * @since API version 33
+ */
+bool DP_DeepBaseModelRequiresGlobalNatoms(DP_DeepBaseModel* dpbase);
+
+/**
+ * Set the number of physical model atoms across all domains, excluding
+ * ghosts and virtual types. A nonpositive count restores per-frame
+ * normalization.
+ * @since API version 33
+ */
+void DP_DeepBaseModelSetGlobalNatoms(DP_DeepBaseModel* dpbase, int64_t count);
+
+/**
+ * Return the key at a zero-based archive index or NULL past the end.
+ * The key belongs to the model and stays valid until model deletion.
+ * Do not free it.
+ * @since API version 33
+ */
+const char* DP_DeepBaseModelGetCitationKey(const DP_DeepBaseModel* dpbase,
+                                           size_t index);
+
+/** @} */
+
+/**
+ * @name DeepBaseModelDevi queries and status
+ *
+ * Queries describe the first member unless otherwise specified.
+ * @{
+ */
+
+/**
+ * Number of parameter values per frame.
  * @since API version 24
  */
 int DP_DeepBaseModelDeviGetDimFParam(DP_DeepBaseModelDevi* dpbase);
+
 /**
- * @brief Get the dimension of atomic parameters of a DP Model Deviation.
- * @param[in] dpbase The DP Model Deviation to use.
- * @return The dimension of atomic parameters of the DP Model Deviation.
+ * Number of parameter values per atom.
  * @since API version 24
  */
 int DP_DeepBaseModelDeviGetDimAParam(DP_DeepBaseModelDevi* dpbase);
 
 /**
- * @brief Check whether the atomic dimension of atomic parameters is nall
- * instead of nloc.
- *
- * @param[in] dpbase The DP Model Deviation to use.
- * @return true the atomic dimension of atomic parameters is nall
- * @return false the atomic dimension of atomic parameters is nloc
- * @since API version 24
- */
-bool DP_DeepBaseModelDeviIsAParamNAll(DP_DeepBaseModelDevi* dpbase);
-
-/**
- * @brief Check if the model deviation has default frame parameters.
- *
- * @param[in] dpbase The DP Model Deviation to use.
- * @return true the model has default frame parameters
- * @return false the model does not have default frame parameters
- * @since API version 26
- */
-bool DP_DeepBaseModelDeviHasDefaultFParam(DP_DeepBaseModelDevi* dpbase);
-
-/**
- * @brief Get the radius required for a shared neighbor list.
- * @param[in] dpbase The DP model deviation to use.
- * @return The largest cutoff radius among all models.
+ * Largest member cutoff in angstroms.
  * @since API version 24
  */
 double DP_DeepBaseModelDeviGetCutoff(DP_DeepBaseModelDevi* dpbase);
 
 /**
- * @brief Get the number of types of a DP model deviation.
- * @param[in] dpbase The DP model deviation to use.
- * @return The number of types of the DP model deviation.
+ * Number of atom types.
  * @since API version 24
  */
 int DP_DeepBaseModelDeviGetNumbTypes(DP_DeepBaseModelDevi* dpbase);
 
 /**
- * @brief Get the number of types with spin of a DP model deviation.
- * @param[in] dpbase The DP model deviation to use.
- * @return The number of types with spin of the DP model deviation.
+ * Number of magnetic atom types.
  * @since API version 24
  */
 int DP_DeepBaseModelDeviGetNumbTypesSpin(DP_DeepBaseModelDevi* dpbase);
 
 /**
- * @brief Return the error message, or an empty string on success.
- *
- * @param dpbase The DP model deviation to use.
- * @return const char* error message.
+ * Return true if aparam includes ghost atoms.
+ * @since API version 24
+ */
+bool DP_DeepBaseModelDeviIsAParamNAll(DP_DeepBaseModelDevi* dpbase);
+
+/**
+ * Return true if the model supplies default frame parameters.
+ * @since API version 26
+ */
+bool DP_DeepBaseModelDeviHasDefaultFParam(DP_DeepBaseModelDevi* dpbase);
+
+/**
+ * Return a copy of the status. Release it with DP_DeleteChar.
  * @since API version 24
  */
 const char* DP_DeepBaseModelDeviCheckOK(DP_DeepBaseModelDevi* dpbase);
 
-// DeepPot methods for c_api
-/**
- * @brief Get the cutoff of a DP.
- * @param[in] dp The DP to use.
- * @return The cutoff radius.
- */
-double DP_DeepPotGetCutoff(DP_DeepPot* dp);
+/** @} */
 
 /**
- * @brief Get the number of types of a DP.
- * @param[in] dp The DP to use.
- * @return The number of types of the DP.
+ * @name DeepPot queries and status
+ *
+ * Check the handle after changing model settings.
+ * @{
  */
-int DP_DeepPotGetNumbTypes(DP_DeepPot* dp);
 
-/**
- * @brief Get the number of types with spin of a DP.
- * @param[in] dp The DP to use.
- * @return The number of types with spin of the DP.
- */
-int DP_DeepPotGetNumbTypesSpin(DP_DeepPot* dp);
-
-/**
- * @brief Get the dimension of frame parameters of a DP.
- * @param[in] dp The DP to use.
- * @return The dimension of frame parameters of the DP.
- */
+/// Number of parameter values per frame.
 int DP_DeepPotGetDimFParam(DP_DeepPot* dp);
 
-/**
- * @brief Get the dimension of atomic parameters of a DP.
- * @param[in] dp The DP to use.
- * @return The dimension of atomic parameters of the DP.
- */
+/// Number of parameter values per atom.
 int DP_DeepPotGetDimAParam(DP_DeepPot* dp);
 
 /**
- * @brief Get the dimension of the charge/spin input of a DP.
- * @param[in] dp The DP to use.
- * @return The dimension of the charge/spin input (0 if the model has no
- * charge/spin embedding).
+ * Number of charge and spin values per frame, or zero if unconditioned.
  * @since API version 27
  */
 int DP_DeepPotGetDimChgSpin(DP_DeepPot* dp);
 
 /**
- * @brief Fix the charge/spin condition served for the rest of the run.
- * It becomes the condition of every later evaluation that is not given one
- * explicitly. Intended to be called once, before the first evaluation.
- * @param[in] dp The DP to use.
- * @param[in] charge_spin The condition.
- * @param[in] numb_chg_spin The number of values in charge_spin; must equal
- * DP_DeepPotGetDimChgSpin.
+ * Set the current condition. Supply exactly
+ * DP_DeepPotGetDimChgSpin(dp) values and pass
+ * that count as numb_chg_spin.
  * @since API version 30
  */
 extern void DP_DeepPotSetChargeSpin(DP_DeepPot* dp,
                                     const double* charge_spin,
                                     const int numb_chg_spin);
 
-/**
- * @brief Check whether the atomic dimension of atomic parameters is nall
- * instead of nloc.
- *
- * @param[in] dp The DP to use.
- * @return true the atomic dimension of atomic parameters is nall
- * @return false the atomic dimension of atomic parameters is nloc
- */
+/// Cutoff radius in angstroms.
+double DP_DeepPotGetCutoff(DP_DeepPot* dp);
+
+/// Number of atom types.
+int DP_DeepPotGetNumbTypes(DP_DeepPot* dp);
+
+/// Number of magnetic atom types.
+int DP_DeepPotGetNumbTypesSpin(DP_DeepPot* dp);
+
+/// Return true if aparam includes ghost atoms.
 bool DP_DeepPotIsAParamNAll(DP_DeepPot* dp);
 
 /**
- * @brief Check if the DP has default frame parameters.
- * @param[in] dp The DP to use.
- * @return true the model has default frame parameters
- * @return false the model does not have default frame parameters
+ * Return true if the model supplies default frame parameters.
  * @since API version 26
  */
 bool DP_DeepPotHasDefaultFParam(DP_DeepPot* dp);
 
 /**
- * @brief Get the type map of a DP.
- * @param[in] dp The DP to use.
- * @return The type map of the DP.
+ * Return a space-separated copy of the type names in model order.
+ * Free it with DP_DeleteChar.
  */
 const char* DP_DeepPotGetTypeMap(DP_DeepPot* dp);
 
-/**
- * @brief Return the error message, or an empty string on success.
- *
- * @param dp The DP to use.
- * @return const char* error message.
- */
+/// Return a copy of the status. Release it with DP_DeleteChar.
 const char* DP_DeepPotCheckOK(DP_DeepPot* dp);
 
+/** @} */
+
 /**
- * @brief Get the dimension of frame parameters of a DP Model Deviation.
- * @param[in] dp The DP Model Deviation to use.
- * @return The dimension of frame parameters of the DP Model Deviation.
+ * @name DeepPotModelDevi queries and status
+ *
+ * Queries describe the first member unless otherwise specified.
+ * @{
  */
+
+/// Number of parameter values per frame.
 int DP_DeepPotModelDeviGetDimFParam(DP_DeepPotModelDevi* dp);
-/**
- * @brief Get the dimension of atomic parameters of a DP Model Deviation.
- * @param[in] dp The DP Model Deviation to use.
- * @return The dimension of atomic parameters of the DP Model Deviation.
- */
+
+/// Number of parameter values per atom.
 int DP_DeepPotModelDeviGetDimAParam(DP_DeepPotModelDevi* dp);
 
 /**
- * @brief Get the dimension of the charge/spin input of a DP Model Deviation.
- * @param[in] dp The DP Model Deviation to use.
- * @return The dimension of the charge/spin input (0 if none).
+ * Number of charge and spin values per frame, or zero if unconditioned.
  * @since API version 27
  */
 int DP_DeepPotModelDeviGetDimChgSpin(DP_DeepPotModelDevi* dp);
 
 /**
- * @brief Query whether any model of a DP Model Deviation carries a long-range
- * module; see DP_DeepPotHasLongRange.
- * @param[in] dp The DP Model Deviation to use.
- * @since API version 31
- */
-extern bool DP_DeepPotModelDeviHasLongRange(DP_DeepPotModelDevi* dp);
-
-/**
- * @brief Fix the charge/spin condition served for the rest of the run.
- * Applied to every model, so that the deviation is taken between models under
- * the same condition.
- * @param[in] dp The DP to use.
- * @param[in] charge_spin The condition.
- * @param[in] numb_chg_spin The number of values in charge_spin; must equal
- * DP_DeepPotModelDeviGetDimChgSpin.
+ * Set the current condition on every member. Supply exactly
+ * DP_DeepPotModelDeviGetDimChgSpin(dp) values and pass
+ * that count as numb_chg_spin.
  * @since API version 30
  */
 extern void DP_DeepPotModelDeviSetChargeSpin(DP_DeepPotModelDevi* dp,
                                              const double* charge_spin,
                                              const int numb_chg_spin);
 
-/**
- * @brief Check whether the atomic dimension of atomic parameters is nall
- * instead of nloc.
- *
- * @param[in] dp The DP Model Deviation to use.
- * @return true the atomic dimension of atomic parameters is nall
- * @return false the atomic dimension of atomic parameters is nloc
- */
+/// Largest member cutoff in angstroms.
+double DP_DeepPotModelDeviGetCutoff(DP_DeepPotModelDevi* dp);
+
+/// Number of atom types.
+int DP_DeepPotModelDeviGetNumbTypes(DP_DeepPotModelDevi* dp);
+
+/// Number of magnetic atom types.
+int DP_DeepPotModelDeviGetNumbTypesSpin(DP_DeepPotModelDevi* dp);
+
+/// Return true if aparam includes ghost atoms.
 bool DP_DeepPotModelDeviIsAParamNAll(DP_DeepPotModelDevi* dp);
 
 /**
- * @brief Check if the DP model deviation has default frame parameters.
- * @param[in] dp The DP model deviation to use.
- * @return true the model has default frame parameters
- * @return false the model does not have default frame parameters
+ * Return true if the model supplies default frame parameters.
  * @since API version 26
  */
 bool DP_DeepPotModelDeviHasDefaultFParam(DP_DeepPotModelDevi* dp);
 
-/**
- * @brief Get the radius required for a shared neighbor list.
- * @param[in] dp The DP model deviation to use.
- * @return The largest cutoff radius among all models.
- */
-double DP_DeepPotModelDeviGetCutoff(DP_DeepPotModelDevi* dp);
-
-/**
- * @brief Get the number of types of a DP model deviation.
- * @param[in] dp The DP model deviation to use.
- * @return The number of types of the DP model deviation.
- */
-int DP_DeepPotModelDeviGetNumbTypes(DP_DeepPotModelDevi* dp);
-
-/**
- * @brief Get the number of types with spin of a DP model deviation.
- * @param[in] dp The DP model deviation to use.
- * @return The number of types with spin of the DP model deviation.
- */
-int DP_DeepPotModelDeviGetNumbTypesSpin(DP_DeepPotModelDevi* dp);
-
-/**
- * @brief Return the error message, or an empty string on success.
- *
- * @param dp The DP model deviation to use.
- * @return const char* error message.
- */
+/// Return a copy of the status. Release it with DP_DeleteChar.
 const char* DP_DeepPotModelDeviCheckOK(DP_DeepPotModelDevi* dp);
 
-// DeepSpin methods for c_api
 /**
- * @brief Get the cutoff of a DP Spin Model.
- * @param[in] dp The DP Spin Model to use.
- * @return The cutoff radius.
- * @since API version 24
+ * Return true if any member includes a long-range module.
+ * @since API version 31
  */
-double DP_DeepSpinGetCutoff(DP_DeepSpin* dp);
+extern bool DP_DeepPotModelDeviHasLongRange(DP_DeepPotModelDevi* dp);
+
+/** @} */
 
 /**
- * @brief Get the number of types of a DP Spin Model.
- * @param[in] dp The DP Spin Model to use.
- * @return The number of types of the DP Spin Model.
- * @since API version 24
+ * @name DeepSpin queries and status
+ *
+ * Check the handle after changing model settings.
+ * @{
  */
-int DP_DeepSpinGetNumbTypes(DP_DeepSpin* dp);
 
 /**
- * @brief Get the number of types with spin of a DP Spin Model.
- * @param[in] dp The DP Spin Model to use.
- * @return The number of types with spin of the DP Spin Model.
- * @since API version 24
- */
-int DP_DeepSpinGetNumbTypesSpin(DP_DeepSpin* dp);
-
-/**
- * @brief Copy the magnetic-type flags in model type order.
- * @param[in] dp The spin model.
- * @param[out] flags Array of at least capacity integers. Each flag is 0 or 1.
- * @param[in] capacity Number of elements available in flags.
- * @return Number of flags, zero for absent metadata, or -1 on error.
- * @since API version 33
- */
-int DP_DeepSpinGetUseSpin(DP_DeepSpin* dp, int* flags, int capacity);
-
-/**
- * @brief Get the dimension of frame parameters of a DP Spin Model.
- * @param[in] dp The DP Spin Model to use.
- * @return The dimension of frame parameters of the DP Spin Model.
+ * Number of parameter values per frame.
  * @since API version 24
  */
 int DP_DeepSpinGetDimFParam(DP_DeepSpin* dp);
 
 /**
- * @brief Get the dimension of atomic parameters of a DP Spin Model.
- * @param[in] dp The DP Spin Model to use.
- * @return The dimension of atomic parameters of the DP Spin Model.
+ * Number of parameter values per atom.
  * @since API version 24
  */
 int DP_DeepSpinGetDimAParam(DP_DeepSpin* dp);
 
 /**
- * @brief Get the dimension of the charge/spin input of a DP Spin Model.
- * @param[in] dp The DP Spin Model to use.
- * @return The dimension of the charge/spin input (0 if the model has no
- * charge/spin embedding).
+ * Number of charge and spin values per frame, or zero if unconditioned.
  * @since API version 29
  */
 int DP_DeepSpinGetDimChgSpin(DP_DeepSpin* dp);
 
 /**
- * @brief Fix the charge/spin condition served for the rest of the run.
- * It becomes the condition of every later evaluation that is not given one
- * explicitly. Intended to be called once, before the first evaluation.
- * @param[in] dp The DP Spin Model to use.
- * @param[in] charge_spin The condition.
- * @param[in] numb_chg_spin The number of values in charge_spin; must equal
- * DP_DeepSpinGetDimChgSpin.
+ * Set the current condition. Supply exactly
+ * DP_DeepSpinGetDimChgSpin(dp) values and pass
+ * that count as numb_chg_spin.
  * @since API version 30
  */
 extern void DP_DeepSpinSetChargeSpin(DP_DeepSpin* dp,
@@ -3044,74 +1724,87 @@ extern void DP_DeepSpinSetChargeSpin(DP_DeepSpin* dp,
                                      const int numb_chg_spin);
 
 /**
- * @brief Check whether the atomic dimension of atomic parameters is nall
- * instead of nloc.
- *
- * @param[in] dp The DP Spin Model to use.
- * @return true the atomic dimension of atomic parameters is nall
- * @return false the atomic dimension of atomic parameters is nloc
+ * Cutoff radius in angstroms.
+ * @since API version 24
+ */
+double DP_DeepSpinGetCutoff(DP_DeepSpin* dp);
+
+/**
+ * Number of atom types.
+ * @since API version 24
+ */
+int DP_DeepSpinGetNumbTypes(DP_DeepSpin* dp);
+
+/**
+ * Number of magnetic atom types.
+ * @since API version 24
+ */
+int DP_DeepSpinGetNumbTypesSpin(DP_DeepSpin* dp);
+
+/**
+ * Return true if aparam includes ghost atoms.
  * @since API version 24
  */
 bool DP_DeepSpinIsAParamNAll(DP_DeepSpin* dp);
 
 /**
- * @brief Check if the DP Spin Model has default frame parameters.
- * @param[in] dp The DP Spin Model to use.
- * @return true the model has default frame parameters
- * @return false the model does not have default frame parameters
+ * Return true if the model supplies default frame parameters.
  * @since API version 26
  */
 bool DP_DeepSpinHasDefaultFParam(DP_DeepSpin* dp);
 
 /**
- * @brief Get the type map of a DP Spin Model.
- * @param[in] dp The DP Spin Model to use.
- * @return The type map of the DP Spin Model.
+ * Return a space-separated copy of the type names in model order.
+ * Free it with DP_DeleteChar.
  * @since API version 24
  */
 const char* DP_DeepSpinGetTypeMap(DP_DeepSpin* dp);
 
 /**
- * @brief Return the error message, or an empty string on success.
- *
- * @param dp The DP Spin Model to use.
- * @return const char* error message.
+ * Return a copy of the status. Release it with DP_DeleteChar.
  * @since API version 24
  */
 const char* DP_DeepSpinCheckOK(DP_DeepSpin* dp);
 
 /**
- * @brief Get the dimension of frame parameters of a DP Spin Model Deviation.
- * @param[in] dp The DP Spin Model Deviation to use.
- * @return The dimension of frame parameters of the DP Spin Model Deviation.
+ * Allocate DP_DeepSpinGetNumbTypes(dp) integers and pass that count as
+ * capacity. A value of 1 marks a magnetic type. Return the number of
+ * flags written, zero for absent metadata or -1 on error.
+ * @since API version 33
+ */
+int DP_DeepSpinGetUseSpin(DP_DeepSpin* dp, int* flags, int capacity);
+
+/** @} */
+
+/**
+ * @name DeepSpinModelDevi queries and status
+ *
+ * Queries describe the first member unless otherwise specified.
+ * @{
+ */
+
+/**
+ * Number of parameter values per frame.
  * @since API version 24
  */
 int DP_DeepSpinModelDeviGetDimFParam(DP_DeepSpinModelDevi* dp);
+
 /**
- * @brief Get the dimension of atomic parameters of a DP Spin Model Deviation.
- * @param[in] dp The DP Spin Model Deviation to use.
- * @return The dimension of atomic parameters of the DP Spin Model Deviation.
+ * Number of parameter values per atom.
  * @since API version 24
  */
 int DP_DeepSpinModelDeviGetDimAParam(DP_DeepSpinModelDevi* dp);
 
 /**
- * @brief Get the dimension of the charge/spin input of a DP Spin Model
- * Deviation.
- * @param[in] dp The DP Spin Model Deviation to use.
- * @return The dimension of the charge/spin input (0 if none).
+ * Number of charge and spin values per frame, or zero if unconditioned.
  * @since API version 29
  */
 int DP_DeepSpinModelDeviGetDimChgSpin(DP_DeepSpinModelDevi* dp);
 
 /**
- * @brief Fix the charge/spin condition served for the rest of the run.
- * Applied to every model, so that the deviation is taken between models under
- * the same condition.
- * @param[in] dp The DP Spin Model Deviation to use.
- * @param[in] charge_spin The condition.
- * @param[in] numb_chg_spin The number of values in charge_spin; must equal
- * DP_DeepSpinModelDeviGetDimChgSpin.
+ * Set the current condition on every member. Supply exactly
+ * DP_DeepSpinModelDeviGetDimChgSpin(dp) values and pass
+ * that count as numb_chg_spin.
  * @since API version 30
  */
 extern void DP_DeepSpinModelDeviSetChargeSpin(DP_DeepSpinModelDevi* dp,
@@ -3119,57 +1812,42 @@ extern void DP_DeepSpinModelDeviSetChargeSpin(DP_DeepSpinModelDevi* dp,
                                               const int numb_chg_spin);
 
 /**
- * @brief Check whether the atomic dimension of atomic parameters is nall
- * instead of nloc.
- *
- * @param[in] dp The DP Spin Model Deviation to use.
- * @return true the atomic dimension of atomic parameters is nall
- * @return false the atomic dimension of atomic parameters is nloc
- * @since API version 24
- */
-bool DP_DeepSpinModelDeviIsAParamNAll(DP_DeepSpinModelDevi* dp);
-
-/**
- * @brief Check if the DP Spin Model Deviation has default frame parameters.
- * @param[in] dp The DP Spin Model Deviation to use.
- * @return true the model has default frame parameters
- * @return false the model does not have default frame parameters
- * @since API version 26
- */
-bool DP_DeepSpinModelDeviHasDefaultFParam(DP_DeepSpinModelDevi* dp);
-
-/**
- * @brief Get the radius required for a shared neighbor list.
- * @param[in] dp The DP model deviation to use.
- * @return The largest cutoff radius among all models.
+ * Largest member cutoff in angstroms.
  * @since API version 24
  */
 double DP_DeepSpinModelDeviGetCutoff(DP_DeepSpinModelDevi* dp);
 
 /**
- * @brief Get the number of types of a DP model deviation.
- * @param[in] dp The DP model deviation to use.
- * @return The number of types of the DP model deviation.
+ * Number of atom types.
  * @since API version 24
  */
 int DP_DeepSpinModelDeviGetNumbTypes(DP_DeepSpinModelDevi* dp);
 
 /**
- * @brief Get the number of types with spin of a DP model deviation.
- * @param[in] dp The DP model deviation to use.
- * @return The number of types with spin of the DP model deviation.
+ * Number of magnetic atom types.
  * @since API version 24
  */
 int DP_DeepSpinModelDeviGetNumbTypesSpin(DP_DeepSpinModelDevi* dp);
 
 /**
- * @brief Return the error message, or an empty string on success.
- *
- * @param dp The DP model deviation to use.
- * @return const char* error message.
+ * Return true if aparam includes ghost atoms.
+ * @since API version 24
+ */
+bool DP_DeepSpinModelDeviIsAParamNAll(DP_DeepSpinModelDevi* dp);
+
+/**
+ * Return true if the model supplies default frame parameters.
+ * @since API version 26
+ */
+bool DP_DeepSpinModelDeviHasDefaultFParam(DP_DeepSpinModelDevi* dp);
+
+/**
+ * Return a copy of the status. Release it with DP_DeleteChar.
  * @since API version 24
  */
 const char* DP_DeepSpinModelDeviCheckOK(DP_DeepSpinModelDevi* dp);
+
+/** @} */
 
 /**
  * @brief Dipole or polarizability model for single-frame inference.
@@ -3183,14 +1861,18 @@ DP_DeepTensor* DP_NewDeepTensorWithParam(const char* model,
                                          int gpu_rank,
                                          const char* reserved);
 void DP_DeleteDeepTensor(DP_DeepTensor* dt);
-/// Free the returned error message and type map with DP_DeleteChar.
+/// Release the status string with DP_DeleteChar.
 const char* DP_DeepTensorCheckOK(DP_DeepTensor* dt);
+/// Return a space-separated copy of the type names in model order.
+/// Free it with DP_DeleteChar.
 const char* DP_DeepTensorGetTypeMap(DP_DeepTensor* dt);
 double DP_DeepTensorGetCutoff(DP_DeepTensor* dt);
 int DP_DeepTensorGetNumbTypes(DP_DeepTensor* dt);
 int DP_DeepTensorGetOutputDim(DP_DeepTensor* dt);
 int DP_DeepTensorGetNumbSelTypes(DP_DeepTensor* dt);
-/// Borrow the type indices represented in the output until model deletion.
+/// Borrow DP_DeepTensorGetNumbSelTypes(dt) indices in model type order,
+/// including types whose tensor rows are zero. Do not modify or free
+/// this array. It stays valid until the model is deleted.
 int* DP_DeepTensorGetSelTypes(DP_DeepTensor* dt);
 
 /**
@@ -3202,13 +1884,25 @@ int* DP_DeepTensorGetSelTypes(DP_DeepTensor* dt);
  * and 9 for a row-major polarizability matrix.
  *
  * The library allocates *atomic with shape (natoms, D) and returns its
- * element count in *size. Ghost and excluded rows are zero. Release this
+ * element count in *size. Rows follow input atom order. Ghost and
+ * excluded rows are zero. Release this
  * array with DP_DeleteDouble or DP_DeleteFloat according to its precision.
  * The caller supplies the remaining buffers. Their shapes are (D) for
  * global_tensor, (D, natoms, 3) for force, (D, 9) for virial and
  * (D, natoms, 9) for atom_virial. Derivatives retain ghost contributions.
  * Pass NULL for unwanted outputs, including unavailable derivatives.
- * Check DP_DeepTensorCheckOK before reading the outputs.
+ * For each global tensor component, force and virial are its negative
+ * derivatives with respect to atomic coordinates and cell deformation.
+ * Force units are the component units per angstrom. Virial units match
+ * the component. Return ghost contributions to their owners.
+ *
+ * Use a single MPI rank for message-passing tensor models with an
+ * external list. Full-graph message passing also requires a complete
+ * frame with no retained ghosts. Alternatively, pass a complete frame
+ * and let the model construct the list.
+ *
+ * Check DP_DeepTensorCheckOK before reading the outputs. After a request
+ * for unavailable derivatives, a tensor model can retry without them.
  * @{
  */
 void DP_DeepTensorComputeTensor(DP_DeepTensor* dt,
@@ -3303,6 +1997,13 @@ void DP_DeleteFloat(float* data);
 extern void DP_PrintSummary(const char* c_pre);
 
 /**
+ * Return the build and runtime summary, or NULL on failure. Pass a
+ * prefix for every line or NULL for no prefix. Free with DP_DeleteChar.
+ * @since API version 36
+ */
+const char* DP_GetSummary(const char* prefix);
+
+/**
  * @brief Read a file into a null-terminated buffer.
  * @param[in] c_model Path to the file.
  * @return The file contents or NULL on failure. Free with DP_DeleteChar.
@@ -3315,21 +2016,24 @@ const char* DP_ReadFileToChar(const char* c_model);
  * @param[in] c_model Path to the file.
  * @param[out] size File size in bytes on success. On failure, the negative
  * length of the error message in bytes. Both exclude the final null byte.
- * @return The file contents or error message. Free with DP_DeleteChar.
+ * @return The file contents or error message. If size is NULL, failure
+ * returns NULL. With a non-NULL size pointer, a NULL result indicates
+ * allocation failure even when the reported size is zero. Free the
+ * returned string with DP_DeleteChar.
  */
 const char* DP_ReadFileToChar2(const char* c_model, int* size);
 
 /**
- * @brief Get forward and backward map of selected atoms by
- * atom types.
+ * @brief Select atom types in input order, including ghosts.
  * @param[in] natoms The number of atoms.
  * @param[in] atype The atom types of all atoms.
  * @param[in] nghost The number of ghost atoms.
  * @param[in] nsel_type The number of selected atom types.
  * @param[in] sel_type The selected atom types.
- * @param[out] fwd_map The forward map with size natoms.
- * @param[out] nreal The number of selected real atoms.
- * @param[out] bkw_map The backward map with size nreal.
+ * @param[out] fwd_map Selected index per input atom, or -1 if excluded.
+ * @param[out] nreal Total selected atoms, including nghost_real ghosts.
+ * @param[out] bkw_map Original index per selected atom. Allocate natoms
+ * slots or pass NULL to query nreal before allocating.
  * @param[out] nghost_real The number of selected ghost atoms.
  */
 void DP_SelectByType(const int natoms,
@@ -3343,13 +2047,14 @@ void DP_SelectByType(const int natoms,
                      int* nghost_real);
 
 /**
- * @brief Apply the given map to a vector. Assume nframes is 1.
+ * @brief Copy stride integers from input row i to output row fwd_map[i].
+ * Skip negative indices.
  * @param[in] in The input vector.
- * @param[in] fwd_map The map.
- * @param[in] stride The stride of the input vector.
+ * @param[in] fwd_map Output row index for each input row.
+ * @param[in] stride Number of integers per row.
  * @param[in] nall1 The number of atoms in the input vector.
- * @param[out] nall2 The number of atoms in the output vector.
- * @param[out] out The output vector.
+ * @param[in] nall2 Number of output rows.
+ * @param[out] out Allocate nall2 * stride integers.
  */
 void DP_SelectMapInt(const int* in,
                      const int* fwd_map,

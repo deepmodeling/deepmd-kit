@@ -4,150 +4,30 @@
 //
 // One operator pair spans the whole per-edge path of one ``SO2Convolution``:
 //
-//   x_src   = x[src[e]]                                   // (D, Cf)
-//   x_local = Wigner_e @ x_src                            // (RED, Cf)
+//   x_edge  = x[src[e]] + optional x_dst[dst[e]]            // (D, Cf)
+//   x_local = Wigner_e @ x_edge                            // (RED, Cf)
 //   u0      = degree_mix(x_local; kc[e], cb)              // (RED, Cf)
 //   u       = gated_stack(u0; W0, W1, Gw)                 // n_layers
 //   pre[n]  = rescale * sum_{dst[e]=n} alpha[e] * Wigner_e^T @ u
 //   out[n]  = pre[n] * head_gate[n]
 //
-// Fusing them keeps every per-edge intermediate out of device memory. The path
-// they replace moves about 3.6 GB of ``(E, ROW)`` activation per convolution at
-// the reference shape, which pins it to the DRAM roof at an arithmetic
-// intensity of 24 FLOP/byte against a ridge point near 78.
-//
-// Where the activation lives
-// --------------------------
-// The activation is register resident, not shared. Every multiply in the stack
-// assigns output column ``j * 32 + lane`` to lane ``lane`` at register slot
-// ``j``, so the residual, the gate sigmoids, the inverse rotation and the node
-// accumulator are all lane-local, and the only cross-lane traffic is the ``k``
-// broadcast of the multiply, done with ``__shfl_sync``. That matters twice:
-//
-//   * Shared memory does not scale with the chunk width, so the widest
-//     supported shape fits. Holding ``BE x ROW`` floats in shared memory would
-//     need 106 KB at ``lmax = 4, Cf = 64`` and 32 edges, above the 100 KB
-//     per-block limit.
-//   * Occupancy is not capped by an activation buffer. A shared-memory
-//     activation holds this kernel at 8 warps per multiprocessor and makes
-//     every tile that improves arithmetic intensity cost a resident block.
-//
-// Weight traffic
-// --------------
-// Each block-chunk stages the complete weight set of the convolution through
-// shared memory, so the L2 traffic is ``(E / BE) * W`` floats against ``E * W``
-// products: an arithmetic intensity of ``BE / 2`` FLOP/byte independent of
-// shape. ``BE = WARPS * TM`` therefore trades directly against register
-// pressure, which is what the per-shape launch policy balances.
-//
-// Numerics are IEEE fp32 throughout. There is no reduced-precision path.
+// Each edge uses the source feature plus the optional destination feature.
+// The stack keeps live activations in registers and saves gated
+// pre-activations, the final activation and attention weights for the backward
+// pass. Each warp broadcasts activation tiles through shared memory. A block
+// shares each weight panel across BE = WARPS * TM edges.
 
 #pragma once
 
 #include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 
+#include "math/gpu/nv/reduction.cuh"
 #include "so2_conv.cuh"
 
 namespace dpa4 {
 
-/// Shape constants of one convolution instantiation.
-///
-/// The ``*B`` counts are widths in units of the 32-column group a lane owns.
-template <int L, int CF>
-struct ConvShape {
-  static constexpr int DIM = packed_dim<L>();
-  static constexpr int RED = reduced_dim<L>();
-  static constexpr int NW = wigner_run<L>();
-  static constexpr int KSZ = degree_kernel_size<L>();
-  static constexpr int M0 = (L + 1) * CF;
-  static constexpr int M1 = 2 * L * CF;
-  static constexpr int ROW = M0 + M1;
-  static constexpr int GATE = L * CF;
-  static constexpr int NMAX = (M1 > M0) ? M1 : M0;
-  static constexpr int CFB = CF / kWarp;
-  static constexpr int RB = ROW / kWarp;
-  static constexpr int M0B = M0 / kWarp;
-  static constexpr int M1B = M1 / kWarp;
-  static constexpr int GB = GATE / kWarp;
-  /// Per-warp staging footprint: the row set serves the two Wigner outer
-  /// products (RED + DIM rows) and the degree-kernel gradient sweep (one row
-  /// per compact slot).
-  static constexpr int OUTER =
-      ((RED + DIM > KSZ) ? RED + DIM : KSZ) * kStageStride;
-
-  static_assert(CF % kWarp == 0, "focus width must be a multiple of the warp");
-};
-
-/// Statically allocated shared-memory indices of one edge chunk.
-template <typename T>
-struct ConvEdgeIndices {
-  int64_t edge[T::BE];
-  int64_t peer[T::BE];
-};
-
-/// Dynamic shared-memory plan of one chunk.
-///
-/// Only the per-edge geometry lives here permanently. ``scratch`` is the weight
-/// panel of a block multiply, the per-warp staging tile of the two Wigner outer
-/// products, and the cross-warp reduction buffer of the node store, in that
-/// order of appearance; the three uses never overlap in time.
-template <int L, int CF, typename T>
-struct ConvSmem {
-  using S = ConvShape<L, CF>;
-  // Two panels: the asynchronous copy of the next fills one buffer while
-  // the block computes from the other.
-  static constexpr int PANEL = 2 * T::PK * S::NMAX;
-  static constexpr int OUTER = T::WARPS * S::OUTER;
-  static constexpr int SCRATCH_A = PANEL > OUTER ? PANEL : OUTER;
-  static constexpr int SCRATCH = SCRATCH_A > T::NT ? SCRATCH_A : T::NT;
-
-  float* scratch;
-  float* astage;   // (WARPS, TM, 32) per-warp column-group broadcast stage
-  float* wig;      // (BE, NW) packed block-diagonal Wigner run
-  float* kc;       // (BE, kc_len) compact degree kernel
-  float* alpha;    // (BE, H)
-  float* rescale;  // (DIM,)
-  float* softm;    // (H,) running softmax maximum, forward only
-  float* softd;    // (H,) running softmax denominator, forward only
-  float* softr;    // (H,) accumulator rescale of the current chunk
-  float* gwig;     // (BE, NW) Wigner-gradient accumulator, backward only
-
-  DPA4_DEV void bind(float* base, int kc_len, int n_head, bool parity) {
-    scratch = base;
-    astage = scratch + SCRATCH;
-    wig = astage + T::WARPS * T::TM * kWarp * (parity ? 2 : 1);
-    kc = wig + T::BE * S::NW;
-    alpha = kc + T::BE * kc_len;
-    rescale = alpha + T::BE * n_head;
-    softm = rescale + S::DIM;
-    softd = softm + n_head;
-    softr = softd + n_head;
-    gwig = softr + n_head;
-  }
-
-  static int bytes(int kc_len, int n_head, bool backward, bool parity) {
-    return static_cast<int>(sizeof(float)) *
-           (SCRATCH + T::WARPS * T::TM * kWarp * (parity ? 2 : 1) +
-            T::BE * (S::NW + kc_len + n_head) + S::DIM + 3 * n_head +
-            (backward ? T::BE * S::NW : 0));
-  }
-};
-
-/// Accumulate ``acc = A @ W`` for one register tile of a block multiply.
-///
-/// ``areg`` is the register-resident left operand: activation column
-/// ``JBEG * 32 + k`` lives in lane ``k % 32`` at slot ``JBEG + k / 32``, so the
-/// broadcast is a warp shuffle rather than a memory read. ``w`` is the
-/// ``(KK, NN)`` weight matrix in ``(in, out)`` order and ``acc[i][j]`` holds
-/// output column ``j * 32 + lane``, so one weight row is a coalesced
-/// 128-byte transaction per column group and every warp of the block walks the
-/// same lines.
-///
-/// Broadcast one reduction step's edge tile from the step-major stage.
-///
-/// Every lane reads the same address. Tiles use 16- or 8-byte loads; the
-/// stacked eight-row tile reads two consecutive 16-byte vectors.
+/// Read one reduction step from the warp's shared activation tile.
 template <int TM>
 DPA4_DEV void broadcast_tile(const float* step, float (&av)[TM]) {
   if constexpr (TM == 4) {
@@ -179,51 +59,15 @@ DPA4_DEV void broadcast_tile(const float* step, float (&av)[TM]) {
   }
 }
 
-/// Accumulate ``acc = A @ W`` for one register tile of a block multiply.
+/// Accumulate a register tile of A @ W. The unrolled column-group loop
+/// indexes the register tile at a compile-time slot. Lanes stage these
+/// activations in a_s for broadcast across the warp. The panel loop stays
+/// rolled to bound code size.
 ///
-/// ``areg`` is the register-resident left operand: activation column
-/// ``JBEG * 32 + k`` lives in lane ``k % 32`` at slot ``JBEG + k / 32``, so a
-/// reduction step broadcasts it with a warp shuffle. ``acc[i][j]`` holds output
-/// column ``j * 32 + lane``.
-///
-/// ``w`` is the ``(KK, NN)`` weight matrix in ``(in, out)`` order, repacked by
-/// the host to ``(KK / 4, NN, 4)`` so that the four reduction steps of one
-/// output column are contiguous. A lane then covers four steps of a column
-/// group with one 16-byte shared load instead of four scalar ones, which is
-/// what moves the inner loop off its issue ceiling: the step count per load
-/// drops from one to four while the products per step are unchanged. The
-/// packing leaves the panel decomposition alone, because a panel depth is
-/// always a multiple of four, and it is conflict free: eight lanes of a load
-/// phase start four banks apart and together cover all thirty-two.
-///
-/// The reduction is walked as ``KK / 32`` column groups of the activation, each
-/// covering ``32 / PK`` staged weight panels. Three properties are load
-/// bearing.
-///
-/// 1. The column-group loop is unrolled and the panel loop inside it stays
-///    rolled. This is what makes the activation slot a compile-time index: the
-///    tile is read as ``areg[i][JBEG + cg]`` rather than selected with a
-///    predicated comparison chain over all ``AB`` slots, which costs ``TM *
-///    AB`` instructions per column group and was half again the products it
-///    fed. Unrolling the panel loop as well would put up to twelve panel bodies
-///    in the instruction stream at the wider degrees and lose a third of the
-///    issue slots to instruction fetch, so only the outer level is expanded.
-/// 2. The panel depth sets the staging footprint ``PK * NN``. Pinning it to the
-///    whole 32-row column group costs shared memory the residency needs.
-/// 3. The next panel is fetched immediately after the barrier that publishes
-///    the current one. The weight matrices are L2 resident, but a fetch
-///    consumed by the barrier that follows it exposes several hundred cycles
-///    per panel and cost this kernel a factor of 1.74 before it was moved.
-///    Reading the weights straight from the cache hierarchy instead removes the
-///    barriers but is a factor of 1.85 slower overall: at the eight warps per
-///    multiprocessor this tile allows, nothing covers the dependent load
-///    latency inside the reduction. Staging the left operand in shared memory
-///    instead of registers is worse still: the tile costs 29 KB per block,
-///    which drops the multiprocessor to a single resident block.
-///
-/// ``active`` is false for the warps a short tail chunk does not reach. They
-/// still cross every barrier and carry their share of the panel staging; only
-/// the products are skipped.
+/// The host packs W as (KK / 4, NN, 4). A lane reads four reduction steps
+/// for one output column with a single vector load. The block publishes
+/// one panel before fetching its successor into the alternate buffer.
+/// Warps outside a short tail still stage the panel and cross every barrier.
 template <typename T, int TM, int AB, int TN, int JBEG, int KK, int NN>
 DPA4_DEV void row_multiply(const float* __restrict__ w,
                            const float (&areg)[TM][AB],
@@ -281,8 +125,7 @@ DPA4_DEV void row_multiply(const float* __restrict__ w,
     // Publish this column group into the warp-private stage. The slot is a
     // compile-time index, so the tile is read straight out of the registers.
     // The stage is step major, so one vector load broadcasts the whole edge
-    // tile of a reduction step to every lane; a shuffle here is quarter rate
-    // and costs as many issue slots as the products it feeds.
+    // tile of a reduction step to every lane.
     if (active) {
       __syncwarp();
 #pragma unroll
@@ -414,23 +257,18 @@ DPA4_DEV void load_chunk(const ConvArgs& a,
     sm.kc[idx] = a.kc[edge_s[i] * a.kc_len + (idx - i * a.kc_len)];
   }
   if (a.alpha != nullptr) {
-    for (int idx = threadIdx.x; idx < ne * a.n_head; idx += T::NT) {
-      const int i = idx / a.n_head;
-      sm.alpha[idx] = a.alpha[edge_s[i] * a.a_se + focus * a.a_sf +
-                              (idx - i * a.n_head) * a.a_sh];
+    for (int i = threadIdx.x; i < ne; i += T::NT) {
+      sm.alpha[i] = a.alpha[edge_s[i] * a.n_focus + focus];
     }
   }
 }
 
 /// Attention logits and the online-softmax update of one forward chunk.
 ///
-/// The logit of edge ``e`` and head ``h`` is the scaled query-key dot plus the
-/// radial bias plus twice the log envelope; an edge outside the cutoff carries
-/// no mass. The raw logit is stashed in the weight output so the epilogue can
-/// normalize it once the segment maximum is final, and the staged chunk weight
-/// becomes ``exp(logit - m)`` in the running frame, with the node accumulator
-/// rescale published in ``softr``. Heads never split a 32-lane channel slot,
-/// which the host guarantees by requiring a head width of at least one warp.
+/// The logit combines the scaled query-key dot product, the radial bias
+/// and twice the log envelope. The epilogue normalizes the saved logits
+/// after the segment maximum is known. Each chunk publishes the rescale
+/// of the running node accumulator through softr.
 template <int L, int CF, typename T>
 DPA4_DEV void attention_chunk(const ConvArgs& a,
                               const ConvSmem<L, CF, T>& sm,
@@ -440,8 +278,7 @@ DPA4_DEV void attention_chunk(const ConvArgs& a,
                               int ne,
                               int focus,
                               int warp,
-                              int lane,
-                              int head_dim) {
+                              int lane) {
   using S = ConvShape<L, CF>;
   // === Step 1. Raw logits of this warp's edges ===
 #pragma unroll
@@ -462,59 +299,78 @@ DPA4_DEV void attention_chunk(const ConvArgs& a,
       const float kv =
           a.k[src_node * static_cast<long>(a.c_wide) + focus * CF + ca];
       qk += qv[cb] * kv;
-      const int head = ca / head_dim;
       bias += a.kc0[edge * static_cast<long>(a.c_wide) + focus * CF + ca] *
-              a.logit_w[(static_cast<long>(focus) * CF + ca) * a.n_head + head];
+              a.logit_w[focus * CF + ca];
     }
     // The operator serves one attention head, so the warp sum completes both
     // contractions over the full focus width.
-    const float dot = warp_all_sum(qk) * a.inv_sqrt_ch;
-    const float bias_sum = warp_all_sum(bias);
-    if (lane < a.n_head) {
+    const float dot = deepmd::warp_reduce(qk) * a.inv_sqrt_ch;
+    const float bias_sum = deepmd::warp_reduce(bias);
+    if (lane == 0) {
       const float eff = dot + bias_sum + log_env2;
-      sm.alpha[e * a.n_head + lane] = eff;
-      a.alpha_out[(edge * a.n_focus + focus) * a.n_head + lane] = eff;
+      sm.alpha[e] = eff;
+      a.alpha_out[edge * a.n_focus + focus] = eff;
     }
   }
   __syncthreads();
 
   // === Step 2. Fold the chunk into the running segment state ===
-  // The scan is warp serial: a chunk holds at most ``BE`` logits per head and
-  // the arithmetic is trivial next to one panel of the mixing stack.
   if (warp == 0) {
-    for (int h = 0; h < a.n_head; ++h) {
-      float local = -1e30f;
-      for (int e = lane; e < ne; e += kWarp) {
-        local = fmaxf(local, sm.alpha[e * a.n_head + h]);
-      }
-      const float chunk_max = warp_all_max(local);
-      const float m_old = sm.softm[h];
-      const float m_new = fmaxf(m_old, chunk_max);
-      float part = 0.f;
-      for (int e = lane; e < ne; e += kWarp) {
-        const float w = expf(sm.alpha[e * a.n_head + h] - m_new);
-        // The cross-focus competition scales the finished weight outside the
-        // softmax, so it multiplies the staged value but not the denominator.
-        const float fs = (a.fscale == nullptr)
-                             ? 1.f
-                             : a.fscale[edge_s[e] * a.n_focus + focus];
-        sm.alpha[e * a.n_head + h] = w * fs;
-        part += w;
-      }
-      const float chunk_sum = warp_all_sum(part);
-      if (lane == 0) {
-        const float r = expf(m_old - m_new);
-        sm.softd[h] = sm.softd[h] * r + chunk_sum;
-        sm.softm[h] = m_new;
-        sm.softr[h] = r;
-      }
+    float local = -1e30f;
+    for (int e = lane; e < ne; e += kWarp) {
+      local = fmaxf(local, sm.alpha[e]);
+    }
+    const float chunk_max = deepmd::warp_reduce_max(local);
+    const float m_old = *sm.softm;
+    const float m_new = fmaxf(m_old, chunk_max);
+    float part = 0.f;
+    for (int e = lane; e < ne; e += kWarp) {
+      const float w = expf(sm.alpha[e] - m_new);
+      // The cross-focus competition scales the finished weight outside the
+      // softmax, so it multiplies the staged value but not the denominator.
+      const float fs =
+          (a.fscale == nullptr) ? 1.f : a.fscale[edge_s[e] * a.n_focus + focus];
+      sm.alpha[e] = w * fs;
+      part += w;
+    }
+    const float chunk_sum = deepmd::warp_reduce(part);
+    if (lane == 0) {
+      const float r = expf(m_old - m_new);
+      *sm.softd = *sm.softd * r + chunk_sum;
+      *sm.softm = m_new;
+      *sm.softr = r;
     }
   }
   __syncthreads();
 }
 
-/// Per-channel mixer view of chunk edge ``e`` at channel slot ``cb``.///
-/// Per-channel mixer view of chunk edge ``e`` at channel slot ``cb``.
+// Both weight planes use the same layer and focus offsets. The saved
+// activation has an extra edge axis between the layer and focus axes.
+template <int L, int CF>
+struct StackLayout {
+  using S = ConvShape<L, CF>;
+  const ConvArgs& a;
+  int focus;
+
+  DPA4_DEV long layer_focus(int layer) const {
+    return static_cast<long>(layer) * a.n_focus + focus;
+  }
+  DPA4_DEV long w0(int layer) const {
+    return layer_focus(layer) * S::M0 * S::M0;
+  }
+  DPA4_DEV long w1(int layer) const {
+    constexpr long size = static_cast<long>(S::M1) * S::M1;
+    return layer_focus(layer) * (a.parity ? size / 4 : size);
+  }
+  DPA4_DEV long gate(int layer) const {
+    return layer_focus(layer) * CF * S::GATE;
+  }
+  DPA4_DEV float* state(int layer, long edge) const {
+    return a.z_all + ((layer * a.n_edge + edge) * a.n_focus + focus) * S::ROW;
+  }
+};
+
+/// Select the radial mixer for one edge and channel.
 template <int L, int CF, typename T>
 DPA4_DEV DegreeMixer<L> mixer_of(const ConvArgs& a,
                                  const ConvSmem<L, CF, T>& sm,
@@ -547,23 +403,20 @@ DPA4_DEV void run_stack(const ConvArgs& a,
                         int ne,
                         float (&ureg)[T::TM][ConvShape<L, CF>::RB]) {
   using S = ConvShape<L, CF>;
-  const long w0_stride = static_cast<long>(S::M0) * S::M0;
-  const long w1_stride = static_cast<long>(S::M1) * S::M1 / (a.parity ? 4 : 1);
-  const long gw_stride = static_cast<long>(CF) * S::GATE;
-  const long z_stride = static_cast<long>(a.n_edge) * a.n_focus * S::ROW;
   const bool active = warp * T::TM < ne;
+  const StackLayout<L, CF> layout{a, focus};
 #pragma unroll 1
   for (int layer = 0; layer < a.n_layers; ++layer) {
     const bool gated = layer < a.n_layers - 1;
     float sg[T::TM][S::GB];
     float acc0[T::TM][S::M0B];
     row_multiply<T, T::TM, S::RB, S::M0B, 0, S::M0, S::M0>(
-        a.w0 + (layer * a.n_focus + focus) * w0_stride, ureg, sm.scratch,
+        a.w0 + layout.w0(layer), ureg, sm.scratch,
         sm.astage + warp * T::TM * kWarp, lane, active, acc0);
     if (gated) {
       float accg[T::TM][S::GB];
       row_multiply<T, T::TM, S::M0B, S::GB, 0, CF, S::GATE>(
-          a.gw + (layer * a.n_focus + focus) * gw_stride, acc0, sm.scratch,
+          a.gw + layout.gate(layer), acc0, sm.scratch,
           sm.astage + warp * T::TM * kWarp, lane, active, accg);
 #pragma unroll
       for (int i = 0; i < T::TM; ++i) {
@@ -578,8 +431,7 @@ DPA4_DEV void run_stack(const ConvArgs& a,
       for (int i = 0; i < T::TM; ++i) {
         const int e = warp * T::TM + i;
         const bool store = e < ne;
-        float* zp = a.z_all + layer * z_stride +
-                    (edge_s[e] * a.n_focus + focus) * S::ROW;
+        float* zp = layout.state(layer, edge_s[e]);
 #pragma unroll
         for (int j = 0; j < S::M0B; ++j) {
           ureg[i][j] += gated ? ((j < S::CFB) ? silu_f(acc0[i][j])
@@ -592,16 +444,14 @@ DPA4_DEV void run_stack(const ConvArgs& a,
       }
     }
     float acc1[T::TM][S::M1B];
-    order_multiply<L, CF, T>(a.w1 + (layer * a.n_focus + focus) * w1_stride,
-                             ureg, sm.scratch, sm.astage, warp, lane, active,
-                             a.parity, acc1);
+    order_multiply<L, CF, T>(a.w1 + layout.w1(layer), ureg, sm.scratch,
+                             sm.astage, warp, lane, active, a.parity, acc1);
     if (active) {
 #pragma unroll
       for (int i = 0; i < T::TM; ++i) {
         const int e = warp * T::TM + i;
         const bool store = e < ne;
-        float* zp = a.z_all + layer * z_stride +
-                    (edge_s[e] * a.n_focus + focus) * S::ROW + S::M0;
+        float* zp = layout.state(layer, edge_s[e]) + S::M0;
 #pragma unroll
         for (int j = 0; j < S::M1B; ++j) {
           const int slot = S::M0B + j;
@@ -615,15 +465,12 @@ DPA4_DEV void run_stack(const ConvArgs& a,
   }
 }
 
-/// Reduce a per-warp, per-channel node accumulator across the block and store.
+/// Reduce a per-warp, per-channel node accumulator across the block.
 template <int L, int CF, typename T>
-DPA4_DEV void reduce_node(const ConvSmem<L, CF, T>& sm,
-                          int warp,
-                          int lane,
-                          int cb,
-                          int d,
-                          const float value,
-                          float& out) {
+DPA4_DEV float reduce_node(const ConvSmem<L, CF, T>& sm,
+                           int warp,
+                           int lane,
+                           float value) {
   float* red = sm.scratch;
   __syncthreads();
   red[warp * kWarp + lane] = value;
@@ -633,9 +480,7 @@ DPA4_DEV void reduce_node(const ConvSmem<L, CF, T>& sm,
   for (int w = 0; w < T::WARPS; ++w) {
     v += red[w * kWarp + lane];
   }
-  out = v;
-  (void)cb;
-  (void)d;
+  return v;
 }
 
 template <int L, int CF, typename T>
@@ -646,19 +491,14 @@ __global__ __launch_bounds__(T::NT,
   using S = ConvShape<L, CF>;
   extern __shared__ float smem[];
   ConvSmem<L, CF, T> sm;
-  sm.bind(smem, a.kc_len, a.n_head, a.parity);
+  sm.bind(smem, a.kc_len, a.parity);
   __shared__ ConvEdgeIndices<T> indices;
   auto& [edge_s, peer_s] = indices;
-  // Transaction barriers of the panel staging, one per buffer. They are armed
-  // once and carry their phase across every multiply of the block; parts
-  // without the bulk copy engine stage through the asynchronous copy pipeline
-  // and leave them idle.
 
   const int node = blockIdx.x;
   const int tid = threadIdx.x;
   const int warp = tid / kWarp;
   const int lane = tid & (kWarp - 1);
-  const int head_dim = CF / a.n_head;
   for (int d = tid; d < S::DIM; d += T::NT) {
     sm.rescale[d] = a.rescale[d];
   }
@@ -687,9 +527,9 @@ __global__ __launch_bounds__(T::NT,
       qv[cb] = a.q[static_cast<long>(node) * a.c_wide + focus * CF +
                    cb * kWarp + lane];
     }
-    if (tid < a.n_head) {
-      sm.softm[tid] = a.null_logit[focus * a.n_head + tid];
-      sm.softd[tid] = 0.f;
+    if (tid == 0) {
+      *sm.softm = a.null_logit[focus];
+      *sm.softd = 0.f;
     }
 
     for (long chunk = beg; chunk < end; chunk += T::BE) {
@@ -701,10 +541,10 @@ __global__ __launch_bounds__(T::NT,
 
       // === Step 2. Attention weights of this chunk, online softmax frame ===
       attention_chunk<L, CF, T>(a, sm, edge_s, peer_s, qv, ne, focus, warp,
-                                lane, head_dim);
+                                lane);
 #pragma unroll
       for (int cb = 0; cb < S::CFB; ++cb) {
-        const float r = sm.softr[(cb * kWarp + lane) / head_dim];
+        const float r = *sm.softr;
 #pragma unroll
         for (int d = 0; d < S::DIM; ++d) {
           oacc[cb][d] *= r;
@@ -715,7 +555,15 @@ __global__ __launch_bounds__(T::NT,
       float ureg[T::TM][S::RB];  // (TM, ROW / 32) activation, lane-major
 #pragma unroll
       for (int i = 0; i < T::TM; ++i) {
-        const long src_node = peer_s[warp * T::TM + i];
+        const int e = warp * T::TM + i;
+        if (e >= ne) {
+#pragma unroll
+          for (int j = 0; j < S::RB; ++j) {
+            ureg[i][j] = 0.f;
+          }
+          continue;
+        }
+        const long src_node = peer_s[e];
 #pragma unroll
         for (int cb = 0; cb < S::CFB; ++cb) {
           const float* xp = a.x + src_node * static_cast<long>(a.x_sn) +
@@ -736,11 +584,9 @@ __global__ __launch_bounds__(T::NT,
             }
           }
           float xl[S::RED];  // (RED,) reduced local-frame coefficients
-          rotate_to_local<L>(xv, sm.wig + (warp * T::TM + i) * S::NW, xl);
+          rotate_to_local<L>(xv, sm.wig + e * S::NW, xl);
           float y[S::RED];
-          degree_mix<L>(
-              xl, mixer_of<L, CF, T>(a, sm, warp * T::TM + i, focus, cb, lane),
-              y);
+          degree_mix<L>(xl, mixer_of<L, CF, T>(a, sm, e, focus, cb, lane), y);
 #pragma unroll
           for (int r = 0; r < S::RED; ++r) {
             ureg[i][r * S::CFB + cb] = y[r];
@@ -766,10 +612,8 @@ __global__ __launch_bounds__(T::NT,
           for (int r = 0; r < S::RED; ++r) {
             xl[r] = ureg[i][r * S::CFB + cb];
           }
-          const int head = (cb * kWarp + lane) / head_dim;
           float rb[S::DIM];  // (DIM,) packed global-frame message
-          rotate_to_global<L>(xl, sm.wig + e * S::NW,
-                              sm.alpha[e * a.n_head + head], rb);
+          rotate_to_global<L>(xl, sm.wig + e * S::NW, sm.alpha[e], rb);
 #pragma unroll
           for (int d = 0; d < S::DIM; ++d) {
             oacc[cb][d] += rb[d];
@@ -779,18 +623,14 @@ __global__ __launch_bounds__(T::NT,
     }
 
     // === Step 6. Normalize, rescale, apply the output head gate, store ===
+    // An empty row has only the null mass and skips chunk synchronization.
+    const float denom =
+        beg == end ? 1.f : *sm.softd + expf(a.null_logit[focus] - *sm.softm);
+    const float gate = a.head_gate[static_cast<long>(node) * a.n_focus + focus];
     for (int cb = 0; cb < S::CFB; ++cb) {
       const int channel = focus * CF + cb * kWarp + lane;
-      const int head = (cb * kWarp + lane) / head_dim;
-      const float denom =
-          sm.softd[head] +
-          expf(a.null_logit[focus * a.n_head + head] - sm.softm[head]);
-      const float gate =
-          a.head_gate[(static_cast<long>(node) * a.n_focus + focus) * a.n_head +
-                      head];
       for (int d = 0; d < S::DIM; ++d) {
-        float v = 0.f;
-        reduce_node<L, CF, T>(sm, warp, lane, cb, d, oacc[cb][d], v);
+        const float v = reduce_node(sm, warp, lane, oacc[cb][d]);
         if (warp == 0) {
           const long idx =
               (static_cast<long>(node) * S::DIM + d) * a.c_wide + channel;
@@ -805,16 +645,10 @@ __global__ __launch_bounds__(T::NT,
     __syncthreads();
     for (long p = beg + tid; p < end; p += T::NT) {
       const long edge = a.order[p];
-#pragma unroll 1
-      for (int h = 0; h < a.n_head; ++h) {
-        const float denom =
-            sm.softd[h] +
-            expf(a.null_logit[focus * a.n_head + h] - sm.softm[h]);
-        const float fs =
-            (a.fscale == nullptr) ? 1.f : a.fscale[edge * a.n_focus + focus];
-        float* ap = a.alpha_out + (edge * a.n_focus + focus) * a.n_head + h;
-        *ap = expf(*ap - sm.softm[h]) / denom * fs;
-      }
+      const long offset = edge * a.n_focus + focus;
+      const float fs = a.fscale == nullptr ? 1.f : a.fscale[offset];
+      float& weight = a.alpha_out[offset];
+      weight = expf(weight - *sm.softm) / denom * fs;
     }
     __syncthreads();
   }
@@ -834,23 +668,14 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
   using S = ConvShape<L, CF>;
   extern __shared__ float smem[];
   ConvSmem<L, CF, T> sm;
-  sm.bind(smem, a.kc_len, a.n_head, a.parity);
+  sm.bind(smem, a.kc_len, a.parity);
   __shared__ ConvEdgeIndices<T> indices;
   auto& [edge_s, peer_s] = indices;
-  // Transaction barriers of the panel staging, one per buffer. They are armed
-  // once and carry their phase across every multiply of the block; parts
-  // without the bulk copy engine stage through the asynchronous copy pipeline
-  // and leave them idle.
 
   const int node = blockIdx.x;
   const int tid = threadIdx.x;
   const int warp = tid / kWarp;
   const int lane = tid & (kWarp - 1);
-  const int head_dim = CF / a.n_head;
-  const long w0_stride = static_cast<long>(S::M0) * S::M0;
-  const long w1_stride = static_cast<long>(S::M1) * S::M1 / (a.parity ? 4 : 1);
-  const long gw_stride = static_cast<long>(CF) * S::GATE;
-  const long z_stride = static_cast<long>(a.n_edge) * a.n_focus * S::ROW;
   for (int d = tid; d < S::DIM; d += T::NT) {
     sm.rescale[d] = a.rescale[d];
   }
@@ -858,6 +683,7 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
   const long end = a.row_ptr[node + 1];
 
   for (int focus = 0; focus < a.n_focus; ++focus) {
+    const StackLayout<L, CF> layout{a, focus};
     // The whole segment shares one source node, so its feature is read once.
     float xnode[S::CFB][S::DIM];
 #pragma unroll
@@ -894,8 +720,7 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
 #pragma unroll
       for (int i = 0; i < T::TM; ++i) {
         const float* zp =
-            a.z_all + (a.n_layers - 1) * z_stride +
-            (edge_s[warp * T::TM + i] * a.n_focus + focus) * S::ROW;
+            layout.state(a.n_layers - 1, edge_s[warp * T::TM + i]);
 #pragma unroll
         for (int j = 0; j < S::RB; ++j) {
           ureg[i][j] = zp[j * kWarp + lane];
@@ -909,7 +734,13 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
 #pragma unroll
       for (int i = 0; i < T::TM; ++i) {
         const int e = warp * T::TM + i;
-        const bool live = e < ne;
+        if (e >= ne) {
+#pragma unroll
+          for (int j = 0; j < S::RB; ++j) {
+            ureg[i][j] = 0.f;
+          }
+          continue;
+        }
         const long dst = peer_s[e];
         float ga[S::CFB];
 #pragma unroll
@@ -921,12 +752,10 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
           }
           float rb[S::DIM];
           rotate_to_global<L>(uf, sm.wig + e * S::NW, 1.f, rb);
-          const int head = (cb * kWarp + lane) / head_dim;
           const float* gp =
               g_out + dst * S::DIM * a.c_wide + focus * CF + cb * kWarp + lane;
-          const float gate =
-              a.head_gate[(dst * a.n_focus + focus) * a.n_head + head];
-          const float wgt = sm.alpha[e * a.n_head + head];
+          const float gate = a.head_gate[dst * a.n_focus + focus];
+          const float wgt = sm.alpha[e];
           float g_rb[S::DIM];
           ga[cb] = 0.f;
 #pragma unroll
@@ -948,26 +777,21 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
           }
           __syncwarp();
           accumulate_wigner_grad<L>(ob, ob + S::RED * kStageStride, lane,
-                                    sm.gwig + e * S::NW, live);
+                                    sm.gwig + e * S::NW);
           __syncwarp();
 #pragma unroll
           for (int r = 0; r < S::RED; ++r) {
             ureg[i][r * S::CFB + cb] = g_uf[r];
           }
         }
-        // A head spans ``head_dim`` channels, which may cross channel slots.
-        for (int h = 0; h < a.n_head; ++h) {
-          float part = 0.f;
+        float part = 0.f;
 #pragma unroll
-          for (int cb = 0; cb < S::CFB; ++cb) {
-            if ((cb * kWarp + lane) / head_dim == h) {
-              part += ga[cb];
-            }
-          }
-          const float s = warp_all_sum(part);
-          if (live && lane == 0) {
-            g_alpha[edge_s[e] * a.a_se + focus * a.a_sf + h * a.a_sh] = s;
-          }
+        for (int cb = 0; cb < S::CFB; ++cb) {
+          part += ga[cb];
+        }
+        const float sum = deepmd::warp_reduce(part);
+        if (lane == 0) {
+          g_alpha[edge_s[e] * a.n_focus + focus] = sum;
         }
       }
 
@@ -975,12 +799,12 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
       {
         float acc0[T::TM][S::M0B];
         row_multiply<T, T::TM, S::RB, S::M0B, 0, S::M0, S::M0>(
-            w0t + ((a.n_layers - 1) * a.n_focus + focus) * w0_stride, ureg,
-            sm.scratch, sm.astage + warp * T::TM * kWarp, lane, active, acc0);
+            w0t + layout.w0(a.n_layers - 1), ureg, sm.scratch,
+            sm.astage + warp * T::TM * kWarp, lane, active, acc0);
         float acc1[T::TM][S::M1B];
-        order_multiply<L, CF, T>(
-            w1t + ((a.n_layers - 1) * a.n_focus + focus) * w1_stride, ureg,
-            sm.scratch, sm.astage, warp, lane, active, a.parity, acc1);
+        order_multiply<L, CF, T>(w1t + layout.w1(a.n_layers - 1), ureg,
+                                 sm.scratch, sm.astage, warp, lane, active,
+                                 a.parity, acc1);
 #pragma unroll
         for (int i = 0; i < T::TM; ++i) {
 #pragma unroll
@@ -1003,9 +827,7 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
         float zr[T::TM][S::RB];
 #pragma unroll
         for (int i = 0; i < T::TM; ++i) {
-          const float* zp =
-              a.z_all + layer * z_stride +
-              (edge_s[warp * T::TM + i] * a.n_focus + focus) * S::ROW;
+          const float* zp = layout.state(layer, edge_s[warp * T::TM + i]);
 #pragma unroll
           for (int j = 0; j < S::RB; ++j) {
             zr[i][j] = zp[j * kWarp + lane];
@@ -1023,7 +845,7 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
         {
           float accg[T::TM][S::GB];
           row_multiply<T, T::TM, S::M0B, S::GB, 0, CF, S::GATE>(
-              a.gw + (layer * a.n_focus + focus) * gw_stride, z0, sm.scratch,
+              a.gw + layout.gate(layer), z0, sm.scratch,
               sm.astage + warp * T::TM * kWarp, lane, active, accg);
 #pragma unroll
           for (int i = 0; i < T::TM; ++i) {
@@ -1073,7 +895,7 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
         {
           float accs[T::TM][S::CFB];
           row_multiply<T, T::TM, S::GB, S::CFB, 0, S::GATE, CF>(
-              gwt + (layer * a.n_focus + focus) * gw_stride, gsp, sm.scratch,
+              gwt + layout.gate(layer), gsp, sm.scratch,
               sm.astage + warp * T::TM * kWarp, lane, active, accs);
 #pragma unroll
           for (int i = 0; i < T::TM; ++i) {
@@ -1085,12 +907,11 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
         }
         float acc0[T::TM][S::M0B];
         row_multiply<T, T::TM, S::RB, S::M0B, 0, S::M0, S::M0>(
-            w0t + (layer * a.n_focus + focus) * w0_stride, ureg, sm.scratch,
+            w0t + layout.w0(layer), ureg, sm.scratch,
             sm.astage + warp * T::TM * kWarp, lane, active, acc0);
         float acc1[T::TM][S::M1B];
-        order_multiply<L, CF, T>(w1t + (layer * a.n_focus + focus) * w1_stride,
-                                 ureg, sm.scratch, sm.astage, warp, lane,
-                                 active, a.parity, acc1);
+        order_multiply<L, CF, T>(w1t + layout.w1(layer), ureg, sm.scratch,
+                                 sm.astage, warp, lane, active, a.parity, acc1);
 #pragma unroll
         for (int i = 0; i < T::TM; ++i) {
 #pragma unroll
@@ -1112,11 +933,10 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
 #pragma unroll
       for (int i = 0; i < T::TM; ++i) {
         const int e = warp * T::TM + i;
-        const bool live = e < ne;
         // A padded slot aliases edge zero, so its cotangent would otherwise
         // enter both the node accumulator and edge zero's own gradients. The
         // whole body is warp uniform, so skipping it crosses no barrier.
-        if (!live) {
+        if (e >= ne) {
           continue;
         }
 #pragma unroll
@@ -1175,7 +995,7 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
           }
           __syncwarp();
           accumulate_wigner_grad<L>(ob, ob + S::RED * kStageStride, lane,
-                                    sm.gwig + e * S::NW, live);
+                                    sm.gwig + e * S::NW);
           __syncwarp();
         }
       }
@@ -1194,8 +1014,7 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
     // === Step 7. Reduce the node gradient across the block ===
     for (int cb = 0; cb < S::CFB; ++cb) {
       for (int d = 0; d < S::DIM; ++d) {
-        float v = 0.f;
-        reduce_node<L, CF, T>(sm, warp, lane, cb, d, gx_acc[cb][d], v);
+        const float v = reduce_node(sm, warp, lane, gx_acc[cb][d]);
         if (warp == 0) {
           g_x[(static_cast<long>(node) * S::DIM + d) * a.c_wide + focus * CF +
               cb * kWarp + lane] = v;

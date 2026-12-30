@@ -3,10 +3,12 @@
 
 #include <cuda_runtime.h>
 
+#include "graph/contact_clamp.h"
+
 namespace deepmd {
 
-/// Position of a bond of length `radius` inside the clamp window of a pair of
-/// data edge `edge`.
+/// Return the normalized position of radius in [inner * edge, edge],
+/// clipped to [0, 1].
 __device__ __forceinline__ float clamp_parameter(float radius,
                                                  float edge,
                                                  float inner) {
@@ -15,29 +17,12 @@ __device__ __forceinline__ float clamp_parameter(float radius,
       1.0f);
 }
 
-template <typename T>
-__device__ __forceinline__ T clamp_rise(T t) {
-  const T t2 = t * t;
-  return t2 * t2 * t * (T(7) + t * (T(-14) + t * (T(10) - T(2.5) * t)));
-}
-
-template <typename T>
-__device__ __forceinline__ T clamp_plateau(T edge, T inner) {
-  return T(0.5) * (T(1) + inner) * edge;
-}
-
 __device__ __forceinline__ float clamped_separation(float t,
                                                     float edge,
                                                     float inner) {
   // The plateau rounds before the ramp is added. Contracting the other
   // product changes the last bit for some separations inside the window.
   return fmaf((1.f - inner) * edge, clamp_rise(t), clamp_plateau(edge, inner));
-}
-
-template <typename T>
-__device__ __forceinline__ T clamp_slope(T t) {
-  const T t2 = t * t;
-  return t2 * t2 * (T(35) + t * (T(-84) + t * (T(70) - T(20) * t)));
 }
 
 // === ContactClamp C^4 ramp ===

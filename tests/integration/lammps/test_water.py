@@ -2,6 +2,7 @@
 """Check single-model and ensemble DeepMD pair styles on two water molecules."""
 
 from collections.abc import (
+    Callable,
     Iterator,
 )
 from dataclasses import (
@@ -17,6 +18,9 @@ import pytest
 from ...cases.data import (
     water,
 )
+from ...cases.deployment.expected import (
+    read_expected_ref,
+)
 from . import (
     constants,
 )
@@ -26,17 +30,17 @@ from .launch import (
 )
 from .models import (
     MODEL_DIR,
-    read_expected_ref,
 )
 from .pair import (
     CENTROID_COMMANDS,
     CENTROID_ORDER,
-    WATER_UNITS,
     Lammps,
     atomic_lammps_commands,
     check_water,
     check_water_outputs,
+    deviation_option,
     deviation_row,
+    read_deviation,
 )
 from .systems import (
     write_water,
@@ -65,11 +69,8 @@ def data(
 
 def _model(name: str, *, periodic: bool = True, extra_type: bool = False) -> WaterModel:
     path = MODEL_DIR / f"deeppot_{name}.pt2"
-    if name == "sea":
-        reference = water.SEA
-    else:
-        section = "pbc" if periodic else "nopbc"
-        reference = read_expected_ref(path.with_suffix(".expected"))[section]
+    section = "pbc" if periodic else "nopbc"
+    reference = read_expected_ref(path.with_suffix(".expected"))[section]
     if extra_type:
         reference = {
             key: np.pad(values.reshape(6, -1), ((0, 1), (0, 0)))
@@ -148,7 +149,6 @@ def _check_deviation(
     mode: str,
 ) -> None:
     """Compute deviations independently from both models' atomic references."""
-    energy_scale, force_scale, _ = WATER_UNITS[units]
     forces = np.stack(
         [m.reference["expected_f"].reshape(-1, 3) for m in (model, second)]
     )
@@ -156,10 +156,7 @@ def _check_deviation(
         [m.reference["expected_v"].reshape(-1, 9) for m in (model, second)]
     )
     expected = deviation_row(forces, virials.sum(axis=1), mode=mode)
-    # LAMMPS scales even relative deviations in the selected unit system.
-    expected[:3] *= energy_scale
-    expected[3:] *= force_scale
-    assert np.loadtxt(output)[1:] == pytest.approx(expected, rel=1e-6, abs=1e-12)
+    assert read_deviation(output, units) == pytest.approx(expected, rel=1e-6, abs=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -199,7 +196,7 @@ def test_units_changed_after_pair_style(water_data: dict[str, Path]) -> None:
         lmp.command("pair_coeff * *")
         lmp.commands_list(CENTROID_COMMANDS)
         lmp.command("run 0")
-        check_water_outputs(lmp, water.SEA, "real", centroid=True)
+        check_water_outputs(lmp, _model("sea").reference, "real", centroid=True)
 
 
 @pytest.mark.parametrize(
@@ -219,16 +216,16 @@ def test_atomic_pressure(model: WaterModel, lmp: Lammps, units: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("model", "units", "mode"),
+    ("model", "units", "mode", "centroid"),
     [
-        ("sea", "metal", "absolute"),
-        ("sea", "real", "relative"),
-        ("sea-extra-type", "metal", "centroid"),
-        ("sea-extra-type", "real", "relative_v"),
-        ("dpa2", "metal", "relative_v"),
-        ("dpa2", "real", "centroid"),
-        ("dpa2-nopbc", "metal", "relative"),
-        ("dpa2-nopbc", "real", "absolute"),
+        ("sea", "metal", "absolute", False),
+        ("sea", "real", "relative", False),
+        ("sea-extra-type", "metal", "absolute", True),
+        ("sea-extra-type", "real", "relative_v", False),
+        ("dpa2", "metal", "relative_v", False),
+        ("dpa2", "real", "absolute", True),
+        ("dpa2-nopbc", "metal", "relative", False),
+        ("dpa2-nopbc", "real", "absolute", False),
     ],
     indirect=["model"],
 )
@@ -238,22 +235,18 @@ def test_pair_deepmd_model_devi(
     lmp: Lammps,
     units: str,
     mode: str,
+    centroid: bool,
     tmp_path: Path,
 ) -> None:
     output = tmp_path / "md.out"
-    energy_scale, force_scale, _ = WATER_UNITS[units]
-    options = ""
-    if mode == "relative":
-        options = f"relative {force_scale}"
-    elif mode == "relative_v":
-        options = f"relative_v {energy_scale}"
+    options = deviation_option(units, mode)
 
     lmp.command(
         f"pair_style deepmd {model.path} {second_model.path} "
         f"out_file {output} out_freq 1 atomic {options}"
     )
     lmp.command("pair_coeff * *")
-    if mode == "centroid":
+    if centroid:
         _check_centroid(lmp, model, units)
     else:
         lmp.command("run 0")
@@ -263,8 +256,21 @@ def test_pair_deepmd_model_devi(
 
 @pytest.mark.parametrize("model", ["sea", "dpa2"], indirect=True)
 def test_pair_deepmd_type_map_with_null(
-    model: WaterModel, data: dict[str, Path]
+    model: WaterModel,
+    data: dict[str, Path],
+    reference_eval: Callable[..., tuple[np.ndarray, ...]],
 ) -> None:
+    """Each scaled substyle evaluates only the atoms mapped to its element."""
+    coord, types, box = water.water_inputs()
+    energy = 0.0
+    forces = np.empty_like(coord[0])
+    for element in (0, 1):
+        selected = types[0] == element
+        e, f, _ = reference_eval(
+            model.path, coord[:, selected], box, types[0, selected]
+        )
+        energy += 0.5 * e.item()
+        forces[selected] = 0.5 * f[0]
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
         lmp.commands_list(
             atomic_lammps_commands(data["type-map"], atom_map=model.atom_map)
@@ -275,6 +281,10 @@ def test_pair_deepmd_type_map_with_null(
         lmp.command("pair_coeff * * deepmd 1 H NULL")
         lmp.command("pair_coeff * * deepmd 2 NULL O")
         lmp.command("run 0")
+        assert lmp.get_thermo("pe") == pytest.approx(energy, rel=1e-8, abs=1e-8)
+        np.testing.assert_allclose(
+            lmp.gather_atoms("f", 1, 3), forces.ravel(), rtol=1e-6, atol=1e-8
+        )
         lmp.command("run 1")
 
 
@@ -341,7 +351,9 @@ def test_pair_deepmd_mpi_subcommunicators(
         output_b,
         timeout=120,
     )
-    np.testing.assert_allclose(np.loadtxt(output_a), model.reference["expected_f"])
+    np.testing.assert_allclose(
+        np.loadtxt(output_a), model.reference["expected_f"].reshape(-1, 3)
+    )
     np.testing.assert_allclose(
         np.loadtxt(output_b), second_model.reference["expected_f"].reshape(-1, 3)
     )

@@ -21,9 +21,11 @@ and `lmdb` formats. Use a fresh copy of the source `examples/` directory,
 including `datasets/qm9/bands`. From `examples/`, prepare the data once
 and train the two-layer model.
 
-```bash
-python training/unimol/prepare.py
-dp train training/unimol/input.json -o unimol.out.json
+```{include} ../../../examples/training/unimol/README.md
+---
+start-after: <!-- unimol -->
+end-before: <!-- /unimol -->
+---
 ```
 
 The preparation script reads the bundled QM9 coordinates without their
@@ -32,9 +34,14 @@ property labels. It creates `train.lmdb` and `validation.lmdb` under
 for each split. Reuse those directories for later runs.
 
 The two steps should produce `unimol/model.ckpt-2.pt` and finite values for
-`token_loss`, `coord_loss` and `dist_loss` in `unimol.out`. Each pass
-draws fresh validation masks. Compare trends over many batches because
-two successive validation values can measure different masked sites.
+`token_loss`, `coord_loss` and `dist_loss` in `unimol.out`.
+
+Assess pretraining on held-out molecules. Compare validation losses
+over many batches because each pass draws new masks. The
+`unimol_pretrain` head does not support `dp test`,
+`dp eval-desc` or `dp embed`. For [testing](../../test/test.md) or
+[feature extraction](../../inference/embedding.md), use a supported
+supervised model, such as Uni-Mol with a property head.
 
 ## Configure pretraining
 
@@ -66,10 +73,13 @@ Random replacements draw only from elements in the model's `type_map`.
 
 ## Interpret the loss
 
-With the default settings, `mask_prob` selects 15% of the atoms in
-expectation. Of those selected, 90% receive `[MASK]`, 5% receive a random
-element and 5% keep their original element. All selected sites contribute
-targets. Masked and randomly replaced atoms also receive independent
+The default `mask_prob` of 0.15 selects 15% of atoms on average.
+The number of selected sites is rounded stochastically for each frame.
+For a three-atom molecule, this gives zero or one selected site.
+Each selected site has a 90% chance of receiving `[MASK]`, a 5% chance
+of receiving a random element and a 5% chance of keeping its original
+element. All selected sites contribute targets.
+Masked and randomly replaced atoms also receive independent
 uniform noise from $-1$ to $1$ Å in each coordinate. Set
 `leave_unmasked_prob`, `random_token_prob`, `noise_type`, `noise` and
 `data_seed` under `loss` to control these draws.
@@ -82,8 +92,22 @@ uniform noise from $-1$ to $1$ Å in each coordinate. Set
 | `x_norm_loss`               | 0.01    | Regularize the node feature norm                                                                  |
 | `delta_pair_repr_norm_loss` | 0.01    | Regularize the norm of the change in pair features                                                |
 
-The distance channel starts from a Gaussian expansion of each pair
-distance with an affine transform for the ordered pair of elements.
+For a clean distance `r` in Å, the target is `(r - DIST_MEAN) / DIST_STD`.
+All datasets use the same mean and standard deviation.
+
+```{literalinclude} ../../../src/python/deepmd/train/loss/unimol.py
+---
+language: python
+start-at: DIST_MEAN =
+end-at: DIST_STD =
+---
+```
+
+Both coordinate and distance errors use the smooth L1 loss with transition
+point `loss.beta`.
+
+To encode the input, the descriptor applies an affine transform for the
+ordered pair of elements and expands the distance in a Gaussian basis.
 Projection gives an attention bias for each head. Each layer passes its
 attention scores before softmax to the next layer as the pair bias.
 This lets the coordinate and distance objectives use the accumulated
@@ -91,27 +115,57 @@ pair information.
 
 ## Convert a Uni-Mol v1 dataset
 
-If you already have the original `train.lmdb` and `valid.lmdb` files in
-`ligands/`, convert them separately. The source files contain Python
-pickles. Use only trusted data, since loading a pickle can execute code.
-Choose fresh output directories.
+Use only trusted Uni-Mol files, since loading their pickled records can
+execute code. Check the elements and molecule sizes before conversion.
+The converter skips the entire molecule if it has fewer than two atoms
+or any element outside the default vocabulary. To check the accepted
+symbols, run the following Python code.
+
+```python
+from deepmd.dpmodel.descriptor.unimol import UNIMOL_ELEMENTS
+
+print(UNIMOL_ELEMENTS)
+```
+
+The command-line converter keeps a random subset of 256 atoms for
+larger molecules, using the same subset for every conformer of a
+molecule. Raising the model capacity later cannot restore omitted atoms.
+
+Choose fresh output directories. Conversion replaces existing datasets.
+For molecules of up to 256 atoms, convert the two source files in
+`ligands/` separately.
 
 ```bash
 python -m deepmd.data.lmdb.unimol ligands/train.lmdb molecular_train
 python -m deepmd.data.lmdb.unimol ligands/valid.lmdb molecular_valid
 ```
 
-Set `training.training_data.systems` and `training.validation_data.systems`
-to the resulting directories. Check the reported frame and skipped-record
-counts. Each conformer becomes one frame. The converter skips unsupported
-elements and molecules with fewer than two atoms. For molecules larger
-than 256 atoms it keeps a sampled subset of 256 atoms. Set both model
-capacities and the element list to cover the converted data. The small
-QM9 example covers only H, C, N and O and at most 24 atoms.
+To retain complete molecules larger than 256 atoms, use the Python
+converter in place of those commands.
 
-Add `--add-2d-conformer` during conversion to include the additional
-two-dimensional conformer generated by RDKit. This option requires RDKit
-only at conversion time.
+```python
+from deepmd.data.lmdb.unimol import convert_unimol_lmdb
+
+for split in ("train", "valid"):
+    counts = convert_unimol_lmdb(
+        f"ligands/{split}.lmdb", f"molecular_{split}", max_atoms=None
+    )
+    print(split, counts)
+```
+
+Check the reported frame and skipped-record counts. Each retained
+conformer produces one frame. Set `training.training_data.systems` and
+`training.validation_data.systems` to the respective output directories.
+Check `model.type_map` against the converted elements and set `max_atoms`
+on both the descriptor and the distance head to cover the largest
+molecule in either split. The QM9 example covers only H, C, N and O and
+at most 24 atoms.
+
+Use `--add-2d-conformer` only when the atom order and hydrogen convention
+in every record match the molecule RDKit generates from its SMILES.
+The converter checks the element sequence. That check cannot distinguish
+two sites of the same element. If the order is uncertain, keep the
+original conformers. Only the two-dimensional conversion requires RDKit.
 
 ## Use released weights
 

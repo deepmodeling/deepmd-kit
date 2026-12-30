@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Assemble and normalize model inputs and labels from sampled frames."""
 
+from collections.abc import (
+    Mapping,
+)
 from typing import (
     Any,
     Protocol,
@@ -11,7 +14,6 @@ import numpy as np
 
 from deepmd.data.distance import (
     pair_margin_frame_mask,
-    select_frames,
 )
 from deepmd.data.fields import (
     batch_find_flag,
@@ -21,7 +23,7 @@ from deepmd.dpmodel.charge_state import (
 )
 
 # Keys that are metadata / not needed by models or loss functions.
-_DROP_KEYS = {"default_mesh", "sid", "fid"}
+_DROP_KEYS = {"sid", "fid"}
 
 # Keys that belong to model input (everything else is label).
 # ``n_node`` is an input rather than a label: it states how a ragged batch's
@@ -36,6 +38,25 @@ _INPUT_KEYS = {
     "charge_spin",
     "n_node",
 }
+
+
+def is_reserved_label(key: str) -> bool:
+    """Return whether a frame label would replace an input or batch metadata."""
+    return (
+        key in _INPUT_KEYS
+        or key in _DROP_KEYS
+        or key
+        in {
+            "type",
+            "natoms",
+            "natoms_vec",
+            "real_natoms_vec",
+            "pair_margin",
+            "numb_copy",
+            "frame_mask",
+        }
+        or key.startswith("find_")
+    )
 
 
 @runtime_checkable
@@ -131,11 +152,9 @@ def normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
     * ``"type"`` is renamed to ``"atype"`` (int64).
     * ``"natoms_vec"`` (1-D) is tiled to 2-D ``[nframes, 2+ntypes]``
       and stored as ``"natoms"``.
-    * Non-periodic ``default_mesh`` encodings set the canonical model input
-      ``box`` to ``None``.
     * ``find_*`` flags are boolean scalars for uniform availability and
       boolean arrays with shape (nframes,) for partially labeled batches.
-    * Metadata keys (``default_mesh``, ``sid``, ``fid``) are dropped.
+    * Metadata keys (``sid``, ``fid``) are dropped.
 
     Frame conditions index the charge and multiplicity tables. Validating
     these indices in NumPy keeps the check out of the compiled forward,
@@ -152,12 +171,6 @@ def normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
         Normalized batch dict (new dict; the input is not mutated).
     """
     out: dict[str, Any] = {}
-    default_mesh = batch.get("default_mesh")
-    mesh_says_nonperiodic = default_mesh is not None and np.size(default_mesh) in (
-        0,
-        1,
-    )
-
     for key, val in batch.items():
         if key in _DROP_KEYS:
             continue
@@ -178,13 +191,62 @@ def normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
         else:
             out[key] = val
 
-    if mesh_says_nonperiodic and "box" in out:
-        out["box"] = None
-
     if out.get("charge_spin") is not None and bool(out.get("find_charge_spin", True)):
         validate_charge_states(out["charge_spin"])
 
     return out
+
+
+def select_frames(
+    batch: dict[str, Any],
+    frame_mask: np.ndarray,
+    *,
+    per_atom_strides: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """Keep the masked frames of a normalized NumPy batch.
+
+    A rectangular batch leads every per-frame and per-atom array with the
+    frame axis. A ragged batch, which carries `n_node`, leads its per-frame
+    arrays with the frame axis as well but concatenates its per-atom arrays
+    frame by frame on one flat node axis, with a whole number of rows per atom;
+    those are sliced by the node mask that the frame mask expands to.
+
+    Parameters
+    ----------
+    batch : dict[str, Any]
+        Normalized NumPy batch, rectangular or ragged.
+    frame_mask : np.ndarray
+        Boolean mask with shape (nframes,).
+    per_atom_strides : Mapping[str, int] | None
+        Rows per atom of every flat node field in a ragged batch. An empty
+        frame can make the frame and node axes equal in length even when
+        their masks differ, so their lengths cannot identify the layout.
+
+    Returns
+    -------
+    dict[str, Any]
+        New batch in which every array on the frame axis or on the flat node
+        axis is sliced; all other entries pass through.
+    """
+    node_masks = {}
+    if "n_node" in batch:
+        if per_atom_strides is None:
+            raise ValueError("Filtering a ragged batch requires per-atom field strides")
+        node_masks[1] = np.repeat(frame_mask, batch["n_node"])
+        for stride in set(per_atom_strides.values()) - {1}:
+            node_masks[stride] = np.repeat(node_masks[1], stride)
+
+    selected = {}
+    for key, value in batch.items():
+        if not isinstance(value, np.ndarray) or value.ndim == 0:
+            selected[key] = value
+        elif key.startswith("find_"):
+            selected[key] = batch_find_flag(value[frame_mask]) > 0.5
+        elif per_atom_strides is not None and key in per_atom_strides:
+            selected[key] = value[node_masks[per_atom_strides[key]]]
+        else:
+            selected[key] = value[frame_mask]
+    return selected
 
 
 def normalize_training_batch(
@@ -222,7 +284,7 @@ def next_training_batch(
     Parameters
     ----------
     data : Any
-        Reader exposing ``get_batch`` and ``get_batch_pass_length``.
+        Reader with batch, pass-length and frame eligibility queries.
     filter_enabled : bool
         Whether the reader carries the derived pair-margin requirement of a
         ``training_data.min_pair_dist`` filter. A grouped reader overrides it
@@ -238,10 +300,11 @@ def next_training_batch(
     Raises
     ------
     RuntimeError
-        If an enabled filter has no derived margins, or one reader pass yields
-        no accepted frame.
+        If an enabled filter has no derived margins, or no eligible frame
+        exists in the sampled sources.
     """
     discarded = 0
+    check_after = 0
     while True:
         batch = normalize_training_batch(
             data.get_batch(), filter_enabled=filter_enabled
@@ -249,13 +312,16 @@ def next_training_batch(
         if batch is not None:
             return batch
         discarded += 1
-        if discarded >= data.get_batch_pass_length():
-            task = "" if task_key is None else f" of task {task_key!r}"
+        if discarded == 1:
+            check_after = data.get_batch_pass_length()
+        # A random draw can revisit a rejected source. Check coverage once
+        # without changing the training order or its random state.
+        if discarded == check_after and not data.has_eligible_frame():
+            task = "" if task_key is None else f" for task {task_key!r}"
             raise RuntimeError(
-                f"No training frame{task} keeps every atom "
-                "pair beyond the frame-filter radius within "
-                f"{discarded} consecutive batches; lower "
-                "`training_data.min_pair_dist` or clean the dataset."
+                f"No frames passed the minimum pair distance filter{task} in "
+                f"{discarded} consecutive batches. Lower training_data.min_pair_dist "
+                "or check the dataset."
             )
 
 

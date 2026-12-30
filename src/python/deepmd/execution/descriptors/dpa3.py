@@ -62,6 +62,3 @@ class DescrptDPA3(EnvironmentDescriptor, DescrptDPA3DP):
     def _charge_spin_embedding(self, charge_spin: torch.Tensor) -> torch.Tensor:
         """Keep electronic conditioning in the descriptor precision."""
         return super()._charge_spin_embedding(charge_spin)
-
-    def _environment_blocks(self) -> tuple[DescriptorModule, ...]:
-        return (self.repflows,)

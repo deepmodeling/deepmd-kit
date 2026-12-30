@@ -2,7 +2,6 @@
 """Tasks of an MoE model in training and fine-tuning."""
 
 import os
-import shutil
 import tempfile
 import unittest
 from copy import (
@@ -15,42 +14,28 @@ from pathlib import (
 import pytest
 import torch
 
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
-from deepmd.config.multi_task import (
-    preprocess_shared_params,
-)
-from deepmd.config.presets import (
-    expand_model_preset,
-)
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.train.prepare.finetune import (
-    get_finetune_rules,
-)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
+)
+from deepmd.train.run import (
+    Trainer,
 )
 from deepmd.train.tasks import (
     TrainingTask,
 )
 from deepmd.train.workflow import (
     get_trainer,
+    resolve_training,
 )
 
 from ....cases.paths import (
-    WATER_DATA,
-)
-from ...execution.programs.compile_utils import (
-    REQUIRES_SUPPORTED_COMPILE,
+    WATER_TRAIN,
 )
 
 # Every frame uses the weights of its elements, so that two steps train them.
@@ -58,7 +43,6 @@ _MOE = {"n_experts": 2, "mat_prob": 0.0}
 _DESCRIPTOR = {
     "sel": 40,
     "seed": 1,
-    "use_amp": False,
     "add_chg_spin_ebd": True,
     "default_chg_spin": [0.0, 1.0],
     "moe": _MOE,
@@ -67,7 +51,7 @@ _FITTING = {"seed": 1, "moe": _MOE}
 # A fitting network without MoE, which every branch owns.
 _PLAIN_FITTING = {"seed": 1}
 _LOSS = {"type": "ener", "start_pref_e": 1, "limit_pref_e": 1, "start_pref_f": 1}
-_DATA = {"training_data": {"systems": [WATER_DATA], "batch_size": 1}}
+_DATA = {"training_data": {"systems": [WATER_TRAIN], "batch_size": 1}}
 _TRAINING = {"numb_steps": 2, "seed": 10, "disp_freq": 1, "save_freq": 2}
 
 
@@ -131,60 +115,56 @@ def build_trainer(
     *,
     restart_model: str | None = None,
     init_model: str | None = None,
-):
-    config = deepcopy(config)
-    config["model"] = expand_model_preset(config["model"])
-    multi_task = "model_dict" in config["model"]
-    shared_links = None
-    if multi_task:
-        config["model"], shared_links = preprocess_shared_params(config["model"])
-    finetune_links = None
-    source = TrainingSource.load(finetune_model=finetune_model)
-    if source is not None:
-        config["model"], finetune_links = get_finetune_rules(source, config["model"])
-    config = update_deepmd_input(config, warning=False)
-    config = normalize(config, multi_task=multi_task)
-    return get_trainer(
-        config,
-        init_model=init_model,
+) -> Trainer:
+    source = TrainingSource.load(
+        finetune_model=finetune_model,
         restart_model=restart_model,
-        source=source,
-        finetune_links=finetune_links,
-        shared_links=shared_links,
+        init_model=init_model,
     )
+    return get_trainer(*resolve_training(deepcopy(config), source))
 
 
-def task_state(tasks: dict[str, TrainingTask]) -> dict[str, list[torch.Tensor]]:
+def _task_parameters(model: torch.nn.Module) -> dict[str, torch.nn.Parameter]:
+    names = {"task_weight", "task_bias", "adam_task_embedding"}
+    parameters = {
+        key: value
+        for key, value in model.named_parameters()
+        if names.intersection(key.split("."))
+    }
+    selected = branch_local_parameters(model)
+    assert len(selected) == len(parameters)
+    assert set(selected) == set(parameters.values())
+    return parameters
+
+
+def task_state(tasks: dict[str, TrainingTask]) -> dict[str, dict[str, torch.Tensor]]:
     return {
-        key: [p.detach().clone() for p in branch_local_parameters(task.model)]
+        key: {
+            name: p.detach().clone() for name, p in _task_parameters(task.model).items()
+        }
         for key, task in tasks.items()
     }
 
 
 def changed_tasks(
-    before: dict[str, list[torch.Tensor]], tasks: dict[str, TrainingTask]
+    before: dict[str, dict[str, torch.Tensor]], tasks: dict[str, TrainingTask]
 ) -> set[str]:
-    return {
-        key
-        for key, task in tasks.items()
-        if any(
-            not torch.equal(old, new)
-            for old, new in zip(
-                before[key], branch_local_parameters(task.model), strict=True
-            )
-        )
-    }
+    changed = set()
+    for key, task in tasks.items():
+        parameters = _task_parameters(task.model)
+        assert parameters.keys() == before[key].keys()
+        if any(not torch.equal(before[key][name], p) for name, p in parameters.items()):
+            changed.add(key)
+    return changed
 
 
 class TestExpertTasks(unittest.TestCase):
     def setUp(self) -> None:
-        self.cwd = os.getcwd()
-        self.tmpdir = tempfile.mkdtemp(prefix="expert_tasks_")
+        directory = tempfile.TemporaryDirectory(prefix="expert_tasks_")
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        self.tmpdir = directory.name
         os.chdir(self.tmpdir)
-
-    def tearDown(self) -> None:
-        os.chdir(self.cwd)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _check_task_gradients_own_their_storage(self, compiled: bool) -> None:
         """Scaling the gradients of a step in place scales each one once.
@@ -201,9 +181,11 @@ class TestExpertTasks(unittest.TestCase):
             loss, _, _ = trainer.wrapper(
                 **inputs, cur_lr=1e-3, label=labels, task_key="water"
             )
+            if compiled:
+                self.assertTrue(trainer.tasks["water"].executor._graphs)
             loss.backward()
-            active = branch_local_parameters(trainer.tasks["water"].model)
-            inactive = branch_local_parameters(trainer.tasks["ice"].model)
+            active = _task_parameters(trainer.tasks["water"].model).values()
+            inactive = _task_parameters(trainer.tasks["ice"].model).values()
             self.assertTrue(any(p.grad is not None and p.grad.any() for p in active))
             self.assertTrue(inactive)
             self.assertTrue(all(p.grad is None for p in inactive))
@@ -217,12 +199,11 @@ class TestExpertTasks(unittest.TestCase):
             for gradient, reference in zip(gradients, expected, strict=True):
                 torch.testing.assert_close(gradient, reference, rtol=0.0, atol=0.0)
         finally:
-            trainer._close_data_systems()
+            trainer.close()
 
     def test_task_gradients_own_their_storage(self) -> None:
         self._check_task_gradients_own_their_storage(compiled=False)
 
-    @REQUIRES_SUPPORTED_COMPILE
     def test_compiled_task_gradients_own_their_storage(self) -> None:
         self._check_task_gradients_own_their_storage(compiled=True)
 
@@ -230,7 +211,7 @@ class TestExpertTasks(unittest.TestCase):
         # === A model trained alone keeps the weights of its task fixed ===
         trainer = build_trainer(single_task_config("water"))
         model = trainer.tasks["Default"].model
-        task = branch_local_parameters(model)
+        task = _task_parameters(model).values()
         self.assertTrue(task)
         self.assertFalse(any(parameter.requires_grad for parameter in task))
         task_ids = {id(parameter) for parameter in task}
@@ -252,21 +233,16 @@ class TestExpertTasks(unittest.TestCase):
 
         # === Give the task weights of its own, as a branch of several has ===
         checkpoint = os.path.join(self.tmpdir, "model.ckpt.pt")
-        state = torch.load(checkpoint, map_location=DEVICE, weights_only=True)
+        pretrained = torch.load(checkpoint, map_location=DEVICE, weights_only=True)
         generator = torch.Generator(device="cpu").manual_seed(3)
-        task_names = [
-            name
-            for name in state["model"]
-            if "task_weight" in name or "task_bias" in name or "adam_task" in name
-        ]
-        self.assertEqual(len(task_names), len(task))
+        task_names = [f"model.Default.{name}" for name in _task_parameters(model)]
         for name in task_names:
-            value = state["model"][name]
-            state["model"][name] = 0.05 * torch.randn(
+            value = pretrained["model"][name]
+            pretrained["model"][name] = 0.05 * torch.randn(
                 value.shape, generator=generator
             ).to(value)
-        source = {name: state["model"][name] for name in task_names}
-        torch.save(state, checkpoint)
+        checkpoint = os.path.join(self.tmpdir, "pretrained.pt")
+        torch.save(pretrained, checkpoint)
 
         # === Three tasks from the one: continued, started from it, and new ===
         trainer = build_trainer(
@@ -276,7 +252,8 @@ class TestExpertTasks(unittest.TestCase):
             finetune_model=checkpoint,
         )
         state = trainer._unwrapped.state_dict()
-        for name, value in source.items():
+        for name in task_names:
+            value = pretrained["model"][name]
             for branch in ("water", "ice"):
                 torch.testing.assert_close(
                     state[name.replace("model.Default.", f"model.{branch}.")], value
@@ -294,7 +271,6 @@ class TestExpertTasks(unittest.TestCase):
         ]
         for part in (".descriptor.", ".fitting_net."):
             self.assertTrue(any(part in name for name in shared), part)
-        pretrained = torch.load(checkpoint, map_location=DEVICE, weights_only=True)
         for name in shared:
             branch = name.split(".")[1]
             torch.testing.assert_close(
@@ -306,7 +282,7 @@ class TestExpertTasks(unittest.TestCase):
         before = task_state(trainer.tasks)
         for task in trainer.tasks.values():
             self.assertTrue(
-                all(p.requires_grad for p in branch_local_parameters(task.model))
+                all(p.requires_grad for p in _task_parameters(task.model).values())
             )
             self.assertEqual(
                 {
@@ -326,10 +302,10 @@ class TestExpertTasks(unittest.TestCase):
         pretrained = torch.load(checkpoint, map_location=DEVICE, weights_only=True)[
             "model"
         ]
-        trainer = build_trainer(
-            multi_task_config({"water": {}, "vapor": {}}, _PLAIN_FITTING),
-            finetune_model=checkpoint,
-        )
+        target = multi_task_config({"water": {}, "vapor": {}}, _PLAIN_FITTING)
+        target["training"]["save_ckpt"] = "tuned/model.ckpt"
+        trainer = build_trainer(target, finetune_model=checkpoint)
+        self.addCleanup(trainer.close)
         state = trainer._unwrapped.state_dict()
         networks = [
             name
@@ -350,7 +326,7 @@ class TestExpertTasks(unittest.TestCase):
             )
         # Both tasks take the descriptor, and the new one starts without a
         # task of its own.
-        task = branch_local_parameters(trainer.tasks["vapor"].model)
+        task = _task_parameters(trainer.tasks["vapor"].model).values()
         self.assertTrue(task)
         self.assertFalse(any(bool(parameter.any()) for parameter in task))
         for name, value in pretrained.items():
@@ -402,12 +378,12 @@ def test_expert_checkpoint(
         task = [value for name, value in branch.items() if "task_weight" in name]
         assert task and any(value.any() for value in task) == (len(keys) > 1)
 
+    config["training"].update(save_ckpt="resumed.ckpt", disp_file="resumed.out")
     initialized = build_trainer(config, init_model=checkpoint)
-    initialized._close_data_systems()
+    initialized.close()
     assert initialized.start_step == 0
     assert not initialized.optimizer.state
 
-    config["training"].update(save_ckpt="resumed.ckpt", disp_file="resumed.out")
     resumed = build_trainer(config, restart_model=checkpoint)
     assert resumed.start_step == 2
     for trainer in (initialized, resumed):

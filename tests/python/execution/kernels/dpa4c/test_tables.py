@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Radial interpolation, conditioned tables and compression snapshots."""
 
-import math
-from collections.abc import (
-    Sequence,
-)
-
 import pytest
 import torch
 
+from deepmd.dpmodel.binding import (
+    set_buffer,
+)
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dpa4c.graph_compress import (
-    _radial_knots,
+from deepmd.execution.kernels.dpa4c.profile import (
+    descriptor_profile,
+)
+from deepmd.execution.kernels.dpa4c.reference import (
     _table_lookup,
+)
+from deepmd.execution.kernels.dpa4c.tables import (
+    _radial_knots,
     build_compression_artifacts,
     build_low_rank_table,
     build_radial_table,
-)
-from deepmd.execution.kernels.dpa4c.profile import (
-    descriptor_profile,
 )
 
 from .canonical import (
@@ -34,6 +34,7 @@ from .support import (
     _build_descriptor,
     _build_graph,
     _compressed_call,
+    _graph_slots,
     _restrict_scalar_rank,
 )
 
@@ -143,11 +144,19 @@ def test_low_rank_table_reconstructs_the_radial_table(
     torch.testing.assert_close(expanded / scale, scalar / scale, atol=1e-5, rtol=0)
 
 
-def test_full_rank_radial_map_keeps_the_direct_table() -> None:
+@pytest.mark.parametrize(
+    ("channels", "lmax", "spin_mode", "basis"),
+    [(64, 2, None, 32), (128, 3, "exchange", 64)],
+)
+def test_full_rank_radial_map_keeps_the_direct_table(
+    channels: int, lmax: int, spin_mode: str | None, basis: int
+) -> None:
     """A basis narrower than the scalar subspace must be rejected."""
-    channels = 64
-    descriptor = _build_descriptor(channels, device="cpu")
-    profile = descriptor_profile(channels, descriptor.lmax)
+    descriptor = _build_descriptor(channels, lmax, device="cpu", spin_mode=spin_mode)
+    profile = descriptor_profile(
+        channels, lmax, spin_mode is not None, descriptor.spin_mode
+    )
+    assert profile.basis == basis
     assert 0 < profile.basis < channels - profile.degree_channels[1]
     # An orthogonal set of knot values gives the scalar columns full rank
     # independently of the learned radial map or the slope weight.
@@ -156,6 +165,18 @@ def test_full_rank_radial_map_keeps_the_direct_table() -> None:
     basis_table, basis_matrix = build_low_rank_table(descriptor, knots=knots)
     assert basis_table.numel() == 0
     assert basis_matrix.numel() == 0
+
+
+def test_low_rank_table_checks_between_knots() -> None:
+    """Constant values and zero slopes can hide independent curvatures."""
+    descriptor = _build_descriptor(64, device="cpu")
+    scalar = 64 - descriptor_profile(64, 2).degree_channels[1]
+    values = torch.ones(2 * scalar + 1, 64, dtype=torch.float64)
+    slope = torch.zeros_like(values)
+    curvature = torch.zeros_like(values)
+    curvature[:-1:2, -scalar:] = torch.eye(scalar)
+    basis, matrix = build_low_rank_table(descriptor, knots=(values, slope, curvature))
+    assert basis.numel() == matrix.numel() == 0
 
 
 def test_coarse_knots_keep_the_direct_table() -> None:
@@ -189,51 +210,50 @@ def test_unfolded_mode_counts_keep_the_direct_table() -> None:
     assert basis_matrix.numel() == 0
 
 
-def test_native_basis_rejects_independent_radial_channels() -> None:
-    """A native basis rejects a scalar family with more independent functions."""
-    spin_mode = "exchange"
-    descriptor = _build_descriptor(128, 3, device="cpu", spin_mode=spin_mode)
-    assert descriptor_profile(128, 3, True, spin_mode).basis == 64
-    stride = 0.002
-    radius = torch.arange(1501, dtype=torch.float64)[:, None] * stride
-    frequency = torch.arange(1, 129, dtype=torch.float64)[None, :] * (
-        2 * math.pi / descriptor.rcut
-    )
-    values = torch.sin(radius * frequency)
-    first = frequency * torch.cos(radius * frequency)
-    second = -frequency * frequency * values
-    table, matrix = build_low_rank_table(
-        descriptor, stride, knots=(values, first, second)
-    )
-    assert table.numel() == matrix.numel() == 0
-
-
 @_GPU
-def test_output_calibration_matches_uncompressed_descriptor() -> None:
+@pytest.mark.parametrize("after_compression", [False, True], ids=["initial", "refresh"])
+def test_output_calibration_matches_uncompressed_descriptor(
+    after_compression: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An initial or refreshed calibration reaches the compressed operator."""
     descriptor = _build_descriptor(8)
-    output_width = descriptor.get_dim_out()
-    mean = torch.linspace(
-        -0.4,
-        0.6,
-        output_width,
-        dtype=torch.float32,
-        device="cuda",
-    )
-    stddev = torch.linspace(
-        0.7,
-        1.9,
-        output_width,
-        dtype=torch.float32,
-        device="cuda",
-    )
-    descriptor.set_stat_mean_and_stddev(mean, stddev)
     graph, atype = _build_graph(descriptor, canonical=False)
+    if after_compression:
+        descriptor.enable_compression(min_nbor_dist=0.5)
+    width = descriptor.get_dim_out()
+    mean = torch.linspace(-0.4, 0.6, width, device="cuda")
+    stddev = torch.linspace(0.7, 1.9, width, device="cuda")
+    descriptor.set_stat_mean_and_stddev(mean, stddev)
+    monkeypatch.setenv("DP_CUDA_INFER", "0")
     reference = descriptor.call_graph(graph, atype).invariant
-    actual, _state = torch.ops.deepmd.dpa4c_graph_compress(
-        graph.edge_vec,
-        *_arguments(descriptor, graph, atype),
-    )
+    if not after_compression:
+        descriptor.enable_compression(min_nbor_dist=0.5)
+        direct, _ = torch.ops.deepmd.dpa4c_graph_compress(
+            graph.edge_vec, *_arguments(descriptor, graph, atype)
+        )
+        torch.testing.assert_close(direct, reference, atol=3e-5, rtol=3e-5)
+    monkeypatch.setenv("DP_CUDA_INFER", "1")
+    with _compressed_call():
+        actual = descriptor.call_graph(graph, atype).invariant
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
+
+
+def test_coupling_layout_is_fixed_by_the_descriptor() -> None:
+    """Equal table lengths do not guarantee valid component indices."""
+    descriptor = _build_descriptor(32, 3, device="cpu")
+    descriptor.enable_compression(min_nbor_dist=0.5)
+    snapshot = descriptor.serialize()
+    tables = snapshot["compress"]["@variables"]
+    for name in ("coupling_value", "coupling_entry"):
+        tables[name] = tables[name][:-1]
+    with pytest.raises(ValueError, match="coupling_entry"):
+        DescrptDPA4C.deserialize(snapshot)
+    state = descriptor.state_dict()
+    entries = state["compress_coupling_entry"].clone()
+    entries[0] = 255
+    with pytest.raises(ValueError, match="coupling_entry"):
+        descriptor.load_state_dict({"compress_coupling_entry": entries}, strict=False)
+    assert not torch.equal(descriptor.compress_coupling_entry, entries)
 
 
 @_GPU
@@ -260,15 +280,7 @@ def test_descriptor_compression_routing_and_serialization(
 def test_a_snapshot_without_the_low_rank_table_reads_the_direct_table(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A compressed snapshot without the low-rank artifacts reads the radial table.
-
-    A payload that omits ``basis_table`` and ``basis_matrix`` restores both
-    as empty on both backends, which selects the direct table: on a
-    single-type canonical graph, where the scans would read a low-rank table,
-    the restored descriptor evaluates bit for bit as the original with its
-    low-rank artifacts cleared, and differs from the original that reads
-    them. It writes the empty artifacts back.
-    """
+    """Absent basis tables survive a round trip and select the direct scan."""
     import copy
 
     from deepmd.dpmodel.descriptor.dpa4c import DescrptDPA4C as DPDescrptDPA4C
@@ -285,14 +297,15 @@ def test_a_snapshot_without_the_low_rank_table_reads_the_direct_table(
     assert restored_dpmodel.compress_basis_matrix.size == 0
     restored = DescrptDPA4C.deserialize(copy.deepcopy(data)).cuda().eval()
 
-    low_rank = _check_canonical_against_reference(descriptor, False, monkeypatch)
+    _check_canonical_against_reference(
+        descriptor, False, monkeypatch, compare_direct=True
+    )
     empty = descriptor.compress_basis_table.new_empty(0)
-    descriptor._store_compression_buffer("basis_table", empty)
-    descriptor._store_compression_buffer("basis_matrix", empty.clone())
+    set_buffer(descriptor, "compress_basis_table", empty)
+    set_buffer(descriptor, "compress_basis_matrix", empty.clone())
     direct = _check_canonical_against_reference(descriptor, False, monkeypatch)
     actual = _check_canonical_against_reference(restored, False, monkeypatch)
     assert torch.equal(actual[2], direct[2])
-    assert not torch.equal(low_rank[2], direct[2])
     written = restored.serialize()["compress"]["@variables"]
     assert written["basis_table"].size == 0
     assert written["basis_matrix"].size == 0
@@ -324,30 +337,7 @@ def test_compression_uses_immutable_type_snapshot(
     assert not torch.allclose(portable, reference)
 
 
-@_GPU
-def test_post_compression_statistics_update_snapshot(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    descriptor = _build_descriptor(8)
-    graph, atype = _build_graph(descriptor, canonical=False)
-    descriptor.enable_compression(min_nbor_dist=0.5)
-    output_width = descriptor.get_dim_out()
-    mean = torch.linspace(-0.2, 0.3, output_width, device="cuda")
-    stddev = torch.linspace(0.8, 1.6, output_width, device="cuda")
-    descriptor.set_stat_mean_and_stddev(mean, stddev)
-
-    monkeypatch.setenv("DP_CUDA_INFER", "0")
-    reference = descriptor.call_graph(graph, atype).invariant
-    monkeypatch.setenv("DP_CUDA_INFER", "1")
-    actual = descriptor.call_graph(graph, atype).invariant
-    torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
-
-
-def _build_charge_descriptor(
-    channels: int = 8,
-    radial_modes: int = 0,
-    default_chg_spin: Sequence[float] | None = (2.0, 3.0),
-) -> DescrptDPA4C:
+def _build_charge_descriptor(channels: int, radial_modes: int) -> DescrptDPA4C:
     """Return a charge-conditioned descriptor with an active condition head.
 
     The condition output projection is zero initialized, so it is replaced by
@@ -359,7 +349,7 @@ def _build_charge_descriptor(
         channels,
         radial_modes=radial_modes,
         add_chg_spin_ebd=True,
-        default_chg_spin=None if default_chg_spin is None else list(default_chg_spin),
+        default_chg_spin=[2.0, 3.0],
     )
     head = descriptor.charge_spin_embedding.network.layers[-1]
     generator = torch.Generator(device="cuda").manual_seed(11)
@@ -412,16 +402,16 @@ def test_charge_condition_folds_into_the_frozen_tables(
     assert not torch.allclose(actual, neutral)
 
 
-@_GPU
 def test_compression_requires_a_baked_charge_state() -> None:
     # Without a default there is no state to fold, and a snapshot that
     # silently evaluated the unconditioned tables would be a different model.
-    descriptor = _build_charge_descriptor(default_chg_spin=None)
+    descriptor = _build_descriptor(
+        8, device="cpu", add_chg_spin_ebd=True, default_chg_spin=None
+    )
     with pytest.raises(ValueError, match="`default_chg_spin`"):
         descriptor.enable_compression(min_nbor_dist=0.5)
 
 
-@_GPU
 def test_compression_rejects_float64_descriptor() -> None:
     descriptor = (
         DescrptDPA4C(
@@ -434,7 +424,7 @@ def test_compression_rejects_float64_descriptor() -> None:
             seed=17,
             type_map=_TYPE_MAP,
         )
-        .cuda()
+        .cpu()
         .eval()
     )
     with pytest.raises(ValueError, match="requires descriptor precision `float32`"):
@@ -458,9 +448,8 @@ def test_low_rank_table_matches_the_reference(
     Scalar-only channels confined to few functions are reproduced by the
     basis, so the compression adopts the low-rank table, which the single-type
     scans read in place of the radial table, while the reference evaluates the
-    radial table itself. The low-rank scans sum other terms than the direct
-    ones, so their forces differ from those of the same descriptor without the
-    basis in the last bits, which shows that they ran.
+    radial table itself. Scaling only the corresponding coefficients in
+    each representation tests which table contributes to the atomic energies.
     """
     clamp = _CLAMP if bridged else {}
     descriptor = _build_descriptor(channels, lmax, radial_modes, **clamp)
@@ -486,9 +475,8 @@ def test_compressed_operator_reads_the_measured_density_floor() -> None:
         descriptor.envelope_mass.fill_(3.0)
     graph, atype = _build_graph(descriptor, canonical=False)
     arguments = _arguments(descriptor, graph, atype)
-    # The operator scalars close with the floor, the inner clamp fraction
-    # following it, so the mass reaches the kernel through the artifacts.
-    assert arguments[-2] == 24.0
+    floor = _graph_slots()["degree_floor"]
+    assert arguments[floor] == 24.0
     compressed, _state = torch.ops.deepmd.dpa4c_graph_compress(
         graph.edge_vec,
         *arguments,
@@ -500,8 +488,7 @@ def test_compressed_operator_reads_the_measured_density_floor() -> None:
     ).invariant
     torch.testing.assert_close(compressed, reference, atol=3e-5, rtol=3e-5)
     # A descriptor that silently kept the default floor would disagree.
-    plain, _state = torch.ops.deepmd.dpa4c_graph_compress(
-        graph.edge_vec,
-        *(*arguments[:-2], float(descriptor._DEGREE_NORM_FLOOR), arguments[-1]),
-    )
+    plain_inputs = list(arguments)
+    plain_inputs[floor] = float(descriptor._DEGREE_NORM_FLOOR)
+    plain, _state = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *plain_inputs)
     assert (compressed - plain).abs().max() > 1.0e-3

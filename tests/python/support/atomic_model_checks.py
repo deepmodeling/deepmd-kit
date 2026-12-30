@@ -1,11 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from collections.abc import (
-    Callable,
-)
-from typing import (
-    Any,
-)
-
 import numpy as np
 
 from deepmd.dpmodel.neighbor.nlist import (
@@ -18,47 +11,20 @@ from ...cases.data.graphs import (
 from ...cases.seed import (
     GLOBAL_SEED,
 )
+from .module import (
+    ModelMetadata,
+)
 
 
-class AtomicModelTestCase:
-    """Common test case for atomic model."""
-
-    expected_type_map: list[str]
-    """Expected type map."""
-    expected_rcut: float
-    """Expected cut-off radius."""
-    expected_dim_fparam: int
-    """Expected number (dimension) of frame parameters."""
-    expected_dim_aparam: int
-    """Expected number (dimension) of atomic parameters."""
-    expected_sel_type: list[int]
-    """Expected selected atom types."""
-    expected_aparam_nall: bool
-    """Expected shape of atomic parameters."""
-    expected_sel: list[int]
-    """Expected number of neighbors."""
-    expected_has_message_passing: bool
-    """Expected whether having message passing."""
-    forward_wrapper: Callable[[Any], Any]
-    """Class wrapper for forward method."""
+class AtomicModelTestCase(ModelMetadata):
+    """Check the atomic outputs before and after serialization."""
 
     def test_metadata(self) -> None:
-        """Model metadata survives serialization."""
-        for module in self.modules_to_test:
-            self.assertEqual(module.get_type_map(), self.expected_type_map)
-            self.assertAlmostEqual(module.get_rcut(), self.expected_rcut)
-            self.assertEqual(module.get_dim_fparam(), self.expected_dim_fparam)
-            self.assertEqual(module.get_dim_aparam(), self.expected_dim_aparam)
-            self.assertEqual(module.get_sel_type(), self.expected_sel_type)
-            self.assertEqual(module.is_aparam_nall(), self.expected_aparam_nall)
-            self.assertEqual(module.get_nnei(), sum(self.expected_sel))
-            self.assertEqual(module.get_ntypes(), len(self.expected_type_map))
-            self.assertEqual(
-                module.has_message_passing(), self.expected_has_message_passing
-            )
+        for module in (self.module, self.restored):
+            self.assert_metadata(module)
 
     def test_forward(self) -> None:
-        """Test forward."""
+        """Restore all graph outputs and mask the excluded atoms exactly."""
         nf = 1
         rng = np.random.default_rng(GLOBAL_SEED)
         coord = np.array(
@@ -90,14 +56,9 @@ class AtomicModelTestCase:
             )
         neighbors = FixedNeighbors(coord_ext, atype_ext, nlist, mapping)
         graph, types = neighbors.graph(self.module, self.convert_from_numpy)
-        result, restored = (
-            {
-                key: self.convert_to_numpy(value)
-                for key, value in module(graph, types, **conditions).items()
-            }
-            for module in self.modules_to_test
+        result = self.assert_round_trip(
+            graph, types, restored=self.restored, **conditions
         )
-        self._assert_predictions(result, restored)
         selected = self.expected_sel_type or range(len(self.expected_type_map))
         mask = np.isin(atype.ravel(), selected)
         np.testing.assert_array_equal(result["mask"], mask)

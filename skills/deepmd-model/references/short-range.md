@@ -19,16 +19,22 @@ Use real element symbols in `type_map`.
   selects pair-specific screening with ZBL coefficients for pairs
   containing elements heavier than uranium. The analytical term uses
   the physical distance and vanishes smoothly at `bridging_truncation`
-  times the pair's covalent bond length, default 1.1.
-- The learned term sees a smoothly limited separation. For each pair of
-  elements, take the shortest separation per frame and sort the distinct
-  values. `bridging_support` selects the rank from the smallest, default
-  3\. The selected separation, capped at the covalent bond length, sets
-  an edge `e`. Too few distinct samples give the covalent bond length.
-- Above `e` the learned distance is unchanged. Below `bridging_clamp`
-  times `e` it stays constant, with a smooth transition in between.
-  The default fraction is 0.75. Use `null` to disable the distance
-  transformation. Descriptor `exclude_types` applies to the learned
+  times the pair's covalent bond length, default 1.1. Each block cutoff
+  must strictly exceed the largest such endpoint in the model type map.
+  For example, with Cs in the map the default Cs–Cs endpoint is 5.104 Å,
+  so a 5 Å cutoff is too short.
+- For each element pair, training tracks the shortest distance in each
+  frame. Minima in the same 10⁻⁶ Å bin count once. With the default
+  `bridging_support` of three, this two-frame example uses the covalent
+  bond length as the edge `e` for every pair. In general, the edge is
+  the minimum from the requested occupied bin in increasing distance
+  order, capped at the covalent bond length. Too few bins give the
+  covalent bond length.
+- Let `a` be `bridging_clamp`, 0.75 by default. For distances at or
+  above `e` the learned term reads the physical separation. At or below
+  `a × e` it reads `(1 + a) × e / 2`, with a smooth transition between
+  the two regions. Use `null` to disable the transformation.
+  Descriptor `exclude_types` applies to the learned
   interaction. Model `pair_exclude_types` also excludes analytical pairs.
 
 Adding repulsion changes the residual energy the network must learn.
@@ -37,6 +43,10 @@ configurations or dimer scans. Check energy and force curves throughout
 the transition. An equilibrium water loss alone cannot verify the wall.
 
 ## Switch to a table or add one
+
+Both table recipes require a mixed-type descriptor that accepts a
+bounded neighbor list. Use analytical zone bridging for DPA4, DPA4.5
+and DPA4C.
 
 A pair table is whitespace-delimited text. The first column is a strictly
 increasing uniform distance grid in Å. The remaining columns are pair
@@ -50,7 +60,7 @@ a physical table and use labels for the intended combined potential
 before fitting real data.
 
 ```bash
-export DEVICE=cpu
+export DEVICE=cpu DP_INTERFACE_PREC=high
 python - <<'PY'
 import json
 from pathlib import Path
@@ -94,9 +104,9 @@ With `use_srtab`, a smooth minimum of neighbor distances determines
 the switch for each central atom. Smaller positive `smin_alpha` in Å
 gives the nearest neighbor more weight. Below `sw_rmin` the table
 replaces the learned term. Above `sw_rmax` only the learned term remains.
-Both retain the output bias. Choose
-`0 < sw_rmin < sw_rmax < rcut` in Å. Use a mixed-type descriptor with
-an `ener` fitting. Keep this switch separate from `linear_ener`,
+The model adds the atomic bias once after blending the two terms. An
+atom with no neighbors uses the learned term. Choose
+`0 < sw_rmin < sw_rmax < rcut` in Å. Use an `ener` fitting. Keep this switch separate from `linear_ener`,
 `bridging_method`, `spin` and `long_range`.
 
 With `linear_ener`, each component predicts a differentiable scalar
@@ -111,9 +121,12 @@ to cancel it.
 
 ## Check a force inside the switch
 
-At 0.65 Å, compare the force on H along the O–H axis with the negative
-central energy difference. This includes the derivative of the switch.
-The tolerance below assumes double precision for this example.
+All pair distances in the water frames exceed the switch interval.
+For an isolated O–H pair at 0.65 Å, compare the force on H along the
+O-to-H axis with the negative derivative of energy with respect to bond
+length. Estimate this derivative by a central difference, including the
+variation of the switch. The tolerance assumes double precision. Keep
+`DP_INTERFACE_PREC=high` for training and prediction.
 
 ```bash
 python - <<'PY'
@@ -141,7 +154,9 @@ forces from the high-level values on matching structures with the same
 MM force field, atom order, cell and QM region. Store the differences as
 labels. Give QM and MM species distinct names. For example, with
 `["O", "H", "OW", "HW"]`, use two `se_e2_a` components in `model.descriptor.list`
-with `model.descriptor.type` set to `hybrid`.
+with `model.descriptor.type` set to `hybrid`. O and H are QM types.
+OW and HW are MM types. Exclude unordered pairs of type indices so one
+descriptor keeps only QM–QM pairs and the other only QM–MM pairs.
 
 - For QM–QM features exclude `[[0,2],[0,3],[1,2],[1,3],[2,2],[2,3],[3,3]]`.
 - For QM–MM features exclude `[[0,0],[0,1],[1,1],[2,2],[2,3],[3,3]]`.
@@ -149,8 +164,10 @@ with `model.descriptor.type` set to `hybrid`.
 Put each list in its component's `exclude_types`, use `set_davg_zero`
 true in both and choose per-type capacities for each radius. Set
 `fitting_net.atom_ener` to `[null, null, 0.0, 0.0]` with an `ener`
-fitting and `model.preset_out_bias.energy` to four zeros. This gives a
-zero correction for an isolated MM atom. Check that it and its force
-vanish outside the correction range. In simulation retain the baseline
-including electrostatics. Compare the baseline plus correction with
+fitting and `model.preset_out_bias.energy` to four zeros. With `set_davg_zero`,
+an MM atom without QM neighbors has a zero descriptor.
+`atom_ener` subtracts the network prediction at zero input for each MM
+type. Zero output biases prevent adding a constant back. Check that
+the MM correction and its force vanish outside the correction range.
+In simulation retain the baseline including electrostatics. Compare the baseline plus correction with
 held-out high-level calculations.

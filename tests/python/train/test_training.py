@@ -2,13 +2,19 @@
 """Training, validation, compilation and checkpoint behavior."""
 
 import copy
+import json
 import math
 import platform
+from collections.abc import (
+    Iterator,
+)
+from contextlib import (
+    closing,
+)
 from pathlib import (
     Path,
 )
 from unittest.mock import (
-    Mock,
     patch,
 )
 
@@ -22,15 +28,9 @@ from deepmd.config.compat import (
 from deepmd.config.input import (
     normalize,
 )
-from deepmd.data.array.system import (
-    DeepmdDataSystem,
-)
 from deepmd.data.distance import (
     compute_min_pair_margin_batch,
     pair_half_thresholds,
-)
-from deepmd.data.fields import (
-    DataRequirementItem,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
@@ -38,7 +38,9 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.bindings.state import (
     ModelState,
 )
-from deepmd.execution.programs import compiler as compile_module
+from deepmd.execution.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -46,12 +48,11 @@ from deepmd.infer.session.torch import (
     InferenceSession,
 )
 from deepmd.train import run as training_module
-from deepmd.train.loss import (
-    EnergyLoss,
+from deepmd.train.progress.checkpoint import (
+    TrainingSource,
 )
-from deepmd.train.tasks import (
-    TrainingTask,
-    get_additional_data_requirement,
+from deepmd.train.update.distributed import (
+    run_on_chief,
 )
 from deepmd.train.update.hybrid_muon import (
     HybridMuonOptimizer,
@@ -59,97 +60,28 @@ from deepmd.train.update.hybrid_muon import (
 from deepmd.train.workflow import (
     get_trainer,
     resolve_training,
+    train_from_config,
 )
 
+from ...cases.models.energy import (
+    energy_model_params,
+)
 from ...cases.paths import (
-    WATER_TABLE,
+    SYNTHETIC_THREE_TYPE_TABLE,
 )
 from ...cases.training.config import (
     _create_small_system,
     _make_config,
 )
-from ..execution.programs.compile_utils import (
-    REQUIRES_SUPPORTED_COMPILE,
-    assert_compiled_predictions_match,
-    assert_compiled_training_matches_eager,
-)
 from ..support.stat_file import (
     assert_energy_stat_cache_round_trip,
-    energy_model_params,
 )
-
-
-@REQUIRES_SUPPORTED_COMPILE
-def test_finalize_compiled_lower_indexing_and_tiling(monkeypatch) -> None:
-    from torch._inductor.codegen.simd import (
-        SIMDScheduling,
-    )
-
-    # Start from a permissive scheduler even if another test compiled earlier.
-    monkeypatch.setattr(SIMDScheduling, "_dp_force_int64_patched", False, raising=False)
-    monkeypatch.setattr(
-        SIMDScheduling, "can_use_32bit_indexing", staticmethod(lambda *args: True)
-    )
-
-    called = False
-
-    def capture(module, *, options, **kwargs):
-        nonlocal called
-        called = True
-        assert not SIMDScheduling.can_use_32bit_indexing(1, [])
-        assert options["triton.max_tiles"] == 1
-        return module
-
-    monkeypatch.setattr(torch, "compile", capture)
-    graph = torch.fx.Graph()
-    graph.output(graph.placeholder("value"))
-    compile_module.compile_lower(
-        torch.fx.GraphModule(torch.nn.Module(), graph), compile_opts=None
-    )
-    assert called
-
-
-def test_finalize_compiled_lower_relaxes_views(monkeypatch) -> None:
-    """The shared compile tail preserves runtime-dependent reshape semantics."""
-    graph = torch.fx.Graph()
-    value = graph.placeholder("value")
-    viewed = graph.call_function(torch.ops.aten.view.default, (value, (2, 3)))
-    graph.output(viewed)
-    traced = torch.fx.GraphModule(torch.nn.Module(), graph)
-
-    monkeypatch.setattr(compile_module, "apply_global_compile_patches", lambda: None)
-    monkeypatch.setattr(torch, "compile", lambda module, **_kwargs: module)
-    compiled = compile_module.compile_lower(traced, compile_opts=None)
-
-    targets = [
-        node.target for node in compiled.graph.nodes if node.op == "call_function"
-    ]
-    assert torch.ops.aten.view.default not in targets
-    assert torch.ops.aten.reshape.default in targets
-
-
-@REQUIRES_SUPPORTED_COMPILE
-def test_finalize_compiled_lower_traces_element_counts_in_one_frame(
-    monkeypatch,
-) -> None:
-    """Dynamo traces the element count of a one-element tensor without a break."""
-    graph = torch.fx.Graph()
-    index = graph.placeholder("index")
-    count = graph.call_function(torch.ops.aten.sym_numel.default, (index,))
-    graph.output(graph.call_function(torch.ops.aten.add.Tensor, (index, count)))
-    traced = torch.fx.GraphModule(torch.nn.Module(), graph)
-
-    monkeypatch.setattr(compile_module, "apply_global_compile_patches", lambda: None)
-    with monkeypatch.context() as patch:
-        patch.setattr(torch, "compile", lambda module, **_kwargs: module)
-        lowered = compile_module.compile_lower(traced, compile_opts=None)
-
-    # Dynamo specializes an axis of length one, so the count is an integer;
-    # ``fullgraph`` turns a graph break into an error.
-    compiled = torch.compile(lowered, backend="eager", dynamic=True, fullgraph=True)
-    index = torch.arange(1, device="cpu")
-    torch.testing.assert_close(compiled(index), index + 1)
-
+from .compiled import (
+    assert_compiled_predictions_match,
+    assert_compiled_training_matches_eager,
+    compare_training_step,
+    paired_trainers,
+)
 
 _DESCRIPTOR_DPA1_NO_ATTN = {
     "type": "dpa1",
@@ -188,10 +120,10 @@ _MODEL_DPA4 = {
 
 
 @pytest.mark.parametrize("resume_kind", ["init_model", "restart_model"])
-def test_legacy_property_resume_preserves_metadata(
+def test_property_resume_with_omitted_distinguish_types(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume_kind: str
 ) -> None:
-    """Loading an older file preserves the configured property statistics mode."""
+    """An omitted checkpoint setting preserves the configured property statistics mode."""
     monkeypatch.chdir(tmp_path)
     config = _make_config()
     config["model"]["fitting_net"] = {
@@ -206,11 +138,10 @@ def test_legacy_property_resume_preserves_metadata(
     config["loss"] = {"type": "property"}
     config = normalize(update_deepmd_input(config, warning=False))
 
-    # The checkpoint passed to the trainer retains its original legacy metadata.
-    legacy_params = copy.deepcopy(config["model"])
-    legacy_params["fitting_net"]["distinguish_types"] = False
-    model = get_model(copy.deepcopy(legacy_params)).to(DEVICE)
-    source = ModelState(model, model_params=legacy_params)
+    stored_params = copy.deepcopy(config["model"])
+    stored_params["fitting_net"]["distinguish_types"] = False
+    model = get_model(copy.deepcopy(stored_params)).to(DEVICE)
+    source = ModelState(model, model_params=stored_params)
     saved_train_infos = {
         "lr": 0.001,
         "step": 3,
@@ -227,14 +158,15 @@ def test_legacy_property_resume_preserves_metadata(
         (model(coord, atype)["property"] - 1.0).square().sum().backward()
         optimizer.step()
     source.train_infos = copy.deepcopy(saved_train_infos)
-    legacy_state = source.state_dict()
-    legacy_state["_extra_state"]["model_params"]["fitting_net"].pop("distinguish_types")
-    legacy_path = tmp_path / "legacy.pt"
+    stored_state = source.state_dict()
+    stored_state["_extra_state"]["model_params"]["fitting_net"].pop("distinguish_types")
+    stored_path = tmp_path / "without_distinguish_types.pt"
     torch.save(
-        {"model": legacy_state, "optimizer": optimizer.state_dict()}, legacy_path
+        {"model": stored_state, "optimizer": optimizer.state_dict()}, stored_path
     )
 
-    trainer = get_trainer(config, **{resume_kind: str(legacy_path)})
+    record = TrainingSource.load(**{resume_kind: str(stored_path)})
+    trainer = get_trainer(*resolve_training(config, record))
     expected_train_infos = (
         saved_train_infos if resume_kind == "restart_model" else {"lr": 0, "step": 0}
     )
@@ -247,6 +179,7 @@ def test_legacy_property_resume_preserves_metadata(
     assert trainer._unwrapped.model_params["fitting_net"]["distinguish_types"] is True
 
     trainer.save_checkpoint(trainer.start_step)
+    trainer.close()
     checkpoint_path = tmp_path / "model.ckpt.pt"
     saved = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     extra_state = saved["model"]["_extra_state"]
@@ -260,7 +193,7 @@ def test_legacy_property_resume_preserves_metadata(
     )
     assert loaded.get_model().atomic_model.fitting_net.get_distinguish_types() is True
     torch.testing.assert_close(loaded.get_model().state_dict(), trained.state_dict())
-    original = torch.load(legacy_path, map_location="cpu", weights_only=True)
+    original = torch.load(stored_path, map_location="cpu", weights_only=True)
     assert (
         "distinguish_types"
         not in original["model"]["_extra_state"]["model_params"]["fitting_net"]
@@ -269,20 +202,163 @@ def test_legacy_property_resume_preserves_metadata(
     if resume_kind == "restart_model":
         # An omitted setting must keep its meaning after the first restart
         # writes the effective statistics mode into the checkpoint.
-        from deepmd.train.progress.checkpoint import (
-            TrainingSource,
-        )
-
         input_config = copy.deepcopy(config)
         del input_config["model"]["fitting_net"]["distinguish_types"]
-        for path in (legacy_path, checkpoint_path):
+        for path in (stored_path, checkpoint_path):
             restart = TrainingSource.load(restart_model=str(path))
-            resolved, _, _ = resolve_training(copy.deepcopy(input_config), restart)
-            resumed = get_trainer(resolved, source=restart)
+            resumed = get_trainer(
+                *resolve_training(copy.deepcopy(input_config), restart)
+            )
             fitting = resumed.tasks["Default"].model.get_fitting_net()
             assert fitting.get_distinguish_types() is False
             resumed.save_checkpoint(resumed.start_step)
-            resumed._close_data_systems()
+            resumed.close()
+
+
+def test_property_constant_statistics_training(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Constant property statistics keep unit scale, live gradients and warm-start scales."""
+    from deepmd.dpmodel.array_api import (
+        to_numpy_array,
+    )
+    from deepmd.dpmodel.model import BaseModel as DPBaseModel
+
+    monkeypatch.chdir(tmp_path)
+    coords_a = np.array(
+        [
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.1, 0.0]],
+            [[0.0, 0.0, 0.0], [1.2, 0.1, 0.0], [0.1, 0.9, 0.0]],
+        ],
+        dtype=np.float64,
+    )
+    coords_b = np.array(
+        [[[0.0, 0.0, 0.0], [0.9, -0.1, 0.0], [-0.1, 1.2, 0.0]]],
+        dtype=np.float64,
+    )
+    systems = []
+    for name, coords, types, values in (
+        ("sys_a", coords_a, [0, 1, 1], np.array([[3.2, 1.0], [3.2, 5.0]])),
+        ("sys_b", coords_b, [0, 0, 1], np.array([[3.2, 1.0]])),
+    ):
+        root = tmp_path / name
+        (root / "set.000").mkdir(parents=True)
+        (root / "type_map.raw").write_text("O\nH\nC\n")
+        (root / "type.raw").write_text("\n".join(map(str, types)) + "\n")
+        (root / "nopbc").touch()
+        np.save(root / "set.000" / "coord.npy", coords.reshape(len(coords), -1))
+        np.save(root / "set.000" / "gap.npy", values)
+        systems.append(str(root))
+
+    config = _make_config(numb_steps=1)
+    config["model"] = {
+        "type_map": ["O", "H", "C"],
+        "descriptor": {
+            "type": "se_e2_a",
+            "rcut": 4.0,
+            "rcut_smth": 0.5,
+            "sel": [4, 4, 4],
+            "neuron": [4, 8],
+            "axis_neuron": 2,
+            "precision": "float64",
+            "seed": 1,
+        },
+        "fitting_net": {
+            "type": "property",
+            "property_name": "gap",
+            "task_dim": 2,
+            "intensive": True,
+            "distinguish_types": True,
+            "neuron": [8],
+            "precision": "float64",
+            "seed": 2,
+        },
+        "data_stat_nbatch": 1,
+    }
+    config["loss"] = {"type": "property", "loss_func": "mse"}
+    config["training"].pop("validation_data")
+    config["training"]["training_data"] = {"systems": systems, "batch_size": [2, 1]}
+    config["training"]["change_bias_after_training"] = True
+
+    trainer = get_trainer(*resolve_training(config))
+    model = trainer.tasks["Default"].model
+    # Column 0 is constant across mixed compositions (roundoff-only residual)
+    # and falls back to unit scale for all types including unsampled C.
+    # Column 1 keeps its true residual standard deviation sqrt(8 / 3).
+    expected_std = np.tile([1.0, np.sqrt(8.0 / 3.0)], (1, 3, 1))
+    np.testing.assert_allclose(
+        to_numpy_array(model.atomic_model.out_std), expected_std, rtol=1e-12, atol=1e-12
+    )
+
+    coord = torch.as_tensor(coords_a, device=DEVICE)
+    atype = torch.tensor([[0, 1, 1], [0, 1, 1]], device=DEVICE)
+    pred = model(coord, atype)["gap"]
+    assert not torch.allclose(pred[0, 0], pred[1, 0])
+    model.zero_grad(set_to_none=True)
+    ((pred[:, 0] - 5.0).square().sum()).backward()
+    for module in (model.get_fitting_net(), model.get_descriptor()):
+        assert any(
+            p.grad is not None and p.grad.abs().max() > 0 for p in module.parameters()
+        )
+    model.zero_grad(set_to_none=True)
+
+    # Post-training residual calibration preserves the trained output scale.
+    trainer.run()
+    np.testing.assert_allclose(
+        to_numpy_array(model.atomic_model.out_std), expected_std, rtol=1e-12, atol=1e-12
+    )
+
+    # Warm-start change-by-statistic shifts predictions by the residual offset
+    # without overwriting out_std even when residuals are constant.
+    with torch.no_grad():
+        before = model(coord, atype)["gap"].cpu().numpy()
+    shifted = before + np.array([[10.0, -4.0]])
+    shift_sample = {
+        "coord": coords_a,
+        "atype": np.array([[0, 1, 1], [0, 1, 1]], dtype=np.int64),
+        "box": None,
+        "natoms": np.tile([3, 3, 1, 2, 0], (2, 1)),
+        "gap": shifted,
+        "find_gap": np.float32(1.0),
+    }
+    model.change_out_bias([shift_sample], bias_adjust_mode="change-by-statistic")
+    np.testing.assert_allclose(
+        to_numpy_array(model.atomic_model.out_std), expected_std, rtol=1e-12, atol=1e-12
+    )
+    with torch.no_grad():
+        after = model(coord, atype)["gap"].cpu().numpy()
+    np.testing.assert_allclose(after, shifted, rtol=1e-10, atol=1e-10)
+
+    # Single-frame set-by-statistic yields exact zero std and falls back to 1.0.
+    one_frame = {
+        "coord": coords_a[:1],
+        "atype": np.array([[0, 1, 1]], dtype=np.int64),
+        "box": None,
+        "natoms": np.array([[3, 3, 1, 2, 0]]),
+        "gap": np.array([[3.2, 1.0]]),
+        "find_gap": np.float32(1.0),
+    }
+    model.change_out_bias([one_frame], bias_adjust_mode="set-by-statistic")
+    np.testing.assert_array_equal(
+        to_numpy_array(model.atomic_model.out_std), np.ones((1, 3, 2))
+    )
+    model.zero_grad(set_to_none=True)
+    ((model(coord[:1], atype[:1])["gap"] - 5.0).square().sum()).backward()
+    assert any(
+        p.grad is not None and p.grad.abs().max() > 0 for p in model.parameters()
+    )
+
+    # Reloading a saved record with zero out_std preserves its stored prediction.
+    record = model.serialize()
+    record["@variables"]["out_std"] = np.zeros((1, 3, 2))
+    legacy = DPBaseModel.deserialize(record)
+    np.testing.assert_array_equal(legacy.atomic_model.out_std, 0.0)
+    np.testing.assert_allclose(
+        legacy(coords_a[:1], np.array([[0, 1, 1]]))["gap"],
+        [[3.2, 1.0]],
+        rtol=1e-12,
+        atol=1e-12,
+    )
 
 
 def test_torch_energy_cache_round_trip_uses_fitting_outputs_only(
@@ -294,29 +370,33 @@ def test_torch_energy_cache_round_trip_uses_fitting_outputs_only(
     )
 
 
-def test_torch_distributed_statistics_failure_reaches_peer_rank() -> None:
-    from deepmd.train.run import (
-        Trainer,
-    )
+def test_chief_failure_is_synchronized_before_reraising() -> None:
+    synchronized: list[bool] = []
 
-    trainer = Trainer.__new__(Trainer)
-    trainer.is_distributed = True
-    trainer.rank = 1
-    action = Mock()
+    def fail() -> None:
+        raise ValueError("invalid statistics")
 
-    def report_chief_failure(holder: list[bool], **_: object) -> None:
-        holder[0] = True
+    def synchronize(failed: bool) -> bool:
+        synchronized.append(failed)
+        return failed
 
-    with (
-        patch(
-            "deepmd.train.run.dist.broadcast_object_list",
-            side_effect=report_chief_failure,
-        ),
-        pytest.raises(RuntimeError, match="Rank 0 failed during statistics"),
-    ):
-        trainer._run_on_chief(action, operation="statistics initialization")
+    with pytest.raises(ValueError, match="invalid statistics"):
+        run_on_chief(
+            fail,
+            is_chief=True,
+            synchronize_failure=synchronize,
+            operation="statistics initialization",
+        )
 
-    action.assert_not_called()
+    assert synchronized == [True]
+
+    with pytest.raises(RuntimeError, match="Rank 0 failed during statistics"):
+        run_on_chief(
+            fail,
+            is_chief=False,
+            synchronize_failure=lambda _: synchronized.pop(),
+            operation="statistics initialization",
+        )
 
 
 @pytest.fixture
@@ -345,7 +425,7 @@ def test_zero_start_warmup(
         "stop_lr": 1e-5,
         "warmup_steps": 1,
     }
-    config, _, _ = resolve_training(water)
+    config, _ = resolve_training(water)
     trainer = get_trainer(config)
     assert isinstance(trainer.optimizer, optimizer_class)
     assert trainer.lr_schedule.value(0) == 0
@@ -353,10 +433,11 @@ def test_zero_start_warmup(
         trainer.optimizer.param_groups
     )
     assert all(group["initial_lr"] == 1e-3 for group in trainer.optimizer.param_groups)
+    trainer.close()
 
 
 def test_invalid_training_options(water: dict) -> None:
-    config, _, _ = resolve_training(water)
+    config, _ = resolve_training(water)
     config["training"]["neighbor_graph_method"] = "nv"
     with pytest.raises(ValueError, match="full-neighborhood model"):
         get_trainer(copy.deepcopy(config))
@@ -379,23 +460,21 @@ def test_ema_full_validation_selects_its_own_best(water: dict) -> None:
         "save_best": True,
         "max_best_ckpt": 1,
     }
-    config, _, _ = resolve_training(water)
+    config, _ = resolve_training(water)
     trainer = get_trainer(copy.deepcopy(config))
     for validator in (trainer.full_validator, trainer.ema_full_validator):
         assert validator.state_store["full_validation_symm_virial"] is True
-    with (
-        patch.object(
-            trainer.full_validator,
-            "evaluate_all_systems",
-            side_effect=[{"mae_e_per_atom": 1.0}, {"mae_e_per_atom": 3.0}],
-        ),
-        patch.object(
-            trainer.ema_full_validator,
-            "evaluate_all_systems",
-            side_effect=[{"mae_e_per_atom": 2.0}, {"mae_e_per_atom": 0.5}],
-        ),
-    ):
-        trainer.run()
+
+    class Batches:
+        def __init__(self, *metrics: float) -> None:
+            self.metrics = iter(metrics)
+
+        def __iter__(self) -> Iterator[dict[str, tuple[float, float]]]:
+            yield {"mae_e_per_atom": (next(self.metrics), 1.0)}
+
+    trainer.full_validator.batches = Batches(1.0, 3.0)
+    trainer.ema_full_validator.batches = Batches(2.0, 0.5)
+    trainer.run()
 
     for path in (Path("val.log"), Path("val_ema.log")):
         assert len(np.loadtxt(path, ndmin=2)) == 2
@@ -417,18 +496,34 @@ def test_ema_full_validation_selects_its_own_best(water: dict) -> None:
                 best_ema["model"][key], value, rtol=0, atol=0, msg=key
             )
 
+    regular = TrainingSource.load(restart_model="model.ckpt-2.pt")
+    restored = get_trainer(*resolve_training(copy.deepcopy(config), regular))
+    try:
+        for validator, metric, step in (
+            (restored.full_validator, 1.0, 1),
+            (restored.ema_full_validator, 0.5, 2),
+        ):
+            assert validator.state_store[records] == [{"metric": metric, "step": step}]
+            assert [(r.metric, r.step) for r in validator.topk_records] == [
+                (metric, step)
+            ]
+            (best,) = validator.store.directory.glob(f"{validator.store.prefix}-*.pt")
+            assert best.name == f"{validator.store.prefix}-{step}.t-1.pt"
+    finally:
+        restored.close()
+
     # The live snapshot predates eviction of the first EMA checkpoint. Its
     # missing record must leave a vacancy even for a worse validation score.
     saved_ema = ema_path.read_bytes()
-    resumed = get_trainer(config, restart_model=live_path)
+    resumed = get_trainer(
+        *resolve_training(config, TrainingSource.load(restart_model=live_path))
+    )
     assert ema_path.read_bytes() == saved_ema
     assert resumed._unwrapped.train_infos[records] == [{"metric": 1.0, "step": 1}]
     assert resumed.model_ema.validation_state[records] == []
-    with patch(
-        "deepmd.train.reporting.selection.FullValidator.evaluate_all_systems",
-        return_value={"mae_e_per_atom": 3.0},
-    ):
-        resumed.run()
+    for validator in (resumed.full_validator, resumed.ema_full_validator):
+        validator.batches = Batches(3.0)
+    resumed.run()
     assert ema_path.is_file()
     assert resumed.model_ema.validation_state[records] == [{"metric": 3.0, "step": 2}]
 
@@ -439,10 +534,11 @@ def test_ema_validation_without_averaging(water: dict) -> None:
         "validation_freq": 1,
         "full_val_start": 0.0,
     }
-    config, _, _ = resolve_training(water)
+    config, _ = resolve_training(water)
     trainer = get_trainer(config)
     assert trainer.full_validator is None
     assert trainer.ema_full_validator is None
+    trainer.close()
 
 
 def test_dpa4_long_range_update(water: dict) -> None:
@@ -457,7 +553,7 @@ def test_dpa4_long_range_update(water: dict) -> None:
         "charge_constraint": {"source": "neutral"},
     }
     water["loss"].update(start_pref_e=0.0, limit_pref_e=0.0)
-    config, _, _ = resolve_training(water)
+    config, _ = resolve_training(water)
     trainer = get_trainer(config)
     network = trainer.tasks["Default"].model.atomic_model.long_range.charge_net
     before = {
@@ -468,6 +564,41 @@ def test_dpa4_long_range_update(water: dict) -> None:
         not torch.equal(before[name], param)
         for name, param in network.named_parameters()
     )
+
+
+def test_restart_uses_checkpoint_reference_conditions(training_config: dict) -> None:
+    """Moving an energy table preserves the isolated states and next update."""
+    config = training_config
+    model = config["model"] = copy.deepcopy(_MODEL_DPA4)
+    model["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0, 1])
+    model["fitting_net"].update(vacuum_ref=True, neuron=[16])
+    table = Path("atoms.json")
+    entries = {"O": {"value": -2.0, "charge": 0, "multiplicity": 3}, "H": -1.0}
+    table.write_text(json.dumps(entries))
+    model["preset_out_bias"] = {"energy": str(table)}
+    config["training"].update(numb_steps=2, save_freq=1)
+    with pytest.raises(ValueError, match="conflicts with input"):
+        train_from_config(copy.deepcopy(config), output=str(table))
+    assert json.loads(table.read_text()) == entries
+    continuous = get_trainer(*resolve_training(copy.deepcopy(config)))
+    continuous.run()
+
+    source = TrainingSource.load(restart_model="model.ckpt-1.pt")
+    table.rename("moved.json")
+    resumed = get_trainer(*resolve_training(copy.deepcopy(config), source))
+    resumed.run()
+    torch.testing.assert_close(
+        resumed.tasks["Default"].model.state_dict(),
+        continuous.tasks["Default"].model.state_dict(),
+    )
+    torch.testing.assert_close(
+        resumed.optimizer.state_dict()["state"],
+        continuous.optimizer.state_dict()["state"],
+    )
+    entries["O"]["multiplicity"] = 5
+    model["preset_out_bias"] = {"energy": entries}
+    with pytest.raises(ValueError, match="preset_out_bias differs"):
+        resolve_training(config, source)
 
 
 _BRIDGED_MODEL = {
@@ -486,13 +617,12 @@ _BRIDGED_MODEL = {
 }
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_compiled_bridge_records_contacts(water: dict) -> None:
     """The compiled composition records contacts outside its learned energy graph."""
     water["model"] = copy.deepcopy(_BRIDGED_MODEL)
     # The clamp needs contacts from three distinct frames to establish its edge.
     water["training"].update(numb_steps=3, enable_compile=True)
-    config, _, _ = resolve_training(water)
+    config, _ = resolve_training(water)
     trainer = get_trainer(config)
     task = trainer.tasks["Default"]
     clamp = task.model.atomic_model.models[0].descriptor.contact_clamp
@@ -507,11 +637,10 @@ def test_compiled_bridge_records_contacts(water: dict) -> None:
     assert clamp.edges[0, 1] < 1.2
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_compiled_zbl(water: dict) -> None:
     """The learned and tabulated potentials share a bounded graph."""
     table = Path("water.table")
-    table.write_bytes(Path(WATER_TABLE).read_bytes())
+    table.write_bytes(Path(SYNTHETIC_THREE_TYPE_TABLE).read_bytes())
     water["model"].update(
         type_map=["O", "H", "B"],
         use_srtab=str(table),
@@ -521,57 +650,42 @@ def test_compiled_zbl(water: dict) -> None:
         descriptor=copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN),
     )
     water["training"]["enable_compile"] = True
-    config, _, _ = resolve_training(water)
+    config, _ = resolve_training(water)
     trainer = get_trainer(copy.deepcopy(config))
     trainer.run()
     assert trainer.tasks["Default"].executor._graphs
 
     # Continuation uses the archived table even if the input file is absent.
     table.unlink()
-    resumed = get_trainer(config, restart_model="model.ckpt-1.pt")
-    assert resumed.start_step == 1
-    torch.testing.assert_close(
-        resumed.tasks["Default"].model.state_dict(),
-        trainer.tasks["Default"].model.state_dict(),
-        rtol=0,
-        atol=0,
-    )
+    source = TrainingSource.load(restart_model="model.ckpt-1.pt")
+    with closing(get_trainer(*resolve_training(config, source))) as resumed:
+        assert resumed.start_step == 1
+        torch.testing.assert_close(
+            resumed.tasks["Default"].model.state_dict(),
+            trainer.tasks["Default"].model.state_dict(),
+            rtol=0,
+            atol=0,
+        )
 
 
-def _paired_trainers(
-    script: dict,
-) -> tuple[training_module.Trainer, training_module.Trainer]:
-    """Start eager and compiled execution with identical weights and statistics."""
-    config, _, _ = resolve_training(script)
-    eager = get_trainer(copy.deepcopy(config))
-    config["training"]["enable_compile"] = True
-    compiled = get_trainer(config)
-    compiled.wrapper.load_state_dict(eager.wrapper.state_dict())
-    assert eager.tasks["Default"].executor is None
-    assert not compiled.tasks["Default"].executor._graphs
-    return eager, compiled
-
-
-@REQUIRES_SUPPORTED_COMPILE
 def test_compiled_silu_validation(water: dict) -> None:
     """Validation preserves SiLU energy derivatives without retaining gradients."""
     water["loss"].update(start_pref_v=1.0, limit_pref_v=1.0)
     water["model"]["descriptor"]["activation_function"] = "silu"
     water["model"]["fitting_net"]["activation_function"] = "silu"
     water["validating"] = {"compiled_infer": True}
-    eager, compiled = _paired_trainers(water)
-    eager.wrapper.eval()
-    compiled.wrapper.eval()
-    inputs, _ = eager.get_data()
-    reference = eager.tasks["Default"].model(**inputs)
-    executor = compiled.tasks["Default"].executor
-    actual = executor(**inputs)
-    assert executor._graphs
-    assert not actual["energy"].requires_grad
-    assert_compiled_predictions_match(actual, reference)
+    with paired_trainers(water) as (eager, compiled):
+        eager.wrapper.eval()
+        compiled.wrapper.eval()
+        inputs, _ = eager.get_data()
+        reference = eager.tasks["Default"].model(**inputs)
+        executor = compiled.tasks["Default"].executor
+        actual = forward_graph(executor.model, **inputs, executor=executor)
+        assert executor._graphs
+        assert not actual["energy"].requires_grad
+        assert_compiled_predictions_match(actual, reference)
 
 
-@REQUIRES_SUPPORTED_COMPILE
 @pytest.mark.parametrize(
     "descriptor",
     [
@@ -590,16 +704,14 @@ def test_compiled_silu_validation(water: dict) -> None:
 def test_compiled_dpa4_gradients(water: dict, descriptor: dict) -> None:
     """Compare both scalar readout and varying block schedules through the force loss."""
     model = copy.deepcopy(_MODEL_DPA4)
-    model["descriptor"].update(
-        descriptor, so3_readout="mlp", precision="float64", use_amp=False
-    )
+    model["descriptor"].update(descriptor, so3_readout="mlp", precision="float64")
     model["fitting_net"]["precision"] = "float64"
     water["model"] = model
     water["loss"].update(
         start_pref_v=1.0, limit_pref_v=1.0, start_pref_ae=1.0, limit_pref_ae=1.0
     )
-    eager, compiled = _paired_trainers(water)
-    assert_compiled_training_matches_eager(compiled, eager, *eager.get_data())
+    with paired_trainers(water) as (eager, compiled):
+        assert_compiled_training_matches_eager(compiled, eager, *eager.get_data())
 
 
 def test_epoch_length_and_training_batch(water: dict) -> None:
@@ -609,7 +721,7 @@ def test_epoch_length_and_training_batch(water: dict) -> None:
     training["numb_epoch"] = 1.0 / 3
     data = Path(training["training_data"]["systems"][0])
     nframes = len(np.load(data / "set.000" / "coord.npy"))
-    config, _, _ = resolve_training(water)
+    config, _ = resolve_training(water)
     trainer = get_trainer(config)
     assert trainer.num_steps == math.ceil(nframes / 3)
     inputs, labels = trainer.get_data()
@@ -619,61 +731,14 @@ def test_epoch_length_and_training_batch(water: dict) -> None:
     assert labels["force"].numel() == coord.numel()
     assert not coord.requires_grad
     trainer.wrapper(**inputs, label=labels, cur_lr=1e-3)
+    trainer.close()
     assert not coord.requires_grad
-
-
-@pytest.mark.parametrize("has_valid_frame", [False, True])
-def test_replicated_numpy_filter_reads_a_complete_local_pass(
-    tmp_path: Path,
-    has_valid_frame: bool,
-) -> None:
-    """A replicated NumPy reader scans both frames independently of rank count."""
-    set_dir = tmp_path / "set.000"
-    set_dir.mkdir()
-    np.savetxt(tmp_path / "type.raw", [0, 1], fmt="%d")
-    np.save(
-        set_dir / "coord.npy",
-        np.array(
-            [
-                [0.0, 0.0, 0.0, distance, 0.0, 0.0]
-                for distance in (0.1, 2.0 if has_valid_frame else 0.2)
-            ]
-        ),
-    )
-    np.save(set_dir / "box.npy", np.tile((6.0 * np.eye(3)).reshape(1, 9), (2, 1)))
-    data = DeepmdDataSystem(
-        [str(tmp_path)], batch_size=1, test_size=1, type_map=["O", "H"]
-    )
-    data.add_data_requirements(
-        [DataRequirementItem("pair_margin", 1, default=0.5, source_policy="derived")]
-    )
-    trainer = training_module.Trainer.__new__(training_module.Trainer)
-    trainer.world_size = 4
-    task = TrainingTask(
-        "Default",
-        torch.nn.Module(),
-        EnergyLoss(1.0),
-        training_data=data,
-        filter_enabled=True,
-    )
-    trainer.tasks = {task.key: task}
-    with (
-        patch("deepmd.data.array.reader.dp_random.shuffle"),
-        patch.object(data, "get_batch", wraps=data.get_batch) as get_batch,
-    ):
-        if has_valid_frame:
-            _, labels = trainer.get_data(is_train=True)
-            assert float(labels["pair_margin"].reshape(-1)[0]) >= 1.0
-        else:
-            with pytest.raises(RuntimeError, match="2 consecutive batches"):
-                trainer.get_data(is_train=True)
-        assert get_batch.call_count == 2
 
 
 def _filtered_trainer(water: dict, threshold: float) -> training_module.Trainer:
     script = copy.deepcopy(water)
     script["training"]["training_data"].update(batch_size=8, min_pair_dist=threshold)
-    config, _, _ = resolve_training(script)
+    config, _ = resolve_training(script)
     return get_trainer(config)
 
 
@@ -681,6 +746,7 @@ def test_min_pair_distance_filter(water: dict) -> None:
     """Derive a separating threshold from geometry and train on the retained frames."""
     probe = _filtered_trainer(water, 1e-3)
     inputs, labels = probe.get_data()
+    probe.close()
     assert labels["pair_margin"].numel() == 8
     distances = compute_min_pair_margin_batch(
         inputs["coord"].cpu().numpy(),
@@ -700,40 +766,26 @@ def test_min_pair_distance_filter(water: dict) -> None:
     assert "pair_margin" not in validation
     trainer.run()
     assert Path("model.ckpt-1.pt").is_file()
-    with pytest.raises(RuntimeError, match="beyond the filter radius"):
+    with pytest.raises(RuntimeError, match="minimum pair distance filter"):
         _filtered_trainer(water, 100.0)
 
 
 def test_bridge_filter_is_opt_in(water: dict) -> None:
     """Only the dataset can discard a configuration for short contacts."""
     water["model"] = _BRIDGED_MODEL
-    _, unfiltered = _filtered_trainer(water, 0.0).get_data()
-    assert "pair_margin" not in unfiltered
-    _, filtered = _filtered_trainer(water, 0.9).get_data()
-    assert "pair_margin" in filtered
-
-
-@pytest.mark.parametrize("default", [None, [0.0, 1.0]])
-def test_fparam_data_requirement(default: list[float] | None) -> None:
-    """Frame parameters are mandatory unless the fitting supplies a default."""
-    params = energy_model_params()
-    params["fitting_net"].update(numb_fparam=2, numb_aparam=0, default_fparam=default)
-    (field,) = get_additional_data_requirement(get_model(params))
-    assert field.key == "fparam"
-    assert field.ndof == 2
-    assert field.must is (default is None)
-    if default is None:
-        assert field.source_policy == "tracked"
-        assert field.default == 0.0
-    else:
-        assert field.source_policy == "default"
-        np.testing.assert_array_equal(field.default, default)
+    for threshold in (0.0, 0.9):
+        trainer = _filtered_trainer(water, threshold)
+        try:
+            _, labels = trainer.get_data()
+            assert ("pair_margin" in labels) == (threshold > 0.0)
+        finally:
+            trainer.close()
 
 
 def test_bounded_neighbors_persist_across_restart(water: dict) -> None:
     """Automatic search honors the explicit limit recorded by a bounded descriptor."""
     water["model"]["descriptor"] = copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN)
-    config, _, _ = resolve_training(water)
+    config, _ = resolve_training(water)
     with patch(
         "deepmd.execution.neighbor.nvalchemi.runtime.is_nv_available",
         return_value=False,
@@ -747,7 +799,9 @@ def test_bounded_neighbors_persist_across_restart(water: dict) -> None:
     trainer.run()
 
     config["training"].update(numb_steps=2, save_freq=2)
-    resumed = get_trainer(config, restart_model="model.ckpt.pt")
+    resumed = get_trainer(
+        *resolve_training(config, TrainingSource.load(restart_model="model.ckpt.pt"))
+    )
     model = resumed.tasks["Default"].model
     assert not model.atomic_model.descriptor.uses_graph_lower()
     assert model.neighbor_graph_method == "auto"
@@ -775,7 +829,7 @@ def test_checkpoint_retention_and_ema_restart(water: dict) -> None:
         ema_decay=0.9,
         neighbor_graph_method="dense",
     )
-    config, _, _ = resolve_training(water)
+    config, _ = resolve_training(water)
     trainer = get_trainer(copy.deepcopy(config))
     assert trainer.tasks["Default"].model.neighbor_graph_method == "dense"
     trainer.run()
@@ -798,7 +852,11 @@ def test_checkpoint_retention_and_ema_restart(water: dict) -> None:
         if isinstance(value, torch.Tensor) and torch.is_floating_point(value)
     )
     config["training"]["numb_steps"] = 4
-    resumed = get_trainer(copy.deepcopy(config), restart_model=str(saved))
+    resumed = get_trainer(
+        *resolve_training(
+            copy.deepcopy(config), TrainingSource.load(restart_model=str(saved))
+        )
+    )
     assert resumed.start_step == 3
     assert resumed.scheduler.get_last_lr()[0] == pytest.approx(
         resumed.lr_schedule.value(3), abs=1e-10
@@ -810,7 +868,17 @@ def test_checkpoint_retention_and_ema_restart(water: dict) -> None:
     assert _logged_steps() == [1, 2, 3, 4]
 
     config["training"].update(numb_steps=1, max_ckpt_keep=1, ckpt_keep_ratio=None)
-    fresh = get_trainer(config, init_model=str(saved))
+    with pytest.raises(ValueError, match="conflicts with a checkpoint"):
+        get_trainer(
+            *resolve_training(
+                copy.deepcopy(config), TrainingSource.load(init_model=str(saved))
+            )
+        )
+    initial = Path("initial.pt")
+    initial.write_bytes(saved.read_bytes())
+    fresh = get_trainer(
+        *resolve_training(config, TrainingSource.load(init_model=str(initial)))
+    )
     assert fresh.start_step == 0
     assert not fresh.optimizer.state
     fresh.run()
@@ -818,18 +886,17 @@ def test_checkpoint_retention_and_ema_restart(water: dict) -> None:
     assert list(directory.glob("model.ckpt-*.pt")) == [directory / "model.ckpt-1.pt"]
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_compiled_restart(water: dict) -> None:
     """Resume eager weights with compilation, reload the result and continue."""
-    water["training"].update(numb_steps=3, disp_freq=1)
-    config, _, _ = resolve_training(water)
-    initial = copy.deepcopy(config)
-    initial["training"]["numb_steps"] = 1
-    get_trainer(initial).run()
-    for step in (1, 2):
-        script = copy.deepcopy(config)
-        script["training"].update(enable_compile=True, numb_steps=step + 1)
-        trainer = get_trainer(script, restart_model=f"model.ckpt-{step}.pt")
+    water["training"].update(numb_steps=3, disp_freq=1, save_freq=1)
+    config, _ = resolve_training(water)
+    reference = copy.deepcopy(config)
+    reference["training"].update(save_ckpt="eager", disp_file="eager.out")
+    get_trainer(reference).run()
+    config["training"]["enable_compile"] = True
+    for step, checkpoint in enumerate(("eager-1.pt", "model.ckpt-2.pt"), start=1):
+        source = TrainingSource.load(restart_model=checkpoint)
+        trainer = get_trainer(*resolve_training(copy.deepcopy(config), source))
         task = trainer.tasks["Default"]
         assert task.model is trainer.wrapper.model[task.key]
         assert trainer.start_step == step
@@ -838,28 +905,43 @@ def test_compiled_restart(water: dict) -> None:
         )
         trainer.run()
         assert task.executor._graphs
-        assert _logged_steps()[-1] == step + 1
-    state = torch.load("model.ckpt-3.pt", map_location="cpu", weights_only=True)
-    eager = get_trainer(config)
-    eager._unwrapped.load_state_dict(state["model"], strict=True)
+        assert _logged_steps()[-1] == 3
+        expected = torch.load(
+            f"eager-{step + 1}.pt", map_location="cpu", weights_only=True
+        )
+        actual = torch.load(
+            f"model.ckpt-{step + 1}.pt", map_location="cpu", weights_only=True
+        )
+        for key, tensor in expected["model"].items():
+            if isinstance(tensor, torch.Tensor):
+                torch.testing.assert_close(
+                    actual["model"][key], tensor, rtol=1e-10, atol=1e-10
+                )
+        torch.testing.assert_close(
+            actual["optimizer"]["state"],
+            expected["optimizer"]["state"],
+            rtol=1e-10,
+            atol=1e-10,
+        )
+    with closing(get_trainer(reference)) as eager:
+        eager._unwrapped.load_state_dict(actual["model"], strict=True)
 
 
 def test_diverged_interval_is_not_checkpointed(water: dict) -> None:
     """With display disabled the gradient guard must still reject a bad checkpoint."""
     water["training"].update(gradient_max_norm=1.0, disp_training=False)
-    config, _, _ = resolve_training(water)
+    config, _ = resolve_training(water)
     trainer = get_trainer(config)
     with torch.no_grad():
         next(trainer.tasks["Default"].model.parameters()).fill_(float("inf"))
-    with pytest.raises(RuntimeError, match="diverged"):
+    with pytest.raises(RuntimeError, match="Non-finite gradient norm"):
         trainer.run()
     assert not list(Path().glob("*.pt"))
 
 
-@REQUIRES_SUPPORTED_COMPILE
 @pytest.mark.parametrize("descriptor", ["se_e2_a", "dpa1"])
 def test_compiled_batch_shapes(water: dict, descriptor: str) -> None:
-    """Reuse one trace across changes of frame, node and edge count and back."""
+    """Reuse one executor cache entry across changes of frame, node and edge count."""
     _create_small_system("small")
     training = water["training"]["training_data"]
     training["systems"].append("small")
@@ -872,21 +954,17 @@ def test_compiled_batch_shapes(water: dict, descriptor: str) -> None:
         water["training"]["neighbor_graph_method"] = "dense"
         water["loss"].update(loss_func="mae", f_use_norm=True)
 
-    eager, compiled = _paired_trainers(water)
-    shapes = []
-    with patch("deepmd.data.array.system.dp_random.choice", side_effect=[0, 1, 0]):
-        for _ in range(3):
-            inputs, labels = eager.get_data()
-            shapes.append(inputs["atype"].shape)
-            assert_compiled_training_matches_eager(compiled, eager, inputs, labels)
-            assert len(compiled.tasks["Default"].executor._graphs) == 1
-            eager._optimizer_step()
-            compiled._optimizer_step()
-    assert shapes[0] == shapes[2]
-    assert all(a != b for a, b in zip(shapes[0], shapes[1], strict=True))
+    with paired_trainers(water) as (eager, compiled):
+        shapes = []
+        with patch("deepmd.data.array.system.dp_random.choice", side_effect=[0, 1, 0]):
+            for _ in range(3):
+                inputs, labels = eager.get_data()
+                shapes.append(inputs["atype"].shape)
+                compare_training_step(compiled, eager, inputs, labels)
+        assert shapes[0] == shapes[2]
+        assert all(a != b for a, b in zip(shapes[0], shapes[1], strict=True))
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_compiled_varying_nframes_with_params(water: dict) -> None:
     """Frame and atom feature widths must stay fixed when batch sizes equal them."""
     from ...cases.training.multitask import (
@@ -906,28 +984,24 @@ def test_compiled_varying_nframes_with_params(water: dict) -> None:
     water["model"]["fitting_net"].update(numb_fparam=2, numb_aparam=3)
     water["training"]["training_data"].update(systems=systems, batch_size=[2, 3])
     water["training"]["validation_data"]["systems"] = systems[:1]
-    eager, compiled = _paired_trainers(water)
-    with patch("deepmd.data.array.system.dp_random.choice", side_effect=[0, 1, 0]):
-        for nframes, natoms in [(2, 8), (3, 4), (2, 8)]:
-            inputs, labels = eager.get_data()
-            assert inputs["atype"].shape == (nframes, natoms)
-            assert inputs["fparam"].shape == (nframes, 2)
-            assert inputs["aparam"].shape == (nframes, 3 * natoms)
-            assert_compiled_training_matches_eager(
-                compiled, eager, inputs, labels, outputs=("energy", "force")
-            )
-            assert len(compiled.tasks["Default"].executor._graphs) == 1
-            eager._optimizer_step()
-            compiled._optimizer_step()
+    with paired_trainers(water) as (eager, compiled):
+        with patch("deepmd.data.array.system.dp_random.choice", side_effect=[0, 1, 0]):
+            for nframes, natoms in [(2, 8), (3, 4), (2, 8)]:
+                inputs, labels = eager.get_data()
+                assert inputs["atype"].shape == (nframes, natoms)
+                assert inputs["fparam"].shape == (nframes, 2)
+                assert inputs["aparam"].shape == (nframes, 3 * natoms)
+                compare_training_step(
+                    compiled, eager, inputs, labels, outputs=("energy", "force")
+                )
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_compile_warns_dpa1_with_attention(
     water: dict, caplog: pytest.LogCaptureFixture
 ) -> None:
     water["model"]["descriptor"] = {**_DESCRIPTOR_DPA1_NO_ATTN, "attn_layer": 2}
     water["training"]["enable_compile"] = True
-    config, _, _ = resolve_training(water)
-    trainer = get_trainer(config)
-    assert "attention layer" in caplog.text
-    assert trainer.tasks["Default"].executor is not None
+    config, _ = resolve_training(water)
+    with closing(get_trainer(config)) as trainer:
+        assert "attention layer" in caplog.text
+        assert trainer.tasks["Default"].executor is not None

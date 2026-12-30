@@ -21,7 +21,7 @@ __global__ void force_deriv_wrt_center_atom(FPTYPE* force,
     for (int jj = 0; jj < 3; jj++) {
       data[jj * THREADS_PER_BLOCK + tid] +=
           net_deriv[bid * ndescrpt + ii] *
-          in_deriv[bid * ndescrpt * 3 + ii * 3 + jj];
+          in_deriv[(bid * ndescrpt + ii) * 3 + jj];
     }
   }
   __syncthreads();

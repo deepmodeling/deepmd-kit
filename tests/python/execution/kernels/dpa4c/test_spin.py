@@ -7,18 +7,23 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.binding import (
+    set_buffer,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dpa4c.graph_compress import (
-    _reference_forward,
-    mega_eligible,
-)
 from deepmd.execution.kernels.dpa4c.profile import (
     descriptor_profile,
+)
+from deepmd.execution.kernels.dpa4c.reference import (
+    from_graph,
+)
+from deepmd.execution.kernels.dpa4c.tables import (
+    mega_eligible,
 )
 
 from .support import (
@@ -35,8 +40,8 @@ from .support import (
     _descriptor_backward,
     _device_filling_nodes,
     _empty_graph,
+    _moments,
     _restrict_scalar_rank,
-    _with_spin,
 )
 
 
@@ -50,13 +55,13 @@ def test_empty_spin_graph_preserves_feature_axes(
     """An empty moment axis still selects the spin profile and its gradients."""
     descriptor = _build_descriptor(channels, device=device, spin_mode=spin_mode)
     graph, atype = _empty_graph(device)
-    arguments = _with_spin(_arguments(descriptor, graph, atype), graph.edge_vec)
-    forward = (
-        torch.ops.deepmd.dpa4c_graph_compress
-        if device == "cuda"
-        else _reference_forward
-    )
-    output, state = forward(graph.edge_vec, *arguments)
+    arguments = _arguments(descriptor, graph, atype, spin=graph.edge_vec)
+    if device == "cuda":
+        output, state = torch.ops.deepmd.dpa4c_graph_compress(
+            graph.edge_vec, *arguments
+        )
+    else:
+        output, state = from_graph(graph.edge_vec, *arguments).forward()
     profile = descriptor_profile(channels, 2, True, spin_mode)
     assert output.shape == (0, profile.output_width)
     assert state.shape == (0, profile.state_width)
@@ -143,10 +148,7 @@ def _check_spin_compression(
     check_basis: bool = False,
 ) -> None:
     """Differentiate one nonuniform projection with respect to bonds and spins."""
-    generator = torch.Generator(device="cuda").manual_seed(11)
-    spin = torch.randn(
-        atype.shape[0], 3, dtype=torch.float32, device="cuda", generator=generator
-    )
+    spin = _moments(len(atype), atype.device, seed=11)
 
     def run() -> tuple[torch.Tensor, ...]:
         moment = spin.detach().clone().requires_grad_(True)
@@ -162,6 +164,8 @@ def _check_spin_compression(
     descriptor.enable_compression(0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     assert descriptor.compress
+    with pytest.raises(ValueError, match="requires a per-node magnetic moment"):
+        descriptor.call_graph(graph, atype)
     gradient = (1e-4, 5e-4) if descriptor.contact_clamp is not None else (8e-6, 1e-4)
     tolerances = ((3e-5, 3e-5), gradient, gradient)
 
@@ -177,70 +181,28 @@ def _check_spin_compression(
     if check_basis:
         assert descriptor.compress_basis_matrix.shape == (64, 112)
         empty = descriptor.compress_basis_table.new_empty(0)
-        descriptor._store_compression_buffer("basis_table", empty)
-        descriptor._store_compression_buffer("basis_matrix", empty.clone())
+        set_buffer(descriptor, "compress_basis_table", empty)
+        set_buffer(descriptor, "compress_basis_matrix", empty.clone())
         compare()
 
 
 @_GPU
-@pytest.mark.parametrize(
-    ("spin_mode", "family"),
-    [
-        ("orbit", "neighbour"),
-        ("orbit", "onsite"),
-        ("exchange", "neighbour"),
-        ("exchange", "onsite"),
-    ],
-)
-def test_spin_magnetic_force_splits_into_onsite_and_neighbour(
-    monkeypatch: pytest.MonkeyPatch,
-    spin_mode: str,
-    family: str,
-) -> None:
-    """Each half of the magnetic force is correct on its own.
-
-    The on-site half closes inside the node kernel while the neighbour half is
-    emitted per edge and reduced onto source nodes, so they fail
-    independently. Silencing one at a time keeps a fault in either from being
-    masked by the other's magnitude.
-    """
+@pytest.mark.parametrize("spin_mode", ["orbit", "exchange"])
+def test_spin_magnetic_force_splits_into_onsite_and_neighbour(spin_mode: str) -> None:
+    """Compare the two magnetic cotangents before reduction onto source nodes."""
     descriptor = _build_descriptor(32, spin_mode=spin_mode)
-    with torch.no_grad():
-        if family == "neighbour":
-            descriptor.spin.adam_spin_vector_weight.zero_()
-            descriptor.spin.adam_spin_quadrupole_weight.zero_()
-        else:
-            geometric = descriptor.channels * (2 + descriptor.radial_modes)
-            for parameter in descriptor.pair_film.parameters():
-                if parameter.dim() == 2 and parameter.shape[1] > geometric:
-                    parameter[:, geometric:] = 0.0
-                elif parameter.dim() == 1 and parameter.shape[0] > geometric:
-                    parameter[geometric:] = 0.0
     graph, atype = _build_graph(descriptor, canonical=True)
-    generator = torch.Generator(device="cuda").manual_seed(11)
-    spin = torch.randn(
-        atype.shape[0],
-        3,
-        dtype=torch.float32,
-        device="cuda",
-        generator=generator,
-    )
-
-    def run() -> tuple[torch.Tensor, torch.Tensor]:
-        moment = spin.detach().clone().requires_grad_(True)
-        output = descriptor.call_graph(graph, atype, spin=moment).invariant
-        cotangent = _cotangent(output)
-        gradient = torch.autograd.grad((output * cotangent).sum(), moment)[0]
-        return output, gradient
-
-    reference_output, reference_gradient = run()
-    descriptor.enable_compression(0.5)
-    monkeypatch.setenv("DP_CUDA_INFER", "1")
-    with _compressed_call():
-        output, gradient = run()
-    _assert_close_at_scale(output, reference_output, atol=3e-5, rtol=3e-5)
-    assert torch.count_nonzero(gradient).item() > 0
-    torch.testing.assert_close(gradient, reference_gradient, atol=8e-6, rtol=1e-4)
+    spin = _moments(len(atype), atype.device, seed=11)
+    arguments = _arguments(descriptor, graph, atype, spin=spin)
+    # The geometry and magnetic inputs have distinct gradient precisions.
+    edge = graph.edge_vec.double()
+    output, state = torch.ops.deepmd.dpa4c_graph_compress(edge, *arguments)
+    seed = _cotangent(output)
+    actual = _descriptor_backward(seed, state, edge, *arguments)
+    expected = from_graph(edge, *arguments).cotangents(seed)
+    for gradient, reference in zip(actual[1:], expected[1:3], strict=True):
+        assert torch.count_nonzero(reference) > 0
+        torch.testing.assert_close(gradient, reference, atol=8e-6, rtol=1e-4)
 
 
 @_GPU
@@ -257,14 +219,7 @@ def test_spin_bond_family_couples_the_kernel_to_the_edge_direction(
     """
     descriptor = _build_descriptor(32, spin_mode="orbit")
     graph, atype = _build_graph(descriptor, canonical=True)
-    generator = torch.Generator(device="cuda").manual_seed(11)
-    spin = torch.randn(
-        atype.shape[0],
-        3,
-        dtype=torch.float32,
-        device="cuda",
-        generator=generator,
-    )
+    spin = _moments(len(atype), atype.device, seed=11)
     angle = 0.4
     rotation = torch.tensor(
         [
@@ -307,18 +262,12 @@ def test_registered_autograd_refuses_the_magnetic_moment() -> None:
     """
     descriptor = _build_descriptor(32, spin_mode="orbit")
     graph, atype = _build_graph(descriptor, canonical=True)
-    spin = torch.randn(
-        atype.shape[0],
-        3,
-        dtype=torch.float32,
-        device="cuda",
-        requires_grad=True,
-    )
+    spin = _moments(len(atype), atype.device, seed=11).requires_grad_()
     output, _state = torch.ops.deepmd.dpa4c_graph_compress(
         graph.edge_vec,
-        *_with_spin(_arguments(descriptor, graph, atype), spin),
+        *_arguments(descriptor, graph, atype, spin=spin),
     )
-    with pytest.raises(RuntimeError, match="cannot differentiate its magnetic"):
+    with pytest.raises(RuntimeError, match="source CSR topology"):
         output.sum().backward()
 
 
@@ -335,13 +284,13 @@ def test_exchange_spin_rotates_independently_and_matches_finite_difference(
     descriptor.enable_compression(0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "1")
 
-    profile = descriptor_profile(32, 2, True, "exchange")
+    spin_slice = descriptor.spin_output_slice()
 
     def evaluate(moment: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         moment = moment.detach().requires_grad_(True)
         output = descriptor.call_graph(graph, atype, spin=moment).invariant
         return output, torch.autograd.grad(
-            output[:, profile.spin_slice].double().sum(), moment
+            output[:, spin_slice].double().sum(), moment
         )[0]
 
     with _compressed_call():
@@ -354,8 +303,8 @@ def test_exchange_spin_rotates_independently_and_matches_finite_difference(
     direction = torch.randn(spin.shape, generator=generator, device="cuda")
     direction /= torch.linalg.vector_norm(direction)
     step = 2e-3
-    plus = evaluate(spin + step * direction)[0][:, profile.spin_slice].double().sum()
-    minus = evaluate(spin - step * direction)[0][:, profile.spin_slice].double().sum()
+    plus = evaluate(spin + step * direction)[0][:, spin_slice].double().sum()
+    minus = evaluate(spin - step * direction)[0][:, spin_slice].double().sum()
     torch.testing.assert_close(
         (plus - minus) / (2 * step),
         (gradient.double() * direction).sum(),

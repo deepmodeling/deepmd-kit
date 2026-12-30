@@ -13,6 +13,10 @@ import numpy as np
 import pytest
 from lammps import lammps as Lammps
 
+from ...cases.data.deviation import (
+    deviation_statistics,
+    vector_deviation,
+)
 from . import (
     constants,
 )
@@ -38,6 +42,7 @@ def atomic_lammps_commands(
     boundary: str = "p p p",
     atom_map: str | None = None,
     masses: tuple[float, ...] = (16, 2),
+    neigh_every: int = 10,
 ) -> list[str]:
     """Build the initial atomic system in the selected LAMMPS units."""
     if units not in {"metal", "real", "si"}:
@@ -49,7 +54,7 @@ def atomic_lammps_commands(
     commands.extend(
         [
             "neighbor 2.0e-10 bin" if units == "si" else "neighbor 2.0 bin",
-            "neigh_modify every 10 delay 0 check no",
+            f"neigh_modify every {neigh_every} delay 0 check no",
             f"read_data {data_file.resolve()}",
         ]
     )
@@ -82,17 +87,42 @@ CENTROID_COMMANDS = [
 ]
 
 
+def gather(lmp: Lammps, name: str, columns: int) -> np.ndarray:
+    """Gather one array collectively in atom ID order on every rank."""
+    return np.array(lmp.gather(name, 1, columns)).reshape(-1, columns)
+
+
+def centroid_virials(lmp: Lammps, compute: str = "c_v") -> np.ndarray:
+    """Convert negative centroid stress times volume to virials in eV."""
+    return -gather(lmp, compute, 9) / lmp.extract_global("nktv2p")
+
+
+def spin_tallies(lmp: Lammps) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Collect atomic energies, pair pressure and atomic virials in metal units."""
+    lmp.commands_list(
+        [
+            "compute eatom all pe/atom pair",
+            "compute p all pressure NULL pair",
+            "compute v all centroid/stress/atom NULL pair",
+            "compute totals all reduce sum c_eatom c_v[1]",
+            "thermo_style custom step pe c_totals[1] c_totals[2] c_p[*]",
+            "run 0",
+        ]
+    )
+    pressure = lmp.numpy.extract_compute("p", 0, 1)[:6] / constants.nktv2p
+    return gather(lmp, "c_eatom", 1)[:, 0], pressure, centroid_virials(lmp)
+
+
 def check_water_outputs(
     lmp: Lammps,
     reference: dict[str, np.ndarray],
     units: str,
     *,
     centroid: bool,
-) -> tuple[float, np.ndarray, np.ndarray]:
+) -> tuple[float, np.ndarray]:
     """Compare energy and ID-ordered atomic outputs on the current frame."""
     energy_scale, force_scale, pressure_scale = WATER_UNITS[units]
     energy = lmp.get_thermo("pe")
-    ids = np.array(lmp.numpy.extract_atom("id")[: lmp.get_natoms()])
     forces = np.array(lmp.gather_atoms("f", 1, 3))
     # The absolute tolerance is expressed in metal units for SI quantities.
     assert energy == pytest.approx(
@@ -112,7 +142,7 @@ def check_water_outputs(
         assert -stress / pressure_scale == pytest.approx(
             virial * energy_scale, rel=1e-6, abs=1e-12
         )
-    return energy, ids, forces
+    return energy, forces
 
 
 def check_water(
@@ -126,7 +156,7 @@ def check_water(
     atom_map: str | None = "yes",
     masses: tuple[float, ...] = (16, 2),
     centroid: bool = True,
-) -> tuple[float, np.ndarray, np.ndarray]:
+) -> tuple[float, np.ndarray]:
     """Check initial water outputs and advance one step with the same model."""
     centroid = centroid and WATER_UNITS[units][2] is not None and coeff == "* *"
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
@@ -145,6 +175,25 @@ def check_water(
         return output
 
 
+def deviation_option(units: str, mode: str) -> str:
+    """Express a relative deviation offset of one model unit in LAMMPS units."""
+    energy, force, _ = WATER_UNITS[units]
+    return {
+        "absolute": "",
+        "relative": f"relative {force}",
+        "relative_v": f"relative_v {energy}",
+    }[mode]
+
+
+def read_deviation(output: Path, units: str) -> np.ndarray:
+    """Restore even relative deviation columns to model units before comparison."""
+    energy, force, _ = WATER_UNITS[units]
+    values = np.loadtxt(output)[1:]
+    values[:3] /= energy
+    values[3:] /= force
+    return values
+
+
 def deviation_row(
     forces: np.ndarray,
     virials: np.ndarray,
@@ -159,29 +208,11 @@ def deviation_row(
     (models, 9) and is normalized by the number of atoms. Relative deviations
     use the selected field's mean plus the test offset of one in model units.
     """
-
-    def vector_deviation(values: np.ndarray) -> np.ndarray:
-        deviation = np.linalg.norm(values.std(axis=0), axis=1)
-        if mode == "relative":
-            deviation /= np.linalg.norm(values.mean(axis=0), axis=1) + 1.0
-        return deviation
-
-    per_atom = virials / forces.shape[1]
-    tensor = per_atom.std(axis=0)
-    if mode == "relative_v":
-        tensor /= np.abs(per_atom.mean(axis=0)) + 1.0
-    force = vector_deviation(forces)
-    row = [
-        tensor.max(),
-        tensor.min(),
-        np.sqrt(np.mean(tensor**2)),
-        force.max(),
-        force.min(),
-        force.mean(),
-    ]
+    statistics, force = deviation_statistics(forces, virials, mode=mode)
+    columns = [statistics]
     if magnetic is not None:
-        field = vector_deviation(magnetic)
-        row.extend([field.max(), field.min(), field.mean()])
+        field = vector_deviation(magnetic, relative=mode == "relative")
+        columns.append(np.array([field.max(), field.min(), field.mean()]))
     if atomic:
-        row.extend(force)
-    return np.array(row)
+        columns.append(force)
+    return np.concatenate(columns)

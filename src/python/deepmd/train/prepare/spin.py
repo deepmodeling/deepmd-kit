@@ -4,7 +4,6 @@
 from collections.abc import (
     Callable,
     Iterable,
-    Mapping,
 )
 from copy import (
     deepcopy,
@@ -24,15 +23,12 @@ from deepmd.dpmodel.descriptor.dpa4c import (
 from deepmd.dpmodel.fitting.dpa4_ener import (
     GLUFittingNet,
 )
-from deepmd.dpmodel.model.native_spin_model import (
-    NativeSpinModelBase,
-)
 from deepmd.dpmodel.nn.network import (
     FittingNet,
     NativeLayer,
 )
-from deepmd.train.prepare.inheritance import (
-    FinetuneRuleItem,
+from deepmd.train.prepare.weights import (
+    check_element_slots,
     learned_parts,
 )
 from deepmd.train.progress.checkpoint import (
@@ -49,13 +45,14 @@ def get_native_spin_finetune_state(
 ) -> dict[str, torch.Tensor]:
     """Build native-spin state from a spin-free learned atomic model.
 
-    Type maps must already agree. The transfer matches the learned parts
-    independently of analytical bridging. A magnetic plugin preserves the
-    source output statistics and fitting bias. Each magnetic route starts
-    with zero contribution at its interface with the pretrained model.
-    Inline spin descriptors retain the target output statistics. Conversion
-    of a general SO(3) source to spatially even operators projects out the
-    reflection-odd couplings and can change the geometric energy.
+    DPA4 and DPA4C retain the target output statistics and fitting bias.
+    Type maps must agree. Learned parts match independently of analytical
+    bridging. Projecting a general SO(3) source onto spatially even operators
+    removes reflection-odd couplings and can change the geometric energy.
+
+    Extensions with additive magnetic energy preserve the source output
+    statistics and fitting bias when transferring the fitting network.
+    Their magnetic routes initially contribute zero to the source energy.
 
     Parameters
     ----------
@@ -88,6 +85,9 @@ def get_native_spin_finetune_state(
         raise ValueError("Spin-free transfer requires aligned type maps.")
     path, learned = next(iter(targets.items()))
     original = source = next(iter(sources.values()))
+    if source.get_type_map() != learned.get_type_map():
+        raise ValueError("Spin transfer requires aligned learned-part type maps.")
+
     descriptor = learned.descriptor
     if type(descriptor) is not type(source.descriptor):
         raise ValueError(
@@ -101,6 +101,7 @@ def get_native_spin_finetune_state(
             "native-spin target descriptor."
         )
 
+    check_element_slots(learned, source, path, fresh_fitting=random_fitting)
     expanded = _expanded_spin_state(
         descriptor, source, learned, random_fitting=random_fitting
     )
@@ -161,8 +162,6 @@ def _transfer_output_statistics(
     state: dict[str, torch.Tensor],
 ) -> None:
     """Preserve the contribution of each bias at its own composition level."""
-    if source.get_type_map() != target.get_type_map():
-        raise ValueError("Spin transfer requires aligned learned-part type maps.")
 
     def coefficient(root: torch.nn.Module, child: torch.nn.Module) -> float | None:
         if root is child:
@@ -186,7 +185,7 @@ def _transfer_output_statistics(
                 i for i, row in enumerate(rows) if row in child.atom_exclude_types
             ]
             mapped[excluded] = 0.0
-        energy = state["atomic_model.out_bias"][owner._get_bias_index("energy")]
+        energy = state["atomic_model.out_bias"][owner.bias_keys.index("energy")]
         energy.add_(mapped.to(energy), alpha=weight)
 
     source_weight = coefficient(source_owner, source)
@@ -203,7 +202,7 @@ def _transfer_output_statistics(
             for name in ("out_bias", "out_std"):
                 state[path + name] = getattr(source, name).detach().clone()
     elif source is not source_owner:
-        add_reference(source, source.out_bias[source._get_bias_index("energy")], 1.0)
+        add_reference(source, source.out_bias[source.bias_keys.index("energy")], 1.0)
 
     if target.fitting_net.vacuum_ref and not source.fitting_net.vacuum_ref:
         if source_weight is None:
@@ -221,44 +220,10 @@ def _transfer_output_statistics(
         isolated = bias - probe.fitting_net.bias_atom_e.to(bias)
         bias.zero_()
         if target is not owner:
-            child_bias = state[path + "out_bias"][target._get_bias_index("energy")]
+            child_bias = state[path + "out_bias"][target.bias_keys.index("energy")]
             isolated.add_(child_bias.to(isolated))
             child_bias.zero_()
         add_reference(target, isolated, source_weight)
-
-
-def resolve_spin_calibration(
-    models: Mapping[str, torch.nn.Module],
-    rules: Mapping[str, FinetuneRuleItem],
-    bindings: dict | None,
-) -> set[str]:
-    """Prefer inherited magnetic weights within a shared descriptor group.
-
-    Spin-free branches share only the backbone. If every magnetic branch
-    needs conversion, the ordinary sharing order also governs calibration.
-    """
-    fresh = {key for key, rule in rules.items() if rule.convert_to_native_spin}
-    if not fresh or not bindings:
-        return fresh
-    for name, group in bindings.items():
-        links = group["links"]
-        magnetic = {
-            link["model_key"]
-            for link in links
-            if link["shared_type"] == "descriptor"
-            and link["shared_level"] == 0
-            and isinstance(models[link["model_key"]], NativeSpinModelBase)
-        }
-        inherited = magnetic - fresh
-        if inherited and magnetic & fresh:
-            bindings[name] = {
-                **group,
-                "links": sorted(
-                    links, key=lambda link: link["model_key"] not in inherited
-                ),
-            }
-            fresh.difference_update(magnetic)
-    return fresh
 
 
 @torch.no_grad()
@@ -282,12 +247,8 @@ def compute_native_spin_input_stats(
         descriptor = model.get_descriptor()
         if not isinstance(descriptor, DescrptDPA4C) or descriptor.spin is None:
             continue
-        owner = model.atomic_model
-        sampler = owner._make_wrapped_sampler(sample)
-        if not hasattr(owner, "descriptor"):
-            (learned,) = learned_parts(model).values()
-            sampler, _ = owner.child_stat_sampler(learned, sampler)
-            sampler = learned._make_wrapped_sampler(sampler)
+        (learned,) = learned_parts(model).values()
+        sampler = model.atomic_model.prepare_stat_sampler(sample, learned)
         groups.setdefault(id(descriptor.spin.spin_reference), []).append(
             (descriptor, sampler(), probability)
         )
@@ -344,8 +305,9 @@ def _expanded_dpa4_state(
             ni, folded = target_weight.shape
             nf = module.n_focus
             no = folded // nf
-            _check_shape(name, (ni, nf * 2 * no), weight.shape)
-            expanded[f"descriptor.{name}.weight_m.{index}"] = (
+            key = f"descriptor.{name}.weight_m.{index}"
+            _check_shape(key, (ni, nf * 2 * no), weight.shape, side="source")
+            expanded[key] = (
                 weight.reshape(ni, nf, 2 * no)[:, :, :no]
                 .reshape(ni, folded)
                 .detach()
@@ -524,11 +486,17 @@ def _validate_fitting_networks(
         )
 
 
-def _check_shape(key: str, expected: tuple[int, ...], actual: tuple[int, ...]) -> None:
+def _check_shape(
+    key: str,
+    expected: tuple[int, ...],
+    actual: tuple[int, ...],
+    *,
+    side: str = "target",
+) -> None:
     if actual != expected:
         raise ValueError(
-            f"Incompatible spin-free transfer for {key}: "
-            f"expected target shape {tuple(expected)}, got {tuple(actual)}."
+            f"Incompatible spin-free transfer for {key}. "
+            f"Expected {side} shape {tuple(expected)}, got {tuple(actual)}."
         )
 
 

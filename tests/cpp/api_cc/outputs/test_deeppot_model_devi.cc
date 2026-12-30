@@ -19,7 +19,8 @@ void check_statistics(deepmd::DeepPot (&members)[2],
                       double tolerance) {
   deepmd_test::PairOutput<T> out;
   ASSERT_NO_FATAL_FAILURE(deepmd_test::check_pair<deepmd::InputNlist>(
-      members, ensemble, deepmd_test::parameter_frame<T>(), out, tolerance));
+      members, ensemble, deepmd_test::universal::parameter_frame<T>(), out,
+      tolerance));
   std::vector<T> mean, deviation;
   ensemble.compute_avg(mean, out.sites);
   ensemble.compute_std_e(deviation, mean, out.sites);
@@ -77,11 +78,72 @@ TEST(DeepPotModelDevi, frame_and_atom_parameters) {
   reference.load(DP_TEST_MODELS "/model_devi.expected");
   check_statistics<double>(members, ensemble, reference, 1e-7);
   check_statistics<float>(members, ensemble, reference, 1e-4);
+
+  double energy = 3;
+  std::vector<double> result{4};
+  EXPECT_THROW(ensemble.compute_avg(energy, {1.}), deepmd::deepmd_exception);
+  EXPECT_THROW(ensemble.compute_avg(result, {{1.}, {}}),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(ensemble.compute_std(result, {1.}, {{1.}, {1.}}, 0),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(ensemble.compute_relative_std(result, {1., 2.}, 0.1, 1),
+               deepmd::deepmd_exception);
+  EXPECT_EQ(energy, 3);
+  EXPECT_EQ(result, (std::vector<double>{4}));
+  ensemble.compute_avg(result, {{}, {}});
+  EXPECT_TRUE(result.empty());
 }
 
 TEST(DeepSpinModelDevi, model_order_and_atomic_virials) {
   deepmd_test::check_spin_ensemble<deepmd::DeepSpin, deepmd::DeepSpinModelDevi>(
       1e-6, 1e-1);
+}
+
+TEST(DeepPotModelDevi, base_assignment_tracks_members_and_rejects_mismatch) {
+  const std::vector<std::string> pot_paths = {
+      DP_TEST_MODELS "/model_devi_md0.pt2",
+      DP_TEST_MODELS "/model_devi_md1.pt2"};
+  const std::vector<std::string> spin_paths = {DP_TEST_MODELS
+                                               "/deeppot_dpa_spin.pt2"};
+  deepmd::DeepPotModelDevi source(pot_paths);
+  deepmd::DeepPotModelDevi target;
+  static_cast<deepmd::DeepBaseModelDevi&>(target) = source;
+  EXPECT_EQ(target.dim_fparam(), 1);
+  EXPECT_EQ(target.dim_chg_spin(), 0);
+  EXPECT_FALSE(target.has_long_range());
+
+  const auto frame = deepmd_test::universal::parameter_frame<double>();
+  std::vector<double> ref_ener, ener;
+  std::vector<std::vector<double>> ref_force, ref_virial, force, virial;
+  source.compute(ref_ener, ref_force, ref_virial, frame.coord, frame.types,
+                 frame.box, frame.fparam, frame.aparam);
+  target.compute(ener, force, virial, frame.coord, frame.types, frame.box,
+                 frame.fparam, frame.aparam);
+  ASSERT_EQ(ener.size(), ref_ener.size());
+  for (std::size_t i = 0; i < ref_ener.size(); ++i) {
+    EXPECT_DOUBLE_EQ(ener[i], ref_ener[i]);
+  }
+
+  deepmd::DeepPotModelDevi empty;
+  static_cast<deepmd::DeepBaseModelDevi&>(target) = empty;
+  EXPECT_EQ(target.dim_chg_spin(), 0);
+  EXPECT_FALSE(target.has_long_range());
+  EXPECT_THROW(target.compute(ener, force, virial, frame.coord, frame.types,
+                              frame.box, frame.fparam, frame.aparam),
+               deepmd::deepmd_exception);
+
+  deepmd::DeepSpinModelDevi spin_ensemble(spin_paths);
+  static_cast<deepmd::DeepBaseModelDevi&>(spin_ensemble) = source;
+  EXPECT_THROW(spin_ensemble.dim_chg_spin(), deepmd::deepmd_exception);
+  EXPECT_THROW(spin_ensemble.get_use_spin(), deepmd::deepmd_exception);
+
+  deepmd::DeepSpinModelDevi fresh_spin(spin_paths);
+  static_cast<deepmd::DeepBaseModelDevi&>(target) = fresh_spin;
+  EXPECT_THROW(target.dim_chg_spin(), deepmd::deepmd_exception);
+  EXPECT_THROW(target.has_long_range(), deepmd::deepmd_exception);
+  EXPECT_THROW(target.compute(ener, force, virial, frame.coord, frame.types,
+                              frame.box, frame.fparam, frame.aparam),
+               deepmd::deepmd_exception);
 }
 
 }  // namespace

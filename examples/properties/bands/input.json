@@ -8,7 +8,6 @@
       "O"
     ],
     "descriptor": {
-      "use_amp": false,
       "seed": 1
     },
     "fitting_net": {

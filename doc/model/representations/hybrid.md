@@ -10,9 +10,11 @@ Follow the [water training task](../selection/overview.md#run-a-model-example) f
 | [SE-A](se-e2-a.md)      | 4 Å    | $16\times 4=64$ radial and angular features |
 | [SE-R](se-e2-r.md)      | 6 Å    | 16 radial features                          |
 
-Each component uses the model's type order. Set its cutoff, [neighbor counts](../selection/neighbors.md), exclusions and any supported type embedding independently.
-You can repeat a descriptor type with different parameters.
+Each component uses the model's type order. You can repeat a descriptor type with different cutoffs, exclusions or type embeddings.
 The largest cutoff determines how far the model must search.
+
+If one component requires a full neighborhood, every component must require one. For example, DPA4C cannot be combined with SE-A.
+In a bounded hybrid, check the [neighbor capacities](../selection/neighbors.md) of every component that selects neighbors, including `sel` for [DPA-1](dpa1.md#neighbor-selection).
 
 The output concatenates feature columns in list order {cite:p}`Zhang_JChemPhys_2022_v156_p124107`,
 

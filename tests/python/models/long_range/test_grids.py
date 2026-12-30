@@ -2,6 +2,7 @@
 """Reciprocal grids, mesh interpolation and their serialized settings."""
 
 import itertools
+import warnings
 
 import numpy as np
 import pytest
@@ -39,11 +40,13 @@ from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
     empty_k_grid,
 )
 
+from ....cases.data.long_range import (
+    _periodic_case,
+)
 from .reference import (
     _cells,
     _kspace_reference,
     _long_range,
-    _periodic_case,
 )
 
 pytestmark = pytest.mark.cpu_ci
@@ -152,7 +155,7 @@ def test_build_topologies_periodic_branching() -> None:
         names, coord, n_node, None, atype=atype, pair_excl=pair_excl
     )
     assert 0 < excluded[ALL_PAIRS].mask.sum() < without_box[ALL_PAIRS].mask.sum()
-    with pytest.raises(ValueError, match="no volume"):
+    with pytest.raises(ValueError, match="nearly singular"):
         build_topologies(
             names, coord, n_node, np.zeros((1, 9)), atype=atype, topology_params=params
         )
@@ -177,7 +180,8 @@ def test_build_k_grid_pads_the_rows_of_the_frames() -> None:
         np.testing.assert_allclose(
             vec[: counts[f]], single.vec[0].reshape(-1, 3)[: counts[f]]
         )
-        assert np.all(vec[counts[f] :] == [1e-6, 0.0, 0.0])
+        guard = np.linalg.norm(vec[~mask], axis=-1)
+        assert np.all(np.isfinite(guard) & (guard > 0))
     np.testing.assert_array_equal(grid.slot, [[0, 1, 2, -1, -1], [3, 4, 5, 6, 7]])
 
 
@@ -247,8 +251,9 @@ def test_enumerate_k_grid_bounds() -> None:
         (n0, n1, 0) for n0 in range(-2, 3) for n1 in range(-1, 2) if (n0, n1) != (0, 0)
     ]
     np.testing.assert_array_equal(n_grid, np.asarray(expected, dtype=np.int64))
-    with pytest.raises(ValueError, match="bounds"):
-        enumerate_k_grid_bounds([1, -1, 0])
+    for bounds in ([1, -1, 0], [-0.9, 1.1, 2]):
+        with pytest.raises(ValueError, match="bounds"):
+            enumerate_k_grid_bounds(bounds)
 
 
 def test_fixed_k_grid_matches_ragged_enumeration() -> None:
@@ -270,6 +275,15 @@ def test_fixed_k_grid_matches_ragged_enumeration() -> None:
     # The smaller cell masks more points of the shared grid.
     assert fixed.mask[0].sum() < fixed.mask[1].sum()
     np.testing.assert_allclose(fixed.volume, np.abs(np.linalg.det(box)), rtol=1e-12)
+
+    # The first excluded plane is outside the cutoff, even though a ceiling
+    # on the continuous bound gives four.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        complete = build_fixed_k_grid(
+            10 * np.eye(3)[None], [3, 3, 3], k_max, np.zeros((1, 3)), np.array([1])
+        )
+    assert complete.mask.sum() == 146
 
     # The same integer bounds truncate a larger cell or a wider spectrum.
     with pytest.warns(UserWarning, match="truncated"):
@@ -301,8 +315,9 @@ def test_grid_configuration() -> None:
         _long_range(periodic=True, k_grid_mode="ragged", k_grid_bounds=[3, 3, 3])
     with pytest.raises(ValueError, match="non-negative"):
         _long_range(periodic=True, k_grid_mode="fixed", k_grid_bounds=[0, 0, 0])
-    with pytest.raises(ValueError, match="pme_order"):
-        _long_range(periodic=True, pme_order=1)
+    for order in (1, 2.9):
+        with pytest.raises(ValueError, match="pme_order"):
+            _long_range(periodic=True, pme_order=order)
     with pytest.raises(ValueError, match="pme_spacing"):
         _long_range(periodic=True, pme_spacing=-1.0)
     # Explicit grids still deploy on a mesh.
@@ -313,24 +328,26 @@ def test_grid_configuration() -> None:
     assert fixed.mesh_spacing() == 1.0
 
 
+def _axis_maxima_cells() -> np.ndarray:
+    """A different cell supplies the maximum length along each axis."""
+    return np.array([np.diag(v) for v in ((16, 7, 8), (6, 14, 9), (8, 9, 12))], float)
+
+
 def test_fixed_k_grid_stats_size_the_grid() -> None:
-    """The data statistics size the grid by the largest sampled cell."""
+    """The grid covers all lattice vectors, including those of earlier batches."""
     long_range = _long_range(periodic=True, k_grid_mode="fixed")
     coord = np.zeros((9, 3))
     atype = np.zeros(9, dtype=np.int64)
-    with pytest.raises(ValueError, match="not sized yet"):
+    with pytest.raises(ValueError, match="compute_input_stats"):
         _module_topologies(long_range, coord, np.array([4, 5]), _cells(), atype)
-    with pytest.raises(ValueError, match="no simulation cell"):
+    with pytest.raises(ValueError, match="No sampled frame contains a cell"):
         long_range.compute_input_stats([{"coord": np.zeros((1, 3))}])
-    long_range.compute_input_stats(
-        [{"box": _cells()[:1].reshape(1, 9)}, {"box": _cells()}]
-    )
-    k_max = long_range.kernel.kspace_cutoff(long_range.kspace_tolerance)
-    expected = np.max(k_grid_bounds_of_cells(_cells(), k_max), axis=0)
+    box = _axis_maxima_cells()
+    long_range.compute_input_stats([{"box": box[:1].reshape(1, 9)}, {"box": box[1:]}])
+    # ceil(2 alpha sqrt(log(1 / tolerance)) * length / (2 pi)).
+    expected = np.array([7, 6, 5])
     np.testing.assert_array_equal(long_range.k_grid_bounds, expected)
-    topologies = _module_topologies(
-        long_range, coord, np.array([4, 5]), _cells(), atype
-    )
+    topologies = _module_topologies(long_range, coord, np.array([4, 5]), box[1:], atype)
     nk = np.prod(2 * expected + 1) - 1
     assert topologies["k_grid"].vec.shape == (2, -(-nk // K_BLOCK), K_BLOCK, 3)
     record = long_range.serialize()
@@ -356,29 +373,37 @@ def test_periodic_grid_defaults_and_legacy_record() -> None:
     assert legacy.frozen_k_max is None
 
 
-def test_decoupled_k_grid_ignores_kernel_drift() -> None:
+@pytest.mark.parametrize(
+    ("mode", "bounds", "alpha"),
+    [("ragged", None, 1.5), ("fixed", [5, 5, 5], 0.05)],
+)
+def test_decoupled_k_grid_ignores_kernel_drift(
+    mode: str, bounds: list[int] | None, alpha: float
+) -> None:
     """A decoupled grid keeps the initial cutoff across updates and reloads."""
     coord = np.random.default_rng(3).normal(size=(5, 3))
     atype = np.zeros(5, dtype=np.int64)
     n_node = np.array([5])
     box = np.eye(3)[None] * 8.0
 
-    decoupled = _long_range(periodic=True, k_grid_mode="ragged", decouple_k_grid=True)
-    coupled = _long_range(periodic=True, k_grid_mode="ragged")
+    decoupled = _long_range(
+        periodic=True, k_grid_mode=mode, k_grid_bounds=bounds, decouple_k_grid=True
+    )
     assert decoupled.frozen_k_max == pytest.approx(
         LESKernel(alpha=0.3).kspace_cutoff(1e-8)
     )
-    initial = _module_topologies(decoupled, coord, n_node, box, atype)["k_grid"]
-    reference = _module_topologies(coupled, coord, n_node, box, atype)["k_grid"]
-    np.testing.assert_array_equal(initial.vec, reference.vec)
-    # A larger alpha increases the cutoff of the coupled grid.
-    for module in (decoupled, coupled):
-        module.kernel.log_alpha = np.log(1.5)
-    drifted = _module_topologies(decoupled, coord, n_node, box, atype)["k_grid"]
-    moved = _module_topologies(coupled, coord, n_node, box, atype)["k_grid"]
+    initial = _module_topologies(decoupled, coord, n_node, box, atype)[K_GRID]
+    decoupled.kernel.log_alpha = np.log(alpha)
+    drifted = _module_topologies(decoupled, coord, n_node, box, atype)[K_GRID]
     np.testing.assert_array_equal(drifted.vec, initial.vec)
     np.testing.assert_array_equal(drifted.mask, initial.mask)
-    assert np.sum(moved.mask) > np.sum(initial.mask)
+    if mode == "ragged":
+        coupled = _long_range(periodic=True, k_grid_mode=mode)
+        reference = _module_topologies(coupled, coord, n_node, box, atype)[K_GRID]
+        np.testing.assert_array_equal(initial.vec, reference.vec)
+        coupled.kernel.log_alpha = np.log(alpha)
+        moved = _module_topologies(coupled, coord, n_node, box, atype)[K_GRID]
+        assert np.sum(moved.mask) > np.sum(initial.mask)
 
     # Restoring the drifted kernel preserves the original cutoff.
     record = decoupled.serialize()
@@ -393,33 +418,13 @@ def test_decoupled_k_grid_ignores_kernel_drift() -> None:
     np.testing.assert_array_equal(rebuilt.mask, initial.mask)
 
 
-def test_decoupled_fixed_grid_keeps_its_mask() -> None:
-    """The mask of a decoupled fixed grid ignores the kernel drift."""
-    coord = np.zeros((5, 3))
-    atype = np.zeros(5, dtype=np.int64)
-    n_node = np.array([5])
-    box = np.eye(3)[None] * 8.0
-
-    long_range = _long_range(
-        periodic=True,
-        k_grid_mode="fixed",
-        k_grid_bounds=[5, 5, 5],
-        decouple_k_grid=True,
-    )
-    before = _module_topologies(long_range, coord, n_node, box, atype)["k_grid"]
-    # A smaller alpha would tighten the coupled mask.
-    long_range.kernel.log_alpha = np.log(0.05)
-    after = _module_topologies(long_range, coord, n_node, box, atype)["k_grid"]
-    np.testing.assert_array_equal(after.mask, before.mask)
-    np.testing.assert_array_equal(after.vec, before.vec)
-
-
 def test_pme_mesh_grid_build_and_flatten() -> None:
     """The mesh grid packs the cells and the mesh, flags the frames and flattens."""
     coord = np.random.default_rng(1).normal(size=(4, 3))
     atype = np.array([0, 1, 1, 0])
     box = _cells()
-    params = {PME_MESH: {"spacing": 1.0}}
+    spacing = 0.66
+    params = {PME_MESH: {"spacing": spacing}}
     tops = build_topologies(
         ("all_pairs", PME_MESH),
         coord,
@@ -432,20 +437,36 @@ def test_pme_mesh_grid_build_and_flatten() -> None:
     np.testing.assert_array_equal(mesh.box, box)
     assert mesh.mask.shape == (2,) and mesh.mask.all()
     dims = tuple(m.shape[0] for m in (mesh.mode_1, mesh.mode_2, mesh.mode_3))
-    assert dims == mesh_dims_of_cells(box, 1.0)
+    assert dims == mesh_dims_of_cells(box, spacing)
+    # Distinct axis lengths distinguish mode_1, mode_2 and mode_3 during flattening.
+    assert len(set(dims)) == 3
     # Each axis lists its integer frequencies in FFT order.
-    n1 = dims[0]
-    expected = np.arange(n1, dtype=float)
-    np.testing.assert_array_equal(
-        mesh.mode_1, np.where(expected > n1 // 2, expected - n1, expected)
-    )
+    for mode, size in zip((mesh.mode_1, mesh.mode_2, mesh.mode_3), dims, strict=True):
+        expected = np.arange(size, dtype=float)
+        np.testing.assert_array_equal(
+            mode, np.where(expected > size // 2, expected - size, expected)
+        )
     assert tops["all_pairs"].index.shape[1] == 4  # guards only
+    fields = {
+        ALL_PAIRS: ("index", "vec", "mask"),
+        PME_MESH: (
+            "box",
+            "volume",
+            "coord",
+            "strain",
+            "mask",
+            "mode_1",
+            "mode_2",
+            "mode_3",
+        ),
+    }
     flat = flatten_topologies(tops)
-    assert len(flat) == 3 + 8
-    back = unflatten_topologies(("all_pairs", PME_MESH), flat)
-    np.testing.assert_array_equal(back[PME_MESH].box, box)
-    np.testing.assert_array_equal(back[PME_MESH].mask, mesh.mask)
-    np.testing.assert_array_equal(back[PME_MESH].mode_3, mesh.mode_3)
+    back = unflatten_topologies((ALL_PAIRS, PME_MESH), flat)
+    order = [(name, key) for name, keys in fields.items() for key in keys]
+    for item, (name, key) in zip(flat, order, strict=True):
+        original = getattr(tops[name], key)
+        np.testing.assert_array_equal(item, original)
+        np.testing.assert_array_equal(getattr(back[name], key), original)
     # Without a cell, only the direct pair sum contributes.
     tops_np = build_topologies(
         ("all_pairs", PME_MESH),
@@ -470,16 +491,15 @@ def test_pme_mesh_dims_resolve_every_cell() -> None:
                 size //= factor
         return size == 1
 
-    box = _cells()
-    longest = np.max(np.linalg.norm(box, axis=-1), axis=0)
+    box = _axis_maxima_cells()
     for spacing in (0.37, 0.5, 1.1):
         dims = mesh_dims_of_cells(box, spacing)
-        for size, length in zip(dims, longest, strict=True):
+        assert dims == mesh_dims_of_cells(box[::-1], spacing)
+        for size, length in zip(dims, (16, 14, 12), strict=True):
             assert size % 2 == 0 and size >= length / spacing and smooth(size)
             assert not any(
                 smooth(n) for n in range(2, size, 2) if n >= length / spacing
             )
-    assert mesh_dims_of_cells(box, 0.5) == mesh_dims_of_cells(box[1:], 0.5)
 
 
 def test_pme_energy_converges_to_direct_reference() -> None:

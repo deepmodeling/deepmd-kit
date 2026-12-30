@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <gtest/gtest.h>
 
-#include <algorithm>
-#include <iostream>
+#include <cmath>
+#include <numeric>
+#include <vector>
 
-#include "env_mat.h"
+#include "components.h"
+#include "energy_derivatives.h"
 #include "fmt_nlist.h"
-#include "neighbor_list.h"
 #include "pair_tab.h"
-#include "prod_env_mat.h"
+#include "periodic_neighbors.h"
 
-inline void _cum_sum(std::vector<int>& sec, const std::vector<int>& n_sel) {
-  sec.resize(n_sel.size() + 1);
-  sec[0] = 0;
-  for (int ii = 1; ii < sec.size(); ++ii) {
-    sec[ii] = sec[ii - 1] + n_sel[ii - 1];
-  }
-}
+namespace {
+
+struct Prediction {
+  std::vector<double> energy, force, virial;
+};
 
 class TestPairTab : public ::testing::Test {
  protected:
@@ -25,25 +24,6 @@ class TestPairTab : public ::testing::Test {
                               3.51,  2.51, 2.60, 4.27,  3.22, 1.56};
   std::vector<double> box = {13., 0., 0., 0., 13., 0., 0., 0., 13.};
   std::vector<int> atype = {0, 0, 1, 1, 1, 1};
-  std::vector<double> posi_cpy;
-  std::vector<int> atype_cpy;
-  int ntypes = 2;
-  int nloc, nall, nnei, ndescrpt;
-  std::vector<int> natoms;
-  double rc = 6;
-  double rc_smth = 0.8;
-  SimulationRegion<double> region;
-  std::vector<int> mapping, ncell, ngcell;
-  std::vector<int> sel_a = {5, 5};
-  std::vector<int> sel_r = {0, 0};
-  std::vector<int> sec_a, sec_r;
-  // std::vector<int> sec_a = {0, 5, 10};
-  // std::vector<int> sec_r = {0, 0, 0};
-  std::vector<int> nat_stt, ext_stt, ext_end;
-  std::vector<std::vector<int>> nlist_a_cpy, nlist_r_cpy;
-  std::vector<double> env, env_deriv, rij;
-  std::vector<int> nlist;
-  std::vector<int> fmt_nlist_a;
   std::vector<double> tab_info = {
       0.000000000000000000e+00,
       5.000000000000000000e-01,
@@ -209,659 +189,77 @@ class TestPairTab : public ::testing::Test {
       -0.6817885971798407, -0.5510062343672764, 0.0991809936197377,
   };
 
-  void SetUp() override { do_setup(); };
-  void do_setup() {
-    _cum_sum(sec_a, sel_a);
-    _cum_sum(sec_r, sel_r);
-    region.reinitBox(&box[0]);
-    copy_coord(posi_cpy, atype_cpy, mapping, ncell, ngcell, posi, atype, rc,
-               region);
-    nloc = posi.size() / 3;
-    nall = posi_cpy.size() / 3;
-    nnei = sec_a.back();
-    ndescrpt = nnei * 4;
-    natoms.resize(ntypes + 2, 0);
-    natoms[0] = nloc;
-    natoms[1] = nall;
-    for (int ii = 0; ii < nloc; ++ii) {
-      natoms[atype[ii] + 2]++;
-    }
-    nat_stt.resize(3);
-    ext_stt.resize(3);
-    ext_end.resize(3);
-    for (int dd = 0; dd < 3; ++dd) {
-      ext_stt[dd] = -ngcell[dd];
-      ext_end[dd] = ncell[dd] + ngcell[dd];
-    }
-    build_nlist(nlist_a_cpy, nlist_r_cpy, posi_cpy, nloc, rc, rc, nat_stt,
-                ncell, ext_stt, ext_end, region, ncell);
-    nlist.resize(static_cast<size_t>(nloc) * nnei);
-    env.resize(static_cast<size_t>(nloc) * ndescrpt);
-    env_deriv.resize(static_cast<size_t>(nloc) * ndescrpt * 3);
-    rij.resize(static_cast<size_t>(nloc) * nnei * 3);
-    for (int ii = 0; ii < nloc; ++ii) {
-      // format nlist and record
-      format_nlist_i_cpu<double>(fmt_nlist_a, posi_cpy, atype_cpy, ii,
-                                 nlist_a_cpy[ii], rc, sec_a);
-      for (int jj = 0; jj < nnei; ++jj) {
-        nlist[ii * nnei + jj] = fmt_nlist_a[jj];
-      }
-      std::vector<double> t_env, t_env_deriv, t_rij;
-      // compute env_mat and its deriv, record
-      deepmd::env_mat_a_cpu<double>(t_env, t_env_deriv, t_rij, posi_cpy,
-                                    atype_cpy, ii, fmt_nlist_a, sec_a, rc_smth,
-                                    rc);
-      for (int jj = 0; jj < ndescrpt; ++jj) {
-        env[ii * ndescrpt + jj] = t_env[jj];
-        for (int dd = 0; dd < 3; ++dd) {
-          env_deriv[ii * ndescrpt * 3 + jj * 3 + dd] = t_env_deriv[jj * 3 + dd];
+  Prediction evaluate(const std::vector<double>& coordinates,
+                      const std::vector<double>& cell,
+                      const std::vector<double>& scale) const {
+    constexpr double cutoff = 6.;
+    const deepmd_test::PeriodicNeighbors<double> frame(coordinates, atype, cell,
+                                                       cutoff);
+    const std::vector<int> sections = {0, 5, 10};
+    std::vector<int> slots, indices;
+    std::vector<double> rij;
+    for (int i = 0; i < frame.nloc; ++i) {
+      const int status =
+          format_nlist_i_cpu(slots, frame.coord, frame.types, i,
+                             frame.neighbors[i], cutoff, sections);
+      EXPECT_EQ(status, -1);
+      for (int j : slots) {
+        indices.push_back(j);
+        for (int d = 0; d < 3; ++d) {
+          rij.push_back(
+              j < 0 ? 0. : frame.coord[3 * j + d] - coordinates[3 * i + d]);
         }
       }
-      for (int jj = 0; jj < nnei * 3; ++jj) {
-        rij[ii * nnei * 3 + jj] = t_rij[jj];
+    }
+
+    const int counts[] = {frame.nloc, frame.nall, 2, 4};
+    std::vector<double> atomic(frame.nall * 9);
+    Prediction result;
+    result.energy.resize(frame.nloc);
+    result.force.resize(frame.nall * 3);
+    result.virial.resize(9);
+    deepmd::pair_tab_cpu(result.energy.data(), result.force.data(),
+                         atomic.data(), tab_info.data(), tab_data.data(),
+                         rij.data(), scale.data(), frame.types.data(),
+                         indices.data(), counts, {5, 5}, {0, 0});
+    for (int i = frame.nloc; i < frame.nall; ++i) {
+      for (int d = 0; d < 3; ++d) {
+        result.force[3 * frame.mapping[i] + d] += result.force[3 * i + d];
       }
     }
+    result.force.resize(frame.nloc * 3);
+    for (size_t i = 0; i < atomic.size(); ++i) {
+      result.virial[i % 9] += atomic[i];
+    }
+    return result;
   }
-  void TearDown() override {}
 };
 
-class TestPairTabTriBox : public TestPairTab {
- protected:
-  void SetUp() override {
-    box = std::vector<double>({13., 0.3, 0.1, 0., 13., 0.2, 0., 0., 13.});
-    do_setup();
-  }
-  void TearDown() override {}
-};
-
-TEST_F(TestPairTab, cpu) {
-  std::vector<double> energy(nloc);
-  std::vector<double> force(nall * 3);
-  std::vector<double> virial(nall * 9);
-  std::vector<double> scale(nloc, 1.0);
-
-  deepmd::pair_tab_cpu(&energy[0], &force[0], &virial[0], &tab_info[0],
-                       &tab_data[0], &rij[0], &scale[0], &atype_cpy[0],
-                       &nlist[0], &natoms[0], sel_a, sel_r);
-
-  EXPECT_EQ(energy.size(), expected_energy.size());
-  EXPECT_EQ(energy.size(), nloc);
-  for (int ii = 0; ii < nloc; ++ii) {
-    EXPECT_LT(fabs(energy[ii] - expected_energy[ii]), 1e-8);
-  }
-  // for (int ii = 0; ii < nloc; ++ii){
-  //   printf("%.16f, ", energy[ii]);
-  // }
-  // printf("\n");
-}
-
-// int make_inter_nlist(
-//     std::vector<int> &ilist,
-//     std::vector<int> &jrange,
-//     std::vector<int> &jlist,
-//     const int & nloc,
-//     const std::vector<std::vector<int>> & nlist_cpy)
-// {
-//   ilist.resize(nloc);
-//   jrange.resize(nloc+1);
-//   int tot_nnei = 0;
-//   int max_nbor_size = 0;
-//   for(int ii = 0; ii < nlist_cpy.size(); ++ii){
-//     tot_nnei += nlist_cpy[ii].size();
-//     if (nlist_cpy[ii].size() > max_nbor_size){
-//       max_nbor_size = nlist_cpy[ii].size();
-//     }
-//   }
-//   jlist.resize(tot_nnei);
-//   for (int ii = 0; ii < nloc; ++ii){
-//     ilist[ii] = ii;
-//     jrange[ii+1] = jrange[ii] + nlist_cpy[ii].size();
-//     int jj, cc;
-//     for (jj = jrange[ii], cc = 0; jj < jrange[ii+1]; ++jj, ++cc){
-//       jlist[jj] = nlist_cpy[ii][cc];
-//     }
-//   }
-//   return max_nbor_size;
-// }
-
-TEST_F(TestPairTab, cpu_f_num_deriv) {
-  std::vector<double> energy(nloc);
-  std::vector<double> force(nall * 3);
-  std::vector<double> virial(9, 0.);
-  std::vector<double> atom_virial(nall * 9);
-  std::vector<double> scale(nloc, 1.0);
-  deepmd::pair_tab_cpu(&energy[0], &force[0], &atom_virial[0], &tab_info[0],
-                       &tab_data[0], &rij[0], &scale[0], &atype_cpy[0],
-                       &nlist[0], &natoms[0], sel_a, sel_r);
-  for (int ii = nloc; ii < nall; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      int orig_idx = mapping[ii];
-      force[orig_idx * 3 + dd] += force[ii * 3 + dd];
+TEST_F(TestPairTab, atomic_energy_force_and_virial) {
+  const std::vector<double> unit(atype.size(), 1.);
+  const std::vector<double> weights = {0.3, 0.7, 0.2, 1.2, -0.5, 0.1};
+  for (bool tilted : {false, true}) {
+    SCOPED_TRACE(tilted);
+    if (tilted) {
+      box = {13., 0.3, 0.1, 0., 13., 0.2, 0., 0., 13.};
     }
-  }
-  for (int ii = 0; ii < nall; ++ii) {
-    for (int dd = 0; dd < 9; ++dd) {
-      virial[dd] += atom_virial[ii * 9 + dd];
+    const auto reference = evaluate(posi, box, unit).energy;
+    if (!tilted) {
+      deepmd_test::expect_components(reference, expected_energy, 1e-8);
     }
-  }
-  double hh = 1e-4;
-  for (int ii = 0; ii < nloc; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      std::vector<double> posi_0(posi);
-      std::vector<double> posi_1(posi);
-      posi_0[ii * 3 + dd] -= hh;
-      posi_1[ii * 3 + dd] += hh;
-      std::vector<double> posi_cpy_0, posi_cpy_1;
-      std::vector<int> atype_cpy_0, atype_cpy_1;
-      std::vector<int> t_mapping;
-      copy_coord(posi_cpy_0, atype_cpy_0, t_mapping, ncell, ngcell, posi_0,
-                 atype, rc, region);
-      copy_coord(posi_cpy_1, atype_cpy_1, t_mapping, ncell, ngcell, posi_1,
-                 atype, rc, region);
-      EXPECT_EQ(atype_cpy_0, atype_cpy_1);
-      for (int jj = 0; jj < atype_cpy_0.size(); ++jj) {
-        EXPECT_EQ(atype_cpy_0[jj], atype_cpy_1[jj]);
-      }
-      std::vector<std::vector<int>> nlist_cpy_0, nlist_cpy_1, t_nlist;
-      build_nlist(nlist_cpy_0, t_nlist, posi_cpy_0, nloc, rc, rc, nat_stt,
-                  ncell, ext_stt, ext_end, region, ncell);
-      build_nlist(nlist_cpy_1, t_nlist, posi_cpy_1, nloc, rc, rc, nat_stt,
-                  ncell, ext_stt, ext_end, region, ncell);
-      std::vector<int> ilist_0(nloc), numneigh_0(nloc), ilist_1(nloc),
-          numneigh_1(nloc);
-      ;
-      std::vector<int*> firstneigh_0(nloc), firstneigh_1(nloc);
-      deepmd::InputNlist inlist_0(nloc, &ilist_0[0], &numneigh_0[0],
-                                  &firstneigh_0[0]);
-      deepmd::InputNlist inlist_1(nloc, &ilist_1[0], &numneigh_1[0],
-                                  &firstneigh_1[0]);
-      convert_nlist(inlist_0, nlist_cpy_0);
-      convert_nlist(inlist_1, nlist_cpy_1);
-      int max_nnei_0 = max_numneigh(inlist_0);
-      int max_nnei_1 = max_numneigh(inlist_1);
-      EXPECT_EQ(max_nnei_0, max_nnei_1);
-      std::vector<double> t_em(nloc * ndescrpt),
-          t_em_deriv(nloc * ndescrpt * 3);
-      std::vector<double> rij_0(nloc * nnei * 3), rij_1(nloc * nnei * 3);
-      std::vector<int> nlist_0(nloc * nnei), nlist_1(nloc * nnei);
-      std::vector<double> avg(ntypes * ndescrpt, 0);
-      std::vector<double> std(ntypes * ndescrpt, 1);
-      deepmd::prod_env_mat_a_cpu(&t_em[0], &t_em_deriv[0], &rij_0[0],
-                                 &nlist_0[0], &posi_cpy_0[0], &atype_cpy_0[0],
-                                 inlist_0, max_nnei_0, &avg[0], &std[0], nloc,
-                                 nall, rc, rc_smth, sec_a);
-      deepmd::prod_env_mat_a_cpu(&t_em[0], &t_em_deriv[0], &rij_1[0],
-                                 &nlist_1[0], &posi_cpy_1[0], &atype_cpy_1[0],
-                                 inlist_1, max_nnei_1, &avg[0], &std[0], nloc,
-                                 nall, rc, rc_smth, sec_a);
-      std::vector<double> energy_0(nloc), energy_1(nloc);
-      std::vector<double> t_force(nall * 3), t_virial(nall * 9);
-      deepmd::pair_tab_cpu(&energy_0[0], &t_force[0], &t_virial[0],
-                           &tab_info[0], &tab_data[0], &rij_0[0], &scale[0],
-                           &atype_cpy_0[0], &nlist_0[0], &natoms[0], sel_a,
-                           sel_r);
-      deepmd::pair_tab_cpu(&energy_1[0], &t_force[0], &t_virial[0],
-                           &tab_info[0], &tab_data[0], &rij_1[0], &scale[0],
-                           &atype_cpy_1[0], &nlist_1[0], &natoms[0], sel_a,
-                           sel_r);
-      double tot_e_0(0), tot_e_1(0);
-      for (int ii = 0; ii < nloc; ++ii) {
-        tot_e_0 += energy_0[ii];
-        tot_e_1 += energy_1[ii];
-      }
-      double num_deriv = -(tot_e_1 - tot_e_0) / (2. * hh);
-      double ana_deriv = force[ii * 3 + dd];
-      EXPECT_LT(fabs(num_deriv - ana_deriv), 1e-8);
+    EXPECT_EQ(evaluate(posi, box, weights).energy, reference);
+    for (const auto& scale : {unit, weights}) {
+      auto energy = [&](const auto& coords, const auto& cell, auto& force,
+                        auto& virial) {
+        const auto result = evaluate(coords, cell, scale);
+        force = result.force;
+        virial = result.virial;
+        return std::inner_product(result.energy.begin(), result.energy.end(),
+                                  scale.begin(), 0.);
+      };
+      deepmd_test::check_derivatives(posi, box, energy, 1e-8, 1e-4);
     }
   }
 }
 
-TEST_F(TestPairTab, cpu_f_num_deriv_scale) {
-  double new_scale = 0.3;
-  std::vector<double> energy(nloc);
-  std::vector<double> force(nall * 3);
-  std::vector<double> virial(9, 0.);
-  std::vector<double> atom_virial(nall * 9);
-  std::vector<double> scale(nloc, new_scale);
-  deepmd::pair_tab_cpu(&energy[0], &force[0], &atom_virial[0], &tab_info[0],
-                       &tab_data[0], &rij[0], &scale[0], &atype_cpy[0],
-                       &nlist[0], &natoms[0], sel_a, sel_r);
-  for (int ii = nloc; ii < nall; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      int orig_idx = mapping[ii];
-      force[orig_idx * 3 + dd] += force[ii * 3 + dd];
-    }
-  }
-  for (int ii = 0; ii < nall; ++ii) {
-    for (int dd = 0; dd < 9; ++dd) {
-      virial[dd] += atom_virial[ii * 9 + dd];
-    }
-  }
-  double hh = 1e-4;
-  for (int ii = 0; ii < nloc; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      std::vector<double> posi_0(posi);
-      std::vector<double> posi_1(posi);
-      posi_0[ii * 3 + dd] -= hh;
-      posi_1[ii * 3 + dd] += hh;
-      std::vector<double> posi_cpy_0, posi_cpy_1;
-      std::vector<int> atype_cpy_0, atype_cpy_1;
-      std::vector<int> t_mapping;
-      copy_coord(posi_cpy_0, atype_cpy_0, t_mapping, ncell, ngcell, posi_0,
-                 atype, rc, region);
-      copy_coord(posi_cpy_1, atype_cpy_1, t_mapping, ncell, ngcell, posi_1,
-                 atype, rc, region);
-      EXPECT_EQ(atype_cpy_0, atype_cpy_1);
-      for (int jj = 0; jj < atype_cpy_0.size(); ++jj) {
-        EXPECT_EQ(atype_cpy_0[jj], atype_cpy_1[jj]);
-      }
-      std::vector<std::vector<int>> nlist_cpy_0, nlist_cpy_1, t_nlist;
-      build_nlist(nlist_cpy_0, t_nlist, posi_cpy_0, nloc, rc, rc, nat_stt,
-                  ncell, ext_stt, ext_end, region, ncell);
-      build_nlist(nlist_cpy_1, t_nlist, posi_cpy_1, nloc, rc, rc, nat_stt,
-                  ncell, ext_stt, ext_end, region, ncell);
-      std::vector<int> ilist_0(nloc), numneigh_0(nloc), ilist_1(nloc),
-          numneigh_1(nloc);
-      ;
-      std::vector<int*> firstneigh_0(nloc), firstneigh_1(nloc);
-      deepmd::InputNlist inlist_0(nloc, &ilist_0[0], &numneigh_0[0],
-                                  &firstneigh_0[0]);
-      deepmd::InputNlist inlist_1(nloc, &ilist_1[0], &numneigh_1[0],
-                                  &firstneigh_1[0]);
-      convert_nlist(inlist_0, nlist_cpy_0);
-      convert_nlist(inlist_1, nlist_cpy_1);
-      int max_nnei_0 = max_numneigh(inlist_0);
-      int max_nnei_1 = max_numneigh(inlist_1);
-      EXPECT_EQ(max_nnei_0, max_nnei_1);
-      std::vector<double> t_em(nloc * ndescrpt),
-          t_em_deriv(nloc * ndescrpt * 3);
-      std::vector<double> rij_0(nloc * nnei * 3), rij_1(nloc * nnei * 3);
-      std::vector<int> nlist_0(nloc * nnei), nlist_1(nloc * nnei);
-      std::vector<double> avg(ntypes * ndescrpt, 0);
-      std::vector<double> std(ntypes * ndescrpt, 1);
-      deepmd::prod_env_mat_a_cpu(&t_em[0], &t_em_deriv[0], &rij_0[0],
-                                 &nlist_0[0], &posi_cpy_0[0], &atype_cpy_0[0],
-                                 inlist_0, max_nnei_0, &avg[0], &std[0], nloc,
-                                 nall, rc, rc_smth, sec_a);
-      deepmd::prod_env_mat_a_cpu(&t_em[0], &t_em_deriv[0], &rij_1[0],
-                                 &nlist_1[0], &posi_cpy_1[0], &atype_cpy_1[0],
-                                 inlist_1, max_nnei_1, &avg[0], &std[0], nloc,
-                                 nall, rc, rc_smth, sec_a);
-      std::vector<double> energy_0(nloc), energy_1(nloc);
-      std::vector<double> t_force(nall * 3), t_virial(nall * 9);
-      deepmd::pair_tab_cpu(&energy_0[0], &t_force[0], &t_virial[0],
-                           &tab_info[0], &tab_data[0], &rij_0[0], &scale[0],
-                           &atype_cpy_0[0], &nlist_0[0], &natoms[0], sel_a,
-                           sel_r);
-      deepmd::pair_tab_cpu(&energy_1[0], &t_force[0], &t_virial[0],
-                           &tab_info[0], &tab_data[0], &rij_1[0], &scale[0],
-                           &atype_cpy_1[0], &nlist_1[0], &natoms[0], sel_a,
-                           sel_r);
-      double tot_e_0(0), tot_e_1(0);
-      for (int ii = 0; ii < nloc; ++ii) {
-        tot_e_0 += energy_0[ii];
-        tot_e_1 += energy_1[ii];
-      }
-      double num_deriv = -(tot_e_1 - tot_e_0) / (2. * hh);
-      double ana_deriv = force[ii * 3 + dd];
-      EXPECT_LT(fabs(new_scale * num_deriv - ana_deriv), 1e-8);
-    }
-  }
-}
-
-TEST_F(TestPairTab, cpu_v_num_deriv) {
-  std::vector<double> energy(nloc);
-  std::vector<double> force(nall * 3);
-  std::vector<double> virial(9, 0.);
-  std::vector<double> atom_virial(nall * 9);
-  std::vector<double> scale(nloc, 1.0);
-  deepmd::pair_tab_cpu(&energy[0], &force[0], &atom_virial[0], &tab_info[0],
-                       &tab_data[0], &rij[0], &scale[0], &atype_cpy[0],
-                       &nlist[0], &natoms[0], sel_a, sel_r);
-  for (int ii = nloc; ii < nall; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      int orig_idx = mapping[ii];
-      force[orig_idx * 3 + dd] += force[ii * 3 + dd];
-    }
-  }
-  for (int ii = 0; ii < nall; ++ii) {
-    for (int dd = 0; dd < 9; ++dd) {
-      virial[dd] += atom_virial[ii * 9 + dd];
-    }
-  }
-  double hh = 1e-4;
-  std::vector<double> num_deriv(9);
-  for (int dd0 = 0; dd0 < 3; ++dd0) {
-    for (int dd1 = 0; dd1 < 3; ++dd1) {
-      std::vector<double> box_0(9);
-      std::vector<double> box_1(9);
-      std::copy(box.begin(), box.end(), box_0.begin());
-      std::copy(box.begin(), box.end(), box_1.begin());
-      box_0[dd0 * 3 + dd1] -= hh;
-      box_1[dd0 * 3 + dd1] += hh;
-      SimulationRegion<double> region_0, region_1;
-      region_0.reinitBox(&box_0[0]);
-      region_1.reinitBox(&box_1[0]);
-      std::vector<double> posi_0(nloc * 3), posi_1(nloc * 3);
-      for (int jj = 0; jj < nloc; ++jj) {
-        double ci[3], co[3];
-        region.phys2Inter(ci, &posi[jj * 3]);
-        region_0.inter2Phys(co, ci);
-        std::copy(co, co + 3, posi_0.begin() + jj * 3);
-        region_1.inter2Phys(co, ci);
-        std::copy(co, co + 3, posi_1.begin() + jj * 3);
-      }
-      std::vector<double> posi_cpy_0, posi_cpy_1;
-      std::vector<int> atype_cpy_0, atype_cpy_1;
-      std::vector<int> t_mapping;
-      copy_coord(posi_cpy_0, atype_cpy_0, t_mapping, ncell, ngcell, posi_0,
-                 atype, rc, region_0);
-      copy_coord(posi_cpy_1, atype_cpy_1, t_mapping, ncell, ngcell, posi_1,
-                 atype, rc, region_1);
-      EXPECT_EQ(atype_cpy_0, atype_cpy_1);
-      for (int jj = 0; jj < atype_cpy_0.size(); ++jj) {
-        EXPECT_EQ(atype_cpy_0[jj], atype_cpy_1[jj]);
-      }
-      std::vector<std::vector<int>> nlist_cpy_0, nlist_cpy_1, t_nlist;
-      build_nlist(nlist_cpy_0, t_nlist, posi_cpy_0, nloc, rc, rc, nat_stt,
-                  ncell, ext_stt, ext_end, region_0, ncell);
-      build_nlist(nlist_cpy_1, t_nlist, posi_cpy_1, nloc, rc, rc, nat_stt,
-                  ncell, ext_stt, ext_end, region_1, ncell);
-      std::vector<int> ilist_0(nloc), numneigh_0(nloc), ilist_1(nloc),
-          numneigh_1(nloc);
-      ;
-      std::vector<int*> firstneigh_0(nloc), firstneigh_1(nloc);
-      deepmd::InputNlist inlist_0(nloc, &ilist_0[0], &numneigh_0[0],
-                                  &firstneigh_0[0]);
-      deepmd::InputNlist inlist_1(nloc, &ilist_1[0], &numneigh_1[0],
-                                  &firstneigh_1[0]);
-      convert_nlist(inlist_0, nlist_cpy_0);
-      convert_nlist(inlist_1, nlist_cpy_1);
-      int max_nnei_0 = max_numneigh(inlist_0);
-      int max_nnei_1 = max_numneigh(inlist_1);
-      EXPECT_EQ(max_nnei_0, max_nnei_1);
-      std::vector<double> t_em(nloc * ndescrpt),
-          t_em_deriv(nloc * ndescrpt * 3);
-      std::vector<double> rij_0(nloc * nnei * 3), rij_1(nloc * nnei * 3);
-      std::vector<int> nlist_0(nloc * nnei), nlist_1(nloc * nnei);
-      std::vector<double> avg(ntypes * ndescrpt, 0);
-      std::vector<double> std(ntypes * ndescrpt, 1);
-      deepmd::prod_env_mat_a_cpu(&t_em[0], &t_em_deriv[0], &rij_0[0],
-                                 &nlist_0[0], &posi_cpy_0[0], &atype_cpy_0[0],
-                                 inlist_0, max_nnei_0, &avg[0], &std[0], nloc,
-                                 nall, rc, rc_smth, sec_a);
-      deepmd::prod_env_mat_a_cpu(&t_em[0], &t_em_deriv[0], &rij_1[0],
-                                 &nlist_1[0], &posi_cpy_1[0], &atype_cpy_1[0],
-                                 inlist_1, max_nnei_1, &avg[0], &std[0], nloc,
-                                 nall, rc, rc_smth, sec_a);
-      std::vector<double> energy_0(nloc), energy_1(nloc);
-      std::vector<double> t_force(nall * 3), t_virial(nall * 9);
-      deepmd::pair_tab_cpu(&energy_0[0], &t_force[0], &t_virial[0],
-                           &tab_info[0], &tab_data[0], &rij_0[0], &scale[0],
-                           &atype_cpy_0[0], &nlist_0[0], &natoms[0], sel_a,
-                           sel_r);
-      deepmd::pair_tab_cpu(&energy_1[0], &t_force[0], &t_virial[0],
-                           &tab_info[0], &tab_data[0], &rij_1[0], &scale[0],
-                           &atype_cpy_1[0], &nlist_1[0], &natoms[0], sel_a,
-                           sel_r);
-      double tot_e_0(0), tot_e_1(0);
-      for (int ii = 0; ii < nloc; ++ii) {
-        tot_e_0 += energy_0[ii];
-        tot_e_1 += energy_1[ii];
-      }
-      num_deriv[dd0 * 3 + dd1] = -(tot_e_1 - tot_e_0) / (2. * hh);
-      // std::cout << num_deriv[dd0*3+dd1] << std::endl;
-    }
-  }
-  std::vector<double> num_vir(9, 0);
-  for (int dd0 = 0; dd0 < 3; ++dd0) {
-    for (int dd1 = 0; dd1 < 3; ++dd1) {
-      num_vir[dd0 * 3 + dd1] = 0;
-      for (int dd = 0; dd < 3; ++dd) {
-        num_vir[dd0 * 3 + dd1] += num_deriv[dd * 3 + dd0] * box[dd * 3 + dd1];
-      }
-      // std::cout << num_vir[dd0*3+dd1] << " " << virial[dd0*3+dd1] <<
-      // std::endl;
-      EXPECT_LT(fabs(num_vir[dd0 * 3 + dd1] - virial[dd0 * 3 + dd1]), 1e-8);
-    }
-  }
-}
-
-TEST_F(TestPairTab, cpu_v_num_deriv_scale) {
-  double new_scale = 0.3;
-  std::vector<double> energy(nloc);
-  std::vector<double> force(nall * 3);
-  std::vector<double> virial(9, 0.);
-  std::vector<double> atom_virial(nall * 9);
-  std::vector<double> scale(nloc, new_scale);
-  deepmd::pair_tab_cpu(&energy[0], &force[0], &atom_virial[0], &tab_info[0],
-                       &tab_data[0], &rij[0], &scale[0], &atype_cpy[0],
-                       &nlist[0], &natoms[0], sel_a, sel_r);
-  for (int ii = nloc; ii < nall; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      int orig_idx = mapping[ii];
-      force[orig_idx * 3 + dd] += force[ii * 3 + dd];
-    }
-  }
-  for (int ii = 0; ii < nall; ++ii) {
-    for (int dd = 0; dd < 9; ++dd) {
-      virial[dd] += atom_virial[ii * 9 + dd];
-    }
-  }
-  double hh = 1e-4;
-  std::vector<double> num_deriv(9);
-  for (int dd0 = 0; dd0 < 3; ++dd0) {
-    for (int dd1 = 0; dd1 < 3; ++dd1) {
-      std::vector<double> box_0(9);
-      std::vector<double> box_1(9);
-      std::copy(box.begin(), box.end(), box_0.begin());
-      std::copy(box.begin(), box.end(), box_1.begin());
-      box_0[dd0 * 3 + dd1] -= hh;
-      box_1[dd0 * 3 + dd1] += hh;
-      SimulationRegion<double> region_0, region_1;
-      region_0.reinitBox(&box_0[0]);
-      region_1.reinitBox(&box_1[0]);
-      std::vector<double> posi_0(nloc * 3), posi_1(nloc * 3);
-      for (int jj = 0; jj < nloc; ++jj) {
-        double ci[3], co[3];
-        region.phys2Inter(ci, &posi[jj * 3]);
-        region_0.inter2Phys(co, ci);
-        std::copy(co, co + 3, posi_0.begin() + jj * 3);
-        region_1.inter2Phys(co, ci);
-        std::copy(co, co + 3, posi_1.begin() + jj * 3);
-      }
-      std::vector<double> posi_cpy_0, posi_cpy_1;
-      std::vector<int> atype_cpy_0, atype_cpy_1;
-      std::vector<int> t_mapping;
-      copy_coord(posi_cpy_0, atype_cpy_0, t_mapping, ncell, ngcell, posi_0,
-                 atype, rc, region_0);
-      copy_coord(posi_cpy_1, atype_cpy_1, t_mapping, ncell, ngcell, posi_1,
-                 atype, rc, region_1);
-      EXPECT_EQ(atype_cpy_0, atype_cpy_1);
-      for (int jj = 0; jj < atype_cpy_0.size(); ++jj) {
-        EXPECT_EQ(atype_cpy_0[jj], atype_cpy_1[jj]);
-      }
-      std::vector<std::vector<int>> nlist_cpy_0, nlist_cpy_1, t_nlist;
-      build_nlist(nlist_cpy_0, t_nlist, posi_cpy_0, nloc, rc, rc, nat_stt,
-                  ncell, ext_stt, ext_end, region_0, ncell);
-      build_nlist(nlist_cpy_1, t_nlist, posi_cpy_1, nloc, rc, rc, nat_stt,
-                  ncell, ext_stt, ext_end, region_1, ncell);
-      std::vector<int> ilist_0(nloc), numneigh_0(nloc), ilist_1(nloc),
-          numneigh_1(nloc);
-      ;
-      std::vector<int*> firstneigh_0(nloc), firstneigh_1(nloc);
-      deepmd::InputNlist inlist_0(nloc, &ilist_0[0], &numneigh_0[0],
-                                  &firstneigh_0[0]);
-      deepmd::InputNlist inlist_1(nloc, &ilist_1[0], &numneigh_1[0],
-                                  &firstneigh_1[0]);
-      convert_nlist(inlist_0, nlist_cpy_0);
-      convert_nlist(inlist_1, nlist_cpy_1);
-      int max_nnei_0 = max_numneigh(inlist_0);
-      int max_nnei_1 = max_numneigh(inlist_1);
-      EXPECT_EQ(max_nnei_0, max_nnei_1);
-      std::vector<double> t_em(nloc * ndescrpt),
-          t_em_deriv(nloc * ndescrpt * 3);
-      std::vector<double> rij_0(nloc * nnei * 3), rij_1(nloc * nnei * 3);
-      std::vector<int> nlist_0(nloc * nnei), nlist_1(nloc * nnei);
-      std::vector<double> avg(ntypes * ndescrpt, 0);
-      std::vector<double> std(ntypes * ndescrpt, 1);
-      deepmd::prod_env_mat_a_cpu(&t_em[0], &t_em_deriv[0], &rij_0[0],
-                                 &nlist_0[0], &posi_cpy_0[0], &atype_cpy_0[0],
-                                 inlist_0, max_nnei_0, &avg[0], &std[0], nloc,
-                                 nall, rc, rc_smth, sec_a);
-      deepmd::prod_env_mat_a_cpu(&t_em[0], &t_em_deriv[0], &rij_1[0],
-                                 &nlist_1[0], &posi_cpy_1[0], &atype_cpy_1[0],
-                                 inlist_1, max_nnei_1, &avg[0], &std[0], nloc,
-                                 nall, rc, rc_smth, sec_a);
-      std::vector<double> energy_0(nloc), energy_1(nloc);
-      std::vector<double> t_force(nall * 3), t_virial(nall * 9);
-      deepmd::pair_tab_cpu(&energy_0[0], &t_force[0], &t_virial[0],
-                           &tab_info[0], &tab_data[0], &rij_0[0], &scale[0],
-                           &atype_cpy_0[0], &nlist_0[0], &natoms[0], sel_a,
-                           sel_r);
-      deepmd::pair_tab_cpu(&energy_1[0], &t_force[0], &t_virial[0],
-                           &tab_info[0], &tab_data[0], &rij_1[0], &scale[0],
-                           &atype_cpy_1[0], &nlist_1[0], &natoms[0], sel_a,
-                           sel_r);
-      double tot_e_0(0), tot_e_1(0);
-      for (int ii = 0; ii < nloc; ++ii) {
-        tot_e_0 += energy_0[ii];
-        tot_e_1 += energy_1[ii];
-      }
-      num_deriv[dd0 * 3 + dd1] = -(tot_e_1 - tot_e_0) / (2. * hh);
-      // std::cout << num_deriv[dd0*3+dd1] << std::endl;
-    }
-  }
-  std::vector<double> num_vir(9, 0);
-  for (int dd0 = 0; dd0 < 3; ++dd0) {
-    for (int dd1 = 0; dd1 < 3; ++dd1) {
-      num_vir[dd0 * 3 + dd1] = 0;
-      for (int dd = 0; dd < 3; ++dd) {
-        num_vir[dd0 * 3 + dd1] += num_deriv[dd * 3 + dd0] * box[dd * 3 + dd1];
-      }
-      // std::cout << num_vir[dd0*3+dd1] << " " << virial[dd0*3+dd1] <<
-      // std::endl;
-      EXPECT_LT(
-          fabs(new_scale * num_vir[dd0 * 3 + dd1] - virial[dd0 * 3 + dd1]),
-          1e-8);
-    }
-  }
-}
-
-TEST_F(TestPairTabTriBox, cpu_v_num_deriv) {
-  std::vector<double> energy(nloc);
-  std::vector<double> force(nall * 3);
-  std::vector<double> virial(9, 0.);
-  std::vector<double> atom_virial(nall * 9);
-  std::vector<double> scale(nloc, 1.0);
-  deepmd::pair_tab_cpu(&energy[0], &force[0], &atom_virial[0], &tab_info[0],
-                       &tab_data[0], &rij[0], &scale[0], &atype_cpy[0],
-                       &nlist[0], &natoms[0], sel_a, sel_r);
-  for (int ii = nloc; ii < nall; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      int orig_idx = mapping[ii];
-      force[orig_idx * 3 + dd] += force[ii * 3 + dd];
-    }
-  }
-  for (int ii = 0; ii < nall; ++ii) {
-    for (int dd = 0; dd < 9; ++dd) {
-      virial[dd] += atom_virial[ii * 9 + dd];
-    }
-  }
-  double hh = 1e-4;
-  std::vector<double> num_deriv(9);
-  for (int dd0 = 0; dd0 < 3; ++dd0) {
-    for (int dd1 = 0; dd1 < 3; ++dd1) {
-      std::vector<double> box_0(9);
-      std::vector<double> box_1(9);
-      std::copy(box.begin(), box.end(), box_0.begin());
-      std::copy(box.begin(), box.end(), box_1.begin());
-      box_0[dd0 * 3 + dd1] -= hh;
-      box_1[dd0 * 3 + dd1] += hh;
-      SimulationRegion<double> region_0, region_1;
-      region_0.reinitBox(&box_0[0]);
-      region_1.reinitBox(&box_1[0]);
-      std::vector<double> posi_0(nloc * 3), posi_1(nloc * 3);
-      for (int jj = 0; jj < nloc; ++jj) {
-        double ci[3], co[3];
-        region.phys2Inter(ci, &posi[jj * 3]);
-        region_0.inter2Phys(co, ci);
-        std::copy(co, co + 3, posi_0.begin() + jj * 3);
-        region_1.inter2Phys(co, ci);
-        std::copy(co, co + 3, posi_1.begin() + jj * 3);
-      }
-      std::vector<double> posi_cpy_0, posi_cpy_1;
-      std::vector<int> atype_cpy_0, atype_cpy_1;
-      std::vector<int> t_mapping;
-      copy_coord(posi_cpy_0, atype_cpy_0, t_mapping, ncell, ngcell, posi_0,
-                 atype, rc, region_0);
-      copy_coord(posi_cpy_1, atype_cpy_1, t_mapping, ncell, ngcell, posi_1,
-                 atype, rc, region_1);
-      EXPECT_EQ(atype_cpy_0, atype_cpy_1);
-      for (int jj = 0; jj < atype_cpy_0.size(); ++jj) {
-        EXPECT_EQ(atype_cpy_0[jj], atype_cpy_1[jj]);
-      }
-      std::vector<std::vector<int>> nlist_cpy_0, nlist_cpy_1, t_nlist;
-      build_nlist(nlist_cpy_0, t_nlist, posi_cpy_0, nloc, rc, rc, nat_stt,
-                  ncell, ext_stt, ext_end, region_0, ncell);
-      build_nlist(nlist_cpy_1, t_nlist, posi_cpy_1, nloc, rc, rc, nat_stt,
-                  ncell, ext_stt, ext_end, region_1, ncell);
-      std::vector<int> ilist_0(nloc), numneigh_0(nloc), ilist_1(nloc),
-          numneigh_1(nloc);
-      ;
-      std::vector<int*> firstneigh_0(nloc), firstneigh_1(nloc);
-      deepmd::InputNlist inlist_0(nloc, &ilist_0[0], &numneigh_0[0],
-                                  &firstneigh_0[0]);
-      deepmd::InputNlist inlist_1(nloc, &ilist_1[0], &numneigh_1[0],
-                                  &firstneigh_1[0]);
-      convert_nlist(inlist_0, nlist_cpy_0);
-      convert_nlist(inlist_1, nlist_cpy_1);
-      int max_nnei_0 = max_numneigh(inlist_0);
-      int max_nnei_1 = max_numneigh(inlist_1);
-      EXPECT_EQ(max_nnei_0, max_nnei_1);
-      std::vector<double> t_em(nloc * ndescrpt),
-          t_em_deriv(nloc * ndescrpt * 3);
-      std::vector<double> rij_0(nloc * nnei * 3), rij_1(nloc * nnei * 3);
-      std::vector<int> nlist_0(nloc * nnei), nlist_1(nloc * nnei);
-      std::vector<double> avg(ntypes * ndescrpt, 0);
-      std::vector<double> std(ntypes * ndescrpt, 1);
-      deepmd::prod_env_mat_a_cpu(&t_em[0], &t_em_deriv[0], &rij_0[0],
-                                 &nlist_0[0], &posi_cpy_0[0], &atype_cpy_0[0],
-                                 inlist_0, max_nnei_0, &avg[0], &std[0], nloc,
-                                 nall, rc, rc_smth, sec_a);
-      deepmd::prod_env_mat_a_cpu(&t_em[0], &t_em_deriv[0], &rij_1[0],
-                                 &nlist_1[0], &posi_cpy_1[0], &atype_cpy_1[0],
-                                 inlist_1, max_nnei_1, &avg[0], &std[0], nloc,
-                                 nall, rc, rc_smth, sec_a);
-      std::vector<double> energy_0(nloc), energy_1(nloc);
-      std::vector<double> t_force(nall * 3), t_virial(nall * 9);
-      deepmd::pair_tab_cpu(&energy_0[0], &t_force[0], &t_virial[0],
-                           &tab_info[0], &tab_data[0], &rij_0[0], &scale[0],
-                           &atype_cpy_0[0], &nlist_0[0], &natoms[0], sel_a,
-                           sel_r);
-      deepmd::pair_tab_cpu(&energy_1[0], &t_force[0], &t_virial[0],
-                           &tab_info[0], &tab_data[0], &rij_1[0], &scale[0],
-                           &atype_cpy_1[0], &nlist_1[0], &natoms[0], sel_a,
-                           sel_r);
-      double tot_e_0(0), tot_e_1(0);
-      for (int ii = 0; ii < nloc; ++ii) {
-        tot_e_0 += energy_0[ii];
-        tot_e_1 += energy_1[ii];
-      }
-      num_deriv[dd0 * 3 + dd1] = -(tot_e_1 - tot_e_0) / (2. * hh);
-      // std::cout << num_deriv[dd0*3+dd1] << std::endl;
-    }
-  }
-  std::vector<double> num_vir(9, 0);
-  for (int dd0 = 0; dd0 < 3; ++dd0) {
-    for (int dd1 = 0; dd1 < 3; ++dd1) {
-      num_vir[dd0 * 3 + dd1] = 0;
-      for (int dd = 0; dd < 3; ++dd) {
-        num_vir[dd0 * 3 + dd1] += num_deriv[dd * 3 + dd0] * box[dd * 3 + dd1];
-      }
-      // std::cout << num_vir[dd0*3+dd1] << " " << virial[dd0*3+dd1] <<
-      // std::endl;
-      EXPECT_LT(fabs(num_vir[dd0 * 3 + dd1] - virial[dd0 * 3 + dd1]), 1e-8);
-    }
-  }
-}
+}  // namespace

@@ -6,6 +6,14 @@
 // whose kernels require a CUDA-enabled PyTorch.
 TORCH_LIBRARY_FRAGMENT(deepmd, library) {
   library.def(
+      "neighbor_search(Tensor coord, Tensor cell, bool periodic, float rcut) "
+      "-> (Tensor destination, Tensor source, Tensor image)");
+  library.def(
+      "neighbor_graph(Tensor coord, Tensor cell, bool periodic, float rcut, "
+      "ScalarType edge_dtype) -> (Tensor edge_index, Tensor edge_vec, "
+      "Tensor edge_mask, Tensor destination_row_ptr, Tensor source_order, "
+      "Tensor source_row_ptr)");
+  library.def(
       "nv_matrix_to_canonical_into(Tensor positions, Tensor batch_idx, "
       "Tensor matrix, Tensor counts, Tensor? shifts, Tensor? cell, Tensor? "
       "pbc, "
@@ -84,7 +92,6 @@ TORCH_LIBRARY_IMPL(deepmd, Autograd, library) {
   library.impl("edge_force_virial", torch::CppFunction::makeFallthrough());
   library.impl("canonical_edge_force_virial",
                torch::CppFunction::makeFallthrough());
-  library.impl("frame_scalar_sum", torch::CppFunction::makeFallthrough());
   library.impl("nv_matrix_to_canonical_into",
                torch::CppFunction::makeFallthrough());
   library.impl("verlet_displacements", torch::CppFunction::makeFallthrough());

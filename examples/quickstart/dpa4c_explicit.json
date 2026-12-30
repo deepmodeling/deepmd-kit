@@ -13,7 +13,6 @@
       "basis_type": "gaussian/fix",
       "density_floor": 8.0,
       "precision": "float32",
-      "use_amp": false,
       "seed": 1
     },
     "fitting_net": {

@@ -7,6 +7,7 @@
 // The two directions are separate units because the build wall time is set by
 // the largest one, and the backward carries roughly twice the unrolled body.
 
+#include "dispatch/gpu/nv/device_profile.h"
 #include "kernel.cuh"
 #include "launch.h"
 
@@ -22,22 +23,6 @@
 
 namespace dpa4 {
 
-/// Read a device limit once per device and calling thread.
-template <cudaDeviceAttr Attribute>
-static int device_limit() {
-  constexpr int kMaxDevices = 64;
-  static thread_local int cache[kMaxDevices] = {};
-  int dev = 0;
-  cudaGetDevice(&dev);
-  if (dev < 0 || dev >= kMaxDevices) {
-    return 0;
-  }
-  if (cache[dev] == 0) {
-    cudaDeviceGetAttribute(&cache[dev], Attribute, dev);
-  }
-  return cache[dev];
-}
-
 /// Opt a kernel into the shared-memory carveout above the 48 KB default.
 ///
 /// The preferred carveout is the smallest fraction of the multiprocessor's
@@ -52,8 +37,7 @@ static cudaError_t enable_dynamic_smem(Kernel kernel, int bytes, int blocks) {
   if (status != cudaSuccess) {
     return status;
   }
-  const long per_sm =
-      device_limit<cudaDevAttrMaxSharedMemoryPerMultiprocessor>();
+  const long per_sm = deepmd::current_device_caps().raw.smem_per_sm;
   if (per_sm > 0) {
     const long want = static_cast<long>(blocks < 2 ? 2 : blocks) * bytes;
     const int pct = static_cast<int>((want * 100 + per_sm - 1) / per_sm);
@@ -69,37 +53,6 @@ static cudaError_t enable_dynamic_smem(Kernel kernel, int bytes, int blocks) {
 /// failure names its shape; a trailing ``cudaGetLastError`` also catches errors
 /// drifting in from earlier unchecked launches and misattributes them.
 void report_launch_failure(int lmax, int focus_dim, int bytes, int error);
-
-/// Narrow parity blocks amortize their weight panels over eight warps. The
-/// basis-free mixer stages more radial values per edge and uses a shallower
-/// panel. Honor explicit build-time tile choices and the device block limit.
-template <int L, int CF, bool Backward, typename Launch>
-static void with_conv_tile(const ConvArgs& args, Launch launch) {
-  if constexpr (L <= 2 && CF == 32 && !DPA4_TILE_TM && !DPA4_TILE_WARPS &&
-                !DPA4_TILE_PK && !DPA4_TILE_OCC) {
-    if (args.parity) {
-      const int limit = device_limit<cudaDevAttrMaxSharedMemoryPerBlockOptin>();
-      const auto fits = [&](auto tile) {
-        using T = decltype(tile);
-        const int bytes =
-            ConvSmem<L, CF, T>::bytes(args.kc_len, args.n_head, Backward, true);
-        const int static_bytes = sizeof(ConvEdgeIndices<T>);
-        if (bytes > limit - static_bytes) {
-          return false;
-        }
-        launch(tile, bytes);
-        return true;
-      };
-      if (args.rank == 0 ? fits(ConvTile<4, 8, 16, 2>{})
-                         : fits(ConvTile<4, 8, 32, 2>{})) {
-        return;
-      }
-    }
-  }
-  using T = typename ConvLaunch<L, CF>::Tile;
-  launch(T{}, ConvSmem<L, CF, T>::bytes(args.kc_len, args.n_head, Backward,
-                                        args.parity));
-}
 
 template <int L, int CF>
 void conv_forward_launch(const ConvArgs& args,
@@ -131,7 +84,7 @@ void conv_backward_launch(const ConvArgs& args,
                           const float* w1t,
                           const float* gwt,
                           float* g_x,
-                          float* g_quat,
+                          float* g_runs,
                           float* g_kc,
                           float* g_alpha,
                           cudaStream_t stream) {
@@ -142,7 +95,7 @@ void conv_backward_launch(const ConvArgs& args,
     if (status == cudaSuccess) {
       so2_conv_bwd_kernel<L, CF, T>
           <<<dim3(static_cast<unsigned>(n_node)), dim3(T::NT), smem, stream>>>(
-              args, g_out, w0t, w1t, gwt, g_x, g_quat, g_kc, g_alpha);
+              args, g_out, w0t, w1t, gwt, g_x, g_runs, g_kc, g_alpha);
       status = cudaGetLastError();
     }
     if (status != cudaSuccess) {

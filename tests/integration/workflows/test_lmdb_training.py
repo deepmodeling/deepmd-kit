@@ -1,58 +1,28 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""LMDB batch loading and training.
-
-Covers:
-
-- :class:`LmdbDataSystem.get_batch` returns numpy arrays in the shape that
-  :func:`normalize_batch` consumes.
-- ``get_trainer()`` routes an LMDB ``systems`` path through
-  :class:`LmdbDataSystem` and runs a few training steps.
-"""
+"""LMDB data through loss evaluation, task scheduling and training."""
 
 import copy
-import gc
 import os
-import shutil
 import tempfile
 import unittest
-import weakref
 from contextlib import (
-    nullcontext,
+    chdir,
+)
+from functools import (
+    cached_property,
 )
 from typing import (
     Any,
 )
 from unittest.mock import (
-    Mock,
     patch,
 )
 
-import lmdb
-import msgpack
 import numpy as np
 import torch
 
-import deepmd.data.random as dp_random
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
-from deepmd.data.batch import (
-    normalize_batch,
-    split_batch,
-)
-from deepmd.data.distance import (
-    compute_min_pair_margin_batch,
-    pair_half_thresholds,
-)
 from deepmd.data.fields import (
     DataRequirementItem,
-)
-from deepmd.data.group import (
-    GroupedDataSystem,
-    iter_data_sources,
 )
 from deepmd.data.lmdb.system import (
     LmdbDataSystem,
@@ -60,80 +30,48 @@ from deepmd.data.lmdb.system import (
 from deepmd.data.samples import (
     make_stat_input,
 )
-from deepmd.data.sources import (
-    get_data,
-    get_neighbor_stat_data,
-)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.train import (
-    batches,
-)
 from deepmd.train.batches import (
-    Batch,
     BatchPrefetch,
 )
 from deepmd.train.loss import (
     EnergyLoss,
 )
+from deepmd.train.progress.checkpoint import (
+    TrainingSource,
+)
 from deepmd.train.run import (
     Trainer,
 )
-from deepmd.train.tasks import (
-    TrainingTask,
-)
 from deepmd.train.workflow import (
+    TrainingBindings,
     get_trainer,
     resolve_training,
 )
 
+from ...cases.data.lmdb import (
+    write_lmdb,
+)
+from ...cases.training.config import (
+    _make_config,
+)
 from ...cases.training.lmdb_training import (
     _create_test_lmdb,
     _encode_array,
     _make_frame,
+    write_mixed_lmdb,
 )
-from ...python.execution.programs.compile_utils import (
-    REQUIRES_SUPPORTED_COMPILE,
-)
-
-
-def _create_charge_spin_lmdb(path: str, charge_spin: np.ndarray) -> None:
-    """Write one frame whose stored condition is *charge_spin*."""
-    env = lmdb.open(path, map_size=10 * 1024 * 1024)
-    fmt = "012d"
-    natoms = 6
-    with env.begin(write=True) as txn:
-        txn.put(
-            b"__metadata__",
-            msgpack.packb(
-                {
-                    "nframes": 1,
-                    "frame_idx_fmt": fmt,
-                    "system_info": {
-                        "formula": "O3H3",
-                        "natoms": [3, 3],
-                        "nframes": 1,
-                    },
-                },
-                use_bin_type=True,
-            ),
-        )
-        frame = _make_frame(natoms, 0)
-        frame["charge_spin"] = _encode_array(charge_spin.astype(np.float64))
-        txn.put(format(0, fmt).encode(), msgpack.packb(frame, use_bin_type=True))
-    env.close()
 
 
 def _create_partially_labeled_lmdb(path: str, *, indexed: bool = False) -> None:
     """Write frames split between energy-only and force-only labels."""
     nframes = 4
     natoms = 6
-    env = lmdb.open(path, map_size=10 * 1024 * 1024)
-    fmt = "012d"
     metadata = {
         "nframes": nframes,
-        "frame_idx_fmt": fmt,
+        "frame_idx_fmt": "012d",
         "system_info": {"natoms": [3, 3]},
         "frame_nlocs": [natoms] * nframes,
     }
@@ -143,312 +81,39 @@ def _create_partially_labeled_lmdb(path: str, *, indexed: bool = False) -> None:
             "signatures": [["energy"], ["force"]],
             "frame_ids": bytes(index % 2 for index in range(nframes)),
         }
-    with env.begin(write=True) as txn:
-        txn.put(b"__metadata__", msgpack.packb(metadata, use_bin_type=True))
-        for index in range(nframes):
-            frame = _make_frame(natoms, index)
-            if index % 2 == 0:
-                frame.pop("forces")
-            else:
-                frame.pop("energies")
-            txn.put(
-                format(index, fmt).encode(),
-                msgpack.packb(frame, use_bin_type=True),
-            )
-    env.close()
+    frames = [_make_frame(natoms, index) for index in range(nframes)]
+    for index, frame in enumerate(frames):
+        del frame["forces" if index % 2 == 0 else "energies"]
+    write_lmdb(path, metadata, frames)
 
 
 def _create_mixed_nloc_test_lmdb(
     path: str, *, include_spin: bool = False, frames_per_size: int = 5
 ) -> None:
     """Write equal numbers of six-atom and nine-atom frames."""
-    frame_nlocs = [6] * frames_per_size + [9] * frames_per_size
-    env = lmdb.open(path, map_size=10 * 1024 * 1024)
-    fmt = "012d"
-    metadata = {
-        "nframes": len(frame_nlocs),
-        "frame_idx_fmt": fmt,
-        "frame_nlocs": frame_nlocs,
-        "type_map": ["O", "H"],
-        "system_info": {
-            "formula": "mixed",
-            "natoms": [3, 3],
-            "nframes": len(frame_nlocs),
-        },
-    }
-    with env.begin(write=True) as txn:
-        txn.put(b"__metadata__", msgpack.packb(metadata, use_bin_type=True))
-        for index, nloc in enumerate(frame_nlocs):
-            key = format(index, fmt).encode()
-            txn.put(
-                key,
-                msgpack.packb(
-                    _make_frame(nloc, index, include_spin=include_spin),
-                    use_bin_type=True,
-                ),
-            )
-    env.close()
+    sizes = [6] * frames_per_size + [9] * frames_per_size
+    frames = (
+        _make_frame(nloc, i, include_spin=include_spin) for i, nloc in enumerate(sizes)
+    )
+    write_mixed_lmdb(path, sizes, frames)
 
 
-class TestLmdbDataSystemGetBatch(unittest.TestCase):
-    """LmdbDataSystem.get_batch produces a numpy dict that normalize_batch accepts."""
-
+class TestLmdbLossInputs(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.lmdb_path = os.path.join(self.tmpdir, "test.lmdb")
-        self.mixed_lmdb_path = os.path.join(self.tmpdir, "mixed.lmdb")
-        _create_test_lmdb(self.lmdb_path, nframes=8, natoms=6)
-        _create_mixed_nloc_test_lmdb(self.mixed_lmdb_path)
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_prefetch_releases_failed_graph_before_retransfer(self) -> None:
-        """Speculative allocations must be gone when the main thread retries."""
-        data = Mock(spec=LmdbDataSystem)
-        data.peek_batch.return_value = {"coord": np.zeros((1, 3))}
-        allocated: list[weakref.ReferenceType[torch.Tensor]] = []
-
-        def fail_graph(batch: Batch, model: torch.nn.Module) -> None:
-            allocated.append(weakref.ref(batch.inputs["coord"]))
-            raise torch.cuda.OutOfMemoryError("graph allocation failed")
-
-        def transfer(raw: dict[str, Any], *, asynchronous: bool = False) -> Batch:
-            if not asynchronous:
-                self.assertEqual(len(allocated), 1)
-                self.assertIsNone(allocated[0]())
-            return Batch({"coord": torch.from_numpy(raw["coord"])}, {})
-
-        with (
-            patch.object(torch.cuda, "Stream"),
-            patch.object(torch.cuda, "Event"),
-            patch.object(torch.cuda, "current_stream"),
-            patch.object(torch.cuda, "device", return_value=nullcontext()),
-            patch.object(torch.cuda, "stream", return_value=nullcontext()),
-            patch.object(Batch, "geometry", fail_graph),
-            patch.object(batches, "to_device", transfer),
-        ):
-            prefetch = BatchPrefetch(data, torch.nn.Identity())
-            self.addCleanup(prefetch.close)
-            if gc.isenabled():
-                gc.disable()
-                self.addCleanup(gc.enable)
-            prefetch.submit()
-            batch = prefetch.take()
-            self.assertIsNotNone(batch)
-        data.get_batch.assert_called_once_with()
-        self.assertNotIn("prepared_batch", batch.inputs)
-
-    def test_peek_keeps_the_checkpoint_cursor(self) -> None:
-        """Speculative decoding neither consumes a frame nor survives a rewind."""
-        data = LmdbDataSystem(
-            self.lmdb_path, ["O", "H"], batch_size=2, seed=3, num_workers=1
-        )
-        self.addCleanup(data.close)
-        data.get_batch()
-        before = data.state_dict()
-        pending = data.peek_batch()
-        self.assertIsNotNone(pending)
-        self.assertEqual(before, data.state_dict())
-        self.assertIs(data.get_batch(), pending)
-        self.assertNotEqual(before, data.state_dict())
-        data.peek_batch()
-        data.load_state_dict(before)
-        np.testing.assert_array_equal(data.get_batch()["coord"], pending["coord"])
-
-    def test_unaddressable_charge_state_is_rejected(self) -> None:
-        """An LMDB condition indexes the same tables, so it is checked too.
-
-        The gathers behind ``charge_spin`` are unguarded, so a stored value
-        that names no table row has to fail on the numpy batch rather than be
-        truncated onto a neighbouring row inside the forward.
-        """
-        for state, message in (
-            (np.array([[0.5, 1.0]]), "charge must be an integer"),
-            (np.array([[0.0, 100.0]]), r"multiplicity must lie in \[0, 100\)"),
-        ):
-            with self.subTest(charge_spin=state.tolist()):
-                path = os.path.join(self.tmpdir, f"cs{abs(hash(state.tobytes()))}.lmdb")
-                _create_charge_spin_lmdb(path, state)
-                ds = LmdbDataSystem(
-                    lmdb_path=path, type_map=["O", "H"], batch_size=1, seed=0
-                )
-                with self.assertRaisesRegex(ValueError, message):
-                    normalize_batch(ds.get_batch())
-
-    def test_addressable_charge_state_survives_the_batch(self) -> None:
-        path = os.path.join(self.tmpdir, "cs_ok.lmdb")
-        _create_charge_spin_lmdb(path, np.array([[-1.0, 3.0]]))
-        ds = LmdbDataSystem(lmdb_path=path, type_map=["O", "H"], batch_size=1, seed=0)
-        norm = normalize_batch(ds.get_batch())
-        np.testing.assert_allclose(
-            np.reshape(norm["charge_spin"], (-1, 2)), [[-1.0, 3.0]]
-        )
-
-    def test_get_batch_shape_and_normalize(self) -> None:
-        ds = LmdbDataSystem(
-            lmdb_path=self.lmdb_path,
-            type_map=["O", "H"],
-            batch_size=2,
-            seed=0,
-        )
-        ds.add_data_requirements(
-            [
-                DataRequirementItem(
-                    "energy", ndof=1, atomic=False, must=False, high_prec=True
-                )
-            ]
-        )
-        batch = ds.get_batch()
-        self.assertIn("find_energy", batch)
-        # Required structural keys.
-        for key in ("coord", "atype", "force", "energy", "natoms"):
-            self.assertIn(key, batch, f"missing {key}")
-        # Batches remain NumPy arrays until the trainer stages them on the device.
-        self.assertIsInstance(batch["coord"], np.ndarray)
-        self.assertIsInstance(batch["atype"], np.ndarray)
-        self.assertEqual(batch["coord"].shape, (2, 6, 3))
-        self.assertEqual(batch["atype"].shape, (2, 6))
-        self.assertEqual(batch["natoms"].shape, (2, 4))  # nloc, nloc, n_O, n_H
-
-        # normalize_batch must accept the dict and produce input/label splits
-        # without raising.
-        norm = normalize_batch(batch)
-        inputs, labels = split_batch(norm)
-        self.assertIn("coord", inputs)
-        self.assertIn("atype", inputs)
-        self.assertIn("force", labels)
-        self.assertIn("natoms", labels)
-
-    def test_parallel_prefetch_matches_serial_order(self) -> None:
-        """Worker processes preserve sampler order and numerical values."""
-        serial = LmdbDataSystem(
-            lmdb_path=self.lmdb_path,
-            type_map=["O", "H"],
-            batch_size=2,
-            seed=7,
-            num_workers=0,
-        )
-        parallel = LmdbDataSystem(
-            lmdb_path=self.lmdb_path,
-            type_map=["O", "H"],
-            batch_size=2,
-            seed=7,
-            num_workers=2,
-        )
-        try:
-            for _ in range(6):
-                expected = serial.get_batch()
-                actual = parallel.get_batch()
-                self.assertEqual(actual["fid"], expected["fid"])
-                for key, expected_value in expected.items():
-                    actual_value = actual[key]
-                    if isinstance(expected_value, np.ndarray):
-                        np.testing.assert_array_equal(actual_value, expected_value)
-                    else:
-                        self.assertEqual(actual_value, expected_value)
-                pending = parallel._batch_iterator._pending
-                self.assertIsNotNone(pending)
-                self.assertLessEqual(len(pending.futures), 2)
-            with self.assertRaisesRegex(RuntimeError, "before reading"):
-                parallel.add_data_requirements([DataRequirementItem("late_label", 1)])
-        finally:
-            serial.close()
-            parallel.close()
-
-    def test_missing_mandatory_model_input_is_rejected(self) -> None:
-        """A required model input cannot silently become a zero-filled batch."""
-        ds = LmdbDataSystem(
-            lmdb_path=self.lmdb_path,
-            type_map=["O", "H"],
-            batch_size=2,
-            seed=0,
-            num_workers=0,
-        )
-        ds.add_data_requirements(
-            [DataRequirementItem("spin", 3, atomic=True, must=True)]
-        )
-        try:
-            with self.assertRaisesRegex(
-                RuntimeError,
-                r"spin.*frame \d+.*test\.lmdb.*field is absent",
-            ):
-                ds.get_batch()
-        finally:
-            ds.close()
-
-    def test_ragged_filter_uses_the_consumed_pass_length(self) -> None:
-        """Prefetching a shorter pass does not hide the current pass's last frame."""
-        from ...cases.data.lmdb import (
-            _create_mixed_nloc_lmdb,
-        )
-
-        path = _create_mixed_nloc_lmdb(os.path.join(self.tmpdir, "filter-pass.lmdb"))
-        with lmdb.open(path) as database, database.begin(write=True) as txn:
-            for index in range(10):
-                key = format(index, "012d").encode()
-                frame = msgpack.unpackb(txn.get(key), raw=False)
-                natoms = frame["coords"]["shape"][0]
-                coord = np.zeros((natoms, 3))
-                if index == 3:
-                    coord[:, 0] = np.arange(natoms)
-                frame["coords"] = _encode_array(coord)
-                frame["cells"] = _encode_array(20.0 * np.eye(3))
-                txn.put(key, msgpack.packb(frame, use_bin_type=True))
-
-        for num_workers in (0, 2):
-            with self.subTest(num_workers=num_workers):
-                data = LmdbDataSystem(
-                    path, ["O", "H"], "mix:24", seed=1, num_workers=num_workers
-                )
-                data.use_ragged_batches(True)
-                data.add_data_requirements(
-                    [
-                        DataRequirementItem(
-                            "pair_margin", 1, default=0.5, source_policy="derived"
-                        )
-                    ]
-                )
-                trainer = Trainer.__new__(Trainer)
-                task = TrainingTask(
-                    "Default",
-                    torch.nn.Module(),
-                    EnergyLoss(1.0),
-                    training_data=data,
-                    filter_enabled=True,
-                )
-                trainer.tasks = {task.key: task}
-                try:
-                    # This shuffle packs five batches and leaves frame 3 last;
-                    # the following shuffle packs four batches.
-                    self.assertEqual(data.get_batch_pass_length(), 5)
-                    with patch.object(
-                        data, "get_batch", wraps=data.get_batch
-                    ) as get_batch:
-                        _, labels = trainer.get_data(is_train=True)
-                    self.assertEqual(get_batch.call_count, 5)
-                    self.assertEqual(labels["pair_margin"].numel(), 1)
-                    self.assertGreaterEqual(float(labels["pair_margin"].item()), 1.0)
-                    self.assertEqual(data.get_batch_pass_length(), 5)
-                    data.get_batch()
-                    self.assertEqual(data.get_batch_pass_length(), 4)
-                    if num_workers > 1:
-                        self.assertTrue(data._batch_iterator.started)
-                finally:
-                    data.close()
+        self.tmpdir = self.enterContext(tempfile.TemporaryDirectory())
 
     def test_default_atom_pref_does_not_partition_training_data(self) -> None:
-        """OC20-style unit defaults keep mixed atom_pref frames compatible."""
+        """Unit defaults keep mixed atom_pref frames compatible."""
         path = os.path.join(self.tmpdir, "default_atom_pref.lmdb")
-        _create_test_lmdb(path, nframes=8, natoms=6)
-        environment = lmdb.open(path, readonly=False, lock=False)
-        with environment.begin(write=True) as transaction:
-            for index in range(0, 8, 2):
-                key = format(index, "012d").encode()
-                frame = msgpack.unpackb(transaction.get(key), raw=False)
-                frame["atom_pref"] = _encode_array(np.full(6, 2.0))
-                transaction.put(key, msgpack.packb(frame, use_bin_type=True))
-        environment.close()
+        frames = [_make_frame(6, i) for i in range(8)]
+        for frame in frames[::2]:
+            frame["atom_pref"] = _encode_array(np.full(6, 2.0))
+        metadata = {
+            "nframes": 8,
+            "frame_idx_fmt": "012d",
+            "system_info": {"formula": "O3H3", "natoms": [3, 3], "nframes": 8},
+        }
+        write_lmdb(path, metadata, frames)
 
         loss = EnergyLoss(
             starter_learning_rate=0.002,
@@ -473,15 +138,19 @@ class TestLmdbDataSystemGetBatch(unittest.TestCase):
         ds.add_data_requirements(loss.label_requirement)
         try:
             self.assertEqual(ds.get_stat_nsystems(), 1)
-            batch = ds._reader.decode_batch([0, 1])
-            np.testing.assert_array_equal(batch["atom_pref"][0], np.full(18, 2.0))
-            np.testing.assert_array_equal(batch["atom_pref"][1], np.ones(18))
+            batch = ds.get_batch()
+            ids = np.asarray(batch["fid"])
+            np.testing.assert_array_equal(np.sort(ids), np.arange(8))
+            weights = np.where(ids % 2 == 0, 2.0, 1.0)
+            np.testing.assert_array_equal(
+                batch["atom_pref"], np.repeat(weights[:, None], 18, axis=1)
+            )
             self.assertEqual(float(batch["find_atom_pref"]), 1.0)
             model_output = {
                 "energy": np.zeros_like(batch["energy"]),
                 "force": np.zeros_like(batch["force"]),
                 "virial": np.zeros_like(batch["virial"]),
-                "atom_energy": np.zeros((2, 6, 1), dtype=batch["energy"].dtype),
+                "atom_energy": np.zeros((len(ids), 6, 1), dtype=batch["energy"].dtype),
             }
             loss_value, metrics = loss(0.002, 6, model_output, batch)
             self.assertTrue(np.isfinite(loss_value))
@@ -542,10 +211,6 @@ class TestLmdbDataSystemGetBatch(unittest.TestCase):
             ds.close()
 
     def test_partial_labels_follow_training_and_statistics_frames(self) -> None:
-        from deepmd.data.fields import (
-            DataRequirementItem,
-        )
-
         partial_path = os.path.join(self.tmpdir, "partial.lmdb")
         _create_partially_labeled_lmdb(partial_path)
         ds = LmdbDataSystem(
@@ -585,100 +250,57 @@ class TestLmdbDataSystemGetBatch(unittest.TestCase):
         finally:
             ds.close()
 
-    def test_validation_and_neighbor_stats_use_filtered_keys(self) -> None:
-        """Discarded frames have a different boundary condition and no Hessian."""
-        path = os.path.join(self.tmpdir, "filtered.lmdb")
-        nlocs = [4, 3, 4, 3, 4, 3]
-        with lmdb.open(path) as database, database.begin(write=True) as txn:
-            meta = {"nframes": len(nlocs), "frame_nlocs": nlocs}
-            txn.put(b"__metadata__", msgpack.packb(meta))
-            for index, nloc in enumerate(nlocs):
-                frame = _make_frame(nloc, index)
-                if nloc == 3:
-                    frame["hessian"] = _encode_array(np.eye(9) * index)
-                else:
-                    del frame["cells"]
-                txn.put(f"{index:012d}".encode(), msgpack.packb(frame))
 
-        config = {"systems": path, "batch_size": "filter:3"}
-        data = get_data(config, ["O", "H"])
-        self.addCleanup(data.close)
-        data.add_data_requirements(
-            [DataRequirementItem("hessian", 1, must=True, special_shape="hessian")]
-        )
-        (view,) = data.data_systems
-        self.assertTrue(view.pbc)
-        np.testing.assert_array_equal(view.get_test()["hessian"][:, 0], [1, 3, 5])
-        stats = get_neighbor_stat_data(config, ["O", "H"])
-        self.assertEqual(
-            [types.shape[1] for _, types, _, _ in stats.iter_neighbor_sets()], [3]
-        )
+class _TrainingDirectory(unittest.TestCase):
+    """Keep model files private to each training and restart sequence."""
 
-    def test_stat_batches_cover_each_atom_count_independently(self) -> None:
-        """Both partial tails survive, and the next pass begins at frame zero."""
-        data = LmdbDataSystem(self.mixed_lmdb_path, ["O", "H"], batch_size=2, seed=0)
-        self.addCleanup(data.close)
-        self.assertEqual(data.get_nsystems(), 1)
-        self.assertEqual(data.get_stat_nsystems(), 2)
-        for nloc_index, nloc in enumerate((6, 9)):
-            shapes = [
-                batch["atype"].shape for batch in data.iter_stat_batches(nloc_index)
-            ]
-            self.assertEqual(shapes, [(2, nloc), (2, nloc), (1, nloc)])
-        for cap, count in ((2, 4), (10, 5)):
-            samples = make_stat_input(data, nbatches=cap)
-            self.assertEqual(
-                [sample["atype"].shape for sample in samples],
-                [(count, 6), (count, 9)],
-            )
-
-
-class TestLmdbDatasetGroups(unittest.TestCase):
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.directory = directory.name
-        self.first = os.path.join(self.directory, "first.lmdb")
-        self.parent = os.path.join(self.directory, "nested")
-        os.mkdir(self.parent)
-        self.second = os.path.join(self.parent, "second.lmdb")
-        _create_test_lmdb(self.first, nframes=2, natoms=6)
-        _create_test_lmdb(self.second, nframes=8, natoms=8)
-        workers = patch.dict(os.environ, {"DP_LMDB_NUM_WORKERS": "0"})
-        workers.start()
-        self.addCleanup(workers.stop)
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(chdir(directory))
 
-    def test_unseeded_distributed_groups_share_source_choices(self) -> None:
-        sequences = []
-        for rank in range(2):
-            dp_random.seed(17 + rank)
-            data = get_data(
-                {
-                    "systems": [self.first, self.second],
-                    "batch_size": 1,
-                    "auto_prob": "prob_uniform",
-                },
-                ["O", "H"],
-                rank=rank,
-                world_size=2,
-            )
-            self.addCleanup(data.close)
-            sequences.append([data.get_batch()["coord"].shape[1] for _ in range(24)])
-        self.assertEqual(sequences[0], sequences[1])
+    @cached_property
+    def mixed_lmdb_path(self) -> str:
+        path = os.path.abspath("mixed.lmdb")
+        _create_mixed_nloc_test_lmdb(path)
+        return path
 
-    def test_multiple_paths_and_recursive_parent_use_flat_sampling(self) -> None:
-        for systems in ([self.first, self.parent], self.directory):
-            with self.subTest(systems=systems):
-                data = get_data(
-                    {"systems": systems, "batch_size": 1, "auto_prob": "prob_sys_size"},
-                    ["O", "H"],
-                    seed=0,
-                )
-                self.addCleanup(data.close)
-                self.assertIsInstance(data, GroupedDataSystem)
-                np.testing.assert_allclose(data.sys_probs, [0.2, 0.8])
-                shapes = {data.get_batch()["coord"].shape[1] for _ in range(20)}
-                self.assertEqual(shapes, {6, 8})
+    def _trainer(
+        self, config: dict, bindings: TrainingBindings = TrainingBindings()
+    ) -> Trainer:
+        trainer = get_trainer(config, bindings)
+        self.addCleanup(trainer.close)
+        return trainer
+
+    @staticmethod
+    def _training_batch(trainer: Trainer) -> dict:
+        """Inspect the first batch actually consumed by the optimizer."""
+        data = trainer.tasks["Default"].training_data
+        get_batch = data.get_batch
+        batches = []
+
+        def observe() -> dict:
+            batch = get_batch()
+            if not batches:
+                batches.append(batch)
+            return batch
+
+        with patch.object(data, "get_batch", observe):
+            trainer.run()
+        return batches[0]
+
+
+class TestLmdbTrainingLoop(_TrainingDirectory):
+    def _make_lmdb_config(self, numb_steps: int = 3) -> dict:
+        self.lmdb_path = os.path.abspath("train.lmdb")
+        self.val_lmdb_path = os.path.abspath("val.lmdb")
+        _create_test_lmdb(self.lmdb_path, nframes=8, natoms=6)
+        _create_test_lmdb(self.val_lmdb_path, nframes=4, natoms=6)
+        config = _make_config(numb_steps=numb_steps)
+        training = config["training"]
+        training["training_data"]["systems"] = self.lmdb_path
+        training["validation_data"]["systems"] = self.val_lmdb_path
+        training["disp_freq"] = numb_steps
+        return config
 
     def test_task_policy_uses_grouped_epoch_lengths(self) -> None:
         """The task probabilities follow the workloads of their own readers."""
@@ -687,6 +309,9 @@ class TestLmdbDatasetGroups(unittest.TestCase):
             _make_multitask_config,
         )
 
+        first, second = os.path.abspath("first.lmdb"), os.path.abspath("second.lmdb")
+        _create_test_lmdb(first, nframes=2, natoms=6)
+        _create_test_lmdb(second, nframes=8, natoms=8)
         script = _make_multitask_config(_descriptor_se_e2_a, numb_steps=10)
         training = script["training"]
         del training["model_prob"]
@@ -694,154 +319,16 @@ class TestLmdbDatasetGroups(unittest.TestCase):
         training["data_dict"] = {
             "model_1": {
                 "training_data": [
-                    {"systems": self.first, "batch_size": 1, "prob": 0.5},
-                    {"systems": self.second, "batch_size": 2, "prob": 0.5},
+                    {"systems": first, "batch_size": 1, "prob": 0.5},
+                    {"systems": second, "batch_size": 2, "prob": 0.5},
                 ]
             },
-            "model_2": {"training_data": {"systems": self.first, "batch_size": 1}},
+            "model_2": {"training_data": {"systems": first, "batch_size": 1}},
         }
-        config, links, _ = resolve_training(script)
-        trainer = get_trainer(config, shared_links=links)
-        self.addCleanup(trainer._close_data_systems)
+        trainer = self._trainer(*resolve_training(script))
         np.testing.assert_allclose(
             [task.probability for task in trainer.tasks.values()], [0.8, 0.2]
         )
-
-    def test_group_probability_and_statistics_keep_sources_separate(self) -> None:
-        data = get_data(
-            [
-                {"systems": self.first, "batch_size": 1, "prob": 0.6},
-                {"systems": self.parent, "batch_size": 2, "prob": 0.4},
-            ],
-            ["O", "H"],
-            seed=0,
-        )
-        self.addCleanup(data.close)
-        np.testing.assert_allclose(data.sys_probs, [0.6, 0.4])
-        samples = make_stat_input(data, 1)
-        self.assertEqual(len(samples), 2)
-        self.assertEqual([sample["coord"].shape[1] for sample in samples], [6, 8])
-        self.assertEqual([sample["coord"].shape[0] for sample in samples], [1, 2])
-
-    def test_full_validation_caches_each_lmdb_separately(self) -> None:
-        data = get_data(
-            {"systems": [self.first, self.second], "batch_size": 1}, ["O", "H"]
-        )
-        self.addCleanup(data.close)
-        sources = list(iter_data_sources(data))
-        first = [view for source in sources for view in source.data_systems]
-        second = [view for source in sources for view in source.data_systems]
-        self.assertEqual(len(first), 2)
-        for cached, repeated in zip(first, second, strict=True):
-            self.assertIs(cached, repeated)
-        self.assertEqual(
-            [system.get_test()["coord"].shape[0] for system in second], [2, 8]
-        )
-
-    def test_distributed_epoch_accounts_for_each_leaf_padding(self) -> None:
-        paths = [
-            os.path.join(self.directory, f"tiny_{index}.lmdb") for index in range(2)
-        ]
-        for path in paths:
-            _create_test_lmdb(path, nframes=1, natoms=6)
-        for rank in (0, 1):
-            data = get_data(
-                {"systems": paths, "batch_size": 1},
-                ["O", "H"],
-                seed=0,
-                rank=rank,
-                world_size=2,
-            )
-            self.addCleanup(data.close)
-            trainer = Trainer.__new__(Trainer)
-            task = TrainingTask(
-                "Default", torch.nn.Module(), EnergyLoss(1.0), training_data=data
-            )
-            trainer.tasks = {task.key: task}
-            trainer.world_size = 2
-            self.assertEqual(trainer._epoch_length("Default"), 2)
-
-    def test_neighbor_statistics_visit_both_lmdbs(self) -> None:
-        data = get_neighbor_stat_data(
-            {"systems": [self.first, self.parent], "batch_size": 1}, ["O", "H"]
-        )
-        self.assertEqual(data.get_ntypes(), 2)
-        self.assertEqual(
-            [types.shape[1] for _, types, _, _ in data.iter_neighbor_sets()], [6, 8]
-        )
-
-
-class TestLmdbTrainingLoop(unittest.TestCase):
-    """End-to-end: get_trainer routes an LMDB path and runs training steps."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.tmpdir = tempfile.mkdtemp()
-        cls.lmdb_path = os.path.join(cls.tmpdir, "train.lmdb")
-        cls.mixed_lmdb_path = os.path.join(cls.tmpdir, "mixed.lmdb")
-        cls.val_lmdb_path = os.path.join(cls.tmpdir, "val.lmdb")
-        _create_test_lmdb(cls.lmdb_path, nframes=8, natoms=6)
-        _create_mixed_nloc_test_lmdb(cls.mixed_lmdb_path)
-        _create_test_lmdb(cls.val_lmdb_path, nframes=4, natoms=6)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        shutil.rmtree(cls.tmpdir, ignore_errors=True)
-
-    def _make_lmdb_config(self, numb_steps: int = 3) -> dict:
-        return {
-            "model": {
-                "type_map": ["O", "H"],
-                "descriptor": {
-                    "type": "se_e2_a",
-                    "sel": [6, 12],
-                    "rcut_smth": 0.50,
-                    "rcut": 3.00,
-                    "neuron": [8, 16],
-                    "resnet_dt": False,
-                    "axis_neuron": 4,
-                    "type_one_side": True,
-                    "seed": 1,
-                },
-                "fitting_net": {
-                    "neuron": [16, 16],
-                    "resnet_dt": True,
-                    "seed": 1,
-                },
-                "data_stat_nbatch": 1,
-            },
-            "learning_rate": {
-                "type": "exp",
-                "decay_steps": 500,
-                "start_lr": 0.001,
-                "stop_lr": 3.51e-8,
-            },
-            "loss": {
-                "type": "ener",
-                "start_pref_e": 0.02,
-                "limit_pref_e": 1,
-                "start_pref_f": 1000,
-                "limit_pref_f": 1,
-                "start_pref_v": 0,
-                "limit_pref_v": 0,
-            },
-            "training": {
-                "training_data": {
-                    "systems": self.lmdb_path,
-                    "batch_size": 1,
-                },
-                "validation_data": {
-                    "systems": self.val_lmdb_path,
-                    "batch_size": 1,
-                    "numb_btch": 1,
-                },
-                "numb_steps": numb_steps,
-                "seed": 10,
-                "disp_file": "lcurve.out",
-                "disp_freq": numb_steps,
-                "save_freq": numb_steps,
-            },
-        }
 
     def test_get_trainer_runs_weighted_lmdb_groups(self) -> None:
         config = self._make_lmdb_config(numb_steps=2)
@@ -858,31 +345,17 @@ class TestLmdbTrainingLoop(unittest.TestCase):
             self.lmdb_path,
             self.val_lmdb_path,
         ]
-        config = normalize(update_deepmd_input(config, warning=False))
-        cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-        try:
-            trainer = get_trainer(config)
-            data = trainer.tasks["Default"].training_data
-            np.testing.assert_allclose(data.sys_probs, [0.6, 0.4])
-            trainer.run()
-        finally:
-            os.chdir(cwd)
+        trainer = self._trainer(*resolve_training(config))
+        data = trainer.tasks["Default"].training_data
+        np.testing.assert_allclose(data.sys_probs, [0.6, 0.4])
+        trainer.run()
 
     def test_numb_epoch_counts_passes_over_the_lmdb(self) -> None:
         """One epoch is one pass over the frames of the LMDB."""
         config = self._make_lmdb_config()
         del config["training"]["numb_steps"]
         config["training"]["numb_epoch"] = 2.0
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
-
-        cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-        try:
-            trainer = get_trainer(config)
-        finally:
-            os.chdir(cwd)
+        trainer = self._trainer(*resolve_training(config))
 
         # train.lmdb holds eight frames, read one frame per batch.
         self.assertEqual(trainer.num_steps, 2 * 8)
@@ -899,18 +372,9 @@ class TestLmdbTrainingLoop(unittest.TestCase):
         config["training"]["numb_epoch"] = 3.0
         config["training"]["training_data"]["systems"] = self.mixed_lmdb_path
         config["training"]["training_data"]["batch_size"] = "mix:27"
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
-
-        cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-        try:
-            trainer = get_trainer(config)
-        finally:
-            os.chdir(cwd)
+        trainer = self._trainer(*resolve_training(config))
 
         data = trainer.tasks["Default"].training_data
-        self.assertTrue(data._reader.mixed_nloc)
         self.assertEqual(trainer.num_steps, 3 * data.nbatches[0])
 
     def test_mixed_nloc_statistics_and_training(self) -> None:
@@ -920,17 +384,11 @@ class TestLmdbTrainingLoop(unittest.TestCase):
         config["training"]["training_data"].update(
             systems=self.mixed_lmdb_path, batch_size=2
         )
-        config = normalize(update_deepmd_input(config, warning=False))
         with patch.dict(os.environ, {"DP_LMDB_NUM_WORKERS": "2"}):
-            cwd = os.getcwd()
-            os.chdir(self.tmpdir)
-            try:
-                trainer = get_trainer(config)
-                data = trainer.tasks["Default"].training_data
-                self.assertEqual(data.get_stat_nsystems(), 2)
-                trainer.run()
-            finally:
-                os.chdir(cwd)
+            trainer = self._trainer(*resolve_training(config))
+            data = trainer.tasks["Default"].training_data
+            self.assertEqual(data.get_stat_nsystems(), 2)
+            trainer.run()
         self.assertTrue(data._batch_iterator.closed)
         self.assertIsNone(data._batch_iterator._pool)
         self.assertTrue(data._reader.closed)
@@ -939,85 +397,57 @@ class TestLmdbTrainingLoop(unittest.TestCase):
         """``mix:N`` reaches the trainer and its padded batches train."""
         config = self._make_lmdb_config(numb_steps=2)
         config["model"]["data_stat_nbatch"] = 10
-        config["training"]["training_data"]["systems"] = self.mixed_lmdb_path
-        # The fixture holds five 6-atom and five 9-atom frames; this budget
-        # puts a batch boundary inside the atom-count-sorted run, so at least
-        # one batch spans both sizes and is padded.
-        config["training"]["training_data"]["batch_size"] = "mix:27"
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
-
-        with tempfile.TemporaryDirectory(dir=self.tmpdir) as run_dir:
-            cwd = os.getcwd()
-            os.chdir(run_dir)
-            try:
-                trainer = get_trainer(config)
-                data = trainer.tasks["Default"].training_data
-                self.assertTrue(data._reader.mixed_nloc)
-                # Statistics keep their own fixed-nloc view, so padding never
-                # reaches the per-type accumulators.
-                self.assertEqual(data.get_stat_nsystems(), 2)
-                for sys_idx in range(data.get_stat_nsystems()):
-                    stat = next(data.iter_stat_batches(sys_idx))
-                    self.assertTrue((stat["atype"] >= 0).all())
-                padded = next(
-                    batch
-                    for batch in (data.get_batch() for _ in range(10))
-                    if (batch["atype"] < 0).any()
-                )
-                self.assertEqual(padded["atype"].shape[1], 9)
-                self.assertEqual(padded["coord"].shape[1], 9)
-                self.assertEqual(padded["force"].shape[1], 9)
-                np.testing.assert_array_equal(padded["force"][padded["atype"] < 0], 0.0)
-                # Per-frame atom counts stay real, not padded.
-                self.assertEqual(sorted(set(padded["natoms"][:, 0].tolist())), [6, 9])
-                trainer.run()
-            finally:
-                os.chdir(cwd)
+        _create_mixed_nloc_test_lmdb("pair.lmdb", frames_per_size=1)
+        config["training"]["training_data"].update(
+            systems="pair.lmdb", batch_size="mix:27"
+        )
+        trainer = self._trainer(*resolve_training(config))
+        data = trainer.tasks["Default"].training_data
+        # Statistics keep their own fixed-nloc view, so padding never
+        # reaches the per-type accumulators.
+        self.assertEqual(data.get_stat_nsystems(), 2)
+        for sys_idx in range(data.get_stat_nsystems()):
+            stat = next(data.iter_stat_batches(sys_idx))
+            self.assertTrue((stat["atype"] >= 0).all())
+        padded = self._training_batch(trainer)
+        self.assertTrue((padded["atype"] < 0).any())
+        self.assertEqual(padded["coord"].ndim, 3)
+        self.assertEqual(padded["atype"].ndim, 2)
+        self.assertNotIn("n_node", padded)
+        self.assertEqual(padded["atype"].shape[1], 9)
+        self.assertEqual(padded["coord"].shape[1], 9)
+        self.assertEqual(padded["force"].shape[1], 9)
+        np.testing.assert_array_equal(padded["force"][padded["atype"] < 0], 0.0)
+        # Per-frame atom counts stay real, not padded.
+        self.assertEqual(sorted(set(padded["natoms"][:, 0].tolist())), [6, 9])
 
 
-class TestRaggedTrainingBatches(unittest.TestCase):
-    """A model reading a flat node axis is fed one, with nothing padded."""
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.tmpdir)
-        self.lmdb_path = os.path.join(self.tmpdir, "mixed.lmdb")
-        self.spin_lmdb_path = os.path.join(self.tmpdir, "mixed-spin.lmdb")
-        _create_mixed_nloc_test_lmdb(self.lmdb_path)
-        _create_mixed_nloc_test_lmdb(self.spin_lmdb_path, include_spin=True)
+class TestRaggedTrainingBatches(_TrainingDirectory):
+    """Models supporting a flat node axis train without padding."""
 
     def _config_for_model(
         self,
         model: dict,
-        loss: dict,
+        loss: dict | None = None,
         *,
         lmdb_path: str | None = None,
     ) -> dict:
-        config = {
-            "model": model,
-            "learning_rate": {
-                "type": "exp",
-                "decay_steps": 500,
-                "start_lr": 1e-3,
-                "stop_lr": 3.5e-8,
-            },
-            "loss": loss,
-            "training": {
-                "training_data": {
-                    "systems": self.lmdb_path if lmdb_path is None else lmdb_path,
-                    "batch_size": "mix:27",
-                },
-                "numb_steps": 2,
-                "seed": 10,
-                "disp_file": "lcurve.out",
-                "disp_freq": 1,
-                "save_freq": 100,
-            },
-        }
-        return normalize(update_deepmd_input(config, warning=False))
+        config = _make_config(model=model, numb_steps=2)
+        config["learning_rate"]["stop_lr"] = 3.5e-8
+        if loss is not None:
+            config["loss"] = loss
+        training = config["training"]
+        del training["validation_data"]
+        training.update(disp_freq=1, save_freq=100)
+        training["training_data"].update(
+            systems=self.mixed_lmdb_path if lmdb_path is None else lmdb_path,
+            batch_size="mix:27",
+        )
+        return resolve_training(config)[0]
 
-    def _config(self, descriptor: dict, **model_options: Any) -> dict:
+    def _config(
+        self, descriptor: dict, *, lmdb_path: str | None = None, **model_options: Any
+    ) -> dict:
         return self._config_for_model(
             {
                 "type_map": ["O", "H"],
@@ -1030,15 +460,7 @@ class TestRaggedTrainingBatches(unittest.TestCase):
                 "data_stat_nbatch": 1,
                 **model_options,
             },
-            {
-                "type": "ener",
-                "start_pref_e": 0.02,
-                "limit_pref_e": 1,
-                "start_pref_f": 1000,
-                "limit_pref_f": 1,
-                "start_pref_v": 0,
-                "limit_pref_v": 0,
-            },
+            lmdb_path=lmdb_path,
         )
 
     @staticmethod
@@ -1134,94 +556,59 @@ class TestRaggedTrainingBatches(unittest.TestCase):
             "limit_pref_fm": 1,
         }
 
-    def _run(self, descriptor: dict, *, compile: bool = False):
-        """Train two steps and return the trainer plus one drawn batch."""
-        config = self._config(descriptor)
-        config["training"]["enable_compile"] = compile
-        cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-        try:
-            trainer = get_trainer(config)
-            self.addCleanup(trainer._close_data_systems)
-            batch = trainer.tasks["Default"].training_data.get_batch()
-            trainer.run()
-            return trainer, batch
-        finally:
-            os.chdir(cwd)
+    def _run(self, config: dict) -> tuple[Trainer, dict]:
+        """Run two updates and return the first training batch."""
+        trainer = self._trainer(config)
+        return trainer, self._training_batch(trainer)
 
-    def _run_spin(self, model: dict):
-        """Train a spin model for two mixed-size steps and return one batch."""
-        config = self._config_for_model(
-            model,
-            self._spin_loss(),
-            lmdb_path=self.spin_lmdb_path,
-        )
-        cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-        try:
-            trainer = get_trainer(config)
-            self.addCleanup(trainer._close_data_systems)
-            batch = trainer.tasks["Default"].training_data.get_batch()
-            trainer.run()
-            return trainer, batch
-        finally:
-            os.chdir(cwd)
+    def _spin_config(self, model: dict) -> dict:
+        path = os.path.abspath("mixed-spin.lmdb")
+        _create_mixed_nloc_test_lmdb(path, include_spin=True, frames_per_size=1)
+        return self._config_for_model(model, self._spin_loss(), lmdb_path=path)
 
     def test_min_pair_dist_filters_ragged_batches(self) -> None:
-        """Too-close frames leave a ragged batch together with their atoms."""
-        config = self._config(self._dpa1())
-        config["training"]["training_data"]["min_pair_dist"] = 1.0e-3
-        cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-        try:
-            # A frame that clears its window carries a margin it reaches
-            # rather than its minimum, so the distances that set a splitting
-            # threshold are measured on the geometry itself. A unit pair
-            # threshold makes each margin the minimum pair distance in Å.
-            probe = get_trainer(copy.deepcopy(config))
-            self.addCleanup(probe._close_data_systems)
-            batch = probe.tasks["Default"].training_data.get_batch()
-            distances = compute_min_pair_margin_batch(
-                np.asarray(batch["coord"]),
-                np.asarray(batch["box"]),
-                np.asarray(batch["atype"]),
-                pair_half_thresholds(1.0, 2),
-                n_node=np.asarray(batch["n_node"]),
-            )
-            threshold = float(np.median(distances))
-            self.assertTrue((distances < threshold).any())
-
-            config["training"]["training_data"]["min_pair_dist"] = threshold
-            trainer = get_trainer(copy.deepcopy(config))
-            self.addCleanup(trainer._close_data_systems)
-            data = trainer.tasks["Default"].training_data
-            self.assertTrue(data._reader.ragged_batches)
-            dropped = False
-            for _ in range(6):
-                input_dict, label_dict = trainer.get_data(is_train=True)
-                kept = label_dict["pair_margin"].reshape(-1)
-                nframes = input_dict["n_node"].shape[0]
-                nnodes = int(input_dict["n_node"].sum())
-                self.assertTrue(bool((kept >= 1.0).all()))
-                self.assertEqual(kept.numel(), nframes)
-                self.assertEqual(label_dict["energy"].shape[0], nframes)
-                self.assertEqual(input_dict["coord"].shape[0], nnodes)
-                self.assertEqual(input_dict["atype"].shape[0], nnodes)
-                self.assertEqual(label_dict["force"].shape[0], nnodes)
-                # `mix:27` packs three frames unless the filter removes one.
-                dropped = dropped or nframes < 3
-            self.assertTrue(dropped)
-            trainer.run()
-        finally:
-            os.chdir(cwd)
+        """Removing a short pair drops exactly its frame and aligned node labels."""
+        sizes = [6, 9, 9]
+        frames = []
+        expected = {}
+        for index, nloc in enumerate(sizes):
+            coord = np.zeros((nloc, 3))
+            coord[:, 0] = np.arange(nloc)
+            coord[:, 1] = index
+            if index == 1:
+                coord[1, 0] = 0.25
+            force = np.arange(nloc * 3, dtype=float).reshape(nloc, 3) + 100 * index
+            energy = float(index + 1)
+            frame = _make_frame(nloc, index)
+            frame["coords"] = _encode_array(coord)
+            frame["energies"] = _encode_array(np.array(energy))
+            frame["forces"] = _encode_array(force)
+            frames.append(frame)
+            if index != 1:
+                expected[nloc] = coord, energy, force
+        path = os.path.abspath("filtered.lmdb")
+        write_mixed_lmdb(path, sizes, frames)
+        config = self._config(self._dpa1(), lmdb_path=path)
+        config["training"]["training_data"]["min_pair_dist"] = 0.5
+        trainer = self._trainer(config)
+        inputs, labels = trainer.get_data()
+        counts = inputs["n_node"].tolist()
+        self.assertEqual(sorted(counts), [6, 9])
+        self.assertEqual(inputs["atype"].shape, (15,))
+        self.assertEqual(labels["pair_margin"].numel(), 2)
+        self.assertTrue((labels["pair_margin"] >= 1).all())
+        coords, energies, forces = zip(*(expected[n] for n in counts), strict=True)
+        np.testing.assert_array_equal(inputs["coord"].cpu(), np.concatenate(coords))
+        np.testing.assert_array_equal(labels["energy"].cpu().reshape(-1), energies)
+        np.testing.assert_array_equal(labels["force"].cpu(), np.concatenate(forces))
+        trainer.run()
 
     @unittest.skipUnless(DEVICE.type == "cuda", "requires CUDA streams")
     def test_side_stream_preserves_the_training_sequence(self) -> None:
         """The main stream consumes the queued graph and advances exactly once."""
         config = self._config(self._dpa1())
         config["training"]["neighbor_graph_method"] = "dense"
-        trainer = get_trainer(config)
-        self.addCleanup(trainer._close_data_systems)
+        trainer = self._trainer(config)
         task = trainer.tasks["Default"]
         data = task.training_data
         trainer.get_data()
@@ -1242,8 +629,7 @@ class TestRaggedTrainingBatches(unittest.TestCase):
 
     def test_full_neighborhood_trains_on_a_flat_node_axis(self) -> None:
         """DPA1 with full neighborhoods trains without padded rows."""
-        trainer, batch = self._run(self._dpa1())
-        self.assertTrue(trainer.tasks["Default"].training_data._reader.ragged_batches)
+        _, batch = self._run(self._config(self._dpa1()))
         self.assertEqual(batch["coord"].ndim, 2)
         self.assertEqual(batch["atype"].ndim, 1)
         self.assertEqual(batch["coord"].shape[0], int(batch["n_node"].sum()))
@@ -1259,71 +645,51 @@ class TestRaggedTrainingBatches(unittest.TestCase):
         each while the same learned model unbridged trains on shuffled ones.
         """
         config = self._config(self._dpa4c(), bridging_method="ZBL")
-        cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-        try:
-            trainer = get_trainer(config)
-            self.addCleanup(trainer._close_data_systems)
-            batch = trainer.tasks["Default"].training_data.get_batch()
-            trainer.run()
-        finally:
-            os.chdir(cwd)
-
-        self.assertEqual(
-            type(trainer.tasks["Default"].model).__name__, "LinearEnergyModel"
+        trainer, batch = self._run(config)
+        record = trainer.tasks["Default"].model.serialize()
+        self.assertTrue(
+            any(
+                term["type"] == "inner_potential" and term["mode"] == "ZBL"
+                for term in record["models"]
+            )
         )
-        self.assertTrue(trainer.tasks["Default"].training_data._reader.ragged_batches)
-        self.assertEqual(batch["coord"].ndim, 2)
-        self.assertEqual(batch["coord"].shape[0], int(batch["n_node"].sum()))
+        nodes = int(batch["n_node"].sum())
+        self.assertEqual(batch["coord"].shape, (nodes, 3))
+        self.assertEqual(batch["force"].shape, (nodes, 3))
+        self.assertEqual(batch["energy"].shape[0], len(batch["n_node"]))
 
     def test_loss_layout_and_hessian_contract(self) -> None:
         """Generalized forces need padding and both Hessian losses require labels."""
-        cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-        try:
-            config = self._config(self._dpa1())
-            config["loss"].update(start_pref_h=2.0, limit_pref_h=2.0)
-            with self.assertRaisesRegex(RuntimeError, "Required LMDB field 'hessian'"):
-                trainer = get_trainer(config)
-                self.addCleanup(trainer._close_data_systems)
-                trainer.tasks["Default"].training_data.get_batch()
-            config = self._config(self._dpa1())
-            config["loss"].update(start_pref_h=1.0, hvp={})
-            with self.assertRaisesRegex(ValueError, "requires a Hessian"):
-                trainer = get_trainer(config)
-                self.addCleanup(trainer._close_data_systems)
-                trainer.tasks["Default"].training_data.get_batch()
+        config = self._config(self._dpa1())
+        config["loss"].update(start_pref_h=2.0, limit_pref_h=2.0)
+        with self.assertRaisesRegex(RuntimeError, "Required LMDB field 'hessian'"):
+            trainer = self._trainer(config)
+            trainer.tasks["Default"].training_data.get_batch()
+        config = self._config(self._dpa1())
+        config["loss"].update(start_pref_h=1.0, hvp={})
+        with self.assertRaisesRegex(ValueError, "requires a Hessian"):
+            trainer = self._trainer(config)
+            trainer.tasks["Default"].training_data.get_batch()
 
-            config = self._config(self._dpa1())
-            config["loss"].update(
-                start_pref_gf=1.0, limit_pref_gf=1.0, numb_generalized_coord=2
-            )
-            trainer = get_trainer(config)
-            self.addCleanup(trainer._close_data_systems)
-            data = trainer.tasks["Default"].training_data
-            self.assertFalse(data._reader.ragged_batches)
-        finally:
-            os.chdir(cwd)
+        config = self._config(self._dpa1())
+        config["loss"].update(
+            start_pref_gf=1.0, limit_pref_gf=1.0, numb_generalized_coord=2
+        )
+        trainer = self._trainer(config)
+        data = trainer.tasks["Default"].training_data
+        self.assertFalse(data._reader.ragged_batches)
 
     def test_non_mixing_rule_keeps_the_rectangular_layout(self) -> None:
         """Model capability alone does not change established LMDB batches."""
         config = self._config(self._dpa1())
         config["training"]["training_data"]["batch_size"] = 2
-        cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-        try:
-            trainer = get_trainer(config)
-            self.addCleanup(trainer._close_data_systems)
-            batch = trainer.tasks["Default"].training_data.get_batch()
-        finally:
-            os.chdir(cwd)
+        trainer = self._trainer(config)
+        batch = trainer.tasks["Default"].training_data.get_batch()
 
-        self.assertFalse(trainer.tasks["Default"].training_data._reader.ragged_batches)
         self.assertEqual(batch["coord"].ndim, 3)
         self.assertEqual(batch["atype"].ndim, 2)
         self.assertNotIn("n_node", batch)
 
-    @REQUIRES_SUPPORTED_COMPILE
     def test_compiled_graph_model_trains_on_a_flat_node_axis(self) -> None:
         """The compiled lower reads the flat axis too, so compiling changes nothing.
 
@@ -1331,72 +697,61 @@ class TestRaggedTrainingBatches(unittest.TestCase):
         ``N == nframes * nloc`` were the frame, node and edge counts not kept
         as independent symbols.
         """
-        trainer, batch = self._run(self._dpa1(), compile=True)
+        config = self._config(self._dpa1())
+        config["training"]["enable_compile"] = True
+        trainer, batch = self._run(config)
         self.assertTrue(trainer.tasks["Default"].executor._graphs)
         self.assertTrue((batch["atype"] >= 0).all())
         self.assertEqual(batch["coord"].shape[0], int(batch["n_node"].sum()))
 
     def test_native_spin_trains_on_a_flat_node_axis(self) -> None:
         """Native spin carries moments and magnetic labels through ragged training."""
-        trainer, batch = self._run_spin(self._dpa4_native_spin_model())
+        _, batch = self._run(self._spin_config(self._dpa4_native_spin_model()))
 
-        self.assertTrue(trainer.tasks["Default"].training_data._reader.ragged_batches)
         self.assertEqual(batch["coord"].ndim, 2)
         self.assertEqual(batch["spin"].shape, batch["coord"].shape)
         self.assertEqual(batch["force_mag"].shape, batch["coord"].shape)
+        self.assertEqual(sorted(batch["n_node"]), [6, 9])
         self.assertEqual(batch["coord"].shape[0], int(batch["n_node"].sum()))
         self.assertTrue((batch["atype"] >= 0).all())
 
     def test_virtual_spin_trains_on_a_rectangular_node_axis(self) -> None:
         """Virtual-atom spin keeps mixed-size training rectangular and masked."""
-        trainer, batch = self._run_spin(self._virtual_spin_model())
+        _, batch = self._run(self._spin_config(self._virtual_spin_model()))
 
-        self.assertFalse(trainer.tasks["Default"].training_data._reader.ragged_batches)
         self.assertEqual(batch["coord"].ndim, 3)
         self.assertEqual(batch["spin"].shape, batch["coord"].shape)
         self.assertEqual(batch["force_mag"].shape, batch["coord"].shape)
         self.assertNotIn("n_node", batch)
-        self.assertTrue((batch["atype"] < 0).any())
-
-    def test_bounded_model_keeps_padded_batches(self) -> None:
-        """SE-A keeps rectangular mixed-size batches for bounded neighborhoods."""
-        trainer, batch = self._run(self._se_e2_a())
-        self.assertFalse(trainer.tasks["Default"].training_data._reader.ragged_batches)
-        self.assertEqual(batch["coord"].ndim, 3)
-        self.assertEqual(batch["atype"].ndim, 2)
-        self.assertNotIn("n_node", batch)
+        self.assertEqual(sorted(batch["natoms"][:, 0]), [6, 9])
+        padding = batch["atype"] < 0
+        self.assertEqual(padding.sum(), 3)
+        np.testing.assert_array_equal(batch["force_mag"][padding], 0)
 
     def test_layout_is_settled_before_the_pass_is_counted(self) -> None:
         """The six- and nine-atom frames fit mix:15 together only on a flat axis."""
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(self.tmpdir)
         _create_mixed_nloc_test_lmdb("pair.lmdb", frames_per_size=1)
-        config = self._config(self._dpa1())
+        config = self._config(self._dpa1(), lmdb_path="pair.lmdb")
         training = config["training"]
         del training["numb_steps"]
         training.update(numb_epoch=1.0, save_freq=1)
-        training["training_data"].update(systems="pair.lmdb", batch_size="mix:15")
+        training["training_data"]["batch_size"] = "mix:15"
         training["validation_data"] = dict(training["training_data"], numb_btch=1)
 
-        full = get_trainer(copy.deepcopy(config))
-        self.addCleanup(full._close_data_systems)
+        full = self._trainer(copy.deepcopy(config))
         self.assertEqual(full.num_steps, 1)
         task = full.tasks["Default"]
         self.assertEqual(task.training_data.get_batch()["coord"].shape, (15, 3))
         task.model.atomic_model.descriptor.disable_graph_lower()
         torch.save(full.wrapper.state_dict(), "bounded.pt")
 
-        bounded = get_trainer(copy.deepcopy(config), init_model="bounded.pt")
-        self.addCleanup(bounded._close_data_systems)
+        source = TrainingSource.load(init_model="bounded.pt")
+        bounded = self._trainer(copy.deepcopy(config), TrainingBindings(source=source))
         self.assertEqual(bounded.num_steps, 2)
         bounded.run()
 
-        resumed = get_trainer(config, restart_model="model.ckpt-1.pt")
-        self.addCleanup(resumed._close_data_systems)
+        source = TrainingSource.load(restart_model="model.ckpt-1.pt")
+        resumed = self._trainer(config, TrainingBindings(source=source))
         self.assertEqual((resumed.start_step, resumed.num_steps), (1, 2))
         batch = resumed.tasks["Default"].training_data.get_batch()
         self.assertEqual(batch["coord"].ndim, 3)
-
-
-if __name__ == "__main__":
-    unittest.main()

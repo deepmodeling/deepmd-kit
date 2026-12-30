@@ -8,6 +8,9 @@ from pathlib import (
 import numpy as np
 import pytest
 
+from ...cases.deployment.expected import (
+    read_expected_ref,
+)
 from . import (
     constants,
 )
@@ -16,11 +19,11 @@ from .launch import (
 )
 from .models import (
     MODEL_DIR,
-    read_expected_ref,
 )
 from .pair import (
     CENTROID_ORDER,
     Lammps,
+    spin_tallies,
 )
 from .spin import (
     spin_commands,
@@ -64,8 +67,9 @@ def data_files(
         assert lo < box[1] / 2 < hi
     else:
         # All atoms belong to rank 0. Rank 1 receives Ni ghosts near the
-        # x=30 boundary while rank 2 receives periodic O images at x=90.
-        box[1] = 90
+        # x=30 boundary, rank 2 stays empty, and rank 3 receives periodic O
+        # images at x=120.
+        box[1] = 120
         coord[:2, 0] += 14
     write_lmp_data(box, coord, types, variant, spin=spin)
     return data_file, variant
@@ -79,16 +83,7 @@ def test_pair_deepspin(
     data_file = data_files[0]
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
         lmp.commands_list(spin_commands(data_file, model, "deepspin"))
-        lmp.commands_list(
-            [
-                "compute eatom all pe/atom pair",
-                "compute p all pressure NULL pair",
-                "compute v all centroid/stress/atom NULL pair",
-                "compute totals all reduce sum c_eatom c_v[1]",
-                "thermo_style custom step pe c_totals[1] c_totals[2] c_p[*]",
-                "run 0",
-            ]
-        )
+        energy, pressure, atomic = spin_tallies(lmp)
         assert lmp.get_thermo("pe") == pytest.approx(reference["e"].item())
         np.testing.assert_allclose(
             lmp.gather_atoms("f", 1, 3), reference["f"], atol=1e-8, rtol=0
@@ -101,23 +96,17 @@ def test_pair_deepspin(
         )
         np.testing.assert_allclose(magnetic, expected, atol=1e-8, rtol=0)
         np.testing.assert_array_equal(magnetic[reference["atype"] == 1], 0)
-        np.testing.assert_allclose(
-            lmp.gather("c_eatom", 1, 1), reference["ae"], atol=1e-8, rtol=1e-8
-        )
+        np.testing.assert_allclose(energy, reference["ae"], atol=1e-8, rtol=1e-8)
 
         # LAMMPS reports centroid stresses in pressure units times volume.
         virial = reference["av"].reshape(-1, 9)[:, CENTROID_ORDER]
-        pressure = lmp.numpy.extract_compute("p", 0, 1)[:6] / constants.nktv2p
         np.testing.assert_allclose(
             pressure,
             virial[:, :6].sum(axis=0) / lmp.get_thermo("vol"),
             atol=1e-8,
             rtol=1e-8,
         )
-        stress = np.array(lmp.gather("c_v", 1, 9)).reshape(-1, 9)
-        np.testing.assert_allclose(
-            -stress / constants.nktv2p, virial, atol=1e-8, rtol=1e-8
-        )
+        np.testing.assert_allclose(atomic, virial, atol=1e-8, rtol=1e-8)
         lmp.command("run 1")
 
 
@@ -129,7 +118,7 @@ def test_pair_deepspin(
 def test_pair_deepspin_mpi_matches_single_rank(
     model: Path, data_files: tuple[Path, Path], pair_style: str, split: bool
 ) -> None:
-    nprocs = 3 if split and "zbl" not in model.stem else 2
+    nprocs = 4 if split and "zbl" not in model.stem else 2
     single, multi = [
         run_pair(
             data_files[split],

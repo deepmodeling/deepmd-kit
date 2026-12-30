@@ -1,13 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""The batch boundary rejects a charge state no embedding row answers.
-
-Training batches pass through
-:func:`deepmd.data.batch.normalize_batch`, whatever data system
-produced them, and the charge and multiplicity gathers behind the condition
-are unguarded. A value that names no table row therefore has to fail here, on
-the numpy batch, rather than be truncated onto a neighbouring row inside the
-compiled forward.
-"""
+"""Validate charge and multiplicity before model embedding lookup."""
 
 import tempfile
 import unittest
@@ -16,16 +8,32 @@ from pathlib import (
 )
 
 import numpy as np
+import pytest
 
 from deepmd.data.array.reader import (
     DeepmdData,
 )
 from deepmd.data.batch import (
     normalize_batch,
+    split_batch,
 )
+from deepmd.dpmodel.charge_state import (
+    validate_charge_states,
+)
+from deepmd.evaluation.inputs import (
+    condition_fields,
+)
+
+from ...support.sampling import preserve_data_rng as preserve_data_rng
+
+pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 #: Conditions that address no table row, with the value each one violates.
 UNADDRESSABLE_STATES = (
+    ([], "complete"),
+    ([1.0], "complete"),
+    ([[np.nan, 1.0]], "charge must be an integer"),
+    ([[0.0, np.inf]], "multiplicity must be an integer"),
     ([[0.5, 1.0]], "charge must be an integer"),
     ([[0.0, 1.5]], "multiplicity must be an integer"),
     ([[-101.0, 1.0]], r"charge must lie in \[-100, 100\)"),
@@ -36,10 +44,10 @@ UNADDRESSABLE_STATES = (
 
 
 class TestNormalizeBatchChargeState(unittest.TestCase):
-    """The shared chokepoint every data system feeds."""
+    """Only available charge conditions reach the model."""
 
     @staticmethod
-    def _batch(charge_spin, nframes: int = 1) -> dict:
+    def _batch(charge_spin: list[list[float]], nframes: int = 1) -> dict:
         return {
             "coord": np.zeros((nframes, 2, 3)),
             "type": np.zeros((nframes, 2), dtype=int),
@@ -51,7 +59,7 @@ class TestNormalizeBatchChargeState(unittest.TestCase):
         for state, message in UNADDRESSABLE_STATES:
             with self.subTest(charge_spin=state):
                 with self.assertRaisesRegex(ValueError, message):
-                    normalize_batch(self._batch(state))
+                    validate_charge_states(state)
 
     def test_every_frame_is_checked(self) -> None:
         # A valid first frame must not mask an invalid later one.
@@ -60,13 +68,17 @@ class TestNormalizeBatchChargeState(unittest.TestCase):
 
     def test_addressable_states_pass_through_unchanged(self) -> None:
         batch = normalize_batch(self._batch([[-1.0, 3.0], [2.0, 0.0]], nframes=2))
-        np.testing.assert_allclose(batch["charge_spin"], [[-1.0, 3.0], [2.0, 0.0]])
+        inputs, _ = split_batch(batch)
+        np.testing.assert_array_equal(inputs["charge_spin"], [[-1.0, 3.0], [2.0, 0.0]])
 
     def test_an_unclaimed_condition_is_left_alone(self) -> None:
         # ``find_charge_spin`` false means the frame carries a placeholder the
         # model never reads, so it is not a state and is not checked.
         batch = dict(self._batch([[0.5, 1.0]]), find_charge_spin=0.0)
-        self.assertIsNotNone(normalize_batch(batch)["charge_spin"])
+        normalized = normalize_batch(batch)
+        self.assertIs(normalized["charge_spin"], batch["charge_spin"])
+        inputs, _ = split_batch(normalized)
+        self.assertNotIn("charge_spin", inputs)
 
     def test_a_batch_without_a_condition_is_left_alone(self) -> None:
         batch = self._batch([[0.0, 1.0]])
@@ -91,15 +103,19 @@ class TestStandardDatasetChargeState(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
 
-    def _batch(self, charge_spin) -> dict:
+    def _batch(self, charge_spin: list[float]) -> dict:
         np.save(self.set_dir / "charge_spin.npy", np.asarray([charge_spin]))
         data = DeepmdData(str(self.root))
-        data.add("charge_spin", 2, atomic=False, must=True, high_prec=False)
+        data.add_data_requirements(
+            condition_fields(
+                dim_fparam=0, dim_aparam=0, has_charge_spin=True, has_spin=False
+            )
+        )
         return data.get_batch(1)
 
     def test_an_unaddressable_state_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "charge must be an integer"):
-            normalize_batch(self._batch([0.5, 1.0]))
+            normalize_batch(self._batch([1.00000001, 1.0]))
 
     def test_an_addressable_state_survives(self) -> None:
         batch = normalize_batch(self._batch([-1.0, 3.0]))

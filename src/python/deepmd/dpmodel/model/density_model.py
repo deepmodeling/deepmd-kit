@@ -48,14 +48,22 @@ class DensityModelBase:
     fitting_type = DensityFittingNet
     embedding_enabled = False
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        type_map = self.get_type_map()
-        if len(type_map) < 2 or type_map[-1] in PERIODIC_TABLE:
+    @staticmethod
+    def _validate_grid_type(type_map: list[str]) -> None:
+        """Keep the final type reserved for grid queries."""
+        if (
+            len(type_map) < 2
+            or type_map[-1] in PERIODIC_TABLE
+            or type_map[-1] in type_map[:-1]
+        ):
             raise ValueError(
                 "type_map must contain source atoms followed by a reserved grid type "
                 'such as "X", distinct from the real elements.'
             )
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._validate_grid_type(self.get_type_map())
         if (
             self.atomic_model.requires_complete_frames()
             or self.atomic_model.requires_full_neighbor_list()
@@ -66,6 +74,16 @@ class DensityModelBase:
                 "Grid density requires a positive env_protection for query points "
                 "that coincide with atoms."
             )
+
+    def change_type_map(
+        self, type_map: list[str], model_with_new_type_stat: Any | None = None
+    ) -> None:
+        """Reorder source elements without moving the learned query row."""
+        self._validate_grid_type(type_map)
+        query = self.get_type_map()[-1]
+        if type_map[-1] != query:
+            raise ValueError(f"The reserved grid type {query!r} must remain last.")
+        super().change_type_map(type_map, model_with_new_type_stat)
 
     def has_grid(self) -> bool:
         """Return whether the model evaluates a supplied grid."""
@@ -99,8 +117,9 @@ class DensityModelBase:
             map_stat_sampler,
         )
 
-        sampler = map_stat_sampler(sampled_func, self._grid_sample)
-        sampler.query_type = self.get_ntypes() - 1
+        sampler = map_stat_sampler(
+            sampled_func, self._grid_sample, query_type=self.get_ntypes() - 1
+        )
         super().compute_or_load_stat(
             sampler,
             stat_file_path,
@@ -124,13 +143,14 @@ class DensityModelBase:
         """Evaluate density on a grid with shape (nframes, ngrid, 3)."""
         if grid is None:
             raise ValueError("Grid density requires grid coordinates for each frame.")
-        if neighbor_list is not None or aparam is not None:
-            raise ValueError("Grid queries do not accept neighbor_list or aparam.")
+        if neighbor_list is not None:
+            raise ValueError("Grid queries do not accept an external neighbor_list.")
         result = self.call_common(
             coord,
             atype,
             box,
             fparam=fparam,
+            aparam=aparam,
             charge_spin=charge_spin,
             request=request,
             grid=grid,

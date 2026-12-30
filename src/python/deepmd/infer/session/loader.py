@@ -17,8 +17,6 @@ from typing import (
     Any,
 )
 
-import torch
-
 from deepmd.config.branches import (
     CheckpointHead,
     resolve_checkpoint_head,
@@ -30,9 +28,11 @@ from deepmd.execution.checkpoint import (
     load_model_state,
     select_checkpoint_head,
 )
+from deepmd.execution.kernels import (
+    register_archive_kernels,
+)
 from deepmd.execution.kernels.dispatch import (
     backend_device,
-    ensure_exported_kernels,
     kernel_target,
 )
 from deepmd.execution.programs.archive import (
@@ -42,6 +42,9 @@ from deepmd.execution.programs.archive import (
 )
 from deepmd.execution.programs.contract import (
     collect_common_graph_metadata,
+)
+from deepmd.execution.runtime import (
+    torch,
 )
 from deepmd.execution.runtime.device import (
     resolve_device,
@@ -126,7 +129,7 @@ def load_model(
         if support is not None:
             metadata["supports_embedding"] = support
         return ModelBinding(
-            runner=LiveGraph(model, target, infer_compile_enabled()),
+            runner=LiveGraph(model, infer_compile_enabled()),
             device=target,
             metadata=metadata,
             output_def=model.model_output_def(),
@@ -137,7 +140,7 @@ def load_model(
 
 def _load_archive(path: str, device: torch.device | None) -> ModelBinding:
     """Bind a frozen program without materializing its portable feature weights."""
-    ensure_exported_kernels()
+    register_archive_kernels()
     fold = None
     if path.endswith(".pte"):
         if device is None:

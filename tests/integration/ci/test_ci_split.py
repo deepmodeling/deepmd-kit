@@ -119,7 +119,12 @@ def test_partition_reports(tmp_path: Path) -> None:
         f"test_sample.py::test_{name}" for name in ("one", "two", "zero")
     }
     first = tmp_path / "shard-1.json"
-    assert "no device" in next(iter(json.loads(first.read_text())["skipped"].values()))
+    skipped = {
+        name: reason
+        for report in tmp_path.glob("shard-*.json")
+        for name, reason in json.loads(report.read_text())["skipped"].items()
+    }
+    assert "no device" in skipped["test_sample.py::test_zero"]
     (tmp_path / "shard-2.json").write_bytes(first.read_bytes())
     with pytest.raises(ValueError, match="incomplete"):
         _merge(tmp_path)

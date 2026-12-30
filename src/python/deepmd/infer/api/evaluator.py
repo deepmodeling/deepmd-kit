@@ -12,10 +12,12 @@ from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
+    Literal,
+    Self,
 )
 
-from deepmd.dpmodel.output_def import (
-    readout_names,
+from deepmd.infer.frames import (
+    InputVersions,
 )
 from deepmd.infer.session import (
     open_session,
@@ -25,13 +27,18 @@ from deepmd.infer.session.base import (
 )
 
 if TYPE_CHECKING:
-    import ase.neighborlist
-    import numpy as np
-    from typing_extensions import (
-        Self,
+    from collections.abc import (
+        Iterable,
     )
 
-    from deepmd.execution.runtime.budget import (
+    import ase.neighborlist
+    import numpy as np
+    import torch
+
+    from deepmd.config.branches import (
+        CheckpointHead,
+    )
+    from deepmd.evaluation.budget import (
         AutoBatchSize,
     )
     from deepmd.infer.session import (
@@ -40,6 +47,9 @@ if TYPE_CHECKING:
     from deepmd.infer.session.base import (
         ModelEvaluator,
     )
+
+
+DEFAULT_GRID_BATCH_SIZE = 4096
 
 
 class DeepEval(ModelInfo):
@@ -52,18 +62,32 @@ class DeepEval(ModelInfo):
         the reference calculation. A checkpoint (``.pt``), frozen program
         (``.pt2`` or ``.pte``), live module or serialized model record uses
         PyTorch. A registered model name resolves to its local file.
-    head : str, optional
-        Task name or alias in a multi-task training checkpoint.
-    device : str, optional
+    head : str or 0, optional
+        Select a checkpoint task by name or alias. Use 0 to inspect the first branch.
+    device : str or torch.device, optional
         Device for PyTorch execution. Compiled packages retain their target.
     auto_batch_size : bool or int or AutoBatchSize, default: True
-        If True, automatic batch size will be used. If int, it will be used
-        as the initial batch size.
+        True enables automatic frame batching. False disables it. A positive
+        integer sets the initial budget in atoms per batch. Each grid point
+        counts as one atom. A positive ``DP_INFER_BATCH_SIZE`` overrides the
+        initial budget. Pass a compatible AutoBatchSize to reuse its budget.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class to produce the neighbor list. If None, the
-        neighbor list will be built natively in the model.
-    **kwargs : dict
-        Keyword arguments.
+        Pass an ASE neighbor-list instance for a model that supports external
+        bounded searches. Evaluation updates the instance's cached neighbors
+        and may adjust its cutoffs and pair options. Use a dedicated instance.
+        Live NumPy models and grid models build their own lists.
+    nlist_backend : str, default: "auto"
+        For bounded PyTorch searches, choose ``"auto"``, ``"native"``, ``"vesin"``
+        or ``"nv"``. The default selects a search for the device. Grid and
+        spin models require ``"auto"`` or ``"native"``, as does an ASE instance.
+    neighbor_graph_method : str, default: "auto"
+        For full PyTorch neighborhoods, leave ``nlist_backend="auto"`` and
+        omit ``neighbor_list``. The default depends on the device and frame
+        count. Explicit choices are ``"dense"``, ``"ase"``, ``"cell"``, ``"vesin"``
+        and ``"nv"``. The CPU-only ``"cell"`` search transfers the graph to
+        the model device.
+    neighbor_skin : float, default: 0.0
+        Search skin in Å for PyTorch models. Zero disables Verlet caching.
     """
 
     _evaluators: ClassVar[dict[str, type[DeepEval]]]
@@ -76,13 +100,21 @@ class DeepEval(ModelInfo):
         *,
         auto_batch_size: bool | int | AutoBatchSize = True,
         neighbor_list: ase.neighborlist.NewPrimitiveNeighborList | None = None,
-        **kwargs: Any,
+        head: CheckpointHead = None,
+        device: str | torch.device | None = None,
+        nlist_backend: str = "auto",
+        neighbor_graph_method: str = "auto",
+        neighbor_skin: float = 0.0,
     ) -> Self:
         session = open_session(
             model_file,
             auto_batch_size=auto_batch_size,
             neighbor_list=neighbor_list,
-            **kwargs,
+            head=head,
+            device=device,
+            nlist_backend=nlist_backend,
+            neighbor_graph_method=neighbor_graph_method,
+            neighbor_skin=neighbor_skin,
         )
         kind = session.output_kind
         model_type = cls._evaluators.get(kind)
@@ -102,6 +134,33 @@ class DeepEval(ModelInfo):
         evaluator.metadata = session.metadata
         return evaluator
 
+    @property
+    def head(self) -> str | None:
+        """Canonical task name of the selected branch, when recorded."""
+        return self.session.head
+
+    @property
+    def available_outputs(self) -> frozenset[str]:
+        """Public output names that this loaded model can compute."""
+        return self.session.available_outputs
+
+    def require_outputs(self, outputs: str | Iterable[str]) -> None:
+        """Ensure every named output is computed by this loaded model.
+
+        Parameters
+        ----------
+        outputs : str or Iterable[str]
+            One public output name or an iterable of public output names.
+
+        Raises
+        ------
+        ValueError
+            If a requested name is not part of the model's public schema.
+        NotImplementedError
+            If a requested output is unavailable in this session.
+        """
+        self.session.require_outputs(outputs)
+
     def close(self) -> None:
         """Release resources held by the model evaluator."""
         self.session.close()
@@ -115,10 +174,10 @@ class DeepEval(ModelInfo):
     @cached_property
     def _readout(self) -> tuple[str, str]:
         """Bind site and frame names for a reduced fitting head."""
-        field = self.output_def.def_outp.readout()
-        if field is None:
+        readout = self.output_def.readout(self.output_kind)
+        if readout is None:
             raise ValueError("This head has no frame reduction.")
-        return readout_names(field.name, self.output_kind)
+        return readout.atomic, readout.frame
 
     def predict(
         self,
@@ -132,7 +191,12 @@ class DeepEval(ModelInfo):
         hessian: bool = False,
         fparam: np.ndarray | None = None,
         aparam: np.ndarray | None = None,
-        **kwargs: Any,
+        spin: np.ndarray | None = None,
+        charge_spin: np.ndarray | None = None,
+        grid: np.ndarray | None = None,
+        grid_batch_size: int | None = DEFAULT_GRID_BATCH_SIZE,
+        mixed_type: bool = False,
+        _input_versions: InputVersions = InputVersions(),
     ) -> dict[str, np.ndarray]:
         """Evaluate named quantities on one or more frames.
 
@@ -144,8 +208,9 @@ class DeepEval(ModelInfo):
             Periodic cell vectors in angstrom with shape (nframes, 9).
             Use None for a nonperiodic system.
         atom_types : list[int] or np.ndarray
-            Type indices in model order, shared across frames or with
-            shape (nframes, natoms).
+            Integer indices in model order with shape (natoms,) for shared
+            types or (nframes, natoms) for frame-dependent types. The shape
+            determines the frame axis independently of ``mixed_type``.
         atomic : bool, optional
             Include site contributions and the validity mask.
         output : str or tuple of str, optional
@@ -163,12 +228,20 @@ class DeepEval(ModelInfo):
             parameters have shape (nframes, natoms, dim_aparam). Omit the
             frame axis for shared values. One atomic parameter vector may
             also be shared by every atom.
-        **kwargs
-            Magnetic models require spin vectors with shape (nframes, natoms, 3).
-            Electronic conditioning uses one charge and multiplicity pair
-            per frame. A model with a folded charge state accepts a single
-            state shared by all frames. Grid density takes Cartesian query
-            coordinates in angstrom with shape (nframes, ngrid, 3).
+        spin : np.ndarray, optional
+            Magnetic models require spin vectors in μB with shape (nframes, natoms, 3).
+        charge_spin : np.ndarray, optional
+            For explicit conditioning, pass one (charge, multiplicity) pair
+            per frame with shape (nframes, 2). NumPy models also accept
+            one shared pair. A package with a table rebuild program accepts
+            a single state shared by all frames. Omit ``charge_spin`` for
+            fixed tables.
+        grid : np.ndarray, optional
+            Density queries in Å with shape (nframes, ngrid, 3), or (ngrid, 3)
+            for one frame. Grid models do not accept atomic parameters.
+        grid_batch_size : int or None, default: 4096
+            Maximum points per frame in one density block. Use None to
+            evaluate the full grid at once.
 
         Returns
         -------
@@ -190,7 +263,11 @@ class DeepEval(ModelInfo):
             hessian=hessian,
             fparam=fparam,
             aparam=aparam,
-            **kwargs,
+            spin=spin,
+            charge_spin=charge_spin,
+            grid=grid,
+            grid_batch_size=grid_batch_size,
+            _input_versions=_input_versions,
         )
 
     def serialize(self) -> dict[str, Any]:
@@ -206,14 +283,15 @@ class DeepEval(ModelInfo):
         aparam: np.ndarray | None = None,
         mixed_type: bool = False,
         dtype: str = "native",
-        **kwargs: Any,
+        *,
+        charge_spin: np.ndarray | None = None,
     ) -> np.ndarray:
         """Return the local descriptor for each atom.
 
-        Geometry, element indices and conditioning follow :meth:`predict`.
-        The result has shape (nframes, natoms, width). The output precision
-        is native by default. Select ``fp32`` or ``fp64`` to convert it.
-        This operation requires a checkpoint or an archive containing weights.
+        Geometry, type rows, frame and atomic parameters and ``charge_spin``
+        follow :meth:`predict`. The result has shape (nframes, natoms, width).
+        Set ``dtype`` to ``"native"`` (default), ``"fp32"`` or ``"fp64"``.
+        See :meth:`eval_embedding` for supported model sources.
         """
         return self.session.eval_embedding(
             coords,
@@ -223,7 +301,7 @@ class DeepEval(ModelInfo):
             aparam=aparam,
             output="descriptor",
             dtype=dtype,
-            **kwargs,
+            charge_spin=charge_spin,
         )
 
     def eval_fitting_last_layer(
@@ -235,14 +313,15 @@ class DeepEval(ModelInfo):
         aparam: np.ndarray | None = None,
         mixed_type: bool = False,
         dtype: str = "native",
-        **kwargs: Any,
+        *,
+        charge_spin: np.ndarray | None = None,
     ) -> np.ndarray:
         """Return the last hidden activation of the fitting network for each atom.
 
-        Geometry, element indices and conditioning follow :meth:`predict`.
-        The result has shape (nframes, natoms, width). The output precision
-        is native by default. Select ``fp32`` or ``fp64`` to convert it.
-        This operation requires a checkpoint or an archive containing weights.
+        Geometry, type rows, frame and atomic parameters and ``charge_spin``
+        follow :meth:`predict`. The result has shape (nframes, natoms, width).
+        Set ``dtype`` to ``"native"`` (default), ``"fp32"`` or ``"fp64"``.
+        See :meth:`eval_embedding` for supported model sources.
         """
         return self.session.eval_embedding(
             coords,
@@ -252,7 +331,7 @@ class DeepEval(ModelInfo):
             aparam=aparam,
             output="atomic_feature",
             dtype=dtype,
-            **kwargs,
+            charge_spin=charge_spin,
         )
 
     def eval_embedding(
@@ -264,14 +343,19 @@ class DeepEval(ModelInfo):
         aparam: np.ndarray | None = None,
         mixed_type: bool = False,
         dtype: str = "fp32",
-        **kwargs: Any,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Compute three representations in one forward pass per batch.
+        *,
+        charge_spin: np.ndarray | None = None,
+        output: Literal["all", "descriptor", "atomic_feature"] = "all",
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute representations in one forward pass per batch.
 
-        Coordinates, cell vectors, species and conditioning follow
-        :meth:`predict`. No force or virial differentiation is required.
-        Select ``"fp32"`` (default), ``"fp64"`` or ``"native"`` precision
-        with ``dtype``.
+        Use a supported PyTorch checkpoint, a live DeePMD PyTorch model,
+        a serialized model record or a deployment archive containing the
+        weights. Geometry, type rows, frame and atomic parameters and
+        ``charge_spin`` follow :meth:`predict`. Set ``dtype`` to ``"fp32"``
+        (default), ``"fp64"`` or ``"native"``. The default ``output="all"``
+        returns the three arrays below. Set ``output`` to ``"descriptor"``
+        or ``"atomic_feature"`` to return just that array.
 
         Returns
         -------
@@ -280,9 +364,9 @@ class DeepEval(ModelInfo):
         atomic_feature : np.ndarray
             Last fitting hidden layer with shape (nframes, natoms, dim_hidden).
         structural_feature : np.ndarray
-            Masked sum of the atomic features with shape (nframes, dim_hidden).
-            For a shared fitting network, the output projection of this sum
-            gives the total energy before bias.
+            Sum of the last hidden features over contributing atoms, with
+            shape (nframes, dim_hidden). For a linear combination of models,
+            the features come from the first learned component.
 
         Raises
         ------
@@ -296,16 +380,19 @@ class DeepEval(ModelInfo):
             fparam=fparam,
             aparam=aparam,
             dtype=dtype,
-            **kwargs,
+            charge_spin=charge_spin,
+            output=output,
         )
 
     def eval_typeebd(self) -> np.ndarray:
-        """Return embeddings in the order of the model's type map.
+        """Return the complete type embedding table of the source network.
 
         Returns
         -------
         np.ndarray
-            Learned features with shape (ntypes, embedding_width).
+            Learned features with shape (nrows, embedding_width). Rows
+            follow the network's type order, including any virtual spin
+            types in the backbone. A padding row, when present, comes last.
 
         Raises
         ------
@@ -315,27 +402,10 @@ class DeepEval(ModelInfo):
         Examples
         --------
         >>> from deepmd.infer import DeepEval
-        >>> dp = DeepEval("model.pt")
-        >>> dp.eval_typeebd()
+        >>> with DeepEval("model.pt") as dp:
+        ...     features = dp.eval_typeebd()
         """
         return self.session.eval_typeebd()
-
-    @property
-    def has_spin(self) -> bool:
-        """Check if the model has spin."""
-        return self.session.get_has_spin()
-
-    @property
-    def use_spin(self) -> list[bool]:
-        """Get the per-type spin usage of this model.
-
-        Returns
-        -------
-        list[bool]
-            A list of bool indicating whether each atom type uses spin.
-            Empty list if the model does not have spin.
-        """
-        return self.session.get_use_spin()
 
     @property
     def has_hessian(self) -> bool:
@@ -352,7 +422,12 @@ class DeepEval(ModelInfo):
         return self.session.get_model_def_script()
 
     def get_model_size(self) -> dict:
-        """Get model parameter count."""
+        """Count unique parameters in the selected task and its components.
+
+        A shared weight counts once per component that owns it and once
+        in the total. The total also includes independent long-range
+        networks. Buffers do not contribute.
+        """
         return self.session.get_model_size()
 
     def get_observed_types(self) -> dict:

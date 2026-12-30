@@ -4,30 +4,18 @@ Use DPA4C {cite:p}`Li_2026_DPA4C` for compact local representations with tabulat
 
 ## Train and test a water model
 
-Use the `water/` directory of the [offline example](../../train/training.md) or a fresh copy of the source tree's `examples/` directory. The {download}`DPA4C Nano input <../../../examples/quickstart/dpa4c.json>` uses the preset `dpa4c-nano-v20261111`.
-
-```bash
-dp train quickstart/dpa4c.json
-dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
-```
-
-Check for two steps in `lcurve.out` and the type order `["O", "H"]` in `out.json`. Record the energy and force errors for comparison after compression. The example evaluates a training frame. For a production fit, prepare [energy and force labels](../outputs/energy.md), adjust `type_map` to your elements and use separate training and validation systems.
+Follow the {ref}`water quickstart <water-example>` through the first-frame test using the {download}`DPA4C Nano input <../../../examples/quickstart/dpa4c.json>`. Keep `model.ckpt-2.pt` for compression. Compare the errors with the {ref}`CPU results <water-rmse>` for the first training frame. For a production fit, prepare [energy and force labels](../outputs/energy.md), set `type_map` to your elements and use separate training and validation systems.
 
 ## Presets
 
-Use `model.preset` to select a configuration from the {ref}`preset catalog <model-presets>`. For instance, `dpa4c-mini-v20261111` has one block and `dpa4c-mini-duo-v20261111` has two. These presets follow the [DPA4 override rules](dpa4.md#presets). An explicit `type_map` replaces the preset's periodic table. Select the version when reproducing an architecture because it also determines settings such as the radial basis and neighborhood normalization.
+The water input selects `dpa4c-nano-v20261111`. To compare one block with two at the Mini size, use `dpa4c-mini-v20261111` and `dpa4c-mini-duo-v20261111`. The version determines settings such as the radial basis and neighborhood normalization. See the {ref}`preset catalog and override rules <model-presets>`.
 
 The `v20261111` presets measure a neighborhood normalization scale from the training data. With `preset_out_bias` supplied, they also reference each atom to an [isolated atom](../outputs/energy.md#isolated-atom-energy-reference) of its element. Check the reference energies when transferring weights to data computed with a different electronic structure method.
 
 The {download}`explicit water input <../../../examples/quickstart/dpa4c_explicit.json>` defines the same Nano model without a preset. It sets `model.descriptor.type` to `dpa4c` and `model.fitting_net.type` to `ener`. The {ref}`DPA4C descriptor reference <model[standard]/descriptor[dpa4c]>` gives the defaults of omitted fields.
 
-Run the explicit version in a fresh copy of the example.
-
-```bash
-dp train quickstart/dpa4c_explicit.json -o dpa4c_explicit.out.json
-```
-
-Compare the `model` sections of `dpa4c_explicit.out.json` and the preset run's `out.json`. The radial basis, `density_floor`, `vacuum_ref` and both network precisions should agree. The explicit run writes its second checkpoint to `dpa4c_explicit/model.ckpt-2.pt`. Compare predictions using identical weights, frames and electronic states.
+To {ref}`compare inputs <water-inputs>`, run the [explicit configuration](../../train/training.md#compare-the-other-inputs) in the same example directory. Save existing results before repeating a configuration.
+Compare `model.type_map`, `model.descriptor` and `model.fitting_net` in `out.json` and `dpa4c_explicit.out.json`. Check the radial basis, `density_floor`, `vacuum_ref` and both network precisions. Matching settings do not guarantee identical weights from independent training runs.
 
 ## Choose the range and resolution
 
@@ -49,46 +37,57 @@ Here $Z_i,Z_j$ are the ordered atom types, $r_{ij}$ is the separation, $\hat{\ma
 | `basis_type`, `n_radial` | Radial basis family and size. Use `bessel/fix` or `gaussian/fix` to freeze the frequencies or centers.                                                                                               |
 | `radial_modes`           | With zero modes, ordered type pairs rescale the shared radial profile. Positive values let each pair mix several profiles.                                                                           |
 
-DPA4C takes every eligible neighbor within the cutoff. It has no `sel` setting and never requests a [neighbor survey](../selection/neighbors.md). Use the default neighborhood when [freezing](../../freeze/freeze.md). Bounded export with `--lower-kind nlist` is unsupported.
+For native spin or compression, omit `degree_channels`. Set `channels` and `lmax` to select a standard profile. An explicit list of widths selects a custom profile even if the widths match a standard one.
+
+DPA4C takes every eligible neighbor within the cutoff. Omit `sel`. Even an explicit `"sel": "auto"` leaves the neighborhood complete and skips the [neighbor survey](../selection/neighbors.md). Use the default neighborhood when [freezing](../../freeze/freeze.md). Bounded export with `--lower-kind nlist` is unsupported.
 
 ## Zone bridging
 
-For collisions or strongly compressed structures, use the {download}`water input with ZBL repulsion <../../../examples/training/bridging/input.json>`. The analytical potential uses the physical separation, and a smooth transformation limits short separations in the learned descriptor. Both the ZBL and NLH options follow the [zone bridging rules](dpa4.md#zone-bridging). Test the repulsive wall with short-distance configurations. A model trained without bridging needs [fine-tuning](../../train/finetuning.md) when you add the analytical energy.
+For collisions or strongly compressed structures, use the {download}`water input with ZBL repulsion <../../../examples/training/bridging/input.json>`. The analytical potential uses the physical separation, and a smooth transformation limits short separations in the learned descriptor. Both the ZBL and NLH options follow the [zone bridging rules](dpa4.md#zone-bridging).
+
+With one training process, this example starts from scratch and uses one frame at each of two steps. No pair can fill the three distance intervals required by the default `bridging_support`, so each data edge stays at its covalent bond length.
+Test the repulsive wall with short-distance configurations. A model trained without bridging needs [fine-tuning](../../train/finetuning.md) when you add the analytical energy.
 
 Bridging works with native spin or with a [long-range energy](../interactions/long-range.md). Native spin and a long-range energy cannot be used together.
 
 ## Native spin
 
-The {download}`magnetic example <../../../examples/properties/spin/native.json>` uses a moment for each magnetic atom and the [spin energy loss](../outputs/spin.md). Set `model.spin.use_spin` in `type_map` order, or name the magnetic elements. Supply all moment vectors at inference, including explicit zero vectors for demagnetized configurations. Nonmagnetic types do not contribute magnetic moments. DPA4C uses the real atom count and does not support virtual spin atoms.
+Use the {download}`NiO example <../../../examples/properties/spin/native.json>` with the [spin energy loss](../outputs/spin.md). Choose the [native spin scheme](../outputs/spin.md#choose-the-spin-representation) from the reference calculation.
 
-Choose the [spin scheme](../outputs/spin.md#choose-the-spin-representation) from the reference calculation. In `native:nonsoc`, energy is invariant to an independent rotation of all spins. In `native:soc`, bond-projected moments also describe anisotropic interactions. Products of projections on two different bonds can contribute a geometry-dependent Dzyaloshinskii–Moriya term. Its coefficient is constrained by the shared projections, so the model cannot independently set an arbitrary antisymmetric exchange tensor.
-
-In both schemes, reversing all moments preserves the energy and reverses the magnetic forces. Check these symmetries with a pair of zero-field configurations related by moment reversal. A [frame charge and multiplicity](../outputs/spin.md#frame-charge-and-spin-multiplicity) conditions the entire structure and cannot replace the moment vectors.
+In `native:soc`, bond-projected moments describe anisotropic interactions. Products of projections on two different bonds can contribute a geometry-dependent Dzyaloshinskii–Moriya term. Its coefficient is constrained by the shared projections, so the model cannot independently set an arbitrary antisymmetric exchange tensor.
 
 ## Model compression
 
-In the directory of the preset water run, tabulate the radial functions and evaluate the resulting archive.
+### Check whether the model can be compressed
+
+For multi-block DPA4C compression on NVIDIA GPUs, export to `.pt2` and leave `--lower-kind` at `auto`. A `.pte` file or an explicit `--lower-kind graph` cannot supply the required compact graph layout.
+
+- Use a `float32` descriptor with the standard degree profile. Supported `channels` values are 8, 16, 32, 64 and 128, `lmax` is 2, 3 or 4, and `radial_modes` is 0, 2, 4 or 8. Keep `descriptor.exclude_types` empty.
+- If `add_chg_spin_ebd` is enabled, set `default_chg_spin` to the initial [frame charge and multiplicity](../outputs/spin.md#frame-charge-and-spin-multiplicity) for the tables. On CPU, freeze multi-block models with this conditioning without compression.
+- Default CUDA builds cover the official preset shapes. For other supported combinations, build with `-DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON`.
+- For multi-block CUDA compression, use one `float32` energy network shared across types. Use at least one hidden layer, a common `tanh` or `silu` activation and hidden widths divisible by four. Set `resnet_dt` to false and avoid width-doubling residuals. Leave atom and pair exclusions empty. The exported network must have no frame or atomic parameters and no remaining case embedding. Any long-range term must meet the [CUDA deployment conditions](../interactions/long-range.md#cuda-deployment).
+
+For unsupported combinations, export the uncompressed model. Preserve the exclusions and conditioning required by the training data.
+
+When the tables depend on the frame state, all frames in one Python call must share the same charge and multiplicity. For fixed tables, omit `charge_spin` and use the stored state. To change the state between calls, use a `.pt2` archive that can rebuild its tables or an uncompressed model.
+
+### Compress and check the water model
+
+From the preset water run directory, export on the intended device type. Choose a fresh output name if `compressed.pt2` already exists. For a multi-task checkpoint, select a single task with `--task`.
 
 ```bash
 dp freeze -c model.ckpt-2.pt -o compressed.pt2 --compress
 dp test -m compressed.pt2 -s datasets/water/tiny -n 1
 ```
 
-Export on the intended device type. For a multi-task checkpoint, select a single task with `--task`. To tune the radial spline spacing in Å for an existing uncompressed archive, use [`dp compress`](../../freeze/compress.md) with `--step`. Smaller spacing makes the table finer and the archive larger.
+Run the [Python example](../../inference/python.md#predict-one-periodic-frame) with `compressed.pt2` in place of `model.pt2`. Compare its energy, forces and virial with those from the same checkpoint on identical frames and electronic states. Similar aggregate errors can hide changes in individual components.
 
-Compare predictions from the checkpoint and archive on identical frames. Similar aggregate errors alone can hide differences in individual force components. Include virials when validating a model for variable-cell simulations. Keep the checkpoint for [feature extraction](../../inference/embedding.md) and retraining.
-
-### Check whether the model can be compressed
-
-- Use a `float32` descriptor with the standard degree profile. Supported `channels` values are 8, 16, 32, 64 and 128, `lmax` is 2, 3 or 4, and `radial_modes` is 0, 2, 4 or 8. Keep `descriptor.exclude_types` empty.
-- If `add_chg_spin_ebd` is enabled, provide `default_chg_spin` for the initial state of the tables. Group frames by state when using compressed tables. For a multi-block model with frame charge and multiplicity on CPU, freeze without compression.
-- Default CUDA builds cover the official preset shapes. For other supported combinations, build with `-DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON`.
-- For multi-block CUDA compression, use a shared `float32` energy network with `tanh` or `silu`, hidden widths divisible by four, `resnet_dt` false and no width-doubling residuals. Exclude neither atom nor pair types. The exported network must have no frame or atomic parameters and no remaining case embedding. Any long-range term must meet the [CUDA deployment conditions](../interactions/long-range.md#cuda-deployment).
-
-For unsupported combinations, export the uncompressed model. Preserve the exclusions and conditioning required by the training data.
+For an existing uncompressed archive, use [`dp compress`](../../freeze/compress.md) with `--step` to tune the radial spline spacing in Å. Smaller spacing makes the table finer and the archive larger. Check [which programs use the tables](../../freeze/compress.md#choose-a-compatible-model) before timing inference. Keep the checkpoint for [feature extraction](../../inference/embedding.md) and retraining.
 
 ## Run a simulation
 
-Use the [LAMMPS interface](../../third-party/lammps-command.md) with the `.pt2` compiled for the target device. Map LAMMPS types to elements by name. Use `deepmd` for ordinary energy models and `dpa4spin` with `units metal` and `atom_style spin` for native spin. The `/kk` variants require Kokkos with CUDA, and `dpa4spin/kk` requires a compressed DPA4C archive.
+Use the [LAMMPS interface](../../third-party/lammps-command.md) with a `.pt2` compiled for the target device. Map LAMMPS types to elements by name. Use `deepmd` for ordinary energy models and `dpa4spin` with `units metal` and `atom_style spin` for native spin.
+
+The NiO example uses `float64` for both the descriptor and the fitting network. Freeze it without compression for the host `dpa4spin` style. For `dpa4spin/kk`, choose a compressible `float32` descriptor and a compatible `float32` energy network before training. Enable SPIN and KOKKOS in LAMMPS. Use a compressed CUDA archive with a compact graph and no frame or atom parameters. Check the [MPI and CUDA requirements](../../third-party/lammps-command.md#run-on-multiple-ranks-or-cuda-devices) before exporting.
 
 Keep communication enabled when freezing for multiple MPI ranks. Multi-block CUDA inference requires a globally bidirectional neighbor list. Every directed bond must have a reverse bond with the opposite displacement, including across periodic boundaries. For distributed neighbor lists, the reverse bond can be on a different rank.

@@ -15,14 +15,26 @@ import pytest
 import torch
 
 from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DPDescriptor
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+)
 from deepmd.execution.descriptors.dpa4 import DescrptDPA4 as ExportDescriptor
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
 )
 
 from .....cases.models.dpa4 import (
     four_atom_spin_inputs,
     jitter_zero_arrays,
+)
+from ....support.dpa4_kernels import portable_baseline  # noqa: F401
+from ....support.dpa4_kernels import (
+    assert_gradients_close,
+    parameter_gradients,
+    trace_so2,
 )
 
 if TYPE_CHECKING:
@@ -213,32 +225,79 @@ def test_blocks_receive_compact_edges() -> None:
     model = sensitive_descriptor([2.5, 4.0])
     with torch.no_grad():
         model.envelope_mass.copy_(model.envelope_mass.new_tensor([0.7, 3.0]))
-    small, large = capture_block_caches(model, *system())
+    coord, atype, nlist = system()
+    small, large = capture_block_caches(model, coord, atype, nlist)
     assert small.src.shape[0] < large.src.shape[0]
     assert small.csr_cache is not large.csr_cache
-    torch.testing.assert_close(
-        small.inv_sqrt_deg[:, 0, 0], (small.deg + 8.0 * 0.7).rsqrt()
-    )
-    torch.testing.assert_close(
-        large.inv_sqrt_deg[:, 0, 0], (large.deg + 8.0 * 3.0).rsqrt()
-    )
-    valid = small.edge_env[:, 0] != 0
-    assert (small.edge_vec[valid].norm(dim=-1) < 2.5).all()
+    radius = torch.cdist(coord[0], coord[0])
+    for cache, cutoff, mass in ((small, 2.5, 0.7), (large, 4.0, 3.0)):
+        dst, src = torch.where((radius > 0) & (radius < cutoff))
+        valid = cache.edge_env[:, 0] != 0
+        torch.testing.assert_close(cache.src[valid], src, check_dtype=False)
+        torch.testing.assert_close(cache.dst[valid], dst, check_dtype=False)
+        torch.testing.assert_close(
+            cache.inv_sqrt_deg[:, 0, 0], (cache.deg + 8.0 * mass).rsqrt()
+        )
     assert not small.edge_env[-2:].any()
     assert not small.edge_rbf[-2:].any()
+
+
+@pytest.mark.parametrize("rcut", [[2.5, 4.0], [4.0, 2.5]])
+@pytest.mark.parametrize("n_nodes", [0, 1])
+def test_empty_graph_cutoffs(rcut: list[float], n_nodes: int) -> None:
+    """Zero-node and isolated-node graphs stay in bounds across cutoff schedules."""
+    data = sensitive_data(descriptor_config(rcut))
+    model = ExportDescriptor.deserialize(data).to(env.DEVICE).eval()
+    portable = DPDescriptor.deserialize(data)
+    counts = torch.tensor([n_nodes], dtype=torch.int64, device=env.DEVICE)
+    empty = counts.new_empty(0)
+    edge_vec = torch.empty(
+        (0, 3), dtype=torch.float64, device=env.DEVICE, requires_grad=True
+    )
+    graph = NeighborGraph(
+        n_node=counts,
+        n_local=counts,
+        edge_index=empty.view(2, 0),
+        edge_vec=edge_vec,
+        edge_mask=empty.bool(),
+    )
+    atype = torch.arange(n_nodes, dtype=torch.int64, device=env.DEVICE) % 2
+    out = model.call_graph(graph, atype, return_l1=True)
+    assert out.invariant.shape == (n_nodes, 8)
+    assert out.l1.shape == (n_nodes, 3, 8)
+    grad = torch.autograd.grad(out.invariant.sum(), edge_vec)[0]
+    assert grad.shape == (0, 3)
+
+    np_graph = NeighborGraph(
+        n_node=np.array([n_nodes], dtype=np.int64),
+        n_local=np.array([n_nodes], dtype=np.int64),
+        edge_index=np.empty((2, 0), dtype=np.int64),
+        edge_vec=np.empty((0, 3), dtype=np.float64),
+        edge_mask=np.empty((0,), dtype=bool),
+    )
+    ref = portable.call_graph(np_graph, atype.cpu().numpy(), return_l1=True)
+    np.testing.assert_allclose(
+        out.invariant.detach().cpu().numpy(), ref.invariant, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        out.l1.detach().cpu().numpy(), ref.l1, rtol=1e-12, atol=1e-12
+    )
 
 
 @pytest.mark.parametrize("rcut", [[2.5, 4.0], [4.0, 2.5]])
 def test_empty_compact_neighborhood(rcut: list[float]) -> None:
     """An empty smaller edge set has finite first and parameter derivatives."""
     model = sensitive_descriptor(rcut).train()
-    coord, atype, nlist = system(scale=4.0)
+    # Exactly one bond survives the large cutoff. The smaller block has
+    # no valid edges in either ordering.
+    coord, atype, nlist = system(scale=2.5)
     coord.requires_grad_(True)
     output = model(coord, atype, nlist)[0]
     force = torch.autograd.grad(output.sum(), coord, create_graph=True)[0]
     (output.square().sum() + force.square().sum()).backward()
     assert torch.isfinite(output).all()
     assert torch.isfinite(force).all()
+    assert torch.count_nonzero(force)
     assert all(
         torch.isfinite(parameter.grad).all()
         for parameter in model.parameters()
@@ -325,7 +384,7 @@ def test_analytical_end_inside_every_cutoff() -> None:
 
     config = descriptor_config([1.3, 4.0])
     config.pop("ntypes")
-    with pytest.raises(ValueError, match="analytical potential"):
+    with pytest.raises(ValueError, match="strictly inside the cutoff"):
         get_model(
             {
                 "type": "dpa4",
@@ -345,6 +404,9 @@ def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> 
     """Compare compiled force training across batch and compact-edge counts."""
     from deepmd.execution.bindings.factory import (
         get_model,
+    )
+    from deepmd.execution.graph import (
+        forward_graph,
     )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
@@ -367,7 +429,6 @@ def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> 
             precision="float32",
             channels=32,
             focus_dim=32,
-            use_amp=False,
         )
         config["fitting_net"]["precision"] = "float32"
     reference = get_model(copy.deepcopy(config)).to(env.DEVICE).train()
@@ -404,21 +465,16 @@ def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> 
         coord, atype = coord.repeat(frames, 1, 1), atype.repeat(frames, 1)
         outputs = []
         gradients = []
-        for candidate, owner in ((reference, reference), (compiled, model)):
+        for owner, executor in ((reference, None), (model, compiled)):
             owner.zero_grad(set_to_none=True)
-            output = candidate(coord, atype)
+            output = forward_graph(owner, coord, atype, executor=executor)
             # The per-frame objective gives gradient tolerances consistent units.
             loss = (
                 output["energy"].square().sum() + output["force"].square().sum()
             ) / frames
             loss.backward()
             outputs.append(output)
-            gradients.append(
-                [
-                    None if p.grad is None else p.grad.detach().clone()
-                    for p in owner.parameters()
-                ]
-            )
+            gradients.append(parameter_gradients(owner))
         for key in ("energy", "force", "virial"):
             torch.testing.assert_close(
                 outputs[0][key],
@@ -426,16 +482,9 @@ def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> 
                 rtol=2e-4 if fused else 1e-8,
                 atol=2e-5 if fused else 1e-9,
             )
-        for expected, actual in zip(*gradients, strict=True):
-            if expected is None:
-                assert actual is None
-            else:
-                torch.testing.assert_close(
-                    actual,
-                    expected,
-                    rtol=2e-3 if fused else 1e-7,
-                    atol=1e-4 if fused else 1e-8,
-                )
+        assert_gradients_close(
+            *gradients, rtol=2e-3 if fused else 1e-7, atol=1e-4 if fused else 1e-8
+        )
     if fused:
         assert compact_edge_counts[-1] > 32_766
 
@@ -445,7 +494,13 @@ def test_compiled_cutoff_model() -> None:
     _assert_compiled_cutoff_model([2.5, 4.0])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+requires_nvidia = pytest.mark.skipif(
+    not is_nvidia(env.DEVICE) or not torch.cuda.is_available(),
+    reason="Requires an NVIDIA GPU",
+)
+
+
+@requires_nvidia
 def test_compiled_large_cutoff_axis(monkeypatch: pytest.MonkeyPatch) -> None:
     """A compact training graph grows past the int16 sorting boundary."""
     monkeypatch.setenv("DP_CUDA_TRAIN", "1")
@@ -453,8 +508,8 @@ def test_compiled_large_cutoff_axis(monkeypatch: pytest.MonkeyPatch) -> None:
     _assert_compiled_cutoff_model([4.0, 2.5], fused=True)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.usefixtures("calibrated_so2_device")
+@requires_nvidia
+@pytest.mark.usefixtures("calibrated_so2_device", "portable_baseline")
 @pytest.mark.parametrize(
     ("training", "path", "rcut"),
     [
@@ -475,17 +530,9 @@ def test_compact_fused_paths(
     rcut: float | list[float],
 ) -> None:
     """Actual accelerated dispatch preserves compact-edge force derivatives."""
-    for gate in (
-        "DP_CUDA_TRAIN",
-        "DP_TRITON_TRAIN",
-        "DP_CUDA_INFER",
-        "DP_TRITON_INFER",
-    ):
-        monkeypatch.setenv(gate, "0")
     config = descriptor_config(rcut)
-    config.update(precision="float32", channels=32, focus_dim=32, use_amp=False)
+    config.update(precision="float32", channels=32, focus_dim=32)
     data = sensitive_data(config, jitter_seed=41)
-    data["config"]["use_amp"] = False
     reference = ExportDescriptor.deserialize(data).to(env.DEVICE).train(training)
     suffix = "TRAIN" if training else "INFER"
     if "cuda" in path:
@@ -493,21 +540,7 @@ def test_compact_fused_paths(
     if "triton" in path:
         monkeypatch.setenv(f"DP_TRITON_{suffix}", "1")
     fused = ExportDescriptor.deserialize(data).to(env.DEVICE).train(training)
-    for block in fused.blocks:
-        convolution = block.so2_conv
-        if "cuda" in path:
-            binding = (
-                convolution._cuda_value_train if training else convolution._cuda_conv_fn
-            )
-            assert binding is not None
-        if "triton" in path:
-            aggregate = (
-                convolution._flash_atten_train_fn
-                if training
-                else convolution._flash_atten_fn
-            )
-            assert aggregate is not None
-            assert convolution._segment_softmax_fn is not None
+    calls = trace_so2(monkeypatch, fused)
     outputs, forces, gradients = [], [], []
     for descriptor in (reference, fused):
         coord, atype, nlist = system()
@@ -520,17 +553,19 @@ def test_compact_fused_paths(
         forces.append(force)
         if training:
             (output.square().sum() + force.square().sum()).backward()
-            gradients.append(
-                [
-                    None if p.grad is None else p.grad.detach().clone()
-                    for p in descriptor.parameters()
-                ]
-            )
+            gradients.append(parameter_gradients(descriptor))
     torch.testing.assert_close(outputs[1], outputs[0], rtol=5e-4, atol=2e-5)
     torch.testing.assert_close(forces[1], forces[0], rtol=5e-4, atol=2e-5)
+    blocks = set(range(len(fused.blocks)))
     if training:
-        for expected, actual in zip(*gradients, strict=True):
-            if expected is None:
-                assert actual is None
-            else:
-                torch.testing.assert_close(actual, expected, rtol=2e-3, atol=1e-4)
+        assert_gradients_close(*gradients, rtol=2e-3, atol=1e-4)
+        cuda = blocks if "cuda" in path else set()
+        triton = blocks if "triton" in path else set()
+        assert calls.get("_cuda_value_train", set()) == cuda
+        assert calls.get("_segment_softmax_fn", set()) == triton
+        assert calls.get("_flash_atten_train_fn", set()) == triton
+    elif "cuda" in path:
+        assert calls["_cuda_conv_fn"] == blocks
+        assert "_flash_atten_fn" not in calls
+    else:
+        assert calls["_flash_atten_fn"] == calls["_segment_softmax_fn"] == blocks

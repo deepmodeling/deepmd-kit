@@ -37,20 +37,19 @@
 // ``2 * l + 1`` entries of the degree block of each selected row are non-zero.
 // Both the forward rotation and the inverse rotation read exactly those
 // entries, and the kernels stage them per edge as a packed
-// ``NW = 3 * (lmax + 1)^2 - 2`` float run. The dense reference contracts the
-// full packed column in the forward direction; the two agree on any block
-// diagonal matrix and differ on a dense random one, which is the same contract
-// the flash-attention operator already uses for its inverse rotation.
+// ``NW = 3 * (lmax + 1)^2 - 2`` float run. The packed and dense rotations agree
+// for degree-diagonal inputs.
 
 #pragma once
 
 #include <cuda_runtime.h>
 
+#include "dpa4/gpu/nv/sezm_mixer_layout.cuh"
+
 #define DPA4_DEV __device__ __forceinline__
 
 namespace dpa4 {
 
-constexpr unsigned kFullMask = 0xffffffffu;
 constexpr int kWarp = 32;
 
 /// Packed SO(3) coefficient count of a node feature, ``(lmax + 1)^2``.
@@ -69,14 +68,6 @@ constexpr int reduced_dim() {
 template <int L>
 constexpr int red_degree(int r) {
   return (r <= L) ? r : ((r <= 2 * L) ? (r - L) : (r - 2 * L));
-}
-
-/// Packed Wigner-D row index of reduced row ``r``.
-template <int L>
-constexpr int red_wigner_row(int r) {
-  const int l = red_degree<L>(r);
-  return (r <= L) ? (l * l + l)
-                  : ((r <= 2 * L) ? (l * l + l - 1) : (l * l + l + 1));
 }
 
 /// Offset of reduced row ``r`` inside the packed block-diagonal Wigner run.
@@ -113,14 +104,6 @@ constexpr int row_mp(int l) {
   return 2 * L + l;
 }
 
-/// Compact degree-kernel length of the ``mmax = 1`` radial mixer, without the
-/// low-rank factor: ``(lmax + 1)^2`` entries for ``m = 0`` and ``lmax^2`` for
-/// ``|m| = 1``.
-template <int L>
-constexpr int degree_kernel_size() {
-  return (L + 1) * (L + 1) + L * L;
-}
-
 DPA4_DEV float sigmoid_f(float x) { return 1.f / (1.f + __expf(-x)); }
 
 DPA4_DEV float silu_f(float x) { return x * sigmoid_f(x); }
@@ -129,24 +112,6 @@ DPA4_DEV float silu_f(float x) { return x * sigmoid_f(x); }
 DPA4_DEV float silu_grad(float x) {
   const float s = sigmoid_f(x);
   return s * (1.f + x * (1.f - s));
-}
-
-/// Warp sum over all 32 lanes, result valid in every lane.
-DPA4_DEV float warp_all_sum(float v) {
-#pragma unroll
-  for (int d = 16; d > 0; d >>= 1) {
-    v += __shfl_xor_sync(kFullMask, v, d);
-  }
-  return v;
-}
-
-/// Warp maximum over all 32 lanes, result valid in every lane.
-DPA4_DEV float warp_all_max(float v) {
-#pragma unroll
-  for (int d = 16; d > 0; d >>= 1) {
-    v = fmaxf(v, __shfl_xor_sync(kFullMask, v, d));
-  }
-  return v;
 }
 
 /// Resolve the packed block-diagonal Wigner slot ``t`` into its reduced row and
@@ -279,7 +244,7 @@ DPA4_DEV void rotate_to_global_vjp(const float* g,
 /// radial feature itself, indexed ``[degree * c_wide + channel]``, and each
 /// reduced row is scaled by its own degree's entry. ``rank >= 1`` is the
 /// ``degree_channel`` mixer: the compact buffer holds
-/// ``degree_kernel_size * rank`` entries per edge and the effective per-channel
+/// ``compact_columns(L, rank)`` entries per edge and the effective per-channel
 /// kernel is ``sum_r kc[slot * rank + r] * cb[r * c_wide + channel]``.
 template <int L>
 struct DegreeMixer {
@@ -306,7 +271,7 @@ struct DegreeMixer {
 template <int L>
 DPA4_DEV void degree_mix(const float* xl, const DegreeMixer<L>& mix, float* y) {
   constexpr int NDEG = L + 1;
-  constexpr int K0 = NDEG * NDEG;
+  using Index = dpa4_sezm_kernels::CompactKernelIndex<L, 1>;
   if (mix.rank == 0) {
 #pragma unroll
     for (int o = 0; o < NDEG; ++o) {
@@ -325,7 +290,7 @@ DPA4_DEV void degree_mix(const float* xl, const DegreeMixer<L>& mix, float* y) {
     float acc = 0.f;
 #pragma unroll
     for (int i = 0; i < NDEG; ++i) {
-      acc += mix.kernel(i * NDEG + o) * xl[i];
+      acc += mix.kernel(Index::column0(i, o)) * xl[i];
     }
     y[o] = acc;
   }
@@ -335,7 +300,7 @@ DPA4_DEV void degree_mix(const float* xl, const DegreeMixer<L>& mix, float* y) {
     float accp = 0.f;
 #pragma unroll
     for (int i = 0; i < L; ++i) {
-      const float kv = mix.kernel(K0 + i * L + o);
+      const float kv = mix.kernel(Index::column1(i, o));
       accm += kv * xl[NDEG + i];
       accp += kv * xl[NDEG + L + i];
     }
@@ -401,14 +366,14 @@ struct ConvArgs {
   const float* gw;       // (n_layers - 1, F) gate projections
   const float* q;        // (N, C_wide) attention query, forward only
   const float* k;        // (N, C_wide) attention key, forward only
-  const float* logit_w;  // (F, Cf, H) radial logit projection, forward only
-  const float* null_logit;  // (F, H) log null mass, forward only
+  const float* logit_w;  // (F, Cf, 1) radial logit projection, forward only
+  const float* null_logit;  // (F, 1) log null mass, forward only
   const float* env;         // (E,) cutoff envelope, forward only
   const float* kc0;         // (E, C_wide) radial scalar row, forward only
   const float* fscale;      // (E, F) post-softmax weight scale, may be null
-  const float* alpha;       // (E, F, H) finished weights, backward only
-  float* alpha_out;         // (E, F, H) weight output, forward only
-  const float* head_gate;   // (N, F, H) output-side head gate
+  const float* alpha;       // (E, F, 1) finished weights, backward only
+  float* alpha_out;         // (E, F, 1) weight output, forward only
+  const float* head_gate;   // (N, F, 1) output-side head gate
   const float* rescale;     // (D,) inverse-rotation amplitude rescale
   float* z_all;             // (n_layers, E, F, ROW) saved state
   long n_edge;
@@ -416,11 +381,7 @@ struct ConvArgs {
   int x_sd;
   int xd_sn;
   int xd_sd;
-  int a_se;
-  int a_sf;
-  int a_sh;
   int n_focus;
-  int n_head;
   int n_layers;
   int rank;
   int kc_len;
@@ -436,6 +397,104 @@ struct ConvArgs {
 /// ``lmax = 2``.
 constexpr int kStageStride = kWarp + 1;
 
+/// Shape constants of one convolution instantiation.
+///
+/// The ``*B`` counts are widths in units of the 32-column group a lane owns.
+template <int L, int CF>
+struct ConvShape {
+  static constexpr int DIM = packed_dim<L>();
+  static constexpr int RED = reduced_dim<L>();
+  static constexpr int NW = wigner_run<L>();
+  static constexpr int KSZ = dpa4_sezm_kernels::compact_columns(L, 1);
+  static constexpr int M0 = (L + 1) * CF;
+  static constexpr int M1 = 2 * L * CF;
+  static constexpr int ROW = M0 + M1;
+  static constexpr int GATE = L * CF;
+  static constexpr int NMAX = (M1 > M0) ? M1 : M0;
+  static constexpr int CFB = CF / kWarp;
+  static constexpr int RB = ROW / kWarp;
+  static constexpr int M0B = M0 / kWarp;
+  static constexpr int M1B = M1 / kWarp;
+  static constexpr int GB = GATE / kWarp;
+  /// Per-warp staging footprint: the row set serves the two Wigner outer
+  /// products (RED + DIM rows) and the degree-kernel gradient sweep (one row
+  /// per compact slot).
+  static constexpr int OUTER =
+      ((RED + DIM > KSZ) ? RED + DIM : KSZ) * kStageStride;
+
+  static_assert(CF % kWarp == 0, "focus width must be a multiple of the warp");
+};
+
+/// Statically allocated shared-memory indices of one edge chunk.
+template <typename T>
+struct ConvEdgeIndices {
+  int64_t edge[T::BE];
+  int64_t peer[T::BE];
+};
+
+/// Dynamic shared-memory plan of one chunk.
+///
+/// Only the per-edge geometry lives here permanently. ``scratch`` is the weight
+/// panel of a block multiply, the per-warp staging tile of the two Wigner outer
+/// products, and the cross-warp reduction buffer of the node store, in that
+/// order of appearance; the three uses never overlap in time.
+template <int L, int CF, typename T>
+struct ConvSmem {
+  using S = ConvShape<L, CF>;
+  // Two panels: the asynchronous copy of the next fills one buffer while
+  // the block computes from the other.
+  static constexpr int PANEL = 2 * T::PK * S::NMAX;
+  static constexpr int OUTER = T::WARPS * S::OUTER;
+  static constexpr int SCRATCH_A = PANEL > OUTER ? PANEL : OUTER;
+  static constexpr int SCRATCH = SCRATCH_A > T::NT ? SCRATCH_A : T::NT;
+
+  float* scratch;
+  float* astage;   // (WARPS, TM, 32) per-warp column-group broadcast stage
+  float* wig;      // (BE, NW) packed block-diagonal Wigner run
+  float* kc;       // (BE, kc_len) compact degree kernel
+  float* alpha;    // (BE,) one attention weight per edge
+  float* rescale;  // (DIM,)
+  float* softm;    // running maximum
+  float* softd;    // running denominator
+  float* softr;    // accumulator rescale of the current chunk
+  float* gwig;     // (BE, NW) Wigner-gradient accumulator, backward only
+
+  struct Layout {
+    int astage, wig, kc, alpha, rescale, softm, softd, softr, gwig;
+
+    __host__ __device__ Layout(int kc_len, bool parity)
+        : astage(SCRATCH),
+          wig(astage + T::BE * kWarp * (parity ? 2 : 1)),
+          kc(wig + T::BE * S::NW),
+          alpha(kc + T::BE * kc_len),
+          rescale(alpha + T::BE),
+          softm(rescale + S::DIM),
+          softd(softm + 1),
+          softr(softd + 1),
+          gwig(softr + 1) {}
+  };
+
+  DPA4_DEV void bind(float* base, int kc_len, bool parity) {
+    const Layout offsets(kc_len, parity);
+    scratch = base;
+    astage = base + offsets.astage;
+    wig = base + offsets.wig;
+    kc = base + offsets.kc;
+    alpha = base + offsets.alpha;
+    rescale = base + offsets.rescale;
+    softm = base + offsets.softm;
+    softd = base + offsets.softd;
+    softr = base + offsets.softr;
+    gwig = base + offsets.gwig;
+  }
+
+  static int bytes(int kc_len, bool backward, bool parity) {
+    const int end =
+        Layout(kc_len, parity).gwig + (backward ? T::BE * S::NW : 0);
+    return end * sizeof(float);
+  }
+};
+
 /// Accumulate the Wigner outer product of one edge into its packed run.
 ///
 /// ``left`` is a ``(RED, kStageStride)`` per-warp staging row set and ``right``
@@ -448,12 +507,8 @@ template <int L>
 DPA4_DEV void accumulate_wigner_grad(const float* left,
                                      const float* right,
                                      int lane,
-                                     float* gwig_edge,
-                                     bool live) {
+                                     float* gwig_edge) {
   constexpr int NW = wigner_run<L>();
-  if (!live) {
-    return;
-  }
   for (int t = lane; t < NW; t += kWarp) {
     int row = 0;
     int col = 0;
@@ -475,10 +530,10 @@ DPA4_DEV void accumulate_wigner_grad(const float* left,
 /// At ``rank == 0`` the compact buffer is the radial feature itself and is
 /// indexed by channel, so each slot receives one lane-local product. At
 /// ``rank >= 1`` the buffer is shared by every channel, so each of the
-/// ``degree_kernel_size * rank`` entries needs a reduction over the channels of
+/// ``compact_columns(L, rank)`` entries needs a reduction over the channels of
 /// the warp. The per-slot products are staged through ``stage``, a per-warp
-/// ``(degree_kernel_size, kStageStride)`` row set, and one lane then sums the
-/// 32 channels of its slot against the channel basis: a warp reduction per
+/// ``(compact_columns(L, 1), kStageStride)`` row set, and one lane then sums
+/// the 32 channels of its slot against the channel basis: a warp reduction per
 /// ``(slot, rank)`` pair costs five quarter-rate shuffles each and four times
 /// the issue slots of this sweep. The caller adds the contributions of the
 /// remaining channel slots and focus streams into the same location.
@@ -490,8 +545,8 @@ DPA4_DEV void accumulate_mixer_grad(const float* g_y,
                                     float* stage,
                                     float* gkc_edge) {
   constexpr int NDEG = L + 1;
-  constexpr int K0 = NDEG * NDEG;
-  constexpr int KSZ = K0 + L * L;
+  using Index = dpa4_sezm_kernels::CompactKernelIndex<L, 1>;
+  constexpr int KSZ = Index::columns();
   if (mix.rank == 0) {
 #pragma unroll
     for (int l = 0; l <= L; ++l) {
@@ -508,14 +563,14 @@ DPA4_DEV void accumulate_mixer_grad(const float* g_y,
   for (int i = 0; i < NDEG; ++i) {
 #pragma unroll
     for (int o = 0; o < NDEG; ++o) {
-      stage[(i * NDEG + o) * kStageStride + lane] = g_y[o] * xl[i];
+      stage[(Index::column0(i, o)) * kStageStride + lane] = g_y[o] * xl[i];
     }
   }
 #pragma unroll
   for (int i = 0; i < L; ++i) {
 #pragma unroll
     for (int o = 0; o < L; ++o) {
-      stage[(K0 + i * L + o) * kStageStride + lane] =
+      stage[(Index::column1(i, o)) * kStageStride + lane] =
           g_y[NDEG + o] * xl[NDEG + i] + g_y[NDEG + L + o] * xl[NDEG + L + i];
     }
   }
@@ -543,18 +598,9 @@ DPA4_DEV void degree_mix_vjp(const float* g,
                              const DegreeMixer<L>& mix,
                              float* out) {
   constexpr int NDEG = L + 1;
-  constexpr int K0 = NDEG * NDEG;
+  using Index = dpa4_sezm_kernels::CompactKernelIndex<L, 1>;
   if (mix.rank == 0) {
-#pragma unroll
-    for (int o = 0; o < NDEG; ++o) {
-      out[o] = g[o] * mix.radial(o);
-    }
-#pragma unroll
-    for (int o = 0; o < L; ++o) {
-      const float rad = mix.radial(o + 1);
-      out[NDEG + o] = g[NDEG + o] * rad;
-      out[NDEG + L + o] = g[NDEG + L + o] * rad;
-    }
+    degree_mix<L>(g, mix, out);
     return;
   }
 #pragma unroll
@@ -562,7 +608,7 @@ DPA4_DEV void degree_mix_vjp(const float* g,
     float acc = 0.f;
 #pragma unroll
     for (int o = 0; o < NDEG; ++o) {
-      acc += mix.kernel(i * NDEG + o) * g[o];
+      acc += mix.kernel(Index::column0(i, o)) * g[o];
     }
     out[i] = acc;
   }
@@ -572,7 +618,7 @@ DPA4_DEV void degree_mix_vjp(const float* g,
     float accp = 0.f;
 #pragma unroll
     for (int o = 0; o < L; ++o) {
-      const float kv = mix.kernel(K0 + i * L + o);
+      const float kv = mix.kernel(Index::column1(i, o));
       accm += kv * g[NDEG + o];
       accp += kv * g[NDEG + L + o];
     }

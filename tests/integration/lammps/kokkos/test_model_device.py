@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Exercise a nonzero Kokkos CUDA device from MPI rank zero."""
 
-import json
 import os
-import zipfile
 from pathlib import (
     Path,
 )
@@ -16,6 +14,7 @@ from ..launch import (
 )
 from ..models import (
     MODEL_DIR,
+    model_metadata,
 )
 
 
@@ -36,8 +35,7 @@ def test_explicit_cuda_device(tmp_path: Path, style: str, filename: str) -> None
         pytest.skip("requires two visible CUDA devices")
     model = MODEL_DIR / filename
     assert model.is_file(), model
-    with zipfile.ZipFile(model) as archive:
-        species = json.loads(archive.read("model/extra/metadata.json"))["type_map"][0]
+    species = model_metadata(model)["type_map"][0]
     spin = style == "dpa4spin/kk"
     energies = []
     forces = []

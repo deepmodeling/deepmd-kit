@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Compare eager and compiled training on identical batches."""
+
+from __future__ import (
+    annotations,
+)
+
+from contextlib import (
+    closing,
+    contextmanager,
+)
+from copy import (
+    deepcopy,
+)
+from typing import (
+    TYPE_CHECKING,
+)
+
+import torch
+
+from deepmd.execution.graph import (
+    forward_graph,
+)
+from deepmd.train.workflow import (
+    get_trainer,
+    resolve_training,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
+    from deepmd.train.run import (
+        Trainer,
+    )
+
+
+_ENERGY_OUTPUTS = ("atom_energy", "energy", "force", "virial")
+_TOL = {"atol": 1e-10, "rtol": 1e-10}
+
+
+@contextmanager
+def paired_trainers(
+    script: dict,
+) -> Iterator[tuple[Trainer, Trainer]]:
+    """Run eager and compiled trainers on identical weights and task bindings."""
+    config, bindings = resolve_training(script)
+    with closing(get_trainer(deepcopy(config), deepcopy(bindings))) as eager:
+        config["training"]["enable_compile"] = True
+        with closing(get_trainer(config, bindings)) as compiled:
+            compiled.wrapper.load_state_dict(eager.wrapper.state_dict())
+            assert all(task.executor is None for task in eager.tasks.values())
+            assert all(not task.executor._graphs for task in compiled.tasks.values())
+            yield eager, compiled
+
+
+def assert_compiled_predictions_match(
+    compiled: dict[str, torch.Tensor],
+    eager: dict[str, torch.Tensor],
+    *,
+    outputs: tuple[str, ...] = _ENERGY_OUTPUTS,
+) -> None:
+    """Check requested physical quantities independently of execution metadata."""
+    for predictions in (compiled, eager):
+        assert set(_ENERGY_OUTPUTS).intersection(predictions) == set(outputs)
+    for key in outputs:
+        torch.testing.assert_close(
+            compiled[key], eager[key], **_TOL, msg=f"{key} mismatch"
+        )
+
+
+def assert_compiled_training_matches_eager(
+    compiled: Trainer,
+    eager: Trainer,
+    inputs: dict[str, torch.Tensor],
+    labels: dict[str, torch.Tensor],
+    *,
+    task_key: str = "Default",
+    outputs: tuple[str, ...] = _ENERGY_OUTPUTS,
+) -> None:
+    """Compare the training objective, parameter gradients and physical predictions."""
+    lr = eager.scheduler.get_last_lr()[0]
+
+    def backward(trainer: Trainer) -> torch.Tensor:
+        trainer.optimizer.zero_grad(set_to_none=True)
+        loss, metrics, mask = trainer.wrapper(
+            **inputs, cur_lr=lr, label=labels, task_key=task_key
+        )
+        assert mask is None
+        assert torch.isfinite(loss)
+        assert all(not value.requires_grad for value in metrics.values())
+        torch.testing.assert_close(metrics["rmse"], loss.detach().sqrt(), **_TOL)
+        loss.backward()
+        return loss.detach()
+
+    loss_eager = backward(eager)
+    loss_compiled = backward(compiled)
+    executor = compiled.tasks[task_key].executor
+    assert executor._graphs
+    torch.testing.assert_close(loss_compiled, loss_eager, **_TOL)
+
+    def gradients(trainer: Trainer) -> dict[str, torch.Tensor | None]:
+        return {name: param.grad for name, param in trainer.wrapper.named_parameters()}
+
+    reference = gradients(eager)
+    actual = gradients(compiled)
+    assert list(actual) == list(reference)
+    assert any(g is not None and g.any() for g in reference.values())
+    torch.testing.assert_close(actual, reference, **_TOL)
+
+    # Only the loss and detached diagnostics cross the training boundary.
+    # Compare predictions before either optimizer changes the weights.
+    task = eager.tasks[task_key]
+    request = task.loss.required_outputs
+    assert request == frozenset(outputs)
+    assert_compiled_predictions_match(
+        forward_graph(executor.model, **inputs, request=request, executor=executor),
+        forward_graph(task.model, **inputs, request=request),
+        outputs=outputs,
+    )
+
+
+def compare_training_step(
+    compiled: Trainer,
+    eager: Trainer,
+    inputs: dict[str, torch.Tensor],
+    labels: dict[str, torch.Tensor],
+    *,
+    task_key: str = "Default",
+    outputs: tuple[str, ...] = _ENERGY_OUTPUTS,
+) -> None:
+    """Reuse one executor cache entry across batches and advance both models."""
+    assert_compiled_training_matches_eager(
+        compiled, eager, inputs, labels, task_key=task_key, outputs=outputs
+    )
+    assert len(compiled.tasks[task_key].executor._graphs) == 1
+    eager._optimizer_step()
+    compiled._optimizer_step()

@@ -17,7 +17,7 @@ void assemble_force(T* force,
                     int nframes,
                     int thread_nloc,
                     int thread_start_index) {
-  const int width = Components * nnei;
+  const std::size_t width = std::size_t(nnei) * Components;
   std::fill_n(force, std::size_t(nframes) * nall * 3, T(0));
   const std::size_t start = std::size_t(nframes) * thread_start_index;
   const std::size_t end = start + std::size_t(nframes) * thread_nloc;
@@ -40,7 +40,7 @@ void assemble_force(T* force,
       for (int c = 0; c < Components; ++c) {
         const std::size_t a = slot * Components + c;
         for (int d = 0; d < 3; ++d) {
-          frame[j * 3 + d] += net_deriv[a] * env_deriv[a * 3 + d];
+          frame[std::size_t(j) * 3 + d] += net_deriv[a] * env_deriv[a * 3 + d];
         }
       }
     }

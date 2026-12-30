@@ -2,14 +2,21 @@
 
 Use the [standard installation](../install/easy-install.md). Start in a writable directory without a `water` subdirectory. The example ships with the package and runs offline on a CPU.
 
-```bash
-dp skills example water
-cd water
-export DEVICE=cpu
-dp train quickstart/dpa4c.json
+```{include} ../../examples/quickstart/README.md
+---
+start-after: <!-- water-get -->
+end-before: <!-- /water-get -->
+---
 ```
 
-Keep `water/` as the working directory. It contains `quickstart/`, `datasets/` and `deployment/`. In a source checkout, use a fresh copy of `examples/` as the working directory. All data paths in the training inputs are relative to this common root.
+Alternatively, start from a fresh copy of `examples/` in a source checkout. Keep the directory containing `quickstart/`, `datasets/` and `deployment/` as the working directory. Training paths are relative to this root. If you have already trained the model here, [resume from step 1](training-advanced.md#resume-training) or check the saved run below.
+
+```{include} ../../examples/quickstart/README.md
+---
+start-after: <!-- water-train -->
+end-before: <!-- /water-train -->
+---
+```
 
 ## Check the run
 
@@ -23,23 +30,28 @@ The `dpa4c-nano-v20261111` {ref}`preset <model-presets>` defines a [DPA4C](../mo
 
 In `lcurve.out`, `rmse_e_trn` is the root mean square error in energy per atom in eV. `rmse_f_trn` measures the error in force components in eV/Å. The combined `rmse_trn` depends on the loss weights. The example has no validation set. See [monitoring](tensorboard.md) for validation errors and checkpoint selection.
 
-Evaluate the checkpoint on one frame.
+Check the element order and evaluate the checkpoint on the first training frame.
 
-```bash
-dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
+```{include} ../../examples/quickstart/README.md
+---
+start-after: <!-- water-test -->
+end-before: <!-- /water-test -->
+---
 ```
 
-Check that the report covers one frame and gives finite energy and force errors. With the supplied CPU settings, expect an energy RMSE per atom near 0.29 eV and a force RMSE near 0.89 eV/Å. The learning curve measures training batches before the parameter update. The test uses the saved parameters.
+Look for `['O', 'H']` and compare the energy and force errors with the {ref}`CPU example <water-rmse>`. The learning curve measures training batches before the parameter update. The test uses the saved parameters.
 
 This frame belongs to the training set. Two updates check the workflow only. Use independent configurations to measure accuracy before using a potential for simulation.
 
 ## Compare the other inputs
 
-The package includes two more inputs for the same frames. Run each command from the example root. The `-o` option gives each resolved input its own filename.
+The package includes two more inputs for the same frames. Run each command from the example root. Use `-o` to give each resolved input its own filename. Keep this file distinct from the original input, model weights, logs and other outputs.
 
-```bash
-dp train quickstart/dpa4c_explicit.json -o dpa4c_explicit.out.json
-dp train quickstart/dpa4.5.json -o dpa4.5.out.json
+```{include} ../../examples/quickstart/README.md
+---
+start-after: <!-- water-compare -->
+end-before: <!-- /water-compare -->
+---
 ```
 
 The explicit DPA4C input lists the descriptor and fitting network settings supplied by the preset. The `model.descriptor`, `model.fitting_net` and `model.type_map` entries in `dpa4c_explicit.out.json` and `out.json` should agree.

@@ -35,20 +35,10 @@ struct HaloPlan {
     return swaps.defined() ? border_row_split(swaps) : RowSplit{};
   }
 
-  int local_ranks() const {
-    return swaps.defined() ? border_local_ranks(swaps, communicator) : 1;
-  }
-
-  void reserve(std::int64_t width) const {
-    if (swaps.defined()) {
-      reserve_border_exchange(swaps, width);
-    }
-  }
-
   /// Overlap the exchange with independent work on the caller's stream.
   /// MPI waits for packing on the host, so the caller submits its work first.
   template <class Local>
-  void exchange(BorderFields rows, bool reverse, const Local& local) const {
+  void exchange(BorderFields rows, const Local& local) const {
     if (!swaps.defined() || !swaps.numel()) {
       local();
       return;
@@ -57,7 +47,7 @@ struct HaloPlan {
                            ? BranchOrder::CallerFirst
                            : BranchOrder::SideFirst;
     const auto submit = [&] {
-      border_exchange(rows, send_nodes, swaps, communicator, reverse);
+      border_exchange(rows, send_nodes, swaps, communicator, false);
     };
     enqueue_branch(border_stream(swaps), ready, completed, submit, local,
                    order);
@@ -74,14 +64,6 @@ struct HaloPlan {
   bool crosses_processes() const {
     return swaps.defined() &&
            deepmd::communicator_address(communicator, "border_exchange") != 0;
-  }
-
-  /// Add the halo rows of a node quantity onto the rows of the atoms they
-  /// image, on the ranks that own them.
-  void accumulate(const torch::Tensor& rows) const {
-    if (swaps.defined()) {
-      deepmd::border_accumulate(rows, send_nodes, swaps, communicator);
-    }
   }
 
  private:

@@ -2,14 +2,8 @@
 //
 // Destination-local edge scans of the compressed DPA4C descriptor.
 //
-// One node and every edge that reduces onto it belong to one thread, so the
-// moment accumulators live in registers for the whole scan and the operator
-// contains no atomic and no cross-thread reduction. The channel axis is the
-// vector axis throughout; the angular components are the outer loop, which
-// keeps their accumulators resident while the wide scalar block streams.
-//
-// Included by kernel.h inside the per-instruction-set
-// namespace.
+// One thread owns every edge of a destination row. Channel blocks form
+// the vector axis within each angular component.
 
 namespace {
 
@@ -18,56 +12,40 @@ constexpr int angular_slot(int degree, int component) {
   return degree * degree - 1 + component;
 }
 
-/// Independent partial sums carried through a per-edge reduction.
-///
-/// Both reductions of the backward run over at most a couple of dozen terms,
-/// which is short enough that a single accumulator turns the loop into a
-/// chain of dependent fused multiply-adds and the kernel waits on their
-/// four-cycle latency rather than on the two-per-cycle issue rate. Four
-/// partial sums cover that latency on every current x86 core.
+/// Four partial sums shorten the dependency chain. Both orientations of
+/// the angular matrix use a whole number of ISA blocks per row.
 constexpr int kWays = 4;
+constexpr int padded_width(int size) {
+  return (size + kBlock - 1) / kBlock * kBlock;
+}
+constexpr int kPartialWidth =
+    padded_width(std::max(kMaxWidth, angular_components(kMaxDegree)));
 
-/// Upper bound on the padded component count, for stack partial sums.
-constexpr int kMaxSlotPad = 32;
-
-/// Per-thread buffers of one node range.
-///
-/// All of them are carved out of one cache-line-aligned arena: every buffer
-/// is a whole number of vector blocks, so aligned loads and stores are the
-/// only accesses the channel loops issue, and a thread's working set stays
-/// within a few kilobytes of one another in L1.
+/// Per-thread buffers for one node range in a cache-line-aligned arena.
 class ScanWorkspace {
  public:
-  ScanWorkspace(const Layout& layout, int angular_pad, int slot_pad)
-      : channels_(layout.padded_channels),
-        angular_pad_(angular_pad),
-        slot_pad_(slot_pad) {
+  ScanWorkspace(const Layout& layout, int angular_pad, int slot_pad) {
+    const int channels = layout.padded_channels;
     const int slots = angular_components(layout.lmax);
-    const size_t sizes[] = {
-        static_cast<size_t>(channels_),                    // value
-        static_cast<size_t>(channels_),                    // slope
-        static_cast<size_t>(channels_),                    // amplitude
-        static_cast<size_t>(channels_),                    // cotangent
-        static_cast<size_t>(channels_),                    // scalar
-        static_cast<size_t>(angular_pad_),                 // combined
-        static_cast<size_t>(slot_pad_),                    // projection
-        static_cast<size_t>(slots) * angular_pad_,         // angular
-        static_cast<size_t>(angular_pad_) * slot_pad_,     // transposed
-        round_up(static_cast<size_t>(layout.moment_width)),         // moments
-        round_up(2 * static_cast<size_t>(std::max(layout.modes, 1)))  // mixed
+    struct Buffer {
+      float** target;
+      int count;
     };
+    const Buffer buffers[] = {
+        {&value, channels}, {&slope, channels}, {&amplitude, channels},
+        {&cotangent, channels}, {&scalar, channels}, {&combined, angular_pad},
+        {&projection, slot_pad}, {&angular, slots * angular_pad},
+        {&transposed, angular_pad * slot_pad}, {&moments, layout.moment_width},
+        {&mixed, 2 * layout.modes}};
     size_t total = 0;
-    for (size_t size : sizes) {
-      total += round_up(size);
+    for (const auto& buffer : buffers) {
+      total += round_up(buffer.count);
     }
-    arena_.assign(total + kAlignment / sizeof(float), 0.0f);
-    float* cursor = align(arena_.data());
-    float** targets[] = {&value,      &slope,      &amplitude, &cotangent,
-                         &scalar,     &combined,   &projection, &angular,
-                         &transposed, &moments,    &mixed};
-    for (size_t index = 0; index < sizeof(sizes) / sizeof(sizes[0]); ++index) {
-      *targets[index] = cursor;
-      cursor += round_up(sizes[index]);
+    arena_.resize(total);
+    float* cursor = arena_.data();
+    for (const auto& buffer : buffers) {
+      *buffer.target = cursor;
+      cursor += round_up(buffer.count);
     }
   }
 
@@ -92,16 +70,42 @@ class ScanWorkspace {
     return (count + lanes - 1) / lanes * lanes;
   }
 
-  static float* align(float* pointer) {
-    const uintptr_t address = reinterpret_cast<uintptr_t>(pointer);
-    return reinterpret_cast<float*>((address + kAlignment - 1) & ~(kAlignment - 1));
-  }
-
-  std::vector<float> arena_;
-  int channels_;
-  int angular_pad_;
-  int slot_pad_;
+  AlignedFloats arena_;
 };
+
+/// Contract rows in groups of four, adding any tail after pairwise reduction.
+DPA4C_CPU_INLINE void contract_rows(const float* __restrict rows,
+                                    int count,
+                                    int width,
+                                    const float* __restrict weights,
+                                    float* __restrict output) {
+  float partial[kWays][kPartialWidth];
+  for (auto& sum : partial) {
+    std::fill(sum, sum + width, 0.0f);
+  }
+  int row = 0;
+  for (; row + kWays <= count; row += kWays) {
+    for (int way = 0; way < kWays; ++way) {
+      const float* line = rows + (row + way) * width;
+      const float weight = weights[row + way];
+      for (int base = 0; base < width; base += kBlock) {
+        for (int lane = 0; lane < kBlock; ++lane) {
+          partial[way][base + lane] += weight * line[base + lane];
+        }
+      }
+    }
+  }
+  for (int column = 0; column < width; ++column) {
+    output[column] = (partial[0][column] + partial[1][column]) +
+                     (partial[2][column] + partial[3][column]);
+  }
+  for (; row < count; ++row) {
+    const float* line = rows + row * width;
+    for (int column = 0; column < width; ++column) {
+      output[column] += weights[row] * line[column];
+    }
+  }
+}
 
 /// Resolve the payload slot of one CSR entry.
 DPA4C_CPU_INLINE int64_t payload_slot(const Arguments& arguments,
@@ -112,13 +116,8 @@ DPA4C_CPU_INLINE int64_t payload_slot(const Arguments& arguments,
 
 /// Evaluate the ordered FiLM amplitude of one edge over the padded channels.
 ///
-/// One mode at a time, each a broadcast-weighted pass over contiguous
-/// channels. Folding the mode loop inside the channel loop keeps the
-/// amplitude in registers and looks like the better trade, but it makes the
-/// inner trip count a run-time value that the vectorizer cannot carry an
-/// accumulator across: measured at two and a half times slower on the
-/// mode-carrying grades. The amplitude fits L1 several times over, so the
-/// repeated passes cost nothing the reload does not already hide.
+/// Each mode broadcasts one weight across contiguous channel blocks.
+/// Keeping channels innermost lets the compiler vectorize a fixed-width loop.
 template <bool HAS_MODES>
 DPA4C_CPU_INLINE void film_amplitude(const Arguments& arguments,
                                      const Layout& layout,
@@ -157,8 +156,7 @@ void forward_scan(const Arguments& arguments,
                   int64_t node_begin,
                   int64_t node_end) {
   const int padded = layout.padded_channels;
-  const int angular_pad =
-      ((layout.degree_channels[1] + kBlock - 1) / kBlock) * kBlock;
+  const int angular_pad = padded_width(layout.degree_channels[1]);
   const int slots = angular_components(LMAX);
   ScanWorkspace work(layout, angular_pad, kBlock);
   float basis[angular_components(kMaxDegree)];
@@ -174,22 +172,18 @@ void forward_scan(const Arguments& arguments,
       for (int64_t entry = arguments.row_ptr[node];
            entry < arguments.row_ptr[node + 1]; ++entry) {
         const int64_t edge = payload_slot(arguments, entry);
-        if (arguments.edge_mask != nullptr && !arguments.edge_mask[edge]) {
-          continue;
-        }
         EdgeGeometry geometry;
-        if (!resolve_edge<BRIDGED>(arguments, layout, edge, center_type,
-                                   &geometry) ||
-            (BRIDGED && geometry.chi == 0.0f)) {
+        if (resolve_edge<BRIDGED>(arguments, layout, edge, center_type,
+                                  &geometry) != Contribution::Descriptor) {
           continue;
         }
         const float* interval =
             arguments.tables->spline.data() + geometry.interval * layout.spline_stride;
-        spline_value(interval, geometry.dx, layout.channel_blocks,
-                     work.value);
+        spline_value<kBlock, false>(interval, geometry.dx, layout.channel_blocks,
+                                    work.value);
         if (HAS_MODES) {
-          mode_value(interval + layout.channel_blocks * 6 * kBlock, geometry.dx,
-                     layout.modes, work.mixed);
+          spline_value<1, false>(interval + layout.mode_offset, geometry.dx,
+                                 layout.modes, work.mixed);
         }
         film_amplitude<HAS_MODES>(arguments, layout, geometry.pair,
                                   work.value, work.mixed,
@@ -206,8 +200,8 @@ void forward_scan(const Arguments& arguments,
             scalar[base + lane] += chi * amplitude[base + lane];
           }
         }
-        harmonics<LMAX>(geometry.direction[0], geometry.direction[1],
-                        geometry.direction[2], basis);
+        harmonics(geometry.direction[0], geometry.direction[1],
+                        geometry.direction[2], basis, HighComponents<LMAX>{});
         for (int slot = 0; slot < slots; ++slot) {
           const float weight = chi_squared * basis[slot];
           float* __restrict target = work.angular + slot * angular_pad;
@@ -240,7 +234,7 @@ void forward_scan(const Arguments& arguments,
       }
     }
 
-    float* state = arguments.state + node * layout.state_stride;
+    float* state = arguments.state_out + node * layout.state_stride;
     state[0] = scalar_divisor;
     state[1] = angular_divisor;
     std::memcpy(state + 2, moments, sizeof(float) * layout.moment_width);
@@ -257,18 +251,17 @@ void backward_scan(const Arguments& arguments,
                    int64_t node_begin,
                    int64_t node_end) {
   const int padded = layout.padded_channels;
-  const int angular_pad =
-      ((layout.degree_channels[1] + kBlock - 1) / kBlock) * kBlock;
+  const int angular_pad = padded_width(layout.degree_channels[1]);
   const int slots = angular_components(LMAX);
-  const int slot_pad = ((slots + kBlock - 1) / kBlock) * kBlock;
+  const int slot_pad = padded_width(slots);
   ScanWorkspace work(layout, angular_pad, slot_pad);
   std::vector<float> calibrated(layout.output_width, 0.0f);
   float basis[angular_components(kMaxDegree)];
   float basis_cotangent[angular_components(kMaxDegree)];
-  float divisor_cotangent[2];
+  float mass_cotangent[2];
 
   for (int64_t node = node_begin; node < node_end; ++node) {
-    const float* state = arguments.state + node * layout.state_stride;
+    const float* state = arguments.saved_state + node * layout.state_stride;
     const float scalar_divisor = state[0];
     const float angular_divisor = state[1];
     const float* gradient = arguments.descriptor_gradient + node * layout.output_width;
@@ -277,7 +270,7 @@ void backward_scan(const Arguments& arguments,
     }
     readout_backward<LMAX>(arguments, layout, calibrated.data(), state + 2,
                            scalar_divisor, angular_divisor, work.readout,
-                           work.moments, divisor_cotangent);
+                           work.moments, mass_cotangent);
 
     std::fill(work.scalar, work.scalar + padded, 0.0f);
     std::fill(work.angular, work.angular + slots * angular_pad, 0.0f);
@@ -313,11 +306,11 @@ void backward_scan(const Arguments& arguments,
       const int64_t edge = payload_slot(arguments, entry);
       float* target = arguments.edge_gradient + 3 * edge;
       EdgeGeometry geometry;
-      const bool present =
-          real_center &&
-          (arguments.edge_mask == nullptr || arguments.edge_mask[edge]) &&
-          resolve_edge<BRIDGED>(arguments, layout, edge, center_type,
-                                &geometry);
+      const auto contribution =
+          real_center ? resolve_edge<BRIDGED>(arguments, layout, edge,
+                                              center_type, &geometry)
+                      : Contribution::None;
+      const bool present = contribution != Contribution::None;
       float pair_radial = 0.0f;
       if (present && has_pair) {
         const float* row = arguments.pair_table + kPairRow * geometry.pair;
@@ -326,7 +319,7 @@ void backward_scan(const Arguments& arguments,
         pair_energy += 0.5f * term.energy;
         pair_radial = pair_weight * (term.gradient_scale * geometry.radius);
       }
-      if (!present || (BRIDGED && geometry.chi == 0.0f)) {
+      if (contribution != Contribution::Descriptor) {
         // Only the pair potential acts on an edge outside the descriptor.
         for (int component = 0; component < 3; ++component) {
           target[component] =
@@ -336,10 +329,10 @@ void backward_scan(const Arguments& arguments,
       }
       const float* interval =
           arguments.tables->spline.data() + geometry.interval * layout.spline_stride;
-      spline_value_and_derivative(interval, geometry.dx, layout.channel_blocks,
+      spline_value<kBlock, true>(interval, geometry.dx, layout.channel_blocks,
                                   work.value, work.slope);
       if (HAS_MODES) {
-        mode_value_and_derivative(interval + layout.channel_blocks * 6 * kBlock,
+        spline_value<1, true>(interval + layout.mode_offset,
                                   geometry.dx, layout.modes, work.mixed,
                                   work.mixed + layout.modes);
       }
@@ -348,82 +341,15 @@ void backward_scan(const Arguments& arguments,
 
       const float chi = geometry.chi;
       const float chi_squared = chi * chi;
-      harmonics<LMAX>(geometry.direction[0], geometry.direction[1],
-                      geometry.direction[2], basis);
+      harmonics(geometry.direction[0], geometry.direction[1],
+                      geometry.direction[2], basis, HighComponents<LMAX>{});
 
-      // The angular cotangents reach the amplitude through a basis-weighted
-      // sum over components, and the basis through an amplitude-weighted sum
-      // over channels. The second is a reduction along the channel axis, so
-      // it runs against the component-major copy, where the component index
-      // is the vector axis and no horizontal reduction is issued at all.
+      // The transposed buffer stores contiguous components for each channel.
       const float* __restrict amplitude = work.amplitude;
       float* __restrict combined = work.combined;
       float* __restrict projection = work.projection;
-      float partial[kWays][kMaxSlotPad];
-
-      for (int way = 0; way < kWays; ++way) {
-        for (int base = 0; base < angular_pad; base += kBlock) {
-          for (int lane = 0; lane < kBlock; ++lane) {
-            partial[way][base + lane] = 0.0f;
-          }
-        }
-      }
-      int slot = 0;
-      for (; slot + kWays <= slots; slot += kWays) {
-        for (int way = 0; way < kWays; ++way) {
-          const float* __restrict source =
-              work.angular + (slot + way) * angular_pad;
-          const float weight = basis[slot + way];
-          for (int base = 0; base < angular_pad; base += kBlock) {
-            for (int lane = 0; lane < kBlock; ++lane) {
-              partial[way][base + lane] += weight * source[base + lane];
-            }
-          }
-        }
-      }
-      for (int base = 0; base < angular_pad; base += kBlock) {
-        for (int lane = 0; lane < kBlock; ++lane) {
-          combined[base + lane] =
-              (partial[0][base + lane] + partial[1][base + lane]) +
-              (partial[2][base + lane] + partial[3][base + lane]);
-        }
-      }
-      for (; slot < slots; ++slot) {
-        const float* __restrict source = work.angular + slot * angular_pad;
-        const float weight = basis[slot];
-        for (int base = 0; base < angular_pad; base += kBlock) {
-          for (int lane = 0; lane < kBlock; ++lane) {
-            combined[base + lane] += weight * source[base + lane];
-          }
-        }
-      }
-
-      for (int way = 0; way < kWays; ++way) {
-        for (int base = 0; base < slot_pad; base += kBlock) {
-          for (int lane = 0; lane < kBlock; ++lane) {
-            partial[way][base + lane] = 0.0f;
-          }
-        }
-      }
-      for (int channel = 0; channel < angular_pad; channel += kWays) {
-        for (int way = 0; way < kWays; ++way) {
-          const float weight = amplitude[channel + way];
-          const float* __restrict line =
-              work.transposed + (channel + way) * slot_pad;
-          for (int base = 0; base < slot_pad; base += kBlock) {
-            for (int lane = 0; lane < kBlock; ++lane) {
-              partial[way][base + lane] += weight * line[base + lane];
-            }
-          }
-        }
-      }
-      for (int base = 0; base < slot_pad; base += kBlock) {
-        for (int lane = 0; lane < kBlock; ++lane) {
-          projection[base + lane] =
-              (partial[0][base + lane] + partial[1][base + lane]) +
-              (partial[2][base + lane] + partial[3][base + lane]);
-        }
-      }
+      contract_rows(work.angular, slots, angular_pad, basis, combined);
+      contract_rows(work.transposed, angular_pad, slot_pad, amplitude, projection);
       // The amplitude and the angular cotangent meet in the same contraction
       // the basis cotangent already formed, so the envelope pullback reads it
       // off the components instead of reducing the channel axis again.
@@ -466,9 +392,9 @@ void backward_scan(const Arguments& arguments,
           radial_lanes[lane] += value * film[channel] * slope[channel];
         }
       }
-      // The table terms differentiate the length the table reads and are
-      // folded once through its slope; the envelope terms and the pair
-      // potential act on the true length.
+      // Both the spline and the envelope use the clamped separation.
+      // The envelope slope includes the clamp derivative. The pair
+      // potential uses the original displacement.
       float envelope_accumulator = 0.0f;
       float table_gradient = 0.0f;
       for (int lane = 0; lane < kBlock; ++lane) {
@@ -500,15 +426,15 @@ void backward_scan(const Arguments& arguments,
       }
       const float radial =
           pair_radial + table_gradient * geometry.chain +
-          (envelope_accumulator + 2.0f * chi * divisor_cotangent[0] +
-           4.0f * chi * chi_squared * divisor_cotangent[1] +
+          (envelope_accumulator + 2.0f * chi * mass_cotangent[0] +
+           4.0f * chi * chi_squared * mass_cotangent[1] +
            2.0f * chi * amplitude_dot) *
               geometry.chi_slope;
 
       float direction_cotangent[3];
-      harmonics_backward<LMAX>(geometry.direction[0], geometry.direction[1],
+      harmonics_backward(geometry.direction[0], geometry.direction[1],
                                geometry.direction[2], basis_cotangent,
-                               direction_cotangent);
+                               direction_cotangent, HighComponents<LMAX>{});
       const float radial_part = direction_cotangent[0] * geometry.direction[0] +
                                 direction_cotangent[1] * geometry.direction[1] +
                                 direction_cotangent[2] * geometry.direction[2];

@@ -5,28 +5,38 @@ from __future__ import (
     annotations,
 )
 
+from dataclasses import (
+    dataclass,
+)
 from functools import (
     cache,
     partial,
+)
+from itertools import (
+    groupby,
+)
+from operator import (
+    itemgetter,
 )
 from typing import (
     TYPE_CHECKING,
     Any,
 )
 
+import numpy as np
+
 from deepmd.config.branches import (
-    get_model_dict,
     resolve_checkpoint_head,
 )
 from deepmd.dpmodel.elements import (
     sort_element_type,
 )
 from deepmd.dpmodel.serialization import (
-    Node,
     deserialize_model,
     load_dp_model,
 )
 from deepmd.pretrained import (
+    INSPECTION_FIELDS,
     is_portable_model,
     resolve_model_path,
 )
@@ -50,20 +60,101 @@ _DEFINITION_FIELDS = {
     "descriptor": "descriptor",
     "fitting-net": "fitting_net",
 }
-_WEIGHT_FIELDS = ("size", "observed-type", "serialization-tree")
+
+
+def _variable_size(value: Any) -> int:
+    """Count serialized array entries without copying or rewriting the record."""
+    if isinstance(value, np.ndarray):
+        return value.size
+    if isinstance(value, dict):
+        return sum(map(_variable_size, value.values()))
+    if isinstance(value, list):
+        return sum(map(_variable_size, value))
+    return 0
+
+
+def _format_size(size: int) -> str:
+    for threshold, suffix in ((10**9, "B"), (10**6, "M"), (10**3, "K")):
+        if size >= threshold:
+            return f"{size / threshold:.1f}{suffix}"
+    return str(size)
+
+
+@dataclass(frozen=True)
+class Node:
+    """Display a component and the number of array elements in its subtree."""
+
+    name: str
+    size: int
+    children: dict[str, Node]
+
+    @classmethod
+    def deserialize(cls, data: dict | list) -> Node:
+        """Read the display tree without retaining weights or scalar options."""
+        if isinstance(data, list):
+            children = {
+                str(index): cls.deserialize(item)
+                for index, item in enumerate(data)
+                if isinstance(item, (dict, list))
+            }
+            return cls("ListNode", sum(c.size for c in children.values()), children)
+        if not isinstance(data, dict):
+            raise ValueError("Expected a model record or list of records.")
+        name = data.get("@class")
+        if name is None:
+            name = "Node"
+        elif data.get("type") is not None:
+            name = f"{name} {data['type']}"
+        children = {}
+        for key, item in data.items():
+            if key == "@variables" or not isinstance(item, (dict, list)):
+                continue
+            child = cls.deserialize(item)
+            if not isinstance(item, list) or child.children:
+                children[key] = child
+        size = _variable_size(data.get("@variables"))
+        return cls(name, size + sum(c.size for c in children.values()), children)
+
+    def __str__(self) -> str:
+        lines = [f"{self.name} (size={_format_size(self.size)})"]
+        # Only adjacent, visually identical subtrees share a label.
+        displays = ((key, str(child)) for key, child in self.children.items())
+        remaining = len(self.children)
+        for text, group in groupby(displays, key=itemgetter(1)):
+            keys = [key for key, _ in group]
+            remaining -= len(keys)
+            label = (
+                f"[{keys[0]}...{keys[-1]}]"
+                if self.name == "ListNode" and len(keys) > 2
+                else ", ".join(keys)
+            )
+            branch, indent = ("├──", "│  ") if remaining else ("└──", "   ")
+            lines.append(f"{branch}{label} -> " + text.replace("\n", "\n" + indent))
+        return "\n".join(lines)
 
 
 def count_parameters(model: torch.nn.Module) -> dict[str, int]:
-    """Count unique parameters of a selected branch, excluding buffers."""
-    counts = {"descriptor": 0, "fitting-net": 0, "total": 0}
-    for name, parameter in model.named_parameters():
-        size = parameter.numel()
-        counts["total"] += size
-        if "descriptor" in name:
-            counts["descriptor"] += size
-        if "fitting" in name:
-            counts["fitting-net"] += size
-    return counts
+    """Count registered parameters by ownership in the selected branch.
+
+    A weight shared by descriptor and fitting modules counts once in each
+    component and once in the total. Independent long-range networks count
+    only toward the total. Buffers are excluded throughout.
+    """
+    from deepmd.dpmodel.atomic_model import (
+        DPAtomicModel,
+    )
+
+    descriptors = set()
+    fittings = set()
+    for module in model.modules():
+        if isinstance(module, DPAtomicModel):
+            descriptors.update(module.descriptor.parameters())
+            fittings.update(module.fitting_net.parameters())
+    return {
+        "descriptor": sum(parameter.numel() for parameter in descriptors),
+        "fitting-net": sum(parameter.numel() for parameter in fittings),
+        "total": sum(parameter.numel() for parameter in model.parameters()),
+    }
 
 
 def observed_types(
@@ -100,7 +191,7 @@ def inspect_model(
         A multi-task flag and the selected fields keyed by canonical task name.
     """
     requested = set(attributes)
-    unknown = requested.difference(_DEFINITION_FIELDS, _WEIGHT_FIELDS, {"model-branch"})
+    unknown = requested.difference(INSPECTION_FIELDS)
     if unknown:
         raise ValueError(f"Unknown model attributes: {sorted(unknown)}.")
     source = resolve_model_path(str(input_file))
@@ -113,9 +204,12 @@ def inspect_model(
     if "model-branch" in requested:
         if branches is None:
             raise RuntimeError("The 'model-branch' option requires a multitask model.")
-        _, details = get_model_dict(branches)
         for name, fields in tasks.items():
-            fields["model-branch"] = details[name]
+            branch = branches[name]
+            fields["model-branch"] = {
+                "alias": branch.get("model_branch_alias", []),
+                "info": branch.get("info", {}),
+            }
     return {"multitask": branches is not None, "tasks": tasks}
 
 
@@ -161,7 +255,8 @@ def _single_task(source: str, requested: set[str], head: str | None) -> dict[str
     if is_portable_model(source):
         if "size" in requested:
             raise NotImplementedError(
-                "Parameter counts require a checkpoint or an archive with weights."
+                "Parameter counts require a .pt checkpoint or a .pte or .pt2 "
+                "archive containing model weights."
             )
         record = load_dp_model(source)
         params = dict(record.get("model_def_script") or {})

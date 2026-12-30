@@ -11,11 +11,21 @@ from typing import (
 
 import numpy as np
 
+from deepmd.components import (
+    DPA4_TYPES,
+)
+from deepmd.config.branches import (
+    DEFAULT_TASK_KEY,
+)
 from deepmd.config.factory import (
     ModelFactory,
+    prepare_model_config,
 )
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
+)
+from deepmd.dpmodel.descriptor.type_tables import (
+    TypeSelection,
 )
 from deepmd.dpmodel.serialization import (
     load_dp_model,
@@ -51,7 +61,7 @@ def get_model(
     data: dict,
     *,
     reference_state: dict[str, Any] | None = None,
-    prefix: str = "model.Default.",
+    prefix: str = f"model.{DEFAULT_TASK_KEY}.",
 ) -> BaseModel:
     """Construct one task, resolving its frozen references and tabulated terms.
 
@@ -60,13 +70,14 @@ def get_model(
     data
         A single task definition.
     reference_state
-        Checkpoint containing the task's spline grids. During restart, the
-        training loop restores all task weights after binding shared modules.
+        Checkpoint containing the task's spline grids and any recorded
+        pair-embedding prior. These determine tensor shapes. Restart loads
+        all task weights after binding shared modules.
     prefix
         Task prefix in the checkpoint when the complete state is available.
     """
     # A saved frozen task can itself refer to another checkpoint. Only the
-    # outermost state owns the current weights and the shapes of its splines.
+    # outermost state owns the weights and determines their shapes.
     references = set()
     weights = None
     while data.get("type") == "frozen":
@@ -79,7 +90,7 @@ def get_model(
             record = (
                 load_dp_model(path)
                 if is_portable_model(path)
-                else read_archive(path).model_record()
+                else read_archive(path).model_record(deployment=True)
             )
             model = deserialize_export_model(record)
             data = record.get("model_def_script") or {}
@@ -87,14 +98,12 @@ def get_model(
         selected = select_checkpoint_head(load_model_state(path), require_head=True)
         if reference_state is None:
             weights = reference_state = selected.state
-            prefix = "model.Default."
+            prefix = f"model.{DEFAULT_TASK_KEY}."
         data = selected.params
     else:
-        definition = (
-            _with_pair_tables(data, reference_state, prefix)
-            if reference_state is not None
-            else data
-        )
+        definition = prepare_model_config(data, fitting_base=BaseModel._fitting_base)
+        if reference_state is not None:
+            definition = _checkpoint_definition(definition, reference_state, prefix)
         model = _FACTORY.get_model(definition)
 
     if weights is not None:
@@ -112,15 +121,44 @@ def restore_model_state(state: dict[str, Any]) -> BaseModel:
     return model
 
 
-def _with_pair_tables(data: dict, state: dict[str, Any], prefix: str) -> dict:
-    """Supply the recorded spline grids before allocating the task's buffers.
+def checkpoint_descriptor(
+    config: dict,
+    state: dict[str, Any],
+    key: str,
+    type_maps: tuple[list[str], list[str]] | None = None,
+) -> dict:
+    """Restore the pair features that determine the first layer's input width.
 
-    Switching potentials use the second term. Additive potentials keep
-    the order and element maps declared by the composition.
+    Each ordered pair includes the prior columns of both elements. For a
+    fine-tuning target, select rows in target order and keep the padding row.
     """
+    if config.get("type") == "hybrid":
+        children = [
+            checkpoint_descriptor(
+                child, state, f"{key}descrpt_list.{index}.", type_maps
+            )
+            for index, child in enumerate(config["list"])
+        ]
+        return {**config, "list": children}
+    prior = state.get(key + "pair_film.periodic_prior")
+    if prior is None:
+        return config
+    table = to_numpy_array(prior)
+    rows = table.copy() if type_maps is None else TypeSelection(*type_maps).rows(table)
+    return {**config, "periodic_prior": rows}
+
+
+def _checkpoint_definition(data: dict, state: dict[str, Any], prefix: str) -> dict:
+    """Supply recorded arrays that determine the shapes of model components.
+
+    The expanded composition and hybrid descriptor lists have the same
+    order as their registered modules. A switching potential places the
+    learned descriptor first and its spline grid second.
+    """
+    atomic = f"{prefix}atomic_model."
 
     def table(index: int) -> tuple[np.ndarray, np.ndarray]:
-        key = f"{prefix}atomic_model.models.{index}."
+        key = f"{atomic}models.{index}."
         info = state.get(key + "tab_info")
         values = state.get(key + "tab_data")
         if info is None or values is None:
@@ -129,12 +167,43 @@ def _with_pair_tables(data: dict, state: dict[str, Any], prefix: str) -> dict:
             )
         return to_numpy_array(info).copy(), to_numpy_array(values).copy()
 
+    def term(config: dict, index: int | None = None) -> dict:
+        if "descriptor" not in config:
+            return config
+        key = atomic if index is None else f"{atomic}models.{index}."
+        # The DPA4 energy network stores its output projection separately
+        # from its hidden layers. An implicit fitting must match that layout.
+        fitting = config.get("fitting_net", {})
+        if (
+            "type" not in fitting
+            and config["descriptor"].get("type") in DPA4_TYPES
+            and key + "fitting_net.nets._module_networks.0.output_layer.w" in state
+        ):
+            config = {**config, "fitting_net": {**fitting, "type": "dpa4_ener"}}
+        return {
+            **config,
+            "descriptor": checkpoint_descriptor(
+                config["descriptor"], state, key + "descriptor."
+            ),
+        }
+
     if "use_srtab" in data:
-        return {**data, "use_srtab": table(1)}
+        # In pt_expt records without an effective reference, switching
+        # omitted the preset on the learned term even when requested.
+        references = state.get("_extra_state", {}).get("srtab_vacuum_ref", {})
+        task = prefix.removeprefix("model.").removesuffix(".")
+        learned = term(data, 0)
+        fitting = {
+            **learned.get("fitting_net", {}),
+            "vacuum_ref": references.get(task, False),
+        }
+        return {**learned, "use_srtab": table(1), "fitting_net": fitting}
     if "models" not in data:
-        return data
+        return term(data)
     children = [
-        {**child, "tab_file": table(index)} if child.get("type") == "pairtab" else child
+        {**child, "tab_file": table(index)}
+        if child.get("type") == "pairtab"
+        else term(child, index)
         for index, child in enumerate(data["models"])
     ]
     return {**data, "models": children}

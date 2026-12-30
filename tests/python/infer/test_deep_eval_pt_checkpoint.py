@@ -2,14 +2,10 @@
 """Restore training checkpoints for eager inference and export selected heads."""
 
 import copy
-import os
 import tempfile
 import unittest
 from pathlib import (
     Path,
-)
-from types import (
-    SimpleNamespace,
 )
 from unittest import (
     mock,
@@ -22,14 +18,8 @@ import torch
 from deepmd.config.presets import (
     expand_model_preset,
 )
-from deepmd.data.array.reader import (
-    DeepmdData,
-)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
-)
-from deepmd.evaluation.compare import (
-    build_tester,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
@@ -39,12 +29,6 @@ from deepmd.execution.bindings.models import (
 )
 from deepmd.execution.bindings.records import (
     serialize_model,
-)
-from deepmd.execution.bindings.state import (
-    ModelState,
-)
-from deepmd.execution.neighbor.graph_builder import (
-    resolve_graph_builder,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -69,9 +53,13 @@ from ...cases.seed import (
 from ...cases.training.checkpoints import (
     _build_graph_dpa1_model_and_params,
     _build_model_and_params,
-    _save_multitask_checkpoint,
     _save_pt_checkpoint,
-    _save_pt_checkpoint_compiled,
+)
+from ..support.dpa4c_graph import (
+    activate_charge_projection,
+)
+from ..support.energy import (
+    _assert_energy_outputs,
 )
 
 
@@ -94,27 +82,27 @@ def test_invalid_checkpoint_rejected(
         export_checkpoint(str(checkpoint), str(tmp_path / "invalid.pte"))
 
 
+def _checkpoint_directory(cls: type[unittest.TestCase]) -> Path:
+    directory = tempfile.TemporaryDirectory()
+    cls.addClassCleanup(directory.cleanup)
+    return Path(directory.name)
+
+
 class TestTorchLoadPt(unittest.TestCase):
     """Predictions from a checkpoint match the source model."""
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.model, cls.model_params = _build_model_and_params()
-        cls.pt_path = tempfile.NamedTemporaryFile(suffix=".pt", delete=False).name
+        cls.directory = _checkpoint_directory(cls)
+        cls.pt_path = str(cls.directory / "plain.pt")
+        cls.compiled = str(cls.directory / "compiled.pt")
         _save_pt_checkpoint(cls.model, cls.model_params, cls.pt_path)
-        cls.compiled = tempfile.NamedTemporaryFile(suffix=".pt", delete=False).name
-        cls.addClassCleanup(os.unlink, cls.compiled)
-        _save_pt_checkpoint_compiled(cls.model, cls.model_params, cls.compiled)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        if os.path.exists(cls.pt_path):
-            os.unlink(cls.pt_path)
+        _save_pt_checkpoint(cls.model, cls.model_params, cls.compiled, compiled=True)
 
     def test_metadata_accessors(self) -> None:
-        de = InferenceSession(
-            self.pt_path,
-        )
+        de = InferenceSession(self.pt_path)
+        self.addCleanup(de.close)
         self.assertAlmostEqual(de.get_rcut(), self.model.get_rcut())
         self.assertEqual(de.get_type_map(), self.model.get_type_map())
         self.assertEqual(de.get_ntypes(), len(self.model.get_type_map()))
@@ -125,18 +113,17 @@ class TestTorchLoadPt(unittest.TestCase):
         self.assertFalse(de.get_has_spin())
 
     def test_single_task_rejects_unknown_head(self) -> None:
-        with self.assertRaisesRegex(ValueError, "Task 'missing' not found"):
+        with self.assertRaisesRegex(ValueError, "Unknown task 'missing'"):
             DeepPot(self.pt_path, head="missing")
 
     def test_nlist_controls_remain_available(self) -> None:
-        InferenceSession(
-            self.pt_path,
-            neighbor_list=mock.sentinel.neighbor_list,
-        )
-        InferenceSession(
-            self.pt_path,
-            nlist_backend="native",
-        )
+        with DeepPot(self.pt_path, neighbor_list=mock.sentinel.neighbor_list) as dp:
+            self.assertIs(
+                dp.session.graph.inputs.search.neighbor_list,
+                mock.sentinel.neighbor_list,
+            )
+        with DeepPot(self.pt_path, nlist_backend="native") as dp:
+            self.assertTrue(dp.metadata["bounded_neighbors"])
         with self.assertRaisesRegex(ValueError, "only applies to full neighborhoods"):
             InferenceSession(
                 self.pt_path,
@@ -166,7 +153,6 @@ class TestTorchLoadPt(unittest.TestCase):
         ref = self.model.forward(coord_t, atype_t, cell_t, do_atomic_virial=True)
 
         record = serialize_model(self.model, self.model_params)
-        fields = ("energy", "force", "virial", "atom_energy", "atom_virial")
         # A producer may resume training as soon as a session opens.
         source_model = copy.deepcopy(self.model)
         live = DeepEval(source_model)
@@ -178,7 +164,7 @@ class TestTorchLoadPt(unittest.TestCase):
             ("module", live),
             ("record", DeepEval(record)),
         ):
-            with self.subTest(source=source):
+            with self.subTest(source=source), potential:
                 self.assertIsInstance(potential, DeepPot)
                 with mock.patch.object(
                     torch.autograd, "grad", wraps=torch.autograd.grad
@@ -209,154 +195,53 @@ class TestTorchLoadPt(unittest.TestCase):
                         rtol=1e-10,
                         atol=1e-10,
                     )
-                for value, key in zip(outputs, fields, strict=True):
-                    np.testing.assert_allclose(
-                        value, ref[key].detach().cpu().numpy(), rtol=1e-10, atol=1e-10
-                    )
+                _assert_energy_outputs(outputs, ref)
 
     def test_unsupported_extension_raises(self) -> None:
         """Unsupported model suffixes produce an explicit error."""
-        bogus = tempfile.NamedTemporaryFile(suffix=".pth", delete=False).name
-        try:
-            torch.save({"model": {}}, bogus)
-            with self.assertRaisesRegex(ValueError, "Unsupported model file"):
-                InferenceSession(bogus)
-        finally:
-            os.unlink(bogus)
+        bogus = str(self.directory / "model.pth")
+        torch.save({"model": {}}, bogus)
+        with self.assertRaisesRegex(ValueError, "Unsupported model file"):
+            InferenceSession(bogus)
 
 
-class TestNeighborGraphMethodResolution(unittest.TestCase):
-    """Auto graph-builder selection must cover each host policy explicitly."""
-
-    def test_neighbor_strategy_uses_frame_count(self) -> None:
-        """The search policy depends on device, frame count and available backends."""
-        from deepmd.execution.neighbor import ranked as auto_neighbor_list
-
-        vesin = auto_neighbor_list.VesinNeighborList
-        nv = auto_neighbor_list.NvNeighborList
-        cases = (
-            ("auto", "cuda", 1, True, True, vesin),
-            ("auto", "cuda", 4, True, True, nv),
-            ("auto", "cuda", 1, True, False, nv),
-            ("auto", "cuda", 4, False, True, vesin),
-            ("auto", "cpu", 1, True, True, vesin),
-            ("auto", "cpu", 4, True, True, nv),
-            ("auto", "cuda", 1, False, False, None),
-            ("auto", "cpu", 1, False, True, vesin),
-            ("auto", "cpu", 1, True, False, nv),
-            ("auto", "cpu", 1, False, False, None),
-            ("native", "cuda", 1, True, True, None),
-        )
-        for method, device, nf, nv_available, vesin_available, expected in cases:
-            with (
-                self.subTest(method=method, device=device, nf=nf, expected=expected),
-                mock.patch.object(
-                    auto_neighbor_list, "is_nv_available", return_value=nv_available
-                ),
-                mock.patch.object(
-                    auto_neighbor_list,
-                    "is_vesin_torch_available",
-                    return_value=vesin_available,
-                ),
-            ):
-                coord = SimpleNamespace(device=torch.device(device))
-                atype = np.zeros((nf, 2), dtype=np.int64)
-                builder = auto_neighbor_list.make_neighbor_list(
-                    method, coord.device, skin=1.0
-                )
-                if expected is None:
-                    self.assertIsNone(builder)
-                else:
-                    self.assertIsInstance(builder.resolve(coord, atype), expected)
-
-    def test_explicit_resolution(self) -> None:
-        """Every implemented graph builder is accepted without rewriting."""
-        with (
-            mock.patch(
-                "deepmd.execution.neighbor.nvalchemi.runtime.require_nv_available"
-            ),
-            mock.patch(
-                "deepmd.execution.neighbor.cell_graph_builder.is_cell_search_available",
-                return_value=True,
-            ),
-            mock.patch(
-                "deepmd.execution.neighbor.vesin.search.is_vesin_torch_available",
-                return_value=True,
-            ),
-        ):
-            for method in ("dense", "ase", "cell", "vesin", "nv"):
-                with self.subTest(method=method):
-                    self.assertEqual(
-                        resolve_graph_builder(method, torch.device("cpu")), method
-                    )
-
-    def test_auto_deferred_until_nf_known(self) -> None:
-        """Construction-time resolve leaves ``auto`` unresolved without ``nf``."""
-        self.assertEqual(
-            resolve_graph_builder("auto", torch.device("cpu")),
-            "auto",
+@pytest.mark.parametrize(
+    "frames, builder_name",
+    [(1, "build_neighbor_graph_fused"), (2, "build_neighbor_graph_cell")],
+)
+def test_cell_builder_uses_cpu(frames: int, builder_name: str) -> None:
+    """Both cell builders receive CPU inputs even when inference runs on CUDA."""
+    with mock.patch(
+        "deepmd.execution.neighbor.cell_graph_builder.is_cell_search_available",
+        return_value=True,
+    ):
+        search = NeighborSearch(
+            {
+                "rcut": 3.0,
+                "bounded_neighbors": False,
+                "graph_edge_dtype": "float32",
+            },
+            torch.device("cuda"),
+            ntypes=1,
+            sort_neighbors=True,
+            neighbor_list=None,
+            nlist_backend="auto",
+            neighbor_graph_method="cell",
+            neighbor_skin=0.0,
         )
 
-
-class TestCellGraphDeviceRouting(unittest.TestCase):
-    """The CPU-only cell search must not receive CUDA tensors."""
-
-    @staticmethod
-    def _cell_search() -> NeighborSearch:
-        with mock.patch(
-            "deepmd.execution.neighbor.cell_graph_builder.is_cell_search_available",
-            return_value=True,
-        ):
-            return NeighborSearch(
-                {
-                    "rcut": 3.0,
-                    "bounded_neighbors": False,
-                    "graph_edge_dtype": "float32",
-                },
-                torch.device("cuda"),
-                ntypes=1,
-                sort_neighbors=True,
-                neighbor_list=None,
-                nlist_backend="auto",
-                neighbor_graph_method="cell",
-                neighbor_skin=0.0,
-            )
-
-    def test_fused_cell_builder_uses_cpu(self) -> None:
-        """The single-frame fused cell builder receives CPU inputs."""
-        search = self._cell_search()
-        expected = mock.sentinel.graph
-        with mock.patch(
-            "deepmd.execution.neighbor.cell_graph_builder.build_neighbor_graph_fused",
-            return_value=expected,
-        ) as builder:
-            actual = search._build_eval_graph(
-                np.zeros((1, 6)),
-                np.zeros((1, 2), dtype=np.int64),
-                np.eye(3).reshape(1, 9),
-            )
-
-        self.assertIs(actual, expected)
-        for value in builder.call_args.args[:3]:
-            self.assertEqual(value.device.type, "cpu")
-
-    def test_general_cell_builder_uses_cpu(self) -> None:
-        """The batched cell builder receives CPU inputs."""
-        search = self._cell_search()
-        expected = mock.sentinel.graph
-        with mock.patch(
-            "deepmd.execution.neighbor.cell_graph_builder.build_neighbor_graph_cell",
-            return_value=expected,
-        ) as builder:
-            actual = search._build_eval_graph(
-                np.zeros((2, 6)),
-                np.zeros((2, 2), dtype=np.int64),
-                np.tile(np.eye(3).reshape(1, 9), (2, 1)),
-            )
-
-        self.assertIs(actual, expected)
-        for value in builder.call_args.args[:3]:
-            self.assertEqual(value.device.type, "cpu")
+    with mock.patch(
+        f"deepmd.execution.neighbor.cell_graph_builder.{builder_name}",
+        return_value=mock.sentinel.graph,
+    ) as builder:
+        actual = search._build_eval_graph(
+            np.zeros((frames, 6)),
+            np.zeros((frames, 2), dtype=np.int64),
+            np.tile(np.eye(3).reshape(1, 9), (frames, 1)),
+        )
+    assert actual is mock.sentinel.graph
+    for value in builder.call_args.args[:3]:
+        assert value.device.type == "cpu"
 
 
 @pytest.mark.parametrize("kind", ["dipole", "polar"])
@@ -385,39 +270,43 @@ def test_tensor_checkpoint_outputs(kind: str, tmp_path: Path) -> None:
         torch.as_tensor(types, device=DEVICE),
         do_atomic_virial=True,
     )
-    dp = DeepEval(path, auto_batch_size=False, nlist_backend="native")
-    for atomic, key in ((True, kind), (False, f"global_{kind}")):
-        with mock.patch.object(
-            torch.autograd, "grad", wraps=torch.autograd.grad
-        ) as grad:
-            prediction = dp.eval(coords, None, types, atomic=atomic, mixed_type=True)
-        grad.assert_not_called()
-        expected = reference[key].detach().cpu().numpy()
-        if kind == "polar":
-            expected = expected.reshape(*expected.shape[:-2], 9)
-        np.testing.assert_allclose(prediction, expected, rtol=1e-10, atol=1e-10)
+    with DeepEval(path, auto_batch_size=False, nlist_backend="native") as dp:
+        for atomic, key in ((True, kind), (False, f"global_{kind}")):
+            with mock.patch.object(
+                torch.autograd, "grad", wraps=torch.autograd.grad
+            ) as grad:
+                prediction = dp.eval(
+                    coords, None, types, atomic=atomic, mixed_type=True
+                )
+            grad.assert_not_called()
+            expected = reference[key].detach().cpu().numpy()
+            if kind == "polar":
+                expected = expected.reshape(*expected.shape[:-2], 9)
+            np.testing.assert_allclose(prediction, expected, rtol=1e-10, atol=1e-10)
 
-    if kind == "dipole":
-        _, force, virial, _, atom_virial = dp.eval_full(
-            coords, None, types, atomic=True, mixed_type=True
-        )
-        for value, key in ((force, "force"), (atom_virial, "atom_virial")):
-            expected = reference[key].detach().cpu().numpy().swapaxes(1, 2)
-            np.testing.assert_allclose(value, expected, rtol=1e-10, atol=1e-10)
-        np.testing.assert_allclose(atom_virial.sum(2), virial, rtol=1e-10, atol=1e-10)
-        shift = np.zeros_like(coords)
-        shift[:, 0, 0] = 1e-5
-        minus = dp.eval(coords - shift, None, types, atomic=False, mixed_type=True)
-        plus = dp.eval(coords + shift, None, types, atomic=False, mixed_type=True)
-        np.testing.assert_allclose(
-            force[:, :, 0, 0], (minus - plus) / 2e-5, rtol=1e-7, atol=1e-8
-        )
+        if kind == "dipole":
+            _, force, virial, _, atom_virial = dp.eval_full(
+                coords, None, types, atomic=True, mixed_type=True
+            )
+            for value, key in ((force, "force"), (atom_virial, "atom_virial")):
+                expected = reference[key].detach().cpu().numpy().swapaxes(1, 2)
+                np.testing.assert_allclose(value, expected, rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(
+                atom_virial.sum(2), virial, rtol=1e-10, atol=1e-10
+            )
+            shift = np.zeros_like(coords)
+            shift[:, 0, 0] = 1e-5
+            minus = dp.eval(coords - shift, None, types, atomic=False, mixed_type=True)
+            plus = dp.eval(coords + shift, None, types, atomic=False, mixed_type=True)
+            np.testing.assert_allclose(
+                force[:, :, 0, 0], (minus - plus) / 2e-5, rtol=1e-7, atol=1e-8
+            )
 
 
 @pytest.mark.parametrize("preset", ["dpa4.5-nano", "dpa4c-mini"])
 def test_property_checkpoint_graph(preset: str, tmp_path: Path) -> None:
     """The checkpoint preserves every neighbor and excludes padded atoms."""
-    descriptor = {"use_amp": False, "seed": GLOBAL_SEED, "add_chg_spin_ebd": True}
+    descriptor = {"seed": GLOBAL_SEED, "add_chg_spin_ebd": True}
     if preset == "dpa4.5-nano":
         descriptor.update(sel=4, random_gamma=False)
     params = expand_model_preset(
@@ -437,22 +326,28 @@ def test_property_checkpoint_graph(preset: str, tmp_path: Path) -> None:
     )
     model = get_model(params).to(DEVICE).eval()
     model.atomic_model.out_bias[0, 1].fill_(0.5)
+    if preset == "dpa4c-mini":
+        activate_charge_projection(model)
     path = str(tmp_path / "property.pt")
-    _save_pt_checkpoint(model, params, path)
     coords = np.random.default_rng(GLOBAL_SEED).uniform(0, 3, (2, 8, 3))
     types = np.tile(np.arange(8) % 2, (2, 1))
     types[1, 2:] = -1
     states = np.array([[0.0, 1.0], [1.0, 2.0]])
-    reference = model(
+    inputs = (
         torch.as_tensor(coords, device=DEVICE),
         torch.as_tensor(types, device=DEVICE),
-        charge_spin=torch.as_tensor(states, device=DEVICE),
     )
-    evaluator = DeepEval(path, auto_batch_size=False)
-    assert evaluator.metadata["lower_input_kind"] == "graph"
-    results = evaluator.eval(
-        coords, None, types, mixed_type=True, atomic=True, charge_spin=states
-    )
+    conditions = torch.as_tensor(states, device=DEVICE)
+    with torch.no_grad():
+        reference = model(*inputs, charge_spin=conditions)
+        neutral = model(*inputs, charge_spin=conditions[:1].expand_as(conditions))
+    assert not torch.allclose(reference["gap"][1], neutral["gap"][1])
+    _save_pt_checkpoint(model, params, path)
+    with DeepEval(path, auto_batch_size=False) as evaluator:
+        assert evaluator.metadata["lower_input_kind"] == "graph"
+        results = evaluator.eval(
+            coords, None, types, mixed_type=True, atomic=True, charge_spin=states
+        )
     for result, key in zip(results, ("gap", "atom_gap"), strict=True):
         np.testing.assert_allclose(
             result, reference[key].detach().cpu().numpy(), atol=2e-6, rtol=2e-5
@@ -465,22 +360,15 @@ class TestTorchLoadPtGraphDPA1(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.model, cls.model_params = _build_graph_dpa1_model_and_params()
+        directory = _checkpoint_directory(cls)
         cls.pt_paths = {
-            "plain": tempfile.NamedTemporaryFile(suffix=".pt", delete=False).name,
-            "compiled": tempfile.NamedTemporaryFile(suffix=".pt", delete=False).name,
+            "plain": str(directory / "plain.pt"),
+            "compiled": str(directory / "compiled.pt"),
         }
         _save_pt_checkpoint(cls.model, cls.model_params, cls.pt_paths["plain"])
-        _save_pt_checkpoint_compiled(
-            cls.model,
-            cls.model_params,
-            cls.pt_paths["compiled"],
+        _save_pt_checkpoint(
+            cls.model, cls.model_params, cls.pt_paths["compiled"], compiled=True
         )
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        for path in cls.pt_paths.values():
-            if os.path.exists(path):
-                os.unlink(path)
 
     def test_zero_frames_and_empty_frames(self) -> None:
         """Inference requires a frame even when each frame contains no atoms."""
@@ -502,9 +390,36 @@ class TestTorchLoadPtGraphDPA1(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "at least one frame"):
                 dp.session.eval(np.empty(0), None, types)
 
+    def test_frame_and_type_boundaries(self) -> None:
+        """Preserve explicit frames and reject lossy type conversions before search."""
+        coords = np.arange(12).reshape(1, 4, 3)
+        with DeepPot(self.pt_paths["plain"]) as dp:
+            for evaluate, types, message in (
+                (dp.predict, [0, 1], "coordinates"),
+                (dp.eval_descriptor, [0, 1, 0, 1.5], "integer"),
+                (dp.predict, [0, 1, 0, 2**32 + 1], "atom types"),
+                (dp.eval_descriptor, [0, 1, 0, 2], "atom types"),
+            ):
+                with (
+                    self.subTest(types=types),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    evaluate(coords, None, types)
+
+    def test_unsigned_host_coordinates(self) -> None:
+        """Both directions of a bond require signed displacements."""
+        positions = np.array([[[0, 0, 0], [1, 0, 0]]], dtype=np.uint8)
+        with DeepPot(self.pt_paths["plain"], neighbor_graph_method="dense") as dp:
+            actual = dp.eval(positions, None, [0, 1])
+            expected = dp.eval(positions.astype(np.float64), None, [0, 1])
+            self.assertGreater(np.max(np.abs(expected[1])), 1e-8)
+            for value, reference in zip(actual, expected, strict=True):
+                np.testing.assert_allclose(value, reference, atol=1e-10, rtol=1e-10)
+
     def test_hessian_is_requested_per_call(self) -> None:
         """A padded batch differentiates each frame without changing later requests."""
         dp = DeepPot(self.pt_paths["compiled"])
+        self.addCleanup(dp.close)
         self.assertFalse(dp.has_hessian)
         self.assertTrue(dp.supports_hessian)
         coords = np.array(
@@ -533,59 +448,6 @@ class TestTorchLoadPtGraphDPA1(unittest.TestCase):
             hessian[:, :, 0], (minus - plus).reshape(2, 9) / 2e-5, atol=1e-7
         )
 
-    def test_dp_test_optional_hessian(self) -> None:
-        """Test only selected labels and preserve the atom order on both axes."""
-        dp = DeepPot(self.pt_paths["plain"])
-        types = np.array([1, 0, 1])
-        with tempfile.TemporaryDirectory() as directory:
-            system = Path(directory)
-            (system / "nopbc").touch()
-            np.savetxt(system / "type.raw", types, fmt="%d")
-            # Consecutive Hessians can have different force availability.
-            # A second labeled run checks detail ordering across missing frames.
-            offsets = [None, 1, 2, 3, None, 4, 5]
-            for index, offset in enumerate(offsets):
-                folder = system / f"set.{index:03d}"
-                folder.mkdir()
-                coords = np.array(
-                    [[0.0, 0.0, 0.0, 1.0, 0.2 * index, 0.0, -0.4, 1.3, 0.1]]
-                )
-                np.save(folder / "coord.npy", coords)
-                if offset is not None:
-                    _, force, _, matrix = dp.eval(coords, None, types, hessian=True)
-                    np.save(folder / "hessian.npy", matrix + offset)
-                    if offset in (1, 3):
-                        np.save(folder / "force.npy", force + offset)
-
-            detail = system / "test.h.out"
-            for budget in (81, 1_000_000):
-                detail.write_text("stale\n")
-                data = DeepmdData(directory, shuffle_test=False)
-                with (
-                    mock.patch.dict(os.environ, {"DP_TEST_CHUNK_ATOMS": str(budget)}),
-                    mock.patch.object(dp, "predict", wraps=dp.predict) as evaluate,
-                ):
-                    tester = build_tester(dp, atomic=False)
-                    errors = tester.run(
-                        data, directory, len(offsets), str(system / "test")
-                    )
-                self.assertEqual(
-                    [
-                        "hessian" in call.kwargs["output"]
-                        for call in evaluate.call_args_list
-                        for _ in call.args[0]
-                    ],
-                    [offset is not None for offset in offsets],
-                )
-                np.testing.assert_allclose(errors["mae_f"], (2.0, 18))
-                np.testing.assert_allclose(errors["rmse_f"], (np.sqrt(5), 18))
-                np.testing.assert_allclose(errors["mae_h"], (3.0, 405))
-                np.testing.assert_allclose(errors["rmse_h"], (np.sqrt(11), 405))
-                reference, prediction = np.loadtxt(detail).T
-                np.testing.assert_allclose(
-                    reference - prediction, np.repeat([1, 2, 3, 4, 5], 81)
-                )
-
     def test_eval_matches_public_forward(self) -> None:
         self.assertFalse(model_uses_bounded_neighbors(self.model))
 
@@ -593,13 +455,6 @@ class TestTorchLoadPtGraphDPA1(unittest.TestCase):
         cells = np.eye(3).reshape(1, 9) * 10.0
         atom_types = np.array([0, 1, 0], dtype=np.int32)
 
-        output_names = (
-            "energy",
-            "force",
-            "virial",
-            "atom_energy",
-            "atom_virial",
-        )
         coord_t = torch.tensor(
             coords, dtype=torch.float64, device=DEVICE
         ).requires_grad_(True)
@@ -615,25 +470,14 @@ class TestTorchLoadPtGraphDPA1(unittest.TestCase):
         )
 
         for layout, path in self.pt_paths.items():
-            with self.subTest(layout=layout):
-                dp = DeepPot(path, auto_batch_size=False)
+            with (
+                self.subTest(layout=layout),
+                DeepPot(path, auto_batch_size=False) as dp,
+            ):
                 self.assertEqual(dp.metadata["lower_input_kind"], "graph")
                 self.assertFalse(dp.metadata["bounded_neighbors"])
-                actual = dict(
-                    zip(
-                        output_names,
-                        dp.eval(coords, cells, atom_types, atomic=True),
-                        strict=True,
-                    )
-                )
-                for name in output_names:
-                    np.testing.assert_allclose(
-                        actual[name],
-                        expected[name].detach().cpu().numpy(),
-                        rtol=1e-10,
-                        atol=1e-10,
-                        err_msg=name,
-                    )
+                actual = dp.eval(coords, cells, atom_types, atomic=True)
+                _assert_energy_outputs(actual, expected)
 
     def test_features_match_graph_forward(self) -> None:
         """Checkpoint features match the fitting inputs of the energy forward."""
@@ -654,8 +498,10 @@ class TestTorchLoadPtGraphDPA1(unittest.TestCase):
             ]
 
         for layout, path in self.pt_paths.items():
-            with self.subTest(layout=layout):
-                dp = DeepPot(path, auto_batch_size=False)
+            with (
+                self.subTest(layout=layout),
+                DeepPot(path, auto_batch_size=False) as dp,
+            ):
                 for actual, expected in (
                     (dp.eval_descriptor(coords, None, atom_types), descriptor),
                     (dp.eval_fitting_last_layer(coords, None, atom_types), middle),
@@ -692,52 +538,41 @@ class TestTorchLoadPtMultiTask(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        # Build two single-task models with the same architecture but
-        # different seeds. Distinct seeds matter so that a head-routing
-        # bug (loading head_b's weights when head_a is requested, or
-        # vice versa) actually shows up as an assertion failure.
+        # Different seeds make swapped weights observable.
         cls.model_a, params_a = _build_model_and_params(rcut=4.0, seed=42)
         cls.model_b, params_b = _build_model_and_params(rcut=4.0, seed=7)
         # The trained bias cannot be reconstructed from the model seed.
         with torch.no_grad():
             cls.model_b.atomic_model.out_bias.fill_(1.75)
+        params_a["info"] = {"observed_type": ["foo"]}
         params_a["model_branch_alias"] = ["MaterialAlias"]
         params_b["model_branch_alias"] = ["MoleculeAlias"]
         cls.models = {"head_a": cls.model_a, "head_b": cls.model_b}
         cls.model_params = {"model_dict": {"head_a": params_a, "head_b": params_b}}
 
-        cls.pt_path = tempfile.NamedTemporaryFile(suffix=".pt", delete=False).name
-        _save_multitask_checkpoint(
-            cls.models, cls.model_params, cls.pt_path, compiled=False
-        )
-
-        cls.pt_path_compiled = tempfile.NamedTemporaryFile(
-            suffix=".pt", delete=False
-        ).name
-        _save_multitask_checkpoint(
+        cls.directory = _checkpoint_directory(cls)
+        cls.pt_path = str(cls.directory / "plain.pt")
+        cls.pt_path_compiled = str(cls.directory / "compiled.pt")
+        _save_pt_checkpoint(cls.models, cls.model_params, cls.pt_path)
+        _save_pt_checkpoint(
             cls.models, cls.model_params, cls.pt_path_compiled, compiled=True
         )
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        for p in (cls.pt_path, cls.pt_path_compiled):
-            if os.path.exists(p):
-                os.unlink(p)
 
     def test_zero_head_inspects_first_branch(self) -> None:
         """Only the inspection sentinel used by show selects the first task."""
         for path in (self.pt_path, self.pt_path_compiled):
-            with self.subTest(path=path):
-                selected = DeepPot(path, head=0)
-                named = DeepPot(path, head="head_a")
+            with (
+                self.subTest(path=path),
+                DeepPot(path, head=0) as selected,
+                DeepPot(path, head="head_a") as named,
+            ):
                 self.assertEqual(selected.get_model_def_script(), self.model_params)
-                for key, value in selected.get_model().state_dict().items():
-                    torch.testing.assert_close(
-                        value,
-                        named.get_model().state_dict()[key],
-                        rtol=0,
-                        atol=0,
-                    )
+                torch.testing.assert_close(
+                    selected.get_model().state_dict(),
+                    named.get_model().state_dict(),
+                    rtol=0,
+                    atol=0,
+                )
         for head in (-1, 1, False, True):
             with (
                 self.subTest(head=head),
@@ -749,9 +584,23 @@ class TestTorchLoadPtMultiTask(unittest.TestCase):
         """Selecting a task must not discard the other tasks' metadata."""
         for path in (self.pt_path, self.pt_path_compiled):
             for head in self.models:
-                with self.subTest(path=path, head=head):
-                    dp = DeepPot(path, head=head)
+                with self.subTest(path=path, head=head), DeepPot(path, head=head) as dp:
                     self.assertEqual(dp.get_model_def_script(), self.model_params)
+                    observed = ["foo"] if head == "head_a" else ["foo", "bar"]
+                    self.assertEqual(
+                        dp.get_observed_types(),
+                        {"type_num": len(observed), "observed_type": observed},
+                    )
+                    model = self.models[head]
+                    counts = dp.get_model_size()
+                    for key, module in (
+                        ("total", model),
+                        ("descriptor", model.atomic_model.descriptor),
+                        ("fitting-net", model.atomic_model.fitting_net),
+                    ):
+                        self.assertEqual(
+                            counts[key], sum(p.numel() for p in module.parameters())
+                        )
                     restored = EnergyModel.deserialize(dp.serialize()).to(DEVICE)
                     torch.testing.assert_close(
                         restored.state_dict(),
@@ -759,22 +608,6 @@ class TestTorchLoadPtMultiTask(unittest.TestCase):
                         rtol=0,
                         atol=0,
                     )
-
-    def test_show_model_branch(self) -> None:
-        """Inspect task names in training checkpoints with ``dp show``."""
-        from deepmd.cli.show import (
-            show,
-        )
-
-        for path in (self.pt_path, self.pt_path_compiled):
-            with self.subTest(path=path):
-                with self.assertLogs("deepmd.cli.show", level="INFO") as logs:
-                    show(INPUT=path, ATTRIBUTES=["model-branch"])
-                output = "\n".join(logs.output)
-                self.assertIn("This is a multitask model", output)
-                self.assertIn("head_a", output)
-                self.assertIn("head_b", output)
-                self.assertIn("RANDOM", output)
 
     def test_multitask_predictions(self) -> None:
         """Named, aliased and compiled checkpoints select the same physical head."""
@@ -789,92 +622,81 @@ class TestTorchLoadPtMultiTask(unittest.TestCase):
                 torch.as_tensor(types[None], dtype=torch.int64, device=DEVICE),
                 torch.as_tensor(cell, device=DEVICE),
             )
-            fields = ("energy", "force", "virial")
-            expected = [reference[key].detach().cpu().numpy() for key in fields]
-            energies[name] = expected[0]
-            predictions = {}
-            for path, head in (
-                (self.pt_path, name),
-                (self.pt_path_compiled, name),
-                (self.pt_path, alias),
-                (self.pt_path_compiled, alias.swapcase()),
-                (self.pt_path, name.upper()),
-            ):
-                with self.subTest(path=path, head=head), DeepPot(path, head=head) as dp:
+            energies[name] = reference["energy"].detach().cpu().numpy()
+            for path in (self.pt_path, self.pt_path_compiled):
+                with self.subTest(path=path, head=name), DeepPot(path, head=name) as dp:
                     self.assertEqual(dp.get_type_map(), source.get_type_map())
-                    result = dp.eval(coords, cell, types)
-                    if head == name:
-                        predictions[path] = result
-                    for value, target, direct in zip(
-                        result, expected, predictions[path], strict=True
+                    direct = dp.eval(coords, cell, types)
+                    _assert_energy_outputs(direct, reference, atomic=False)
+                for head in (alias, alias.swapcase(), name.upper()):
+                    with (
+                        self.subTest(path=path, head=head),
+                        DeepPot(path, head=head) as selected,
                     ):
-                        np.testing.assert_allclose(
-                            value, target, rtol=1e-10, atol=1e-10
-                        )
-                        np.testing.assert_array_equal(value, direct)
+                        self.assertEqual(selected.get_type_map(), source.get_type_map())
+                        result = selected.eval(coords, cell, types)
+                        for actual, expected in zip(result, direct, strict=True):
+                            np.testing.assert_array_equal(actual, expected)
         self.assertFalse(np.allclose(energies["head_a"], energies["head_b"]))
 
     def test_default_alias_selects_branch(self) -> None:
         params = copy.deepcopy(self.model_params)
         params["model_dict"]["head_b"]["model_branch_alias"].append("Default")
-        with tempfile.TemporaryDirectory() as directory:
-            path = os.path.join(directory, "default_alias.pt")
-            _save_multitask_checkpoint(self.models, params, path, compiled=False)
-            with self.assertRaisesRegex(ValueError, "requires --task"):
-                export_checkpoint(path, os.path.join(directory, "default.pte"))
-            with DeepPot(path) as selected, DeepPot(path, head="head_b") as reference:
-                for key, value in selected.get_model().state_dict().items():
-                    torch.testing.assert_close(
-                        value,
-                        reference.get_model().state_dict()[key],
-                        rtol=0,
-                        atol=0,
-                    )
+        path = str(self.directory / "default_alias.pt")
+        _save_pt_checkpoint(self.models, params, path)
+        with self.assertRaisesRegex(ValueError, "Select a task from"):
+            export_checkpoint(path, str(self.directory / "default.pte"))
+        with DeepPot(path) as selected, DeepPot(path, head="head_b") as reference:
+            torch.testing.assert_close(
+                selected.get_model().state_dict(),
+                reference.get_model().state_dict(),
+                rtol=0,
+                atol=0,
+            )
 
     def test_missing_task_raises(self) -> None:
-        with self.assertRaisesRegex(ValueError, "Task 'no_such_head' not found"):
+        with self.assertRaisesRegex(ValueError, "Unknown task 'no_such_head'"):
             DeepPot(self.pt_path, head="no_such_head")
 
     def test_no_task_when_no_default_raises(self) -> None:
         # Neither branch is named "Default", so omitting --task must raise.
-        with self.assertRaisesRegex(ValueError, "pass --task to select one"):
+        with self.assertRaisesRegex(ValueError, "Select a task from"):
             DeepPot(self.pt_path)
 
     def test_freeze_compiled_alias(self) -> None:
-        """Freeze selects the trained branch and exports its own script."""
-        from deepmd.execution.bindings.records import (
-            deserialize_export_model,
-        )
-        from deepmd.export import (
-            serialization,
-        )
-
-        with mock.patch.object(
-            serialization, "deserialize_to_file", return_value=[]
-        ) as export:
-            export_checkpoint(self.pt_path_compiled, "unused.pte", head="moleculealias")
-        data = export.call_args.args[1]
-        self.assertEqual(
-            data["model_def_script"],
-            {**self.model_params["model_dict"]["head_b"], "task": "head_b"},
-        )
-        model = deserialize_export_model(data).to(DEVICE)
-        torch.testing.assert_close(
-            model.state_dict(), self.model_b.state_dict(), rtol=0, atol=0
-        )
+        """The frozen program retains the canonical task and its trained offset."""
+        path = str(self.directory / "selected.pte")
+        export_checkpoint(self.pt_path_compiled, path, head="moleculealias")
+        coords = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+        with DeepPot(path) as frozen, DeepPot(self.model_b) as source:
+            self.assertEqual(frozen.head, "head_b")
+            self.assertEqual(
+                frozen.get_model_def_script(),
+                {**self.model_params["model_dict"]["head_b"], "task": "head_b"},
+            )
+            actual = frozen.eval(coords, None, [0, 1])
+            reference = source.eval(coords, None, [0, 1])
+            for value, expected in zip(actual, reference, strict=True):
+                np.testing.assert_allclose(value, expected, atol=1e-10, rtol=1e-10)
 
 
-def _spin_eager_reference(model, COORD, ATYPE, SPIN, BOX):
+def _spin_eager_reference(
+    model: torch.nn.Module,
+    coord: np.ndarray,
+    atype: list[int],
+    spin: np.ndarray,
+    box: np.ndarray,
+) -> dict[str, np.ndarray]:
     """Run the source model in eager mode and return numpy outputs."""
-    natoms = len(ATYPE)
+    natoms = len(atype)
     coord_t = torch.tensor(
-        COORD.reshape(1, natoms, 3), dtype=torch.float64, device=DEVICE
+        coord.reshape(1, natoms, 3), dtype=torch.float64, device=DEVICE
     ).requires_grad_(True)
-    atype_t = torch.tensor([ATYPE], dtype=torch.int64, device=DEVICE)
+    atype_t = torch.tensor([atype], dtype=torch.int64, device=DEVICE)
     spin_t = torch.tensor(
-        SPIN.reshape(1, natoms, 3), dtype=torch.float64, device=DEVICE
+        spin.reshape(1, natoms, 3), dtype=torch.float64, device=DEVICE
     )
-    box_t = torch.tensor(BOX.reshape(1, 9), dtype=torch.float64, device=DEVICE)
+    box_t = torch.tensor(box.reshape(1, 9), dtype=torch.float64, device=DEVICE)
     ref = model(coord_t, atype_t, spin_t, box_t)
     return {k: v.detach().cpu().numpy() for k, v in ref.items()}
 
@@ -886,7 +708,7 @@ class TestTorchLoadPtNativeSpinDPA4(unittest.TestCase):
     def setUpClass(cls) -> None:
         from ...cases.models.native_spin import (
             NATIVE_SPIN_CONFIG,
-            _build_native_spin_model_cpu,
+            build_response_model,
         )
         from ...cases.models.spin import (
             ATYPE,
@@ -899,25 +721,21 @@ class TestTorchLoadPtNativeSpinDPA4(unittest.TestCase):
         cls.BOX = BOX
         cls.COORD = COORD
         cls.SPIN = SPIN
-        cls.model = _build_native_spin_model_cpu().to(DEVICE).eval()
+        cls.model = build_response_model(device=DEVICE)
         cls.ref = _spin_eager_reference(
             cls.model, cls.COORD, cls.ATYPE, cls.SPIN, cls.BOX
         )
-        cls.pt_path = tempfile.NamedTemporaryFile(suffix=".pt", delete=False).name
+        cls.pt_path = str(_checkpoint_directory(cls) / "model.pt")
         _save_pt_checkpoint(
             cls.model,
             copy.deepcopy(NATIVE_SPIN_CONFIG),
             cls.pt_path,
         )
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        if os.path.exists(cls.pt_path):
-            os.unlink(cls.pt_path)
-
     def test_hessian_follows_atomic_and_magnetic_outputs(self) -> None:
         """The magnetic mask and both atomic outputs keep their public positions."""
         dp = DeepPot(self.pt_path, neighbor_graph_method="dense")
+        self.addCleanup(dp.close)
         inputs = (self.COORD, self.BOX, self.ATYPE)
         ordinary = dp.eval(*inputs, spin=self.SPIN, atomic=True)
         *outputs, hessian = dp.eval(*inputs, spin=self.SPIN, atomic=True, hessian=True)
@@ -932,6 +750,7 @@ class TestTorchLoadPtNativeSpinDPA4(unittest.TestCase):
             self.pt_path,
             neighbor_graph_method="dense",
         )
+        self.addCleanup(dp.close)
         self.assertTrue(dp.has_spin)
         self.assertEqual(dp.metadata["lower_input_kind"], "graph")
         self.assertEqual(dp.session.graph.inputs.search.builder(1), "dense")
@@ -1008,91 +827,49 @@ class TestTorchLoadPtSpinMultiTask(unittest.TestCase):
         cls.COORD = COORD
         cls.SPIN = SPIN
 
-        # Two spin heads with the same architecture but built from independent
-        # random init (different seeds) so we can detect head-routing bugs.
-        cfg_a = copy.deepcopy(SPIN_CONFIG)
-        cfg_a["descriptor"]["seed"] = 42
-        cfg_a["fitting_net"]["seed"] = 42
-        cfg_b = copy.deepcopy(SPIN_CONFIG)
-        cfg_b["descriptor"]["seed"] = 7
-        cfg_b["fitting_net"]["seed"] = 7
+        definitions = {}
+        cls.models = {}
+        for name, seed in (("head_a", 42), ("head_b", 7)):
+            config = copy.deepcopy(SPIN_CONFIG)
+            config["descriptor"]["seed"] = seed
+            config["fitting_net"]["seed"] = seed
+            definitions[name] = config
+            cls.models[name] = (
+                get_model(copy.deepcopy(config)).double().to(DEVICE).eval()
+            )
 
-        cls.model_a = (
-            get_model(copy.deepcopy(cfg_a)).to(torch.float64).to(DEVICE).eval()
-        )
-        cls.model_b = (
-            get_model(copy.deepcopy(cfg_b)).to(torch.float64).to(DEVICE).eval()
-        )
-
-        wrapper = ModelState(
-            {"head_a": cls.model_a, "head_b": cls.model_b},
-            model_params={"model_dict": {"head_a": cfg_a, "head_b": cfg_b}},
-        )
-        cls.pt_path = tempfile.NamedTemporaryFile(suffix=".pt", delete=False).name
-        torch.save({"model": wrapper.state_dict()}, cls.pt_path)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        if os.path.exists(cls.pt_path):
-            os.unlink(cls.pt_path)
-
-    def _eager_ref(self, model) -> dict:
-        return _spin_eager_reference(model, self.COORD, self.ATYPE, self.SPIN, self.BOX)
+        cls.pt_path = str(_checkpoint_directory(cls) / "model.pt")
+        _save_pt_checkpoint(cls.models, {"model_dict": definitions}, cls.pt_path)
 
     def test_each_head_matches_its_eager_reference(self) -> None:
-        for head, src in (("head_a", self.model_a), ("head_b", self.model_b)):
-            dp = DeepPot(self.pt_path, head=head)
-            self.assertTrue(dp.has_spin, msg=f"head={head}")
-            self.assertEqual(dp.use_spin, [True, False], msg=f"head={head}")
-
-            ref = self._eager_ref(src)
-            e, f, v, _ae, _av, fm, _mm = dp.eval(
-                self.COORD, self.BOX, self.ATYPE, atomic=True, spin=self.SPIN
-            )
-            np.testing.assert_allclose(
-                e.reshape(-1),
-                ref["energy"].reshape(-1),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"head={head}, energy",
-            )
-            np.testing.assert_allclose(
-                f.reshape(-1),
-                ref["force"].reshape(-1),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"head={head}, force",
-            )
-            np.testing.assert_allclose(
-                fm.reshape(-1),
-                ref["force_mag"].reshape(-1),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"head={head}, force_mag",
-            )
-            np.testing.assert_allclose(
-                v.reshape(-1),
-                ref["virial"].reshape(-1),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"head={head}, virial",
-            )
-
-    def test_distinct_heads_produce_distinct_outputs(self) -> None:
-        """Sanity check that head_a and head_b really are different models."""
-        dp_a = DeepPot(self.pt_path, head="head_a")
-        dp_b = DeepPot(self.pt_path, head="head_b")
-        e_a = dp_a.eval(self.COORD, self.BOX, self.ATYPE, atomic=False, spin=self.SPIN)[
-            0
-        ]
-        e_b = dp_b.eval(self.COORD, self.BOX, self.ATYPE, atomic=False, spin=self.SPIN)[
-            0
-        ]
-        self.assertFalse(
-            np.allclose(e_a, e_b),
-            "head_a and head_b produced identical outputs — head selection "
-            "may be loading the wrong weights",
-        )
+        inputs = self.COORD, self.BOX, self.ATYPE
+        energies = {}
+        for head, source in self.models.items():
+            with self.subTest(head=head), DeepPot(self.pt_path, head=head) as dp:
+                self.assertTrue(dp.has_spin)
+                self.assertEqual(dp.use_spin, [True, False])
+                ref = _spin_eager_reference(
+                    source, self.COORD, self.ATYPE, self.SPIN, self.BOX
+                )
+                energy, force, virial, _, _, magnetic, mask = dp.eval(
+                    *inputs, atomic=True, spin=self.SPIN
+                )
+                for name, value in (
+                    ("energy", energy),
+                    ("force", force),
+                    ("virial", virial),
+                    ("force_mag", magnetic),
+                ):
+                    np.testing.assert_allclose(
+                        value.ravel(),
+                        ref[name].ravel(),
+                        rtol=1e-10,
+                        atol=1e-10,
+                        err_msg=f"{head} {name}",
+                    )
+                np.testing.assert_array_equal(mask.ravel(), ref["mask_mag"].ravel())
+                energies[head] = dp.eval(*inputs, atomic=False, spin=self.SPIN)[0]
+        self.assertFalse(np.allclose(energies["head_a"], energies["head_b"]))
 
 
 if __name__ == "__main__":

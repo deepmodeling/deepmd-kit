@@ -8,16 +8,13 @@ from dataclasses import (
 from typing import (
     TYPE_CHECKING,
     Any,
-)
-
-import array_api_compat
-from typing_extensions import (
     Self,
 )
 
+import array_api_compat
+
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     xp_asarray_nodetach,
     xp_take_rows,
 )
@@ -31,10 +28,14 @@ from deepmd.dpmodel.binding import (
 from deepmd.dpmodel.elements.output_bias import (
     project_preset_out_bias,
 )
+from deepmd.dpmodel.elements.type_map import (
+    type_indices,
+)
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
 )
 from deepmd.dpmodel.model.dp_model import (
+    ArrayModel,
     DPModelBase,
 )
 from deepmd.dpmodel.model.edge_transform_output import (
@@ -42,29 +43,23 @@ from deepmd.dpmodel.model.edge_transform_output import (
 )
 from deepmd.dpmodel.model.ener_model import (
     EnergyOutput,
-)
-from deepmd.dpmodel.model.make_model import (
-    Model,
-    ModelBase,
-)
-from deepmd.dpmodel.model.spin_graph import (
-    SiteIndex,
-    build_site_graph,
-    site_indices,
-    site_selection,
-    virtual_site_types,
+    MagneticEnergyOutput,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
-from deepmd.dpmodel.output_def import (
-    ModelOutputDef,
+from deepmd.dpmodel.neighbor.spin import (
+    SiteIndex,
+    build_site_graph,
+    site_indices,
+    site_selection,
 )
 from deepmd.dpmodel.precision import (
     get_xp_precision,
 )
 from deepmd.dpmodel.spin import (
     Spin,
+    virtual_type_map,
 )
 from deepmd.dpmodel.stats import (
     get_hash,
@@ -91,7 +86,7 @@ def _spin_bias_sample(sample: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-class SpinModelBase(EnergyOutput, DPModelBase, ModelBase):
+class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
     r"""Physical state, site construction and output definitions for virtual spin.
 
     This model extends a backbone DP model to handle magnetic spin degrees of freedom.
@@ -112,6 +107,8 @@ class SpinModelBase(EnergyOutput, DPModelBase, ModelBase):
         \mathbf{F}_i = \mathbf{F}_i^{\mathrm{real}} + \mathbf{F}_i^{\mathrm{virtual}},
         \qquad \mathbf{F}_i^{\mathrm{mag}} = s_i \mathbf{F}_i^{\mathrm{virtual}}.
     """
+
+    allows_full_neighbors = False
 
     def __init__(
         self,
@@ -142,62 +139,28 @@ class SpinModelBase(EnergyOutput, DPModelBase, ModelBase):
         """Bind activity and virtual displacement to the same physical types."""
         self.spin = spin
         self.ntypes_real = spin.ntypes_real
-        # Both per-type tables follow from ``use_spin`` and ``virtual_scale``,
-        # so they are rebuilt here rather than adopted from a checkpoint.
+        # Both tables are derived from the configuration in physical type order.
+        # They remain outside the persistent checkpoint buffers.
         set_buffer(
             self, "virtual_scale_mask", spin.get_virtual_scale_mask(), persistent=False
         )
         set_buffer(self, "spin_mask", spin.get_spin_mask(), persistent=False)
 
     @staticmethod
-    def _to_xp(arr: Any, xp: Any, ref_arr: Any) -> Any:
-        """Convert an array to the namespace and device of ``ref_arr``."""
-        return xp_asarray_nodetach(
-            xp,
-            arr,
-            device=array_api_compat.device(ref_arr),
-        )
+    def virtual_displacement(spin: Array, atype: Array, virtual_scale: Array) -> Array:
+        """Return virtual-site displacements in Å for physical atom types.
 
-    @classmethod
-    def _lookup_type_values(cls, values: Any, atype: Array, ref_arr: Array) -> Array:
-        """Gather per-type values while mapping virtual atom types to zero.
-
-        Negative atom types are padding placeholders, not Python-style indices
-        from the end of the type table. Their spin scale and mask must remain
-        zero until the backbone model applies its normal virtual-atom mask.
+        The per-type scale includes the magnetic mask. Negative IDs denote
+        padding and have zero displacement independently of the spin value.
         """
-        xp = array_api_compat.array_namespace(ref_arr)
-        values = cls._to_xp(values, xp, ref_arr)
-        real_atom = atype >= 0
-        safe_atype = xp.where(real_atom, atype, xp.zeros_like(atype))
-        gathered = values[safe_atype]
-        return xp.where(real_atom, gathered, xp.zeros_like(gathered))
-
-    @classmethod
-    def virtual_displacement(
-        cls, spin: Array, atype: Array, virtual_scale: Array
-    ) -> Array:
-        """Return the displacement of each site from its real atom in angstroms.
-
-        The per-type scale includes the magnetic mask. Padding atoms have
-        zero displacement both during neighbor search and inside the model.
-        """
-        scale = cls._lookup_type_values(virtual_scale, atype, spin)
-        return spin * scale[..., None]
-
-    def process_spin_input(
-        self, coord: Array, atype: Array, spin: Array
-    ) -> tuple[Array, Array]:
-        """Return real sites followed by their displaced partners in each frame."""
-        xp = array_api_compat.array_namespace(coord)
-        shape = (*atype.shape, 3)
-        coord = xp.reshape(coord, shape)
-        spin = xp.reshape(spin, shape)
-        offset = self.virtual_displacement(spin, atype, self.virtual_scale_mask)
-        return (
-            xp.concat((coord, coord + offset), axis=1),
-            xp.concat((atype, virtual_site_types(atype, self.ntypes_real)), axis=1),
+        xp = array_api_compat.array_namespace(spin)
+        values = xp_asarray_nodetach(
+            xp, virtual_scale, device=array_api_compat.device(spin)
         )
+        real = atype >= 0
+        indices = xp.reshape(xp.where(real, atype, 0), (-1,))
+        scale = xp.reshape(xp_take_rows(values, indices), atype.shape)
+        return spin * xp.where(real, scale, xp.zeros_like(scale))[..., None]
 
     def _site_index(
         self,
@@ -246,36 +209,23 @@ class SpinModelBase(EnergyOutput, DPModelBase, ModelBase):
         )
         return {key: xp_take_rows(value, index.real) for key, value in values.items()}
 
-    def magnetic_mask(self, atype: Array) -> Array:
-        """Return magnetic activity independently of the signed site displacement."""
-        active = self._lookup_type_values(self.spin_mask, atype, atype)
-        return (active != 0)[..., None]
-
     @staticmethod
     def expand_aparam(aparam: Array, nloc: int) -> Array:
-        """Expand the atom parameters for virtual atoms if necessary."""
-        xp = array_api_compat.array_namespace(aparam)
-        nframes, natom, numb_aparam = aparam.shape
-        if natom == nloc:  # good
-            pass
-        elif natom < nloc:  # for spin with virtual atoms
-            aparam = xp.concat(
-                [
-                    aparam,
-                    xp.zeros(
-                        [nframes, nloc - natom, numb_aparam],
-                        dtype=aparam.dtype,
-                        device=array_api_compat.device(aparam),
-                    ),
-                ],
-                axis=1,
-            )
-        else:
+        """Pad atom parameters to the target number of sites in a statistics sample."""
+        nframes, natom, width = aparam.shape
+        if natom == nloc:
+            return aparam
+        if natom > nloc:
             raise ValueError(
-                f"get an input aparam with {aparam.shape[1]} inputs, ",
-                f"which is larger than {nloc} atoms.",
+                f"Expected at most {nloc} site rows in aparam, got {natom}."
             )
-        return aparam
+        xp = array_api_compat.array_namespace(aparam)
+        padding = xp.zeros(
+            (nframes, nloc - natom, width),
+            dtype=aparam.dtype,
+            device=array_api_compat.device(aparam),
+        )
+        return xp.concat((aparam, padding), axis=1)
 
     def _spin_stat_sample(self, sample: dict[str, Any]) -> dict[str, Any]:
         """Supply site offsets to the descriptor while retaining physical labels."""
@@ -283,11 +233,16 @@ class SpinModelBase(EnergyOutput, DPModelBase, ModelBase):
         atype = row["atype"]
         xp = array_api_compat.array_namespace(atype)
         spin = xp.reshape(row["spin"], (*atype.shape, 3))
+        row["ntypes_real"] = self.ntypes_real
         row["site_offsets"] = self.virtual_displacement(
             spin, atype, self.virtual_scale_mask
         )
         if "aparam" in row:
             row["aparam"] = self.expand_aparam(row["aparam"], 2 * atype.shape[1])
+            # Virtual sites receive zero-valued parameters. Both sites of a
+            # padded atom are absent from the fitting input distribution.
+            real = atype >= 0
+            row["aparam_mask"] = xp.concat((real, real), axis=1)
         return row
 
     def compute_or_load_stat(
@@ -360,26 +315,10 @@ class SpinModelBase(EnergyOutput, DPModelBase, ModelBase):
     def min_nbor_dist(self, value: float | None) -> None:
         self.backbone_model.min_nbor_dist = value
 
-    def get_nnei(self) -> int:
-        """Return the physical neighbor count for a paired-site table."""
-        count = self.backbone_model.get_nnei()
-        return count if self.mixed_types() else count // 2
-
     def get_nsel(self) -> int:
         """Return the physical slot count for a paired-site table."""
         count = self.backbone_model.get_nsel()
         return count if self.mixed_types() else count // 2
-
-    @staticmethod
-    def has_spin() -> bool:
-        """Returns whether it has spin input and output."""
-        return True
-
-    def model_output_def(self) -> ModelOutputDef:
-        """Get the output def for the model."""
-        definition = self.atomic_output_def().copy()
-        definition["energy"].magnetic = True
-        return ModelOutputDef(definition)
 
     def _predict_for_bias(
         self, coord: Array, atype: Array, **inputs: Array | None
@@ -394,28 +333,13 @@ class SpinModelBase(EnergyOutput, DPModelBase, ModelBase):
         bias_adjust_mode: str = "change-by-statistic",
         preset_out_bias: dict | None = None,
     ) -> None:
-        """Change the output bias of atomic model according to the input data and the pretrained model.
+        """Fit energy offsets in physical type order.
 
-        Parameters
-        ----------
-        merged : Union[Callable[[], list[dict]], list[dict]]
-            - list[dict]: A list of data samples from various data systems.
-                Each element, `merged[i]`, is a data dictionary containing `keys`: `np.ndarray`
-                originating from the `i`-th data system.
-            - Callable[[], list[dict]]: A lazy function that returns data samples in the above format
-                only when needed. Since the sampling process can be slow and memory-intensive,
-                the lazy function helps by only sampling once.
-        bias_adjust_mode : str
-            The mode for changing output bias : ['change-by-statistic', 'set-by-statistic']
-            'change-by-statistic' : perform predictions on labels of target dataset,
-                    and do least square on the errors to obtain the target shift as bias.
-            'set-by-statistic' : directly use the statistic output bias in the target dataset.
-        preset_out_bias : dict, optional
-            Preset on the public real-atom type map. It is normalized and
-            extended with unassigned virtual types before forwarding. Omit
-            to retain the model preset; an empty dict fits without fixing
-            preset outputs. Non-finite stored cells covered by a checkpoint
-            preset are recovered before residual fitting.
+        Follow :meth:`~deepmd.dpmodel.atomic_model.base_atomic_model.BaseAtomicModel.change_out_bias`
+        for label or residual fitting. Virtual columns are unassigned and
+        have zero weight. Omit preset_out_bias to retain model presets or
+        pass an empty dictionary to fit all outputs. Before residual fitting,
+        recover only nonfinite cells covered by the checkpoint preset.
         """
         from deepmd.dpmodel.stats.samples import (
             map_stat_sampler,
@@ -424,11 +348,9 @@ class SpinModelBase(EnergyOutput, DPModelBase, ModelBase):
         preset_out_bias = project_preset_out_bias(
             preset_out_bias, self.get_type_map(), self.backbone_model.get_type_map()
         )
-        sampler = map_stat_sampler(
-            merged if callable(merged) else lambda: merged, _spin_bias_sample
-        )
+        sampler = map_stat_sampler(merged, _spin_bias_sample)
         self.backbone_model.change_out_bias(
-            self.atomic_model._make_wrapped_sampler(sampler),
+            self.atomic_model.prepare_stat_sampler(sampler),
             bias_adjust_mode=bias_adjust_mode,
             preset_out_bias=preset_out_bias,
             atomic_forward=self._predict_for_bias,
@@ -443,7 +365,9 @@ class SpinModelBase(EnergyOutput, DPModelBase, ModelBase):
         magnetic activity and virtual displacement.
         """
         source = self.get_type_map()
-        if set(type_map).issubset(source):
+        indices = type_indices(source, type_map)
+        extended = any(index < 0 for index in indices)
+        if not extended:
             spin = self.spin.remap(source, type_map)
         elif model_with_new_type_stat is not None:
             spin = model_with_new_type_stat.spin.remap(
@@ -451,9 +375,38 @@ class SpinModelBase(EnergyOutput, DPModelBase, ModelBase):
             )
         else:
             raise ValueError("New elements require a target spin model.")
-        site_types = type_map + [name + "_spin" for name in type_map]
+        site_types = virtual_type_map(type_map)
         self.backbone_model.change_type_map(site_types, model_with_new_type_stat)
+        if extended:
+            self._extend_site_exclusions(spin, indices)
         self._set_spin(spin)
+
+    def _extend_site_exclusions(self, spin: Spin, indices: list[int]) -> None:
+        """Regenerate virtual-site masks over the complete target element set.
+
+        A row permutation retains only pairs between known types. Generated
+        pairs place the nonmagnetic placeholder first. Replace those rows
+        with the target spin convention and keep each component's other
+        exclusions in its remapped order.
+        """
+        inherited = {
+            i + spin.ntypes_real
+            for i, old in enumerate(indices)
+            if old >= 0 and not self.spin.use_spin[old]
+        }
+        placeholders = [(i, j) for i, j in spin.get_pair_exclude_types()]
+
+        def pairs(rows: list[tuple[int, int]]) -> list[tuple[int, int]]:
+            return [*placeholders, *(row for row in rows if row[0] not in inherited)]
+
+        atomic = self.atomic_model
+        atomic.reinit_atom_exclude(
+            spin.get_atom_exclude_types(atomic.atom_exclude_types)
+        )
+        atomic.reinit_pair_exclude(pairs(atomic.get_pair_exclude_types()))
+        for leaf in self.get_descriptor().iter_leaf_descriptors():
+            for block in leaf._environment_blocks():
+                block.reinit_exclude(pairs(block.exclude_types))
 
     def serialize(self) -> dict:
         return {
@@ -472,10 +425,8 @@ class SpinModelBase(EnergyOutput, DPModelBase, ModelBase):
 
 
 @BaseModel.register("spin_ener")
-class SpinModel(SpinModelBase, NativeOP, BaseModel):
+class SpinModel(SpinModelBase, ArrayModel):
     """NumPy energy predictions on paired spin sites."""
-
-    call_lower_graph = Model.call_lower_graph
 
     def forward_common_atomic_graph(
         self,
@@ -489,7 +440,7 @@ class SpinModel(SpinModelBase, NativeOP, BaseModel):
         topologies: dict[str, Any] | None = None,
         *,
         embedding_output: str | None = None,
-    ) -> dict[str, Array]:
+    ) -> dict[str, Array | None]:
         """Evaluate selected sites and reduce physical energies over owned atoms.
 
         The graph, its counts and types describe sites. Spins, atom
@@ -522,7 +473,7 @@ class SpinModel(SpinModelBase, NativeOP, BaseModel):
         charge_spin: Array | None = None,
         *,
         neighbor_list: "NewPrimitiveNeighborList | None" = None,
-    ) -> dict[str, Array]:
+    ) -> dict[str, Array | None]:
         """Evaluate physical frames with a bounded search over paired sites."""
         xp = array_api_compat.array_namespace(coord)
         nf, nloc = atype.shape
@@ -577,9 +528,7 @@ class SpinModel(SpinModelBase, NativeOP, BaseModel):
             spin=xp.reshape(spin, (-1, 3)),
         )
         index = xp.arange(nf * nloc, dtype=xp.int64, device=device)
-        result = restore_model_output(
-            result, self.model_output_def().get_data(), index, nf, nloc
-        )
+        result = restore_model_output(result, self.model_output_def(), index, nf, nloc)
         return self.backbone_model._output_type_cast(result, input_prec)
 
     def call(

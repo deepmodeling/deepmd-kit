@@ -57,7 +57,7 @@ def charge_route_heads(descriptor: DescrptDPA4C) -> tuple[np.ndarray, np.ndarray
 
 
 def test_an_untrained_condition_head_reproduces_the_plain_descriptor() -> None:
-    """The zero-initialized condition projection leaves calibration unchanged."""
+    """A zero-initialized head preserves unconditioned features for both frame states."""
     plain = DescrptDPA4C(**CONFIG)
     assert plain.charge_spin_embedding is None
     assert not plain.supports_charge_spin()
@@ -74,21 +74,20 @@ def test_an_untrained_condition_head_reproduces_the_plain_descriptor() -> None:
 
 
 def test_each_condition_route_reaches_the_descriptor() -> None:
-    """Both injection points must be live.
-
-    The centre type route alone would be indistinguishable from handing the
-    condition to the fitting network as a frame parameter. Only the ordered
-    pair route changes how a given geometry maps to the degree-wise moments,
-    so the two are asserted separately rather than through their sum.
-    """
+    """The single-block type and pair routes change disjoint feature columns."""
     descriptor = make_charge_descriptor()
     head = descriptor.charge_spin_embedding.network.layers[-1]
-    for route in charge_route_heads(descriptor):
+    split = -descriptor.channels
+    for is_type, route in zip(
+        (True, False), charge_route_heads(descriptor), strict=True
+    ):
         head.w = route
-        assert not np.allclose(
-            evaluate_conditioned(descriptor, NEUTRAL_SINGLET),
-            evaluate_conditioned(descriptor, CATION_TRIPLET),
-        )
+        neutral = evaluate_conditioned(descriptor, NEUTRAL_SINGLET)
+        charged = evaluate_conditioned(descriptor, CATION_TRIPLET)
+        geometry, types = slice(None, split), slice(split, None)
+        changed, fixed = (types, geometry) if is_type else (geometry, types)
+        assert not np.allclose(neutral[:, changed], charged[:, changed])
+        np.testing.assert_array_equal(neutral[:, fixed], charged[:, fixed])
 
 
 def test_frames_carry_independent_conditions() -> None:
@@ -189,14 +188,7 @@ def test_serialization_preserves_the_conditioned_descriptor() -> None:
 
 
 def test_the_frozen_pair_cache_reproduces_the_per_edge_route() -> None:
-    """Compression folds the condition into the ordered pair cache.
-
-    Training evaluates the conditioning heads on the edge axis, because the
-    product of the frame and ordered-pair axes exceeds the edge count for the
-    molecular systems a charge state describes. Compression evaluates the
-    same heads once over the finite pair table. The compressed artifact is
-    only valid because the two agree exactly.
-    """
+    """At fixed charge and spin, the pair cache reproduces per-edge conditioning."""
     descriptor = make_charge_descriptor()
     type_embedding = descriptor.type_embedding.call()
     _type_shift, pair_hidden_bias = descriptor.charge_spin_embedding.call(

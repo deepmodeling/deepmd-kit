@@ -5,8 +5,6 @@ from __future__ import (
     annotations,
 )
 
-import json
-import zipfile
 from typing import (
     TYPE_CHECKING,
 )
@@ -17,20 +15,27 @@ from ...data import (
     nio,
     water,
 )
+from .gen_common import (
+    archive_entries,
+    spin_reference,
+)
 
 if TYPE_CHECKING:
+    from pathlib import (
+        Path,
+    )
+
     from deepmd.infer import (
         DeepPot,
     )
 
 
 def check_native_spin_metadata(
-    pt2_path: str, expected_exclude: list[list[int]], *, message_passing: bool
+    pt2_path: str | Path, expected_exclude: list[list[int]], *, message_passing: bool
 ) -> dict:
     """Verify the native spin program, its main halo plan and pair exclusions."""
-    with zipfile.ZipFile(pt2_path) as zf:
-        md = json.loads(zf.read("model/extra/metadata.json"))
-        assert "model/data/deepmd/forward_lower_with_comm.pt2" not in zf.namelist()
+    md, names = archive_entries(pt2_path)
+    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
     assert md["type_map"] == ["Ni", "O"]
     assert md["lower_input_kind"] == "graph"
     assert md["bounded_neighbors"] is False
@@ -81,13 +86,7 @@ def nio_reference(
     e, f, v, ae, av, fm, _ = dp.eval(
         coord, cell, nio.ATYPES, atomic=True, spin=nio.SPINS, **conditions
     )
-    arrays = {
-        "expected_e": ae[0, :, 0],
-        "expected_f": f[0],
-        "expected_fm": fm[0],
-        "expected_tot_v": v[0],
-        "expected_atom_v": av[0],
-    }
+    arrays = spin_reference(ae, f, fm, v, av)
     for key, values in (("energy", e), *arrays.items()):
         assert np.isfinite(values).all(), f"{label}: non-finite {key}"
 

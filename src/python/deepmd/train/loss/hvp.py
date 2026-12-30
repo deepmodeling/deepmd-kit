@@ -36,6 +36,7 @@ class HVPFrameTransform(SampledFrameTransform):
     num_probes: int
     stream: str
     source_index: int = 0
+    validation: bool = field(default=False, kw_only=True)
     _seed: int = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -65,7 +66,7 @@ class HVPFrameTransform(SampledFrameTransform):
         n = len(present)
         h = compact_hessian(hessian, present, frame_index, dataset)
         d = h.shape[0]
-        if self.stream.endswith("/validation"):
+        if self.validation:
             draw = ()
         rng = np.random.default_rng([self._seed, frame_index, *draw])
         z = rng.integers(0, 2, size=(d, self.num_probes), dtype=np.int8)

@@ -21,45 +21,11 @@
 
 namespace dpa4_sezm_kernels {
 
-constexpr int kMaxLmax = 6;
-constexpr int kMaxRank = 4;
-constexpr int kMaxRotateFocus = 4;
-constexpr int kNarrowChannelLanes = 256;
-constexpr int kWideChannelLanes = 384;
-
 // Threads per block: one thread per channel lane, padded to a warp multiple.
 __host__ inline int lane_count(int c_wide) { return ((c_wide + 31) / 32) * 32; }
 
-// Block-wide sum over the channel lanes. Every thread contributes one value;
-// lane 0 of the block receives the total. ``smem`` holds one value per warp.
-template <typename acc_t>
-__device__ __forceinline__ acc_t block_channel_sum(acc_t v, acc_t* smem) {
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  for (int off = 16; off > 0; off >>= 1) {
-    v += __shfl_down_sync(0xffffffff, v, off);
-  }
-  if (lane == 0) {
-    smem[warp] = v;
-  }
-  __syncthreads();
-  const int n_warps = (blockDim.x + 31) >> 5;
-  acc_t total = acc_t(0);
-  if (warp == 0) {
-    total = (lane < n_warps) ? smem[lane] : acc_t(0);
-    for (int off = 16; off > 0; off >>= 1) {
-      total += __shfl_down_sync(0xffffffff, total, off);
-    }
-  }
-  __syncthreads();
-  return total;
-}
-
-// Warp-local stage of a batched block reduction: reduces ``v`` within the
-// warp and parks the warp's partial in ``part[slot * n_warps + warp]``.
-// The caller separates the accumulation phase from the write-out phase with
-// one ``__syncthreads`` for the whole batch of slots, instead of paying two
-// block-wide barriers per reduced scalar as ``block_channel_sum`` does.
+// A single block barrier separates the warp partial sums from the final
+// reductions for all slots. The warp index is the inner dimension.
 template <typename acc_t>
 __device__ __forceinline__ void warp_partial_sum(acc_t v,
                                                  int slot,
@@ -97,7 +63,6 @@ __global__ void rotate_mix_fwd_kernel(Rows x,
                                       int cf,
                                       int c_wide) {
   using acc_t = typename acc_type<scalar_t>::type;
-  constexpr int NS0 = L + 1;
   constexpr int RED = 3 * L + 1;
   constexpr int DIM = (L + 1) * (L + 1);
   constexpr int NW = 3 * DIM - 2;
@@ -106,103 +71,24 @@ __global__ void rotate_mix_fwd_kernel(Rows x,
     return;
   }
   const int c = threadIdx.x;
-  const bool active = c < c_wide;
+  if (c >= c_wide) {
+    return;
+  }
   const long row_w = (long)RED * cf;
-
-  const auto xb = x.channel(edge, active ? c : 0);
-  const scalar_t* edge_runs = wig + edge * NW;
-
-  // === Phase 1. Rotate to the local frame (registers) ===
+  const auto xb = x.channel(edge, c);
   acc_t xr[DIM];
 #pragma unroll
   for (int r = 0; r < DIM; ++r) {
-    xr[r] = active ? (acc_t)xb[r] : acc_t(0);
+    xr[r] = (acc_t)xb[r];
   }
   acc_t xl[RED];
-#pragma unroll
-  for (int l = 0; l <= L; ++l) {
-    const int base = l * l;
-    acc_t a0 = acc_t(0), am = acc_t(0), ap = acc_t(0);
-#pragma unroll
-    for (int j = 0; j < 2 * l + 1; ++j) {
-      const acc_t xv = xr[base + j];
-      a0 += (acc_t)edge_runs[base + j] * xv;
-      if (l >= 1) {
-        am += (acc_t)edge_runs[DIM + base - 1 + j] * xv;
-        ap += (acc_t)edge_runs[2 * DIM + base - 2 + j] * xv;
-      }
-    }
-    xl[l] = a0;
-    if (l >= 1) {
-      xl[NS0 + l - 1] = am;
-      xl[NS0 + L + l - 1] = ap;
-    }
-  }
+  rotate_lane<scalar_t, L>(xr, wig + edge * NW, xl);
 
-  if (!active) {
-    return;
-  }
   // Focus-major store offset for this channel.
   scalar_t* ub = u + (long)(c / cf) * n_edge * row_w + edge * row_w + (c % cf);
 
   // === Phase 2. Degree mixing, store focus-major ===
-  if (RANK == 0) {
-    const scalar_t* rad = kc + edge * (long)NS0 * c_wide + c;
-#pragma unroll
-    for (int o = 0; o < NS0; ++o) {
-      ub[o * cf] = (scalar_t)(xl[o] * (acc_t)rad[o * (long)c_wide]);
-    }
-#pragma unroll
-    for (int o = 0; o < L; ++o) {
-      const acc_t r = (acc_t)rad[(o + 1) * (long)c_wide];
-      ub[(NS0 + o) * cf] = (scalar_t)(xl[NS0 + o] * r);
-      ub[(NS0 + L + o) * cf] = (scalar_t)(xl[NS0 + L + o] * r);
-    }
-    return;
-  }
-  acc_t cbv[RANK > 0 ? RANK : 1];
-#pragma unroll
-  for (int t = 0; t < RANK; ++t) {
-    cbv[t] = (acc_t)cb[t * (long)c_wide + c];
-  }
-  const scalar_t* kb = kc + edge * (long)compact_columns(L, RANK);
-  degree_mix_rows<false, scalar_t, L, RANK>(xl, kb, cbv, ub, cf);
-}
-
-// ---------------------------------------------------------------------------
-// Rotation of one channel lane over the packed structural rows:
-// xl[m-major reduced rows] from the gathered feature rows xr. The run stores
-// every m = 0 row first, followed by the m = -1 and m = +1 rows. Within each
-// group the degree-l row starts at l^2, so the three bases are ``l^2``,
-// ``DIM + l^2 - 1`` and ``2 * DIM + l^2 - 2``.
-// ---------------------------------------------------------------------------
-template <typename scalar_t,
-          int L,
-          typename acc_t = typename acc_type<scalar_t>::type>
-__device__ __forceinline__ void rotate_lane(const acc_t* __restrict__ xr,
-                                            const scalar_t* __restrict__ runs,
-                                            acc_t* __restrict__ xl) {
-  constexpr int NS0 = L + 1;
-  constexpr int DIM = (L + 1) * (L + 1);
-#pragma unroll
-  for (int l = 0; l <= L; ++l) {
-    const int base = l * l;
-    acc_t a0 = acc_t(0), am = acc_t(0), ap = acc_t(0);
-#pragma unroll
-    for (int j = 0; j < 2 * l + 1; ++j) {
-      const acc_t xv = xr[base + j];
-      a0 += (acc_t)runs[base + j] * xv;
-      if (l >= 1) {
-        am += (acc_t)runs[DIM + base - 1 + j] * xv;
-        ap += (acc_t)runs[2 * DIM + base - 2 + j] * xv;
-      }
-    }
-    xl[l] = a0;
-    if (l >= 1) {
-      xl[NS0 + l - 1] = am;
-      xl[NS0 + L + l - 1] = ap;
-    }
-  }
+  mix_lane<L, RANK>(xl, kc, cb, edge, c, c_wide, ub, cf);
 }
 
 // ---------------------------------------------------------------------------
@@ -214,9 +100,7 @@ __device__ __forceinline__ void rotate_lane(const acc_t* __restrict__ xr,
 //
 // with h_e the node cotangent gathered onto edges. The mixer is linear in
 // its feature operand, so the two kc-mixed terms share one mixing pass over
-// the summed rotated lanes. Loads of the feature rows, the cotangent rows
-// and both Wigner blocks happen once; the four separate forward re-entries
-// this replaces each re-read their operands from L2.
+// the summed rotated lanes.
 // ---------------------------------------------------------------------------
 template <typename scalar_t,
           int L,
@@ -348,6 +232,81 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
   }
 }
 
+// Rank zero owns a radial row per degree and channel. Positive ranks
+// share each compact slot across channels and accumulate warp partials.
+template <int L, int RANK, typename scalar_t, typename acc_t>
+__device__ __forceinline__ void radial_gradient(const acc_t* xl,
+                                                const acc_t* gy,
+                                                const acc_t* cbv,
+                                                scalar_t* gkc,
+                                                acc_t* part_kc,
+                                                long edge,
+                                                int c,
+                                                int c_wide,
+                                                int n_warps) {
+  constexpr int NS0 = L + 1;
+  using Layout = CompactKernelIndex<L, RANK>;
+  if (RANK == 0) {
+    if (c < c_wide) {
+      scalar_t* gkb = gkc + edge * (long)NS0 * c_wide + c;
+      gkb[0] = (scalar_t)(gy[0] * xl[0]);
+#pragma unroll
+      for (int d = 1; d < NS0; ++d) {
+        gkb[d * (long)c_wide] =
+            (scalar_t)(gy[d] * xl[d] + gy[NS0 + d - 1] * xl[NS0 + d - 1] +
+                       gy[NS0 + L + d - 1] * xl[NS0 + L + d - 1]);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < NS0; ++i) {
+#pragma unroll
+      for (int o = 0; o < NS0; ++o) {
+        const acc_t prod = gy[o] * xl[i];
+        const int column = Layout::column0(i, o);
+#pragma unroll
+        for (int t = 0; t < RANK; ++t) {
+          warp_partial_sum(prod * cbv[t], column + t, n_warps, part_kc);
+        }
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < L; ++i) {
+#pragma unroll
+      for (int o = 0; o < L; ++o) {
+        const acc_t prod =
+            gy[NS0 + o] * xl[NS0 + i] + gy[NS0 + L + o] * xl[NS0 + L + i];
+        const int column = Layout::column1(i, o);
+#pragma unroll
+        for (int t = 0; t < RANK; ++t) {
+          warp_partial_sum(prod * cbv[t], column + t, n_warps, part_kc);
+        }
+      }
+    }
+  }
+}
+
+template <int L, int RANK, typename scalar_t, typename acc_t>
+__device__ __forceinline__ void finish_gradients(const acc_t* part_kc,
+                                                 const acc_t* part_wig,
+                                                 scalar_t* gkc,
+                                                 scalar_t* gdb,
+                                                 long edge,
+                                                 int n_warps) {
+  using Layout = CompactKernelIndex<L, RANK>;
+  constexpr int WIG_SLOTS = 3 * (L + 1) * (L + 1) - 2;
+  __syncthreads();
+  if (RANK > 0) {
+    scalar_t* gkb = gkc + edge * (long)Layout::columns();
+    for (int s2 = threadIdx.x; s2 < Layout::columns(); s2 += blockDim.x) {
+      gkb[s2] = (scalar_t)finish_partial_sum(part_kc, s2, n_warps);
+    }
+  }
+  for (int s2 = threadIdx.x; s2 < WIG_SLOTS; s2 += blockDim.x) {
+    gdb[s2] = (scalar_t)finish_partial_sum(part_wig, s2, n_warps);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Rotation-curvature kernel for the second order: one traversal evaluates
 // the three multilinear re-entries of the rotation backward,
@@ -361,7 +320,8 @@ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void rotate_mix_fwd_pair_kernel(
 // reductions: the kernel gradient contracts gy against the summed lanes
 // rot(wig) h_e + rot(h_gwig) x, the Wigner gradient sums the kc- and
 // h_gkc-mixed local gradients' outer products, and the node gradient sums
-// the two projections. Every operand is read once.
+// the two projections. The kernel reloads the endpoint rows for the outer
+// products.
 // ---------------------------------------------------------------------------
 template <typename scalar_t,
           int L,
@@ -455,44 +415,8 @@ __global__ __launch_bounds__(
     gy[r] = active ? (acc_t)gub[r * cf] : acc_t(0);
   }
   // === Phase 1. Kernel curvature: gy contracted against the summed lanes ===
-  if (RANK == 0) {
-    if (active) {
-      scalar_t* gkb = gkc + edge * (long)NS0 * c_wide + c;
-      gkb[0] = (scalar_t)(gy[0] * xl_s[0]);
-#pragma unroll
-      for (int d = 1; d < NS0; ++d) {
-        gkb[d * (long)c_wide] =
-            (scalar_t)(gy[d] * xl_s[d] + gy[NS0 + d - 1] * xl_s[NS0 + d - 1] +
-                       gy[NS0 + L + d - 1] * xl_s[NS0 + L + d - 1]);
-      }
-    }
-  } else {
-#pragma unroll
-    for (int i = 0; i < NS0; ++i) {
-#pragma unroll
-      for (int o = 0; o < NS0; ++o) {
-        const acc_t prod = gy[o] * xl_s[i];
-        const int column = Layout::column0(i, o);
-#pragma unroll
-        for (int t = 0; t < RANK; ++t) {
-          warp_partial_sum(prod * cbv[t], column + t, n_warps, part_kc);
-        }
-      }
-    }
-#pragma unroll
-    for (int i = 0; i < L; ++i) {
-#pragma unroll
-      for (int o = 0; o < L; ++o) {
-        const acc_t prod =
-            gy[NS0 + o] * xl_s[NS0 + i] + gy[NS0 + L + o] * xl_s[NS0 + L + i];
-        const int column = Layout::column1(i, o);
-#pragma unroll
-        for (int t = 0; t < RANK; ++t) {
-          warp_partial_sum(prod * cbv[t], column + t, n_warps, part_kc);
-        }
-      }
-    }
-  }
+  radial_gradient<L, RANK>(xl_s, gy, cbv, gkc, part_kc, edge, c, c_wide,
+                           n_warps);
 
   // === Phase 2. Local gradients of both kernel routes; Wigner curvature,
   // node curvature and basis partials accumulate alongside ===
@@ -648,17 +572,8 @@ __global__ __launch_bounds__(
     }
   }
 
-  // === Phase 3. One barrier completes every batched reduction ===
-  __syncthreads();
-  if (RANK > 0) {
-    scalar_t* gkb = gkc + edge * (long)Layout::columns();
-    for (int s2 = threadIdx.x; s2 < Layout::columns(); s2 += blockDim.x) {
-      gkb[s2] = (scalar_t)finish_partial_sum(part_kc, s2, n_warps);
-    }
-  }
-  for (int s2 = threadIdx.x; s2 < WIG_SLOTS; s2 += blockDim.x) {
-    gdb[s2] = (scalar_t)finish_partial_sum(part_wig, s2, n_warps);
-  }
+  // === Phase 3. Write the reduced gradients ===
+  finish_gradients<L, RANK>(part_kc, part_wig, gkc, gdb, edge, n_warps);
 }
 
 // ---------------------------------------------------------------------------
@@ -667,11 +582,6 @@ __global__ __launch_bounds__(
 // reductions for the compact kernels), the Wigner gradient on the
 // structural non-zeros, and the dense per-edge node gradient.
 // ---------------------------------------------------------------------------
-// The reduction-heavy body wants registers; unconstrained the compiler
-// allocates ~165 per thread and the residency collapses to one block per
-// multiprocessor with the DRAM pipe mostly idle. Capping at two 256-thread
-// blocks trades a modest register spill (absorbed by the idle L2) for
-// twice the latency cover, which is what the measured occupancy needed.
 template <typename scalar_t,
           int L,
           int RANK,
@@ -709,7 +619,7 @@ __global__ __launch_bounds__(
   constexpr int SCRATCH_BYTES =
       (KC_SLOTS + WIG_SLOTS) * MAX_WARPS * (int)sizeof(acc_t);
   constexpr int STAGED_BYTES = (NW + KC_SLOTS) * (int)sizeof(scalar_t);
-  constexpr bool reuse = L == kMaxLmax || (Rows::paired && L >= 3);
+  constexpr bool reuse = L == kWideDegree || (Rows::paired && L >= 3);
   constexpr bool STAGE = reuse && SCRATCH_BYTES + STAGED_BYTES <= 48 * 1024;
   __shared__ acc_t part_kc[KC_SLOTS * MAX_WARPS];
   __shared__ acc_t part_wig[WIG_SLOTS * MAX_WARPS];
@@ -742,9 +652,7 @@ __global__ __launch_bounds__(
     db = edge_runs;
   }
 
-  // === Phase 0. Recompute the rotated rows (the raw rows are re-read from
-  // L2 in phase 2 rather than held: DIM registers per thread are exactly
-  // what caps this kernel's residency) ===
+  // === Phase 0. Recompute the rotated rows ===
   acc_t xl[RED];
   {
     acc_t xr[DIM];
@@ -752,25 +660,7 @@ __global__ __launch_bounds__(
     for (int r = 0; r < DIM; ++r) {
       xr[r] = active ? (acc_t)xb[r] : acc_t(0);
     }
-#pragma unroll
-    for (int l = 0; l <= L; ++l) {
-      const int base = l * l;
-      acc_t a0 = acc_t(0), am = acc_t(0), ap = acc_t(0);
-#pragma unroll
-      for (int j = 0; j < 2 * l + 1; ++j) {
-        const acc_t xv = xr[base + j];
-        a0 += (acc_t)db[base + j] * xv;
-        if (l >= 1) {
-          am += (acc_t)db[DIM + base - 1 + j] * xv;
-          ap += (acc_t)db[2 * DIM + base - 2 + j] * xv;
-        }
-      }
-      xl[l] = a0;
-      if (l >= 1) {
-        xl[NS0 + l - 1] = am;
-        xl[NS0 + L + l - 1] = ap;
-      }
-    }
+    rotate_lane<scalar_t, L>(xr, db, xl);
   }
 
   acc_t cbv[RANK > 0 ? RANK : 1];
@@ -791,44 +681,7 @@ __global__ __launch_bounds__(
   }
 
   // === Phase 1. Degree-kernel (or radial-feature) gradient ===
-  if (RANK == 0) {
-    if (active) {
-      scalar_t* gkb = gkc + edge * (long)NS0 * c_wide + c;
-      gkb[0] = (scalar_t)(gy[0] * xl[0]);
-#pragma unroll
-      for (int d = 1; d < NS0; ++d) {
-        gkb[d * (long)c_wide] =
-            (scalar_t)(gy[d] * xl[d] + gy[NS0 + d - 1] * xl[NS0 + d - 1] +
-                       gy[NS0 + L + d - 1] * xl[NS0 + L + d - 1]);
-      }
-    }
-  } else {
-#pragma unroll
-    for (int i = 0; i < NS0; ++i) {
-#pragma unroll
-      for (int o = 0; o < NS0; ++o) {
-        const acc_t prod = gy[o] * xl[i];
-        const int column = Layout::column0(i, o);
-#pragma unroll
-        for (int t = 0; t < RANK; ++t) {
-          warp_partial_sum(prod * cbv[t], column + t, n_warps, part_kc);
-        }
-      }
-    }
-#pragma unroll
-    for (int i = 0; i < L; ++i) {
-#pragma unroll
-      for (int o = 0; o < L; ++o) {
-        const acc_t prod =
-            gy[NS0 + o] * xl[NS0 + i] + gy[NS0 + L + o] * xl[NS0 + L + i];
-        const int column = Layout::column1(i, o);
-#pragma unroll
-        for (int t = 0; t < RANK; ++t) {
-          warp_partial_sum(prod * cbv[t], column + t, n_warps, part_kc);
-        }
-      }
-    }
-  }
+  radial_gradient<L, RANK>(xl, gy, cbv, gkc, part_kc, edge, c, c_wide, n_warps);
 
   // === Phase 2. Rotation backward with g_local formed on the fly; the
   // channel-basis partials accumulate alongside since every operand is
@@ -933,46 +786,8 @@ __global__ __launch_bounds__(
     }
   }
 
-  // === Phase 3. One barrier completes every batched reduction ===
-  __syncthreads();
-  if (RANK > 0) {
-    scalar_t* gkb = gkc + edge * (long)Layout::columns();
-    for (int s2 = threadIdx.x; s2 < Layout::columns(); s2 += blockDim.x) {
-      gkb[s2] = (scalar_t)finish_partial_sum(part_kc, s2, n_warps);
-    }
-  }
-  for (int s2 = threadIdx.x; s2 < WIG_SLOTS; s2 += blockDim.x) {
-    gdb[s2] = (scalar_t)finish_partial_sum(part_wig, s2, n_warps);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// CSR segment sum: out[seg] = sum of rows[order[i]] over the segment's span.
-// One block per (segment, feature-tile); rows are (R, F1, F2) flattened over
-// the last two axes.
-// ---------------------------------------------------------------------------
-template <typename scalar_t>
-__global__ void segment_sum_kernel(const scalar_t* __restrict__ rows,
-                                   const long* __restrict__ order,
-                                   const long* __restrict__ row_ptr,
-                                   scalar_t* __restrict__ out,
-                                   long n_seg,
-                                   long feat) {
-  using acc_t = typename acc_type<scalar_t>::type;
-  const long seg = blockIdx.x;
-  if (seg >= n_seg) {
-    return;
-  }
-  const long lo = row_ptr[seg];
-  const long hi = row_ptr[seg + 1];
-  for (long f = blockIdx.y * (long)blockDim.x + threadIdx.x; f < feat;
-       f += (long)gridDim.y * blockDim.x) {
-    acc_t acc = acc_t(0);
-    for (long i = lo; i < hi; ++i) {
-      acc += (acc_t)rows[order[i] * feat + f];
-    }
-    out[seg * feat + f] = (scalar_t)acc;
-  }
+  // === Phase 3. Write the reduced gradients ===
+  finish_gradients<L, RANK>(part_kc, part_wig, gkc, gdb, edge, n_warps);
 }
 
 // ---------------------------------------------------------------------------
@@ -999,7 +814,7 @@ void dispatch_rows(int threads,
     launch(std::integral_constant<int, kPairedChannelLanes>{}, x, others...);
     return;
   }
-  if constexpr (L == kMaxLmax) {
+  if constexpr (L == kWideDegree) {
     if (threads > kNarrowChannelLanes) {
       launch(std::integral_constant<int, kWideChannelLanes>{}, x.source,
              others.source...);

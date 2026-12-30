@@ -65,7 +65,7 @@ __global__ void propagate(const Mode* geometry,
       density[offset + i] = rho;
     }
     if constexpr (Stress) {
-      spectral::add_stress(mode, rho, left, offset + i, virial);
+      add_stress(mode, rho, left, offset + i, virial);
     }
     const double2 v = {mode.influence * rho.x, mode.influence * rho.y};
     pair.potential(spectrum, mode.k, v);
@@ -98,16 +98,16 @@ __global__ void project_moments(MultipoleRows rows,
   }
 }
 
+// The slots hold reciprocal components in z, x, y order on input and
+// Cartesian components in x, y, z order on output.
 __device__ void restore_vector(const double* r,
-                               double& z,
-                               double& x,
-                               double& y) {
-  const double a = r[0] * x + r[1] * y + r[2] * z;
-  const double b = r[3] * x + r[4] * y + r[5] * z;
-  const double c = r[6] * x + r[7] * y + r[8] * z;
-  z = a;
-  x = b;
-  y = c;
+                               double& first,
+                               double& second,
+                               double& third) {
+  const double x = second, y = third, z = first;
+  first = r[0] * x + r[1] * y + r[2] * z;
+  second = r[3] * x + r[4] * y + r[5] * z;
+  third = r[6] * x + r[7] * y + r[8] * z;
 }
 
 __global__ void restore_fields(MultipoleRows rows,
@@ -227,6 +227,23 @@ __global__ void node_energy(MultipoleRows owners,
   }
 }
 
+// The reduction stores contiguous planes of frame data. Projection and
+// mode stresses each have nine components. Force moments append the
+// active owner count needed to distribute the frame remainder.
+constexpr int kStress = 9;
+constexpr int kMoment = kStress + 1;
+
+struct VirialLayout {
+  int64_t moment, modes, local, total, reduced;
+
+  VirialLayout(int64_t frames, bool moments, bool distributed, bool split)
+      : moment(kStress * frames),
+        modes(moment + (moments ? kMoment * frames : 0)),
+        local(modes + kStress * frames),
+        total(local + (distributed ? kMoment * frames : 0)),
+        reduced(split ? local : modes) {}
+};
+
 // Force moments use owner forces after any frequency partition has been
 // reduced. Masked coordinates need not be finite.
 __global__ void force_moments(MultipoleRows nodes,
@@ -234,10 +251,10 @@ __global__ void force_moments(MultipoleRows nodes,
                               const double* force,
                               double* sums) {
   const auto rows = nodes.slice();
-  double values[10] = {};
+  double values[kMoment] = {};
   for (int64_t i = rows.begin + threadIdx.x; i < rows.end; i += kFrameThreads) {
     if (nodes.mask[i]) {
-      values[9] += 1.0;
+      values[kStress] += 1.0;
 #pragma unroll
       for (int j = 0; j < 9; ++j) {
         values[j] += force[3 * i + j / 3] * coord[3 * i + j % 3];
@@ -257,15 +274,17 @@ __global__ void frame_response(const double* modes,
                                double* virial) {
   const int f = blockIdx.x;
   const int j = threadIdx.x;
-  const auto i = 9LL * f + j;
+  const auto i = int64_t{f} * kStress + j;
+  const auto offset = int64_t{f} * kMoment;
   const double total = modes[i] + projection[i];
   if (moments) {
-    const double count = moments[10LL * f + 9];
-    const double remainder = total - moments[10LL * f + j];
+    const double count = moments[offset + kStress];
+    const double remainder = total - moments[offset + j];
     projection[i] = count ? remainder / count : 0.0;
   }
-  virial[i] =
-      local ? local[10LL * f + j] + local[10LL * f + 9] * projection[i] : total;
+  virial[i] = local
+                  ? local[offset + j] + local[offset + kStress] * projection[i]
+                  : total;
 }
 
 __global__ void atomic_virial(MultipoleRows nodes,
@@ -338,8 +357,7 @@ class MultipoleMesh final : public MultipoleOperator {
         shape_(shared_mesh(*system_)),
         partition_(partition_mesh(shape_, *system_)),
         points_(static_cast<int>(mesh_points(partition_.grid))),
-        modes_(partition_.grid.n[0] * partition_.grid.n[1] *
-               (partition_.grid.n[2] / 2 + 1)),
+        modes_(modes_per_frame(partition_.grid)),
         grid_size_(4 * system_->frames * points_),
         mode_count_(system_->frames * modes_),
         spectral_grid_(partition_, nodes_.frames, modes_),
@@ -349,11 +367,11 @@ class MultipoleMesh final : public MultipoleOperator {
     const auto& sys = *system_;
     const auto stream = sys.stream;
     const auto capture = stream_capture(stream);
-    const bool pinned = sys.box.is_pinned();
-    TORCH_CHECK(capture.status == cudaStreamCaptureStatusNone || pinned,
-                "PME: CUDA graph capture requires a pinned CPU box");
-    plans_ = mesh_plans(shape_, 2 * nodes_.frames, sys.order, capture, stream,
-                        CUFFT_Z2Z, partition_.axes);
+    const bool pinned = pinned_cells(sys.box, capture);
+    MeshTransform transform{shape_, partition_.axes};
+    prepare_mesh_plans(&transform, 1, 2 * nodes_.frames, sys.order, capture,
+                       stream, CUFFT_Z2Z);
+    plans_ = std::move(transform.plan);
 
     // On small local transforms the two basis changes cost more than
     // the butterflies and memory passes eliminated by projection.
@@ -362,24 +380,12 @@ class MultipoleMesh final : public MultipoleOperator {
                               : influence_blocks(partition_.grid);
 
     // === Step 1. Per-geometry storage ===
-    const auto stencil_bytes = dispatch_order_value(sys.order, [](auto order) {
-      using Stencil = AxisStencil<decltype(order)::value, double>;
-      return sizeof(Stencil);
-    });
     const auto cells_at =
         workspace_.reserve<double>(pinned ? 0 : 9 * sys.frames);
-    const auto frames_at = workspace_.reserve<FrameMesh<double>>(sys.frames);
-    const auto stencil_at =
-        workspace_.reserve<uint8_t>(3 * sys.partners * stencil_bytes);
-    const auto geometry_at = workspace_.reserve<Mode>(mode_count_);
-    const auto contact_at = workspace_.reserve<double2>(1);
     const auto phase_at =
         workspace_.reserve<double2>(partition_.parity ? points_ : 0);
-    workspace_.allocate(sys.coord.device());
-    frames_ = workspace_.at<FrameMesh<double>>(frames_at);
-    stencils_ = workspace_.at<uint8_t>(stencil_at);
-    geometry_ = workspace_.at<Mode>(geometry_at);
-    contact_ = workspace_.at<double2>(contact_at);
+    geometry_.allocate(workspace_, sys.coord.device(), partners_, sys.order,
+                       modes_);
     if (partition_.parity) {
       phase_ = workspace_.at<double2>(phase_at);
       phases<<<blocks_for(points_), kThreads, 0, stream>>>(partition_, points_,
@@ -390,24 +396,8 @@ class MultipoleMesh final : public MultipoleOperator {
     // === Step 2. Geometry shared by every application ===
     const double* cells = device_cells(
         sys.box, pinned ? nullptr : workspace_.at<double>(cells_at));
-    store_frame_mesh<<<nodes_.frames, kGeometryThreads, 0, stream>>>(
-        shape_, cells, 1.0, frames_);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const int gaussians = sys.kernel == kSog ? sys.coefficient.numel() / 2 : 0;
-    prepare_modes<<<dim3(nodes_.frames, blocks_for(modes_)), kThreads, 0,
-                    stream>>>(frames_, modes_, sys.kernel,
-                              sys.coefficient.data_ptr<double>(), gaussians,
-                              plans_->factor.data_ptr<double>(), partition_,
-                              geometry_, contact_);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const auto launch = float64_launch(3 * sys.partners);
-    dispatch_order(sys.order, [&](auto order) {
-      using Stencil = AxisStencil<decltype(order)::value, double>;
-      prepare_stencils<<<launch.blocks, launch.threads, 0, stream>>>(
-          partners_, sys.partner_coord.data_ptr<double>(), frames_, partition_,
-          static_cast<Stencil*>(stencils_));
-    });
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    geometry_.prepare(sys, partners_, sys.partner_coord.data_ptr<double>(),
+                      cells, shape_, partition_, *plans_);
   }
 
  private:
@@ -459,12 +449,11 @@ class MultipoleMesh final : public MultipoleOperator {
     const auto partial_at = scratch.reserve<double>(
         split && emit ? (forces ? 7 : 4) * sys.partners : 0);
     const auto slices_at = scratch.reserve<double>(
-        stress ? sys.frames * std::max(10 * node_slices_, 9 * mode_slices_)
+        stress ? sys.frames *
+                     std::max(kMoment * node_slices_, kStress * mode_slices_)
                : 0);
-    const int width =
-        18 + (moments ? 10 : 0) + (stress && sys.distributed() ? 10 : 0);
-    const auto totals_at =
-        scratch.reserve<double>(stress ? width * sys.frames : 0);
+    const VirialLayout layout(sys.frames, moments, sys.distributed(), split);
+    const auto totals_at = scratch.reserve<double>(stress ? layout.total : 0);
     transform.allocate(sys.coord.device(), sys.storage);
     scratch.allocate(sys.coord.device());
     auto* grid = transform.at<double>(grid_at);
@@ -479,15 +468,14 @@ class MultipoleMesh final : public MultipoleOperator {
         split && forces ? field + 4 * sys.partners : output_data(terms.force);
     auto* slices = stress ? scratch.at<double>(slices_at) : nullptr;
     auto* totals = stress ? scratch.at<double>(totals_at) : nullptr;
-    auto* moment = moments ? totals + 9 * sys.frames : nullptr;
-    auto* virial = stress ? totals + (moments ? 19 : 9) * sys.frames : nullptr;
+    auto* virial = stress ? totals + layout.modes : nullptr;
 
     // === Step 2. Spread, propagate and interpolate ===
     const auto* spread_source = all.data_ptr<double>();
     if (projected_) {
       auto* projected = reinterpret_cast<double*>(work);
       project_moments<<<blocks_for(sys.partners), kThreads, 0, stream>>>(
-          partners_, frames_, spread_source, projected);
+          partners_, geometry_.frames, spread_source, projected);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       spread_source = projected;
     }
@@ -497,7 +485,7 @@ class MultipoleMesh final : public MultipoleOperator {
       using Stencil = AxisStencil<decltype(order)::value, double>;
       transfer<decltype(order)::value, Transfer::Spread>
           <<<stencil_blocks_for(sys.partners), kStencilWarps * kWarp, 0,
-             stream>>>(partners_, static_cast<Stencil*>(stencils_),
+             stream>>>(partners_, static_cast<Stencil*>(geometry_.stencils),
                        spread_source, grid, nullptr, nullptr);
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -506,22 +494,24 @@ class MultipoleMesh final : public MultipoleOperator {
     const auto* lhs_density = reinterpret_cast<const double2*>(other);
     if (projected_) {
       if (stress) {
-        spectral::solve<true>(spectral_grid_, spectrum, phase_, geometry_,
+        spectral::solve<true>(spectral_grid_, spectrum, phase_, geometry_.modes,
                               nullptr, lhs_density, slices, stream);
       } else {
-        spectral::solve<false>(spectral_grid_, spectrum, phase_, geometry_,
-                               density, nullptr, nullptr, stream);
+        spectral::solve<false>(spectral_grid_, spectrum, phase_,
+                               geometry_.modes, density, nullptr, nullptr,
+                               stream);
       }
     } else {
       plans_->complex_transform(stream, work, spectrum, CUFFT_FORWARD, phase_);
       if (stress) {
         propagate<true>
             <<<dim3(sys.frames, mode_slices_), kFrameThreads, 0, stream>>>(
-                geometry_, modes_, spectrum, nullptr, lhs_density, slices);
+                geometry_.modes, modes_, spectrum, nullptr, lhs_density,
+                slices);
       } else {
         propagate<false>
             <<<dim3(sys.frames, blocks_for(modes_)), kThreads, 0, stream>>>(
-                geometry_, modes_, spectrum, density, nullptr, nullptr);
+                geometry_.modes, modes_, spectrum, density, nullptr, nullptr);
       }
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       plans_->complex_transform(stream, work, spectrum, CUFFT_INVERSE, phase_);
@@ -532,7 +522,7 @@ class MultipoleMesh final : public MultipoleOperator {
         spectral::collect_stress<<<dim3(sys.frames, 9), kWarp, 0, stream>>>(
             slices, mode_slices_, virial);
       } else {
-        collect_slices<9>
+        collect_slices<kStress>
             <<<sys.frames, kWarp, 0, stream>>>(slices, mode_slices_, virial);
       }
       C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -540,8 +530,8 @@ class MultipoleMesh final : public MultipoleOperator {
     const int blocks = stencil_blocks_for(receivers_.size);
     dispatch_order(sys.order, [&](auto order) {
       using Stencil = AxisStencil<decltype(order)::value, double>;
-      const auto* local =
-          static_cast<Stencil*>(stencils_) + (split ? 0 : 3 * sys.first);
+      const auto* local = static_cast<Stencil*>(geometry_.stencils) +
+                          (split ? 0 : 3 * sys.first);
       if (samples) {
         transfer<decltype(order)::value, Transfer::Slopes>
             <<<blocks, kStencilWarps * kWarp, 0, stream>>>(
@@ -555,7 +545,7 @@ class MultipoleMesh final : public MultipoleOperator {
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (projected_) {
       restore_fields<<<blocks_for(receivers_.size), kThreads, 0, stream>>>(
-          receivers_, frames_, field, samples);
+          receivers_, geometry_.frames, field, samples);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     if (!emit) {
@@ -568,19 +558,19 @@ class MultipoleMesh final : public MultipoleOperator {
                             : nullptr;
     const auto* saved = left && forces ? output_data(left->samples) : nullptr;
     const auto* rhs = (split ? all : source).data_ptr<double>();
-    const auto* contact = sys.rank == 0 || !split ? contact_ : nullptr;
+    const auto* contact = sys.rank == 0 || !split ? geometry_.contact : nullptr;
     const dim3 node_grid(sys.frames, node_slices_);
     if (stress) {
       node_response<true><<<node_grid, kFrameThreads, 0, stream>>>(
-          receivers_, frames_, contact, samples,
+          receivers_, geometry_.frames, contact, samples,
           reinterpret_cast<const Sample*>(saved), rhs, lhs, field, force,
           slices);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
-      collect_slices<9>
+      collect_slices<kStress>
           <<<sys.frames, kWarp, 0, stream>>>(slices, node_slices_, totals);
     } else {
       node_response<false><<<node_grid, kFrameThreads, 0, stream>>>(
-          receivers_, frames_, contact, samples,
+          receivers_, geometry_.frames, contact, samples,
           reinterpret_cast<const Sample*>(saved), rhs, lhs, field, force,
           nullptr);
     }
@@ -599,37 +589,39 @@ class MultipoleMesh final : public MultipoleOperator {
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     if (stress) {
-      finish_virial(terms, slices, totals, moment, virial);
+      finish_virial(terms, slices, totals, layout);
     }
   }
 
   void finish_virial(const InteractionTerms& terms,
                      double* slices,
                      double* totals,
-                     double* moment,
-                     double* modes) const {
+                     const VirialLayout& layout) const {
     const auto& sys = *system_;
     const auto stream = sys.stream;
     const auto* coord = sys.coord.data_ptr<double>();
     const auto* force = output_data(terms.force);
+    auto* moment =
+        layout.modes > layout.moment ? totals + layout.moment : nullptr;
+    auto* modes = totals + layout.modes;
     double* local = nullptr;
     if (moment) {
       const dim3 node_grid(sys.frames, node_slices_);
       force_moments<<<node_grid, kFrameThreads, 0, stream>>>(nodes_, coord,
                                                              force, slices);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
-      collect_slices<10>
+      collect_slices<kMoment>
           <<<sys.frames, kWarp, 0, stream>>>(slices, node_slices_, moment);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     if (sys.distributed()) {
-      local = modes + 9 * sys.frames;
+      local = totals + layout.local;
       C10_CUDA_CHECK(cudaMemcpyAsync(local, moment,
-                                     10 * sys.frames * sizeof(double),
+                                     kMoment * sys.frames * sizeof(double),
                                      cudaMemcpyDeviceToDevice, stream));
       // Replicated meshes have the entire mode contribution on each rank.
       // A split mesh contributes only the modes of its residue class.
-      sys.sum(totals, (partition_.axes ? 28 : 19) * sys.frames);
+      sys.sum(totals, layout.reduced);
     }
     frame_response<<<sys.frames, 9, 0, stream>>>(
         modes, moment, local, totals, output_data(terms.frame_virial));
@@ -672,10 +664,7 @@ class MultipoleMesh final : public MultipoleOperator {
   const int node_slices_;
   std::shared_ptr<MeshPlans> plans_;
   Workspace workspace_;
-  FrameMesh<double>* frames_;
-  void* stencils_;
-  Mode* geometry_;
-  double2* contact_;
+  MultipoleGeometry geometry_;
   double2* phase_ = nullptr;
 };
 

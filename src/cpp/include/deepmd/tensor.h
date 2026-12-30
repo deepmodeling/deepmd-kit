@@ -6,6 +6,8 @@
 
 namespace deepmd {
 namespace detail {
+
+/// Initialize TensorOutputs<T> output{} and set only requested pointers.
 template <typename T>
 struct TensorOutputs {
   std::vector<T>* global;
@@ -21,7 +23,10 @@ struct TensorOutputs {
  * The frame contains N Cartesian coordinates in angstroms, N type indices
  * and either an empty cell or three lattice vectors in row-major order.
  * An external neighbor list addresses N sites including the last nghost
- * images. Only local sites contribute to the global tensor.
+ * images. Only local sites contribute to the global tensor. Message-passing
+ * models require one MPI rank with an external list. Full-graph message
+ * passing also requires a complete frame without retained ghosts. A complete
+ * frame can instead be passed without a list so the model builds its own.
  *
  * The output width D is 3 for a vector and 9 for a row-major matrix.
  * Atomic values have shape (N, D), with zero rows for ghosts and excluded
@@ -132,6 +137,8 @@ class TensorCompute {
   }
 
   /// Evaluate a subset of the tensor outputs. Null pointers omit fields.
+  /// Invalid ghost counts or a missing neighbor list for ghost atoms raise
+  /// std::invalid_argument.
   template <typename T>
   void evaluate(TensorOutputs<T> output,
                 const std::vector<T>& coord,

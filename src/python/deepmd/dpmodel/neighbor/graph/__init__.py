@@ -1,20 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""NeighborGraph: backend-agnostic edge-graph neighbor-list subsystem.
-
-The unified edge/graph neighbor-list contract and its supporting machinery:
-``graph`` (the ``NeighborGraph``/``GraphLayout`` contract + derived node-validity
-+ edge padding), ``csr`` (backend-agnostic CSR construction and canonicalization),
-``search`` (spatial candidates and image ordering),
-``builder`` (full and bounded graphs and conversion of dense lists),
-``frames`` (molecular sequences and query points),
-``selection`` (distance ranks, type-specific slots and vacancies),
-``env`` (edge and slot environment matrices), ``pairs`` (centered edge products),
-``pair_graph`` (complete intra-frame pairs for interactions without a cutoff),
-``reciprocal_graph`` (the reciprocal-space topologies of periodic frames),
-``topology`` (building and laying out the topologies a model declares),
-``segment`` (mask-aware segment-reduction toolkit), and ``derivatives`` (edge
-and pair force/virial assembly).
-"""
+"""Build neighbor graphs, select descriptor inputs and assemble forces and virials."""
 
 from .angles import (
     angle_padding_fraction,

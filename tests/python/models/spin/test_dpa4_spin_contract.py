@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.config.factory import get_model as get_reference_model
 from deepmd.dpmodel.spin import (
     Spin,
 )
@@ -18,19 +19,18 @@ from deepmd.execution.bindings.models import (
     NativeSpinEnergyModel,
     SpinModel,
 )
+from deepmd.execution.runtime import (
+    env,
+)
 
 from ....cases.models.dpa4 import (
     four_atom_spin_inputs,
     jitter_zero_arrays,
     native_spin_config,
+    nio_model_config,
+    single_block_config,
 )
 from ....cases.models.dpa4c import _config as dpa4c_config
-
-
-def _config() -> dict:
-    config = native_spin_config()
-    del config["spin"]
-    return config
 
 
 @pytest.mark.parametrize(
@@ -38,19 +38,26 @@ def _config() -> dict:
     [
         ("dpa4", None, None),
         ("SeZM", "standard", "invalid"),
+        (None, "dpa4", None),
+        (None, "SeZM", "invalid"),
     ],
 )
-def test_standard_spin_requires_compatible_backbone(
-    descriptor_type: str, model_type: str | None, scheme: str | None
+def test_spin_requires_native_scheme(
+    descriptor_type: str | None, model_type: str | None, scheme: str | None
 ) -> None:
-    config = _config()
-    config["descriptor"]["type"] = descriptor_type
-    if model_type is not None:
-        config["type"] = model_type
-    config["spin"] = {"use_spin": [True, False], "virtual_scale": 0.3}
+    if descriptor_type is None:
+        config = single_block_config(type=model_type)
+        config["spin"] = {"use_spin": [True, False]}
+    else:
+        config = nio_model_config()
+        config["descriptor"]["type"] = descriptor_type
+        if model_type is not None:
+            config["type"] = model_type
+        config["spin"] = {"use_spin": [True, False], "virtual_scale": 0.3}
     if scheme is not None:
         config["spin"]["scheme"] = scheme
-    with pytest.raises(ValueError, match=r"require.*native"):
+    message = "Unknown spin scheme" if scheme else "require.*native"
+    with pytest.raises(ValueError, match=message):
         get_model(config)
 
 
@@ -71,7 +78,7 @@ def test_standard_native_spin_construction() -> None:
 @pytest.mark.parametrize("child_types", [["O", "Ni"], ["O", "Ni", "C"]])
 def test_native_spin_child_uses_element_identity(child_types: list[str]) -> None:
     """The public activity mask and energy gradients select the same species."""
-    child = {**_config(), "type_map": child_types}
+    child = {**nio_model_config(), "type_map": child_types}
     child["fitting_net"]["vacuum_ref"] = True
     config = {
         "type": "linear_ener",
@@ -115,7 +122,7 @@ def test_native_spin_child_uses_element_identity(child_types: list[str]) -> None
 
 @pytest.mark.parametrize("layout", ["single", "nested", "hybrid"])
 def test_virtual_spin_rejects_native_backbones(layout: str) -> None:
-    config = _config()
+    config = nio_model_config()
     if layout == "hybrid":
         config["descriptor"] = {"type": "hybrid", "list": [config["descriptor"]]}
     backbone = get_model(config)
@@ -135,3 +142,59 @@ def test_virtual_spin_rejects_native_backbones(layout: str) -> None:
                 "spin": spin.serialize(),
             }
         )
+
+
+@pytest.mark.parametrize(
+    ("backend", "descriptor", "scheme", "expected"),
+    [
+        ("dpmodel", "dpa4", "native:orbit", "orbit"),
+        ("dpmodel", "dpa4c", "native:exchange", "exchange"),
+        ("torch", "dpa4", "native:nonsoc", "exchange"),
+        ("torch", "dpa4c", "native:soc", "orbit"),
+    ],
+)
+def test_native_scheme_builds_and_serializes_mode(
+    backend: str, descriptor: str, scheme: str, expected: str
+) -> None:
+    """Spin mode and magnetic species survive a reordered subset and reload."""
+    factory = get_model if backend == "torch" else get_reference_model
+    config = {
+        "type": "standard",
+        "type_map": ["Fe", "C", "O"],
+        "descriptor": {
+            "type": descriptor,
+            "rcut": 3.0,
+            "channels": 8,
+            "n_radial": 4,
+            "lmax": 2,
+            "precision": "float64",
+            "seed": 7,
+        },
+        "fitting_net": {
+            "type": "dpa4_ener" if descriptor == "dpa4" else "ener",
+            "neuron": [4],
+        },
+        "spin": {"scheme": scheme, "use_spin": [True, False, False]},
+    }
+    if descriptor == "dpa4":
+        config["descriptor"].update(sel=8, n_blocks=1, mmax=1, random_gamma=False)
+    model = factory(config)
+    assert model.atomic_model.descriptor.spin_mode == expected
+    model.change_type_map(["C", "Fe"])
+    restored = type(model).deserialize(model.serialize())
+    assert restored.atomic_model.descriptor.spin_mode == expected
+    with pytest.raises(ValueError, match="Cs"):
+        model.change_type_map(["Fe", "C", "Cs"])
+    coord, atype, spin, _ = four_atom_spin_inputs()
+    if backend == "torch":
+        coord, atype, spin = (
+            torch.as_tensor(value, device=env.DEVICE) for value in (coord, atype, spin)
+        )
+    energies = []
+    for current in (model, restored):
+        assert current.get_type_map() == ["C", "Fe"]
+        assert current.ntypes_real == 2
+        output = current(coord, 1 - atype, spin)
+        assert output["mask_mag"].tolist() == (atype == 0)[..., None].tolist()
+        energies.append(output["energy"])
+    torch.testing.assert_close(energies[0], energies[1])

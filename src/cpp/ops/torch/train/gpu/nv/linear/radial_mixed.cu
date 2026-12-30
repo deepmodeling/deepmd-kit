@@ -7,6 +7,48 @@ namespace {
 
 using namespace math;
 
+// A narrow network assigns two groups to a warp. A wide one assigns
+// one group and combines the two half-warp results before storing.
+template <int H, int Stride, int C>
+__device__ __forceinline__ void load_gaussians(
+    const WeightVjp& br,
+    const GradientTile<H, C, true>& tile,
+    int group,
+    int64_t first,
+    int64_t edges) {
+  constexpr int rows = H == 32 ? 8 : 4;
+  const int lane = threadIdx.x & 31, half = lane >> 4, col = lane & 15;
+  const float x =
+      lane < rows && first + lane < edges ? br.x[first + lane] : 0.f;
+  const float center = tile.center[col];
+  auto entry = [&](int i) {
+    const float input = __shfl_sync(FULL_MASK, x, i);
+    return first + i < edges ? gaussian(input, center, br.coeff)
+                             : make_float2(0.f, 0.f);
+  };
+  if constexpr (H == 32) {
+    float2 v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      v[i] = entry(4 * half + i);
+    }
+    const int index = (group + half) * Stride + col;
+    tile.h1[index] = make_float4(v[0].x, v[1].x, v[2].x, v[3].x);
+    tile.dh1[index] = make_float4(v[0].y, v[1].y, v[2].y, v[3].y);
+  } else {
+    const float2 a = entry(2 * half), b = entry(2 * half + 1);
+    const float x2 = __shfl_xor_sync(FULL_MASK, a.x, 16);
+    const float x3 = __shfl_xor_sync(FULL_MASK, b.x, 16);
+    const float y2 = __shfl_xor_sync(FULL_MASK, a.y, 16);
+    const float y3 = __shfl_xor_sync(FULL_MASK, b.y, 16);
+    if (!half) {
+      const int index = group * Stride + col;
+      tile.h1[index] = make_float4(a.x, b.x, x2, x3);
+      tile.dh1[index] = make_float4(a.y, b.y, y2, y3);
+    }
+  }
+}
+
 // The pair (y, dy/dx) has two adjoints per output channel. The weight
 // gradient adds their two outer products. Eight warps (H=64) or four
 // warps (H=32) partition rows in groups of eight.
@@ -51,12 +93,35 @@ load_adjoints(const float* __restrict__ grad, int64_t e, int c, int64_t edges) {
   return make_float4(g[0], g[1], g[2], g[3]);
 }
 
+template <int Stride, int Rows, int C>
+__device__ __forceinline__ void narrow_gradient(
+    const GradientTile<32, C, true>& tile,
+    float (&acc)[Rows][2],
+    bool full,
+    int valid) {
+  const int row = (threadIdx.x >> 5) * Rows;
+  const int lane = threadIdx.x & 31;
+  reduce_groups<GradientTile<32, C, true>::groups>(full, valid, [&](int g) {
+    auto add = [&](const float4* inputs, const float4* gradients) {
+      const float4 a = gradients[g * 64 + lane];
+      const float4 b = gradients[g * 64 + 32 + lane];
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        const float4 x = inputs[g * Stride + row + r];
+        acc[r][0] += x.x * a.x + x.y * a.y + x.z * a.z + x.w * a.w;
+        acc[r][1] += x.x * b.x + x.y * b.y + x.z * b.z + x.w * b.w;
+      }
+    };
+    add(tile.h1, tile.gv);
+    add(tile.dh1, tile.gv_slope);
+  });
+}
+
 template <int C_OUT>
 __global__ void __launch_bounds__(128, 2)
     mixed_weights_32_fp32_kernel(WeightGradients pack, int64_t E) {
   constexpr int H = 32;
   using G = GradientTile<H, C_OUT, true>;
-  constexpr int N_G4 = G::groups;
   constexpr int T_E = G::rows;
   if (pack.pair_count) {
     E = *pack.pair_count;
@@ -69,46 +134,8 @@ __global__ void __launch_bounds__(128, 2)
   constexpr int W1_F4 = W1_STRIDE / 4;
   constexpr int W2_STRIDE = G::output_stride;
 
-  constexpr size_t OFF_H1 = 0;
-  constexpr size_t OFF_DH1 = OFF_H1 + N_G4 * H * sizeof(float4);
-  constexpr size_t OFF_GV_T = OFF_DH1 + N_G4 * H * sizeof(float4);
-  constexpr size_t OFF_GV_H = OFF_GV_T + N_G4 * (2 * H) * sizeof(float4);
-  constexpr size_t OFF_DH2 = OFF_GV_T;
-  constexpr size_t OFF_GY = OFF_DH2 + N_G4 * H * sizeof(float4);
-
-  extern __shared__ unsigned char smem_raw[];
-  auto s_h1 = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_H1)[idx];
-  };
-  auto s_dh1 = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_DH1)[idx];
-  };
-  auto s_gv_t = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_GV_T)[idx];
-  };
-  auto s_gv_h = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_GV_H)[idx];
-  };
-  auto s_dh2 = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_DH2)[idx];
-  };
-  // The output projection and layer-2 adjoints have disjoint lifetimes.
-  float4* s_h2 = reinterpret_cast<float4*>(smem_raw + OFF_GV_H);
-  float4* s_primal = s_h2 + N_G4 * H;
-  auto s_gy = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_GY)[idx];
-  };
-  auto s_b_re = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_H1)[idx];
-  };
-  auto s_db_re = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_DH1)[idx];
-  };
-  const auto* s_w1 = reinterpret_cast<const float*>(smem_raw + G::w1);
-  const auto* s_w0 = reinterpret_cast<const float*>(smem_raw + G::w0);
-  const auto* s_w2 = reinterpret_cast<const float*>(smem_raw + G::w2);
-  const auto* s_c = reinterpret_cast<const float*>(smem_raw + G::centers);
-  G::stage(pack.br[blockIdx.y], smem_raw);
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  const G tile(pack.br[blockIdx.y], smem_raw);
 
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -117,7 +144,7 @@ __global__ void __launch_bounds__(128, 2)
   const int g0 = warp_id * 2;
   const int g1 = g0 + 1;
 
-  const float4* sw1_f4 = reinterpret_cast<const float4*>(s_w1);
+  const float4* sw1_f4 = reinterpret_cast<const float4*>(tile.hidden);
 
   float acc_w0[4][2]{};
   float acc_w1[8][H / 16]{};
@@ -132,38 +159,12 @@ __global__ void __launch_bounds__(128, 2)
     const bool full_tile = (valid_te == T_E);
     const int64_t e_base = tile_base + warp_id * 8;
 
-    // Step 1: Dual RBF into warp's own s_h1 / s_dh1 slice (zero cross-warp
-    // sync).
     if (e_base < E) {
-      const float* __restrict__ x = pack.br[blockIdx.y].x;
-      const float coeff = pack.br[blockIdx.y].coeff;
-      const float x_in =
-          (lane < 8 && (e_base + lane) < E) ? x[e_base + lane] : 0.0f;
-      const float p_in = 1.f;
-      const float ck = s_c[lane16];
-      float bv[4], dbv[4];
-#pragma unroll
-      for (int m = 0; m < 4; ++m) {
-        const int idx = half * 4 + m;
-        const float xe = __shfl_sync(FULL_MASK, x_in, idx);
-        const float pe = __shfl_sync(FULL_MASK, p_in, idx);
-        if (e_base + idx < E) {
-          const float d = xe - ck;
-          const float b = expf(coeff * d * d);
-          bv[m] = b;
-          dbv[m] = pe * (2.0f * coeff * d * b);
-        } else {
-          bv[m] = 0.0f;
-          dbv[m] = 0.0f;
-        }
-      }
-      s_h1((g0 + half) * H + lane16) = make_float4(bv[0], bv[1], bv[2], bv[3]);
-      s_dh1((g0 + half) * H + lane16) =
-          make_float4(dbv[0], dbv[1], dbv[2], dbv[3]);
+      load_gaussians<H, H>(pack.br[blockIdx.y], tile, g0, e_base, E);
     }
     __syncwarp();
 
-    // Step 2: Dual Layer 1 forward.
+    // Evaluate first-layer values and slopes.
     float4 g1_0 = make_float4(0, 0, 0, 0), v1_0 = make_float4(0, 0, 0, 0);
     float4 dg1_0 = make_float4(0, 0, 0, 0), dv1_0 = make_float4(0, 0, 0, 0);
     float4 g1_1 = make_float4(0, 0, 0, 0), v1_1 = make_float4(0, 0, 0, 0);
@@ -171,12 +172,12 @@ __global__ void __launch_bounds__(128, 2)
     if (e_base < E) {
 #pragma unroll 4
       for (int k = 0; k < N_RBF; ++k) {
-        const float4 b0 = s_h1(g0 * H + k);
-        const float4 b1 = s_h1(g1 * H + k);
-        const float4 db0 = s_dh1(g0 * H + k);
-        const float4 db1 = s_dh1(g1 * H + k);
-        const float wg = s_w0[k * W0_STRIDE + lane];
-        const float wv = s_w0[k * W0_STRIDE + H + lane];
+        const float4 b0 = tile.h1[g0 * H + k];
+        const float4 b1 = tile.h1[g1 * H + k];
+        const float4 db0 = tile.dh1[g0 * H + k];
+        const float4 db1 = tile.dh1[g1 * H + k];
+        const float wg = tile.up[k * W0_STRIDE + lane];
+        const float wv = tile.up[k * W0_STRIDE + H + lane];
         g1_0.x += b0.x * wg;
         g1_0.y += b0.y * wg;
         g1_0.z += b0.z * wg;
@@ -217,14 +218,14 @@ __global__ void __launch_bounds__(128, 2)
       float4 h0, dh0, h1, dh1;
       swiglu_d012_cache_f4(g1_0, v1_0, dg1_0, dv1_0, h0, dh0);
       swiglu_d012_cache_f4(g1_1, v1_1, dg1_1, dv1_1, h1, dh1);
-      s_h1(g0 * H + lane) = h0;
-      s_dh1(g0 * H + lane) = dh0;
-      s_h1(g1 * H + lane) = h1;
-      s_dh1(g1 * H + lane) = dh1;
+      tile.h1[g0 * H + lane] = h0;
+      tile.dh1[g0 * H + lane] = dh0;
+      tile.h1[g1 * H + lane] = h1;
+      tile.dh1[g1 * H + lane] = dh1;
     }
     __syncwarp();
 
-    // Step 3: Dual Layer 2 forward.
+    // Evaluate second-layer values and slopes.
     float4 g2_0 = make_float4(0, 0, 0, 0), v2_0 = make_float4(0, 0, 0, 0);
     float4 dg2_0 = make_float4(0, 0, 0, 0), dv2_0 = make_float4(0, 0, 0, 0);
     float4 g2_1 = make_float4(0, 0, 0, 0), v2_1 = make_float4(0, 0, 0, 0);
@@ -232,12 +233,12 @@ __global__ void __launch_bounds__(128, 2)
     if (e_base < E) {
 #pragma unroll 8
       for (int i = 0; i < H; ++i) {
-        const float4 h0 = s_h1(g0 * H + i);
-        const float4 h1 = s_h1(g1 * H + i);
-        const float4 dh0 = s_dh1(g0 * H + i);
-        const float4 dh1 = s_dh1(g1 * H + i);
-        const float wg = s_w1[i * W1_STRIDE + lane];
-        const float wv = s_w1[i * W1_STRIDE + H + lane];
+        const float4 h0 = tile.h1[g0 * H + i];
+        const float4 h1 = tile.h1[g1 * H + i];
+        const float4 dh0 = tile.dh1[g0 * H + i];
+        const float4 dh1 = tile.dh1[g1 * H + i];
+        const float wg = tile.hidden[i * W1_STRIDE + lane];
+        const float wv = tile.hidden[i * W1_STRIDE + H + lane];
         g2_0.x += h0.x * wg;
         g2_0.y += h0.y * wg;
         g2_0.z += h0.z * wg;
@@ -275,41 +276,40 @@ __global__ void __launch_bounds__(128, 2)
       swiglu_d012_cache_f4(g2_0, v2_0, dg2_0, dv2_0, u0, dh2_0);
       swiglu_d012_cache_f4(g2_1, v2_1, dg2_1, dv2_1, u1, dh2_1);
 
-      s_h2[g0 * H + lane] = u0;
-      s_h2[g1 * H + lane] = u1;
+      tile.h2[g0 * H + lane] = u0;
+      tile.h2[g1 * H + lane] = u1;
 
-      s_dh2(g0 * H + lane) = dh2_0;
-      s_dh2(g1 * H + lane) = dh2_1;
+      tile.dh2[g0 * H + lane] = dh2_0;
+      tile.dh2[g1 * H + lane] = dh2_1;
     }
     __syncwarp();
 
-    // Step 4: Read the two output adjoints or emit the JVP for a force VJP.
-
+    // Load the adjoints of the projected values and unit slopes.
     const int g = g0 + half;
     if (lane16 < C_OUT) {
       const auto& br = pack.br[blockIdx.y];
       const int64_t e = tile_base + 4 * g;
-      s_gy(g * C_OUT + lane16) =
+      tile.gy[g * C_OUT + lane16] =
           load_adjoints<C_OUT>(br.slope_grad, e, lane16, E);
-      s_primal[g * C_OUT + lane16] =
+      tile.primal[g * C_OUT + lane16] =
           load_adjoints<C_OUT>(br.value_grad, e, lane16, E);
     }
 
     __syncthreads();
 
-    // Stage A1: Accumulate dW2 + compute hat_h2.
+    // Accumulate dW2 and propagate the output adjoint to h2.
 
-    dual_projection_grad<H, C_OUT>(acc_w2, s_h2, &s_dh2(0), s_primal, &s_gy(0),
-                                   valid_g4);
+    dual_projection_grad<H, C_OUT>(acc_w2, tile.h2, tile.dh2, tile.primal,
+                                   tile.gy, valid_g4);
 
     float4 th2_0 = make_float4(0, 0, 0, 0), th2_1 = make_float4(0, 0, 0, 0);
     float4 hh2_0 = make_float4(0, 0, 0, 0), hh2_1 = make_float4(0, 0, 0, 0);
     if (e_base < E) {
 #pragma unroll
       for (int c = 0; c < C_OUT; ++c) {
-        const float4 gy0 = s_gy(g0 * C_OUT + c);
-        const float4 gy1 = s_gy(g1 * C_OUT + c);
-        const float w = s_w2[lane * W2_STRIDE + c];
+        const float4 gy0 = tile.gy[g0 * C_OUT + c];
+        const float4 gy1 = tile.gy[g1 * C_OUT + c];
+        const float w = tile.down[lane * W2_STRIDE + c];
         hh2_0.x += gy0.x * w;
         hh2_0.y += gy0.y * w;
         hh2_0.z += gy0.z * w;
@@ -319,8 +319,8 @@ __global__ void __launch_bounds__(128, 2)
         hh2_1.z += gy1.z * w;
         hh2_1.w += gy1.w * w;
 
-        const float4 gp0 = s_primal[g0 * C_OUT + c];
-        const float4 gp1 = s_primal[g1 * C_OUT + c];
+        const float4 gp0 = tile.primal[g0 * C_OUT + c];
+        const float4 gp1 = tile.primal[g1 * C_OUT + c];
         th2_0.x += gp0.x * w;
         th2_0.y += gp0.y * w;
         th2_0.z += gp0.z * w;
@@ -333,73 +333,22 @@ __global__ void __launch_bounds__(128, 2)
     }
     __syncthreads();
 
-    // Step 5: Layer 2 SwiGLU reverse.
+    // Propagate the second SwiGLU adjoint.
     if (e_base < E) {
-      s_gv_t(g0 * (2 * H) + lane) = fma4(th2_0, g2_0, hh2_0, dg2_0);
-      s_gv_t(g1 * (2 * H) + lane) = fma4(th2_1, g2_1, hh2_1, dg2_1);
-      s_gv_t(g0 * (2 * H) + H + lane) = fma4(th2_0, v2_0, hh2_0, dv2_0);
-      s_gv_t(g1 * (2 * H) + H + lane) = fma4(th2_1, v2_1, hh2_1, dv2_1);
-      s_gv_h(g0 * (2 * H) + lane) = mul4(hh2_0, g2_0);
-      s_gv_h(g1 * (2 * H) + lane) = mul4(hh2_1, g2_1);
-      s_gv_h(g0 * (2 * H) + H + lane) = mul4(hh2_0, v2_0);
-      s_gv_h(g1 * (2 * H) + H + lane) = mul4(hh2_1, v2_1);
+      tile.gv[g0 * (2 * H) + lane] = fma4(th2_0, g2_0, hh2_0, dg2_0);
+      tile.gv[g1 * (2 * H) + lane] = fma4(th2_1, g2_1, hh2_1, dg2_1);
+      tile.gv[g0 * (2 * H) + H + lane] = fma4(th2_0, v2_0, hh2_0, dv2_0);
+      tile.gv[g1 * (2 * H) + H + lane] = fma4(th2_1, v2_1, hh2_1, dv2_1);
+      tile.gv_slope[g0 * (2 * H) + lane] = mul4(hh2_0, g2_0);
+      tile.gv_slope[g1 * (2 * H) + lane] = mul4(hh2_1, g2_1);
+      tile.gv_slope[g0 * (2 * H) + H + lane] = mul4(hh2_0, v2_0);
+      tile.gv_slope[g1 * (2 * H) + H + lane] = mul4(hh2_1, v2_1);
     }
     __syncthreads();
 
-    // Stage A2: Wavefront-balanced dW1 (R=8, C=2).
-    {
-      const int row_base = warp_id * 8;
-      if (full_tile) {
-#pragma unroll 2
-        for (int g = 0; g < N_G4; ++g) {
-          const float4 gvt0 = s_gv_t(g * (2 * H) + lane);
-          const float4 gvt1 = s_gv_t(g * (2 * H) + 32 + lane);
-#pragma unroll
-          for (int r = 0; r < 8; ++r) {
-            const float4 hr = s_h1(g * H + row_base + r);
-            acc_w1[r][0] +=
-                hr.x * gvt0.x + hr.y * gvt0.y + hr.z * gvt0.z + hr.w * gvt0.w;
-            acc_w1[r][1] +=
-                hr.x * gvt1.x + hr.y * gvt1.y + hr.z * gvt1.z + hr.w * gvt1.w;
-          }
-          const float4 gvh0 = s_gv_h(g * (2 * H) + lane);
-          const float4 gvh1 = s_gv_h(g * (2 * H) + 32 + lane);
-#pragma unroll
-          for (int r = 0; r < 8; ++r) {
-            const float4 dhr = s_dh1(g * H + row_base + r);
-            acc_w1[r][0] += dhr.x * gvh0.x + dhr.y * gvh0.y + dhr.z * gvh0.z +
-                            dhr.w * gvh0.w;
-            acc_w1[r][1] += dhr.x * gvh1.x + dhr.y * gvh1.y + dhr.z * gvh1.z +
-                            dhr.w * gvh1.w;
-          }
-        }
-      } else {
-        for (int g = 0; g < valid_g4; ++g) {
-          const float4 gvt0 = s_gv_t(g * (2 * H) + lane);
-          const float4 gvt1 = s_gv_t(g * (2 * H) + 32 + lane);
-#pragma unroll
-          for (int r = 0; r < 8; ++r) {
-            const float4 hr = s_h1(g * H + row_base + r);
-            acc_w1[r][0] +=
-                hr.x * gvt0.x + hr.y * gvt0.y + hr.z * gvt0.z + hr.w * gvt0.w;
-            acc_w1[r][1] +=
-                hr.x * gvt1.x + hr.y * gvt1.y + hr.z * gvt1.z + hr.w * gvt1.w;
-          }
-          const float4 gvh0 = s_gv_h(g * (2 * H) + lane);
-          const float4 gvh1 = s_gv_h(g * (2 * H) + 32 + lane);
-#pragma unroll
-          for (int r = 0; r < 8; ++r) {
-            const float4 dhr = s_dh1(g * H + row_base + r);
-            acc_w1[r][0] += dhr.x * gvh0.x + dhr.y * gvh0.y + dhr.z * gvh0.z +
-                            dhr.w * gvh0.w;
-            acc_w1[r][1] += dhr.x * gvh1.x + dhr.y * gvh1.y + dhr.z * gvh1.z +
-                            dhr.w * gvh1.w;
-          }
-        }
-      }
-    }
+    narrow_gradient<H>(tile, acc_w1, full_tile, valid_g4);
 
-    // Step 6: Layer 2 Linear reverse with float4 sw1_f4 loads.
+    // Propagate layer 2 adjoints using float4 weight loads.
     float4 th1_0 = make_float4(0, 0, 0, 0), hh1_0 = make_float4(0, 0, 0, 0);
     float4 th1_1 = make_float4(0, 0, 0, 0), hh1_1 = make_float4(0, 0, 0, 0);
     if (e_base < E) {
@@ -407,23 +356,23 @@ __global__ void __launch_bounds__(128, 2)
 #pragma unroll 8
       for (int j4 = 0; j4 < 16; ++j4) {
         const int j = j4 * 4;
-        const float4 t0a = s_gv_t(g0 * (2 * H) + j + 0);
-        const float4 t0b = s_gv_t(g0 * (2 * H) + j + 1);
-        const float4 t0c = s_gv_t(g0 * (2 * H) + j + 2);
-        const float4 t0d = s_gv_t(g0 * (2 * H) + j + 3);
-        const float4 h0a = s_gv_h(g0 * (2 * H) + j + 0);
-        const float4 h0b = s_gv_h(g0 * (2 * H) + j + 1);
-        const float4 h0c = s_gv_h(g0 * (2 * H) + j + 2);
-        const float4 h0d = s_gv_h(g0 * (2 * H) + j + 3);
-        const float4 t1a = s_gv_t(g1 * (2 * H) + j + 0);
-        const float4 t1b = s_gv_t(g1 * (2 * H) + j + 1);
-        const float4 t1c = s_gv_t(g1 * (2 * H) + j + 2);
-        const float4 t1d = s_gv_t(g1 * (2 * H) + j + 3);
-        const float4 h1a = s_gv_h(g1 * (2 * H) + j + 0);
-        const float4 h1b = s_gv_h(g1 * (2 * H) + j + 1);
-        const float4 h1c = s_gv_h(g1 * (2 * H) + j + 2);
-        const float4 h1d = s_gv_h(g1 * (2 * H) + j + 3);
-        float4 nw;
+        const float4 t0a = tile.gv[g0 * (2 * H) + j + 0];
+        const float4 t0b = tile.gv[g0 * (2 * H) + j + 1];
+        const float4 t0c = tile.gv[g0 * (2 * H) + j + 2];
+        const float4 t0d = tile.gv[g0 * (2 * H) + j + 3];
+        const float4 h0a = tile.gv_slope[g0 * (2 * H) + j + 0];
+        const float4 h0b = tile.gv_slope[g0 * (2 * H) + j + 1];
+        const float4 h0c = tile.gv_slope[g0 * (2 * H) + j + 2];
+        const float4 h0d = tile.gv_slope[g0 * (2 * H) + j + 3];
+        const float4 t1a = tile.gv[g1 * (2 * H) + j + 0];
+        const float4 t1b = tile.gv[g1 * (2 * H) + j + 1];
+        const float4 t1c = tile.gv[g1 * (2 * H) + j + 2];
+        const float4 t1d = tile.gv[g1 * (2 * H) + j + 3];
+        const float4 h1a = tile.gv_slope[g1 * (2 * H) + j + 0];
+        const float4 h1b = tile.gv_slope[g1 * (2 * H) + j + 1];
+        const float4 h1c = tile.gv_slope[g1 * (2 * H) + j + 2];
+        const float4 h1d = tile.gv_slope[g1 * (2 * H) + j + 3];
+        float4 nw = w;
         if (j4 + 1 < 16) {
           nw = sw1_f4[lane * W1_F4 + j4 + 1];
         }
@@ -448,103 +397,21 @@ __global__ void __launch_bounds__(128, 2)
     }
     __syncthreads();
 
-    // Recompute Gaussian values and slopes for the first weight gradient.
-    float4 bd1_loc = make_float4(0, 0, 0, 0);
-    float4 pbd2_loc = make_float4(0, 0, 0, 0);
+    // The first weight gradient reuses the expired hidden planes.
     if (e_base < E) {
-      const float* __restrict__ x = pack.br[blockIdx.y].x;
-      const float coeff = pack.br[blockIdx.y].coeff;
-      const float x_in =
-          (lane < 8 && (e_base + lane) < E) ? x[e_base + lane] : 0.0f;
-      const float p_in = 1.f;
-      const float ck = s_c[lane16];
-      float bv[4], dbv[4];
-#pragma unroll
-      for (int m = 0; m < 4; ++m) {
-        const int idx = half * 4 + m;
-        const float xe = __shfl_sync(FULL_MASK, x_in, idx);
-        const float pe = __shfl_sync(FULL_MASK, p_in, idx);
-        if (e_base + idx < E) {
-          const float d = xe - ck;
-          const float b = expf(coeff * d * d);
-          const float two_a_d = 2.0f * coeff * d;
-          const float bd = two_a_d * b;
-          bv[m] = b;
-          dbv[m] = pe * bd;
-
-        } else {
-          bv[m] = 0.0f;
-          dbv[m] = 0.0f;
-        }
-      }
-      s_b_re((g0 + half) * N_RBF + lane16) =
-          make_float4(bv[0], bv[1], bv[2], bv[3]);
-      s_db_re((g0 + half) * N_RBF + lane16) =
-          make_float4(dbv[0], dbv[1], dbv[2], dbv[3]);
-
-      s_gv_t(g0 * (2 * H) + lane) = fma4(th1_0, g1_0, hh1_0, dg1_0);
-      s_gv_t(g1 * (2 * H) + lane) = fma4(th1_1, g1_1, hh1_1, dg1_1);
-      s_gv_t(g0 * (2 * H) + H + lane) = fma4(th1_0, v1_0, hh1_0, dv1_0);
-      s_gv_t(g1 * (2 * H) + H + lane) = fma4(th1_1, v1_1, hh1_1, dv1_1);
-      s_gv_h(g0 * (2 * H) + lane) = mul4(hh1_0, g1_0);
-      s_gv_h(g1 * (2 * H) + lane) = mul4(hh1_1, g1_1);
-      s_gv_h(g0 * (2 * H) + H + lane) = mul4(hh1_0, v1_0);
-      s_gv_h(g1 * (2 * H) + H + lane) = mul4(hh1_1, v1_1);
+      load_gaussians<H, N_RBF>(pack.br[blockIdx.y], tile, g0, e_base, E);
+      tile.gv[g0 * (2 * H) + lane] = fma4(th1_0, g1_0, hh1_0, dg1_0);
+      tile.gv[g1 * (2 * H) + lane] = fma4(th1_1, g1_1, hh1_1, dg1_1);
+      tile.gv[g0 * (2 * H) + H + lane] = fma4(th1_0, v1_0, hh1_0, dv1_0);
+      tile.gv[g1 * (2 * H) + H + lane] = fma4(th1_1, v1_1, hh1_1, dv1_1);
+      tile.gv_slope[g0 * (2 * H) + lane] = mul4(hh1_0, g1_0);
+      tile.gv_slope[g1 * (2 * H) + lane] = mul4(hh1_1, g1_1);
+      tile.gv_slope[g0 * (2 * H) + H + lane] = mul4(hh1_0, v1_0);
+      tile.gv_slope[g1 * (2 * H) + H + lane] = mul4(hh1_1, v1_1);
     }
     __syncthreads();
 
-    // Wavefront-balanced dW0 (R=4, C=2).
-    {
-      const int row_base = warp_id * 4;
-      if (full_tile) {
-#pragma unroll 2
-        for (int g = 0; g < N_G4; ++g) {
-          const float4 gvt0 = s_gv_t(g * (2 * H) + lane);
-          const float4 gvt1 = s_gv_t(g * (2 * H) + 32 + lane);
-#pragma unroll
-          for (int r = 0; r < 4; ++r) {
-            const float4 br = s_b_re(g * N_RBF + row_base + r);
-            acc_w0[r][0] +=
-                br.x * gvt0.x + br.y * gvt0.y + br.z * gvt0.z + br.w * gvt0.w;
-            acc_w0[r][1] +=
-                br.x * gvt1.x + br.y * gvt1.y + br.z * gvt1.z + br.w * gvt1.w;
-          }
-          const float4 gvh0 = s_gv_h(g * (2 * H) + lane);
-          const float4 gvh1 = s_gv_h(g * (2 * H) + 32 + lane);
-#pragma unroll
-          for (int r = 0; r < 4; ++r) {
-            const float4 dbr = s_db_re(g * N_RBF + row_base + r);
-            acc_w0[r][0] += dbr.x * gvh0.x + dbr.y * gvh0.y + dbr.z * gvh0.z +
-                            dbr.w * gvh0.w;
-            acc_w0[r][1] += dbr.x * gvh1.x + dbr.y * gvh1.y + dbr.z * gvh1.z +
-                            dbr.w * gvh1.w;
-          }
-        }
-      } else {
-        for (int g = 0; g < valid_g4; ++g) {
-          const float4 gvt0 = s_gv_t(g * (2 * H) + lane);
-          const float4 gvt1 = s_gv_t(g * (2 * H) + 32 + lane);
-#pragma unroll
-          for (int r = 0; r < 4; ++r) {
-            const float4 br = s_b_re(g * N_RBF + row_base + r);
-            acc_w0[r][0] +=
-                br.x * gvt0.x + br.y * gvt0.y + br.z * gvt0.z + br.w * gvt0.w;
-            acc_w0[r][1] +=
-                br.x * gvt1.x + br.y * gvt1.y + br.z * gvt1.z + br.w * gvt1.w;
-          }
-          const float4 gvh0 = s_gv_h(g * (2 * H) + lane);
-          const float4 gvh1 = s_gv_h(g * (2 * H) + 32 + lane);
-#pragma unroll
-          for (int r = 0; r < 4; ++r) {
-            const float4 dbr = s_db_re(g * N_RBF + row_base + r);
-            acc_w0[r][0] += dbr.x * gvh0.x + dbr.y * gvh0.y + dbr.z * gvh0.z +
-                            dbr.w * gvh0.w;
-            acc_w0[r][1] += dbr.x * gvh1.x + dbr.y * gvh1.y + dbr.z * gvh1.z +
-                            dbr.w * gvh1.w;
-          }
-        }
-      }
-    }
+    narrow_gradient<N_RBF>(tile, acc_w0, full_tile, valid_g4);
     __syncthreads();
   }
 
@@ -571,56 +438,16 @@ __global__ void __launch_bounds__(256, 1)
   constexpr int W1_F4 = W1_STRIDE / 4;
   constexpr int W2_STRIDE = G::output_stride;
 
-  constexpr size_t OFF_H1 = 0;
-  constexpr size_t OFF_DH1 = OFF_H1 + N_GRPS * H * sizeof(float4);
-  constexpr size_t OFF_GV_T = OFF_DH1 + N_GRPS * H * sizeof(float4);
-  constexpr size_t OFF_GV_H = OFF_GV_T + N_GRPS * (2 * H) * sizeof(float4);
-  constexpr size_t OFF_DH2 = OFF_GV_T;
-  constexpr size_t OFF_GY = OFF_DH2 + N_GRPS * H * sizeof(float4);
-
-  extern __shared__ unsigned char smem_raw[];
-  auto s_h1 = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_H1)[idx];
-  };
-  auto s_dh1 = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_DH1)[idx];
-  };
-  auto s_gv_t = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_GV_T)[idx];
-  };
-  auto s_gv_h = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_GV_H)[idx];
-  };
-  auto s_dh2 = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_DH2)[idx];
-  };
-  // The output projection and layer-2 adjoints have disjoint lifetimes.
-  float4* s_h2 = reinterpret_cast<float4*>(smem_raw + OFF_GV_H);
-  float4* s_primal = s_h2 + N_GRPS * H;
-  auto s_gy = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_GY)[idx];
-  };
-  auto s_b_re = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_H1)[idx];
-  };
-  auto s_db_re = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_DH1)[idx];
-  };
-  const auto* s_w1 = reinterpret_cast<const float*>(smem_raw + G::w1);
-  const auto* s_w0 = reinterpret_cast<const float*>(smem_raw + G::w0);
-  const auto* s_w2 = reinterpret_cast<const float*>(smem_raw + G::w2);
-  const auto* s_c = reinterpret_cast<const float*>(smem_raw + G::centers);
-  G::stage(pack.br[blockIdx.y], smem_raw);
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  const G tile(pack.br[blockIdx.y], smem_raw);
 
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  const int lane16 = lane & 15;
-  const int half = lane >> 4;
   const int grp = warp_id;
   const int n0 = lane;
   const int n1 = lane + 32;
 
-  const float4* sw1_f4 = reinterpret_cast<const float4*>(s_w1);
+  const float4* sw1_f4 = reinterpret_cast<const float4*>(tile.hidden);
 
   float acc_w0[4][2]{};
   float acc_w1[8][H / 16]{};
@@ -635,63 +462,34 @@ __global__ void __launch_bounds__(256, 1)
     const bool full_tile = (valid_te == T_E);
     const int64_t g_e0 = tile_base + grp * 4;
 
-    // Step 1: Parallel 32-lane dual RBF into warp's own s_h1 / s_dh1 slice.
     if (g_e0 < E) {
-      const float* __restrict__ x = pack.br[blockIdx.y].x;
-      const float coeff = pack.br[blockIdx.y].coeff;
-      const float x_in =
-          (lane < 4 && (g_e0 + lane) < E) ? x[g_e0 + lane] : 0.0f;
-      const float p_in = 1.f;
-      const float ck = s_c[lane16];
-      const float x0 = __shfl_sync(FULL_MASK, x_in, half * 2);
-      const float x1 = __shfl_sync(FULL_MASK, x_in, half * 2 + 1);
-      const float p0 = __shfl_sync(FULL_MASK, p_in, half * 2);
-      const float p1 = __shfl_sync(FULL_MASK, p_in, half * 2 + 1);
-      float b0 = 0.0f, b1 = 0.0f, db0 = 0.0f, db1 = 0.0f;
-      if (g_e0 + half * 2 < E) {
-        const float d = x0 - ck;
-        b0 = expf(coeff * d * d);
-        db0 = p0 * (2.0f * coeff * d * b0);
-      }
-      if (g_e0 + half * 2 + 1 < E) {
-        const float d = x1 - ck;
-        b1 = expf(coeff * d * d);
-        db1 = p1 * (2.0f * coeff * d * b1);
-      }
-      const float b2 = __shfl_xor_sync(FULL_MASK, b0, 16);
-      const float b3 = __shfl_xor_sync(FULL_MASK, b1, 16);
-      const float db2 = __shfl_xor_sync(FULL_MASK, db0, 16);
-      const float db3 = __shfl_xor_sync(FULL_MASK, db1, 16);
-      if (lane < 16) {
-        s_h1(grp * H + lane) = make_float4(b0, b1, b2, b3);
-        s_dh1(grp * H + lane) = make_float4(db0, db1, db2, db3);
-      }
+      load_gaussians<H, H>(pack.br[blockIdx.y], tile, grp, g_e0, E);
     }
     __syncwarp();
 
-    // Step 2: Dual Layer 1 forward (pipelined, 2 neurons/lane).
+    // Pipeline two first-layer values and slopes per lane.
     float4 g1_0 = make_float4(0, 0, 0, 0), v1_0 = make_float4(0, 0, 0, 0);
     float4 dg1_0 = make_float4(0, 0, 0, 0), dv1_0 = make_float4(0, 0, 0, 0);
     float4 g1_1 = make_float4(0, 0, 0, 0), v1_1 = make_float4(0, 0, 0, 0);
     float4 dg1_1 = make_float4(0, 0, 0, 0), dv1_1 = make_float4(0, 0, 0, 0);
     if (g_e0 < E) {
-      float4 bv = s_h1(grp * H + 0);
-      float4 dbv = s_dh1(grp * H + 0);
-      float wg0 = s_w0[0 * W0_STRIDE + n0];
-      float wg1 = s_w0[0 * W0_STRIDE + n1];
-      float wv0 = s_w0[0 * W0_STRIDE + H + n0];
-      float wv1 = s_w0[0 * W0_STRIDE + H + n1];
+      float4 bv = tile.h1[grp * H + 0];
+      float4 dbv = tile.dh1[grp * H + 0];
+      float wg0 = tile.up[0 * W0_STRIDE + n0];
+      float wg1 = tile.up[0 * W0_STRIDE + n1];
+      float wv0 = tile.up[0 * W0_STRIDE + H + n0];
+      float wv1 = tile.up[0 * W0_STRIDE + H + n1];
 #pragma unroll 2
       for (int k = 0; k < N_RBF; ++k) {
-        float4 nbv, ndbv;
-        float nwg0, nwg1, nwv0, nwv1;
+        float4 nbv = bv, ndbv = dbv;
+        float nwg0 = wg0, nwg1 = wg1, nwv0 = wv0, nwv1 = wv1;
         if (k + 1 < N_RBF) {
-          nbv = s_h1(grp * H + k + 1);
-          ndbv = s_dh1(grp * H + k + 1);
-          nwg0 = s_w0[(k + 1) * W0_STRIDE + n0];
-          nwg1 = s_w0[(k + 1) * W0_STRIDE + n1];
-          nwv0 = s_w0[(k + 1) * W0_STRIDE + H + n0];
-          nwv1 = s_w0[(k + 1) * W0_STRIDE + H + n1];
+          nbv = tile.h1[grp * H + k + 1];
+          ndbv = tile.dh1[grp * H + k + 1];
+          nwg0 = tile.up[(k + 1) * W0_STRIDE + n0];
+          nwg1 = tile.up[(k + 1) * W0_STRIDE + n1];
+          nwv0 = tile.up[(k + 1) * W0_STRIDE + H + n0];
+          nwv1 = tile.up[(k + 1) * W0_STRIDE + H + n1];
         }
         g1_0.x += bv.x * wg0;
         g1_0.y += bv.y * wg0;
@@ -739,36 +537,36 @@ __global__ void __launch_bounds__(256, 1)
       float4 h0, dh0, h1, dh1;
       swiglu_d012_cache_f4(g1_0, v1_0, dg1_0, dv1_0, h0, dh0);
       swiglu_d012_cache_f4(g1_1, v1_1, dg1_1, dv1_1, h1, dh1);
-      s_h1(grp * H + n0) = h0;
-      s_dh1(grp * H + n0) = dh0;
-      s_h1(grp * H + n1) = h1;
-      s_dh1(grp * H + n1) = dh1;
+      tile.h1[grp * H + n0] = h0;
+      tile.dh1[grp * H + n0] = dh0;
+      tile.h1[grp * H + n1] = h1;
+      tile.dh1[grp * H + n1] = dh1;
     }
     __syncwarp();
 
-    // Step 3: Dual Layer 2 forward (pipelined, 2 neurons/lane).
+    // Pipeline two second-layer values and slopes per lane.
     float4 g2_0 = make_float4(0, 0, 0, 0), v2_0 = make_float4(0, 0, 0, 0);
     float4 dg2_0 = make_float4(0, 0, 0, 0), dv2_0 = make_float4(0, 0, 0, 0);
     float4 g2_1 = make_float4(0, 0, 0, 0), v2_1 = make_float4(0, 0, 0, 0);
     float4 dg2_1 = make_float4(0, 0, 0, 0), dv2_1 = make_float4(0, 0, 0, 0);
     if (g_e0 < E) {
-      float4 hv = s_h1(grp * H + 0);
-      float4 dhv = s_dh1(grp * H + 0);
-      float wg0 = s_w1[0 * W1_STRIDE + n0];
-      float wg1 = s_w1[0 * W1_STRIDE + n1];
-      float wv0 = s_w1[0 * W1_STRIDE + H + n0];
-      float wv1 = s_w1[0 * W1_STRIDE + H + n1];
+      float4 hv = tile.h1[grp * H + 0];
+      float4 dhv = tile.dh1[grp * H + 0];
+      float wg0 = tile.hidden[0 * W1_STRIDE + n0];
+      float wg1 = tile.hidden[0 * W1_STRIDE + n1];
+      float wv0 = tile.hidden[0 * W1_STRIDE + H + n0];
+      float wv1 = tile.hidden[0 * W1_STRIDE + H + n1];
 #pragma unroll 8
       for (int i = 0; i < H; ++i) {
-        float4 nhv, ndhv;
-        float nwg0, nwg1, nwv0, nwv1;
+        float4 nhv = hv, ndhv = dhv;
+        float nwg0 = wg0, nwg1 = wg1, nwv0 = wv0, nwv1 = wv1;
         if (i + 1 < H) {
-          nhv = s_h1(grp * H + i + 1);
-          ndhv = s_dh1(grp * H + i + 1);
-          nwg0 = s_w1[(i + 1) * W1_STRIDE + n0];
-          nwg1 = s_w1[(i + 1) * W1_STRIDE + n1];
-          nwv0 = s_w1[(i + 1) * W1_STRIDE + H + n0];
-          nwv1 = s_w1[(i + 1) * W1_STRIDE + H + n1];
+          nhv = tile.h1[grp * H + i + 1];
+          ndhv = tile.dh1[grp * H + i + 1];
+          nwg0 = tile.hidden[(i + 1) * W1_STRIDE + n0];
+          nwg1 = tile.hidden[(i + 1) * W1_STRIDE + n1];
+          nwv0 = tile.hidden[(i + 1) * W1_STRIDE + H + n0];
+          nwv1 = tile.hidden[(i + 1) * W1_STRIDE + H + n1];
         }
         g2_0.x += hv.x * wg0;
         g2_0.y += hv.y * wg0;
@@ -813,40 +611,40 @@ __global__ void __launch_bounds__(256, 1)
       swiglu_d012_cache_f4(g2_0, v2_0, dg2_0, dv2_0, u0, dh2_0);
       swiglu_d012_cache_f4(g2_1, v2_1, dg2_1, dv2_1, u1, dh2_1);
 
-      s_h2[grp * H + n0] = u0;
-      s_h2[grp * H + n1] = u1;
+      tile.h2[grp * H + n0] = u0;
+      tile.h2[grp * H + n1] = u1;
 
-      s_dh2(grp * H + n0) = dh2_0;
-      s_dh2(grp * H + n1) = dh2_1;
+      tile.dh2[grp * H + n0] = dh2_0;
+      tile.dh2[grp * H + n1] = dh2_1;
     }
     __syncwarp();
 
-    // Step 4: Read the two output adjoints or emit the JVP for a force VJP.
-
+    // Load the adjoints of the projected values and unit slopes.
     const int g = grp;
     if (lane < C_OUT) {
       const auto& br = pack.br[blockIdx.y];
       const int64_t e = tile_base + 4 * g;
-      s_gy(g * C_OUT + lane) = load_adjoints<C_OUT>(br.slope_grad, e, lane, E);
-      s_primal[g * C_OUT + lane] =
+      tile.gy[g * C_OUT + lane] =
+          load_adjoints<C_OUT>(br.slope_grad, e, lane, E);
+      tile.primal[g * C_OUT + lane] =
           load_adjoints<C_OUT>(br.value_grad, e, lane, E);
     }
 
     __syncthreads();
 
-    // Stage A1: Split-K dW2 (C_OUT <= 16) or full-lane dW2 + hat_h2.
+    // Split the dW2 reduction for up to 16 output channels.
 
-    dual_projection_grad<H, C_OUT>(acc_w2, s_h2, &s_dh2(0), s_primal, &s_gy(0),
-                                   valid_grps);
+    dual_projection_grad<H, C_OUT>(acc_w2, tile.h2, tile.dh2, tile.primal,
+                                   tile.gy, valid_grps);
 
     float4 th2_0 = make_float4(0, 0, 0, 0), th2_1 = make_float4(0, 0, 0, 0);
     float4 hh2_0 = make_float4(0, 0, 0, 0), hh2_1 = make_float4(0, 0, 0, 0);
     if (g_e0 < E) {
 #pragma unroll 2
       for (int c = 0; c < C_OUT; ++c) {
-        const float4 gy4 = s_gy(grp * C_OUT + c);
-        const float w0 = s_w2[n0 * W2_STRIDE + c];
-        const float w1 = s_w2[n1 * W2_STRIDE + c];
+        const float4 gy4 = tile.gy[grp * C_OUT + c];
+        const float w0 = tile.down[n0 * W2_STRIDE + c];
+        const float w1 = tile.down[n1 * W2_STRIDE + c];
         hh2_0.x += gy4.x * w0;
         hh2_0.y += gy4.y * w0;
         hh2_0.z += gy4.z * w0;
@@ -856,7 +654,7 @@ __global__ void __launch_bounds__(256, 1)
         hh2_1.z += gy4.z * w1;
         hh2_1.w += gy4.w * w1;
 
-        const float4 gp4 = s_primal[grp * C_OUT + c];
+        const float4 gp4 = tile.primal[grp * C_OUT + c];
         th2_0.x += gp4.x * w0;
         th2_0.y += gp4.y * w0;
         th2_0.z += gp4.z * w0;
@@ -869,38 +667,38 @@ __global__ void __launch_bounds__(256, 1)
     }
     __syncthreads();
 
-    // Step 5: Layer 2 SwiGLU reverse.
+    // Propagate the second SwiGLU adjoint.
     if (g_e0 < E) {
-      s_gv_t(grp * (2 * H) + n0) = fma4(th2_0, g2_0, hh2_0, dg2_0);
-      s_gv_t(grp * (2 * H) + n1) = fma4(th2_1, g2_1, hh2_1, dg2_1);
-      s_gv_t(grp * (2 * H) + H + n0) = fma4(th2_0, v2_0, hh2_0, dv2_0);
-      s_gv_t(grp * (2 * H) + H + n1) = fma4(th2_1, v2_1, hh2_1, dv2_1);
-      s_gv_h(grp * (2 * H) + n0) = mul4(hh2_0, g2_0);
-      s_gv_h(grp * (2 * H) + n1) = mul4(hh2_1, g2_1);
-      s_gv_h(grp * (2 * H) + H + n0) = mul4(hh2_0, v2_0);
-      s_gv_h(grp * (2 * H) + H + n1) = mul4(hh2_1, v2_1);
+      tile.gv[grp * (2 * H) + n0] = fma4(th2_0, g2_0, hh2_0, dg2_0);
+      tile.gv[grp * (2 * H) + n1] = fma4(th2_1, g2_1, hh2_1, dg2_1);
+      tile.gv[grp * (2 * H) + H + n0] = fma4(th2_0, v2_0, hh2_0, dv2_0);
+      tile.gv[grp * (2 * H) + H + n1] = fma4(th2_1, v2_1, hh2_1, dv2_1);
+      tile.gv_slope[grp * (2 * H) + n0] = mul4(hh2_0, g2_0);
+      tile.gv_slope[grp * (2 * H) + n1] = mul4(hh2_1, g2_1);
+      tile.gv_slope[grp * (2 * H) + H + n0] = mul4(hh2_0, v2_0);
+      tile.gv_slope[grp * (2 * H) + H + n1] = mul4(hh2_1, v2_1);
     }
     __syncthreads();
 
-    // Stage A2: C-pipelined wavefront-balanced dW1 (R=8, C=4).
+    // Pipeline the columns of an 8-by-4 tile of dW1.
     {
       const int row_base = warp_id * 8;
       if (full_tile) {
-        float4 gvt_cur = s_gv_t(0 * (2 * H) + lane);
+        float4 gvt_cur = tile.gv[0 * (2 * H) + lane];
 #pragma unroll 2
         for (int g = 0; g < N_GRPS; ++g) {
           float4 hr[8];
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
-            hr[r] = s_h1(g * H + row_base + r);
+            hr[r] = tile.h1[g * H + row_base + r];
           }
 #pragma unroll
           for (int c = 0; c < 4; ++c) {
             float4 gvt_nxt;
             if (c + 1 < 4) {
-              gvt_nxt = s_gv_t(g * (2 * H) + (c + 1) * WARP_SIZE + lane);
+              gvt_nxt = tile.gv[g * (2 * H) + (c + 1) * WARP_SIZE + lane];
             } else {
-              gvt_nxt = s_gv_h(g * (2 * H) + lane);
+              gvt_nxt = tile.gv_slope[g * (2 * H) + lane];
             }
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
@@ -911,15 +709,15 @@ __global__ void __launch_bounds__(256, 1)
           }
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
-            hr[r] = s_dh1(g * H + row_base + r);
+            hr[r] = tile.dh1[g * H + row_base + r];
           }
 #pragma unroll
           for (int c = 0; c < 4; ++c) {
-            float4 gvh_nxt;
+            float4 gvh_nxt = gvt_cur;
             if (c + 1 < 4) {
-              gvh_nxt = s_gv_h(g * (2 * H) + (c + 1) * WARP_SIZE + lane);
+              gvh_nxt = tile.gv_slope[g * (2 * H) + (c + 1) * WARP_SIZE + lane];
             } else if (g + 1 < N_GRPS) {
-              gvh_nxt = s_gv_t((g + 1) * (2 * H) + lane);
+              gvh_nxt = tile.gv[(g + 1) * (2 * H) + lane];
             }
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
@@ -934,11 +732,11 @@ __global__ void __launch_bounds__(256, 1)
           float4 hr[8];
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
-            hr[r] = s_h1(g * H + row_base + r);
+            hr[r] = tile.h1[g * H + row_base + r];
           }
 #pragma unroll
           for (int c = 0; c < 4; ++c) {
-            const float4 gvt = s_gv_t(g * (2 * H) + c * WARP_SIZE + lane);
+            const float4 gvt = tile.gv[g * (2 * H) + c * WARP_SIZE + lane];
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
               acc_w1[r][c] += hr[r].x * gvt.x + hr[r].y * gvt.y +
@@ -947,11 +745,12 @@ __global__ void __launch_bounds__(256, 1)
           }
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
-            hr[r] = s_dh1(g * H + row_base + r);
+            hr[r] = tile.dh1[g * H + row_base + r];
           }
 #pragma unroll
           for (int c = 0; c < 4; ++c) {
-            const float4 gvh = s_gv_h(g * (2 * H) + c * WARP_SIZE + lane);
+            const float4 gvh =
+                tile.gv_slope[g * (2 * H) + c * WARP_SIZE + lane];
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
               acc_w1[r][c] += hr[r].x * gvh.x + hr[r].y * gvh.y +
@@ -962,23 +761,23 @@ __global__ void __launch_bounds__(256, 1)
       }
     }
 
-    // Step 6: Layer 2 Linear reverse with interleaved t/h pipeline.
+    // Interleave the value and slope adjoints of the second layer.
     float4 th1_0 = make_float4(0, 0, 0, 0), hh1_0 = make_float4(0, 0, 0, 0);
     float4 th1_1 = make_float4(0, 0, 0, 0), hh1_1 = make_float4(0, 0, 0, 0);
     if (g_e0 < E) {
-      float4 t0 = s_gv_t(grp * (2 * H) + 0);
-      float4 t1 = s_gv_t(grp * (2 * H) + 1);
-      float4 t2 = s_gv_t(grp * (2 * H) + 2);
-      float4 t3 = s_gv_t(grp * (2 * H) + 3);
+      float4 t0 = tile.gv[grp * (2 * H) + 0];
+      float4 t1 = tile.gv[grp * (2 * H) + 1];
+      float4 t2 = tile.gv[grp * (2 * H) + 2];
+      float4 t3 = tile.gv[grp * (2 * H) + 3];
       float4 w0 = sw1_f4[n0 * W1_F4 + 0];
       float4 w1 = sw1_f4[n1 * W1_F4 + 0];
 #pragma unroll 8
       for (int j4 = 0; j4 < 32; ++j4) {
         const int j = j4 * 4;
-        const float4 h0 = s_gv_h(grp * (2 * H) + j + 0);
-        const float4 h1 = s_gv_h(grp * (2 * H) + j + 1);
-        const float4 h2 = s_gv_h(grp * (2 * H) + j + 2);
-        const float4 h3 = s_gv_h(grp * (2 * H) + j + 3);
+        const float4 h0 = tile.gv_slope[grp * (2 * H) + j + 0];
+        const float4 h1 = tile.gv_slope[grp * (2 * H) + j + 1];
+        const float4 h2 = tile.gv_slope[grp * (2 * H) + j + 2];
+        const float4 h3 = tile.gv_slope[grp * (2 * H) + j + 3];
         th1_0.x += t0.x * w0.x + t1.x * w0.y + t2.x * w0.z + t3.x * w0.w;
         th1_0.y += t0.y * w0.x + t1.y * w0.y + t2.y * w0.z + t3.y * w0.w;
         th1_0.z += t0.z * w0.x + t1.z * w0.y + t2.z * w0.z + t3.z * w0.w;
@@ -987,13 +786,13 @@ __global__ void __launch_bounds__(256, 1)
         th1_1.y += t0.y * w1.x + t1.y * w1.y + t2.y * w1.z + t3.y * w1.w;
         th1_1.z += t0.z * w1.x + t1.z * w1.y + t2.z * w1.z + t3.z * w1.w;
         th1_1.w += t0.w * w1.x + t1.w * w1.y + t2.w * w1.z + t3.w * w1.w;
-        float4 nw0, nw1;
+        float4 nw0 = w0, nw1 = w1;
         if (j4 + 1 < 32) {
           const int nj = (j4 + 1) * 4;
-          t0 = s_gv_t(grp * (2 * H) + nj + 0);
-          t1 = s_gv_t(grp * (2 * H) + nj + 1);
-          t2 = s_gv_t(grp * (2 * H) + nj + 2);
-          t3 = s_gv_t(grp * (2 * H) + nj + 3);
+          t0 = tile.gv[grp * (2 * H) + nj + 0];
+          t1 = tile.gv[grp * (2 * H) + nj + 1];
+          t2 = tile.gv[grp * (2 * H) + nj + 2];
+          t3 = tile.gv[grp * (2 * H) + nj + 3];
           nw0 = sw1_f4[n0 * W1_F4 + j4 + 1];
           nw1 = sw1_f4[n1 * W1_F4 + j4 + 1];
         }
@@ -1011,52 +810,17 @@ __global__ void __launch_bounds__(256, 1)
     }
     __syncthreads();
 
-    // Recompute Gaussian values and slopes for the first weight gradient.
-    float2 bd1_loc = make_float2(0.0f, 0.0f);
-    float2 pbd2_loc = make_float2(0.0f, 0.0f);
+    // The first weight gradient reuses the expired hidden planes.
     if (g_e0 < E) {
-      const float* __restrict__ x = pack.br[blockIdx.y].x;
-      const float coeff = pack.br[blockIdx.y].coeff;
-      const float x_in =
-          (lane < 4 && (g_e0 + lane) < E) ? x[g_e0 + lane] : 0.0f;
-      const float p_in = 1.f;
-      const float ck = s_c[lane16];
-      const float x0 = __shfl_sync(FULL_MASK, x_in, half * 2);
-      const float x1 = __shfl_sync(FULL_MASK, x_in, half * 2 + 1);
-      const float p0 = __shfl_sync(FULL_MASK, p_in, half * 2);
-      const float p1 = __shfl_sync(FULL_MASK, p_in, half * 2 + 1);
-      float b0 = 0.0f, b1 = 0.0f, db0 = 0.0f, db1 = 0.0f;
-      if (g_e0 + half * 2 < E) {
-        const float d = x0 - ck;
-        b0 = expf(coeff * d * d);
-        const float two_a_d = 2.0f * coeff * d;
-        const float bd = two_a_d * b0;
-        db0 = p0 * bd;
-      }
-      if (g_e0 + half * 2 + 1 < E) {
-        const float d = x1 - ck;
-        b1 = expf(coeff * d * d);
-        const float two_a_d = 2.0f * coeff * d;
-        const float bd = two_a_d * b1;
-        db1 = p1 * bd;
-      }
-      const float b2 = __shfl_xor_sync(FULL_MASK, b0, 16);
-      const float b3 = __shfl_xor_sync(FULL_MASK, b1, 16);
-      const float db2 = __shfl_xor_sync(FULL_MASK, db0, 16);
-      const float db3 = __shfl_xor_sync(FULL_MASK, db1, 16);
-      if (lane < 16) {
-        s_b_re(grp * N_RBF + lane) = make_float4(b0, b1, b2, b3);
-        s_db_re(grp * N_RBF + lane) = make_float4(db0, db1, db2, db3);
-      }
-
-      s_gv_t(grp * (2 * H) + n0) = fma4(th1_0, g1_0, hh1_0, dg1_0);
-      s_gv_t(grp * (2 * H) + n1) = fma4(th1_1, g1_1, hh1_1, dg1_1);
-      s_gv_t(grp * (2 * H) + H + n0) = fma4(th1_0, v1_0, hh1_0, dv1_0);
-      s_gv_t(grp * (2 * H) + H + n1) = fma4(th1_1, v1_1, hh1_1, dv1_1);
-      s_gv_h(grp * (2 * H) + n0) = mul4(hh1_0, g1_0);
-      s_gv_h(grp * (2 * H) + n1) = mul4(hh1_1, g1_1);
-      s_gv_h(grp * (2 * H) + H + n0) = mul4(hh1_0, v1_0);
-      s_gv_h(grp * (2 * H) + H + n1) = mul4(hh1_1, v1_1);
+      load_gaussians<H, N_RBF>(pack.br[blockIdx.y], tile, grp, g_e0, E);
+      tile.gv[grp * (2 * H) + n0] = fma4(th1_0, g1_0, hh1_0, dg1_0);
+      tile.gv[grp * (2 * H) + n1] = fma4(th1_1, g1_1, hh1_1, dg1_1);
+      tile.gv[grp * (2 * H) + H + n0] = fma4(th1_0, v1_0, hh1_0, dv1_0);
+      tile.gv[grp * (2 * H) + H + n1] = fma4(th1_1, v1_1, hh1_1, dv1_1);
+      tile.gv_slope[grp * (2 * H) + n0] = mul4(hh1_0, g1_0);
+      tile.gv_slope[grp * (2 * H) + n1] = mul4(hh1_1, g1_1);
+      tile.gv_slope[grp * (2 * H) + H + n0] = mul4(hh1_0, v1_0);
+      tile.gv_slope[grp * (2 * H) + H + n1] = mul4(hh1_1, v1_1);
     }
     __syncthreads();
 
@@ -1065,17 +829,17 @@ __global__ void __launch_bounds__(256, 1)
       const int row_base = (warp_id >> 1) * 4;
       const int col_base = (warp_id & 1) * 64 + lane;
       if (full_tile) {
-        float4 gvt0 = s_gv_t(0 * (2 * H) + col_base);
-        float4 gvt1 = s_gv_t(0 * (2 * H) + col_base + 32);
+        float4 gvt0 = tile.gv[0 * (2 * H) + col_base];
+        float4 gvt1 = tile.gv[0 * (2 * H) + col_base + 32];
 #pragma unroll 2
         for (int g = 0; g < N_GRPS; ++g) {
           float4 br[4];
 #pragma unroll
           for (int r = 0; r < 4; ++r) {
-            br[r] = s_b_re(g * N_RBF + row_base + r);
+            br[r] = tile.rbf[g * N_RBF + row_base + r];
           }
-          const float4 gvh0 = s_gv_h(g * (2 * H) + col_base);
-          const float4 gvh1 = s_gv_h(g * (2 * H) + col_base + 32);
+          const float4 gvh0 = tile.gv_slope[g * (2 * H) + col_base];
+          const float4 gvh1 = tile.gv_slope[g * (2 * H) + col_base + 32];
 #pragma unroll
           for (int r = 0; r < 4; ++r) {
             acc_w0[r][0] += br[r].x * gvt0.x + br[r].y * gvt0.y +
@@ -1085,11 +849,11 @@ __global__ void __launch_bounds__(256, 1)
           }
 #pragma unroll
           for (int r = 0; r < 4; ++r) {
-            br[r] = s_db_re(g * N_RBF + row_base + r);
+            br[r] = tile.dh1[g * N_RBF + row_base + r];
           }
           if (g + 1 < N_GRPS) {
-            gvt0 = s_gv_t((g + 1) * (2 * H) + col_base);
-            gvt1 = s_gv_t((g + 1) * (2 * H) + col_base + 32);
+            gvt0 = tile.gv[(g + 1) * (2 * H) + col_base];
+            gvt1 = tile.gv[(g + 1) * (2 * H) + col_base + 32];
           }
 #pragma unroll
           for (int r = 0; r < 4; ++r) {
@@ -1101,21 +865,21 @@ __global__ void __launch_bounds__(256, 1)
         }
       } else {
         for (int g = 0; g < valid_grps; ++g) {
-          const float4 gvt0 = s_gv_t(g * (2 * H) + col_base);
-          const float4 gvt1 = s_gv_t(g * (2 * H) + col_base + 32);
+          const float4 gvt0 = tile.gv[g * (2 * H) + col_base];
+          const float4 gvt1 = tile.gv[g * (2 * H) + col_base + 32];
 #pragma unroll
           for (int r = 0; r < 4; ++r) {
-            const float4 br = s_b_re(g * N_RBF + row_base + r);
+            const float4 br = tile.rbf[g * N_RBF + row_base + r];
             acc_w0[r][0] +=
                 br.x * gvt0.x + br.y * gvt0.y + br.z * gvt0.z + br.w * gvt0.w;
             acc_w0[r][1] +=
                 br.x * gvt1.x + br.y * gvt1.y + br.z * gvt1.z + br.w * gvt1.w;
           }
-          const float4 gvh0 = s_gv_h(g * (2 * H) + col_base);
-          const float4 gvh1 = s_gv_h(g * (2 * H) + col_base + 32);
+          const float4 gvh0 = tile.gv_slope[g * (2 * H) + col_base];
+          const float4 gvh1 = tile.gv_slope[g * (2 * H) + col_base + 32];
 #pragma unroll
           for (int r = 0; r < 4; ++r) {
-            const float4 dbr = s_db_re(g * N_RBF + row_base + r);
+            const float4 dbr = tile.dh1[g * N_RBF + row_base + r];
             acc_w0[r][0] += dbr.x * gvh0.x + dbr.y * gvh0.y + dbr.z * gvh0.z +
                             dbr.w * gvh0.w;
             acc_w0[r][1] += dbr.x * gvh1.x + dbr.y * gvh1.y + dbr.z * gvh1.z +

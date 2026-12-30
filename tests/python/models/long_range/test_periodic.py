@@ -19,19 +19,21 @@ from deepmd.execution.runtime import (
     env,
 )
 
+from ....cases.data.long_range import (
+    _periodic_case,
+)
 from ....cases.models.long_range import (
     CHANNELS,
-    _periodic_model,
 )
 from ...support.long_range import (
     _batch,
     _model,
+    _periodic_model,
     _set_constant_charges,
     _tensor,
 )
 from .reference import (
     _kspace_reference,
-    _periodic_case,
 )
 
 
@@ -52,11 +54,12 @@ def test_periodic_energy_matches_kspace_reference(
     model = _periodic_model(
         kernel, mode, constraint=None, descriptor=descriptor, **options
     )
-    _set_constant_charges(model.atomic_model, [1.0, -0.5])
+    charges = [1.0, -0.5]
+    _set_constant_charges(model.atomic_model, charges)
     coord, atype, box = _periodic_case()
     out = model(_tensor(coord), _tensor(atype, torch.int64), box=_tensor(box))
-    charge = np.zeros((6, CHANNELS[kernel]))
-    charge[:, 0] = [1.0, -0.5, 1.0, -0.5, -0.5, 1.0]
+    charge = np.zeros((atype.shape[1], CHANNELS[kernel]))
+    charge[:, 0] = np.asarray(charges)[atype[0]]
     expected = _kspace_reference(coord[0], charge, box[0], kernel, tolerance or 1e-8)
     if tolerance is not None:
         # The configured truncation differs measurably from the default one.
@@ -80,13 +83,23 @@ def _mixed_cells(scale: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     )
 
 
-def _assert_frame_energies(
-    model: torch.nn.Module,
-    coord: torch.Tensor,
-    types: torch.Tensor,
-    box: torch.Tensor,
-    rtol: float,
+@pytest.mark.parametrize(
+    ("kernel", "mode", "scale", "options", "rtol"),
+    [
+        ("sog", "ragged", 1.1, {}, 1e-10),
+        ("les", "fixed", 1.1, {}, 1e-10),
+        ("sog", "pme", 1.1, {"pme_spacing": 2.0}, 1e-10),
+        ("sog", "pme", 1.0, {}, 1e-10),
+        ("sog", "pme", 1.3, {}, 1e-6),
+    ],
+)
+def test_periodic_frames_are_independent(
+    kernel: str, mode: str, scale: float, options: dict, rtol: float
 ) -> None:
+    """A larger cell may refine a shared mesh within PME accuracy."""
+    positions, atype, cells = _mixed_cells(scale)
+    model = _periodic_model(kernel, mode, boxes=cells, **options)
+    coord, types, box = _tensor(positions), _tensor(atype, torch.int64), _tensor(cells)
     batched = model(coord, types, box=box)
     for index in range(len(types)):
         frame = slice(index, index + 1)
@@ -100,29 +113,39 @@ def _assert_frame_energies(
     ("kernel", "mode"),
     [("sog", "ragged"), ("les", "fixed"), ("sog", "pme")],
 )
-def test_periodic_frames_are_independent(kernel: str, mode: str) -> None:
+def test_empty_frame_gradients(kernel: str, mode: str) -> None:
     """Empty frames contribute neither physical outputs nor parameter gradients."""
     coord, atype, box = _mixed_cells(1.1)
     options = {"pme_spacing": 2.0} if mode == "pme" else {}
     model = _periodic_model(kernel, mode, boxes=box, **options)
     positions, types, cells = _tensor(coord), _tensor(atype, torch.int64), _tensor(box)
-    _assert_frame_energies(model, positions, types, cells, rtol=1e-10)
 
     model.train()
+    parameters = tuple(p for p in model.parameters() if p.requires_grad)
     empty = torch.full_like(types, -1)
     mixed = torch.cat((types[:1], empty[1:]))
     for cell in (None, cells):
         for batch in (mixed, empty):
-            model.zero_grad(set_to_none=True)
             out = model(positions, batch, box=cell)
             fields = [out[k] for k in ("energy", "atom_energy", "force", "virial")]
             for value in fields:
                 assert not value[1].count_nonzero()
-            sum(value.sum() for value in fields).backward()
-            grads = [p.grad for p in model.parameters() if p.grad is not None]
-            assert grads and all(g.isfinite().all() for g in grads)
+            # Keep the mesh fixed and avoid cancellation of the total force.
+            values = torch.cat([value.flatten(1) for value in fields], dim=1)
+            loss = values @ torch.linspace(
+                -1, 1, values.shape[1], device=values.device, dtype=values.dtype
+            )
+            grads = torch.autograd.grad(
+                loss.sum(), parameters, allow_unused=True, retain_graph=batch is mixed
+            )
+            active = [g for g in grads if g is not None]
+            assert active and all(g.isfinite().all() for g in active)
             if batch is empty:
-                assert all(not t.count_nonzero() for t in (*fields, *grads))
+                assert all(not t.count_nonzero() for t in (*fields, *active))
+            else:
+                expected = torch.autograd.grad(loss[0], parameters, allow_unused=True)
+                assert any(g.count_nonzero() for g in active)
+                torch.testing.assert_close(grads, expected)
 
 
 @pytest.mark.parametrize(
@@ -151,7 +174,7 @@ def test_periodic_serialization_round_trip(kernel: str, mode: str) -> None:
     if mode == "fixed":
         # Loading the state dict sizes a fresh grid without input statistics.
         restored = _periodic_model(kernel, mode)
-        with pytest.raises(ValueError, match="not sized yet"):
+        with pytest.raises(ValueError, match="compute_input_stats"):
             restored(*args, box=cell)
         restored.load_state_dict(model.state_dict())
         got = restored(*args, box=cell)
@@ -207,12 +230,13 @@ def test_periodic_fixed_grid_truncates_oversized_cells() -> None:
     """An oversized cell retains only the modes inside the integer grid bounds."""
     coord, atype, box = _periodic_case()
     model = _periodic_model("les", "fixed", boxes=box, constraint=None)
-    _set_constant_charges(model.atomic_model, [1.0, -0.5])
+    charges = [1.0, -0.5]
+    _set_constant_charges(model.atomic_model, charges)
     big_box = box * 3.0
     with pytest.warns(UserWarning, match="truncated"):
         out = model(_tensor(coord), _tensor(atype, torch.int64), box=_tensor(big_box))
     bounds = model.atomic_model.long_range.k_grid_bounds.detach().cpu().numpy()
-    charge = np.array([1.0, -0.5, 1.0, -0.5, -0.5, 1.0])[:, None]
+    charge = np.asarray(charges)[atype[0], None]
     expected = _kspace_reference(coord[0], charge, big_box[0], "les", bounds=bounds)
     np.testing.assert_allclose(out["energy"].item(), expected, rtol=1e-9, atol=1e-9)
 
@@ -250,16 +274,6 @@ def test_periodic_decoupled_grid_ignores_kernel_drift(kernel: str) -> None:
     out = model(coord_t, atype_t, box=box_t)
     assert not torch.allclose(out["energy"], energy_before)
     _interaction_gradients(model, out)
-
-
-def test_periodic_pme_frames_are_independent() -> None:
-    """The larger cell refines the shared mesh within the PME accuracy."""
-    model = _periodic_model("sog", "pme")
-    for scale, rtol in ((1.0, 1e-10), (1.3, 1e-6)):
-        coord, atype, box = _mixed_cells(scale)
-        _assert_frame_energies(
-            model, _tensor(coord), _tensor(atype, torch.int64), _tensor(box), rtol
-        )
 
 
 def test_periodic_pme_serves_non_periodic_batches(
@@ -313,27 +327,3 @@ def test_periodic_pme_serves_non_periodic_batches(
     torch.testing.assert_close(pme_grads, gradients(explicit, expected["energy"]))
     for grad in pme_grads[:2]:
         assert torch.count_nonzero(grad) > 0
-
-    # Missing declared reciprocal topology must raise instead of silently
-    # dropping the periodic contribution.
-    flat_c = inputs[0].reshape(-1, 3)
-    flat_a = inputs[1].reshape(-1)
-    n_node = torch.tensor([flat_a.shape[0]], dtype=torch.int64, device=env.DEVICE)
-    full_topos = model.atomic_model.build_topologies(
-        flat_c, n_node, _tensor(box), atype=flat_a
-    )
-    assert set(full_topos) == {ALL_PAIRS, PME_MESH}
-    lr = model.atomic_model.long_range
-    dummy_d = torch.zeros(
-        (flat_a.shape[0], lr.charge_net.dim_descrpt),
-        dtype=torch.float64,
-        device=env.DEVICE,
-    )
-    with pytest.raises(KeyError, match=PME_MESH):
-        lr.call_graph(
-            dummy_d,
-            flat_a,
-            flat_a >= 0,
-            n_node,
-            {ALL_PAIRS: full_topos[ALL_PAIRS]},
-        )

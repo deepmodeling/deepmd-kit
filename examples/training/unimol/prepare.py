@@ -9,8 +9,9 @@ import dpdata
 
 
 def main() -> None:
-    source = Path(__file__).resolve().parents[2] / "datasets" / "qm9" / "bands"
-    destination = Path("datasets/qm9/unimol")
+    root = Path("datasets/qm9")
+    source = root / "bands"
+    destination = root / "unimol"
     datasets = {}
     for split, system in (("train", "train/0"), ("validation", "validation")):
         path = source / system

@@ -26,31 +26,6 @@ struct CompactKernelIndex {
   }
 };
 
-#ifdef TORCH_CHECK
-// Validate the compact degree kernel width and packed channel-basis rows
-// against the shared layout formulas.
-inline void check_mixer_layout(int64_t n_edge,
-                               int64_t c_wide,
-                               const at::Tensor& kc,
-                               const at::Tensor& cb,
-                               int64_t lmax,
-                               int64_t rank,
-                               const char* who) {
-  TORCH_CHECK(c_wide > 0, who, ": channel width must be positive");
-  if (rank == 0) {
-    TORCH_CHECK(kc.numel() == n_edge * (lmax + 1) * c_wide, who,
-                ": a mixer-free block expects one radial row per degree");
-    return;
-  }
-  TORCH_CHECK(cb.numel() == rank * c_wide, who,
-              ": the channel basis must carry one row per rank component");
-  const int64_t columns = compact_columns((int)lmax, (int)rank);
-  TORCH_CHECK(kc.numel() == n_edge * columns, who,
-              ": the compact degree kernel must carry ", columns,
-              " columns per edge");
-}
-#endif
-
 // Contract one compact slot against the basis of one channel.
 template <typename scalar_t, int RANK, typename acc_t>
 __device__ __forceinline__ acc_t compact_entry_weight(const scalar_t* kb,
@@ -132,6 +107,41 @@ __device__ __forceinline__ void degree_mix_rows(const acc_t* __restrict__ xl,
       out[(NS0 + o) * stride] = (value_t)an;
       out[(NS0 + L + o) * stride] = (value_t)aq;
     }
+  }
+}
+
+// Store one rotated channel in either a register-precision tile or a
+// working-precision focus-major tensor.
+template <int L, int RANK, typename acc_t, typename scalar_t, typename value_t>
+__device__ __forceinline__ void mix_lane(const acc_t* xl,
+                                         const scalar_t* kc,
+                                         const scalar_t* cb,
+                                         long edge,
+                                         int c,
+                                         int c_wide,
+                                         value_t* ub,
+                                         int cf) {
+  constexpr int NS0 = L + 1;
+  if constexpr (RANK == 0) {
+    const scalar_t* rad = kc + edge * (long)NS0 * c_wide + c;
+#pragma unroll
+    for (int o = 0; o < NS0; ++o) {
+      ub[o * cf] = (value_t)(xl[o] * (acc_t)rad[o * (long)c_wide]);
+    }
+#pragma unroll
+    for (int o = 0; o < L; ++o) {
+      const acc_t r = (acc_t)rad[(o + 1) * (long)c_wide];
+      ub[(NS0 + o) * cf] = (value_t)(xl[NS0 + o] * r);
+      ub[(NS0 + L + o) * cf] = (value_t)(xl[NS0 + L + o] * r);
+    }
+  } else {
+    acc_t cbv[RANK];
+#pragma unroll
+    for (int t = 0; t < RANK; ++t) {
+      cbv[t] = (acc_t)cb[t * (long)c_wide + c];
+    }
+    const scalar_t* kb = kc + edge * (long)compact_columns(L, RANK);
+    degree_mix_rows<false, scalar_t, L, RANK>(xl, kb, cbv, ub, cf);
   }
 }
 

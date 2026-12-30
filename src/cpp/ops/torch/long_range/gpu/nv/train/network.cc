@@ -7,7 +7,7 @@
 #include <limits>
 #include <utility>
 
-#include "train/gpu/nv/linear/cublaslt_train.h"
+#include "math/gpu/nv/linear/cublaslt_train.h"
 
 namespace deepmd::long_range::training {
 namespace {
@@ -154,7 +154,7 @@ Jet affine(const Products& products,
            const Jet& projection = {}) {
   auto y = products.linear(x, weight, false, projection);
   if (bias.defined()) {
-    y.v.add_(bias);
+    y.v.add_(bias.view({-1}));
   }
   return y;
 }
@@ -169,9 +169,13 @@ void add_linear(Tensor& grad, const Tensor& adjoint) {
   }
 }
 
-bool residual(const Layer& layer, int64_t width) {
+bool residual(const Layer& layer, int64_t width, bool conditioned) {
   const auto input = layer.weight.size(0);
-  return layer.residual && (width == input || width == 2 * input);
+  const bool skip = layer.residual && (width == input || width == 2 * input);
+  TORCH_CHECK(!skip || !conditioned,
+              "A residual readout requires the full first-layer input. "
+              "A static projection cannot supply its skip connection.");
+  return skip;
 }
 
 }  // namespace
@@ -182,7 +186,9 @@ at::Tensor NetworkReader::take() {
   values_ = values_.slice(1);
   TORCH_CHECK(t.device() == device_ && t.scalar_type() == at::kFloat &&
                   t.is_contiguous(),
-              "Expected a contiguous FP32 readout parameter");
+              "Expected a contiguous FP32 readout parameter on ", device_,
+              ", got shape ", t.sizes(), " of type ", t.scalar_type(), " on ",
+              t.device());
   return t;
 }
 
@@ -193,29 +199,41 @@ Network NetworkReader::read(int64_t input,
                             bool bias,
                             at::IntArrayRef timesteps) {
   TORCH_CHECK(depth >= 0 && (gated || int64_t(timesteps.size()) == depth),
-              "Invalid projection layout");
+              "Expected a nonnegative readout depth and one timestep flag "
+              "per ungated hidden layer, got depth ",
+              depth, " and ", timesteps.size(), " flags");
   Network net{{}, gated, {}, tf32_};
   for (int64_t i = 0; i <= depth; ++i) {
     Layer layer;
     layer.weight = take();
     TORCH_CHECK(layer.weight.dim() == 2 && layer.weight.size(0) == input,
-                "Invalid readout layer input width ", input);
+                "Readout layer ", i, " expects a weight matrix with ", input,
+                " input rows, got shape ", layer.weight.sizes());
     const auto cols = layer.weight.size(1);
     const bool hidden = i < depth;
     const int branches = hidden && gated ? 2 : 1;
     TORCH_CHECK(cols > 0 && cols % branches == 0 &&
-                    cols <= std::numeric_limits<int>::max() &&
-                    (hidden || cols == output),
-                "Invalid readout layer output width ", cols);
+                    cols <= std::numeric_limits<int>::max(),
+                "Readout layer ", i,
+                " expects a positive output width "
+                "divisible by ",
+                branches, " and no greater than ",
+                std::numeric_limits<int>::max(), ", got ", cols);
+    TORCH_CHECK(hidden || cols == output, "Readout layer ", i, " expects ",
+                output, " output columns, got ", cols);
     input = cols / branches;
+    const auto take_vector = [&](const char* field) {
+      auto value = take();
+      TORCH_CHECK(value.numel() == cols, "Readout layer ", i, " expects ", cols,
+                  " ", field, " elements, got ", value.numel());
+      return value;
+    };
     if (hidden || bias) {
-      layer.bias = take();
-      TORCH_CHECK(layer.bias.numel() == cols, "Invalid readout bias width");
+      layer.bias = take_vector("bias");
     }
     layer.residual = hidden && !gated;
     if (layer.residual && timesteps[i]) {
-      layer.timestep = take();
-      TORCH_CHECK(layer.timestep.numel() == cols, "Invalid timestep width");
+      layer.timestep = take_vector("timestep");
     }
     net.layers.push_back(std::move(layer));
   }
@@ -283,7 +301,7 @@ Jet Network::forward(const Jet& input,
     auto& a = tape.affine[i];
     a = products.linear(x, w, false, offset);
     const auto width = w.size(1) / (gated ? 2 : 1);
-    const bool skip = residual(layer, width);
+    const bool skip = residual(layer, width, conditioned);
     auto& y = tape.hidden[i];
     y = gated || skip || layer.timestep.defined() ? matrix(x, width, false) : a;
     activate(bias, layer.timestep, skip ? x : Jet{}, a, y);
@@ -308,7 +326,7 @@ Jet Network::backward(const Jet& input,
     if (i < tape.hidden.size()) {
       delta = matrix(g, w.size(1), true);
       Jet folded;
-      if (residual(layer, g.v.size(1))) {
+      if (residual(layer, g.v.size(1), conditioned)) {
         if (x.v.size(1) != g.v.size(1)) {
           folded = matrix(x, x.v.size(1), true);
         }

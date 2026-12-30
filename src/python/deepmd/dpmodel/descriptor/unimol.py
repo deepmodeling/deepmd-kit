@@ -1,24 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""The Uni-Mol v1 backbone as a deepmd descriptor.
+"""Uni-Mol v1 features for molecular properties and pretraining.
 
-Wraps the ported Uni-Mol encoder (:mod:`deepmd.dpmodel.nn.unimol`) in
-the descriptor interface. Unlike every other descriptor here, Uni-Mol is global
-rather than local: it attends over all atom pairs with no cut-off and no smooth
-envelope, so it is neither extensive nor periodic and its forces are not
-conserved. It is meant for molecular property and pretraining work.
+Every atom attends to every other atom in a complete, nonperiodic molecule.
+Global attention does not enforce energy additivity for disconnected fragments.
 
-Nothing stops a configuration from pairing it with an energy fitting, and
-nothing could usefully: the descriptor does not see the fitting. Such a model
-would train and evaluate, but its forces would be neither smooth at any cutoff
-nor conserved, and its energy would not be extensive, so it should not be used
-as a potential energy surface.
-
-Uni-Mol's own vocabulary is kept, because the released weights are indexed by
-it: four special tokens, then 26 elements, then ``[MASK]``. A deepmd
-``type_map`` is mapped onto those ids, and an element outside the vocabulary
-becomes ``[UNK]``.
+Released checkpoints index four special tokens, 26 elements and ``[MASK]``
+in that order. Elements outside the vocabulary map to ``[UNK]``.
 """
 
+from collections.abc import (
+    Callable,
+    Sequence,
+)
 from typing import (
     Any,
 )
@@ -26,6 +19,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.data.paths import (
+    DPPath,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     xp_scatter_sum,
@@ -66,9 +62,8 @@ from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
 
-# Uni-Mol's molecular dictionary, in file order. The order is load-bearing: it
-# fixes the embedding rows, the edge-type ids (t_i * V + t_j) and the output
-# width of the element head in the released checkpoints.
+# Vocabulary order fixes embedding rows, ordered pair indices (t_i * V + t_j)
+# and the column order of the element head in released checkpoints.
 UNIMOL_SPECIAL_TOKENS = ["[PAD]", "[CLS]", "[SEP]", "[UNK]"]
 UNIMOL_ELEMENTS = [
     "C", "N", "O", "S", "H", "Cl", "F", "Br", "I", "Si", "P", "B", "Na", "K",
@@ -80,6 +75,27 @@ UNIMOL_MASK_TOKEN = "[MASK]"
 def unimol_vocabulary() -> list[str]:
     """Return the 31 Uni-Mol tokens in checkpoint order."""
     return [*UNIMOL_SPECIAL_TOKENS, *UNIMOL_ELEMENTS, UNIMOL_MASK_TOKEN]
+
+
+class UniMolVocabulary:
+    """Resolve model types and special tokens in checkpoint order.
+
+    The descriptor and the pretraining transform use the same forward map.
+    Multiple unknown elements can share one token, so the inverse mapping
+    depends on which elements the transform allows as replacements.
+    """
+
+    def __init__(
+        self, type_map: Sequence[str], type_map_tokens: Sequence[str] | None = None
+    ) -> None:
+        self.tokens = list(type_map_tokens) if type_map_tokens else unimol_vocabulary()
+        self.token_of = {symbol: i for i, symbol in enumerate(self.tokens)}
+        self.special_indices = tuple(self.token_of[s] for s in UNIMOL_SPECIAL_TOKENS)
+        self.pad_idx, self.bos_idx, self.eos_idx, self.unk_idx = self.special_indices
+        self.type_to_token = np.asarray(
+            [self.token_of.get(symbol, self.unk_idx) for symbol in type_map],
+            dtype=np.int64,
+        )
 
 
 def gather_atom_rows(values: Array, rows: Array) -> Array:
@@ -94,12 +110,10 @@ def gather_atom_rows(values: Array, rows: Array) -> Array:
 class DescrptUniMol(BaseDescriptor):
     r"""Uni-Mol v1 transformer backbone.
 
-    Every atom attends to every other atom; geometry enters only through
-    pairwise distances, expanded in a Gaussian basis whose affine parameters are
-    specific to the ordered element pair, and injected as a per-head attention
-    bias. Two virtual tokens wrap each molecule, and the running sum of
-    per-layer attention logits is the pair representation that the pretraining
-    heads read.
+    A Gaussian basis expands each pair distance after an affine transform
+    specific to the ordered element pair. The resulting features determine
+    the attention bias for each head. Two virtual tokens delimit each molecule.
+    The pretraining heads read the accumulated logits as pair features.
 
     Parameters
     ----------
@@ -114,34 +128,40 @@ class DescrptUniMol(BaseDescriptor):
     encoder_attention_heads : int
         Number of attention heads, which is also the width of the pair channel.
     max_atoms : int
-        Largest molecule accepted, which fixes ``sel``.
+        Sets the reported neighbor capacity to ``max_atoms - 1``. The pretraining
+        distance head sets its own output width.
     max_seq_len : int
-        Upstream's sequence guard. Nothing in the forward pass consults it, but
-        :meth:`get_rcut` reports a radius derived from it, so it is not inert.
+        Sets the nominal cutoff reported by :meth:`get_rcut`. Attention uses
+        every atom regardless of sequence length.
     activation_function : str
         Activation of the blocks and heads. Uni-Mol uses the exact GELU.
     dropout, emb_dropout, attention_dropout, activation_dropout : float
         Dropout rates for PyTorch training. Inference is deterministic.
         The NumPy encoder rejects training with a nonzero dropout rate.
     no_final_head_layer_norm : bool
-        Skip the layer norm on the pair delta. Upstream builds that norm unless
-        its weight is negative.
+        Skip layer normalization of the pair update.
     single_precision_basis : bool
-        Evaluate the Gaussian basis in fp32, which is what upstream does.
+        Evaluate the Gaussian basis in float32 to match released checkpoints.
     single_precision_distance : bool
-        Round the pairwise distances to fp32 before the Gaussian basis. Upstream
-        precomputes its distance matrix in fp32 in the data pipeline, so this
-        reproduces its numbers; the default computes them in the working
-        precision, which is more accurate and is what gradients flow through.
+        Round distances to float32 before evaluating the Gaussian basis to
+        match precomputed inputs.
     virtual_token_position : str
-        Where the two virtual tokens sit. ``"centroid"`` places them at the
-        centroid of the real atoms, which keeps the sequence translation
-        invariant. ``"origin"`` places them at the origin, reproducing upstream
-        exactly for data that its own pipeline has already centred.
+        Place both virtual tokens at the real atoms' ``"centroid"`` for
+        translation invariance or at the ``"origin"`` for inputs centered
+        before corruption. Pretraining requires ``"origin"``.
+    gaussian_kernels : int
+        Number of Gaussian basis functions.
     precision : str
         Floating-point precision of the parameters.
-    seed : int, optional
+    seed : int or list[int], optional
         Random seed for initialization.
+    type_map_tokens : list[str], optional
+        Vocabulary in checkpoint order, including special tokens.
+    ntypes : int, optional
+        Type count supplied by the model factory. The token mapping uses
+        the element names in ``type_map`` independently of this count.
+    layer_records : dict, optional
+        Serialized backbone layers supplied by :meth:`deserialize`.
     """
 
     _gaussian_cls = GaussianLayer
@@ -170,9 +190,11 @@ class DescrptUniMol(BaseDescriptor):
         precision: str = "float64",
         seed: int | list[int] | None = None,
         type_map_tokens: list[str] | None = None,
-        **kwargs: float | str | bool,
+        *,
+        ntypes: int | None = None,
+        layer_records: dict | None = None,
     ) -> None:
-        del kwargs
+        del ntypes
         self.encoder_layers = encoder_layers
         self.encoder_embed_dim = encoder_embed_dim
         self.encoder_ffn_embed_dim = encoder_ffn_embed_dim
@@ -189,15 +211,24 @@ class DescrptUniMol(BaseDescriptor):
         self.single_precision_distance = single_precision_distance
         if virtual_token_position not in ("centroid", "origin"):
             raise ValueError(
-                f"virtual_token_position must be centroid or origin, got {virtual_token_position}"
+                "virtual_token_position must be centroid or origin, "
+                f"got {virtual_token_position!r}"
             )
         self.virtual_token_position = virtual_token_position
         self.gaussian_kernels = gaussian_kernels
         self.precision = precision
-        self.vocabulary = type_map_tokens or unimol_vocabulary()
-        self.ntokens = len(self.vocabulary)
+        self._set_vocabulary(type_map, type_map_tokens)
 
-        self.change_type_map(type_map)
+        if layer_records is not None:
+            self.embed_tokens = layers(self).NativeLayer.deserialize(
+                layer_records["embed_tokens"]
+            )
+            self.gbf = self._gaussian_cls.deserialize(layer_records["gbf"])
+            self.gbf_proj = self._projection_cls.deserialize(layer_records["gbf_proj"])
+            self.encoder = self._encoder_cls.deserialize(
+                {**layer_records["encoder"], "max_seq_len": max_seq_len}
+            )
+            return
 
         self.embed_tokens = layers(self).NativeLayer(
             self.ntokens,
@@ -236,24 +267,16 @@ class DescrptUniMol(BaseDescriptor):
             seed=child_seed(seed, 3),
         )
 
-    # ------------------------------------------------------------------
-    # capability queries
-    # ------------------------------------------------------------------
     def get_rcut(self) -> float:
-        """All pairs are neighbours, so the radius is effectively unbounded.
-
-        The number is derived from ``max_seq_len`` only to scale with the
-        largest sequence configured; nothing compares against it as a real
-        cut-off, because this descriptor has none.
-        """
+        """Report a nominal radius for clients that require a cutoff."""
         return float(self.max_seq_len) * 1e3
 
     def get_rcut_smth(self) -> float:
-        """No smoothing exists; smoothing starts where the cut-off is."""
+        """Global attention has no smoothing interval."""
         return self.get_rcut()
 
     def get_sel(self) -> list[int]:
-        """One entry, because the neighbour list is type-blind."""
+        """One entry, because the neighbor list is type-blind."""
         return [self.max_atoms - 1]
 
     def get_ntypes(self) -> int:
@@ -277,7 +300,7 @@ class DescrptUniMol(BaseDescriptor):
         return 0
 
     def mixed_types(self) -> bool:
-        """The neighbour list is not split by type."""
+        """The neighbor list is not split by type."""
         return True
 
     def has_message_passing(self) -> bool:
@@ -309,43 +332,39 @@ class DescrptUniMol(BaseDescriptor):
         return 2
 
     def compression_needs_min_nbor_dist(self) -> bool:
-        """Compression is not supported, so no neighbour statistics are needed."""
+        """Compression is not supported, so no neighbor statistics are needed."""
         return False
 
-    def compute_input_stats(self, merged, path=None) -> None:  # noqa: ANN001
-        """No environment statistics: the basis is learned, not normalized."""
+    def compute_input_stats(
+        self,
+        merged: Callable[[], list[dict]] | list[dict],
+        path: DPPath | None = None,
+    ) -> None:
+        """Uni-Mol uses a learned basis and has no environment statistics."""
 
-    def set_stat_mean_and_stddev(self, mean, stddev) -> None:  # noqa: ANN001
-        """Stat-free descriptor; nothing to assign."""
+    def set_stat_mean_and_stddev(self, mean: Any, stddev: Any) -> None:
+        """The learned basis has no statistics to assign."""
 
     def get_stat_mean_and_stddev(self) -> tuple[list, list]:
-        """Stat-free descriptor; no statistics to report."""
+        """Return empty lists for both statistics."""
         return [], []
-
-    def share_params(self, base_class, shared_level, resume=False) -> None:  # noqa: ANN001
-        """Parameter sharing requires a trainable module."""
-        raise NotImplementedError
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: object = None
     ) -> None:
-        """Remap the element names onto Uni-Mol tokens.
+        """Remap element names while preserving the checkpoint vocabulary."""
+        self._set_vocabulary(type_map, self.vocabulary)
 
-        The token embedding itself is indexed by Uni-Mol token, not by deepmd
-        type, so only the lookup table changes.
-        """
+    def _set_vocabulary(
+        self, type_map: list[str], type_map_tokens: list[str] | None
+    ) -> None:
+        vocab = UniMolVocabulary(type_map, type_map_tokens)
         self.type_map = list(type_map)
-        token_of = {sym: i for i, sym in enumerate(self.vocabulary)}
-        self.pad_idx = token_of["[PAD]"]
-        self.bos_idx = token_of["[CLS]"]
-        self.eos_idx = token_of["[SEP]"]
-        self.unk_idx = token_of["[UNK]"]
-        tokens = [token_of.get(sym, self.unk_idx) for sym in self.type_map]
-        set_buffer(self, "type_to_token", np.asarray(tokens, dtype=np.int64))
+        self.vocabulary = vocab.tokens
+        self.ntokens = len(vocab.tokens)
+        self.pad_idx, self.bos_idx, self.eos_idx, self.unk_idx = vocab.special_indices
+        set_buffer(self, "type_to_token", vocab.type_to_token)
 
-    # ------------------------------------------------------------------
-    # forward
-    # ------------------------------------------------------------------
     def build_tokens(
         self, coord_ext: Array, atype_ext: Array, nlist: Array | None = None
     ) -> dict[str, Array]:
@@ -409,18 +428,23 @@ class DescrptUniMol(BaseDescriptor):
         positions: Array,
         rows: Array,
     ) -> dict[str, Array]:
-        """Place BOS and EOS around each molecule on the shared sequence axis."""
+        """Place BOS and EOS around the real atoms in each frame.
+
+        Let ``width`` be the padded atom count. The returned ``real_mask`` has
+        shape (nf, width). For rectangular inputs it follows the original
+        columns, and ``atom_rows`` has the same shape and gives each column's
+        zero-based position in the packed frame. For graphs the mask follows
+        packed order, and ``atom_rows`` has shape (n_atoms,) in graph node order.
+        Each graph index is ``frame * width + position``. Both layouts index
+        the atom rows after dropping the leading BOS token.
+        """
         xp = array_api_compat.array_namespace(coord)
         dev = array_api_compat.device(coord)
         nf, nloc = atype.shape
-        # BOS and EOS sit at the centroid of the real atoms, which keeps the
-        # sequence translation invariant. Upstream centres the coordinates in
-        # its data pipeline and then places both at the origin, so the two agree
-        # whenever the data went through that transform.
         if self.virtual_token_position == "centroid":
-            centroid = xp.sum(coord, axis=1) / xp.astype(n_real, coord.dtype)[:, None]
+            position = xp.sum(coord, axis=1) / xp.astype(n_real, coord.dtype)[:, None]
         else:
-            centroid = xp.zeros((nf, 3), dtype=coord.dtype, device=dev)
+            position = xp.zeros((nf, 3), dtype=coord.dtype, device=dev)
 
         token_table = xp.asarray(self.type_to_token, device=dev)
         atom_tokens = xp.take(token_table, xp.reshape(atype, (-1,)), axis=0)
@@ -436,7 +460,7 @@ class DescrptUniMol(BaseDescriptor):
             positions == eos_at, xp.full_like(tokens, self.eos_idx), tokens
         )
 
-        virtual = centroid[:, None, :]
+        virtual = position[:, None, :]
         coord_full = xp.concat([virtual, coord, virtual], axis=1)
         at_virtual = (positions == 0) | (positions == eos_at)
         coord_full = xp.where(
@@ -458,12 +482,7 @@ class DescrptUniMol(BaseDescriptor):
     def forward_tokens(
         self, coord_ext: Array, atype_ext: Array, nlist: Array | None = None
     ) -> dict[str, Array]:
-        """Run the backbone and return everything at token resolution.
-
-        The five-tuple of :meth:`call` cannot carry the two virtual tokens or
-        the norm regularisers, which the pretraining heads need, so the
-        pretraining path goes through here instead.
-        """
+        """Return features for all tokens and pairs, plus both norm penalties."""
         return self._encode_tokens(*self._frame_inputs(coord_ext, atype_ext, nlist))
 
     @cast_precision
@@ -481,8 +500,7 @@ class DescrptUniMol(BaseDescriptor):
         tokens, coord, padding_mask = seq["tokens"], seq["coord"], seq["padding_mask"]
         nf, nt = tokens.shape
 
-        # The embedding is a parameter, so it is indexed directly: wrapping it
-        # with asarray would detach it from the gradient.
+        # Index the parameter directly to preserve its gradient.
         emb = xp.take(self.embed_tokens.w, xp.reshape(tokens, (-1,)), axis=0)
         emb = xp.reshape(emb, (nf, nt, self.encoder_embed_dim))
         emb = xp.astype(emb, coord.dtype)
@@ -492,8 +510,7 @@ class DescrptUniMol(BaseDescriptor):
         # zero distance. Their derivatives vanish at every order.
         dist = safe_for_sqrt(xp.sum(diff**2, axis=-1))
         if self.single_precision_distance:
-            # Upstream's data pipeline stores the distance matrix in fp32, and
-            # the Gaussian basis is narrow enough for that rounding to matter.
+            # Narrow Gaussians are sensitive to rounding of precomputed distances.
             dist = xp.astype(xp.astype(dist, xp.float32), dist.dtype)
         edge_type = tokens[:, :, None] * self.ntokens + tokens[:, None, :]
 
@@ -504,8 +521,7 @@ class DescrptUniMol(BaseDescriptor):
         x, pair_rep, delta_pair_rep, x_norm, delta_pair_norm = self.encoder(
             emb, bias, padding_mask, training=bool(getattr(self, "training", False))
         )
-        # Upstream clears the -inf that padding leaves on the pair channel
-        # before any head reads it (unimol/models/unimol.py:221).
+        # Clear infinite logits on masked pairs before the prediction heads.
         pair_rep = xp.where(xp.isinf(pair_rep), xp.zeros_like(pair_rep), pair_rep)
         return {
             **seq,
@@ -572,18 +588,14 @@ class DescrptUniMol(BaseDescriptor):
     ) -> tuple[Array, None, None, None, None]:
         """Return the per-atom representation.
 
-        The two virtual tokens are dropped so that the output lines up with the
-        local atoms. Slots the backbone does not produce are ``None``, which the
-        atomic model accepts; the pretraining path uses :meth:`forward_tokens`.
+        Atom features follow input order. The other descriptor outputs are
+        ``None``. Use :meth:`forward_tokens` for pretraining features.
         """
         del mapping, fparam, comm_dict, charge_spin
         out = self.forward_tokens(coord_ext, atype_ext, nlist)
         node = gather_atom_rows(out["node_ebd"][:, 1:-1, :], out["atom_rows"])
         return node, None, None, None, None
 
-    # ------------------------------------------------------------------
-    # serialization
-    # ------------------------------------------------------------------
     def serialize(self) -> dict:
         """Serialize the descriptor."""
         return {
@@ -612,7 +624,7 @@ class DescrptUniMol(BaseDescriptor):
             "embed_tokens": self.embed_tokens.serialize(),
             "gbf": self.gbf.serialize(),
             "gbf_proj": self.gbf_proj.serialize(),
-            "encoder": self.encoder.serialize(),
+            "encoder": {**self.encoder.serialize(), "max_seq_len": self.max_seq_len},
         }
 
     @classmethod
@@ -622,13 +634,6 @@ class DescrptUniMol(BaseDescriptor):
         check_version_compatibility(data.pop("@version"), 1, 1)
         data.pop("@class", None)
         data.pop("type", None)
-        embed_tokens = data.pop("embed_tokens")
-        gbf = data.pop("gbf")
-        gbf_proj = data.pop("gbf_proj")
-        encoder = data.pop("encoder")
-        obj = cls(**data)
-        obj.embed_tokens = layers(cls).NativeLayer.deserialize(embed_tokens)
-        obj.gbf = cls._gaussian_cls.deserialize(gbf)
-        obj.gbf_proj = cls._projection_cls.deserialize(gbf_proj)
-        obj.encoder = cls._encoder_cls.deserialize(encoder)
-        return obj
+        names = ("embed_tokens", "gbf", "gbf_proj", "encoder")
+        records = {name: data.pop(name) for name in names}
+        return cls(**data, layer_records=records)

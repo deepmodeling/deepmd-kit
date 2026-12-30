@@ -34,6 +34,7 @@ from deepmd.dpmodel.serialization import (
 )
 from deepmd.execution.bindings.records import (
     deserialize_export_model,
+    enable_mesh_evaluation,
     serialize_model,
 )
 from deepmd.execution.kernels.dispatch import (
@@ -53,6 +54,9 @@ from deepmd.execution.programs.contract import (
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.precision import (
+    MatmulPrecisionPolicy,
 )
 from deepmd.export.aoti import (
     prepare_cuda_freeze,
@@ -79,12 +83,7 @@ _export_lock = RLock()
 @contextlib.contextmanager
 def _kernel_levels(levels: dict[str, str], device: torch.device) -> Iterator[None]:
     """Bind operator levels and the actual target for a CPU-traced program."""
-    placement = (
-        torch.cuda.device(device)
-        if device.type == "cuda" and device.index is not None
-        else contextlib.nullcontext()
-    )
-    with _export_lock, kernel_target(device, trace_levels=levels), placement:
+    with _export_lock, kernel_target(device, trace_levels=levels):
         yield
 
 
@@ -125,27 +124,6 @@ def kernel_levels(
     return levels
 
 
-def _prepare_dpa4_triton_value_path_weights(
-    model: torch.nn.Module,
-    *,
-    dpa4: bool,
-) -> None:
-    """Prepare packed weights only for a bound DPA4 Triton value path."""
-    if not dpa4:
-        return
-    if not any(
-        getattr(module, "_triton_value_path", None) is not None
-        for module in model.modules()
-    ):
-        return
-
-    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
-        prepare_triton_value_path_weights,
-    )
-
-    prepare_triton_value_path_weights(model)
-
-
 def _reject_unmerged_experts(model: torch.nn.Module) -> None:
     """Refuse a model whose experts are still mixed by a router.
 
@@ -173,20 +151,13 @@ def _case_fittings(model: torch.nn.Module) -> list[GeneralFitting]:
 
 
 def _fold_case_embeddings(model: torch.nn.Module) -> None:
-    """Fold the fixed case embedding of every fitting into its first layer.
-
-    A deployed model evaluates a single case, so the schema selection, the
-    launch tuners and the fused fitting operators see a plain fitting network
-    (see :meth:`~deepmd.dpmodel.fitting.general_fitting.GeneralFitting.fold_case_embedding`).
-    """
+    """Fold each fixed case embedding when the fitting network supports it."""
     for fitting in _case_fittings(model):
         fitting.fold_case_embedding()
         if fitting.dim_case_embd:
             log.warning(
-                "The case embedding of a fitting network is kept, since the "
-                "residual of its first layer adds the input to the output; "
-                "the export evaluates that network without the fused fitting "
-                "operators."
+                "Export retains the case embedding and uses unfused operators "
+                "for this fitting network."
             )
 
 
@@ -245,9 +216,15 @@ class ExportSnapshot:
     descriptors: tuple[str, ...]
     dpa4: bool
 
-    def kernel_policy(self) -> contextlib.AbstractContextManager[None]:
-        """Use the kernel levels that bound this model's operators."""
-        return _kernel_levels(self.levels, self.target_device)
+    @contextlib.contextmanager
+    def kernel_policy(self) -> Iterator[None]:
+        """Trace and compile with the target's kernels and inference precision."""
+        precision = MatmulPrecisionPolicy(enable_tf32=False, device=self.target_device)
+        with (
+            _kernel_levels(self.levels, self.target_device),
+            precision.applied(training=False),
+        ):
+            yield
 
 
 def _export_model(record: dict) -> torch.nn.Module:
@@ -326,7 +303,9 @@ def resolve_export(
     if lower_kind != CANONICAL_LOWER_KIND and route.required:
         raise ValueError(
             f"This compressed {route.evaluator} model requires the compact canonical "
-            "lower. Use automatic selection with .pt2 or freeze without compression."
+            "graph layout. To keep compression, use dp freeze --compress "
+            "--lower-kind auto -o MODEL.pt2 with the same checkpoint and task "
+            "options. Otherwise, omit --compress."
         )
     if (
         lower_kind == CANONICAL_LOWER_KIND
@@ -401,10 +380,6 @@ def prepare_model(
     from deepmd.execution.kernels.launch.autotune import (
         run_autotune,
     )
-    from deepmd.execution.programs.capabilities import (
-        check_graph_trace_torch_version,
-        check_mesh_freeze_torch_version,
-    )
     from deepmd.export.metadata import (
         archive_metadata,
     )
@@ -413,11 +388,8 @@ def prepare_model(
     _reject_unmerged_experts(model)
     # The mesh evaluation of a periodic frame follows its cell, independently
     # of the reciprocal summation selected for training.
-    for module in model.modules():
-        if (use_mesh := getattr(module, "use_mesh_evaluation", None)) is not None:
-            use_mesh()
+    enable_mesh_evaluation(model)
 
-    check_graph_trace_torch_version(model)
     # Folding on the host avoids an accelerator copy of the isolated-atom graph.
     model.to("cpu")
     with torch.no_grad(), _cpu_reference_descriptors(model):
@@ -429,28 +401,37 @@ def prepare_model(
         profile = prepare_cuda_freeze(model)
     set_dpa4_export_device(model, target)
     if route is not None:
-        route = route.prepare_weights(snapshot=True)
-        snapshot = dataclasses.replace(snapshot, route=route)
-    run_autotune(model, target, route or snapshot.lower_kind)
-    if route is None or route.engine is None:
-        _prepare_dpa4_triton_value_path_weights(model, dpa4=snapshot.dpa4)
+        if route.fitting_networks:
+            from deepmd.execution.kernels.fitting.graph import (
+                prepare_fitting_weights,
+            )
 
+            prepare_fitting_weights(route.fitting_networks)
+        route = route.prepare_weights(snapshot=True)
+        if route is not snapshot.route:
+            snapshot = dataclasses.replace(snapshot, route=route)
+    run_autotune(model, target, route or snapshot.lower_kind)
+
+    # Only the selected graph kernels determine the packed weight layouts
+    # and which CSR rows the descriptor can consume directly.
     units = []
-    if profile is not None and route is not None and route.engine is None:
+    graph_kernels = route is None or route.engine is None
+    canonical = graph_kernels and profile is not None and route is not None
+    if canonical or (graph_kernels and snapshot.dpa4):
         for module in model.modules():
-            if hasattr(module, "set_export_checkpointing"):
+            prepare = getattr(module, "prepare_export_weights", None)
+            if prepare is not None:
+                prepare(target, canonical=canonical)
+            if canonical and hasattr(module, "set_export_checkpointing"):
                 units.append(module)
-            if hasattr(module, "_prepare_canonical_csr"):
-                module._prepare_canonical_csr(target)
 
     metadata = archive_metadata(
         model,
         lower_kind=snapshot.lower_kind,
         canonical_route=route,
         with_comm=with_comm and snapshot.aoti,
+        device=target,
     )
-    if snapshot.aoti:
-        check_mesh_freeze_torch_version(metadata)
     metadata["do_atomic_virial"] = do_atomic_virial
     fold = ChargeStateRebuild.for_model(snapshot, metadata) if snapshot.aoti else None
     return PreparedModel(snapshot, metadata, profile, tuple(units), fold)

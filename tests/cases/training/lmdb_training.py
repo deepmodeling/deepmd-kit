@@ -1,7 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import lmdb
-import msgpack
+from collections.abc import (
+    Iterable,
+)
+from pathlib import (
+    Path,
+)
+
 import numpy as np
+
+from ..data.lmdb import (
+    write_lmdb,
+)
 
 
 def _encode_array(arr: np.ndarray) -> dict:
@@ -42,20 +51,32 @@ def _make_frame(natoms: int, seed: int, *, include_spin: bool = False) -> dict:
 
 def _create_test_lmdb(path: str, nframes: int, natoms: int) -> None:
     """Write a minimal LMDB containing *nframes* frames of *natoms* atoms each."""
-    env = lmdb.open(path, map_size=10 * 1024 * 1024)
-    fmt = "012d"
     metadata = {
         "nframes": nframes,
-        "frame_idx_fmt": fmt,
+        "frame_idx_fmt": "012d",
         "system_info": {
             "formula": f"O{natoms // 2}H{natoms - natoms // 2}",
             "natoms": [natoms // 2, natoms - natoms // 2],
             "nframes": nframes,
         },
     }
-    with env.begin(write=True) as txn:
-        txn.put(b"__metadata__", msgpack.packb(metadata, use_bin_type=True))
-        for i in range(nframes):
-            key = format(i, fmt).encode()
-            txn.put(key, msgpack.packb(_make_frame(natoms, i), use_bin_type=True))
-    env.close()
+    write_lmdb(path, metadata, (_make_frame(natoms, i) for i in range(nframes)))
+
+
+def write_mixed_lmdb(
+    path: str | Path, frame_nlocs: list[int], frames: Iterable[dict]
+) -> None:
+    """Index heterogeneous frames using the first training system's type counts."""
+    half = frame_nlocs[0] // 2
+    metadata = {
+        "nframes": len(frame_nlocs),
+        "frame_idx_fmt": "012d",
+        "frame_nlocs": frame_nlocs,
+        "type_map": ["O", "H"],
+        "system_info": {
+            "formula": "mixed",
+            "natoms": [half, frame_nlocs[0] - half],
+            "nframes": len(frame_nlocs),
+        },
+    }
+    write_lmdb(path, metadata, frames)

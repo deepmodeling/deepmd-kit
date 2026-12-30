@@ -5,6 +5,7 @@ import argparse
 
 from .arguments import (
     command,
+    configure_logging,
 )
 
 
@@ -21,8 +22,8 @@ def add_command(commands: argparse._SubParsersAction) -> None:
         "--out-type",
         default="rst",
         choices=("rst", "json", "json_schema"),
-        help="Write reStructuredText (default), argument definitions (json) "
-        "or a JSON Schema (json_schema).",
+        help="Write the reStructuredText reference with installed model presets "
+        "(rst, default), argument definitions (json) or a JSON Schema (json_schema).",
     )
     parser.add_argument(
         "--multi-task",
@@ -32,6 +33,8 @@ def add_command(commands: argparse._SubParsersAction) -> None:
 
 
 def _doc(args: argparse.Namespace) -> None:
+    configure_logging(args)
+
     from deepmd.config.input import (
         gen_doc,
         gen_json,

@@ -4,6 +4,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.execution.descriptors import (
+    DescrptSeAttenV2,
+)
 from deepmd.execution.descriptors.dpa1 import (
     DescrptDPA1,
 )
@@ -71,9 +74,14 @@ def test_strip_virtual_neighbor_matches_unpadded_graph() -> None:
     )
 
 
-@pytest.mark.parametrize("trainable", [True, False])
-def test_degree_gain_preserves_trainable_after_deserialization(trainable: bool) -> None:
-    descriptor = DescrptDPA1(
+@pytest.mark.parametrize(
+    ("cls", "trainable"),
+    [(DescrptDPA1, True), (DescrptDPA1, False), (DescrptSeAttenV2, False)],
+)
+def test_degree_gain_preserves_trainable_after_deserialization(
+    cls: type, trainable: bool
+) -> None:
+    descriptor = cls(
         RCUT,
         RCUT_SMTH,
         [NSEL],
@@ -84,7 +92,9 @@ def test_degree_gain_preserves_trainable_after_deserialization(trainable: bool) 
         seed=GLOBAL_SEED,
         trainable=trainable,
     )
-    restored = DescrptDPA1.deserialize(descriptor.serialize())
+    with torch.no_grad():
+        descriptor.se_atten.adam_degree_gain_raw.add_(0.375)
+    restored = cls.deserialize(descriptor.serialize())
     key = "se_atten.adam_degree_gain_raw"
     assert restored.se_atten.trainable is trainable
     assert all(
@@ -129,16 +139,8 @@ def test_consistency(
     check_consistency(descriptor)
 
 
-@pytest.mark.parametrize(
-    ("resnet_dt", "prec", "excl_types"),
-    [
-        (True, "float64", [(0, 1)]),
-        (False, "float32", [(0, 1)]),
-    ],
-)
-def test_exportable(
-    resnet_dt: bool, prec: str, excl_types: list[tuple[int, int]]
-) -> None:
+@pytest.mark.parametrize(("resnet_dt", "prec"), [(True, "float64"), (False, "float32")])
+def test_exportable(resnet_dt: bool, prec: str) -> None:
     descriptor = DescrptDPA1(
         RCUT,
         RCUT_SMTH,
@@ -147,7 +149,7 @@ def test_exportable(
         attn_layer=2,
         precision=prec,
         resnet_dt=resnet_dt,
-        exclude_types=excl_types,
+        exclude_types=[(0, 1)],
         seed=GLOBAL_SEED,
     ).to(env.DEVICE)
     check_export(descriptor, prec)

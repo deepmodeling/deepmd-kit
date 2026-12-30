@@ -5,6 +5,11 @@ from __future__ import (
     annotations,
 )
 
+import math
+from typing import (
+    TYPE_CHECKING,
+)
+
 import torch
 from torch._subclasses.fake_tensor import (
     FakeTensor,
@@ -17,12 +22,70 @@ from deepmd.execution.kernels.dispatch import (
     parameter_device,
 )
 
-_RUN_TABLE_CACHE: dict[int, tuple[torch.Tensor, ...]] = {}
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
+
+    from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
+        EdgeCache,
+    )
 
 
-def reduced_rows(lmax: int) -> list[int]:
-    """Row indices of the packed run: ``m = 0``, then ``m = -1``, then ``m = +1``."""
-    return build_m_major_index(lmax, min(lmax, 1)).tolist()
+def _concrete(tables: tuple[torch.Tensor, ...]) -> bool:
+    return not any(isinstance(t, FakeTensor) for t in tables)
+
+
+class WignerTables:
+    """Immutable polynomial tables on the host and the most recent compute device.
+
+    A fake tensor belongs to a single tracing context. Only concrete copies
+    can be reused across forward passes and traces.
+    """
+
+    def __init__(self, *tables: torch.Tensor) -> None:
+        self.host = tables
+        self.cacheable = _concrete(tables)
+        self._device_tables = tables
+
+    def on(self, device: torch.device) -> tuple[torch.Tensor, ...]:
+        """Materialize the operands together on the requested device."""
+        tables = self._device_tables
+        if tables[0].device != device:
+            tables = tuple(table.to(device) for table in self.host)
+            if _concrete(tables):
+                self._device_tables = tables
+        return tables
+
+
+_RUN_TABLE_CACHE: dict[int, tuple[WignerTables, WignerTables]] = {}
+
+
+def wigner_entries(lmax: int, mmax: int = 1) -> Iterator[tuple[int, int, int]]:
+    """Yield reduced row, dense row and dense column in packed Wigner order."""
+    # A scalar block has only its m=0 row in the packed three-band layout.
+    if lmax == 0 and mmax == 1:
+        mmax = 0
+    rows = build_m_major_index(lmax, mmax)
+    for reduced, row in enumerate(rows.tolist()):
+        degree = math.isqrt(row)
+        for column in range(degree**2, (degree + 1) ** 2):
+            yield reduced, row, column
+
+
+def cached_wigner_runs(
+    edge_cache: EdgeCache,
+    lmax: int,
+    build: Callable[[torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    """Share differentiable packed rows of one degree within the same geometry."""
+    store = getattr(edge_cache, "wigner_runs", None)
+    if store is None:
+        return build(edge_cache.edge_quat)
+    if lmax not in store:
+        store[lmax] = build(edge_cache.edge_quat)
+    return store[lmax]
 
 
 def monomial_exponents(degree: int) -> torch.Tensor:
@@ -33,13 +96,11 @@ def monomial_exponents(degree: int) -> torch.Tensor:
     torch.Tensor
         Exponents with shape (M, 4), int64.
     """
-    exps = [
-        (a, b, c, degree - a - b - c)
-        for a in range(degree + 1)
-        for b in range(degree + 1 - a)
-        for c in range(degree + 1 - a - b)
-    ]
-    return torch.tensor(exps, dtype=torch.long, device="cpu")
+    from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
+        generate_monomials,
+    )
+
+    return torch.tensor(generate_monomials(4, degree), dtype=torch.long, device="cpu")
 
 
 def monomials(q: torch.Tensor, exps: torch.Tensor) -> torch.Tensor:
@@ -69,7 +130,7 @@ def wigner_samples(lmax: int, n_monomials: int) -> tuple[torch.Tensor, torch.Ten
     return q, d_full
 
 
-def wigner_run_tables(lmax: int) -> tuple[torch.Tensor, ...]:
+def wigner_run_tables(lmax: int, *, derivative: bool = False) -> WignerTables:
     """
     Polynomial tables that map a unit quaternion onto the packed Wigner run.
 
@@ -87,24 +148,24 @@ def wigner_run_tables(lmax: int) -> tuple[torch.Tensor, ...]:
     ----------
     lmax : int
         Maximum spherical-harmonic degree of the run.
+    derivative : bool, default=False
+        Select the derivative of the same fit with respect to the quaternion.
 
     Returns
     -------
-    tuple of torch.Tensor
-        ``(mono_coeff, dmono_coeff, mono_exp, dmono_exp)`` on the CPU, with
-        shapes (NW, M) fp32, (NW, 4, M') fp32, (M, 4) int8 and (M', 4) int8.
+    WignerTables
+        The forward coefficients and exponents have shapes (NW, M) and (M, 4).
+        Their derivative tables have shapes (NW, 4, M') and (M', 4).
+        Coefficients are fp32 and exponents are int8.
     """
     cached = _RUN_TABLE_CACHE.get(lmax)
     if cached is not None:
-        return cached
+        return cached[int(derivative)]
     exps = monomial_exponents(2 * lmax)
     dexps = monomial_exponents(2 * lmax - 1)
     q, d_full = wigner_samples(lmax, exps.shape[0])
-    pieces = []
-    for r in reduced_rows(lmax):
-        l = int(r**0.5)
-        pieces.append(d_full[:, r, l * l : l * l + 2 * l + 1])
-    run = torch.cat(pieces, dim=1)  # (n_fit, NW)
+    _, rows, columns = zip(*wigner_entries(lmax), strict=True)
+    run = d_full[:, rows, columns]
     coeff = torch.linalg.lstsq(
         monomials(q, exps.to(q.device)), run
     ).solution.cpu()  # (M, NW)
@@ -123,14 +184,10 @@ def wigner_run_tables(lmax: int) -> tuple[torch.Tensor, ...]:
 
     # The run coefficients are stored slot major so the in-kernel reduction
     # over the basis reads each row contiguously.
-    tables = (
-        coeff.float().t().contiguous(),
-        dcoeff.float().permute(2, 0, 1).contiguous(),
-        exps.to(torch.int8).contiguous(),
-        dexps.to(torch.int8).contiguous(),
+    forward = WignerTables(coeff.float().t().contiguous(), exps.to(torch.int8))
+    backward = WignerTables(
+        dcoeff.float().permute(2, 0, 1).contiguous(), dexps.to(torch.int8)
     )
-    # Tables built under a tracing mode are fake tensors bound to that trace;
-    # only real tables are shared across calls.
-    if not any(isinstance(table, FakeTensor) for table in tables):
-        _RUN_TABLE_CACHE[lmax] = tables
-    return tables
+    if forward.cacheable and backward.cacheable:
+        _RUN_TABLE_CACHE[lmax] = forward, backward
+    return backward if derivative else forward

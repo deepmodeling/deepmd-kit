@@ -27,15 +27,16 @@ from deepmd.dpmodel.binding import (
     set_parameter,
 )
 from deepmd.dpmodel.nn.expert_linear import (
-    MAP_EXPERT_ATTRS,
     ExpertContainer,
     ExpertWeights,
+    expert_shapes,
     linear_with_experts,
     map_args,
 )
 from deepmd.dpmodel.nn.network import (
     NetworkCollection,
     get_activation_fn,
+    resolve_swiglu_hidden_width,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -48,6 +49,9 @@ from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
 
+from .general_fitting import (
+    fitting_input_width,
+)
 from .invar_fitting import (
     InvarFitting,
 )
@@ -69,6 +73,7 @@ class CaseFiLMConditioner(NativeOP):
         precision: str,
         seed: int | list[int] | None,
         trainable: bool,
+        variables: dict[str, Array] | None = None,
     ) -> None:
         self.dim_case_embd = dim_case_embd
         self.dim_descrpt = dim_descrpt
@@ -88,6 +93,11 @@ class CaseFiLMConditioner(NativeOP):
             precision=precision,
             seed=child_seed(seed, 0),
             trainable=trainable,
+            _variables=(
+                {"w": variables["case_layer1.matrix"]}
+                if variables is not None
+                else None
+            ),
         )
         self.case_layer2 = layers(self).NativeLayer(
             hidden_dim,
@@ -99,7 +109,19 @@ class CaseFiLMConditioner(NativeOP):
             precision=precision,
             seed=child_seed(seed, 1),
             trainable=trainable,
+            _variables=(
+                {"w": variables["case_layer2.matrix"]}
+                if variables is not None
+                else None
+            ),
         )
+        if variables is not None:
+            self._set_modulation(
+                [variables[f"projectors.{i}"] for i in range(len(target_dims))],
+                variables["adam_case_film_scale_strength_log"],
+                variables["adam_case_film_shift_strength_log"],
+            )
+            return
         dtype = PRECISION_DICT[precision]
         self._set_modulation(
             [
@@ -133,17 +155,19 @@ class CaseFiLMConditioner(NativeOP):
         code = xp.reshape(case_embd, (1, self.dim_case_embd))
         return self.case_layer2(self.case_layer1(code))
 
-    def modulate(self, xx: Array, case_code: Array, target_idx: int) -> Array:
-        """Modulate one feature target without changing its leading axes."""
-        xp = array_api_compat.array_namespace(xx, case_code)
-        film = xp_matmul(case_code, self.projectors[target_idx])
+    def modulation(self, case_code: Array, target_idx: int) -> tuple[Array, Array]:
+        """Return the fractional gain and shift for one target's feature axis."""
+        xp = array_api_compat.array_namespace(case_code)
+        film = xp_matmul(case_code, self.projectors[target_idx])[0]
         dim = self.target_dims[target_idx]
-        shape = (1,) * (xx.ndim - 1) + (dim,)
-        gamma = xp.reshape(film[..., :dim], shape)
-        beta = xp.reshape(film[..., dim:], shape)
         scale = xp.exp(self.adam_case_film_scale_strength_log[target_idx])
         shift = xp.exp(self.adam_case_film_shift_strength_log[target_idx])
-        return xx + xx * (scale * xp.tanh(gamma)) + shift * xp.tanh(beta)
+        return scale * xp.tanh(film[:dim]), shift * xp.tanh(film[dim:])
+
+    def modulate(self, xx: Array, case_code: Array, target_idx: int) -> Array:
+        """Apply the gain as a residual to retain small increments at low precision."""
+        gain, shift = self.modulation(case_code, target_idx)
+        return xx + xx * gain + shift
 
     def variables(self) -> dict[str, np.ndarray]:
         """Return weights under the PyTorch conditioner state-dict keys."""
@@ -161,36 +185,6 @@ class CaseFiLMConditioner(NativeOP):
                 for i, weight in enumerate(self.projectors)
             },
         }
-
-    def set_variables(self, variables: dict[str, Array]) -> None:
-        """Restore weights without altering the target configuration."""
-        self.case_layer1["matrix"] = variables["case_layer1.matrix"]
-        self.case_layer2["matrix"] = variables["case_layer2.matrix"]
-        self._set_modulation(
-            [variables[f"projectors.{i}"] for i in range(len(self.target_dims))],
-            variables["adam_case_film_scale_strength_log"],
-            variables["adam_case_film_shift_strength_log"],
-        )
-
-    def serialize(self) -> dict[str, Any]:
-        return {
-            "dim_case_embd": self.dim_case_embd,
-            "dim_descrpt": self.dim_descrpt,
-            "target_dims": self.target_dims,
-            "activation_function": self.activation_function,
-            "precision": self.precision,
-            "seed": None,
-            "trainable": self.trainable,
-            "@variables": self.variables(),
-        }
-
-    @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> "CaseFiLMConditioner":
-        data = data.copy()
-        variables = data.pop("@variables")
-        obj = cls(**data)
-        obj.set_variables(variables)
-        return obj
 
 
 class GLUFittingNet(ExpertContainer, NativeOP):
@@ -265,6 +259,8 @@ class GLUFittingNet(ExpertContainer, NativeOP):
         dim_case_embd: int = 0,
         case_film_embd: bool = False,
         experts: Sequence[int] | None = None,
+        *,
+        _variables: dict[str, Array] | None = None,
     ) -> None:
         if neuron is None:
             neuron = []
@@ -285,29 +281,42 @@ class GLUFittingNet(ExpertContainer, NativeOP):
         self.case_film_embd = bool(case_film_embd and self.dim_case_embd > 0)
         self.experts = None if experts is None else [int(n) for n in experts]
 
-        # === Step 1. Build GLU hidden layers ===
-        # Each hidden layer is a linear map to 2*hidden_dim, split into
-        # value and gate halves: out = val * act(gate).
-        layer_cls = layers(self).NativeLayer
+        def projection(
+            prefix: str, index: int, dim_in: int, dim_out: int, bias: bool
+        ) -> NativeOP:
+            weights = None
+            if _variables is not None:
+                weights = {"w": _variables[f"{prefix}.matrix"]}
+                if bias:
+                    weights["b"] = _variables[f"{prefix}.bias"]
+                if self.experts is not None:
+                    names = expert_shapes(
+                        *self.experts, (dim_in, dim_out), (dim_out,) if bias else None
+                    )
+                    for name in names:
+                        weights[name] = _variables[f"{prefix}.{name}"]
+            return linear_with_experts(
+                layers(self).NativeLayer,
+                self.experts,
+                dim_in,
+                dim_out,
+                bias=bias,
+                precision=self.precision,
+                seed=child_seed(seed, index),
+                trainable=self.trainable,
+                _variables=weights,
+            )
+
+        # === Step 1. Project the value and gate together ===
         hidden_layers = []
         dim_in = self.in_dim
-        for layer_idx, hidden_dim in enumerate(self.neuron):
+        for index, width in enumerate(self.neuron):
             hidden_layers.append(
-                linear_with_experts(
-                    layer_cls,
-                    self.experts,
-                    dim_in,
-                    2 * hidden_dim,
-                    bias=True,
-                    use_timestep=False,
-                    activation_function=None,
-                    resnet=False,
-                    precision=self.precision,
-                    seed=child_seed(seed, layer_idx),
-                    trainable=trainable,
+                projection(
+                    f"hidden_layers.{index}.linear", index, dim_in, 2 * width, True
                 )
             )
-            dim_in = hidden_dim
+            dim_in = width
         self.hidden_layers = module_list(self, hidden_layers)
 
         # === Step 2. Build optional case FiLM conditioner ===
@@ -320,24 +329,27 @@ class GLUFittingNet(ExpertContainer, NativeOP):
                 precision=self.precision,
                 seed=child_seed(seed, len(self.neuron)),
                 trainable=trainable,
+                variables=(
+                    {
+                        key.removeprefix("case_film."): value
+                        for key, value in _variables.items()
+                        if key.startswith("case_film.")
+                    }
+                    if _variables is not None
+                    else None
+                ),
             )
             if self.case_film_embd
             else None
         )
 
         # === Step 3. Build output projection ===
-        self.output_layer = linear_with_experts(
-            layer_cls,
-            self.experts,
+        self.output_layer = projection(
+            "output_layer",
+            len(self.neuron) + int(self.case_film_embd),
             dim_in,
             self.out_dim,
-            bias=self.bias_out,
-            use_timestep=False,
-            activation_function=None,
-            resnet=False,
-            precision=self.precision,
-            seed=child_seed(seed, len(self.neuron) + int(self.case_film_embd)),
-            trainable=trainable,
+            self.bias_out,
         )
 
     def _expert_members(self) -> list[str]:
@@ -454,26 +466,8 @@ class GLUFittingNet(ExpertContainer, NativeOP):
         data = data.copy()
         check_version_compatibility(data.pop("@version", 1), 1, 1)
         data.pop("@class", None)
-        variables = data.pop("@variables", {})
-        obj = cls(**data)
-        for prefix, layer in obj._named_layers().items():
-            weights = {"w": variables[f"{prefix}.matrix"]}
-            if layer.b is not None:
-                weights["b"] = variables[f"{prefix}.bias"]
-            if isinstance(layer, ExpertWeights):
-                for name in MAP_EXPERT_ATTRS:
-                    if getattr(layer, name) is not None:
-                        weights[name] = variables[f"{prefix}.{name}"]
-            layer._load_variables(weights)
-        if obj.case_film is not None:
-            obj.case_film.set_variables(
-                {
-                    key.removeprefix("case_film."): value
-                    for key, value in variables.items()
-                    if key.startswith("case_film.")
-                }
-            )
-        return obj
+        variables = data.pop("@variables")
+        return cls(**data, _variables=variables)
 
 
 class SeZMNetworkCollection(NetworkCollection):
@@ -516,8 +510,8 @@ class SeZMNetworkCollection(NetworkCollection):
     def _bind_networks(self, networks: list[GLUFittingNet | None]) -> None:
         self.networks = self._networks = networks
 
-    def _convert_key(self, key: int | tuple[int, ...] | str) -> int:
-        idx = super()._convert_key(key)
+    def slot_index(self, key: int | tuple[int, ...] | str) -> int:
+        idx = super().slot_index(key)
         if not (0 <= idx < self.ntypes**self.ndim):
             raise KeyError(
                 f"key {key} maps to index {idx}, outside [0, {self.ntypes**self.ndim})"
@@ -538,27 +532,20 @@ class SeZMNetworkCollection(NetworkCollection):
             layers = [*net.hidden_layers, net.output_layer]
             if net.case_film_embd:
                 conditioner = net.case_film
-                code = to_numpy_array(conditioner(case_embd))
-                scale_strength = np.exp(
-                    to_numpy_array(conditioner.adam_case_film_scale_strength_log)
-                )
-                shift_strength = np.exp(
-                    to_numpy_array(conditioner.adam_case_film_shift_strength_log)
-                )
+                code = conditioner(case_embd)
                 for target_idx, layer in enumerate(layers):
-                    width = conditioner.target_dims[target_idx]
-                    film = code @ to_numpy_array(conditioner.projectors[target_idx])
-                    scale = 1.0 + scale_strength[target_idx] * np.tanh(film[0, :width])
-                    shift = shift_strength[target_idx] * np.tanh(film[0, width:])
+                    gain, shift = conditioner.modulation(code, target_idx)
+                    width = gain.shape[0]
                     weight = to_numpy_array(layer.w).copy()
                     bias = (
                         np.zeros(weight.shape[1], dtype=weight.dtype)
                         if layer.b is None
                         else to_numpy_array(layer.b).copy()
                     )
-                    bias += shift @ weight[:width]
-                    weight[:width] *= scale[:, None]
-                    layer["matrix"], layer["bias"] = weight, bias
+                    bias += to_numpy_array(shift) @ weight[:width]
+                    weight[:width] *= 1.0 + to_numpy_array(gain)[:, None]
+                    layer.set_weight("w", weight)
+                    layer.set_weight("b", bias)
                 net.case_film = None
                 net.case_film_embd = False
                 net.bias_out = True
@@ -571,8 +558,8 @@ class SeZMNetworkCollection(NetworkCollection):
                     if layer.b is None
                     else to_numpy_array(layer.b)
                 )
-                layer["matrix"] = weight[:kept].copy()
-                layer["bias"] = bias + case @ weight[kept:]
+                layer.set_weight("w", weight[:kept].copy())
+                layer.set_weight("b", bias + case @ weight[kept:])
                 net.in_dim = kept
                 if not net.hidden_layers:
                     net.bias_out = True
@@ -593,31 +580,33 @@ def _with_default_trainable(
     }
 
 
-def _resolve_auto_neuron(
-    neuron: list[int] | None,
+def resolve_auto_neuron(
+    neuron: list[int] | None = None,
     *,
     dim_descrpt: int,
-    numb_fparam: int,
-    numb_aparam: int,
-    dim_case_embd: int,
-    case_film_embd: bool,
-    use_aparam_as_mask: bool,
+    numb_fparam: int = 0,
+    numb_aparam: int = 0,
+    dim_case_embd: int = 0,
+    case_film_embd: bool = False,
+    use_aparam_as_mask: bool = False,
+    **options: Any,
 ) -> list[int]:
-    """Resolve SeZM fitting hidden widths, using 0 as the auto-width marker."""
-    resolved_neuron = [0] if neuron is None else [int(width) for width in neuron]
-    if any(width < 0 for width in resolved_neuron):
+    """Resolve zero widths from the input columns of a GLU fitting configuration."""
+    widths = [0] if neuron is None else [int(width) for width in neuron]
+    if any(width < 0 for width in widths):
         raise ValueError("`fitting_net.neuron` entries must be >= 0")
-    if 0 not in resolved_neuron:
-        return resolved_neuron
-    case_dim = 0 if case_film_embd else int(dim_case_embd)
-    dim_in = (
-        int(dim_descrpt)
-        + int(numb_fparam)
-        + (0 if use_aparam_as_mask else int(numb_aparam))
-        + case_dim
+    if 0 not in widths:
+        return widths
+    dim_in = fitting_input_width(
+        dim_descrpt,
+        numb_fparam,
+        numb_aparam,
+        dim_case_embd,
+        use_aparam_as_mask=use_aparam_as_mask,
+        case_film_embd=case_film_embd,
     )
-    resolved_width = int(32 * math.ceil((8.0 * float(dim_in) / 3.0) / 32.0))
-    return [resolved_width if width == 0 else width for width in resolved_neuron]
+    resolved = resolve_swiglu_hidden_width(dim_in, multiple=32)
+    return [resolved if width == 0 else width for width in widths]
 
 
 @InvarFitting.register("dpa4_ener")
@@ -652,7 +641,7 @@ class SeZMEnergyFittingNet(InvarFitting):
         default_fparam: list | None = None,
         **kwargs: Any,
     ) -> None:
-        neuron = _resolve_auto_neuron(
+        neuron = resolve_auto_neuron(
             neuron,
             dim_descrpt=dim_descrpt,
             numb_fparam=numb_fparam,
@@ -686,9 +675,6 @@ class SeZMEnergyFittingNet(InvarFitting):
     def _make_networks(
         self, in_dim: int, net_dim_out: int, seed: int | list[int] | None
     ) -> SeZMNetworkCollection:
-        # FiLM modulates the hidden states instead of adding input columns.
-        if self.case_film_embd:
-            in_dim -= self.dim_case_embd
         net_cls = self._network_collection.NETWORK_TYPE_MAP["sezm_fitting_network"]
         return self._network_collection(
             1 if not self.mixed_types else 0,
@@ -720,8 +706,6 @@ class SeZMEnergyFittingNet(InvarFitting):
     def fold_case_embedding(self) -> None:
         """Absorb a deployed case into the GLU affine maps."""
         if not self.dim_case_embd:
-            return
-        if self.case_film_embd and self.eval_return_middle_output:
             return
         self.nets.fold_case_embedding(self.case_embd)
         n_networks = self.ntypes if not self.mixed_types else 1

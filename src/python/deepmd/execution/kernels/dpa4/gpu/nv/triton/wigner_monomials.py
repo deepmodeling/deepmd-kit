@@ -9,20 +9,13 @@ monomial basis of the unit quaternion
     ``M[e, m] = q0^a_m * q1^b_m * q2^c_m * q3^d_m``,
 
 with ``a_m + b_m + c_m + d_m`` equal to the kernel degree, followed by one
-matrix multiply against a precomputed coefficient table.  The reference chain
-(power table, ``gather``, ``prod``) materializes three ``(4, P + 1, E)``
-intermediates per degree kernel, and its ``prod`` backward lowers to a
-``cumprod`` scan pair -- several milliseconds per model call at typical edge
-counts.  Here the exponent table is a compile-time constant: the kernel
+matrix multiply against a precomputed coefficient table. The Triton kernel
 builds the four scalar power ladders in registers and emits every monomial
 (and, in the backward, its four leave-one-out derivatives
 ``d M_m / d q_i = e_i * q_i^{e_i - 1} * prod_{j != i} q_j^{e_j}``) as an
-unrolled register product.  No intermediate ever touches DRAM.
+unrolled product.
 
-The operator is functional (``mutates_args=()``) with a fake kernel and an
-autograd formula whose backward is itself a ``triton_op``, so it composes
-with the SeZM ``make_fx`` lowering and the AOTInductor freeze exactly like
-the other ``sezm_triton`` operators.  The exponent table is passed as a
+The exponent table is passed as a
 Python ``list[int]`` and must be extracted from the coefficient buffers in
 eager context (module construction), never at trace time: a trace-time
 ``.tolist()`` on a tensor creates unbacked symbols and aborts export.
@@ -44,18 +37,14 @@ from deepmd.execution.runtime.device import (
     is_nvidia,
 )
 
+from . import (
+    TRITON_AVAILABLE,
+    has_no_edges,
+)
+
 __all__ = [
-    "WIGNER_MONOMIALS_TRITON_AVAILABLE",
     "wigner_monomials",
 ]
-
-try:
-    import triton
-    import triton.language as tl
-
-    WIGNER_MONOMIALS_TRITON_AVAILABLE = True
-except ImportError:  # pragma: no cover - exercised only without triton
-    WIGNER_MONOMIALS_TRITON_AVAILABLE = False
 
 _BLOCK_EDGES = 256
 
@@ -63,13 +52,18 @@ _BLOCK_EDGES = 256
 # ======================================================================
 # Eager reference / fallback implementations
 # ======================================================================
-def _monomials_reference(q: Tensor, exponents: list[int], max_power: int) -> Tensor:
-    """Eager ground truth: explicit power ladder and per-monomial products."""
-    n_mono = len(exponents) // 4
+def _power_table(q: Tensor, max_power: int) -> Tensor:
+    """Build all component powers with shape (E, max_power + 1, 4)."""
     powers = [torch.ones_like(q)]
     for _ in range(max_power):
         powers.append(powers[-1] * q)
-    table = torch.stack(powers, dim=1)  # (E, max_power + 1, 4)
+    return torch.stack(powers, dim=1)  # (E, max_power + 1, 4)
+
+
+def _monomials_reference(q: Tensor, exponents: list[int], max_power: int) -> Tensor:
+    """Eager ground truth: explicit power ladder and per-monomial products."""
+    n_mono = len(exponents) // 4
+    table = _power_table(q, max_power)
     columns = [
         (table[:, exponents[4 * m + 0], 0] * table[:, exponents[4 * m + 1], 1])
         * (table[:, exponents[4 * m + 2], 2] * table[:, exponents[4 * m + 3], 3])
@@ -83,10 +77,7 @@ def _monomials_backward_reference(
 ) -> Tensor:
     """Closed-form eager backward returning ``grad_q`` with shape (E, 4)."""
     n_mono = len(exponents) // 4
-    powers = [torch.ones_like(q)]
-    for _ in range(max_power):
-        powers.append(powers[-1] * q)
-    table = torch.stack(powers, dim=1)  # (E, max_power + 1, 4)
+    table = _power_table(q, max_power)
     grad_q = torch.zeros_like(q)
     for m in range(n_mono):
         e = exponents[4 * m : 4 * m + 4]
@@ -105,7 +96,29 @@ def _monomials_backward_reference(
 # ======================================================================
 # Triton kernels
 # ======================================================================
-if WIGNER_MONOMIALS_TRITON_AVAILABLE:
+if TRITON_AVAILABLE:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _component_powers(q_ptr, offs, mask, MAXP: tl.constexpr, BLOCK_M: tl.constexpr):
+        q0 = tl.load(q_ptr + offs * 4 + 0, mask=mask, other=0.0)
+        q1 = tl.load(q_ptr + offs * 4 + 1, mask=mask, other=0.0)
+        q2 = tl.load(q_ptr + offs * 4 + 2, mask=mask, other=0.0)
+        q3 = tl.load(q_ptr + offs * 4 + 3, mask=mask, other=0.0)
+
+        ones = tl.full((BLOCK_M,), 1.0, dtype=tl.float32)
+        p0 = (ones,)
+        p1 = (ones,)
+        p2 = (ones,)
+        p3 = (ones,)
+        for _ in tl.static_range(MAXP):
+            p0 = p0 + (p0[-1] * q0,)
+            p1 = p1 + (p1[-1] * q1,)
+            p2 = p2 + (p2[-1] * q2,)
+            p3 = p3 + (p3[-1] * q3,)
+
+        return p0, p1, p2, p3
 
     @triton.jit
     def _monomials_fwd_kernel(
@@ -122,21 +135,7 @@ if WIGNER_MONOMIALS_TRITON_AVAILABLE:
         offs = (pid * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
         mask = offs < n_edge
 
-        q0 = tl.load(q_ptr + offs * 4 + 0, mask=mask, other=0.0)
-        q1 = tl.load(q_ptr + offs * 4 + 1, mask=mask, other=0.0)
-        q2 = tl.load(q_ptr + offs * 4 + 2, mask=mask, other=0.0)
-        q3 = tl.load(q_ptr + offs * 4 + 3, mask=mask, other=0.0)
-
-        ones = tl.full((BLOCK_M,), 1.0, dtype=tl.float32)
-        p0 = (ones,)
-        p1 = (ones,)
-        p2 = (ones,)
-        p3 = (ones,)
-        for _ in tl.static_range(MAXP):
-            p0 = p0 + (p0[-1] * q0,)
-            p1 = p1 + (p1[-1] * q1,)
-            p2 = p2 + (p2[-1] * q2,)
-            p3 = p3 + (p3[-1] * q3,)
+        p0, p1, p2, p3 = _component_powers(q_ptr, offs, mask, MAXP, BLOCK_M)
 
         # ``+ 0`` forces the tuple index to a constexpr expression, which the
         # Triton frontend requires for subscripting loop-carried tuples.
@@ -162,21 +161,7 @@ if WIGNER_MONOMIALS_TRITON_AVAILABLE:
         offs = (pid * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
         mask = offs < n_edge
 
-        q0 = tl.load(q_ptr + offs * 4 + 0, mask=mask, other=0.0)
-        q1 = tl.load(q_ptr + offs * 4 + 1, mask=mask, other=0.0)
-        q2 = tl.load(q_ptr + offs * 4 + 2, mask=mask, other=0.0)
-        q3 = tl.load(q_ptr + offs * 4 + 3, mask=mask, other=0.0)
-
-        ones = tl.full((BLOCK_M,), 1.0, dtype=tl.float32)
-        p0 = (ones,)
-        p1 = (ones,)
-        p2 = (ones,)
-        p3 = (ones,)
-        for _ in tl.static_range(MAXP):
-            p0 = p0 + (p0[-1] * q0,)
-            p1 = p1 + (p1[-1] * q1,)
-            p2 = p2 + (p2[-1] * q2,)
-            p3 = p3 + (p3[-1] * q3,)
+        p0, p1, p2, p3 = _component_powers(q_ptr, offs, mask, MAXP, BLOCK_M)
 
         g0 = tl.zeros((BLOCK_M,), dtype=tl.float32)
         g1 = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -340,9 +325,7 @@ if WIGNER_MONOMIALS_TRITON_AVAILABLE:
 # ======================================================================
 def _use_triton(tensor: Tensor) -> bool:
     return (
-        WIGNER_MONOMIALS_TRITON_AVAILABLE
-        and is_nvidia(tensor.device)
-        and tensor.dtype is torch.float32
+        TRITON_AVAILABLE and is_nvidia(tensor.device) and tensor.dtype is torch.float32
     )
 
 
@@ -352,7 +335,7 @@ def _forward_impl(q: Tensor, exponents: list[int], max_power: int) -> Tensor:
     n_edge = q.shape[0]
     n_mono = len(exponents) // 4
     out = torch.empty((n_edge, n_mono), device=q.device, dtype=q.dtype)
-    if type(n_edge) is int and n_edge == 0:
+    if has_no_edges(n_edge):
         return out
     wrap_triton(_monomials_fwd_kernel)[(triton.cdiv(n_edge, _BLOCK_EDGES),)](
         q.contiguous(),
@@ -375,7 +358,7 @@ def _backward_impl(
         return _monomials_backward_reference(grad_out, q, exponents, int(max_power))
     n_edge = q.shape[0]
     grad_q = torch.empty((n_edge, 4), device=q.device, dtype=q.dtype)
-    if type(n_edge) is int and n_edge == 0:
+    if has_no_edges(n_edge):
         return grad_q
     wrap_triton(_monomials_bwd_kernel)[(triton.cdiv(n_edge, _BLOCK_EDGES),)](
         grad_out.contiguous(),
@@ -403,7 +386,7 @@ def _second_order_impl(
     n_mono = len(exponents) // 4
     grad_grad_out = torch.empty_like(grad_out)
     grad_q = torch.zeros_like(q)
-    if type(n_edge) is int and n_edge == 0:
+    if has_no_edges(n_edge):
         return grad_grad_out, grad_q
     exponent_table = torch.tensor(exponents, dtype=torch.int32, device=q.device)
     block_e = 16
@@ -479,12 +462,9 @@ def _bwd_setup_context(ctx, inputs, output):
 def _bwd_backward(ctx, grad_grad_q):
     """Second order of the monomial basis.
 
-    Unlike the rotation and mixing operators this basis is a polynomial in
-    ``q``, not a multilinear form, so the second order is a Hessian contraction
-    and cannot be assembled from the first-order kernels. The eager closed form
-    is differentiable to all orders and its operand is only ``(E, 4)``, so
-    differentiating it is exact and costs nothing measurable beside the rotation
-    kernels it feeds.
+    When Triton is available and gradient recording is off, the tiled
+    kernel contracts the Hessian for FP32 inputs on NVIDIA GPUs.
+    Otherwise autograd differentiates the eager first derivative.
     """
     grad_out, q = ctx.saved_tensors
     if grad_grad_q is None:
@@ -498,18 +478,14 @@ def _bwd_backward(ctx, grad_grad_q):
             ctx.max_power,
         )
         return grad_grad_out, grad_q_out, None, None
-    with torch.enable_grad():
-        grad_out_leaf = grad_out.detach().requires_grad_()
-        q_leaf = q.detach().requires_grad_()
-        grad_q = _monomials_backward_reference(
-            grad_out_leaf, q_leaf, ctx.exponents, ctx.max_power
-        )
-        grad_grad_out, grad_q_out = torch.autograd.grad(
-            grad_q,
-            (grad_out_leaf, q_leaf),
-            grad_grad_q,
-            create_graph=torch.is_grad_enabled(),
-        )
+    # The VJP treats the two operands as independent arguments while
+    # preserving their connections to any enclosing derivative graph.
+    _, pullback = torch.func.vjp(
+        lambda g, x: _monomials_backward_reference(g, x, ctx.exponents, ctx.max_power),
+        grad_out,
+        q,
+    )
+    grad_grad_out, grad_q_out = pullback(grad_grad_q)
     return grad_grad_out, grad_q_out, None, None
 
 

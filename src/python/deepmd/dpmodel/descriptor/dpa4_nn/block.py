@@ -11,7 +11,6 @@ from __future__ import (
     annotations,
 )
 
-import math
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -36,6 +35,8 @@ from deepmd.dpmodel.nn.seed import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
+    get_promoted_dtype,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -43,20 +44,22 @@ from deepmd.dpmodel.serialization import (
 
 from .attn_res import (
     DepthAttnRes,
+    node_scalar,
 )
 from .ffn import (
     EquivariantFFN,
+)
+from .indexing import (
+    get_so3_dim_of_lmax,
 )
 from .norm import (
     EquivariantRMSNorm,
 )
 from .so2 import (
     SO2Convolution,
-    radial_mixing,
 )
 from .utils import (
-    ATTN_RES_MODES,
-    get_promoted_dtype,
+    parse_depth_attn_res,
 )
 from .variables import (
     collect_module_variables,
@@ -77,46 +80,6 @@ if TYPE_CHECKING:
 
     from .edge_cache import (
         EdgeCache,
-    )
-
-
-def exchange_ghost_features(
-    x: Array,
-    comm_dict: dict[str, Array],
-) -> Array:
-    """
-    Refresh ghost-node features from their owner ranks via MPI border exchange.
-
-    SeZM node features are SO(3) coefficients expressed in the shared global
-    frame, so a ghost atom and its owner carry identical features and the
-    per-row owner->ghost copy is exact and equivariance-preserving. The opaque
-    ``deepmd_export::border_op`` performs the exchange and carries a registered
-    backward (reverse communication of gradients), so a single
-    ``autograd.grad(energy, edge_vec)`` accumulates cross-rank force
-    contributions when every rank runs the exchange in lockstep.
-
-    This is applied to the SO(2) convolution input — the descriptor's only
-    cross-node operation — so ghost rows are correct exactly where message
-    passing reads them, regardless of how the (per-node) attention-residual
-    history that produced the input populated its ghost rows.
-
-    Parameters
-    ----------
-    x
-        Extended node features with shape (nall, D, 1, channels). Owned-atom rows
-        hold up-to-date values; ghost rows are overwritten by this call.
-    comm_dict
-        Border-exchange tensors ``send_list``, ``send_proc``, ``recv_proc``,
-        ``send_num``, ``recv_num``, ``communicator``, ``nlocal``, ``nghost``.
-
-    Returns
-    -------
-    Array
-        Node features with ghost rows filled, same shape as ``x``.
-    """
-    raise NotImplementedError(
-        "Multi-rank border exchange (comm_dict) is not supported in the "
-        "dpmodel backend."
     )
 
 
@@ -157,14 +120,15 @@ class SeZMInteractionBlock(NativeOP):
         If True, enable cross-focus softmax competition in SO(2) convolution.
     focus_norm
         If True, RMS-normalize the cross-focus competition scalars before the
-        softmax. The competition input is envelope-gated and vanishes at the
-        cutoff, so ``False`` drops the norm to keep the competition smooth there.
+        softmax. The envelope suppresses each aggregated message at the
+        cutoff independently of the focus scores.
     so2_norm
         If True, apply intermediate ReducedEquivariantRMSNorm between SO(2) mixing layers.
         When False (default), no normalization is applied between layers.
     mixing_layers
-        Number of learnable mixing layers in the per-edge message core. ``0``
-        applies only the edge-condition modulation.
+        Number of learnable edge mixing layers. With zero layers the SO(2)
+        path skips rotations only for ``radial_so2_mode="none"`` without a
+        node-wise grid product. The Cartesian path retains one tensor product.
     so2_attn_res
         Depth-wise attention residual mode across the internal SO(2) layer
         history. Must be one of ``"none"``, ``"independent"``, or
@@ -381,92 +345,30 @@ class SeZMInteractionBlock(NativeOP):
         self.node_lmax = self.lmax if node_lmax is None else int(node_lmax)
         if self.node_lmax < self.lmax:
             raise ValueError("`node_lmax` must be >= `lmax`")
-        self.mp_ebed_dim = (self.lmax + 1) ** 2
-        self.node_ebed_dim = (self.node_lmax + 1) ** 2
-        self.mmax = int(self.lmax if mmax is None else mmax)
-        if self.mmax < 0:
-            raise ValueError("`mmax` must be non-negative")
-        if self.mmax > self.lmax:
-            raise ValueError("`mmax` must be <= `lmax`")
+        self.mp_ebed_dim = get_so3_dim_of_lmax(self.lmax)
+        self.node_ebed_dim = get_so3_dim_of_lmax(self.node_lmax)
         self.kmax = int(kmax)
-        if self.kmax < 0:
-            raise ValueError("`kmax` must be non-negative")
         self.channels = int(channels)
-        self.n_focus = int(n_focus)
-        if self.n_focus < 1:
-            raise ValueError("`n_focus` must be >= 1")
-        self.focus_dim = int(focus_dim)
-        if self.focus_dim < 0:
-            raise ValueError("`focus_dim` must be >= 0")
-        self.focus_compete = bool(focus_compete)
-        self.focus_norm = bool(focus_norm)
-        self.so2_norm = bool(so2_norm)
-        self.mixing_layers = int(mixing_layers)
-        self.so2_attn_res_mode = str(so2_attn_res).lower()
-        if self.so2_attn_res_mode not in ATTN_RES_MODES:
-            raise ValueError(
-                "`so2_attn_res` must be one of 'none', 'independent', or 'dependent'"
-            )
-        self.radial_so2_mode, self.radial_so2_rank = radial_mixing(
-            radial_so2_mode, radial_so2_rank
-        )
-        self.edge_cartesian = bool(edge_cartesian)
-        self.node_cartesian = str(node_cartesian)
-        self.n_atten_head = int(n_atten_head)
-        self.atten_f_mix = bool(atten_f_mix)
-        self.use_atten_v_proj = bool(atten_v_proj)
-        self.use_atten_o_proj = bool(atten_o_proj)
         self.so2_pre_norm = bool(so2_pre_norm)
         self.so2_post_norm = bool(so2_post_norm)
         self.so2_post_norm_eps = float(so2_post_norm_eps)
         self.ffn_pre_norm = bool(ffn_pre_norm)
         self.ffn_post_norm = bool(ffn_post_norm)
         self.ffn_neurons = int(ffn_neurons)
-        self.node_wise_grid_mlp = bool(node_wise_grid_mlp)
-        self.node_wise_grid_branch = int(node_wise_grid_branch)
-        self.message_node_grid_mlp = bool(message_node_grid_mlp)
-        self.message_node_grid_branch = int(message_node_grid_branch)
         self.ffn_grid_mlp = bool(ffn_grid_mlp)
         self.ffn_grid_branch = int(ffn_grid_branch)
-        if (
-            min(
-                self.node_wise_grid_branch,
-                self.message_node_grid_branch,
-                self.ffn_grid_branch,
-            )
-            < 0
-        ):
-            raise ValueError("grid branch counts must be non-negative")
         self.ffn_blocks = int(ffn_blocks)
         if self.ffn_blocks < 1:
             raise ValueError("`ffn_blocks` must be >= 1")
         self.layer_scale = bool(layer_scale)
-        self.full_attn_res_mode = str(full_attn_res).lower()
-        if self.full_attn_res_mode not in ATTN_RES_MODES:
-            raise ValueError(
-                "`full_attn_res` must be one of 'none', 'independent', or 'dependent'"
-            )
-        self.block_attn_res_mode = str(block_attn_res).lower()
-        if self.block_attn_res_mode not in ATTN_RES_MODES:
-            raise ValueError(
-                "`block_attn_res` must be one of 'none', 'independent', or 'dependent'"
-            )
+        self.full_attn_res_mode, self.block_attn_res_mode = parse_depth_attn_res(
+            full_attn_res, block_attn_res
+        )
         self.use_full_attn_res = self.full_attn_res_mode != "none"
         self.use_block_attn_res = self.block_attn_res_mode != "none"
-        if self.use_full_attn_res and self.use_block_attn_res:
-            raise ValueError(
-                "`full_attn_res` and `block_attn_res` cannot both be enabled"
-            )
-        self.so2_s2_activation = bool(so2_s2_activation)
-        self.node_wise_s2 = bool(node_wise_s2)
-        self.node_wise_so3 = bool(node_wise_so3)
-        self.message_node_s2 = bool(message_node_s2)
-        self.message_node_so3 = bool(message_node_so3)
         self.ffn_s2_activation = bool(ffn_s2_activation)
         self.ffn_so3_grid = bool(ffn_so3_grid)
-        self.so2_lebedev_quadrature = bool(so2_lebedev_quadrature)
         self.ffn_lebedev_quadrature = bool(ffn_lebedev_quadrature)
-        self.so2_activation_function = str(so2_activation_function)
         self.ffn_activation_function = str(ffn_activation_function)
         self.ffn_glu_activation = bool(ffn_glu_activation)
         self.mlp_bias = bool(mlp_bias)
@@ -491,37 +393,37 @@ class SeZMInteractionBlock(NativeOP):
         self.so2_conv = self._convolution_cls(
             parity=self.parity,
             lmax=self.lmax,
-            mmax=self.mmax,
+            mmax=mmax,
             kmax=self.kmax,
             channels=self.channels,
-            n_focus=self.n_focus,
-            focus_dim=self.focus_dim,
-            focus_compete=self.focus_compete,
-            focus_norm=self.focus_norm,
-            so2_norm=self.so2_norm,
-            mixing_layers=self.mixing_layers,
-            so2_attn_res=self.so2_attn_res_mode,
-            radial_so2_mode=self.radial_so2_mode,
-            radial_so2_rank=self.radial_so2_rank,
-            edge_cartesian=self.edge_cartesian,
-            node_cartesian=self.node_cartesian,
+            n_focus=n_focus,
+            focus_dim=focus_dim,
+            focus_compete=focus_compete,
+            focus_norm=focus_norm,
+            so2_norm=so2_norm,
+            mixing_layers=mixing_layers,
+            so2_attn_res=so2_attn_res,
+            radial_so2_mode=radial_so2_mode,
+            radial_so2_rank=radial_so2_rank,
+            edge_cartesian=edge_cartesian,
+            node_cartesian=node_cartesian,
             layer_scale=self.layer_scale,
             n_atten_head=n_atten_head,
             atten_null_mass=atten_null_mass,
-            atten_f_mix=self.atten_f_mix,
-            atten_v_proj=self.use_atten_v_proj,
-            atten_o_proj=self.use_atten_o_proj,
-            s2_activation=self.so2_s2_activation,
-            node_wise_grid_mlp=self.node_wise_grid_mlp,
-            node_wise_grid_branch=self.node_wise_grid_branch,
-            message_node_grid_mlp=self.message_node_grid_mlp,
-            message_node_grid_branch=self.message_node_grid_branch,
-            node_wise_s2=self.node_wise_s2,
-            node_wise_so3=self.node_wise_so3,
-            message_node_s2=self.message_node_s2,
-            message_node_so3=self.message_node_so3,
-            lebedev_quadrature=self.so2_lebedev_quadrature,
-            activation_function=self.so2_activation_function,
+            atten_f_mix=atten_f_mix,
+            atten_v_proj=atten_v_proj,
+            atten_o_proj=atten_o_proj,
+            s2_activation=so2_s2_activation,
+            node_wise_grid_mlp=node_wise_grid_mlp,
+            node_wise_grid_branch=node_wise_grid_branch,
+            message_node_grid_mlp=message_node_grid_mlp,
+            message_node_grid_branch=message_node_grid_branch,
+            node_wise_s2=node_wise_s2,
+            node_wise_so3=node_wise_so3,
+            message_node_s2=message_node_s2,
+            message_node_so3=message_node_so3,
+            lebedev_quadrature=so2_lebedev_quadrature,
+            activation_function=so2_activation_function,
             mlp_bias=self.mlp_bias,
             eps=self.eps,
             precision=precision,
@@ -624,12 +526,7 @@ class SeZMInteractionBlock(NativeOP):
         unit_history: list[Array] | None = None,
         comm_dict: dict[str, Array] | None = None,
         ffn_routes: Sequence[UnitRoute] | None = None,
-    ) -> tuple[
-        Array,
-        Array | None,
-        Array | None,
-        list[Array] | None,
-    ]:
+    ) -> tuple[Array, list[Array]]:
         """
         Parameters
         ----------
@@ -656,101 +553,46 @@ class SeZMInteractionBlock(NativeOP):
 
         Returns
         -------
-        tuple[Array, Array | None, Array | None, list[Array] | None]
-            Tuple `(block_output, block_summary, so2_unit_output, ffn_unit_outputs)`
-            in canonical node layout. `block_output` is always returned.
-            Auxiliary outputs are mode-dependent and may be `None` when the
-            current caller does not need them:
-
-            - baseline path returns `(block_output, None, None, None)`
-            - full AttnRes path returns `(block_output, None, so2_unit_output, ffn_unit_outputs)`
-            - block AttnRes path returns `(block_output, block_summary, None, None)`
+        tuple[Array, list[Array]]
+            Block output and the additions to the depth history. Full
+            attention records the convolution and each FFN update. Block
+            attention records their sum. Residual shortcuts need no history.
         """
+        if not self.use_full_attn_res and not self.use_block_attn_res:
+            x = x + self._run_so2_unit(x, edge_cache, radial_feat, comm_dict)
+            for i in range(self.ffn_blocks):
+                route = None if ffn_routes is None else ffn_routes[i]
+                x = x + self._run_ffn_unit(x, i, route)
+            return x, []
+
         if self.use_full_attn_res:
-            return self._forward_with_full_attn_res(
-                x, edge_cache, radial_feat, unit_history, comm_dict, ffn_routes
-            )
-        if self.use_block_attn_res:
-            return self._forward_with_block_attn_res(
-                x, edge_cache, radial_feat, unit_history, comm_dict, ffn_routes
-            )
-        return self._forward_with_residual_shortcuts(
-            x, edge_cache, radial_feat, unit_history, comm_dict, ffn_routes
+            attention = self.full_attn_res_so2
+            ffn_attention = self.full_attn_res_ffns
+        else:
+            attention = self.block_attn_res_so2
+            ffn_attention = self.block_attn_res_ffns
+        source = attention(
+            sources=unit_history, scalar_extractor=node_scalar, current_x=x
         )
-
-    def _extract_l0_from_canonical(self, value: Array) -> Array:
-        """
-        Extract scalar channels from canonical node layout.
-
-        Parameters
-        ----------
-        value
-            Canonical node features with shape `(N, D, 1, C)`.
-
-        Returns
-        -------
-        Array
-            Scalar channels with shape (N, channels).
-        """
-        xp = array_api_compat.array_namespace(value)
-        return xp.reshape(value[:, 0, :, :], (value.shape[0], self.channels))
+        x = self._run_so2_unit(source, edge_cache, radial_feat, comm_dict)
+        # Unit attention extends the history after each update. Block
+        # attention keeps a running sum in its single unfinished entry.
+        history = [*unit_history, x]
+        for i, layer in enumerate(ffn_attention):
+            source = layer(sources=history, scalar_extractor=node_scalar, current_x=x)
+            route = None if ffn_routes is None else ffn_routes[i]
+            x = self._run_ffn_unit(source, i, route)
+            if self.use_full_attn_res:
+                history.append(x)
+            else:
+                history[-1] = history[-1] + x
+        return x, history[len(unit_history) :]
 
     def _exchange_features(self, x: Array, comm_dict: dict[str, Array]) -> Array:
-        return exchange_ghost_features(x, comm_dict)
-
-    def _exchange_halo(
-        self,
-        comm_dict: dict[str, Array],
-        source: Array,
-        **companions: Array | None,
-    ) -> dict[str, Array]:
-        """Refresh the halo rows of the SO(2) input and companion tensors in one exchange.
-
-        Non-``None`` tensors are flattened across trailing dimensions, packed
-        side by side starting with ``source`` followed by each companion in
-        keyword order, exchanged in a single communication round, and restored
-        to their original shapes and dtypes.
-
-        Parameters
-        ----------
-        comm_dict : dict[str, Array]
-            Border-exchange tensors.
-        source : Array
-            Primary node tensor with leading node axis ``N``.
-        **companions : Array | None
-            Optional named node tensors sharing the leading axis ``N``.
-            ``None`` entries are skipped.
-
-        Returns
-        -------
-        dict[str, Array]
-            Refreshed tensors keyed by ``"source"`` and each non-``None``
-            companion name, each restored to its input shape and dtype.
-        """
-        xp = array_api_compat.array_namespace(source)
-        n_node = source.shape[0]
-        originals: dict[str, Array] = {"source": source}
-        for key, value in companions.items():
-            if value is not None:
-                originals[key] = value
-        flat = {
-            key: xp.reshape(value, (n_node, math.prod(value.shape[1:])))
-            for key, value in originals.items()
-        }
-        packed = xp.concat(list(flat.values()), axis=1)
-        packed = self._exchange_features(packed[:, None, None, :], comm_dict)[
-            :, 0, 0, :
-        ]
-        refreshed: dict[str, Array] = {}
-        start = 0
-        for key, flat_val in flat.items():
-            stop = start + flat_val.shape[1]
-            orig = originals[key]
-            refreshed[key] = xp.reshape(
-                xp.astype(packed[:, start:stop], orig.dtype), orig.shape
-            )
-            start = stop
-        return refreshed
+        """Copy global-basis coefficients row by row to preserve equivariance."""
+        raise NotImplementedError(
+            "Multi-rank feature exchange requires the PyTorch execution backend."
+        )
 
     def _run_so2_unit(
         self,
@@ -786,13 +628,6 @@ class SeZMInteractionBlock(NativeOP):
         )
         return xp.concat([update, padding], axis=1)
 
-    @staticmethod
-    def _ffn_route(
-        ffn_routes: Sequence[UnitRoute] | None, unit_idx: int
-    ) -> UnitRoute | None:
-        """Route of one FFN subblock, or None for plain subblocks."""
-        return None if ffn_routes is None else ffn_routes[unit_idx]
-
     def _run_ffn_unit(
         self,
         x: Array,
@@ -816,225 +651,24 @@ class SeZMInteractionBlock(NativeOP):
         Array
             FFN unit output with shape `(N, D, 1, C)`.
         """
-        return self._run_ffn_unit_impl(x, unit_idx, route)
-
-    def _run_ffn_unit_impl(
-        self,
-        x: Array,
-        unit_idx: int,
-        route: UnitRoute | None = None,
-    ) -> Array:
-        """Run one FFN subblock implementation."""
-        xp = array_api_compat.array_namespace(x)
-        n_node = x.shape[0]
-        ebed_dim = x.shape[1]
-        channels = self.channels
-        x_ffn = xp.reshape(x, (n_node, ebed_dim, 1, channels))  # (N, D, 1, C)
-        x_pre = self.pre_ffn_norms[unit_idx](x_ffn)
+        x_pre = self.pre_ffn_norms[unit_idx](x)
         y: Array = self.ffns[unit_idx](x_pre, route)
         y = self.post_ffn_norms[unit_idx](y)
         if self.layer_scale:
+            xp = array_api_compat.array_namespace(x)
             device = array_api_compat.device(x)
             y = y * xp_asarray_nodetach(
                 xp, self.adam_ffn_layer_scales[unit_idx][...], device=device
             )
         return y
 
-    def _forward_with_residual_shortcuts(
-        self,
-        x: Array,
-        edge_cache: EdgeCache,
-        radial_feat: Array,
-        unit_history: list[Array] | None = None,
-        comm_dict: dict[str, Array] | None = None,
-        ffn_routes: Sequence[UnitRoute] | None = None,
-    ) -> tuple[
-        Array,
-        Array | None,
-        Array | None,
-        list[Array] | None,
-    ]:
-        """
-        Run the original residual-connected block path.
-
-        Parameters
-        ----------
-        x
-            Canonical node features with shape `(N, D, 1, C)`.
-        edge_cache
-            Edge cache.
-        radial_feat
-            Per-edge radial features with shape (E, lmax+1, C).
-        unit_history
-            Unused in the residual-connected path.
-        comm_dict
-            Border-exchange tensors for parallel inference, forwarded to the
-            SO(2) unit. The owned-atom residual reads the original ``x``, which
-            is already correct on owned rows.
-
-        Returns
-        -------
-        tuple[Array, Array | None, Array | None, list[Array] | None]
-            Tuple `(block_output, None, None, None)`.
-        """
-        so2_unit_output = self._run_so2_unit(x, edge_cache, radial_feat, comm_dict)
-        so2_state = x + so2_unit_output
-
-        ffn_state = so2_state
-        for i in range(self.ffn_blocks):
-            ffn_unit_output = self._run_ffn_unit(
-                ffn_state, i, self._ffn_route(ffn_routes, i)
-            )
-            ffn_state = ffn_state + ffn_unit_output
-
-        block_output = ffn_state
-        return block_output, None, None, None
-
-    def _forward_with_full_attn_res(
-        self,
-        x: Array,
-        edge_cache: EdgeCache,
-        radial_feat: Array,
-        unit_history: list[Array] | None = None,
-        comm_dict: dict[str, Array] | None = None,
-        ffn_routes: Sequence[UnitRoute] | None = None,
-    ) -> tuple[
-        Array,
-        Array | None,
-        Array | None,
-        list[Array] | None,
-    ]:
-        """
-        Run the block with full attention residuals over unit history.
-
-        Parameters
-        ----------
-        x
-            Current block input with shape `(N, D, 1, C)`.
-        edge_cache
-            Edge cache.
-        radial_feat
-            Per-edge radial features with shape (E, lmax+1, C).
-        unit_history
-            Truncated history in canonical node layout. Each source has shape
-            `(N, D, 1, C)`.
-        comm_dict
-            Border-exchange tensors for parallel inference, forwarded to the
-            SO(2) unit. The attention-residual aggregation is per-node, so the
-            ghost exchange at the convolution input restores ghost correctness
-            even when the history sources carry stale ghost rows.
-
-        Returns
-        -------
-        tuple[Array, Array | None, Array | None, list[Array] | None]
-            Tuple `(block_output, None, so2_unit_output, ffn_unit_outputs)`.
-        """
-        so2_input = self.full_attn_res_so2(
-            sources=unit_history,
-            scalar_extractor=self._extract_l0_from_canonical,
-            current_x=x,
-        )
-        so2_unit_output = self._run_so2_unit(
-            so2_input, edge_cache, radial_feat, comm_dict
-        )
-
-        completed_units = [*unit_history, so2_unit_output]
-        current_x = so2_unit_output
-        ffn_unit_outputs: list[Array] = []
-        for i in range(self.ffn_blocks):
-            ffn_input: Array = self.full_attn_res_ffns[i](
-                sources=completed_units,
-                scalar_extractor=self._extract_l0_from_canonical,
-                current_x=current_x,
-            )
-            ffn_unit_output = self._run_ffn_unit(
-                ffn_input, i, self._ffn_route(ffn_routes, i)
-            )
-            ffn_unit_outputs.append(ffn_unit_output)
-            completed_units.append(ffn_unit_output)
-            current_x = ffn_unit_output
-
-        block_output = current_x
-        return block_output, None, so2_unit_output, ffn_unit_outputs
-
-    def _forward_with_block_attn_res(
-        self,
-        x: Array,
-        edge_cache: EdgeCache,
-        radial_feat: Array,
-        unit_history: list[Array] | None = None,
-        comm_dict: dict[str, Array] | None = None,
-        ffn_routes: Sequence[UnitRoute] | None = None,
-    ) -> tuple[
-        Array,
-        Array | None,
-        Array | None,
-        list[Array] | None,
-    ]:
-        """
-        Run the block with block attention residuals over block history.
-
-        Parameters
-        ----------
-        x
-            Current block input with shape `(N, D, 1, C)`.
-        edge_cache
-            Edge cache.
-        radial_feat
-            Per-edge radial features with shape (E, lmax+1, C).
-        unit_history
-            Truncated block history in canonical node layout. Each source has shape
-            `(N, D, 1, C)`.
-        comm_dict
-            Border-exchange tensors for parallel inference, forwarded to the
-            SO(2) unit. The attention-residual aggregation is per-node, so the
-            ghost exchange at the convolution input restores ghost correctness
-            even when the history sources carry stale ghost rows.
-
-        Returns
-        -------
-        tuple[Array, Array | None, Array | None, list[Array] | None]
-            Tuple `(block_output, block_summary, None, None)`.
-        """
-        so2_input = self.block_attn_res_so2(
-            sources=unit_history,
-            scalar_extractor=self._extract_l0_from_canonical,
-            current_x=x,
-        )
-        so2_unit_output = self._run_so2_unit(
-            so2_input, edge_cache, radial_feat, comm_dict
-        )
-
-        partial_block = so2_unit_output
-        current_x = so2_unit_output
-        for i in range(self.ffn_blocks):
-            ffn_input: Array = self.block_attn_res_ffns[i](
-                sources=[*unit_history, partial_block],
-                scalar_extractor=self._extract_l0_from_canonical,
-                current_x=current_x,
-            )
-            ffn_unit_output = self._run_ffn_unit(
-                ffn_input, i, self._ffn_route(ffn_routes, i)
-            )
-            partial_block = partial_block + ffn_unit_output
-            current_x = ffn_unit_output
-
-        block_output = current_x
-        block_summary = partial_block
-        return block_output, block_summary, None, None
-
+    _CONV_MODULES = ("pre_so2_norm", "post_so2_norm", "so2_conv")
     _FFN_LISTS = ("ffns", "pre_ffn_norms", "post_ffn_norms")
     _ATTENTION_MODULES = ("full_attn_res_so2", "block_attn_res_so2")
     _ATTENTION_LISTS = ("full_attn_res_ffns", "block_attn_res_ffns")
 
-    def _checkpoint_modules(self) -> tuple[str, ...]:
-        """Return the single modules preceding the FFN lists in checkpoint order."""
-        return ("pre_so2_norm", "post_so2_norm", "so2_conv")
-
     def _variables(self) -> dict[str, np.ndarray]:
-        variables = collect_module_variables(
-            self, self._checkpoint_modules(), self._FFN_LISTS
-        )
+        variables = collect_module_variables(self, self._CONV_MODULES, self._FFN_LISTS)
         if self.adam_ffn_layer_scales is not None:
             for i, scale in enumerate(self.adam_ffn_layer_scales):
                 variables[f"adam_ffn_layer_scales.{i}"] = to_numpy_array(scale)
@@ -1046,9 +680,7 @@ class SeZMInteractionBlock(NativeOP):
         return variables
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        restore_module_variables(
-            self, variables, self._checkpoint_modules(), self._FFN_LISTS
-        )
+        restore_module_variables(self, variables, self._CONV_MODULES, self._FFN_LISTS)
         if self.adam_ffn_layer_scales is not None:
             scales = [
                 np.asarray(
@@ -1065,6 +697,7 @@ class SeZMInteractionBlock(NativeOP):
         )
 
     def serialize(self) -> dict[str, Any]:
+        """Store a standalone block with its construction settings and flat variables."""
         return {
             "@class": "SeZMInteractionBlock",
             "@version": 1,
@@ -1072,55 +705,55 @@ class SeZMInteractionBlock(NativeOP):
                 "lmax": self.lmax,
                 "parity": self.parity,
                 "node_lmax": self.node_lmax,
-                "mmax": self.mmax,
+                "mmax": self.so2_conv.mmax,
                 "kmax": self.kmax,
                 "channels": self.channels,
-                "n_focus": self.n_focus,
-                "focus_dim": self.focus_dim,
-                "focus_compete": self.focus_compete,
-                "focus_norm": self.focus_norm,
-                "so2_norm": self.so2_norm,
-                "mixing_layers": self.mixing_layers,
-                "so2_attn_res": self.so2_attn_res_mode,
-                "radial_so2_mode": self.radial_so2_mode,
-                "radial_so2_rank": self.radial_so2_rank,
-                "edge_cartesian": self.edge_cartesian,
-                "node_cartesian": self.node_cartesian,
-                "n_atten_head": self.n_atten_head,
-                "atten_f_mix": self.atten_f_mix,
-                "atten_v_proj": self.use_atten_v_proj,
-                "atten_o_proj": self.use_atten_o_proj,
+                "n_focus": self.so2_conv.n_focus,
+                "focus_dim": self.so2_conv.focus_dim,
+                "focus_compete": self.so2_conv.focus_compete,
+                "focus_norm": self.so2_conv.focus_norm,
+                "so2_norm": self.so2_conv.so2_norm,
+                "mixing_layers": self.so2_conv.mixing_layers,
+                "so2_attn_res": self.so2_conv.so2_attn_res_mode,
+                "radial_so2_mode": self.so2_conv.radial_so2_mode,
+                "radial_so2_rank": self.so2_conv.radial_so2_rank,
+                "edge_cartesian": self.so2_conv.edge_cartesian,
+                "node_cartesian": self.so2_conv.node_cartesian,
+                "n_atten_head": self.so2_conv.n_atten_head,
+                "atten_f_mix": self.so2_conv.atten_f_mix,
+                "atten_v_proj": self.so2_conv.use_atten_v_proj,
+                "atten_o_proj": self.so2_conv.use_atten_o_proj,
                 "so2_pre_norm": self.so2_pre_norm,
                 "so2_post_norm": self.so2_post_norm,
                 "so2_post_norm_eps": self.so2_post_norm_eps,
                 "ffn_pre_norm": self.ffn_pre_norm,
                 "ffn_post_norm": self.ffn_post_norm,
                 "ffn_neurons": self.ffn_neurons,
-                "node_wise_grid_mlp": self.node_wise_grid_mlp,
-                "node_wise_grid_branch": self.node_wise_grid_branch,
-                "message_node_grid_mlp": self.message_node_grid_mlp,
-                "message_node_grid_branch": self.message_node_grid_branch,
+                "node_wise_grid_mlp": self.so2_conv.node_wise_grid_mlp,
+                "node_wise_grid_branch": self.so2_conv.node_wise_grid_branch,
+                "message_node_grid_mlp": self.so2_conv.message_node_grid_mlp,
+                "message_node_grid_branch": self.so2_conv.message_node_grid_branch,
                 "ffn_grid_mlp": self.ffn_grid_mlp,
                 "ffn_grid_branch": self.ffn_grid_branch,
                 "ffn_blocks": self.ffn_blocks,
                 "full_attn_res": self.full_attn_res_mode,
                 "block_attn_res": self.block_attn_res_mode,
-                "so2_s2_activation": self.so2_s2_activation,
-                "node_wise_s2": self.node_wise_s2,
-                "node_wise_so3": self.node_wise_so3,
-                "message_node_s2": self.message_node_s2,
-                "message_node_so3": self.message_node_so3,
+                "so2_s2_activation": self.so2_conv.s2_activation,
+                "node_wise_s2": self.so2_conv.node_wise_s2,
+                "node_wise_so3": self.so2_conv.node_wise_so3,
+                "message_node_s2": self.so2_conv.message_node_s2,
+                "message_node_so3": self.so2_conv.message_node_so3,
                 "ffn_s2_activation": self.ffn_s2_activation,
                 "ffn_so3_grid": self.ffn_so3_grid,
-                "so2_lebedev_quadrature": self.so2_lebedev_quadrature,
+                "so2_lebedev_quadrature": self.so2_conv.lebedev_quadrature,
                 "ffn_lebedev_quadrature": self.ffn_lebedev_quadrature,
-                "so2_activation_function": self.so2_activation_function,
+                "so2_activation_function": self.so2_conv.activation_function,
                 "ffn_activation_function": self.ffn_activation_function,
                 "ffn_glu_activation": self.ffn_glu_activation,
                 "mlp_bias": self.mlp_bias,
                 "layer_scale": self.layer_scale,
                 "eps": self.eps,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+                "precision": precision_name(self.precision),
                 "experts": self.experts,
                 "trainable": self.trainable,
                 "seed": None,

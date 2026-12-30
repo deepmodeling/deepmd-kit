@@ -3,13 +3,12 @@
 
 import bisect
 import copy
-import functools
 import hashlib
 from collections.abc import (
     Iterator,
 )
-from dataclasses import (
-    replace,
+from pathlib import (
+    Path,
 )
 from typing import (
     Any,
@@ -30,22 +29,26 @@ from deepmd.data.array.sampling import (
     FrameSelection,
     shuffled_rows,
 )
+from deepmd.data.distance import (
+    assign_pair_margin,
+    pair_margin_frame_mask,
+)
 from deepmd.data.fields import (
     DataRequirementItem,
-    DataRequirementSourcePolicy,
     atomic_source_names,
     availability_requirement_keys,
     canonical_data_key,
     frame_major_extent,
     frame_type_counts,
     type_remap,
+    validate_atom_types,
 )
 from deepmd.data.paths import (
+    DPOSPath,
     DPPath,
 )
 from deepmd.dpmodel.precision import (
     GLOBAL_ENER_FLOAT_PRECISION,
-    GLOBAL_NP_FLOAT_PRECISION,
 )
 
 # Bound both HDF5 point-selection work and decoded storage per active set.
@@ -59,18 +62,18 @@ class DeepmdData:
     Parameters
     ----------
     sys_path
-            Path to the data system
+        Path to a directory or HDF5 group.
     set_prefix
-            Prefix for the directories of different sets
+        Prefix of the frame sets within the system.
     shuffle_test
-            If the test data are shuffled
+        Shuffle test rows after applying frame copy counts.
     type_map
-            Gives the name of different atom types
+        Element names in model order.
     optional_type_map
-            If the type_map.raw in each system is optional
-    sort_atoms : bool
-            Sort atoms by atom types. Required to enable when the data is directly fed to
-            descriptors except mixed types.
+        Allow systems without a ``type_map.raw`` file.
+    sort_atoms
+        Sort fixed-type atoms and their labels by model type. Mixed-type
+        frames retain source order.
     """
 
     def __init__(
@@ -83,7 +86,7 @@ class DeepmdData:
         *,
         sort_atoms: bool = True,
     ) -> None:
-        """Constructor."""
+        self.source_name = str(sys_path)
         root = DPPath(sys_path)
         if not root.is_dir():
             raise FileNotFoundError(f"System {sys_path} is not found!")
@@ -91,23 +94,35 @@ class DeepmdData:
         if not len(self.dirs):
             raise FileNotFoundError(f"No {set_prefix}.* is found in {sys_path}")
         self.dirs.sort()
-        # check mix_type format
-        error_format_msg = "if one of the set is of mixed_type format, then all of the sets in this system should be of mixed_type format!"
+        # Progress identifies sets by their configured names. Deferred reads
+        # and output protection must stay bound to the original directory.
+        self._set_names = [str(path) for path in self.dirs]
+        self._system_path = str(Path(sys_path).absolute())
+        if isinstance(root, DPOSPath) and not root.path.is_absolute():
+            self.dirs = [DPOSPath(Path(name).absolute()) for name in self._set_names]
         self.mixed_type = self._check_mode(self.dirs[0])
-        for set_item in self.dirs[1:]:
-            assert self._check_mode(set_item) == self.mixed_type, error_format_msg
-        # load atom type
-        self.atom_type = self._load_type(root)
-        self.natoms = len(self.atom_type)
-        # load atom type map
+        for directory in self.dirs[1:]:
+            if self._check_mode(directory) != self.mixed_type:
+                raise ValueError(
+                    "Expected real_atom_types.npy in every set or in none. "
+                    f"{self.dirs[0]} and {directory} disagree."
+                )
         self.type_map = self._load_type_map(root)
-        assert optional_type_map or self.type_map is not None, (
-            f"System {sys_path} must have type_map.raw in this mode! "
+        if self.type_map is None and not optional_type_map:
+            raise AssertionError(
+                f"System {sys_path} must have type_map.raw in this mode!"
+            )
+        path = root / "type.raw"
+        types = path.load_txt(ndmin=1)
+        validate_atom_types(
+            types,
+            f"Atom types in {path}",
+            len(self.type_map) if self.type_map is not None else None,
+            dtype=np.int32,
         )
-        if self.type_map is not None:
-            assert len(self.type_map) >= max(self.atom_type) + 1
-        # check pbc
-        self.pbc = self._check_pbc(root)
+        self.atom_type = types.astype(np.int32)
+        self.natoms = len(self.atom_type)
+        self.pbc = not (root / "nopbc").is_file()
         self.type_idx_map = type_remap(self.type_map, type_map)
         if self.type_idx_map is not None:
             missing_elements = [
@@ -130,102 +145,41 @@ class DeepmdData:
         self._model_ntypes = len(type_map or ())
         if self.mixed_type and self.type_map is None and not self._model_ntypes:
             raise RuntimeError("mixed_type format must have type_map!")
-        # make idx map
         self.sort_atoms = sort_atoms
         self.idx_map = self._make_idx_map(self.atom_type)
         self.requirements: dict[str, DataRequirementItem] = {}
-        # add box and coord
-        self.add("box", 9, must=self.pbc)
-        self.add("coord", 3, atomic=True, must=True)
-        # the training times of each frame
-        self.add("numb_copy", 1, default=1, dtype=int, source_policy="default")
-        # set counters
         self.set_count = 0
         self.iterator = 0
         self._batch_set_size = 0
-        self._batch_shuffle_state = None
-        self.shuffle_test = shuffle_test
+        self._batch_shuffle_state: tuple | None = None
+        self._batch_columns: SetColumns | None = None
+        self._batch_indices: np.ndarray | None = None
+        self._sampling_set_nframes: np.ndarray | None = None
+        self._shuffle_test = shuffle_test
+        self._test_rows: tuple[np.ndarray, np.ndarray] | None = None
+        self._test_set: FrameSelection | None = None
         self._set_sizes = {path: frame_count(path) for path in self.dirs}
         self.prefix_sum = np.cumsum(list(self._set_sizes.values())).tolist()
         self.nframes = self.prefix_sum[-1]
-
-    def add(
-        self,
-        key: str,
-        ndof: int,
-        atomic: bool = False,
-        must: bool = False,
-        high_prec: bool = False,
-        type_sel: list[int] | None = None,
-        repeat: int = 1,
-        default: float = 0.0,
-        dtype: np.dtype | None = None,
-        output_natoms_for_type_sel: bool = False,
-        special_shape: str | None = None,
-        source_policy: DataRequirementSourcePolicy = "tracked",
-    ) -> "DeepmdData":
-        """Add a data item that to be loaded.
-
-        Parameters
-        ----------
-        key
-            The key of the item. The corresponding data is stored in `sys_path/set.*/key.npy`
-        ndof
-            The number of dof
-        atomic
-            The item is an atomic property.
-            If False, the size of the data should be nframes x ndof
-            If True, the size of data should be nframes x natoms x ndof
-        must
-            The data file `sys_path/set.*/key.npy` must exist.
-            Optional tracked fields report missing data through ``find_<key>``.
-        high_prec
-            Load the data and store in float64, otherwise in float32
-        type_sel
-            Select certain type of atoms
-        repeat
-            Each component is repeated consecutively along the last axis.
-        default : float, default=0.
-            default value of data
-        dtype : np.dtype, optional
-            the dtype of data, overwrites `high_prec` if provided
-        output_natoms_for_type_sel : bool, optional
-            if True and type_sel is True, the atomic dimension will be natoms instead of nsel
-        special_shape : str, optional
-            Name of a loader-defined non-standard shape contract. ``"hessian"``
-            stores one full-frame ``(3 * natoms) x (3 * natoms)`` matrix per frame.
-            ``"frame_major"`` stores one variable-length ``(npoints, ndof)``
-            array per frame (e.g. grid/density), kept as a frame-major
-            ``(nframes, npoints, ndof)`` tensor without any natoms reshaping.
-        source_policy
-            Availability policy of the field, as in ``DataRequirementItem``.
-        """
-        requirement = DataRequirementItem(
-            key,
-            ndof,
-            atomic=atomic,
-            must=must,
-            high_prec=high_prec,
-            type_sel=type_sel,
-            repeat=repeat,
-            default=default,
-            dtype=dtype,
-            output_natoms_for_type_sel=output_natoms_for_type_sel,
-            special_shape=special_shape,
-            source_policy=source_policy,
+        self.add_data_requirements(
+            [
+                DataRequirementItem("box", 9, must=self.pbc),
+                DataRequirementItem("coord", 3, atomic=True, must=True),
+                DataRequirementItem(
+                    "numb_copy", 1, default=1, dtype=int, source_policy="default"
+                ),
+            ]
         )
-        self.add_data_requirements([requirement])
-        return self
 
     def add_data_requirements(self, requirements: list[DataRequirementItem]) -> None:
         """Register source fields without mutating the caller's requirements."""
         for item in requirements:
             key = canonical_data_key(item.key, atomic=item.atomic)
-            if key == "pair_margin":
-                item = replace(item, source_policy="derived")
-            elif item.source_policy == "derived":
-                raise ValueError(f"Unknown derived field {key!r}")
             self.requirements[key] = item
+            if key == "numb_copy":
+                self._batch_indices = None
+                self._test_rows = None
+                self._sampling_set_nframes = None
         self._bind_columns()
 
     def _bind_columns(self) -> None:
@@ -247,16 +201,20 @@ class DeepmdData:
             and not field.output_natoms_for_type_sel
             for field in self.requirements.values()
         )
-        for key in (
-            "batch_set",
-            "_batch_columns",
-            "_batch_indices",
-            "_batch_block",
-            "test_set",
-            "_test_rows",
-            "_sampling_set_nframes",
-        ):
-            self.__dict__.pop(key, None)
+        # Column layouts affect decoded data and test work budgets. The
+        # current shuffle and test row order depend only on copy counts.
+        active = self._batch_columns.directory if self._batch_columns else None
+        self._bind_batch_set(active)
+        self._test_set = None
+
+    def _bind_batch_set(self, directory: DPPath | None) -> None:
+        """Keep decoded arrays and their memory budget local to one set."""
+        self._batch_columns = (
+            self._columns(directory) if directory is not None else None
+        )
+        self.batch_set: dict[str, Any] | None = None
+        self._batch_block: tuple[int, int, dict[str, Any]] | None = None
+        self._cache_capacity = 0
 
     def check_batch_size(self, batch_size: int) -> tuple[DPPath, int] | None:
         """Return the first set smaller than a batch, if any."""
@@ -268,22 +226,24 @@ class DeepmdData:
     def _columns(self, directory: DPPath) -> SetColumns:
         return SetColumns(directory, self._set_sizes[directory], self._column_names)
 
-    def _copy_counts(self, directory: DPPath) -> np.ndarray:
-        source = SetRows(self._columns(directory))
-        _, copies = source.field(
-            "numb_copy", self.requirements["numb_copy"], self.atom_type, self.idx_map
+    def _copy_counts(self, columns: SetColumns) -> np.ndarray | None:
+        """Read explicit copy weights, keeping an absent column implicit."""
+        field = self.requirements["numb_copy"]
+        if columns.column("numb_copy", field.must) is None:
+            return None
+        _, copies = SetRows(columns).field(
+            "numb_copy", field, self.atom_type, self.idx_map
         )
         return copies.ravel()
 
-    @functools.cached_property
-    def _sampling_set_nframes(self) -> np.ndarray:
-        """Count frames in each set after its on-disk copy weights are applied."""
-        return np.asarray(
-            [self._copy_counts(path).sum() for path in self.dirs], dtype=np.int64
-        )
-
     def _sampling_batches(self, batch_size: int) -> tuple[np.ndarray, np.ndarray]:
         """Return nonempty set sizes and their draw counts after copy expansion."""
+        if self._sampling_set_nframes is None:
+            counts = []
+            for path, size in self._set_sizes.items():
+                copies = self._copy_counts(self._columns(path))
+                counts.append(size if copies is None else copies.sum())
+            self._sampling_set_nframes = np.asarray(counts, dtype=np.int64)
         sizes = self._sampling_set_nframes
         sizes = sizes[sizes > 0]
         return sizes, np.maximum(1, sizes // batch_size)
@@ -319,15 +279,8 @@ class DeepmdData:
             columns = self._columns(directory)
             ends = None
             size = columns.nframes
-            if columns.column("numb_copy", must=False) is not None:
-                _, counts = SetRows(columns).field(
-                    "numb_copy",
-                    self.requirements["numb_copy"],
-                    self.atom_type,
-                    self.idx_map,
-                )
-                if np.any(counts < 0):
-                    raise ValueError(f"Negative numb_copy in {directory}")
+            counts = self._copy_counts(columns)
+            if counts is not None:
                 ends = np.cumsum(counts, dtype=np.int64)
                 size = int(ends[-1]) if ends.size else 0
             start = 0
@@ -369,7 +322,7 @@ class DeepmdData:
                     break
             else:
                 raise ValueError(f"No frames with positive numb_copy in {self.dirs}")
-        elif not hasattr(self, "_batch_indices"):
+        elif self._batch_indices is None:
             # Reconstruct only the active shuffle. An exhausted set advances
             # directly to the next one without any additional RNG draws.
             iterator = self.iterator
@@ -382,15 +335,17 @@ class DeepmdData:
             if self._batch_set_size != set_size:
                 raise ValueError("The restored data set has a different numb_copy size")
             self.iterator = iterator
+        assert self._batch_columns is not None and self._batch_indices is not None
         start = self.iterator
         self.iterator += batch_size
         return self._batch_columns.directory, self._batch_indices[start : self.iterator]
 
     def _read_batch(self, directory: DPPath, rows: np.ndarray) -> dict[str, Any]:
         """Gather one set in draw order, then derive fields for these rows only."""
+        assert self._batch_columns is not None
         if directory != self._batch_columns.directory:
             batch = self._load_set(directory, rows)
-        elif hasattr(self, "batch_set"):
+        elif self.batch_set is not None:
             batch = self._get_subdata(self.batch_set, rows)
         else:
             batch = self._read_draws(rows)
@@ -399,6 +354,7 @@ class DeepmdData:
 
     def _read_draws(self, rows: np.ndarray) -> dict[str, Any]:
         """Amortize decoding over consecutive draws from one shuffled set."""
+        assert self._batch_columns is not None and self._batch_indices is not None
         stop = self.iterator
         start = stop - len(rows)
         # A mixed batch can span multiple passes over the same set. Only
@@ -435,7 +391,7 @@ class DeepmdData:
     def _progress_identity(self) -> dict[str, Any]:
         """Describe the source using metadata already read at construction."""
         return {
-            "sets": [str(path) for path in self.dirs],
+            "sets": self._set_names,
             "prefix_sum": self.prefix_sum,
             "atom_types": hashlib.sha256(self.atom_type.tobytes()).hexdigest(),
             "type_map": self.type_map,
@@ -496,7 +452,7 @@ class DeepmdData:
             else None
         )
         keep_set = (
-            hasattr(self, "_batch_columns")
+            self._batch_columns is not None
             and self._batch_columns.directory == active_set
         )
         keep_order = (
@@ -505,11 +461,10 @@ class DeepmdData:
             and self._batch_set_size == state["set_size"]
         )
         if not keep_set:
-            self.__dict__.pop("batch_set", None)
-            self.__dict__.pop("_batch_columns", None)
+            self._bind_batch_set(None)
         if not keep_order:
-            self.__dict__.pop("_batch_indices", None)
-            self.__dict__.pop("_batch_block", None)
+            self._batch_indices = None
+            self._batch_block = None
         self.set_count = state["set_count"]
         self.iterator = state["iterator"]
         self._batch_set_size = state["set_size"]
@@ -517,28 +472,30 @@ class DeepmdData:
 
     def _resolve_derived_fields(self, data: dict[str, Any]) -> None:
         """Compute the geometric filter only on the selected frames."""
-        if "pair_margin" not in self.requirements:
-            return
-        from deepmd.data.distance import (
-            compute_min_pair_margin_batch,
-            requirement_half_thresholds,
-        )
+        requirement = self.requirements.get("pair_margin")
+        if requirement is not None:
+            assign_pair_margin(
+                data,
+                requirement,
+                max(self.get_ntypes(), self._model_ntypes),
+                types=data["type"],
+                boxes=data["box"] if self.pbc else None,
+            )
 
-        half = requirement_half_thresholds(
-            float(self.requirements["pair_margin"].default),
-            max(self.get_ntypes(), self._model_ntypes),
-        )
-        margins = compute_min_pair_margin_batch(
-            data["coord"],
-            data["box"] if self.pbc else None,
-            data["type"],
-            half,
-            screened=True,
-        )
-        data["find_pair_margin"] = np.float32(1.0)
-        data["pair_margin"] = margins.reshape(-1, 1).astype(
-            GLOBAL_NP_FLOAT_PRECISION, copy=False
-        )
+    @property
+    def system_dirs(self) -> list[str]:
+        """Return the directory or HDF5 group backing this reader."""
+        return [self._system_path]
+
+    def for_evaluation(self, requirements: list[DataRequirementItem]) -> "DeepmdData":
+        """Reuse the selected rows with a private set of model fields."""
+        self._sample_test_rows()
+        reader = copy.copy(self)
+        reader.requirements = {
+            key: self.requirements[key] for key in ("coord", "box", "numb_copy")
+        }
+        reader.add_data_requirements(requirements)
+        return reader
 
     def get_test(self, ntests: int = -1) -> dict:
         """Read the sampled prefix, or all test frames for ``ntests=-1``.
@@ -612,6 +569,50 @@ class DeepmdData:
         self._resolve_derived_fields(data)
         return data
 
+    def has_eligible_frame(self) -> bool:
+        """Check each retained geometry once regardless of its copy count."""
+        if "pair_margin" not in self.requirements:
+            return True
+        for path in self.dirs:
+            columns = self._columns(path)
+            copies = self._copy_counts(columns)
+            for start in range(0, columns.nframes, _MAX_BLOCK_FRAMES):
+                rows = np.arange(
+                    start,
+                    min(start + _MAX_BLOCK_FRAMES, columns.nframes),
+                    dtype=np.int64,
+                )
+                if copies is not None:
+                    rows = rows[copies[rows] > 0]
+                if not rows.size:
+                    continue
+                data = self._geometry(SetRows(columns, rows))
+                self._resolve_derived_fields(data)
+                if np.any(pair_margin_frame_mask(data, True)):
+                    return True
+        return False
+
+    def iter_neighbor_sets(
+        self,
+    ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None, str]]:
+        """Read geometry in set order without sampling or loading label columns."""
+        for path in self.dirs:
+            data = self._geometry(SetRows(self._columns(path)))
+            yield data["coord"], data["type"], data.get("box"), str(path)
+
+    def _geometry(self, rows: SetRows) -> dict[str, np.ndarray]:
+        types = self._mixed_frame_types(rows) if self.mixed_type else self.atom_type
+        _, coord = rows.field("coord", self.requirements["coord"], types, self.idx_map)
+        data = {"coord": coord}
+        if self.pbc:
+            _, data["box"] = rows.field(
+                "box", self.requirements["box"], types, self.idx_map
+            )
+        data["type"] = (
+            types if self.mixed_type else np.tile(types[self.idx_map], (rows.count, 1))
+        )
+        return data
+
     def get_ntypes(self) -> int:
         """Number of atom types in the system."""
         if self.type_map is not None:
@@ -622,11 +623,11 @@ class DeepmdData:
             return self._model_ntypes
         return max(self.get_atom_type()) + 1
 
-    def get_type_map(self) -> list[str]:
+    def get_type_map(self) -> list[str] | None:
         """Get the type map."""
         return self.type_map
 
-    def get_atom_type(self) -> list[int]:
+    def get_atom_type(self) -> np.ndarray:
         """Get atom types."""
         return self.atom_type
 
@@ -634,41 +635,19 @@ class DeepmdData:
         """Get number of training sets."""
         return len(self.dirs)
 
-    def get_numb_batch(self, batch_size: int, set_idx: int) -> int:
-        """Get the number of batches in a set."""
-        nframes = self._set_sizes[self.dirs[set_idx]]
-        return max(1, nframes // batch_size)
-
     def get_sys_numb_batch(self, batch_size: int) -> int:
-        """Get the number of batches in the data system."""
-        ret = 0
-        for ii in range(len(self.dirs)):
-            ret += self.get_numb_batch(batch_size, ii)
-        return ret
+        """Count nominal batches from stored frames before applying ``numb_copy``."""
+        return sum(max(1, size // batch_size) for size in self._set_sizes.values())
 
     def get_natoms(self) -> int:
         """Get number of atoms."""
         return len(self.atom_type)
 
     def get_natoms_vec(self, ntypes: int) -> np.ndarray:
-        """Get number of atoms and number of atoms in different types.
-
-        Parameters
-        ----------
-        ntypes
-            Number of types (may be larger than the actual number of types in the system).
-
-        Returns
-        -------
-        natoms
-            natoms[0]: number of local atoms
-            natoms[1]: total number of atoms held by this processor
-            natoms[i]: 2 <= i < Ntypes+2, number of type i atoms
-        """
-        natoms, natoms_vec = self._get_natoms_2(ntypes)
-        tmp = [natoms, natoms]
-        tmp = np.append(tmp, natoms_vec)
-        return tmp.astype(np.int32)
+        """Count atom slots in entries 0 and 1 and atoms of type t in entry 2 + t."""
+        return frame_type_counts(
+            self.atom_type[None, :], ntypes, np.array([self.natoms]), np.int32
+        )[0]
 
     def get_single_frame(self, index: int) -> dict[str, Any]:
         """Read one frame by system-wide index with explicit atomic component axes."""
@@ -680,7 +659,7 @@ class DeepmdData:
         self._resolve_derived_fields(batch)
         frame = self._get_subdata(batch, 0)
         for key, options in self.requirements.items():
-            if key in ("type", "hessian") or options.special_shape == "hessian":
+            if key == "type" or options.special_shape == "hessian":
                 continue
             if options.atomic and key in frame:
                 width = options.ndof * options.repeat
@@ -692,7 +671,11 @@ class DeepmdData:
         return frame
 
     def avg(self, key: str) -> np.ndarray:
-        """Average available observations, excluding missing tracked labels."""
+        """Average observations over stored frames, excluding missing tracked labels.
+
+        Copy weights and training filters do not apply. Training statistics
+        sample the copy-weighted stream from :meth:`iter_stat_batches`.
+        """
         if key not in self.requirements:
             raise RuntimeError(f"key {key} has not been added")
         field = self.requirements[key]
@@ -718,14 +701,6 @@ class DeepmdData:
             raise ValueError(f"No observations of {key!r} are available in {self.dirs}")
         return total / count
 
-    def _get_natoms_2(self, ntypes: int) -> tuple[int, np.ndarray]:
-        sample_type = self.atom_type
-        natoms = len(sample_type)
-        natoms_vec = np.zeros(ntypes, dtype=np.int64)
-        for ii in range(ntypes):
-            natoms_vec[ii] = np.count_nonzero(sample_type == ii)
-        return natoms, natoms_vec
-
     @staticmethod
     def _get_subdata(data: dict[str, Any], idx: np.ndarray | int) -> dict[str, Any]:
         """Select rows from a single set with scalar availability."""
@@ -744,30 +719,22 @@ class DeepmdData:
         small sets in source order on subsequent passes. Compact selections
         of mixed types are decoded at the requested batch width.
         """
-        self._batch_block: tuple[int, int, dict[str, Any]] | None = None
-        if (
-            not hasattr(self, "_batch_columns")
-            or self._batch_columns.directory != set_name
-        ):
-            self.__dict__.pop("batch_set", None)
-            self._batch_columns = self._columns(set_name)
-            self._cache_capacity = 0
-        if (
-            batch_size > 1
-            and not self._compact_mixed
-            and not hasattr(self, "batch_set")
-        ):
+        if self._batch_columns is None or self._batch_columns.directory != set_name:
+            self._bind_batch_set(set_name)
+        assert self._batch_columns is not None
+        self._batch_block = None
+        if batch_size > 1 and not self._compact_mixed and self.batch_set is None:
             self.batch_set = self._load_set(set_name)
-        if hasattr(self, "batch_set"):
+        if self.batch_set is not None:
             copies = self.batch_set["numb_copy"]
         else:
-            copies = self._copy_counts(set_name)
+            copies = self._copy_counts(self._batch_columns)
             # Reuse the measured byte budget only after a complete pass.
             # Zero-copy frames must never be decoded to populate the cache.
             if (
                 shuffle_state is None
                 and 0 < self._batch_columns.nframes <= self._cache_capacity
-                and np.all(copies > 0)
+                and (copies is None or np.all(copies > 0))
             ):
                 self.batch_set = self._decode_rows(SetRows(self._batch_columns))
         self._batch_shuffle_state = (
@@ -775,41 +742,77 @@ class DeepmdData:
             if shuffle_state is None
             else copy.deepcopy(shuffle_state)
         )
-        self._batch_indices = shuffled_rows(copies, shuffle_state)
+        self._batch_indices = shuffled_rows(
+            self._batch_columns.nframes, copies, shuffle_state
+        )
         self._batch_set_size = len(self._batch_indices)
         self.reset_get_batch()
 
     def reset_get_batch(self) -> None:
         self.iterator = 0
 
+    @property
+    def shuffle_test(self) -> bool:
+        return self._shuffle_test
+
+    @shuffle_test.setter
+    def shuffle_test(self, enabled: bool) -> None:
+        if enabled != self._shuffle_test:
+            self._shuffle_test = enabled
+            self._test_rows = None
+            self._test_set = None
+
+    def _test_copy_counts(self) -> np.ndarray | None:
+        """Collect frame weights only for systems with explicit copy counts."""
+        weights = None
+        start = 0
+        for path, stop in zip(self.dirs, self.prefix_sum, strict=True):
+            copies = self._copy_counts(self._columns(path))
+            if copies is not None:
+                if weights is None:
+                    weights = np.ones(self.nframes, dtype=np.int64)
+                weights[start:stop] = copies
+            start = stop
+        return weights
+
     def _sample_test_rows(self) -> tuple[np.ndarray, np.ndarray]:
         """Fix the test permutation independently of the selected label columns."""
-        if not hasattr(self, "_test_rows"):
-            if self.shuffle_test:
-                copies = np.concatenate([self._copy_counts(path) for path in self.dirs])
-                order = shuffled_rows(copies)
-            else:
-                order = np.arange(self.nframes, dtype=np.int64)
+        if self._test_rows is None:
+            order = (
+                shuffled_rows(self.nframes, self._test_copy_counts())
+                if self.shuffle_test
+                else np.arange(self.nframes, dtype=np.int64)
+            )
             boundaries = np.asarray([0, *self.prefix_sum])
             sets = np.searchsorted(boundaries[1:], order, side="right")
             self._test_rows = sets, order - boundaries[sets]
         return self._test_rows
 
-    @functools.cached_property
+    @property
     def test_set(self) -> FrameSelection:
         """Plan source rows and work budgets without reading label payloads."""
-        flags = {}
+        if self._test_set is None:
+            self._test_set = self._plan_test()
+        return self._test_set
+
+    def _plan_test(self) -> FrameSelection:
+        flags = []
         extent = np.zeros(len(self.dirs), dtype=np.int64)
+        hessian = np.zeros(len(self.dirs), dtype=bool)
         tracked = availability_requirement_keys(self.requirements)
         for key, requirement in self.requirements.items():
             grid = requirement.special_shape == "frame_major"
-            if key not in tracked and not grid and key != "hessian":
+            matrix = requirement.special_shape == "hessian"
+            if key not in tracked and not grid and not matrix:
                 continue
             paths = [
                 column_path(directory, key, requirement.must, self._column_names)
                 for directory in self.dirs
             ]
-            flags["find_" + key] = np.asarray([path is not None for path in paths])
+            present = np.asarray([path is not None for path in paths])
+            flags.append(present)
+            if matrix:
+                hessian |= present
             if grid:
                 extents = np.array(
                     [
@@ -828,7 +831,7 @@ class DeepmdData:
                 extent = np.maximum(extent, extents)
 
         sets, rows = self._sample_test_rows()
-        return FrameSelection(sets, rows, flags, extent)
+        return FrameSelection(sets, rows, tuple(flags), extent, hessian)
 
     def _load_set(
         self,
@@ -851,9 +854,9 @@ class DeepmdData:
         for key, requirement in self.requirements.items():
             if requirement.source_policy == "derived":
                 continue
-            if not include_missing and key == "hessian":
+            if not include_missing and requirement.special_shape == "hessian":
                 if rows.source.column(key, requirement.must) is None:
-                    data["find_hessian"] = np.float32(0)
+                    data["find_" + key] = np.float32(0)
                     continue
             data["find_" + key], data[key] = rows.field(
                 key, requirement, atom_type, self.idx_map
@@ -877,22 +880,13 @@ class DeepmdData:
         types = rows.atom_types(self.natoms)
         ntypes = self.get_ntypes()
         limit = len(self.type_idx_map) - 1 if self.type_idx_map is not None else ntypes
-        if types.dtype.kind not in "iuf" or not np.all((types >= -1) & (types < limit)):
-            raise ValueError(
-                f"Mixed atom types in {directory} must be integer indices equal to -1 or in [0, {limit})."
-            )
-        # A frame may be a read-only memory map. Advanced indexing returns an
-        # owned array; without remapping the conversion must provide that copy.
-        indices = types.astype(np.int32, copy=self.type_idx_map is None)
-        if types.dtype.kind == "f" and not np.array_equal(types, indices):
-            raise ValueError(
-                f"Mixed atom types in {directory} must be integer indices."
-            )
-        return self.type_idx_map[indices] if self.type_idx_map is not None else indices
-
-    def _load_type(self, sys_path: DPPath) -> np.ndarray:
-        atom_type = (sys_path / "type.raw").load_txt(ndmin=1).astype(np.int32)
-        return atom_type
+        validate_atom_types(
+            types, f"Mixed atom types in {directory}", limit, dtype=np.int32
+        )
+        # The selected frame may borrow a read-only mapping.
+        if self.type_idx_map is not None:
+            return self.type_idx_map[types.astype(np.int32, copy=False)]
+        return types.astype(np.int32)
 
     def _make_idx_map(self, atom_type: np.ndarray) -> np.ndarray:
         natoms = atom_type.shape[0]
@@ -908,12 +902,6 @@ class DeepmdData:
             return fname.load_txt(dtype=str, ndmin=1).tolist()
         else:
             return None
-
-    def _check_pbc(self, sys_path: DPPath) -> bool:
-        pbc = True
-        if (sys_path / "nopbc").is_file():
-            pbc = False
-        return pbc
 
     def _check_mode(self, set_path: DPPath) -> bool:
         return (set_path / "real_atom_types.npy").is_file()

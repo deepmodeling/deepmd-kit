@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from collections.abc import (
-    Callable,
-)
 from typing import (
     Any,
     NoReturn,
@@ -10,9 +7,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
@@ -31,7 +25,7 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
-    OutputVariableDef,
+    scalar_energy_output_def,
 )
 from deepmd.dpmodel.pair_tab import (
     PairTab,
@@ -51,20 +45,24 @@ def pair_distances(displacements: Array) -> Array:
     return safe_for_sqrt(xp.sum(displacements**2, axis=-1))
 
 
+def neighbor_distances(coords: Array, nlist: Array) -> Array:
+    """Gather distances for nonnegative indices into the extended coordinates."""
+    xp = array_api_compat.array_namespace(coords, nlist)
+    frame = xp.arange(
+        nlist.shape[0], dtype=xp.int64, device=array_api_compat.device(nlist)
+    )
+    neighbor = coords[frame[:, None, None], nlist]
+    center = xp_take_first_n(coords, 1, nlist.shape[1])
+    return pair_distances(center[:, :, None, :] - neighbor)
+
+
 @BaseAtomicModel.register("pairtab")
 class PairTabAtomicModel(BaseAtomicModel):
     r"""Pairwise tabulation energy model.
 
-    This model can be used to tabulate the pairwise energy between atoms for either
-    short-range or long-range interactions, such as D3, LJ, ZBL, etc. It should not
-    be used alone, but rather as one submodel of a linear (sum) model, such as
-    DP+D3.
-
-    Do not put the model on the first model of a linear model, since the linear
-    model fetches the type map from the first model.
-
-    At this moment, the model does not smooth the energy at the cutoff radius, so
-    one needs to make sure the energy has been smoothed to zero.
+    In a linear model, the table columns follow the type order of the pair
+    submodel. Check that the interpolated potential vanishes smoothly at the
+    cutoff.
 
     The pairwise energy is computed by table lookup and interpolation:
 
@@ -83,10 +81,9 @@ class PairTabAtomicModel(BaseAtomicModel):
     rcut : float
         The cutoff radius.
     sel : int or list[int]
-        The maxmum number of atoms in the cut-off radius.
+        Maximum number of neighbors per center.
     type_map : list[str]
-        Mapping atom type to the name (str) of the type.
-        For example `type_map[1]` gives the name of the type 1.
+        Element names in table order.
     """
 
     uses_neighbor_slots = True
@@ -95,7 +92,7 @@ class PairTabAtomicModel(BaseAtomicModel):
 
     def __init__(
         self,
-        tab_file: str | tuple[np.ndarray, np.ndarray] | None,
+        tab_file: str | tuple[np.ndarray, np.ndarray],
         rcut: float,
         sel: int | list[int],
         type_map: list[str],
@@ -105,27 +102,18 @@ class PairTabAtomicModel(BaseAtomicModel):
         super().__init__(type_map, rcond=rcond, **kwargs)
         super().init_out_stat()
         self.rcut = rcut
-        self.ntypes = len(type_map)
         if isinstance(tab_file, tuple):
             info, data = tab_file
         else:
             info, data = PairTab(tab_file, rcut=rcut).get()
-        if info is not None:
-            if info.shape != (4,) or not np.all(np.isfinite(info)) or info[1] <= 0:
-                raise ValueError("Expected a finite pair grid with a positive step.")
-            nspline, ntypes = info[-2:].astype(int)
-            if ntypes != self.ntypes:
-                raise ValueError(
-                    "The `type_map` provided does not match the number of columns in the table."
-                )
-            if nspline < 1 or data.size != ntypes * ntypes * nspline * 4:
-                raise ValueError(
-                    f"Expected four coefficients for each of {nspline} intervals "
-                    f"and {ntypes} x {ntypes} pairs, got shape {data.shape}."
-                )
-            data = data.reshape(ntypes, ntypes, nspline, 4)
+        grid = PairTab.coefficient_grid(info, data)
+        if grid.shape[0] != self.get_ntypes():
+            raise ValueError(
+                f"The pair table contains {grid.shape[0]} types, "
+                f"but type_map specifies {self.get_ntypes()}."
+            )
         set_buffer(self, "tab_info", info)
-        set_buffer(self, "tab_data", data)
+        set_buffer(self, "tab_data", grid)
 
         if isinstance(sel, int):
             self.sel = sel
@@ -135,59 +123,24 @@ class PairTabAtomicModel(BaseAtomicModel):
             raise TypeError("sel must be int or list[int]")
 
     def fitting_output_def(self) -> FittingOutputDef:
-        return FittingOutputDef(
-            [
-                OutputVariableDef(
-                    name="energy",
-                    shape=[1],
-                    reducible=True,
-                    r_differentiable=True,
-                    c_differentiable=True,
-                )
-            ]
-        )
+        return scalar_energy_output_def()
 
     def get_rcut(self) -> float:
         return self.rcut
-
-    def get_type_map(self) -> list[str]:
-        return self.type_map
 
     def get_sel(self) -> list[int]:
         return [self.sel]
 
     def set_case_embd(self, case_idx: int) -> NoReturn:
-        """
-        Set the case embedding of this atomic model by the given case_idx,
-        typically concatenated with the output of the descriptor and fed into the fitting net.
-        """
-        raise NotImplementedError(
-            "Case identification not supported for PairTabAtomicModel!"
-        )
-
-    def get_nsel(self) -> int:
-        return self.sel
+        raise NotImplementedError("Pair tables do not use case embeddings.")
 
     def mixed_types(self) -> bool:
-        """If true, the model
-        1. assumes total number of atoms aligned across frames;
-        2. uses a neighbor list that does not distinguish different atomic types.
-
-        If false, the model
-        1. assumes total number of atoms of each atom type aligned across frames;
-        2. uses a neighbor list that distinguishes different atomic types.
-
-        """
-        # to match DPA1 and DPA2.
+        """All neighbor types share one capacity."""
         return True
 
     def supports_ranked_graph(self) -> bool:
         """Evaluate the selected mixed neighborhood of each center."""
         return True
-
-    def ranked_edge_precision(self) -> None:
-        """Compute separations at the precision of the input coordinates."""
-        return None
 
     def has_message_passing(self) -> bool:
         """Returns whether the atomic model has message passing."""
@@ -197,17 +150,21 @@ class PairTabAtomicModel(BaseAtomicModel):
         """Pair energies are independent of the selected neighbors' order."""
         return False
 
+    def validate_type_map(self, type_map: list[str]) -> None:
+        """The composition maps its type IDs to the fixed table columns."""
+        missing = sorted(set(type_map).difference(self.type_map))
+        if missing:
+            raise ValueError(f"Pair table {self.type_map} does not contain {missing}.")
+
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any = None
     ) -> None:
-        """Change the type related params to new ones, according to `type_map` and the original one in the model.
-        If there are new types in `type_map`, statistics will be updated accordingly to `model_with_new_type_stat` for these new types.
-        """
-        assert type_map == self.type_map, (
-            "PairTabAtomicModel does not support changing type map now. "
-            "This feature is currently not implemented because it would require additional work to change the tab file. "
-            "We may consider adding this support in the future if there is a clear demand for it."
-        )
+        """Require the original element order of the pair table."""
+        if type_map != self.type_map:
+            raise ValueError(
+                f"Pair tables require their original type_map {self.type_map}, "
+                f"got {type_map}. Provide a matching table for the requested types."
+            )
 
     def serialize(self) -> dict:
         tab = PairTab.from_coefficients(
@@ -222,7 +179,6 @@ class PairTabAtomicModel(BaseAtomicModel):
                 "tab": tab.serialize(),
                 "rcut": self.rcut,
                 "sel": self.sel,
-                "type_map": self.type_map,
             }
         )
         return dd
@@ -233,44 +189,8 @@ class PairTabAtomicModel(BaseAtomicModel):
         check_version_compatibility(data.pop("@version", 1), 2, 2)
         data.pop("@class")
         data.pop("type")
-        data["tab_file"] = PairTab.deserialize(data.pop("tab")).get()
+        data["tab_file"] = PairTab.record_coefficients(data.pop("tab"))
         return super().deserialize(data)
-
-    def compute_or_load_stat(
-        self,
-        sampled_func: Callable[[], list[dict]],
-        stat_file_path: DPPath | None = None,
-        compute_or_load_out_stat: bool = True,
-        preset_observed_type: list[str] | None = None,
-    ) -> None:
-        """Compute or load the statistics parameters of the model.
-
-        PairTabAtomicModel has no descriptor or fitting net input stats,
-        so this only computes output stats (energy bias) when requested.
-
-        Parameters
-        ----------
-        sampled_func
-            The lazy sampled function to get data frames from different data systems.
-        stat_file_path
-            The path to the stat file.
-        compute_or_load_out_stat : bool
-            Whether to compute the output statistics.
-        """
-        observed_stat_path = stat_file_path
-        if stat_file_path is not None and self.type_map is not None:
-            observed_stat_path = stat_file_path / " ".join(self.type_map)
-        data_types = self._collect_and_set_observed_type(
-            sampled_func if callable(sampled_func) else lambda: sampled_func,
-            observed_stat_path,
-            preset_observed_type,
-            compute_or_load_out_stat,
-        )
-        if compute_or_load_out_stat:
-            wrapped_sampler = self._make_wrapped_sampler(sampled_func)
-            self.compute_or_load_out_stat(
-                wrapped_sampler, stat_file_path, data_types=data_types
-            )
 
     def forward_atomic(
         self,
@@ -294,7 +214,7 @@ class PairTabAtomicModel(BaseAtomicModel):
         energy = self._pair_energies(
             xp_take_first_n(extended_atype, 1, nloc)[:, :, None],
             extended_atype[frame[:, None, None], neighbors],
-            self._get_pairwise_dist(extended_coord, neighbors),
+            neighbor_distances(extended_coord, neighbors),
             valid,
         )
         return {"energy": 0.5 * xp.sum(energy, axis=-1, keepdims=True)}
@@ -336,47 +256,20 @@ class PairTabAtomicModel(BaseAtomicModel):
         nspline = self.tab_data.shape[2]
         valid = valid & (rr < self.rcut) & (rr < rmin + nspline * step)
         grid = (rr - rmin) * (1.0 / step)
-        index = xp.astype(grid, xp.int64)
+        # The last interior distance can round to the terminal grid index.
+        # Evaluate its local coordinate in the last available interval.
+        index = xp.clip(xp.astype(grid, xp.int64), None, nspline - 1)
         u = grid - xp.astype(index, grid.dtype)
-        coef = self.tab_data[i_type, j_type, xp.clip(index, 0, nspline - 1)]
+        coef = self.tab_data[i_type, j_type, xp.clip(index, 0, None)]
         a3, a2, a1, a0 = coef[..., 0], coef[..., 1], coef[..., 2], coef[..., 3]
         energy = ((a3 * u + a2) * u + a1) * u + a0
         return xp.where(valid, energy, xp.zeros_like(energy))
 
-    @staticmethod
-    def _get_pairwise_dist(coords: Array, nlist: Array) -> Array:
-        """Gather distances for nonnegative indices into the extended coordinates."""
-        xp = array_api_compat.array_namespace(coords, nlist)
-        frame = xp.arange(
-            nlist.shape[0], dtype=xp.int64, device=array_api_compat.device(nlist)
-        )
-        neighbor = coords[frame[:, None, None], nlist]
-        center = xp_take_first_n(coords, 1, nlist.shape[1])
-        return pair_distances(center[:, :, None, :] - neighbor)
-
     def get_dim_fparam(self) -> int:
-        """Get the number (dimension) of frame parameters of this atomic model."""
         return 0
 
     def get_dim_aparam(self) -> int:
-        """Get the number (dimension) of atomic parameters of this atomic model."""
         return 0
-
-    def get_sel_type(self) -> list[int]:
-        """Get the selected atom types of this model.
-
-        Only atoms with selected atom types have atomic contribution
-        to the result of the model.
-        If returning an empty list, all atom types are selected.
-        """
-        return []
-
-    def is_aparam_nall(self) -> bool:
-        """Check whether the shape of atomic parameters is (nframes, nall, ndim).
-
-        If False, the shape is (nframes, nloc, ndim).
-        """
-        return False
 
     def enable_compression(
         self,
@@ -386,16 +279,8 @@ class PairTabAtomicModel(BaseAtomicModel):
         table_stride_2: float = 0.1,
         check_frequency: int = -1,
     ) -> None:
-        """Pairtab model does not support compression."""
-        pass
+        """The potential already uses tabulated coefficients."""
 
     def compression_needs_min_nbor_dist(self) -> bool:
-        """Return whether compression consumes the minimum neighbor distance.
-
-        Returns
-        -------
-        bool
-            Always ``False``. The tabulated pair potential carries its own
-            domain, so compression is a no-op here.
-        """
+        """The pair table supplies its own domain."""
         return False

@@ -8,37 +8,25 @@ the weight
 
     W + V_\mathrm{task} + U_{z} + \sum_k c_k A_k ,
 
-where :math:`W` is shared, :math:`V_\mathrm{task}` is the increment of the
-task of the model, :math:`U_z` the increment of the element :math:`z` of the
-atom of the row, and the :math:`A_k` are experts mixed by the coefficients
-:math:`c` of a router. The task and the element are discrete conditions that
-select an increment; the router reads the conditions of the frame, the task
-and the element. None of the conditions depends on the coordinates, so the
-weights are constant along a trajectory and the energy keeps the smoothness of
-the model.
+where :math:`W` is shared, :math:`V_\mathrm{task}` is the task increment,
+:math:`U_z` is the increment for element slot :math:`z`, and :math:`A_k`
+are experts mixed by the router coefficients :math:`c_k`. The task, element
+and frame state are independent of coordinates, preserving the smoothness
+of the model.
 
-Merging the task increment and the experts at the coefficients of one
-scenario into :math:`W` gives a model without a router, with or without the
-element increments. Merge-aware training (MAT) trains the model for the merge
-without them: a training frame is evaluated with a probability as that merged
-model evaluates it, with no weight specific to an element.
+Merging folds the task increment and the experts for a fixed scenario
+into the shared weights. Element increments may be retained. Merge-aware
+training (MAT) samples frames to evaluate without those increments.
 
-The weight of a row is therefore one of a few: all rows of one element in the
-frames of one charge/spin state share it. Rows that share their weight form a
-group, and a map contracts the groups with their weights in one batched
-product (:class:`RowLayout`), so neither the number of elements nor the number
-of experts enters the cost of a contraction.
+Rows with the same element slot and frame state share their weights. Each
+chunk uses one matrix. Grouping determines how many partially filled chunks
+are required (:class:`RowLayout`).
 
-This module holds what decides the weights of a row: the configuration
-(:func:`normalize_moe`), the conditions of a forward (:class:`ExpertCondition`),
-the router (:class:`ConditionRouter`), the weights of the rows of one forward
-(:class:`ExpertRoute`, :class:`UnitRoute`), the scenario of a merge
-(:class:`ExpertScenario`) and what an MoE descriptor or fitting owns and does
-next to its maps (:class:`ExpertComponent`). It also numbers the
-(frame, type) pairs of a forward (:func:`frame_type_counts`,
-:func:`reference_keys`, :func:`node_reference_index`), by which an atomic
-model references every atom to an isolated atom of its type with the weights
-of its frame.
+:class:`ExpertComponent` combines the expert configuration
+(:mod:`deepmd.dpmodel.nn.experts`) with the conditions of one forward
+(:class:`ExpertCondition`). Its router (:class:`ConditionRouter`) supplies
+coefficients for the routes of its units (:class:`UnitRoute`). A fixed
+:class:`ExpertScenario` selects the terms to merge into the shared weights.
 """
 
 from __future__ import (
@@ -75,11 +63,18 @@ from deepmd.dpmodel.binding import (
 )
 from deepmd.dpmodel.nn.expert_linear import (
     ChunkWeights,
+    ExpertWeights,
     chunk_weights,
     init_task_increments,
     load_task_variables,
     pair_task_increments,
     task_variables,
+)
+from deepmd.dpmodel.nn.experts import (
+    element_names,
+    element_slots,
+    n_element_increments,
+    normalize_moe,
 )
 from deepmd.dpmodel.nn.parameters import (
     restore_parameters,
@@ -89,6 +84,7 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
     get_xp_precision,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -112,170 +108,9 @@ STATE_ROW_CHUNK = 32
 STATIC_GROUPS = 16
 # Value of ``ExpertScenario.elements`` that keeps every element increment.
 ALL_ELEMENTS = "all"
-
-
-def normalize_moe(
-    moe: dict[str, Any] | None, *, charge_spin: bool = True
-) -> dict[str, Any] | None:
-    """
-    Normalize the mixture-of-experts configuration of a descriptor or a fitting.
-
-    Parameters
-    ----------
-    moe : dict or None
-        Configuration of the MoE:
-
-        - ``n_experts`` (8): number of experts mixed by the router; ``0``
-          builds no router.
-        - ``element`` (true): the elements with an increment of their own.
-          ``true`` gives every atom type one, ``false`` none, and a list of
-          element symbols gives the listed types one. With element increments
-          the router also reads the element of the atom.
-        - ``mat_prob`` (0.37): probability of merge-aware training (MAT),
-          with which a training frame is evaluated as the model merged
-          without elements evaluates it, with no weight specific to an
-          element. MAT trains the weights shared by the elements as a model
-          of their own, which that merge yields.
-        - ``router``: shape of the router, with ``dim`` (64) the width of the
-          condition embedding and ``layers`` (1) the number of silu
-          activations before the output heads: the first acts on the
-          condition embedding, every further one on a linear map of that
-          width.
-
-    charge_spin : bool
-        Whether the router reads the charge and spin multiplicity of the
-        frame. A router without them reads the task and the element, so it
-        requires element increments.
-
-    Returns
-    -------
-    dict or None
-        The configuration with every key present; None without ``moe``.
-
-    Raises
-    ------
-    ValueError
-        If a key is unknown or a value is out of range, or a router has no
-        condition to read.
-    """
-    if moe is None:
-        return None
-    unknown = sorted(set(moe) - {"n_experts", "element", "mat_prob", "router"})
-    if unknown:
-        raise ValueError(
-            "`moe` takes `n_experts`, `element`, `mat_prob` and `router`; "
-            f"got {unknown}"
-        )
-    n_experts = int(moe.get("n_experts", 8))
-    if n_experts < 0:
-        raise ValueError(f"`n_experts` is non-negative; got {n_experts}")
-    element = moe.get("element", True)
-    if isinstance(element, (list, tuple)):
-        element = [str(name) for name in element]
-        if len(set(element)) != len(element):
-            raise ValueError(f"`element` lists every element once; got {element}")
-        element = element or False
-    elif not isinstance(element, bool):
-        raise ValueError(
-            f"`element` is true, false or a list of element symbols; got {element!r}"
-        )
-    mat_prob = float(moe.get("mat_prob", 0.37))
-    if not 0.0 <= mat_prob < 1.0:
-        raise ValueError(f"`mat_prob` is in [0, 1); got {mat_prob}")
-    if n_experts and not (charge_spin or element):
-        raise ValueError(
-            "the router of this component reads the task and the element of the "
-            "atom, so `n_experts` needs `element`; set `n_experts` to 0 for the "
-            "task increment alone"
-        )
-    router = dict(moe.get("router") or {})
-    unknown = sorted(set(router) - {"dim", "layers"})
-    if unknown:
-        raise ValueError(f"`router` takes `dim` and `layers`; got {unknown}")
-    dim = int(router.get("dim", 64))
-    layers = int(router.get("layers", 1))
-    if dim < 1 or layers < 1:
-        raise ValueError(
-            f"router `dim` and `layers` are positive; got {dim} and {layers}"
-        )
-    return {
-        "n_experts": n_experts,
-        "element": element,
-        "mat_prob": mat_prob,
-        "router": {"dim": dim, "layers": layers},
-    }
-
-
-def element_names(
-    element: bool | list[str], type_map: list[str] | None
-) -> list[str] | None:
-    """
-    Elements with an increment of their own, in the order of their slots.
-
-    Parameters
-    ----------
-    element : bool or list[str]
-        The normalized ``element`` option (see :func:`normalize_moe`).
-    type_map : list[str] or None
-        Element symbol of every atom type.
-
-    Returns
-    -------
-    list[str] or None
-        The elements of the slots ``1, 2, ...``; None when ``element`` is
-        ``True`` and the type map is unknown, where the slots are the types.
-    """
-    if element is False:
-        return []
-    if element is True:
-        return None if type_map is None else list(type_map)
-    return list(element)
-
-
-def element_slots(
-    element: bool | list[str], ntypes: int, type_map: list[str] | None
-) -> list[int] | None:
-    """
-    Element slot of every atom type.
-
-    Slot 0 holds no increment; the elements with an increment take the slots
-    ``1, 2, ...`` in the order of ``element``, or of the types for ``True``.
-    A type whose element is not listed takes slot 0, and a listed element
-    that is not in the type map keeps its slot, which no atom takes.
-
-    Parameters
-    ----------
-    element : bool or list[str]
-        The normalized ``element`` option (see :func:`normalize_moe`).
-    ntypes : int
-        Number of atom types.
-    type_map : list[str] or None
-        Element symbol of every atom type; required by a list of elements.
-
-    Returns
-    -------
-    list[int] or None
-        The slot of every atom type; None without element increments.
-
-    Raises
-    ------
-    ValueError
-        If a list of elements is given without the type map.
-    """
-    if element is False:
-        return None
-    if element is True:
-        return list(range(1, ntypes + 1))
-    if type_map is None:
-        raise ValueError("a list of elements needs the `type_map` of the model")
-    return [element.index(name) + 1 if name in element else 0 for name in type_map]
-
-
-def n_element_increments(element: bool | list[str], ntypes: int) -> int:
-    """Number of element increments that the ``element`` option builds."""
-    if element is False:
-        return 0
-    return ntypes if element is True else len(element)
+NO_STATE_ROUTER = (
+    "No descriptor router uses charge or spin multiplicity. Omit the charge/spin state."
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -327,7 +162,7 @@ def node_slots(
     node_type : Array
         Node types with shape (N,).
     element_slot : list[int] or None
-        Element slot of every atom type (see :func:`element_slots`).
+        Slot of each type from :func:`~deepmd.dpmodel.nn.experts.element_slots`.
     keep : Array, optional
         Whether every node uses element-specific weights, with shape (N,).
 
@@ -443,17 +278,12 @@ def merged_elements(
     ValueError
         If the elements of the component are not known by name, the scenario
         names an element that has no increment in a component with element
-        increments, or it drops every increment of a component whose shared
-        weights were never trained without them.
+        increments, or it drops all increments with ``mat_prob=0``.
 
     Notes
     -----
-    A component trained without merge-aware training (``mat_prob`` 0) never
-    ran its shared weights without an element increment. A scenario that
-    keeps a part of
-    its elements is merged with a warning: the merged component serves
-    systems of the kept elements, and the atoms of the other elements take
-    shared weights that were not trained for them.
+    With ``mat_prob=0``, keeping only a subset of the configured elements
+    emits a warning. All other elements use shared weights.
     """
     if moe["element"] is False:
         return [], []
@@ -471,18 +301,14 @@ def merged_elements(
             )
         if not scenario.elements and not moe["mat_prob"]:
             raise ValueError(
-                "the model was trained without merge-aware training (`mat_prob` "
-                "0), so the weights shared by the elements never ran without "
-                "the weights of the elements; keep the elements of the scenario "
-                "in the merged model"
+                "With mat_prob=0, keep at least one element-specific increment "
+                "when merging this component."
             )
         kept = [name for name in owned if name in scenario.elements]
         if len(kept) < len(owned) and not moe["mat_prob"]:
             log.warning(
-                "The model was trained without merge-aware training (`mat_prob` "
-                "0), so the weights shared by the elements never ran without "
-                "the weights of an element: the merged model serves systems of "
-                "%s only.",
+                "With mat_prob=0, the merge keeps element-specific weights "
+                "only for %s. Other elements use shared weights.",
                 kept,
             )
     return kept, [owned.index(name) + 1 for name in kept]
@@ -512,11 +338,10 @@ def merged_moe(moe: dict[str, Any], kept: list[str]) -> dict[str, Any] | None:
 class RowLayout:
     """Rows grouped into chunks of equal size that share their weights.
 
-    The rows of a group fill consecutive chunks of ``chunk`` rows, so a map
-    contracts every chunk with the weights of its group in one batched
-    product, whose cost does not grow with the number of groups. A chunk
-    that its group does not fill repeats a row in its free rows; their
-    outputs are dropped on the way back.
+    Each group fills consecutive chunks of ``chunk`` rows. A batched
+    product uses one weight matrix per chunk. Grouping determines how many
+    partially filled chunks are required. Unfilled positions repeat a row
+    whose extra outputs are discarded.
 
     An empty layout has no chunks. For nonempty inputs, a static layout holds
     ``(N + (chunk - 1) * n_groups) // chunk`` chunks, which bounds the chunks
@@ -721,6 +546,19 @@ class UnitRoute:
     layout: RowLayout | None
     weights: Sequence[ChunkWeights]
 
+    @classmethod
+    def build(
+        cls,
+        maps: Sequence[ExpertWeights],
+        task: Sequence[tuple[Any, Any]],
+        layout: RowLayout | None = None,
+        chunk_slot: Array | None = None,
+        chunk_coeff: Array | None = None,
+    ) -> UnitRoute:
+        """Combine one unit's task increments and per-chunk coefficients."""
+        chunk = None if layout is None else layout.chunk
+        return cls(layout, chunk_weights(maps, task, chunk, chunk_slot, chunk_coeff))
+
     def maps(self, start: int, stop: int | None = None) -> UnitRoute:
         """Route of the maps ``start`` to ``stop`` among those of this route."""
         return dataclasses.replace(self, weights=self.weights[start:stop])
@@ -736,69 +574,6 @@ class UnitRoute:
     def leave(self, x: Array) -> Array:
         """Output of the maps of a unit as the rows the unit was given."""
         return x if self.layout is None else self.layout.from_chunks(x)
-
-
-@dataclasses.dataclass(frozen=True)
-class ExpertRoute:
-    """MoE weights of the rows of one forward for a component.
-
-    The rows are laid out in chunks that share their weights (see
-    :class:`RowLayout`), and the route holds the element slot and the
-    coefficients of the routed experts of every chunk. Every unit of the
-    component takes its own route from it (:meth:`unit`).
-
-    Attributes
-    ----------
-    task : Sequence
-        Task increments ``(weight, bias)`` of the expert maps of the
-        component, in their order.
-    layout : RowLayout or None
-        Layout of the rows; None when all rows share one set of weights,
-        which are those of a single chunk.
-    chunk_slot : Array or None
-        Element slot of every chunk with shape (n_chunks,); None without
-        element increments.
-    chunk_coeff : Array or None
-        Coefficients of the routed experts of every chunk and unit with shape
-        (n_chunks, n_units, K); None without a router.
-    """
-
-    task: Sequence[Any]
-    layout: RowLayout | None = None
-    chunk_slot: Array | None = None
-    chunk_coeff: Array | None = None
-
-    def unit(self, index: int, maps: Sequence[Any], start: int) -> UnitRoute:
-        """
-        Route of one unit of the component.
-
-        Parameters
-        ----------
-        index : int
-            Position of the unit among the units of the component, which
-            selects its coefficients.
-        maps : Sequence
-            The expert maps of the unit in their order.
-        start : int
-            Position of the first map of the unit among the expert maps of
-            the component, which selects the task increments.
-
-        Returns
-        -------
-        UnitRoute
-            The route with the weights of every chunk for the maps of the
-            unit.
-        """
-        return UnitRoute(
-            self.layout,
-            chunk_weights(
-                maps,
-                self.task[start : start + len(maps)],
-                None if self.layout is None else self.layout.chunk,
-                self.chunk_slot,
-                None if self.chunk_coeff is None else self.chunk_coeff[:, index, :],
-            ),
-        )
 
 
 class ConditionRouter(NativeOP):
@@ -992,7 +767,7 @@ class ConditionRouter(NativeOP):
                 "layers": self.layers,
                 "chg_spin_dim": self.chg_spin_dim,
                 "n_elements": self.n_elements,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+                "precision": precision_name(self.precision),
                 "trainable": self.trainable,
                 "seed": None,
             },
@@ -1029,7 +804,7 @@ class ExpertComponent:
     option with :meth:`_init_moe`, names its units in :meth:`_expert_units`,
     and builds the task and the router with :meth:`_init_task_and_router`. A
     component whose router reads the charge/spin state of the frames defines
-    :meth:`_router_reads_state`, :meth:`_state_embedding` and
+    :meth:`router_reads_state`, :meth:`_state_embedding` and
     :meth:`_scenario_charge_spin`.
     """
 
@@ -1049,7 +824,7 @@ class ExpertComponent:
         Parameters
         ----------
         moe
-            The ``moe`` option of the component (see :func:`normalize_moe`).
+            Component options for :func:`~deepmd.dpmodel.nn.experts.normalize_moe`.
         charge_spin
             Whether the router reads the charge/spin state of the frames.
         """
@@ -1066,6 +841,15 @@ class ExpertComponent:
             else n_element_increments(self.moe["element"], self.ntypes)
         )
 
+    def slot_elements(self) -> list[str] | None:
+        """Return the component's element names in slot order, including unused slots.
+
+        None denotes absent element weights or unnamed type-indexed slots.
+        """
+        if self.moe is None or self.moe["element"] is False:
+            return None
+        return element_names(self.moe["element"], self.type_map)
+
     def remap_element_slots(self, type_map: list[str]) -> None:
         """Reindex the types that address each expert slot before changing the map.
 
@@ -1081,7 +865,7 @@ class ExpertComponent:
         self.element_slot = element_slots(self.moe["element"], len(type_map), type_map)
 
     def _expert_counts(self) -> list[int] | None:
-        """Number of experts and of element increments of every map; None without MoE."""
+        """Return expert and element counts per map, or None without MoE."""
         return None if self.moe is None else [self.moe["n_experts"], self.n_elements]
 
     # === Units and maps ===
@@ -1090,19 +874,15 @@ class ExpertComponent:
         """The units of expert maps, each with router coefficients of its own."""
         raise NotImplementedError
 
-    def _unit_maps(self) -> list[tuple[Any, int, int]]:
-        """Every unit with the range of its maps among those of the component."""
-        ranges = []
-        start = 0
+    def _unit_maps(self) -> tuple[list[ExpertWeights], list[slice]]:
+        """List the current maps once and retain each unit's task slice."""
+        maps: list[ExpertWeights] = []
+        spans = []
         for unit in self._expert_units():
-            stop = start + len(unit.expert_maps())
-            ranges.append((unit, start, stop))
-            start = stop
-        return ranges
-
-    def _expert_maps(self) -> list[Any]:
-        """The expert maps of all units, in the order of the task increments."""
-        return [layer for unit in self._expert_units() for layer in unit.expert_maps()]
+            start = len(maps)
+            maps.extend(unit.expert_maps())
+            spans.append(slice(start, len(maps)))
+        return maps, spans
 
     # === Task and router ===
 
@@ -1114,7 +894,8 @@ class ExpertComponent:
 
     def _reset_task_and_router(self) -> None:
         """Give every expert map a zero task increment and remove the router."""
-        self._set_task_increments(*init_task_increments(self._expert_maps()))
+        maps, _ = self._unit_maps()
+        self._set_task_increments(*init_task_increments(maps))
         self.expert_router: ConditionRouter | None = None
         set_parameter(self, "adam_task_embedding", None)
 
@@ -1201,9 +982,10 @@ class ExpertComponent:
         """
         if self.element_slot is None:
             return [], []
+        maps, _ = self._unit_maps()
         banks = [
             bank
-            for layer in self._expert_maps()
+            for layer in maps
             for bank in (layer.element_weight, layer.element_bias)
             if bank is not None
         ]
@@ -1213,10 +995,6 @@ class ExpertComponent:
         return banks, list(self.element_slot)
 
     # === Charge/spin state of the frames ===
-
-    def _router_reads_state(self) -> bool:
-        """Whether the router reads the charge/spin state of the frames."""
-        return False
 
     def _state_embedding(self, charge_spin: Array) -> Array:
         """
@@ -1251,7 +1029,7 @@ class ExpertComponent:
         self,
         node_type: Array,
         condition: ExpertCondition | None,
-    ) -> ExpertRoute | None:
+    ) -> list[UnitRoute] | None:
         """
         MoE weights of every row.
 
@@ -1274,8 +1052,8 @@ class ExpertComponent:
 
         Returns
         -------
-        ExpertRoute or None
-            The route of the rows for all units; None without MoE.
+        list[UnitRoute] or None
+            One route per unit in model order, or None without MoE.
 
         Raises
         ------
@@ -1285,13 +1063,12 @@ class ExpertComponent:
         """
         if self.moe is None:
             return None
-        reads_state = self._router_reads_state()
-        if reads_state and condition is None:
+        reads_state = self.router_reads_state()
+        if reads_state and (condition is None or condition.charge_spin is None):
             raise ValueError(
-                "the router of this component reads the conditions of the "
-                "frames, which the atomic model supplies on the neighbor-graph "
-                "path only; evaluate the model on a neighbor graph, or merge the "
-                "model for one scenario first"
+                "This router requires an ExpertCondition with node_frame and "
+                "charge_spin. Evaluate the atomic model on a neighbor graph or "
+                "merge the model for a fixed charge and spin multiplicity."
             )
         xp = array_api_compat.array_namespace(node_type)
         device = array_api_compat.device(node_type)
@@ -1321,38 +1098,22 @@ class ExpertComponent:
                 self._state_embedding(condition.charge_spin) if reads_state else None,
             )
 
-        # === Step 3. Increments of the task ===
+        # === Step 3. Task increments and coefficients in unit order ===
+        maps, spans = self._unit_maps()
         task = pair_task_increments(
-            self._expert_maps(),
+            maps,
             [xp_asarray_nodetach(xp, w[...], device=device) for w in self.task_weight],
             [xp_asarray_nodetach(xp, b[...], device=device) for b in self.task_bias],
         )
-        return ExpertRoute(task, layout, chunk_slot, coeff)
-
-    def _unit_routes(
-        self, route: ExpertRoute, first: int = 0, stop: int | None = None
-    ) -> list[UnitRoute]:
-        """
-        Routes of the units ``first`` to ``stop`` of the component.
-
-        Parameters
-        ----------
-        route
-            Route of the rows that the units evaluate.
-        first, stop
-            Range of the units in the order of :meth:`_expert_units`; all
-            units by default.
-
-        Returns
-        -------
-        list[UnitRoute]
-            The route of every unit of the range, with the weights of its
-            maps.
-        """
         return [
-            route.unit(index, unit.expert_maps(), start)
-            for index, (unit, start, _) in enumerate(self._unit_maps())
-            if index >= first and (stop is None or index < stop)
+            UnitRoute.build(
+                maps[span],
+                task[span],
+                layout,
+                chunk_slot,
+                None if coeff is None else coeff[:, index, :],
+            )
+            for index, span in enumerate(spans)
         ]
 
     # === Merge ===
@@ -1411,12 +1172,13 @@ class ExpertComponent:
 
         # === Step 2. Merge the maps of every unit ===
         merged = copy.deepcopy(self)
-        task = pair_task_increments(
-            self._expert_maps(), self.task_weight, self.task_bias
-        )
-        for index, (unit, start, stop) in enumerate(merged._unit_maps()):
+        maps, spans = self._unit_maps()
+        task = pair_task_increments(maps, self.task_weight, self.task_bias)
+        for index, (unit, span) in enumerate(
+            zip(merged._expert_units(), spans, strict=True)
+        ):
             unit.merge_experts(
-                task[start:stop],
+                task[span],
                 None if coeff is None else coeff[:, index, :],
                 keep,
             )
@@ -1451,7 +1213,8 @@ class ExpertComponent:
             embedding under ``adam_task_embedding`` and the variables of the
             router under the prefix ``expert_router.``; empty without MoE.
         """
-        variables = task_variables(self.task_weight, self.task_bias)
+        maps, _ = self._unit_maps()
+        variables = task_variables(maps, self.task_weight, self.task_bias)
         if self.expert_router is not None:
             for key, value in serialize_parameters(self.expert_router).items():
                 variables[f"expert_router.{key}"] = value
@@ -1473,120 +1236,24 @@ class ExpertComponent:
         dict
             The variables that are not part of the task and the router.
         """
-        weights, biases = load_task_variables(self._expert_maps(), variables)
+        maps, _ = self._unit_maps()
+        weights, biases, remaining = load_task_variables(maps, variables)
         self._set_task_increments(weights, biases)
-        own = {f"task_weight.{i}" for i in range(len(weights))}
-        own.update(f"task_bias.{i}" for i in range(len(biases)))
         if self.expert_router is not None:
             prefix = "expert_router."
             router_variables = {
-                key[len(prefix) :]: value
-                for key, value in variables.items()
+                key[len(prefix) :]: remaining.pop(key)
+                for key in list(remaining)
                 if key.startswith(prefix)
             }
             restore_parameters(self.expert_router, router_variables)
-            own.update(prefix + name for name in router_variables)
-            own.add("adam_task_embedding")
             set_parameter(
                 self,
                 "adam_task_embedding",
                 np.asarray(
-                    variables["adam_task_embedding"],
+                    remaining.pop("adam_task_embedding"),
                     dtype=PRECISION_DICT[self.expert_router.precision.lower()],
                 ),
                 trainable=self._task_trainable,
             )
-        return {key: value for key, value in variables.items() if key not in own}
-
-
-def frame_type_counts(
-    atype: Array,
-    node_mask: Array,
-    node_frame: Array,
-    nframes: int,
-    ntypes: int,
-) -> Array:
-    """Number of counted nodes of every frame and type.
-
-    Parameters
-    ----------
-    atype : Array
-        Node types with shape (N,), clamped to valid types.
-    node_mask : Array
-        Mask of the counted nodes with shape (N,).
-    node_frame : Array
-        Frame of every node with shape (N,).
-    nframes : int
-        Number of frames.
-    ntypes : int
-        Number of atom types.
-
-    Returns
-    -------
-    Array
-        The counts with shape (nframes, ntypes).
-    """
-    xp = array_api_compat.array_namespace(atype, node_mask)
-    counts = xp_add_at(
-        xp.zeros(
-            (nframes * ntypes,), dtype=xp.int64, device=array_api_compat.device(atype)
-        ),
-        node_frame * ntypes + atype,
-        xp.astype(node_mask, xp.int64),
-    )
-    return xp.reshape(counts, (nframes, ntypes))
-
-
-def reference_keys(counts: Array) -> tuple[Array, Array]:
-    """Enumerate the (frame, type) pairs present in the counts.
-
-    Parameters
-    ----------
-    counts : Array
-        Node counts of every frame and type with shape (nframes, ntypes).
-
-    Returns
-    -------
-    keys : Array
-        Flat keys ``frame * ntypes + type`` of the present pairs, ascending,
-        with a data-dependent length R.
-    rank : Array
-        Position in ``keys`` of every flat key with shape (nframes * ntypes,);
-        meaningful at present keys only.
-    """
-    xp = array_api_compat.array_namespace(counts)
-    present = xp.reshape(counts > 0, (-1,))
-    keys = xp.nonzero(present)[0]
-    xp_hint_dynamic_size(keys)
-    rank = xp.cumulative_sum(xp.astype(present, xp.int64)) - 1
-    return keys, rank
-
-
-def node_reference_index(
-    atype: Array,
-    node_frame: Array,
-    rank: Array,
-    ntypes: int,
-) -> Array:
-    """Index of the reference pair of every node.
-
-    Parameters
-    ----------
-    atype : Array
-        Node types with shape (N,), clamped to valid types.
-    node_frame : Array
-        Frame of every node with shape (N,).
-    rank : Array
-        Rank of every flat key, from :func:`reference_keys`.
-    ntypes : int
-        Number of atom types.
-
-    Returns
-    -------
-    Array
-        Index into the reference pairs with shape (N,). Nodes that are not
-        counted read a valid index whose value carries no meaning.
-    """
-    xp = array_api_compat.array_namespace(atype, rank)
-    index = xp.take(rank, node_frame * ntypes + atype, axis=0)
-    return xp.maximum(index, xp.zeros_like(index))
+        return remaining

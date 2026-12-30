@@ -1,24 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Bindings for the operator of the latent-charge long range.
+"""Direct and periodic latent-charge sums for inference.
 
-The operator ``deepmd::latent_charge_sum`` evaluates, for the nodes of
-complete frames, the potential that the charges of every other node of the
-frame create at each node and the force between the charges. A non-periodic
-frame is summed directly over its pairs without listing them, so that the
-memory is linear in the node count; a periodic frame is summed over the images
-of its cell by the smooth particle-mesh Ewald method, on a mesh sized by the
-cell. The CUDA kernels are in ``cpp/ops/torch/long_range``; the CPU kernel
-registered here is the reference they are tested against.
+The CUDA kernel sums nonperiodic pairs without storing the pair list. The
+CPU reference enumerates pairs explicitly. Periodic frames use smooth
+particle-mesh Ewald summation. The operator applies the charge constraint
+and returns atomic energies, charge derivatives, and forces and virials at
+fixed charges. The caller differentiates the charge network to add its
+response to atomic displacements.
 
-The operator serves inference. It applies the total-charge constraint of the
-module, and returns the atomic energy, its derivative with respect to the
-charges the charge network predicts, and the force and virial at fixed
-charges; the caller adds the response of the charges by back-propagating the
-charge gradient through the charge network.
-
-Given the MPI communicator of a system decomposed into domains, one per rank,
-the CUDA kernel evaluates the charged nodes of its rank against those of
-every rank; the CPU reference evaluates a single domain.
+A CUDA call may couple domains through an MPI communicator. The CPU
+reference evaluates a single domain and requires a zero handle.
 """
 
 import math
@@ -31,6 +22,7 @@ import torch
 
 from deepmd.dpmodel.neighbor.graph import (
     frame_id_from_n_node,
+    node_validity_mask,
     unordered_pair_index,
 )
 from deepmd.execution.interactions.kernel import (
@@ -46,10 +38,12 @@ __all__ = [
     "MAX_CHANNELS",
     "MAX_GAUSSIANS",
     "MAX_ORDER",
+    "InteractionArguments",
     "interaction_arguments",
     "kernel_eligible",
     "kernel_operator_arguments",
     "latent_charge_sum",
+    "latent_charge_sum_prepared",
     "op_available",
 ]
 
@@ -96,7 +90,11 @@ def interaction_arguments(
     charge_spin: torch.Tensor | None,
     frames: int,
 ) -> InteractionArguments:
-    """Bind a radial interaction to the live frame and electronic state."""
+    """Bind a radial interaction to the live frame and electronic state.
+
+    Supply ``charge_spin`` for an explicit frame constraint. A module with
+    a folded constraint reads its own total charge when this input is absent.
+    """
     from deepmd.dpmodel.long_range.kernel import (
         COULOMB_CONSTANT,
     )
@@ -141,38 +139,27 @@ def kernel_operator_arguments(kernel: Any) -> tuple[int, torch.Tensor]:
         raise ValueError(
             f"the long-range operator does not evaluate {type(kernel).__name__}"
         )
-    code, parameters = kernel_parameters(kernel)
-    return code, kernel_coefficients(*parameters).detach()
-
-
-def kernel_parameters(
-    kernel: LESKernel | SOGKernel,
-) -> tuple[int, tuple[torch.Tensor, ...]]:
-    """Return live parameters in the order of the radial coefficient map."""
+    parameter = kernel.log_alpha if isinstance(kernel, LESKernel) else kernel.amplitude
+    coefficients = kernel.coefficients(parameter.new_empty(0, dtype=torch.float64))
     if isinstance(kernel, LESKernel):
-        return _LES, (kernel.log_alpha,)
-    return _SOG, (kernel.amplitude, kernel.log_width)
-
-
-def kernel_coefficients(
-    scale: torch.Tensor, log_width: torch.Tensor | None = None
-) -> torch.Tensor:
-    """Map the learned parameters to the common FP64 field coefficients."""
-    if log_width is None:
-        return torch.exp(scale.double()).reshape(1)
-    rate = (0.5 / math.log(2.0)) * torch.exp(-2.0 * log_width.double())
-    return torch.cat((scale.double(), rate))
+        return _LES, coefficients["alpha"].reshape(1).detach()
+    rate = coefficients["inv_two_width_sq"] * math.log2(math.e)
+    return _SOG, torch.cat((coefficients["amplitude"], rate)).detach()
 
 
 def _kernel_and_slope(
     r_sq: torch.Tensor, coefficient: torch.Tensor, kernel: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """K(r) and K'(r) / r at the squared distances ``r_sq``."""
+    """Evaluate K(r) and K'(r) / r for the direct operator's FP64 reference.
+
+    The LES closed form uses a distance floor at alpha r = 1e-6 to avoid
+    division by zero. This differs from the Taylor expansion at contact
+    in the differentiable model. SOG uses the operator's base-two rates
+    directly, including the ln(2) factor in the slope.
+    """
     coefficient = coefficient.to(dtype=r_sq.dtype, device=r_sq.device)
     if kernel == _LES:
         alpha = coefficient[0]
-        # Coincident nodes, which carry no weight, are evaluated at a short
-        # distance, where the closed form stays finite.
         r_sq = torch.clamp(r_sq, min=1e-12 / alpha**2)
         r = torch.sqrt(r_sq)
         value = torch.erf(alpha * r) / r
@@ -201,10 +188,7 @@ def _charges_of_frames(
     frame_count = n_node_per_frame.shape[0]
     # Padding nodes belong to no frame and carry no charge.
     frame = frame_id_from_n_node(n_node_per_frame, n_total=n)
-    real = torch.arange(n, dtype=torch.int64, device=charge.device) < torch.sum(
-        n_node_per_frame
-    )
-    valid = node_mask & real
+    valid = node_mask & node_validity_mask(n_node_per_frame, n)
     weight = valid.to(torch.float64)
     q = torch.where(valid[:, None], charge.to(torch.float64), 0.0)
     count = weight.new_zeros(frame_count).index_add(0, frame, weight)
@@ -278,9 +262,6 @@ def _mesh_reference(
     its strain. The atomic virial takes ``F (x) r`` at every node and shares
     the rest of the virial of the frame evenly over its charged nodes.
     """
-    from deepmd.dpmodel.long_range.kernel import (
-        COULOMB_CONSTANT,
-    )
     from deepmd.dpmodel.long_range.reciprocal import (
         mesh_energy,
     )
@@ -306,8 +287,9 @@ def _mesh_reference(
             mesh = build_mesh_grid(box[f].reshape(1, 3, 3), spacing, frame_coord)
             mesh.strain.requires_grad_(True)
             frame_id = torch.zeros(length, dtype=torch.int64, device=coord.device)
-            energy = mesh_energy(frame_q, mesh, frame_id, interaction, order).sum()
-            energy = energy * (prefactor / COULOMB_CONSTANT)
+            energy = mesh_energy(
+                frame_q, mesh, frame_id, interaction, order, prefactor=prefactor
+            ).sum()
             # The self term depends on the charges alone when no modes remain.
             geometry = (frame_coord, mesh.strain) if mesh.has_spectral_modes() else ()
             d_q, *derivatives = torch.autograd.grad(energy, (frame_q, *geometry))
@@ -357,8 +339,8 @@ def _reference(
     """Evaluate the operator in float64, over the explicit pairs or the meshes."""
     if int(communicator.reshape(-1)[0]) != 0:
         raise NotImplementedError(
-            "the CPU reference of latent_charge_sum evaluates a single domain; "
-            "a communicator of several ranks requires the CUDA kernel"
+            "The CPU reference of latent_charge_sum requires a zero communicator "
+            "for a single domain. Use the CUDA kernel for multiple ranks."
         )
     frame_count = n_node_per_frame.shape[0]
     periodic = (
@@ -366,7 +348,7 @@ def _reference(
     )
     if periodic not in (0, frame_count):
         raise ValueError(
-            "latent_charge_sum: every frame of a call is periodic, or none is"
+            "Call latent_charge_sum separately for periodic and nonperiodic frames."
         )
     if frame_count == 0 or coord.shape[0] == 0:
         return _zero_outputs(coord, charge, frame_count)
@@ -474,12 +456,14 @@ def latent_charge_sum(
         the default, for a single domain. Across domains the call takes one
         frame, whose charged nodes are those of every rank; the outputs are
         those of the charged nodes of this rank, the other nodes carry no
-        charge, and ``virial`` is the share of this rank.
+        charge, and ``virial`` is the share of this rank. The CPU reference
+        requires a zero handle.
     box
         The cells of periodic frames with shape ``(F, 9)``, float64 on the
         CPU, the rows of every row-major 3x3 cell being its lattice vectors,
         or ``None`` for non-periodic frames; a zero row marks a non-periodic
-        frame. A periodic frame is evaluated on a mesh of spacing at most
+        frame. Call ``latent_charge_sum`` separately for periodic and
+        nonperiodic frames. A periodic frame uses a mesh of spacing at most
         ``spacing``, with B-splines of order ``order``. The device reads cells
         in pinned memory in place while the stream runs the call, so the
         caller keeps them alive and unchanged until then. A CUDA graph that
@@ -510,20 +494,44 @@ def latent_charge_sum(
         Per-frame virial at fixed charges with shape ``(F, 9)`` in eV.
     """
     code, coefficient = kernel_operator_arguments(kernel)
+    arguments = InteractionArguments(
+        coord,
+        box,
+        total_charge,
+        coefficient.to(coord.device),
+        code,
+        channel,
+        order,
+        float(spacing),
+        float(prefactor),
+    )
+    return latent_charge_sum_prepared(
+        arguments, charge, node_mask, n_node_per_frame, communicator
+    )
+
+
+def latent_charge_sum_prepared(
+    arguments: InteractionArguments,
+    charge: torch.Tensor,
+    node_mask: torch.Tensor,
+    n_node_per_frame: torch.Tensor,
+    communicator: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Evaluate a bound interaction with the node inputs of ``latent_charge_sum``."""
     if communicator is None:
         communicator = torch.zeros(1, dtype=torch.int64, device="cpu")
     return torch.ops.deepmd.latent_charge_sum(
-        coord,
+        arguments.coord,
         charge,
         node_mask,
         n_node_per_frame,
-        total_charge,
-        box,
-        coefficient.to(coord.device),
+        arguments.total_charge,
+        arguments.box,
+        arguments.coefficient,
         communicator,
-        code,
-        int(channel),
-        float(prefactor),
-        int(order),
-        float(spacing),
+        arguments.kernel,
+        arguments.channel,
+        arguments.prefactor,
+        arguments.order,
+        arguments.spacing,
     )

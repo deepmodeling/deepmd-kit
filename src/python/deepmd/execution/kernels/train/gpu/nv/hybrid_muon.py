@@ -5,6 +5,9 @@ from __future__ import (
     annotations,
 )
 
+from dataclasses import (
+    dataclass,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -15,6 +18,7 @@ import triton
 import triton.language as tl
 
 from ...muon import (
+    ADAM_EPS,
     MAGMA_EMA_DECAY,
     MAGMA_EPS,
     MAGMA_MIN_SCALE,
@@ -30,8 +34,14 @@ from .multi_tensor import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
+
     from ...muon import (
         GramNewtonSchulz,
+        MuonGroup,
+        MuonMatrix,
         StandardNewtonSchulz,
     )
 
@@ -115,7 +125,14 @@ def _matrix_tile(row: tl.tensor, tile: tl.tensor, TILE: tl.constexpr) -> tuple:
     j = local % width * TILE + tl.arange(0, TILE)
     index = i[:, None] * nc + j[None, :]
     valid = (i[:, None] < nr) & (j[None, :] < nc)
-    return index, valid, nr, nc, i, j
+    transpose = nr > nc
+    if transpose:
+        wide = j[:, None] * nr + i[None, :]
+        mask = tl.trans(valid)
+    else:
+        wide = index
+        mask = valid
+    return index, valid, wide, mask, transpose
 
 
 @triton.jit
@@ -137,7 +154,7 @@ def _muon_prepare(
     row = rows + 10 * tl.load(owners + tile)
     grad = _load_pointer(grads + tl.load(row), dtype)
     buf = _load_pointer(row + 1, dtype)
-    index, valid, nr, nc, i, j = _matrix_tile(row, tile, TILE)
+    index, valid, wide, mask, transpose = _matrix_tile(row, tile, TILE)
     g = _gradient(grad + tl.load(row + 3), index, valid, clip)
     m = lerp(tl.load(buf + index, valid, 0.0).to(tl.float32), g, 1.0 - momentum)
     m = m.to(dtype).to(tl.float32)
@@ -150,11 +167,11 @@ def _muon_prepare(
     if not gram:
         u = u.to(tl.bfloat16).to(tl.float32)
     out = updates + tl.load(row + 8)
-    if nr > nc:
-        wide = j[:, None] * nr + i[None, :]
-        tl.store(out + wide, tl.trans(u), tl.trans(valid))
+    if transpose:
+        u_wide = tl.trans(u)
     else:
-        tl.store(out + index, u, valid)
+        u_wide = u
+    tl.store(out + wide, u_wide, mask)
     # One disjoint set of partials per tile keeps the reduction deterministic.
     stride = tl.num_programs(0)
     tl.store(partial + tile, tl.sum(u * u))
@@ -264,13 +281,11 @@ def _muon_apply(
     mat = tl.load(owners + tile)
     row = rows + 10 * mat
     p = _load_pointer(row + 2, dtype)
-    index, valid, nr, nc, i, j = _matrix_tile(row, tile, TILE)
+    index, valid, wide, mask, transpose = _matrix_tile(row, tile, TILE)
     out = output + tl.load(row + 8)
-    if nr > nc:
-        wide = j[:, None] * nr + i[None, :]
-        u = tl.trans(tl.load(out + wide, tl.trans(valid), 0.0))
-    else:
-        u = tl.load(out + index, valid, 0.0)
+    u = tl.load(out + wide, mask, 0.0)
+    if transpose:
+        u = tl.trans(u)
     scale = tl.load(factors + mat * 3 + 1)
     # The Gram projection returns to the parameter dtype before scaling.
     # The standard iteration retains BF16 through the two scaling operations.
@@ -300,25 +315,20 @@ class AdamBatch:
 
     def __init__(
         self,
-        params: list[torch.Tensor],
-        state: dict,
+        active: MuonGroup,
         indices: dict[int, int],
-        decay: set[int],
     ) -> None:
         rows = []
         owners = []
-        for index, p in enumerate(params):
-            slot = state[p]
-            clocks = [
-                slot[k].data_ptr() if k in slot else 0
-                for k in ("bias_correction1", "bias_correction2")
-            ]
+        decay = {id(p) for p in active.decay}
+        for index, p in enumerate(active.adam):
+            clocks = [c[index].data_ptr() if c else 0 for c in active.corrections]
             rows.extend(
                 (
                     p.data_ptr(),
                     indices[id(p)],
-                    slot["exp_avg"].data_ptr(),
-                    slot["exp_avg_sq"].data_ptr(),
+                    active.averages[index].data_ptr(),
+                    active.squares[index].data_ptr(),
                     len(owners),
                     p.numel(),
                     *clocks,
@@ -326,20 +336,19 @@ class AdamBatch:
                 )
             )
             owners.extend([index] * triton.cdiv(p.numel(), self.BLOCK))
-        self.rows = device_table(rows, params[0].device)
-        self.owners = device_table(owners, params[0].device)
-        self.dtype = TRITON_DTYPES[params[0].dtype]
+        self.rows = device_table(rows, active.adam[0].device)
+        self.owners = device_table(owners, active.adam[0].device)
+        self.dtype = TRITON_DTYPES[active.adam[0].dtype]
 
     def apply(
         self,
-        group: dict[str, Any],
+        active: MuonGroup,
         grads: torch.Tensor,
         clip: torch.Tensor | None,
-        factor: float,
-        eps: float,
-        individual: bool,
         skip: torch.Tensor | None,
     ) -> None:
+        group = active.group
+        individual = bool(active.corrections[0])
         _adam_step[(self.owners.numel(),)](
             self.rows,
             skip,
@@ -350,8 +359,8 @@ class AdamBatch:
             None if individual else group["beta1_pow_device"],
             None if individual else group["beta2_pow_device"],
             *group["adam_betas"],
-            eps,
-            factor,
+            ADAM_EPS,
+            active.adam_factor,
             group["weight_decay"],
             self.dtype,
             self.BLOCK,
@@ -372,27 +381,23 @@ class MuonBatch:
 
     def __init__(
         self,
-        entries: list[dict[str, Any]],
-        state: dict,
+        entries: list[MuonMatrix],
         indices: dict[int, int],
         workspace: torch.Tensor,
-        gram: bool,
-        magma: bool,
     ) -> None:
-        self.gram = gram
-        self.magma = magma
-        self.dtype = TRITON_DTYPES[entries[0]["param"].dtype]
+        self.gram = entries[0].gram
+        self.magma = entries[0].score is not None
+        self.dtype = TRITON_DTYPES[entries[0].param.dtype]
         self.groups: dict[int, dict[int, int]] = {}
         rows = []
         owners = []
         scales = []
         offset = 0
-        for entry in sorted(entries, key=lambda x: sorted((x["rows"], x["cols"]))):
-            p = entry["param"]
-            slot = state[p]
-            nr, nc = entry["rows"], entry["cols"]
+        for entry in sorted(entries, key=lambda x: sorted((x.rows, x.cols))):
+            p = entry.param
+            nr, nc = entry.rows, entry.cols
             m, n = sorted((nr, nc))
-            batch = entry["batch_size"]
+            batch = entry.batch_size
             widths = self.groups.setdefault(m, {})
             widths[n] = widths.get(n, 0) + batch
             tiles = triton.cdiv(nr, self.TILE) * triton.cdiv(nc, self.TILE)
@@ -401,7 +406,7 @@ class MuonBatch:
                 rows.extend(
                     (
                         indices[id(p)],
-                        slot["momentum_buffer"].data_ptr() + start * p.element_size(),
+                        entry.momentum.data_ptr() + start * p.element_size(),
                         p.data_ptr() + start * p.element_size(),
                         start,
                         nr,
@@ -409,11 +414,11 @@ class MuonBatch:
                         len(owners),
                         len(owners) + tiles,
                         offset,
-                        slot["magma_score"][j].data_ptr() if magma else 0,
+                        entry.score[j].data_ptr() if entry.score is not None else 0,
                     )
                 )
                 owners.extend([len(scales)] * tiles)
-                scales.append(entry["scale"])
+                scales.append(entry.scale)
                 offset += nr * nc
         device = workspace.device
         self.rows = device_table(rows, device)
@@ -421,7 +426,7 @@ class MuonBatch:
         self.base = torch.tensor(scales, dtype=torch.float32, device=device)
         self.updates = workspace[:offset]
         self.partial = torch.empty(
-            (4 if magma else 1, len(owners)), device=device, dtype=torch.float32
+            (4 if self.magma else 1, len(owners)), device=device, dtype=torch.float32
         )
 
     def prepare(
@@ -515,3 +520,161 @@ class MuonBatch:
             self.TILE,
             enable_fp_fusion=False,
         )
+
+
+@dataclass(slots=True)
+class _UpdatePlan:
+    """One set of gradient owners and the graph captured for their matrices."""
+
+    parameters: list[torch.Tensor]
+    adam: list[tuple[MuonGroup, AdamBatch]]
+    muon: list[tuple[MuonGroup, MuonBatch]]
+    warmups: int = 0
+    graph: torch.cuda.CUDAGraph | None = None
+
+
+class CudaMuon:
+    """Manage update tables and CUDA graphs for one optimizer binding.
+
+    Parameter storage and captured options must stay fixed. Each step supplies
+    a fresh gradient pointer table, and the scheduled rate lives in a device
+    scalar shared by eager updates and replays.
+    """
+
+    _WARMUP_STEPS = 2
+
+    def __init__(
+        self,
+        standard: StandardNewtonSchulz,
+        gram: GramNewtonSchulz,
+        use_cuda_graph: bool,
+    ) -> None:
+        self._standard = standard
+        self._gram = gram
+        self._use_cuda_graph = use_cuda_graph
+        self._plans: dict[tuple[int, ...], _UpdatePlan] = {}
+        self._workspaces: dict[int, torch.Tensor] = {}
+        self._key: tuple[Any, ...] = ()
+        self._graph_pool: Any | None = None
+        self._capture_stream: torch.cuda.Stream | None = None
+
+    def clear(self) -> None:
+        """Release the captures and all buffers whose addresses they use."""
+        self._plans.clear()
+        self._workspaces.clear()
+        self._standard.buffers.clear()
+        self._key = ()
+        self._graph_pool = None
+        self._capture_stream = None
+
+    def ready(self, signature: tuple[int, ...]) -> bool:
+        """Whether the optimizer has initialized state for these gradient owners."""
+        return signature in self._plans
+
+    def _build_plan(
+        self,
+        parameters: list[torch.Tensor],
+        groups: list[MuonGroup],
+    ) -> _UpdatePlan:
+        indices = {id(p): i for i, p in enumerate(parameters)}
+        adam = []
+        muon = []
+        for index, active in enumerate(groups):
+            if active.adam:
+                adam.append((active, AdamBatch(active, indices)))
+            if not active.muon:
+                continue
+            # Mutually exclusive task signatures reuse the same storage.
+            if index not in self._workspaces:
+                self._workspaces[index] = torch.empty(
+                    active.matrix_capacity,
+                    dtype=torch.float32,
+                    device=parameters[0].device,
+                )
+            workspace = self._workspaces[index]
+            for gram in (True, False):
+                entries = [e for e in active.muon if e.gram == gram]
+                if entries:
+                    batch = MuonBatch(entries, indices, workspace)
+                    muon.append((active, batch))
+                    workspace = workspace[batch.updates.numel() :]
+        return _UpdatePlan(parameters, adam, muon)
+
+    def step(
+        self,
+        signature: tuple[int, ...],
+        parameters: tuple[torch.Tensor, ...],
+        grads: tuple[torch.Tensor, ...],
+        groups: list[dict[str, Any]],
+        select: Callable[[int], MuonGroup],
+        advance: Callable[[MuonGroup, torch.Tensor | None], None],
+        clip: torch.Tensor | None,
+        skip: torch.Tensor | None,
+    ) -> None:
+        """Bind active state on demand and execute an update on its owning device."""
+        device = grads[0].device
+        # ZeRO may reassign parameter storage without changing the active set.
+        key = (
+            device,
+            grads[0].dtype,
+            skip.data_ptr() if skip is not None else None,
+            tuple(p.data_ptr() for p in parameters),
+            tuple(
+                (
+                    group["weight_decay"],
+                    group["lr_adjust"],
+                    group["lr_adjust_coeff"],
+                    group["enable_gram"],
+                    group["magma_muon"],
+                )
+                for group in groups
+            ),
+        )
+        with torch.cuda.device(device):
+            if key != self._key:
+                self.clear()
+                self._key = key
+            if signature not in self._plans:
+                self._plans[signature] = self._build_plan(
+                    [parameters[i] for i in signature],
+                    [select(i) for i in range(len(groups))],
+                )
+            plan = self._plans[signature]
+            pointers = device_table([g.data_ptr() for g in grads], device)
+            for active, adam in plan.adam:
+                advance(active, skip)
+                adam.apply(active, pointers, clip, skip)
+            for active, muon in plan.muon:
+                muon.prepare(pointers, clip, active.group["momentum"], skip)
+            torch.autograd.graph.increment_version(plan.parameters)
+            if plan.muon:
+                self._iterate(plan, device, skip)
+
+    def _iterate(
+        self, plan: _UpdatePlan, device: torch.device, skip: torch.Tensor | None
+    ) -> None:
+        def apply() -> None:
+            for active, batch in plan.muon:
+                batch.apply(active.group, self._gram, self._standard, skip)
+
+        if not self._use_cuda_graph:
+            apply()
+            return
+        if plan.warmups < self._WARMUP_STEPS:
+            plan.warmups += 1
+            apply()
+            return
+        if plan.graph is None:
+            if self._graph_pool is None:
+                self._graph_pool = torch.cuda.graph_pool_handle()
+                self._capture_stream = torch.cuda.Stream(device=device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(
+                graph,
+                pool=self._graph_pool,
+                stream=self._capture_stream,
+                capture_error_mode="thread_local",
+            ):
+                apply()
+            plan.graph = graph
+        plan.graph.replay()

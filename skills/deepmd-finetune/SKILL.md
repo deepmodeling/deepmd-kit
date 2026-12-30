@@ -1,6 +1,6 @@
 ---
 name: deepmd-finetune
-description: Transfer DPA3, DPA4, DPA4.5 or DPA4C weights, select or replace a task head, verify a restart, merge experts or adapt a descriptor with dpa-adapt.
+description: Transfer DPA-3, DPA4, DPA4.5 or DPA4C weights, select or replace a task head, verify a restart, merge experts or adapt a descriptor with dpa-adapt.
 license: LGPL-3.0-or-later
 metadata:
   author: iProzd, SchrodingersCattt
@@ -27,21 +27,23 @@ registered downloads before relying on any published model name.
 
 ## Try a transfer offline
 
-In an empty directory, create a small DPA4C source. If you completed
-`dp skills read deepmd-train`, start at `dp show` inside `water/`.
+Use the DPA4C Nano checkpoint from `dp skills read deepmd-train`.
+If starting from an empty directory, run `dp skills example water`,
+enter `water/` and follow **Train the potential** in
+`quickstart/README.md`. If the checkpoint already exists, start in
+`water/` with the inspection below.
 
 ```bash
-dp skills example water
-cd water
 export DEVICE=cpu
-dp train quickstart/dpa4c.json
 dp show model.ckpt-2.pt --json
 dp show model.ckpt-2.pt type-map observed-type
 ```
 
 Read the recorded `tasks`, descriptor and fitting settings. The example
-has one task and type order O, H. The observed types describe statistics
-collection. A symbol in the type map alone says little about accuracy.
+has one task and type order O, H. Check element coverage
+against the training data. Observed types can be declared, collected
+during statistics calculation or restored. Without a record, a bias-based
+estimate can miss an element with zero output bias.
 Keep all target outputs separate from the source.
 
 ```bash
@@ -60,23 +62,26 @@ the test report for two frames. These frames were used in training.
 ## Adapt the procedure
 
 - For a multi-task source, inspect `dp show source.pt model-branch --json`.
-  For one target, add `--task NAME` to select a source task or alias.
-  Omission can give you the first descriptor and a fresh fitting network.
-  For several targets, use `finetune_head` to select sources per task.
+  For one target, select a source name or alias with `--task NAME`.
+  For several targets, set `finetune_head` in each target branch.
+  Check selection and bias inheritance in
+  `dp skills read deepmd-finetune references/transfer.md`.
 - For downstream data, check element names, units, conditions and labels
   with `dp skills read deepmd-data`. Split by independent systems or
   trajectories. Choose a checkpoint on validation data, then evaluate
   it and the source on the same held-out frames wherever their outputs
   are comparable. Report the selected tasks, label counts, units and
   errors, including performance on any tasks to retain.
-- Stop on an unexpected `RANDOM` fitting, a descriptor mismatch or a
-  missing required label. Check the selected branch and the resolved
-  model before increasing the step budget.
+- If the log reports an unexpected `RANDOM` fitting, check the source
+  branch order, the spelling of the target task names and the selection
+  options. Compare the logged branch and bias changes with the networks
+  in `out.json`. Resolve mismatches and missing labels before extending
+  the run.
 
 | Procedure                                                              | Installed guide                                                            |
 | ---------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | Target settings, fixed descriptors, element mapping and restart checks | `dp skills read deepmd-finetune references/transfer.md`                    |
-| DPA3, a complete shared-task example and selecting one head            | `dp skills read deepmd-finetune references/dpa3.md`                        |
+| DPA-3, a complete shared-task example and selecting one head           | `dp skills read deepmd-finetune references/dpa3.md`                        |
 | DPA4, DPA4.5 and DPA4C restrictions, native spin and expert merging    | `dp skills read deepmd-finetune references/dpa4.md`                        |
 | Fixed features, neural property heads and joint adaptation             | `dp skills read deepmd-finetune references/dpa-adapt.md`                   |
 | Test all systems and labels                                            | `dp skills read deepmd-python-inference references/held-out-evaluation.md` |

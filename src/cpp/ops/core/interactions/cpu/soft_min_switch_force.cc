@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "soft_min_switch_force.h"
 
-#include <iostream>
+#include <algorithm>
 
 template <typename FPTYPE>
 void deepmd::soft_min_switch_force_cpu(FPTYPE* force,
@@ -10,35 +10,20 @@ void deepmd::soft_min_switch_force_cpu(FPTYPE* force,
                                        const int* nlist,
                                        const int nloc,
                                        const int nall,
-                                       const int nnei)
-//
-//	force :		nall * 3
-//	du :		nloc
-//	sw_deriv :	nloc * nnei * 3
-//
-{
-  // set zeros
-  for (int ii = 0; ii < nall; ++ii) {
-    int i_idx = ii;
-    force[i_idx * 3 + 0] = (FPTYPE)0.;
-    force[i_idx * 3 + 1] = (FPTYPE)0.;
-    force[i_idx * 3 + 2] = (FPTYPE)0.;
-  }
-  // compute force of a frame
-  for (int ii = 0; ii < nloc; ++ii) {
-    int i_idx = ii;
-    for (int jj = 0; jj < nnei; ++jj) {
-      int j_idx = nlist[i_idx * nnei + jj];
-      if (j_idx < 0) {
+                                       const int nnei) {
+  std::fill_n(force, 3 * nall, FPTYPE(0));
+  for (int i = 0; i < nloc; ++i) {
+    for (int slot = i * nnei; slot < (i + 1) * nnei; ++slot) {
+      const int j = nlist[slot];
+      if (j < 0) {
         continue;
       }
-      int rij_idx_shift = (ii * nnei + jj) * 3;
-      force[i_idx * 3 + 0] += du[i_idx] * sw_deriv[rij_idx_shift + 0];
-      force[i_idx * 3 + 1] += du[i_idx] * sw_deriv[rij_idx_shift + 1];
-      force[i_idx * 3 + 2] += du[i_idx] * sw_deriv[rij_idx_shift + 2];
-      force[j_idx * 3 + 0] -= du[i_idx] * sw_deriv[rij_idx_shift + 0];
-      force[j_idx * 3 + 1] -= du[i_idx] * sw_deriv[rij_idx_shift + 1];
-      force[j_idx * 3 + 2] -= du[i_idx] * sw_deriv[rij_idx_shift + 2];
+      const FPTYPE* deriv = sw_deriv + 3 * slot;
+      for (int d = 0; d < 3; ++d) {
+        const FPTYPE contribution = du[i] * deriv[d];
+        force[3 * i + d] += contribution;
+        force[3 * j + d] -= contribution;
+      }
     }
   }
 }

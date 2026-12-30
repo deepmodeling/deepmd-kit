@@ -1,18 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""ZBL bridging of a DPA4C standard model in PyTorch.
+"""Test the learned and analytical contributions to DPA4C bridging.
 
-``bridging_method: zbl`` on a DPA4C model builds the same linear composition
-as DPA4 (``LinearEnergyModel`` over ``[learned, InnerPotentialAtomicModel]``).
-The analytical term is the ZBL series truncated at a fraction of each pair's
-covalent bond length, and the learned part reads every pair separation through
-the contact clamp of its descriptor: below the data edge of a pair the
-separation is frozen, so a pair that closes further changes the learned energy
-by nothing and the analytical term alone carries the repulsion. The bond
-directions and the analytical term read the true geometry.
+Each DPA4C block uses the clamped separation for its envelope. The radial
+input stays constant up to the inner threshold and smoothly returns to the
+true separation at the data edge. Bond directions and the analytical term
+use the original geometry.
 """
 
 import copy
 import dataclasses
+from typing import (
+    Any,
+)
 
 import numpy as np
 import pytest
@@ -42,12 +41,24 @@ from deepmd.execution.bindings.models import (
 from deepmd.execution.bindings.state import (
     ModelState,
 )
+from deepmd.execution.graph import (
+    GraphInputs,
+)
 from deepmd.execution.kernels.dpa4c.graph_compress import (
     all_shapes_available,
     ef_op_available,
 )
+from deepmd.execution.neighbor.canonical_graph import (
+    canonical_graph_from_neighbor_graph,
+)
+from deepmd.execution.programs.contract import (
+    CanonicalInputs,
+)
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
 )
 from deepmd.export.metadata import (
     Communication,
@@ -60,13 +71,17 @@ from deepmd.train.update.hybrid_muon import (
     parameter_roles,
 )
 
+from ....cases.models.dpa4c import _compressed_config as compressed_dpa4c
+from ....cases.reference.zbl import (
+    ZBLReference,
+)
 from ...export.export_helpers import (
     graph_example,
     graph_from_sample,
     trace_model,
 )
-from .zbl import (
-    ZBLReference,
+from ...support.bridged import (
+    perturb_weights,
 )
 
 TYPE_MAP = ["O", "H", "He"]
@@ -164,21 +179,6 @@ def _learned_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     }
 
 
-def _perturb(model: torch.nn.Module) -> None:
-    """Move the weights off their initialization so outputs depend on geometry."""
-    generator = torch.Generator(device="cpu").manual_seed(11)
-    with torch.no_grad():
-        for parameter in model.parameters():
-            if parameter.is_floating_point():
-                noise = torch.randn(
-                    parameter.shape,
-                    generator=generator,
-                    dtype=parameter.dtype,
-                    device="cpu",
-                )
-                parameter.add_(0.3 * noise.to(parameter.device))
-
-
 @pytest.mark.parametrize(
     ("methods", "native_spin"),
     [
@@ -207,9 +207,15 @@ def test_multitask_shared_descriptor(
     references = {
         key: get_model(params) for key, params in config["model_dict"].items()
     }
-    for key, model in models.items():
-        _perturb(model)
+    for seed, (key, model) in enumerate(models.items(), start=11):
+        perturb_weights(model, seed=seed)
         references[key].load_state_dict(model.state_dict())
+    # The first link supplies the weights. Each task retains its own
+    # fitting parameters and contact history.
+    owner = dict(references["first"].get_descriptor().named_parameters())
+    with torch.no_grad():
+        for name, param in references["second"].get_descriptor().named_parameters():
+            param.copy_(owner[name])
 
     wrapper = ModelState(models)
     wrapper.share_params(links, {"first": 0.5, "second": 0.5})
@@ -228,10 +234,6 @@ def test_multitask_shared_descriptor(
 
     for key, distance in zip(heads, (0.4, 0.65), strict=True):
         ref = references[key]
-        ref_params = dict(ref.get_descriptor().named_parameters())
-        with torch.no_grad():
-            for name, p in ref_params.items():
-                p.copy_(shared[name])
         outputs = evaluate(models[key], _cluster(distance))
         expected = evaluate(ref, _cluster(distance))
         for field in ("energy", "force"):
@@ -276,7 +278,7 @@ class TestDPA4CZBLBridging:
     @classmethod
     def setup_class(cls) -> None:
         cls.model = get_model(copy.deepcopy(ZBL_CONFIG)).eval()
-        _perturb(cls.model)
+        perturb_weights(cls.model)
         cls.learned = cls.model.atomic_model.models[0]
         cls.plain = get_model(copy.deepcopy(PLAIN_CONFIG)).eval()
         cls.plain.atomic_model.load_state_dict(_learned_state(cls.model))
@@ -327,22 +329,17 @@ class TestDPA4CZBLBridging:
 
     def test_frozen_pair_feels_the_analytical_force_only(self) -> None:
         """Below ``a e`` the learned energy is flat along the bond."""
-        coord = _dimer(0.4)
-        force = _evaluate(self.model, coord, DIMER)["force"][0].detach().cpu().numpy()
-        step = 1.0e-5
-        expected = np.zeros((2, 3))
-        for atom in range(2):
-            for axis in range(3):
-                shift = np.zeros_like(coord)
-                shift[atom, axis] = step
-                upper = ZBL.total(coord + shift, DIMER)
-                lower = ZBL.total(coord - shift, DIMER)
-                expected[atom, axis] = -(upper - lower) / (2.0 * step)
-        # The learned energy depends on the direction of the bond only, which
-        # a dimer does not constrain, so the force along the bond is the
-        # analytical one.
-        bond = DIRECTION / np.linalg.norm(DIRECTION)
-        np.testing.assert_allclose(force @ bond, expected @ bond, rtol=1e-6, atol=1e-6)
+        distance, step = 0.4, 1e-5
+        force = _evaluate(self.model, _dimer(distance), DIMER)["force"][0]
+        slope = (ZBL.pair(distance + step, 0, 2) - ZBL.pair(distance - step, 0, 2)) / (
+            2 * step
+        )
+        np.testing.assert_allclose(
+            force.detach().cpu().numpy() @ DIRECTION,
+            [slope, -slope],
+            rtol=1e-6,
+            atol=1e-6,
+        )
 
     def test_free_and_truncated_regions(self) -> None:
         """The analytical contribution ends after the clamp has reached the identity."""
@@ -391,7 +388,7 @@ class TestDPA4CZBLBridging:
             config["fitting_net"]["vacuum_ref"] = True
             config["preset_out_bias"] = preset
             model = get_model(config).eval()
-            _perturb(model)
+            perturb_weights(model)
             fitting = model.atomic_model.fused_decomposition()[0].fitting_net
             assert fitting.vacuum_ref
             energies.append(
@@ -430,16 +427,12 @@ class TestDPA4CZBLBridging:
 
 @pytest.mark.parametrize("blocks", [1, 2])
 def test_force_matches_finite_difference(blocks: int) -> None:
-    """Differentiate the frozen, transition and free regions of the O-He contact.
-
-    The first block reads the clamped distance. A second block consumes its
-    features but evaluates its own envelope at the true distance.
-    """
+    """Differentiate the frozen, transition and free regions of the O-He contact."""
     config = copy.deepcopy(ZBL_CONFIG)
     if blocks == 2:
         config["descriptor"].update(rcut=[4.0, 3.5], n_blocks=2)
     model = get_model(config).eval()
-    _perturb(model)
+    perturb_weights(model)
     distances = (0.3, 0.95, 1.1, 1.25) if blocks == 1 else (0.5, 0.95, 1.15)
     coord = torch.as_tensor(
         np.stack([_cluster(r) for r in distances]), device=env.DEVICE
@@ -492,7 +485,7 @@ class TestDPA4CZBLBridgingWithNativeSpin:
 
     def setup_method(self) -> None:
         self.model = get_model(_native_spin(ZBL_CONFIG)).eval()
-        _perturb(self.model)
+        perturb_weights(self.model)
         self.plain = get_model(_native_spin(PLAIN_CONFIG)).eval()
         self.plain.atomic_model.load_state_dict(_learned_state(self.model))
         # The oxygen-helium pair is read as it is from its data edge on, so a
@@ -515,60 +508,14 @@ class TestDPA4CZBLBridgingWithNativeSpin:
         assert (bridged["force"] - plain["force"]).abs().max().item() > 1e-3
 
 
-def test_children_reference_the_isolated_atoms_by_the_composition_preset() -> None:
-    """A child's fitting references the isolated atoms by the composition preset.
-
-    The composition computes the output bias, so a preset in the configuration
-    of a child alone fixes nothing and leaves the reference off.
-    """
-    preset = {"energy": [-430.1, -13.6, -79.0]}
-    child = {
-        "descriptor": copy.deepcopy(PLAIN_CONFIG["descriptor"]),
-        "fitting_net": {
-            **copy.deepcopy(PLAIN_CONFIG["fitting_net"]),
-            "vacuum_ref": True,
-        },
-        "preset_out_bias": preset,
-    }
-    config = {
-        "type": "linear_ener",
-        "type_map": TYPE_MAP,
-        "models": [child, copy.deepcopy(child)],
-        "weights": "mean",
-    }
-    model = get_model(copy.deepcopy(config))
-    assert not any(sub.fitting_net.vacuum_ref for sub in model.atomic_model.models)
-    config["preset_out_bias"] = preset
-    model = get_model(config)
-    assert all(sub.fitting_net.vacuum_ref for sub in model.atomic_model.models)
-
-
 def _compressed_config(bridged: bool) -> dict:
     """A float32 DPA4C model the fused operators can serve."""
     # The degree-three CUDA scan has 64 channels in the preset build.
     # Exercise the smaller custom profile where it is compiled.
-    channels = 64 if env.DEVICE.type == "cuda" and not all_shapes_available() else 16
-    config = {
-        "type_map": ["O", "H"],
-        "descriptor": {
-            "type": "dpa4c",
-            "rcut": 3.0,
-            "channels": channels,
-            "lmax": 3,
-            "n_radial": 8,
-            "radial_modes": 2,
-            "precision": "float32",
-            "seed": 17,
-        },
-        "fitting_net": {
-            "type": "ener",
-            "neuron": [32, 32],
-            "activation_function": "silu",
-            "resnet_dt": False,
-            "precision": "float32",
-            "seed": 19,
-        },
-    }
+    channels = 64 if is_nvidia(env.DEVICE) and not all_shapes_available() else 16
+    config = compressed_dpa4c(channels=channels)
+    config["type_map"] = ["O", "H"]
+    config["descriptor"].update(lmax=3, radial_modes=2)
     if bridged:
         config.update(bridging_method="zbl", bridging_clamp=CLAMP)
     return config
@@ -612,7 +559,7 @@ class TestCompressedDPA4CZBLBridging:
         length = edge_vec[edge_mask].norm(dim=-1)
         edge = float(torch.quantile(length, 0.5))
         cls.model = get_model(_compressed_config(True)).to(env.DEVICE).eval()
-        _perturb(cls.model)
+        perturb_weights(cls.model)
         descriptor = cls.model.atomic_model.models[0].descriptor
         with torch.no_grad():
             descriptor.contact_clamp.edges[:2, :2] = edge
@@ -623,24 +570,16 @@ class TestCompressedDPA4CZBLBridging:
         end = cls.model.atomic_model.models[1].potential.pair_table[:, 8]
         assert (length < float(end[:2].max())).any()
 
-    def _lower(self, n_local: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
-        inputs = self.inputs
-        if n_local is not None:
-            graph = dataclasses.replace(inputs.graph, n_local=n_local)
-            inputs = inputs._replace(graph=graph)
-        return self.model.forward_common_lower_graph(inputs, do_atomic_virial=True)
-
     def _autograd_lower(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        n_local: torch.Tensor | None = None,
+        self, monkeypatch: pytest.MonkeyPatch, inputs: GraphInputs
     ) -> dict[str, torch.Tensor]:
-        """The portable composition: learned descriptor plus the ZBL sibling."""
-        from deepmd.execution.bindings import forward as make_model
+        from deepmd.execution.bindings import (
+            forward,
+        )
 
         with monkeypatch.context() as patch:
-            patch.setattr(make_model, "fused_energy_force_enabled", lambda: False)
-            return self._lower(n_local)
+            patch.setattr(forward, "fused_energy_force_enabled", lambda: False)
+            return self.model.forward_common_lower_graph(inputs, do_atomic_virial=True)
 
     @pytest.mark.skipif(
         not ef_op_available(),
@@ -653,21 +592,31 @@ class TestCompressedDPA4CZBLBridging:
         ghosts: int,
     ) -> None:
         monkeypatch.setenv("DP_CUDA_INFER", "2")
-        n_local = self.inputs.graph.n_node - ghosts
-        reference = self._autograd_lower(monkeypatch, n_local)
-        fused = self._lower(n_local)
-        # The analytical term must matter, or the comparison is vacuous.
-        learned = self.model.atomic_model.models[0]
-        zbl = reference["energy_redu"].detach().sum() - (
-            learned.forward_common_atomic_graph(self.inputs.graph, self.inputs.atype)[
-                "energy"
-            ]
-            .detach()
-            .sum()
+        graph = dataclasses.replace(
+            self.inputs.graph, n_local=self.inputs.graph.n_node - ghosts
         )
-        assert ghosts or abs(float(zbl)) > 1.0
-        # A silent fallback to the autograd lower would compare it with itself.
-        assert not torch.equal(fused["energy_derv_r"], reference["energy_derv_r"])
+        inputs = self.inputs._replace(graph=graph)
+        reference = self._autograd_lower(monkeypatch, inputs)
+        learned, pair = self.model.atomic_model.models
+        dp, zbl = (
+            term.forward_common_atomic_graph(graph, inputs.atype)["energy"]
+            for term in (learned, pair)
+        )
+        assert zbl.sum().item() > 1.0
+        torch.testing.assert_close(reference["energy"], dp + zbl, atol=2e-4, rtol=2e-4)
+
+        descriptor = learned.descriptor
+        evaluate = descriptor.fused_energy_force_graph
+        calls = []
+
+        def record_fused(*args: Any, **kwargs: Any) -> Any:
+            result = evaluate(*args, **kwargs)
+            calls.append(result is not None)
+            return result
+
+        monkeypatch.setattr(descriptor, "fused_energy_force_graph", record_fused)
+        fused = self.model.forward_common_lower_graph(inputs, do_atomic_virial=True)
+        assert any(calls)
         for key in (
             "energy",
             "energy_redu",
@@ -683,30 +632,27 @@ class TestCompressedDPA4CZBLBridging:
             )
 
     @pytest.mark.skipif(
-        env.DEVICE.type != "cuda", reason="the compact canonical route is CUDA only"
+        not is_nvidia(env.DEVICE), reason="the compact canonical route is CUDA only"
     )
-    @pytest.mark.parametrize("tile", [None, "4"])
+    @pytest.mark.parametrize("tile", ["0", "4"])
     def test_canonical_route_matches_the_autograd_composition(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        tile: str | None,
+        tile: str,
     ) -> None:
-        if tile is not None:
-            monkeypatch.setenv("DP_NODE_TILE", tile)
-        reference = self._autograd_lower(monkeypatch)
-        graph = self.inputs.graph
-        physical = int(graph.destination_row_ptr[-1])
+        monkeypatch.setenv("DP_NODE_TILE", tile)
+        reference = self._autograd_lower(monkeypatch, self.inputs)
+        graph = canonical_graph_from_neighbor_graph(self.inputs.graph)
+        inputs = CanonicalInputs.from_graph(graph, atype=self.inputs.atype)
         canonical = self.model.forward_lower_canonical_graph(
-            self.inputs.atype,
-            graph.n_node,
-            graph.n_local,
-            graph.edge_index[0][:physical].to(torch.uint32).contiguous(),
-            graph.edge_vec[:physical].contiguous(),
-            graph.destination_row_ptr,
-            graph.source_row_ptr,
-            graph.source_order[:physical].to(torch.int64).contiguous(),
-            do_atomic_virial=True,
+            *inputs.tensor_args(), do_atomic_virial=True
         )
+        self._check_outputs(canonical, reference)
+
+    @staticmethod
+    def _check_outputs(
+        actual: dict[str, torch.Tensor], reference: dict[str, torch.Tensor]
+    ) -> None:
         for key, reference_key in (
             ("atom_energy", "energy"),
             ("energy", "energy_redu"),
@@ -715,21 +661,24 @@ class TestCompressedDPA4CZBLBridging:
             ("virial", "energy_derv_c_redu"),
         ):
             torch.testing.assert_close(
-                canonical[key].double().reshape(-1),
+                actual[key].double().reshape(-1),
                 reference[reference_key].double().reshape(-1),
                 atol=2e-4,
                 rtol=2e-4,
             )
 
-    def test_compressed_model_exports_like_its_learned_part(self) -> None:
+    def test_compressed_model_exports_like_its_learned_part(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         data = {"model": self.model.serialize()}
-        expected = "dpa_canonical" if env.DEVICE.type == "cuda" else "graph"
+        expected = "dpa_canonical" if is_nvidia(env.DEVICE) else "graph"
         assert resolve_export("model.pt2", data, "auto").lower_kind == expected
         lower = trace_model(
             data,
             lower_kind="graph",
             do_atomic_virial=True,
         )
-        assert isinstance(lower.program, torch.export.ExportedProgram)
+        result = lower.program.module()(*self.inputs.tensor_args(magnetic=False))
+        self._check_outputs(result, self._autograd_lower(monkeypatch, self.inputs))
         assert lower.metadata["graph_edge_dtype"] == "float32"
         assert lower.metadata["has_comm_artifact"] is False

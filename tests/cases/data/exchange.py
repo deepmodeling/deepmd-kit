@@ -1,29 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import torch
 
-_DPA3_CONFIG = {
-    "type_map": ["O", "H"],
-    "descriptor": {
-        "type": "dpa3",
-        "repflow": {
-            "n_dim": 8,
-            "e_dim": 6,
-            "a_dim": 4,
-            "nlayers": 1,
-            "e_rcut": 4.0,
-            "e_rcut_smth": 0.5,
-            "e_sel": 12,
-            "a_rcut": 3.5,
-            "a_rcut_smth": 0.5,
-            "a_sel": 8,
-            "axis_neuron": 4,
-            "update_angle": False,
-        },
-        "use_loc_mapping": False,
-    },
-    "fitting_net": {"neuron": [16, 16], "seed": 1},
-}
-
 
 def _self_comm_dict(
     owners: torch.Tensor, nlocal: int, nswap: int = 1
@@ -54,4 +31,14 @@ def _self_comm_dict(
 def _self_exchange(
     owners: torch.Tensor, nlocal: int, nswap: int
 ) -> tuple[torch.Tensor, ...]:
-    return tuple(_self_comm_dict(owners, nlocal, nswap).values())
+    comm = _self_comm_dict(owners, nlocal, nswap)
+    return (
+        comm["send_list"],
+        comm["send_proc"],
+        comm["recv_proc"],
+        comm["send_num"],
+        comm["recv_num"],
+        comm["communicator"],
+        comm["nlocal"],
+        comm["nghost"],
+    )

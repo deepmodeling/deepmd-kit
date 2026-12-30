@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Physical outputs, derivative requests and their frame and node axes."""
 
-import functools
 import math
 from collections.abc import (
     Iterator,
-    KeysView,
+    Mapping,
 )
 from enum import (
     IntEnum,
@@ -19,31 +18,19 @@ from typing import (
 def check_var(var: Any, var_def: "OutputVariableDef") -> None:
     """Check fitting components after the frame and optional node axes."""
     offset = 2 if var_def.atomic else 1
+    expected = var_def.shape
+    if len(var.shape) != offset + len(expected):
+        axes = "axes" if var_def.atomic else "axis"
+        raise ValueError(
+            f"Expected {offset} leading {axes} and component shape {expected} "
+            f"for {var_def.name}, got shape {tuple(var.shape)}."
+        )
     actual = list(var.shape[offset:])
-    shape = var_def.shape
-    if len(var.shape) != offset + len(shape):
-        raise ValueError(f"{actual} length not matching def {shape}")
-    if shape and shape[-1] == -1:
-        actual = actual[:-1]
-        shape = shape[:-1]
-    if actual != shape:
-        raise ValueError(f"{actual} shape not matching def {shape}")
-
-
-def fitting_check_output(cls: type) -> type:
-    """Validate the current native fitting outputs, including optional activations."""
-    call = cls.__call__
-
-    @functools.wraps(call)
-    def checked_call(self: Any, *args: Any, **kwargs: Any) -> Any:
-        outputs = call(self, *args, **kwargs)
-        definition = self.output_def()
-        for name in definition.keys():
-            check_var(outputs[name], definition[name])
-        return outputs
-
-    cls.__call__ = checked_call
-    return cls
+    stop = -1 if expected and expected[-1] == -1 else None
+    if actual[:stop] != expected[:stop]:
+        raise ValueError(
+            f"Expected component shape {expected} for {var_def.name}, got {actual}."
+        )
 
 
 class OutputVariableCategory(IntEnum):
@@ -207,28 +194,57 @@ class OutputRequest(NamedTuple):
         return self.reduced or self.spatial or self.magnetic
 
 
+TENSOR_OUTPUT_KINDS = frozenset({"dipole", "polar"})
+
+
+class OutputReadout(NamedTuple):
+    """Physical fitting variable and public site and frame keys of a readout."""
+
+    field: OutputVariableDef
+    atomic: str
+    frame: str
+
+
 def readout_names(name: str, output_kind: str) -> tuple[str, str]:
     """Return node and frame names for one reduced fitting output."""
-    if output_kind in ("dipole", "polar"):
+    if output_kind in TENSOR_OUTPUT_KINDS:
         return output_kind, f"global_{output_kind}"
     return f"atom_{name}", name
 
 
-class FittingOutputDef:
+class _OutputDef(Mapping[str, OutputVariableDef]):
+    """Read-only lookup of the fields in declaration order."""
+
+    _fields: dict[str, OutputVariableDef]
+
+    def __getitem__(self, key: str) -> OutputVariableDef:
+        return self._fields[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._fields)
+
+    def __len__(self) -> int:
+        return len(self._fields)
+
+
+class FittingOutputDef(_OutputDef):
     """Node readouts and their supported physical transformations."""
 
     def __init__(self, var_defs: list[OutputVariableDef]) -> None:
-        self.var_defs = {field.name: field for field in var_defs}
+        self._fields = {field.name: field for field in var_defs}
+        if len(self._fields) != len(var_defs):
+            raise ValueError(
+                f"Fitting output names must be unique, got {[f.name for f in var_defs]}."
+            )
 
-    def __getitem__(self, key: str) -> OutputVariableDef:
-        return self.var_defs[key]
-
-    def get_data(self) -> dict[str, OutputVariableDef]:
-        return self.var_defs
+    def check_output(self, outputs: Mapping[str, Any]) -> None:
+        """Validate rectangular fitting outputs before flattening the node axis."""
+        for name, field in self.items():
+            check_var(outputs[name], field)
 
     def is_energy(self, scalar: bool = True) -> bool:
         """Return whether the fitting predicts differentiable energy components."""
-        energy = self.var_defs.get("energy")
+        energy = self.get("energy")
         return (
             energy is not None
             and energy.reducible
@@ -238,9 +254,12 @@ class FittingOutputDef:
 
     def readout(self) -> OutputVariableDef | None:
         """Identify the single frame quantity of a standard reduced head."""
-        fields = [field for field in self.var_defs.values() if field.reducible]
+        fields = [field for field in self.values() if field.reducible]
         if len(fields) > 1:
-            raise ValueError("A standard model must reduce exactly one fitted output")
+            raise ValueError(
+                "A standard model supports at most one reducible fitting output. "
+                f"Got {[field.name for field in fields]}."
+            )
         return fields[0] if fields else None
 
     def request(
@@ -263,7 +282,7 @@ class FittingOutputDef:
             raise ValueError("Coordinate curvature requires differentiable energy")
         field = self.readout()
         if field is None:
-            atomic = request is None or any(name in request for name in self.var_defs)
+            atomic = request is None or any(name in request for name in self)
             return OutputRequest(atomic, False, False, False, False, False, False)
 
         def needs(category: OutputVariableCategory) -> bool:
@@ -286,10 +305,22 @@ class FittingOutputDef:
 
     def copy(self) -> "FittingOutputDef":
         """Return independent fitting variables for model-specific derivatives."""
-        return FittingOutputDef([field.copy() for field in self.var_defs.values()])
+        return FittingOutputDef([field.copy() for field in self.values()])
 
-    def keys(self) -> KeysView[str]:
-        return self.var_defs.keys()
+
+def scalar_energy_output_def() -> FittingOutputDef:
+    """Define a scalar atomic energy with position and cell derivatives."""
+    return FittingOutputDef(
+        [
+            OutputVariableDef(
+                "energy",
+                [1],
+                reducible=True,
+                r_differentiable=True,
+                c_differentiable=True,
+            )
+        ]
+    )
 
 
 def get_reduce_name(name: str) -> str:
@@ -308,7 +339,7 @@ def get_hessian_name(name: str) -> str:
     return name + "_derv_r_derv_r"
 
 
-def do_mask(fields: dict[str, OutputVariableDef]) -> dict[str, OutputVariableDef]:
+def do_mask(fields: Mapping[str, OutputVariableDef]) -> dict[str, OutputVariableDef]:
     """Declare each validity mask on the sites to which it applies."""
     query = any(field.query for field in fields.values())
     masks = {"mask": OutputVariableDef("mask", [1], query=query)}
@@ -341,7 +372,7 @@ def _response(
     )
 
 
-class ModelOutputDef:
+class ModelOutputDef(_OutputDef):
     """Derive the frame quantities and ordered responses of a fitted model.
 
     Internal names retain the fitted quantity. The public interface of a
@@ -352,14 +383,13 @@ class ModelOutputDef:
 
     def __init__(self, fit_defs: FittingOutputDef) -> None:
         self.def_outp = fit_defs
-        fields = fit_defs.get_data()
-        self.var_defs = dict(fields)
-        for field in fields.values():
+        self._fields = dict(fit_defs)
+        for field in fit_defs.values():
             if not field.reducible:
                 continue
             name = field.name
             reduced = get_reduce_name(name)
-            self.var_defs[reduced] = OutputVariableDef(
+            self._fields[reduced] = OutputVariableDef(
                 reduced,
                 field.shape,
                 atomic=False,
@@ -377,17 +407,16 @@ class ModelOutputDef:
             if field.r_hessian:
                 responses[get_hessian_name(name)] = OutputVariableCategory.DERV_R_DERV_R
             for key, category in responses.items():
-                self.var_defs[key] = _response(field, key, category)
-        self.var_defs.update(do_mask(fields))
+                self._fields[key] = _response(field, key, category)
+        self._fields.update(do_mask(fit_defs))
 
-    def __getitem__(self, key: str) -> OutputVariableDef:
-        return self.var_defs[key]
-
-    def get_data(self) -> dict[str, OutputVariableDef]:
-        return self.var_defs
-
-    def keys(self) -> KeysView[str]:
-        return self.var_defs.keys()
+    def readout(self, output_kind: str) -> OutputReadout | None:
+        """Return the reduced fitting variable with its public site and frame keys."""
+        field = self.def_outp.readout()
+        if field is None:
+            return None
+        atomic, frame = readout_names(field.name, output_kind)
+        return OutputReadout(field, atomic, frame)
 
     def public_fields(
         self, output_kind: str, *, hessian: bool = False
@@ -397,17 +426,17 @@ class ModelOutputDef:
         Zero denotes an unchanged shape. A negative index denotes a fitting
         axis preceding the Cartesian components of a derivative.
         """
-        field = self.def_outp.readout()
-        if field is None:
-            for name, direct in self.var_defs.items():
+        readout = self.readout(output_kind)
+        if readout is None:
+            for name, direct in self.items():
                 yield direct, name, 0
             return
-        atomic, frame = readout_names(field.name, output_kind)
+        field, atomic, frame = readout
         yield field, atomic, 0
-        yield self.var_defs[get_reduce_name(field.name)], frame, 0
+        yield self[get_reduce_name(field.name)], frame, 0
         if field.magnetic:
-            yield self.var_defs["mask_mag"], "mask_mag", 0
-        for definition in self.var_defs.values():
+            yield self["mask_mag"], "mask_mag", 0
+        for definition in self.values():
             if check_deriv(definition):
                 target, components = _DERIVATIVES[definition.category]
                 yield definition, target, -1 - len(components)
@@ -420,7 +449,7 @@ class ModelOutputDef:
             definition = _response(field, get_hessian_name(field.name), category)
             target, components = _DERIVATIVES[category]
             yield definition, target, -1 - len(components)
-        yield self.var_defs["mask"], "mask", 0
+        yield self["mask"], "mask", 0
 
     def translated(
         self, output_kind: str, *, hessian: bool = False
@@ -462,7 +491,8 @@ def translate_output(
         unavailable derivatives as None.
     request
         Public local names, or None for all available outputs.
-        Node counts and validity masks accompany partial results.
+        Partial results include mask and n_node when available.
+        A partial request must name mask_mag to include it.
     """
     result = {}
     hessian = output_kind == "ener" and get_hessian_name("energy") in model_ret

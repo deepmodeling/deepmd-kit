@@ -20,13 +20,14 @@ from tempfile import (
 )
 from typing import (
     TYPE_CHECKING,
+    Literal,
 )
 
 import numpy as np
 import torch
 
 from deepmd.dpmodel.serialization import (
-    serialize_from_file,
+    load_dp_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
@@ -67,10 +68,6 @@ from .matrix_graph import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import (
-        Callable,
-    )
-
     from deepmd.infer.graph.program import (
         GraphRequest,
     )
@@ -79,8 +76,8 @@ log = logging.getLogger(__name__)
 
 
 def _load(
-    source: str | torch.nn.Module | dict | DeepPot,
-    head: str | int | None = None,
+    source: str | BaseModel | dict | DeepPot,
+    head: str | Literal[0] | None = None,
     *,
     device: torch.device | None,
 ) -> DeepPot:
@@ -150,19 +147,23 @@ class _Group:
             return None if t is None else t.index_select(0, index)
 
         return GraphBatch(
-            batch.positions.index_select(0, nodes),
-            batch.types.index_select(0, nodes),
-            self.batch_idx,
-            self.ptr,
-            matrix,
-            batch.counts.index_select(0, nodes),
-            take(batch.shifts, nodes),
-            take(batch.cell, rows),
-            take(batch.pbc, rows),
-            batch.charge_spin[self.frames] if batch.charge_spin is not None else None,
-            take(batch.fparam, rows),
-            take(batch.aparam, nodes),
-            take(batch.moments, nodes),
+            positions=batch.positions.index_select(0, nodes),
+            types=batch.types.index_select(0, nodes),
+            batch_idx=self.batch_idx,
+            ptr=self.ptr,
+            matrix=matrix,
+            counts=batch.counts.index_select(0, nodes),
+            shifts=take(batch.shifts, nodes),
+            cell=take(batch.cell, rows),
+            pbc=take(batch.pbc, rows),
+            charge_spin=(
+                batch.charge_spin[self.frames]
+                if batch.charge_spin is not None
+                else None
+            ),
+            fparam=take(batch.fparam, rows),
+            aparam=take(batch.aparam, nodes),
+            moments=take(batch.moments, nodes),
             transient_neighbors=True,
             active_outputs=batch.active_outputs,
         )
@@ -218,10 +219,10 @@ class GraphAdapter:
     @torch.inference_mode(False)
     def __init__(
         self,
-        model: str | torch.nn.Module | DeepPot,
+        model: str | BaseModel | DeepPot,
         *,
         device: torch.device | None,
-        head: str | int | None,
+        head: str | Literal[0] | None,
         freeze: bool,
     ) -> None:
         self._archive: TemporaryDirectory[str] | None = None
@@ -243,10 +244,10 @@ class GraphAdapter:
         source_path = None
         if isinstance(model, str):
             model = resolve_model_path(model)
-        source: str | torch.nn.Module | dict = model
+        source: str | BaseModel | dict = model
         if isinstance(model, str) and is_portable_model(model):
             source_path = Path(model).resolve()
-            source = serialize_from_file(model)
+            source = load_dp_model(model)
         elif isinstance(model, str) and model.endswith((".pte", ".pt2")):
             # Exported programs can move between CPU and CUDA. Compiled
             # packages can only move between CUDA indices. Keep one private
@@ -265,10 +266,10 @@ class GraphAdapter:
 
     def _open(
         self,
-        source: str | torch.nn.Module | dict,
+        source: str | BaseModel | dict,
         device: torch.device | None,
         *,
-        head: str | int | None = None,
+        head: str | Literal[0] | None = None,
         freeze: bool,
         source_path: Path | None = None,
     ) -> None:
@@ -302,7 +303,7 @@ class GraphAdapter:
         self.dim_fparam = model.get_dim_fparam()
         self.dim_aparam = model.get_dim_aparam()
         self.default_fparam = model.metadata.get("default_fparam")
-        self.has_spin = model.get_has_spin()
+        self.has_spin = model.has_spin
         fold = model.charge_state_fold
         self.condition_width = (
             fold.width if fold is not None else model.get_dim_chg_spin()
@@ -314,12 +315,11 @@ class GraphAdapter:
             else None
         )
         pair = model.graph.inputs.pair_excl
-        self._keep = None
-        if pair is not None:
-            width = len(self.type_map) + 1
-            self._keep = torch.as_tensor(
-                pair.type_mask, dtype=torch.bool, device=self.device
-            ).reshape(width, width)
+        self._keep = (
+            torch.as_tensor(pair.table, dtype=torch.bool, device=self.device)
+            if pair is not None
+            else None
+        )
 
     @property
     def _model(self) -> InferenceSession:
@@ -369,55 +369,65 @@ class GraphAdapter:
             self._keep = None
             self._partition = None
 
+    @staticmethod
+    def _long_range_cells(
+        batch: GraphBatch,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        """Read lattice values and possible partition boundaries in one transfer.
+
+        Device integrators can modify the lattice without incrementing the
+        tensor version. A periodicity vector is needed only for a mixed batch.
+        """
+        if not batch.frames or batch.cell is None:
+            return None, None, None
+        if batch.pbc is None:
+            return batch.cell.detach().cpu().numpy(), None, None
+        nf = batch.frames
+        data = (
+            torch.cat(
+                (
+                    batch.cell.detach().double().reshape(-1),
+                    batch.pbc.reshape(-1),
+                    batch.ptr,
+                )
+            )
+            .cpu()
+            .numpy()
+        )
+        cells = data[: 9 * nf].reshape(nf, 3, 3)
+        flags = data[9 * nf : 12 * nf].reshape(nf, 3)
+        periodic = flags.all(1)
+        if np.any(periodic != flags.any(1)):
+            raise ValueError(
+                "Long-range inference requires fully periodic or non-periodic frames."
+            )
+        if not periodic.any():
+            cells = periodic = None
+        elif periodic.all():
+            periodic = None
+        return cells, periodic, data[12 * nf :]
+
     def _run(
         self,
         batch: GraphBatch,
-        forward: Callable[[GraphBatch, np.ndarray | None], dict[str, torch.Tensor]],
         *,
-        frame_keys: frozenset[str] = frozenset(),
+        request: GraphRequest | None = None,
+        cells: np.ndarray | None = None,
+        periodic: np.ndarray | None = None,
+        ptr: np.ndarray | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Evaluate compatible frames together and restore frame and atom order."""
-        if not batch.frames:
-            return forward(batch, None)
+        """Run a prediction request or extract descriptors when no request is given.
+
+        Folded charge states require separate passes for both operations.
+        Only predictions with long-range interactions supply host cell data.
+        """
         fold = self._model.charge_state_fold
         states = batch.charge_spin if fold is not None else None
-        if states is not None and (batch.frames == 1 or np.all(states == states[0])):
+        if states is not None and (batch.frames <= 1 or np.all(states == states[0])):
             states = None
 
-        cells = periodic = ptr = None
-        if self._model.metadata.get("topologies") and batch.cell is not None:
-            # Device integrators can modify the lattice without incrementing
-            # PyTorch's version counter. Copy the current cells, flags and
-            # possible group boundaries in a single ordered host transfer.
-            if batch.pbc is None:
-                cells = batch.cell.detach().cpu().numpy()
-            else:
-                nf = batch.frames
-                data = (
-                    torch.cat(
-                        (
-                            batch.cell.detach().double().reshape(-1),
-                            batch.pbc.reshape(-1),
-                            batch.ptr,
-                        )
-                    )
-                    .cpu()
-                    .numpy()
-                )
-                cells = data[: 9 * nf].reshape(nf, 3, 3)
-                flags = data[9 * nf : 12 * nf].reshape(nf, 3)
-                periodic = flags.all(1)
-                if np.any(periodic != flags.any(1)):
-                    raise ValueError(
-                        "Long-range inference requires fully periodic or non-periodic frames."
-                    )
-                if not periodic.any():
-                    cells = periodic = None
-                elif periodic.all():
-                    periodic = None
-                ptr = data[12 * nf :]
         if states is None and periodic is None:
-            return forward(batch, cells)
+            return self._forward(batch, cells, request=request)
 
         if ptr is None:
             ptr = batch.ptr.cpu().numpy()
@@ -448,11 +458,12 @@ class GraphAdapter:
                     tuple(states[group.frames[0]]),
                 ),
             )
+        frame_keys = request.per_frame_keys if request is not None else frozenset()
         result = {}
         for group in groups:
             sub = group.subset(batch, plan.inverse)
             boxes = cells[group.frames] if group.periodic else None
-            for key, value in forward(sub, boxes).items():
+            for key, value in self._forward(sub, boxes, request=request).items():
                 index, length = (
                     (group.rows, batch.frames)
                     if key in frame_keys
@@ -468,8 +479,14 @@ class GraphAdapter:
         return result
 
     def _forward(
-        self, batch: GraphBatch, cells: np.ndarray | None, *, request: GraphRequest
+        self,
+        batch: GraphBatch,
+        cells: np.ndarray | None,
+        *,
+        request: GraphRequest | None,
     ) -> dict[str, torch.Tensor]:
+        if request is None:
+            return self._embed(batch)
         if len(batch.types) == 0:
             result = {}
             if "energy" in request.requested:
@@ -505,20 +522,13 @@ class GraphAdapter:
 
     def evaluate(self, batch: GraphBatch) -> dict[str, torch.Tensor]:
         """Evaluate the energy and its analytical derivatives in the original order."""
-        names = (
-            ("energy", "energy"),
-            ("forces", "force"),
-            ("stress", "virial"),
-            ("magnetic_forces", "force_mag"),
-            ("magnetic_mask", "mask_mag"),
-        )
-        keys = tuple(field for name, field in names if name in batch.active_outputs)
-        request = self._model.graph.request(keys)
-        with torch.inference_mode(False), torch.no_grad():
+        request = self._model.graph.request(batch.active_outputs)
+        with torch.inference_mode(False), torch.no_grad(), kernel_target(self.device):
+            cells = periodic = ptr = None
+            if self._model.metadata.get("topologies"):
+                cells, periodic, ptr = self._long_range_cells(batch)
             return self._run(
-                batch,
-                partial(self._forward, request=request),
-                frame_keys=request.frame_keys,
+                batch, request=request, cells=cells, periodic=periodic, ptr=ptr
             )
 
     @property
@@ -534,11 +544,9 @@ class GraphAdapter:
     @torch.no_grad()
     def embeddings(self, batch: GraphBatch) -> torch.Tensor:
         with kernel_target(self.device):
-            return self._run(batch, self._embed)["descriptor"]
+            return self._run(batch)["descriptor"]
 
-    def _embed(
-        self, batch: GraphBatch, cells: np.ndarray | None
-    ) -> dict[str, torch.Tensor]:
+    def _embed(self, batch: GraphBatch) -> dict[str, torch.Tensor]:
         model = self._model
         charge_spin = model.prepare_embedding(
             batch.frames, batch.charge_spin, output="descriptor"
@@ -553,14 +561,12 @@ class GraphAdapter:
             dtype=self._embedding_edge_dtype,
             capacity=source.capacity,
         )
-        state = model.graph.inputs.charge_spin(charge_spin)
-        atomic = model.feature_model("compute_embeddings").atomic_model
-        ret = atomic.forward_common_embedding_graph(
+        ret = model.embedding_graph(
             graph,
             batch.types,
             fparam=batch.fparam,
             aparam=batch.aparam,
-            charge_spin=state,
+            charge_spin=charge_spin,
             output="descriptor",
         )
         return {"descriptor": ret["descriptor"].detach()}

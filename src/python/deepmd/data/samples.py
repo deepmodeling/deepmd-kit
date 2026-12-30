@@ -9,9 +9,6 @@ from collections.abc import (
     Callable,
     Iterator,
 )
-from functools import (
-    cache,
-)
 from itertools import (
     chain,
     islice,
@@ -24,8 +21,6 @@ import numpy as np
 
 from deepmd.data.batch import (
     normalize_training_batch,
-)
-from deepmd.data.distance import (
     select_frames,
 )
 from deepmd.data.fields import (
@@ -35,6 +30,7 @@ from deepmd.data.fields import (
 from deepmd.dpmodel.stats.samples import (
     OutputRows,
     StatSample,
+    StatSampler,
 )
 
 log = logging.getLogger(__name__)
@@ -42,6 +38,12 @@ log = logging.getLogger(__name__)
 # Atomic energy observations use the dataset name atom_ener and the model
 # output name atom_energy. Other atomic labels already follow atom_<output>.
 _ATOMIC_LABELS = {"atom_ener": "atom_energy"}
+
+
+def atomic_stat_label(key: str) -> str:
+    """Return the dataset's atomic observation name for a model output."""
+    target = f"atom_{key}"
+    return next((src for src, dst in _ATOMIC_LABELS.items() if dst == target), target)
 
 
 def _stat_batches(
@@ -127,22 +129,30 @@ def _pack_stat_batches(
 def make_stat_sampler(
     data: Any,
     nbatches: int,
-    filter_enabled: bool = False,
     *,
+    filter_enabled: bool = False,
     labels: list[DataRequirementItem],
-) -> Callable[[], list[dict]]:
+) -> StatSampler:
     """Bind the task's output columns before sampling or reading its cache."""
     keys = set()
+    outputs = set()
     for field in labels:
         key = canonical_data_key(field.key, atomic=field.atomic)
-        keys.add(_ATOMIC_LABELS.get(key, key) if field.atomic else key)
+        if field.atomic:
+            key = _ATOMIC_LABELS.get(key, key)
+        keys.add(key)
+        outputs.add(key.removeprefix("atom_") if field.atomic else key)
 
-    @cache
     def sample() -> list[dict]:
-        return make_stat_input(data, nbatches, filter_enabled, include_undeclared=False)
+        return make_stat_input(
+            data,
+            nbatches,
+            filter_enabled=filter_enabled,
+            include_undeclared=False,
+            outputs=outputs,
+        )
 
-    sample.label_keys = frozenset(keys)
-    return sample
+    return StatSampler(sample, label_keys=frozenset(keys))
 
 
 def _labeled_outputs(batch: dict, keys: set[str] | frozenset[str]) -> frozenset[str]:
@@ -189,10 +199,11 @@ def _supplemental_rows(
 def make_stat_input(
     data: Any,
     nbatches: int,
-    min_pair_dist: float = 0.0,
     *,
+    filter_enabled: bool = False,
     one_pass: bool = False,
     include_undeclared: bool = True,
+    outputs: set[str] | None = None,
 ) -> list[dict]:
     """Collect a bounded sample of each system in stored frame order.
 
@@ -208,8 +219,8 @@ def make_stat_input(
         Reader providing independent streams via ``iter_stat_batches``.
     nbatches
         Maximum number of nonempty batches selected per stream.
-    min_pair_dist
-        Positive values enable the registered per-source pair filter.
+    filter_enabled
+        Apply the registered per-source pair filter.
         A batch with no retained frames does not count toward the limit.
     one_pass
         Restrict bias calibration to the selected batches. A limit of zero
@@ -219,40 +230,45 @@ def make_stat_input(
     include_undeclared
         Include observed labels beyond the registered requirements for
         direct dataset queries. Training tasks use only registered labels.
+    outputs
+        Declared outputs eligible for supplemental sampling. Without a
+        declaration, every field in the sample is eligible.
     """
     rows = []
     tails = []
+    pending = outputs.copy() if outputs is not None else None
     limit = None if one_pass and nbatches == 0 else nbatches
     for index in range(data.get_stat_nsystems()):
-        stream = _stat_batches(data, index, min_pair_dist > 0, include_undeclared)
+        stream = _stat_batches(data, index, filter_enabled, include_undeclared)
         batches = list(islice(stream, limit))
         if not batches:
             log.info("Skipping statistical system %d with no selected frames.", index)
             continue
-        rows.extend(map(_stat_labels, _pack_stat_batches(batches)))
-        if not one_pass and len(batches) == limit:
+        for row in map(_stat_labels, _pack_stat_batches(batches)):
+            rows.append(row)
+            if pending:
+                pending.difference_update(_labeled_outputs(row, pending))
+                if not pending:
+                    tails.clear()
+        if not one_pass and len(batches) == limit and (pending is None or pending):
             tails.append(stream)
 
-    if min_pair_dist > 0 and not rows:
-        raise RuntimeError(
-            "No sampled frame keeps every atom pair beyond the filter radius; "
-            "lower that radius or clean the dataset."
-        )
+    if filter_enabled and not rows:
+        raise RuntimeError("No sampled frames passed the minimum pair distance filter.")
     if not tails:
         return rows
 
-    fields = {
-        key.removeprefix("find_")
-        for row in rows
-        for key, value in row.items()
-        if key.startswith("find_") and not value
-    }
-    # A global and an atomic label are alternative observations of one output.
-    pending = fields | {field.removeprefix("atom_") for field in fields}
-    for row in rows:
-        if not pending:
-            break
-        pending.difference_update(_labeled_outputs(row, pending))
-    if not pending:
-        return rows
+    if pending is None:
+        # Direct queries can also use undeclared observations.
+        fields = {
+            key.removeprefix("find_")
+            for row in rows
+            for key, value in row.items()
+            if key.startswith("find_") and not value
+        }
+        pending = fields | {field.removeprefix("atom_") for field in fields}
+        for row in rows:
+            pending.difference_update(_labeled_outputs(row, pending))
+            if not pending:
+                return rows
     return StatSample(rows, _supplemental_rows(chain.from_iterable(tails), pending))

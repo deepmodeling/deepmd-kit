@@ -1,25 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Correctness of the fused CUDA SO(2) value path used in training.
-
-One CUDA operator spans the training value stream up to the attention
-aggregation: the block-diagonal Wigner rotation of the gathered source
-features, the radial degree mixing, the cross-focus competition weight, and
-the gated SO(2) mixing stack. Its backward and second order are hand-derived
-rather than traced, so they are arbitrated here against the eager autograd of
-the same composition, which is exact for this fixed multilinear expression.
-
-The comparison follows the conditioning argument of
-:mod:`.conditioning`: both sides are evaluated in the working precision and
-judged against the float64 evaluation of the reference, so a logic error is
-separated from the reduction-order difference the fusion necessarily
-introduces.
+"""Compare fused SO(2) rotation, radial mixing, competition and gating with
+eager autograd through second order. See :mod:`.conditioning` for error bounds.
 """
 
 from __future__ import (
     annotations,
 )
 
-import re
 from dataclasses import (
     replace,
 )
@@ -36,63 +23,39 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-try:
-    # Loads ``libdeepmd_op_pt.so``, which registers the hand-written operators.
-    import deepmd.execution.runtime.cxx_op  # noqa: F401
-except ImportError:
-    pass
-
+from deepmd.execution.kernels.dispatch import (
+    backend_device_type,
+)
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
     SO2ValueTrainCuda,
     float64_available,
     op_available,
 )
-from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
-    SO2_VALUE_PATH_TRITON_AVAILABLE,
+from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+    TRITON_AVAILABLE,
 )
-from deepmd.execution.kernels.dpa4.wigner_tables import (
-    wigner_run_tables,
+from deepmd.execution.runtime.device import (
+    is_nvidia,
 )
 
 from .conditioning import (
+    DRAW_SEEDS,
     assert_conditioned,
     deviations,
     median_deviations,
 )
 from .so2 import (
-    DRAW_SEEDS,
     _ValuePathCase,
 )
 
-pytestmark = [
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required"),
-    pytest.mark.skipif(
-        not SO2_VALUE_PATH_TRITON_AVAILABLE,
-        reason="the eager reference lives in the Triton value-path module",
-    ),
-]
+pytestmark = pytest.mark.skipif(
+    not is_nvidia(backend_device_type()), reason="Requires an NVIDIA GPU"
+)
 
 # Degree, focus count, focus width, mixing layers, rank, competition and RMS norm.
 NARROW = (3, 2, 32, 3, 1, True, False)
 NARROW_NORM = (3, 2, 32, 3, 1, True, True)
 DEGREEWISE = (3, 1, 64, 3, 0, False, False)
-
-
-def test_edge_runs_match_the_quaternion_dtype() -> None:
-    """Packed-run coefficients follow the dtype selected by autocast."""
-    lmax = 3
-    run_coeff, _, run_exponents, _ = wigner_run_tables(lmax)
-    value_path = SO2ValueTrainCuda.__new__(SO2ValueTrainCuda)
-    value_path._conv = SimpleNamespace(lmax=lmax, _cuda_run_coeff=run_coeff.cuda())
-    value_path._run_exponents = [int(value) for value in run_exponents.reshape(-1)]
-
-    for dtype in (torch.bfloat16, torch.float32):
-        edge_cache = SimpleNamespace(
-            edge_quat=torch.randn(8, 4, device="cuda", dtype=dtype),
-            csr_cache={},
-        )
-        runs = value_path.edge_runs(edge_cache)
-        assert runs.dtype is dtype
 
 
 class _EdgeRuns(torch.nn.Module):
@@ -107,8 +70,17 @@ class _EdgeRuns(torch.nn.Module):
 
     def forward(self, quaternion: torch.Tensor) -> torch.Tensor:
         return self.value_path.edge_runs(
-            SimpleNamespace(edge_quat=quaternion, csr_cache={})
+            SimpleNamespace(edge_quat=quaternion, wigner_runs={})
         )
+
+
+def test_edge_runs_match_the_quaternion_dtype() -> None:
+    """Packed-run coefficients follow the dtype selected by autocast."""
+    model = _EdgeRuns(lmax=3)
+    generator = torch.Generator(device="cuda").manual_seed(193)
+    for dtype in (torch.bfloat16, torch.float32):
+        q = torch.randn(8, 4, device="cuda", dtype=dtype, generator=generator)
+        assert model(q).dtype is dtype
 
 
 def test_run_table_enters_every_trace_as_a_buffer() -> None:
@@ -121,14 +93,18 @@ def test_run_table_enters_every_trace_as_a_buffer() -> None:
     """
     model = _EdgeRuns(lmax=2)
     buffers = dict(model.named_buffers())
-    quaternion = torch.randn(8, 4, device="cuda")
+    generator = torch.Generator(device="cuda").manual_seed(325)
+    quaternion = torch.randn(8, 4, device="cuda", generator=generator)
 
     def runs(state: dict[str, torch.Tensor], q: torch.Tensor) -> torch.Tensor:
         return functional_call(model, state, (q,))
 
     graphs = [make_fx(runs, tracing_mode="fake")(buffers, quaternion) for _ in range(2)]
+    replacement = {name: value * 0.5 for name, value in buffers.items()}
+    expected = runs(replacement, quaternion)
+    assert not torch.equal(expected, model(quaternion))
     for graph in graphs:
-        torch.testing.assert_close(graph(buffers, quaternion), model(quaternion))
+        torch.testing.assert_close(graph(replacement, quaternion), expected)
 
 
 # One representative per distinct projection, gather, gate and precision path.
@@ -161,6 +137,8 @@ def test_value_path_matches_eager_conditioning(
     two_source: bool,
 ) -> None:
     """Compare values, endpoint gradients and force-loss curvature to eager autograd."""
+    if backend == "triton" and not TRITON_AVAILABLE:
+        pytest.skip("Requires Triton")
     if backend == "cuda" and not op_available():
         pytest.skip("the DPA4 CUDA training operators are unavailable")
     if amp and parity and not torch.cuda.is_bf16_supported(including_emulation=False):
@@ -260,15 +238,13 @@ def test_unsupported_value_dtypes_are_rejected(dtype: torch.dtype) -> None:
     has_float64 = float64_available()
     if dtype is torch.float64 and has_float64:
         pytest.skip("the build includes float64 kernels")
-    supported = (
-        "float32, bfloat16 or float64"
-        if has_float64
-        else "float32 or bfloat16 (float64 requires a build with "
-        "DEEPMD_ENABLE_DPA4_FP64=ON)"
-    )
     case = _ValuePathCase(*NARROW, seed=DRAW_SEEDS[0], n_node=8, n_edge=16)
-    with pytest.raises(RuntimeError, match=re.escape(f"x must be {supported}")):
+    with pytest.raises(RuntimeError, match=r"x must be .*float32.*bfloat16") as exc:
         case.evaluate(fused=True, dtype=dtype, amp=False, second=False)
+    if has_float64:
+        assert "float64" in str(exc.value)
+    else:
+        assert "DEEPMD_ENABLE_DPA4_FP64=ON" in str(exc.value)
 
 
 @pytest.mark.parametrize(
@@ -316,13 +292,10 @@ def test_parity_preserves_small_batch_bfloat16_curvature() -> None:
             assert difference / scale <= torch.finfo(torch.bfloat16).eps, name
 
 
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Requires Triton")
 def test_parity_stack_compiles_force_loss() -> None:
     """Compact weight-gradient layouts survive a compiled second derivative."""
-    from torch.fx.experimental.proxy_tensor import (
-        make_fx,
-    )
-
-    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_stack import (
         _mixing_stack_op,
     )
 

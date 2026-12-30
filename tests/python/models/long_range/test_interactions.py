@@ -25,6 +25,9 @@ from deepmd.dpmodel.long_range import (
     LESKernel,
     SOGKernel,
 )
+from deepmd.dpmodel.long_range.latent_charge import (
+    constrain_charge,
+)
 from deepmd.dpmodel.long_range.multipole import (
     MultipoleOperator,
 )
@@ -41,6 +44,9 @@ from deepmd.dpmodel.neighbor.graph import (
     unordered_pair_index,
 )
 
+from ....cases.models.long_range import (
+    KERNELS,
+)
 from .reference import (
     _cells,
     _long_range,
@@ -137,21 +143,23 @@ def test_sog_kernel_closed_form_and_defaults() -> None:
 
 
 @pytest.mark.parametrize(
-    "kwargs",
+    ("options", "message"),
     [
-        {"type": "les", "alpha": 0.0},
-        {"type": "sog", "width": [1.0, -2.0], "amplitude": 1.0},
-        {"type": "sog", "width": [1.0, 2.0], "amplitude": [1.0, 2.0, 3.0]},
-        {"type": "sog", "width": [1.0, 2.0]},
-        {"type": "sog", "width_ratio": 1.0},
+        ({"type": "les", "alpha": 0.0}, "alpha"),
+        ({"type": "sog", "width": [1.0, -2.0], "amplitude": 1.0}, "width.*positive"),
+        (
+            {"type": "sog", "width": [1.0, 2.0], "amplitude": [1.0, 2.0, 3.0]},
+            "one value per Gaussian",
+        ),
+        ({"type": "sog", "width": [1.0, 2.0]}, "amplitude.*required"),
+        ({"type": "sog", "width_ratio": 1.0}, "width_ratio"),
     ],
 )
-def test_kernel_parameter_domain(kwargs: dict) -> None:
-    """Widths must be positive and increase by default; amplitudes match the Gaussians."""
-    options = kwargs.copy()
-    kernel_cls = BaseInteractionKernel.get_class_by_type(options.pop("type"))
-    with pytest.raises(ValueError):
-        kernel_cls(**options)
+def test_kernel_parameter_domain(options: dict, message: str) -> None:
+    kwargs = options.copy()
+    kernel_cls = BaseInteractionKernel.get_class_by_type(kwargs.pop("type"))
+    with pytest.raises(ValueError, match=message):
+        kernel_cls(**kwargs)
 
 
 def _model_config() -> dict:
@@ -208,20 +216,17 @@ def test_constraint_shifts_one_channel_over_the_charged_atoms() -> None:
     charge = rng.normal(size=(7, 2))
     node_mask = np.array([True, True, False, True, True, True, False])
     charge[~node_mask] = 0.0
-    n_node = np.array([4, 3])
     frame_id = np.array([0, 0, 0, 0, 1, 1, 1])
     fparam = np.array([[1.5], [-2.0]])
-    constrained = long_range._constrain(
-        charge, node_mask, frame_id, n_node, fparam, None
-    )
+    constrained = constrain_charge(charge, node_mask, frame_id, fparam[:, 0], channel=1)
     np.testing.assert_array_equal(constrained[:, 0], charge[:, 0])
     np.testing.assert_array_equal(constrained[~node_mask], 0.0)
     totals = np.bincount(frame_id, weights=constrained[:, 1], minlength=2)
     np.testing.assert_allclose(totals, [1.5, -2.0], rtol=1e-12)
     # Only relative weights count, including when a frame's sum is below one.
     weights = np.array([0.1, 0.2, 0.9, 0.3, 0.05, 0.15, 0.4])
-    weighted = long_range._constrain(
-        charge, node_mask, frame_id, n_node, fparam, None, weights
+    weighted = constrain_charge(
+        charge, node_mask, frame_id, fparam[:, 0], channel=1, weights=weights
     )
     expected = charge.copy()
     for frame, target in enumerate(fparam[:, 0]):
@@ -230,28 +235,29 @@ def test_constraint_shifts_one_channel_over_the_charged_atoms() -> None:
         expected[keep, 1] += error * weights[keep] / weights[keep].sum()
     np.testing.assert_allclose(weighted, expected, rtol=1e-12)
     # A frame without charged atoms is left as it is.
-    empty = long_range._constrain(
+    empty = constrain_charge(
         charge * 0.0,
         np.zeros(7, dtype=bool),
         frame_id,
-        n_node,
-        fparam,
-        None,
+        fparam[:, 0],
+        channel=1,
     )
     np.testing.assert_array_equal(empty, 0.0)
 
 
 @pytest.mark.parametrize(
-    "constraint",
+    ("constraint", "message"),
     [
-        {"source": "total"},
-        {"source": "neutral", "channel": 2},
-        {"source": "fparam", "fparam_index": 1},
+        ({"source": "total"}, "source"),
+        ({"source": "neutral", "channel": 2}, "channel"),
+        ({"source": "neutral", "channel": 1.9}, "channel"),
+        ({"source": "fparam", "fparam_index": 1}, "fparam_index"),
+        ({"source": "fparam", "fparam_index": 0.2}, "fparam_index"),
     ],
 )
-def test_constraint_configuration_is_validated(constraint: dict) -> None:
+def test_constraint_configuration_is_validated(constraint: dict, message: str) -> None:
     """Unknown sources and out-of-range channels or columns are rejected."""
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=message):
         _long_range(numb_fparam=1, charge_constraint=constraint)
 
 
@@ -261,14 +267,15 @@ def test_kernel_kspace_matches_radial_ft(kernel: str) -> None:
     r = np.linspace(1e-9, 60.0, 20000)
     k = np.array([0.5, 1.0, 2.0, 5.0])
     if kernel == "les":
-        original = LESKernel(alpha=0.8)
+        alpha = KERNELS[kernel]["alpha"]
+        original = LESKernel(alpha=alpha)
         # Integrate the rapidly decaying complement of 1/r and subtract
         # its transform from the Coulomb transform 4 pi / k².
-        radial = (1.0 - erf(0.8 * r)) / r
-        contact = 2 * 0.8 / np.sqrt(np.pi)
+        radial = (1.0 - erf(alpha * r)) / r
+        contact = 2 * alpha / np.sqrt(np.pi)
     else:
-        amplitude = np.array([0.7, -0.2, 0.1])
-        width = np.array([0.8, 1.7, 3.2])
+        amplitude = np.asarray(KERNELS[kernel]["amplitude"])
+        width = np.asarray(KERNELS[kernel]["width"])
         original = SOGKernel(amplitude=amplitude.tolist(), width=width.tolist())
         radial = np.sum(amplitude * np.exp(-0.5 * (r[:, None] / width) ** 2), -1)
         contact = amplitude.sum()

@@ -17,14 +17,32 @@ from typing import (
 from deepmd.data.array.system import (
     DeepmdDataSystem,
 )
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.data.paths import (
     process_systems,
+    read_system_list,
+    system_files,
+)
+from deepmd.data.samples import (
+    atomic_stat_label,
+    make_stat_input,
 )
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
+from deepmd.dpmodel.serialization import (
+    staged_model_path,
+)
+from deepmd.files import (
+    check_output_paths,
+)
 from deepmd.pretrained import (
     resolve_model_path,
+)
+from deepmd.train.progress.storage import (
+    check_checkpoint_output,
 )
 
 if TYPE_CHECKING:
@@ -123,6 +141,30 @@ def _update_changed_model_tensors(
             target_state_dict[key] = source_value
 
 
+def _bias_labels(atomic_model: Any) -> list[DataRequirementItem]:
+    """Register optional frame and atomic observations for fitted outputs."""
+    if not atomic_model.uses_output_statistics:
+        return []
+    labels = []
+    outputs = atomic_model.atomic_output_def()
+    for key in atomic_model.bias_keys:
+        output = outputs[key]
+        if output.reducible:
+            labels.append(DataRequirementItem(key, output.size, high_prec=True))
+        if output.atomic:
+            labels.append(
+                DataRequirementItem(atomic_stat_label(key), output.size, atomic=True)
+            )
+    return labels
+
+
+def bias_output_path(input_file: str, output: str | None) -> str:
+    """Name a sibling checkpoint unless the caller specifies a destination."""
+    if output is not None:
+        return output
+    return input_file.removesuffix(".pt") + "_updated.pt"
+
+
 def change_bias(
     input_file: str,
     mode: str = "change",
@@ -157,26 +199,13 @@ def change_bias(
     input_file = resolve_model_path(input_file, suffixes=(".pt",))
     if not input_file.endswith(".pt"):
         raise ValueError(
-            "dp change-bias requires a .pt training checkpoint. "
-            "Frozen .pte and .pt2 inputs are unsupported. Run dp "
-            "change-bias on the original .pt checkpoint, then run "
-            "dp freeze on the updated checkpoint."
+            "Run dp change-bias on the original .pt checkpoint, "
+            "then run dp freeze on the adjusted checkpoint."
         )
 
-    if output is not None and output.endswith((".pte", ".pt2")):
-        raise ValueError(
-            "change-bias writes a training checkpoint. Use a .pt output, "
-            "then run dp freeze to create a .pte or .pt2 model."
-        )
+    output_path = bias_output_path(input_file, output)
+    check_checkpoint_output(input_file, output_path)
 
-    import torch
-
-    from deepmd.data.paths import (
-        expand_sys_str,
-    )
-    from deepmd.data.samples import (
-        make_stat_input,
-    )
     from deepmd.execution.bindings.factory import (
         restore_model_state,
     )
@@ -187,8 +216,8 @@ def change_bias(
         read_checkpoint,
         select_checkpoint_head,
     )
-    from deepmd.train.loss import (
-        EnergyLoss,
+    from deepmd.execution.runtime import (
+        torch,
     )
     from deepmd.train.tasks import (
         get_additional_data_requirement,
@@ -205,46 +234,48 @@ def change_bias(
     selected = select_checkpoint_head(model_state_dict, model_branch, require_head=True)
     branch = selected.head
     if branch is not None:
-        log.info(f"Changing out bias for model {branch}.")
+        log.info("Adjusting the output bias for task %s.", branch)
     model_to_change = restore_model_state(selected.state)
     type_map = model_to_change.get_type_map()
 
     if bias_value is not None:
         if "energy" not in model_to_change.model_output_type():
-            raise ValueError("User-defined bias is only available for energy models!")
+            raise ValueError("--bias-value requires an energy model.")
         if len(bias_value) != len(type_map):
             raise ValueError(
                 f"The number of elements in the bias ({len(bias_value)}) must match "
                 f"the number of types in type_map ({len(type_map)}): {type_map}."
             )
         old_bias = model_to_change.get_out_bias()
-        bias_to_set = torch.tensor(
-            bias_value, dtype=old_bias.dtype, device=old_bias.device
-        ).view(old_bias.shape)
+        # Virtual sites follow the physical species in a DeepSpin table.
+        # Only the public element rows of the scalar energy are adjustable.
+        row = model_to_change.atomic_model.bias_keys.index("energy")
+        bias_to_set = old_bias.clone()
+        bias_to_set[row, : len(type_map), 0] = old_bias.new_tensor(bias_value)
         model_to_change.set_out_bias(bias_to_set)
         log.info(
-            f"Change output bias of {type_map!s} "
-            f"from {to_numpy_array(old_bias).reshape(-1)!s} "
-            f"to {to_numpy_array(bias_to_set).reshape(-1)!s}."
+            "Change output bias of %s from %s to %s.",
+            type_map,
+            to_numpy_array(old_bias[row, : len(type_map), 0]),
+            bias_value,
         )
     else:
         if datafile is not None:
-            with open(datafile) as datalist:
-                all_sys = datalist.read().splitlines()
-        else:
-            all_sys = expand_sys_str(system)
-        data_systems = process_systems(all_sys)
-        data = DeepmdDataSystem(
-            systems=data_systems,
-            batch_size=1,
-            test_size=1,
-            type_map=type_map,
-        )
+            check_output_paths([output_path], [datafile])
+        paths = read_system_list(datafile) if datafile is not None else system
+        data_systems = process_systems(paths, formats=("deepmd",))
+        if not data_systems:
+            raise ValueError(f"No NumPy or HDF5 systems found for {paths!r}.")
+        outputs = [output_path]
+        check_output_paths(outputs, system_files(data_systems, outputs=outputs))
+        data = DeepmdDataSystem(systems=data_systems, batch_size=1, type_map=type_map)
+        data.add_data_requirements(_bias_labels(model_to_change.atomic_model))
         data.add_data_requirements(
-            EnergyLoss(starter_learning_rate=1.0).label_requirement
+            get_additional_data_requirement(model_to_change, selected.params)
         )
-        data.add_data_requirements(get_additional_data_requirement(model_to_change))
-        sampled_data = make_stat_input(data, numb_batch, one_pass=True)
+        sampled_data = make_stat_input(
+            data, numb_batch, one_pass=True, include_undeclared=False
+        )
         if not sampled_data:
             raise ValueError(
                 "No frames available for bias fitting. Check --numb-batch "
@@ -257,9 +288,6 @@ def change_bias(
             preset_out_bias={},
         )
 
-    output_path = (
-        output if output is not None else input_file.replace(".pt", "_updated.pt")
-    )
     # The wrapper names the tensors of the model as the checkpoint does,
     # so the other branches of a multi-task checkpoint stay as they are.
     wrapper = ModelState(
@@ -271,5 +299,6 @@ def change_bias(
         if run_state is None
         else {"model": model_state_dict, **run_state}
     )
-    torch.save(updated, output_path)
+    with staged_model_path(output_path) as staged:
+        torch.save(updated, staged)
     log.info(f"Saved model to {output_path}")

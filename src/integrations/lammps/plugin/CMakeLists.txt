@@ -1,5 +1,29 @@
-option(DEEPMD_LAMMPS_KOKKOS
-       "Build the Kokkos device pair style in the LAMMPS plugin" OFF)
+# A release date alone does not distinguish maintenance updates.
+function(deepmd_lammps_version header result)
+  get_filename_component(header "${header}" ABSOLUTE)
+  set_property(
+    DIRECTORY
+    APPEND
+    PROPERTY CMAKE_CONFIGURE_DEPENDS "${header}")
+  file(STRINGS "${header}" lines
+       REGEX "^#define[ \t]+LAMMPS_(VERSION|UPDATE)[ \t]+")
+  if(NOT lines MATCHES "LAMMPS_VERSION[ \t]+\"[0-9]+ [A-Za-z]+ [0-9]+\"")
+    message(FATAL_ERROR "Cannot read LAMMPS version from ${header}")
+  endif()
+  list(TRANSFORM lines REPLACE "^[^\"]*\"([^\"]*)\".*" "\\1")
+  list(JOIN lines " " version)
+  set(${result}
+      "${version}"
+      PARENT_SCOPE)
+endfunction()
+
+deepmd_lammps_version("${lmp_src}/version.h" lmp_version)
+message(STATUS "LAMMPS plugin for ${lmp_version} at ${lmp_src}")
+
+option(
+  DEEPMD_LAMMPS_KOKKOS
+  "Build deepmd/kk and dpa4spin/kk for LAMMPS with Kokkos. Both styles require CUDA at runtime."
+  OFF)
 if(DEEPMD_LAMMPS_KOKKOS)
   set(CMAKE_CXX_EXTENSIONS OFF)
   find_package(Kokkos CONFIG REQUIRED COMPONENTS separable_compilation)
@@ -20,7 +44,11 @@ if(DEEPMD_LAMMPS_KOKKOS AND NOT lmp_build)
     endif()
   endif()
 endif()
-if(lmp_build AND EXISTS "${lmp_build}/CMakeCache.txt")
+if(lmp_build)
+  if(NOT EXISTS "${lmp_build}/CMakeCache.txt")
+    message(
+      FATAL_ERROR "Missing LAMMPS build cache: ${lmp_build}/CMakeCache.txt")
+  endif()
   set_property(
     DIRECTORY
     APPEND
@@ -45,10 +73,10 @@ if(lmp_build AND EXISTS "${lmp_build}/CMakeCache.txt")
   # FetchContent can provide a second checkout of the host release.
   deepmd_lammps_version("${host_CMAKE_HOME_DIRECTORY}/../src/version.h"
                         host_version)
-  if(NOT host_version STREQUAL LAMMPS_VERSION_NUMBER)
+  if(NOT host_version STREQUAL lmp_version)
     message(
       FATAL_ERROR
-        "LAMMPS build ${lmp_build} uses ${host_version}, expected ${LAMMPS_VERSION_NUMBER}"
+        "LAMMPS build ${lmp_build} uses ${host_version}, expected ${lmp_version}"
     )
   endif()
 endif()
@@ -59,17 +87,19 @@ add_library(deepmd_lmp_objects OBJECT deepmdplugin.cpp)
 set_target_properties(deepmd_lmp_objects PROPERTIES POSITION_INDEPENDENT_CODE
                                                     ON)
 deepmd_target_defaults(deepmd_lmp_objects)
-deepmd_lammps_sources(
-  deepmd_lmp_objects "${lmp_src}" "${LAMMPS_VERSION_NUMBER}"
-  "${DEEPMD_LAMMPS_KOKKOS}" "${host_PKG_EXTRA-FIX}")
+deepmd_lammps_sources(deepmd_lmp_objects "${lmp_src}" "${DEEPMD_LAMMPS_KOKKOS}"
+                      "${host_PKG_EXTRA-FIX}")
 target_include_directories(deepmd_lmp_objects PRIVATE "${lmp_src}"
                                                       "${lmp_src}/PLUGIN")
 
 if(DP_USING_C_API)
   target_link_libraries(deepmd_lmp_objects PRIVATE ${LIB_DEEPMD_C})
   if("$ENV{LMP_CXX11_ABI_0}" STREQUAL "1")
+    message(STATUS "LAMMPS C API plugin: forcing _GLIBCXX_USE_CXX11_ABI=0")
     target_compile_definitions(deepmd_lmp_objects
                                PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+  else()
+    message(STATUS "LAMMPS C API plugin: no libstdc++ ABI override")
   endif()
   if(NOT DEEPMD_LAMMPS_KOKKOS)
     target_precompile_headers(deepmd_lmp_objects PRIVATE
@@ -101,6 +131,10 @@ if(NOT DEFINED host_BUILD_MPI OR host_BUILD_MPI)
 endif()
 if(NOT DEFINED host_BUILD_MPI)
   set(host_BUILD_MPI "${MPI_CXX_FOUND}")
+  message(
+    STATUS
+      "LAMMPS plugin: inferring MPI support from the build environment (${host_BUILD_MPI})"
+  )
 endif()
 if(host_BUILD_MPI)
   if(NOT MPI_CXX_FOUND)
@@ -155,6 +189,8 @@ if(DEEPMD_LAMMPS_KOKKOS)
 endif()
 
 if(BUILD_PY_IF)
+  set_property(TARGET deepmd_lmpplugin PROPERTY DEEPMD_LMP_VERSION
+                                                "${lmp_version}")
   install(
     TARGETS deepmd_lmpplugin
     DESTINATION deepmd/lib
@@ -165,16 +201,13 @@ if(DEEPMD_INSTALL_SDK)
     TARGETS deepmd_lmp
     DESTINATION lib
     ${DEEPMD_SDK_COMPONENT})
-  if(LAMMPS_VERSION_NUMBER GREATER_EQUAL 20220324)
-    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/deepmd_lmp")
-    set(autoload "${CMAKE_CURRENT_BINARY_DIR}/deepmd_lmp/dpplugin.so")
-    file(
-      CREATE_LINK
-      "../${CMAKE_SHARED_MODULE_PREFIX}deepmd_lmp${CMAKE_SHARED_MODULE_SUFFIX}"
-      "${autoload}" SYMBOLIC)
-    install(
-      FILES "${autoload}"
-      DESTINATION lib/deepmd_lmp
-      ${DEEPMD_SDK_COMPONENT})
-  endif()
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/deepmd_lmp")
+  set(autoload "${CMAKE_CURRENT_BINARY_DIR}/deepmd_lmp/dpplugin.so")
+  file(CREATE_LINK
+       "../${CMAKE_SHARED_MODULE_PREFIX}deepmd_lmp${CMAKE_SHARED_MODULE_SUFFIX}"
+       "${autoload}" SYMBOLIC)
+  install(
+    FILES "${autoload}"
+    DESTINATION lib/deepmd_lmp
+    ${DEEPMD_SDK_COMPONENT})
 endif()

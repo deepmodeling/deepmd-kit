@@ -1,29 +1,30 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "coord.h"
 
+#include <algorithm>
 #include <vector>
 
 #include "SimulationRegion.h"
-#include "errors.h"
+#include "geometry/cell_grid.h"
 #include "neighbor_list.h"
 
 using namespace deepmd;
 
-// normalize coords
 template <typename FPTYPE>
 void deepmd::normalize_coord_cpu(FPTYPE* coord,
                                  const int natom,
                                  const Region<FPTYPE>& region) {
   for (int ii = 0; ii < natom; ++ii) {
+    auto* position = coord + std::size_t(ii) * 3;
     FPTYPE ri[3];
-    convert_to_inter_cpu(ri, region, coord + 3 * ii);
+    convert_to_inter_cpu(ri, region, position);
     for (int dd = 0; dd < 3; ++dd) {
       ri[dd] = fmod(ri[dd], (FPTYPE)1.);
       if (ri[dd] < (FPTYPE)0.) {
         ri[dd] += (FPTYPE)1.;
       }
     }
-    convert_to_phys_cpu(coord + 3 * ii, region, ri);
+    convert_to_phys_cpu(position, region, ri);
   }
 }
 
@@ -39,10 +40,10 @@ int deepmd::copy_coord_cpu(FPTYPE* out_c,
                            const float& rcut,
                            const Region<FPTYPE>& region) {
   const int mem_nall = mem_nall_;
-  std::vector<double> coord(nloc * 3);
+  std::vector<double> coord(std::size_t(nloc) * 3);
   std::vector<int> atype(nloc);
-  std::copy(in_c, in_c + nloc * 3, coord.begin());
-  std::copy(in_t, in_t + nloc, atype.begin());
+  std::copy_n(in_c, coord.size(), coord.begin());
+  std::copy_n(in_t, atype.size(), atype.begin());
   SimulationRegion<double> tmpr;
   double tmp_boxt[9];
   std::copy(region.boxt, region.boxt + 9, tmp_boxt);
@@ -66,45 +67,25 @@ int deepmd::copy_coord_cpu(FPTYPE* out_c,
 }
 
 template <typename FPTYPE>
-void deepmd::compute_cell_info(
-    int*
-        cell_info,  // nat_stt,ncell,ext_stt,ext_end,ngcell,cell_shift,cell_iter,loc_cellnum,total_cellnum
-    const float& rcut,
-    const Region<FPTYPE>& region) {
-  SimulationRegion<double> tmpr;
-  double to_face[3];
-  double tmp_boxt[9];
-  std::copy(region.boxt, region.boxt + 9, tmp_boxt);
-  tmpr.reinitBox(tmp_boxt);
-  tmpr.toFaceDistance(to_face);
-  double cell_size[3];
-  for (int dd = 0; dd < 3; ++dd) {
-    cell_info[dd] = 0;                       // nat_stt
-    cell_info[3 + dd] = to_face[dd] / rcut;  // ncell
-    if (cell_info[3 + dd] == 0) {
-      cell_info[3 + dd] = 1;
-    }
-    cell_size[dd] = to_face[dd] / cell_info[3 + dd];
-    cell_info[12 + dd] = int(rcut / cell_size[dd]) + 1;          // ngcell
-    cell_info[6 + dd] = -cell_info[12 + dd];                     // ext_stt
-    cell_info[9 + dd] = cell_info[3 + dd] + cell_info[12 + dd];  // ext_end
-    cell_info[15 + dd] = cell_info[12 + dd];                     // cell_shift
-    cell_info[18 + dd] = rcut / cell_size[dd];                   // cell_iter
-    if (cell_info[18 + dd] * cell_size[dd] < rcut) {
-      cell_info[18 + dd] += 1;
-    }
+void deepmd::compute_cell_info(int* cell_info,
+                               const float& rcut,
+                               const Region<FPTYPE>& region) {
+  SimulationRegion<double> lattice;
+  double box[9];
+  std::copy_n(region.boxt, 9, box);
+  lattice.reinitBox(box);
+  const geometry::CellGrid grid(lattice, rcut);
+  for (int d = 0; d < 3; ++d) {
+    cell_info[CellInfo::local_begin + d] = 0;
+    cell_info[CellInfo::local_end + d] = grid.cells[d];
+    cell_info[CellInfo::extended_begin + d] = -grid.halo[d];
+    cell_info[CellInfo::extended_end + d] = grid.cells[d] + grid.halo[d];
+    cell_info[CellInfo::halo + d] = grid.halo[d];
+    cell_info[CellInfo::origin_shift + d] = grid.halo[d];
+    cell_info[CellInfo::search_radius + d] = grid.radius[d];
   }
-  cell_info[21] = (cell_info[3 + 0]) * (cell_info[3 + 1]) *
-                  (cell_info[3 + 2]);  // loc_cellnum
-  if (cell_info[21] <= 0) {
-    throw deepmd::deepmd_exception(
-        "loc_cellnum should be positive but is " +
-        std::to_string(cell_info[21]) +
-        ". You may give a PBC box with zero volume.");
-  }
-  cell_info[22] = (2 * cell_info[12 + 0] + cell_info[3 + 0]) *
-                  (2 * cell_info[12 + 1] + cell_info[3 + 1]) *
-                  (2 * cell_info[12 + 2] + cell_info[3 + 2]);  // total_cellnum
+  cell_info[CellInfo::local_count] = grid.local_count;
+  cell_info[CellInfo::total_count] = grid.total_count;
 }
 
 template void deepmd::normalize_coord_cpu<double>(

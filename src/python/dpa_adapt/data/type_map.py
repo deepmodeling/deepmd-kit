@@ -5,12 +5,16 @@ from __future__ import (
     annotations,
 )
 
+import os
 from typing import (
     TYPE_CHECKING,
 )
 
 import numpy as np
 
+from deepmd.dpmodel.elements.type_map import (
+    type_indices,
+)
 from dpa_adapt.data.errors import (
     DPADataError,
 )
@@ -20,21 +24,33 @@ if TYPE_CHECKING:
 
 
 def read_checkpoint_type_map(
-    pretrained: str,
+    pretrained: str | os.PathLike[str],
     branch: str | None = None,
 ) -> list[str]:
-    """Read the selected task's element order, inspecting the first task by default."""
-    from deepmd.execution.checkpoint import (
-        load_model_state,
-        select_checkpoint_head,
+    """Read a supported model's element order, inspecting the first task by default.
+
+    Accepts ``.pt``, ``.pt2`` and ``.pte`` models, registered names and
+    unambiguous prefixes within those formats.
+    """
+    from deepmd.infer.session.inspection import (
+        inspect_model,
     )
     from deepmd.pretrained import (
         resolve_model_path,
     )
+    from deepmd.train.progress.checkpoint import (
+        FINETUNE_SUFFIXES,
+    )
 
-    state = load_model_state(resolve_model_path(str(pretrained)))
-    selected = select_checkpoint_head(state, branch if branch else 0)
-    return list(selected.params["type_map"])
+    path = resolve_model_path(os.fspath(pretrained), suffixes=FINETUNE_SUFFIXES)
+    if not path.endswith(FINETUNE_SUFFIXES):
+        raise ValueError(
+            f"Unsupported model file {path!r}. Expected a .pt, .pt2 or .pte file."
+        )
+    tasks = inspect_model(path, ("type-map",), head=branch or None)["tasks"]
+    if not tasks:
+        raise ValueError(f"No model task found in {path!r}.")
+    return list(next(iter(tasks.values()))["type-map"])
 
 
 def data_type_map(system: dpdata.System) -> list[str]:
@@ -42,6 +58,22 @@ def data_type_map(system: dpdata.System) -> list[str]:
     data = system.data
     names = list(data.get("real_atom_names", data.get("atom_names", [])))
     return [] if all(str(name).startswith("Type_") for name in names) else names
+
+
+def _element_indices(
+    checkpoint: list[str],
+    names: list[str],
+    label: str,
+    error: type[ValueError | DPADataError],
+) -> list[int]:
+    indices = type_indices(checkpoint, names)
+    missing = [name for name, i in zip(names, indices, strict=True) if i < 0]
+    if missing:
+        raise error(
+            f"Element(s) in {label} not supported by this checkpoint: {missing}. "
+            f"Checkpoint type_map: {checkpoint}."
+        )
+    return indices
 
 
 def remap_atom_types(
@@ -54,16 +86,12 @@ def remap_atom_types(
     if not checkpoint:
         return atom_types
     names = data_type_map(system)
-    for elements, label in ((type_map, "type_map"), (names, "atom_names")):
-        if elements:
-            unsupported = [name for name in elements if name not in checkpoint]
-            if unsupported:
-                raise DPADataError(
-                    f"Element(s) in {label} not supported by this checkpoint: "
-                    f"{unsupported}. Checkpoint type_map: {checkpoint}."
-                )
-    local = names or type_map
-    size = len(local or checkpoint)
+    indices = []
+    if type_map:
+        indices = _element_indices(checkpoint, type_map, "type_map", DPADataError)
+    if names:
+        indices = _element_indices(checkpoint, names, "atom_names", DPADataError)
+    size = len(indices or checkpoint)
     if atom_types.size and int(atom_types.max()) >= size:
         raise DPADataError(
             f"Atom type index {int(atom_types.max())} is out of range for "
@@ -71,10 +99,9 @@ def remap_atom_types(
         )
     if np.any(atom_types < -1):
         raise DPADataError("Only -1 may denote a virtual atom in mixed-type data.")
-    if not local:
+    if not indices:
         return atom_types
     # A final sentinel preserves virtual atoms under NumPy's negative indexing.
-    indices = [checkpoint.index(name) for name in local]
     return np.asarray([*indices, -1], dtype=np.int64)[atom_types]
 
 
@@ -127,20 +154,4 @@ def validate_type_map_subset(
     ValueError
         If any data element is not in the checkpoint type_map.
     """
-    ckpt_set = set(checkpoint_elements)
-    unsupported = [e for e in data_elements if e not in ckpt_set]
-    if unsupported:
-        ckpt_repr = (
-            f"{checkpoint_elements[:3]}...{checkpoint_elements[-1:]} "
-            f"({len(checkpoint_elements)} elements)"
-            if len(checkpoint_elements) > 8
-            else str(checkpoint_elements)
-        )
-        raise ValueError(
-            f"Element(s) in {label} are not covered by the checkpoint.\n"
-            f"  {label} type_map: {data_elements}\n"
-            f"  Unsupported elements: {unsupported}\n"
-            f"  Checkpoint covers: {ckpt_repr}\n"
-            "Use a checkpoint whose type_map includes these elements, "
-            "or filter the data to remove unsupported elements."
-        )
+    _element_indices(checkpoint_elements, data_elements, label, ValueError)

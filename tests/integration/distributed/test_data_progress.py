@@ -7,12 +7,14 @@ from copy import (
 from pathlib import (
     Path,
 )
+from unittest.mock import (
+    patch,
+)
 
 import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from deepmd.data import random as dp_random
 from deepmd.data.progress import (
@@ -21,10 +23,14 @@ from deepmd.data.progress import (
 from deepmd.train.batches import (
     Batch,
 )
+from deepmd.train.progress.checkpoint import (
+    TrainingSource,
+)
 from deepmd.train.tasks import (
     training_readers,
 )
 from deepmd.train.workflow import (
+    TrainingBindings,
     get_trainer,
 )
 
@@ -34,6 +40,9 @@ from ...cases.training.restart import (
     _record_training,
     _write_directory,
     _write_lmdb,
+)
+from .ddp_launcher import (
+    spawn_two_ranks,
 )
 
 pytestmark = [
@@ -61,61 +70,82 @@ def _check_task_draws(config: dict, sampling: str) -> None:
             )
         assert (ranks[0] == ranks[1]) == (sampling == "synchronized")
     finally:
-        trainer._close_data_systems()
+        trainer.close()
 
 
 def _ddp_restart_worker(
     rank: int,
-    directory: str,
-    rendezvous: str,
     mode: str,
     sampling: str,
     seed: int | None,
 ) -> None:
-    torch.set_num_threads(1)
-    root = Path(directory)
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
-    try:
-        path = root / ("data" if mode == "directory" else "data.lmdb")
-        config = _config(path, mode=mode, task_sampling=sampling)
-        config["training"]["seed"] = seed
+    root = Path.cwd()
+    path = root / ("data" if mode == "directory" else "data.lmdb")
+    config = _config(path, mode=mode, task_sampling=sampling)
+    config["training"]["seed"] = seed
+    config["training"].update(
+        save_ckpt=str(root / "model.ckpt"),
+        disp_file=str(root / "lcurve.out"),
+    )
+    if mode == "directory":
         config["training"].update(
-            save_ckpt=str(root / "model.ckpt"),
-            disp_file=str(root / "lcurve.out"),
+            numb_steps=8, change_bias_after_training=True, enable_ema=True
         )
-        _check_task_draws(config, sampling)
-        dp_random.seed([rank, 19])
-        trainer = get_trainer(deepcopy(config))
-        readers = training_readers(trainer.tasks)
-        with preserve_training_data_progress(readers):
-            first = next(iter(readers.values()))
-            frames = [np.asarray(first.get_batch()["coord"]).tolist() for _ in range(8)]
-        ranks = [None, None]
-        dist.all_gather_object(ranks, frames)
-        assert ranks[0] != ranks[1]
-        torch.manual_seed(17 + rank)
+    _check_task_draws(config, sampling)
+    dp_random.seed([rank, 19])
+    trainer = get_trainer(deepcopy(config))
+    readers = training_readers(trainer.tasks)
+    with preserve_training_data_progress(readers):
+        first = next(iter(readers.values()))
+        frames = [np.asarray(first.get_batch()["coord"]).tolist() for _ in range(8)]
+    ranks = [None, None]
+    dist.all_gather_object(ranks, frames)
+    assert ranks[0] != ranks[1]
+    torch.manual_seed(17 + rank)
+    with patch.object(
+        trainer, "save_checkpoint", wraps=trainer.save_checkpoint
+    ) as save:
         expected = _record_training(trainer, data_rng_draws=rank + 1)
-        expected_draw = torch.rand(8)
-        dist.all_gather_object(ranks, [record[0] for record in expected])
-        if sampling == "synchronized":
-            assert ranks[0] == ranks[1]
-        else:
-            for index, sequence in enumerate(ranks):
-                rng = np.random.default_rng([seed, index])
-                expected_keys = rng.choice(
-                    ["first", "second"], size=len(sequence), p=[0.5, 0.5]
-                )
-                assert sequence == expected_keys.tolist()
-        dist.barrier()
-        dp_random.seed([rank, 9876])
-        restarted = get_trainer(
-            deepcopy(config), restart_model=str(root / "model.ckpt-5.pt")
+    if mode == "directory":
+        # Both ranks contribute a cursor to the periodic and final saves,
+        # then again after the chief calibrates and broadcasts the bias.
+        assert [call.args[0] for call in save.call_args_list] == [5, 8, 8]
+    expected_draw = torch.rand(8)
+    dist.all_gather_object(ranks, [record[0] for record in expected])
+    if sampling == "synchronized":
+        assert ranks[0] == ranks[1]
+    else:
+        for index, sequence in enumerate(ranks):
+            rng = np.random.default_rng([seed, index])
+            expected_keys = rng.choice(
+                ["first", "second"], size=len(sequence), p=[0.5, 0.5]
+            )
+            assert sequence == expected_keys.tolist()
+    dist.barrier()
+    dp_random.seed([rank, 9876])
+    restarted = get_trainer(
+        deepcopy(config),
+        TrainingBindings(source=TrainingSource.load(restart_model="model.ckpt-5.pt")),
+    )
+    actual = _record_training(restarted, data_rng_draws=rank + 1)
+    _assert_records_equal(expected[5:], actual)
+    assert torch.equal(torch.rand(8), expected_draw)
+
+    if mode == "directory":
+        single = _config(path, mode=mode, multitask=False)
+        trainer = get_trainer(single)
+        message = (
+            "NaN detected at batch 1"
+            if rank == 0
+            else "Rank 0 failed during training display"
         )
-        actual = _record_training(restarted, data_rng_draws=rank + 1)
-        _assert_records_equal(expected[5:], actual)
-        assert torch.equal(torch.rand(8), expected_draw)
-    finally:
-        dist.destroy_process_group()
+        with (
+            patch.object(
+                trainer, "evaluate_validation", return_value={"rmse": (float("nan"), 1)}
+            ),
+            pytest.raises(RuntimeError, match=message),
+        ):
+            trainer.run()
 
 
 @pytest.mark.parametrize(
@@ -139,45 +169,32 @@ def test_two_rank_restart_preserves_each_rank(
         _write_directory(tmp_path / "data")
     else:
         _write_lmdb(tmp_path / "data.lmdb", mixed=False)
-    mp.spawn(
-        _ddp_restart_worker,
-        args=(str(tmp_path), (tmp_path / "rendezvous").as_uri(), mode, sampling, seed),
-        nprocs=2,
-        join=True,
+    spawn_two_ranks(_ddp_restart_worker, tmp_path, mode, sampling, seed)
+
+
+def _ddp_event_worker(rank: int) -> None:
+    root = Path.cwd()
+    config = _config(root / "data", mode="directory", multitask=False)
+    config["training"].update(
+        numb_steps=2, tensorboard=True, tensorboard_log_dir="events"
     )
+    trainer = get_trainer(config)
+    get_data = trainer.get_data
 
+    def read(is_train: bool = True, task_key: str = "Default") -> Batch:
+        batch = get_data(is_train=is_train, task_key=task_key)
+        if is_train and rank == 1:
+            batch.labels["find_force"] = False
+        return batch
 
-def _ddp_event_worker(rank: int, directory: str, rendezvous: str) -> None:
-    import os
+    trainer.get_data = read
+    write_event = trainer.tensorboard.write_train
 
-    root = Path(directory)
-    os.chdir(root)
-    torch.set_num_threads(1)
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
-    try:
-        config = _config(root / "data", mode="directory", multitask=False)
-        config["training"].update(
-            numb_steps=2, tensorboard=True, tensorboard_log_dir="events"
-        )
-        trainer = get_trainer(config)
-        get_data = trainer.get_data
+    def record(task_key: str, step: int, metrics: dict, lr: float) -> None:
+        write_event(task_key, step, {**metrics, "probe": 2.0 + 2 * rank}, lr)
 
-        def read(is_train: bool = True, task_key: str = "Default") -> Batch:
-            batch = get_data(is_train=is_train, task_key=task_key)
-            if is_train and rank == 1:
-                batch.labels["find_force"] = False
-            return batch
-
-        trainer.get_data = read
-        write_event = trainer._write_train_event
-
-        def record(task_key: str, step: int, metrics: dict, lr: float) -> None:
-            write_event(task_key, step, {**metrics, "probe": 2.0 + 2 * rank}, lr)
-
-        trainer._write_train_event = record
-        trainer.run()
-    finally:
-        dist.destroy_process_group()
+    trainer.tensorboard.write_train = record
+    trainer.run()
 
 
 def test_tensorboard_chief_owns_event_stream(
@@ -186,11 +203,7 @@ def test_tensorboard_chief_owns_event_stream(
     acc = pytest.importorskip("tensorboard.backend.event_processing.event_accumulator")
     monkeypatch.setenv("DEVICE", "cpu")
     _write_directory(tmp_path / "data")
-    mp.spawn(
-        _ddp_event_worker,
-        args=(str(tmp_path), (tmp_path / "rendezvous").as_uri()),
-        nprocs=2,
-    )
+    spawn_two_ranks(_ddp_event_worker, tmp_path)
     files = list((tmp_path / "events").glob("events.out.tfevents.*"))
     assert len(files) == 1
     log = acc.EventAccumulator(str(files[0])).Reload()

@@ -28,14 +28,9 @@ from unittest import (
     mock,
 )
 
-import lmdb
-import msgpack
 import numpy as np
 import pytest
 
-from deepmd.data.fields import (
-    DataRequirementItem,
-)
 from deepmd.data.lmdb import (
     prefetch,
     workers,
@@ -71,52 +66,27 @@ def test_batch_iterator_advances_epoch_before_prefetch(reader: LmdbDataReader) -
     with closing(LmdbBatchIterator(reader, sampler, num_workers=2)) as iterator:
         first = [next(iterator)["fid"] for _ in range(len(sampler))]
         second = [next(iterator)["fid"] for _ in range(len(sampler))]
-        assert iterator.started
         assert first != second
         assert second == [reader.original_keys(indices) for indices in expected]
 
 
-def test_restore_scalar_sampler_groups(tmp_path: Path) -> None:
-    """A v1 mid-pass cursor retains its original label-group order."""
-    path = _create_lmdb(str(tmp_path / "mixed.lmdb"), nframes=8)
-    with lmdb.open(path) as environment, environment.begin(write=True) as txn:
-        for index in range(1, 8, 2):
-            key = format(index, "012d").encode()
-            frame = msgpack.unpackb(txn.get(key), raw=False)
-            if index % 4 == 1:
-                frame["atomic_dipole"] = frame["forces"]
-            del frame["forces"]
-            txn.put(key, msgpack.packb(frame, use_bin_type=True))
-
-    with closing(LmdbDataReader(path, ["O", "H"], batch_size=2)) as reader:
-        reader.add_data_requirement(
-            [
-                DataRequirementItem("force", 3, atomic=True),
-                DataRequirementItem("atomic_dipole", 3, atomic=True),
-            ]
-        )
-        sampler = LmdbBatchSampler(reader, shuffle=False)
-        with closing(LmdbBatchIterator(reader, sampler, num_workers=0)) as batches:
-            state = batches.state_dict()
-            assert next(batches)["fid"] == [0, 1]
-            config = {
-                **state["config"],
-                "availability_keys": ["atomic_dipole", "force"],
-            }
-            batches.load_state_dict(
-                {**state, "version": 1, "batch_index": 1, "config": config}
-            )
-            batch = next(batches)
-            assert batch["fid"] == [1, 3]
-            np.testing.assert_array_equal(batch["find_atom_dipole"], [1, 0])
-            saved = batches.state_dict()
-            assert next(batches)["fid"] == [4, 6]
-            batches.load_state_dict(saved)
-            assert next(batches)["fid"] == [4, 6]
-            assert next(batches)["fid"] == [5, 7]
-            assert next(batches)["fid"] == [0, 2]
-            batches.load_state_dict(state)
-            assert next(batches)["fid"] == [0, 1]
+def test_decoder_reopens_replaced_source(
+    reader: LmdbDataReader, tmp_path: Path
+) -> None:
+    """A shared pool survives replacement of a second database at the same path."""
+    source = tmp_path / "source"
+    with closing(LmdbBatchIterator(reader, LmdbBatchSampler(reader), 2)) as shared:
+        next(shared)
+        for size in (6, 9):
+            _create_lmdb(str(source), nframes=8, natoms=size)
+            with (
+                closing(LmdbDataReader(str(source), ["O", "H"], batch_size=4)) as data,
+                closing(LmdbBatchIterator(data, LmdbBatchSampler(data), 2)) as batches,
+            ):
+                for _ in range(2):
+                    assert next(batches)["coord"].shape == (4, size, 3)
+            if size == 6:
+                source.rename(tmp_path / "previous")
 
 
 def _lost_decoder() -> mock.Mock:
@@ -143,19 +113,19 @@ def test_lost_decoder_is_retired_for_all_iterators(
     else:
         pool.submit.side_effect = lambda *_: Future()
     entry = prefetch._LmdbPoolEntry(executor=pool, users=0)
-    plan = [[0, 1, 2, 3], [4, 5, 6, 7]]
+    plan = LmdbBatchSampler(reader, shuffle=False)
     with (
         mock.patch.object(workers, "_LMDB_POOLS", {2: entry}),
         closing(LmdbBatchIterator(reader, plan, num_workers=2)) as first,
         closing(LmdbBatchIterator(reader, plan, num_workers=2)) as second,
     ):
-        expected = reader.decode_batch(plan[0])
+        expected = reader.decode_batch([0, 1, 2, 3])
         _assert_same_batch(next(first), expected)
         assert "decoder process exited" in caplog.text
         assert not entry.healthy
         submissions = pool.submit.call_count
         assert submissions > 0
-        _assert_same_batch(next(first), reader.decode_batch(plan[1]))
+        _assert_same_batch(next(first), reader.decode_batch([4, 5, 6, 7]))
         _assert_same_batch(next(second), expected)
         assert pool.submit.call_count == submissions
         assert entry.users == 2
@@ -179,7 +149,7 @@ def test_discarding_a_stalled_prefetch(
         iterator._pool = entry
         running = Future()
         assert running.set_running_or_notify_cancel()
-        iterator._pending = prefetch._PendingBatch([0, 1], [running])
+        iterator._futures = [running]
         if action == "close":
             iterator.close()
         else:
@@ -187,7 +157,7 @@ def test_discarding_a_stalled_prefetch(
             assert iterator.state_dict() == state
         assert "decoder process exited" in caplog.text
         assert not entry.healthy
-        assert iterator._pending is None
+        assert iterator._futures is None
 
 
 @pytest.mark.skipif(
@@ -198,7 +168,7 @@ def test_killing_a_real_decoder_does_not_stop_the_run(
 ) -> None:
     """Only the private pool receives a signal. The next batch still arrives."""
     monkeypatch.setattr(workers, "_LMDB_POOLS", {})
-    plan = [[0, 1, 2, 3], [4, 5, 6, 7]]
+    plan = LmdbBatchSampler(reader, shuffle=False)
     with closing(LmdbBatchIterator(reader, plan, num_workers=2)) as iterator:
         next(iterator)
         process = next(iter(iterator._pool.executor._processes.values()))
@@ -207,7 +177,7 @@ def test_killing_a_real_decoder_does_not_stop_the_run(
         process.join(timeout=5)
         # The pending batch may already have arrived when the worker exits.
         # Consuming its successor requires a fresh submission or local decode.
-        for indices in (plan[1], plan[0]):
+        for indices in ([4, 5, 6, 7], [8, 9, 10, 11]):
             _assert_same_batch(next(iterator), reader.decode_batch(indices))
         assert not iterator._pool.healthy
 
@@ -261,3 +231,50 @@ def test_a_run_that_lost_its_pool_still_exits(tmp_path: Path) -> None:
         timeout=90,
     )
     assert completed.returncode == 0, completed.stderr[-2000:]
+
+
+def test_lmdb_num_workers_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "12")
+    assert workers.get_lmdb_num_workers() == 12
+
+
+@pytest.mark.parametrize(
+    ("name", "configured", "reason"),
+    [
+        ("DP_LMDB_NUM_WORKERS", "many", "must be a non-negative integer"),
+        ("DP_LMDB_NUM_WORKERS", "-1", "must be non-negative"),
+        ("LOCAL_WORLD_SIZE", "many", "positive integer"),
+        ("LOCAL_WORLD_SIZE", "0", "must be positive"),
+    ],
+)
+def test_lmdb_num_workers_rejects_invalid_settings(
+    monkeypatch: pytest.MonkeyPatch, name: str, configured: str, reason: str
+) -> None:
+    monkeypatch.delenv("DP_LMDB_NUM_WORKERS", raising=False)
+    monkeypatch.setenv(name, configured)
+    with pytest.raises(ValueError, match=reason):
+        workers.get_lmdb_num_workers()
+
+
+def test_lmdb_num_workers_falls_back_without_affinity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DP_LMDB_NUM_WORKERS", raising=False)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.delattr(workers.os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(workers.os, "cpu_count", lambda: 12)
+    assert workers.get_lmdb_num_workers() == 12
+
+
+def test_lmdb_num_workers_partitions_node_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DP_LMDB_NUM_WORKERS", raising=False)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setattr(
+        workers.os,
+        "sched_getaffinity",
+        lambda _pid: set(range(80)),
+        raising=False,
+    )
+    assert workers.get_lmdb_num_workers() == 16

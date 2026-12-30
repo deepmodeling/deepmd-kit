@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+"""Public model predictions and Array API evaluation on atomic graphs."""
 
 from collections.abc import (
     Callable,
@@ -9,9 +10,8 @@ from typing import (
     ClassVar,
 )
 
-from deepmd.components import (
-    DPA4_TYPES,
-)
+import array_api_compat
+
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
@@ -19,18 +19,35 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.atomic_model.dp_atomic_model import (
     DPAtomicModel,
 )
+from deepmd.dpmodel.atomic_model.geometry import (
+    build_batch_graph,
+    check_single_domain_ownership,
+    grid_input_coordinates,
+    prepare_graph_fields,
+    restore_model_output,
+)
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
 )
 from deepmd.dpmodel.fitting.base_fitting import (
     BaseFitting,
 )
+from deepmd.dpmodel.model.atomic_binding import (
+    AtomicModelBinding,
+)
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
     model_output_kind,
+    model_uses_bounded_neighbors,
 )
-from deepmd.dpmodel.model.make_model import (
-    Model,
+from deepmd.dpmodel.model.edge_transform_output import (
+    fit_output_to_model_output_graph,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    NeighborSelection,
+    cast_topology_geometry,
+    prepare_grid,
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
@@ -52,6 +69,9 @@ if TYPE_CHECKING:
 class DPModelBase:
     """Public predictions and fitting statistics shared by the backend models."""
 
+    # Physical site geometry constrains eligibility. The head or a saved
+    # program selects whether to exercise it for an optional full cutoff.
+    allows_full_neighbors = True
     full_graph_head = False
     output_kind: str | None = None
     fitting_type: ClassVar[type[BaseFitting] | None] = None
@@ -63,15 +83,14 @@ class DPModelBase:
             self.output_kind = atomic.fitting_net.output_kind
         # A full neighbor search uses the shared cutoff. A molecular descriptor
         # reports a nominal radius for its complete frame of coordinates.
-        if atomic.requires_complete_frames() and atomic.requires_full_neighbor_list():
+        requires_full = atomic.requires_full_neighbor_list()
+        if requires_full and atomic.requires_complete_frames():
             raise ValueError(
                 "A model cannot combine complete molecular frames with a full "
                 "neighbor list. Choose local terms that support a bounded "
                 "neighbor selection."
             )
-        if atomic.requires_full_neighbor_list() and not (
-            atomic.mixed_types() and atomic.uses_graph_lower()
-        ):
+        if requires_full and not self.can_use_full_neighbors():
             raise ValueError(
                 "A model requiring a full neighbor list cannot include a "
                 "component that requires bounded neighbor selection."
@@ -93,6 +112,10 @@ class DPModelBase:
             raise ValueError(
                 "An energy model requires differentiable energy predictions."
             )
+
+    def can_use_full_neighbors(self) -> bool:
+        """Check both the physical sites and the shared atomic neighborhood."""
+        return self.allows_full_neighbors and self.atomic_model.can_use_full_neighbors()
 
     def get_numb_dos(self) -> int:
         """Return the spectral width, or zero for a non-DOS model."""
@@ -123,7 +146,7 @@ class DPModelBase:
 
     def _translate_eager_call(
         self,
-        model_ret: dict[str, Array],
+        model_ret: dict[str, Array | None],
         atype: Array,
         do_atomic_virial: bool = False,
         *,
@@ -175,27 +198,20 @@ class DPModelBase:
     def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
         """Resolve the learned and tabulated terms of one task."""
         if "models" in config:
-            children = [
-                cls.update_sel(
-                    child, selector.child("models", i, type_map=child.get("type_map"))
-                )
-                for i, child in enumerate(config["models"])
-            ]
+            children = []
+            for i, child in enumerate(config["models"]):
+                component = selector.child("models", i, type_map=child.get("type_map"))
+                # An analytical interaction inherits its learned sibling's
+                # geometry. A pair table has its own mixed capacity.
+                if "descriptor" in child:
+                    child = cls.resolve_selection(child, component)
+                elif "sel" in child:
+                    child = {**child, "sel": component.capacity(child, mixed_type=True)}
+                children.append(child)
             return {**config, "models": children}
 
-        if "descriptor" not in config:
-            # A standalone pair table bounds its mixed neighborhood. An
-            # analytical interaction uses its learned sibling's geometry.
-            if "sel" not in config:
-                return config
-            sel = selector.capacity(config, mixed_type=True)
-            return {**config, "sel": sel}
-
-        descriptor = config["descriptor"]
-        if "type" not in descriptor and config.get("type") in DPA4_TYPES:
-            descriptor = {"type": "dpa4", **descriptor}
         descriptor = cls._descriptor_base.resolve_selection(
-            descriptor, selector.child("descriptor")
+            config["descriptor"], selector.child("descriptor")
         )
         return {**config, "descriptor": descriptor}
 
@@ -226,8 +242,255 @@ class DPModelBase:
         self.atomic_model.compute_fitting_input_stats(sampled_func)
 
 
+class ArrayModel(AtomicModelBinding, NativeOP, BaseModel):
+    """Bind flat graph inputs to an Array API model at its physical precision."""
+
+    def call_lower_graph(
+        self,
+        atype: Array,
+        n_node: Array,
+        edge_index: Array,
+        edge_vec: Array,
+        edge_mask: Array,
+        n_local: Array | None = None,
+        fparam: Array | None = None,
+        aparam: Array | None = None,
+        comm_dict: dict | None = None,
+        charge_spin: Array | None = None,
+        spin: Array | None = None,
+        topologies: dict[str, Any] | None = None,
+        n_global: Array | None = None,
+        *,
+        selection: NeighborSelection | None = None,
+        coord: Array | None = None,
+        token_mask: Array | None = None,
+        embedding_output: str | None = None,
+    ) -> dict[str, Array | None]:
+        """Evaluate a flat graph with per-frame reductions and flat atomic outputs.
+
+        Parameters
+        ----------
+        atype, n_node
+            Flat types and per-frame node counts including halos.
+        edge_index, edge_vec, edge_mask
+            Source and destination indices with shape (2, E), displacements
+            with shape (E, 3) and validity with shape (E,). The source is
+            the neighbor and the destination is the center. Model-level
+            exclusions must be reflected in the mask.
+        n_local
+            Number of owned nodes at the start of each frame, or all by default.
+        n_global
+            Atom counts for intensive conditioning across all ranks.
+        fparam, aparam
+            Frame parameters and flat node parameters.
+        charge_spin, spin
+            Frame conditions and flat atomic spin vectors.
+        topologies
+            Additional interactions built on the same node axis.
+        selection
+            Ranked image geometry and limits for a bounded neighborhood.
+        coord, token_mask
+            Packed positions and token columns for complete molecular frames.
+        embedding_output
+            Select embeddings instead of predictions.
+        """
+        # Ranked edges may already be in the descriptor's working precision.
+        # The center coordinates retain the physical input precision, which
+        # also determines the precision of the conditions and atomic outputs.
+        geometry = edge_vec if selection is None else selection.centers
+        geometry, _, fparam, aparam, charge_spin, spin, input_prec = (
+            self._input_type_cast(
+                geometry,
+                fparam=fparam,
+                aparam=aparam,
+                charge_spin=charge_spin,
+                spin=spin,
+            )
+        )
+        if n_local is not None and (coord is not None or topologies):
+            check_single_domain_ownership(
+                n_node, n_local, topologies if coord is None else None
+            )
+        if coord is not None:
+            xp = array_api_compat.array_namespace(coord)
+            coord = xp.astype(coord, geometry.dtype, copy=False)
+        if topologies:
+            topologies = {
+                name: cast_topology_geometry(topology, geometry.dtype)
+                for name, topology in topologies.items()
+            }
+        graph = NeighborGraph(
+            n_node=n_node,
+            edge_index=edge_index,
+            edge_vec=geometry if selection is None else edge_vec,
+            edge_mask=edge_mask,
+            n_local=n_local,
+            n_global=n_global,
+            selection=selection,
+            coord=coord,
+            token_mask=token_mask,
+        )
+        result = self.forward_common_atomic_graph(
+            graph,
+            atype,
+            fparam=fparam,
+            aparam=aparam,
+            comm_dict=comm_dict,
+            charge_spin=charge_spin,
+            spin=spin,
+            topologies=topologies,
+            embedding_output=embedding_output,
+        )
+        if embedding_output is not None:
+            return result
+        return self._output_type_cast(result, input_prec)
+
+
 @BaseModel.register("standard")
-class DPModel(DPModelBase, Model, NativeOP, BaseModel):
-    """Bind the shared model interface to the Array API implementation."""
+class DPModel(DPModelBase, ArrayModel):
+    """Evaluate rectangular inputs and reduce the atomic model's predictions."""
 
     atomic_model_cls = DPAtomicModel
+
+    def call_common(
+        self,
+        coord: Array,
+        atype: Array,
+        box: Array | None = None,
+        fparam: Array | None = None,
+        aparam: Array | None = None,
+        do_atomic_virial: bool = False,
+        charge_spin: Array | None = None,
+        neighbor_list: NeighborList | None = None,
+        neighbor_graph_method: str | None = None,
+        spin: Array | None = None,
+        request: frozenset[str] | None = None,
+        *,
+        embedding_output: str | None = None,
+        grid: Array | None = None,
+    ) -> dict[str, Array | None]:
+        """Evaluate all frames and return predictions in their original layout.
+
+        Parameters
+        ----------
+        coord, atype
+            Coordinates with shape (nf, nloc, 3) or (nf, 3 * nloc) and atom
+            types with shape (nf, nloc). Negative types mark padding.
+        box
+            Periodic cells with shape (nf, 3, 3) or (nf, 9).
+        fparam, aparam
+            Frame and atom parameters, respectively.
+        do_atomic_virial, request
+            Output selection applied by the public model interface. NumPy
+            returns predictions without computing derivatives.
+        charge_spin, spin
+            Frame conditions with shape (nf, 2) and atomic spin vectors.
+        neighbor_list
+            An optional provider of bounded neighbor rows.
+        neighbor_graph_method
+            "dense" and "ase" request all neighbors inside the cutoff.
+            When omitted, the model uses its recorded neighborhood or
+            bounded selection unless a component needs the full cutoff.
+        embedding_output
+            Select "descriptor", "atomic_feature" or "all" to return
+            embeddings at their native precision instead of predictions.
+        grid
+            Query positions with shape (nf, ngrid, 3) or (nf, 3 * ngrid).
+        """
+        nf, nloc = atype.shape
+        if grid is not None:
+            if not self.has_grid():
+                raise ValueError("The model does not accept grid queries.")
+            if spin is not None:
+                raise ValueError("Grid queries cannot use spin.")
+            coord, box, grid = grid_input_coordinates(coord, box, grid, aparam)
+            coord, atype = prepare_grid(coord, atype, grid, self.get_ntypes() - 1)
+        coord, box, fparam, aparam, charge_spin, spin, input_prec = (
+            self._input_type_cast(coord, box, fparam, aparam, charge_spin, spin)
+        )
+        atomic = self.atomic_model
+        if spin is not None and atomic.requires_complete_frames():
+            raise ValueError("Molecular frames do not support spin.")
+        bounded = neighbor_graph_method is None and model_uses_bounded_neighbors(self)
+        graph, types, index = build_batch_graph(
+            atomic,
+            coord,
+            atype,
+            box,
+            bounded_neighbors=bounded,
+            method=neighbor_graph_method,
+            neighbor_list=neighbor_list,
+            n_sources=nloc if grid is not None else None,
+        )
+        aparam, spin, topologies = prepare_graph_fields(
+            atomic,
+            graph,
+            types,
+            index,
+            coord,
+            box,
+            aparam,
+            spin,
+            embedding_output=embedding_output,
+        )
+        result = self.forward_common_atomic_graph(
+            graph,
+            types,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+            spin=spin,
+            topologies=topologies,
+            embedding_output=embedding_output,
+        )
+        if embedding_output is not None:
+            return restore_model_output(
+                result,
+                {},
+                index,
+                nf,
+                nloc,
+                extra_nodes=("descriptor", "atomic_feature"),
+                grid=grid,
+            )
+        result = restore_model_output(
+            result, self.model_output_def(), index, nf, nloc, grid=grid
+        )
+        return self._output_type_cast(result, input_prec)
+
+    def forward_common_atomic_graph(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        fparam: Array | None = None,
+        aparam: Array | None = None,
+        comm_dict: dict | None = None,
+        charge_spin: Array | None = None,
+        spin: Array | None = None,
+        topologies: dict[str, Any] | None = None,
+        *,
+        embedding_output: str | None = None,
+    ) -> dict[str, Array | None]:
+        """Evaluate a prepared graph at model precision and reduce owned sites."""
+        if embedding_output is not None:
+            return self.atomic_model.forward_common_embedding_graph(
+                graph,
+                atype,
+                fparam=fparam,
+                aparam=aparam,
+                charge_spin=charge_spin,
+                output=embedding_output,
+            )
+        predictions = self.atomic_model(
+            graph,
+            atype,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+            spin=spin,
+            comm_dict=comm_dict,
+            topologies=topologies,
+        )
+        return fit_output_to_model_output_graph(
+            predictions, self.atomic_output_def(), graph
+        )

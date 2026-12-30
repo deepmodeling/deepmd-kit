@@ -28,6 +28,7 @@ from .....cases.data.cluster import (
 )
 from .....cases.models.dpa4 import (
     jitter_zero_arrays,
+    nio_model_config,
 )
 
 
@@ -122,6 +123,7 @@ def test_call_graph_matches_dense() -> None:
     coord, atype, nlist = make_inputs(seed=7)
     nf, nloc = atype.shape
     expected = dd.call(coord.reshape(nf, -1), atype, nlist)[0]
+    np.testing.assert_allclose(expected, _GOLDEN_CALL_DENSE_A, rtol=1e-10, atol=1e-12)
     for seed in (None, 31):
         actual = _run_graph(dd, coord, atype, nlist, permute_seed=seed)
         assert actual.shape == (nf * nloc, dd.get_dim_out())
@@ -154,11 +156,19 @@ def test_capability_flags() -> None:
     dd = make_descriptor()
     assert dd.requires_full_neighbor_list()
     assert dd.uses_graph_lower() is True
-    assert dd.uses_compact_edge_pairs() is False
     assert dd.graph_type_embedding_table() is None
     with pytest.raises(NotImplementedError, match="full neighbor list"):
         dd.disable_graph_lower()
     assert dd.uses_graph_lower()
+    for count, seed, exchange in (
+        (0, True, False),
+        (1, False, False),
+        (1, True, True),
+        (2, False, True),
+    ):
+        descriptor = make_descriptor(n_blocks=count, use_env_seed=seed)
+        assert descriptor.has_message_passing() is exchange
+        assert descriptor.has_message_passing_across_ranks() is exchange
 
 
 def test_supports_native_spin_capability_gate() -> None:
@@ -176,52 +186,6 @@ def test_supports_native_spin_capability_gate() -> None:
     dpa4_model = DPAtomicModel(dd, ft, type_map=["A", "B", "C"])
     assert dpa4_model.supports_native_spin() is True
     assert dpa4_model.supports_charge_spin is True
-
-
-def test_dpa4_ener_fitting_call_graph_matches_dense() -> None:
-    # The inherited flat-N call_graph must be bit-identical to the dense
-    # call for the custom GLU fitting nets.
-    rng = np.random.default_rng(11)
-    ntypes, nf, nloc, nd = 3, 2, 6, 16
-    ft = SeZMEnergyFittingNet(
-        ntypes=ntypes,
-        dim_descrpt=nd,
-        neuron=[24, 24],
-        precision="float64",
-        seed=5,
-    )
-    dd = rng.standard_normal((nf, nloc, nd))
-    atype = rng.integers(0, ntypes, size=(nf, nloc))
-    ref = np.asarray(ft(dd, atype)["energy"])
-    got = np.asarray(
-        ft.call_graph(dd.reshape(nf * nloc, nd), atype.reshape(-1))["energy"]
-    )
-    np.testing.assert_allclose(got.reshape(ref.shape), ref, rtol=1e-12, atol=1e-14)
-
-
-def test_output_stat_graph_wrapper_flattens_aparam() -> None:
-    """The output-stat graph route passes atomic parameters on the flat node axis."""
-    descriptor = make_descriptor()
-    fitting = SeZMEnergyFittingNet(
-        ntypes=3,
-        dim_descrpt=descriptor.get_dim_out(),
-        neuron=[16],
-        numb_aparam=2,
-        precision="float64",
-        seed=5,
-    )
-    model = DPAtomicModel(descriptor, fitting, type_map=["A", "B", "C"])
-    coord, atype, _ = make_inputs(seed=7)
-    aparam = np.random.default_rng(17).normal(size=(*atype.shape, 2))
-
-    output = model._get_forward_wrapper_func()(
-        coord,
-        atype,
-        box=None,
-        aparam=aparam,
-    )
-
-    assert output["energy"].shape == (*atype.shape, 1)
 
 
 def make_bridging_descriptor() -> DescrptDPA4:
@@ -317,24 +281,9 @@ def test_charge_spin_model_routes_through_graph_lower() -> None:
         DefaultNeighborList,
     )
 
-    config = {
-        "type_map": ["Ni", "O"],
-        "descriptor": {
-            "type": "dpa4",
-            "rcut": 4.0,
-            "sel": 8,
-            "channels": 16,
-            "n_radial": 8,
-            "lmax": 2,
-            "mmax": 1,
-            "n_blocks": 2,
-            "precision": "float64",
-            "seed": 7,
-            "random_gamma": False,
-            "add_chg_spin_ebd": True,
-        },
-        "fitting_net": {"type": "dpa4_ener", "neuron": [8, 8]},
-    }
+    config = nio_model_config()
+    config["descriptor"]["add_chg_spin_ebd"] = True
+    del config["fitting_net"]["precision"], config["fitting_net"]["seed"]
     model = get_model(config)
     data = model.serialize()
     data = jitter_zero_arrays(data, np.random.default_rng(17))
@@ -371,8 +320,9 @@ def test_charge_spin_model_routes_through_graph_lower() -> None:
         model(coord, atype, box, neighbor_list=DefaultNeighborList())
 
 
-# Independent reference values for local edges and periodic images. The
-# residuals are nonzero so that missing edges and invalid owners affect them.
+# The regression arrays in cc6ee7a1b were evaluated by the dense DPA4 call
+# on make_message_sensitive_descriptor(). The local cluster uses seed 7
+# and the periodic cell uses seed 3 with explicit image ownership.
 _GOLDEN_CALL_DENSE_A = np.array(
     [
         -0.08188957220398312,
@@ -640,16 +590,9 @@ _GOLDEN_CALL_DENSE_B = np.array(
 ).reshape((1, 4, 16))
 
 
-def test_call_dense_golden() -> None:
-    """Check dense local and periodic calls and the masking of invalid owners."""
-    # Fixture A: mapping=None local indices
+def test_periodic_dense_call() -> None:
+    """Check dense periodic predictions and the masking of invalid owners."""
     descriptor = make_message_sensitive_descriptor()
-    coord, atype, nlist = make_inputs(seed=7)
-    nf, nloc = atype.shape
-    outA = np.asarray(descriptor.call(coord.reshape(nf, -1), atype, nlist)[0])
-    np.testing.assert_allclose(outA, _GOLDEN_CALL_DENSE_A, rtol=1e-10, atol=1e-12)
-
-    # Fixture B: real periodic ghosts + explicit mapping
     box = np.eye(3, dtype=np.float64)[None] * 6.0
     rng = np.random.default_rng(3)
     coord_b = rng.uniform(0.0, 6.0, size=(1, 4, 3))
@@ -695,7 +638,7 @@ def test_dense_call_comm_dict_raises() -> None:
         dd.call(coord.reshape(nf, -1), atype, nlist, comm_dict={"dummy": None})
 
 
-def test_call_graph_comm_dict_reaches_leaf_stub() -> None:
+def test_array_graph_requires_backend_for_exchange() -> None:
     """The graph backend rejects communication at the block exchange."""
     dd = make_descriptor()
     coord, atype, nlist = make_inputs(seed=7)
@@ -712,5 +655,5 @@ def test_call_graph_comm_dict_reaches_leaf_stub() -> None:
             "nghost",
         )
     )
-    with pytest.raises(NotImplementedError, match="dpmodel backend"):
+    with pytest.raises(NotImplementedError, match="PyTorch execution backend"):
         dd.call_graph(graph, atype.reshape(-1), comm_dict=fake_comm)

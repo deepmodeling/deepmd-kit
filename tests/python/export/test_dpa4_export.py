@@ -11,7 +11,6 @@ from __future__ import (
 )
 
 import copy
-import json
 import os
 import zipfile
 from typing import (
@@ -25,9 +24,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.output_def import (
-    translate_output,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -37,7 +33,16 @@ from deepmd.execution.bindings.models import (
 from deepmd.execution.bindings.state import (
     ModelState,
 )
+from deepmd.execution.programs.archive import (
+    read_archive,
+)
+from deepmd.execution.programs.contract import (
+    resolve_canonical_lower,
+)
 from deepmd.execution.runtime import env as _env
+from deepmd.execution.runtime.device import (
+    is_nvidia,
+)
 from deepmd.export.checkpoint import (
     export_checkpoint,
 )
@@ -45,14 +50,26 @@ from deepmd.export.serialization import (
     deserialize_to_file,
 )
 
+from ...cases.data import (
+    nio,
+)
+from ...cases.models.canonical import (
+    _CONFIG,
+    _model,
+)
 from ...cases.models.dpa4 import (
     dpa4_model_config,
     four_atom_spin_inputs,
     jitter_zero_arrays,
 )
 from ...cases.models.native_spin import (
+    COMBINED_CHG_SPIN_CONFIG,
     NATIVE_SPIN_CONFIG,
-    _build_native_spin_model_cpu,
+    build_response_model,
+)
+from ..support.dpa4_parity import (
+    check_inversion,
+    perturb_parameters,
 )
 from .export_helpers import (
     graph_example,
@@ -109,18 +126,7 @@ def test_o3_freeze_roundtrip(
         readout_layers=2,
     )
     model = get_model(config).to("cpu").eval()
-    generator = torch.Generator().manual_seed(547)
-    with torch.no_grad():
-        for parameter in model.parameters():
-            parameter.add_(
-                0.05
-                * torch.randn(
-                    parameter.shape,
-                    generator=generator,
-                    dtype=parameter.dtype,
-                    device="cpu",
-                )
-            )
+    perturb_parameters(model, 547)
     wrapper = ModelState(model, model_params=copy.deepcopy(config))
     checkpoint = tmp_path / "o3.pt"
     output = tmp_path / "o3.pte"
@@ -138,19 +144,17 @@ def test_o3_freeze_roundtrip(
     kwargs = {"spin": spin} if native else {}
     original = potential.eval(coord, None, atype[0], **kwargs)
     inverted = potential.eval(-coord, None, atype[0], **kwargs)
-    for index, key, sign in (
-        (0, "energy", 1),
-        (1, "force", -1),
-        (2, "virial", 1),
-    ):
+    keys = ("energy", "force", "virial")
+    check_inversion(
+        {key: torch.from_numpy(original[i]) for i, key in enumerate(keys)},
+        {key: torch.from_numpy(inverted[i]) for i, key in enumerate(keys)},
+    )
+    for index, key in enumerate(keys):
         np.testing.assert_allclose(
             original[index].reshape(-1),
             reference[key].detach().numpy().reshape(-1),
             atol=2e-9,
             rtol=2e-9,
-        )
-        np.testing.assert_allclose(
-            inverted[index], sign * original[index], atol=2e-9, rtol=2e-9
         )
     if native:
         assert reference["force_mag"].abs().max() > 1e-8
@@ -202,12 +206,10 @@ def test_block_cutoff_freeze_roundtrip(
     export_checkpoint(
         str(checkpoint), str(archive), lower_kind="graph", with_comm=False
     )
-    with zipfile.ZipFile(archive) as package:
-        metadata = json.loads(package.read("model/extra/metadata.json"))
-        assert metadata["rcut"] == max(cutoffs)
-        assert metadata["lower_input_kind"] == "graph"
-        definition = json.loads(package.read("model/extra/model_def_script.json"))
-        assert definition["descriptor"]["rcut"] == cutoffs
+    records = read_archive(str(archive))
+    assert records.metadata["rcut"] == max(cutoffs)
+    assert records.metadata["lower_input_kind"] == "graph"
+    assert records.model_def_script["descriptor"]["rcut"] == cutoffs
     potential = DeepPot(str(archive))
     coord = np.array(
         [[[0, 0, 0], [1.2, 0.3, 0.2], [3.2, 0.2, 0.4], [5.1, 0.3, 0.5]]],
@@ -227,36 +229,40 @@ def test_block_cutoff_freeze_roundtrip(
             )
 
 
-@pytest.mark.cpu_ci
-def test_graph_export_sort_compaction_large_axis(tmp_path: Path) -> None:
-    """Sort profitability cannot cap a subsequent compact graph axis at int16."""
-    from deepmd.execution.programs.compat import (
-        patch_inductor_stable_sort_fallback,
+def test_compact_canonical_eligibility(
+    monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
+) -> None:
+    """Only unbounded FP32 models without parameters or excluded pairs are eligible."""
+    from deepmd.execution.programs import (
+        contract,
     )
 
-    class SortedCompact(torch.nn.Module):
-        def forward(self, values: torch.Tensor) -> tuple[torch.Tensor]:
-            order = torch.argsort(values[:, 0], stable=True)
-            ordered = values.index_select(0, order)
-            indices = torch.nonzero(ordered[:, 1] > 0).flatten()
-            compact = ordered.index_select(0, indices)
-            return (compact.square().sum().reshape(1),)
+    monkeypatch.setattr(contract, "supports_exchange", lambda device, *, compact: True)
+    for variant in ("plain", "spin", "zbl"):
+        model = _model(variant)
+        assert resolve_canonical_lower(model, device=nvidia_target).evaluator == "graph"
+        assert (
+            resolve_canonical_lower(model, device=torch.device("cpu")).evaluator is None
+        )
+    for region, key, value in (
+        ("fitting_net", "numb_fparam", 2),
+        ("fitting_net", "numb_aparam", 2),
+        ("descriptor", "precision", "float64"),
+        (None, "pair_exclude_types", [[0, 1]]),
+    ):
+        config = copy.deepcopy(_CONFIG)
+        (config if region is None else config[region])[key] = value
+        assert (
+            resolve_canonical_lower(get_model(config), device=nvidia_target).evaluator
+            is None
+        )
 
-    module = SortedCompact()
-    sample = torch.ones((31, 2))
-    patch_inductor_stable_sort_fallback()
-    exported = torch.export.export(
-        module, (sample,), dynamic_shapes=({0: torch.export.Dim("edges", min=2)},)
+    monkeypatch.setattr(contract, "supports_exchange", lambda device, *, compact: False)
+    message_passing = _model("plain")
+    assert message_passing.atomic_model.has_message_passing_across_ranks()
+    assert (
+        resolve_canonical_lower(message_passing, device=nvidia_target).evaluator is None
     )
-    package = torch._inductor.aoti_compile_and_package(
-        exported,
-        package_path=str(tmp_path / "compact.pt2"),
-        inductor_configs={"triton.persistent_reductions": False},
-    )
-    loaded = torch._inductor.aoti_load_package(package)
-    for size in (17, 40_000):
-        values = torch.ones((size, 2))
-        torch.testing.assert_close(loaded(values)[0], module(values)[0])
 
 
 # The single-frame sample keeps both N and the CSR length N + 1 distinct
@@ -272,7 +278,10 @@ def test_dpa4_cuda_aoti_trace_sample(
     config = dpa4_model_config()
     config["descriptor"].update(kmax=0, precision="float32")
     config["fitting_net"]["precision"] = "float32"
-    # The trace is intercepted before any border operator is used.
+    # Exercise the symbolic inputs independently of the host build.
+    monkeypatch.setattr(
+        "deepmd.export.metadata.supports_exchange", lambda device, *, compact: True
+    )
     monkeypatch.setattr(
         "deepmd.execution.geometry.communication.ensure_comm_registered", lambda: None
     )
@@ -303,10 +312,11 @@ def test_dpa4_cuda_aoti_trace_sample(
 
 
 @pytest.mark.parametrize(
-    ("device", "env_exp"), [("cpu", None), ("cuda", None), ("cuda", 5)]
+    ("backend", "env_exp"),
+    [("cpu", None), ("cuda", None), ("cuda", 5), ("triton", None)],
 )
-def test_dpa4_fp32_export_matches_eager(
-    monkeypatch: pytest.MonkeyPatch, device: str, env_exp: int | None
+def test_dpa4_export_matches_eager(
+    monkeypatch: pytest.MonkeyPatch, backend: str, env_exp: int | None
 ) -> None:
     """Select operators for the target and replay dynamic graphs against eager CPU."""
     from deepmd.execution.kernels.dispatch import (
@@ -314,26 +324,36 @@ def test_dpa4_fp32_export_matches_eager(
         operator_available,
     )
 
+    triton = backend == "triton"
+    device = "cuda" if triton else backend
+    if device == "cuda" and not (is_nvidia(_env.DEVICE) and torch.cuda.is_available()):
+        pytest.skip("requires an NVIDIA GPU")
     monkeypatch.setattr(_env, "DEVICE", torch.device(device))
     required_ops = (*CUDA_ONLY_OPS, "edge_force_virial")
-    if device == "cuda":
-        if not torch.cuda.is_available():
-            pytest.skip("CUDA is required")
-        if not all(operator_available(op) for op in required_ops):
-            pytest.skip("The DPA4 CUDA operator set is incomplete")
+    if triton:
+        from deepmd.execution.kernels.graph.gpu.nv.triton_force import (
+            FORCE_ASSEMBLY_TRITON_AVAILABLE,
+        )
 
-    monkeypatch.setenv("DP_TRITON_INFER", "2" if device == "cpu" else "0")
-    monkeypatch.setenv("DP_CUDA_INFER", "1")
+        if not FORCE_ASSEMBLY_TRITON_AVAILABLE:
+            pytest.skip("Triton force assembly is unavailable")
+    elif backend == "cuda":
+        assert all(operator_available(op) for op in required_ops)
+
+    levels = {"cpu": ("2", "1"), "cuda": ("0", "1"), "triton": ("1", "0")}
+    triton_level, cuda_level = levels[backend]
+    monkeypatch.setenv("DP_TRITON_INFER", triton_level)
+    monkeypatch.setenv("DP_CUDA_INFER", cuda_level)
     monkeypatch.setenv("DP_CUTILE_INFER", "0")
     monkeypatch.setenv("DP_CUTE_INFER", "0")
     cpu = torch.device("cpu")
     config = dpa4_model_config()
-    config["descriptor"].update(precision="float32", channels=32, env_exp=env_exp)
-    config["fitting_net"]["precision"] = "float32"
-    # Nonzero residual projections make forces sensitive to the edge set.
+    if not triton:
+        config["descriptor"].update(precision="float32", channels=32, env_exp=env_exp)
+        config["fitting_net"]["precision"] = "float32"
     with kernel_target(cpu):
         record = jitter_zero_arrays(
-            get_model(config).serialize(), np.random.default_rng(103)
+            get_model(config).serialize(), np.random.default_rng(105 if triton else 103)
         )
         model = BaseModel.deserialize(record).to(cpu).eval()
 
@@ -344,7 +364,9 @@ def test_dpa4_fp32_export_matches_eager(
         do_atomic_virial=True,
     )
     targets = {str(node.target) for node in lower.program.graph.nodes}
-    if device == "cuda":
+    if triton:
+        assert any("sezm_triton.edge_force_assembly" in target for target in targets)
+    elif backend == "cuda":
         assert {f"deepmd.{op}.default" for op in required_ops} <= targets
     else:
         assert not any(op in name for op in CUDA_ONLY_OPS for name in targets)
@@ -355,61 +377,17 @@ def test_dpa4_fp32_export_matches_eager(
             model, nframes=1, nloc=nloc, dtype=torch.float64, device=cpu
         )
         with kernel_target(cpu):
-            eager = graph_from_sample(sample).evaluate(
-                model, {}, internal=True, do_atomic_virial=True
+            reference = graph_from_sample(sample).evaluate(
+                model, {}, do_atomic_virial=True
             )
-        reference = translate_output(
-            model.model_output_def(), eager, model.output_kind, do_atomic_virial=True
-        )
         assert reference["force"].abs().max() > 1e-6
         output = exported(*_to_artifact_device(*sample.args))
         assert all(value.device.type == device for value in output.values())
         actual = {key: value.cpu() for key, value in output.items()}
         assert all(torch.isfinite(value).all() for value in actual.values())
-        torch.testing.assert_close(actual, reference, rtol=1e-4, atol=1e-5)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_dpa4_triton_force_assembly_survives_cpu_trace(monkeypatch) -> None:
-    """A Triton-only CUDA target keeps force assembly through the CPU trace."""
-    from deepmd.execution.kernels.graph.gpu.nv.triton_force import (
-        FORCE_ASSEMBLY_TRITON_AVAILABLE,
-    )
-
-    if not FORCE_ASSEMBLY_TRITON_AVAILABLE:
-        pytest.skip("Triton force assembly is unavailable")
-
-    monkeypatch.setenv("DP_TRITON_INFER", "1")
-    monkeypatch.setenv("DP_CUDA_INFER", "0")
-    monkeypatch.setenv("DP_CUTILE_INFER", "0")
-    monkeypatch.setenv("DP_CUTE_INFER", "0")
-    monkeypatch.setattr(_env, "DEVICE", torch.device("cpu"))
-    model = get_model(dpa4_model_config()).to("cpu").eval()
-    data = {"model": model.serialize()}
-    data["model"] = jitter_zero_arrays(data["model"], np.random.default_rng(105))
-
-    monkeypatch.setattr(_env, "DEVICE", torch.device("cuda"))
-    lower = trace_model(
-        data,
-        lower_kind="graph",
-        aoti=True,
-        do_atomic_virial=True,
-    )
-    targets = {str(node.target) for node in lower.program.graph_module.graph.nodes}
-    assert any("sezm_triton.edge_force_assembly" in target for target in targets)
-
-    sample = graph_example(
-        model,
-        nframes=1,
-        nloc=6,
-        dtype=torch.float64,
-        device=torch.device("cuda"),
-    )
-    output = lower.program.module()(*sample.args)
-    assert all(
-        value is None or bool(torch.isfinite(value).all()) for value in output.values()
-    )
-    assert torch.max(torch.abs(output["force"])).item() > 1e-6
+        assert actual["force"].abs().max() > 1e-6
+        rtol, atol = (1e-10, 1e-10) if triton else (1e-4, 1e-5)
+        torch.testing.assert_close(actual, reference, rtol=rtol, atol=atol)
 
 
 @pytest.mark.skipif(
@@ -433,7 +411,7 @@ def test_dpa4_freeze_to_pt2(tmp_path: Path) -> None:
 
     with zipfile.ZipFile(pt2_path) as archive:
         assert "model/data/deepmd/forward_lower_with_comm.pt2" in archive.namelist()
-        meta = json.loads(archive.read("model/extra/metadata.json"))
+    meta = read_archive(pt2_path).metadata
     assert meta["has_comm_artifact"] is True
     assert meta["has_message_passing"] is True
     assert meta["type_map"] == model.get_type_map()
@@ -452,15 +430,7 @@ def test_dpa4_freeze_to_pt2(tmp_path: Path) -> None:
     )
     inputs = sample.named()
     assert inputs["edge_mask"].sum() > inputs["atype"].numel() * sum(meta["sel"])
-    eager_internal = graph_from_sample(sample).evaluate(
-        model, {}, internal=True, do_atomic_virial=True
-    )
-    eager_out = translate_output(
-        model.model_output_def(),
-        eager_internal,
-        model.output_kind,
-        do_atomic_virial=True,
-    )
+    eager_out = graph_from_sample(sample).evaluate(model, {}, do_atomic_virial=True)
     regular = aoti_load_package(pt2_path)
     artifact_out = regular(*_to_artifact_device(*sample.args))
     for key in ("energy", "force", "virial"):
@@ -476,7 +446,7 @@ def test_dpa4_freeze_to_pt2(tmp_path: Path) -> None:
 @pytest.mark.parametrize("native", [False, True])
 def test_dpa4_nlist_deserialize_rejected(tmp_path: Path, native: bool) -> None:
     """Selection by neighbor count would truncate both DPA4 neighborhoods."""
-    model = _build_native_spin_model_cpu() if native else get_model(dpa4_model_config())
+    model = build_response_model() if native else get_model(dpa4_model_config())
     output = tmp_path / "nlist.pte"
     with pytest.raises(ValueError, match="requires all neighbors within the cutoff"):
         deserialize_to_file(
@@ -507,32 +477,29 @@ def test_dpa4_freeze_lower_selection(tmp_path: Path, bridging: str) -> None:
         export_checkpoint(model=str(ckpt), output=str(output), lower_kind="nlist")
 
 
-_SPIN_EVAL_NATOMS = 6
-_SPIN_EVAL_ATYPES = np.array([0, 0, 0, 1, 1, 1], dtype=np.int32)  # Ni,Ni,Ni,O,O,O
-_SPIN_EVAL_COORDS = np.array(
-    [
-        [1.0, 1.0, 1.0],
-        [3.2, 1.4, 1.1],
-        [1.3, 1.8, 1.0],
-        [0.4, 1.2, 1.6],
-        [3.6, 2.0, 1.3],
-        [3.4, 0.7, 1.7],
-    ],
-    dtype=np.float64,
-).reshape(1, _SPIN_EVAL_NATOMS, 3)
-_SPIN_EVAL_CELL = (np.eye(3, dtype=np.float64) * 6.0).reshape(1, 9)
-# Nonzero input moments on type 1 test whether the descriptor masks non-spin sites.
-_SPIN_EVAL_SPINS = np.array(
-    [
-        [0.11, 0.05, -0.02],
-        [-0.07, 0.09, 0.03],
-        [0.02, -0.06, 0.08],
-        [0.01, -0.01, 0.02],
-        [-0.02, 0.03, -0.01],
-        [0.015, 0.02, -0.03],
-    ],
-    dtype=np.float64,
-).reshape(1, _SPIN_EVAL_NATOMS, 3)
+def _nio_reference(
+    model: torch.nn.Module, charge_spin: np.ndarray | None = None
+) -> dict[str, torch.Tensor]:
+    return model(
+        torch.from_numpy(nio.COORDS),
+        torch.tensor(nio.ATYPES, dtype=torch.int64).reshape(1, nio.NATOMS),
+        torch.from_numpy(nio.SPINS),
+        box=torch.from_numpy(nio.CELL),
+        charge_spin=None if charge_spin is None else torch.from_numpy(charge_spin),
+    )
+
+
+def _check_spin_outputs(actual: tuple, expected: dict[str, torch.Tensor]) -> None:
+    for key, values in zip(
+        ("energy", "force", "virial", "force_mag"), actual, strict=True
+    ):
+        np.testing.assert_allclose(
+            values.reshape(-1),
+            expected[key].detach().numpy().reshape(-1),
+            rtol=1e-10,
+            atol=1e-10,
+            err_msg=key,
+        )
 
 
 @pytest.mark.skipif(
@@ -545,16 +512,9 @@ def test_deep_eval_graph_spin_parity(tmp_path: Path) -> None:
         DeepPot,
     )
 
-    model = _build_native_spin_model_cpu()
+    model = build_response_model()
 
-    coord_t = torch.tensor(_SPIN_EVAL_COORDS, dtype=torch.float64)
-    atype_t = torch.tensor(
-        _SPIN_EVAL_ATYPES.reshape(1, _SPIN_EVAL_NATOMS), dtype=torch.int64
-    )
-    spin_t = torch.tensor(_SPIN_EVAL_SPINS, dtype=torch.float64)
-    box_t = torch.tensor(_SPIN_EVAL_CELL, dtype=torch.float64)
-    ref = model.forward(coord_t, atype_t, spin_t, box=box_t)
-
+    ref = _nio_reference(model)
     assert ref["force_mag"].abs().max() > 1e-6
 
     wrapper = ModelState(model, model_params=copy.deepcopy(NATIVE_SPIN_CONFIG))
@@ -564,8 +524,8 @@ def test_deep_eval_graph_spin_parity(tmp_path: Path) -> None:
     export_checkpoint(model=str(checkpoint), output=str(output))
     model_file = output.with_suffix(".pt2")
     with zipfile.ZipFile(model_file) as archive:
-        md = json.loads(archive.read("model/extra/metadata.json"))
         assert "model/data/deepmd/forward_lower_with_comm.pt2" not in archive.namelist()
+    md = read_archive(str(model_file)).metadata
     assert md["type_map"] == NATIVE_SPIN_CONFIG["type_map"]
     assert md["lower_input_kind"] == "graph"
     assert md["is_spin"] is True
@@ -583,11 +543,11 @@ def test_deep_eval_graph_spin_parity(tmp_path: Path) -> None:
     dp = DeepPot(str(model_file), auto_batch_size=False)
     assert dp.has_spin
     e, f, v, fm, mm = dp.eval(
-        _SPIN_EVAL_COORDS,
-        _SPIN_EVAL_CELL,
-        _SPIN_EVAL_ATYPES,
+        nio.COORDS,
+        nio.CELL,
+        nio.ATYPES,
         atomic=False,
-        spin=_SPIN_EVAL_SPINS,
+        spin=nio.SPINS,
     )
 
     # Public DeepPot contract: mask_mag marks spin-active atoms
@@ -597,30 +557,21 @@ def test_deep_eval_graph_spin_parity(tmp_path: Path) -> None:
         np.array([True, True, True, False, False, False]),
         err_msg="mask_mag",
     )
-    for key, actual in zip(
-        ("energy", "force", "virial", "force_mag"), (e, f, v, fm), strict=True
-    ):
-        np.testing.assert_allclose(
-            actual.reshape(-1),
-            ref[key].detach().numpy().reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
-            err_msg=key,
-        )
+    _check_spin_outputs((e, f, v, fm), ref)
 
     # Distinct geometries and spins expose cross-frame indexing errors.
-    coords = np.concatenate([_SPIN_EVAL_COORDS, _SPIN_EVAL_COORDS * 1.06])
-    cells = np.concatenate([_SPIN_EVAL_CELL, _SPIN_EVAL_CELL * 1.06])
-    spins = np.concatenate([_SPIN_EVAL_SPINS, _SPIN_EVAL_SPINS * 0.8])
+    coords = np.concatenate([nio.COORDS, nio.COORDS * 1.06])
+    cells = np.concatenate([nio.CELL, nio.CELL * 1.06])
+    spins = np.concatenate([nio.SPINS, nio.SPINS * 0.8])
     counts = []
     for i in range(2):
         graph, _ = dp.session.graph.inputs.search.full_graph(
-            coords[i : i + 1], cells[i : i + 1], _SPIN_EVAL_ATYPES, canonical=False
+            coords[i : i + 1], cells[i : i + 1], nio.ATYPES, canonical=False
         )
         counts.append(int(graph.edge_mask.sum()))
     assert counts[0] != counts[1]
-    batch = dp.eval(coords, cells, _SPIN_EVAL_ATYPES, spin=spins)
-    second = dp.eval(coords[1:], cells[1:], _SPIN_EVAL_ATYPES, spin=spins[1:])
+    batch = dp.eval(coords, cells, nio.ATYPES, spin=spins)
+    second = dp.eval(coords[1:], cells[1:], nio.ATYPES, spin=spins[1:])
     for actual, first_frame, second_frame in zip(
         batch, (e, f, v, fm, mm), second, strict=True
     ):
@@ -635,26 +586,12 @@ def test_deep_eval_graph_spin_parity(tmp_path: Path) -> None:
 )
 def test_native_spin_chg_spin_graph_freeze(tmp_path: Path) -> None:
     """Charge-spin conditioning stays live in the deployed native-spin program."""
-    from deepmd.execution.descriptors.dpa4 import (
-        DescrptDPA4,
-    )
-
-    from ...cases.models.native_spin import (
-        COMBINED_CHG_SPIN_CONFIG,
-    )
-
-    cpu = torch.device("cpu")
-    model = get_model(copy.deepcopy(COMBINED_CHG_SPIN_CONFIG))
-    ds = model.atomic_model.descriptor
-    jittered = jitter_zero_arrays(ds.serialize(), np.random.default_rng(21))
-    model.atomic_model.descriptor = DescrptDPA4.deserialize(jittered).to(cpu)
-    model = model.to(cpu).eval()
+    model = build_response_model(COMBINED_CHG_SPIN_CONFIG)
     data = {"model": model.serialize()}
     model_file = tmp_path / "dpa4_spin_chg_graph.pt2"
     deserialize_to_file(str(model_file), data, lower_kind="graph")
 
-    with zipfile.ZipFile(model_file) as z:
-        md = json.loads(z.read("model/extra/metadata.json").decode("utf-8"))
+    md = read_archive(str(model_file)).metadata
     assert md["is_spin"] is True
     assert md["lower_input_kind"] == "graph"
     assert md["has_chg_spin_ebd"] is True
@@ -668,47 +605,23 @@ def test_native_spin_chg_spin_graph_freeze(tmp_path: Path) -> None:
     dp = DeepPot(str(model_file))
     assert dp.has_spin
     cs1 = np.array([[1.0, 2.0]])
-    e1, f1, _v1, fm1, _mm1 = dp.eval(
-        _SPIN_EVAL_COORDS,
-        _SPIN_EVAL_CELL,
-        _SPIN_EVAL_ATYPES,
+    e1, f1, v1, fm1, _mm1 = dp.eval(
+        nio.COORDS,
+        nio.CELL,
+        nio.ATYPES,
         atomic=False,
-        spin=_SPIN_EVAL_SPINS,
+        spin=nio.SPINS,
         charge_spin=cs1,
     )
     e0, _f0, _v0, _fm0, _mm0 = dp.eval(
-        _SPIN_EVAL_COORDS,
-        _SPIN_EVAL_CELL,
-        _SPIN_EVAL_ATYPES,
+        nio.COORDS,
+        nio.CELL,
+        nio.ATYPES,
         atomic=False,
-        spin=_SPIN_EVAL_SPINS,
+        spin=nio.SPINS,
         charge_spin=np.array([[0.0, 0.0]]),
     )
     de = float(np.abs(np.asarray(e1) - np.asarray(e0)).max())
     assert de > 1e-10, f"charge_spin slot dead through the artifact: {de:.3e}"
 
-    coord_t = torch.tensor(_SPIN_EVAL_COORDS, dtype=torch.float64).reshape(1, -1, 3)
-    atype_t = torch.tensor(_SPIN_EVAL_ATYPES, dtype=torch.int64).reshape(1, -1)
-    box_t = torch.tensor(_SPIN_EVAL_CELL, dtype=torch.float64).reshape(1, 9)
-    spin_t = torch.tensor(_SPIN_EVAL_SPINS, dtype=torch.float64).reshape(1, -1, 3)
-    ref = model.forward(
-        coord_t,
-        atype_t,
-        spin_t,
-        box=box_t,
-        charge_spin=torch.tensor(cs1, dtype=torch.float64),
-    )
-    np.testing.assert_allclose(
-        np.asarray(e1).reshape(-1),
-        ref["energy"].detach().numpy().reshape(-1),
-        rtol=1e-10,
-        atol=1e-10,
-        err_msg="combined energy vs eager",
-    )
-    np.testing.assert_allclose(
-        np.asarray(fm1).reshape(-1),
-        ref["force_mag"].detach().numpy().reshape(-1),
-        rtol=1e-10,
-        atol=1e-10,
-        err_msg="combined force_mag vs eager",
-    )
+    _check_spin_outputs((e1, f1, v1, fm1), _nio_reference(model, cs1))

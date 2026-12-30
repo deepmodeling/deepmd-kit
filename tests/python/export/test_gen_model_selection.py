@@ -1,122 +1,97 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Check fixture selection without compiling CUDA-only inference operators."""
+"""Deployment fixture selection and native reference values."""
 
 from pathlib import (
     Path,
 )
 
+import numpy as np
 import pytest
 
+from ...cases.deployment.expected import (
+    read_expected_ref,
+)
+from ...cases.deployment.generators import (
+    gen_dpa4c_long_range,
+    gen_spin,
+)
+from ...cases.deployment.generators.gen_common import (
+    _inference_reference,
+)
 
-@pytest.fixture
-def generator(monkeypatch, tmp_path):
+_DPA3 = ("deeppot_dpa3_spin.pt2", "deeppot_dpa3_spin_mpi.pt2")
+_BASE = "deeppot_dpa_spin.pt2"
+
+
+def test_spin_artifacts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Separate exports deliver the expected archives and native reference data."""
     pytest.importorskip("torch")
-    monkeypatch.setenv("DEEPMD_TEST_MODEL_DIR", str(tmp_path))
-    from deepmd.execution.programs import (
-        capabilities,
+    from deepmd import (
+        infer,
+    )
+    from deepmd.execution.bindings.records import (
+        deserialize_export_model,
+    )
+    from deepmd.execution.programs.archive import (
+        archive_extra_files,
+        read_archive,
+        write_pt2_entries,
     )
     from deepmd.export import (
         serialization,
     )
+    from deepmd.export.metadata import (
+        archive_metadata,
+    )
 
-    from ...cases.deployment.generators import gen_dpa4c_long_range as module
+    # Exercise the production records and the eager evaluation of their
+    # weights. Compiling the native programs belongs to the SDK build.
+    def export(path: str, record: dict, *, do_atomic_virial: bool) -> None:
+        assert not Path(path).exists()
+        metadata = archive_metadata(deserialize_export_model(record))
+        metadata["do_atomic_virial"] = do_atomic_virial
+        files, _ = archive_extra_files(record, metadata)
+        write_pt2_entries(path, files, {})
 
-    calls = {"graph": [], "compressed": [], "mesh": [], "metadata": [], "reference": []}
-    monkeypatch.setattr(module, "prepare_runtime", lambda: None)
-    monkeypatch.setattr(module, "_model_dict", lambda cfg: {"config": cfg})
-    monkeypatch.setattr(capabilities, "mesh_freeze_supported", lambda: True)
+    potential = infer.DeepPot
+    monkeypatch.setenv("DEEPMD_TEST_MODEL_DIR", str(tmp_path))
+    monkeypatch.setattr(gen_spin, "prepare_runtime", lambda: None)
+    monkeypatch.setattr(serialization, "deserialize_to_file", export)
     monkeypatch.setattr(
-        serialization,
-        "deserialize_to_file",
-        lambda path, data, **kwargs: calls["graph"].append((path, data, kwargs)),
-    )
-    for name, key in (
-        ("_export_compressed", "compressed"),
-        ("_write_mesh_ref", "mesh"),
-        ("_check_metadata", "metadata"),
-        ("_write_ref", "reference"),
-    ):
-        monkeypatch.setattr(
-            module,
-            name,
-            lambda *args, key=key, **kwargs: calls[key].append(args),
-        )
-    return module, calls
-
-
-@pytest.mark.parametrize("compressed_only", [False, True])
-def test_kokkos_selection_keeps_all_compressed_models(
-    generator, monkeypatch, compressed_only
-):
-    module, calls = generator
-    monkeypatch.setenv("DP_VARIANT", "cuda")
-    module.main(compressed_only=compressed_only)
-    assert [Path(path).name for path, _ in calls["compressed"]] == [
-        "deeppot_dpa4c_long_range_compressed.pt2",
-        "deeppot_dpa4c_long_range_periodic_compressed.pt2",
-        "deeppot_dpa4c_long_range_periodic_bridged_compressed.pt2",
-    ]
-    assert calls["compressed"][0][1] == module.COMPRESSED_CONFIG
-    assert calls["compressed"][1][1] == module._periodic(module.COMPRESSED_CONFIG)
-    assert calls["compressed"][2][1] == {
-        **module._periodic(module.COMPRESSED_CONFIG),
-        "bridging_method": "ZBL",
-    }
-    assert len(calls["graph"]) == (0 if compressed_only else 5)
-    assert len(calls["mesh"]) == (0 if compressed_only else 1)
-    assert len(calls["metadata"]) == (3 if compressed_only else 8)
-    assert len(calls["reference"]) == (3 if compressed_only else 8)
-
-
-@pytest.mark.parametrize("variant", ["cpu", "cuda"])
-def test_graph_and_mesh_fixtures(generator, monkeypatch, variant):
-    module, calls = generator
-    monkeypatch.setenv("DP_VARIANT", variant)
-    module.main(uncompressed_only=variant == "cuda")
-    dpa4 = [
-        (Path(path).name, data["model_def_script"])
-        for path, data, _ in calls["graph"]
-        if data["model_def_script"].get("type") == "dpa4"
-    ]
-    assert [
-        (name, config["long_range"].get("periodic", False)) for name, config in dpa4
-    ] == [
-        ("deeppot_dpa4_long_range.pt2", False),
-        ("deeppot_dpa4_long_range_periodic.pt2", True),
-    ]
-    assert len(calls["graph"]) == 5
-    assert all(config["descriptor"]["n_blocks"] == 2 for _, config in dpa4)
-    assert len(calls["mesh"]) == 1
-    assert not calls["compressed"]
-    assert all(
-        call[2] == {"do_atomic_virial": True, "lower_kind": "graph"}
-        for call in calls["graph"]
+        infer,
+        "DeepPot",
+        lambda path: potential(read_archive(path).model_record(), device="cpu"),
     )
 
+    gen_spin.main(task="dpa3")
+    assert {path.name for path in tmp_path.iterdir()} == set(_DPA3)
+    gen_spin.main(task="base")
+    assert {path.name for path in tmp_path.glob("*.pt2")} == {_BASE, *_DPA3}
+    for name in (_BASE, *_DPA3):
+        records = read_archive(str(tmp_path / name))
+        assert records.metadata["do_atomic_virial"]
+        assert records.metadata["spin_scheme"] == "deepspin"
+        assert records.metadata["has_comm_artifact"] is (name == _DPA3[1])
 
-def test_compressed_only_rejects_non_cuda_generation(generator, monkeypatch):
-    module, calls = generator
-    monkeypatch.delenv("DP_VARIANT", raising=False)
+    # Compare the values actually written in native atom order with the
+    # independent PBC and isolated-frame predictions.
+    sections = read_expected_ref(tmp_path / "deeppot_dpa_spin.expected")
+    assert set(sections) == {"pbc", "nopbc"}
+    for section, fields in sections.items():
+        expected = _inference_reference()["spin"][section]
+        for field, output in (
+            ("expected_e", "atomic_energy"),
+            ("expected_f", "force"),
+            ("expected_fm", "force_mag"),
+            ("expected_tot_v", "virial"),
+            ("expected_atom_v", "atomic_virial"),
+        ):
+            np.testing.assert_allclose(
+                fields[field], expected[output], rtol=0, atol=1e-10
+            )
+
+
+def test_compressed_fixtures_require_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DP_VARIANT", "cpu")
     with pytest.raises(ValueError, match="requires DP_VARIANT=cuda"):
-        module.main(compressed_only=True)
-    assert not any(calls.values())
-
-
-def test_old_torch_keeps_mesh_reference_and_compressed_periodic_model(
-    generator, monkeypatch
-):
-    module, calls = generator
-    from deepmd.execution.programs import (
-        capabilities,
-    )
-
-    monkeypatch.setenv("DP_VARIANT", "cuda")
-    monkeypatch.setattr(capabilities, "mesh_freeze_supported", lambda: False)
-    module.main()
-    assert [Path(path).name for path, _, _ in calls["graph"]] == [
-        "deeppot_dpa4c_long_range.pt2",
-        "deeppot_dpa4_long_range.pt2",
-    ]
-    assert len(calls["mesh"]) == 1
-    assert len(calls["compressed"]) == 3
-    assert len(calls["reference"]) == 5
+        gen_dpa4c_long_range.main(task="compressed")

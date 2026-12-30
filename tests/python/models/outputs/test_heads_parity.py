@@ -14,10 +14,12 @@ from ...support.model_parity import (
     StandardModelStatTest,
     standard_model_config,
 )
-from ...support.serialization import (
-    INSTALLED_TORCH,
+from ...support.parameterized import (
     parameterized,
     parameterized_cases,
+)
+from ...support.serialization import (
+    INSTALLED_TORCH,
 )
 
 if INSTALLED_TORCH:

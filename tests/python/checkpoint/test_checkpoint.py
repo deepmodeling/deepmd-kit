@@ -40,7 +40,10 @@ def test_property_head_restores_only_omitted_settings(
             "explicit": {
                 "fitting_net": {"type": "property", "distinguish_types": True}
             },
-            "energy": {"fitting_net": {"type": "ener"}},
+            "energy": {
+                "fitting_net": {"type": "ener"},
+                "info": {"fitting_net": {"type": "property"}},
+            },
         },
         "models": [{"fitting_net": {"type": "property"}}],
     }
@@ -54,9 +57,12 @@ def test_property_head_restores_only_omitted_settings(
     branches = selected.script["model_dict"]
     assert branches["explicit"]["fitting_net"]["distinguish_types"] is True
     assert "distinguish_types" not in branches["energy"]["fitting_net"]
+    assert branches["energy"]["info"] == script["model_dict"]["energy"]["info"]
     assert selected.script["models"][0]["fitting_net"]["distinguish_types"] is False
     assert "distinguish_types" not in script["model_dict"]["inline"]["fitting_net"]
-    assert caplog.text.count("missing from a property fitting network") == 1
+    assert len(caplog.records) == 1
+    assert "distinguish_types" in caplog.text
+    assert "share output statistics" in caplog.text
 
 
 def test_checkpoint_defaults_preserve_explicit_config(
@@ -73,8 +79,11 @@ def test_checkpoint_defaults_preserve_explicit_config(
         apply_pt_checkpoint_defaults(model_params, checkpoint_params)
 
     assert model_params["fitting_net"]["distinguish_types"] is False
-    assert "model config and checkpoint" in caplog.text
+    assert len(caplog.records) == 1
+    assert "distinguish_types" in caplog.text
+    assert "share output statistics" in caplog.text
 
+    caplog.clear()
     explicit_params = {
         "fitting_net": {
             "type": "property",
@@ -90,5 +99,8 @@ def test_checkpoint_defaults_preserve_explicit_config(
     # An explicit mode in a weight source does not replace fresh input defaults.
     apply_pt_checkpoint_defaults(checkpoint_params, model_params)
     assert "distinguish_types" not in checkpoint_params["fitting_net"]
+    apply_pt_checkpoint_defaults(checkpoint_params, model_params, restart=True)
+    assert checkpoint_params["fitting_net"]["distinguish_types"] is False
     apply_pt_checkpoint_defaults(explicit_params, model_params, restart=True)
     assert explicit_params["fitting_net"]["distinguish_types"] is True
+    assert not caplog.records

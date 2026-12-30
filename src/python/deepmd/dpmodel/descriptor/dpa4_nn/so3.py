@@ -15,6 +15,7 @@ import math
 from typing import (
     Any,
     ClassVar,
+    Self,
 )
 
 import array_api_compat
@@ -40,13 +41,13 @@ from deepmd.dpmodel.nn.seed import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
 
 from .indexing import (
-    get_so3_dim_of_lmax,
     map_degree_idx,
 )
 from .utils import (
@@ -67,9 +68,40 @@ def _channel_weight(
     return rng.uniform(-bound, bound, size=shape)
 
 
+def mix_degree_channels(x: Any, weight: Any, bias: Any, expand_index: Any) -> Any:
+    """Mix channels independently at each packed spherical coefficient.
+
+    Parameters
+    ----------
+    x
+        Features with shape (N, D, F, Cin).
+    weight
+        Degree-wise channel maps with shape (L, Cin, F, Cout).
+    bias
+        Scalar bias with shape (F, Cout), or None.
+    expand_index
+        Degree of each packed coefficient with shape (D,).
+
+    Returns
+    -------
+    Array
+        Mixed features with shape (N, D, F, Cout).
+    """
+    xp = array_api_compat.array_namespace(x)
+    expanded = xp.take(weight, expand_index, axis=0)
+    out = xp_einsum("ndfi,difo->ndfo", x, expanded)
+    if bias is None:
+        return out
+    scalar = xp.astype(out[:, :1, :, :] + bias[None, None, ...], out.dtype)
+    return xp.concat([scalar, out[:, 1:, :, :]], axis=1)
+
+
 class _AffineMap(NativeOP):
     """Shared affine state with focus folded into the output axis."""
 
+    _record_name: ClassVar[str]
+    _dimensions: ClassVar[tuple[str, ...]]
+    _bias_key: ClassVar[str] = "bias"
     precision: str
     trainable: bool
 
@@ -87,6 +119,35 @@ class _AffineMap(NativeOP):
         if self.bias is not None:
             bias = np.asarray(variables["bias"], dtype=prec)
             set_parameter(self, "bias", bias, trainable=self.trainable)
+
+    def serialize(self) -> dict[str, Any]:
+        """Store the plain affine map before any expert or adapter terms."""
+        variables = {"weight": to_numpy_array(self.weight)}
+        if self.bias is not None:
+            variables["bias"] = to_numpy_array(self.bias)
+        return {
+            "@class": self._record_name,
+            "@version": 1,
+            "config": {
+                **{name: getattr(self, name) for name in self._dimensions},
+                "precision": precision_name(self.precision),
+                self._bias_key: self.bias is not None,
+                "trainable": self.trainable,
+                "seed": None,
+            },
+            "@variables": variables,
+        }
+
+    @classmethod
+    def deserialize(cls, data: dict[str, Any]) -> Self:
+        """Restore the configured affine map and its parameters."""
+        name = data["@class"]
+        if name != cls._record_name:
+            raise ValueError(f"Invalid class for {cls._record_name}: {name}")
+        check_version_compatibility(int(data["@version"]), 1, 1)
+        obj = cls(**data["config"])
+        obj._load_variables(data["@variables"])
+        return obj
 
 
 class FocusLinear(_AffineMap):
@@ -121,6 +182,8 @@ class FocusLinear(_AffineMap):
         Useful for gate projections where small initial logits are desired.
     """
 
+    _record_name = "FocusLinear"
+    _dimensions = ("in_channels", "out_channels", "n_focus")
     expert_cls: ClassVar[type[ExpertFocusLinear]]
 
     def __init__(
@@ -176,41 +239,6 @@ class FocusLinear(_AffineMap):
             out = out + bias[None, ...]
         return out
 
-    def serialize(self) -> dict[str, Any]:
-        """Serialize the FocusLinear to a dict."""
-        variables = {"weight": to_numpy_array(self.weight)}
-        if self.use_bias:
-            variables["bias"] = to_numpy_array(self.bias)
-        return {
-            "@class": "FocusLinear",
-            "@version": 1,
-            "config": {
-                "in_channels": self.in_channels,
-                "out_channels": self.out_channels,
-                "n_focus": self.n_focus,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
-                "bias": self.use_bias,
-                "trainable": self.trainable,
-                "seed": None,
-            },
-            "@variables": variables,
-        }
-
-    @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> FocusLinear:
-        """Deserialize a FocusLinear from a dict."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "FocusLinear":
-            raise ValueError(f"Invalid class for FocusLinear: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
-        obj = cls(**config)
-        obj._load_variables(variables)
-        return obj
-
 
 class ChannelLinear(_AffineMap):
     """
@@ -242,6 +270,8 @@ class ChannelLinear(_AffineMap):
         Useful for gate projections where small initial logits are desired.
     """
 
+    _record_name = "ChannelLinear"
+    _dimensions = ("in_channels", "out_channels")
     expert_cls: ClassVar[type[ExpertChannelLinear]]
 
     def __init__(
@@ -284,48 +314,14 @@ class ChannelLinear(_AffineMap):
             out = out + xp_asarray_nodetach(xp, self.bias[...], device=device)
         return out
 
-    def serialize(self) -> dict[str, Any]:
-        """Serialize the ChannelLinear to a dict."""
-        variables = {"weight": to_numpy_array(self.weight)}
-        if self.use_bias:
-            variables["bias"] = to_numpy_array(self.bias)
-        return {
-            "@class": "ChannelLinear",
-            "@version": 1,
-            "config": {
-                "in_channels": self.in_channels,
-                "out_channels": self.out_channels,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
-                "bias": self.use_bias,
-                "trainable": self.trainable,
-                "seed": None,
-            },
-            "@variables": variables,
-        }
-
-    @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> ChannelLinear:
-        """Deserialize a ChannelLinear from a dict."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "ChannelLinear":
-            raise ValueError(f"Invalid class for ChannelLinear: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
-        obj = cls(**config)
-        obj._load_variables(variables)
-        return obj
-
 
 class SO3Linear(_AffineMap):
     """
     Focus-aware degree-wise linear self-interaction.
 
-    This vectorized implementation avoids Python loops by using ``torch.einsum``
-    and ``index_select``. The key insight is that weights are shared across all
-    ``m`` components within each ``l`` block.
+    For each focus and degree l, all orders m share the same channel map.
+    The map mixes channels independently at each (l, m) and adds the optional
+    bias only at l = 0.
 
     Notes
     -----
@@ -360,6 +356,9 @@ class SO3Linear(_AffineMap):
         trunc-normal fan-in/fan-out init. Use 0.0 for zero initialization.
     """
 
+    _record_name = "SO3Linear"
+    _dimensions = ("lmax", "in_channels", "out_channels", "n_focus")
+    _bias_key = "mlp_bias"
     expert_cls: ClassVar[type[ExpertSO3Linear]]
 
     def __init__(
@@ -381,7 +380,6 @@ class SO3Linear(_AffineMap):
         self.n_focus = int(n_focus)
         self.precision = precision
         self.trainable = bool(trainable)
-        self.ebed_dim = get_so3_dim_of_lmax(self.lmax)
         self.mlp_bias = bool(mlp_bias)
         prec = PRECISION_DICT[self.precision.lower()]
 
@@ -411,6 +409,10 @@ class SO3Linear(_AffineMap):
         # === Step 3. Precompute expand_index for weight lookup ===
         set_buffer(self, "expand_index", map_degree_idx(self.lmax))
 
+    def degree_weights(self) -> Any:
+        """Return the effective channel map for each degree."""
+        return self.weight
+
     def call(self, x: Any) -> Any:
         """
         Parameters
@@ -421,41 +423,22 @@ class SO3Linear(_AffineMap):
         Returns
         -------
         Array
-            Order-wise mixed features with shape (N, D, F, C_out).
+            Projected features with shape (N, D, F, C_out).
         """
         xp = array_api_compat.array_namespace(x)
-        # === Step 1. Expand per-l weights to packed coefficient layout ===
-        # (L, Cin, F*Cout) -> (L, Cin, F, Cout)
+        device = array_api_compat.device(x)
         weight = xp.reshape(
-            xp_asarray_nodetach(
-                xp, self.weight[...], device=array_api_compat.device(x)
-            ),
+            xp_asarray_nodetach(xp, self.degree_weights()[...], device=device),
             (self.lmax + 1, self.in_channels, self.n_focus, self.out_channels),
-        )  # (L, Cin, F, Cout)
-        # (L, Cin, F, Cout) -> (D, Cin, F, Cout)
-        expand_index = xp_asarray_nodetach(
-            xp, self.expand_index, device=array_api_compat.device(x)
         )
-        weight_expanded = xp.take(weight, expand_index, axis=0)  # (D, Cin, F, Cout)
-
-        # === Step 2. Per-focus, per-degree channel mixing ===
-        out = xp_einsum("ndfi,difo->ndfo", x, weight_expanded)  # (N, D, F, Cout)
-
-        # === Step 3. Add l=0 bias ===
+        expand_index = xp_asarray_nodetach(xp, self.expand_index, device=device)
+        bias = None
         if self.mlp_bias:
-            bias = xp_asarray_nodetach(
-                xp, self.bias[...], device=array_api_compat.device(x)
+            bias = xp.reshape(
+                xp_asarray_nodetach(xp, self.bias[...], device=device),
+                (self.n_focus, self.out_channels),
             )
-            bias = xp.reshape(bias, (self.n_focus, self.out_channels))
-            out = xp.concat(
-                [
-                    xp.astype(out[:, :1, :, :] + bias[None, None, ...], out.dtype),
-                    out[:, 1:, :, :],
-                ],
-                axis=1,
-            )
-
-        return out
+        return mix_degree_channels(x, weight, bias, expand_index)
 
     def call_scalar(self, x: Any) -> Any:
         """Project only the ``l=0`` coefficient.
@@ -496,41 +479,10 @@ class SO3Linear(_AffineMap):
         return out
 
     def serialize(self) -> dict[str, Any]:
-        """Serialize the SO3Linear to a dict."""
-        variables = {"weight": to_numpy_array(self.weight)}
-        if self.mlp_bias:
-            variables["bias"] = to_numpy_array(self.bias)
-        variables["expand_index"] = to_numpy_array(self.expand_index)
-        return {
-            "@class": "SO3Linear",
-            "@version": 1,
-            "config": {
-                "lmax": self.lmax,
-                "in_channels": self.in_channels,
-                "out_channels": self.out_channels,
-                "n_focus": self.n_focus,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
-                "mlp_bias": self.mlp_bias,
-                "trainable": self.trainable,
-                "seed": None,
-            },
-            "@variables": variables,
-        }
-
-    @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> SO3Linear:
-        """Deserialize an SO3Linear from a dict."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "SO3Linear":
-            raise ValueError(f"Invalid class for SO3Linear: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
-        obj = cls(**config)
-        obj._load_variables(variables)
-        return obj
+        """Include the packed coefficient-to-degree map in the affine record."""
+        data = super().serialize()
+        data["@variables"]["expand_index"] = to_numpy_array(self.expand_index)
+        return data
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
         super()._load_variables(variables)

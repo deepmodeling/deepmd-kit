@@ -127,11 +127,25 @@ __device__ __forceinline__ void compact_canonical_warp_sort(Key (&key)[K],
 
 #endif
 
-/// Bits of the candidate slot in the sort keys of the single-pass fill that
-/// keys ``K`` candidates per lane: nine for lists of up to 512 candidates and
-/// ten for the widest fill, of up to 768.
-template <int K>
-inline constexpr int kCompactCanonicalSlotBits = K > 16 ? 10 : 9;
+// A warp holds at most 512 slots in nine bits or 768 slots in ten bits.
+KOKKOS_INLINE_FUNCTION
+constexpr int compact_canonical_slot_bits(int keys_per_lane) {
+  return keys_per_lane > 16 ? 10 : 9;
+}
+
+// The output views are bound at launch, after any capacity growth. Each
+// warp writes a disjoint row and the last center maintains the watermark.
+template <class DeviceType>
+struct CompactCanonicalOutput {
+  using Offsets = Kokkos::View<std::int64_t*, DeviceType>;
+
+  std::int64_t capacity;
+  std::int64_t* fill_total;
+  Offsets model_type, destination_row_ptr;
+  Kokkos::View<std::uint32_t*, DeviceType> source;
+  Kokkos::View<float*, DeviceType> edge_vec;
+  Offsets source_counts;
+};
 
 #if defined(KOKKOS_ENABLE_CUDA)
 // Read the packed record of one atom: its fixed-point coordinates and, in the
@@ -144,27 +158,17 @@ __device__ __forceinline__ int4 compact_canonical_record(const Packed& packed,
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-// Copy one word from global into shared memory without passing it through a
-// register, and fetch the whole 128-byte line that holds it into L2. A line
-// of the neighbor list holds one slot of 32 consecutive centers, which four
-// consecutive blocks of the fill stage at about the same time, so each line
-// is read from DRAM once and in one piece. The prefetch size takes PTX ISA
-// 7.4, CUDA 11.4; an earlier toolkit copies the word alone. The copies of a
-// thread complete at compact_canonical_await_copies.
+// Copy one neighbor slot to shared memory and request a 128-byte L2
+// prefetch for nearby centers. Call
+// compact_canonical_await_copies to wait for this thread's copies.
 __device__ __forceinline__ void compact_canonical_copy_async(
     int* destination, const int* source) {
   const unsigned address =
       static_cast<unsigned>(__cvta_generic_to_shared(destination));
-#if CUDART_VERSION >= 11040
   asm volatile(
       "cp.async.ca.shared.global.L2::128B [%0], [%1], 4;\n" ::"r"(address),
       "l"(source)
       : "memory");
-#else
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(address),
-               "l"(source)
-               : "memory");
-#endif
 }
 
 __device__ __forceinline__ void compact_canonical_await_copies() {
@@ -183,40 +187,38 @@ __device__ __forceinline__ float compact_canonical_displacement(const int qj,
       static_cast<int>(static_cast<unsigned>(qj) - static_cast<unsigned>(qi)));
 }
 
-// Each word carries both the state and its entire payload. Readers need
-// atomicity only within a word, independently of other memory accesses.
+// Each atomic word holds the complete state of a block. Zero is unpublished,
+// a partial count is stored plus one, and the high bit marks an inclusive
+// prefix in the remaining 63 bits. No other memory access is ordered by it.
 using CompactCanonicalStatus =
     cuda::atomic_ref<unsigned long long, cuda::thread_scope_device>;
+inline constexpr unsigned long long kCanonicalInclusive = 1ull << 63;
 
-// Exclusive prefix of the published totals of every block before ``block``,
-// by the decoupled look-back of a single-pass prefix scan. The warp reads the
-// status words of 32 predecessors at once, nearest first, and sums the totals
-// down to the nearest inclusive prefix. Zero marks an unpublished block;
-// partial totals are stored plus one, and the high bit marks an inclusive
-// prefix whose remaining 63 bits cover the nonnegative int64 edge axis.
+// Decoupled look-back computes the exclusive prefix. Read 32 predecessors
+// at a time, nearest first, and sum through the first inclusive prefix.
 __device__ __forceinline__ unsigned long long compact_canonical_look_back(
     const int block, const int lane, unsigned long long* status) {
   constexpr unsigned kFull = 0xffffffffu;
-  constexpr unsigned long long kInclusive = 1ull << 63;
   unsigned long long prefix = 0;
   for (int base = block - 1; base >= 0;) {
     const int predecessor = base - lane;
-    unsigned long long value = kInclusive;
+    unsigned long long value = kCanonicalInclusive;
     if (predecessor >= 0) {
       value = CompactCanonicalStatus(status[predecessor])
                   .load(cuda::memory_order_relaxed);
     }
-    const unsigned inclusive = __ballot_sync(kFull, (value & kInclusive) != 0);
+    const unsigned inclusive =
+        __ballot_sync(kFull, (value & kCanonicalInclusive) != 0);
     const unsigned pending = __ballot_sync(kFull, value == 0ull);
     const int stop = inclusive ? __ffs(inclusive) - 1 : 31;
     const unsigned needed = stop == 31 ? kFull : ((2u << stop) - 1u);
     if (pending & needed) {
       continue;
     }
-    unsigned long long part =
-        lane <= stop
-            ? ((value & kInclusive) ? value & ~kInclusive : value - 1ull)
-            : 0ull;
+    const auto total = (value & kCanonicalInclusive)
+                           ? value & ~kCanonicalInclusive
+                           : value - 1ull;
+    unsigned long long part = lane <= stop ? total : 0ull;
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
       part += __shfl_xor_sync(kFull, part, offset);
@@ -230,29 +232,14 @@ __device__ __forceinline__ unsigned long long compact_canonical_look_back(
   return prefix;
 }
 
-// Order, place and emit one destination row of the single-pass build from the
-// keys of its candidates, ``K`` registers per lane, of which ``count`` are
-// survivors. The survivors are sorted on ``KS`` registers per lane, a power of
-// two: when that is fewer than ``K``, they are first compacted through the
-// warp's ``staging`` row of shared memory, and otherwise the keys stay in
-// their registers and the registers past ``K`` hold rejected keys, which sort
-// behind every survivor. Either way the multiset of keys, and therefore the
-// sorted row, is unchanged, while the sorting network shrinks with the square
-// of its depth. The network sorts in the lane-major layout, so that only its
-// fifteen stages across lanes shuffle, and the sorted row returns to the
-// register-major layout through ``slot_atom``, which holds the neighbor-list
-// entry of every candidate slot of the row until the source atoms of the
-// survivors take their place, at their positions in the row. The emitting
-// stores of a warp then cover consecutive positions.
-template <int KS,
-          int K,
-          class Tags,
-          class Packed,
-          class RowPointers,
-          class Sources,
-          class Vectors,
-          class Counts>
+// Preserve every surviving key and pad the sorting network with rejected
+// keys. For KS < K, compact the survivors in shared memory first. Once all
+// lanes have read their candidate slots, reuse slot_atom to convert the
+// sorted row from lane-major to register-major order for contiguous writes.
+template <int KS, int K, class Input, class Output>
 __device__ __forceinline__ void compact_canonical_finish_row(
+    const Input& input,
+    const Output& output,
     const std::uint32_t (&candidate_key)[K],
     const unsigned count,
     const std::int64_t prefix,
@@ -261,23 +248,10 @@ __device__ __forceinline__ void compact_canonical_finish_row(
     int* slot_atom,
     const int center,
     const int mi,
-    const int4 position_i,
-    const int inum,
-    const int tail_begin,
-    const int tail_end,
-    const std::int64_t capacity,
-    std::int64_t* fill_total,
-    const float vector_scale,
-    const Tags& tag,
-    const Packed& packed,
-    const RowPointers& destination_row_ptr,
-    const Sources& source,
-    const Vectors& edge_vec,
-    const bool count_sources,
-    const Counts& source_counts) {
+    const int4 position_i) {
   constexpr unsigned kFull = 0xffffffffu;
   constexpr std::uint32_t kRejected = ~std::uint32_t{0};
-  constexpr int kSlot = kCompactCanonicalSlotBits<K>;
+  constexpr int kSlot = compact_canonical_slot_bits(K);
   constexpr std::uint32_t kSlotMask = (1u << kSlot) - 1u;
   constexpr auto kLaneMajor = CompactCanonicalLayout::kLaneMajor;
 
@@ -333,7 +307,7 @@ __device__ __forceinline__ void compact_canonical_finish_row(
     for (int k = 0; k < KS; ++k) {
       const int jj = static_cast<int>(key[k] & kSlotMask);
       const tagint rank =
-          key[k] == kRejected ? 0 : tag(slot_atom[jj] & NEIGHMASK);
+          key[k] == kRejected ? 0 : input.tag(slot_atom[jj] & NEIGHMASK);
       wide[k] = Order::make(key[k], rank);
     }
     compact_canonical_warp_sort<KS, kLaneMajor>(wide, lane);
@@ -372,25 +346,27 @@ __device__ __forceinline__ void compact_canonical_finish_row(
 
   // === Publish the row ===
   if (mi >= 0 && lane == 0) {
-    destination_row_ptr(mi) = prefix;
+    output.destination_row_ptr(mi) = prefix;
   }
-  if (center == inum - 1) {
+  if (center == input.inum - 1) {
     const std::int64_t total = prefix + count;
-    for (int m = tail_begin + lane; m <= tail_end; m += 32) {
-      destination_row_ptr(m) = total;
+    for (int m = input.tail_begin + lane; m <= input.tail_end; m += 32) {
+      output.destination_row_ptr(m) = total;
     }
     // Rows the previous build filled past this build's end become guards.
-    const std::int64_t end = total < capacity ? total : capacity;
-    const std::int64_t used = *fill_total < capacity ? *fill_total : capacity;
+    const std::int64_t end = total < output.capacity ? total : output.capacity;
+    const std::int64_t used = *output.fill_total < output.capacity
+                                  ? *output.fill_total
+                                  : output.capacity;
     for (std::int64_t position = end + lane; position < used; position += 32) {
-      source(position) = 0u;
-      edge_vec(3 * position + 0) = 0.0f;
-      edge_vec(3 * position + 1) = 0.0f;
-      edge_vec(3 * position + 2) = 0.0f;
+      output.source(position) = 0u;
+      output.edge_vec(3 * position + 0) = 0.0f;
+      output.edge_vec(3 * position + 1) = 0.0f;
+      output.edge_vec(3 * position + 2) = 0.0f;
     }
     __syncwarp();
     if (lane == 0) {
-      *fill_total = total;
+      *output.fill_total = total;
     }
   }
 
@@ -405,25 +381,25 @@ __device__ __forceinline__ void compact_canonical_finish_row(
 #pragma unroll
     for (int u = 0; u < kBatch; ++u) {
       record[u] = atom[first + u] >= 0
-                      ? compact_canonical_record(packed, atom[first + u])
+                      ? compact_canonical_record(input.packed, atom[first + u])
                       : make_int4(0, 0, 0, 0);
     }
 #pragma unroll
     for (int u = 0; u < kBatch; ++u) {
       const std::int64_t position = prefix + (first + u) * 32 + lane;
-      if (atom[first + u] >= 0 && position < capacity) {
-        source(position) = static_cast<std::uint32_t>(record[u].w);
-        edge_vec(3 * position + 0) =
+      if (atom[first + u] >= 0 && position < output.capacity) {
+        output.source(position) = static_cast<std::uint32_t>(record[u].w);
+        output.edge_vec(3 * position + 0) =
             compact_canonical_displacement(record[u].x, position_i.x) *
-            vector_scale;
-        edge_vec(3 * position + 1) =
+            input.vector_scale;
+        output.edge_vec(3 * position + 1) =
             compact_canonical_displacement(record[u].y, position_i.y) *
-            vector_scale;
-        edge_vec(3 * position + 2) =
+            input.vector_scale;
+        output.edge_vec(3 * position + 2) =
             compact_canonical_displacement(record[u].z, position_i.z) *
-            vector_scale;
-        if (count_sources) {
-          Kokkos::atomic_fetch_add(&source_counts(record[u].w),
+            input.vector_scale;
+        if (input.source_csr) {
+          Kokkos::atomic_fetch_add(&output.source_counts(record[u].w),
                                    std::int64_t{1});
         }
       }
@@ -432,112 +408,40 @@ __device__ __forceinline__ void compact_canonical_finish_row(
 }
 #endif
 
-// Fill the destination rows of ``Warps`` consecutive centers in one block of
-// the single-pass build, one warp per center.
+// One block fills Warps consecutive centers, one warp per center. A ticket
+// assigns each block its center range in model-node order. Threads stage
+// the same slot across centers to coalesce reads of the neighbor list.
 //
-// The rows are laid out in model-node order, which is the order of the
-// centers, so the row offset of a center is the number of edges of every
-// center before it. A block takes one ticket, which orders it after every
-// block that started before it, and fills the rows of the ``Warps`` centers
-// that the ticket names. Consecutive centers are spatial neighbors, so the
-// warps of a block gather largely the same neighbor coordinates and serve one
-// another from L1.
+// After all warps count their survivors, the first warp publishes the
+// block total, looks back over earlier tickets, then publishes the inclusive
+// prefix. A block can only wait for blocks already running or finished.
+// Packing clears the status words and ticket counter before each attempt.
+// Rows beyond capacity contribute to the count but cannot write edge data.
 //
-// The neighbor list stores the candidates of one slot for consecutive centers
-// next to each other, so the block reads the candidate entries of all its
-// centers together, eight centers of a slot per 32-byte sector, into shared
-// memory, where the warps read their own rows from then on. Each warp keys
-// its candidates; the block sums the survivors of its centers, publishes the
-// sum, and derives its offset by looking back over the published sums of the
-// blocks before it. The first warp publishes the total and then the inclusive
-// prefix once its own look-back closes, so a window of 32 predecessors read
-// at once usually ends at an inclusive prefix. A block can wait only on
-// tickets taken before its own, which belong to running or finished blocks,
-// so the scan cannot deadlock.
+// Sort by quantized squared distance, with 23 or 22 bits above the nine or
+// ten slot bits. The largest key is reserved for rejected candidates. If
+// distances tie, sort again by source atom ID before candidate slot. In a
+// narrow periodic box two images can tie on both distance and ID. Only
+// then does the slot determine their relative order.
 //
-// A status word is zero before publication, holds a block total plus one for
-// a partial sum, or holds an inclusive prefix with bit 63 set. The packing
-// kernel clears the status words and ticket counter before every fill attempt.
-// Edges beyond ``capacity`` are not written; the caller compares the total
-// with the capacity and repeats the build with larger arrays.
-//
-// The keys of up to ``32 * K`` candidates are formed in the registers of the
-// warp: the squared bond length quantized to the bits above those of the
-// candidate slot, 23 above nine for lists of up to 512 candidates and 22
-// above ten for the widest fill, either of which resolves lengths far finer
-// than any thermal displacement. A rejected candidate carries the largest key
-// and sorts behind every survivor, so the sorted position of a survivor is its
-// slot in the row; the survivors are sorted on the fewest registers that hold
-// them. The order of the candidates in the neighbor list varies from build to
-// build, and so does the order of the local atoms, so survivors of equal
-// quantized length are ordered by the tag of their source atom: a row whose
-// sorted keys show such a tie is sorted again with the complete tag between
-// the length and the slot. Ties occur in symmetric configurations, such
-// as a perfect lattice, and almost never in a thermal one. A row holds
-// every tag once when the box is thicker than twice the cutoff along every
-// periodic direction, as the folded node set of a single rank requires, and the
-// row order, and with it the summation order of every reduction over the row,
-// is then a function of the geometry and the atom tags alone, which makes the
-// forces reproducible from run to run. In a thinner box, two images of one atom
-// in a row tie on the tag as well and keep the order of their slots.
-//
-// The warps also refresh the artifact's node types, which a center writes
-// for its own node and the halo nodes of the extended set take in a stride
-// over the centers, and the last center keeps the edge storage past the
-// physical end of the graph cleared: it zeroes the rows that the previous
-// build used and this one does not, up to the watermark ``fill_total``.
+// Each warp refreshes its own type and a strided subset of the halo types.
+// The final center clears unused edges up to the previous watermark.
 //
 // Only a CUDA device pass compiles the body. The selection is made inside
 // this function rather than around its call because nvcc orders the captures
 // of an extended lambda by their first use in its body, so a body that
 // differs between the host and the device pass would name a different kernel
 // on each side.
-template <int K,
-          int Warps,
-          class Neighbors,
-          class Indices,
-          class ModelMap,
-          class Tags,
-          class Packed,
-          class TypeMap,
-          class RowPointers,
-          class Sources,
-          class Vectors,
-          class Counts>
-KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
-    const int rank,
-    unsigned long long* ticket_counter,
-    unsigned long long* status,
-    const int inum,
-    const int* centers,
-    const int tail_begin,
-    const int tail_end,
-    const std::int64_t capacity,
-    std::int64_t* fill_total,
-    const float cutsq,
-    const float key_scale,
-    const float vector_scale,
-    const Indices& numneigh,
-    const Neighbors& neighbors,
-    const ModelMap& loc2model,
-    const ModelMap& model2loc,
-    const Tags& tag,
-    const Packed& packed,
-    const Indices& type,
-    const TypeMap& type_map,
-    const RowPointers& model_type,
-    const RowPointers& destination_row_ptr,
-    const Sources& source,
-    const Vectors& edge_vec,
-    const bool count_sources,
-    const Counts& source_counts) {
+template <int K, int Warps, class Input, class Output>
+KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(const int rank,
+                                                       const Input& input,
+                                                       const Output& output) {
 #if defined(KOKKOS_ENABLE_CUDA) && defined(__CUDA_ARCH__)
   constexpr unsigned kFull = 0xffffffffu;
   constexpr std::uint32_t kRejected = ~std::uint32_t{0};
-  constexpr int kSlot = kCompactCanonicalSlotBits<K>;
+  constexpr int kSlot = compact_canonical_slot_bits(K);
   // Highest length level of a survivor, one below the levels the key holds.
   constexpr std::uint32_t kTopLevel = (std::uint32_t{1} << (32 - kSlot)) - 2u;
-  constexpr unsigned long long kInclusive = 1ull << 63;
   // Candidate slots of one row; the row stride adds four, which spreads the
   // stores of a warp, eight centers by four slots, over all 32 banks.
   constexpr int kSlots = 32 * K;
@@ -554,13 +458,13 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
   // times the widest such sort.
   __shared__ std::uint32_t staging[Warps][K > 16 ? 512 : 256];
   if (rank == 0) {
-    block_ticket = atomicAdd(ticket_counter, 1ull);
+    block_ticket = atomicAdd(input.ticket_counter, 1ull);
   }
   __syncthreads();
   const int block = static_cast<int>(block_ticket);
   const int center = block * Warps + warp;
-  const bool active = center < inum;
-  const int i = active ? (centers ? centers[center] : center) : 0;
+  const bool active = center < input.inum;
+  const int i = active ? (input.centers ? input.centers[center] : center) : 0;
 
   // === Stage the candidate entries of every center of the block ===
   // Thread ``rank`` stages slots ``rank / Warps + 32 s`` of center
@@ -577,10 +481,11 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
   static_assert(32 % Warps == 0, "a warp covers whole slots of the block");
   const int c = rank % Warps;
   const int row_c = block * Warps + c;
-  const int atom_c = row_c < inum ? (centers ? centers[row_c] : row_c) : 0;
-  const int model_c = row_c < inum ? loc2model(atom_c) : -1;
-  const int listed_c = row_c < inum ? numneigh(atom_c) : 0;
-  const int type_i = active ? type(i) : 1;
+  const int atom_c =
+      row_c < input.inum ? (input.centers ? input.centers[row_c] : row_c) : 0;
+  const int model_c = row_c < input.inum ? input.loc2model(atom_c) : -1;
+  const int listed_c = row_c < input.inum ? input.numneigh(atom_c) : 0;
+  const int type_i = active ? input.type(i) : 1;
   const int candidates_c = model_c >= 0 ? listed_c : 0;
   {
     const int first_slot = rank / Warps;
@@ -589,7 +494,8 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
     for (int s = 0; s < K; ++s) {
       const int jj = first_slot + 32 * s;
       if (jj < candidates_c) {
-        compact_canonical_copy_async(&slot_atom[c][jj], &neighbors(atom_c, jj));
+        compact_canonical_copy_async(&slot_atom[c][jj],
+                                     &input.neighbors(atom_c, jj));
       }
     }
 #else
@@ -597,7 +503,7 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
 #pragma unroll
     for (int s = 0; s < K; ++s) {
       const int jj = first_slot + 32 * s;
-      entry[s] = jj < candidates_c ? neighbors(atom_c, jj) : 0;
+      entry[s] = jj < candidates_c ? input.neighbors(atom_c, jj) : 0;
     }
 #pragma unroll
     for (int s = 0; s < K; ++s) {
@@ -613,12 +519,12 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
 
   // === Refresh the node types before the staged entries are awaited ===
   if (mi >= 0 && lane == 0) {
-    model_type(mi) = type_map(type_i - 1);
+    output.model_type(mi) = input.type_map(type_i - 1);
   }
   if (active) {
-    for (std::int64_t m = tail_begin + std::int64_t{32} * center + lane;
-         m < tail_end; m += std::int64_t{32} * inum) {
-      model_type(m) = type_map(type(model2loc(m)) - 1);
+    for (std::int64_t m = input.tail_begin + std::int64_t{32} * center + lane;
+         m < input.tail_end; m += std::int64_t{32} * input.inum) {
+      output.model_type(m) = input.type_map(input.type(input.model2loc(m)) - 1);
     }
   }
 #if __CUDA_ARCH__ >= 800
@@ -626,7 +532,7 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
 #endif
   __syncthreads();
   const int* const row_atom = slot_atom[warp];
-  const int4 position_i = compact_canonical_record(packed, i);
+  const int4 position_i = compact_canonical_record(input.packed, i);
 
   // === Key every candidate and count the survivors ===
   // The records of four slots are requested before the first of them is
@@ -641,9 +547,10 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
 #pragma unroll
     for (int u = 0; u < kBatch; ++u) {
       const int slot = (first_slot + u) * 32 + lane;
-      record[u] = slot < candidates ? compact_canonical_record(
-                                          packed, row_atom[slot] & NEIGHMASK)
-                                    : make_int4(0, 0, 0, -1);
+      record[u] = slot < candidates
+                      ? compact_canonical_record(input.packed,
+                                                 row_atom[slot] & NEIGHMASK)
+                      : make_int4(0, 0, 0, -1);
     }
 #pragma unroll
     for (int u = 0; u < kBatch; ++u) {
@@ -655,15 +562,14 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
       const float dz =
           compact_canonical_displacement(record[u].z, position_i.z);
       const float length2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-      // The level of a survivor stays below the top one, whatever the
-      // rounding of the scale, so that its key never equals the rejection
-      // value.
-      const std::uint32_t level =
-          min(static_cast<std::uint32_t>(length2 * key_scale), kTopLevel);
-      key[k] =
-          record[u].w >= 0 && length2 < cutsq
-              ? (level << kSlot) | static_cast<std::uint32_t>(k * 32 + lane)
-              : kRejected;
+      // Only distances inside the cutoff have a representable key. Reserve
+      // the highest level for rejection even if the scale rounds upward.
+      key[k] = kRejected;
+      if (record[u].w >= 0 && length2 < input.cutsq) {
+        const auto level = min(
+            static_cast<std::uint32_t>(length2 * input.key_scale), kTopLevel);
+        key[k] = (level << kSlot) | static_cast<std::uint32_t>(k * 32 + lane);
+      }
       count += __popc(__ballot_sync(kFull, key[k] != kRejected));
     }
   }
@@ -684,14 +590,14 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
   // Every warp, including a partial block's inactive rows, participates in
   // the handoff. The ticket order makes all look-back dependencies acyclic.
   if (warp == 0) {
-    CompactCanonicalStatus word(status[block]);
+    CompactCanonicalStatus word(input.status[block]);
     if (lane == 0 && block != 0) {
       word.store(static_cast<unsigned long long>(block_total) + 1ull,
                  cuda::memory_order_relaxed);
     }
-    const auto prefix = compact_canonical_look_back(block, lane, status);
+    const auto prefix = compact_canonical_look_back(block, lane, input.status);
     if (lane == 0) {
-      word.store(kInclusive | (prefix + block_total),
+      word.store(kCanonicalInclusive | (prefix + block_total),
                  cuda::memory_order_relaxed);
       block_offset = prefix;
     }
@@ -703,24 +609,20 @@ KOKKOS_INLINE_FUNCTION void compact_canonical_fill_row(
 
   // === Place, order and emit the row on the fewest registers that hold it ===
   const std::int64_t prefix = block_offset + row_offset;
-#define DEEPMD_COMPACT_CANONICAL_FINISH(KS)                                 \
-  compact_canonical_finish_row<KS, K>(                                      \
-      key, count, prefix, lane, staging[warp], slot_atom[warp], center, mi, \
-      position_i, inum, tail_begin, tail_end, capacity, fill_total,         \
-      vector_scale, tag, packed, destination_row_ptr, source, edge_vec,     \
-      count_sources, source_counts)
+  const auto finish = [&](auto width) {
+    compact_canonical_finish_row<decltype(width)::value>(
+        input, output, key, count, prefix, lane, staging[warp], slot_atom[warp],
+        center, mi, position_i);
+  };
   if (count <= 128u) {
-    DEEPMD_COMPACT_CANONICAL_FINISH(4);
+    finish(std::integral_constant<int, 4>{});
   } else if (K > 8 && count <= 256u) {
-    DEEPMD_COMPACT_CANONICAL_FINISH(8);
+    finish(std::integral_constant<int, 8>{});
   } else if (K <= 16 || count <= 512u) {
-    DEEPMD_COMPACT_CANONICAL_FINISH((K > 8 ? 16 : 8));
-  } else {
-    if constexpr (K > 16) {
-      DEEPMD_COMPACT_CANONICAL_FINISH(32);
-    }
+    finish(std::integral_constant<int, (K > 8 ? 16 : 8)>{});
+  } else if constexpr (K > 16) {
+    finish(std::integral_constant<int, 32>{});
   }
-#undef DEEPMD_COMPACT_CANONICAL_FINISH
 #endif
 }
 

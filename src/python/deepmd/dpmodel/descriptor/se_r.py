@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
     Any,
-    NoReturn,
 )
 
 import array_api_compat
@@ -57,12 +56,12 @@ class DescrptSeR(RadialEmbeddingSE):
     sel : list[int]
             Neighbor capacity of each species, in type-map order.
     neuron : list[int]
-            Number of neurons in each hidden layer of the embedding network :math:`\mathcal{N}`
+            Widths of the embedding layers.
     resnet_dt
             Time-step `dt` in the resnet construction:
             y = x + dt * \phi (Wx + b)
     trainable
-            If the weights of embedding net are trainable.
+            Whether to train the embedding network weights.
     type_one_side
             Must be ``True``. Each neighbor species has one embedding network.
     exclude_types : list[list[int]]
@@ -73,16 +72,15 @@ class DescrptSeR(RadialEmbeddingSE):
     set_davg_zero
             Set the shift of embedding net input to zero.
     activation_function
-            The activation function in the embedding net. Supported options are |ACTIVATION_FN|
+            Activation function of the embedding network.
     precision
-            The precision of the embedding net parameters. Supported options are |PRECISION|
+            Precision of the embedding network parameters.
     spin
             Must be ``None``.
     type_map: list[str], Optional
-            A list of strings. Give the name to each type of atoms.
+            Element names in type-map order.
     ntypes : int
-            Number of element types.
-            Not used in this descriptor, only to be compat with input.
+            The number of species is inferred from ``len(sel)``.
 
     Limitations
     -----------
@@ -147,10 +145,6 @@ class DescrptSeR(RadialEmbeddingSE):
         """Returns the output dimension of this descriptor."""
         return self.neuron[-1]
 
-    def get_dim_emb(self) -> NoReturn:
-        """Returns the embedding (g2) dimension of this descriptor."""
-        raise NotImplementedError
-
     def get_rotation_dim(self) -> int:
         """Radial invariants provide no rotation matrix."""
         return 0
@@ -166,33 +160,11 @@ class DescrptSeR(RadialEmbeddingSE):
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, None, None, None, Array]:
-        """Compute the descriptor.
+        """Return invariants, three None entries and switches.
 
-        Parameters
-        ----------
-        coord_ext
-            The extended coordinates of atoms. shape: nf x (nallx3)
-        atype_ext
-            The extended atom types. shape: nf x nall
-        nlist
-            The neighbor list. shape: nf x nloc x nnei
-        mapping
-            The index mapping from extended to local region. not used by this descriptor.
-
-        Returns
-        -------
-        descriptor
-            Radial invariants with shape (nf, nloc, ng).
-        gr
-            None. Radial features have no rotation matrix.
-        g2
-            The rotationally invariant pair-partical representation.
-            this descriptor returns None
-        h2
-            The rotationally equivariant pair-partical representation.
-            this descriptor returns None
-        sw
-            The smooth switch function.
+        The invariants have shape (nf, nloc, dim_out). Exclusions mask the
+        input features and leave the EnvMat switches of shape
+        (nf, nloc, nnei, 1) intact.
         """
         xp = array_api_compat.array_namespace(coord_ext)
         del mapping

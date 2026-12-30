@@ -2,9 +2,13 @@
 import unittest
 
 import numpy as np
+import pytest
 
 from deepmd.dpmodel.descriptor.dpa1 import (
     DescrptDPA1,
+)
+from deepmd.dpmodel.descriptor.dpa3 import (
+    DescrptDPA3,
 )
 from deepmd.dpmodel.descriptor.hybrid import (
     DescrptHybrid,
@@ -22,8 +26,19 @@ from deepmd.dpmodel.descriptor.se_t import (
 from ....cases.data.neighbor_lists import (
     TestCaseSingleFrameWithNlist,
 )
+from ....cases.models.bounded_descriptors import (
+    DPA2_CONFIG,
+    descriptor_dpa3,
+    se_e2_a_child,
+)
+from ....cases.models.dpa1 import (
+    SMALL_DPA1_CONFIG,
+)
 from ....cases.seed import (
     GLOBAL_SEED,
+)
+from ...support.descriptor_cases import (
+    dpa3,
 )
 
 
@@ -101,6 +116,27 @@ class TestDescrptHybrid(unittest.TestCase, TestCaseSingleFrameWithNlist):
         self.assertIsNone(rotation)
         self.assertEqual(hybrid.get_rotation_dim(), 0)
 
+    def test_element_order_and_failed_updates(self) -> None:
+        """Children share one type index and reject unsupported updates together."""
+        order = ["H", "O"]
+        args = (self.rcut, self.rcut_smth, self.sel)
+        attention = DescrptDPA1(
+            *args, ntypes=2, type_map=order, tebd_input_mode="strip", seed=GLOBAL_SEED
+        )
+        angular = DescrptSeT(*args, type_map=order, seed=GLOBAL_SEED)
+        with pytest.raises(ValueError, match=r"Hybrid child 1.*type_map"):
+            DescrptHybrid(list=[attention, DescrptSeA(*args, type_map=order[::-1])])
+        hybrid = DescrptHybrid(list=[attention, angular])
+        inputs = (self.coord_ext, self.atype_ext, self.nlist)
+        expected = hybrid.call(*inputs)[0]
+        with pytest.raises(NotImplementedError, match="type map"):
+            hybrid.change_type_map(["O"])
+        with pytest.raises(NotImplementedError, match="compression"):
+            hybrid.enable_compression(0.5)
+        assert not attention.compress
+        assert hybrid.get_type_map() == order
+        np.testing.assert_array_equal(hybrid.call(*inputs)[0], expected)
+
     def test_inconsistent_protection(self) -> None:
         sea = DescrptSeA(self.rcut, self.rcut_smth, self.sel)
         radial = DescrptSeR(
@@ -108,3 +144,61 @@ class TestDescrptHybrid(unittest.TestCase, TestCaseSingleFrameWithNlist):
         )
         with self.assertRaisesRegex(ValueError, "protection"):
             DescrptHybrid(list=[sea, radial]).get_env_protection()
+
+
+@pytest.mark.parametrize(
+    ("second", "expected"),
+    [([5.0, 1.0], [5.0, 1.0]), (None, None), ([6.0, 1.0], None)],
+)
+def test_shared_default_charge_spin(
+    second: list[float] | None, expected: list[float] | None
+) -> None:
+    def _make_dpa3(default_chg_spin: list[float] | None) -> DescrptDPA3:
+        return DescrptDPA3(
+            **dpa3(
+                4.0,
+                0.5,
+                [6, 6],
+                ["O", "H"],
+                add_chg_spin_ebd=True,
+                default_chg_spin=default_chg_spin,
+            )
+        )
+
+    hybrid = DescrptHybrid(list=[_make_dpa3([5.0, 1.0]), _make_dpa3(second)])
+    assert hybrid.get_default_chg_spin() == expected
+
+
+@pytest.mark.parametrize(
+    ("child", "messages", "exchange"),
+    [
+        ("se_e2_a", False, False),
+        ("dpa1", False, False),
+        ("dpa2", True, True),
+        ("dpa3_local", True, False),
+        ("dpa3_ghost", True, True),
+    ],
+)
+def test_message_passing(child: str, messages: bool, exchange: bool) -> None:
+    """Only children that read remote features require a halo exchange."""
+    from deepmd.config.factory import get_model as get_array_model
+
+    if child.startswith("dpa3"):
+        config = descriptor_dpa3 | {"use_loc_mapping": child == "dpa3_local"}
+    elif child == "dpa2":
+        config = DPA2_CONFIG["descriptor"]
+    elif child == "dpa1":
+        config = SMALL_DPA1_CONFIG["descriptor"] | {"attn_layer": 1}
+    else:
+        config = se_e2_a_child()
+    model = get_array_model(
+        {
+            "type_map": ["O", "H"],
+            "descriptor": {"type": "hybrid", "list": [se_e2_a_child(), config]},
+            "fitting_net": {"neuron": [4, 4], "seed": GLOBAL_SEED},
+        }
+    )
+    hybrid = model.atomic_model.descriptor
+    for descriptor in (hybrid.descrpt_list[1], hybrid):
+        assert descriptor.has_message_passing() is messages
+        assert descriptor.has_message_passing_across_ranks() is exchange

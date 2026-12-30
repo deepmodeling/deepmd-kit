@@ -22,42 +22,46 @@ import numpy as np
 import pytest
 import torch
 
-try:
-    # Loads ``libdeepmd_op_pt.so``, which registers the hand-written operators.
-    import deepmd.execution.runtime.cxx_op  # noqa: F401
-except ImportError:
-    pass
-
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
-    compact_degree_kernel_layout,
+    compact_degree_kernel_size,
 )
 from deepmd.execution.descriptors.dpa4_nn.so2 import (
     SO2Convolution,
 )
+from deepmd.execution.kernels.dispatch import (
+    backend_device_type,
+)
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
     op_available,
 )
-from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
-    SO2_VALUE_PATH_TRITON_AVAILABLE,
+from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+    TRITON_AVAILABLE,
+)
+from deepmd.execution.kernels.dpa4.topology import (
+    edge_csr,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
 )
 
 from .conditioning import (
+    DRAW_SEEDS,
     assert_conditioned,
     deviations,
 )
 from .so2 import (
-    DRAW_SEEDS,
     LEAF_NAMES,
+    _block_diagonal_mask,
     _ValuePathCase,
 )
 
-requires_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available() or not SO2_VALUE_PATH_TRITON_AVAILABLE,
+requires_triton = pytest.mark.skipif(
+    not is_nvidia(backend_device_type()) or not TRITON_AVAILABLE,
     reason="CUDA and Triton are required",
 )
 
 
-@requires_cuda
+@pytest.mark.skipif(not is_nvidia(backend_device_type()), reason="Requires CUDA")
 @pytest.mark.parametrize("amp", [False, True])
 def test_endpoint_sum_matches_one_sided_operator(amp: bool) -> None:
     """Gathering two node tables matches their explicit sum through second order."""
@@ -101,9 +105,10 @@ def test_endpoint_sum_matches_one_sided_operator(amp: bool) -> None:
         torch.testing.assert_close(observed[name], value, atol=0.0, rtol=0.0, msg=name)
 
 
+@pytest.mark.usefixtures("portable_baseline")
 @pytest.mark.parametrize(
     "device",
-    ["cpu", pytest.param("cuda", marks=requires_cuda)],
+    ["cpu", pytest.param("cuda", marks=requires_triton)],
 )
 def test_two_source_projection_and_destination_operand(
     monkeypatch: pytest.MonkeyPatch, device: str
@@ -125,14 +130,9 @@ def test_two_source_projection_and_destination_operand(
         jitter_zero_arrays,
     )
 
-    triton_infer = "1" if device == "cuda" else "0"
+    if device == "cuda":
+        monkeypatch.setenv("DP_TRITON_INFER", "1")
     dtype = torch.float32 if device == "cuda" else torch.float64
-    monkeypatch.setenv("DP_TRITON_INFER", triton_infer)
-    monkeypatch.setenv("DP_TRITON_TRAIN", "0")
-    monkeypatch.setenv("DP_CUDA_INFER", "0")
-    monkeypatch.setenv("DP_CUDA_TRAIN", "0")
-    monkeypatch.setenv("DP_CUTE_INFER", "0")
-    monkeypatch.setenv("DP_CUTILE_INFER", "0")
     lmax, channels = 1, 32
     dim = (lmax + 1) ** 2
     n_node, n_edge = 3, 5
@@ -245,19 +245,10 @@ def _rotate_mix_operands(
 
     src = torch.randint(0, n_node, (n_edge,), device="cuda", generator=generator)
     dst = torch.randint(0, n_node, (n_edge,), device="cuda", generator=generator)
-    mask = torch.zeros(dim, dim, device="cuda", dtype=torch.float64)
-    for degree in range(lmax + 1):
-        lo, hi = degree * degree, (degree + 1) ** 2
-        mask[lo:hi, lo:hi] = 1.0
-
-    def csr(index: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        order = torch.argsort(index, stable=True)
-        counts = torch.bincount(index, minlength=n_node)
-        return order, torch.cat([counts.new_zeros(1), torch.cumsum(counts, 0)])
-
-    layout = compact_degree_kernel_layout(lmax, 1, rank)
-    kernel = draw(n_edge, layout.projection_width, scale=0.3)
-    basis = draw(layout.basis_count * c_wide)
+    mask = _block_diagonal_mask(lmax, src.device)
+    width = compact_degree_kernel_size(lmax, 1) * rank
+    kernel = draw(n_edge, width, scale=0.3)
+    basis = draw(rank * c_wide)
     return {
         "x": draw(n_node, dim, c_wide),
         "x_dst": draw(n_node, dim, c_wide),
@@ -266,7 +257,7 @@ def _rotate_mix_operands(
         "cb": basis,
         "src": src,
         "dst": dst,
-        "csr": (*csr(src), *csr(dst)),
+        "csr": (*edge_csr(src, n_node), *edge_csr(dst, n_node)),
         "mask": mask,
     }
 
@@ -276,13 +267,13 @@ def _rotate_mix_chain(
 ) -> tuple[torch.Tensor, ...]:
     """Value, VJP and force-loss HVP of the two-source rotate-mix.
 
-    The fused side is one ``so2_rotate_mix_dual`` call. The reference is the
+    The fused side is one ``so2_rotate_mix`` call. The reference is the
     definition evaluated eagerly: the summed message ``x[src] + x_dst[dst]``,
     a dense Wigner product and the low-rank degree mixing, differentiated by
     autograd alone.
     """
-    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
-        _rotate_mix_dual_op,
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_rotate_mix import (
+        _rotate_mix_op,
         _rotate_mix_reference,
     )
 
@@ -290,8 +281,19 @@ def _rotate_mix_chain(
     leaves = [ops[name].to(dtype).clone().requires_grad_(True) for name in names]
     x, x_dst, wigner, kc, cb = leaves
     if fused:
-        out = _rotate_mix_dual_op(
-            x, x_dst, ops["src"], ops["dst"], *ops["csr"], wigner, kc, cb, lmax, 1, rank
+        out = _rotate_mix_op(
+            x,
+            ops["src"],
+            *ops["csr"][:2],
+            wigner,
+            kc,
+            cb,
+            lmax,
+            1,
+            rank,
+            x_dst,
+            ops["dst"],
+            *ops["csr"][2:],
         )
     else:
         message = x.index_select(0, ops["src"]) + x_dst.index_select(0, ops["dst"])
@@ -310,8 +312,9 @@ def _rotate_mix_chain(
         for g in first[:4]
     ]
     weights[2] = weights[2] * ops["mask"].to(dtype)
-    scalar = sum((g * w).sum() for g, w in zip(first[:4], weights, strict=True))
-    second = torch.autograd.grad(scalar, leaves)
+    # Pass the strided coefficient cotangent directly to the second backward.
+    weights[3] = torch.stack((weights[3], -weights[3]), -1)[..., 0]
+    second = torch.autograd.grad(first[:4], leaves, weights)
     return tuple(t.double() for t in (out, *first, *second))
 
 
@@ -321,7 +324,7 @@ def _rotate_mix_chain(
 ROTATE_MIX_KEYS = [(1, 32, 1), (3, 32, 2), (2, 64, 1)]
 
 
-@requires_cuda
+@requires_triton
 @pytest.mark.parametrize(("lmax", "c_wide", "rank"), ROTATE_MIX_KEYS)
 def test_dual_rotate_mix_matches_the_definition_through_second_order(
     lmax: int, c_wide: int, rank: int
@@ -362,7 +365,7 @@ def test_dual_rotate_mix_matches_the_definition_through_second_order(
     )
 
 
-@requires_cuda
+@requires_triton
 def test_dual_rotate_mix_is_one_launch_per_direction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -373,7 +376,7 @@ def test_dual_rotate_mix_is_one_launch_per_direction(
     launches one rotate-mix backward kernel with the gather enabled and two
     node reductions.
     """
-    from deepmd.execution.kernels.dpa4.gpu.nv.triton import so2_value_path as vp
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton import so2_rotate_mix as vp
 
     launches: list[tuple[str, bool | None]] = []
     original = vp.wrap_triton
@@ -420,7 +423,7 @@ def test_dual_rotate_mix_is_one_launch_per_direction(
         # configuration.
         expected = (
             "_rotate_mix_bwd_block_kernel"
-            if vp.rotate_mix_bwd_block_config(c_wide, lmax) is not None
+            if vp.rotate_mix_bwd_block_config(c_wide, lmax, rank) is not None
             else "_rotate_mix_bwd_kernel"
         )
         names = [name for name, _ in launches]
@@ -428,57 +431,54 @@ def test_dual_rotate_mix_is_one_launch_per_direction(
         assert names.count("_segment_sum_kernel") == 2
 
 
-@requires_cuda
-def test_one_sided_rotate_mix_keeps_its_route() -> None:
-    """The one-sided operator keeps its schema and matches the definition."""
-    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
+@requires_triton
+def test_one_sided_rotate_mix_repeated_sources() -> None:
+    """Repeated sources contribute to one node through both derivative orders."""
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_rotate_mix import (
         _rotate_mix_op,
         _rotate_mix_reference,
     )
 
-    schema = str(torch.ops.sezm_triton.so2_rotate_mix.default._schema)
-    assert "x_dst" not in schema
-    ops = _rotate_mix_operands(2, 32, 2, seed=11)
-    fused = _rotate_mix_op(
-        ops["x"].float(),
-        ops["src"],
-        *ops["csr"][:2],
-        ops["wigner"].float(),
-        ops["kc"].float(),
-        ops["cb"].float(),
-        2,
-        1,
-        2,
-    )
-    reference = _rotate_mix_reference(
-        ops["x"], ops["src"], ops["wigner"], ops["kc"], ops["cb"], 2, 1, 2
-    )
-    torch.testing.assert_close(fused.double(), reference, atol=2e-5, rtol=2e-5)
+    ops = _rotate_mix_operands(2, 32, 2, seed=11, n_node=4, n_edge=13)
+    x = ops["x"].float().requires_grad_()
+    kc = ops["kc"].float().requires_grad_()
+    args = ops["wigner"].float(), kc, ops["cb"].float(), 2, 1, 2
+    fused = _rotate_mix_op(x, ops["src"], *ops["csr"][:2], *args)
+    reference = _rotate_mix_reference(x, ops["src"], *args)
+    results = []
+    for value in (fused, reference):
+        first = torch.autograd.grad(value.square().sum(), (x, kc), create_graph=True)
+        second = torch.autograd.grad(first[1].sum(), x)
+        results.append((value, *first, *second))
+    torch.testing.assert_close(*results, atol=2e-5, rtol=2e-5)
 
 
-@pytest.mark.parametrize(
-    ("ridge_scale", "depth", "expected"),
-    [(0.14, 2, False), (0.14, 3, True), (0.27, 2, True)],
-)
-def test_degree_one_dispatch_by_device_ridge(
-    monkeypatch: pytest.MonkeyPatch, ridge_scale: float, depth: int, expected: bool
-) -> None:
-    from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
-        so2_conv,
+@requires_triton
+def test_radial_mix_strided_adjoint() -> None:
+    """Adjoints read a transposed cotangent with its own storage strides."""
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.radial_mix import (
+        radial_mix_block,
+        radial_mix_reference,
     )
 
-    conv = SimpleNamespace(
-        parity=True,
-        so2_focus_dim=32,
-        lmax=1,
-        n_focus=1,
-        so2_linears=[None] * depth,
-        _triton_value_path=object(),
-    )
-    monkeypatch.setattr(so2_conv, "_device_ridge_scale", lambda: ridge_scale)
-    assert so2_conv._profitable(conv) is expected
-    conv._triton_value_path = None
-    assert so2_conv._profitable(conv)
+    gen = torch.Generator(device="cuda").manual_seed(11)
+
+    def sample(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, device="cuda", generator=gen, requires_grad=True)
+
+    kernel = sample(2, 2, 5).mT
+    x = sample(2, 32, 4).mT
+    basis = sample(2, 32)
+    cotangent = sample(2, 32, 4).mT
+    results = []
+    for operation in (radial_mix_reference, radial_mix_block):
+        value = operation(kernel, x, basis, 1)
+        first = torch.autograd.grad(
+            value, (kernel, x, basis), cotangent, create_graph=True
+        )
+        second = torch.autograd.grad(first[0].sum(), (x, basis, cotangent))
+        results.append((value, *first, *second))
+    torch.testing.assert_close(*results, atol=2e-5, rtol=2e-5)
 
 
 def test_single_source_fake_omits_optional_destination() -> None:
@@ -488,212 +488,57 @@ def test_single_source_fake_omits_optional_destination() -> None:
         _value_train_op,
     )
 
-    x = torch.empty((3, 4, 32), device="meta")
-    edge = torch.empty(7, device="meta", dtype=torch.int64)
-    rowptr = edge.new_empty(4)
-    radial = x.new_empty((7, 2, 32))
-    basis = x.new_empty(1)
-    runs = x.new_empty((7, 4))
-    weight = x.new_empty((2, 1, 32, 32))
-    gate = x.new_empty((1, 1, 32, 32))
-    inputs = (
-        x,
-        edge,
-        edge,
-        rowptr,
-        runs,
-        radial,
-        basis,
-        None,
-        None,
-        None,
-        weight,
-        weight,
-        gate,
-    )
-    config = (1, 1, 0, False, 1.0, 0.0, 0.0)
-    output = _value_train_op(*inputs, *config)
-    assert output[0].shape == (7, 1, 128)
-    grad = _value_train_bwd_op(
-        torch.empty_like(output[0]),
-        *inputs,
-        *output,
-        None,
-        None,
-        None,
-        *config,
-        True,
-        False,
-    )
-    assert grad[0].shape == x.shape
-    assert grad[-1].numel() == 0
-
-
-class TestWignerPacked:
-    """Packed Wigner run layout, bridges, and value-path / CUDA operator parity."""
-
-    @staticmethod
-    def _dense_blocks(lmax: int, quat: torch.Tensor) -> torch.Tensor:
-        from deepmd.execution.descriptors.dpa4_nn.wignerd import (
-            WignerDCalculator,
-        )
-
-        precision = "float64" if quat.dtype == torch.float64 else "float32"
-        calculator = WignerDCalculator(lmax, precision=precision).to(quat.device)
-        return calculator(quat)[0]
-
-    @staticmethod
-    def _exact_runs(dense: torch.Tensor, lmax: int) -> torch.Tensor:
-        from deepmd.execution.kernels.dpa4.wigner_tables import (
-            reduced_rows,
-        )
-
-        pieces = []
-        for row in reduced_rows(lmax):
-            degree = int(row**0.5)
-            base = degree * degree
-            pieces.append(dense[:, row, base : base + 2 * degree + 1])
-        return torch.cat(pieces, dim=1)
-
-    @pytest.mark.parametrize(("lmax", "n_edge"), [(0, 5), (1, 5), (2, 0), (6, 5)])
-    def test_packed_layout_and_bridges_round_trip(self, lmax: int, n_edge: int) -> None:
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.wigner_packed import (
-            dense_to_packed,
-            dense_transposed_to_packed,
-            packed_to_dense,
-            packed_to_dense_transposed,
-            packed_width,
-            structural_positions,
-        )
-
-        dim = (lmax + 1) ** 2
-        assert packed_width(lmax) == 3 * dim - 2
-        positions, transposed = structural_positions(lmax, torch.device("cpu"))
-        dense = torch.randn(
-            n_edge, dim, dim, generator=torch.Generator().manual_seed(lmax)
-        )
-        runs = dense_to_packed(dense, lmax)
-        assert runs.shape == (n_edge, packed_width(lmax))
-        assert torch.equal(packed_to_dense(runs, lmax).flatten(1)[:, positions], runs)
-        assert torch.equal(
-            packed_to_dense_transposed(runs, lmax).flatten(1)[:, transposed], runs
-        )
-        assert torch.equal(dense_to_packed(packed_to_dense(runs, lmax), lmax), runs)
-        assert torch.equal(
-            dense_transposed_to_packed(packed_to_dense_transposed(runs, lmax), lmax),
+    def evaluate(device: str, keep_state: bool) -> tuple[torch.Tensor, ...]:
+        x = torch.zeros((3, 4, 32), device=device, dtype=torch.bfloat16)
+        edge = torch.tensor([1, 2, 0, 2, 2, 0, 1], device=device)
+        order, rowptr = edge_csr(edge, 3)
+        radial = x.new_zeros((7, 2, 32))
+        basis = x.new_empty(1)
+        runs = x.new_zeros((7, 10))
+        weight = x.new_zeros((2, 1, 64, 64))
+        gate = x.new_zeros((1, 1, 32, 32))
+        inputs = (
+            x,
+            edge,
+            order,
+            rowptr,
             runs,
+            radial,
+            basis,
+            None,
+            None,
+            None,
+            weight,
+            weight,
+            gate,
         )
+        config = (1, 1, 0, False, 1.0, 0.0, 0.0)
+        output = _value_train_op(*inputs, *config)
+        assert output[0].shape == (7, 1, 128)
+        grad = _value_train_bwd_op(
+            torch.zeros_like(output[0]),
+            *inputs,
+            *output,
+            None,
+            None,
+            None,
+            *config,
+            keep_state,
+            False,
+        )
+        assert grad[0].shape == x.shape
+        assert grad[-1].numel() == 0
+        return (*output, *grad)
 
-    @requires_cuda
-    @pytest.mark.parametrize(
-        "case",
-        [
-            (1, 32, 1, 0, 3, "none", 0),
-            (2, 32, 1, 0, 3, "degree_channel", 1),
-            (3, 64, 1, 0, 4, "degree_channel", 1),
-            (6, 64, 1, 0, 4, "degree_channel", 2),
-        ],
-    )
-    def test_packed_value_path_matches_dense_operand(self, case: tuple) -> None:
-        from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv import (
-            WignerRuns,
-            runs_op_available,
-        )
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
-            make_triton_value_path,
-        )
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.wigner_packed import (
-            dense_to_packed,
-        )
-
-        if not runs_op_available():
-            pytest.skip("dpa4_wigner_runs operator is unavailable")
-        lmax, channels = case[0], case[1]
-        torch.manual_seed(11)
-        conv = (
-            SO2Convolution(
-                lmax=lmax,
-                mmax=1,
-                channels=channels,
-                n_focus=case[2],
-                focus_dim=case[3],
-                mixing_layers=case[4],
-                radial_so2_mode=case[5],
-                radial_so2_rank=case[6],
-                n_atten_head=1,
-                precision="float32",
-                seed=7,
-                trainable=False,
-            )
-            .to("cuda")
-            .eval()
-        )
-        fused = make_triton_value_path(conv)
-        assert fused is not None
-        gen = torch.Generator(device="cuda").manual_seed(42)
-        dim = (lmax + 1) ** 2
-        x = torch.randn(
-            96, dim, conv.n_focus * conv.so2_focus_dim, device="cuda", generator=gen
-        )
-        src = torch.randint(0, 96, (900,), device="cuda", generator=gen)
-        radial = torch.randn(900, lmax + 1, channels, device="cuda", generator=gen)
-        quat = torch.randn(900, 4, device="cuda", generator=gen)
-        quat = quat / quat.norm(dim=-1, keepdim=True)
-
-        def evaluate(packed: bool):
-            cache = SimpleNamespace(
-                src=src, dst=src, edge_quat=quat, csr_cache={}, D_to_m_cache={}
-            )
-            x_leaf = x.clone().requires_grad_(True)
-            rad_leaf = radial.clone().requires_grad_(True)
-            if packed:
-                provider = WignerRuns(lmax)
-                conv._inference_runs = provider
-                cache.D_full = None
-                wigner = provider.edge_runs(cache).requires_grad_(True)
-                cache.csr_cache = {}
-                conv._inference_runs = SimpleNamespace(edge_runs=lambda _c: wigner)
-            else:
-                conv._inference_runs = None
-                cache.D_full = self._dense_blocks(lmax, quat).requires_grad_(True)
-                wigner = cache.D_full
-            out, _ = fused(x_leaf, cache, rad_leaf)
-            return out, (x_leaf, rad_leaf, wigner)
-
-        out_dense, leaves_dense = evaluate(False)
-        out_packed, leaves_packed = evaluate(True)
-        scale = max(out_dense.abs().max().item(), 1.0)
-        torch.testing.assert_close(out_packed, out_dense, atol=5e-5 * scale, rtol=1e-4)
-        seed = torch.randn_like(out_dense)
-        grads_dense = torch.autograd.grad(out_dense, leaves_dense, seed)
-        grads_packed = torch.autograd.grad(out_packed, leaves_packed, seed)
-        for ref, obs in zip(grads_dense[:2], grads_packed[:2], strict=True):
-            gscale = max(ref.abs().max().item(), 1.0)
-            torch.testing.assert_close(obs, ref, atol=1e-4 * gscale, rtol=1e-4)
-        expected = dense_to_packed(grads_dense[2], lmax)
-        torch.testing.assert_close(
-            grads_packed[2],
-            expected,
-            atol=1e-4 * max(expected.abs().max().item(), 1.0),
-            rtol=1e-4,
-        )
-
-    @requires_cuda
-    def test_cuda_wigner_runs_matches_dense_structural_entries(self) -> None:
-        from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv import (
-            WignerRuns,
-            runs_op_available,
-        )
-
-        if not runs_op_available():
-            pytest.skip("dpa4_wigner_runs operator is unavailable")
-        gen = torch.Generator(device="cuda").manual_seed(17)
-        for lmax in range(1, 7):
-            quat = torch.randn(64, 4, device="cuda", generator=gen)
-            quat = quat / quat.norm(dim=-1, keepdim=True)
-            cache = SimpleNamespace(edge_quat=quat, csr_cache={})
-            observed = WignerRuns(lmax).edge_runs(cache)
-            expected = self._exact_runs(self._dense_blocks(lmax, quat.double()), lmax)
-            torch.testing.assert_close(
-                observed.double(), expected, atol=2e-6, rtol=8e-6
-            )
+    for keep in (False, True):
+        fake = evaluate("meta", keep)
+        if (
+            is_nvidia(backend_device_type())
+            and op_available()
+            and torch.cuda.is_bf16_supported(including_emulation=False)
+        ):
+            with torch.autocast("cuda", torch.bfloat16):
+                actual = evaluate("cuda", keep)
+            for meta, real in zip(fake, actual, strict=True):
+                assert meta.shape == real.shape
+                assert meta.dtype == real.dtype

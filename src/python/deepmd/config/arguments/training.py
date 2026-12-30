@@ -12,6 +12,15 @@ from dargs import (
 from deepmd.config.precision import (
     AmpSchedule,
 )
+from deepmd.config.training import (
+    MODEL_PROB_POLICIES,
+    TASK_SAMPLING_MODES,
+    training_budget,
+    validate_ema_stage,
+)
+from deepmd.data.stat_file import (
+    StatFileSpec,
+)
 
 from .data import (
     training_data_args,
@@ -26,96 +35,81 @@ def _check_enable_amp(spec: str | None) -> bool:
 
 
 def training_args(multi_task: bool = False) -> Argument:
+    epoch_field = "num_epoch_dict" if multi_task else "numb_epoch"
     doc_numb_steps = (
-        "Number of training steps (num_step). Each training uses one batch of data. "
-        "Mutually exclusive with num_epoch in single-task mode. In multi-task "
-        "mode, this is mutually exclusive with num_epoch_dict. "
-        "Accepted names: num_step, num_steps, numb_step, numb_steps, stop_batch."
+        "Number of training steps. Each step uses one batch per process. "
+        f"Omit ``{epoch_field}`` when specifying a step count."
     )
     doc_num_epoch = (
-        "Number of training epochs (num_epoch; can be fractional) for single-task "
-        "mode only. Because each step samples the dataset stochastically, this "
-        "corresponds to an expected epoch count rather than a deterministic full "
-        "pass. When num_step is not set, the total steps are computed as "
-        "ceil(num_epoch * total_numb_batch). total_numb_batch is computed as "
-        "ceil(max_i(n_bch_i / p_i)), where n_bch_i is the number of batches for "
-        "system i and p_i is the sampling probability after sys_probs/auto_prob "
-        "normalization. Mutually exclusive with num_step. For multi-task mode, "
-        "use num_epoch_dict instead. Accepted names: num_epoch, num_epochs, "
-        "numb_epoch, numb_epochs."
+        "Number of epochs for a single task. Fractional epochs are allowed. "
+        "Multiply this target by the nominal number of batches per epoch on "
+        "each process and round up to obtain the step count. Random sampling "
+        "can repeat frames. Omit ``numb_steps`` when using this option."
     )
     doc_num_epoch_dict = (
-        "Number of training epochs for each model branch in multi-task mode "
-        "(can be fractional). This is a dictionary mapping model keys to the "
-        "number of epochs to train that specific model. When set, model_prob "
-        "is derived from the epoch targets and per-task total_numb_batch values: "
-        "model_prob[i] = num_epoch_dict[i] * per_task_total[i] / sum_j(num_epoch_dict[j] * per_task_total[j]). "
-        "Total training steps are computed as "
-        "ceil(sum_i(num_epoch_dict[i] * per_task_total[i])). "
-        "This parameter is mutually exclusive with training.model_prob and "
-        "training.num_step. All model keys must be specified in the dictionary."
+        "Set a positive epoch target for every task in ``model.model_dict``, "
+        "even if there is only one task. Fractional epochs are allowed. "
+        "Multiply each target by the task's nominal batches per epoch on each "
+        "process. Training samples tasks in proportion to these products and "
+        "rounds their sum up once to obtain the step count. Random sampling "
+        "can repeat frames. Omit ``numb_steps`` and ``model_prob``."
     )
-    doc_seed = "The random seed for getting frames from the training data set."
-    doc_disp_file = "The file for printing learning curve."
-    doc_disp_freq = "The frequency of printing learning curve."
-    doc_save_freq = "The frequency of saving check point."
-    doc_save_ckpt = "The path prefix of saving check point files."
+    doc_seed = "Random seed for sampling tasks and training data."
+    doc_disp_file = "Learning curve file."
+    doc_disp_freq = "Training steps between learning curve entries."
+    doc_save_freq = (
+        "Training steps between checkpoints. Values below one disable periodic "
+        "saves. Training always saves the final step."
+    )
+    doc_save_ckpt = "Checkpoint path prefix."
     doc_reset_data_progress = (
-        "On --restart, discard the saved training-data cursors and task/system "
-        "selection RNG, retaining their newly initialized state. Model weights, "
-        "optimizer, learning-rate schedule and training step still resume. "
-        "Use this explicit reset when relocating data or intentionally changing "
-        "data settings; batches may repeat and exact data-order continuation "
-        "is unavailable. By default, saved data progress is restored strictly, "
-        "including dataset locations. Has no effect on fresh training, "
-        "initialization, finetuning or checkpoints without data progress."
+        "On ``--restart``, reset the data position and the random selection of tasks "
+        "and systems. Restore the model, optimizer, learning rate schedule and step. "
+        "Use this when moving data or changing data settings. Batches may repeat "
+        "and the original sampling order is lost. By default, saved data locations "
+        "must match. This option has no effect on fresh training, initialization, "
+        "fine-tuning or restarts without saved data progress."
     )
     doc_save_dir = (
-        "The directory in which periodic checkpoint files are written, "
-        "including the regular checkpoints (the `save_ckpt` prefix) and, when "
-        "EMA is enabled, the EMA checkpoints. It is created recursively if it "
-        "does not exist. The latest-checkpoint symlinks (such as "
-        "`model.ckpt.pt`) and the `checkpoint` pointer file remain in the "
-        "working directory and reference the files in this directory. If not "
-        "set, checkpoints are written to the working directory."
+        "Directory for numbered training and EMA checkpoints. It defaults to "
+        "the directory containing ``save_ckpt``. Missing directories are created "
+        "automatically. The latest checkpoint links and the ``checkpoint`` "
+        "pointer file remain beside ``save_ckpt``."
     )
     doc_max_ckpt_keep = (
-        "The maximum number of recent periodic checkpoints to keep for the "
-        "regular checkpoint family. The EMA checkpoint family inherits this "
-        "value by default unless `ema_ckpt_keep` overrides it. The oldest "
-        "checkpoints are deleted when a family's retention window is exceeded. "
-        "Defaults to 5."
+        "Keep this many recent training checkpoints. A value below 1 keeps all of them."
     )
     doc_ckpt_keep_ratio = (
-        "An alternative to `max_ckpt_keep` that sets the number of retained "
-        "checkpoints as a fraction in (0, 1) of the run: the most recent "
-        "`ceil(ckpt_keep_ratio * ceil(numb_steps / save_freq))` checkpoints are kept. "
-        "When set, it overrides `max_ckpt_keep` and `ema_ckpt_keep`."
+        "Keep the most recent fraction of scheduled checkpoints, rounded up "
+        "to at least one. Count the final step once. Use a fraction strictly "
+        "between 0 and 1. Overrides ``max_ckpt_keep`` and ``ema_ckpt_keep``."
     )
     doc_enable_ema = (
-        "Whether to maintain an exponential moving average (EMA) of model "
-        "parameters during training and save periodic EMA checkpoints with an "
-        "`_ema` suffix in the checkpoint prefix."
+        "Maintain an exponential moving average (EMA) of model parameters and "
+        "save periodic EMA checkpoints with an ``_ema`` suffix in the prefix."
     )
     doc_ema_decay = (
-        "The decay factor used for the exponential moving average of model "
-        "parameters. The EMA update is "
-        "`ema = ema_decay * ema + (1 - ema_decay) * param`."
+        "Decay factor for the moving average of each parameter, "
+        "``ema = ema_decay * ema + (1 - ema_decay) * param``."
     )
     doc_ema_ckpt_keep = (
-        "The maximum number of periodic EMA checkpoints to keep. "
-        "EMA checkpoints use the same prefix-based cleanup rule as regular "
-        "training checkpoints, but with an EMA-specific checkpoint prefix. "
-        "When unset, it inherits `max_ckpt_keep`, so both checkpoint families "
-        "retain the same number by default."
+        "Number of recent EMA checkpoints to keep. Specify a positive value "
+        "or omit it to inherit ``max_ckpt_keep``."
     )
     doc_change_bias_after_training = (
-        "Whether to change the output bias after the last training step, "
-        "by performing predictions using trained model on training data and "
-        "doing least square on the errors to add the target shift on the bias."
+        "After the final step, fit an output bias correction by least squares "
+        "to the training residuals. The EMA checkpoint uses the bias fitted "
+        "to the live model."
     )
-    doc_disp_training = "Displaying verbose information during training."
-    doc_time_training = "Timing during training."
+    doc_disp_training = (
+        "Report training metrics, write the learning curve and run sampled "
+        "validation when available. Full validation has a separate schedule."
+    )
+    doc_time_training = (
+        "Show the estimated finish time and report average step time when "
+        "available. Each displayed interval includes its elapsed time even "
+        "when this option is off."
+    )
     doc_disp_avg = (
         "Display the arithmetic mean of per-step training metrics within each "
         "display interval, separately for each task. Tasks with no training "
@@ -134,62 +128,65 @@ def training_args(multi_task: bool = False) -> Argument:
         "Enable TensorBoard. Training scalars are per-task arithmetic means "
         "of the metrics from participating ranks."
     )
-    doc_tensorboard_log_dir = "The log directory of tensorboard outputs"
-    doc_tensorboard_freq = "The frequency of writing tensorboard events."
-    doc_gradient_max_norm = (
-        "Clips the gradient norm to a maximum value. "
-        "If the gradient norm exceeds this value, it will be clipped to this limit. "
-        "No gradient clipping will occur if set to 0."
-    )
+    doc_tensorboard_log_dir = "Directory for TensorBoard logs."
+    doc_tensorboard_freq = "Training steps between TensorBoard writes."
+    doc_gradient_max_norm = "Maximum gradient norm. Set to 0 to disable clipping."
     doc_stat_file = (
-        "The file path for saving the data statistics results. "
-        "If set, the results will be saved and directly loaded during the next training session, "
-        "avoiding the need to recalculate the statistics. "
-        "If the file extension is .h5 or .hdf5, an HDF5 file is used to store the statistics; "
-        "otherwise, a directory containing NumPy binary files are used."
+        "Path to cached statistics. Use ``.h5`` or ``.hdf5`` for an HDF5 file, "
+        "or a directory for NumPy arrays."
     )
     doc_stat_file_mode = (
-        "The access mode for `stat_file`. "
-        "`update` creates the cache when needed and writes any missing statistics; "
-        "this is the behavior used when the option is omitted. "
-        "`read` requires a complete existing cache and opens it read-only, allowing "
-        "multiple training processes to share an HDF5 statistics file safely."
+        "``update`` creates the cache as needed and writes missing statistics. "
+        "``read`` requires a complete existing cache and opens it read-only so "
+        "several training processes can share one HDF5 file."
     )
     doc_model_prob = (
-        "The visiting probability of each model for each training step in the "
-        "multi-task mode. Only used when num_epoch_dict is not set. If not set "
-        "or an empty dict, defaults to each task's native data size: the number "
-        "of NPY/HDF5 systems, or retained LMDB frames. Grouped inputs sum their native sizes "
-        "without applying group probabilities. Batch size and nominal epoch "
-        "length do not affect these default weights."
+        "For fixed-step training, supply one nonnegative weight per task with "
+        "a finite, positive sum. Training normalizes these weights. Omit "
+        "``model_prob`` or use an empty mapping to follow ``model_prob_policy``."
     )
-    doc_data_dict = "The multiple definition of the data, used in the multi-task mode."
+    doc_model_prob_policy = (
+        "Default task weights for fixed-step training with at least two tasks. "
+        "``native_size`` (default) counts NumPy or HDF5 systems and retained LMDB "
+        "frames. Grouped inputs sum these counts without applying group probabilities. "
+        "``epoch_length`` weights tasks by nominal batches per epoch. "
+        "Explicit ``model_prob`` weights take precedence."
+    )
+    doc_data_dict = (
+        "Training and validation data keyed by the task names in ``model.model_dict``."
+    )
+    doc_task_sampling = (
+        "With ``synchronized`` (default), all processes select the same task at each "
+        "step. With ``independent``, each process draws its own task from the same "
+        "probabilities. Set this option only when there are at least two tasks."
+    )
     doc_zero_stage = (
-        "ZeRO stage for distributed training with torchrun. Stage 0 replicates "
-        "the training state on each rank. Stage 1 shards the optimizer state "
+        "ZeRO stage for distributed training with ``torchrun``. Stage 0 replicates "
+        "the training state on each process. Stage 1 shards the optimizer state "
         "and supports multi-task training. Stages 2 and 3 also shard gradients "
         "and parameters using FSDP2. Stage 3 releases the gathered parameters "
         "after the forward pass and gathers them again for the backward pass. "
-        "Stages 2 and 3 require PyTorch 2.6 or later and single-task training "
-        "without `enable_compile`, `enable_ema` or `validating.full_validation`. "
-        "Disable `change_bias_after_training` when using any sharding stage. "
-        "Single-process runs use stage 0."
+        "Stages 2 and 3 require single-task training and "
+        "``enable_compile`` set to false. Disable ``change_bias_after_training`` "
+        "when using any sharding stage. Requesting stage 2 or 3 in the input "
+        "rules out EMA and full validation even on a single process, where "
+        "training runs at stage 0."
     )
     doc_neighbor_graph_method = (
-        "Select the neighbor search for training and validation. "
-        "For full neighborhoods, `auto` uses `nv` on CUDA when nvalchemiops is "
-        "available and `dense` otherwise. For bounded neighborhoods, `auto` "
-        "chooses between cell lists and all-pairs search. `dense` selects "
-        "all-pairs search for every task. `nv` requires CUDA, nvalchemiops "
-        "and at least one full-neighborhood task. Bounded tasks then use `auto`."
+        "Select the neighbor search for training and validation. Full neighborhoods "
+        "include every eligible neighbor within the cutoff, as in DPA4 and DPA4C. "
+        "Bounded neighborhoods cap the count.\n\n"
+        "- ``auto`` uses ``nv`` for full neighborhoods on CUDA with nvalchemiops "
+        "and ``dense`` for other full neighborhoods. For bounded neighborhoods, "
+        "it chooses between cell lists and all-pairs search.\n"
+        "- ``dense`` selects all-pairs search for every task.\n"
+        "- ``nv`` requires CUDA, nvalchemiops and at least one full-neighborhood "
+        "task. Bounded tasks then use ``auto``."
     )
 
-    arg_training_data = training_data_args()
-    arg_validation_data = validation_data_args()
-
     data_args = [
-        arg_training_data,
-        arg_validation_data,
+        training_data_args(),
+        validation_data_args(),
         Argument(
             "stat_file",
             str,
@@ -200,30 +197,25 @@ def training_args(multi_task: bool = False) -> Argument:
             "stat_file_mode",
             str,
             optional=True,
-            default="update",
-            extra_check=lambda x: x in {"read", "update"},
-            extra_check_errmsg="must be either 'read' or 'update'",
+            default=StatFileSpec.mode,
             doc=doc_stat_file_mode,
         ),
     ]
-    args = (
-        data_args
-        if not multi_task
-        else [
+    if multi_task:
+        args = [
             Argument(
                 "task_sampling",
                 str,
                 optional=True,
-                extra_check=lambda x: x in ("synchronized", "independent"),
-                doc="Multitask selection across ranks: synchronized or independent. "
-                "Requires at least two tasks; omission uses synchronized sampling.",
+                extra_check=lambda x: x in TASK_SAMPLING_MODES,
+                doc=doc_task_sampling,
             ),
             Argument(
                 "model_prob_policy",
                 str,
                 optional=True,
-                extra_check=lambda x: x in ("native_size", "epoch_length"),
-                doc="Default task weights for fixed-step multi-task training: native_size (default) or epoch_length, proportional to nominal batches per task. Explicit model_prob takes precedence.",
+                extra_check=lambda x: x in MODEL_PROB_POLICIES,
+                doc=doc_model_prob_policy,
             ),
             Argument("model_prob", dict, optional=True, default={}, doc=doc_model_prob),
             Argument(
@@ -235,7 +227,17 @@ def training_args(multi_task: bool = False) -> Argument:
             ),
             Argument("data_dict", dict, data_args, repeat=True, doc=doc_data_dict),
         ]
-    )
+    else:
+        args = [
+            *data_args,
+            Argument(
+                "numb_epoch",
+                [int, float],
+                optional=True,
+                doc=doc_num_epoch,
+                alias=["num_epochs", "num_epoch", "numb_epochs"],
+            ),
+        ]
 
     args += [
         Argument(
@@ -249,13 +251,6 @@ def training_args(multi_task: bool = False) -> Argument:
                 "num_steps",
                 "numb_step",
             ],
-        ),
-        Argument(
-            "numb_epoch",
-            [int, float],
-            optional=True,
-            doc=doc_num_epoch,
-            alias=["num_epochs", "num_epoch", "numb_epochs"],
         ),
         Argument("seed", [int, None], optional=True, doc=doc_seed),
         Argument(
@@ -404,8 +399,8 @@ def training_args(multi_task: bool = False) -> Argument:
             bool,
             optional=True,
             default=False,
-            doc="Enable torch.compile and Inductor kernel fusion during training. "
-            "The first training step will be slower due to one-time compilation.",
+            doc="Compile training computations with ``torch.compile``. "
+            "Compilation can add startup time.",
         ),
         Argument(
             "enable_amp",
@@ -413,89 +408,51 @@ def training_args(multi_task: bool = False) -> Argument:
             optional=True,
             default=None,
             extra_check=_check_enable_amp,
-            doc="Use 'bf16' or 'fp16' for mixed-precision training on NVIDIA GPUs. "
-            "Append a fraction in [0, 1], such as 'bf16:0.9', to disable AMP and TF32 "
-            "for the remaining steps. The default fraction is 1. "
-            "A null value preserves the descriptor's use_amp setting.",
+            doc="Use ``bf16`` or ``fp16`` for mixed-precision training on CUDA. "
+            "Omit this field or set it to null to disable training autocast. "
+            "DPA4 applies autocast to interaction blocks and spin-free DPA4C "
+            "to edge features. Native-spin DPA4C and Hessian supervision "
+            "use full precision. Append a fraction in [0, 1] (default 1) to "
+            "specify how much of the run uses mixed precision. For example, "
+            "``bf16:0.9`` uses BF16 for the first 90% of steps and disables AMP "
+            "and TF32 for the rest. Restarts count completed steps.",
         ),
         Argument(
             "enable_tf32",
             bool,
             optional=True,
             default=False,
-            doc="Enable TF32 matmul precision for CUDA training forwards. "
-            "Eval-time TF32 is controlled separately by `validating.tf32_infer` or `DP_TF32_INFER`.",
+            doc="Use TF32 for CUDA matrix multiplication in training forward passes. "
+            "Validation uses ``validating.tf32_infer`` unless overridden by "
+            "``DP_TF32_INFER``.",
         ),
     ]
 
     def _validate_stat_file_mode(data: dict[str, Any], scope: str) -> None:
-        if data.get("stat_file_mode") == "read" and not data.get("stat_file"):
-            raise ValueError(
-                f"{scope}.stat_file_mode='read' requires {scope}.stat_file."
+        try:
+            StatFileSpec(
+                data.get("stat_file"), data.get("stat_file_mode", StatFileSpec.mode)
             )
+        except ValueError as err:
+            raise ValueError(f"{scope}: {err}") from err
 
-    def training_extra_check(data: dict | None) -> bool:
-        if data is None:
-            return True
-        if (
-            multi_task
-            and "task_sampling" in data
-            and len(data.get("data_dict", {})) < 2
-        ):
-            raise ValueError("training.task_sampling requires at least two tasks.")
+    def training_extra_check(data: dict[str, Any]) -> bool:
+        tasks = data.get("data_dict", {})
+        training_budget(data, multi_task=multi_task, tasks=tasks)
+        validate_ema_stage(
+            int(data.get("zero_stage", 0)), enable_ema=data.get("enable_ema", False)
+        )
         if multi_task:
-            for model_key, data_dict in data.get("data_dict", {}).items():
-                _validate_stat_file_mode(
-                    data_dict,
-                    f"training.data_dict[{model_key!r}]",
-                )
+            for key, task in tasks.items():
+                _validate_stat_file_mode(task, f"training.data_dict[{key!r}]")
         else:
             _validate_stat_file_mode(data, "training")
-        num_steps = data.get("numb_steps")
-        num_epoch = data.get("numb_epoch")
-        num_epoch_dict = data.get("num_epoch_dict", {})
-        model_prob = data.get("model_prob", {})
-        zero_stage = int(data.get("zero_stage", 0))
-        if data.get("enable_ema", False) and zero_stage >= 2:
-            raise ValueError(
-                "training.enable_ema currently only supports training.zero_stage < 2."
-            )
-        if multi_task:
-            if num_epoch is not None:
-                raise ValueError(
-                    "training.num_epoch is only supported in single-task mode."
-                )
-            if num_epoch_dict:
-                if num_steps is not None:
-                    raise ValueError(
-                        "training.num_epoch_dict is mutually exclusive with training.num_step."
-                    )
-                if model_prob:
-                    raise ValueError(
-                        "training.num_epoch_dict is mutually exclusive with training.model_prob."
-                    )
-            else:
-                if num_steps is None:
-                    raise ValueError(
-                        "Multi-task mode requires either training.numb_steps or training.num_epoch_dict."
-                    )
-        else:
-            if num_steps is not None and num_epoch is not None:
-                raise ValueError(
-                    "training.num_step and training.num_epoch are mutually exclusive."
-                )
-            if num_steps is None and num_epoch is None:
-                raise ValueError(
-                    "Single-task mode requires either training.numb_steps or training.num_epoch."
-                )
         return True
 
-    doc_training = "The training options."
     return Argument(
         "training",
         dict,
         args,
-        [],
-        doc=doc_training,
+        doc="Training budget, data selection, reporting and checkpoint settings.",
         extra_check=training_extra_check,
     )

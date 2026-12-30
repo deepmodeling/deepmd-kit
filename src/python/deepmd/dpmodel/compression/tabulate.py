@@ -7,6 +7,10 @@ import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_asarray_nodetach,
+)
+from deepmd.dpmodel.precision import (
+    is_half_precision,
 )
 
 
@@ -39,73 +43,81 @@ def tabulate_points(
         Embeddings with shape (npoints, width).
     """
     xp = array_api_compat.array_namespace(x)
-    points = xp.reshape(x, (x.shape[0], 1))
-    table = tables[index]
-    return tabulate_fusion(
-        table, table_info[index], points, table.shape[1] // 6, angular=angular
-    )[:, 0, :]
+    device = array_api_compat.device(x)
+    xx = xp.reshape(x, (x.shape[0],))
+    if is_half_precision(x.dtype):
+        xx = xp.astype(xx, xp.float32)
+    table = xp_asarray_nodetach(xp, tables[index], dtype=xx.dtype, device=device)
+    info = xp_asarray_nodetach(xp, table_info[index], device=device)
 
+    lower, upper, table_max, stride0, stride1 = (info[i] for i in range(5))
 
-def tabulate_fusion(
-    table: Array,
-    table_info: Array,
-    em_x: Array,
-    last_layer_size: int,
-    reference: Array | None = None,
-    *,
-    angular: bool = False,
-) -> Array:
-    """Evaluate tabulated embedding-net values with C1 extrapolation."""
-    if reference is None:
-        xp = array_api_compat.array_namespace(em_x)
-        reference = em_x
-    else:
-        xp = array_api_compat.array_namespace(em_x, reference)
-    device = array_api_compat.device(reference)
-    table = xp.asarray(table[...], dtype=reference.dtype, device=device)
-    table_info = xp.asarray(table_info[...], dtype=reference.dtype, device=device)
-
-    nloc, nnei = em_x.shape[:2]
-    xx = xp.reshape(em_x, (nloc, nnei))
-    lower = table_info[0]
-    upper = table_info[1]
-    table_max = table_info[2]
-    stride0 = table_info[3]
-    stride1 = table_info[4]
-
-    # The fine grid starts at the first row for radial tables. Angular
-    # tables prepend a coarse grid from -table_max to lower.
+    # Match spline::Layout in the stored grid precision. Casting the bounds
+    # before truncation can shift a segment or add an unreachable endpoint row.
     table_min = -table_max if angular else lower
-    lower_idx = xp.astype(xp.floor((lower - table_min) / stride1), xp.int64)
-    upper_idx = lower_idx + xp.astype(xp.floor((upper - lower) / stride0), xp.int64)
-    # With no radial tail the endpoint belongs to the final fine interval.
-    # An angular table always stores a row starting at the upper transition.
+    zero = xp.zeros((), dtype=xp.int64, device=device)
+    first = (
+        xp.astype(xp.trunc((lower - table_min) / stride1), xp.int64)
+        if angular
+        else zero
+    )
+    count = xp.astype(xp.trunc((upper - lower) / stride0), xp.int64)
+
+    # With no radial tail (table_max <= upper) every point uses the fine
+    # region. An angular table always stores a row starting at upper.
+    upper_span = xp.nextafter(table_max, table_min) - upper
+    upper_stride = stride1
+    if not angular:
+        fine_only = table_max <= upper
+        upper_span = xp.where(fine_only, table_max - lower, upper_span)
+        upper_stride = xp.where(fine_only, stride0, stride1)
+    tail = xp.astype(xp.trunc(upper_span / upper_stride), xp.int64)
+
+    # Locate points without rounding either coordinates or knots to a lower
+    # precision. Only the polynomial and extrapolation use the output dtype.
+    if info.dtype != xx.dtype:
+        if not angular:
+            # A fine-only grid can end before the upper transition.
+            count = xp.where(fine_only, xp.minimum(count, tail + 1), count)
+        dtype = xp.result_type(xx.dtype, info.dtype)
+        bounds = xp.astype(info, dtype, copy=False)
+        lower, upper, table_max, stride0, stride1 = (bounds[i] for i in range(5))
+        table_min = -table_max if angular else lower
+        xx = xp_asarray_nodetach(xp, xx, dtype=dtype, device=device)
     fine = xx < upper
     if not angular:
-        fine = fine | (table_max == upper)
+        fine = fine | fine_only
+    upper_idx = first + count if angular else count
     start = xp.where(fine, lower, upper)
     stride = xp.where(fine, stride0, stride1)
-    offset = xp.where(fine, lower_idx, upper_idx)
+    offset = xp.where(fine, first, upper_idx)
+    limit = xp.where(fine, xp.maximum(count - 1, zero), tail)
     if angular:
-        start = xp.where(xx < lower, table_min, start)
-        stride = xp.where(xx < lower, stride1, stride)
-        offset = xp.where(xx < lower, xp.zeros_like(offset), offset)
+        below_lower = xx < lower
+        start = xp.where(below_lower, table_min, start)
+        stride = xp.where(below_lower, stride1, stride)
+        offset = xp.where(below_lower, zero, offset)
+        limit = xp.where(below_lower, xp.maximum(first - 1, zero), limit)
 
-    # Extrapolation uses the tangent of the interval containing the endpoint.
-    # A partial coarse interval can end before the final stored row because
-    # the grid offsets count whole intervals in each region separately.
+    # Extrapolation uses the tangent at the clamped endpoint in the interval
+    # determined by table_info, independent of trailing storage rows.
     bounded = xp.where(
         xx < table_min, table_min, xp.where(xx < table_max, xx, table_max)
     )
-    last_idx = xp.full(xx.shape, table.shape[0] - 1, dtype=xp.int64, device=device)
-    table_idx = offset + xp.astype(xp.floor((bounded - start) / stride), xp.int64)
-    table_idx = xp.minimum(table_idx, last_idx)
-    dx = bounded - (xp.astype(table_idx - offset, reference.dtype) * stride + start)
+    local_idx = xp.minimum(
+        xp.astype(xp.trunc((bounded - start) / stride), xp.int64),
+        limit,
+    )
+    table_idx = offset + local_idx
+    dx = bounded - (xp.astype(local_idx, xx.dtype) * stride + start)
     extrapolate_delta = xx - bounded
+    if xx.dtype != table.dtype:
+        dx = xp.astype(dx, table.dtype)
+        extrapolate_delta = xp.astype(extrapolate_delta, table.dtype)
 
-    coeff = xp.take(table, xp.reshape(table_idx, (-1,)), axis=0)
-    coeff = xp.reshape(coeff, (nloc, nnei, last_layer_size, 6))
-    dx = xp.reshape(dx, (nloc, nnei, 1))
+    coeff = xp.take(table, table_idx, axis=0)
+    coeff = xp.reshape(coeff, (xx.shape[0], table.shape[1] // 6, 6))
+    dx = dx[:, None]
     values = (
         coeff[..., 0]
         + (
@@ -127,5 +139,5 @@ def tabulate_fusion(
         )
         * dx
     )
-    extrapolate_delta = xp.reshape(extrapolate_delta, (nloc, nnei, 1))
-    return values + values_grad * extrapolate_delta
+    result = values + values_grad * extrapolate_delta[:, None]
+    return xp.astype(result, x.dtype, copy=False)

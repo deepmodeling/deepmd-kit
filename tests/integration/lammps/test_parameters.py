@@ -15,12 +15,14 @@ import pytest
 from ...cases.data import (
     water,
 )
+from ...cases.deployment.expected import (
+    read_expected_ref,
+)
 from .launch import (
     run_lmp,
 )
 from .models import (
     MODEL_DIR,
-    read_expected_ref,
 )
 from .pair import (
     CENTROID_COMMANDS,
@@ -54,16 +56,18 @@ def lmp(data_file: Path) -> Iterator[Lammps]:
 
 
 @pytest.mark.parametrize(
-    ("model", "frame"),
+    ("model", "frame", "section"),
     [
-        (pt2_file, ""),
-        (pt2_file, "fparam 0.25852028"),
-        (pt2_file_no_default, "fparam 0.25852028"),
+        (pt2_file, "", "default"),
+        (pt2_file, "fparam 0.5", "override"),
+        (pt2_file_no_default, "fparam 0.25852028", "default"),
     ],
 )
-def test_pair_deepmd_fparam_aparam(lmp: Lammps, model: Path, frame: str) -> None:
-    """Explicit and default frame parameters yield the same energy and forces."""
-    ref = read_expected_ref(pt2_file.with_suffix(".expected"))["default"]
+def test_pair_deepmd_fparam_aparam(
+    lmp: Lammps, model: Path, frame: str, section: str
+) -> None:
+    """Check both default selection and a distinct explicit frame condition."""
+    ref = read_expected_ref(pt2_file.with_suffix(".expected"))[section]
     lmp.command(f"pair_style deepmd {model.resolve()} {frame} aparam 0.25852028")
     lmp.command("pair_coeff * *")
     lmp.commands_list(CENTROID_COMMANDS)
@@ -103,8 +107,7 @@ def test_ttm_periodic_cell(
     )
 
     # The last cell has temperature one. Atoms outside the fix group receive zero.
-    # Keep fix ttm alive: it adds forces but no potential energy, and some
-    # LAMMPS versions leave its atom callbacks registered after unfix.
+    # The temperature fix adds forces but no potential energy.
     lmp.commands_list(
         [
             "compute tagged moving property/atom type",
@@ -121,13 +124,15 @@ def _check_parameters(
     reference_eval: Callable[..., tuple[np.ndarray, ...]],
     fparam: float,
     aparam: np.ndarray,
-    derivative_source: str | None = None,
+    *,
+    model: Path,
+    derivative: bool = False,
 ) -> None:
     """Compare LAMMPS with direct model evaluation on the initial coordinates."""
 
     def evaluate(frame_parameter: float) -> tuple[np.ndarray, ...]:
         return reference_eval(
-            pt2_file,
+            model,
             water.COORD.reshape(1, -1),
             np.diag(water.BOX[1:6:2]).reshape(1, -1),
             type_all - 1,
@@ -143,7 +148,7 @@ def _check_parameters(
         rtol=1.0e-6,
         atol=1.0e-8,
     )
-    if derivative_source is not None:
+    if derivative:
         eps = 1.0e-6
         energies = [evaluate(fparam + offset)[0].item() for offset in [-eps, eps]]
         reference = (energies[1] - energies[0]) / (2.0 * eps)
@@ -152,27 +157,13 @@ def _check_parameters(
         )
 
 
-def test_override_default_fparam(
-    lmp: Lammps, reference_eval: Callable[..., tuple[np.ndarray, ...]]
-) -> None:
-    """A constant frame parameter overrides the model default."""
-    lmp.commands_list(
-        [
-            f"pair_style deepmd {pt2_file} fparam 0.5 aparam 0.25852028",
-            "pair_coeff * *",
-            "run 0",
-        ]
-    )
-    _check_parameters(lmp, reference_eval, 0.5, np.full(len(water.COORD), 0.25852028))
-    lmp.command("run 1")
-
-
-@pytest.mark.parametrize("source", ["compute", "fix", "atom_compute"])
+@pytest.mark.parametrize("source", ["compute", "fix", "fix_vector", "atom_compute"])
 def test_parameter_source_lookup(
     lmp: Lammps, reference_eval: Callable[..., tuple[np.ndarray, ...]], source: str
 ) -> None:
     """Read fix/compute parameters through the supported LAMMPS API."""
     # A missing global source must not silently pass via default_fparam.
+    model = pt2_file_no_default if source == "fix_vector" else pt2_file
     fparam = 0.5
     aparam = np.full(len(water.COORD), 0.25852028)
     # Keep coordinates fixed while ave/time samples its input.
@@ -182,11 +173,17 @@ def test_parameter_source_lookup(
         lmp.command("compute parameter all reduce ave v_atom_parameter")
         options = f"fparam_from_compute parameter aparam {aparam[0]}"
         derivative_source = "c_parameter"
-    elif source == "fix":
+    elif source in ("fix", "fix_vector"):
         lmp.command(f"variable parameter equal {fparam}")
-        lmp.command("fix parameter all ave/time 1 1 1 v_parameter")
-        options = f"fparam_from_fix parameter aparam {aparam[0]}"
-        derivative_source = "f_parameter"
+        if source == "fix_vector":
+            lmp.command("variable dummy equal 0")
+            lmp.command("fix parameter all ave/time 1 1 1 v_dummy v_parameter")
+            options = f"fparam_from_fix parameter 2 aparam {aparam[0]}"
+            derivative_source = "f_parameter[2]"
+        else:
+            lmp.command("fix parameter all ave/time 1 1 1 v_parameter")
+            options = f"fparam_from_fix parameter aparam {aparam[0]}"
+            derivative_source = "f_parameter"
     else:
         # Assign by atom ID so a broadcast or reordering changes the result.
         aparam = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
@@ -196,18 +193,25 @@ def test_parameter_source_lookup(
         lmp.command("compute parameter all property/atom d_parameter")
         options = f"fparam {fparam} aparam_from_compute parameter"
         derivative_source = None
-    lmp.command(f"pair_style deepmd {pt2_file.resolve()} {options}")
+    lmp.command(f"pair_style deepmd {model.resolve()} {options}")
     lmp.command("pair_coeff * *")
     lmp.command("run 1")
     if derivative_source is not None:
         lmp.command(f"compute dedn all deepmd/fparam/dedn {derivative_source}")
         lmp.command("thermo_style custom step pe c_dedn")
     lmp.command("run 0")
-    _check_parameters(lmp, reference_eval, fparam, aparam, derivative_source)
+    _check_parameters(
+        lmp,
+        reference_eval,
+        fparam,
+        aparam,
+        model=model,
+        derivative=derivative_source is not None,
+    )
 
 
 def test_compute_sources_match_explicit_parameters(
-    lmp: Lammps, data_file: Path
+    lmp: Lammps, reference_eval: Callable[..., tuple[np.ndarray, ...]]
 ) -> None:
     """Use zero temperature and the atom type as the frame and atom inputs."""
     lmp.commands_list(
@@ -220,61 +224,9 @@ def test_compute_sources_match_explicit_parameters(
             "run 0",
         ]
     )
-    with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as explicit:
-        explicit.commands_list(atomic_lammps_commands(data_file, masses=(16,)))
-        explicit.commands_list(
-            [
-                f"pair_style deepmd {pt2_file_no_default} fparam 0.0 aparam 1.0",
-                "pair_coeff * *",
-                "run 0",
-            ]
-        )
-        assert lmp.get_thermo("pe") == pytest.approx(explicit.get_thermo("pe"))
-        assert np.array(lmp.gather_atoms("f", 1, 3)) == pytest.approx(
-            np.array(explicit.gather_atoms("f", 1, 3))
-        )
-
-
-def _energy_and_dedn(
-    data_file: Path, fparam: float, *, from_fix: bool
-) -> tuple[float, float | None]:
-    """Sample the second component of a fix vector at the current step."""
-    with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
-        lmp.commands_list(atomic_lammps_commands(data_file, masses=(16,)))
-        options = f"fparam {fparam}"
-        if from_fix:
-            lmp.commands_list(
-                [
-                    f"variable fp equal {fparam}",
-                    "variable dummy equal 0.0",
-                    "fix fpfix all ave/time 1 1 1 v_dummy v_fp",
-                ]
-            )
-            options = "fparam_from_fix fpfix 2"
-        lmp.command(
-            f"pair_style deepmd {pt2_file_no_default} {options} aparam 0.25852028"
-        )
-        lmp.command("pair_coeff * *")
-        if from_fix:
-            lmp.command("compute dedn all deepmd/fparam/dedn f_fpfix[2]")
-            lmp.command("thermo_style custom step pe c_dedn")
-        lmp.command("run 1")
-        derivative = lmp.extract_compute("dedn", 0, 0) if from_fix else None
-        return lmp.get_thermo("pe"), derivative
-
-
-def test_pair_fparam_from_fix(data_file: Path) -> None:
-    """Compare the vector source to a direct input and a numerical derivative."""
-    fparam = 0.25852028
-    eps = 1.0e-6
-    energy, dedn = _energy_and_dedn(data_file, fparam, from_fix=True)
-    direct, _ = _energy_and_dedn(data_file, fparam, from_fix=False)
-    assert energy == pytest.approx(direct)
-    minus, plus = [
-        _energy_and_dedn(data_file, fparam + shift, from_fix=True)[0]
-        for shift in (-eps, eps)
-    ]
-    assert dedn == pytest.approx((plus - minus) / (2 * eps), rel=1.0e-4, abs=1.0e-4)
+    _check_parameters(
+        lmp, reference_eval, 0.0, np.ones(len(water.COORD)), model=pt2_file_no_default
+    )
 
 
 @pytest.mark.parametrize("use_compute", [False, True])

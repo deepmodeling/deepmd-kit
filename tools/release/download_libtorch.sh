@@ -4,27 +4,51 @@ set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 destination=${1:-"$root"}
-archive=${LIBTORCH_ARCHIVE:-"$root/libtorch.zip"}
-url=$(cat "$root/libtorch.url")
+version=$(cat "$root/libtorch.version")
 mkdir -p "$destination"
 destination=$(CDPATH='' cd -- "$destination" && pwd -P)
 
-if [ ! -d "$destination/libtorch" ]; then
+check_runtime() {
+	libraries="libtorch.so libtorch_cpu.so libc10.so"
+	case "$version" in
+	*+cu*) libraries="$libraries libtorch_cuda.so libc10_cuda.so" ;;
+	esac
+	for lib in $libraries; do
+		if [ ! -s "$1/lib/$lib" ]; then
+			echo "Incomplete LibTorch installation at $1. Use an empty destination directory." >&2
+			exit 1
+		fi
+	done
+	if [ -n "$version" ] && [ "$(cat "$1/build-version")" != "$version" ]; then
+		echo "Expected LibTorch $version at $1. Use an empty destination directory." >&2
+		exit 1
+	fi
+}
+
+if [ -e "$destination/libtorch" ]; then
+	if [ -z "$version" ]; then
+		echo "Cannot verify the existing LibTorch build. Use an empty destination directory." >&2
+		exit 1
+	fi
+	check_runtime "$destination/libtorch"
+else
+	work=$(mktemp -d "$destination/.libtorch.XXXXXX")
+	trap 'rm -rf "$work"' EXIT
+	archive=${LIBTORCH_ARCHIVE:-"$work/libtorch.zip"}
+	url=$(cat "$root/libtorch.url")
 	if command -v curl >/dev/null; then
 		curl -fL --retry 3 -o "$archive" "$url"
 	else
 		wget -O "$archive" "$url"
 	fi
 	if command -v unzip >/dev/null; then
-		unzip -q -o "$archive" -d "$destination"
+		unzip -q "$archive" -d "$work"
 	else
 		python=$(command -v python3 || command -v python)
-		"$python" -m zipfile -e "$archive" "$destination"
+		"$python" -m zipfile -e "$archive" "$work"
 	fi
-fi
-if [ ! -f "$destination/libtorch/lib/libtorch.so" ]; then
-	echo "Missing $destination/libtorch/lib/libtorch.so" >&2
-	exit 1
+	check_runtime "$work/libtorch"
+	mv -T "$work/libtorch" "$destination/libtorch"
 fi
 # Escape the destination for a double-quoted, sourceable shell assignment.
 directory=$(printf '%s' "$destination" | sed 's/["$`\\]/\\&/g')

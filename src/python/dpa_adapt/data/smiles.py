@@ -10,6 +10,9 @@ import random
 import re
 import shutil
 import warnings
+from contextlib import (
+    closing,
+)
 from dataclasses import (
     dataclass,
 )
@@ -17,7 +20,11 @@ from pathlib import (
     Path,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
+)
+from zipfile import (
+    BadZipFile,
 )
 
 import numpy as np
@@ -25,26 +32,87 @@ from dpdata.periodic_table import (
     ELEMENTS,
 )
 
+from dpa_adapt._validation import (
+    label_name,
+)
+from dpa_adapt.data.loader import (
+    _set_nframes,
+)
 
-def _find_column(columns: list[str], choices: list[str]) -> str:
-    lower_map = {col.lower(): col for col in columns}
+if TYPE_CHECKING:
+    from collections.abc import (
+        Generator,
+        Iterator,
+        Sequence,
+    )
+
+
+def _find_column(columns: list[str], *choices: str) -> str:
+    """Match normalized names in priority order and retain the original key."""
     for choice in choices:
-        if choice.lower() in lower_map:
-            return lower_map[choice.lower()]
+        key = choice.strip().casefold()
+        matches = [col for col in columns if col.strip().casefold() == key]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous column {choice!r} in {columns}.")
+        if matches:
+            return matches[0]
     raise KeyError(f"None of columns {choices} found in {columns}")
 
 
-def _parse_property_value(raw_value: object) -> float:
-    if isinstance(raw_value, (int, float)):
-        return float(raw_value)
-    text = str(raw_value).strip()
+def _smiles_column(columns: list[str], preferred: str) -> str:
+    return _find_column(columns, preferred, "SMILES", "smi", "mol")
+
+
+def _table_rows(dataset: str | Path) -> Generator[Sequence[Any]]:
+    """Read the original header and rows in order without renaming columns."""
+    path = Path(dataset)
+    if path.suffix.lower() in {".xlsx", ".xls"}:
+        from openpyxl import (
+            load_workbook,
+        )
+
+        with (
+            path.open("rb") as stream,
+            closing(load_workbook(stream, read_only=True, data_only=True)) as workbook,
+        ):
+            yield from workbook.worksheets[0].values
+    else:
+        with path.open(newline="", encoding="utf-8") as stream:
+            yield from csv.reader(stream)
+
+
+def is_molecular_table(path: str | Path, smiles_col: str = "SMILES") -> bool:
+    """Detect SMILES from the header without reading data rows."""
+    suffix = Path(path).suffix.lower()
+    if suffix not in {".csv", ".xlsx", ".xls"}:
+        return False
     try:
-        return float(text)
-    except ValueError:
-        match = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", text)
-        if match:
-            return float(match.group(0))
-        raise
+        with closing(_table_rows(path)) as rows:
+            columns = list(map(str, next(rows, ())))
+    except (ImportError, OSError, ValueError, csv.Error, BadZipFile):
+        return False
+    if suffix == ".csv" and any(
+        not col.strip() or not col.strip().isprintable() for col in columns
+    ):
+        return False
+    try:
+        _smiles_column(columns, smiles_col)
+    except KeyError:
+        return False
+    return True
+
+
+def _parse_property_value(raw_value: object) -> float:
+    """Read one scalar with an optional assignment and unit, without conversion."""
+    match = re.fullmatch(
+        r"(?:[^\W\d]\w*\s*=\s*)?"
+        r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)"
+        r"(?:\s*[^\W\d_]+(?:/[^\W\d_]+)*|\s*%)?",
+        str(raw_value).strip(),
+    )
+    if not match or not np.isfinite(value := float(match[1])):
+        raise ValueError(f"Expected one finite scalar, got {raw_value!r}.")
+    return value
 
 
 def read_mol_coords(path: str | Path) -> tuple[list[str], np.ndarray]:
@@ -140,17 +208,16 @@ def _read_rdkit_coords(path: str | Path) -> tuple[list[str], np.ndarray]:
     if mol.GetNumConformers() == 0:
         raise ValueError(f"Structure file has no 3D conformer: {structure_path}")
 
-    conf = mol.GetConformer()
-    symbols: list[str] = []
-    coords: list[list[float]] = []
-    for atom in mol.GetAtoms():
-        symbol = atom.GetSymbol()
+    return _conformer_coords(mol, str(structure_path))
+
+
+def _conformer_coords(mol: Any, source: str) -> tuple[list[str], np.ndarray]:
+    """Return elements and coordinates in the conformer's atom order."""
+    symbols = [atom.GetSymbol() for atom in mol.GetAtoms()]
+    for symbol in symbols:
         if symbol not in ELEMENTS:
-            raise ValueError(f"Unknown element {symbol!r} in {structure_path}")
-        pos = conf.GetAtomPosition(atom.GetIdx())
-        symbols.append(symbol)
-        coords.append([pos.x, pos.y, pos.z])
-    return symbols, np.asarray(coords, dtype=np.float32)
+            raise ValueError(f"Unknown element {symbol!r} in {source}")
+    return symbols, np.asarray(mol.GetConformer().GetPositions(), dtype=np.float32)
 
 
 def read_structure_coords(path: str | Path) -> tuple[list[str], np.ndarray]:
@@ -211,32 +278,22 @@ def smiles_to_3d_coords(
     if status != 0:
         raise ValueError(f"RDKit failed to embed 3D coordinates for SMILES: {smiles!r}")
     try:
-        if AllChem.MMFFHasAllMoleculeParams(mol):
+        use_mmff = AllChem.MMFFHasAllMoleculeParams(mol)
+        if use_mmff:
             AllChem.MMFFOptimizeMolecule(mol, maxIters=500)
-        else:
-            AllChem.UFFOptimizeMolecule(mol, maxIters=500)
     except (RuntimeError, ValueError):
+        use_mmff = False
+    if not use_mmff:
         try:
             AllChem.UFFOptimizeMolecule(mol, maxIters=500)
         except (RuntimeError, ValueError) as exc:
             warnings.warn(
                 f"Using the unoptimized conformer for {smiles!r}: {exc}",
                 RuntimeWarning,
+                stacklevel=2,
             )
 
-    conf = mol.GetConformer()
-    symbols: list[str] = []
-    coords: list[list[float]] = []
-    for atom in mol.GetAtoms():
-        pos = conf.GetAtomPosition(atom.GetIdx())
-        symbol = atom.GetSymbol()
-        if symbol not in ELEMENTS:
-            raise ValueError(
-                f"Unknown element {symbol!r} generated from SMILES {smiles!r}"
-            )
-        symbols.append(symbol)
-        coords.append([pos.x, pos.y, pos.z])
-    return symbols, np.asarray(coords, dtype=np.float32)
+    return _conformer_coords(mol, f"SMILES {smiles!r}")
 
 
 def _has_overlapping_atoms(coords: np.ndarray, tol: float) -> bool:
@@ -255,18 +312,54 @@ def _build_type_map_from_elements(used_elements: set[str]) -> list[str]:
 _Record = tuple[list[str], np.ndarray, float, int]  # symbols, coords, value, row_idx
 
 
-def _table_rows(dataset: str | Path) -> list[dict[str, Any]]:
-    """Read the table using the sheet or encoding used for format detection."""
-    if Path(dataset).suffix.lower() in {".xlsx", ".xls"}:
-        import pandas as pd
+def _molecular_rows(
+    data: str | Path | dict[str, Any],
+    mol_dir: str | Path | None,
+    mol_template: str,
+    smiles_col: str,
+    property_col: str | None,
+) -> Iterator[tuple[int, dict[str, Any], str | Path, Any]]:
+    """Pair each original table row with a SMILES string or a structure file."""
+    if isinstance(data, dict):
+        if mol_dir is None:
+            mol_dir = data.get("mol_dir")
+        smiles_col = data.get("smiles_col", smiles_col)
+        data = data["dataset"]
+    with closing(_table_rows(data)) as rows:
+        columns = list(map(str, next(rows, ())))
+        if not columns:
+            return
+        if property_col is not None:
+            property_col = _find_column(columns, property_col)
+        if mol_dir is None:
+            smiles_col = _smiles_column(columns, smiles_col)
+        for index, values in enumerate(rows):
+            if not values:
+                continue
+            if len(values) != len(columns):
+                raise ValueError(
+                    f"Row {index} has {len(values)} values for {len(columns)} columns."
+                )
+            row = dict(zip(columns, values, strict=True))
+            source = (
+                str(row[smiles_col])
+                if mol_dir is None
+                else (Path(mol_dir) / mol_template.format(row=index)).resolve()
+            )
+            target = row[property_col] if property_col is not None else None
+            yield index, row, source, target
 
-        return pd.read_excel(dataset, engine="openpyxl").to_dict(orient="records")
-    with Path(dataset).open(newline="", encoding="utf-8") as stream:
-        return list(csv.DictReader(stream))
+
+def _row_coordinates(
+    source: str | Path, seed: int, index: int
+) -> tuple[list[str], np.ndarray]:
+    if isinstance(source, Path):
+        return read_structure_coords(source)
+    return smiles_to_3d_coords(source, random_seed=seed + index)
 
 
 def _records_from_table(
-    dataset: str | Path,
+    dataset: str | Path | dict[str, Any],
     property_col: str,
     *,
     mol_dir: str | Path | None = None,
@@ -274,39 +367,19 @@ def _records_from_table(
     smiles_col: str = "SMILES",
     overlap_tol: float = 1e-6,
     conformer_seed: int = 42,
-) -> tuple[list[_Record], list[tuple[int, str, str]], int, int, list[dict[str, Any]]]:
-    """Filter rows while preserving the input row index for both coordinate sources."""
-    rows = _table_rows(dataset)
-    if not rows:
-        raise ValueError(f"No rows found in dataset: {dataset}")
-    columns = list(rows[0])
-    prop_col = _find_column(columns, [property_col, "Property"])
-    if mol_dir is None:
-        smiles_col = _find_column(columns, [smiles_col, "SMILES", "smi", "mol"])
-
+) -> tuple[list[_Record], list[tuple[int, str, str]], int, int]:
+    """Filter labeled rows while preserving their original table indices."""
     records: list[_Record] = []
     failed_rows: list[tuple[int, str, str]] = []
     skipped_zero = 0
     skipped_overlap = 0
-    kept_rows = []
-    for index, row in enumerate(rows):
-        source = (
-            str(row[smiles_col])
-            if mol_dir is None
-            else str((Path(mol_dir) / mol_template.format(row=index)).resolve())
-        )
+    rows = _molecular_rows(dataset, mol_dir, mol_template, smiles_col, property_col)
+    for index, _, source, target in rows:
         try:
-            if mol_dir is None:
-                symbols, coords = smiles_to_3d_coords(
-                    source, random_seed=conformer_seed + index
-                )
-            else:
-                symbols, coords = read_structure_coords(source)
-            value = _parse_property_value(row[prop_col])
-            if not np.isfinite(value):
-                raise ValueError(f"Expected a finite {prop_col}, got {value}.")
+            value = _parse_property_value(target)
+            symbols, coords = _row_coordinates(source, conformer_seed, index)
         except (OSError, RuntimeError, ValueError) as exc:
-            failed_rows.append((index, source, str(exc)))
+            failed_rows.append((index, str(source), str(exc)))
             continue
         if np.allclose(coords, 0.0):
             skipped_zero += 1
@@ -314,8 +387,9 @@ def _records_from_table(
             skipped_overlap += 1
         else:
             records.append((symbols, coords, value, index))
-            kept_rows.append(row)
-    return records, failed_rows, skipped_zero, skipped_overlap, kept_rows
+    if not (records or failed_rows or skipped_zero or skipped_overlap):
+        raise ValueError(f"No rows found in dataset: {dataset}")
+    return records, failed_rows, skipped_zero, skipped_overlap
 
 
 @dataclass
@@ -328,6 +402,34 @@ class SmilesDataResult:
     samples_used: int
     skipped_zero: int
     skipped_overlap: int
+
+
+def _write_partition(
+    systems: list, indices: list[int], directory: Path, property_name: str
+) -> list[str]:
+    """Write each scalar column in the final mixed-system frame order."""
+    import dpdata
+    from dpdata.formats.deepmd.mixed import (
+        mix_system,
+    )
+
+    partition = dpdata.MultiSystems(*(systems[index] for index in indices))
+    mixed = mix_system(*partition.systems.values(), type_map=partition.atom_names)
+    paths = []
+    for name, system in mixed.items():
+        path = directory / name
+        system.to_deepmd_npy_mixed(str(path))
+        start = 0
+        for folder in sorted(path.glob("set.*")):
+            count = _set_nframes(folder)
+            if count is None:
+                raise FileNotFoundError(f"Missing coordinates in {folder}.")
+            stop = start + count
+            np.save(folder / f"{property_name}.npy", system.data["_target"][start:stop])
+            np.save(folder / "stru_id.npy", system.data["_row"][start:stop])
+            start = stop
+        paths.append(str(path))
+    return sorted(paths)
 
 
 def smiles_to_npy(
@@ -346,18 +448,26 @@ def smiles_to_npy(
     conformer_seed: int | None = None,
     overwrite: bool = False,
 ) -> SmilesDataResult:
-    """Convert a CSV of molecules (SMILES or pre-generated structures) into ``deepmd/npy``.
+    """Convert a molecular table or labeled structures to ``deepmd/npy``.
+
+    In a table, ``{row}`` and ``stru_id`` use the original zero-based row
+    index, excluding the header. Only table inputs are filtered for all-zero
+    coordinates and overlapping atoms. For direct input, ``stru_id`` is the
+    zero-based sample index.
 
     Parameters
     ----------
     data
-        Path to a CSV file, or a dict with ``"dataset"`` key.
+        A CSV or .xlsx file, a dictionary with a ``dataset`` path, or a
+        dictionary containing ``atoms``, ``coordinates`` and ``target`` (or
+        ``targets``). A table dictionary can also provide ``smiles_col``
+        and a default ``mol_dir``.
     output_dir
         Root directory for ``train/`` and ``valid/`` subdirectories.
     property_name
         Name of the property label (stored as ``set.*/{property_name}.npy``).
     property_col
-        CSV column containing the target value.
+        Table column containing the target value.
     train_ratio
         Fraction of samples used for training (remainder = validation).
     type_map
@@ -369,7 +479,7 @@ def smiles_to_npy(
         Template for structure filenames, e.g. ``"id{row}.mol"``. Supported
         extensions are ``.mol``, ``.sdf``, ``.xyz``, and ``.pdb``.
     smiles_col
-        CSV column containing SMILES strings.
+        Table column containing SMILES strings.
     overlap_tol
         Minimum inter-atomic distance (Å) below which a structure is rejected.
     split_seed : int, optional
@@ -389,29 +499,21 @@ def smiles_to_npy(
         DataType,
     )
 
+    label_name(property_name)
+    if not 0 < train_ratio < 1:
+        raise ValueError(f"train_ratio must lie between 0 and 1, got {train_ratio}.")
     if split_seed is None:
         split_seed = 42
     if conformer_seed is None:
         conformer_seed = 42
 
-    if isinstance(data, (str, Path)) or (isinstance(data, dict) and "dataset" in data):
-        dataset = Path(data if isinstance(data, (str, Path)) else data["dataset"])
-        mol_dir_value = (
-            mol_dir
-            if mol_dir is not None
-            else data.get("mol_dir")
-            if isinstance(data, dict)
-            else None
-        )
-        smiles_col_value = (
-            data.get("smiles_col", smiles_col) if isinstance(data, dict) else smiles_col
-        )
-        records, failed_rows, skipped_zero, skipped_overlap, _ = _records_from_table(
-            dataset,
+    if isinstance(data, (str, Path)) or "dataset" in data:
+        records, failed_rows, skipped_zero, skipped_overlap = _records_from_table(
+            data,
             property_col,
-            mol_dir=mol_dir_value,
+            mol_dir=mol_dir,
             mol_template=mol_template,
-            smiles_col=smiles_col_value,
+            smiles_col=smiles_col,
             overlap_tol=overlap_tol,
             conformer_seed=conformer_seed,
         )
@@ -435,12 +537,16 @@ def smiles_to_npy(
         raise RuntimeError("No usable elements found after filtering.")
     type_index = {el: i for i, el in enumerate(type_map)}
 
-    # Only the measured property is supervised. Synthetic energies and
-    # forces would silently turn missing labels into training targets.
-    dpdata.System.register_data_type(
-        DataType(property_name, np.ndarray, shape=(Axis.NFRAMES, 1), required=False),
-        DataType("stru_id", np.ndarray, shape=(Axis.NFRAMES, 1), required=False),
-    )
+    # dpdata groups frames by formula and then by atom count. Keep the row
+    # and label on each frame through both permutations, without registering
+    # application-specific fields on the process-wide System class.
+    class MolecularSystem(dpdata.System):
+        DTYPES = (
+            *dpdata.System.DTYPES,
+            DataType("_target", np.ndarray, shape=(Axis.NFRAMES, 1)),
+            DataType("_row", np.ndarray, shape=(Axis.NFRAMES, 1)),
+        )
+
     systems: list[dpdata.System] = []
     for symbols, coords, property_value, row_idx in records:
         natoms = len(symbols)
@@ -459,14 +565,19 @@ def smiles_to_npy(
             ),
             "nopbc": True,
             "coords": coords[np.newaxis, :, :].astype(np.float32),
-            property_name: np.array([[property_value]], dtype=np.float32),
-            "stru_id": np.array([[row_idx]], dtype=np.int64),
+            "_target": np.array([[property_value]], dtype=np.float64),
+            "_row": np.array([[row_idx]], dtype=np.int64),
         }
-        systems.append(dpdata.System(data=frame_data, type_map=type_map))
+        systems.append(MolecularSystem(data=frame_data, type_map=type_map))
 
     n_total = len(systems)
     if n_total < 2:
         raise RuntimeError(f"Not enough usable samples: {n_total}")
+
+    rng = random.Random(split_seed)
+    indices = list(range(n_total))
+    rng.shuffle(indices)
+    train_count = max(1, min(int(n_total * train_ratio), n_total - 1))
 
     output_path = Path(output_dir).resolve()
     if output_path.exists() and any(output_path.iterdir()):
@@ -475,28 +586,26 @@ def smiles_to_npy(
                 f"Output directory {output_path} is not empty. "
                 "Use a fresh directory or request overwrite explicitly."
             )
+        dataset = data.get("dataset") if isinstance(data, dict) else data
+        structures = mol_dir or (
+            data.get("mol_dir") if isinstance(data, dict) else None
+        )
+        for source in (dataset, structures):
+            if source is not None and Path(source).resolve().is_relative_to(
+                output_path
+            ):
+                raise ValueError(
+                    f"Cannot remove {output_path} containing input {source}."
+                )
         shutil.rmtree(output_path)
     output_path.mkdir(parents=True, exist_ok=True)
 
-    rng = random.Random(split_seed)
-    indices = list(range(n_total))
-    rng.shuffle(indices)
-    train_count = max(1, min(int(n_total * train_ratio), n_total - 1))
-
-    ms_train = dpdata.MultiSystems()
-    ms_valid = dpdata.MultiSystems()
-    for idx in indices[:train_count]:
-        ms_train.append(systems[idx])
-    for idx in indices[train_count:]:
-        ms_valid.append(systems[idx])
-
-    train_dir = output_path / "train"
-    valid_dir = output_path / "valid"
-    ms_train.to_deepmd_npy_mixed(str(train_dir))
-    ms_valid.to_deepmd_npy_mixed(str(valid_dir))
-
-    train_systems = sorted(str(p) for p in train_dir.iterdir() if p.is_dir())
-    valid_systems = sorted(str(p) for p in valid_dir.iterdir() if p.is_dir())
+    train_systems = _write_partition(
+        systems, indices[:train_count], output_path / "train", property_name
+    )
+    valid_systems = _write_partition(
+        systems, indices[train_count:], output_path / "valid", property_name
+    )
 
     return SmilesDataResult(
         output_dir=output_path,
@@ -525,10 +634,13 @@ def records_from_direct_data(
     for idx, (symbols, coords, target) in enumerate(
         zip(atoms, coordinates, targets, strict=True)
     ):
+        value = float(target)
+        if not np.isfinite(value):
+            raise ValueError(f"Expected a finite target at row {idx}, got {target!r}.")
         records.append(
-            (list(symbols), np.asarray(coords, dtype=np.float32), float(target), idx)
+            (list(symbols), np.asarray(coords, dtype=np.float32), value, idx)
         )
-        rows.append({"sample_id": idx, "target": float(target)})
+        rows.append({"sample_id": idx, "target": value})
     return records, rows
 
 
@@ -540,46 +652,29 @@ def predict_records_from_data(
     mol_template: str = "id{row}.mol",
     smiles_col: str = "SMILES",
 ) -> tuple[list[list[str]], list[np.ndarray], list[dict[str, Any]]]:
-    if isinstance(data, (str, Path)) or (isinstance(data, dict) and "dataset" in data):
-        dataset = Path(data if isinstance(data, (str, Path)) else data["dataset"])
-        mol_dir_value = (
-            mol_dir
-            if mol_dir is not None
-            else data.get("mol_dir")
-            if isinstance(data, dict)
-            else None
-        )
-        smiles_col_value = (
-            data.get("smiles_col", smiles_col) if isinstance(data, dict) else smiles_col
-        )
-        rows = _table_rows(dataset)
-        if rows and property_col is not None:
-            _find_column(list(rows[0].keys()), [property_col, "Property", "property"])
-        smiles_column = None
-        if mol_dir_value is None and rows:
-            smiles_column = _find_column(
-                list(rows[0].keys()), [smiles_col_value, "SMILES", "smi", "mol"]
-            )
+    """Read unlabeled inputs with ``property_col=None`` or verify a label column.
+
+    Keep the original row for each successful conformer. Failed SMILES are
+    skipped with a warning. Errors reading pre-generated files propagate.
+    """
+    if isinstance(data, (str, Path)) or "dataset" in data:
+        rows = _molecular_rows(data, mol_dir, mol_template, smiles_col, property_col)
         atoms: list[list[str]] = []
         coords: list[np.ndarray] = []
         kept_rows: list[dict[str, Any]] = []
-        for row_idx, row in enumerate(rows):
-            if mol_dir_value is None:
-                try:
-                    symbols, coord = smiles_to_3d_coords(
-                        row[smiles_column], random_seed=42 + row_idx
-                    )
-                except (RuntimeError, ValueError) as exc:
-                    warnings.warn(
-                        f"Skipping row {row_idx} during prediction because RDKit failed "
-                        f"to generate coordinates: {exc}",
-                        RuntimeWarning,
-                    )
-                    continue
-            else:
-                symbols, coord = read_structure_coords(
-                    Path(mol_dir_value) / mol_template.format(row=row_idx)
+        for row_idx, row, source, _ in rows:
+            try:
+                symbols, coord = _row_coordinates(source, 42, row_idx)
+            except (RuntimeError, ValueError) as exc:
+                if isinstance(source, Path):
+                    raise
+                warnings.warn(
+                    f"Skipping row {row_idx} during prediction because RDKit failed "
+                    f"to generate coordinates: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
                 )
+                continue
             atoms.append(symbols)
             coords.append(coord)
             kept_rows.append(dict(row))

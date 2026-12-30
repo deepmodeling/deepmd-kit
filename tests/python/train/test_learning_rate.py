@@ -91,10 +91,11 @@ def test_learning_rate(options: dict, decay: dict[int, float]) -> None:
 )
 def test_without_warmup(options: dict, schedule_type: type, midpoint: float) -> None:
     """A missing schedule type selects exponential decay without altering the input."""
-    params = dict(options, start_lr=1e-3, stop_lr_ratio=0.01)
+    params = dict(options, start_lr=np.float64(1e-3), stop_lr_ratio=np.float64(0.01))
     schedule = make_learning_rate_schedule(params, num_steps=10_000)
     assert params == {**options, "start_lr": 1e-3, "stop_lr_ratio": 0.01}
     assert isinstance(schedule, schedule_type)
+    assert schedule.value(np.array([5000], dtype=np.float32)).dtype == np.float32
     np.testing.assert_allclose(
         schedule.value(np.array([0, 5000, 10_000, 20_000])),
         [1e-3, midpoint, 1e-5, 1e-5],
@@ -135,6 +136,15 @@ def test_wsd_decay_is_limited_to_steps_after_warmup() -> None:
     np.testing.assert_allclose(
         schedule.value(np.array([9, 10])), [1e-3, 1e-5], rtol=1e-10
     )
+
+
+def test_scalar_decay_at_extreme_scales() -> None:
+    """Sub-float32 decrements accumulate over long training schedules."""
+    schedule = LearningRateExp(1e-3, 10_000_000, stop_lr_ratio=0.9, decay_steps=1)
+    expected = 1e-3 * 0.9 ** (9_999_999 / 10_000_000)
+    assert schedule.value(9_999_999) == pytest.approx(expected, rel=1e-9)
+    tiny = LearningRateExp(1e-11, 100, stop_lr=0.0)
+    assert 0 <= tiny.value(99) <= tiny.start_lr
 
 
 @pytest.mark.parametrize("start", [0.0, -1e-3, np.inf, np.nan])

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <c10/core/DeviceGuard.h>
+
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -8,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "graph/tensors.h"
 #include "session/conditioning.h"
 #include "session/package.h"
 
@@ -26,9 +29,24 @@ struct EnergySession {
 
   bool requires_global_natoms() const;
   void set_global_natoms(std::int64_t count);
+  void check_condition_update(const std::vector<double>& condition) const;
   void set_condition(const std::vector<double>& condition);
   void check_condition(const std::vector<double>& condition, int frames) const;
-  bool use_communication(const InputNlist& list) const;
+  void check_parameters(std::size_t frame_values,
+                        std::size_t atom_values) const {
+    check_parameter_width("fparam", frame_values, dfparam);
+    check_parameter_width("aparam", atom_values, daparam);
+  }
+
+  // A separate communication program consumes the swap tensors after the
+  // graph and any long-range topologies. Both programs read counts last.
+  bool host_exchange(const InputNlist& list) const;
+  bool device_exchange(const InputNlist* list, bool extended) const;
+  void check_exchange(const InputNlist& list) const;
+  EnergyOutputs run_graph(std::vector<at::Tensor>& inputs,
+                          const std::vector<at::Tensor>& comm = {}) const;
+
+  EnergyOutputs read_outputs(std::vector<at::Tensor> values) const;
   Loader& select(std::int64_t nodes, std::int64_t edges);
 
   // A canonical program keeps the default condition at a stable address.
@@ -48,6 +66,7 @@ struct EnergySession {
   void run_synchronous(Evaluate&& evaluate) {
     translate_error([&] {
       const std::lock_guard<std::mutex> lock(mutex);
+      const c10::DeviceGuard guard(device);
       wait();
       evaluate();
     });
@@ -61,30 +80,44 @@ struct EnergySession {
   std::vector<double> default_fparam;
   int ntypes_spin = 0;
   std::vector<bool> use_spin;
-  std::vector<std::string> output_keys;
   std::optional<double> mesh_spacing;
   std::vector<int> pair_exclude_host;
   at::Tensor pair_exclude_table;
-  std::unique_ptr<Loader> loader;
-  // The nested communication archive must outlive its loader.
-  std::unique_ptr<TempFile> with_comm_file;
-  std::unique_ptr<Loader> with_comm_loader;
   // A folded condition can remain settable without an input tensor slot.
   int condition_width;
+
+ private:
+  struct {
+    std::size_t count, energy, atom_energy, force, virial, atom_virial,
+        force_mag;
+  } slots;
+  std::unique_ptr<Loader> loader;
+  // Declaration order keeps each nested archive alive through loader teardown.
+  std::unique_ptr<TempFile> with_comm_file;
+  std::unique_ptr<Loader> with_comm_loader;
   std::vector<double> default_chg_spin;
   std::vector<std::pair<double, double>> condition_ranges;
-  std::unique_ptr<GlobalAtomCount> global_count;
   std::unique_ptr<ChargeStateFold> fold;
+  std::unique_ptr<CanonicalPlanner> planner;
+
+  std::string communication_error;
+  void wait();
+
+ public:
+  std::unique_ptr<GlobalAtomCount> global_count;
   at::Tensor canonical_charge_spin;
   std::int64_t condition_generation = 0;
   mutable std::mutex mutex;
-  std::unique_ptr<CanonicalPlanner> planner;
   // Retire captured work before releasing its programs and constants.
   std::unique_ptr<CanonicalExecution> execution;
-
- private:
-  void wait();
 };
+
+inline void check_feature_exchange(const InputNlist& list) {
+  if (list.nprocs > 1 && !list.world) {
+    throw deepmd_exception(
+        "Multi-rank feature exchange requires InputNlist::world.");
+  }
+}
 
 inline void check_atomic_virial(bool requested, bool available) {
   if (requested && !available) {

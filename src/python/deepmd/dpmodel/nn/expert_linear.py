@@ -12,16 +12,14 @@ with the shared weight :math:`W` of the plain map, the increment
 of the element slot :math:`z` of the row and experts :math:`A_k` mixed by the
 coefficients :math:`c` of a router (see
 :mod:`deepmd.dpmodel.nn.expert_route`). A bias carries the same terms.
-Every term has the layout of the weight of the plain map, so the map keeps
-the symmetry of the plain map for any conditions, and all terms start at
-zero, so a fresh expert map computes the plain map.
+Each term has the layout of the plain weight and preserves its symmetry.
+The increments and expert arrays start at zero, so a fresh expert map
+computes the same output as the plain map.
 
-The task increment belongs to the model rather than to the map: maps shared
-by the branches of a multi-task model receive the increment of the branch
-with the route of a forward. :class:`ExpertWeights` holds the mechanics, which
-do not depend on the map; a map defines its expert variant next to its plain
-class and names it in the ``expert_cls`` attribute. :class:`ExpertContainer`
-is the interface of a module that owns expert maps.
+A multi-task branch owns its task increment and supplies it to shared maps
+through the route of each forward. :class:`ExpertWeights` implements the
+common operations. A map declares its expert variant in ``expert_cls``.
+:class:`ExpertContainer` defines the order of the maps in a unit.
 
 Rows that share their conditions share their weights, so a forward lays the
 rows out in chunks of one set of weights each (see
@@ -59,6 +57,7 @@ from deepmd.dpmodel.precision import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Iterator,
         Sequence,
     )
 
@@ -70,10 +69,9 @@ MAP_EXPERT_ATTRS: tuple[str, ...] = (
     "expert_bias",
 )
 
-#: Leaf names of every parameter that only MoE holds: the attributes of the
-#: maps above and the task of a component. A plain model therefore keeps every
-#: key of the same model with MoE, and the parameters MoE adds are exactly the
-#: keys whose leaf carries one of these names.
+#: An MoE model retains the plain model's keys and adds parameters identified
+#: by these path segments. An index follows task_weight or task_bias and a
+#: parameter name follows expert_router.
 EXPERT_PARAMETER_NAMES: tuple[str, ...] = (
     "task_weight",
     "task_bias",
@@ -84,24 +82,24 @@ EXPERT_PARAMETER_NAMES: tuple[str, ...] = (
 
 
 def is_expert_parameter(name: str) -> bool:
-    """Whether a parameter name carries a term that only MoE holds.
-
-    The name of a term is the leaf of its parameter, except for the router,
-    whose own parameters carry names of their own under the segment
-    ``expert_router``.
-
-    Parameters
-    ----------
-    name
-        Parameter name, relative to the model or to a component of it.
-
-    Returns
-    -------
-    bool
-        Whether a segment of the name is one of
-        :data:`EXPERT_PARAMETER_NAMES`.
-    """
+    """Whether an expert-specific segment occurs in a parameter path."""
     return any(segment in EXPERT_PARAMETER_NAMES for segment in name.lower().split("."))
+
+
+def expert_shapes(
+    n_experts: int,
+    n_elements: int,
+    weight: tuple[int, ...],
+    bias: tuple[int, ...] | None,
+) -> dict[str, tuple[int, ...]]:
+    """Declare each active increment in parameter order."""
+    shapes = {}
+    for group, count in (("element", n_elements), ("expert", n_experts)):
+        if count:
+            shapes[f"{group}_weight"] = (count, *weight)
+            if bias is not None:
+                shapes[f"{group}_bias"] = (count, *bias)
+    return shapes
 
 
 @dataclasses.dataclass(frozen=True)
@@ -214,7 +212,9 @@ def chunk_weights(
             value = xp.take(value, chunk_slot, axis=0)
         if experts is not None:
             bank = xp.reshape(parameter(experts), (experts.shape[0], size))
-            value = value + xp_matmul(xp.astype(chunk_coeff, bank.dtype), bank)
+            value = value + xp_matmul(
+                xp.astype(chunk_coeff, bank.dtype, copy=False), bank
+            )
         if value.dtype != shared.dtype:
             value = xp.astype(value, shared.dtype)
         values.append(xp.reshape(value, (value.shape[0], *shared.shape)))
@@ -242,8 +242,8 @@ class ExpertWeights:
 
     The weight ``W + V + U_z + sum_k c_k A_k`` of every chunk is formed
     once (:func:`chunk_weights`), and the chunks are contracted with their
-    weights in one batched product, so the cost of the contraction depends
-    neither on the number of elements nor on the number of experts.
+    weights in one batched product. Partially filled chunks contribute
+    padding rows to that product.
 
     A subclass names its plain class ``PLAIN``. A map whose weight does not
     act on the last axis alone overrides :meth:`_chunk_affine`, the affine
@@ -267,19 +267,15 @@ class ExpertWeights:
         self, *, n_experts: int = 0, n_elements: int = 0, **kwargs: Any
     ) -> None:
         super().__init__(**kwargs)
-        self._init_experts(n_experts, n_elements)
+        self._init_experts(n_experts, n_elements, kwargs.get("_variables"))
 
-    def _init_experts(self, n_experts: int, n_elements: int) -> None:
-        """
-        Allocate the element increments and the experts of the map, all zero.
-
-        Parameters
-        ----------
-        n_experts
-            Number of experts ``K`` mixed by the router; ``0`` holds none.
-        n_elements
-            Number of element increments; ``0`` holds none.
-        """
+    def _init_experts(
+        self,
+        n_experts: int,
+        n_elements: int,
+        variables: dict[str, Any] | None,
+    ) -> None:
+        """Bind each declared increment from a record or initialize it to zero."""
         self.n_experts = int(n_experts)
         self.n_elements = int(n_elements)
         if self.n_experts < 0 or self.n_elements < 0:
@@ -287,18 +283,26 @@ class ExpertWeights:
                 "`n_experts` and `n_elements` are non-negative; got "
                 f"{self.n_experts} and {self.n_elements}"
             )
-        prec = PRECISION_DICT[self.precision.lower()]
-        weight_shape, bias_shape = self.task_shapes()
+        shapes = expert_shapes(self.n_experts, self.n_elements, *self.task_shapes())
+        dtype = PRECISION_DICT[self.precision.lower()]
+        for name in MAP_EXPERT_ATTRS:
+            value = None
+            if name in shapes:
+                if variables is not None and name in variables:
+                    value = self._expert_array(name, variables[name], shapes[name])
+                else:
+                    value = np.zeros(shapes[name], dtype=dtype)
+            self._set_expert_weight(name, value)
 
-        def zeros(count: int, shape: tuple[int, ...] | None) -> np.ndarray | None:
-            if not count or shape is None:
-                return None
-            return np.zeros((count, *shape), dtype=prec)
-
-        self._set_expert_weight("element_weight", zeros(self.n_elements, weight_shape))
-        self._set_expert_weight("element_bias", zeros(self.n_elements, bias_shape))
-        self._set_expert_weight("expert_weight", zeros(self.n_experts, weight_shape))
-        self._set_expert_weight("expert_bias", zeros(self.n_experts, bias_shape))
+    def _expert_array(
+        self, name: str, value: Any, shape: tuple[int, ...]
+    ) -> np.ndarray:
+        if np.shape(value) != shape:
+            raise ValueError(
+                f"Invalid shape for {type(self).__name__}.{name}: "
+                f"expected {shape}, got {np.shape(value)}."
+            )
+        return np.asarray(value, dtype=PRECISION_DICT[self.precision.lower()])
 
     def _set_expert_weight(self, name: str, value: np.ndarray | None) -> None:
         set_parameter(self, name, value, trainable=self.trainable)
@@ -347,22 +351,7 @@ class ExpertWeights:
         return self._affine(x, weights)
 
     def _affine(self, x: Any, weights: ChunkWeights) -> Any:
-        """
-        Apply the map with the weight of every chunk of rows.
-
-        Parameters
-        ----------
-        x
-            Input of the plain map, whose rows are those of the layout that
-            the unit owning the map has entered.
-        weights
-            Weight and bias of this map for every chunk.
-
-        Returns
-        -------
-        Array
-            Output of the map with the weight of every row.
-        """
+        """Apply the affine map in chunks and restore the leading row axis."""
         xp = array_api_compat.array_namespace(x)
         n_chunks = weights.weight.shape[0]
         if weights.chunk is None:
@@ -520,23 +509,26 @@ class ExpertWeights:
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> Any:
-        """
-        Deserialize the map from a dict.
+        """Restore the plain map and declared expert increments.
 
-        The plain class restores the map of the record, and the MoE
-        weights of the record are loaded onto it.
+        Complete records include every active increment. Missing increments
+        retain their initial zeros, while a router requires all its parameters.
+        Training checkpoint initialization applies its own key checks when
+        transferring plain weights to an expert model.
         """
         if data["@class"] != cls.__name__:
             raise ValueError(f"Invalid class for {cls.__name__}: {data['@class']}")
         return super().deserialize({**data, "@class": cls.PLAIN.__name__})
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        """Restore the plain map and the increments of its declared slots."""
+        """Load declared increments present in the record and leave others intact."""
         super()._load_variables(variables)
-        prec = PRECISION_DICT[self.precision.lower()]
         for name in MAP_EXPERT_ATTRS:
-            if getattr(self, name) is not None and name in variables:
-                self._set_expert_weight(name, np.asarray(variables[name], dtype=prec))
+            current = getattr(self, name)
+            if current is not None and name in variables:
+                self._set_expert_weight(
+                    name, self._expert_array(name, variables[name], current.shape)
+                )
 
 
 class ExpertContainer:
@@ -557,20 +549,27 @@ class ExpertContainer:
         """Names of the members that hold expert maps, in order."""
         raise NotImplementedError
 
-    def expert_maps(self) -> list[Any]:
-        """The expert maps of the container, in the order of their increments."""
+    def _map_positions(
+        self, containers: list[ExpertContainer] | None = None
+    ) -> Iterator[tuple[Any, str | int, ExpertWeights]]:
+        """Yield owner, key and layer in task order, including nested containers."""
         if self.experts is None:
-            return []
-        maps: list[Any] = []
+            return
+        if containers is not None:
+            containers.append(self)
         for name in self._expert_members():
             member = getattr(self, name)
             if isinstance(member, ExpertContainer):
-                maps.extend(member.expert_maps())
+                yield from member._map_positions(containers)
             elif isinstance(member, NativeOP):
-                maps.append(member)
+                yield self, name, member
             else:
-                maps.extend(member)
-        return maps
+                for index, layer in enumerate(member):
+                    yield member, index, layer
+
+    def expert_maps(self) -> list[ExpertWeights]:
+        """Return the layers in the order of their task increments."""
+        return [layer for _, _, layer in self._map_positions()]
 
     def merge_experts(
         self,
@@ -578,37 +577,25 @@ class ExpertContainer:
         coeff: np.ndarray | None,
         keep: Sequence[int],
     ) -> None:
-        """
-        Merge every expert map of the container, in place.
+        """Merge the unit's task increments and router coefficients in place.
 
-        Parameters
-        ----------
-        task
-            Task increments of the maps of :meth:`expert_maps`.
-        coeff
-            Coefficients of the experts of every element slot with shape
-            (1 + n_elements, K); None without experts.
-        keep
-            Element slots that keep an increment (see
-            :meth:`ExpertWeights.merge`).
+        The target positions include both named members and indexed layers.
+        Every nested container retains the same selected element slots.
         """
-        if self.experts is None:
-            return
-        offset = 0
-        for name in self._expert_members():
-            member = getattr(self, name)
-            if isinstance(member, ExpertContainer):
-                count = len(member.expert_maps())
-                member.merge_experts(task[offset : offset + count], coeff, keep)
-            elif isinstance(member, NativeOP):
-                count = 1
-                setattr(self, name, member.merge(task[offset], coeff, keep))
+        containers: list[ExpertContainer] = []
+        positions = list(self._map_positions(containers))
+        if len(positions) != len(task):
+            raise ValueError(
+                f"Expected {len(positions)} task increments, got {len(task)}."
+            )
+        for (owner, key, layer), increment in zip(positions, task, strict=True):
+            merged = layer.merge(increment, coeff, keep)
+            if isinstance(key, str):
+                setattr(owner, key, merged)
             else:
-                count = len(member)
-                for index, increment in enumerate(task[offset : offset + count]):
-                    member[index] = member[index].merge(increment, coeff, keep)
-            offset += count
-        self.experts = [0, len(keep)] if len(keep) else None
+                owner[key] = merged
+        for container in containers:
+            container.experts = [0, len(keep)] if len(keep) else None
 
 
 def linear_with_experts(
@@ -659,33 +646,39 @@ def map_args(route: Any, index: int) -> tuple[Any, ...]:
     return () if route is None else (route.map(index),)
 
 
+@dataclasses.dataclass(frozen=True)
+class _TaskVariable:
+    """One serialized increment in optimizer order."""
+
+    name: str
+    shape: tuple[int, ...]
+    dtype: Any
+
+
+def _task_variable_specs(
+    maps: Sequence[ExpertWeights],
+) -> tuple[list[_TaskVariable], list[_TaskVariable]]:
+    """Number weights and biases independently, omitting absent biases."""
+    weights: list[_TaskVariable] = []
+    biases: list[_TaskVariable] = []
+    for layer in maps:
+        dtype = PRECISION_DICT[layer.precision.lower()]
+        weight, bias = layer.task_shapes()
+        weights.append(_TaskVariable(f"task_weight.{len(weights)}", weight, dtype))
+        if bias is not None:
+            biases.append(_TaskVariable(f"task_bias.{len(biases)}", bias, dtype))
+    return weights, biases
+
+
 def init_task_increments(
     maps: Sequence[ExpertWeights],
 ) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    """
-    Task increments of the expert maps of a component, all zero.
-
-    Parameters
-    ----------
-    maps
-        The expert maps of the component in their order.
-
-    Returns
-    -------
-    weights : list[np.ndarray]
-        Increment of the weight of every map.
-    biases : list[np.ndarray]
-        Increment of the bias of every map that has one, in the order of the
-        maps.
-    """
-    weights, biases = [], []
-    for layer in maps:
-        prec = PRECISION_DICT[layer.precision.lower()]
-        weight_shape, bias_shape = layer.task_shapes()
-        weights.append(np.zeros(weight_shape, dtype=prec))
-        if bias_shape is not None:
-            biases.append(np.zeros(bias_shape, dtype=prec))
-    return weights, biases
+    """Initialize the task weights followed by the active task biases."""
+    weights, biases = _task_variable_specs(maps)
+    return (
+        [np.zeros(v.shape, dtype=v.dtype) for v in weights],
+        [np.zeros(v.shape, dtype=v.dtype) for v in biases],
+    )
 
 
 def pair_task_increments(
@@ -707,54 +700,44 @@ def pair_task_increments(
         The increment of every map; the bias is None for a map without one.
     """
     remaining = iter(biases)
-    return [
-        (weight, next(remaining) if layer.has_bias() else None)
-        for layer, weight in zip(maps, weights, strict=True)
-    ]
+    pairs = []
+    for layer, weight in zip(maps, weights, strict=True):
+        bias = None
+        if layer.has_bias():
+            bias = next(remaining, None)
+            if bias is None:
+                raise ValueError("Missing a task bias for a biased expert map.")
+        pairs.append((weight, bias))
+    if next(remaining, None) is not None:
+        raise ValueError("More task biases than biased expert maps.")
+    return pairs
 
 
-def task_variables(weights: Sequence[Any], biases: Sequence[Any]) -> dict[str, Any]:
-    """Task increments of a component as serialized variables."""
-    variables = {
-        f"task_weight.{index}": to_numpy_array(value)
-        for index, value in enumerate(weights)
+def task_variables(
+    maps: Sequence[ExpertWeights], weights: Sequence[Any], biases: Sequence[Any]
+) -> dict[str, Any]:
+    """Serialize the task increments in optimizer order."""
+    w_specs, b_specs = _task_variable_specs(maps)
+    return {
+        spec.name: to_numpy_array(value)
+        for specs, values in ((w_specs, weights), (b_specs, biases))
+        for spec, value in zip(specs, values, strict=True)
     }
-    variables.update(
-        {
-            f"task_bias.{index}": to_numpy_array(value)
-            for index, value in enumerate(biases)
-        }
-    )
-    return variables
 
 
 def load_task_variables(
     maps: Sequence[ExpertWeights], variables: dict[str, Any]
-) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    """
-    Task increments of a component from serialized variables.
+) -> tuple[list[np.ndarray], list[np.ndarray], dict[str, Any]]:
+    """Restore the task increments and return all unconsumed variables."""
+    weights, biases = _task_variable_specs(maps)
+    remaining = variables.copy()
 
-    Parameters
-    ----------
-    maps
-        The expert maps of the component in their order.
-    variables
-        Variables holding the increments under the keys of
-        :func:`task_variables`.
+    def load(spec: _TaskVariable) -> np.ndarray:
+        value = np.asarray(remaining.pop(spec.name), dtype=spec.dtype)
+        if value.shape != spec.shape:
+            raise ValueError(
+                f"Expected {spec.name} with shape {spec.shape}, got {value.shape}."
+            )
+        return value
 
-    Returns
-    -------
-    weights, biases : list[np.ndarray]
-        The increments as :func:`init_task_increments` lays them out.
-    """
-    weights, biases = init_task_increments(maps)
-    return (
-        [
-            np.asarray(variables[f"task_weight.{index}"], dtype=value.dtype)
-            for index, value in enumerate(weights)
-        ],
-        [
-            np.asarray(variables[f"task_bias.{index}"], dtype=value.dtype)
-            for index, value in enumerate(biases)
-        ],
-    )
+    return [load(v) for v in weights], [load(v) for v in biases], remaining

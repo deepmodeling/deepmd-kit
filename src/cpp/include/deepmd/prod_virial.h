@@ -3,6 +3,10 @@
 
 namespace deepmd {
 
+// Write a 3 x 3 frame virial and atom_virial[nall,3,3] including ghosts.
+// For each of the nloc * nnei slots, net_deriv has four angular (A) or one
+// radial (R) components. Each component has three Cartesian derivatives in
+// env_deriv. Each slot has one displacement in rij. Negative indices pad nlist.
 template <typename FPTYPE>
 void prod_virial_a_cpu(FPTYPE* virial,
                        FPTYPE* atom_virial,

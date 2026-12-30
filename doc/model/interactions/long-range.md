@@ -1,6 +1,6 @@
 # Add long-range interactions with latent charges
 
-Use `model.long_range` with a [DPA4 or DPA4.5](../representations/dpa4.md) or [DPA4C](../representations/dpa4c.md) energy model when interactions beyond the local environment matter. A second network reads the descriptor of each atom and predicts one or more charges. The fit uses the total energy, forces and virial. Separate labels for atomic charges are unnecessary.
+Use `model.long_range` with a [DPA4 or DPA4.5](../representations/dpa4.md) or [DPA4C](../representations/dpa4c.md) energy model when interactions beyond the local environment matter. A second network reads the descriptor of each atom and predicts one or more charges. Train both networks with the available energy, force and virial labels. The water example uses only energies and forces. No atomic charge labels are needed.
 
 ## Train on a periodic system
 
@@ -15,7 +15,7 @@ Check the `model.long_range` section of `out.json` and the energy and force erro
 
 ## Choose the interaction
 
-The {ref}`charge network <model[standard]/long_range[latent_charge]/charge_net>` takes the same descriptor, frame parameters and atomic parameters as the energy fitting network. Its activation, residual time step and precision follow the energy fit unless overridden. Set `channels` to the number of charges per atom. The channels use the same kernel and interact independently.
+The {ref}`charge network <model[standard]/long_range[latent_charge]/charge_net>` takes the same descriptor, frame parameters and atomic parameters as the energy fitting network. The `charge_net` settings `activation_function`, `resnet_dt` and `precision` default to the corresponding energy fitting settings. Set `model.long_range.channels` to the number of charges per atom. The channels use the same kernel and interact independently.
 
 For a frame without periodic images, the energy in eV is
 
@@ -33,7 +33,9 @@ Forces and virials include both the direct kernel derivative and the response of
 Choose the {ref}`kernel <model[standard]/long_range[latent_charge]/kernel>` to match the desired distance dependence. Its parameters train with the charge network unless `kernel.trainable` is false.
 
 - Latent Ewald summation (`les`) uses $K(r)=\operatorname{erf}(\alpha r)/r$. The positive inverse width `alpha` is in Å⁻¹. The kernel tends to $2\alpha/\sqrt{\pi}$ at contact and to $1/r$ at large distances.
-- A sum of Gaussians (`sog`) uses $K(r)=\sum_m a_m\exp[-r^2/(2\sigma_m^2)]$. Widths $\sigma_m$ are positive in Å. Amplitudes $a_m$ are in Å⁻¹ and may have either sign. With explicit `width` values, supply `amplitude` as one shared number or one number per width. Otherwise `n_gaussian`, `base_width` and `width_ratio` define a geometric sequence. For a width ratio $b>1$, the default amplitudes $a_m=\sqrt{2/\pi}\ln(b)/\sigma_m$ give an initial approximation to the Coulomb kernel over a finite range.
+- A sum of Gaussians (`sog`) uses $K(r)=\sum_m a_m\exp[-r^2/(2\sigma_m^2)]$. Widths $\sigma_m$ are positive in Å. Amplitudes $a_m$ are in Å⁻¹ and may have either sign.
+
+If you set `width`, supply `amplitude` as one shared value or one value per width. Otherwise the model generates `n_gaussian` widths starting at `base_width` with a common ratio `width_ratio` of $b>1$. For generated widths you can supply `amplitude` or use the default $a_m=\sqrt{2/\pi}\ln(b)/\sigma_m$. The initial kernel then approximates $1/r$ up to a nearly constant offset, from a few times `base_width` to a fraction of the widest Gaussian.
 
 ### Total charge
 
@@ -74,11 +76,15 @@ Choose {ref}`k_grid_mode <model[standard]/long_range[latent_charge]/k_grid_mode>
 | `ragged` | Enumerate reciprocal vectors within the cutoff for each frame. This provides a direct reference for a mesh convergence check.                                                                                                                      |
 | `fixed`  | Share an integer grid across the batch. The training statistics set the bounds unless `k_grid_bounds` gives three nonnegative integers, at least one positive. A warning indicates a cell needs vectors outside the grid and its sum is truncated. |
 
-A frozen model evaluates periodic frames on the mesh for their cell, regardless of training mode. Compare energies, forces and virials against the checkpoint, especially after training with `fixed` or `ragged`.
+When frames share a PME mesh, the longest lattice vector in each direction across the batch sets the resolution in that direction.
+Grouping a small cell with a larger one can refine the small cell's mesh and change its energy, forces and virial.
+Check the same frame alone and in a mixed batch with identical weights. Reduce `pme_spacing` if the differences exceed your accuracy requirements.
+
+Frozen models use PME for periodic frames, even after `fixed` or `ragged` training. Compare the exported energies, forces and virials with the checkpoint.
 
 ## Training and inference
 
-Use the [energy loss](../outputs/energy.md). Compiled CPU training on the PME mesh requires PyTorch 2.13 or later. On earlier versions, set `training.enable_compile` to false. [Freeze](../../freeze/freeze.md) to `.pte` or `.pt2` for prediction. Exporting the periodic mesh to `.pt2` without the CUDA long-range operator requires PyTorch 2.12 or later. DPA4C compression tabulates the descriptor and retains the charge network.
+Use the [energy loss](../outputs/energy.md). For periodic models with the PME mesh, [training compilation](../../train/training-advanced.md#compile-training) is optional on CPU. [Freeze](../../freeze/freeze.md) to `.pte` or `.pt2` for prediction. DPA4C compression tabulates the descriptor and retains the charge network.
 
 ### Compatible combinations
 

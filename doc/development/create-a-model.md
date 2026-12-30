@@ -21,10 +21,11 @@ section are relative to `src/python/deepmd/`.
 
 1. Use `DescrptDPA4C` in `dpmodel/descriptor/dpa4c.py` as a guide. Register
    the canonical name with `BaseDescriptor.register` and import the class
-   in the package's `__init__.py`. For an alias, map the alternative name to
-   the canonical name in `config/model.py`. Register the argument function with
-   `descrpt_args_plugin` in `config/arguments/descriptor/__init__.py`.
-   Use the same aliases there. Check defaults, explicit overrides and
+   in the package's `__init__.py`. Define aliases once in
+   `DESCRIPTOR_TYPE_ALIASES` in `components.py`. When registering the
+   argument function with `descrpt_args_plugin.register` in
+   `config/arguments/descriptor/__init__.py`, pass the same tuple as
+   `alias`. Check defaults, explicit overrides and
    invalid combinations against the [generated input reference](../train/train-input.rst).
 1. Implement the contract of `BaseDescriptor` and `DescriptorOp` in
    `dpmodel/descriptor/`. The model factory supplies `ntypes` and
@@ -33,9 +34,9 @@ section are relative to `src/python/deepmd/`.
    neighbor counts or minimum distances from the dataset. Calibration
    uses `compute_input_stats` independently of neighbor selection.
 1. Implement `call_graph` on the shared definition. It receives a
-   `NeighborGraph` and the flat array of atom types. The atomic model
-   also passes `type_embedding` and `comm_dict` as keywords, even when
-   they are `None`, and passes any declared physical conditions. The returned
+   `NeighborGraph` and the flat array of atom types. Accept the optional
+   keywords `type_embedding` and `comm_dict`, both defaulting to `None`,
+   and any declared physical conditions. The returned
    `GraphFeatures.invariant` has one row per node and `get_dim_out()`
    columns. A rotation matrix for the fitting network and Cartesian vector
    features have different consumers. Supply each only when the descriptor
@@ -69,10 +70,21 @@ candidates contribute.
   for statistics. An empty slot can contribute after normalization and a
   nonlinear embedding. Test both a vacancy and an excess of neighbors.
 
-Set `mixed_types`, `requires_full_neighbor_list` and the graph capability
-methods to match the algorithm. The water input uses a vacuum reference.
-For a full neighborhood, implement and check the isolated-atom path before
-declaring `supports_graph_vacuum`.
+Set `uses_neighbor_slots = True` for a fixed ranked neighborhood.
+Use `mixed_types()` to distinguish a shared limit from per-species limits.
+Return `True` from `requires_full_neighbor_list()` if truncation is
+invalid. For a selectable neighborhood, distinguish the current choice
+in `uses_graph_lower()` from the capability in `supports_graph_lower()`.
+For [DPA-1](../model/representations/dpa1.md#neighbor-selection),
+follow `DescrptDPA1` in `dpmodel/descriptor/dpa1.py` and its base class
+`SelectableDescriptor` in `dpmodel/descriptor/base_descriptor.py`.
+
+The explicit water input sets `fitting_net.vacuum_ref`. Without reference
+energies, the isolated-atom correction stays disabled. To exercise this
+calculation, use the
+[reference energy example](../../examples/training/reference/input.json),
+which also sets `model.preset_out_bias.energy`. For a full neighborhood,
+verify this calculation before declaring `supports_graph_vacuum()`.
 
 The explicit neighbor table passed to `call` uses `-1` for a vacancy.
 Select the slots by hand for a small system and compare the result to
@@ -179,6 +191,29 @@ evaluator should report energy and force errors for one frame.
 short run checks integration. It cannot establish the accuracy of the
 potential.
 
+Check the extension's equation in the same `water/` directory. In this
+one-block input, the last eight columns hold the center type features.
+Read the saved descriptor's type table, select rows in input atom order
+and compare their transformed values with both frames.
+
+```python
+import numpy as np
+import torch
+
+from deepmd.infer import DeepPot
+
+with DeepPot("dpa4c_explicit/model.ckpt-2.pt") as model, torch.no_grad():
+    descriptor = model.get_model().get_descriptor()
+    table = descriptor.type_embedding().cpu().numpy()
+
+types = np.loadtxt("datasets/water/tiny/type.raw", dtype=int)
+expected = np.tanh(table[types])
+features = np.load("features/tiny.npy")
+assert features.shape[:2] == (2, len(types))
+for frame in features:
+    np.testing.assert_allclose(frame[:, -8:], expected, rtol=1e-6, equal_nan=False)
+```
+
 ## Verify the implementation
 
 From the checkout root, run the DPA4C and plugin tests in a scratch
@@ -197,12 +232,6 @@ python -m pytest -q -rs \
     "${suite}::test_numpy_pytorch_parity_and_parameter_gradients" \
     "$root/tests/python/models/test_plugin.py"
 ```
-
-Check the extension's equation separately. In this one-block input, the
-last `channels` entries per atom are the center type features. Evaluate
-the DPA4C type table with the saved weights, gather rows in the order of
-`datasets/water/tiny/type.raw` and apply `numpy.tanh`. Compare those values
-with the final columns of `features/tiny.npy` in both frames.
 
 - **Forces and virials.** Compare a force component with the negative
   central difference of the total energy away from selection ties. For

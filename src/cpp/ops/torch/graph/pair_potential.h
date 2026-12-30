@@ -23,6 +23,9 @@ struct PairTerm {
 
 namespace pair_detail {
 
+// Square of the analytical distance regularizer of 1e-10 Å, in Å².
+constexpr float kSquaredRegularizer = 1e-20f;
+
 // The short-range force can exceed 100 eV/Å. Its leading rounding
 // errors survive until the physical reduction.
 using fp32::Compensated;
@@ -87,8 +90,7 @@ template <int Width>
 DEEPMD_PAIR_INLINE PairTerm pair_term(const float* row,
                                       int lane,
                                       float squared_distance) {
-  // The analytical regularizer is 1e-10 Å, independent of the descriptor.
-  const float squared = squared_distance + 1e-20f;
+  const float squared = squared_distance + pair_detail::kSquaredRegularizer;
   if (squared >= row[8] * row[8]) {
     return {0.0f, 0.0f};
   }
@@ -102,7 +104,8 @@ DEEPMD_PAIR_INLINE PairTerm pair_term(const float* row,
 /// A single traversal of the screening terms supplies both the energy and
 /// the Cartesian gradient scale. The second table holds the
 /// residual of each precomputed coefficient after conversion to FP32.
-DEEPMD_PAIR_INLINE void pair_components(const float* row,
+/// Return whether the pair is inside the cutoff.
+DEEPMD_PAIR_INLINE bool pair_components(const float* row,
                                         const float* errors,
                                         const float* v,
                                         float squared,
@@ -110,11 +113,11 @@ DEEPMD_PAIR_INLINE void pair_components(const float* row,
                                         double& gradient_scale) {
   if (squared >= row[8] * row[8]) {
     energy = gradient_scale = 0.0;
-    return;
+    return false;
   }
   using fp32::Compensated;
   const Compensated x(v[0]), y(v[1]), z(v[2]);
-  const auto s = x * x + y * y + z * z + 1.e-20f;
+  const auto s = x * x + y * y + z * z + pair_detail::kSquaredRegularizer;
   const float r = sqrtf(s.value);
   // Newton correction for r = sqrt(s), including the residual of the norm.
   const Compensated radius(r, (fmaf(-r, r, s.value) + s.error) * (0.5f / r));
@@ -124,6 +127,7 @@ DEEPMD_PAIR_INLINE void pair_components(const float* row,
   const auto scale = -(sum.derivative + value) / s;
   energy = double(value.value) + double(value.error);
   gradient_scale = double(scale.value) + double(scale.error);
+  return true;
 }
 
 #undef DEEPMD_PAIR_INLINE

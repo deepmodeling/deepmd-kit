@@ -1,38 +1,27 @@
 # Check a pretrained model on your system
 
-Start from a local model whose training domain, reference method and intended outputs are documented. A [model preset](../representations/dpa4.md#presets) supplies an architecture. To reuse learned parameters, supply the model file itself.
+Start from a local model whose training domain, reference method and intended outputs are documented. A {ref}`model preset <model-presets>` supplies an architecture. To reuse learned parameters, supply the model file itself.
 
 ## Inspect the model before preparing data
 
 A `.pt` training checkpoint can be evaluated directly. A frozen `.pte` or `.pt2` contains one exported task. For a compiled `.pt2`, use a compatible device and runtime. Keep the training checkpoint if you plan to export for another target.
 
-The following commands use the two-step water checkpoint from the [training guide](../../train/training.md). Run them in its `water` directory. Substitute your own path for another model.
+[Inspect the model](inspect.md) with `dp show`. For a multi-task checkpoint, choose the task matching your reference calculation and pass its name or alias with `--task` when inspecting, testing or freezing the model. A frozen archive already fixes the task and may report only its type map.
+
+Check the element names in your [system](../../data/system.md) and use the model's type order for integer IDs in [Python](../../inference/python.md). The [`observed-type` report](inspect.md#interpret-the-attributes) can help identify gaps in coverage. Neither list establishes accuracy for a new phase, composition or electronic state.
+
+## Evaluate the target system
+
+Verify the energy reference, boundary conditions, electronic state and any required frame or atomic parameters. Reserve labeled structures from each target phase or composition for [testing](../../test/test.md). The {ref}`water example <water-rmse>` checks one training frame. To assess transfer, test all held-out frames.
+
+For example, from the `examples/` directory of the [two-task water run](../../train/multi-task-training.md), evaluate the second task on the separate validation system.
 
 ```bash
-dp show model.ckpt-2.pt --json
-dp show model.ckpt-2.pt type-map observed-type
+dp test -m multitask/model.ckpt-4.pt --task water_2 -s datasets/water/validation -d target
 ```
 
-The JSON report lists `tasks` and the recorded model definitions. For a multi-task checkpoint, choose the task matching the reference calculation and pass its name with `--task` to [inspect](inspect.md), test or freeze it. A frozen task already identifies its weights. Archives without a training definition may report only the type map.
-
-For water, `type-map` gives oxygen followed by hydrogen, so model type 0 is O and type 1 is H. Check the element names in your [system](../../data/system.md) against this list. The `observed-type` set describes which types appeared during statistics collection. Neither list establishes accuracy for a new phase, composition or electronic state.
-
-## Evaluate a labeled frame
-
-```bash
-dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
-```
-
-Check that the expected observables have finite errors. The water example reports energy in eV, energy per atom in eV/atom and forces in eV/Å. It exercises the interface on training data. To assess transfer, evaluate independent structures from the target system, including representative boundary conditions, charge states and any required frame or atomic parameters. Check that the energy labels and model use compatible reference energies before interpreting an offset.
-
-For [Python inference](../../inference/python.md) with a single-task energy model, check the type order before passing integer atom types.
-
-```python
-from deepmd.infer import DeepPot
-
-with DeepPot("model.ckpt-2.pt") as potential:
-    print(potential.get_type_map())
-```
+Substitute your checkpoint, task and validation system. Omit `--task` for a single-task model. Use a fresh detail prefix in place of `target` for each comparison.
+For an energy model, inspect force components in `target.f.out` and energy offsets in `target.e.out`. A systematic offset can indicate a different reference energy. Check the errors separately for each phase and composition before deciding whether to reuse the model.
 
 ## Choose the next operation
 

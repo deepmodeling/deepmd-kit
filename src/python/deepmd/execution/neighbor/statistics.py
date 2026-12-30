@@ -18,7 +18,7 @@ from deepmd.execution.runtime.env import (
 
 
 class NeighborStat(NeighborStatDP):
-    """Limit the dense (nframes, nloc, nall, 3) displacement tensor to device memory."""
+    """Run periodic neighbor statistics on ``env.DEVICE`` with adaptive batching."""
 
     def __init__(
         self,
@@ -34,12 +34,9 @@ class NeighborStat(NeighborStatDP):
         coord: np.ndarray,
         atype: np.ndarray,
         cell: np.ndarray | None,
-        nbuff: np.ndarray | None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        # A one-dimensional image bound is shared across all frame slices,
-        # including those retried after an allocation failure.
         return self.auto_batch_size.execute_all(
-            self._execute, coord.shape[0], atype.shape[1], coord, atype, cell, nbuff
+            self._execute, coord.shape[0], atype.shape[1], coord, atype, cell
         )
 
     def _execute(
@@ -47,24 +44,20 @@ class NeighborStat(NeighborStatDP):
         coord: np.ndarray,
         atype: np.ndarray,
         cell: np.ndarray | None,
-        nbuff: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Execute the operation on env.DEVICE."""
         minrr2, max_nnei = self.op(
-            torch.from_numpy(coord).to(
+            torch.from_numpy(np.ascontiguousarray(coord)).to(
                 device=env.DEVICE, dtype=GLOBAL_PT_FLOAT_PRECISION
             ),
-            torch.from_numpy(atype).to(device=env.DEVICE, dtype=torch.long),
+            torch.from_numpy(np.ascontiguousarray(atype)).to(
+                device=env.DEVICE, dtype=torch.long
+            ),
             (
-                torch.from_numpy(cell).to(
+                torch.from_numpy(np.ascontiguousarray(cell)).to(
                     device=env.DEVICE, dtype=GLOBAL_PT_FLOAT_PRECISION
                 )
                 if cell is not None
-                else None
-            ),
-            (
-                torch.from_numpy(nbuff).to(device=env.DEVICE, dtype=torch.long)
-                if nbuff is not None
                 else None
             ),
         )

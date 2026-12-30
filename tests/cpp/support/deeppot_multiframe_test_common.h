@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "deeppot_universal_test_common.h"
-#include "test_utils.h"
+#include "model_test_utils.h"
 
 namespace deepmd_test {
 namespace multiframe {
@@ -18,35 +18,29 @@ std::vector<T> join(std::vector<T> first, const std::vector<T>& second) {
   return first;
 }
 
-template <typename VALUETYPE>
+template <typename T>
 struct Results {
   std::vector<double> energy;
-  std::vector<VALUETYPE> force, virial, atom_energy, atom_virial;
+  std::vector<T> force, virial, atom_energy, atom_virial;
 
   void check(const DeepPotRef& first,
              const DeepPotRef& second,
              bool atomic) const {
-    ASSERT_EQ(first.atomic_energy.size(), second.atomic_energy.size());
-    for (const auto* ref : {&first, &second}) {
-      ASSERT_EQ(ref->force.size(), 3 * ref->atomic_energy.size());
-      ASSERT_EQ(ref->atomic_virial.size(), 9 * ref->atomic_energy.size());
-    }
-    const auto compare = [](const char* field, const auto& actual,
-                            const std::vector<double>& expected) {
-      SCOPED_TRACE(field);
-      ASSERT_EQ(actual.size(), expected.size());
-      for (std::size_t i = 0; i < actual.size(); ++i) {
-        EXPECT_LT(std::abs(actual[i] - expected[i]), EPSILON) << "index " << i;
-      }
-    };
-    compare("energy", energy, {total_energy(first), total_energy(second)});
-    compare("force", force, join(first.force, second.force));
-    compare("virial", virial, join(total_virial(first), total_virial(second)));
+    const auto atoms = first.atomic_energy.size();
+    ASSERT_NO_FATAL_FAILURE(universal::check_reference_size(first, atoms));
+    ASSERT_NO_FATAL_FAILURE(universal::check_reference_size(second, atoms));
+    const Tolerance tol{epsilon<T>};
+    compare_field(
+        "energy", energy,
+        std::vector<double>{total_energy(first), total_energy(second)}, tol);
+    compare_field("force", force, join(first.force, second.force), tol);
+    compare_field("virial", virial,
+                  join(total_virial(first), total_virial(second)), tol);
     if (atomic) {
-      compare("atom_energy", atom_energy,
-              join(first.atomic_energy, second.atomic_energy));
-      compare("atom_virial", atom_virial,
-              join(first.atomic_virial, second.atomic_virial));
+      compare_field("atomic energy", atom_energy,
+                    join(first.atomic_energy, second.atomic_energy), tol);
+      compare_field("atomic virial", atom_virial,
+                    join(first.atomic_virial, second.atomic_virial), tol);
     }
   }
 };
@@ -140,6 +134,8 @@ void check_parameters(Model& dp) {
 template <typename T, typename Model>
 void check_mixed_types(Model& dp, bool padded) {
   const auto& ref = sea_deeppot_ref();
+  ASSERT_NO_FATAL_FAILURE(
+      universal::check_reference_size(ref, deeppot_atype().size()));
   const std::vector<int> order =
       padded ? std::vector<int>{0,  1,  2,  3, 4, 5, -1, -1, -1,
                                 -1, -1, -1, 0, 1, 2, 3,  4,  5}
@@ -167,6 +163,7 @@ void check_mixed_types(Model& dp, bool padded) {
   dp.compute_mixed_type(out.energy, out.force, out.virial, 2, coord, types,
                         box);
   out.check(frames[0], frames[1], false);
+  out = {};
   dp.compute_mixed_type(out.energy, out.force, out.virial, out.atom_energy,
                         out.atom_virial, 2, coord, types, box);
   out.check(frames[0], frames[1], true);
@@ -175,18 +172,39 @@ void check_mixed_types(Model& dp, bool padded) {
 template <typename T, typename Model>
 void check_frames(Model& dp) {
   const auto xyz = universal::cast_values<T>(deeppot_coord());
-  const auto coord = join(xyz, xyz);
-  const auto cell = universal::cast_values<T>(deeppot_box());
+  auto second = deeppot_coord();
+  second[3] -= 0.8;
+  const auto coord = join(xyz, universal::cast_values<T>(second));
+  auto cell = deeppot_box();
   for (bool periodic : {true, false}) {
     SCOPED_TRACE(periodic ? "periodic" : "nonperiodic");
-    const auto box = periodic ? join(cell, cell) : std::vector<T>{};
     const auto& ref = periodic ? sea_deeppot_ref() : sea_deeppot_no_pbc_ref();
-    Results<T> out;
-    dp.compute(out.energy, out.force, out.virial, coord, deeppot_atype(), box);
-    out.check(ref, ref, false);
-    dp.compute(out.energy, out.force, out.virial, out.atom_energy,
-               out.atom_virial, coord, deeppot_atype(), box);
-    out.check(ref, ref, true);
+    DeepPotRef other;
+    double energy;
+    std::vector<double> virial;
+    auto second_cell = cell;
+    if (periodic) {
+      second_cell[0] += 0.25;
+    }
+    dp.compute(energy, other.force, virial, other.atomic_energy,
+               other.atomic_virial, second, deeppot_atype(), second_cell);
+    if (periodic) {
+      double same_cell;
+      std::vector<double> force;
+      dp.compute(same_cell, force, virial, second, deeppot_atype(), cell);
+      ASSERT_GT(std::abs(energy - same_cell), 2 * epsilon<T>);
+    }
+    ASSERT_GT(std::abs(energy - total_energy(ref)), 2 * epsilon<T>);
+
+    const auto box = universal::cast_values<T>(join(cell, second_cell));
+    Results<T> totals, atomic;
+    dp.compute(totals.energy, totals.force, totals.virial, coord,
+               deeppot_atype(), box);
+    totals.check(ref, other, false);
+    dp.compute(atomic.energy, atomic.force, atomic.virial, atomic.atom_energy,
+               atomic.atom_virial, coord, deeppot_atype(), box);
+    atomic.check(ref, other, true);
+    cell.clear();
   }
   for (bool padded : {false, true}) {
     SCOPED_TRACE(padded ? "virtual atoms" : "permuted atoms");

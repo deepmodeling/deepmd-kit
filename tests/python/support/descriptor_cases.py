@@ -19,9 +19,6 @@ from deepmd.dpmodel.descriptor.dpa3 import (
 from ...cases.seed import (
     GLOBAL_SEED,
 )
-from .descriptor_checks import (
-    DescriptorTestCase,
-)
 
 
 def _inputs(type_map: list[str]) -> dict[str, Any]:
@@ -284,11 +281,3 @@ def descriptor_cases(descriptor: ModuleType) -> tuple:
         (hybrid_attention, descriptor.DescrptHybrid),
         (hybrid_triplet, descriptor.DescrptHybrid),
     )
-
-
-class DescriptorTest(DescriptorTestCase):
-    def setUp(self) -> None:
-        super().setUp()
-        params, self.module_class = self.param[0]
-        self.input_dict = params(self.rcut, self.rcut_smth, self.sel, ["O", "H"])
-        self.module = self.module_class(**self.input_dict)

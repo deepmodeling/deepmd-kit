@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Fitted quantities with a frame reduction and optional site contributions."""
 
-from typing import (
-    Any,
-)
-
 import numpy as np
 
 from deepmd.infer.api.evaluator import (
@@ -24,7 +20,9 @@ class _Reduced(DeepEval):
         fparam: np.ndarray | None = None,
         aparam: np.ndarray | None = None,
         mixed_type: bool = False,
-        **kwargs: Any,
+        *,
+        charge_spin: np.ndarray | None = None,
+        spin: np.ndarray | None = None,
     ) -> tuple[np.ndarray, ...]:
         """Return the reduced quantity and optional site contributions.
 
@@ -47,7 +45,8 @@ class _Reduced(DeepEval):
             atomic=atomic,
             fparam=fparam,
             aparam=aparam,
-            **kwargs,
+            charge_spin=charge_spin,
+            spin=spin,
         )
         atom, frame = self._readout
         if atomic:

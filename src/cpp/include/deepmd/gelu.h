@@ -4,6 +4,7 @@
 
 namespace deepmd {
 
+// Evaluate the tanh approximation of GELU and its derivatives.
 template <typename FPTYPE>
 void gelu_cpu(FPTYPE* out, const FPTYPE* xx, const int_64 size);
 

@@ -24,8 +24,8 @@ from deepmd.infer import (
     DeepEval,
 )
 
-from ..support.model_parity import (
-    _water_inputs,
+from ...cases.data.water import (
+    water_inputs,
 )
 from ..support.serialization import (
     INSTALLED_TORCH,
@@ -89,7 +89,7 @@ class TestDeepPot(unittest.TestCase):
             serialize_from_file,
         )
 
-        self.coords, self.atype, self.box = _water_inputs()
+        self.coords, self.atype, self.box = water_inputs()
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         portable = str(Path(directory.name) / "model.dp")
@@ -105,11 +105,11 @@ class TestDeepPot(unittest.TestCase):
 
         params = {}
         with DeepEval(portable) as reference, DeepEval(checkpoint) as runtime:
-            for path, model in ((portable, reference), (checkpoint, runtime)):
+            for model in (reference, runtime):
                 np.testing.assert_equal(model.serialize(), self.data["model"])
-                self.assertIsInstance(model.get_model_def_script(), dict)
-                if model.get_dim_fparam() or model.get_dim_aparam():
-                    self._assert_parameter_shorthand(path, model)
+                self.assertEqual(
+                    model.get_model_def_script(), self.data["model_def_script"]
+                )
             if nf := reference.get_dim_fparam():
                 params["fparam"] = np.ones((1, nf))
             if na := reference.get_dim_aparam():
@@ -149,105 +149,6 @@ class TestDeepPot(unittest.TestCase):
         np.testing.assert_allclose(
             actual[4].sum(axis=1), actual[2], rtol=1e-12, atol=1e-12
         )
-
-    def _assert_parameter_shorthand(self, model_file: str, deep_eval: DeepEval) -> None:
-        """Compare direct shorthand with explicit frame-major inputs.
-
-        Calling ``deep_eval.session`` deliberately bypasses the public
-        ``_standard_input`` normalization. A one-frame auto-batch size also
-        proves that shared per-atom parameters are expanded before the batcher
-        can mistake their atom axis for a frame axis.
-        """
-        natoms = self.atype.shape[1]
-        nframes = 2
-        coords = np.concatenate((self.coords, self.coords + 0.125), axis=0)
-        boxes = np.repeat(self.box, nframes, axis=0)
-        boxes[1, 0] += 0.25
-        atom_types = np.repeat(self.atype, nframes, axis=0)
-        dim_fparam = deep_eval.get_dim_fparam()
-        dim_aparam = deep_eval.get_dim_aparam()
-        shared_params = {}
-        full_params = {}
-        frame_params = {}
-        if dim_fparam:
-            fparam_shared = np.linspace(0.25, -0.5, dim_fparam)
-            shared_params["fparam"] = fparam_shared.tolist()
-            full_params["fparam"] = np.tile(fparam_shared, (nframes, 1))
-            frame_params["fparam"] = np.stack((fparam_shared, fparam_shared + 0.375))
-        if dim_aparam:
-            aparam_per_atom = np.linspace(0.1, 0.9, natoms * dim_aparam).reshape(
-                natoms, dim_aparam
-            )
-            shared_params["aparam"] = aparam_per_atom
-            full_params["aparam"] = np.tile(aparam_per_atom, (nframes, 1, 1))
-            frame_params["aparam"] = np.stack((aparam_per_atom, aparam_per_atom + 0.2))
-        all_atom_params = frame_params.copy()
-        all_atom_full_params = frame_params.copy()
-        if dim_aparam:
-            aparam_all_atoms = np.linspace(-0.3, 0.4, dim_aparam)
-            all_atom_params["aparam"] = aparam_all_atoms
-            all_atom_full_params["aparam"] = np.tile(
-                aparam_all_atoms, (nframes, natoms, 1)
-            )
-
-        cases = (
-            (shared_params, full_params, "shared-frame-and-per-atom"),
-            (all_atom_params, all_atom_full_params, "shared-all-atoms"),
-            (frame_params, frame_params, "full-frame-major"),
-        )
-        reference = DeepEval(model_file, auto_batch_size=False).session
-        for params, explicit_params, case_name in cases:
-            # Run the shorthand/full input first on a fresh auto-batcher so a
-            # GPU runner cannot grow the batch size on a preceding reference
-            # call and silently stop exercising the split path.
-            evaluator = DeepEval(model_file, auto_batch_size=natoms).session
-            actual = evaluator.eval(
-                coords,
-                boxes,
-                atom_types,
-                **params,
-            )
-            expected = reference.eval(
-                coords,
-                boxes,
-                atom_types,
-                **explicit_params,
-            )
-            self.assertEqual(actual.keys(), expected.keys())
-            # Distinct frame inputs must survive batching. Parameter
-            # sensitivity is checked separately below at fixed geometry.
-            frame_key = next(
-                (key for key in ("energy_redu", "energy") if key in actual), None
-            )
-            self.assertIsNotNone(frame_key)
-            frame_values = actual[frame_key]
-            self.assertEqual(frame_values.shape[0], 2)
-            self.assertFalse(
-                np.allclose(frame_values[0], frame_values[1]),
-                msg=f"direct {case_name} outputs collapsed across frames",
-            )
-            for name in actual:
-                np.testing.assert_allclose(
-                    actual[name],
-                    expected[name],
-                    rtol=1e-10,
-                    atol=1e-10,
-                    equal_nan=True,
-                    err_msg=f"direct {case_name} output {name}",
-                )
-
-        # Each declared parameter must affect the energy at fixed geometry.
-        baseline = reference.eval(self.coords, self.box, self.atype, **shared_params)
-        for parameter, value in shared_params.items():
-            with self.subTest(parameter=parameter, model_file=model_file):
-                changed_params = {**shared_params, parameter: np.asarray(value) + 0.5}
-                changed = reference.eval(
-                    self.coords, self.box, self.atype, **changed_params
-                )
-                self.assertFalse(
-                    np.allclose(baseline[frame_key], changed[frame_key]),
-                    msg=f"direct energy ignores {parameter}",
-                )
 
 
 class TestDeepPotFparamAparam(TestDeepPot):

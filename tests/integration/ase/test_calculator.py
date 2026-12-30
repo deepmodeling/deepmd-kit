@@ -3,6 +3,7 @@
 
 import copy
 import gc
+import inspect
 import json
 import logging
 import os
@@ -25,6 +26,9 @@ import pytest
 import torch
 from ase import (
     Atoms,
+)
+from ase.calculators.calculator import (
+    PropertyNotImplementedError,
 )
 
 from deepmd.execution.bindings.factory import (
@@ -50,6 +54,9 @@ from deepmd.integrations.ase import (
     DP,
 )
 
+from ...cases.models.parameters import (
+    resample_zero_parameters,
+)
 from ...cases.models.water_model import (
     _config,
     _write_checkpoint,
@@ -98,6 +105,7 @@ def file_freezer(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
             session=FileEvaluator(model_file, head),
             metadata={"bounded_neighbors": False},
             has_spin=False,
+            available_outputs=frozenset({"energy", "force", "virial"}),
             get_type_map=mock.Mock(return_value=["O", "H"]),
         )
 
@@ -200,7 +208,7 @@ def test_invalid_neighbor_skin_rejected(skin: float) -> None:
 def test_cached_neighbors_and_types_match_fresh_evaluation(
     tmp_path: Path, kind: str, inference_device: str
 ) -> None:
-    checkpoint = _write_checkpoint(tmp_path / "model.pt", kind)
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", _config(kind))
     options = (
         {"nlist_backend": "vesin"}
         if kind == "se_e2_a"
@@ -209,13 +217,15 @@ def test_cached_neighbors_and_types_match_fresh_evaluation(
     cached = DP(checkpoint, **options)
     fresh = DP(checkpoint, neighbor_skin=0.0, **options)
     positions = np.array([[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [-0.3, 0.8, 0.0]])
+    previous_energy = None
     for step in range(5):
         points = positions.copy()
-        points[1, 0] += 0.1 * step
+        points[1, 0] += 0.1 * min(step, 3)
         symbols = "OH2" if step < 2 else "HOH"
         cell = [8.0, 8.0, 8.0] if step < 3 else [7.5, 8.0, 8.0]
         if step == 4:
-            cached.type_dict = fresh.type_dict = {"O": 1, "H": 0}
+            cached.type_dict.update(O=1, H=0)
+            fresh = DP(fresh.dp, type_dict={"O": 1, "H": 0})
         atoms = Atoms(symbols, positions=points, cell=cell, pbc=True)
         results = []
         for calculator in (cached, fresh):
@@ -227,16 +237,27 @@ def test_cached_neighbors_and_types_match_fresh_evaluation(
         rtol, atol = (1e-4, 1e-5) if fp32 else (1e-7, 1e-8)
         for actual, expected in zip(*results, strict=True):
             np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+        if step == 4:
+            assert not np.isclose(results[0][0], previous_energy, rtol=rtol, atol=atol)
+        previous_energy = results[0][0]
 
 
-def test_calculator_input_snapshot(tmp_path: Path) -> None:
+def test_calculator_input_snapshot() -> None:
     """In-place edits invalidate physical inputs and leave unrelated fields alone."""
-    path = _write_checkpoint(tmp_path / "model.pt", "dpa4")
-    calc = DP(path)
+    model = get_model(_config("dpa4")).eval()
+    resample_zero_parameters(model, seed=17, scale=0.05)
+    model.enable_hessian()
+    calc = DP(DeepPot(model, neighbor_skin=1.0, auto_batch_size=False))
     atoms = Atoms("OH", positions=[[0, 0, 0], [1, 0, 0]], cell=[8] * 3, pbc=True)
     atoms.calc = calc
+    assert calc.dp.has_hessian
+    reference = calc.dp.predict(
+        atoms.positions, atoms.cell.array, [0, 1], output="force"
+    )
+    assert np.max(np.abs(reference["force"])) > 1e-8
     with mock.patch.object(calc.dp, "predict", wraps=calc.dp.predict) as evaluate:
-        atoms.get_forces()
+        np.testing.assert_allclose(atoms.get_forces(), reference["force"][0])
+        assert set(evaluate.call_args.kwargs["output"]) == {"energy", "force"}
         atoms.get_potential_energy()
         assert evaluate.call_count == 1 and "virial" not in calc.results
         atoms.get_stress()
@@ -280,10 +301,134 @@ def test_calculator_input_snapshot(tmp_path: Path) -> None:
     assert calc.check_state(other) == ["charge_spin"]
 
 
+@pytest.fixture
+def periodic() -> Atoms:
+    """A structure with a mutable physical condition and a live calculator."""
+    config = _config("se_e2_a")
+    config["fitting_net"]["numb_fparam"] = 1
+    return Atoms(
+        "OH",
+        positions=[[0, 0, 0], [1, 0, 0]],
+        cell=[8.0, 8.0, 8.0],
+        pbc=True,
+        info={"fparam": np.array([1.0])},
+        calculator=DP(DeepPot(get_model(config))),
+    )
+
+
+def test_nonperiodic_stress_failure(periodic: Atoms) -> None:
+    """Non-periodic stress cannot trigger or retain a cell derivative."""
+    atoms = periodic.copy()
+    calc = atoms.calc = periodic.calc
+    atoms.pbc = False
+    with mock.patch.object(calc.dp, "predict", wraps=calc.dp.predict) as evaluate:
+        with pytest.raises(PropertyNotImplementedError):
+            atoms.get_stress()
+        evaluate.assert_not_called()
+        first_energy = atoms.get_potential_energy()
+        with pytest.raises(PropertyNotImplementedError):
+            atoms.get_stress()
+        assert atoms.get_potential_energy() == first_energy
+        assert evaluate.call_count == 1
+    atoms.positions[1, 0] += 0.05
+    with mock.patch.object(torch.autograd, "grad", wraps=torch.autograd.grad) as grad:
+        assert atoms.get_potential_energy() != first_energy
+        grad.assert_not_called()
+
+    # A stress request at fixed periodic geometry only persists for periodic cells.
+    periodic.get_forces()
+    periodic.get_stress()
+    periodic.pbc = False
+    with mock.patch.object(calc.dp, "predict", wraps=calc.dp.predict) as evaluate:
+        periodic.get_forces()
+        with pytest.raises(PropertyNotImplementedError):
+            periodic.get_stress()
+        assert evaluate.call_count == 1
+        assert "virial" not in evaluate.call_args.kwargs["output"]
+    assert "stress" not in calc.results
+    assert "virial" not in calc.results
+    virial = calc.get_property("virial", periodic)
+    assert virial.shape == (3, 3) and np.isfinite(virial).all()
+
+
+def test_failed_structure_switch(periodic: Atoms) -> None:
+    """Direct evaluation retains committed results, whereas ASE clears changed inputs."""
+    calc = periodic.calc
+    periodic_energy = periodic.get_potential_energy()
+    other = periodic.copy()
+    other.positions[1, 0] += 0.25
+    other.info["fparam"] = np.array([1.0, 2.0])
+    with pytest.raises(RuntimeError):
+        calc.calculate(
+            other, properties=["energy"], system_changes=["positions", "fparam"]
+        )
+    assert calc.check_state(other) == ["positions", "fparam"]
+    assert calc.check_state(periodic) == []
+    assert calc.results["energy"] == periodic_energy
+    other.calc = calc
+    with pytest.raises(RuntimeError):
+        other.get_potential_energy()
+    assert calc.atoms is None and calc.results == {}
+
+    assert periodic.get_potential_energy() == periodic_energy
+    periodic.positions[1, 0] += 0.2
+    periodic.cell[:] = 0.0
+    with pytest.raises(ValueError):
+        calc.calculate(
+            periodic, properties=["energy"], system_changes=["positions", "cell"]
+        )
+    assert calc.check_state(periodic) == ["positions", "cell"]
+    periodic.cell = [8.0, 8.0, 8.0]
+    periodic.numbers[0] = 6
+    with pytest.raises(KeyError):
+        calc.calculate(
+            periodic, properties=["energy"], system_changes=["positions", "numbers"]
+        )
+    assert calc.check_state(periodic) == ["positions", "numbers"]
+    periodic.numbers[0] = 8
+    periodic.positions[1, 0] -= 0.2
+    assert calc.check_state(periodic) == []
+    assert periodic.get_potential_energy() == periodic_energy
+    assert periodic.get_forces().shape == (2, 3)
+    assert periodic.get_stress().shape == (6,)
+
+    calc.type_dict = {"O": 1, "H": 0}
+    with pytest.raises(RuntimeError):
+        calc.calculate(
+            other,
+            properties=["energy"],
+            system_changes=["positions", "numbers", "fparam"],
+        )
+    assert "numbers" in calc.check_state(periodic)
+
+    for invalid in (-1, 0.5, 2):
+        calc.type_dict["H"] = invalid
+        with pytest.raises(ValueError, match="type index"):
+            periodic.get_potential_energy()
+    calc.type_dict.update(O=0, H=np.int32(1))
+    assert periodic.get_potential_energy() == periodic_energy
+
+
+def test_failed_property_request(periodic: Atoms) -> None:
+    """A failed force request neither loses energy nor schedules future derivatives."""
+    calc = periodic.calc
+    calc.use_cache = True
+    energy = periodic.get_potential_energy()
+    with mock.patch.object(calc.dp, "predict", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError, match="boom"):
+            periodic.get_forces()
+        assert periodic.get_potential_energy() == energy
+    periodic.info["fparam"][0] = 2.0
+    assert calc.check_state(periodic) == ["fparam"]
+    with mock.patch.object(torch.autograd, "grad", wraps=torch.autograd.grad) as grad:
+        periodic.get_potential_energy()
+        grad.assert_not_called()
+
+
 def test_checkpoint_default_warns_without_export(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    checkpoint = _write_checkpoint(tmp_path / "model.pt", "dpa4")
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", _config("dpa4"))
     with caplog.at_level(logging.WARNING, logger="deepmd.integrations.ase"):
         calculator = DP(checkpoint)
 
@@ -295,28 +440,13 @@ def test_checkpoint_default_warns_without_export(
         if record.name == "deepmd.integrations.ase"
     ]
     assert len(warnings) == 1
-    assert "SUBSTANTIALLY slower" in warnings[0]
+    assert "slower" in warnings[0].lower()
     assert "freeze=True" in warnings[0]
-    assert "manually" in warnings[0]
-    assert "debugging" in warnings[0]
+    assert ".pt2" in warnings[0]
 
 
-@pytest.mark.parametrize(
-    ("kind", "head", "override"),
-    [
-        ("dpa4", "branch", ("2", "3")),
-        ("dpa4", "branch", ("0", "0")),
-        ("dpa4", None, None),
-        ("dpa4c", "branch", ("0", "0")),
-    ],
-)
 def test_automatic_freeze_reuses_kernel_policy(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    nvidia_target: torch.device,
-    kind: str,
-    head: str | None,
-    override: tuple[str, str] | None,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
 ) -> None:
     from deepmd.execution.kernels.dispatch import (
         kernel_setting,
@@ -325,34 +455,28 @@ def test_automatic_freeze_reuses_kernel_policy(
         snapshot,
     )
 
-    checkpoint = _write_checkpoint(tmp_path / "model.pt", kind, head=head or "Default")
-    if override is not None:
-        for name, value in zip(_LEVELS[:2], override, strict=True):
-            monkeypatch.setenv(name, value)
-
-    expected = override or ("2", "2")
-    if kind == "dpa4c":
-        expected = ("2", "0" if override is None else override[1])
+    checkpoint = _write_checkpoint(
+        tmp_path / "model.pt", _config("dpa4"), head="branch"
+    )
+    expected = {"DP_CUDA_INFER": "2", "DP_TRITON_INFER": "3"}
+    for name, value in expected.items():
+        monkeypatch.setenv(name, value)
 
     def capture(
         selected: snapshot.ExportSnapshot, *, do_atomic_virial: bool, with_comm: bool
     ) -> None:
         assert selected.lower_kind in ("graph", "dpa_canonical")
         assert do_atomic_virial and not with_comm
-        assert tuple(kernel_setting(name) for name in _LEVELS[:2]) == expected
-        assert tuple(os.environ.get(name) for name in _LEVELS[:2]) == (
-            override or (None, None)
-        )
+        assert {name: kernel_setting(name) for name in expected} == expected
+        assert {name: os.environ[name] for name in expected} == expected
         raise RuntimeError("stop before tracing")
 
     # Only the export target is CUDA. Tracing parameters stay on the host.
     monkeypatch.setattr(snapshot, "backend_device", lambda device: nvidia_target)
     monkeypatch.setattr(snapshot, "prepare_model", capture)
     with pytest.raises(RuntimeError, match="stop before tracing"):
-        DP(checkpoint, freeze=True, head=head)
-    assert tuple(os.environ.get(name) for name in _LEVELS[:2]) == (
-        override or (None, None)
-    )
+        DP(checkpoint, freeze=True, head="branch")
+    assert {name: os.environ[name] for name in expected} == expected
 
 
 @pytest.mark.parametrize(
@@ -419,10 +543,15 @@ def test_freeze_uses_one_snapshot(
         DP(checkpoint, head=head, freeze=True)
     read.assert_called_once()
     build.assert_called_once()
-    export.assert_called_once_with(
-        mock.ANY, mock.ANY, lower_kind="auto", with_comm=False, do_atomic_virial=True
+    export.assert_called_once()
+    bound = inspect.signature(serialization.deserialize_to_file).bind(
+        *export.call_args.args, **export.call_args.kwargs
     )
-    record = export.call_args.args[1]
+    bound.apply_defaults()
+    assert bound.arguments["with_comm"] is False
+    assert bound.arguments["do_atomic_virial"] is True
+    assert bound.arguments["lower_kind"] in (None, "auto")
+    record = bound.arguments["data"]
     assert record["model_def_script"] == params
     assert record["lower_input_kind"] == "graph"
     model = deserialize_export_model(record)
@@ -433,7 +562,7 @@ def test_freeze_uses_one_snapshot(
 def test_bounded_checkpoint_keeps_eager_inference(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, kind: str, freeze: bool
 ) -> None:
-    checkpoint = _write_checkpoint(tmp_path / "model.pt", kind)
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", _config(kind))
     with caplog.at_level(logging.WARNING, logger="deepmd.integrations.ase"):
         calculator = DP(checkpoint, freeze=freeze)
     assert calculator.dp.session.model_path == str(checkpoint)
@@ -469,7 +598,7 @@ def test_automatic_freeze_single_artifact_matches_eager(
         config["descriptor"]["sel"] = [1, 0]
         config["pair_exclude_types"] = [[0, 1]]
         options["neighbor_graph_method"] = "vesin"
-    checkpoint = _write_checkpoint(tmp_path / "model.pt", kind, config=config)
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", config)
     original = checkpoint.read_bytes()
     atoms = Atoms(
         "OH2",

@@ -19,6 +19,10 @@ from mpi4py import (
     MPI,
 )
 
+from ..pair import (
+    centroid_virials,
+)
+
 
 def _evaluate(lmp: lammps, args: argparse.Namespace) -> None:
     commands = lmp.cmd
@@ -61,7 +65,7 @@ def _evaluate(lmp: lammps, args: argparse.Namespace) -> None:
     forces = np.array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3)
     ids = np.array(lmp.gather_atoms("id", 0, 1))
     np.testing.assert_array_equal(ids, np.arange(1, lmp.get_natoms() + 1))
-    virials = np.array(lmp.gather("c_virial", 1, 9)).reshape(-1, 9)
+    virials = centroid_virials(lmp, "c_virial")
     magnetic = np.array(lmp.gather("c_fmprop", 1, 3)).reshape(-1, 3)
     energy = lmp.get_thermo("pe")
     if MPI.COMM_WORLD.rank == 0:

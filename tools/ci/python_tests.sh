@@ -7,11 +7,15 @@ ci=$(realpath "$(dirname "$0")")
 root=$(realpath "$ci/../..")
 reports="$root/build/reports"
 mkdir -p "$reports"
-cd "$(mktemp -d)"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
 markers='not mpi'
+report_options=()
 options=()
 if [[ $DEVICE == cuda ]]; then
 	markers+=' and not cpu_ci'
+	report_options=(--strict)
 elif [[ $1 == run || $1 == distributed ]]; then
 	export COVERAGE_FILE="$reports/.coverage.${2:-distributed}"
 	options=(--cov=deepmd --cov=dpa_adapt --cov-config="$root/pyproject.toml" --cov-report=)
@@ -30,20 +34,21 @@ collect | run)
 		-m "$markers" "$root/tests/python" "$root/tests/integration" \
 		--ignore="$root/tests/integration/lammps" --ignore="$root/tests/integration/ipi" \
 		--ignore="$root/tests/integration/distributed" --ignore="$root/tests/integration/nodejs" \
+		--ignore="$root/tests/integration/packaging/test_neighbor_search.py" \
 		--ignore="$root/tests/integration/packaging/test_lammps.py" "${options[@]}"
 	if [[ $DEVICE == cpu && $1 == run ]]; then test -s "$COVERAGE_FILE"; fi
 	;;
 distributed)
 	timeout 300 "$MPI_HOME/bin/mpiexec" -n 4 python "$ci/mpi.py"
 	python -m pytest -q -rs "${options[@]}" -m "$markers" "$root/tests/integration/distributed" --junitxml="$reports/ddp.xml"
-	python "$ci/check_reports.py" "$reports/ddp.xml"
+	python "$ci/check_reports.py" "${report_options[@]}" "$reports/ddp.xml"
 	;;
 compile)
 	suite="$root/tests/python/train/test_training.py"
 	python -m pytest -q -rs "$suite::test_compiled_batch_shapes" \
-		"$suite::test_compiled_varying_nframes_with_params" "$suite::test_finalize_compiled_lower_indexing_and_tiling" \
+		"$suite::test_compiled_varying_nframes_with_params" \
 		--junitxml="$reports/compile.xml"
-	python "$ci/check_reports.py" --strict --count 4 "$reports/compile.xml"
+	python "$ci/check_reports.py" --strict --count 3 "$reports/compile.xml"
 	;;
 default)
 	python -m pytest -q -rs --junitxml="$reports/default.xml" \

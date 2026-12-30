@@ -9,7 +9,6 @@ from deepmd.execution.descriptors.base_descriptor import (
 )
 from deepmd.execution.descriptors.se import (
     TabulatedSE,
-    table_parameters,
 )
 from deepmd.execution.layers.network import (
     TypeEmbedNet,
@@ -23,6 +22,7 @@ class DescrptBlockSeTTebd(DescriptorModule, se_t_tebd.DescrptBlockSeTTebd):
     """Three-body embedding block shared by SE-T-TEBD and DPA2."""
 
     _pair_exclude_mask_cls = PairExcludeMask
+    _table_context = staticmethod(torch.no_grad)
 
 
 class DescrptSeTTebd(TabulatedSE, se_t_tebd.DescrptSeTTebd):
@@ -31,8 +31,13 @@ class DescrptSeTTebd(TabulatedSE, se_t_tebd.DescrptSeTTebd):
     _block_cls = DescrptBlockSeTTebd
     _type_embedding_cls = TypeEmbedNet
 
-    def _environment_blocks(self) -> tuple[DescriptorModule, ...]:
-        return (self.se_ttebd,)
+    def validate_compression(self) -> None:
+        """Check the tabulation prerequisites without binding weights."""
+        super().validate_compression()
+        if self.se_ttebd.tebd_input_mode != "strip":
+            raise RuntimeError(
+                "SE-T-TEBD compression requires tebd_input_mode='strip'."
+            )
 
     def enable_compression(
         self,
@@ -42,27 +47,14 @@ class DescrptSeTTebd(TabulatedSE, se_t_tebd.DescrptSeTTebd):
         table_stride_2: float = 0.1,
         check_frequency: int = -1,
     ) -> None:
-        """Enable compression for the SE_T_TEBD descriptor.
+        """Tabulate the angular embedding against the angular dot product.
 
-        Parameters
-        ----------
-        min_nbor_dist
-            The nearest distance between atoms
-        table_extrapolate
-            The scale of model extrapolation
-        table_stride_1
-            The uniform stride of the first table
-        table_stride_2
-            The uniform stride of the second table
-        check_frequency
-            The overflow check frequency
+        Strip mode separates the angular network from the type-pair network
+        so each ordered type pair can be embedded once.
         """
-        if self.compress:
-            raise ValueError("Compression is already enabled.")
-        if self.se_ttebd.tebd_input_mode != "strip":
-            raise RuntimeError("Cannot compress model when tebd_input_mode != 'strip'")
+        self.validate_compression()
 
-        self.compress_data, self.compress_info = table_parameters(
+        self._tabulate(
             self.se_ttebd,
             min_nbor_dist,
             table_extrapolate,
@@ -70,10 +62,7 @@ class DescrptSeTTebd(TabulatedSE, se_t_tebd.DescrptSeTTebd):
             table_stride_2,
             check_frequency,
             angular=True,
-            training=self.training,
         )
         with torch.no_grad():
-            self.type_embd_data = self.se_ttebd.type_pair_embedding(
-                self.type_embedding()
-            )
+            self.type_embd_data = self.se_ttebd.strip_type_table(self.type_embedding())
         self.compress = True

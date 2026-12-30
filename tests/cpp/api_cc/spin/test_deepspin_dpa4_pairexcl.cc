@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// The native-spin graph consumes a mask supplied by the caller. Identical
-// weights and an empty descriptor exclusion list isolate the model-level
-// Ni-O exclusion. Both standalone and cached external graphs must match the
-// Python reference and differ from the model that includes Ni-O edges.
+// Both neighbor-list paths must match the Ni-O exclusion reference.
+// The periodic case also compares the result with the unmasked model.
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -10,9 +8,7 @@
 #include <vector>
 
 #include "DeepSpin.h"
-#include "expected_ref.h"
-#include "neighbor_list.h"
-#include "test_utils.h"
+#include "spin_reference.h"
 
 namespace {
 constexpr const char* kExclModel =
@@ -23,130 +19,45 @@ constexpr const char* kBaseModel =
     DP_TEST_MODELS "/deeppot_dpa4_spin_graph.pt2";
 }  // namespace
 
-template <class VALUETYPE>
-class TestInferDeepSpinDpa4PairExcl : public ::testing::Test {
- protected:
-  // 6-atom system (3 Ni spin-active, 3 O non-magnetic) -- verbatim from
-  // gen_dpa4_spin.py's _COORDS/_CELL/_SPINS/_ATYPES.  With
-  // pair_exclude_types=[[0, 1]] every Ni-O edge is dropped, so only the
-  // Ni-Ni and O-O interactions survive.
-  std::vector<VALUETYPE> coord = {1.0, 1.0, 1.0, 3.2, 1.4, 1.1, 1.3, 1.8, 1.0,
-                                  0.4, 1.2, 1.6, 3.6, 2.0, 1.3, 3.4, 0.7, 1.7};
-  std::vector<VALUETYPE> spin = {0.11,  0.05,  -0.02, -0.07, 0.09,  0.03,
-                                 0.02,  -0.06, 0.08,  0.01,  -0.01, 0.02,
-                                 -0.02, 0.03,  -0.01, 0.015, 0.02,  -0.03};
-  std::vector<int> atype = {0, 0, 0, 1, 1, 1};
-  std::vector<VALUETYPE> box = {6., 0., 0., 0., 6., 0., 0., 0., 6.};
-
-  std::vector<VALUETYPE> expected_e;
-  std::vector<VALUETYPE> expected_f;
-  std::vector<VALUETYPE> expected_fm;
-  std::vector<VALUETYPE> expected_tot_v;
-  // An external list without ghosts represents the isolated cluster.
-  std::vector<VALUETYPE> expected_e_nopbc;
-  std::vector<VALUETYPE> expected_f_nopbc;
-  std::vector<VALUETYPE> expected_fm_nopbc;
-
-  int natoms;
-  double expected_tot_e;
-  double expected_tot_e_nopbc;
-
-  deepmd::DeepSpin dp_excl;
-  deepmd::DeepSpin dp_base;
-
-  void SetUp() override {
-    dp_excl.init(kExclModel);
-    dp_base.init(kBaseModel);
-    deepmd_test::ExpectedRef ref;
-    ref.load(kExclRef);
-    expected_e = ref.get<VALUETYPE>("pbc", "expected_e");
-    expected_f = ref.get<VALUETYPE>("pbc", "expected_f");
-    expected_fm = ref.get<VALUETYPE>("pbc", "expected_fm");
-    expected_tot_v = ref.get<VALUETYPE>("pbc", "expected_tot_v");
-    expected_e_nopbc = ref.get<VALUETYPE>("nopbc", "expected_e");
-    expected_f_nopbc = ref.get<VALUETYPE>("nopbc", "expected_f");
-    expected_fm_nopbc = ref.get<VALUETYPE>("nopbc", "expected_fm");
-
-    natoms = expected_e.size();
-    EXPECT_EQ(natoms * 3, expected_f.size());
-    EXPECT_EQ(natoms * 3, expected_fm.size());
-    EXPECT_EQ(9, expected_tot_v.size());
-    expected_tot_e = 0.;
-    expected_tot_e_nopbc = 0.;
-    for (int ii = 0; ii < natoms; ++ii) {
-      expected_tot_e += expected_e[ii];
-      expected_tot_e_nopbc += expected_e_nopbc[ii];
-    }
-  }
-
-  void cpu_build_nlist() {
-    double ener;
-    std::vector<VALUETYPE> force, force_mag, virial;
-    dp_excl.compute(ener, force, force_mag, virial, coord, spin, atype, box);
-
-    EXPECT_EQ(force.size(), natoms * 3);
-    EXPECT_EQ(force_mag.size(), natoms * 3);
-    EXPECT_LT(fabs(ener - expected_tot_e), EPSILON)
-        << "model-level pair_exclude_types is dropped on the NativeSpinModel "
-           "standalone graph seam";
-    for (int ii = 0; ii < natoms * 3; ++ii) {
-      EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
-      EXPECT_LT(fabs(force_mag[ii] - expected_fm[ii]), EPSILON);
-    }
-    EXPECT_EQ(virial.size(), 9);
-    for (int ii = 0; ii < 9; ++ii) {
-      EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
-    }
-
-    // Both models share their weights. Dropping Ni-O edges must affect the
-    // energy and the forces independently of the reference comparison.
-    double baseline;
-    std::vector<VALUETYPE> f, fm, v;
-    dp_base.compute(baseline, f, fm, v, coord, spin, atype, box);
-    EXPECT_GT(fabs(ener - baseline), 1e-6);
-    ASSERT_EQ(f.size(), force.size());
-    double max_diff = 0.;
-    for (std::size_t i = 0; i < f.size(); ++i) {
-      max_diff = std::max<double>(max_diff, fabs(f[i] - force[i]));
-    }
-    EXPECT_GT(max_diff, 1e-6);
-  }
-
-  void cpu_lmp_nlist() {
-    std::vector<VALUETYPE>& expected_f = expected_f_nopbc;
-    std::vector<VALUETYPE>& expected_fm = expected_fm_nopbc;
-    double& expected_tot_e = expected_tot_e_nopbc;
-    // An nghost=0 InputNlist carries no periodic images, so this is the
-    // gas-phase system: empty box + the NoPBC reference.
-    std::vector<VALUETYPE> box = {};
-
-    double ener;
-    std::vector<VALUETYPE> force, force_mag, virial;
-    // All-pairs nlist: the model's own rcut cut and the exclusion must both be
-    // applied at the ingestion seam.
-    std::vector<std::vector<int> > nlist_data = {
-        {1, 2, 3, 4, 5}, {0, 2, 3, 4, 5}, {0, 1, 3, 4, 5},
-        {0, 1, 2, 4, 5}, {0, 1, 2, 3, 5}, {0, 1, 2, 3, 4}};
-    std::vector<int> ilist(natoms), numneigh(natoms);
-    std::vector<int*> firstneigh(natoms);
-    deepmd::InputNlist inlist(natoms, &ilist[0], &numneigh[0], &firstneigh[0]);
-    convert_nlist(inlist, nlist_data);
-    dp_excl.compute(ener, force, force_mag, virial, coord, spin, atype, box, 0,
-                    inlist, 0);
-
-    EXPECT_LT(fabs(ener - expected_tot_e), EPSILON)
-        << "model-level pair_exclude_types is dropped on the NativeSpinModel "
-           "cached-nlist graph seam";
-    for (int ii = 0; ii < natoms * 3; ++ii) {
-      EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
-      EXPECT_LT(fabs(force_mag[ii] - expected_fm[ii]), EPSILON);
-    }
-  }
-};
+template <typename T>
+class TestInferDeepSpinDpa4PairExcl : public ::testing::Test {};
 
 TYPED_TEST_SUITE(TestInferDeepSpinDpa4PairExcl, ValueTypes);
 
 TYPED_TEST(TestInferDeepSpinDpa4PairExcl, Inference) {
-  ASSERT_NO_FATAL_FAILURE(this->cpu_build_nlist());
-  ASSERT_NO_FATAL_FAILURE(this->cpu_lmp_nlist());
+  using namespace deepmd_test;
+  using T = TypeParam;
+  deepmd::DeepSpin excluded(kExclModel), base(kBaseModel);
+  ExpectedRef file;
+  file.load(kExclRef);
+  const auto frame = native_frame<T>(file);
+  const auto& [coord, spin, box, types] = frame;
+  SpinOutput<T> periodic, cluster, result, baseline, external;
+  ASSERT_NO_FATAL_FAILURE(
+      read_spin_reference(periodic, file, "pbc", types.size()));
+  ASSERT_NO_FATAL_FAILURE(
+      read_spin_reference(cluster, file, "nopbc", types.size()));
+  excluded.compute(result.energy, result.force, result.magnetic, result.virial,
+                   coord, spin, types, box);
+  ASSERT_NO_FATAL_FAILURE(result.check(periodic));
+
+  // Both models share their weights. Dropping Ni-O edges must change
+  // the energy and forces independently of the reference comparison.
+  base.compute(baseline.energy, baseline.force, baseline.magnetic,
+               baseline.virial, coord, spin, types, box);
+  EXPECT_GT(std::abs(result.energy - baseline.energy), 1e-6);
+  ASSERT_EQ(baseline.force.size(), result.force.size());
+  double max_diff = 0.;
+  for (std::size_t i = 0; i < baseline.force.size(); ++i) {
+    max_diff = std::max<double>(max_diff,
+                                std::abs(baseline.force[i] - result.force[i]));
+  }
+  EXPECT_GT(max_diff, 1e-6);
+
+  // A complete list without periodic images represents the isolated cluster.
+  NeighborRows rows(full_neighbors(types.size()));
+  auto list = rows.view();
+  excluded.compute(external.energy, external.force, external.magnetic,
+                   external.virial, coord, spin, types, {}, 0, list, 0);
+  external.check(cluster);
 }

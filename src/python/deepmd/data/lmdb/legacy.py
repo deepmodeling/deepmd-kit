@@ -8,9 +8,6 @@ from collections.abc import (
     Iterable,
     Sequence,
 )
-from pathlib import (
-    Path,
-)
 from typing import (
     TYPE_CHECKING,
 )
@@ -27,15 +24,9 @@ from deepmd.loggers import (
 from .availability import (
     _AvailabilityIndex,
 )
-from .fields import (
-    _decode_value,
-)
 from .storage import (
-    _ENV_CACHE,
-    _close_lmdb,
-    _open_lmdb,
-    _parse_metadata,
-    _read_metadata,
+    _decode_value,
+    _read_frame,
 )
 from .workers import (
     _create_lmdb_executor,
@@ -108,6 +99,7 @@ def _probe_uniform_availability(
     transaction: lmdb.Transaction,
     keys: Iterable[int],
     frame_format: str,
+    dataset: str,
     key_bits: dict[str, int],
 ) -> bool:
     """Whether the sampled frames all supply the same labels.
@@ -121,6 +113,8 @@ def _probe_uniform_availability(
         sample by :func:`_probe_keys`.
     frame_format : str
         Format specification for integer LMDB frame keys.
+    dataset : str
+        Source path for missing record diagnostics.
     key_bits : dict[str, int]
         Source names and their bits for the active consumer.
 
@@ -133,9 +127,7 @@ def _probe_uniform_availability(
     """
     reference: int | None = None
     for key in keys:
-        raw = transaction.get(format(int(key), frame_format).encode())
-        if raw is None:
-            continue
+        raw = _read_frame(transaction, key, frame_format, dataset=dataset)
         availability = _raw_frame_availability(raw, key_bits)
         if reference is None:
             reference = availability
@@ -161,7 +153,7 @@ def _widen_signature_ids(ids: np.ndarray, written: int) -> np.ndarray:
 
 def _scan_availability_index(
     frame_count: int,
-    read_raw: Callable[[int], bytes | None],
+    read_raw: Callable[[int], bytes],
     key_bits: dict[str, int],
     dataset: str,
 ) -> _AvailabilityIndex:
@@ -174,7 +166,7 @@ def _scan_availability_index(
     ----------
     frame_count : int
         Number of positions in the index domain.
-    read_raw : Callable[[int], bytes or None]
+    read_raw : Callable[[int], bytes]
         Function returning the encoded frame for one domain position.
     key_bits : dict[str, int]
         Source names and their bits defining the partition.
@@ -202,10 +194,6 @@ def _scan_availability_index(
         stop = min(start + _AVAILABILITY_SCAN_CHUNK, frame_count)
         for position in range(start, stop):
             raw = read_raw(position)
-            if raw is None:
-                raise RuntimeError(
-                    f"LMDB frame at position {position} is missing from {dataset}"
-                )
             signature = _raw_frame_availability(raw, key_bits)
             signature_id = signature_map.get(signature)
             if signature_id is None:
@@ -240,119 +228,68 @@ def _scan_availability_index(
     return _AvailabilityIndex(signature_ids, len(signature_map))
 
 
-def _scan_lmdb_path_sequential(
-    lmdb_path: str,
+def _scan_selection(
+    transaction: lmdb.Transaction,
+    retained_keys: range | np.ndarray,
     key_bits: dict[str, int],
+    path: str,
+    frame_format: str,
+) -> _AvailabilityIndex:
+    """Index only the original records retained by this reader."""
+
+    def read_raw(position: int) -> bytes:
+        return _read_frame(
+            transaction, retained_keys[position], frame_format, dataset=path
+        )
+
+    return _scan_availability_index(len(retained_keys), read_raw, key_bits, path)
+
+
+def _scan_lmdb_path_sequential(
+    path: str,
+    retained_keys: range | np.ndarray,
+    key_bits: dict[str, int],
+    frame_format: str,
     log_config: WorkerLogConfig,
 ) -> _AvailabilityIndex:
-    """Scan a complete LMDB under a sequential-readahead environment."""
+    """Open an independent sequential reader in the scan worker."""
     log_config.configure()
-    environment = lmdb.open(
-        lmdb_path,
-        readonly=True,
-        lock=False,
-        readahead=True,
-        meminit=False,
-    )
-    try:
-        with environment.begin() as transaction:
-            metadata = _read_metadata(transaction)
-        frame_count, frame_format, _natoms_per_type = _parse_metadata(metadata)
-        with environment.begin() as transaction:
-
-            def read_raw(position: int) -> bytes | None:
-                return transaction.get(format(position, frame_format).encode())
-
-            return _scan_availability_index(
-                frame_count,
-                read_raw,
-                key_bits,
-                lmdb_path,
-            )
-    finally:
-        environment.close()
-
-
-def _scan_lmdb_path_in_worker(
-    lmdb_path: str,
-    key_bits: dict[str, int],
-) -> _AvailabilityIndex:
-    """Run a sequential scan outside a process holding this LMDB open."""
-    executor = _create_lmdb_executor(1)
-    try:
-        return executor.submit(
-            _scan_lmdb_path_sequential,
-            lmdb_path,
-            key_bits,
-            WorkerLogConfig.capture(),
-        ).result()
-    finally:
-        executor.shutdown(wait=True, cancel_futures=True)
+    with (
+        lmdb.open(
+            path, readonly=True, lock=False, readahead=True, meminit=False
+        ) as environment,
+        environment.begin() as transaction,
+    ):
+        return _scan_selection(transaction, retained_keys, key_bits, path, frame_format)
 
 
 def _scan_exact_availability(
-    reader: "LmdbDataReader",
-    key_bits: dict[str, int],
+    reader: "LmdbDataReader", key_bits: dict[str, int]
 ) -> _AvailabilityIndex:
-    """Build the exact index under sequential kernel readahead."""
-
-    def scan(transaction: lmdb.Transaction) -> _AvailabilityIndex:
-        def read_raw(position: int) -> bytes | None:
-            original_key = int(reader._retained_keys[position])
-            return transaction.get(format(original_key, reader._frame_fmt).encode())
-
-        return _scan_availability_index(
-            reader.nframes,
-            read_raw,
-            key_bits,
-            reader.lmdb_path,
-        )
-
-    environment = reader._env
-    if environment is None:
-        raise RuntimeError("cannot scan a closed LMDB reader")
-    if bool(environment.flags().get("readahead", False)):
-        return scan(reader._transaction())
-
-    resolved = str(Path(reader.lmdb_path).resolve())
-    cache_entry = _ENV_CACHE.get(resolved)
-    owns_environment_exclusively = (
-        cache_entry is not None
-        and cache_entry[0] is environment
-        and cache_entry[1] == 1
+    """Use a sequential worker when another reader shares the environment."""
+    retained = (
+        range(reader.nframes) if reader._keys_are_identity else reader._retained_keys
     )
-    if not owns_environment_exclusively:
-        if is_node_main_process():
-            log.info(
-                "LMDB label-availability scan uses an isolated sequential "
-                "reader because the random-read environment is shared: %s",
-                reader.lmdb_path,
+    with reader.sequential_transaction() as transaction:
+        if transaction is not None:
+            return _scan_selection(
+                transaction, retained, key_bits, reader.lmdb_path, reader.frame_format
             )
-        source_index = _scan_lmdb_path_in_worker(
+    if is_node_main_process():
+        log.info(
+            "LMDB label-availability scan uses an isolated sequential "
+            "reader because the random-read environment is shared: %s",
             reader.lmdb_path,
+        )
+    with _create_lmdb_executor(1) as executor:
+        return executor.submit(
+            _scan_lmdb_path_sequential,
+            reader.lmdb_path,
+            retained,
             key_bits,
-        )
-        if reader._keys_are_identity:
-            return source_index
-        return _AvailabilityIndex(
-            source_index.ids[reader._retained_keys],
-            source_index.signature_count,
-        )
-
-    transaction = reader._txn
-    if transaction is not None:
-        transaction.abort()
-    reader._txn = None
-    reader._env = None
-    _close_lmdb(reader.lmdb_path)
-    try:
-        sequential_environment = _open_lmdb(reader.lmdb_path, sequential=True)
-        with sequential_environment.begin() as sequential_transaction:
-            return scan(sequential_transaction)
-    finally:
-        _close_lmdb(reader.lmdb_path)
-        reader._env = _open_lmdb(reader.lmdb_path, sequential=False)
-        reader._txn = reader._env.begin()
+            reader.frame_format,
+            WorkerLogConfig.capture(),
+        ).result()
 
 
 def _scalar_group_index(
@@ -363,15 +300,16 @@ def _scalar_group_index(
     # outside the current canonical names never contributed to its partition.
     key_bits = {}
     for position, key in enumerate(keys):
-        if key in reader._data_requirements:
+        if key in reader.decode_config.data_requirements:
             key_bits[key] = key_bits[f"find_{key}"] = 1 << position
-    for source, target in reader._decode_config.source_names.items():
+    for source, target in reader.decode_config.source_names.items():
         if target in key_bits:
             key_bits[source] = key_bits[target]
     if not key_bits or _probe_uniform_availability(
         reader._transaction(),
         _probe_keys(reader._retained_keys),
         reader.frame_format,
+        reader.lmdb_path,
         key_bits,
     ):
         return None

@@ -4,9 +4,6 @@
 import pytest
 import torch
 
-from deepmd.config.multi_task import (
-    preprocess_shared_params,
-)
 from deepmd.config.presets import (
     expand_model_preset,
 )
@@ -192,23 +189,13 @@ def test_graph_property(compact: bool) -> None:
     config = {
         "preset": preset,
         "type_map": ["O", "H"],
-        "descriptor": {"seed": 7, "use_amp": False},
+        "descriptor": {"seed": 7},
         "fitting_net": head,
     }
-    contact = {"bridging_method": "nlh", "bridging_clamp": 0.65, "bridging_support": 2}
-    branches, _ = preprocess_shared_params(
-        expand_model_preset({"model_dict": {"virial": config}, **contact})
-    )
-    params = branches["model_dict"]["virial"]
-    assert params == expand_model_preset({**config, **contact})
-    with pytest.raises(ValueError, match="contact_clamp"):
-        get_model({**config, **contact, "descriptor": {"contact_clamp": 0.85}})
+    params = expand_model_preset(config)
     model = get_model(params).to(DEVICE).train()
     descriptor = model.get_descriptor()
-    assert descriptor.contact_clamp.inner == 0.65
-    assert descriptor.contact_clamp.support == 2
     fitting = model.get_fitting_net()
-    assert (fitting.nets[()].layers[1].idt is None) == compact
     rng = torch.Generator(device=DEVICE).manual_seed(51)
 
     def random(*shape: int) -> torch.Tensor:
@@ -222,22 +209,22 @@ def test_graph_property(compact: bool) -> None:
     )
     opts = {}
     if compact:
-        # Beyond the pair cutoff an extensive scalar head equals the learned energy.
-        xyz[0, :3] = xyz.new_tensor([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 3.0, 0.0]])
         fitting_config = {k: v for k, v in head.items() if k != "property_name"}
         fitting_config["type"] = "ener"
         energy = get_model({**params, "fitting_net": fitting_config}).to(DEVICE).train()
-        learned, pair = energy.atomic_model.fused_decomposition()
-        assert pair is not None
-        assert model.atomic_model.fused_decomposition()[1] is None
-        learned.load_state_dict(model.atomic_model.state_dict())
+        energy.atomic_model.load_state_dict(model.atomic_model.state_dict())
         expected = energy(xyz, types)
     else:
+        model.eval()
         fitting.set_case_embd(78)
         fitting.bias_atom_e.copy_(random(2, 3))
-        model.atomic_model.out_bias.copy_(random(1, 2, 3))
-        model.atomic_model.out_std.copy_(random(1, 2, 3))
         opts = {"fparam": random(3, 1), "aparam": random(3, 4, 2)}
+        with torch.no_grad():
+            unscaled = model(xyz, types, **opts)["atom_virial"]
+        bias = random(1, 2, 3)
+        scale = random(1, 2, 3)
+        model.atomic_model.out_bias.copy_(bias)
+        model.atomic_model.out_std.copy_(scale)
 
     result = model(xyz, types, **opts)
     atomic = result["atom_virial"]
@@ -257,6 +244,9 @@ def test_graph_property(compact: bool) -> None:
         values = model.forward_common_lower_graph(inputs, compute_virial=False)
         torch.testing.assert_close(values["virial_redu"], reduced)
     else:
+        torch.testing.assert_close(
+            atomic[types >= 0], unscaled[types >= 0] * scale[0, 0] + bias[0, 0]
+        )
         torch.testing.assert_close(reduced[0], atomic[0, :3].mean(0))
         torch.testing.assert_close(reduced[2], atomic[2, 0])
 

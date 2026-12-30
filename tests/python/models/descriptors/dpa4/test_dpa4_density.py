@@ -21,11 +21,7 @@ from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DPDescriptor
-from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
-    load_or_measure_envelope_mass,
-    mean_envelope_mass,
-)
-from deepmd.dpmodel.descriptor.dpa4_nn.radial import (
+from deepmd.dpmodel.neighbor.cutoff import (
     C3CutoffEnvelope,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
@@ -35,6 +31,10 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     apply_pair_exclusion,
     build_neighbor_graph,
+)
+from deepmd.dpmodel.stats.envelope import (
+    load_or_measure_envelope_mass,
+    mean_envelope_mass,
 )
 from deepmd.execution.descriptors.dpa4 import DescrptDPA4 as ExportDescriptor
 from deepmd.execution.runtime import (
@@ -49,9 +49,10 @@ if TYPE_CHECKING:
 BOX = 7.0
 
 
-def sample(natoms: int = 24, seed: int = 0) -> list[dict[str, np.ndarray]]:
-    """Return two periodic frames of ``natoms`` atoms of two types."""
-    rng = np.random.default_rng(seed)
+def sample() -> list[dict[str, np.ndarray]]:
+    """Return two periodic frames of 24 atoms of two types."""
+    natoms = 24
+    rng = np.random.default_rng(0)
     coord = rng.uniform(0.0, BOX, (2, natoms, 3))
     return [
         {
@@ -88,23 +89,24 @@ def test_envelope_mass_matches_periodic_sum() -> None:
     measured, count = mean_envelope_mass(
         data, radii, exponent=5, ntypes=2, exclude_types=[]
     )
-    assert count == 48
+    nframes, natoms = data[0]["atype"].shape
+    assert count == nframes * natoms
     envelope = C3CutoffEnvelope(rcut=max(radii), exponent=5)
-    coord = data[0]["coord"].reshape(2, 24, 3)
+    coord = data[0]["coord"].reshape(nframes, natoms, 3)
     shifts = np.array(list(itertools.product(range(-1, 2), repeat=3))) * BOX
     expected = np.zeros(len(radii))
     for frame in coord:
         separation = (
             frame[None, :, None, :] + shifts[None, None] - frame[:, None, None, :]
         )
-        distance = np.linalg.norm(separation, axis=-1).reshape(24, -1)
-        distance = distance[distance > 1e-9].reshape(24, -1)
+        distance = np.linalg.norm(separation, axis=-1).reshape(natoms, -1)
+        distance = distance[distance > 1e-9].reshape(natoms, -1)
         for index, radius in enumerate(radii):
             inside = distance < radius
             expected[index] += np.sum(
                 envelope.call(distance, rcut=radius) ** 2 * inside
             )
-    np.testing.assert_allclose(measured, expected / coord.shape[0] / 24, rtol=1e-12)
+    np.testing.assert_allclose(measured, expected / (nframes * natoms), rtol=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -151,9 +153,12 @@ def test_statistics_file_records_measurement(tmp_path: Path) -> None:
     )
     np.testing.assert_array_equal(recorded, first)
     assert recorded_count == count
-    other, _ = load_or_measure_envelope_mass(
-        lambda: data, path, **{**options, "radii": [3.5, 4.0]}
-    )
+    options["radii"] = [3.5, 4.0]
+    with pytest.raises(FileNotFoundError, match="dpa4_envelope_mass_"):
+        load_or_measure_envelope_mass(
+            unreachable, DPPath(str(tmp_path), "r"), **options
+        )
+    other, _ = load_or_measure_envelope_mass(lambda: data, path, **options)
     assert not np.array_equal(other, first)
 
 

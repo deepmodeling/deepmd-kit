@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <gtest/gtest.h>
 
+#include <numeric>
 #include <vector>
 
 #include "common.h"
@@ -17,6 +18,15 @@ TEST(TestSelectMap, integer_rows) {
   std::vector<int> selected(2);
   deepmd::select_map(selected, values, {1, -1, 0, -1}, 1);
   EXPECT_EQ(selected, (std::vector<int>{3, 1}));
+
+  const std::vector<int> types = {2, 0, 1, 0};
+  deepmd::AtomMap grouping(types.begin(), types.end());
+  selected.resize(values.size());
+  grouping.forward<int>(selected.begin(), values.begin());
+  EXPECT_EQ(selected, (std::vector<int>{2, 4, 3, 1}));
+  std::vector<int> restored(values.size());
+  grouping.backward<int>(restored.begin(), selected.begin());
+  EXPECT_EQ(restored, values);
 }
 
 template <typename T>
@@ -36,7 +46,9 @@ TYPED_TEST(TestSelectCoordinates,
   const std::vector<int> types = {0, 2, 1, 0, 2};
   const int frames = 2, width = 2, ghosts = 2, ntypes = 2;
   const int nall = static_cast<int>(types.size());
-  const std::vector<TypeParam> coord(3 * frames * nall);
+  // The last coordinate triplet of each frame has no type or parameters.
+  std::vector<TypeParam> coord(3 * frames * (nall + 1));
+  std::iota(coord.begin(), coord.end(), TypeParam(0));
   // Atoms 1 and 4 are virtual. Only atom 3 contributes a ghost row.
   for (const bool include_ghosts : {false, true}) {
     SCOPED_TRACE(include_ghosts ? "all atoms" : "local atoms");
@@ -50,14 +62,20 @@ TYPED_TEST(TestSelectCoordinates,
         include_ghosts ? std::vector<TypeParam>{10, 11, 30, 31, 40, 41,
                                                 60, 61, 80, 81, 90, 91}
                        : std::vector<TypeParam>{10, 11, 30, 31, 40, 41, 60, 61};
-    std::vector<TypeParam> positions, parameters(expected.size());
+    std::vector<TypeParam> positions,
+        parameters(include_ghosts ? 0 : expected.size());
     std::vector<int> selected, forward, backward;
     int nimages = 0, count = 0, local = 0;
     deepmd::select_real_atoms_coord(positions, selected, parameters, nimages,
                                     forward, backward, count, local, coord,
                                     types, input, ghosts, ntypes, frames, width,
                                     nall, include_ghosts);
+    EXPECT_EQ(positions,
+              (std::vector<TypeParam>{0, 1, 2, 6, 7, 8, 9, 10, 11, 18, 19, 20,
+                                      24, 25, 26, 27, 28, 29}));
+    EXPECT_EQ(selected, (std::vector<int>{0, 1, 0}));
     EXPECT_EQ(parameters, expected);
+    EXPECT_EQ(count, 3);
     EXPECT_EQ(local, 2);
     EXPECT_EQ(nimages, 1);
   }

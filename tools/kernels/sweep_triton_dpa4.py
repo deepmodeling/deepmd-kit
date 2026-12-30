@@ -8,23 +8,24 @@ Sweep one shape or the missing inference entries of a training checkpoint::
 
 For an explicit shape, --kernels accepts the inference groups and two training
 groups, point_train and gated_second_order. Each training triple denotes
-(BLOCK_M, num_warps, num_stages). The checkpoint mode uses the same shape
-selection and numerical checks as freeze. Merge the printed device entry
+(BLOCK_M, num_warps, num_stages). Checkpoint mode collects supported
+shapes from all model branches. Freeze tunes only active Triton paths. Both
+use the same numerical checks. Merge the printed device entry
 into BUILTIN_TILE_CONFIGS in deepmd.execution.kernels.dpa4.gpu.nv.triton.tile_config_data.
 Use a saturated edge count for table generation. A small --edges value
 is suitable for checking launches.
 
-The runtime module tile_configs documents the family keys, numerical
-requirements and speedup margins. The explicit shape mode measures every
-requested group, including existing entries. A value of None records a
-measured preference for the default schedule. Keep absent keys distinct
-so freeze can tune an uncovered shape.
+The tile_configs module documents the keys and defaults. The tuning module
+defines numerical checks and speedup thresholds. Explicit shape mode measures
+every requested group, including existing entries. None keeps the default
+path, including when no candidate qualified. An absent key has no recorded
+decision.
 
 Regenerate fp16x3 and fp16x3_parity separately after any kernel change.
 The Triton pipeliner can produce NaN rows for a particular launch grid.
-The sweep checks forward and force backward against an fp64 reference,
-checks finiteness across several edge counts including the requested one,
-and compares whole-stack time against tuned fp32. Never insert a launch
+The sweep compares stack outputs and input gradients with an fp64 reference.
+It checks finiteness at the requested edge count and smaller probe sizes,
+then compares forward and backward time against fp32. Never insert a launch
 chosen from standalone timing into an fp16x3 table.
 """
 
@@ -32,18 +33,15 @@ from __future__ import (
     annotations,
 )
 
+import itertools
 import logging
 from functools import (
     partial,
 )
-from typing import (
-    TYPE_CHECKING,
-)
 
 import torch
-import triton
 from sweep import (
-    best_launch,
+    positive,
     print_table,
     setup_device,
     sweep_parser,
@@ -52,48 +50,29 @@ from sweep import (
 from deepmd.execution.kernels.dispatch import (
     triton_available,
 )
-from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
-    _stack_point_bwd_kernel,
-)
 from deepmd.execution.kernels.dpa4.gpu.nv.triton.tile_configs import (
+    _TABLES,
     GATE_BMM_MIN_FOCUS_DIM,
-    register_tile_configs,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.triton.tuning import (
-    _BLOCK_M_CANDIDATES,
-    _STAGE_CANDIDATES,
-    _SWEEP_SPECS,
-    _WARP_CANDIDATES,
+    INFERENCE_GROUPS,
+    POINTWISE_AXES,
     SweepResult,
-    _run_sweep,
-    _saturating_edges,
-    _SweepSpec,
+    SweepShape,
     collect_model_sweep_specs,
+    saturating_edges,
+    sweep_pointwise,
+    sweep_shape,
     tune_missing_configs,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import (
-        Callable,
-    )
-
-
-def _sweep_training(
-    family: str,
-    cf: int,
-    lmax: int,
-    launch: Callable[[int, int, int], None],
-) -> SweepResult:
-    config = best_launch(
-        family,
-        (_BLOCK_M_CANDIDATES, (2, *_WARP_CANDIDATES), _STAGE_CANDIDATES),
-        lambda bm, warps, stages: partial(launch, bm, warps, stages),
-        (triton.runtime.errors.OutOfResources,),
-    )
-    return {family: {(cf, lmax): config}}
+from deepmd.execution.kernels.launch.autotune import (
+    CHECK_EDGES,
+    best_launch,
+    launch_matches,
+)
 
 
-def sweep_point_train(
+def sweep_gated_second_order(
     cf: int,
     lmax: int,
     *,
@@ -101,13 +80,11 @@ def sweep_point_train(
     n_edge: int | None = None,
     device: torch.device | str = "cuda",
 ) -> SweepResult:
-    """Sweep the backward pointwise launch under the training profile.
+    """Sweep the launch triple of the gated activation's second order.
 
-    Training launches the kernel in bf16 with the layer-input recovery and
-    the gate-logit store enabled; both raise register pressure and write
-    traffic, so the winning tile can sit far from the inference entry. The
-    gate sigmoids are recomputed in-kernel below the bmm regime, matching the
-    traversal's schedule.
+    The sweep supplies both cotangents for the double backward. Wide channels
+    delegate the scalar contraction to the caller. Focus count sets the grid's
+    batch dimension. The table key is ``(cf, lmax)``.
 
     Parameters
     ----------
@@ -125,93 +102,19 @@ def sweep_point_train(
     Returns
     -------
     SweepResult
-        The ``point_train`` entry under ``(cf, lmax)``.
-    """
-    device = torch.device(device)
-    if n_edge is None:
-        n_edge = _saturating_edges(cf)
-    row = (3 * lmax + 1) * cf
-    gate_width = lmax * cf
-    use_bmm = cf >= GATE_BMM_MIN_FOCUS_DIM
-    dtype = torch.bfloat16
-
-    grad = torch.randn(n_focus, n_edge, row, device=device, dtype=dtype)
-    z_all = torch.randn(1, n_focus, n_edge, row, device=device, dtype=dtype)
-    gwt_all = torch.randn(1, n_focus, gate_width, cf, device=device, dtype=dtype) * 0.05
-    sig = torch.rand(n_focus, n_edge, gate_width, device=device, dtype=torch.float32)
-    u_next = torch.randn(n_focus, n_edge, row, device=device, dtype=dtype)
-    gz = torch.empty_like(grad)
-    glogit = torch.empty_like(sig)
-    u_layer = torch.empty_like(grad)
-
-    def launch(bm: int, warps: int, stages: int) -> None:
-        _stack_point_bwd_kernel[(triton.cdiv(n_edge, bm), n_focus)](
-            grad,
-            z_all,
-            sig,
-            gwt_all,
-            gz,
-            glogit,
-            u_next,
-            u_layer,
-            n_edge,
-            0,
-            L=lmax,
-            CF=cf,
-            GLOGIT_OUT=use_bmm,
-            GLOGIT_STORE=True,
-            RECOMPUTE_SIG=not use_bmm,
-            RECOVER_INPUT=True,
-            BLOCK_M=bm,
-            num_warps=warps,
-            num_stages=stages,
-        )
-
-    return _sweep_training("point_train", cf, lmax, launch)
-
-
-def sweep_gated_second_order(
-    cf: int,
-    lmax: int,
-    *,
-    n_focus: int = 2,
-    n_edge: int | None = None,
-    device: torch.device | str = "cuda",
-) -> SweepResult:
-    """Sweep the launch triple of the gated activation's second order.
-
-    The kernel is the nonlinear core of the training path's double backward;
-    its winning tile follows the same register-pressure law as the other
-    pointwise kernels. Both incoming cotangents are supplied so the sweep
-    exercises the full body, and the wide-channel regime is measured with the
-    scalar contraction delegated to the caller, matching production.
-
-    Parameters
-    ----------
-    cf : int
-        Per-focus channel width ``Cf``.
-    lmax : int
-        Maximum spherical harmonic degree.
-    n_focus : int
-        Focus count of the synthetic tensors; the winners are valid for any
-        focus count (the focus stream rides the grid batch axis).
-    n_edge : int
-        Edge count of the synthetic tensors.
-    device : torch.device or str
-        CUDA device to sweep on.
-
-    Returns
-    -------
-    SweepResult
         The ``gated_second_order`` entry under ``(cf, lmax)``.
     """
+    import triton
+
     from deepmd.execution.kernels.dpa4.gpu.nv.triton.gated_activation import (
         _second_order_kernel,
+        gated_activation_second_order,
+        gated_activation_second_order_reference,
     )
 
     device = torch.device(device)
     if n_edge is None:
-        n_edge = _saturating_edges(cf)
+        n_edge = saturating_edges(cf)
     row = (3 * lmax + 1) * cf
     gate_width = lmax * cf
     fold_logit = cf >= GATE_BMM_MIN_FOCUS_DIM
@@ -220,6 +123,7 @@ def sweep_gated_second_order(
     hz = randn(n_focus, n_edge, row)
     hq = randn(n_focus, n_edge, gate_width)
     grad = randn(n_focus, n_edge, row)
+    residual = randn(n_focus, n_edge, row)
     z = randn(n_focus, n_edge, row)
     gw = randn(n_focus, cf, gate_width) * 0.05
     gwt = gw.transpose(1, 2).contiguous()
@@ -240,7 +144,7 @@ def sweep_gated_second_order(
             out_grad,
             out_z,
             out_logit,
-            grad,
+            residual,
             n_edge,
             L=lmax,
             CF=cf,
@@ -253,96 +157,146 @@ def sweep_gated_second_order(
             num_stages=stages,
         )
 
-    return _sweep_training("gated_second_order", cf, lmax, launch)
+    cotangents = (
+        randn(n_focus, CHECK_EDGES, row),
+        randn(n_focus, CHECK_EDGES, gate_width),
+        randn(n_focus, CHECK_EDGES, row),
+        randn(n_focus, CHECK_EDGES, row),
+    )
+    add = randn(n_focus, CHECK_EDGES, row)
+    dg, dz, dw = gated_activation_second_order_reference(
+        *cotangents, gw, lmax, cf, fold_logit
+    )
+    expected = (dg + add, dz, dw)
+
+    def validate(bm: int, warps: int, stages: int) -> bool:
+        install((bm, warps, stages))
+        outputs = gated_activation_second_order(
+            *cotangents, gw, gwt, lmax, cf, fold_logit, add_to=add
+        )
+        return launch_matches(outputs, expected)
+
+    family, key = "gated_second_order", (cf, lmax)
+    blocks, warps, stages = POINTWISE_AXES
+    with _TABLES.trial(family, key, device) as install:
+        config = best_launch(
+            family,
+            itertools.product(blocks, (2, *warps), stages),
+            lambda bm, w, s: partial(launch, bm, w, s),
+            validate,
+            (triton.runtime.errors.OutOfResources,),
+        )
+    return {family: {key: config}}
 
 
-SWEEPS = {
-    **_SWEEP_SPECS,
-    "gated_second_order": _SweepSpec(
-        sweep_gated_second_order, "gated_second_order", "focus"
-    ),
-    "point_train": _SweepSpec(sweep_point_train, "point_train", "focus"),
+_TRAINING_SWEEPS = {
+    "gated_second_order": sweep_gated_second_order,
+    "point_train": partial(sweep_pointwise, families=("point_train",)),
 }
 
 
+def _checkpoint_shapes(filename: str) -> list[SweepShape]:
+    """Recover shape-defining tables and priors before releasing the CPU weights."""
+    from deepmd.config.branches import (
+        DEFAULT_TASK_KEY,
+    )
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+    from deepmd.execution.checkpoint import (
+        checkpoint_model_params,
+        load_model_state,
+    )
+
+    state = load_model_state(filename)
+    params = checkpoint_model_params(state)
+    branches = params.get("model_dict", {DEFAULT_TASK_KEY: params})
+    shapes = []
+    for task, branch in branches.items():
+        model = get_model(branch, reference_state=state, prefix=f"model.{task}.")
+        for shape in collect_model_sweep_specs(model):
+            if shape not in shapes:
+                shapes.append(shape)
+    return shapes
+
+
 def main() -> None:
+    groups = (*INFERENCE_GROUPS, *_TRAINING_SWEEPS)
     parser = sweep_parser(
-        "Sweep DPA4 Triton kernels for one shape or the missing keys of a checkpoint.",
-        tuple(SWEEPS),
-        require_shape=False,
+        "Use --model for missing checkpoint entries, or --cf and --lmax for an "
+        "explicit shape. Both modes accept --device and --edges. Only checkpoint "
+        "mode accepts --level. --kernels, --focus, --heads and --layers apply "
+        "to explicit shapes.",
+        groups,
     )
-    parser.add_argument("--model", help="checkpoint path; sweeps its missing keys")
+    parser.add_argument("--model", help="checkpoint path")
     parser.add_argument(
-        "--level",
-        type=int,
-        default=3,
-        help="tune for this DP_TRITON_INFER level (with --model)",
+        "--level", type=int, choices=range(4), help="DP_TRITON_INFER level (default 3)"
     )
-    parser.add_argument("--focus", type=int, default=2, help="focus count F")
-    parser.add_argument("--heads", type=int, default=1, help="attention head count")
+    parser.add_argument("--focus", type=positive, help="focus count (default 2)")
+    parser.add_argument(
+        "--heads", type=positive, help="attention head count (default 1)"
+    )
     parser.add_argument(
         "--layers",
-        type=int,
-        default=None,
-        help=(
-            "mixing-stack depth of the fp32 stack sweeps, counting the final "
-            "identity layer (with --cf/--lmax; default: the sweep's own 3)"
-        ),
+        type=positive,
+        help="mixing-stack depth including the final layer (minimum 2, default 3)",
     )
     args = parser.parse_args()
-    if args.model is None and (args.cf is None or args.lmax is None):
-        parser.error("either --model or both --cf and --lmax are required")
+    if args.model is not None:
+        explicit = ("cf", "lmax", "kernels", "focus", "heads", "layers")
+        invalid = [f"--{name}" for name in explicit if getattr(args, name) is not None]
+        if invalid:
+            parser.error(f"--model cannot be combined with {', '.join(invalid)}")
+        level = 3 if args.level is None else args.level
+        if level < 2:
+            print(f"DP_TRITON_INFER={level} disables launch tuning.")
+            return
+    else:
+        if args.level is not None:
+            parser.error("--level requires --model")
+        if args.cf is None or args.lmax is None:
+            parser.error("either --model or both --cf and --lmax are required")
+        if args.layers is not None and args.layers < 2:
+            parser.error("--layers must be at least 2")
+        if args.heads is not None and args.cf % args.heads:
+            parser.error("--heads must divide --cf")
+
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+        TRITON_AVAILABLE,
+    )
+
+    if not TRITON_AVAILABLE:
+        parser.error("The Triton sweep requires the triton package.")
     device = setup_device(parser, args.device)
     if not triton_available(device):
         parser.error(f"Triton is unavailable on {device}.")
-    logging.basicConfig(format="%(message)s")
     logging.getLogger("deepmd.execution.kernels.dpa4.gpu.nv.triton.tuning").setLevel(
         logging.DEBUG
     )
 
     if args.model is not None:
-        from deepmd.execution.bindings.factory import (
-            get_model,
-        )
-        from deepmd.execution.checkpoint import (
-            checkpoint_model_params,
-            load_model_state,
-        )
-
-        params = checkpoint_model_params(load_model_state(args.model))
-        branch_params = (
-            list(params["model_dict"].values()) if "model_dict" in params else [params]
-        )
-        shape_keys = []
-        for branch in branch_params:
-            for key in collect_model_sweep_specs(get_model(branch)):
-                if key not in shape_keys:
-                    shape_keys.append(key)
-        print(f"model shape specs (cf, lmax, F, H, parity, rank, layers): {shape_keys}")
+        shape_keys = _checkpoint_shapes(args.model)
+        print(f"Model shapes: {shape_keys}")
         registered = tune_missing_configs(
-            shape_keys, level=args.level, device=device, n_edge=args.edges
+            shape_keys, level=level, device=device, n_edge=args.edges
         )
     else:
-        print(
-            f"cf={args.cf} lmax={args.lmax} focus={args.focus} heads={args.heads} "
-            f"layers={args.layers} edges={args.edges}"
+        shape = SweepShape(
+            args.cf,
+            args.lmax,
+            args.focus or 2,
+            args.heads or 1,
+            mixing_layers=args.layers or 3,
         )
-        registered = {}
-        for name in args.kernels:
-            print(f"== {name} ==")
-            result = _run_sweep(
-                SWEEPS[name],
-                args.cf,
-                args.lmax,
-                n_focus=args.focus,
-                n_head=args.heads,
-                n_edge=args.edges,
-                device=device,
-                n_layers=args.layers,
-            )
-            for family, entries in result.items():
-                register_tile_configs(family, entries)
-                registered.setdefault(family, {}).update(entries)
+        print(f"{shape} edges={args.edges}")
+        registered = sweep_shape(
+            shape,
+            args.kernels or groups,
+            training=_TRAINING_SWEEPS,
+            device=device,
+            n_edge=args.edges,
+        )
 
     if registered:
         print_table("tile_config_data.py", registered)

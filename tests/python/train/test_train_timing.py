@@ -82,11 +82,8 @@ def test_restart_measures_from_the_resumed_step(clock: FakeClock) -> None:
 
 
 def test_short_runs_keep_every_interval(clock: FakeClock) -> None:
-    timer = TrainingTimer(start_step=0, num_steps=150, disp_freq=100)
-
-    clock.advance(50.0)
-    timer.record(100)
-
-    assert timer.format_average() == (
-        "average training time: 0.5000 s/batch (50 batches excluded)"
-    )
+    timer = TrainingTimer(start_step=0, num_steps=200, disp_freq=100)
+    for step, elapsed in ((1, 10.0), (100, 20.0), (200, 70.0)):
+        clock.advance(elapsed)
+        timer.record(step)
+    assert timer.format_average() == "average training time: 0.5000 s/batch"

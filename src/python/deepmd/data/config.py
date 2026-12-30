@@ -11,7 +11,6 @@ from dataclasses import (
 )
 from typing import (
     Any,
-    TypeAlias,
 )
 
 from deepmd.data.paths import (
@@ -24,8 +23,8 @@ from deepmd.data.sampling import (
     group_probabilities,
 )
 
-DataConfig: TypeAlias = Mapping[str, Any] | list[Mapping[str, Any]]
-BatchSize: TypeAlias = int | str | list[int]
+type DataConfig = Mapping[str, Any] | list[Mapping[str, Any]]
+type BatchSize = int | str | list[int]
 log = logging.getLogger(__name__)
 
 
@@ -77,20 +76,19 @@ def check_type_map_consistency(type_maps: Sequence[list[str] | None]) -> list[st
     for type_map in type_maps:
         if type_map is None:
             continue
-        common = min(len(result), len(type_map))
-        if result[:common] != type_map[:common]:
-            raise RuntimeError(
-                f"Inconsistent type map: {result!s} {type_map!s} in different data systems. "
-                "If you didn't set model/type_map, please set it, "
-                "since the type map of the model cannot be decided by data."
-            )
+        for index, (first, other) in enumerate(zip(result, type_map, strict=False)):
+            if first != other:
+                raise RuntimeError(
+                    f"Type index {index} maps to both {first!r} and {other!r}. "
+                    "Pass dataset paths with a common model.type_map to remap elements."
+                )
         if len(type_map) > len(result):
             result = list(type_map)
     return result
 
 
 def data_group_configs(config: DataConfig) -> list[Mapping[str, Any]]:
-    """View a legacy configuration as one group without mutating its input."""
+    """Validate groups and probabilities, returning a single mapping as a list."""
     groups = [config] if isinstance(config, Mapping) else config
     if not isinstance(groups, list) or not groups:
         raise ValueError(
@@ -117,6 +115,7 @@ class DataGroupConfig:
     auto_prob: str | None
     sys_probs: list[float] | None
     prob: float | None
+    min_pair_dist: float
 
 
 @dataclass(frozen=True)
@@ -128,50 +127,51 @@ class DataSourceConfig:
     batch_size: BatchSize
 
 
-def resolve_data_sources(group: DataGroupConfig) -> list[DataSourceConfig]:
-    """Partition a group into native readers after whole-system filtering.
+def array_source(systems: Sequence[str], batch_size: BatchSize) -> DataSourceConfig:
+    """Resolve the retained array systems before assigning probabilities.
 
-    NumPy systems share a native reader; each LMDB owns one. NumPy atom-count
-    filtering precedes this partition so an empty NumPy subset does not reject
-    a group with retained LMDB data. LMDB filtering remains frame-local.
+    A ``filter:N`` budget applies to whole systems. Sampling probabilities
+    and block ranges refer to the retained systems in their original order.
     """
-    numpy_indices = [
-        index for index, path in enumerate(group.systems) if not is_lmdb(path)
-    ]
-    numpy_batch_size = group.batch_size
-    if isinstance(numpy_batch_size, str) and numpy_batch_size.startswith("filter:"):
-        limit = BatchRule.parse(numpy_batch_size).size
-        retained = [
-            index
-            for index in numpy_indices
-            if (DPPath(group.systems[index]) / "type.raw").load_txt(ndmin=1).size
-            <= limit
-        ]
-        if len(retained) != len(numpy_indices):
-            log.warning(
-                "Remove %d systems with more than %d atoms",
-                len(numpy_indices) - len(retained),
-                limit,
-            )
-        numpy_indices = retained
-        numpy_batch_size = f"max:{limit}"
-    elif isinstance(numpy_batch_size, list):
-        numpy_batch_size = [numpy_batch_size[index] for index in numpy_indices]
+    if not isinstance(batch_size, str) or not batch_size.startswith("filter:"):
+        return DataSourceConfig("deepmd", tuple(systems), batch_size)
+    rule = BatchRule.parse(batch_size)
+    retained = []
+    sizes = []
+    for path in systems:
+        natoms = (DPPath(path) / "type.raw").load_txt(ndmin=1).size
+        if natoms <= rule.size:
+            retained.append(path)
+            sizes.append(rule.frames(natoms))
+    removed = len(systems) - len(retained)
+    if removed:
+        log.warning("Removed %d systems with more than %d atoms.", removed, rule.size)
+    return DataSourceConfig("deepmd", tuple(retained), sizes)
+
+
+def resolve_data_sources(group: DataGroupConfig) -> list[DataSourceConfig]:
+    """Group array systems into one stream and keep each LMDB independent.
+
+    LMDB filters individual frames and can remain available even when the
+    atom limit excludes every array system.
+    """
+    arrays = []
     sources = []
-    if numpy_indices:
-        sources.append(
-            DataSourceConfig(
-                "deepmd",
-                tuple(group.systems[index] for index in numpy_indices),
-                numpy_batch_size,
-            )
-        )
     for index, path in enumerate(group.systems):
-        if is_lmdb(path):
-            batch_size = group.batch_size
-            if isinstance(batch_size, list):
-                batch_size = batch_size[index]
-            sources.append(DataSourceConfig("lmdb", (path,), batch_size))
+        if not is_lmdb(path):
+            arrays.append(index)
+            continue
+        size = group.batch_size
+        if isinstance(size, list):
+            size = size[index]
+        sources.append(DataSourceConfig("lmdb", (path,), size))
+    if arrays:
+        sizes = group.batch_size
+        if isinstance(sizes, list):
+            sizes = [sizes[index] for index in arrays]
+        source = array_source([group.systems[index] for index in arrays], sizes)
+        if source.systems:
+            sources.insert(0, source)
     if not sources:
         raise ValueError(
             f"No system left in data group after applying {group.batch_size!r}."
@@ -187,6 +187,8 @@ def resolve_data_groups(
     """Resolve every group's paths and validate format-dependent options."""
     result = []
     for index, group in enumerate(data_group_configs(config)):
+        if "systems" not in group:
+            raise ValueError(f"Data group {index} is missing required field 'systems'.")
         roots = (
             [group["systems"]]
             if isinstance(group["systems"], str)
@@ -201,8 +203,8 @@ def resolve_data_groups(
             raise EmptyDataGroupError(
                 f"Data group {index} contains no supported data systems."
             )
-        if len(systems) > 1 and any(is_lmdb(path) for path in systems):
-            if group.get("auto_prob", "prob_sys_size") not in (
+        if any(is_lmdb(path) for path in systems):
+            if len(systems) > 1 and group.get("auto_prob", "prob_sys_size") not in (
                 "prob_sys_size",
                 "prob_uniform",
             ):
@@ -214,7 +216,7 @@ def resolve_data_groups(
                 )
             if group.get("sys_probs") is not None:
                 raise ValueError(
-                    f"Data group {index} expands to multiple sources including LMDB, "
+                    f"Data group {index} includes LMDB, "
                     "so sys_probs is not supported. Use training_data groups with prob "
                     "to assign source probabilities."
                 )
@@ -231,6 +233,7 @@ def resolve_data_groups(
                 auto_prob=group.get("auto_prob"),
                 sys_probs=group.get("sys_probs"),
                 prob=group.get("prob"),
+                min_pair_dist=float(group.get("min_pair_dist", 0.0)),
             )
         )
     return result

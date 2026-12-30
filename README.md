@@ -11,17 +11,18 @@ magnetic systems, electronic properties and tensor observables.
 
 ## Install
 
-Install a released wheel in a fresh Python environment.
-The standard package includes the dependencies for training and inference.
+Use Python 3.13 or later with PyTorch 2.13.x or 2.14.x. For a released
+wheel, start with a fresh Python 3.13 environment. Pip installs the
+PyTorch version that matches the wheel.
 
 ```bash
 python -m pip install --only-binary=deepmd-kit 'deepmd-kit>=4,<5'
 dp --version
 ```
 
-To use this checkout, run `python -m pip install .` from the repository
-root with a C++ compiler available. See the [installation guide][install]
-for GPU builds and simulation software.
+If no 4.x wheel matches your platform, [build from source][install] with
+a C++ compiler. Run `python -m pip install .` from the repository root.
+The installation guide also covers GPU builds and simulation software.
 
 ## Check an existing potential
 
@@ -31,11 +32,18 @@ the first frame.
 
 ```bash
 dp show model.pt type-map
+```
+
+For NumPy data, every name in `type_map.raw` must appear in the model's
+type map. The order may differ. Without `type_map.raw`, check that the
+nonnegative indices follow the model's element order. Read `type.raw` for
+fixed types or `real_atom_types.npy` in each set for mixed types.
+
+```bash
 dp test -m model.pt -s data -n 1
 ```
 
-Check that the atom types match the reported elements. Compare the energy
-and force errors on independent frames before using the potential.
+Compare energy and force errors on independent frames before using the potential.
 See [pretrained models][pretrained] for task selection and
 [fine-tuning][finetune] for adapting the weights to new data.
 
@@ -50,16 +58,14 @@ dp skills example water
 cd water
 export DEVICE=cpu
 dp train quickstart/dpa4c.json
-dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
 ```
 
-The DPA4C Nano example saves a checkpoint at each of two steps. On a CPU,
-the first frame gives a root mean square error of about
-0.29 eV per atom in energy and 0.89 eV/Å in force components. This checks
-the installation. Two training frames cannot establish simulation accuracy.
+Check for `model.ckpt-1.pt` and `model.ckpt-2.pt` after the two DPA4C Nano
+updates. Continue in `water/` with `quickstart/README.md` or the
+[water tutorial][water] to resume from step 1, check the first frame,
+freeze the model and compare predictions in [Python] and [LAMMPS].
+The two training frames cannot establish simulation accuracy.
 
-Follow the [water tutorial][water] to resume from step 1, freeze the model
-and compare predictions in [Python] and [LAMMPS].
 For your own dataset, [choose a model][models], [train it][train] and
 [measure its errors][test] on held-out structures.
 

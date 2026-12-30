@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from typing import (
-    Any,
-)
-
 import numpy as np
 
 from deepmd.infer.api.evaluator import (
@@ -19,13 +15,12 @@ class DeepPot(DeepEval):
     --------
     >>> from deepmd.infer import DeepPot
     >>> import numpy as np
-    >>> dp = DeepPot("model.pt2")
-    >>> coord = np.array([[1, 0, 0], [0, 0, 1.5], [1, 0, 3]]).reshape([1, -1])
-    >>> cell = np.diag(10 * np.ones(3)).reshape([1, -1])
-    >>> atype = [1, 0, 1]
-    >>> e, f, v = dp.eval(coord, cell, atype)
-
-    where `e`, `f` and `v` are predicted energy, force and virial of the system, respectively.
+    >>> coords = np.array([[[1.0, 0.0, 0.0], [0.0, 0.0, 1.5], [1.0, 0.0, 3.0]]])
+    >>> cells = (10 * np.eye(3)).reshape(1, 9)
+    >>> with DeepPot("model.pt2") as dp:
+    ...     elements = dp.get_type_map()
+    ...     atom_types = [elements.index(symbol) for symbol in ("H", "O", "H")]
+    ...     energy, forces, virial = dp.eval(coords, cells, atom_types)
     """
 
     def eval(
@@ -39,18 +34,23 @@ class DeepPot(DeepEval):
         mixed_type: bool = False,
         *,
         hessian: bool = False,
-        **kwargs: Any,
+        charge_spin: np.ndarray | None = None,
+        spin: np.ndarray | None = None,
     ) -> tuple[np.ndarray, ...]:
         """Evaluate the potential energy, forces and virial.
 
         Coordinates, cell vectors, species and conditioning follow
         :meth:`deepmd.infer.DeepEval.predict`. Magnetic models require
-        spin vectors with shape (nframes, natoms, 3).
+        spin vectors with shape (nframes, natoms, 3). Use ``predict()``
+        to select named outputs or omit the virial.
 
         Parameters
         ----------
         atomic : bool, optional
             Include the energy and virial contributions of each atom.
+            Exported programs without atomic virials reject ``atomic=True``;
+            use ``predict(..., output="atom_energy")`` to request per-atom
+            energies alone.
         hessian : bool, optional
             Request the coordinate Hessian for this call. A model with a
             declared Hessian includes it for every call.
@@ -64,11 +64,11 @@ class DeepPot(DeepEval):
         virial
             The virial in eV, with shape (nframes, 9).
         atomic_energy
-            The atomic energy of the system, in shape (nframes, natoms, 1). Only returned
-            when atomic is True.
+            Per-atom energies in eV with shape (nframes, natoms, 1)
+            when ``atomic=True``.
         atomic_virial
-            The atomic virial of the system, in shape (nframes, natoms, 9). Only returned
-            when atomic is True.
+            Per-atom virials in eV with shape (nframes, natoms, 9)
+            when ``atomic=True``.
         force_mag
             Negative energy gradient with respect to the moments, with
             shape (nframes, natoms, 3). Only returned by magnetic models.
@@ -88,7 +88,8 @@ class DeepPot(DeepEval):
             fparam=fparam,
             aparam=aparam,
             hessian=hessian,
-            **kwargs,
+            charge_spin=charge_spin,
+            spin=spin,
         )
         keys = ("energy", "force", "virial")
         if atomic:

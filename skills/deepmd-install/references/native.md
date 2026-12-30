@@ -8,9 +8,10 @@ For simulation, prepare a `.pt2` model for the target device with
 
 ## Check a Python distribution
 
-For LAMMPS, use a release wheel containing the plugin and install the
-matching application with `'deepmd-kit[lmp]>=4,<5'`. In the activated
-environment check what the wheel advertises to the LAMMPS launcher.
+The `lmp` extra installs the 22 July 2025 Update 2 LAMMPS application
+matching the plugin in DeePMD-kit release wheels. Keep the wheel and
+source installations separate. After installing `'deepmd-kit[lmp]>=4,<5'`,
+check the entry point in the activated environment.
 
 ```bash
 python - <<'PY'
@@ -26,8 +27,7 @@ command -v lmp
 A plugin build should report the wheel's library directory. On Linux look
 for `libdeepmd_lmpplugin.so` there. An empty result or `no bundled plugin`
 means that a separate plugin or a LAMMPS build with the styles included
-is needed. The `lmp` extra installs the application. It cannot add a
-missing plugin to a wheel.
+is needed.
 
 For i-PI, the `ipi` extra installs the server. Check `command -v dp_ipi`
 and run `dp_ipi` to see the client usage with an input filename. If the
@@ -75,9 +75,15 @@ export LD_LIBRARY_PATH="$deepmd_root/lib:$torch_dirs${LD_LIBRARY_PATH:+:$LD_LIBR
 ldd "$deepmd_root/lib/libdeepmd_runtime.so" "$deepmd_root/lib/libdeepmd_op_pt.so"
 ```
 
-Check both listings for missing libraries and paths to other SDKs.
+Check both listings for missing libraries and for paths to other SDKs
+or PyTorch installations. A simulator can start successfully with a
+different copy of LibTorch. On Linux, run the simulator with
+`LD_DEBUG=libs` to check which libraries it loads.
+
 For an MPI build, include the matching MPI library directory in
 `LD_LIBRARY_PATH`, for example `$VIRTUAL_ENV/lib` for the MPICH wheel.
+Keep that directory on the search path for Python jobs that use the
+same MPI-enabled operators.
 
 An SDK normally finds the runtime beside its libraries. If supplied
 separately, set `DP_BACKEND_PLUGIN_PATH` to the directory containing
@@ -88,8 +94,10 @@ pair style plugin separately.
 ## Build a full SDK if needed
 
 Start at the root of the unpacked DeePMD-kit source distribution with
-CMake 3.25.2 or newer, C and C++ compilers and a PyTorch installation
-with the AOTInductor package loader. Choose a fresh installation prefix.
+CMake 3.25.2 or newer, C and C++ compilers and PyTorch with the
+AOTInductor package loader. Check the compiler requirements for your
+PyTorch version in `dp skills read deepmd-install references/packages.md`.
+Choose a fresh installation prefix.
 
 ```bash
 export deepmd_root="$PWD/sdk"
@@ -121,11 +129,16 @@ which loads when the client opens a model.
 
 ## Add a plugin to an existing LAMMPS installation
 
-Use a shared LAMMPS build dated 8 April 2021 or later with the PLUGIN
-package. Set `lammps_root` to the host source directory containing `src/`
-and `lammps_build` to its CMake build directory. Use the host compiler,
-C++ ABI, integer sizes and MPI configuration. From the unpacked
-DeePMD-kit source distribution, install the plugin separately from the SDK.
+Build LAMMPS from `stable_30Sep2026_update2` with shared libraries,
+the PLUGIN package and C++17. For Kokkos use C++20 in both builds.
+Enable SPIN for spin simulations and EXTRA-FIX for `fix ttm`.
+
+Set `lammps_root` to the absolute source directory containing `src/`
+and `lammps_build` to the matching CMake build directory containing
+`CMakeCache.txt`. Match the host compiler, C++ ABI, integer sizes and
+MPI configuration. If the host uses the old libstdc++ ABI, set
+`export LMP_CXX11_ABI_0=1` before configuring the C API plugin.
+Install the plugin from the unpacked DeePMD-kit source distribution.
 
 ```bash
 export plugin_root="$PWD/plugin"
@@ -142,18 +155,17 @@ LAMMPS and launcher. Select it at configure time with
 requesting device styles, add `-DDEEPMD_LAMMPS_KOKKOS=ON` and
 `-DKokkos_DIR="$lammps_build/lib/kokkos"`, adjusting the latter to the
 directory of the host's `KokkosConfig.cmake`. Match its execution space
-and architecture. The `dpa4spin/kk` style requires LAMMPS dated 4 July
-2026 or later and C++20 in both builds.
+and architecture. For `dpa4spin/kk` enable both SPIN and KOKKOS.
 
-For LAMMPS dated 24 March 2022 or later, use the SDK plugin directory in
-each job. For a built-in style, skip this step and check `lmp -h`.
+Enable autoload in each job. For a built-in style skip these commands
+and look for `deepmd` under Pair styles in `lmp -h`.
 
 ```bash
 export LAMMPS_PLUGIN_PATH="$plugin_root/lib/deepmd_lmp"
 printf 'plugin list\n' | lmp -log none
 ```
 
-Expect the requested pair style in the list. For explicit plugin loading,
-GPU and MPI setup and the step-zero comparison, use
-`dp skills read lammps-deepmd`. For missing symbols or conflicting MPI
-libraries, use `dp skills read deepmd-install references/diagnostics.md`.
+Expect `pair style plugin deepmd`. For GPU and MPI setup and the
+step-zero comparison, use `dp skills read lammps-deepmd`. For missing
+symbols or conflicting MPI libraries, use
+`dp skills read deepmd-install references/diagnostics.md`.

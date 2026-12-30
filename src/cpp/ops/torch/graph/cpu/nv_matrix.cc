@@ -4,6 +4,8 @@
 #include <ATen/Parallel.h>
 #include <torch/library.h>
 
+#include "group.h"
+
 namespace deepmd {
 namespace nv_matrix {
 namespace {
@@ -65,28 +67,19 @@ void convert_cpu(const Tensor& pos,
     });
   }
   if (order) {
-    const auto neighbor = [&](int64_t e) -> int64_t {
-      return out.narrow ? out.narrow[e] : out.wide[e];
+    const auto group = [&](const auto* keys) {
+      group_by_node(keys, live, out.slots, in.nodes, out.src_row, out.order);
     };
-    std::fill_n(out.src_row, in.nodes + 1, 0);
-    for (int64_t e = 0; e < live; ++e) {
-      ++out.src_row[neighbor(e) + 1];
-    }
-    for (int64_t i = 0; i < in.nodes; ++i) {
-      out.src_row[i + 1] += out.src_row[i];
-    }
-    std::vector<int64_t> cursor(out.src_row, out.src_row + in.nodes);
-    for (int64_t e = 0; e < live; ++e) {
-      out.order[cursor[neighbor(e)]++] = e;
+    if (out.narrow) {
+      group(out.narrow);
+    } else {
+      group(out.wide);
     }
   }
   const double zero[3] = {};
   for (int64_t e = live; e < out.slots; ++e) {
     const int64_t i = in.nodes ? e % in.nodes : 0;
     out.write(e, i, i, zero, false);
-    if (order) {
-      out.order[e] = e;
-    }
   }
 }
 }  // namespace

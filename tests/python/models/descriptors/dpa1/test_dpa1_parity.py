@@ -10,9 +10,11 @@ from deepmd.dpmodel import (
 from ....support.descriptor_parity import (
     DescriptorTest,
 )
+from ....support.parameterized import (
+    parameterized_cases,
+)
 from ....support.serialization import (
     INSTALLED_TORCH,
-    parameterized_cases,
 )
 
 if INSTALLED_TORCH:

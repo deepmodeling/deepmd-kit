@@ -13,11 +13,25 @@ import numpy as np
 import torch
 
 __all__ = [
+    "GRID_PRODUCT_ATOL",
+    "GRID_PRODUCT_RTOL",
     "bind_training_grid",
+    "product_tensor",
     "scalar_product_weights",
     "separable_grid",
     "verified_grid_tables",
 ]
+
+
+GRID_PRODUCT_ATOL = 1e-7
+GRID_PRODUCT_RTOL = 2e-7
+
+
+def product_tensor(synthesis: np.ndarray, analysis: np.ndarray) -> np.ndarray:
+    """Contract two grid projectors of shape (grid, coeff) into (out, in, in)."""
+    synthesis = np.asarray(synthesis, dtype=np.float64)
+    analysis = np.asarray(analysis, dtype=np.float64)
+    return np.einsum("gi,gj,gk->ijk", analysis, synthesis, synthesis, optimize=True)
 
 
 def scalar_product_weights(
@@ -95,7 +109,7 @@ def separable_grid(
     def coefficients(
         t: np.ndarray, f: np.ndarray, signs: np.ndarray | None
     ) -> np.ndarray:
-        tensor = np.einsum("gi,gj,gk->ijk", f, t, t, optimize=True)
+        tensor = product_tensor(t, f)
         if signs is None:
             return tensor
         parity = signs[:, None, None] ^ signs[None, :, None] ^ signs[None, None, :]
@@ -121,7 +135,7 @@ def separable_grid(
         polar = np.stack((basis, dual * (2 * ell + 1))).astype(np.float32)
         fields = polar.astype(np.float64)[:, :, None, :] * fourier[:, degree + order]
         target = coefficients(*fields.reshape(2, -1, len(slots)), signs)
-        if np.allclose(target, source, rtol=2e-7, atol=1e-7):
+        if np.allclose(target, source, rtol=GRID_PRODUCT_RTOL, atol=GRID_PRODUCT_ATOL):
             return torch.from_numpy(polar), torch.from_numpy(fourier)
     return None
 

@@ -1,7 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """HybridMuon matrix iterations and slice-wise momentum damping."""
 
+from __future__ import (
+    annotations,
+)
+
 import math
+from dataclasses import (
+    dataclass,
+)
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 import numpy as np
 import torch
@@ -22,6 +33,82 @@ from . import (
     dense_cuda,
 )
 
+if TYPE_CHECKING:
+    from .gpu.nv.hybrid_muon import (
+        CudaMuon,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MuonMatrix:
+    """A parameter and its active matrix slices in the original orientation."""
+
+    param: torch.Tensor
+    batch_size: int
+    rows: int
+    cols: int
+    momentum: torch.Tensor
+    score: torch.Tensor | None
+    scale: float
+    gram: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MuonGroup:
+    """Active tensors and live update options of one optimizer group."""
+
+    group: dict[str, Any]
+    adam: list[torch.Tensor]
+    decay: list[torch.Tensor]
+    averages: list[torch.Tensor]
+    squares: list[torch.Tensor]
+    corrections: tuple[list[torch.Tensor], list[torch.Tensor]]
+    muon: list[MuonMatrix]
+    matrix_capacity: int
+
+    @property
+    def adam_factor(self) -> float:
+        adjust = self.group["lr_adjust"]
+        return 1.0 if adjust <= 0 else 1.0 / adjust
+
+
+class MuonKernels:
+    """Own matrix iterations and lazily bind compatible CUDA updates."""
+
+    def __init__(self, *, flash: bool, use_cuda_graph: bool) -> None:
+        self.standard = StandardNewtonSchulz(flash)
+        self.gram = GramNewtonSchulz()
+        self._use_cuda_graph = use_cuda_graph
+        self._cuda: CudaMuon | None = None
+
+    def invalidate(self) -> None:
+        """Release address tables and workspaces after a change in binding."""
+        if self._cuda is not None:
+            self._cuda.clear()
+        else:
+            self.standard.buffers.clear()
+
+    def cuda(
+        self, parameters: tuple[torch.Tensor, ...], grads: tuple[torch.Tensor, ...]
+    ) -> CudaMuon | None:
+        """Select the fused path only for uniformly typed contiguous tensors."""
+        if not grads or not triton_available(grads[0].device):
+            return None
+        device, dtype = grads[0].device, grads[0].dtype
+        if not all(dense_cuda(p, device) and p.dtype == dtype for p in parameters):
+            return None
+        if not all(dense_cuda(g, device) and g.dtype == dtype for g in grads):
+            return None
+        if self._cuda is None:
+            from .gpu.nv.hybrid_muon import (
+                CudaMuon,
+            )
+
+            self._cuda = CudaMuon(self.standard, self.gram, self._use_cuda_graph)
+        return self._cuda
+
+
+ADAM_EPS = 1e-20
 # The fast stage drives singular values towards one. The final two steps use
 # the exact Newton iteration (DeepSeek-V4 §2.4). Standard and Flash products
 # share this schedule. Gram iteration uses the five Polar Express steps.
@@ -51,6 +138,9 @@ POLAR_EXPRESS_COEFFICIENTS: tuple[tuple[float, float, float], ...] = tuple(
     )
     for a, b, c in _GRAM_NS_UNMODIFIED_POLAR_EXPRESS_COEFFICIENTS
 )
+_GRAM_RESTART = 2
+# The identity coefficient rounds to the iteration dtype before addition.
+_GRAM_DIAGONAL = tuple(float(np.float16(a)) for a, _, _ in POLAR_EXPRESS_COEFFICIENTS)
 # For smaller matrices, cuBLAS avoids the symmetric kernel launch overhead.
 FLASH_MIN_DIM: int = 1024
 
@@ -120,13 +210,6 @@ class GramNewtonSchulz:
     used by HybridMuon.
     """
 
-    def __init__(self) -> None:
-        self.ns_epsilon = float(NS_EPS)
-        self.ns_coefficients = POLAR_EXPRESS_COEFFICIENTS
-        self._restart_iteration_set = frozenset((2,))
-        # The identity coefficient rounds to the iteration dtype before addition.
-        self._diagonal = [float(np.float16(a)) for a, _, _ in self.ns_coefficients]
-
     def __call__(self, X: torch.Tensor) -> torch.Tensor:
         """
         Orthogonalize a tensor of rectangular matrices.
@@ -159,7 +242,7 @@ class GramNewtonSchulz:
             X = X.mT
 
         # === Step 4. Run Gram Newton-Schulz in float16 ===
-        X = X / (X.norm(dim=(-2, -1), keepdim=True) + self.ns_epsilon)
+        X = X / (X.norm(dim=(-2, -1), keepdim=True) + NS_EPS)
         X = X.to(torch.float16)
         X = self.iterate([X])[0]
 
@@ -208,8 +291,8 @@ class GramNewtonSchulz:
             return out
 
         transform = None
-        for idx, (coef_a, coef_b, coef_c) in enumerate(self.ns_coefficients):
-            if idx in self._restart_iteration_set:
+        for idx, (coef_a, coef_b, coef_c) in enumerate(POLAR_EXPRESS_COEFFICIENTS):
+            if idx == _GRAM_RESTART:
                 blocks = project(transform)
                 transform = None
             if transform is None:
@@ -223,10 +306,7 @@ class GramNewtonSchulz:
                 beta=coef_b,
                 alpha=coef_c,
             )
-            if (
-                idx < len(self.ns_coefficients) - 1
-                and idx + 1 not in self._restart_iteration_set
-            ):
+            if idx < len(POLAR_EXPRESS_COEFFICIENTS) - 1 and idx + 1 != _GRAM_RESTART:
                 # RZ_k = a * R_k + R_k @ Z_k
                 gram_poly = torch.baddbmm(
                     gram_matrix,
@@ -252,7 +332,7 @@ class GramNewtonSchulz:
                 # A distributed diagonal can be a copy even on a batch shard.
                 # Every local square is complete, so its diagonal aliases storage.
                 local = poly.to_local() if isinstance(poly, DTensor) else poly
-                local.diagonal(dim1=-2, dim2=-1).add_(self._diagonal[idx])
+                local.diagonal(dim1=-2, dim2=-1).add_(_GRAM_DIAGONAL[idx])
             else:
                 # Q_k = Q_{k-1} @ (Z_k + a * I) = a * Q_{k-1} + Q_{k-1} @ Z_k
                 transform = torch.baddbmm(
@@ -276,17 +356,40 @@ MAGMA_SIGMOID_MIN: float = 1.0 / (1.0 + math.exp(1.0 / MAGMA_TAU))
 MAGMA_SIGMOID_MAX: float = 1.0 / (1.0 + math.exp(-1.0 / MAGMA_TAU))
 
 
+def _damping_dims(shape: torch.Size, slices: int) -> tuple[int, ...] | None:
+    """Return trailing reduction axes whose leading axes form ``slices``."""
+    batch = 1
+    for split, size in enumerate(shape):
+        if batch == slices:
+            return tuple(range(split, len(shape)))
+        batch *= size
+    return None
+
+
 def damping(
     momentum: torch.Tensor, grad: torch.Tensor, score: torch.Tensor
 ) -> torch.Tensor:
     """Advance the alignment EMA independently for each matrix slice."""
-    m = momentum.reshape(score.numel(), -1).float()
-    g = grad.reshape_as(m).float()
-    dot = (m * g).sum(dim=1)
-    denom = (m.norm(dim=1) * g.norm(dim=1)).clamp_min(MAGMA_EPS)
+    dims = _damping_dims(momentum.shape, score.numel())
+    if dims is None or grad.shape != momentum.shape:
+        m = momentum.reshape(score.numel(), -1).float()
+        g = grad.reshape_as(m).float()
+        dims = (1,)
+    else:
+        m = momentum.float()
+        g = grad.float()
+    dot = (m * g).sum(dim=dims)
+    denom = (
+        torch.linalg.vector_norm(m, dim=dims) * torch.linalg.vector_norm(g, dim=dims)
+    ).clamp_min(MAGMA_EPS)
     cosine = (dot / denom).clamp(-1.0, 1.0)
-    raw = (torch.sigmoid(cosine / MAGMA_TAU) - MAGMA_SIGMOID_MIN) / (
-        MAGMA_SIGMOID_MAX - MAGMA_SIGMOID_MIN
-    )
-    score.mul_(MAGMA_EMA_DECAY).add_(raw.clamp(0.0, 1.0), alpha=1.0 - MAGMA_EMA_DECAY)
+    raw = (
+        (torch.sigmoid(cosine / MAGMA_TAU) - MAGMA_SIGMOID_MIN)
+        / (MAGMA_SIGMOID_MAX - MAGMA_SIGMOID_MIN)
+    ).clamp(0.0, 1.0)
+    if raw.shape != score.shape:
+        if isinstance(raw, DTensor) and any(p.is_shard() for p in raw.placements):
+            raw = raw.redistribute(placements=(Replicate(),) * raw.device_mesh.ndim)
+        raw = raw.reshape(score.shape)
+    score.mul_(MAGMA_EMA_DECAY).add_(raw, alpha=1.0 - MAGMA_EMA_DECAY)
     return MAGMA_MIN_SCALE + (1.0 - MAGMA_MIN_SCALE) * score

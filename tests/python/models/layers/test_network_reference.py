@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import textwrap
 import unittest
 
 import numpy as np
@@ -10,10 +9,6 @@ from deepmd.dpmodel.nn.network import (
     NativeLayer,
     NativeNet,
     NetworkCollection,
-    aggregate,
-)
-from deepmd.dpmodel.serialization import (
-    Node,
 )
 
 
@@ -73,7 +68,7 @@ class TestNativeNet(unittest.TestCase):
         ):
             for name in ("w", "b"):
                 target = source["@variables"][name]
-                np.testing.assert_array_equal(network[index][name], target)
+                np.testing.assert_array_equal(getattr(network[index], name), target)
                 np.testing.assert_array_equal(record["@variables"][name], target)
             assert record["activation_function"] == "tanh"
             assert record["resnet"]
@@ -166,25 +161,3 @@ class TestNetworkCollection(unittest.TestCase):
                 np.testing.assert_equal(
                     restored[key].serialize(), data["networks"][index]
                 )
-
-
-def test_aggregate_with_empty_owners() -> None:
-    data = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
-    owners = np.array([0, 2, 2], dtype=np.int64)
-    for average, pair in ((True, [4.0, 5.0]), (False, [8.0, 10.0])):
-        output = aggregate(data, owners, average=average, num_owner=4)
-        np.testing.assert_allclose(output, [[1.0, 2.0], [0.0, 0.0], pair, [0.0, 0.0]])
-
-
-def test_node_display() -> None:
-    layer = {
-        "activation_function": "tanh",
-        "resnet": True,
-        "@variables": {"w": np.full((3, 2), 3.0), "b": np.full((3,), 4.0)},
-    }
-    model = {"@class": "some_class", "type": "some_type", "layers": [layer, layer]}
-    expected = textwrap.dedent("""\
-        some_class some_type (size=18)
-        └──layers -> ListNode (size=18)
-           └──0, 1 -> Node (size=9)""")
-    assert str(Node.deserialize(model)) == expected

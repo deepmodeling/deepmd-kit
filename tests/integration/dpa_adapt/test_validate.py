@@ -1,210 +1,116 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for check_data() — content-level sanity checks on dpdata systems."""
+"""Content checks on individual systems and ordered collections."""
+
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 import pytest
 
-from dpa_adapt.data.errors import (
+from dpa_adapt.data import (
     DPADataError,
-)
-from dpa_adapt.data.loader import (
+    check_data,
     load_data,
 )
-from dpa_adapt.data.validate import (
-    check_data,
+from dpa_adapt.data.loader import (
+    system_inputs,
+)
+
+from .systems import (
+    write_system,
 )
 
 
-def _make_set_dir(
-    set_dir, *, coord=None, box=None, energy=None, force=None, n_frames=3, n_atoms=2
-):
-    set_dir.mkdir(parents=True)
-    if coord is None:
-        coord = np.random.RandomState(0).rand(n_frames, n_atoms * 3)
-    if box is None:
-        box = (np.eye(3) * 10.0).reshape(1, 9).repeat(n_frames, 0)
-    np.save(set_dir / "coord.npy", coord)
-    np.save(set_dir / "box.npy", box)
-    if energy is not None:
-        np.save(set_dir / "energy.npy", energy)
-    if force is not None:
-        np.save(set_dir / "force.npy", force)
+def test_structure_only_no_issues(tmp_path: Path) -> None:
+    (system,) = load_data(write_system(tmp_path / "sys"))
+    assert check_data(system) == []
 
 
-def _system(tmp_path, **set_kwargs):
-    """Create a valid deepmd/npy system, load via dpdata, return it."""
-    root = tmp_path / "sys"
-    root.mkdir()
-    (root / "type.raw").write_text("0\n0\n")
-    (root / "type_map.raw").write_text("H\nH\n")
-    _make_set_dir(root / "set.000", **set_kwargs)
-    return load_data(str(root))[0]
+@pytest.mark.parametrize(("key", "value"), [("forces", np.inf), ("cells", np.nan)])
+def test_non_finite_values(tmp_path: Path, key: str, value: float) -> None:
+    (system,) = load_data(write_system(tmp_path / "sys"))
+    system.data[key] = np.full((3, 2 if key == "forces" else 3, 3), value)
+    (issue,) = check_data(system)
+    assert issue.severity == "error"
+    assert issue.file == key
+    assert "non-finite" in issue.description
 
 
-# ---------------------------------------------------------------------------
-# Clean data
-# ---------------------------------------------------------------------------
+def test_zero_volume(tmp_path: Path) -> None:
+    root = write_system(tmp_path / "sys", nframes=1, box=np.zeros((1, 9)))
+    (system,) = load_data(root)
+    (issue,) = check_data(system)
+    assert issue.severity == "error"
+    assert issue.file == "cells"
+    assert "|det|" in issue.description and "degenerate" in issue.description
+    with pytest.raises(DPADataError, match="periodic cells"):
+        system_inputs(system)
+    system.data["nopbc"] = True
+    assert system_inputs(system)[1] is None
+    assert not check_data(system)
 
 
-def test_clean_data_no_issues(tmp_path):
-    system = _system(tmp_path)
-    issues = check_data(system)
-    assert len(issues) == 0
+def test_mixed_energy_counts(tmp_path: Path) -> None:
+    (system,) = load_data(write_system(tmp_path / "sys", energy=np.full(3, 1500.0)))
+    system.data["real_atom_types"] = np.array([[0, 1], [1, -1], [-1, -1]])
+    empty, warning = check_data(system)
+    assert empty.severity == "error" and "no real atoms" in empty.description
+    assert warning.severity == "warning" and "frame 1" in warning.description
+    assert "1500.0 eV/atom" in warning.description
 
 
-def test_structure_only_no_energy_force_is_clean(tmp_path):
-    # Create system with only coords + box (no energy/force)
-    root = tmp_path / "sys"
-    root.mkdir()
-    (root / "type.raw").write_text("0\n0\n")
-    (root / "type_map.raw").write_text("H\nH\n")
-    _make_set_dir(root / "set.000")
-    # Remove energy.npy and force.npy before loading
-    system = load_data(str(root))[0]
-    issues = check_data(system)
-    assert len(issues) == 0, [i.description for i in issues]
+def test_box_det_tolerance(tmp_path: Path) -> None:
+    # The volume of 1e-9 lies between the default tolerance of 1e-10 and 1e-8.
+    box = np.diag([10.0, 1e-11, 10.0]).reshape(1, 9)
+    (system,) = load_data(write_system(tmp_path / "sys", nframes=1, box=box))
+    assert check_data(system) == []
+    (issue,) = check_data(system, box_det_tol=1e-8)
+    assert issue.file == "cells"
+    assert "degenerate" in issue.description
 
 
-# ---------------------------------------------------------------------------
-# NaN / Inf
-# ---------------------------------------------------------------------------
+def test_force_magnitude_warning(tmp_path: Path) -> None:
+    (system,) = load_data(write_system(tmp_path / "sys"))
+    forces = np.zeros((3, 2, 3))
+    forces[2, 0, 0] = 5000.0
+    system.data["forces"] = forces
+    (issue,) = check_data(system)
+    assert issue.severity == "warning"
+    assert issue.file == "forces"
+    assert "frame 2" in issue.description
+    assert "suspicious magnitude" in issue.description
 
 
-def test_energy_nan_is_error(tmp_path):
-    system = _system(tmp_path, energy=np.array([np.nan, 0.0, 0.0]))
-    issues = check_data(system)
-    assert any("energies" in i.file and "non-finite" in i.description for i in issues)
+def test_frame_count_mismatch(tmp_path: Path) -> None:
+    (system,) = load_data(write_system(tmp_path / "sys"))
+    system.data["energies"] = np.zeros(5)
+    (issue,) = check_data(system)
+    assert issue.severity == "error"
+    assert issue.file == "energies"
+    assert "frame counts must align" in issue.description
 
 
-def test_force_inf_is_error(tmp_path):
-    system = _system(tmp_path)
-    # Inject bad forces after loading (dpdata may refuse to load inf arrays)
-    system.data["forces"] = np.full((3, 2, 3), np.inf)
-    issues = check_data(system)
-    assert any("forces" in i.file and "non-finite" in i.description for i in issues)
-
-
-def test_box_nan_is_error(tmp_path):
-    system = _system(tmp_path, box=np.full((3, 9), np.nan))
-    issues = check_data(system)
-    assert any("cells" in i.file and "non-finite" in i.description for i in issues)
-
-
-# ---------------------------------------------------------------------------
-# Degenerate box
-# ---------------------------------------------------------------------------
-
-
-def test_degenerate_box_is_error_with_det_in_description(tmp_path):
-    system = _system(tmp_path, box=np.zeros((3, 9)))
-    issues = check_data(system)
-    assert any("cells" in i.file and "degenerate" in i.description for i in issues)
-
-
-def test_box_det_tolerance_boundary(tmp_path):
-    # A very thin but valid box near the default tolerance
-    box = np.tile(np.diag([10.0, 1e-11, 10.0]).ravel(), (3, 1))
-    system = _system(tmp_path, box=box)
-    issues = check_data(system)
-    # |det| = 10 * 1e-11 * 10 = 1e-9, which is > 1e-10 default tol → clean
-    assert not any("degenerate" in i.description for i in issues)
-
-
-def test_box_det_tol_is_configurable(tmp_path):
-    box = np.tile(np.diag([10.0, 1e-11, 10.0]).ravel(), (3, 1))
-    system = _system(tmp_path, box=box)
-    issues = check_data(system, box_det_tol=1e-8)
-    # |det| = 1e-9 < 1e-8 tol → degenerate
-    assert any("degenerate" in i.description for i in issues)
-
-
-# ---------------------------------------------------------------------------
-# Magnitude warnings
-# ---------------------------------------------------------------------------
-
-
-def test_energy_magnitude_warning(tmp_path):
-    system = _system(tmp_path, energy=np.array([1e5, 0.0, 0.0]))
-    issues = check_data(system)
-    assert any(
-        "energies" in i.file and "suspicious magnitude" in i.description for i in issues
+def test_strict_mode_stops_at_first_issue(tmp_path: Path) -> None:
+    first = write_system(tmp_path / "a", energy=np.array([0.0, 1e5, 0.0]))
+    second = write_system(tmp_path / "b", energy=np.array([np.nan, 0.0, 0.0]))
+    systems = load_data([first, second])
+    warning, error = check_data(systems)
+    assert (warning.system, warning.file, warning.severity) == (
+        str(first),
+        "energies",
+        "warning",
     )
-
-
-def test_force_magnitude_warning(tmp_path):
-    system = _system(tmp_path)
-    big_force = np.zeros((3, 2, 3))
-    big_force[0, 0, 0] = 5000.0
-    system.data["forces"] = big_force
-    issues = check_data(system)
-    assert any(
-        "forces" in i.file and "suspicious magnitude" in i.description for i in issues
+    assert "frame 1" in warning.description
+    assert "suspicious magnitude" in warning.description
+    assert (error.system, error.file, error.severity) == (
+        str(second),
+        "energies",
+        "error",
     )
+    assert "non-finite" in error.description
 
-
-# ---------------------------------------------------------------------------
-# Frame count alignment
-# ---------------------------------------------------------------------------
-
-
-def test_frame_count_mismatch_is_error(tmp_path):
-    system = _system(tmp_path, coord=np.zeros((3, 6)))
-    system.data["energies"] = np.zeros(5)  # mismatched
-    issues = check_data(system)
-    assert any(
-        "energies" in i.file and "frame counts must align" in i.description
-        for i in issues
-    )
-
-
-# ---------------------------------------------------------------------------
-# Strict mode
-# ---------------------------------------------------------------------------
-
-
-def test_strict_raises_on_first_issue(tmp_path):
-    system = _system(tmp_path, energy=np.array([np.nan, 0.0, 0.0]))
-    with pytest.raises(DPADataError, match="check_data"):
-        check_data(system, strict=True)
-
-
-# ---------------------------------------------------------------------------
-# List input
-# ---------------------------------------------------------------------------
-
-
-def test_list_input_aggregates_across_systems(tmp_path):
-    s1 = _system(tmp_path, energy=np.array([np.nan, 0.0, 0.0]))
-    # use a different tmp subdir to avoid conflict
-    s2_root = tmp_path / "sys2"
-    s2_root.mkdir()
-    (s2_root / "type.raw").write_text("0\n0\n")
-    (s2_root / "type_map.raw").write_text("H\nH\n")
-    from dpa_adapt.data.loader import (
-        load_data,
-    )
-
-    _make_set_dir(s2_root / "set.000")
-    s2 = load_data(str(s2_root))[0]
-    issues = check_data([s1, s2])
-    assert len(issues) >= 1
-
-
-def test_set_dirs_checked_in_numeric_order(tmp_path):
-    # dpdata loads all set.* dirs; check covers all frames
-    system = _system(tmp_path, energy=np.array([1e5, 0.0, 0.0]))
-    issues = check_data(system)
-    # magnitude warning should reference frame 0
-    mag_issues = [i for i in issues if "suspicious magnitude" in i.description]
-    assert len(mag_issues) >= 1
-
-
-def test_issue_namedtuple_shape(tmp_path):
-    system = _system(tmp_path, energy=np.array([np.nan, 0.0, 0.0]))
-    issues = check_data(system)
-    assert len(issues) > 0
-    issue = issues[0]
-    assert issue.severity in ("warning", "error")
-    assert isinstance(issue.system, str)
-    assert isinstance(issue.file, str)
-    assert isinstance(issue.description, str)
+    with pytest.raises(DPADataError, match="check_data") as exc:
+        check_data(systems, strict=True)
+    assert warning.description in str(exc.value)
+    assert error.description not in str(exc.value)

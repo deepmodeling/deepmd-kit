@@ -11,17 +11,6 @@ exponent table baked into the generated source.
 The backward is analytic rather than a replayed product tree: differentiating a
 monomial with respect to one component leaves the same monomial with that
 component's exponent reduced by one and multiplied by the original exponent.
-
-Operator boundary
------------------
-The kernel is exposed as a functional ``custom_op`` paired with an explicit
-closed-form backward operator, so it survives the ``make_fx`` force-autograd
-trace and can be replayed under :func:`torch.no_grad` when the frozen inference
-graph runs. A closed form -- rather than a nested :func:`torch.autograd.grad` --
-is required because the backward operator is dispatched below autograd during
-that replay. A ``custom_op`` is opaque to Inductor: nothing inside it fuses with
-the surrounding graph and its buffers are invisible to the memory planner, so
-only tensors that must cross the boundary do.
 """
 
 from __future__ import (
@@ -29,6 +18,9 @@ from __future__ import (
 )
 
 import math
+from functools import (
+    lru_cache,
+)
 from typing import (
     TYPE_CHECKING,
 )
@@ -139,20 +131,19 @@ def _generate(exponents: tuple[int, ...], max_power: int, block_edges: int) -> s
     return "".join(source)
 
 
+@lru_cache
 def _module(exponents: tuple[int, ...], max_power: int, block_edges: int) -> ModuleType:
-    key = abs(hash(exponents)) % (1 << 32)
-    stem = (
-        f"sezm_monomials_m{len(exponents) // 4}_p{max_power}_b{block_edges}_{key:08x}"
-    )
+    stem = f"sezm_monomials_m{len(exponents) // 4}_p{max_power}_b{block_edges}"
     return generated_module(stem, _generate(exponents, max_power, block_edges))
 
 
-def _launch_forward(quat: Tensor, exponents: list[int], max_power: int) -> Tensor:
+@torch.library.custom_op("sezm_cutile::wigner_monomials", mutates_args=())
+def wigner_monomials(q: Tensor, exponents: list[int], max_power: int) -> Tensor:
     """Evaluate the quaternion monomial basis.
 
     Parameters
     ----------
-    quat : Tensor
+    q : Tensor
         Per-edge quaternion, ``(E, 4)``.
     exponents : list[int]
         Flat exponent table, four entries per monomial.
@@ -164,43 +155,23 @@ def _launch_forward(quat: Tensor, exponents: list[int], max_power: int) -> Tenso
     Tensor
         Monomial values, ``(E, M)``.
     """
-    n_edge = quat.shape[0]
+    n_edge = q.shape[0]
     count = len(exponents) // 4
-    out = quat.new_empty((n_edge, count))
-    config = tile_config("wigner_monomials", device=quat.device)
+    out = q.new_empty((n_edge, count))
+    if n_edge == 0:
+        return out
+    config = tile_config("wigner_monomials", device=q.device)
     module = _module(tuple(exponents), max_power, config.tile)
     ct.launch(
-        torch.cuda.current_stream(quat.device),
+        torch.cuda.current_stream(q.device),
         (math.ceil(n_edge / config.tile),),
         kernel_variant(module.monomials_forward, **config.hints),
-        (quat.contiguous(), out),
+        (q.contiguous(), out),
     )
     return out
 
 
-def _launch_backward(
-    grad_out: Tensor, quat: Tensor, exponents: list[int], max_power: int
-) -> Tensor:
-    """Return the quaternion gradient of the monomial basis, ``(E, 4)``."""
-    n_edge = quat.shape[0]
-    grad_quat = torch.empty_like(quat)
-    config = tile_config("wigner_monomials", device=quat.device)
-    module = _module(tuple(exponents), max_power, config.tile)
-    ct.launch(
-        torch.cuda.current_stream(quat.device),
-        (math.ceil(n_edge / config.tile),),
-        kernel_variant(module.monomials_backward, **config.hints),
-        (quat.contiguous(), grad_out.contiguous(), grad_quat),
-    )
-    return grad_quat
-
-
-@torch.library.custom_op("sezm_cutile::wigner_monomials", mutates_args=())
-def _monomials_op(q: Tensor, exponents: list[int], max_power: int) -> Tensor:
-    return _launch_forward(q, exponents, max_power)
-
-
-@_monomials_op.register_fake
+@wigner_monomials.register_fake
 def _(q, exponents, max_power):
     return q.new_empty((q.shape[0], len(exponents) // 4))
 
@@ -209,7 +180,20 @@ def _(q, exponents, max_power):
 def _monomials_bwd_op(
     grad_out: Tensor, q: Tensor, exponents: list[int], max_power: int
 ) -> Tensor:
-    return _launch_backward(grad_out, q, exponents, max_power)
+    """Return the quaternion gradient of the monomial basis, ``(E, 4)``."""
+    n_edge = q.shape[0]
+    grad_quat = torch.empty_like(q)
+    if n_edge == 0:
+        return grad_quat
+    config = tile_config("wigner_monomials", device=q.device)
+    module = _module(tuple(exponents), max_power, config.tile)
+    ct.launch(
+        torch.cuda.current_stream(q.device),
+        (math.ceil(n_edge / config.tile),),
+        kernel_variant(module.monomials_backward, **config.hints),
+        (q.contiguous(), grad_out.contiguous(), grad_quat),
+    )
+    return grad_quat
 
 
 @_monomials_bwd_op.register_fake
@@ -229,11 +213,6 @@ def _monomials_backward_rule(ctx, grad_out):
     return _monomials_bwd_op(grad_out, q, exponents, max_power), None, None
 
 
-_monomials_op.register_autograd(
+wigner_monomials.register_autograd(
     _monomials_backward_rule, setup_context=_monomials_setup
 )
-
-
-def wigner_monomials(q: Tensor, exponents: list[int], max_power: int) -> Tensor:
-    """Evaluate the quaternion monomial basis of the Wigner-D blocks."""
-    return _monomials_op(q, exponents, max_power)

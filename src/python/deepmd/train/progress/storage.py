@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""On-disk layout and retention policy of periodic training checkpoints.
+"""Publication and retention of periodic and validation checkpoints.
 
-A run writes one numbered file per checkpoint and keeps a fixed-size window of
-the most recent ones. Publication and pruning share a transaction so that a
-failed save leaves the restart pointer and the retained files consistent.
+Each checkpoint family owns its file names. Replacements and removals remain
+reversible until the restart pointer or the validation log has been written.
 """
 
 from __future__ import (
@@ -12,12 +11,12 @@ from __future__ import (
 
 import logging
 import os
+import re
 import shutil
 import stat
 from contextlib import (
     ExitStack,
     contextmanager,
-    nullcontext,
 )
 from dataclasses import (
     dataclass,
@@ -29,6 +28,7 @@ from pathlib import (
     Path,
 )
 from tempfile import (
+    TemporaryDirectory,
     mkdtemp,
 )
 from typing import (
@@ -36,13 +36,23 @@ from typing import (
     Any,
 )
 
+from deepmd.files import (
+    check_output_paths,
+)
 from deepmd.loggers import (
     is_node_main_process,
+)
+from deepmd.pretrained import (
+    MODEL_SUFFIXES,
+)
+from deepmd.train.progress import (
+    EMA_CHECKPOINT_KEY,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterable,
         Iterator,
         Mapping,
         Sequence,
@@ -51,9 +61,14 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "BEST_CKPT_PREFIX",
+    "EMA_BEST_CKPT_PREFIX",
     "EMA_CHECKPOINT_KEY",
+    "BestCheckpointStore",
     "CheckpointStore",
     "build_checkpoint_stores",
+    "check_checkpoint_conflicts",
+    "check_checkpoint_output",
     "checkpoint_files",
     "get_ema_checkpoint_prefix",
     "get_ema_validation_log_path",
@@ -62,7 +77,8 @@ __all__ = [
 ]
 
 
-EMA_CHECKPOINT_KEY = "ema"
+BEST_CKPT_PREFIX = "best.ckpt"
+EMA_BEST_CKPT_PREFIX = "best_ema.ckpt"
 
 
 def _append_suffix(path_like: str | Path, suffix: str) -> Path:
@@ -128,6 +144,11 @@ class CheckpointStore:
     ) -> None:
         self.prefix = Path(prefix)
         self.directory = Path(save_dir) if save_dir is not None else self.prefix.parent
+        self._best_directory = (
+            self.directory / f"{self.prefix.name}.best"
+            if save_dir is not None
+            else self.prefix.parent
+        )
         self.max_keep = int(max_keep)
         self.suffix = suffix
         self.pointer_file = Path(pointer_file) if pointer_file is not None else None
@@ -137,9 +158,9 @@ class CheckpointStore:
         """Return the stable name of this checkpoint family."""
         return self.prefix.with_name(self.prefix.name + self.suffix)
 
-    def prepare(self) -> None:
-        """Check the layout before creating any checkpoint directory."""
-        _prepare_stores([self])
+    def best_directory(self, override: str | Path | None = None) -> Path:
+        """Resolve the validation directory relative to this run's outputs."""
+        return Path(override) if override else self._best_directory
 
     def path_for(self, step: int) -> Path:
         """Return the path of the checkpoint recorded at a step.
@@ -203,26 +224,12 @@ class CheckpointStore:
     def _numbered(self) -> Iterator[tuple[Path, int]]:
         for path in self.directory.glob(f"*{self.suffix}"):
             step = self.step_of(path)
-            if step is not None:
+            if step is not None and _is_checkpoint(path):
                 yield path, step
 
     def latest(self) -> tuple[Path | None, int]:
         """Find the highest numbered checkpoint, or return (None, 0) if absent."""
-        files = ((path, step) for path, step in self._numbered() if path.is_file())
-        return max(files, key=lambda item: item[1], default=(None, 0))
-
-    def publish(self, path: Path) -> None:
-        """Point the prefix-named files and the pointer file at a checkpoint.
-
-        Parameters
-        ----------
-        path : Path
-            Checkpoint the prefix-named files resolve to from now on.
-        """
-        _check_layout([self])
-        with _checkpoint_transaction() as transaction:
-            self._stage_aliases(transaction, path, path)
-            transaction.publish()
+        return max(self._numbered(), key=lambda item: item[1], default=(None, 0))
 
     def _stage_aliases(
         self, transaction: _CheckpointTransaction, path: Path, source: Path
@@ -240,47 +247,113 @@ class CheckpointStore:
             pointer = transaction.stage(self.pointer_file)
             pointer.write_text(str(path))
 
-    def prune(self, current: Path) -> None:
-        """Drop the checkpoints made obsolete by a fresh one.
+    def _prune(self, current_step: int, transaction: _CheckpointTransaction) -> None:
+        """Keep the current step and its most recent predecessors.
 
-        Checkpoints numbered above the current step are remnants of a longer
-        earlier run over the same directory. They are removed first: leaving
-        them in place would let the retention window discard the freshly
-        written checkpoint instead, so a rerun in a finished directory would
-        keep no result at all. The window then retains the newest ``max_keep``
-        checkpoints. The checkpoint just written is never removed.
-
-        Parameters
-        ----------
-        current : Path
-            Path of the checkpoint that was just written. A path this store
-            does not hold, such as a checkpoint selected by validation, dates
-            nothing and claims no slot of the window.
+        Higher steps belong to an earlier run over the same directory. They
+        cannot displace the current checkpoint from the retention window.
         """
-        with _checkpoint_transaction() as transaction:
-            self._prune(current, transaction)
-
-    def _prune(self, current: Path, transaction: _CheckpointTransaction) -> None:
         if self.max_keep < 1:
             return
-        current_step = self.step_of(current) if self.holds(current) else None
-        retained: list[tuple[int, Path]] = []
+        current = self.path_for(current_step)
+        retained = []
         for path, step in self._numbered():
-            if not _is_checkpoint(path):
-                continue
-            if current_step is not None and path.name == current.name:
-                continue
-            if current_step is not None and step > current_step:
+            if step > current_step:
                 transaction.remove(path)
-            else:
+            elif path != current:
                 retained.append((step, path))
-        retained.sort(key=lambda item: (item[0], item[1].name))
-        # The current checkpoint occupies one slot of the window when this
-        # store holds it.
-        occupied = 1 if current_step is not None else 0
-        excess = max(0, len(retained) + occupied - self.max_keep)
+        retained.sort()
+        excess = max(0, len(retained) + 1 - self.max_keep)
         for _, path in retained[:excess]:
             transaction.remove(path)
+
+
+class BestCheckpointStore:
+    """Manage the files of one validation ranking in score order."""
+
+    def __init__(self, directory: Path, prefix: str, suffix: str = ".pt") -> None:
+        self.directory = directory
+        self.prefix = prefix
+        self.suffix = suffix
+        self._pattern = re.compile(
+            rf"{re.escape(prefix)}-(\d+)\.t-\d+{re.escape(suffix)}"
+        )
+
+    def holds(self, path: Path) -> bool:
+        """Whether this store reserves the name, even before publication."""
+        return (
+            self._pattern.fullmatch(path.name) is not None
+            and path.parent.resolve() == self.directory.resolve()
+        )
+
+    def _paths(self) -> dict[Path, int]:
+        """Find regular checkpoints by step, independent of their saved rank."""
+        paths = {}
+        for path in sorted(self.directory.iterdir()):
+            match = self._pattern.fullmatch(path.name)
+            if match is not None and _is_checkpoint(path):
+                paths[path] = int(match.group(1))
+        return paths
+
+    def _ranked_paths(self, steps: Iterable[int]) -> dict[int, Path]:
+        return {
+            step: self.directory / f"{self.prefix}-{step}.t-{rank}{self.suffix}"
+            for rank, step in enumerate(steps, start=1)
+        }
+
+    def prepare(self) -> None:
+        """Create the validation output directory on the chief."""
+        self.directory.mkdir(parents=True, exist_ok=True)
+
+    def restore(self, steps: Iterable[int], max_keep: int) -> set[int]:
+        """Restore the highest-ranked available files from the recorded order."""
+        paths = self._paths()
+        available = set(paths.values())
+        kept = [step for step in steps if step in available][:max_keep]
+        # A snapshot may predate every retained checkpoint. Their scores are
+        # unknown, so leave them intact until a replacement is published.
+        if kept:
+            with _checkpoint_transaction() as transaction:
+                self._reconcile(kept, paths, transaction)
+        return set(kept)
+
+    @contextmanager
+    def stage(self, step: int, steps: Iterable[int]) -> Iterator[Path]:
+        """Reserve a private writer path with the candidate's final basename."""
+        ranked = self._ranked_paths(steps)
+        for destination in ranked.values():
+            _check_destination(destination)
+        with TemporaryDirectory(dir=self.directory, prefix=".validation-") as workspace:
+            yield Path(workspace) / ranked[step].name
+
+    @contextmanager
+    def publish(self, staged: Path, steps: Iterable[int]) -> Iterator[Path]:
+        """Publish the ranked files and commit when the validation log succeeds."""
+        destination = self.directory / staged.name
+        with _checkpoint_transaction() as transaction:
+            transaction.replace(staged, destination)
+            self._reconcile(steps, self._paths(), transaction)
+            yield destination
+
+    def _reconcile(
+        self,
+        steps: Iterable[int],
+        paths: Mapping[Path, int],
+        transaction: _CheckpointTransaction,
+    ) -> None:
+        expected = self._ranked_paths(steps)
+        # Rank changes cannot collide across steps. An existing correct name
+        # takes precedence over stale duplicates of the same step.
+        for path, step in paths.items():
+            destination = expected.get(step)
+            if destination == path:
+                continue
+            if destination is None or _is_checkpoint(destination):
+                transaction.remove(path)
+            elif _mode(destination):
+                raise FileExistsError(f"Cannot rank checkpoint at {destination}")
+            else:
+                transaction.move(path, destination)
 
 
 def _mode(path: Path) -> int:
@@ -294,6 +367,34 @@ def _mode(path: Path) -> int:
 def _is_checkpoint(path: Path) -> bool:
     """Only regular files are eligible for checkpoint retention and pruning."""
     return stat.S_ISREG(_mode(path))
+
+
+def check_checkpoint_conflicts(
+    paths: Sequence[Path], stores: Sequence[CheckpointStore | BestCheckpointStore]
+) -> None:
+    """Protect numbered and ranked checkpoints from other training files."""
+    linked = []
+    for path in paths:
+        resolved = path.resolve()
+        if any(store.holds(path) or store.holds(resolved) for store in stores):
+            raise ValueError(f"Training file {path} conflicts with a checkpoint")
+        try:
+            entry = resolved.stat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(entry.st_mode) and entry.st_nlink > 1:
+            linked.append(path)
+
+    # A hard link can have an unrelated name. Enumerate checkpoints only
+    # when another training file shares its inode with a second directory entry.
+    if linked:
+        files = (
+            path
+            for store in stores
+            for path in store.directory.glob(f"*{store.suffix}")
+            if store.holds(path) and _is_checkpoint(path)
+        )
+        check_output_paths(linked, files)
 
 
 def _check_destination(path: Path) -> int:
@@ -369,7 +470,21 @@ class _CheckpointTransaction:
 
     def publish(self) -> None:
         for source, target in self.pending:
-            publish_checkpoint(source, target, transaction=self)
+            self.replace(source, target)
+
+    def replace(self, source: Path, target: Path) -> None:
+        """Replace one entry atomically while keeping its old inode for rollback."""
+        mode = source.lstat().st_mode
+        if not stat.S_ISLNK(mode) and not stat.S_ISREG(mode):
+            raise ValueError(f"Unrecognized staged checkpoint: {source}")
+        if not _check_destination(target):
+            self.move(source, target)
+            return
+        # Back up a symlink itself, including a dangling link.
+        previous = self._temporary(target)
+        os.link(target, previous, follow_symlinks=False)
+        source.replace(target)
+        self.rollback.callback(previous.replace, target)
 
     def move(self, source: Path, target: Path) -> None:
         source.replace(target)
@@ -411,34 +526,24 @@ def checkpoint_files(
         for index in reversed(range(len(stores))):
             stores[index]._stage_aliases(transaction, paths[index], staged[index])
         transaction.publish()
-        for store, path in zip(stores, paths, strict=True):
-            store._prune(path, transaction)
+        for store in stores:
+            store._prune(step, transaction)
 
 
-def publish_checkpoint(
-    staged: Path,
-    destination: Path,
-    *,
-    transaction: _CheckpointTransaction | None = None,
-) -> None:
-    """Publish a complete checkpoint alone or as part of a larger save."""
-    mode = staged.lstat().st_mode
-    if not stat.S_ISLNK(mode) and not stat.S_ISREG(mode):
-        raise ValueError(f"Unrecognized staged checkpoint: {staged}")
-    existing = _check_destination(destination)
-    scope = (
-        _checkpoint_transaction() if transaction is None else nullcontext(transaction)
-    )
-    with scope as updates:
-        if existing:
-            # Keep the old inode for rollback without a gap in the public name.
-            # A symlink is backed up as a link, never its target.
-            previous = updates._temporary(destination)
-            os.link(destination, previous, follow_symlinks=False)
-            staged.replace(destination)
-            updates.rollback.callback(previous.replace, destination)
-        else:
-            updates.move(staged, destination)
+def check_checkpoint_output(source: str, output: str) -> None:
+    """Reserve a separate training checkpoint for an edited set of weights."""
+    if output.endswith(MODEL_SUFFIXES) and not output.endswith(".pt"):
+        raise ValueError(
+            f"Expected a .pt checkpoint output, got {output!r}. "
+            "Run dp freeze to create a deployment model."
+        )
+    check_output_paths([output], [source])
+
+
+def publish_checkpoint(staged: Path, destination: Path) -> None:
+    """Publish a complete standalone checkpoint."""
+    with _checkpoint_transaction() as transaction:
+        transaction.replace(staged, destination)
 
 
 def resolve_keep_ckpt_count(
@@ -446,19 +551,15 @@ def resolve_keep_ckpt_count(
 ) -> int | None:
     """Convert a checkpoint-retention ratio into a sliding-window keep count.
 
-    A checkpoint is written every ``save_freq`` steps and once more at the
-    final step, so a run of ``num_steps`` produces ``ceil(num_steps /
-    save_freq)`` of them in total (the terminal checkpoint is off-cadence when
-    ``num_steps`` is not a multiple of ``save_freq``). Keeping the most recent
-    ``ceil(ratio * total)`` is equivalent to retaining the final ``ratio``
-    fraction of the run by step, without the caller computing the count by
-    hand.
+    Count the final checkpoint once, even when it falls between save intervals.
+    Keep the newest ``ceil(ckpt_keep_ratio * count)`` checkpoints, with a minimum
+    of one.
 
     Parameters
     ----------
     ckpt_keep_ratio : float or None
-        The fraction of the training run, by step, whose periodic checkpoints
-        are retained. ``None`` leaves the keep count unchanged.
+        Fraction of the scheduled checkpoints to retain. ``None`` leaves the
+        keep count unchanged.
     num_steps : int
         The total number of training steps, already resolved (including when
         derived from ``numb_epoch``).
@@ -482,7 +583,7 @@ def build_checkpoint_stores(
     training_params: Mapping[str, Any],
     *,
     num_steps: int,
-    ema_prefix: str | Path,
+    ema_prefix: str | Path | None = None,
     rank: int = 0,
     suffix: str = ".pt",
     run_on_chief: Callable[..., None] | None = None,
@@ -506,8 +607,8 @@ def build_checkpoint_stores(
     num_steps : int
         The resolved run length, needed to turn ``ckpt_keep_ratio`` into a
         keep count.
-    ema_prefix : str or Path
-        Checkpoint prefix of the EMA family, derived from ``save_ckpt``.
+    ema_prefix : str or Path, optional
+        Override the EMA checkpoint prefix derived from ``save_ckpt``.
     rank : int, optional
         Global rank. Only the chief creates directories. The resolved
         retention is reported by each node's local chief when available.
@@ -554,7 +655,7 @@ def build_checkpoint_stores(
         suffix=suffix,
     )
     ema_store = CheckpointStore(
-        ema_prefix,
+        get_ema_checkpoint_prefix(prefix) if ema_prefix is None else ema_prefix,
         save_dir=directory,
         max_keep=ema_max_keep,
         suffix=suffix,

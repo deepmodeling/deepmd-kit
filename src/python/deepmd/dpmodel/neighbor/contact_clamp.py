@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-r"""Contact clamp of a bridged model, defined once for every backend.
+r"""Limit extrapolation of a learned energy below the data edge of each type pair.
 
-A bridged model adds an analytical pair repulsion to a learned energy. The
-learned part is fitted only at the separations its training frames contain,
-and below the shortest of them it extrapolates without any constraint. The
-clamp records, for every pair of types, the data edge :math:`e_{ab}`, the
-:math:`K`-th smallest of the shortest separations that the training frames
-hold for the pair, and maps the separation the learned part reads to
+A bridged model adds an analytical pair repulsion to a learned energy. For
+each type pair, bin the per-frame minima below the covalent distance in
+intervals of 10⁻⁶ Å. Keep the smallest value in each of the K lowest
+occupied bins. The data edge e is the last retained value, or the covalent
+distance if fewer than K bins are occupied. The edge is at least one bin
+width. The learned term reads the separation
 
 .. math::
 
@@ -23,20 +23,9 @@ the edge the learned part therefore only ever reads separations between
 :math:`(1+a)\,e/2` and :math:`e`, and the analytical term alone carries the
 repulsion of a closer pair. The directions of the bonds are read unchanged.
 
-The edges follow from a record of contacts kept over every training batch,
-updated before the batch is evaluated: for every pair, the :math:`K` smallest
-distinct values of the shortest separation the pair has in a frame. The edge
-is the :math:`K`-th of them, capped at the covalent bond length of the two
-elements, which is also the edge of a pair that fewer than :math:`K` frames
-hold below it. With :math:`K = 1` the edge is the shortest contact of any
-frame and the clamp is the identity on every training contact. With a larger
-:math:`K` a single unusual frame cannot move the edge into a range that no
-other frame covers, where the learned part would be fitted to that one frame
-alone; the contacts of the fewer frames below an edge are then read through
-the clamp. Contacts in the same bin of width :data:`CONTACT_RESOLUTION` count
-as one, so a frame seen again in a later epoch counts once when its
-separations are recomputed with a rounding difference, except where that
-difference carries a contact across a bin boundary.
+The cumulative contact record is updated before evaluating each training
+batch. A bin may contain contacts from several frames. Rounding can move
+a recomputed contact across a bin boundary.
 """
 
 from typing import (
@@ -62,6 +51,7 @@ from deepmd.dpmodel.neighbor.graph.segment import (
     segment_max,
 )
 from deepmd.dpmodel.neighbor.short_range import (
+    DEFAULT_CLAMP,
     DEFAULT_SUPPORT,
 )
 from deepmd.dpmodel.serialization import (
@@ -72,115 +62,88 @@ from deepmd.dpmodel.serialization import (
 #: masked wherever they occur; a positive value keeps their profile finite.
 PADDING_EDGE = 1.0
 
-#: Width in Å of the bins in which recorded contacts of a pair count as one.
-#: It lies far above the rounding of a recomputed separation and far below
-#: the spacing of the contacts of different frames.
+#: Bin width for per-frame minima in Å.
 CONTACT_RESOLUTION = 1e-6
 
 
-def _sorted_by_row(xp: Any, rows: Array, values: Array) -> tuple[Array, Array]:
+#: Float64 multiplication defines bin membership for every device.
+CONTACT_BIN_SCALE = 1.0 / CONTACT_RESOLUTION
+
+
+def _row_order(xp: Any, rows: Array, values: Array) -> Array:
     """Order entries by row and, within a row, by ascending value."""
     order = xp.argsort(values, stable=True)
-    rows, values = xp.take(rows, order), xp.take(values, order)
-    order = xp.argsort(rows, stable=True)
-    return xp.take(rows, order), xp.take(values, order)
+    return xp.take(order, xp.argsort(xp.take(rows, order), stable=True))
 
 
 def _smallest_distinct(
-    xp: Any, rows: Array, values: Array, n_rows: int, count: int
+    records: Array,
+    batch: tuple[Array, Array] | None = None,
 ) -> Array:
-    """The ``count`` smallest distinct values of every row, padded with +inf.
+    """Merge contact records and optional per-frame minima.
 
-    A value that falls in the same bin of width :data:`CONTACT_RESOLUTION` as a
-    smaller value of its row repeats it, so the result depends on the set of
-    values of a row alone: not on their order, on how they are split into
-    batches, or on a contact that is observed twice.
-
-    Parameters
-    ----------
-    xp : Any
-        Array namespace of the inputs.
-    rows : Array
-        Row of every entry with shape (M,) in int64; every row in
-        ``[0, n_rows)`` holds at least ``count`` entries.
-    values : Array
-        Value of every entry with shape (M,) in float64.
-    n_rows : int
-        Number of rows.
-    count : int
-        Number of values kept per row.
-
-    Returns
-    -------
-    Array
-        The kept values with shape ``(n_rows, count)``, ascending in a row.
+    Each record ends in two pair axes and one support axis. The optional
+    batch holds flat pair indices and distances. Observations in the same
+    bin compete for one slot. A checkpoint can contain distinct occupied
+    slots in a single bin due to rounding at a bin boundary. Retain such
+    slots across observations and rank merges until displaced by smaller
+    contacts.
     """
-    device = array_api_compat.device(values)
-    rows, values = _sorted_by_row(xp, rows, values)
-    # The entries of a row ascend, so those of one bin are adjacent and the
-    # smallest of them is the one kept; an unfilled +inf slot after another one
-    # stays +inf.
-    bins = xp.floor(values / CONTACT_RESOLUTION)
-    repeated = (rows[1:] == rows[:-1]) & (bins[1:] == bins[:-1])
+    xp = array_api_compat.array_namespace(records)
+    device = array_api_compat.device(records)
+    stride, _, count = records.shape[-3:]
+    n_rows = stride * stride
+    values = xp.reshape(records, (-1,))
+    positions = xp.arange(values.shape[0], dtype=xp.int64, device=device)
+    rows = (positions // count) % n_rows
+    if batch is not None:
+        rows = xp.concat([rows, batch[0]])
+        values = xp.concat([values, batch[1]])
+
+    # Record entries precede fresh samples. A retained slot whose
+    # predecessor is in the same bin is independent of the first contact
+    # in that bin. Equal copies of the slot on other ranks still count once.
+    bins = xp.floor(values * CONTACT_BIN_SCALE)
+    order = _row_order(xp, rows, values)
+    rows, values = xp.take(rows, order), xp.take(values, order)
+    ordered_bins = xp.take(bins, order)
+    repeated = (rows[1:] == rows[:-1]) & (ordered_bins[1:] == ordered_bins[:-1])
+    if count > 1:
+        index = order[1:]
+        retained = (index < positions.shape[0]) & (index % count != 0)
+        previous = xp.take(bins, xp.maximum(index - 1, xp.zeros_like(index)))
+        distinct = (
+            retained & (previous == ordered_bins[1:]) & (values[1:] != values[:-1])
+        )
+        repeated = repeated & ~distinct
     repeated = xp.concat([xp.zeros((1,), dtype=xp.bool, device=device), repeated])
     values = xp.where(repeated, xp.full_like(values, xp.inf), values)
-    rows, values = _sorted_by_row(xp, rows, values)
     first = xp.searchsorted(rows, xp.arange(n_rows, dtype=rows.dtype, device=device))
     slots = first[:, None] + xp.arange(count, dtype=first.dtype, device=device)
-    return xp.reshape(xp.take(values, xp.reshape(slots, (-1,))), (n_rows, count))
+    order = _row_order(xp, rows, values)
+    selected = xp.take(order, xp.reshape(slots, (-1,)))
+    return xp.reshape(xp.take(values, selected), (stride, stride, count))
 
 
-def covalent_pair_distances(type_map: list[str]) -> np.ndarray:
-    """Tabulate the fixed covalent distance scale of each ordered pair.
+def contact_separation(
+    distance: Array, edge: Array, inner: float
+) -> tuple[Array, Array]:
+    """Return clamped distances and a mask for the identity region.
 
-    Parameters
-    ----------
-    type_map : list[str]
-        Element symbols of the types.
-
-    Returns
-    -------
-    np.ndarray
-        Edges with shape ``(T + 1, T + 1)`` in Å, in float64: the covalent
-        bond length of every pair of real types, :data:`PADDING_EDGE` on the
-        row and column of the padding type ``T``.
+    Distances and pair-specific edges have the same shape and units in Å.
+    The fraction inner defines where the clamped distance becomes constant.
     """
-    radius = covalent_radii_from_type_map(type_map)
-    ntypes = radius.shape[0]
-    edges = np.full((ntypes + 1, ntypes + 1), PADDING_EDGE, dtype=np.float64)
-    edges[:ntypes, :ntypes] = radius[:, None] + radius[None, :]
-    return edges
-
-
-def contact_pair_index(center_type: Array, neighbor_type: Array, ntypes: int) -> Array:
-    """Flat index ``center * (T + 1) + neighbor`` of every edge's type pair.
-
-    Types outside ``[0, T)``, the padding conventions of the different
-    neighbor graphs, address the padding row.
-
-    Parameters
-    ----------
-    center_type : Array
-        Type of the center atom of every edge, with shape (E,).
-    neighbor_type : Array
-        Type of the neighbor atom of every edge, with shape (E,).
-    ntypes : int
-        Number of real atom types.
-
-    Returns
-    -------
-    Array
-        Pair indices with shape (E,) in int64.
-    """
-    xp = array_api_compat.array_namespace(center_type)
-    stride = ntypes + 1
-
-    def row(types: Array) -> Array:
-        types = xp.astype(types, xp.int64)
-        valid = (types >= 0) & (types < ntypes)
-        return xp.where(valid, types, xp.full_like(types, ntypes))
-
-    return row(center_type) * stride + row(neighbor_type)
+    xp = array_api_compat.array_namespace(distance)
+    width = (1.0 - inner) * edge
+    t = xp.clip((distance - inner * edge) / width, 0.0, 1.0)
+    t2 = t * t
+    # S(t) = 7 t^5 - 14 t^6 + 10 t^7 - 2.5 t^8 in Horner form, S(1) = 1/2.
+    rise = t2 * t2 * t * (7.0 + t * (-14.0 + t * (10.0 - 2.5 * t)))
+    frozen = 0.5 * (1.0 + inner) * edge + width * rise
+    # Both branches agree in value and in four derivatives at the edge, so
+    # the selection keeps the read separation C⁴ there.
+    identity = distance >= edge
+    return xp.where(identity, distance, frozen), identity
 
 
 class ContactClamp(NativeOP):
@@ -194,8 +157,7 @@ class ContactClamp(NativeOP):
         Fraction :math:`a` of the data edge at and below which the read
         separation is frozen, with ``0 < inner < 1``.
     support : int
-        Rank :math:`K`, counted from the smallest, of the distinct per-frame
-        shortest separation of a pair that becomes its data edge, at least one.
+        Number of occupied distance bins needed to set a data edge.
 
     Raises
     ------
@@ -209,7 +171,10 @@ class ContactClamp(NativeOP):
     contacts: Array
 
     def __init__(
-        self, type_map: list[str], inner: float = 0.75, support: int = DEFAULT_SUPPORT
+        self,
+        type_map: list[str],
+        inner: float = DEFAULT_CLAMP,
+        support: int = DEFAULT_SUPPORT,
     ) -> None:
         super().__init__()
         inner = float(inner)
@@ -262,11 +227,56 @@ class ContactClamp(NativeOP):
                 f"the smallest block cutoff {rcut} Å; enlarge `rcut`."
             )
 
-    initial_edges = staticmethod(covalent_pair_distances)
+    @staticmethod
+    def initial_edges(type_map: list[str]) -> np.ndarray:
+        """Tabulate the fixed covalent distance scale of each ordered pair.
+
+        Parameters
+        ----------
+        type_map : list[str]
+            Element symbols of the types.
+
+        Returns
+        -------
+        np.ndarray
+            Edges with shape ``(T + 1, T + 1)`` in Å, in float64: the covalent
+            bond length of every pair of real types, :data:`PADDING_EDGE` on the
+            row and column of the padding type ``T``.
+        """
+        radius = covalent_radii_from_type_map(type_map)
+        ntypes = radius.shape[0]
+        edges = np.full((ntypes + 1, ntypes + 1), PADDING_EDGE, dtype=np.float64)
+        edges[:ntypes, :ntypes] = radius[:, None] + radius[None, :]
+        return edges
 
     def pair_index(self, center_type: Array, neighbor_type: Array) -> Array:
-        """Index the contact record with ordered type pairs."""
-        return contact_pair_index(center_type, neighbor_type, self.ntypes)
+        """Flat index ``center * (T + 1) + neighbor`` of every edge's type pair.
+
+        Types outside ``[0, T)``, the padding conventions of the different
+        neighbor graphs, address the padding row.
+
+        Parameters
+        ----------
+        center_type : Array
+            Type of the center atom of every edge, with shape (E,).
+        neighbor_type : Array
+            Type of the neighbor atom of every edge, with shape (E,).
+
+        Returns
+        -------
+        Array
+            Pair indices with shape (E,) in int64.
+        """
+        xp = array_api_compat.array_namespace(center_type)
+        ntypes = self.ntypes
+        stride = ntypes + 1
+
+        def row(types: Array) -> Array:
+            types = xp.astype(types, xp.int64)
+            valid = (types >= 0) & (types < ntypes)
+            return xp.where(valid, types, xp.full_like(types, ntypes))
+
+        return row(center_type) * stride + row(neighbor_type)
 
     def call(self, distance: Array, center_type: Array, neighbor_type: Array) -> Array:
         """Map pair separations to the separations the learned part reads.
@@ -291,7 +301,7 @@ class ContactClamp(NativeOP):
     def read_with_identity_mask(
         self, distance: Array, center_type: Array, neighbor_type: Array
     ) -> tuple[Array, Array]:
-        """Return the read separation and whether the physical separation is at or above its data edge."""
+        """Return the read separation and the mask of bonds at or above the edge."""
         xp = array_api_compat.array_namespace(distance)
         table = xp_asarray_nodetach(
             xp,
@@ -303,16 +313,7 @@ class ContactClamp(NativeOP):
             xp.reshape(table, (-1,)), self.pair_index(center_type, neighbor_type)
         )
         edge = xp.reshape(edge, distance.shape)
-        width = (1.0 - self.inner) * edge
-        t = xp.clip((distance - self.inner * edge) / width, 0.0, 1.0)
-        t2 = t * t
-        # S(t) = 7 t^5 - 14 t^6 + 10 t^7 - 2.5 t^8 in Horner form, S(1) = 1/2.
-        rise = t2 * t2 * t * (7.0 + t * (-14.0 + t * (10.0 - 2.5 * t)))
-        frozen = 0.5 * (1.0 + self.inner) * edge + width * rise
-        # Both branches agree in value and in four derivatives at the edge, so
-        # the selection keeps the read separation C⁴ there.
-        identity = distance >= edge
-        return xp.where(identity, distance, frozen), identity
+        return contact_separation(distance, edge, self.inner)
 
     def edges_of(self, contacts: Array) -> Array:
         """Data edges of a contact record.
@@ -351,15 +352,7 @@ class ContactClamp(NativeOP):
             The record of all of them with shape ``(T + 1, T + 1, K)``: the
             ``K`` smallest distinct contacts of every pair.
         """
-        xp = array_api_compat.array_namespace(records)
-        stride = self.ntypes + 1
-        values = xp.reshape(records, (-1,))
-        position = xp.arange(
-            values.shape[0], dtype=xp.int64, device=array_api_compat.device(values)
-        )
-        rows = (position // self.support) % (stride * stride)
-        merged = _smallest_distinct(xp, rows, values, stride * stride, self.support)
-        return xp.reshape(merged, (stride, stride, self.support))
+        return _smallest_distinct(records)
 
     def observed(
         self,
@@ -421,15 +414,8 @@ class ContactClamp(NativeOP):
         # The shortest separation of every pair in every frame.
         frame_pair, inverse = xp.unique_inverse(frame * n_pair + pair)
         shortest = -segment_max(-separation, inverse, frame_pair.shape[0])
-        record = xp.reshape(
-            xp_asarray_nodetach(xp, self.contacts, dtype=xp.float64, device=device),
-            (-1,),
-        )
-        position = xp.arange(record.shape[0], dtype=xp.int64, device=device)
-        rows = xp.concat([position // self.support, frame_pair % n_pair])
-        values = xp.concat([record, shortest])
-        contacts = _smallest_distinct(xp, rows, values, n_pair, self.support)
-        return xp.reshape(contacts, (stride, stride, self.support))
+        record = xp_asarray_nodetach(xp, self.contacts, dtype=xp.float64, device=device)
+        return _smallest_distinct(record, (frame_pair % n_pair, shortest))
 
     def observe(
         self,
@@ -439,21 +425,7 @@ class ContactClamp(NativeOP):
         mask: Array,
         frame: Array,
     ) -> None:
-        """Record the contacts of a training batch and update the edges.
-
-        Parameters
-        ----------
-        distance : Array
-            Pair separations of the batch with shape (E,) or (E, 1) in Å.
-        center_type : Array
-            Type of the center atom of every edge, with shape (E,).
-        neighbor_type : Array
-            Type of the neighbor atom of every edge, with shape (E,).
-        mask : Array
-            Whether each edge is a real pair, with shape (E,).
-        frame : Array
-            Training frame of every edge with shape (E,).
-        """
+        """Store the cumulative record from :meth:`observed` and recompute the edges."""
         contacts = self.observed(distance, center_type, neighbor_type, mask, frame)
         set_buffer(self, "contacts", to_numpy_array(contacts))
         set_buffer(self, "edges", to_numpy_array(self.edges_of(contacts)))
@@ -525,6 +497,16 @@ class ContactClamp(NativeOP):
         data.pop("@class", None)
         variables = data.pop("@variables")
         clamp = cls(**data)
-        for name in ("contacts", "edges"):
-            set_buffer(clamp, name, np.asarray(variables[name], dtype=np.float64))
+        clamp._load_variables(variables)
         return clamp
+
+    def _load_variables(self, variables: dict[str, Any]) -> None:
+        """Restore both contact tables for the configured elements and support."""
+        for name in ("edges", "contacts"):
+            shape = tuple(getattr(self, name).shape)
+            if name not in variables or np.shape(variables[name]) != shape:
+                actual = np.shape(variables[name]) if name in variables else None
+                raise ValueError(
+                    f"Expected contact_clamp.{name} with shape {shape}, got {actual}."
+                )
+            set_buffer(self, name, np.asarray(variables[name], dtype=np.float64))

@@ -8,6 +8,7 @@ from __future__ import (
 import os
 import runpy
 import sys
+import tomllib
 import warnings
 from argparse import (
     ArgumentParser,
@@ -61,11 +62,6 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
-
 SUPPORTED_CUDA_SPEC = SpecifierSet(">=12,<14")
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -101,9 +97,8 @@ def parse_bool_env(name: str, default: bool) -> bool:
         return True
     if normalized in _FALSE_VALUES:
         return False
-    raise ValueError(
-        f"Invalid boolean value for {name}={raw!r}; expected one of 0/1/false/true."
-    )
+    accepted = ", ".join(sorted(_TRUE_VALUES | _FALSE_VALUES))
+    raise ValueError(f"Invalid value for {name}: {raw!r}. Expected one of {accepted}.")
 
 
 def validate_cuda_version(cuda_version: str) -> None:
@@ -120,7 +115,12 @@ def validate_cuda_version(cuda_version: str) -> None:
 def read_pyproject() -> dict[str, Any]:
     """Load and cache ``pyproject.toml`` from the project root."""
     with (Path(__file__).resolve().parents[2] / "pyproject.toml").open("rb") as fh:
-        return tomllib.load(fh)
+        project = tomllib.load(fh)
+    required = SpecifierSet(project["project"]["requires-python"])
+    python = ".".join(map(str, sys.version_info[:3]))
+    if python not in required:
+        raise RuntimeError(f"Expected Python {required}, found {python}.")
+    return project
 
 
 def find_torch(overrides: dict[str, str]) -> Path | None:
@@ -151,13 +151,13 @@ def find_torch(overrides: dict[str, str]) -> Path | None:
     return package if (package / "version.py").is_file() else None
 
 
-def resolve_torch(root: Path | None) -> tuple[str, Version | None]:
-    """Return the extension ABI requirement and the selected PyTorch release."""
+def resolve_torch(root: Path | None) -> Version | None:
+    """Identify the PyTorch release selected for native extensions."""
     default = read_pyproject()["tool"]["deepmd_build_backend"]["torch"]
     if root is None:
         version = os.environ.get("PYTORCH_VERSION")
         if not version:
-            return default, None
+            return None
     else:
         # Package replacement can preserve the timestamp and size used to
         # validate bytecode. Read version.py from the selected installation.
@@ -167,8 +167,20 @@ def resolve_torch(root: Path | None) -> tuple[str, Version | None]:
     release = Version(version)
     if not Requirement(default).specifier.contains(release, prereleases=True):
         raise RuntimeError(f"Expected {default}, found torch {version}.")
-    # Prefix matching also accepts CPU and CUDA local versions.
-    return f"torch=={release.base_version}.*", release
+    return release
+
+
+def _torch_requirement(version: Version | None) -> str:
+    # Prefix matching accepts CPU and CUDA local versions of the same release.
+    if version is not None:
+        return f"torch=={version.major}.{version.minor}.{version.micro}.*"
+    return read_pyproject()["tool"]["deepmd_build_backend"]["torch"]
+
+
+def torch_runtime(version: Version | None = None) -> tuple[str, ...]:
+    """Select portable dependencies or pin the ABI used by native extensions."""
+    backend = read_pyproject()["tool"]["deepmd_build_backend"]
+    return _torch_requirement(version), backend["vesin"], backend["vesin-torch"]
 
 
 @dataclass(frozen=True)
@@ -180,7 +192,6 @@ class BuildConfig:
     use_rocm: bool
     build_requires: tuple[str, ...]
     runtime_requires: tuple[str, ...]
-    torch_version: Version | None
 
 
 BuildState = Literal["wheel", "editable", "metadata_wheel", "metadata_editable"]
@@ -190,7 +201,7 @@ def _cmake_defaults() -> dict[str, str]:
     """Set all feature switches when reusing a build tree between wheel builds."""
     variant = os.environ.get("DP_VARIANT", "cpu").strip().lower() or "cpu"
     if variant not in {"cpu", "cuda", "rocm"}:
-        raise RuntimeError(f"Unsupported DP_VARIANT option: {variant!r}")
+        raise RuntimeError(f"Expected DP_VARIANT=cpu, cuda or rocm, got {variant!r}.")
 
     values: dict[str, bool | str] = {
         "BUILD_PY_IF": True,
@@ -256,7 +267,9 @@ def resolve_build_config(
     defaults = _cmake_defaults()
     selected = defaults | overrides
     enable_ipi = _cmake_enabled(selected["ENABLE_IPI"])
-    lammps = bool(selected["LAMMPS_VERSION"] or selected["LAMMPS_SOURCE_ROOT"])
+    lammps = _cmake_enabled(selected["LAMMPS_VERSION"]) or _cmake_enabled(
+        selected["LAMMPS_SOURCE_ROOT"]
+    )
     if _cmake_enabled(selected["DEEPMD_LAMMPS_KOKKOS"]) and not lammps:
         raise RuntimeError(
             "DP_ENABLE_LAMMPS_KOKKOS=1 requires DP_LAMMPS_VERSION or "
@@ -271,8 +284,8 @@ def resolve_build_config(
     pt_root = None
     torch_version = None
     build_requires: list[str] = []
-    runtime_requires: list[str] = []
-    if _cmake_enabled(selected["ENABLE_PYTORCH"]):
+    native_ops = _cmake_enabled(selected["ENABLE_PYTORCH"])
+    if native_ops:
         use_cuda = _cmake_enabled(selected["USE_CUDA_TOOLKIT"])
         if use_cuda and not os.environ.get("CUDA_HOME"):
             warnings.warn(
@@ -282,33 +295,47 @@ def resolve_build_config(
                 stacklevel=2,
             )
         pt_root = find_torch(overrides)
-        requirement, torch_version = resolve_torch(pt_root)
-        runtime_requires.append(requirement)
-        if pt_root is None:
-            if torch_version is not None:
-                # An explicit local version selects a device build from a
-                # package index. Installed wheels may omit this tag in METADATA.
-                build_requires.append(
-                    f"torch=={torch_version}" if torch_version.local else requirement
-                )
-            elif cibuildwheel:
-                build_requires.extend(
-                    read_pyproject()["dependency-groups"]["pin_pytorch_cpu"]
-                )
-            else:
-                # Resolve an ABI supported by the bindings before pinning it.
-                backend = read_pyproject()["tool"]["deepmd_build_backend"]
-                build_requires.extend((requirement, backend["vesin-torch"]))
-        # Repaired wheels load MPI from the host package on Linux and macOS.
-        if cibuildwheel and sys.platform in {"linux", "darwin"}:
-            build_requires.append("mpich")
-            runtime_requires.append("mpich")
+        torch_version = resolve_torch(pt_root)
     elif infer_tag and not _cmake_enabled(build_cpp):
-        settings = settings | {"wheel.platlib": "false"}
+        settings = {"wheel.py-api": "py313", "wheel.platlib": "false"} | settings
+
+    runtime_requires = torch_runtime(torch_version)
+    if native_ops and pt_root is None:
+        if torch_version is not None:
+            # A local version selects a device build from a package index.
+            # Installed wheels may omit this tag in METADATA.
+            build_requires.append(
+                f"torch=={torch_version}"
+                if torch_version.local
+                else _torch_requirement(torch_version)
+            )
+        elif cibuildwheel:
+            build_requires.extend(read_pyproject()["dependency-groups"]["pin_pytorch"])
+        else:
+            # Resolve an ABI supported by the bindings before pinning it.
+            backend = read_pyproject()["tool"]["deepmd_build_backend"]
+            build_requires.extend((backend["torch"], backend["vesin-torch"]))
+    # Repaired wheels load MPI from the host package on Linux and macOS.
+    if native_ops and cibuildwheel and sys.platform in {"linux", "darwin"}:
+        build_requires.append("mpich")
+        runtime_requires += ("mpich",)
 
     defaults["PYTORCH_ROOT"] = str(pt_root) if pt_root else ""
     defaults["DEEPMD_TORCH_VERSION"] = (
         torch_version.base_version if torch_version else ""
+    )
+    # Preload scripts and cache removals can override parsed definitions.
+    # Check the effective targets before building a wheel with this metadata.
+    defaults["DEEPMD_WHEEL_FEATURES"] = ";".join(
+        key
+        for key, enabled in (
+            ("BUILD_PY_IF", True),
+            ("BUILD_CPP_IF", _cmake_enabled(build_cpp)),
+            ("ENABLE_IPI", enable_ipi),
+            ("ENABLE_PYTORCH", native_ops),
+            ("CIBUILDWHEEL", cibuildwheel),
+        )
+        if enabled
     )
     cmake_settings = {f"cmake.define.{key}": val for key, val in defaults.items()}
     return BuildConfig(
@@ -316,8 +343,7 @@ def resolve_build_config(
         enable_ipi=enable_ipi,
         use_rocm=_cmake_enabled(selected["USE_ROCM_TOOLKIT"]),
         build_requires=tuple(build_requires),
-        runtime_requires=tuple(runtime_requires),
-        torch_version=torch_version,
+        runtime_requires=runtime_requires,
     )
 
 

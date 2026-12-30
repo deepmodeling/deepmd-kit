@@ -18,18 +18,18 @@ For GPU training, expose the allocated GPUs and set {envvar}`DEVICE` to `cuda` s
 
 ## Launch on two nodes
 
-Install matching packages on both hosts. Make the input, data and output directory accessible at the same paths. Choose a reachable address for the first node and an available port. For two GPUs per node, replace `node0` with that address and launch the following commands from the shared example root.
+Install matching packages on both hosts and expose two GPUs on each. Use a fresh shared copy of the example, with the same paths to the input, data and outputs on both nodes. Choose a reachable address for the first node and an available port. Replace `node0` with that address and run each command from the shared example root.
 
-On the first node, use rank 0.
+On the first host, use node rank 0.
 
 ```bash
-torchrun --nnodes=2 --node-rank=0 --nproc-per-node=2 --master-addr=node0 --master-port=12321 --no-python dp train quickstart/dpa4c.json
+DEVICE=cuda torchrun --nnodes=2 --node-rank=0 --nproc-per-node=2 --master-addr=node0 --master-port=12321 --no-python dp train quickstart/dpa4c.json
 ```
 
-On the second node, use rank 1.
+On the second host, use node rank 1.
 
 ```bash
-torchrun --nnodes=2 --node-rank=1 --nproc-per-node=2 --master-addr=node0 --master-port=12321 --no-python dp train quickstart/dpa4c.json
+DEVICE=cuda torchrun --nnodes=2 --node-rank=1 --nproc-per-node=2 --master-addr=node0 --master-port=12321 --no-python dp train quickstart/dpa4c.json
 ```
 
 A launcher waits for the other node before training starts. The summary should show four processes in total.
@@ -51,4 +51,6 @@ Use {ref}`training.zero_stage <training/zero_stage>` to divide training state ac
 | 2     | Sharded optimizer state and gradients. Fully Sharded Data Parallel (FSDP2) keeps the gathered parameters through the backward pass.                            |
 | 3     | Sharded optimizer state, gradients and parameters. FSDP2 releases the gathered parameters after the forward pass and gathers them again for the backward pass. |
 
-Set `training.change_bias_after_training` to `false` for all nonzero stages. Stages 2 and 3 require a single task and FSDP2 (PyTorch 2.6 or later). Disable `training.enable_ema`, `training.enable_compile`, `validating.full_validation` and `validating.ema_full_validation` for these stages. Check the selected stage in the startup log when sharding is enabled.
+Set `training.change_bias_after_training` to `false` for all nonzero stages. Check the selected stage in the startup log.
+
+Stages 2 and 3 use FSDP2 and require a single-task input without `model_dict`. Disable `training.enable_ema`, `training.enable_compile`, `validating.full_validation` and `validating.ema_full_validation` for these stages. They also skip sampled validation during training. Run [`dp test`](../test/test.md) on saved checkpoints to evaluate held-out frames.

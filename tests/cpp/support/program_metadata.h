@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-#include "session/archive.h"
+#include "session/layout.h"
 
 namespace deepmd_test {
 

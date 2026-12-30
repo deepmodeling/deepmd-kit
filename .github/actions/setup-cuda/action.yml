@@ -1,5 +1,5 @@
 name: Set up the CUDA test toolchain
-description: Select a toolkit compatible with the CUDA 12 GPU runners.
+description: Install the toolkit selected for the runner GPU and driver.
 runs:
   using: composite
   steps:
@@ -15,7 +15,9 @@ runs:
         wget "https://developer.download.nvidia.com/compute/cuda/repos/${os_name}/x86_64/cuda-keyring_1.1-1_all.deb"
         sudo dpkg -i cuda-keyring_1.1-1_all.deb
         sudo apt-get update
-        sudo apt-get -y install cuda-toolkit-12-9 cudnn9-cuda-12
-        echo "CUDA_HOME=/usr/local/cuda-12.9" >> "$GITHUB_ENV"
-        echo "/usr/local/cuda-12.9/bin" >> "$GITHUB_PATH"
-        echo "LD_LIBRARY_PATH=$MPI_HOME/lib:/usr/local/cuda-12.9/lib64:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+        toolkit=$(tools/ci/cuda_version.sh)
+        cuda="/usr/local/cuda-$toolkit"
+        sudo apt-get -y install "cuda-toolkit-${toolkit/./-}" "cudnn9-cuda-${toolkit%%.*}"
+        echo "CUDA_HOME=$cuda" >> "$GITHUB_ENV"
+        echo "$cuda/bin" >> "$GITHUB_PATH"
+        echo "LD_LIBRARY_PATH=$cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"

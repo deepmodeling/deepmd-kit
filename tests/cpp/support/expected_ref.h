@@ -10,26 +10,10 @@
 
 namespace deepmd_test {
 
-// Loader for sidecar reference files written by
-// `gen_common.write_expected_ref`.
-//
-// File format:
-//   # auto-generated -- do not edit
-//   [case_name_1]
-//   array_name_1 N
-//   v0
-//   v1
-//   ...
-//   array_name_2 M
-//   ...
-//
-//   [case_name_2]
-//   ...
-//
-// Lines beginning with '#' or empty lines are ignored.
+// Read sections written by gen_common.write_expected_ref. Each array
+// header is followed by exactly the declared number of numeric lines.
 class ExpectedRef {
  public:
-  // Parse `path`. Throws std::runtime_error on malformed input.
   void load(const std::string& path) {
     std::ifstream in(path);
     if (!in) {

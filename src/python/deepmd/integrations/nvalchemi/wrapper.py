@@ -9,9 +9,14 @@ import os
 from collections import (
     OrderedDict,
 )
+from numbers import (
+    Integral,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
+    Self,
 )
 from weakref import (
     ref,
@@ -33,15 +38,22 @@ from torch import (
     nn,
 )
 
-from deepmd.dpmodel.atomic_model.inner_potential import (
-    ELEMENT_TO_Z,
-)
 from deepmd.dpmodel.charge_state import (
     validate_charge_state,
     validate_charge_states,
 )
+from deepmd.dpmodel.elements import (
+    PERIODIC_TABLE,
+    atomic_number,
+)
+from deepmd.dpmodel.neighbor.region import (
+    cell_volume,
+)
 from deepmd.execution.runtime.device import (
     resolve_device,
+)
+from deepmd.integrations import (
+    check_type_index,
 )
 
 from .adapter import (
@@ -60,13 +72,23 @@ if TYPE_CHECKING:
     from nvalchemi._typing import (
         ModelOutputs,
     )
-    from typing_extensions import (
-        Self,
-    )
 
+    from deepmd.execution.bindings.models import (
+        BaseModel,
+    )
     from deepmd.infer import (
         DeepPot,
     )
+
+
+# Insertion order is the toolkit's result order.
+_OUTPUT_FIELDS = {
+    "energy": "energy",
+    "magnetic_forces": "force_mag",
+    "magnetic_mask": "mask_mag",
+    "forces": "force",
+    "stress": "virial",
+}
 
 
 class _TensorStamp:
@@ -120,28 +142,38 @@ def _type_table(
     names: list[str], mapping: dict[int, int] | None, device: torch.device
 ) -> torch.Tensor:
     if mapping is None:
-        unknown = [n for n in names if n not in ELEMENT_TO_Z]
+        unknown = [n for n in names if n not in PERIODIC_TABLE]
         if unknown:
             raise ValueError(
                 f"Supply atomic_number_to_type for non-element types {unknown}."
             )
-        mapping = {ELEMENT_TO_Z[n]: i for i, n in enumerate(names)}
-    table = np.full(119, -1, dtype=np.int64)
+        mapping = {atomic_number(n): i for i, n in enumerate(names)}
+    table = np.full(len(PERIODIC_TABLE) + 1, -1, dtype=np.int64)
     for z, index in mapping.items():
-        if not 1 <= z < len(table) or not 0 <= index < len(names):
-            raise ValueError(f"Invalid atomic number or type index: {z} -> {index}")
-        table[z] = index
+        if (
+            not isinstance(z, Integral)
+            or isinstance(z, bool)
+            or not 1 <= z < len(table)
+        ):
+            raise ValueError(
+                f"Expected an integer atomic number in [1, {len(PERIODIC_TABLE)}], got {z!r}."
+            )
+        table[z] = check_type_index(index, len(names))
     return torch.as_tensor(table, dtype=torch.int64, device=device)
 
 
 class DeePMDModelWrapper(nn.Module, BaseModelMixin):
     """Evaluate a potential with full neighborhoods on packed nvalchemi batches.
 
+    On a GPU, update atomic numbers, charges and spin multiplicities with
+    PyTorch operations or replace the tensor after an external write. The
+    wrapper reuses the mapping while the tensor and its version are unchanged.
+
     Parameters
     ----------
     model
-        An in-memory model, a registered name or a model file. Portable
-        records use the PyTorch execution path for packed device inputs.
+        Pass a DeePMD PyTorch model, a PyTorch-backed DeepPot, a registered
+        name or a model path. Portable files use PyTorch for packed inputs.
         A PyTorch-backed DeepPot shares its current device, head and
         weights. Its owner manages its lifetime. Use it serially with this
         wrapper, and close it after the wrapper.
@@ -150,19 +182,19 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         Device changes preserve the loaded potential even if the source file
         changes. An existing ``.pt2`` package requires its compiled device type.
     head
-        Branch of a multi-task checkpoint.
+        Select a task by name or alias, or use 0 for the first branch.
     freeze
-        Compile an eligible checkpoint or live model to a single-domain
-        ``.pt2`` for repeated inference, by default False. For on-disk
-        checkpoints, each call publishes a copy as
-        ``<checkpoint-stem>-nvalchemi_single.pt2`` beside the checkpoint while
-        retaining a private artifact for the wrapper's lifetime. Supported
-        DPA4C models are compressed automatically. When False, direct ``.pt``
-        checkpoint inference logs a warning.
+        Export an eligible model for repeated single-domain inference.
+        For checkpoints and portable model files, ``freeze=True`` writes
+        ``<stem>-nvalchemi_single.pt2`` next to the source and replaces any
+        previous copy. The wrapper keeps a private copy until it is closed.
+        A live model produces only the private copy. Supported DPA4C
+        models are compressed automatically. The default, False, skips
+        export and logs a warning for eligible ``.pt`` checkpoints.
     compute_stress
         Include tensile-positive Cauchy stress in the active outputs.
     neighbor_skin
-        Additional candidate distance in angstrom.
+        Additional candidate distance in ångströms.
     atomic_number_to_type
         Mapping from atomic numbers to zero-based model type indices.
     default_charge_spin
@@ -175,10 +207,10 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
 
     def __init__(
         self,
-        model: nn.Module | str | os.PathLike[str] | DeepPot,
+        model: BaseModel | str | os.PathLike[str] | DeepPot,
         *,
         device: str | torch.device | None = None,
-        head: str | int | None = None,
+        head: str | Literal[0] | None = None,
         freeze: bool = False,
         compute_stress: bool = False,
         neighbor_skin: float = 0.0,
@@ -210,24 +242,28 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         self.aparam_key = aparam_key
         if default_fparam is None:
             default_fparam = self.adapter.default_fparam
-        for name, value in (("fparam", default_fparam), ("aparam", default_aparam)):
+        for name, value in (
+            ("_default_fparam", default_fparam),
+            ("_default_aparam", default_aparam),
+        ):
             tensor = (
                 None
                 if value is None
                 else torch.as_tensor(value, device=self.device, dtype=torch.float64)
             )
-            self.register_buffer(f"_default_{name}", tensor, persistent=False)
+            self.register_buffer(name, tensor, persistent=False)
         self._default_state = self.adapter.charge_default
         if default_charge_spin is not None:
             if not self.adapter.condition_width:
                 raise ValueError("This model has no charge/spin conditioning.")
             self._default_state = tuple(validate_charge_state(default_charge_spin))
         self._clear_metadata()
-        outputs = {"energy", "forces", "stress"}
-        required = set()
-        if self.adapter.has_spin:
-            outputs.update(("magnetic_forces", "magnetic_mask"))
-            required.add("magnetic_moments")
+        outputs = {
+            name
+            for name, field in _OUTPUT_FIELDS.items()
+            if self.adapter.has_spin or field not in {"force_mag", "mask_mag"}
+        }
+        required = {"magnetic_moments"} if self.adapter.has_spin else set()
         active = outputs.copy()
         if not compute_stress:
             active.remove("stress")
@@ -305,8 +341,15 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         mapped = self._lut[z.clamp(0, len(self._lut) - 1)]
         invalid = (z < 1) | (z >= len(self._lut)) | (mapped < 0)
         if invalid.any().item():
+            unknown = z[invalid].unique().tolist()
+            out_of_range = [v for v in unknown if not 1 <= v < len(self._lut)]
+            if out_of_range:
+                raise ValueError(
+                    f"Atomic numbers must be in [1, {len(PERIODIC_TABLE)}], got {out_of_range}."
+                )
             raise ValueError(
-                f"Unknown atomic numbers {z[invalid].unique().tolist()}. Specify atomic_number_to_type."
+                f"No model types for atomic numbers {unknown}. "
+                "Specify atomic_number_to_type."
             )
         self._types = mapped
         self._species_stamp = _TensorStamp(n, numbers)
@@ -349,13 +392,17 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         return states
 
     def _parameters_for(
-        self, batch: Batch, name: str, length: int
+        self,
+        batch: Batch,
+        key: str,
+        default: torch.Tensor | None,
+        *,
+        width: int,
+        length: int,
     ) -> torch.Tensor | None:
-        key = getattr(self, f"{name}_key")
         value = _field(batch, key, length)
         if value is None:
-            value = getattr(self, f"_default_{name}")
-        width = getattr(self.adapter, f"dim_{name}")
+            value = default
         if value is None:
             if width:
                 raise ValueError(f"{key} is required by this model")
@@ -369,9 +416,9 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
 
     def adapt_input(self, data: AtomicData | Batch, **kwargs: Any) -> GraphBatch:
         """Translate the toolkit's MATRIX layout without rebuilding neighbors."""
-        return self._pack(data, frozenset(self.output_data()))
+        return self._pack(data, self.output_data())
 
-    def _pack(self, data: AtomicData | Batch, active: frozenset[str]) -> GraphBatch:
+    def _pack(self, data: AtomicData | Batch, active: set[str]) -> GraphBatch:
         batch = Batch.from_data_list([data]) if isinstance(data, AtomicData) else data
         # The graph assignment covers live atoms even when storage has spare rows.
         batch_idx = batch.batch_idx
@@ -399,9 +446,9 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         # the batch. Only a matching layout can describe the current images.
         if shifts is not None and shifts.shape != (*matrix.shape, 3):
             shifts = None
-        # A cell defaults to full periodicity. Read device flags only when
-        # an occupied matrix lacks the information needed to resolve images.
-        if matrix.numel() and (cell is None or shifts is None):
+        # A periodic frame needs its lattice even when it has no neighbors.
+        # Read device flags only to decide whether a missing field is required.
+        if cell is None or (matrix.numel() and shifts is None):
             periodic = cell is not None if pbc is None else pbc.any().item()
             if periodic:
                 raise ValueError(
@@ -422,22 +469,40 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
                     f"magnetic_moments must be a tensor with shape ({batch.positions.shape[0]}, 3) on {self.device}."
                 )
             moments = moments[:n]
+        fparam = aparam = None
+        if active:
+            fparam = self._parameters_for(
+                batch,
+                self.fparam_key,
+                self._default_fparam,
+                width=self.adapter.dim_fparam,
+                length=nf,
+            )
+            aparam = self._parameters_for(
+                batch,
+                self.aparam_key,
+                self._default_aparam,
+                width=self.adapter.dim_aparam,
+                length=n,
+            )
         return GraphBatch(
-            positions,
-            self._atom_types(batch.atomic_numbers, n),
-            batch_idx,
-            _prefix(batch.batch_ptr, nf + 1),
-            matrix,
-            counts,
-            shifts,
-            cell,
-            pbc,
-            self._charge_spin(batch, nf),
-            self._parameters_for(batch, "fparam", nf),
-            self._parameters_for(batch, "aparam", n),
-            moments,
+            positions=positions,
+            types=self._atom_types(batch.atomic_numbers, n),
+            batch_idx=batch_idx,
+            ptr=_prefix(batch.batch_ptr, nf + 1),
+            matrix=matrix,
+            counts=counts,
+            shifts=shifts,
+            cell=cell,
+            pbc=pbc,
+            charge_spin=self._charge_spin(batch, nf),
+            fparam=fparam,
+            aparam=aparam,
+            moments=moments,
             transient_neighbors=isinstance(data, AtomicData),
-            active_outputs=active,
+            active_outputs=tuple(
+                field for name, field in _OUTPUT_FIELDS.items() if name in active
+            ),
         )
 
     @torch.no_grad()
@@ -446,32 +511,30 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
     ) -> ModelOutputs:
         """Return energies, forces and symmetric tensile stress in the input dtype."""
         dtype = data.positions.dtype
-        active = data.active_outputs
         result = OrderedDict()
-        if "energy" in active:
-            result["energy"] = model_output["energy"].reshape(data.frames, 1).to(dtype)
-        if "magnetic_forces" in active:
-            result["magnetic_forces"] = (
-                model_output["force_mag"].reshape(-1, 3).to(dtype)
-            )
-        if "magnetic_mask" in active:
-            result["magnetic_mask"] = model_output["mask_mag"].reshape(-1)
-        if "forces" in active:
-            result["forces"] = model_output["force"].reshape(-1, 3).to(dtype)
-        if "stress" in active:
-            w = model_output["virial"].reshape(-1, 3, 3)
-            a, b, c = data.cell.double().unbind(dim=1)
-            volume = (a * torch.linalg.cross(b, c)).sum(-1).abs().view(-1, 1, 1)
-            stress = -0.5 * (w + w.transpose(-1, -2)) / volume
-            if data.pbc is not None:
-                stress = torch.where(
-                    data.pbc.reshape(-1, 3).any(1)[:, None, None], stress, 0.0
-                )
-            result["stress"] = stress.to(dtype)
+        for name, field in _OUTPUT_FIELDS.items():
+            if field not in data.active_outputs:
+                continue
+            value = model_output[field]
+            if field == "mask_mag":
+                result[name] = value.reshape(-1).bool()
+                continue
+            if field == "energy":
+                value = value.reshape(data.frames, 1)
+            elif field == "virial":
+                virial = value.reshape(-1, 3, 3)
+                volume = cell_volume(data.cell.double()).view(-1, 1, 1)
+                value = -0.5 * (virial + virial.transpose(-1, -2)) / volume
+                if data.pbc is not None:
+                    periodic = data.pbc.reshape(-1, 3).any(1)
+                    value = torch.where(periodic[:, None, None], value, 0.0)
+            else:
+                value = value.reshape(-1, 3)
+            result[name] = value.to(dtype)
         return result
 
     def forward(self, data: AtomicData | Batch, **kwargs: Any) -> ModelOutputs:
-        active = frozenset(self.output_data())
+        active = self.output_data()
         if not active:
             return OrderedDict()
         batch = self._pack(data, active)
@@ -487,7 +550,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         self, data: AtomicData | Batch, **kwargs: Any
     ) -> AtomicData | Batch:
         """Write descriptor vectors and their sums over atoms to the batch."""
-        batch = self._pack(data, frozenset())
+        batch = self._pack(data, set())
         nodes = self.adapter.embeddings(batch)
         sums = nodes.new_zeros((batch.frames, nodes.shape[1])).index_add_(
             0, batch.batch_idx.long(), nodes

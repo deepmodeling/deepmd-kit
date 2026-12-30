@@ -89,8 +89,11 @@ def test_model_precision_and_roundtrip(external: bool, precision: str) -> None:
             assert single[key] is None and restored[key] is None
             continue
         assert value.dtype == (np.int32 if key == "mask" else np.float64)
-        expected_dtype = np.float64 if key in {"energy", "virial"} else np.float32
-        assert single[key].dtype == expected_dtype
+        if key == "mask":
+            assert single[key].dtype == np.int32
+        else:
+            expected_dtype = np.float64 if key in {"energy", "virial"} else np.float32
+            assert single[key].dtype == expected_dtype
         np.testing.assert_allclose(single[key], value)
         np.testing.assert_allclose(restored[key], value)
 

@@ -11,47 +11,39 @@ using namespace LAMMPS_NS;
 
 PairDeepMD::PairDeepMD(LAMMPS* lmp) : PairModelHost(lmp, ModelStyle::DeepMD) {}
 
-double PairDeepMD::eval_energy_with_fparam(
-    const std::vector<double>& fparam_override) {
+double PairDeepMD::fparam_energy_difference(double upper, double lower) {
   if (!ensemble.empty()) {
     error->all(FLERR,
-               "deepmd/fparam/dedn currently supports single-model pair_style "
-               "only");
-  }
-  if (fparam_override.size() != static_cast<std::size_t>(dim_fparam)) {
-    error->all(FLERR, "fparam override has the wrong dimension");
+               "compute deepmd/fparam/dedn requires one model in pair_style "
+               "deepmd.");
   }
   if (!list) {
     error->all(FLERR,
                "deepmd/fparam/dedn requires an available pair neighbor list");
   }
-  const auto atomic = step_parameters(true);
-  HostModelFrame frame(lmp, list, type_idx_map, dist_unit_cvt_factor,
-                       long_range);
-  const int age =
-      frame.update(*primary, ensemble, global_atoms, model_deviation);
+  // A partial derivative holds positions and all atomic conditions fixed.
+  auto params = step_parameters({upper});
+  auto frame = host_frame();
   HostModelFrame::Output out;
-  try {
-    frame.evaluate(*primary, out, {nullptr, nullptr}, age, fparam_override,
-                   atomic);
-  } catch (deepmd_compat::deepmd_exception& e) {
-    error->one(FLERR, e.what());
-  }
-  return scale[1][1] * out.energy * ener_unit_cvt_factor;
-}
-
-deepmd_compat::InputNlist PairDeepMD::make_comm_nlist() {
-  return BrickNeighborList::make<deepmd_compat::InputNlist>(comm, error, &world,
-                                                            nullptr);
+  evaluate_host(frame, params, out, {nullptr, nullptr}, false);
+  const double plus = out.energy;
+  params.frame[0] = lower;
+  evaluate_host(frame, params, out, {nullptr, nullptr}, false);
+  return (plus - out.energy) * scale[1][1] * ener_unit_cvt_factor;
 }
 
 void PairDeepMD::init_style() {
   PairModelHost::init_style();
-  if (!kokkosable && atom->sp_flag) {
+  if (atom->sp_flag) {
     error->all(
         FLERR,
-        "Pair style 'deepmd' does not support spin atoms, please use pair "
-        "style 'deepspin' instead.");
+        kokkosable
+            ? "Pair style deepmd/kk does not support spin atoms. Use "
+              "dpa4spin/kk or dpa4spin for native-spin models, or deepspin "
+              "for virtual-site spin models."
+            : "Pair style deepmd does not support spin atoms. Use deepspin "
+              "for virtual-site spin models or dpa4spin for native-spin "
+              "models.");
   }
   // A long-range module sums over every pair of atoms of a non-periodic
   // system, or over the images of the cell of a system periodic in every
@@ -66,9 +58,8 @@ void PairDeepMD::init_style() {
       domain->xperiodic + domain->yperiodic + domain->zperiodic;
   if (long_range && periodic_dimensions != 0 && periodic_dimensions != 3) {
     error->all(FLERR,
-               "pair style deepmd: a model with a long-range module evaluates "
-               "a system periodic in every dimension or in none; use p in "
-               "every dimension, or f, s or m in every dimension.");
+               "Long-range models require p on all three axes or a "
+               "nonperiodic boundary (f, s or m) on each axis.");
   }
   // A non-periodic system reaches an ensemble that holds a long-range module
   // without a cell, which only models with such a module accept.
@@ -76,9 +67,7 @@ void PairDeepMD::init_style() {
       !(primary->has_long_range() &&
         std::all_of(ensemble.begin(), ensemble.end(), has_long_range))) {
     error->all(FLERR,
-               "pair style deepmd: an ensemble that holds a model with a "
-               "long-range module evaluates a non-periodic system only when "
-               "every model carries one; use models with long-range modules "
-               "throughout, or a periodic system.");
+               "For a nonperiodic system, use long-range interactions in "
+               "every ensemble model or in none.");
   }
 }

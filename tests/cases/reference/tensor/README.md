@@ -21,7 +21,7 @@ Coordinates and cell rows are in Å. Add one leading frame axis for batched call
 | `virial`                         | (3, 9)                   | Negative deformation derivative of each global dipole component           |
 | `atom_virial`, `extended_virial` | (3, 6, 9), (3, 11, 9)    | Atomic contributions to the virial in the same matrix order               |
 
-For `DeepTensor.eval_full(atomic=True)`, compare `global_dipole`, `force`, `virial`, `dipole` and `atom_virial` in that order. The derivative arrays here follow the public component-first layout. Swap the model's site and component axes before comparison. A reshape alone, as in the reference revision's scripted-model wrapper, interleaves the components of different atoms. Sum extended derivatives by `mapping` to recover local derivatives. The atomic virials sum to `virial`.
+For `DeepTensor.eval_full(atomic=True)`, compare `global_dipole`, `force`, `virial`, `dipole` and `atom_virial` in that order. The derivative arrays here follow the public component-first layout. Swap the site and component axes of the model's derivative arrays before comparison. Reshaping alone interleaves components from different atoms. Sum extended derivatives by `mapping` to recover local derivatives. The atomic virials sum to `virial`.
 
 For a deformation matrix F, transform both coordinates and cell rows by right multiplication with Fᵀ. The virial entry at row i, column j is the negative derivative with respect to Fᵢⱼ at the identity. Central differences of all coordinates and deformation entries with steps `1e-5` and `5e-6` check the sign and axis order. Use Å for coordinate steps and dimensionless increments for deformation.
 

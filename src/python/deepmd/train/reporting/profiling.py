@@ -12,19 +12,8 @@ from dataclasses import (
 from pathlib import (
     Path,
 )
-from typing import (
-    TYPE_CHECKING,
-)
 
 import torch
-
-if TYPE_CHECKING:
-    from deepmd.train.progress.storage import (
-        CheckpointStore,
-    )
-    from deepmd.train.reporting.selection import (
-        FullValidator,
-    )
 
 
 def _trace_is_closed(path: Path) -> bool:
@@ -70,48 +59,22 @@ class TraceOutput:
         )
         return cls(profile_file, profile_log_dir, rank, world_size)
 
-    @property
-    def destination(self) -> Path | None:
-        """Return the effective Chrome trace path for this rank."""
+    def _destination(self, rank: int) -> Path:
+        """Apply the rank suffix immediately before the trace extension."""
         path = self.profile_file
-        if path is not None and self.world_size > 1:
+        assert path is not None
+        if self.world_size > 1:
             suffix = ".json.gz" if path.name.endswith(".json.gz") else path.suffix
             path = path.with_name(
-                f"{path.name.removesuffix(suffix)}.rank{self.rank}{suffix}"
+                f"{path.name.removesuffix(suffix)}.rank{rank}{suffix}"
             )
         return path
 
-    def check_paths(
-        self,
-        *outputs: Path | None,
-        stores: tuple[CheckpointStore, ...] = (),
-        validators: tuple[FullValidator | None, ...] = (),
-    ) -> None:
-        """Reject paths shared with a training artifact or numbered checkpoint."""
-        target = self.destination
-        if target is None:
-            return
-        path = target.resolve()
-        files = [output for output in outputs if output is not None]
-        for store in stores:
-            files.append(store.alias)
-            if store.pointer_file is not None:
-                files.append(store.pointer_file)
-            if store.holds(path):
-                raise ValueError(f"profiling_file conflicts with checkpoint {target}")
-        for validator in validators:
-            if validator is None:
-                continue
-            files.append(validator.full_val_file)
-            if (
-                path.parent == validator.checkpoint_dir.resolve()
-                and validator.best_checkpoint_pattern.fullmatch(path.name)
-            ):
-                raise ValueError(
-                    f"profiling_file conflicts with best checkpoint {target}"
-                )
-        if any(path == output.resolve() for output in files):
-            raise ValueError(f"profiling_file conflicts with training output {target}")
+    def destinations(self) -> list[Path]:
+        """Resolve all rank-specific traces for the run's path check."""
+        if self.profile_file is None:
+            return []
+        return [self._destination(rank) for rank in range(self.world_size)]
 
     def create_profiler(
         self, steps: int, *, device: torch.device
@@ -139,7 +102,7 @@ class TraceOutput:
         import shutil
         import tempfile
 
-        path = self.destination
+        path = self._destination(self.rank) if self.profile_file is not None else None
         event = None
         if self.profile_log_dir is not None:
             self.profile_log_dir.mkdir(parents=True, exist_ok=True)

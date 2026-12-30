@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import dataclasses
-from typing import (
-    TypeVar,
-)
 
 import numpy as np
 import torch
@@ -13,6 +10,9 @@ from deepmd.dpmodel.model.base_model import (
 from deepmd.dpmodel.model.ener_model import EnergyModel as DPEnergyModel
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     format_nlist,
@@ -42,8 +42,6 @@ from deepmd.execution.runtime.precision import (
 from ....cases.seed import (
     GLOBAL_SEED,
 )
-
-_Array = TypeVar("_Array", np.ndarray, torch.Tensor)
 
 
 def _energy_model(
@@ -99,12 +97,12 @@ def _energy_derivatives(
     return _image_derivatives(atomic, centers, points, delta, owners, shape)
 
 
-def _slot_inputs(
+def _slot_inputs[Array: (np.ndarray, torch.Tensor)](
     reference: DPEnergyModel | EnergyModel,
-    positions: _Array,
-    types: _Array,
-    cell: _Array | None = None,
-) -> tuple[_Array, _Array, _Array, _Array]:
+    positions: Array,
+    types: Array,
+    cell: Array | None = None,
+) -> tuple[Array, Array, Array, Array]:
     """Build explicit periodic images and apply the mixed cap before species quotas."""
     image, species, neighbors, mapping = DefaultNeighborList().build(
         positions,
@@ -234,7 +232,7 @@ def _assert_bounded_physics(
     charge_spin: torch.Tensor | None = None,
     *,
     prepared_batch: BatchGraph | None = None,
-) -> None:
+) -> dict[str, torch.Tensor]:
     """Check selected features and energies against NumPy and derivatives by image."""
     assert model_uses_bounded_neighbors(model)
     tol = {"rtol": 1e-12, "atol": 1e-12}
@@ -258,6 +256,7 @@ def _assert_bounded_physics(
         expected = torch.as_tensor(values, device=coord.device)
         torch.testing.assert_close(prediction[key], expected, **tol)
     _assert_derivatives(model, prediction, coord, atype, box, charge_spin)
+    return prediction
 
 
 def _weighted_virial(atom_virial: torch.Tensor) -> torch.Tensor:
@@ -276,16 +275,12 @@ def _assert_derivatives(
     box: torch.Tensor | None = None,
     charge_spin: torch.Tensor | None = None,
 ) -> None:
-    """Check image forces and virials, their parameter gradients and table use."""
+    """Check image forces, virials and their parameter gradients."""
     tol = {"rtol": 1e-12, "atol": 1e-12}
     batch = build_batch_graph(model, "dense", coord, atype, box, None)
-
-    def check(output: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        reference = _energy_derivatives(model, batch, atype.shape, charge_spin)
-        for key, value in reference.items():
-            torch.testing.assert_close(output[key], value, **tol)
-        return reference
-
+    reference = _energy_derivatives(model, batch, atype.shape, charge_spin)
+    for key, value in reference.items():
+        torch.testing.assert_close(prediction[key], value, **tol)
     parameters = tuple(p for p in model.parameters() if p.requires_grad)
 
     def gradients(
@@ -303,17 +298,22 @@ def _assert_derivatives(
             ),
         }
 
-    expected = gradients(check(prediction))
+    expected = gradients(reference)
     for field, grads in expected.items():
         assert any(g is not None and g.any() for g in grads), field
     torch.testing.assert_close(gradients(prediction), expected, **tol)
 
-    # Interpolation can agree with the original network even if a table
-    # is bypassed. Vary each geometry and type table independently.
-    descriptor = model.atomic_model.descriptor
-    if not getattr(descriptor, "compress", False):
-        return
-    for key, target in _slot_prediction(model, coord, atype, box).items():
+
+def _assert_compressed_physics(
+    model: EnergyModel, coord: torch.Tensor, atype: torch.Tensor
+) -> None:
+    """Verify spline derivatives and sensitivity to each stored interpolation table."""
+    tol = {"rtol": 1e-12, "atol": 1e-12}
+    descriptor = model.get_descriptor()
+    assert descriptor.compress
+    prediction = _assert_bounded_physics(model, coord, atype)
+    batch = build_batch_graph(model, "dense", coord, atype, None, None)
+    for key, target in _slot_prediction(model, coord, atype).items():
         torch.testing.assert_close(prediction[key], target, **tol)
     tables = [t for t in getattr(descriptor, "compress_data", ()) if t.numel()]
     if getattr(descriptor, "type_embd_data", None) is not None:
@@ -321,10 +321,65 @@ def _assert_derivatives(
     assert tables
     for table in tables:
         saved = table.clone()
-        table.add_(0.25)
-        changed = model(
-            coord, atype, box=box, charge_spin=charge_spin, do_atomic_virial=True
+        try:
+            table.add_(0.25)
+            changed = model(coord, atype, do_atomic_virial=True)
+            reference = _energy_derivatives(model, batch, atype.shape, None)
+            for key, value in reference.items():
+                torch.testing.assert_close(changed[key], value, **tol)
+            assert not torch.allclose(changed["energy"], prediction["energy"], **tol)
+        finally:
+            table.copy_(saved)
+
+
+def _set_slot_statistics(descriptor: torch.nn.Module) -> None:
+    """Assign distinct means and scales to each slot of a multi-stage descriptor."""
+    means, scales = descriptor.get_stat_mean_and_stddev()
+    for mean, scale in zip(means, scales, strict=True):
+        values = torch.linspace(
+            0.05, 0.2, mean.numel(), dtype=mean.dtype, device=mean.device
         )
-        check(changed)
-        table.copy_(saved)
-        assert not torch.allclose(changed["energy"], prediction["energy"], **tol)
+        mean.copy_(values.reshape_as(mean))
+        scale.add_(mean)
+
+
+def _assert_full_neighbors(
+    model: EnergyModel,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor,
+    prediction: dict[str, torch.Tensor],
+) -> NeighborGraph:
+    """Enumerate periodic images independently and differentiate their energy."""
+    assert coord.shape[0] == 1
+    cell = box.reshape(3, 3)
+    # The reciprocal basis bounds the lattice shifts for wrapped positions.
+    extent = torch.ceil(model.get_rcut() * torch.linalg.norm(cell.inverse(), dim=0))
+    shifts = (
+        torch.cartesian_prod(
+            *(torch.arange(-n, n + 1, device=coord.device) for n in extent.tolist())
+        ).to(coord)
+        @ cell
+    )
+    positions = coord[0].detach().requires_grad_()
+    images = positions[None] + shifts[:, None]
+    vectors = images[None] - positions[:, None, None]
+    distance = vectors.norm(dim=-1)
+    dst, shift, src = torch.where((distance > 0) & (distance <= model.get_rcut()))
+    graph = NeighborGraph(
+        n_node=atype.new_tensor([len(positions)]),
+        edge_index=torch.stack((src, dst)),
+        edge_vec=vectors[dst, shift, src],
+        edge_mask=torch.ones_like(dst, dtype=torch.bool),
+    )
+    inputs = GraphInputs(graph, atype.flatten())
+    atomic = inputs.evaluate(model, {}, request=frozenset({"atom_energy"}))[
+        "atom_energy"
+    ]
+    energy = atomic.sum()
+    force = -torch.autograd.grad(energy, positions)[0]
+    torch.testing.assert_close(
+        prediction["energy"].squeeze(), energy, rtol=1e-10, atol=1e-10
+    )
+    torch.testing.assert_close(prediction["force"][0], force, rtol=1e-10, atol=1e-10)
+    return graph

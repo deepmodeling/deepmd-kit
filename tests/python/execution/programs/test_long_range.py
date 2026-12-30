@@ -17,9 +17,7 @@ from deepmd.execution.geometry.batch import (
 )
 from deepmd.execution.graph import (
     GraphInputs,
-)
-from deepmd.execution.programs import (
-    capabilities,
+    forward_graph,
 )
 from deepmd.execution.programs.executor import (
     ModelExecutor,
@@ -31,21 +29,18 @@ from deepmd.execution.runtime import (
     env,
 )
 
+from ....cases.data.long_range import (
+    _periodic_case,
+)
 from ....cases.models.long_range import (
     _config,
-    _periodic_model,
-)
-from ...models.long_range.reference import (
-    _periodic_case,
 )
 from ...support.long_range import (
     _batch,
     _model,
+    _periodic_model,
     _tensor,
     _vacuum_model,
-)
-from .compile_utils import (
-    REQUIRES_SUPPORTED_COMPILE,
 )
 
 
@@ -64,15 +59,15 @@ def test_owned_frames_across_domains() -> None:
             check_owned_frames(n_node, n_local, communicator)
 
 
-def test_graph_lower_rejects_halo_nodes() -> None:
-    """Halo nodes invalidate a direct sum and receive no periodic cell virial."""
+def test_direct_sum_ownership_and_periodic_virial() -> None:
+    """Direct sums reject halo nodes. Periodic virials exclude halo and padding rows."""
     import dataclasses
 
     from deepmd.execution.neighbor.graph_builder import (
         build_neighbor_graph_for_method,
     )
 
-    model = _periodic_model("les", "pme", constraint=None, pme_spacing=1.0)
+    model = _periodic_model("les", constraint=None, kspace_tolerance=0.9)
     coord = _tensor(np.array([[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [8.0, 0.0, 0.0]]]))
     atype = _tensor(np.array([[0, 0, 1]]), torch.int64)
     graph = build_neighbor_graph_for_method(
@@ -80,6 +75,7 @@ def test_graph_lower_rejects_halo_nodes() -> None:
     )
 
     def lower(
+        model: torch.nn.Module,
         positions: torch.Tensor,
         types: torch.Tensor,
         n_local: torch.Tensor,
@@ -96,14 +92,24 @@ def test_graph_lower_rejects_halo_nodes() -> None:
             do_atomic_virial=True,
         )
 
-    lower(coord[0], atype[0], graph.n_node)
+    lower(model, coord[0], atype[0], graph.n_node)
     with pytest.raises(ValueError, match="n_local == n_node"):
-        lower(coord[0], atype[0], graph.n_node - 1)
+        lower(model, coord[0], atype[0], graph.n_node - 1)
+
+    # The atom at x = 8 Å is an image of atom 0. The first reciprocal
+    # lattice vector (π/4 Å⁻¹) exceeds the LES cutoff (0.52 Å⁻¹).
+    box = _tensor(8.0 * np.eye(3)[None])
+    owned = graph.n_node - 1
+    reference = lower(model, coord[0, :2], atype[0, :2], owned, box)
+    halo = lower(model, coord[0], atype[0, [0, 1, 0]], owned, box)
+    torch.testing.assert_close(halo["energy_redu"], reference["energy_redu"])
 
     # The same isolated atoms with a virtual owned node and a halo image.
+    pme = _periodic_model("les", "pme", constraint=None, pme_spacing=1.0)
     box = _tensor(16.0 * np.eye(3)[None])
-    reference = lower(coord[0], atype[0], graph.n_node, box)
+    reference = lower(pme, coord[0], atype[0], graph.n_node, box)
     padded = lower(
+        pme,
         torch.cat((coord[0], coord.new_full((2, 3), torch.nan))),
         torch.cat((atype[0], atype.new_tensor([-1, 0]))),
         graph.n_node + 1,
@@ -168,9 +174,7 @@ def test_coordinate_evaluation_matches_pair_graph(
     leaf_descriptor = descriptor.clone().requires_grad_(True)
     leaf_coord = coord.clone().requires_grad_(True)
     pairs = build_pair_graph(leaf_coord, n_node, atype, node_mask)
-    expected = long_range.call_graph(
-        leaf_descriptor, atype, node_mask, n_node, {ALL_PAIRS: pairs}
-    )
+    expected = long_range(leaf_descriptor, atype, node_mask, n_node, {ALL_PAIRS: pairs})
     expected_descriptor_gradient, expected_coord_gradient = torch.autograd.grad(
         expected.sum(), (leaf_descriptor, leaf_coord)
     )
@@ -215,7 +219,6 @@ def test_trace_samples_give_every_axis_its_own_length(grid_mode: str) -> None:
     assert not {2, 3} & set(sizes), lengths
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_compiled_matches_eager() -> None:
     """The compiled graph lower evaluates the complete model, train and eval.
 
@@ -235,7 +238,7 @@ def test_compiled_matches_eager() -> None:
     for training in (True, False):
         model.train(training)
         reference = model(coord, atype)
-        result = compiled(coord, atype)
+        result = forward_graph(model, coord, atype, executor=compiled)
         assert result["energy"].requires_grad == training
         torch.testing.assert_close(result["energy"], reference["energy"])
         torch.testing.assert_close(result["force"], reference["force"])
@@ -250,13 +253,12 @@ def test_compiled_matches_eager() -> None:
     compiled.discard_training_graph()
     assert len(compiled._graphs) == 1
     model.atomic_model.set_out_bias(model.atomic_model.out_bias + 1.0)
-    shifted = compiled(coord, atype)
+    shifted = forward_graph(model, coord, atype, executor=compiled)
     delta = (atype >= 0).sum(dim=1, keepdim=True)
     torch.testing.assert_close(shifted["energy"], result["energy"] + delta)
     torch.testing.assert_close(shifted["force"], result["force"])
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_compiled_long_range_partial_derivatives() -> None:
     """One graph differentiates the live parameters and all node features across sizes."""
     from deepmd.execution.geometry.topology import (
@@ -272,9 +274,12 @@ def test_compiled_long_range_partial_derivatives() -> None:
     model = _model("sog").train()
     learned = model.atomic_model
     parameters = tuple(learned.long_range.parameters())
-    compiler = CompiledRegion(model)
+    compiler = CompiledRegion()
     coord, atype = _batch()
-    for positions in (coord[:1], coord):
+    for step, positions in enumerate((coord[:1], coord)):
+        if step:
+            with torch.no_grad():
+                parameters[0].add_(0.1)
         size = positions.shape[0]
         graph, types, index = build_batch_graph(
             model, "dense", positions, atype[:size], None, None
@@ -319,8 +324,6 @@ def test_compiled_long_range_partial_derivatives() -> None:
             p is q
             for p, q in zip(parameters, learned.long_range.parameters(), strict=True)
         )
-        with torch.no_grad():
-            parameters[0].add_(0.1)
     assert len(compiler._graphs) == 1
 
 
@@ -333,7 +336,7 @@ def _assert_periodic_training(
 ) -> None:
     """Compare periodic predictions and long-range gradients of a joint loss."""
     reference = model(coord, atype, box=box)
-    out = runner(coord, atype, box=box)
+    out = forward_graph(model, coord, atype, box=box, executor=runner)
     for key in ("energy", "force", "virial"):
         torch.testing.assert_close(out[key], reference[key], rtol=1e-6, atol=1e-8)
 
@@ -352,7 +355,6 @@ def _assert_periodic_training(
 
 
 @pytest.mark.parametrize(("kernel", "mode"), [("les", "fixed"), ("sog", "ragged")])
-@REQUIRES_SUPPORTED_COMPILE
 def test_periodic_compiled_matches_eager(kernel: str, mode: str) -> None:
     """The compiled graph lower evaluates the explicit grid like eager execution."""
     coord, atype, box = _periodic_case()
@@ -366,11 +368,8 @@ def test_periodic_compiled_matches_eager(kernel: str, mode: str) -> None:
     )
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_periodic_pme_compiled_matches_eager() -> None:
     """PME training preserves the energy derivatives and force-loss gradients."""
-    if not capabilities.mesh_compile_supported(env.DEVICE):
-        pytest.skip(f"torch {torch.__version__} miscompiles the mesh virial here")
     model = _periodic_model("sog", "pme", pme_spacing=4.5).train()
     coord, atype, _ = _periodic_case()
     coord_t = _tensor(coord)
@@ -388,18 +387,12 @@ def test_periodic_pme_compiled_matches_eager() -> None:
     assert not runner._graphs
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_compiled_pme_hessian() -> None:
     """Full Cartesian directions retain the reciprocal charge response and its gradients."""
-    from deepmd.execution.graph import (
-        forward_graph,
-    )
     from deepmd.execution.runtime.precision import (
         MatmulPrecisionPolicy,
     )
 
-    if not capabilities.mesh_compile_supported(env.DEVICE):
-        pytest.skip(f"torch {torch.__version__} does not support compiled PME here")
     model = _periodic_model("les", "pme", pme_spacing=4.5).train()
     runner = ModelExecutor(model)
     coord, atype, box = _periodic_case()
@@ -411,28 +404,11 @@ def test_compiled_pme_hessian() -> None:
     parameters = tuple(model.atomic_model.long_range.parameters())
     with MatmulPrecisionPolicy(False, device=env.DEVICE).projected("exact"):
         reference = forward_graph(model, *inputs, compute_hessian=True)["hessian"]
-        actual = runner(*inputs, compute_hessian=True)["hessian"]
+        actual = forward_graph(model, *inputs, compute_hessian=True, executor=runner)[
+            "hessian"
+        ]
     torch.testing.assert_close(actual, reference)
     torch.testing.assert_close(
         torch.autograd.grad(actual.square().sum(), parameters),
         torch.autograd.grad(reference.square().sum(), parameters),
     )
-
-
-def test_mesh_compile_version_guard(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The CPU mesh strain derivative requires torch 2.13 for compiled training."""
-    model = _periodic_model("les", "pme").cpu().train()
-    direct = _periodic_model("les").cpu()
-    cpu = torch.device("cpu")
-    check = capabilities.check_mesh_compile_torch_version
-    monkeypatch.setattr(torch, "__version__", "2.11.0")
-    check(model, torch.device("cuda"))
-    monkeypatch.setattr(torch, "__version__", "2.12.0")
-    check(direct, cpu)
-    coord, atype, box = _periodic_case()
-    with pytest.raises(RuntimeError, match=r"torch >= 2\.13"):
-        ModelExecutor(model)(
-            torch.from_numpy(coord), torch.from_numpy(atype), torch.from_numpy(box)
-        )
-    monkeypatch.setattr(torch, "__version__", "2.13.0")
-    check(model, cpu)

@@ -8,39 +8,39 @@
 //   force[node]       = sum(dst=node) g_e - sum(src=node) g_e
 //   atom_virial[node] = sum(src=node) -g_e (x) edge_vec
 //
-// The aten lowering this replaces expresses the same reduction as three
-// scatters into the node axis. On a GPU those serialize on colliding edges;
-// on a CPU they become a locked read-modify-write per component, which at a
-// hundred and fifty neighbours per atom is the single most expensive
-// operation of a compressed step. Owning the node removes the contention
-// entirely.
-//
 // Per-frame virials accumulate in double whatever the stored precision, and
 // the partial sums follow the thread partition rather than arrival order, so
 // the result is reproducible for a fixed thread count.
 
 #include <ATen/Parallel.h>
 #include <torch/torch.h>
-#include <torch/version.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include "dispatch/cpu/dispatch.h"
+#include "graph/tensor.h"
 #include "group.h"
 #include "partition.h"
 
 namespace {
 
 /// Row pointer of the frame partition of the node axis.
-std::vector<int64_t> frame_row_pointer(const torch::Tensor& n_node_per_frame) {
-  const auto counts = n_node_per_frame.to(torch::kCPU).contiguous();
+std::vector<int64_t> frame_row_pointer(const char* op,
+                                       const torch::Tensor& n_node_per_frame,
+                                       int64_t capacity) {
+  deepmd::graph::check_frame_counts(op, n_node_per_frame, at::kCPU);
+  const auto counts = n_node_per_frame.to(at::kLong).contiguous();
   const int64_t frames = counts.numel();
   std::vector<int64_t> offsets(frames + 1, 0);
   const int64_t* data = counts.const_data_ptr<int64_t>();
   for (int64_t frame = 0; frame < frames; ++frame) {
+    TORCH_CHECK(data[frame] >= 0 && data[frame] <= capacity - offsets[frame],
+                op, ": invalid node count ", data[frame], " for frame ", frame,
+                " with ", capacity - offsets[frame], " remaining nodes");
     offsets[frame + 1] = offsets[frame] + data[frame];
   }
   return offsets;
@@ -175,7 +175,7 @@ void reduce_single_frame(int64_t node_count,
   }
 }
 
-/// Assemble force, node virial, per-frame virial and magnetic force.
+/// Assemble node forces, atomic virials and optional magnetic forces.
 template <typename scalar_t, typename index_t>
 void assemble(int64_t node_count,
               const torch::Tensor& edge_gradient,
@@ -193,87 +193,45 @@ void assemble(int64_t node_count,
   const int64_t* destination_pointer =
       destination_row_ptr.const_data_ptr<int64_t>();
   const int64_t* source_pointer = source_row_ptr.const_data_ptr<int64_t>();
-  const index_t* destination_index =
-      destination_order.numel() == 0
-          ? nullptr
-          : destination_order.const_data_ptr<index_t>();
-  const bool* mask =
-      edge_mask.numel() == 0 ? nullptr : edge_mask.const_data_ptr<bool>();
-  const scalar_t* spin_gradient =
+  const auto* destination_index =
+      destination_order.defined() ? destination_order.const_data_ptr<index_t>()
+                                  : nullptr;
+  const auto* mask =
+      edge_mask.defined() ? edge_mask.const_data_ptr<bool>() : nullptr;
+  const auto* spin_gradient =
       has_spin ? edge_spin_gradient.const_data_ptr<scalar_t>() : nullptr;
-  scalar_t* magnetic = has_spin ? magnetic_force.data_ptr<scalar_t>() : nullptr;
+  auto* magnetic = has_spin ? magnetic_force.data_ptr<scalar_t>() : nullptr;
+  const auto* gradient = edge_gradient.const_data_ptr<scalar_t>();
+  const auto* vectors = edge_vec.const_data_ptr<scalar_t>();
+  const auto* order = source_order.const_data_ptr<index_t>();
+  auto* forces = force.data_ptr<scalar_t>();
+  auto* virials = node_virial.data_ptr<scalar_t>();
 
   const int threads = std::max(1, at::get_num_threads());
-  const std::vector<deepmd_cpu::NodeRange> ranges =
+  const auto ranges =
       deepmd_cpu::balanced_ranges(source_pointer, node_count, threads);
-  at::parallel_for(
-      0, static_cast<int64_t>(ranges.size()), 1,
-      [&](int64_t begin, int64_t end) {
-        for (int64_t part = begin; part < end; ++part) {
-          const auto& range = ranges[part];
-          if (has_spin) {
-            assemble_range<scalar_t, index_t, true>(
-                range.begin, range.end,
-                edge_gradient.const_data_ptr<scalar_t>(),
-                edge_vec.const_data_ptr<scalar_t>(), mask, destination_index,
-                destination_pointer, source_order.const_data_ptr<index_t>(),
-                source_pointer, spin_gradient, force.data_ptr<scalar_t>(),
-                node_virial.data_ptr<scalar_t>(), magnetic);
-          } else {
-            assemble_range<scalar_t, index_t, false>(
-                range.begin, range.end,
-                edge_gradient.const_data_ptr<scalar_t>(),
-                edge_vec.const_data_ptr<scalar_t>(), mask, destination_index,
-                destination_pointer, source_order.const_data_ptr<index_t>(),
-                source_pointer, spin_gradient, force.data_ptr<scalar_t>(),
-                node_virial.data_ptr<scalar_t>(), magnetic);
-          }
-        }
-      });
-}
-
-/// Dispatch compact edge-order tensors independently of the scalar dtype.
-template <typename scalar_t>
-void assemble_for_index_type(int64_t node_count,
-                             const torch::Tensor& edge_gradient,
-                             const torch::Tensor& edge_vec,
-                             const torch::Tensor& edge_mask,
-                             const torch::Tensor& destination_order,
-                             const torch::Tensor& destination_row_ptr,
-                             const torch::Tensor& source_order,
-                             const torch::Tensor& source_row_ptr,
-                             const torch::Tensor& edge_spin_gradient,
-                             bool has_spin,
-                             torch::Tensor& force,
-                             torch::Tensor& node_virial,
-                             torch::Tensor& magnetic_force) {
-  switch (source_order.scalar_type()) {
-    case torch::kInt32:
-      assemble<scalar_t, int32_t>(
-          node_count, edge_gradient, edge_vec, edge_mask, destination_order,
-          destination_row_ptr, source_order, source_row_ptr, edge_spin_gradient,
-          has_spin, force, node_virial, magnetic_force);
-      break;
-#if TORCH_VERSION_MAJOR > 2 || \
-    (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 3)
-    case torch::kUInt32:
-      assemble<scalar_t, uint32_t>(
-          node_count, edge_gradient, edge_vec, edge_mask, destination_order,
-          destination_row_ptr, source_order, source_row_ptr, edge_spin_gradient,
-          has_spin, force, node_virial, magnetic_force);
-      break;
-#endif
-    default:
-      assemble<scalar_t, int64_t>(
-          node_count, edge_gradient, edge_vec, edge_mask, destination_order,
-          destination_row_ptr, source_order, source_row_ptr, edge_spin_gradient,
-          has_spin, force, node_virial, magnetic_force);
-      break;
+  const auto run = [&](auto spin) {
+    const auto visit = [&](int64_t begin, int64_t end) {
+      for (int64_t part = begin; part < end; ++part) {
+        const auto& range = ranges[part];
+        assemble_range<scalar_t, index_t, decltype(spin)::value>(
+            range.begin, range.end, gradient, vectors, mask, destination_index,
+            destination_pointer, order, source_pointer, spin_gradient, forces,
+            virials, magnetic);
+      }
+    };
+    at::parallel_for(0, static_cast<int64_t>(ranges.size()), 1, visit);
+  };
+  if (has_spin) {
+    run(std::true_type{});
+  } else {
+    run(std::false_type{});
   }
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-assemble_entry(int64_t node_count,
+assemble_entry(const char* op,
+               int64_t node_count,
                const torch::Tensor& edge_gradient,
                const torch::Tensor& edge_vec,
                const torch::Tensor& edge_mask,
@@ -285,17 +243,28 @@ assemble_entry(int64_t node_count,
                const torch::Tensor& edge_spin_gradient,
                bool want_atom_virial) {
   const int64_t edge_count = edge_gradient.size(0);
-  TORCH_CHECK(destination_row_ptr.numel() == node_count + 1 &&
-                  source_row_ptr.numel() == node_count + 1,
-              "edge_force_virial: row pointers must have N + 1 entries");
-  TORCH_CHECK(
-      destination_order.dim() == 1 && (destination_order.numel() == 0 ||
-                                       destination_order.numel() == edge_count),
-      "edge_force_virial: destination_order must be empty or have E entries");
-  TORCH_CHECK(source_order.dim() == 1 && source_order.numel() == edge_count,
-              "edge_force_virial: source_order must hold one position per edge "
-              "slot, expected ",
-              edge_count, ", got ", source_order.numel());
+  const auto device = edge_gradient.device();
+  using deepmd::graph::check_tensor;
+  check_tensor(op, "edge_gradient", edge_gradient, device,
+               edge_gradient.scalar_type(), {edge_count, 3});
+  check_tensor(op, "edge_vec", edge_vec, device, edge_gradient.scalar_type(),
+               {edge_count, 3});
+  check_tensor(op, "source_row_ptr", source_row_ptr, device, at::kLong,
+               {node_count + 1});
+  check_tensor(op, "destination_row_ptr", destination_row_ptr, device,
+               at::kLong, {node_count + 1});
+  check_tensor(op, "source_order", source_order, device,
+               source_order.scalar_type(), {edge_count});
+  if (destination_order.defined()) {
+    check_tensor(op, "destination_order", destination_order, device,
+                 source_order.scalar_type(), {edge_count});
+  }
+  if (edge_mask.defined()) {
+    check_tensor(op, "edge_mask", edge_mask, device, at::kBool, {edge_count});
+  }
+  const bool has_spin =
+      deepmd::graph::check_spin_gradient(op, edge_gradient, edge_spin_gradient);
+  const auto offsets = frame_row_pointer(op, n_node_per_frame, node_count);
   const int64_t frame_count = n_node_per_frame.size(0);
   auto options = edge_gradient.options();
   auto force = torch::empty({node_count, 3}, options);
@@ -305,25 +274,32 @@ assemble_entry(int64_t node_count,
                          ? atom_virial
                          : torch::empty({node_count, 3, 3}, options);
   auto virial = torch::zeros({frame_count, 3, 3}, options);
-  const bool has_spin = edge_spin_gradient.dim() == 2;
   auto magnetic_force = has_spin ? torch::empty({node_count, 3}, options)
                                  : torch::empty({0}, options);
   if (node_count == 0 || frame_count == 0) {
+    if (node_count) {
+      force.zero_();
+      atom_virial.zero_();
+      magnetic_force.zero_();
+    }
     return {force, atom_virial, virial, magnetic_force};
   }
 
   AT_DISPATCH_FLOATING_TYPES(
       edge_gradient.scalar_type(), "edge_force_virial_cpu", [&] {
-        assemble_for_index_type<scalar_t>(
-            node_count, edge_gradient, edge_vec, edge_mask, destination_order,
-            destination_row_ptr, source_order, source_row_ptr,
-            edge_spin_gradient, has_spin, force, node_virial, magnetic_force);
+        const auto run = [&](auto index) {
+          assemble<scalar_t, decltype(index)>(
+              node_count, edge_gradient, edge_vec, edge_mask, destination_order,
+              destination_row_ptr, source_order, source_row_ptr,
+              edge_spin_gradient, has_spin, force, node_virial, magnetic_force);
+        };
+        deepmd::graph::dispatch_edge_index(source_order.scalar_type(), run);
         if (frame_count == 1) {
           reduce_single_frame<scalar_t, 9>(
-              node_count, node_virial.const_data_ptr<scalar_t>(),
+              offsets[1], node_virial.const_data_ptr<scalar_t>(),
               virial.data_ptr<scalar_t>());
         } else {
-          reduce_frames<scalar_t, 9>(frame_row_pointer(n_node_per_frame),
+          reduce_frames<scalar_t, 9>(offsets,
                                      node_virial.const_data_ptr<scalar_t>(),
                                      virial.data_ptr<scalar_t>());
         }
@@ -346,12 +322,20 @@ edge_force_virial(torch::Tensor edge_gradient,
                   bool want_atom_virial) {
   TORCH_CHECK(edge_gradient.device().is_cpu(),
               "edge_force_virial: the CPU kernel needs CPU tensors");
-  (void)edge_index;
+  // The CSR rows determine the endpoints used in the reduction.
+  // The operator does not compare them with the values of edge_index.
+  TORCH_CHECK(edge_index.dim() == 2 && edge_index.size(0) == 2 &&
+                  edge_index.size(1) == edge_gradient.size(0),
+              "edge_force_virial: expected edge_index with shape (2, ",
+              edge_gradient.size(0), "), got ", edge_index.sizes());
+  const auto order = destination_order.dim() == 1 && !destination_order.numel()
+                         ? torch::Tensor{}
+                         : destination_order.contiguous();
   return assemble_entry(
-      node_capacity.expect_int(), edge_gradient.contiguous(),
-      edge_vec.contiguous(), edge_mask.contiguous(),
-      destination_order.contiguous(), destination_row_ptr.contiguous(),
-      source_order.contiguous(), source_row_ptr.contiguous(), n_node_per_frame,
+      "edge_force_virial", node_capacity.expect_int(),
+      edge_gradient.contiguous(), edge_vec.contiguous(), edge_mask.contiguous(),
+      order, destination_row_ptr.contiguous(), source_order.contiguous(),
+      source_row_ptr.contiguous(), n_node_per_frame,
       edge_spin_gradient.contiguous(), want_atom_virial);
 }
 
@@ -367,13 +351,10 @@ canonical_edge_force_virial(torch::Tensor edge_gradient,
                             bool want_atom_virial) {
   TORCH_CHECK(edge_gradient.device().is_cpu(),
               "canonical_edge_force_virial: the CPU kernel needs CPU tensors");
-  const int64_t node_count = node_capacity.expect_int();
-  const auto empty_index = torch::empty({0}, source_order.options());
-  const auto empty_mask =
-      torch::empty({0}, edge_gradient.options().dtype(torch::kBool));
   return assemble_entry(
-      node_count, edge_gradient.contiguous(), edge_vec.contiguous(), empty_mask,
-      empty_index, destination_row_ptr.contiguous(), source_order.contiguous(),
+      "canonical_edge_force_virial", node_capacity.expect_int(),
+      edge_gradient.contiguous(), edge_vec.contiguous(), {}, {},
+      destination_row_ptr.contiguous(), source_order.contiguous(),
       source_row_ptr.contiguous(), n_node_per_frame,
       edge_spin_gradient.contiguous(), want_atom_virial);
 }
@@ -384,6 +365,8 @@ torch::Tensor frame_scalar_sum(torch::Tensor node_scalar,
               "frame_scalar_sum: the CPU kernel needs CPU tensors");
   TORCH_CHECK(node_scalar.dim() == 2 && node_scalar.size(1) == 1,
               "frame_scalar_sum: node_scalar must have shape (N, 1)");
+  const auto offsets = frame_row_pointer("frame_scalar_sum", n_node_per_frame,
+                                         node_scalar.size(0));
   auto contiguous = node_scalar.contiguous();
   const int64_t frames = n_node_per_frame.size(0);
   auto total = torch::zeros({frames, 1}, contiguous.options());
@@ -393,12 +376,11 @@ torch::Tensor frame_scalar_sum(torch::Tensor node_scalar,
   AT_DISPATCH_FLOATING_TYPES(
       contiguous.scalar_type(), "frame_scalar_sum_cpu", [&] {
         if (frames == 1) {
-          const auto frame_row_ptr = frame_row_pointer(n_node_per_frame);
           reduce_single_frame<scalar_t, 1>(
-              frame_row_ptr[1], contiguous.const_data_ptr<scalar_t>(),
+              offsets[1], contiguous.const_data_ptr<scalar_t>(),
               total.data_ptr<scalar_t>());
         } else {
-          reduce_frames<scalar_t, 1>(frame_row_pointer(n_node_per_frame),
+          reduce_frames<scalar_t, 1>(offsets,
                                      contiguous.const_data_ptr<scalar_t>(),
                                      total.data_ptr<scalar_t>());
         }
@@ -409,10 +391,9 @@ torch::Tensor frame_scalar_sum(torch::Tensor node_scalar,
 /**
  * @brief Build both compressed-sparse-row views of a destination-major graph.
  *
- * The caller guarantees that the physical edges form a destination-grouped
- * prefix, which is what every producer of this ABI emits, so the destination
- * permutation is the identity and its row pointers are a histogram of the
- * destination column. Only the source view needs a grouping pass.
+ * The destination indices are sorted in the valid prefix, so the destination
+ * permutation is the identity. Each row starts at the lower bound of its node
+ * index in that prefix. Only the source view needs a grouping pass.
  *
  * @param edge_index Endpoints with shape ``(2, E)`` in ``[source,
  *   destination]`` order, the physical edges forming the prefix.
@@ -429,6 +410,9 @@ build_graph_csr(torch::Tensor edge_index,
                 c10::SymInt valid_edge_count_symbol) {
   const std::int64_t node_count = node_count_symbol.expect_int();
   const std::int64_t valid_edge_count = valid_edge_count_symbol.expect_int();
+  TORCH_CHECK(edge_index.dim() == 2 && edge_index.size(0) == 2,
+              "build_graph_csr: expected edge_index with shape (2, E), got ",
+              edge_index.sizes());
   const std::int64_t edge_count = edge_index.size(1);
   TORCH_CHECK(edge_index.device().is_cpu(),
               "build_graph_csr: edge_index must be on CPU");
@@ -443,13 +427,15 @@ build_graph_csr(torch::Tensor edge_index,
   TORCH_CHECK(
       std::is_sorted(destination, destination + valid_edge_count),
       "build_graph_csr: valid destinations must be sorted in ascending order");
+  TORCH_CHECK(
+      !valid_edge_count || (destination[0] >= 0 &&
+                            destination[valid_edge_count - 1] < node_count),
+      "build_graph_csr: expected destinations in [0, ", node_count, ")");
 
   const auto index_options = torch::TensorOptions().dtype(torch::kInt64);
   torch::Tensor destination_order = torch::arange(edge_count, index_options);
   torch::Tensor destination_row_ptr =
       torch::empty({node_count + 1}, index_options);
-  torch::Tensor source_row_ptr = torch::empty({node_count + 1}, index_options);
-  torch::Tensor source_order = torch::empty({edge_count}, index_options);
   // The destination column ascends by precondition, so its offsets are where
   // each node first appears. Searching for them is parallel over nodes and
   // touches log(E) elements each, against a histogram's serial pass over the
@@ -464,12 +450,8 @@ build_graph_csr(torch::Tensor edge_index,
               destination;
         }
       });
-  auto* order = source_order.data_ptr<std::int64_t>();
-  deepmd::group_by_node(source, valid_edge_count, node_count,
-                        source_row_ptr.data_ptr<std::int64_t>(), order);
-  for (std::int64_t slot = valid_edge_count; slot < edge_count; ++slot) {
-    order[slot] = slot;
-  }
+  auto [source_order, source_row_ptr] =
+      deepmd::build_source_csr(contiguous, node_count, valid_edge_count);
   return {destination_order, destination_row_ptr, source_order, source_row_ptr};
 }
 

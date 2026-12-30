@@ -29,6 +29,9 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.graph.builder import (
     finalize_neighbor_graph,
 )
+from deepmd.dpmodel.neighbor.region import (
+    normalize_coord,
+)
 from deepmd.execution.neighbor.canonical_graph import (
     CanonicalGraph,
     canonical_graph_from_rows,
@@ -40,8 +43,6 @@ from deepmd.execution.neighbor.nvalchemi.search import (
     NV_CELL_LIST_THRESHOLD,
     NV_NONPERIODIC_CELL_LIST_THRESHOLD,
     batch_neighbor_matrix,
-    initial_nv_capacity,
-    wrap_nv_coordinates,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
@@ -60,10 +61,6 @@ __all__ = [
     "supports_flat_nv_search",
     "try_build_flat_neighbor_graph_nv",
 ]
-
-# Adaptive nvalchemiops starting capacity cache keyed by (round(rcut, 4), periodic).
-_CAPACITY_CACHE: dict[tuple[float, bool], int] = {}
-_CAPACITY_CACHE_MAX_ENTRIES = 64
 
 
 @cache
@@ -84,115 +81,10 @@ def has_ragged_kernels() -> bool:
     )
 
 
-def _reconstruct_differentiable_edge_vec(
-    coord_flat: torch.Tensor,
-    cell: torch.Tensor | None,
-    batch_idx: torch.Tensor,
-    wrap_shift: torch.Tensor | None,
-    edge_index: torch.Tensor,
-    shift: torch.Tensor | None,
-    edge_frame: torch.Tensor | None,
-    e_valid: int,
-) -> torch.Tensor:
-    """Recompute ``edge_vec`` differentiably with respect to ``coord`` and ``box``."""
-    if cell is not None:
-        assert wrap_shift is not None
-        # Wrap subtraction uses FP64 so large integer wrap counts (|w| > 2^24)
-        # do not lose precision in FP32 while preserving exact gradients wrt
-        # both coord_flat and cell.
-        batch_idx_i64 = batch_idx.to(torch.int64)
-        coord_d = coord_flat.to(torch.float64)
-        cell_d = cell.to(torch.float64)
-        cell_per_atom_d = cell_d.index_select(0, batch_idx_i64)
-        coord_norm_grad = (
-            coord_d - (wrap_shift.unsqueeze(1) @ cell_per_atom_d).squeeze(1)
-        ).to(dtype=coord_flat.dtype)
-    else:
-        coord_norm_grad = coord_flat
-
-    src_valid = edge_index[0, :e_valid]
-    dst_valid = edge_index[1, :e_valid]
-    ev_valid = coord_norm_grad.index_select(
-        0, src_valid
-    ) - coord_norm_grad.index_select(0, dst_valid)
-    if cell is not None:
-        assert shift is not None and edge_frame is not None
-        cell_e = cell.index_select(0, edge_frame)
-        shift_f = shift.to(dtype=cell.dtype)
-        ev_valid = ev_valid + (shift_f.unsqueeze(1) @ cell_e).squeeze(1)
-
-    guard = coord_flat.new_zeros((edge_index.shape[1] - e_valid, 3))
-    return torch.cat([ev_valid, guard], dim=0)
-
-
-def _search_and_decode_nv_matrix(
-    coord_norm: torch.Tensor,
-    cell_detached: torch.Tensor | None,
-    batch_idx: torch.Tensor,
-    batch_ptr: torch.Tensor,
-    shift_range: torch.Tensor | None,
-    num_half_shifts: torch.Tensor | None,
-    widest: int,
-    max_half_sh: int,
-    rcut: float,
-    need_grad: bool,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor | None,
-    torch.Tensor,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor,
-    int,
-]:
-    """Run ``nvalchemiops`` directly on flat ragged atoms and unpack via fused CUDA."""
-    periodic = cell_detached is not None
-    cap_key = (round(float(rcut), 4), periodic)
-    cached_cap = _CAPACITY_CACHE.get(cap_key)
-    capacity = initial_nv_capacity(rcut) if cached_cap is None else cached_cap
-    neighbor_matrix, num_neighbors, shifts_mat, row_ptr, e_valid = (
-        batch_neighbor_matrix(
-            coord_norm,
-            cell_detached,
-            batch_idx,
-            batch_ptr,
-            widest,
-            rcut,
-            capacity,
-            with_rows=True,
-            shift_range=shift_range,
-            num_half_shifts=num_half_shifts,
-            max_half_sh=max_half_sh,
-        )
-    )
-    assert row_ptr is not None
-    if cached_cap is None or neighbor_matrix.shape[1] > cached_cap:
-        if len(_CAPACITY_CACHE) >= _CAPACITY_CACHE_MAX_ENTRIES:
-            _CAPACITY_CACHE.clear()
-        _CAPACITY_CACHE[cap_key] = neighbor_matrix.shape[1]
-
-    edge_index, edge_vec, edge_mask, shift, edge_frame = (
-        torch.ops.deepmd.ragged_nv_decode_matrix(
-            neighbor_matrix,
-            num_neighbors,
-            shifts_mat,
-            row_ptr,
-            coord_norm,
-            cell_detached,
-            batch_idx,
-            int(e_valid),
-            need_grad,
-        )
-    )
-    return (
-        edge_index,
-        None if need_grad else edge_vec,
-        edge_mask,
-        shift if (need_grad and periodic) else None,
-        edge_frame if (need_grad and periodic) else None,
-        row_ptr,
-        int(e_valid),
-    )
+# The CPU metadata returned by ragged_nv_prep_and_count encodes the search
+# mode and independent input failures as integers.
+_MATRIX_OR_EMPTY, _NATIVE_SCALAR_CUTOFF, _NATIVE_FP64_CUTOFF = 0, 1, 2
+_INVALID_CELL_OR_SHIFT, _COUNT_MISMATCH, _NEGATIVE_COUNT = 1, 2, 4
 
 
 class _SearchResult(NamedTuple):
@@ -207,6 +99,118 @@ class _SearchResult(NamedTuple):
     winding: torch.Tensor | None
     shift: torch.Tensor | None
     frame: torch.Tensor | None
+
+    @classmethod
+    def from_kernel(
+        cls,
+        payload: tuple[
+            torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+        ],
+        *,
+        rows: torch.Tensor,
+        count: int,
+        batch: torch.Tensor,
+        winding: torch.Tensor | None,
+        with_images: bool,
+    ) -> _SearchResult:
+        """Keep displacements or the image data needed to reconstruct them."""
+        index, vectors, mask, shifts, frames = payload
+        winding = winding if with_images else None
+        return cls(
+            edge_index=index,
+            edge_vec=None if with_images else vectors,
+            mask=mask,
+            rows=rows,
+            count=count,
+            batch=batch,
+            winding=winding,
+            shift=shifts if winding is not None else None,
+            frame=frames if winding is not None else None,
+        )
+
+
+def _reconstruct_differentiable_edge_vec(
+    coord_flat: torch.Tensor,
+    cell: torch.Tensor | None,
+    pairs: _SearchResult,
+) -> torch.Tensor:
+    """Recompute ``edge_vec`` differentiably with respect to ``coord`` and ``box``."""
+    if cell is not None:
+        assert pairs.winding is not None
+        # Subtracting lattice shifts in FP64 preserves integer wrap counts
+        # beyond the FP32 limit of 2^24 and differentiates both operands.
+        batch_idx_i64 = pairs.batch.to(torch.int64)
+        coord_d = coord_flat.to(torch.float64)
+        cell_d = cell.to(torch.float64)
+        cell_per_atom_d = cell_d.index_select(0, batch_idx_i64)
+        coord_norm_grad = (
+            coord_d - (pairs.winding.unsqueeze(1) @ cell_per_atom_d).squeeze(1)
+        ).to(dtype=coord_flat.dtype)
+    else:
+        coord_norm_grad = coord_flat
+
+    src_valid, dst_valid = pairs.edge_index[:, : pairs.count]
+    ev_valid = coord_norm_grad.index_select(
+        0, src_valid
+    ) - coord_norm_grad.index_select(0, dst_valid)
+    if cell is not None:
+        assert pairs.shift is not None and pairs.frame is not None
+        cell_e = cell.index_select(0, pairs.frame)
+        shift_f = pairs.shift.to(dtype=cell.dtype)
+        ev_valid = ev_valid + (shift_f.unsqueeze(1) @ cell_e).squeeze(1)
+
+    guard = coord_flat.new_zeros((pairs.edge_index.shape[1] - pairs.count, 3))
+    return torch.cat([ev_valid, guard], dim=0)
+
+
+def _search_and_decode_nv_matrix(
+    coord_norm: torch.Tensor,
+    cell_detached: torch.Tensor | None,
+    batch_idx: torch.Tensor,
+    batch_ptr: torch.Tensor,
+    shift_range: torch.Tensor | None,
+    num_half_shifts: torch.Tensor | None,
+    widest: int,
+    max_half_sh: int,
+    rcut: float,
+    with_images: bool,
+    winding: torch.Tensor | None = None,
+) -> _SearchResult:
+    """Run ``nvalchemiops`` directly on flat ragged atoms and unpack via fused CUDA."""
+    neighbor_matrix, num_neighbors, shifts_mat, row_ptr, e_valid = (
+        batch_neighbor_matrix(
+            coord_norm,
+            cell_detached,
+            batch_idx,
+            batch_ptr,
+            widest,
+            rcut,
+            with_rows=True,
+            shift_range=shift_range,
+            num_half_shifts=num_half_shifts,
+            max_half_sh=max_half_sh,
+        )
+    )
+    assert row_ptr is not None
+    payload = torch.ops.deepmd.ragged_nv_decode_matrix(
+        neighbor_matrix,
+        num_neighbors,
+        shifts_mat,
+        row_ptr,
+        coord_norm,
+        cell_detached,
+        batch_idx,
+        int(e_valid),
+        with_images,
+    )
+    return _SearchResult.from_kernel(
+        payload,
+        rows=row_ptr,
+        count=int(e_valid),
+        batch=batch_idx,
+        winding=winding,
+        with_images=with_images,
+    )
 
 
 def supports_flat_nv_search(
@@ -272,53 +276,26 @@ def _search_pairs(
         NV_CELL_LIST_THRESHOLD if periodic else NV_NONPERIODIC_CELL_LIST_THRESHOLD,
     )
 
-    wrap_shift = wrap_shift_raw if (periodic and with_images) else None
+    wrap_shift = wrap_shift_raw if periodic else None
     shift_range = shift_range_raw if periodic else None
     num_half_shifts = num_half_shifts_raw if periodic else None
     cell_bound = cell_bound_raw if periodic else None
 
     widest, has_phantom, _, search, bad_flag, max_half_sh, e_valid = meta_t.tolist()
-    if bad_flag & 4:
+    if bad_flag & _NEGATIVE_COUNT:
         raise RuntimeError("NV graph requires nonnegative per-frame node counts")
-    if bad_flag & 2:
+    if bad_flag & _COUNT_MISMATCH:
         raise RuntimeError(
             f"NV graph requires sum(n_node) to match the {len(coord_flat)} coordinates"
         )
-    if has_phantom != 0 or bad_flag != 0:
+    if has_phantom or bad_flag & _INVALID_CELL_OR_SHIFT:
         return None
 
     # Empty batches finish validation before the count pass selects a search.
-    if search or coord_flat.shape[0] == 0:
-        edge_index, edge_vec_raw, edge_mask, shift_raw, edge_frame_raw = (
-            torch.ops.deepmd.ragged_nv_fill_native(
-                coord_norm,
-                batch_idx,
-                batch_ptr,
-                cell_detached,
-                shift_range,
-                cell_bound,
-                row_ptr,
-                rcut,
-                int(e_valid),
-                with_images,
-                search == 2,  # The naive search squares the cutoff in FP64.
-            )
-        )
-        edge_vec = None if with_images else edge_vec_raw
-        shift = shift_raw if (with_images and periodic) else None
-        edge_frame = edge_frame_raw if (with_images and periodic) else None
-    elif not allow_matrix:
-        return None
-    else:
-        (
-            edge_index,
-            edge_vec,
-            edge_mask,
-            shift,
-            edge_frame,
-            row_ptr,
-            e_valid,
-        ) = _search_and_decode_nv_matrix(
+    if search == _MATRIX_OR_EMPTY and coord_flat.shape[0]:
+        if not allow_matrix:
+            return None
+        return _search_and_decode_nv_matrix(
             coord_norm,
             cell_detached,
             batch_idx,
@@ -329,18 +306,29 @@ def _search_pairs(
             int(max_half_sh),
             rcut,
             with_images,
+            winding=wrap_shift,
         )
 
-    return _SearchResult(
-        edge_index,
-        edge_vec,
-        edge_mask,
-        row_ptr,
-        int(e_valid),
+    payload = torch.ops.deepmd.ragged_nv_fill_native(
+        coord_norm,
         batch_idx,
-        wrap_shift,
-        shift,
-        edge_frame,
+        batch_ptr,
+        cell_detached,
+        shift_range,
+        cell_bound,
+        row_ptr,
+        rcut,
+        int(e_valid),
+        with_images,
+        search == _NATIVE_FP64_CUTOFF,
+    )
+    return _SearchResult.from_kernel(
+        payload,
+        rows=row_ptr,
+        count=int(e_valid),
+        batch=batch_idx,
+        winding=wrap_shift,
+        with_images=with_images,
     )
 
 
@@ -386,8 +374,9 @@ def build_canonical_graph_nv(
     """Build a compact graph from complete flat frames without exclusions.
 
     The search supplies exact destination rows and the physical edge count.
-    Only the active prefix enters the source ordering. The caller retains the
-    rectangular layout if the flat CUDA search is unavailable.
+    Only the active prefix enters the source ordering, which is required if
+    the evaluator reads it or per-atom virials are requested. The caller
+    retains the rectangular layout if the flat CUDA search is unavailable.
     """
     cell = box.reshape(len(n_node), 3, 3).to(coord.dtype) if box is not None else None
     pairs = _search_pairs(coord, atype, n_node, cell, rcut, False)
@@ -421,14 +410,14 @@ def build_single_frame_graph_nv(
     )
     positions = coord.reshape(1, -1, 3)
     if cell is not None:
-        positions = wrap_nv_coordinates(positions, cell)
+        positions = normalize_coord(positions, cell)
     positions = positions.reshape(-1, 3)
     n = node_index.numel()
     if n != positions.shape[0]:
         positions = positions.index_select(0, node_index)
 
     # One nonempty frame needs no scan to determine its width or offsets.
-    edges, vectors, mask, _, _, rows, _ = _search_and_decode_nv_matrix(
+    pairs = _search_and_decode_nv_matrix(
         positions.contiguous(),
         cell,
         node_index.new_zeros(n, dtype=torch.int32),
@@ -438,15 +427,13 @@ def build_single_frame_graph_nv(
         widest=n,
         max_half_sh=0,
         rcut=rcut,
-        need_grad=False,
+        with_images=False,
     )
-    assert vectors is not None
+    assert pairs.edge_vec is not None
     return _finalize_graph(
         node_index.new_full((1,), n),
-        edges,
-        vectors,
-        mask,
-        rows,
+        pairs,
+        pairs.edge_vec,
         types,
         pair_excl,
         with_csr=with_csr,
@@ -474,39 +461,18 @@ def try_build_flat_neighbor_graph_nv(
     pairs = _search_pairs(coord_flat, atype, n_node, cell, rcut, need_grad)
     if pairs is None:
         return None
-    if need_grad:
-        edge_vec_out = _reconstruct_differentiable_edge_vec(
-            coord_flat,
-            cell,
-            pairs.batch,
-            pairs.winding,
-            pairs.edge_index,
-            pairs.shift,
-            pairs.frame,
-            pairs.count,
-        )
-    else:
-        assert pairs.edge_vec is not None
-        edge_vec_out = pairs.edge_vec
-
+    vectors = pairs.edge_vec
+    if vectors is None:
+        vectors = _reconstruct_differentiable_edge_vec(coord_flat, cell, pairs)
     return _finalize_graph(
-        n_node.to(torch.int64),
-        pairs.edge_index,
-        edge_vec_out,
-        pairs.mask,
-        pairs.rows,
-        atype,
-        pair_excl,
-        with_csr=with_csr,
+        n_node.to(torch.int64), pairs, vectors, atype, pair_excl, with_csr=with_csr
     )
 
 
 def _finalize_graph(
     n_node: torch.Tensor,
-    edge_index: torch.Tensor,
+    pairs: _SearchResult,
     edge_vec: torch.Tensor,
-    mask: torch.Tensor,
-    rows: torch.Tensor,
     atype: torch.Tensor,
     pair_excl: PairExcludeMask | None,
     *,
@@ -514,17 +480,17 @@ def _finalize_graph(
 ) -> NeighborGraph:
     graph = NeighborGraph(
         n_node=n_node,
-        edge_index=edge_index,
+        edge_index=pairs.edge_index,
         edge_vec=edge_vec,
-        edge_mask=mask,
+        edge_mask=pairs.mask,
     )
     return finalize_neighbor_graph(
         graph,
-        len(rows) - 1,
+        len(pairs.rows) - 1,
         atype=atype,
         pair_excl=pair_excl,
         compact=False,
         with_csr=with_csr,
         destination_sorted=True,
-        destination_row_ptr=rows,
+        destination_row_ptr=pairs.rows,
     )

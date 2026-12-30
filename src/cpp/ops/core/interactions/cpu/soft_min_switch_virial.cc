@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "soft_min_switch_virial.h"
 
-#include <iostream>
+#include <algorithm>
 
 template <typename FPTYPE>
 void deepmd::soft_min_switch_virial_cpu(FPTYPE* virial,
@@ -12,37 +12,21 @@ void deepmd::soft_min_switch_virial_cpu(FPTYPE* virial,
                                         const int* nlist,
                                         const int nloc,
                                         const int nall,
-                                        const int nnei)
-//
-//	virial :	9
-//	atom_virial :	nall * 9
-//	du :		nloc
-//	sw_deriv :	nloc * nnei * 3
-//
-{
-  for (int ii = 0; ii < 9; ++ii) {
-    virial[ii] = (FPTYPE)0.;
-  }
-  for (int ii = 0; ii < 9 * nall; ++ii) {
-    atom_virial[ii] = (FPTYPE)0.;
-  }
-
-  // compute virial of a frame
-  for (int ii = 0; ii < nloc; ++ii) {
-    int i_idx = ii;
-    // loop over neighbors
-    for (int jj = 0; jj < nnei; ++jj) {
-      int j_idx = nlist[i_idx * nnei + jj];
-      if (j_idx < 0) {
+                                        const int nnei) {
+  std::fill_n(virial, 9, FPTYPE(0));
+  std::fill_n(atom_virial, 9 * nall, FPTYPE(0));
+  for (int i = 0; i < nloc; ++i) {
+    for (int slot = i * nnei; slot < (i + 1) * nnei; ++slot) {
+      const int j = nlist[slot];
+      if (j < 0) {
         continue;
       }
-      int rij_idx_shift = (ii * nnei + jj) * 3;
-      for (int dd0 = 0; dd0 < 3; ++dd0) {
-        for (int dd1 = 0; dd1 < 3; ++dd1) {
-          FPTYPE tmp_v = du[i_idx] * sw_deriv[rij_idx_shift + dd0] *
-                         rij[rij_idx_shift + dd1];
-          virial[dd0 * 3 + dd1] -= tmp_v;
-          atom_virial[j_idx * 9 + dd0 * 3 + dd1] -= tmp_v;
+      const FPTYPE* deriv = sw_deriv + 3 * slot;
+      for (int d = 0; d < 3; ++d) {
+        for (int k = 0; k < 3; ++k) {
+          const FPTYPE contribution = du[i] * deriv[d] * rij[3 * slot + k];
+          virial[3 * d + k] -= contribution;
+          atom_virial[9 * j + 3 * d + k] -= contribution;
         }
       }
     }

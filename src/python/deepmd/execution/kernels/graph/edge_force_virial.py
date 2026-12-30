@@ -1,32 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Bindings for the fused force / virial assembly of the graph lower.
+"""CSR force and virial reductions for first-order graph inference.
 
-The operator ``deepmd::edge_force_virial`` scatters the per-edge energy
-gradient ``g_e = dE/d(edge_vec)`` into per-atom force, per-atom virial
-(optional) and per-frame virial through destination/source CSR reductions,
-replacing the array-API
-:func:`~deepmd.dpmodel.neighbor.graph.edge_force_virial` chain of
-``index_add`` / outer-product / ``segment_sum`` kernels. It is
-descriptor-agnostic: any graph-lowered model whose force path differentiates
-the energy w.r.t. ``edge_vec`` can dispatch here. The CUDA kernel is
-``cpp/ops/torch/graph/gpu/nv/edge_force_virial.cu`` and the CPU kernel is
-``cpp/ops/torch/graph/cpu/edge_force_virial.cc``.
-
-Usage and pitfalls
-------------------
-* ``node_capacity`` is declared ``SymInt`` in the op schema. With a plain
-  ``int`` the traced graph would specialize the padded node count to the
-  trace-time value and a resized deployment would read out of bounds; the
-  ``SymInt`` keeps it symbolic through ``make_fx`` / ``torch.export``.
-* The op is dispatched downstream of a ``torch.autograd.grad`` call, so it
-  needs no registered backward of its own; only the fake and CPU
-  implementations are required for tracing.
-* When the atomic virial is not requested the op returns an empty
-  ``(0, 3, 3)`` tensor instead of skipping the output (the schema is static);
-  the caller maps it to ``None``.
-* CSR rows describe topology rather than validity. Masked entries may remain
-  inside a row, so the kernel applies ``edge_mask`` to both incidence
-  reductions.
+Both endpoints apply the edge mask because a CSR row may include invalid
+edges. The source owns the full virial of an edge. The native schemas use a
+symbolic node capacity so traced programs can resize the padded node axis.
 """
 
 from typing import (
@@ -36,12 +13,21 @@ from typing import (
 import torch
 
 from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
     frame_id_from_n_node,
     node_validity_mask,
+    segment_sum,
 )
 from deepmd.execution.kernels.dispatch import (
+    backend_device_type,
     bind_operator,
+    fused_operators_enabled,
     operator_available,
+    triton_infer_level,
+    use_cutile_infer,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
 )
 
 __all__ = [
@@ -51,6 +37,7 @@ __all__ = [
     "frame_scalar_sum",
     "frame_scalar_sum_available",
     "op_available",
+    "try_csr_force_virial",
 ]
 
 
@@ -92,6 +79,8 @@ def _frame_scalar_sum_backward(
     grad_output: torch.Tensor,
 ) -> tuple[torch.Tensor, None]:
     (n_node_per_frame,) = ctx.saved_tensors
+    if not n_node_per_frame.numel():
+        return grad_output.sum().expand(ctx.node_capacity, 1), None
     frame_id = frame_id_from_n_node(
         n_node_per_frame,
         n_total=ctx.node_capacity,
@@ -128,11 +117,27 @@ def frame_scalar_sum(
     return torch.ops.deepmd.frame_scalar_sum(node_scalar, n_node_per_frame)
 
 
-def _has_spin_cotangent(
+def _force_outputs(
+    g_e: torch.Tensor,
+    n_frame: int,
+    node_capacity: int,
+    want_atom_virial: bool,
     edge_spin_gradient: torch.Tensor,
-) -> bool:
-    """Identify a spin cotangent by its tensor rank."""
-    return edge_spin_gradient.ndim == 2
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # A graph without edges still carries a (0, 3) cotangent when spin is
+    # present. Only a rank-one empty tensor denotes the absence of spin.
+    if edge_spin_gradient.ndim == 2:
+        torch._check(edge_spin_gradient.shape == g_e.shape)
+    else:
+        torch._check(edge_spin_gradient.shape == (0,))
+    return (
+        g_e.new_empty(node_capacity, 3),
+        g_e.new_empty(node_capacity if want_atom_virial else 0, 3, 3),
+        g_e.new_empty(n_frame, 3, 3),
+        g_e.new_empty(node_capacity, 3)
+        if edge_spin_gradient.ndim == 2
+        else g_e.new_empty(0),
+    )
 
 
 def _fake(
@@ -149,14 +154,12 @@ def _fake(
     node_capacity: int,
     want_atom_virial: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    n_frame = n_node_per_frame.shape[0]
-    return (
-        g_e.new_empty(node_capacity, 3),
-        g_e.new_empty(node_capacity if want_atom_virial else 0, 3, 3),
-        g_e.new_empty(n_frame, 3, 3),
-        g_e.new_empty(node_capacity, 3)
-        if _has_spin_cotangent(edge_spin_gradient)
-        else g_e.new_empty(0),
+    return _force_outputs(
+        g_e,
+        n_node_per_frame.shape[0],
+        node_capacity,
+        want_atom_virial,
+        edge_spin_gradient,
     )
 
 
@@ -171,15 +174,12 @@ def _canonical_fake(
     node_capacity: int,
     want_atom_virial: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    del edge_vec, destination_row_ptr, source_row_ptr, source_order
-    n_frame = n_node_per_frame.shape[0]
-    return (
-        g_e.new_empty(node_capacity, 3),
-        g_e.new_empty(node_capacity if want_atom_virial else 0, 3, 3),
-        g_e.new_empty(n_frame, 3, 3),
-        g_e.new_empty(node_capacity, 3)
-        if _has_spin_cotangent(edge_spin_gradient)
-        else g_e.new_empty(0),
+    return _force_outputs(
+        g_e,
+        n_node_per_frame.shape[0],
+        node_capacity,
+        want_atom_virial,
+        edge_spin_gradient,
     )
 
 
@@ -221,7 +221,9 @@ def edge_force_virial(
     edge_vec : torch.Tensor
         Per-edge displacement with shape (E, 3), same dtype as ``g_e``.
     edge_index : torch.Tensor
-        ``[src, dst]`` node endpoints with shape (2, E), int64.
+        ``[src, dst]`` node endpoints with shape (2, E), int64. The CSR
+        rows determine which edges to reduce at each node. The operator
+        checks the index layout without comparing endpoint values to the rows.
     edge_mask : torch.Tensor
         Valid-edge mask with shape (E,), bool.
     destination_order, source_order : torch.Tensor
@@ -294,8 +296,8 @@ def canonical_edge_force_virial(
     n_node_per_frame
         Per-frame node counts with shape ``(nf,)``.
     edge_spin_gradient
-        Per-edge magnetic cotangent with shape ``(E, 3)``, or a rank-one
-        empty sentinel when the model carries no magnetic degree of freedom.
+        Per-edge magnetic cotangent with shape ``(S, 3)``, or an empty
+        vector with shape ``(0,)`` when spin is absent.
     node_capacity
         Flat node count ``N``.
     want_atom_virial
@@ -319,3 +321,83 @@ def canonical_edge_force_virial(
         node_capacity,
         want_atom_virial,
     )
+
+
+def try_csr_force_virial(
+    g_e: torch.Tensor,
+    edge_vec: torch.Tensor,
+    graph: NeighborGraph,
+    *,
+    node_capacity: int,
+    do_atomic_virial: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor] | None:
+    """Reduce both endpoints of a full-neighborhood graph when CSR is available.
+
+    Both CSR views must span the requested node axis. A padded graph can
+    request a shorter axis containing just the nodes in the frame counts.
+    Return force, optional atomic virial and frame virial, or ``None`` when
+    the topology or target requires the array implementation.
+    """
+    destination_order = graph.destination_order
+    destination_row_ptr = graph.destination_row_ptr
+    source_order, source_row_ptr = graph.source_order, graph.source_row_ptr
+    if (
+        (destination_order is None and not graph.destination_sorted)
+        or destination_row_ptr is None
+        or source_order is None
+        or source_row_ptr is None
+        or destination_row_ptr.shape[0] != node_capacity + 1
+        or source_row_ptr.shape[0] != node_capacity + 1
+    ):
+        return None
+    if graph.destination_sorted:
+        destination_order = graph.edge_index.new_empty(0)
+    n_node = graph.n_node
+    if fused_operators_enabled() and op_available():
+        force, atom_virial, virial, _ = edge_force_virial(
+            g_e,
+            edge_vec,
+            graph.edge_index,
+            graph.edge_mask,
+            destination_order,
+            destination_row_ptr,
+            source_order,
+            source_row_ptr,
+            n_node,
+            edge_vec.new_empty(0),
+            node_capacity,
+            do_atomic_virial,
+        )
+    else:
+        if not is_nvidia(backend_device_type()):
+            return None
+        if g_e.is_cuda and use_cutile_infer():
+            from deepmd.execution.kernels.graph.gpu.nv.cutile_force import (
+                edge_force_assembly,
+                supports_extent,
+            )
+
+            if not supports_extent(node_capacity, g_e.shape[0]):
+                return None
+        elif triton_infer_level() >= 1:
+            from deepmd.execution.kernels.graph.gpu.nv.triton_force import (
+                edge_force_assembly,
+            )
+        else:
+            return None
+
+        # The NVIDIA operators consume both endpoint views without a mask.
+        # Zero invalid cotangents once before reducing either endpoint.
+        g = torch.where(graph.edge_mask[:, None], g_e, 0.0)
+        force, atom_virial_flat = edge_force_assembly(
+            g,
+            edge_vec.detach(),
+            destination_order,
+            destination_row_ptr,
+            source_order,
+            source_row_ptr,
+        )
+        atom_virial = atom_virial_flat.reshape(-1, 3, 3)
+        frame_id = frame_id_from_n_node(n_node, force.shape[0])
+        virial = segment_sum(atom_virial, frame_id, n_node.shape[0])
+    return force, atom_virial if do_atomic_virial else None, virial

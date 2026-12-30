@@ -1,31 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""
-DPA4/SeZM descriptor: Smooth Equivariant Zone-bridging Model.
+"""DPA4 maps atomic neighborhoods to invariant features for the fitting network.
 
-dpmodel (array-API) backend
+Forces follow by differentiating the fitted energy. Each distinct cutoff has
+one edge cache and radial projection. The first cutoff supplies the initial
+node embeddings. Interaction blocks update the node state, and the readout
+produces invariant features. Tensor heads can also request degree-one vectors.
 
-This implementation is designed around two goals:
-
-1) Conservative forces: the descriptor is computed from differentiable energy.
-2) Efficient inference: edge geometry is shared, and blocks with the same
-   cutoff reuse their radial features and geometric caches.
-
-Shared descriptor building blocks live in the `dpa4_nn` subpackage.
-
-Runtime flow at a glance:
-1) Build shared geometry and an edge cache for every distinct cutoff.
-2) Run interaction blocks on their compact edge sets.
-3) Return scalar (`l=0`) descriptor channels for fitting.
-
-Layout notes
-------------
-- Node-level backbone features use contiguous `(N, D_node, 1, C)` where
-  `D_node=(l_schedule[i]+extra_node_l+1)^2` and `C=channels`.
-- The singleton focus axis is kept only to reuse the existing equivariant
-  operators; real multi-focus structure lives strictly inside `SO2Convolution`.
-- Edge-level SO(2) internal operators keep m-major reduced layout
-  `(E, F, D_m_trunc, Cf)` with `F=n_focus` and `Cf=focus_dim` inside the
-  SO(2) branch only.
+Node features have shape (N, D_node, 1, C) with C channels and
+D_node = (l_schedule[i] + extra_node_l + 1)**2 in block i. The focus axis
+expands inside the edge convolution, where the reduced m-major layout has
+shape (E, F, D_m_trunc, Cf) with F streams of width Cf.
 """
 
 from __future__ import (
@@ -53,6 +37,8 @@ from deepmd.dpmodel.binding import (
     set_parameter,
 )
 from deepmd.dpmodel.charge_state import (
+    CHARGE_STATE_WIDTH,
+    canonicalize_charge_spin,
     validate_charge_state,
 )
 from deepmd.dpmodel.neighbor.contact_clamp import (
@@ -77,20 +63,37 @@ from deepmd.dpmodel.neighbor.short_range import (
     drop_retired_descriptor_options,
 )
 from deepmd.dpmodel.nn.expert_route import (
+    NO_STATE_ROUTER,
     ExpertComponent,
     UnitRoute,
+)
+from deepmd.dpmodel.nn.network import (
+    resolve_swiglu_hidden_width,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
+    get_promoted_dtype,
     get_xp_precision,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
+from deepmd.dpmodel.spin import (
+    validate_spin_mode,
+)
+from deepmd.dpmodel.stats.envelope import (
+    load_or_measure_envelope_mass,
+    merge_envelope_mass,
+    store_envelope_mass,
+)
 
+from . import (
+    type_tables,
+)
 from .base_descriptor import (
     BaseDescriptor,
 )
@@ -99,11 +102,9 @@ from .dpa4_nn import (
     norm,
     radial,
 )
-from .dpa4_nn.attention import (
-    inverse_softplus,
-)
 from .dpa4_nn.attn_res import (
     DepthAttnRes,
+    node_scalar,
 )
 from .dpa4_nn.block import (
     SeZMInteractionBlock,
@@ -112,10 +113,7 @@ from .dpa4_nn.edge_cache import (
     EdgeCache,
     _edge_cache_from_arrays,
     edge_cache_to_dtype,
-    load_or_measure_envelope_mass,
-    merge_envelope_mass,
     restrict_edge_cache,
-    store_envelope_mass,
 )
 from .dpa4_nn.ffn import (
     EquivariantFFN,
@@ -124,12 +122,13 @@ from .dpa4_nn.indexing import (
     get_so3_dim_of_lmax,
 )
 from .dpa4_nn.so2 import (
+    attention_layout,
     radial_mixing,
 )
 from .dpa4_nn.utils import (
-    ATTN_RES_MODES,
-    get_promoted_dtype,
-    kernels_enabled,
+    SO3_READOUT_MODES,
+    normalize_mode,
+    parse_depth_attn_res,
 )
 from .dpa4_nn.variables import (
     collect_module_variables,
@@ -138,7 +137,6 @@ from .dpa4_nn.variables import (
 )
 from .dpa4_nn.wignerd import (
     WignerDCalculator,
-    build_edge_quaternion,
 )
 from .features import (
     GraphFeatures,
@@ -172,17 +170,58 @@ DEFAULT_SANDWICH_NORM = (False, True, True, False)
 DEFAULT_S2_ACTIVATION = (False, True)
 
 
+def _flags(
+    name: str,
+    value: list[bool],
+    labels: tuple[str, ...],
+    *,
+    coerce: bool = False,
+) -> list[bool]:
+    """Validate positional flags, preserving options that accept truth values."""
+    if (
+        not isinstance(value, list)
+        or len(value) != len(labels)
+        or (not coerce and any(not isinstance(flag, bool) for flag in value))
+    ):
+        raise ValueError(
+            f"`{name}` must be a list[bool] of length {len(labels)}: "
+            f"[{', '.join(labels)}]"
+        )
+    return [bool(flag) for flag in value]
+
+
+def _block_depths(
+    name: str, value: int | list[int], count: int, minimum: int
+) -> tuple[int | list[int], list[int]]:
+    """Keep the configured scalar or list and resolve a depth for each block."""
+    if isinstance(value, int):
+        if value < minimum:
+            raise ValueError(f"`{name}` must be >= {minimum}")
+        depth = int(value)
+        return depth, [depth] * count
+    schedule = [int(depth) for depth in value]
+    if len(schedule) != count:
+        raise ValueError(
+            f"`{name}` must be an integer or hold one entry per block, "
+            f"got {len(schedule)} entries for {count} blocks"
+        )
+    if any(depth < minimum for depth in schedule):
+        raise ValueError(f"`{name}` entries must be >= {minimum}")
+    return schedule, schedule
+
+
 @BaseDescriptor.register("dpa4")
 class DescrptDPA4(ExpertComponent, BaseDescriptor):
     r"""
-    SeZM descriptor.
+    DPA4 descriptor (Smooth Equivariant Zone-bridging Model).
 
     DPA4 stores the state of atom :math:`i` at layer :math:`l` as SO(3)
     coefficients :math:`\mathbf h_i^{(l,\ell,m)}`.  For an edge :math:`j\to i`,
-    the source state is rotated into an edge-aligned frame, processed by an
-    SO(2)-equivariant convolution, and rotated back:
+    the SO(2) path rotates the source state into the local frame, applies
+    an equivariant convolution and rotates the result back.
 
     .. math::
+
         \mathbf q_{ji}^{(l)} =
         \mathbf D(\hat{\mathbf r}_{ji})^{-1}\mathbf h_j^{(l)},
         \qquad
@@ -216,10 +255,10 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
     The AttnRes modes replace these baseline shortcuts with selective
     depth-wise aggregation before the SO(2) and/or FFN units.
 
-    The final read-out applies the configured scalar/equivariant read-out to
-    the last interaction state and then keeps its invariant scalar output:
+    The readout maps the last node state to an invariant descriptor:
 
     .. math::
+
         \mathcal D_i = \operatorname{ScalarReadout}_{\mathrm{mode}}
         \left(\mathbf h_i^{(L)}\right).
 
@@ -231,13 +270,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
 
     The weights :math:`w_{ji}` are either cutoff-envelope weights or normalized
     attention weights, depending on ``n_atten_head``.
-
-    Execution outline
-    -----------------
-    1. Build a per-forward `EdgeCache` (geometry, envelope, Wigner-D).
-    2. Build radial/type edge features per cutoff and reuse across matching blocks.
-    3. Run `SeZMInteractionBlock` stack with optional l/m schedules.
-    4. Extract scalar channels and apply the final scalar FFN.
 
     Parameters
     ----------
@@ -252,7 +284,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         Cutoff radius in Å, or one radius per block in any order. The graph
         uses the largest radius; initial environment and geometric features
         use the first block's radius. Each smaller radius has a compact edge
-        cache and its own envelopes and density floor.
+        cache and its own envelopes and density floor. Without a measured
+        density floor, the default scales as the cube of the cutoff ratio.
     env_exp
         C^3 cutoff envelope exponents. A list `[rbf_env_exp, edge_env_exp]`
         specifies the radial-basis and message-passing envelopes separately.
@@ -269,12 +302,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
     n_radial
         Number of radial basis functions.
     radial_mlp
-        Hidden layer sizes for radial networks. An output layer of size
-        `(max(l_schedule)+extra_node_l+1)*channels` will be automatically appended.
+        Hidden widths of the radial network. Its final projection produces
+        ``channels`` features for every degree through the initial node degree.
     edge_norm
-        Channel RMSNorm on the descriptor's cutoff-vanishing branches: the
-        radial network hidden layers, the environment-seed FiLM scale/shift
-        logits, and the cross-focus competition scalars. A bool switches all
+        Channel RMSNorm on the radial hidden layers, environment-seed FiLM
+        logits and focus scores. The edge envelope suppresses the aggregated
+        contribution at the cutoff. A bool switches all
         three together; a list of three bools ``[radial, film, focus]``
         switches them individually. Disabled norms are identity
         pass-throughs. The post-SO(2) residual scaling follows the ``radial``
@@ -295,53 +328,35 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         neighborhood a small perturbation of the isolated atom, where a small
         floor hands a lone neighbor the weight of several bulk neighbors.
     use_env_seed
-        If True, seed the initial node state with local-environment information:
-        apply environment matrix FiLM conditioning on l=0 features using 4D
-        `[s, s*r_hat]` representation, and enable the non-scalar geometric
-        initial embedding when `max(l_schedule) + extra_node_l > 0`. If False, the initial state
-        contains only atom-local scalar features before message passing.
-        Native spin requires True to retain neighbor spin correlations. FiLM
-        deltas are normalized and scaled with learnable strengths initialized
-        to small values. Internal dimensions are derived from `channels`:
-        `embed_dim=min(channels, 128)`,
-        `axis_dim=min(4 if embed_dim < 64 else 8, embed_dim-1)`,
-        `type_dim=clamp(channels//4, 8, 32)`,
-        `rbf_out_dim=max(32, embed_dim-2*type_dim)`,
-        `hidden_dim=min(256, max(2*embed_dim, rbf_out_dim+2*type_dim))`.
+        Condition scalar type features on the local geometry through a
+        learned scale and shift. A positive initial node degree also enables
+        geometric initialization of nonscalar coefficients. Native spin
+        requires this option to capture correlations with neighboring moments.
     random_gamma
-        If True, apply a random roll about the edge-aligned local ``+Z`` axis
-        before building the Wigner-D blocks. The roll is sampled independently
-        per edge and per forward call.
+        When enabled, each training pass samples an independent roll about
+        the local +Z axis of each edge. Inference and Hessian-vector products
+        use a fixed frame.
     edge_cartesian
-        If True, every block whose message-passing degree is ``1`` or ``2``
-        replaces its per-edge SO(2) rotation-frame tensor product with the
-        equivalent global-frame Cartesian rank-2 tensor product, removing the two
-        per-edge Wigner-D rotations. Blocks with degree ``0`` or ``>= 3`` keep
-        the SO(2) path. When every block takes the Cartesian path the full
-        Wigner-D construction is skipped automatically, and the geometric initial
-        embedding falls back to the zonal coupling.
+        Select a global-frame Cartesian tensor product for degrees 1 and 2.
+        It bypasses radial degree mixing and is incompatible with the
+        node-wise and message-node grid products. Other degrees use SO(2).
     node_cartesian
         Per-node global-frame Cartesian rank-2 tensor product on the aggregated
         message, applied in every block whose message-passing degree is ``1`` or
         ``2``. Configured by a ``"<mode>:<layers>"`` string where ``mode`` is
         ``"default"`` (one-sided product) or ``"parity"`` (symmetrized product)
         and ``layers`` is the stack depth; a bare integer ``N`` is shorthand for
-        ``"default:N"``, and ``"none"`` disables it. Orthogonal to
-        ``edge_cartesian``: either, both, or neither may be set. Unlike
-        ``edge_cartesian`` it does not affect the Wigner-D construction, since the
-        per-edge message path is left unchanged.
+        ``"default:N"``, and ``"none"`` disables it. This choice is independent
+        of ``edge_cartesian``. When active, parity forces the symmetrized product.
     lmax
-        Maximum degree, only used when `l_schedule` is None.
+        Maximum message degree when the schedule is absent or empty.
     l_schedule
-        Degree of each block, e.g. [3, 3, 2] or [1, 2]. If set, lmax and
-        n_blocks will be ignored. The node features, the radial features and
-        the edge rotations cover the largest degree of the schedule; a block of
-        lower degree updates the coefficients up to its own degree, and the
-        higher coefficients pass on unchanged to the blocks and the read-out
-        that read them. A decreasing schedule narrows the features towards the
-        read-out; an increasing one lets cheap early blocks lead to a full last
-        block. An increasing schedule requires the descriptor-level attention
-        residuals to be off.
+        Message degree per block. A nonempty schedule fixes the block count
+        and sets the initial node degree to its largest entry plus
+        ``extra_node_l``. An empty schedule uses ``lmax + extra_node_l``.
+        Blocks update coefficients through their own node degree, retaining
+        higher degrees unchanged if a later block needs them. Rising schedules
+        require both descriptor-level attention residuals to be disabled.
     mmax
         Maximum SO(2) order (|m|), only used when `m_schedule` is None.
         If None, defaults to the per-block `lmax` (i.e. `m_schedule = l_schedule`).
@@ -359,23 +374,21 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         The node degree of block `i` is `l_schedule[i] + extra_node_l`, while
         SO(2) message passing still uses `l_schedule[i]`.
     n_blocks
-        Number of blocks (only used when `l_schedule` is None). ``0`` disables
-        the interaction blocks and builds the zero-block descriptor: type
-        embedding, optional env FiLM and geometric initial embedding, then the
-        final SO(3) read-out. The backbone degree is taken from `lmax`
-        (plus `extra_node_l`). Geometry then enters only through the GIE, which
-        is active when `use_env_seed=True` and `lmax + extra_node_l > 0`.
+        Number of interaction blocks when ``l_schedule`` is absent. With zero
+        blocks, the scalar or SO(3) readout operates on the initial features.
+        The optional environment seed still supplies local geometry.
     so2_norm
         If True, apply intermediate ReducedEquivariantRMSNorm between SO(2) mixing layers.
         When False (default), no normalization is applied between layers.
     mixing_layers
-        Number of learnable mixing layers in the per-edge message core of each
-        block (legacy alias: ``so2_layers``). An integer applies to every block;
-        a list gives the count of each block, so that cheap early blocks can
-        lead to a full last block (e.g. ``[1, 3]``). ``0`` applies only the
-        edge-condition modulation: the rotation-free per-degree radial scaling on
-        the SO(2) path, or a single ``x @ T_e`` when ``edge_cartesian`` applies.
-        The per-node ``node_cartesian`` stack carries its own independent depth.
+        Number of learnable edge mixers, as an integer or one count per block.
+        With zero mixers, SO(2) skips rotations only when ``radial_so2_mode``
+        is ``"none"`` and no node-wise grid product is active. The Cartesian
+        path still applies one edge tensor product. The node Cartesian stack
+        has independent depth.
+    so2_layers
+        Alias for ``mixing_layers``. Supply only one name. Direct Python calls
+        that supply both use ``so2_layers``.
     so2_attn_res
         SO(2)-internal depth-wise attention residual mode inside each interaction
         block. Must be one of ``"none"``, ``"independent"``, or ``"dependent"``.
@@ -437,9 +450,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         entries control the SO(2) convolution cross-grid paths, and the ``ffn``
         entry controls the block-internal FFN grid path.
     env_seed_embed_dim
-        Internal width of the initial environment embedding. Zero resolves to
-        the node width capped at 128. The FiLM output still has two channels per
-        node channel when this edge embedding width is set independently.
+        Set a positive value to override the default width of
+        ``min(channels, 128)``. The FiLM projection still produces two
+        outputs per node channel.
     use_element_prior
         Add the zero-initialized projection of the standardized periodic-table
         descriptors of each type to the node and environment type embeddings. The projection
@@ -492,9 +505,10 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         ``ffn_enabled=True`` makes the block-internal FFN path use
         ``activation_function="silu"`` and ``glu_activation=True``.
         S2-grid resolutions are resolved automatically per block. The
-        tensor-product grid uses ``[2 * mmax + 4, ceil_even(3 * lmax + 2)]``
-        in the SO(2) branch, and the FFN branch lifts it to a square
-        ``[max(R_phi, R_theta), max(R_phi, R_theta)]`` grid. Lebedev branches
+        SO(2) tensor-product grid uses the smallest even azimuthal count
+        of at least ``2 * mmax + 4`` and strictly above ``3 * mmax``, with
+        ``ceil_even(3 * lmax + 2)`` polar points. The FFN uses the larger
+        dimension on both axes. Lebedev branches
         use the smallest packaged rule with precision at least ``3 * lmax``.
         The final ``l=0`` output FFN is unchanged.
     ffn_so3_grid
@@ -528,20 +542,13 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         coupling paths of the SO(3) grid where the energy is extracted, while
         blocks of order 0 run on the cheaper S2-like slice.
     readout_layers
-        Number of stacked equivariant residual read-out FFNs (default ``1``).
-        Every layer is an ``x + FFN(x)`` residual block sharing the read-out
-        degree; intermediate layers keep the full SO(3) tensor so high-degree
-        geometry is folded into ``l=0`` repeatedly, and only the final layer
-        slices the ``l=0`` channel from its residual sum. With ``so3_readout`` of
-        ``"none"`` the stack is a degree-0 scalar residual MLP on the ``l=0``
-        slice.
+        Number of residual FFNs in the readout. Scalar readout uses only
+        the l=0 slice throughout. In SO(3) mode intermediate layers retain
+        all degrees, and the final layer adds its scalar update to the
+        scalar residual.
     readout_norm
-        Whether the read-out reads the node features through an equivariant RMS
-        normalization, the final normalization of a pre-norm network. Every
-        block branch already reads its input normalized, but the residual
-        stream itself is not, and the quadratic grid product of the read-out
-        would square any growth of it where the geometry leaves the training
-        data, such as the sparse neighborhood of an isolated pair.
+        Apply equivariant RMS normalization before readout independently of
+        the block normalization settings.
     lebedev_quadrature
         Either one boolean applied to both S2 branches, or two booleans
         ``[so2_enabled, ffn_enabled]`` aligned with ``s2_activation``. If
@@ -553,15 +560,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         It is overridden to ``"silu"`` only on paths whose ``s2_activation``
         switch is enabled.
     glu_activation
-        Base GLU switch for FFN. The block-internal FFN path overrides it to
-        ``True`` only when ``s2_activation[1]=True``. The final ``l=0`` output
-        FFN always keeps this user-provided value.
-    use_amp
-        If True, use automatic mixed precision (AMP) with bfloat16 on CUDA
-        during training. This can improve speed and reduce memory usage.
-        Enabling this option is recommended on GPUs with native bfloat16 support.
-        Disable it on GPUs without native bfloat16 support to avoid runtime
-        errors or additional conversion overhead.
+        Enable GLU in the FFN. The block FFN always uses GLU when either
+        ``s2_activation[1]`` or ``ffn_so3_grid`` is enabled. The readout
+        retains the configured value.
     exclude_types
         List of excluded type pairs.
     precision
@@ -588,19 +589,23 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         separation of a pair that becomes its data edge (see
         :class:`~deepmd.dpmodel.neighbor.contact_clamp.ContactClamp`).
     add_chg_spin_ebd
-        If True, add frame-level charge/spin condition embedding to scalar type
-        features before edge features are built.
+        Shift scalar type embeddings by the frame charge and spin multiplicity.
     default_chg_spin
-        Default frame-level charge/spin condition `[charge, spin]`. This value is
-        used when `add_chg_spin_ebd=True` and no explicit `charge_spin` tensor is
-        provided at the descriptor or SeZM model boundary.
+        Default ``[charge, multiplicity]`` pair when frame conditions are absent.
+    use_spin
+        Magnetic atom types, as one boolean per type. Nonmagnetic moments
+        contribute zero to all spin contractions.
+    spin_mode
+        The exchange mode uses squared moment magnitudes and pairwise dot
+        products. The orbit mode also uses the squares and product of the two
+        bond projections. Both preserve global spin reversal.
     moe
         Mixture of experts (MoE) of the feed-forward networks of the
         interaction blocks and of the read-out (see
         :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`), as
         ``{"n_experts": K, "element": ..., "mat_prob": p, "router":
         {...}}`` with the defaults of
-        :func:`~deepmd.dpmodel.nn.expert_route.normalize_moe`. Every map of
+        :func:`~deepmd.dpmodel.nn.experts.normalize_moe`. Every map of
         these networks computes the atom ``i`` with the weight
         ``W + V_task + U_element(i) + sum_k c_k A_k``: the shared weight, the
         increment of the task of the model, the increment of the element of
@@ -617,12 +622,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
 
     Notes
     -----
-    SeZM does not use the traditional environment matrix (r, a_x, a_y, a_z).
-    Instead, it uses radial basis functions and spherical harmonics directly.
-    The mean/stddev statistics are kept for interface compatibility but are not
-    actively used in the forward pass.
+    The mean and stddev buffers are empty by default. Only the envelope mass
+    enters neighborhood normalization when ``density_floor`` is configured.
     """
 
+    accepts_native_spin = True
+    _type_tables = type_tables
     _embedding = embedding
     _norm = norm
     _radial = radial
@@ -693,7 +698,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         lebedev_quadrature: bool | list[bool] | None = True,
         activation_function: str = "silu",
         glu_activation: bool = True,
-        use_amp: bool = True,
         exclude_types: list[tuple[int, int]] | None = None,
         precision: str = "float32",
         eps: float = 1e-7,
@@ -709,6 +713,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         parity: bool = False,
         moe: dict[str, Any] | None = None,
     ) -> None:
+        if so2_layers is not None:
+            mixing_layers = so2_layers
         self.version = float(self.LATEST_VERSION)
         if env_exp is None:
             env_exp = list(DEFAULT_ENV_EXP)
@@ -747,62 +753,46 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
 
         self.channels = int(channels)
         self.n_focus = int(n_focus)
-        if self.n_focus < 1:
-            raise ValueError("`n_focus` must be >= 1")
         self.focus_dim = int(focus_dim)
-        if self.focus_dim < 0:
-            raise ValueError("`focus_dim` must be >= 0")
         self.basis_type = str(basis_type).lower()
         self.n_radial = int(n_radial)
         if radial_mlp is None:
             radial_mlp = list(DEFAULT_RADIAL_MLP)
         self.radial_mlp = [self.channels if x == 0 else int(x) for x in radial_mlp]
         if isinstance(edge_norm, bool):
-            self.radial_norm = edge_norm
-            self.film_norm = edge_norm
-            self.focus_norm = edge_norm
-        elif (
-            isinstance(edge_norm, (list, tuple))
-            and len(edge_norm) == 3
-            and all(isinstance(v, bool) for v in edge_norm)
-        ):
-            self.radial_norm = bool(edge_norm[0])
-            self.film_norm = bool(edge_norm[1])
-            self.focus_norm = bool(edge_norm[2])
-        else:
-            raise ValueError(
-                "edge_norm must be a bool or a list[bool] of length 3: [radial, film, focus]"
-            )
+            edge_norm = [edge_norm] * 3
+        elif isinstance(edge_norm, tuple):
+            edge_norm = list(edge_norm)
+        self.radial_norm, self.film_norm, self.focus_norm = _flags(
+            "edge_norm", edge_norm, ("radial", "film", "focus")
+        )
         if sandwich_norm is None:
             sandwich_norm = list(DEFAULT_SANDWICH_NORM)
-        if not isinstance(sandwich_norm, (list, tuple)) or len(sandwich_norm) != 4:
-            raise ValueError(
-                "sandwich_norm must be a list[bool] of length 4: [so2_pre, so2_post, ffn_pre, ffn_post]"
-            )
-        self.sandwich_norm = [bool(x) for x in sandwich_norm]
-        self.so2_pre_norm = self.sandwich_norm[0]
-        self.so2_post_norm = self.sandwich_norm[1]
-        self.ffn_pre_norm = self.sandwich_norm[2]
-        self.ffn_post_norm = self.sandwich_norm[3]
-        if s2_activation is None:
-            s2_activation = list(DEFAULT_S2_ACTIVATION)
-        if not isinstance(s2_activation, list) or len(s2_activation) != 2:
-            raise ValueError(
-                "`s2_activation` must be a list[bool] of length 2: [so2_activation, ffn_activation]"
-            )
-        if any(not isinstance(flag, bool) for flag in s2_activation):
-            raise ValueError(
-                "`s2_activation` must be a list[bool] of length 2: [so2_activation, ffn_activation]"
-            )
-        self.s2_activation = list(s2_activation)
+        elif isinstance(sandwich_norm, tuple):
+            sandwich_norm = list(sandwich_norm)
+        self.sandwich_norm = _flags(
+            "sandwich_norm",
+            sandwich_norm,
+            ("so2_pre", "so2_post", "ffn_pre", "ffn_post"),
+            coerce=True,
+        )
+        (
+            self.so2_pre_norm,
+            self.so2_post_norm,
+            self.ffn_pre_norm,
+            self.ffn_post_norm,
+        ) = self.sandwich_norm
+        self.s2_activation = _flags(
+            "s2_activation",
+            list(DEFAULT_S2_ACTIVATION) if s2_activation is None else s2_activation,
+            ("so2_activation", "ffn_activation"),
+        )
         self.ffn_so3_grid = bool(ffn_so3_grid)
         self.node_wise_s2 = bool(node_wise_s2)
         self.node_wise_so3 = bool(node_wise_so3)
         self.message_node_s2 = bool(message_node_s2)
         self.message_node_so3 = bool(message_node_so3)
-        self.so3_readout = str(so3_readout).lower()
-        if self.so3_readout not in {"none", "glu", "mlp"}:
-            raise ValueError("`so3_readout` must be one of 'none', 'glu', or 'mlp'")
+        self.so3_readout = normalize_mode("so3_readout", so3_readout, SO3_READOUT_MODES)
         self.readout_layers = int(readout_layers)
         self.use_readout_norm = bool(readout_norm)
         if self.readout_layers < 1:
@@ -814,15 +804,11 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             lebedev_quadrature = [True, True]
         elif isinstance(lebedev_quadrature, bool):
             lebedev_quadrature = [lebedev_quadrature, lebedev_quadrature]
-        if not isinstance(lebedev_quadrature, list) or len(lebedev_quadrature) != 2:
-            raise ValueError(
-                "`lebedev_quadrature` must be a bool or a list[bool] of length 2: [so2_quadrature, ffn_quadrature]"
-            )
-        if any(not isinstance(flag, bool) for flag in lebedev_quadrature):
-            raise ValueError(
-                "`lebedev_quadrature` must be a bool or a list[bool] of length 2: [so2_quadrature, ffn_quadrature]"
-            )
-        self.lebedev_quadrature = list(lebedev_quadrature)
+        self.lebedev_quadrature = _flags(
+            "lebedev_quadrature",
+            lebedev_quadrature,
+            ("so2_quadrature", "ffn_quadrature"),
+        )
         self.activation_function = str(activation_function)
         self.glu_activation = bool(glu_activation)
 
@@ -842,15 +828,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             if (self.ffn_s2_activation or self.ffn_so3_grid)
             else self.glu_activation
         )
-        self.out_activation_function = self.activation_function
-        self.out_glu_activation = self.glu_activation
-        self.precision = np.dtype(PRECISION_DICT[str(precision).lower()]).name
+        self.precision = precision_name(str(precision))
         self.compute_precision = str(
             np.dtype(get_promoted_dtype(PRECISION_DICT[self.precision])).name
         )
         self.mlp_bias = bool(mlp_bias)
         self.layer_scale = bool(layer_scale)
-        self.use_amp = bool(use_amp)
         self.trainable = bool(trainable)
         self.seed = seed
         self.random_gamma = bool(random_gamma)
@@ -872,9 +855,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         # ``use_spin`` flags enable the native spin embedding.
         self.use_spin = None if use_spin is None else [bool(x) for x in use_spin]
         self.parity = bool(parity) or self.use_spin is not None
-        self.spin_mode = spin_mode
-        if spin_mode not in {"exchange", "orbit"}:
-            raise ValueError("`spin_mode` must be exchange or orbit")
+        self.spin_mode = validate_spin_mode(spin_mode)
 
         # === Contact clamp of a bridged descriptor ===
         # Below the data edge of a pair the separation every geometric read
@@ -902,12 +883,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         if env_seed_embed_dim < 0:
             raise ValueError("env_seed_embed_dim must be non-negative")
         self.env_seed_embed_dim = int(env_seed_embed_dim) or min(self.channels, 128)
-        self.env_seed_type_dim = min(32, max(8, self.env_seed_embed_dim // 4))
-        axis_dim = 4 if self.env_seed_embed_dim < 64 else 8
-        self.env_seed_axis_dim = min(axis_dim, max(1, self.env_seed_embed_dim - 1))
-        rbf_out_dim = max(32, self.env_seed_embed_dim - 2 * self.env_seed_type_dim)
-        g_in_dim = rbf_out_dim + 2 * self.env_seed_type_dim
-        self.env_seed_hidden_dim = min(256, max(2 * self.env_seed_embed_dim, g_in_dim))
 
         # === Split deterministic seeds at the descriptor top-level ===
         seed_type_embedding = child_seed(self.seed, 0)
@@ -950,29 +925,13 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         self.rad_sizes_per_block = [l + 1 for l in self.l_schedule]
 
         self.so2_norm = bool(so2_norm)
-        # ``so2_layers`` is the legacy alias for ``mixing_layers``; when supplied
-        # it takes precedence so existing configs keep working.
-        mixing_layers = mixing_layers if so2_layers is None else so2_layers
-        self.mixing_layers = (
-            int(mixing_layers)
-            if isinstance(mixing_layers, int)
-            else [int(x) for x in mixing_layers]
+        self.mixing_layers, self.mixing_schedule = _block_depths(
+            "mixing_layers", mixing_layers, self.n_blocks, 0
         )
-        self.mixing_schedule = (
-            [self.mixing_layers] * self.n_blocks
-            if isinstance(self.mixing_layers, int)
-            else self.mixing_layers
+        self.ffn_blocks, self.ffn_block_schedule = _block_depths(
+            "ffn_blocks", ffn_blocks, self.n_blocks, 1
         )
-        if len(self.mixing_schedule) != self.n_blocks:
-            raise ValueError(
-                "`mixing_layers` must be an integer or hold one entry per block, "
-                f"got {len(self.mixing_schedule)} entries for {self.n_blocks} blocks"
-            )
-        self.so2_attn_res_mode = str(so2_attn_res).lower()
-        if self.so2_attn_res_mode not in ATTN_RES_MODES:
-            raise ValueError(
-                "`so2_attn_res` must be one of 'none', 'independent', or 'dependent'"
-            )
+        self.so2_attn_res_mode = normalize_mode("so2_attn_res", so2_attn_res)
         self.radial_so2_mode, self.radial_so2_rank = radial_mixing(
             radial_so2_mode, radial_so2_rank
         )
@@ -983,19 +942,24 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         )
         self.out_ffn_neurons = self._resolve_ffn_neurons(
             self.ffn_neurons,
-            glu_activation=self.out_glu_activation,
+            glu_activation=self.glu_activation,
         )
-        self.grid_mlp = self._broadcast_grid_setting(
-            grid_mlp,
-            name="grid_mlp",
-            cast=bool,
+        self.grid_mlp = _flags(
+            "grid_mlp",
+            grid_mlp if isinstance(grid_mlp, list) else [grid_mlp] * 3,
+            ("node_wise", "message_node", "ffn"),
+            coerce=True,
         )
-        self.grid_branch = self._broadcast_grid_setting(
-            grid_branch,
-            name="grid_branch",
-            cast=int,
-            non_negative=True,
-        )
+        if not isinstance(grid_branch, list):
+            grid_branch = [grid_branch] * 3
+        if len(grid_branch) != 3:
+            raise ValueError(
+                "`grid_branch` must be an int or a list[int] of length 3: "
+                "[node_wise, message_node, ffn]"
+            )
+        self.grid_branch = [int(entry) for entry in grid_branch]
+        if min(self.grid_branch) < 0:
+            raise ValueError("`grid_branch` entries must be non-negative")
         (
             self.node_wise_grid_mlp,
             self.message_node_grid_mlp,
@@ -1018,28 +982,11 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                     "`use_element_prior` needs one element per type, but the "
                     f"`type_map` holds {len(self.type_map)} for {self.ntypes} types"
                 )
-        self.ffn_blocks = (
-            int(ffn_blocks)
-            if isinstance(ffn_blocks, int)
-            else [int(depth) for depth in ffn_blocks]
+        self.full_attn_res_mode, self.block_attn_res_mode = parse_depth_attn_res(
+            full_attn_res, block_attn_res
         )
-        self.ffn_block_schedule = self._resolve_ffn_blocks(self.ffn_blocks)
-        self.full_attn_res_mode = str(full_attn_res).lower()
-        if self.full_attn_res_mode not in ATTN_RES_MODES:
-            raise ValueError(
-                "`full_attn_res` must be one of 'none', 'independent', or 'dependent'"
-            )
-        self.block_attn_res_mode = str(block_attn_res).lower()
-        if self.block_attn_res_mode not in ATTN_RES_MODES:
-            raise ValueError(
-                "`block_attn_res` must be one of 'none', 'independent', or 'dependent'"
-            )
         self.use_full_attn_res = self.full_attn_res_mode != "none"
         self.use_block_attn_res = self.block_attn_res_mode != "none"
-        if self.use_full_attn_res and self.use_block_attn_res:
-            raise ValueError(
-                "`full_attn_res` and `block_attn_res` cannot both be enabled"
-            )
         if (self.use_full_attn_res or self.use_block_attn_res) and any(
             self.node_pass_dims[i] > self.node_ebed_dims[i]
             for i in range(self.n_blocks)
@@ -1053,14 +1000,13 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         self.atten_f_mix = bool(atten_f_mix)
         self.use_atten_v_proj = bool(atten_v_proj)
         self.use_atten_o_proj = bool(atten_o_proj)
-        so2_focus_dim = self.channels if self.focus_dim == 0 else self.focus_dim
-        attn_focus_dim = (
-            self.n_focus * so2_focus_dim if self.atten_f_mix else so2_focus_dim
-        )
-        if self.n_atten_head > 0 and attn_focus_dim % self.n_atten_head != 0:
-            raise ValueError(
-                "`n_atten_head` must divide the attention width "
-                "(`focus_dim` or `n_focus * focus_dim` when `atten_f_mix=True`)"
+        if not self.n_blocks:
+            attention_layout(
+                self.channels,
+                self.n_focus,
+                self.focus_dim,
+                self.n_atten_head,
+                self.atten_f_mix,
             )
 
         # === Excluded type pairs ===
@@ -1068,7 +1014,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         self.emask = self._pair_exclude_mask_cls(self.ntypes, self.exclude_types)
 
         # === Type embedding ===
-        self.type_embedding = self._embedding.SeZMTypeEmbedding(
+        self.type_embedding = self._type_tables.SeZMTypeEmbedding(
             ntypes=self.ntypes,
             embed_dim=self.channels,
             precision=self.compute_precision,  # force fp32+
@@ -1106,23 +1052,25 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
 
         # === Env FiLM embedding (optional) ===
         if self.use_env_seed:
+            axis_dim, type_dim, hidden_dim = embedding.environment_widths(
+                self.env_seed_embed_dim
+            )
             self.env_seed_embedding: embedding.EnvironmentInitialEmbedding | None = (
                 self._embedding.EnvironmentInitialEmbedding(
                     ntypes=self.ntypes,
                     n_radial=self.n_radial,
                     channels=self.channels,
                     embed_dim=self.env_seed_embed_dim,
-                    axis_dim=self.env_seed_axis_dim,
-                    type_dim=self.env_seed_type_dim,
-                    hidden_dim=self.env_seed_hidden_dim,
+                    axis_dim=axis_dim,
+                    type_dim=type_dim,
+                    hidden_dim=hidden_dim,
                     mlp_bias=self.mlp_bias,
                     activation_function=self.activation_function,
-                    eps=self.eps,
                     use_spin=self.use_spin,
                     precision=self.compute_precision,  # force fp32+
                     trainable=self.trainable,
                     seed=seed_env_seed,
-                    element_prior=self._make_element_prior(self.env_seed_type_dim),
+                    element_prior=self._make_element_prior(type_dim),
                 )
             )
             # The FiLM logits derive from the env-seed matrix D = envᵀenv, which
@@ -1175,11 +1123,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             exponent=0 if isinstance(self.env_exp, int) else self.env_exp[0],
         )
 
-        # === Shared radial embedding: RBF -> per-l radial features ===
-        # Output dimension follows the first node degree, directly usable by
-        # GIE and truncated for each SO2Conv block.
-        # radial_mlp specifies hidden layer sizes; input/output layers are prepended/appended.
-        # Use fp32+ precision (same as RBF output) for numerical stability.
+        # The radial projection covers the largest node degree. The initial
+        # embeddings use the first cutoff, and each block retains its own degrees.
         radial_out_dim = (self.node_init_lmax + 1) * self.channels
         radial_mlp_layers = [self.n_radial, *self.radial_mlp, radial_out_dim]
         self.radial_embedding = self._radial.RadialMLP(
@@ -1197,16 +1142,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         )
 
         # === Edge-aligned Wigner-D calculator ===
-        # Cartesian blocks (degree 1 or 2) skip the SO(2) rotations, so the full
-        # per-edge Wigner-D blocks are built only when a block keeps the SO(2)
-        # path (tracked by ``_need_full_wigner``).
         block_edge_cartesian = [
             self.edge_cartesian and l_b in (1, 2) for l_b in self.l_schedule
         ]
         block_node_cartesian = [
             self.node_cartesian if l_b in (1, 2) else "none" for l_b in self.l_schedule
         ]
-        self._need_full_wigner = not all(block_edge_cartesian)
         self.wigner_calc = self._wigner_cls(
             lmax=self.mp_init_lmax,
             eps=self.eps,
@@ -1302,68 +1243,35 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 )
             )
         self.blocks = module_list(self, blocks)
-        # The first block of the largest degree builds the packed Wigner runs
-        # that the initial embedding of an accelerated backend reads at that
-        # degree.
-        self._widest_block_index = (
-            self.l_schedule.index(self.lmax) if self.l_schedule else 0
+        self._need_full_wigner = any(
+            block.so2_conv.needs_local_frame for block in self.blocks
         )
 
-        # Accelerated backends may replace the distance-to-radial chain and the
-        # packed Wigner-D construction. The array-API reference leaves these
-        # hooks unbound and always retains the dense Wigner matrices.
-        self._cuda_radial_fn = None
-        self._cuda_wigner_fn = None
-        self._canonical_slot_csr = None
-        self._wigner_free_conv = False
-
         # === Optional descriptor-level attention residuals ===
-        self.final_block_attn_res = None
-        if self.use_full_attn_res:
-            self.final_full_attn_res: DepthAttnRes | None = self._attn_res_cls(
-                channels=self.channels,
-                input_dependent=self.full_attn_res_mode == "dependent",
-                eps=self.eps,
-                bias=self.mlp_bias,
-                precision=self.compute_precision,
-                trainable=self.trainable,
-                seed=child_seed(seed_full_attn, 2000),
-            )
-        else:
-            self.final_full_attn_res = None
-        if self.use_block_attn_res:
-            self.final_block_attn_res: DepthAttnRes | None = self._attn_res_cls(
-                channels=self.channels,
-                input_dependent=self.block_attn_res_mode == "dependent",
-                eps=self.eps,
-                bias=self.mlp_bias,
-                precision=self.compute_precision,
-                trainable=self.trainable,
-                seed=child_seed(seed_block_attn, 2000),
-            )
+        self.final_full_attn_res = self._final_attention(
+            self.full_attn_res_mode, seed_full_attn
+        )
+        self.final_block_attn_res = self._final_attention(
+            self.block_attn_res_mode, seed_block_attn
+        )
 
-        # === Final FFN stack for l=0 output mixing ===
-        # ``readout_layers`` residual blocks run in sequence (see
-        # ``_apply_readout``): ``readout_pre_layers`` keep the full SO(3) tensor
-        # and only the final ``output_ffn`` slices l=0. The final layer keeps the
-        # ``output_ffn`` name and ``seed_out`` so a single-layer read-out matches
-        # the single-module checkpoint layout.
-        readout_lmax = self.node_readout_lmax
+        # === Residual readout ===
+        # The final output layer retains its own checkpoint name and seed.
         readout_ffn_kwargs = {
-            "lmax": 0 if self.so3_readout == "none" else readout_lmax,
+            "lmax": 0 if self.so3_readout == "none" else self.node_readout_lmax,
             "channels": self.channels,
             "hidden_channels": self.out_ffn_neurons,
             "kmax": min(
                 self.kmax if self.readout_kmax is None else self.readout_kmax,
-                readout_lmax,
+                self.node_readout_lmax,
             ),
             "grid_mlp": self.so3_readout == "mlp",
             "grid_branch": 0,
             "precision": self.compute_precision,
             "s2_activation": False,
             "ffn_so3_grid": self.so3_readout != "none",
-            "activation_function": self.out_activation_function,
-            "glu_activation": self.out_glu_activation,
+            "activation_function": self.activation_function,
+            "glu_activation": self.glu_activation,
             "mlp_bias": self.mlp_bias,
             "experts": experts,
             "trainable": self.trainable,
@@ -1405,8 +1313,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             trainable=self.trainable,
         )
 
-        # === Statistics buffers (interface compatibility) ===
-        self.stats: dict[str, Any] | None = None
+        # The record stores empty mean and stddev buffers by default. Only
+        # envelope_mass enters normalization when density_floor is set.
         self.set_stat_mean_and_stddev(
             np.zeros(0, dtype=PRECISION_DICT[self.precision]),
             np.ones(0, dtype=PRECISION_DICT[self.precision]),
@@ -1449,10 +1357,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         comm_dict
             Cross-rank communication requires :meth:`call_graph`.
         fparam
-            Frame parameters with shape (nf, nfp). Not used by SeZM, kept for
-            interface compatibility.
+            DPA4 ignores frame parameters supplied through this argument.
         charge_spin
-            Frame-level charge and spin conditions with shape (nf, 2).
+            Frame charge and multiplicity pairs with shape (nf, 2).
         spin
             Spin vectors of the local atoms with shape (nf * nloc, 3).
 
@@ -1526,19 +1433,14 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         atype
             Flat node types with shape (N,).
         type_embedding
-            Accepted for graph-seam interface stability and ignored: DPA4
-            embeds types internally (``SeZMTypeEmbedding``) from ``atype``.
+            DPA4 computes type embeddings from ``atype`` and ignores this argument.
         comm_dict
-            Border-exchange tensors for parallel inference, threaded down to
-            the interaction blocks. The dpmodel backend implements no
-            cross-rank exchange on any lower path: a block that actually
-            needs it raises from the ``exchange_ghost_features`` leaf (see
-            ``_run_graph``), not here.
+            Border-exchange tensors for parallel inference. Exchanging ghost
+            features across ranks requires the PyTorch execution backend.
         spin
-            Per-node spin vectors with shape (N, 3) on the flat node axis, or
-            None. Consumed by ``spin_embedding`` (l=0 magnitude into the type
-            embedding, l=1 into the backbone and per-edge source features).
-            Ghost-free graphs need only per-local-atom spin.
+            Optional per-node moments with shape (N, 3). On-site magnitudes
+            shift scalar type embeddings, pair invariants modulate the radial
+            basis, and the environment seed contracts neighbor spin densities.
         charge_spin
             Frame charge and spin multiplicity with shape (nf, 2). A single
             pair broadcasts to all frames. When omitted, the descriptor uses
@@ -1562,15 +1464,16 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         ------
         NotImplementedError
             When ``comm_dict`` is provided and a block needs the cross-rank
-            exchange (raised by the per-block leaf).
+            exchange in the NumPy reference implementation.
         """
         n_nodes = atype.shape[0]
-        nf = graph.n_node.shape[0]
-        charge_spin = self._canonicalize_charge_spin(
-            charge_spin,
-            nf=nf,
-            ref=graph.edge_vec,
-        )
+        if self.charge_spin_embedding is not None:
+            charge_spin = canonicalize_charge_spin(
+                charge_spin,
+                self.default_chg_spin,
+                nf=graph.n_node.shape[0],
+                ref=graph.edge_vec,
+            )
         x_scalar, latent = self._run_graph(
             graph,
             atype,
@@ -1602,42 +1505,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         comm_dict: dict[str, Array] | None = None,
         condition: ExpertCondition | None = None,
     ) -> tuple[Array, Array]:
-        """Run the interaction blocks and the readout on the same edge geometry.
+        """Evaluate the invariant readout and packed multipoles on the graph.
 
-        The incoming graph already reflects model-level pair exclusions.
-        The descriptor applies its own exclusion mask before building edge
-        caches, so every block sees the same set of eligible pairs.
-        Communication metadata passes to the blocks that exchange halo rows.
-
-        Parameters
-        ----------
-        graph
-            Neighbor graph for the local atoms; ``edge_vec`` is the
-            geometry/autograd leaf, ``edge_mask`` flags valid edges.
-        atype_flat
-            Flat node types with shape (N,).
-        charge_spin
-            Optional charge/spin conditioning.
-        spin
-            Optional per-node spin vectors, shape (N, 3).
-        comm_dict
-            MPI communication metadata forwarded to the interaction blocks;
-            ``None`` for single-rank inference.
-        condition
-            Conditions of the frames of the nodes, which an MoE descriptor
-            reads; required with a router.
-
-        Returns
-        -------
-        tuple[Array, Array]
-            Scalar readout with shape (N, 1, 1, dim_out) in global precision
-            and the final multipole state in the descriptor precision.
-
-        Raises
-        ------
-        NotImplementedError
-            When ``comm_dict`` is provided and a block actually needs the
-            cross-rank exchange (raised by the per-block leaf, not here).
+        The descriptor adds its pair exclusions to the model mask before
+        building the edge caches. The scalar result has shape (N, 1, 1, C)
+        in global precision. The final node state has shape (N, D, 1, C)
+        in block precision.
         """
         # === Step 1. Select descriptor edges ===
         if self.exclude_types:
@@ -1667,8 +1540,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 type_ebed, spin, atype_flat, n_nodes=n_nodes
             )
 
-        # === Step 3. Build edge cache once (sparse edges) ===
-        training = self._in_training_mode()
+        # === Step 3. Geometry at the largest cutoff ===
+        random_gamma = self.random_gamma and self._in_training_mode()
         compute_dtype = get_xp_precision(xp, self.compute_precision)
         # The contact clamp reads the types at both ends of every edge.
         read_distance = (
@@ -1680,9 +1553,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 neighbor_type=xp.take(atype_flat, edge_index[0, ...]),
             )
         )
-        inference = not training and kernels_enabled(self)
-        use_fused_geometry = inference and self._use_fused_edge_geometry(edge_vec)
-        edge_cache = _edge_cache_from_arrays(
+        edge_cache = self._edge_geometry(
+            graph,
             type_ebed=type_ebed,
             edge_index=edge_index,
             edge_vec=edge_vec,
@@ -1693,43 +1565,16 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             read_distance=read_distance,
             edge_envelope=self.edge_envelope,
             radial_basis=self.radial_basis,
-            fused_radial=self._cuda_radial_fn if use_fused_geometry else None,
-            fused_wigner=self._cuda_wigner_fn if use_fused_geometry else None,
-            # Random local-Z roll is a training-only augmentation; the model
-            # is roll-equivariant, so inference fixes gamma.
-            random_gamma=self.random_gamma and training,
-            gamma=(
-                self._rotation_angles(edge_vec)
-                if self.random_gamma and training
-                else None
-            ),
-            wigner_calc=self.wigner_calc,
-            build_wigner=self._build_full_wigner(),
+            random_gamma=random_gamma,
+            gamma=self._rotation_angles(edge_vec) if random_gamma else None,
         )
 
-        if self._canonical_slot_csr is not None and inference:
-            edge_cache.csr_cache = self._canonical_slot_csr(graph)
-        edge_caches = self._prepare_block_edge_caches(edge_cache, atype_flat, spin)
-        edge_cache = edge_caches[0]
+        # === Step 4. Initial features at the first cutoff ===
+        by_cutoff = self._cutoff_features(edge_cache, atype_flat, spin)
+        edge_cache, radial_feat = by_cutoff[self.block_rcut[0]]
+        scalar = type_ebed
 
-        ebed_dim_0 = self.node_init_dim  # (node_init_lmax+1)^2
-        x0 = type_ebed  # (N, C)
-        x0_out = x0  # (N, C)
-
-        # === Step 4. Compute radial features for the initial seed (fp32+) ===
-        radial_feat_flat = self.radial_embedding(edge_cache.edge_rbf)
-        radial_feat = xp.reshape(
-            radial_feat_flat,
-            (
-                radial_feat_flat.shape[0],
-                self.node_init_lmax + 1,
-                self.channels,
-            ),
-        )  # (E, node_init_lmax+1, C)
-        if self.version >= 1.1:
-            radial_feat = radial_feat * xp.reshape(edge_cache.edge_env, (-1, 1, 1))
-
-        # === Step 5. Env FiLM conditioning (optional, fp32+) ===
+        # === Step 5. Condition the scalar channels on the local environment ===
         if self.use_env_seed:
             spin_flat = (
                 xp.reshape(spin, (n_nodes, 3))
@@ -1762,14 +1607,14 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             )
             scale = 1.0 + scale_strength * xp.tanh(scale_hat)  # (N, C)
             shift = shift_strength * xp.tanh(shift_hat)  # (N, C)
-            x0_out = x0 * scale + shift
+            scalar = type_ebed * scale + shift
 
         # === Step 6. Build backbone l=0 features ===
         x = xp.concat(
             [
-                xp.reshape(x0_out, (n_nodes, 1, 1, self.channels)),
+                xp.reshape(scalar, (n_nodes, 1, 1, self.channels)),
                 xp.zeros(
-                    (n_nodes, ebed_dim_0 - 1, 1, self.channels),
+                    (n_nodes, self.node_init_dim - 1, 1, self.channels),
                     dtype=type_ebed.dtype,
                     device=device,
                 ),
@@ -1777,7 +1622,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             axis=1,
         )  # (N, D, 1, C)
 
-        # === Step 7. Geometric Initial Embedding ===
+        # === Step 7. Geometric initialization of the nonscalar channels ===
         if self.use_gie:
             zonal_coupling = self._build_gie_zonal_coupling(edge_cache)
             x = (
@@ -1790,66 +1635,38 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 )[:, :, None, :]
             )
 
-        # === Step 8. Fuse edge type features into radial features (fp32+) ===
-        if self._variable_cutoffs:
-            rad_feat_per_block = self._block_radial_features(radial_feat, edge_caches)
-        else:
-            radial_feat = xp.astype(radial_feat, get_xp_precision(xp, self.precision))
-            radial_feat = radial_feat + xp.reshape(
-                xp.astype(
-                    edge_cache.edge_type_feat, get_xp_precision(xp, self.precision)
-                ),
-                (-1, 1, self.channels),
-            )
-            rad_feat_per_block = [
-                radial_feat[:, :rad_len, :] for rad_len in self.rad_sizes_per_block
-            ]
-
-        # === Step 9. Convert to self.dtype and run blocks ===
-        # The block stage is skipped entirely for the zero-block descriptor,
-        # sparing the working edge-cache dtype cast that only the blocks consume.
-        x = xp.astype(x, get_xp_precision(xp, self.precision))  # (N, D, 1, C)
-        route = self._expert_route(atype_flat, condition)
+        # === Step 8. Combine radial and type features in block precision ===
+        dtype = get_xp_precision(xp, self.precision)
+        x = xp.astype(x, dtype, copy=False)
+        routes = self._expert_route(atype_flat, condition)
         if self.blocks:
-            cast_caches = {
-                radius: edge_cache_to_dtype(cache, get_xp_precision(xp, self.precision))
-                for radius, cache in dict(
-                    zip(self.block_rcut, edge_caches, strict=True)
-                ).items()
-            }
-            block_caches = [cast_caches[radius] for radius in self.block_rcut]
+            for radius, (cache, radial) in by_cutoff.items():
+                block_cache = edge_cache_to_dtype(cache, dtype)
+                features = (
+                    xp.astype(radial, dtype, copy=False)
+                    + block_cache.edge_type_feat[:, None, :]
+                )
+                by_cutoff[radius] = block_cache, features
             x = self._forward_blocks(
-                x,
-                block_caches,
-                rad_feat_per_block,
-                comm_dict=comm_dict,
-                unit_routes=(
-                    None
-                    if route is None
-                    else self._unit_routes(route, stop=self._n_block_units())
-                ),
+                x, by_cutoff, comm_dict=comm_dict, unit_routes=routes
             )
 
-        # === Step 10. Final l=0 output mixing ===
-        # Every feature follows the graph's node order. The atomic model
-        # separates isolated references and masks unowned sites per frame.
-        readout_routes = (
-            None
-            if route is None
-            else self._unit_routes(route, first=self._n_block_units())
-        )
+        # === Step 9. Scalar readout in graph node order ===
+        readout_routes = None if routes is None else routes[-self.readout_layers :]
         x_scalar = self._apply_readout(x, n_nodes, readout_routes)
         output_dtype = self.graph_output_dtype(xp, graph.edge_vec.dtype)
         return xp.astype(x_scalar, output_dtype), x
 
-    def _use_fused_edge_geometry(self, edge_vec: Array) -> bool:
-        """Whether the execution target supports fused radial and Wigner operators."""
-        return False
-
-    @property
-    def _packed_wigner_train(self) -> bool:
-        """Whether all training blocks consume a shared set of rotation runs."""
-        return False
+    def _edge_geometry(
+        self, graph: NeighborGraph, *, edge_vec: Array, **kwargs: Any
+    ) -> EdgeCache:
+        """Construct edge geometry with dense rotations for local-frame messages."""
+        return _edge_cache_from_arrays(
+            edge_vec=edge_vec,
+            wigner_calc=self.wigner_calc,
+            build_wigner=self._need_full_wigner,
+            **kwargs,
+        )
 
     def _density_floor(self, radius: float) -> Any:
         """Floor of the neighborhood normalization at one block cutoff.
@@ -1873,206 +1690,99 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         ratio = self.block_rcut[block_idx] / self.rcut
         return None if ratio == 1.0 else ratio**3
 
-    def _prepare_block_edge_caches(
-        self, edge_cache: EdgeCache, atype: Array, spin: Array | None
-    ) -> list[EdgeCache]:
-        """Build one cache per distinct cutoff and condition each radial basis.
+    def _cutoff_features(
+        self, graph_cache: EdgeCache, atype: Array, spin: Array | None
+    ) -> dict[float, tuple[EdgeCache, Array]]:
+        """Build one geometry cache and radial projection per distinct cutoff.
 
-        Every smaller cutoff compacts the edges of the graph cache itself, so
-        the compact edge count of each cutoff is bounded by the edge count of
-        the graph, never by the data-dependent count of another cutoff.
+        Every restriction starts from the full graph. This preserves edge order
+        when radii rise again and bounds each dynamic edge count by the graph.
+        Pair spin features are applied after the envelope of each cutoff.
         """
-        caches = {
-            radius: (
-                edge_cache
-                if radius == self.rcut
-                else restrict_edge_cache(
-                    edge_cache,
+        xp = array_api_compat.array_namespace(graph_cache.edge_vec)
+        features = {}
+        for radius in dict.fromkeys(self.block_rcut):
+            cache = graph_cache
+            if radius != self.rcut:
+                cache = restrict_edge_cache(
+                    graph_cache,
                     radius,
                     deg_norm_floor=self._density_floor(radius),
                     edge_envelope=self.edge_envelope,
                     radial_basis=self.radial_basis,
                 )
-            )
-            for radius in dict.fromkeys(self.block_rcut)
-        }
-        if self.spin_embedding is not None and spin is not None:
-            xp = array_api_compat.array_namespace(spin)
-            for cache in caches.values():
+            if self.spin_embedding is not None and spin is not None:
                 cache.edge_rbf = cache.edge_rbf + self.spin_embedding.edge_features(
                     xp.reshape(spin, (-1, 3)), atype, cache
                 )
-        return [caches[radius] for radius in self.block_rcut]
-
-    def _block_radial_features(
-        self, seed_radial: Array, caches: list[EdgeCache]
-    ) -> list[Array]:
-        """Embed each distinct cutoff and truncate the radial features per block."""
-        xp = array_api_compat.array_namespace(seed_radial)
-        dtype = get_xp_precision(xp, self.precision)
-        radial_by_cutoff = {self.block_rcut[0]: seed_radial}
-        result = []
-        for radius, cache, size in zip(
-            self.block_rcut, caches, self.rad_sizes_per_block, strict=True
-        ):
-            if radius not in radial_by_cutoff:
-                radial = xp.reshape(
-                    self.radial_embedding(cache.edge_rbf),
-                    (cache.src.shape[0], self.node_init_lmax + 1, self.channels),
-                )
-                if self.version >= 1.1:
-                    radial = radial * xp.reshape(cache.edge_env, (-1, 1, 1))
-                radial_by_cutoff[radius] = radial
-            radial = xp.astype(radial_by_cutoff[radius], dtype)
-            radial = radial + xp.astype(cache.edge_type_feat, dtype)[:, None, :]
-            result.append(radial[:, :size, :])
-        return result
+            radial = xp.reshape(
+                self.radial_embedding(cache.edge_rbf),
+                (cache.src.shape[0], self.node_init_lmax + 1, self.channels),
+            )
+            if self.version >= 1.1:
+                radial = radial * xp.reshape(cache.edge_env, (-1, 1, 1))
+            features[radius] = cache, radial
+        return features
 
     def _forward_blocks(
         self,
         x: Array,
-        edge_caches: list[EdgeCache],
-        radial_feat_per_block: list[Array],
+        block_inputs: dict[float, tuple[EdgeCache, Array]],
         comm_dict: dict[str, Array] | None = None,
         unit_routes: list[UnitRoute] | None = None,
     ) -> Array:
-        """
-        Run the interaction blocks with optional depth attention.
+        """Run the blocks with shared radial features and optional depth attention.
 
-        Parameters
-        ----------
-        x
-            Initial node features with shape (N, D, 1, C).
-        edge_caches
-            Per-block caches, shared by blocks with the same cutoff.
-        radial_feat_per_block
-            List of per-block radial features already truncated to l_schedule[i]+1.
-        comm_dict
-            Border-exchange tensors for parallel inference, forwarded to each
-            block. The block refreshes ghost rows at the SO(2) convolution
-            input — the descriptor's only cross-node operation — so message
-            passing always reads up-to-date neighbours regardless of the
-            (per-node) attention-residual history.
-        unit_routes
-            Route of the nodes for every FFN subblock of the blocks (see
-            :meth:`_unit_routes`); None without MoE.
-
-        Returns
-        -------
-        Array
-            Output features with shape (N, D, 1, C).
+        Each block consumes the routes of its FFNs in module order. With depth
+        attention, a block contributes either each unit output or one block
+        summary. A rising degree schedule instead carries unprocessed rows
+        forward without attention.
         """
         xp = array_api_compat.array_namespace(x)
-
-        def ffn_routes(i: int) -> list[UnitRoute] | None:
-            """Routes of the FFN subblocks of block ``i``.
-
-            The subblocks of a block occupy consecutive unit slots, so the
-            slice starts after the subblocks of the preceding blocks.
-            """
-            if unit_routes is None:
-                return None
-            start = sum(self.ffn_block_schedule[:i])
-            return unit_routes[start : start + self.ffn_block_schedule[i]]
-
-        if not self.use_full_attn_res and not self.use_block_attn_res:
-            # === Fast path without descriptor-level attention residuals ===
-            for i, block in enumerate(self.blocks):
-                dim = self.node_ebed_dims[i]
-                pass_dim = self.node_pass_dims[i]
-                blk_radial = radial_feat_per_block[i]
-                x_blk, _, _, _ = block(
-                    x[:, :dim, :, :],
-                    edge_caches[i],
-                    blk_radial,
-                    comm_dict=self._block_comm(i, comm_dict),
-                    ffn_routes=ffn_routes(i),
-                )
-                # Rows above the block degree that later stages read pass on.
-                x = (
-                    xp.concat([x_blk, x[:, dim:pass_dim, :, :]], axis=1)
-                    if pass_dim > dim
-                    else x_blk
-                )
-            return x
-
-        n_node = x.shape[0]
-
-        def node_l0_extractor(v: Array) -> Array:
-            """Extract scalar features from global SO(3) layout."""
-            return xp.reshape(v[:, 0, :, :], (n_node, self.channels))
-
-        if self.use_full_attn_res:
-            # === Step 1. Maintain descriptor-level unit history ===
-            unit_history = [x]
-
-            # === Step 2. Run each block with selective unit-history aggregation ===
-            for i, block in enumerate(self.blocks):
-                current_dim = self.node_ebed_dims[i]
-                current_x = x[:, :current_dim, :, :]
-                truncated_unit_history = [
-                    source[:, :current_dim, :, :] for source in unit_history
-                ]
-                blk_radial = radial_feat_per_block[i]
-                block_output, _, so2_unit_output, ffn_unit_outputs = block(
-                    current_x,
-                    edge_caches[i],
-                    blk_radial,
-                    unit_history=truncated_unit_history,
-                    comm_dict=self._block_comm(i, comm_dict),
-                    ffn_routes=ffn_routes(i),
-                )
-                unit_history.append(so2_unit_output)
-                unit_history.extend(ffn_unit_outputs)
-                x = block_output
-
-            # === Step 3. Final aggregation over all completed unit representations ===
-            final_dim = self.node_readout_dim
-            final_sources = [source[:, :final_dim, :, :] for source in unit_history]
-            x = xp.astype(
-                self.final_full_attn_res(
-                    sources=final_sources,
-                    scalar_extractor=node_l0_extractor,
-                    current_x=x,
-                ),
-                get_xp_precision(xp, self.precision),
-            )
-            return x
-
-        # === Step 1. Maintain descriptor-level block history ===
-        block_history = [x]
-
-        # === Step 2. Run each block with selective block-history aggregation ===
-        for i, block in enumerate(self.blocks):
-            current_dim = self.node_ebed_dims[i]
-            current_x = x[:, :current_dim, :, :]
-            truncated_block_history = [
-                source[:, :current_dim, :, :] for source in block_history
-            ]
-            blk_radial = radial_feat_per_block[i]
-            block_output, block_summary, _, _ = block(
-                current_x,
-                edge_caches[i],
-                blk_radial,
-                unit_history=truncated_block_history,
-                comm_dict=self._block_comm(i, comm_dict),
-                ffn_routes=ffn_routes(i),
-            )
-            block_history.append(block_summary)
-            x = block_output
-
-        # === Step 3. Final aggregation over all completed block summaries ===
-        final_dim = self.node_readout_dim
-        final_sources = [source[:, :final_dim, :, :] for source in block_history]
-        x = xp.astype(
-            self.final_block_attn_res(
-                sources=final_sources,
-                scalar_extractor=node_l0_extractor,
-                current_x=x,
-            ),
-            get_xp_precision(xp, self.precision),
+        final_attention = (
+            self.final_full_attn_res
+            if self.use_full_attn_res
+            else self.final_block_attn_res
         )
-        return x
+        history = [x] if final_attention is not None else None
+        start = 0
+        for i, block in enumerate(self.blocks):
+            dim = self.node_ebed_dims[i]
+            cache, radial = block_inputs[self.block_rcut[i]]
+            stop = start + len(block.ffns)
+            routes = None if unit_routes is None else unit_routes[start:stop]
+            start = stop
+            current = x[:, :dim, :, :]
+            radial = radial[:, : self.rad_sizes_per_block[i], :]
+            comm = self._block_comm(i, comm_dict)
+            if history is not None:
+                x, additions = block(
+                    current,
+                    cache,
+                    radial,
+                    unit_history=[value[:, :dim, :, :] for value in history],
+                    comm_dict=comm,
+                    ffn_routes=routes,
+                )
+                history.extend(additions)
+            else:
+                output, _ = block(
+                    current, cache, radial, comm_dict=comm, ffn_routes=routes
+                )
+                pass_dim = self.node_pass_dims[i]
+                x = (
+                    xp.concat([output, x[:, dim:pass_dim, :, :]], axis=1)
+                    if pass_dim > dim
+                    else output
+                )
+        if history is None:
+            return x
+        combined = final_attention(
+            sources=[value[:, : self.node_readout_dim, :, :] for value in history],
+            scalar_extractor=node_scalar,
+            current_x=x,
+        )
+        return xp.astype(combined, get_xp_precision(xp, self.precision))
 
     def _apply_readout(
         self,
@@ -2082,24 +1792,15 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
     ) -> Array:
         """Fold the node tensor into the scalar (``l=0``) descriptor.
 
-        Runs the ``readout_layers`` stack of equivariant residual read-out FFNs.
-        ``so3_readout="none"`` feeds only the ``l=0`` slice; ``"glu"``/``"mlp"``
-        feed the full ``(N, D, 1, C)`` node tensor so the SO(3) grid folds
-        ``l>0`` geometry into ``l=0``. Each layer is an ``x + FFN(x)`` residual:
-        the ``readout_pre_layers`` keep the full tensor so the geometry keeps
-        folding, while the final ``output_ffn`` slices the ``l=0`` channel from
-        its residual sum. Slicing the summed tensor rather than the FFN output
-        keeps the saved degree-axis stride static under ``torch.compile`` dynamic
-        shapes.
+        Scalar readout starts with the l=0 slice. In SO(3) readout mode,
+        intermediate layers retain all degrees. The final layer computes only
+        the scalar update and adds it to the scalar residual.
 
         Parameters
         ----------
         x
-            Node features with shape ``(n_rows, D, 1, channels)``. With the
-            blocks skipped (zero-block or empty-edge path) ``D`` is the initial
-            degree; otherwise the last block hands on exactly the read-out
-            degree, so the read-out slice to ``node_readout_dim`` is a no-op
-            there.
+            Node features with shape (n_rows, D, 1, channels). The initial
+            features feed the readout directly when the schedule is empty.
         n_rows
             Number of node rows fed to the read-out.
         routes
@@ -2132,67 +1833,14 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             return (x_ro + self.output_ffn(x_ro, routes[-1]))[:, 0:1, :, :]
         return x_ro[:, 0:1, :, :] + self.output_ffn.call_scalar(x_ro, routes[-1])
 
-    def _edge_quaternion(self, edge_cache: EdgeCache) -> Array:
-        """
-        Return the cached global->local edge quaternion, rebuilding if absent.
-
-        Parameters
-        ----------
-        edge_cache : EdgeCache
-            Per-edge cache. ``edge_quat`` is populated by the cache builder; the
-            fallback covers caches produced without it.
-
-        Returns
-        -------
-        Array
-            Unit quaternions with shape (E, 4).
-        """
-        edge_quat = edge_cache.edge_quat
-        if edge_quat is None:
-            edge_len = edge_cache.edge_len
-            edge_quat = build_edge_quaternion(
-                edge_cache.edge_vec,
-                edge_len=edge_len,
-                eps=self.eps,
-            )
-        return edge_quat
-
-    def _build_full_wigner(self) -> bool:
-        """Return whether the active execution path needs dense Wigner blocks."""
-        if not self._need_full_wigner:
-            return False
-        if self._in_training_mode():
-            return not self._packed_wigner_train
-        return not (self._wigner_free_conv and kernels_enabled(self))
-
     def _shared_wigner_runs(
         self,
         edge_cache: EdgeCache,
         lmax: int,
     ) -> Array | None:
-        """
-        Zonal coupling taken from the packed runs the convolution already builds.
+        """Return shared coefficients with shape (E, (lmax + 1)**2 - 1).
 
-        The fused convolution stages a packed block-diagonal Wigner run per
-        edge whose degree-``l`` ``m = 0`` row occupies entries ``l ** 2`` to
-        ``(l + 1) ** 2``. That is the same quantity as
-        ``Dt_full[:, row(l, m), col(l, 0)]``, so degrees ``1..lmax`` are one
-        contiguous slice and the rotation algebra runs once per step instead of
-        twice. The runs are cached on the edge cache, so whichever consumer
-        comes first pays for them.
-
-        Parameters
-        ----------
-        edge_cache : EdgeCache
-            The step's edge feature cache.
-        lmax : int
-            Highest degree the coupling must cover.
-
-        Returns
-        -------
-        Array or None
-            Coupling with shape ``(E, (lmax + 1) ** 2 - 1)``, or ``None`` when
-            no convolution supplies runs of at least this degree.
+        None requests evaluation from the cached edge quaternion.
         """
         return None
 
@@ -2200,41 +1848,24 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         self,
         edge_cache: EdgeCache,
     ) -> Array | None:
-        """
-        Build node-level zonal coupling for GIE when node degrees exceed MP degrees.
+        """Supply the initial embedding with zonal coefficients for every degree.
 
-        Returns
-        -------
-        Array or None
-            Coupling with shape ``(E, D_node - 1)``. ``None`` is returned only
-            when the full Wigner-D blocks are present and ``extra_node_l == 0``,
-            in which case GIE gathers the coupling from the cache directly. When
-            the blocks are skipped (all-Cartesian model) the full coupling is
-            reconstructed from the edge quaternion via the m=0-only path.
+        A complete dense rotation lets the embedding gather its own rows.
+        Otherwise, use shared packed coefficients or evaluate the missing
+        degrees from the same edge quaternion, including its sampled roll.
         """
         if edge_cache.Dt_full is None:
             calc = self.gie_zonal_wigner_calc or self.wigner_calc
             shared = self._shared_wigner_runs(edge_cache, calc.lmax)
             if shared is not None:
                 return shared
-            return calc.forward_zonal(self._edge_quaternion(edge_cache), lmin=1)
+            return calc.forward_zonal(edge_cache.edge_quat, lmin=1)
         if self.gie_zonal_wigner_calc is None:
             return None
         xp = array_api_compat.array_namespace(edge_cache.Dt_full)
-        device = array_api_compat.device(edge_cache.Dt_full)
-        mp_row_count = self.mp_init_dim - 1
-        mp_row_index = self.gie.non_scalar_row_index[:mp_row_count]
-        mp_m0_col_index = self.gie.zonal_m0_col_index_for_row[:mp_row_count]
-        dim_full = edge_cache.Dt_full.shape[-1]
-        mp_coupling = xp.take(
-            xp.reshape(edge_cache.Dt_full, (-1, dim_full * dim_full)),
-            xp_asarray_nodetach(
-                xp, mp_row_index * dim_full + mp_m0_col_index, device=device
-            ),
-            axis=1,
-        )
+        mp_coupling = self.gie.zonal_rows(edge_cache.Dt_full, self.mp_init_dim - 1)
         extra_coupling = self.gie_zonal_wigner_calc.forward_zonal(
-            self._edge_quaternion(edge_cache),
+            edge_cache.edge_quat,
             lmin=self.lmax + 1,
         )
         return xp.concat([mp_coupling, extra_coupling], axis=1)
@@ -2280,63 +1911,21 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         scalar = self.spin_embedding(xp.reshape(spin, (n_nodes, 3)), atype_flat)
         return type_ebed + xp.astype(scalar, type_ebed.dtype)
 
-    @staticmethod
-    def _broadcast_grid_setting(
-        value: bool | int | list[bool] | list[int],
-        *,
-        name: str,
-        cast: type,
-        non_negative: bool = False,
-    ) -> list:
-        """Normalize a grid-path setting to ``[node_wise, message_node, ffn]``.
-
-        A scalar is broadcast to all three grid paths, while a length-three
-        list is validated element-wise. When ``non_negative`` is set, every
-        entry must be ``>= 0``.
-        """
-        entries = list(value) if isinstance(value, list) else [value, value, value]
-        if len(entries) != 3:
-            raise ValueError(
-                f"`{name}` must be a {cast.__name__} or a list[{cast.__name__}] "
-                "of length 3: [node_wise, message_node, ffn]"
-            )
-        normalized = [cast(entry) for entry in entries]
-        if non_negative and any(entry < 0 for entry in normalized):
-            raise ValueError(f"`{name}` entries must be non-negative")
-        return normalized
-
-    def _resolve_ffn_blocks(self, ffn_blocks: int | list[int]) -> list[int]:
-        """Resolve the FFN depth setting to one entry per interaction block.
-
-        Parameters
-        ----------
-        ffn_blocks
-            One depth applied to every block, or one depth per block.
-
-        Returns
-        -------
-        list[int]
-            FFN depth of every block, in block order.
-
-        Raises
-        ------
-        ValueError
-            If a scalar depth is smaller than one, if the list does not hold
-            one entry per block, or if an entry is smaller than one.
-        """
-        if isinstance(ffn_blocks, int):
-            if ffn_blocks < 1:
-                raise ValueError("`ffn_blocks` must be >= 1")
-            return [ffn_blocks] * self.n_blocks
-        schedule = [int(depth) for depth in ffn_blocks]
-        if len(schedule) != self.n_blocks:
-            raise ValueError(
-                "`ffn_blocks` must be an integer or hold one entry per block, "
-                f"got {len(schedule)} entries for {self.n_blocks} blocks"
-            )
-        if any(depth < 1 for depth in schedule):
-            raise ValueError("`ffn_blocks` entries must be >= 1")
-        return schedule
+    def _final_attention(
+        self, mode: str, seed: int | list[int] | None
+    ) -> DepthAttnRes | None:
+        """Build the final aggregation for the selected depth history."""
+        if mode == "none":
+            return None
+        return self._attn_res_cls(
+            channels=self.channels,
+            input_dependent=mode == "dependent",
+            eps=self.eps,
+            bias=self.mlp_bias,
+            precision=self.compute_precision,
+            trainable=self.trainable,
+            seed=child_seed(seed, 2000),
+        )
 
     def _resolve_ffn_neurons(
         self,
@@ -2350,12 +1939,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             raise ValueError("`ffn_neurons` must be >= 0")
         if resolved > 0:
             return resolved
-        base_width = (
-            (8.0 * float(self.channels) / 3.0)
-            if glu_activation
-            else (4.0 * float(self.channels))
-        )
-        return int(32 * math.ceil(base_width / 32.0))
+        if glu_activation:
+            return resolve_swiglu_hidden_width(self.channels, multiple=32)
+        return 32 * ((4 * self.channels + 31) // 32)
 
     def _init_lm_schedules(
         self,
@@ -2375,7 +1961,15 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         """
         # === L schedule ===
         if l_schedule is None:
-            self.l_schedule = [int(lmax)] * int(n_blocks)
+            if (
+                not isinstance(n_blocks, int)
+                or isinstance(n_blocks, bool)
+                or n_blocks < 0
+            ):
+                raise ValueError(
+                    f"`n_blocks` must be a non-negative integer, got {n_blocks}."
+                )
+            self.l_schedule = [int(lmax)] * n_blocks
         else:
             self.l_schedule = [int(x) for x in l_schedule]
         if any(x < 0 for x in self.l_schedule):
@@ -2458,82 +2052,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             for i in range(self.n_blocks)
         ]
 
-    def _canonicalize_charge_spin(
-        self,
-        charge_spin: Array | None,
-        *,
-        nf: int,
-        ref: Array,
-    ) -> Array | None:
-        """
-        Canonicalize charge/spin conditions for the public descriptor path.
-
-        Parameters
-        ----------
-        charge_spin
-            Optional frame-level charge and spin conditions.
-        nf
-            Number of frames.
-        ref
-            A reference array from the caller's compute context; the
-            target namespace, dtype and device are all inferred from it
-            (array-API pitfall: deriving the namespace from the numpy
-            ``default_chg_spin`` attribute breaks the torch path).
-
-        Returns
-        -------
-        Array or None
-            Tensor with shape (nf, 2) when condition embedding is enabled.
-        """
-        if self.charge_spin_embedding is None:
-            return None
-        xp = array_api_compat.array_namespace(ref)
-        dtype = ref.dtype
-        device = array_api_compat.device(ref)
-        if charge_spin is None:
-            if self.default_chg_spin is None:
-                raise ValueError("`charge_spin` is required for this SeZM descriptor.")
-            charge_spin = xp.reshape(
-                xp_asarray_nodetach(
-                    xp, self.default_chg_spin, dtype=dtype, device=device
-                ),
-                (1, 2),
-            )
-        else:
-            charge_spin = xp.astype(charge_spin, dtype)
-
-        if charge_spin.ndim == 1:
-            if math.prod(charge_spin.shape) != 2:
-                raise ValueError("`charge_spin` must contain [charge, spin].")
-            charge_spin = xp.reshape(charge_spin, (1, 2))
-        elif charge_spin.ndim != 2 or charge_spin.shape[-1] != 2:
-            raise ValueError("`charge_spin` must have shape (nf, 2).")
-
-        if charge_spin.shape[0] == 1 and nf != 1:
-            charge_spin = xp.broadcast_to(charge_spin, (nf, charge_spin.shape[-1]))
-        elif charge_spin.shape[0] != nf:
-            raise ValueError("`charge_spin` first dimension must match nframes.")
-        return charge_spin
-
     def _block_comm(
         self,
         block_idx: int,
         comm_dict: dict[str, Array] | None,
     ) -> dict[str, Array] | None:
-        """Return the border-exchange tensors block ``block_idx`` actually needs.
-
-        Only the SO(2) convolution reads neighbour features, so a block needs the
-        ghost exchange exactly when its neighbour rows cannot be rebuilt locally.
-        Block 0 reads the initial node state: a rank reproduces its ghost rows
-        from ``extended_atype`` (type embedding) unless env-seed / GIE folds
-        neighbour-environment information into them. Every later block reads a
-        previous block's output, which a rank cannot reproduce for ghosts (they
-        receive no messages locally). Returning ``None`` skips the exchange, so a
-        purely local model (``use_env_seed=False`` with a single block) runs
-        multi-rank with no communication at all.
-        """
-        if comm_dict is None:
-            return None
+        """Skip the first exchange when type features determine the ghost rows."""
         if block_idx == 0 and not self.use_env_seed:
             return None
         return comm_dict
@@ -2551,7 +2075,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
     def get_ntypes(self) -> int:
         return self.ntypes
 
-    def _make_element_prior(self, embed_dim: int) -> embedding.ElementPrior | None:
+    def _make_element_prior(self, embed_dim: int) -> type_tables.ElementPrior | None:
         """Build the element prior of one embedding width when enabled.
 
         Parameters
@@ -2567,7 +2091,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         """
         if not self.use_element_prior:
             return None
-        return self._embedding.ElementPrior(
+        return self._type_tables.ElementPrior(
             type_map=list(self.type_map),
             ntypes=self.ntypes,
             embed_dim=embed_dim,
@@ -2576,6 +2100,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         )
 
     def get_type_map(self) -> list[str]:
+        """Return the element names in model order, or [] when unspecified."""
         return self.type_map if self.type_map is not None else []
 
     def has_chg_spin_ebd(self) -> bool:
@@ -2584,7 +2109,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
 
     def get_dim_chg_spin(self) -> int:
         """Return the charge/spin condition width."""
-        return 2 if self.add_chg_spin_ebd else 0
+        return CHARGE_STATE_WIDTH if self.add_chg_spin_ebd else 0
 
     def _expert_units(self) -> list[EquivariantFFN]:
         """
@@ -2602,11 +2127,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             self.output_ffn,
         ]
 
-    def _n_block_units(self) -> int:
-        """Number of units that are FFN subblocks of the blocks."""
-        return sum(self.ffn_block_schedule)
-
-    def _router_reads_state(self) -> bool:
+    def router_reads_state(self) -> bool:
         """Whether the router reads the charge/spin state of the frames."""
         return self.expert_router is not None and self.add_chg_spin_ebd
 
@@ -2633,12 +2154,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             If the scenario gives a state that no router reads, or lacks one
             without a default.
         """
-        if not self._router_reads_state():
+        if not self.router_reads_state():
             if scenario.charge_spin is not None:
-                raise ValueError(
-                    "no router of the descriptor reads the charge and spin "
-                    "multiplicity of a frame, so the scenario takes none"
-                )
+                raise ValueError(NO_STATE_ROUTER)
             return None
         state = (
             self.default_chg_spin
@@ -2646,7 +2164,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             else scenario.charge_spin
         )
         if state is None:
-            raise ValueError("the descriptor has no default charge/spin; give one")
+            raise ValueError(
+                "Provide charge_spin as [charge, multiplicity] or set default_chg_spin."
+            )
         return validate_charge_state(state)
 
     def _finish_merge(self, charge_spin: list[float] | None) -> None:
@@ -2669,39 +2189,20 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         return 0
 
     def mixed_types(self) -> bool:
-        """
-        If true, the descriptor
-        1. assumes total number of atoms aligned across frames;
-        2. requires a neighbor list that does not distinguish different atomic types.
-
-        If false, the descriptor
-        1. assumes total number of atoms of each atom type aligned across frames;
-        2. requires a neighbor list that distinguishes different atomic types.
-
-        SeZM uses SeZMTypeEmbedding for type handling, so it does not require
-        a type-distinguished neighbor list.
-        """
+        """DPA4 embeds types internally and accepts all types in one neighbor list."""
         return True
 
     def has_message_passing(self) -> bool:
-        # SeZM resolves ghost neighbours through the atom-map fold (single
-        # domain) or border_op exchange (parallel) instead of reading them
-        # directly, so its lower path always needs message-passing handling.
-        return True
+        """Return whether an interaction reads another center's local environment.
+
+        Without an environment seed the first block reads only source types.
+        A later block requires the preceding state of each source atom.
+        """
+        return self.n_blocks > 1 or (self.n_blocks == 1 and self.use_env_seed)
 
     def has_message_passing_across_ranks(self) -> bool:
-        """SeZM reads ghost-neighbour features at every interaction block.
-
-        Each block exchanges ghost features through the communication
-        artifact of an energy model or the border plan of a native-spin
-        or compact canonical model. See :meth:`supports_edge_parallel`
-        for multi-rank availability.
-        """
-        return True
-
-    def supports_edge_parallel(self) -> bool:
-        """Multi-rank inference is supported for every SeZM configuration."""
-        return True
+        """Remote messages require the intermediate features of their owners."""
+        return self.has_message_passing()
 
     def requires_full_neighbor_list(self) -> bool:
         """Every neighbor inside the cutoff contributes independently of ``sel``."""
@@ -2715,9 +2216,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         """All conditioning inputs and contact clamping use the graph lower."""
         return True
 
-    def uses_compact_edge_pairs(self) -> bool:
-        """DPA4 attention is a per-edge scatter softmax; no pair axis."""
-        return False
+    def supports_long_range(self) -> bool:
+        """DPA4 is validated for public long-range energy models."""
+        return True
 
     def supports_canonical_graph(self) -> bool:
         """Whether the graph lower evaluates the compact canonical graph.
@@ -2741,16 +2242,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         return False
 
     def supports_native_spin(self) -> bool:
-        """DPA4 accepts a per-node ``spin`` on ``call_graph`` (native magnetic conditioning); overrides the ``BaseDescriptor`` default of ``False``."""
+        """Accept magnetic moments on the flat node axis."""
         return True
 
     def supports_charge_spin(self) -> bool:
-        """DPA4 accepts a frame-level ``charge_spin`` on ``call_graph`` (FiLM conditioning); overrides the ``BaseDescriptor`` default of ``False``."""
+        """Accept frame charge and multiplicity shifts of scalar type features."""
         return True
-
-    def graph_type_embedding_table(self) -> None:
-        """DPA4 embeds types internally; the graph seam passes nothing."""
-        return None
 
     def need_sorted_nlist_for_lower(self) -> bool:
         return False
@@ -2779,6 +2276,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         "final_block_attn_res",
         "readout_norm",
     )
+    _VARIABLE_LISTS = ("blocks", "readout_pre_layers")
 
     # The exclusion mask, contact clamp, task increments and task
     # embedding belong to the branch even when the backbone is shared.
@@ -2787,17 +2285,29 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         "film_scale_strength_log",
         "film_shift_strength_log",
         "radial_embedding",
-        "blocks",
-        "readout_pre_layers",
+        *_VARIABLE_LISTS,
         "output_ffn",
         "expert_router",
         "mean",
         "stddev",
         "envelope_mass",
     )
+
     # The reference stores learned layers directly. A trainable descriptor
     # binds their parameters while retaining its own execution state.
-    _bind_shared_member = staticmethod(setattr)
+    @staticmethod
+    def _bind_shared_member(owner: Any, name: str, source: Any) -> None:
+        """Share learned maps while preserving the task's element priors."""
+        if isinstance(source, type_tables.SeZMTypeEmbedding):
+            target = getattr(owner, name)
+            target.adam_type_embedding = source.adam_type_embedding
+            if target.element_prior is not None:
+                target.element_prior.adamw_element_prior = (
+                    source.element_prior.adamw_element_prior
+                )
+            target._folded_table = None
+        else:
+            setattr(owner, name, source)
 
     def share_params(
         self,
@@ -2855,9 +2365,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             base_class.use_spin is None or base_class.spin_mode != self.spin_mode
         ):
             raise ValueError(
-                "a native-spin branch shares the spin layers of its base, the "
-                "first branch sharing the descriptor; list a native-spin branch "
-                "of the same spin mode first"
+                f"Place a native-spin branch with spin_mode={self.spin_mode!r} "
+                "first in this descriptor-sharing group."
             )
         if self.density_floor is not None and not resume:
             base_class._merge_envelope_mass(self, model_prob)
@@ -2881,6 +2390,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         because the receiving branch can omit the magnetic features.
         """
         config = self._config()
+        config["mixing_layers"] = self.mixing_schedule
+        config["ffn_blocks"] = self.ffn_block_schedule
         for key in (
             "use_spin",
             "spin_mode",
@@ -2894,30 +2405,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             config.pop(key, None)
         return config
 
-    def enable_compression(
-        self,
-        min_nbor_dist: float,
-        table_extrapolate: float = 5,
-        table_stride_1: float = 0.01,
-        table_stride_2: float = 0.1,
-        check_frequency: int = -1,
+    def validate_type_map(
+        self, type_map: list[str], model_with_new_type_stat: Any | None = None
     ) -> None:
-        """Receive the statistics (distance, max_nbor_size and env_mat_range) of the training data.
-
-        Parameters
-        ----------
-        min_nbor_dist
-            The nearest distance between atoms
-        table_extrapolate
-            The scale of model extrapolation
-        table_stride_1
-            The uniform stride of the first table
-        table_stride_2
-            The uniform stride of the second table
-        check_frequency
-            The overflow check frequency
-        """
-        raise NotImplementedError("Compression is unsupported for SeZM.")
+        """Check the element selection before any model component changes."""
+        if type_map != self.type_map:
+            self._type_tables.TypeSelection(self.type_map, type_map)
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
@@ -2933,18 +2426,13 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         """
         if self.type_map == type_map:
             return
-        selection = self._embedding.TypeSelection(self.type_map, type_map)
+        selection = self._type_tables.TypeSelection(self.type_map, type_map)
         self.remap_element_slots(type_map)
-        selection.apply(self)
-        env = self.env_seed_embedding
-        if env is not None:
-            env.ntypes = self.ntypes
-            env.env_type_embed.remap_types(selection)
+        type_tables.remap_descriptor_types(self, selection)
+        if self.env_seed_embedding is not None:
+            self.env_seed_embedding.remap_types(selection)
         if self.spin_embedding is not None:
-            self.spin_embedding.ntypes = self.ntypes
-            for embedding in (self.spin_embedding, env):
-                embedding.spin_flags = self.use_spin
-                embedding.spin_mask = selection.rows(embedding.spin_mask)
+            self.spin_embedding.remap_types(selection)
 
     def reinit_exclude(
         self, exclude_types: list[tuple[int, int]] | None = None
@@ -2953,22 +2441,13 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         self.exclude_types = [] if exclude_types is None else list(exclude_types)
         self.emask.reinit(self.ntypes, self.exclude_types)
 
-    # =========================================================================
-    # Statistics interface (interface compatibility only)
-    # -------------------------------------------------------------------------
-    # SeZM uses EquivariantRMSNorm inside blocks for feature normalization,
-    # so mean/stddev are NOT used in forward(). These methods are kept for:
-    #   1. Interface compatibility with BaseDescriptor
-    #   2. Consistent serialization format (davg/dstd in checkpoint)
-    # =========================================================================
-
     def set_stat_mean_and_stddev(self, mean: Array, stddev: Array) -> None:
-        """Set mean and stddev (interface compatibility, not used in forward)."""
+        """Set the mean and stddev buffers of the portable record."""
         set_buffer(self, "mean", mean)
         set_buffer(self, "stddev", stddev)
 
     def get_stat_mean_and_stddev(self) -> tuple[Array, Array]:
-        """Get mean and stddev (interface compatibility, not used in forward)."""
+        """Return the mean and stddev buffers of the portable record."""
         return self.mean, self.stddev
 
     def compute_input_stats(
@@ -2981,16 +2460,16 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
 
         With ``density_floor`` set, the mean envelope mass of the sampled
         neighborhoods at every block cutoff is stored, and the attention null
-        mass of every block starts at its floor. Without it the descriptor has
-        no data statistics: ``mean`` and ``stddev`` stay at zero and one.
+        mass of every block starts at its floor. Without a density floor,
+        no sampling is needed.
 
         Parameters
         ----------
         merged : Callable[[], list[dict]] or list[dict]
             Sampled systems, or a lazy callable that returns them.
         path : DPPath or None
-            Statistics file. A stored measurement for the same cutoffs and
-            envelope is read back; a new one is written.
+            Statistics directory. Reuse a matching measurement when available
+            and otherwise save the measured means and atom count.
         """
         if self.density_floor is None:
             return
@@ -3008,9 +2487,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
     def _init_null_masses(self) -> None:
         """Start the attention null mass of every block at its density floor."""
         for block, radius in zip(self.blocks, self.block_rcut, strict=False):
-            null_mass = block.so2_conv.adamw_attn_z_bias_raw
-            if null_mass is not None:
-                null_mass[...] = inverse_softplus(float(self._density_floor(radius)))
+            block.so2_conv.init_null_mass(self._density_floor(radius))
 
     def _merge_envelope_mass(self, replica: DescrptDPA4, weight: float | None) -> None:
         """
@@ -3025,7 +2502,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         self._init_null_masses()
 
     def _variables(self) -> dict[str, np.ndarray]:
-        """Variables keyed by PyTorch state-dict names."""
+        """Collect the flat arrays of the portable descriptor record."""
         variables: dict[str, np.ndarray] = {}
         # === Descriptor-level version and statistics buffers ===
         variables["version_tensor"] = np.asarray(self.version, dtype=np.float64)
@@ -3042,7 +2519,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 self.film_shift_strength_log
             )
         # The radial network stores its weights under the inner layer list.
-        for key, value in self.radial_embedding.serialize()["@variables"].items():
+        for key, value in self.radial_embedding._variables().items():
             variables[f"radial_embedding.net.{key}"] = value
         # === Wigner-D static buffers ===
         # The Wigner-D index/sign tables are derived constants with no trainable
@@ -3070,17 +2547,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             variables["gie.radial_slot_index_for_row"] = to_numpy_array(
                 self.gie.radial_slot_index_for_row
             )
-        # === Interaction blocks ===
-        for i, block in enumerate(self.blocks):
-            for key, value in block._variables().items():
-                variables[f"blocks.{i}.{key}"] = value
-        # === Readout pre-layers ===
-        for i, layer in enumerate(self.readout_pre_layers):
-            for key, value in layer._variables().items():
-                variables[f"readout_pre_layers.{i}.{key}"] = value
-        # === Output FFN ===
-        for key, value in self.output_ffn._variables().items():
-            variables[f"output_ffn.{key}"] = value
+        variables.update(collect_module_variables(self, (), self._VARIABLE_LISTS))
+        variables.update(collect_module_variables(self, ("output_ffn",)))
         # === Task increments and router of the MoE (optional) ===
         variables.update(self._task_and_router_variables())
         # === Contact record and data edges (bridged descriptors only) ===
@@ -3092,7 +2560,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         return variables
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        """Load variables keyed by PyTorch state-dict names."""
+        """Restore the flat arrays of the portable descriptor record."""
         prec = PRECISION_DICT[self.precision]
         compute_prec = PRECISION_DICT[self.compute_precision]
         # === Descriptor-level statistics buffers ===
@@ -3109,17 +2577,10 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 np.asarray(variables["envelope_mass"], dtype=prec),
             )
         # === Contact record and data edges (bridged descriptors only) ===
-        # A record of an unbridged descriptor holds none, and its clamp keeps
-        # the empty record and the covalent bond lengths it starts from.
         if self.contact_clamp is not None:
-            for name in ("edges", "contacts"):
-                key = f"contact_clamp.{name}"
-                if key in variables:
-                    set_buffer(
-                        self.contact_clamp,
-                        name,
-                        np.asarray(variables[key], dtype=np.float64),
-                    )
+            self.contact_clamp._load_variables(
+                variables_with_prefix(variables, "contact_clamp.")
+            )
         restore_module_variables(self, variables, self._VARIABLE_MODULES)
         if self.use_env_seed:
             for name in ("film_scale_strength_log", "film_shift_strength_log"):
@@ -3132,16 +2593,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         self.radial_embedding._load_variables(
             variables_with_prefix(variables, "radial_embedding.net.")
         )
-        # === Interaction blocks ===
-        for i, block in enumerate(self.blocks):
-            block._load_variables(variables_with_prefix(variables, f"blocks.{i}."))
-        # === Readout pre-layers ===
-        for i, layer in enumerate(self.readout_pre_layers):
-            layer._load_variables(
-                variables_with_prefix(variables, f"readout_pre_layers.{i}.")
-            )
-        # === Output FFN ===
-        self.output_ffn._load_variables(variables_with_prefix(variables, "output_ffn."))
+        restore_module_variables(self, variables, (), self._VARIABLE_LISTS)
+        restore_module_variables(self, variables, ("output_ffn",))
         # === Task increments and router of the MoE (optional) ===
         self._load_task_and_router(variables)
 
@@ -3157,6 +2610,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         return version
 
     def serialize(self) -> dict[str, Any]:
+        """Write a SeZM descriptor with geometry defined by its configuration.
+
+        The record includes the Wigner and initial embedding index tables.
+        Loading reconstructs these constants from the angular layout. The
+        optional ``env_mat`` field does not determine the geometry.
+        """
         return {
             "@class": "Descriptor",
             "type": "SeZM",
@@ -3198,7 +2657,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 else {}
             ),
             "random_gamma": self.random_gamma,
-            "use_amp": self.use_amp,
             "edge_cartesian": self.edge_cartesian,
             "node_cartesian": self.node_cartesian,
             "so2_norm": self.so2_norm,
@@ -3234,7 +2692,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             "lebedev_quadrature": self.lebedev_quadrature,
             "activation_function": self.activation_function,
             "glu_activation": self.glu_activation,
-            "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+            "precision": precision_name(self.precision),
             "mlp_bias": self.mlp_bias,
             "exclude_types": self.exclude_types,
             "eps": self.eps,
@@ -3266,6 +2724,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> DescrptDPA4:
+        """Read a portable descriptor tagged SeZM, sezm or dpa4."""
         data = data.copy()
         data_cls = data.pop("@class")
         if data_cls != "Descriptor":
@@ -3279,6 +2738,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         variables = data.pop("@variables")
         data.pop("env_mat", None)
         config.pop("s2_grid_resolution", None)
+        config.pop("use_amp", None)
         drop_retired_descriptor_options(config)
         obj = cls(**config)
         obj.version = obj._migrate_version(version)

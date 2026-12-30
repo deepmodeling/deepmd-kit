@@ -1,32 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Built-in launch-configuration data for the cuTile graph and DPA4 kernels.
+"""Built-in cuTile launches for DPA4 and graph kernels.
 
-This module is pure data: one nested mapping per GPU model, keyed by either the
-exact device name reported by :func:`torch.cuda.get_device_name` or a stable
-model-name prefix. The query layer in :mod:`.cutile_configs` prefers an exact
-match, then the longest prefix ending at a space boundary. Devices without an
-entry here fall back to the conservative default of every kernel family (correct
-on any CUDA device, merely not tuned).
+SO(2) kernels use ``(lmax, focus_dim)``. Wigner monomials and force assembly
+use ``()``. An explicit ``None`` selects the family default. An absent key
+has no recorded decision.
 
-Entry semantics
----------------
-Every per-family table maps an exact shape key to either a launch configuration
-or ``None``:
-
-- a :class:`~.cutile_configs.LaunchConfig` is the winning configuration measured by
-  the sweep;
-- ``None`` records that the family default won the sweep;
-- an absent key means the shape was never swept on this GPU.
-
-Coverage is per family and per key, and partial coverage is normal: a sweep is
-dominated by tile-compiler time, so a layout is often tuned for the families that
-matter most to it and left on defaults elsewhere. Resolution falls back family by
-family, so an entry is never required to be complete.
-
-Key conventions and value semantics are documented in :mod:`.cutile_configs`;
-regeneration is documented in ``tools/kernels/sweep_cutile_dpa4.py``. Every entry below was
-measured at production graph size -- 8000 local atoms, 216000 extended atoms and
-1.264e6 edges -- with TF32 disabled.
+``LaunchTables`` selects the longest device-name prefix that ends at a space
+or at the end of the name. See ``cutile_configs`` for family defaults.
+Regenerate with ``python tools/kernels/sweep_cutile_dpa4.py --lmax 2 --cf 32``
+for each layout. Measurements use 8000 local atoms, 216000 extended atoms
+and 1264000 edges with TF32 disabled.
 """
 
 from __future__ import (
@@ -54,14 +37,16 @@ class LaunchConfig:
     tile: int
     occupancy: int = 0
 
+    def __post_init__(self) -> None:
+        if self.tile <= 0 or self.tile & (self.tile - 1):
+            raise ValueError(f"tile width must be a power of two, got {self.tile}")
+
     @property
     def hints(self) -> dict[str, int]:
         """Return the keyword hints to apply to the kernel."""
         return {"occupancy": self.occupancy} if self.occupancy else {}
 
 
-#: Shape key is ``(lmax, focus_dim)`` for the SO(2) kernels and the empty tuple
-#: for the two shape-independent families.
 BUILTIN_TILE_CONFIGS: dict[
     str, dict[str, dict[tuple[int, ...], LaunchConfig | None]]
 ] = {

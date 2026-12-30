@@ -2,11 +2,11 @@
 """Publication, discovery and retention of training checkpoints."""
 
 import os
-import platform
 from pathlib import (
     Path,
 )
 
+import numpy as np
 import pytest
 
 from deepmd.train.progress.storage import (
@@ -19,13 +19,13 @@ from deepmd.train.progress.storage import (
 
 def _write(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("")
+    path.write_text(path.name)
     return path
 
 
 def _assert_prefix_alias(alias: Path, target: Path, relative_target: str) -> None:
     assert alias.exists()
-    if platform.system() == "Windows":
+    if os.name == "nt":
         assert alias.read_bytes() == target.read_bytes()
         return
     assert alias.is_symlink()
@@ -42,12 +42,12 @@ def test_publish_and_locate_checkpoint(tmp_path: Path, separate: bool) -> None:
         save_dir=directory if separate else None,
         pointer_file=tmp_path / "checkpoint",
     )
-    store.prepare()
     assert store.latest() == (None, 0)
-    path = _write(store.path_for(3))
+    with checkpoint_files([store], 3) as (staged,):
+        staged.write_text("step 3")
+    path = store.path_for(3)
     assert path == directory / "model.ckpt-3.pt"
     assert store.latest() == (path, 3)
-    store.publish(path)
     latest = tmp_path / "model.ckpt.pt"
     _assert_prefix_alias(latest, path, path.relative_to(tmp_path).as_posix())
     assert (tmp_path / "checkpoint").read_text() == str(path)
@@ -62,7 +62,7 @@ def test_checkpoint_alias_through_symlinked_directory(tmp_path: Path) -> None:
     store = CheckpointStore(
         current / "model.ckpt", save_dir=tmp_path / "numbered", max_keep=1
     )
-    store.prepare()
+    store.directory.mkdir()
     # Publication replaces the numbered entry, not its old symlink target.
     store.path_for(10).symlink_to("missing")
     for step in (10, 20):
@@ -141,11 +141,13 @@ def test_repeated_checkpoint_publication_rolls_back_both_families(
 
 
 def test_prune_keeps_the_newest_checkpoints(tmp_path: Path) -> None:
-    store = CheckpointStore(tmp_path / "model.ckpt", max_keep=2)
+    store = CheckpointStore(
+        tmp_path / "model.ckpt", max_keep=2, pointer_file=tmp_path / "checkpoint"
+    )
     for step in (1, 2, 10):
-        current = _write(store.path_for(step))
-        store.publish(current)
-        store.prune(current)
+        with checkpoint_files([store], step) as (path,):
+            path.write_text(str(step))
+        current = store.path_for(step)
         assert store.latest() == (current, step)
         assert store.alias.exists()
         assert store.path_for(1).exists() == (step <= 2)
@@ -160,14 +162,17 @@ def test_prune_drops_checkpoints_left_by_a_longer_run(tmp_path: Path) -> None:
     would discard the checkpoint that was just written and leave the run with
     no result at all.
     """
-    store = CheckpointStore(tmp_path / "model.ckpt", max_keep=2)
+    store = CheckpointStore(
+        tmp_path / "model.ckpt", max_keep=2, pointer_file=tmp_path / "checkpoint"
+    )
     for step in (900, 950, 1000):
         _write(store.path_for(step))
-    current = _write(store.path_for(10))
-
-    store.prune(current)
+    with checkpoint_files([store], 10) as (path,):
+        path.write_text("10")
+    current = store.path_for(10)
 
     assert store.latest() == (current, 10)
+    assert (tmp_path / "checkpoint").read_text() == str(current)
     assert not store.path_for(900).exists()
     assert not store.path_for(950).exists()
     assert not store.path_for(1000).exists()
@@ -178,12 +183,16 @@ def test_prune_ignores_foreign_names_and_symlinks(tmp_path: Path) -> None:
     other = _write(tmp_path / "best.ckpt-5.pt")
     unnumbered = _write(tmp_path / "model.ckpt-final.pt")
     foreign = _write(store.path_for(4) / "keep.txt")
-    current = _write(store.path_for(2))
-    store.publish(current)
+    link = store.path_for(900)
+    if os.name != "nt":
+        link.symlink_to(other)
+    with checkpoint_files([store], 2) as (path,):
+        path.write_text("2")
+    current = store.path_for(2)
 
-    store.prune(current)
-
-    assert other.exists()
+    if os.name != "nt":
+        assert link.is_symlink() and link.resolve() == other
+    assert other.read_text() == other.name
     assert unnumbered.exists()
     assert foreign.exists()
     assert store.latest() == (current, 2)
@@ -196,27 +205,10 @@ def test_prune_without_a_window_keeps_every_checkpoint(tmp_path: Path) -> None:
     for step in (1, 2, 900):
         _write(store.path_for(step))
 
-    store.prune(store.path_for(2))
+    with checkpoint_files([store], 2) as (path,):
+        path.write_text("2")
 
     assert all(store.path_for(step).exists() for step in (1, 2, 900))
-
-
-def test_prune_from_a_foreign_path_spares_the_window(tmp_path: Path) -> None:
-    """A checkpoint outside the store neither dates files nor claims a slot.
-
-    The name alone cannot decide membership: a validation checkpoint written
-    elsewhere may well parse as ``<prefix>-<step>``.
-    """
-    store = CheckpointStore(tmp_path / "model.ckpt", max_keep=2)
-    for step in (100, 200):
-        _write(store.path_for(step))
-    elsewhere = _write(tmp_path / "best" / "model.ckpt-150.pt")
-
-    store.prune(elsewhere)
-
-    assert store.path_for(100).exists()
-    assert store.path_for(200).exists()
-    assert elsewhere.exists()
 
 
 def test_retention_ratio_maps_to_a_window_count() -> None:
@@ -254,13 +246,16 @@ def test_built_stores_share_a_directory_and_split_the_pointer(
     assert store.directory == ema_store.directory == Path("ckpts")
     assert store.directory.is_dir()
 
-    ema_store.publish(_write(ema_store.path_for(1)))
+    with checkpoint_files([ema_store], 1) as (staged,):
+        staged.write_text("ema")
     _assert_prefix_alias(
         ema_store.alias, ema_store.path_for(1).resolve(), "../ckpts/model_ema.ckpt-1.pt"
     )
     assert not Path("run/checkpoint").exists()
 
-    store.publish(_write(store.path_for(2)))
+    with checkpoint_files([store, ema_store], 2) as (live, ema):
+        live.write_text("live")
+        ema.write_text("ema")
     assert Path("run/checkpoint").read_text() == str(store.path_for(2))
     assert not Path("checkpoint").exists()
 
@@ -280,3 +275,75 @@ def test_ema_retention(
     )
     assert store.max_keep == 7
     assert ema_store.max_keep == (7 if ema_keep is None else ema_keep)
+
+
+@pytest.mark.parametrize("metric", ["e", "v"])
+def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
+    from deepmd.evaluation.metrics import (
+        ENERGY_FULL_VALIDATION_PROFILE,
+    )
+    from deepmd.train.reporting.selection import (
+        FullValidator,
+    )
+
+    state = {
+        "full_validation_metric": f"{metric}:mae",
+        "full_validation_topk_records": [{"step": 1, "metric": 0.5}],
+    }
+    old = tmp_path / "best.ckpt-1.t-1.pt"
+    old.write_bytes(b"original")
+
+    def resume(source: str = "water") -> FullValidator:
+        validator = FullValidator(
+            validation_sources=(source,),
+            batches=(scores,),
+            start_step=0,
+            validating_params={
+                "validation_metric": f"{metric}:mae",
+                "full_validation": True,
+                "validation_freq": 1,
+                "full_val_start": 0.0,
+            },
+            full_val_file=tmp_path / "val.log",
+            state_store=state,
+            num_steps=10,
+            rank=0,
+            restart_training=True,
+            checkpoint_dir=tmp_path,
+            best_checkpoint_suffix=".pt",
+        )
+        validator.restore()
+        return validator
+
+    scores = ENERGY_FULL_VALIDATION_PROFILE.compute_system_metrics(
+        {"energy": np.ones((2, 1)), "virial": np.full((2, 9), 2.0)},
+        {
+            "type": np.array([[0, -1], [0, 1]]),
+            "energy": np.zeros((2, 1)),
+            "virial": np.zeros((2, 9)),
+            "find_energy": 1.0,
+            "find_virial": 1.0,
+        },
+        True,
+    )
+    result = resume().run(
+        display_step=2,
+        prepare_checkpoint=lambda state: lambda path: path.touch(),
+    )
+    expected = 0.75 if metric == "e" else 1.5
+    assert result.selected_metric_key == f"mae_{metric}_per_atom"
+    assert result.selected_metric_value == pytest.approx(expected)
+    record = resume().topk_records[0]
+    assert record.step == 2
+    assert record.metric == pytest.approx(expected)
+    first = Path(result.saved_best_path)
+    first.write_bytes(b"water")
+    other = resume("nio")
+    assert not other.topk_records
+    other.run(
+        display_step=3,
+        prepare_checkpoint=lambda state: lambda path: path.touch(),
+    )
+    assert resume("nio").topk_records[0].step == 3
+    assert first.read_bytes() == b"water"
+    assert old.read_bytes() == b"original"

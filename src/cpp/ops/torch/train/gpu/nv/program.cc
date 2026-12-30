@@ -5,26 +5,51 @@
 
 namespace deepmd::training {
 
-Program::Program(
-    Graph g, Inputs inputs, Pass traversal, Builder build, bool coupled)
-    : graph(g), pass(traversal), inputs_(std::move(inputs)) {
-  require(inputs_.integers.size() >= 8 && inputs_.integers[2] >= 0 &&
-              inputs_.integers[2] <= int(Precision::FP16),
+int Inputs::integer() {
+  const auto x = next(integers, int_index, "integer");
+  if (x < std::numeric_limits<int>::min() ||
+      x > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument("Invalid CUDA training integer at index " +
+                                std::to_string(int_index - 1));
+  }
+  return static_cast<int>(x);
+}
+
+float Inputs::real() { return next(reals, real_index, "real"); }
+
+Config Inputs::read_config(bool coupled, Pass pass) {
+  // Layout supplies the common fields before any model-specific attributes.
+  Config cfg{};
+  cfg.ntypes = integer();
+  cfg.blocks = integer();
+  const auto precision = integer();
+  require(precision >= 0 && precision <= int(Precision::FP16),
           "Invalid CUDA training precision");
-  const auto vectors = inputs_.integers[7];
+  cfg.precision = static_cast<Precision>(precision);
+  cfg.state = integer();
+  cfg.electronic = integer();
+  cfg.head = static_cast<Head>(integer());
+  cfg.fields = integer();
+  const auto vectors = integer();
   require(vectors == 0 || (vectors == 1 && coupled),
           "Cartesian l=1 features require a coupled CUDA traversal");
-  cfg = {integer(),       integer(),       static_cast<Precision>(integer()),
-         bool(integer()), bool(integer()), static_cast<Head>(integer()),
-         integer(),       bool(integer()), coupled,
-         real(),          real()};
+  cfg.requires_l1 = vectors;
+  cfg.coupled = coupled;
+  cfg.rcut = real();
+  cfg.eps = real();
   require(cfg.blocks > 0 && cfg.ntypes > 0 && cfg.rcut > 0 &&
               cfg.head >= Head::Energy && cfg.head <= Head::Descriptor &&
               (cfg.fields &
                ~(Config::force | Config::virial | Config::force_mag)) == 0 &&
-              (!(coupled || physical()) || cfg.head == Head::Energy) &&
-              (physical() || pass != Pass::Pullback),
+              (!(coupled || cfg.fields) || cfg.head == Head::Energy) &&
+              (cfg.fields || pass != Pass::Pullback),
           "Invalid CUDA training configuration");
+  return cfg;
+}
+
+Program::Program(
+    Graph g, Inputs inputs, Pass traversal, Builder build, Config config)
+    : graph(g), pass(traversal), cfg(config), inputs_(std::move(inputs)) {
   stages_.reserve(3 * cfg.blocks + 2);
   {
     auto scope = coordinates();
@@ -36,23 +61,23 @@ Program::Program(
   require(output && output->rows == g.nodes && !output->packed() &&
               (cfg.head != Head::Energy || output->width == 1) &&
               (cfg.head != Head::Descriptor || output == descriptor) &&
-              static_cast<Slot*>(output)->storage == Storage::Node,
+              output->storage == Storage::Node,
           "Invalid CUDA training output");
   if (!bindings_.empty()) {
     stage();
   }
   // The terminal field can also be the direct output of an earlier stage.
-  static_cast<Slot*>(output)->crosses_stage = true;
+  output->crosses_stage = true;
   require(bool(l1) == cfg.requires_l1,
           "Inconsistent CUDA training l=1 feature selection");
-  if (coupled) {
+  if (cfg.coupled) {
     require(descriptor && (!l1 || (l1 != descriptor && l1->width % 3 == 0)),
             "Invalid long-range feature layout");
     // Both feature cotangents precede the fitting-stage pullback and
     // survive the stage-local zero fills, including during replay.
     for (auto* field : {descriptor, l1}) {
       if (field) {
-        auto& slot = *static_cast<Slot*>(field);
+        auto& slot = *field;
         require(slot.storage == Storage::Node && slot.rows == g.nodes &&
                     !slot.packed() && slot.clear_tape() && !slot.base &&
                     !slot.replacement && field != output,
@@ -62,29 +87,34 @@ Program::Program(
     }
   }
   for (const auto& v : slots_) {
-    if (v.operand_count) {
-      operands_ = std::max(
-          operands_,
-          v.operand_count + (value_only() || v.packed_grad() ? 0 : v.size()));
+    if (v.operand_count >= 0) {
+      const auto gradient =
+          packed_size(v.size(), value_only() || v.packed_grad());
+      operands_ = std::max(operands_, v.operand_count + gradient);
     }
   }
-  require(int_index_ == inputs_.integers.size() &&
-              real_index_ == inputs_.reals.size() &&
-              buffer_index_ == inputs_.buffers.size() &&
-              weight_index_ == inputs_.weights.size(),
-          "Inconsistent CUDA training layout");
+  auto finish = [](const char* name, size_t read, size_t size) {
+    if (read != size) {
+      throw std::invalid_argument(std::string("Unused CUDA training ") + name +
+                                  " at index " + std::to_string(read) +
+                                  ", received " + std::to_string(size));
+    }
+  };
+  finish("integer", inputs_.int_index, inputs_.integers.size());
+  finish("real", inputs_.real_index, inputs_.reals.size());
+  finish("buffer", buffer_index_, inputs_.buffers.size());
+  finish("weight", weight_index_, inputs_.weights.size());
 }
 
 // Only quantities handed to another stage need a persistent loss adjoint.
 // Internal FFN and interaction adjoints reuse the stage's edge storage.
 void Program::stage(std::initializer_list<Var> outputs) {
-  for (auto* field : outputs) {
-    if (!field) {
+  for (auto* slot : outputs) {
+    if (!slot) {
       continue;
     }
-    auto* slot = static_cast<Slot*>(field);
     while (slot->base) {
-      slot = static_cast<Slot*>(slot->base);
+      slot = slot->base;
     }
     slot->crosses_stage = true;
   }
@@ -150,24 +180,12 @@ void Program::start_fitting(Var features) {
 }
 
 void Program::operands(Var result, Index count) {
-  static_cast<Slot*>(result)->operand_count = count;
+  result->operand_count = count;
 }
 
 Var Program::weight() {
-  Var w = &inputs_.weights.at(weight_index_++);
-  w->parameter = true;
-  return w;
+  return &Inputs::next(inputs_.weights, weight_index_, "weight");
 }
-
-int Program::integer() {
-  auto x = inputs_.integers.at(int_index_++);
-  require(x >= std::numeric_limits<int>::min() &&
-              x <= std::numeric_limits<int>::max(),
-          "Invalid CUDA training attribute");
-  return static_cast<int>(x);
-}
-
-float Program::real() { return inputs_.reals.at(real_index_++); }
 
 Var Program::make(Index rows, int width, Storage storage) {
   require(width > 0 && rows >= 0 &&
@@ -204,11 +222,11 @@ Var Program::compact(Var x) {
 // coordinate adjoints remain distinct on the tape because both values
 // enter the mixed weight contraction.
 Var Program::residual(Var x) {
-  require(static_cast<Slot*>(x)->storage == Storage::Node,
+  require(x->storage == Storage::Node,
           "An angular residual requires a retained node field");
   Var y = node(x->rows, x->width);
-  static_cast<Slot*>(x)->skip_input = true;
-  static_cast<Slot*>(y)->base = x;
+  x->skip_input = true;
+  y->base = x;
   y->precision = x->precision;
   y->full_adjoint = x->full_adjoint;
   return y;
@@ -217,14 +235,14 @@ Var Program::residual(Var x) {
 // A full first write removes the need for a zero fill. A later
 // contraction can still add another contribution to the same field.
 Var Program::overwrite(Var x) {
-  static_cast<Slot*>(x)->assigned = true;
+  x->assigned = true;
   return x;
 }
 
 // A destructive transform keeps its result on the tape. The producer
 // receives a local primal adjoint reconstructed by the transform's VJP.
 Var Program::inplace(Var x) {
-  auto& slot = *static_cast<Slot*>(x);
+  auto& slot = *x;
   require(slot.storage == Storage::Node && !slot.base && !slot.replacement,
           "An in-place projection requires an independent node field");
   Var y = node(x->rows, x->width);
@@ -241,11 +259,11 @@ Var Program::exclusive(Var x) {
 }
 
 Var Program::anchor(Var x) {
-  static_cast<Slot*>(x)->storage = Storage::Anchor;
+  x->storage = Storage::Anchor;
   return compact(x);
 }
 Var Program::output_only(Var x) {
-  static_cast<Slot*>(x)->adjoint = Adjoint::OutputOnly;
+  x->adjoint = Adjoint::OutputOnly;
   return x;
 }
 
@@ -253,10 +271,9 @@ Var Program::output_only(Var x) {
 // replacing them with the corresponding cotangents. Unlike a forward-only
 // output, this field must be restored during activation replay.
 Var Program::consume(Var x) {
-  auto* slot = static_cast<Slot*>(x);
-  require(slot->storage == Storage::Temporary && !slot->full_adjoint,
+  require(x->storage == Storage::Temporary && !x->full_adjoint,
           "An in-place adjoint requires an equal-width temporary");
-  slot->adjoint = Adjoint::LastUse;
+  x->adjoint = Adjoint::LastUse;
   return exclusive(x);
 }
 
@@ -277,7 +294,7 @@ Var Program::constant(const float* ptr, Index rows, int width) {
 }
 
 Var Program::view(Var x, Index rows, int width, Index offset) {
-  auto* y = static_cast<Slot*>(make(rows, width, Storage::View));
+  auto* y = make(rows, width, Storage::View);
   y->base = x;
   y->offset = offset;
   y->parameter = x->parameter;
@@ -312,22 +329,42 @@ float* allocate_field(WorkspaceArena& arena,
 }
 }  // namespace
 
-Index Program::tape_bytes() const {
+Index Program::tape_bytes() {
   WorkspaceArena arena;
-  arena.take<char>(weight_bytes());
-  for (const auto& v : slots_) {
+  layout_tape(arena);
+  return arena.peak();
+}
+
+// Sizing assigns virtual addresses. Binding replaces them in the same order.
+// Converted weights precede all activations. Only the final interval requires
+// a zero fill before the physical reverse sweep.
+void Program::layout_tape(WorkspaceArena& tape) {
+  for (const auto& w : weights_) {
+    w.converted->v =
+        reinterpret_cast<float*>(tape.take<uint16_t>(w.converted->size()));
+  }
+  for (auto& v : slots_) {
     if (v.replacement) {
       continue;
     }
     if (v.storage == Storage::Node || v.storage == Storage::Anchor ||
         v.storage == Storage::Parameter) {
-      allocate_field(arena, v);
-      if (physical() && v.storage == Storage::Node) {
-        allocate_field(arena, v, true);
+      v.v = allocate_field(tape, v);
+    }
+    if (physical() && v.storage == Storage::Node && !v.clear_tape()) {
+      v.g = allocate_field(tape, v, true);
+    }
+  }
+  const auto start = tape.mark();
+  node_gradients_.start = tape.take(0);
+  if (physical()) {
+    for (auto& v : slots_) {
+      if (v.storage == Storage::Node && !v.replacement && v.clear_tape()) {
+        v.g = allocate_field(tape, v, true);
       }
     }
   }
-  return arena.peak();
+  node_gradients_.count = (tape.mark() - start) / sizeof(float);
 }
 
 // Node primals and first adjoints survive the autograd boundary. Edge
@@ -336,7 +373,7 @@ void Program::allocate(WorkspaceArena& work,
                        WorkspaceArena& tape,
                        Index block_size,
                        Index sweep_bytes) {
-  allocate_weights(tape);
+  layout_tape(tape);
   // Stable fields can use multiple backing blocks. A zero-fill interval
   // and a shared stage suffix must each remain physically contiguous.
   offsets_ = {0};
@@ -348,44 +385,25 @@ void Program::allocate(WorkspaceArena& work,
   };
   const bool dual = pass == Pass::Pullback;
   const bool ordinary = pass == Pass::Reverse;
-  for (auto& v : slots_) {
-    if (v.replacement) {
-      continue;
-    }
-    if (v.storage == Storage::Node || v.storage == Storage::Anchor ||
-        v.storage == Storage::Parameter) {
-      v.v = allocate_field(tape, v);
-    }
-    if (v.storage == Storage::Node) {
-      if (dual) {
+  if (dual) {
+    for (auto& v : slots_) {
+      if (v.storage == Storage::Node && !v.replacement) {
         v.d = allocate_field(work, v);
         split();
       }
-      if (physical() && !v.clear_tape()) {
-        v.g = allocate_field(tape, v, true);
-      }
     }
   }
-  WorkspaceArena& adjoints = pass == Pass::Forward ? tape : work;
-  const auto start = adjoints.mark();
-  node_gradients_.start = adjoints.take(0);
-  for (auto& v : slots_) {
-    if ((v.storage == Storage::Node || v.storage == Storage::Parameter) &&
-        !v.replacement) {
-      if (physical() && v.storage == Storage::Node && v.clear_tape()) {
-        v.g = allocate_field(tape, v, true);
-      }
-      if (v.crosses_stage && !v.base) {
-        if (ordinary) {
-          v.g = allocate_field(work, v, true);
-        }
-        if (dual) {
-          v.h = allocate_field(work, v, true);
-        }
+  if (pass != Pass::Forward) {
+    const auto start = work.mark();
+    node_gradients_.start = work.take(0);
+    for (auto& v : slots_) {
+      if ((v.storage == Storage::Node || v.storage == Storage::Parameter) &&
+          !v.replacement && v.crosses_stage && !v.base) {
+        (dual ? v.h : v.g) = allocate_field(work, v, true);
       }
     }
+    node_gradients_.count = (work.mark() - start) / sizeof(float);
   }
-  node_gradients_.count = (adjoints.mark() - start) / sizeof(float);
   // The same receiver moment and first projection feed both sweeps of
   // the pullback. Their tangents survive until the stage adjoint.
   if (dual) {

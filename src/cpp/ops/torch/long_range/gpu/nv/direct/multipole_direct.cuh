@@ -5,12 +5,12 @@
 
 #include <cmath>
 
-#include "long_range/gpu/nv/charge_sum.h"
+#include "long_range/gpu/nv/kernel.h"
 
 namespace deepmd::long_range {
 namespace {
 
-// Successive applications of 2 d/d(r^2) to the potential K.
+// With derivatives taken in r^2, a = 2 K', c = 4 K'' and b = 8 K'''.
 struct Radial {
   double k, a, c, b;
 };

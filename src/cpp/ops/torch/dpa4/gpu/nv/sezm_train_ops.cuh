@@ -12,24 +12,8 @@
 
 #include <tuple>
 
+#include "dpa4/gpu/nv/dispatch_types.h"
 #include "sezm_train_rows.cuh"
-
-// Dispatches a body over the working types the build compiles: float32 and
-// bfloat16 always, float64 when DEEPMD_ENABLE_DPA4_FP64 is enabled.
-#if DEEPMD_ENABLE_DPA4_FP64
-#define DPA4_SEZM_DISPATCH_CASE_FLOAT64(...) \
-  AT_DISPATCH_CASE(at::ScalarType::Double, __VA_ARGS__)
-#else
-#define DPA4_SEZM_DISPATCH_CASE_FLOAT64(...)
-#endif
-
-#define DPA4_SEZM_DISPATCH_CASE_TYPES(...)                \
-  AT_DISPATCH_CASE(at::ScalarType::Float, __VA_ARGS__)    \
-  AT_DISPATCH_CASE(at::ScalarType::BFloat16, __VA_ARGS__) \
-  DPA4_SEZM_DISPATCH_CASE_FLOAT64(__VA_ARGS__)
-
-#define DPA4_SEZM_DISPATCH_TYPES(TYPE, NAME, ...) \
-  AT_DISPATCH_SWITCH(TYPE, NAME, DPA4_SEZM_DISPATCH_CASE_TYPES(__VA_ARGS__))
 
 namespace dpa4_sezm {
 
@@ -41,7 +25,8 @@ namespace dpa4_sezm {
 // digits if the anchor is rounded to bfloat16.
 at::ScalarType alpha_dtype(at::ScalarType working);
 
-// Whole-stack gated-mixing forward: (x_local, z_all, u_final).
+// The traversal may overwrite the private rotation buffer u0.
+// Schedule its other reads before this call.
 std::tuple<at::Tensor, at::Tensor, at::Tensor> mixing_fwd(
     at::Tensor u0,
     const at::Tensor& alpha,
@@ -52,75 +37,66 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> mixing_fwd(
     int64_t focus_dim,
     bool apply_alpha);
 
-// Whole-stack gated-mixing first-order backward; ``with_weights`` selects
-// the weight-gradient contractions and ``keep_state`` retains the per-layer
-// surfaces the second order linearizes around.
-std::tuple<at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor>
-mixing_bwd(const at::Tensor& grad_out,
-           const at::Tensor& x_local,
-           const at::Tensor& z_all,
-           const at::Tensor& u_final,
-           const at::Tensor& alpha,
-           const at::Tensor& w0t_all,
-           const at::Tensor& w1t_all,
-           const at::Tensor& gw_all,
-           const at::Tensor& gwt_all,
-           const c10::optional<at::Tensor>& u0,
-           const c10::optional<at::Tensor>& grad_z_up,
-           const c10::optional<at::Tensor>& grad_u_up,
-           int64_t lmax,
-           int64_t focus_dim,
-           bool apply_alpha,
-           bool with_weights,
-           bool keep_state);
+// Both backward orders use the same strided weight views. Only the
+// transposed views feed the input-gradient contractions.
+struct MixingWeights {
+  at::Tensor w0, w1, gw;
+  at::Tensor w0t, w1t, gwt;
 
-// Second order of the mixing traversal for the force-loss regime. When the
-// first-order backward retained its per-layer surfaces they arrive through
-// the ``kept_*`` slots and no replay runs; otherwise the traversal is
-// replayed internally and its input gradient rides out as the trailing
-// output, so a caller that needs both differentiations pays for one
-// traversal either way.
-std::tuple<at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor>
-mixing_bwd2(const at::Tensor& grad_out,
-            const at::Tensor& x_local,
-            const at::Tensor& z_all,
-            const at::Tensor& u_final,
-            const at::Tensor& alpha,
-            const at::Tensor& w0t_all,
-            const at::Tensor& w1t_all,
-            const at::Tensor& gw_all,
-            const at::Tensor& gwt_all,
-            const c10::optional<at::Tensor>& u0,
-            const at::Tensor& h_u0,
-            const c10::optional<at::Tensor>& h_alpha,
-            const c10::optional<at::Tensor>& grad_z_up,
-            const c10::optional<at::Tensor>& grad_u_up,
-            const c10::optional<at::Tensor>& kept_upstream,
-            const c10::optional<at::Tensor>& kept_grad_z,
-            const c10::optional<at::Tensor>& kept_gate_logit,
-            const c10::optional<at::Tensor>& ggout_scale,
-            int64_t lmax,
-            int64_t focus_dim,
-            bool apply_alpha);
+  MixingWeights(const at::Tensor& w0_in,
+                const at::Tensor& w1_in,
+                const at::Tensor& gw_in)
+      : w0(w0_in),
+        w1(w1_in),
+        gw(gw_in.contiguous()),
+        w0t(w0.transpose(2, 3)),
+        w1t(w1.transpose(2, 3)),
+        gwt(gw.transpose(2, 3)) {}
+};
+
+struct MixingState {
+  at::Tensor grad_u0, upstream, grad_z, gate_logit;
+};
+
+struct MixingGradients {
+  MixingState state;
+  at::Tensor grad_alpha, grad_w0, grad_w1, grad_gw;
+};
+
+struct MixingCurvature {
+  at::Tensor grad_grad_out, grad_z, grad_alpha;
+  at::Tensor grad_w0, grad_w1, grad_gw, grad_x_local;
+};
+
+// Only a following second differentiation needs the per-layer state.
+MixingGradients mixing_bwd(const at::Tensor& grad_out_in,
+                           const at::Tensor& x_local_in,
+                           const at::Tensor& z_all_in,
+                           const at::Tensor& u_final_in,
+                           const at::Tensor& alpha_in,
+                           const MixingWeights& weights,
+                           const at::Tensor& u0,
+                           const c10::optional<at::Tensor>& grad_z_up_in,
+                           const c10::optional<at::Tensor>& grad_u_up_in,
+                           int64_t lmax,
+                           int64_t focus_dim,
+                           bool apply_alpha,
+                           bool with_weights,
+                           bool keep_state);
+
+// h is the private cotangent from the paired rotation. The adjoint
+// overwrites it after the competition head consumes its gate slice.
+MixingCurvature mixing_bwd2(const at::Tensor& grad_out_in,
+                            const at::Tensor& x_local_in,
+                            const at::Tensor& z_all_in,
+                            const at::Tensor& alpha_in,
+                            const MixingWeights& weights,
+                            const MixingState& state,
+                            at::Tensor h,
+                            const c10::optional<at::Tensor>& ggout_scale,
+                            int64_t lmax,
+                            int64_t focus_dim,
+                            bool apply_alpha);
 
 // Both endpoints share an edge ordering. The paired second-order
 // traversal gathers the cotangents with the same node indices.
@@ -141,6 +117,10 @@ struct EdgeOperand {
   }
 };
 
+// The enclosing value operator validates the grid, binds the node device
+// and supplies contiguous runs, radial data and rotation cotangents.
+// An undefined h_gruns or h_gkc denotes an absent cotangent.
+//
 // Fused gather + block-diagonal Wigner rotation + radial degree mixing,
 // focus-major output (F, E, ROW).
 at::Tensor rotate_mix_fwd(const EdgeOperand& operand,
@@ -159,9 +139,9 @@ at::Tensor rotate_mix_fwd(const EdgeOperand& operand,
 std::tuple<at::Tensor, at::Tensor> rotate_mix_fwd_pair(
     const EdgeOperand& operand,
     const at::Tensor& runs,
-    const c10::optional<at::Tensor>& h_gruns,
+    const at::Tensor& h_gruns,
     const at::Tensor& kc,
-    const c10::optional<at::Tensor>& h_gkc,
+    const at::Tensor& h_gkc,
     const at::Tensor& cb,
     int64_t lmax,
     int64_t n_focus,
@@ -189,17 +169,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd2(
     const at::Tensor& grad_u,
     const EdgeOperand& operand,
     const at::Tensor& runs,
-    const c10::optional<at::Tensor>& h_gruns,
+    const at::Tensor& h_gruns,
     const at::Tensor& kc,
-    const c10::optional<at::Tensor>& h_gkc,
+    const at::Tensor& h_gkc,
     const at::Tensor& cb,
     int64_t lmax,
     int64_t n_focus,
     int64_t rank);
-
-// Contention-free CSR segment sum over the leading axis.
-at::Tensor segment_sum_csr(const at::Tensor& rows,
-                           const at::Tensor& order,
-                           const at::Tensor& row_ptr);
 
 }  // namespace dpa4_sezm

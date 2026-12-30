@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // Full and bounded DPA1 graphs share weights. With attention disabled and
 // all neighbors inside the selection limit, both compute the same potential.
+#include <ATen/ops/count_nonzero.h>
+#include <ATen/ops/ones.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "DeepPot.h"
-#include "expected_ref.h"
+#include "deeppot_multiframe_test_common.h"
 #include "model_test_utils.h"
 #include "neighbor_list.h"
 #include "session/archive.h"
@@ -24,19 +27,7 @@ constexpr const char* kRefPath = DP_TEST_MODELS "/deeppot_dpa1_graph.expected";
 template <class VALUETYPE>
 class TestInferDpa1Graph : public ::testing::Test {
  protected:
-  std::vector<VALUETYPE> coord = {12.83, 2.56, 2.18, 12.09, 2.87, 2.74,
-                                  00.25, 3.32, 1.68, 3.36,  3.00, 1.81,
-                                  3.51,  2.51, 2.60, 4.27,  3.22, 1.56};
-  std::vector<int> atype = {0, 1, 1, 0, 1, 1};
-  std::vector<VALUETYPE> box = {13., 0., 0., 0., 13., 0., 0., 0., 13.};
-  // Per-atom reference (energy/force/virial) loaded from the .expected sidecar.
-  std::vector<VALUETYPE> expected_e;
-  std::vector<VALUETYPE> expected_f;
-  std::vector<VALUETYPE> expected_v;
-  int natoms;
-  double expected_tot_e;
-  std::vector<VALUETYPE> expected_tot_v;
-
+  deepmd_test::universal::Frame<VALUETYPE> frame;
   static deepmd::DeepPot dp;
   static deepmd::DeepPot dp_ref;
 
@@ -44,28 +35,6 @@ class TestInferDpa1Graph : public ::testing::Test {
     dp.init(kGraphModel);
     dp_ref.init(kBoundedModel);
   }
-
-  void SetUp() override {
-    deepmd_test::ExpectedRef ref;
-    ref.load(kRefPath);
-    expected_e = ref.get<VALUETYPE>("pbc", "expected_e");
-    expected_f = ref.get<VALUETYPE>("pbc", "expected_f");
-    expected_v = ref.get<VALUETYPE>("pbc", "expected_v");
-
-    natoms = expected_e.size();
-    EXPECT_EQ(natoms * 3, static_cast<int>(expected_f.size()));
-    EXPECT_EQ(natoms * 9, static_cast<int>(expected_v.size()));
-    expected_tot_e = 0.;
-    expected_tot_v.assign(9, 0.);
-    for (int ii = 0; ii < natoms; ++ii) {
-      expected_tot_e += expected_e[ii];
-    }
-    for (int ii = 0; ii < natoms; ++ii) {
-      for (int dd = 0; dd < 9; ++dd) {
-        expected_tot_v[dd] += expected_v[ii * 9 + dd];
-      }
-    }
-  };
 
   static void TearDownTestSuite() {
     dp = deepmd::DeepPot();
@@ -80,9 +49,8 @@ deepmd::DeepPot TestInferDpa1Graph<VALUETYPE>::dp_ref;
 
 TYPED_TEST_SUITE(TestInferDpa1Graph, ValueTypes);
 
-TYPED_TEST(TestInferDpa1Graph, model_capabilities) {
-  deepmd::DeepPot& dp = this->dp;
-  deepmd::DeepPot& dp_ref = this->dp_ref;
+TEST(Dpa1GraphMetadata, model_capabilities) {
+  deepmd::DeepPot dp(kGraphModel), dp_ref(kBoundedModel);
   const std::vector<std::string> citations = {
       "Zhang_BookChap_NIPS_2018_v31_p4436",
       "Zhang_NpjComputMater_2024_v10_p94"};
@@ -106,8 +74,9 @@ TYPED_TEST(TestInferDpa1Graph, rejects_aparam_for_zero_width_model) {
   std::vector<VALUETYPE> fparam;
   std::vector<VALUETYPE> invalid_aparam = {static_cast<VALUETYPE>(0)};
 
-  EXPECT_THROW(this->dp.compute(ener, force, virial, this->coord, this->atype,
-                                this->box, fparam, invalid_aparam),
+  EXPECT_THROW(this->dp.compute(ener, force, virial, this->frame.coord,
+                                this->frame.types, this->frame.box, fparam,
+                                invalid_aparam),
                deepmd::deepmd_exception);
 }
 
@@ -130,16 +99,18 @@ TYPED_TEST(TestInferDpa1Graph, cpu_build_nlist_sys2_dynamic_edges) {
   deepmd::DeepPot& dp = this->dp;
   deepmd::DeepPot& dp_ref = this->dp_ref;
 
-  // 12 atoms: original 6 stacked with a +13 z-shifted copy, box doubled in z.
-  // Same local density as the 6-atom fixture, so per-atom neighbor counts stay
-  // far below the bounded model's limit of 30.
-  std::vector<VALUETYPE> coord2 = {
-      12.83, 2.56, 2.18,  12.09, 2.87, 2.74,  00.25, 3.32, 1.68,
-      3.36,  3.00, 1.81,  3.51,  2.51, 2.60,  4.27,  3.22, 1.56,
-      12.83, 2.56, 15.18, 12.09, 2.87, 15.74, 00.25, 3.32, 14.68,
-      3.36,  3.00, 14.81, 3.51,  2.51, 15.60, 4.27,  3.22, 14.56};
-  std::vector<int> atype2 = {0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1};
-  std::vector<VALUETYPE> box2 = {13., 0., 0., 0., 13., 0., 0., 0., 26.};
+  // Stacking two cells changes the edge count without reaching the
+  // bounded model's selection limit.
+  using deepmd_test::multiframe::join;
+  auto shifted = deepmd_test::deeppot_coord();
+  auto box2 = this->frame.box;
+  for (std::size_t i = 2; i < shifted.size(); i += 3) {
+    shifted[i] += deepmd_test::deeppot_box()[8];
+  }
+  const auto coord2 = deepmd_test::universal::cast_values<VALUETYPE>(
+      join(deepmd_test::deeppot_coord(), shifted));
+  const auto atype2 = join(this->frame.types, this->frame.types);
+  box2[8] *= 2;
   int natoms2 = atype2.size();
 
   double ener_g, ener_r;
@@ -147,136 +118,85 @@ TYPED_TEST(TestInferDpa1Graph, cpu_build_nlist_sys2_dynamic_edges) {
   dp.compute(ener_g, force_g, virial_g, coord2, atype2, box2);
   dp_ref.compute(ener_r, force_r, virial_r, coord2, atype2, box2);
 
-  EXPECT_EQ(force_g.size(), static_cast<size_t>(natoms2 * 3));
-  EXPECT_EQ(virial_g.size(), 9u);
+  ASSERT_EQ(force_g.size(), static_cast<size_t>(natoms2 * 3));
+  ASSERT_EQ(virial_g.size(), 9u);
+  ASSERT_EQ(force_r.size(), force_g.size());
+  ASSERT_EQ(virial_r.size(), virial_g.size());
 
-  EXPECT_LT(fabs(ener_g - ener_r), EPSILON);
+  EXPECT_LT(fabs(ener_g - ener_r), deepmd_test::epsilon<TypeParam>);
   for (int ii = 0; ii < natoms2 * 3; ++ii) {
-    EXPECT_LT(fabs(force_g[ii] - force_r[ii]), EPSILON);
+    EXPECT_LT(fabs(force_g[ii] - force_r[ii]), deepmd_test::epsilon<TypeParam>);
   }
   for (int ii = 0; ii < 9; ++ii) {
-    EXPECT_LT(fabs(virial_g[ii] - virial_r[ii]), EPSILON);
+    EXPECT_LT(fabs(virial_g[ii] - virial_r[ii]),
+              deepmd_test::epsilon<TypeParam>);
   }
 }
 
-// The LAMMPS compute_inner graph branch must preserve results when ``ago``
-// reuses the cached neighbor list and atom mapping.
 TYPED_TEST(TestInferDpa1Graph, lammps_nlist_ago) {
-  using VALUETYPE = TypeParam;
-  std::vector<VALUETYPE>& coord = this->coord;
-  std::vector<int>& atype = this->atype;
-  std::vector<VALUETYPE>& box = this->box;
-  std::vector<VALUETYPE>& expected_f = this->expected_f;
-  int& natoms = this->natoms;
-  double& expected_tot_e = this->expected_tot_e;
-  std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
-  deepmd::DeepPot& dp = this->dp;
-
-  float rc = dp.cutoff();
-  int nloc = coord.size() / 3;
-  std::vector<VALUETYPE> coord_cpy;
-  std::vector<int> atype_cpy, mapping;
-  std::vector<std::vector<int> > nlist_data;
-  _build_nlist<VALUETYPE>(nlist_data, coord_cpy, atype_cpy, mapping, coord,
-                          atype, box, rc);
-  int nall = coord_cpy.size() / 3;
-  std::vector<int> ilist(nloc), numneigh(nloc);
-  std::vector<int*> firstneigh(nloc);
-  deepmd::InputNlist inlist(nloc, &ilist[0], &numneigh[0], &firstneigh[0]);
-  convert_nlist(inlist, nlist_data);
-  // The graph branch folds ghost neighbours onto their local owners via the
-  // LAMMPS atom-map; without it periodic (ghost) edges would be dropped.
-  inlist.mapping = mapping.data();
-
-  // ago=0: rebuild the cached nlist/mapping, then run the graph branch.
-  double ener;
-  std::vector<VALUETYPE> force_, virial;
-  dp.compute(ener, force_, virial, coord_cpy, atype_cpy, box, nall - nloc,
-             inlist, 0);
-  std::vector<VALUETYPE> force;
-  _fold_back<VALUETYPE>(force, force_, mapping, nloc, nall, 3);
-
-  EXPECT_EQ(force.size(), static_cast<size_t>(natoms * 3));
-  EXPECT_EQ(virial.size(), 9u);
-  EXPECT_LT(fabs(ener - expected_tot_e), EPSILON);
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
-  }
-  for (int ii = 0; ii < 9; ++ii) {
-    EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
-  }
-
-  // A cached folded graph writes the owned rows and clears the ghost
-  // suffix, including on the first request for per-atom quantities.
+  using namespace deepmd_test;
+  auto& dp = this->dp;
+  PeriodicNeighbors<TypeParam> input(dp.cutoff());
+  NeighborRows rows(std::move(input.neighbors));
+  auto list = rows.view(input.mapping.data());
+  const int nloc = input.nloc, nall = input.nall;
   ASSERT_GT(nall, nloc);
-  std::vector<VALUETYPE> sites(nall, 1), tensors(nall * 9, 1);
-  std::fill(force_.begin(), force_.end(), 1);
-  dp.compute(ener, force_, virial, sites, tensors, coord_cpy, atype_cpy, box,
-             nall - nloc, inlist, 1);
-  ASSERT_EQ(force_.size(), nall * 3);
-  ASSERT_EQ(sites.size(), nall);
-  ASSERT_EQ(tensors.size(), nall * 9);
-  const auto zero = [](VALUETYPE value) { return value == 0; };
-  EXPECT_TRUE(std::all_of(force_.begin() + nloc * 3, force_.end(), zero));
-  EXPECT_TRUE(std::all_of(sites.begin() + nloc, sites.end(), zero));
-  EXPECT_TRUE(std::all_of(tensors.begin() + nloc * 9, tensors.end(), zero));
-  for (int ii = 0; ii < nloc; ++ii) {
-    EXPECT_NEAR(sites[ii], this->expected_e[ii], EPSILON);
-  }
-  for (int ii = 0; ii < nloc * 9; ++ii) {
-    EXPECT_NEAR(tensors[ii], this->expected_v[ii], EPSILON);
-  }
-  _fold_back<VALUETYPE>(force, force_, mapping, nloc, nall, 3);
 
-  EXPECT_EQ(force.size(), static_cast<size_t>(natoms * 3));
-  EXPECT_EQ(virial.size(), 9u);
-  EXPECT_LT(fabs(ener - expected_tot_e), EPSILON);
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
-  }
-  for (int ii = 0; ii < 9; ++ii) {
-    EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
-  }
+  // Build the cache with totals only. The first request for atomic
+  // quantities must populate every owned row and clear the ghost suffix.
+  double energy;
+  std::vector<TypeParam> force, virial;
+  dp.compute(energy, force, virial, input.coord, input.types, this->frame.box,
+             nall - nloc, list, 0);
+  const auto nan = std::numeric_limits<TypeParam>::quiet_NaN();
+  std::vector<TypeParam> sites(nall, nan), tensors(nall * 9, nan);
+  energy = nan;
+  force.assign(3 * nall, nan);
+  virial.assign(9, nan);
+  dp.compute(energy, force, virial, sites, tensors, input.coord, input.types,
+             this->frame.box, nall - nloc, list, 1);
+  const auto owned = [&](auto& values, int width) {
+    ASSERT_EQ(values.size(), nall * width);
+    EXPECT_TRUE(std::all_of(values.begin() + nloc * width, values.end(),
+                            [](TypeParam value) { return value == 0; }));
+    values.resize(nloc * width);
+  };
+  ASSERT_NO_FATAL_FAILURE(owned(force, 3));
+  ASSERT_NO_FATAL_FAILURE(owned(sites, 1));
+  ASSERT_NO_FATAL_FAILURE(owned(tensors, 9));
+  ExpectedRef file;
+  file.load(kRefPath);
+  universal::expect_atomic_reference(energy, force, virial, sites, tensors,
+                                     universal::read_reference(file, "pbc"),
+                                     epsilon<TypeParam>);
+
+  // Keep the mapping address and the selected rows unchanged. An owner
+  // outside the local domain must invalidate the cached folded graph.
+  input.mapping[nloc] = nloc;
+  expect_error(
+      [&] {
+        dp.compute(energy, force, virial, input.coord, input.types,
+                   this->frame.box, nall - nloc, list, 1);
+      },
+      "retained local owner");
 }
 
 TYPED_TEST(TestInferDpa1Graph, multi_rank_graph_input) {
-  using VALUETYPE = TypeParam;
-  std::vector<VALUETYPE>& coord = this->coord;
-  std::vector<int>& atype = this->atype;
-  std::vector<VALUETYPE>& box = this->box;
-  std::vector<VALUETYPE>& expected_f = this->expected_f;
-  double& expected_tot_e = this->expected_tot_e;
-  std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
-  deepmd::DeepPot& dp = this->dp;
-
-  const int nloc = coord.size() / 3;
-  std::vector<VALUETYPE> coord_ext;
-  std::vector<int> atype_ext, mapping;
-  std::vector<std::vector<int> > nlist_data;
-  _build_nlist<VALUETYPE>(nlist_data, coord_ext, atype_ext, mapping, coord,
-                          atype, box, dp.cutoff());
-  const int nall = coord_ext.size() / 3;
-  std::vector<int> ilist(nloc), numneigh(nloc);
-  std::vector<int*> firstneigh(nloc);
-  deepmd::InputNlist inlist(nloc, ilist.data(), numneigh.data(),
-                            firstneigh.data());
-  convert_nlist(inlist, nlist_data);
-  inlist.mapping = mapping.data();
-  inlist.nprocs = 2;
-
-  double energy = 0.0;
-  std::vector<VALUETYPE> force_ext, force, virial;
-  ASSERT_NO_THROW(dp.compute(energy, force_ext, virial, coord_ext, atype_ext,
-                             box, nall - nloc, inlist, 0));
-  _fold_back<VALUETYPE>(force, force_ext, mapping, nloc, nall, 3);
-
-  EXPECT_LT(fabs(energy - expected_tot_e), EPSILON);
-  for (int ii = 0; ii < nloc * 3; ++ii) {
-    EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
-  }
-  for (int ii = 0; ii < 9; ++ii) {
-    EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
-  }
+  using namespace deepmd_test;
+  PeriodicNeighbors<TypeParam> input(this->dp.cutoff());
+  NeighborRows rows(std::move(input.neighbors));
+  auto list = rows.view(input.mapping.data());
+  list.nprocs = 2;
+  double energy;
+  std::vector<TypeParam> extended, force, virial;
+  this->dp.compute(energy, extended, virial, input.coord, input.types,
+                   this->frame.box, input.nall - input.nloc, list, 0);
+  _fold_back(force, extended, input.mapping, input.nloc, input.nall, 3);
+  ExpectedRef file;
+  file.load(kRefPath);
+  universal::expect_reference(energy, force, virial,
+                              universal::read_reference(file, "pbc"),
+                              epsilon<TypeParam>);
 }
 
 // Compact rows are indexed by their position in the list. Their centers
@@ -304,14 +224,14 @@ TYPED_TEST(TestInferDpa1Graph, compact_external_rows) {
     Values actual, stress;
     model->compute(energy, actual, stress, extended, extended_types, {}, 0,
                    list, 0);
-    EXPECT_NEAR(energy, reference, EPSILON);
+    EXPECT_NEAR(energy, reference, deepmd_test::epsilon<TypeParam>);
     ASSERT_EQ(actual.size(), forces.size());
     ASSERT_EQ(stress.size(), virial.size());
     for (std::size_t i = 0; i < forces.size(); ++i) {
-      EXPECT_NEAR(actual[i], forces[i], EPSILON);
+      EXPECT_NEAR(actual[i], forces[i], deepmd_test::epsilon<TypeParam>);
     }
     for (std::size_t i = 0; i < virial.size(); ++i) {
-      EXPECT_NEAR(stress[i], virial[i], EPSILON);
+      EXPECT_NEAR(stress[i], virial[i], deepmd_test::epsilon<TypeParam>);
     }
   }
 }
@@ -339,7 +259,7 @@ TYPED_TEST(TestInferDpa1Graph, external_selection_reuse) {
       check_filtered_totals(energy, virial, reference, ref_virial);
       ASSERT_EQ(force.size(), ref_force.size());
       for (std::size_t i = 0; i < force.size(); ++i) {
-        EXPECT_NEAR(force[i], ref_force[i], EPSILON);
+        EXPECT_NEAR(force[i], ref_force[i], deepmd_test::epsilon<TypeParam>);
       }
     };
     check(first, 0);
@@ -373,22 +293,112 @@ TYPED_TEST(TestInferDpa1Graph, cpu_build_nlist_tiny_no_edges) {
       dp.compute(ener_g, force_g, virial_g, coord_t, atype_t, box_t));
   dp_ref.compute(ener_r, force_r, virial_r, coord_t, atype_t, box_t);
 
-  EXPECT_EQ(force_g.size(), static_cast<size_t>(natoms_t * 3));
-  EXPECT_EQ(virial_g.size(), 9u);
+  ASSERT_EQ(force_g.size(), static_cast<size_t>(natoms_t * 3));
+  ASSERT_EQ(virial_g.size(), 9u);
+  ASSERT_EQ(force_r.size(), force_g.size());
+  ASSERT_EQ(virial_r.size(), virial_g.size());
 
   EXPECT_TRUE(std::isfinite(ener_g));
   // No interactions: force and virial must vanish.
   for (int ii = 0; ii < natoms_t * 3; ++ii) {
     EXPECT_TRUE(std::isfinite(force_g[ii]));
-    EXPECT_LT(fabs(force_g[ii]), EPSILON);
+    EXPECT_LT(fabs(force_g[ii]), deepmd_test::epsilon<TypeParam>);
   }
   for (int ii = 0; ii < 9; ++ii) {
     EXPECT_TRUE(std::isfinite(virial_g[ii]));
-    EXPECT_LT(fabs(virial_g[ii]), EPSILON);
+    EXPECT_LT(fabs(virial_g[ii]), deepmd_test::epsilon<TypeParam>);
   }
   // Isolated atoms have the same energy in both programs.
-  EXPECT_LT(fabs(ener_g - ener_r), EPSILON);
+  EXPECT_LT(fabs(ener_g - ener_r), deepmd_test::epsilon<TypeParam>);
   for (int ii = 0; ii < natoms_t * 3; ++ii) {
-    EXPECT_LT(fabs(force_g[ii] - force_r[ii]), EPSILON);
+    EXPECT_LT(fabs(force_g[ii] - force_r[ii]), deepmd_test::epsilon<TypeParam>);
   }
+}
+
+TEST(TestInferDpa1GraphDeviceEdges, validates_extents_and_buffers) {
+  using deepmd_test::expect_error;
+  deepmd::DeepPot dp(kGraphModel);
+  double value = 0.0;
+  int index = 0;
+  expect_error(
+      [&] {
+        dp.compute_edges_gpu(&value, &value, nullptr, nullptr, &index, &index,
+                             &value, -1, 0);
+      },
+      "Expected nloc >= 0");
+  expect_error(
+      [&] {
+        dp.compute_edges_gpu(&value, &value, nullptr, nullptr, &index, &index,
+                             &value, 1, -1);
+      },
+      "Expected nloc >= 0");
+  expect_error(
+      [&] {
+        dp.compute_edges_gpu(&value, &value, nullptr, nullptr, &index, &index,
+                             &value, 1, 0, {}, {}, -1, nullptr);
+      },
+      "Expected nloc >= 0");
+  expect_error(
+      [&] {
+        dp.compute_edges_gpu(&value, &value, nullptr, nullptr, &index, &index,
+                             &value, 3, 0, {}, {}, 2, nullptr);
+      },
+      "Expected nloc >= 0");
+  expect_error(
+      [&] {
+        dp.compute_edges_gpu(nullptr, nullptr, nullptr, nullptr, nullptr,
+                             &index, &value, 0, 1);
+      },
+      "with zero nodes");
+  expect_error(
+      [&] {
+        dp.compute_edges_gpu(&value, &value, nullptr, nullptr, nullptr, &index,
+                             &value, 1, 1);
+      },
+      "d_atype");
+  expect_error(
+      [&] {
+        dp.compute_edges_gpu(&value, nullptr, nullptr, nullptr, &index, &index,
+                             &value, 1, 1);
+      },
+      "d_force");
+  expect_error(
+      [&] {
+        dp.compute_edges_gpu(nullptr, &value, nullptr, nullptr, &index, &index,
+                             &value, 1, 1);
+      },
+      "d_atom_energy");
+  expect_error(
+      [&] {
+        dp.compute_edges_gpu(&value, &value, nullptr, nullptr, &index, nullptr,
+                             &value, 1, 1);
+      },
+      "d_edge_index");
+  expect_error(
+      [&] {
+        dp.compute_edges_gpu(&value, &value, nullptr, nullptr, &index, &index,
+                             nullptr, 1, 1);
+      },
+      "d_edge_vec");
+  // Empty and ghost-only domains omit buffers for absent local rows.
+  const auto empty = [&] {
+    dp.compute_edges_gpu(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                         nullptr, 0, 0);
+  };
+  const auto ghosts = [&](int* types, double* force) {
+    dp.compute_edges_gpu(nullptr, force, nullptr, nullptr, types, nullptr,
+                         static_cast<const double*>(nullptr), 0, 0, {}, {}, 2,
+                         nullptr);
+  };
+  if (!dp.supports_device_edge_inference()) {
+    expect_error(empty, "CUDA device");
+    expect_error([&] { ghosts(&index, &value); }, "CUDA device");
+    return;
+  }
+  ASSERT_NO_THROW(empty());
+  const auto device = at::TensorOptions().device(at::kCUDA, 0);
+  auto types = at::ones({2}, device.dtype(at::kInt));
+  auto force = at::ones({2, 3}, device.dtype(at::kDouble));
+  ASSERT_NO_THROW(ghosts(types.data_ptr<int>(), force.data_ptr<double>()));
+  EXPECT_EQ(at::count_nonzero(force).item<int64_t>(), 0);
 }

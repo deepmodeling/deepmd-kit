@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Output statistics computation for dpmodel backend."""
+"""Calibrate atomic outputs from frame and site observations."""
 
 import logging
 from collections import (
@@ -27,10 +27,10 @@ from deepmd.dpmodel.elements.output_bias import (
     override_assigned_bias,
 )
 from deepmd.dpmodel.stats.output import (
+    broadcast_output_scale,
     compute_stats_do_not_distinguish_types,
     compute_stats_from_atomic,
     compute_stats_from_redu,
-    output_stat_mask,
     reduce_model_predictions,
     resolve_stat_exclusions,
     retained_type_mask,
@@ -39,6 +39,7 @@ from deepmd.dpmodel.stats.output import (
 )
 from deepmd.dpmodel.stats.samples import (
     StatSample,
+    StatSampler,
 )
 
 log = logging.getLogger(__name__)
@@ -77,28 +78,6 @@ def collect_observed_types(sampled: list[dict], type_map: list[str]) -> list[str
     return sort_element_type(observed_types)
 
 
-def _post_process_stat(
-    out_bias: dict,
-    out_std: dict,
-) -> tuple[dict, dict]:
-    """Post process the statistics.
-
-    For global statistics, we do not have the std for each type of atoms,
-    thus broadcast the global std to all the types.
-    If the shape of out_std is already the same as out_bias,
-    we do not need to do anything.
-    """
-    new_std = {}
-    for kk, vv in out_bias.items():
-        if vv.shape == out_std[kk].shape:
-            new_std[kk] = out_std[kk]
-        else:
-            ntypes = vv.shape[0]
-            reps = [ntypes] + [1] * (vv.ndim - 1)
-            new_std[kk] = np.tile(out_std[kk], reps)
-    return out_bias, new_std
-
-
 def _compute_model_predict(
     sampled: list[dict],
     keys: list[str],
@@ -108,16 +87,15 @@ def _compute_model_predict(
     model_mask = []
     model_predict = {kk: [] for kk in keys}
     for system in sampled:
-        # Convert inputs to numpy to avoid gradient issues
         coord = to_numpy_array(system["coord"])
         atype = to_numpy_array(system["atype"])
         box = to_numpy_array(system.get("box"))
-        fparam = to_numpy_array(system.get("fparam", None))
-        aparam = to_numpy_array(system.get("aparam", None))
-        charge_spin = to_numpy_array(system.get("charge_spin", None))
+        fparam = to_numpy_array(system.get("fparam"))
+        aparam = to_numpy_array(system.get("aparam"))
+        charge_spin = to_numpy_array(system.get("charge_spin"))
         # A moment conditions the descriptor or displaces a virtual site.
         # In both cases it belongs to the physical atom carrying the label.
-        spin = to_numpy_array(system.get("spin", None))
+        spin = to_numpy_array(system.get("spin"))
 
         sample_predict = model_forward(
             coord,
@@ -130,9 +108,7 @@ def _compute_model_predict(
         )
         model_mask.append(to_numpy_array(sample_predict.get("mask", atype >= 0)))
         for kk in keys:
-            model_predict[kk].append(
-                sample_predict[kk]  # already numpy from model_forward
-            )
+            model_predict[kk].append(sample_predict[kk])
     return model_predict, model_mask
 
 
@@ -182,228 +158,177 @@ def compute_output_stats(
     stats_distinguish_types: bool = True,
     intensive: bool = False,
     atom_exclude_types: list[int] | None = None,
-) -> tuple[dict, dict]:
-    """
-    Compute the output statistics (e.g. energy bias) for the fitting net from packed data.
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Estimate output offsets and scales from frame and atomic labels.
+
+    Atomic observations override frame estimates for the types they cover.
+    With ``model_forward``, fit residuals without reading or writing cached
+    output statistics.
 
     Parameters
     ----------
-    merged : Union[Callable[[], list[dict]], list[dict]]
-        - list[dict]: A list of data samples from various data systems.
-            Each element, `merged[i]`, is a data dictionary containing `keys`: `np.ndarray`
-            originating from the `i`-th data system.
-        - Callable[[], list[dict]]: A lazy function that returns data samples in the above format
-            only when needed. Since the sampling process can be slow and memory-intensive,
-            the lazy function helps by only sampling once.
-    ntypes : int
-        The number of atom types.
-    keys : Union[str, list[str]]
-        The keys of the output properties to compute statistics for.
-    stat_file_path : DPPath, optional
-        The path to the stat file.
-    rcond : float, optional
-        The condition number for the regression of atomic energy.
-    preset_bias : dict[str, list[Optional[np.ndarray]]], optional
-        Assigned values of the returned bias, given by key:value pairs.
-        The value is a list with one element per type: None leaves the type to the
-        statistics, an np.ndarray of output shape assigns the type.
-        For example: [None, [2.]] means type 0 is not set, type 1 is set to [2.]
-        The values live in the frame of the returned bias: absolute biases without
-        `model_forward`, shifts of the model's stored bias with `model_forward`.
-        The `set_davg_zero` key in the descriptor should be set.
-    model_forward : Callable, optional
-        The wrapped forward function of atomic model.
-        If not None, the model will be utilized to generate the original energy prediction,
-        which will be subtracted from the energy label of the data.
-        The difference will then be used to calculate the delta complement energy bias for each type.
-    stats_distinguish_types : bool, optional
-        Whether to distinguish different element types in the statistics.
-    intensive : bool, optional
-        Whether the fitting target is intensive.
-    atom_exclude_types : list[int], optional
-        Atom types omitted from the output statistics.
+    merged
+        Sample rows or a callable that loads them. A sampler with declared
+        labels restricts cache lookup and fitting to the requested outputs
+        with a declared frame or atomic label. An empty declaration skips
+        output statistics. Without a declaration, fitting uses the union of
+        label columns across the sampled systems.
+    ntypes
+        Number of atom types.
+    keys
+        Output names to calibrate.
+    stat_file_path
+        Cache for absolute statistics. Reuse requires matching constraints,
+        retained types and fitting mode.
+    rcond
+        Relative cutoff for small singular values in the least-squares fit.
+    preset_bias
+        Per-output constraints with one entry per type. A value fixes that
+        row in the type-resolved frame fit and takes precedence over atomic
+        bias estimates. ``None`` leaves a row free. Values are absolute offsets
+        or, with ``model_forward``, shifts of the stored offsets.
+    model_forward
+        Atomic prediction function used to subtract the model contribution
+        from frame and atomic labels.
+    stats_distinguish_types
+        Fit frame labels by type or use a common per-atom mean and scale.
+    intensive
+        Whether frame labels represent means over retained atoms.
+    atom_exclude_types
+        Types excluded from the frame fit. If omitted, use the exclusions
+        recorded in the first sample.
+
+    Returns
+    -------
+    tuple[dict[str, np.ndarray], dict[str, np.ndarray]]
+        Offsets and scales keyed by output name, with one row per type.
     """
-    # normalize keys to list
     keys = [keys] if isinstance(keys, str) else keys
-    assert isinstance(keys, list)
-    # A force-only task, for instance, needs no energy entry even when
-    # reusing its descriptor statistics from a read-only cache.
-    labels = getattr(merged, "label_keys", None)
-    declared = isinstance(labels, frozenset)
-    if declared:
+    labels = merged.label_keys if isinstance(merged, StatSampler) else None
+    if labels is not None:
         keys = [key for key in keys if key in labels or "atom_" + key in labels]
-        if not keys:
-            return {}, {}
-    requested_keys = list(keys)
+    if not keys:
+        return {}, {}
 
-    # Per-type constraints participate in both cache validation and regression.
     assigned_bias = {
-        kk: make_preset_out_bias(ntypes, preset_bias[kk])
-        if preset_bias is not None and kk in preset_bias
+        key: make_preset_out_bias(ntypes, preset_bias[key])
+        if preset_bias is not None and key in preset_bias
         else None
-        for kk in keys
+        for key in keys
     }
-
-    # Model residuals depend on parameters not recorded in the statistics cache.
-    # Neither reuse nor persist them as absolute output statistics.
-    if model_forward is not None:
-        stat_file_path = None
-
-    # try to restore the bias from stat file
     merged, excluded = resolve_stat_exclusions(merged, atom_exclude_types)
     retained = retained_type_mask(ntypes, excluded)
-    bias_atom_e, std_atom_e = load_output_stats(
-        stat_file_path,
+
+    # Model parameters are absent from the cache key for absolute statistics.
+    if model_forward is not None:
+        stat_file_path = None
+    if stat_file_path is not None:
+        bias, std = load_output_stats(
+            stat_file_path,
+            keys,
+            assigned_bias,
+            type_mask=retained,
+            stats_distinguish_types=stats_distinguish_types,
+            intensive=intensive,
+        )
+        if bias is not None and std is not None:
+            # Undeclared outputs can be absent when no training label exists.
+            if labels is None or bias.keys() >= set(keys):
+                return bias, std
+
+    sampled = merged() if callable(merged) else merged
+    requested_keys = keys
+    if labels is None:
+        keys = [
+            key
+            for key in keys
+            if any(key in row or "atom_" + key in row for row in sampled)
+        ]
+    sampled, atomic_rows, frame_rows = _output_samples(sampled, keys)
+    model_pred = None
+    reduced_pred = None
+    if model_forward is not None:
+        model_pred, model_mask = _compute_model_predict(sampled, keys, model_forward)
+        reduced_pred = reduce_model_predictions(
+            model_pred, model_mask, frame_rows, sampled, retained, intensive
+        )
+
+    bias, std = _compute_output_stats_global(
+        sampled,
         keys,
+        frame_rows,
         assigned_bias,
-        type_mask=retained,
-        stats_distinguish_types=stats_distinguish_types,
+        retained,
+        rcond=rcond,
+        distinguish_types=stats_distinguish_types,
         intensive=intensive,
+        model_pred=reduced_pred,
+    )
+    _apply_atomic_stats(
+        sampled, atomic_rows, model_pred, assigned_bias, retained, bias, std
     )
 
-    # failed to restore the bias from stat file. compute
-    if bias_atom_e is None:
-        # only get data once, sampled is a list of dict[str, np.ndarray]
-        sampled = merged() if callable(merged) else merged
-
-        # Direct samples infer their columns from the union of sources.
-        # A declared output must instead find an observation or report it missing.
-        if not declared:
-            keys = [
-                key
-                for key in keys
-                if any(key in system or "atom_" + key in system for system in sampled)
-            ]
-
-        sampled, atomic_sampled_idx, global_sampled_idx = _output_samples(sampled, keys)
-
-        model_pred = None
-        reduced_pred = None
-        if model_forward is not None:
-            model_pred, model_mask = _compute_model_predict(
-                sampled, keys, model_forward
-            )
-            reduced = reduce_model_predictions(
-                model_pred,
-                model_mask,
-                global_sampled_idx,
-                sampled,
-                retained,
-                intensive,
-                to_numpy_array,
-            )
-            reduced_pred = {
-                key: np.concatenate(rows) for key, rows in reduced.items() if rows
-            }
-
-        bias_atom_e, std_atom_e = _compute_output_stats_global(
-            sampled,
-            ntypes,
-            keys,
-            rcond,
+    if stat_file_path is not None:
+        save_output_stats(
+            stat_file_path,
+            requested_keys,
+            bias,
+            std,
             assigned_bias,
-            global_sampled_idx,
-            stats_distinguish_types,
-            intensive,
-            reduced_pred,
-            retained,
+            type_mask=retained,
+            stats_distinguish_types=stats_distinguish_types,
+            intensive=intensive,
         )
-        _apply_atomic_stats(
-            sampled,
-            atomic_sampled_idx,
-            model_pred,
-            assigned_bias,
-            retained,
-            bias_atom_e,
-            std_atom_e,
-        )
-
-        if stat_file_path is not None:
-            save_output_stats(
-                stat_file_path,
-                requested_keys,
-                bias_atom_e,
-                std_atom_e,
-                assigned_bias,
-                type_mask=retained,
-                stats_distinguish_types=stats_distinguish_types,
-                intensive=intensive,
-            )
-
-    return bias_atom_e, std_atom_e
+    return bias, std
 
 
 def _compute_output_stats_global(
     sampled: list[dict],
-    ntypes: int,
     keys: list[str],
-    rcond: float | None = None,
-    assigned_bias: dict[str, np.ndarray | None] | None = None,
-    global_sampled_idx: dict | None = None,
-    stats_distinguish_types: bool = True,
-    intensive: bool = False,
-    model_pred: dict[str, np.ndarray] | None = None,
-    type_mask: np.ndarray | None = None,
+    frame_rows: dict[str, list[int]],
+    assigned_bias: dict[str, np.ndarray | None],
+    retained: np.ndarray,
+    *,
+    rcond: float | None,
+    distinguish_types: bool,
+    intensive: bool,
+    model_pred: dict[str, np.ndarray] | None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-    """This function only handle stat computation from reduced global labels."""
-    # return directly if no global samples
-    if global_sampled_idx is None or all(
-        len(v) == 0 for v in global_sampled_idx.values()
-    ):
-        return {}, {}
-
-    merged_natoms, stats_input = sampled_redu_stats(
+    """Fit outputs with frame observations and retain a scale for each type."""
+    counts, labels = sampled_redu_stats(
         sampled,
         keys,
-        global_sampled_idx,
-        to_numpy_array,
+        frame_rows,
         intensive,
-        output_stat_mask(type_mask, sampled, ntypes),
+        None if retained.all() else retained,
         model_pred,
-        distinguish_types=stats_distinguish_types,
+        distinguish_types=distinguish_types,
     )
-    nf = {key: len(rows) for key, rows in merged_natoms.items()}
-    if assigned_bias is None:
-        assigned_bias = dict.fromkeys(keys)
-
-    bias_atom_e = {}
-    std_atom_e = {}
-    for kk in keys:
-        if kk in stats_input:
-            if not nf[kk]:
-                raise RuntimeError(f"Fail to compute stat for {kk}: no retained frames")
-            if not stats_distinguish_types:
-                bias_atom_e[kk], std_atom_e[kk] = (
-                    compute_stats_do_not_distinguish_types(
-                        stats_input[kk],
-                        merged_natoms[kk],
-                        intensive=intensive,
-                    )
-                )
-            else:
-                bias_atom_e[kk], std_atom_e[kk] = compute_stats_from_redu(
-                    stats_input[kk],
-                    merged_natoms[kk],
-                    assigned_bias=assigned_bias[kk],
-                    rcond=rcond,
-                    intensive=intensive,
-                )
+    bias = {}
+    std = {}
+    for key, values in labels.items():
+        atoms = counts[key]
+        if len(atoms) == 0:
+            raise RuntimeError(f"Cannot fit {key}: no retained frames")
+        if distinguish_types:
+            bias[key], scale = compute_stats_from_redu(
+                values,
+                atoms,
+                assigned_bias=assigned_bias[key],
+                rcond=rcond,
+                intensive=intensive,
+            )
+            std[key] = broadcast_output_scale(scale, bias[key])
         else:
-            # this key does not have global labels, skip it.
-            continue
-    bias_atom_e, std_atom_e = _post_process_stat(bias_atom_e, std_atom_e)
+            bias[key], std[key] = compute_stats_do_not_distinguish_types(
+                values, atoms, intensive=intensive
+            )
 
-    for kk in bias_atom_e:
-        rmse_ae = sampled_fit_rmse(
-            merged_natoms[kk], stats_input[kk], bias_atom_e[kk], intensive
-        )
-        if rmse_ae is None:
-            continue
-        stat_type = "per atom " if not intensive else ""
-        log.info(
-            f"RMSE of {kk} {stat_type}after linear regression is: {rmse_ae} in the unit of {kk}."
-        )
-    return bias_atom_e, std_atom_e
+        rmse = sampled_fit_rmse(atoms, values, bias[key], intensive)
+        if rmse is not None:
+            unit = "" if intensive else " per atom"
+            log.info("RMSE of %s%s after the frame fit is %s.", key, unit, rmse)
+    return bias, std
 
 
 def _apply_atomic_stats(

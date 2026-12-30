@@ -11,9 +11,17 @@
 #include "math/gpu/nv/linear/simt_gemm.cuh"
 #include "math/gpu/nv/reduction.cuh"
 #include "readout.h"
-#include "readout_network.h"
 
 namespace deepmd::long_range::readout {
+// Independent feature readouts may use a local affine network. The
+// descriptor fitting runs own their activation and gating conventions.
+// Non-owning FP32 view of a row-major (in, out) matrix. The bias and
+// per-channel timestep are optional. For a GLU, out counts both halves.
+struct Layer {
+  const float *w, *b, *dt;
+  int in, out;
+};
+
 namespace {
 using Index = std::int64_t;
 

@@ -9,9 +9,11 @@ from deepmd.dpmodel.model.ener_model import EnergyModel as EnergyModelDP
 from ..support.model_parity import (
     ModelTest,
 )
+from ..support.parameterized import (
+    parameterized_cases,
+)
 from ..support.serialization import (
     INSTALLED_TORCH,
-    parameterized_cases,
 )
 
 if INSTALLED_TORCH:
@@ -23,7 +25,7 @@ else:
 DPA1_ENER_CURATED_CASES = (
     ("strip", False),
     ("concat", False),
-    ("concat", True),
+    ("strip", True),
 )
 
 

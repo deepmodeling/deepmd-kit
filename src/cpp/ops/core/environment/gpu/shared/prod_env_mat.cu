@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #if DEEPMD_USE_CUDA
-#include <cub/block/block_load.cuh>
 #include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_reduce.cuh>
 #include <cub/block/block_store.cuh>
 #elif DEEPMD_USE_ROCM
 #include <hipcub/hipcub.hpp>
@@ -10,11 +10,15 @@ namespace cub = hipcub;
 #error "GPU neighbor formatting requires CUDA or HIP"
 #endif
 
+#include <iterator>
+#include <string>
+
 #include "device.h"
 #include "environment/environment.h"
 #include "errors.h"
 #include "fmt_nlist.h"
 #include "prod_env_mat.h"
+#include "utilities.h"
 
 namespace {
 
@@ -22,32 +26,6 @@ __device__ inline double _sqrt(double x) { return sqrt(x); }
 __device__ inline float _sqrt(float x) { return sqrtf(x); }
 __device__ inline double _rsqrt(double x) { return rsqrt(x); }
 __device__ inline float _rsqrt(float x) { return rsqrtf(x); }
-
-template <int Threads, int Items>
-__launch_bounds__(Threads) __global__
-    void sort_neighbor_keys(uint_64* keys, uint_64* sorted) {
-  using Load =
-      cub::BlockLoad<uint_64, Threads, Items, cub::BLOCK_LOAD_WARP_TRANSPOSE>;
-  using Sort = cub::BlockRadixSort<uint_64, Threads, Items>;
-  __shared__ union TempStorage {
-    typename Load::TempStorage load;
-    typename Sort::TempStorage sort;
-  } storage;
-
-  // Warp-striped loads are transposed into thread-local blocks. All threads
-  // finish loading before the radix sort reuses the same shared memory.
-  const int_64 offset = int_64(blockIdx.x) * Threads * Items;
-  uint_64 items[Items];
-  Load(storage.load).Load(keys + offset, items);
-  __syncthreads();
-  Sort(storage.sort).SortBlockedToStriped(items);
-  cub::StoreDirectStriped<Threads>(threadIdx.x, sorted + offset, items);
-}
-
-template <typename FPTYPE>
-__device__ inline FPTYPE dev_dot(FPTYPE* arr1, FPTYPE* arr2) {
-  return arr1[0] * arr2[0] + arr1[1] * arr2[1] + arr1[2] * arr2[2];
-}
 
 template <typename FPTYPE>
 __device__ inline uint_64 encoding_nbor_info(const int type,
@@ -78,74 +56,82 @@ __device__ inline void decoding_nbor_info(int& type,
   index = key & 0xFFFFFF;
 }
 
-__device__ inline bool is_padding_nbor_info(const uint_64 key) {
-  // Empty sort slots are initialized bytewise to 0xff. Compare with that
-  // sentinel directly because a full row has a valid key in its final slot.
-  return key == static_cast<uint_64>(-1);
-}
+template <typename T>
+struct Candidates {
+  const T* coord;
+  const int* type;
+  const int* ilist;
+  const int* numneigh;
+  int* const* firstneigh;
+  int mask;
+  float rcut;
+  int nloc;
+  int nall;
+};
 
-__global__ void get_i_idx(int* i_idx,
-                          const int nloc,
-                          const int nframes,
-                          const int* ilist) {
-  const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= nframes * nloc) {
-    return;
+// Each block reads one input row. A valid type, distance and index can set
+// every bit of the key, so the selected count defines the padding boundary.
+template <int Threads, int Items, typename T>
+__launch_bounds__(Threads) __global__
+    void sort_neighbor_keys(Candidates<T> input, uint_64* sorted, int* counts) {
+  using Reduce = cub::BlockReduce<int, Threads>;
+  using Sort = cub::BlockRadixSort<uint_64, Threads, Items>;
+  __shared__ union TempStorage {
+    typename Reduce::TempStorage reduce;
+    typename Sort::TempStorage sort;
+  } storage;
+  const int row = blockIdx.x;
+  const int frame = row / input.nloc;
+  const int center = input.ilist[row];
+  const int_64 offset = int_64(frame) * input.nall;
+  const int_64 output = int_64(frame) * input.nloc + center;
+  const T* origin = input.coord + 3 * (offset + center);
+  const int* neighbors = input.firstneigh[row];
+  const int size = input.numneigh[row];
+  uint_64 keys[Items];
+  int valid = 0;
+#pragma unroll
+  for (int k = 0; k < Items; ++k) {
+    keys[k] = static_cast<uint_64>(-1);
+    const int column = k * Threads + threadIdx.x;
+    if (column >= size) {
+      continue;
+    }
+    const int j = neighbors[column] & input.mask;
+    const int type = input.type[offset + j];
+    if (type < 0) {
+      continue;
+    }
+    const T* pos = input.coord + 3 * (offset + j);
+    const T diff[] = {pos[0] - origin[0], pos[1] - origin[1],
+                      pos[2] - origin[2]};
+    const T distance = _sqrt(deepmd::dot3(diff, diff));
+    if (distance <= input.rcut) {
+      keys[k] = encoding_nbor_info(type, distance, j);
+      ++valid;
+    }
   }
-  const int frame_idx = idx / nloc;
-  i_idx[frame_idx * nloc + ilist[idx]] = idx;
-}
-
-template <typename FPTYPE>
-__global__ void encode_neighbors(uint_64* key,
-                                 const FPTYPE* coord,
-                                 const int* type,
-                                 const int* numneigh,
-                                 int** firstneigh,
-                                 const float rcut,
-                                 const int* i_idx,
-                                 const int capacity,
-                                 const int nloc,
-                                 const int nall) {
-  const int_64 idx = blockIdx.x;
-  const unsigned int idy = blockIdx.y * blockDim.y + threadIdx.y;
-  const int frame_idx = idx / nloc;
-  const int atom_idx = idx % nloc;
-  const int nlist_row = i_idx[idx];
-
-  const int nsize = numneigh[nlist_row];
-  if (idy >= nsize) {
-    return;
+  const int count = Reduce(storage.reduce).Sum(valid);
+  if (threadIdx.x == 0) {
+    counts[output] = count;
   }
-
-  const int* nei_idx = firstneigh[nlist_row];
-  uint_64* key_in = key + idx * capacity;
-  FPTYPE diff[3];
-  const int& j_idx = nei_idx[idy];
-  const int_64 j_idx_nall = int_64(frame_idx) * nall + j_idx;
-  if (type[j_idx_nall] < 0) {
-    return;
-  }
-  const int_64 i_idx_nall = int_64(frame_idx) * nall + atom_idx;
-  for (int dd = 0; dd < 3; dd++) {
-    diff[dd] = coord[j_idx_nall * 3 + dd] - coord[i_idx_nall * 3 + dd];
-  }
-  FPTYPE rr = _sqrt(dev_dot(diff, diff));
-  if (rr <= rcut) {
-    key_in[idy] = encoding_nbor_info(type[j_idx_nall], rr, j_idx);
-  }
+  __syncthreads();
+  Sort(storage.sort).SortBlockedToStriped(keys);
+  cub::StoreDirectStriped<Threads>(threadIdx.x,
+                                   sorted + output * Threads * Items, keys);
 }
 
 // Each sorted row consists of contiguous type runs followed by padding.
 // Only the first entry of a run writes its starting column.
 __global__ void find_type_starts(int* starts,
                                  const uint_64* sorted,
+                                 const int* counts,
                                  int capacity,
                                  int sec_size) {
   const int_64 row = blockIdx.x;
   const int col = blockIdx.y * blockDim.x + threadIdx.x;
   const uint_64* keys = sorted + row * capacity;
-  if (col >= capacity || is_padding_nbor_info(keys[col])) {
+  if (col >= counts[row]) {
     return;
   }
   const int type = neighbor_type(keys[col]);
@@ -157,19 +143,17 @@ __global__ void find_type_starts(int* starts,
 __global__ void write_neighbors(int* nlist,
                                 int nnei,
                                 const uint_64* sorted,
+                                const int* counts,
                                 int capacity,
                                 const int* sec,
                                 int sec_size,
                                 const int* starts) {
   const int_64 row = blockIdx.x;
   const int col = blockIdx.y * blockDim.x + threadIdx.x;
-  if (col >= capacity) {
+  if (col >= counts[row]) {
     return;
   }
   const uint_64 key = sorted[row * capacity + col];
-  if (is_padding_nbor_info(key)) {
-    return;
-  }
   int type, index;
   decoding_nbor_info(type, index, key);
   const int slot = col - starts[row * sec_size + type] + sec[type];
@@ -195,34 +179,41 @@ __global__ void encoding_decoding_nbor_info(uint_64* key,
   decoding_nbor_info(out_type[idx], out_index[idx], key[idx]);
 }
 
-template <int Capacity, int ItemsPerThread>
-void sort_rows(uint_64* keys, uint_64* sorted, int_64 nrows) {
+template <typename T, int Capacity, int ItemsPerThread>
+void sort_rows(Candidates<T> input,
+               uint_64* sorted,
+               int* counts,
+               int_64 nrows) {
   constexpr int threads = Capacity / ItemsPerThread;
-  sort_neighbor_keys<threads, ItemsPerThread><<<nrows, threads>>>(keys, sorted);
+  sort_neighbor_keys<threads, ItemsPerThread>
+      <<<nrows, threads>>>(input, sorted, counts);
 }
 
-using RowSort = void (*)(uint_64*, uint_64*, int_64);
+template <typename T>
+using RowSort = void (*)(Candidates<T>, uint_64*, int*, int_64);
 
 // CUB sorts one complete row per block. Select the specialization before
 // accessing the caller's scratch buffers, whose stride is the row capacity.
-RowSort select_row_sort(int capacity) {
-  switch (capacity) {
-    case 256:
-      return sort_rows<256, 4>;
-    case 512:
-      return sort_rows<512, 4>;
-    case 1024:
-      return sort_rows<1024, 8>;
-    case 2048:
-      return sort_rows<2048, 8>;
-    case 4096:
-      return sort_rows<4096, 16>;
-    default:
-      throw deepmd::deepmd_exception_nlist_capacity(
-          "Expected a GPU neighbor row capacity of 256, 512, 1024, 2048 or "
-          "4096, got " +
-          std::to_string(capacity));
+template <typename T>
+RowSort<T> select_row_sort(int capacity) {
+  constexpr auto& sizes = deepmd::NeighborSortWorkspace::capacities;
+  static constexpr RowSort<T> sorts[] = {
+      sort_rows<T, sizes[0], 4>, sort_rows<T, sizes[1], 4>,
+      sort_rows<T, sizes[2], 8>, sort_rows<T, sizes[3], 8>,
+      sort_rows<T, sizes[4], 16>};
+  static_assert(std::size(sorts) == std::size(sizes));
+  for (std::size_t i = 0; i < std::size(sizes); ++i) {
+    if (capacity == sizes[i]) {
+      return sorts[i];
+    }
   }
+  std::string choices;
+  for (int size : sizes) {
+    choices += std::to_string(size) + ", ";
+  }
+  throw deepmd::deepmd_exception_nlist_capacity(
+      "Expected a GPU neighbor row capacity of " + choices + "got " +
+      std::to_string(capacity));
 }
 
 template <int Components, typename T>
@@ -265,7 +256,7 @@ __global__ void compute_env_mat(T* em,
     }
     T value[Components];
     T deriv[Components * 3];
-    const T r2 = dev_dot(diff, diff);
+    const T r2 = deepmd::dot3(diff, diff);
     deepmd::environment::evaluate_neighbor<Components>(value, deriv, diff, r2,
                                                        _rsqrt(r2), rmin, rmax);
     for (int c = 0; c < Components; ++c) {
@@ -294,7 +285,7 @@ void format_nbor_list_gpu(int* nlist,
                           const int nframes,
                           const float rcut,
                           const std::vector<int> sec) {
-  const RowSort sort = select_row_sort(max_nbor_size);
+  const auto sort = select_row_sort<FPTYPE>(max_nbor_size);
   const int_64 nrows = int_64(nframes) * nloc;
   const int nnei = sec.back();
   if (nrows == 0 || nnei == 0) {
@@ -302,35 +293,32 @@ void format_nbor_list_gpu(int* nlist,
   }
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
+  const NeighborSortWorkspace layout(nframes, nloc, sec.size(), max_nbor_size);
   int* sec_dev = array_int;
-  int* starts = sec_dev + sec.size();
-  int* i_idx = starts + nrows * sec.size();
-  uint_64* keys = array_longlong;
-  uint_64* sorted = keys + nrows * max_nbor_size;
+  int* starts = array_int + layout.starts;
+  int* counts = array_int + layout.counts;
+  uint_64* sorted = array_longlong;
   DPErrcheck(gpuMemset(nlist, -1, sizeof(int) * nrows * nnei));
-  DPErrcheck(gpuMemset(keys, 0xff, sizeof(uint_64) * nrows * max_nbor_size));
   DPErrcheck(gpuMemcpy(sec_dev, sec.data(), sizeof(int) * sec.size(),
                        gpuMemcpyHostToDevice));
 
+  const Candidates<FPTYPE> input{coord,
+                                 type,
+                                 gpu_inlist.ilist,
+                                 gpu_inlist.numneigh,
+                                 gpu_inlist.firstneigh,
+                                 gpu_inlist.mask,
+                                 rcut,
+                                 nloc,
+                                 nall};
+  sort(input, sorted, counts, nrows);
+  nborErrcheck(gpuGetLastError());
+
   constexpr int threads = 256;
   const dim3 grid(nrows, max_nbor_size / threads);
-  get_i_idx<<<(nrows + threads - 1) / threads, threads>>>(i_idx, nloc, nframes,
-                                                          gpu_inlist.ilist);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-
-  encode_neighbors<<<grid, dim3(1, threads)>>>(
-      keys, coord, type, gpu_inlist.numneigh, gpu_inlist.firstneigh, rcut,
-      i_idx, max_nbor_size, nloc, nall);
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  sort(keys, sorted, nrows);
-  nborErrcheck(gpuGetLastError());
-  nborErrcheck(gpuDeviceSynchronize());
-
-  find_type_starts<<<grid, threads>>>(starts, sorted, max_nbor_size,
+  find_type_starts<<<grid, threads>>>(starts, sorted, counts, max_nbor_size,
                                       sec.size());
-  write_neighbors<<<grid, threads>>>(nlist, nnei, sorted, max_nbor_size,
+  write_neighbors<<<grid, threads>>>(nlist, nnei, sorted, counts, max_nbor_size,
                                      sec_dev, sec.size(), starts);
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());

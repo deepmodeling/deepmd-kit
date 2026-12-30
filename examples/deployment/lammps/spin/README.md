@@ -1,9 +1,12 @@
 # Evaluate NiO with LAMMPS
 
 Run from `examples/` after [training a spin model](../../../properties/spin/README.md).
-Use a [LAMMPS installation](../../../../doc/third-party/lammps-command.md)
-with SPIN and the DeePMD pair styles. Freeze the chosen model for the
-device running LAMMPS. Both examples use one MPI rank.
+LAMMPS needs the SPIN package and the DeePMD pair styles. For plugin
+installation, run `dp skills read deepmd-install references/native.md`.
+For spin commands, run
+`dp skills read lammps-deepmd references/commands-and-workflow.md`.
+Freeze the chosen model for the device running LAMMPS. Both examples
+use one MPI rank.
 
 ## Native spin
 
@@ -24,7 +27,8 @@ lmp -log spin-virtual/log.lammps -in deployment/lammps/spin/in.virtual
 ```
 
 Check `nio.dump` for native spin or `spin.dump` for virtual sites. The
-final three columns follow the LAMMPS SPIN convention. The pair style
-multiplies the magnetic force by the moment magnitude divided by ℏ.
-These columns vanish on oxygen (type 2). The two-step checkpoints are
-for this interface check only. Use a validated potential for dynamics.
+final three columns give the LAMMPS spin field (`fmx`, `fmy`, `fmz`) in
+ps⁻¹ under `units metal`. The pair style multiplies the magnetic force
+by the moment magnitude and divides by ℏ. Check that all three components
+vanish on oxygen (type 2). These cells differ from the 32-atom validation
+cell used by `dp test`. Use a validated potential for dynamics.

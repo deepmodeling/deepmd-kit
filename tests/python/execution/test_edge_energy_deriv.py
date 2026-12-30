@@ -12,6 +12,7 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborSelection,
     attach_edge_csr,
     build_mesh_grid,
+    build_neighbor_graph,
     build_pair_graph,
 )
 from deepmd.dpmodel.output_def import (
@@ -28,6 +29,9 @@ from deepmd.execution.geometry.topology import (
 from deepmd.execution.geometry.virial import (
     CoordinateVirial,
 )
+from deepmd.execution.kernels.dispatch import (
+    kernel_target,
+)
 from deepmd.execution.kernels.graph.edge_force_virial import (
     frame_scalar_sum,
     frame_scalar_sum_available,
@@ -41,6 +45,9 @@ from deepmd.execution.kernels.launch.gpu.nv.cutile_configs import (
 from deepmd.execution.runtime import (
     env,
 )
+from deepmd.execution.runtime.device import (
+    is_nvidia,
+)
 
 
 class TestEdgeEnergyDeriv(unittest.TestCase):
@@ -50,17 +57,17 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
     )
     def test_frame_scalar_sum_ignores_padding_and_preserves_autograd(self) -> None:
         """The native frame reduction differentiates only its real node spans."""
-        values = torch.arange(
-            5, dtype=torch.float64, device=env.DEVICE, requires_grad=True
-        ).reshape(5, 1)
+        values = torch.arange(5, dtype=torch.float64, device=env.DEVICE)
+        values = torch.stack((values, values), dim=1)[:, :1].requires_grad_()
         for counts, sums, gradients in (
+            ([], [], [0, 0, 0, 0, 0]),
             ([0], [0], [0, 0, 0, 0, 0]),
             ([3], [3], [1, 1, 1, 0, 0]),
             ([2, 0, 1], [1, 0, 2], [1, 1, 3, 0, 0]),
         ):
             with self.subTest(counts=counts):
                 reduced = frame_scalar_sum(
-                    values, torch.tensor(counts, device=env.DEVICE)
+                    values, torch.tensor(counts, dtype=torch.int64, device=env.DEVICE)
                 )
                 torch.testing.assert_close(reduced, values.new_tensor(sums)[:, None])
                 weights = torch.arange(1, len(counts) + 1, device=env.DEVICE)
@@ -88,8 +95,9 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
         mask = src.new_tensor([True, True, True, True, False], dtype=torch.bool)
         graph = NeighborGraph(src.new_tensor([3]), torch.stack((src, dst)), vec, mask)
         energy = vec.square().sum() + torch.sin(vec).sum(-1).square().sum()
+        # The frame has three nodes even when the CSR contains padding rows.
         force, atomic, frame, _ = edge_energy_deriv(
-            energy, graph, do_atomic_virial=True
+            energy, attach_edge_csr(graph, 5), do_atomic_virial=True
         )
         dcoord, dstrain = torch.autograd.grad(energy, (coord, strain))
         torch.testing.assert_close(force, -dcoord, rtol=1e-12, atol=1e-12)
@@ -97,7 +105,7 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
         torch.testing.assert_close(atomic.sum(0), frame[0], rtol=1e-12, atol=1e-12)
 
     @staticmethod
-    def _energy_def() -> FittingOutputDef:
+    def _energy_def(*, intensive: bool = False) -> FittingOutputDef:
         return FittingOutputDef(
             [
                 OutputVariableDef(
@@ -106,6 +114,7 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
                     reducible=True,
                     r_differentiable=True,
                     c_differentiable=True,
+                    intensive=intensive,
                 )
             ]
         )
@@ -150,11 +159,99 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
         torch.testing.assert_close(result["energy_derv_c"], expected)
         torch.testing.assert_close(result["energy_derv_c_redu"][0], expected.sum(0))
 
+    def test_periodic_self_image_zero_force_nonzero_virial(self) -> None:
+        """A single periodic atom has zero net force and nonzero frame virial."""
+        coord = torch.tensor(
+            [[[0.3, 1.1, 2.7]]], dtype=torch.float64, device=env.DEVICE
+        )
+        atype = torch.zeros((1, 1), dtype=torch.int64, device=env.DEVICE)
+        box = torch.diag(
+            torch.tensor([2.5, 20.0, 20.0], dtype=torch.float64, device=env.DEVICE)
+        )
+        rcut, r0, k_val = 3.4, 2.0, 2.0
+
+        # Only the two images at ±2.5 Å contribute. The spring pair has
+        # energy k (2.5 - r0)^2 / 2 and W_xx = -k (2.5 - r0) 2.5.
+        expected_force = coord.new_zeros((1, 3))
+        expected_virial = torch.diag(coord.new_tensor([-2.5, 0.0, 0.0])).reshape(
+            1, 1, 9
+        )
+        built = build_neighbor_graph(coord, atype, box.reshape(1, 9), rcut)
+        self.assertEqual(int(built.edge_mask.sum().item()), 2)
+        for ranked, with_csr in ((False, False), (False, True), (True, False)):
+            for create_graph in (False, True):
+                with self.subTest(
+                    ranked=ranked, with_csr=with_csr, create_graph=create_graph
+                ):
+                    vec = built.edge_vec.detach().clone().requires_grad_(True)
+                    stiffness = coord.new_tensor(k_val, requires_grad=True)
+                    graph = NeighborGraph(
+                        n_node=built.n_node,
+                        edge_index=built.edge_index,
+                        edge_vec=vec,
+                        edge_mask=built.edge_mask,
+                        selection=NeighborSelection(4, coord[0], None)
+                        if ranked
+                        else None,
+                    )
+                    if with_csr:
+                        graph = attach_edge_csr(graph, 1)
+                    dist = torch.linalg.norm(
+                        torch.where(built.edge_mask[:, None], vec, 1.0), dim=-1
+                    )
+                    edge_e = torch.where(
+                        built.edge_mask, 0.25 * stiffness * (dist - r0) ** 2, 0.0
+                    )
+                    atomic_e = edge_e.sum().reshape(1, 1)
+                    full = fit_output_to_model_output_graph(
+                        {"energy": atomic_e},
+                        self._energy_def(),
+                        graph,
+                        compute_force=True,
+                        compute_virial=True,
+                        create_graph=create_graph,
+                    )
+                    virial_only = fit_output_to_model_output_graph(
+                        {"energy": atomic_e},
+                        self._energy_def(),
+                        graph,
+                        compute_force=False,
+                        compute_virial=True,
+                        create_graph=create_graph,
+                    )
+                    self.assertNotIn("energy_derv_r", virial_only)
+                    torch.testing.assert_close(
+                        full["energy_redu"], coord.new_tensor([[0.25]])
+                    )
+                    torch.testing.assert_close(
+                        full["energy_derv_r"][:, 0], expected_force, atol=1e-12, rtol=0
+                    )
+                    torch.testing.assert_close(
+                        full["energy_derv_c_redu"],
+                        expected_virial,
+                        rtol=1e-10,
+                        atol=1e-10,
+                    )
+                    torch.testing.assert_close(
+                        virial_only["energy_derv_c_redu"],
+                        expected_virial,
+                        rtol=1e-10,
+                        atol=1e-10,
+                    )
+                    if create_graph:
+                        (dk,) = torch.autograd.grad(
+                            virial_only["energy_derv_c_redu"][0, 0, 0],
+                            stiffness,
+                            retain_graph=True,
+                        )
+                        # W_xx(k) = -k * (2.5 - 2.0) * 2.5 = -1.25 * k.
+                        torch.testing.assert_close(dk, coord.new_tensor(-1.25))
+
     def test_multihop_energy_center(self) -> None:
         """A two-hop energy transfers the full virial to the distant atom."""
         index = torch.tensor([[1, 2], [0, 1]], device=env.DEVICE)
         owned = index.new_tensor([1])
-        for mode in ("molecule", "graph", "argument"):
+        for mode in ("molecule", "graph", "argument", "mean"):
             with self.subTest(mode=mode):
                 coord = torch.tensor(
                     [[2, 0, 0], [3, 0, 0], [5, 0, 0]],
@@ -173,15 +270,19 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
                 )
                 weight = coord.new_tensor(1.0, requires_grad=True)
                 value = weight * vec.sum(dim=0).square().sum() / 2
-                # Only the first site contributes. A ghost prediction must
-                # seed neither the energy nor its coordinate-weighted moments.
-                ghost = 0 if mode == "molecule" else 2
-                atomic = value * coord.new_tensor([[1], [0], [ghost]])
+                # Only the first site contributes to the energy and its
+                # moments. For a mean the two participating sites divide
+                # its double contribution by two. The third site is
+                # excluded either by the mask or by ownership.
+                mean = mode == "mean"
+                atomic = value * coord.new_tensor([[2 if mean else 1], [0], [2]])
+                mask = index.new_tensor([True, True, False], dtype=torch.bool)
                 result = fit_output_to_model_output_graph(
                     {"energy": atomic},
-                    self._energy_def(),
+                    self._energy_def(intensive=mean),
                     graph,
                     do_atomic_virial=True,
+                    mask=mask if mode in ("molecule", "mean") else None,
                     n_local=owned if mode == "argument" else None,
                     coordinate_virial=CoordinateVirial(coord, multihop=True),
                     hvp_probes=coord.detach()[..., None],
@@ -229,64 +330,32 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
                 (dw,) = torch.autograd.grad(value.sum(), weight, retain_graph=True)
                 torch.testing.assert_close(dw, weight.new_zeros(()))
 
-    def test_force_precision_downcasts_inference_only(self) -> None:
-        """``force_precision`` assembles force / virial in that dtype for
-        inference, matching the fp64 assembly in content (the gradient carries
-        only the model precision); it is ignored when a graph is retained, so
-        training / double-backward keeps the fp64 leaf dtype.
-        """
-        torch.manual_seed(2)
-        N = 6
-        n_node = torch.tensor([N], dtype=torch.int64, device=env.DEVICE)
-        coord = torch.randn(N, 3, dtype=torch.float64, device=env.DEVICE)
-        src = torch.tensor([0, 1, 2, 3, 4, 5], device=env.DEVICE)
-        dst = torch.tensor([1, 0, 3, 2, 5, 4], device=env.DEVICE)
-        edge_index = torch.stack([src, dst], 0)
-        edge_mask = torch.ones(src.shape[0], dtype=torch.bool, device=env.DEVICE)
-
-        def deriv(force_precision: torch.dtype | None, create_graph: bool) -> tuple:
-            ev = (coord[src] - coord[dst]).detach().requires_grad_(True)
-            energy = (torch.sin(ev).sum(-1) ** 2).sum()
-            return edge_energy_deriv(
-                energy,
-                NeighborGraph(n_node, edge_index, ev, edge_mask),
-                do_atomic_virial=True,
-                create_graph=create_graph,
-                force_precision=force_precision,
-            )
-
-        f64, av64, gv64, _ = deriv(None, False)
-        f32, av32, gv32, _ = deriv(torch.float32, False)
-        # inference: force / virial are emitted in the requested precision ...
-        self.assertEqual(f32.dtype, torch.float32)
-        self.assertEqual(gv32.dtype, torch.float32)
-        self.assertEqual(av32.dtype, torch.float32)
-        # ... and match the fp64 assembly to the fp32 floor.
-        torch.testing.assert_close(f32.double(), f64, rtol=1e-5, atol=1e-5)
-        torch.testing.assert_close(gv32.double(), gv64, rtol=1e-5, atol=1e-5)
-        torch.testing.assert_close(av32.double(), av64, rtol=1e-5, atol=1e-5)
-        # a retained graph keeps the fp64 leaf dtype (downcast suppressed).
-        f_train, _, _, _ = deriv(torch.float32, True)
-        self.assertEqual(f_train.dtype, torch.float64)
-
     def test_optional_virials(self) -> None:
-        """A force-only pullback includes every topology without a strain derivative."""
+        """Force-only and virial-only pullbacks preserve every active geometry contract."""
         N = 3
         n_node = torch.tensor([N], dtype=torch.int64, device=env.DEVICE)
-        coord = torch.randn(
-            N, 3, dtype=torch.float64, device=env.DEVICE, requires_grad=True
+        coord = torch.tensor(
+            [[0.13, 0.27, 0.32], [0.51, 0.44, 0.87], [0.18, 0.96, 0.03]],
+            dtype=torch.float64,
+            device=env.DEVICE,
+            requires_grad=True,
         )
         edge_index = torch.tensor([[0, 1], [1, 0]], device=env.DEVICE)
         edge_mask = torch.ones(2, dtype=torch.bool, device=env.DEVICE)
         edge_vec = coord[edge_index[0]] - coord[edge_index[1]]
         box = torch.eye(3, dtype=coord.dtype, device=env.DEVICE)[None]
         atype = torch.zeros(N, dtype=torch.int64, device=env.DEVICE)
-        topologies = releaf_topologies(
-            {
-                "mesh": build_mesh_grid(box, 0.5, coord),
-                "pairs": build_pair_graph(coord, n_node, atype),
-            }
+        physical = {
+            "mesh": build_mesh_grid(box, 0.25, coord),
+            "pairs": build_pair_graph(coord, n_node, atype),
+        }
+        direct = (
+            edge_vec.square().sum()
+            + physical["mesh"].coord.square().sum()
+            + physical["pairs"].vec.square().sum()
         )
+        expected = -torch.autograd.grad(direct, coord)[0]
+        topologies = releaf_topologies(physical)
         energy = (
             edge_vec.square().sum()
             + topologies["mesh"].coord.square().sum()
@@ -308,9 +377,81 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
             topologies=geometry,
             compute_virial=False,
         )
-        torch.testing.assert_close(only_force, force)
+        torch.testing.assert_close(force, expected)
+        torch.testing.assert_close(only_force, expected)
         self.assertIsNone(av)
         self.assertIsNone(gv)
+
+        # A virial-only request omits forces while preserving edge, topology,
+        # atomic virial, spin, direct-coordinate and Hessian/HVP contracts.
+        spin = coord.detach().clone().requires_grad_(True)
+        atomic_e = (
+            (energy + topologies["mesh"].strain.sum() + spin.square().sum()) / N
+        ).expand(N, 1)
+        probes = torch.eye(3, dtype=coord.dtype, device=env.DEVICE).repeat(N, 1, 1)
+        layout = (torch.arange(N, device=env.DEVICE), N)
+        full_ret = fit_output_to_model_output_graph(
+            {"energy": atomic_e},
+            self._energy_def(),
+            graph,
+            do_atomic_virial=True,
+            create_graph=False,
+            spin_leaf=spin,
+            topologies=topologies,
+            compute_force=True,
+            compute_virial=True,
+            hvp_probes=probes,
+            hessian_layout=layout,
+        )
+        vonly_ret = fit_output_to_model_output_graph(
+            {"energy": atomic_e},
+            self._energy_def(),
+            graph,
+            do_atomic_virial=True,
+            create_graph=False,
+            spin_leaf=spin,
+            topologies=topologies,
+            compute_force=False,
+            compute_virial=True,
+            hvp_probes=probes,
+            hessian_layout=layout,
+        )
+        self.assertNotIn("energy_derv_r", vonly_ret)
+        for key in (
+            "energy_derv_c_redu",
+            "energy_derv_c",
+            "energy_derv_r_mag",
+            "hvp",
+            "energy_derv_r_derv_r",
+        ):
+            torch.testing.assert_close(vonly_ret[key], full_ret[key])
+        mol_graph = NeighborGraph(n_node, edge_index, edge_vec, edge_mask, coord=coord)
+        mol_e = (coord.square().sum() / N).expand(N, 1)
+        mol_full = fit_output_to_model_output_graph(
+            {"energy": mol_e},
+            self._energy_def(),
+            mol_graph,
+            do_atomic_virial=True,
+            create_graph=False,
+            compute_force=True,
+            compute_virial=True,
+        )
+        mol_vonly = fit_output_to_model_output_graph(
+            {"energy": mol_e},
+            self._energy_def(),
+            mol_graph,
+            do_atomic_virial=True,
+            create_graph=False,
+            compute_force=False,
+            compute_virial=True,
+        )
+        self.assertNotIn("energy_derv_r", mol_vonly)
+        torch.testing.assert_close(
+            mol_vonly["energy_derv_c_redu"], mol_full["energy_derv_c_redu"]
+        )
+        torch.testing.assert_close(
+            mol_vonly["energy_derv_c"], mol_full["energy_derv_c"]
+        )
 
     def test_cpu_does_not_select_cutile_force_assembly(self) -> None:
         """A global cuTile level must not route CPU tensors to a CUDA kernel."""
@@ -341,13 +482,14 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
         torch.testing.assert_close(frame, expected.sum(0, keepdim=True))
 
     @unittest.skipUnless(
-        torch.cuda.is_available()
+        is_nvidia(env.DEVICE)
+        and torch.cuda.is_available()
         and (FORCE_ASSEMBLY_TRITON_AVAILABLE or CUTILE_AVAILABLE),
         "an accelerated force-assembly backend and a CUDA device are required",
     )
     def test_accelerated_csr_paths_preserve_full_source_atom_virial(self) -> None:
         """The accelerated graph assembly matches the canonical CSR scatter."""
-        device = torch.device("cuda")
+        device = env.DEVICE
         n_node = torch.tensor([3, 4], dtype=torch.int64, device=device)
         src = torch.tensor(
             [0, 1, 2, 1, 3, 4, 5, 6, 4, 3, 0],
@@ -376,9 +518,21 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
         ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
             edge_vec = edge_value.detach().clone().requires_grad_(True)
             energy = (edge_vec**3).sum()
-            with mock.patch.dict(
-                os.environ,
-                {
+            graph = attach_edge_csr(
+                NeighborGraph(n_node, edge_index, edge_vec, edge_mask), n_nodes
+            )
+            # Interleave unused entries to distinguish strides from shapes.
+            for name in (
+                "destination_order",
+                "destination_row_ptr",
+                "source_order",
+                "source_row_ptr",
+            ):
+                view = getattr(graph, name).repeat_interleave(2)[::2]
+                setattr(graph, name, view)
+            with kernel_target(
+                device,
+                trace_levels={
                     "DP_TRITON_INFER": triton_level,
                     "DP_CUDA_INFER": "0",
                     "DP_CUTILE_INFER": cutile_level,
@@ -386,15 +540,12 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
             ):
                 force, atom_virial, virial, _ = edge_energy_deriv(
                     energy,
-                    attach_edge_csr(
-                        NeighborGraph(n_node, edge_index, edge_vec, edge_mask), n_nodes
-                    ),
+                    graph,
                     node_capacity=n_nodes,
                     do_atomic_virial=do_atomic_virial,
                 )
             return force, atom_virial, virial
 
-        force_ref, atom_virial_ref, virial_ref = run("0", "0")
         edge_grad = torch.where(
             edge_mask[:, None], 3.0 * edge_value**2, torch.zeros_like(edge_value)
         )
@@ -405,12 +556,29 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
         expected_atom_virial.index_add_(0, src, edge_virial)
         backends = []
         if FORCE_ASSEMBLY_TRITON_AVAILABLE:
-            backends.append(("triton", "1", "0"))
+            from deepmd.execution.kernels.graph.gpu.nv import (
+                triton_force,
+            )
+
+            backends.append((triton_force, "1", "0"))
         if CUTILE_AVAILABLE:
-            backends.append(("cutile", "0", "1"))
+            from deepmd.execution.kernels.graph.gpu.nv import (
+                cutile_force,
+            )
+
+            backends.append((cutile_force, "0", "1"))
         for backend, triton_level, cutile_level in backends:
-            with self.subTest(backend=backend):
+            with (
+                self.subTest(backend=backend.__name__),
+                mock.patch.object(
+                    backend, "edge_force_assembly", wraps=backend.edge_force_assembly
+                ) as assemble,
+            ):
+                force_ref, atom_virial_ref, virial_ref = run("0", "0")
+                assemble.assert_not_called()
                 force, atom_virial, virial = run(triton_level, cutile_level)
+                assemble.assert_called_once()
+                assemble.reset_mock()
 
                 torch.testing.assert_close(force, force_ref, rtol=1e-5, atol=1e-5)
                 torch.testing.assert_close(
@@ -430,6 +598,7 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
                     cutile_level,
                     do_atomic_virial=False,
                 )
+                assemble.assert_called_once()
                 self.assertIsNone(atom_virial_none)
                 torch.testing.assert_close(
                     force_without_atomic, force, rtol=1e-5, atol=1e-5

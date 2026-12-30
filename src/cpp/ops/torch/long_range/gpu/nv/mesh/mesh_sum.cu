@@ -43,10 +43,7 @@
 // interaction of every charge with itself, which the self term cancels: a few
 // 1e-7 of the self energy.
 //
-// The nodes whose outputs a call evaluates, its owners, are either every node
-// or, across the domains of a decomposed system, the charged nodes of one MPI
-// rank, whose frame then holds the charged nodes of every rank. Each rank
-// interpolates a replicated mesh only at its owners. With partitioned
+// Each rank interpolates a replicated mesh at its owners. With partitioned
 // transforms it interpolates its modes at all nodes and returns partial
 // potentials and forces to their owners. The self correction and the
 // charge-gradient projection act on the combined potential.
@@ -61,14 +58,97 @@
 #include <memory>
 #include <vector>
 
-#include "long_range/gpu/nv/charge_sum.h"
-#include "long_range/gpu/nv/frame_sums.cuh"
+#include "long_range/gpu/nv/charge_frames.cuh"
+#include "long_range/gpu/nv/domain_exchange.h"
 #include "mesh.cuh"
 
+namespace deepmd::long_range {
 namespace {
 
-using namespace deepmd::long_range::pme;
-using deepmd::long_range::kSog;
+using namespace pme;
+
+// The assignment of the p^3 points of a stencil to the lanes of a warp: the
+// lanes take the (k2, k3) pairs, k3 running fastest, so that a warp touches
+// contiguous runs of the mesh, and every lane walks the k1 axis for its
+// pairs; while the pairs are fewer than the lanes, groups of lanes split the
+// k1 axis.
+template <int kOrder>
+struct LaneSlots {
+  static constexpr int kPairs = kOrder * kOrder;
+  static constexpr int kGroups = kPairs >= kWarp ? 1 : kWarp / kPairs;
+  static constexpr int kSlots = kGroups * kPairs;
+  static constexpr int kRounds = (kSlots + kWarp - 1) / kWarp;
+};
+
+// Visit the points of one channel in the same order as interpolation.
+// The writer controls accumulation. The charge mesh uses fixed-point sums.
+template <int kOrder, typename Real, typename Add>
+__device__ __forceinline__ void spread(const AxisStencil<kOrder, Real>* axes,
+                                       Real q,
+                                       int lane,
+                                       Add add) {
+  using Slots = LaneSlots<kOrder>;
+#pragma unroll
+  for (int round = 0; round < Slots::kRounds; ++round) {
+    const int slot = lane + kWarp * round;
+    if (slot < Slots::kSlots) {
+      const int group = slot / Slots::kPairs;
+      const int pair = slot - group * Slots::kPairs;
+      const int k2 = pair / kOrder;
+      const int k3 = pair - k2 * kOrder;
+      const Real weight = q * axes[1].value[k2] * axes[2].value[k3];
+      const int column = axes[1].offset[k2] + axes[2].offset[k3];
+#pragma unroll
+      for (int k1 = group; k1 < kOrder; k1 += Slots::kGroups) {
+        add(axes[0].offset[k1] + column, weight * axes[0].value[k1]);
+      }
+    }
+  }
+}
+
+// One warp interpolates a scalar field and its derivatives with respect
+// to the three scaled fractional coordinates. Charge grids are contiguous.
+// Stride is the distance between samples in a strided scalar channel.
+template <int Stride = 1, int kOrder, typename Real>
+__device__ __forceinline__ Real
+interpolate(const AxisStencil<kOrder, Real>* axes,
+            const Real* channel_mesh,
+            int lane,
+            Real (&slope)[3]) {
+  using Slots = LaneSlots<kOrder>;
+  Real phi = 0;
+#pragma unroll
+  for (int round = 0; round < Slots::kRounds; ++round) {
+    const int slot = lane + kWarp * round;
+    if (slot < Slots::kSlots) {
+      const int group = slot / Slots::kPairs;
+      const int pair = slot - group * Slots::kPairs;
+      const int k2 = pair / kOrder;
+      const int k3 = pair - k2 * kOrder;
+      const Real v2 = axes[1].value[k2];
+      const Real v3 = axes[2].value[k3];
+      const Real v23 = v2 * v3;
+      const Real s2v3 = axes[1].slope[k2] * v3;
+      const Real v2s3 = v2 * axes[2].slope[k3];
+      const int column = axes[1].offset[k2] + axes[2].offset[k3];
+#pragma unroll
+      for (int k1 = group; k1 < kOrder; k1 += Slots::kGroups) {
+        const int point = axes[0].offset[k1] + column;
+        const Real value = channel_mesh[int64_t{Stride} * point];
+        const Real v1_value = axes[0].value[k1] * value;
+        phi += v1_value * v23;
+        slope[0] += axes[0].slope[k1] * value * v23;
+        slope[1] += v1_value * s2v3;
+        slope[2] += v1_value * v2s3;
+      }
+    }
+  }
+#pragma unroll
+  for (int d = 0; d < 3; ++d) {
+    slope[d] = deepmd::warp_reduce(slope[d]);
+  }
+  return deepmd::warp_reduce(phi);
+}
 
 // Resolution of the fixed-point charge mesh: 2^-40 e, far below the float32
 // precision of the raw charges, for a sum of at most 2^23 e at a point.
@@ -107,14 +187,8 @@ __global__ void __launch_bounds__(kThreads)
                                       partition, stencils[index]);
     }
     if (axis == 0) {
-      const double shift = charged && channel >= 0
-                               ? frame_stat[f * kStatWidth + kStatShift]
-                               : 0.0;
-      for (int c = 0; c < channels; ++c) {
-        const double raw = charged ? charge[node * channels + c] : 0.0;
-        node_charge[node * channels + c] =
-            static_cast<float>(c == channel ? raw - shift : raw);
-      }
+      store_charges(charge, node_charge, node, f, charged, channels, channel,
+                    frame_stat);
     }
   }
 }
@@ -226,7 +300,7 @@ __device__ __forceinline__ double sum_modes(const double (&value)[kModeSums]) {
         row[w] += row[w + stride];
       }
     }
-    const double total = warp_sum(row[0]);
+    const double total = deepmd::warp_reduce(row[0]);
     if (lane == 0) {
       partial[component][0] = total;
     }
@@ -523,22 +597,6 @@ __global__ void __launch_bounds__(kFrameThreads)
   write_slice_sum<kWidth>(value, slice_sum);
 }
 
-// Adds the slice sums of owner_slices of every frame in slice order.
-__global__ void owner_totals(const double* __restrict__ slice_sum,
-                             int slice_count,
-                             int width,
-                             double* __restrict__ total) {
-  if (threadIdx.x >= width) {
-    return;
-  }
-  double value = 0.0;
-  for (int slice = 0; slice < slice_count; ++slice) {
-    value += slice_sum[(int64_t{blockIdx.x} * slice_count + slice) * width +
-                       threadIdx.x];
-  }
-  total[blockIdx.x * width + threadIdx.x] = value;
-}
-
 // Writes the outputs of every owner: the atomic energy q . phi / 2 with phi =
 // phi^rec - prefactor K(0) q, the charge gradient w (phi - [c = ch] mean), and
 // the virial F (x) r plus the share of the rest of the virial W of the frame
@@ -625,19 +683,14 @@ __global__ void finish_owners(const float* __restrict__ potential,
   }
 }
 
-}  // namespace
-
-namespace deepmd {
-namespace long_range {
-
 // A two-rank return exchanges one potential per channel and a force per
 // node. Only large, sparsely occupied meshes amortize this exchange and the
 // extra interpolation. The decision uses the common mesh and gathered rows,
 // independent of local occupancy, output requests and device properties.
-static pme::FrequencyPartition partition_mesh(const pme::MeshShape& mesh,
-                                              int64_t nodes,
-                                              const torch::Tensor& comm) {
-  const auto points = pme::mesh_points(mesh);
+FrequencyPartition partition_mesh(const MeshShape& mesh,
+                                  int64_t nodes,
+                                  const torch::Tensor& comm) {
+  const auto points = mesh_points(mesh);
   if (points >= (1 << 22) && points / 128 >= nodes &&
       domain_extent(comm) == nodes && domain_count(comm) == 2) {
     for (int d = 0; d < 3; ++d) {
@@ -650,40 +703,86 @@ static pme::FrequencyPartition partition_mesh(const pme::MeshShape& mesh,
   return {};
 }
 
-ChargeSumOutputs mesh_sum(const torch::Tensor& coord,
-                          const torch::Tensor& charge,
-                          const torch::Tensor& node_mask,
-                          const torch::Tensor& n_node_per_frame,
-                          const torch::Tensor& total_charge,
-                          const torch::Tensor& box,
-                          const torch::Tensor& coefficient,
-                          int64_t kernel,
-                          int64_t channel,
-                          double prefactor,
-                          int64_t order,
-                          double spacing,
-                          int owner_begin,
-                          int owner_count,
-                          const torch::Tensor* communicator,
-                          LocalNodeExtent::Tally tally,
-                          CanonicalWorkspace* storage) {
-  using namespace pme;
+// The fixed-point grid spans all frames. Transforms run one frame at a
+// time, sharing the largest spectrum and cuFFT workspace of the batch.
+struct ChargeMeshes {
+  std::vector<MeshTransform> frames;
+  FrequencyPartition partition{};
+  int64_t points = 0;
+  int mode_blocks = 0;
+  int packet_width = 0;
+  int64_t mesh_at, spectrum_at, work_at;
 
-  TORCH_CHECK(order >= 2 && order <= kMaxOrder,
-              "latent_charge_sum: the B-spline order must lie in [2, ",
-              kMaxOrder, "], got ", order);
-  TORCH_CHECK(std::isfinite(spacing) && spacing > 0.0,
-              "latent_charge_sum: the mesh spacing must be positive, got ",
-              spacing);
-  const int64_t node_count = coord.size(0);
+  ChargeMeshes(Workspace& workspace,
+               const ChargeRows& rows,
+               const torch::Tensor& box,
+               double spacing,
+               int order,
+               const StreamCapture& capture,
+               cudaStream_t stream)
+      : frames(rows.n_node_per_frame.size(0)) {
+    const int channels = static_cast<int>(rows.charge.size(1));
+    const auto nodes = rows.coord.size(0);
+    const auto* cells = box.data_ptr<double>();
+    const auto frame_count = frames.size();
+    for (size_t f = 0; f < frame_count; ++f) {
+      frames[f].shape = frame_mesh_size(cells + 9 * f, spacing);
+    }
+    if (rows.communicator) {
+      // A distributed batch contains one frame. A prepared transport can
+      // switch from MPI to graph capture after this eager evaluation.
+      partition = partition_mesh(frames[0].shape, nodes, *rows.communicator);
+      if (partition.axes && !has_domain_transpose(*rows.communicator)) {
+        frames.push_back({frames[0].shape, partition.axes});
+        partition = {};
+      }
+      frames[0].axes = partition.axes;
+    }
+    prepare_mesh_plans(frames.data(), frames.size(), channels, order, capture,
+                       stream, CUFFT_R2C);
+    int64_t spectrum = 0;
+    size_t work_bytes = 0;
+    for (size_t f = 0; f < frame_count; ++f) {
+      frames[f].shape.offset = points;
+      const auto& grid = partition.local(frames[f].shape);
+      points += channels * mesh_points(grid);
+      const int half = grid.n[2] / 2 + 1;
+      spectrum =
+          std::max(spectrum, int64_t{channels} * grid.n[0] * grid.n[1] * half);
+      mode_blocks = std::max(mode_blocks, influence_blocks(grid));
+      work_bytes = std::max(work_bytes, frames[f].plan->work_bytes);
+    }
+
+    // After interpolation the real mesh receives the contributions of both
+    // ranks and the spectral buffer holds the outgoing packet. Each packet
+    // has C potentials and three forces padded to an eight-byte word.
+    packet_width = partition.axes ? (channels + 4) / 2 * 2 : 0;
+    const auto packet = nodes * packet_width;
+    mesh_at = workspace.reserve<float>(std::max(points, 2 * packet));
+    spectrum = std::max(spectrum, packet / 2);
+    spectrum_at = workspace.reserve<float2>(spectrum);
+    // Before the forward transform, the fixed-point mesh can extend from
+    // the spectrum into the aligned cuFFT work area.
+    const auto tail = sizeof(int64_t) * std::max<int64_t>(0, points - spectrum);
+    work_at = workspace.reserve<uint8_t>(std::max(work_bytes, tail));
+  }
+};
+
+}  // namespace
+
+FieldResponse ChargeEvaluation::mesh_sum(const ChargeRows& rows) const {
+  using namespace pme;
+  const int spline = spline_order(order);
+  check_spacing(spacing);
+  const int owner_begin = rows.owner_begin;
+  const int owner_count = rows.owner_count;
+  const auto* communicator = rows.communicator;
+  const int64_t node_count = rows.coord.size(0);
   TORCH_CHECK(node_count < std::numeric_limits<int>::max(),
               "latent_charge_sum: too many nodes");
-  const int frame_count = static_cast<int>(n_node_per_frame.size(0));
-  const int channels = static_cast<int>(charge.size(1));
-  const int gaussians =
-      kernel == kSog ? static_cast<int>(coefficient.numel() / 2) : 0;
-  const auto double_options = coord.options();
-  const bool every_node = owner_begin == 0 && owner_count == node_count;
+  const int frame_count = static_cast<int>(rows.n_node_per_frame.size(0));
+  const int channels = static_cast<int>(rows.charge.size(1));
+  const auto double_options = rows.coord.options();
   const bool forces = LocalNodeExtent::forces(tally);
   const bool stress = LocalNodeExtent::stress(tally);
   const bool atomic = tally == LocalNodeExtent::Tally::Atomic;
@@ -699,98 +798,35 @@ ChargeSumOutputs mesh_sum(const torch::Tensor& coord,
   // CUDA graph that captures the call reads the cells again at every replay,
   // which only pinned memory allows.
   const StreamCapture capture = stream_capture(stream);
-  const bool pinned = box.is_pinned();
-  TORCH_CHECK(capture.status == cudaStreamCaptureStatusNone || pinned,
-              "latent_charge_sum: a CUDA graph that captures periodic frames "
-              "reads their cells at every replay, from box in pinned memory");
+  const bool pinned = pinned_cells(box, capture);
 
-  // === Step 1. The meshes of the frames, sized on the host ===
-  std::vector<MeshShape> frames(frame_count);
-  std::vector<std::shared_ptr<MeshPlans>> plans(frame_count);
-  const double* cells = box.data_ptr<double>();
-  int64_t mesh_total = 0;
-  int64_t spectrum_size = 0;
-  int mode_blocks = 1;
-  size_t work_bytes = 0;
-  FrequencyPartition partition{};
-  for (int f = 0; f < frame_count; ++f) {
-    frames[f] = frame_mesh_size(cells + 9 * f, spacing);
-    frames[f].offset = mesh_total;
-    const auto plan_for = [&](int axes) {
-      return mesh_plans(frames[f], channels, static_cast<int>(order), capture,
-                        stream, CUFFT_R2C, axes);
-    };
-    if (communicator) {
-      // A distributed call contains one frame. A warm transport can switch
-      // directly from MPI to capture, even for a different mesh. Prepare the
-      // split plan on the eager stream without allocating a second workspace.
-      partition = partition_mesh(frames[f], node_count, *communicator);
-      if (partition.axes && !has_domain_transpose(*communicator)) {
-        plan_for(partition.axes);
-        partition = {};
-      }
-    }
-    const auto& grid = partition.local(frames[f]);
-    mesh_total += channels * mesh_points(grid);
-    const int half = grid.n[2] / 2 + 1;
-    spectrum_size = std::max(spectrum_size,
-                             int64_t{channels} * grid.n[0] * grid.n[1] * half);
-    mode_blocks = std::max(mode_blocks, influence_blocks(grid));
-    plans[f] = plan_for(partition.axes);
-    work_bytes = std::max(work_bytes, plans[f]->work_bytes);
-  }
-
-  // A peer may request a virial even when the local tally omits it.
+  // === Step 1. Frame meshes and shared transform storage ===
+  Workspace workspace;
+  const ChargeMeshes meshes(workspace, rows, box, spacing, spline, capture,
+                            stream);
+  const auto& partition = meshes.partition;
   const bool split = partition.axes != 0;
   const bool mode_stress = split || stress;
-  // The domain transpose moves eight-byte words without arithmetic. Each
-  // packet holds C potentials and three forces, padded to a whole word.
-  const int packet_width = split ? (channels + 4) / 2 * 2 : 0;
+  const int packet_width = meshes.packet_width;
 
   // === Step 2. The buffers of the call ===
-  const int slice_count = frame_slices(node_count, frame_count);
   // Eleven double accumulators per owner make this reduction bandwidth
   // limited only when enough independent slices can run concurrently.
   const int owner_slice_count =
       frame_slices(owner_count, frame_count, kFrameThreads);
-  const int64_t stencil_bytes = dispatch_order_value(order, [](auto constant) {
-    using Stencil = AxisStencil<decltype(constant)::value, float>;
-    return static_cast<int64_t>(sizeof(Stencil));
-  });
-  auto [atom_energy, charge_gradient, force, atom_virial, virial] =
-      charge_outputs(charge, owner_count, frame_count, tally);
-  Workspace workspace;
+  auto output = outputs(rows);
+  const auto& terms = output.terms;
   const int64_t frames_at =
       workspace.reserve<uint8_t>(sizeof(FrameMesh<float>) * frame_count);
   const int64_t cells_at =
       workspace.reserve<double>(pinned ? 0 : int64_t{frame_count} * 9);
-  const int64_t frame_ptr_at = workspace.reserve<int64_t>(frame_count + 1);
-  const int64_t slice_charge_at =
-      workspace.reserve<double>(int64_t{frame_count} * slice_count * 2);
-  const int64_t frame_stat_at =
-      workspace.reserve<double>(int64_t{frame_count} * kStatWidth);
+  const ChargeFrames batch(workspace, rows, channel);
   const int64_t stencils_at =
-      workspace.reserve<uint8_t>(3 * node_count * stencil_bytes);
+      workspace.reserve<uint8_t>(3 * node_count * stencil_bytes<float>(spline));
   const int64_t node_charge_at =
       workspace.reserve<float>(node_count * channels);
-  // The potential mesh of a frame overwrites its charge mesh, which its
-  // forward transform has consumed.
-  // After interpolation the two mesh buffers serve as the outgoing and
-  // incoming packets. Either domain can own the entire frame.
-  const auto packet_size = node_count * packet_width;
-  const int64_t mesh_at =
-      workspace.reserve<float>(std::max(mesh_total, 2 * packet_size));
-  // Once the fixed-point mesh has been converted, the transform can reuse
-  // its storage for the half spectrum and cuFFT scratch. The spectrum and
-  // fixed mesh both have eight-byte entries. The former spans at most one
-  // frame, whereas the latter spans every frame of the batch.
-  const int64_t spectrum_at =
-      workspace.reserve<float2>(std::max(spectrum_size, packet_size / 2));
-  const size_t tail_bytes = sizeof(int64_t) * (mesh_total - spectrum_size);
-  const int64_t work_at =
-      workspace.reserve<uint8_t>(std::max(work_bytes, tail_bytes));
   const int64_t block_sum_at =
-      workspace.reserve<double>(int64_t{mode_blocks} * kModeSums);
+      workspace.reserve<double>(int64_t{meshes.mode_blocks} * kModeSums);
   // A split frame appends its mode virial to the existing owner reduction.
   const int64_t owner_terms = int64_t{frame_count} * kOwnerSums;
   const int64_t reduction_terms = owner_terms + (split ? 9 : 0);
@@ -806,51 +842,36 @@ ChargeSumOutputs mesh_sum(const torch::Tensor& coord,
   const int64_t owner_slice_at = workspace.reserve<double>(
       int64_t{frame_count} *
       frame_slices(capacity, frame_count, kFrameThreads) * kOwnerSums);
-  workspace.allocate(coord.device(), storage);
+  workspace.allocate(rows.coord.device(), storage);
   auto* frames_ptr = workspace.at<FrameMesh<float>>(frames_at);
-  auto* frame_ptr = workspace.at<int64_t>(frame_ptr_at);
-  auto* slice_charge = workspace.at<double>(slice_charge_at);
-  auto* frame_stat = workspace.at<double>(frame_stat_at);
   auto* node_charge = workspace.at<float>(node_charge_at);
-  auto* fixed_mesh = workspace.at<unsigned long long>(spectrum_at);
-  auto* charge_mesh = workspace.at<float>(mesh_at);
+  auto* fixed_mesh = workspace.at<unsigned long long>(meshes.spectrum_at);
+  auto* charge_mesh = workspace.at<float>(meshes.mesh_at);
   float* potential_mesh = charge_mesh;
-  auto* spectrum = workspace.at<float2>(spectrum_at);
-  void* work = workspace.at<uint8_t>(work_at);
+  auto* spectrum = workspace.at<float2>(meshes.spectrum_at);
+  void* work = workspace.at<uint8_t>(meshes.work_at);
   auto* block_sum = workspace.at<double>(block_sum_at);
   auto* owner_local = workspace.at<double>(owner_local_at);
-  auto* frame_virial = stress && !communicator ? virial.data_ptr<double>()
-                                               : owner_local + owner_terms;
+  auto* frame_virial = stress && !communicator
+                           ? terms.frame_virial.data_ptr<double>()
+                           : owner_local + owner_terms;
   auto* potential = workspace.at<float>(potential_at);
   auto* owner_slice = workspace.at<double>(owner_slice_at);
   const double* cell_data =
       device_cells(box, pinned ? nullptr : workspace.at<double>(cells_at));
   for (int f = 0; f < frame_count; ++f) {
     store_frame_mesh<<<1, kGeometryThreads, 0, stream>>>(
-        frames[f], cell_data + 9 * f, prefactor, frames_ptr + f);
+        meshes.frames[f].shape, cell_data + 9 * f, prefactor, frames_ptr + f);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   C10_CUDA_CHECK(
-      cudaMemsetAsync(fixed_mesh, 0, sizeof(int64_t) * mesh_total, stream));
+      cudaMemsetAsync(fixed_mesh, 0, sizeof(int64_t) * meshes.points, stream));
 
   // === Step 3. The constraint, and the stencils and charges of the nodes ===
-  const auto counts = n_node_per_frame.to(torch::kInt64).contiguous();
-  frame_offsets<<<1, kOffsetThreads, 0, stream>>>(counts.data_ptr<int64_t>(),
-                                                  frame_count, frame_ptr);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  // With no constraint the moment sum supplies the charged count.
-  if (channel >= 0) {
-    charge_slices<<<dim3(frame_count, slice_count), kFrameThreads, 0, stream>>>(
-        charge.data_ptr<float>(), node_mask.data_ptr<bool>(), frame_ptr,
-        channels, static_cast<int>(channel), slice_charge);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    charge_shift<<<(frame_count + kFrameThreads - 1) / kFrameThreads,
-                   kFrameThreads, 0, stream>>>(
-        slice_charge, slice_count, frame_count, total_charge.data_ptr<double>(),
-        frame_stat);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-  }
-  dispatch_order(order, [&](auto order_constant) {
+  const auto prepared = batch.prepare(stream);
+  const auto* frame_ptr = prepared.offsets;
+  const auto* frame_stat = prepared.stats;
+  dispatch_order(spline, [&](auto order_constant) {
     constexpr int kOrder = decltype(order_constant)::value;
     auto* node_stencil = workspace.at<AxisStencil<kOrder, float>>(stencils_at);
     // A short block spreads independent axes across the float64 pipes
@@ -858,59 +879,59 @@ ChargeSumOutputs mesh_sum(const torch::Tensor& coord,
     const int blocks = static_cast<int>(
         std::min<int64_t>((3 * node_count + kWarp - 1) / kWarp, 65535));
     node_stencils<kOrder><<<blocks, kWarp, 0, stream>>>(
-        coord.data_ptr<double>(), charge.data_ptr<float>(),
-        node_mask.data_ptr<bool>(), frame_ptr, frames_ptr, frame_stat,
-        frame_count, node_count, channels, static_cast<int>(channel), partition,
-        node_stencil, node_charge);
+        rows.coord.data_ptr<double>(), rows.charge.data_ptr<float>(),
+        rows.node_mask.data_ptr<bool>(), frame_ptr, frames_ptr, frame_stat,
+        frame_count, node_count, channels, channel, partition, node_stencil,
+        node_charge);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     // === Step 4. The charge meshes ===
     spread_charges<kOrder>
         <<<stencil_blocks_for(node_count), kStencilWarps * kWarp, 0, stream>>>(
-            node_mask.data_ptr<bool>(), frame_ptr, frames_ptr, node_stencil,
-            node_charge, frame_count, node_count, channels, partition,
-            fixed_mesh);
+            rows.node_mask.data_ptr<bool>(), frame_ptr, frames_ptr,
+            node_stencil, node_charge, frame_count, node_count, channels,
+            partition, fixed_mesh);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   });
-  fixed_to_float<<<blocks_for(mesh_total), kThreads, 0, stream>>>(
-      mesh_total, fixed_mesh, charge_mesh);
+  fixed_to_float<<<blocks_for(meshes.points), kThreads, 0, stream>>>(
+      meshes.points, fixed_mesh, charge_mesh);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   // === Step 5. Influence function and potential meshes, frame by frame ===
   for (int f = 0; f < frame_count; ++f) {
-    const MeshShape& grid = frames[f];
-    MeshPlans& plan = *plans[f];
-    plan.transform(stream, work, charge_mesh + grid.offset, spectrum);
+    const auto& grid = meshes.frames[f].shape;
+    const auto& plan = meshes.frames[f].plan;
     const int blocks = influence_blocks(partition.local(grid));
+    plan->transform(stream, work, charge_mesh + grid.offset, spectrum);
     const auto apply = split    ? apply_influence<true, true>
                        : stress ? apply_influence<true>
                                 : apply_influence<false>;
     apply<<<blocks, kThreads, 0, stream>>>(
-        frames_ptr + f, partition, channels, static_cast<int>(kernel),
+        frames_ptr + f, partition, channels, kernel,
         coefficient.data_ptr<double>(), gaussians,
-        plan.factor.data_ptr<float>(), spectrum, block_sum);
+        plan->factor.data_ptr<float>(), spectrum, block_sum);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (mode_stress) {
       mode_virial<<<1, kThreads, 0, stream>>>(block_sum, blocks,
                                               frame_virial + 9 * f);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
-    plan.reconstruct(stream, work, spectrum, potential_mesh + grid.offset);
+    plan->reconstruct(stream, work, spectrum, potential_mesh + grid.offset);
   }
 
   // === Step 6. Potential, force and virial of the owners ===
   // An energy-only domain retains the forces only through the moment sum.
-  auto* force_data = forces    ? force.data_ptr<float>()
+  auto* force_data = forces    ? terms.force.data_ptr<float>()
                      : moments ? workspace.at<float>(force_at)
                                : nullptr;
   const auto receivers = split ? node_count : owner_count;
   auto* partial = reinterpret_cast<float*>(spectrum);
   if (receivers) {
-    dispatch_order(order, [&](auto order_constant) {
+    dispatch_order(spline, [&](auto order_constant) {
       constexpr int kOrder = decltype(order_constant)::value;
       const auto gather = interpolate_force ? interpolate_owners<kOrder, true>
                                             : interpolate_owners<kOrder, false>;
       gather<<<stencil_blocks_for(receivers), kStencilWarps * kWarp, 0,
-               stream>>>(node_mask.data_ptr<bool>(), frame_ptr, frames_ptr,
+               stream>>>(rows.node_mask.data_ptr<bool>(), frame_ptr, frames_ptr,
                          workspace.at<AxisStencil<kOrder, float>>(stencils_at),
                          node_charge, potential_mesh, frame_count,
                          split ? 0 : owner_begin, receivers, channels,
@@ -933,22 +954,22 @@ ChargeSumOutputs mesh_sum(const torch::Tensor& coord,
   }
   torch::Tensor owner_frame_storage;
   const int64_t* owner_frame_ptr =
-      owner_frame_offsets(every_node, frame_ptr, owner_count, counts.options(),
-                          owner_frame_storage);
-  const bool* owner_mask = node_mask.data_ptr<bool>() + owner_begin;
-  const double* owner_coord = coord.data_ptr<double>() + 3 * owner_begin;
+      owner_frame_offsets(rows, frame_ptr, owner_frame_storage);
+  const bool* owner_mask = rows.node_mask.data_ptr<bool>() + owner_begin;
+  const double* owner_coord = rows.coord.data_ptr<double>() + 3 * owner_begin;
   const float* owner_charge = node_charge + int64_t{owner_begin} * channels;
   const double* owner_total = owner_local;
   if (owner_width) {
     const auto sum = moments ? owner_slices<true> : owner_slices<false>;
     sum<<<dim3(frame_count, owner_slice_count), kFrameThreads, 0, stream>>>(
         potential, force_data, owner_coord, owner_charge, owner_mask,
-        owner_frame_ptr, channels, static_cast<int>(channel),
-        static_cast<int>(kernel), coefficient.data_ptr<double>(), gaussians,
-        prefactor, owner_slice);
+        owner_frame_ptr, channels, channel, kernel,
+        coefficient.data_ptr<double>(), gaussians, prefactor, owner_slice);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    owner_totals<<<frame_count, 32, 0, stream>>>(owner_slice, owner_slice_count,
-                                                 owner_width, owner_local);
+    const auto collect =
+        moments ? collect_slices<kOwnerSums> : collect_slices<1>;
+    collect<<<frame_count, 32, 0, stream>>>(owner_slice, owner_slice_count,
+                                            owner_local);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (communicator) {
       auto* total = workspace.at<double>(owner_total_at);
@@ -967,15 +988,14 @@ ChargeSumOutputs mesh_sum(const torch::Tensor& coord,
   finish_owners<<<owner_launch.blocks, owner_launch.threads, 0, stream>>>(
       potential, force_data, owner_coord, owner_charge, owner_mask,
       owner_frame_ptr, frame_virial, owner_local, owner_total, owner_width,
-      frame_stat, frame_count, owner_count, channels, static_cast<int>(channel),
-      static_cast<int>(kernel), coefficient.data_ptr<double>(), gaussians,
-      prefactor, atom_energy.data_ptr<double>(),
-      forces ? charge_gradient.data_ptr<float>() : nullptr,
-      atomic ? atom_virial.data_ptr<float>() : nullptr,
-      stress && communicator ? virial.data_ptr<double>() : nullptr);
+      frame_stat, frame_count, owner_count, channels, channel, kernel,
+      coefficient.data_ptr<double>(), gaussians, prefactor,
+      terms.atom_energy.data_ptr<double>(),
+      forces ? output.derivative.data_ptr<float>() : nullptr,
+      atomic ? terms.atom_virial.data_ptr<float>() : nullptr,
+      stress && communicator ? terms.frame_virial.data_ptr<double>() : nullptr);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return {atom_energy, charge_gradient, force, atom_virial, virial};
+  return output;
 }
 
-}  // namespace long_range
-}  // namespace deepmd
+}  // namespace deepmd::long_range

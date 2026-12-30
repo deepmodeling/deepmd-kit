@@ -2,6 +2,7 @@
 """Bounded neighborhoods of virtual spin sites."""
 
 import numpy as np
+import pytest
 
 from deepmd.config.factory import (
     get_model,
@@ -103,3 +104,23 @@ def test_periodic_spin_statistics_follow_physical_images() -> None:
     assert radial.number == 12
     expected = 3 / (0.25 + 1e-6) + 1 / (1 - delta + 1e-6)
     np.testing.assert_allclose(radial.sum, expected)
+
+
+def test_virtual_atom_spin_scheme_is_refused() -> None:
+    """DPA4C accepts native magnetic moments but not virtual spin sites."""
+    with pytest.raises(ValueError, match=r"require a native spin model.*deepspin"):
+        get_model(
+            {
+                "type_map": ["Ni", "O"],
+                "spin": {"use_spin": [True, False]},
+                "descriptor": {
+                    "type": "dpa4c",
+                    "rcut": 4.0,
+                    "channels": 8,
+                    "lmax": 2,
+                    "n_radial": 4,
+                    "seed": 1,
+                },
+                "fitting_net": {"neuron": [8, 8], "seed": 1},
+            }
+        )

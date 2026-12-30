@@ -117,7 +117,7 @@ def clip_grad_norm_(
 
 def separate_gradient_storage(parameters: Iterable[torch.nn.Parameter]) -> None:
     """
-    Give the gradient of every parameter storage of its own.
+    Register one clone hook per distinct trainable parameter supplied by the caller.
 
     The backward of a sum of two joined arrays hands slices of one buffer to
     the parameters of both, in eager and in compiled execution, and autograd
@@ -129,7 +129,7 @@ def separate_gradient_storage(parameters: Iterable[torch.nn.Parameter]) -> None:
     ----------
     parameters : Iterable[torch.nn.Parameter]
         Parameters whose gradients may share memory with the gradient of
-        another parameter; those without gradients and repetitions are skipped.
+        another parameter. Frozen parameters and duplicates are skipped.
     """
     for parameter in {id(p): p for p in parameters if p.requires_grad}.values():
         parameter.register_hook(torch.clone)
@@ -224,22 +224,10 @@ def raise_nonfinite_gradient_norm(
     named_parameters: Iterable[tuple[str, torch.nn.Parameter]],
 ) -> None:
     """
-    Raise a ``RuntimeError`` reporting the current non-finite gradients.
+    Report the current per-parameter gradient norms on this rank.
 
-    Parameters whose current gradient is non-finite are listed by name and shape.
-    When every current individual gradient is finite, the accumulated guard flag
-    came from an earlier step in the checkpoint interval or from the norm
-    reduction.
-
-    Parameters
-    ----------
-    named_parameters : Iterable[tuple[str, torch.nn.Parameter]]
-        The model's named parameters.
-
-    Raises
-    ------
-    RuntimeError
-        Always; this is the divergence-reporting path.
+    A non-finite norm can arise from finite values during reduction. The
+    guard also covers earlier steps and, when synchronized, other ranks.
     """
     bad_params = []
     for name, param in named_parameters:
@@ -250,15 +238,15 @@ def raise_nonfinite_gradient_norm(
             bad_params.append(
                 f"  {name}: grad_norm={grad_norm}, shape={list(param.shape)}"
             )
-    detail = (
-        "\n".join(bad_params)
-        if bad_params
-        else (
-            "  (all current individual gradients are finite; non-finite norm was "
-            "recorded earlier in the checkpoint interval or in the norm reduction)"
+    if bad_params:
+        detail = (
+            "The following parameters have non-finite gradient norms on this rank.\n"
         )
-    )
-    raise RuntimeError(
-        "Non-finite gradient norm; training has diverged.\n"
-        f"Parameters with non-finite gradients:\n{detail}"
-    )
+        detail += "\n".join(bad_params)
+    else:
+        detail = (
+            "No non-finite gradient norm was found for any parameter on this rank. "
+            "Check earlier steps in this checkpoint interval, other ranks and "
+            "the norm reduction."
+        )
+    raise RuntimeError(f"Non-finite gradient norm detected during training.\n{detail}")

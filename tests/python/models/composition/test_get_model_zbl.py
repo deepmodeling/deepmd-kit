@@ -19,7 +19,7 @@ from deepmd.execution.bindings.state import (
 )
 
 from ....cases.paths import (
-    WATER_TABLE,
+    SYNTHETIC_THREE_TYPE_TABLE,
 )
 from ....cases.seed import (
     GLOBAL_SEED,
@@ -29,7 +29,7 @@ from ....cases.seed import (
 def test_zbl_checkpoint_without_source_table(tmp_path: Path) -> None:
     """The switch and all pair splines must survive removal of the input file."""
     table = tmp_path / "potential.txt"
-    copyfile(WATER_TABLE, table)
+    copyfile(SYNTHETIC_THREE_TYPE_TABLE, table)
     params = {
         "type_map": ["O", "H", "B"],
         "use_srtab": str(table),
@@ -40,7 +40,7 @@ def test_zbl_checkpoint_without_source_table(tmp_path: Path) -> None:
             "type": "dpa1",
             "rcut_smth": 0.5,
             "rcut": 4.0,
-            "sel": 1,
+            "sel": 2,
             "neuron": [3, 6],
             "axis_neuron": 2,
             "attn": 4,
@@ -52,7 +52,9 @@ def test_zbl_checkpoint_without_source_table(tmp_path: Path) -> None:
             "type_one_side": True,
             "seed": GLOBAL_SEED,
         },
+        "preset_out_bias": {"energy": [-1.0, -2.0, -3.0]},
         "fitting_net": {
+            "vacuum_ref": True,
             "type": "ener",
             "neuron": [],
             "seed": GLOBAL_SEED,
@@ -60,21 +62,37 @@ def test_zbl_checkpoint_without_source_table(tmp_path: Path) -> None:
     }
 
     model = get_model(params).cpu().eval()
-    assert model.atomic_model.smin_alpha == 0.37
+    model.atomic_model.change_out_bias(
+        [], bias_adjust_mode="set-by-statistic", observed_type=params["type_map"]
+    )
     checkpoint = tmp_path / "model.pt"
     torch.save(ModelState(model, params).state_dict(), checkpoint)
     table.unlink()
     restored = get_model({"type": "frozen", "model_file": str(checkpoint)}).cpu()
 
-    # Both the learned descriptor and the switch see one of two neighbors.
+    pair = restored.atomic_model.models[1]
+    assert pair.get_rcut() == 4.0
+    assert pair.get_sel() == [2]
+    assert restored.atomic_model.smin_alpha == 0.37
+    for name in ("tab_info", "tab_data"):
+        torch.testing.assert_close(
+            getattr(pair, name),
+            getattr(model.atomic_model.models[1], name),
+            rtol=0,
+            atol=0,
+        )
+
+    # Two unequal active distances make the switch sensitive to smin_alpha.
+    # The final atom has no neighbors and contributes its preset exactly.
     coord = torch.tensor(
-        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.25, 0.0]]],
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.25, 0.0], [6.0, 0.0, 0.0]]],
         dtype=torch.float64,
     )
-    atype = torch.tensor([[0, 1, 2]])
+    atype = torch.tensor([[0, 1, 2, 1]])
     reference = NumPyDPZBLModel.deserialize(restored.serialize())
     expected = reference(coord.numpy(), atype.numpy())
     actual = model(coord, atype, do_atomic_virial=True)
+    assert actual["atom_energy"][0, -1, 0].item() == -2.0
     torch.testing.assert_close(
         restored(coord, atype, do_atomic_virial=True), actual, rtol=0, atol=0
     )

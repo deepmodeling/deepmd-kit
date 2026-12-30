@@ -2,7 +2,6 @@
 from typing import (
     Any,
     ClassVar,
-    NoReturn,
 )
 
 from deepmd.dpmodel.array_api import (
@@ -11,7 +10,6 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
-    fitting_check_output,
 )
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
@@ -27,11 +25,9 @@ from .general_fitting import (
 
 
 @GeneralFitting.register("invar")
-@fitting_check_output
 class InvarFitting(GeneralFitting):
-    r"""Fitting the energy (or a rotationally invariant property of `dim_out`) of the system. The force and the virial can also be trained.
+    r"""Predict energy or other rotationally invariant quantities.
 
-    Lets take the energy fitting task as an example.
     The potential energy :math:`E` is a fitting network function of the descriptor :math:`\mathcal{D}`:
 
     .. math::
@@ -61,68 +57,15 @@ class InvarFitting(GeneralFitting):
     :math:`\mathbf{b} \in \mathbb{R}` are weights and bias, respectively,
     both of which are trainable if `trainable[n]` is `True`.
 
-    Parameters
-    ----------
-    var_name
-            The name of the output variable.
-    ntypes
-            The number of atom types.
-    dim_descrpt
-            The dimension of the input descriptor.
-    dim_out
-            The dimension of the output fit property.
-    neuron
-            Number of neurons :math:`N` in each hidden layer of the fitting net
-    resnet_dt
-            Time-step `dt` in the resnet construction:
-            :math:`y = x + dt * \phi (Wx + b)`
-    numb_fparam
-            Number of frame parameter
-    numb_aparam
-            Number of atomic parameter
-    rcond
-            The condition number for the regression of atomic energy.
-    bias_atom
-            Bias for each element.
-    tot_ener_zero
-            Force the total energy to zero. Useful for the charge fitting.
-    trainable
-            If the weights of fitting net are trainable.
-            Suppose that we have :math:`N_l` hidden layers in the fitting net,
-            this list is of length :math:`N_l + 1`, specifying if the hidden layers and the output layer are trainable.
-    atom_ener
-            Prescribed vacuum energies in type order. A non-null value enables
-            subtraction at the zero descriptor for the corresponding network.
-            In a mixed-type fitting all elements share this reference.
-            The descriptor should set ``set_davg_zero``.
-    vacuum_ref
-            Reference the network output of every atom to the output of the same
-            network for an isolated atom of the same type under the same
-            conditioning, so that an atom without neighbors contributes exactly
-            its output bias.
-    activation_function
-            The activation function :math:`\boldsymbol{\phi}` in the embedding net. Supported options are |ACTIVATION_FN|
-    precision
-            The precision of the embedding net parameters. Supported options are |PRECISION|
-    layer_name : list[Optional[str]], optional
-            The name of the each layer. If two layers, either in the same fitting or different fittings,
-            have the same name, they will share the same neural network parameters.
-    use_aparam_as_mask: bool, optional
-            If True, the atomic parameters will be used as a mask that determines the atom is real/virtual.
-            And the aparam will not be used as the atomic parameters for embedding.
-    mixed_types
-            If false, different atomic types uses different fitting net, otherwise different atom types share the same fitting net.
-    exclude_types: list[int]
-            Atomic contributions of the excluded atom types are set zero.
-    type_map: list[str], Optional
-            A list of strings. Give the name to each type of atoms.
-    default_fparam: list[float], optional
-        The default frame parameter. If set, when `fparam.npy` files are not included in the data system,
-        this value will be used as the default value for the frame parameter in the fitting net.
-    moe: dict, optional
-        Mixture of experts (MoE) of the fitting network: the weights of every layer
-        depend on the task of the model and on the element of the atom (see
-        :class:`~deepmd.dpmodel.fitting.general_fitting.GeneralFitting`).
+    The descriptor width, hidden layers and optional conditioning inputs
+    follow :class:`GeneralFitting`. Each atom predicts ``dim_out`` components
+    under ``var_name``, with an optional ``bias_atom`` row per type.
+
+    A prescribed ``atom_ener`` enables subtraction at the zero descriptor
+    for the corresponding network. In a mixed-type fitting all elements
+    share this reference. The descriptor should set ``set_davg_zero``.
+    Alternatively, ``vacuum_ref`` subtracts the network prediction for an
+    isolated atom of the same type under the same conditions.
     """
 
     output_kind: ClassVar[str] = "ener"
@@ -141,7 +84,7 @@ class InvarFitting(GeneralFitting):
         bias_atom: Array | None = None,
         rcond: float | None = None,
         tot_ener_zero: bool = False,
-        trainable: list[bool] | None = None,
+        trainable: bool | list[bool] | None = None,
         atom_ener: list[float | None] | None = None,
         vacuum_ref: bool = False,
         activation_function: str = "tanh",
@@ -155,16 +98,11 @@ class InvarFitting(GeneralFitting):
         seed: int | list[int] | None = None,
         default_fparam: list[float] | None = None,
         moe: dict[str, Any] | None = None,
+        *,
+        network_records: dict | None = None,
     ) -> None:
-        if tot_ener_zero:
-            raise NotImplementedError("tot_ener_zero is not implemented")
-        if spin is not None:
-            raise NotImplementedError("spin is not implemented")
-        if layer_name is not None:
-            raise NotImplementedError("layer_name is not implemented")
-
         self.dim_out = dim_out
-        self.atom_ener = atom_ener
+        self.atom_ener = None if atom_ener is None else list(atom_ener)
         prescribed = [value is not None for value in atom_ener or ()]
         references = None
         if any(prescribed):
@@ -173,7 +111,13 @@ class InvarFitting(GeneralFitting):
                     "atom_ener and vacuum_ref are exclusive; vacuum_ref references "
                     "every atom to the isolated atom of its type by itself"
                 )
-            references = [True] if mixed_types else prescribed
+            # A shared network uses one reference. Historical short lists
+            # also subtract the zero-descriptor value for omitted networks.
+            references = (
+                [True]
+                if mixed_types
+                else prescribed[:ntypes] + [True] * (ntypes - len(prescribed))
+            )
         super().__init__(
             var_name=var_name,
             ntypes=ntypes,
@@ -199,6 +143,7 @@ class InvarFitting(GeneralFitting):
             type_map=type_map,
             seed=seed,
             default_fparam=default_fparam,
+            network_records=network_records,
             moe=moe,
         )
 
@@ -215,6 +160,18 @@ class InvarFitting(GeneralFitting):
             data["@version"] = 6
             data["remove_vaccum_contribution"] = self.remove_vaccum_contribution
         return data
+
+    @staticmethod
+    def _drop_fixed_options(data: dict) -> None:
+        """Discard options ignored by the DOS and property record formats."""
+        for name in (
+            "tot_ener_zero",
+            "layer_name",
+            "spin",
+            "use_aparam_as_mask",
+            "atom_ener",
+        ):
+            data.pop(name, None)
 
     @classmethod
     def deserialize(cls, data: dict) -> "GeneralFitting":
@@ -233,12 +190,8 @@ class InvarFitting(GeneralFitting):
         return obj
 
     def _net_out_dim(self) -> int:
-        """Set the FittingNet output dim."""
+        """Return the network width before projection."""
         return self.dim_out
-
-    def compute_output_stats(self, merged: Any) -> NoReturn:
-        """Update the output bias for fitting net."""
-        raise NotImplementedError
 
     def output_def(self) -> FittingOutputDef:
         return FittingOutputDef(
@@ -250,7 +203,6 @@ class InvarFitting(GeneralFitting):
                     r_differentiable=True,
                     c_differentiable=True,
                 ),
-                *self._middle_output_def(),
             ]
         )
 
@@ -268,46 +220,16 @@ class InvarFitting(GeneralFitting):
         return_middle_output: bool = False,
         condition: Any = None,
     ) -> dict[str, Array]:
-        """Calculate the fitting.
+        """Read invariant features with shape (nf, nloc, dim_descrpt).
 
-        Parameters
-        ----------
-        descriptor
-            input descriptor. shape: nf x nloc x nd
-        atype
-            the atom type. shape: nf x nloc
-        gr
-            The rotationally equivariant and permutationally invariant single particle
-            representation. shape: nf x nloc x ng x 3
-        g2
-            The rotationally invariant pair-partical representation.
-            shape: nf x nloc x nnei x ng
-        h2
-            The rotationally equivariant pair-partical representation.
-            shape: nf x nloc x nnei x 3
-        fparam
-            The frame parameter. shape: nf x nfp. nfp being `numb_fparam`
-        aparam
-            The atomic parameter. shape: nf x nloc x nap. nap being `numb_aparam`
-        vacuum_descriptor
-            The descriptor of an isolated atom of every type, required by
-            ``vacuum_ref``. shape: ntypes x nd
-        return_middle_output
-            Whether this call also returns the input of the output layer, the
-            activation after the last hidden layer, under the
-            ``middle_output`` key.
-        condition
-            Conditions of the frames of the atoms (see
-            :class:`~deepmd.dpmodel.nn.expert_route.ExpertCondition`),
-            which an MoE fitting reads.
-
+        The reference descriptor has shape (ntypes, dim_descrpt) for a shared
+        table or (nf, nloc, dim_descrpt) for atom-specific references.
+        Expert weights may depend on the frame through ``condition``.
+        Rotation and pair features do not enter this readout.
         """
         return self._call_common(
             descriptor,
             atype,
-            gr,
-            g2,
-            h2,
             fparam,
             aparam,
             vacuum_descriptor=vacuum_descriptor,

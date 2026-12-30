@@ -54,16 +54,6 @@ def bind_task_selection(
     return select
 
 
-def task_sampling_mode(training: Mapping[str, Any], num_tasks: int) -> str:
-    """Resolve the default while rejecting explicit options without task choices."""
-    if "task_sampling" in training and num_tasks < 2:
-        raise ValueError("training.task_sampling requires at least two tasks.")
-    mode = training.get("task_sampling", "synchronized")
-    if mode not in ("synchronized", "independent"):
-        raise ValueError("training.task_sampling must be synchronized or independent")
-    return mode
-
-
 def make_task_rng(mode: str, seed: int | None, rank: int) -> np.random.Generator:
     """Keep the established seeded task sequence for each sampling mode."""
     task_seed = None if seed is None else seed % (2**32)

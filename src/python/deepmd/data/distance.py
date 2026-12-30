@@ -26,13 +26,16 @@ from typing import (
 
 import numpy as np
 
-from deepmd.data.fields import (
-    batch_find_flag,
+from deepmd.dpmodel.neighbor.neighbor_stat import (
+    reduce_cells,
+)
+from deepmd.dpmodel.neighbor.region import (
+    normalize_coord,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import (
-        Mapping,
+    from deepmd.data.fields import (
+        DataRequirementItem,
     )
 
 #: Pairs a row block of the single-frame scan holds at once.
@@ -99,12 +102,92 @@ def requirement_half_thresholds(min_dist: float, ntypes: int) -> np.ndarray:
     return table
 
 
-def _squared_pair_margins(
+#: Positive half of the 26 nonzero lattice shifts in {-1, 0, 1}^3.
+_HALF_SHIFTS = np.array(
+    [
+        (1, 0, 0),
+        (0, 1, 0),
+        (0, 0, 1),
+        (1, 1, 0),
+        (1, -1, 0),
+        (1, 0, 1),
+        (1, 0, -1),
+        (0, 1, 1),
+        (0, 1, -1),
+        (1, 1, 1),
+        (1, 1, -1),
+        (1, -1, 1),
+        (1, -1, -1),
+    ],
+    dtype=np.float64,
+)
+
+
+def _active_half_shifts(cells: np.ndarray) -> np.ndarray:
+    """Return half-shifts in {-1, 0, 1}^3 involving only coupled lattice axes.
+
+    Uses exact zero inner products so skewed high-aspect-ratio cells are never
+    misclassified as orthogonal.
+    """
+    gram = np.matmul(cells, np.swapaxes(cells, -1, -2))
+    c01 = bool(np.any(gram[..., 0, 1] != 0.0))
+    c02 = bool(np.any(gram[..., 0, 2] != 0.0))
+    c12 = bool(np.any(gram[..., 1, 2] != 0.0))
+    coupled = (c01 or c02, c01 or c12, c02 or c12)
+    mask = np.ones(_HALF_SHIFTS.shape[0], dtype=bool)
+    for axis, is_coupled in enumerate(coupled):
+        if not is_coupled:
+            mask &= _HALF_SHIFTS[:, axis] == 0.0
+    return _HALF_SHIFTS[mask]
+
+
+def _refine_voronoi_d2(
     diff: np.ndarray,
-    threshold: np.ndarray,
+    d2: np.ndarray,
+    shifts: np.ndarray,
+) -> np.ndarray:
+    """Refine rounded-image squared distances over +/-shift translations.
+
+    Recomputes Cartesian differences only where ``2 |diff . shift| > ||shift||^2``
+    to avoid catastrophic cancellation and large temporary arrays.
+    """
+    if shifts.size == 0:
+        return d2
+    best = d2.copy()
+    batched = shifts.ndim == 3
+    n_shifts = shifts.shape[1] if batched else shifts.shape[0]
+    for index in range(n_shifts):
+        shift = shifts[:, index, :] if batched else shifts[index]
+        shift_sq = np.einsum("...i,...i->...", shift, shift)
+        if batched:
+            dot = np.einsum("f...i,fi->f...", diff, shift)
+            thresh = shift_sq[:, *((np.newaxis,) * (diff.ndim - 2))]
+        else:
+            dot = diff @ shift
+            thresh = shift_sq
+        improve = (2.0 * np.abs(dot)) > (thresh * (1.0 - 1e-12))
+        if not np.any(improve):
+            continue
+        if batched:
+            idx = np.nonzero(improve)
+            chosen_shift = shift[idx[0]]
+            sign = np.where(dot[idx] > 0.0, -1.0, 1.0)
+            shifted = diff[idx] + sign[:, np.newaxis] * chosen_shift
+            cand = np.einsum("ij,ij->i", shifted, shifted)
+            best[idx] = np.minimum(best[idx], cand)
+        else:
+            sign = np.where(dot[improve] > 0.0, -1.0, 1.0)
+            shifted = diff[improve] + sign[:, np.newaxis] * shift
+            cand = np.einsum("ij,ij->i", shifted, shifted)
+            best[improve] = np.minimum(best[improve], cand)
+    return best
+
+
+def _rounded_displacements(
+    diff: np.ndarray,
     lattice: tuple[np.ndarray, np.ndarray] | None,
 ) -> np.ndarray:
-    """Compute squared margins, reducing Cartesian displacements in place."""
+    """Compute squared distances, reducing Cartesian displacements in place."""
     if lattice is not None:
         # Fractional coordinates determine only the integer image. Subtracting
         # its translation in Cartesian space preserves a pair exactly at the
@@ -113,7 +196,7 @@ def _squared_pair_margins(
         image = diff @ inverse
         np.rint(image, out=image)
         diff -= image @ cell
-    return np.einsum("...i,...i->...", diff, diff) / (threshold * threshold)
+    return np.einsum("...i,...i->...", diff, diff)
 
 
 def compute_min_pair_margin_single(
@@ -142,35 +225,55 @@ def compute_min_pair_margin_single(
     half : np.ndarray
         Half-threshold of every type with shape (ntypes,) in Å.
     screened : bool
-        Whether the scan may stop at a margin of one. A caller that only asks
-        whether the frame clears its window learns that from the first pair
-        inside it, and the remaining pairs of a failing frame cost the scan its
-        whole cost on the largest frames.
+        With ``screened=True``, stop once any pair is strictly closer than its
+        threshold and skip non-orthogonal Voronoi shifts when half the cell
+        height already exceeds the largest pair threshold.
 
     Returns
     -------
     float
-        Minimum pair margin, or inf if fewer than 2 real atoms exist. A
-        screened scan returns the exact margin for a frame that clears its
-        window and some margin below one for a frame that does not.
+        Minimum pair margin, or inf if fewer than 2 real atoms exist. With
+        ``screened=True``, only the comparison ``margin >= 1`` is guaranteed.
     """
     coord = coord.reshape(-1, 3)
 
-    # === Step 1. Filter out virtual atoms ===
     real_mask = atype.ravel() >= 0
-    real_coord = np.asarray(coord[real_mask], dtype=np.float64)
     real_half = np.asarray(half, dtype=np.float64)[atype.ravel()[real_mask]]
+    return _scan_frame(coord[real_mask], real_half, box, screened)
+
+
+def _scan_frame(
+    real_coord: np.ndarray,
+    real_half: np.ndarray,
+    box: np.ndarray | None,
+    screened: bool,
+) -> float:
+    """Scan one frame after removing virtual atoms and resolving thresholds."""
+    real_coord = np.asarray(real_coord, dtype=np.float64)
     n_real = real_coord.shape[0]
     if n_real < 2:
         return float("inf")
 
-    # === Step 2. Prepare minimum image convention for PBC ===
     lattice = None
+    shifts: np.ndarray | None = None
+    safe_margin_sq = float("inf")
     if box is not None:
-        cell = np.asarray(box, dtype=np.float64).reshape(3, 3)
-        lattice = (cell, np.linalg.inv(cell))
+        raw_cell = np.asarray(box, dtype=np.float64).reshape(1, 3, 3)
+        cell = reduce_cells(raw_cell)[0]
+        inverse = np.linalg.inv(cell)
+        real_coord = normalize_coord(real_coord, cell, inverse=inverse)
+        lattice = (cell, inverse)
+        half_shifts = _active_half_shifts(cell)
+        if half_shifts.size:
+            # Any nonzero shift from [-1/2, 1/2]^3 has length at least h_min / 2,
+            # so pairs below h_min / (2 * max_threshold) need no extra shifts.
+            h_min = float((1.0 / np.linalg.norm(inverse, axis=0)).min())
+            max_threshold = 2.0 * float(real_half.max())
+            if max_threshold > 0.0:
+                safe_margin_sq = ((0.5 * h_min / max_threshold) ** 2) * (1.0 - 1e-12)
+            if not (screened and safe_margin_sq >= 1.0):
+                shifts = half_shifts @ cell
 
-    # === Step 3. Compute margins in bounded row blocks ===
     block_size = max(1, min(n_real, _MIN_PAIR_DIST_BLOCK_PAIRS // n_real))
     min_margin_sq = float("inf")
     stop_below_sq = 1.0 if screened else 0.0
@@ -179,10 +282,17 @@ def compute_min_pair_margin_single(
         diff = real_coord[np.newaxis, :, :] - real_coord[start:stop, np.newaxis, :]
 
         threshold = real_half[np.newaxis, :] + real_half[start:stop, np.newaxis]
-        margin_sq = _squared_pair_margins(diff, threshold, lattice)
+        t2 = threshold * threshold
+        d2 = _rounded_displacements(diff, lattice)
         rows = np.arange(stop - start, dtype=np.int64)
-        margin_sq[rows, start + rows] = np.inf
-        min_margin_sq = min(min_margin_sq, float(margin_sq.min()))
+        d2[rows, start + rows] = np.inf
+        block_min_sq = float((d2 / t2).min())
+        candidate_min_sq = min(min_margin_sq, block_min_sq)
+        if shifts is not None and candidate_min_sq > safe_margin_sq:
+            d2 = _refine_voronoi_d2(diff, d2, shifts)
+            d2[rows, start + rows] = np.inf
+            block_min_sq = float((d2 / t2).min())
+        min_margin_sq = min(min_margin_sq, block_min_sq)
         # A screened scan is settled by the first pair strictly inside its
         # window; an exhaustive one can stop only at zero, the margin's floor.
         if min_margin_sq < stop_below_sq or min_margin_sq == 0.0:
@@ -202,10 +312,9 @@ def compute_min_pair_margin_batch(
     """
     Compute the minimum pair margin of every frame of a batch.
 
-    A batch is scanned in one pass over the frames that share an atom count
-    rather than one pass per frame, and the scan of a frame visits the atom
-    pairs that lie close along one lattice direction instead of every pair
-    (see :func:`_min_pair_margin_block`).
+    Group frames by the number of real atoms. Large groups share an ordered
+    scan along a lattice direction (see :func:`_min_pair_margin_block`).
+    Small groups of unequal or padded frames use per-frame row blocks.
 
     Parameters
     ----------
@@ -225,10 +334,8 @@ def compute_min_pair_margin_batch(
         Per-frame atom counts of a ragged batch, with shape `(nframes,)`.
         None marks a rectangular batch.
     screened : bool
-        Bound the scan of a frame at a margin of one, which is all the frame
-        filter reads. A frame holding a pair inside its window then keeps its
-        exact margin, and a frame clearing it carries a margin above one that
-        it reaches.
+        With ``screened=True``, only the comparison ``margin >= 1`` is
+        guaranteed. Use ``screened=False`` for the exact minimum.
 
     Returns
     -------
@@ -303,18 +410,14 @@ def _scan_by_atom_count(
         rows = np.flatnonzero(counts == size)
         block_boxes = None if boxes is None else boxes[rows]
         if rows.shape[0] < _MIN_PAIR_DIST_BATCH_FRAMES:
-            # The half-thresholds of these atoms are already resolved, so each
-            # atom stands for its own type and the lookup becomes the identity.
-            all_real = np.arange(size, dtype=np.int64)
             for index, row in enumerate(rows):
                 start = offsets[row]
                 cell = None if block_boxes is None else block_boxes[index]
-                margins[row] = compute_min_pair_margin_single(
+                margins[row] = _scan_frame(
                     positions[start : start + size],
-                    None if cell is None or not cell.any() else cell,
-                    all_real,
                     halves[start : start + size],
-                    screened=screened,
+                    None if cell is None or not cell.any() else cell,
+                    screened,
                 )
             continue
         nodes = offsets[rows][:, np.newaxis] + np.arange(size, dtype=np.int64)
@@ -419,14 +522,18 @@ def _min_pair_margin_block(
         return np.full(nframes, np.inf, dtype=np.float64)
 
     coord = np.ascontiguousarray(coord, dtype=np.float64)
+    check_shifts: np.ndarray | None = None
+    shifts_all: np.ndarray | None = None
+    safe_margin_sq: np.ndarray | None = None
     if box is None:
         # Open boundaries: the order follows a Cartesian axis and a separation
         # along it is already a distance.
         spacing = np.ones((nframes, 3), dtype=np.float64)
         extent = np.ptp(coord, axis=1)
     else:
-        cell = np.asarray(box, dtype=np.float64).reshape(nframes, 3, 3)
+        cell = reduce_cells(np.asarray(box, dtype=np.float64))
         inverse = np.linalg.inv(cell)
+        coord = normalize_coord(coord, cell, inverse=inverse)
         # Perpendicular width of each family of lattice planes: a fractional
         # separation of one along an axis is this distance in space.
         spacing = 1.0 / np.linalg.norm(np.swapaxes(inverse, -1, -2), axis=-1)
@@ -453,6 +560,22 @@ def _min_pair_margin_block(
     # frame turns its margin bound into a distance the scan can measure.
     widest = (2.0 * halves.max(axis=1)) ** 2
     halves = halves[rows, order]
+    if box is not None:
+        gram = np.matmul(cell, np.swapaxes(cell, -1, -2))
+        non_ortho = (
+            (gram[:, 0, 1] != 0.0) | (gram[:, 0, 2] != 0.0) | (gram[:, 1, 2] != 0.0)
+        )
+        safe_margin_sq = np.full(nframes, np.inf, dtype=np.float64)
+        if non_ortho.any():
+            h_min = spacing.min(axis=1)
+            pos_w = non_ortho & (widest > 0.0)
+            safe_margin_sq[pos_w] = (
+                0.25 * h_min[pos_w] * h_min[pos_w] / widest[pos_w]
+            ) * (1.0 - 1e-12)
+        check_shifts = non_ortho & (safe_margin_sq < 1.0) if screened else non_ortho
+        if check_shifts.any():
+            half_shifts = _active_half_shifts(cell[check_shifts])
+            shifts_all = np.matmul(half_shifts[np.newaxis, :, :], cell)
 
     minima = np.full(nframes, np.inf, dtype=np.float64)
     active = np.arange(nframes, dtype=np.int64)
@@ -463,9 +586,23 @@ def _min_pair_margin_block(
         partner = slice(shift, shift + width)
         diff = coord[active, partner] - coord[active, head]
         threshold = halves[active, head] + halves[active, partner]
+        t2 = threshold * threshold
         lattice = None if box is None else (cell[active], inverse[active])
-        margin_sq = _squared_pair_margins(diff, threshold, lattice)
-        minima[active] = np.minimum(minima[active], margin_sq.min(axis=1))
+        d2 = _rounded_displacements(diff, lattice)
+        minima[active] = np.minimum(minima[active], (d2 / t2).min(axis=1))
+        if shifts_all is not None:
+            assert check_shifts is not None and safe_margin_sq is not None
+            refine_local = np.flatnonzero(
+                check_shifts[active] & (minima[active] > safe_margin_sq[active])
+            )
+            if refine_local.size:
+                refine_frames = active[refine_local]
+                refined_d2 = _refine_voronoi_d2(
+                    diff[refine_local], d2[refine_local], shifts_all[refine_frames]
+                )
+                minima[refine_frames] = np.minimum(
+                    minima[refine_frames], (refined_d2 / t2[refine_local]).min(axis=1)
+                )
 
         pending = minima[active]
         if screened:
@@ -483,16 +620,43 @@ def _min_pair_margin_block(
     return np.sqrt(minima)
 
 
+def assign_pair_margin(
+    batch: dict[str, Any],
+    requirement: DataRequirementItem,
+    ntypes: int,
+    *,
+    types: np.ndarray | None,
+    boxes: np.ndarray | None,
+    n_node: np.ndarray | None = None,
+) -> None:
+    """Derive the per-frame filter margin from a reader's selected geometry."""
+    coord = batch.get("coord")
+    if not isinstance(coord, np.ndarray) or not isinstance(types, np.ndarray):
+        batch.pop("pair_margin", None)
+        batch["find_pair_margin"] = np.float32(0)
+        return
+    margins = compute_min_pair_margin_batch(
+        coord,
+        boxes,
+        types,
+        requirement_half_thresholds(float(requirement.default), ntypes),
+        n_node=n_node,
+        screened=True,
+    )
+    batch["pair_margin"] = margins.reshape(-1, 1).astype(
+        requirement.resolved_dtype, copy=False
+    )
+    batch["find_pair_margin"] = np.float32(1)
+
+
 def pair_margin_frame_mask(
     batch: dict[str, Any],
     enabled: bool,
 ) -> np.ndarray | None:
     """Mark the frames of a batch whose atom pairs all clear their window.
 
-    The filter distance the requirement was registered with is already spent:
-    it sized the per-type half-thresholds the margin was measured against.
-    What is left here is the comparison against one, so the only decision this
-    function takes from the configuration is whether the filter runs at all.
+    The margin already includes the distance threshold. A pair exactly
+    at its threshold is admissible.
 
     Parameters
     ----------
@@ -522,55 +686,3 @@ def pair_margin_frame_mask(
             "derive the pair margin of the batch."
         )
     return batch["pair_margin"].reshape(-1) >= 1.0
-
-
-def select_frames(
-    batch: dict[str, Any],
-    frame_mask: np.ndarray,
-    *,
-    per_atom_strides: Mapping[str, int] | None = None,
-) -> dict[str, Any]:
-    """Keep the masked frames of a normalized NumPy batch.
-
-    A rectangular batch leads every per-frame and per-atom array with the
-    frame axis. A ragged batch, which carries `n_node`, leads its per-frame
-    arrays with the frame axis as well but concatenates its per-atom arrays
-    frame by frame on one flat node axis, with a whole number of rows per atom;
-    those are sliced by the node mask that the frame mask expands to.
-
-    Parameters
-    ----------
-    batch : dict[str, Any]
-        Normalized NumPy batch, rectangular or ragged.
-    frame_mask : np.ndarray
-        Boolean mask with shape (nframes,).
-    per_atom_strides : Mapping[str, int] | None
-        Rows per atom of every flat node field in a ragged batch. An empty
-        frame can make the frame and node axes equal in length even when
-        their masks differ, so their lengths cannot identify the layout.
-
-    Returns
-    -------
-    dict[str, Any]
-        New batch in which every array on the frame axis or on the flat node
-        axis is sliced; all other entries pass through.
-    """
-    node_masks = {}
-    if "n_node" in batch:
-        if per_atom_strides is None:
-            raise ValueError("Filtering a ragged batch requires per-atom field strides")
-        node_masks[1] = np.repeat(frame_mask, batch["n_node"])
-        for stride in set(per_atom_strides.values()) - {1}:
-            node_masks[stride] = np.repeat(node_masks[1], stride)
-
-    selected = {}
-    for key, value in batch.items():
-        if not isinstance(value, np.ndarray) or value.ndim == 0:
-            selected[key] = value
-        elif key.startswith("find_"):
-            selected[key] = batch_find_flag(value[frame_mask]) > 0.5
-        elif per_atom_strides is not None and key in per_atom_strides:
-            selected[key] = value[node_masks[per_atom_strides[key]]]
-        else:
-            selected[key] = value[frame_mask]
-    return selected

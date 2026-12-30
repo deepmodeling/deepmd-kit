@@ -9,9 +9,8 @@ quaternion; the tables built here fit those polynomials once per degree
 against the reference calculator and store them as one sparse element-major
 list, which the kernel evaluates in registers against a per-edge power table.
 
-The module-composition path pays five full-size passes over the ``(E, D, D)``
-pair (monomial basis, GEMM, zero fill, block scatter, transposed copy); the
-fused operator pays the quaternion read and the two output writes.
+The kernel builds both outputs of shape (E, D, D) without materializing
+the monomial basis or an intermediate block matrix.
 
 The polynomial is differentiated as written. Its radial gradient component
 (the homogeneity direction) is projected out upstream by the quaternion
@@ -28,9 +27,6 @@ from typing import (
 )
 
 import torch
-from torch._subclasses.fake_tensor import (
-    FakeTensor,
-)
 
 from deepmd.execution.kernels.dispatch import (
     bind_operator,
@@ -39,6 +35,7 @@ from deepmd.execution.kernels.dpa4.gpu.nv import (
     supports_inference,
 )
 from deepmd.execution.kernels.dpa4.wigner_tables import (
+    WignerTables,
     monomial_exponents,
     monomials,
     wigner_samples,
@@ -51,14 +48,14 @@ __all__ = [
     "wigner_dense_tables",
 ]
 
-_DENSE_TABLE_CACHE: dict[int, tuple[torch.Tensor, ...]] = {}
+_DENSE_TABLE_CACHE: dict[int, WignerTables] = {}
 
 # Degrees above ten leave the dedicated monomial path of the reference
 # calculator as well, so the fit target would change; the gate declines them.
 _MAX_LMAX = 10
 
-# Fitted coefficients are exact rationals recovered to about 1e-12 in fp64;
-# entries below this magnitude are structural zeros of the polynomial.
+# Discard fitted coefficients below the structural-zero threshold before
+# packing the polynomial in float32.
 _PRUNE_TOL = 1e-9
 
 
@@ -67,15 +64,12 @@ def op_available() -> bool:
     return supports_inference("dpa4_wigner_dense")
 
 
-def wigner_dense_tables(lmax: int) -> tuple[torch.Tensor, ...]:
+def wigner_dense_tables(lmax: int) -> WignerTables:
     """
     Sparse element-major polynomial tables of the packed Wigner pair.
 
     Every block-diagonal element ``(l, r, c)`` is fitted on its own degree
-    ``2 l`` monomial basis (residual below 1e-11 across the supported
-    degrees) and pruned to its structural non-zeros -- between 2.5 and 44
-    entries per element on average over the supported degrees, so the whole
-    table stays L2-resident.
+    ``2 l`` monomial basis and pruned to its structural nonzeros.
 
     Parameters
     ----------
@@ -84,7 +78,7 @@ def wigner_dense_tables(lmax: int) -> tuple[torch.Tensor, ...]:
 
     Returns
     -------
-    tuple of torch.Tensor
+    WignerTables
         ``(elem_ptr, elem_pos, entry_coeff, entry_mono)`` on the CPU with
         shapes (NB + 1,) int32, (NB,) int32, (K,) fp32 and (K,) int32, where
         ``NB = sum_l (2 l + 1)^2`` counts the block-diagonal elements,
@@ -120,15 +114,13 @@ def wigner_dense_tables(lmax: int) -> tuple[torch.Tensor, ...]:
                 elem_pos.append((start + r) * dim + (start + c))
                 elem_ptr.append(len(coeffs))
 
-    tables = (
+    tables = WignerTables(
         torch.tensor(elem_ptr, dtype=torch.int32, device="cpu"),
         torch.tensor(elem_pos, dtype=torch.int32, device="cpu"),
         torch.tensor(coeffs, dtype=torch.float32, device="cpu"),
         torch.tensor(monos, dtype=torch.int32, device="cpu"),
     )
-    # Tables built under a tracing mode are fake tensors bound to that trace;
-    # only real tables are shared across calls.
-    if not any(isinstance(table, FakeTensor) for table in tables):
+    if tables.cacheable:
         _DENSE_TABLE_CACHE[lmax] = tables
     return tables
 
@@ -205,14 +197,7 @@ class WignerDenseCuda:
 
     def __init__(self, lmax: int) -> None:
         self.lmax = int(lmax)
-        self._cpu_tables = wigner_dense_tables(self.lmax)
-        self._tables: tuple[torch.Tensor, ...] | None = None
-
-    def tables(self, device: torch.device) -> tuple[torch.Tensor, ...]:
-        """The four table tensors on the compute device."""
-        if self._tables is None or self._tables[0].device != device:
-            self._tables = tuple(t.to(device) for t in self._cpu_tables)
-        return self._tables
+        self._tables = wigner_dense_tables(self.lmax)
 
     def __call__(self, quat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
@@ -229,7 +214,7 @@ class WignerDenseCuda:
             ``(D_full, Dt_full)`` with shape (E, (lmax + 1)^2, (lmax + 1)^2),
             matching the reference calculator.
         """
-        elem_ptr, elem_pos, entry_coeff, entry_mono = self.tables(quat.device)
+        elem_ptr, elem_pos, entry_coeff, entry_mono = self._tables.on(quat.device)
         return torch.ops.deepmd.dpa4_wigner_dense(
             quat, elem_ptr, elem_pos, entry_coeff, entry_mono, self.lmax
         )

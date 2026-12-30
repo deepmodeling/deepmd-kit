@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <cmath>
+#include <limits>
+#include <vector>
 
+#include "components.h"
+#include "errors.h"
 #include "ewald.h"
 
-class TestEwald : public ::testing::Test {
- protected:
+TEST(TestEwald, cpu) {
   std::vector<double> coord = {12.83, 2.56, 2.18, 12.09, 2.87, 2.74,
                                00.25, 3.32, 1.68, 3.36,  3.00, 1.81,
                                3.51,  2.51, 2.60, 4.27,  3.22, 1.56};
@@ -30,20 +32,137 @@ class TestEwald : public ::testing::Test {
       1.9076542856278367e+00,  1.3101841366497322e+00, 1.9794445391572657e-01,
       -9.8010077026955389e-01, 1.9794445391572657e-01, 1.9232614011636004e+00};
 
-  void SetUp() override {};
-};
-
-TEST_F(TestEwald, cpu) {
   double ener;
   std::vector<double> force, virial;
   deepmd::Region<double> region;
   init_region_cpu(region, &boxt[0]);
   ewald_recp(ener, force, virial, coord, charge, region, eparam);
   EXPECT_LT(fabs(ener - expected_e), 1e-10);
-  for (int ii = 0; ii < force.size(); ++ii) {
-    EXPECT_LT(fabs(force[ii] - expected_f[ii]), 1e-10);
+  deepmd_test::expect_components(force, expected_f, 1e-10, 3);
+  deepmd_test::expect_components(virial, expected_v, 1e-10, 9);
+}
+
+TEST(TestEwald, validates_inputs_and_grid_overflow) {
+  auto expect_rejected = [](const std::vector<double>& coord,
+                            const std::vector<double>& charge,
+                            const deepmd::Region<double>& region,
+                            const deepmd::EwaldParameters<double>& param) {
+    double ener = 42.0;
+    std::vector<double> force = {1.5};
+    std::vector<double> virial = {2.5};
+    EXPECT_THROW(
+        deepmd::ewald_recp(ener, force, virial, coord, charge, region, param),
+        deepmd::deepmd_exception);
+    EXPECT_EQ(ener, 42.0);
+    EXPECT_EQ(force, std::vector<double>({1.5}));
+    EXPECT_EQ(virial, std::vector<double>({2.5}));
+  };
+
+  const std::vector<double> unit_box = {13., 0., 0., 0., 13., 0., 0., 0., 13.};
+  const std::vector<double> coord = {0., 0., 0., 1., 1., 1.};
+  const std::vector<double> charge = {1., -1.};
+  deepmd::Region<double> region;
+  deepmd::init_region_cpu(region, unit_box.data());
+  const deepmd::EwaldParameters<double> valid_param;
+
+  // Mismatched sizes, invalid spacing/beta, null pointers, and singular cells.
+  expect_rejected({0., 0., 0.}, charge, region, valid_param);
+  for (double bad : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
+                     std::numeric_limits<double>::infinity()}) {
+    deepmd::EwaldParameters<double> param = valid_param;
+    param.spacing = bad;
+    expect_rejected(coord, charge, region, param);
+    param = valid_param;
+    param.beta = bad;
+    expect_rejected(coord, charge, region, param);
   }
-  for (int ii = 0; ii < virial.size(); ++ii) {
-    EXPECT_LT(fabs(virial[ii] - expected_v[ii]), 1e-10);
+  {
+    deepmd::Region<double> null_region(nullptr, nullptr);
+    expect_rejected(coord, charge, null_region, valid_param);
+    const std::vector<double> singular_box = {13., 0., 0., 0., 0.,
+                                              0.,  0., 0., 13.};
+    deepmd::Region<double> singular_region;
+    deepmd::init_region_cpu(singular_region, singular_box.data());
+    expect_rejected(coord, charge, singular_region, valid_param);
+    std::vector<double> nan_box = unit_box;
+    nan_box[0] = std::numeric_limits<double>::quiet_NaN();
+    deepmd::Region<double> nan_region;
+    deepmd::init_region_cpu(nan_region, nan_box.data());
+    expect_rejected(coord, charge, nan_region, valid_param);
+  }
+
+  // Single-axis and three-axis grid product overflows fail before allocation
+  // (1431 * 1625 * 1847 = 2^32 + 329 and even-rounded 1431 * 1625 * 925).
+  {
+    deepmd::EwaldParameters<double> tiny_spacing = valid_param;
+    tiny_spacing.spacing = 1e-12;
+    expect_rejected(coord, charge, region, tiny_spacing);
+    const double overflow_box[] = {178.75, 0., 0., 0.,    203.,
+                                   0.,     0., 0., 230.75};
+    deepmd::Region<double> overflow_region;
+    deepmd::init_region_cpu(overflow_region, overflow_box);
+    deepmd::EwaldParameters<double> param;
+    param.spacing = 0.125;
+    expect_rejected(coord, charge, overflow_region, param);
+    const double boundary_box[] = {178.75, 0., 0., 0.,     203.,
+                                   0.,     0., 0., 115.375};
+    deepmd::Region<double> boundary_region;
+    deepmd::init_region_cpu(boundary_region, boundary_box);
+    expect_rejected(coord, charge, boundary_region, param);
+  }
+  {
+    const float overflow_box_f[] = {178.75f, 0.f, 0.f, 0.f,    203.f,
+                                    0.f,     0.f, 0.f, 230.75f};
+    deepmd::Region<float> overflow_region_f;
+    deepmd::init_region_cpu(overflow_region_f, overflow_box_f);
+    deepmd::EwaldParameters<float> param_f;
+    param_f.spacing = 0.125f;
+    float ener_f = 0.f;
+    std::vector<float> force_f, virial_f;
+    EXPECT_THROW(deepmd::ewald_recp(ener_f, force_f, virial_f,
+                                    {0.f, 0.f, 0.f, 1.f, 1.f, 1.f}, {1.f, -1.f},
+                                    overflow_region_f, param_f),
+                 deepmd::deepmd_exception);
+  }
+
+  // Empty systems, extreme finite positive beta, and NaN coordinates behave
+  // consistently with the physical limit and floating-point propagation.
+  {
+    double ener = 7.0;
+    std::vector<double> force(3, 7.0), virial(9, 7.0);
+    deepmd::ewald_recp(ener, force, virial, {}, {}, region, valid_param);
+    EXPECT_EQ(ener, 0.0);
+    EXPECT_TRUE(force.empty());
+    EXPECT_EQ(virial, std::vector<double>(9, 0.0));
+
+    deepmd::EwaldParameters<double> tiny_beta = valid_param;
+    tiny_beta.beta = std::numeric_limits<double>::min();
+    deepmd::ewald_recp(ener, force, virial, coord, charge, region, tiny_beta);
+    EXPECT_EQ(ener, 0.0);
+    EXPECT_EQ(force, std::vector<double>(6, 0.0));
+    EXPECT_EQ(virial, std::vector<double>(9, 0.0));
+
+    deepmd::ewald_recp(ener, force, virial,
+                       {std::numeric_limits<double>::quiet_NaN(), 0., 0.}, {1.},
+                       region, valid_param);
+    EXPECT_TRUE(std::isnan(ener));
+  }
+  {
+    const float box_f[] = {13.f, 0.f, 0.f, 0.f, 13.f, 0.f, 0.f, 0.f, 13.f};
+    deepmd::Region<float> region_f;
+    deepmd::init_region_cpu(region_f, box_f);
+    deepmd::EwaldParameters<float> param_f;
+    param_f.beta = 1e-23f;
+    float ener_f = 1.f;
+    std::vector<float> force_f, virial_f;
+    deepmd::ewald_recp(ener_f, force_f, virial_f,
+                       {0.f, 0.f, 0.f, 1.f, 1.f, 1.f}, {1.f, -1.f}, region_f,
+                       param_f);
+    EXPECT_EQ(ener_f, 0.f);
+    param_f.beta = 1e25f;
+    deepmd::ewald_recp(ener_f, force_f, virial_f,
+                       {0.f, 0.f, 0.f, 1.f, 1.f, 1.f}, {1.f, -1.f}, region_f,
+                       param_f);
+    EXPECT_TRUE(std::isfinite(ener_f));
   }
 }

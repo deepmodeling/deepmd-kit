@@ -1,6 +1,6 @@
-# Choose DPA3 bond and angle neighborhoods
+# Choose DPA-3 bond and angle neighborhoods
 
-Use DPA3 to exchange information between atoms, bonds and angles.
+Use DPA-3 to exchange information between atoms, bonds and angles.
 A directed edge represents a neighbor of a central atom. Two bonds
 from the same center form an angle. Restrict the angular neighborhood
 to the shells where angular information matters, since the number of
@@ -68,25 +68,21 @@ at each proposed radius, including periodic images.
   scale the two bounds and reduction factor together to keep the
   normalization unchanged.
 - `n_dim`, `e_dim` and `a_dim` set atom, bond and angle widths. Try
-  three or six layers with widths 128/64/32 or 256/128/32 as separate
-  experiments. Check memory on the largest batch and errors on the
-  same held-out frames. `update_angle` enables feedback from angles.
-  `sequential_update` requires `update_angle` true and `update_style`
-  equal to `res_residual`.
+  three layers of widths 128/64/32 with `fitting_net.neuron` set to
+  `[240, 240, 240]`, or six layers of widths 256/128/32. Check memory
+  on the largest batch and errors on the same held-out frames.
+  `update_angle` enables feedback from angles. `sequential_update`
+  requires `update_angle` true and `update_style` equal to `res_residual`.
 
-For a larger trial, pair three layers of widths 128/64/32 with
-`fitting_net.neuron` set to `[240, 240, 240]`. Set both network
-precisions to `float32` for a single-precision run. An optional
-optimization recipe uses `optimizer.type` equal to `AdamW`,
-`optimizer.weight_decay` 0.001 and `training.gradient_max_norm` 5.0.
-Choose the schedule and loss weights for your labels with
-`dp skills read deepmd-train references/optimization.md`.
+For single precision, set both `descriptor.precision` and
+`fitting_net.precision` to `float32`. For optimizer settings and loss
+schedules, see `dp skills read deepmd-train references/optimization.md`.
 
 To condition on electronic states, set `add_chg_spin_ebd` on the
 descriptor and supply `charge_spin` separately from `fparam`. Use
 `default_chg_spin` only when missing input has a known interpretation.
 See `dp skills read deepmd-data references/molecules.md`.
 
-Use `dp skills read deepmd-finetune references/dpa3.md` to adapt DPA3 weights.
-`a_compress_rate` changes internal angular feature widths. Freeze DPA3
+Use `dp skills read deepmd-finetune references/dpa3.md` to adapt DPA-3 weights.
+`a_compress_rate` changes internal angular feature widths. Freeze DPA-3
 without `--compress`.

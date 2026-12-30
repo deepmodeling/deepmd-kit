@@ -11,57 +11,10 @@ from typing import (
 
 import numpy as np
 
-from .fields import (
-    _FRAME_LEVEL_KEYS,
-    LmdbDecodeConfig,
-)
-
 # Atom type written into the padded slots of a mixed-nloc batch. A phantom
 # atom occupies a tensor slot but no physical site: the neighbor list gives it
 # no neighbors, the atomic model zeroes its output, and the loss masks it out.
 PHANTOM_ATOM_TYPE = -1
-
-
-def resolve_per_atom_keys(
-    frame: dict[str, Any],
-    config: LmdbDecodeConfig,
-) -> frozenset[str]:
-    """Return the fields of one frame whose leading axis is the atom axis.
-
-    Classification is authoritative wherever possible: coordinates and atom
-    types are per-atom by construction, and every registered data requirement
-    declares whether it is ``atomic``. Only fields the loader has never been
-    told about fall back to comparing their leading axis against the atom
-    count, and the frame-level fields that DeePMD itself produces are excluded
-    from that fallback so a coincidental shape match cannot misclassify them.
-
-    Parameters
-    ----------
-    frame : dict[str, Any]
-        One decoded frame in DeePMD data-system convention. ``coord`` anchors
-        the atom axis: it is the one field present in every frame whose
-        leading axis is the atom count.
-    config : LmdbDecodeConfig
-        Decoder state holding the registered data requirements.
-
-    Returns
-    -------
-    frozenset[str]
-        Names of the fields to pad along their leading axis.
-    """
-    nloc = frame["coord"].shape[0]
-    keys = set(config.atom_strides)
-    for key, value in frame.items():
-        if (
-            key in keys
-            or key in _FRAME_LEVEL_KEYS
-            or key in config.batch_fields
-            or key.startswith("find_")
-        ):
-            continue
-        if isinstance(value, np.ndarray) and value.ndim >= 1 and value.shape[0] == nloc:
-            keys.add(key)
-    return frozenset(keys & frame.keys())
 
 
 def _pad_fill_value(key: str) -> int:
@@ -74,48 +27,6 @@ def _pad_fill_value(key: str) -> int:
     return PHANTOM_ATOM_TYPE if key == "atype" else 0
 
 
-def per_atom_strides(
-    frame: dict[str, Any],
-    per_atom_keys: frozenset[str],
-) -> dict[str, int]:
-    """Return how many leading-axis entries each per-atom field spends per atom.
-
-    Most per-atom fields carry one row per atom, so their leading axis is the
-    atom count itself. A data requirement declared with ``repeat != 1`` is
-    instead stored flat and atom-major, giving a leading axis of
-    ``nloc * repeat``. Padding widens that axis by whole atoms either way, so
-    the factor is all the padding logic needs to tell the two layouts apart.
-
-    Parameters
-    ----------
-    frame : dict[str, Any]
-        One decoded frame; ``coord`` anchors the atom count.
-    per_atom_keys : frozenset[str]
-        Fields to measure, as resolved by :func:`resolve_per_atom_keys`.
-
-    Returns
-    -------
-    dict[str, int]
-        Leading-axis entries per atom, keyed by field name.
-
-    Raises
-    ------
-    ValueError
-        If a field's leading axis is not a whole multiple of the atom count.
-    """
-    nloc = frame["coord"].shape[0]
-    strides: dict[str, int] = {}
-    for key in per_atom_keys:
-        length = np.asarray(frame[key]).shape[0]
-        if nloc == 0 or length % nloc:
-            raise ValueError(
-                f"LMDB field {key!r} has a leading axis of {length}, which is "
-                f"not a whole number of entries per atom in a {nloc}-atom frame"
-            )
-        strides[key] = length // nloc
-    return strides
-
-
 @dataclass(frozen=True)
 class BatchLayout:
     """Where each frame's per-atom rows sit on a decoded batch's leading axis.
@@ -126,17 +37,16 @@ class BatchLayout:
     count and pads the tail of the shorter ones with phantom atoms, which is
     what a model reading an ``(nf, nloc, ...)`` node axis requires. The
     **ragged** layout concatenates the frames instead, so nothing is padded and
-    the leading axis is the batch's real atom count; a model reading a flat
-    node axis consumes that directly, paired with ``n_node``. Frame-level
+    the model reads a flat node axis paired with ``n_node``. Frame-level
     fields are stacked on the frame axis either way.
 
     Attributes
     ----------
     n_node : numpy.ndarray
-        Real atom count of each frame of this decode, with shape ``(nf,)``.
+        Atom counts with shape ``(nf,)``. Counts include stored slots during
+        decoding. Ragged batches exclude phantom slots after compaction.
     strides : dict[str, int]
-        Leading-axis entries per atom of each per-atom field, as resolved by
-        :func:`per_atom_strides`.
+        Leading-axis entries per atom of each per-atom field.
     ragged : bool
         Whether frames are concatenated rather than padded to a common width.
     width : int
@@ -202,14 +112,22 @@ class BatchLayout:
             batch[key][:, :2] = counts[:, None]
         return dataclasses.replace(self, n_node=counts)
 
+    def prefix_length(self, key: str, frames: int) -> int:
+        """Count leading-axis entries filled by the first ``frames`` records."""
+        if self.ragged and key in self.strides:
+            return int(self._offset[frames]) * self.strides[key]
+        return frames
+
     def field_length(self, key: str) -> int:
         """Return the leading-axis length one per-atom field is allocated."""
         stride = self.strides[key]
         if self.ragged:
-            return int(self.n_node.sum()) * stride
+            return int(self._offset[-1]) * stride
         return self.width * stride
 
-    def frame_index(self, row: int, key: str) -> Any:
+    def frame_index(
+        self, row: int, key: str, shape: tuple[int, ...], frame_id: int
+    ) -> Any:
         """Return the index selecting one frame's rows of a per-atom field.
 
         Rectangular batches carry a frame axis, so the rows of frame ``row``
@@ -217,7 +135,16 @@ class BatchLayout:
         are a run at the frame's offset.
         """
         stride = self.strides[key]
-        length = int(self.n_node[row]) * stride
+        nloc = int(self.n_node[row])
+        length = nloc * stride
+        # NumPy would otherwise broadcast a single row across all atoms,
+        # including for the frame used to allocate a worker's chunk.
+        if not shape or shape[0] != length:
+            raise ValueError(
+                f"LMDB field {key!r} in frame {frame_id} has "
+                f"{shape[0] if shape else 0} rows. Expected {length} rows "
+                f"for {nloc} atoms at {stride} rows per atom."
+            )
         if not self.ragged:
             return (row, slice(0, length))
         start = int(self._offset[row]) * stride

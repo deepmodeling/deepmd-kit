@@ -15,7 +15,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   plan:
@@ -45,16 +45,10 @@ jobs:
   python:
     needs: plan
     if: needs.plan.outputs.full == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.10"]' || '["3.10", "3.13"]') }}
     permissions:
       contents: read
       id-token: write
     uses: ./.github/workflows/test_python.yml
-    with:
-      python: ${{ matrix.python }}
 
   native:
     needs: plan
@@ -73,7 +67,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true'
     permissions:
-      contents: write
+      contents: read
     uses: ./.github/workflows/package_c.yml
 
   wheels:
@@ -81,9 +75,6 @@ jobs:
     if: needs.plan.outputs.full == 'true'
     permissions:
       contents: read
-      packages: write
-      id-token: write
-      pages: write
     uses: ./.github/workflows/build_wheel.yml
 
   cuda:
@@ -144,7 +135,7 @@ jobs:
 
   pass_wheels:
     name: Pass testing build wheels
-    needs: [plan, wheels]
+    needs: [plan, wheels, image]
     runs-on: ubuntu-slim
     if: always()
     steps: *check
@@ -155,3 +146,121 @@ jobs:
     runs-on: ubuntu-slim
     if: always()
     steps: *check
+
+  image:
+    needs:
+      [
+        plan,
+        wheels,
+        pass_python,
+        pass_native,
+        pass_sdk,
+        pass_library,
+        pass_cuda,
+      ]
+    if: needs.plan.outputs.full == 'true'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: insightsengineering/disk-space-reclaimer@v1
+        with:
+          tools-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+          docker-images: true
+      - uses: actions/checkout@v7
+      - id: versions
+        run: |
+          . tools/build/versions.env
+          cat tools/build/versions.env >> "$GITHUB_ENV"
+          echo "abi=${PYTHON_VERSION/./}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        with:
+          path: build/docker/dist
+          name: cibw-cp${{ steps.versions.outputs.abi }}-manylinux_x86_64-cuda
+      - name: Log in to the Container registry
+        if: &push-image ${{ github.repository_owner == 'deepmodeling' && github.event_name == 'push' && github.actor != 'dependabot[bot]' }}
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/deepmodeling/deepmd-kit
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: build/docker
+          file: tools/release/docker/Dockerfile
+          push: *push-image
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            CUDA_VERSION=${{ env.CUDA_VERSION }}
+            PYTHON_VERSION=${{ env.PYTHON_VERSION }}
+            UV_VERSION=${{ env.UV_VERSION }}
+
+  release_c:
+    needs:
+      &validated [
+        library,
+        pass_python,
+        pass_native,
+        pass_sdk,
+        pass_library,
+        pass_wheels,
+        pass_cuda,
+      ]
+    if: &release-tag github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.library.outputs.artifact_id }}
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: libdeepmd_c.tar.gz
+          fail_on_unmatched_files: true
+
+  upload_pypi:
+    needs: *validated
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    if: *release-tag
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cibw-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  deploy_pypi_index:
+    needs: *validated
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository_owner == 'deepmodeling'
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

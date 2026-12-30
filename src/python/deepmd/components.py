@@ -8,12 +8,16 @@ from abc import (
 )
 from collections.abc import (
     Callable,
+    Mapping,
 )
 from functools import (
     cache,
 )
 from importlib import (
     metadata,
+)
+from types import (
+    MappingProxyType,
 )
 from typing import (
     Any,
@@ -32,31 +36,44 @@ DESCRIPTOR_TYPE_ALIASES = {
 FITTING_TYPE_ALIASES = {"dpa4_ener": ("sezm_ener",)}
 DPA4_TYPES = ("dpa4", *DESCRIPTOR_TYPE_ALIASES["dpa4"])
 DPA4_DESCRIPTOR_TYPES = (*DPA4_TYPES, "dpa4c", *DESCRIPTOR_TYPE_ALIASES["dpa4c"])
-DPA4_FITTINGS = ("dpa4_ener", *FITTING_TYPE_ALIASES["dpa4_ener"], "property")
+DPA4_ENERGY_FITTINGS = ("dpa4_ener", *FITTING_TYPE_ALIASES["dpa4_ener"])
+
+
+def canonical_descriptor_type(tag: str) -> str:
+    """Resolve built-in descriptor aliases and preserve other registered names."""
+    for name, aliases in DESCRIPTOR_TYPE_ALIASES.items():
+        if tag in aliases:
+            return name
+    return tag
 
 
 def j_get_type(data: dict[str, Any], class_name: str) -> str:
     """Read the component tag required for registry selection."""
     if "type" not in data:
-        raise KeyError(f"the type of the {class_name} should be set by `type`")
+        raise KeyError(f"Missing required field 'type' in {class_name}.")
     return data["type"]
 
 
 @cache
-def _component_loaders() -> dict[str, Callable[[], object]]:
+def _component_loaders() -> dict[str, list[Callable[[], object]]]:
     """Index installed components without importing their implementations."""
-    return {
-        entry.name: cache(entry.load)
-        for entry in metadata.entry_points(group="deepmd.components")
-    }
+    loaders = {}
+    for entry in metadata.entry_points(group="deepmd.components"):
+        loaders.setdefault(entry.name, []).append(cache(entry.load))
+    return loaders
 
 
 def load_component(name: str) -> bool:
     """Import the entry point selected by a component name, if installed."""
-    load = _component_loaders().get(name)
-    if load is None:
+    loaders = _component_loaders().get(name)
+    if loaders is None:
         return False
-    load()
+    if len(loaders) > 1:
+        raise RuntimeError(
+            f"Multiple entry points provide deepmd.components name {name!r}. "
+            "Install only one provider for this component."
+        )
+    loaders[0]()
     return True
 
 
@@ -151,23 +168,34 @@ class PluginRegistry:
         def register_component(component: type) -> type:
             if cls._validate_plugin is not None:
                 cls._validate_plugin(component)
-            for name in (key, *cls._aliases.get(key, ())):
-                cls._plugins[name] = component
+            names = (key, *cls._aliases.get(key, ()))
+            for name in names:
+                owner = cls._lookup(name)
+                if owner is not None and owner is not component:
+                    raise ValueError(
+                        f"Cannot register {component} for {cls._registry_name} "
+                        f"type {name!r}, already registered to {owner}."
+                    )
+            cls._plugins.update(dict.fromkeys(names, component))
             return component
 
         return register_component
 
     @classmethod
-    def get_plugins(cls) -> dict[str, type]:
-        """Return all available implementations, including runtime extensions."""
+    def get_plugins(cls) -> Mapping[str, type]:
+        """Return a read-only snapshot of available implementations.
+
+        Use ``register`` to validate a component and install its aliases.
+        """
         if cls._definitions is None:
-            return cls._plugins
+            return MappingProxyType(cls._plugins.copy())
         plugins = {
             key: component
             for key, definition in cls._definitions.get_plugins().items()
             if (component := cls._implementations.get(definition)) is not None
         }
-        return {**plugins, **cls._plugins}
+        plugins.update(cls._plugins)
+        return MappingProxyType(plugins)
 
     @classmethod
     def _lookup(cls, key: str) -> type | None:

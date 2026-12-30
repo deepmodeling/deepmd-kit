@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Process-local LMDB transactions and shared decoder pools."""
 
+import logging
 import multiprocessing
 import os
 import signal
@@ -19,6 +20,7 @@ import lmdb
 import numpy as np
 
 from .batch import (
+    _merge_lmdb_chunks,
     decode_lmdb_batch,
 )
 from .fields import (
@@ -28,12 +30,16 @@ from .layout import (
     BatchLayout,
 )
 from .storage import (
+    _close_lmdb,
     _open_lmdb,
+    _snapshot_id,
 )
+
+log = logging.getLogger(__name__)
 
 _WORKER_LMDB_READERS: dict[
     str,
-    tuple[lmdb.Environment, lmdb.Transaction],
+    tuple[tuple[int, int, int], lmdb.Transaction],
 ] = {}
 
 
@@ -91,6 +97,7 @@ def get_lmdb_num_workers() -> int:
 
 def _decode_lmdb_worker_chunk(
     lmdb_path: str,
+    snapshot_id: tuple[int, int, int],
     frame_format: str,
     config: LmdbDecodeConfig,
     original_keys: list[int],
@@ -103,9 +110,22 @@ def _decode_lmdb_worker_chunk(
     :func:`_merge_lmdb_chunks` concatenate the results.
     """
     reader = _WORKER_LMDB_READERS.get(lmdb_path)
+    if reader is not None and reader[0] != snapshot_id:
+        # Another pool user can keep this process alive across replacement
+        # of the database at the same path, even with the same transaction ID.
+        del _WORKER_LMDB_READERS[lmdb_path]
+        reader[1].abort()
+        _close_lmdb(lmdb_path)
+        reader = None
     if reader is None:
-        environment = _open_lmdb(lmdb_path)
-        reader = (environment, environment.begin())
+        transaction = _open_lmdb(lmdb_path).begin()
+        if _snapshot_id(lmdb_path, transaction) != snapshot_id:
+            transaction.abort()
+            _close_lmdb(lmdb_path)
+            raise RuntimeError(
+                f"LMDB changed while opening a worker reader: {lmdb_path}"
+            )
+        reader = snapshot_id, transaction
         _WORKER_LMDB_READERS[lmdb_path] = reader
     batch = decode_lmdb_batch(
         reader[1],
@@ -122,6 +142,17 @@ def _decode_lmdb_worker_chunk(
         packed = counts.astype(np.min_scalar_type(int(counts.max())), copy=False)
         batch["natoms"] = packed
         batch["real_natoms_vec"] = packed
+    return batch
+
+
+def _merge_worker_chunks(
+    chunks: list[dict[str, Any]], config: LmdbDecodeConfig
+) -> dict[str, Any]:
+    """Restore independent int64 tables after concatenating packed counts."""
+    batch = _merge_lmdb_chunks(chunks)
+    if config.frame_transform is None:
+        for key in ("natoms", "real_natoms_vec"):
+            batch[key] = batch[key].astype(np.int64, copy=False)
     return batch
 
 
@@ -145,6 +176,25 @@ class _LmdbPoolEntry:
     executor: ProcessPoolExecutor
     users: int
     healthy: bool = True
+
+    def decoder_exited(self) -> bool:
+        """Detect an exit even if the executor waits for an incomplete result."""
+        processes = getattr(self.executor, "_processes", None) or {}
+        return not self.healthy or any(
+            process.exitcode is not None for process in processes.values()
+        )
+
+    def invalidate(self) -> None:
+        """Stop submissions across all users and report the failure once."""
+        with _LMDB_POOL_LOCK:
+            if not self.healthy:
+                return
+            self.healthy = False
+        log.warning(
+            "An LMDB decoder process exited unexpectedly. Decoding continues "
+            "in the training process. Set DP_LMDB_NUM_WORKERS=1 to disable "
+            "multiprocessing."
+        )
 
 
 _LMDB_POOL_LOCK = threading.Lock()
@@ -226,7 +276,7 @@ def _dismantle_lmdb_executor(executor: ProcessPoolExecutor) -> None:
     a queue about to close. The pool offers no public way to release a manager
     thread already committed to a read.
     """
-    for process in list(getattr(executor, "_processes", {}).values()):
+    for process in list((getattr(executor, "_processes", None) or {}).values()):
         if process.exitcode is None:
             process.kill()
     writer = getattr(getattr(executor, "_result_queue", None), "_writer", None)

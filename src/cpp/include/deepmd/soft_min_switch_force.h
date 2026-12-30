@@ -3,6 +3,7 @@
 
 namespace deepmd {
 
+// See soft_min_switch.h for the frame layout and derivative conventions.
 template <typename FPTYPE>
 void soft_min_switch_force_cpu(FPTYPE* force,
                                const FPTYPE* du,
@@ -12,4 +13,4 @@ void soft_min_switch_force_cpu(FPTYPE* force,
                                const int nall,
                                const int nnei);
 
-}
+}  // namespace deepmd

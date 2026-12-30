@@ -2,7 +2,6 @@
 requires = [
     "scikit-build-core>=1",
     "packaging",
-    'tomli >= 1.1.0 ; python_version < "3.11"',
 ]
 build-backend = "tools.build_backend"
 backend-path = ["."]
@@ -16,7 +15,7 @@ authors = [
   {name = "Han Wang", email = "wang_han@iapcm.ac.cn"},
 ]
 license = "LGPL-3.0-or-later"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "src/cpp/third_party/json.LICENSE"]
 classifiers = [
     "Natural Language :: English",
     "Operating System :: POSIX :: Linux",
@@ -28,9 +27,6 @@ classifiers = [
     "Environment :: GPU :: NVIDIA CUDA :: 12",
     "Environment :: GPU :: NVIDIA CUDA :: 13",
     "Intended Audience :: Science/Research",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
 
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -38,7 +34,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Chemistry",
     "Environment :: Console",
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 keywords = ["deepmd"]
 
 [project.entry-points."lammps.plugins"]
@@ -59,6 +55,8 @@ repository = "https://github.com/deepmodeling/deepmd-kit"
 [project.optional-dependencies]
 # --- CUDA runtime libraries (mutually exclusive) ---
 cu12 = [
+    # Warp 1.18 and later use the CUDA 13 driver interface.
+    "warp-lang<1.18; platform_system == 'Linux'",
     "nvidia-cuda-runtime-cu12",
     "nvidia-cublas-cu12",
     "nvidia-cufft-cu12",
@@ -70,20 +68,13 @@ cu12 = [
     "nvidia-cuda-nvcc-cu12",
 ]
 cu13 = [
-    "nvidia-cuda-runtime",
-    "nvidia-cublas",
-    "nvidia-cufft",
-    "nvidia-curand",
-    "nvidia-cusolver",
-    "nvidia-cusparse",
-    "nvidia-nvjitlink",
-    "nvidia-cuda-nvcc",
+    "cuda-toolkit[cublas,cudart,cufft,curand,cusolver,cusparse,nvjitlink,nvcc]>=13,<14",
     "nvidia-cudnn-cu13",
 ]
 
 # --- Ecosystem and development features ---
 nvalchemi = [
-    'nvalchemi-toolkit>=0.3.0; python_version >= "3.11" and python_version < "3.15" and (platform_system == "Linux" or (platform_system == "Darwin" and platform_machine != "x86_64"))',
+    'nvalchemi-toolkit>=0.3.0; python_version < "3.15" and (platform_system == "Linux" or (platform_system == "Darwin" and platform_machine != "x86_64"))',
 ]
 lmp = [
     "lammps[mpi]~=2025.7.22.2.0",
@@ -99,7 +90,6 @@ dpa-adapt = [
     "dpdata",
     "ase",
     "rdkit",
-    "pandas",
     "openpyxl>=3.1.5",
 ]
 gui = [
@@ -120,18 +110,17 @@ test = [
     "pytest-timeout",
     "jsonschema>=4.18",
     "dpgui",
-    # DPA-ADAPT tests import sklearn via dpa_adapt.cv at module load time.
     "scikit-learn",
     # Array API 2024.12 test harness.
     "array-api-strict>=2.2",
 ]
 
-# Wheel metadata pins the selected PyTorch ABI. Vesin requires Torch 2.3.
+# Native wheels require the patch release used to compile the operators.
 [tool.deepmd_build_backend]
-torch = "torch>=2.1.0"
+torch = "torch>=2.13,<2.15"
 vesin = "vesin[torch]>=0.6; platform_system != 'Darwin' or platform_machine != 'x86_64'"
 vesin-torch = "vesin-torch>=0.6; platform_system != 'Darwin' or platform_machine != 'x86_64'"
-nvalchemi = 'nvalchemi-toolkit-ops>=0.6.0; python_version >= "3.11" and python_version < "3.15" and (platform_system == "Linux" or (platform_system == "Darwin" and platform_machine != "x86_64"))'
+nvalchemi = 'nvalchemi-toolkit-ops>=0.6.0; python_version < "3.15" and (platform_system == "Linux" or (platform_system == "Darwin" and platform_machine != "x86_64"))'
 
 [tool.deepmd_build_backend.scripts]
 dp = "deepmd.cli.main:main"
@@ -145,9 +134,7 @@ numpy-reference = [
     'numpy>=1.21',
     'scipy',
     'pyyaml',
-    'tomli >= 1.1.0 ; python_version < "3.11"',
     'dargs >= 0.4.7',
-    'typing_extensions>=4.0.0',
     'h5py',
     "h5py>=3.6.0,!=3.11.0; platform_system=='Linux' and platform_machine=='aarch64'",
     'wcmatch',
@@ -176,14 +163,8 @@ dev = [
   "cmake",
   "mpich",
 ]
-pin_pytorch_cpu = [
-  "torch==2.11.0",
-]
-pin_pytorch_gpu = [
-  "torch==2.10.0",
-  # CUDA 12 GPU CI runners use drivers older than R580; PyPI warp-lang>=1.18
-  # targets CUDA 13.4. The CUDA 13 runtime does not need this CI constraint.
-  "warp-lang<1.18; python_version >= '3.11' and platform_system == 'Linux'",
+pin_pytorch = [
+  "torch==2.13.0",
 ]
 
 [tool.setuptools_scm]
@@ -231,6 +212,7 @@ sdist.include = [
     "/examples/deployment/native/infer_water.cpp",
     "/examples/deployment/native/infer_water_hpp.cpp",
     "/examples/deployment/native/infer_water_nlist.cpp",
+    "/examples/deployment/native/predict.cjs",
     "/examples/deployment/native/water.h",
 ]
 sdist.exclude = [
@@ -241,7 +223,6 @@ sdist.exclude = [
 ]
 wheel.packages = {deepmd = "src/python/deepmd", dpa_adapt = "src/python/dpa_adapt"}
 wheel.exclude = ["deepmd/_skills/**", "!deepmd/_skills/**/*.md", "!deepmd/_skills/**/*.lammps", "!deepmd/_skills/**/assets/*.py"]
-wheel.py-api = "py310"
 build-dir = "build/{wheel_tag}"
 
 [tool.scikit-build.wheel.force-include]
@@ -308,7 +289,7 @@ test-command = [
     "dp skills read deepmd-train",
     "dp skills example water",
 ]
-build = ["cp311-*"]
+build = ["cp313-*"]
 skip = ["*-win32", "*-macosx_x86_64", "*-manylinux_i686", "*-musllinux*"]
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
@@ -334,7 +315,7 @@ DP_ENABLE_PYTORCH = "1"
 CMAKE_ARGS = "-DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=1"
 
 [tool.cibuildwheel.linux]
-repair-wheel-command = "auditwheel repair --exclude libc10.so --exclude libtorch.so --exclude libtorch_cpu.so --exclude libmpi.so.12 -w {dest_dir} {wheel}"
+repair-wheel-command = "auditwheel repair --exclude libc10.so --exclude libtorch.so --exclude libtorch_cpu.so --exclude libmpi.so.12 --exclude libcudart.so.12 --exclude libcudart.so.13 -w {dest_dir} {wheel}"
 environment-pass = [
     "CMAKE_BUILD_PARALLEL_LEVEL",
     "CIBW_BUILD",
@@ -404,7 +385,6 @@ select = [
 ignore = [
     "ANN401", # Allow Any due to too many violations
     "E501", # line too long
-    "F722", # syntax error in type annotation for jaxtyping
     "F841", # local variable is assigned to but never used
     "RUF059", # unused-unpacked-variable
     "E741", # ambiguous variable name
@@ -457,10 +437,11 @@ dpa_adapt = ["src/python/dpa_adapt", "*/site-packages/dpa_adapt"]
 [tool.pytest.ini_options]
 testpaths = ["tests/python", "tests/integration"]
 markers = [
-    "run",
     "cpu_ci: cover this device-independent case in CPU CI only",
     "kokkos: requires a Kokkos-enabled LAMMPS build",
     "mpi: requires multiple MPI ranks",
+    "mpi_cpu: run this MPI case on CPU",
+    "mpi_cuda: run this MPI case on one CUDA device per local rank",
 ]
 timeout = 1800
 
@@ -472,7 +453,6 @@ enable = "E8001,E8002"
 [tool.uv]
 conflicts = [
     [{ extra = "cu12" }, { extra = "cu13" }],
-    [{ group = "pin_pytorch_cpu" }, { group = "pin_pytorch_gpu" }],
 ]
 cache-keys = [
     { file = "pyproject.toml" },
@@ -502,6 +482,8 @@ cache-keys = [
     { env = "DP_BUILD_TESTING" },
     { env = "DP_LAMMPS_VERSION" },
     { env = "DP_ENABLE_LAMMPS_KOKKOS" },
+    { env = "LMP_CXX11_ABI_0" },
+    { env = "DP_USE_MPICH2" },
     { env = "CIBUILDWHEEL" },
     { env = "CUDA_VERSION" },
     { env = "CUDAToolkit_ROOT" },

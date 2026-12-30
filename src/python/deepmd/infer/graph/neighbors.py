@@ -14,16 +14,12 @@ from typing import (
 )
 
 import numpy as np
-import torch
 
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
 from deepmd.dpmodel.neighbor.graph import (
-    GraphLayout,
     NeighborGraph,
-    canonicalize_neighbor_graph,
-    neighbor_graph_from_ijs,
     pack_molecules,
 )
 from deepmd.dpmodel.neighbor.graph.ase_builder import (
@@ -38,24 +34,30 @@ from deepmd.execution.geometry.batch import (
 )
 from deepmd.execution.neighbor.canonical_graph import (
     CanonicalGraph,
-    canonical_graph_from_neighbor_graph,
 )
 from deepmd.execution.neighbor.graph_builder import (
-    build_neighbor_graph_for_method,
-    build_ragged_neighbor_graph,
+    build_inference_graph,
+    canonical_graph_for_inference,
+    guarantees_reciprocal_edges,
+    inference_search_device,
     resolve_graph_builder,
 )
 from deepmd.execution.neighbor.ranked import (
     build_ranked_graph,
     make_neighbor_list,
+    validate_nlist_backend,
 )
 from deepmd.execution.neighbor.vesin.search import (
     VesinNeighborSearch,
 )
 from deepmd.execution.runtime import (
     env,
+    torch,
 )
-from deepmd.infer.graph.frames import (
+from deepmd.execution.runtime.tensor import (
+    host_tensor,
+)
+from deepmd.infer.frames import (
     frame_types,
 )
 from deepmd.infer.graph.verlet import (
@@ -118,11 +120,13 @@ class NeighborSearch:
         self._neighbor_graph_method = resolve_graph_builder(
             neighbor_graph_method, device
         )
-        if not neighbor_skin or (
-            metadata.get("canonical_requires_reciprocal") and self.pair_excl is not None
-        ):
+        if not neighbor_skin:
             return
         method = self.builder(1)
+        if metadata.get(
+            "canonical_requires_reciprocal"
+        ) and not guarantees_reciprocal_edges(method, self.pair_excl):
+            return
         if VerletCache.supports(method, device):
             self.verlet = VerletCache(
                 self._rcut, neighbor_skin, device, self.pair_excl, method=method
@@ -138,11 +142,7 @@ class NeighborSearch:
 
     def _setup_neighbor_backend(self, nlist_backend: str) -> None:
         """Validate the lower contract before selecting a persistent search strategy."""
-        if nlist_backend not in ("auto", "vesin", "nv", "native"):
-            raise ValueError(
-                f"Unknown nlist_backend '{nlist_backend}'; "
-                "expected 'auto', 'vesin', 'nv', or 'native'."
-            )
+        validate_nlist_backend(nlist_backend)
         if not self.metadata["bounded_neighbors"]:
             if self.neighbor_list is not None:
                 raise ValueError(
@@ -176,8 +176,8 @@ class NeighborSearch:
         if nlist_backend in ("vesin", "nv"):
             if self.metadata["is_spin"]:
                 raise ValueError(
-                    f"nlist_backend={nlist_backend!r} is not supported for spin models. "
-                    "use nlist_backend='native' (or 'auto')."
+                    f"Spin models do not support nlist_backend={nlist_backend!r}. "
+                    "Use 'native' or 'auto'."
                 )
             if ase_provided:
                 raise ValueError(
@@ -218,7 +218,7 @@ class NeighborSearch:
         )
         return ImageEdges(
             *(
-                None if field is None else torch.as_tensor(field, device=self.device)
+                None if field is None else host_tensor(field, device=self.device)
                 for field in edges
             )
         )
@@ -236,12 +236,12 @@ class NeighborSearch:
     ) -> BatchGraph:
         """Select the model's bounded neighborhood on the requested search backend."""
         nframes, natoms = coords.shape[:2]
-        atom_types = frame_types(atom_types, nframes)
-        types = torch.as_tensor(atom_types, dtype=torch.int64, device=self.device)
+        atom_types = frame_types(np.asarray(atom_types, dtype=np.int64), nframes)
+        types = host_tensor(atom_types, device=self.device)
         molecular = self.metadata.get("graph_reads_coord")
         external = self.neighbor_list is not None
         if positions is None and (molecular or not external):
-            positions = torch.as_tensor(coords, dtype=torch.float64, device=self.device)
+            positions = host_tensor(coords, dtype=torch.float64, device=self.device)
         box = (
             self._vesin_search.upload_cells(cells, self.device)
             if molecular or not external
@@ -249,17 +249,13 @@ class NeighborSearch:
         )
         if grid is not None:
             dtype = self.ranked_coord_dtype
-            # A reversed query axis has a negative NumPy stride, which
-            # tensors cannot represent even when the axis has length one.
-            if min(grid.strides) < 0:
-                grid = grid.copy()
             return build_bounded_batch(
                 positions.to(dtype),
                 types,
                 box.to(dtype) if box is not None else None,
                 self._rcut,
                 self.metadata["graph_selection_limit"],
-                grid=torch.as_tensor(grid, device=self.device, dtype=dtype),
+                grid=host_tensor(grid, device=self.device, dtype=dtype),
                 query_type=self._ntypes - 1,
                 pair_excl=self.pair_excl,
                 edge_dtype=self._ranked_edge_dtype,
@@ -332,8 +328,8 @@ class NeighborSearch:
         """Build the full neighborhood on the requested device and index layout."""
         nframes = coords.shape[0]
         natoms = atom_types.shape[-1]
-        atom_types = frame_types(atom_types, nframes)
-        atype_t = torch.as_tensor(atom_types, dtype=torch.int64, device=self.device)
+        atom_types = frame_types(np.asarray(atom_types, dtype=np.int64), nframes)
+        atype_t = host_tensor(atom_types, device=self.device)
         graph = self._build_eval_graph(
             coords.reshape(nframes, natoms, 3),
             atom_types,
@@ -344,7 +340,6 @@ class NeighborSearch:
             device_coords=device_coords,
         )
         atype_t = atype_t.reshape(-1)
-        edge_dtype = self.edge_dtype
         if not isinstance(graph, CanonicalGraph):
             # CPU builders return NumPy arrays; device builders return tensors.
             # All graph fields cross the model-device boundary together.
@@ -358,7 +353,7 @@ class NeighborSearch:
                     graph.edge_index, dtype=torch.int64, device=self.device
                 ),
                 edge_vec=torch.as_tensor(
-                    graph.edge_vec, dtype=edge_dtype, device=self.device
+                    graph.edge_vec, dtype=self.edge_dtype, device=self.device
                 ),
                 edge_mask=torch.as_tensor(
                     graph.edge_mask, dtype=torch.bool, device=self.device
@@ -376,9 +371,15 @@ class NeighborSearch:
                 destination_sorted=bool(graph.destination_sorted),
             )
             if canonical:
-                if not graph.destination_sorted:
-                    graph = canonicalize_neighbor_graph(graph, nframes * natoms)
-                graph = canonical_graph_from_neighbor_graph(graph)
+                graph = canonical_graph_for_inference(
+                    graph,
+                    self.builder(nframes),
+                    nframes * natoms,
+                    pair_excl=self.pair_excl,
+                    requires_reciprocal=self.metadata.get(
+                        "canonical_requires_reciprocal", False
+                    ),
+                )
         return graph, atype_t
 
     def builder(self, frames: int) -> str:
@@ -404,105 +405,43 @@ class NeighborSearch:
         device_coords: torch.Tensor | None = None,
     ) -> NeighborGraph | CanonicalGraph:
         """Build a destination-major graph with the requested input ABI."""
-        coord_input = np.ascontiguousarray(coord_input)
-        if box_input is not None:
-            box_input = np.ascontiguousarray(box_input)
         method = self.builder(len(coord_input))
-        pair_excl = self.pair_excl
-        if not atom_types.size and not canonical:
-            # A generic graph has no valid endpoint for a masked storage
-            # slot when the entire batch has zero nodes.
-            empty = np.empty(0, dtype=np.int64)
-            return neighbor_graph_from_ijs(
-                empty,
-                empty,
-                empty.reshape(0, 3),
-                coord_input,
-                None,
-                empty,
-                np.zeros(len(coord_input), dtype=np.int64),
-                layout=GraphLayout(min_edges=0),
-                canonicalize=True,
-            )
-        if method in ("dense", "ase"):
-            return build_neighbor_graph_for_method(
-                method,
-                coord_input,
-                atom_types,
-                box_input,
-                self._rcut,
-                pair_excl,
-                canonicalize=True,
-            )
-
-        target = torch.device("cpu") if method == "cell" else self.device
-        cc = device_coords
-        if cc is None or cc.device != target:
-            cc = torch.as_tensor(coord_input, dtype=torch.float64, device=target)
-        aa = device_types
-        if aa is None or aa.device != target:
-            aa = torch.as_tensor(atom_types, dtype=torch.int64, device=target)
-        search = self._vesin_search if method == "vesin" else None
-        if search is not None:
-            bb = search.upload_cells(box_input, target)
-        elif box_input is not None:
-            bb = torch.as_tensor(box_input, dtype=torch.float64, device=target)
+        target = inference_search_device(method, self.device)
+        if target is not None:
+            coord = device_coords
+            if coord is None or coord.device != target:
+                coord = host_tensor(coord_input, dtype=torch.float64, device=target)
+            types = device_types
+            if types is None or types.device != target:
+                types = host_tensor(atom_types, dtype=torch.int64, device=target)
+            if method == "vesin":
+                box = self._vesin_search.upload_cells(box_input, target)
+            elif box_input is not None:
+                box = host_tensor(box_input, dtype=torch.float64, device=target)
+            else:
+                box = None
         else:
-            bb = None
-        virtual = (atom_types < 0).any()
-        if method == "cell" and len(cc) == 1 and pair_excl is None and not virtual:
-            from deepmd.execution.neighbor.cell_graph_builder import (
-                build_neighbor_graph_fused,
+            # Host and device searches form image displacements in double
+            # precision. Subtracting unsigned coordinates can wrap an edge.
+            coord = np.ascontiguousarray(coord_input, dtype=np.float64)
+            types = atom_types
+            box = (
+                None
+                if box_input is None
+                else np.ascontiguousarray(box_input, dtype=np.float64)
             )
-
-            return build_neighbor_graph_fused(
-                cc.reshape(-1, 3),
-                aa.reshape(-1),
-                bb.reshape(3, 3) if bb is not None else None,
-                self._rcut,
-                edge_dtype=self.edge_dtype,
-            )
-        if search is not None and canonical and pair_excl is None:
-            from deepmd.execution.neighbor.vesin.graph import (
-                build_canonical_graph_vesin,
-            )
-
-            return build_canonical_graph_vesin(
-                cc,
-                bb.reshape(-1, 3, 3) if bb is not None else None,
-                self._rcut,
-                search,
-                node_mask=aa >= 0 if virtual else None,
-                with_source_csr=with_source_csr,
-            )
-        # Ragged compaction must not change the frame offsets of a
-        # rectangular input with virtual slots or excluded pairs.
-        if method == "nv" and pair_excl is None and not virtual:
-            coords = cc.reshape(-1, 3)
-            types = aa.reshape(-1)
-            counts = aa.new_full((aa.shape[0],), aa.shape[1])
-            if not canonical:
-                return build_ragged_neighbor_graph(
-                    "nv", coords, types, counts, bb, self._rcut, None, with_csr=True
-                )
-            from deepmd.execution.neighbor.nvalchemi.ragged import (
-                build_canonical_graph_nv,
-            )
-
-            graph = build_canonical_graph_nv(
-                coords, types, counts, bb, self._rcut, with_source_csr=with_source_csr
-            )
-            if graph is not None:
-                return graph
-        return build_neighbor_graph_for_method(
+        return build_inference_graph(
             method,
-            cc,
-            aa,
-            bb,
+            coord,
+            types,
+            box,
             self._rcut,
-            pair_excl,
-            canonicalize=True,
-            search=search,
+            self.pair_excl,
+            canonical=canonical,
+            with_source_csr=with_source_csr,
+            edge_dtype=self.edge_dtype,
+            has_padding=target is not None and bool((atom_types < 0).any()),
+            search=self._vesin_search,
         )
 
     @cached_property

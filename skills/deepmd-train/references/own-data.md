@@ -26,8 +26,10 @@ cd water
 
 Run the following block from `water`. Replace `data/train` and `data/valid`
 with paths to your systems, absolute or relative to `water`, and set
-`type_map` to your ordered element names. Check `type.raw` against each
-system's `type_map.raw`. Include all elements that occur in either split.
+`type_map` to your ordered element names. For NPY and HDF5, cover every
+name in each `type_map.raw`, including unused entries. Check `type.raw`
+for fixed systems and `real_atom_types.npy` for per-frame types. For
+LMDB, cover every element in the selected frames.
 For DPA4.5 use `quickstart/dpa4.5.json` as the template. For charged
 or open-shell molecules, follow `dp skills read deepmd-data references/molecules.md`
 before training.
@@ -55,20 +57,10 @@ with Path("trial.json").open("x") as stream:
 PY
 ```
 
-The default DPA4 (including DPA4.5) and DPA4C inputs include all eligible
-neighbors inside the cutoff. Training skips the preliminary neighbor-count
-and minimum-distance scan automatically. No `--skip-neighbor-stat` flag
-is needed. The mean cutoff-weighted neighborhood mass and the energy
-reference fit still use training data.
-
-Omit `sel` on DPA4 and DPA4.5. Even `"auto"` and `"auto:1.2"` have no
-effect on their full neighborhoods or the training survey. DPA4C has
-no `sel` setting. Bounded models still check their limits and resolve
-automatic counts as needed. In a mixed run only tasks requiring
-measurements trigger a scan. Each term uses the order of its own
-`type_map`. When restarting a bounded model, `"auto"` reuses the saved
-capacities. Keep explicit counts consistent with the checkpoint.
-To inspect distances independently, read `dp skills read deepmd-data`.
+Both templates include all eligible neighbors within the cutoff.
+Omit `sel`. Training skips the preliminary neighbor scan and still
+uses training data for normalization and energy reference fitting.
+To check distances independently, read `dp skills read deepmd-data`.
 
 The template keeps constant unit weights for energies and forces.
 For energy labels alone, set both `loss.start_pref_f` and
@@ -89,45 +81,59 @@ defer checkpoint selection until you have held-out data.
 ```bash
 DEVICE=cpu dp train trial.json -o trial.out.json
 cat lcurve.out
-cat val.log
 ```
 
-Compare the training and validation summaries with the intended paths,
-numbers of atoms, batches, sampling probabilities and `pbc` flags.
-Inspect `trial.out.json` for the model, labels enabled by the loss,
-optimizer and schedule. Keep the input alongside the resolved settings.
-For a local field reference, run `dp doc-train-input --out-type json_schema`.
+Check the training summary for system paths, atom counts, batches,
+sampling probabilities and `pbc` flags. Inspect `trial.out.json` for
+the model, active losses, optimizer and schedule. Keep the input with
+the resolved settings. For a local field reference, run
+`dp doc-train-input --out-type json_schema`.
 
-- `lcurve.out` should cover steps 1–4. With this input, `_trn` uses the
-  training batch before the update and `_val` uses one sampled validation
-  batch afterward. `numb_btch` controls the number of validation batches
-  per display. A single sampled improvement can reflect an easier frame.
-- `model.ckpt-2.pt` and `model.ckpt-4.pt` preserve the training state.
-  The latest link is `model.ckpt.pt`.
-- `val.log` should cover steps 2 and 4. Read the header for units.
-  For `F:RMSE` the log uses meV/Å, while `rmse_f_val` in the curve uses
-  eV/Å. A missing stress reference can give `nan` in `S` columns even
-  when force validation succeeds.
+Check steps 1–4 in `lcurve.out`. The `_trn` columns report errors on
+the training batch before each update. Confirm that `model.ckpt-2.pt`
+and `model.ckpt-4.pt` exist and `model.ckpt.pt` points to step 4.
 
-Check the entire validation set with the last saved model.
+### With validation data
+
+If you set `training.validation_data`, check the validation summary
+and `_val` columns. This trial samples one validation batch after each
+update. `numb_btch` controls the number of validation batches per
+display. A single improvement can reflect an easier frame. Test the
+last checkpoint on the entire validation split.
+
+For a one-pass comparison omit `filter:N` and `numb_copy` from the
+validation split. `--valid-data` selects the configured paths. The default
+test reads each stored frame once. Full validation uses the retained
+frames and applies NPY and HDF5 copy counts. For weighted samples check
+frame identities and multiplicities, even if the total counts agree.
 
 ```bash
 DEVICE=cpu dp test -m model.ckpt-4.pt --valid-data trial.json -n 0
 ```
 
-For the same frames and precision, multiply the force RMSE in eV/Å by
-1,000 to compare with the step 4 `F_RMSE` in `val.log`. The full-set
-RMSE pools squared residuals over valid components before taking the
-square root. Averaging batch RMSEs can change the answer.
+### With full validation
+
+If you also enabled full validation, inspect `val.log` for steps 2 and 4.
+Compare step 4 with `dp test` using the same frames and precision.
+Multiply energy RMSE per atom in eV/atom by 1,000 for `E_RMSE` in
+meV/atom or force RMSE in eV/Å by 1,000 for `F_RMSE` in meV/Å.
+Check only quantities with labels. With excluded centers, full validation
+normalizes energy by the contributing atom count while `dp test` uses
+all real atoms. Missing stress references can give
+`nan` in `S` columns. Full validation pools squared residuals over
+valid components before taking the square root. Averaging batch RMSEs
+can change the answer.
 
 ## Select by the intended observable
 
 Use `validating` at the top level for single-task energy or spin-energy
 training with `training.zero_stage` below 2. Choose a metric whose
 labels are present and whose start and limit loss weights are both
-positive. `E` and `V` use per-atom energy and virial, `F` uses force
-components, and `S` uses stress, the negative virial divided by cell
-volume. For example, `V:MAE` selects per-atom virial mean absolute error.
+positive. Use `E:RMSE` for energy per atom or `F:RMSE` for ordinary
+force components. Spin models use `FR:RMSE` for real forces and
+`FM:RMSE` for magnetic forces. `V:MAE` selects the mean absolute error
+in virial per atom. `S` uses stress, the negative virial divided by cell
+volume.
 The default metric is `E:MAE`. A symmetric virial loss also needs
 `--symm-virial` when comparing with `dp test`.
 

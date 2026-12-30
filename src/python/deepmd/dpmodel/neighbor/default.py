@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Default neighbor-list builder with dense and cell-list search paths."""
 
-from typing import (
-    TYPE_CHECKING,
-)
-
 import array_api_compat
 
 from deepmd.dpmodel.array_api import (
@@ -26,16 +22,10 @@ from .neighbor_list import (
     NeighborList,
 )
 from .nlist import (
-    apply_pair_exclusion_nlist,
+    _pad_rows,
     build_neighbor_list,
     extend_coordinates,
 )
-
-if TYPE_CHECKING:
-    from deepmd.dpmodel.neighbor.exclusions import (
-        PairExcludeMask,
-    )
-
 
 # Bound row padding to four times the compact edge count; more skewed candidate
 # distributions keep the compact representation to avoid excessive memory use.
@@ -51,19 +41,10 @@ def _select_nearest_padded(
 ) -> Array | None:
     """Select neighbors by sorting independent, padded center rows.
 
-    The compact candidate stream is already grouped by center.  Padding those
-    groups into rows makes the center key implicit, so two row-wise stable sorts
-    implement ``(distance, ext_index)`` ordering instead of three global sorts
-    plus a final scatter.  Highly imbalanced rows can waste substantial memory;
-    return ``None`` in that case so the compact global-sort path remains usable.
-
-    This helper requires eager, concrete candidate counts because the maximum
-    row width controls an allocation.  Callers must retain the compact path for
-    traced namespaces with symbolic data-dependent dimensions.
-
-    ``center`` must be a non-decreasing stream.  The cell-list caller derives it
-    from repeated ordered query IDs and preserves that ordering while filtering;
-    this grouping is what makes the arithmetic row rank collision-free.
+    The non-decreasing center IDs from cell_candidates give a unique rank
+    within each row. Stable row sorts then order by distance and extended
+    index. The widest row determines the allocation, so the row width must
+    be concrete. Return None if padding would use excessive storage.
     """
     xp = array_api_compat.array_namespace(center, neighbor_ext, distance)
     device = array_api_compat.device(center)
@@ -113,22 +94,7 @@ def _select_nearest_padded(
     order = xp.argsort(distance_rows, axis=1, stable=True)
     neighbor_rows = xp_take_along_axis(neighbor_rows, order, axis=1)
 
-    selected_width = min(nsel, max_candidates)
-    nlist = neighbor_rows[:, :selected_width]
-    if selected_width < nsel:
-        nlist = xp.concat(
-            (
-                nlist,
-                xp.full(
-                    (ncenters, nsel - selected_width),
-                    -1,
-                    dtype=xp.int64,
-                    device=device,
-                ),
-            ),
-            axis=1,
-        )
-    return nlist
+    return _pad_rows(neighbor_rows[:, : min(nsel, max_candidates)], nsel)
 
 
 def _supports_padded_selection(coord: Array) -> bool:
@@ -138,22 +104,9 @@ def _supports_padded_selection(coord: Array) -> bool:
     if array_api_compat.is_torch_array(coord):
         import torch
 
-        # torch.export/compile must keep the compact path: converting the maximum
-        # candidate count to ``int`` would specialize an unbacked symbolic value.
-        # Keep unmeasured accelerator implementations on the compact path too.
+        # Padding reads the row width on the host, so tracing uses the compact sort.
         device = array_api_compat.device(coord)
-        is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
-        # Older or reduced PyTorch builds may not expose torch.compiler.  Without
-        # a reliable tracing-state query, keep the dynamic compact path instead
-        # of risking a data-dependent Python allocation during compilation.
-        # Eager CUDA pays one synchronization for the concrete row width, but
-        # measured RTX 5090 builds still favored the bounded row sorts.  Keep
-        # that validated path while compilation and unmeasured devices fall back.
-        return (
-            device.type in ("cpu", "cuda")
-            and is_compiling is not None
-            and not is_compiling()
-        )
+        return device.type in ("cpu", "cuda") and not torch.compiler.is_compiling()
     return False
 
 
@@ -163,13 +116,12 @@ def _build_neighbor_list_cell(
     nloc: int,
     rcut: float,
     nsel: int,
-    pair_excl: "PairExcludeMask | None" = None,
 ) -> Array:
-    """Select by center, distance and extended index before applying exclusions.
+    """Select by center, distance and extended index.
 
     NumPy and eager PyTorch on CPU/CUDA use bounded row-wise sorts when
     padding is economical. Tracing uses a compact global sort to avoid a
-    host-dependent shape. Exclusions leave holes without backfilling.
+    host-dependent shape.
     """
     xp = array_api_compat.array_namespace(coord, atype)
     device = array_api_compat.device(coord)
@@ -180,12 +132,9 @@ def _build_neighbor_list_cell(
     center, neighbor_ext, distance = search.cell_candidates(coord, atype, nloc, rcut)
     ncenters = nframes * nloc
     if _supports_padded_selection(coord):
-        # repeat(arange(query_count), counts) is non-decreasing; integer division
-        # and the ordered ``keep`` gather above preserve that property for center.
         nlist = _select_nearest_padded(center, neighbor_ext, distance, ncenters, nsel)
         if nlist is not None:
-            nlist = xp.reshape(nlist, (nframes, nloc, nsel))
-            return apply_pair_exclusion_nlist(nlist, atype, pair_excl)
+            return xp.reshape(nlist, (nframes, nloc, nsel))
 
     center, neighbor_ext, distance = search.order_by_image(
         center, neighbor_ext, distance
@@ -208,8 +157,7 @@ def _build_neighbor_list_cell(
         slot,
         selected_neighbor + 1,
     )
-    nlist = xp.reshape(nlist - 1, (nframes, nloc, nsel))
-    return apply_pair_exclusion_nlist(nlist, atype, pair_excl)
+    return xp.reshape(nlist - 1, (nframes, nloc, nsel))
 
 
 class DefaultNeighborList(NeighborList):
@@ -223,42 +171,17 @@ class DefaultNeighborList(NeighborList):
     count is linear at constant density.
     """
 
-    def build(
+    def _build(
         self,
         coord: Array,
         atype: Array,
         box: Array | None,
         rcut: float,
         sel: list[int],
-        *,
-        pair_excl: "PairExcludeMask | None" = None,
     ) -> tuple[Array, Array, Array, Array]:
-        """Build extended coordinates and a candidate neighbor list.
+        """Select mixed rows for NeighborList.build by dense or cell search.
 
-        Parameters
-        ----------
-        coord : Array
-            Local coordinates, shape ``(nf, nloc, 3)`` or ``(nf, nloc*3)``.
-        atype : Array
-            Local atom types, shape ``(nf, nloc)``.
-        box : Array or None
-            Simulation cell, shape ``(nf, 3, 3)`` or ``(nf, 9)``; ``None``
-            for non-periodic systems.
-        rcut : float
-            Cutoff radius.
-        sel : list[int]
-            Number of selected neighbors per type.
-        pair_excl : PairExcludeMask or None, optional
-            When provided, excluded type pairs are erased from the returned
-            neighbor list after the dense or cell-list geometric search selects
-            neighbors.  Excluded entries leave holes without backfilling farther
-            atoms.
-
-        Returns
-        -------
-        tuple[Array, Array, Array, Array]
-            ``(extended_coord, extended_atype, nlist, mapping)`` as documented
-            in :meth:`~deepmd.dpmodel.neighbor.neighbor_list.NeighborList.build`.
+        Subsequent exclusions leave vacancies without backfilling.
         """
         nloc = atype.shape[1]
         extended_coord, extended_atype, mapping, _ = extend_coordinates(
@@ -273,7 +196,6 @@ class DefaultNeighborList(NeighborList):
                 nloc,
                 rcut,
                 sum(sel),
-                pair_excl=pair_excl,
             )
         else:
             nlist = build_neighbor_list(
@@ -283,6 +205,5 @@ class DefaultNeighborList(NeighborList):
                 rcut,
                 sel,
                 distinguish_types=False,
-                pair_excl=pair_excl,
             )
         return extended_coord, extended_atype, nlist, mapping

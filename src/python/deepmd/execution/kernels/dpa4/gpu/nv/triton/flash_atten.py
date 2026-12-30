@@ -1,89 +1,19 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # pyright: reportMissingImports=false
 # ruff: noqa: ANN001, ANN202, RUF005
-"""Fused flash-attention edge->node aggregation for the SeZM/DPA4 SO(2) attention.
+"""Destination-segmented SO(2) attention aggregation for mmax = 1.
 
-This module fuses the *entire* value-aggregation of the ``n_atten_head > 0``
-branch of :class:`SO2Convolution` into a single destination-segmented Triton
-kernel, for the shipped ``mmax == 1`` block-diagonal Wigner-D layout with
-``atten_f_mix == atten_v_proj == atten_o_proj == False`` (the deployed DPA4
-checkpoint).
+For channel c = f * Cf + cf, the attention head is h = cf // head_dim.
+One program reduces each destination's edges in CSR order. With l the
+degree of global row d, the inverse rotation and reduction are
 
-Operation
----------
-The eager attention aggregation is (per destination atom ``n``, degree row
-``d`` of the packed ``(l, m)`` layout, hidden channel ``c = f * Cf + cf``)::
+    message[e, d, c] = sum_m Dt[e, d, l^2 + l + m] * x_local[e, f, (l, m), cf]
+    pre_gate[n, d, c] = rescale[d] * sum_{dst[e] = n} alpha[e, f, h] * message[e, d, c]
 
-    out[n, d, c] = gate[n, f, h] * sum_{e: dst[e]=n}
-                       alpha[e, f, h] * rescale[d] * RotBack_e(x_local)[d, c]
-
-with ``h = cf // head_dim`` the attention head of channel ``c`` and
-
-    RotBack_e(x_local)[d, c] = sum_m Dt[e, d, l^2+l+m] * x_local[e, f, (l,m), cf]
-
-the block-diagonal ``local -> global`` rotation (block ``l`` of the transposed
-Wigner-D). ``alpha`` is the destination-wise envelope-gated softmax weight (a
-scalar per ``(edge, focus, head)``) and ``gate`` is the output-side head gate (a
-scalar per ``(node, focus, head)``).
-
-Because the softmax weight ``alpha`` and the output gate ``gate`` are cheap,
-memory-negligible ``(E|N, F, H)`` scalars, only the *heavy* tensor work is fused
-into the kernel: the block-diagonal ``rotate_back`` of the value, the per-edge
-softmax weighting, the inverse-rotation rescale, and the destination-segmented
-reduction. This kernel therefore computes the ungated aggregate
-
-    pre_gate[n, d, c] = rescale[d] * sum_{e: dst[e]=n} alpha[e, f, h] * RotBack_e[d, c]
-
-and the caller applies the node-level ``out = pre_gate * gate`` afterwards (its
-backward is handled by autograd). This "two-step" split (a scalar segmented
-softmax outside, the weighted rotate-back segment reduction fused inside) is
-chosen over folding the online softmax into this kernel because the softmax
-operates on scalar logits with no bandwidth cost, while the backward of the
-fully-flashed variant would have to recompute or save the per-destination
-softmax statistics -- for zero memory benefit. The chosen split keeps the heavy
-kernel *linear* in ``(x_local, Dt, alpha)``, so the hand-written backward is
-exact, saves no forward activation, and stays cheap.
-
-The single fused forward removes the two largest transient edge tensors of the
-eager path -- the rotate-back message ``x_message`` (E, D, C_wide) and the
-``alpha``-weighted value ``weighted_value`` (E, D, C_wide) -- and the
-``index_add`` round trip, which is the source of the end-to-end peak-memory
-reduction.
-
-Forward layout
---------------
-One Triton program per destination node, reducing its edge segment through the
-destination-sorted CSR view the step builds once and every segment consumer
-shares (the traced edge list carries masked padding edges in arbitrary
-destination order, so no sortedness invariant exists at this level): each
-edge's block-diagonal ``rotate_back`` is assembled from the three retained
-orders using per-degree register vectors (every reduced order is read exactly
-once, no redundant gather), weighted by ``alpha``, and accumulated into a
-``DIM``-row register tuple; the rescale is applied once per row at the final
-store.  The contention-free CSR reduction is both faster than a per-edge
-atomic scatter (which serializes on the colliding edges of each atom at
-typical neighbor counts) and deterministic.
-
-Backward layout
----------------
-One Triton program per edge (no cross-edge accumulation, hence no atomics): it
-reloads ``grad_pre_gate`` at the edge's destination, recomputes ``rotate_back``
-from ``x_local`` and ``Dt``, and emits the exact per-edge gradients w.r.t.
-``x_local`` (E, F, D_m, Cf), ``Dt`` (E, D, D; structural block-diagonal
-non-zeros only, matching the shipped rotation kernels) and ``alpha`` (E, F, H).
-
-Registration
-------------
-Forward and backward are functional ``torch.library.triton_op`` instances
-(``mutates_args=()``) with registered fake kernels and an autograd formula whose
-backward is itself a ``triton_op``. ``triton_op`` + ``wrap_triton`` (rather than
-an opaque ``custom_op``) lets Inductor see through to the Triton kernels and bake
-the cubins into the SeZM ``.pt2``, so the force graph
-(``autograd.grad(energy, edge_vec)``) traces under ``make_fx`` and runs inside
-the LAMMPS C++ runtime with no Python op registration. ``row_ptr`` / ``dst`` are
-integer topology derived from the neighbor list (never the coordinates), so they
-carry no gradient; ``rescale`` is a constant buffer and is likewise not
-differentiated.
+The aggregate is trilinear in x_local, Dt and alpha. The caller computes
+the softmax and applies the output gate. The backward gathers the node
+cotangent for each edge and recomputes the inverse rotation, using a
+single-edge or tiled schedule.
 """
 
 from __future__ import (
@@ -99,44 +29,38 @@ from torch.library import (
 )
 
 from . import (
+    TRITON_AVAILABLE,
+    has_no_edges,
     supports_tensor,
+    tile_width,
 )
 from .indexing import (
     build_m_major_index,
 )
 from .second_order import (
     accumulate,
+    trilinear_substitutions,
+)
+from .so2_rotation import (
+    _rotate_back_bwd_eager,
+    rotate_back_reference,
 )
 from .tile_configs import (
     flash_bwd_block_config,
     flash_bwd_edge_config,
 )
 from .wigner_packed import (
-    dense_transposed_to_packed,
-    packed_to_dense_transposed,
+    dense_to_packed,
+    packed_to_dense,
+    wigner_strides,
 )
 
 __all__ = [
-    "FLASH_ATTEN_TRITON_AVAILABLE",
     "flash_atten_aggregate",
     "flash_atten_aggregate_reference",
 ]
 
-try:
-    import triton
-    import triton.language as tl
 
-    FLASH_ATTEN_TRITON_AVAILABLE = True
-except ImportError:  # pragma: no cover - exercised only without triton
-    FLASH_ATTEN_TRITON_AVAILABLE = False
-
-
-# ======================================================================
-# CSR row-pointer + per-row degree-map construction (integer, gradient-free)
-# ======================================================================
-# ======================================================================
-# Eager reference / fallback implementation
-# ======================================================================
 def flash_atten_aggregate_reference(
     x_local: Tensor,
     wigner_dt: Tensor,
@@ -155,8 +79,8 @@ def flash_atten_aggregate_reference(
         Per-focus SO(2) features with shape ``(E, F, D_m, Cf)`` in the m-major
         ``mmax == 1`` reduced layout, ``D_m = 3 * lmax + 1``.
     wigner_dt : Tensor
-        Transposed block-diagonal Wigner-D with shape ``(E, D, D)``,
-        ``D = (lmax + 1) ** 2``.
+        Transposed Wigner matrix with shape (E, D, D) or packed runs with
+        shape (E, 3 * D - 2), where D = (lmax + 1) ** 2.
     rescale : Tensor
         Inverse-rotation degree rescale aligned with the packed layout, ``(D,)``.
     alpha : Tensor
@@ -178,18 +102,17 @@ def flash_atten_aggregate_reference(
     """
     n_edge, n_focus, reduced_dim, focus_dim = x_local.shape
     if wigner_dt.dim() == 2:
-        wigner_dt = packed_to_dense_transposed(wigner_dt, int(lmax))
+        wigner_dt = packed_to_dense(wigner_dt, int(lmax), transposed=True)
     dim = (int(lmax) + 1) ** 2
     c_wide = n_focus * focus_dim
     head_dim = focus_dim // int(n_head)
     coeff = build_m_major_index(int(lmax), 1, device=x_local.device)
 
     xl_std = x_local.transpose(1, 2).reshape(n_edge, reduced_dim, c_wide)
-    dt_from_m = wigner_dt[:, :dim, :dim].index_select(2, coeff)  # (E, D, D_m)
     # Cast the constant fp64 ``rescale`` to the feature dtype so the reduction
     # stays in the caller's compute precision (no-op for fp64).
     resc = rescale.view(1, dim, 1).to(x_local.dtype)
-    rb = torch.bmm(dt_from_m, xl_std) * resc  # (E, D, C_wide)
+    rb = rotate_back_reference(xl_std, wigner_dt, coeff, dim) * resc  # (E, D, C_wide)
     # alpha (E, F, H) -> per-channel weight (E, C_wide) with c = f*Cf + h*head_dim + ch
     alpha_full = alpha.repeat_interleave(head_dim, dim=2).reshape(n_edge, c_wide)
     weighted = rb * alpha_full[:, None, :]
@@ -210,17 +133,15 @@ def _flash_atten_backward_reference(
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Closed-form eager backward of :func:`flash_atten_aggregate_reference`.
 
-    A closed form (not a nested ``autograd.grad``) is required because the
-    backward operator carries no autograd formula and is dispatched under
-    ``_AutoDispatchBelowAutograd`` when the SeZM ``.pt2`` force graph is replayed
-    under :func:`torch.no_grad`, matching the discipline in ``radial_mix.py``.
+    The analytic backward also runs when a frozen force graph is replayed
+    under torch.no_grad.
 
     Returns ``(grad_x_local, grad_wigner, grad_alpha)``.
     """
     n_edge, n_focus, reduced_dim, focus_dim = x_local.shape
     packed = wigner_dt.dim() == 2
     if packed:
-        wigner_dt = packed_to_dense_transposed(wigner_dt, int(lmax))
+        wigner_dt = packed_to_dense(wigner_dt, int(lmax), transposed=True)
     dim = (int(lmax) + 1) ** 2
     c_wide = n_focus * focus_dim
     head_dim = focus_dim // int(n_head)
@@ -244,46 +165,43 @@ def _flash_atten_backward_reference(
 
     # grad w.r.t. the rotate-back message, then split into x_local and Dt grads.
     grad_rb_pre = grad_weighted * alpha_full[:, None, :] * resc  # (E, D, C_wide)
-    grad_xl_std = torch.bmm(dt_from_m.transpose(1, 2), grad_rb_pre)  # (E, D_m, C_wide)
+    grad_xl_std, grad_wigner = _rotate_back_bwd_eager(
+        grad_rb_pre, xl_std, wigner_dt, coeff, dim, columns=dt_from_m
+    )
     grad_x_local = grad_xl_std.reshape(
         n_edge, reduced_dim, n_focus, focus_dim
     ).transpose(1, 2)  # (E, F, D_m, Cf)
 
-    grad_dt_from_m = torch.bmm(grad_rb_pre, xl_std.transpose(1, 2))  # (E, D, D_m)
-    grad_block = wigner_dt.new_zeros(n_edge, dim, dim)
-    grad_block.index_copy_(2, coeff, grad_dt_from_m)
-    grad_wigner = torch.zeros_like(wigner_dt)
-    grad_wigner[:, :dim, :dim] = grad_block
     if packed:
-        grad_wigner = dense_transposed_to_packed(grad_wigner, int(lmax))
+        grad_wigner = dense_to_packed(grad_wigner, int(lmax), transposed=True)
     return grad_x_local.contiguous(), grad_wigner, grad_alpha
 
 
 # ======================================================================
 # Triton kernels (mmax == 1; LMAX / layout are constexpr; channels vectorized)
 # ======================================================================
-if FLASH_ATTEN_TRITON_AVAILABLE:
+if TRITON_AVAILABLE:
+    import triton
+    import triton.language as tl
 
     @triton.jit
     def _rotation_entry_offset(
-        output_row,
-        input_row,
-        packed_index,
+        row,
+        center,
         row_stride,
         column_stride,
+        DIM: tl.constexpr,
+        ORDER: tl.constexpr,
         PACKED: tl.constexpr,
     ):
-        """Map a structural Wigner entry to dense or packed storage.
-
-        The packing rule is documented in :mod:`.wigner_packed`. The copy in
-        :mod:`.so2_value_path` must stay identical: Triton resolves a kernel's
-        globals from its own module, and Inductor rebuilds that namespace when
-        it precompiles a kernel for a frozen archive, so neither module can
-        import the other's helper.
-        """
+        """Address a dense inverse rotation column or a packed Wigner band."""
         if PACKED:
-            return packed_index * column_stride
-        return output_row * row_stride + input_row * column_stride
+            if ORDER == -1:
+                return (DIM + row - 1) * column_stride
+            if ORDER == 1:
+                return (2 * DIM + row - 2) * column_stride
+            return row * column_stride
+        return row * row_stride + (center + ORDER) * column_stride
 
     # The segmented forward carries a DIM-row register accumulator per
     # program, so low warp counts dominate; higher counts only pay off for
@@ -313,7 +231,6 @@ if FLASH_ATTEN_TRITON_AVAILABLE:
         order_ptr,
         row_ptr_ptr,
         out_ptr,
-        n_node,
         C_wide,
         xl_se,
         xl_sf,
@@ -396,25 +313,15 @@ if FLASH_ATTEN_TRITON_AVAILABLE:
                 for j in tl.static_range(0, 2 * l + 1):
                     d = base + j  # full packed output row
                     offset0 = _rotation_entry_offset(
-                        d, r0, base + j, dt_sr, dt_sk, PACKED
+                        d, r0, dt_sr, dt_sk, DIM, 0, PACKED
                     )
                     rb = tl.load(dt_ptr + edge * dt_se + offset0).to(tl.float32) * xl0
                     if l >= 1:
                         offset_m = _rotation_entry_offset(
-                            d,
-                            r0 - 1,
-                            DIM + base - 1 + j,
-                            dt_sr,
-                            dt_sk,
-                            PACKED,
+                            d, r0, dt_sr, dt_sk, DIM, -1, PACKED
                         )
                         offset_p = _rotation_entry_offset(
-                            d,
-                            r0 + 1,
-                            2 * DIM + base - 2 + j,
-                            dt_sr,
-                            dt_sk,
-                            PACKED,
+                            d, r0, dt_sr, dt_sk, DIM, 1, PACKED
                         )
                         rb += (
                             tl.load(dt_ptr + edge * dt_se + offset_m).to(tl.float32)
@@ -449,7 +356,6 @@ if FLASH_ATTEN_TRITON_AVAILABLE:
         gxl_ptr,
         gdt_ptr,
         gw_ptr,
-        n_edge,
         C_wide,
         gp_sn,
         gp_sd,
@@ -529,9 +435,9 @@ if FLASH_ATTEN_TRITON_AVAILABLE:
                 gxlp = tl.zeros((BLOCK_C,), dtype=tl.float32)
             for j in tl.static_range(0, 2 * l + 1):
                 d = base + j
-                offset0 = _rotation_entry_offset(d, r0, base + j, dt_sr, dt_sk, PACKED)
+                offset0 = _rotation_entry_offset(d, r0, dt_sr, dt_sk, DIM, 0, PACKED)
                 grad_offset0 = _rotation_entry_offset(
-                    d, r0, base + j, gdt_sr, gdt_sk, PACKED
+                    d, r0, gdt_sr, gdt_sk, DIM, 0, PACKED
                 )
                 resc = tl.load(resc_ptr + d).to(tl.float32)
                 gpr = (
@@ -552,36 +458,16 @@ if FLASH_ATTEN_TRITON_AVAILABLE:
                 )
                 if l >= 1:
                     offset_m = _rotation_entry_offset(
-                        d,
-                        r0 - 1,
-                        DIM + base - 1 + j,
-                        dt_sr,
-                        dt_sk,
-                        PACKED,
+                        d, r0, dt_sr, dt_sk, DIM, -1, PACKED
                     )
                     offset_p = _rotation_entry_offset(
-                        d,
-                        r0 + 1,
-                        2 * DIM + base - 2 + j,
-                        dt_sr,
-                        dt_sk,
-                        PACKED,
+                        d, r0, dt_sr, dt_sk, DIM, 1, PACKED
                     )
                     grad_offset_m = _rotation_entry_offset(
-                        d,
-                        r0 - 1,
-                        DIM + base - 1 + j,
-                        gdt_sr,
-                        gdt_sk,
-                        PACKED,
+                        d, r0, gdt_sr, gdt_sk, DIM, -1, PACKED
                     )
                     grad_offset_p = _rotation_entry_offset(
-                        d,
-                        r0 + 1,
-                        2 * DIM + base - 2 + j,
-                        gdt_sr,
-                        gdt_sk,
-                        PACKED,
+                        d, r0, gdt_sr, gdt_sk, DIM, 1, PACKED
                     )
                     wm = tl.load(dt_ptr + edge * dt_se + offset_m).to(tl.float32)
                     wp = tl.load(dt_ptr + edge * dt_se + offset_p).to(tl.float32)
@@ -797,7 +683,6 @@ if FLASH_ATTEN_TRITON_AVAILABLE:
         order_ptr,
         row_ptr_ptr,
         out_ptr,
-        n_node,
         C_wide,
         xl_se,
         xl_sf,
@@ -913,46 +798,26 @@ if FLASH_ATTEN_TRITON_AVAILABLE:
                 for j in tl.static_range(0, 2 * l + 1):
                     d = base + j
                     offset0 = _rotation_entry_offset(
-                        d, r0, base + j, dt_sr, dt_sk, PACKED
+                        d, r0, dt_sr, dt_sk, DIM, 0, PACKED
                     )
                     h_offset0 = _rotation_entry_offset(
-                        d, r0, base + j, hdt_sr, hdt_sk, PACKED
+                        d, r0, hdt_sr, hdt_sk, DIM, 0, PACKED
                     )
                     dt0 = tl.load(dt_ptr + edge * dt_se + offset0).to(tl.float32)
                     hdt0 = tl.load(hdt_ptr + edge * hdt_se + h_offset0).to(tl.float32)
                     rb = dt0 * v0 + hdt0 * u0
                     if l >= 1:
                         offset_m = _rotation_entry_offset(
-                            d,
-                            r0 - 1,
-                            DIM + base - 1 + j,
-                            dt_sr,
-                            dt_sk,
-                            PACKED,
+                            d, r0, dt_sr, dt_sk, DIM, -1, PACKED
                         )
                         offset_p = _rotation_entry_offset(
-                            d,
-                            r0 + 1,
-                            2 * DIM + base - 2 + j,
-                            dt_sr,
-                            dt_sk,
-                            PACKED,
+                            d, r0, dt_sr, dt_sk, DIM, 1, PACKED
                         )
                         h_offset_m = _rotation_entry_offset(
-                            d,
-                            r0 - 1,
-                            DIM + base - 1 + j,
-                            hdt_sr,
-                            hdt_sk,
-                            PACKED,
+                            d, r0, hdt_sr, hdt_sk, DIM, -1, PACKED
                         )
                         h_offset_p = _rotation_entry_offset(
-                            d,
-                            r0 + 1,
-                            2 * DIM + base - 2 + j,
-                            hdt_sr,
-                            hdt_sk,
-                            PACKED,
+                            d, r0, hdt_sr, hdt_sk, DIM, 1, PACKED
                         )
                         dtm = tl.load(dt_ptr + edge * dt_se + offset_m).to(tl.float32)
                         dtp = tl.load(dt_ptr + edge * dt_se + offset_p).to(tl.float32)
@@ -989,7 +854,6 @@ if FLASH_ATTEN_TRITON_AVAILABLE:
         dxl_ptr,
         ddt_ptr,
         dw_ptr,
-        n_edge,
         C_wide,
         gp_sn,
         gp_sd,
@@ -1104,12 +968,12 @@ if FLASH_ATTEN_TRITON_AVAILABLE:
                 dxlp = tl.zeros((BLOCK_C,), dtype=tl.float32)
             for j in tl.static_range(0, 2 * l + 1):
                 d = base + j
-                offset0 = _rotation_entry_offset(d, r0, base + j, dt_sr, dt_sk, PACKED)
+                offset0 = _rotation_entry_offset(d, r0, dt_sr, dt_sk, DIM, 0, PACKED)
                 h_offset0 = _rotation_entry_offset(
-                    d, r0, base + j, hdt_sr, hdt_sk, PACKED
+                    d, r0, hdt_sr, hdt_sk, DIM, 0, PACKED
                 )
                 d_offset0 = _rotation_entry_offset(
-                    d, r0, base + j, ddt_sr, ddt_sk, PACKED
+                    d, r0, ddt_sr, ddt_sk, DIM, 0, PACKED
                 )
                 resc = tl.load(resc_ptr + d).to(tl.float32)
                 gpr = (
@@ -1132,52 +996,22 @@ if FLASH_ATTEN_TRITON_AVAILABLE:
                 rb_mix = dt0 * hx0 + hdt0 * xl0
                 if l >= 1:
                     offset_m = _rotation_entry_offset(
-                        d,
-                        r0 - 1,
-                        DIM + base - 1 + j,
-                        dt_sr,
-                        dt_sk,
-                        PACKED,
+                        d, r0, dt_sr, dt_sk, DIM, -1, PACKED
                     )
                     offset_p = _rotation_entry_offset(
-                        d,
-                        r0 + 1,
-                        2 * DIM + base - 2 + j,
-                        dt_sr,
-                        dt_sk,
-                        PACKED,
+                        d, r0, dt_sr, dt_sk, DIM, 1, PACKED
                     )
                     h_offset_m = _rotation_entry_offset(
-                        d,
-                        r0 - 1,
-                        DIM + base - 1 + j,
-                        hdt_sr,
-                        hdt_sk,
-                        PACKED,
+                        d, r0, hdt_sr, hdt_sk, DIM, -1, PACKED
                     )
                     h_offset_p = _rotation_entry_offset(
-                        d,
-                        r0 + 1,
-                        2 * DIM + base - 2 + j,
-                        hdt_sr,
-                        hdt_sk,
-                        PACKED,
+                        d, r0, hdt_sr, hdt_sk, DIM, 1, PACKED
                     )
                     d_offset_m = _rotation_entry_offset(
-                        d,
-                        r0 - 1,
-                        DIM + base - 1 + j,
-                        ddt_sr,
-                        ddt_sk,
-                        PACKED,
+                        d, r0, ddt_sr, ddt_sk, DIM, -1, PACKED
                     )
                     d_offset_p = _rotation_entry_offset(
-                        d,
-                        r0 + 1,
-                        2 * DIM + base - 2 + j,
-                        ddt_sr,
-                        ddt_sk,
-                        PACKED,
+                        d, r0, ddt_sr, ddt_sk, DIM, 1, PACKED
                     )
                     dtm = tl.load(dt_ptr + edge * dt_se + offset_m).to(tl.float32)
                     dtp = tl.load(dt_ptr + edge * dt_se + offset_p).to(tl.float32)
@@ -1229,34 +1063,6 @@ if FLASH_ATTEN_TRITON_AVAILABLE:
 # ======================================================================
 # Tile helper + zero-edge guard
 # ======================================================================
-def _tile_channels(channels: int) -> int:
-    """Smallest power-of-two channel tile of at least 16 covering ``channels``."""
-    tile = 16
-    while tile < int(channels):
-        tile *= 2
-    return tile
-
-
-def _has_no_edges(n_edge) -> bool:
-    """Return true only for a concrete zero-edge call (SymInt-safe guard)."""
-    return type(n_edge) is int and n_edge == 0
-
-
-def _rotation_strides(rotation: Tensor) -> tuple[bool, int, int, int]:
-    """Return the storage mode and strides for dense or packed rotations."""
-    if rotation.dim() == 2:
-        return True, rotation.stride(0), 0, rotation.stride(1)
-    if rotation.dim() == 3:
-        return False, rotation.stride(0), rotation.stride(1), rotation.stride(2)
-    raise ValueError(
-        "rotation must have shape (E, D, D) or (E, 3 * D - 2), "
-        f"got rank {rotation.dim()}"
-    )
-
-
-# ======================================================================
-# Triton launch wrappers
-# ======================================================================
 def _launch_forward(
     x_local: Tensor,
     wigner_dt: Tensor,
@@ -1271,11 +1077,11 @@ def _launch_forward(
     n_edge, n_focus, _reduced_dim, focus_dim = x_local.shape
     dim = (int(lmax) + 1) ** 2
     c_wide = n_focus * focus_dim
-    packed, dt_se, dt_sr, dt_sk = _rotation_strides(wigner_dt)
+    packed, dt_se, dt_sr, dt_sk = wigner_strides(wigner_dt)
     # The segment reduction accumulates in float32 registers regardless of
     # the input precision and writes each output row exactly once.
     out = torch.empty(n_nodes, dim, c_wide, dtype=torch.float32, device=x_local.device)
-    if _has_no_edges(n_edge):
+    if has_no_edges(n_edge):
         return out.zero_().to(x_local.dtype)
     wrap_triton(_flash_fwd_kernel)[(n_nodes,)](
         x_local,
@@ -1285,7 +1091,6 @@ def _launch_forward(
         order,
         row_ptr,
         out,
-        n_nodes,
         c_wide,
         x_local.stride(0),
         x_local.stride(1),
@@ -1303,7 +1108,7 @@ def _launch_forward(
         LMAX=int(lmax),
         CF=focus_dim,
         HEAD_DIM=focus_dim // int(n_head),
-        BLOCK_C=_tile_channels(c_wide),
+        BLOCK_C=tile_width(c_wide),
         PACKED=packed,
     )
     return out.to(x_local.dtype)
@@ -1318,20 +1123,20 @@ def _launch_backward(
     dst: Tensor,
     lmax: int,
     n_head: int,
+    *,
+    block_cfg: tuple[int, int, int] | None = None,
+    edge_cfg: tuple[int, int] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
+    """Launch the selected block or edge tile, defaulting to edge autotuning."""
     n_edge, n_focus, _reduced_dim, focus_dim = x_local.shape
     c_wide = n_focus * focus_dim
     grad_x_local = torch.empty_like(x_local)
     grad_wigner = torch.zeros_like(wigner_dt, memory_format=torch.contiguous_format)
     grad_alpha = torch.empty_like(alpha)
-    packed, dt_se, dt_sr, dt_sk = _rotation_strides(wigner_dt)
-    _, gdt_se, gdt_sr, gdt_sk = _rotation_strides(grad_wigner)
-    if _has_no_edges(n_edge):
+    packed, dt_se, dt_sr, dt_sk = wigner_strides(wigner_dt)
+    _, gdt_se, gdt_sr, gdt_sk = wigner_strides(grad_wigner)
+    if has_no_edges(n_edge):
         return grad_x_local, grad_wigner, grad_alpha
-    # The edge-block schedule engages on swept-and-winning (C_wide, lmax)
-    # keys; every other shape keeps the per-edge kernel.  The branch resolves
-    # at trace time, so exactly one kernel reaches the compiled graph.
-    block_cfg = None if packed else flash_bwd_block_config(int(c_wide), int(lmax))
     if block_cfg is not None:
         block_e, warps, stages = block_cfg
         wrap_triton(_flash_bwd_block_kernel)[(triton.cdiv(n_edge, block_e),)](
@@ -1372,7 +1177,6 @@ def _launch_backward(
             num_stages=stages,
         )
         return grad_x_local, grad_wigner, grad_alpha
-    edge_cfg = flash_bwd_edge_config(int(c_wide), int(lmax))
     edge_kernel = _flash_bwd_kernel if edge_cfg is None else _flash_bwd_kernel.fn
     edge_launch = wrap_triton(edge_kernel)[(n_edge,)]
     edge_kwargs = (
@@ -1393,7 +1197,6 @@ def _launch_backward(
         grad_x_local,
         grad_wigner,
         grad_alpha,
-        n_edge,
         c_wide,
         grad_pre_gate.stride(0),
         grad_pre_gate.stride(1),
@@ -1423,7 +1226,7 @@ def _launch_backward(
         HEAD_DIM=focus_dim // int(n_head),
         NFOCUS=n_focus,
         NHEAD=int(n_head),
-        BLOCK_C=_tile_channels(c_wide),
+        BLOCK_C=tile_width(c_wide),
         PACKED=packed,
         **edge_kwargs,
     )
@@ -1506,6 +1309,9 @@ def _backward_impl(
     # matches the stock ``rotate_back_block_so2`` backward layout (see the
     # forward note); only ``grad_pre_gate`` is made contiguous for coalesced
     # gather reads.
+    width = int(x_local.shape[1] * x_local.shape[3])
+    block = None if wigner_dt.ndim == 2 else flash_bwd_block_config(width, int(lmax))
+    edge = flash_bwd_edge_config(width, int(lmax)) if block is None else None
     return _launch_backward(
         grad_pre_gate.contiguous(),
         x_local,
@@ -1515,7 +1321,72 @@ def _backward_impl(
         dst.contiguous(),
         int(lmax),
         int(n_head),
+        block_cfg=block,
+        edge_cfg=edge,
     )
+
+
+def _gather_terms(
+    x: Tensor,
+    wigner: Tensor,
+    alpha: Tensor,
+    h_x: Tensor | None,
+    h_wigner: Tensor | None,
+    h_alpha: Tensor | None,
+    rescale: Tensor,
+    order: Tensor,
+    row_ptr: Tensor,
+    dst: Tensor,
+    lmax: int,
+    n_head: int,
+) -> Tensor | None:
+    """Sum forward substitutions for the output cotangent."""
+    result = None
+    for _, features, matrix, scale in trilinear_substitutions(
+        x, wigner, alpha, h_x, h_wigner, h_alpha
+    ):
+        term = _flash_op(
+            features, matrix, rescale, scale, order, row_ptr, dst, lmax, n_head
+        )
+        result = accumulate(result, term)
+    return result
+
+
+def _edge_terms(
+    grad_out: Tensor,
+    x: Tensor,
+    wigner: Tensor,
+    alpha: Tensor,
+    h_x: Tensor | None,
+    h_wigner: Tensor | None,
+    h_alpha: Tensor | None,
+    rescale: Tensor,
+    dst: Tensor,
+    lmax: int,
+    n_head: int,
+    *,
+    csr: tuple[Tensor, Tensor] | None = None,
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
+    """Differentiate each substitution with respect to the other two inputs."""
+    grad_x = grad_wigner = grad_alpha = None
+    for replaced, features, matrix, scale in trilinear_substitutions(
+        x, wigner, alpha, h_x, h_wigner, h_alpha
+    ):
+        if csr is None:
+            terms = _flash_atten_backward_reference(
+                grad_out, features, matrix, rescale, scale, dst, lmax, n_head
+            )
+        else:
+            terms = _flash_bwd_op(
+                grad_out, features, matrix, rescale, scale, *csr, dst, lmax, n_head
+            )
+        if replaced != 0:
+            grad_x = accumulate(grad_x, terms[0])
+        if replaced != 1:
+            grad_wigner = accumulate(grad_wigner, terms[1])
+        if replaced != 2:
+            grad_alpha = accumulate(grad_alpha, terms[2])
+    return grad_x, grad_wigner, grad_alpha
 
 
 def _second_order_gather_impl(
@@ -1534,35 +1405,30 @@ def _second_order_gather_impl(
 ) -> Tensor:
     """Output-cotangent term of the second order in one CSR pass."""
     if not supports_tensor(x_local):
-        n_node = row_ptr.shape[0] - 1
-        return (
-            flash_atten_aggregate_reference(
-                h_x, wigner_dt, rescale, alpha, dst, n_node, int(lmax), int(n_head)
-            )
-            + flash_atten_aggregate_reference(
-                x_local, h_wigner, rescale, alpha, dst, n_node, int(lmax), int(n_head)
-            )
-            + flash_atten_aggregate_reference(
-                x_local,
-                wigner_dt,
-                rescale,
-                h_alpha,
-                dst,
-                n_node,
-                int(lmax),
-                int(n_head),
-            )
+        return _gather_terms(
+            x_local,
+            wigner_dt,
+            alpha,
+            h_x,
+            h_wigner,
+            h_alpha,
+            rescale,
+            order,
+            row_ptr,
+            dst,
+            lmax,
+            n_head,
         )
     n_node = row_ptr.shape[0] - 1
     n_focus, focus_dim = x_local.shape[1], x_local.shape[3]
     c_wide = n_focus * focus_dim
     dim = (int(lmax) + 1) ** 2
-    packed, dt_se, dt_sr, dt_sk = _rotation_strides(wigner_dt)
-    h_packed, hdt_se, hdt_sr, hdt_sk = _rotation_strides(h_wigner)
+    packed, dt_se, dt_sr, dt_sk = wigner_strides(wigner_dt)
+    h_packed, hdt_se, hdt_sr, hdt_sk = wigner_strides(h_wigner)
     if h_packed != packed:
         raise ValueError("rotation and its cotangent must use the same storage layout")
     out = x_local.new_empty(n_node, dim, c_wide)
-    if _has_no_edges(x_local.shape[0]):
+    if has_no_edges(x_local.shape[0]):
         return out.zero_()
     alpha = alpha.contiguous()
     h_alpha = h_alpha.contiguous()
@@ -1578,7 +1444,6 @@ def _second_order_gather_impl(
         order.contiguous(),
         row_ptr.contiguous(),
         out,
-        n_node,
         c_wide,
         x_local.stride(0),
         x_local.stride(1),
@@ -1606,7 +1471,7 @@ def _second_order_gather_impl(
         LMAX=int(lmax),
         CF=focus_dim,
         HEAD_DIM=focus_dim // int(n_head),
-        BLOCK_C=_tile_channels(c_wide),
+        BLOCK_C=tile_width(c_wide),
         PACKED=packed,
     )
     return out
@@ -1627,30 +1492,19 @@ def _second_order_edge_impl(
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Edge-side terms of the second order in one pass over the non-zeros."""
     if not supports_tensor(x_local):
-        gx_w, _, ga_w = _flash_atten_backward_reference(
-            grad_pre_gate,
-            x_local,
-            h_wigner,
-            rescale,
-            alpha,
-            dst,
-            int(lmax),
-            int(n_head),
-        )
-        gx_a, gdt_a, _ = _flash_atten_backward_reference(
+        return _edge_terms(
             grad_pre_gate,
             x_local,
             wigner_dt,
-            rescale,
+            alpha,
+            h_x,
+            h_wigner,
             h_alpha,
+            rescale,
             dst,
-            int(lmax),
-            int(n_head),
+            lmax,
+            n_head,
         )
-        _, gdt_x, ga_x = _flash_atten_backward_reference(
-            grad_pre_gate, h_x, wigner_dt, rescale, alpha, dst, int(lmax), int(n_head)
-        )
-        return gx_w + gx_a, gdt_a + gdt_x, ga_w + ga_x
     n_edge = x_local.shape[0]
     n_focus, focus_dim = x_local.shape[1], x_local.shape[3]
     c_wide = n_focus * focus_dim
@@ -1658,13 +1512,13 @@ def _second_order_edge_impl(
     # The kernel writes only the structural non-zeros (three columns per
     # degree block), so the Wigner gradient must start from zeros.
     d_dt = torch.zeros_like(wigner_dt, memory_format=torch.contiguous_format)
-    d_alpha = torch.empty_like(alpha)
-    packed, dt_se, dt_sr, dt_sk = _rotation_strides(wigner_dt)
-    h_packed, hdt_se, hdt_sr, hdt_sk = _rotation_strides(h_wigner)
-    d_packed, ddt_se, ddt_sr, ddt_sk = _rotation_strides(d_dt)
+    d_alpha = alpha.new_empty(alpha.shape)
+    packed, dt_se, dt_sr, dt_sk = wigner_strides(wigner_dt)
+    h_packed, hdt_se, hdt_sr, hdt_sk = wigner_strides(h_wigner)
+    d_packed, ddt_se, ddt_sr, ddt_sk = wigner_strides(d_dt)
     if h_packed != packed or d_packed != packed:
         raise ValueError("rotation tensors must use the same storage layout")
-    if _has_no_edges(n_edge):
+    if has_no_edges(n_edge):
         return d_x, d_dt, d_alpha
     grad_pre_gate = grad_pre_gate.contiguous()
     alpha = alpha.contiguous()
@@ -1683,7 +1537,6 @@ def _second_order_edge_impl(
         d_x,
         d_dt,
         d_alpha,
-        n_edge,
         c_wide,
         grad_pre_gate.stride(0),
         grad_pre_gate.stride(1),
@@ -1723,7 +1576,7 @@ def _second_order_edge_impl(
         HEAD_DIM=focus_dim // int(n_head),
         NFOCUS=n_focus,
         NHEAD=int(n_head),
-        BLOCK_C=_tile_channels(c_wide),
+        BLOCK_C=tile_width(c_wide),
         PACKED=packed,
     )
     return d_x, d_dt, d_alpha
@@ -1769,6 +1622,23 @@ def _(
     return x_local.new_empty(row_ptr.shape[0] - 1, dim, n_focus * focus_dim)
 
 
+def _backward_layout(
+    x_local: Tensor, wigner_dt: Tensor, alpha: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Match the gradient layouts of the tiled and eager implementations."""
+    if supports_tensor(x_local):
+        return (
+            torch.empty_like(x_local),
+            wigner_dt.new_empty(wigner_dt.shape),
+            alpha.new_empty(alpha.shape),
+        )
+    return (
+        x_local.new_empty(x_local.shape),
+        torch.empty_like(wigner_dt),
+        alpha.new_empty(alpha.shape),
+    )
+
+
 @_flash_2nd_edge_op.register_fake
 def _(
     grad_pre_gate,
@@ -1783,11 +1653,7 @@ def _(
     lmax,
     n_head,
 ):
-    return (
-        torch.empty_like(x_local),
-        torch.empty_like(wigner_dt),
-        torch.empty_like(alpha),
-    )
+    return _backward_layout(x_local, wigner_dt, alpha)
 
 
 @_flash_op.register_fake
@@ -1804,11 +1670,7 @@ def _(x_local, wigner_dt, rescale, alpha, order, row_ptr, dst, lmax, n_head):
 def _(
     grad_pre_gate, x_local, wigner_dt, rescale, alpha, order, row_ptr, dst, lmax, n_head
 ):
-    return (
-        torch.empty_like(x_local),
-        torch.empty_like(wigner_dt),
-        torch.empty_like(alpha),
-    )
+    return _backward_layout(x_local, wigner_dt, alpha)
 
 
 def _setup_context(ctx, inputs, output):
@@ -1864,7 +1726,10 @@ def _bwd_backward(ctx, grad_grad_x_local, grad_grad_wigner, grad_grad_alpha):
     Substituting all three cotangents in one backward call would create cross
     terms, because each component of the backward still depends on two of the
     three operands. Each call therefore substitutes exactly one cotangent and
-    contributes the two components that actually see it.
+    contributes the two components that actually see it. On supported
+    Triton inputs with all three cotangents, one edge pass combines the
+    substitutions. A gather pass runs only when the output cotangent
+    requires a gradient.
     """
     grad_out, x_local, wigner, rescale, alpha, order, row_ptr, dst = ctx.saved_tensors
     lmax, n_head = ctx.lmax, ctx.n_head
@@ -1919,42 +1784,36 @@ def _bwd_backward(ctx, grad_grad_x_local, grad_grad_wigner, grad_grad_alpha):
             None,
         )
 
-    def forward(x_arg: Tensor, w_arg: Tensor, a_arg: Tensor) -> Tensor:
-        return _flash_op(
-            x_arg, w_arg, rescale, a_arg, order, row_ptr, dst, lmax, n_head
+    grad_grad_out = None
+    if ctx.needs_input_grad[0]:
+        grad_grad_out = _gather_terms(
+            x_local,
+            wigner,
+            alpha,
+            h_x,
+            h_wigner,
+            h_alpha,
+            rescale,
+            order,
+            row_ptr,
+            dst,
+            lmax,
+            n_head,
         )
-
-    def backward(x_arg: Tensor, w_arg: Tensor, a_arg: Tensor) -> tuple[Tensor, ...]:
-        return _flash_bwd_op(
-            grad_out, x_arg, w_arg, rescale, a_arg, order, row_ptr, dst, lmax, n_head
-        )
-
-    grad_grad_out: Tensor | None = None
-    grad_x: Tensor | None = None
-    grad_wigner: Tensor | None = None
-    grad_alpha: Tensor | None = None
-    # Each substitution costs one forward for the output-cotangent term; a graph
-    # that does not propagate past this point skips all of them.
-    needs_grad_out = ctx.needs_input_grad[0]
-
-    if h_x is not None:
-        if needs_grad_out:
-            grad_grad_out = forward(h_x, wigner, alpha)
-        _, term_wigner, term_alpha = backward(h_x, wigner, alpha)
-        grad_wigner = accumulate(grad_wigner, term_wigner)
-        grad_alpha = accumulate(grad_alpha, term_alpha)
-    if h_wigner is not None:
-        if needs_grad_out:
-            grad_grad_out = accumulate(grad_grad_out, forward(x_local, h_wigner, alpha))
-        term_x, _, term_alpha = backward(x_local, h_wigner, alpha)
-        grad_x = accumulate(grad_x, term_x)
-        grad_alpha = accumulate(grad_alpha, term_alpha)
-    if h_alpha is not None:
-        if needs_grad_out:
-            grad_grad_out = accumulate(grad_grad_out, forward(x_local, wigner, h_alpha))
-        term_x, term_wigner, _ = backward(x_local, wigner, h_alpha)
-        grad_x = accumulate(grad_x, term_x)
-        grad_wigner = accumulate(grad_wigner, term_wigner)
+    grad_x, grad_wigner, grad_alpha = _edge_terms(
+        grad_out,
+        x_local,
+        wigner,
+        alpha,
+        h_x,
+        h_wigner,
+        h_alpha,
+        rescale,
+        dst,
+        lmax,
+        n_head,
+        csr=(order, row_ptr),
+    )
 
     # inputs: grad_pre_gate, x_local, wigner_dt, rescale, alpha, order, row_ptr,
     # dst, lmax, n_head.
@@ -2012,7 +1871,8 @@ def flash_atten_aggregate(
     x_local : Tensor
         Per-focus SO(2) features with shape ``(E, F, D_m, Cf)``.
     wigner_dt : Tensor
-        Transposed block-diagonal Wigner-D with shape ``(E, D, D)``.
+        Transposed Wigner matrix with shape (E, D, D) or packed runs with
+        shape (E, 3 * D - 2), where D = (lmax + 1) ** 2.
     rescale : Tensor
         Inverse-rotation degree rescale with shape ``(D,)``.
     alpha : Tensor

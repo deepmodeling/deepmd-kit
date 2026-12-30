@@ -6,6 +6,7 @@ from __future__ import (
 )
 
 import logging
+import math
 from pathlib import (
     Path,
 )
@@ -18,13 +19,15 @@ from deepmd.dpmodel.serialization import (
     load_dp_model,
     save_dp_model,
 )
-from deepmd.execution.bindings.records import (
-    deserialize_export_model,
-    restore_neighborhood,
-    serialize_model,
+from deepmd.export import (
+    check_export_path,
+    with_default_suffix,
 )
-from deepmd.execution.programs.archive import (
-    read_archive,
+from deepmd.files import (
+    check_output_paths,
+)
+from deepmd.loggers import (
+    log_destinations,
 )
 from deepmd.pretrained import (
     is_portable_model,
@@ -32,11 +35,12 @@ from deepmd.pretrained import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.model.base_model import (
-        BaseModel,
+    from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
+    from deepmd.dpmodel.neighbor.neighbor_stat import (
+        NeighborStat,
     )
-    from deepmd.dpmodel.neighbor.update_sel import (
-        UpdateSel,
+    from deepmd.execution.bindings.models import (
+        BaseModel,
     )
 
 log = logging.getLogger(__name__)
@@ -68,6 +72,13 @@ def can_auto_compress(model: BaseModel) -> bool:
     return True
 
 
+def _check_tabulation(output: str, training_script: str | None, stride: float) -> None:
+    if not math.isfinite(stride) or stride <= 0:
+        raise ValueError(f"Expected a finite positive table stride, got {stride!r}.")
+    if training_script is not None:
+        check_output_paths([output], [training_script])
+
+
 def compress_file(
     input_file: str,
     output: str,
@@ -88,9 +99,10 @@ def compress_file(
         input_file, suffixes=(".dp", ".yaml", ".yml", ".pt2", ".pte")
     )
     portable = is_portable_model(source)
-    if not Path(output).suffix:
-        output += ".dp" if portable else ".pte"
+    output = with_default_suffix(output, ".dp" if portable else Path(source).suffix)
+    check_output_paths([output, *log_destinations(1)], [source])
     if portable:
+        _check_tabulation(output, training_script, stride)
         if not is_portable_model(output):
             raise ValueError(
                 "Choose .dp, .yaml or .yml for a compressed portable model."
@@ -102,16 +114,16 @@ def compress_file(
         from deepmd.dpmodel.model.base_model import (
             model_uses_bounded_neighbors,
         )
-        from deepmd.dpmodel.neighbor.update_sel import (
-            UpdateSel,
+        from deepmd.dpmodel.neighbor.neighbor_stat import (
+            NeighborStat,
         )
 
         record = load_dp_model(source)
         model = deserialize_model(record)
         model.min_nbor_dist = _resolve_min_nbor_dist(
-            model, UpdateSel(), training_script
+            model, NeighborStat, training_script, output
         )
-        model.enable_compression(extrapolate, stride, stride * 10, check_frequency)
+        _tabulate(model, extrapolate, stride, check_frequency)
         # Portable evaluation consumes the tables on either neighborhood.
         record.pop("auxiliary_tables", None)
         record["lower_input_kind"] = "graph"
@@ -123,12 +135,18 @@ def compress_file(
         log.info("Compressed model saved to %s", output)
         return []
 
-    for filename in (source, output):
-        if not filename.endswith((".pte", ".pt2")):
-            raise ValueError(
-                f"dp compress requires .pte or .pt2 files, got {filename!r}. "
-                "To compress a training checkpoint, use dp freeze --compress -c MODEL.pt."
-            )
+    if not source.endswith((".pte", ".pt2")):
+        raise ValueError(
+            f"dp compress requires .pte or .pt2 files, got {source!r}. "
+            "To compress a training checkpoint, use dp freeze --compress -c MODEL.pt."
+        )
+    from deepmd.execution.bindings.records import (
+        deserialize_export_model,
+    )
+    from deepmd.execution.programs.archive import (
+        read_archive,
+    )
+
     model_dict = read_archive(source).model_record()
     model = deserialize_export_model(
         model_dict, restore_network=bool(model_dict.get("auxiliary_tables"))
@@ -161,12 +179,12 @@ def compress_model(
     with_comm: bool = True,
     recompute_min_nbor_dist: bool = False,
 ) -> list[str]:
-    """Compress a loaded model and export its inference artifact.
+    """Tabulate a private PyTorch model in place and export it for inference.
 
     Parameters
     ----------
     model
-        Model whose parameters and output statistics are loaded.
+        Loaded model for inference. Compression can prevent further training.
     output
         Destination ``.pte`` or ``.pt2`` file.
     stride
@@ -174,7 +192,8 @@ def compress_model(
     extrapolate
         Scale of the extrapolation region for models that require it.
     check_frequency
-        Frequency of table overflow checks.
+        SE stores this value as metadata without periodic range checks.
+        DPA4C ignores it.
     training_script
         Training configuration used when neighbor statistics are required
         but absent from the model and ``min_nbor_dist``.
@@ -200,33 +219,36 @@ def compress_model(
     list[str]
         Method citation keys of the compressed model.
     """
-    import torch
-
-    from deepmd.dpmodel.array_api import (
-        to_numpy_array,
-    )
-    from deepmd.dpmodel.model.expert_merge import (
-        learned_atomic_models,
+    from deepmd.execution.bindings.records import (
+        restore_neighborhood,
+        serialize_model,
+        unfolded_bias,
     )
     from deepmd.execution.neighbor.statistics import (
-        UpdateSel,
+        NeighborStat,
     )
     from deepmd.execution.programs.contract import (
         model_supports_embedding,
+    )
+    from deepmd.execution.runtime import (
+        torch,
     )
     from deepmd.export.serialization import (
         deserialize_to_file,
     )
 
     # === Step 1. Resolve the domain required by the compression tables. ===
+    check_export_path(output)
+    _check_tabulation(output, training_script, stride)
     source_features = model_supports_embedding(model)
     if lower_kind == "nlist":
         restore_neighborhood(model, bounded=True)
     model.atomic_model.check_compression_features()
     model.min_nbor_dist = _resolve_min_nbor_dist(
         model,
-        UpdateSel(),
+        NeighborStat,
         training_script,
+        output,
         saved=min_nbor_dist,
         recompute=recompute_min_nbor_dist,
     )
@@ -235,28 +257,12 @@ def compress_model(
     # The vacuum reference must be resolved before a charge-conditioned
     # descriptor specializes its tables to the deployment charge state.
     model.eval()
-    # A constant reference is absorbed into the fitting bias. Only these
-    # per-type offsets are irreversibly rounded by the deployment fold.
-    biases = {
-        str(index): to_numpy_array(part.fitting_net.bias_atom_e).copy()
-        for index, part in enumerate(learned_atomic_models(model.atomic_model))
-        if part.fitting_net.needs_vacuum_descriptor()
-        and part.fitting_net.uniform_conditioning()
-    }
+    biases = unfolded_bias(model)
     with torch.no_grad():
         model.fold_vacuum_reference()
 
-    log.info("Enabling compression...")
-    model.enable_compression(
-        extrapolate,
-        stride,
-        stride * 10,
-        check_frequency,
-    )
-
-    compressed = serialize_model(model, model_def_script)
-    if biases:
-        compressed["@variables"] = {"unfolded_bias": biases}
+    _tabulate(model, extrapolate, stride, check_frequency)
+    compressed = serialize_model(model, model_def_script, unfolded_bias=biases)
 
     # A conversion-only record restores the network for both deployment
     # and feature evaluation. Geometric tables can run without a fused kernel.
@@ -285,10 +291,19 @@ def compress_model(
     return keys
 
 
+def _tabulate(
+    model: BaseModelDP, extrapolate: int, stride: float, check_frequency: int
+) -> None:
+    """Use ten times the training-domain spacing in the extrapolation region."""
+    log.info("Tabulating model functions for compression.")
+    model.enable_compression(extrapolate, stride, stride * 10, check_frequency)
+
+
 def _resolve_min_nbor_dist(
-    model: BaseModel,
-    selector: UpdateSel,
+    model: BaseModelDP,
+    statistics: type[NeighborStat],
     training_script: str | None,
+    output: str,
     *,
     saved: float | None = None,
     recompute: bool = False,
@@ -315,31 +330,41 @@ def _resolve_min_nbor_dist(
             )
         raise ValueError(
             "The model does not have a minimum neighbor distance. "
-            "Supply training_script, or freeze without --compress and run dp compress with -t INPUT.json."
+            "Pass training_script in Python or run dp compress -i MODEL -t INPUT.json "
+            "with access to the training data. For a checkpoint, first run "
+            "dp freeze without --compress."
         )
     log.info("Measuring the minimum neighbor distance from training data.")
-    return _measure_min_nbor_dist(training_script, selector)
+    return _measure_min_nbor_dist(training_script, statistics, output)
 
 
-def _measure_min_nbor_dist(training_script: str, selector: UpdateSel) -> float:
+def _measure_min_nbor_dist(
+    training_script: str, statistics: type[NeighborStat], output: str
+) -> float:
     from deepmd.config.compat import (
-        update_deepmd_input,
+        data_sections,
     )
     from deepmd.config.input import (
         j_loader,
+    )
+    from deepmd.config.presets import (
+        expand_model_preset,
+    )
+    from deepmd.data.paths import (
+        system_files,
     )
     from deepmd.data.sources import (
         get_neighbor_stat_data,
     )
 
-    config = update_deepmd_input(j_loader(training_script))
+    config = data_sections(j_loader(training_script))
     training = config["training"]
     if "data_dict" in training:
         raise ValueError(
             "Compression requires a single-task training script. Supply the "
             "training data and type map of the exported head."
         )
-    data = get_neighbor_stat_data(
-        training["training_data"], config["model"].get("type_map")
-    )
-    return float(selector.get_min_nbor_dist(data))
+    model = expand_model_preset(config.get("model", {}))
+    data = get_neighbor_stat_data(training["training_data"], model.get("type_map"))
+    check_output_paths([output, *log_destinations(1)], system_files(data.system_dirs))
+    return float(statistics.minimum_distance(data))

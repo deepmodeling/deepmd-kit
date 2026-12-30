@@ -1,25 +1,25 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 #if DEEPMD_USE_CUDA
 #include <cub/block/block_scan.cuh>
 #elif DEEPMD_USE_ROCM
 #include <hipcub/hipcub.hpp>
 namespace cub = hipcub;
 #else
-#error "should not touch here"
+#error "GPU neighbor list construction requires CUDA or HIP."
 #endif
 
+#include <algorithm>
+#include <vector>
+
 #include "device.h"
+#include "geometry/neighbors.h"
 #include "neighbor_list.h"
-// A stateful callback functor that maintains a running prefix to be applied
-// during consecutive scan operations.
-struct parallel_prefix_scan_op {
-  // Running prefix
-  int running_total;
-  // Constructor
-  __device__ parallel_prefix_scan_op(int running_total)
-      : running_total(running_total) {}
-  // Callback operator to be entered by the first warp of threads in the block.
-  // Thread-0 is responsible for returning a value for seeding the block-wide
-  // scan.
+#include "utilities.h"
+
+struct BlockPrefix {
+  int running_total = 0;
+
+  // The first warp maintains the prefix. Lane zero seeds the block scan.
   __device__ int operator()(int block_aggregate) {
     int old_prefix = running_total;
     running_total += block_aggregate;
@@ -32,46 +32,31 @@ __global__ void parallel_prefix_scan(int* numneigh,
                                      int* nei_order,
                                      const int* temp_nlist,
                                      const int mem_size,
-                                     const int nloc,
                                      const int nall) {
-  // Specialize BlockLoad, BlockStore, and BlockScan for a 1D block of 128
-  // threads, 4 ints per thread
-  typedef cub::BlockScan<int, THREADS_PER_BLOCK> BlockScan;
-  // Allocate aliased shared memory for BlockLoad, BlockStore, and BlockScan
+  using BlockScan = cub::BlockScan<int, THREADS_PER_BLOCK>;
   __shared__ typename BlockScan::TempStorage temp_storage;
+  BlockPrefix prefix_op;
 
-  // Initialize running total
-  parallel_prefix_scan_op prefix_op(0);
-
-  // Have the full block iterate over segments of items. BlockScan and
-  // __syncthreads are block-wide collectives, so every thread in the block
-  // must enter every iteration, including the partially-filled tail segment.
-  for (int base = 0; base < nall; base += THREADS_PER_BLOCK) {
-    int ii = base + threadIdx.x;
-    int block_offset = blockIdx.x * mem_size;
-    // Load a segment of consecutive items that are blocked across threads
+  // Each thread scans one candidate per iteration. The callback carries
+  // the prefix across iterations. All threads must enter the collectives,
+  // including those past the end of a partially filled tail segment.
+  const int_64 block_offset = int_64(blockIdx.x) * mem_size;
+  for (int_64 base = 0; base < nall; base += THREADS_PER_BLOCK) {
+    const int_64 ii = base + threadIdx.x;
     int i_data = ii < nall ? temp_nlist[block_offset + ii] : -1;
     int o_data = i_data == -1 ? 0 : 1;
 
-    // Collectively compute the block-wide exclusive prefix sum
     BlockScan(temp_storage).ExclusiveSum(o_data, o_data, prefix_op);
 
     __syncthreads();
-    // Store scanned items to output segment
     if (ii < nall && i_data != -1) {
       nei_order[block_offset + ii] = o_data;
     }
-    // Store numneigh into the output array
     if (ii == nall - 1) {
       o_data += i_data == -1 ? 0 : 1;
       numneigh[blockIdx.x] = o_data;
     }
   }
-}
-
-template <typename FPTYPE>
-__device__ inline FPTYPE dev_dot(FPTYPE* arr1, FPTYPE* arr2) {
-  return arr1[0] * arr2[0] + arr1[1] * arr2[1] + arr1[2] * arr2[2];
 }
 
 template <typename FPTYPE>
@@ -88,7 +73,7 @@ __global__ void build_nlist(int* ilist,
   const unsigned int frame_idx = row_idx / nloc;
   const unsigned int neighbor_idx = blockIdx.y * blockDim.y + threadIdx.y;
   if (neighbor_idx < nall) {
-    int* neighbor_row = temp_nlist + row_idx * mem_size;
+    int* neighbor_row = temp_nlist + int_64(row_idx) * mem_size;
     if (neighbor_idx == atom_idx) {
       ilist[row_idx] = atom_idx;
     } else {
@@ -98,13 +83,13 @@ __global__ void build_nlist(int* ilist,
         return;
       }
       const FPTYPE* frame_coord = c_cpy + int_64(frame_idx) * nall * 3;
-      const FPTYPE* ccoord = frame_coord + atom_idx * 3;
-      const FPTYPE* ncoord = frame_coord + neighbor_idx * 3;
+      const FPTYPE* ccoord = frame_coord + int_64(atom_idx) * 3;
+      const FPTYPE* ncoord = frame_coord + int_64(neighbor_idx) * 3;
       FPTYPE diff[3];
       for (int kk = 0; kk < 3; kk++) {
         diff[kk] = ccoord[kk] - ncoord[kk];
       }
-      FPTYPE r2 = dev_dot(diff, diff);
+      FPTYPE r2 = deepmd::dot3(diff, diff);
       if (r2 < rcut2) {
         neighbor_row[neighbor_idx] = neighbor_idx;
       }
@@ -120,11 +105,10 @@ __global__ void fill_nlist(int** firstneigh,
   const unsigned int atom_idx = blockIdx.x;
   const unsigned int neighbor_idx = blockIdx.y * blockDim.y + threadIdx.y;
   if (neighbor_idx < nall) {
-    const int* in_row = temp_nlist + atom_idx * mem_size;
-    int* out_row = firstneigh[atom_idx];
-    int nei = in_row[neighbor_idx];
+    const int_64 slot = int_64(atom_idx) * mem_size + neighbor_idx;
+    const int nei = temp_nlist[slot];
     if (nei != -1) {
-      out_row[nei_order[atom_idx * mem_size + neighbor_idx]] = nei;
+      firstneigh[atom_idx][nei_order[slot]] = nei;
     }
   }
 }
@@ -138,7 +122,7 @@ __global__ void map_nlist(int* nlist,
   if (nei_idx >= nnei) {
     return;
   }
-  int nlist_idx = atom_idx * nnei + nei_idx;
+  const int_64 nlist_idx = int_64(atom_idx) * nnei + nei_idx;
   int nlist_item = nlist[nlist_idx];
   if (nlist_item != -1) {
     nlist[nlist_idx] = nlist_map[nlist_item];
@@ -150,47 +134,24 @@ __global__ void map_nei_info(int* nlist,
                              bool* nmask,
                              const int* type,
                              const int* nlist_map,
-                             const int nloc,
                              const int nnei,
                              const int ntypes) {
-  int atom_idx = blockIdx.x;
-  int nei_idx = blockIdx.y * blockDim.y + threadIdx.y;
-  if (nei_idx >= nnei) {
+  const int column = blockIdx.y * blockDim.y + threadIdx.y;
+  if (column >= nnei) {
     return;
   }
-  int nlist_idx = atom_idx * nnei + nei_idx;
-  int nlist_item = nlist[nlist_idx];
-  int temp = 0;
-  if (nlist_item != -1) {
-    temp = nlist_map[nlist_item];
-    nlist[nlist_idx] = temp;
-    ntype[nlist_idx] = type[temp];
-    nmask[nlist_idx] = true;
-  } else {
-    ntype[nlist_idx] = ntypes;
-  }
-}
-
-__global__ void map_nei_info_noconvert(int* nlist,
-                                       int* ntype,
-                                       bool* nmask,
-                                       const int* type,
-                                       const int nloc,
-                                       const int nnei,
-                                       const int ntypes) {
-  int atom_idx = blockIdx.x;
-  int nei_idx = blockIdx.y * blockDim.y + threadIdx.y;
-  if (nei_idx >= nnei) {
+  const int_64 slot = int_64(blockIdx.x) * nnei + column;
+  int neighbor = nlist[slot];
+  if (neighbor == -1) {
+    ntype[slot] = ntypes;
     return;
   }
-  int nlist_idx = atom_idx * nnei + nei_idx;
-  int nlist_item = nlist[nlist_idx];
-  if (nlist_item != -1) {
-    ntype[nlist_idx] = type[nlist_item];
-    nmask[nlist_idx] = true;
-  } else {
-    ntype[nlist_idx] = ntypes;
+  if (nlist_map) {
+    neighbor = nlist_map[neighbor];
+    nlist[slot] = neighbor;
   }
+  ntype[slot] = type[neighbor];
+  nmask[slot] = true;
 }
 
 namespace deepmd {
@@ -210,15 +171,29 @@ int build_nlist_gpu(InputNlist& nlist,
   }
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
-  const int nblock = (nall + TPB - 1) / TPB;
-  const int_64 nrows = int_64(nframes) * nloc;
+  nlist.inum = neighbor_row_count(nframes, nloc);
+  const int_64 nrows = nlist.inum;
+  if (nrows == 0) {
+    *max_list_size = 0;
+    return 0;
+  }
+  if (nall <= 0) {
+    std::vector<int> centers(nrows);
+    for (int_64 row = 0; row < nrows; ++row) {
+      centers[row] = static_cast<int>(row % nloc);
+    }
+    memcpy_host_to_device(nlist.ilist, centers);
+    DPErrcheck(gpuMemset(nlist.numneigh, 0, sizeof(int) * nrows));
+    *max_list_size = 0;
+    return 0;
+  }
+  const int nblock = (nall - 1) / TPB + 1;
   int* ilist = nlist.ilist;
   int* numneigh = nlist.numneigh;
   int** firstneigh = nlist.firstneigh;
   DPErrcheck(gpuMemset(nlist_data, -1, sizeof(int) * 2 * nrows * mem_size));
   int* temp_nlist = nlist_data;  // nrows*mem_size
   int* nei_order = temp_nlist + nrows * mem_size;
-  nlist.inum = nrows;
   FPTYPE rcut2 = rcut * rcut;
 
   dim3 block_grid(nrows, nblock);
@@ -228,24 +203,16 @@ int build_nlist_gpu(InputNlist& nlist,
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
   parallel_prefix_scan<TPB>
-      <<<nrows, TPB>>>(numneigh, nei_order, temp_nlist, mem_size, nloc, nall);
+      <<<nrows, TPB>>>(numneigh, nei_order, temp_nlist, mem_size, nall);
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
   fill_nlist<<<block_grid, thread_grid>>>(firstneigh, temp_nlist, nei_order,
                                           mem_size, nall);
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
-  int* numneigh_host = new int[nrows];
-  DPErrcheck(gpuMemcpy(numneigh_host, numneigh, sizeof(int) * nrows,
-                       gpuMemcpyDeviceToHost));
-  int max_nei = 0;
-  for (int_64 ii = 0; ii < nrows; ii++) {
-    if (numneigh_host[ii] > max_nei) {
-      max_nei = numneigh_host[ii];
-    }
-  }
-  *max_list_size = max_nei;
-  delete[] numneigh_host;
+  std::vector<int> counts(nrows);
+  memcpy_device_to_host(numneigh, counts);
+  *max_list_size = *std::max_element(counts.begin(), counts.end());
   return 0;
 }
 
@@ -255,6 +222,9 @@ void use_nlist_map(int* nlist,
                    const int nnei) {
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
+  if (nloc <= 0 || nnei <= 0) {
+    return;
+  }
   int nblock = (nnei + TPB - 1) / TPB;
   dim3 block_grid(nloc, nblock);
   dim3 thread_grid(1, TPB);
@@ -274,18 +244,17 @@ void use_nei_info_gpu(int* nlist,
                       const bool b_nlist_map) {
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
+  if (nloc <= 0 || nnei <= 0) {
+    return;
+  }
   int nblock = (nnei + TPB - 1) / TPB;
   dim3 block_grid(nloc, nblock);
   dim3 thread_grid(1, TPB);
   DPErrcheck(gpuMemset(ntype, 0, sizeof(int) * nloc * nnei));
   DPErrcheck(gpuMemset(nmask, 0, sizeof(bool) * nloc * nnei));
-  if (b_nlist_map) {
-    map_nei_info<<<block_grid, thread_grid>>>(nlist, ntype, nmask, type,
-                                              nlist_map, nloc, nnei, ntypes);
-  } else {
-    map_nei_info_noconvert<<<block_grid, thread_grid>>>(
-        nlist, ntype, nmask, type, nloc, nnei, ntypes);
-  }
+  map_nei_info<<<block_grid, thread_grid>>>(nlist, ntype, nmask, type,
+                                            b_nlist_map ? nlist_map : nullptr,
+                                            nnei, ntypes);
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
 }
@@ -323,6 +292,9 @@ __global__ void map_filter_ftype(int* ftype_out,
 void filter_ftype_gpu(int* ftype_out, const int* ftype_in, const int nloc) {
   DPErrcheck(gpuGetLastError());
   DPErrcheck(gpuDeviceSynchronize());
+  if (nloc <= 0) {
+    return;
+  }
   int nblock = (nloc + TPB - 1) / TPB;
   map_filter_ftype<<<nblock, TPB>>>(ftype_out, ftype_in, nloc);
   DPErrcheck(gpuGetLastError());

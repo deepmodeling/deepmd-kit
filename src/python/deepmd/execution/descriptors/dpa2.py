@@ -62,17 +62,12 @@ class DescrptBlockRepformers(DescriptorModule, repformers.DescrptBlockRepformers
 class DescrptDPA2(AttentionDescriptor, DescrptDPA2DP):
     """RepInit embeddings and Repformer layers with trainable state."""
 
+    _check_compression_exclusions = True
     _repinit_cls = DescrptBlockSeAtten
     _repinit_three_body_cls = DescrptBlockSeTTebd
     _repformers_cls = DescrptBlockRepformers
 
-    def _environment_blocks(self) -> tuple[DescriptorModule, ...]:
-        if self.use_three_body:
-            return self.repinit, self.repinit_three_body, self.repformers
-        return self.repinit, self.repformers
-
     def _compression_block(self) -> DescrptBlockSeAtten:
-        self.repinit.validate_compression_exclusions()
         return self.repinit
 
     @property

@@ -146,6 +146,29 @@ def test_cross_tensor_inputs(kmax: int | None) -> None:
     )
 
 
+def test_edge_grid_integrates_the_highest_azimuthal_order() -> None:
+    """A rotation by π/4 about the polar axis flips both m=4 operands."""
+    net = S2GridNet(
+        lmax=4,
+        mmax=4,
+        channels=1,
+        mode="self",
+        op_type="glu",
+        layout="fndc",
+        coefficient_layout="m_major",
+        grid_method="e3nn",
+        trainable=False,
+        seed=17,
+    )
+    # The product of two m=4 fields has orders 0 and 8, never 4.
+    query = np.zeros((1, 1, 25, 2))
+    # The m-major order ends with the positive component of degree four.
+    query[0, 0, -1] = 1.0
+    result = net(query)
+    assert abs(result[0, 0, -1, 0]) < 1e-14
+    assert np.max(np.abs(result)) > 1e-3
+
+
 def test_cross_mixed_precision() -> None:
     """A float64 SO(3) network accepts float32 query and context arrays."""
     net = _network("cross", "glu", "ndfc", 1, 1, None)

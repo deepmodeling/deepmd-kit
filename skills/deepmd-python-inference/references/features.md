@@ -9,17 +9,24 @@ optional.
 
 Use a nonmagnetic model with a learned descriptor. A `.pt` checkpoint is
 the simplest source. A `.pte` or `.pt2` archive must retain the weights.
-If the fitting network has no accessible shared output projection,
-request only descriptors. For multi-task checkpoints add `--task NAME`.
+For multi-task checkpoints add `--task NAME`. A combined potential such
+as a ZBL bridge uses its first learned term. A table-only potential has
+no learned features.
 
-- `dp eval-desc` saves the local environment vector for each atom.
-- `dp embed` saves the descriptor, the input to the final fitting
-  projection per atom, the masked sum per frame and the model type IDs.
-  The frame sum retains a dependence on system size. A non-energy task
-  may use a different physical reduction.
+- Use `dp eval-desc` for the per-atom descriptors.
+- If the model also exposes the inputs to its final fitting layer,
+  `dp embed` saves those inputs, their masked sum per frame and the atom
+  type IDs alongside the descriptors. The sum depends on system size.
+  A non-energy task may use a different physical reduction.
 
-Use the two-step CPU example in `water/` from `dp skills read deepmd-train`.
-Choose unused output paths because the commands replace existing files.
+For Uni-Mol pretraining use validation losses. `DeepEval`, `dp eval-desc`
+and `dp embed` do not support the pretraining head. For supervised
+property prediction with a Uni-Mol descriptor, see
+`dp skills read deepmd-properties references/unimol.md`.
+
+Run in `water/` with `datasets/water/tiny/` and `model.ckpt-2.pt` from the
+first DPA4C Nano training run in `dp skills read deepmd-train`. Choose
+unused output paths because the commands replace existing files.
 
 ```bash
 dp eval-desc -m model.ckpt-2.pt -s datasets/water/tiny -o descriptors
@@ -68,7 +75,8 @@ masks before checking sums on other systems.
 
 ## Extract features in memory
 
-Reuse the input arrays from `dp skills read deepmd-python-inference`.
+Continue in the Python session from “Predict the first water frame” in
+`dp skills read deepmd-python-inference`.
 
 ```python
 with DeepPot("model.ckpt-2.pt") as model:
@@ -85,8 +93,6 @@ the output cannot recover precision lost in the network. Compare identical
 batches when investigating small numerical differences.
 
 `model.eval_typeebd()` reads a learned embedding table for species on
-models with a type embedding network. The DPA4C water example has no
-such network. Use `eval_descriptor` for geometry-dependent representations.
-For a combined potential, check which term provides the features. A
-ZBL bridge exposes the first learned term. A table-only potential lacks
-learned features. For Uni-Mol pretraining, request descriptors alone.
+supported models. The DPA4C water model learns type embeddings, but this
+method does not expose them. Use `eval_descriptor()` for geometry-dependent
+features.

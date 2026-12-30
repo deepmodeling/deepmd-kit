@@ -40,8 +40,8 @@ from deepmd.dpmodel.nn.seed import (
 )
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
-    PRECISION_DICT,
     get_xp_precision,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -51,6 +51,7 @@ from .indexing import (
     build_m_major_l_index,
     expand_degree_axis,
     map_degree_idx,
+    resolve_mmax,
 )
 from .so3 import (
     FocusLinear,
@@ -136,12 +137,7 @@ class GatedActivation(ExpertContainer, NativeOP):
     ) -> None:
         self.lmax = int(lmax)
         self.experts = None if experts is None else [int(n) for n in experts]
-        self.mmax = None if mmax is None else int(mmax)
-        if self.mmax is not None:
-            if self.mmax < 0:
-                raise ValueError("`mmax` must be non-negative")
-            if self.mmax > self.lmax:
-                raise ValueError("`mmax` must be <= `lmax`")
+        self.mmax = None if mmax is None else resolve_mmax(self.lmax, mmax)
         self.channels = int(channels)
         self.n_focus = int(n_focus)
         self.precision = precision
@@ -153,7 +149,7 @@ class GatedActivation(ExpertContainer, NativeOP):
         self.activation_function = str(activation_function)
         self.scalar_act = get_activation_fn(activation_function)
 
-        # === Build expand_index for mapping per-l gates to all m components ===
+        # Store the degree map to validate coefficient order in portable records.
         if self.lmax > 0:
             if self.mmax is None:
                 expand_index = map_degree_idx(self.lmax)[1:] - 1
@@ -192,14 +188,9 @@ class GatedActivation(ExpertContainer, NativeOP):
             ``layout='fndc'``.
         gate
             Optional gate features with the same layout as ``x``.
-            When provided, enables GLU mode:
-            - l=0: x0 * act(g0) (e.g., SwiGLU when act=silu)
-            - l>0: sigmoid(Linear(g0)) gates x's vector components
-            When None (default), uses standard mode where gates are derived from x itself.
         route
-            Route of the rows of ``x`` (see
-            :class:`~deepmd.dpmodel.nn.expert_route.UnitRoute`), with the
-            weights of :meth:`expert_maps`; required with ``experts``.
+            The expert FFN supplies row weights for its ``ndfc`` projection.
+            The focus-major SO(2) stack uses a shared projection.
 
         Returns
         -------
@@ -207,49 +198,33 @@ class GatedActivation(ExpertContainer, NativeOP):
             Gated features with the same layout as ``x``.
         """
         xp = array_api_compat.array_namespace(x)
-        # ``ndfc`` carries the degree axis at position 1; ``nfdc`` and the
-        # focus-major ``fndc`` carry it at position 2. Every select/narrow/reshape
-        # below is expressed against this single degree axis, so the three layouts
-        # share one code path apart from the per-focus gate projection.
+        # The coefficient axis follows the node axis in ndfc and the
+        # node-focus pair in nfdc and fndc.
         degree_axis = 1 if self.layout == "ndfc" else 2
-
-        scalar_idx = tuple(
-            0 if ax == degree_axis else slice(None) for ax in range(x.ndim)
-        )
-        l0_idx = tuple(
-            slice(0, 1) if ax == degree_axis else slice(None) for ax in range(x.ndim)
-        )
-        rest_idx = tuple(
-            slice(1, x.shape[degree_axis]) if ax == degree_axis else slice(None)
-            for ax in range(x.ndim)
-        )
-
-        if gate is not None:
-            gate_scalar_source = gate[scalar_idx]
+        prefix = (slice(None),) * degree_axis
+        l0 = (*prefix, slice(0, 1), ...)
+        scalar = (*prefix, 0, ...)
+        rest_idx = (*prefix, slice(1, None), ...)
+        if gate is None:
+            source = x[scalar]
+            x0 = self.scalar_act(x[l0])
         else:
-            gate_scalar_source = x[scalar_idx]
-
-        if gate is not None:
-            x0 = x[l0_idx] * self.scalar_act(gate[l0_idx])
-        else:
-            x0 = self.scalar_act(x[l0_idx])
-
+            source = gate[scalar]
+            x0 = x[l0] * self.scalar_act(gate[l0])
         if self.lmax == 0:
             return x0
 
-        input_dtype = gate_scalar_source.dtype
-        gate_src = xp.astype(gate_scalar_source, get_xp_precision(xp, self.precision))
+        input_dtype = source.dtype
+        source = xp.astype(source, get_xp_precision(xp, self.precision))
         if self.layout == "fndc":
-            # The scalar source is focus-major (F, N, C). ``FocusLinear`` mixes
-            # channels with the focus stream on axis 1, so present it in the shared
-            # (N, F, C) convention and restore the focus-major orientation.
-            gate_logits = xp.permute_dims(
-                self.gate_linear(xp.permute_dims(gate_src, (1, 0, 2))), (1, 0, 2)
-            )
-        elif route is None:
-            gate_logits = self.gate_linear(gate_src)
-        else:
-            gate_logits = self.gate_linear(gate_src, route.map(0))
+            source = xp.permute_dims(source, (1, 0, 2))
+        gate_logits = (
+            self.gate_linear(source)
+            if route is None
+            else self.gate_linear(source, route.map(0))
+        )
+        if self.layout == "fndc":
+            gate_logits = xp.permute_dims(gate_logits, (1, 0, 2))
         vectors = self._apply_vector_gate(x[rest_idx], gate_logits, input_dtype)
         return xp.concat([x0, vectors], axis=degree_axis)
 
@@ -273,10 +248,13 @@ class GatedActivation(ExpertContainer, NativeOP):
             gates = xp.permute_dims(gates, (0, 2, 1, 3))
         return gates
 
-    def serialize(self) -> dict[str, Any]:
+    def _variables(self) -> dict[str, np.ndarray]:
         variables = {"expand_index": to_numpy_array(self.expand_index)}
         if self.lmax > 0:
             variables.update(collect_module_variables(self, ("gate_linear",)))
+        return variables
+
+    def serialize(self) -> dict[str, Any]:
         return {
             "@class": "GatedActivation",
             "@version": 1,
@@ -285,7 +263,7 @@ class GatedActivation(ExpertContainer, NativeOP):
                 "mmax": self.mmax,
                 "channels": self.channels,
                 "n_focus": self.n_focus,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+                "precision": precision_name(self.precision),
                 "activation_function": self.activation_function,
                 "mlp_bias": self.mlp_bias,
                 "layout": self.layout,
@@ -293,7 +271,7 @@ class GatedActivation(ExpertContainer, NativeOP):
                 "trainable": self.trainable,
                 "seed": None,
             },
-            "@variables": variables,
+            "@variables": self._variables(),
         }
 
     @classmethod
@@ -319,12 +297,18 @@ class GatedActivation(ExpertContainer, NativeOP):
             restore_module_variables(self, variables, ("gate_linear",))
 
 
+def split_pair(pair: Any) -> tuple[Any, Any]:
+    """Split equal channel groups with a single backward concatenation."""
+    xp = array_api_compat.array_namespace(pair)
+    shape = (*pair.shape[:-1], 2, pair.shape[-1] // 2)
+    left, right = xp.unstack(xp.reshape(pair, shape), axis=-2)
+    return left, right
+
+
 class SwiGLU(NativeOP):
     """Point-wise SwiGLU on the last feature axis."""
 
     def call(self, inputs: Any) -> Any:
-        # torch.chunk(inputs, 2, dim=-1): the first half takes ceil(C/2) elements.
-        nc = (inputs.shape[-1] + 1) // 2
-        gate = inputs[..., :nc]
-        value = inputs[..., nc:]
+        # Split the 2H channels into equal gate and value groups.
+        gate, value = split_pair(inputs)
         return gate * xp_sigmoid(gate) * value

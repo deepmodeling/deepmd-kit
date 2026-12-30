@@ -14,28 +14,12 @@
 #include <utility>
 #include <vector>
 
+#include "long_range/mesh_size.h"
 #include "mesh.cuh"
 #include "mesh_fft.cuh"
 
 namespace deepmd::long_range::pme {
 namespace {
-
-// The smallest even number of at least ``n`` without a prime factor above 7.
-int64_t even_fft_size(int64_t n) {
-  int64_t m = std::max<int64_t>(2, n + n % 2);
-  while (true) {
-    int64_t rest = m;
-    for (const int64_t p : {2, 3, 5, 7}) {
-      while (rest % p == 0) {
-        rest /= p;
-      }
-    }
-    if (rest == 1) {
-      return m;
-    }
-    m += 2;
-  }
-}
 
 // The weights M_p(1), ..., M_p(p - 1) of the assignment factor.
 struct IntegerWeights {
@@ -229,22 +213,11 @@ MeshShape frame_mesh_size(const double* cell, double spacing) {
                          std::sqrt(g * g + h * h + i * i);
   TORCH_CHECK(std::abs(det) > 1e-6 * lengths,
               "PME: a periodic cell is singular");
-  // The squared length of a lattice vector sums the squares of its
-  // components, each rounded on its own as the Python front end and the C++
-  // interface form them: the explicit fma of a square with zero is that
-  // rounded square, which the compiler does not fuse into the sum, so that
-  // all three size the mesh identically.
   for (int axis = 0; axis < 3; ++axis) {
-    const double* v = cell + 3 * axis;
-    const double length =
-        std::sqrt(std::fma(v[0], v[0], 0.0) + std::fma(v[1], v[1], 0.0) +
-                  std::fma(v[2], v[2], 0.0));
-    const double points = std::ceil(length / spacing);
-    TORCH_CHECK(points < 1 << 20,
-                "PME: the mesh of a cell exceeds 2^20 points "
-                "along a lattice vector");
-    mesh.n[axis] =
-        static_cast<int>(even_fft_size(static_cast<int64_t>(points)));
+    mesh.n[axis] = mesh_axis_size(cell + 3 * axis, spacing,
+                                  [](const std::string& message) {
+                                    TORCH_CHECK(false, "PME: ", message);
+                                  });
   }
   TORCH_CHECK(int64_t{mesh.n[0]} * mesh.n[1] * mesh.n[2] <
                   std::numeric_limits<int>::max(),
@@ -253,7 +226,7 @@ MeshShape frame_mesh_size(const double* cell, double spacing) {
 }
 
 const double* device_cells(const torch::Tensor& box, double* copy) {
-  if (box.is_pinned()) {
+  if (!copy) {
     void* mapped = nullptr;
     C10_CUDA_CHECK(
         cudaHostGetDevicePointer(&mapped, box.data_ptr<double>(), 0));
@@ -377,70 +350,79 @@ StreamCapture stream_capture(cudaStream_t stream) {
   return capture;
 }
 
-// The plans of the meshes of ``mesh`` with ``channels`` channels and
-// B-splines of order ``order`` on the current device, kept across calls. A
-// call under ``capture`` makes the graph of the capture hold them and needs
-// them created before, by an eager call, since their creation waits for the
-// stream. The other calls release the least recently used plans that no
-// graph holds past kPlanCacheSize shapes, which a call under capture may not
-// do, since a release waits for the device. The cache itself lives until the
-// process ends and is never destroyed, since its plans would otherwise be
-// released after the CUDA runtime shuts down.
+bool pinned_cells(const torch::Tensor& box, const StreamCapture& capture) {
+  const bool pinned = box.is_pinned();
+  TORCH_CHECK(capture.status == cudaStreamCaptureStatusNone || pinned,
+              "PME: CUDA graph capture requires a pinned CPU box. Keep it "
+              "alive through the last replay.");
+  return pinned;
+}
+
+// Only eager calls can create or retire plans. Both operations synchronize
+// CUDA work. Each batch holds its entire working set through the last lookup
+// so an immediately following capture finds all its plans, even if the batch
+// alone exceeds the cache target. The cache outlives the CUDA runtime.
 constexpr size_t kPlanCacheSize = 16;
 
-std::shared_ptr<MeshPlans> mesh_plans(const MeshShape& mesh,
-                                      int channels,
-                                      int order,
-                                      const StreamCapture& capture,
-                                      cudaStream_t stream,
-                                      cufftType type,
-                                      int axes) {
+void prepare_mesh_plans(MeshTransform* batch,
+                        size_t count,
+                        int channels,
+                        int order,
+                        const StreamCapture& capture,
+                        cudaStream_t stream,
+                        cufftType type) {
   using Key = std::array<int, 8>;
   using Cache = std::list<std::pair<Key, std::shared_ptr<MeshPlans>>>;
   static std::mutex cache_mutex;
   static Cache& cache = *new Cache();
-  const Key key = {c10::cuda::current_device(),
-                   mesh.n[0],
-                   mesh.n[1],
-                   mesh.n[2],
-                   channels,
-                   order,
-                   static_cast<int>(type),
-                   axes};
   // Plans that leave the cache are released after the lock, since their
   // release waits for the device.
   std::vector<std::shared_ptr<MeshPlans>> evicted;
   const std::lock_guard<std::mutex> lock(cache_mutex);
-  const auto found =
-      std::find_if(cache.begin(), cache.end(),
-                   [&](const auto& entry) { return entry.first == key; });
-  if (found != cache.end()) {
-    cache.splice(cache.begin(), cache, found);
-  } else {
-    TORCH_CHECK(capture.status == cudaStreamCaptureStatusNone,
-                "PME: a CUDA graph captures only meshes that an "
-                "eager call has evaluated, and none has evaluated the mesh of ",
-                mesh.n[0], " x ", mesh.n[1], " x ", mesh.n[2],
-                " points, channel count ", channels, " and B-spline order ",
-                order);
-    cache.emplace_front(
-        key, create_mesh_plans(mesh, channels, order, stream, type, axes));
+  const auto device = c10::cuda::current_device();
+  for (size_t i = 0; i < count; ++i) {
+    auto& [mesh, axes, plan] = batch[i];
+    const Key key = {device,
+                     mesh.n[0],
+                     mesh.n[1],
+                     mesh.n[2],
+                     channels,
+                     order,
+                     static_cast<int>(type),
+                     axes};
+    const auto found =
+        std::find_if(cache.begin(), cache.end(),
+                     [&](const auto& entry) { return entry.first == key; });
+    if (found != cache.end()) {
+      cache.splice(cache.begin(), cache, found);
+    } else {
+      TORCH_CHECK(capture.status == cudaStreamCaptureStatusNone,
+                  "PME: no cached FFT plan for this CUDA graph. Run an eager "
+                  "evaluation "
+                  "before capture with the same device ",
+                  key[0], ", mesh ", mesh.n[0], " x ", mesh.n[1], " x ",
+                  mesh.n[2], ", channels ", channels, ", spline order ", order,
+                  ", transform ", static_cast<int>(type), " and split axes ",
+                  axes, ".");
+      cache.emplace_front(
+          key, create_mesh_plans(mesh, channels, order, stream, type, axes));
+    }
+    plan = cache.front().second;
+    if (capture.status == cudaStreamCaptureStatusActive) {
+      hold_in_graph(*plan, capture.graph);
+    }
   }
-  std::shared_ptr<MeshPlans> plans = cache.front().second;
-  if (capture.status == cudaStreamCaptureStatusActive) {
-    hold_in_graph(*plans, capture.graph);
-  } else if (capture.status == cudaStreamCaptureStatusNone) {
-    // From the least recently used back to, but short of, the front entry,
-    // which holds the plans of this call.
+  if (capture.status == cudaStreamCaptureStatusNone) {
+    // Release idle entries in LRU order. Calls hold shared references,
+    // while graphs retain their plans through the CUDA user object.
     auto entry = cache.end();
     while (cache.size() > kPlanCacheSize && --entry != cache.begin()) {
-      if (entry->second->graphs.load() == 0) {
+      if (entry->second.use_count() == 1 && entry->second->graphs.load() == 0) {
         evicted.push_back(std::move(entry->second));
         entry = cache.erase(entry);
       }
     }
   }
-  return plans;
 }
 
 }  // namespace deepmd::long_range::pme

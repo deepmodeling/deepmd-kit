@@ -8,15 +8,27 @@
 #include <vector>
 
 #include "program_metadata.h"
+#include "session/archive.h"
 #include "session/conditioning.h"
+
+namespace {
+using deepmd::runtime::JsonValue;
+using deepmd::runtime::ProgramMetadata;
+
+void expect_invalid(const JsonValue& valid, const JsonValue& changes) {
+  SCOPED_TRACE(changes.dump());
+  auto candidate = valid;
+  candidate.merge_patch(changes);
+  EXPECT_THROW(ProgramMetadata{candidate}, deepmd::deepmd_exception);
+}
+}  // namespace
 
 TEST(TestMetadata, global_count_preserves_the_replay_slot) {
   using deepmd::runtime::GlobalAtomCount;
-  using deepmd::runtime::ProgramMetadata;
   auto metadata = deepmd_test::bounded_program_metadata();
   EXPECT_FALSE(ProgramMetadata(metadata).neutral_requires_count.has_value());
+  expect_invalid(metadata, {{"graph_reads_n_global", true}});
   metadata["graph_reads_n_global"] = true;
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
   metadata["graph_neutral_requires_n_global"] = true;
   const ProgramMetadata neutral(metadata);
   ASSERT_TRUE(neutral.neutral_requires_count.has_value());
@@ -32,19 +44,15 @@ TEST(TestMetadata, global_count_preserves_the_replay_slot) {
   EXPECT_TRUE(count.required({0, 3}));
 
   std::vector<torch::Tensor> inputs;
-  count.append(inputs, torch::tensor({3}, torch::kInt64));
-  const auto batch = torch::tensor({3, 5}, torch::kInt64);
-  count.append(inputs, batch);
+  count.append(inputs);
   count.set(8);
   EXPECT_EQ(inputs.at(0).item<std::int64_t>(), 8);
-  EXPECT_TRUE(inputs.at(1).equal(batch));
   count.set(0);
   EXPECT_EQ(inputs.at(0).item<std::int64_t>(), 0);
 }
 
 TEST(TestMetadata, program_inputs_require_explicit_fields) {
-  using deepmd::runtime::ProgramMetadata;
-  auto metadata = deepmd_test::bounded_program_metadata();
+  const auto metadata = deepmd_test::bounded_program_metadata();
   const ProgramMetadata program(metadata);
   EXPECT_FALSE(program.cuda);
   EXPECT_FALSE(program.canonical);
@@ -63,56 +71,51 @@ TEST(TestMetadata, program_inputs_require_explicit_fields) {
     missing.erase(field.key());
     EXPECT_THROW(ProgramMetadata{missing}, deepmd::deepmd_exception);
   }
-  metadata["program_layout"]["device"] = "other";
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata["program_layout"]["device"] = "cpu";
-  metadata["bounded_neighbors"] = false;
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata["bounded_neighbors"] = true;
-  metadata["rcut"] = -0.5;
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata["rcut"] = 6.0;
-  metadata["do_atomic_virial"] = 0;
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata["do_atomic_virial"] = false;
-  metadata["graph_source_csr"] = true;
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata["graph_source_csr"] = false;
-  metadata["full_neighbor_list"] = true;
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata["full_neighbor_list"] = false;
-  metadata["lower_input_kind"] = "unknown";
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata["lower_input_kind"] = "nlist";
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
+  expect_invalid(metadata, {{"program_layout", {{"device", "other"}}}});
+  expect_invalid(metadata, {{"bounded_neighbors", false}});
+  expect_invalid(metadata, {{"rcut", -0.5}});
+  expect_invalid(metadata, {{"do_atomic_virial", 0}});
+  expect_invalid(metadata, {{"graph_source_csr", true}});
+  expect_invalid(metadata, {{"full_neighbor_list", true}});
+  expect_invalid(metadata, {{"lower_input_kind", "unknown"}});
+  expect_invalid(metadata, {{"lower_input_kind", "nlist"}});
 }
 
 TEST(TestMetadata, spin_sites_are_independent_of_input_layout) {
-  using deepmd::runtime::ProgramMetadata;
   using deepmd::runtime::SpinScheme;
-  auto metadata = deepmd_test::bounded_program_metadata();
-  metadata["is_spin"] = true;
-  metadata["graph_reads_sources"] = true;
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata["spin_scheme"] = "native";
-  EXPECT_EQ(ProgramMetadata(metadata).spin_scheme, SpinScheme::Native);
-  metadata["virtual_scale"] = {0.314, 0.0};
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata.erase("spin_scheme");
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata["spin_scheme"] = "deepspin";
-  EXPECT_EQ(ProgramMetadata(metadata).spin_scheme, SpinScheme::Virtual);
-  metadata["graph_reads_displacements"] = false;
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata["graph_reads_displacements"] = true;
-  metadata["virtual_scale"] = {0.314};
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata.erase("virtual_scale");
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
+  auto spin = deepmd_test::bounded_program_metadata();
+  spin["is_spin"] = true;
+  spin["graph_reads_sources"] = true;
+  spin["spin_scheme"] = "native";
+  const auto native = spin;
+  EXPECT_EQ(ProgramMetadata(native).spin_scheme, SpinScheme::Native);
+  expect_invalid(native, {{"spin_scheme", nullptr}});
+  expect_invalid(native, {{"virtual_scale", {0.314, 0.0}}});
+
+  spin["spin_scheme"] = "deepspin";
+  spin["virtual_scale"] = {0.314, 0.0};
+  const auto sites = spin;
+  EXPECT_EQ(ProgramMetadata(sites).spin_scheme, SpinScheme::Virtual);
+  expect_invalid(sites, {{"spin_scheme", nullptr}});
+  expect_invalid(sites, {{"graph_reads_displacements", false}});
+  expect_invalid(sites, {{"virtual_scale", {0.314}}});
+  expect_invalid(sites, {{"virtual_scale", nullptr}});
+}
+
+TEST(TestMetadata, compressed_metadata_record) {
+  const auto record = deepmd_test::bounded_program_metadata().dump();
+  const auto archive = c10::make_tempfile("deepmd-pt2-");
+  {
+    caffe2::serialize::PyTorchStreamWriter writer(archive.name);
+    writer.writeRecord("extra/metadata.json", record.data(), record.size(),
+                       true);
+  }
+  deepmd::runtime::ArchiveReader reader(archive.name);
+  EXPECT_EQ(deepmd::runtime::read_metadata(reader),
+            deepmd_test::bounded_program_metadata());
 }
 
 TEST(TestMetadata, canonical_metadata_gating_and_slab_budget) {
-  using deepmd::runtime::ProgramMetadata;
   const std::string record = R"({
     "program_layout": {"device": "cuda"}, "type_map": ["O", "H"],
     "lower_input_kind": "graph", "graph_edge_dtype": "float32",
@@ -126,14 +129,7 @@ TEST(TestMetadata, canonical_metadata_gating_and_slab_budget) {
     "graph_replicated_domain": true,
     "canonical_slab": {"hops": 3, "node_bytes": 14400, "fixed_bytes": 1179648}
   })";
-  const auto archive = c10::make_tempfile("deepmd-pt2-");
-  {
-    caffe2::serialize::PyTorchStreamWriter writer(archive.name);
-    writer.writeRecord("extra/metadata.json", record.data(), record.size(),
-                       true);
-  }
-  deepmd::runtime::ArchiveReader reader(archive.name);
-  auto metadata = deepmd::runtime::read_metadata(reader);
+  auto metadata = JsonValue::parse(record);
   const ProgramMetadata graph(metadata);
   EXPECT_FALSE(graph.bounded);
   EXPECT_FALSE(graph.source_csr);
@@ -153,12 +149,10 @@ TEST(TestMetadata, canonical_metadata_gating_and_slab_budget) {
   EXPECT_FALSE(canonical.replicated_domain);
   EXPECT_EQ(canonical.slab.hops, 0);
 
-  metadata["has_comm_artifact"] = true;
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata["has_comm_artifact"] = false;
-  metadata["canonical_evaluator"] = "graph";
+  const auto local = metadata;
+  expect_invalid(local, {{"has_comm_artifact", true}});
+  expect_invalid(local, {{"graph_replicated_domain", true}});
   metadata["graph_replicated_domain"] = true;
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
   metadata["graph_reads_n_global"] = true;
   metadata["graph_neutral_requires_n_global"] = false;
   const ProgramMetadata replicated(metadata);
@@ -167,54 +161,40 @@ TEST(TestMetadata, canonical_metadata_gating_and_slab_budget) {
   EXPECT_EQ(replicated.slab.hops, 3);
   EXPECT_EQ(replicated.slab.node_bytes, 14400);
   EXPECT_EQ(replicated.slab.fixed_bytes, 1179648);
-  auto invalid = metadata;
-  invalid["canonical_slab"]["node_bytes"] = 0u;
-  EXPECT_EQ(ProgramMetadata(invalid).slab.hops, 0);
-  invalid["canonical_slab"]["node_bytes"] = UINT64_MAX;
-  EXPECT_EQ(ProgramMetadata(invalid).slab.hops, 0);
-  invalid.erase("canonical_slab");
-  EXPECT_EQ(ProgramMetadata(invalid).slab.hops, 0);
-  metadata["canonical_has_long_range"] = true;
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
-  metadata["canonical_has_long_range"] = false;
+  const auto slab = metadata;
+  for (std::uint64_t size : {std::uint64_t{0}, UINT64_MAX}) {
+    SCOPED_TRACE(size);
+    auto invalid = slab;
+    invalid["canonical_slab"]["node_bytes"] = size;
+    EXPECT_EQ(ProgramMetadata(invalid).slab.hops, 0);
+  }
+  auto absent = slab;
+  absent.erase("canonical_slab");
+  EXPECT_EQ(ProgramMetadata(absent).slab.hops, 0);
+  expect_invalid(slab, {{"canonical_has_long_range", true}});
+  expect_invalid(slab, {{"canonical_requires_source_csr", false},
+                        {"canonical_requires_reciprocal", true}});
   metadata["canonical_requires_source_csr"] = false;
   metadata["canonical_requires_reciprocal"] = true;
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
   metadata["graph_replicated_domain"] = false;
   const ProgramMetadata reciprocal(metadata);
   EXPECT_FALSE(reciprocal.source_csr);
   EXPECT_TRUE(reciprocal.reciprocal);
   EXPECT_FALSE(reciprocal.replicated_domain);
-  metadata.erase("graph_main_halo");
-  EXPECT_THROW(ProgramMetadata{metadata}, deepmd::deepmd_exception);
+  expect_invalid(metadata, {{"graph_main_halo", nullptr}});
 }
 
-TEST(TestMetadata, default_chg_spin_is_optional_when_dim_is_zero) {
-  auto metadata = deepmd::runtime::JsonValue::parse("{}");
-  auto value = deepmd::runtime::read_default_chg_spin(metadata, 0);
-  EXPECT_TRUE(value.empty());
-}
-
-TEST(TestMetadata, default_chg_spin_is_read_when_required) {
-  auto metadata =
-      deepmd::runtime::JsonValue::parse(R"({"default_chg_spin": [0.0, 1.0]})");
-  auto value = deepmd::runtime::read_default_chg_spin(metadata, 2);
-  ASSERT_EQ(value.size(), 2);
-  EXPECT_DOUBLE_EQ(value[0], 0.0);
-  EXPECT_DOUBLE_EQ(value[1], 1.0);
-}
-
-TEST(TestMetadata, default_chg_spin_missing_throws) {
-  auto metadata = deepmd::runtime::JsonValue::parse("{}");
-  EXPECT_THROW(deepmd::runtime::read_default_chg_spin(metadata, 2),
-               deepmd::deepmd_exception);
-}
-
-TEST(TestMetadata, default_chg_spin_length_mismatch_throws) {
-  auto metadata =
-      deepmd::runtime::JsonValue::parse(R"({"default_chg_spin": [0.0]})");
-  EXPECT_THROW(deepmd::runtime::read_default_chg_spin(metadata, 2),
-               deepmd::deepmd_exception);
+TEST(TestMetadata, condition_slot_and_default_are_independent) {
+  using deepmd::runtime::read_default_chg_spin;
+  auto metadata = JsonValue::object();
+  EXPECT_TRUE(read_default_chg_spin(metadata, 0).empty());
+  EXPECT_THROW(read_default_chg_spin(metadata, 2), deepmd::deepmd_exception);
+  metadata["default_chg_spin"] = nullptr;
+  EXPECT_TRUE(read_default_chg_spin(metadata, 2).empty());
+  metadata["default_chg_spin"] = {0.0};
+  EXPECT_THROW(read_default_chg_spin(metadata, 2), deepmd::deepmd_exception);
+  metadata["default_chg_spin"] = {0.0, 1.0};
+  EXPECT_EQ(read_default_chg_spin(metadata, 2), (std::vector<double>{0., 1.}));
 }
 
 // A folded condition takes its width from the default state of its rebuild.

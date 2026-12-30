@@ -54,10 +54,13 @@ numerical contract, including the derivatives the workload requires.
 Keep Python adapters in `deepmd.integrations` and host code such as LAMMPS
 in `src/integrations/`. In `src/cpp/`, `api/` exposes the C and C++ interfaces,
 `runtime/` manages programs and resources, and `ops/` groups numerical
-implementations by function. Use `cpu/` for CPU code, `gpu/nv/` for NVIDIA
-code and `gpu/shared/` for kernels used across GPU vendors. Check the
-target and registered implementation before selecting a kernel. PyTorch
-uses the `cuda` device type for ROCm as well.
+implementations by function. Keep PyTorch-independent implementations in
+`ops/core/` and PyTorch-specific operators and bindings in `ops/torch/`.
+See the [native build guide](../../../doc/development/cmake.md) for targets.
+Use `cpu/` for CPU code, `gpu/nv/` for NVIDIA code and `gpu/shared/` for
+kernels used across GPU vendors. Check the target and registered
+implementation before selecting a kernel. PyTorch uses the `cuda` device
+type for ROCm as well.
 
 ## Complete the change
 

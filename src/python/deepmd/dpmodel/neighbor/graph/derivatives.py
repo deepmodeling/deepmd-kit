@@ -1,13 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Assemble per-node force and virial from a per-edge gradient g_e = dE/d(edge_vec).
+"""Scatter the derivatives of directed edges and unordered pairs.
 
-For each directed edge, ``edge_vec = r_src - r_dst``. The force on node k is
-``F_k = sum_{dst=k} g_e - sum_{src=k} g_e``. The edge virial is the negative
-outer product ``w_e = -g_e (x) edge_vec_e``.
-Each directed edge contributes its full virial to its source atom, whereas
-``pair_force_virial`` splits an undirected pair's virial evenly between its
-endpoints. Frame virials sum only the contributions from that frame.
-Padding/guard edges (edge_mask == 0) are zeroed before any scatter.
+For a displacement ``r_src - r_dst`` with energy gradient ``g``, the force
+contributions are ``-g`` on the source and ``+g`` on the destination.
+The virial is the negative outer product of the gradient and displacement.
 """
 
 from __future__ import (
@@ -45,30 +41,26 @@ def edge_force_virial(
     virial_precision: object | None = None,
     ignore_self_force: bool = False,
 ) -> tuple[Array, Array | None, Array | None]:
-    """Assemble per-node force/atom-virial and PER-FRAME virial from ``g_e``.
+    """Compute forces and virials from directed edge gradients.
 
-    Handles the fully general layout: multi-frame, RAGGED (different per-frame
-    node and edge counts), padding/guard EDGES (``edge_mask == 0``), and a padded
-    NODE axis (``node_capacity`` > ``sum(n_node)``).
+    Assign each edge virial to its source atom, then sum atomic virials
+    within each frame. Frame sizes and edge counts can vary independently.
 
     Parameters
     ----------
     g_e
         (E, 3) per-edge gradient ``dE/d(edge_vec)``.
     edge_vec
-        (E, 3) per-edge displacement ``r_src - r_dst``; padding edges are zero.
+        (E, 3) per-edge displacement ``r_src - r_dst``, zero for padding.
     edge_index
         (2, E) ``[src, dst]`` node endpoints of each edge.
     edge_mask
-        (E,) boolean valid-edge mask; padding/guard edges (``False``) are zeroed
-        before any scatter.
+        (E,) validity mask. Masked edges contribute neither force nor virial.
     n_node
-        (nf,) per-frame REAL node counts. Real nodes occupy the compact prefix
-        ``[0, sum(n_node))`` frame-major; ``nf = n_node.shape[0]``.
+        (nf,) node counts. Frames occupy consecutive blocks before padding.
     node_capacity
-        Size of the node axis, defaulting to ``sum(n_node)``. Padding nodes
-        receive zero force and atomic virial and leave frame assignment
-        unchanged.
+        Node axis length N, defaulting to ``sum(n_node)``. Padding nodes
+        receive zero force and virial.
     compute_virial
         Whether to assemble the per-atom and frame virials. Both are
         ``None`` when only forces are requested.
@@ -84,11 +76,9 @@ def edge_force_virial(
     force
         (N, 3) per-node force.
     atom_virial
-        (N, 3, 3) per-node virial, full-to-``src`` attribution.
+        (N, 3, 3) per-node virial.
     virial
-        (nf, 3, 3) PER-FRAME virial. A multi-frame graph keeps each frame's
-        virial separate (DeePMD virials are per frame); edges are assigned to a
-        frame via the frame of their ``dst`` node.
+        (nf, 3, 3) per-frame virial.
     """
     return _displacement_derivatives(
         g_e,
@@ -113,16 +103,10 @@ def pair_force_virial(
     *,
     compute_virial: bool = True,
 ) -> tuple[Array, Array | None, Array | None]:
-    """Assemble per-node force/atom-virial and PER-FRAME virial of a pair set.
+    """Compute forces and virials from unordered pairs listed once per frame.
 
-    A pair set lists every unordered pair once (see
-    :class:`~deepmd.dpmodel.neighbor.graph.pair_graph.PairGraph`), so its
-    per-pair gradient ``g_p = dE/d(pair_vec)`` acts on both endpoints:
-    ``pair_vec = r_src - r_dst`` gives ``F_dst += g_p`` and ``F_src -= g_p``,
-    as for an edge. The pair virial ``w = -g_p (x) pair_vec`` is split evenly
-    between the two endpoints, which keeps the atomic virial independent of
-    the order in which a pair is listed; its per-frame sum is the sum of
-    ``w`` over the pairs of that frame.
+    Each endpoint receives half the pair virial, independent of the order
+    of the two atoms. Atomic virials are summed separately for each frame.
 
     Parameters
     ----------
@@ -133,12 +117,12 @@ def pair_force_virial(
     pair_index
         (2, P) ``[src, dst]`` node endpoints of each pair.
     pair_mask
-        (P,) boolean real-pair mask; guard pairs (``False``) are zeroed
-        before any scatter.
+        (P,) validity mask. Masked pairs contribute neither force nor virial.
     n_node
         (nf,) per-frame node counts.
     node_capacity
-        Size of the node axis ``N``; ``None`` takes ``sum(n_node)``.
+        Node axis length N, defaulting to ``sum(n_node)``. Padding nodes
+        receive zero force and virial.
     compute_virial
         Whether to assemble the per-atom and frame virials. Both are
         ``None`` when only forces are requested.

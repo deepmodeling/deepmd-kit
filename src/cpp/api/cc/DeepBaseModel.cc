@@ -1,73 +1,80 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "DeepBaseModel.h"
 
-#include <cmath>
-#include <memory>
-#include <stdexcept>
+#include <numeric>
 
-#include "AtomMap.h"
-#include "common.h"
+#include "ensemble_statistics.h"
 
 using namespace deepmd;
 
-DeepBaseModel::DeepBaseModel() : inited(false) {}
+DeepBaseModel::DeepBaseModel() = default;
 
-DeepBaseModel::~DeepBaseModel() {}
+DeepBaseModel& DeepBaseModel::operator=(const DeepBaseModel&) = default;
+
+DeepBaseModelBackend& DeepBaseModel::backend() const {
+  if (!dpbase) {
+    throw deepmd_exception("Initialize the model with a .pt2 file first.");
+  }
+  return *dpbase;
+}
+
+DeepBaseModel::~DeepBaseModel() = default;
 
 void DeepBaseModel::print_summary(const std::string& pre) const {
   deepmd::print_summary(pre);
 }
 
-double DeepBaseModel::cutoff() const { return dpbase->cutoff(); }
+double DeepBaseModel::cutoff() const { return backend().cutoff(); }
 
-int DeepBaseModel::numb_types() const { return dpbase->numb_types(); }
+int DeepBaseModel::numb_types() const { return backend().numb_types(); }
 
-int DeepBaseModel::numb_types_spin() const { return dpbase->numb_types_spin(); }
+int DeepBaseModel::numb_types_spin() const {
+  return backend().numb_types_spin();
+}
 
 bool DeepBaseModel::requires_global_natoms() const {
-  return dpbase->requires_global_natoms();
+  return backend().requires_global_natoms();
 }
 
 void DeepBaseModel::set_global_natoms(std::int64_t count) {
-  dpbase->set_global_natoms(count);
+  backend().set_global_natoms(count);
 }
 
-int DeepBaseModel::dim_fparam() const { return dpbase->dim_fparam(); }
+int DeepBaseModel::dim_fparam() const { return backend().dim_fparam(); }
 
-int DeepBaseModel::dim_aparam() const { return dpbase->dim_aparam(); }
+int DeepBaseModel::dim_aparam() const { return backend().dim_aparam(); }
 
 void DeepBaseModel::get_type_map(std::string& type_map) {
-  dpbase->get_type_map(type_map);
+  backend().get_type_map(type_map);
 }
 
 const std::vector<std::string>& DeepBaseModel::get_citation_keys() const {
   static const std::vector<std::string> empty;
-  return dpbase ? dpbase->get_citation_keys() : empty;
+  return dpbase ? backend().get_citation_keys() : empty;
 }
 
-bool DeepBaseModel::is_aparam_nall() const { return dpbase->is_aparam_nall(); }
+bool DeepBaseModel::is_aparam_nall() const {
+  return backend().is_aparam_nall();
+}
 
 bool DeepBaseModel::has_default_fparam() const {
-  return dpbase->has_default_fparam();
+  return backend().has_default_fparam();
 }
 
-DeepBaseModelDevi::DeepBaseModelDevi() : inited(false), numb_models(0) {}
+DeepBaseModelDevi::DeepBaseModelDevi() = default;
 
-DeepBaseModelDevi::~DeepBaseModelDevi() {}
+DeepBaseModelDevi& DeepBaseModelDevi::operator=(const DeepBaseModelDevi&) =
+    default;
+
+DeepBaseModelDevi::~DeepBaseModelDevi() = default;
 
 template <typename VALUETYPE>
 void DeepBaseModelDevi::compute_avg(VALUETYPE& dener,
                                     const std::vector<VALUETYPE>& all_energy) {
-  assert(all_energy.size() == numb_models);
-  if (numb_models == 0) {
-    return;
-  }
-
-  dener = 0;
-  for (unsigned ii = 0; ii < numb_models; ++ii) {
-    dener += all_energy[ii];
-  }
-  dener /= (VALUETYPE)(numb_models);
+  detail::check_model_count<deepmd_exception>(all_energy.size(),
+                                              dpbases.size());
+  dener = std::accumulate(all_energy.begin(), all_energy.end(), VALUETYPE{}) /
+          static_cast<VALUETYPE>(all_energy.size());
 }
 
 template void DeepBaseModelDevi::compute_avg<double>(
@@ -80,23 +87,7 @@ template <typename VALUETYPE>
 void DeepBaseModelDevi::compute_avg(
     std::vector<VALUETYPE>& avg,
     const std::vector<std::vector<VALUETYPE>>& xx) {
-  assert(xx.size() == numb_models);
-  if (numb_models == 0) {
-    return;
-  }
-
-  avg.resize(xx[0].size());
-  fill(avg.begin(), avg.end(), VALUETYPE(0.));
-
-  for (unsigned ii = 0; ii < numb_models; ++ii) {
-    for (unsigned jj = 0; jj < avg.size(); ++jj) {
-      avg[jj] += xx[ii][jj];
-    }
-  }
-
-  for (unsigned jj = 0; jj < avg.size(); ++jj) {
-    avg[jj] /= VALUETYPE(numb_models);
-  }
+  deepmd::detail::ensemble_mean<deepmd_exception>(avg, xx, dpbases.size());
 }
 
 template void DeepBaseModelDevi::compute_avg<double>(
@@ -111,32 +102,8 @@ void DeepBaseModelDevi::compute_std(
     const std::vector<VALUETYPE>& avg,
     const std::vector<std::vector<VALUETYPE>>& xx,
     const int& stride) {
-  assert(xx.size() == numb_models);
-  if (numb_models == 0) {
-    return;
-  }
-
-  unsigned ndof = avg.size();
-  unsigned nloc = ndof / stride;
-  assert(nloc * stride == ndof);
-
-  std.resize(nloc);
-  fill(std.begin(), std.end(), VALUETYPE(0.));
-
-  for (unsigned ii = 0; ii < numb_models; ++ii) {
-    for (unsigned jj = 0; jj < nloc; ++jj) {
-      const VALUETYPE* tmp_f = &(xx[ii][static_cast<size_t>(jj) * stride]);
-      const VALUETYPE* tmp_avg = &(avg[static_cast<size_t>(jj) * stride]);
-      for (unsigned dd = 0; dd < stride; ++dd) {
-        VALUETYPE vdiff = tmp_f[dd] - tmp_avg[dd];
-        std[jj] += vdiff * vdiff;
-      }
-    }
-  }
-
-  for (unsigned jj = 0; jj < nloc; ++jj) {
-    std[jj] = sqrt(std[jj] / VALUETYPE(numb_models));
-  }
+  deepmd::detail::ensemble_deviation<deepmd_exception>(std, avg, xx,
+                                                       dpbases.size(), stride);
 }
 
 template void DeepBaseModelDevi::compute_std<double>(
@@ -192,19 +159,7 @@ void DeepBaseModelDevi::compute_relative_std(std::vector<VALUETYPE>& std,
                                              const std::vector<VALUETYPE>& avg,
                                              const VALUETYPE eps,
                                              const int& stride) {
-  unsigned ndof = avg.size();
-  unsigned nloc = std.size();
-  assert(nloc * stride == ndof);
-
-  for (unsigned ii = 0; ii < nloc; ++ii) {
-    const VALUETYPE* tmp_avg = &(avg[static_cast<size_t>(ii) * stride]);
-    VALUETYPE f_norm = 0.0;
-    for (unsigned dd = 0; dd < stride; ++dd) {
-      f_norm += tmp_avg[dd] * tmp_avg[dd];
-    }
-    f_norm = sqrt(f_norm);
-    std[ii] /= f_norm + eps;
-  }
+  deepmd::detail::relative_deviation<deepmd_exception>(std, avg, eps, stride);
 }
 
 template void DeepBaseModelDevi::compute_relative_std<double>(

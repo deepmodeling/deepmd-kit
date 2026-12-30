@@ -8,7 +8,7 @@ PairStyle(deepspin, PairDeepSpin)
 #ifndef LMP_PAIR_NNP_SPIN_H
 #define LMP_PAIR_NNP_SPIN_H
 
-#include "model_frame.h"
+#include "pair_model_host.h"
 
 namespace LAMMPS_NS {
 class PairDeepSpin : public PairModelHost<deepmd_compat::DeepSpin> {

@@ -12,11 +12,11 @@ from deepmd.train.loss import (
     TensorLoss,
 )
 
-from ....cases.data.neighbor_lists import (
-    get_tols,
-)
 from ....cases.seed import (
     GLOBAL_SEED,
+)
+from ...support.precision import (
+    get_tols,
 )
 
 
@@ -192,3 +192,94 @@ def test_density_excludes_empty_grids_and_padding() -> None:
     torch.testing.assert_close(
         pred.grad, pred.new_tensor([[0.0, 0.0], [6.0, 0.0], [1.0, 0.0], [0.0, 0.0]])
     )
+
+
+def _readout_model(fitting: dict) -> torch.nn.Module:
+    """Build a small model sharing one descriptor across distinct output kinds."""
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+
+    return get_model(
+        {
+            "type_map": ["O", "H"],
+            "descriptor": {
+                "type": "se_e2_a",
+                "sel": [4, 4],
+                "rcut": 3.0,
+                "rcut_smth": 2.0,
+                "neuron": [2, 4],
+                "axis_neuron": 2,
+                "seed": GLOBAL_SEED,
+            },
+            "fitting_net": {"neuron": [4], "seed": GLOBAL_SEED, **fitting},
+        }
+    )
+
+
+def test_tensor_and_dos_loss_binding_respects_output_kind() -> None:
+    """Tensor and DOS losses bind from ModelOutputDef and reject properties."""
+    from deepmd.train.loss import (
+        DOSLoss,
+        PropertyLoss,
+    )
+
+    dipole = _readout_model({"type": "dipole"})
+    dipole_loss = TensorLoss.from_config(dipole, 1e-3, pref=1.0, pref_atomic=1.0)
+    assert dipole_loss.required_outputs == {"dipole", "global_dipole"}
+    assert [(r.key, r.ndof, r.atomic) for r in dipole_loss.label_requirement] == [
+        ("atomic_dipole", 3, True),
+        ("dipole", 3, False),
+    ]
+
+    polar = _readout_model({"type": "polar"})
+    polar_loss = TensorLoss.from_config(polar, 1e-3, pref=1.0, pref_atomic=1.0)
+    assert polar_loss.required_outputs == {"polar", "global_polar"}
+    assert [(r.key, r.ndof, r.atomic) for r in polar_loss.label_requirement] == [
+        ("atomic_polarizability", 9, True),
+        ("polarizability", 9, False),
+    ]
+
+    for task_dim in (2, 3):
+        prop_dipole = _readout_model(
+            {"type": "property", "property_name": "dipole", "task_dim": task_dim}
+        )
+        with pytest.raises(ValueError, match="dipole or polar"):
+            TensorLoss.from_config(prop_dipole, 1e-3, pref=1.0, pref_atomic=1.0)
+        prop_loss = PropertyLoss.from_config(prop_dipole, 1e-3)
+        assert prop_loss.var_name == "dipole"
+        assert prop_loss.task_dim == task_dim
+        assert prop_loss.required_outputs == {"dipole"}
+
+    prop_default = _readout_model({"type": "property", "task_dim": 2})
+    with pytest.raises(ValueError, match="dipole or polar"):
+        TensorLoss.from_config(prop_default, 1e-3, pref=1.0, pref_atomic=1.0)
+
+    dos = _readout_model({"type": "dos", "numb_dos": 5})
+    dos_loss = DOSLoss.from_config(
+        dos,
+        1e-3,
+        start_pref_dos=1.0,
+        limit_pref_dos=1.0,
+        start_pref_ados=1.0,
+        limit_pref_ados=1.0,
+    )
+    assert dos_loss.required_outputs == {"atom_dos", "dos"}
+    assert [(r.key, r.ndof, r.atomic) for r in dos_loss.label_requirement] == [
+        ("atom_dos", 5, True),
+        ("dos", 5, False),
+    ]
+
+    prop_dos = _readout_model(
+        {"type": "property", "property_name": "dos", "task_dim": 5}
+    )
+    with pytest.raises(ValueError, match="DOS model"):
+        DOSLoss.from_config(prop_dos, 1e-3, start_pref_dos=1.0, limit_pref_dos=1.0)
+
+    with pytest.raises(ValueError, match="global_tensor_name"):
+        TensorLoss("property", 2, "dipole", pref=1.0)
+
+    custom = TensorLoss(
+        "quadrupole", 5, "quadrupole", pref=1.0, global_tensor_name="global_quadrupole"
+    )
+    assert custom.required_outputs == {"global_quadrupole"}

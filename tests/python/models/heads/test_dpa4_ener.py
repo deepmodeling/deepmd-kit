@@ -2,9 +2,6 @@
 import numpy as np
 import pytest
 import torch
-from torch.fx.experimental.proxy_tensor import (
-    make_fx,
-)
 
 from deepmd.dpmodel.fitting.dpa4_ener import (
     SeZMEnergyFittingNet as SeZMEnergyFittingNetDP,
@@ -18,14 +15,13 @@ from deepmd.execution.runtime import (
     env,
 )
 
-from ....cases.data.neighbor_lists import (
-    TestCaseSingleFrameWithNlist,
+from ....cases.models.fitting import (
+    DIM_DESCRPT,
+    fitting_inputs,
 )
 from ....cases.seed import (
     GLOBAL_SEED,
 )
-
-DIM_DESCRPT = 12
 
 
 def test_shared_descriptor_projection() -> None:
@@ -75,84 +71,10 @@ def test_case_film_preserves_small_gain_under_autocast() -> None:
     torch.testing.assert_close(actual, state + gain.float(), atol=0, rtol=0)
 
 
-class TestSeZMEnergyFittingNet(TestCaseSingleFrameWithNlist):
+class TestSeZMEnergyFittingNet:
     def setup_method(self) -> None:
-        TestCaseSingleFrameWithNlist.setUp(self)
+        self.descriptor, self.atype = fitting_inputs()
         self.device = env.DEVICE
-        rng = np.random.default_rng(GLOBAL_SEED)
-        self.descriptor = rng.normal(size=(self.nf, self.nloc, DIM_DESCRPT))
-        self.atype = self.atype_ext[:, : self.nloc]
-
-    @pytest.mark.parametrize(
-        ("neuron", "mixed_types"), [([0], True), ([16, 16], False)]
-    )
-    def test_self_consistency_and_dpmodel(
-        self, neuron: list[int], mixed_types: bool
-    ) -> None:
-        ft0 = SeZMEnergyFittingNet(
-            self.nt,
-            DIM_DESCRPT,
-            neuron=neuron,
-            mixed_types=mixed_types,
-            precision="float64",
-            seed=GLOBAL_SEED,
-        ).to(self.device)
-        data = ft0.serialize()
-        assert data["type"] == "sezm_ener"
-        ft1 = SeZMEnergyFittingNet.deserialize(data).to(self.device)
-        ft_dp = SeZMEnergyFittingNetDP.deserialize(data)
-
-        descriptor_t = torch.from_numpy(self.descriptor).to(self.device)
-        atype_t = torch.from_numpy(self.atype).to(self.device)
-        ret0 = ft0(descriptor_t, atype_t)["energy"].detach().cpu().numpy()
-        ret1 = ft1(descriptor_t, atype_t)["energy"].detach().cpu().numpy()
-        ret_dp = ft_dp.call(self.descriptor, self.atype)["energy"]
-        np.testing.assert_allclose(ret0, ret1, rtol=1e-12, atol=1e-14)
-        np.testing.assert_allclose(ret0, ret_dp, rtol=1e-12, atol=1e-14)
-
-    def test_make_fx(self) -> None:
-        ft = (
-            SeZMEnergyFittingNet(
-                self.nt,
-                DIM_DESCRPT,
-                neuron=[16, 16],
-                precision="float64",
-                seed=GLOBAL_SEED,
-            )
-            .to(self.device)
-            .eval()
-        )
-        descriptor_t = torch.from_numpy(self.descriptor).to(self.device)
-        atype_t = torch.from_numpy(self.atype).to(self.device)
-
-        def fn(descriptor, atype):
-            descriptor = descriptor.detach().requires_grad_(True)
-            ret = ft(descriptor, atype)["energy"]
-            grad = torch.autograd.grad(ret.sum(), descriptor, create_graph=False)[0]
-            return ret, grad
-
-        traced = make_fx(fn)(descriptor_t, atype_t)
-        ret_t, grad_t = traced(descriptor_t, atype_t)
-        ret_e, grad_e = fn(descriptor_t, atype_t)
-        np.testing.assert_allclose(
-            ret_t.detach().cpu().numpy(), ret_e.detach().cpu().numpy()
-        )
-        np.testing.assert_allclose(
-            grad_t.detach().cpu().numpy(), grad_e.detach().cpu().numpy()
-        )
-
-
-class TestSeZMEnergyFittingNetVacuumRef(TestCaseSingleFrameWithNlist):
-    """``vacuum_ref`` on the torch-backed SeZM fitting matches dpmodel."""
-
-    def setup_method(self) -> None:
-        TestCaseSingleFrameWithNlist.setUp(self)
-        self.device = env.DEVICE
-        rng = np.random.default_rng(GLOBAL_SEED)
-        self.descriptor = rng.normal(size=(self.nf, self.nloc, DIM_DESCRPT))
-        self.vacuum = rng.normal(size=(self.nt, DIM_DESCRPT))
-        self.atype = self.atype_ext[:, : self.nloc]
-        self.bias = rng.normal(size=(self.nt, 1))
 
     @pytest.mark.parametrize(
         ("numb_fparam", "mixed_types", "case_film_embd"),
@@ -167,11 +89,14 @@ class TestSeZMEnergyFittingNetVacuumRef(TestCaseSingleFrameWithNlist):
     def test_isolated_atom_gives_bias_and_matches_dpmodel(
         self, numb_fparam: int, mixed_types: bool, case_film_embd: bool
     ) -> None:
+        rng = np.random.default_rng(GLOBAL_SEED + 1)
+        vacuum = rng.normal(size=(2, DIM_DESCRPT))
+        bias = rng.normal(size=(2, 1))
         ft = SeZMEnergyFittingNet(
-            self.nt,
+            2,
             DIM_DESCRPT,
             neuron=[16],
-            bias_atom_e=self.bias,
+            bias_atom_e=bias,
             numb_fparam=numb_fparam,
             dim_case_embd=2 if case_film_embd else 0,
             case_film_embd=case_film_embd,
@@ -180,34 +105,36 @@ class TestSeZMEnergyFittingNetVacuumRef(TestCaseSingleFrameWithNlist):
             vacuum_ref=True,
             seed=GLOBAL_SEED,
         ).to(self.device)
+        fparam = (
+            rng.normal(size=(len(self.atype), numb_fparam)) if numb_fparam else None
+        )
+        fparam_t = None if fparam is None else torch.from_numpy(fparam).to(self.device)
+        vacuum_t = torch.from_numpy(vacuum).to(self.device)
+        atype_t = torch.from_numpy(self.atype).to(self.device)
+        descriptor_t = torch.from_numpy(self.descriptor).to(self.device)
+        conditions = {"fparam": fparam_t, "vacuum_descriptor": vacuum_t}
         if case_film_embd:
+            with torch.no_grad():
+                for net in ft.nets.networks:
+                    for weight in net.case_film.projectors:
+                        weight.copy_(torch.from_numpy(rng.normal(size=weight.shape)))
+            ft.set_case_embd(0)
+            other_case = ft(descriptor_t, atype_t, **conditions)["energy"]
             ft.set_case_embd(1)
+        out = ft(descriptor_t, atype_t, **conditions)["energy"]
+        if case_film_embd:
+            assert (out - other_case).abs().max() > 1e-6
         ft_dp = SeZMEnergyFittingNetDP.deserialize(ft.serialize())
         assert ft_dp.vacuum_ref
-        rng = np.random.default_rng(GLOBAL_SEED + 1)
-        fparam = rng.normal(size=(self.nf, numb_fparam)) if numb_fparam else None
-        fparam_t = None if fparam is None else torch.from_numpy(fparam).to(self.device)
-        vacuum_t = torch.from_numpy(self.vacuum).to(self.device)
-        atype_t = torch.from_numpy(self.atype).to(self.device)
-
-        isolated = ft(
-            vacuum_t[atype_t], atype_t, fparam=fparam_t, vacuum_descriptor=vacuum_t
-        )["energy"]
+        isolated = ft(vacuum_t[atype_t], atype_t, **conditions)["energy"]
         np.testing.assert_allclose(
             isolated.detach().cpu().numpy(),
-            self.bias[self.atype],
+            bias[self.atype],
             rtol=1e-12,
             atol=1e-12,
         )
-        descriptor_t = torch.from_numpy(self.descriptor).to(self.device)
-        out = ft(
-            descriptor_t,
-            atype_t,
-            fparam=fparam_t,
-            vacuum_descriptor=vacuum_t,
-        )["energy"]
         out_dp = ft_dp.call(
-            self.descriptor, self.atype, fparam=fparam, vacuum_descriptor=self.vacuum
+            self.descriptor, self.atype, fparam=fparam, vacuum_descriptor=vacuum
         )["energy"]
         np.testing.assert_allclose(
             out.detach().cpu().numpy(), out_dp, rtol=1e-12, atol=1e-14

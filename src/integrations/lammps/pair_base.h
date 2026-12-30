@@ -1,124 +1,71 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#ifndef LAMMPS_VERSION_NUMBER
-#error Please define LAMMPS_VERSION_NUMBER to yyyymmdd
-#endif
-
 #ifndef LMP_PAIR_NNP_BASE_H
 #define LMP_PAIR_NNP_BASE_H
 
 #include <string>
 #include <vector>
 
-#include "pair.h"
-#ifdef DP_USE_CXX_API
-#include "deepmd/DeepBaseModel.h"
-namespace deepmd_compat = deepmd;
-#else
-#include "deepmd/deepmd.hpp"
-namespace deepmd_compat = deepmd::hpp;
-#endif
-
-#include "brick_neighbor_list.h"
 #include "global_atom_count.h"
+#include "model_common.h"
 #include "model_deviation.h"
-#include "neighbor.h"
+#include "pair.h"
+#include "parameter_source.h"
 
 namespace LAMMPS_NS {
-int deepmd_node_rank(MPI_Comm world);
-void prepare_parameter_computes(LAMMPS* lmp);
-void invoke_parameter_compute(LAMMPS* lmp, Compute* compute, int output);
-void make_fparam_from_compute(LAMMPS* lmp,
-                              const std::string& compute_fparam_id,
-                              int dim_fparam,
-                              std::vector<double>& fparam);
-void make_fparam_from_fix(LAMMPS* lmp,
-                          const std::string& fix_fparam_id,
-                          int dim_fparam,
-                          int fix_fparam_index,
-                          std::vector<double>& fparam);
-void make_aparam_from_compute(LAMMPS* lmp,
-                              const std::string& compute_aparam_id,
-                              int dim_aparam,
-                              std::vector<double>& aparam);
-
-void make_aparam_from_fix(LAMMPS* lmp,
-                          const std::string& id,
-                          int dim_aparam,
-                          std::vector<double>& aparam);
 
 class PairDeepBaseModel : public Pair {
  public:
   enum class ModelStyle { DeepMD, DeepSpin, DPA4Spin };
   PairDeepBaseModel(class LAMMPS*, ModelStyle);
-  virtual ~PairDeepBaseModel() override;
+  ~PairDeepBaseModel() override;
   void* extract(const char*, int&) override;
   void init_style() override;
   double memory_usage() override;
   void write_restart(FILE*) override;
   void read_restart(FILE*) override;
   double init_one(int i, int j) override;
-  void print_summary(const std::string pre) const;
   int get_dim_fparam() const { return dim_fparam; }
 
-  std::vector<std::string> type_names;
-  double ener_unit_cvt_factor, dist_unit_cvt_factor, force_unit_cvt_factor;
-  double precession_unit_cvt_factor;
-
  protected:
-  using Keyword = bool (*)(const std::string&);
   const ModelStyle model_style;
   virtual int model_device() { return deepmd_node_rank(world); }
-  Keyword keywords() const;
-  void reset_options();
-  void set_units();
-  void prepare_tallies(int eflag, int vflag);
-  void parse_options(int narg, char** arg, int iarg, Keyword is_key);
+  std::vector<std::string> model_paths(int narg, char** arg) const;
+  ModelDeviation::Options parse_options(int narg, char** arg, int iarg);
   void print_settings(const std::vector<std::string>& models,
                       int numb_types) const;
-  void set_coefficients(int narg, char** arg);
+  void cite_model(const std::vector<std::string>& keys) const;
+  void set_units();
+  void prepare_tallies(int eflag, int vflag);
+  void read_type_names(int narg, char** arg);
   void map_types(const std::vector<std::string>& model_types);
-  virtual void allocate();
-  double** scale;
+  void assign_type_pairs();
+  double** scale = nullptr;
   double model_cutoff = 0.;
-  double cutoff;
-  int numb_types_spin;
+  double cutoff = 0.;
+  double ener_unit_cvt_factor, dist_unit_cvt_factor, force_unit_cvt_factor;
+  double precession_unit_cvt_factor;
   GlobalAtomCount global_atoms;
-  // An explicit frame parameter replaces only the frame source.
-  std::vector<double> step_parameters(bool override_frame = false);
-
-  // Options, outputs and file of the deviation of the ensemble of models.
   ModelDeviation model_deviation;
-  int dim_fparam;
-  int dim_aparam;
-  int dim_chg_spin;
-  bool is_restart;
-  std::vector<double> fparam;
-  std::vector<double> aparam;
+  bool is_restart = false;
+
+  // An explicit frame parameter replaces only the frame source for this call.
+  StepParameters step_parameters(std::vector<double> frame_override = {});
+  int numb_types_spin = 0;
+  int dim_fparam = 0;
+  int dim_aparam = 0;
+  int dim_chg_spin = 0;
   std::vector<double> charge_spin;
 
-  std::string compute_fparam_id, fix_fparam_id;
-  std::string compute_aparam_id, fix_aparam_id;
-  int fix_fparam_index = -1;
-
-  void parse_spin_vector_option(const std::string& option,
-                                int& iarg,
-                                int narg,
-                                char** arg,
-                                bool (*is_key)(const std::string&));
-
-  void make_ttm_fparam(std::vector<double>& fparam);
-
-  void make_ttm_aparam(std::vector<double>& dparam);
-  std::string ttm_fix_id;
   // pair_coeff persists across pair_style commands. Only these resolved
   // indices depend on the currently loaded model.
+  std::vector<std::string> type_names;
   std::vector<int> type_idx_map;
+
+ private:
+  void print_summary() const;
+  ParameterSource frame_source, atom_source;
 };
 
 }  // namespace LAMMPS_NS
-
-void make_uniform_aparam(std::vector<double>& daparam,
-                         const std::vector<double>& aparam,
-                         const int& nlocal);
 
 #endif

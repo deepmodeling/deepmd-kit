@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 
 namespace {
 
@@ -14,10 +15,11 @@ void assemble_force_grad(T* grad_net,
                          int nloc,
                          int nnei,
                          int nframes) {
-  const int width = Components * nnei;
+  const std::size_t width = std::size_t(nnei) * Components;
+  const std::int64_t rows = std::int64_t(nframes) * nloc;
 #pragma omp parallel for
-  for (int row = 0; row < nframes * nloc; ++row) {
-    const std::size_t offset = std::size_t(row) * width;
+  for (std::int64_t row = 0; row < rows; ++row) {
+    const std::size_t offset = row * width;
     for (std::size_t a = offset; a < offset + width; ++a) {
       T value = 0;
       for (int d = 0; d < 3; ++d) {
@@ -30,7 +32,7 @@ void assemble_force_grad(T* grad_net,
     // copies repeat the local atom order within each frame.
     const T* frame = grad + (row / nloc) * nloc * 3;
     for (int k = 0; k < nnei; ++k) {
-      const std::size_t slot = std::size_t(row) * nnei + k;
+      const std::size_t slot = row * nnei + k;
       int j = nlist[slot];
       if (j < 0) {
         continue;
@@ -41,7 +43,7 @@ void assemble_force_grad(T* grad_net,
       for (int c = 0; c < Components; ++c) {
         const std::size_t a = slot * Components + c;
         for (int d = 0; d < 3; ++d) {
-          grad_net[a] += frame[j * 3 + d] * env_deriv[a * 3 + d];
+          grad_net[a] += frame[std::size_t(j) * 3 + d] * env_deriv[a * 3 + d];
         }
       }
     }

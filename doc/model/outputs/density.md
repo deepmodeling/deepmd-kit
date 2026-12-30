@@ -14,9 +14,10 @@ Add two arrays to each `set.*` directory of the [atomic system](../../data/syste
 | `grid.npy`    | `(nframes, ngrid, 3)` | Cartesian query points in Å         |
 | `density.npy` | `(nframes, ngrid, 1)` | Density at the corresponding points |
 
-Use a positive `ngrid` that is constant within a system. Different systems
-may use different grid sizes. Keep the density units consistent throughout
-the dataset, for example electrons per Å³. Predictions use the label units.
+Use a positive `ngrid` that is constant within a system. Keep frames with
+different grid sizes in separate training batches. Use consistent density
+units throughout the dataset, for example electrons per Å³. Predictions
+use the label units.
 
 Use a descriptor with a bounded neighborhood, such as DPA-2. Reserve the
 last entry of `model.type_map` for a grid type such as `X`. Keep only atoms
@@ -31,28 +32,31 @@ Set `model.fitting_net.type` to `density` and `loss.type` to `grid_density`.
 The fitting network accepts frame parameters. Omit `numb_aparam` because
 a query point has no corresponding atom.
 
-The loss averages squared errors over valid points in each frame and then
-over frames. A point with no neighbors still counts. The weights
-`start_pref_d` and `limit_pref_d` control this term. If either is nonzero,
-provide `density.npy` in every training and validation system. Both weights
-zero disable density supervision.
+The loss averages squared errors over the included points in each frame,
+then averages the frame means. A point with no neighbors still counts.
+Excluded points and frames with no included points do not.
 
-Each point has equal weight within its frame. The loss imposes no positivity
-or integrated electron count constraint. To check a total electron count,
-integrate the predicted values separately with the quadrature weights for
-your grid.
+The weights `start_pref_d` and `limit_pref_d` control this term. If either
+is nonzero, provide `density.npy` in every training and validation system.
+Set both weights to zero to disable density supervision.
+
+The loss imposes no positivity or integrated electron count constraint.
+To check the total electron count, integrate the predicted values using
+the quadrature weights for your grid.
 
 ## Check the QM9 example
 
 Run from a fresh copy of `examples/` in the source tree.
 
-```bash
-dp train properties/density/input.json -o density.out.json
-dp test -m density/model.ckpt-2.pt -s datasets/qm9/density/validation -n 1 -d density/check
+```{include} ../../../examples/properties/density/README.md
+---
+start-after: <!-- density -->
+end-before: <!-- /density -->
+---
 ```
 
-The test reports MAE and RMSE over valid grid points. The example has 24
-atoms and 125 points per frame. Expect 125 data rows in `density/check.density.out.0`,
+The test reports MAE and RMSE over included grid points in the units of
+`density.npy`. The example has 24 atoms and 125 points per frame. Expect 125 data rows in `density/check.density.out.0`,
 each with the reference value followed by the prediction.
 
 ## Predict on a grid

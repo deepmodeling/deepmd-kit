@@ -11,9 +11,6 @@ from __future__ import (
     annotations,
 )
 
-import hashlib
-import json
-import logging
 import math
 from collections.abc import (
     Callable,
@@ -21,23 +18,20 @@ from collections.abc import (
 from dataclasses import (
     dataclass,
     field,
+    replace,
 )
 from typing import (
     Any,
 )
 
 import array_api_compat
-import numpy as np
 
 from deepmd.dpmodel.array_api import (
-    to_numpy_array,
     xp_add_at,
     xp_asarray_nodetach,
     xp_hint_dynamic_size,
+    xp_nonempty_count,
     xp_uniform,
-)
-from deepmd.dpmodel.sharing import (
-    merge_statistic,
 )
 
 from .utils import (
@@ -48,8 +42,6 @@ from .wignerd import (
     quaternion_multiply,
     quaternion_z_rotation,
 )
-
-log = logging.getLogger(__name__)
 
 WignerCalculatorFn = Callable[[Any], "tuple[Any, Any]"]
 # Distance and keep weight to the keep-weighted envelope and radial basis, the
@@ -95,22 +87,24 @@ class EdgeCache:
     edge_quat
         Per-edge global-to-local quaternion actually used to build ``D_full`` and
         ``Dt_full`` with shape (E, 4). Includes the optional random local-Z roll.
-    D_to_m_cache
-        Lazy cache for projected D matrices keyed by a normalized
-        ``"lmax:mmax"`` identifier.
-    Dt_from_m_cache
-        Lazy cache for projected Dt matrices keyed by a normalized
-        ``"lmax:mmax"`` identifier.
+    D_to_m_cache, Dt_from_m_cache
+        Separate forward and inverse projections keyed by ``"lmax:mmax"``.
+        A value of None disables reuse for that direction.
+    wigner_runs
+        Packed rotations by maximum degree. Reuse requires the same edge
+        quaternion precision. None disables caching.
     csr_cache
         Lazy cache for endpoint CSR views used by segmented accelerated
         operators, keyed by endpoint role (``"dst"`` or ``"src"``). Built once
         per step and shared by every consumer.
     edge_mask
-        Validity mask for the padded standard-path layout with shape (E,) or
-        (E, 1); 1 marks a real edge, 0 a padded/invalid slot. ``None`` means
-        all slots are valid (e.g. the sparse
-        :func:`_edge_cache_from_arrays` path, where masking is folded into
-        the per-edge weights).
+        Optional additional validity mask for standalone operations with
+        shape (E,) or (E, 1). None applies no further mask. Graph caches
+        already fold invalid slots into zero envelope and radial weights.
+        Standalone callers supply degrees computed over the same valid edges.
+    destination_message
+        Destination features with shape (N, D, C_wide) for a two-source
+        convolution.
     """
 
     src: Any
@@ -124,12 +118,13 @@ class EdgeCache:
     inv_sqrt_deg: Any
     D_full: Any = None
     Dt_full: Any = None
-    D_to_m_cache: dict[str, Any] = field(default_factory=dict)
-    Dt_from_m_cache: dict[str, Any] = field(default_factory=dict)
+    D_to_m_cache: dict[str, Any] | None = field(default_factory=dict)
+    Dt_from_m_cache: dict[str, Any] | None = field(default_factory=dict)
     csr_cache: dict[str, Any] | None = field(default_factory=dict)
     edge_quat: Any = None
     edge_mask: Any = None
     destination_message: Any = None
+    wigner_runs: dict[int, Any] | None = field(default_factory=dict)
 
 
 def clamped_edge_geometry(
@@ -156,6 +151,30 @@ def clamped_edge_geometry(
     return mapped, xp.sqrt(read_squared + eps * eps)
 
 
+def apply_edge_mask(cache: EdgeCache) -> EdgeCache:
+    """Fold an explicit standalone validity mask into ``edge_env`` once.
+
+    Graph caches already carry zero envelopes on invalid slots and leave
+    ``edge_mask`` as ``None``, so this returns ``cache`` unchanged with no
+    array work. A standalone cache carrying ``edge_mask`` returns a shallow
+    copy whose ``edge_env`` is zeroed on invalid slots and whose ``edge_mask``
+    is cleared to ``None``, so downstream consumers neither omit nor reapply
+    the mask.
+    """
+    if cache.edge_mask is None:
+        return cache
+    xp = array_api_compat.array_namespace(cache.edge_env)
+    mask = xp.reshape(
+        xp_asarray_nodetach(
+            xp, cache.edge_mask, device=array_api_compat.device(cache.edge_env)
+        ),
+        cache.edge_env.shape,
+    )
+    active = mask if mask.dtype == xp.bool else mask > 0
+    edge_env = xp.where(active, cache.edge_env, xp.zeros_like(cache.edge_env))
+    return replace(cache, edge_env=edge_env, edge_mask=None)
+
+
 def restrict_edge_cache(
     cache: EdgeCache,
     rcut: float,
@@ -166,10 +185,12 @@ def restrict_edge_cache(
 ) -> EdgeCache:
     """Restrict a cache to a smaller cutoff and evaluate its cutoff weights.
 
-    The edges inside ``rcut`` are compacted in their existing order, and two
-    masked tail edges keep the symbolic edge axis at least two even for an
-    empty neighborhood. Lazy CSR and Wigner views are local to this cache.
-    Basis parameters remain shared, while both envelopes use ``rcut``.
+    The edges inside ``rcut`` are compacted in their existing order. When the
+    graph has at least one node, two masked tail edges keep the symbolic edge
+    axis at least two even for an empty neighborhood; a zero-node graph adds
+    no tail slots so endpoints remain in bounds. Lazy CSR and Wigner views are
+    local to this cache. Basis parameters remain shared, while both envelopes
+    use ``rcut``.
 
     Parameters
     ----------
@@ -187,12 +208,15 @@ def restrict_edge_cache(
     Returns
     -------
     EdgeCache
-        Retained edges followed by two masked slots, with local normalization
-        and independent lazy views. Geometry includes any contact clamp of the
-        parent cache.
+        Retained edges followed by two masked slots when nodes are present,
+        with local normalization and independent lazy views. Geometry includes
+        any contact clamp of the parent cache.
     """
+    cache = apply_edge_mask(cache)
     xp = array_api_compat.array_namespace(cache.edge_vec)
     device = array_api_compat.device(cache.edge_vec)
+    n_nodes = cache.deg.shape[0]
+    guards = xp_nonempty_count(n_nodes, 2)
     # === Step 1. Select active edges in their existing order ===
     keep = (cache.edge_len[:, 0] < rcut) & (cache.edge_env[:, 0] != 0)
     indices = xp.nonzero(keep)[0]
@@ -200,13 +224,13 @@ def restrict_edge_cache(
     retained = xp.ones_like(indices, dtype=xp.bool)
 
     def select(value: Any) -> Any:
-        tail = xp.zeros((2, *value.shape[1:]), dtype=value.dtype, device=device)
+        tail = xp.zeros((guards, *value.shape[1:]), dtype=value.dtype, device=device)
         return xp.concat((xp.take(value, indices, axis=0), tail), axis=0)
 
     # === Step 2. Append masked slots and evaluate the local envelopes ===
     src, dst = select(cache.src), select(cache.dst)
     edge_vec = select(cache.edge_vec)
-    mask = xp.concat((retained, xp.zeros((2,), dtype=xp.bool, device=device)))
+    mask = xp.concat((retained, xp.zeros((guards,), dtype=xp.bool, device=device)))
     weight = xp.astype(mask[:, None], edge_vec.dtype)
     zeros = xp.zeros((weight.shape[0], 2), dtype=edge_vec.dtype, device=device)
     edge_vec = edge_vec + xp.concat((zeros, 1.0 - weight), axis=1)
@@ -220,7 +244,7 @@ def restrict_edge_cache(
         edge_quat = select(cache.edge_quat) + xp.concat((1.0 - weight, zeros), axis=1)
     # === Step 3. Initialize normalization and cutoff-local lazy views ===
     return _finalize_edge_cache(
-        n_nodes=cache.deg.shape[0],
+        n_nodes=n_nodes,
         src=src,
         dst=dst,
         edge_type_feat=select(cache.edge_type_feat),
@@ -252,16 +276,12 @@ def _edge_cache_from_arrays(
     build_wigner: bool = True,
     gamma: Any = None,
     fused_radial: FusedRadialFn | None = None,
-    fused_wigner: WignerCalculatorFn | None = None,
 ) -> EdgeCache:
     """
     Build the global edge cache from a sparse edge list.
 
-    Private core, invoked only from ``DescrptDPA4._run_graph``. The descriptor's
-    own ``exclude_types`` masking is not applied here: ``_run_graph`` applies it
-    exactly once, upstream, on the ``NeighborGraph``'s ``edge_mask`` via
-    ``apply_pair_exclusion``. (Model-level ``pair_exclude_types`` is a separate,
-    graph-BUILD transform, already folded into the incoming graph.)
+    The incoming graph mask already includes model and descriptor pair
+    exclusions. Invalid slots use a finite direction and zero weights.
 
     Parameters
     ----------
@@ -296,9 +316,9 @@ def _edge_cache_from_arrays(
     wigner_calc
         Callable that converts edge-aligned quaternions into packed Wigner-D
         blocks.
-    fused_wigner
-        Optional fused replacement of ``wigner_calc`` that builds the packed
-        pair in one kernel pass.
+    build_wigner
+        Set to False to compute edge quaternions without materializing the
+        Wigner matrices.
     gamma
         Optional per-edge roll angles with shape (E,), used only when
         ``random_gamma`` is True. When None, drawn with the backend's RNG
@@ -346,13 +366,13 @@ def _edge_cache_from_arrays(
         edge_len=edge_len,
         eps=eps,
         random_gamma=random_gamma,
-        wigner_calc=fused_wigner if fused_wigner is not None else wigner_calc,
+        wigner_calc=wigner_calc,
         gamma=gamma,
         build_full=build_wigner,
     )  # (E, D, D), (E, D, D), (E, 4)
 
     # === Step 5. Edge type features ===
-    edge_type_feat = build_edge_type_feat(type_ebed, src, dst)
+    edge_type_feat = xp.take(type_ebed, src, axis=0) + xp.take(type_ebed, dst, axis=0)
     edge_type_feat = edge_type_feat * xp.astype(edge_keep_f, edge_type_feat.dtype)
 
     return _finalize_edge_cache(
@@ -404,9 +424,8 @@ def _build_edge_wigner(
         ``[0, 2*pi)``.
     build_full
         Whether to materialize the full ``(E, D, D)`` Wigner-D blocks. When
-        False (all message-passing blocks take the Cartesian path), only the
-        quaternion is returned and the blocks are ``None``; the geometric
-        initial embedding reconstructs the zonal coupling from the quaternion.
+        False, only the quaternion is returned. The initial embedding can
+        compute zonal coefficients directly from this quaternion.
 
     Returns
     -------
@@ -457,46 +476,11 @@ def _finalize_edge_cache(
     edge_quat: Any,
     deg_norm_floor: Any,
 ) -> EdgeCache:
-    """
-    Assemble the shared `EdgeCache` layout.
+    """Complete the edge cache with smooth destination degrees.
 
-    Parameters
-    ----------
-    n_nodes
-        Number of local nodes in the flattened frame-major layout.
-    src
-        Source node indices with shape (E,).
-    dst
-        Destination node indices with shape (E,).
-    edge_type_feat
-        Per-edge type features with shape (E, C).
-    edge_vec
-        Edge vectors with shape (E, 3).
-    edge_len
-        Regularized read distances with shape (E, 1) in Å.
-    edge_rbf
-        Radial basis features with shape (E, n_radial).
-    edge_env
-        Smooth edge envelope weights with shape (E, 1).
-    D_full
-        Packed Wigner-D matrices with shape (E, D, D), or None when the
-        full Wigner-D construction is skipped (all-Cartesian model).
-    Dt_full
-        Transposed packed Wigner-D matrices with shape (E, D, D), or None
-        when the full Wigner-D construction is skipped.
-    edge_quat
-        Global-to-local quaternions used to build the Wigner-D matrices with
-        shape (E, 4).
-    deg_norm_floor
-        Floor added to the envelope-squared degree before the inverse-sqrt
-        normalization. A tiny ``eps`` reproduces the legacy behavior; an
-        ``O(1)`` value makes sparse-neighborhood features vanish smoothly at
-        ``rcut`` instead of saturating and kinking.
-
-    Returns
-    -------
-    EdgeCache
-        Finalized per-edge cache shared by eager and compile paths.
+    Each degree is the sum of squared incoming envelopes. The factor
+    ``(deg + deg_norm_floor) ** (-1/2)`` limits amplification near the
+    cutoff in sparse neighborhoods.
     """
     xp = array_api_compat.array_namespace(edge_vec, dst)
     device = array_api_compat.device(edge_vec)
@@ -520,403 +504,40 @@ def _finalize_edge_cache(
         inv_sqrt_deg=inv_sqrt_deg,
         D_full=D_full,
         Dt_full=Dt_full,
-        D_to_m_cache={},
-        Dt_from_m_cache={},
-        csr_cache={},
         edge_quat=edge_quat,
     )
-
-
-def build_edge_type_feat(
-    type_ebed: Any,
-    src: Any,
-    dst: Any,
-) -> Any:
-    """
-    Build per-edge type features by summing src/dst embeddings.
-
-    Parameters
-    ----------
-    type_ebed
-        Per-node type embedding with shape (N, C).
-    src
-        Source node indices with shape (E,).
-    dst
-        Destination node indices with shape (E,).
-
-    Returns
-    -------
-    Array
-        Per-edge type features with shape (E, C).
-    """
-    xp = array_api_compat.array_namespace(type_ebed, src, dst)
-    # === Step 1. Normalize index dtypes ===
-    if src.dtype != xp.int64:
-        src = xp.astype(src, xp.int64)
-    if dst.dtype != xp.int64:
-        dst = xp.astype(dst, xp.int64)
-
-    # === Step 2. Sum source and destination embeddings ===
-    return xp.take(type_ebed, src, axis=0) + xp.take(type_ebed, dst, axis=0)
 
 
 def edge_cache_to_dtype(cache: EdgeCache, dtype: Any) -> EdgeCache:
-    """
-    Convert all floating-point tensors in EdgeCache to the specified dtype.
-
-    Integer tensors (src, dst) are unchanged, and so is the node gate, which
-    no block reads: it is applied to the fitting output in global precision.
-    This is a standalone function (not a method) to keep it side-effect free.
-
-    Parameters
-    ----------
-    cache
-        The edge feature cache to convert.
-    dtype
-        Target dtype for floating-point tensors.
-
-    Returns
-    -------
-    EdgeCache
-        New cache with converted tensors.
-    """
+    """Cast features, retain CSR topology and invalidate rotation projections."""
     xp = array_api_compat.array_namespace(cache.edge_vec)
-    # Handle Optional tensors explicitly.
-    # Use local variables with explicit None check and assignment.
-    _D_full = cache.D_full
-    _Dt_full = cache.Dt_full
-    _edge_quat = cache.edge_quat
-    D_full: Any = None
-    Dt_full: Any = None
-    edge_quat: Any = None
-    if _D_full is not None:
-        D_full = xp.astype(_D_full, dtype)
-    if _Dt_full is not None:
-        Dt_full = xp.astype(_Dt_full, dtype)
-    if _edge_quat is not None:
-        edge_quat = xp.astype(_edge_quat, dtype)
 
-    # CSR views contain only integer topology. Preserve them across the dtype
-    # conversion so every accelerated consumer shares the per-step sort.
+    def cast(value: Any) -> Any:
+        return None if value is None else xp.astype(value, dtype, copy=False)
+
+    # The CSR indices survive a precision change. Packed rotations depend on
+    # the quaternion values and must be rebuilt after rounding.
+    runs = cache.wigner_runs
+    if runs is not None:
+        matching = cache.edge_quat is not None and cache.edge_quat.dtype == dtype
+        runs = dict(runs) if matching else {}
     return EdgeCache(
         src=cache.src,
         dst=cache.dst,
-        edge_type_feat=xp.astype(cache.edge_type_feat, dtype),
-        edge_vec=xp.astype(cache.edge_vec, dtype),
-        edge_len=xp.astype(cache.edge_len, dtype),
-        edge_rbf=xp.astype(cache.edge_rbf, dtype),
-        edge_env=xp.astype(cache.edge_env, dtype),
-        deg=xp.astype(cache.deg, dtype),
-        inv_sqrt_deg=xp.astype(cache.inv_sqrt_deg, dtype),
-        D_full=D_full,
-        Dt_full=Dt_full,
+        edge_type_feat=cast(cache.edge_type_feat),
+        edge_vec=cast(cache.edge_vec),
+        edge_len=cast(cache.edge_len),
+        edge_rbf=cast(cache.edge_rbf),
+        edge_env=cast(cache.edge_env),
+        deg=cast(cache.deg),
+        inv_sqrt_deg=cast(cache.inv_sqrt_deg),
+        D_full=cast(cache.D_full),
+        Dt_full=cast(cache.Dt_full),
         D_to_m_cache=None if cache.D_to_m_cache is None else {},
         Dt_from_m_cache=None if cache.Dt_from_m_cache is None else {},
         csr_cache=None if cache.csr_cache is None else dict(cache.csr_cache),
-        edge_quat=edge_quat,
+        edge_quat=cast(cache.edge_quat),
         edge_mask=cache.edge_mask,
-        destination_message=(
-            xp.astype(cache.destination_message, dtype)
-            if cache.destination_message is not None
-            else None
-        ),
+        destination_message=cast(cache.destination_message),
+        wigner_runs=runs,
     )
-
-
-def _edge_distances(
-    coord: np.ndarray,
-    atype: np.ndarray,
-    box: np.ndarray | None,
-    rcut: float,
-    allowed: np.ndarray,
-) -> np.ndarray:
-    """Return the lengths of the neighbor-graph edges of one frame.
-
-    Parameters
-    ----------
-    coord : np.ndarray
-        Atom coordinates with shape (nloc, 3), in Å.
-    atype : np.ndarray
-        Atom types with shape (nloc,); a negative type marks a padding atom.
-    box : np.ndarray or None
-        Cell with shape (9,) in Å, or ``None`` for a non-periodic frame.
-    rcut : float
-        Cutoff radius in Å.
-    allowed : np.ndarray
-        Boolean matrix with shape (ntypes, ntypes); false for an excluded
-        type pair.
-
-    Returns
-    -------
-    np.ndarray
-        Lengths in Å of the edges from every real atom to every real neighbor
-        within ``rcut``, periodic images included and the atom itself left
-        out, with shape (nedges,).
-    """
-    from scipy.spatial import (
-        cKDTree,
-    )
-
-    from deepmd.dpmodel.neighbor.nlist import (
-        extend_coord_with_ghosts,
-    )
-    from deepmd.dpmodel.neighbor.region import (
-        normalize_coord,
-    )
-
-    real = atype >= 0
-    if not real.all():
-        coord = coord[real]
-        atype = atype[real]
-    if box is not None:
-        coord = normalize_coord(coord[None], box.reshape(1, 3, 3))[0]
-    # The images are ordered by shift length, so the first nloc extended
-    # atoms are the local atoms themselves.
-    ext_coord, ext_type, _ = extend_coord_with_ghosts(
-        coord[None], atype[None], None if box is None else box[None], rcut
-    )
-    ext_coord = ext_coord.reshape(-1, 3)
-    ext_type = ext_type[0]
-    pairs = cKDTree(coord).sparse_distance_matrix(
-        cKDTree(ext_coord), rcut, output_type="ndarray"
-    )
-    first, second = pairs["i"], pairs["j"]
-    keep = (second != first) & allowed[atype[first], ext_type[second]]
-    return pairs["v"][keep]
-
-
-def mean_envelope_mass(
-    sampled: list[dict[str, Any]],
-    radii: list[float],
-    *,
-    exponent: int,
-    ntypes: int,
-    exclude_types: list[tuple[int, int]],
-    atoms_per_system: int = 1024,
-) -> tuple[np.ndarray, int]:
-    """Mean envelope mass of the sampled neighborhoods at every cutoff.
-
-    The envelope mass of atom ``i`` at cutoff ``r_c`` is the degree that the
-    neighborhood normalization reads, ``m_i = sum_j E(r_ij; r_c)^2``, with
-    ``E`` the C^3 edge envelope. The neighbors are those of the neighbor
-    graph the descriptor reads: every atom within the largest cutoff, with no
-    capacity limit, after the model-level and descriptor-level pair
-    exclusions. The mean runs over the real atoms; padding atoms (negative
-    type) are skipped.
-
-    A system contributes whole frames on a linear grid over its nonempty
-    frames. The largest real atom count determines how many frames fit in
-    ``atoms_per_system``, with at least one frame per nonempty system. The
-    statistics sample holds the same number of batches of every system, so
-    this keeps the systems' equal weight while bounding the number of frames.
-    The neighbor search of a frame runs on a k-d tree over the periodic images,
-    so its time and memory grow linearly with the atom count.
-
-    Parameters
-    ----------
-    sampled : list[dict[str, Any]]
-        Sampled systems carrying ``coord`` with shape (nf, nloc * 3),
-        ``atype`` with shape (nf, nloc), an optional ``box`` with shape
-        (nf, 9) and optional model-level ``pair_exclude_types``.
-    radii : list[float]
-        Cutoff radii in Å at which the mass is measured.
-    exponent : int
-        Exponent of the C^3 edge envelope.
-    ntypes : int
-        Number of atom types.
-    exclude_types : list[tuple[int, int]]
-        Descriptor-level excluded type pairs.
-    atoms_per_system : int
-        Atom budget of the frames read from one sampled system.
-
-    Returns
-    -------
-    np.ndarray
-        Mean envelope mass per atom at every radius, with shape
-        (len(radii),), in float64.
-    int
-        Number of atoms averaged, the weight of the mean when the
-        measurements of several datasets are merged.
-
-    Raises
-    ------
-    ValueError
-        If the sample holds no atom, or if the mean mass is not positive (no
-        sampled atom has a neighbor inside a cutoff).
-    """
-    from .radial import (
-        C3CutoffEnvelope,
-    )
-
-    rcut = max(radii)
-    envelope = C3CutoffEnvelope(rcut=rcut, exponent=exponent)
-    mass_sum = np.zeros(len(radii), dtype=np.float64)
-    atom_count = 0
-    for system in sampled:
-        atype = to_numpy_array(system["atype"]).astype(np.int64)
-        counts = np.count_nonzero(atype >= 0, axis=1)
-        nonempty = np.flatnonzero(counts)
-        if nonempty.size == 0:
-            continue
-        limit = max(1, atoms_per_system // counts.max())
-        indices = np.linspace(
-            0, nonempty.size - 1, min(nonempty.size, limit), dtype=np.float64
-        )
-        frames = nonempty[indices.round().astype(np.int64)]
-        atype = atype[frames]
-        nframes, nloc = atype.shape
-        coord = to_numpy_array(system["coord"]).astype(np.float64)[frames]
-        box = system.get("box")
-        box = None if box is None else to_numpy_array(box).astype(np.float64)[frames]
-        allowed = np.ones((ntypes, ntypes), dtype=bool)
-        for first, second in [*exclude_types, *system.get("pair_exclude_types", [])]:
-            allowed[first, second] = allowed[second, first] = False
-        # === Step 1. Edge lengths of the training neighbor graph ===
-        distance = np.concatenate(
-            [
-                _edge_distances(
-                    coord[frame].reshape(nloc, 3),
-                    atype[frame],
-                    None if box is None else box[frame],
-                    rcut,
-                    allowed,
-                )
-                for frame in range(nframes)
-            ]
-        )
-        # === Step 2. Degree sum over the real atoms ===
-        # Every edge ends at a real atom, so the sum of the squared envelopes
-        # over the edges is the sum of the degrees over the real atoms.
-        atom_count += int(counts[frames].sum())
-        for index, radius in enumerate(radii):
-            mass_sum[index] += float(np.sum(envelope.call(distance, rcut=radius) ** 2))
-    if atom_count == 0:
-        raise ValueError("The statistics sample holds no atom")
-    mass = mass_sum / atom_count
-    if not np.all(mass > 0.0):
-        raise ValueError(
-            f"The mean envelope mass at cutoffs {list(radii)} Å is {mass.tolist()}; "
-            "the sampled atoms need neighbors inside every cutoff"
-        )
-    return mass, atom_count
-
-
-def load_or_measure_envelope_mass(
-    merged: Callable[[], list[dict[str, Any]]] | list[dict[str, Any]],
-    path: Any | None,
-    *,
-    radii: list[float],
-    exponent: int,
-    ntypes: int,
-    exclude_types: list[tuple[int, int]],
-) -> tuple[np.ndarray, int]:
-    """Read the mean envelope mass from a statistics file or measure it.
-
-    The record is keyed by the descriptor settings the measurement depends on
-    (cutoffs, envelope exponent and descriptor-level exclusions), so a
-    statistics file shared by differently configured descriptors never
-    returns another descriptor's mass. Model-level pair exclusions act on the
-    sampled data, like the data themselves, so a statistics file belongs to
-    one data and model configuration, as for the other statistics it holds.
-
-    Parameters
-    ----------
-    merged : Callable[[], list[dict]] or list[dict]
-        Sampled systems (see :func:`mean_envelope_mass`), or a lazy callable
-        that returns them; it is called only when no record exists.
-    path : DPPath or None
-        Statistics file directory, or None to measure without a record.
-    radii, exponent, ntypes, exclude_types
-        As in :func:`mean_envelope_mass`.
-
-    Returns
-    -------
-    np.ndarray
-        Mean envelope mass at every radius, with shape (len(radii),).
-    int
-        Number of atoms averaged.
-    """
-    key = json.dumps([list(radii), exponent, sorted(map(list, exclude_types))])
-    record = (
-        None
-        if path is None
-        else path
-        / f"dpa4_envelope_mass_{hashlib.sha256(key.encode()).hexdigest()[:16]}"
-    )
-    if record is not None and record.is_file():
-        stored = record.load_numpy()
-        mass, count = stored[1:], int(stored[0])
-    else:
-        mass, count = mean_envelope_mass(
-            merged() if callable(merged) else merged,
-            radii,
-            exponent=exponent,
-            ntypes=ntypes,
-            exclude_types=exclude_types,
-        )
-        if record is not None:
-            path.mkdir(parents=True, exist_ok=True)
-            record.save_numpy(np.concatenate(([count], mass)))
-    log.info(
-        "Mean envelope mass of %d training atoms at cutoffs %s Å: %s",
-        count,
-        [float(radius) for radius in radii],
-        [round(float(value), 4) for value in mass],
-    )
-    return mass, count
-
-
-def store_envelope_mass(descriptor: Any, mass: np.ndarray, count: int) -> None:
-    """Write a measured mean envelope mass into a descriptor's buffer.
-
-    The buffer is a backend array, so the stored value takes its dtype and
-    device; the atom count is kept beside it as the weight of the mean when
-    the measurements of several replicas are merged.
-
-    Parameters
-    ----------
-    descriptor
-        DPA4-family descriptor carrying ``envelope_mass`` and
-        ``envelope_count``.
-    mass
-        Mean envelope mass at every radius the descriptor reads, with shape
-        ``(len(radii),)``.
-    count
-        Number of atoms averaged.
-    """
-    xp = array_api_compat.array_namespace(descriptor.envelope_mass)
-    descriptor.envelope_mass[...] = xp.asarray(
-        mass,
-        dtype=descriptor.envelope_mass.dtype,
-        device=array_api_compat.device(descriptor.envelope_mass),
-    )
-    descriptor.envelope_count = float(count)
-
-
-def merge_envelope_mass(descriptor: Any, replica: Any, weight: float | None) -> None:
-    """Merge the envelope mass measured by a sharing replica into a descriptor.
-
-    The masses average over the atoms each descriptor measured, the atoms of
-    the replica weighted by its sampling probability relative to this
-    descriptor, as the shared statistics of other descriptors.
-
-    Parameters
-    ----------
-    descriptor
-        Descriptor that owns the shared parameters and receives the merge.
-    replica
-        Descriptor whose measurement is merged in.
-    weight
-        Sampling probability relative to the first sampled task, or
-        ``None`` when this replica supplies the first weighted observation.
-    """
-    total = merge_statistic(descriptor.envelope_count, replica.envelope_count, weight)
-    if total == 0.0:
-        return
-    mass = merge_statistic(
-        descriptor.envelope_count * descriptor.envelope_mass,
-        replica.envelope_count * replica.envelope_mass,
-        weight,
-    )
-    descriptor.envelope_mass[...] = mass / total
-    descriptor.envelope_count = total

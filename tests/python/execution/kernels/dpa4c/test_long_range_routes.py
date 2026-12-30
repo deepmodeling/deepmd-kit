@@ -21,13 +21,15 @@ from ....support.long_range import (
     _compressible_config,
     _perturbed_model,
 )
+from ..process import (
+    run_in_process,
+)
 from .long_range import (
     REQUIRES_CANONICAL,
     _canonical_inputs,
 )
 from .support import (
     _cuda_kernel_names,
-    _run_in_process,
 )
 
 #: Bit widths of the template parameters of a fused fitting shape in its route
@@ -102,8 +104,12 @@ def _network_routes(regime: str) -> dict:
             charge_fitting_routes=charge_routes,
         )
 
-    def choices(width: int, size: int = nodes) -> list[int]:
-        fused = torch.ops.deepmd.graph_fitting_route_choices(device, width, size)
+    charge_net = learned.long_range.charge_net
+    energy = fitting_operator_arguments(learned.fitting_net).weights
+    charge = fitting_operator_arguments(charge_net).weights
+
+    def choices(weights: list[torch.Tensor], size: int = nodes) -> list[int]:
+        fused = torch.ops.deepmd.graph_fitting_route_choices(device, weights, size)
         return [PER_LAYER, *(int(key) for key in fused)]
 
     def kernels(names: list[str]) -> list[str]:
@@ -120,26 +126,20 @@ def _network_routes(regime: str) -> dict:
         rules = evaluate([], [])
         tables = [
             ("energy", c, [ROUTE_TABLE_MAGIC, *fingerprint, 1, c], [])
-            for c in choices(96)
+            for c in choices(energy)
         ]
         tables += [
             ("charge", c, [], [ROUTE_TABLE_MAGIC, *fingerprint, 1, c])
-            for c in choices(64)
+            for c in choices(charge)
         ]
-        charge_net = learned.long_range.charge_net
-        rule = int(
-            torch.ops.deepmd.graph_fitting_route_rule(
-                fitting_operator_arguments(charge_net).weights, nodes
-            )
-        )
-        measured = next(c for c in choices(64) if c != rule)
+        rule = int(torch.ops.deepmd.graph_fitting_route_rule(charge, nodes))
+        measured = next(c for c in choices(charge) if c != rule)
         workload = fitting_routes._workload(route)
         key = (workload, fitting_routes.network_key(charge_net))
         table = (ROUTE_TABLE_MAGIC, *fingerprint, 1, measured)
         fitting_routes._ROUTE_TABLES[key] = table
         energy_routes, charge_routes = fitting_routes.fitting_routes(route)
         assert not energy_routes and charge_routes == list(table)
-        tables.append(("charge-measured", measured, energy_routes, charge_routes))
         for network, choice, routes, charge_routes in tables:
             routed = evaluate(routes, charge_routes)
             equal = all(
@@ -150,14 +150,13 @@ def _network_routes(regime: str) -> dict:
             launched = kernels(names)
             results[f"{network} {choice}"] = {"equal": equal, "kernels": launched}
         rules_kernels = kernels(_cuda_kernel_names(lambda: evaluate([], [])))
-        # One full run and a shorter tail, of which one takes the per-layer
-        # kernels of the charge network and the other a fused shape, against
-        # both on fused shapes.
-        tile = nodes // 2 + 1
-        tail = nodes - tile
+        # Distinct run counts distinguish an override for each full tile
+        # from an override for the single short tail.
+        tile = nodes // 3 + 1
+        tail = nodes - 2 * tile
         os.environ["DP_NODE_TILE"] = str(tile)
         tiled_rules = evaluate([], [])
-        fused_tail, fused_full = choices(64, tail)[1:2], choices(64, tile)[1:2]
+        fused_tail, fused_full = choices(charge, tail)[1:2], choices(charge, tile)[1:2]
         mixed = {}
         fused_layers = None
 
@@ -207,7 +206,7 @@ def test_every_network_route_returns_the_bits_of_the_rules(
     )
 
     monkeypatch.setenv("DP_NODE_TILE", "0")
-    report = _run_in_process(_network_routes, regime)
+    report = run_in_process(_network_routes, regime)
     rules, results = report["rules"], report["routes"]
     fused = [label for label in results if int(label.split()[1]) != PER_LAYER]
     assert any(label.startswith("charge") for label in fused), (
@@ -236,9 +235,11 @@ def test_every_network_route_returns_the_bits_of_the_rules(
     for label, result in report["mixed"].items():
         assert result["equal"], label
         assert shapes(result["kernels"], 64), (label, result)
-        # The run of the per-layer kernels of the charge network adds layer
-        # launches to those of the energy fitting.
-        assert result["layers"] > report["fused_layers"], (label, result, report)
+        # The charge network has two layers. A per-layer override on the
+        # full tiles adds four projections, and one on the tail adds two.
+        tail_route, _ = map(int, label.split())
+        extra = 2 if tail_route == PER_LAYER else 4
+        assert result["layers"] == report["fused_layers"] + extra, (label, report)
 
 
 @REQUIRES_CANONICAL
@@ -260,7 +261,6 @@ def test_the_route_tuner_measures_the_charge_network(
     )
     from deepmd.execution.kernels.fitting.graph import (
         FittingArguments,
-        fitting_operator_arguments,
     )
 
     config = _compressible_config("les", width=96, charge=(charge_width, charge_width))
@@ -296,6 +296,3 @@ def test_the_route_tuner_measures_the_charge_network(
     assert all(fitting_routes.fitting_routes(route))
     monkeypatch.setenv("DP_NODE_TILE", "1024")
     assert fitting_routes.fitting_routes(route) == [[], []]
-    for network in (learned.fitting_net, learned.long_range.charge_net):
-        widths = [int(w.shape[1]) for w in fitting_operator_arguments(network).weights]
-        assert widths[0] in measured

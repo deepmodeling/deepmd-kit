@@ -10,9 +10,6 @@ import torch
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.bindings.state import (
-    ModelState,
-)
 from deepmd.execution.runtime import (
     env,
 )
@@ -20,17 +17,24 @@ from deepmd.infer import (
     DeepPot,
 )
 
+from ...cases.data.long_range import (
+    _periodic_case,
+)
 from ...cases.models.long_range import (
     _config,
 )
-from ..models.long_range.reference import (
-    _periodic_case,
+from ...cases.training.checkpoints import (
+    _save_pt_checkpoint,
+)
+from ..support.energy import (
+    _assert_energy_outputs,
 )
 from ..support.long_range import (
-    _assert_inference_outputs,
     _batch,
-    _message_sensitive,
     _tensor,
+)
+from ..support.torch_module import (
+    message_sensitive_descriptor,
 )
 
 
@@ -51,10 +55,11 @@ def test_checkpoint_inference_matches_direct_forward(
         coord, atype, box = _periodic_case()
     model = get_model(config).to(env.DEVICE).eval()
     if descriptor == "dpa4":
-        model = _message_sensitive(model)
+        model.atomic_model.descriptor = message_sensitive_descriptor(
+            model.atomic_model.descriptor
+        )
     checkpoint = tmp_path / "long_range.pt"
-    wrapper = ModelState(model, model_params=config)
-    torch.save({"model": wrapper.state_dict()}, checkpoint)
+    _save_pt_checkpoint(model, config, str(checkpoint))
     dp = DeepPot(str(checkpoint), auto_batch_size=False)
 
     def check(reference: torch.nn.Module) -> np.ndarray:
@@ -65,7 +70,7 @@ def test_checkpoint_inference_matches_direct_forward(
             do_atomic_virial=True,
         )
         actual = dp.eval(coord, box, atype, atomic=True, mixed_type=True)
-        _assert_inference_outputs(actual, expected, tol=1e-10 if box is None else 1e-9)
+        _assert_energy_outputs(actual, expected, tol=1e-10 if box is None else 1e-9)
         return actual[0]
 
     energy = check(model)

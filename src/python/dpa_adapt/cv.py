@@ -1,5 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Split systems and bound the training data of each cross-validation fold."""
+"""Split systems by group or use a JSON split manifest.
+
+Both splitting functions merge the ``co`` and ``ni`` sections of a manifest.
+Each section has a ``parts`` list of lists of group names and a ``test`` list.
+Parts at the same index are merged, then empty folds are discarded. The test
+set is the union of both test lists. Other keys, including ``meta``, are
+ignored. A group cannot occur in different folds or in both a fold and the
+test set. Groups outside the manifest are excluded.
+"""
 
 from __future__ import (
     annotations,
@@ -24,7 +32,7 @@ from dpa_adapt.data.loader import (
     load_labels,
 )
 from dpa_adapt.evaluation import (
-    r2_score,
+    regression_scores,
 )
 from dpa_adapt.predictor import (
     build_regressor,
@@ -35,13 +43,13 @@ if TYPE_CHECKING:
         Callable,
     )
 
+    from dpa_adapt.finetuner import (
+        DPAFineTuner,
+    )
+
 
 def _extract_formula(system: Any) -> str:
-    """Extract the formula name from a system.
-
-    Uses the source path stored during loading (``_dpa_source`` attribute).
-    Falls back to a system hash when no source path is available.
-    """
+    """Group by parent directory name or, without a path, object identity."""
     source = _get_source(system)
     if source is not None:
         return Path(source).resolve().parent.name
@@ -96,50 +104,60 @@ def _build_fold_groups(
     return folds, test
 
 
-def _resolve_groups(systems: list, group_by: str | list[str]) -> list[str]:
-    """Validate explicit groups or derive them from system formulas."""
-    n = len(systems)
+def _resolve_groups(systems: list, group_by: str | list[str] | None) -> list[str]:
+    """Keep repeated sources together without comparing geometries or labels."""
     if isinstance(group_by, str) and group_by == "formula":
-        groups = _formula_to_group(systems)
-    elif isinstance(group_by, (list, tuple)):
-        if len(group_by) != n:
-            raise ValueError(
-                f"group_by list length ({len(group_by)}) must match systems ({n})."
-            )
-        groups = list(group_by)
-    else:
+        return _formula_to_group(systems)
+    if group_by is not None and not isinstance(group_by, (list, tuple)):
         raise ValueError(
             f"group_by must be 'formula' or a list of strings; got {group_by!r}."
         )
+    if group_by is not None and len(group_by) != len(systems):
+        raise ValueError(
+            f"group_by list length ({len(group_by)}) must match systems ({len(systems)})."
+        )
+    assigned = {}
+    groups = []
+    for index, system in enumerate(systems):
+        source = _get_source(system) or id(system)
+        label = f"sys_{index}" if group_by is None else group_by[index]
+        group = assigned.setdefault(source, label)
+        if group_by is not None and group != label:
+            raise ValueError(
+                f"System {source} belongs to conflicting groups {group!r} and {label!r}."
+            )
+        groups.append(group)
     return groups
 
 
 def _fold_reader(
-    systems: list, groups: list[str], label_key: str, granularity: str, model: Any
+    systems: list,
+    groups: list[str],
+    label_key: str,
+    granularity: str,
+    model: DPAFineTuner,
 ) -> Callable[[set[str]], tuple[np.ndarray, np.ndarray]]:
     """Pool compositions once or read frame descriptors on demand."""
     from dpa_adapt.descriptors import (
         cache_descriptors,
-        frame_parameters,
+        regression_features,
     )
 
+    for index, system in enumerate(systems):
+        if not len(system):
+            raise ValueError(f"System {_get_source(system) or index} has no frames.")
     paths = cache_descriptors(
         systems,
         pretrained=model.pretrained,
         model_branch=model.model_branch,
         pooling=model.pooling,
-        type_map=getattr(model, "type_map", None),
+        type_map=model.type_map,
     )
 
-    context = getattr(model, "fparam_dim", 0)
-
     def read(index: int) -> tuple[np.ndarray, np.ndarray]:
-        desc = np.load(paths[index])
-        if context:
-            # The regressor scales these columns using only the training fold.
-            values = frame_parameters([systems[index]], context)
-            desc = np.column_stack([desc, *values.values()])
-        labels = load_labels([systems[index]], label_key)
+        batch = [systems[index]]
+        desc = regression_features(np.load(paths[index]), batch, model.fparam_dim)
+        labels = load_labels(batch, label_key)
         if labels.shape not in ((len(desc),), (len(desc), 1)):
             raise ValueError(
                 f"Cross-validation requires one scalar per frame for {label_key!r}, got {labels.shape}."
@@ -196,21 +214,25 @@ def train_test_split(
     valid_size: float = 0.1,
     seed: int = 42,
 ) -> tuple[list, list, list]:
-    """Split systems into train / valid / test, leak-proof by group.
+    """Split whole groups and retain the input order within each split.
 
-    Exactly one of *manifest* or *group_by* must be provided.
+    Supply a manifest or a grouping rule. Without a manifest, the seed
+    shuffles sorted group names before the test and validation groups are
+    selected.
 
     Parameters
     ----------
     systems : list
         dpdata systems (from ``load_data()`` or ``load_dataset()``).
     manifest : str, optional
-        Path to a ``split_manifest.json``.  When provided, the splits are read
-        from the manifest.
+        JSON split manifest as described in ``dpa_adapt.cv``. Matches parent
+        directory names and uses the final fold for validation and the
+        preceding folds for training. Ignores ``group_by``, fractions and seed.
     group_by : str or list[str], optional
-        ``"formula"`` — use the parent directory of each system as its group.
-        ``list[str]`` — explicit group label per system (same length as
-        *systems*).
+        ``"formula"`` groups systems by parent directory name, falling back to
+        object identity for systems without a source path. Supply one explicit
+        label per system for reproducible grouping without paths. Repeated
+        sources must have the same label.
     test_size : float
         Fraction of groups held out for test (ignored when *manifest* used).
     valid_size : float
@@ -228,27 +250,28 @@ def train_test_split(
         raise ValueError("At least one system is required.")
 
     if manifest is not None:
-        grp = _formula_to_group(systems)
-        folds, test_formulas = _match_manifest(manifest, grp)
-        valid_formulas = folds[-1]
-        train_formulas: set[str] = set()
-        for f in folds[:-1]:
-            train_formulas.update(f)
-
-        train = [s for s, g in zip(systems, grp, strict=True) if g in train_formulas]
-        valid = [s for s, g in zip(systems, grp, strict=True) if g in valid_formulas]
-        test = [s for s, g in zip(systems, grp, strict=True) if g in test_formulas]
-        _require_split(train, valid)
-        return train, valid, test
-
-    if group_by is None:
-        raise ValueError(
-            "Either manifest= or group_by= must be provided "
-            "to ensure leak-proof splitting."
+        groups = _formula_to_group(systems)
+        folds, test_groups = _match_manifest(manifest, groups)
+        valid_groups = folds[-1]
+        train_groups = set().union(*folds[:-1])
+        _require_split(train_groups, valid_groups)
+    else:
+        if group_by is None:
+            raise ValueError("Either manifest= or group_by= must be provided.")
+        groups = _resolve_groups(systems, group_by)
+        train_groups, valid_groups, test_groups = _shuffle_groups(
+            groups, test_size, valid_size, seed
         )
 
-    groups = _resolve_groups(systems, group_by)
+    def select(names: set[str]) -> list:
+        return [s for s, g in zip(systems, groups, strict=True) if g in names]
 
+    return select(train_groups), select(valid_groups), select(test_groups)
+
+
+def _shuffle_groups(
+    groups: list[str], test_size: float, valid_size: float, seed: int
+) -> tuple[set[str], set[str], set[str]]:
     unique_groups = sorted(set(groups))
     n_groups = len(unique_groups)
     if n_groups <= 1:
@@ -269,15 +292,29 @@ def train_test_split(
     valid_groups = set(shuffled[n_test : n_test + n_valid])
     train_groups = set(shuffled[n_test + n_valid :])
 
-    train = [s for s, g in zip(systems, groups, strict=True) if g in train_groups]
-    valid = [s for s, g in zip(systems, groups, strict=True) if g in valid_groups]
-    test = [s for s, g in zip(systems, groups, strict=True) if g in test_groups]
+    return train_groups, valid_groups, test_groups
 
-    return train, valid, test
+
+def _validation_folds(groups: set[str], cv: str | int) -> list[set[str]]:
+    """Use contiguous slices of sorted names and put the remainder in the last."""
+    names = sorted(groups)
+    if cv == "holdout":
+        if len(names) < 2:
+            raise ValueError(
+                f"Need at least 2 groups for cv='holdout', got {len(names)}."
+            )
+        return [set(names[: max(1, len(names) // 5)])]
+    if not isinstance(cv, int) or cv < 2:
+        raise ValueError(f"cv must be 'holdout' or an int >= 2, got {cv!r}.")
+    if len(names) < cv:
+        raise ValueError(f"Need at least {cv} groups for cv={cv}, got {len(names)}.")
+    size = len(names) // cv
+    ends = [index * size for index in range(1, cv)] + [len(names)]
+    return [set(names[i * size : end]) for i, end in enumerate(ends)]
 
 
 def cross_validate(
-    model: Any,
+    model: DPAFineTuner,
     systems: list,
     label_key: str = "energy",
     cv: str | int = 5,
@@ -296,18 +333,21 @@ def cross_validate(
     Parameters
     ----------
     model : DPAFineTuner
-        Estimator instance with a ``strategy`` attribute.
+        A tuner configured with the ``frozen_sklearn`` strategy.
     systems : list[dpdata.System]
         Systems returned by ``load_dataset``.
     label_key : str
         Label filename under ``set.*/`` (default ``"energy"``).
     cv : str or int
-        ``"holdout"`` — single train/valid split.
-        ``int >= 2`` — k-fold GroupKFold CV.  ``frozen_sklearn`` defaults to 5.
+        Sort group names and split them into consecutive folds (default
+        five). The last fold receives the remainder. ``"holdout"`` uses the
+        first fifth of the groups, rounded down to at least one, for validation.
+        A manifest overrides this option.
     group_by : str or list[str] or None
-        ``"formula"`` (default) — use the parent directory of each system.
-        ``list[str]`` — explicit groups.
-        ``None`` — treat each system as a separate group.
+        ``"formula"`` groups by parent directory name, falling back to object
+        identity without a source path. Supply explicit labels for reproducible
+        grouping or use ``None`` for one group per distinct source path or
+        in-memory object. Repeated sources must have the same group.
     granularity : str
         ``"frame"`` (default) — one prediction per frame.
         ``"composition"`` — average descriptors and labels over all frames in
@@ -315,117 +355,65 @@ def cross_validate(
     allow_expensive_cv : bool
         Ignored for ``frozen_sklearn``. Retraining DeePMD models is unsupported.
     min_groups_warn : int
-        Emit a warning when the number of independent groups is below this
-        threshold.  Default 30 is an empirical guideline (small-sample CV
-        variance is large; see Hastie et al. ESL §7.10).  Set to 0 to disable.
+        Warn when the number of groups is below this threshold. Set to zero
+        to disable the small-group warning.
     seed : int
-        Random seed for sklearn heads.
+        Seed for the scikit-learn estimator. The split is deterministic.
     manifest : str, optional
-        Path to a ``split_manifest.json``.  When provided, fold definitions
-        are read from the manifest (deterministic, reproducible).  The *cv*
-        parameter is ignored — the number of folds equals the number of parts
-        in the manifest.  Test formulas in the manifest are excluded from CV.
+        JSON split manifest as described in ``dpa_adapt.cv``. Match the names
+        from ``group_by`` to the manifest folds and exclude the test groups.
+        Each merged nonempty fold serves once as validation.
 
     Returns
     -------
     dict
         Keys: ``train_mae``, ``test_mae``, ``test_rmse``, ``test_r2``,
         ``aggregate`` (mean/std dict), ``n_independent``, ``warnings``
-        (list[str]), ``granularity``.
+        (list[str]), ``granularity``. The ``n_independent`` field counts the
+        participating groups without testing statistical independence.
     """
-    strategy = getattr(model, "strategy", "frozen_sklearn")
+    if model.strategy != "frozen_sklearn":
+        raise ValueError("Cross-validation supports only frozen_sklearn.")
 
     if granularity not in ("frame", "composition"):
         raise ValueError(
             f"granularity must be 'frame' or 'composition'; got {granularity!r}."
         )
 
-    groups = (
-        [f"sys_{i}" for i in range(len(systems))]
-        if group_by is None
-        else _resolve_groups(systems, group_by)
-    )
+    groups = _resolve_groups(systems, group_by)
 
     if manifest is not None:
-        manifest_folds, _ = _match_manifest(manifest, groups)
-        participating = set().union(*manifest_folds)
+        folds, _ = _match_manifest(manifest, groups)
+        participating = set().union(*folds)
         systems = [
             system
             for system, group in zip(systems, groups, strict=True)
             if group in participating
         ]
         groups = [group for group in groups if group in participating]
-    unique_groups = sorted(set(groups))
-    n_groups = len(unique_groups)
-
-    if cv == "holdout":
-        n_splits = 1
-    elif isinstance(cv, int) and cv >= 2:
-        n_splits = cv
+        for fold in folds:
+            _require_split(participating - fold, fold)
     else:
-        raise ValueError(f"cv must be 'holdout' or an int >= 2; got {cv!r}.")
-
-    if strategy != "frozen_sklearn":
-        if n_splits >= 2 and not allow_expensive_cv:
-            raise ValueError(
-                f"{strategy} requires retraining for every fold. "
-                "allow_expensive_cv is disabled."
-            )
-        raise NotImplementedError(
-            "cross_validate supports only the frozen_sklearn strategy."
-        )
-
-    fold_assignments: list[tuple[set[str], set[str]]] = []
-
-    if manifest is not None:
-        for val_groups in manifest_folds:
-            train_groups = participating - val_groups
-            _require_split(train_groups, val_groups)
-            fold_assignments.append((train_groups, val_groups))
-    else:
-        # Deterministic GroupKFold: sort groups, split by index (no shuffle).
-        # Reproducible given the same set of systems and groups.
-        if n_groups < max(2, n_splits):
-            raise ValueError(
-                f"Need at least {max(2, n_splits)} groups for cv={cv!r}, got {n_groups}."
-            )
-
-        if n_splits == 1:
-            n_val = max(1, n_groups // 5)
-            val_groups = set(unique_groups[:n_val])
-            train_groups = set(unique_groups[n_val:])
-            fold_assignments.append((train_groups, val_groups))
-        else:
-            fold_size = n_groups // n_splits
-            for fi in range(n_splits):
-                start = fi * fold_size
-                end = start + fold_size if fi < n_splits - 1 else n_groups
-                val_groups = set(unique_groups[start:end])
-                train_groups = set(unique_groups[:start]) | set(unique_groups[end:])
-                fold_assignments.append((train_groups, val_groups))
-
+        participating = set(groups)
+        folds = _validation_folds(participating, cv)
+    n_groups = len(participating)
     assemble = _fold_reader(systems, groups, label_key, granularity, model)
-    predictor_type = getattr(
-        model, "predictor_type", getattr(model, "predictor", "linear")
-    )
     train_mae_list, test_mae_list = [], []
     test_rmse_list, test_r2_list = [], []
 
-    for train_groups, val_groups in fold_assignments:
-        Xtr, ytr = assemble(train_groups)
+    for val_groups in folds:
+        Xtr, ytr = assemble(participating - val_groups)
         Xva, yva = assemble(val_groups)
-        if Xtr.shape[0] == 0 or Xva.shape[0] == 0:
-            continue
-        head = build_regressor(predictor_type, seed)
+        head = build_regressor(model.predictor_type, seed)
         head.fit(Xtr, ytr)
 
         pred_tr = head.predict(Xtr)
         pred_va = head.predict(Xva)
         train_mae_list.append(compute_error_stat(pred_tr, ytr).mae)
-        errors = compute_error_stat(pred_va, yva)
-        test_mae_list.append(errors.mae)
-        test_rmse_list.append(errors.rmse)
-        test_r2_list.append(r2_score(pred_va, yva) if len(yva) >= 3 else float("nan"))
+        mae, rmse, r2 = regression_scores(pred_va, yva)
+        test_mae_list.append(mae)
+        test_rmse_list.append(rmse)
+        test_r2_list.append(r2 if len(yva) >= 3 else float("nan"))
 
         # Release fold arrays before loading the next partition.
         del Xtr, ytr, Xva, yva, pred_tr, pred_va
@@ -433,14 +421,13 @@ def cross_validate(
     warnings: list[str] = []
     if min_groups_warn > 0 and n_groups < min_groups_warn:
         warnings.append(
-            f"Only {n_groups} independent groups; CV metrics have high "
-            f"variance. Report per-fold values, not just mean ± std. "
-            f"(min_groups_warn={min_groups_warn}, set to 0 to suppress)"
+            f"Only {n_groups} groups. Inspect per-fold scores because the "
+            "estimated errors may vary substantially between folds."
         )
     if granularity == "frame" and n_groups < 100:
         warnings.append(
-            "granularity='frame': labels repeat within each group. "
-            "n_independent is the true sample size."
+            "Frames in a group may be correlated. Inspect per-fold scores "
+            "in cross_validate() when comparing models."
         )
 
     agg = {}

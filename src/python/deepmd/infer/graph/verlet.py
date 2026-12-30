@@ -10,12 +10,12 @@ from typing import (
 )
 
 import numpy as np
-import torch
 
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
 from deepmd.execution.neighbor.canonical_graph import (
+    SOURCE_CSR_PLACEHOLDER_SIZE,
     CanonicalGraph,
     canonical_index_dtype,
 )
@@ -29,6 +29,9 @@ from deepmd.execution.neighbor.nvalchemi.runtime import (
 from deepmd.execution.neighbor.vesin.search import (
     VesinNeighborSearch,
     is_vesin_torch_available,
+)
+from deepmd.execution.runtime import (
+    torch,
 )
 from deepmd.execution.runtime.cxx_op import (
     has_op,
@@ -73,8 +76,12 @@ class VerletCache:
         self.reference: np.ndarray | None = None
         self.inverse: np.ndarray | None = None
         self.reference_cell: np.ndarray | None = None
-        self.pairs: VerletPairs | None = None
         self._misses = 0
+        self.release_pairs()
+
+    def release_pairs(self) -> None:
+        """Release candidate storage while retaining the motion reference."""
+        self.pairs: VerletPairs | None = None
 
     @staticmethod
     def supports(method: str, device: torch.device) -> bool:
@@ -100,7 +107,7 @@ class VerletCache:
         if ref is None or ref.shape != positions.shape or (h is None) != (cell is None):
             return False
         allowance = self.skin
-        if h is not None and cell is not None and not np.array_equal(h, cell):
+        if h is not None and cell is not None and cell is not h:
             # Every image displacement transforms by the same matrix F.
             # Its new length is at least sigma times its original length.
             transform = self.inverse @ cell
@@ -124,11 +131,17 @@ class VerletCache:
         positions = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
         if cell is not None:
             cell = np.asarray(cell, dtype=np.float64).reshape(3, 3)
+            # Both matrices are 3 x 3 doubles. Reuse the independent snapshot
+            # and its inverse across neighbor rebuilds at a fixed lattice.
+            ref = self.reference_cell
+            if ref is not None and ref.tobytes() == cell.tobytes():
+                cell = ref
+                cell_version = ref
         hit = self.reusable(positions, cell)
         self._misses = 0 if hit else self._misses + 1
         if self._misses >= 3:
             # Only the reference survives until adjacent frames are close again.
-            self.pairs = None
+            self.release_pairs()
             self._remember(positions, cell)
             return None
         if (
@@ -151,7 +164,7 @@ class VerletCache:
         pairs.upload(positions, cell, cell_version)
         if not hit:
             if not pairs.rebuild(self.skin, self.pair_excl, self._filtered_types):
-                self.pairs = None
+                self.release_pairs()
                 return None
             self._remember(positions, cell)
         if with_source_csr and pairs.source_order is None:
@@ -160,9 +173,9 @@ class VerletCache:
 
     def _remember(self, positions: np.ndarray, cell: np.ndarray | None) -> None:
         self.reference = positions.copy()
-        self.reference_cell = None if cell is None else cell.copy()
-        if cell is not None:
-            self.inverse = np.linalg.inv(cell)
+        if cell is not self.reference_cell:
+            self.reference_cell = None if cell is None else cell.copy()
+            self.inverse = None if cell is None else np.linalg.inv(cell)
 
 
 class VerletPairs:
@@ -222,7 +235,12 @@ class VerletPairs:
     def _search(
         self, radius: float
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
-        """Use the configured search for the shell, keeping its original images."""
+        """Keep the image shifts returned by the candidate search.
+
+        ASE always searches its own images. On NVIDIA GPUs, small systems try
+        the native image search before Vesin. Only the nv method may use the
+        Toolkit-Ops matrix.
+        """
         box = self.cell
         if self.method == "ase":
             from deepmd.dpmodel.neighbor.graph.ase_builder import (
@@ -279,7 +297,7 @@ class VerletPairs:
             )
             self.destination_ptr = torch.empty_like(self.boundaries)
             self.source_order = None
-            self.dummy = torch.zeros(2, dtype=torch.int64, device=self.device)
+            self.dummy = self.destination_ptr.new_zeros(SOURCE_CSR_PLACEHOLDER_SIZE)
             self.reverse_slots = torch.arange(
                 self.capacity - 1, -1, -1, device=self.device, dtype=torch.int64
             )
@@ -349,7 +367,7 @@ class VerletPairs:
         live &= self.reverse_slots >= self.capacity - self.destination_ptr[-1]
         return vectors.to(dtype), live
 
-    def live_count(self) -> int:
+    def initial_edge_count(self) -> int:
         """Size the model prefix once when the candidate storage changes."""
         return int(self._geometry(torch.float32)[1].sum())
 

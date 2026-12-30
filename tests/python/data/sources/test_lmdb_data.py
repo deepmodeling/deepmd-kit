@@ -20,20 +20,22 @@ import pytest
 from deepmd.data.fields import (
     DataRequirementItem,
 )
-from deepmd.data.lmdb import (
-    validation,
-)
+from deepmd.data.lmdb import source as lmdb_source
 from deepmd.data.lmdb.prefetch import (
     LmdbBatchIterator,
 )
 from deepmd.data.lmdb.reader import (
     LmdbDataReader,
 )
+from deepmd.data.lmdb.sampling import (
+    LmdbBatchSampler,
+    _LmdbBatchPlan,
+)
+from deepmd.data.lmdb.storage import (
+    _read_metadata_of,
+)
 from deepmd.data.lmdb.validation import (
     LmdbTestData,
-)
-from deepmd.data.paths import (
-    is_lmdb,
 )
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
@@ -52,9 +54,6 @@ def path(tmp_path: Path) -> str:
 
 
 def test_reader_standalone(path: str) -> None:
-    assert is_lmdb(path)
-    assert is_lmdb("something.lmdb")
-    assert not is_lmdb("/some/npy/system")
     with closing(LmdbDataReader(path, ["O", "H"], batch_size=2)) as reader:
         frame = reader[0]
         assert frame["coord"].dtype == GLOBAL_NP_FLOAT_PRECISION
@@ -79,10 +78,10 @@ def test_requirements_are_rejected_after_the_first_decode(path: str) -> None:
         lambda reader: reader.worker_decode_config(),
     ):
         with closing(LmdbDataReader(path, ["O", "H"], batch_size=2)) as reader:
-            reader.add_data_requirement(requirement)
+            reader.add_data_requirements(requirement)
             consume(reader)
             with pytest.raises(RuntimeError, match="before reading any frame"):
-                reader.add_data_requirement(requirement)
+                reader.add_data_requirements(requirement)
 
 
 def test_close_preserves_other_reader(path: str) -> None:
@@ -94,7 +93,7 @@ def test_close_preserves_other_reader(path: str) -> None:
     assert second[0]["coord"].shape == (6, 3)
     with (
         mock.patch.object(
-            validation,
+            lmdb_source,
             "_read_metadata_of",
             side_effect=RuntimeError("metadata unreadable"),
         ),
@@ -109,18 +108,21 @@ def test_close_preserves_other_reader(path: str) -> None:
         second[0]
 
 
-def test_readahead_follows_the_access_pattern(path: str) -> None:
+def test_readahead_follows_the_access_pattern(path: str, tmp_path: Path) -> None:
     """Metadata and validation are sequential. Shuffled training reads are random."""
+    train = _create_lmdb(str(tmp_path / "train"))
+    test = _create_lmdb(str(tmp_path / "test"))
     with mock.patch.object(lmdb, "open", wraps=lmdb.open) as opened:
-        with closing(LmdbDataReader(path, ["O", "H"])) as reader:
-            assert len(reader) == 10
-        LmdbTestData(path, type_map=["O", "H"], shuffle_test=False)
-    assert [call.kwargs["readahead"] for call in opened.call_args_list] == [
-        True,
-        False,
-        True,
-        True,
-    ]
+        _read_metadata_of(path)
+    assert opened.called
+    assert all(call.kwargs["readahead"] for call in opened.call_args_list)
+    with closing(LmdbDataReader(train, ["O", "H"])) as reader:
+        assert not reader._env.flags()["readahead"]
+        shared = LmdbTestData(train, ["O", "H"], shuffle_test=False)
+        assert shared._env is reader._env
+    assert shared.get_test()["coord"].shape[0] == 10
+    sequential = LmdbTestData(test, ["O", "H"], shuffle_test=False)
+    assert sequential._env.flags()["readahead"]
 
 
 def test_remapping_preserves_element_identity(path: str, tmp_path: Path) -> None:
@@ -143,7 +145,7 @@ def test_remapping_preserves_element_identity(path: str, tmp_path: Path) -> None
 
 
 def _subset_frames(
-    path: Path, last_types: tuple[int, int] = (2, 2), box_kind: str = "cells"
+    path: Path, last_types: tuple[float, float] = (2, 2), box_kind: str = "cells"
 ) -> str:
     """Build two frames with a sparse source type map and a virtual atom."""
     meta = {
@@ -157,7 +159,8 @@ def _subset_frames(
         txn.put(b"__metadata__", msgpack.packb(meta))
         for index, last in enumerate(last_types):
             frame = _make_frame(3, seed=index)
-            frame["atom_types"]["data"] = np.array([0, -1, last], dtype="<i8").tobytes()
+            types = np.array([0, -1, last])
+            frame["atom_types"].update(type=types.dtype.str, data=types.tobytes())
             if index == 0:
                 if box_kind == "box":
                     frame["box"] = frame.pop("cells")
@@ -188,16 +191,20 @@ def test_unused_elements_allow_a_reordered_model_subset(tmp_path: Path) -> None:
 def test_element_validation_follows_batch_selection(tmp_path: Path) -> None:
     """Only selected frames need model support, including in worker processes."""
     names = ["H", "O"]
+
+    class SelectedFrames(LmdbBatchSampler):
+        def _build_pass(self) -> _LmdbBatchPlan:
+            return _LmdbBatchPlan([np.array([1, 1]), np.array([1, 0])])
+
     path = _subset_frames(tmp_path / "unsupported_first", (1, 2))
     with closing(LmdbDataReader(path, names, batch_size=2)) as reader:
         for workers in (0, 2):
             with closing(
-                LmdbBatchIterator(reader, [[1, 1], [1, 0]], num_workers=workers)
+                LmdbBatchIterator(reader, SelectedFrames(reader), num_workers=workers)
             ) as batches:
                 np.testing.assert_array_equal(
                     next(batches)["atype"], [[1, -1, 0], [1, -1, 0]]
                 )
-                assert batches.started == (workers == 2)
                 with pytest.raises(ValueError, match=r"frame 0.*He.*model type_map"):
                     next(batches)
         with pytest.raises(ValueError, match=r"frame 0.*He.*model type_map"):
@@ -216,9 +223,12 @@ def test_element_validation_follows_batch_selection(tmp_path: Path) -> None:
     selected = LmdbTestData(path, names, shuffle_test=False, max_frames=1)
     np.testing.assert_array_equal(selected.get_test()["type"], [[1, -1, 0]])
 
-    invalid = _subset_frames(tmp_path / "out_of_range", (2, 3))
-    with closing(LmdbDataReader(invalid, names)) as reader, pytest.raises(IndexError):
-        reader[1]
+    for bad in (3, 0.5, -0.5):
+        invalid = _subset_frames(tmp_path / f"invalid_{bad}", (2, bad))
+        with closing(LmdbDataReader(invalid, ["O", "He", "H"])) as reader:
+            np.testing.assert_array_equal(reader[0]["atype"], [0, -1, 2])
+            with pytest.raises(ValueError, match=r"frame 1.*integer indices"):
+                reader[1]
 
 
 def test_testdata_probe_ignores_unsupported_first_frame(tmp_path: Path) -> None:
@@ -252,8 +262,16 @@ def test_compact_dipoles_follow_selected_model_types(tmp_path: Path) -> None:
             }
             txn.put(key, msgpack.packb(frame))
     data = LmdbTestData(path, ["H", "O"], shuffle_test=False)
-    data.add(
-        "atom_dipole", 3, atomic=True, type_sel=[1], output_natoms_for_type_sel=True
+    data.add_data_requirements(
+        [
+            DataRequirementItem(
+                "atom_dipole",
+                3,
+                atomic=True,
+                type_sel=[1],
+                output_natoms_for_type_sel=True,
+            )
+        ]
     )
     np.testing.assert_array_equal(
         data.get_test()["atom_dipole"],

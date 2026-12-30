@@ -1,23 +1,16 @@
 include(lammps.cmake)
-if(LAMMPS_VERSION)
+if(NOT LAMMPS_SOURCE_ROOT AND LAMMPS_VERSION)
   include(FetchContent)
   FetchContent_Declare(
     lammps_download
     GIT_REPOSITORY https://github.com/lammps/lammps
-    GIT_TAG ${LAMMPS_VERSION})
+    GIT_TAG ${LAMMPS_VERSION}
+    GIT_SHALLOW TRUE)
   FetchContent_MakeAvailable(lammps_download)
   set(LAMMPS_SOURCE_ROOT "${lammps_download_SOURCE_DIR}")
 endif()
 if(LAMMPS_SOURCE_ROOT)
   set(lmp_src "${LAMMPS_SOURCE_ROOT}/src")
-  deepmd_lammps_version("${lmp_src}/version.h" LAMMPS_VERSION_NUMBER)
-  message(
-    STATUS "LAMMPS plugin for version ${LAMMPS_VERSION_NUMBER} at ${lmp_src}")
-  if(NOT LAMMPS_VERSION)
-    set(LAMMPS_VERSION
-        "${LAMMPS_VERSION_NUMBER}"
-        PARENT_SCOPE)
-  endif()
   add_subdirectory(plugin)
 endif()
 
@@ -30,14 +23,17 @@ else()
   set(lmp_include "@sdk_prefix@/include")
   set(lmp_libdir "@sdk_prefix@/lib")
 endif()
+set(lmp_cxx_standard 17)
+if(CMAKE_CXX_STANDARD GREATER 17)
+  set(lmp_cxx_standard "${CMAKE_CXX_STANDARD}")
+endif()
+set(lmp_flags "-std=c++${lmp_cxx_standard}")
 if(DP_USING_C_API)
   set(lmp_library "${LIB_DEEPMD_C}")
 else()
   set(lmp_library "${LIB_DEEPMD_CC}")
-  set(lmp_flags "-DDP_USE_CXX_API -D_GLIBCXX_USE_CXX11_ABI=${OP_CXX_ABI}")
-  if(CMAKE_CXX_STANDARD GREATER 17)
-    string(APPEND lmp_flags " -std=c++${CMAKE_CXX_STANDARD}")
-  endif()
+  string(PREPEND lmp_flags
+         "-DDP_USE_CXX_API -D_GLIBCXX_USE_CXX11_ABI=${OP_CXX_ABI} ")
 endif()
 
 # The wheel's staging prefix is unrelated to the SDK. Resolve the prefix at SDK
@@ -75,12 +71,12 @@ file(GLOB lmp_headers CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.h"
      "${CMAKE_CURRENT_SOURCE_DIR}/kokkos/*.h")
 add_custom_target(
   lammps
+  COMMAND "${CMAKE_COMMAND}" -E remove_directory "${package_dir}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${package_dir}"
   COMMAND
-    "${CMAKE_COMMAND}" -E copy_if_different ${DEEPMD_LMP_SOURCES}
+    "${CMAKE_COMMAND}" -E copy ${DEEPMD_LMP_SOURCES}
     ${DEEPMD_LMP_KOKKOS_SOURCES} ${lmp_headers}
-    "${CMAKE_CURRENT_SOURCE_DIR}/Install.sh"
-    "${CMAKE_CURRENT_SOURCE_DIR}/lammps.cmake" "${lmp_env}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Install.sh" "${lmp_env}"
     "${CMAKE_CURRENT_BINARY_DIR}/deepmd_version.h" "${DEEPMD_LMP_CITATIONS}"
     "${package_dir}"
   VERBATIM)

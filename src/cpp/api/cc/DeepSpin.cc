@@ -1,437 +1,279 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "DeepSpin.h"
 
-#include <memory>
-#include <stdexcept>
-
-#include "AtomMap.h"
 #include "Runtime.h"
 #include "common.h"
 
 using namespace deepmd;
 
-DeepSpin::DeepSpin() { inited = false; }
+DeepSpin::DeepSpin() = default;
 
 DeepSpin::DeepSpin(const std::string& model,
                    const int& gpu_rank,
                    const std::string& file_content) {
-  inited = false;
   init(model, gpu_rank, file_content);
 }
 
-DeepSpin::~DeepSpin() {}
+DeepSpin::~DeepSpin() = default;
+
+DeepSpinBackend& DeepSpin::model() const {
+  return typed_backend<DeepSpinBackend>();
+}
 
 void DeepSpin::init(const std::string& model,
                     const int& gpu_rank,
                     const std::string& file_content) {
-  if (inited) {
-    std::cerr << "WARNING: deepmd-kit should not be initialized twice, do "
-                 "nothing at the second call of initializer"
-              << std::endl;
+  if (dpbase) {
+    std::cerr << "WARNING: The model is already initialized. "
+                 "Ignoring this call to init.\n";
     return;
   }
-  dp = model_runtime(model, file_content).load_spin(model, gpu_rank);
-  dpbase = dp;
-  inited = true;
+  dpbase = model_runtime(model, file_content).load_spin(model, gpu_rank);
 }
 
-template <typename VALUETYPE>
-void DeepSpin::compute(ENERGYTYPE& dener,
-                       std::vector<VALUETYPE>& dforce_,
-                       std::vector<VALUETYPE>& dforce_mag_,
-                       std::vector<VALUETYPE>& dvirial,
-                       const std::vector<VALUETYPE>& dcoord_,
-                       const std::vector<VALUETYPE>& dspin_,
-                       const std::vector<int>& datype_,
-                       const std::vector<VALUETYPE>& dbox,
-                       const std::vector<VALUETYPE>& fparam_,
-                       const std::vector<VALUETYPE>& aparam_,
-                       const std::vector<double>& charge_spin) {
-  compute(dener, dforce_, dforce_mag_, dvirial, {nullptr, nullptr}, dcoord_,
-          dspin_, datype_, dbox, fparam_, aparam_, charge_spin);
-}
+template void DeepSpin::compute<double>(ENERGYTYPE&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<int>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&);
 
-template <typename VALUETYPE>
-void DeepSpin::compute(std::vector<ENERGYTYPE>& dener,
-                       std::vector<VALUETYPE>& dforce_,
-                       std::vector<VALUETYPE>& dforce_mag_,
-                       std::vector<VALUETYPE>& dvirial,
-                       const std::vector<VALUETYPE>& dcoord_,
-                       const std::vector<VALUETYPE>& dspin_,
-                       const std::vector<int>& datype_,
-                       const std::vector<VALUETYPE>& dbox,
-                       const std::vector<VALUETYPE>& fparam_,
-                       const std::vector<VALUETYPE>& aparam_,
-                       const std::vector<double>& charge_spin) {
-  compute(dener, dforce_, dforce_mag_, dvirial, {nullptr, nullptr}, dcoord_,
-          dspin_, datype_, dbox, fparam_, aparam_, charge_spin);
-}
+template void DeepSpin::compute<float>(ENERGYTYPE&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<int>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<double>&);
 
-// no nlist, no atomic : nframe * precision
-template void DeepSpin::compute<double>(ENERGYTYPE& dener,
-                                        std::vector<double>& dforce_,
-                                        std::vector<double>& dforce_mag_,
-                                        std::vector<double>& dvirial,
-                                        const std::vector<double>& dcoord_,
-                                        const std::vector<double>& dspin_,
-                                        const std::vector<int>& datype_,
-                                        const std::vector<double>& dbox,
-                                        const std::vector<double>& fparam,
-                                        const std::vector<double>& aparam,
-                                        const std::vector<double>& charge_spin);
+template void DeepSpin::compute<double>(std::vector<ENERGYTYPE>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<int>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&);
 
-template void DeepSpin::compute<float>(ENERGYTYPE& dener,
-                                       std::vector<float>& dforce_,
-                                       std::vector<float>& dforce_mag_,
-                                       std::vector<float>& dvirial,
-                                       const std::vector<float>& dcoord_,
-                                       const std::vector<float>& dspin_,
-                                       const std::vector<int>& datype_,
-                                       const std::vector<float>& dbox,
-                                       const std::vector<float>& fparam,
-                                       const std::vector<float>& aparam,
-                                       const std::vector<double>& charge_spin);
+template void DeepSpin::compute<float>(std::vector<ENERGYTYPE>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<int>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<double>&);
 
-template void DeepSpin::compute<double>(std::vector<ENERGYTYPE>& dener,
-                                        std::vector<double>& dforce_,
-                                        std::vector<double>& dforce_mag_,
-                                        std::vector<double>& dvirial,
-                                        const std::vector<double>& dcoord_,
-                                        const std::vector<double>& dspin_,
-                                        const std::vector<int>& datype_,
-                                        const std::vector<double>& dbox,
-                                        const std::vector<double>& fparam,
-                                        const std::vector<double>& aparam,
-                                        const std::vector<double>& charge_spin);
+template void DeepSpin::compute<double>(ENERGYTYPE&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<int>&,
+                                        const std::vector<double>&,
+                                        const int,
+                                        const InputNlist&,
+                                        const int&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&);
 
-template void DeepSpin::compute<float>(std::vector<ENERGYTYPE>& dener,
-                                       std::vector<float>& dforce_,
-                                       std::vector<float>& dforce_mag_,
-                                       std::vector<float>& dvirial,
-                                       const std::vector<float>& dcoord_,
-                                       const std::vector<float>& dspin_,
-                                       const std::vector<int>& datype_,
-                                       const std::vector<float>& dbox,
-                                       const std::vector<float>& fparam,
-                                       const std::vector<float>& aparam,
-                                       const std::vector<double>& charge_spin);
+template void DeepSpin::compute<float>(ENERGYTYPE&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<int>&,
+                                       const std::vector<float>&,
+                                       const int,
+                                       const InputNlist&,
+                                       const int&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<double>&);
 
-template <typename VALUETYPE>
-void DeepSpin::compute(ENERGYTYPE& dener,
-                       std::vector<VALUETYPE>& dforce_,
-                       std::vector<VALUETYPE>& dforce_mag_,
-                       std::vector<VALUETYPE>& dvirial,
-                       const std::vector<VALUETYPE>& dcoord_,
-                       const std::vector<VALUETYPE>& dspin_,
-                       const std::vector<int>& datype_,
-                       const std::vector<VALUETYPE>& dbox,
-                       const int nghost,
-                       const InputNlist& lmp_list,
-                       const int& ago,
-                       const std::vector<VALUETYPE>& fparam_,
-                       const std::vector<VALUETYPE>& aparam__,
-                       const std::vector<double>& charge_spin) {
-  compute(dener, dforce_, dforce_mag_, dvirial, {nullptr, nullptr}, dcoord_,
-          dspin_, datype_, dbox, nghost, lmp_list, ago, fparam_, aparam__,
-          charge_spin);
-}
+template void DeepSpin::compute<double>(std::vector<ENERGYTYPE>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<int>&,
+                                        const std::vector<double>&,
+                                        const int,
+                                        const InputNlist&,
+                                        const int&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&);
 
-template <typename VALUETYPE>
-void DeepSpin::compute(std::vector<ENERGYTYPE>& dener,
-                       std::vector<VALUETYPE>& dforce_,
-                       std::vector<VALUETYPE>& dforce_mag_,
-                       std::vector<VALUETYPE>& dvirial,
-                       const std::vector<VALUETYPE>& dcoord_,
-                       const std::vector<VALUETYPE>& dspin_,
-                       const std::vector<int>& datype_,
-                       const std::vector<VALUETYPE>& dbox,
-                       const int nghost,
-                       const InputNlist& lmp_list,
-                       const int& ago,
-                       const std::vector<VALUETYPE>& fparam_,
-                       const std::vector<VALUETYPE>& aparam__,
-                       const std::vector<double>& charge_spin) {
-  compute(dener, dforce_, dforce_mag_, dvirial, {nullptr, nullptr}, dcoord_,
-          dspin_, datype_, dbox, nghost, lmp_list, ago, fparam_, aparam__,
-          charge_spin);
-}
+template void DeepSpin::compute<float>(std::vector<ENERGYTYPE>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<int>&,
+                                       const std::vector<float>&,
+                                       const int,
+                                       const InputNlist&,
+                                       const int&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<double>&);
 
-// nlist, no atomic : nframe * precision
-template void DeepSpin::compute<double>(ENERGYTYPE& dener,
-                                        std::vector<double>& dforce_,
-                                        std::vector<double>& dforce_mag_,
-                                        std::vector<double>& dvirial,
-                                        const std::vector<double>& dcoord_,
-                                        const std::vector<double>& dspin_,
-                                        const std::vector<int>& datype_,
-                                        const std::vector<double>& dbox,
-                                        const int nghost,
-                                        const InputNlist& lmp_list,
-                                        const int& ago,
-                                        const std::vector<double>& fparam,
-                                        const std::vector<double>& aparam_,
-                                        const std::vector<double>& charge_spin);
+template void DeepSpin::compute<double>(ENERGYTYPE&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<int>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&);
 
-template void DeepSpin::compute<float>(ENERGYTYPE& dener,
-                                       std::vector<float>& dforce_,
-                                       std::vector<float>& dforce_mag_,
-                                       std::vector<float>& dvirial,
-                                       const std::vector<float>& dcoord_,
-                                       const std::vector<float>& dspin_,
-                                       const std::vector<int>& datype_,
-                                       const std::vector<float>& dbox,
-                                       const int nghost,
-                                       const InputNlist& lmp_list,
-                                       const int& ago,
-                                       const std::vector<float>& fparam,
-                                       const std::vector<float>& aparam_,
-                                       const std::vector<double>& charge_spin);
+template void DeepSpin::compute<float>(ENERGYTYPE&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<int>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<double>&);
 
-template void DeepSpin::compute<double>(std::vector<ENERGYTYPE>& dener,
-                                        std::vector<double>& dforce_,
-                                        std::vector<double>& dforce_mag_,
-                                        std::vector<double>& dvirial,
-                                        const std::vector<double>& dcoord_,
-                                        const std::vector<double>& dspin_,
-                                        const std::vector<int>& datype_,
-                                        const std::vector<double>& dbox,
-                                        const int nghost,
-                                        const InputNlist& lmp_list,
-                                        const int& ago,
-                                        const std::vector<double>& fparam,
-                                        const std::vector<double>& aparam_,
-                                        const std::vector<double>& charge_spin);
+template void DeepSpin::compute<double>(std::vector<ENERGYTYPE>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<int>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&);
 
-template void DeepSpin::compute<float>(std::vector<ENERGYTYPE>& dener,
-                                       std::vector<float>& dforce_,
-                                       std::vector<float>& dforce_mag_,
-                                       std::vector<float>& dvirial,
-                                       const std::vector<float>& dcoord_,
-                                       const std::vector<float>& dspin_,
-                                       const std::vector<int>& datype_,
-                                       const std::vector<float>& dbox,
-                                       const int nghost,
-                                       const InputNlist& lmp_list,
-                                       const int& ago,
-                                       const std::vector<float>& fparam,
-                                       const std::vector<float>& aparam_,
-                                       const std::vector<double>& charge_spin);
+template void DeepSpin::compute<float>(std::vector<ENERGYTYPE>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<int>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<double>&);
 
-template <typename VALUETYPE>
-void DeepSpin::compute(ENERGYTYPE& dener,
-                       std::vector<VALUETYPE>& dforce_,
-                       std::vector<VALUETYPE>& dforce_mag_,
-                       std::vector<VALUETYPE>& dvirial,
-                       std::vector<VALUETYPE>& datom_energy_,
-                       std::vector<VALUETYPE>& datom_virial_,
-                       const std::vector<VALUETYPE>& dcoord_,
-                       const std::vector<VALUETYPE>& dspin_,
-                       const std::vector<int>& datype_,
-                       const std::vector<VALUETYPE>& dbox,
-                       const std::vector<VALUETYPE>& fparam_,
-                       const std::vector<VALUETYPE>& aparam_,
-                       const std::vector<double>& charge_spin) {
-  compute(dener, dforce_, dforce_mag_, dvirial,
-          {&datom_energy_, &datom_virial_}, dcoord_, dspin_, datype_, dbox,
-          fparam_, aparam_, charge_spin);
-}
-template <typename VALUETYPE>
-void DeepSpin::compute(std::vector<ENERGYTYPE>& dener,
-                       std::vector<VALUETYPE>& dforce_,
-                       std::vector<VALUETYPE>& dforce_mag_,
-                       std::vector<VALUETYPE>& dvirial,
-                       std::vector<VALUETYPE>& datom_energy_,
-                       std::vector<VALUETYPE>& datom_virial_,
-                       const std::vector<VALUETYPE>& dcoord_,
-                       const std::vector<VALUETYPE>& dspin_,
-                       const std::vector<int>& datype_,
-                       const std::vector<VALUETYPE>& dbox,
-                       const std::vector<VALUETYPE>& fparam_,
-                       const std::vector<VALUETYPE>& aparam_,
-                       const std::vector<double>& charge_spin) {
-  compute(dener, dforce_, dforce_mag_, dvirial,
-          {&datom_energy_, &datom_virial_}, dcoord_, dspin_, datype_, dbox,
-          fparam_, aparam_, charge_spin);
-}
-// no nlist, atomic : nframe * precision
-template void DeepSpin::compute<double>(ENERGYTYPE& dener,
-                                        std::vector<double>& dforce_,
-                                        std::vector<double>& dforce_mag_,
-                                        std::vector<double>& dvirial,
-                                        std::vector<double>& datom_energy_,
-                                        std::vector<double>& datom_virial_,
-                                        const std::vector<double>& dcoord_,
-                                        const std::vector<double>& dspin_,
-                                        const std::vector<int>& datype_,
-                                        const std::vector<double>& dbox,
-                                        const std::vector<double>& fparam,
-                                        const std::vector<double>& aparam,
-                                        const std::vector<double>& charge_spin);
+template void DeepSpin::compute<double>(ENERGYTYPE&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<int>&,
+                                        const std::vector<double>&,
+                                        const int,
+                                        const InputNlist&,
+                                        const int&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&);
 
-template void DeepSpin::compute<float>(ENERGYTYPE& dener,
-                                       std::vector<float>& dforce_,
-                                       std::vector<float>& dforce_mag_,
-                                       std::vector<float>& dvirial,
-                                       std::vector<float>& datom_energy_,
-                                       std::vector<float>& datom_virial_,
-                                       const std::vector<float>& dcoord_,
-                                       const std::vector<float>& dspin_,
-                                       const std::vector<int>& datype_,
-                                       const std::vector<float>& dbox,
-                                       const std::vector<float>& fparam,
-                                       const std::vector<float>& aparam,
-                                       const std::vector<double>& charge_spin);
+template void DeepSpin::compute<float>(ENERGYTYPE&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<int>&,
+                                       const std::vector<float>&,
+                                       const int,
+                                       const InputNlist&,
+                                       const int&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<double>&);
 
-template void DeepSpin::compute<double>(std::vector<ENERGYTYPE>& dener,
-                                        std::vector<double>& dforce_,
-                                        std::vector<double>& dforce_mag_,
-                                        std::vector<double>& dvirial,
-                                        std::vector<double>& datom_energy_,
-                                        std::vector<double>& datom_virial_,
-                                        const std::vector<double>& dcoord_,
-                                        const std::vector<double>& dspin_,
-                                        const std::vector<int>& datype_,
-                                        const std::vector<double>& dbox,
-                                        const std::vector<double>& fparam,
-                                        const std::vector<double>& aparam,
-                                        const std::vector<double>& charge_spin);
+template void DeepSpin::compute<double>(std::vector<ENERGYTYPE>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<int>&,
+                                        const std::vector<double>&,
+                                        const int,
+                                        const InputNlist&,
+                                        const int&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&,
+                                        const std::vector<double>&);
 
-template void DeepSpin::compute<float>(std::vector<ENERGYTYPE>& dener,
-                                       std::vector<float>& dforce_,
-                                       std::vector<float>& dforce_mag_,
-                                       std::vector<float>& dvirial,
-                                       std::vector<float>& datom_energy_,
-                                       std::vector<float>& datom_virial_,
-                                       const std::vector<float>& dcoord_,
-                                       const std::vector<float>& dspin_,
-                                       const std::vector<int>& datype_,
-                                       const std::vector<float>& dbox,
-                                       const std::vector<float>& fparam,
-                                       const std::vector<float>& aparam,
-                                       const std::vector<double>& charge_spin);
+template void DeepSpin::compute<float>(std::vector<ENERGYTYPE>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<int>&,
+                                       const std::vector<float>&,
+                                       const int,
+                                       const InputNlist&,
+                                       const int&,
+                                       const std::vector<float>&,
+                                       const std::vector<float>&,
+                                       const std::vector<double>&);
 
-template <typename VALUETYPE>
-void DeepSpin::compute(ENERGYTYPE& dener,
-                       std::vector<VALUETYPE>& dforce_,
-                       std::vector<VALUETYPE>& dforce_mag_,
-                       std::vector<VALUETYPE>& dvirial,
-                       std::vector<VALUETYPE>& datom_energy_,
-                       std::vector<VALUETYPE>& datom_virial_,
-                       const std::vector<VALUETYPE>& dcoord_,
-                       const std::vector<VALUETYPE>& dspin_,
-                       const std::vector<int>& datype_,
-                       const std::vector<VALUETYPE>& dbox,
-                       const int nghost,
-                       const InputNlist& lmp_list,
-                       const int& ago,
-                       const std::vector<VALUETYPE>& fparam_,
-                       const std::vector<VALUETYPE>& aparam__,
-                       const std::vector<double>& charge_spin) {
-  compute(dener, dforce_, dforce_mag_, dvirial,
-          {&datom_energy_, &datom_virial_}, dcoord_, dspin_, datype_, dbox,
-          nghost, lmp_list, ago, fparam_, aparam__, charge_spin);
-}
-template <typename VALUETYPE>
-void DeepSpin::compute(std::vector<ENERGYTYPE>& dener,
-                       std::vector<VALUETYPE>& dforce_,
-                       std::vector<VALUETYPE>& dforce_mag_,
-                       std::vector<VALUETYPE>& dvirial,
-                       std::vector<VALUETYPE>& datom_energy_,
-                       std::vector<VALUETYPE>& datom_virial_,
-                       const std::vector<VALUETYPE>& dcoord_,
-                       const std::vector<VALUETYPE>& dspin_,
-                       const std::vector<int>& datype_,
-                       const std::vector<VALUETYPE>& dbox,
-                       const int nghost,
-                       const InputNlist& lmp_list,
-                       const int& ago,
-                       const std::vector<VALUETYPE>& fparam_,
-                       const std::vector<VALUETYPE>& aparam__,
-                       const std::vector<double>& charge_spin) {
-  compute(dener, dforce_, dforce_mag_, dvirial,
-          {&datom_energy_, &datom_virial_}, dcoord_, dspin_, datype_, dbox,
-          nghost, lmp_list, ago, fparam_, aparam__, charge_spin);
-}
-// nlist, atomic : nframe * precision
-template void DeepSpin::compute<double>(ENERGYTYPE& dener,
-                                        std::vector<double>& dforce_,
-                                        std::vector<double>& dforce_mag_,
-                                        std::vector<double>& dvirial,
-                                        std::vector<double>& datom_energy_,
-                                        std::vector<double>& datom_virial_,
-                                        const std::vector<double>& dcoord_,
-                                        const std::vector<double>& dspin_,
-                                        const std::vector<int>& datype_,
-                                        const std::vector<double>& dbox,
-                                        const int nghost,
-                                        const InputNlist& lmp_list,
-                                        const int& ago,
-                                        const std::vector<double>& fparam,
-                                        const std::vector<double>& aparam_,
-                                        const std::vector<double>& charge_spin);
-
-template void DeepSpin::compute<float>(ENERGYTYPE& dener,
-                                       std::vector<float>& dforce_,
-                                       std::vector<float>& dforce_mag_,
-                                       std::vector<float>& dvirial,
-                                       std::vector<float>& datom_energy_,
-                                       std::vector<float>& datom_virial_,
-                                       const std::vector<float>& dcoord_,
-                                       const std::vector<float>& dspin_,
-                                       const std::vector<int>& datype_,
-                                       const std::vector<float>& dbox,
-                                       const int nghost,
-                                       const InputNlist& lmp_list,
-                                       const int& ago,
-                                       const std::vector<float>& fparam,
-                                       const std::vector<float>& aparam_,
-                                       const std::vector<double>& charge_spin);
-
-template void DeepSpin::compute<double>(std::vector<ENERGYTYPE>& dener,
-                                        std::vector<double>& dforce_,
-                                        std::vector<double>& dforce_mag_,
-                                        std::vector<double>& dvirial,
-                                        std::vector<double>& datom_energy_,
-                                        std::vector<double>& datom_virial_,
-                                        const std::vector<double>& dcoord_,
-                                        const std::vector<double>& dspin_,
-                                        const std::vector<int>& datype_,
-                                        const std::vector<double>& dbox,
-                                        const int nghost,
-                                        const InputNlist& lmp_list,
-                                        const int& ago,
-                                        const std::vector<double>& fparam,
-                                        const std::vector<double>& aparam_,
-                                        const std::vector<double>& charge_spin);
-
-template void DeepSpin::compute<float>(std::vector<ENERGYTYPE>& dener,
-                                       std::vector<float>& dforce_,
-                                       std::vector<float>& dforce_mag_,
-                                       std::vector<float>& dvirial,
-                                       std::vector<float>& datom_energy_,
-                                       std::vector<float>& datom_virial_,
-                                       const std::vector<float>& dcoord_,
-                                       const std::vector<float>& dspin_,
-                                       const std::vector<int>& datype_,
-                                       const std::vector<float>& dbox,
-                                       const int nghost,
-                                       const InputNlist& lmp_list,
-                                       const int& ago,
-                                       const std::vector<float>& fparam,
-                                       const std::vector<float>& aparam_,
-                                       const std::vector<double>& charge_spin);
-
-int DeepSpin::dim_chg_spin() const { return dp->dim_chg_spin(); }
+int DeepSpin::dim_chg_spin() const { return model().dim_chg_spin(); }
 
 void DeepSpin::set_charge_spin(const std::vector<double>& charge_spin) {
-  dp->set_charge_spin(charge_spin);
+  model().set_charge_spin(charge_spin);
 }
 
 std::vector<bool> DeepSpin::get_use_spin() const {
-  if (dp) {
-    return dp->get_use_spin();
+  if (!dpbase) {
+    return {};
   }
-  return {};
+  return model().get_use_spin();
 }
 
 void DeepSpinBackend::compute_canonical_graph_gpu(
@@ -536,7 +378,7 @@ void DeepSpin::compute_canonical_graph_gpu(
     const std::int64_t edge_storage,
     void* stream,
     const DP_CanonicalStep* step) {
-  dp->compute_canonical_graph_gpu(
+  model().compute_canonical_graph_gpu(
       d_atom_energy, d_force, d_force_mag, d_virial, d_atom_virial, d_atype,
       d_source, index_width, d_edge_vec, d_destination_row_ptr,
       d_source_row_ptr, d_source_order, d_spin, world, halo, nloc, nall_nodes,
@@ -544,275 +386,182 @@ void DeepSpin::compute_canonical_graph_gpu(
 }
 
 bool DeepSpin::uses_canonical_graph_inference() const {
-  return dp->uses_canonical_graph_inference();
+  return model().uses_canonical_graph_inference();
 }
 
 bool DeepSpin::canonical_graph_requires_source_csr() const {
-  return dp->canonical_graph_requires_source_csr();
+  return model().canonical_graph_requires_source_csr();
 }
 
 bool DeepSpin::canonical_graph_requires_halo() const {
-  return dp->canonical_graph_requires_halo();
+  return model().canonical_graph_requires_halo();
 }
 
 const std::vector<double>& DeepSpin::virtual_scale() const noexcept {
-  return dp->virtual_scale();
+  static const std::vector<double> empty;
+  auto* typed = dynamic_cast<DeepSpinBackend*>(dpbase.get());
+  return typed ? typed->virtual_scale() : empty;
 }
 
 bool DeepSpin::uses_native_spin_scheme() const {
-  return dp->uses_native_spin_scheme();
+  return model().uses_native_spin_scheme();
 }
 
-DeepSpinModelDevi::DeepSpinModelDevi() {
-  inited = false;
-  numb_models = 0;
-}
+DeepSpinModelDevi::DeepSpinModelDevi() = default;
 
 DeepSpinModelDevi::DeepSpinModelDevi(
     const std::vector<std::string>& models,
     const int& gpu_rank,
     const std::vector<std::string>& file_contents) {
-  inited = false;
-  numb_models = 0;
   init(models, gpu_rank, file_contents);
 }
 
-DeepSpinModelDevi::~DeepSpinModelDevi() {}
+DeepSpinModelDevi::~DeepSpinModelDevi() = default;
+
+DeepSpin& DeepSpinModelDevi::member(std::size_t index) const {
+  if (index >= dpbases.size() || !dpbases[index]) {
+    throw deepmd_exception(
+        "Initialize the ensemble with at least one model first.");
+  }
+  if (auto* typed = dynamic_cast<DeepSpin*>(dpbases[index].get())) {
+    return *typed;
+  }
+  throw deepmd_exception("The assigned model has a different type.");
+}
 
 void DeepSpinModelDevi::init(const std::vector<std::string>& models,
                              const int& gpu_rank,
                              const std::vector<std::string>& file_contents) {
-  if (inited) {
-    std::cerr << "WARNING: deepmd-kit should not be initialized twice, do "
-                 "nothing at the second call of initializer"
-              << std::endl;
-    return;
-  }
-  numb_models = models.size();
-  if (numb_models == 0) {
-    throw deepmd::deepmd_exception("no model is specified");
-  }
-  dps.resize(numb_models);
-  dpbases.resize(numb_models);
-  for (unsigned int ii = 0; ii < numb_models; ++ii) {
-    dps[ii] = std::make_shared<deepmd::DeepSpin>();
-    dps[ii]->init(models[ii], gpu_rank,
-                  file_contents.size() > ii ? file_contents[ii] : "");
-    dpbases[ii] = dps[ii];
-  }
-  inited = true;
-}
-
-template <typename VALUETYPE>
-void DeepSpinModelDevi::compute(
-    std::vector<ENERGYTYPE>& all_energy,
-    std::vector<std::vector<VALUETYPE>>& all_force,
-    std::vector<std::vector<VALUETYPE>>& all_force_mag,
-    std::vector<std::vector<VALUETYPE>>& all_virial,
-    const std::vector<VALUETYPE>& dcoord_,
-    const std::vector<VALUETYPE>& dspin_,
-    const std::vector<int>& datype_,
-    const std::vector<VALUETYPE>& dbox,
-    const std::vector<VALUETYPE>& fparam,
-    const std::vector<VALUETYPE>& aparam_,
-    const std::vector<double>& charge_spin) {
-  compute(all_energy, all_force, all_force_mag, all_virial, {nullptr, nullptr},
-          dcoord_, dspin_, datype_, dbox, fparam, aparam_, charge_spin);
+  load_members<DeepSpin>(models, gpu_rank, file_contents);
 }
 
 template void DeepSpinModelDevi::compute<double>(
-    std::vector<ENERGYTYPE>& all_energy,
-    std::vector<std::vector<double>>& all_force,
-    std::vector<std::vector<double>>& all_force_mag,
-    std::vector<std::vector<double>>& all_virial,
-    const std::vector<double>& dcoord_,
-    const std::vector<double>& dspin_,
-    const std::vector<int>& datype_,
-    const std::vector<double>& dbox,
-    const std::vector<double>& fparam,
-    const std::vector<double>& aparam,
-    const std::vector<double>& charge_spin);
+    std::vector<ENERGYTYPE>&,
+    std::vector<std::vector<double>>&,
+    std::vector<std::vector<double>>&,
+    std::vector<std::vector<double>>&,
+    const std::vector<double>&,
+    const std::vector<double>&,
+    const std::vector<int>&,
+    const std::vector<double>&,
+    const std::vector<double>&,
+    const std::vector<double>&,
+    const std::vector<double>&);
 
 template void DeepSpinModelDevi::compute<float>(
-    std::vector<ENERGYTYPE>& all_energy,
-    std::vector<std::vector<float>>& all_force,
-    std::vector<std::vector<float>>& all_force_mag,
-    std::vector<std::vector<float>>& all_virial,
-    const std::vector<float>& dcoord_,
-    const std::vector<float>& dspin_,
-    const std::vector<int>& datype_,
-    const std::vector<float>& dbox,
-    const std::vector<float>& fparam,
-    const std::vector<float>& aparam,
-    const std::vector<double>& charge_spin);
-
-template <typename VALUETYPE>
-void DeepSpinModelDevi::compute(
-    std::vector<ENERGYTYPE>& all_energy,
-    std::vector<std::vector<VALUETYPE>>& all_force,
-    std::vector<std::vector<VALUETYPE>>& all_force_mag,
-    std::vector<std::vector<VALUETYPE>>& all_virial,
-    std::vector<std::vector<VALUETYPE>>& all_atom_energy,
-    std::vector<std::vector<VALUETYPE>>& all_atom_virial,
-    const std::vector<VALUETYPE>& dcoord_,
-    const std::vector<VALUETYPE>& dspin_,
-    const std::vector<int>& datype_,
-    const std::vector<VALUETYPE>& dbox,
-    const std::vector<VALUETYPE>& fparam,
-    const std::vector<VALUETYPE>& aparam_,
-    const std::vector<double>& charge_spin) {
-  compute(all_energy, all_force, all_force_mag, all_virial,
-          {&all_atom_energy, &all_atom_virial}, dcoord_, dspin_, datype_, dbox,
-          fparam, aparam_, charge_spin);
-}
+    std::vector<ENERGYTYPE>&,
+    std::vector<std::vector<float>>&,
+    std::vector<std::vector<float>>&,
+    std::vector<std::vector<float>>&,
+    const std::vector<float>&,
+    const std::vector<float>&,
+    const std::vector<int>&,
+    const std::vector<float>&,
+    const std::vector<float>&,
+    const std::vector<float>&,
+    const std::vector<double>&);
 
 template void DeepSpinModelDevi::compute<double>(
-    std::vector<ENERGYTYPE>& all_energy,
-    std::vector<std::vector<double>>& all_force,
-    std::vector<std::vector<double>>& all_force_mag,
-    std::vector<std::vector<double>>& all_virial,
-    std::vector<std::vector<double>>& all_atom_energy,
-    std::vector<std::vector<double>>& all_atom_virial,
-    const std::vector<double>& dcoord_,
-    const std::vector<double>& dspin_,
-    const std::vector<int>& datype_,
-    const std::vector<double>& dbox,
-    const std::vector<double>& fparam,
-    const std::vector<double>& aparam,
-    const std::vector<double>& charge_spin);
+    std::vector<ENERGYTYPE>&,
+    std::vector<std::vector<double>>&,
+    std::vector<std::vector<double>>&,
+    std::vector<std::vector<double>>&,
+    std::vector<std::vector<double>>&,
+    std::vector<std::vector<double>>&,
+    const std::vector<double>&,
+    const std::vector<double>&,
+    const std::vector<int>&,
+    const std::vector<double>&,
+    const std::vector<double>&,
+    const std::vector<double>&,
+    const std::vector<double>&);
 
 template void DeepSpinModelDevi::compute<float>(
-    std::vector<ENERGYTYPE>& all_energy,
-    std::vector<std::vector<float>>& all_force,
-    std::vector<std::vector<float>>& all_force_mag,
-    std::vector<std::vector<float>>& all_virial,
-    std::vector<std::vector<float>>& all_atom_energy,
-    std::vector<std::vector<float>>& all_atom_virial,
-    const std::vector<float>& dcoord_,
-    const std::vector<float>& dspin_,
-    const std::vector<int>& datype_,
-    const std::vector<float>& dbox,
-    const std::vector<float>& fparam,
-    const std::vector<float>& aparam,
-    const std::vector<double>& charge_spin);
+    std::vector<ENERGYTYPE>&,
+    std::vector<std::vector<float>>&,
+    std::vector<std::vector<float>>&,
+    std::vector<std::vector<float>>&,
+    std::vector<std::vector<float>>&,
+    std::vector<std::vector<float>>&,
+    const std::vector<float>&,
+    const std::vector<float>&,
+    const std::vector<int>&,
+    const std::vector<float>&,
+    const std::vector<float>&,
+    const std::vector<float>&,
+    const std::vector<double>&);
 
-template <typename VALUETYPE>
-void DeepSpinModelDevi::compute(
-    std::vector<ENERGYTYPE>& all_energy,
-    std::vector<std::vector<VALUETYPE>>& all_force,
-    std::vector<std::vector<VALUETYPE>>& all_force_mag,
-    std::vector<std::vector<VALUETYPE>>& all_virial,
-    const std::vector<VALUETYPE>& dcoord_,
-    const std::vector<VALUETYPE>& dspin_,
-    const std::vector<int>& datype_,
-    const std::vector<VALUETYPE>& dbox,
-    const int nghost,
-    const InputNlist& lmp_list,
-    const int& ago,
-    const std::vector<VALUETYPE>& fparam,
-    const std::vector<VALUETYPE>& aparam_,
-    const std::vector<double>& charge_spin) {
-  compute(all_energy, all_force, all_force_mag, all_virial, {nullptr, nullptr},
-          dcoord_, dspin_, datype_, dbox, nghost, lmp_list, ago, fparam,
-          aparam_, charge_spin);
-}
-
-// nlist, no atomic: precision
 template void DeepSpinModelDevi::compute<double>(
-    std::vector<ENERGYTYPE>& all_energy,
-    std::vector<std::vector<double>>& all_force,
-    std::vector<std::vector<double>>& all_force_mag,
-    std::vector<std::vector<double>>& all_virial,
-    const std::vector<double>& dcoord_,
-    const std::vector<double>& dspin_,
-    const std::vector<int>& datype_,
-    const std::vector<double>& dbox,
-    const int nghost,
-    const InputNlist& lmp_list,
-    const int& ago,
-    const std::vector<double>& fparam,
-    const std::vector<double>& aparam,
-    const std::vector<double>& charge_spin);
+    std::vector<ENERGYTYPE>&,
+    std::vector<std::vector<double>>&,
+    std::vector<std::vector<double>>&,
+    std::vector<std::vector<double>>&,
+    const std::vector<double>&,
+    const std::vector<double>&,
+    const std::vector<int>&,
+    const std::vector<double>&,
+    const int,
+    const InputNlist&,
+    const int&,
+    const std::vector<double>&,
+    const std::vector<double>&,
+    const std::vector<double>&);
 
 template void DeepSpinModelDevi::compute<float>(
-    std::vector<ENERGYTYPE>& all_energy,
-    std::vector<std::vector<float>>& all_force,
-    std::vector<std::vector<float>>& all_force_mag,
-    std::vector<std::vector<float>>& all_virial,
-    const std::vector<float>& dcoord_,
-    const std::vector<float>& dspin_,
-    const std::vector<int>& datype_,
-    const std::vector<float>& dbox,
-    const int nghost,
-    const InputNlist& lmp_list,
-    const int& ago,
-    const std::vector<float>& fparam,
-    const std::vector<float>& aparam,
-    const std::vector<double>& charge_spin);
+    std::vector<ENERGYTYPE>&,
+    std::vector<std::vector<float>>&,
+    std::vector<std::vector<float>>&,
+    std::vector<std::vector<float>>&,
+    const std::vector<float>&,
+    const std::vector<float>&,
+    const std::vector<int>&,
+    const std::vector<float>&,
+    const int,
+    const InputNlist&,
+    const int&,
+    const std::vector<float>&,
+    const std::vector<float>&,
+    const std::vector<double>&);
 
-template <typename VALUETYPE>
-void DeepSpinModelDevi::compute(
-    std::vector<ENERGYTYPE>& all_energy,
-    std::vector<std::vector<VALUETYPE>>& all_force,
-    std::vector<std::vector<VALUETYPE>>& all_force_mag,
-    std::vector<std::vector<VALUETYPE>>& all_virial,
-    std::vector<std::vector<VALUETYPE>>& all_atom_energy,
-    std::vector<std::vector<VALUETYPE>>& all_atom_virial,
-    const std::vector<VALUETYPE>& dcoord_,
-    const std::vector<VALUETYPE>& dspin_,
-    const std::vector<int>& datype_,
-    const std::vector<VALUETYPE>& dbox,
-    const int nghost,
-    const InputNlist& lmp_list,
-    const int& ago,
-    const std::vector<VALUETYPE>& fparam,
-    const std::vector<VALUETYPE>& aparam_,
-    const std::vector<double>& charge_spin) {
-  compute(all_energy, all_force, all_force_mag, all_virial,
-          {&all_atom_energy, &all_atom_virial}, dcoord_, dspin_, datype_, dbox,
-          nghost, lmp_list, ago, fparam, aparam_, charge_spin);
-}
-
-// nlist, atomic : precision
 template void DeepSpinModelDevi::compute<double>(
-    std::vector<ENERGYTYPE>& all_energy,
-    std::vector<std::vector<double>>& all_force,
-    std::vector<std::vector<double>>& all_force_mag,
-    std::vector<std::vector<double>>& all_virial,
-    std::vector<std::vector<double>>& all_atom_energy,
-    std::vector<std::vector<double>>& all_atom_virial,
-    const std::vector<double>& dcoord_,
-    const std::vector<double>& dspin_,
-    const std::vector<int>& datype_,
-    const std::vector<double>& dbox,
-    const int nghost,
-    const InputNlist& lmp_list,
-    const int& ago,
-    const std::vector<double>& fparam,
-    const std::vector<double>& aparam,
-    const std::vector<double>& charge_spin);
+    std::vector<ENERGYTYPE>&,
+    std::vector<std::vector<double>>&,
+    std::vector<std::vector<double>>&,
+    std::vector<std::vector<double>>&,
+    std::vector<std::vector<double>>&,
+    std::vector<std::vector<double>>&,
+    const std::vector<double>&,
+    const std::vector<double>&,
+    const std::vector<int>&,
+    const std::vector<double>&,
+    const int,
+    const InputNlist&,
+    const int&,
+    const std::vector<double>&,
+    const std::vector<double>&,
+    const std::vector<double>&);
 
 template void DeepSpinModelDevi::compute<float>(
-    std::vector<ENERGYTYPE>& all_energy,
-    std::vector<std::vector<float>>& all_force,
-    std::vector<std::vector<float>>& all_force_mag,
-    std::vector<std::vector<float>>& all_virial,
-    std::vector<std::vector<float>>& all_atom_energy,
-    std::vector<std::vector<float>>& all_atom_virial,
-    const std::vector<float>& dcoord_,
-    const std::vector<float>& dspin_,
-    const std::vector<int>& datype_,
-    const std::vector<float>& dbox,
-    const int nghost,
-    const InputNlist& lmp_list,
-    const int& ago,
-    const std::vector<float>& fparam,
-    const std::vector<float>& aparam,
-    const std::vector<double>& charge_spin);
+    std::vector<ENERGYTYPE>&,
+    std::vector<std::vector<float>>&,
+    std::vector<std::vector<float>>&,
+    std::vector<std::vector<float>>&,
+    std::vector<std::vector<float>>&,
+    std::vector<std::vector<float>>&,
+    const std::vector<float>&,
+    const std::vector<float>&,
+    const std::vector<int>&,
+    const std::vector<float>&,
+    const int,
+    const InputNlist&,
+    const int&,
+    const std::vector<float>&,
+    const std::vector<float>&,
+    const std::vector<double>&);
 
 std::vector<bool> DeepSpinModelDevi::get_use_spin() const {
-  if (!dps.empty()) {
-    return dps[0]->get_use_spin();
+  if (dpbases.empty()) {
+    return {};
   }
-  return {};
+  return member(0).get_use_spin();
 }

@@ -8,18 +8,16 @@ and an explicit DPA4C definition. All three inputs use the
 
 ## Run from the example root
 
-With DeePMD-kit installed, start in an empty working directory to get
-the offline example.
+With DeePMD-kit installed, start in a writable directory without a
+`water/` subdirectory to get the offline example.
 
 ```sh
 dp skills example water
 cd water
-export DEVICE=cpu
-dp train quickstart/dpa4c.json
 ```
 
-Check for `model.ckpt-1.pt` and `model.ckpt-2.pt`. Continue with the
-restart and export instructions in `quickstart/README.md`.
+Continue with [training](quickstart/README.md#train-the-potential)
+in `quickstart/README.md` inside `water/`.
 
 For the full collection, use a writable copy of `examples/` from the source
 checkout. Run the commands from its root, where `datasets/` and `training/`
@@ -39,13 +37,13 @@ a separate evaluation set when training on all of `datasets/water/train`.
 | Goal                                                                                       | Example                                               |
 | ------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
 | Convert VASP output and check NumPy and HDF5 systems                                       | [Data conversion](training/conversion/README.md)      |
-| Train DPA4.5 from two LMDB databases                                                       | [Water in LMDB](training/lmdb/README.md)              |
+| Train and validate DPA4.5 with separate LMDB databases                                     | [Water in LMDB](training/lmdb/README.md)              |
 | Batch isolated molecules of different sizes                                                | [Nonperiodic systems](training/nonperiodic/README.md) |
 | Supply a temperature per frame or per atom                                                 | [Additional inputs](training/parameters/README.md)    |
 | Share a descriptor and fitting network across tasks                                        | [Two water tasks](training/multitask/README.md)       |
 | Choose a short-range bridge, reference energies, expert routing or long-range interactions | [Water models](training/water.md)                     |
 | Fit second derivatives of the energy                                                       | [Hessians](training/hessian/README.md)                |
-| Adapt a model to a molecular energy gap                                                    | [DPA-Adapt](training/adaptation/README.md)            |
+| Adapt a model to a molecular energy gap                                                    | [DPA-ADAPT](training/adaptation/README.md)            |
 | Pretrain on molecular structures                                                           | [Uni-Mol](training/unimol/README.md)                  |
 
 ## Choose a property or a client

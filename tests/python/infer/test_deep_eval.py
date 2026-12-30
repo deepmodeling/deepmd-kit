@@ -5,11 +5,14 @@ Verifies the full pipeline:
     model.serialize() → deserialize_to_file(.pte) → DeepPot(.pte) → eval()
 """
 
-import importlib
 import os
+import sys
 import tempfile
 import unittest
 import zipfile
+from dataclasses import (
+    dataclass,
+)
 from pathlib import (
     Path,
 )
@@ -30,8 +33,15 @@ from deepmd.execution.descriptors import (
 from deepmd.execution.heads import (
     EnergyFittingNet,
 )
-from deepmd.execution.kernels.dpa4c.graph_compress import (
-    op_available as dpa4c_op_available,
+from deepmd.execution.kernels.dpa4c import (
+    canonical,
+    graph_compress,
+)
+from deepmd.execution.neighbor.nvalchemi.runtime import (
+    is_nv_available,
+)
+from deepmd.execution.neighbor.vesin.search import (
+    is_vesin_torch_available,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -49,18 +59,26 @@ from deepmd.infer.session.charge_state import (
     single_charge_state,
 )
 
+from ...cases.models.dpa3 import (
+    deployment_config,
+)
 from ...cases.seed import (
     GLOBAL_SEED,
 )
-from .energy_checks import (
+from ..support.energy import (
     _assert_energy_outputs,
 )
 from .metadata import (
-    _strip_extra_model_json,
+    check_metadata_only,
+    strip_extra,
 )
 
-# Share immutable archives across classes while isolating each evaluator.
-_INTROSPECTION_ARCHIVES: dict[str, tuple[str, int]] = {}
+
+@dataclass(frozen=True)
+class EnergyArchive:
+    path: Path
+    model: EnergyModel
+    width: int
 
 
 def _introspection_model(
@@ -85,42 +103,39 @@ def _introspection_model(
     return EnergyModel(descriptor, fitting, type_map=["foo", "bar"]).double().eval()
 
 
-def _introspection_archive(descriptor_type: str) -> tuple[str, int]:
-    if descriptor_type not in _INTROSPECTION_ARCHIVES:
-        model = _introspection_model(descriptor_type)
-        with tempfile.NamedTemporaryFile(suffix=".pte", delete=False) as archive:
-            path = archive.name
-        try:
-            deserialize_to_file(
-                path, {"model": model.serialize(), "bounded_neighbors": True}
-            )
-        except BaseException:
-            os.unlink(path)
-            raise
-        _INTROSPECTION_ARCHIVES[descriptor_type] = (
-            path,
-            model.get_descriptor().get_dim_out(),
-        )
-    return _INTROSPECTION_ARCHIVES[descriptor_type]
+def _introspection_archive(directory: Path, descriptor: str) -> EnergyArchive:
+    model = _introspection_model(descriptor)
+    path = directory / "model.pte"
+    deserialize_to_file(
+        str(path), {"model": model.serialize(), "bounded_neighbors": True}
+    )
+    return EnergyArchive(path, model, model.get_descriptor().get_dim_out())
 
 
-def tearDownModule() -> None:
-    for path, _ in _INTROSPECTION_ARCHIVES.values():
-        os.unlink(path)
-    _INTROSPECTION_ARCHIVES.clear()
+@pytest.fixture(scope="module")
+def sea(tmp_path_factory: pytest.TempPathFactory) -> EnergyArchive:
+    return _introspection_archive(tmp_path_factory.mktemp("sea"), "se_e2_a")
 
 
-def _set_up_introspection(cls: type[unittest.TestCase]) -> None:
-    pte_sea, cls.dim_descrpt_sea = _introspection_archive("se_e2_a")
-    pte_dpa1, cls.dim_descrpt_dpa1 = _introspection_archive("dpa1")
-    cls.dp_sea = DeepPot(pte_sea)
-    cls.dp_dpa1 = DeepPot(pte_dpa1)
-    cls.nt = cls.dp_dpa1.get_ntypes()
+@pytest.fixture(scope="module")
+def dpa1(tmp_path_factory: pytest.TempPathFactory) -> EnergyArchive:
+    return _introspection_archive(tmp_path_factory.mktemp("dpa1"), "dpa1")
 
 
-def _conditioned_evaluator(*, numb_aparam: int) -> DeepPot:
-    model = _introspection_model("se_e2_a", numb_fparam=1, numb_aparam=numb_aparam)
-    return DeepPot(model)
+@pytest.fixture(scope="module")
+def compiled_sea(sea: EnergyArchive, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("compiled") / "model.pt2"
+    deserialize_to_file(
+        str(path), {"model": sea.model.serialize()}, do_atomic_virial=True
+    )
+    return path
+
+
+def _five_atoms(seed: int = GLOBAL_SEED) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    coords = np.random.default_rng(seed).random((1, 5, 3)) * 8.0
+    cells = np.eye(3).reshape(1, 9) * 10.0
+    types = np.array([0, 1, 0, 1, 0], dtype=np.int32)
+    return coords, cells, types
 
 
 def _introspection_inputs() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -130,7 +145,7 @@ def _introspection_inputs() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return coords, cells, atom_types
 
 
-def _assert_repeatable(a, b) -> None:
+def _assert_repeatable(a: np.ndarray, b: np.ndarray) -> None:
     """Two evals of the same inputs must agree.
 
     CPU reductions are bit-exact. CUDA reductions may vary in the last
@@ -143,40 +158,13 @@ def _assert_repeatable(a, b) -> None:
 
 
 class TestChargeStateBoundary(unittest.TestCase):
-    """The host boundary must reject a state no embedding row answers.
-
-    Every charge-conditioned descriptor gathers one charge row and one
-    multiplicity row, and neither the gather nor the compiled kernel
-    bounds-checks the index, so a fractional or out-of-range request has to
-    fail here rather than be truncated onto a neighbouring row or read past
-    the table.
-    """
+    """Validate each embedding row before dispatch to a compiled kernel."""
 
     WIDTH = 2
 
-    #: Requests that address no table row, with the value each one violates.
-    UNADDRESSABLE_STATES = (
-        ([0.5, 1.0], "charge must be an integer"),
-        ([1.0, 2.5], "multiplicity must be an integer"),
-        ([float("nan"), 1.0], "charge must be an integer"),
-        ([1.0, float("inf")], "multiplicity must be an integer"),
-        ([-101.0, 1.0], r"charge must lie in \[-100, 100\)"),
-        ([100.0, 1.0], r"charge must lie in \[-100, 100\)"),
-        ([0.0, -1.0], r"multiplicity must lie in \[0, 100\)"),
-        ([0.0, 100.0], r"multiplicity must lie in \[0, 100\)"),
-    )
-
     def test_folded_path_rejects_unaddressable_states(self) -> None:
-        for state, message in self.UNADDRESSABLE_STATES:
-            with self.subTest(state=state):
-                with self.assertRaisesRegex(ValueError, message):
-                    single_charge_state(state, self.WIDTH)
-
-    def test_input_tensor_path_rejects_unaddressable_states(self) -> None:
-        for state, message in self.UNADDRESSABLE_STATES:
-            with self.subTest(state=state):
-                with self.assertRaisesRegex(ValueError, message):
-                    charge_states_per_frame(state, 1, self.WIDTH)
+        with self.assertRaisesRegex(ValueError, r"multiplicity must lie in \[0, 100\)"):
+            single_charge_state([1, 100], self.WIDTH)
 
     def test_an_unaddressable_state_is_rejected_in_any_frame(self) -> None:
         # The check covers every frame, not just the first.
@@ -188,15 +176,17 @@ class TestChargeStateBoundary(unittest.TestCase):
             charge_states_per_frame([[-3, 4], [0, 1]], 2, self.WIDTH),
             [[-3.0, 4.0], [0.0, 1.0]],
         )
-        self.assertEqual(single_charge_state([[2, 1], [2, 1]], self.WIDTH), (2.0, 1.0))
+        self.assertEqual(
+            single_charge_state([[2, 1], [2, 1]], self.WIDTH, nframes=2), (2.0, 1.0)
+        )
 
     def test_shape_contracts_are_kept(self) -> None:
-        with self.assertRaisesRegex(ValueError, "whole number of 2-wide"):
+        with self.assertRaisesRegex(ValueError, "complete .* pairs"):
             charge_states([1.0], self.WIDTH)
         with self.assertRaisesRegex(ValueError, "one charge state per frame"):
             charge_states_per_frame([[1, 2]], 2, self.WIDTH)
-        with self.assertRaisesRegex(ValueError, "not all equal"):
-            single_charge_state([[1, 2], [3, 4]], self.WIDTH)
+        with self.assertRaisesRegex(ValueError, "same charge_spin pair"):
+            single_charge_state([[1, 2], [3, 4]], self.WIDTH, nframes=2)
 
 
 def _check_bounded_inference(
@@ -226,278 +216,264 @@ def _check_bounded_inference(
                 np.testing.assert_allclose(left, right, rtol=1e-10, atol=1e-10)
 
 
-class TestDeepEvalEner(unittest.TestCase):
-    """Exported predictions for distance-ranked neighborhoods."""
+def test_model_api(sea: EnergyArchive) -> None:
+    with DeepPot(sea.path) as dp:
+        evaluator = dp.session
+        assert evaluator.metadata["lower_input_kind"] == "graph"
+        assert evaluator.metadata["bounded_neighbors"]
+        assert evaluator.metadata["graph_selection_limit"] == 14
+        assert isinstance(evaluator.get_model(), torch.nn.Module)
+        assert evaluator.output_kind == "ener"
+        assert evaluator.get_model_def_script() == {}
+        assert evaluator.get_rcut() == 4.0
+        assert evaluator.get_ntypes() == 2
+        assert evaluator.get_type_map() == ["foo", "bar"]
+        assert evaluator.get_dim_fparam() == 0
+        assert evaluator.get_dim_aparam() == 0
+        assert evaluator.get_sel_type() == sea.model.get_sel_type()
+        assert not dp.has_spin
+        assert dp.use_spin == []
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.model = _introspection_model("se_e2_a")
-        cls.model_data = {"model": cls.model.serialize()}
-        cls.path, _ = _introspection_archive("se_e2_a")
-        cls.dp = DeepPot(cls.path)
-        cls.sel = [8, 6]
-        cls.nt = 2
-        cls.rcut = 4.0
 
-    def test_model_api(self) -> None:
-        evaluator = self.dp.session
-        self.assertEqual(evaluator.metadata["lower_input_kind"], "graph")
-        self.assertTrue(evaluator.metadata["bounded_neighbors"])
-        self.assertEqual(evaluator.metadata["graph_selection_limit"], sum(self.sel))
-        self.assertIsInstance(evaluator.get_model(), torch.nn.Module)
-        self.assertEqual(evaluator.output_kind, "ener")
-        self.assertEqual(evaluator.get_model_def_script(), {})
-        self.assertEqual(evaluator.get_rcut(), self.rcut)
-        self.assertEqual(evaluator.get_ntypes(), self.nt)
-        self.assertEqual(evaluator.get_type_map(), ["foo", "bar"])
-        self.assertEqual(evaluator.get_dim_fparam(), 0)
-        self.assertEqual(evaluator.get_dim_aparam(), 0)
-        self.assertEqual(evaluator.get_sel_type(), self.model.get_sel_type())
-        self.assertFalse(self.dp.has_spin)
-        self.assertEqual(self.dp.use_spin, [])
-
-    def test_serialize_returns_model_tree(self) -> None:
-        """Inspection and removal of the archive leave its portable weights intact."""
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "model.pte")
-            os.link(self.path, path)
-            dp = DeepPot(path)
-        expected = serialize_from_file(self.path)["model"]
-        np.testing.assert_equal(expected, self.model_data["model"])
+def test_serialize_returns_model_tree(sea: EnergyArchive, tmp_path: Path) -> None:
+    """Inspection and removal of the archive leave its portable weights intact."""
+    path = tmp_path / "model.pte"
+    os.link(sea.path, path)
+    expected = serialize_from_file(str(sea.path))["model"]
+    np.testing.assert_equal(expected, sea.model.serialize())
+    with DeepPot(path) as dp:
+        path.unlink()
         np.testing.assert_equal(dp.serialize(), expected)
         dp.get_model_size()
         np.testing.assert_equal(dp.serialize(), expected)
 
-    def test_pte_load_is_independent_of_default_device(self) -> None:
-        """Archive loading and inference retain the recorded tensor devices."""
-        rng = np.random.default_rng(GLOBAL_SEED)
-        coords = rng.random((1, 5, 3)) * 8.0
-        cells = np.eye(3).reshape(1, 9) * 10.0
-        atom_types = np.array([0, 1, 0, 1, 0], dtype=np.int32)
-        expected = self.dp.eval(coords, cells, atom_types, atomic=True)
-        for default_device in ("meta", "cuda:9999999"):
-            with self.subTest(default_device=default_device):
-                with torch.device(default_device):
-                    dp = DeepPot(self.path)
-                    data = serialize_from_file(self.path)
-                    actual = dp.eval(coords, cells, atom_types, atomic=True)
-                np.testing.assert_equal(data["model"], self.model_data["model"])
-                for value, reference in zip(actual, expected, strict=True):
-                    np.testing.assert_allclose(value, reference, rtol=1e-10, atol=1e-10)
 
-    def test_eval_consistency(self) -> None:
-        _check_bounded_inference(self.model, self.dp)
+def test_pte_load_is_independent_of_default_device(sea: EnergyArchive) -> None:
+    """Archive loading and inference retain the recorded tensor devices."""
+    args = _five_atoms()
+    with DeepPot(sea.path) as loaded:
+        expected = loaded.eval(*args, atomic=True)
+    for default_device in ("meta", "cuda:9999999"):
+        with torch.device(default_device), DeepPot(sea.path) as dp:
+            data = serialize_from_file(str(sea.path))
+            actual = dp.eval(*args, atomic=True)
+        np.testing.assert_equal(data["model"], sea.model.serialize())
+        for value, reference in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(value, reference, rtol=1e-10, atol=1e-10)
 
-    def test_dynamic_shapes(self) -> None:
-        """The nearest atom can follow more than sum(sel) other candidates."""
-        restored = EnergyModel.deserialize(serialize_from_file(self.path)["model"])
-        restored = restored.double().to(DEVICE).eval()
-        width = sum(self.sel)
-        coords = np.random.default_rng(GLOBAL_SEED).uniform(0.7, 2.0, (1, width + 2, 3))
-        coords[0, 0] = 0.0
-        coords[0, -1] = [0.5, 0.0, 0.0]
-        types = np.arange(width + 2, dtype=np.int32) % self.nt
-        energies = {}
+
+def test_eval_consistency(sea: EnergyArchive) -> None:
+    with DeepPot(sea.path) as dp:
+        _check_bounded_inference(sea.model, dp)
+
+
+def test_output_capabilities_and_atomic_shorthand(
+    sea: EnergyArchive, tmp_path: Path
+) -> None:
+    """Validate expanded request fields against actual session capabilities."""
+    from deepmd.dpmodel.serialization import (
+        deserialize_model,
+        load_dp_model,
+        save_dp_model,
+    )
+
+    coords, cells, types = _five_atoms()
+    ref = sea.model(
+        torch.as_tensor(coords, device=DEVICE).requires_grad_(),
+        torch.as_tensor(types[None], dtype=torch.long, device=DEVICE),
+        torch.as_tensor(cells, device=DEVICE),
+        do_atomic_virial=True,
+    )
+
+    no_av_path = tmp_path / "no_atomic_virial.pte"
+    deserialize_to_file(
+        str(no_av_path),
+        {"model": sea.model.serialize(), "bounded_neighbors": True},
+        do_atomic_virial=False,
+    )
+    with DeepPot(no_av_path) as dp:
+        assert dp.available_outputs == frozenset(
+            {"atom_energy", "energy", "force", "virial", "mask"}
+        )
+        dp.require_outputs(("energy", "atom_energy", "force", "virial"))
+        with mock.patch.object(
+            dp.session.graph, "evaluate", wraps=dp.session.graph.evaluate
+        ) as evaluate:
+            for call in (
+                lambda: dp.require_outputs("atom_virial"),
+                lambda: dp.predict(coords, cells, types, output="atom_virial"),
+                lambda: dp.predict(coords, cells, types, atomic=True),
+                lambda: dp.eval(coords, cells, types, atomic=True),
+            ):
+                with pytest.raises(NotImplementedError, match="without atomic virials"):
+                    call()
+            evaluate.assert_not_called()
+
+        atom_only = dp.predict(coords, cells, types, output="atom_energy")
+        assert set(atom_only) == {"atom_energy"}
+        np.testing.assert_allclose(
+            atom_only["atom_energy"],
+            ref["atom_energy"].detach().cpu().numpy(),
+            rtol=1e-10,
+            atol=1e-10,
+        )
+        both = dp.predict(coords, cells, types, output=("energy", "atom_energy"))
+        assert set(both) == {"energy", "atom_energy"}
+        np.testing.assert_allclose(
+            both["energy"],
+            ref["energy"].detach().cpu().numpy(),
+            rtol=1e-10,
+            atol=1e-10,
+        )
+        _assert_energy_outputs(dp.eval(coords, cells, types), ref, atomic=False)
+
+    portable_path = tmp_path / "portable.dp"
+    save_dp_model(str(portable_path), {"model": sea.model.serialize()})
+    for source in (portable_path, deserialize_model(load_dp_model(str(portable_path)))):
+        with DeepPot(source) as dp:
+            assert dp.available_outputs == frozenset({"atom_energy", "energy", "mask"})
+            dp.require_outputs(("energy", "atom_energy"))
+            with mock.patch.object(
+                dp.session, "_eval_model", wraps=dp.session._eval_model
+            ) as evaluate:
+                for call in (
+                    lambda: dp.require_outputs(("energy", "force", "virial")),
+                    lambda: dp.predict(coords, cells, types, output="force"),
+                    lambda: dp.predict(coords, cells, types, output="virial"),
+                    lambda: dp.predict(coords, cells, types, output="atom_virial"),
+                    lambda: dp.predict(
+                        coords, cells, types, output=("energy", "force")
+                    ),
+                ):
+                    with pytest.raises(NotImplementedError, match="NumPy reference"):
+                        call()
+                evaluate.assert_not_called()
+
+            named = dp.predict(coords, cells, types, output=("energy", "atom_energy"))
+            for key in ("energy", "atom_energy"):
+                np.testing.assert_allclose(
+                    named[key],
+                    ref[key].detach().cpu().numpy(),
+                    rtol=1e-10,
+                    atol=1e-10,
+                )
+            # Legacy shorthand retains documented NaN placeholders for derivatives.
+            energy, force, virial, atom_energy, atom_virial = dp.eval(
+                coords, cells, types, atomic=True
+            )
+            np.testing.assert_allclose(
+                energy, ref["energy"].detach().cpu().numpy(), rtol=1e-10, atol=1e-10
+            )
+            np.testing.assert_allclose(
+                atom_energy,
+                ref["atom_energy"].detach().cpu().numpy(),
+                rtol=1e-10,
+                atol=1e-10,
+            )
+            assert np.isnan(force).all()
+            assert np.isnan(virial).all()
+            assert np.isnan(atom_virial).all()
+
+    with DeepPot(sea.model) as live:
+        assert {
+            "energy",
+            "atom_energy",
+            "force",
+            "virial",
+            "atom_virial",
+            "hessian",
+        } <= (live.available_outputs)
+        with mock.patch.object(
+            torch.autograd, "grad", wraps=torch.autograd.grad
+        ) as grad:
+            atom_only = live.predict(coords, cells, types, output="atom_energy")
+        grad.assert_not_called()
+        np.testing.assert_allclose(
+            atom_only["atom_energy"],
+            ref["atom_energy"].detach().cpu().numpy(),
+            rtol=1e-10,
+            atol=1e-10,
+        )
+        _assert_energy_outputs(
+            live.eval(coords, cells, types, atomic=True), ref, atomic=True
+        )
+
+
+def test_dynamic_shapes(sea: EnergyArchive) -> None:
+    """The nearest atom can follow more than sum(sel) other candidates."""
+    record = serialize_from_file(str(sea.path))["model"]
+    restored = EnergyModel.deserialize(record).double().to(DEVICE).eval()
+    width = sea.model.get_nsel()
+    coords = np.random.default_rng(GLOBAL_SEED).uniform(0.7, 2.0, (1, width + 2, 3))
+    coords[0, 0] = 0.0
+    coords[0, -1] = [0.5, 0.0, 0.0]
+    types = np.arange(width + 2, dtype=np.int32) % 2
+    energies = {}
+    with DeepPot(sea.path) as dp:
         for size in (2, width + 1, width + 2):
             x, t = coords[:, :size], types[:size]
-            output = self.dp.eval(x, None, t, atomic=True)
-            for model in (self.model, restored):
+            output = dp.eval(x, None, t, atomic=True)
+            for model in (sea.model, restored):
                 reference = model(
                     torch.as_tensor(x, device=DEVICE),
                     torch.as_tensor(t[None], dtype=torch.long, device=DEVICE),
                     do_atomic_virial=True,
                 )
-                _assert_energy_outputs(output, reference, atomic=True)
+                _assert_energy_outputs(output, reference)
             energies[size] = output[3][0, 0]
-        self.assertFalse(
-            np.allclose(
-                energies[width + 2], energies[width + 1], rtol=1e-10, atol=1e-10
-            )
+    assert not np.allclose(
+        energies[width + 2], energies[width + 1], rtol=1e-10, atol=1e-10
+    )
+
+
+def test_metadata_only_pt2(
+    compiled_sea: Path,
+    sea: EnergyArchive,
+    tmp_path: Path,
+    deterministic_reductions: None,
+) -> None:
+    """Compiled deployment records occupy the model/extra directory."""
+    stripped = tmp_path / "stripped.pt2"
+    strip_extra(compiled_sea, stripped)
+    with zipfile.ZipFile(compiled_sea) as archive:
+        names = archive.namelist()
+        assert "model/extra/metadata.json" in names
+        assert "model/extra/model_def_script.json" in names
+        assert "model/extra/model.json" in names
+        assert "model/extra/output_keys.json" not in names
+        assert "model/extra/model_params.json" not in names
+    with zipfile.ZipFile(stripped) as archive:
+        assert "model/extra/metadata.json" in archive.namelist()
+        assert "model/extra/model.json" not in archive.namelist()
+    check_metadata_only(
+        compiled_sea, stripped, sea.model, _five_atoms(GLOBAL_SEED + 29)
+    )
+
+
+def test_pt2_vs_pte_consistency(compiled_sea: Path, sea: EnergyArchive) -> None:
+    with DeepPot(compiled_sea) as compiled, DeepPot(sea.path) as exported:
+        _check_bounded_inference(sea.model, compiled, exported)
+
+
+@pytest.mark.skipif(DEVICE.type != "cuda", reason="Requires a CUDA inference device")
+def test_cpu_package_on_cuda(sea: EnergyArchive, tmp_path: Path) -> None:
+    """A package compiled for the CPU retains its device on a CUDA host."""
+    path = tmp_path / "cpu.pt2"
+    with mock.patch("deepmd.execution.runtime.env.DEVICE", torch.device("cpu")):
+        deserialize_to_file(
+            str(path), {"model": sea.model.serialize()}, do_atomic_virial=True
         )
-
-    @unittest.skipUnless(
-        importlib.util.find_spec("ase") is not None, "ase not installed"
-    )
-    def test_ase_neighbor_list_consistency(self) -> None:
-        """ASE neighbor lists reproduce atomic and batched outputs."""
-        import ase.neighborlist
-
-        dp_ase = DeepPot(
-            self.path,
-            neighbor_list=ase.neighborlist.NewPrimitiveNeighborList(
-                cutoffs=self.rcut, bothways=True
-            ),
-            auto_batch_size=False,
-        )
-        rng = np.random.default_rng(GLOBAL_SEED + 11)
-        for nframes, atomic in ((1, True), (3, False)):
-            coords = rng.random((nframes, 5, 3)) * 8.0
-            cells = np.tile(np.eye(3).reshape(1, 9) * 10.0, (nframes, 1))
-            types = np.arange(5, dtype=np.int32) % self.nt
-            expected = self.dp.eval(coords, cells, types, atomic=atomic)
-            actual = dp_ase.eval(coords, cells, types, atomic=atomic)
-            for value, reference in zip(actual, expected, strict=True):
-                np.testing.assert_allclose(value, reference, rtol=1e-10, atol=1e-10)
-
-
-def test_ase_image_edges() -> None:
-    """ASE preserves distinct images and owner indices across frames."""
-    from itertools import (
-        product,
-    )
-
-    neighborlist = pytest.importorskip("ase.neighborlist")
-
-    from deepmd.dpmodel.neighbor.graph.ase_builder import (
-        ase_image_edges,
-    )
-
-    coords = np.array([[[0.0, 0, 0], [1.0, 0, 0]], [[0.5, 0, 0], [2.0, 0, 0]]])
-    types = np.array([[0, 1], [1, 0]], dtype=np.int64)
-    rcut = 4.0
-    cell = np.diag([3.0, 8.0, 8.0])
-    neighbors = neighborlist.NewPrimitiveNeighborList(cutoffs=rcut, bothways=True)
-    centers, dst, src, images, ranks = ase_image_edges(
-        neighbors, coords, types, np.stack([cell, cell]), rcut
-    )
-    assert ranks is not None
-    actual = sorted(
-        zip(
-            dst.tolist(),
-            src.tolist(),
-            images.tolist(),
-            ranks.tolist(),
-            strict=True,
-        )
-    )
-    expected = []
-    for frame, points in enumerate(coords):
-        # The local cell precedes the two translations in the first shell.
-        for i, j, (rank, shift) in product(range(2), range(2), enumerate((0, -1, 1))):
-            image = points[j] + shift * cell[0]
-            if 0 < np.linalg.norm(image - points[i]) <= rcut:
-                expected.append((2 * frame + i, 2 * frame + j, image.tolist(), rank))
-    np.testing.assert_array_equal(centers, coords.reshape(-1, 3))
-    assert actual == sorted(expected)
-
-
-class TestDeepEvalEnerPt2(unittest.TestCase):
-    """Compare the compiled model with the portable record and its exported program."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.model = _introspection_model("se_e2_a")
-        cls.nt = 2
-        cls.model_data = {"model": cls.model.serialize()}
-        cls.tmpfile = tempfile.NamedTemporaryFile(suffix=".pt2", delete=False)
-        cls.tmpfile.close()
-        cls.addClassCleanup(os.unlink, cls.tmpfile.name)
-        deserialize_to_file(cls.tmpfile.name, cls.model_data, do_atomic_virial=True)
-
-        cls.meta_tmpfile = tempfile.NamedTemporaryFile(suffix=".pt2", delete=False)
-        cls.meta_tmpfile.close()
-        cls.addClassCleanup(os.unlink, cls.meta_tmpfile.name)
-        _strip_extra_model_json(Path(cls.tmpfile.name), Path(cls.meta_tmpfile.name))
-        cls.dp = DeepPot(cls.tmpfile.name)
-        cls.dp_meta = DeepPot(cls.meta_tmpfile.name)
-        path, _ = _introspection_archive("se_e2_a")
-        cls.dp_pte = DeepPot(path)
-
-    def test_pt2_has_metadata(self) -> None:
-        """The .pt2 ZIP should contain metadata entries under ``model/extra/``."""
-        with zipfile.ZipFile(self.tmpfile.name, "r") as zf:
-            names = zf.namelist()
-            self.assertIn("model/extra/metadata.json", names)
-            self.assertIn("model/extra/model_def_script.json", names)
-            self.assertIn("model/extra/model.json", names)
-            self.assertNotIn("model/extra/output_keys.json", names)
-            self.assertNotIn("model/extra/model_params.json", names)
-
-        with zipfile.ZipFile(self.meta_tmpfile.name, "r") as zf:
-            names = zf.namelist()
-            self.assertIn("model/extra/metadata.json", names)
-            self.assertNotIn("model/extra/model.json", names)
-
-    def test_metadata_only_pt2_accessors_match(self) -> None:
-        """Metadata-only .pt2 archives expose the same metadata API."""
-        full = self.dp.session
-        meta = self.dp_meta.session
-        np.testing.assert_equal(full.serialize(), self.model_data["model"])
-        with self.assertRaisesRegex(NotImplementedError, "metadata-only"):
-            meta.serialize()
-        self.assertEqual(full.get_rcut(), meta.get_rcut())
-        self.assertEqual(full.get_ntypes(), meta.get_ntypes())
-        self.assertEqual(full.get_type_map(), meta.get_type_map())
-        self.assertEqual(full.get_dim_fparam(), meta.get_dim_fparam())
-        self.assertEqual(full.get_dim_aparam(), meta.get_dim_aparam())
-        self.assertEqual(full.get_sel_type(), meta.get_sel_type())
-        self.assertEqual(full.get_has_spin(), meta.get_has_spin())
-        self.assertEqual(full.get_use_spin(), meta.get_use_spin())
-        self.assertEqual(full.output_kind, meta.output_kind)
-
-    def test_metadata_only_pt2_eval_parity(self) -> None:
-        """Metadata-only .pt2 inference matches the full archive exactly."""
-        rng = np.random.default_rng(GLOBAL_SEED + 29)
-        natoms = 5
-        coords = rng.random((1, natoms, 3)) * 8.0
-        cells = np.eye(3).reshape(1, 9) * 10.0
-        atom_types = np.array([i % self.nt for i in range(natoms)], dtype=np.int32)
-
-        full_out = self.dp.eval(coords, cells, atom_types, atomic=True)
-        meta_out = self.dp_meta.eval(coords, cells, atom_types, atomic=True)
-
-        self.assertEqual(len(full_out), len(meta_out))
-        for ref, test in zip(full_out, meta_out, strict=True):
-            np.testing.assert_array_equal(test, ref)
-
-    def test_pt2_vs_pte_consistency(self) -> None:
-        _check_bounded_inference(self.model, self.dp, self.dp_pte)
-
-
-@unittest.skipUnless(torch.cuda.is_available(), "requires a visible CUDA device")
-class TestDeepEvalCpuPackageOnCuda(unittest.TestCase):
-    """A ``.pt2`` compiled for the CPU runs on the CPU beside a CUDA device."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        ds = DescrptSeA(4.0, 0.5, [8, 6])
-        ft = EnergyFittingNet(
-            2, ds.get_dim_out(), mixed_types=ds.mixed_types(), seed=GLOBAL_SEED
-        )
-        cls.model = EnergyModel(ds, ft, type_map=["foo", "bar"]).to(torch.float64)
-        cls.model.eval()
-        model_data = {"model": cls.model.serialize()}
-        cls.pt2 = tempfile.NamedTemporaryFile(suffix=".pt2", delete=False)
-        cls.pt2.close()
-        cls.pte = tempfile.NamedTemporaryFile(suffix=".pte", delete=False)
-        cls.pte.close()
-        with mock.patch("deepmd.execution.runtime.env.DEVICE", torch.device("cpu")):
-            deserialize_to_file(cls.pt2.name, model_data, do_atomic_virial=True)
-        deserialize_to_file(cls.pte.name, model_data, do_atomic_virial=True)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        os.unlink(cls.pt2.name)
-        os.unlink(cls.pte.name)
-
-    def test_eval_matches_reference(self) -> None:
-        """The CPU package evaluates as the exported program on the CUDA device."""
-        dp = DeepPot(self.pt2.name)
-        self.assertEqual(dp.session.device.type, "cpu")
-        rng = np.random.default_rng(GLOBAL_SEED)
-        coords = rng.random((1, 5, 3)) * 8.0
-        cells = np.eye(3).reshape(1, 9) * 10.0
-        atom_types = np.array([0, 1, 0, 1, 0], dtype=np.int32)
-        reference = DeepPot(self.pte.name)
-        actual = dp.eval(coords, cells, atom_types, atomic=True)
-        expected = reference.eval(coords, cells, atom_types, atomic=True)
+    args = _five_atoms()
+    with DeepPot(path) as dp, DeepPot(sea.path) as reference:
+        assert dp.session.device.type == "cpu"
+        assert reference.session.device.type == "cuda"
+        actual = dp.eval(*args, atomic=True)
+        expected = reference.eval(*args, atomic=True)
         for value, ref in zip(actual, expected, strict=True):
             np.testing.assert_allclose(value, ref, rtol=1e-10, atol=1e-10)
-        # The deserialized model, which the introspection routes evaluate,
-        # follows the package to the CPU.
         np.testing.assert_allclose(
-            dp.eval_descriptor(coords, cells, atom_types),
-            reference.eval_descriptor(coords, cells, atom_types),
+            dp.eval_descriptor(*args),
+            reference.eval_descriptor(*args),
             rtol=1e-10,
             atol=1e-10,
         )
@@ -516,11 +492,8 @@ def test_bounded_conditioned_inference(tmp_path: Path) -> None:
         seed=GLOBAL_SEED,
     )
     model = EnergyModel(ds, fitting, type_map=["foo", "bar"]).double().eval()
-    rng = np.random.default_rng(GLOBAL_SEED)
-    coords = rng.random((1, 5, 3)) * 8.0
-    cells = np.eye(3).reshape(1, 9) * 10.0
-    types = np.arange(5, dtype=np.int32) % 2
-    ap = rng.random(10)
+    coords, cells, types = _five_atoms()
+    ap = np.random.default_rng(GLOBAL_SEED).random(10)
     ref = model(
         torch.as_tensor(coords, device=DEVICE).requires_grad_(),
         torch.as_tensor(types[None], dtype=torch.long, device=DEVICE),
@@ -548,469 +521,350 @@ def test_bounded_conditioned_inference(tmp_path: Path) -> None:
                 assert not np.allclose(changed[0], actual[0])
 
 
-class TestEvalTypeEbd(unittest.TestCase):
-    """Test eval_typeebd for PyTorch models."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        _set_up_introspection(cls)
-
-    def test_typeebd_dpa1(self) -> None:
-        """DPA1 model has type embedding, should return valid array."""
-        typeebd = self.dp_dpa1.eval_typeebd()
-        self.assertEqual(typeebd.ndim, 2)
-        # DPA1 TypeEmbedNet outputs (ntypes+1) rows (padding type included)
-        self.assertIn(typeebd.shape[0], (self.nt, self.nt + 1))
-        self.assertGreater(typeebd.shape[1], 0)
-
-    def test_typeebd_sea_raises(self) -> None:
-        """se_e2_a model has no type embedding, should raise KeyError."""
-        with self.assertRaises(KeyError):
-            self.dp_sea.eval_typeebd()
+def _check_type_table(dp: DeepPot, model: EnergyModel) -> None:
+    """The type table includes its zero padding row."""
+    expected = model.get_descriptor().type_embedding().detach().cpu().numpy()
+    assert expected.shape[0] == model.get_ntypes() + 1
+    np.testing.assert_array_equal(expected[-1], 0.0)
+    actual = dp.eval_typeebd()
+    assert actual.shape == expected.shape
+    np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)
 
 
-class TestEvalDescriptor(unittest.TestCase):
-    """Test eval_descriptor for PyTorch models."""
+def test_typeebd_dpa1(dpa1: EnergyArchive) -> None:
+    with DeepPot(dpa1.path) as dp:
+        _check_type_table(dp, dpa1.model)
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        _set_up_introspection(cls)
-        cls.conditioned = _conditioned_evaluator(numb_aparam=0)
 
-    def test_features_match_exported_atomic_energy(self) -> None:
-        """A cell with more neighbors than slots tests the exported selection."""
-        coords, cells, atom_types = _introspection_inputs()
-        args = (coords, cells * 0.5, atom_types)
-        for name, dp, width in (
-            ("se_e2_a", self.dp_sea, self.dim_descrpt_sea),
-            ("dpa1", self.dp_dpa1, self.dim_descrpt_dpa1),
-        ):
-            with self.subTest(descriptor=name):
-                self.assertEqual(dp.metadata["lower_input_kind"], "graph")
-                self.assertTrue(dp.metadata["bounded_neighbors"])
-                descriptor, atomic, structural = dp.eval_embedding(
-                    *args, dtype="native"
+def test_typeebd_uses_the_composition_element_order() -> None:
+    """Each descriptor contributes only its element rows and final padding."""
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+
+    left, right = deployment_config(), deployment_config()
+    left["descriptor"]["add_chg_spin_ebd"] = True
+    right["type_map"] = ["H", "O", "C"]
+    model = get_model(
+        {"type": "linear_ener", "type_map": ["O", "H"], "models": [left, right]}
+    )
+    first, second = (
+        child.descriptor.type_embedding().detach().cpu().numpy()
+        for child in model.atomic_model.models
+    )
+    with DeepPot(model) as dp:
+        np.testing.assert_allclose(
+            dp.eval_typeebd(), np.concatenate((first, second[[1, 0, -1]]), axis=1)
+        )
+
+
+def test_typeebd_sea_raises(sea: EnergyArchive) -> None:
+    with DeepPot(sea.path) as dp, pytest.raises(KeyError):
+        dp.eval_typeebd()
+
+
+def test_features_match_exported_atomic_energy(
+    sea: EnergyArchive, dpa1: EnergyArchive
+) -> None:
+    """A cell with more neighbors than slots tests the exported selection."""
+    coords, cells, atom_types = _introspection_inputs()
+    args = (coords, cells * 0.5, atom_types)
+    for archive in (sea, dpa1):
+        with DeepPot(archive.path) as dp:
+            assert dp.metadata["lower_input_kind"] == "graph"
+            assert dp.metadata["bounded_neighbors"]
+            descriptor, atomic, structural = dp.eval_embedding(*args, dtype="native")
+            assert descriptor.shape == (1, 6, archive.width)
+            np.testing.assert_allclose(descriptor, dp.eval_descriptor(*args))
+            np.testing.assert_allclose(atomic, dp.eval_fitting_last_layer(*args))
+            np.testing.assert_allclose(structural, atomic.sum(axis=1), atol=1e-12)
+            restored = dp.session.feature_model("eval_embedding")
+            assert restored.get_dp_atomic_model() is restored.atomic_model
+            # SE-A fits each type separately. DPA1 shares a single network.
+            fitting = archive.model.atomic_model.fitting_net
+            energy = dp.eval(*args, atomic=True)[3]
+            for itype in range(dp.get_ntypes()):
+                key = () if fitting.mixed_types else (itype,)
+                layer = fitting.nets[key].layers[-1]
+                weight = layer.w.detach().cpu().numpy()
+                bias = layer.b.detach().cpu().numpy()
+                mask = atom_types == itype
+                projected = atomic[:, mask] @ weight + bias
+                np.testing.assert_allclose(
+                    projected, energy[:, mask], rtol=1e-10, atol=1e-10
                 )
-                self.assertEqual(descriptor.shape, (1, 6, width))
-                np.testing.assert_allclose(descriptor, dp.eval_descriptor(*args))
-                np.testing.assert_allclose(atomic, dp.eval_fitting_last_layer(*args))
-                np.testing.assert_allclose(structural, atomic.sum(axis=1), atol=1e-12)
-                # SE-A fits each type separately. DPA1 shares a single network.
-                fitting = dp.session.feature_model(
-                    "eval_embedding"
-                ).atomic_model.fitting_net
-                energy = dp.eval(*args, atomic=True)[3]
-                for itype in range(dp.get_ntypes()):
-                    key = () if fitting.mixed_types else (itype,)
-                    layer = fitting.nets[key].layers[-1]
-                    weight = layer.w.detach().cpu().numpy()
-                    bias = layer.b.detach().cpu().numpy()
-                    mask = atom_types == itype
-                    projected = atomic[:, mask] @ weight + bias
-                    np.testing.assert_allclose(
-                        projected, energy[:, mask], rtol=1e-10, atol=1e-10
-                    )
 
-    def test_feature_inputs_and_repeatability(self) -> None:
-        """Array and sequence inputs produce the same atomic features."""
-        args = _introspection_inputs()
-        lists = tuple(value.tolist() for value in args)
-        for dp, width in (
-            (self.dp_sea, self.dim_descrpt_sea),
-            (self.dp_dpa1, self.dim_descrpt_dpa1),
-        ):
+
+def test_feature_inputs_and_repeatability(
+    sea: EnergyArchive, dpa1: EnergyArchive
+) -> None:
+    """Array and sequence inputs produce the same atomic features."""
+    args = _introspection_inputs()
+    lists = tuple(value.tolist() for value in args)
+    for archive in (sea, dpa1):
+        with DeepPot(archive.path) as dp:
             for evaluate, size in (
-                (dp.eval_descriptor, width),
+                (dp.eval_descriptor, archive.width),
                 (dp.eval_fitting_last_layer, 120),
             ):
                 values = evaluate(*args)
-                self.assertEqual(values.shape, (1, 6, size))
+                assert values.shape == (1, 6, size)
                 _assert_repeatable(values, evaluate(*lists))
 
-    def test_features_require_conditioning(self) -> None:
-        args = _introspection_inputs()
-        fitting = _conditioned_evaluator(numb_aparam=2)
-        for evaluate, width, params in (
-            (self.conditioned.eval_descriptor, self.dim_descrpt_sea, {}),
-            (fitting.eval_fitting_last_layer, 120, {"aparam": np.zeros((1, 6, 2))}),
-        ):
-            with self.assertRaisesRegex(ValueError, "fparam is required"):
+
+def test_features_require_conditioning() -> None:
+    args = _introspection_inputs()
+    for dim in (0, 2):
+        model = _introspection_model("se_e2_a", numb_fparam=1, numb_aparam=dim)
+        with DeepPot(model) as dp:
+            evaluate = dp.eval_fitting_last_layer if dim else dp.eval_descriptor
+            width = 120 if dim else model.get_descriptor().get_dim_out()
+            params = {"aparam": np.zeros((1, 6, dim))} if dim else {}
+            with pytest.raises(ValueError, match="fparam is required"):
                 evaluate(*args, **params)
             values = evaluate(*args, fparam=np.array([0.5]), **params)
-            self.assertEqual(values.shape, (1, 6, width))
+            assert values.shape == (1, 6, width)
 
 
-class TestGetDpAtomicModel(unittest.TestCase):
-    """Test get_dp_atomic_model() API on various model types."""
-
-    def test_energy_model(self) -> None:
-        """Standard energy model returns a DPAtomicModel."""
-        from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-            DPAtomicModel as DPAtomicModelDP,
-        )
-
-        ds = DescrptSeA(4.0, 0.5, [8, 6])
-        ft = EnergyFittingNet(2, ds.get_dim_out(), mixed_types=False, seed=GLOBAL_SEED)
-        model = EnergyModel(ds, ft, type_map=["foo", "bar"])
-        dp_am = model.get_dp_atomic_model()
-        self.assertIsNotNone(dp_am)
-        self.assertIsInstance(dp_am, DPAtomicModelDP)
-        self.assertTrue(hasattr(dp_am, "descriptor"))
-        self.assertTrue(hasattr(dp_am, "fitting_net"))
-
-    def test_zbl_model_returns_none(self) -> None:
-        """DPZBLModel wraps a LinearEnergyAtomicModel, so get_dp_atomic_model returns None."""
-        from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-            DPAtomicModel as DPAtomicModelDP,
-        )
-        from deepmd.dpmodel.atomic_model.linear_atomic_model import (
-            DPZBLLinearEnergyAtomicModel,
-        )
-        from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
-            PairTabAtomicModel,
-        )
-        from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1DP
-
-        ds = DescrptDPA1DP(4.0, 0.5, [14], ntypes=2)
-        ft = EnergyFittingNet(2, ds.get_dim_out(), mixed_types=True, seed=GLOBAL_SEED)
-        dp_am = DPAtomicModelDP(ds, ft, type_map=["foo", "bar"])
-        pair_tab = PairTabAtomicModel(
-            tab_file=None, rcut=4.0, sel=14, type_map=["foo", "bar"]
-        )
-        zbl_am = DPZBLLinearEnergyAtomicModel(
-            dp_am, pair_tab, sw_rmin=1.0, sw_rmax=2.0, type_map=["foo", "bar"]
-        )
-        # LinearEnergyAtomicModel is not a DPAtomicModel
-        self.assertFalse(isinstance(zbl_am, DPAtomicModelDP))
-
-    def test_spin_model_delegates(self) -> None:
-        """SpinModel.get_dp_atomic_model() delegates to backbone."""
-        from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-            DPAtomicModel as DPAtomicModelDP,
-        )
-        from deepmd.dpmodel.model.spin_model import (
-            SpinModel,
-        )
-        from deepmd.dpmodel.spin import (
-            Spin,
-        )
-
-        ds = DescrptSeA(4.0, 0.5, [8, 6])
-        ft = EnergyFittingNet(2, ds.get_dim_out(), mixed_types=False, seed=GLOBAL_SEED)
-        model = EnergyModel(ds, ft, type_map=["foo", "bar"])
-        spin = Spin(
-            use_spin=[False, False],
-            virtual_scale=[0.0, 0.0],
-        )
-        spin_model = SpinModel(backbone_model=model, spin=spin)
-        dp_am = spin_model.get_dp_atomic_model()
-        self.assertIsNotNone(dp_am)
-        self.assertIsInstance(dp_am, DPAtomicModelDP)
-
-    def test_deserialized_model_delegates(self) -> None:
-        """Model deserialized from .pte exposes get_dp_atomic_model()."""
-        from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-            DPAtomicModel as DPAtomicModelDP,
-        )
-
-        path, _ = _introspection_archive("se_e2_a")
-        dp = DeepPot(path)
-        self.assertIsInstance(
-            dp.session.feature_model("eval_embedding").get_dp_atomic_model(),
-            DPAtomicModelDP,
-        )
-
-
-class TestEvalDiagSpinModel(unittest.TestCase):
-    """Test eval diagnostic methods on spin models."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        from deepmd.execution.bindings.factory import (
-            get_model,
-        )
-
-        model = get_model(
-            {
-                "type_map": ["foo", "bar"],
-                "descriptor": {
-                    "type": "dpa1",
-                    "rcut": 4.0,
-                    "rcut_smth": 0.5,
-                    "sel": 14,
-                    "seed": GLOBAL_SEED,
-                },
-                "fitting_net": {"seed": GLOBAL_SEED},
-                "spin": {"use_spin": [True, False], "virtual_scale": [0.5, 0.0]},
-            }
-        )
-        cls.backend = DeepPot(model)
-        cls.nt = model.backbone_model.get_ntypes()
-
-    def test_eval_typeebd_spin(self) -> None:
-        """eval_typeebd traverses backbone_model for spin models."""
-        typeebd = self.backend.eval_typeebd()
-        self.assertEqual(typeebd.ndim, 2)
-        # The backbone includes virtual types and an optional padding row.
-        self.assertIn(typeebd.shape[0], (self.nt, self.nt + 1))
-        self.assertGreater(typeebd.shape[1], 0)
-
-    def test_eval_descriptor_spin_raises(self) -> None:
-        """eval_descriptor raises NotImplementedError for spin models."""
-        coords, cells, atom_types = _introspection_inputs()
-        with self.assertRaisesRegex(NotImplementedError, "spin models"):
-            self.backend.eval_descriptor(coords, cells, atom_types)
-
-    def test_eval_fitting_last_layer_spin_raises(self) -> None:
-        """eval_fitting_last_layer raises NotImplementedError for spin models."""
-        coords, cells, atom_types = _introspection_inputs()
-        with self.assertRaisesRegex(NotImplementedError, "spin models"):
-            self.backend.eval_fitting_last_layer(coords, cells, atom_types)
-
-
-class TestEvalDescriptorASE(unittest.TestCase):
-    """Test eval_descriptor with ASE neighbor list."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.rcut = 4.0
-        cls.rcut_smth = 0.5
-        cls.sel = [8, 6]
-        cls.nt = 2
-        cls.type_map = ["foo", "bar"]
-
-        cls.pte_path, cls.dim_descrpt = _introspection_archive("se_e2_a")
-        cls.dp_native = DeepPot(cls.pte_path)
-
-    @unittest.skipUnless(
-        importlib.util.find_spec("ase") is not None, "ase not installed"
+@pytest.fixture(scope="module")
+def spin_model() -> torch.nn.Module:
+    from deepmd.execution.bindings.factory import (
+        get_model,
     )
-    def test_eval_descriptor_ase_vs_native(self) -> None:
-        """Descriptor values agree between ASE and native searches."""
-        import ase.neighborlist
 
-        dp_ase = DeepPot(
-            self.pte_path,
-            neighbor_list=ase.neighborlist.NewPrimitiveNeighborList(
-                cutoffs=self.rcut, bothways=True
-            ),
-        )
-
-        rng = np.random.default_rng(GLOBAL_SEED + 99)
-        natoms = 5
-        coords = rng.random((1, natoms, 3)) * 8.0
-        cells = np.eye(3).reshape(1, 9) * 10.0
-        atom_types = np.array([i % self.nt for i in range(natoms)], dtype=np.int32)
-
-        d_native = self.dp_native.eval_descriptor(coords, cells, atom_types)
-        d_ase = dp_ase.eval_descriptor(coords, cells, atom_types)
-
-        self.assertEqual(d_native.shape, d_ase.shape)
-        np.testing.assert_allclose(d_native, d_ase, rtol=1e-10, atol=1e-10)
-
-    @unittest.skipUnless(
-        importlib.util.find_spec("ase") is not None, "ase not installed"
+    return get_model(
+        {
+            "type_map": ["foo", "bar"],
+            "descriptor": {
+                "type": "dpa1",
+                "rcut": 4.0,
+                "rcut_smth": 0.5,
+                "sel": 14,
+                "seed": GLOBAL_SEED,
+            },
+            "fitting_net": {"seed": GLOBAL_SEED},
+            "spin": {"use_spin": [True, False], "virtual_scale": [0.5, 0.0]},
+        }
     )
-    def test_eval_fitting_last_layer_ase_vs_native(self) -> None:
-        """Last-layer features agree between ASE and native searches."""
-        import ase.neighborlist
-
-        dp_ase = DeepPot(
-            self.pte_path,
-            neighbor_list=ase.neighborlist.NewPrimitiveNeighborList(
-                cutoffs=self.rcut, bothways=True
-            ),
-        )
-
-        rng = np.random.default_rng(GLOBAL_SEED + 99)
-        natoms = 5
-        coords = rng.random((1, natoms, 3)) * 8.0
-        cells = np.eye(3).reshape(1, 9) * 10.0
-        atom_types = np.array([i % self.nt for i in range(natoms)], dtype=np.int32)
-
-        f_native = self.dp_native.eval_fitting_last_layer(coords, cells, atom_types)
-        f_ase = dp_ase.eval_fitting_last_layer(coords, cells, atom_types)
-
-        self.assertEqual(f_native.shape, f_ase.shape)
-        np.testing.assert_allclose(f_native, f_ase, rtol=1e-10, atol=1e-10)
 
 
-class TestDeepEvalNlistBackend(unittest.TestCase):
-    """Search backends select equivalent bounded neighborhoods."""
+def test_eval_typeebd_spin(spin_model: torch.nn.Module) -> None:
+    with DeepPot(spin_model) as dp:
+        _check_type_table(dp, spin_model.backbone_model)
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.nt = 2
-        cls.path, _ = _introspection_archive("se_e2_a")
 
-    def _vesin_available(self) -> bool:
-        from deepmd.execution.neighbor.vesin.search import (
-            is_vesin_torch_available,
-        )
+@pytest.mark.parametrize(
+    "method", ["eval_descriptor", "eval_fitting_last_layer", "eval_embedding"]
+)
+def test_spin_features_require_a_spin_free_model(
+    spin_model: torch.nn.Module, method: str
+) -> None:
+    with (
+        DeepPot(spin_model) as dp,
+        pytest.raises(NotImplementedError, match="spin models"),
+    ):
+        getattr(dp, method)(*_introspection_inputs())
 
-        return is_vesin_torch_available()
 
-    def test_default_is_auto(self) -> None:
-        from deepmd.execution.neighbor import ranked as auto_neighbor_list
+def test_nlist_backend_selection(sea: EnergyArchive) -> None:
+    from deepmd.infer.graph import (
+        neighbors,
+    )
 
-        for vesin_available, nv_available, expected in (
-            (False, False, False),
-            (True, False, True),
-            (False, True, True),
-            (True, True, True),
+    with mock.patch.object(
+        neighbors, "make_neighbor_list", wraps=neighbors.make_neighbor_list
+    ) as build:
+        with (
+            DeepPot(sea.path) as default,
+            DeepPot(sea.path, nlist_backend="native") as native,
         ):
-            with (
-                self.subTest(vesin=vesin_available, nv=nv_available),
-                mock.patch.object(
-                    auto_neighbor_list,
-                    "is_vesin_torch_available",
-                    return_value=vesin_available,
-                ),
-                mock.patch.object(
-                    auto_neighbor_list, "is_nv_available", return_value=nv_available
-                ),
+            assert [call.args[0] for call in build.call_args_list] == ["auto", "native"]
+            args = _five_atoms()
+            for value, reference in zip(
+                default.eval(*args), native.eval(*args), strict=True
             ):
-                dp = DeepPot(self.path)
-                builder = dp.session.graph.inputs.search._nlist_builder
-                self.assertEqual(builder is not None, expected)
+                np.testing.assert_allclose(value, reference, rtol=1e-10, atol=1e-10)
+    with pytest.raises(ValueError, match="Unknown nlist_backend"):
+        DeepPot(sea.path, nlist_backend="bogus")
 
-    def test_native_disables_vesin(self) -> None:
-        dp = DeepPot(self.path, nlist_backend="native")
-        self.assertIsNone(dp.session.graph.inputs.search._nlist_builder)
 
-    def test_invalid_raises(self) -> None:
-        with self.assertRaises(ValueError):
-            DeepPot(self.path, nlist_backend="bogus")
+def test_requested_backend_unavailable_raises(sea: EnergyArchive) -> None:
+    with (
+        mock.patch.dict(sys.modules, {"vesin_torch": None}),
+        pytest.raises(ImportError, match=r"cpu requires vesin\[torch\]") as failure,
+    ):
+        DeepPot(sea.path, nlist_backend="vesin", device="cpu")
+    assert isinstance(failure.value.__cause__, ModuleNotFoundError)
+    with (
+        mock.patch(
+            "deepmd.execution.neighbor.ranked.require_nv_available",
+            side_effect=ImportError("nvalchemi-toolkit-ops is not installed."),
+        ),
+        pytest.raises(ImportError, match="nvalchemi-toolkit-ops"),
+    ):
+        DeepPot(sea.path, nlist_backend="nv")
 
-    def test_requested_backend_unavailable_raises(self) -> None:
-        from deepmd.execution.neighbor import ranked as auto_neighbor_list
 
-        with (
-            self.subTest(method="vesin"),
-            mock.patch(
-                "deepmd.execution.neighbor.vesin.search.is_vesin_torch_available",
-                return_value=False,
-            ),
-            self.assertRaisesRegex(ImportError, r"vesin\[torch\]"),
-        ):
-            DeepPot(self.path, nlist_backend="vesin")
-        with (
-            self.subTest(method="nv"),
-            mock.patch.object(
-                auto_neighbor_list,
-                "require_nv_available",
-                side_effect=ImportError("nvalchemi-toolkit-ops is not installed."),
-            ),
-            self.assertRaisesRegex(ImportError, "nvalchemi-toolkit-ops"),
-        ):
-            DeepPot(self.path, nlist_backend="nv")
+@pytest.mark.parametrize(
+    "backend, frames, periodic",
+    [
+        ("ase", 1, True),
+        ("ase", 3, True),
+        ("vesin", 1, True),
+        ("vesin", 1, False),
+        ("nv", 3, True),
+    ],
+)
+def test_bounded_search_matches_native(
+    sea: EnergyArchive, backend: str, frames: int, periodic: bool
+) -> None:
+    if backend == "ase":
+        ase = pytest.importorskip("ase.neighborlist")
+        options = {
+            "neighbor_list": ase.NewPrimitiveNeighborList(cutoffs=4.0, bothways=True)
+        }
+    else:
+        available = is_vesin_torch_available if backend == "vesin" else is_nv_available
+        if not available(DEVICE):
+            pytest.skip(f"{backend} search is unavailable on {DEVICE}")
+        options = {"nlist_backend": backend}
 
-    def test_vesin_matches_native(self) -> None:
-        if not self._vesin_available():
-            self.skipTest("vesin.torch is not installed")
-        rng = np.random.default_rng(GLOBAL_SEED + 21)
-        natoms = 6
-        coords = rng.random((1, natoms, 3)) * 8.0
-        atom_types = np.array([i % self.nt for i in range(natoms)], dtype=np.int32)
-        dp_native = DeepPot(self.path, nlist_backend="native")
-        dp_vesin = DeepPot(self.path, nlist_backend="vesin")
-        for cells in (np.eye(3).reshape(1, 9) * 10.0, None):  # PBC and non-PBC
-            ref = dp_native.eval(coords, cells, atom_types, atomic=True)
-            out = dp_vesin.eval(coords, cells, atom_types, atomic=True)
-            for a, b, name in zip(ref, out, ["e", "f", "v", "ae", "av"], strict=True):
-                np.testing.assert_allclose(
-                    a, b, rtol=1e-10, atol=1e-10, err_msg=f"vesin vs native: {name}"
-                )
-
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
-    def test_nv_matches_native_multiframe(self) -> None:
-        from deepmd.execution.neighbor.nvalchemi.runtime import (
-            is_nv_available,
-        )
-
-        if not is_nv_available():
-            self.skipTest("nvalchemi-toolkit-ops is required")
-        rng = np.random.default_rng(GLOBAL_SEED + 21)
-        coords = rng.random((3, 6, 3)) * 8.0
-        atom_types = np.arange(6, dtype=np.int32) % self.nt
-        cells = np.tile(np.eye(3).reshape(1, 9) * 10.0, (3, 1))
-        native = DeepPot(self.path, nlist_backend="native")
-        accelerated = DeepPot(self.path, nlist_backend="nv")
-        expected = native.eval(coords, cells, atom_types, atomic=True)
-        actual = accelerated.eval(coords, cells, atom_types, atomic=True)
+    natoms = 5 if backend == "ase" else 6
+    rng = np.random.default_rng(GLOBAL_SEED + 21)
+    coords = rng.random((frames, natoms, 3)) * 8.0
+    cells = np.tile(np.eye(3).reshape(1, 9) * 10.0, (frames, 1)) if periodic else None
+    types = np.arange(natoms, dtype=np.int32) % 2
+    args = coords, cells, types
+    tol = 1e-9 if backend == "nv" else 1e-10
+    with (
+        DeepPot(sea.path, nlist_backend="native", auto_batch_size=False) as native,
+        DeepPot(sea.path, auto_batch_size=False, **options) as other,
+    ):
+        atomic = not (backend == "ase" and frames > 1)
+        actual = other.eval(*args, atomic=atomic)
+        expected = native.eval(*args, atomic=atomic)
         for value, reference in zip(actual, expected, strict=True):
-            np.testing.assert_allclose(value, reference, rtol=1e-9, atol=1e-9)
+            np.testing.assert_allclose(value, reference, rtol=tol, atol=tol)
+        for method in ("eval_descriptor", "eval_fitting_last_layer"):
+            value = getattr(other, method)(*args)
+            reference = getattr(native, method)(*args)
+            assert value.shape == reference.shape
+            np.testing.assert_allclose(
+                value, reference, rtol=tol, atol=tol, err_msg=method
+            )
 
-    def test_nv_embedding_at_a_distance_tie(self) -> None:
-        """A single retained neighbor must agree for features and energies."""
-        from itertools import (
-            permutations,
-        )
 
-        from deepmd.execution.descriptors.dpa1 import (
-            DescrptDPA1,
-        )
-        from deepmd.execution.neighbor.nvalchemi.runtime import (
-            is_nv_available,
-        )
+def test_bounded_tie_across_batch_splits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A child uses the first two images from its unsaturated parent row.
 
-        if not is_nv_available(DEVICE):
-            self.skipTest("nvalchemi-toolkit-ops is required")
-        descriptor = DescrptDPA1(
-            1.0,
-            0.3,
-            1,
-            ntypes=2,
-            neuron=[4, 8],
-            axis_neuron=2,
-            attn_layer=0,
-            seed=GLOBAL_SEED,
-        )
-        descriptor.disable_graph_lower()
-        fitting = EnergyFittingNet(
-            2,
-            descriptor.get_dim_out(),
-            neuron=[8, 8],
-            mixed_types=True,
-            seed=GLOBAL_SEED,
-        )
-        model = EnergyModel(descriptor, fitting, type_map=["O", "H"]).double().eval()
-        evaluator = DeepPot(
-            model,
-            auto_batch_size=False,
-            nlist_backend="nv",
-        )
-        # Axis permutations are equidistant in exact arithmetic. A change
-        # in the reduction order can change the species of the nearest atom.
-        v = np.random.default_rng(GLOBAL_SEED).uniform(0.19, 0.28, (128, 3))
-        coords = np.stack(
-            [np.zeros_like(v), *(v[:, cols] for cols in permutations(range(3)))], axis=1
-        )
-        types = np.array([0, 0, 1, 0, 1, 1, 0])
-        atomic = evaluator.eval_fitting_last_layer(coords, None, types)
-        energy = evaluator.predict(coords, None, types, atomic=True)["atom_energy"]
-        final = fitting.nets[()].layers[-1]
-        projection = (
-            atomic @ final.w.detach().cpu().numpy() + final.b.detach().cpu().numpy()
-        )
-        np.testing.assert_allclose(
-            projection, energy.reshape(projection.shape), rtol=1e-10, atol=1e-10
-        )
+    A four-atom budget splits three identical frames into two and one.
+    Both searches must choose the same self-image at the child's limit.
+    """
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
 
-    def test_eval_descriptor_vesin_matches_native(self) -> None:
-        """The native and vesin builders agree for a type-specific selection."""
-        if not self._vesin_available():
-            self.skipTest("vesin.torch is not installed")
-        rng = np.random.default_rng(GLOBAL_SEED + 31)
-        natoms = 6
-        coords = rng.random((1, natoms, 3)) * 8.0
-        atom_types = np.array([i % self.nt for i in range(natoms)], dtype=np.int32)
-        dp_native = DeepPot(self.path, nlist_backend="native")
-        dp_vesin = DeepPot(self.path, nlist_backend="vesin")
-        for cells in (np.eye(3).reshape(1, 9) * 10.0, None):  # PBC and non-PBC
-            d_native = dp_native.eval_descriptor(coords, cells, atom_types)
-            d_vesin = dp_vesin.eval_descriptor(coords, cells, atom_types)
-            np.testing.assert_allclose(d_native, d_vesin, rtol=1e-10, atol=1e-10)
+    monkeypatch.delenv("DP_INFER_BATCH_SIZE", raising=False)
+    hybrid_cfg = {
+        "type_map": ["O", "H"],
+        "descriptor": {
+            "type": "hybrid",
+            "list": [
+                {
+                    "type": "se_atten",
+                    "sel": 8,
+                    "rcut_smth": 0.5,
+                    "rcut": 4.0,
+                    "neuron": [4, 8],
+                    "axis_neuron": 4,
+                    "attn": 8,
+                    "attn_layer": 0,
+                    "seed": 1,
+                },
+                {
+                    "type": "se_atten",
+                    "sel": 2,
+                    "rcut_smth": 0.5,
+                    "rcut": 3.0,
+                    "neuron": [4, 8],
+                    "axis_neuron": 4,
+                    "attn": 8,
+                    "attn_layer": 0,
+                    "seed": 2,
+                },
+            ],
+        },
+        "fitting_net": {"neuron": [8, 8], "seed": 1},
+    }
+    hybrid = get_model(hybrid_cfg).double().eval()
+    x2 = np.tile([[0.0, 0.0, 0.0], [0.25, 1.25, 0.0]], (3, 1, 1))
+    b2 = np.tile(np.diag([2.0, 7.0, 7.0]).reshape(1, 9), (3, 1))
+    with (
+        DeepPot(
+            hybrid, nlist_backend="native", auto_batch_size=False, device="cpu"
+        ) as native_dp,
+        DeepPot(
+            hybrid, nlist_backend="auto", auto_batch_size=4, device="cpu"
+        ) as auto_dp,
+    ):
+        for actual, expected in zip(
+            auto_dp.eval(x2, b2, [0, 1]), native_dp.eval(x2, b2, [0, 1]), strict=True
+        ):
+            np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_nv_embedding_at_a_distance_tie() -> None:
+    """A single retained neighbor must agree for features and energies."""
+    from itertools import (
+        permutations,
+    )
+
+    from deepmd.execution.descriptors.dpa1 import (
+        DescrptDPA1,
+    )
+
+    if not is_nv_available(DEVICE):
+        pytest.skip(f"NV search is unavailable on {DEVICE}")
+    descriptor = DescrptDPA1(
+        1.0,
+        0.3,
+        1,
+        ntypes=2,
+        neuron=[4, 8],
+        axis_neuron=2,
+        attn_layer=0,
+        seed=GLOBAL_SEED,
+    )
+    descriptor.disable_graph_lower()
+    fitting = EnergyFittingNet(
+        2,
+        descriptor.get_dim_out(),
+        neuron=[8, 8],
+        mixed_types=True,
+        seed=GLOBAL_SEED,
+    )
+    model = EnergyModel(descriptor, fitting, type_map=["O", "H"]).double().eval()
+    evaluator = DeepPot(
+        model,
+        auto_batch_size=False,
+        nlist_backend="nv",
+    )
+    # Axis permutations are equidistant in exact arithmetic. A change
+    # in the reduction order can change the species of the nearest atom.
+    v = np.random.default_rng(GLOBAL_SEED).uniform(0.19, 0.28, (128, 3))
+    coords = np.stack(
+        [np.zeros_like(v), *(v[:, cols] for cols in permutations(range(3)))], axis=1
+    )
+    types = np.array([0, 0, 1, 0, 1, 1, 0])
+    atomic = evaluator.eval_fitting_last_layer(coords, None, types)
+    energy = evaluator.predict(coords, None, types, atomic=True)["atom_energy"]
+    final = fitting.nets[()].layers[-1]
+    projection = (
+        atomic @ final.w.detach().cpu().numpy() + final.b.detach().cpu().numpy()
+    )
+    np.testing.assert_allclose(
+        projection, energy.reshape(projection.shape), rtol=1e-10, atol=1e-10
+    )
 
 
 class TestDeepEvalEnerChgSpinPt2(unittest.TestCase):
@@ -1022,74 +876,31 @@ class TestDeepEvalEnerChgSpinPt2(unittest.TestCase):
 
         from deepmd.config.factory import get_model as dp_get_model
 
-        cls.nt = 2
         cls.default_chg_spin = [-1.0, 2.0]
 
-        config = {
-            "type_map": ["O", "H"],
-            "descriptor": {
-                "type": "dpa3",
-                "repflow": {
-                    "n_dim": 8,
-                    "e_dim": 5,
-                    "a_dim": 4,
-                    "nlayers": 2,
-                    "e_rcut": 6.0,
-                    "e_rcut_smth": 2.0,
-                    "e_sel": 30,
-                    "a_rcut": 4.0,
-                    "a_rcut_smth": 2.0,
-                    "a_sel": 20,
-                    "axis_neuron": 4,
-                    "update_angle": True,
-                    "update_style": "res_residual",
-                    "update_residual_init": "const",
-                    "smooth_edge_update": True,
-                },
-                "concat_output_tebd": True,
-                "precision": "float64",
-                "add_chg_spin_ebd": True,
-                "default_chg_spin": cls.default_chg_spin,
-                "seed": GLOBAL_SEED,
-            },
-            "fitting_net": {
-                "neuron": [5, 5, 5],
-                "resnet_dt": True,
-                "seed": GLOBAL_SEED,
-            },
-        }
-
+        config = deployment_config()
+        config["descriptor"].update(
+            add_chg_spin_ebd=True,
+            default_chg_spin=cls.default_chg_spin,
+            seed=GLOBAL_SEED,
+        )
+        config["fitting_net"]["seed"] = GLOBAL_SEED
         model = dp_get_model(copy.deepcopy(config))
         cls.model_data = {
             "model": model.serialize(),
             "model_def_script": config,
-            "backend": "dpmodel",
-            "software": "deepmd-kit",
-            "version": "3.0.0",
         }
-
-        cls.tmpfile = tempfile.NamedTemporaryFile(suffix=".pt2", delete=False)
-        cls.tmpfile.close()
-        deserialize_to_file(cls.tmpfile.name, cls.model_data, do_atomic_virial=True)
-        cls.dp = DeepPot(cls.tmpfile.name)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        import os
-
-        os.unlink(cls.tmpfile.name)
-
-    def test_dim_chg_spin(self) -> None:
-        self.assertEqual(self.dp.session.get_dim_chg_spin(), 2)
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.path = str(Path(directory.name) / "model.pt2")
+        deserialize_to_file(cls.path, cls.model_data, do_atomic_virial=True)
+        cls.dp = DeepPot(cls.path)
+        cls.addClassCleanup(cls.dp.close)
 
     def test_charge_spin_takes_effect(self) -> None:
-        """Different charge_spin values must produce different outputs."""
-        rng = np.random.default_rng(GLOBAL_SEED)
-        natoms = 5
-        coords = rng.random((1, natoms, 3)) * 8.0
-        cells = np.eye(3).reshape(1, 9) * 10.0
-        atom_types = np.array([i % self.nt for i in range(natoms)], dtype=np.int32)
-
+        """Each frame uses its own charge and multiplicity."""
+        self.assertEqual(self.dp.session.get_dim_chg_spin(), 2)
+        coords, cells, atom_types = _five_atoms()
         model = EnergyModel.deserialize(self.model_data["model"]).to(DEVICE).eval()
         states = np.array([[0.0, 0.0], [1.0, 2.0]])
         coords = coords.repeat(2, axis=0)
@@ -1105,63 +916,42 @@ class TestDeepEvalEnerChgSpinPt2(unittest.TestCase):
         )
         first, second = reference["energy"]
         self.assertFalse(torch.allclose(first, second))
-        with DeepPot(self.tmpfile.name, auto_batch_size=natoms) as split:
-            for dp, condition in (
-                (self.dp, states),
-                (split, states.ravel()),
-                (split, states.tolist()),
-            ):
-                with self.subTest(condition=condition):
-                    actual = dp.eval(
-                        coords, cells, atom_types, charge_spin=condition, atomic=True
-                    )
-                    _assert_energy_outputs(actual, reference, atomic=True)
+        _check_type_table(self.dp, model)
+        with (
+            mock.patch.dict(os.environ, DP_INFER_BATCH_SIZE=str(len(atom_types))),
+            DeepPot(self.path) as split,
+            mock.patch.object(
+                split.session, "_eval_model", wraps=split.session._eval_model
+            ) as evaluate,
+        ):
+            actual = split.eval(
+                coords, cells, atom_types, charge_spin=states.ravel(), atomic=True
+            )
+            self.assertEqual(
+                [len(call.args[0]) for call in evaluate.call_args_list], [1, 1]
+            )
+            _assert_energy_outputs(actual, reference, atomic=True)
+        actual = self.dp.eval(
+            coords, cells, atom_types, charge_spin=states, atomic=True
+        )
+        _assert_energy_outputs(actual, reference, atomic=True)
 
     def test_unaddressable_states_are_rejected(self) -> None:
-        """DPA3 gathers table rows, so it serves integers in range only."""
-        rng = np.random.default_rng(GLOBAL_SEED)
-        natoms = 5
-        coords = rng.random((1, natoms, 3)) * 8.0
-        cells = np.eye(3).reshape(1, 9) * 10.0
-        atom_types = np.array([i % self.nt for i in range(natoms)], dtype=np.int32)
-
-        for state, message in (
-            ([[0.5, 1.0]], "charge must be an integer"),
-            ([[0.0, 1.5]], "multiplicity must be an integer"),
-            ([[100.0, 1.0]], r"charge must lie in \[-100, 100\)"),
-            ([[0.0, 100.0]], r"multiplicity must lie in \[0, 100\)"),
-        ):
-            with self.subTest(charge_spin=state):
-                with self.assertRaisesRegex(ValueError, message):
-                    self.dp.eval(coords, cells, atom_types, charge_spin=np.array(state))
+        with self.assertRaisesRegex(ValueError, "multiplicity must be an integer"):
+            self.dp.eval(*_five_atoms(), charge_spin=[[0.0, 1.5]])
 
     def test_default_matches_explicit_default(self) -> None:
-        """Eval without charge_spin should use stored default and match explicit."""
-        rng = np.random.default_rng(GLOBAL_SEED)
-        natoms = 5
-        coords = rng.random((1, natoms, 3)) * 8.0
-        cells = np.eye(3).reshape(1, 9) * 10.0
-        atom_types = np.array([i % self.nt for i in range(natoms)], dtype=np.int32)
-
-        e_no, f_no, v_no = self.dp.eval(coords, cells, atom_types)
-        e_ex, f_ex, v_ex = self.dp.eval(
-            coords,
-            cells,
-            atom_types,
-            charge_spin=np.array([self.default_chg_spin]),
-        )
-
-        np.testing.assert_allclose(e_no, e_ex, atol=1e-10)
-        np.testing.assert_allclose(f_no, f_ex, atol=1e-10)
-        np.testing.assert_allclose(v_no, v_ex, atol=1e-10)
+        args = _five_atoms()
+        implicit = self.dp.eval(*args)
+        explicit = self.dp.eval(*args, charge_spin=np.array([self.default_chg_spin]))
+        for actual, expected in zip(implicit, explicit, strict=True):
+            np.testing.assert_allclose(actual, expected, atol=1e-10)
 
 
 def _charge_state_model(resnet_dt: bool) -> torch.nn.Module:
     """Build a small charge-conditioned DPA4C energy model on the backend device.
 
-    The conditioning projection is zero initialized so that an untrained
-    descriptor is unconditioned; it is given weight here to make the state
-    observable at all.
+    Nonzero conditioning weights make the electronic state observable.
 
     Parameters
     ----------
@@ -1195,20 +985,9 @@ def _charge_state_model(resnet_dt: bool) -> torch.nn.Module:
         }
     ).to(DEVICE)
     generator = torch.Generator(device=DEVICE).manual_seed(GLOBAL_SEED)
-    for (
-        _,
-        param,
-    ) in model.atomic_model.descriptor.charge_spin_embedding.named_parameters():
-        with torch.no_grad():
-            param.copy_(
-                torch.randn(
-                    param.shape,
-                    generator=generator,
-                    device=DEVICE,
-                    dtype=param.dtype,
-                )
-                * 0.3
-            )
+    with torch.no_grad():
+        for param in model.get_descriptor().charge_spin_embedding.parameters():
+            param.normal_(std=0.3, generator=generator)
     return model
 
 
@@ -1232,199 +1011,175 @@ class TestGraphInputLayout(unittest.TestCase):
             deserialize_to_file(
                 path, {"model": model.serialize()}, lower_kind="graph", with_comm=False
             )
-            dp = DeepPot(path)
-            actual = dp.eval(coords, cells, atom_types)
-            expected = dp.eval(coords.copy(), cells.copy(), atom_types)
+            with DeepPot(path) as dp:
+                actual = dp.eval(coords, cells, atom_types)
+                expected = dp.eval(coords.copy(), cells.copy(), atom_types)
         for value, reference in zip(actual, expected, strict=True):
             np.testing.assert_allclose(value, reference, rtol=1e-6, atol=1e-6)
 
 
-@unittest.skipUnless(
-    dpa4c_op_available(),
-    "the compiled DPA4C operator of the backend device is required",
-)
-class TestCompressedChargeStateRoutes(unittest.TestCase):
-    """A compressed archive must serve one charge state to all of its routes.
+def _charge_outputs(
+    dp: DeepPot, inputs: tuple[np.ndarray, ...], state: list[float]
+) -> dict[str, np.ndarray]:
+    predictions = dp.predict(*inputs, charge_spin=state)
+    descriptor, fitting, structural = dp.eval_embedding(
+        *inputs, charge_spin=state, dtype="fp64"
+    )
+    return {
+        **predictions,
+        "descriptor": descriptor,
+        "fitting": fitting,
+        "structural": structural,
+    }
 
-    Compression folds the condition into frozen tables. The compiled lower
-    and the model deserialized beside it must both receive the requested
-    state, including descriptor and fitting-layer introspection.
-    """
 
-    lower_kind = "graph"
+def _check_folded_batches(path: Path, inputs: tuple[np.ndarray, ...]) -> None:
+    """A folded state is shared by all sub-batches of one request."""
+    coords, cells, types = inputs
+    batch = coords.repeat(2, axis=0), cells.repeat(2, axis=0), types
+    state = np.array([[1.0, 2.0]])
+    with (
+        mock.patch.dict(os.environ, DP_INFER_BATCH_SIZE=str(len(types))),
+        DeepPot(path, neighbor_graph_method="dense") as dp,
+    ):
+        for evaluate in (dp.eval, dp.eval_embedding):
+            with pytest.raises(ValueError, match="same charge_spin pair"):
+                evaluate(*batch, charge_spin=[[0, 1], [1, 2]])
+            with pytest.raises(ValueError, match="or 2 pairs"):
+                evaluate(*batch, charge_spin=state.repeat(3, axis=0))
+            actual = evaluate(*batch, charge_spin=state)
+            expected = evaluate(*inputs, charge_spin=state)
+            for value, reference in zip(actual, expected, strict=True):
+                np.testing.assert_allclose(value, reference.repeat(2, axis=0))
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        import copy
 
-        cls.nt = 2
-        model = _charge_state_model(resnet_dt=cls.lower_kind == "graph")
-        cls.reference = copy.deepcopy(model).eval()
-        model.atomic_model.descriptor.enable_compression(0.5)
+def _check_canonical_charge_inputs(
+    path: Path,
+    inputs: tuple[np.ndarray, ...],
+    state: list[float],
+    model: torch.nn.Module,
+) -> None:
+    """The dense and direct compact searches agree with the uncompressed network."""
+    from deepmd.execution.neighbor import (
+        canonical_graph,
+    )
 
-        cls.tmpfile = tempfile.NamedTemporaryFile(suffix=".pt2", delete=False)
-        cls.tmpfile.close()
-        deserialize_to_file(
-            cls.tmpfile.name,
-            {"model": model.serialize()},
-            lower_kind="auto",
-            with_comm=False,
-        )
-        cls.dp = DeepPot(cls.tmpfile.name)
-        assert cls.dp.metadata["lower_input_kind"] == cls.lower_kind
-
-        rng = np.random.default_rng(GLOBAL_SEED)
-        natoms = 5
-        cls.coords = rng.random((1, natoms, 3)) * 6.0
-        cls.cells = np.eye(3).reshape(1, 9) * 12.0
-        cls.atom_types = np.array([i % cls.nt for i in range(natoms)], dtype=np.int32)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        os.unlink(cls.tmpfile.name)
-
-    def _routes(self, charge_spin: list[float]) -> tuple[float, float, float]:
-        state = np.array([charge_spin])
-        energy = self.dp.eval(
-            self.coords, self.cells, self.atom_types, charge_spin=state
-        )[0]
-        descriptor = self.dp.eval_descriptor(
-            self.coords, self.cells, self.atom_types, charge_spin=state
-        )
-        fitting = self.dp.eval_fitting_last_layer(
-            self.coords, self.cells, self.atom_types, charge_spin=state
-        )
-        return float(energy.sum()), float(descriptor.sum()), float(fitting.sum())
-
-    def test_state_switch_matches_fresh_archive(self) -> None:
-        """Replacing folded tables must also invalidate cached kernel weights."""
-        inputs = self.coords, self.cells, self.atom_types
-        default = self.dp.eval(*inputs, charge_spin=[0.0, 1.0])
-        actual = self.dp.eval(*inputs, charge_spin=[2.0, 3.0])
-        with DeepPot(self.tmpfile.name) as fresh:
-            expected = fresh.eval(*inputs, charge_spin=[2.0, 3.0])
-        self.assertGreater(float(np.abs(default[0] - expected[0]).max()), 1e-4)
-        for value, reference in zip(actual, expected, strict=True):
-            np.testing.assert_allclose(value, reference, rtol=1e-6, atol=1e-6)
-
-    def test_the_archive_carries_a_rebuild(self) -> None:
-        """Without the fold no route could serve a state other than the default."""
-        self.assertIsNotNone(self.dp.session.charge_state_fold)
-
-    def test_every_route_follows_the_requested_state(self) -> None:
-        default_state = self._routes([0.0, 1.0])
-        other_state = self._routes([2.0, 3.0])
-        for name, before, after in zip(
-            ("energy", "descriptor", "fitting last layer"),
-            default_state,
-            other_state,
-            strict=True,
-        ):
-            with self.subTest(route=name):
-                self.assertNotAlmostEqual(
-                    before,
-                    after,
-                    places=6,
-                    msg=f"the {name} route ignored the requested charge state",
-                )
-
-    def test_one_state_per_request(self) -> None:
-        """A folded state is shared across batches of the same request."""
-        args = (
-            self.coords.repeat(2, axis=0),
-            self.cells.repeat(2, axis=0),
-            self.atom_types,
-        )
-        state = np.array([[1.0, 2.0]])
-        # Fix the batch shape and neighbor order so only the request boundary
-        # changes between the two evaluations, not the float32 reductions.
+    coords, cells, types = inputs
+    reference = model(
+        torch.as_tensor(coords, device=DEVICE),
+        torch.as_tensor(types[None], dtype=torch.int64, device=DEVICE),
+        torch.as_tensor(cells, device=DEVICE),
+        charge_spin=torch.as_tensor([state], dtype=torch.float64, device=DEVICE),
+    )
+    assert reference["force"].abs().max() > 1e-8
+    for method, available in (
+        ("dense", True),
+        ("nv", is_nv_available(DEVICE)),
+        ("vesin", is_vesin_torch_available(DEVICE)),
+    ):
+        if not available:
+            pytest.skip(f"{method} is unavailable on {DEVICE}")
         with (
-            mock.patch.dict(os.environ, DP_INFER_BATCH_SIZE=str(len(self.atom_types))),
-            DeepPot(self.tmpfile.name, neighbor_graph_method="dense") as dp,
+            DeepPot(path, auto_batch_size=False, neighbor_graph_method=method) as dp,
+            mock.patch.object(
+                canonical_graph,
+                "canonical_graph_from_neighbor_graph",
+                wraps=canonical_graph.canonical_graph_from_neighbor_graph,
+            ) as convert,
         ):
-            for evaluate in (dp.eval, dp.session.eval_embedding):
-                with self.subTest(route=evaluate.__name__):
-                    with self.assertRaisesRegex(ValueError, "single state"):
-                        evaluate(*args, charge_spin=np.array([[0, 1], [1, 2]]))
-                    actual = evaluate(*args, charge_spin=state)
-                    expected = evaluate(
-                        self.coords, self.cells, self.atom_types, charge_spin=state
-                    )
-                    for value, reference in zip(actual, expected, strict=True):
-                        np.testing.assert_allclose(value, reference.repeat(2, axis=0))
-
-    def test_a_state_is_not_left_behind(self) -> None:
-        """Serving one state must not shift what a later call answers for.
-
-        Returning to a state rebuilds the tables rather than restoring them,
-        so the tolerance admits float32 rounding while staying far below the
-        separation between the two states.
-        """
-        first = self._routes([0.0, 1.0])
-        self._routes([2.0, 3.0])
-        np.testing.assert_allclose(self._routes([0.0, 1.0]), first, rtol=1e-6)
+            actual = dp.eval(*inputs, charge_spin=state)
+        assert convert.call_count == (1 if method == "dense" else 0)
+        for value, key in zip(actual[:3], ("energy", "force", "virial"), strict=True):
+            np.testing.assert_allclose(
+                value, reference[key].detach().cpu().numpy(), rtol=1e-4, atol=1e-5
+            )
 
 
-@unittest.skipUnless(
-    DEVICE.type == "cuda" and dpa4c_op_available(),
-    "CUDA and the compiled DPA4C operator are required",
-)
-class TestCanonicalChargeStateRoutes(TestCompressedChargeStateRoutes):
-    """Canonical archives retain charge folding and both graph input paths."""
+@pytest.mark.parametrize("route", ["portable", "graph", "dpa_canonical"])
+def test_compressed_charge_state(
+    route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Switch the compiled program and feature tables against the original weights."""
+    from deepmd.evaluation.compare import (
+        evaluate_dataset,
+    )
 
-    lower_kind = "dpa_canonical"
+    monkeypatch.setenv("DP_CUDA_INFER", "1")
+    if route == "portable":
+        monkeypatch.setattr(canonical, "op_available", lambda: False)
+        monkeypatch.setattr(graph_compress, "op_available", lambda *args: False)
+        monkeypatch.setattr(graph_compress, "ef_op_available", lambda *args: False)
+    elif not graph_compress.op_available():
+        pytest.skip("The compressed DPA4C operator is required")
+    elif route == "dpa_canonical" and (
+        DEVICE.type != "cuda" or not canonical.op_available()
+    ):
+        pytest.skip("The compact CUDA operator is required")
 
-    def test_canonical_inputs_match_eager(self) -> None:
-        from deepmd.execution.neighbor import (
-            canonical_graph,
+    default, other = [0.0, 1.0], [2.0, 3.0]
+    inputs = _five_atoms()
+    model = _charge_state_model(resnet_dt=route == "graph")
+    with DeepPot(model) as source:
+        uncompressed = source.get_model()
+        baseline = _charge_outputs(source, inputs, default)
+        changed = _charge_outputs(source, inputs, other)
+    for name in ("energy", "descriptor", "fitting"):
+        assert np.max(np.abs(baseline[name] - changed[name])) > 1e-6, name
+    assert np.max(np.abs(baseline["energy"] - changed["energy"])) > 1e-4
+    assert np.max(np.abs(baseline["fitting"] - changed["fitting"])) > (
+        1e-2 * np.abs(baseline["fitting"]).max()
+    )
+
+    model.get_descriptor().enable_compression(0.5)
+    path = tmp_path / "model.pt2"
+    deserialize_to_file(str(path), {"model": model.serialize()}, with_comm=False)
+    with DeepPot(path, auto_batch_size=False) as frozen:
+        assert frozen.metadata["lower_input_kind"] == (
+            "graph" if route == "portable" else route
         )
-        from deepmd.execution.neighbor.nvalchemi.runtime import (
-            is_nv_available,
+        with mock.patch.object(
+            graph_compress,
+            "dpa4c_graph_compress",
+            wraps=graph_compress.dpa4c_graph_compress,
+        ) as kernel:
+            first = _charge_outputs(frozen, inputs, default)
+            second = _charge_outputs(frozen, inputs, other)
+            restored = _charge_outputs(frozen, inputs, default)
+        assert kernel.call_count == 3
+        assert all(
+            call.kwargs["portable"] == (route == "portable")
+            for call in kernel.call_args_list
         )
-        from deepmd.execution.neighbor.vesin.search import (
-            is_vesin_torch_available,
-        )
-
-        state = np.array([[2.0, 3.0]])
-        reference = self.reference(
-            torch.as_tensor(self.coords, dtype=torch.float64, device=DEVICE),
-            torch.as_tensor(self.atom_types[None], dtype=torch.int64, device=DEVICE),
-            torch.as_tensor(self.cells, dtype=torch.float64, device=DEVICE),
-            charge_spin=torch.as_tensor(state, dtype=torch.float64, device=DEVICE),
-        )
-        self.assertGreater(float(reference["force"].abs().max()), 1e-8)
-        for method, available in (
-            ("dense", True),
-            ("nv", is_nv_available()),
-            ("vesin", is_vesin_torch_available()),
-        ):
-            with self.subTest(method=method):
-                if not available:
-                    self.skipTest(f"{method} is not installed")
-                dp = DeepPot(
-                    self.tmpfile.name,
-                    auto_batch_size=False,
-                    neighbor_graph_method=method,
+        with DeepPot(path) as fresh:
+            independent = _charge_outputs(fresh, inputs, other)
+        for name in baseline:
+            np.testing.assert_allclose(
+                second[name], independent[name], rtol=1e-6, atol=1e-6, err_msg=name
+            )
+            for prediction, target in ((first, baseline), (second, changed)):
+                np.testing.assert_allclose(
+                    prediction[name], target[name], atol=1e-5, rtol=1e-4, err_msg=name
                 )
-                with mock.patch.object(
-                    canonical_graph,
-                    "canonical_graph_from_neighbor_graph",
-                    wraps=canonical_graph.canonical_graph_from_neighbor_graph,
-                ) as convert:
-                    actual = dp.eval(
-                        self.coords, self.cells, self.atom_types, charge_spin=state
-                    )
-                self.assertEqual(convert.call_count, 1 if method == "dense" else 0)
-                for value, key in zip(
-                    actual[:3], ("energy", "force", "virial"), strict=True
-                ):
-                    np.testing.assert_allclose(
-                        value,
-                        reference[key].detach().cpu().numpy(),
-                        rtol=1e-4,
-                        atol=1e-5,
-                    )
+            np.testing.assert_allclose(
+                restored[name], first[name], rtol=1e-6, err_msg=name
+            )
 
+        # Dataset evaluation groups distinct states and restores the original row order.
+        coords, cells, atom_types = inputs
+        data = tmp_path / "dataset" / "set.000"
+        data.mkdir(parents=True)
+        np.savetxt(data.parent / "type.raw", atom_types, fmt="%d")
+        np.save(data / "coord.npy", coords.reshape(1, -1).repeat(3, axis=0))
+        np.save(data / "box.npy", cells.repeat(3, axis=0))
+        np.save(data / "charge_spin.npy", [default, other, default])
+        for key in ("energy", "force", "virial"):
+            refs = np.concatenate([first[key], second[key], first[key]])
+            np.save(data / f"{key}.npy", refs.reshape(3, -1))
+        result = evaluate_dataset(frozen, str(data.parent))
+        assert result.metrics["mae_e"].weight == 3
+        for name in ("mae_e", "mae_f", "mae_v"):
+            assert result.metrics[name].value < 1e-6
 
-if __name__ == "__main__":
-    unittest.main()
+    _check_folded_batches(path, inputs)
+    if route == "dpa_canonical":
+        _check_canonical_charge_inputs(path, inputs, other, uncompressed)

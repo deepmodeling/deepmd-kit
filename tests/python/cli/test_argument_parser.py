@@ -2,11 +2,17 @@
 """CLI argument conversion, aliases and mutually exclusive inputs."""
 
 import logging
+from pathlib import (
+    Path,
+)
 
 import pytest
 
-from deepmd.cli.main import (
+from deepmd.cli.arguments import (
     get_ll,
+)
+from deepmd.cli.main import (
+    main,
     parse_args,
 )
 
@@ -45,12 +51,37 @@ def test_log_levels() -> None:
     assert args.mpi_log == "workers"
 
 
+def test_log_must_not_modify_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model prefix and the rank's actual log can identify the same inode."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("RANK", raising=False)
+    source = Path("weights.pt")
+    original = b"checkpoint"
+    source.write_bytes(original)
+    Path("test.log").hardlink_to(source)
+    Path("systems.txt").write_text("water\n")
+    with pytest.raises(ValueError, match="conflicts with input"):
+        main(["test", "-m", "weights", "-f", "systems.txt", "-l", "test.log"])
+    assert source.read_bytes() == original
+    monkeypatch.setenv("RANK", "2")
+    monkeypatch.setenv("WORLD_SIZE", "3")
+    Path("train.rank2.log").symlink_to(source)
+    with pytest.raises(ValueError, match="conflicts with input"):
+        main(["train", "input.json", "--restart", "weights", "-l", "train.log"])
+    assert source.read_bytes() == original
+
+
 def test_evaluation_data_selection() -> None:
-    args = parse_args(["test", "--train-data", "train.json", "-n", "3", "--atomic"])
+    args = parse_args(
+        ["test", "--train-data", "train.json", "-n", "3", "--atomic", "--symm-virial"]
+    )
     assert args.train_json == "train.json"
     assert args.valid_json is None
     assert args.numb_test == 3
     assert args.atomic is True
+    assert args.symm_virial is True
     args = parse_args(
         ["test", "--valid-data", "valid.json", "--task", "ener", "--data-task", "water"]
     )
@@ -59,6 +90,7 @@ def test_evaluation_data_selection() -> None:
     assert args.train_json is None
     assert args.valid_json == "valid.json"
     assert args.atomic is False
+    assert args.symm_virial is False
     with pytest.raises(SystemExit):
         parse_args(["test", "--train-data", "train.json", "--valid-data", "valid.json"])
 
@@ -73,6 +105,8 @@ def test_compression_parameters() -> None:
     args = parse_args(["compress", "--step", "0.1", "--extrapolate", "4"])
     assert args.step == 0.1
     assert args.extrapolate == 4
+    assert args.recompute_min_nbor_dist is False
+    assert parse_args(["compress", "--recompute-min-nbor-dist"]).recompute_min_nbor_dist
 
 
 def test_task_aliases() -> None:
@@ -80,6 +114,7 @@ def test_task_aliases() -> None:
         "train": (["input.json"], "model_branch"),
         "freeze": ([], "head"),
         "test": ([], "head"),
+        "show": (["model.pt"], "head"),
         "eval-desc": ([], "head"),
         "embed": ([], "head"),
         "change-bias": (["model"], "model_branch"),

@@ -12,9 +12,11 @@ from ...support.model_parity import (
     ModelTest,
     attention_energy_config,
 )
+from ...support.parameterized import (
+    parameterized_cases,
+)
 from ...support.serialization import (
     INSTALLED_TORCH,
-    parameterized_cases,
 )
 
 if INSTALLED_TORCH:

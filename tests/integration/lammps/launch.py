@@ -28,7 +28,7 @@ from ...cases.paths import (
 )
 
 
-def _run(
+def run_command(
     command: list[str],
     *,
     cwd: Path,
@@ -62,6 +62,22 @@ def _run(
         return output
 
 
+def kokkos_options(
+    devices: int, *, suffix: bool = True, newton: bool = False
+) -> list[str]:
+    """Use host communication on a fixed number of visible GPUs."""
+    options = ["-k", "on", "g", str(devices)]
+    if suffix:
+        options.extend(["-sf", "kk"])
+    options.extend(["-pk", "kokkos"])
+    if newton:
+        # The pair still requests a full list for its own evaluation.
+        options.extend(["neigh", "half", "newton", "on", "neigh/thread", "off"])
+    else:
+        options.extend(["neigh", "full", "newton", "off"])
+    return [*options, "comm", "host", "gpu/aware", "off"]
+
+
 def run_lmp(
     workdir: Path,
     commands: str | list[str],
@@ -83,7 +99,7 @@ def run_lmp(
             "Kokkos LAMMPS executable is required"
         )
         command = [str(executable), *kokkos]
-    return _run(
+    return run_command(
         [*command, "-log", "none", "-in", script.name],
         cwd=workdir,
         ranks=ranks if ranks > 1 else None,
@@ -100,7 +116,7 @@ def run_mpi(
     diagnostic: str | None = None,
 ) -> None:
     """Execute a package module on each rank, including one-rank reference runs."""
-    _run(
+    run_command(
         [sys.executable, "-m", f"{__package__}.mpi.{runner}", *map(str, args)],
         cwd=REPO_ROOT,
         ranks=ranks,

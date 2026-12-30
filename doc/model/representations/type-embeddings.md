@@ -24,8 +24,8 @@ E_i=\mathcal F([\mathcal D^i,T_i]).
 Here brackets denote concatenation. The energy expression illustrates `concat_output_tebd` enabled, which appends the center's type vector to the invariant features for fitting.
 Disabling it removes those extra columns while retaining the type dependence inside the descriptor.
 
-In `concat` mode the embedding network takes geometry and type vectors together.
-In `strip` mode a separate type network modulates the geometric embedding.
+Set `tebd_input_mode` to `concat` to feed geometry and type vectors into one network.
+Choose `strip` to let a separate type network modulate the geometric embedding.
 For DPA-1, `type_one_side` controls whether the pair embedding sees both species or only the neighbor's type.
 For the three-body descriptor, both neighbors supply type vectors.
 

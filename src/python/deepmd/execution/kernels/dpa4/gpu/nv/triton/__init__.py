@@ -3,6 +3,12 @@
 
 The package check concerns the DSL only. Device and driver selection
 belong to the execution target. Importing a kernel registers its operators.
+
+Inference operators use functional ``torch.library.triton_op`` registrations.
+Their fake implementations preserve symbolic shapes during tracing. Inductor
+can lower the wrapped launches and package them for the C++ runtime.
+Triton helpers called inside a kernel must be defined in the same module
+for name resolution during archive precompilation.
 """
 
 import torch
@@ -18,7 +24,7 @@ except ImportError:
 else:
     TRITON_AVAILABLE = True
 
-__all__ = ["TRITON_AVAILABLE", "supports_tensor"]
+__all__ = ["TRITON_AVAILABLE", "has_no_edges", "supports_tensor", "tile_width"]
 
 
 def supports_tensor(tensor: torch.Tensor) -> bool:
@@ -28,3 +34,13 @@ def supports_tensor(tensor: torch.Tensor) -> bool:
         and is_nvidia(tensor.device)
         and tensor.dtype in (torch.float16, torch.bfloat16, torch.float32)
     )
+
+
+def has_no_edges(n_edge: int | torch.SymInt) -> bool:
+    """Detect empty eager inputs without guarding symbolic edge counts."""
+    return type(n_edge) is int and n_edge == 0
+
+
+def tile_width(value: int) -> int:
+    """Round static dimensions to a power of two that supports tl.dot."""
+    return 1 << max(4, (int(value) - 1).bit_length())

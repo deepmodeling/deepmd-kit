@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import math
 
 import array_api_compat
 
@@ -24,6 +23,8 @@ from deepmd.evaluation.reduction import (
 )
 from deepmd.train.loss.base import (
     Loss,
+    ScheduledLoss,
+    check_schedule,
     prefactor,
 )
 from deepmd.train.loss.reduction import (
@@ -37,7 +38,7 @@ from deepmd.train.loss.reduction import (
 
 
 @Loss.register("population")
-class PopulationLoss(Loss):
+class PopulationLoss(ScheduledLoss):
     r"""Supervise electron populations and spin per atom and per frame.
 
     The spin of each atom is the difference between its alpha and beta
@@ -71,6 +72,8 @@ class PopulationLoss(Loss):
         Weights of total beta population errors.
     """
 
+    required_outputs = frozenset({"population"})
+
     def __init__(
         self,
         starter_learning_rate: float = 1.0,
@@ -88,8 +91,6 @@ class PopulationLoss(Loss):
         start_pref_pop_beta_total: float = 1.0,
         limit_pref_pop_beta_total: float = 1.0,
     ) -> None:
-        if not 0 < starter_learning_rate < math.inf:
-            raise ValueError("starter_learning_rate must be finite and positive.")
         if loss_func not in ("smooth_mae", "mae", "rmse"):
             raise ValueError(f"Unknown population loss function: {loss_func!r}")
         check_smooth_l1_beta(beta)
@@ -104,13 +105,7 @@ class PopulationLoss(Loss):
             "pop_alpha_total": (start_pref_pop_alpha_total, limit_pref_pop_alpha_total),
             "pop_beta_total": (start_pref_pop_beta_total, limit_pref_pop_beta_total),
         }
-        for name, weights in self.prefactors.items():
-            if not all(0 <= weight < math.inf for weight in weights):
-                raise ValueError(f"Expected finite nonnegative weights for {name}.")
-
-    @property
-    def required_outputs(self) -> frozenset[str]:
-        return frozenset({"population"})
+        check_schedule(starter_learning_rate, self.prefactors.values())
 
     @property
     def supports_ragged_batches(self) -> bool:

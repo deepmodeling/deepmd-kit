@@ -10,11 +10,7 @@ from typing import (
 
 import numpy as np
 import pytest
-import torch
 
-from deepmd.dpmodel.neighbor.default import (
-    DefaultNeighborList,
-)
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
@@ -23,24 +19,8 @@ from deepmd.dpmodel.neighbor.graph import (
     apply_pair_exclusion,
     attach_edge_csr,
 )
-from deepmd.dpmodel.neighbor.neighbor_list import (
-    NeighborList,
-)
 from deepmd.dpmodel.neighbor.nlist import (
     apply_pair_exclusion_nlist,
-    build_neighbor_list,
-)
-from deepmd.execution.neighbor.nvalchemi.bounded import (
-    NvNeighborList,
-)
-from deepmd.execution.neighbor.nvalchemi.runtime import (
-    is_nv_available,
-)
-from deepmd.execution.neighbor.vesin.bounded import (
-    VesinNeighborList,
-)
-from deepmd.execution.neighbor.vesin.search import (
-    is_vesin_torch_available,
 )
 
 
@@ -55,8 +35,9 @@ def _graph(xp: Any) -> NeighborGraph:
     )
 
 
-@pytest.mark.parametrize("xp", [np, torch])
-def test_edge_mask_and_compaction(xp: Any) -> None:
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_edge_mask_and_compaction(backend: str) -> None:
+    xp = np if backend == "numpy" else pytest.importorskip("torch")
     graph = attach_edge_csr(_graph(xp), 4)
     types = xp.asarray([0, 1, 0, 0])
     exclusion = PairExcludeMask(2, [(0, 1)])
@@ -64,6 +45,8 @@ def test_edge_mask_and_compaction(xp: Any) -> None:
     assert apply_pair_exclusion(graph, types, PairExcludeMask(2, [])) is graph
     masked = apply_pair_exclusion(graph, types, exclusion)
     np.testing.assert_array_equal(masked.edge_mask, [0, 1, 1, 0, 0])
+    repeated = apply_pair_exclusion(masked, types, exclusion)
+    np.testing.assert_array_equal(repeated.edge_mask, [0, 1, 1, 0, 0])
     np.testing.assert_array_equal(graph.edge_mask, [1, 1, 1, 1, 0])
     assert masked.edge_index is graph.edge_index
     assert masked.edge_vec is graph.edge_vec
@@ -112,8 +95,9 @@ def test_invalid_angle_fields(
         )
 
 
-@pytest.mark.parametrize("xp", [np, torch])
-def test_exclusion_keeps_slot_and_image_indices(xp: Any) -> None:
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_exclusion_keeps_slot_and_image_indices(backend: str) -> None:
+    xp = np if backend == "numpy" else pytest.importorskip("torch")
     """Image 3 changes type between frames. Empty slots keep their position."""
     rows = xp.asarray([[[1, 2, 3, -1], [0, 3, -1, -1]]] * 2)
     types = xp.asarray([[0, 1, 0, 1], [0, 1, 0, 0]])
@@ -134,39 +118,3 @@ def test_exclusion_keeps_slot_and_image_indices(xp: Any) -> None:
     np.testing.assert_array_equal(
         apply_pair_exclusion_nlist(rows, types, PairExcludeMask(4, [(2, 3)])), rows
     )
-
-
-@pytest.mark.parametrize(
-    "provider",
-    [
-        DefaultNeighborList,
-        pytest.param(
-            NvNeighborList,
-            marks=pytest.mark.skipif(
-                not is_nv_available("cpu"), reason="NVALCHEMI CPU search unavailable"
-            ),
-        ),
-        pytest.param(
-            VesinNeighborList,
-            marks=pytest.mark.skipif(
-                not is_vesin_torch_available(), reason="Vesin is unavailable"
-            ),
-        ),
-    ],
-)
-def test_provider_applies_exclusions_after_the_limit(
-    provider: type[NeighborList],
-) -> None:
-    coord = torch.zeros((1, 4, 3), dtype=torch.float64)
-    coord[0, :, 0] = torch.arange(4)
-    types = torch.tensor([[0, 1, 0, 0]])
-    pairs = PairExcludeMask(2, [(0, 1)])
-    _, extended_types, rows, _ = provider().build(
-        coord, types, None, 3.5, [2], pair_excl=pairs
-    )
-    np.testing.assert_array_equal(extended_types, types)
-    np.testing.assert_array_equal(rows[0, 0], [-1, 2])
-    selected = build_neighbor_list(
-        coord, types, 4, 3.5, [2], distinguish_types=False, pair_excl=pairs
-    )
-    np.testing.assert_array_equal(selected[0, 0], [-1, 2])

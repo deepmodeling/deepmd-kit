@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from dataclasses import (
-    replace,
-)
 from unittest import (
     mock,
 )
 
-import numpy as np
 import pytest
 import torch
 
@@ -14,85 +10,96 @@ from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
 from deepmd.execution.neighbor.canonical_graph import (
-    canonical_graph_from_neighbor_graph,
     validate_canonical_graph_shapes,
-    validate_reciprocal_canonical_graph,
 )
-
-from .graph_checks import (
-    edge_multiset,
-    graph_system,
-)
-
-vesin_builder = pytest.importorskip("deepmd.execution.neighbor.vesin.graph")
+from deepmd.execution.neighbor.vesin import graph as vesin_builder
 from deepmd.execution.neighbor.vesin.search import (
     VesinNeighborSearch,
     is_vesin_torch_available,
 )
-from deepmd.infer.graph.verlet import (
-    VerletCache,
+
+from .graph_checks import (
+    assert_canonical_edges,
+    edge_multiset,
+    graph_system,
 )
 
-pytestmark = pytest.mark.skipif(
-    not is_vesin_torch_available(), reason="vesin[torch] not installed"
-)
+
+def _requires_vesin(device: str) -> pytest.MarkDecorator:
+    return pytest.mark.skipif(
+        not is_vesin_torch_available(device), reason=f"Vesin unavailable on {device}"
+    )
 
 
-def test_vesin_empty_system():
+_DEVICES = [
+    pytest.param(device, marks=_requires_vesin(device)) for device in ("cpu", "cuda")
+]
+
+
+@_requires_vesin("cpu")
+def test_vesin_empty_system() -> None:
     coord = torch.zeros((1, 0, 3), dtype=torch.float64)
     atype = torch.zeros((0,), dtype=torch.int64)
     ng = vesin_builder.build_neighbor_graph_vesin(coord, atype, None, 2.0)
     assert bool(ng.edge_mask.any()) is False  # only min_edges guard edges
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", _DEVICES)
 def test_cached_graph_tracks_geometry_and_atom_changes(device: str) -> None:
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is required")
+    from vesin_torch import (
+        NeighborList,
+    )
+
     coord, atype, box = graph_system(True)
     coord = coord.reshape(1, 4, 3).to(device)
     atype = atype.to(device)
-    box = box.reshape(1, 3, 3).to(device)
+    box = box.reshape(1, 3, 3).numpy()
     search = VesinNeighborSearch(skin=1.0, sorted=True)
-    for step in range(9):
-        points = coord.clone()
-        types = atype.clone()
-        cell = box.clone()
-        if step == 1:
-            points[0, 1, 0] += 0.2
-        elif step == 2:
-            points[0, 1, 0] += 0.8
-        elif step == 3:
-            cell *= 1.15
-        elif step == 4:
-            cell = None
-        elif step == 5:
-            types[0, 1] = -1
-        elif step == 6:
-            points = torch.cat((points, points[:, :1] + 0.4), dim=1)
-            types = torch.cat((types, types[:, :1]), dim=1)
-        elif step == 7:
-            cell[0, 0, 1] += 0.3
-        elif step == 8:
-            points[0, 1] += cell[0, 0]
-        actual = vesin_builder.build_neighbor_graph_vesin(
-            points, types, cell, 2.0, search=search, canonicalize=True
-        )
-        expected = build_neighbor_graph(points, types, cell, 2.0, canonicalize=True)
-        assert edge_multiset(actual) == edge_multiset(expected)
-        torch.testing.assert_close(actual.n_node, expected.n_node)
-        assert actual.destination_sorted
+
+    with mock.patch("vesin_torch.NeighborList", wraps=NeighborList) as constructor:
+        for step in range(9):
+            points = coord.clone()
+            types = atype.clone()
+            host = box.copy()
+            if step == 1:
+                points[0, 1, 0] += 0.2
+            elif step == 2:
+                points[0, 1, 0] += 0.8
+            elif step == 3:
+                host *= 1.15
+            elif step == 4:
+                host = None
+            elif step == 5:
+                types[0, 1] = -1
+            elif step == 6:
+                points = torch.cat((points, points[:, :1] + 0.4), dim=1)
+                types = torch.cat((types, types[:, :1]), dim=1)
+            elif step == 7:
+                host[0, 0, 1] += 0.3
+            cell = search.upload_cells(host, points.device)
+            if step == 8:
+                points[0, 1] += cell[0, 0]
+            actual = vesin_builder.build_neighbor_graph_vesin(
+                points, types, cell, 2.0, search=search, canonicalize=True
+            )
+            if step <= 2:
+                assert constructor.call_count == 1
+            elif step == 3:
+                assert constructor.call_count == 2
+            assert constructor.call_args.kwargs["skin"] == 1.0
+            expected = build_neighbor_graph(points, types, cell, 2.0, canonicalize=True)
+            assert edge_multiset(actual) == edge_multiset(expected)
+            torch.testing.assert_close(actual.n_node, expected.n_node)
+            assert actual.destination_sorted
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", _DEVICES)
 def test_cached_search_preserves_earlier_autograd_inputs(device: str) -> None:
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is required")
     coord, atype, box = graph_system(True)
     coord = coord.reshape(1, 4, 3).to(device).requires_grad_()
     atype = atype.to(device)
-    box = box.reshape(1, 3, 3).to(device)
     search = VesinNeighborSearch(skin=1.0, sorted=True)
+    box = search.upload_cells(box.reshape(1, 3, 3).numpy(), coord.device)
     graph = vesin_builder.build_neighbor_graph_vesin(
         coord, atype, box, 2.0, search=search
     )
@@ -105,6 +112,7 @@ def test_cached_search_preserves_earlier_autograd_inputs(device: str) -> None:
     torch.testing.assert_close(actual, expected)
 
 
+@_requires_vesin("cpu")
 def test_cached_search_keeps_frames_independent() -> None:
     coord, atype, box = graph_system(True)
     coord = coord.unsqueeze(0).repeat(2, 1, 1)
@@ -122,6 +130,7 @@ def test_cached_search_keeps_frames_independent() -> None:
 
 
 @pytest.mark.parametrize("return_vectors", [False, True])
+@_requires_vesin("cpu")
 def test_cached_search_rebuilds_for_cell_contraction(return_vectors: bool) -> None:
     """Cell contraction includes images absent from the previous candidates."""
     from vesin_torch import (
@@ -163,7 +172,7 @@ def test_cached_search_rebuilds_for_cell_contraction(return_vectors: bool) -> No
         assert ii.numel() == 6
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(
     ("periodic", "nloc", "nframes"),
     [
@@ -180,8 +189,6 @@ def test_cached_search_rebuilds_for_cell_contraction(return_vectors: bool) -> No
 def test_canonical_vesin_matches_dense(
     device: str, periodic: bool, nloc: int, nframes: int
 ) -> None:
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is required")
     coord, atype, box = graph_system(periodic)
     coord = coord[:nloc].unsqueeze(0).repeat(nframes, 1, 1).to(device)
     atype = atype[:, :nloc].repeat(nframes, 1).to(device)
@@ -198,46 +205,23 @@ def test_canonical_vesin_matches_dense(
             points, box, 2.0, search, node_mask=atype >= 0 if nloc == 4 else None
         )
         reference = build_neighbor_graph(points, atype, box, 2.0, canonicalize=True)
-        expected = canonical_graph_from_neighbor_graph(
-            replace(reference, n_local=reference.n_node)
-        )
         validate_canonical_graph_shapes(actual, nframes * nloc)
-        torch.testing.assert_close(actual.n_node, expected.n_node)
-        torch.testing.assert_close(
-            actual.destination_row_ptr, expected.destination_row_ptr
+        torch.testing.assert_close(actual.n_node, reference.n_node)
+        source, center = reference.edge_index[:, reference.edge_mask]
+        assert_canonical_edges(
+            actual,
+            center,
+            source,
+            reference.edge_vec[reference.edge_mask],
+            tolerance=1e-6,
         )
-        torch.testing.assert_close(actual.source_row_ptr, expected.source_row_ptr)
-        payloads = []
-        for graph in (actual, expected):
-            edge_count = int(graph.destination_row_ptr[-1])
-            destination = torch.repeat_interleave(
-                torch.arange(nframes * nloc, device=device),
-                graph.destination_row_ptr.diff(),
-            )
-            values = (
-                torch.cat(
-                    (
-                        destination[:, None],
-                        graph.source[:edge_count].to(torch.int64)[:, None],
-                        graph.edge_vec[:edge_count],
-                    ),
-                    dim=1,
-                )
-                .cpu()
-                .numpy()
-            )
-            order = np.lexsort(values[:, ::-1].T)
-            payloads.append(values[order])
-        np.testing.assert_allclose(*payloads, rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.parametrize("return_vectors", [False, True])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", _DEVICES)
 def test_cached_search_handles_empty_nonempty_transition(
     device: str, return_vectors: bool
 ) -> None:
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is required")
     search = VesinNeighborSearch(skin=1.0)
     for distance in (8.0, 0.8, 8.0):
         positions = torch.tensor(
@@ -253,35 +237,21 @@ def test_cached_search_handles_empty_nonempty_transition(
         torch.testing.assert_close(geometry, expected)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_verlet_image_motion_and_source_order(device: str) -> None:
-    """Strain admits a new image only after the cached shell becomes unsafe."""
-    if not VerletCache.supports("vesin", torch.device(device)) or (
-        device == "cuda" and not torch.cuda.is_available()
-    ):
-        pytest.skip("The requested Verlet search is unavailable")
-    cache = VerletCache(6.0, 1.0, torch.device(device))
-    cell = np.array([[2.35, 0.0, 0.0], [0.3, 12.0, 0.0], [0.4, 0.5, 13.0]])
-    points = np.array([[0.0, 0.0, 0.0], [0.3, 5.9, 0.4], [1.1, 9.0, 1.2]])
-    for i, length in enumerate((2.35, 2.31, 1.95)):
-        cell[0, 0] = length
-        pairs = cache.update(points, cell, None, i > 0)
-        assert pairs is not None
-        graph = pairs.compact(i > 0)
-        validate_canonical_graph_shapes(graph, len(points))
-        validate_reciprocal_canonical_graph(graph)
-        count = int(graph.destination_row_ptr[-1])
-        source = graph.source[:count].long()
-        if i:
-            torch.testing.assert_close(
-                graph.source_order[:count], source.argsort(stable=True)
-            )
-            torch.testing.assert_close(
-                graph.source_row_ptr.diff(), source.bincount(minlength=len(points))
-            )
-        row = source[: graph.destination_row_ptr[1].item()]
-        assert (row == 0).sum() == (6 if i == 2 else 4)
-        assert cache.reference_cell[0, 0] == (1.95 if i == 2 else 2.35)
-    isolated = cache.update(points[:1], None, None, True).compact(True)
-    assert isolated.source.shape == (2,)
-    assert isolated.destination_row_ptr.tolist() == [0, 0]
+@_requires_vesin("cuda")
+def test_independent_device_cell_disables_verlet_skin() -> None:
+    """A CUDA cell without a host mirror requires an exact-cutoff search."""
+    from vesin_torch import (
+        NeighborList,
+    )
+
+    points, types, box = graph_system(True)
+    points, types = points[None].cuda(), types.cuda()
+    search = VesinNeighborSearch(skin=1.0)
+    cell = search.upload_cells(box[None].numpy(), points.device).clone()
+    with mock.patch("vesin_torch.NeighborList", wraps=NeighborList) as constructor:
+        actual = vesin_builder.build_neighbor_graph_vesin(
+            points, types, cell, 2.0, search=search
+        )
+    assert constructor.call_args.kwargs["skin"] == 0.0
+    expected = build_neighbor_graph(points, types, cell, 2.0)
+    assert edge_multiset(actual) == edge_multiset(expected)

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <c10/cuda/CUDAException.h>
+
 #include "constraint.h"
 #include "jet.cuh"
-#include "long_range/gpu/nv/multipole.cuh"
+#include "long_range/gpu/nv/frame_sums.cuh"
+#include "long_range/gpu/nv/weighted_charge.cuh"
 
 namespace deepmd::long_range::training {
 namespace {
@@ -45,9 +48,6 @@ __device__ Dual<double> frame_total(const double* sums, int64_t i) {
   return {sums[Planes * i], Planes == 2 ? sums[Planes * i + 1] : 0.};
 }
 
-// For s = (sum(q) - Q) / sum(w), projecting q to q - w s maps a
-// cotangent g to dq = g - sum(w g) / sum(w) and dw = -s dq. Evaluating
-// the same expressions on dual numbers differentiates the pullback.
 template <bool Transpose, int Planes>
 __global__ void project_rows(int64_t rows,
                              const bool* mask,
@@ -68,19 +68,19 @@ __global__ void project_rows(int64_t rows,
     }
     return;
   }
-  // Only nonempty frames reach the division. Positive weights can have
-  // total mass below one.
   const int64_t f = frame[i];
-  const auto mass = frame_total<Planes>(sums, 2 * f + 1);
-  const auto shift = (frame_total<Planes>(sums, 2 * f) - target[f]) / mass;
+  const WeightedCharge<Dual<double>> constraint(
+      frame_total<Planes>(sums, 2 * f), target[f],
+      frame_total<Planes>(sums, 2 * f + 1));
   auto q = source.load(4 * i);
   if constexpr (Transpose) {
-    q -= frame_total<Planes>(weighted_sum, f) / mass;
+    const auto dw =
+        constraint.pullback(q, frame_total<Planes>(weighted_sum, f));
     if (weight.v) {
-      weight.store(i, -shift * q);
+      weight.store(i, dw);
     }
   } else {
-    q -= weight.v ? weight.load(i) * shift : shift;
+    q = constraint.project(q, weight.v ? weight.load(i) : Dual<double>(1.));
   }
   source.store(4 * i, q);
 }
@@ -91,10 +91,19 @@ void project(const FieldBatch& field,
              Jet& source,
              Constraint& constraint) {
   const auto rows = field.mask.numel();
-  if (!target.defined() || !target.numel() || !rows) {
+  if (!target.defined() || !target.numel()) {
     return;
   }
-  const auto frames = target.numel();
+  const auto frames = field.counts.numel();
+  TORCH_CHECK(target.device() == field.mask.device() &&
+                  target.scalar_type() == at::kDouble &&
+                  target.is_contiguous() && target.numel() == frames,
+              "Expected one contiguous float64 target charge per frame on ",
+              field.mask.device(), ", got ", target.sizes(), " ",
+              target.options(), " for ", frames, " frames");
+  if (!rows) {
+    return;
+  }
   const auto slices = frame_slices(rows, frames);
   constexpr int width = (Transpose ? 1 : 2) * Planes;
   if constexpr (!Transpose) {

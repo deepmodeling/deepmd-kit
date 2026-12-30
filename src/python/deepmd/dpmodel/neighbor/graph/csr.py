@@ -10,6 +10,7 @@ from dataclasses import (
 )
 from typing import (
     TYPE_CHECKING,
+    NamedTuple,
 )
 
 import array_api_compat
@@ -55,6 +56,18 @@ def masked_endpoint_csr(
     return order, xp.astype(rows, xp.int64, copy=False)
 
 
+class EdgeCSR(NamedTuple):
+    """Edge payload and the two permutations addressing its final order."""
+
+    edge_index: Array
+    edge_vec: Array
+    edge_mask: Array
+    destination_order: Array
+    destination_row_ptr: Array
+    source_order: Array
+    source_row_ptr: Array
+
+
 def build_edge_csr(
     edge_index: Array,
     edge_vec: Array,
@@ -62,7 +75,9 @@ def build_edge_csr(
     n_nodes: int,
     canonicalize: bool = False,
     destination_sorted: bool = False,
-) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
+    *,
+    destination_row_ptr: Array | None = None,
+) -> EdgeCSR:
     """Build destination/source CSR views of an edge payload.
 
     By default, both views store permutations into the original edge stream.
@@ -92,6 +107,9 @@ def build_edge_csr(
     destination_sorted : bool, default: False
         Whether the real edges are already grouped by destination in ascending
         order with masked entries confined to the suffix.
+    destination_row_ptr
+        Existing offsets for a destination-major active prefix. The payload
+        stays in order and the destination permutation is the identity.
 
     Returns
     -------
@@ -129,9 +147,14 @@ def build_edge_csr(
             "int32 edge payload cannot represent a permutation of more than "
             "2**31 - 1 edges"
         )
-    destination_order, destination_row_ptr = masked_endpoint_csr(
-        edge_index[1, :], edge_mask, n_nodes, presorted=destination_sorted
-    )
+    if destination_row_ptr is None:
+        destination_order, destination_row_ptr = masked_endpoint_csr(
+            edge_index[1, :], edge_mask, n_nodes, presorted=destination_sorted
+        )
+    else:
+        destination_sorted = True
+        destination_order = xp.arange(edge_count, dtype=edge_index.dtype, device=device)
+        destination_row_ptr = xp.astype(destination_row_ptr, xp.int64, copy=False)
     if canonicalize and not destination_sorted:
         edge_index = xp.take(edge_index, destination_order, axis=1)
         edge_vec = xp.take(edge_vec, destination_order, axis=0)
@@ -142,7 +165,7 @@ def build_edge_csr(
     source_order, source_row_ptr = masked_endpoint_csr(
         edge_index[0, :], edge_mask, n_nodes
     )
-    return (
+    return EdgeCSR(
         edge_index,
         edge_vec,
         edge_mask,
@@ -158,6 +181,9 @@ def attach_edge_csr(
     n_nodes: int,
     canonicalize: bool = False,
     destination_sorted: bool = False,
+    *,
+    destination_row_ptr: Array | None = None,
+    presorted: bool = False,
 ) -> NeighborGraph:
     """Attach destination/source CSR views to an edge graph.
 
@@ -172,6 +198,11 @@ def attach_edge_csr(
     destination_sorted : bool, default: False
         Whether the payload already carries that layout, in which case the
         reordering is skipped.
+    destination_row_ptr
+        Reusable offsets of an already grouped active prefix.
+    presorted
+        Skip destination sorting for a grouped active prefix without
+        promising a destination-major layout to graph consumers.
 
     Returns
     -------
@@ -188,35 +219,31 @@ def attach_edge_csr(
             raise ValueError("Canonicalization cannot reorder ranked neighbors.")
         # Ordered ranks can contain interior holes. Only a contiguous active
         # prefix permits a CSR view with an identity permutation.
-        destination_sorted = False
+        destination_sorted = destination_sorted and presorted
+        destination_row_ptr = None
     if canonicalize and graph.angle_index is not None:
         raise ValueError("cannot canonicalize a graph with angle indices")
-    (
-        edge_index,
-        edge_vec,
-        edge_mask,
-        destination_order,
-        destination_row_ptr,
-        source_order,
-        source_row_ptr,
-    ) = build_edge_csr(
+    csr = build_edge_csr(
         graph.edge_index,
         graph.edge_vec,
         graph.edge_mask,
         n_nodes,
         canonicalize=canonicalize,
-        destination_sorted=destination_sorted,
+        destination_sorted=destination_sorted or presorted,
+        destination_row_ptr=destination_row_ptr,
     )
     return replace(
         graph,
-        edge_index=edge_index,
-        edge_vec=edge_vec,
-        edge_mask=edge_mask,
-        destination_order=destination_order,
-        destination_row_ptr=destination_row_ptr,
-        source_order=source_order,
-        source_row_ptr=source_row_ptr,
-        destination_sorted=canonicalize or destination_sorted,
+        edge_index=csr.edge_index,
+        edge_vec=csr.edge_vec,
+        edge_mask=csr.edge_mask,
+        destination_order=csr.destination_order,
+        destination_row_ptr=csr.destination_row_ptr,
+        source_order=csr.source_order,
+        source_row_ptr=csr.source_row_ptr,
+        destination_sorted=(
+            canonicalize or destination_sorted or destination_row_ptr is not None
+        ),
     )
 
 

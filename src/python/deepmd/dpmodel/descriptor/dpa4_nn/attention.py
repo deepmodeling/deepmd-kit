@@ -24,6 +24,9 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.nn.network import (
     softplus_t,
 )
+from deepmd.dpmodel.precision import (
+    is_half_precision,
+)
 
 
 def inverse_softplus(value: float) -> float:
@@ -46,7 +49,7 @@ def inverse_softplus(value: float) -> float:
         If ``value`` is not positive.
     """
     if not value > 0.0:
-        raise ValueError(f"softplus takes only positive values, got {value}")
+        raise ValueError(f"The target softplus output must be positive, got {value}.")
     return value + math.log(-math.expm1(-value))
 
 
@@ -57,7 +60,6 @@ def segment_envelope_gated_softmax(
     n_nodes: int,
     z_bias_raw: Any,
     eps: float,
-    edge_mask: Any = None,
 ) -> Any:
     """
     Compute destination-wise envelope-gated softmax attention.
@@ -72,14 +74,9 @@ def segment_envelope_gated_softmax(
     logits
         Attention logits with shape (E, F, H).
     edge_env
-        Cutoff envelope weights with shape (E, 1) or (E,).
+        Cutoff envelope weights with shape (E, 1) or (E,), zero on invalid slots.
     dst
-        Destination node indices with shape (E,). The group max and the
-        denominator sum are scattered over these indices, which makes the
-        normalization layout-agnostic: it is correct both for the padded
-        ``call`` (where ``dst == repeat(arange(n_nodes), nnei)``) and for the
-        graph-native ``call_graph`` route (arbitrary ``dst`` order and
-        per-node degree).
+        Destination node indices with shape (E,). Edges may appear in any order.
     n_nodes
         Number of nodes.
     z_bias_raw
@@ -87,10 +84,6 @@ def segment_envelope_gated_softmax(
         Softplus is applied to keep the bias strictly positive.
     eps
         Small positive floor added to the physical null mass.
-    edge_mask
-        Optional binary padded-edge validity mask with shape (E,) or (E, 1);
-        one marks valid slots and zero marks invalid slots. Invalid slots drop
-        out of the group max, the numerator, and the denominator.
 
     Returns
     -------
@@ -102,25 +95,20 @@ def segment_envelope_gated_softmax(
     n_channel = n_focus * n_head
     device = array_api_compat.device(logits)
     input_dtype = logits.dtype
-    promote = "float16" in str(input_dtype)
+    promote = is_half_precision(input_dtype)
     compute_dtype = xp.float32 if promote else input_dtype
-    dst = xp.astype(dst, xp.int64)
+    dst = xp.astype(dst, xp.int64, copy=False)
 
     # === Step 1. Build the effective logits ===
     # Taking the logarithm of the envelope before adding it to the logits
     # avoids losing a physically nonzero edge when ``edge_env**2`` underflows.
-    logits_2d = xp.astype(xp.reshape(logits, (n_edge, n_channel)), compute_dtype)
-    edge_env_1d = xp.astype(xp.reshape(edge_env, (n_edge,)), compute_dtype)
+    logits_2d = xp.astype(
+        xp.reshape(logits, (n_edge, n_channel)), compute_dtype, copy=False
+    )
+    edge_env_1d = xp.astype(xp.reshape(edge_env, (n_edge,)), compute_dtype, copy=False)
     edge_positive = edge_env_1d > 0.0
     ones = xp.ones((n_edge,), dtype=compute_dtype, device=device)
     log_weight = 2.0 * xp.log(xp.where(edge_positive, edge_env_1d, ones))
-    active = edge_positive
-    if edge_mask is not None:
-        mask = xp.astype(xp.reshape(edge_mask, (n_edge,)), compute_dtype)
-        mask_positive = mask > 0.0
-        # ``edge_mask`` is a binary validity mask, so its positive branch has
-        # log-factor zero and only needs to participate in the active predicate.
-        active = active & mask_positive
 
     effective_logits = logits_2d + log_weight[:, None]
     minus_inf = xp.full(
@@ -130,7 +118,7 @@ def segment_envelope_gated_softmax(
         device=device,
     )
     effective_logits = xp.where(
-        active[:, None],
+        edge_positive[:, None],
         effective_logits,
         minus_inf,
     )
@@ -142,9 +130,6 @@ def segment_envelope_gated_softmax(
 
     # === Step 2. Destination-wise max including the physical null mass ===
     # The null initialization keeps empty and all-masked segments finite.
-    # Destination segment max over ``dst`` is
-    # layout-agnostic and order-independent, so the padded ``call`` stays
-    # bit-exact while the graph-native ``call_graph`` route shares this path.
     group_max = xp_maximum_at(
         xp.zeros((n_nodes, n_channel), dtype=compute_dtype, device=device) + null_logit,
         dst,

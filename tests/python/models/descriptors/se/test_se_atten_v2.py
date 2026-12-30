@@ -25,21 +25,18 @@ from ..descriptor_cases import (
 )
 
 
-def test_frozen_degree_gain_remains_frozen_after_deserialization() -> None:
+def test_concat_embedding_survives_a_portable_record() -> None:
     descriptor = DescrptSeAttenV2(
         RCUT,
         RCUT_SMTH,
         [NSEL],
         NTYPES,
-        lmax=4,
         attn_layer=0,
-        trainable=False,
-        precision="float64",
+        stripped_type_embedding=False,
         seed=GLOBAL_SEED,
-    )
-    restored = DescrptSeAttenV2.deserialize(descriptor.serialize())
-    assert restored.se_atten.trainable is False
-    assert not any(parameter.requires_grad for parameter in restored.parameters())
+    ).to(env.DEVICE)
+    assert descriptor.se_atten.tebd_input_mode == "concat"
+    check_consistency(descriptor)
 
 
 def test_compressed_state_round_trip() -> None:

@@ -4,7 +4,7 @@ Choose DPA-2 {cite:p}`Zhang_npjComputMater_2024_v10_p293` to initialize each ato
 
 ## Train a water model
 
-Work in a fresh copy of the source tree's `examples/` directory. Copy the {download}`water training input <../../../examples/training/hybrid/input.json>` to `dpa2.json` there. Replace the entire `model.descriptor` object with this definition.
+Use the following `model.descriptor` in the [water training task](../selection/overview.md#run-a-model-example).
 
 ```json
 {
@@ -37,14 +37,7 @@ Work in a fresh copy of the source tree's `examples/` directory. Copy the {downl
 }
 ```
 
-Set `training.save_ckpt` to `dpa2/model.ckpt` and `training.disp_file` to `dpa2.out` to keep the results separate. Run both commands from `examples/`.
-
-```bash
-dp train dpa2.json
-dp test -m dpa2/model.ckpt-2.pt -s datasets/water/validation -n 1
-```
-
-Check the resolved settings in `out.json` and the energy and force errors on one validation frame. Two training steps check the workflow. Assess accuracy on independent structures spanning the densities and compositions of interest.
+In `hybrid.out.json`, check the resolved `repinit` and `repformer` settings. The example includes a three-body contribution in `repinit` and two message-passing layers in `repformer`.
 
 For your own [energy model](../outputs/energy.md), set `model.descriptor.type` to `dpa2`. Use [standard or mixed-type data](../../data/system.md) and specify the element order in `model.type_map`. The descriptor needs two blocks.
 
@@ -55,7 +48,7 @@ Share the descriptor across [training tasks](../../train/multi-task-training.md)
 
 ## Neighbor selection
 
-Set `rcut` and `rcut_smth` in Å in both blocks. Smoothing starts at `rcut_smth` and ends at `rcut`. Set `nsel` to a total neighbor count across elements or use `"auto"` for an estimate from the training data. Both `repinit.rcut` and `repinit.nsel` must exceed their `repformer` counterparts after automatic selection. Check the resolved values in `out.json`, especially for sparse data where the two estimates can coincide.
+Set `rcut` and `rcut_smth` in Å in both blocks. Smoothing starts at `rcut_smth` and ends at `rcut`. Set `nsel` to a total neighbor count across elements or use `"auto"` for an estimate from the training data. Both `repinit.rcut` and `repinit.nsel` must exceed their `repformer` counterparts after automatic selection. Check the resolved counts in the training output (`hybrid.out.json` for the water example), especially for sparse data where the two estimates can coincide.
 
 The neighborhood depends on the model.
 
@@ -66,4 +59,4 @@ The neighborhood depends on the model.
 
 ## Model compression
 
-To prepare the example for compression, set `repinit.tebd_input_mode` to `strip` before training. This separates type and radial embeddings so the type contribution can be precomputed and the radial function tabulated. Keep `repinit.resnet_dt` false. The [compressed archive](../../freeze/compress.md) stores the tables, but the exported DPA-2 program evaluates the original network.
+To prepare the example for compression, set `repinit.tebd_input_mode` to `strip` before training. This separates type and radial embeddings so the type contribution can be precomputed and the radial function tabulated. Keep `repinit.resnet_dt` false. Check [which programs use the tables](../../freeze/compress.md#choose-a-compatible-model) before timing inference.

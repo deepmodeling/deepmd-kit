@@ -1,10 +1,11 @@
 # Label a trajectory with dpdata
 
 Install dpdata in the same environment as DeePMD-kit. Its `dp` driver
-reads positions in Å, cells and atom types for an energy model. For
-models requiring additional inputs such as per-frame charge and
-multiplicity, use `dp skills read deepmd-python-inference`. The driver
-does not forward those fields.
+reads positions in Å, cells and a fixed atom type sequence. Check that
+any model defaults describe every frame. The driver rejects systems
+with per-frame types, charge and multiplicity, spin vectors or frame
+or atomic parameters. For these inputs use `DeepPot.predict` as in
+`dp skills read deepmd-python-inference`.
 
 ```sh
 python -m pip install 'dpdata>=0.2.7'
@@ -52,21 +53,33 @@ trajectory have different type maps. For isolated molecules, confirm
 `frames.data.get("nopbc", False)` is true so the driver ignores the cell.
 See `dp skills read deepmd-data` for dataset layout.
 
-## Reuse a predictor
+## Reuse a multi-task predictor
 
-For multiple systems, create the potential once. Select the head when
-opening a multi-task checkpoint. A frozen single-head export already
-contains the selected task. This example checks frame-by-frame evaluation
-against the batch.
+For a multi-task checkpoint, select the task when opening the model.
+Run this example from the separate `water/` directory containing
+`multitask/model.ckpt-4.pt` and `datasets/water/tiny/` from
+`dp skills read deepmd-train references/multitask.md`.
 
 ```python
+import dpdata
+import numpy as np
 from deepmd.infer import DeepPot
 
-with DeepPot("model.pt2") as potential:
+frames = dpdata.System("datasets/water/tiny", fmt="deepmd/npy")
+with DeepPot("multitask/model.ckpt-4.pt", head="water_2") as potential:
+    batch = frames.predict(potential, driver="dp")
     for i, frame in enumerate(frames):
-        result = frame.predict(potential, driver="dp")
-        print(i, result["energies"][0], labels["energies"][i])
+        single = frame.predict(potential, driver="dp")
+        np.testing.assert_allclose(
+            single["energies"][0],
+            batch["energies"][i],
+            rtol=0,
+            atol=1e-4,
+            equal_nan=False,
+            err_msg=f"Frame {i}",
+        )
 ```
 
-Compare the two columns within the energy tolerance above. Use `dp test`
-on independent labeled data to measure the model's predictive error.
+Each check compares two evaluations of the same task within 0.0001 eV.
+`water-check.npz` belongs to the single-task model. Use `dp test` on
+independent labeled data to measure predictive error.

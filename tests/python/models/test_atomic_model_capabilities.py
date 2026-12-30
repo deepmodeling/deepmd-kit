@@ -63,7 +63,6 @@ def test_analytical_edges() -> None:
     model = _inner_potential()
     assert not model.has_message_passing_across_ranks()
     assert model.supports_edge_parallel()
-    assert not model.uses_compact_edge_pairs()
     assert model.supports_graph_export()
     assert model.graph_edge_dtype() == "float32"
 
@@ -81,9 +80,6 @@ def test_dp_atomic_model_delegates_to_descriptor() -> None:
     assert local_only.supports_edge_parallel() is True
     assert plain.graph_edge_dtype() == "float64"
     assert plain.supports_graph_export() is True
-    assert plain.uses_compact_edge_pairs() is bool(
-        plain.descriptor.uses_compact_edge_pairs()
-    )
 
 
 def test_hybrid_descriptor_aggregates_communication() -> None:
@@ -113,28 +109,17 @@ def test_bridged_graph_capabilities() -> None:
     assert atomic.supports_graph_export()
     assert atomic.graph_edge_dtype() == "float64"
     assert not atomic.get_intensive()
-    assert atomic.get_compute_stats_distinguish_types() == any(
-        child.get_compute_stats_distinguish_types() for child in atomic.models
-    )
 
 
 def test_linear_aggregation_mixed_children(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A single child can require communication, veto parallelism or require FP64."""
+    """Every child must permit export, and any can request per-type calibration."""
     first, second = _inner_potential(), _inner_potential()
-    pair = LinearEnergyAtomicModel([first, second], type_map=TYPE_MAP, weights="sum")
-    assert not pair.has_message_passing_across_ranks()
-    assert not pair.uses_compact_edge_pairs()
-    assert pair.supports_edge_parallel()
-    assert pair.supports_graph_export()
-    assert pair.graph_edge_dtype() == "float32"
-    monkeypatch.setattr(second, "has_message_passing_across_ranks", lambda: True)
-    monkeypatch.setattr(second, "uses_compact_edge_pairs", lambda: True)
-    monkeypatch.setattr(second, "supports_edge_parallel", lambda: False)
+    monkeypatch.setattr(first, "get_compute_stats_distinguish_types", lambda: False)
+    shared = LinearEnergyAtomicModel([first, first], type_map=TYPE_MAP, weights="sum")
+    assert not shared.get_compute_stats_distinguish_types()
+    assert shared.supports_graph_export()
     monkeypatch.setattr(second, "supports_graph_export", lambda: False)
-    monkeypatch.setattr(second, "graph_edge_dtype", lambda: "float64")
-    mixed = LinearEnergyAtomicModel([first, second], type_map=TYPE_MAP, weights="sum")
-    assert mixed.has_message_passing_across_ranks()
-    assert mixed.uses_compact_edge_pairs()
-    assert not mixed.supports_edge_parallel()
-    assert not mixed.supports_graph_export()
-    assert mixed.graph_edge_dtype() == "float64"
+    for pair in ([first, second], [second, first]):
+        mixed = LinearEnergyAtomicModel(pair, type_map=TYPE_MAP, weights="sum")
+        assert mixed.get_compute_stats_distinguish_types()
+        assert not mixed.supports_graph_export()

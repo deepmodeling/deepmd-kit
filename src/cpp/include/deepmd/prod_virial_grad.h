@@ -3,6 +3,9 @@
 
 namespace deepmd {
 
+// grad contains only the 3 x 3 frame virial gradient. For each of the
+// nloc * nnei slots, write four angular (A) or one radial (R) components
+// to grad_net. Negative neighbor indices mark padding.
 template <typename FPTYPE>
 void prod_virial_grad_a_cpu(FPTYPE* grad_net,
                             const FPTYPE* grad,

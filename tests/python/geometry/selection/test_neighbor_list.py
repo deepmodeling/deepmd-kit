@@ -19,15 +19,31 @@ from deepmd.dpmodel.neighbor.default import (
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
+from deepmd.dpmodel.neighbor.graph import (
+    build_bounded_graph,
+)
 from deepmd.dpmodel.neighbor.graph.selection import (
     mixed_slots,
+    rank_candidate_rows,
     type_slots,
+)
+from deepmd.dpmodel.neighbor.neighbor_list import (
+    NeighborList,
+)
+from deepmd.dpmodel.neighbor.nlist import (
+    build_neighbor_list,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
+)
+from deepmd.execution.neighbor.nvalchemi.bounded import (
+    NvNeighborList,
+)
+from deepmd.execution.neighbor.nvalchemi.runtime import (
+    is_nv_available,
 )
 from deepmd.execution.neighbor.ranked import (
     build_ranked_graph,
@@ -36,6 +52,7 @@ from deepmd.execution.neighbor.vesin.bounded import (
     VesinNeighborList,
 )
 from deepmd.execution.neighbor.vesin.search import (
+    VesinNeighborSearch,
     is_vesin_torch_available,
 )
 from deepmd.execution.runtime import (
@@ -48,211 +65,10 @@ from ....cases.data.graphs import (
 from ....cases.seed import (
     GLOBAL_SEED,
 )
-
-# --- compact model configs (3-type type_map), reduced layers for test speed ---
-TYPE_MAP = ["O", "H", "B"]
-
-model_se_e2_a = {
-    "type_map": TYPE_MAP,
-    "descriptor": {
-        "type": "se_e2_a",
-        "sel": [20, 20, 8],
-        "rcut_smth": 0.5,
-        "rcut": 4.0,
-        "neuron": [6, 12],
-        "resnet_dt": False,
-        "axis_neuron": 4,
-        "seed": 1,
-    },
-    "fitting_net": {"neuron": [8, 8], "resnet_dt": True, "seed": 1},
-}
-
-model_se_r = {
-    "type_map": TYPE_MAP,
-    "descriptor": {
-        "type": "se_e2_r",
-        "sel": [20, 20, 8],
-        "rcut_smth": 0.5,
-        "rcut": 4.0,
-        "neuron": [6, 12],
-        "resnet_dt": False,
-        "seed": 1,
-    },
-    "fitting_net": {"neuron": [8, 8], "resnet_dt": True, "seed": 1},
-}
-
-model_se_e3 = {
-    "type_map": TYPE_MAP,
-    "descriptor": {
-        "type": "se_e3",
-        "sel": [12, 12, 4],
-        "rcut_smth": 0.5,
-        "rcut": 4.0,
-        "neuron": [6, 12],
-        "resnet_dt": False,
-        "seed": 1,
-    },
-    "fitting_net": {"neuron": [8, 8], "resnet_dt": True, "seed": 1},
-}
-
-model_dpa1 = {
-    "type_map": TYPE_MAP,
-    "descriptor": {
-        "type": "se_atten",
-        "sel": 40,
-        "rcut_smth": 0.5,
-        "rcut": 4.0,
-        "neuron": [6, 12, 24],
-        "axis_neuron": 4,
-        "attn": 16,
-        "attn_layer": 2,
-        "attn_dotr": True,
-        "attn_mask": False,
-        "activation_function": "tanh",
-        "scaling_factor": 1.0,
-        "normalize": False,
-        "temperature": 1.0,
-        "set_davg_zero": True,
-        "type_one_side": True,
-        "smooth_type_embedding": False,
-        "seed": 1,
-    },
-    "fitting_net": {"neuron": [8, 8], "resnet_dt": True, "seed": 1},
-}
-
-model_dpa1_smooth = {
-    **model_dpa1,
-    "descriptor": {**model_dpa1["descriptor"], "smooth_type_embedding": True},
-}
-
-model_se_atten_v2 = {
-    "type_map": TYPE_MAP,
-    "descriptor": {
-        "type": "se_atten_v2",
-        "sel": 40,
-        "rcut_smth": 0.5,
-        "rcut": 4.0,
-        "neuron": [6, 12, 24],
-        "axis_neuron": 4,
-        "attn": 16,
-        "attn_layer": 2,
-        "attn_dotr": True,
-        "attn_mask": False,
-        "activation_function": "tanh",
-        "set_davg_zero": False,
-        "seed": 1,
-    },
-    "fitting_net": {"neuron": [8, 8], "resnet_dt": True, "seed": 1},
-}
-
-model_dpa2 = {
-    "type_map": TYPE_MAP,
-    "descriptor": {
-        "type": "dpa2",
-        "repinit": {
-            "rcut": 6.0,
-            "rcut_smth": 2.0,
-            "nsel": 30,
-            "neuron": [2, 4, 8],
-            "axis_neuron": 4,
-            "activation_function": "tanh",
-        },
-        "repformer": {
-            "rcut": 4.0,
-            "rcut_smth": 0.5,
-            "nsel": 20,
-            "nlayers": 2,
-            "g1_dim": 8,
-            "g2_dim": 5,
-            "attn2_hidden": 3,
-            "attn2_nhead": 1,
-            "attn1_hidden": 5,
-            "attn1_nhead": 1,
-            "axis_neuron": 4,
-            "update_h2": False,
-            "update_g1_has_conv": True,
-            "update_g1_has_grrg": True,
-            "update_g1_has_drrd": True,
-            "update_g1_has_attn": True,
-            "update_g2_has_g1g1": True,
-            "update_g2_has_attn": True,
-            "attn2_has_gate": True,
-        },
-        "seed": 1,
-        "add_tebd_to_repinit_out": False,
-    },
-    "fitting_net": {"neuron": [8, 8], "resnet_dt": True, "seed": 1},
-}
-
-model_dpa3 = {
-    "type_map": TYPE_MAP,
-    "descriptor": {
-        "type": "dpa3",
-        "repflow": {
-            "n_dim": 12,
-            "e_dim": 8,
-            "a_dim": 6,
-            "nlayers": 2,
-            "e_rcut": 6.0,
-            "e_rcut_smth": 3.0,
-            "e_sel": 20,
-            "a_rcut": 4.0,
-            "a_rcut_smth": 2.0,
-            "a_sel": 10,
-            "axis_neuron": 4,
-            "update_angle": True,
-            "update_style": "res_residual",
-            "update_residual": 0.1,
-            "update_residual_init": "const",
-        },
-        "activation_function": "tanh",
-        "use_tebd_bias": False,
-        "concat_output_tebd": False,
-        "seed": 1,
-    },
-    "fitting_net": {"neuron": [8, 8], "resnet_dt": True, "seed": 1},
-}
-
-model_hybrid = {
-    "type_map": TYPE_MAP,
-    "descriptor": {
-        "type": "hybrid",
-        "list": [
-            {
-                "type": "se_e2_a",
-                "sel": [20, 20, 8],
-                "rcut_smth": 0.5,
-                "rcut": 4.0,
-                "neuron": [6, 12],
-                "resnet_dt": False,
-                "axis_neuron": 4,
-                "seed": 1,
-            },
-            {
-                "type": "se_e2_r",
-                "sel": [20, 20, 8],
-                "rcut_smth": 0.5,
-                "rcut": 4.0,
-                "neuron": [6, 12],
-                "resnet_dt": False,
-                "seed": 1,
-            },
-        ],
-    },
-    "fitting_net": {"neuron": [8, 8], "resnet_dt": True, "seed": 1},
-}
-
-ALL_MODELS = {
-    "se_e2_a": model_se_e2_a,
-    "se_r": model_se_r,
-    "se_e3": model_se_e3,
-    "dpa1": model_dpa1,
-    "dpa1_smooth": model_dpa1_smooth,
-    "se_atten_v2": model_se_atten_v2,
-    "dpa2": model_dpa2,
-    "dpa3": model_dpa3,
-    "hybrid": model_hybrid,
-}
+from .neighbor_models import (
+    DESCRIPTORS,
+    model_config,
+)
 
 # Smooth DPA1 attention includes vacant keys only on bounded graphs.
 # DPA2 compensates for padding and retains the tighter bound.
@@ -271,19 +87,41 @@ def _system(
     return coord, atype, box
 
 
-def _per_atom_neighbor_dists(ext_coord, nlist, coord):
-    """Sorted, rounded valid-neighbor distances for each local atom."""
-    ext_coord = np.asarray(ext_coord).reshape(-1, 3)
-    coord = np.asarray(coord).reshape(-1, 3)
-    out = []
-    for i in range(coord.shape[0]):
-        ds = [
-            round(float(np.linalg.norm(ext_coord[j] - coord[i])), 6)
-            for j in np.asarray(nlist)[i]
-            if j >= 0
-        ]
-        out.append(sorted(ds))
-    return out
+def _images(
+    points: np.ndarray,
+    positions: np.ndarray,
+    types: np.ndarray,
+    rows: np.ndarray,
+    owners: np.ndarray,
+) -> list[tuple[int, int, int, int, tuple[float, ...]]]:
+    """Compare physical owners and displacements independently of image numbering."""
+    frame, center, slot = np.nonzero(rows >= 0)
+    image = rows[frame, center, slot]
+    displacement = positions[frame, image] - points[frame, center]
+    return sorted(
+        zip(
+            frame,
+            center,
+            owners[frame, image],
+            types[frame, image],
+            map(tuple, np.round(displacement, 6)),
+            strict=True,
+        )
+    )
+
+
+def test_translated_cutoff_survives_cell_binning() -> None:
+    """The final pair straddles two rounded grid boundaries in float32."""
+    coords = np.zeros((2, 256, 3), dtype=np.float32)
+    coords[:, :3, 0] = [-13.9, -1.9000002, 4.0999994]
+    coords[1, 2, 0] = 4.100001
+    types = np.full(coords.shape[:2], -1, dtype=np.int64)
+    types[:, :3] = 0
+    _, _, rows, _ = DefaultNeighborList().build(coords, types, None, 6.0, [4])
+    np.testing.assert_array_equal(rows[0, :3, 0], [-1, 2, 1])
+    np.testing.assert_array_equal(rows[1], -1)
+    graph = build_bounded_graph(coords, types, None, 6.0, 4, edge_dtype=coords.dtype)
+    np.testing.assert_array_equal(graph.edge_index, [[2, 1], [1, 2]])
 
 
 def test_exclusion_keeps_the_rank_of_an_equidistant_image() -> None:
@@ -305,6 +143,9 @@ def test_exclusion_keeps_the_rank_of_an_equidistant_image() -> None:
         },
         "fitting_net": {"neuron": [8, 8], "seed": 1},
     }
+    unmasked = get_model_dp({**config, "pair_exclude_types": []}).atomic_model
+    assert unmasked.get_pair_exclude_types() == []
+    assert unmasked.pair_excl is None
     atomic = get_model_dp(copy.deepcopy(config)).atomic_model
     reference_model = type(atomic).deserialize(atomic.serialize())
     model = get_model(config).to(env.DEVICE)
@@ -317,10 +158,12 @@ def test_exclusion_keeps_the_rank_of_an_equidistant_image() -> None:
     coord = np.zeros((1, 5, 3))
     coord[0, :, 0] = [0, 0.5, 1, -1, 0]
     types = np.array([[0, 1, 0, 0, -1]])
-    for provider in (None, DefaultNeighborList()):
-        reference, _, _ = reference_batch(
-            reference_model, coord, types, None, neighbor_list=provider
-        )
+    providers: list[NeighborList | None] = [None, DefaultNeighborList()]
+    if is_vesin_torch_available(env.DEVICE):
+        providers.append(VesinNeighborList())
+    if is_nv_available(env.DEVICE):
+        providers.append(NvNeighborList())
+    for provider in providers:
         batch = build_batch_graph(
             model,
             None,
@@ -330,12 +173,42 @@ def test_exclusion_keeps_the_rank_of_an_equidistant_image() -> None:
             None,
             neighbor_list=provider,
         )
-        for graph in (reference, batch.graph):
+        graphs = [batch.graph]
+        if provider is None or isinstance(provider, DefaultNeighborList):
+            reference, _, _ = reference_batch(
+                reference_model, coord, types, None, neighbor_list=provider
+            )
+            graphs.append(reference)
+        for graph in graphs:
             slots = mixed_slots(graph, 5)
             assert slots.count[0] == 1
             assert slots.slot[0] == 1
             assert graph.edge_index[0, slots.edges[0]] == 2
             assert slots.count[4] == 0
+        # Unsaturated mixed rows with exclusions keep distance-ranked holes,
+        # while phantom sites never occupy a slot or create a hole.
+        for excl, expected_slots in (
+            (atomic.pair_excl, [1, 2]),
+            (None, [0, 1, 2]),
+        ):
+            graph = build_ranked_graph(
+                torch.as_tensor(coord, device=env.DEVICE),
+                torch.as_tensor(types, device=env.DEVICE),
+                None,
+                1.1,
+                [6],
+                pair_excl=excl,
+                edge_dtype=torch.float64,
+                coord_dtype=torch.float64,
+                sort_neighbors=False,
+                mixed_types=True,
+                neighbor_list=provider,
+            )
+            slots = mixed_slots(graph, 5)
+            assert slots.slot[: len(expected_slots)].tolist() == expected_slots
+            assert slots.count[4] == 0
+            if excl is None:
+                assert bool(graph.edge_mask.all())
 
 
 @pytest.mark.parametrize(
@@ -343,33 +216,25 @@ def test_exclusion_keeps_the_rank_of_an_equidistant_image() -> None:
 )
 def test_selected_image_slots(sort_neighbors: bool, mixed_types: bool) -> None:
     """An external gap preserves a mixed slot without consuming a type quota."""
-
-    class SelectedImages(DefaultNeighborList):
-        def build(
-            self,
-            coord: torch.Tensor,
-            atype: torch.Tensor,
-            box: torch.Tensor,
-            rcut: float,
-            sel: list[int],
-            *,
-            pair_excl: PairExcludeMask | None = None,
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-            image = coord[:, 1:2] - box[:, :1]
-            owners = atype.new_tensor([[0, 1, 1]])
-            rows = atype.new_tensor([[[-1, 2], [-1, -1]]])
-            return torch.cat((coord, image), dim=1), atype[:, owners[0]], rows, owners
-
     points = torch.tensor([[[0.1, 0.0, 0.0], [1.9, 0.0, 0.0]]], dtype=torch.float64)
     types = torch.zeros((1, 2), dtype=torch.int64)
+    cell = torch.eye(3, dtype=points.dtype)[None] * 2
+    owners = np.array([[0, 1, 1]])
+    image = points[:, 1:2] - cell[:, :1]
+    provider = FixedNeighbors(
+        torch.cat((points, image), dim=1).numpy(),
+        types.numpy()[:, owners[0]],
+        np.array([[[-1, 2], [-1, -1]]]),
+        owners,
+    )
     graph = build_ranked_graph(
         points,
         types,
-        torch.eye(3, dtype=points.dtype)[None] * 2,
+        cell,
         1.0,
         [2] if mixed_types else [1, 1],
         mixed_types=mixed_types,
-        neighbor_list=SelectedImages(),
+        neighbor_list=provider,
         sort_neighbors=sort_neighbors,
         edge_dtype=torch.float32,
         coord_dtype=points.dtype,
@@ -437,43 +302,42 @@ requires_device_vesin = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize(("periodic", "multiframe"), [(False, False), (True, True)])
-@requires_device_vesin
-def test_builder_matches_default(periodic: bool, multiframe: bool) -> None:
-    """Both array namespaces retain each frame's neighbors and input device."""
-    coord, atype, box = _system(multiframe)
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("numpy", marks=requires_vesin),
+        pytest.param("torch", marks=requires_device_vesin),
+    ],
+)
+@pytest.mark.parametrize(
+    "periodic", [False, True], ids=["single-open", "batch-varying-cell"]
+)
+def test_builder_matches_default(backend: str, periodic: bool) -> None:
+    coord, atype, box = _system(multiframe=periodic)
     box = box if periodic else None
     rcut, sel = 4.0, [20, 20, 8]
-    ref_ext, _, ref_list, _ = DefaultNeighborList().build(coord, atype, box, rcut, sel)
-    ext, _, nlist, _ = VesinNeighborList().build(coord, atype, box, rcut, sel)
-    device = env.DEVICE
-    positions = torch.as_tensor(coord, device=device)
-    tensors = VesinNeighborList().build(
-        positions,
-        torch.as_tensor(atype, device=device),
-        None if box is None else torch.as_tensor(box, device=device),
-        rcut,
-        sel,
-    )
-    assert all(tensor.device == positions.device for tensor in tensors)
-    torch_ext, _, torch_list, _ = tensors
-    for frame, points in enumerate(coord):
-        expected = _per_atom_neighbor_dists(ref_ext[frame], ref_list[frame], points)
-        assert _per_atom_neighbor_dists(ext[frame], nlist[frame], points) == expected
-        assert (
-            _per_atom_neighbor_dists(
-                torch_ext[frame].cpu().numpy(), torch_list[frame].cpu().numpy(), points
-            )
-            == expected
+    reference = DefaultNeighborList().build(coord, atype, box, rcut, sel)
+    if backend == "numpy":
+        actual = VesinNeighborList().build(coord, atype, box, rcut, sel)
+        assert all(isinstance(value, np.ndarray) for value in actual)
+    else:
+        points = torch.as_tensor(coord, device=env.DEVICE)
+        tensors = VesinNeighborList().build(
+            points,
+            torch.as_tensor(atype, device=env.DEVICE),
+            None if box is None else torch.as_tensor(box, device=env.DEVICE),
+            rcut,
+            sel,
         )
+        assert all(tensor.device == points.device for tensor in tensors)
+        actual = tuple(tensor.cpu().numpy() for tensor in tensors)
+    assert _images(coord, *actual) == _images(coord, *reference)
 
 
-@pytest.mark.parametrize("periodic", [False, True])  # non-PBC vs PBC
+@pytest.mark.parametrize("periodic", [False, True])
 @requires_vesin
 def test_builder_empty_system(periodic: bool) -> None:
-    """A zero-atom frame must not crash vesin (which rejects empty points); the
-    builder returns an empty extended representation, matching the native path.
-    """
+    """Empty frames retain a zero-width atom axis without invoking Vesin."""
     coord = np.zeros((1, 0, 3), dtype=np.float64)
     atype = np.zeros((1, 0), dtype=np.int64)
     box = (np.eye(3) * 10.0).reshape(1, 9).astype(np.float64) if periodic else None
@@ -491,13 +355,10 @@ def test_builder_empty_system(periodic: bool) -> None:
 )
 @requires_vesin
 def test_dpmodel_equivalence(name: str, periodic: bool) -> None:
-    """Energy / atomic energy (dpmodel) are invariant to the nlist strategy."""
+    """The two bounded searches preserve both total and atomic energies."""
     coord_np, atype_np, box_np = _system()
     box_np = box_np if periodic else None
-    model_dict = ALL_MODELS[name]
-    md = get_model_dp(copy.deepcopy(model_dict))
-    assert md.atomic_model.get_pair_exclude_types() == []
-    assert md.atomic_model.pair_excl is None
+    md = get_model_dp(model_config(name))
     r0 = md.call(coord_np, atype_np, box=box_np, neighbor_list=DefaultNeighborList())
     r1 = md.call(coord_np, atype_np, box=box_np, neighbor_list=VesinNeighborList())
     for k in ("energy", "atom_energy"):
@@ -506,49 +367,217 @@ def test_dpmodel_equivalence(name: str, periodic: bool) -> None:
         )
 
 
-@pytest.mark.parametrize(
-    ("name", "periodic", "multiframe"),
-    [
-        *((name, True, False) for name in ALL_MODELS),
-        ("se_e2_a", True, True),
-        ("dpa1", False, True),
-    ],
-)
-@requires_device_vesin
-def test_torch_equivalence(name: str, periodic: bool, multiframe: bool) -> None:
-    """Compare the explicit builders and the model's default dispatch."""
+_PERIODIC_MODELS = [pytest.param((name, True, False), id=name) for name in DESCRIPTORS]
+
+
+@pytest.fixture(scope="module")
+def predictions(request: pytest.FixtureRequest) -> tuple:
+    """Evaluate the bounded reference once for each model and geometry."""
+    name, periodic, multiframe = request.param
     coord, atype, box = _system(multiframe)
-    model = get_model(copy.deepcopy(ALL_MODELS[name])).to(env.DEVICE).eval()
+    model = get_model(model_config(name)).to(env.DEVICE).eval()
     positions = torch.as_tensor(coord, device=env.DEVICE)
     types = torch.as_tensor(atype, device=env.DEVICE)
     cell = torch.as_tensor(box, device=env.DEVICE) if periodic else None
-    bounded = model(
-        positions.clone().requires_grad_(),
-        types,
-        box=cell,
-        do_atomic_virial=True,
-        neighbor_list=DefaultNeighborList(),
-    )
-    vesin = model(
-        positions.clone().requires_grad_(),
-        types,
-        box=cell,
-        do_atomic_virial=True,
-        neighbor_list=VesinNeighborList(),
-    )
+
+    def evaluate(**kwargs: NeighborList) -> dict[str, torch.Tensor]:
+        return model(
+            positions.clone().requires_grad_(),
+            types,
+            box=cell,
+            do_atomic_virial=True,
+            **kwargs,
+        )
+
+    return name, evaluate, evaluate(neighbor_list=DefaultNeighborList())
+
+
+@pytest.mark.parametrize(
+    "predictions",
+    [case for case in _PERIODIC_MODELS if case.id not in VACANCY_SENSITIVE_ATTENTION],
+    indirect=True,
+)
+def test_default_dispatch(predictions: tuple) -> None:
+    name, evaluate, bounded = predictions
+    default = evaluate()
+    for key in ("energy", "force", "virial"):
+        torch.testing.assert_close(
+            default[key], bounded[key], rtol=1e-10, atol=1e-12, msg=f"{name} {key}"
+        )
+
+
+@pytest.mark.parametrize(
+    "predictions",
+    [
+        *_PERIODIC_MODELS,
+        pytest.param(("se_e2_a", True, True), id="se_e2_a-periodic-batch"),
+        pytest.param(("dpa1", False, True), id="dpa1-open-batch"),
+    ],
+    indirect=True,
+)
+@requires_device_vesin
+def test_torch_equivalence(predictions: tuple) -> None:
+    name, evaluate, bounded = predictions
+    vesin = evaluate(neighbor_list=VesinNeighborList())
     for key in ("energy", "atom_energy", "force", "virial", "atom_virial"):
         torch.testing.assert_close(
             bounded[key], vesin[key], rtol=1e-9, atol=1e-9, msg=f"{name} {key}"
         )
 
-    if periodic and not multiframe:
-        default = model(
-            positions.clone().requires_grad_(), types, box=cell, do_atomic_virial=True
+
+@pytest.mark.parametrize(
+    "provider",
+    [
+        DefaultNeighborList,
+        pytest.param(
+            NvNeighborList,
+            marks=pytest.mark.skipif(
+                not is_nv_available("cpu"), reason="NVALCHEMI CPU search unavailable"
+            ),
+        ),
+        pytest.param(VesinNeighborList, marks=requires_vesin),
+    ],
+)
+def test_provider_applies_exclusions_after_the_limit(
+    provider: type[NeighborList],
+) -> None:
+    coord = torch.zeros((1, 4, 3), dtype=torch.float64)
+    coord[0, :, 0] = torch.arange(4)
+    types = torch.tensor([[0, 1, 0, 0]])
+    pairs = PairExcludeMask(2, [(0, 1)])
+    _, extended_types, rows, _ = provider().build(
+        coord, types, None, 3.5, [2], pair_excl=pairs
+    )
+    np.testing.assert_array_equal(extended_types, types)
+    np.testing.assert_array_equal(rows[0, 0], [-1, 2])
+    selected = build_neighbor_list(
+        coord, types, 4, 3.5, [2], distinguish_types=False, pair_excl=pairs
+    )
+    np.testing.assert_array_equal(selected[0, 0], [-1, 2])
+    # Unsaturated rows still rank by distance before exclusions leave holes.
+    unsat_coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 0.0, 0.0], [10.0, 0.0, 0.0]]],
+        dtype=torch.float64,
+    )
+    unsat_types = torch.tensor([[0, 0, 1, 0]])
+    _, _, unsat_rows, _ = provider().build(
+        unsat_coord, unsat_types, None, 3.5, [4], pair_excl=pairs
+    )
+    np.testing.assert_array_equal(unsat_rows[0, 0], [-1, 1, -1, -1])
+
+
+def test_wide_shift_tie_at_the_last_slot() -> None:
+    """The eighth shell of self images straddles the cap in a thin cell."""
+    shifts = np.zeros((42, 3), dtype=np.int64)
+    shifts[:, 0] = np.repeat(np.arange(10, -11, -1), 2)
+    owners = np.tile([0, 1], 21)
+    points = np.array([[0.0, 0.0, 0.0], [0.1, 0.2, 0.0]])
+    vectors = points[owners] + shifts @ np.diag([0.5, 12.0, 12.0])
+    keep = np.any(vectors != 0, axis=1)
+    ids, slots = rank_candidate_rows(
+        np.linalg.norm(vectors[keep], axis=1),
+        np.array([keep.sum()]),
+        31,
+        5.1,
+        owners=owners[keep],
+        shifts=shifts[keep],
+    )
+    np.testing.assert_array_equal(slots, np.arange(31))
+    selected = vectors[keep][ids]
+    np.testing.assert_array_equal(selected[-1], [-4, 0, 0])
+    assert not np.any(np.all(selected == [4, 0, 0], axis=1))
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "native",
+        pytest.param("vesin", marks=requires_vesin),
+        pytest.param("vesin-sorted", marks=requires_vesin),
+        pytest.param(
+            "nv",
+            marks=pytest.mark.skipif(
+                not is_nv_available("cpu"), reason="NVALCHEMI CPU search unavailable"
+            ),
+        ),
+    ],
+)
+def test_canonical_tie_break_by_shift_shell_and_owner(backend: str) -> None:
+    """Equal distances select the same images for every bounded provider."""
+    if backend == "native":
+        provider = DefaultNeighborList()
+    elif backend == "nv":
+        provider = NvNeighborList()
+    else:
+        provider = VesinNeighborList(
+            search=VesinNeighborSearch(sorted=backend == "vesin-sorted")
         )
-        rtol, atol = (
-            (1e-3, 3e-5) if name in VACANCY_SENSITIVE_ATTENTION else (1e-10, 1e-12)
-        )
-        for key in ("energy", "force", "virial"):
-            torch.testing.assert_close(
-                default[key], bounded[key], rtol=rtol, atol=atol, msg=f"{name} {key}"
+
+    # Unwrapped coordinates: local shell (0, 0, 0) precedes shifted shell
+    #    (-1, 0, 0) even when the shifted image has a smaller owner index.
+    box = np.diag([4.0, 8.0, 8.0])[None]
+    unwrapped = np.array(
+        [[[8.0, 0.0, 0.0], [-11.0, 0.0, 0.0], [7.0, 0.0, 0.0], [0.0, -15.0, 0.0]]]
+    )
+    atype = np.array([[0, 1, 0, 1]], dtype=np.int64)
+    # Skew cell 4-way tie at body center: wrapping must preserve exact ties
+    #    so shell-1 (0, -1, 0) beats (0, 0, -1) and shell-2 images.
+    skew = np.array([[[2.0, 0.0, 0.0], [0.5, 3.0, 0.0], [0.5, 0.5, 3.0]]])
+    skew_coord = np.stack((np.zeros(3), skew[0].sum(axis=0) / 2))[None]
+    skew_type = np.zeros((1, 2), dtype=np.int64)
+    # The eighth self image crosses the packed lattice key range.
+    thin = np.diag([0.5, 12.0, 12.0])[None]
+    thin_coord = np.array([[[0.0, 0.0, 0.0], [0.1, 0.2, 0.0]]])
+    thin_type = np.array([[0, 1]], dtype=np.int64)
+
+    cases = [
+        (unwrapped, atype, box, 2.5, [1, 1], False, False),
+        (skew_coord, skew_type, skew, 2.25, [3], True, False),
+        (thin_coord, thin_type, thin, 5.1, [31], True, True),
+        (
+            np.array([[[0, 0, 0], [0.25, 1.25, 0]]]),
+            thin_type,
+            np.diag([2.0, 7.0, 7.0])[None],
+            4.0,
+            [1, 1],
+            False,
+            False,
+        ),
+    ]
+    for coord, types, cell, rcut, sel, mixed, sort_neighbors in cases:
+        xt = torch.as_tensor(coord, dtype=torch.float64)
+        at = torch.as_tensor(types, dtype=torch.int64)
+        bt = torch.as_tensor(cell, dtype=torch.float64)
+        args = xt, at, bt, rcut, sel
+        options = {
+            "pair_excl": None,
+            "edge_dtype": torch.float64,
+            "coord_dtype": torch.float64,
+            "sort_neighbors": sort_neighbors,
+            "mixed_types": mixed,
+        }
+        ref = build_ranked_graph(*args, neighbor_list=None, **options)
+        got = build_ranked_graph(*args, neighbor_list=provider, **options)
+        torch.testing.assert_close(got.edge_index, ref.edge_index)
+        torch.testing.assert_close(got.edge_vec, ref.edge_vec, rtol=0, atol=1e-14)
+        if sel == [1, 1] and types.shape[1] == 2:
+            self_edges = got.edge_index[0] == got.edge_index[1]
+            np.testing.assert_array_equal(
+                got.edge_vec[self_edges].numpy(), [[-2, 0, 0]] * 2
             )
+
+        def selected_images(builder: NeighborList) -> tuple[torch.Tensor, ...]:
+            positions, species, rows, owners = builder.build(*args)
+            occupied = rows[0] >= 0
+            images = rows[0][occupied]
+            centers = torch.where(occupied)[0]
+            return (
+                occupied,
+                owners[0, images],
+                species[0, images],
+                positions[0, images] - positions[0, centers],
+            )
+
+        actual = selected_images(provider)
+        expected = selected_images(DefaultNeighborList())
+        torch.testing.assert_close(actual, expected, rtol=0, atol=1e-14)

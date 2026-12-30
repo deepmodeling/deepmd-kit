@@ -7,7 +7,7 @@ from typing import (
 )
 
 from ...cases.paths import (
-    WATER_TABLE,
+    SYNTHETIC_THREE_TYPE_TABLE,
 )
 from .atomic_model_checks import (
     AtomicModelTestCase,
@@ -19,7 +19,7 @@ from .descriptor_cases import (
     se_pair,
 )
 from .fitting_cases import (
-    make_fitting,
+    make_components,
 )
 
 
@@ -51,27 +51,24 @@ class AtomicModelTest(AtomicModelTestCase):
         descriptor, params, fitting, numb_param, excluded = cls.param
         cls.expected_type_map = ["O", "H"]
         cls.expected_sel = [46, 92]
-        ds = descriptor(
-            **params(
-                cls.expected_rcut,
-                cls.expected_rcut / 2,
-                cls.expected_sel,
-                cls.expected_type_map,
-            )
-        )
-        ft = make_fitting(
+        ds, ft = make_components(
+            descriptor,
+            params,
             fitting,
+            cls.expected_rcut,
+            cls.expected_sel,
             cls.expected_type_map,
-            ds.get_dim_out(),
-            ds.mixed_types(),
-            ds.get_rotation_dim(),
             numb_param=numb_param,
         )
-        cls.module = cls.model_class(
-            ds, ft, type_map=cls.expected_type_map, atom_exclude_types=excluded
+        cls.prepare_models(
+            cls.model_class(
+                ds, ft, type_map=cls.expected_type_map, atom_exclude_types=excluded
+            )
         )
         cls.expected_has_message_passing = ds.has_message_passing()
-        cls.expected_sel_type = [i for i in range(2) if i not in excluded]
+        cls.expected_sel_type = [
+            i for i in range(len(cls.expected_type_map)) if i not in excluded
+        ]
         cls.expected_dim_fparam = numb_param
         cls.expected_dim_aparam = numb_param
 
@@ -86,30 +83,23 @@ class ZBLAtomicModelTest(AtomicModelTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         descriptor, params, numb_param = cls.param
-        ds = descriptor(
-            **params(
-                cls.expected_rcut,
-                cls.expected_rcut / 2,
-                cls.expected_sel,
-                cls.expected_type_map,
-            )
-        )
-        ft = make_fitting(
+        ds, ft = make_components(
+            descriptor,
+            params,
             cls.fitting_class,
+            cls.expected_rcut,
+            cls.expected_sel,
             cls.expected_type_map,
-            ds.get_dim_out(),
-            ds.mixed_types(),
-            ds.get_rotation_dim(),
             numb_param=numb_param,
         )
         model = cls.model_class(ds, ft, type_map=cls.expected_type_map)
         pair_model = cls.pair_class(
-            WATER_TABLE,
+            SYNTHETIC_THREE_TYPE_TABLE,
             cls.expected_rcut,
             cls.expected_sel,
             type_map=cls.expected_type_map,
         )
-        cls.module = cls.zbl_class(
+        combined = cls.zbl_class(
             model,
             pair_model,
             sw_rmin=0.2,
@@ -117,6 +107,7 @@ class ZBLAtomicModelTest(AtomicModelTestCase):
             smin_alpha=0.1,
             type_map=cls.expected_type_map,
         )
+        cls.prepare_models(combined)
         cls.expected_has_message_passing = ds.has_message_passing()
         cls.expected_dim_fparam = numb_param
         cls.expected_dim_aparam = numb_param

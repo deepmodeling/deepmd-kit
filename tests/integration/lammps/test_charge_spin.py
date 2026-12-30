@@ -9,14 +9,17 @@ import numpy as np
 import pytest
 
 from ...cases.data import (
+    nio,
     water,
+)
+from ...cases.deployment.expected import (
+    read_expected_ref,
 )
 from .constants import (
     HBAR_METAL,
 )
 from .models import (
     MODEL_DIR,
-    read_expected_ref,
 )
 from .pair import (
     Lammps,
@@ -53,29 +56,6 @@ def test_pair_deepmd_charge_spin(water_data: dict[str, Path], section: str) -> N
 
 
 spin_model = MODEL_DIR / "deeppot_dpa4_spin_chgspin.pt2"
-coord = np.array(
-    [
-        [1.0, 1.0, 1.0],
-        [3.2, 1.4, 1.1],
-        [1.3, 1.8, 1.0],
-        [0.4, 1.2, 1.6],
-        [3.6, 2.0, 1.3],
-        [3.4, 0.7, 1.7],
-    ]
-)
-spin = np.array(
-    [
-        [0.11, 0.05, -0.02],
-        [-0.07, 0.09, 0.03],
-        [0.02, -0.06, 0.08],
-        [0.01, -0.01, 0.02],
-        [-0.02, 0.03, -0.01],
-        [0.015, 0.02, -0.03],
-    ]
-)
-# Model ``type_map`` is ["Ni", "O"]; the generator's atype [0,0,0,1,1,1]
-# -> LAMMPS types [1,1,1,2,2,2] under identity ``pair_coeff * *``.
-type_NiO = np.array([1, 1, 1, 2, 2, 2])
 
 
 @pytest.mark.parametrize("explicit", [False, True])
@@ -86,7 +66,8 @@ def test_pair_deepspin_charge_spin(tmp_path: Path, explicit: bool) -> None:
     assert abs(target - default) > 1e-6
     reference = refs["lammps_explicit" if explicit else "lammps_default"]
     data_file = tmp_path / "spin.lmp"
-    write_lmp_data(water.BOX, coord, type_NiO, data_file, spin=spin)
+    spin = nio.SPINS[0]
+    write_lmp_data(water.BOX, nio.COORDS[0], nio.ATYPES + 1, data_file, spin=spin)
     options = "charge_spin 1.0 2.0" if explicit else ""
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
         lmp.commands_list(spin_commands(data_file, spin_model, "deepspin", options))

@@ -67,6 +67,12 @@ native and compiled training jobs for that revision. For distributed
 tests, check the rank count and each process's device. A skipped job
 provides no evidence for its hardware path.
 
+Put Python MPI cases in `tests/integration/mpi/`. Mark them with `mpi` and
+the appropriate `mpi_cpu` or `mpi_cuda` marker. The MPI job runs four ranks
+and requires a different GPU for each CUDA rank. Keep non-MPI multi-GPU
+checks in `tests/integration/distributed/`, such as the two-device Vesin
+test in `test_vesin.py`.
+
 For a packaging change, inspect the installed wheel's metadata, entry
 points and native libraries from outside the checkout. Exercise the
 affected command in a fresh environment. For an SDK change, build and

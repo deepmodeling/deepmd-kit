@@ -5,7 +5,7 @@
 #include <mutex>
 
 #include "dispatch/gpu/nv/device_profile.h"
-#include "graph_replay.h"
+#include "graph_resources.h"
 
 namespace deepmd::workspace {
 namespace {

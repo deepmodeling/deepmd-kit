@@ -16,7 +16,10 @@ reference calculations.
 
 The titanium dioxide example uses `type_map` ordered as `Ti`, `O` and
 `numb_aparam` set to 1. It needs one additional input per atom in
-`aparam.npy` for both training and prediction.
+`aparam.npy` for both training and prediction. In each of the 50 frames,
+the marker is 1 at titanium atom 75 (zero-based) and 0 elsewhere. This
+site also has the largest $\alpha-\beta$ population. For a new system,
+provide the marker independently of the labels you want to predict.
 
 ## Choose local and total constraints
 
@@ -33,8 +36,10 @@ of channels.
 | `pop_beta_total`  | $N_\beta=\sum_i n_{i\beta}$   |
 | `spin_total`      | $S=\sum_i s_i$                |
 
-Set the corresponding `start_pref_*` and `limit_pref_*` weights. The total
-terms penalize errors that accumulate across sites. The atomic terms
+All five terms have unit weight by default. To omit a term, set both
+`start_pref_*` and `limit_pref_*` to zero. See the [loss weight schedule](energy.md#loss).
+
+The total terms penalize errors that accumulate across sites. The atomic terms
 can detect errors that cancel in the sum. None of the terms enforces
 exact conservation. For one frame of $N$ included atoms, `loss_func`
 set to `mae` gives the following objective, where $\Delta$ denotes
@@ -60,9 +65,11 @@ Run from a fresh copy of the source `examples/` directory. This DPA4C Nano
 example checks one training frame. Use an independent system to assess
 generalization.
 
-```bash
-dp train properties/population/input.json -o population.out.json
-dp test -m population/model.ckpt-2.pt -s datasets/tio2 -n 1 -d population/check
+```{include} ../../../examples/properties/population/README.md
+---
+start-after: <!-- population -->
+end-before: <!-- /population -->
+---
 ```
 
 Each row of `population/check.population.out` contains the reference $\alpha$ and

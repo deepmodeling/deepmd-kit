@@ -13,22 +13,24 @@ from dpa_adapt import (
     DPAPredictor,
 )
 
+from .systems import (
+    write_system,
+)
+
 pytestmark = pytest.mark.usefixtures("descriptor_session")
 
 
 @pytest.fixture
 def molecules(tmp_path: Path) -> str:
     """Create a system with two distinct, correlated target series."""
-    root = tmp_path / "molecules"
-    folder = root / "set.000"
-    folder.mkdir(parents=True)
-    (root / "type.raw").write_text("0\n1\n")
-    (root / "type_map.raw").write_text("Cu\nO\n")
     rows = np.arange(50, dtype=float)
-    np.save(folder / "coord.npy", np.zeros((len(rows), 6)))
-    np.save(folder / "box.npy", np.tile(np.eye(3).ravel(), (len(rows), 1)))
-    np.save(folder / "energy.npy", rows)
-    np.save(folder / "gap.npy", 2 * rows + 1)
+    root = write_system(
+        tmp_path / "molecules",
+        elements=("Cu", "O"),
+        nframes=len(rows),
+        energy=rows,
+        gap=2 * rows + 1,
+    )
     return str(root)
 
 
@@ -45,10 +47,6 @@ def test_scalar_regression(molecules: str, tmp_path: Path) -> None:
     predictor = DPAPredictor(path)
     result = predictor.evaluate(molecules)
     np.testing.assert_allclose(result.predictions, tuner.predict(molecules).predictions)
-    np.testing.assert_allclose(
-        result.predictions,
-        DPAPredictor(path, n_committee=1).predict(molecules).predictions,
-    )
     labels = np.arange(50, dtype=float)[:, None]
     np.testing.assert_array_equal(result.labels, labels)
     errors = result.predictions - labels
@@ -83,24 +81,39 @@ def test_named_targets(kind: str, molecules: str, tmp_path: Path) -> None:
             assert metrics.rmse[key] == pytest.approx(np.sqrt(mse))
             assert metrics.r2[key] == pytest.approx(1 - mse / labels[:, index].var())
     if kind == "rf":
-        _check_disagreement(predictor, molecules, 2)
+        forests = tuner.predictor[-1].estimators_
+        features = tuner.predictor[:-1].transform(_features())
+        _check_trees(predictor, molecules, forests, features)
 
 
-def _check_disagreement(predictor: DPAPredictor, molecules: str, width: int) -> None:
-    average = predictor.predict(molecules)
+def _features() -> np.ndarray:
+    """Mean of the two atomic features from the deterministic descriptor session."""
+    return np.random.default_rng(0).random((50, 2, 8)).mean(axis=1)
+
+
+def _check_trees(
+    predictor: DPAPredictor, molecules: str, forests: list, features: np.ndarray
+) -> None:
     result = predictor.predict(molecules, return_uncertainty=True)
-    assert "uncertainty" not in average
-    np.testing.assert_allclose(result.predictions, average.predictions)
-    assert result.uncertainty.shape == result.predictions.shape == (50, width)
-    assert np.all(result.uncertainty >= 0)
+    trees = np.stack(
+        [[tree.predict(features) for tree in forest.estimators_] for forest in forests]
+    )
+    np.testing.assert_allclose(result.predictions, trees.mean(axis=1).T)
+    np.testing.assert_allclose(result.uncertainty, trees.std(axis=1).T)
     assert np.all(np.any(result.uncertainty > 0, axis=0))
 
 
 def test_tree_disagreement(molecules: str, tmp_path: Path) -> None:
     tuner = DPAFineTuner("fake.pt", predictor="rf")
     tuner.fit(molecules, target_key="energy")
-    predictor = DPAPredictor(tuner.freeze(str(tmp_path / "forest.pth")))
-    _check_disagreement(predictor, molecules, 1)
+    predictor = DPAPredictor(tuner.freeze(str(tmp_path / "forest.pth")), n_committee=3)
+    predictor.fit(molecules, target_key="energy")
+    means = np.stack([member.predict(_features()) for member in predictor.estimators_])
+    average = predictor.predict(molecules)
+    assert "uncertainty" not in average
+    np.testing.assert_allclose(average.predictions[:, 0], means.mean(axis=0))
+    features = tuner.predictor[:-1].transform(_features())
+    _check_trees(predictor, molecules, [tuner.predictor[-1]], features)
 
 
 def test_committee_disagreement(molecules: str, tmp_path: Path) -> None:
@@ -132,6 +145,11 @@ def test_committee_disagreement(molecules: str, tmp_path: Path) -> None:
     )
     predictor = DPAPredictor(str(path), n_committee=5)
     predictor.fit(molecules, target_key="energy")
-    _check_disagreement(predictor, molecules, 1)
-    spread = predictor.predict(molecules, return_uncertainty=True).uncertainty
+    members = np.stack(
+        [member.predict(_features()) for member in predictor.estimators_]
+    )
+    result = predictor.predict(molecules, return_uncertainty=True)
+    np.testing.assert_allclose(result.predictions[:, 0], members.mean(axis=0))
+    spread = members.std(axis=0)
+    np.testing.assert_allclose(result.uncertainty[:, 0], spread)
     assert predictor.uncertainty_threshold_ == pytest.approx(np.percentile(spread, 95))

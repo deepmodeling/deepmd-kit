@@ -1,97 +1,111 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <vector>
 
 #include "common.h"
 
+namespace deepmd {
+namespace detail {
+
 template <typename VT>
-void deepmd::select_map(std::vector<VT>& out,
-                        const std::vector<VT>& in,
-                        const std::vector<int>& idx_map,
-                        const int& stride,
-                        const int& nframes,
-                        const int& nall1,
-                        const int& nall2) {
-  for (std::ptrdiff_t kk = 0; kk < nframes; ++kk) {
-#ifdef DEBUG
-    assert(in.size() / stride * stride == in.size() &&
-           "in size should be multiples of stride");
-#endif
-    for (std::size_t ii = 0; ii < in.size() / stride / nframes; ++ii) {
-#ifdef DEBUG
-      assert(ii < idx_map.size() && "idx goes over the idx map size");
-      assert(idx_map[ii] < out.size() && "mapped idx goes over the out size");
-#endif
-      if (idx_map[ii] >= 0) {
-        const std::size_t to_ii = idx_map[ii];
-        for (int dd = 0; dd < stride; ++dd) {
-          out[kk * nall1 * stride + to_ii * stride + dd] =
-              in[kk * nall2 * stride + ii * stride + dd];
-        }
+void scatter_rows(typename std::vector<VT>::iterator out,
+                  typename std::vector<VT>::const_iterator in,
+                  const std::vector<int>& map,
+                  std::size_t rows,
+                  int stride,
+                  int nframes,
+                  int out_atoms,
+                  int in_atoms) {
+  for (std::ptrdiff_t frame = 0; frame < nframes; ++frame) {
+    for (std::size_t i = 0; i < rows; ++i) {
+      if (map[i] >= 0) {
+        std::copy_n(in + (frame * in_atoms + i) * stride, stride,
+                    out + (frame * out_atoms + map[i]) * stride);
       }
     }
   }
 }
 
 template <typename VT>
-void deepmd::select_map(typename std::vector<VT>::iterator out,
-                        const typename std::vector<VT>::const_iterator in,
-                        const std::vector<int>& idx_map,
-                        const int& stride,
-                        const int& nframes,
-                        const int& nall1,
-                        const int& nall2) {
-  for (std::ptrdiff_t kk = 0; kk < nframes; ++kk) {
-    for (std::size_t ii = 0; ii < idx_map.size(); ++ii) {
-      if (idx_map[ii] >= 0) {
-        const std::size_t to_ii = idx_map[ii];
-        for (int dd = 0; dd < stride; ++dd) {
-          *(out + kk * nall1 * stride + to_ii * stride + dd) =
-              *(in + kk * nall2 * stride + ii * stride + dd);
-        }
-      }
+void gather_rows(typename std::vector<VT>::iterator out,
+                 typename std::vector<VT>::const_iterator in,
+                 const std::vector<int>& map,
+                 std::size_t rows,
+                 int stride) {
+  for (std::size_t i = 0; i < rows; ++i) {
+    if (map[i] >= 0) {
+      std::copy_n(in + static_cast<std::ptrdiff_t>(map[i]) * stride, stride,
+                  out + i * stride);
     }
   }
 }
 
-// sel_map(_,_,fwd_map,_) == sel_map_inv(_,_,bkw_map,_)
+}  // namespace detail
+
 template <typename VT>
-void deepmd::select_map_inv(std::vector<VT>& out,
-                            const std::vector<VT>& in,
-                            const std::vector<int>& idx_map,
-                            const int& stride) {
-#ifdef DEBUG
-  assert(in.size() / stride * stride == in.size() &&
-         "in size should be multiples of stride");
-#endif
-  for (std::size_t ii = 0; ii < out.size() / stride; ++ii) {
-#ifdef DEBUG
-    assert(ii < idx_map.size() && "idx goes over the idx map size");
-    assert(idx_map[ii] < in.size() && "from idx goes over the in size");
-#endif
-    if (idx_map[ii] >= 0) {
-      const std::size_t from_ii = idx_map[ii];
-      for (int dd = 0; dd < stride; ++dd) {
-        out[ii * stride + dd] = in[from_ii * stride + dd];
-      }
-    }
+void select_map(std::vector<VT>& out,
+                const std::vector<VT>& in,
+                const std::vector<int>& fwd_map,
+                const int& stride,
+                const int& nframes,
+                const int& out_atoms,
+                const int& in_atoms) {
+  if (nframes == 0) {
+    return;
   }
+  const std::size_t rows = in.size() / stride / nframes;
+#ifdef DEBUG
+  assert(rows * stride * nframes == in.size());
+  assert(rows <= fwd_map.size());
+  assert(nframes == 1 || rows == static_cast<std::size_t>(in_atoms));
+  const std::size_t capacity = nframes == 1 ? out.size() / stride : out_atoms;
+  assert(capacity * stride * nframes <= out.size());
+  for (std::size_t i = 0; i < rows; ++i) {
+    assert(fwd_map[i] < 0 || static_cast<std::size_t>(fwd_map[i]) < capacity);
+  }
+#endif
+  detail::scatter_rows<VT>(out.begin(), in.begin(), fwd_map, rows, stride,
+                           nframes, out_atoms, in_atoms);
 }
 
 template <typename VT>
-void deepmd::select_map_inv(typename std::vector<VT>::iterator out,
-                            const typename std::vector<VT>::const_iterator in,
-                            const std::vector<int>& idx_map,
-                            const int& stride) {
-  for (std::size_t ii = 0; ii < idx_map.size(); ++ii) {
-    if (idx_map[ii] >= 0) {
-      const std::size_t from_ii = idx_map[ii];
-      for (int dd = 0; dd < stride; ++dd) {
-        *(out + ii * stride + dd) = *(in + from_ii * stride + dd);
-      }
-    }
-  }
+void select_map(typename std::vector<VT>::iterator out,
+                const typename std::vector<VT>::const_iterator in,
+                const std::vector<int>& fwd_map,
+                const int& stride,
+                const int& nframes,
+                const int& out_atoms,
+                const int& in_atoms) {
+  detail::scatter_rows<VT>(out, in, fwd_map, fwd_map.size(), stride, nframes,
+                           out_atoms, in_atoms);
 }
+
+template <typename VT>
+void select_map_inv(std::vector<VT>& out,
+                    const std::vector<VT>& in,
+                    const std::vector<int>& map,
+                    const int& stride) {
+  const std::size_t rows = out.size() / stride;
+#ifdef DEBUG
+  assert(in.size() % stride == 0 && rows * stride == out.size());
+  assert(rows <= map.size());
+  for (std::size_t i = 0; i < rows; ++i) {
+    assert(map[i] < 0 || static_cast<std::size_t>(map[i]) < in.size() / stride);
+  }
+#endif
+  detail::gather_rows<VT>(out.begin(), in.begin(), map, rows, stride);
+}
+
+template <typename VT>
+void select_map_inv(typename std::vector<VT>::iterator out,
+                    const typename std::vector<VT>::const_iterator in,
+                    const std::vector<int>& map,
+                    const int& stride) {
+  detail::gather_rows<VT>(out, in, map, map.size(), stride);
+}
+
+}  // namespace deepmd

@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import threading
 from typing import (
     Any,
 )
@@ -12,8 +13,7 @@ from typing import (
 import torch
 
 from deepmd.dpmodel.neighbor.region import (
-    inter2phys,
-    phys2inter,
+    normalize_coord,
 )
 from deepmd.execution.neighbor.nvalchemi.runtime import (
     input_device_context,
@@ -26,6 +26,10 @@ NV_NONPERIODIC_CELL_LIST_THRESHOLD = 4096
 # is overtaken by the O(N) ``batch_cell_list`` at a much smaller atom count;
 # switch over early regardless of periodicity.
 NV_CPU_CELL_LIST_THRESHOLD = 128
+
+# Each search thread retains one measured width, never a matrix or a historical
+# maximum. A change in batch layout invalidates the estimate before allocation.
+_previous_search = threading.local()
 
 
 def choose_nv_nlist_method(nloc: int, *, periodic: bool, device: torch.device) -> str:
@@ -57,15 +61,6 @@ def choose_nv_nlist_method(nloc: int, *, periodic: bool, device: torch.device) -
     return "batch_naive"
 
 
-def wrap_nv_coordinates(coord: torch.Tensor, cell: torch.Tensor) -> torch.Tensor:
-    """Wrap positions in the fractional coordinates used by the NV matrix search.
-
-    Both matrix decoding paths use the same round trip through the unit
-    cell. Rounding in that conversion can decide a tie at the cutoff.
-    """
-    return inter2phys(torch.remainder(phys2inter(coord, cell), 1.0), cell)
-
-
 def initial_nv_capacity(rcut: float) -> int:
     """Estimate the matrix width for an unbounded Toolkit-Ops search."""
     from nvalchemiops.neighbors.neighbor_utils import (
@@ -82,7 +77,7 @@ def batch_neighbor_matrix(
     batch_ptr: torch.Tensor,
     widest: int,
     rcut: float,
-    capacity: int,
+    capacity: int | None = None,
     *,
     with_rows: bool = False,
     shift_range: torch.Tensor | None = None,
@@ -107,6 +102,11 @@ def batch_neighbor_matrix(
 
     device = positions.device
     periodic = cell is not None
+    layout = (device, len(positions), len(batch_ptr), widest, periodic, rcut)
+    if capacity is None:
+        capacity = initial_nv_capacity(rcut)
+        if getattr(_previous_search, "layout", None) == layout:
+            capacity = max(capacity, _previous_search.width)
     method = choose_nv_nlist_method(widest, periodic=periodic, device=device)
     options: dict[str, Any] = {}
     if method == "batch_naive":
@@ -151,12 +151,16 @@ def batch_neighbor_matrix(
             else:
                 maximum = int(counts.max()) if counts.numel() else 0
             if maximum <= capacity:
+                _previous_search.layout = layout
+                _previous_search.width = maximum
                 # Cell lists can return unused shift storage for nonperiodic
                 # systems. Only the periodic search defines image shifts.
                 shifts = result[2] if periodic else None
                 return matrix, counts, shifts, rows, edge_count
-            # Grow by at least 25% to reduce repeated allocation near capacity.
-            capacity = max(maximum, (capacity * 5 + 3) // 4)
+            # Counts include overflow, so the retry needs exactly this width.
+            # Release the incomplete matrix and its shifts before reallocating.
+            capacity = maximum
+            del result, matrix, counts
 
 
 def nv_search_matrix(
@@ -182,12 +186,10 @@ def nv_search_matrix(
     start_capacity : int or None
         Initial candidate width, estimated from the cutoff if omitted.
         The search grows this width until every neighbor fits.
-    node_index : (total_atoms,) positions, in the flattened batch, of the atoms
-        to search over, frame-major and ascending. ``None`` searches every slot.
-        The search itself is ragged -- nvalchemiops takes a flat position array
-        with explicit per-frame bounds -- so restricting it to the real atoms of
-        a padded batch keeps the phantom slots out of a cost that grows with the
-        square of the frame width.
+    node_index : torch.Tensor or None
+        Indices of real atoms in the flattened batch, in ascending frame-major
+        order. Omit this argument to search every slot. Neighbor indices refer
+        to the selected atoms.
 
     Returns
     -------
@@ -204,7 +206,7 @@ def nv_search_matrix(
     cell = None
     if box is not None:
         cell = box.reshape(nf, 3, 3).to(device=device, dtype=coord.dtype)
-        coord = wrap_nv_coordinates(coord, cell)
+        coord = normalize_coord(coord, cell)
 
     positions = coord.reshape(nf * nloc, 3).detach()
     if node_index is None:
@@ -220,7 +222,6 @@ def nv_search_matrix(
         batch_ptr = torch.zeros(nf + 1, dtype=torch.int32, device=device)
         batch_ptr[1:] = torch.cumsum(counts, 0).to(torch.int32)
         widest_frame = int(counts.max()) if nf > 0 else 0
-    capacity = initial_nv_capacity(rcut) if start_capacity is None else start_capacity
     matrix, counts, shifts, _, _ = batch_neighbor_matrix(
         positions,
         cell.detach() if cell is not None else None,
@@ -228,7 +229,7 @@ def nv_search_matrix(
         batch_ptr,
         widest_frame,
         rcut,
-        capacity,
+        start_capacity,
     )
     if shifts is None:
         # A nonperiodic search has no image storage. Only active slots are
@@ -241,12 +242,12 @@ def neighbor_matrix_edges(
     neighbor_matrix: torch.Tensor,
     num_neighbors: torch.Tensor,
     shifts: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Gather flat slots, centers, sources and image shifts in matrix row order.
+    node_index: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather centers, sources and image shifts in matrix row order.
 
-    The first num_neighbors[i] columns in row i are valid. Both endpoints
-    index the flattened search batch. Only the extended-atom representation
-    needs the original slot numbers to redirect periodic neighbors.
+    The first num_neighbors[i] columns in row i are valid. If the search
+    excludes padding, lift both endpoints back onto the flat batch axis.
     """
     width = neighbor_matrix.shape[1]
     cols = torch.arange(width, dtype=torch.long, device=neighbor_matrix.device)
@@ -255,4 +256,7 @@ def neighbor_matrix_edges(
     dst = slots // width
     src = neighbor_matrix.reshape(-1).index_select(0, slots).to(torch.long)
     shift = shifts.reshape(-1, 3).index_select(0, slots)
-    return slots, dst, src, shift
+    if node_index is not None:
+        dst = node_index.index_select(0, dst)
+        src = node_index.index_select(0, src)
+    return dst, src, shift

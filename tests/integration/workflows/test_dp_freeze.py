@@ -81,41 +81,47 @@ def test_freeze_bounded(
             "graph",
         ]
     )
-    eager = DeepPot(str(bounded_checkpoint))
-    pte = DeepPot(str(bounded_pte))
-    pt2 = DeepPot(compiled)
-    params = json.loads((bounded_checkpoint.parent / "out.json").read_text())["model"]
-    assert pt2.get_type_map() == ["O", "H", "B"]
-    assert pt2.get_rcut() == model_se_e2_a["descriptor"]["rcut"]
-    # Boron is declared in the type map but absent from the training data.
-    params["info"]["observed_type"] = ["H", "O"]
-    for model in (eager, pte, pt2):
-        assert model.get_model_def_script() == params
-        metadata = model.session.metadata
-        assert metadata["lower_input_kind"] == "graph"
-        assert metadata["bounded_neighbors"] is True
-        assert metadata["graph_selection_limit"] == sum(params["descriptor"]["sel"])
-
-    types = [0, 1, 2]
-    for coords, cell in (
-        ([0.0, 0.0, 0.1, 1.0, 0.3, 0.2, 0.1, 1.9, 3.4], np.eye(3) * 5),
-        ([-1.0, -2.0, 0.5, 1.0, 0.3, -0.2, 0.1, -1.9, 3.4], None),
+    with (
+        DeepPot(str(bounded_checkpoint)) as eager,
+        DeepPot(str(bounded_pte)) as pte,
+        DeepPot(compiled) as pt2,
     ):
-        expected = eager.eval(np.array(coords), cell, types, atomic=True)
-        for frozen in (pte, pt2):
-            actual = frozen.eval(np.array(coords), cell, types, atomic=True)
-            assert [value.shape for value in actual] == [
-                (1, 1),
-                (1, 3, 3),
-                (1, 9),
-                (1, 3, 1),
-                (1, 3, 9),
-            ]
-            for observed, reference in zip(actual, expected, strict=True):
-                np.testing.assert_allclose(observed, reference, rtol=1e-10, atol=1e-10)
+        params = json.loads((bounded_checkpoint.parent / "out.json").read_text())[
+            "model"
+        ]
+        assert pt2.get_type_map() == ["O", "H", "B"]
+        assert pt2.get_rcut() == model_se_e2_a["descriptor"]["rcut"]
+        # Boron is declared in the type map but absent from the training data.
+        params["info"]["observed_type"] = ["H", "O"]
+        for model in (eager, pte, pt2):
+            assert model.get_model_def_script() == params
+            metadata = model.session.metadata
+            assert metadata["lower_input_kind"] == "graph"
+            assert metadata["bounded_neighbors"] is True
+            assert metadata["graph_selection_limit"] == sum(params["descriptor"]["sel"])
 
-    with pytest.raises(ValueError, match="does not accept spin vectors"):
-        pt2.eval(np.zeros(9), None, types, spin=np.zeros(9))
+        types = [0, 1, 2]
+        for coords, cell in (
+            ([0.0, 0.0, 0.1, 1.0, 0.3, 0.2, 0.1, 1.9, 3.4], np.eye(3) * 5),
+            ([-1.0, -2.0, 0.5, 1.0, 0.3, -0.2, 0.1, -1.9, 3.4], None),
+        ):
+            expected = eager.eval(np.array(coords), cell, types, atomic=True)
+            for frozen in (pte, pt2):
+                actual = frozen.eval(np.array(coords), cell, types, atomic=True)
+                assert [value.shape for value in actual] == [
+                    (1, 1),
+                    (1, 3, 3),
+                    (1, 9),
+                    (1, 3, 1),
+                    (1, 3, 9),
+                ]
+                for observed, reference in zip(actual, expected, strict=True):
+                    np.testing.assert_allclose(
+                        observed, reference, rtol=1e-10, atol=1e-10
+                    )
+
+        with pytest.raises(ValueError, match="does not accept spin vectors"):
+            pt2.eval(np.zeros(9), None, types, spin=np.zeros(9))
 
 
 @pytest.mark.parametrize(
@@ -134,15 +140,15 @@ def test_bounded_test_details(
     detail = tmp_path / "detail"
     main(["test", "-m", str(bounded_pte), option, str(source), "-d", str(detail)])
 
-    eager = DeepPot(str(bounded_checkpoint))
     types = np.loadtxt(root / system / "type.raw", dtype=np.int32)
     data = root / system / "set.000"
     coords = np.load(data / "coord.npy")
     cells = np.load(data / "box.npy")
-    frames = [
-        eager.eval(coord, cell, types)
-        for coord, cell in zip(coords, cells, strict=True)
-    ]
+    with DeepPot(str(bounded_checkpoint)) as eager:
+        frames = [
+            eager.eval(coord, cell, types)
+            for coord, cell in zip(coords, cells, strict=True)
+        ]
     fields = (("energy", 1), ("force", 3), ("virial", 9))
     for (name, width), predictions in zip(
         fields, zip(*frames, strict=True), strict=True
@@ -306,9 +312,9 @@ def test_dpa4_variant_default_freeze_is_multi_rank(
         keys += ("force_mag", "mask_mag")
 
     for path in (checkpoint, compiled):
-        potential = DeepPot(str(path), auto_batch_size=False)
-        assert potential.has_spin is native_spin
-        actual = potential.eval(coord, cells, atype, atomic=True, **extra)
+        with DeepPot(str(path), auto_batch_size=False) as potential:
+            assert potential.has_spin is native_spin
+            actual = potential.eval(coord, cells, atype, atomic=True, **extra)
         for key, value in zip(keys, actual, strict=True):
             np.testing.assert_allclose(
                 value,

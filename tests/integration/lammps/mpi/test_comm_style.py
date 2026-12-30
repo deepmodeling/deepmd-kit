@@ -9,6 +9,7 @@ from pathlib import (
 import pytest
 
 from ..launch import (
+    kokkos_options,
     run_lmp,
 )
 from ..models import (
@@ -106,24 +107,7 @@ run 0
             tmp_path,
             commands,
             ranks=2,
-            kokkos=[
-                "-k",
-                "on",
-                "g",
-                str(min(torch.cuda.device_count(), 2)),
-                "-sf",
-                "kk",
-                "-pk",
-                "kokkos",
-                "newton",
-                "off",
-                "neigh",
-                "full",
-                "comm",
-                "host",
-                "gpu/aware",
-                "off",
-            ],
+            kokkos=kokkos_options(min(torch.cuda.device_count(), 2)),
             timeout=180,
         )
         lines = output.splitlines()

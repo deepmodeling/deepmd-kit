@@ -3,6 +3,9 @@
 
 # Derived from https://github.com/deepmodeling/dpdata/blob/18a0ed5ebced8b1f6887038883d46f31ae9990a4/dpdata/plugins/deepmd.py#L361-L443
 # under LGPL-3.0-or-later license.
+from contextlib import (
+    ExitStack,
+)
 from typing import (
     TYPE_CHECKING,
 )
@@ -20,6 +23,17 @@ if TYPE_CHECKING:
     from deepmd.infer import (
         DeepPot,
     )
+
+
+_REQUIRED_OUTPUTS = ("energy", "force", "virial")
+_UNSUPPORTED_INPUTS = (
+    "real_atom_types",
+    "charge_spin",
+    "fparam",
+    "aparam",
+    "spin",
+    "spins",
+)
 
 
 @dpdata.driver.Driver.register("dp")
@@ -43,20 +57,39 @@ class DPDriver(dpdata.driver.Driver):
             DeepPot,
         )
 
-        self.dp = dp if isinstance(dp, DeepPot) else DeepPot(dp)
+        with ExitStack() as cleanup:
+            potential = (
+                dp if isinstance(dp, DeepPot) else cleanup.enter_context(DeepPot(dp))
+            )
+            potential.require_outputs(_REQUIRED_OUTPUTS)
+            cleanup.pop_all()
+        self.dp = potential
 
     def label(self, data: dict) -> dict:
         """Predict energies, forces and virials in the system's original order.
 
         Only the model input uses remapped atom types. The returned system
         keeps the caller's type map, frame order and atomic indices.
+
+        Raises
+        ------
+        ValueError
+            If the system supplies frame-dependent types or physical conditions
+            that the geometry-only driver cannot represent.
         """
+        for name in _UNSUPPORTED_INPUTS:
+            if data.get(name) is not None:
+                raise ValueError(
+                    "The dpdata driver requires fixed atom types and geometry only. "
+                    f"Use DeepPot.predict for systems with {name}."
+                )
         nframes, natoms = data["coords"].shape[:2]
         model_types = sort_atom_names(data.copy(), type_map=self.dp.get_type_map())
         outputs = self.dp.predict(
             coords=data["coords"],
             cells=None if data.get("nopbc", False) else data["cells"],
             atom_types=model_types["atom_types"],
+            output=_REQUIRED_OUTPUTS,
         )
         return {
             **data,

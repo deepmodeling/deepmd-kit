@@ -14,8 +14,7 @@ DEFAULT_CLAMP = 0.75
 frozen separation."""
 
 DEFAULT_SUPPORT = 3
-"""Rank, counted from the smallest, of the distinct per-frame shortest
-separation of a pair that becomes its data edge."""
+"""Number of occupied distance bins needed to set a pair data edge."""
 
 #: Descriptor options of the bridging window that the contact clamp replaced,
 #: in the spellings records carry: radii in Å, pair-relative fractions and the

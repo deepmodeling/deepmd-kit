@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <ATen/Dispatch.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/library.h>
@@ -8,17 +9,11 @@
 #include "math/gpu/nv/dual.cuh"
 #include "train/gpu/nv/tensors.cuh"
 
+#ifndef DEEPMD_ENABLE_DPA4_FP64
+#define DEEPMD_ENABLE_DPA4_FP64 0
+#endif
+
 namespace deepmd::training {
-
-template <class T>
-__device__ T component(T x) {
-  return x;
-}
-
-template <class T>
-__device__ T component(Dual<T> x) {
-  return x.d;
-}
 
 // Forward-over-reverse evaluates D(J^T g)[h] and Jh together. The seed g
 // is constant along the input tangent h.

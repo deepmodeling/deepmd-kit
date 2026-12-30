@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <ATen/ops/zeros.h>
+#include <c10/cuda/CUDAException.h>
 
 #include "jet.cuh"
-#include "long_range/gpu/nv/readout/multipole_readout.cuh"
+#include "long_range/gpu/nv/readout/vectors.cuh"
 #include "sites.h"
 
 namespace deepmd::long_range::training {

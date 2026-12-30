@@ -19,7 +19,10 @@ class GraphFeatures(NamedTuple):
     The optional Cartesian vectors have shape (N, 3, C1). The rotation
     matrix belongs to the fitting and is independent of the vector channels.
     The optional site energy has shape (N, 1) and excludes any separate
-    on-site spin energy supplied by ``onsite_spin_energy``.
+    on-site spin energy supplied by ``onsite_spin_energy``. A hybrid sums
+    each contribution separately. The atomic model adds both terms to
+    the fitted energy, subtracting each term's isolated-atom value when
+    a vacuum reference is active.
     """
 
     invariant: Array

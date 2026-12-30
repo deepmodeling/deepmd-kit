@@ -16,6 +16,7 @@ from deepmd.dpmodel.descriptor.dpa1 import (
     DescrptDPA1,
 )
 from deepmd.dpmodel.neighbor.graph import (
+    build_neighbor_graph,
     from_dense_quartet,
     graph_from_dense_quartet,
 )
@@ -54,6 +55,24 @@ def _make(
         precision=precision,
         seed=GLOBAL_SEED,
     )
+
+
+def _explicit_block(
+    descriptor: DescrptDPA1,
+    coord: np.ndarray,
+    atype: np.ndarray,
+    nlist: np.ndarray,
+) -> np.ndarray:
+    table = descriptor.type_embedding.call()
+    values = descriptor.se_atten.call(
+        nlist,
+        coord,
+        atype,
+        atype_embd_ext=table[atype],
+        mapping=None,
+        type_embedding=table,
+    )[0]
+    return values.reshape(atype.size, -1)
 
 
 class TestGraphAttentionParity:
@@ -156,19 +175,7 @@ class TestGraphAttentionParity:
         blk = dd.se_atten
         ext_coord, ext_atype, mapping, nlist = self._quartet(dd)
         tebd = dd.type_embedding.call()
-        nf, nall = ext_atype.shape
-        atype_embd_ext = np.reshape(
-            np.take(tebd, np.reshape(ext_atype, (-1,)), axis=0),
-            (nf, nall, dd.tebd_dim),
-        )
-        dense_g, *_ = blk.call(
-            nlist,
-            ext_coord,
-            ext_atype,
-            atype_embd_ext=atype_embd_ext,
-            mapping=None,
-            type_embedding=tebd,
-        )
+        dense_g = _explicit_block(dd, ext_coord, ext_atype, nlist)
         ng = from_dense_quartet(ext_coord, nlist, mapping)  # compact=True
         graph_g, _ = blk.call_graph(
             ng, np.reshape(ext_atype, (-1,)), type_embedding=tebd
@@ -177,34 +184,30 @@ class TestGraphAttentionParity:
             graph_g.reshape(dense_g.shape), dense_g, rtol=1e-12, atol=1e-12
         )
 
-    def test_block_compact_graph_smooth_clean_divergence(self) -> None:
-        """Compact smooth attention excludes the padding terms in the denominator."""
-        dd = _make(1, smooth=True)
-        blk = dd.se_atten
-        ext_coord, ext_atype, mapping, nlist = self._quartet(dd)
-        tebd = dd.type_embedding.call()
-        nf, nall = ext_atype.shape
-        atype_embd_ext = np.reshape(
-            np.take(tebd, np.reshape(ext_atype, (-1,)), axis=0),
-            (nf, nall, dd.tebd_dim),
+    def test_smooth_attention_counts_only_explicit_padding(self) -> None:
+        """One physical key contributes in both cases. Only the padded list has empty keys."""
+        coord = np.array([[[0.0, 0.0, 0.0], [1.3, 0.2, -0.1]]])
+        atype = np.array([[0, 1]])
+        neighbors = np.array([[[1], [0]]])
+        compact = _make(1, smooth=True, sel=(1,))
+        padded = _make(1, smooth=True, sel=(20,))
+        graph = build_neighbor_graph(coord, atype, None, compact.get_rcut())
+        expected = _explicit_block(compact, coord, atype, neighbors)
+        # The same seed and slot-independent statistics give identical maps.
+        # Each moment is divided by nnei before the invariant contraction.
+        actual, _ = padded.se_atten.call_graph(
+            graph, atype.ravel(), type_embedding=padded.type_embedding.call()
         )
-        dense_g, *_ = blk.call(
-            nlist,
-            ext_coord,
-            ext_atype,
-            atype_embd_ext=atype_embd_ext,
-            mapping=None,
-            type_embedding=tebd,
+        scale = padded.se_atten.nnei**2
+        np.testing.assert_allclose(actual * scale, expected, rtol=1e-12, atol=1e-12)
+        slots = np.pad(neighbors, ((0, 0), (0, 0), (0, 19)), constant_values=-1)
+        with_padding = _explicit_block(padded, coord, atype, slots)
+        static, types = graph_from_dense_quartet(coord, atype, slots, None)
+        fixed, _ = padded.se_atten.call_graph(
+            static, types, type_embedding=padded.type_embedding.call(), static_nnei=20
         )
-        ng = from_dense_quartet(ext_coord, nlist, mapping)
-        graph_g, _ = blk.call_graph(
-            ng, np.reshape(ext_atype, (-1,)), type_embedding=tebd
-        )
-        graph_g = graph_g.reshape(dense_g.shape)
-        # close (the artifact is a small denominator perturbation) ...
-        np.testing.assert_allclose(graph_g, dense_g, rtol=1e-3, atol=1e-3)
-        # ... but NOT bit-equal: the phantom-padding terms are really gone
-        assert np.max(np.abs(graph_g - dense_g)) > 1e-9
+        np.testing.assert_allclose(fixed, with_padding, rtol=1e-12, atol=1e-12)
+        assert np.max(np.abs(actual - with_padding)) > 1e-9
 
     def test_torch_block_matches_numpy(self) -> None:
         import torch
@@ -246,41 +249,25 @@ class TestGraphAttentionParity:
         assert dd.uses_graph_lower()
         self._assert_static_features(dd)
 
-
-class TestBindingSelDivergence:
-    """With a binding limit, the full graph attends over additional neighbors."""
-
-    def test_carry_all_attention_differs_at_binding_sel(self) -> None:
-        from deepmd.dpmodel.neighbor.graph import (
-            build_neighbor_graph,
+    def test_full_attention_uses_neighbors_beyond_sel(self) -> None:
+        """Every atom of this cluster has five neighbors, while sel retains two."""
+        coord = np.random.default_rng(GLOBAL_SEED).random((1, 6, 3)) * 2.0
+        atype = np.array([[0, 1, 0, 1, 1, 0]])
+        short = _make(2, dotr=True, sel=(2,))
+        full = _make(2, dotr=True, sel=(5,))
+        distance = np.linalg.norm(coord[:, :, None] - coord[:, None, :], axis=-1)
+        assert np.max(distance) < short.get_rcut()
+        neighbors = np.argsort(distance, axis=-1)[:, :, 1:]
+        graph = build_neighbor_graph(coord, atype, None, short.get_rcut())
+        actual, _ = short.se_atten.call_graph(
+            graph, atype.ravel(), type_embedding=short.type_embedding.call()
         )
-
-        rng = np.random.default_rng(GLOBAL_SEED)
-        nloc = 6
-        coord = rng.random((1, nloc, 3)) * 2.0  # dense blob => binding sel=2
-        atype = np.array([[0, 1, 0, 1, 1, 0]], dtype=np.int64)
-        dd = _make(2, dotr=True, sel=(2,))
-        ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
-            coord, atype, dd.get_rcut(), dd.get_sel(), mixed_types=True, box=None
+        expected = _explicit_block(full, coord, atype, neighbors)
+        np.testing.assert_allclose(
+            actual * short.se_atten.nnei**2,
+            expected * full.se_atten.nnei**2,
+            rtol=1e-12,
+            atol=1e-12,
         )
-        assert (nlist >= 0).all(), "fixture must be sel-binding (all slots full)"
-        tebd = dd.type_embedding.call()
-        atype_embd_ext = np.reshape(
-            np.take(tebd, np.reshape(ext_atype, (-1,)), axis=0),
-            (1, ext_atype.shape[1], dd.tebd_dim),
-        )
-        dense_g, *_ = dd.se_atten.call(
-            nlist,
-            ext_coord,
-            ext_atype,
-            atype_embd_ext=atype_embd_ext,
-            mapping=None,
-            type_embedding=tebd,
-        )
-        graph = build_neighbor_graph(coord, atype, None, dd.get_rcut())
-        graph_g, _ = dd.se_atten.call_graph(
-            graph, atype.reshape(-1), type_embedding=tebd
-        )
-        assert np.max(np.abs(graph_g.reshape(dense_g.shape) - dense_g)) > 1e-6, (
-            "carry-all attention must diverge from sel-truncated dense"
-        )
+        truncated = _explicit_block(short, coord, atype, neighbors[:, :, :2])
+        assert np.max(np.abs(actual - truncated)) > 1e-6

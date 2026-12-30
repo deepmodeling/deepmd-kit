@@ -11,11 +11,8 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
-#include <map>
 #include <memory>
 #include <optional>
-#include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -28,6 +25,8 @@
 #include "errors.h"
 #include "execution/collective.h"
 #include "execution/halo.h"
+#include "execution/request.h"
+#include "graph/tensors.h"
 #include "graph_replay.h"
 #include "local_node_extent.h"
 
@@ -40,24 +39,6 @@
 #endif
 
 namespace deepmd::runtime {
-
-/** Validate source width before wrapping caller buffers or replaying a graph.
- */
-inline void check_canonical_index(const void* source,
-                                  DP_CanonicalIndexWidth width,
-                                  std::int64_t node_count) {
-  if (width != DP_CANONICAL_INDEX32 && width != DP_CANONICAL_INDEX64) {
-    throw deepmd_exception("canonical index width must be four or eight bytes");
-  }
-  if (width == DP_CANONICAL_INDEX32 &&
-      canonical_index_width(node_count) != width) {
-    throw deepmd_exception("canonical node count requires 64-bit indices");
-  }
-  if (reinterpret_cast<std::uintptr_t>(source) % width != 0) {
-    throw deepmd_exception(
-        "canonical source must be aligned to its word width");
-  }
-}
 
 #ifndef DEEPMD_TORCH_HAS_CUDA
 // ROCm also reports the CUDA device type. Resolve borrowed buffers through
@@ -81,15 +62,9 @@ inline void synchronize_current_accelerator_stream(const int device) {
   guard.synchronizeStream(guard.getStream(target));
 }
 
-/**
- * @brief Make a caller's accelerator stream current for one scope.
- *
- * Device-resident entry points take the stream on which the caller produced
- * their inputs and will consume their outputs. While the scope lives, every
- * kernel the model launches is enqueued on that stream, so the evaluation is
- * ordered after the inputs and before the outputs' consumers without a host
- * synchronization. A null stream leaves the current stream in place.
- */
+// Make the caller's stream current for submission. Warmup and capture may
+// use a separate stream ordered with it. A null stream leaves the current
+// stream in place. On failure, drain pending work before restoring the guard.
 class CallerStreamScope {
  public:
   CallerStreamScope(void* stream, int device) {
@@ -117,20 +92,9 @@ class CallerStreamScope {
 #endif
 };
 
-/**
- * @brief Copy the results of an evaluation of ``nodes`` nodes into the
- * caller's outputs, ``results[k]`` into ``targets[k]``; both lists hold the
- * same number of tensors, at least one.
- *
- * Up to 8,192 nodes the results take one multi-tensor copy, which copies a
- * list of results of one dtype in a single kernel. That copy serves every
- * chunk of 65,536 elements with one block, so on the force of a larger graph
- * it leaves most of the device idle; a larger graph therefore copies each
- * tensor on its own, and each copy spreads over the whole device. Inside a
- * graph replay on compute capability 12.0, the outputs of a DPA4C energy
- * model take 10 us in one kernel and 6 us in separate copies at 16,384 nodes,
- * and 18 and 8 us at 100,800.
- */
+// Use a multi-tensor copy for up to 8,192 nodes. For larger graphs,
+// separate copies expose more parallel work than the 65,536-element
+// chunks of the batched copy.
 inline void copy_results(const std::vector<torch::Tensor>& targets,
                          const std::vector<torch::Tensor>& results,
                          const std::int64_t nodes) {
@@ -144,33 +108,11 @@ inline void copy_results(const std::vector<torch::Tensor>& targets,
   }
 }
 
-// A collective submission can use a halo exclusively for force return.
-// Its bindings belong to the physical exchange, not the model inputs.
-struct CanonicalSubmission {
-  const bool fold_force;
-  CanonicalRetry* const retry;
-
-  CanonicalSubmission(const DP_HaloExchange* halo,
-                      const DP_CanonicalStep* step,
-                      bool atomic_virial)
-      : fold_force(halo && CanonicalForceFold::lookup(halo)),
-        retry(halo ? CanonicalRetry::Binding::lookup(halo) : nullptr) {
-    if (fold_force && (!step || atomic_virial || !halo->collective ||
-                       !halo->plan_generation)) {
-      throw deepmd_exception(
-          "Force folding requires a collective device step without "
-          "an atomic virial");
-    }
-  }
-};
-
 // Per-model state for canonical device calls. Domain captures use a stable
 // output buffer and read the current ownership count on every replay.
 class CanonicalExecution {
  public:
-  // A fluctuating reciprocal mesh delays recapture on a single domain.
-  std::optional<std::array<std::int64_t, 3>> mesh;
-  std::int64_t mesh_calls = 0;
+  using Mesh = std::array<std::int64_t, 3>;
 
   ~CanonicalExecution() noexcept {
 #ifdef DEEPMD_TORCH_HAS_CUDA
@@ -247,8 +189,25 @@ class CanonicalExecution {
     }
   }
 
-  // Both omitted source CSR inputs use one immutable two-entry zero tensor.
-  at::Tensor source_placeholder;
+  // A changing reciprocal mesh can make recapture more expensive than
+  // eager evaluation. Distributed meshes switch only at collective epochs.
+  bool stable_mesh(const Mesh& mesh, const CanonicalRequest::Context& context) {
+    if (context.world) {
+      return context.halo != nullptr;
+    }
+    constexpr int kStableCalls = 64;
+    if (mesh_ != mesh) {
+      mesh_calls_ = mesh_ ? 0 : kStableCalls;
+      mesh_ = mesh;
+      invalidate();
+    }
+    if (mesh_calls_ < kStableCalls) {
+      ++mesh_calls_;
+      return false;
+    }
+    return true;
+  }
+
   LocalNodeExtent::Species species;
   CanonicalWorkspace workspace;
   std::int64_t replica_panel_bytes = 0;
@@ -257,44 +216,34 @@ class CanonicalExecution {
   // scratch layout. Geometry and program changes retire both graph
   // variants before an operator can replace its allocation.
   void prepare_workspace(const void* program,
-                         std::int64_t total,
-                         std::int64_t edges,
+                         const CanonicalRequest& call,
                          int device,
-                         bool exchange,
-                         const void* destination_rows,
-                         const void* vectors,
-                         std::array<std::int64_t, 3> mesh = {}) {
-    // The degree bound is part of the allocation contract. A wider
-    // producer invalidates graphs even if its edge bucket stays fixed.
-    const auto bound = CanonicalRowBound::lookup(destination_rows);
-    const auto owner = std::make_tuple(program, device, exchange);
-    // The reciprocal mesh reserves device memory before the descriptor
-    // chooses its policy. A different shape can change that budget.
-    const auto shape = std::make_tuple(rows, total, edges, mesh);
-    const bool same_capacity =
-        owner == workspace_owner_ && std::get<1>(workspace_shape_) == total &&
-        std::get<3>(workspace_shape_) == mesh && vectors == workspace_vectors_;
-    if (same_capacity && shape == workspace_shape_ &&
+                         bool replicated,
+                         const Mesh& mesh) {
+    const auto& graph = call.graph;
+    const auto* halo = call.context.halo;
+    const Layout next{
+        program,     device,     replicated || (halo && halo->nswap),
+        graph.total, mesh,       graph.edge_vec,
+        rows,        graph.edges};
+    // A wider degree bound invalidates graphs even at equal edge counts.
+    const auto bound = CanonicalRowBound::lookup(graph.destination_rows);
+    const bool retain = layout_.same_capacity(next);
+    if (retain && layout_.edges == next.edges && layout_.rows == next.rows &&
         workspace.row_bound == bound) {
       return;
     }
-    // The number of live bonds may change inside one producer allocation.
-    // A different grid or buffer needs its budget before the eager warmup.
-    workspace_vectors_ = vectors;
-    retire_workspace(same_capacity ? GraphReplay::Pool::Retain
-                                   : GraphReplay::Pool::Release);
+    retire_workspace(retain ? GraphReplay::Pool::Retain
+                            : GraphReplay::Pool::Release);
     if (workspace.storage) {
-      if (owner != workspace_owner_) {
-        workspace = {};
+      if (layout_.same_owner(next)) {
+        workspace.invalidate_layout();
       } else {
-        workspace.ready = false;
-        workspace.panel_bytes = 0;
-        workspace.replayable = true;
+        workspace = {};
       }
     }
     workspace.row_bound = bound;
-    workspace_owner_ = owner;
-    workspace_shape_ = shape;
+    layout_ = next;
   }
 
   const HaloTensors& prepare_halo(const DP_HaloExchange& plan,
@@ -354,13 +303,17 @@ class CanonicalExecution {
     return halo_.tensors();
   }
 
-  void prepare(bool independent,
-               std::int64_t local,
-               std::int64_t total,
-               void* stream,
-               const torch::TensorOptions& options,
-               bool need_energy) {
-    domain_ = independent && local < total;
+  void prepare(const CanonicalRequest& call,
+               bool long_range,
+               const torch::TensorOptions& options) {
+    const auto local = call.graph.local;
+    const auto total = call.graph.total;
+    const auto stream = call.context.stream;
+    if (total && !call.graph.source_rows && !source_placeholder_.defined()) {
+      // Both omitted source views share a stable zero tensor across replays.
+      source_placeholder_ = torch::zeros({kMinCanonicalEdges}, options);
+    }
+    domain_ = !call.context.halo && !long_range && local < total;
     rows = domain_ ? bucket_.update(local, total) : local;
     if (domain_) {
       // A changed storage extent persists until the next capacity change.
@@ -379,7 +332,8 @@ class CanonicalExecution {
       }
       // A force-only step does not allocate an energy staging buffer. Keep
       // a previous allocation live for a captured tally at the same extent.
-      if (need_energy && (!energy_.defined() || energy_.numel() != rows)) {
+      if (call.outputs.atom_energy &&
+          (!energy_.defined() || energy_.numel() != rows)) {
         if (energy_.defined()) {
           domain_graph_.invalidate();
         }
@@ -389,13 +343,39 @@ class CanonicalExecution {
     }
   }
 
-  torch::Tensor count(std::int64_t local,
-                      const torch::TensorOptions& options) const {
-    return domain_ ? count_ : torch::full({1}, local, options);
-  }
-
-  double* energy(double* output) const {
-    return domain_ ? energy_.data_ptr<double>() : output;
+  // Wrapping external storage queries the driver. Only eager execution
+  // and capture construct these views. Replays retain their addresses.
+  CanonicalGraphTensorPack wrap(const CanonicalRequest::Graph& input,
+                                const HaloTensors* exchange,
+                                const torch::TensorOptions& i64) const {
+    const auto index = i64.dtype(
+        input.width == DP_CANONICAL_INDEX32 ? torch::kInt32 : torch::kInt64);
+    const auto view = [&](const std::int64_t* data, std::int64_t size) {
+      return torch::from_blob(const_cast<std::int64_t*>(data), {size}, i64);
+    };
+    CanonicalGraphTensorPack graph;
+    graph.atype = view(input.atype, input.total);
+    graph.source =
+        torch::from_blob(const_cast<void*>(input.source), {input.edges}, index);
+    graph.edge_vec =
+        torch::from_blob(const_cast<float*>(input.edge_vec), {input.edges, 3},
+                         i64.dtype(torch::kFloat32));
+    graph.destination_row_ptr = view(input.destination_rows, input.total + 1);
+    if (input.source_rows) {
+      graph.source_row_ptr = view(input.source_rows, input.total + 1);
+      graph.source_order = view(input.source_order, input.edges);
+    } else {
+      graph.source_row_ptr = source_placeholder_;
+      graph.source_order = source_placeholder_;
+    }
+    if (exchange) {
+      graph.n_node = exchange->n_node;
+      graph.n_local = exchange->n_local;
+    } else {
+      graph.n_node = torch::full({1}, input.total, i64);
+      graph.n_local = domain_ ? count_ : torch::full({1}, input.local, i64);
+    }
+    return graph;
   }
 
   // A synchronous submission leaves no pending work. For a caller stream,
@@ -426,19 +406,15 @@ class CanonicalExecution {
   // their storage belongs to the graph pool. An ordinary pointer-output
   // call uses the same conversion rules as the host-facing API.
   void deliver(const DP_CanonicalStep* step,
-               const std::map<std::string, torch::Tensor>& output,
+               const EnergyOutputs& output,
                std::int64_t total,
-               double* atom_energy,
-               double* force,
-               double* virial,
-               double* atom_virial,
-               const HaloTensors* force_exchange,
-               double* force_mag = nullptr) const {
-    auto values = output.at("force").reshape({total, 3}).contiguous();
-    const auto it = output.find("force_mag");
-    auto magnetic = it == output.end()
-                        ? torch::Tensor()
-                        : it->second.reshape({total, 3}).contiguous();
+               const CanonicalRequest::Outputs& buffers,
+               const HaloTensors* force_exchange) const {
+    const auto& [atom_energy, force, virial, atom_virial, force_mag] = buffers;
+    auto values = output.force.reshape({total, 3}).contiguous();
+    auto magnetic = output.force_mag.defined()
+                        ? output.force_mag.reshape({total, 3}).contiguous()
+                        : torch::Tensor{};
     if (force_exchange) {
       values = values.to(torch::kFloat64);
       if (magnetic.defined()) {
@@ -469,12 +445,11 @@ class CanonicalExecution {
     }
     if (virial) {
       targets.push_back(torch::from_blob(virial, {9}, options));
-      results.push_back(output.at("virial").reshape({9}));
+      results.push_back(output.virial.reshape({9}));
     }
     if (atom_energy && rows > 0) {
       targets.push_back(torch::from_blob(energy(atom_energy), {rows}, options));
-      results.push_back(
-          output.at("atom_energy").reshape({total}).narrow(0, 0, rows));
+      results.push_back(output.atom_energy.reshape({total}).narrow(0, 0, rows));
     }
     if (targets.size() == 1) {
       targets.front().copy_(results.front());
@@ -483,30 +458,8 @@ class CanonicalExecution {
     }
     if (atom_virial) {
       torch::from_blob(atom_virial, {total, 9}, options)
-          .copy_(output.at("atom_virial").reshape({total, 9}));
+          .copy_(output.atom_virial.reshape({total, 9}));
     }
-  }
-
-  GraphReplay::Key key(double* atom_energy,
-                       const void* force,
-                       const void* virial,
-                       const void* atom_virial,
-                       const void* atype,
-                       const void* source,
-                       const void* edge_vec,
-                       const void* dst_rows,
-                       const void* src_rows,
-                       const void* src_order) const {
-    return {address_key(atom_energy ? energy(atom_energy) : nullptr),
-            address_key(force),
-            address_key(virial),
-            address_key(atom_virial),
-            address_key(atype),
-            address_key(source),
-            address_key(edge_vec),
-            address_key(dst_rows),
-            address_key(src_rows),
-            address_key(src_order)};
   }
 
   void invalidate(GraphReplay::Pool pool = GraphReplay::Pool::Release) {
@@ -527,42 +480,72 @@ class CanonicalExecution {
   }
 
   template <class Evaluate>
-  void run(GraphReplay::Key key,
-           std::int64_t total,
-           std::int64_t edges,
-           int index_width,
-           int device,
-           Evaluate&& evaluate,
-           const DP_CanonicalStep* step = nullptr,
-           const DP_HaloExchange* plan = nullptr,
-           CanonicalRetry* retry = nullptr) {
-    key.insert(key.end(),
-               {rows, total, edges, index_width, device, workspace.row_bound});
-    if (step) {
-      key.push_back(reinterpret_cast<std::intptr_t>(step->bind_stream));
-      key.push_back(reinterpret_cast<std::intptr_t>(step->fill));
-      key.push_back(reinterpret_cast<std::intptr_t>(step->consume));
-      key.insert(key.end(), step->layout, step->layout + step->layout_size);
-    }
+  void run(const CanonicalRequest& call,
+           const CanonicalSubmission& submission,
+           Evaluate&& evaluate) {
+    const auto key = replay_key(call, submission);
 #if defined(DEEPMD_TORCH_HAS_CUDA) && defined(USE_MPI)
-    if (plan && halo_.can_activate()) {
-      key.insert(key.end(),
-                 {static_cast<std::int64_t>(generation_),
-                  address_key(halo_.tensors().swaps.data_ptr()),
-                  address_key(halo_.tensors().send_nodes.data_ptr())});
-      const bool fixed = CanonicalHaloEpoch::lookup(plan) == generation_;
-      epoch_.run(key, device, step, halo_.tensors().swaps, workspace.replayable,
-                 fixed, retry, evaluate);
+    if (call.context.halo && halo_.can_activate()) {
+      epoch_.run(key, layout_.device, submission.step, halo_.tensors().swaps,
+                 workspace.replayable, submission.epoch == generation_,
+                 submission.retry, evaluate);
       return;
     }
 #endif
     (domain_ ? domain_graph_ : full_graph_)
-        .run(key, device, evaluate, replay_producer(step));
+        .run(key, layout_.device, evaluate, replay_producer(submission.step));
   }
 
   std::int64_t rows = 0;
 
  private:
+  struct Layout {
+    const void* program;
+    int device;
+    bool exchange;
+    std::int64_t total;
+    Mesh mesh;
+    const void* vectors;
+    std::int64_t rows;
+    std::int64_t edges;
+
+    bool same_owner(const Layout& other) const {
+      return program == other.program && device == other.device &&
+             exchange == other.exchange;
+    }
+
+    // Within a producer allocation the live edge count, row bucket and
+    // degree bound can vary. A changed mesh needs a fresh memory budget.
+    bool same_capacity(const Layout& other) const {
+      return same_owner(other) && total == other.total && mesh == other.mesh &&
+             vectors == other.vectors;
+    }
+  };
+
+  double* energy(double* output) const {
+    return domain_ && output ? energy_.data_ptr<double>() : output;
+  }
+
+  GraphReplay::Key replay_key(const CanonicalRequest& call,
+                              const CanonicalSubmission& submission) const {
+    auto key = call.replay_inputs(submission.step, submission.long_range);
+    key.insert(key.end(), {address_key(energy(call.outputs.atom_energy)),
+                           address_key(layout_.program), species.generation,
+                           layout_.rows, layout_.total, layout_.edges,
+                           layout_.device, workspace.row_bound});
+    if (submission.long_range) {
+      key.push_back(address_key(cell_.data_ptr()));
+      key.insert(key.end(), layout_.mesh.begin(), layout_.mesh.end());
+    }
+    if (call.context.halo) {
+      key.insert(key.end(),
+                 {submission.fold_force, static_cast<std::int64_t>(generation_),
+                  address_key(halo_.tensors().swaps.data_ptr()),
+                  address_key(halo_.tensors().send_nodes.data_ptr())});
+    }
+    return key;
+  }
+
   // Eager submissions can still be using field storage when there is no
   // graph to drain. A changed shape retires all tally variants together.
   void retire_workspace(GraphReplay::Pool pool = GraphReplay::Pool::Release) {
@@ -576,13 +559,10 @@ class CanonicalExecution {
     }
   }
 
-  const void* workspace_vectors_ = nullptr;
-  std::tuple<const void*, int, bool> workspace_owner_{};
-  std::tuple<std::int64_t,
-             std::int64_t,
-             std::int64_t,
-             std::array<std::int64_t, 3>>
-      workspace_shape_{};
+  Layout layout_{};
+  std::optional<Mesh> mesh_;
+  int mesh_calls_ = 0;
+  at::Tensor source_placeholder_;
   bool domain_ = false;
   std::int64_t domain_nodes_ = 0;
   CanonicalNodeBucket bucket_;

@@ -7,7 +7,6 @@ from __future__ import (
 )
 
 import copy
-import os
 from typing import (
     TYPE_CHECKING,
 )
@@ -26,7 +25,9 @@ from ...paths import (
     model_dir,
 )
 from .gen_common import (
+    atomic_reference,
     prepare_runtime,
+    under_lsan,
     write_expected_ref,
 )
 
@@ -70,28 +71,17 @@ def _check_system(
             np.testing.assert_allclose(
                 value, expected[key], atol=atol, rtol=rtol, err_msg=f"{label}: {key}"
             )
-        sections[label] = {
-            "expected_e": expected["atom_energy"][0, :, 0],
-            "expected_f": expected["force"][0],
-            "expected_v": expected["atom_virial"][0],
-        }
+        sections[label] = atomic_reference(
+            expected["atom_energy"], expected["force"], expected["atom_virial"]
+        )
     return sections
 
 
 def main() -> None:
+    if under_lsan():
+        raise RuntimeError("DPA4 graph export is incompatible with LeakSanitizer.")
     archive = model_dir(create=True) / "deeppot_dpa4_graph.pt2"
     reference = archive.with_suffix(".expected")
-    # LeakSanitizer can crash the AOTInductor backward kernel. A reused
-    # workspace must not expose a prior archive to the sanitizer tests.
-    if (
-        os.environ.get("DP_GEN_UNDER_SANITIZER") == "lsan"
-        or "lsan" in os.environ.get("LD_PRELOAD", "").lower()
-    ):
-        archive.unlink(missing_ok=True)
-        reference.unlink(missing_ok=True)
-        print("Skipping DPA4 graph export under LeakSanitizer.")  # noqa: T201
-        return
-
     prepare_runtime()
 
     from deepmd.execution.bindings.factory import (

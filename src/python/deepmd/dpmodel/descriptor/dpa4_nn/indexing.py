@@ -114,113 +114,48 @@ def build_gie_zonal_index(lmax: int) -> tuple[np.ndarray, np.ndarray, np.ndarray
     return node_row_index, node_zonal_m0_col_index, node_radial_l_index
 
 
-def project_D_to_m(
-    D_full: Any,
+def project_wigner(
+    matrix: Any,
     coeff_index_m: Any,
-    ebed_dim_full: int,
     cache: dict[str, Any] | None,
-    key_lmax: int,
-    key_mmax: int,
+    lmax: int,
+    mmax: int,
+    *,
+    axis: int,
 ) -> Any:
+    """Project one axis of a packed Wigner matrix into the reduced m-major layout.
+
+    Forward rotation selects rows (axis 1) of D. Inverse rotation selects
+    columns (axis 2) of its supplied transpose. Each direction has a separate
+    cache keyed by the two angular limits. Pass None to disable reuse.
+
+    For lmax=2 and mmax=1, both projections select [0, 2, 6, 1, 5, 3, 7]
+    along their respective axes and retain all nine entries of the other axis.
     """
-    Row-project block-diagonal Wigner-D to the m-major truncated layout.
-
-    Parameters
-    ----------
-    D_full
-        Block-diagonal Wigner-D with shape (E, D, D).
-    coeff_index_m
-        Indices for m-major reduced layout with shape (D_m_trunc,).
-    ebed_dim_full
-        Full SO(3) dimension D_full = (lmax+1)^2 to slice the block.
-    cache
-        Optional cache mapping (lmax, mmax) -> projected matrix.
-    key_lmax
-        lmax used to build coeff_index_m (cache key).
-    key_mmax
-        mmax used to build coeff_index_m (cache key).
-
-    Returns
-    -------
-    Array
-        Projected rotation matrix with shape (E, D_m_trunc, D).
-
-    Examples
-    --------
-    For lmax=2, mmax=1 (D=9, D_m_trunc=7), coeff_index_m selects
-    [0,2,6,1,5,3,7] in packed (l,m) order. The returned array keeps only those
-    rows of ``D_full`` while retaining all columns, so that rotating and truncating
-    is done in a single matmul: ``x_local = D_to_m @ x_global``.
-    """
-    cache_key = f"{int(key_lmax)}:{int(key_mmax)}"
-    if cache is not None:
-        cached = cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-    xp = array_api_compat.array_namespace(D_full)
-    D_block = D_full[:, :ebed_dim_full, :ebed_dim_full]
+    key = f"{lmax}:{mmax}"
+    if cache is not None and key in cache:
+        return cache[key]
+    xp = array_api_compat.array_namespace(matrix)
     index = xp_asarray_nodetach(
-        xp, coeff_index_m, device=array_api_compat.device(D_full)
+        xp, coeff_index_m, device=array_api_compat.device(matrix)
     )
-    proj = xp.take(D_block, index, axis=1)
+    size = get_so3_dim_of_lmax(lmax)
+    projection = xp.take(matrix[:, :size, :size], index, axis=axis)
     if cache is not None:
-        cache[cache_key] = proj
-    return proj
+        cache[key] = projection
+    return projection
 
 
-def project_Dt_from_m(
-    Dt_full: Any,
-    coeff_index_m: Any,
-    ebed_dim_full: int,
-    cache: dict[str, Any] | None,
-    key_lmax: int,
-    key_mmax: int,
-) -> Any:
-    """
-    Column-project block-diagonal Wigner-D^T for inverse rotation.
-
-    Parameters
-    ----------
-    Dt_full
-        Block-diagonal Wigner-D^T with shape (E, D, D).
-    coeff_index_m
-        Indices for m-major reduced layout with shape (D_m_trunc,).
-    ebed_dim_full
-        Full SO(3) dimension D_full = (lmax+1)^2 to slice the block.
-    cache
-        Optional cache mapping (lmax, mmax) -> projected matrix.
-    key_lmax
-        lmax used to build coeff_index_m (cache key).
-    key_mmax
-        mmax used to build coeff_index_m (cache key).
-
-    Returns
-    -------
-    Array
-        Projected inverse rotation matrix with shape (E, D, D_m_trunc).
-
-    Examples
-    --------
-    Continuing lmax=2, mmax=1, the projection selects the same column subset
-    [0,2,6,1,5,3,7] from ``Dt_full``. This enables inverse rotation with missing
-    coefficients implicitly zeroed: ``x_global = Dt_from_m @ x_local``.
-    """
-    cache_key = f"{int(key_lmax)}:{int(key_mmax)}"
-    if cache is not None:
-        cached = cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-    xp = array_api_compat.array_namespace(Dt_full)
-    Dt_block = Dt_full[:, :ebed_dim_full, :ebed_dim_full]
-    index = xp_asarray_nodetach(
-        xp, coeff_index_m, device=array_api_compat.device(Dt_full)
-    )
-    proj = xp.take(Dt_block, index, axis=2)
-    if cache is not None:
-        cache[cache_key] = proj
-    return proj
+def resolve_mmax(lmax: int, mmax: int | None) -> int:
+    """Resolve the retained order for a nonnegative maximum degree."""
+    if lmax < 0:
+        raise ValueError("`lmax` must be non-negative")
+    order = int(lmax if mmax is None else mmax)
+    if order < 0:
+        raise ValueError("`mmax` must be non-negative")
+    if order > lmax:
+        raise ValueError("`mmax` must be <= `lmax`")
+    return order
 
 
 def so3_packed_index(degree: int, m: int) -> int:
@@ -281,13 +216,7 @@ def build_l_major_index(lmax: int, mmax: int) -> np.ndarray:
     - Returns: [0, 1, 2, 3, 5, 6, 7]
     """
     lmax_i = int(lmax)
-    mmax_i = int(mmax)
-    if lmax_i < 0:
-        raise ValueError("`lmax` must be non-negative")
-    if mmax_i < 0:
-        raise ValueError("`mmax` must be non-negative")
-    if mmax_i > lmax_i:
-        raise ValueError("`mmax` must be <= `lmax`")
+    mmax_i = resolve_mmax(lmax_i, mmax)
 
     indices: list[int] = []
     for degree in range(lmax_i + 1):
@@ -331,13 +260,7 @@ def build_m_major_index(lmax: int, mmax: int) -> np.ndarray:
     - Returns: [0, 2, 6, 1, 5, 3, 7]
     """
     lmax_i = int(lmax)
-    mmax_i = int(mmax)
-    if lmax_i < 0:
-        raise ValueError("`lmax` must be non-negative")
-    if mmax_i < 0:
-        raise ValueError("`mmax` must be non-negative")
-    if mmax_i > lmax_i:
-        raise ValueError("`mmax` must be <= `lmax`")
+    mmax_i = resolve_mmax(lmax_i, mmax)
 
     indices: list[int] = []
     # === Step 1. m = 0 group (l = 0..lmax) ===
@@ -354,53 +277,18 @@ def build_m_major_index(lmax: int, mmax: int) -> np.ndarray:
     return np.array(indices, dtype=np.int64)
 
 
+def coefficient_layout(
+    lmax: int, mmax: int, *, m_major: bool
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return packed column indices and the degree of each selected column."""
+    columns = build_m_major_index if m_major else build_l_major_index
+    indices = columns(lmax, mmax)
+    return indices, map_degree_idx(lmax)[indices]
+
+
 def build_m_major_l_index(lmax: int, mmax: int) -> np.ndarray:
-    """
-    Build degree (l) index aligned with `build_m_major_index`.
-
-    Parameters
-    ----------
-    lmax
-        Maximum degree.
-    mmax
-        Maximum order (|m|). Must satisfy ``0 <= mmax <= lmax``.
-
-    Returns
-    -------
-    np.ndarray
-        Long array of degrees with shape (D_m_trunc,). Entry i is the degree
-        l for the i-th coefficient in the m-major layout.
-
-    Examples
-    --------
-    For lmax=2, mmax=1:
-    - m=0 group: l=0,1,2
-    - m=1 neg group: l=1,2
-    - m=1 pos group: l=1,2
-    - Returns: [0, 1, 2, 1, 2, 1, 2]
-    """
-    lmax_i = int(lmax)
-    mmax_i = int(mmax)
-    if lmax_i < 0:
-        raise ValueError("`lmax` must be non-negative")
-    if mmax_i < 0:
-        raise ValueError("`mmax` must be non-negative")
-    if mmax_i > lmax_i:
-        raise ValueError("`mmax` must be <= `lmax`")
-
-    degrees: list[int] = []
-    # === Step 1. m = 0 group ===
-    for degree in range(lmax_i + 1):
-        degrees.append(degree)
-
-    # === Step 2. m > 0 groups (neg then pos) ===
-    for m in range(1, mmax_i + 1):
-        for degree in range(m, lmax_i + 1):
-            degrees.append(degree)
-        for degree in range(m, lmax_i + 1):
-            degrees.append(degree)
-
-    return np.array(degrees, dtype=np.int64)
+    """Return the degree of each retained coefficient in m-major order."""
+    return coefficient_layout(lmax, mmax, m_major=True)[1]
 
 
 def expand_degree_axis(
@@ -463,7 +351,10 @@ def build_rotate_inv_rescale(
     degree_index: np.ndarray,
 ) -> np.ndarray:
     """
-    Build reduced-layout inverse-rotation rescale factors.
+    Return one scale factor per entry in degree_index, in the same order.
+
+    SO2Convolution applies these factors to the full packed coefficients
+    after inverse rotation.
 
     When ``mmax < lmax``, the reduced local layout keeps only ``2*mmax+1`` orders
     for each degree ``l > mmax``. The inverse rotation rescales those truncated
@@ -477,23 +368,15 @@ def build_rotate_inv_rescale(
     mmax
         Maximum order (|m|). Must satisfy ``0 <= mmax <= lmax``.
     degree_index
-        Degree index aligned with the reduced coefficient layout, typically
-        returned by ``build_m_major_l_index``.
+        Degrees in the target coefficient layout with shape (D,).
 
     Returns
     -------
     np.ndarray
-        Rescale vector with shape (D_m_trunc,), aligned with the reduced
-        coefficient layout.
+        Scale factors with shape (D,).
     """
     lmax_i = int(lmax)
-    mmax_i = int(mmax)
-    if lmax_i < 0:
-        raise ValueError("`lmax` must be non-negative")
-    if mmax_i < 0:
-        raise ValueError("`mmax` must be non-negative")
-    if mmax_i > lmax_i:
-        raise ValueError("`mmax` must be <= `lmax`")
+    mmax_i = resolve_mmax(lmax_i, mmax)
 
     degrees = np.asarray(degree_index, dtype=np.int64)
     rescale = np.ones(degrees.shape[0], dtype=np.float64)

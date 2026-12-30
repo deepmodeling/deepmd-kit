@@ -19,11 +19,10 @@ for library in "$package"/lib/*.so*; do
 done
 
 if [[ -f $package/lib/libdeepmd_runtime.so ]]; then
-	url=${PYTORCH_RUNTIME_DOWNLOAD_URL:-}
-	if [[ -z $url ]]; then
-		libtorch_root=$(<"$build/generated/libtorch-root")
-		url=$(
-			"$python" - "$libtorch_root" <<'PY'
+	libtorch_root=$(<"$build/generated/libtorch-root")
+	url=$(
+		"$python" - "$libtorch_root" "$package" <<'PY'
+import os
 import re
 import runpy
 import sys
@@ -42,32 +41,40 @@ else:
     version = ""
 
 variant = version.partition("+")[2]
-if not re.fullmatch(r"cpu|cu[0-9]+", variant):
+url = os.environ.get("PYTORCH_RUNTIME_DOWNLOAD_URL")
+if re.fullmatch(r"cpu|cu[0-9]+", variant):
+    if not url:
+        url = (
+            f"https://download.pytorch.org/libtorch/{variant}/"
+            f"libtorch-shared-with-deps-{quote(version, safe='')}.zip"
+        )
+elif not url:
     raise SystemExit(
         f"Cannot identify a CPU or CUDA LibTorch release in {root}. "
         "Set PYTORCH_RUNTIME_DOWNLOAD_URL for this build."
     )
-print(
-    f"https://download.pytorch.org/libtorch/{variant}/"
-    f"libtorch-shared-with-deps-{quote(version, safe='')}.zip"
-)
+else:
+    version = ""
+Path(sys.argv[2], "libtorch.version").write_text(version)
+print(url)
 PY
-		)
-	fi
+	)
 	printf '%s\n' "$url" >"$package/libtorch.url"
 	install -m 755 "$root/tools/release/download_libtorch.sh" "$package/"
 	cat >"$package/README.md" <<EOF_README
 # Run a model
 
-Install the matching LibTorch runtime from <$url>.
-From this directory, run the following commands.
+From the package root, download the [matching LibTorch runtime]($url) once.
+The download script accepts an optional empty destination directory.
+Run the second command from the package root in each client shell.
 
 \`\`\`sh
 ./download_libtorch.sh
 . ./libtorch_env.sh
 \`\`\`
 
-Source \`libtorch_env.sh\` in each shell that runs the client.
+If you already have the matching LibTorch version, add its \`lib\` directory to
+\`LD_LIBRARY_PATH\` in each client shell instead.
 EOF_README
 fi
 

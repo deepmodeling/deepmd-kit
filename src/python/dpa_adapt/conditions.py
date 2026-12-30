@@ -11,8 +11,10 @@ class DPAConditionError(Exception):
 
 
 class ConditionManager:
-    """Fit a StandardScaler per named condition key, then produce a
-    normalized (n, d_total) array for downstream concatenation.
+    """Standardize one scalar array per condition with one value per frame.
+
+    Output columns follow the sorted keys recorded by ``fit()``. Saving and
+    loading the manager preserves this order and each column's scale.
     """
 
     def __init__(self) -> None:

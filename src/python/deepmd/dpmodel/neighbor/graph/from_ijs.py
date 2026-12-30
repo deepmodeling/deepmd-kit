@@ -1,18 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Sparse ``(i, j, S)`` edge-list converter to :class:`NeighborGraph`.
-
-``neighbor_graph_from_ijs`` is the canonical sparse converter: it takes an
-already-built sparse edge list -- per-edge center ``i``, neighbor ``j`` (both
-indices within their own frame) and integer periodic-image shift ``S``
--- and emits a :class:`NeighborGraph` whose ``edge_vec`` is recomputed
-DIFFERENTIABLY from ``coord``/``box`` (it never trusts the builder's distance
-vectors). It is the format-conversion step shared by every O(N) search backend
-(ASE/vesin/LAMMPS): a backend searches, then hands its ``(i, j, S)`` here.
-
-Convention (matching :mod:`...graph`): ``edge_index = [src, dst]`` with
-``src = j`` (neighbor's local owner), ``dst = i`` (center), and
-``edge_vec = r_j + S @ box - r_i`` (neighbor image minus center).
-"""
+"""Convert frame-local neighbor pairs and integer image shifts to graph edges."""
 
 from __future__ import (
     annotations,
@@ -59,9 +46,7 @@ def neighbor_graph_from_ijs(
 ) -> NeighborGraph:
     """Convert a sparse ``(i, j, S)`` edge list into a :class:`NeighborGraph`.
 
-    ``edge_vec`` is recomputed from ``coord``/``box`` (NOT from any distance vector
-    the search backend may carry), so it is a differentiable function of the input
-    coordinates and follows the graph convention exactly.
+    Recompute displacements from coordinates and cells to preserve derivatives.
 
     Parameters
     ----------
@@ -83,7 +68,7 @@ def neighbor_graph_from_ijs(
         that turn a within-frame index into a node index. A batch padded to a
         common width is the special case where every entry is that width.
     layout
-        edge-axis length policy; ``None`` => dynamic (torch) with ``min_edges`` guards.
+        Edge capacity and number of guards for a dynamic edge axis.
     with_csr
         Whether to construct destination/source CSR views for a consumer that
         requires edge-grouped reductions.
@@ -127,7 +112,6 @@ def neighbor_graph_from_ijs(
         box = xp.reshape(box, (nf, 3, 3))
         box_per_edge = box if nf == 1 else xp.take(box, nframe_id, axis=0)
         S = xp.asarray(S, device=dev, dtype=box.dtype)
-        # S @ box per edge via broadcast sum (NEVER np.einsum, which breaks on torch):
         # shift[e, b] = sum_a S[e, a] * box[e, a, b]
         shift = xp.sum(S[:, :, None] * box_per_edge, axis=1)  # (E, 3)
         edge_vec = edge_vec + shift

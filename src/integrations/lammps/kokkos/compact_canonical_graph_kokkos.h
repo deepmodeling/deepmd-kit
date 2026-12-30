@@ -12,9 +12,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "canonical_nodes_kokkos.h"
@@ -26,18 +28,18 @@ namespace LAMMPS_NS {
 // and promote it to the Verlet bound if any participant rejects the fill.
 enum class CanonicalEdgeStorage { Measured, Retry, Verlet, CollectiveRetry };
 
-// Device-resident model node set and compact canonical neighbor graph.
-//
-// A ``.pt2`` artifact frozen with the compact canonical lower consumes a
-// destination-major topology over a contiguous range of model nodes, with
-// 32-bit source-node indices, float32 edge vectors and 64-bit CSR positions.
-// The source-major CSR -- a second row pointer and the permutation that
-// reorders the edge list into source order -- is built only on request, for an
-// artifact whose force assembly groups edges by source or for an evaluation
-// that wants the source-attributed per-atom virial. This component derives
-// the graph from the Kokkos device neighbor list and leaves it on the device,
-// so a pair style hands the model raw device pointers and never stages the
-// graph through the host.
+struct CanonicalGraphPlan {
+  bool source_csr = false;
+  bool pad_nodes = false;
+  bool defer_fill = false;
+  CanonicalEdgeStorage storage = CanonicalEdgeStorage::Measured;
+};
+
+// Build destination-major CSR over contiguous model nodes from the Kokkos
+// device neighbor list. Use 32-bit source indices, float32 displacements and
+// 64-bit row offsets. Add source offsets and an edge permutation for forces
+// grouped by source or per-atom virials attributed to sources. All graph
+// arrays stay on the device.
 //
 // Functions that enclose extended device lambdas are public, as CUDA requires.
 template <class DeviceType>
@@ -46,6 +48,11 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   using List = NeighListKokkos<DeviceType>;
   using Nodes = CanonicalNodesKokkos<DeviceType>;
   using EdgeStorage = CanonicalEdgeStorage;
+  static constexpr int counted_slot_bits = 16;
+  using CountedOrder = CompactCanonicalOrder<counted_slot_bits>;
+  static constexpr int neighbor_lanes = 32;
+  // The first fitting width determines both the layout and the kernel.
+  inline static constexpr int fill_widths[] = {8, 12, 16, 24};
   static constexpr auto execution_space =
       ExecutionSpaceFromDevice<DeviceType>::space;
 
@@ -56,6 +63,66 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   Nodes nodes;
   bool deferred = false;
   bool fixed_extent = false;
+
+  // The producer borrows the physical list and atom buffers for a single
+  // submission. A retained descriptor must not pin LAMMPS allocations across
+  // rebuilds. The SDK keys the graph output addresses and logical extents.
+  template <class View>
+  using Borrowed = Kokkos::View<typename View::data_type,
+                                typename View::array_layout,
+                                typename View::device_type,
+                                Kokkos::MemoryUnmanaged>;
+  using Coordinates = std::decay_t<
+      decltype(std::declval<AtomKokkos&>().k_x.template view<DeviceType>())>;
+  using AT = ArrayTypes<DeviceType>;
+  struct Fill {
+    int nall, teams, keys;
+    double position_scale;
+    float cutsq, key_scale, vector_scale;
+    bool source_csr;
+    int inum;
+    const int* centers;
+    int tail_begin, tail_end;
+    Borrowed<Coordinates> x;
+    Borrowed<typename AT::t_tagint_1d> tag;
+    Borrowed<typename AT::t_neighbors_2d> neighbors;
+    Borrowed<typename AT::t_int_1d> type, numneigh, loc2model, model2loc,
+        candidate_to_model;
+    Borrowed<Kokkos::View<int*, DeviceType>> type_map;
+    Borrowed<Kokkos::View<int* [4], Kokkos::LayoutRight, DeviceType>> packed;
+    unsigned long long *status, *ticket_counter;
+
+    void append_layout(std::vector<std::int64_t>& layout) const {
+      append(layout, x.data());
+      layout.push_back(x.stride(0));
+      layout.push_back(x.stride(1));
+      append(layout, tag.data());
+      append(layout, type.data());
+      append(layout, type_map.data());
+      append(layout, candidate_to_model.data());
+      append(layout, loc2model.data());
+      append(layout, model2loc.data());
+      append(layout, packed.data());
+      append(layout, status);
+      append(layout, ticket_counter);
+      append(layout, numneigh.data());
+      append(layout, neighbors.data());
+      layout.push_back(neighbors.stride(0));
+      layout.push_back(neighbors.stride(1));
+      append(layout, centers);
+      layout.push_back(inum);
+      layout.push_back(tail_begin);
+      layout.push_back(tail_end);
+      layout.push_back(nall);
+      layout.push_back(teams);
+      layout.push_back(keys);
+      append(layout, position_scale);
+      append(layout, cutsq);
+      append(layout, key_scale);
+      append(layout, vector_scale);
+      append(layout, source_csr);
+    }
+  };
 
   // The model sees a stable prefix of the backing arrays. The prefix holds
   // at least two rows, as the traced program requires. Between the physical
@@ -95,14 +162,12 @@ class CompactCanonicalGraphKokkos : protected Pointers {
 
   // Bond vectors retain the displacement to the original neighbor image,
   // converted to the length unit of the model.
-  int materialize(List* k_list,
+  int materialize(const List& list,
                   double cutoff,
                   double dist_unit_cvt_factor,
-                  bool source_csr,
-                  bool independent_domain = false,
-                  bool defer = false,
-                  EdgeStorage sizing = EdgeStorage::Measured,
+                  const CanonicalGraphPlan& plan,
                   const typename Nodes::Selection* subset = nullptr) {
+    const bool source_csr = plan.source_csr;
     deferred = false;
     check_capacity = false;
     fixed_extent = false;
@@ -113,7 +178,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       nodes.select(*subset);
     }
     const auto* centers = subset ? nodes.d_model2loc.data() : nullptr;
-    const int inum = subset ? nodes.owned : k_list->inum;
+    const int inum = subset ? nodes.owned : list.inum;
     const double cutsq = cutoff * cutoff;
     const double inv_dist = 1.0 / dist_unit_cvt_factor;
     const int node_count_int = nodes.total;
@@ -123,7 +188,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     // Only the model sees the extra rows; physical neighbor construction and
     // the scatter back to LAMMPS still use the exact node count.
     const std::size_t model_rows =
-        independent_domain && !source_csr && nodes.owned < nodes.total
+        plan.pad_nodes && !source_csr && nodes.owned < nodes.total
             ? node_bucket.update(node_count_int,
                                  std::numeric_limits<int>::max())
             : node_count;
@@ -134,22 +199,17 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       storage_count = 0;
       return 0;
     }
-    if (k_list->d_neighbors.extent(1) >= (1u << 16)) {
-      error->one(FLERR,
-                 "Compact canonical graph supports at most 65535 neighbor "
-                 "candidates per atom");
-    }
 
     // A CUDA warp can key up to 768 candidates. Its implicit centers must
     // be the entire local prefix unless a replica supplies its own indices.
     // Partial lists and wider rows require an explicit count and scan.
     const int keys = keys_per_lane(inum, subset != nullptr);
     if (keys) {
-      prepare_fill(k_list, nall, inum, centers, keys, cutsq, inv_dist,
+      prepare_fill(list, nall, inum, centers, keys, cutsq, inv_dist,
                    source_csr);
-      build_rows(sizing, defer && model_rows == node_count);
+      build_rows(plan.storage, plan.defer_fill && model_rows == node_count);
     } else {
-      count_and_fill(k_list, inum, centers, cutsq, inv_dist, source_csr);
+      count_and_fill(list, inum, centers, cutsq, inv_dist, source_csr);
     }
     if (model_rows > node_count) {
       const auto model_type = d_model_type;
@@ -175,14 +235,14 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   // A host tally also completes validation. Otherwise wait only through
   // the scan after the evaluation is submitted on the same stream.
   bool overflow(bool complete) {
-#if defined(KOKKOS_ENABLE_CUDA) && defined(cudaEventRecordExternal)
-    if (check_capacity) {
-      if (!complete) {
-        check_cuda(cudaEventSynchronize(validation.event));
+    if constexpr (retry_supported) {
+      if (check_capacity) {
+        if (!complete) {
+          validation.wait(error);
+        }
+        return h_edge_count() != 0;
       }
-      return h_edge_count() != 0;
     }
-#endif
     return false;
   }
 
@@ -254,44 +314,17 @@ class CompactCanonicalGraphKokkos : protected Pointers {
                     std::vector<std::int64_t>& layout) const {
     if (deferred) {
       layout.push_back(static_cast<std::int64_t>(edge_capacity));
-      auto x = atomKK->k_x.template view<DeviceType>();
-      append(layout, x.data());
-      layout.push_back(x.stride(0));
-      layout.push_back(x.stride(1));
-      append(layout, atomKK->k_tag.template view<DeviceType>().data());
-      append(layout, atomKK->k_type.template view<DeviceType>().data());
-      append(layout, nodes.d_type_map.data());
-      append(layout, nodes.d_candidate_to_model.data());
-      append(layout, nodes.d_loc2model.data());
-      append(layout, nodes.d_model2loc.data());
-      append(layout, d_packed.data());
-      append(layout, d_fill_status.data());
-      append(layout, d_fill_ticket.data());
+      fill.append_layout(layout);
       append(layout, d_fill_total.data());
       if (fill.source_csr) {
         append(layout, d_source_counts.data());
         append(layout, d_source_cursor.data());
         append(layout, d_scan.data());
         append(layout, h_edge_count.data());
-#if defined(KOKKOS_ENABLE_CUDA) && defined(cudaEventRecordExternal)
-        append(layout, validation.event);
-#endif
+        if constexpr (retry_supported) {
+          append(layout, validation.event);
+        }
       }
-      append(layout, fill.list->d_numneigh.data());
-      const auto neighbors = fill.list->d_neighbors;
-      append(layout, neighbors.data());
-      layout.push_back(neighbors.stride(0));
-      layout.push_back(neighbors.stride(1));
-      layout.push_back(fill.list->inum);
-      layout.push_back(nodes.owned);
-      layout.push_back(nodes.total);
-      layout.push_back(fill.nall);
-      layout.push_back(fill.teams);
-      layout.push_back(fill.keys);
-      append(layout, fill.position_scale);
-      append(layout, fill.cutsq);
-      append(layout, fill.key_scale);
-      append(layout, fill.vector_scale);
     }
     nodes.bind_types(step);
     step.layout = layout.data();
@@ -313,6 +346,12 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     return count + count / 256 + 64;
   }
 
+  // A source transpose adds one permutation entry to each stored edge.
+  static constexpr std::int64_t edge_storage_bytes(bool source_csr) {
+    return sizeof(std::uint32_t) + 3 * sizeof(float) +
+           (source_csr ? sizeof(std::int64_t) : 0);
+  }
+
   size_t memory_usage() const {
     return nodes.memory_usage() + compact_view_bytes(d_model_type) +
            compact_view_bytes(d_source) + compact_view_bytes(d_edge_vec) +
@@ -327,11 +366,10 @@ class CompactCanonicalGraphKokkos : protected Pointers {
            compact_view_bytes(d_source_cursor);
   }
 
-  // CUDA extended lambdas require public enclosing functions.
   // The counted fill orders each survivor by a 16-bit quantized length,
   // then the source tag and candidate slot. Its count and fill use the same
   // double-precision cutoff test, including images across periodic faces.
-  void count_and_fill(List* k_list,
+  void count_and_fill(const List& list,
                       int inum,
                       const int* centers,
                       double cutsq,
@@ -339,12 +377,19 @@ class CompactCanonicalGraphKokkos : protected Pointers {
                       bool source_csr) {
     using team_policy = Kokkos::TeamPolicy<DeviceType>;
     using member_type = typename team_policy::member_type;
-    const auto key_capacity = static_cast<int>(k_list->d_neighbors.extent(1));
-    const double key_scale = 65535.0 / cutsq;
+    const int key_capacity = nodes.candidates.longest;
+    if (key_capacity > static_cast<int>(CountedOrder::mask)) {
+      error->one(FLERR,
+                 "A mapped atom has {} neighbor candidates. This graph "
+                 "format supports up to {} slots per atom.",
+                 key_capacity, CountedOrder::mask);
+    }
+    constexpr auto levels = (1u << (32 - counted_slot_bits)) - 1u;
+    const double key_scale = static_cast<double>(levels) / cutsq;
     const int node_count_int = nodes.total;
-    auto d_numneigh = k_list->d_numneigh;
-    auto d_neighbors = k_list->d_neighbors;
-    auto d_ilist = k_list->d_ilist;
+    auto d_numneigh = list.d_numneigh;
+    auto d_neighbors = list.d_neighbors;
+    auto d_ilist = list.d_ilist;
     auto loc2model = nodes.d_loc2model;
     auto candidate_to_model = nodes.d_candidate_to_model;
     auto model2loc = nodes.d_model2loc;
@@ -383,15 +428,9 @@ class CompactCanonicalGraphKokkos : protected Pointers {
           const int jnum = d_numneigh(i);
           std::int64_t count = 0;
           for (int jj = 0; jj < jnum; ++jj) {
-            const int j = d_neighbors(i, jj) & NEIGHMASK;
-            const int mj = candidate_to_model(j);
-            if (mj < 0) {
-              continue;
-            }
-            const double dx = x(j, 0) - xi;
-            const double dy = x(j, 1) - yi;
-            const double dz = x(j, 2) - zi;
-            if (dx * dx + dy * dy + dz * dz < cutsq) {
+            ModelNeighborBond bond{};
+            if (bond.select(d_neighbors(i, jj), candidate_to_model, x, xi, yi,
+                            zi, cutsq)) {
               ++count;
             }
           }
@@ -416,7 +455,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     // === Fill from team scratch ===
     auto source = d_source;
     auto edge_vec = d_edge_vec;
-    using Order = CompactCanonicalOrder<16>;
+    using Order = CountedOrder;
     using Key = typename Order::Key;
     using key_scratch =
         Kokkos::View<Key*, typename DeviceType::scratch_memory_space,
@@ -456,19 +495,13 @@ class CompactCanonicalGraphKokkos : protected Pointers {
           for (int base = 0; base < jnum; base += neighbor_lanes) {
             const int jj = base + lane;
             Key key = Order::make(kRejected, 0);
-            if (jj < jnum) {
-              const int j = d_neighbors(i, jj) & NEIGHMASK;
-              if (candidate_to_model(j) >= 0) {
-                const double dx = x(j, 0) - xi;
-                const double dy = x(j, 1) - yi;
-                const double dz = x(j, 2) - zi;
-                const double length2 = dx * dx + dy * dy + dz * dz;
-                if (length2 < cutsq) {
-                  const auto level =
-                      static_cast<std::uint32_t>(length2 * key_scale);
-                  key = Order::make((level << 16) | jj, tag(j));
-                }
-              }
+            ModelNeighborBond bond{};
+            if (jj < jnum && bond.select(d_neighbors(i, jj), candidate_to_model,
+                                         x, xi, yi, zi, cutsq)) {
+              const auto level =
+                  static_cast<std::uint32_t>(bond.length2 * key_scale);
+              key = Order::make((level << counted_slot_bits) | jj,
+                                tag(bond.atom));
             }
             lane_key(lane) = key;
             team.team_barrier();
@@ -532,54 +565,44 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   // for this submission, including capture and overflow retries.
   void launch_rows() {
     const auto space = step_space();
-    const int nall = fill.nall;
-    const int teams = fill.teams;
-    const double position_scale = fill.position_scale;
-    const bool source_csr = fill.source_csr;
-    auto x = atomKK->k_x.template view<DeviceType>();
-    auto candidate_to_model = nodes.d_candidate_to_model;
-    auto packed = d_packed;
-    auto status = d_fill_status;
-    auto ticket = d_fill_ticket;
-    auto counts = d_source_counts;
-    const int row_count = nodes.total;
+    const auto input = fill;
+    const auto counts = d_source_counts;
     // Packing initializes the scan before each fill attempt, including a
     // retry after growing edge storage. Every block owns at least one
     // center, so the atom axis covers every active status word.
     Kokkos::parallel_for(
         "compact_canonical:pack",
-        Kokkos::RangePolicy<DeviceType>(space, 0, nall),
+        Kokkos::RangePolicy<DeviceType>(space, 0, input.nall),
         KOKKOS_LAMBDA(const int a) {
           for (int d = 0; d < 3; ++d) {
-            packed(a, d) = static_cast<int>(
+            input.packed(a, d) = static_cast<int>(
                 static_cast<std::uint32_t>(static_cast<std::int64_t>(
-                    Kokkos::nearbyint(x(a, d) * position_scale))));
+                    Kokkos::nearbyint(input.x(a, d) * input.position_scale))));
           }
-          packed(a, 3) = candidate_to_model(a);
-          if (source_csr && a < row_count) {
+          input.packed(a, 3) = input.candidate_to_model(a);
+          if (input.source_csr && a < input.tail_end) {
             counts(a) = 0;
           }
-          if (a < teams) {
-            status(a) = 0ull;
+          if (a < input.teams) {
+            input.status[a] = 0ull;
           }
           if (a == 0) {
-            ticket(0) = 0ull;
+            *input.ticket_counter = 0ull;
           }
         });
-    switch (fill.keys) {
-      case 8:
-        fill_rows<8>(space);
-        break;
-      case 12:
-        fill_rows<12>(space);
-        break;
-      case 16:
-        fill_rows<16>(space);
-        break;
-      case 24:
-        fill_rows<24>(space);
-        break;
+    dispatch_rows<0>(space);
+  }
+
+  template <std::size_t I>
+  void dispatch_rows(const Space& space) {
+    constexpr int width = fill_widths[I];
+    if constexpr (I + 1 < std::size(fill_widths)) {
+      if (fill.keys != width) {
+        dispatch_rows<I + 1>(space);
+        return;
+      }
     }
+    fill_rows<width>(space);
   }
 
   // Keys per lane fix the shared-memory footprint and occupancy target.
@@ -588,47 +611,26 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   // tag tie-break sort from inflating the register budget of every row.
   template <int K>
   void fill_rows(const Space& space) {
-    static_assert(K * neighbor_lanes <= (1 << kCompactCanonicalSlotBits<K>));
+    static_assert(K * neighbor_lanes <= (1 << compact_canonical_slot_bits(K)));
     constexpr int blocks = K <= 12 ? 4 : K == 16 ? 3 : 2;
     constexpr int threads = fill_warps * neighbor_lanes;
     using Policy =
         Kokkos::TeamPolicy<DeviceType, Kokkos::LaunchBounds<threads, blocks>>;
     const Policy policy(space, fill.teams, threads);
-    const auto* list = fill.list;
-    const float cutsq = fill.cutsq;
-    const float key_scale = fill.key_scale;
-    const float vector_scale = fill.vector_scale;
-    const bool source_csr = fill.source_csr;
-    const int inum = fill.inum;
-    const int* centers = fill.centers;
-    const int tail_begin = nodes.owned;
-    const int tail_end = nodes.total;
-    const auto capacity = static_cast<std::int64_t>(edge_capacity);
-    auto numneigh = list->d_numneigh;
-    auto neighbors = list->d_neighbors;
-    auto loc2model = nodes.d_loc2model;
-    auto model2loc = nodes.d_model2loc;
-    auto tag = atomKK->k_tag.template view<DeviceType>();
-    auto type = atomKK->k_type.template view<DeviceType>();
-    auto packed = d_packed;
-    auto type_map = nodes.d_type_map;
-    auto model_type = d_model_type;
-    auto destination_row_ptr = d_destination_row_ptr;
-    auto source = d_source;
-    auto edge_vec = d_edge_vec;
-    auto source_counts = d_source_counts;
-    auto* ticket_counter = d_fill_ticket.data();
-    auto* status = d_fill_status.data();
-    auto* fill_total = d_fill_total.data();
+    const auto input = fill;
+    const CompactCanonicalOutput<DeviceType> output{
+        static_cast<std::int64_t>(edge_capacity),
+        d_fill_total.data(),
+        d_model_type,
+        d_destination_row_ptr,
+        d_source,
+        d_edge_vec,
+        d_source_counts};
     Kokkos::parallel_for(
         "compact_canonical:fill", policy,
         KOKKOS_LAMBDA(const typename Policy::member_type& team) {
-          compact_canonical_fill_row<K, fill_warps>(
-              team.team_rank(), ticket_counter, status, inum, centers,
-              tail_begin, tail_end, capacity, fill_total, cutsq, key_scale,
-              vector_scale, numneigh, neighbors, loc2model, model2loc, tag,
-              packed, type, type_map, model_type, destination_row_ptr, source,
-              edge_vec, source_csr, source_counts);
+          compact_canonical_fill_row<K, fill_warps>(team.team_rank(), input,
+                                                    output);
         });
   }
 
@@ -667,23 +669,11 @@ class CompactCanonicalGraphKokkos : protected Pointers {
             cursor(node) = source(node);
           }
         });
-#if defined(KOKKOS_ENABLE_CUDA) && defined(cudaEventRecordExternal)
-    if constexpr (std::is_same_v<Space, Kokkos::Cuda>) {
+    if constexpr (retry_supported) {
       if (check_capacity) {
-        // Only active capture can insert an external event node for the
-        // host to wait on after each replay. Warmup records an ordinary event.
-        const auto stream = space.cuda_stream();
-        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-        if (stream_bound) {
-          check_cuda(cudaStreamIsCapturing(stream, &status));
-        }
-        check_cuda(cudaEventRecordWithFlags(
-            validation.event, stream,
-            status == cudaStreamCaptureStatusActive ? cudaEventRecordExternal
-                                                    : cudaEventRecordDefault));
+        validation.record(error, space.cuda_stream(), stream_bound);
       }
     }
-#endif
   }
 
   void finish_rows(bool source_csr) {
@@ -705,9 +695,11 @@ class CompactCanonicalGraphKokkos : protected Pointers {
 #if defined(KOKKOS_ENABLE_CUDA)
     if constexpr (std::is_same_v<Space, Kokkos::Cuda>) {
       auto bytes = d_scan.extent(0);
-      check_cuda(cub::DeviceScan::ExclusiveSum(
-          d_scan.data(), bytes, source_counts.data(), source_row_ptr.data(),
-          node_count_int, space.cuda_stream()));
+      check_cuda(
+          error, "Scanning source counts",
+          cub::DeviceScan::ExclusiveSum(
+              d_scan.data(), bytes, source_counts.data(), source_row_ptr.data(),
+              node_count_int, space.cuda_stream()));
       workers = std::min<std::int64_t>(
           workers, 8 * 256 * space.cuda_device_prop().multiProcessorCount);
     } else
@@ -789,21 +781,17 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   }
 
  private:
-  static constexpr int neighbor_lanes = 32;
   // Eight adjacent centers share a 32-byte neighbor-list sector.
   static constexpr int fill_warps = 8;
   static constexpr int stable_steps = 128;
   // Shortest edge axis the traced program accepts.
   static constexpr std::int64_t min_storage_edges = 2;
-  // Bytes of edge storage per edge: one source index and one bond vector.
-  static constexpr std::uint64_t edge_storage_bytes =
-      sizeof(std::uint32_t) + 3 * sizeof(float);
 
   int keys_per_lane(int inum, bool subset) const {
 #if defined(KOKKOS_ENABLE_CUDA)
     if constexpr (std::is_same_v<Space, Kokkos::Cuda>) {
       if (inum > 0 && (subset || inum == atom->nlocal)) {
-        for (int keys : {8, 12, 16, 24}) {
+        for (int keys : fill_widths) {
           if (nodes.candidates.longest <= keys * neighbor_lanes) {
             return keys;
           }
@@ -839,7 +827,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   // cutoffs makes the wrapped difference exact for all candidate pairs.
   // The displacement error from rounding both coordinates is at most one
   // step, about 1.5e-8 length units for a neighbor cutoff of eight.
-  void prepare_fill(List* k_list,
+  void prepare_fill(const List& list,
                     int nall,
                     int inum,
                     const int* centers,
@@ -849,8 +837,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
                     bool source_csr) {
     // Squared lengths quantize to the key bits above the slot: 23 or 22 bits
     // in the single-pass fill and 16 bits in the team fill.
-    const int fill_slot_bits = fill_keys <= 16 ? kCompactCanonicalSlotBits<16>
-                                               : kCompactCanonicalSlotBits<24>;
+    const int fill_slot_bits = compact_canonical_slot_bits(fill_keys);
     const double fill_key_levels =
         static_cast<double>((1u << (32 - fill_slot_bits)) - 1u);
     const int position_bits =
@@ -878,9 +865,30 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       d_fill_ticket = Kokkos::View<unsigned long long*, DeviceType>(
           "compact_canonical:fill_ticket", 1);
     }
-    fill = {k_list,         nall,       teams,          fill_keys,
-            position_scale, fill_cutsq, fill_key_scale, vector_scale,
-            source_csr,     inum,       centers};
+    fill.nall = nall;
+    fill.teams = teams;
+    fill.keys = fill_keys;
+    fill.position_scale = position_scale;
+    fill.cutsq = fill_cutsq;
+    fill.key_scale = fill_key_scale;
+    fill.vector_scale = vector_scale;
+    fill.source_csr = source_csr;
+    fill.inum = inum;
+    fill.centers = centers;
+    fill.tail_begin = nodes.owned;
+    fill.tail_end = nodes.total;
+    fill.x = atomKK->k_x.template view<DeviceType>();
+    fill.tag = atomKK->k_tag.template view<DeviceType>();
+    fill.type = atomKK->k_type.template view<DeviceType>();
+    fill.neighbors = list.d_neighbors;
+    fill.numneigh = list.d_numneigh;
+    fill.type_map = nodes.d_type_map;
+    fill.loc2model = nodes.d_loc2model;
+    fill.model2loc = nodes.d_model2loc;
+    fill.candidate_to_model = nodes.d_candidate_to_model;
+    fill.packed = d_packed;
+    fill.status = d_fill_status.data();
+    fill.ticket_counter = d_fill_ticket.data();
   }
 
   // The initial sizing and launch share the same replay policy. The
@@ -891,18 +899,15 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     // Filtering a full neighbor list never increases the number of
     // candidates. A fixed extent keeps both CSR addresses and the graph
     // replay key stable even when bonds move through the cutoff.
-    const auto bytes =
-        edge_storage_bytes + (source_csr ? sizeof(std::int64_t) : 0);
+    const auto bytes = edge_storage_bytes(source_csr);
     fixed_extent = (!source_csr || sizing == EdgeStorage::Verlet ||
                     sizing == EdgeStorage::CollectiveRetry) &&
                    static_cast<std::uint64_t>(list_bound) <=
                        bounded_storage_bytes() / bytes;
-    bool compact = false;
-    bool collective = false;
-#if defined(KOKKOS_ENABLE_CUDA) && defined(cudaEventRecordExternal)
-    compact = source_csr && sizing == EdgeStorage::Retry && storage_count > 0;
-    collective = fixed_extent && sizing == EdgeStorage::CollectiveRetry;
-#endif
+    const bool compact = retry_supported && source_csr &&
+                         sizing == EdgeStorage::Retry && storage_count > 0;
+    const bool collective = retry_supported && fixed_extent &&
+                            sizing == EdgeStorage::CollectiveRetry;
     const bool measure = collective && (nodes.refreshed || !storage_count);
     if ((fixed_extent && !collective) ||
         (compact && list_bound < storage_count)) {
@@ -938,17 +943,14 @@ class CompactCanonicalGraphKokkos : protected Pointers {
         }
       }
     }
-#if defined(KOKKOS_ENABLE_CUDA) && defined(cudaEventRecordExternal)
-    check_capacity = (compact || collective) && list_bound > storage_count;
-    if (check_capacity) {
-      if (!validation.event) {
-        check_cuda(cudaEventCreateWithFlags(&validation.event,
-                                            cudaEventDisableTiming));
+    if constexpr (retry_supported) {
+      check_capacity = (compact || collective) && list_bound > storage_count;
+      if (check_capacity) {
+        validation.prepare(error);
+        // A measured resize and an overflow share this pinned scalar.
+        h_edge_count() = 0;
       }
-      // A measured resize and an overflow share this pinned scalar.
-      h_edge_count() = 0;
     }
-#endif
   }
 
   // Scan scratch must outlive both the recording stream and its replays.
@@ -966,9 +968,11 @@ class CompactCanonicalGraphKokkos : protected Pointers {
         return;
       }
       std::size_t bytes = 0;
-      check_cuda(cub::DeviceScan::ExclusiveSum(
-          nullptr, bytes, d_source_counts.data(), d_source_row_ptr.data(),
-          nodes.total, Space().cuda_stream()));
+      check_cuda(
+          error, "Sizing the source scan",
+          cub::DeviceScan::ExclusiveSum(nullptr, bytes, d_source_counts.data(),
+                                        d_source_row_ptr.data(), nodes.total,
+                                        Space().cuda_stream()));
       if (d_scan.extent(0) < bytes) {
         d_scan = Kokkos::View<unsigned char*, DeviceType>(
             Kokkos::view_alloc(Kokkos::WithoutInitializing,
@@ -981,15 +985,23 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   }
 
 #if defined(KOKKOS_ENABLE_CUDA)
-  void check_cuda(cudaError_t status) {
+  static void check_cuda(Error* error,
+                         const char* operation,
+                         cudaError_t status) {
     if (status != cudaSuccess) {
-      error->one(FLERR, "Compact canonical graph failed with CUDA error {}",
-                 cudaGetErrorString(status));
+      error->one(FLERR,
+                 "{} failed while building the DeePMD neighbor graph. "
+                 "CUDA reported {}.",
+                 operation, cudaGetErrorString(status));
     }
   }
-#if defined(cudaEventRecordExternal)
+#endif
+
   struct Validation {
+#if defined(KOKKOS_ENABLE_CUDA) && defined(cudaEventRecordExternal)
+    static constexpr bool supported = std::is_same_v<Space, Kokkos::Cuda>;
     cudaEvent_t event = nullptr;
+
     Validation() = default;
     Validation(const Validation&) = delete;
     Validation& operator=(const Validation&) = delete;
@@ -998,17 +1010,44 @@ class CompactCanonicalGraphKokkos : protected Pointers {
         cudaEventDestroy(event);
       }
     }
-  } validation;
-#endif
-#endif
 
-  // Largest edge storage sized by the candidate total rather than by the
-  // edge count read back after the fill: 1/64 of the device memory. The
-  // readback holds the host until the fill ends, so the device idles while
-  // the host launches the model, about 25 us per step on compute capability
-  // 12.0, which is 1% of the step of a system of 150,000 atoms of the
-  // smallest grade at a neighbor skin of 1 Å; the candidate storage of such a
-  // system takes 0.7 GB, 0.3 GB more than storage sized by its edges.
+    void prepare(Error* error) {
+      if (!event) {
+        check_cuda(error, "Creating the capacity validation event",
+                   cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+      }
+    }
+
+    void record(Error* error, cudaStream_t stream, bool stream_bound) {
+      // Capture inserts an external event node for the host to wait on
+      // after each replay. Warmup records an ordinary stream event.
+      cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+      if (stream_bound) {
+        check_cuda(error, "Checking stream capture",
+                   cudaStreamIsCapturing(stream, &status));
+      }
+      const auto flags = status == cudaStreamCaptureStatusActive
+                             ? cudaEventRecordExternal
+                             : cudaEventRecordDefault;
+      check_cuda(error, "Recording the capacity validation event",
+                 cudaEventRecordWithFlags(event, stream, flags));
+    }
+
+    void wait(Error* error) {
+      check_cuda(error, "Waiting for edge capacity validation",
+                 cudaEventSynchronize(event));
+    }
+#else
+    static constexpr bool supported = false;
+#endif
+  } validation;
+
+ public:
+  static constexpr bool retry_supported = Validation::supported;
+
+ private:
+  // Reserve the candidate bound only when it fits within 1/64 of device
+  // memory. This avoids reading the edge count back before model submission.
   std::uint64_t bounded_storage_bytes() const {
 #if defined(KOKKOS_ENABLE_CUDA)
     if constexpr (std::is_same_v<typename DeviceType::execution_space,
@@ -1073,15 +1112,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
 
   std::optional<Space> bound_space;
   bool stream_bound = false;
-  struct Fill {
-    NeighListKokkos<DeviceType>* list;
-    int nall, teams, keys;
-    double position_scale;
-    float cutsq, key_scale, vector_scale;
-    bool source_csr;
-    int inum;
-    const int* centers;
-  } fill{};
+  Fill fill{};
 
   bool check_capacity = false;
   int scan_nodes = 0;

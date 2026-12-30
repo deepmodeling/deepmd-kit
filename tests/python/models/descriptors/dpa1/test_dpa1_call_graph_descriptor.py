@@ -24,7 +24,7 @@ def _assert_ranked_features(
     coord: np.ndarray,
     atype: np.ndarray,
     box: np.ndarray | None = None,
-) -> None:
+) -> tuple[np.ndarray, np.ndarray]:
     """Compare selected edges and vacant slots against the explicit neighbor list."""
     ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
         coord, atype, dd.get_rcut(), dd.get_sel(), mixed_types=True, box=box
@@ -66,6 +66,8 @@ def _assert_ranked_features(
         equal_nan=False,
     )
 
+    return features.invariant, features.rot_mat
+
 
 class TestDpa1DescriptorCallGraph:
     def _make(self, sel: list[int], exclude_types: list | None = None) -> DescrptDPA1:
@@ -95,7 +97,18 @@ class TestDpa1DescriptorCallGraph:
         """Check truncated, padded and pair-excluded rows."""
         dd = self._make(sel, exclude_types)
         assert dd.uses_graph_lower()
-        _assert_ranked_features(dd, self.coord, self.atype)
+        ranked = _assert_ranked_features(dd, self.coord, self.atype)
+        if sel == [30] and not exclude_types:
+            graph = build_neighbor_graph(self.coord, self.atype, None, dd.get_rcut())
+            features = dd.call_graph(graph, self.atype.reshape(-1))
+            assert features.invariant.shape == (self.atype.size, dd.get_dim_out())
+            assert features.rot_mat.shape == (self.atype.size, dd.get_dim_emb(), 3)
+            for actual, expected in zip(features[:2], ranked, strict=True):
+                np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+            table = dd.graph_type_embedding_table().copy()
+            table[0] += 0.5
+            changed = dd.call_graph(graph, self.atype.reshape(-1), type_embedding=table)
+            assert not np.allclose(changed.invariant, features.invariant)
 
     def test_periodic_mapping_and_slot_statistics(self) -> None:
         """Periodic owners preserve types and explicit lists ignore the mapping.
@@ -112,14 +125,6 @@ class TestDpa1DescriptorCallGraph:
         box = np.eye(3, dtype=np.float64)[None] * 6.0
         _assert_ranked_features(dd, self.coord, self.atype, box)
 
-    def test_call_graph_returns_flat_node_axis(self) -> None:
-        """Full neighborhoods return one feature and rotation per local atom."""
-        dd = self._make([30])
-        graph = build_neighbor_graph(self.coord, self.atype, None, dd.get_rcut())
-        features = dd.call_graph(graph, self.atype.reshape(-1))
-        assert features.invariant.shape == (self.atype.size, dd.get_dim_out())
-        assert features.rot_mat.shape == (self.atype.size, dd.get_dim_emb(), 3)
-
 
 class TestDpa1StripRouting:
     """Strip embeddings support both full and ranked neighborhoods."""
@@ -129,7 +134,14 @@ class TestDpa1StripRouting:
         self.coord = rng.normal(size=(1, 4, 3)) * 1.5
         self.atype = np.array([[0, 1, 0, 1]], dtype=np.int64)
 
-    def _make(self, type_one_side: bool, smooth: bool, attn_layer: int) -> DescrptDPA1:
+    def _make(
+        self,
+        type_one_side: bool,
+        smooth: bool,
+        attn_layer: int,
+        *,
+        excluded: bool = False,
+    ) -> DescrptDPA1:
         return DescrptDPA1(
             rcut=4.0,
             rcut_smth=0.5,
@@ -139,31 +151,37 @@ class TestDpa1StripRouting:
             axis_neuron=2,
             neuron=[6, 12],
             tebd_input_mode="strip",
+            exclude_types=[(0, 1)] if excluded else [],
             type_one_side=type_one_side,
             smooth_type_embedding=smooth,
             resnet_dt=False,
             seed=7,
         )
 
-    def test_compressed_strip_neighborhoods(self) -> None:
-        """Precomputed gates apply to both full and ranked neighborhoods."""
-        dd = self._make(type_one_side=False, smooth=True, attn_layer=2)
+    @pytest.mark.parametrize("excluded", [False, True])
+    def test_compressed_strip_neighborhoods(self, excluded: bool) -> None:
+        """Compare each neighborhood with its own uncompressed calculation."""
+        dd = self._make(
+            type_one_side=False, smooth=True, attn_layer=2, excluded=excluded
+        )
         assert dd.uses_graph_lower()
+        graph = build_neighbor_graph(self.coord, self.atype, None, dd.get_rcut())
+        types = self.atype.reshape(-1)
+        full = dd.call_graph(graph, types)
+        ranked = _assert_ranked_features(dd, self.coord, self.atype)
         with pytest.warns(UserWarning, match="only type embedding is compressed"):
             dd.enable_compression(0.5)
         assert dd.uses_graph_lower()
-        _assert_ranked_features(dd, self.coord, self.atype)
-        dd_excl = DescrptDPA1(
-            rcut=4.0,
-            rcut_smth=0.5,
-            sel=[20],
-            ntypes=2,
-            attn_layer=2,
-            tebd_input_mode="strip",
-            exclude_types=[(0, 1)],
-            resnet_dt=False,
-        )
-        assert dd_excl.uses_graph_lower()
+        compressed_full = dd.call_graph(graph, types)
+        compressed_ranked = _assert_ranked_features(dd, self.coord, self.atype)
+        for actual, expected in zip(
+            (*compressed_full[:2], *compressed_ranked),
+            (*full[:2], *ranked),
+            strict=True,
+        ):
+            np.testing.assert_allclose(
+                actual, expected, rtol=1e-12, atol=1e-12, equal_nan=False
+            )
 
     @pytest.mark.parametrize(
         "type_one_side,smooth,attn_layer",

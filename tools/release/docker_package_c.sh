@@ -23,7 +23,7 @@ docker run --rm -i -v "$root:/project" -w /project \
 	-e DP_VARIANT="${DP_VARIANT:-cuda}" \
 	-e PACKAGE_C_RUNTIME_DEPENDENCY_PRE_EXCLUDE_REGEXES \
 	-e PACKAGE_C_RUNTIME_DEPENDENCY_POST_EXCLUDE_REGEXES \
-	-e PYTORCH_DEPENDENCY_GROUP="${PYTORCH_DEPENDENCY_GROUP:-pin_pytorch_cpu}" \
+	-e PYTORCH_DEPENDENCY_GROUP="${PYTORCH_DEPENDENCY_GROUP:-pin_pytorch}" \
 	-e PYTORCH_TORCH_BACKEND="${PYTORCH_TORCH_BACKEND:-cpu}" \
 	-e PYTORCH_RUNTIME_DOWNLOAD_URL -e PYTHON_BIN \
 	"$image" /bin/bash -ls -- "$1" <<'CONTAINER'
@@ -76,18 +76,12 @@ if (( ${#torch[@]} == 0 )); then
     exit 0
 fi
 
-# The Python exporter and the native client must use the packaged operators.
-sh -n "$package/download_libtorch.sh"
+# Export with the packaged operators and the Python distribution's LibTorch.
 DP_ENABLE_PYTORCH=0 install_packages "${torch[@]}" .
 model="$PWD/tests/cases/deployment/inputs/deeppot_sea.yaml"
 torch_dirs=$("$PYTHON_BIN" tools/build/torch_library_path.py)
 cd "$work"
-export LD_LIBRARY_PATH="$package/lib:$torch_dirs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-ldd "$package/lib/libdeepmd_runtime.so" "$package/lib/libdeepmd_op_pt.so" | tee runtime.ldd
-if grep -q "not found" runtime.ldd; then
-    exit 1
-fi
-"$PYTHON_BIN" - "$model" <<'PY'
+LD_LIBRARY_PATH="$package/lib:$torch_dirs" "$PYTHON_BIN" - "$model" <<'PY'
 import sys
 from pathlib import Path
 
@@ -100,5 +94,15 @@ from deepmd.export.serialization import deserialize_to_file
 
 deserialize_to_file("model.pt2", load_dp_model(sys.argv[1]), do_atomic_virial=True)
 PY
+
+# Run the client with the runtime supplied by the archive's installer.
+"$package/download_libtorch.sh"
+export LD_LIBRARY_PATH="$package/lib"
+. "$package/libtorch_env.sh"
+ldd -r "$package/lib/libdeepmd_runtime.so" "$package/lib/libdeepmd_op_pt.so" | tee runtime.ldd
+if grep -Eq "not found|undefined symbol" runtime.ldd; then
+    exit 1
+fi
+grep -Fq "$package/libtorch/lib/libtorch_cpu.so" runtime.ldd
 ./infer_water model.pt2
 CONTAINER

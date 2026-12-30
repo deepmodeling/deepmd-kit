@@ -13,6 +13,7 @@ from deepmd.execution.heads import (
     EnergyFittingNet,
     PolarFitting,
     PropertyFittingNet,
+    SeZMEnergyFittingNet,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -27,6 +28,7 @@ from ....cases.seed import (
     ("fitting", "kind", "key", "options"),
     [
         (EnergyFittingNet, "ener", "energy", {}),
+        (SeZMEnergyFittingNet, "sezm_ener", "energy", {}),
         (DOSFittingNet, "dos", "dos", {"numb_dos": 10}),
         (PropertyFittingNet, "property", "property", {"task_dim": 3}),
         (DipoleFitting, "dipole", "dipole", {"embedding_width": 4}),
@@ -99,4 +101,7 @@ def test_fitting_roundtrip_and_gradient(
     traced = make_fx(evaluate, tracing_mode="symbolic", _allow_non_fake_inputs=True)(
         *inputs
     )
-    torch.testing.assert_close(traced(*inputs), eager, rtol=1e-10, atol=1e-10)
+    changed = descriptor, atype, gr, sample(*fparam.shape), sample(*aparam.shape)
+    conditioned = evaluate(*changed)
+    assert not torch.equal(conditioned[0], eager[0])
+    torch.testing.assert_close(traced(*changed), conditioned, rtol=1e-10, atol=1e-10)

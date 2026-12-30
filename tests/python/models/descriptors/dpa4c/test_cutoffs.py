@@ -96,7 +96,9 @@ class TestContactClamp:
         ):
             coord, atype = self.cluster(length)
             graph, atype_local = build_graph(descriptor, coord, atype)
-            edge = np.argmin(np.abs(np.linalg.norm(graph.edge_vec, axis=-1) - length))
+            src, dst = graph.edge_index
+            (edge,) = np.flatnonzero((src == 1) & (dst == 0) & graph.edge_mask)
+            np.testing.assert_allclose(graph.edge_vec[edge] / length, CONTACT_DIRECTION)
             features[name] = [
                 block[edge] for block in edge_features(descriptor, graph, atype_local)
             ]
@@ -128,10 +130,23 @@ class TestContactClamp:
 
     def test_clamp_keeps_the_multi_block_descriptor_smooth(self) -> None:
         descriptor = randomize_attentions(self.build(n_blocks=2))
-        distances = np.linspace(self.INNER * self.EDGE - 0.02, self.EDGE + 0.02, 97)
-        probe = evaluate(descriptor, *self.cluster(distances)).sum(axis=(1, 2))
-        third = np.diff(probe, n=3)
-        assert np.abs(third).max() < 1e-2 * np.abs(probe).max()
+        # The moving atom changes other bonds as well. Compare the two
+        # one-sided limits of each feature and its slope at both junctions.
+        step = 1e-5
+        for boundary in (self.INNER * self.EDGE, self.EDGE):
+            distances = boundary + step * np.array([-2, -1, 0, 1, 2])
+            left, near_left, center, near_right, right = evaluate(
+                descriptor, *self.cluster(distances)
+            )
+            np.testing.assert_allclose(
+                2 * near_left - left, center, rtol=1e-6, atol=1e-7
+            )
+            np.testing.assert_allclose(
+                2 * near_right - right, center, rtol=1e-6, atol=1e-7
+            )
+            slope_left = (3 * center - 4 * near_left + left) / (2 * step)
+            slope_right = (4 * near_right - 3 * center - right) / (2 * step)
+            np.testing.assert_allclose(slope_left, slope_right, rtol=1e-6, atol=1e-7)
 
     def test_serialization_roundtrip_keeps_the_recorded_edges(self) -> None:
         coord, atype = self.cluster(0.7)
@@ -226,6 +241,8 @@ def _dimer_derivatives(
     descriptor: DescrptDPA4C,
     distance: float,
     order: int = 3,
+    *,
+    active: bool = True,
 ) -> list[torch.Tensor]:
     """Return radial derivatives from the value through the requested order."""
     radius = torch.tensor(
@@ -234,7 +251,7 @@ def _dimer_derivatives(
         device=env.DEVICE,
         requires_grad=True,
     )
-    derivatives = [_dimer_probe(descriptor, radius)]
+    derivatives = [_dimer_probe(descriptor, radius, active=active)]
     for _ in range(order):
         derivatives.append(
             torch.autograd.grad(
@@ -246,58 +263,38 @@ def _dimer_derivatives(
     return derivatives
 
 
-def test_cutoff_is_c3_continuous() -> None:
-    descriptor = tensor_descriptor(channels=16, lmax=4).eval()
-    inside = _dimer_derivatives(descriptor, descriptor.rcut - 1.0e-5)
-    boundary = _dimer_derivatives(descriptor, descriptor.rcut)
-    outside = _dimer_derivatives(descriptor, descriptor.rcut + 1.0e-5)
-    for order in range(4):
-        torch.testing.assert_close(
-            boundary[order],
-            outside[order],
-            atol=1e-14,
-            rtol=0.0,
-        )
-    # The value and its first three derivatives approach the cutoff from
-    # inside at the rate set by the p=5 envelope.
-    assert inside[1].abs() < 1e-12
-    assert inside[2].abs() < 2e-8
-    assert inside[3].abs() < 5e-4
+@pytest.mark.parametrize("n_blocks", [1, 2])
+def test_cutoff_is_c3_continuous(n_blocks: int) -> None:
+    """Isolate one edge or the second block at each radius before comparing."""
+    if n_blocks == 1:
+        descriptor = reference = tensor_descriptor(channels=16, lmax=4).eval()
+    else:
+        descriptor = tensor_descriptor(
+            channels=16, lmax=3, rcut=[3.0, 2.0], n_blocks=2
+        ).eval()
+        reference = tensor_descriptor(channels=16, lmax=3).eval()
+    cutoff = descriptor.block_rcut[-1]
+
+    def contribution(offset: float, order: int) -> list[torch.Tensor]:
+        radius = cutoff + offset
+        values = _dimer_derivatives(descriptor, radius, order)
+        baseline = _dimer_derivatives(reference, radius, order, active=n_blocks == 2)
+        return [x - y for x, y in zip(values, baseline, strict=True)]
+
+    assert contribution(-0.5, 0)[0].abs() > 1e-5
+    for offset in (0.0, 1e-5):
+        for value in contribution(offset, 3):
+            torch.testing.assert_close(
+                value, torch.zeros_like(value), rtol=0, atol=1e-14
+            )
+    for value, tolerance in zip(
+        contribution(-1e-5, 3), (1e-14, 1e-12, 2e-8, 5e-4), strict=True
+    ):
+        assert value.abs() < tolerance
 
 
-def test_block_cutoff_is_c3_continuous() -> None:
-    """The factor of a further block relaxes to one at its own cutoff."""
-    descriptor = tensor_descriptor(
-        channels=16, lmax=3, rcut=[3.0, 2.0], n_blocks=2
-    ).eval()
-    single = tensor_descriptor(channels=16, lmax=3).eval()
-    below = _dimer_derivatives(descriptor, 2.0 - 1.0e-5)
-    boundary = _dimer_derivatives(descriptor, 2.0)
-    beyond = _dimer_derivatives(descriptor, 2.0 + 1.0e-5)
-    reference = _dimer_derivatives(single, 2.0 + 1.0e-5)
-    # Beyond the block cutoff the descriptor is the single-block one, and
-    # the value and first three derivatives join it continuously.
-    for order in range(4):
-        torch.testing.assert_close(beyond[order], reference[order])
-        torch.testing.assert_close(boundary[order], below[order], atol=2e-4, rtol=0.0)
-
-
-def test_cutoff_edge_matches_removed_topology() -> None:
-    descriptor = tensor_descriptor().eval()
-    radius = torch.tensor(
-        descriptor.rcut,
-        dtype=torch.float64,
-        device=env.DEVICE,
-    )
-    torch.testing.assert_close(
-        _dimer_probe(descriptor, radius, active=True),
-        _dimer_probe(descriptor, radius, active=False),
-        atol=1e-14,
-        rtol=0.0,
-    )
-
-
-def test_contact_clamp_is_c4_continuous() -> None:
+@pytest.mark.parametrize("n_blocks", [1, 2])
+def test_contact_clamp_is_c4_continuous(n_blocks: int) -> None:
     # The data edge of the dimer is 0.8 Å and the clamp freezes the
     # separation at and below 0.5 Å. The septic smootherstep that is the
     # slope of the read separation has a triple zero at both ends, so the
@@ -306,11 +303,11 @@ def test_contact_clamp_is_c4_continuous() -> None:
     # joins a constant. Probe either side close enough to distinguish
     # the limiting fourth derivative from a finite jump.
     descriptor = tensor_descriptor(
-        channels=16, lmax=4, **CLAMP | {"contact_clamp": 0.625}
+        channels=16, lmax=4, n_blocks=n_blocks, **CLAMP | {"contact_clamp": 0.625}
     )
     descriptor.contact_clamp.edges.fill_(0.8)
     descriptor.eval()
-    plain = tensor_descriptor(channels=16, lmax=4).eval()
+    plain = tensor_descriptor(channels=16, lmax=4, n_blocks=n_blocks).eval()
     for offset in (-1e-11, 1e-11):
         inner = _dimer_derivatives(descriptor, 0.5 + offset, order=4)
         for order, value in enumerate(inner[1:], start=1):

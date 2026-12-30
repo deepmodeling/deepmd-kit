@@ -17,6 +17,13 @@ from typing import (
 import torch
 import torch.distributed as dist
 
+from deepmd.config.training import (
+    validate_ema_stage,
+)
+from deepmd.execution.neighbor.contact_clamp import (
+    ContactClamp,
+)
+
 if TYPE_CHECKING:
     from deepmd.train.objective import (
         ModelWrapper,
@@ -85,9 +92,9 @@ class ShardingPolicy:
         return self.stage > 0
 
     @property
-    def shards_optimizer_state(self) -> bool:
-        """Whether the optimizer state is split across ranks."""
-        return self.stage >= 1
+    def shards_only_optimizer_state(self) -> bool:
+        """Whether ZeRO partitions the optimizer and replicates model parameters."""
+        return self.stage == 1
 
     @property
     def shards_parameters(self) -> bool:
@@ -118,10 +125,7 @@ class ShardingPolicy:
             )
         if not self.shards_parameters:
             return
-        if training.get("enable_ema"):
-            raise ValueError(
-                "training.enable_ema currently only supports training.zero_stage < 2."
-            )
+        validate_ema_stage(self.stage, enable_ema=training.get("enable_ema", False))
         if training.get("enable_compile"):
             raise ValueError(
                 "training.enable_compile only supports training.zero_stage < 2: "
@@ -133,7 +137,7 @@ class ShardingPolicy:
         """Return a one-line description of the strategy in effect."""
         if not self.enabled:
             return "Distributed data parallel without state sharding."
-        if self.stage == 1:
+        if self.shards_only_optimizer_state:
             return "Enabled DDP + ZeRO Stage-1 Optimizer State Sharding."
         stage = "FULL_SHARD (Stage 3)" if self.stage >= 3 else "SHARD_GRAD_OP (Stage 2)"
         return f"Enabled FSDP2 {stage}."
@@ -313,30 +317,33 @@ def broadcast_model_stat(model: torch.nn.Module) -> None:
         dist.broadcast(buffer, src=0)
 
 
-def _may_have_unused_parameters(wrapper: "ModelWrapper") -> bool:
-    """Determine whether a backward pass can omit trainable parameters."""
-    from deepmd.dpmodel.model.expert_merge import (
-        learned_atomic_models,
-    )
-    from deepmd.train.loss import (
-        EnergyLoss,
-        UniMolLoss,
-    )
+def active_contact_clamps(module: torch.nn.Module) -> list[ContactClamp]:
+    """Return the distinct contact clamps that observe training batches."""
+    return [m for m in module.modules() if isinstance(m, ContactClamp) and not m.frozen]
 
-    if len(wrapper.tasks) > 1:
-        return True
-    task = next(iter(wrapper.tasks.values()))
-    if isinstance(task.loss, UniMolLoss):
-        return not task.loss.uses_all_heads
-    # Energy derivatives can omit coordinate-independent offsets.
-    if isinstance(task.loss, EnergyLoss) and not (task.loss.has_e or task.loss.has_ae):
-        return True
-    # Only a physical energy head consumes the descriptor's site energy.
-    return any(
-        part.descriptor.has_additive_energy()
-        and not part.fitting_output_def().is_energy()
-        for part in learned_atomic_models(task.model.atomic_model)
-    )
+
+@torch.no_grad()
+def synchronize_contact_edges(clamps: list[ContactClamp]) -> None:
+    """Merge the training tasks' distinct active contact records across ranks.
+
+    The trainer binds the clamps in the same order on each rank. All ranks
+    participate after every step, including ranks training a different task.
+    """
+    if not clamps or not (dist.is_available() and dist.is_initialized()):
+        return
+    flat = torch.cat([clamp.contacts.reshape(-1) for clamp in clamps])
+    # Infinite entries mark unfilled slots; the all-gather carries them as is.
+    world_size = dist.get_world_size()
+    # The collective concatenates the inputs of the ranks into one flat output.
+    gathered = flat.new_empty(world_size * flat.numel())
+    dist.all_gather_single(gathered, flat)
+    gathered = gathered.reshape(world_size, flat.numel())
+    offset = 0
+    for clamp in clamps:
+        size = clamp.contacts.numel()
+        records = gathered[:, offset : offset + size].reshape(-1, *clamp.contacts.shape)
+        clamp.adopt(clamp.merged(records))
+        offset += size
 
 
 def distribute(
@@ -351,7 +358,8 @@ def distribute(
 
     if not sharding.shards_parameters:
         kwargs: dict[str, Any] = {
-            "find_unused_parameters": _may_have_unused_parameters(wrapper),
+            "find_unused_parameters": len(wrapper.tasks) > 1
+            or next(iter(wrapper.tasks.values())).may_have_unused_parameters,
             "gradient_as_bucket_view": True,
         }
         if device.type == "cuda":
@@ -360,9 +368,10 @@ def distribute(
         # The element banks of an MoE hold most of the parameters, and a
         # step trains the rows of the elements in its batches alone.
         components = [
-            component
+            (banks, slots)
             for model in wrapper.model.values()
-            for component in element_banks(model)
+            for banks, slots in element_banks(model)
+            if any(bank.requires_grad for bank in banks)
         ]
         rows = None
         if components:
@@ -370,20 +379,13 @@ def distribute(
             replica.register_comm_hook(None, rows.hook)
         return replica, rows
 
-    try:
-        from torch.distributed.device_mesh import (
-            init_device_mesh,
-        )
-        from torch.distributed.fsdp import (
-            fully_shard,
-        )
-    except ImportError as error:
-        raise RuntimeError(
-            "training.zero_stage>=2 requires FSDP2 "
-            "(``torch.distributed.fsdp.fully_shard``), which is missing "
-            f"from PyTorch {torch.__version__}. Set training.zero_stage "
-            "to 0 or 1 to stay on the DDP / ZeRO-1 path."
-        ) from error
+    from torch.distributed.device_mesh import (
+        init_device_mesh,
+    )
+    from torch.distributed.fsdp import (
+        fully_shard,
+    )
+
     # Unlike the DDP constructor, FSDP2 does not broadcast: the ranks have
     # to already agree on the weights before they are cut into shards.
     broadcast_model_stat(wrapper)

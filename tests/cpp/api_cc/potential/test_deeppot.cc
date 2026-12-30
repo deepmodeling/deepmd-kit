@@ -41,18 +41,14 @@ TYPED_TEST(TestInferDeepPotA, cpu_lmp_nlist_atomic) {
   std::vector<int>& atype = this->atype;
   std::vector<VALUETYPE>& box = this->box;
   deepmd::DeepPot& dp = this->dp;
-  float rc = dp.cutoff();
-  int nloc = coord.size() / 3;
-  std::vector<VALUETYPE> coord_cpy;
-  std::vector<int> atype_cpy, mapping;
-  std::vector<std::vector<int> > nlist_data;
-  _build_nlist<VALUETYPE>(nlist_data, coord_cpy, atype_cpy, mapping, coord,
-                          atype, box, rc);
-  int nall = coord_cpy.size() / 3;
-  std::vector<int> ilist(nloc), numneigh(nloc);
-  std::vector<int*> firstneigh(nloc);
-  deepmd::InputNlist inlist(nloc, &ilist[0], &numneigh[0], &firstneigh[0]);
-  convert_nlist(inlist, nlist_data);
+  deepmd_test::PeriodicNeighbors<VALUETYPE> input(coord, atype, box,
+                                                  dp.cutoff());
+  const auto& coord_cpy = input.coord;
+  auto& atype_cpy = input.types;
+  const int nloc = input.nloc, nall = input.nall;
+  const auto& mapping = input.mapping;
+  deepmd_test::NeighborRows rows(std::move(input.neighbors));
+  auto inlist = rows.view();
   double ener;
   std::vector<VALUETYPE> force_, atom_ener_, atom_vir_, virial;
   std::vector<VALUETYPE> force, atom_ener, atom_vir;
@@ -67,7 +63,9 @@ TYPED_TEST(TestInferDeepPotA, cpu_lmp_nlist_atomic) {
   ASSERT_EQ(force_.size(), nall * 3);
   ASSERT_EQ(atom_vir_.size(), nall * 9);
   // The caller reduces periodic-image derivatives to their owners.
-  const auto nonzero = [](VALUETYPE v) { return std::abs(v) > EPSILON; };
+  const auto nonzero = [](VALUETYPE v) {
+    return std::abs(v) > deepmd_test::epsilon<TypeParam>;
+  };
   EXPECT_TRUE(std::any_of(force_.begin() + nloc * 3, force_.end(), nonzero));
   EXPECT_TRUE(
       std::any_of(atom_vir_.begin() + nloc * 9, atom_vir_.end(), nonzero));
@@ -76,7 +74,8 @@ TYPED_TEST(TestInferDeepPotA, cpu_lmp_nlist_atomic) {
   _fold_back<VALUETYPE>(atom_vir, atom_vir_, mapping, nloc, nall, 9);
 
   deepmd_test::universal::expect_atomic_reference(
-      ener, force, virial, atom_ener, atom_vir, this->ref, EPSILON);
+      ener, force, virial, atom_ener, atom_vir, this->ref,
+      deepmd_test::epsilon<TypeParam>);
 
   // Remove one owner and its images without changing the external list size.
   for (int i = 0; i < nall; ++i) {
@@ -109,22 +108,15 @@ TYPED_TEST(TestInferDeepPotA, cpu_lmp_nlist_oversized) {
   std::vector<int>& atype = this->atype;
   std::vector<VALUETYPE>& box = this->box;
   deepmd::DeepPot& dp = this->dp;
-  float rc = dp.cutoff();
-  int nloc = coord.size() / 3;
-  std::vector<VALUETYPE> coord_cpy;
-  std::vector<int> atype_cpy, mapping;
-  std::vector<std::vector<int> > nlist_data;
-  _build_nlist<VALUETYPE>(nlist_data, coord_cpy, atype_cpy, mapping, coord,
-                          atype, box, rc);
-  // Pad with extra -1 entries and shuffle to create oversized nlist
-  std::vector<std::vector<int> > nlist_oversized;
-  _pad_shuffle_nlist(nlist_oversized, nlist_data, 200);
-  int nall = coord_cpy.size() / 3;
-  std::vector<int> ilist(nloc), numneigh(nloc);
-  std::vector<int*> firstneigh(nloc);
-  deepmd::InputNlist inlist(nloc, &ilist[0], &numneigh[0], &firstneigh[0]);
-  convert_nlist(inlist, nlist_oversized);
-
+  deepmd_test::PeriodicNeighbors<VALUETYPE> input(coord, atype, box,
+                                                  dp.cutoff());
+  const auto& coord_cpy = input.coord;
+  auto& atype_cpy = input.types;
+  const int nloc = input.nloc, nall = input.nall;
+  const auto& mapping = input.mapping;
+  deepmd_test::NeighborRows rows(std::move(input.neighbors));
+  pad_shuffle_nlist(rows.jlist, 200);
+  auto inlist = rows.view();
   double ener;
   std::vector<VALUETYPE> force_(nall * 3, 0.0), virial(9, 0.0);
   dp.compute(ener, force_, virial, coord_cpy, atype_cpy, box, nall - nloc,
@@ -133,13 +125,13 @@ TYPED_TEST(TestInferDeepPotA, cpu_lmp_nlist_oversized) {
   _fold_back<VALUETYPE>(force, force_, mapping, nloc, nall, 3);
 
   deepmd_test::universal::expect_reference(ener, force, virial, this->ref,
-                                           EPSILON);
+                                           deepmd_test::epsilon<TypeParam>);
 
   // The shuffled rows must actually move interactions beyond the first slot.
-  for (auto& row : nlist_oversized) {
+  for (auto& row : rows.jlist) {
     row.resize(1);
   }
-  convert_nlist(inlist, nlist_oversized);
+  inlist = rows.view();
   dp.compute(ener, force_, virial, coord_cpy, atype_cpy, box, nall - nloc,
              inlist, 0);
   _fold_back(force, force_, mapping, nloc, nall, 3);
@@ -162,14 +154,9 @@ TYPED_TEST(TestInferDeepPotA, cpu_lmp_nlist_empty_subdomain) {
   int& natoms = this->natoms;
   deepmd::DeepPot& dp = this->dp;
 
-  // Pass coord/atype as-is; the model sees them, but `dp.compute` only
-  // uses the provided InputNlist for neighbor information.
-  int nall = natoms;
-  std::vector<std::vector<int> > nlist_data(natoms);  // every row empty
-  std::vector<int> ilist(natoms), numneigh(natoms);
-  std::vector<int*> firstneigh(natoms);
-  deepmd::InputNlist inlist(natoms, &ilist[0], &numneigh[0], &firstneigh[0]);
-  convert_nlist(inlist, nlist_data);
+  const int nall = natoms;
+  deepmd_test::NeighborRows rows{std::vector<std::vector<int>>(natoms)};
+  auto inlist = rows.view();
 
   double ener;
   std::vector<VALUETYPE> force(nall * 3, 0.0), virial(9, 0.0);
@@ -177,17 +164,17 @@ TYPED_TEST(TestInferDeepPotA, cpu_lmp_nlist_empty_subdomain) {
   // spatial-partitioning configurations.
   ASSERT_NO_THROW(
       dp.compute(ener, force, virial, coord, atype, box, 0, inlist, 0));
-  EXPECT_EQ(force.size(), natoms * 3);
-  EXPECT_EQ(virial.size(), 9);
+  ASSERT_EQ(force.size(), natoms * 3);
+  ASSERT_EQ(virial.size(), 9);
   EXPECT_TRUE(std::isfinite(ener));
   // Isolated atoms have no interaction forces or virial.
   for (int ii = 0; ii < natoms * 3; ++ii) {
     EXPECT_TRUE(std::isfinite(force[ii]));
-    EXPECT_LT(fabs(force[ii]), EPSILON);
+    EXPECT_LT(fabs(force[ii]), deepmd_test::epsilon<TypeParam>);
   }
   for (int ii = 0; ii < 9; ++ii) {
     EXPECT_TRUE(std::isfinite(virial[ii]));
-    EXPECT_LT(fabs(virial[ii]), EPSILON);
+    EXPECT_LT(fabs(virial[ii]), deepmd_test::epsilon<TypeParam>);
   }
 
   // Omitting every center has the same meaning as explicit empty rows.
@@ -195,7 +182,7 @@ TYPED_TEST(TestInferDeepPotA, cpu_lmp_nlist_empty_subdomain) {
   std::vector<VALUETYPE> isolated_force, isolated_virial;
   dp.compute(isolated, isolated_force, isolated_virial, coord, atype, box, 0,
              deepmd::InputNlist{}, 0);
-  EXPECT_NEAR(ener, isolated, EPSILON);
+  EXPECT_NEAR(ener, isolated, deepmd_test::epsilon<TypeParam>);
   EXPECT_EQ(force, isolated_force);
   EXPECT_EQ(virial, isolated_virial);
 
@@ -222,19 +209,13 @@ TYPED_TEST(TestInferDeepPotA, cpu_optional_atomic_virial) {
   std::vector<int>& atype = this->atype;
   std::vector<VALUETYPE>& box = this->box;
 
-  float rc = dp_no_av.cutoff();
-  int nloc = coord.size() / 3;
-  std::vector<VALUETYPE> coord_cpy;
-  std::vector<int> atype_cpy, mapping;
-  std::vector<std::vector<int> > nlist_data;
-  _build_nlist<VALUETYPE>(nlist_data, coord_cpy, atype_cpy, mapping, coord,
-                          atype, box, rc);
-  int nall = coord_cpy.size() / 3;
-  std::vector<int> ilist(nloc), numneigh(nloc);
-  std::vector<int*> firstneigh(nloc);
-  deepmd::InputNlist inlist(nloc, &ilist[0], &numneigh[0], &firstneigh[0]);
-  convert_nlist(inlist, nlist_data);
-
+  deepmd_test::PeriodicNeighbors<VALUETYPE> input(coord, atype, box,
+                                                  dp_no_av.cutoff());
+  const auto& coord_cpy = input.coord;
+  auto& atype_cpy = input.types;
+  const int nloc = input.nloc, nall = input.nall;
+  deepmd_test::NeighborRows rows(std::move(input.neighbors));
+  auto inlist = rows.view();
   double ener;
   std::vector<VALUETYPE> force(nall * 3, 0.0), virial(9, 0.0), atom_ener,
       atom_vir;
@@ -247,9 +228,10 @@ TYPED_TEST(TestInferDeepPotA, cpu_optional_atomic_virial) {
   dp_no_av.compute(ener, force, virial, {&atom_ener, nullptr}, coord_cpy,
                    atype_cpy, box, nall - nloc, inlist, 1);
   ASSERT_EQ(atom_ener.size(), static_cast<size_t>(nall));
+  ASSERT_EQ(this->ref.atomic_energy.size(), static_cast<size_t>(nloc));
   for (int i = 0; i < nall; ++i) {
     EXPECT_NEAR(atom_ener[i], i < nloc ? this->ref.atomic_energy[i] : 0,
-                EPSILON);
+                deepmd_test::epsilon<TypeParam>);
   }
 }
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Resolve registered models, local filenames and unambiguous model prefixes."""
+"""Supported model files, inspection fields and model name resolution."""
 
 from pathlib import (
     Path,
@@ -11,12 +11,19 @@ from deepmd.pretrained.registry import (
 
 _PORTABLE = (".dp", ".yaml", ".yml")
 _TORCH = (".pt", ".pt2", ".pte")
-_MODEL_SUFFIXES = (*_PORTABLE, *_TORCH)
+MODEL_SUFFIXES = (*_PORTABLE, *_TORCH)
+INSPECTION_FIELDS = (
+    "model-branch",
+    "type-map",
+    "descriptor",
+    "fitting-net",
+    "size",
+    "observed-type",
+    "serialization-tree",
+)
 
 
-def resolve_model_path(
-    name: str, *, suffixes: tuple[str, ...] = _MODEL_SUFFIXES
-) -> str:
+def resolve_model_path(name: str, *, suffixes: tuple[str, ...] = MODEL_SUFFIXES) -> str:
     """Resolve a name or a local prefix among formats accepted by the caller.
 
     Explicit filenames are left to the reader so a missing path or unsupported
@@ -30,7 +37,7 @@ def resolve_model_path(
             )
 
             return str(download_model(registered))
-    if name.endswith(_MODEL_SUFFIXES) or Path(name).is_file():
+    if name.endswith(MODEL_SUFFIXES) or Path(name).is_file():
         return name
     matches = [name + ext for ext in suffixes if Path(name + ext).is_file()]
     if not matches:

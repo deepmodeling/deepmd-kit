@@ -22,6 +22,7 @@ from deepmd.dpmodel.neighbor.nlist import (
     extend_coord_with_ghosts,
 )
 from deepmd.dpmodel.neighbor.region import (
+    normalize_coord,
     to_face_distance,
 )
 
@@ -42,11 +43,163 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+#: Conservative bound for integer lattice coefficients in float64.
+_MAX_EXACT_FLOAT64_INT = float(1 << 52)
+
+#: Maximum pair count materialized per center block in :class:`NeighborStatOP`.
+_MAX_STAT_PAIR_ELEMENTS = 2_000_000
+
+
+def reduce_cells(cells: Array) -> Array:
+    """Apply unimodular 3D Minkowski lattice reduction without reordering axes.
+
+    Each step adds integer multiples of lattice vectors while keeping the
+    transformation determinant equal to ``+1``, so the periodic lattice and
+    handedness are preserved exactly. Orthogonal cells are returned unchanged.
+    Computations run internally in ``float64`` to avoid cancellation on sheared
+    ``float32`` cells, and run without host synchronization on accelerators.
+
+    Parameters
+    ----------
+    cells : Array
+        Row-vector cell matrices with shape ``(nframes, 3, 3)`` or
+        ``(nframes, 9)``, in Å.
+
+    Returns
+    -------
+    Array
+        Reduced cell matrices with shape ``(nframes, 3, 3)`` in the input
+        namespace, device, and dtype.
+    """
+    xp = array_api_compat.array_namespace(cells)
+    orig_dtype = cells.dtype
+    device = array_api_compat.device(cells)
+    is_cpu = array_api_compat.is_numpy_array(cells) or (
+        array_api_compat.is_torch_array(cells) and device.type == "cpu"
+    )
+    max_iter = 128 if is_cpu else 24
+
+    b = xp.astype(xp.reshape(cells, (-1, 3, 3)), xp.float64, copy=True)
+    b0, b1, b2 = b[:, 0, :], b[:, 1, :], b[:, 2, :]
+    zero = xp.zeros((b.shape[0], 1), dtype=xp.float64, device=device)
+    one = xp.ones((b.shape[0], 1), dtype=xp.float64, device=device)
+
+    def _reduce_pair(a: Array, c: Array) -> tuple[Array, Array, Array]:
+        na = xp.sum(a * a, axis=-1, keepdims=True)
+        nc = xp.sum(c * c, axis=-1, keepdims=True)
+        dot = xp.sum(a * c, axis=-1, keepdims=True)
+        a_shorter = na <= nc
+        denom = xp.where(a_shorter, na, nc)
+        safe = xp.where(denom > 0.0, denom, one)
+        ratio = xp.where(denom > 0.0, dot / safe, zero)
+        valid = xp.isfinite(ratio) & (xp.abs(ratio) <= _MAX_EXACT_FLOAT64_INT)
+        mu = xp.where(valid, xp.round(ratio), zero)
+        # Evaluate ||v - mu * u||^2 - ||v||^2 directly to avoid cancellation
+        # when ||v|| >> ||u||.
+        delta = mu * (mu * denom - 2.0 * dot)
+        improve = (mu != 0.0) & (delta < -1e-13 * (mu * mu * denom))
+        return (
+            xp.where((~a_shorter) & improve, a - mu * c, a),
+            xp.where(a_shorter & improve, c - mu * a, c),
+            improve,
+        )
+
+    for _ in range(max_iter):
+        b0, b1, imp01 = _reduce_pair(b0, b1)
+        b0, b2, imp02 = _reduce_pair(b0, b2)
+        b1, b2, imp12 = _reduce_pair(b1, b2)
+
+        # In 3D, a pairwise-reduced basis is Minkowski-reduced once no sign
+        # combination b0 +/- b1 +/- b2 strictly shortens the longest vector.
+        n0 = xp.sum(b0 * b0, axis=-1, keepdims=True)
+        n1 = xp.sum(b1 * b1, axis=-1, keepdims=True)
+        n2 = xp.sum(b2 * b2, axis=-1, keepdims=True)
+        g01 = xp.sum(b0 * b1, axis=-1, keepdims=True)
+        g02 = xp.sum(b0 * b2, axis=-1, keepdims=True)
+        g12 = xp.sum(b1 * b2, axis=-1, keepdims=True)
+
+        best_c, s1, s2 = g01 + g02 + g12, one, one
+        for cand, k1, k2 in (
+            (g01 - g02 - g12, one, -one),
+            (-g01 + g02 - g12, -one, one),
+            (-g01 - g02 + g12, -one, -one),
+        ):
+            take = cand < best_c
+            best_c = xp.where(take, cand, best_c)
+            s1 = xp.where(take, k1, s1)
+            s2 = xp.where(take, k2, s2)
+
+        is0 = (n0 >= n1) & (n0 >= n2)
+        is1 = (~is0) & (n1 >= n2)
+        is2 = (~is0) & (~is1)
+        other_sum = xp.where(is0, n1 + n2, xp.where(is1, n0 + n2, n0 + n1))
+        imp3 = (
+            (n0 > 0.0)
+            & (n1 > 0.0)
+            & (n2 > 0.0)
+            & (other_sum + 2.0 * best_c < -1e-13 * other_sum)
+        )
+        comb = b0 + s1 * b1 + s2 * b2
+        # Multiplying by the sign of the replaced row keeps det(U) == +1.
+        b0 = xp.where(imp3 & is0, comb, b0)
+        b1 = xp.where(imp3 & is1, s1 * comb, b1)
+        b2 = xp.where(imp3 & is2, s2 * comb, b2)
+        if is_cpu and not bool(xp.any(imp01 | imp02 | imp12 | imp3)):
+            break
+
+    reduced = xp.stack((b0, b1, b2), axis=1)
+    return reduced if orig_dtype == xp.float64 else xp.astype(reduced, orig_dtype)
+
+
+def _stat_image_bounds(reduced_cell: Array, rcut: float) -> Array:
+    """Bound lattice shifts covering both ``rcut`` and each center's nearest image.
+
+    Every real atom has a periodic self-image at distance ``L = min_k ||b_k||``,
+    so its nearest neighbor distance is at most ``L``. For wrapped coordinates
+    in ``[0, 1)^3``, a shift with ``|s_k| >= 2`` corresponds to a Voronoi
+    fractional coordinate ``|u_k| > 1``. By the Voronoi inequality
+    ``2 |v . b_k| <= ||b_k||^2`` and ``|u_m| <= ||v|| / h_m < L / h_m``, this is
+    possible only when
+    ``(L / h_i) |b_i . b_k| + (L / h_j) |b_j . b_k| > 0.5 ||b_k||^2``.
+    Otherwise ``|s_k| <= 1`` suffices on axis ``k`` for the minimum distance.
+    """
+    xp = array_api_compat.array_namespace(reduced_cell)
+    c64 = (
+        reduced_cell
+        if reduced_cell.dtype == xp.float64
+        else xp.astype(reduced_cell, xp.float64)
+    )
+    heights = to_face_distance(c64)
+    b0, b1, b2 = c64[:, 0, :], c64[:, 1, :], c64[:, 2, :]
+    n0 = xp.sum(b0 * b0, axis=-1)
+    n1 = xp.sum(b1 * b1, axis=-1)
+    n2 = xp.sum(b2 * b2, axis=-1)
+    g01 = xp.abs(xp.sum(b0 * b1, axis=-1))
+    g02 = xp.abs(xp.sum(b0 * b2, axis=-1))
+    g12 = xp.abs(xp.sum(b1 * b2, axis=-1))
+    shortest = xp.sqrt(xp.minimum(xp.minimum(n0, n1), n2))
+
+    inv_h0 = shortest / heights[:, 0]
+    inv_h1 = shortest / heights[:, 1]
+    inv_h2 = shortest / heights[:, 2]
+    slack = 0.5 * (1.0 - 1e-12)
+    needs_extra = xp.stack(
+        (
+            (inv_h1 * g01 + inv_h2 * g02) > (slack * n0),
+            (inv_h0 * g01 + inv_h2 * g12) > (slack * n1),
+            (inv_h0 * g02 + inv_h1 * g12) > (slack * n2),
+        ),
+        axis=-1,
+    )
+    rcut_bounds = xp.ceil(float(rcut) / heights)
+    ones = xp.ones_like(rcut_bounds)
+    min_bounds = xp.where(needs_extra, xp.ceil(shortest[:, None] / heights), ones)
+    return xp.max(xp.astype(xp.maximum(rcut_bounds, min_bounds), xp.int64), axis=0)
+
 
 def iter_neighbor_stat_batches(
     data: DeepmdDataSystem | NeighborStatData,
-    rcut: float,
-) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None, str, np.ndarray | None]]:
+) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None, str]]:
     """Yield aligned frame batches for neighbor statistics.
 
     ``DP_NEIGHBOR_STAT_BATCH_SIZE`` limits the number of frames handed to a
@@ -54,10 +207,6 @@ def iter_neighbor_stat_batches(
     batch sizes. Validate it before loading any sets. This bounds the large
     pair-distance intermediates. A reader may still load a complete set
     into host memory.
-
-    Periodic-image bounds are computed once from all cells in each set.
-    Reuse these bounds in every batch, including OOM retries, so that each
-    frame has exactly the same image candidates as a full-set calculation.
     """
     value = os.environ.get("DP_NEIGHBOR_STAT_BATCH_SIZE", "8")
     try:
@@ -69,19 +218,10 @@ def iter_neighbor_stat_batches(
     if batch_size < 1:
         raise ValueError("DP_NEIGHBOR_STAT_BATCH_SIZE must be a positive integer")
     for coord, atype, cell, set_path in data.iter_neighbor_sets():
-        nbuff = None
-        if cell is not None:
-            to_face = to_face_distance(cell.reshape(-1, 3, 3))
-            nbuff = np.max(np.ceil(rcut / to_face).astype(np.int64), axis=0)
         for start in range(0, coord.shape[0], batch_size):
             frames = slice(start, start + batch_size)
-            yield (
-                coord[frames],
-                atype[frames],
-                cell[frames] if cell is not None else None,
-                set_path,
-                nbuff,
-            )
+            batch_cell = cell[frames] if cell is not None else None
+            yield coord[frames], atype[frames], batch_cell, set_path
 
 
 class NeighborStatOP(NativeOP):
@@ -112,7 +252,6 @@ class NeighborStatOP(NativeOP):
         coord: Array,
         atype: Array,
         cell: Array | None,
-        nbuff: Array | None = None,
     ) -> tuple[Array, Array]:
         """Find the nearest real neighbor and the maximum neighbor counts.
 
@@ -124,9 +263,6 @@ class NeighborStatOP(NativeOP):
             The atom types.
         cell
             The cell.
-        nbuff
-            Optional integer periodic-image bounds of shape [3]. Pass the
-            full-set bounds when calculating a subset of its frames.
 
         Returns
         -------
@@ -137,42 +273,58 @@ class NeighborStatOP(NativeOP):
             (nf, ntypes), or (nf, 1) for mixed types.
         """
         xp = array_api_compat.array_namespace(coord, atype)
-        nframes = coord.shape[0]
-        coord = xp.reshape(coord, (nframes, -1, 3))
-        nloc = coord.shape[1]
-        coord = xp.reshape(coord, (nframes, nloc * 3))
+        device = array_api_compat.device(coord)
+        nframes, nloc = atype.shape
+        n_cols = 1 if self.mixed_types else self.ntypes
+        if nframes == 0 or nloc == 0:
+            return (
+                xp.empty((nframes, nloc), dtype=coord.dtype, device=device),
+                xp.zeros((nframes, n_cols), dtype=atype.dtype, device=device),
+            )
+
+        # === Step 1. Reduce periodic cells and wrap coordinates ===
+        local_positions = xp.reshape(coord, (nframes, nloc, 3))
+        reduced_cell: Array | None = None
+        nbuff = None
+        if cell is not None:
+            reduced_cell = reduce_cells(cell)
+            local_positions = normalize_coord(local_positions, reduced_cell)
+            nbuff = _stat_image_bounds(reduced_cell, self.rcut)
+
+        # === Step 2. Extend periodic ghosts and accumulate in center blocks ===
         extend_coord, extend_atype, _ = extend_coord_with_ghosts(
-            coord, atype, cell, self.rcut, nbuff=nbuff
+            local_positions, atype, reduced_cell, self.rcut, nbuff=nbuff
+        )
+        nall = extend_atype.shape[1]
+        positions = xp.reshape(extend_coord, (nframes, nall, 3))
+        ext_idx = xp.arange(nall, dtype=xp.int64, device=device)
+        real_neighbor = extend_atype >= 0
+        rcut_sq = self.rcut * self.rcut
+        block_size = max(
+            1, min(nloc, _MAX_STAT_PAIR_ELEMENTS // max(nframes * nall, 1))
         )
 
-        coord1 = xp.reshape(extend_coord, (nframes, -1))
-        nall = coord1.shape[1] // 3
-        coord0 = coord1[:, : nloc * 3]
-        diff = (
-            xp.reshape(coord1, (nframes, -1, 3))[:, None, :, :]
-            - xp.reshape(coord0, (nframes, -1, 3))[:, :, None, :]
-        )
-        assert list(diff.shape) == [nframes, nloc, nall, 3]
-        # A valid statistics pair must contain two real atoms.  In particular,
-        # virtual centers must not contribute an artificially large neighbor row,
-        # and virtual neighbors must not drive the minimum distance to zero.
-        self_pair = xp.eye(
-            nloc, nall, dtype=xp.bool, device=array_api_compat.device(diff)
-        )
-        real_center = atype >= 0
-        real_neighbor = extend_atype >= 0
-        valid_pair = (
-            ~self_pair[None, :, :] & real_center[:, :, None] & real_neighbor[:, None, :]
-        )
-        rr2 = xp.sum(xp.square(diff), axis=-1)
-        rr2 = xp.where(valid_pair, rr2, xp.full_like(rr2, xp.inf))
-        min_rr2 = xp.min(rr2, axis=-1)
-        # count the number of neighbors
-        within_rcut = valid_pair & (rr2 < self.rcut**2)
-        if not self.mixed_types:
-            nneis = []
-            for ii in range(self.ntypes):
-                nneis.append(
+        min_rr2_blocks: list[Array] = []
+        max_nnei: Array | None = None
+        for start in range(0, nloc, block_size):
+            stop = min(start + block_size, nloc)
+            diff = positions[:, None, :, :] - positions[:, start:stop, None, :]
+            # Exclude self-pairs and padded atoms at both ends before reductions.
+            center_idx = xp.arange(start, stop, dtype=xp.int64, device=device)
+            self_pair = center_idx[:, None] == ext_idx[None, :]
+            real_center = atype[:, start:stop] >= 0
+            valid_pair = (
+                ~self_pair[None, :, :]
+                & real_center[:, :, None]
+                & real_neighbor[:, None, :]
+            )
+            rr2 = xp.sum(xp.square(diff), axis=-1)
+            rr2 = xp.where(valid_pair, rr2, xp.full_like(rr2, xp.inf))
+            min_rr2_blocks.append(xp.min(rr2, axis=-1))
+
+            within_rcut = valid_pair & (rr2 < rcut_sq)
+            if not self.mixed_types:
+                nneis = [
                     xp.sum(
                         xp.astype(
                             within_rcut & (extend_atype == ii)[:, None, :],
@@ -180,13 +332,24 @@ class NeighborStatOP(NativeOP):
                         ),
                         axis=-1,
                     )
-                )
-            nnei = xp.stack(nneis, axis=-1)
-        else:
-            # Array API reductions accept numeric rather than boolean inputs.
-            nnei = xp.sum(xp.astype(within_rcut, extend_atype.dtype), axis=-1)
-            nnei = xp.reshape(nnei, (nframes, nloc, 1))
-        max_nnei = xp.max(nnei, axis=1)
+                    for ii in range(self.ntypes)
+                ]
+                nnei = xp.stack(nneis, axis=-1)
+            else:
+                # Array API reductions accept numeric rather than boolean inputs.
+                nnei = xp.sum(xp.astype(within_rcut, extend_atype.dtype), axis=-1)
+                nnei = xp.reshape(nnei, (nframes, stop - start, 1))
+            block_max = xp.max(nnei, axis=1)
+            max_nnei = (
+                block_max if max_nnei is None else xp.maximum(max_nnei, block_max)
+            )
+
+        min_rr2 = (
+            min_rr2_blocks[0]
+            if len(min_rr2_blocks) == 1
+            else xp.concat(min_rr2_blocks, axis=1)
+        )
+        assert max_nnei is not None
         return min_rr2, max_nnei
 
 
@@ -214,23 +377,42 @@ class NeighborStat:
         self.mixed_type = mixed_type
         self.op = NeighborStatOP(ntypes, rcut, mixed_type)
 
+    @classmethod
+    def measure(
+        cls,
+        data: DeepmdDataSystem | NeighborStatData,
+        type_map: list[str] | None,
+        rcut: float,
+        mixed_type: bool = False,
+    ) -> tuple[float, np.ndarray]:
+        """Measure the data over all model and data types, including absent species."""
+        ntypes = max(len(type_map or []), data.get_ntypes())
+        return cls(ntypes, rcut, mixed_type=mixed_type).get_stat(data)
+
+    @classmethod
+    def minimum_distance(cls, data: DeepmdDataSystem | NeighborStatData) -> float:
+        """Return the closest distance in Å, capped at 10 Å.
+
+        The distance reduction includes all candidates independently of the
+        counting radius. A small positive radius supplies periodic images.
+        """
+        distance, _ = cls.measure(data, None, 1e-6, mixed_type=True)
+        return distance
+
     def _evaluate_batch(
         self,
         coord: np.ndarray,
         atype: np.ndarray,
         cell: np.ndarray | None,
-        nbuff: np.ndarray | None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        return self.op(coord, atype, cell, nbuff)
+        return self.op(coord, atype, cell)
 
     def iterator(
         self, data: DeepmdDataSystem | NeighborStatData
     ) -> Iterator[tuple[np.ndarray, float, str]]:
         """Yield the maximum counts, minimum squared distance and path per batch."""
-        for coord, atype, cell, set_path, nbuff in iter_neighbor_stat_batches(
-            data, self.rcut
-        ):
-            minrr2, max_nnei = self._evaluate_batch(coord, atype, cell, nbuff)
+        for coord, atype, cell, set_path in iter_neighbor_stat_batches(data):
+            minrr2, max_nnei = self._evaluate_batch(coord, atype, cell)
             yield np.max(max_nnei, axis=0), np.min(minrr2), set_path
 
     def get_stat(
@@ -245,22 +427,21 @@ class NeighborStat:
         max_nbor_size = np.zeros(1 if self.mixed_type else self.ntypes, dtype=int)
         for counts, distance_sq, path in self.iterator(data):
             if np.isinf(distance_sq):
-                log.warning(
-                    f"Atoms with no neighbors found in {path}. Please make sure it's what you expected."
-                )
+                log.warning("No valid atom pairs in this batch from %s.", path)
             if distance_sq == 0.0:
                 raise RuntimeError(
-                    f"Some atoms are overlapping in {path}. Please check your"
-                    " training data to remove duplicated atoms."
+                    f"Found overlapping atoms in {path}. Check for duplicate positions."
                 )
             min_distance_sq = min(min_distance_sq, distance_sq)
             max_nbor_size = np.maximum(counts, max_nbor_size)
 
         min_nbor_dist = math.sqrt(min_distance_sq)
         log.info(
-            f"Neighbor statistics: training data with minimal neighbor distance: {min_nbor_dist:f}"
-        )
-        log.info(
-            f"Neighbor statistics: training data with maximum neighbor size: {max_nbor_size!s} (cutoff radius: {self.rcut:f})"
+            "Minimum neighbor distance %.6f Å (capped at 10 Å). "
+            "Maximum neighbor counts %s within %.6f Å: %s.",
+            min_nbor_dist,
+            "across all types" if self.mixed_type else "per type",
+            self.rcut,
+            max_nbor_size,
         )
         return min_nbor_dist, max_nbor_size

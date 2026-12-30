@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Input contracts, physical capabilities and compact graph deployment."""
 
+from collections.abc import (
+    Iterator,
+)
 from dataclasses import (
     dataclass,
     replace,
@@ -14,6 +17,7 @@ from types import (
 )
 from typing import (
     Any,
+    NamedTuple,
 )
 
 import torch
@@ -30,6 +34,9 @@ from deepmd.dpmodel.model.native_spin_model import (
 from deepmd.dpmodel.model.spin_model import (
     SpinModelBase,
 )
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+)
 from deepmd.dpmodel.neighbor.graph.selection import (
     needs_ranked_view,
 )
@@ -40,13 +47,90 @@ from deepmd.dpmodel.serialization import (
     CANONICAL_LOWER_KIND,
     model_constants,
 )
+from deepmd.execution.geometry.communication import (
+    supports_exchange,
+)
 from deepmd.execution.kernels.dispatch import (
     backend_device,
     kernel_target,
 )
+from deepmd.execution.neighbor.canonical_graph import (
+    CanonicalGraph,
+    canonical_index_bytes,
+    canonical_index_dtype,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
 )
+
+
+class CanonicalInputs(NamedTuple):
+    """Tensor slots of a compact program in deployment order.
+
+    Optional inputs occupy no slot when absent. Long-range evaluation and
+    halo exchange share one communicator even when both are active.
+    """
+
+    atype: torch.Tensor
+    n_node: torch.Tensor
+    n_local: torch.Tensor
+    source: torch.Tensor
+    edge_vec: torch.Tensor
+    destination_row_ptr: torch.Tensor
+    source_row_ptr: torch.Tensor
+    source_order: torch.Tensor
+    spin: torch.Tensor | None = None
+    charge_spin: torch.Tensor | None = None
+    coord: torch.Tensor | None = None
+    communicator: torch.Tensor | None = None
+    box: torch.Tensor | None = None
+    halo_send: torch.Tensor | None = None
+    halo_swaps: torch.Tensor | None = None
+    n_global: torch.Tensor | None = None
+
+    @classmethod
+    def from_graph(
+        cls,
+        graph: CanonicalGraph | NeighborGraph,
+        *,
+        atype: torch.Tensor,
+        **conditions: torch.Tensor | None,
+    ) -> "CanonicalInputs":
+        """Bind a compact graph or a destination-major trace sample."""
+        if isinstance(graph, CanonicalGraph):
+            source = graph.source
+        else:
+            if (
+                graph.n_local is None
+                or graph.destination_row_ptr is None
+                or graph.source_row_ptr is None
+                or graph.source_order is None
+            ):
+                raise ValueError(
+                    "A compact graph sample requires n_local and both CSR views."
+                )
+            source = graph.edge_index[0].to(canonical_index_dtype(atype.numel()))
+        return cls(
+            atype=atype,
+            n_node=graph.n_node,
+            n_local=graph.n_local,
+            source=canonical_index_bytes(source),
+            edge_vec=graph.edge_vec,
+            destination_row_ptr=graph.destination_row_ptr,
+            source_row_ptr=graph.source_row_ptr,
+            source_order=graph.source_order,
+            **conditions,
+        )
+
+    def named_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
+        """Yield the names and tensors carried by the selected program."""
+        for name, value in zip(self._fields, self, strict=True):
+            if value is not None:
+                yield name, value
+
+    def tensor_args(self) -> tuple[torch.Tensor, ...]:
+        """Flatten the active slots at the program call boundary."""
+        return tuple(value for value in self if value is not None)
 
 
 def collect_common_graph_metadata(
@@ -100,7 +184,7 @@ def collect_common_graph_metadata(
             )
     if atomic.requires_global_count:
         meta["graph_reads_n_global"] = True
-        meta["graph_neutral_requires_n_global"] = graph_neutral_requires_n_global(model)
+        meta["graph_neutral_requires_n_global"] = atomic.neutral_requires_global_count
     # Feeders apply model-level pair exclusions before invoking the lower.
     # Descriptor-level exclusions are part of the traced program.
     meta["pair_exclude_types"] = [
@@ -129,7 +213,7 @@ def graph_edge_dtype(model: Any, lower_kind: str) -> str:
 
 def model_supports_embedding(model: Any) -> bool:
     """Check that the selected learned term supplies all three embeddings."""
-    from deepmd.dpmodel.model.expert_merge import (
+    from deepmd.dpmodel.atomic_model.linear_atomic_model import (
         learned_atomic_models,
     )
 
@@ -147,17 +231,13 @@ def model_supports_embedding(model: Any) -> bool:
     return (
         atomic.supports_ranked_graph()
         or atomic.requires_complete_frames()
-        or (model.mixed_types() and atomic.uses_graph_lower())
+        or model.can_use_full_neighbors()
     )
 
 
 def model_supports_ragged_batches(model: Any) -> bool:
     """Keep training batches on their established sampling and loss axes."""
-    return (
-        getattr(model, "ragged_batches", False)
-        and model.mixed_types()
-        and model.atomic_model.uses_graph_lower()
-    )
+    return getattr(model, "ragged_batches", False) and model.can_use_full_neighbors()
 
 
 def model_exports_graph_lower(model: Any) -> bool:
@@ -170,25 +250,7 @@ def model_exports_graph_lower(model: Any) -> bool:
         return False
     if model_uses_bounded_neighbors(model):
         return atomic.supports_ranked_graph() or atomic.requires_complete_frames()
-    return atomic.uses_graph_lower()
-
-
-def graph_neutral_requires_n_global(model: Any) -> bool:
-    """Check the isolated-atom reference tables once when freezing a graph.
-
-    A neutral singlet has zero intensive charge and spin. Its deviation
-    from a charged or open-shell element reference still scales as 1/N.
-    """
-    for module in model.modules():
-        if not getattr(module, "requires_global_count", False):
-            continue
-        reference = getattr(module, "reference_charge_spin", None)
-        if (
-            reference is not None
-            and ((reference[:, 0] != 0) | (reference[:, 1] != 1)).any()
-        ):
-            return True
-    return False
+    return model.can_use_full_neighbors()
 
 
 @dataclass(frozen=True)
@@ -238,7 +300,6 @@ class CanonicalRoute:
     """Resolved compact canonical evaluator and its deployment contract."""
 
     status: CanonicalStatus
-    evaluator: str | None = None
     engine: ModuleType | None = None
     reason: str | None = None
     requires_source_csr: bool = True
@@ -252,14 +313,15 @@ class CanonicalRoute:
     slab: SlabBudget | None = None
     packed_weights: Any = None
 
-    def prepare_weights(self, *, snapshot: bool) -> "CanonicalRoute":
-        """Bind weights to this trace without modifying the live model."""
-        if snapshot and self.fitting_networks:
-            from deepmd.execution.kernels.fitting.gpu.nv.fitting_routes import (
-                prepare_fitting_weights,
-            )
+    @property
+    def evaluator(self) -> str | None:
+        """Name the selected computation in the deployment record."""
+        if self.status is not CanonicalStatus.SELECTED:
+            return None
+        return "graph" if self.engine is None else self.engine.NAME
 
-            prepare_fitting_weights(self.fitting_networks)
+    def prepare_weights(self, *, snapshot: bool) -> "CanonicalRoute":
+        """Bind packed weights when the selected engine supplies a packer."""
         prepare = getattr(self.engine, "prepare_weights", None)
         if prepare is None:
             return self
@@ -280,8 +342,8 @@ def resolve_readout(
         return "the readout requires Cartesian vector features"
     if module.uses_charge_spin() and not (as_compressed or charge_input):
         return (
-            "the long-range module reads the charge state of each frame, "
-            "which the compression of the whole model folds"
+            "this readout requires a fixed charge state. Compress the full model "
+            "to fold the state into the model constants"
         )
     select = getattr(module, "canonical_readout", None)
     if select is None:
@@ -368,7 +430,6 @@ def resolve_canonical_lower(
             continue
         return replace(
             check,
-            evaluator=engine.NAME,
             engine=engine,
             parts=parts,
             device=target,
@@ -383,9 +444,15 @@ def resolve_canonical_lower(
         and model.get_dim_aparam() == 0
         and not atomic.required_topologies()
     ):
+        if atomic.has_message_passing_across_ranks() and not supports_exchange(
+            target, compact=True
+        ):
+            return CanonicalRoute(
+                status=CanonicalStatus.FALLBACK,
+                reason=f"The compact graph requires border exchange on {target}.",
+            )
         return CanonicalRoute(
             status=CanonicalStatus.SELECTED,
-            evaluator="graph",
             device=target,
             reason=reason,
         )

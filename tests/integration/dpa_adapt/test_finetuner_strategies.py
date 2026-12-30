@@ -40,8 +40,9 @@ def test_train_selected_descriptor(
     (output / "model.ckpt-1.pt").touch()
     tuner = DPAFineTuner(
         pretrained,
+        model_branch="source" if strategy == "frozen_head" else "first",
         strategy=strategy,
-        init_branch="source",
+        init_branch=None if strategy == "frozen_head" else "source",
         type_map=["O", "H"] if strategy == "frozen_head" else None,
         property_name="gap",
         fparam_dim=width,
@@ -193,4 +194,16 @@ def test_frozen_contact_geometry(
     ):
         before = source.eval_descriptor(coords, None, [0, 1, 1])
         after = fitted.eval_descriptor(coords, None, [0, 1, 1])
+        if canonical:
+            expected_prop = fitted.eval(coords, None, [0, 1, 1])[0]
     np.testing.assert_allclose(after, before, rtol=1e-10, atol=1e-12)
+    if canonical:
+        frozen_path = tuner.freeze(tmp_path / "dpa4c_head")
+        assert frozen_path == str((tmp_path / "dpa4c_head.pte").absolute())
+        with DeepEval(frozen_path) as frozen:
+            np.testing.assert_allclose(
+                frozen.eval(coords, None, [0, 1, 1])[0],
+                expected_prop,
+                rtol=1e-10,
+                atol=1e-12,
+            )

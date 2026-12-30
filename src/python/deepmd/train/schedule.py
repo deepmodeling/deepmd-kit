@@ -16,6 +16,13 @@ from typing import (
 
 import numpy as np
 
+from deepmd.config.training import (
+    DEFAULT_MODEL_PROB_POLICY,
+    training_budget,
+)
+from deepmd.data.sampling import (
+    compute_total_numb_batch,
+)
 from deepmd.loggers import (
     is_node_main_process,
 )
@@ -23,6 +30,7 @@ from deepmd.loggers import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterable,
         Mapping,
         Sequence,
     )
@@ -42,26 +50,33 @@ class StepSchedule:
     model_prob: np.ndarray | None = None
 
 
-def _task_values(
-    keys: Sequence[str], field: str, values: Mapping[str, float]
-) -> np.ndarray:
+def _task_values(keys: Iterable[str], values: Mapping[str, float]) -> np.ndarray:
     """Align a per-task option to the order used by the sampler."""
-    missing = [key for key in keys if key not in values]
-    if missing:
-        raise ValueError(f"training.{field} must specify all tasks, missing {missing}")
     return np.asarray([values[key] for key in keys], dtype=np.float64)
 
 
 def _epoch_lengths(
-    keys: Sequence[str],
-    epoch_length: Callable[[str], int],
+    tasks: Mapping[str, TrainingTask],
+    world_size: int,
     broadcast: Callable[[list[int]], Sequence[int]] | None,
 ) -> np.ndarray:
-    """Use the chief's lengths so every rank enters the same collectives."""
-    lengths = [int(epoch_length(key)) for key in keys]
+    """Resolve rank-local workloads and use the chief's integer lengths.
+
+    Each reader accounts for its own distributed padding. Replicated readers
+    divide their global workload across ranks. Rounding near integer boundaries
+    can vary across hosts, so every rank must adopt the same schedule.
+    """
+    lengths = []
+    for task in tasks.values():
+        data = task.training_data
+        lengths.append(
+            compute_total_numb_batch(
+                data.get_epoch_batch_counts(world_size), data.sys_probs
+            )
+        )
     if broadcast is not None:
         lengths = list(broadcast(lengths))
-    for key, length in zip(keys, lengths, strict=True):
+    for key, length in zip(tasks, lengths, strict=True):
         if length <= 0:
             raise ValueError(
                 f"Number of training batches per epoch must be positive for "
@@ -75,7 +90,7 @@ def resolve_step_schedule(
     *,
     multi_task: bool,
     tasks: Mapping[str, TrainingTask],
-    epoch_length: Callable[[str], int],
+    world_size: int = 1,
     broadcast: Callable[[list[int]], Sequence[int]] | None = None,
     rank: int = 0,
 ) -> StepSchedule:
@@ -86,36 +101,17 @@ def resolve_step_schedule(
     steps. Only the combined budget rounds up. Explicit probabilities for
     a fixed budget bypass reader size and epoch length calculations.
     """
-    keys = list(tasks)
-    policy = training_params.get("model_prob_policy", "native_size")
-    if policy not in ("native_size", "epoch_length"):
-        raise ValueError(
-            "training.model_prob_policy must be native_size or epoch_length"
-        )
-    if "model_prob_policy" in training_params and (not multi_task or len(keys) < 2):
-        raise ValueError("training.model_prob_policy requires at least two tasks")
-
-    steps = training_params.get("numb_steps")
-    field = "num_epoch_dict" if multi_task else "numb_epoch"
-    epochs = training_params.get(field)
-    if multi_task and not epochs:
-        epochs = None
-    if steps is not None and epochs is not None:
-        raise ValueError(
-            f"training.numb_steps and training.{field} are mutually exclusive."
-        )
-    if steps is None and epochs is None:
-        raise ValueError(f"Either training.numb_steps or training.{field} must be set.")
-
-    if epochs is not None:
+    field = training_budget(training_params, multi_task=multi_task, tasks=tasks)
+    if field != "numb_steps":
+        epochs = training_params[field]
         targets = (
-            _task_values(keys, field, epochs)
+            _task_values(tasks, epochs)
             if multi_task
             else np.asarray([epochs], dtype=np.float64)
         )
         if not np.isfinite(targets).all() or np.any(targets <= 0.0):
             raise ValueError(f"training.{field} must be finite and positive.")
-        lengths = _epoch_lengths(keys, epoch_length, broadcast)
+        lengths = _epoch_lengths(tasks, world_size, broadcast)
         with np.errstate(over="ignore"):
             weights = targets * lengths
             total = weights.sum()
@@ -132,14 +128,16 @@ def resolve_step_schedule(
             )
         return StepSchedule(steps, weights / total if multi_task else None)
 
+    steps = int(training_params[field])
     if not multi_task:
-        return StepSchedule(int(steps))
+        return StepSchedule(steps)
 
+    policy = training_params.get("model_prob_policy", DEFAULT_MODEL_PROB_POLICY)
     probabilities = training_params.get("model_prob")
     if probabilities:
-        weights = _task_values(keys, "model_prob", probabilities)
+        weights = _task_values(tasks, probabilities)
     elif policy == "epoch_length":
-        weights = _epoch_lengths(keys, epoch_length, broadcast)
+        weights = _epoch_lengths(tasks, world_size, broadcast)
     else:
         if is_node_main_process(rank):
             log.info(
@@ -156,4 +154,4 @@ def resolve_step_schedule(
         raise ValueError(
             "Task weights must be non-negative with a finite, positive sum."
         )
-    return StepSchedule(int(steps), weights / total)
+    return StepSchedule(steps, weights / total)

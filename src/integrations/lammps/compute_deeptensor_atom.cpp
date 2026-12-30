@@ -10,6 +10,7 @@
 #include "error.h"
 #include "force.h"
 #include "memory.h"
+#include "model_frame.h"
 #include "neigh_request.h"
 #include "neighbor.h"
 #include "pair.h"
@@ -19,7 +20,6 @@ using namespace LAMMPS_NS;
 
 namespace {
 
-#if LAMMPS_VERSION_NUMBER >= 20220803
 // Pair::init has populated cutsq, but Neighbor::init has not yet computed
 // the minimum neighbor cutoff for this run.
 bool pair_covers_cutoff(const Pair* pair, int ntypes, double cutoff) {
@@ -36,7 +36,6 @@ bool pair_covers_cutoff(const Pair* pair, int ntypes, double cutoff) {
   }
   return true;
 }
-#endif
 
 // LAMMPS releases with distinct maximum and fixed cutoffs require a
 // uniform analysis radius even when pair cutoffs depend on the types.
@@ -92,9 +91,7 @@ void ComputeDeeptensorAtom::init() {
   }
   // A list first built at an intermittent output step would use a
   // different displacement origin from the global skin check.
-#if LAMMPS_VERSION_NUMBER >= 20220324
   auto* request = neighbor->add_request(this, NeighConst::REQ_FULL);
-#if LAMMPS_VERSION_NUMBER >= 20220803
   // LAMMPS compares requests before adding the skin or deciding whether
   // the pair list covers every type pair. Both affect list reuse across runs.
   const auto coverage =
@@ -105,17 +102,6 @@ void ComputeDeeptensorAtom::init() {
   }
   request->set_id(request_id);
   set_tensor_cutoff(request, cutoff, 0);
-#else
-  set_tensor_cutoff(request, radius, 0);
-#endif
-#else
-  const int index = neighbor->request(this, instance_me);
-  auto* request = neighbor->requests[index];
-  request->half = request->pair = 0;
-  request->compute = request->full = 1;
-  request->cut = 1;
-  request->cutoff = radius;
-#endif
 }
 
 void ComputeDeeptensorAtom::init_list(int, NeighList* ptr) { list = ptr; }

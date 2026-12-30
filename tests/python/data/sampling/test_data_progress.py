@@ -3,12 +3,18 @@
 
 import unittest
 
+import pytest
+
 from deepmd.data import random as dp_random
 from deepmd.data.progress import (
     collect_training_data_progress,
     preserve_training_data_progress,
     restore_training_data_progress,
 )
+
+from ...support.sampling import preserve_data_rng as preserve_data_rng
+
+pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 
 class _Source:
@@ -57,14 +63,16 @@ class TestDataProgress(unittest.TestCase):
     def test_incompatible_payload_rejected_before_source_restore(self) -> None:
         sources = {"water": _Source()}
         progress = collect_training_data_progress(sources)
-        for changed in (
-            {"version": 999},
-            {"tasks": []},
-            {"tasks": {"ice": {"cursor": 5}}},
+        sources["water"].cursor = 7
+        missing_rng = progress.copy()
+        del missing_rng["rng"]
+        for invalid, reason in (
+            (progress | {"version": 999}, "version"),
+            (progress | {"tasks": []}, "mapping"),
+            (progress | {"tasks": {"ice": {"cursor": 5}}}, "tasks differ"),
+            (missing_rng, "selection RNG"),
         ):
-            with self.subTest(changed=changed), self.assertRaises(ValueError):
-                restore_training_data_progress(sources, progress | changed)
-        del progress["rng"]
-        with self.assertRaises(ValueError):
-            restore_training_data_progress(sources, progress)
-        self.assertEqual(sources["water"].cursor, 0)
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(ValueError, reason):
+                    restore_training_data_progress(sources, invalid)
+                self.assertEqual(sources["water"].cursor, 7)

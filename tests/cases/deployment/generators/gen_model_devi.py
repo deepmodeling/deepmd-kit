@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Generate model_devi_md0.pt2 and model_devi_md1.pt2 test models.
+"""Export two SE-A models with different seeds and fitting widths for deviation tests.
 
-Creates two SE(A) models with fparam/aparam + default_fparam, using different
-seeds so they produce different weights. This gives meaningful deviations for
-DeepPotModelDevi tests. Prints precomputed reference values for C++ tests.
+Both models accept frame and atomic parameters and provide a default frame parameter.
 """
 
 import copy
-import os
 
 import numpy as np
 
+from ...data.deviation import (
+    deviation_statistics,
+)
 from ...data.water import (
-    six_atom_inputs,
+    DEFAULT_FPARAM,
+    oxygen_inputs,
 )
 from ...paths import (
     model_dir,
@@ -28,7 +29,6 @@ from .gen_common import (
 def main() -> None:
     prepare_runtime()
 
-    # ---- 1. Model config (SE(A) + fparam + aparam + default_fparam) ----
     config = {
         "type_map": ["O"],
         "descriptor": {
@@ -45,18 +45,15 @@ def main() -> None:
             "set_davg_zero": False,
             "precision": "default",
             "trainable": True,
-            "seed": 1,
         },
         "fitting_net": {
             "type": "ener",
-            "neuron": [5, 5, 5],
             "activation_function": "tanh",
             "resnet_dt": True,
             "numb_fparam": 1,
             "numb_aparam": 1,
-            "default_fparam": [0.25852028],
+            "default_fparam": [DEFAULT_FPARAM],
             "precision": "default",
-            "seed": 1,
             "atom_ener": [],
             "rcond": 0.001,
             "trainable": True,
@@ -64,114 +61,43 @@ def main() -> None:
         },
     }
 
-    # ---- 2. Build two models with different seeds AND fitting sizes ----
-    # Using different fitting neuron sizes ensures meaningfully different outputs
-    # (same arch + different seeds produces near-identical small random forces).
-    fitting_neurons = [[5, 5, 5], [10, 10, 10]]
-
     from deepmd.export.serialization import (
         deserialize_to_file,
     )
-
-    base_dir = model_dir(create=True)
-
-    models = []
-    for idx, seed in enumerate([1, 2]):
-        cfg = copy.deepcopy(config)
-        cfg["descriptor"]["seed"] = seed
-        cfg["fitting_net"]["seed"] = seed
-        cfg["fitting_net"]["neuron"] = fitting_neurons[idx]
-        pt2_path = os.path.join(base_dir, f"model_devi_md{idx}.pt2")
-        print(f"Exporting to {pt2_path} ...")  # noqa: T201
-        deserialize_to_file(pt2_path, model_record(cfg), do_atomic_virial=True)
-        models.append(pt2_path)
-
-    print("Export done.")  # noqa: T201
-
-    # ---- 3. Run inference via DeepPot ----
     from deepmd.infer import (
         DeepPot,
     )
 
-    coord, box, _ = six_atom_inputs()
-    atype = [0] * 6
-    fparam_val = np.array([0.25852028], dtype=np.float64)
-    aparam_val = np.array([0.25852028] * 6, dtype=np.float64)
+    directory = model_dir(create=True)
+    coord, box, atype, fparam, aparam = oxygen_inputs()
+    predictions = []
+    for index, (seed, width) in enumerate(((1, 5), (2, 10))):
+        cfg = copy.deepcopy(config)
+        cfg["descriptor"]["seed"] = seed
+        cfg["fitting_net"].update(seed=seed, neuron=[width] * 3)
+        archive = str(directory / f"model_devi_md{index}.pt2")
+        print(f"Exporting to {archive}")  # noqa: T201
+        deserialize_to_file(archive, model_record(cfg), do_atomic_virial=True)
+        with DeepPot(archive) as dp:
+            predictions.append(
+                dp.eval(coord, box, atype, fparam=fparam, aparam=aparam, atomic=True)
+            )
 
-    # Use the same two predictions for C++ deviation statistics and LAMMPS.
-    dp0 = DeepPot(models[0])
-    dp1 = DeepPot(models[1])
-
-    e0, f0, v0, _, av0 = dp0.eval(
-        coord, box, atype, fparam=fparam_val, aparam=aparam_val, atomic=True
+    (e0, f0, v0, _, av0), (_, f1, v1, _, av1) = predictions
+    statistics, _ = deviation_statistics(
+        np.stack((f0[0], f1[0])), np.stack((v0[0], v1[0]))
     )
-    _, f1, v1, _, av1 = dp1.eval(
-        coord, box, atype, fparam=fparam_val, aparam=aparam_val, atomic=True
-    )
-
-    nloc = len(atype)
-    nmodel = 2
-
-    # std_f: per-atom force std
-    f0_flat = f0[0].flatten()  # (nloc*3,)
-    f1_flat = f1[0].flatten()
-    std_f = np.zeros(nloc)
-    for ii in range(nloc):
-        avg_f = np.zeros(3)
-        for dd in range(3):
-            avg_f[dd] = (f0_flat[ii * 3 + dd] + f1_flat[ii * 3 + dd]) / nmodel
-        std_val = 0.0
-        for kk, fk in enumerate([f0_flat, f1_flat]):
-            for dd in range(3):
-                tmp = fk[ii * 3 + dd] - avg_f[dd]
-                std_val += tmp * tmp
-        std_val /= nmodel
-        std_f[ii] = np.sqrt(std_val)
-
-    max_std_f = np.max(std_f)
-    min_std_f = np.min(std_f)
-    avg_std_f = np.mean(std_f)
-
-    print("\n// ---- Deviation stats ----")  # noqa: T201
-    print(f"// std_f: max={max_std_f:.18e}  min={min_std_f:.18e}  avg={avg_std_f:.18e}")  # noqa: T201
-
-    # std_v: per-component virial std (virial normalized by natoms)
-    v0_flat = v0[0].flatten() / nloc  # (9,)
-    v1_flat = v1[0].flatten() / nloc
-    std_v = np.zeros(9)
-    for ii in range(9):
-        avg_v = (v0_flat[ii] + v1_flat[ii]) / nmodel
-        std_val = 0.0
-        for vk in [v0_flat, v1_flat]:
-            tmp = vk[ii] - avg_v
-            std_val += tmp * tmp
-        std_val /= nmodel
-        std_v[ii] = np.sqrt(std_val)
-
-    max_std_v = np.max(std_v)
-    min_std_v = np.min(std_v)
-    # mystd: sqrt(mean(x^2))
-    mystd_v = np.sqrt(np.mean(std_v**2))
-
-    print(f"// std_v: max={max_std_v:.18e}  min={min_std_v:.18e}  mystd={mystd_v:.18e}")  # noqa: T201
-
-    # ---- 5. Write sidecar reference for C++ Precomputed test ----
-    ref_path = os.path.join(base_dir, "model_devi.expected")
     write_expected_ref(
-        ref_path,
+        directory / "model_devi.expected",
         sections={
             "lammps": {"e": e0, "f": f0, "av": av0, "f2": f1, "av2": av1},
             "default": {
-                # Layout: (max, min, avg) for std_f; (max, min, mystd) for std_v.
-                "expected_md_f": np.array([max_std_f, min_std_f, avg_std_f]),
-                "expected_md_v": np.array([max_std_v, min_std_v, mystd_v]),
+                "expected_md_f": statistics[3:],
+                "expected_md_v": statistics[:3],
             },
         },
         source_script=__file__,
     )
-    print(f"Wrote {ref_path}")  # noqa: T201
-
-    print("\nDone!")  # noqa: T201
 
 
 if __name__ == "__main__":

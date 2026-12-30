@@ -1,185 +1,122 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+"""Synthetic atomistic frames and their LMDB storage format."""
+
+from collections.abc import (
+    Iterable,
+    Iterator,
+)
+from pathlib import (
+    Path,
+)
+
 import lmdb
 import msgpack
 import numpy as np
 
 
-def _make_frame(natoms: int = 6, seed: int = 0) -> dict:
-    """Create a synthetic frame dict for testing.
+def write_lmdb(path: str | Path, metadata: dict, frames: Iterable[dict]) -> str:
+    """Store the declared frames under keys formatted according to the metadata."""
+    with (
+        lmdb.open(str(path), map_size=50 * 1024 * 1024) as env,
+        env.begin(write=True) as txn,
+    ):
+        txn.put(b"__metadata__", msgpack.packb(metadata, use_bin_type=True))
+        for index, frame in zip(range(metadata["nframes"]), frames, strict=True):
+            key = format(index, metadata["frame_idx_fmt"]).encode()
+            txn.put(key, msgpack.packb(frame, use_bin_type=True))
+    return str(path)
 
-    Generates atom_types with roughly 1/3 type-0 and 2/3 type-1.
-    """
+
+def _array(values: np.ndarray, *, named_type: bool = False) -> dict:
+    return {
+        "type": str(values.dtype) if named_type else values.dtype.str,
+        "shape": values.shape,
+        "data": values.tobytes(),
+    }
+
+
+def _type_counts(natoms: int) -> list[int]:
+    oxygen = max(1, natoms // 3)
+    return [oxygen, natoms - oxygen]
+
+
+def _make_frame(natoms: int = 6, seed: int = 0) -> dict:
+    """Create one binary system with roughly one oxygen for two hydrogens."""
     rng = np.random.RandomState(seed)
-    n_type0 = max(1, natoms // 3)
-    n_type1 = natoms - n_type0
-    atype = np.array([0] * n_type0 + [1] * n_type1, dtype=np.int64)
+    counts = _type_counts(natoms)
     return {
         "atom_names": ["O", "H"],
-        "atom_numbs": [
-            {
-                "type": "<i8",
-                "shape": (1,),
-                "data": np.array([n_type0], dtype=np.int64).tobytes(),
-            },
-            {
-                "type": "<i8",
-                "shape": (1,),
-                "data": np.array([n_type1], dtype=np.int64).tobytes(),
-            },
-        ],
-        "atom_types": {
-            "type": "<i8",
-            "shape": (natoms,),
-            "data": atype.tobytes(),
-        },
-        "coords": {
-            "type": "<f8",
-            "shape": (natoms, 3),
-            "data": rng.randn(natoms, 3).astype(np.float64).tobytes(),
-        },
-        "cells": {
-            "type": "<f8",
-            "shape": (3, 3),
-            "data": (np.eye(3) * 10.0).astype(np.float64).tobytes(),
-        },
-        "energies": {
-            "type": "<f8",
-            "shape": (1,),
-            "data": rng.randn(1).astype(np.float64).tobytes(),
-        },
-        "forces": {
-            "type": "<f8",
-            "shape": (natoms, 3),
-            "data": rng.randn(natoms, 3).astype(np.float64).tobytes(),
-        },
+        "atom_numbs": [_array(np.array([n], dtype=np.int64)) for n in counts],
+        "atom_types": _array(np.repeat(np.arange(2, dtype=np.int64), counts)),
+        "coords": _array(rng.randn(natoms, 3)),
+        "cells": _array(np.eye(3) * 10.0),
+        "energies": _array(rng.randn(1)),
+        "forces": _array(rng.randn(natoms, 3)),
     }
 
 
 def _create_lmdb(path: str, nframes: int = 10, natoms: int = 6) -> str:
-    """Create a test LMDB database with uniform nloc."""
-    n_type0 = max(1, natoms // 3)
-    n_type1 = natoms - n_type0
-    env = lmdb.open(path, map_size=10 * 1024 * 1024)
-    with env.begin(write=True) as txn:
-        meta = {
-            "nframes": nframes,
-            "frame_idx_fmt": "012d",
-            "system_info": {
-                "natoms": [n_type0, n_type1],
-                "formula": "test",
-            },
-        }
-        txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
-        for i in range(nframes):
-            key = format(i, "012d").encode()
-            frame = _make_frame(natoms=natoms, seed=i)
-            txn.put(key, msgpack.packb(frame, use_bin_type=True))
-    env.close()
-    return path
+    """Create a database with a uniform atom count and no frame index."""
+    metadata = {
+        "nframes": nframes,
+        "frame_idx_fmt": "012d",
+        "system_info": {"natoms": _type_counts(natoms), "formula": "test"},
+    }
+    return write_lmdb(path, metadata, (_make_frame(natoms, i) for i in range(nframes)))
 
 
 def _create_mixed_nloc_lmdb(path: str) -> str:
-    """Create an LMDB with frames of different atom counts.
-
-    Frames 0-3: 6 atoms, Frames 4-7: 9 atoms, Frames 8-9: 12 atoms.
-    """
-    frames_spec = [(6, 4), (9, 4), (12, 2)]  # (natoms, count)
-    total = sum(c for _, c in frames_spec)
-    env = lmdb.open(path, map_size=10 * 1024 * 1024)
-    with env.begin(write=True) as txn:
-        meta = {
-            "nframes": total,
-            "frame_idx_fmt": "012d",
-            "system_info": {
-                "natoms": [2, 4],  # first frame's type counts
-                "formula": "mixed",
-            },
-        }
-        txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
-        idx = 0
-        for natoms, count in frames_spec:
-            for j in range(count):
-                txn.put(
-                    format(idx, "012d").encode(),
-                    msgpack.packb(
-                        _make_frame(natoms=natoms, seed=idx), use_bin_type=True
-                    ),
-                )
-                idx += 1
-    env.close()
-    return path
+    """Vary atom counts without an explicit frame index in the metadata."""
+    sizes = [6] * 4 + [9] * 4 + [12] * 2
+    metadata = {
+        "nframes": len(sizes),
+        "frame_idx_fmt": "012d",
+        "system_info": {"natoms": _type_counts(sizes[0]), "formula": "mixed"},
+    }
+    return write_lmdb(path, metadata, (_make_frame(n, i) for i, n in enumerate(sizes)))
 
 
 def _create_lmdb_with_system_ids(
     path: str,
     system_frames: list[int],
-    natoms: int = 6,
+    natoms: int | list[int] = 6,
     type_map: list[str] | None = None,
 ) -> str:
-    """Create a test LMDB with frame_system_ids in metadata."""
-    total = sum(system_frames)
-    n_type0 = max(1, natoms // 3)
-    n_type1 = natoms - n_type0
-    frame_system_ids = []
-    for sid, nf in enumerate(system_frames):
-        frame_system_ids.extend([sid] * nf)
-
-    env = lmdb.open(path, map_size=50 * 1024 * 1024)
-    with env.begin(write=True) as txn:
-        meta = {
-            "nframes": total,
-            "frame_idx_fmt": "012d",
-            "system_info": {"natoms": [n_type0, n_type1]},
-            "frame_system_ids": frame_system_ids,
-            "frame_nlocs": [natoms] * total,
-        }
-        if type_map is not None:
-            meta["type_map"] = type_map
-        txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
-        for i in range(total):
-            key = format(i, "012d").encode()
-            frame = _make_frame(natoms=natoms, seed=i % 100)
-            txn.put(key, msgpack.packb(frame, use_bin_type=True))
-    env.close()
-    return path
+    """Index frames by system and by the atom count of each system."""
+    counts = [natoms] * len(system_frames) if isinstance(natoms, int) else natoms
+    ids = np.repeat(np.arange(len(system_frames)), system_frames).tolist()
+    sizes = [counts[i] for i in ids]
+    metadata = {
+        "nframes": len(ids),
+        "frame_idx_fmt": "012d",
+        "system_info": {"natoms": _type_counts(counts[0])},
+        "frame_system_ids": ids,
+        "frame_nlocs": sizes,
+    }
+    if type_map is not None:
+        metadata["type_map"] = type_map
+    frames = (_make_frame(n, i % 100) for i, n in enumerate(sizes))
+    return write_lmdb(path, metadata, frames)
 
 
 def _create_lmdb_with_extra_keys(
     path: str, nframes: int = 5, natoms: int = 6, extra_keys: dict | None = None
 ) -> str:
-    """Create a test LMDB with extra per-frame keys (e.g. atom_pref, fparam).
+    """Supply extra labels as a mapping from name to (shape function, dtype)."""
+    metadata = {
+        "nframes": nframes,
+        "frame_idx_fmt": "012d",
+        "type_map": ["O", "H"],
+        "system_info": {"natoms": _type_counts(natoms)},
+    }
 
-    Parameters
-    ----------
-    extra_keys : dict
-        key -> (shape_fn, dtype) where shape_fn(natoms) returns the array shape.
-        Example: {"atom_pref": (lambda n: (n,), np.float64)}
-    """
-    n_type0 = max(1, natoms // 3)
-    n_type1 = natoms - n_type0
-    extra_keys = extra_keys or {}
-    env = lmdb.open(path, map_size=10 * 1024 * 1024)
-    with env.begin(write=True) as txn:
-        meta = {
-            "nframes": nframes,
-            "frame_idx_fmt": "012d",
-            "type_map": ["O", "H"],
-            "system_info": {"natoms": [n_type0, n_type1]},
-        }
-        txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+    def frames() -> Iterator[dict]:
         rng = np.random.RandomState(0)
-        for i in range(nframes):
-            frame = _make_frame(natoms=natoms, seed=i)
-            for ek, (shape_fn, dtype) in extra_keys.items():
-                arr = rng.rand(*shape_fn(natoms)).astype(dtype)
-                frame[ek] = {
-                    "type": str(arr.dtype),
-                    "shape": list(arr.shape),
-                    "data": arr.tobytes(),
-                }
-            txn.put(
-                format(i, "012d").encode(),
-                msgpack.packb(frame, use_bin_type=True),
-            )
-    env.close()
-    return path
+        for index in range(nframes):
+            frame = _make_frame(natoms, index)
+            for name, (shape, dtype) in (extra_keys or {}).items():
+                values = rng.rand(*shape(natoms)).astype(dtype)
+                frame[name] = _array(values, named_type=True)
+            yield frame
+
+    return write_lmdb(path, metadata, frames())

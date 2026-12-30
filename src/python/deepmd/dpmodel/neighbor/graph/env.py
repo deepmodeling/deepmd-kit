@@ -14,7 +14,6 @@ from __future__ import (
 
 from typing import (
     TYPE_CHECKING,
-    Any,
     NamedTuple,
 )
 
@@ -27,6 +26,7 @@ from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
+    normalize_slot_rows,
     raw_edge_env_mat,
 )
 from deepmd.dpmodel.precision import (
@@ -56,14 +56,11 @@ class SlotEnvMat(NamedTuple):
 
     def vacant(self) -> Array:
         """Normalize zero geometry once per center type and slot."""
-        return _scale_slot_rows(-self.davg, self.dstd, self.env.dtype)
-
-
-def _scale_slot_rows(centered: Array, std: Array, dtype: Any) -> Array:
-    """Round after both subtraction and division, as in EnvMat.call."""
-    xp = array_api_compat.array_namespace(centered)
-    centered = xp.astype(centered, dtype, copy=False)
-    return xp.astype(centered / std, dtype, copy=False)
+        xp = array_api_compat.array_namespace(self.davg)
+        zero = xp.zeros(
+            (), dtype=self.env.dtype, device=array_api_compat.device(self.env)
+        )
+        return normalize_slot_rows(zero, self.davg, self.dstd)
 
 
 def slot_env_mat(
@@ -109,7 +106,7 @@ def slot_env_mat(
     index = centers * nnei + slot
     avg = xp_take_rows(xp.reshape(davg, (-1, dim)), index)
     std = xp_take_rows(xp.reshape(dstd, (-1, dim)), index)
-    env = _scale_slot_rows(env - avg, std, env.dtype)
+    env = normalize_slot_rows(env, avg, std)
     return SlotEnvMat(dst, env, sw, vec, length, davg, dstd)
 
 

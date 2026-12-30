@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Bounded prefetch and ordered collection of decoded batches."""
 
-import logging
 from concurrent.futures import (
     Future,
 )
@@ -9,15 +8,10 @@ from concurrent.futures import wait as futures_wait
 from concurrent.futures.process import (
     BrokenProcessPool,
 )
-from dataclasses import (
-    dataclass,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
 )
-
-import numpy as np
 
 from deepmd.data.fields import (
     DataBatch,
@@ -25,7 +19,6 @@ from deepmd.data.fields import (
 )
 
 from .batch import (
-    _merge_lmdb_chunks,
     _prepare_model_box,
 )
 from .progress import (
@@ -35,6 +28,7 @@ from .workers import (
     _acquire_lmdb_executor,
     _decode_lmdb_worker_chunk,
     _LmdbPoolEntry,
+    _merge_worker_chunks,
     _release_lmdb_executor,
 )
 
@@ -47,11 +41,9 @@ if TYPE_CHECKING:
         LmdbDataReader,
     )
 
-    from .layout import (
-        BatchLayout,
+    from .sampling import (
+        LmdbBatchSampler,
     )
-
-log = logging.getLogger(__name__)
 
 
 #: Seconds between two liveness checks while waiting on the decoder pool. The
@@ -60,34 +52,21 @@ log = logging.getLogger(__name__)
 _DECODER_LIVENESS_INTERVAL = 5.0
 
 
-@dataclass
-class _PendingBatch:
-    """A batch handed to the decoder pool, and the indices that produced it.
-
-    The indices are retained so that the batch can still be decoded in this
-    process should the pool fail to deliver it.
-    """
-
-    indices: list[int]
-    futures: list[Future[dict[str, Any]]]
-
-
 class LmdbBatchIterator:
-    """Deterministic same-nloc batches with parallel decode and one prefetch.
+    """Decode batches in sampler order and prefetch at most one batch.
 
     The sampler remains in the parent process. Worker tasks receive only the
     selected integer frame keys and compact decoder state, so the dataset-wide
     metadata is never duplicated. Data tasks in the same rank share one
     process pool while retaining independent samplers and pending batches.
-    Before a new pass is prefetched, samplers exposing ``set_epoch`` are
-    advanced to the next deterministic shuffle state.
+    The cursor selects each epoch before scheduling its first batch.
 
     Parameters
     ----------
     reader
         LMDB reader that owns metadata and the synchronous transaction.
     sampler
-        Finite sized iterable yielding dataset-index batches.
+        LMDB sampler providing an indexed plan and frame counts per step.
     num_workers
         Decoder process count. Zero or one selects synchronous decoding.
     """
@@ -95,7 +74,7 @@ class LmdbBatchIterator:
     def __init__(
         self,
         reader: "LmdbDataReader",
-        sampler: Any,
+        sampler: "LmdbBatchSampler",
         num_workers: int,
     ) -> None:
         if num_workers < 0:
@@ -104,7 +83,7 @@ class LmdbBatchIterator:
         self._cursor = BatchCursor(reader, sampler)
         self._num_workers = num_workers
         self._pool: _LmdbPoolEntry | None = None
-        self._pending: _PendingBatch | None = None
+        self._futures: list[Future[dict[str, Any]]] | None = None
         self._decoded: dict[str, Any] | None = None
         self._closed = False
 
@@ -120,14 +99,16 @@ class LmdbBatchIterator:
         if batch is None:
             batch = self._read()
         self._cursor.commit()
-        indices = self._cursor.indices()
-        futures = self._offer(indices)
-        if futures:
-            self._pending = _PendingBatch(indices, futures)
+        if (
+            self._num_workers > 1
+            and self._can_prefetch
+            and (self._pool is None or self._pool.healthy)
+        ):
+            self._futures = self._offer(self._cursor.indices())
         return batch
 
     def peek(self) -> dict[str, Any] | None:
-        """Finish an already scheduled decode without drawing or committing a batch.
+        """Decode the pending draw without advancing the consumed position.
 
         A single consumer may offload this call between successive reads. It
         must join the decode before accessing the iterator again. Stateful
@@ -135,21 +116,19 @@ class LmdbBatchIterator:
         """
         if self._decoded is not None:
             return self._decoded
-        if self._closed or self._cursor.pending is None or not self._can_prefetch:
+        if self._closed or not self._cursor.started or not self._can_prefetch:
             return None
         self._decoded = self._read()
         return self._decoded
 
     def _read(self) -> dict[str, Any]:
         indices = self._cursor.indices()
-        pending, self._pending = self._pending, None
-        if pending is None:
+        futures, self._futures = self._futures, None
+        if futures is None:
             futures = self._offer(indices)
-            if futures:
-                pending = _PendingBatch(indices, futures)
-        if pending is not None:
-            batch = self._collect(pending)
-        else:
+        batch = self._collect(futures) if futures else None
+        if batch is None:
+            # The cursor still owns this draw, including its transform key.
             batch = self._reader.decode_batch(indices, draw=self._cursor.draw_key())
         _prepare_model_box(batch)
         if "n_node" in batch:
@@ -166,70 +145,62 @@ class LmdbBatchIterator:
             self._pool = _acquire_lmdb_executor(self._num_workers)
         if not self._pool.healthy:
             return None
+        # A shared layout gives all contiguous chunks the same field widths.
+        keys = self._reader.original_keys(indices)
+        layout = self._reader.batch_layout(indices, draw=self._cursor.draw_key())
+        config = self._reader.worker_decode_config()
+        size, remainder = divmod(len(keys), self._num_workers)
+        futures = []
+        start = 0
         try:
-            return self._submit(indices)
-        except BrokenProcessPool:
-            self._lose_the_pool()
-            return None
-
-    def _collect(self, pending: _PendingBatch) -> dict[str, Any]:
-        """Return a batch from the pool, decoding it here if the pool cannot.
-
-        A decoder killed from outside -- by the kernel under memory pressure,
-        or by a signal aimed at the session the run was launched from -- ends
-        the batch one of two ways. Usually the pool notices and fails every
-        future it holds. Should the decoder die midway through writing a
-        result, however, the pool reads that partial result forever instead of
-        reporting itself broken, and the run stops with no diagnosis and no
-        error; punctuating the wait with a liveness check covers that case.
-        """
-        try:
-            if self._wait_for_decoder(pending.futures):
-                batch = _merge_lmdb_chunks(
-                    [future.result() for future in pending.futures]
+            for worker in range(self._num_workers):
+                stop = start + size + int(worker < remainder)
+                futures.append(
+                    self._pool.executor.submit(
+                        _decode_lmdb_worker_chunk,
+                        self._reader.lmdb_path,
+                        self._reader.snapshot_id,
+                        self._reader.frame_format,
+                        config,
+                        keys[start:stop],
+                        layout.chunk(start, stop),
+                    )
                 )
-                if self._reader.decode_config.frame_transform is None:
-                    for key in ("natoms", "real_natoms_vec"):
-                        batch[key] = batch[key].astype(np.int64, copy=False)
-                return batch
+                start = stop
         except BrokenProcessPool:
-            pass
-        self._lose_the_pool(pending.futures)
-        return self._reader.decode_batch(pending.indices, draw=self._cursor.draw_key())
+            self._retire_decoder(futures)
+            return None
+        return futures
+
+    def _collect(self, futures: list[Future[dict[str, Any]]]) -> dict[str, Any] | None:
+        """Collect in draw order, leaving a failed pool's draw unconsumed."""
+        if not self._wait_for_decoder(futures):
+            self._retire_decoder(futures)
+            return None
+        return _merge_worker_chunks(
+            [future.result() for future in futures], self._reader.decode_config
+        )
 
     def _wait_for_decoder(
         self,
         futures: "Sequence[Future[dict[str, Any]]]",
     ) -> bool:
         """Wait for submitted work while checking that its decoder survives."""
+        assert self._pool is not None
         remaining = set(futures)
         while remaining:
             _, remaining = futures_wait(remaining, timeout=_DECODER_LIVENESS_INTERVAL)
-            if remaining and self._decoder_exited():
+            if remaining and self._pool.decoder_exited():
                 return False
         return not any(
             isinstance(future.exception(), BrokenProcessPool) for future in futures
         )
 
-    def _decoder_exited(self) -> bool:
-        """Whether any decoder has exited, which the pool reports nowhere else."""
-        processes = getattr(self._pool.executor, "_processes", None) or {}
-        return any(process.exitcode is not None for process in processes.values())
-
-    def _lose_the_pool(self, futures: "Sequence[Future[dict[str, Any]]]" = ()) -> None:
-        """Disable the pool for every iterator sharing it, reporting it once."""
+    def _retire_decoder(self, futures: "Sequence[Future[dict[str, Any]]]") -> None:
+        assert self._pool is not None
+        self._pool.invalidate()
         for future in futures:
             future.cancel()
-        if self._pool is None or not self._pool.healthy:
-            return
-        self._pool.healthy = False
-        log.warning(
-            "An LMDB decoder process exited unexpectedly; decoding continues "
-            "in the training process. Throughput may drop. Set "
-            "DP_LMDB_NUM_WORKERS=1 to select in-process decoding from the "
-            "start, and launch the run under nohup or setsid so that the "
-            "decoders outlive the session that started it."
-        )
 
     @property
     def uniform_sampling_mass(self) -> float:
@@ -238,13 +209,18 @@ class LmdbBatchIterator:
 
     @property
     def uniform_nominal_mass(self) -> float:
-        """Return the mean sampling mass of this pass."""
+        """Return the nominal selection weight for the pending pass."""
         return self._cursor.uniform_nominal_mass
 
     @property
     def batch_pass_length(self) -> int:
         """Return the local length of the last consumed pass."""
         return self._cursor.batch_pass_length
+
+    @property
+    def planned_pass_length(self) -> int:
+        """Return the local length of the pass containing the next draw."""
+        return self._cursor.planned_pass_length
 
     def state_dict(self) -> dict[str, Any]:
         """Checkpoint consumed progress without serializing queued work."""
@@ -257,36 +233,7 @@ class LmdbBatchIterator:
         if self._closed:
             raise RuntimeError("cannot restore a closed LMDB batch iterator")
         self._cursor.load_state_dict(state, initial_epoch=initial_epoch)
-        self._discard_prefetch()
-
-    def _submit(self, indices: list[int]) -> list[Future[dict[str, Any]]]:
-        """Submit one batch as balanced contiguous chunks.
-
-        The batch layout is resolved here rather than per chunk, so that every
-        chunk decodes to the same field shapes and the results concatenate.
-        """
-        original_keys = self._reader.original_keys(indices)
-        layout = self._reader.batch_layout(indices, draw=self._cursor.draw_key())
-        workers = min(self._num_workers, len(original_keys))
-        base_size, remainder = divmod(len(original_keys), workers)
-        chunks: list[tuple[list[int], BatchLayout]] = []
-        start = 0
-        for worker_index in range(workers):
-            stop = start + base_size + int(worker_index < remainder)
-            chunks.append((original_keys[start:stop], layout.chunk(start, stop)))
-            start = stop
-        decode_config = self._reader.worker_decode_config()
-        return [
-            self._pool.executor.submit(
-                _decode_lmdb_worker_chunk,
-                self._reader.lmdb_path,
-                self._reader.frame_format,
-                decode_config,
-                chunk,
-                chunk_layout,
-            )
-            for chunk, chunk_layout in chunks
-        ]
+        self.discard_prefetch()
 
     @property
     def _can_prefetch(self) -> bool:
@@ -296,32 +243,30 @@ class LmdbBatchIterator:
         return transform is None or isinstance(transform, SampledFrameTransform)
 
     @property
-    def started(self) -> bool:
-        """Whether this iterator has acquired the shared process pool."""
-        return self._pool is not None
+    def layout_bound(self) -> bool:
+        """Whether a pending or consumed draw fixes the current layout."""
+        return self._cursor.started or self._cursor.pending is not None
 
     @property
     def closed(self) -> bool:
         """Whether this iterator has released its resources."""
         return self._closed
 
-    def _discard_prefetch(self) -> None:
+    def discard_prefetch(self) -> None:
         """Discard queued reads while preserving the shared pool's health state."""
         self._decoded = None
-        if self._pending is not None:
-            running = [
-                future for future in self._pending.futures if not future.cancel()
-            ]
+        futures, self._futures = self._futures, None
+        if futures is not None:
+            running = [future for future in futures if not future.cancel()]
             if running and not self._wait_for_decoder(running):
-                self._lose_the_pool(running)
-            self._pending = None
+                self._retire_decoder(running)
 
     def close(self) -> None:
         """Finish or cancel prefetched work and release the decoder pool."""
         if self._closed:
             return
         self._closed = True
-        self._discard_prefetch()
+        self.discard_prefetch()
         if self._pool is not None:
             self._pool = None
             _release_lmdb_executor(self._num_workers)

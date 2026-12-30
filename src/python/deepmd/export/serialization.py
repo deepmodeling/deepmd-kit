@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Portable model records and entry points for PyTorch Export deployment."""
 
+from __future__ import (
+    annotations,
+)
+
 import logging
 from pathlib import (
     Path,
+)
+from typing import (
+    TYPE_CHECKING,
+    Any,
 )
 
 from deepmd.dpmodel.serialization import (
@@ -17,34 +25,49 @@ from deepmd.execution.programs.archive import (
     read_archive,
     write_pt2_entries,
 )
+from deepmd.export import (
+    check_export_path,
+)
 from deepmd.pretrained import (
     resolve_model_path,
 )
 
+if TYPE_CHECKING:
+    from deepmd.execution.bindings.models import (
+        BaseModel,
+    )
+
 log = logging.getLogger(__name__)
 
 
-def serialize_from_file(model_file: str) -> dict:
-    """Read portable weights from a training checkpoint or deployment archive.
+def restore_export_head(
+    path: str, head: str | None = None
+) -> tuple[BaseModel, dict[str, Any]]:
+    """Restore a single task and its configuration from a resolved checkpoint path."""
+    from deepmd.execution.bindings.factory import (
+        restore_model_state,
+    )
+    from deepmd.execution.checkpoint import (
+        load_model_state,
+        select_checkpoint_head,
+    )
 
-    A checkpoint supplies the live model's neighborhood semantics. An exported
-    program records its concrete lower ABI and atomic virial support in metadata.
+    selected = select_checkpoint_head(load_model_state(path), head, require_head=True)
+    return restore_model_state(selected.state).eval(), selected.params
+
+
+def serialize_from_file(model_file: str) -> dict:
+    """Read portable source weights from a training checkpoint or deployment archive.
+
+    A checkpoint supplies the live model's neighborhood semantics. An archive
+    returns its stored source model record alongside the program's lower ABI,
+    neighborhood and atomic virial flags, without replacing source reciprocal
+    evaluation settings with deployment-only mesh overrides.
     """
     model_file = resolve_model_path(model_file, suffixes=(".pt", ".pt2", ".pte"))
     if model_file.endswith(".pt"):
-        from deepmd.execution.bindings.factory import (
-            restore_model_state,
-        )
-        from deepmd.execution.checkpoint import (
-            load_model_state,
-            select_checkpoint_head,
-        )
-
-        selected = select_checkpoint_head(
-            load_model_state(model_file), require_head=True
-        )
-        model = restore_model_state(selected.state).eval()
-        return serialize_model(model, selected.params)
+        model, params = restore_export_head(model_file)
+        return serialize_model(model, params)
     return read_archive(model_file).model_record()
 
 
@@ -74,17 +97,16 @@ def deserialize_to_file(
         ordinary graph layout. ``"nlist"`` requests a graph with bounded
         neighbors on models that support selection.
     with_comm : bool, optional
-        Include a communication artifact in ``.pt2`` exports for models with
-        cross-rank message passing, by default True. Disable for
-        single-process inference.
+        Include a separate MPI program in ``.pt2`` packages when required.
+        Set False to omit it for single-rank inference. Communication in
+        the main program is unchanged.
 
     Returns
     -------
     list[str]
         Ordered method citation keys embedded in the exported artifact.
     """
-    if not model_file.endswith((".pt2", ".pte")):
-        raise ValueError(f"Expected a .pt2 or .pte export path, got {model_file!r}.")
+    check_export_path(model_file)
     if "model_dict" in data["model"]:
         raise ValueError(
             "Export requires a single model. Use freeze --task to select a branch."
@@ -108,12 +130,11 @@ def deserialize_to_file(
 
     snapshot = resolve_export(model_file, data, lower_kind)
     log.info(
-        "Preparing model export to %s (descriptor=%s, lower=%s)...",
+        "Exporting %s with descriptors %s and graph layout %s.",
         model_file,
         ", ".join(snapshot.descriptors) or "none",
         snapshot.lower_kind,
     )
-    log.debug("Exporting %s with the %s lower", model_file, snapshot.lower_kind)
     with snapshot.kernel_policy():
         prepared = prepare_model(
             snapshot,

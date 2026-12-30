@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """DPA4 and DPA4C descriptor settings."""
 
+from collections.abc import (
+    Callable,
+)
+
 from dargs import (
     Argument,
 )
@@ -17,635 +21,442 @@ from deepmd.dpmodel.descriptor.dpa4 import (
 )
 from deepmd.dpmodel.descriptor.dpa4_nn.utils import (
     ATTN_RES_MODES,
+    RADIAL_SO2_MODES,
+    SO3_READOUT_MODES,
 )
 from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
+from deepmd.dpmodel.descriptor.dpa4c_nn.geometry import (
+    SUPPORTED_CHANNELS,
+    SUPPORTED_LMAX,
+)
 
 from ..common import (
     ACTIVATION_CHOICES,
-    PRECISION_CHOICES,
     component_field,
 )
 from ..experts import (
     moe_argument,
 )
+from . import (
+    fields,
+)
+
+_DENSITY_FLOOR = (
+    "A positive value sets the normalization floor to this multiple of the "
+    "mean neighborhood mass measured during training. For each atom, sum the "
+    "squared cutoff weights of its neighbors to obtain this mass. The floor "
+    "limits amplification in sparse neighborhoods. "
+)
+
+_FULL_NEIGHBORS = (
+    "Use every eligible neighbor within each cutoff. You can omit ``sel``. "
+    "Values such as ``auto`` and ``auto:factor`` neither trigger a neighbor "
+    "survey nor affect normalization."
+)
+_ATTN_RES = (
+    "The ``independent`` mode learns queries. The ``dependent`` mode derives "
+    "queries from the current state. Select ``none`` to disable this attention."
+)
+_GRID_PATHS = (
+    "A single value applies to all paths. Lists follow "
+    "``[node_wise, message_node, ffn]``. The final readout is independent."
+)
+
+
+def _radial_basis(field: Callable[..., Argument]) -> list[Argument]:
+    return [
+        field(
+            "basis_type",
+            str,
+            doc=(
+                "Use ``bessel`` or ``gaussian`` to train the frequencies or centers. "
+                "Use ``bessel/fix`` or ``gaussian/fix`` to keep them fixed."
+            ),
+        ),
+        field("n_radial", int, doc="Number of radial basis functions."),
+    ]
 
 
 def descrpt_dpa4c_args() -> list[Argument]:
     """Return the DPA4C descriptor arguments."""
     field = component_field(DescrptDPA4C)
     return [
+        Argument("sel", str, optional=True, doc=_FULL_NEIGHBORS),
         Argument(
             "rcut",
             [float, list[float]],
             optional=True,
             default=6.0,
             doc=(
-                "The cutoff radius shared by every message-passing block, or "
-                "a list of one non-increasing cutoff per block whose length "
-                "equals `n_blocks`. The first cutoff is the cutoff of the "
-                "neighbor graph and of the radial representation; the cutoff "
-                "of every further block bounds the edges its messages act on."
+                "Supply one positive cutoff in Å for all blocks or a non-increasing "
+                "list of ``n_blocks`` positive cutoffs in Å. The first cutoff sets "
+                "the range of the neighbor graph and radial basis. Each block uses "
+                "its own cutoff for messages."
             ),
         ),
         field(
             "channels",
             int,
             doc=(
-                "Scalar degree-zero and edge channel width. The default "
-                "degree profiles support 8, 16, 32, 64 and 128. An explicit "
-                "`degree_channels` profile sets this width to its first entry."
+                "Width of scalar and edge features. For standard profiles, "
+                f"choose from {', '.join(map(str, SUPPORTED_CHANNELS))}."
             ),
         ),
         field(
             "lmax",
             int,
-            doc="Maximum angular degree. Supported values are 2, 3, and 4.",
+            doc=f"Maximum angular degree. Choose from {', '.join(map(str, SUPPORTED_LMAX))}.",
         ),
-        field(
-            "basis_type",
-            str,
-            doc=(
-                "Radial basis type. Supported values are `bessel`, `gaussian`, "
-                "`bessel/fix` and `gaussian/fix`. The `/fix` forms keep the "
-                "Bessel frequencies or Gaussian centres at their initial "
-                "values instead of training them."
-            ),
-        ),
-        field(
-            "n_radial",
-            int,
-            doc=(
-                "Number of DPA4 radial basis functions forming the fixed "
-                "analytic radial input."
-            ),
-        ),
+        *_radial_basis(field),
         field(
             "radial_modes",
             int,
             doc=(
-                "Number of shared radial mode profiles that every ordered "
-                "atom-type pair mixes with its own coefficients. Zero leaves "
-                "each pair with a rescaled copy of one shared radial "
-                "function; larger values let each pair select its own radial "
-                "shape."
+                "Number of shared radial profiles that each ordered pair of atom "
+                "types mixes with its own coefficients. At zero, each pair rescales "
+                "one shared radial function."
             ),
         ),
         field(
             "n_blocks",
             int,
             doc=(
-                "Number of message-passing blocks. One block is the one-hop "
-                "descriptor. Every further block reads the features of the "
-                "edge sources in the previous block, widens the receptive "
-                "field by one cutoff and exchanges one node feature across "
-                "ranks. A model with several blocks extrapolates poorly in "
-                "pair contacts closer than about 0.45 of the covalent bond "
-                "length and should enable `bridging_method` wherever such "
-                "contacts can occur."
+                "Number of message-passing blocks, at least one. Each block adds "
+                "one hop to the receptive field. Use ``rcut`` to set each hop's range."
             ),
         ),
-        field(
-            "use_amp",
-            bool,
-            doc=(
-                "If True, run the per-edge stage under bfloat16 automatic "
-                "mixed precision on CUDA during training. This lowers the "
-                "dominant activation footprint, which scales with the edge "
-                "count. The destination reduction and the invariant readout "
-                "stay in the descriptor precision. Evaluation and inference "
-                "are governed independently by the `DP_AMP_INFER` environment "
-                "variable, so a model trained in full precision can still "
-                "infer under mixed precision, and the reverse."
-            ),
-        ),
-        field(
-            "exclude_types",
-            list[list[int]],
-            doc="Ordered atom-type pairs excluded from the descriptor.",
-        ),
+        field("exclude_types", list[list[int]], doc=fields.EXCLUDE_TYPES),
         Argument(
-            "precision",
-            str,
-            optional=True,
-            default="float32",
-            doc="Floating-point precision of descriptor parameters.",
+            "precision", str, optional=True, default="float32", doc=fields.PRECISION
         ),
-        field("trainable", bool, doc="Whether descriptor parameters are trainable."),
+        field("trainable", bool, doc=fields.TRAINABLE),
         field(
             "add_chg_spin_ebd",
             bool,
             doc=(
-                "Whether to condition the descriptor on the frame-level "
-                "`charge_spin` input `[charge, multiplicity]` of shape "
-                "`[nframes, 2]`. The embedded condition is added to the "
-                "center type embedding and to the hidden state of the "
-                "ordered type-pair encoder, so it changes how a given "
-                "geometry maps to the degree-wise moments. This is unrelated "
-                "to `model.spin`, which carries a per-atom magnetic moment."
+                "Condition the central type embedding and the hidden state of "
+                "the ordered type-pair encoder on the frame. " + fields.CHARGE_SPIN
             ),
         ),
         field(
             "default_chg_spin",
             list[float],
             doc=(
-                "Fallback `[charge, multiplicity]` used when `charge_spin` is "
-                "absent from the input data. Only read when "
-                "`add_chg_spin_ebd` is enabled. Data without `charge_spin` "
-                "take this condition in every frame, and with `vacuum_ref` it "
-                "is the reference condition of every element whose "
-                "`preset_out_bias` entry names none, so an atom without "
-                "neighbors in this condition has exactly its preset energy. "
-                "Compression requires a default condition. A compressed model "
-                "accepts one charge and multiplicity per request."
+                fields.DEFAULT_CHG_SPIN
+                + " The default also applies to isolated atoms without an explicit "
+                "reference condition. Compression requires a default and supports "
+                "one condition per request."
             ),
         ),
         field(
             "density_floor",
             float,
-            doc=(
-                "Floor of the neighborhood normalization in units of the mean "
-                "envelope mass of the training data, which training measures "
-                "and stores with the model. `0` keeps the fixed default floor."
-            ),
+            doc=_DENSITY_FLOOR + "Use zero for a fixed floor.",
         ),
         field(
             "degree_channels",
             [list[int], None],
-            doc="Per-degree channel widths `[C_0, C_1, ..., C_lmax]` (`C_0 >= 8` and divisible by 8). When omitted, derived from `channels` and `lmax`.",
+            doc=(
+                "Supply 3 to 5 positive integer widths, one per degree starting "
+                "at zero. The first sets ``channels`` and must be a multiple of 8. "
+                "No width may exceed the first. The list length sets ``lmax`` to "
+                "that length minus one. Omit ``degree_channels`` to use the standard "
+                "profile derived from ``channels`` and ``lmax``, as required for native "
+                "spin and compression."
+            ),
         ),
         field(
             "swiglu_width_multiple",
             int,
-            doc="Alignment multiple for SwiGLU hidden widths.",
+            doc=(
+                "Round SwiGLU hidden widths up to a multiple of this positive "
+                "integer in the radial and pair encoders and, when enabled, the "
+                "charge and spin multiplicity embedding."
+            ),
         ),
-        field("seed", [int, None], doc="Random seed for parameter initialization."),
+        field("seed", [int, None], doc=fields.SEED),
     ]
 
 
 def descrpt_se_zm_args() -> list[Argument]:
+    """Return the DPA4 descriptor arguments."""
     field = component_field(DescrptDPA4)
-    doc_sel = (
-        "DPA4 includes all eligible neighbors inside each cutoff. "
-        "Selection metadata, including `auto` and `auto:factor`, does not "
-        "trigger a neighbor survey, limit the neighborhood or affect normalization."
-    )
-    doc_rcut = (
-        "A cutoff radius in angstrom, or a list with one radius per interaction block."
-    )
-    doc_parity = (
-        "Make the model O(3)-equivariant. The default is false. Native-spin "
-        "models are always O(3)-equivariant."
-    )
-    doc_env_exp = (
-        "C^3 cutoff envelope exponents. A list `[rbf_env_exp, edge_env_exp]` "
-        "specifies the radial-basis and message-passing envelopes separately. "
-        "A zero radial-basis exponent disables that envelope. "
-        "An integer specifies only the message-passing envelope exponent and "
-        "disables the radial-basis envelope. "
-        "Larger values give weaker suppression."
-    )
-    doc_channels = "Total channels per (l,m) coefficient."
-    doc_basis_type = (
-        "Choose `bessel` or `gaussian` to train the frequencies or centers, "
-        "or `bessel/fix` or `gaussian/fix` to keep them fixed."
-    )
-    doc_n_radial = "Number of radial basis functions."
-    doc_radial_mlp = (
-        "Hidden widths of the radial network. Use 0 for the node width "
-        "(`channels`). The radial projection determines the output width."
-    )
-    doc_edge_norm = "Channel RMSNorm on the cutoff-vanishing feature branches. A bool switches every site together: `false` removes the RMSNorm from the radial-network hidden layers, the environment-seed FiLM scale/shift logits and the cross-focus competition scalars, and uses unit-floor residual scaling for post-SO(2) messages. A list of three bools `[radial, film, focus]` switches the sites individually; the post-SO(2) treatment follows the first (radial) entry. Recommended: `[false, true, false]` — the radial-site norms amplify noise where the radial features vanish at the cutoff and produce a spurious long-range force step, while the FiLM and focus norms are safe to keep."
-    doc_density_floor = (
-        "Floor of the neighborhood normalization in units of the mean "
-        "neighborhood density of the training data, which training measures "
-        "and stores with the model. `null` keeps the fixed default floor."
-    )
-    doc_use_env_seed = (
-        "If True, seed the initial node state with local-environment information: "
-        "apply environment matrix FiLM conditioning on l=0 features using 4D "
-        "[s, s*r_hat] representation, and enable the non-scalar geometric initial "
-        "embedding when max(l_schedule) + extra_node_l > 0. If False, the initial state contains "
-        "only atom-local scalar features before message passing. Native spin requires "
-        "use_env_seed=True to retain neighbor spin correlations. Internal dimensions "
-        "are derived from channels: embed_dim=min(channels, 128), "
-        "axis_dim=min(4 if embed_dim < 64 else 8, embed_dim-1), "
-        "type_dim=clamp(channels//4, 8, 32), "
-        "rbf_out_dim=max(32, embed_dim-2*type_dim), "
-        "hidden_dim=min(256, max(2*embed_dim, rbf_out_dim+2*type_dim))."
-    )
-    doc_random_gamma = (
-        "If True, apply a random roll about the edge-aligned local +Z axis before "
-        "building Wigner-D blocks. The roll is sampled independently per edge and "
-        "per forward call."
-    )
-    doc_edge_cartesian = (
-        "If True, every interaction block whose message-passing degree is 1 or 2 "
-        "replaces its per-edge SO(2) rotation-frame tensor product with an "
-        "equivalent global-frame Cartesian rank-2 tensor product, removing the "
-        "two per-edge Wigner-D rotations. Blocks with degree 0 or at least 3 keep "
-        "the SO(2) path. When every block takes the Cartesian path, the full "
-        "Wigner-D construction is skipped automatically."
-    )
-    doc_node_cartesian = (
-        "Per-node global-frame Cartesian rank-2 tensor product applied to the "
-        "aggregated message in every interaction block whose message-passing "
-        "degree is 1 or 2, coupling it with the destination node feature. "
-        "Configured by a string `<mode>:<layers>` where `mode` is `default` (the "
-        "one-sided product) or `parity` (the symmetrized product), and `layers` "
-        "is the stack depth; a bare integer `N` is shorthand for `default:N`, and "
-        "`none` (or `0`) disables it. Orthogonal to `edge_cartesian`: "
-        "either, both, or neither may be enabled. Its cost scales with the number "
-        "of nodes rather than edges, leaving the per-edge message path unchanged."
-    )
-    doc_lmax = "Maximum degree, only used when `l_schedule` is None."
-    doc_l_schedule = (
-        "Degree of each block, e.g. [3, 3, 2] or [1, 2]. If set, lmax and n_blocks "
-        "will be ignored. A schedule whose degree rises after a block requires "
-        "full_attn_res and block_attn_res set to 'none'."
-    )
-    doc_mmax = "Maximum SO(2) order (``|m|``), only used when `m_schedule` is None. If None, defaults to the per-block lmax."
-    doc_m_schedule = (
-        "Schedule of mmax per block. Must have the same length as "
-        "`l_schedule` and satisfy `m_schedule[i] <= l_schedule[i]`. "
-        "If set, `mmax` will be ignored."
-    )
-    doc_extra_node_l = (
-        "Extra node representation degree above each message-passing degree. "
-        "`0` keeps the node representation identical to `l_schedule`. In general, "
-        "block `i` uses node degree `l_schedule[i] + extra_node_l`, while SO(2) "
-        "message passing still uses `l_schedule[i]`."
-    )
-    doc_n_blocks = (
-        "Number of interaction blocks (only used when `l_schedule` is None). "
-        "`0` disables the interaction blocks and builds the zero-block "
-        "descriptor: type embedding, optional env FiLM and geometric initial "
-        "embedding, then the final SO(3) read-out. The backbone degree is taken "
-        "from `lmax` (plus `extra_node_l`); geometry then enters only through "
-        "the geometric initial embedding, so `use_env_seed=True` with "
-        "`lmax + extra_node_l > 0` is required for a non-trivial descriptor."
-    )
-    doc_block_attn_res = (
-        "Descriptor-level block attention residual mode over block history "
-        "`[x0, b1, b2, ...]`, where each block summary is the sum of the SO(2) "
-        "unit output and all FFN unit outputs inside one interaction block. "
-        "`independent` uses learned query vectors, while `dependent` derives "
-        "queries from the current SeZM state before the SO(2) unit, before "
-        "each FFN unit, and before the final block aggregation. Must be one of "
-        "`none`, `independent`, or `dependent`. Cannot be enabled together "
-        "with `full_attn_res`."
-    )
-    doc_so2_norm = (
-        "If True, apply intermediate ReducedEquivariantRMSNorm between SO(2) mixing layers. "
-        "When False (default), no normalization is applied between layers."
-    )
-    doc_mixing_layers = (
-        "Number of learnable mixing layers in the per-edge message core of each "
-        "block. An integer applies to every block; a "
-        "list gives one value per block, "
-        "e.g. `[1, 3]`. `0` applies only the edge-condition "
-        "modulation: the rotation-free per-degree radial scaling on the SO(2) "
-        "path, or a single `x @ T_e` when edge_cartesian applies. The per-node "
-        "node_cartesian stack carries its own independent depth."
-    )
-    doc_so2_attn_res = (
-        "Depth-wise attention residual mode across the internal SO(2) layer "
-        "history inside each interaction block. Must be one of `none`, "
-        "`independent`, or `dependent`."
-    )
-    radial_so2_modes = {"none", "degree", "degree_channel"}
-    doc_radial_so2_mode = (
-        "Dynamic radial degree mixer mode inside SO(2) convolution. "
-        "`none` applies elementwise radial modulation. "
-        "`degree` uses an edge-conditioned cross-degree kernel "
-        "`W[l_in,l_out,|m|](r)` shared by all channels. "
-        "`degree_channel` uses `W[l_in,l_out,|m|,c](r)`, optionally low-rank "
-        "when `radial_so2_rank > 0`. "
-        "This setting has no effect on blocks that take the Cartesian path "
-        "(edge_cartesian with degree 1 or 2), where the dynamic radial degree "
-        "mixer is bypassed."
-    )
-    doc_radial_so2_rank = (
-        "Low-rank channel factorization rank for `radial_so2_mode=degree_channel`. "
-        "`0` uses the full per-channel dynamic degree kernel."
-    )
-    doc_n_focus = (
-        "Number of parallel focus streams used only inside the SO(2) convolution."
-    )
-    doc_focus_dim = "Hidden width per focus stream inside the SO(2) convolution. `0` means using `channels`."
-    doc_n_atten_head = (
-        "Number of attention heads when aggregating messages in SO(2) "
-        "convolution. 0 applies a plain envelope-weighted scatter-sum. When >0, "
-        "the attention width must be divisible by `n_atten_head`, and envelope-gated "
-        "grouped softmax attention with output-side head gate is applied. Attention uses "
-        "`w**2 * exp(logit)` in the numerator and "
-        "`zeta + sum(w**2 * exp(logit))` in the denominator."
-    )
-    doc_atten_f_mix = (
-        "If True, merge all SO(2) focus streams into one attention stream after "
-        "rotate-back. Attention heads split `n_focus * focus_dim` (or "
-        "`n_focus * channels` when `focus_dim=0`) instead of each focus stream "
-        "independently. The default False preserves per-focus attention."
-    )
-    doc_atten_v_proj = (
-        "If True, apply an explicit degree-aware value projection inside SO(2) "
-        "attention. The default False keeps the raw rotated message as the "
-        "attention value."
-    )
-    doc_atten_o_proj = (
-        "If True, apply an explicit degree-aware output projection after the "
-        "SO(2) attention output gate."
-    )
-    doc_ffn_neurons = (
-        "Hidden width for block FFNs and the final scalar output FFN. "
-        "`>0` uses the same explicit width for both. "
-        "`0` lets each path resolve its own width from `channels`: "
-        "`4 * channels` without GLU, `(8 / 3) * channels` with GLU, "
-        "then round up to a multiple of 32."
-    )
-    doc_ffn_blocks = (
-        "Number of FFN sublayers per interaction block. An integer applies to "
-        "every block. A list gives one value per block, such as `[1, 1, 2, 2]` "
-        "with `l_schedule: [2, 3, 4, 4]` "
-        "to deepen the higher-degree blocks, whose many-body terms carry the "
-        "largest angular content. Every value must be at least 1. The hidden "
-        "width of every sublayer is set independently by `ffn_neurons`."
-    )
-    doc_sandwich_norm = (
-        "Pre/post-norm switches for residual branches. Use [so2_pre, so2_post, ffn_pre, ffn_post] to "
-        "enable pre-norm before and post-norm after SO(2) and FFN operations."
-    )
-    doc_mlp_bias = (
-        "Whether to use bias in equivariant layers. When False, removes bias from:\n"
-        "- SO3Linear: l=0 bias\n"
-        "- SO2Linear: l=0 bias\n"
-        "- GatedActivation: gate linear bias\n"
-        "- DepthAttnRes: input-dependent query projection\n"
-        "- EnvironmentInitialEmbedding MLPs: rbf_proj_layer1/2 and g_layer1/2\n"
-        "Attention logit and output-gate parameters in SO(2) convolution "
-        "are always bias-free."
-    )
-    doc_layer_scale = (
-        "If True, apply learnable LayerScale (init 1e-3) on residual branches: "
-        "SO(2) branch uses per-focus-channel scales "
-        "(shape `(n_focus, focus_dim)`) on each SO(2) mixing layer, "
-        "and FFN branch uses per-channel scales (shape `(channels,)`) on each "
-        "FFN residual branch."
-    )
-    doc_full_attn_res = (
-        "Descriptor-level full attention residual mode over the unit history "
-        "`[x0, so2_0, ffn_0_0, ffn_0_1, ..., so2_1, ffn_1_0, ffn_1_1, ...]`. "
-        "`independent` uses learned query vectors, while `dependent` derives "
-        "the query from the current SeZM state before the SO(2) unit, before "
-        "each FFN unit, and before the final aggregation. Must be one of "
-        "`none`, `independent`, or `dependent`. Cannot be enabled together "
-        "with `block_attn_res`."
-    )
-    doc_s2_activation = (
-        "Two booleans `[so2_enabled, ffn_enabled]`. "
-        "`so2_enabled=true` makes the SO(2) gated activation path use "
-        '`activation_function="silu"`. '
-        "`ffn_enabled=true` makes the block-internal FFN path use "
-        '`activation_function="silu"` and `glu_activation=true`. '
-        "S2-grid resolutions are resolved automatically per block. The tensor-product "
-        "SO(2) grid uses the message-passing lmax as `[2 * mmax + 4, ceil_even(3 * lmax + 2)]`, "
-        "and the tensor-product FFN grid is lifted from the node lmax to `[max(R_phi, R_theta), max(R_phi, R_theta)]`. "
-        "Lebedev branches use the smallest packaged rule with precision at "
-        "least `3 * lmax`. "
-        "The final scalar output FFN is unchanged."
-    )
-    doc_ffn_so3_grid = (
-        "If True, use the Wigner-D SO(3) grid in the block-internal FFN. "
-        "This option takes precedence over the FFN grid path and ignores "
-        "`s2_activation[1]`; the SO(2) branch still follows `s2_activation[0]`."
-    )
-    doc_node_wise_s2 = (
-        "If True, enable an edge-local S2 pointwise product branch between "
-        "source and destination node features inside the SO(2) convolution."
-    )
-    doc_node_wise_so3 = (
-        "If True, enable the corresponding edge-local SO(3) Wigner-D grid-net "
-        "branch. It uses the source side as query and the destination side as "
-        "context. When enabled together with `node_wise_s2`, the SO(3) branch "
-        "is used for this path."
-    )
-    doc_message_node_s2 = (
-        "If True, enable a post-aggregation S2 pointwise product branch between "
-        "hidden messages and destination node features inside the SO(2) convolution."
-    )
-    doc_message_node_so3 = (
-        "If True, enable the corresponding post-aggregation SO(3) Wigner-D "
-        "grid-net branch. The message is used as query and the node state as "
-        "context. When enabled together with `message_node_s2`, the SO(3) "
-        "branch is used for this path."
-    )
-    doc_so3_readout = (
-        "Read-out FFN mode for the final l=0 descriptor. `none` applies a "
-        "degree-0 scalar FFN to the l=0 slice only; l>0 coefficients are "
-        "discarded before the read-out. `glu` and `mlp` apply a full equivariant "
-        "FFN on the SO(3) Wigner-D grid so l>0 geometry is folded into l=0 "
-        "before the scalar is extracted; the value selects the quadratic grid "
-        "product (`glu`) or the polynomial point-wise grid MLP (`mlp`). The "
-        "read-out degree equals the node degree of the last interaction block; "
-        "the Wigner-D frame order is `readout_kmax`."
-    )
-    doc_readout_kmax = (
-        "Wigner-D frame order of the SO(3) read-out grid, or `null` to use `kmax`."
-    )
-    doc_readout_layers = (
-        "Number of stacked equivariant residual read-out FFNs (default 1). Each "
-        "layer is an `x + FFN(x)` residual block sharing the read-out degree; "
-        "intermediate layers keep the full SO(3) tensor so high-degree geometry "
-        "keeps folding into l=0, and only the final layer slices the l=0 channel."
-    )
-    doc_readout_norm = (
-        "Whether to apply an equivariant RMS normalization to the node features "
-        "before the read-out."
-    )
-    doc_lebedev_quadrature = (
-        "Either one boolean applied to both S2 branches, or two booleans "
-        "`[so2_enabled, ffn_enabled]` aligned with `s2_activation`. If a branch "
-        "is enabled here, its S2 projector uses packaged Lebedev quadrature "
-        "rules instead of the tensor-product sphere grid. The default enables "
-        "Lebedev quadrature for both S2 branches."
-    )
-    doc_grid_mlp = (
-        "Either one boolean applied to every grid path, or three booleans "
-        "`[node_wise, message_node, ffn]` selecting the polynomial point-wise "
-        "grid MLP operation per grid path. The grid MLP projects the two grid "
-        "fields, multiplies them point-wise, and projects the result back to "
-        "grid channels. On any path whose `grid_branch` entry is positive it is "
-        "overridden by branch mixing, and it has no effect on the final `l=0` "
-        "output head."
-    )
-    doc_grid_branch = (
-        "Either one non-negative integer applied to every grid path, or three "
-        "integers `[node_wise, message_node, ffn]` setting the number of "
-        "scalar-routed polynomial product branches per grid path. `0` disables "
-        "branch mixing on that path; positive values select branch mixing and "
-        "take precedence over `grid_mlp`. Branch weights are computed from "
-        "`l=0` scalar features only, while each branch is a quadratic product "
-        "of two channel-mixed grid fields. The `node_wise` and `message_node` "
-        "entries control the SO(2) convolution cross-grid paths, and the `ffn` "
-        "entry controls the block-internal FFN grid path."
-    )
-    doc_kmax = (
-        "Maximum Wigner-D frame order used by SO(3) grid nets. The frame set is "
-        "`[0, -1, 1, ..., -kmax, kmax]`. `kmax=1` is the default low-cost "
-        "setting that opens odd/antisymmetric coupling paths. The gamma grid is "
-        "resolved internally from `kmax`."
-    )
-    doc_activation_function = (
-        f"Base activation function for helper MLPs, the SO(2) gated activation "
-        f"path, and the final scalar output FFN. Supported activation functions "
-        f"are {ACTIVATION_CHOICES} "
-        f'It is overridden to `"silu"` only on paths whose `s2_activation` '
-        f"switch is enabled."
-    )
-    doc_glu_activation = (
-        "Base GLU switch for FFN (e.g., silu -> swiglu, gelu -> geglu). "
-        "The block-internal FFN overrides this to `true` when `s2_activation[1]=true`, "
-        "while the final scalar output FFN keeps the user-provided value."
-    )
-    doc_use_amp = (
-        "If True, use automatic mixed precision (AMP) with bfloat16 on CUDA "
-        "during training. This can improve speed and reduce memory usage. "
-        "Enabling this option is recommended on GPUs with native bfloat16 support. "
-        "Disable it on GPUs without native bfloat16 support to avoid runtime "
-        "errors or additional conversion overhead."
-    )
-    doc_add_chg_spin_ebd = (
-        "Whether to add frame-level charge and spin conditions to the descriptor "
-        "type embedding."
-    )
-    doc_default_chg_spin = (
-        "Default frame-level charge and spin conditions `[charge, multiplicity]`. "
-        "This option is used only when `add_chg_spin_ebd` is enabled. "
-        "If set, the value is used when explicit `charge_spin` data are "
-        "not provided, including during `.pt2` inference. Fine-tuning takes "
-        "the value of the pretrained model unless it is set here."
-    )
-    doc_moe = (
-        "Mixture of experts (MoE) of the feed-forward networks of the "
-        "interaction blocks and of the read-out: every atom is computed with "
-        "weights that depend on the task of the model, on its element and, "
-        "through a router, on the charge and spin multiplicity of its frame "
-        "(with `add_chg_spin_ebd`). Every branch of a multi-task model is a "
-        "task, and a single-task model is one task. An empty section `{}` uses "
-        "all of them with the defaults. Before freezing, `dp moe-merge` "
-        "merges the experts into a model without MoE, or into one "
-        "that keeps the weights of chosen elements."
-    )
 
-    doc_exclude_types = (
-        "Exclude these pairs from the neural network while retaining analytical "
-        "interactions such as ZBL. To exclude them from the entire model, use "
-        "`pair_exclude_types` instead."
-    )
-    doc_precision = f"The precision of the descriptor parameters, supported options are {PRECISION_CHOICES}"
-    doc_eps = "Small epsilon for numerical stability in division and normalization."
-    doc_trainable = "If the parameters in the descriptor are trainable."
-    doc_seed = "Random seed for parameter initialization."
+    def mode(name: str, choices: tuple[str, ...], doc: str) -> Argument:
+        allowed = ", ".join(map(repr, choices))
+        return field(
+            name,
+            str,
+            extra_check=lambda x: x in choices,
+            extra_check_errmsg=f"must be one of {allowed}",
+            doc=doc + " Use lowercase mode names.",
+        )
+
     return [
-        field("sel", [int, list[int], str], doc=doc_sel),
-        field("rcut", [float, list[float]], doc=doc_rcut),
-        field("parity", bool, doc=doc_parity),
+        field("sel", [int, list[int], str], doc=_FULL_NEIGHBORS),
+        field(
+            "rcut",
+            [float, list[float]],
+            doc=(
+                "Supply one positive cutoff in Å for all blocks or one per block "
+                "in any order. The largest cutoff sets the range of the neighbor "
+                "graph. With zero blocks, supply a scalar."
+            ),
+        ),
+        field(
+            "parity",
+            bool,
+            doc=(
+                "Enforce equivariance under reflections as well as rotations (O(3)). "
+                "DPA4.5 presets enable this option. Native-spin models always enforce it."
+            ),
+        ),
         Argument(
             "env_exp",
             [int, list[int]],
             optional=True,
             default=list(DEFAULT_ENV_EXP),
-            doc=doc_env_exp,
+            doc=(
+                "C³ cutoff envelope exponents for the radial basis and messages, "
+                "in that order. A zero first entry disables the radial-basis "
+                "envelope. A single positive integer sets the message exponent "
+                "and disables the radial-basis envelope. Larger exponents give "
+                "weaker suppression."
+            ),
         ),
-        field("channels", int, doc=doc_channels),
-        field("basis_type", str, doc=doc_basis_type),
-        field("n_radial", int, doc=doc_n_radial),
+        field("channels", int, doc="Channels per spherical harmonic coefficient."),
+        *_radial_basis(field),
         Argument(
             "radial_mlp",
             list[int],
             optional=True,
             default=list(DEFAULT_RADIAL_MLP),
-            doc=doc_radial_mlp,
+            doc=(
+                "Hidden widths of the radial network. Zero selects ``channels``. "
+                "The output projection covers all degrees up to the initial node degree."
+            ),
         ),
-        field("edge_norm", [bool, list], doc=doc_edge_norm),
-        field("density_floor", [float, None], doc=doc_density_floor),
-        field("use_env_seed", bool, doc=doc_use_env_seed),
-        field("random_gamma", bool, doc=doc_random_gamma),
-        field("edge_cartesian", bool, doc=doc_edge_cartesian),
-        field("node_cartesian", [str, int], doc=doc_node_cartesian),
-        field("lmax", int, doc=doc_lmax),
-        field("l_schedule", list[int], doc=doc_l_schedule),
-        field("mmax", [int, None], doc=doc_mmax),
+        field(
+            "edge_norm",
+            [bool, list[bool]],
+            extra_check=lambda x: isinstance(x, bool) or len(x) == 3,
+            extra_check_errmsg="must be a boolean or three booleans [radial, film, focus]",
+            doc=(
+                "Use one boolean for all sites or ``[radial, film, focus]`` to "
+                "control RMS normalization of the radial network, FiLM logits "
+                "and focus scores. Disabling radial normalization preserves the "
+                "decay of the radial signal near the cutoff. If SO(2) "
+                "post-normalization is enabled, it then uses a unit variance floor."
+            ),
+        ),
+        field(
+            "density_floor",
+            [float, None],
+            doc=_DENSITY_FLOOR
+            + "Each cutoff has its own mean. Use ``null`` for a fixed floor at each cutoff.",
+        ),
+        field(
+            "use_env_seed",
+            bool,
+            doc=(
+                "Use local geometry to modulate the initial scalar features and "
+                "initialize any higher degrees. Disabling this leaves only atom-local "
+                "scalar features before message passing. Native spin requires this option."
+            ),
+        ),
+        field(
+            "random_gamma",
+            bool,
+            doc=(
+                "Sample an independent roll about each edge's local +Z axis on "
+                "each training pass. Inference and Hessian-vector products use a fixed frame."
+            ),
+        ),
+        field(
+            "edge_cartesian",
+            bool,
+            doc=(
+                "In blocks of message-passing degree 1 or 2, use a global-frame "
+                "Cartesian rank-2 tensor product on each edge. This bypasses radial "
+                "degree mixing and is incompatible with node-wise and message-node "
+                "grid products. Other blocks keep the SO(2) path."
+            ),
+        ),
+        field(
+            "node_cartesian",
+            [str, int],
+            doc=(
+                "In blocks of message-passing degree 1 or 2, couple the aggregated "
+                "message to the destination node with a Cartesian rank-2 tensor "
+                "product, independently of ``edge_cartesian``. Use ``default:N`` for "
+                "N one-sided layers or ``parity:N`` for N symmetrized layers. "
+                "An integer N means ``default:N``. Enabling ``parity`` forces the "
+                "symmetrized product. Use 0 or ``none`` to disable this option."
+            ),
+        ),
+        field(
+            "lmax",
+            int,
+            doc=(
+                "Maximum degree for every block without ``l_schedule``. With zero "
+                "blocks, this sets the initial degree before adding ``extra_node_l``."
+            ),
+        ),
+        field(
+            "l_schedule",
+            list[int],
+            doc=(
+                "A nonempty list sets each block's degree and overrides ``lmax`` "
+                "and ``n_blocks``. An empty list selects zero blocks and retains "
+                "``lmax`` for the initial embedding. If the degree increases, set "
+                "both ``full_attn_res`` and ``block_attn_res`` to ``none``."
+            ),
+        ),
+        field(
+            "mmax",
+            [int, None],
+            doc=(
+                "Without ``m_schedule``, the maximum absolute SO(2) order ``|m|`` "
+                "is the smaller of ``mmax`` and the block's degree. Set ``mmax`` "
+                "to ``null`` to use each block's degree."
+            ),
+        ),
         field(
             "kmax",
             int,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be >= 0",
-            doc=doc_kmax,
+            doc=(
+                "Maximum absolute Wigner-D frame order on SO(3) grids. Choose "
+                "an integer from zero through the maximum message-passing degree. "
+                "Each block caps the order at its own degree. Zero keeps only order "
+                "0. A value of 1 also includes orders -1 and +1 where available, "
+                "allowing odd couplings."
+            ),
         ),
-        field("m_schedule", list[int], doc=doc_m_schedule),
+        field(
+            "m_schedule",
+            list[int],
+            doc=(
+                "Supply one maximum absolute order per block, from zero through "
+                "that block's degree. This list overrides ``mmax``."
+            ),
+        ),
         field(
             "extra_node_l",
             int,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be >= 0",
-            doc=doc_extra_node_l,
+            doc=(
+                "Increase the node degree above the message-passing degree by this "
+                "amount. The initial node degree is the maximum block degree plus "
+                "``extra_node_l``, or ``lmax + extra_node_l`` with zero blocks."
+            ),
         ),
-        field("n_blocks", int, doc=doc_n_blocks),
-        field("so2_norm", bool, doc=doc_so2_norm),
+        field(
+            "n_blocks",
+            int,
+            doc=(
+                "Number of interaction blocks without ``l_schedule``. With zero "
+                "blocks, use a scalar ``rcut`` and enable ``use_env_seed`` to include "
+                "local geometry even in scalar features."
+            ),
+        ),
+        field(
+            "so2_norm",
+            bool,
+            doc="Apply equivariant RMS normalization between SO(2) mixing layers.",
+        ),
         field(
             "mixing_layers",
             [int, list[int]],
             alias=[DESCRIPTOR_FIELD_ALIASES["dpa4"]["mixing_layers"]],
-            doc=doc_mixing_layers,
+            doc=(
+                "Set one mixing depth for all blocks or one per block. Zero keeps "
+                "one Cartesian product on Cartesian edges. On the SO(2) path, "
+                "zero reduces to per-degree radial scaling without rotations only "
+                "when ``radial_so2_mode`` is ``none`` and no node-wise grid product "
+                "is active. Set the node depth separately with ``node_cartesian``."
+            ),
         ),
-        field(
+        mode(
             "so2_attn_res",
-            str,
-            extra_check=lambda x: x in ATTN_RES_MODES,
-            extra_check_errmsg="must be one of 'none', 'independent', or 'dependent'",
-            doc=doc_so2_attn_res,
+            ATTN_RES_MODES,
+            "Attend to SO(2) layer outputs within each block. " + _ATTN_RES,
         ),
-        field(
+        mode(
             "radial_so2_mode",
-            str,
-            extra_check=lambda x: x in radial_so2_modes,
-            extra_check_errmsg="must be one of 'none', 'degree', or 'degree_channel'",
-            doc=doc_radial_so2_mode,
+            RADIAL_SO2_MODES,
+            "Use ``none`` for elementwise radial modulation. To mix degrees at "
+            "each SO(2) order, use ``degree`` for one kernel shared by all channels "
+            "or ``degree_channel`` for a kernel per channel. Cartesian edges bypass "
+            "this mixing.",
         ),
         field(
             "radial_so2_rank",
             int,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be non-negative",
-            doc=doc_radial_so2_rank,
+            doc=(
+                "Channel factorization rank for ``radial_so2_mode`` set to "
+                "``degree_channel``. Zero uses the full per-channel kernel."
+            ),
         ),
-        field("n_focus", int, doc=doc_n_focus),
+        field("n_focus", int, doc="Number of parallel SO(2) focus streams."),
         field(
             "focus_dim",
             int,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be >= 0",
-            doc=doc_focus_dim,
+            doc="Width of one focus stream. Zero selects ``channels``.",
         ),
-        field("n_atten_head", int, doc=doc_n_atten_head),
-        field("atten_f_mix", bool, doc=doc_atten_f_mix),
-        field("atten_v_proj", bool, doc=doc_atten_v_proj),
-        field("atten_o_proj", bool, doc=doc_atten_o_proj),
+        field(
+            "n_atten_head",
+            int,
+            doc=(
+                "Use zero for an envelope-weighted sum. A positive head count enables "
+                "gated softmax attention and must divide the width of one focus "
+                "stream, or the combined width when ``atten_f_mix`` is enabled. "
+                "A ``focus_dim`` of zero selects ``channels``."
+            ),
+        ),
+        field(
+            "atten_f_mix",
+            bool,
+            doc=(
+                "Combine all focus streams before attention, giving a width of "
+                "``n_focus`` times the width of one stream."
+            ),
+        ),
+        field(
+            "atten_v_proj",
+            bool,
+            doc="Project attention values separately for each degree.",
+        ),
+        field(
+            "atten_o_proj",
+            bool,
+            doc="Project the gated attention output separately for each degree.",
+        ),
         field(
             "ffn_neurons",
             int,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be >= 0",
-            doc=doc_ffn_neurons,
+            doc=(
+                "Set one hidden width for the block and readout feed-forward networks "
+                "(FFNs). At zero, each network uses ``4 * channels`` without GLU "
+                "or ``8 * channels / 3`` with GLU, rounded up to a multiple of 32."
+            ),
         ),
         field(
             "grid_mlp",
             [bool, list[bool]],
             extra_check=lambda x: isinstance(x, bool) or len(x) == 3,
-            extra_check_errmsg="must be a boolean or a list of three booleans: [node_wise, message_node, ffn]",
-            doc=doc_grid_mlp,
+            extra_check_errmsg="must be a boolean or three booleans [node_wise, message_node, ffn]",
+            doc="Apply a pointwise polynomial network on the grid. " + _GRID_PATHS,
         ),
         field(
             "grid_branch",
@@ -658,46 +469,77 @@ def descrpt_se_zm_args() -> list[Argument]:
                     and all(isinstance(i, int) and i >= 0 for i in x)
                 )
             ),
-            extra_check_errmsg="must be a non-negative int or a list of three non-negative ints: [node_wise, message_node, ffn]",
-            doc=doc_grid_branch,
+            extra_check_errmsg="must be a non-negative integer or three non-negative integers [node_wise, message_node, ffn]",
+            doc=(
+                "Number of polynomial product branches per grid path. Zero disables "
+                "branch mixing. A positive count uses scalar features to weight "
+                "the branches and overrides ``grid_mlp`` on that path. " + _GRID_PATHS
+            ),
         ),
-        Argument(
+        field(
             "env_seed_embed_dim",
             int,
-            optional=True,
-            doc="Internal width of the initial environment embedding. Zero uses "
-            "the node width capped at 128 (default).",
+            doc=(
+                "Width of the initial environment embedding. Zero selects "
+                "``min(channels, 128)``. Supply a positive width to override it."
+            ),
         ),
-        Argument(
+        field(
             "use_element_prior",
             bool,
-            optional=True,
-            doc="Condition the type embeddings on standardized periodic-table "
-            "properties of the elements in `type_map` (default False).",
+            doc=(
+                "Condition type embeddings on periodic-table properties. Supply "
+                "one element symbol per type in ``type_map``. Features are standardized "
+                "over the full periodic table before selecting these elements."
+            ),
         ),
-        field("ffn_blocks", [int, list[int]], doc=doc_ffn_blocks),
+        field(
+            "ffn_blocks",
+            [int, list[int]],
+            doc=(
+                "Number of FFN layers in each block. Supply one positive integer "
+                "for all blocks or one per block. For example, ``[1, 1, 2, 2]`` "
+                "adds a second layer to the last two blocks."
+            ),
+        ),
         Argument(
             "sandwich_norm",
             list[bool],
             optional=True,
             default=list(DEFAULT_SANDWICH_NORM),
-            doc=doc_sandwich_norm,
+            doc=(
+                "Use ``[so2_pre, so2_post, ffn_pre, ffn_post]`` to control normalization "
+                "before and after the SO(2) and FFN operations."
+            ),
         ),
-        field("mlp_bias", bool, doc=doc_mlp_bias),
-        field("layer_scale", bool, doc=doc_layer_scale),
         field(
+            "mlp_bias",
+            bool,
+            doc=(
+                "Enable biases for scalar outputs, activation gates, query projections "
+                "and environment embeddings. SO(2) attention logits and output gates "
+                "remain bias-free."
+            ),
+        ),
+        field(
+            "layer_scale",
+            bool,
+            doc=(
+                "Learn a residual scale per channel in each FFN and per focus "
+                "channel in each SO(2) mixing layer. Scales start at 1e-3."
+            ),
+        ),
+        mode(
             "full_attn_res",
-            str,
-            extra_check=lambda x: x in ATTN_RES_MODES,
-            extra_check_errmsg="must be one of 'none', 'independent', or 'dependent'",
-            doc=doc_full_attn_res,
+            ATTN_RES_MODES,
+            "Attend to individual SO(2) and FFN outputs across blocks. "
+            "Mutually exclusive with ``block_attn_res``. " + _ATTN_RES,
         ),
-        field(
+        mode(
             "block_attn_res",
-            str,
-            extra_check=lambda x: x in ATTN_RES_MODES,
-            extra_check_errmsg="must be one of 'none', 'independent', or 'dependent'",
-            doc=doc_block_attn_res,
+            ATTN_RES_MODES,
+            "Attend to block summaries, each a sum of SO(2) and FFN outputs. "
+            "Mutually exclusive with ``full_attn_res``. " + _ATTN_RES,
         ),
         Argument(
             "s2_activation",
@@ -705,52 +547,135 @@ def descrpt_se_zm_args() -> list[Argument]:
             optional=True,
             default=list(DEFAULT_S2_ACTIVATION),
             extra_check=lambda x: len(x) == 2,
-            extra_check_errmsg="must be a list of two booleans: [so2_activation, ffn_activation]",
-            doc=doc_s2_activation,
+            extra_check_errmsg="must be two booleans [so2_enabled, ffn_enabled]",
+            doc=(
+                "Set ``[so2_enabled, ffn_enabled]`` for spherical-grid activations. "
+                "The first flag selects SiLU for the SO(2) gate. The second selects "
+                "SiLU and GLU in the block FFN. With ``ffn_so3_grid`` enabled, the "
+                "block FFN ignores the second flag, uses GLU and keeps "
+                "``activation_function``. Grid sizes are automatic. The final scalar "
+                "FFN is unchanged."
+            ),
         ),
-        field("ffn_so3_grid", bool, doc=doc_ffn_so3_grid),
-        field("node_wise_s2", bool, doc=doc_node_wise_s2),
-        field("node_wise_so3", bool, doc=doc_node_wise_so3),
-        field("message_node_s2", bool, doc=doc_message_node_s2),
-        field("message_node_so3", bool, doc=doc_message_node_so3),
         field(
-            "so3_readout",
-            str,
-            extra_check=lambda x: x in ("none", "glu", "mlp"),
-            extra_check_errmsg="must be one of 'none', 'glu', or 'mlp'",
-            doc=doc_so3_readout,
+            "ffn_so3_grid",
+            bool,
+            doc="Use a Wigner-D SO(3) grid for the block FFN, overriding ``s2_activation[1]``.",
         ),
-        field("readout_kmax", [int, None], doc=doc_readout_kmax),
+        field(
+            "node_wise_s2",
+            bool,
+            doc="Multiply source and destination features pointwise on a spherical grid per edge.",
+        ),
+        field(
+            "node_wise_so3",
+            bool,
+            doc=(
+                "Combine source and destination features on a Wigner-D SO(3) grid "
+                "per edge, overriding ``node_wise_s2``."
+            ),
+        ),
+        field(
+            "message_node_s2",
+            bool,
+            doc="Multiply the aggregated message and destination features on a spherical grid.",
+        ),
+        field(
+            "message_node_so3",
+            bool,
+            doc=(
+                "Combine the aggregated message and destination features on a "
+                "Wigner-D SO(3) grid, overriding ``message_node_s2``."
+            ),
+        ),
+        mode(
+            "so3_readout",
+            SO3_READOUT_MODES,
+            "Use ``none`` to process only degree-zero scalars. To include higher "
+            "degrees before extracting scalars, use ``glu`` for a quadratic product "
+            "or ``mlp`` for a pointwise polynomial network on an SO(3) grid.",
+        ),
+        field(
+            "readout_kmax",
+            [int, None],
+            doc=(
+                "Maximum absolute frame order of the SO(3) readout grid. Use "
+                "``null`` to inherit ``kmax`` or a non-negative integer to override "
+                "it. The readout degree caps the order."
+            ),
+        ),
         field(
             "readout_layers",
             int,
             extra_check=lambda x: x >= 1,
             extra_check_errmsg="must be >= 1",
-            doc=doc_readout_layers,
+            doc=(
+                "Number of residual readout layers. In ``glu`` and ``mlp`` modes, "
+                "intermediate layers retain all degrees. In ``none`` mode, every "
+                "layer uses only scalars."
+            ),
         ),
-        field("readout_norm", bool, doc=doc_readout_norm),
+        field(
+            "readout_norm",
+            bool,
+            doc="Apply equivariant RMS normalization before readout independently of block normalization.",
+        ),
         field(
             "lebedev_quadrature",
             [bool, list[bool]],
             extra_check=lambda x: isinstance(x, bool) or len(x) == 2,
-            extra_check_errmsg="must be a boolean or a list of two booleans: [so2_quadrature, ffn_quadrature]",
-            doc=doc_lebedev_quadrature,
+            extra_check_errmsg="must be a boolean or two booleans [so2_enabled, ffn_enabled]",
+            doc=(
+                "Select Lebedev quadrature for spherical grids. Use one boolean for "
+                "both paths or ``[so2_enabled, ffn_enabled]`` in ``s2_activation`` order. "
+                "Disabled paths use a tensor-product grid."
+            ),
         ),
-        field("activation_function", str, doc=doc_activation_function),
-        field("glu_activation", bool, doc=doc_glu_activation),
-        field("use_amp", bool, doc=doc_use_amp),
-        field("add_chg_spin_ebd", bool, doc=doc_add_chg_spin_ebd),
-        field("default_chg_spin", list[float], doc=doc_default_chg_spin),
+        field(
+            "activation_function",
+            str,
+            doc=(
+                "Base activation for the embedding networks, SO(2) gates and FFNs. "
+                f"Supported activations are {ACTIVATION_CHOICES} "
+                "See ``s2_activation`` for overrides."
+            ),
+        ),
+        field(
+            "glu_activation",
+            bool,
+            doc=(
+                "Use gated linear units (GLU) in the FFNs. The block FFN always "
+                "uses GLU when ``s2_activation[1]`` or ``ffn_so3_grid`` is enabled. "
+                "The readout retains the configured value."
+            ),
+        ),
+        field(
+            "add_chg_spin_ebd",
+            bool,
+            doc="Add the frame condition to the type embedding. " + fields.CHARGE_SPIN,
+        ),
+        field(
+            "default_chg_spin",
+            list[float],
+            doc=fields.DEFAULT_CHG_SPIN
+            + " The default also applies during ``.pt2`` inference.",
+        ),
         Argument(
             "exclude_types",
             list[list[int]],
             optional=True,
             default=[],
-            doc=doc_exclude_types,
+            doc=fields.EXCLUDE_TYPES,
         ),
-        field("precision", str, doc=doc_precision),
-        field("eps", float, doc=doc_eps),
-        field("trainable", bool, doc=doc_trainable),
-        field("seed", [int, None], doc=doc_seed),
-        moe_argument(doc_moe),
+        field("precision", str, doc=fields.PRECISION),
+        field(
+            "eps", float, doc="Regularization constant for division and normalization."
+        ),
+        field("trainable", bool, doc=fields.TRAINABLE),
+        field("seed", [int, None], doc=fields.SEED),
+        moe_argument(
+            "Mix experts in the block and readout FFNs. Routing depends on the "
+            "task and, when enabled, the element and the frame's charge and spin "
+            "multiplicity. Routing without ``add_chg_spin_ebd`` requires element weights."
+        ),
     ]

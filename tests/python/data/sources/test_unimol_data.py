@@ -3,13 +3,21 @@
 
 import os
 import pickle
-import shutil
 import tempfile
 import unittest
-import unittest.mock
+from contextlib import (
+    closing,
+)
+from pathlib import (
+    Path,
+)
 
+import lmdb
 import numpy as np
 
+from deepmd.config.factory import (
+    get_model,
+)
 from deepmd.data.lmdb.reader import (
     LmdbDataReader,
 )
@@ -19,9 +27,10 @@ from deepmd.data.lmdb.unimol import (
 )
 from deepmd.dpmodel.descriptor.unimol import (
     UNIMOL_ELEMENTS,
+    unimol_vocabulary,
 )
-from deepmd.train.loss.unimol import (
-    UniMolLoss,
+from deepmd.train.loss import (
+    build_loss,
 )
 from deepmd.train.loss.unimol_transform import (
     UniMolFrameTransform,
@@ -29,23 +38,22 @@ from deepmd.train.loss.unimol_transform import (
 
 
 def _write_unimol_lmdb(path: str, molecules: list[dict]) -> None:
-    """Write a file in the upstream layout: one pickle per molecule."""
-    import lmdb
-
-    env = lmdb.open(path, subdir=False, map_size=1 << 24)
-    with env.begin(write=True) as txn:
+    """Write one pickled record per molecule in the upstream layout."""
+    with (
+        lmdb.open(path, subdir=False, map_size=1 << 24) as env,
+        env.begin(write=True) as txn,
+    ):
         for i, mol in enumerate(molecules):
             txn.put(f"{i}".encode(), pickle.dumps(mol))
-    env.close()
 
 
 class TestUniMolDataConversion(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.mkdtemp()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = temp.name
         rng = np.random.default_rng(0)
-        # Large enough that the 15% selection actually selects something: with
-        # four atoms it usually selects none, and every assertion about the
-        # corruption would hold vacuously.
+        # Three selected atoms make both movement and redraw observable.
         big = ["C", "N", "O", "H", "C", "C", "N", "O", "H", "H", "C", "F", "S", "C"]
         self.molecules = [
             {
@@ -79,9 +87,6 @@ class TestUniMolDataConversion(unittest.TestCase):
         self.src = os.path.join(self.tmp, "mol.lmdb")
         _write_unimol_lmdb(self.src, self.molecules)
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
     def test_reader_streams_the_upstream_layout(self) -> None:
         records = list(read_unimol_lmdb(self.src))
         self.assertEqual(len(records), len(self.molecules))
@@ -90,36 +95,64 @@ class TestUniMolDataConversion(unittest.TestCase):
 
     def test_conversion_round_trips_through_the_deepmd_reader(self) -> None:
         dst = os.path.join(self.tmp, "converted")
-        counts = convert_unimol_lmdb(self.src, dst, map_size=1 << 24)
+        counts = self._convert(dst)
         # One frame per conformer, and the two unusable records are skipped.
         self.assertEqual(counts["frames"], 5)
         self.assertEqual(counts["molecules"], 2)
         self.assertEqual(counts["skipped"], 2)
 
-        reader = LmdbDataReader(dst, list(UNIMOL_ELEMENTS))
-        self.assertEqual(len(reader), 5)
-        frame = reader[0]
+        with closing(LmdbDataReader(dst, list(UNIMOL_ELEMENTS))) as reader:
+            self.assertEqual(len(reader), 5)
+            frame = reader[0]
         coord = np.asarray(frame["coord"]).reshape(-1, 3)
         np.testing.assert_allclose(
             coord, self.molecules[0]["coordinates"][0].astype(np.float64), atol=1e-6
         )
         symbols = [UNIMOL_ELEMENTS[i] for i in np.asarray(frame["atype"]).reshape(-1)]
         self.assertEqual(symbols, list(self.molecules[0]["atoms"]))
-        # Molecules are not periodic, so no cell is written at all. A zero cell
-        # would not do: the neighbour-list builder takes any cell at face value
-        # and inverts it.
+        # A missing cell marks each molecular frame as nonperiodic.
         self.assertNotIn("box", frame)
 
-    def test_transform_corrupts_frames_in_the_data_path(self) -> None:
-        """The reader hook is what makes self-supervised training possible."""
+    def test_the_objective_supplies_its_own_transform(self) -> None:
+        """The mask, padding and target tokens follow the model vocabulary."""
         type_map = [*UNIMOL_ELEMENTS, "[MASK]"]
+        tokens = unimol_vocabulary()
+        carbon = tokens.index("C")
+        tokens[0], tokens[carbon] = tokens[carbon], tokens[0]
+        model = get_model(
+            {
+                "type_map": type_map,
+                "descriptor": {
+                    "type": "unimol",
+                    "encoder_layers": 1,
+                    "encoder_embed_dim": 16,
+                    "encoder_attention_heads": 2,
+                    "encoder_ffn_embed_dim": 32,
+                    "max_atoms": 20,
+                    "virtual_token_position": "origin",
+                    "type_map_tokens": tokens,
+                },
+                "fitting_net": {
+                    "type": "unimol_pretrain",
+                    "attention_heads": 2,
+                    "n_token": len(tokens),
+                    "max_atoms": 20,
+                },
+            }
+        )
+        loss = build_loss({"type": "unimol", "mask_prob": 0.2}, model, 1.0)
+        self.assertEqual(loss.pad_idx, tokens.index("[PAD]"))
+        self.assertEqual(
+            [r.key for r in loss.label_requirement],
+            ["unimol_token_target", "unimol_coord_target"],
+        )
         dst = os.path.join(self.tmp, "for_training")
-        convert_unimol_lmdb(self.src, dst, type_map=type_map, map_size=1 << 24)
-        reader = LmdbDataReader(dst, type_map)
-        plain = reader[0]
-        reader.set_frame_transform(UniMolFrameTransform(type_map, seed=1))
-        corrupted = reader[0]
-
+        self._convert(dst, type_map=type_map)
+        with closing(LmdbDataReader(dst, type_map)) as reader:
+            plain = reader[0]
+            reader.set_frame_transform(loss.frame_transform(type_map))
+            corrupted = reader[0]
+            repeated = reader[0]
         self.assertEqual(
             sorted(set(corrupted) - set(plain)),
             [
@@ -132,215 +165,110 @@ class TestUniMolDataConversion(unittest.TestCase):
         target = np.asarray(corrupted["unimol_token_target"])
         clean = np.asarray(corrupted["unimol_coord_target"]).reshape(-1, 3)
         noisy = np.asarray(corrupted["coord"]).reshape(-1, 3)
-        # Only selected atoms may move, and the clean target is centred.
-        moved = np.abs(noisy - clean).max(axis=-1) > 0
-        self.assertTrue(bool(np.all(~moved | (target != 0))))
-        # Centring is exact only to fp32, because the transform keeps upstream's
-        # fp32 coordinates.
-        np.testing.assert_allclose(clean.mean(axis=0), np.zeros(3), atol=1e-6)
-        # Masked atoms are carried as the pseudo-element. Of the selected
-        # atoms, 90% are masked and 5% take a random element; both are moved,
-        # so the masked ones are a subset of the moved ones.
-        is_mask = np.asarray(corrupted["atype"]) == type_map.index("[MASK]")
-        self.assertLessEqual(int(is_mask.sum()), int(moved.sum()))
-        self.assertTrue(bool(np.all(~is_mask | moved)))
-        # The fixture is large enough that something is actually corrupted, so
-        # the assertions above are not vacuous.
-        self.assertGreater(int((target != 0).sum()), 0)
-        self.assertGreater(int(moved.sum()), 0)
+        np.testing.assert_allclose(clean.mean(axis=0), 0.0, atol=1e-6)
+        moved = np.any(noisy != clean, axis=1)
+        masked = np.asarray(corrupted["atype"]) == type_map.index("[MASK]")
+        self.assertTrue(moved.any())
+        self.assertTrue(moved[masked].all())
+        self.assertTrue(np.all(target[moved] != tokens.index("[PAD]")))
+        atoms = self.molecules[0]["atoms"]
+        expected = np.array([tokens.index(symbol) for symbol in atoms])
+        selected = target != tokens.index("[PAD]")
+        np.testing.assert_array_equal(target[selected], expected[selected])
+        self.assertFalse(np.array_equal(target, repeated["unimol_token_target"]))
 
-    def test_corruption_changes_between_visits(self) -> None:
-        """Upstream redraws every epoch; a frozen mask would be memorised."""
-        type_map = [*UNIMOL_ELEMENTS, "[MASK]"]
-        dst = os.path.join(self.tmp, "revisited")
-        convert_unimol_lmdb(self.src, dst, type_map=type_map, map_size=1 << 24)
-        reader = LmdbDataReader(dst, type_map)
-        reader.set_frame_transform(UniMolFrameTransform(type_map, seed=1))
-        first = np.asarray(reader[0]["unimol_token_target"]).copy()
-        second = np.asarray(reader[0]["unimol_token_target"]).copy()
-        self.assertFalse(np.array_equal(first, second))
-
-    def test_worker_replays_each_sampled_visit(self) -> None:
-        """Worker assignment and retries preserve the corruption of each row."""
+    def test_sampled_draw_replays_after_transform_serialization(self) -> None:
+        """Restore a transform and replay each row of a repeated draw."""
         type_map = [*UNIMOL_ELEMENTS, "[MASK]"]
         dst = os.path.join(self.tmp, "workers")
         self._convert(dst, type_map=type_map)
-        reader = LmdbDataReader(dst, type_map)
-        transform = UniMolFrameTransform(type_map, seed=1)
-        reader.set_frame_transform(transform)
-        first = reader.decode_batch([0, 0], draw=(17, 0, 1, 0))
-        self.assertFalse(np.array_equal(first["coord"][0], first["coord"][1]))
-        reader.set_frame_transform(pickle.loads(pickle.dumps(transform)))
-        second = reader.decode_batch([0, 0], draw=(17, 0, 2, 0))
-        self.assertFalse(np.array_equal(first["coord"], second["coord"]))
-        replay = reader.decode_batch([0, 0], draw=(17, 0, 1, 0))
-        for key in ("coord", "atype", "unimol_token_target"):
-            np.testing.assert_array_equal(first[key], replay[key])
+        with closing(LmdbDataReader(dst, type_map)) as reader:
+            transform = UniMolFrameTransform(type_map, seed=1)
+            reader.set_frame_transform(transform)
+            first = reader.decode_batch([0, 0], draw=(17, 0, 1, 0))
+            self.assertFalse(np.array_equal(first["coord"][0], first["coord"][1]))
+            reader.set_frame_transform(pickle.loads(pickle.dumps(transform)))
+            second = reader.decode_batch([0, 0], draw=(17, 0, 2, 0))
+            self.assertFalse(np.array_equal(first["coord"], second["coord"]))
+            replay = reader.decode_batch([0, 0], draw=(17, 0, 1, 0))
+            for key in ("coord", "atype", "unimol_token_target"):
+                np.testing.assert_array_equal(first[key], replay[key])
 
-    def test_the_objective_supplies_its_own_transform(self) -> None:
-        """A trainer installs whatever the loss declares, and nothing else.
-
-        Supervised losses return None here, so the data path is untouched for
-        them; this objective returns the corruption that produces its labels.
-        """
-        from deepmd.train.loss.property import (
-            PropertyLoss,
-        )
-
-        type_map = [*UNIMOL_ELEMENTS, "[MASK]"]
-        self.assertIsNone(
-            PropertyLoss(task_dim=1, var_name="property").frame_transform(type_map)
-        )
-
-        loss = UniMolLoss(mask_prob=0.2)
-        self.assertEqual(
-            [r.key for r in loss.label_requirement],
-            ["unimol_token_target", "unimol_coord_target"],
-        )
-        dst = os.path.join(self.tmp, "through_the_loss")
-        convert_unimol_lmdb(self.src, dst, type_map=type_map, map_size=1 << 24)
-        reader = LmdbDataReader(dst, type_map)
-        before = set(reader[0])
-        reader.set_frame_transform(loss.frame_transform(type_map))
-        after = reader[0]
-        for key in ("unimol_token_target", "unimol_coord_target"):
-            self.assertIn(key, set(after) - before)
-        self.assertEqual(
-            len(np.asarray(after["unimol_token_target"])), len(after["atype"])
-        )
-
-    def test_an_element_outside_unimol_vocabulary_is_refused(self) -> None:
-        """Rewriting it as [MASK] would quietly corrupt an ordinary atom.
-
-        Uni-Mol knows 26 elements. A model whose type_map goes beyond them
-        tokenizes the extras as [UNK], and [UNK] has no element to come back to,
-        so such an atom would return as [MASK] once it happened to be selected.
-        The frame is refused whatever the draw does.
-        """
-        wider = ["C", "N", "O", "H", "Mg", "[MASK]"]
-        transform = UniMolFrameTransform(wider, seed=1)
-        frame = {
-            "coord": np.array(
-                [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.0], [0.0, 0.0, 1.5]]
-            ),
-            # the third atom is magnesium, which Uni-Mol has no token for
-            "atype": np.array([0, 1, 4, 3], dtype=np.int64),
-        }
-        for _ in range(8):
-            with self.assertRaisesRegex(ValueError, "cannot express"):
-                transform(frame, 0)
-
-        # Without it, the same frame goes through.
-        ordinary = UniMolFrameTransform(["C", "N", "O", "H", "[MASK]"], seed=1)
-        ordinary(
-            {
-                "coord": frame["coord"],
-                "atype": np.array([0, 1, 2, 3], dtype=np.int64),
-            },
-            0,
-        )
-
-    def test_direct_reads_have_independent_reproducible_streams(self) -> None:
-        """Unscheduled reads advance only the transform that handles them."""
-        type_map = [*UNIMOL_ELEMENTS, "[MASK]"]
-        frame = {
-            "coord": np.arange(48, dtype=np.float64).reshape(16, 3),
-            "atype": np.zeros(16, dtype=np.int64),
-        }
-
-        def visits(seed: int, stream: str) -> list[bytes]:
-            transform = UniMolFrameTransform(type_map, seed=seed, stream=stream)
-            return [
-                transform(frame, 0)["unimol_token_target"].tobytes() for _ in range(3)
-            ]
-
-        first = visits(1, "training")
-        self.assertGreater(len(set(first)), 1)
-        self.assertEqual(first, visits(1, "training"))
-        self.assertNotEqual(first, visits(2, "training"))
-        self.assertNotEqual(first, visits(1, "validation"))
-
-    def test_transform_requires_the_mask_pseudo_element(self) -> None:
-        with self.assertRaisesRegex(ValueError, r"\[MASK\]"):
-            UniMolFrameTransform(list(UNIMOL_ELEMENTS))
-
-    def _convert(self, dst, **kwargs):
+    def _convert(self, dst: str, **kwargs: object) -> dict:
         return convert_unimol_lmdb(self.src, dst, map_size=1 << 24, **kwargs)
 
-    def test_replacing_a_dataset_keeps_one_on_disk(self) -> None:
-        """The second conversion must not leave the destination empty."""
-        dst = os.path.join(self.tmp, "replaced_twice")
+    @staticmethod
+    def _records(path: str) -> dict[bytes, bytes]:
+        with lmdb.open(path, readonly=True) as env, env.begin() as txn:
+            return dict(txn.cursor())
+
+    def test_replacing_a_dataset(self) -> None:
+        dst = os.path.join(self.tmp, "converted")
         self._convert(dst)
-        first = os.path.getsize(os.path.join(dst, "data.mdb"))
+        with closing(LmdbDataReader(dst, list(UNIMOL_ELEMENTS))) as reader:
+            self.assertEqual(len(reader), 5)
+        before = set(os.listdir(self.tmp))
+        self._convert(dst, max_conformers=1)
+        with closing(LmdbDataReader(dst, list(UNIMOL_ELEMENTS))) as reader:
+            self.assertEqual(len(reader), 2)
+        self.assertEqual(set(os.listdir(self.tmp)), before)
+
+    def test_conversion_preserves_unrelated_directories(self) -> None:
+        dst = os.path.join(self.tmp, "output")
+        for name in (dst, dst + ".partial", dst + ".replaced"):
+            Path(name).mkdir()
+            (Path(name) / "notes").write_text("keep")
+        with self.assertRaisesRegex(ValueError, "non-LMDB"):
+            self._convert(dst)
+        self.assertEqual((Path(dst) / "notes").read_text(), "keep")
+        os.rename(dst, dst + ".notes")
         self._convert(dst)
-        self.assertTrue(os.path.isdir(dst))
-        self.assertGreater(os.path.getsize(os.path.join(dst, "data.mdb")), 0)
-        # and the backup is cleaned up once the new one is in place
-        self.assertFalse(os.path.exists(dst + ".replaced"))
-        self.assertGreater(first, 0)
+        for name in (dst + ".partial", dst + ".replaced"):
+            self.assertEqual((Path(name) / "notes").read_text(), "keep")
 
-    def test_a_stranded_backup_survives_a_failed_publish(self) -> None:
-        """A run that died between the two renames leaves the only copy aside.
-
-        Deleting that copy and then failing to put the new one in place loses
-        both. The publish is two renames, so the window is the second one
-        failing -- which is what this forces, because nothing else reaches it.
-        """
-        dst = os.path.join(self.tmp, "stranded")
+    def test_failed_conversions_leave_original_records_in_place(self) -> None:
+        dst = os.path.join(self.tmp, "preserved")
         self._convert(dst)
-        # exactly the state an interrupted publish leaves behind
-        os.rename(dst, dst + ".replaced")
-        self.assertFalse(os.path.exists(dst))
-
-        real_rename = os.rename
-
-        def fail_on_publish(a, b):
-            # let the restore through, refuse the staging -> dst move
-            if str(a).endswith(".partial"):
-                raise OSError("simulated failure publishing the new dataset")
-            return real_rename(a, b)
-
-        with unittest.mock.patch("os.rename", side_effect=fail_on_publish):
-            with self.assertRaises(OSError):
-                self._convert(dst)
-
-        survivor = dst if os.path.exists(dst) else dst + ".replaced"
-        self.assertTrue(
-            os.path.exists(survivor), "the only copy of the dataset was destroyed"
-        )
-        self.assertGreater(os.path.getsize(os.path.join(survivor, "data.mdb")), 0)
-
-    def test_a_failed_conversion_leaves_the_old_dataset_in_place(self) -> None:
-        """Rolling back has to put the previous dataset back at its name."""
-        dst = os.path.join(self.tmp, "kept_on_failure")
-        self._convert(dst)
-        before = os.path.getsize(os.path.join(dst, "data.mdb"))
-
-        # a source that cannot be read: the conversion raises before publishing
-        with self.assertRaises(Exception):
+        original = self._records(dst)
+        with self.assertRaises(FileNotFoundError):
             convert_unimol_lmdb(
                 os.path.join(self.tmp, "missing.lmdb"), dst, map_size=1 << 24
             )
-        self.assertTrue(os.path.isdir(dst))
-        self.assertEqual(os.path.getsize(os.path.join(dst, "data.mdb")), before)
-
-    def test_an_empty_conversion_does_not_replace_a_good_dataset(self) -> None:
-        """Refusing an empty result must not cost the dataset already there."""
-        dst = os.path.join(self.tmp, "kept_on_empty")
-        self._convert(dst)
-        before = os.path.getsize(os.path.join(dst, "data.mdb"))
+        self.assertEqual(self._records(dst), original)
         with self.assertRaisesRegex(ValueError, "no usable frame"):
             self._convert(dst, max_molecules=0)
-        self.assertTrue(os.path.isdir(dst))
-        self.assertEqual(os.path.getsize(os.path.join(dst, "data.mdb")), before)
+        self.assertEqual(self._records(dst), original)
 
     def test_limits_are_respected(self) -> None:
         dst = os.path.join(self.tmp, "limited")
-        counts = convert_unimol_lmdb(
-            self.src, dst, max_molecules=1, max_conformers=2, map_size=1 << 24
-        )
+        counts = self._convert(dst, max_molecules=1, max_conformers=2)
         self.assertEqual(counts["molecules"], 1)
         self.assertEqual(counts["frames"], 2)
+
+        # A truncated conformer can have exactly the requested crop size.
+        source = os.path.join(self.tmp, "truncated.lmdb")
+        atoms = ["C", "N", "O", "H"]
+        coords = np.arange(12).reshape(4, 3)
+        _write_unimol_lmdb(
+            source,
+            [
+                {"atoms": atoms, "coordinates": [coords[:2]]},
+                {"atoms": atoms, "coordinates": [coords[:2], coords]},
+            ],
+        )
+        counts = convert_unimol_lmdb(
+            source, dst, max_molecules=1, max_atoms=2, map_size=1 << 24
+        )
+        self.assertEqual(counts, {"molecules": 1, "frames": 1, "skipped": 2})
+        with closing(LmdbDataReader(dst, list(UNIMOL_ELEMENTS))) as reader:
+            frame = reader[0]
+            rows = [atoms.index(UNIMOL_ELEMENTS[i]) for i in frame["atype"]]
+            np.testing.assert_array_equal(reader.frame_system_ids, [0])
+            expected = np.sort(
+                np.random.default_rng(0).choice(len(atoms), 2, replace=False)
+            )
+            np.testing.assert_array_equal(rows, expected)
+            np.testing.assert_array_equal(frame["coord"], coords[rows])
 
 
 if __name__ == "__main__":

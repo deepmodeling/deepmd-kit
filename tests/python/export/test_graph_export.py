@@ -7,17 +7,8 @@ import torch
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
-from deepmd.execution.bindings.models import (
-    EnergyModel,
-)
-from deepmd.execution.descriptors.dpa1 import (
-    DescrptDPA1,
-)
 from deepmd.execution.graph import (
     GraphInputs,
-)
-from deepmd.execution.heads import (
-    InvarFitting,
 )
 from deepmd.execution.runtime import (
     env,
@@ -32,38 +23,14 @@ from deepmd.export.inputs import (
 from ...cases.seed import (
     GLOBAL_SEED,
 )
+from ..support.dpa1_graph import (
+    dpa1_graph_model,
+)
 from .export_helpers import (
     graph_example,
     graph_from_sample,
     trace_model,
 )
-
-_RCUT, _NT = 4.0, 2
-
-
-def _model(numb_aparam: int = 0) -> EnergyModel:
-    ds = DescrptDPA1(
-        _RCUT,
-        0.5,
-        20,
-        _NT,
-        neuron=[3, 6],
-        axis_neuron=2,
-        attn_layer=0,
-        precision="float64",
-        seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
-    ft = InvarFitting(
-        "energy",
-        _NT,
-        ds.get_dim_out(),
-        1,
-        mixed_types=ds.mixed_types(),
-        numb_aparam=numb_aparam,
-        precision="float64",
-        seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
-    return EnergyModel(ds, ft, type_map=["A", "B"]).to(env.DEVICE)
 
 
 def _graph_inputs(model: torch.nn.Module) -> GraphInputs:
@@ -89,66 +56,13 @@ def _graph_inputs(model: torch.nn.Module) -> GraphInputs:
     return GraphInputs.from_graph(g, atype.reshape(-1), n_local=g.n_node)
 
 
-@pytest.mark.parametrize("training", [False, True])
-def test_graph_forward_aparam_flattened_frames(training: bool) -> None:
-    """Flattened training aparam must match the canonical per-atom layout."""
-    model = _model(numb_aparam=2).train(training)
-    model.neighbor_graph_method = "dense"
-    nframes, nloc, nda = 2, 3, 2
-    rng = torch.Generator(device=env.DEVICE).manual_seed(GLOBAL_SEED)
-    coord = (
-        torch.rand(
-            nframes, nloc, 3, dtype=torch.float64, device=env.DEVICE, generator=rng
-        )
-        * 3.0
-    )
-    atype = torch.tensor([[0, 1, 0], [1, 0, 1]], device=env.DEVICE)
-    box = torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 9)
-    box = box.repeat(nframes, 1) * 20.0
-    # Distinct values across frames, atoms and components expose indexing errors.
-    aparam = torch.linspace(
-        0.1, 1.2, nframes * nloc * nda, dtype=torch.float64, device=env.DEVICE
-    ).reshape(nframes, nloc, nda)
-    kwargs = {"box": box, "do_atomic_virial": True}
-    ref = model(coord, atype, aparam=aparam, **kwargs)
-    out = model(coord, atype, aparam=aparam.reshape(nframes, nloc * nda), **kwargs)
-    for key in ("atom_energy", "energy", "force", "virial", "atom_virial"):
-        assert torch.isfinite(out[key]).all()
-        torch.testing.assert_close(out[key], ref[key], rtol=1e-10, atol=1e-10)
-    bumped = model(coord, atype, aparam=aparam + 1.5, **kwargs)
-    assert not torch.allclose(out["energy"], bumped["energy"])
-
-
 def test_graph_export_aparam_flat_node_axis() -> None:
     """The flat aparam axis shares the node count, independent of frame count.
 
     The static width of two must remain distinct from the symbolic frame
     count in both single-node and multi-frame evaluation.
     """
-    from deepmd.execution.bindings.factory import (
-        get_model,
-    )
-
-    config = {
-        "type_map": ["A", "B"],
-        "descriptor": {
-            "type": "se_atten",
-            "sel": 20,
-            "rcut": _RCUT,
-            "rcut_smth": 0.5,
-            "neuron": [3, 6],
-            "axis_neuron": 2,
-            "attn_layer": 0,
-            "seed": GLOBAL_SEED,
-        },
-        "fitting_net": {
-            "neuron": [16, 16],
-            "numb_aparam": 2,
-            "seed": GLOBAL_SEED,
-        },
-    }
-    model = get_model(config).to("cpu")
-    model.eval()
+    model = dpa1_graph_model(torch.device("cpu"), numb_aparam=2).eval()
 
     lower = trace_model(
         {"model": model.serialize()},
@@ -178,19 +92,21 @@ def test_graph_export_aparam_flat_node_axis() -> None:
             ).reshape_as(aparam)
         )
         out = loaded(*inputs.args)
-        ref = graph_from_sample(inputs).evaluate(model, {}, internal=True)
-        torch.testing.assert_close(
-            out["energy"], ref["energy_redu"], rtol=1e-10, atol=1e-10
-        )
+        ref = graph_from_sample(inputs).evaluate(model, {})
+        torch.testing.assert_close(out["energy"], ref["energy"], rtol=1e-10, atol=1e-10)
         aparam.add_(1.5)
         out_bump = loaded(*inputs.args)
         assert not torch.allclose(out_bump["energy"], out["energy"]), (
             f"aparam bump must change the energy (nf={nframes}, nloc={nloc})"
         )
+    # A different number of local and total frame counts is never valid.
+    inputs.add("n_local", named["n_local"][:-1])
+    with pytest.raises(AssertionError, match="Guard failed"):
+        loaded(*inputs.args)
 
 
 def test_graph_export_rejects_false_canonical_claim() -> None:
-    model = _model().eval()
+    model = dpa1_graph_model(env.DEVICE).eval()
     invalid = _graph_inputs(model)
     invalid.graph.destination_order = invalid.graph.destination_order.flip(0)
     with pytest.raises(ValueError, match="destination_order"):
@@ -200,10 +116,10 @@ def test_graph_export_rejects_false_canonical_claim() -> None:
 @pytest.mark.parametrize("do_atomic_virial", [False, True])
 def test_graph_export_public_keys(do_atomic_virial: bool) -> None:
     """The traced model translates internal derivatives to local physical outputs."""
-    model = _model().eval()
-    sample = graph_inputs(_graph_inputs(model))
+    model = dpa1_graph_model(env.DEVICE).eval()
+    physical = _graph_inputs(model)
+    sample = graph_inputs(physical)
     gm = trace_graph(model, sample, do_atomic_virial=do_atomic_virial)
-    assert isinstance(gm, torch.nn.Module)
     out = gm(*sample.args)
 
     assert "atom_energy" in out and "energy" in out and "force" in out
@@ -211,11 +127,17 @@ def test_graph_export_public_keys(do_atomic_virial: bool) -> None:
     assert "extended_force" not in out and "extended_virial" not in out
     assert ("atom_virial" in out) == do_atomic_virial
 
-    eager = graph_from_sample(sample).evaluate(
+    eager = physical.evaluate(
         model, {}, internal=True, do_atomic_virial=do_atomic_virial
     )
     torch.testing.assert_close(
         out["energy"], eager["energy_redu"], rtol=1e-10, atol=1e-10
+    )
+    torch.testing.assert_close(
+        out["atom_energy"], eager["energy"], rtol=1e-10, atol=1e-10
+    )
+    torch.testing.assert_close(
+        out["virial"], eager["energy_derv_c_redu"].squeeze(-2), rtol=1e-10, atol=1e-10
     )
     torch.testing.assert_close(
         out["force"], eager["energy_derv_r"].squeeze(-2), rtol=1e-10, atol=1e-10

@@ -2,6 +2,9 @@
 """DPA4 expert parity, forces, merging, parameter sharing and export."""
 
 import copy
+from collections.abc import (
+    Iterable,
+)
 from pathlib import (
     Path,
 )
@@ -15,7 +18,6 @@ from torch.fx.experimental.proxy_tensor import (
 
 from deepmd.cli.main import (
     main,
-    parse_args,
 )
 from deepmd.config.input import (
     normalize,
@@ -26,17 +28,21 @@ from deepmd.config.multi_task import (
 from deepmd.config.presets import (
     expand_model_preset,
 )
+from deepmd.dpmodel.atomic_model.linear_atomic_model import (
+    learned_atomic_models,
+)
 from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
-    check_expert_state,
     element_banks,
-    learned_atomic_models,
+    merge_experts,
 )
 from deepmd.dpmodel.nn.expert_linear import (
     is_expert_parameter,
 )
 from deepmd.dpmodel.nn.expert_route import (
+    ALL_ELEMENTS,
+    ExpertScenario,
     frame_states,
 )
 from deepmd.execution.bindings.factory import (
@@ -74,68 +80,39 @@ from deepmd.train.prepare.bias import (
 from deepmd.train.prepare.moe_merge import (
     moe_merge,
 )
+from deepmd.train.prepare.weights import (
+    aligned_finetune_state,
+)
+from deepmd.train.progress.checkpoint import (
+    check_expert_state,
+)
 from deepmd.train.update.hybrid_muon import (
     parameter_roles,
 )
 
 from ...cases.models.dpa4 import (
-    dpa4_model_config,
+    expert_model_config,
 )
-from ..execution.programs.compile_utils import (
-    REQUIRES_SUPPORTED_COMPILE,
+from ...cases.training.config import (
+    minimal_input,
 )
 
 EXPERTS = {"n_experts": 3}
 # Every training frame uses the weights of its elements.
 EVERY_FRAME = {**EXPERTS, "mat_prob": 0.0}
-EXPERT_NAMES = (
-    "task_weight",
-    "task_bias",
-    "element_weight",
-    "element_bias",
-    "expert_weight",
-    "expert_bias",
-    "adam_task_embedding",
-    "expert_router",
-)
 
 
-def model_params(descriptor_moe=None, fitting_moe=None):
-    model = expand_model_preset(
-        {"preset": "dpa4.5-nano-v20261111", "type_map": ["H", "C", "O"]}
-    )
-    model["descriptor"].update(
-        sel=40,
-        seed=1,
-        precision="float64",
-        use_amp=False,
-        add_chg_spin_ebd=True,
-        default_chg_spin=[0.0, 1.0],
-    )
-    model["fitting_net"].update(seed=1, precision="float64", vacuum_ref=True)
-    # The reference acts on an output whose bias the preset fixes.
-    model["preset_out_bias"] = {"energy": {"H": -13.6, "C": -150.0, "O": -430.1}}
-    if descriptor_moe is not None:
-        model["descriptor"]["moe"] = copy.deepcopy(descriptor_moe)
-    if fitting_moe is not None:
-        model["fitting_net"]["moe"] = copy.deepcopy(fitting_moe)
-    config = normalize(
-        {
-            "model": model,
-            "learning_rate": {"start_lr": 1e-3},
-            "loss": {},
-            "training": {"training_data": {"systems": ["x"]}, "numb_steps": 1},
-        }
-    )
-    return config["model"]
+def model_params(
+    descriptor_moe: dict | None = None, fitting_moe: dict | None = None
+) -> dict:
+    model = expert_model_config(descriptor_moe, fitting_moe, vacuum_ref=True)
+    return normalize(minimal_input(model))["model"]
 
 
-def multitask_models(bridging_method=None, spin=None, bulk_spin=None):
-    """Two branches sharing an MoE descriptor and fitting network.
-
-    With ``spin``, the first branch ``gas`` is a native-spin model, and with
-    ``bulk_spin`` the second branch ``bulk`` as well.
-    """
+def multitask_models(
+    bridging_method: str | None = None, spin: dict | None = None
+) -> tuple[dict[str, BaseModel], dict]:
+    """Share expert maps between two tasks with optional native spin on gas."""
     branch = {
         "type_map": "type_map",
         "descriptor": "descriptor",
@@ -146,8 +123,6 @@ def multitask_models(bridging_method=None, spin=None, bulk_spin=None):
     gas = copy.deepcopy(branch)
     if spin is not None:
         gas["spin"] = spin
-    if bulk_spin is not None:
-        branch = {**branch, "spin": bulk_spin}
     model = expand_model_preset(
         {
             "preset": "dpa4.5-nano-v20261111",
@@ -156,7 +131,6 @@ def multitask_models(bridging_method=None, spin=None, bulk_spin=None):
                 "descriptor": {
                     "sel": 40,
                     "seed": 1,
-                    "use_amp": False,
                     "add_chg_spin_ebd": True,
                     "default_chg_spin": [0.0, 1.0],
                     "moe": EXPERTS,
@@ -166,6 +140,10 @@ def multitask_models(bridging_method=None, spin=None, bulk_spin=None):
             "model_dict": {"gas": gas, "bulk": branch},
         }
     )
+    return _shared_models(model)
+
+
+def _shared_models(model: dict) -> tuple[dict[str, BaseModel], dict]:
     model, shared_links = preprocess_shared_params(model)
     config = normalize(
         {
@@ -194,20 +172,24 @@ def multitask_models(bridging_method=None, spin=None, bulk_spin=None):
     return models, config["model"]["model_dict"]
 
 
-def expert_parameters(model):
+def expert_parameters(model: BaseModel) -> dict[str, torch.nn.Parameter]:
     return {
         name: parameter
         for name, parameter in model.named_parameters()
-        if any(key in name for key in EXPERT_NAMES)
+        if is_expert_parameter(name)
     }
 
 
-def trained_like(model, seed=2):
-    """Give the MoE weights and the task of the model nonzero values."""
+def _randomize(parameters: Iterable[torch.nn.Parameter], seed: int) -> None:
     generator = torch.Generator(device="cpu").manual_seed(seed)
     with torch.no_grad():
-        for parameter in expert_parameters(model).values():
+        for parameter in parameters:
             parameter.copy_(0.05 * torch.randn(parameter.shape, generator=generator))
+
+
+def trained_like(model: BaseModel, seed: int = 2) -> BaseModel:
+    """Give the task and expert parameters nonzero values."""
+    _randomize(expert_parameters(model).values(), seed)
     return model
 
 
@@ -216,17 +198,15 @@ def load_checkpoint(path: Path) -> tuple[BaseModel, dict]:
     return restore_model_state(selected.state).to(DEVICE).eval(), selected.params
 
 
-def save_checkpoint(path, models, params) -> None:
+def save_checkpoint(
+    path: Path, models: BaseModel | dict[str, BaseModel], params: dict
+) -> None:
     torch.save({"model": ModelState(models, model_params=params).state_dict()}, path)
 
 
-def assert_same_output(actual, expected, atol=1e-10) -> None:
-    for key in ("atom_energy", "force"):
-        np.testing.assert_allclose(
-            actual[key].detach().cpu().numpy(),
-            expected[key].detach().cpu().numpy(),
-            atol=atol,
-        )
+def assert_same_output(actual: dict, expected: dict, atol: float = 1e-10) -> None:
+    for key in ("energy", "atom_energy", "force", "virial"):
+        torch.testing.assert_close(actual[key], expected[key], atol=atol, rtol=1e-7)
 
 
 rng = np.random.default_rng(0)
@@ -238,15 +218,20 @@ BOX = torch.tensor(np.tile((np.eye(3) * 7.0).reshape(1, 9), (2, 1)), device=DEVI
 def test_parity_with_dpmodel_and_forces() -> None:
     model = get_model(model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
     parameters = expert_parameters(model)
-    # Every component of the MoE weights is a trainable parameter.
-    for key in EXPERT_NAMES:
-        assert any(key in name for name in parameters), key
+    expected = {
+        "task_weight",
+        "task_bias",
+        "element_weight",
+        "element_bias",
+        "expert_weight",
+        "expert_bias",
+        "adam_task_embedding",
+        "expert_router",
+    }
+    registered = {part for name in parameters for part in name.split(".")}
+    assert expected <= registered
     assert all(parameter.requires_grad for parameter in parameters.values())
-    assert not [
-        name
-        for name, _ in model.named_buffers()
-        if "expert_w" in name or "task_" in name
-    ]
+    assert not any(is_expert_parameter(name) for name, _ in model.named_buffers())
     trained_like(model)
     out = model(COORD, ATYPE, BOX)
     reference = BaseModelDP.deserialize(model.serialize()).call_common(
@@ -288,7 +273,9 @@ def test_parity_with_dpmodel_and_forces() -> None:
         ({**EVERY_FRAME, "element": ["O", "C"]}, EVERY_FRAME, True),
     ],
 )
-def test_absent_elements_train_no_row(descriptor, fitting, vacuum_ref) -> None:
+def test_absent_elements_train_no_row(
+    descriptor: dict | None, fitting: dict | None, vacuum_ref: bool
+) -> None:
     """The element rows of the types absent from a batch have zero gradient."""
     params = model_params(descriptor, fitting)
     params["fitting_net"]["vacuum_ref"] = vacuum_ref
@@ -311,33 +298,48 @@ def test_absent_elements_train_no_row(descriptor, fitting, vacuum_ref) -> None:
     assert trained
 
 
-def test_merge_aware_training_acts_in_training_only() -> None:
-    """MAT drops the element weights of both components in the same frames."""
+def test_merge_aware_training_acts_in_training_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both components must drop their element weights on the same frames."""
     moe = {"n_experts": 2, "mat_prob": 0.5}
-    model = trained_like(get_model(model_params(moe, moe)).to(DEVICE))
+    model = trained_like(get_model(model_params(moe, moe)).to(DEVICE)).eval()
+    full = model(COORD, ATYPE, BOX)["energy"].detach()
+    repeated = model(COORD, ATYPE, BOX)["energy"].detach()
+    torch.testing.assert_close(repeated, full, rtol=0, atol=1e-12)
 
-    def energies(count):
-        return torch.stack(
-            [model(COORD, ATYPE, BOX)["energy"].detach() for _ in range(count)]
-        )
+    merged = BaseModelDP.deserialize(model.serialize())
+    merge_experts(merged, ExpertScenario())
+    dropped = BaseModel.deserialize(merged.serialize()).to(DEVICE).eval()
+    plain = dropped(COORD, ATYPE, BOX)["energy"].detach()
+    assert torch.all((plain - full).abs() > 1e-8)
 
-    model.eval()
-    settled = energies(2)
-    # Evaluation uses the weights of every element, so repeated forwards
-    # agree to the reduction order of the device.
-    assert (settled - settled[0]).abs().max().item() < 1e-12
-    torch.manual_seed(0)
+    draws = COORD.new_tensor([0.25, 0.75])
+
+    def sample(like: torch.Tensor, nframes: int) -> torch.Tensor:
+        assert nframes == draws.numel()
+        return draws.to(like)
+
+    monkeypatch.setattr(
+        "deepmd.dpmodel.atomic_model.dp_atomic_model.xp_uniform", sample
+    )
     model.train()
-    drawn = energies(16)[:, 0, 0]
-    # A frame is evaluated either with or without its element weights.
-    levels = torch.unique(torch.round(drawn, decimals=8))
-    assert levels.numel() == 2
-    assert (levels - settled[0, 0, 0]).abs().min().item() < 1e-8
+    for expected in (
+        torch.stack([plain[0], full[1]]),
+        torch.stack([full[0], plain[1]]),
+    ):
+        actual = model(COORD, ATYPE, BOX)["energy"]
+        torch.testing.assert_close(actual, expected, rtol=0, atol=1e-8)
+        draws = draws.flip(0)
 
 
-def test_output_statistics_evaluate_the_model() -> None:
+def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """A model in training mode fits its bias to the energies it evaluates."""
-    moe = {"n_experts": 2, "mat_prob": 0.9}
+    monkeypatch.setattr(
+        "deepmd.dpmodel.atomic_model.dp_atomic_model.xp_uniform",
+        lambda like, nframes: like.new_zeros(nframes),
+    )
+    moe = {"n_experts": 2, "mat_prob": 0.5}
     params = model_params(moe, moe)
     # Without a preset, the bias follows the statistics of the model.
     params.pop("preset_out_bias")
@@ -371,7 +373,8 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     expected = model(COORD, ATYPE, BOX, charge_spin=state_cs)
 
     # Keeping the weights of every element reproduces the model.
-    moe_merge(str(checkpoint), str(tmp_path / "all.pt"), ["all"], charge_spin=[1, 2])
+    args = ["moe-merge", str(checkpoint), "--charge-spin", "1", "2"]
+    main([*args, "--elements", "all", "-o", str(tmp_path / "all.pt")])
     merged, merged_params = load_checkpoint(tmp_path / "all.pt")
     for key in ("descriptor", "fitting_net"):
         assert merged_params[key]["moe"]["n_experts"] == 0
@@ -391,7 +394,7 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     assert_same_output(restored(COORD, ATYPE, BOX), expected)
 
     # Selected elements keep their weights on systems containing only those species.
-    moe_merge(str(checkpoint), str(tmp_path / "ho.pt"), ["H", "O"], charge_spin=[1, 2])
+    main([*args, "--elements", "H", "O", "-o", str(tmp_path / "ho.pt")])
     merged, merged_params = load_checkpoint(tmp_path / "ho.pt")
     assert merged_params["descriptor"]["moe"]["element"] == ["H", "O"]
     atype = torch.tensor([[0, 2, 2, 0, 0, 0], [2, 2, 0, 0, 2, 2]], device=DEVICE)
@@ -400,8 +403,7 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     )
     _check_merged_freeze(tmp_path / "ho.pt", merged)
 
-    # Without elements the merged model has no MoE; the
-    # command line reaches the same merge.
+    # Dropping every element increment yields a model with no expert parameters.
     main(["moe-merge", str(checkpoint), "-o", str(tmp_path / "plain.pt")])
     merged, merged_params = load_checkpoint(tmp_path / "plain.pt")
     assert "moe" not in merged_params["descriptor"]
@@ -423,91 +425,49 @@ def _check_merged_freeze(merged_file: Path, merged: BaseModel) -> None:
     expected = merged(COORD, ATYPE, BOX)
     frozen_file = merged_file.with_suffix(".pte")
     export_checkpoint(str(merged_file), str(frozen_file))
-    potential = DeepPot(str(frozen_file))
-    for frame in range(COORD.shape[0]):
-        result = potential.eval(
-            COORD[frame : frame + 1].cpu().numpy(),
-            BOX[frame : frame + 1].cpu().numpy(),
-            ATYPE[frame].cpu().numpy(),
-        )
-        for key, value in zip(("energy", "force", "virial"), result, strict=True):
-            np.testing.assert_allclose(
-                value.ravel(),
-                expected[key][frame].detach().cpu().numpy().ravel(),
-                atol=1e-9,
-                err_msg=key,
+    with DeepPot(str(frozen_file)) as potential:
+        for frame in range(COORD.shape[0]):
+            result = potential.eval(
+                COORD[frame : frame + 1].cpu().numpy(),
+                BOX[frame : frame + 1].cpu().numpy(),
+                ATYPE[frame].cpu().numpy(),
             )
-
-
-def test_merge_selects_the_task_of_the_head(tmp_path) -> None:
-    """``--task`` merges the branch it names, with the task of that branch."""
-    models, params = multitask_models()
-    for seed, model in enumerate(models.values()):
-        model.eval()
-        generator = torch.Generator(device="cpu").manual_seed(seed)
-        with torch.no_grad():
-            for parameter in branch_local_parameters(model):
-                parameter.copy_(
-                    0.05 * torch.randn(parameter.shape, generator=generator)
+            for key, value in zip(("energy", "force", "virial"), result, strict=True):
+                np.testing.assert_allclose(
+                    value.ravel(),
+                    expected[key][frame].detach().cpu().numpy().ravel(),
+                    atol=1e-9,
+                    err_msg=key,
                 )
-    with torch.no_grad():
-        shared = set(map(id, branch_local_parameters(models["gas"]))) | set(
-            map(id, branch_local_parameters(models["bulk"]))
-        )
-        generator = torch.Generator(device="cpu").manual_seed(7)
-        for parameter in expert_parameters(models["gas"]).values():
-            if id(parameter) not in shared:
-                parameter.copy_(
-                    0.05 * torch.randn(parameter.shape, generator=generator)
-                )
-    checkpoint = tmp_path / "moe.pt"
-    save_checkpoint(checkpoint, models, {"model_dict": params})
-    with pytest.raises(ValueError, match="--task"):
-        moe_merge(str(checkpoint), str(tmp_path / "none.pt"))
-    energies = {}
-    for head in ("gas", "bulk"):
-        merged_file = tmp_path / f"{head}.pt"
-        moe_merge(str(checkpoint), str(merged_file), ["all"], head=head)
-        merged, merged_params = load_checkpoint(merged_file)
-        assert merged_params["task"] == head
-        expected = models[head](COORD, ATYPE, BOX)
-        actual = merged(COORD, ATYPE, BOX)
-        assert_same_output(actual, expected, atol=1e-5)
-        energies[head] = actual["energy"][0].item()
-    assert abs(energies["gas"] - energies["bulk"]) > 1e-4
-    single = tmp_path / "gas.pt"
-    with pytest.raises(ValueError, match="single-task"):
-        moe_merge(str(single), str(tmp_path / "again.pt"), ["all"], head="gas")
 
 
-def test_bias_change_selects_the_branch(tmp_path) -> None:
-    """A bias change of one branch keeps the other branch and every task."""
-    models, params = multitask_models()
-    checkpoint, output = tmp_path / "moe.pt", tmp_path / "bias.pt"
-    save_checkpoint(checkpoint, models, {"model_dict": params})
-    change_bias(
-        str(checkpoint),
-        bias_value=[0.1, 0.2, 0.3],
-        model_branch="gas",
-        output=str(output),
-    )
-    before, after = (
-        torch.load(path, map_location=DEVICE, weights_only=True)["model"]
-        for path in (checkpoint, output)
-    )
-    changed = [
-        key
-        for key in before
-        if key != "_extra_state" and not torch.equal(before[key], after[key])
-    ]
-    assert changed == ["model.gas.atomic_model.out_bias"]
-    np.testing.assert_allclose(
-        after[changed[0]].detach().cpu().numpy().reshape(-1), [0.1, 0.2, 0.3]
-    )
+def _hybrid_tasks() -> tuple[dict[str, BaseModel], dict]:
+    leaf_cfg = expert_model_config(EXPERTS, EXPERTS, vacuum_ref=True)["descriptor"]
+    mt_raw = {
+        "shared_dict": {
+            "type_map": ["H", "C", "O"],
+            "descriptor": {"type": "hybrid", "list": [leaf_cfg]},
+            "fitting": {
+                "type": "ener",
+                "neuron": [8],
+                "seed": 1,
+                "precision": "float64",
+                "moe": EXPERTS,
+            },
+        },
+        "model_dict": {
+            key: {
+                "type_map": "type_map",
+                "descriptor": "descriptor",
+                "fitting_net": "fitting",
+            }
+            for key in ("gas", "bulk")
+        },
+    }
+    return _shared_models(mt_raw)
 
 
-def test_branches_share_networks_and_keep_their_task() -> None:
-    models, _ = multitask_models("zbl")
+def _assert_task_sharing(models: dict[str, BaseModel]) -> None:
     assert model_structure_key(models["gas"]) != model_structure_key(models["bulk"])
     gas, bulk = (
         learned_atomic_models(models[key].atomic_model)[0] for key in ("gas", "bulk")
@@ -522,11 +482,96 @@ def test_branches_share_networks_and_keep_their_task() -> None:
         strict=True,
     ):
         assert mine is not other
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_merge_selects_the_task_of_the_head(tmp_path: Path, hybrid: bool) -> None:
+    """Each task merges its own increments into the shared leaf networks."""
+    models, params = _hybrid_tasks() if hybrid else multitask_models()
+    _assert_task_sharing(models)
+    for seed, model in enumerate(models.values()):
+        model.eval()
+        _randomize(branch_local_parameters(model), seed)
+    local_ids = {
+        id(parameter)
+        for model in models.values()
+        for parameter in branch_local_parameters(model)
+    }
+    shared = (
+        parameter
+        for parameter in expert_parameters(models["gas"]).values()
+        if id(parameter) not in local_ids
+    )
+    _randomize(shared, seed=7)
+    checkpoint = tmp_path / "moe.pt"
+    save_checkpoint(checkpoint, models, {"model_dict": params})
+    with pytest.raises(ValueError, match="Select a task"):
+        moe_merge(str(checkpoint), str(tmp_path / "none.pt"))
+    energies = {}
+    for head in ("gas", "bulk"):
+        merged_file = tmp_path / f"{head}.pt"
+        main(
+            [
+                "moe-merge",
+                str(checkpoint),
+                "--task",
+                head,
+                "--elements",
+                "all",
+                "-o",
+                str(merged_file),
+            ]
+        )
+        merged, merged_params = load_checkpoint(merged_file)
+        assert merged_params["task"] == head
+        expected = models[head](COORD, ATYPE, BOX)
+        actual = merged(COORD, ATYPE, BOX)
+        assert_same_output(actual, expected, atol=1e-10 if hybrid else 1e-5)
+        energies[head] = actual["energy"][0].item()
+    assert abs(energies["gas"] - energies["bulk"]) > 1e-4
+    single = tmp_path / "gas.pt"
+    with pytest.raises(ValueError, match="single-task"):
+        moe_merge(str(single), str(tmp_path / "again.pt"), ["all"], head="gas")
+
+
+def test_bias_change_selects_the_branch(tmp_path: Path) -> None:
+    """A bias change of one branch keeps the other branch and every task."""
+    models, params = multitask_models()
+    checkpoint, output = tmp_path / "moe.pt", tmp_path / "bias.pt"
+    save_checkpoint(checkpoint, models, {"model_dict": params})
+    change_bias(
+        str(checkpoint),
+        bias_value=[0.1, 0.2, 0.3],
+        model_branch="gas",
+        output=str(output),
+    )
+    before, after = (
+        torch.load(path, map_location=DEVICE, weights_only=True)["model"]
+        for path in (checkpoint, output)
+    )
+    assert before.keys() == after.keys()
+    assert before["_extra_state"] == after["_extra_state"]
+    changed = [
+        key
+        for key in before
+        if key != "_extra_state" and not torch.equal(before[key], after[key])
+    ]
+    assert changed == ["model.gas.atomic_model.out_bias"]
+    np.testing.assert_allclose(
+        after[changed[0]].detach().cpu().numpy().reshape(-1), [0.1, 0.2, 0.3]
+    )
+
+
+def test_branches_share_networks_and_keep_their_task() -> None:
+    models, _ = multitask_models("zbl")
+    _assert_task_sharing(models)
+    gas, bulk = (
+        learned_atomic_models(models[key].atomic_model)[0] for key in ("gas", "bulk")
+    )
     assert gas.descriptor.contact_clamp is not None
     assert gas.descriptor.contact_clamp is not bulk.descriptor.contact_clamp
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_frame_states_compile_once_for_several_frames() -> None:
     """One compiled graph of the frame states serves every count of several frames."""
     frames = torch.tensor(
@@ -546,7 +591,7 @@ def test_frame_states_compile_once_for_several_frames() -> None:
                 assert torch.equal(got, expected)
 
 
-def test_export_refuses_a_router(tmp_path) -> None:
+def test_export_refuses_a_router(tmp_path: Path) -> None:
     model = get_model(model_params(EXPERTS))
     with pytest.raises(ValueError, match="moe-merge"):
         deserialize_to_file(str(tmp_path / "model.pt2"), {"model": model.serialize()})
@@ -574,25 +619,12 @@ def test_spin_free_branch_holds_its_own_state() -> None:
     assert all(block.training for block in gas.blocks)
 
 
-def test_merge_arguments() -> None:
-    flags = parse_args(["moe-merge", "model.pt"])
-    assert flags.elements is None and flags.charge_spin is None
-    flags = parse_args(
-        ["moe-merge", "model.pt", "--elements", "H", "C", "--charge-spin", "1", "2"]
-    )
-    assert flags.elements == ["H", "C"]
-    assert flags.charge_spin == [1.0, 2.0]
-    assert parse_args(["moe-merge", "model.pt", "--elements", "all"]).elements == [
-        "all"
-    ]
-
-
-def test_merge_refusals(tmp_path) -> None:
+def test_merge_refusals(tmp_path: Path) -> None:
     params = model_params(EXPERTS, EXPERTS)
     checkpoint = tmp_path / "moe.pt"
     save_checkpoint(checkpoint, get_model(copy.deepcopy(params)), params)
     output = str(tmp_path / "merged.pt")
-    with pytest.raises(ValueError, match="stands alone"):
+    with pytest.raises(ValueError, match="Use '--elements all' alone"):
         moe_merge(str(checkpoint), output, ["all", "H"])
     with pytest.raises(ValueError, match="single-task checkpoint"):
         moe_merge(str(checkpoint), output, head="water")
@@ -601,38 +633,14 @@ def test_merge_refusals(tmp_path) -> None:
     # Without a router nothing reads the charge and spin multiplicity.
     params = model_params({"n_experts": 0}, {"n_experts": 0})
     save_checkpoint(checkpoint, get_model(copy.deepcopy(params)), params)
-    with pytest.raises(ValueError, match="no router"):
+    with pytest.raises(ValueError, match="No descriptor router"):
         moe_merge(str(checkpoint), output, charge_spin=[1, 2])
     assert not (tmp_path / "merged.pt").exists()
 
 
-def test_magnetic_types_separate_compiled_graphs() -> None:
-    """Native-spin branches with different magnetic types bake different masks."""
-    models = []
-    for element in ("O", "O", "H"):
-        config = dpa4_model_config()
-        config["spin"] = {"scheme": "native", "use_spin": [element]}
-        model = get_model(config)
-        if models:
-            model.get_descriptor().share_params(
-                models[0].get_descriptor(), 0, resume=True
-            )
-            model.get_fitting_net().share_params(
-                models[0].get_fitting_net(), 0, resume=True
-            )
-        models.append(model)
-    first, same, other = map(model_structure_key, models)
-    assert first == same
-    assert first != other
-
-
 def test_task_increments_take_the_adam_path() -> None:
-    """HybridMuon grows the task increments only where a task labels them.
-
-    An orthogonalized step moves every row of a matrix at the same rate, so a
-    task increment on the Muon route grows into the directions no task covers.
-    The descriptor and the fitting declare their increments, and the decoupled
-    decay pulls the ones no data push back toward the shared weights.
+    """HybridMuon assigns task weights to AdamW, task biases and embeddings to Adam,
+    and element and expert weight matrices to Muon.
     """
     models, _ = multitask_models()
     model = models["gas"]
@@ -643,42 +651,167 @@ def test_task_increments_take_the_adam_path() -> None:
         assert all(roles[bias] == "adam" for bias in component.task_bias)
         assert roles[component.adam_task_embedding] == "adam"
     for name, parameter in model.named_parameters():
-        if "element_weight" in name or "expert_weight" in name:
+        if {"element_weight", "expert_weight"}.intersection(name.split(".")):
             assert roles[parameter] == "muon", name
 
 
-def _plain_parameters() -> dict:
-    """Model parameters of the MoE model without the ``moe`` options."""
-    model = model_params(EXPERTS, EXPERTS)
-    for region in ("descriptor", "fitting_net"):
-        model[region].pop("moe")
-    return model
-
-
-def test_a_plain_state_is_the_start_of_every_moe_model() -> None:
-    """Loading a plain state leaves the MoE model the plain function.
-
-    Every term MoE adds starts at zero, so a model trained without MoE is the
-    state a model with MoE starts from: the increments keep their zeros and
-    the energy and force are those of the plain model.
-    """
-    target = model_params(EXPERTS, EXPERTS)
-    plain_params = _plain_parameters()
+@pytest.mark.parametrize(
+    "source",
+    [None, {"n_experts": 0, "element": False}, {"n_experts": 0}],
+    ids=["plain", "task", "element"],
+)
+def test_growing_experts_preserves_energy_and_force(source: dict | None) -> None:
+    """Only the extra expert increments start at zero during weight transfer."""
+    original = trained_like(get_model(model_params(source, source)).to(DEVICE)).eval()
+    state = original.state_dict()
+    target = get_model(model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
     with pytest.raises(RuntimeError, match="Missing key"):
-        get_model(copy.deepcopy(target)).to(DEVICE).load_state_dict(
-            get_model(copy.deepcopy(plain_params)).to(DEVICE).state_dict()
-        )
-    moe = get_model(copy.deepcopy(target)).to(DEVICE).eval()
-    plain = get_model(copy.deepcopy(plain_params)).to(DEVICE).eval()
-    plain_state = plain.state_dict()
-    moe_state = moe.state_dict()
-    check_expert_state(
-        [key for key in moe_state if key not in plain_state],
-        [key for key in plain_state if key not in moe_state],
+        target.load_state_dict(state)
+    missing, unexpected = target.load_state_dict(state, strict=False)
+    assert missing
+    check_expert_state(missing, unexpected)
+    for name, parameter in target.named_parameters():
+        if name in missing and ".expert_router." not in name:
+            assert not torch.count_nonzero(parameter), name
+    assert_same_output(target(COORD, ATYPE, BOX), original(COORD, ATYPE, BOX))
+
+    if source is None:
+        with pytest.raises(ValueError, match="entries absent from the target model"):
+            check_expert_state(
+                *original.load_state_dict(target.state_dict(), strict=False)
+            )
+        state.pop(next(iter(dict(original.named_parameters()))))
+        with pytest.raises(ValueError, match="missing required non-MoE entries"):
+            check_expert_state(*target.load_state_dict(state, strict=False))
+
+
+def _hybrid_expert_params(
+    descriptor_moe: dict | None = None,
+    fitting_moe: dict | None = None,
+    *,
+    extra_descriptors: list[dict] | None = None,
+) -> dict:
+    model = expert_model_config(descriptor_moe, fitting_moe, vacuum_ref=True)
+    model["type"] = "standard"
+    children = [model["descriptor"], *(extra_descriptors or [])]
+    model["descriptor"] = {"type": "hybrid", "list": children}
+    params = normalize(minimal_input(model))["model"]
+    params["type"] = "standard"
+    return params
+
+
+def test_hybrid_dpa4_experts_forward_merge_and_freeze(tmp_path: Path) -> None:
+    """A single-leaf hybrid DPA4 MoE matches standalone semantics through merge and freeze."""
+    standalone_cfg = expert_model_config(EXPERTS, EXPERTS, vacuum_ref=True)
+    standalone_cfg["type"] = "standard"
+    standalone_params = normalize(minimal_input(standalone_cfg))["model"]
+    standalone_params["type"] = "standard"
+    hybrid_params = _hybrid_expert_params(EXPERTS, EXPERTS)
+    standalone = trained_like(
+        get_model(copy.deepcopy(standalone_params)).to(DEVICE).eval(), seed=9
     )
-    moe.load_state_dict(plain_state, strict=False)
-    # The increments keep their zeros, and the function is the plain one.
-    for name, parameter in moe.named_parameters():
-        if is_expert_parameter(name) and ".expert_router." not in name:
-            assert float(parameter.abs().max()) == 0.0, name
-    assert_same_output(moe(COORD, ATYPE, BOX), plain(COORD, ATYPE, BOX), atol=1e-10)
+    hybrid = get_model(copy.deepcopy(hybrid_params)).to(DEVICE).eval()
+    src_state = standalone.state_dict()
+    dst_state = {
+        key: src_state[
+            key.replace(".descriptor.descrpt_list.0.", ".descriptor.")
+        ].clone()
+        for key in hybrid.state_dict()
+    }
+    hybrid.load_state_dict(dst_state)
+
+    desc = hybrid.atomic_model.descriptor
+    leaf = desc.descrpt_list[0]
+    assert desc.has_experts() is leaf.has_experts() is True
+    assert desc.has_expert_router() is leaf.has_expert_router() is True
+    assert desc.router_reads_state() is leaf.router_reads_state() is True
+    assert desc.slot_elements() == leaf.slot_elements() == ["H", "C", "O"]
+    assert len(desc.branch_local_parameters()) == len(leaf.branch_local_parameters())
+    assert len(desc.element_banks()[0]) == len(leaf.element_banks()[0])
+
+    state_cs = torch.tensor([[1.0, 2.0], [0.0, 1.0]], device=DEVICE)
+    actual = hybrid(COORD, ATYPE, BOX, charge_spin=state_cs)
+    assert_same_output(actual, standalone(COORD, ATYPE, BOX, charge_spin=state_cs))
+    reference = BaseModelDP.deserialize(hybrid.serialize()).call_common(
+        COORD.cpu().numpy(),
+        ATYPE.cpu().numpy(),
+        BOX.cpu().numpy(),
+        charge_spin=state_cs.cpu().numpy(),
+        neighbor_graph_method="dense",
+    )
+    np.testing.assert_allclose(
+        actual["energy"].detach().cpu().numpy().ravel(),
+        reference["energy_redu"].ravel(),
+        atol=1e-10,
+    )
+
+    with pytest.raises(ValueError, match="moe-merge"):
+        deserialize_to_file(str(tmp_path / "router.pt2"), {"model": hybrid.serialize()})
+
+    checkpoint = tmp_path / "hybrid_moe.pt"
+    save_checkpoint(checkpoint, hybrid, hybrid_params)
+    fixed_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
+    expected_fixed = hybrid(COORD, ATYPE, BOX, charge_spin=fixed_cs)
+
+    merged_all = tmp_path / "hybrid_all.pt"
+    moe_merge(str(checkpoint), str(merged_all), ["all"], charge_spin=[1.0, 2.0])
+    merged, merged_params = load_checkpoint(merged_all)
+    assert "moe" not in merged_params["descriptor"]
+    assert "default_chg_spin" not in merged_params["descriptor"]
+    leaf_params = merged_params["descriptor"]["list"][0]
+    assert leaf_params["moe"]["n_experts"] == 0
+    assert leaf_params["moe"]["element"] == ["H", "C", "O"]
+    assert leaf_params["default_chg_spin"] == [1.0, 2.0]
+    assert_same_output(merged(COORD, ATYPE, BOX), expected_fixed)
+    _check_merged_freeze(merged_all, merged)
+
+    merged_plain = tmp_path / "hybrid_plain.pt"
+    moe_merge(str(checkpoint), str(merged_plain))
+    plain_model, plain_params = load_checkpoint(merged_plain)
+    assert "moe" not in plain_params["descriptor"]["list"][0]
+    assert not expert_parameters(plain_model)
+    assert not plain_model.atomic_model.has_experts()
+
+
+def test_hybrid_expert_slots() -> None:
+    """Each leaf follows its own slot order through merging and fine-tuning."""
+    second_leaf = expert_model_config(
+        {"n_experts": 0, "element": ["O", "H"]}, vacuum_ref=True
+    )["descriptor"]
+    second_leaf["seed"] = 2
+    two_params = _hybrid_expert_params(
+        {"n_experts": 2, "element": ["H", "O"]}, extra_descriptors=[second_leaf]
+    )
+    two_model = trained_like(
+        get_model(copy.deepcopy(two_params)).to(DEVICE).eval(), seed=11
+    )
+    banks = element_banks(two_model)
+    assert len(banks) == 2
+    assert banks[0][1] == [1, 0, 2]
+    assert banks[1][1] == [2, 0, 1]
+    with pytest.raises(ValueError, match="different element slot"):
+        two_model.atomic_model.descriptor.element_banks()
+
+    fixed_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
+    expected = two_model(COORD, ATYPE, BOX, charge_spin=fixed_cs)
+    dp_two = BaseModelDP.deserialize(two_model.serialize())
+    merge_experts(dp_two, ExpertScenario(charge_spin=[1.0, 2.0], elements=ALL_ELEMENTS))
+    merged_two = BaseModel.deserialize(dp_two.serialize()).to(DEVICE).eval()
+    assert_same_output(merged_two(COORD, ATYPE, BOX, charge_spin=fixed_cs), expected)
+
+    swapped_leaf = copy.deepcopy(second_leaf)
+    swapped_leaf["moe"] = {"n_experts": 0, "element": ["H", "O"]}
+    swapped_model = get_model(
+        _hybrid_expert_params(
+            {"n_experts": 2, "element": ["H", "O"]}, extra_descriptors=[swapped_leaf]
+        )
+    ).to(DEVICE)
+    aligned_finetune_state(
+        two_model,
+        get_model(copy.deepcopy(two_params)).to(DEVICE),
+        fresh_fitting={"atomic_model."},
+    )
+    with pytest.raises(ValueError, match=r"descrpt_list\.1:.*in this order"):
+        aligned_finetune_state(
+            two_model, swapped_model, fresh_fitting={"atomic_model."}
+        )

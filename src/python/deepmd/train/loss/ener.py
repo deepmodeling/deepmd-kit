@@ -7,6 +7,8 @@ import array_api_compat
 
 from deepmd.config.loss import (
     HVPConfig,
+    check_huber_delta,
+    check_relative_f,
 )
 from deepmd.data.fields import (
     DataRequirementItem,
@@ -21,6 +23,7 @@ from deepmd.dpmodel.neighbor.graph.segment import (
     segment_sum,
 )
 from deepmd.evaluation.metrics import (
+    ENERGY_FULL_VALIDATION_PROFILE,
     symmetrize_virial,
 )
 from deepmd.evaluation.reduction import (
@@ -30,6 +33,8 @@ from deepmd.evaluation.reduction import (
 )
 from deepmd.train.loss.base import (
     Loss,
+    ScheduledLoss,
+    check_schedule,
     prefactor,
 )
 from deepmd.train.loss.hvp import (
@@ -81,7 +86,7 @@ def _huber_error(residual: Array, delta: float) -> Array:
 
 
 @Loss.register("ener")
-class EnergyLoss(Loss):
+class EnergyLoss(ScheduledLoss):
     r"""Supervise energies, forces, virials and Cartesian curvature.
 
     The total objective is a weighted sum of the enabled error terms,
@@ -100,56 +105,45 @@ class EnergyLoss(Loss):
        (p_{\mathrm{start}}-p_{\mathrm{limit}})
        \frac{\eta}{\eta_0}.
 
-    The individual terms are mean squared, mean absolute, or Huber errors as
-    configured.  In relative-force mode, each force residual is divided by
-    :math:`\lVert\mathbf F_i^{\mathrm{label}}\rVert+\nu`, where :math:`\nu` is
-    ``relative_f``.
+    The start weight applies at ``starter_learning_rate`` and the limit
+    weight at zero learning rate.
+
+    The individual terms use mean squared, mean absolute or Huber errors.
+    In relative-force mode, each Cartesian force residual is divided by
+    :math:`\lVert\mathbf F_i^{\mathrm{label}}\rVert+\nu`, where :math:`\nu`
+    is ``relative_f``.
 
     Parameters
     ----------
     starter_learning_rate : float
-        The learning rate at the start of the training.
-    start_pref_e : float
-        The prefactor of energy loss at the start of the training.
-    limit_pref_e : float
-        The prefactor of energy loss at the end of the training.
-    start_pref_f : float
-        The prefactor of force loss at the start of the training.
-    limit_pref_f : float
-        The prefactor of force loss at the end of the training.
-    start_pref_v : float
-        The prefactor of virial loss at the start of the training.
-    limit_pref_v : float
-        The prefactor of virial loss at the end of the training.
-    start_pref_ae : float
-        The prefactor of atomic energy loss at the start of the training.
-    limit_pref_ae : float
-        The prefactor of atomic energy loss at the end of the training.
-    start_pref_pf : float
-        The prefactor of atomic prefactor force loss at the start of the training.
-    limit_pref_pf : float
-        The prefactor of atomic prefactor force loss at the end of the training.
-    relative_f : float
-        If provided, relative force error will be used in the loss. The difference
-        of force will be normalized by the magnitude of the force in the label with
-        a shift given by relative_f
+        Reference rate :math:`\eta_0`, set by ``learning_rate.start_lr`` in
+        the training configuration.
+    start_pref_e, limit_pref_e : float
+        Weights of the frame energy error.
+    start_pref_f, limit_pref_f : float
+        Weights of the Cartesian force error.
+    start_pref_v, limit_pref_v : float
+        Weights of the virial error.
+    start_pref_ae, limit_pref_ae : float
+        Weights of the atomic energy error.
+    start_pref_pf, limit_pref_pf : float
+        Weights of the Cartesian force error weighted by ``atom_pref``.
+    relative_f : float, optional
+        Additive offset to the label norm when scaling Cartesian force
+        residuals. Generalized forces use unscaled residuals.
     enable_atom_ener_coeff : bool
-        if true, the energy will be computed as \sum_i c_i E_i
-    start_pref_gf : float
-        The prefactor of generalized force loss at the start of the training.
-    limit_pref_gf : float
-        The prefactor of generalized force loss at the end of the training.
+        Compute the frame energy as :math:`\sum_i c_i E_i` using coefficients
+        from ``atom_ener_coeff``.
+    start_pref_gf, limit_pref_gf : float
+        Weights of the generalized force error.
     numb_generalized_coord : int
-        The dimension of generalized coordinates.
-    start_pref_h : float
-        The prefactor of Hessian loss at the start of the training.
-    limit_pref_h : float
-        The prefactor of Hessian loss at the end of the training.
+        Number of generalized coordinates.
+    start_pref_h, limit_pref_h : float
+        Weights of the full or projected Cartesian Hessian error.
     hvp : dict, optional
         Settings for supervision with projected Cartesian Hessians.
     use_default_pf : bool
-        If true, use default atom_pref of 1.0 for all atoms when atom_pref data is not provided.
-        This allows using the prefactor force loss (pf) without requiring atom_pref.npy files.
+        Assign unit weight to atoms without an ``atom_pref`` label.
     use_huber : bool
         Apply the Huber penalty to the energy, force and virial residuals.
     huber_delta : float | list[float]
@@ -169,6 +163,7 @@ class EnergyLoss(Loss):
     """
 
     force_metric = "f"
+    validation_profile = ENERGY_FULL_VALIDATION_PROFILE
 
     def __init__(
         self,
@@ -198,6 +193,8 @@ class EnergyLoss(Loss):
         intensive_ener_virial: bool = False,
         symm_virial: bool = False,
         hvp: dict[str, Any] | None = None,
+        *,
+        _magnetic_weights: tuple[float, float] = (0.0, 0.0),
     ) -> None:
         valid_loss_funcs = ["mse", "mae"]
         if loss_func not in valid_loss_funcs:
@@ -214,6 +211,20 @@ class EnergyLoss(Loss):
         self._pf = (start_pref_pf, limit_pref_pf)
         self._gf = (start_pref_gf, limit_pref_gf)
         self._h = (start_pref_h, limit_pref_h)
+        check_schedule(
+            starter_learning_rate,
+            (
+                self._e,
+                self._f,
+                self._v,
+                self._ae,
+                self._pf,
+                self._gf,
+                self._h,
+                _magnetic_weights,
+            ),
+        )
+        check_relative_f(relative_f)
         self.has_e = any(self._e)
         self.has_f = any(self._f)
         self.has_v = any(self._v)
@@ -221,13 +232,16 @@ class EnergyLoss(Loss):
         self.has_pf = any(self._pf)
         self.has_gf = any(self._gf)
         self.has_h = any(self._h)
+        self.requires_force = self.has_f or self.has_pf or self.has_gf
+        # Derivatives alone can omit coordinate-independent energy offsets.
+        self.may_have_unused_parameters = not (self.has_e or self.has_ae)
         self.relative_f = relative_f
         self.numb_generalized_coord = numb_generalized_coord
         self.enable_atom_ener_coeff = enable_atom_ener_coeff and self.has_e
         self.hvp = HVPConfig(**hvp) if self.has_h and hvp is not None else None
         if self.has_gf and self.numb_generalized_coord < 1:
             raise RuntimeError(
-                "When generalized force loss is used, the dimension of generalized coordinates should be larger than 0"
+                "Set numb_generalized_coord to a positive integer for generalized forces."
             )
         self.use_huber = use_huber
         self.f_use_norm = f_use_norm
@@ -239,36 +253,30 @@ class EnergyLoss(Loss):
             raise RuntimeError(
                 "f_use_norm can only be True when use_huber or loss_func='mae'."
             )
-        deltas = huber_delta if isinstance(huber_delta, list) else [huber_delta] * 3
-        if len(deltas) != 3:
-            raise ValueError(
-                "huber_delta must be a scalar or three values for energy, force and virial."
-            )
-        self._huber_delta_energy, self._huber_delta_force, self._huber_delta_virial = (
-            deltas
-        )
+        if use_huber:
+            check_huber_delta(huber_delta)
+            deltas = huber_delta if isinstance(huber_delta, list) else [huber_delta] * 3
+            (
+                self._huber_delta_energy,
+                self._huber_delta_force,
+                self._huber_delta_virial,
+            ) = deltas
         if self.use_huber and (
             self.has_pf or self.has_gf or self.relative_f is not None
         ):
             raise RuntimeError(
-                "Huber loss is not implemented for force with atom_pref, generalized force and relative force."
+                "Set use_huber to false when relative_f is set or any of "
+                "start_pref_pf, limit_pref_pf, start_pref_gf or limit_pref_gf "
+                "is nonzero."
             )
         if self.use_huber and self.has_h and self.hvp is None:
-            raise RuntimeError("Huber loss is not implemented for hessian.")
-        outputs = self.required_outputs
-        if not outputs:
-            raise ValueError("An energy loss requires at least one active term.")
-        self._reference_key = "energy" if "energy" in outputs else min(outputs)
+            raise RuntimeError(
+                "Huber loss is not implemented for full Hessians. "
+                "Set use_huber to false."
+            )
 
-    @property
-    def requires_force(self) -> bool:
-        """Whether any term in the objective reads Cartesian forces."""
-        return self.has_f or self.has_pf or self.has_gf
-
-    @property
-    def required_outputs(self) -> frozenset[str]:
-        """Model fields consumed over the complete weight schedule."""
-        outputs = set()
+        # Bind all fields needed over the complete weight schedule.
+        outputs = {"force_mag", "mask_mag"} if any(_magnetic_weights) else set()
         if self.has_e:
             outputs.add("atom_energy" if self.enable_atom_ener_coeff else "energy")
         if self.has_ae:
@@ -279,14 +287,9 @@ class EnergyLoss(Loss):
             outputs.add("virial")
         if self.has_h:
             outputs.add("hvp" if self.hvp is not None else "hessian")
-        return frozenset(outputs)
-
-    @property
-    def hessian_method(self) -> str | None:
-        """Return the derivative method required by the objective."""
-        if not self.has_h:
-            return None
-        return "exact" if self.hvp is None else self.hvp.method
+            self.hessian_method = "exact" if self.hvp is None else self.hvp.method
+        self.required_outputs = frozenset(outputs)
+        self._reference_key = "energy" if "energy" in outputs else min(outputs)
 
     @property
     def supports_ragged_batches(self) -> bool:
@@ -428,10 +431,7 @@ class EnergyLoss(Loss):
         valid = frames
         if nonempty is not None:
             valid = nonempty if frames is True else nonempty & frames
-        if name == "e":
-            ncomp, delta = 1, self._huber_delta_energy
-        else:
-            ncomp, delta = 9, self._huber_delta_virial
+        ncomp = 1 if name == "e" else 9
         if name == "v" and self.symm_virial:
             prediction = symmetrize_virial(prediction)
             target = symmetrize_virial(target)
@@ -454,6 +454,9 @@ class EnergyLoss(Loss):
         intensive = observed_mean(mse * inverse**2, valid)
         metrics[f"rmse_{name}"] = self.display_if_exist(xp.sqrt(intensive), found)
         if self.use_huber:
+            delta = (
+                self._huber_delta_energy if name == "e" else self._huber_delta_virial
+            )
             norm = inverse if nonempty is None else inverse[:, None]
             return observed_mean(_huber_error(diff * norm, delta), valid)
         if self.intensive_ener_virial:
@@ -647,7 +650,11 @@ class EnergyLoss(Loss):
 
     def _force_metrics(self, prefix: str) -> dict[str, Diagnostic]:
         if self.has_f:
-            return {f"{prefix}_{self.force_metric}": Diagnostic("atom", ("force",))}
+            return {
+                f"{prefix}_{self.force_metric}": Diagnostic(
+                    "atom", ("force",), self.relative_f
+                )
+            }
         return {}
 
     @property
@@ -656,14 +663,20 @@ class EnergyLoss(Loss):
         prefix = "rmse" if self.loss_func == "mse" else "mae"
         metrics = {"rmse": Diagnostic("objective")}
         if self.has_e:
-            metrics[f"{prefix}_e"] = Diagnostic("populated", ("energy",))
+            metrics[f"{prefix}_e"] = Diagnostic(
+                "populated", ("energy",), self.enable_atom_ener_coeff
+            )
         metrics.update(self._force_metrics(prefix))
         if self.has_v:
-            metrics[f"{prefix}_v"] = Diagnostic("populated", ("virial",))
+            metrics[f"{prefix}_v"] = Diagnostic(
+                "populated", ("virial",), self.symm_virial
+            )
         if self.has_ae:
             metrics[f"{prefix}_ae"] = Diagnostic("atom", ("atom_ener",))
         if self.has_pf:
-            metrics[f"{prefix}_pf"] = Diagnostic("atom", self._pf_labels)
+            metrics[f"{prefix}_pf"] = Diagnostic(
+                "atom", self._pf_labels, self.relative_f
+            )
         if self.has_gf:
             metrics["rmse_gf"] = Diagnostic("frame", ("force", "drdq"))
         if self.hvp is not None:
@@ -674,12 +687,12 @@ class EnergyLoss(Loss):
         return metrics
 
     def frame_transform(
-        self, type_map: list[str], stream: str = "default"
+        self, type_map: list[str], stream: str = "default", *, validation: bool = False
     ) -> HVPFrameTransform | None:
         """Project each Hessian in its source frame's atom order."""
         if self.hvp is None:
             return None
-        return HVPFrameTransform(self.hvp.num_probes, stream)
+        return HVPFrameTransform(self.hvp.num_probes, stream, validation=validation)
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:

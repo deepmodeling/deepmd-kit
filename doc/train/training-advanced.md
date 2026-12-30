@@ -2,12 +2,15 @@
 
 ## Resume training
 
-Use a full training checkpoint (`.pt`) and the original input. Keep the architecture, task names, parameter sharing, trainability and optimizer settings unchanged. Use the same run directory so relative paths still identify the same systems.
+Use a full training checkpoint (`.pt`) and the input that defines the trained model. For a run started with `--use-pretrain-script`, use the resolved target network settings. Keep the architecture, task names and order, parameter sharing, trainability and optimizer settings unchanged. If an older checkpoint lacks sharing information, retain the original `shared_dict` references. Use the same run directory so relative paths still identify the same systems.
 
-The [water example](training.md) saves a checkpoint after each step. To simulate an interruption, restart from step 1. This command replaces the step 2 checkpoint and appends another step 2 row to `lcurve.out`. Save a separate copy first if you need to retain the original result.
+The [water example](training.md) saves a checkpoint after each step. To simulate an interruption, restart from step 1. Save any files you want to compare first. Restarting replaces `model.ckpt-2.pt` and `out.json` and appends another step 2 row to `lcurve.out`. Keep `DEVICE=cpu` for this example.
 
-```bash
-dp train quickstart/dpa4c.json --restart model.ckpt-1.pt
+```{include} ../../examples/quickstart/README.md
+---
+start-after: <!-- water-restart -->
+end-before: <!-- /water-restart -->
+---
 ```
 
 Check that the log identifies the checkpoint and reports only batch 2. The two step 2 rows should agree on a deterministic CPU run. For an interrupted job, use `--restart model.ckpt.pt` to resume the latest saved step. The target `training.numb_steps` counts the entire run, including completed steps. Restarting at the target leaves no steps to run. Extending the target can change a [learning-rate schedule](learning-rate.md) derived from the total length.
@@ -20,6 +23,7 @@ Keep the dataset contents and paths, HDF5 groups, batching, sampling rules, seed
 
 - If you intentionally move data or change sampling rules, set {ref}`reset_data_progress <training/reset_data_progress>` to `true`. This restarts data and task sampling for every task while retaining training progress. Remove the setting for subsequent restarts.
 - Changing the number of processes starts fresh sampling streams. The same applies to checkpoints without saved data positions. Batches may repeat.
+- Older checkpoints may lack the per-process random state for stochastic model operations. In that case the next update can differ even with the same batch.
 - If the checkpoint lacks the optimizer state or step, use `--init-model` to start a separate run with compatible weights. A successful prediction alone does not establish that a file can resume training.
 
 ### Keep checkpoints
@@ -34,27 +38,30 @@ For an exponential moving average (EMA) of the parameters, set `training.enable_
 
 Set {ref}`training_data.systems <training/training_data/systems>` to a [system](../data/system.md), a parent directory or a list of paths. Directory discovery can find NPY, HDF5 and LMDB data. Check the expanded list at startup before assigning per-system settings.
 
-Choose {ref}`batch_size <training/training_data/batch_size>` for each process. For a system with $n$ atoms per frame, the atom-budget rules use a positive integer $N$.
+Choose {ref}`batch_size <training/training_data/batch_size>` for each process. Let $n$ be the number of atoms in a frame. Use a positive integer $N$ for the frame count or atom budget.
 
-| Value            | How the batch is formed                                                                             |
-| ---------------- | --------------------------------------------------------------------------------------------------- |
-| Positive integer | Request this many frames per batch. A list assigns a size to each expanded system in order.         |
-| `"auto:N"`       | Request $\lceil N/n \rceil$ frames. A full batch contains at least $N$ atoms. `"auto"` uses 32.     |
-| `"max:N"`        | Request $\max(1, \lfloor N/n \rfloor)$ frames. A single larger frame forms its own batch.           |
-| `"filter:N"`     | Use `"max:N"` and exclude systems or LMDB frames larger than $N$. Check that training data remain.  |
-| `"mix:N"`        | For LMDB, pack frames of different sizes together. A single larger frame still forms its own batch. |
+| Value            | How the batch is formed                                                                            |
+| ---------------- | -------------------------------------------------------------------------------------------------- |
+| Positive integer | Request this many frames per batch. A list assigns a size to each expanded system in order.        |
+| `"auto:N"`       | Request $\lceil N/n \rceil$ frames. A full batch contains at least $N$ atoms. `"auto"` uses 32.    |
+| `"max:N"`        | Request $\max(1, \lfloor N/n \rfloor)$ frames. A single larger frame forms its own batch.          |
+| `"filter:N"`     | Use `"max:N"` and exclude systems or LMDB frames larger than $N$. Check that training data remain. |
+| `"mixed:N"`      | NumPy and HDF5 only. Draw $N$ frames, choosing a system for each frame.                            |
+| `"mix:N"`        | LMDB only. Pack frames of different sizes up to $N$ atoms. A larger frame forms its own batch.     |
+
+For `"mixed:N"`, the same system can be drawn more than once. If $N>1$, all systems with positive probability must have the same boundary conditions. The [mixed-type storage rules](../data/system.md#mixed-type) apply independently of batching.
 
 For `"mix:N"`, a model that accepts concatenated frames counts only real atoms against the budget. A model requiring equal frame widths counts the padded size, the number of frames times the largest atom count in the batch. Padding contributes no labels. An atom budget alone cannot bound memory for systems with very different neighbor counts.
 
-Set either `training.numb_steps` for a fixed step budget or `training.numb_epoch` for a nominal number of passes. The latter accepts fractions. Random sampling can revisit a frame before it visits every other frame.
+Set `training.numb_steps` for a fixed step budget. For a budget in epochs, use `training.numb_epoch` for a single model or [`training.num_epoch_dict`](multi-task-training.md#allocate-the-training-steps) with `model_dict`, even for one named task. Epoch counts can be fractional. Random sampling can revisit a frame before it visits every other frame.
 
 ### Control how often a system contributes
 
-Read `n_bch` and `prob` in the data summary as batch counts and batch-selection probabilities. Choose a policy within each training group.
+The data summary gives the batch count `n_bch` and system probability `prob`. A [training group](#combine-collections) is chosen once per batch. Within a NumPy or HDF5 group, the system is chosen once per batch or, for `"mixed:N"`, once per frame.
 
 - `auto_prob: "prob_sys_size"` allocates draws in proportion to batch counts. To assign 60% to the first two systems and 40% to the third, use `"prob_sys_size;0:2:0.6;2:3:0.4"`. The ending indices are exclusive.
 - `auto_prob: "prob_uniform"` balances the expected number of sampled frames per retained system. Systems yielding 1 and 10 frames per batch receive batch probabilities of $10/11$ and $1/11$. Actual shares can change if a geometry filter rejects frames.
-- {ref}`sys_probs <training/training_data/sys_probs>` sets explicit batch probabilities. Equal batch probabilities can give unequal frame counts.
+- {ref}`sys_probs <training/training_data/sys_probs>` sets explicit system probabilities. When selecting by batch, equal probabilities can give unequal frame counts.
 
 For LMDB, uniform sampling includes the nonempty internal systems. A pass over $M$ such systems containing $N$ retained frames draws $\lceil N/M \rceil$ frames per system before distributed padding. Smaller systems may repeat frames. Larger systems may supply a different subset each pass.
 
@@ -81,7 +88,7 @@ Run `dp train quickstart/dpa4c.json` from the example root. Each batch comes fro
 
 Assigned probabilities must sum to one if every group specifies `prob`. Groups without `prob` divide the remainder in proportion to their batch counts.
 
-A single LMDB can use block weights for its internal system indices. In a group with several sources including LMDB, use `prob_sys_size` or `prob_uniform` and omit `sys_probs`. Give an LMDB its own group to assign a separate weight or use its internal indices.
+A single LMDB can use block weights for its internal system indices. Use nonoverlapping index ranges and positive weights for nonempty blocks. In a group with several sources including LMDB, use `prob_sys_size` or `prob_uniform` and omit `sys_probs`. Give an LMDB its own group to assign a separate weight or use its internal indices.
 
 ### Reuse data statistics
 
@@ -91,9 +98,11 @@ Set `training.stat_file` to an HDF5 path ending in `.h5` or `.hdf5`, or to a dir
 
 ## Compile training
 
-Use a [supported PyTorch installation](../install/install-from-source.md) and a C++ compiler. In a fresh copy of the [water example](training.md), edit `quickstart/dpa4c.json`. Set {ref}`training.enable_compile <training/enable_compile>` to `true` and run `dp train quickstart/dpa4c.json`. Check for the training compilation message and completion of both steps. Compare the errors with the uncompiled run on the same device. The first call includes compilation, so use a longer run to measure steady-state throughput.
+Use a [compatible PyTorch build](../install/install-from-source.md#select-a-pytorch-build) and a C++ compiler. In a fresh copy of the [water example](training.md), edit `quickstart/dpa4c.json`. Set {ref}`training.enable_compile <training/enable_compile>` to `true` and run `dp train quickstart/dpa4c.json`. Check for the training compilation message and completion of both steps. Compare the errors with the uncompiled run on the same device. The first call includes compilation, so use a longer run to measure steady-state throughput.
 
-Use full descriptor sharing when compiling a shared model. [Sharding stages 2 and 3](parallel-training.md#shard-training-state) exclude compilation. On CPU, compiling a periodic long-range model with a particle mesh requires PyTorch 2.13 or later. Set `validating.compiled_infer` separately to compile validation as well. The environment variable `DP_COMPILE_INFER` takes precedence.
+Use full descriptor sharing when compiling a shared model. [Sharding stages 2 and 3](parallel-training.md#shard-training-state) exclude compilation.
+
+Set `validating.compiled_infer` separately to compile validation as well. The environment variable `DP_COMPILE_INFER` takes precedence.
 
 ## CUDA training
 
@@ -107,8 +116,10 @@ Check the device in the startup log and look for the second step in `dpa4.5.out`
 
 ### Mixed precision
 
-Set {ref}`training.enable_amp <training/enable_amp>` to `"bf16"` or `"fp16"` for automatic mixed precision on supported GPUs. On NVIDIA GPUs, BF16 requires compute capability 8.0 or higher and FP16 requires 7.0 or higher. FP16 uses dynamic loss scaling. A rejected update consumes a batch without advancing the learning-rate schedule. On CPU an explicit AMP request gives a warning and training runs without AMP. [Hessian supervision](../model/outputs/hessian.md) disables AMP and TF32 for the derivative calculation.
+Automatic mixed precision (AMP) is off by default. Set {ref}`training.enable_amp <training/enable_amp>` to `"bf16"` or `"fp16"` on supported GPUs. On NVIDIA GPUs, BF16 requires compute capability 8.0 or higher and FP16 requires 7.0 or higher. A CPU run warns and ignores an explicit AMP request.
+
+DPA4 applies AMP to interaction blocks. Spin-free DPA4C applies it to edge features. Native-spin DPA4C uses the model precision. [Hessian supervision](../model/outputs/hessian.md) disables AMP and TF32 for the derivative calculation. FP16 uses dynamic loss scaling. A rejected update consumes a batch without advancing the learning-rate schedule.
 
 To use BF16 for the first 90% of the run, set `training.enable_amp` to `"bf16:0.9"`. The remaining steps disable both AMP and TF32, even if `training.enable_tf32` is enabled. The fraction applies to the total step count, including steps completed before restart.
 
-An explicit AMP setting overrides `descriptor.use_amp`. Omitting it or setting it to `null` preserves the descriptor setting. For a full-precision comparison, turn off descriptor AMP where present, omit `training.enable_amp` and disable `training.enable_tf32`. Compare predictions on the same validation frames with the same `validating.amp_infer` and `validating.tf32_infer` settings. See [runtime variables](../env.md) for environment overrides.
+For a full-precision comparison, omit `training.enable_amp` or set it to `null`, and disable `training.enable_tf32`. Compare predictions on the same validation frames with the same `validating.amp_infer` and `validating.tf32_infer` settings. See [runtime variables](../env.md) for environment overrides.

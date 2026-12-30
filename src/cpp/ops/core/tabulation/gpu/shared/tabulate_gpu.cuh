@@ -2,6 +2,7 @@
 #pragma once
 
 #include "device.h"
+#include "tabulation/spline.h"
 
 namespace deepmd {
 namespace detail {
@@ -21,6 +22,10 @@ struct TabulateSeAGpu {
   int last_layer_size;
   bool is_sorted;
   int ndescrpt;
+
+  const spline::Layout<spline::Grid::Radial, FPTYPE> layout =
+      spline::Layout<spline::Grid::Radial, FPTYPE>::from_info(table_info,
+                                                              last_layer_size);
 
   void forward(FPTYPE* out) const;
   void grad(FPTYPE* dy_dem_x,
@@ -59,6 +64,10 @@ struct TabulateSeTGpu {
   int nnei_j;
   int last_layer_size;
 
+  const spline::Layout<spline::Grid::Angular, FPTYPE> layout =
+      spline::Layout<spline::Grid::Angular, FPTYPE>::from_info(table_info,
+                                                               last_layer_size);
+
   void forward(FPTYPE* out) const;
   void grad(FPTYPE* dy_dem_x, FPTYPE* dy_dem, const FPTYPE* dy) const;
   void grad_grad(FPTYPE* dz_dy,
@@ -80,6 +89,10 @@ struct TabulateSeRGpu {
   int nloc;
   int nnei;
   int last_layer_size;
+
+  const spline::Layout<spline::Grid::Radial, FPTYPE> layout =
+      spline::Layout<spline::Grid::Radial, FPTYPE>::from_info(table_info,
+                                                              last_layer_size);
 
   void forward(FPTYPE* out) const;
   void grad(FPTYPE* dy_dem, const FPTYPE* dy) const;

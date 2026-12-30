@@ -25,8 +25,10 @@ from deepmd.infer import (
     DeepPot,
 )
 
-from ..support.stat_file import (
+from ...cases.models.energy import (
     energy_model_params,
+)
+from ..support.stat_file import (
     energy_stat_sample,
 )
 
@@ -48,10 +50,11 @@ def test_registered_model_output_type(
             fparam=sample["fparam"],
             aparam=sample["aparam"],
         )[0]
-        save_dp_model(str(path), {"model": live.serialize()})
+        save_dp_model(str(path), {"model": {**live.serialize(), "type": "custom"}})
 
     # The generic model derives the physical quantity from its fitting outputs.
-    monkeypatch.setitem(BaseModel.get_plugins(), "ener", DPModel)
+    monkeypatch.setattr(BaseModel, "_plugins", BaseModel._plugins.copy())
+    BaseModel.register("custom")(DPModel)
     with DeepEval(path) as evaluator:
         assert isinstance(evaluator, DeepPot)
         energy, _, _, atomic, _ = evaluator.eval(

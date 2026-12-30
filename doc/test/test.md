@@ -11,11 +11,13 @@ dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1 -d checkpoint
 dp test -m model.pt2 -s datasets/water/tiny -n 1 -d frozen
 ```
 
-Both reports should show one frame. For DPA4C Nano on a CPU, expect about 0.29 eV per atom for the energy RMSE and 0.89 eV/Å for the force RMSE. The two-step model uses these frames for training, so the numbers only check the workflow. The example has no virial labels. To compare all predicted components directly, including the virial, use the [Python export check](../inference/python.md#check-the-export).
+Check for one frame in each report and compare the results with the {ref}`CPU reference errors <water-rmse>`. The two-step model uses these frames for training, so the numbers only check the workflow. The example has no virial labels. To compare all predicted components directly, including the virial, use the [Python export check](../inference/python.md#check-the-export).
+
+Portable NumPy models can evaluate energy labels and write energy details. Use a checkpoint or an exported program for datasets with force or virial labels.
 
 ## Select systems, frames and tasks
 
-Use one data source per command.
+Use one data source per command. Supply the [input fields](../inference/python.md#supply-model-conditions) required by the model.
 
 | Option                                          | Data source                                               |
 | ----------------------------------------------- | --------------------------------------------------------- |
@@ -24,18 +26,19 @@ Use one data source per command.
 | `--train-data quickstart/dpa4c.json`            | Training systems from a configuration                     |
 | `--valid-data` followed by a configuration path | Validation systems from a configuration that defines them |
 
-Run configuration-based tests from the same working directory as `dp train`. Relative system paths are resolved from that directory.
+Run configuration-based tests from the same working directory as `dp train`. The configuration supplies paths. Batch filters such as `"filter:128"` and sampling probabilities do not apply. Check the systems and frame counts before comparing with validation logs.
 
-Omit `-n` or use `-n 0` for all frames. A positive `-n` limits frames per system. For LMDB data with several atom counts, the limit applies separately to each atom-count group. Use `--shuffle-test --rand-seed 7` to sample frames reproducibly. Keep periodic and nonperiodic data in separate systems.
+Omit `-n` or use `-n 0` to remove the frame limit. A positive `-n` limits frames per system. For LMDB data with several atom counts, the limit applies separately to each atom-count group. Use `--shuffle-test --rand-seed 7` to sample frames reproducibly. For NumPy and HDF5, shuffling also applies the [frame copy counts](../data/system.md#inputs-and-labels). Keep periodic and nonperiodic data in separate systems.
 
 For a [multi-task model](../train/multi-task-training.md), use `--task` with the checkpoint task name or alias. With a multi-task training or validation configuration, use `--data-task` to select a different data task. If omitted, the data selection follows `--task`. A single-head export already fixes the model task, so only the data need selection.
 
 ## Interpret energy and force errors
 
-Mean absolute error (MAE) averages absolute residuals. Root mean square error (RMSE) takes the square root of the mean of squared residuals. Each quantity uses its own labeled samples. The summary pools those samples across systems.
+Mean absolute error (MAE) averages absolute residuals. Root mean square error (RMSE) takes the square root of the mean of squared residuals. Each quantity uses its own labeled samples. The summary pools labeled samples across systems except for atomic energy errors, which appear only in individual system reports.
 
 - Energy errors use frame totals in eV. For `Energy RMSE/Natoms`, each residual is divided by the frame's real atom count before squaring. The same rule applies to the virial per atom.
 - Force errors pool the three Cartesian components of all real atoms in eV/Å. A padded slot with type `-1` contributes no components. For [spin models](../model/outputs/spin.md), magnetic force errors use the model's magnetic-site mask.
+- For non-spin models with `atom_pref` labels, the additional weighted force errors divide by the sum of the component weights. Each atom's weight applies to all three components. The [weighted force loss](../model/outputs/energy.md#relative-and-weighted-forces) uses a different normalization.
 - Use `--atomic` for an energy model only when atomic energy labels (`atom_ener`) are available. The resulting errors measure the model's atomic contributions against those labels.
 
 ## Read the detail files
@@ -52,7 +55,7 @@ With `-d frozen`, the reference columns come first, followed by the predictions.
 
 The water example gives one energy row and 192 force rows per command. Check column 2 of each energy file and columns 4–6 of each force file to compare predictions. Restrict error plots to labeled rows and real atoms. Missing reference labels are reported as `NaN`. A measured zero remains a valid label. Frames with no real atoms have undefined per-atom values.
 
-Energy-model detail files combine systems in processing order. For mixed-size LMDB data, groups appear in increasing order of atom count. Within a group, unshuffled frames follow input order. Spin tests write real-space forces to `.fr.out` and labeled magnetic forces on selected sites to `.fm.out`.
+Energy-model detail files combine systems in processing order. For mixed-size LMDB data, groups appear in increasing order of atom count. Within a group, unshuffled frames follow input order. For spin models, `.fr.out` contains spatial forces and `.fm.out` contains magnetic forces on sites selected by the model, including predictions without reference labels.
 
 ## Evaluate stress
 
@@ -60,7 +63,7 @@ For periodic systems with virial labels, `dp test` reports virial errors in eV a
 
 For periodic systems, `-d frozen` writes stress to `frozen.s.out`. The water example has nine `NaN` reference entries followed by nine predicted components. The virial and stress files use `xx xy xz yx yy yz zx zy zz` for each tensor. All nine components count in the errors.
 
-For symmetric virial labels, pass `--symm-virial` to compare $(\Xi+\Xi^\mathsf{T})/2$ and the corresponding stress. The option applies to energy and spin-energy models. It affects both metrics and detail files. Look for `symm_v=1` in the log and headers. The option is off by default, independently of training settings.
+For symmetric virial labels, pass `--symm-virial` to compare $(\Xi+\Xi^\mathsf{T})/2$ and the corresponding stress. The option applies to energy and spin-energy models. It affects both metrics and detail files. The log reports that the symmetric parts are being compared. The detail file headers include `symm_v=1`. The option is off by default, independently of training settings.
 
 ## Test other outputs
 
@@ -68,12 +71,6 @@ The selected model determines the labels and units used by `dp test`. Supply the
 
 ## Evaluate descriptors
 
-Use `dp eval-desc` with a non-spin model that exposes per-atom descriptors. The command needs only geometry, atom types and any [model conditions](../inference/embedding.md#supply-model-conditions).
-
-```sh
-dp eval-desc -m model.ckpt-2.pt -s datasets/water/tiny -o desc
-```
-
-This writes `desc/tiny.npy` with shape `(2, 192, 70)` for the water example. The axes are frame, atom and descriptor component. Use `--dtype` to choose `native` (default), `fp32` or `fp64`. In Python call `model.eval_descriptor(coord, cell, atype)`. For fitting features as well, use [`dp embed`](../inference/embedding.md).
+To [extract features](../inference/embedding.md) without labels, use `dp eval-desc` for descriptors alone or `dp embed` for descriptors and fitting features.
 
 See the [command reference](../cli.rst) for all evaluation options.

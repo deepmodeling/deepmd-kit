@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""3-body angle graph: pairs of edges sharing a center within a_rcut.
+"""Enumerate pairs of active edges sharing a center.
 
-Angles reference edges (angle_index into [0,E)); edge_vec stays the only
-geometry leaf. a_sel is normalization-only (not a truncation), and a_rcut
-filters the edges passed to center_edge_pairs.
+Angle indices address the current edge order. Build angles after sorting
+edges, and mask a pair whenever either edge becomes inactive. Capacity
+padding references edge zero and is excluded by the angle mask.
 """
 
 from __future__ import (
@@ -40,6 +40,8 @@ from .pairs import (
 from .segment import (
     segment_sum,
 )
+
+ANGLE_EPS = 1e-6
 
 
 def build_angle_index(
@@ -87,7 +89,6 @@ def build_angle_index(
     n_edges = edge_index.shape[1]
     if cap is not None and cap > 0 and n_edges == 0:
         raise ValueError(f"angle_capacity={cap} requires at least one edge slot")
-    # DPA3 uses a strict angular cutoff even when the edge cutoff is inclusive.
     dist = safe_for_vector_norm(edge_vec, axis=-1)  # (E,)
     a_edge_mask = xp.astype(edge_mask, xp.bool) & (dist < a_rcut)
     # Compact enumeration drops invalid pairs before any capacity padding.
@@ -155,7 +156,7 @@ def attach_angles(
 def graph_angle_cos(
     angle_index: Array | tuple[Array, Array],
     edge_vec: Array,
-    eps: float = 1e-6,
+    eps: float = ANGLE_EPS,
     *,
     length: Array | None = None,
 ) -> Array:
@@ -194,11 +195,8 @@ def graph_angle_cos(
 def angle_to_edge_sum(data: Array, angle_index: Array, num_edges: int) -> Array:
     """Aggregate per-angle data to the angle's query edge (edge_a).
 
-    Unlike ``edge_force_virial``, this does NOT take an ``angle_mask`` and
-    does not zero padding internally: guard angles point at edge
-    ``pad_value`` (an in-range real edge, e.g. edge 0), so their ``data``
-    lands on that edge unless already zeroed. Callers MUST zero ``data`` at
-    padded angle slots (``data * angle_mask``) before calling this.
+    Zero padded rows along the leading angle axis before reduction.
+    Guard angles point to in-range edges and participate in the sum.
 
     Parameters
     ----------
@@ -223,11 +221,8 @@ def angle_to_node_sum(
 ) -> Array:
     """Aggregate per-angle data to the shared center (dst of edge_a).
 
-    Unlike ``edge_force_virial``, this does NOT take an ``angle_mask`` and
-    does not zero padding internally: guard angles point at node
-    ``edge_index[1, pad_value]`` (an in-range real node), so their ``data``
-    lands on that node unless already zeroed. Callers MUST zero ``data`` at
-    padded angle slots (``data * angle_mask``) before calling this.
+    Zero padded rows along the leading angle axis before reduction.
+    Guard angles point to in-range edges and participate in the sum.
 
     Parameters
     ----------

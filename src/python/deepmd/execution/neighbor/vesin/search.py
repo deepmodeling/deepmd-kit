@@ -6,6 +6,10 @@ from __future__ import (
 )
 
 import math
+import sys
+from contextlib import (
+    contextmanager,
+)
 from functools import (
     lru_cache,
 )
@@ -13,61 +17,87 @@ from typing import (
     TYPE_CHECKING,
 )
 
-import numpy as np
 import torch
 
+from deepmd.execution.kernels.dispatch import (
+    cuda_device,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
     resolve_device,
 )
+from deepmd.execution.runtime.submission import (
+    GraphSubmission,
+)
+from deepmd.execution.runtime.tensor import (
+    host_tensor,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
+    import numpy as np
     from vesin_torch import (
         NeighborList,
     )
 
 
-@lru_cache
-def _vesin_ready(device: torch.device) -> bool:
-    """Check the installed Torch binding and the live target once per device."""
-    try:
-        resolve_device(device)
-        from vesin_torch import NeighborList  # noqa: F401
-    except (ImportError, OSError, RuntimeError, ValueError):
-        return False
-    return True
-
-
-def is_vesin_torch_available(device: torch.device | str = "cpu") -> bool:
-    """Return whether the Vesin binding can run on the requested device."""
-    # An unindexed CUDA request follows the current device, which may change
-    # between evaluations. Cache readiness only for concrete targets.
-    if isinstance(device, torch.device) and (
-        device.type == "cpu" or device.index is not None
-    ):
-        target = device
-    else:
-        try:
-            target = resolve_device(device)
-        except (RuntimeError, ValueError):
-            return False
-    return (target.type == "cpu" or is_nvidia(target)) and _vesin_ready(target)
-
-
-def require_vesin_available(device: torch.device) -> None:
-    """Check a forced search before allocating candidate storage."""
-    if is_vesin_torch_available(device):
+@contextmanager
+def _vesin_context(device: torch.device) -> Iterator[torch.cuda.Stream | None]:
+    """Bind the target CUDA device and order Vesin's legacy-stream execution."""
+    if device.type != "cuda":
+        yield None
         return
+    with cuda_device(device):
+        caller = torch.cuda.current_stream(device)
+        legacy = torch.cuda.default_stream(device)
+        if caller == legacy:
+            yield None
+            return
+        legacy.wait_stream(caller)
+        try:
+            with torch.cuda.stream(legacy):
+                yield caller
+        finally:
+            caller.wait_stream(legacy)
+
+
+# Only an explicit device index is stable across torch.cuda.device scopes.
+_resolve_indexed_device = lru_cache(resolve_device)
+
+
+def require_vesin_available(device: torch.device | str) -> type[NeighborList]:
+    """Load the binding, following the current device for bare CUDA requests."""
+    if isinstance(device, torch.device) and device.index is not None:
+        device = _resolve_indexed_device(device)
+    else:
+        device = resolve_device(device)
     if device.type != "cpu" and not is_nvidia(device):
         raise ValueError(
             f"Vesin requires CPU or NVIDIA CUDA tensors, got {device} "
             "without NVIDIA CUDA support in PyTorch."
         )
-    resolve_device(device)
-    raise ImportError(
-        f"Vesin neighbor search on {device} requires vesin[torch]>=0.6 "
-        "compatible with the installed PyTorch."
-    )
+    try:
+        from vesin_torch import (
+            NeighborList,
+        )
+    except (ImportError, OSError, RuntimeError, ValueError) as err:
+        raise ImportError(
+            f"Vesin neighbor search on {device} requires vesin[torch]>=0.6 "
+            f"compatible with the installed PyTorch. Could not load vesin_torch ({err})."
+        ) from err
+    return NeighborList
+
+
+def is_vesin_torch_available(device: torch.device | str = "cpu") -> bool:
+    """Check whether automatic selection can use Vesin on the target device."""
+    try:
+        require_vesin_available(device)
+    except (ImportError, RuntimeError, ValueError):
+        return False
+    return True
 
 
 class VesinNeighborSearch:
@@ -95,14 +125,41 @@ class VesinNeighborSearch:
             )
         self.skin = float(skin)
         self.sorted = sorted
-        self.clear()
+        self._key: tuple[float, torch.device, float] | None = None
+        self._frames: dict[int, tuple[NeighborList, torch.Tensor | None]] = {}
+        # Vesin reads periodicity on the host. Explicit flags avoid creating
+        # a device scalar and copying it back on every search.
+        self._periodic = {
+            pbc: torch.full((3,), pbc, dtype=torch.bool, device="cpu")
+            for pbc in (False, True)
+        }
+        self._host: torch.Tensor | None = None
+        self._device: torch.Tensor | None = None
+
+    def _clear_frames(self) -> None:
+        """Release Vesin calculators while restoring the active CUDA device."""
+        frames = getattr(self, "_frames", None)
+        if not frames:
+            return
+        key = getattr(self, "_key", None)
+        device = None if key is None else key[1]
+        with cuda_device(device):
+            frames.clear()
 
     def clear(self) -> None:
         """Release search storage and the associated host and device lattice."""
-        self._key: tuple[float, torch.device, float] | None = None
-        self._frames: dict[int, tuple[NeighborList, torch.Tensor | None]] = {}
-        self._host: torch.Tensor | None = None
-        self._device: torch.Tensor | None = None
+        self._clear_frames()
+        self._key = None
+        self._host = None
+        self._device = None
+
+    def __del__(self) -> None:
+        if sys is None or sys.is_finalizing() or cuda_device is None:
+            return
+        # Vesin frees device storage directly. A cyclic collection can
+        # finalize a calculator while another model records a CUDA graph.
+        if not GraphSubmission.defer_release(self._clear_frames):
+            self._clear_frames()
 
     def upload_cells(
         self,
@@ -113,7 +170,7 @@ class VesinNeighborSearch:
         """Retain a host mirror for invalidation without a CUDA scalar read."""
         if cells is None:
             return None
-        host = torch.as_tensor(np.ascontiguousarray(cells), device="cpu", dtype=dtype)
+        host = host_tensor(cells, device="cpu", dtype=dtype)
         if not self.skin or device.type == "cpu":
             return host.to(device)
         if (
@@ -188,16 +245,39 @@ class VesinNeighborSearch:
                 skin = 0.0
         key = (float(rcut), device, skin)
         if self._key != key:
-            if device.type != "cpu" and not is_nvidia(device):
-                raise ValueError(
-                    f"Vesin requires CPU or NVIDIA CUDA tensors, got {device}."
-                )
-            self._frames.clear()
+            self._neighbor_list = require_vesin_available(device)
+            self._clear_frames()
             self._key = key
-        from vesin_torch import (
-            NeighborList,
-        )
+        with _vesin_context(device) as caller_stream:
+            ii, jj, geometry = self._compute_frame(
+                positions,
+                cell,
+                current,
+                float(rcut),
+                skin,
+                frame,
+                return_vectors,
+                copy,
+            )
+            if caller_stream is not None:
+                ii.record_stream(caller_stream)
+                jj.record_stream(caller_stream)
+                geometry.record_stream(caller_stream)
+        return ii, jj, geometry
 
+    def _compute_frame(
+        self,
+        positions: torch.Tensor,
+        cell: torch.Tensor | None,
+        current: torch.Tensor | None,
+        rcut: float,
+        skin: float,
+        frame: int,
+        return_vectors: bool,
+        copy: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run one frame inside the bound Vesin device and stream context."""
+        device = positions.device
         calculator, previous_cell = self._frames.get(frame, (None, None))
         if calculator is None or (
             skin > 0
@@ -206,8 +286,8 @@ class VesinNeighborSearch:
                 or (current is not None and not torch.equal(current, previous_cell))
             )
         ):
-            calculator = NeighborList(
-                cutoff=float(rcut),
+            calculator = self._neighbor_list(
+                cutoff=rcut,
                 full_list=True,
                 sorted=self.sorted,
                 skin=skin,
@@ -222,37 +302,35 @@ class VesinNeighborSearch:
             if cell is not None
             else torch.zeros((3, 3), dtype=positions.dtype, device=device)
         )
-        with torch.device(device):
-            try:
-                ii, jj, geometry = calculator.compute(
-                    points=positions.detach(),
-                    box=box.detach(),
-                    periodic=cell is not None,
-                    quantities="ijD" if return_vectors else "ijS",
-                    copy=copy,
-                )
-            except RuntimeError as error:
-                # An empty CUDA Verlet cache can expose a null pair buffer that
-                # PyTorch cannot wrap. An uncached search supplies valid empty
-                # tensors; nonempty results and unrelated errors still fail.
-                if (
-                    device.type != "cuda"
-                    or skin == 0
-                    or str(error)
-                    != "The specified pointer resides on host memory and is not "
-                    "registered with any CUDA device."
-                ):
-                    raise
-                ii, jj, geometry = NeighborList(
-                    cutoff=float(rcut), full_list=True
-                ).compute(
-                    points=positions.detach(),
-                    box=box.detach(),
-                    periodic=cell is not None,
-                    quantities="ijD" if return_vectors else "ijS",
-                )
-                if ii.numel() != 0:
-                    raise
+        arguments = {
+            "points": positions.detach(),
+            "box": box.detach(),
+            "periodic": self._periodic[cell is not None],
+            "quantities": "ijD" if return_vectors else "ijS",
+        }
+        try:
+            ii, jj, geometry = calculator.compute(**arguments, copy=copy)
+        except RuntimeError as error:
+            # An empty CUDA Verlet cache can expose a null pair buffer that
+            # PyTorch cannot wrap. An uncached search supplies valid empty
+            # tensors; nonempty results and unrelated errors still fail.
+            if (
+                device.type != "cuda"
+                or skin == 0
+                or str(error)
+                != "The specified pointer resides on host memory and is not "
+                "registered with any CUDA device."
+            ):
+                raise
+            ii, jj, geometry = self._neighbor_list(cutoff=rcut, full_list=True).compute(
+                **arguments, copy=True
+            )
+            if ii.numel() != 0:
+                raise
+        finally:
+            # Release the local reference before leaving the CUDA guard so
+            # traceback frames and temporary searches destroy calculators inside it.
+            calculator = None
         if not return_vectors:
             geometry = geometry.to(torch.int64)
         return ii.to(torch.int64), jj.to(torch.int64), geometry.reshape(-1, 3)

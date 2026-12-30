@@ -8,24 +8,20 @@ reference file includes a six-atom periodic cell and isolated cluster for
 C++ and a larger cell for LAMMPS.
 """
 
-import copy
-import json
-import os
-import zipfile
-
 import numpy as np
 
 from ...data import (
     nio,
 )
 from ...models.dpa4 import (
-    jitter_zero_arrays,
     nio_model_config,
 )
 from ...paths import (
     model_dir,
 )
 from .gen_common import (
+    archive_entries,
+    model_record,
     prepare_runtime,
     write_expected_ref,
 )
@@ -37,9 +33,6 @@ _JITTER_SEED = 20260725
 def main() -> None:
     prepare_runtime()
 
-    from deepmd.config.factory import (
-        get_model,
-    )
     from deepmd.export.serialization import (
         deserialize_to_file,
     )
@@ -47,94 +40,36 @@ def main() -> None:
         DeepPot,
     )
 
-    base_dir = model_dir(create=True)
-    pt2_path = os.path.join(base_dir, "deeppot_dpa4_zbl_graph.pt2")
-
-    # ---- 1. Build the jittered composition ----
-    model = get_model(copy.deepcopy(ZBL_CONFIG))
-    model_dict = jitter_zero_arrays(
-        model.serialize(), np.random.default_rng(_JITTER_SEED)
-    )
-    data = {
-        "model": model_dict,
-        "model_def_script": ZBL_CONFIG,
-    }
-
-    # ---- 2. Freeze to graph-kind .pt2 ----
-    print(f"Exporting to {pt2_path} (lower_kind='graph') ...")  # noqa: T201
-    deserialize_to_file(pt2_path, data, do_atomic_virial=True, lower_kind="graph")
-    print("Export done.")  # noqa: T201
-
-    # ---- 3. Check metadata ----
-    with zipfile.ZipFile(pt2_path) as zf:
-        md = json.loads(zf.read("model/extra/metadata.json").decode("utf-8"))
-        names = zf.namelist()
-    print(  # noqa: T201
-        json.dumps(
-            {
-                k: md[k]
-                for k in ("type_map", "lower_input_kind", "has_comm_artifact")
-                if k in md
-            },
-            indent=2,
-        )
-    )
+    archive = model_dir(create=True) / "deeppot_dpa4_zbl_graph.pt2"
+    data = model_record(ZBL_CONFIG, jitter_seed=_JITTER_SEED)
+    print(f"Exporting to {archive}")  # noqa: T201
+    deserialize_to_file(str(archive), data, do_atomic_virial=True, lower_kind="graph")
+    md, names = archive_entries(archive)
     assert md["type_map"] == ZBL_CONFIG["type_map"]
     assert md["lower_input_kind"] == "graph"
-    # Multi-rank capable: the nested with-comm artifact is embedded.
     assert md["has_comm_artifact"] is True
     assert "model/data/deepmd/forward_lower_with_comm.pt2" in names
 
-    # ---- 4. Evaluate (PBC + NoPbc) ----
-    dp = DeepPot(pt2_path)
-    e1, f1, v1, ae1, av1 = dp.eval(nio.ZBL_COORDS, nio.CELL, nio.ATYPES, atomic=True)
-    e_np, f_np, v_np, ae_np, av_np = dp.eval(
-        nio.ZBL_COORDS, None, nio.ATYPES, atomic=True
-    )
-    print(f"\n// PBC   total energy: {e1[0, 0]:.18e}")  # noqa: T201
-    print(f"// NoPbc total energy: {e_np[0, 0]:.18e}")  # noqa: T201
-
-    for label, e, f in (("PBC", e1, f1), ("NoPbc", e_np, f_np)):
-        assert np.all(np.isfinite(e)), f"{label}: non-finite energy"
-        assert np.all(np.isfinite(f)), f"{label}: non-finite force"
-        fmax = float(np.max(np.abs(f)))
-        print(f"// {label} max |force|: {fmax:.6e}")  # noqa: T201
-        # Anti-vacuity: an unjittered DPA4 gives identically zero forces.
-        # The close Ni-Ni pair alone drives a large ZBL repulsion, so a
-        # small max-force means the fixture is degenerate.
-        assert fmax > 1e-3, (
-            f"{label}: expected a non-trivial force (the 0.9 A Ni-Ni pair "
-            f"drives the analytical ZBL term); got {fmax:.3e} -- jitter or "
-            f"bridging is not effective and this fixture would be vacuous."
-        )
-
-    # LAMMPS uses a larger box to keep the nearest periodic image outside
-    # the ghost cutoff. Evaluate that geometry with the same loaded archive.
-    e, f, _, ae, av = dp.eval(
-        nio.ZBL_COORDS, (np.eye(3) * 13.0).reshape(1, 9), nio.ATYPES, atomic=True
-    )
-    ref_path = os.path.join(base_dir, "deeppot_dpa4_zbl_graph.expected")
-    write_expected_ref(
-        ref_path,
-        sections={
-            "lammps": {"e": e, "f": f, "ae": ae, "av": av},
-            "pbc": {
-                "expected_e": ae1[0, :, 0],
-                "expected_f": f1[0],
-                "expected_tot_v": v1[0],
-                "expected_atom_v": av1[0],
-            },
-            "nopbc": {
-                "expected_e": ae_np[0, :, 0],
-                "expected_f": f_np[0],
-                "expected_tot_v": v_np[0],
-                "expected_atom_v": av_np[0],
-            },
-        },
-        source_script=__file__,
-    )
-    print(f"Wrote {ref_path}")  # noqa: T201
-    print("\nDone!")  # noqa: T201
+    sections = {"system": nio.system(nio.ZBL_COORDS, spin=False)}
+    with DeepPot(str(archive)) as dp:
+        for name, cell in (("pbc", nio.CELL), ("nopbc", None)):
+            e, f, v, ae, av = dp.eval(nio.ZBL_COORDS, cell, nio.ATYPES, atomic=True)
+            assert np.isfinite(e).all(), f"{name}: non-finite energy"
+            assert np.isfinite(f).all(), f"{name}: non-finite force"
+            assert np.max(np.abs(f)) > 1e-3, (
+                "Expected a nonzero force for the close Ni-Ni pair."
+            )
+            sections[name] = {
+                "expected_e": ae[0, :, 0],
+                "expected_f": f[0],
+                "expected_tot_v": v[0],
+                "expected_atom_v": av[0],
+            }
+        # The larger LAMMPS cell keeps images outside the ghost cutoff.
+        box = (np.eye(3) * 13.0).reshape(1, 9)
+        e, f, _, ae, av = dp.eval(nio.ZBL_COORDS, box, nio.ATYPES, atomic=True)
+        sections["lammps"] = {"e": e, "f": f, "ae": ae, "av": av}
+    write_expected_ref(archive.with_suffix(".expected"), sections, __file__)
 
 
 if __name__ == "__main__":

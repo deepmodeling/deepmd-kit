@@ -4,6 +4,7 @@
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <optional>
 
 #include "DeepPot.h"
 #include "graph/assembly.h"
@@ -18,40 +19,6 @@ class PotentialModel final : public EnergyModel<DeepPotBackend> {
  public:
   using EnergyModel::EnergyModel;
 
- private:
-  /**
-   * @brief Evaluate a host neighbor list and return extended rows.
-   **/
-  template <typename VALUETYPE>
-  void compute(std::vector<double>& ener,
-               std::vector<VALUETYPE>& force,
-               std::vector<VALUETYPE>& virial,
-               AtomicOutputs<VALUETYPE> atomic,
-               const std::vector<VALUETYPE>& coord,
-               const std::vector<int>& atype,
-               const std::vector<VALUETYPE>& box,
-               const int nghost,
-               const InputNlist& lmp_list,
-               const int& ago,
-               const std::vector<VALUETYPE>& fparam,
-               const std::vector<VALUETYPE>& aparam,
-               const std::vector<double>& charge_spin);
-  /**
-   * @brief Build a graph from a standalone frame and return local rows.
-   **/
-  template <typename VALUETYPE>
-  void compute(std::vector<double>& ener,
-               std::vector<VALUETYPE>& force,
-               std::vector<VALUETYPE>& virial,
-               AtomicOutputs<VALUETYPE> atomic,
-               const std::vector<VALUETYPE>& coord,
-               const std::vector<int>& atype,
-               const std::vector<VALUETYPE>& box,
-               const std::vector<VALUETYPE>& fparam,
-               const std::vector<VALUETYPE>& aparam,
-               const std::vector<double>& charge_spin);
-
- public:
   void computew(std::vector<double>& ener,
                 std::vector<double>& force,
                 std::vector<double>& virial,
@@ -144,6 +111,21 @@ class PotentialModel final : public EnergyModel<DeepPotBackend> {
                          const std::vector<double>& aparam,
                          const int nall_nodes,
                          const InputNlist* comm_nlist) override;
+  // Noncanonical complete graphs with graph_edge_dtype set to float32.
+  void compute_edges_gpu(double* d_atom_energy,
+                         double* d_force,
+                         double* d_atom_virial,
+                         const double* d_coord,
+                         const int* d_atype,
+                         const int* d_edge_index,
+                         const float* d_edge_vec,
+                         const int nloc,
+                         const int nedge,
+                         const std::vector<double>& fparam,
+                         const std::vector<double>& aparam,
+                         const int nall_nodes,
+                         const InputNlist* comm_nlist) override;
+
   void compute_canonical_graph_gpu(
       double* d_atom_energy,
       double* d_force,
@@ -166,26 +148,8 @@ class PotentialModel final : public EnergyModel<DeepPotBackend> {
       void* stream,
       const DP_CanonicalStep* step = nullptr) override;
   /**
-   * @brief FP32 edge-vector overload for compressed graph artifacts.
-   *
-   * The model metadata must declare ``graph_edge_dtype == "float32"``. The
-   * remaining graph and output contracts are identical to the FP64 overload.
-   */
-  void compute_edges_gpu(double* d_atom_energy,
-                         double* d_force,
-                         double* d_atom_virial,
-                         const double* d_coord,
-                         const int* d_atype,
-                         const int* d_edge_index,
-                         const float* d_edge_vec,
-                         const int nloc,
-                         const int nedge,
-                         const std::vector<double>& fparam,
-                         const std::vector<double>& aparam,
-                         const int nall_nodes,
-                         const InputNlist* comm_nlist) override;
-  /**
-   * @brief Whether the loaded artifact accepts the device-edge API.
+   * @brief Whether the model supports a device graph. Select its layout
+   * with uses_canonical_graph_inference() before choosing an overload.
    */
   bool supports_device_edge_inference() const override;
   /**
@@ -213,49 +177,31 @@ class PotentialModel final : public EnergyModel<DeepPotBackend> {
                               const int nall_nodes,
                               const InputNlist* comm_nlist);
 
-  /**
-   * @brief Multi-frame loop for standalone compute (no nlist).
-   */
-  template <typename VALUETYPE>
-  void compute_nframes(std::vector<double>& ener,
-                       std::vector<VALUETYPE>& force,
-                       std::vector<VALUETYPE>& virial,
-                       AtomicOutputs<VALUETYPE> atomic,
-                       const int nframes,
-                       const std::vector<VALUETYPE>& coord,
-                       const std::vector<int>& atype,
-                       const std::vector<VALUETYPE>& box,
-                       const std::vector<VALUETYPE>& fparam,
-                       const std::vector<VALUETYPE>& aparam,
-                       const std::vector<double>& charge_spin);
+  // Single-rank complete graphs fold image forces onto local owners.
+  // Ranked graphs and multi-rank calls retain rows for reverse communication.
+  template <typename T>
+  void compute_external(FrameResults<T> output,
+                        const FrameInputs<T>& input,
+                        int nghost,
+                        const InputNlist& list,
+                        int ago);
 
-  /**
-   * @brief Mixed-type compute implementation (loops over frames).
-   */
-  template <typename VALUETYPE>
-  void compute_mixed_type_impl(std::vector<double>& ener,
-                               std::vector<VALUETYPE>& force,
-                               std::vector<VALUETYPE>& virial,
-                               AtomicOutputs<VALUETYPE> atomic,
-                               const int& nframes,
-                               const std::vector<VALUETYPE>& coord,
-                               const std::vector<int>& atype,
-                               const std::vector<VALUETYPE>& box,
-                               const std::vector<VALUETYPE>& fparam,
-                               const std::vector<VALUETYPE>& aparam,
-                               const std::vector<double>& charge_spin);
+  template <typename T>
+  void compute_batch(FrameResults<T> output,
+                     const FrameInputs<T>& input,
+                     std::optional<int> mixed_frames = std::nullopt);
+
+  template <typename T>
+  void compute_frame(FrameResults<T> output, const FrameInputs<T>& input);
 
   // Graph programs share the topology and condition prefix. A distributed
   // message-passing program also reads the host communication tensors.
   template <typename Graph>
-  std::vector<torch::Tensor> run_model_graph(
-      const Graph& graph,
-      const torch::Tensor& fparam,
-      const torch::Tensor& aparam,
-      const torch::Tensor& charge_spin,
-      const torch::Tensor& coord,
-      const std::vector<double>& box,
-      const std::vector<at::Tensor>& comm = {});
+  EnergyOutputs run_model_graph(const Graph& graph,
+                                const GraphConditions& conditions,
+                                const torch::Tensor& coord,
+                                const std::vector<double>& box,
+                                const std::vector<at::Tensor>& comm = {});
 
   // Whole-frame models constrain the cell and the partition of the frame.
   void check_frame_domain(const std::vector<double>& box,

@@ -9,7 +9,6 @@ ci=$root/tools/ci
 wheelhouse=$root/build/wheel
 mode=${1:?Expected python, native, compile or shard}
 . "$root/tools/build/build_parallel.sh"
-. "$root/tools/build/versions.env"
 
 # Resolve the architecture from the selected Torch before installing DeePMD.
 cuda_architecture() {
@@ -23,10 +22,17 @@ PYTHON
 
 extras=test,mpi
 settings=()
-torch=(--group pin_pytorch_cpu --torch-backend cpu)
+torch=(--group pin_pytorch)
 if [[ $DEVICE == cuda ]]; then
-	torch=(--group pin_pytorch_gpu)
-	extras+=,cu12,nvalchemi
+	if [[ $mode == shard ]]; then
+		toolkit=$(cat "$wheelhouse/cuda-version.txt")
+	else
+		toolkit=$("$ci/cuda_version.sh")
+	fi
+	torch+=(--torch-backend "cu${toolkit/./}")
+	extras+=",cu${toolkit%%.*},nvalchemi"
+else
+	torch+=(--torch-backend cpu)
 fi
 
 if [[ $mode == shard ]]; then
@@ -44,14 +50,17 @@ else
 				-Ccmake.define.DEEPMD_ENABLE_DPA4_FP64=ON
 				-Ccmake.define.DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON
 			)
+		else
+			extras+=,dpa-adapt
 		fi
 		;;
 	native)
-		extras+=,lmp,ipi
-		export DP_BUILD_TESTING=1 DP_LAMMPS_VERSION="$LAMMPS_VERSION"
+		extras+=,ipi
+		export DP_BUILD_TESTING=1
 		settings=(
 			"-Cbuild-dir=$root/build/native"
 			"-Ccmake.define.Python_EXECUTABLE=$(command -v python)"
+			-Ccmake.define.BUILD_CPP_IF=ON
 			-Ccmake.define.DEEPMD_INSTALL_SDK=ON
 			-Cinstall.components=python
 		)
@@ -60,12 +69,8 @@ else
 		fi
 		;;
 	compile)
-		capability=$(nvidia-smi --id=0 --query-gpu=compute_cap --format=csv,noheader)
-		backend=cu128
-		if ((${capability%%.*} < 8)); then backend=cu126; fi
-		torch=(--group pin_pytorch_cpu --torch-backend "$backend" 'warp-lang<1.18')
 		export DP_ENABLE_PYTORCH=0 DP_VARIANT=cpu
-		extras=test
+		extras="test,cu${toolkit%%.*}"
 		;;
 	*)
 		echo "Unknown wheel mode: $mode" >&2
@@ -81,6 +86,7 @@ else
 		export TORCH_CUDA_ARCH_LIST CUDAARCHS="${TORCH_CUDA_ARCH_LIST/./}"
 		mkdir -p "$wheelhouse"
 		echo "$TORCH_CUDA_ARCH_LIST" >"$wheelhouse/architecture.txt"
+		echo "$toolkit" >"$wheelhouse/cuda-version.txt"
 	fi
 	"$ci/uv_with_retry.sh" build --wheel --python "$(command -v python)" -o "$wheelhouse" "${settings[@]}"
 	wheels=("$wheelhouse"/*.whl)
@@ -104,6 +110,13 @@ if [[ ${CXXFLAGS:-} == *-fsanitize=leak* ]]; then
 	LD_PRELOAD=$(gcc -print-file-name=liblsan.so)
 	export LD_PRELOAD LSAN_OPTIONS=detect_leaks=0
 fi
-cd "$(mktemp -d)"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
 dp --version
 python "$ci/verify_runtime.py" "$mode"
+if [[ $DEVICE == cuda && $DP_VARIANT != rocm && $mode != shard ]]; then
+	report="$root/build/reports/neighbor-search.xml"
+	python -m pytest -q -rs "$root/tests/integration/packaging/test_neighbor_search.py" --junitxml="$report"
+	python "$ci/check_reports.py" --strict "$report"
+fi

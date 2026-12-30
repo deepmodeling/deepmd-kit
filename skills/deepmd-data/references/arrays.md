@@ -15,7 +15,9 @@ data/train/
     └── force.npy
 ```
 
-Set `training.training_data.systems` to `["data/train"]`. Add `set.001` and further sets for more frames in this partition. For **isolated molecules**, create an empty `data/train/nopbc` file and omit all boxes. The marker's presence controls the whole system. A large cell still gives periodic boundaries.
+Set `training.training_data.systems` to `["data/train"]`. Add `set.001` and further sets for more frames in this partition. For isolated molecules, create an empty `nopbc` file next to `type.raw` and omit `box.npy`. This setting applies to every frame in the system. A large cell still gives periodic boundaries.
+
+## Map atoms and store frame arrays
 
 Use whitespace-separated text for `type_map.raw` and `type.raw`. With `O H` in the map and `1 0 1` in the type file, each frame has the atom order H, O, H. The integer for each atom is a zero-based index into that map. If `model.type_map` is `["H", "O"]` the reader remaps the indices to `0 1 0` by name. Without a system map, integers must already index the model map. Include the names, ensure the model covers them and keep coordinates, forces and all atomic inputs in source atom order. When using `DeepPot.eval` directly, supply indices in **model** order.
 
@@ -28,7 +30,7 @@ For `F` frames and `N` atoms in a set, write numeric NumPy arrays with `np.save`
 | `charge_spin.npy`    | `(F, 2)`     | Signed total charge in e, then spin multiplicity                                           |
 | `fparam.npy`         | `(F, P)`     | Extra frame parameters, `P = numb_fparam`                                                  |
 | `aparam.npy`         | `(F, N*A)`   | Extra atomic parameters, `A = numb_aparam` per atom                                        |
-| `numb_copy.npy`      | `(F,)`       | Optional nonnegative integer training multiplicity, default 1                              |
+| `numb_copy.npy`      | `(F,)`       | Nonnegative integer copy count per frame, default 1                                        |
 | `energy.npy`         | `(F,)`       | Total energy in eV                                                                         |
 | `force.npy`          | `(F, 3*N)`   | Negative coordinate gradient in eV/Å                                                       |
 | `virial.npy`         | `(F, 9)`     | Total virial in eV                                                                         |
@@ -37,13 +39,15 @@ For `F` frames and `N` atoms in a set, write numeric NumPy arrays with `np.save`
 | `drdq.npy`           | `(F, 3*N*G)` | Position derivatives for `G` generalized coordinates, in Å per generalized coordinate unit |
 | `hessian.npy`        | `(F, 9*N*N)` | Full energy Hessian in eV/Å², both Cartesian axes in the same atom order                   |
 
-Use consistent energy references and parameter units across partitions. Convert fractional positions with `fractional @ cell` for row-vector cells. Convert tensile-positive stress in eV/Å³ to the total virial with `-abs(det(cell)) * stress`. Check the sign convention and expand six-component tensors using the source code's component order.
+NPY and HDF5 training, full validation and `dp test --shuffle-test` apply `numb_copy` before drawing frames. For example, `[2, 0]` gives two copies of the first frame and none of the second. Unshuffled `dp test -n 0` evaluates each stored frame once. Omit copy counts for equal weighting.
+
+Use consistent energy references and parameter units across partitions. Convert fractional positions with `fractional @ cell` for row-vector cells. Convert tensile-positive stress in eV/Å³ to the total virial with `-abs(det(cell)) * stress`. Check the stress sign and six-component order in the program that produced the data. Expand the tensor to the nine entries listed above.
 
 Include the inputs the chosen model requires and the targets for its loss. A zero is an observation. For missing optional labels, separate frames into sets with the same available fields and omit the missing arrays. Avoid substituting zeros or NaNs. For availability that varies by record, see `dp skills read deepmd-data references/lmdb.md`.
 
 ## Inspect a periodic set
 
-From the `water/` directory created by `dp skills example water`, check the labeled periodic example. For another system change the root and review the first atom, energy and cell against the original records for each set.
+From the `water/` directory created by `dp skills example water`, check the labeled periodic example. To change `root`, choose a periodic system with fixed atom types, `type_map.raw` and both energies and forces in every set.
 
 ```sh
 python - <<'PY'
@@ -67,12 +71,13 @@ for block in sets:
     assert len(cell) == len(energy) == n
     assert all(np.isfinite(a).all() for a in (xyz, cell, energy, force))
     assert np.all(np.abs(np.linalg.det(cell)) > 0)
-    print(block, n, "frames", len(types), "atoms", energy[0], "eV")
-    print(names[types[0]], xyz[0, :3], force[0, :3], cell[0])
+    print(block, n, "frames", len(types), "atoms")
+    for i in (0, n - 1):
+        print(i, energy[i], "eV", names[types[0]], xyz[i, :3], force[i, :3], cell[i])
 PY
 ```
 
-Expect 2 frames and 192 atoms per frame. For your own data, compare more than one frame, including the first and last frame of each block. A consistent shape cannot reveal shuffled labels.
+Expect 2 frames and 192 atoms per frame. Check the first atom, energy and cell in the first and last frames of each block against the original records. A consistent shape cannot reveal shuffled labels.
 
 ## Import calculations and use HDF5
 
@@ -105,14 +110,14 @@ dp neighbor-stat -s converted/train -r 3 -t O H
 dp neighbor-stat -s 'converted/systems.hdf5#/train' -r 3 -t O H
 ```
 
-The two minimum distances and neighbor counts should agree. Check extra labels and conditions separately. A converter may omit fields from the source or reorder atoms. If the calculation includes electronic states, match them to the converted frame order and write `charge_spin.npy` in each set.
+The two minimum distances and neighbor counts should agree. `dp neighbor-stat` checks geometry only. A converter may omit fields or reorder atoms. For electronic states, match the pairs to the converted frame order. Write `charge_spin.npy` as a file in every NPY set and a dataset in every HDF5 set. Read back each copy and compare the pairs and frame order with the original records.
 
 ## Vary the composition or the number of atoms
 
 For a mixed-type model such as DPA4.5, choose one of the following arrangements.
 
 - Keep ordinary NPY systems separate and use `"batch_size": "mixed:4"` to sample four frames across systems. Use one boundary condition within the mixed batch. This option counts frames.
-- Within one NPY system use a common number `N` of atom slots, `N` zeros in `type.raw` and all element names in `type_map.raw`. In **every** set store the actual zero-based types as `real_atom_types.npy` with shape `(F, N)`. Mark unused slots with `-1` and fill their positions and atomic labels with zeros. Choose this format consistently across the NPY systems in a training split.
+- Within one NPY system use a common number `N` of atom slots, `N` zeros in `type.raw` and all element names in `type_map.raw`. In **every** set store the actual zero-based types as `real_atom_types.npy` with shape `(F, N)`. Mark unused slots with `-1` and fill their positions and atomic labels with zeros. Use the same layout for every NPY or HDF5 system in one sampling group. Separate groups can use different layouts.
 - For records of different lengths in LMDB, use `"batch_size": "mix:256"` for an atom budget.
 
 Store water and H₂ in three slots in a fresh `mixed/` directory. The padded position duplicates the first H position. The neighbor search must exclude it.

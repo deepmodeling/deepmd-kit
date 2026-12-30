@@ -13,9 +13,9 @@ The same convention applies in `src/python/deepmd/execution/kernels/`.
 
 ## Run the algorithm tests
 
-With CMake, Ninja and a C++ toolchain, build the CPU algorithm tests in a
-separate directory. CMake looks for GoogleTest and can fetch it when
-missing. For an offline build, point `GTest_DIR` at the directory containing
+Use CMake 3.25.2 or later, Ninja and C and C++ compilers. Configure the
+CPU tests in a separate build directory. CMake looks for GoogleTest
+and can fetch it when missing. For an offline build, point `GTest_DIR` at the directory containing
 `GTestConfig.cmake` if it is outside the normal search path.
 
 ```bash
@@ -48,15 +48,39 @@ ctest --test-dir "$build" -R '^runUnitTests_(c|cc)$' --no-tests=error --output-o
 
 The C and C++ suites live in `tests/cpp/api_c/` and `tests/cpp/api_cc/`.
 CTest prepares their model fixtures from `tests/cases/deployment/`. They go
-under `$build/tests/models` by default. To prepare just the SE-A model
+under `$build/tests/models` by default. LeakSanitizer builds use
+`$build/tests/models-lsan`. To prepare just the SE-A model
 for a debugger, build the `deepmd_test_model_sea` target. Use a separate
 fixture directory for each incompatible build.
 
 For a GPU operator, check the selected toolkit, the linked PyTorch build
-and the actual device of the test tensors. A CPU build of PyTorch can
-accompany a GPU build of the core library. PyTorch also uses the `cuda`
+and the actual device of the test tensors. CMake reports the resolved
+operator backend (`DeePMD PyTorch operators: ...`) during configuration.
+A CPU build of PyTorch can accompany a GPU build of the core library,
+whereas mixing incompatible GPU toolchains (such as CUDA with ROCm
+PyTorch, or a CUDA toolkit whose major version differs from a CUDA
+PyTorch build) fails at configure time. PyTorch also uses the `cuda`
 device type for ROCm. Verify that the intended kernel ran and compare its
 outputs and required derivatives with the reference implementation.
+
+### Add a CUDA training engine
+
+A CUDA build includes the standalone training graph operators. To add a
+whole-model program, open `src/cpp/ops/torch/CMakeLists.txt`. After the
+includes for `long_range/sources.cmake` and `train/sources.cmake`, use
+`if(DEEPMD_PT_CUDA)` to guard the program sources and the call to
+`deepmd_training_sources()` that adds the traversal engine to
+`deepmd_op_pt`. Register the program's `Program::Builder` with
+`register_model` and provide the descriptor's `training_engine` method.
+Check the selection conditions in
+`src/python/deepmd/execution/programs/training.py`.
+
+If the program needs multipole field derivatives, also call
+`deepmd_multipole_training_sources()` in the same CUDA block. Inference
+builds independently of these training sources. Build the operator
+library with the consuming program, exercise the field interfaces it
+uses, such as `prepare_field` and `NetworkReader`, and verify outputs and
+parameter gradients against the reference calculation.
 
 ## Check DPA4 kernel launch settings
 
@@ -65,18 +89,42 @@ the installed kernel library from the checkout root. These small edge
 counts check one kernel family in cuTile or Triton.
 
 ```bash
-python tools/kernels/sweep_cutile_dpa4.py --lmax 1 --cf 32 --kernels force_assembly --edges 16384
+python tools/kernels/sweep_cutile_dpa4.py --kernels force_assembly --edges 16384
 python tools/kernels/sweep_triton_dpa4.py --lmax 1 --cf 32 --kernels point_train --edges 2048
 ```
 
 Each command prints a table entry for the selected GPU. To regenerate
-an entry, choose the angular degree (`--lmax`) and width per focus
-(`--cf`) of the target workload and omit `--edges` for the full sweep
-size. The scripts name the corresponding launch table in their module
-documentation. Verify the selected kernel on a full training or inference
+an entry, omit `--edges` for the full sweep size. For kernels that
+depend on the angular degree and width per focus, specify `--lmax`
+and `--cf` for the target workload. The scripts name the corresponding
+launch table in their module documentation. Verify the selected kernel on a full training or inference
 step with matching inputs, precision and outputs before comparing times.
 
+## Build a LAMMPS host for integration tests
+
+Run `bash tools/build/build_lammps.sh` from the repository root in a
+development environment. The script builds a shared LAMMPS library with
+the PLUGIN, SPIN and MOLECULE packages in `build/lammps/`, installs the
+host under `build/install/` and runs the `install-python` target for the
+active Python environment. Set `LAMMPS_SOURCE_ROOT` to an existing source
+tree to skip the download. Pass additional CMake options as arguments
+to the script. Follow the [plugin and Kokkos instructions](../install/install-lammps.md)
+to build the matching DeePMD-kit integration.
+
 ## Verify an installed SDK
+
+Configure the SDK with `-DBUILD_TESTING=ON` and install it. To reuse
+that build on Linux, set `BUILD_TMP_DIR` to the build directory and
+`INSTALL_PREFIX` to the SDK prefix. For example, from the repository root,
+run
+
+```bash
+BUILD_TMP_DIR="$PWD/build/sdk" INSTALL_PREFIX="$deepmd_root" \
+    bash tools/ci/test_cc_local.sh --installed
+```
+
+CTest gives libraries in the build tree priority. Run a separate client
+against the installation to check which libraries an external host loads.
 
 Install the [SDK](../install/install-from-source.md#install-deepmd-kits-c-interface)
 into an empty prefix. Build the [water clients](../inference/cxx.md#build-and-run-the-examples)

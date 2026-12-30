@@ -1,12 +1,29 @@
 # The SDK and host clients share generated deployment models. Reference inputs
 # remain read-only in tests/cases.
-set(model_dir "$ENV{DEEPMD_TEST_MODEL_DIR}")
-if(NOT model_dir)
-  set(model_dir "${CMAKE_CURRENT_BINARY_DIR}/models")
+set(cxx_flags "${CMAKE_CXX_FLAGS}")
+if(CMAKE_BUILD_TYPE)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" build_type)
+  string(APPEND cxx_flags " ${CMAKE_CXX_FLAGS_${build_type}}")
 endif()
+set(DEEPMD_TEST_LSAN FALSE)
+if(cxx_flags MATCHES "(^|[ \t])-fsanitize=[^ \t]*leak")
+  set(DEEPMD_TEST_LSAN TRUE)
+endif()
+
 set(DEEPMD_TEST_MODEL_DIR
-    "${model_dir}"
-    CACHE PATH "Directory for native test models and their reference outputs")
+    "$ENV{DEEPMD_TEST_MODEL_DIR}"
+    CACHE
+      PATH
+      "Directory for native test models and their reference outputs (empty uses a build-tree default)"
+)
+if(NOT DEEPMD_TEST_MODEL_DIR)
+  # LeakSanitizer fixtures use serial codegen and omit incompatible graphs.
+  if(DEEPMD_TEST_LSAN)
+    set(DEEPMD_TEST_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/models-lsan")
+  else()
+    set(DEEPMD_TEST_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/models")
+  endif()
+endif()
 
 cmake_path(ABSOLUTE_PATH DEEPMD_TEST_MODEL_DIR BASE_DIRECTORY
            "${PROJECT_BINARY_DIR}" NORMALIZE)

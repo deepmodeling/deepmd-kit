@@ -23,28 +23,30 @@ build:
           - tools/{build,build_backend,release}/**/*
           - tools/ci/wheel.sh
           - .devcontainer/**/*
-          - .github/workflows/{build_cc,build_wheel,package_c}.yml
+          - .github/actions/setup-cuda*/action.yml
+          - .github/workflows/{build_cc,build_wheel,ci,package_c}.yml
 
 # The C SDK includes the header-only C++ client.
 C:
   - changed-files:
       - any-glob-to-any-file:
           - src/cpp/api/c/**/*
-          - src/cpp/include/deepmd/{atomic_outputs.h,c_api.h,canonical_graph.h,deepmd.hpp,tensor.h}
+          - src/cpp/include/deepmd/{atomic_outputs.h,c_api.h,canonical_graph.h,deepmd.hpp,ensemble_statistics.h,tensor.h}
           - tests/cpp/api_c/**/*
-          - tests/cpp/support/!(device_buffer|periodic_environment|model_test_utils|program_metadata).h
+          - tests/integration/packaging/c_consumer/**/*
+          - tests/cpp/support/!(device_buffer|device_box|components|periodic_environment|periodic_images|model_test_utils|program_metadata).h
 C++:
   - changed-files:
       - any-glob-to-any-file:
           - src/cpp/{api/cc,include,runtime}/**/*
           - tests/cpp/api_cc/**/*
-          - tests/cpp/support/!(device_buffer|periodic_environment).h
+          - tests/cpp/support/!(device_buffer|device_box|components|periodic_environment|periodic_images).h
 Core:
   - changed-files:
       - any-glob-to-any-file:
           - src/cpp/ops/core/**/*
           - tests/cpp/lib/**/*
-          - tests/cpp/support/{device_buffer,periodic_environment}.h
+          - tests/cpp/support/{components,device_box,device_buffer,periodic_environment,periodic_images,periodic_neighbors}.h
 OP:
   - changed-files:
       - any-glob-to-any-file: src/cpp/ops/torch/**/*
@@ -55,12 +57,16 @@ CUDA:
   - changed-files:
       - any-glob-to-any-file:
           - src/cpp/ops/**/gpu/{nv,shared}/**/*
-          - src/cpp/include/deepmd/{device,gpu_cuda,gpu_common,cuda_execution_stream,graph_replay}.h
+          - src/cpp/include/deepmd/{device,gpu_cuda,gpu_common,cuda_execution_stream,graph_replay,graph_resources}.h
           - src/python/deepmd/execution/kernels/**/gpu/nv/**/*
           - tests/cpp/support/device_buffer.h
           - tests/python/execution/kernels/dpa4c/!(__init__|test_cache).py
-          - tests/python/execution/kernels/{so2,test_so2_*,test_dpa4_accelerated,test_edge_env_mat_triton}.py
-          - tests/python/execution/kernels/test_{fitting_*,graph_fitting,grid_pair_train,segment_softmax}.py
+          - tests/python/execution/kernels/{conftest,graph,process,so2,test_so2_*,test_wigner}.py
+          - tests/python/execution/kernels/test_{dpa4_accelerated,dpa4_train_paths,edge_env_mat_triton}.py
+          - tests/python/execution/kernels/test_{fitting_*,graph_fitting*,grid_pair*,segment_softmax}.py
+          - tests/integration/packaging/test_neighbor_search.py
+          - tests/integration/distributed/test_vesin.py
+          - tests/integration/mpi/**/*.py
           - tools/kernels/**/*.py
 ROCM:
   - changed-files:

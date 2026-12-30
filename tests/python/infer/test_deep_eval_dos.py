@@ -35,7 +35,7 @@ from ...cases.seed import (
     GLOBAL_SEED,
 )
 from .metadata import (
-    _strip_extra_model_json,
+    strip_extra,
 )
 
 
@@ -55,20 +55,19 @@ class TestDeepEvalDOS(unittest.TestCase):
         cls.model.eval()
         cls.dps = {}
         cls._tmpdir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._tmpdir.cleanup)
         portable = os.path.join(cls._tmpdir.name, "dos.dp")
         save_dp_model(portable, {"model": cls.model.serialize()})
         cls.dps[".dp"] = DeepEval(portable)
+        cls.addClassCleanup(cls.dps[".dp"].close)
         for suffix in (".pte", ".pt2"):
             full = os.path.join(cls._tmpdir.name, "full" + suffix)
             meta_only = os.path.join(cls._tmpdir.name, "meta_only" + suffix)
             deserialize_to_file(full, {"model": cls.model.serialize()})
-            _strip_extra_model_json(Path(full), Path(meta_only))
-            cls.dps[suffix] = DeepEval(full)
-            cls.dps["meta_only" + suffix] = DeepEval(meta_only)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._tmpdir.cleanup()
+            strip_extra(Path(full), Path(meta_only))
+            for key, path in ((suffix, full), ("meta_only" + suffix, meta_only)):
+                cls.dps[key] = DeepEval(path)
+                cls.addClassCleanup(cls.dps[key].close)
 
     def test_dos_outputs(self) -> None:
         """The model width survives export and metadata-only loading."""
@@ -85,7 +84,9 @@ class TestDeepEvalDOS(unittest.TestCase):
         for suffix, dp in self.dps.items():
             with self.subTest(suffix=suffix):
                 if suffix.startswith("meta_only"):
-                    with self.assertRaisesRegex(NotImplementedError, "metadata-only"):
+                    with self.assertRaisesRegex(
+                        NotImplementedError, "original model weights"
+                    ):
                         dp.serialize()
                 elif suffix != ".dp":
                     np.testing.assert_equal(dp.serialize(), self.model.serialize())

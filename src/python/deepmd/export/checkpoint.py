@@ -9,24 +9,39 @@ from pathlib import (
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
-from deepmd.execution.bindings.factory import (
-    restore_model_state,
-)
 from deepmd.execution.bindings.records import (
     serialize_model,
 )
-from deepmd.execution.checkpoint import (
-    load_model_state,
-    select_checkpoint_head,
-)
 from deepmd.export import (
+    check_export_path,
     serialization,
+    with_default_suffix,
+)
+from deepmd.files import (
+    check_output_paths,
+)
+from deepmd.loggers import (
+    log_destinations,
 )
 from deepmd.pretrained import (
     resolve_model_path,
 )
 
 log = logging.getLogger(__name__)
+
+
+def _resolve_checkpoint(model: str) -> str:
+    """Resolve a freeze input to one training checkpoint."""
+    checkpoint = Path(model)
+    if checkpoint.is_dir():
+        checkpoint = checkpoint / "model.ckpt.pt"
+    else:
+        checkpoint = Path(resolve_model_path(str(checkpoint), suffixes=(".pt",)))
+    if checkpoint.suffix != ".pt":
+        raise ValueError(f"Freezing requires a .pt checkpoint, got '{checkpoint}'.")
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f"Checkpoint path '{checkpoint}' does not exist.")
+    return str(checkpoint)
 
 
 def export_checkpoint(
@@ -58,21 +73,12 @@ def export_checkpoint(
     compress
         Tabulate the loaded model before exporting its inference program.
     """
-    checkpoint = Path(model)
-    if checkpoint.is_dir():
-        checkpoint = checkpoint / "model.ckpt.pt"
-    else:
-        checkpoint = Path(resolve_model_path(str(checkpoint), suffixes=(".pt",)))
-    if not checkpoint.is_file():
-        raise FileNotFoundError(f"Checkpoint path '{checkpoint}' does not exist.")
-    selected = select_checkpoint_head(
-        load_model_state(str(checkpoint)), head, require_head=True
-    )
-    module = restore_model_state(selected.state).eval()
-    if not output.endswith((".pte", ".pt2")):
-        bounded = lower_kind == "nlist" or model_uses_bounded_neighbors(module)
-        suffix = ".pte" if bounded else ".pt2"
-        output = str(Path(output).with_suffix(suffix))
+    checkpoint = _resolve_checkpoint(model)
+    module, params = serialization.restore_export_head(checkpoint, head)
+    bounded = lower_kind == "nlist" or model_uses_bounded_neighbors(module)
+    output = with_default_suffix(output, ".pte" if bounded else ".pt2")
+    check_export_path(output)
+    check_output_paths([output, *log_destinations(1)], [checkpoint])
 
     if compress:
         from deepmd.export.compress import (
@@ -82,14 +88,14 @@ def export_checkpoint(
         return compress_model(
             module,
             output,
-            model_def_script=selected.params,
+            model_def_script=params,
             lower_kind=lower_kind,
             with_comm=with_comm,
         )
 
     keys = serialization.deserialize_to_file(
         output,
-        serialize_model(module, selected.params),
+        serialize_model(module, params),
         lower_kind=lower_kind,
         with_comm=with_comm,
     )

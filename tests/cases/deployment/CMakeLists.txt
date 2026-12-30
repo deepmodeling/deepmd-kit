@@ -1,6 +1,6 @@
 # Deployments are inputs to the test executables, never to the SDK itself. A
 # generated archive and its reference arrays belong to a single command.
-find_package(Python REQUIRED COMPONENTS Interpreter)
+find_package(Python ${DEEPMD_PYTHON_VERSION} REQUIRED COMPONENTS Interpreter)
 set(model_env
     "DEEPMD_TEST_MODEL_DIR=${DEEPMD_TEST_MODEL_DIR}"
     "DEEPMD_TEST_OP_LIBRARY=$<TARGET_FILE:deepmd_op_pt>"
@@ -9,7 +9,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND model_env --modify
        "LD_LIBRARY_PATH=path_list_prepend:$<TARGET_FILE_DIR:deepmd>")
 endif()
-if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=[^ ]*leak")
+if(DEEPMD_TEST_LSAN)
   execute_process(
     COMMAND "${CMAKE_CXX_COMPILER}" -print-file-name=liblsan.so
     OUTPUT_VARIABLE lsan
@@ -52,12 +52,25 @@ file(
   generator_sources
   CONFIGURE_DEPENDS
   "${package}/config/*.py"
+  "${package}/data/*.py"
   "${package}/dpmodel/*.py"
   "${package}/execution/*.py"
   "${package}/export/*.py"
-  "${package}/infer/*.py")
-list(APPEND generator_sources "${test_cases}/paths.py"
-     "${test_cases}/data/water.py" generators/gen_common.py)
+  "${package}/infer/*.py"
+  "${package}/pretrained/*.py")
+list(
+  APPEND
+  generator_sources
+  "${package}/__init__.py"
+  "${package}/__about__.py"
+  "${package}/build_info.py"
+  "${package}/cache.py"
+  "${package}/citation.py"
+  "${package}/components.py"
+  "${package}/resources.py"
+  "${test_cases}/paths.py"
+  "${test_cases}/data/water.py"
+  generators/gen_common.py)
 
 function(deepmd_test_model name)
   cmake_parse_arguments(PARSE_ARGV 1 model "" "SCRIPT"
@@ -121,8 +134,11 @@ deepmd_test_model(
   c
   cc
   INPUTS
+  case.py
   inputs/deeppot_sea.yaml
+  expected/deeppot-testcase.yaml
   OUTPUTS
+  deeppot_sea.expected
   deeppot_sea.pt2
   deeppot_sea_no_atomic_virial.pt2)
 deepmd_test_model(
@@ -143,16 +159,18 @@ deepmd_test_model(
   cc
   INPUTS
   inputs/fparam_aparam.yaml
-  inputs/fparam_aparam_default.yaml
   expected/inference_reference.yaml
+  OUTPUTS
+  fparam_aparam.pt2
   PAIRS
-  fparam_aparam
   fparam_aparam_default)
 deepmd_test_model(
   model_devi
   SUITES
   c
   cc
+  INPUTS
+  "${test_cases}/data/deviation.py"
   OUTPUTS
   model_devi_md0.pt2
   model_devi_md1.pt2
@@ -167,7 +185,6 @@ deepmd_test_model(
   expected/inference_reference.yaml
   OUTPUTS
   deeppot_dpa1_graph_bounded_ref.pt2
-  deeppot_dpa1_graph_aparam_bounded_ref.pte
   PAIRS
   deeppot_dpa1
   deeppot_dpa1_graph
@@ -178,22 +195,17 @@ deepmd_test_model(
   cc
   REQUIRES
   dpa1
-  ARGS
-  --reuse-dpa1
   INPUTS
   generators/gen_dpa1.py
   expected/inference_reference.yaml
   OUTPUTS
-  deeppot_dpa1_pairexcl_none.pt2
+  deeppot_dpa1_pairexcl_bounded.pt2
   PAIRS
-  deeppot_dpa1_pairexcl_graph
-  deeppot_dpa1_pairexcl_bounded)
+  deeppot_dpa1_pairexcl_graph)
 
 # AOTInductor's backward kernels for these two graphs cannot run under LSAN.
-if(lsan)
-  set(DEEPMD_TEST_LSAN
-      TRUE
-      PARENT_SCOPE)
+if(DEEPMD_TEST_LSAN)
+  set(dpa2_args --base-only)
 else()
   set(dpa2_graph deeppot_dpa2_graph)
   set(dpa2_archives deeppot_dpa2_graph_bounded_ref.pt2
@@ -211,6 +223,8 @@ else()
 endif()
 deepmd_test_model(
   dpa2
+  ARGS
+  ${dpa2_args}
   SUITES
   cc
   INPUTS
@@ -225,6 +239,7 @@ deepmd_test_model(
   SUITES
   cc
   INPUTS
+  "${test_cases}/models/dpa3.py"
   expected/inference_reference.yaml
   OUTPUTS
   deeppot_dpa3_mpi.pt2
@@ -238,7 +253,7 @@ deepmd_test_model(
   c
   cc
   INPUTS
-  generators/gen_dpa3.py
+  "${test_cases}/models/dpa3.py"
   expected/inference_reference.yaml
   PAIRS
   chg_spin)
@@ -248,10 +263,8 @@ deepmd_test_model(
   c
   cc
   INPUTS
-  inputs/deeppot_dpa_spin.yaml
   inputs/deeppot_dpa_spin_md1.yaml
   OUTPUTS
-  deeppot_dpa_spin_md0.pt2
   deeppot_dpa_spin_md1.pt2)
 deepmd_test_model(
   spin_dpa3
@@ -261,10 +274,10 @@ deepmd_test_model(
   SCRIPT
   spin
   ARGS
-  --dpa3-only
+  --task
+  dpa3
   INPUTS
   inputs/deeppot_dpa3_spin.yaml
-  inputs/deeppot_dpa3_spin_mpi.yaml
   OUTPUTS
   deeppot_dpa3_spin.pt2
   deeppot_dpa3_spin_mpi.pt2)
@@ -273,11 +286,9 @@ deepmd_test_model(
   SUITES
   c
   cc
-  REQUIRES
-  spin_model_devi
-  spin_dpa3
   ARGS
-  --reuse-model-devi
+  --task
+  base
   INPUTS
   inputs/deeppot_dpa_spin.yaml
   expected/inference_reference.yaml
@@ -332,6 +343,7 @@ deepmd_test_model(
   "${test_cases}/data/nio.py"
   generators/native_spin.py
   "${test_cases}/models/dpa4.py"
+  "${test_cases}/reference/zbl.py"
   PAIRS
   deeppot_dpa4_spin_zbl_graph)
 deepmd_test_model(
@@ -341,18 +353,11 @@ deepmd_test_model(
   INPUTS
   "${test_cases}/models/dpa4.py"
   "${test_cases}/models/dpa4c.py"
+  "${test_cases}/data/nio.py"
+  generators/native_spin.py
   OUTPUTS
   deeppot_dpa4c_spin_lmp.pt2
   deeppot_dpa4c_spin_lmp_params.pt2)
-if(Torch_VERSION VERSION_GREATER_EQUAL "2.12")
-  set(DEEPMD_TEST_MESH
-      TRUE
-      PARENT_SCOPE)
-  set(mesh_models
-      deeppot_dpa4c_long_range_periodic
-      deeppot_dpa4c_long_range_periodic_bridged
-      deeppot_dpa4_long_range_periodic)
-endif()
 deepmd_test_model(
   dpa4c_long_range
   SUITES
@@ -361,13 +366,16 @@ deepmd_test_model(
   INPUTS
   "${test_cases}/models/dpa4.py"
   ARGS
-  --uncompressed-only
+  --task
+  graph
   OUTPUTS
   deeppot_dpa4c_long_range_periodic_mesh.expected
   PAIRS
   deeppot_dpa4c_long_range
   deeppot_dpa4_long_range
-  ${mesh_models})
+  deeppot_dpa4c_long_range_periodic
+  deeppot_dpa4c_long_range_periodic_bridged
+  deeppot_dpa4_long_range_periodic)
 if(DEEPMD_PT_CUDA)
   deepmd_test_model(
     dpa4c_long_range_compressed
@@ -379,7 +387,8 @@ if(DEEPMD_PT_CUDA)
     INPUTS
     "${test_cases}/models/dpa4.py"
     ARGS
-    --compressed-only
+    --task
+    compressed
     PAIRS
     deeppot_dpa4c_long_range_compressed
     deeppot_dpa4c_long_range_periodic_compressed
@@ -390,6 +399,8 @@ if(DEEPMD_PT_CUDA)
     c
     cc
     kokkos
+    INPUTS
+    "${test_cases}/models/parameters.py"
     PAIRS
     deeppot_dpa4c_canonical
     deeppot_dpa4c_canonical_spin
@@ -421,7 +432,13 @@ endif()
 
 add_dependencies(deepmd_test_models runUnitTests_c_models
                  runUnitTests_cc_models)
-deepmd_model_fixture(deepmd_test_model_sea)
+if(TARGET deepmd_nodejs)
+  add_custom_target(deepmd_nodejs_fixture)
+  add_dependencies(
+    deepmd_nodejs_fixture deepmd_nodejs deepmd_runtime deepmd_test_model_sea
+    deepmd_test_model_tensor deepmd_test_model_spin)
+  deepmd_model_fixture(deepmd_nodejs_fixture)
+endif()
 deepmd_model_fixture(runUnitTests_c_models)
 deepmd_model_fixture(runUnitTests_cc_models)
 list(SORT test_files)
@@ -430,3 +447,7 @@ file(
   GENERATE
   OUTPUT "${PROJECT_BINARY_DIR}/tests/models.txt"
   CONTENT "${manifest}\n")
+file(
+  GENERATE
+  OUTPUT "${PROJECT_BINARY_DIR}/tests/model_dir.txt"
+  CONTENT "${DEEPMD_TEST_MODEL_DIR}\n")

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """DPA4 grid nets with the optional fused pair projections."""
 
+from functools import (
+    partial,
+)
 from typing import (
     Any,
 )
@@ -8,6 +11,9 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.dpmodel.array_api import (
+    to_numpy_array,
+)
 from deepmd.dpmodel.descriptor.dpa4_nn import (
     grid_net,
     projection,
@@ -71,13 +77,6 @@ def _antipodal_half(
     return points[index_array], 2.0 * weights[index_array]
 
 
-def _host_array(value: Any) -> np.ndarray:
-    """Copy a tensor or array attribute into host memory."""
-    if isinstance(value, torch.Tensor):
-        return value.detach().cpu().numpy()
-    return np.asarray(value)
-
-
 def prepare_sphere_grid(module: Any) -> None:
     """Substitute a smaller quadrature only if its product tensor agrees.
 
@@ -94,35 +93,33 @@ def prepare_sphere_grid(module: Any) -> None:
     from deepmd.dpmodel.math.lebedev import (
         product_quadrature,
     )
+    from deepmd.execution.kernels.dpa4.sphere_grid import (
+        GRID_PRODUCT_ATOL,
+        GRID_PRODUCT_RTOL,
+        product_tensor,
+    )
 
     projector = module.projector
     if projector.n_frames != 1 or module._project_inversion or projector.lmax > 6:
         return
     points, weights = product_quadrature(projector.lmax)
-    to_original = _host_array(module._to_grid_mat)
-    from_original = _host_array(module._from_grid_mat)
+    to_original = to_numpy_array(module._to_grid_mat)
+    from_original = to_numpy_array(module._from_grid_mat)
     dtype = to_original.dtype
     slots = int(to_original.shape[1])
 
-    def product_tensor(synthesis: np.ndarray, analysis: np.ndarray) -> np.ndarray:
-        synthesis = synthesis.astype(np.float64)
-        products = synthesis[:, :, None] * synthesis[:, None, :]
-        tensor = analysis.astype(np.float64) @ products.reshape(len(synthesis), -1)
-        return tensor.reshape(slots, slots, slots)
-
     # The actual checkpoint can use a deliberately underintegrated grid, or a
     # truncated order layout. Compare every coefficient of its bilinear map.
-    original = product_tensor(to_original, from_original)
+    # The contraction reads both tables in (grid, coefficient) order.
+    original = product_tensor(to_original, from_original.T)
     parity = np.zeros(slots, dtype=np.int64)
-    parity[_host_array(module._grid_odd).astype(np.int64)] = 1
+    parity[to_numpy_array(module._grid_odd).astype(np.int64)] = 1
     retained = (
         parity[:, None, None] ^ parity[None, :, None] ^ parity[None, None, :]
     ) == 0
     scale = float(np.abs(original[retained]).max()) if retained.any() else 0.0
-    # A single-branch grid branch is a plain bilinear product: the router
-    # softmax is identically one and the channel projections act on the
-    # operands, so the coefficient-slot parity split still applies. Multi-branch
-    # routing mixes branch values after the product and is excluded.
+    # A single branch has unit routing probability. The two input maps
+    # preserve its bilinear product and coefficient parity.
     pair_branch = getattr(module.grid_op, "n_branches", 1) == 1
     bilinear = module.parity and module.op_type != "mlp" and pair_branch
     candidates = []
@@ -141,64 +138,34 @@ def prepare_sphere_grid(module: Any) -> None:
             np.ascontiguousarray(to_grid, dtype=dtype),
             np.ascontiguousarray(from_grid, dtype=dtype),
         )
-        tensor = product_tensor(*matrices)
+        tensor = product_tensor(matrices[0], matrices[1].T)
         if halved:
             # The parity kernel evaluates only the retained parity triples; the
             # omitted ones are zero for an inversion-closed rule, a property of
             # the checkpoint grid itself rather than of the halved candidate.
             agrees = np.allclose(
-                tensor[retained], original[retained], rtol=2e-7, atol=1e-7
+                tensor[retained],
+                original[retained],
+                rtol=GRID_PRODUCT_RTOL,
+                atol=GRID_PRODUCT_ATOL,
             ) and bool(np.abs(original[~retained]).max(initial=0.0) <= 1e-6 * scale)
         else:
-            agrees = np.allclose(tensor, original, rtol=2e-7, atol=1e-7)
+            agrees = np.allclose(
+                tensor, original, rtol=GRID_PRODUCT_RTOL, atol=GRID_PRODUCT_ATOL
+            )
         if not agrees:
             continue
-        module._set_grid_projection(matrices)
-        if halved:
-            # ``_set_grid_projection`` derives the flag from the projector; the
-            # halved grid is closed under inversion by construction, so the
-            # parity kernel serves it and the pair binding must follow.
-            module._project_inversion = True
-            module.grid_op.project_inversion = True
-            _bind_grid_pair(module)
+        # The reduced grid keeps one point per antipodal pair. Project
+        # by parity so every retained integrand is even.
+        module._set_grid_projection(matrices, antipodal_half=halved)
+        module._bind_grid_pair()
         return
 
 
 def _refresh_grid_projection(module: Any, incompatible_keys: Any) -> None:
-    """Rebuild derived matrices after the saved projector buffers are loaded."""
+    """Restore projection tables and their kernel bindings from the checkpoint."""
     module._set_grid_projection()
-
-
-def _bind_grid_pair(module: Any) -> None:
-    """Bind the fused coefficient-grid pair operators that serve the layout.
-
-    The inference operator (CUDA, register-resident walk) and the training
-    operator (Triton tensor-core sandwich with analytic first and second
-    order) are independent bindings; ``_pair_grid`` dispatches on the
-    training mode. The training binding follows the measured crossover:
-    unprojected grids below 75 slots retain the compiler composition.
-    Inversion-projected products use disjoint parity tiles at every width,
-    avoiding grid fields in the forward and both derivative orders.
-    """
-    if module.projector.to_grid_mat.dtype is not torch.float32:
-        return
-    module._kernel_policy = supports_block_kernels
-    slots = int(module.projector.to_grid_mat.shape[1])
-    if cuda_infer_level() >= 1:
-        from deepmd.execution.kernels.dpa4.gpu.nv.cuda.grid_pair import (
-            bind_grid_pair,
-        )
-
-        even_count = module._grid_even_count if module._project_inversion else 0
-        bind_grid_pair(module, even_count)
-    if triton_train_level() >= 1 and (module._project_inversion or slots >= 75):
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.grid_pair import (
-            GRID_PAIR_TRITON_AVAILABLE,
-            grid_pair_train,
-        )
-
-        if GRID_PAIR_TRITON_AVAILABLE:
-            module._grid_pair_train_fn = grid_pair_train
+    module._bind_grid_pair()
 
 
 class GridProduct(Module, grid_net.GridProduct):
@@ -237,13 +204,136 @@ class _GridNet(Module):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.register_load_state_dict_post_hook(_refresh_grid_projection)
-        _bind_grid_pair(self)
+        self._export_device: torch.device | None = None
+        self._cuda_infer = cuda_infer_level() >= 1
+        self._triton_train = triton_train_level() >= 1
+        # A single wider projection reduces launch overhead for small
+        # coefficient counts. Separate larger inputs to bound peak storage.
+        self._combine_grid_projection = self.projector.coeff_dim // self.n_frames <= 25
+        self._bind_grid_pair()
+
+    def _bind_grid_pair(self) -> None:
+        """Select operators for the number of coefficient slots including frames."""
+        self._grid_pair_fn = None
+        self._grid_pair_train_fn = None
+        self._full_readout = False
+        if self.projector.to_grid_mat.dtype != torch.float32:
+            return
+        slots = self.projector.coeff_dim
+        if self._cuda_infer:
+            self._bind_cuda_product(slots)
+        # Inversion uses disjoint parity tiles at every width. Ordinary
+        # training grids cross the measured fusion threshold at 75 slots.
+        if self._triton_train and (self._project_inversion or slots >= 75):
+            from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+                TRITON_AVAILABLE,
+            )
+
+            if TRITON_AVAILABLE:
+                from deepmd.execution.kernels.dpa4.gpu.nv.triton.grid_pair import (
+                    grid_pair_train,
+                )
+
+                self._grid_pair_train_fn = grid_pair_train
+
+    def _bind_cuda_product(self, slots: int) -> None:
+        """Choose the CUDA product and its scalar quadrature convention."""
+        from deepmd.execution.kernels.dpa4.gpu.nv.cuda.grid_pair import (
+            FULL_READOUT_SLOTS,
+            SUPPORTED_PARITY_SLOTS,
+            SUPPORTED_SLOTS,
+            coefficient_grid_pair,
+            op_available,
+        )
+
+        if not op_available():
+            return
+        even = self._grid_even_count if self._project_inversion else 0
+        if even:
+            supported = (slots, even) in SUPPORTED_PARITY_SLOTS
+        else:
+            supported = slots in SUPPORTED_SLOTS
+        if not supported:
+            return
+        self._grid_pair_fn = coefficient_grid_pair
+        if self._export_device is not None:
+            self.set_export_device(self._export_device)
+        full = not even or self.channels % 32 == 0
+        if self._scalar_product_weight is None:
+            self._full_readout = full
+        elif self.projector.lebedev_precision < 2 * self.lmax:
+            # The CUDA scalar readout uses quadrature on selected layouts
+            # even if the channel width prevents fusion. With underintegration
+            # this differs from the Haar contraction used in training.
+            self._full_readout = slots in FULL_READOUT_SLOTS
+        else:
+            self._full_readout = full and self.n_frames != 1
+
+    @property
+    def _paired_projection(self) -> bool:
+        return self.training and self._combine_grid_projection
+
+    @property
+    def _full_grid_scalar(self) -> bool:
+        return self._full_readout and not self.training
+
+    def set_export_device(self, device: torch.device) -> None:
+        """Bind an available grid kernel to the deployment device."""
+        self._export_device = device
+        if self._grid_pair_fn is not None:
+            self._grid_pair_fn = partial(self._grid_pair_fn, target_device=device)
+
+    def _pair_grid(
+        self,
+        left: torch.Tensor,
+        right: torch.Tensor,
+        weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # Ordinary multi-branch products mix the fields before analysis.
+        # Inversion-projected branches mix the resulting coefficients.
+        kernel = self._grid_pair_train_fn if self.training else self._grid_pair_fn
+        if self.training and kernel is not None:
+            from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+                supports_tensor,
+            )
+
+            if not supports_tensor(left) or (left.shape[-1] // self.n_frames) % 32:
+                kernel = None
+        if (
+            kernel is not None
+            and (weights is None or self._project_inversion)
+            and supports_block_kernels(self.training)
+            and left.shape == right.shape
+        ):
+            coeff = kernel(
+                left,
+                right,
+                self._to_grid_mat,
+                self._from_grid_t,
+                self.n_frames,
+                self._grid_order if self._project_inversion else None,
+                self._grid_even_count if self._project_inversion else 0,
+            )
+            if coeff is not None:
+                return self._mix_parity_branches(coeff, weights)
+        return super()._pair_grid(left, right, weights)
 
 
 class S2GridNet(_GridNet, grid_net.S2GridNet):
     """S2 grid net with an opt-in fused CUDA pair projection."""
 
     _projector_cls = S2GridProjector
+
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        """Bind the recorded automatic quadrature before loading its matrices."""
+        matrix = state_dict.get(prefix + "projector.to_grid_mat")
+        if self._automatic_grid and matrix is not None:
+            target = self.projector.to_grid_mat
+            if self._restore_quadrature(matrix.shape[0]):
+                self.projector.to(target)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
 class SO3GridNet(_GridNet, grid_net.SO3GridNet):

@@ -6,11 +6,9 @@ MIT licensed, from the Uni-Mol repository and its Hugging Face mirror) hold a
 single ``model`` entry with 211 float32 tensors and no training state, so they
 load with ``weights_only=True``.
 
-The parameter names line up one to one with the ported modules, but the arrays
-do not: deepmd stores a linear weight as ``(num_in, num_out)`` and applies it as
-``x @ w``, which is the transpose of ``torch.nn.Linear.weight``, and it calls
-layer-norm parameters ``w``/``b`` rather than ``weight``/``bias``. Every weight
-is therefore renamed and transposed here rather than loaded directly.
+Linear weights are transposed from ``(out, in)`` to ``(in, out)`` for
+multiplication by ``x @ w``. Lookup tables and layer normalization parameters
+retain their original layouts.
 """
 
 from typing import (
@@ -56,21 +54,21 @@ def load_unimol_state_dict(path: str) -> dict[str, np.ndarray]:
     Parameters
     ----------
     path : str
-        Local path to the ``.pt`` file. Nothing is downloaded here; see
-        :func:`descriptor_from_unimol_checkpoint` for the optional download.
+        Path to a local Uni-Mol v1 checkpoint (``.pt``).
 
     Returns
     -------
     dict[str, np.ndarray]
-        The ``model`` entry of the checkpoint.
+        The model weights as NumPy arrays.
     """
     try:
-        import torch
-    except ImportError as e:
-        raise ImportError(
-            "reading a Uni-Mol checkpoint needs PyTorch; install it with "
-            "`pip install torch`"
-        ) from e
+        from deepmd.execution.runtime import (
+            torch,
+        )
+    except ModuleNotFoundError as error:
+        if error.name != "torch":
+            raise
+        raise ImportError("Reading a Uni-Mol checkpoint requires PyTorch.") from error
     obj = torch.load(path, map_location="cpu", weights_only=True)
     state = obj["model"] if "model" in obj else obj
     return {k: v.numpy() for k, v in state.items()}
@@ -95,35 +93,19 @@ def split_unimol_state_dict(
     return backbone, heads
 
 
-def _set_table(layer: Any, value: np.ndarray) -> None:
-    """Assign a lookup table, which is stored as a layer weight."""
-    layer.w = np.ascontiguousarray(value).astype(layer.w.dtype)
-
-
-def _set_linear(layer: Any, state: dict[str, np.ndarray], prefix: str) -> None:
-    """Assign a torch Linear onto a deepmd layer, transposing the weight."""
-    layer.w = np.ascontiguousarray(state[prefix + ".weight"].T).astype(layer.w.dtype)
-    bias = state.get(prefix + ".bias")
-    if bias is not None and layer.b is not None:
-        layer.b = bias.astype(layer.b.dtype)
-
-
-def _set_layer_norm(layer: Any, state: dict[str, np.ndarray], prefix: str) -> None:
-    """Assign a torch LayerNorm onto a deepmd layer norm."""
-    layer.w = state[prefix + ".weight"].astype(layer.w.dtype)
-    layer.b = state[prefix + ".bias"].astype(layer.b.dtype)
-
-
-def _check_architecture(
+def apply_unimol_backbone(
     descriptor: "DescrptUniMol", state_dict: dict[str, np.ndarray]
 ) -> None:
-    """Refuse a descriptor whose shape does not match the checkpoint.
+    """Validate the released vocabulary and every tensor before loading weights."""
+    from deepmd.dpmodel.descriptor.unimol import (
+        unimol_vocabulary,
+    )
 
-    Architecture overrides are easy to get wrong, and a mismatch would
-    otherwise pass silently: too few layers would ignore the rest of the
-    checkpoint, and a different width would be caught only as a dtype or shape
-    error somewhere deep in the first forward pass.
-    """
+    if descriptor.vocabulary != unimol_vocabulary():
+        raise ValueError(
+            "Uni-Mol v1 weights require the original token order. "
+            "Use type_map to select or reorder elements."
+        )
     layers = len(
         {k.split(".")[2] for k in state_dict if k.startswith("encoder.layers.")}
     )
@@ -132,53 +114,44 @@ def _check_architecture(
             f"the checkpoint holds {layers} encoder layers but the descriptor "
             f"was built with {len(descriptor.encoder.layers)}"
         )
-    expected = {
-        "embed_tokens.weight": descriptor.embed_tokens.w.shape,
-        "encoder.layers.0.fc1.weight": descriptor.encoder.layers[0].fc1.w.shape[::-1],
-        "gbf.mul.weight": descriptor.gbf.mul.w.shape,
-        "gbf.means.weight": descriptor.gbf.means.w.shape,
-    }
-    for key, shape in expected.items():
-        found = tuple(state_dict[key].shape)
-        if found != tuple(shape):
-            raise ValueError(
-                f"the checkpoint's {key} has shape {found}, but the descriptor "
-                f"expects {tuple(shape)}; check the architecture overrides and "
-                "the type_map against the checkpoint"
-            )
-
-
-def apply_unimol_backbone(
-    descriptor: "DescrptUniMol", state_dict: dict[str, np.ndarray]
-) -> None:
-    """Load backbone parameters into a descriptor, in place."""
-    _check_architecture(descriptor, state_dict)
-    # The embedding and the four basis tables are layers, so their values live
-    # in ``w``; they carry no transpose because they are lookup tables rather
-    # than projections.
-    _set_table(descriptor.embed_tokens, state_dict["embed_tokens.weight"])
+    # Views into the destination expose the checkpoint layout. Linear
+    # projections store transposed weights, unlike embeddings and layer norms.
+    targets = {"embed_tokens.weight": descriptor.embed_tokens.w}
     for name in ("means", "stds", "mul", "bias"):
-        _set_table(getattr(descriptor.gbf, name), state_dict[f"gbf.{name}.weight"])
-    _set_linear(descriptor.gbf_proj.linear1, state_dict, "gbf_proj.linear1")
-    _set_linear(descriptor.gbf_proj.linear2, state_dict, "gbf_proj.linear2")
+        targets[f"gbf.{name}.weight"] = getattr(descriptor.gbf, name).w
 
+    def add_layer(prefix: str, layer: Any, *, linear: bool = False) -> None:
+        targets[prefix + ".weight"] = layer.w.T if linear else layer.w
+        if layer.b is not None:
+            targets[prefix + ".bias"] = layer.b
+
+    add_layer("gbf_proj.linear1", descriptor.gbf_proj.linear1, linear=True)
+    add_layer("gbf_proj.linear2", descriptor.gbf_proj.linear2, linear=True)
     encoder = descriptor.encoder
-    _set_layer_norm(encoder.emb_layer_norm, state_dict, "encoder.emb_layer_norm")
-    _set_layer_norm(encoder.final_layer_norm, state_dict, "encoder.final_layer_norm")
+    add_layer("encoder.emb_layer_norm", encoder.emb_layer_norm)
+    add_layer("encoder.final_layer_norm", encoder.final_layer_norm)
     if encoder.final_head_layer_norm is not None:
-        _set_layer_norm(
-            encoder.final_head_layer_norm, state_dict, "encoder.final_head_layer_norm"
-        )
+        add_layer("encoder.final_head_layer_norm", encoder.final_head_layer_norm)
     for i, layer in enumerate(encoder.layers):
         prefix = f"encoder.layers.{i}."
-        _set_linear(layer.self_attn.in_proj, state_dict, prefix + "self_attn.in_proj")
-        _set_linear(layer.self_attn.out_proj, state_dict, prefix + "self_attn.out_proj")
-        _set_layer_norm(
-            layer.self_attn_layer_norm, state_dict, prefix + "self_attn_layer_norm"
-        )
-        _set_linear(layer.fc1, state_dict, prefix + "fc1")
-        _set_linear(layer.fc2, state_dict, prefix + "fc2")
-        _set_layer_norm(layer.final_layer_norm, state_dict, prefix + "final_layer_norm")
+        add_layer(prefix + "self_attn.in_proj", layer.self_attn.in_proj, linear=True)
+        add_layer(prefix + "self_attn.out_proj", layer.self_attn.out_proj, linear=True)
+        add_layer(prefix + "self_attn_layer_norm", layer.self_attn_layer_norm)
+        add_layer(prefix + "fc1", layer.fc1, linear=True)
+        add_layer(prefix + "fc2", layer.fc2, linear=True)
+        add_layer(prefix + "final_layer_norm", layer.final_layer_norm)
+
+    for key, target in targets.items():
+        value = state_dict.get(key)
+        if value is None:
+            raise ValueError(f"Missing Uni-Mol checkpoint parameter {key}.")
+        if value.shape != target.shape:
+            raise ValueError(
+                f"Checkpoint parameter {key} has shape {value.shape}, "
+                f"but the descriptor expects {target.shape}."
+            )
+    for key, target in targets.items():
+        np.copyto(target, state_dict[key])
 
 
 def descriptor_from_unimol_checkpoint(

@@ -15,7 +15,10 @@ from deepmd.dpmodel.nn.network import (
     NetworkCollection,
 )
 
-array_api_strict.set_array_api_strict_flags(api_version="2024.12")
+
+def strict_array_api() -> array_api_strict.ArrayAPIStrictFlags:
+    """Scope the model tests to the supported Array API version."""
+    return array_api_strict.ArrayAPIStrictFlags(api_version="2024.12")
 
 
 def convert_array_api_strict_value(value: Any) -> Any:

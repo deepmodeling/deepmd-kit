@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-
+from copy import (
+    deepcopy,
+)
 
 DPA1_CONFIG = {
     "type_map": ["O", "H"],
@@ -27,3 +29,9 @@ DPA1_CONFIG = {
         "seed": 1,
     },
 }
+
+SMALL_DPA1_CONFIG = deepcopy(DPA1_CONFIG)
+SMALL_DPA1_CONFIG["descriptor"].update(
+    sel=10, rcut=4.0, neuron=[2, 4], axis_neuron=2, attn=4
+)
+SMALL_DPA1_CONFIG["fitting_net"]["neuron"] = [4, 4]

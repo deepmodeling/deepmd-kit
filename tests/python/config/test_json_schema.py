@@ -41,7 +41,7 @@ def _input(model: dict[str, Any], multi_task: bool = False) -> dict[str, Any]:
             "data_dict": {"a": {"training_data": {"systems": ["dummy"]}}},
             "numb_steps": 10,
         }
-    return {"model": model, "training": training}
+    return {"model": model, "training": training, "learning_rate": {"start_lr": 1e-3}}
 
 
 def _assert_valid(validator: Draft202012Validator, data: dict[str, Any]) -> None:
@@ -74,13 +74,15 @@ def test_preset_user_example(validators: dict[bool, Draft202012Validator]) -> No
     data = _input(
         {
             "preset": "dpa4-ultra-v20260911",
-            "descriptor": {"use_amp": True, "seed": 42},
+            "descriptor": {"trainable": True, "seed": 42},
             "fitting_net": {"seed": 42},
             "bridging_method": "ZBL",
             "bridging_clamp": 0.9,
             "_comment": "that's all",
         }
     )
+    del data["learning_rate"]
+    assert not validators[False].is_valid(data)
     data["learning_rate"] = {
         "type": "cosine",
         "start_lr": 1.2e-4,
@@ -99,11 +101,11 @@ def test_compact_preset_with_overrides(
     """A compact preset supplies the descriptor and fitting type tags."""
     model = {
         "preset": "DPA4C-NANO-V20261111",
-        "descriptor": {"use_amp": True},
+        "descriptor": {"trainable": True},
         "fitting_net": {"seed": 42},
     }
     _assert_valid(validators[False], _input(model))
-    model["descriptor"]["use_amp"] = "true"
+    model["descriptor"]["trainable"] = "true"
     assert not validators[False].is_valid(_input(model))
 
 
@@ -177,12 +179,31 @@ def test_plain_models_keep_required_fields(
     assert not validators[False].is_valid(_input(model))
 
 
+def test_linear_children_use_the_parent_interaction_settings(
+    validators: dict[bool, Draft202012Validator],
+) -> None:
+    pair = {"type": "pairtab", "tab_file": "pair.txt", "sel": [1, 1], "rcut": 4.0}
+    model = {
+        "type": "linear_ener",
+        "type_map": ["O", "H"],
+        "models": [pair],
+        "weights": "sum",
+    }
+    _assert_valid(validators[False], _input(model))
+    for child in (
+        {"type": "frozen", "model_file": "model.pt"},
+        {**pair, "spin": {"use_spin": ["H"]}},
+        {**pair, "use_srtab": "other.txt"},
+    ):
+        assert not validators[False].is_valid(_input({**model, "models": [child]}))
+
+
 def test_multi_task_preset_inheritance(
     validators: dict[bool, Draft202012Validator],
 ) -> None:
     model = {
         "preset": "DPA4-Nano-v20260911",
-        "descriptor": {"use_amp": True},
+        "descriptor": {"trainable": True},
         "fitting_net": {"seed": 42},
         "model_dict": {
             "a": {},
@@ -200,7 +221,7 @@ def test_multi_task_branch_preset_and_shared_references(
     model = {
         "shared_dict": {
             "type_map": ["O", "H"],
-            "descriptor": {"type": "dpa4", "use_amp": True},
+            "descriptor": {"type": "dpa4", "trainable": True},
             "spin": {"scheme": "native", "use_spin": ["O"]},
             "bias": {"energy": {"O": -430.1, "H": -13.6}},
         },
@@ -216,6 +237,12 @@ def test_multi_task_branch_preset_and_shared_references(
         },
     }
     _assert_valid(validators[True], _input(model, multi_task=True))
+    plain = copy.deepcopy(model)
+    branch = plain["model_dict"]["a"]
+    del branch["preset"]
+    _assert_valid(validators[True], _input(plain, multi_task=True))
+    branch["type"] = "unknown_model"
+    assert not validators[True].is_valid(_input(plain, multi_task=True))
     model["preset"] = "dpa4-mini-v20260911"
     _assert_valid(validators[True], _input(model, multi_task=True))
     model["model_dict"]["a"]["preset"] = "unknown"
@@ -243,3 +270,65 @@ def test_native_mode_has_one_public_configuration_entry(
     data["model"]["descriptor"]["spin_mode"] = "exchange"
     with pytest.raises(ArgumentKeyError, match="spin_mode"):
         normalize(data)
+
+
+@pytest.mark.parametrize("multi_task", [False, True])
+def test_schema_requires_training_data(
+    validators: dict[bool, Draft202012Validator], multi_task: bool
+) -> None:
+    model: dict[str, Any] = {"preset": "dpa4c-nano-v20261111"}
+    if multi_task:
+        model = {"model_dict": {"a": model}}
+    data = _input(model, multi_task)
+    _assert_valid(validators[multi_task], data)
+    task = data["training"]["data_dict"]["a"] if multi_task else data["training"]
+    del task["training_data"]
+    assert not validators[multi_task].is_valid(data)
+
+
+def test_schema_validates_loss_and_loss_dict_by_key(
+    validators: dict[bool, Draft202012Validator],
+) -> None:
+    single = _input({"preset": "dpa4c-nano-v20261111"})
+    _assert_valid(validators[False], single)
+    _assert_valid(validators[False], {**single, "loss": {}})
+    _assert_valid(validators[False], {**single, "loss": {"start_pref_e": 0.1}})
+    _assert_valid(
+        validators[False],
+        {**single, "loss": {"type": "tensor", "pref": 1.0, "pref_atomic": 0.0}},
+    )
+    for bad_loss in (
+        None,
+        {"type": "other"},
+        {"start_pref_e": "high"},
+        {"type": "ener", "start_pref_e": "high"},
+        {"type": "tensor"},
+    ):
+        assert not validators[False].is_valid({**single, "loss": bad_loss})
+
+    multi = _input(
+        {"preset": "dpa4c-nano-v20261111", "model_dict": {"a": {}, "b": {}}},
+        multi_task=True,
+    )
+    multi["training"]["data_dict"]["b"] = {"training_data": {"systems": ["dummy"]}}
+    _assert_valid(validators[True], multi)
+    _assert_valid(
+        validators[True],
+        {
+            **multi,
+            "loss_dict": {
+                "a": {"start_pref_e": 0.1},
+                "b": {"type": "property", "metric": ["mae"]},
+            },
+        },
+    )
+    for bad_loss_dict in (
+        None,
+        {},
+        {"a": 1, "b": {}},
+        {"a": {"type": "other"}, "b": {}},
+        {"a": {"start_pref_e": "high"}, "b": {}},
+        {"a": {"type": "ener", "start_pref_e": "high"}, "b": {}},
+        {"a": {"type": "tensor"}, "b": {}},
+    ):
+        assert not validators[True].is_valid({**multi, "loss_dict": bad_loss_dict})

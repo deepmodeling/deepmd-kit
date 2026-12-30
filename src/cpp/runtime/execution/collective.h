@@ -13,6 +13,7 @@
 #include <mpi.h>
 #endif
 
+#include "../../ops/torch/comm/border_protocol.h"
 #include "canonical_graph.h"
 #include "canonical_profile.h"
 #include "graph_replay.h"
@@ -173,21 +174,21 @@ class CollectiveReplay {
 
     // Complete the MPI measurements before recording. Eager allocations
     // can then reuse a retired graph's pool and never overlap a live graph.
-    if (!calibrated_ && samples_ < kSamples / 2) {
+    if (!calibrated_ && samples_ < kTransportSamples) {
       sample(stream, warmup);
       return;
     }
 
     // The MPI warmup establishes the packet layout. Activation determines
     // collectively whether every device connection is already warm.
-    const auto activation = activate(swaps);
-    if (!activation) {
+    const auto activation = static_cast<BorderActivation>(activate(swaps));
+    if (activation == BorderActivation::Mpi) {
       postpone(swaps, device, "activation");
       eager(key, warmup);
       return;
     }
-    const bool warm = activation == 2;
-    if (!warm) {
+    const bool warm = activation == BorderActivation::Warm;
+    if (activation == BorderActivation::Cold) {
       warmup();
       stream.synchronize();
     }
@@ -222,7 +223,12 @@ class CollectiveReplay {
  private:
   using Clock = std::chrono::steady_clock;
   enum class Phase { Warmup, Captured, Retiring, Eager };
-  static constexpr int kSamples = 8;
+  // Each transport discards its first step before measuring its median.
+  static constexpr int kDiscard = 1;
+  static constexpr int kMeasured = 3;
+  static constexpr int kTransportSamples = kDiscard + kMeasured;
+  static constexpr int kSamples = 2 * kTransportSamples;
+  static constexpr int kCaptureSlot = kSamples;
   static constexpr int kWarmup = 2;
 
   bool capture_epoch() const {
@@ -319,22 +325,22 @@ class CollectiveReplay {
   // Each sample is one physical step. Compare the medians of the slowest
   // ranks, discarding the first step of each transport for warmup.
   void calibrate(c10::cuda::CUDAStream stream, const at::Tensor& swaps) {
-    times_[kSamples] = capture_seconds_;
-    MPI_Allreduce(MPI_IN_PLACE, times_, kSamples + 1, MPI_DOUBLE, MPI_MAX,
+    times_[kCaptureSlot] = capture_seconds_;
+    MPI_Allreduce(MPI_IN_PLACE, times_, kCaptureSlot + 1, MPI_DOUBLE, MPI_MAX,
                   comm_);
-    const auto median = [&](int i) {
-      double t[] = {times_[i], times_[i + 1], times_[i + 2]};
-      std::sort(t, t + 3);
-      return t[1];
+    const auto median = [&](int offset) {
+      auto* first = times_ + offset + kDiscard;
+      std::sort(first, first + kMeasured);
+      return first[kMeasured / 2];
     };
-    const double mpi = median(1);
-    const double graph = median(kSamples / 2 + 1);
+    const double mpi = median(0);
+    const double graph = median(kTransportSamples);
     const double saved = mpi - graph;
     if (canonical_profiling()) {
       canonical_profile(stream.device_index())
           << "event=replay scope=halo state=calibration graph_ms="
           << 1000 * graph << " mpi_ms=" << 1000 * mpi
-          << " capture_ms=" << 1000 * times_[kSamples]
+          << " capture_ms=" << 1000 * times_[kCaptureSlot]
           << " selected=" << (saved > 0 ? "graph" : "mpi") << '\n';
     }
     if (saved <= 0) {
@@ -344,7 +350,7 @@ class CollectiveReplay {
     select(swaps, true, true);
     calibrated_ = true;
     backoff_ = 0;
-    break_even_ = times_[kSamples] / saved;
+    break_even_ = times_[kCaptureSlot] / saved;
   }
 
   MPI_Comm comm_ = MPI_COMM_NULL;
@@ -360,7 +366,7 @@ class CollectiveReplay {
   int backoff_ = 0;
   int remaining_ = 0;
   int samples_ = 0;
-  double times_[kSamples + 1]{};
+  double times_[kCaptureSlot + 1]{};
   double capture_seconds_ = 0;
   bool calibrated_ = false;
   Phase phase_ = Phase::Warmup;

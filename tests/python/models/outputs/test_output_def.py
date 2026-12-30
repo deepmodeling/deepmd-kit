@@ -9,7 +9,6 @@ from deepmd.dpmodel.output_def import (
     ModelOutputDef,
     OutputVariableCategory,
     OutputVariableDef,
-    check_var,
     translate_output,
 )
 
@@ -106,9 +105,9 @@ def test_variable_requirements() -> None:
 
 def test_fitting_components() -> None:
     """Dynamic trailing widths leave preceding components and rank constrained."""
-    definition = OutputVariableDef("feature", [2, -1])
-    check_var(np.zeros((2, 3, 2, 8)), definition)
-    with pytest.raises(ValueError, match="length not matching"):
-        check_var(np.zeros((2, 3, 2, 8, 6)), definition)
-    with pytest.raises(ValueError, match="shape not matching"):
-        check_var(np.zeros((2, 3, 4, 5)), definition)
+    fitting = FittingOutputDef([OutputVariableDef("feature", [2, -1])])
+    fitting.check_output({"feature": np.zeros((2, 3, 2, 8))})
+    with pytest.raises(ValueError, match=r"2 leading axes.*feature.*\(2, 3, 2, 8, 6\)"):
+        fitting.check_output({"feature": np.zeros((2, 3, 2, 8, 6))})
+    with pytest.raises(ValueError, match=r"shape \[2, -1\] for feature, got \[4, 5\]"):
+        fitting.check_output({"feature": np.zeros((2, 3, 4, 5))})

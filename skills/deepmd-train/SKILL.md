@@ -20,86 +20,66 @@ metadata:
 
 ## Train DPA4C Nano on water
 
-Start in a writable directory without a `water` entry. The installed
-example contains two periodic frames with energies and forces. Keep
-`water` as the working directory for all commands below. Relative data
-paths start there.
+In a writable directory without a `water/` entry, extract the two periodic
+frames and the offline instructions.
 
 ```bash
-export DEVICE=cpu
 dp skills example water
 cd water
-dp train quickstart/dpa4c.json
+cat quickstart/README.md
 ```
 
-Check for CPU execution, one system with 192 atoms and two batches of one
-frame. The DPA4C and DPA4.5 templates include all eligible neighbors
-within the cutoff. Training skips the preliminary scan for neighbor
-counts and minimum distances and still computes model statistics.
+Follow **Train the potential** in `quickstart/README.md`. Keep `water/`
+as the working directory. Check for CPU execution, 192 atoms, two
+single-frame batches, finite energy and force errors in `lcurve.out`
+and both numbered checkpoints. Keep the original input and the resolved
+settings in `out.json`. DPA4C and DPA4.5 include all eligible neighbors
+within the cutoff. Training computes model statistics without a
+preliminary neighbor scan.
 
-Inspect `out.json` for the resolved model and `lcurve.out` for finite
-energy and force errors at steps 1 and 2. Keep both numbered `.pt`
-checkpoints and the original input.
+### Resume from step 1
 
-## Resume and check one frame
+If you have already run the two water steps in `water/`, stay in that
+directory and go directly to **Resume from step 1** in
+`quickstart/README.md` to repeat the second update, or skip to
+**Check the checkpoint** below. Save copies of `model.ckpt-2.pt`,
+`out.json` and `lcurve.out` first if you need to keep the uninterrupted
+results, since replay replaces `model.ckpt-2.pt` and `out.json` and
+appends to `lcurve.out`. Confirm the log loads step 1 and the two step 2
+rows agree.
 
-To simulate an interruption, repeat step 2 from the first checkpoint.
-This replaces `model.ckpt-2.pt`. Keep an independent copy outside the
-run directory if you need the uninterrupted result.
+### Check the checkpoint and export
+
+Check the network precision separately from the coordinate and force
+precision in the training summary.
 
 ```bash
-dp train quickstart/dpa4c.json --restart model.ckpt-1.pt
 dp show model.ckpt-2.pt descriptor fitting-net type-map --json
-dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
 ```
 
-Check that the log loads step 1 and runs only batch 2. The two step 2
-rows in `lcurve.out` should agree on this CPU run. Expect `dpa4c`, the
-element order O, H and one tested frame. The training summary reports the
-interface precision for coordinates and forces. Use `dp show` to check the
-descriptor and fitting network precisions, both `float32` in this example.
+Expect `dpa4c`, element order O, H and `float32` for both networks.
+Compare the first-frame energy and force errors with the table in
+**Check the checkpoint**. The curve measures the batch before the
+update. The test evaluates the saved weights on a training frame.
+Assess accuracy on independent systems.
 
-The root mean square errors (RMSE) are about 0.29 eV/atom for energy
-and 0.89 eV/Å for forces. The learning curve
-measures the batch before its update. The test uses the saved weights.
-This frame checks the workflow. Assess accuracy on independent systems.
-
-## Export the same checkpoint
-
-For compiled CPU deployment, use a C++ compiler and keep `DEVICE=cpu`.
-Reuse `model.pt2` if you already exported this checkpoint.
-
-```bash
-dp freeze -c model.ckpt-2.pt -o model.pt2
-dp test -m model.pt2 -s datasets/water/tiny -n 1
-```
-
-Expect the same one-frame errors to the precision above. The example
-has no virial labels. Compare energy, forces and virial directly on
-the same frame with `dp skills read deepmd-python-inference`. For
-compression or a different target, use `dp skills read deepmd-freeze`.
+For CPU deployment, follow **Export and check the first frame**.
+Keep `DEVICE=cpu` and use a C++ compiler. Reuse `model.pt2` if you
+already exported this checkpoint. The example has no virial labels.
+Compare the predicted energy, forces and virial directly as shown there.
+For compression or a different target, use `dp skills read deepmd-freeze`.
 
 ## Choose another starting point
 
-Run either input from `water`. Each writes a separate learning curve
-and checkpoint directory.
-
-```bash
-dp train quickstart/dpa4.5.json -o dpa4.5.out.json
-dp train quickstart/dpa4c_explicit.json -o dpa4c_explicit.out.json
-```
-
-- DPA4.5 Nano writes `dpa4.5.out` and `dpa4.5/model.ckpt-2.pt`. The
-  preset assumes a neutral singlet when charge and multiplicity are
-  absent. For nonperiodic molecules and explicit `charge_spin`, follow
-  `dp skills read deepmd-data references/molecules.md`.
-- The explicit DPA4C input writes `dpa4c_explicit.out` and
-  `dpa4c_explicit/model.ckpt-2.pt`. Compare `model.type_map`,
-  `model.descriptor` and `model.fitting_net` in its resolved JSON
-  with `out.json`. They should agree.
+Follow **Compare model inputs** in `quickstart/README.md` for separate
+DPA4.5 Nano and explicit DPA4C runs. Check the two DPA4.5 steps and
+compare the explicit DPA4C model settings with `out.json`. DPA4.5 assumes
+a neutral singlet when charge and multiplicity are absent. For isolated
+molecules and explicit `charge_spin`, follow
+`dp skills read deepmd-data references/molecules.md`.
 
 For model selection and reference energies, read `dp skills read deepmd-model`.
-For DPA3, read `dp skills read deepmd-model references/dpa3.md`.
+For DPA-3, read `dp skills read deepmd-model references/dpa3.md`.
 Use `dp skills read deepmd-interactions` for spin, long-range terms
 and second derivatives or `dp skills read deepmd-properties` for
 other targets.

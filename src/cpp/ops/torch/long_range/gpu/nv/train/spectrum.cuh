@@ -3,8 +3,8 @@
 
 #include <cooperative_groups/reduce.h>
 
-#include "field.h"
-#include "long_range/gpu/nv/mesh/mesh.cuh"
+#include "jet.cuh"
+#include "long_range/gpu/nv/fourier.cuh"
 
 namespace deepmd::long_range::training {
 
@@ -26,18 +26,17 @@ struct Spectrum {
                  ? batch.coefficient_grad.data_ptr<double>()
                  : nullptr),
         kernel(batch.kernel),
-        gaussians(kernel == kSog ? batch.coefficient.numel() / 2 : 0) {}
+        gaussians(batch.gaussians) {}
 
   // Every thread of the block participates before any masked modes exit.
-  __device__ void load(pme::KernelTerms<double>& terms) const {
-    pme::load_kernel_terms(kernel, coefficient, gaussians, terms);
+  __device__ void load(KernelTerms<double>& terms) const {
+    load_kernel_terms(kernel, coefficient, gaussians, terms);
     __syncthreads();
   }
 
-  __device__ double2 weight(const pme::KernelTerms<double>& terms,
-                            double u) const {
+  __device__ double2 weight(const KernelTerms<double>& terms, double u) const {
     double2 result;
-    pme::kernel_transform(kernel, terms, gaussians, u, result.x, result.y);
+    kernel_transform(kernel, terms, gaussians, u, result.x, result.y);
     return result;
   }
 
@@ -55,7 +54,7 @@ struct Spectrum {
   // A mode contributes scale * power * Khat(u). In the tangent plane the
   // three factors vary as scale * trace, d_power and Khat'(u) * du.
   template <bool Tangent>
-  __device__ void add_weight_grad(const pme::KernelTerms<double>& terms,
+  __device__ void add_weight_grad(const KernelTerms<double>& terms,
                                   double u,
                                   double scale,
                                   double power,
@@ -70,8 +69,7 @@ struct Spectrum {
     if (kernel == kLes) {
       // The derivative of Khat with respect to alpha has no Coulomb pole.
       const double t = terms.inv_four_alpha_sq;
-      const double derivative =
-          8. * pme::kPi * t * ::exp(-t * u) / coefficient[0];
+      const double derivative = 8. * kPi * t * ::exp(-t * u) / coefficient[0];
       add(grad, derivative * (value - t * slope));
       return;
     }
@@ -80,7 +78,7 @@ struct Spectrum {
     // amplitude so that a zero-amplitude Gaussian retains its gradient.
     for (int g = 0; g < gaussians; ++g) {
       const double t = terms.half_width_sq[g];
-      const double norm = 4. * pme::kPi * t;
+      const double norm = 4. * kPi * t;
       const double basis = norm * sqrt(norm) * ::exp(-t * u);
       const double adjoint = value - t * slope;
       add(grad + g, basis * adjoint);
@@ -92,8 +90,32 @@ struct Spectrum {
 
   // The free-space diagonal is (K(0), D, D, D), with D = -K''(0).
   __device__ double2 contact() const {
-    return {pme::contact_value(kernel, coefficient, gaussians),
-            pme::dipole_contact(kernel, coefficient, gaussians)};
+    return {contact_value(kernel, coefficient, gaussians),
+            dipole_contact(kernel, coefficient, gaussians)};
+  }
+
+  // Subtract one charge or dipole diagonal from the field and its
+  // tangent. The same subtraction sets the sign of the kernel adjoint.
+  __device__ void subtract_contact(double2 diagonal,
+                                   int component,
+                                   int64_t index,
+                                   JetView<double> x,
+                                   JetView<double> primal,
+                                   double& value,
+                                   double* tangent,
+                                   double& charge,
+                                   double& dipole) const {
+    const double self = component ? diagonal.y : diagonal.x;
+    value -= self * x.v[index];
+    if (tangent) {
+      *tangent -= self * x.d[index];
+    }
+    if (primal.v && grad) {
+      const double weight =
+          tangent ? x.d[index] * primal.v[index] + x.v[index] * primal.d[index]
+                  : x.v[index] * primal.v[index];
+      (component ? dipole : charge) -= weight;
+    }
   }
 
   // The caller supplies signed adjoints, including the self subtraction.
@@ -102,7 +124,7 @@ struct Spectrum {
       return;
     }
     if (kernel == kLes) {
-      add(grad, (2. / sqrt(pme::kPi)) *
+      add(grad, (2. / sqrt(kPi)) *
                     (charge + 2. * coefficient[0] * coefficient[0] * dipole));
       return;
     }

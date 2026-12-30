@@ -1,24 +1,25 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Eligibility, frozen tables and charge state of compressed descriptors."""
 
+from copy import (
+    deepcopy,
+)
+
+import numpy as np
 import pytest
 import torch
 
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dispatch import (
-    backend_device_type,
-)
-from deepmd.execution.kernels.dpa4c.graph_compress import (
-    compression_ineligibility_reason,
-    mega_eligible,
-    op_available,
-)
 from deepmd.execution.kernels.dpa4c.profile import (
     SUPPORTED_CHANNELS,
     SUPPORTED_LMAX,
     descriptor_profile,
+)
+from deepmd.execution.kernels.dpa4c.tables import (
+    compression_ineligibility_reason,
+    mega_eligible,
 )
 from deepmd.execution.runtime import (
     env,
@@ -27,6 +28,7 @@ from deepmd.execution.runtime import (
 from .support import (
     CONFIG,
     SPIN_CONFIG,
+    build_graph,
     dense_inputs,
     evaluate,
 )
@@ -39,7 +41,7 @@ from .tensors import (
 def test_compression_rejects_excluded_pairs() -> None:
     """The fused path lacks a type-exclusion branch."""
     excluded = tensor_descriptor(precision="float32", exclude_types=[[0, 1]])
-    with pytest.raises(ValueError, match="type-exclusion branch"):
+    with pytest.raises(ValueError, match="exclude_types"):
         excluded.enable_compression(0.5)
     # The exclusion is the only thing standing in the way.
     included = tensor_descriptor(precision="float32")
@@ -48,14 +50,23 @@ def test_compression_rejects_excluded_pairs() -> None:
 
 
 def test_compression_round_trip_preserves_frozen_descriptor() -> None:
-    """Compression must depend on tensor values, not optimizer registration."""
+    """A frozen descriptor retains its compression tables and predictions."""
     frozen = tensor_descriptor(precision="float32", trainable=False).eval()
     assert not tuple(frozen.radial_embedding.parameters())
     cluster = tensor_cluster()
     reference = evaluate(frozen, *cluster)
 
     frozen.enable_compression(0.5, table_stride_1=0.2)
-    restored = DescrptDPA4C.deserialize(frozen.serialize()).to(env.DEVICE).eval()
+    record = frozen.serialize()
+    expected = {
+        name: table.copy() for name, table in record["compress"]["@variables"].items()
+    }
+    assert expected
+    restored = DescrptDPA4C.deserialize(record).to(env.DEVICE).eval()
+    actual = restored.serialize()["compress"]["@variables"]
+    assert actual.keys() == expected.keys()
+    for name, table in expected.items():
+        np.testing.assert_array_equal(actual[name], table, err_msg=name)
 
     assert restored.trainable is False
     assert restored.compress
@@ -86,6 +97,23 @@ def test_compressed_fallback_keeps_the_applied_charge_state() -> None:
     descriptor.enable_compression(0.5)
     descriptor.apply_charge_state([2.0, 3.0])
     restored = DescrptDPA4C.deserialize(descriptor.serialize()).to(env.DEVICE).eval()
+    # A tensor snapshot must also restore the condition used by untabulated
+    # vector features when the same module has evaluated a different state.
+    snapshot = deepcopy(descriptor.state_dict())
+    descriptor.apply_charge_state([0.0, 1.0])
+    descriptor.load_state_dict(snapshot)
+    graph, types = build_graph(reference, *cluster)
+    vectors = descriptor.call_graph(graph, types, return_l1=True)
+    assert vectors.l1 is not None
+    torch.testing.assert_close(
+        vectors.l1, reference.call_graph(graph, types, return_l1=True).l1
+    )
+    for table, original in zip(
+        descriptor.charge_state_constants(),
+        restored.charge_state_constants(),
+        strict=True,
+    ):
+        torch.testing.assert_close(table, original, atol=0, rtol=0)
     for candidate in (descriptor, restored):
         assert candidate.get_default_chg_spin() == [2.0, 3.0]
         # The descriptor computes in fp32 before the dense ABI casts its output.
@@ -116,12 +144,15 @@ def test_compression_packs_further_blocks() -> None:
 
 
 def test_compression_covers_the_spin_families() -> None:
-    """Magnetic tables are portable. The fused magnetic backward requires CUDA."""
+    """The compressed spin layout matches the descriptor and its ordered pair table."""
     single = DescrptDPA4C(**{**SPIN_CONFIG, "precision": "float32"}).to(env.DEVICE)
     assert mega_eligible(single)
-    assert op_available(spin=True) == (
-        op_available() and backend_device_type() == "cuda"
+    profile = descriptor_profile(
+        single.channels, single.lmax, has_spin=True, output_width=single.get_dim_out()
     )
+    assert profile.spin is not None
+    assert profile.spin.spin_mode == single.spin_mode
+    assert profile.moment_width == single.degree_offsets[-1] + single.spin.moment_width
     single.enable_compression(0.5)
     assert single.compress
     assert single.compress_spin_pair.shape == (
@@ -147,6 +178,6 @@ def test_descriptor_profile_zero_width_collisions() -> None:
                 resolved = descriptor_profile(
                     channels, lmax, has_spin=True, output_width=profile.output_width
                 )
-                assert resolved.spin_mode == mode
+                assert resolved.spin is not None and resolved.spin.spin_mode == mode
                 assert resolved.moment_width == profile.moment_width
             assert len(widths) == 3, (channels, lmax, widths)

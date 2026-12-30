@@ -2,7 +2,6 @@
 """Download registered pretrained models."""
 
 import argparse
-import logging
 from pathlib import (
     Path,
 )
@@ -13,6 +12,7 @@ from deepmd.pretrained.registry import (
 
 from .arguments import (
     command,
+    configure_logging,
 )
 
 
@@ -39,8 +39,9 @@ def add_command(commands: argparse._SubParsersAction) -> None:
 def _download(args: argparse.Namespace) -> None:
     from deepmd.pretrained.download import (
         download_model,
+        download_path,
     )
 
+    configure_logging(args, [download_path(args.MODEL, args.cache_dir)])
     path = download_model(args.MODEL, cache_dir=args.cache_dir)
-    logging.getLogger(__name__).info("Pretrained model path: %s", path)
     print(path)  # noqa: T201

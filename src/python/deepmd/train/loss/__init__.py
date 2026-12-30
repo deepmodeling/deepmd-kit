@@ -8,10 +8,6 @@ from typing import (
     Any,
 )
 
-from deepmd.dpmodel.model.base_model import (
-    model_output_kind,
-)
-
 from .base import (
     Loss,
 )
@@ -69,20 +65,4 @@ def build_loss(loss_params: Mapping[str, Any], model: Any, start_lr: float) -> L
     objective = Loss.find_class_by_type(kind)
     if objective is None:
         raise ValueError(f"Unsupported loss type: {kind}")
-    if kind in ("ener", "ener_spin", "dos", "population", "grid_density"):
-        params["starter_learning_rate"] = start_lr
-    if kind == "dos":
-        params["numb_dos"] = model.model_output_def()["dos"].size
-    elif kind == "tensor":
-        # The public prediction key and dataset label can differ, for
-        # example polar and polarizability.
-        name = model_output_kind(model)
-        field = model.translated_output_def()[name]
-        params.update(tensor_name=name, label_name=field.name, tensor_size=field.size)
-    elif kind == "property":
-        params.update(
-            task_dim=model.get_task_dim(),
-            var_name=model.get_var_name(),
-            intensive=model.get_intensive(),
-        )
-    return objective(**params)
+    return objective.from_config(model, start_lr, **params)

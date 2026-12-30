@@ -12,6 +12,9 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.model.atomic_binding import (
+    AtomicModelBinding,
+)
 from deepmd.dpmodel.model.spin_model import (
     SpinModelBase,
 )
@@ -49,12 +52,12 @@ from deepmd.execution.runtime import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.execution.neighbor.canonical_graph import (
+    from deepmd.execution.geometry.communication import (
         BorderPlan,
     )
 
 
-class VirtualSiteEnergy(GraphModel, SpinModelBase):
+class VirtualSiteEnergy(GraphModel, SpinModelBase, AtomicModelBinding):
     """Energy and derivatives on a graph of paired spin sites."""
 
     graph_exportable: ClassVar[bool] = True
@@ -117,8 +120,6 @@ class VirtualSiteEnergy(GraphModel, SpinModelBase):
             request=request,
             do_atomic_virial=do_atomic_virial,
         )
-
-    forward_common = call_common
 
     def _input_type_cast(
         self,
@@ -187,8 +188,7 @@ class VirtualSiteEnergy(GraphModel, SpinModelBase):
         # Spin variations are bound once on the physical axis in the lower.
         spin = spin.reshape(*atype.shape, 3)
         if n_node is not None:
-            spin, _ = pad_frames(spin, atype, n_node)
-            coord, atype = pad_frames(coord, atype, n_node)
+            coord, atype, spin = pad_frames(coord, atype, n_node, spin)
         batch = build_site_graph(
             coord,
             atype,
@@ -227,6 +227,11 @@ class VirtualSiteEnergy(GraphModel, SpinModelBase):
         Each physical image retains its displacement at fixed spin for the
         cell derivative. Halo responses remain on their physical halo rows.
         """
+        if comm_dict is not None and not isinstance(comm_dict, dict):
+            raise ValueError(
+                "Virtual sites require a communication dictionary indexed by "
+                "physical atoms."
+            )
         graph, atype, spin, fparam, aparam, charge_spin = inputs
         # The public count is in physical atoms, whereas the backbone
         # evaluates two sites per physical atom. Its leaf bindings are local.

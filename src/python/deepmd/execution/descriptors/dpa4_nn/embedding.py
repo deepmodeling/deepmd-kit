@@ -6,7 +6,6 @@ from __future__ import (
 )
 
 from typing import (
-    TYPE_CHECKING,
     Any,
 )
 
@@ -24,65 +23,20 @@ from deepmd.execution.bindings.module import (
 from deepmd.execution.kernels.dispatch import (
     cuda_infer_level,
 )
+from deepmd.execution.kernels.dpa4.topology import (
+    cached_edge_csr,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
+)
 from deepmd.execution.runtime.precision import (
     supports_block_kernels,
 )
 
-from .edge_cache import (
-    cached_edge_csr,
+from ..type_tables import (
+    ElementPrior,
+    SeZMTypeEmbedding,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import (
-        Callable,
-        Iterator,
-    )
-
-
-class TypeSelection(embedding.TypeSelection):
-    """Keep the selected rows registered as leaf parameters or buffers."""
-
-    def rows(self, value: torch.Tensor, *, padding: bool = True) -> torch.Tensor:
-        selected = super().rows(value, padding=padding)
-        if isinstance(value, torch.nn.Parameter):
-            return torch.nn.Parameter(selected, requires_grad=value.requires_grad)
-        return selected
-
-
-class ElementPrior(Module, embedding.ElementPrior):
-    """Learned projection of the checkpoint's periodic-table descriptors."""
-
-    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
-        yield self.adamw_element_prior, "adamw"
-
-
-class SeZMTypeEmbedding(Module, embedding.SeZMTypeEmbedding):
-    """Type embedding whose folded element-prior buffer clears on return to training."""
-
-    _element_prior_cls = ElementPrior
-
-    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
-        yield self.adam_type_embedding, "adam"
-
-    @torch.no_grad()
-    def fold_element_prior(self) -> None:
-        """Store the composed table on its device without retaining a gradient graph."""
-        super().fold_element_prior()
-
-    def _apply(
-        self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
-    ) -> SeZMTypeEmbedding:
-        """Recompose a prepared table in the destination precision."""
-        folded = self._folded_table is not None
-        super()._apply(fn, recurse=recurse)
-        if folded and recurse:
-            self.fold_element_prior()
-        return self
-
-    def _clear_inference_weights(self) -> None:
-        """Discard the table composed from the embedding and prior weights."""
-        super()._clear_inference_weights()
-        self._folded_table = None
 
 
 class EnvironmentInitialEmbedding(Module, embedding.EnvironmentInitialEmbedding):
@@ -128,6 +82,10 @@ class GeometricInitialEmbedding(Module, embedding.GeometricInitialEmbedding):
                 self.lmax, self.ebed_dim - 1, self.channels
             )
 
+    def set_export_device(self, device: torch.device) -> None:
+        """Select fused scattering for NVIDIA deployments."""
+        self._force_fused_scatter = is_nvidia(device)
+
     def _can_fuse_scatter(self, zonal_coupling: torch.Tensor) -> bool:
         """Return whether the fused scatter serves the runtime or trace target."""
         target_is_cuda = (
@@ -142,34 +100,21 @@ class GeometricInitialEmbedding(Module, embedding.GeometricInitialEmbedding):
             and supports_block_kernels(self.training)
         )
 
-    def forward_fused_scatter(
+    def _scatter(
         self,
         n_nodes: int | torch.SymInt,
         edge_cache: Any,
         radial_feat: torch.Tensor,
         zonal_coupling: torch.Tensor,
     ) -> torch.Tensor:
-        """
-        Build and reduce the geometric message with the fused CUDA operator.
+        """Fuse the unmasked zonal product and destination reduction when supported."""
+        if (
+            edge_cache.edge_mask is not None
+            or edge_cache.csr_cache is None
+            or not self._can_fuse_scatter(zonal_coupling)
+        ):
+            return super()._scatter(n_nodes, edge_cache, radial_feat, zonal_coupling)
 
-        Parameters
-        ----------
-        n_nodes : int or torch.SymInt
-            Number of nodes (nf * nloc).
-        edge_cache : EdgeCache
-            Per-edge cache supplying the destination endpoint, its CSR view and
-            the smooth degree normalization.
-        radial_feat : torch.Tensor
-            Per-edge radial features with shape (E, lmax, C) for degrees
-            1 to lmax.
-        zonal_coupling : torch.Tensor
-            Zonal coupling with shape (E, D-1).
-
-        Returns
-        -------
-        torch.Tensor
-            Initial features to add with shape (N, D, C), with l=0 zero.
-        """
         from deepmd.execution.kernels.dpa4.gpu.nv.cuda.zonal_scatter import (
             zonal_scatter,
         )

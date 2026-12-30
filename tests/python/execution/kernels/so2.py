@@ -8,7 +8,10 @@ from types import (
 import torch
 
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
-    compact_degree_kernel_layout,
+    compact_degree_kernel_size,
+)
+from deepmd.execution.kernels.dpa4.topology import (
+    edge_csr,
 )
 
 from .conditioning import (
@@ -57,14 +60,6 @@ def _pack_wigner_rows(wigner: torch.Tensor, lmax: int) -> torch.Tensor:
     return torch.cat(m0 + mm + mp, dim=1)
 
 
-def _endpoint_csr(
-    index: torch.Tensor, n_node: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    order = torch.argsort(index, stable=True)
-    counts = index.new_zeros(n_node).scatter_add(0, index, torch.ones_like(index))
-    return order, torch.cat([counts.new_zeros(1), torch.cumsum(counts, 0)])
-
-
 class _ValuePathCase:
     """One block shape with operands shared by every evaluation of it.
 
@@ -93,7 +88,7 @@ class _ValuePathCase:
         backend: str = "cuda",
     ) -> None:
         device = torch.device("cuda")
-        torch.manual_seed(seed)
+        generator = torch.Generator(device=device).manual_seed(seed)
         self.lmax, self.n_focus, self.focus_dim = lmax, n_focus, focus_dim
         self.rank, self.compete, self.norm = rank, compete, norm
         self.n_edge, self.device = n_edge, device
@@ -105,21 +100,23 @@ class _ValuePathCase:
         if parity:
             m1 //= 2
         n_gated = layers - 1
-        double = {"device": device, "dtype": torch.float64}
+        double = {"device": device, "dtype": torch.float64, "generator": generator}
 
         self.mask = _block_diagonal_mask(lmax, device)
-        self.src = torch.randint(0, n_node, (n_edge,), device=device, dtype=torch.long)
+        self.src = torch.randint(
+            0, n_node, (n_edge,), device=device, generator=generator
+        )
         # The operator reads only the structural non-zeros of the rotation, so
         # the operand is masked to that support and the dense reference then
         # agrees with it by construction.
         wigner = torch.randn(n_edge, dim, dim, **double) * self.mask
         if rank == 0:
             kernel = torch.randn(n_edge, lmax + 1, c_wide, **double)
-            basis = torch.zeros(1, **double)
+            basis = torch.zeros(1, device=device, dtype=torch.float64)
         else:
-            layout = compact_degree_kernel_layout(lmax, 1, rank)
-            kernel = 0.3 * torch.randn(n_edge, layout.projection_width, **double)
-            basis = torch.randn(layout.basis_count, c_wide, **double)
+            width = compact_degree_kernel_size(lmax, 1) * rank
+            kernel = 0.3 * torch.randn(n_edge, width, **double)
+            basis = torch.randn(rank, c_wide, **double)
         head = (
             torch.randn(n_node, dim, c_wide, **double),
             wigner,
@@ -152,26 +149,28 @@ class _ValuePathCase:
         # radial kernel again: their producers sit on the coordinate graph.
         # The Wigner cotangent lives on the same structural support.
         self.second_cotangents = (
-            (0, torch.randn_like(head[0])),
-            (1, torch.randn_like(wigner) * self.mask),
-            (2, torch.randn_like(kernel)),
+            (0, torch.randn(head[0].shape, **double)),
+            (1, torch.randn(wigner.shape, **double) * self.mask),
+            (2, torch.randn(kernel.shape, **double)),
         )
         norm_scale = 1.0 + 0.1 * torch.randn(n_focus, focus_dim, **double)
         self.operands = (*head, norm_scale, *tail)
 
-        self.csr = _endpoint_csr(self.src, n_node)
+        self.csr = edge_csr(self.src, n_node)
         self.leaf_names = LEAF_NAMES
         self.dst = None
         if two_source:
             # Paired one- and two-source evaluations share all earlier draws.
-            self.dst = torch.randint(0, n_node, (n_edge,), device=device)
-            self.dst_csr = _endpoint_csr(self.dst, n_node)
+            self.dst = torch.randint(
+                0, n_node, (n_edge,), device=device, generator=generator
+            )
+            self.dst_csr = edge_csr(self.dst, n_node)
             self.leaf_names = (*LEAF_NAMES, "x_dst")
-            self.operands = (*self.operands, torch.randn_like(head[0]))
+            self.operands = (*self.operands, torch.randn(head[0].shape, **double))
             self.requires_grad = (*self.requires_grad, True)
             self.second_cotangents = (
                 *self.second_cotangents,
-                (len(LEAF_NAMES), torch.randn_like(head[0])),
+                (len(LEAF_NAMES), torch.randn(head[0].shape, **double)),
             )
 
     @property
@@ -211,7 +210,7 @@ class _ValuePathCase:
         Parameters
         ----------
         fused : bool
-            Whether to call the fused CUDA operator or the eager reference.
+            Whether to call the selected fused backend or the eager reference.
         dtype : torch.dtype
             Working precision of the leaves.
         amp : bool
@@ -233,11 +232,13 @@ class _ValuePathCase:
         from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
             _value_train_op,
         )
-        from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
-            _mixing_stack_op,
-            _mixing_stack_reference,
+        from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_rotate_mix import (
             _rotate_mix_message,
             _rotate_mix_reference,
+        )
+        from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_stack import (
+            _mixing_stack_op,
+            _mixing_stack_reference,
         )
 
         leaves = tuple(
@@ -253,12 +254,7 @@ class _ValuePathCase:
         kernel_flat = kernel.flatten(1) if self.rank > 0 else kernel
         basis_flat = basis.reshape(-1) if self.rank > 0 else basis
 
-        context = (
-            torch.autocast("cuda", dtype=torch.bfloat16)
-            if amp
-            else torch.autocast("cuda", enabled=False)
-        )
-        with context:
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
             if dense_zero or (self.parity and not fused):
                 zero = torch.zeros_like(w1)
                 w1 = torch.cat(
@@ -290,17 +286,21 @@ class _ValuePathCase:
                     *destination,
                 )
             else:
-                if fused and self.dst is not None:
+                if fused:
                     conv = SimpleNamespace(
-                        lmax=self.lmax, n_focus=self.n_focus, two_source_message=True
+                        lmax=self.lmax,
+                        n_focus=self.n_focus,
+                        two_source_message=self.dst is not None,
                     )
                     cache = SimpleNamespace(
                         src=self.src,
                         dst=self.dst,
                         D_full=wigner,
-                        destination_message=inputs[-1],
-                        csr_cache={"src": self.csr, "dst": self.dst_csr},
+                        destination_message=None if self.dst is None else inputs[-1],
+                        csr_cache={"src": self.csr},
                     )
+                    if self.dst is not None:
+                        cache.csr_cache["dst"] = self.dst_csr
                     u0 = _rotate_mix_message(
                         conv, x, cache, kernel_flat, basis_flat, self.rank
                     )
@@ -394,9 +394,3 @@ class _ValuePathCase:
             (positions[id(leaves[leaf_index])], cotangent)
             for leaf_index, cotangent in self.second_cotangents
         ]
-
-
-# Independent operand draws the verdict is taken over. A per-focus gradient has
-# as few as two entries, so one draw's extreme error is a noisy statistic; the
-# median across draws is what the bound is applied to.
-DRAW_SEEDS = (11, 2027, 40529)

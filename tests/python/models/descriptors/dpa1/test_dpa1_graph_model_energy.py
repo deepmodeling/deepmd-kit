@@ -53,95 +53,56 @@ def _make_model(sel: list[int]) -> EnergyModel:
     return EnergyModel(ds, ft, type_map=["foo", "bar"])
 
 
-@pytest.mark.parametrize("method", ["dense", "ase"])
-@pytest.mark.parametrize("periodic", [True, False])
-def test_energy_parity_non_binding_sel(method: str, periodic: bool) -> None:
-    """A full graph matches explicit slots when all neighbors fit."""
-    if method == "ase":
-        pytest.importorskip("ase")
-    rng = np.random.default_rng(0)
-    nloc = 6
-    coord = rng.normal(size=(1, nloc, 3)) * 1.5
-    atype = np.array([[0, 1, 0, 1, 0, 1]], dtype=np.int64)
-    box = None
-    if periodic:
-        # large box so the cell is essentially non-periodic for rcut=4.0
-        box = np.eye(3).reshape(1, 9) * 20.0
-    # LARGE sel -> non-binding (no truncation)
-    model = _make_model([200])
-
+def _compare_energy(
+    model: EnergyModel,
+    coord: np.ndarray,
+    atype: np.ndarray,
+    box: np.ndarray | None,
+    method: str,
+) -> dict:
     dense = atomic_energy_reference(model, coord, atype, box)
     graph = model.call_common(coord, atype, box, neighbor_graph_method=method)
-
-    # dense energy keys: ``energy_redu`` (reduced, nf x 1) and ``energy``
-    # (per-atom, nf x nloc x 1). Compare matching keys.
-    np.testing.assert_allclose(
-        graph["energy_redu"], dense["energy_redu"], rtol=1e-12, atol=1e-12
-    )
-    np.testing.assert_allclose(graph["energy"], dense["energy"], rtol=1e-12, atol=1e-12)
-    # mask must match the dense all-ones (nf, nloc) int mask
+    for name in ("energy_redu", "energy"):
+        np.testing.assert_allclose(graph[name], dense[name], rtol=1e-12, atol=1e-12)
     np.testing.assert_array_equal(graph["mask"], dense["mask"])
+    return graph
 
 
 @pytest.mark.parametrize("method", ["dense", "ase"])
-def test_energy_parity_multiframe_periodic(method: str) -> None:
+@pytest.mark.parametrize(("periodic", "frames"), [(False, 1), (True, 1), (True, 2)])
+def test_energy_parity_non_binding_sel(
+    method: str, periodic: bool, frames: int
+) -> None:
     """Periodic images and reductions stay within their own frame."""
     if method == "ase":
         pytest.importorskip("ase")
-    rng = np.random.default_rng(3)
-    nf, nloc = 2, 6
-    # distinct coordinates per frame (not a broadcast of one frame)
-    coord = rng.normal(size=(nf, nloc, 3)) * 1.5
-    atype = np.array([[0, 1, 0, 1, 0, 1]] * nf, dtype=np.int64)
-    # large box so the cell is essentially non-periodic for rcut=4.0
-    box = np.tile(np.eye(3).reshape(1, 9) * 20.0, (nf, 1))
-    # LARGE sel -> non-binding (no truncation)
     model = _make_model([200])
-
-    dense = atomic_energy_reference(model, coord, atype, box)
-    graph = model.call_common(coord, atype, box, neighbor_graph_method=method)
-
-    np.testing.assert_allclose(
-        graph["energy_redu"], dense["energy_redu"], rtol=1e-12, atol=1e-12
-    )
-    np.testing.assert_allclose(graph["energy"], dense["energy"], rtol=1e-12, atol=1e-12)
-    np.testing.assert_array_equal(graph["mask"], dense["mask"])
-    # the two frames must produce DIFFERENT energies (genuine nf>1 test, not a
-    # broadcast of one frame); they differ here by ~1e-5.
-    assert not np.array_equal(dense["energy_redu"][0], dense["energy_redu"][1])
+    coord = np.random.default_rng(3).normal(size=(frames, 6, 3)) * 1.5
+    atype = np.array([[0, 1, 0, 1, 0, 1]] * frames, dtype=np.int64)
+    box = None
+    if periodic:
+        box = np.tile(np.eye(3).reshape(1, 9) * 12.0, (frames, 1))
+        coord[:, 0] = [0.3, 5.0, 5.0]
+        coord[:, 1] = [11.2, 5.0, 5.0]
+    graph = _compare_energy(model, coord, atype, box, method)
+    if periodic:
+        opened = atomic_energy_reference(model, coord, atype, None)
+        assert np.all(graph["energy"][:, 0] != opened["energy"][:, 0])
+    if frames > 1:
+        assert not np.array_equal(graph["energy_redu"][0], graph["energy_redu"][1])
 
 
 def test_virtual_atom_masked() -> None:
     """Padding with type -1 contributes neither energy nor a valid mask."""
-    method = "dense"
-    rng = np.random.default_rng(7)
-    nloc = 6
-    coord = rng.normal(size=(1, nloc, 3)) * 1.5
-    # one local virtual atom (atype == -1); the rest are real
+    coord = np.random.default_rng(7).normal(size=(1, 6, 3)) * 1.5
     atype = np.array([[0, 1, -1, 1, 0, 1]], dtype=np.int64)
-    box = None
-    # LARGE sel -> non-binding (no truncation) so dense == graph on real atoms
-    model = _make_model([200])
-
-    dense = atomic_energy_reference(model, coord, atype, box)
-    graph = model.call_common(coord, atype, box, neighbor_graph_method=method)
-
-    # graph energy (reduced + per-atom) must match the dense path exactly
-    np.testing.assert_allclose(
-        graph["energy_redu"], dense["energy_redu"], rtol=1e-12, atol=1e-12
-    )
-    np.testing.assert_allclose(graph["energy"], dense["energy"], rtol=1e-12, atol=1e-12)
-    # the virtual atom (index 2) contributes ZERO per-atom energy
-    np.testing.assert_allclose(graph["energy"][0, 2], 0.0, rtol=0, atol=0)
-    # mask must be 0 at the virtual atom and match the dense int mask
-    assert int(graph["mask"][0, 2]) == 0
-    np.testing.assert_array_equal(graph["mask"], dense["mask"])
-    expected_mask = np.array([[1, 1, 0, 1, 1, 1]], dtype=np.int32)
-    np.testing.assert_array_equal(graph["mask"], expected_mask)
+    graph = _compare_energy(_make_model([200]), coord, atype, None, "dense")
+    np.testing.assert_array_equal(graph["energy"][0, 2], 0.0)
+    np.testing.assert_array_equal(graph["mask"], [[1, 1, 0, 1, 1, 1]])
 
 
 def test_binding_sel_preserves_neighbor_selection(tmp_path: Path) -> None:
-    """A portable graph model keeps every neighbor even when sel is binding."""
+    """The saved input kind and bounded_neighbors flag determine whether sel limits the neighborhood."""
     rng = np.random.default_rng(1)
     nloc = 14
     # a dense cluster: many atoms well within rcut=4.0 of each other
@@ -255,12 +216,3 @@ def test_graph_lower_invariant_to_charge_spin() -> None:
             assert with_cs[k] is None
         else:
             np.testing.assert_array_equal(with_cs[k], v)
-
-
-def test_graph_type_embedding_table_matches_type_embedding() -> None:
-    # The seam hook must return exactly the descriptor's full tebd table.
-    dd = _make_model([200]).get_descriptor()
-    np.testing.assert_array_equal(
-        np.asarray(dd.graph_type_embedding_table()),
-        np.asarray(dd.type_embedding.call()),
-    )

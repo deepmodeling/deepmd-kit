@@ -1,23 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
 #include <optional>
-#include <type_traits>
 #include <vector>
 
 #ifdef DEEPMD_CANONICAL_BINDING
 #include "deepmd/canonical_binding.h"
-#include "deepmd/canonical_profile.h"
 #endif
 
 #include "brick_neighbor_list.h"
 #include "compact_canonical_graph_kokkos.h"
-#include "model_frame.h"
+#include "model_common.h"
 
 namespace LAMMPS_NS {
 
@@ -42,13 +39,13 @@ struct CanonicalRequirements {
 // collective plans with a common stream can consume folded force fields.
 struct CanonicalDomain {
   const DP_HaloExchange* halo = nullptr;
-  bool collective = false;
+  bool fixed_storage = false;
   bool fold = false;
   bool retry = false;
 
   CanonicalEdgeStorage edge_storage(bool independent) const {
     using Storage = CanonicalEdgeStorage;
-    if (collective) {
+    if (fixed_storage) {
       return retry ? Storage::CollectiveRetry : Storage::Verlet;
     }
     return independent ? Storage::Retry : Storage::Measured;
@@ -76,13 +73,10 @@ struct CanonicalDomain {
   }
 };
 
-// Halo exchange of the extended node set of a decomposed system, the forward
-// communication of the Kokkos brick communication in model-node space
-// (DP_HaloExchange) for feature exchange and reverse force accumulation.
-// A single-block model uses only the reverse direction. The exchange
-// gathers the send lists directly on the device when the mapping is the
-// identity. Otherwise it projects each swap onto the surviving model nodes
-// when the borders or membership change.
+// Translate LAMMPS brick swaps into model-node indices for feature exchange
+// and reverse force accumulation. Single-block models use only the reverse
+// exchange. An identity mapping allows direct device gathers. Otherwise,
+// project the swaps onto retained nodes when borders or membership change.
 template <class DeviceType>
 class CompactCanonicalHalo {
   using Graph = CompactCanonicalGraphKokkos<DeviceType>;
@@ -118,10 +112,10 @@ class CompactCanonicalHalo {
       return {};
     }
     if (!brick) {
-      lmp->error->all(FLERR,
-                      "A model with further message-passing blocks requires "
-                      "Kokkos brick swaps for ghost features. Use comm_style "
-                      "brick.");
+      lmp->error->all(
+          FLERR,
+          "This model needs Kokkos brick communication to exchange ghost "
+          "features. Use comm_style brick with Kokkos enabled.");
     }
     if (nodes.refreshed || !halo.plan_generation) {
       rebuild(*brick, list, nodes, lmp->atom->nlocal, group,
@@ -130,32 +124,33 @@ class CompactCanonicalHalo {
 
     CanonicalDomain domain;
     domain.halo = &halo;
-    domain.collective = stream && (!model.long_range || streams);
+    domain.fixed_storage = stream && (!model.long_range || streams);
     const bool shared = eligible && stream && streams;
     domain.fold = shared && !atomic_virial;
-#if defined(KOKKOS_ENABLE_CUDA) && defined(cudaEventRecordExternal)
     // The edge extent remains stable across intermittent atomic tallies.
-    domain.retry = shared && (model.source_csr || graph.scheduled_reuse());
-#endif
+    domain.retry = Graph::retry_supported && shared &&
+                   (model.source_csr || graph.scheduled_reuse());
     // The plan votes on empty domains and stream availability across ranks.
     // A return-only plan has no consumer when the vote fails.
     return model.reads_halo || domain.fold ? domain : CanonicalDomain{};
   }
 
-  // The explicit graph program borrows a host pointer for each swap. Its
-  // nodes retain the physical image order after NULL atoms are removed.
-  deepmd_compat::InputNlist projected_neighbors(Comm& comm,
-                                                const Graph& graph,
-                                                MPI_Comm* world) {
-    auto* brick = dynamic_cast<CommKokkos*>(&comm);
-    if (!brick) {
-      // A local model needs no swaps. Preserve the partition size so a
-      // model requiring an exchange rejects the missing plan on every rank.
-      return deepmd_compat::InputNlist(0, nullptr, nullptr, nullptr, 0, nullptr,
-                                       nullptr, nullptr, nullptr, nullptr,
-                                       nullptr, nullptr, comm.nprocs);
-    }
+  // The explicit graph borrows host swap lists in physical image order.
+  // Only lists that exclude NULL atoms require a projection.
+  deepmd_compat::InputNlist explicit_neighbors(LAMMPS* lmp,
+                                               const Graph& graph,
+                                               MPI_Comm* world) {
     const auto& nodes = graph.nodes;
+    if (!nodes.has_null_types) {
+      return BrickNeighborList::make<deepmd_compat::InputNlist>(
+          lmp->comm, lmp->error, world, nullptr);
+    }
+    auto* brick = dynamic_cast<CommKokkos*>(lmp->comm);
+    if (!brick) {
+      lmp->error->all(FLERR,
+                      "For a projected DeePMD graph, use comm_style brick "
+                      "with Kokkos enabled.");
+    }
     if (nodes.refreshed) {
       const auto plan = KokkosBrickPlan::read(*brick);
       host_rows.resize(snapshot(plan));
@@ -170,7 +165,7 @@ class CompactCanonicalHalo {
     return deepmd_compat::InputNlist(
         0, nullptr, nullptr, nullptr, static_cast<int>(host_lists.size()),
         sendnum.data(), recvnum.data(), firstrecv.data(), host_lists.data(),
-        sendproc.data(), recvproc.data(), world, comm.nprocs);
+        sendproc.data(), recvproc.data(), world, brick->nprocs);
   }
 
   size_t memory_usage() const {
@@ -402,7 +397,8 @@ class CanonicalHaloBindings {
     if (halo->d_required && graph.nodes.owned > 0) {
       interior_.emplace(halo->d_required, graph.nodes.owned);
     }
-    if (domain.collective && halo->collective && graph.fixed_extent && fixed) {
+    if (domain.fixed_storage && halo->collective && graph.fixed_extent &&
+        fixed) {
       epoch_.emplace(halo, halo->plan_generation);
     }
     if (domain.fold) {
@@ -444,260 +440,6 @@ class CanonicalHaloBindings {
   std::optional<deepmd::CanonicalForceFold> fold_;
   std::optional<deepmd::CanonicalRetry::Binding> retry_;
 #endif
-};
-
-// Reverse communication returns per-atom outputs to physical owners.
-// Kokkos brick swaps through MPI without device access stage only the
-// packed ghost values in pinned buffers. The disjoint indices within each
-// swap and the reverse swap order reproduce the host accumulation order.
-// Other communicators and device-aware swaps use LAMMPS reverse_comm.
-template <class DeviceType, class Buffer>
-class CompactCanonicalGhostFold {
-  using Value = std::remove_const_t<typename Buffer::t_dev::value_type>;
-
- public:
-  // Fold ``rows``, ``width`` values for every local and ghost atom in atom
-  // order on the host. Afterwards the rows of the local atoms hold their
-  // folded values.
-  template <class PairKokkos>
-  void fold(Comm* comm,
-            MPI_Comm world,
-            PairKokkos* pair,
-            std::vector<double>& rows,
-            const int width) {
-    reserve_rows(rows.size());
-    k_rows.modify_host();
-    std::copy(rows.begin(), rows.end(), k_rows.view_host().data());
-    k_rows.template sync<DeviceType>();
-    fold_rows(comm, world, pair, width);
-    k_rows.sync_host();
-    std::copy_n(k_rows.view_host().data(), rows.size(), rows.begin());
-  }
-
-  // The centroid tally is additive. A folded local domain already has
-  // one row per contributing owner. Extended domains map and fold all nine
-  // components on the device before staging only the owned rows.
-  template <class PairKokkos>
-  void tally_centroid(LAMMPS* lmp,
-                      PairKokkos* pair,
-                      const CanonicalNodesKokkos<DeviceType>& nodes,
-                      Kokkos::View<double*, DeviceType> values,
-                      double scale,
-                      double** tally) {
-    if (!nodes.extended) {
-      tally_local(nodes, values, scale, tally);
-      return;
-    }
-    const int local = lmp->atom->nlocal;
-    const int total = local + lmp->atom->nghost;
-    const auto model2loc = nodes.d_model2loc;
-    Kokkos::Array<int, 9> components;
-    std::copy_n(kModelVirial, 9, components.data());
-    reserve_rows(9 * static_cast<std::size_t>(total));
-    k_rows.clear_sync_state();
-    k_rows.template modify<DeviceType>();
-    auto rows = k_rows.template view<DeviceType>();
-    Kokkos::deep_copy(typename DeviceType::execution_space(), rows, 0.0);
-    Kokkos::parallel_for(
-        "compact_canonical:centroid",
-        Kokkos::RangePolicy<DeviceType>(0, nodes.total),
-        KOKKOS_LAMBDA(const int m) {
-          const int atom = model2loc(m);
-          for (int k = 0; k < 9; ++k) {
-            rows(9 * atom + k) = scale * values(9 * m + components[k]);
-          }
-        });
-    if (!dynamic_cast<CommKokkos*>(lmp->comm)) {
-      k_rows.sync_host();
-    }
-    fold_rows(lmp->comm, lmp->world, pair, 9);
-    auto host = k_rows.view_host();
-    if (k_rows.need_sync_host()) {
-      const auto owned = Kokkos::make_pair(0, 9 * local);
-      Kokkos::deep_copy(Kokkos::subview(host, owned),
-                        Kokkos::subview(rows, owned));
-    }
-    k_rows.clear_sync_state();
-    for (int i = 0; i < local; ++i) {
-      for (int k = 0; k < 9; ++k) {
-        tally[i][k] += host(9 * i + k);
-      }
-    }
-  }
-
-  // Whether the fold runs on rows rather than on the outputs of the pair.
-  bool folds_rows() const { return row_width > 0; }
-
-  // Pack and unpack the rows: on the host for a communication style other
-  // than the Kokkos brick communication, on the device otherwise.
-  int pack_rows(const int n, const int first, double* buf) const {
-    const auto h_rows = k_rows.view_host();
-    std::copy_n(h_rows.data() + static_cast<std::size_t>(first) * row_width,
-                static_cast<std::size_t>(n) * row_width, buf);
-    return n * row_width;
-  }
-  void unpack_rows(const int n, const int* list, const double* buf) {
-    k_rows.modify_host();
-    auto h_rows = k_rows.view_host();
-    for (int i = 0; i < n; ++i) {
-      for (int k = 0; k < row_width; ++k) {
-        h_rows(static_cast<std::size_t>(list[i]) * row_width + k) +=
-            buf[i * row_width + k];
-      }
-    }
-  }
-  int pack_rows(const int n, const int first, Buffer& buf) {
-    auto d_buf = buf.template view<DeviceType>();
-    auto d_rows = k_rows.template view<DeviceType>();
-    const int width = row_width;
-    Kokkos::parallel_for(
-        "compact_canonical:pack_rows", Kokkos::RangePolicy<DeviceType>(0, n),
-        KOKKOS_LAMBDA(const int i) {
-          for (int k = 0; k < width; ++k) {
-            d_buf(width * i + k) = d_rows(width * (first + i) + k);
-          }
-        });
-    return n * width;
-  }
-  void unpack_rows(const int n, DAT::tdual_int_1d list, Buffer& buf) {
-    k_rows.template modify<DeviceType>();
-    auto d_buf = buf.template view<DeviceType>();
-    auto d_list = list.template view<DeviceType>();
-    auto d_rows = k_rows.template view<DeviceType>();
-    const int width = row_width;
-    Kokkos::parallel_for(
-        "compact_canonical:unpack_rows", Kokkos::RangePolicy<DeviceType>(0, n),
-        KOKKOS_LAMBDA(const int i) {
-          const int j = d_list(i);
-          for (int k = 0; k < width; ++k) {
-            d_rows(width * j + k) += d_buf(width * i + k);
-          }
-        });
-  }
-
-  template <class PairKokkos>
-  void fold(Comm* comm, MPI_Comm world, PairKokkos* pair, const int size) {
-    // The condition under which CommKokkos::reverse_comm(Pair*) takes its
-    // host path for a pair whose reverse communication runs on the device;
-    // LAMMPS names the flag "classic" before its 10Sep2025 release.
-    auto* kokkos_comm = dynamic_cast<CommKokkos*>(comm);
-#if LAMMPS_VERSION_NUMBER < 20250910
-    const bool host_path =
-        kokkos_comm != nullptr && kokkos_comm->reverse_pair_comm_classic;
-#else
-    const bool host_path =
-        kokkos_comm != nullptr && kokkos_comm->reverse_pair_comm_legacy;
-#endif
-    if (!host_path) {
-      comm->reverse_comm(pair, size);
-      return;
-    }
-    const auto [nswap, sendnum, recvnum, sendproc, recvproc, firstrecv,
-                sendlists] = KokkosBrickPlan::read(*kokkos_comm);
-    int capacity = 0;
-    for (int iswap = 0; iswap < nswap; ++iswap) {
-      capacity =
-          std::max(capacity, size * std::max(sendnum[iswap], recvnum[iswap]));
-    }
-    reserve(capacity);
-    sendlists.sync_device();
-    const MPI_Datatype type =
-        std::is_same<Value, float>::value ? MPI_FLOAT : MPI_DOUBLE;
-    auto d_send = send.template view<DeviceType>();
-    auto d_recv = recv.template view<DeviceType>();
-    for (int iswap = nswap - 1; iswap >= 0; --iswap) {
-      const int nsend = pair->pack_reverse_comm_kokkos(recvnum[iswap],
-                                                       firstrecv[iswap], send);
-      auto sendlist = Kokkos::subview(sendlists, iswap, Kokkos::ALL);
-      if (sendproc[iswap] == comm->me) {
-        pair->unpack_reverse_comm_kokkos(sendnum[iswap], sendlist, send);
-        continue;
-      }
-      const int nrecv = size * sendnum[iswap];
-      // A copy between views without an execution space waits for the device
-      // before and after it, so the packed values are complete when sent and
-      // the received ones are on the device before they are added.
-      Kokkos::deep_copy(Kokkos::subview(h_send, Kokkos::make_pair(0, nsend)),
-                        Kokkos::subview(d_send, Kokkos::make_pair(0, nsend)));
-      MPI_Request request;
-      if (sendnum[iswap] > 0) {
-        MPI_Irecv(h_recv.data(), nrecv, type, sendproc[iswap], 0, world,
-                  &request);
-      }
-      if (recvnum[iswap] > 0) {
-        MPI_Send(h_send.data(), nsend, type, recvproc[iswap], 0, world);
-      }
-      if (sendnum[iswap] > 0) {
-        MPI_Wait(&request, MPI_STATUS_IGNORE);
-      }
-      Kokkos::deep_copy(Kokkos::subview(d_recv, Kokkos::make_pair(0, nrecv)),
-                        Kokkos::subview(h_recv, Kokkos::make_pair(0, nrecv)));
-      pair->unpack_reverse_comm_kokkos(sendnum[iswap], sendlist, recv);
-    }
-  }
-
-  size_t memory_usage() const {
-    return compact_dual_bytes(send) + compact_dual_bytes(recv) +
-           compact_dual_bytes(k_rows) + compact_view_bytes(h_send) +
-           compact_view_bytes(h_recv) + compact_view_bytes(h_local_virial);
-  }
-
- private:
-  void tally_local(const CanonicalNodesKokkos<DeviceType>& nodes,
-                   Kokkos::View<double*, DeviceType> values,
-                   double scale,
-                   double** tally) {
-    if (!nodes.owned) {
-      return;
-    }
-    const auto model2loc = nodes.k_model2loc.view_host();
-    const auto count = 9 * static_cast<std::size_t>(nodes.owned);
-    if (h_local_virial.extent(0) < count) {
-      h_local_virial =
-          decltype(h_local_virial)("compact_canonical:local_virial", count);
-    }
-    const auto rows = Kokkos::make_pair(std::size_t{0}, count);
-    auto host = Kokkos::subview(h_local_virial, rows);
-    Kokkos::deep_copy(host, Kokkos::subview(values, rows));
-    for (int m = 0; m < nodes.owned; ++m) {
-      const int i = nodes.has_null_types ? model2loc(m) : m;
-      add_model_virial(tally[i], host.data() + 9 * m, scale, 1., 9);
-    }
-  }
-
-  void reserve_rows(std::size_t count) {
-    if (k_rows.extent(0) < count) {
-      k_rows = DAT::tdual_double_1d("compact_canonical:fold_rows", count);
-    }
-  }
-
-  template <class PairKokkos>
-  void fold_rows(Comm* comm, MPI_Comm world, PairKokkos* pair, int width) {
-    row_width = width;
-    fold(comm, world, pair, width);
-    row_width = 0;
-  }
-
-  void reserve(const int capacity) {
-    if (static_cast<int>(send.extent(0)) >= capacity) {
-      return;
-    }
-    send = Buffer("compact_canonical:fold_send", capacity);
-    recv = Buffer("compact_canonical:fold_recv", capacity);
-    h_send = Kokkos::View<Value*, Kokkos::SharedHostPinnedSpace>(
-        "compact_canonical:fold_send_host", capacity);
-    h_recv = Kokkos::View<Value*, Kokkos::SharedHostPinnedSpace>(
-        "compact_canonical:fold_recv_host", capacity);
-  }
-
-  // The pair packs into and unpacks from the device views of the buffers;
-  // only the packed values of a swap are staged in the pinned host views.
-  Buffer send, recv;
-  Kokkos::View<Value*, Kokkos::SharedHostPinnedSpace> h_send, h_recv;
-  Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> h_local_virial;
-  // A nonzero row width selects the centroid or ensemble pack callbacks.
-  DAT::tdual_double_1d k_rows;
-  int row_width = 0;
 };
 
 }  // namespace LAMMPS_NS

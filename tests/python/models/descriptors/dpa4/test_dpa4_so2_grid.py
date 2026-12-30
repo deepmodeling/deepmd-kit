@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Unit tests for the DPA4 ``SO2Convolution`` cross-mode grid products."""
 
+from dataclasses import (
+    replace,
+)
+from typing import (
+    Any,
+)
+
 import numpy as np
 import pytest
 
@@ -17,7 +24,7 @@ NLOC = 5
 NNEI = 4
 
 
-def _build_conv(seed: int = 17, **overrides) -> tuple[DPSO2Conv, dict]:
+def _build_conv(**overrides: object) -> tuple[DPSO2Conv, dict]:
     kwargs = {
         "lmax": 3,
         "mmax": 1,
@@ -38,7 +45,7 @@ def _build_conv(seed: int = 17, **overrides) -> tuple[DPSO2Conv, dict]:
         "mlp_bias": False,
         "eps": 1e-7,
         "precision": "float64",
-        "seed": seed,
+        "seed": 17,
         "trainable": True,
     }
     kwargs.update(overrides)
@@ -58,9 +65,8 @@ def _build_edge_data(
     *,
     lmax: int,
     channels: int,
-    masked: bool = True,
 ) -> tuple[EdgeCache, np.ndarray, np.ndarray]:
-    """Build a padded dpmodel ``EdgeCache`` with optional masked slots."""
+    """Build a padded dpmodel ``EdgeCache`` with three masked slots."""
     n_edge = NLOC * NNEI
     dim_full = (lmax + 1) ** 2
     src = np.array(
@@ -69,10 +75,7 @@ def _build_edge_data(
     )
     dst = np.repeat(np.arange(NLOC, dtype=np.int64), NNEI)
     mask = np.ones(n_edge, dtype=np.float64)
-    if masked:
-        mask[3] = 0.0
-        mask[NNEI + 1] = 0.0
-        mask[-1] = 0.0
+    mask[[3, NNEI + 1, -1]] = 0.0
 
     edge_vec = rng.normal(size=(n_edge, 3))
     edge_vec /= np.linalg.norm(edge_vec, axis=-1, keepdims=True)
@@ -103,19 +106,15 @@ def _build_edge_data(
 @pytest.mark.parametrize(
     "overrides",
     [
-        pytest.param({"node_wise_s2": True, "lebedev_quadrature": True}, id="node-s2"),
+        pytest.param({"node_wise_s2": True}, id="node-s2"),
         pytest.param(
-            {"node_wise_so3": True, "lmax": 3, "mmax": 1, "lebedev_quadrature": False},
+            {"node_wise_so3": True, "lebedev_quadrature": False},
             id="node-so3",
         ),
-        pytest.param(
-            {"message_node_s2": True, "lebedev_quadrature": True}, id="msg-s2"
-        ),
+        pytest.param({"message_node_s2": True}, id="msg-s2"),
         pytest.param(
             {
                 "message_node_so3": True,
-                "lmax": 3,
-                "mmax": 1,
                 "lebedev_quadrature": False,
             },
             id="msg-so3",
@@ -124,8 +123,6 @@ def _build_edge_data(
             {
                 "node_wise_so3": True,
                 "message_node_so3": True,
-                "lmax": 3,
-                "mmax": 1,
                 "n_focus": 2,
                 "mixing_layers": 3,
                 "lebedev_quadrature": False,
@@ -136,8 +133,6 @@ def _build_edge_data(
             {
                 "message_node_so3": True,
                 "message_node_grid_mlp": True,
-                "lmax": 3,
-                "mmax": 1,
                 "lebedev_quadrature": False,
             },
             id="grid-mlp",
@@ -146,8 +141,6 @@ def _build_edge_data(
             {
                 "message_node_so3": True,
                 "message_node_grid_branch": 2,
-                "lmax": 3,
-                "mmax": 1,
                 "lebedev_quadrature": False,
             },
             id="grid-branch",
@@ -159,7 +152,7 @@ def test_so2_cross_grid_roundtrip_and_masked_inertness(overrides: dict) -> None:
     mod, kwargs = _build_conv(**overrides)
     rng = np.random.default_rng(2061)
     cache, radial, x = _build_edge_data(
-        rng, lmax=kwargs["lmax"], channels=kwargs["channels"], masked=True
+        rng, lmax=kwargs["lmax"], channels=kwargs["channels"]
     )
     out = np.asarray(mod.call(x, cache, radial))
     assert out.shape == x.shape
@@ -179,13 +172,114 @@ def test_so2_cross_grid_roundtrip_and_masked_inertness(overrides: dict) -> None:
     )
 
 
-def test_so2_no_grid_leaves_products_none() -> None:
-    """With all grid flags disabled, no cross-grid submodules are created."""
-    mod, kwargs = _build_conv()
-    assert mod.node_wise_grid_product is None
-    assert mod.message_node_grid_product is None
-    cache, radial, x = _build_edge_data(
-        np.random.default_rng(2062), lmax=kwargs["lmax"], channels=kwargs["channels"]
+def test_state_dict_retains_the_edge_quadrature() -> None:
+    """Loading a degree-four edge grid preserves its sampled product."""
+    import torch
+
+    from deepmd.execution.descriptors.dpa4_nn.grid_net import (
+        S2GridNet,
     )
-    out = np.asarray(mod.call(x, cache, radial))
-    assert out.shape == x.shape and np.all(np.isfinite(out))
+
+    options = {
+        "lmax": 4,
+        "mmax": 4,
+        "channels": 1,
+        "coefficient_layout": "m_major",
+        "layout": "fndc",
+        "mode": "self",
+        "op_type": "glu",
+        "precision": "float64",
+        "trainable": False,
+        "seed": 33,
+    }
+    grid = S2GridNet(**options).cpu()
+    sampled = S2GridNet(**options, grid_resolution_list=[12, 14]).cpu()
+    x = torch.zeros(1, 1, 25, 2, dtype=torch.float64)
+    x[0, 0, -1, :] = 1.0
+    expected = sampled(x)
+    assert (expected - grid(x)).abs().max() > 1e-3
+    grid.load_state_dict(sampled.state_dict())
+    torch.testing.assert_close(grid(x), expected)
+
+
+def _torch_edge_cache(cache: EdgeCache, dtype: Any) -> EdgeCache:
+    """Convert a NumPy standalone ``EdgeCache`` to PyTorch tensors."""
+    import torch
+
+    return EdgeCache(
+        src=torch.as_tensor(cache.src, dtype=torch.int64),
+        dst=torch.as_tensor(cache.dst, dtype=torch.int64),
+        edge_type_feat=torch.as_tensor(cache.edge_type_feat, dtype=dtype),
+        edge_vec=torch.as_tensor(cache.edge_vec, dtype=dtype),
+        edge_len=torch.as_tensor(cache.edge_len, dtype=dtype),
+        edge_rbf=torch.as_tensor(cache.edge_rbf, dtype=dtype),
+        edge_env=torch.as_tensor(cache.edge_env, dtype=dtype),
+        deg=torch.as_tensor(cache.deg, dtype=dtype),
+        inv_sqrt_deg=torch.as_tensor(cache.inv_sqrt_deg, dtype=dtype),
+        D_full=torch.as_tensor(cache.D_full, dtype=dtype),
+        Dt_full=torch.as_tensor(cache.Dt_full, dtype=dtype),
+        edge_mask=None if cache.edge_mask is None else torch.as_tensor(cache.edge_mask),
+    )
+
+
+@pytest.mark.parametrize(("n_atten_head", "mlp_bias"), [(0, True), (1, False)])
+def test_so2_explicit_mask_matches_folded_envelope(
+    n_atten_head: int, mlp_bias: bool
+) -> None:
+    """Explicit masks act once on ``edge_env`` in both envelope and attention paths."""
+    import torch
+
+    from deepmd.execution.descriptors.dpa4_nn.so2 import SO2Convolution as TorchSO2Conv
+
+    mod, kwargs = _build_conv(n_atten_head=n_atten_head, mlp_bias=mlp_bias)
+    rng = np.random.default_rng(2061)
+    cache, radial, x = _build_edge_data(
+        rng, lmax=kwargs["lmax"], channels=kwargs["channels"]
+    )
+    folded = replace(
+        cache,
+        edge_mask=None,
+        edge_env=cache.edge_env * cache.edge_mask[:, None],
+    )
+    bare = np.asarray(mod.call(x, cache, radial))
+    folded_bare = np.asarray(mod.call(x, folded, radial))
+    assert bare.shape == x.shape and np.isfinite(bare).all()
+    np.testing.assert_allclose(bare, folded_bare, rtol=0.0, atol=0.0)
+
+    perturbed = radial.copy()
+    perturbed[cache.edge_mask < 0.5] += 1.0
+    np.testing.assert_allclose(
+        np.asarray(mod.call(x, cache, perturbed)), bare, rtol=0.0, atol=0.0
+    )
+    np.testing.assert_allclose(
+        np.asarray(mod.call(x, folded, perturbed)), folded_bare, rtol=0.0, atol=0.0
+    )
+
+    # PyTorch autograd matches the folded envelope and zeroes masked slot gradients.
+    pt_conv = TorchSO2Conv.deserialize(mod.serialize()).eval()
+    tc = _torch_edge_cache(cache, torch.float64)
+    tc.edge_env.requires_grad_(True)
+    raw_env = torch.tensor(cache.edge_env, dtype=torch.float64, requires_grad=True)
+    tf = replace(
+        _torch_edge_cache(folded, torch.float64),
+        edge_env=raw_env
+        * torch.as_tensor(cache.edge_mask[:, None], dtype=torch.float64),
+    )
+    tx = torch.tensor(x, dtype=torch.float64, requires_grad=True)
+    tr = torch.tensor(radial, dtype=torch.float64, requires_grad=True)
+
+    out_m = pt_conv(tx, tc, tr)
+    torch.testing.assert_close(out_m, torch.as_tensor(bare), rtol=1e-12, atol=1e-14)
+    g_x_m, g_r_m, g_e_m = torch.autograd.grad(
+        out_m.square().sum(), (tx, tr, tc.edge_env)
+    )
+    out_f = pt_conv(tx, tf, tr)
+    g_x_f, g_r_f, g_e_f = torch.autograd.grad(out_f.square().sum(), (tx, tr, raw_env))
+    torch.testing.assert_close(out_m, out_f, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(g_x_m, g_x_f, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(g_r_m, g_r_f, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(g_e_m, g_e_f, rtol=0.0, atol=0.0)
+    masked = cache.edge_mask < 0.5
+    assert g_r_m[~masked].any() and g_e_m[~masked].any()
+    assert not g_r_m[masked].any()
+    assert not g_e_m[masked].any()

@@ -8,14 +8,17 @@ or to run molecular dynamics.
 Install DeePMD-kit
 ------------------
 
-Install a released wheel in a fresh Python environment.
+Use Python 3.13 or later with PyTorch 2.13.x or 2.14.x. For a released
+wheel, start with a fresh Python 3.13 environment. Pip installs the
+PyTorch version that matches the wheel.
 
 .. code-block:: bash
 
    python -m pip install --only-binary=deepmd-kit 'deepmd-kit>=4,<5'
    dp --version
 
-For a checkout, run ``python -m pip install .`` from the repository root.
+If no 4.x wheel matches your platform, check out the source and run
+``python -m pip install .`` from the repository root.
 See :doc:`installation <install/index>` for build requirements, GPU support
 and simulation software.
 
@@ -28,10 +31,18 @@ Start with a single-task energy checkpoint named ``model.pt`` and a
 .. code-block:: bash
 
    dp show model.pt type-map
+
+For NumPy data, every name in ``type_map.raw`` must appear in the model's
+type map. The order may differ. Without ``type_map.raw``, check that the
+nonnegative indices follow the model's element order. Read ``type.raw`` for
+fixed types or ``real_atom_types.npy`` in each set for mixed types.
+
+.. code-block:: bash
+
    dp test -m model.pt -s data -n 1
 
-Check the element order and the errors on the first frame. To assess
-accuracy, :doc:`test on independent structures <test/test>` that cover
+Check the errors on the first frame. To assess accuracy,
+:doc:`test on independent structures <test/test>` that cover
 the conditions of interest. For a :doc:`pretrained model <model/selection/pretrained>`
 with multiple tasks, :doc:`select the task <model/selection/inspect>` before
 evaluation.
@@ -42,20 +53,20 @@ Train from reference data
 Try the packaged example in a writable directory where ``water/`` does
 not exist. It runs offline.
 
-.. code-block:: bash
+.. include:: ../examples/quickstart/README.md
+   :parser: myst
+   :start-after: <!-- water-get -->
+   :end-before: <!-- /water-get -->
 
-   dp skills example water
-   cd water
-   export DEVICE=cpu
-   dp train quickstart/dpa4c.json
-   dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
+.. include:: ../examples/quickstart/README.md
+   :parser: myst
+   :start-after: <!-- water-train -->
+   :end-before: <!-- /water-train -->
 
-DPA4C Nano writes ``model.ckpt-2.pt`` after two steps. On a CPU,
-expect about 0.29 eV per atom for the energy error and 0.89 eV/Å for
-the root mean square error in force components. This frame belongs to
-the training set.
-The :doc:`water tutorial <getting-started/quick_start>` continues with
-restart, export and a comparison of predictions on the same structure.
+Check for ``model.ckpt-1.pt`` and ``model.ckpt-2.pt`` after the two DPA4C
+Nano updates. Stay in ``water/`` to :ref:`repeat step 2 <water-restart>`,
+:ref:`check the first frame <water-rmse>` and compare predictions before
+and after export. Both frames belong to the training set.
 
 Plan a calculation
 ------------------
@@ -90,6 +101,13 @@ Plan a calculation
 See the :doc:`model guide <model/index>` for magnetic systems, long-range
 interactions, electronic properties and tensor observables. Follow the
 :doc:`citation guide <credits>` when reporting your results.
+
+Set up a checkout and contribute
+--------------------------------
+
+Read the :download:`contributing guide <../CONTRIBUTING.md>` for this
+version to prepare a development environment, test changes and submit
+a pull request. Follow its repository links from the root of your checkout.
 
 .. toctree::
    :maxdepth: 2

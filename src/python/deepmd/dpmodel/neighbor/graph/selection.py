@@ -28,9 +28,6 @@ from deepmd.dpmodel.precision import (
 from .csr import (
     masked_endpoint_csr,
 )
-from .graph import (
-    frame_id_from_n_node,
-)
 from .pairs import (
     expand_ranges,
 )
@@ -80,6 +77,73 @@ def nearest_neighbors(dst: Array, distance: Array, n_nodes: int, limit: int) -> 
     return xp_take_rows(order, xp.nonzero(rank < limit)[0])
 
 
+def requires_candidate_ranking(
+    max_candidates: int,
+    sel: Sequence[int],
+    *,
+    mixed_types: bool = True,
+    require_order: bool = False,
+) -> bool:
+    """Whether candidate rows must be distance-ranked before selection.
+
+    Ranking is required when row order is observable (for example, child prefix
+    slices or hole-preserving pair exclusions), when species quotas apply, or
+    when any center exceeds the mixed limit.
+    """
+    return require_order or not mixed_types or len(sel) > 1 or max_candidates > sum(sel)
+
+
+def _tie_break_order(
+    edges: Array,
+    group: Array,
+    owners: Array,
+    shifts: Array | None,
+) -> Array:
+    """Order tied edges within each group by lattice shell, shift and owner.
+
+    The order matches dense image extension: non-decreasing squared integer
+    shell ``sx^2 + sy^2 + sz^2``, lexicographic lattice shift ``(sx, sy, sz)``,
+    and ascending owner index. Compact keys pack into a single non-negative
+    64-bit integer when every field fits; wider inputs use chained stable sorts.
+    """
+    xp = array_api_compat.array_namespace(edges)
+    if not edges.shape[0]:
+        return xp.empty((0,), dtype=xp.int64, device=array_api_compat.device(edges))
+    owner = xp.astype(xp_take_rows(owners, edges), xp.int64, copy=False)
+    if shifts is None:
+        if bool(
+            (group[-1] < (1 << 18)) & (xp.min(owner) >= 0) & (xp.max(owner) < (1 << 44))
+        ):
+            return xp.argsort((group << 44) | owner, stable=True)
+        order = xp.argsort(owner, stable=True)
+        return xp_take_rows(order, xp.argsort(xp_take_rows(group, order), stable=True))
+    cell = xp.astype(xp_take_rows(shifts, edges), xp.int64, copy=False)
+    shell = cell[:, 0] * cell[:, 0] + cell[:, 1] * cell[:, 1] + cell[:, 2] * cell[:, 2]
+    if bool(
+        (group[-1] < (1 << 18))
+        & (xp.min(owner) >= 0)
+        & (xp.max(owner) < (1 << 24))
+        & xp.all((cell >= -7) & (cell <= 7))
+    ):
+        # Packed bits (62 used, non-negative int64):
+        # [44..61] group < 2^18, [36..43] shell <= 147,
+        # [32..35] sx+7, [28..31] sy+7, [24..27] sz+7, [0..23] owner < 2^24.
+        key = (
+            (group << 44)
+            | (shell << 36)
+            | ((cell[:, 0] + 7) << 32)
+            | ((cell[:, 1] + 7) << 28)
+            | ((cell[:, 2] + 7) << 24)
+            | owner
+        )
+        return xp.argsort(key, stable=True)
+    keys = (owner, cell[:, 2], cell[:, 1], cell[:, 0], shell, group)
+    order = xp.argsort(keys[0], stable=True)
+    for key in keys[1:]:
+        order = xp_take_rows(order, xp.argsort(xp_take_rows(key, order), stable=True))
+    return order
+
+
 def rank_candidate_rows(
     distance: Array,
     counts: Array,
@@ -87,11 +151,15 @@ def rank_candidate_rows(
     rcut: float,
     *,
     width: int | None = None,
+    owners: Array,
+    shifts: Array | None = None,
 ) -> tuple[Array, Array]:
-    """Rank candidates using the native NumPy or PyTorch row sort.
+    """Rank candidates per center and resolve distance ties before truncation.
 
-    Ties in an unstable sort depend on the candidate width, including empty
-    columns. Each block pads only scalar keys and retains this width.
+    Resolve ties within a row by lattice shell ``sx^2 + sy^2 + sz^2``,
+    lexicographic shift ``(sx, sy, sz)``, and ascending owner index. This
+    order is independent of provider candidate order and row width, and
+    resolves ties crossing ``limit`` before truncation.
 
     Parameters
     ----------
@@ -107,6 +175,13 @@ def rank_candidate_rows(
     width
         Original candidate width. Defaults to the largest count. Supplying
         the width avoids reading the maximum back from the device.
+    owners
+        Local or flat owner indices with shape (E,) for canonical
+        tie resolution. All neighbors of a center share the same frame offset,
+        so flat and frame-local indices induce the same tie order.
+    shifts
+        Optional integer lattice shifts with shape (E, 3) for periodic tie
+        resolution.
 
     Returns
     -------
@@ -132,6 +207,8 @@ def rank_candidate_rows(
     # Limit each sort to 2 MiB of FP64 keys or a single row.
     rows_per_tile = max(1, (1 << 18) // width)
     edges, slots = [], []
+    kept = min(limit, width)
+    false = xp.zeros((1,), dtype=xp.bool, device=device)
     for begin in range(0, counts.shape[0], rows_per_tile):
         rows = slice(begin, begin + rows_per_tile)
         if windows is None:
@@ -139,9 +216,46 @@ def rank_candidate_rows(
         else:
             block = xp_take_rows(windows, starts[rows])
         block[columns >= counts[rows, None]] = xp.inf
-        order = xp.argsort(block, axis=-1, stable=False)[:, :limit]
-        row, rank = xp.nonzero(xp_take_along_axis(block, order, 1) <= rcut)
-        edges.append(starts[rows][row] + order[row, rank])
+        order = xp.argsort(block, axis=-1, stable=False)
+        sorted_dist = xp_take_along_axis(block, order, 1)
+        within = sorted_dist <= rcut
+        # Include one candidate beyond the cap to detect a tie across it.
+        stop = min(limit + 1, width)
+        has_tie = stop > 1 and xp.any(
+            (sorted_dist[:, 1:stop] == sorted_dist[:, : stop - 1]) & within[:, 1:stop]
+        )
+        if not has_tie:
+            row, rank = xp.nonzero(within[:, :kept])
+            edges.append(starts[rows][row] + order[row, rank])
+            slots.append(rank)
+            continue
+        # Keep every active candidate up to the last retained distance so ties
+        # crossing the limit boundary are resolved before truncation.
+        mask = (
+            within & (sorted_dist <= sorted_dist[:, limit - 1 : limit])
+            if width > limit
+            else within
+        )
+        row, rank = xp.nonzero(mask)
+        tile_edges = starts[rows][row] + order[row, rank]
+        lengths = sorted_dist[row, rank]
+        equal = (rank[1:] != 0) & (lengths[1:] == lengths[:-1])
+        # A new row or distance starts a tie group; extend the mask to include
+        # the leading edge of every tied run.
+        tied = xp.concat((false, equal))
+        group = xp.cumulative_sum(xp.astype(~tied, xp.int64))
+        tied = tied | xp.concat((equal, false))
+        (tied_pos,) = xp.nonzero(tied)
+        tied_edges = xp_take_rows(tile_edges, tied_pos)
+        perm = _tie_break_order(
+            tied_edges, xp_take_rows(group, tied_pos), owners, shifts
+        )
+        tile_edges[tied_pos] = xp_take_rows(tied_edges, perm)
+        if width > limit:
+            (keep,) = xp.nonzero(rank < limit)
+            tile_edges = xp_take_rows(tile_edges, keep)
+            rank = xp_take_rows(rank, keep)
+        edges.append(tile_edges)
         slots.append(rank)
     return xp.concat(edges), xp.concat(slots)
 
@@ -197,27 +311,48 @@ def mixed_slots(
     dst, valid, keep, order = _center_order(graph, keep)
     occupied = valid if keep is None else valid & xp.astype(keep, xp.bool, copy=False)
     edges = xp.nonzero(occupied)[0]
-    centers = xp_take_rows(dst, edges)
-    rows = _row_ptr(centers, n_nodes)
-
+    # An identity CSR covers the active prefix even when padding points
+    # back to row zero. Without a CSR, ranked rows include their holes.
+    rows = graph.destination_row_ptr if graph.destination_sorted else None
+    if rows is None:
+        rows = _row_ptr(dst, n_nodes)
+    # Each boundary maps to the number of occupied edges preceding it.
+    occupied_rows = xp.searchsorted(edges, rows)
     if preserve_holes or (
         graph.selection is not None and graph.selection.preserve_holes
     ):
-        position, starts = edges, _row_ptr(dst, n_nodes)
+        position, starts = edges, rows
     elif keep is not None:
-        prefix, starts = _masked_positions(valid, _row_ptr(dst, n_nodes))
+        prefix, starts = _masked_positions(valid, rows)
         position = xp_take_rows(prefix, edges)
     else:
-        position, starts = xp_index_iota(edges), rows
-    slot = position - xp_take_rows(starts, centers)
+        position, starts = xp_index_iota(edges), occupied_rows
+    # Gather each center's offset before compacting. The number of vacant
+    # rows must be known before allocating the combined center array.
+    offsets = xp_take_rows(starts, dst)
+    slot = position - xp_take_rows(offsets, edges)
     if order is not None:
         edges = xp_take_rows(order, edges)
-    return TypeSlots(edges, slot, rows[1:] - rows[:-1])
+    return TypeSlots(edges, slot, occupied_rows[1:] - occupied_rows[:-1])
 
 
 def needs_ranked_view(child: Any) -> bool:
     """Whether a child of a selected model consumes local neighbor rows."""
     return not child.requires_complete_frames() or child.uses_neighbor_slots
+
+
+def supports_ranked_graph(children: Iterable[Any]) -> bool:
+    """Require at least one local component and ranked support in every such component."""
+    local = [child for child in children if needs_ranked_view(child)]
+    return bool(local) and all(child.supports_ranked_graph() for child in local)
+
+
+def ranked_edge_precision(children: Iterable[Any]) -> str | None:
+    """Share one local edge precision or retain endpoints for mixed precisions."""
+    precisions = {
+        child.ranked_edge_precision() for child in children if needs_ranked_view(child)
+    }
+    return precisions.pop() if len(precisions) == 1 else None
 
 
 def ordered_edge_view(graph: NeighborGraph, ids: Array) -> NeighborGraph:
@@ -393,25 +528,18 @@ def subslots(graph: NeighborGraph, slots: TypeSlots, keep: Array) -> TypeSlots:
     return TypeSlots(edges, xp_take_rows(slots.slot, ids), rows[1:] - rows[:-1])
 
 
-def vacant_neighbor_types(graph: NeighborGraph, atype: Array, dst: Array) -> Array:
-    """Return the embedding type of each vacant mixed slot.
+def vacant_neighbor_types(graph: NeighborGraph, atype: Array, count: int) -> Array:
+    """Return type indices for vacant rows, independent of atom order.
 
-    Query neighborhoods use the reserved query type for every center,
-    including atoms whose features propagate to queries. Atomic neighborhoods
-    read column zero of the center's own frame. Molecular packing removes
-    padding, but a padded first column still supplies type zero.
+    Atomic neighborhoods use the padding row of the type embedding.
+    Query neighborhoods override the padding index with their reserved
+    query type, including at centers whose features propagate to queries.
     """
     xp = array_api_compat.array_namespace(atype)
-    if graph.selection is not None and graph.selection.vacant_type is not None:
-        return xp.full_like(dst, graph.selection.vacant_type, dtype=atype.dtype)
-    nodes = graph.n_node
-    frame = frame_id_from_n_node(nodes, n_total=atype.shape[0])
-    frame = xp_take_rows(frame, dst)
-    first = xp_take_rows(atype, xp_take_rows(xp.cumulative_sum(nodes) - nodes, frame))
-    if graph.token_mask is not None:
-        valid = xp_take_rows(graph.token_mask[:, 1], frame)
-        first = xp.where(valid, first, xp.zeros_like(first))
-    return first
+    index = graph.selection.vacant_type if graph.selection is not None else -1
+    return xp.full(
+        (count,), index, dtype=atype.dtype, device=array_api_compat.device(atype)
+    )
 
 
 def _vacant_intervals(

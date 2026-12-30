@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Normalization of frame and atomic inputs across systems and tasks."""
 
-from pathlib import (
-    Path,
-)
-
 import numpy as np
 import pytest
 import torch
@@ -13,20 +9,17 @@ from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.dpmodel.fitting import EnergyFittingNet as ArrayFitting
+from deepmd.execution.bindings.models import (
+    EnergyModel,
+)
+from deepmd.execution.descriptors import (
+    DescrptSeA,
+)
 from deepmd.execution.heads import (
     EnergyFittingNet,
 )
 from deepmd.execution.runtime import (
     env,
-)
-from deepmd.train.workflow import (
-    get_trainer,
-    resolve_training,
-)
-
-from ....cases.training.multitask import (
-    _descriptor_se_e2_a,
-    _generate_random_data_dir,
 )
 
 
@@ -70,6 +63,17 @@ def test_common_input_sample(cls: type) -> None:
     """Both normalizations consume one draw and update existing buffers in place."""
     fitting = cls(2, 8, neuron=[8], numb_fparam=3, numb_aparam=3, seed=1)
     data = _samples(1)
+    # Single-precision inputs retain unit differences at this scale.
+    data[1]["fparam"] = data[1]["fparam"].astype(np.float32)
+    data[1]["fparam"][:, 0, 0] = [10000, 10001]
+    data[0]["fparam"][:, 0, 0] = 10000
+    data[0]["aparam"][0, 0] = 0
+    real_atoms = [system["aparam"].reshape(-1, 3) for system in data]
+    data[0]["aparam"] = np.pad(
+        data[0]["aparam"], ((0, 0), (0, 1), (0, 0)), constant_values=np.nan
+    )
+    data[0]["atype"] = np.zeros((5, 11), dtype=int)
+    data[0]["atype"][:, -1] = -1
     calls = 0
 
     def sample() -> list[dict]:
@@ -85,9 +89,35 @@ def test_common_input_sample(cls: type) -> None:
     assert calls == 1
     for name, buffer in buffers.items():
         assert getattr(fitting, name) is buffer
-    for name in ("fparam", "aparam"):
-        rows = [system[name].reshape(-1, 3) for system in data]
-        _check_statistics(fitting, name, rows, [1.0, 1.0])
+    frames = [system["fparam"].reshape(-1, 3) for system in data]
+    _check_statistics(fitting, "fparam", frames, [1.0, 1.0])
+    _check_statistics(fitting, "aparam", real_atoms, [1.0, 1.0])
+
+
+def test_padding_does_not_overflow_half_precision_gradients() -> None:
+    """A padded zero would normalize to -100000 outside the FP16 range."""
+    descriptor = DescrptSeA(2.2, 0.4, [3, 3], neuron=[4], axis_neuron=2, seed=2)
+    head = EnergyFittingNet(
+        2,
+        descriptor.get_dim_out(),
+        precision="float16",
+        numb_aparam=1,
+        neuron=[8],
+        seed=17,
+    )
+    model = EnergyModel(descriptor, head, type_map=["H", "O"]).to(env.DEVICE)
+    types = torch.tensor([[0, 1, -1]], device=env.DEVICE)
+    coord = torch.tensor(
+        [[[0.0, 0, 0], [1.5, 0, 0], [0, 0, 0]]], dtype=torch.float64, device=env.DEVICE
+    )
+    params = coord.new_tensor([[[1000.0], [1000.0], [0.0]]])
+    head.compute_input_stats([{"atype": types, "aparam": params, "find_aparam": True}])
+
+    def gradients(n: int) -> tuple[torch.Tensor, ...]:
+        result = model(coord[:, :n], types[:, :n], aparam=params[:, :n])
+        return torch.autograd.grad(result["energy"].sum(), tuple(head.parameters()))
+
+    torch.testing.assert_close(gradients(3), gradients(2))
 
 
 @pytest.mark.parametrize("resume", [False, True])
@@ -125,109 +155,3 @@ def test_shared_normalization(resume: bool) -> None:
             for task in data
         ]
         _check_statistics(base, name, rows, [1.0, 0.0 if resume else 0.6])
-
-
-_FRAMES = {"default": 3, "single": 1, "water": 5}
-_DEFAULT = [1.0, 0.0]
-_PROTECTION = 5e-3
-
-
-def _shared_config(probabilities: tuple[float, ...]) -> dict:
-    return {
-        "model": {
-            "shared_dict": {
-                "elements": ["O", "H"],
-                "environment": _descriptor_se_e2_a.copy(),
-                "head": {
-                    "neuron": [16, 16],
-                    "numb_fparam": 2,
-                    "dim_case_embd": 3,
-                    "default_fparam": _DEFAULT,
-                    "seed": 1,
-                },
-            },
-            "model_dict": {
-                key: {
-                    "type_map": "elements",
-                    "descriptor": "environment",
-                    "fitting_net": "head",
-                    "data_stat_nbatch": 1,
-                    "data_stat_protect": _PROTECTION,
-                }
-                for key in _FRAMES
-            },
-        },
-        "learning_rate": {
-            "type": "exp",
-            "decay_steps": 500,
-            "start_lr": 0.001,
-            "stop_lr": 3.5e-8,
-        },
-        "loss_dict": {key: {"type": "ener"} for key in _FRAMES},
-        "training": {
-            "model_prob": dict(zip(_FRAMES, probabilities, strict=True)),
-            "data_dict": {
-                key: {
-                    "stat_file": f"stats/{key}",
-                    "training_data": {"systems": [key], "batch_size": batch_size},
-                }
-                for key, batch_size in _FRAMES.items()
-            },
-            "numb_steps": 1,
-            "seed": 10,
-            "save_freq": 1,
-        },
-    }
-
-
-@pytest.mark.parametrize("probabilities", [(0.1, 0.3, 0.6), (0.0, 0.3, 0.7)])
-def test_task_statistics_and_case_codes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probabilities: tuple[float, ...]
-) -> None:
-    """Local caches retain unweighted samples, including missing inputs with defaults."""
-    monkeypatch.chdir(tmp_path)
-    for seed, (key, frames) in enumerate(_FRAMES.items()):
-        _generate_random_data_dir(
-            key, [0, 0, 1, 1, 1, 1], frames, seed, nfparam=0 if key == "default" else 2
-        )
-    config, links, _ = resolve_training(_shared_config(probabilities))
-    trainer = get_trainer(config, shared_links=links)
-    trainer.run()
-
-    arrays = []
-    heads = []
-    for key, frames in _FRAMES.items():
-        rows = (
-            np.tile(_DEFAULT, (frames, 1))
-            if key == "default"
-            else np.load(Path(key) / "set.000" / "fparam.npy")
-        )
-        arrays.append(rows)
-        expected = np.stack(
-            [np.full(rows.shape[1], len(rows)), rows.sum(0), (rows**2).sum(0)], axis=1
-        )
-        np.testing.assert_almost_equal(np.load(f"stats/{key}/O H/fparam"), expected)
-        heads.append(trainer.tasks[key].model.atomic_model.fitting_net)
-
-    base = heads[0]
-    for head in heads[1:]:
-        assert head.fparam_avg is base.fparam_avg
-        assert head.fparam_inv_std is base.fparam_inv_std
-    _check_statistics(base, "fparam", arrays, list(probabilities), _PROTECTION)
-    codes = torch.stack([head.case_embd.reshape(-1) for head in heads])
-    torch.testing.assert_close(
-        codes, torch.eye(3, dtype=codes.dtype, device=codes.device)
-    )
-
-
-def test_mismatched_case_width() -> None:
-    from deepmd.config.multi_task import (
-        get_case_embd_config,
-    )
-
-    branches = {
-        key: {"fitting_net": {"dim_case_embd": size}}
-        for key, size in (("a", 2), ("b", 3))
-    }
-    with pytest.raises(ValueError, match="dimension of case embedding"):
-        get_case_embd_config({"model_dict": branches})

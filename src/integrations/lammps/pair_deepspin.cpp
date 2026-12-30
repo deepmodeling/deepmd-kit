@@ -69,8 +69,8 @@ void PairDeepSpin::init_style() {
   if (!atom->sp_flag) {
     error->all(
         FLERR,
-        "Pair style 'deepspin' only supports spin atoms, please use pair style "
-        "'deepmd' instead.");
+        "deepspin requires spin attributes. Use atom_style spin for a spin "
+        "model or pair_style deepmd for a nonmagnetic model.");
   }
   // Reserve rounding room for rotations at fixed moment magnitude.
   offset_limit = max_virtual_offset() * (1. + std::sqrt(DBL_EPSILON));

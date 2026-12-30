@@ -9,12 +9,11 @@ transfer. A frozen archive already represents a single task. If its
 training definition or network weights are missing, obtain the original
 checkpoint.
 
-| Command choice                                 | How to set up `model` in the target                                                                                                                                                                               |
-| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--finetune source.pt --use-pretrain-script`   | For an ordinary potential, supply `type_map` and use empty `descriptor` and `fitting_net` objects to inherit those networks. A transferred fitting also brings its recorded `long_range` settings.                |
-| `--finetune source.pt`                         | Supply the complete compatible architecture. Check cutoffs, feature widths, layer counts, activations and conditioning. Equal weight shapes alone do not ensure equal physics.                                    |
-| Add `--task RANDOM`                            | Supply the new fitting and corresponding loss. A conventional fitting starts fresh. With script inheritance only the descriptor comes from the source. For a multi-task source this selects the first descriptor. |
-| `--init-model source.pt --use-pretrain-script` | Take the complete recorded model definition. Use matching tasks, labels and element order.                                                                                                                        |
+| Command choice                                 | How to set up `model` in the target                                                                                                                                                                |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--finetune source.pt --use-pretrain-script`   | For an ordinary potential, supply `type_map` and use empty `descriptor` and `fitting_net` objects to inherit those networks. A transferred fitting also brings its recorded `long_range` settings. |
+| `--finetune source.pt`                         | Supply the complete compatible architecture. Check cutoffs, feature widths, layer counts, activations and conditioning. Equal weight shapes alone do not ensure equal physics.                     |
+| `--init-model source.pt --use-pretrain-script` | Take the complete recorded model definition. Use matching tasks, labels and element order.                                                                                                         |
 
 For fine-tuning, specify model-level choices in the target, including the
 model type, atomic exclusions, spin, bridging and reference energies. Use
@@ -30,12 +29,6 @@ components and keep corresponding learned parts in the same positions.
   `fitting_net.atom_ener` entries in target order. If a subset removes
   every prescribed value, supply the intended list explicitly or choose
   `[]` to disable subtraction at the zero descriptor.
-- A transferred energy head normally fits per-element bias corrections
-  to the difference between target labels and predictions. A fresh
-  fitting estimates biases directly from target labels. Fixed reference
-  energies require separate treatment. A dataset with only H₂O can
-  constrain the combination of one O and two H offsets, so it cannot
-  establish two independent atomic energies.
 - Keep data, loss, optimizer and schedule in the target input. Replace
   `training.training_data.systems` and add `training.validation_data` with
   its own `systems` and `batch_size`. Use nonzero loss weights for the
@@ -45,24 +38,76 @@ components and keep corresponding learned parts in the same positions.
   in validation error while training error falls favors an earlier checkpoint.
   For a complete input, see `dp skills read deepmd-train references/own-data.md`.
 
+## Select the source head and energy bias
+
+For a multi-task source, list names and aliases with
+`dp show source.pt model-branch --json`.
+For one target, `--task NAME` takes precedence over `model.finetune_head`.
+For a target with `model.model_dict`, omit `--task` and select the
+source separately in each branch with `finetune_head`. An explicit
+selection accepts a source task name or alias. A single-task source
+provides `Default` and can also be selected by its recorded `model.task`.
+
+The table describes each target before sharing. For an independent
+random head give the task its own `fitting_net` object. If it shares a
+fitting network or descriptor with an inherited task, the inherited task
+can supply those weights. Check the task code and bias separately.
+
+| Target     | Selection                                               | Ordinary energy head and bias                                                                  |
+| ---------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Single     | Name or alias, or no selection for a single-task source | Reuse the selected head and fit a bias correction to the target residuals.                     |
+| Single     | No selection for a multi-task source                    | Use the first descriptor and a fresh fitting, even if there is a `Default` task.               |
+| Multi-task | Omit `finetune_head` for a matching source task name    | Transfer the matching head and retain its bias. An alias alone does not count as a name match. |
+| Multi-task | Specify a name or alias, even for a matching task       | Transfer the selected head and fit a bias correction.                                          |
+| Multi-task | Omit `finetune_head` for an unmatched task              | Use the first descriptor and a fresh fitting.                                                  |
+| Either     | Select `RANDOM`                                         | Use the first descriptor and a fresh fitting.                                                  |
+
+For a fresh fitting, supply the fitting settings and loss. Training
+estimates its biases directly from target labels. With
+`--use-pretrain-script` only the descriptor settings carry over for a
+fresh ordinary fitting. To request this explicitly, use `--task RANDOM`
+for one target or `"finetune_head": "RANDOM"` in a target branch.
+Reserve `RANDOM` for this selection policy.
+Expert fittings retain shared weights even with `RANDOM`. Converting
+a spin-free model to native spin recalibrates the bias even for a
+matching task. See `dp skills read deepmd-finetune references/dpa4.md`.
+
+Check the selected branch and bias changes in the log and the resolved
+networks in `out.json`. With only frame energy labels, H₂O constrains the sum of
+one O and two H offsets. It cannot establish two independent atomic
+energies. For fixed reference energies, see
+`dp skills read deepmd-model references/reference-energies.md`.
+
 ## Correct an energy offset without training
 
 For an ordinary energy potential with a consistent force field and an
 energy offset that scales with composition, first check label units and
-reference conventions. To calibrate the offset from training systems,
-write a separate checkpoint. Run this small example in `water/finetune`.
+reference conventions. Fit offsets from labeled NPY systems
+or HDF5 groups. For LMDB data, supply the calibration frames in one of
+those formats or use `--bias-value` for per-element values. Write a
+separate checkpoint. Run this small example in `water/finetune`.
 
 ```bash
 dp change-bias ../model.ckpt-2.pt -s datasets/water/tiny -o calibrated.pt
 dp test -m calibrated.pt -s datasets/water/tiny -n 0
 ```
 
-The default `--mode change` fits residuals. `--mode set` estimates biases
-from labels directly. With `--bias-value`, supply a value in eV for
-every type in model order. Select `--task NAME` for a multi-task
-checkpoint. Verify the offsets on independent compositions and check
-that a constant per-element correction leaves forces unchanged. If the
-error depends on geometry, recalibrating constants alone cannot fix it.
+For a multi-task checkpoint select `--task NAME`. With only total energy
+labels, choose the calibration according to the target.
+
+- The default `--mode change` fits constant offsets to residuals and
+  preserves input normalization and forces.
+- `--mode set` fits absolute biases to labels, ignoring `preset_out_bias`.
+  It recomputes input statistics, which can change energies and forces
+  for models using frame or atomic parameters.
+- For known offsets, supply one value in eV per type in model order
+  with `--bias-value`. This leaves input statistics unchanged.
+
+When `atom_ener.npy` supplies observations for a type, their mean
+overrides its frame fit. `change` adds the mean atomic residual to the
+stored bias and `set` replaces the bias with the mean atomic label.
+Check energies and forces on independent compositions after calibration.
+For long-range models see `dp skills read deepmd-interactions references/long-range.md`.
 
 ## Verify a frozen descriptor after an element permutation
 
@@ -127,14 +172,14 @@ trainable descriptor can legitimately change after an update.
 
 ## Recover the fine-tuned run
 
-Restart from a numbered **target** checkpoint with its own training input.
-Use the same schedule, task order, sharing, trainability, type maps,
-exclusions, data and sampling setup. `numb_steps` is the total step limit.
-For an inherited single-task setup with empty network objects, restart
-with the resolved target input from `out.json`. Use a different output
-name such as `-o resumed.json` to preserve it. Multi-task inputs must
-also retain the original sharing references.
-The water quickstart input already reconstructs the first transfer.
+Use a numbered **target** checkpoint. Choose the matching restart
+input as described in `dp skills read deepmd-train references/restart.md`.
+
+From `water/finetune`, replay step 2 of the first transfer with type
+order O, H. The quickstart input reproduces its architecture. The
+frozen-descriptor example uses type order H, O and has its own input
+(`head.out.json`) and checkpoint (`head/model.ckpt-1.pt`). The comparison
+below checks only the O, H transfer.
 
 ```bash
 mkdir replay
@@ -169,9 +214,5 @@ PY
 ```
 
 For this deterministic CPU example expect agreement to numerical precision
-in eV, eV/Å and eV respectively. If an older checkpoint lacks random or
-sampling state, the next batch can differ. Weights alone, including a
-weights-only exponential moving average, cannot restore the optimizer.
-Use `--init-model` for a fresh run or obtain a full checkpoint to continue.
-See `dp skills read deepmd-train references/restart.md` for data progress
+in eV, eV/Å and eV respectively. See the restart guide for data progress
 and checkpoint retention.

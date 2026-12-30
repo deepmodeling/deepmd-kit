@@ -18,7 +18,7 @@ from deepmd.execution.neighbor.csr import (
 )
 
 
-def _canonical_inputs() -> tuple[torch.Tensor, ...]:
+def _canonical_inputs() -> dict[str, torch.Tensor]:
     edge_index = torch.tensor(
         [[1, 2, 0, 0], [0, 0, 1, 0]],
         dtype=torch.int64,
@@ -40,22 +40,28 @@ def _canonical_inputs() -> tuple[torch.Tensor, ...]:
         n_nodes=3,
         canonicalize=True,
     )
-    return (
-        edge_index,
-        edge_mask,
-        destination_order,
-        destination_row_ptr,
-        source_order,
-        source_row_ptr,
-    )
+    return {
+        "edge_index": edge_index,
+        "edge_mask": edge_mask,
+        "destination_order": destination_order,
+        "destination_row_ptr": destination_row_ptr,
+        "source_order": source_order,
+        "source_row_ptr": source_row_ptr,
+    }
 
 
-def test_accepts_canonical_csr() -> None:
-    validate_graph_csr_for_export(
-        *_canonical_inputs(),
-        node_count=3,
-        destination_sorted=True,
-    )
+def test_csr_rows_exclude_padding() -> None:
+    inputs = _canonical_inputs()
+    validate_graph_csr_for_export(**inputs, node_count=3, destination_sorted=True)
+    # A masked suffix names a valid endpoint, but neither CSR includes it.
+    inputs["edge_index"][:, -1] = 2
+    for name in ("destination_row_ptr", "source_row_ptr"):
+        rows = inputs[name].clone()
+        rows[-1] += 1
+        with pytest.raises(ValueError, match="same slots"):
+            validate_graph_csr_for_export(
+                **{**inputs, name: rows}, node_count=3, destination_sorted=True
+            )
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
@@ -91,50 +97,14 @@ def test_permutation_csr_keeps_dynamic_extents(dtype: torch.dtype) -> None:
 
 
 def test_rejects_nonidentity_canonical_order() -> None:
-    (
-        edge_index,
-        edge_mask,
-        destination_order,
-        destination_row_ptr,
-        source_order,
-        source_row_ptr,
-    ) = _canonical_inputs()
-    destination_order = destination_order.clone()
-    destination_order[:2] = torch.tensor([1, 0], dtype=torch.int64)
-
+    inputs = _canonical_inputs()
+    inputs["destination_order"][:2] = torch.tensor([1, 0])
     with pytest.raises(ValueError, match="identity destination_order"):
-        validate_graph_csr_for_export(
-            edge_index,
-            edge_mask,
-            destination_order,
-            destination_row_ptr,
-            source_order,
-            source_row_ptr,
-            node_count=3,
-            destination_sorted=True,
-        )
+        validate_graph_csr_for_export(**inputs, node_count=3, destination_sorted=True)
 
 
 def test_rejects_active_edge_outside_its_csr_row() -> None:
-    (
-        edge_index,
-        edge_mask,
-        destination_order,
-        destination_row_ptr,
-        source_order,
-        source_row_ptr,
-    ) = _canonical_inputs()
-    destination_row_ptr = destination_row_ptr.clone()
-    destination_row_ptr[1] = 1
-
+    inputs = _canonical_inputs()
+    inputs["destination_row_ptr"][1] = 1
     with pytest.raises(ValueError, match="destination_order entries outside"):
-        validate_graph_csr_for_export(
-            edge_index,
-            edge_mask,
-            destination_order,
-            destination_row_ptr,
-            source_order,
-            source_row_ptr,
-            node_count=3,
-            destination_sorted=True,
-        )
+        validate_graph_csr_for_export(**inputs, node_count=3, destination_sorted=True)

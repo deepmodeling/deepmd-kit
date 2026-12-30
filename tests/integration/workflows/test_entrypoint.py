@@ -33,11 +33,14 @@ from deepmd.train.workflow import (
     train,
 )
 
+from ...cases.data.neighbor_batches import (
+    write_neighbor_batches,
+)
+from ...cases.models.energy import (
+    energy_model_params,
+)
 from ...cases.paths import (
     WATER_SINGLE,
-)
-from ...python.support.stat_file import (
-    energy_model_params,
 )
 
 
@@ -52,7 +55,7 @@ def test_unsupported_training_options_fail_before_reading_input(
 
 
 def test_training_source_options_precede_file_access() -> None:
-    with pytest.raises(ValueError, match="Choose only one"):
+    with pytest.raises(ValueError, match="mutually exclusive"):
         train("missing.json", init_model="init", restart="restart")
     with pytest.raises(ValueError, match="--task requires"):
         train("missing.json", model_branch="water")
@@ -152,7 +155,7 @@ def test_full_neighbor_presets_need_no_survey(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A full neighborhood needs neither a statistics reader nor a measured minimum."""
-    config, _, _ = resolve_training(
+    config, _ = resolve_training(
         {
             "model": {
                 "preset": preset,
@@ -194,11 +197,7 @@ def test_auto_selection_uses_selected_device(
         DEVICE,
     )
 
-    from ...python.geometry.selection.neighbor_batches import (
-        make_data,
-    )
-
-    make_data(tmp_path / "system")
+    write_neighbor_batches(tmp_path / "system")
     # The shortest pair is in the final frame of the second set.
     expected = 0.03125
     monkeypatch.setenv("DP_NEIGHBOR_STAT_BATCH_SIZE", "3")
@@ -226,12 +225,12 @@ def test_auto_selection_uses_selected_device(
         coord: torch.Tensor,
         atype: torch.Tensor,
         cell: torch.Tensor | None,
-        nbuff: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert isinstance(coord, torch.Tensor) and coord.device == DEVICE
-        assert nbuff is not None and nbuff.device == coord.device
+        assert atype.device == coord.device
+        assert cell is not None and cell.device == coord.device
         sizes.append(coord.shape[0])
-        return evaluate(op, coord, atype, cell, nbuff)
+        return evaluate(op, coord, atype, cell)
 
     monkeypatch.setattr(NeighborStatOP, "call", record)
     tasks = prepare_task_configs(config, compute_neighbor_stats=True)

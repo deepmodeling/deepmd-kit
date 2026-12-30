@@ -50,7 +50,7 @@ By default the schedule is stepped. Set `smooth` to `true` for a fractional expo
 r=\left(\frac{\max(b,10^{-10})}{a}\right)^{s/D}.
 ```
 
-Choose a positive `decay_steps` smaller than $D$ to control the interval. When no factor is supplied and the requested interval spans the entire decay phase or more, the schedule chooses a shorter interval for runs with $D>1$.
+To keep the interval you specify, choose {ref}`decay_steps <learning_rate[exp]/decay_steps>` below the number of post-warmup steps $D$ or set `decay_rate` explicitly.
 
 ## Cosine decay
 

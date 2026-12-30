@@ -41,15 +41,19 @@ from .plugin import (
 )
 
 doc_vacuum_ref = (
-    "Reference the fitting network output of every atom to the output the same network gives "
-    "an isolated atom of the same type under the same frame parameters, atomic parameters and "
-    "case embedding, so that the energy of an atom without neighbors is exactly its output bias. "
-    "The reference applies to an output whose bias `preset_out_bias` fixes, which makes the preset value "
-    "the isolated-atom energy of every element; an output whose bias is fitted from the data keeps the "
-    "plain network output. It cannot be combined with `atom_ener`."
+    "For outputs with a preset bias, subtract the network prediction for an "
+    "isolated atom of the same type before adding the bias. Use the same frame "
+    "parameters, atomic parameters and task embedding. See ``preset_out_bias`` "
+    "for the isolated state. Outputs with fitted biases are unchanged. "
+    "Incompatible with ``atom_ener``."
 )
 doc_ener = "Fit an energy model (potential energy surface)."
-doc_dos = "Fit a density of states model. The total density of states / site-projected density of states labels should be provided by `dos.npy` or `atom_dos.npy` in each data system. The file has a number of frames (rows) and a number of energy-grid columns (multiplied by the number of atoms in `atom_dos.npy`). See `loss` parameter."
+doc_dos = (
+    "Predict a density of states. Use ``dos.npy`` for total spectra with shape "
+    "(frames, bins) and ``atom_dos.npy`` for site spectra with shape "
+    "(frames, atoms, bins). Set ``numb_dos`` to the number of bins. "
+    "The default DOS loss uses site spectra."
+)
 doc_dipole = (
     "Fit atomic dipoles. Supply `atomic_dipole.npy` with shape `(n_frames, 3 * n_atoms)` "
     "or `dipole.npy` with shape `(n_frames, 3)`."
@@ -59,15 +63,10 @@ doc_polar = (
     "`(n_frames, 9 * n_atoms)` or `polarizability.npy` with shape `(n_frames, 9)`."
 )
 doc_fitting_moe = (
-    "Mixture of experts (MoE) of the fitting network: every atom is fitted "
-    "with weights that depend on the task of the model and on its element. "
-    "Every branch of a multi-task model is a task, and a single-task model is "
-    "one task. A router mixes experts by the task and the element of the atom, "
-    "so a positive `n_experts` requires `element`. Requires a mixed-type "
-    "descriptor, with which all elements share one fitting network, and "
-    "excludes `dim_case_embd`. Before freezing, `dp moe-merge` merges "
-    "the experts into a fitting network without MoE, or into one that keeps "
-    "the weights of chosen elements."
+    "Route fitting experts by task and element. A positive ``n_experts`` "
+    "requires element-specific weights. Use a mixed-type descriptor and "
+    "leave ``dim_case_embd`` at zero. The task increments and router are "
+    "trainable only when all fitting layers are trainable."
 )
 doc_fitting_unimol_pretrain = (
     "The three self-supervised heads of Uni-Mol v1 pretraining: element prediction, coordinate "
@@ -87,7 +86,10 @@ _TRAINABLE = (
     "A boolean controls the whole network. A list controls the hidden layers "
     "and the output layer in order and must have length len(`neuron`) + 1."
 )
-_RCOND = "Cutoff ratio for the least-squares fit of atomic output shifts."
+_RCOND = (
+    "Stored with the fitting network. The least-squares fit of atomic output "
+    "shifts uses the atomic model's ``rcond``."
+)
 _SEED = "Parameter initialization seed."
 
 
@@ -161,7 +163,8 @@ def _energy_reference() -> list[Argument]:
         field(
             "use_aparam_as_mask",
             bool,
-            doc="Use the atomic parameter as a mask and omit it from the embedding.",
+            doc="Omit atomic parameters from the fitting input. This option does "
+            "not exclude atoms from the prediction.",
         ),
         moe_argument(doc_fitting_moe),
     ]
@@ -203,7 +206,10 @@ def fitting_ener() -> list[Argument]:
 @fitting_args_plugin.register(
     "dpa4_ener",
     alias=FITTING_TYPE_ALIASES["dpa4_ener"],
-    doc=doc_ener,
+    doc=(
+        "Fit atomic energies with gated hidden layers. This is the default "
+        "energy head for ``model.type = dpa4``."
+    ),
 )
 def fitting_sezm_ener() -> list[Argument]:
     field = component_field(SeZMEnergyFittingNet)
@@ -215,11 +221,22 @@ def fitting_sezm_ener() -> list[Argument]:
             optional=True,
             default=[0],
             alias=[FITTING_FIELD_ALIASES["dpa4_ener"]["neuron"]],
-            doc="Hidden layer widths. Use 0 to derive a width from the descriptor.",
+            doc=(
+                "A zero entry sets the hidden width to 8/3 of the fitting input "
+                "width, rounded up to a multiple of 32. The input includes "
+                "concatenated frame parameters, atomic parameters and task embeddings."
+            ),
         ),
         field("activation_function", str, doc=_ACTIVATION),
         field("precision", str, doc=_PRECISION),
-        field("resnet_dt", bool, doc=_RESNET_DT),
+        field(
+            "resnet_dt",
+            bool,
+            doc=(
+                "GLU layers do not use a residual step size. The latent charge "
+                "network inherits this setting unless overridden in ``charge_net``."
+            ),
+        ),
         _trainable(
             "A list enables training of the network only if every entry is true."
         ),
@@ -229,7 +246,11 @@ def fitting_sezm_ener() -> list[Argument]:
         field(
             "case_film_embd",
             bool,
-            doc="Modulate features with the task embedding using FiLM in place of concatenation.",
+            doc=(
+                "When ``dim_case_embd`` is positive, use the task embedding to "
+                "scale and shift hidden features. The embedding then contributes "
+                "no columns to the fitting input."
+            ),
         ),
     ]
 
@@ -266,7 +287,10 @@ def fitting_population() -> list[Argument]:
     ]
 
 
-@fitting_args_plugin.register("property")
+@fitting_args_plugin.register(
+    "property",
+    doc="Predict an invariant property with ``task_dim`` components per frame.",
+)
 def fitting_property() -> list[Argument]:
     field = component_field(PropertyFittingNet)
     return [
@@ -277,13 +301,21 @@ def fitting_property() -> list[Argument]:
         _precision(),
         _seed(),
         field("task_dim", int, doc="Number of output components per property."),
-        field("intensive", bool, doc="Average the atomic predictions over the frame."),
+        field(
+            "intensive",
+            bool,
+            doc="Average the atomic predictions over the frame. If false, sum them.",
+        ),
         field(
             "distinguish_types",
             bool,
             doc="Compute output statistics separately for each atom type.",
         ),
-        Argument("property_name", str, doc="Name of the property in the data system."),
+        Argument(
+            "property_name",
+            str,
+            doc="Label filename without the ``.npy`` extension, for example ``gap`` for ``gap.npy``.",
+        ),
         field("trainable", [list[bool], bool], doc=_TRAINABLE),
     ]
 
@@ -332,8 +364,22 @@ def fitting_unimol_pretrain() -> list[Argument]:
     field = component_field(UniMolPretrainFitting)
     return [
         field("n_token", int, doc="Vocabulary size of the element prediction head."),
-        field("attention_heads", int, doc="Number of attention channels per pair."),
-        field("max_atoms", int, doc="Maximum molecule size for the distance head."),
+        field(
+            "attention_heads",
+            int,
+            doc=(
+                "Number of attention channels per pair. For coordinate or distance "
+                "prediction, match ``descriptor.encoder_attention_heads``."
+            ),
+        ),
+        field(
+            "max_atoms",
+            int,
+            doc=(
+                "Maximum number of real atoms per molecule. For the distance head, "
+                "use the same value as ``descriptor.max_atoms``."
+            ),
+        ),
         field("activation_function", str, doc=_ACTIVATION),
         field("mask_token_head", bool, doc="Predict masked elements."),
         field("coord_head", bool, doc="Predict denoised coordinates."),
@@ -345,5 +391,5 @@ def fitting_unimol_pretrain() -> list[Argument]:
 
 def fitting_variant_type_args() -> Variant:
     return ComponentVariant(
-        fitting_args_plugin, default_tag="ener", doc="Type of the fitting network."
+        fitting_args_plugin, default_tag="ener", doc="Choose the quantity to predict."
     )

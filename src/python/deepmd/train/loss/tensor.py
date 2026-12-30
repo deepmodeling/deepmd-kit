@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Local and global supervision of tensors and spectra."""
 
-import math
 from dataclasses import (
     dataclass,
+    field,
+)
+from typing import (
+    Any,
 )
 
 import array_api_compat
@@ -15,6 +18,13 @@ from deepmd.data.fields import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
+from deepmd.dpmodel.model.base_model import (
+    model_output_kind,
+)
+from deepmd.dpmodel.output_def import (
+    TENSOR_OUTPUT_KINDS,
+    readout_names,
+)
 from deepmd.evaluation.reduction import (
     Diagnostic,
     has_labels,
@@ -22,6 +32,7 @@ from deepmd.evaluation.reduction import (
 )
 from deepmd.train.loss.base import (
     Loss,
+    check_schedule,
     prefactor,
 )
 from deepmd.train.loss.reduction import (
@@ -43,6 +54,11 @@ class _Term:
     start: float
     limit: float
     cumulative: bool = False
+    key: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        key = canonical_data_key(self.label, atomic=self.atomic)
+        object.__setattr__(self, "key", key)
 
 
 class _TensorLoss(Loss):
@@ -55,36 +71,27 @@ class _TensorLoss(Loss):
         starter_learning_rate: float,
         enable_atomic_weight: bool = False,
     ) -> None:
-        if not 0 < starter_learning_rate < math.inf:
-            raise ValueError("starter_learning_rate must be finite and positive.")
+        if width <= 0:
+            raise ValueError("Tensor output width must be positive.")
         self.width = width
         self.starter_learning_rate = starter_learning_rate
         self.terms = tuple(term for term in terms if term.start or term.limit)
-        if not self.terms:
-            raise ValueError("At least one tensor loss weight must be positive.")
+        check_schedule(starter_learning_rate, ((t.start, t.limit) for t in self.terms))
+        self.required_outputs = frozenset(term.prediction for term in self.terms)
         self._labels = {}
         self._metrics = {"rmse": Diagnostic("objective")}
         for term in self.terms:
-            if not all(0 <= weight < math.inf for weight in (term.start, term.limit)):
-                raise ValueError(
-                    f"Expected finite nonnegative weights for {term.metric}."
-                )
             # A spectrum and its cumulative distribution share one label.
-            key = canonical_data_key(term.label, atomic=term.atomic)
-            self._labels[key] = DataRequirementItem(
+            self._labels[term.key] = DataRequirementItem(
                 term.label, width, atomic=term.atomic
             )
             unit = "atom" if term.atomic else "populated"
-            self._metrics[term.metric] = Diagnostic(unit, (key,))
+            self._metrics[term.metric] = Diagnostic(unit, (term.key,))
         self.weighted = enable_atomic_weight and any(t.atomic for t in self.terms)
         if self.weighted:
             self._labels["atom_weight"] = DataRequirementItem(
                 "atomic_weight", 1, atomic=True, default=1.0, source_policy="default"
             )
-
-    @property
-    def required_outputs(self) -> frozenset[str]:
-        return frozenset(term.prediction for term in self.terms)
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:
@@ -112,10 +119,9 @@ class _TensorLoss(Loss):
         loss = 0
         metrics = {}
         for term in self.terms:
-            (key,) = self._metrics[term.metric].labels
-            frames = label_frames(label_dict, key)
+            frames = label_frames(label_dict, term.key)
             prediction = xp.reshape(model_dict[term.prediction], (-1, self.width))
-            target = xp.reshape(label_dict[key], prediction.shape)
+            target = xp.reshape(label_dict[term.key], prediction.shape)
             if term.cumulative:
                 prediction = xp.cumulative_sum(prediction, axis=-1)
                 target = xp.cumulative_sum(target, axis=-1)
@@ -163,9 +169,11 @@ class TensorLoss(_TensorLoss):
        [a_i(T_i-\hat T_i)]^2\right\rangle
        +p_{\mathrm{global}}\left\langle(T-\hat T)^2\right\rangle.
 
-    Padded atoms are omitted from the local mean.  Reported global RMSE is
-    divided by the number of real atoms, matching the convention for
-    extensive tensor labels.
+    The local mean omits padding. The global loss compares frame totals.
+    The global RMSE divides each labeled frame's residual by its included
+    atom count before taking the root mean square. Frames with no included
+    atoms are omitted. Without per-frame counts or masks, each frame uses
+    the same ``natoms``.
 
     Parameters
     ----------
@@ -176,12 +184,35 @@ class TensorLoss(_TensorLoss):
     label_name : str
         The name of the tensor in labels.
     pref_atomic : float
-        The prefactor of the weight of atomic (local) loss.
+        Weight of the local tensor error.
     pref : float
-        The prefactor of the weight of global loss.
+        Weight of the frame tensor error.
     enable_atomic_weight : bool
-        If true, atomic weight will be used in the loss calculation.
+        Multiply each local residual by the corresponding atomic weight.
+    global_tensor_name : str, optional
+        Public key of the frame-reduced tensor prediction. When omitted, it is
+        derived from ``label_name`` and ``tensor_name`` through
+        :func:`deepmd.dpmodel.output_def.readout_names`.
     """
+
+    @classmethod
+    def from_config(cls, model: Any, start_lr: float, **params: Any) -> "TensorLoss":
+        """Bind prediction keys, label stem and width from the model output."""
+        kind = model_output_kind(model)
+        if kind not in TENSOR_OUTPUT_KINDS:
+            raise ValueError(
+                f"TensorLoss requires a dipole or polar model, got output kind {kind!r}."
+            )
+        readout = model.model_output_def().readout(kind)
+        if readout is None:
+            raise ValueError(f"Expected a reduced tensor readout for {kind!r}.")
+        params.update(
+            tensor_name=readout.atomic,
+            label_name=readout.field.name,
+            tensor_size=readout.field.size,
+            global_tensor_name=readout.frame,
+        )
+        return cls(**params)
 
     def __init__(
         self,
@@ -191,7 +222,16 @@ class TensorLoss(_TensorLoss):
         pref_atomic: float = 0.0,
         pref: float = 0.0,
         enable_atomic_weight: bool = False,
+        *,
+        global_tensor_name: str | None = None,
     ) -> None:
+        if global_tensor_name is None:
+            if tensor_name not in TENSOR_OUTPUT_KINDS:
+                raise ValueError(
+                    f"Expected tensor_name in {sorted(TENSOR_OUTPUT_KINDS)} or an "
+                    f"explicit global_tensor_name, got {tensor_name!r}."
+                )
+            _, global_tensor_name = readout_names(label_name, tensor_name)
         super().__init__(
             tensor_size,
             (
@@ -204,7 +244,7 @@ class TensorLoss(_TensorLoss):
                     pref_atomic,
                 ),
                 _Term(
-                    f"global_{tensor_name}",
+                    global_tensor_name,
                     label_name,
                     f"rmse_global_{tensor_name}",
                     False,
@@ -240,29 +280,42 @@ class DOSLoss(_TensorLoss):
     :math:`p=p_{\mathrm{limit}}+(p_{\mathrm{start}}-p_{\mathrm{limit}})
     \eta/\eta_0`.
 
+    The start weight applies at ``starter_learning_rate`` and the limit
+    weight at zero learning rate. Direct construction enables global DOS
+    and cumulative DOS by default. The training configuration enables only
+    site-projected DOS by default.
+
     Parameters
     ----------
     starter_learning_rate : float
-        The learning rate at the start of the training.
+        Reference rate :math:`\eta_0`, set by ``learning_rate.start_lr`` in
+        the training configuration.
     numb_dos : int
-        The number of DOS components.
-    start_pref_dos : float
-        The prefactor of global DOS loss at the start of the training.
-    limit_pref_dos : float
-        The prefactor of global DOS loss at the end of the training.
-    start_pref_cdf : float
-        The prefactor of global CDF loss at the start of the training.
-    limit_pref_cdf : float
-        The prefactor of global CDF loss at the end of the training.
-    start_pref_ados : float
-        The prefactor of atomic DOS loss at the start of the training.
-    limit_pref_ados : float
-        The prefactor of atomic DOS loss at the end of the training.
-    start_pref_acdf : float
-        The prefactor of atomic CDF loss at the start of the training.
-    limit_pref_acdf : float
-        The prefactor of atomic CDF loss at the end of the training.
+        Number of DOS bins.
+    start_pref_dos, limit_pref_dos : float
+        Weights of the global DOS error.
+    start_pref_cdf, limit_pref_cdf : float
+        Weights of the cumulative global DOS error.
+    start_pref_ados, limit_pref_ados : float
+        Weights of the site-projected DOS error.
+    start_pref_acdf, limit_pref_acdf : float
+        Weights of the cumulative site-projected DOS error.
     """
+
+    @classmethod
+    def from_config(cls, model: Any, start_lr: float, **params: Any) -> "DOSLoss":
+        """Match the spectral width and weight schedule to this task."""
+        kind = model_output_kind(model)
+        if kind != "dos":
+            raise ValueError(f"DOSLoss requires a DOS model, got output kind {kind!r}.")
+        readout = model.model_output_def().readout(kind)
+        if readout is None:
+            raise ValueError("Expected a reduced DOS readout.")
+        params.update(
+            starter_learning_rate=start_lr,
+            numb_dos=readout.field.size,
+        )
+        return cls(**params)
 
     def __init__(
         self,
@@ -277,11 +330,12 @@ class DOSLoss(_TensorLoss):
         start_pref_acdf: float = 0.0,
         limit_pref_acdf: float = 0.0,
     ) -> None:
+        atomic_name, frame_name = readout_names("dos", "dos")
         super().__init__(
             numb_dos,
             (
                 _Term(
-                    "atom_dos",
+                    atomic_name,
                     "atom_dos",
                     "rmse_local_dos",
                     True,
@@ -289,7 +343,7 @@ class DOSLoss(_TensorLoss):
                     limit_pref_ados,
                 ),
                 _Term(
-                    "atom_dos",
+                    atomic_name,
                     "atom_dos",
                     "rmse_local_cdf",
                     True,
@@ -298,7 +352,7 @@ class DOSLoss(_TensorLoss):
                     cumulative=True,
                 ),
                 _Term(
-                    "dos",
+                    frame_name,
                     "dos",
                     "rmse_global_dos",
                     False,
@@ -306,7 +360,7 @@ class DOSLoss(_TensorLoss):
                     limit_pref_dos,
                 ),
                 _Term(
-                    "dos",
+                    frame_name,
                     "dos",
                     "rmse_global_cdf",
                     False,

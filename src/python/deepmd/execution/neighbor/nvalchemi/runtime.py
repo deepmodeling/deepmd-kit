@@ -9,7 +9,6 @@ import contextlib
 import importlib
 import importlib.util
 import logging
-import os
 import sys
 import threading
 from typing import (
@@ -39,7 +38,6 @@ _CUDA12_WARP_REMEDIATION = (
     "or upgrade the NVIDIA driver to R580+."
 )
 _WARP_LOCK = threading.Lock()
-_WARP_STDERR_MUTED_ONCE = False
 # Only resolved devices are cache keys. The current CUDA device can change.
 _NV_PROBE_CACHE: dict[torch.device, tuple[bool, str, str]] = {}
 
@@ -53,12 +51,6 @@ def input_device_context(device: torch.device) -> Iterator[None]:
     else:
         with torch.device(device):
             yield
-
-
-def clear_nv_probe_cache() -> None:
-    """Clear cached Toolkit-Ops device probes (intended for tests)."""
-    with _WARP_LOCK:
-        _NV_PROBE_CACHE.clear()
 
 
 def configure_warp_quiet() -> None:
@@ -80,29 +72,6 @@ def configure_warp_quiet() -> None:
         config.quiet = True
 
 
-@contextlib.contextmanager
-def _suppress_native_stderr_once() -> Iterator[None]:
-    """Mute OS fd 2 once during Warp's first CPU-only CUDA probe."""
-    global _WARP_STDERR_MUTED_ONCE
-    if _WARP_STDERR_MUTED_ONCE:
-        yield
-        return
-    try:
-        saved_fd = os.dup(2)
-    except OSError:
-        _WARP_STDERR_MUTED_ONCE = True
-        yield
-        return
-    try:
-        with open(os.devnull, "w") as devnull:
-            os.dup2(devnull.fileno(), 2)
-            _WARP_STDERR_MUTED_ONCE = True
-            yield
-    finally:
-        os.dup2(saved_fd, 2)
-        os.close(saved_fd)
-
-
 def _format_warp_version(raw: Any) -> str:
     if isinstance(raw, tuple) and len(raw) >= 2:
         return f"{raw[0]}.{raw[1]}"
@@ -117,12 +86,17 @@ def _import_nv_warp() -> tuple[Any | None, tuple[bool, str, str] | None]:
     try:
         importlib.import_module("nvalchemiops.torch.neighbors")
     except ImportError as err:
-        log.debug("nvalchemiops Toolkit-Ops neighbor list is unavailable: %s", err)
+        if isinstance(err, ModuleNotFoundError) and err.name == "nvalchemiops":
+            return None, (
+                False,
+                "missing",
+                "nvalchemi-toolkit-ops is not installed. "
+                "Install it with `pip install nvalchemi-toolkit-ops`.",
+            )
         return None, (
             False,
-            "missing",
-            "nvalchemi-toolkit-ops is not installed. "
-            "Install it with `pip install nvalchemi-toolkit-ops`.",
+            "import_error",
+            f"Could not load NVALCHEMI neighbor search ({err}).",
         )
     except (OSError, RuntimeError) as err:
         log.debug("nvalchemiops Toolkit-Ops initialization failed: %s", err)
@@ -205,15 +179,8 @@ def _probe_nv_device(device: str | torch.device | None) -> tuple[bool, str, str]
         cached = _NV_PROBE_CACHE.get(target)
         if cached is not None:
             return cached
-        # Mute native fd 2 once on CPU-only hosts without hiding GPU driver errors.
-        import_ctx = (
-            _suppress_native_stderr_once()
-            if target.type == "cpu" and not torch.cuda.is_available()
-            else contextlib.nullcontext()
-        )
-        with import_ctx:
-            wp, error = _import_nv_warp()
-            result = error if error is not None else _probe_warp_device(wp, target)
+        wp, error = _import_nv_warp()
+        result = error if error is not None else _probe_warp_device(wp, target)
         _NV_PROBE_CACHE[target] = result
         return result
 
@@ -237,7 +204,7 @@ def require_nv_available(
     if ok:
         return
     message = f"{context}: {reason}"
-    if kind == "missing":
+    if kind in ("missing", "import_error"):
         raise ImportError(message)
     if kind == "unsupported_device":
         raise ValueError(message)

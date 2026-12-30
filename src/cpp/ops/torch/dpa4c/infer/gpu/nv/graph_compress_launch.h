@@ -14,7 +14,7 @@
 
 #include <cstdint>
 
-#include "graph/pair_potential.h"
+#include "dpa4c/infer/geometry.h"
 #include "layout.h"
 
 namespace deepmd_dpa4c {
@@ -37,9 +37,10 @@ constexpr int kFoldedModes = 4;
 ///
 /// Pointers that a given direction does not read stay null. All tensors are
 /// contiguous. The tables, weights and per-node and per-edge features are
-/// fp32; the topology and the coupling layout are integers, the node-type
-/// words an integer flag, an fp32 radius and a bitmap, the force totals
-/// 64-bit fixed point, and the pair energy fp64.
+/// fp32. Topology indices and coupling records are integers. The node-type
+/// summary contains an integer mismatch flag and a presence bitmap. Force
+/// totals use 64-bit fixed point. Each node accumulates pair terms in
+/// float32 and adds the sum to its float64 energy.
 struct Arguments {
   long node_count = 0;
   // Rows of the whole system that the operator evaluates -- every node, or the
@@ -83,10 +84,6 @@ struct Arguments {
   // pair is read at is frozen at and below `a` times its data edge
   // (`contact_edges`). Zero without a clamp.
   float contact_inner = 0.0f;
-  // Whether the launch belongs to a bridged model, that is whether it carries
-  // a contact clamp or an analytical pair potential. Only the bridged
-  // specializations evaluate either.
-  bool bridged = false;
   bool canonical = false;
   // Native-spin symmetry: zero without spin, one for orbit, two for exchange.
   // The channel width follows the degree profile.
@@ -236,38 +233,9 @@ constexpr float kForceFixedLimit = 1073741824.0f;
 
 // === Compile-time descriptor profile ===
 
-constexpr int degree_one_width(int channels) {
-  int exponent = 0;
-  for (int value = channels; value > 1; value >>= 1) {
-    ++exponent;
-  }
-  const int width = 1 << ((exponent + 1) / 2);
-  return width < 4 ? 4 : width;
-}
-
-constexpr int degree_two_width(int channels) {
-  const int width = degree_one_width(channels) >> 1;
-  return width < 4 ? 4 : width;
-}
-
-// Functions on which the single-type and slotted scans expand the
-// scalar-only channels, the channels from ``C1`` on that feed degree zero
-// alone.
-//
-// The radial map of a trained descriptor spans far fewer independent functions
-// than it has channels: on the released checkpoints the largest singular value
-// of its scalar-only channels that a 32-function basis discards lies more than
-// nine orders of magnitude below the leading one, and the basis reproduces
-// every channel and its radial derivative to the rounding of the
-// single-precision table. A scan that accumulates the basis functions instead
-// of the channels reads that many table columns per edge instead of
-// ``C0 - C1``, and the expansion runs once per node, or once per node type of
-// the system in a slotted scan. The width is a multiple of every edge-group
-// width of these profiles, so the basis columns tile the lanes evenly.
-// Narrower profiles have too few scalar-only channels for an expansion
-// to save reads. The compression adopts the basis only when it reproduces the
-// channels of the descriptor at hand, so a model of higher rank keeps the
-// direct scan. The wider native basis serves single-type geometry alone.
+// Certified low-rank expansions cover the scalar-only channels from C1
+// onward. The basis width must tile complete edge groups. Native-spin
+// expansions serve only the single-type geometry scan.
 constexpr int low_rank_basis(int channels, int spin_mode = 0) {
   if (spin_mode) {
     return channels == 128 ? 64 : 0;
@@ -275,100 +243,14 @@ constexpr int low_rank_basis(int channels, int spin_mode = 0) {
   return channels == 64 || channels == 128 ? 32 : 0;
 }
 
-constexpr int degree_rank(int degree, int rank_one, int rank_two) {
-  return degree == 1 ? rank_one : (degree == 2 ? rank_two : 1);
-}
-
-// Independent probe contractions emitted by one degree triple. Axes carrying
-// equal degrees are symmetric under the symmetrized coupling, so only one
-// representative of each orbit is emitted.
-constexpr int triple_outputs(int l1, int l2, int l3, int k1, int k2) {
-  const int r1 = degree_rank(l1, k1, k2);
-  const int r2 = degree_rank(l2, k1, k2);
-  const int r3 = degree_rank(l3, k1, k2);
-  if (l1 == l3) {
-    return r1 * (r1 + 1) * (r1 + 2) / 6;
-  }
-  if (l1 == l2) {
-    return triangular(r1) * r3;
-  }
-  if (l2 == l3) {
-    return r1 * triangular(r2);
-  }
-  return r1 * r2 * r3;
-}
-
-// Outputs emitted by every triple enumerated before the target. Passing a
-// triple that cannot occur returns the complete bispectrum width.
-constexpr int bispectrum_prefix(int lmax, int k1, int k2, int a, int b, int c) {
-  int total = 0;
-  for (int l1 = 1; l1 <= lmax; ++l1) {
-    for (int l2 = l1; l2 <= lmax; ++l2) {
-      for (int l3 = l2; l3 <= lmax; ++l3) {
-        if (l3 > l1 + l2 || (l1 + l2 + l3) % 2 != 0) {
-          continue;
-        }
-        if (l1 == a && l2 == b && l3 == c) {
-          return total;
-        }
-        total += triple_outputs(l1, l2, l3, k1, k2);
-      }
-    }
-  }
-  return total;
-}
-
-// Degree triples that the sparse coupling artifact must describe, that is
-// every allowed triple except the two the kernel contracts in closed form.
-constexpr int coupling_record_count(int lmax) {
-  if (lmax < 2) {
-    return 0;
-  }
-  if (lmax % 2 == 0) {
-    return ((lmax * lmax * lmax) + (9 * lmax * lmax) + (2 * lmax) - 48) / 24;
-  }
-  return ((lmax * lmax * lmax) + (9 * lmax * lmax) - lmax - 57) / 24;
-}
-
-// Number of lanes that cooperate on one edge. A warp therefore keeps
-// ``32 / width`` edges in flight, and the per-edge geometry, which every lane
-// of a group recomputes, is amortized over that many edges. Narrowing the
-// group lowers that fixed cost but raises the per-lane channel and moment
-// footprint, because an angular channel beyond the group width has to be
-// tiled and consumes another accumulator. Each profile therefore sits at the
-// measured optimum of that trade-off on a diamond neighborhood; forward and
-// backward differ because the backward carries the additional angular
-// cotangents.
-//
-// The native spin branch carries its own pair of widths, because its channel
-// count is tied to the degree-two width rather than to the scalar width and
-// its five families add accumulators that the geometric optimum does not
-// account for. Both were measured on the same diamond neighborhood as the
-// geometric pair, independently of each other, since one governs the forward
-// kernel and the other the backward kernel.
-//
-// The measured spin optima differ from the geometric ones in exactly two
-// places. At the narrowest profile the spin forward wants one step wider,
-// because the eight-fold spin payload of a two-lane group tiles into more
-// accumulators than the recovered edge concurrency is worth. At ``Channels ==
-// 64`` the spin backward wants one step narrower, because the bond-projected
-// family adds an angular cotangent whose per-lane cost outweighs the geometry
-// recompute that a wider group amortizes. A group wider than the scalar width
-// leaves a tile empty and does not compile, which bounds the narrow profiles
-// from above.
-// Node-group width candidates. The node kernels hold six shared arrays whose
-// extent is the product of the resident node groups and the scalar width: the
-// three geometric quantities of the recompute and their three cotangents. That
-// footprint, not the register file, is what bounds the backward's resident
-// blocks once the scalar width grows, and how soon it binds depends on the
-// device's shared-memory capacity rather than on its architecture generation.
-// Both widths are compiled and :func:`BackwardLauncher::prefer_wide_nodes`
-// picks between them from what the occupancy API reports for the running
-// device. A width is a lane count, so it must be a power of two and must not
-// exceed the warp.
+// NodeLauncher::prefer_wide_nodes selects a width from measured occupancy.
+// Wider groups reduce the number of nodes sharing the block's scratch space.
 constexpr int kNodeLanesNarrow = 8;
 constexpr int kNodeLanesWide = 16;
 
+// A warp handles 32 / width edges concurrently. Each lane owns one channel
+// per tile, so narrower groups increase both concurrency and register use.
+// Spin and backward scans carry additional moments and cotangents.
 template <int Channels>
 struct EdgeMap;
 
@@ -408,36 +290,6 @@ struct EdgeMap<128> {
   static constexpr int SpinBackward = 8;
 };
 
-// Co-scheduled rows of the canonical edge scans.
-//
-// An edge reads one row of the radial table, and the row is served from L1
-// only while the warps resident on a multiprocessor read nearby rows at the
-// same time. A destination row is sorted by bond length, so a warp sweeps the
-// table from short to long bonds, and warps that start their rows together
-// stay in step. One warp per block lets the block scheduler stagger the
-// resident warps until they read unrelated rows, and a wide table then
-// streams from L2 once per edge. The scans of the wide profiles therefore
-// give one block `Warps` consecutive destination rows, enough warps to fill a
-// multiprocessor on its own, and realign them at bond-length intervals of
-// `kLockstepWindow` with a block barrier. The narrow profiles hold their
-// table in L1 under any schedule and keep blocks of independent rows, as does
-// every system too small to give each multiprocessor two co-scheduled blocks,
-// unless the split scans share its rows among several warps (`row_split`).
-// The widths are the measured optima on disordered diamond carbon; the
-// backward of the high-degree profiles needs the realignment one profile
-// earlier because its edges carry more work between table reads. A spin
-// profile realigns where its spin-free counterpart does, in blocks of fewer
-// rows (`coscheduled_warps`).
-template <int Channels, int Lmax, bool Backward>
-struct Lockstep {
-  static constexpr int Warps =
-      Channels >= 128 || (Backward && Channels >= 64 && Lmax >= 3) ? 24 : 1;
-};
-
-/// Bond-length interval in Å between two realignments of the co-scheduled
-/// rows of one block.
-constexpr float kLockstepWindow = 4.0f;
-
 // ``SpinMode`` is zero without spin, one for orbit and two for exchange.
 // It is deliberately without a default because it changes the moment
 // layout and the descriptor width, so an instantiation that omits it would
@@ -448,11 +300,12 @@ constexpr float kLockstepWindow = 4.0f;
 template <int Channels, int Lmax, int SpinMode, int NodeLanes = 0>
 struct Profile {
   static constexpr bool HasOrbit = SpinMode == 1;
+  static constexpr GeometryLayout Geometry{Channels, Lmax};
   static constexpr int C0 = Channels;
-  static constexpr int C1 = degree_one_width(Channels);
-  static constexpr int C2 = degree_two_width(Channels);
-  static constexpr int K1 = C2;
-  static constexpr int K2 = 2;
+  static constexpr int C1 = Geometry.degree_channels[1];
+  static constexpr int C2 = Geometry.degree_channels[2];
+  static constexpr int K1 = Geometry.ranks[0];
+  static constexpr int K2 = Geometry.ranks[1];
   // Capacity of the certified scalar-only expansion. Native channels stay
   // in the degree-one prefix and retain their edge-local amplitudes.
   static constexpr int Basis = low_rank_basis(Channels, SpinMode);
@@ -470,7 +323,7 @@ struct Profile {
   static constexpr int SpinNodeWidth = SpinMode ? 8 : 0;
   static constexpr int SpinMomentWidth = SpinEdgeWidth + SpinNodeWidth;
   // Channel width of the joint degree-one spin block: the on-site moment, the
-  // isotropic neighbour channels and the bond-projected neighbour channels.
+  // isotropic neighbor channels and, in orbit mode, bond-projected channels.
   // The two neighbour families share one grading, so one Gram over the joint
   // block emits every admissible degree-one spin invariant.
   static constexpr int SpinVectorWidth =
@@ -485,7 +338,7 @@ struct Profile {
   static constexpr int High3 = Lmax >= 3 ? 7 : 0;
   static constexpr int High4 = Lmax >= 4 ? 9 : 0;
   static constexpr int HighCount = High3 + High4;
-  static constexpr int SpinOffset = HighOffset + HighCount;
+  static constexpr int SpinOffset = Geometry.moment_width;
   static constexpr int SpinMagnitude = SpinOffset;             // Cs
   static constexpr int SpinCoordination = SpinMagnitude + Cs;  // Cs
   static constexpr int SpinVector = SpinCoordination + Cs;     // 3 * Cs
@@ -507,21 +360,16 @@ struct Profile {
   // Descriptor layout.
   static constexpr int Gram1 = triangular(C1);
   static constexpr int Gram2 = triangular(C2);
-  static constexpr int Bis112 = triangular(K1) * K2;
-  static constexpr int Bis222 = 4;
+  static constexpr int Bis112 = triple_outputs(1, 1, 2, K1, K2);
+  static constexpr int Bis222 = triple_outputs(2, 2, 2, K1, K2);
   static constexpr int Quartic = K1 * K2;
   static constexpr int OutputScalar = 0;
-  static constexpr int OutputGram1 = C0;
+  static constexpr int OutputGram1 = Geometry.gram_base;
   static constexpr int OutputGram2 = OutputGram1 + Gram1;
   static constexpr int OutputGram3 = OutputGram2 + Gram2;
-  static constexpr int OutputGram4 = OutputGram3 + (Lmax >= 3 ? 1 : 0);
-  static constexpr int BispectrumBase = OutputGram4 + (Lmax >= 4 ? 1 : 0);
-  static constexpr int OutputBis112 =
-      BispectrumBase + bispectrum_prefix(Lmax, K1, K2, 1, 1, 2);
-  static constexpr int OutputBis222 =
-      BispectrumBase + bispectrum_prefix(Lmax, K1, K2, 2, 2, 2);
-  static constexpr int OutputQuartic =
-      BispectrumBase + bispectrum_prefix(Lmax, K1, K2, 0, 0, 0);
+  static constexpr int OutputBis112 = Geometry.bispectrum_base;
+  static constexpr int OutputBis222 = Geometry.closed_222_base;
+  static constexpr int OutputQuartic = Geometry.quartic_base;
 
   // Spin invariants of even spin order. The quadrupole Gram omits its
   // on-site self-term, which the identity |B_2(s)|^2 = |s|^4 makes a per-type
@@ -532,7 +380,7 @@ struct Profile {
   static constexpr int SpinCross = HasOrbit ? 2 * C2 : 0;
   static constexpr int SpinDim =
       SpinGramVector + SpinGramTensor + SpinCross + 2 * Cs;
-  static constexpr int OutputSpinGramVector = OutputQuartic + Quartic;
+  static constexpr int OutputSpinGramVector = Geometry.divisor_base;
   static constexpr int OutputSpinGramTensor =
       OutputSpinGramVector + SpinGramVector;
   static constexpr int OutputSpinCross = OutputSpinGramTensor + SpinGramTensor;
@@ -541,9 +389,9 @@ struct Profile {
   // The two moment divisors close the geometric block. Normalization is
   // otherwise irreversible, so without them neither the readout nor the
   // fitting network can see the effective coordination they encode.
-  static constexpr int OutputDivisor = OutputQuartic + Quartic + SpinDim;
-  static constexpr int OutputType = OutputDivisor + 2;
-  static constexpr int OutputWidth = OutputType + C0;
+  static constexpr int OutputDivisor = Geometry.divisor_base + SpinDim;
+  static constexpr int OutputType = Geometry.type_base + SpinDim;
+  static constexpr int OutputWidth = Geometry.output_width + SpinDim;
   // Row stride of internal descriptor and descriptor-gradient buffers, rounded
   // up to an eight-float (32-byte) sector boundary so 16-byte vector loads and
   // 32-byte sector-aligned stagers apply unconditionally across every profile.
@@ -563,120 +411,7 @@ struct Profile {
   static constexpr int Threads = kWarpSize;
 };
 
-/// Resident warps per multiprocessor an edge kernel is compiled for. A kernel
-/// of blocks of W warps passes the count divided by W as the minimum block
-/// count of its launch bounds, so the count sets the register budget per
-/// thread: thirty-two warps exhaust the 65,536-register file at sixty-four
-/// registers per thread, and a lower count raises the budget in proportion at
-/// the cost of occupancy. Zero sets no budget and leaves the register count to
-/// the compiler. The comments below count one-warp blocks, which a
-/// multiprocessor holds as many of as its block limit allows.
-template <int Channels, int Lmax, bool HasModes, int SpinMode, bool Backward>
-constexpr int edge_resident_blocks() {
-#if defined(__CUDA_ARCH__) && \
-    (__CUDA_ARCH__ == 890 || (__CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300))
-  // A multiprocessor of compute capability 8.9 or 12.x holds at most
-  // twenty-four blocks, so eighty registers is the tightest budget there. It
-  // serves the radial-mode kernels of sixty-four channels and more, to which
-  // the compiler gives 86 to 128 registers: the budget restores the resident
-  // warps those counts cost for a spill of at most 80 bytes and shortens the
-  // plain kernels by 3% to 13% on 12.0. The other kernels run fastest on the
-  // compiler's own count, which keeps the spin families in registers and suits
-  // the narrow profiles, whose two-lane edge groups keep sixteen edges in
-  // flight per warp.
-  //
-  // The spin kernels keep the budget where their working set fits eighty
-  // registers, which on 12.0 holds for the degree-two forward kernels and for
-  // the degree-two backward kernels of sixty-four channels and more. The
-  // others, whose geometric state at degree three or whose spin payload on
-  // lanes that own few channels exceeds eighty registers, run fastest on the
-  // compiler's own count.
-  if (SpinMode) {
-    return Lmax == 2 && (!Backward || Channels >= 64) ? 24 : 0;
-  }
-  return HasModes && Channels >= 64 ? 24 : 0;
-#elif defined(__CUDA_ARCH__) && \
-    (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 870)
-  // A multiprocessor of compute capability 7.5, 8.6 or 8.7 holds at most
-  // sixteen blocks, which leaves a one-warp block 128 registers, more than
-  // any edge kernel takes, so the one-warp kernels keep the compiler's own
-  // count there. A co-scheduled block of twenty-four warps is bounded by its
-  // thread count alone, at eighty registers, and one of twenty, at ninety-six,
-  // on every architecture.
-  return 0;
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-  // At the thirty-two resident blocks that a multiprocessor of compute
-  // capability 7.0 holds, sixty-four registers per thread, the edge backward of
-  // every spin-free profile spills 40 to 224 bytes. Twenty-four blocks, eighty
-  // registers, remove all but 8 to 24 bytes of that spill at degree two and
-  // about halve it at degree three. On a V100 they shorten the LAMMPS step of
-  // Nano by 13% to 30% on carbon, BCN and five elements alike, and that of Mini
-  // by 2% to 9% on BCN and five elements and by up to 35% on carbon, whose
-  // single-type scan keeps the sums of its extra feature live through the edge
-  // loop; against the compiler's own count they shorten the Nano step by 1.5%
-  // to 5.4% on BCN and five elements.
-  //
-  // The spin kernels of degree two take twenty-four blocks for the forward and
-  // for the backward of sixty-four channels and more, and the compiler's own
-  // count for the backward of fewer channels, at which the spin backward of
-  // Nano and Mini holds its payload without spilling and the spin step of Nano
-  // is 14% to 22% shorter and that of Mini up to 1%. The kernels of degree
-  // three serve the generic graph path and the LAMMPS systems of more than
-  // eight node types; unmeasured on 7.0, they keep the thirty-two blocks of the
-  // architectures without a branch of their own.
-  if (SpinMode) {
-    return Lmax == 2 ? (!Backward || Channels >= 64 ? 24 : 0) : 32;
-  }
-  return 24;
-#else
-  // Measured on compute capability 9.0, whose multiprocessor holds thirty-two
-  // blocks; 8.0 and 10.x take these values unmeasured. Thirty-two blocks leave
-  // sixty-four registers per thread. The backward of eight channels, whose
-  // two-lane edge groups keep sixteen edges in flight per warp, spills 56
-  // bytes there; twenty-four blocks give it eighty registers, which remove the
-  // spill, shorten the kernel by 14% and the LAMMPS step of such a model by
-  // 3.3% to 5.3% at 10,296 and 100,800 atoms. The backward of sixteen channels
-  // does not spill at sixty-four registers and takes 3% to 5% longer at
-  // eighty, those of thirty-two and sixty-four channels take up to 5% longer
-  // at eighty on a system of one element, and the forward kernels change by at
-  // most 4% either way, under 1% of the step, so the other kernels keep
-  // thirty-two blocks. The degree-two spin backward spills 16 to 104 bytes at
-  // the eighty registers of twenty-four blocks and runs 3% to 6% faster on the
-  // compiler's own count, 96 to 127 registers, while its forward runs fastest
-  // at twenty-four blocks. The degree-three spin kernels keep thirty-two
-  // blocks; a system of at most eight types scans them slotted, so no
-  // production path has measured them.
-  if (SpinMode) {
-    return Lmax == 2 ? (Backward ? 0 : 24) : 32;
-  }
-  return Backward && Channels == 8 ? 24 : 32;
-#endif
-}
-
-/// Resident warps per multiprocessor a slotted edge kernel is compiled for
-/// (see `edge_resident_blocks`), for blocks of `CoscheduledWarps` co-scheduled
-/// rows, or zero for blocks of independent or shared rows. The slots add one
-/// set of sums per slot to the state of a lane. A co-scheduled block fills a
-/// multiprocessor alone, so its rows are the resident warps, and its thread
-/// count sets the register budget. The other scans that slot the mode
-/// profiles keep sixteen resident warps, which the 65,536-register file of
-/// every supported architecture gives 128 registers per thread, and those
-/// that slot the basis functions alone keep twenty, 96 registers per thread;
-/// a block of one row shared by eight warps, a width that does not divide
-/// twenty, keeps sixteen there as well.
-template <bool HasModes, int CoscheduledWarps>
-constexpr int slot_resident_warps() {
-  if constexpr (CoscheduledWarps > 0) {
-    return CoscheduledWarps;
-  } else {
-    return HasModes ? 16 : 20;
-  }
-}
-
-/// Scalar widths that own a compiled specialization. Each width, with every
-/// degree that graph_compress.cu dispatches, owns instantiations in a shard
-/// generated from kernel_shapes.def by dpa4c/infer/sources.cmake. Missing
-/// instantiations fail at link time on Linux.
+/// Widths with a known layout. Only enabled shapes have CUDA kernels.
 #define DPA4C_FOR_EACH_CHANNEL(macro) \
   macro(8) macro(16) macro(32) macro(64) macro(128)
 
@@ -690,5 +425,24 @@ template <int Channels, int Lmax, SpinLayout Layout>
 void launch_forward(const Arguments& arguments, cudaStream_t stream);
 template <int Channels, int Lmax, SpinLayout Layout>
 void launch_backward(const Arguments& arguments, cudaStream_t stream);
+
+/// Stages of the first block that the composition of several blocks launches
+/// one at a time, where a single block launches them together.
+enum class FirstStage : int {
+  /// The invariant readout of ``state_out`` into ``descriptor``.
+  Readout = 0,
+  /// The readout VJP of ``descriptor_gradient`` at ``state`` into
+  /// ``moment_gradient``.
+  NodeBackward = 1,
+  /// The edge scans of the backward from ``moment_gradient``.
+  EdgeBackward = 2,
+};
+
+/// One stage of the first block, instantiated beside launch_forward /
+/// launch_backward for each SpinLayout shard.
+template <int Channels, int Lmax, SpinLayout Layout>
+void launch_first_stage(FirstStage stage,
+                        const Arguments& arguments,
+                        cudaStream_t stream);
 
 }  // namespace deepmd_dpa4c

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -14,8 +15,9 @@
 namespace deepmd::workspace {
 
 // The layer history uses direct DMA when the whole allocation fits its
-// pinning budget. Larger histories use two bounded staging buffers and
-// host callbacks. The consumer joins either transfer before reusing a sheet.
+// pinning budget. Staged transfers require two pinned 16 MiB buffers per
+// model owner even when the history is pageable. The owner joins every
+// outstanding transfer before reusing a sheet or changing its allocation.
 class HostTape {
  public:
   HostTape() = default;
@@ -251,7 +253,14 @@ class HostTape {
         check_cuda(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
       }
       if (staged && !pinned) {
-        check_cuda(cudaHostAlloc(&pinned, chunk, cudaHostAllocDefault));
+        const auto status = cudaHostAlloc(&pinned, chunk, cudaHostAllocDefault);
+        if (status == cudaErrorMemoryAllocation) {
+          throw std::runtime_error(
+              "Staged layer history requires two 16 MiB pinned host buffers "
+              "per model. Check the available host memory and page-lock "
+              "quota.");
+        }
+        check_cuda(status);
       }
     }
 

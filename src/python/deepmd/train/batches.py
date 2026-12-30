@@ -21,6 +21,7 @@ from deepmd.data.batch import (
 from deepmd.execution.geometry.batch import (
     BatchGraph,
     build_batch_graph,
+    reads_broadcast_buffers,
 )
 from deepmd.execution.neighbor.contact_clamp import (
     ContactClamp,
@@ -100,10 +101,7 @@ class BatchPrefetch:
         self.model = model
         # Neighbor search must read buffers broadcast by DDP on the
         # consumer stream. Host decoding and transfers can still overlap.
-        self._stage_geometry = not distributed or (
-            model.atomic_model.pair_excl is None
-            and not hasattr(model, "virtual_scale_mask")
-        )
+        self._stage_geometry = not distributed or not reads_broadcast_buffers(model)
         self._planner = _BatchPlanner(model)
         self._stream = torch.cuda.Stream(device=env.DEVICE)
         self._worker = ThreadPoolExecutor(max_workers=1)
@@ -183,16 +181,13 @@ class BatchPrefetch:
         batch, event = result
         stream = torch.cuda.current_stream(env.DEVICE)
         stream.wait_event(event)
-        tensors = [*batch.inputs.values(), *batch.labels.values()]
         graph = batch.inputs.get("prepared_batch")
         if graph is not None:
-            tensors.extend(vars(graph.graph).values())
-            tensors.extend((graph.atype, graph.node_index))
-            if graph.graph.selection is not None:
-                tensors.extend(vars(graph.graph.selection).values())
-        for tensor in tensors:
-            if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
-                tensor.record_stream(stream)
+            graph.record_stream(stream)
+        for fields in (batch.inputs, batch.labels):
+            for tensor in fields.values():
+                if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                    tensor.record_stream(stream)
         return batch
 
     def close(self) -> None:
@@ -227,7 +222,11 @@ class _BatchPlanner:
         self._sample = False
 
     def update(self, batch: Batch) -> None:
-        """Sample device headroom to decide whether speculative prefetch is safe."""
+        """Estimate workspace from allocator peaks for the current batch.
+
+        Prefetch can overlap a larger batch. A process-wide peak only
+        calibrates the estimate when this forward and backward exceed it.
+        """
         geometry = batch.inputs["prepared_batch"]
         # Account for both padded outputs and any additional interaction sites.
         nodes = max(batch.inputs["atype"].numel(), geometry.atype.numel())

@@ -21,10 +21,15 @@ possible labels.
 | `dos.npy`      | $B$ total values                                              | `dos`       | `cdf`           |
 | `atom_dos.npy` | $N \times B$ values in coordinate order, bins varying fastest | `ados`      | `acdf`          |
 
-Each column of loss names gives suffixes for `start_pref_*` and
-`limit_pref_*`. Set both weights to zero to omit a term. Keep at least one
-term active and provide the corresponding labels. For example, the silicon
-input fits both the total and site-projected DOS directly.
+Use the suffixes above with `start_pref_*` and `limit_pref_*`. Set both
+weights to zero to omit a term. Keep at least one term active and supply
+its labels. By default `dp train` enables only `ados`.
+
+For total DOS labels alone, set `start_pref_dos` and `limit_pref_dos`
+to 1 and `start_pref_ados` and `limit_pref_ados` to 0. Before fitting both
+terms, compare the sum of the atomic labels with the total at each bin.
+The silicon example uses both terms with equal weights. Its reference
+spectra differ in this check, so the model cannot fit both exactly.
 
 The direct terms compare the spectra bin by bin. The cumulative terms
 compare the running sums $C_k=\sum_{q=0}^k g_q$ along each spectrum.
@@ -42,9 +47,11 @@ Run from a fresh copy of the source `examples/` directory. This DPA4C Nano
 example checks one training frame. Use a separate system to measure
 generalization.
 
-```bash
-dp train properties/dos/input.json -o dos.out.json
-dp test -m dos/model.ckpt-2.pt -s datasets/silicon -n 1 -a -d dos/check
+```{include} ../../../examples/properties/dos/README.md
+---
+start-after: <!-- dos -->
+end-before: <!-- /dos -->
+---
 ```
 
 `dp test` requires `dos.npy`. Adding `-a` also requires `atom_dos.npy`.

@@ -23,7 +23,7 @@ import dpdata
 system = dpdata.System("molecule", fmt="deepmd/npy")
 assert system.nopbc and system.get_nframes() == 2
 dpdata.MultiSystems(system).to("lmdb", "clean.lmdb")
-config = json.loads(Path("property.json").read_text())
+config = json.loads(Path("base.json").read_text())
 config["model"] = {
     "type_map": ["O", "H", "[MASK]"],
     "descriptor": {
@@ -89,11 +89,18 @@ and both boundary tokens. Padding never supplies a target. Raw distances
 in Å are centered at 6.312581655 and divided by 3.389926466 for this
 objective. The logged distance loss is dimensionless.
 
-## Use existing molecular data or weights
+## Convert Uni-Mol v1 data
 
 If you have trusted Uni-Mol v1 LMDB files, convert each split once in
 a fresh directory. The input contains Python pickles, which can run
-code when loaded.
+code when loaded. Choose new paths because conversion replaces the
+destination.
+
+Check molecule sizes before conversion. For molecules with more than
+256 atoms, this command keeps a random subset of 256. Raising the
+model's `max_atoms` later cannot recover discarded atoms. To keep larger
+molecules intact, call `convert_unimol_lmdb` from
+`deepmd.data.lmdb.unimol` with `max_atoms=None` in Python.
 
 ```bash
 python -m deepmd.data.lmdb.unimol ligands/train.lmdb training.lmdb
@@ -106,28 +113,29 @@ Use the output directories in `training_data.systems` and
 Check the reported molecule, frame and skipped-record counts.
 Each conformer becomes one frame.
 Unsupported elements and molecules with fewer than two atoms are
-skipped. Molecules above 256 atoms are sampled down to 256. Use
-`--add-2d-conformer` only if you want an additional RDKit conformer
-and have RDKit installed.
+skipped. Use `--add-2d-conformer` only if you want an additional RDKit
+conformer and have RDKit installed.
 
-For a supervised invariant property, start from `property.json` in a
-fresh example directory and replace only `model.descriptor` with the
-`unimol` descriptor above. Omit `virtual_token_position` to use the
-default `centroid` and preserve translation invariance. Keep the real
-elements in `type_map` and the labeled NPY system. This trains a
-property model from scratch. Read
-`dp skills read deepmd-properties references/properties-and-dos.md`
-for the scalar targets. Keep Uni-Mol inputs molecular and nonperiodic.
+## Fit an invariant property from scratch
 
-To read a local released Uni-Mol v1 encoder, match the presence of
-hydrogen atoms in your data to the chosen weights.
+In a fresh directory, run the preparation block in
+`dp skills read deepmd-properties` and **Prepare the scalar labels and
+input** in `dp skills read deepmd-properties references/properties-and-dos.md`.
+In `property.json`, replace only `model.descriptor` with the `unimol`
+descriptor above. Omit `virtual_token_position` to use the default
+`centroid` and preserve translation invariance. Keep the real elements
+in `type_map` and the labeled nonperiodic NPY system. Follow **Check the
+scalar prediction** in the same recipe to train and evaluate.
+
+## Read a released Uni-Mol encoder
+
+This function returns a 15-layer descriptor for use in Python. Its
+weights do not fit the two-layer example. The file contains no trained
+property head or DeePMD-kit restart state. Match the presence of
+hydrogen atoms in your data to the chosen Uni-Mol v1 weights.
 
 ```python
 from deepmd.execution.bindings.unimol import descriptor_from_unimol_checkpoint
 
 descriptor = descriptor_from_unimol_checkpoint("mol_pre_all_h_220816.pt")
 ```
-
-The returned descriptor has the released 15-layer architecture. The
-file supplies neither a trained property head nor a DeePMD-kit restart
-state. Its weights have different shapes from the two-layer example.

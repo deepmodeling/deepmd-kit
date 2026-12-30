@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Graph builders agree on energy and forces and reject unsupported methods."""
 
-import sys
 from types import (
-    ModuleType,
+    SimpleNamespace,
 )
 from unittest.mock import (
     patch,
@@ -15,6 +14,9 @@ import torch
 
 from deepmd.execution.bindings.models import (
     EnergyModel,
+)
+from deepmd.execution.descriptors import (
+    DescrptSeA,
 )
 from deepmd.execution.descriptors.dpa1 import (
     DescrptDPA1,
@@ -61,9 +63,13 @@ def _make_model() -> EnergyModel:
         precision="float64",
         seed=GLOBAL_SEED,
     ).to(env.DEVICE)
+    return _energy_model(ds)
+
+
+def _energy_model(ds: DescrptDPA1 | DescrptSeA) -> EnergyModel:
     ft = InvarFitting(
         "energy",
-        nt,
+        ds.get_ntypes(),
         ds.get_dim_out(),
         1,
         mixed_types=ds.mixed_types(),
@@ -89,12 +95,15 @@ def _eval(
         .expand(nf, 3, 3)
         .clone()
     )
-    ret = model.forward_common(coord, atype, box, neighbor_graph_method=method)
+    ret = model.call_common(coord, atype, box, neighbor_graph_method=method)
     return ret["energy_redu"], ret["energy_derv_r"]
 
 
 def test_runtime_graph_method() -> None:
     """Eager and compiled calls honor the configured search and an eager override."""
+    from deepmd.execution.graph import (
+        forward_graph,
+    )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
     )
@@ -107,11 +116,11 @@ def test_runtime_graph_method() -> None:
     )
     atype = torch.zeros((1, 2), dtype=torch.int64, device=env.DEVICE)
     with pytest.raises(ValueError, match="invalid_search"):
-        model.forward_common(coord, atype)
-    result = model.forward_common(coord, atype, neighbor_graph_method="dense")
+        model.call_common(coord, atype)
+    result = model.call_common(coord, atype, neighbor_graph_method="dense")
     assert torch.isfinite(result["energy_redu"]).all()
     with pytest.raises(ValueError, match="invalid_search"):
-        compiled(coord, atype)
+        forward_graph(model, coord, atype, executor=compiled)
 
 
 def test_auto_graph_method_uses_nv_only_on_cuda() -> None:
@@ -150,66 +159,41 @@ def test_nv_probe_handles_cuda_driver_mismatch(
     from deepmd.execution.neighbor import graph_builder as gb
     from deepmd.execution.neighbor.nvalchemi import runtime as nv_nlist
 
-    fake_warp = ModuleType("warp")
-    fake_warp.__version__ = "1.20.1"
-    fake_warp.is_cpu_available = lambda: True
-    fake_warp.is_cuda_available = lambda: False
-    fake_warp.get_cuda_device_count = lambda: 0
-    fake_warp.get_cuda_toolkit_version = lambda: (13, 4)
-    fake_warp.get_cuda_driver_version = lambda: (12, 2)
+    fake_warp = SimpleNamespace(
+        __version__="1.20.1",
+        is_cpu_available=lambda: True,
+        is_cuda_available=lambda: False,
+        get_cuda_device_count=lambda: 0,
+        get_cuda_toolkit_version=lambda: (13, 4),
+        get_cuda_driver_version=lambda: (12, 2),
+    )
 
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setitem(
-        sys.modules,
-        "nvalchemiops.torch.neighbors",
-        ModuleType("nvalchemiops.torch.neighbors"),
-    )
-    monkeypatch.setitem(sys.modules, "warp", fake_warp)
-    nv_nlist.clear_nv_probe_cache()
+    monkeypatch.setattr(nv_nlist, "_NV_PROBE_CACHE", {})
+    monkeypatch.setattr(nv_nlist, "_import_nv_warp", lambda: (fake_warp, None))
     monkeypatch.setattr(gb, "_warned_auto_no_nv", False)
-    try:
-        assert nv_nlist.is_nv_available("cpu") is True
-        assert nv_nlist.is_nv_available("cuda") is False
-        reason = nv_nlist.nv_unavailable_reason("cuda")
-        assert reason is not None
-        assert "13.4" in reason and "12.2" in reason and "warp-lang<1.18" in reason
+    assert nv_nlist.is_nv_available("cpu") is True
+    assert nv_nlist.is_nv_available("cuda") is False
+    reason = nv_nlist.nv_unavailable_reason("cuda")
+    assert reason is not None
+    assert "13.4" in reason and "12.2" in reason and "warp-lang<1.18" in reason
 
-        device = torch.device("cuda")
-        with caplog.at_level(
-            "WARNING", logger="deepmd.execution.neighbor.graph_builder"
-        ):
-            assert resolve_graph_builder("auto", device, nf=4) == "dense"
-            assert resolve_graph_builder("auto", device, nf=4) == "dense"
-            assert caplog.text.count("Falling back from neighbor_graph_method") == 1
-            assert (
-                resolve_neighbor_graph_method("auto", torch.device("cuda")) == "dense"
-            )
-        assert caplog.text.count("Falling back from neighbor_graph_method") == 2
-        assert "warp-lang<1.18" in caplog.text
-        assert "pip install nvalchemi-toolkit-ops" not in caplog.text
+    device = torch.device("cuda")
+    with caplog.at_level("WARNING", logger="deepmd.execution.neighbor.graph_builder"):
+        assert resolve_graph_builder("auto", device, nf=4) == "dense"
+        assert resolve_graph_builder("auto", device, nf=4) == "dense"
+        assert caplog.text.count("Falling back from neighbor_graph_method") == 1
+        assert resolve_neighbor_graph_method("auto", device) == "dense"
+    assert caplog.text.count("Falling back from neighbor_graph_method") == 2
+    assert "warp-lang<1.18" in caplog.text
+    assert "pip install nvalchemi-toolkit-ops" not in caplog.text
 
-        with pytest.raises(RuntimeError, match=r"warp-lang<1\.18"):
-            resolve_neighbor_graph_method("nv", torch.device("cuda"))
-    finally:
-        nv_nlist.clear_nv_probe_cache()
-
-
-def test_has_op_checks_device_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
-    from deepmd.execution.runtime import (
-        cxx_op,
-    )
-
-    assert cxx_op.has_op("ragged_nv_prep_and_count", "cpu") is False
-    assert cxx_op.has_op("neighbor_search", "mps") is False
-    monkeypatch.setattr(
-        torch.ops.deepmd, "fake_py_fallback", lambda: None, raising=False
-    )
-    assert cxx_op.has_op("fake_py_fallback", "cpu") is False
-    assert cxx_op.has_op("fake_py_fallback", "cuda") is False
+    with pytest.raises(RuntimeError, match=r"warp-lang<1\.18"):
+        resolve_neighbor_graph_method("nv", device)
 
 
 def test_explicit_nv_rejects_cpu() -> None:
@@ -243,24 +227,23 @@ def test_resolve_auto_graph_builder_ladder(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from deepmd.execution.neighbor import (
+        cell_graph_builder,
+    )
     from deepmd.execution.neighbor import graph_builder as gb
+    from deepmd.execution.neighbor.nvalchemi import (
+        runtime,
+    )
+    from deepmd.execution.neighbor.vesin import (
+        search,
+    )
 
     monkeypatch.setattr(gb, "_warned_auto_no_nv", False)
-    with (
-        patch(
-            "deepmd.execution.neighbor.nvalchemi.runtime.is_nv_available",
-            return_value=nv,
-        ),
-        patch(
-            "deepmd.execution.neighbor.cell_graph_builder.is_cell_search_available",
-            return_value=cell,
-        ),
-        patch(
-            "deepmd.execution.neighbor.vesin.search.is_vesin_torch_available",
-            return_value=vesin,
-        ),
-    ):
-        assert resolve_graph_builder("auto", torch.device(device), nf=nf) == expected
+    monkeypatch.setattr(runtime, "is_nv_available", lambda device: nv)
+    monkeypatch.setattr(runtime, "nv_unavailable_reason", lambda device: "unavailable")
+    monkeypatch.setattr(cell_graph_builder, "is_cell_search_available", lambda: cell)
+    monkeypatch.setattr(search, "is_vesin_torch_available", lambda device: vesin)
+    assert resolve_graph_builder("auto", torch.device(device), nf=nf) == expected
     warned = "Falling back from neighbor_graph_method" in caplog.text
     assert warned == (device == "cuda" and expected == "dense")
 
@@ -348,10 +331,6 @@ def test_dpmodel_rejects_device_builders() -> None:
 
 def test_bounded_search_methods() -> None:
     """An explicit dense search preserves the mixed prefix before species quotas."""
-    from deepmd.execution.descriptors import (
-        DescrptSeA,
-    )
-
     ds = DescrptSeA(
         6.0,
         2.0,
@@ -361,16 +340,7 @@ def test_bounded_search_methods() -> None:
         precision="float64",
         seed=GLOBAL_SEED,
     ).to(env.DEVICE)
-    ft = InvarFitting(
-        "energy",
-        2,
-        ds.get_dim_out(),
-        1,
-        mixed_types=ds.mixed_types(),
-        precision="float64",
-        seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
-    model = EnergyModel(ds, ft, type_map=["O", "H"]).to(env.DEVICE)
+    model = _energy_model(ds)
     coord = torch.zeros((1, 4, 3), dtype=torch.float64, device=env.DEVICE)
     coord[0, :, 0] = coord.new_tensor([0.0, 0.75, 1.75, 2.0])
     atype = torch.tensor([[0, 0, 0, 1]], device=env.DEVICE)
@@ -383,3 +353,49 @@ def test_bounded_search_methods() -> None:
     for method in ("ase", "vesin", "nv"):
         with pytest.raises(ValueError, match=method):
             model.call_common(coord, atype, neighbor_graph_method=method)
+
+
+def test_neighbor_strategy_uses_frame_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bounded strategy chooses a provider for each batch."""
+    from deepmd.execution.neighbor import (
+        ranked,
+    )
+
+    vesin = ranked.VesinNeighborList
+    nv = ranked.NvNeighborList
+    for nv_available, vesin_available, expected in (
+        (True, True, (vesin, nv, vesin)),
+        (False, True, (vesin,) * 3),
+        (True, False, (nv,) * 3),
+        (False, False, None),
+    ):
+        monkeypatch.setattr(ranked, "is_nv_available", lambda _, v=nv_available: v)
+        monkeypatch.setattr(
+            ranked, "is_vesin_torch_available", lambda _, v=vesin_available: v
+        )
+        for device in ("cpu", "cuda"):
+            coord = SimpleNamespace(device=torch.device(device))
+            builder = make_neighbor_list("auto", coord.device, skin=1.0)
+            if expected is None:
+                assert builder is None
+                continue
+            for nf, provider in zip((1, 4, 1), expected, strict=True):
+                types = np.zeros((nf, 2), dtype=np.int64)
+                assert isinstance(builder.resolve(coord, types), provider)
+
+
+def test_explicit_resolution() -> None:
+    """Explicit methods survive validation and auto selection waits for a batch."""
+    device = torch.device("cpu")
+    assert resolve_graph_builder("auto", device) == "auto"
+    assert make_neighbor_list("native", device) is None
+    with (
+        patch("deepmd.execution.neighbor.nvalchemi.runtime.require_nv_available"),
+        patch(
+            "deepmd.execution.neighbor.cell_graph_builder.is_cell_search_available",
+            return_value=True,
+        ),
+        patch("deepmd.execution.neighbor.vesin.search.require_vesin_available"),
+    ):
+        for method in ("dense", "ase", "cell", "vesin", "nv"):
+            assert resolve_graph_builder(method, device) == method

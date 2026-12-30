@@ -4,10 +4,7 @@
 import copy
 import dataclasses
 import functools
-import json
 import math
-import subprocess
-import sys
 from collections.abc import (
     Callable,
     Iterator,
@@ -27,13 +24,9 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor.default import (
-    DefaultNeighborList,
-)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     attach_edge_csr,
-    graph_from_dense_quartet,
 )
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
@@ -42,18 +35,22 @@ from deepmd.execution.kernels.dispatch import (
     backend_device_type,
 )
 from deepmd.execution.kernels.dpa4c.graph_compress import (
-    _portable_inputs,
-    build_compression_artifacts,
-    contact_edges_input,
-    cuda_shape_available,
     op_available,
 )
 from deepmd.execution.kernels.dpa4c.profile import (
+    cuda_shape_available,
     descriptor_profile,
 )
-
-from .....cases.paths import (
-    REPO_ROOT,
+from deepmd.execution.kernels.dpa4c.tables import (
+    build_compression_artifacts,
+    compressed_operator_arguments,
+    contact_edges_input,
+)
+from deepmd.execution.neighbor.graph_builder import (
+    build_neighbor_graph_for_method,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
 )
 
 _CPU = pytest.mark.skipif(
@@ -61,7 +58,7 @@ _CPU = pytest.mark.skipif(
     reason="the CPU backend and the compiled DPA4C CPU operator are required",
 )
 _GPU = pytest.mark.skipif(
-    not torch.cuda.is_available() or not op_available(),
+    not is_nvidia(backend_device_type()) or not op_available(),
     reason="CUDA and the compiled DPA4C operator are required",
 )
 
@@ -81,18 +78,7 @@ _MIXING_GAIN = 2000.0
 
 
 def _strengthen_mode_mixing(descriptor: DescrptDPA4C) -> None:
-    """Raise the mode mixing of a fresh descriptor to the scale of its FiLM terms.
-
-    The output layer of a fresh pair encoder gives mixing coefficients of
-    order 1e-4, against FiLM scales of order one, so the mixing of a wrong
-    slot, mode or source type stays below the tolerance of several
-    comparisons, those inside a contact clamp window among them. Scaling the mixing
-    columns ``[2C, 2C + C R)`` of that layer by ``_MIXING_GAIN`` gives the
-    coefficients of the profiles of 32 channels and more a mean magnitude of
-    0.06 to 0.31 and none above 0.89; those of the profiles of 8 and 16
-    channels reach a mean of 0.47 to 0.61, and in part the saturation of their
-    ``tanh`` bound, which keeps them below one.
-    """
+    """Amplify mode mixing so that swapping source types or radial modes exceeds tolerance."""
     film = descriptor.pair_film
     mixing = slice(2 * film.channels, (2 + film.radial_modes) * film.channels)
     with torch.no_grad():
@@ -100,14 +86,7 @@ def _strengthen_mode_mixing(descriptor: DescrptDPA4C) -> None:
 
 
 def _set_contact_edges(descriptor: DescrptDPA4C) -> None:
-    """Replace the data edges of the clamp of a descriptor by distinct ones.
-
-    The edges are a runtime buffer of the clamp, updated in place during
-    training; the test cluster is random, so its shortest contacts are not the
-    covalent bond lengths a fresh clamp starts from. The edge of the pair of
-    types ``a <= b`` is ``_EDGE_BASE + _EDGE_STEP * ((a + b) % 3) / 2``, which
-    differs between the pairs of up to three types and is symmetric.
-    """
+    """Assign one of three symmetric contact distances to each type pair."""
     edges = descriptor.contact_clamp.edges
     ntypes = edges.shape[0] - 1
     with torch.no_grad():
@@ -208,7 +187,7 @@ def _graph_template(
     """Build the last geometry once, independent of descriptor channels.
 
     Large slotted/tiling cases repeatedly use the same geometry across channel,
-    degree and compression variants. The default builder uses spatial cells
+    degree and compression variants. The cell list uses spatial bins
     on large clusters to avoid a quadratic distance matrix. Keep only one
     template so the CUDA matrix cannot accumulate GPU graphs.
     """
@@ -226,14 +205,26 @@ def _graph_template(
     atype = pattern[torch.arange(node_count, device=device) % len(types)].repeat(
         frames, 1
     )
-    quartet = DefaultNeighborList().build(coordinate, atype, None, rcut, [48])
-    graph, flat_type = graph_from_dense_quartet(*quartet)
-    graph = attach_edge_csr(
-        graph,
-        flat_type.shape[0],
-        canonicalize=canonical,
+    # Direct enumeration keeps small samples independent of native search.
+    # Large scan schedules use spatial bins with the same physical cutoff.
+    method = "dense" if node_count <= 256 else "cell"
+    edges = build_neighbor_graph_for_method(
+        method, coordinate.cpu(), atype.cpu(), None, rcut, None
     )
-    return graph, flat_type
+    graph = NeighborGraph(
+        n_node=edges.n_node.to(device),
+        edge_index=edges.edge_index.to(device),
+        edge_vec=edges.edge_vec.to(device),
+        edge_mask=edges.edge_mask.to(device),
+    )
+    if not canonical:
+        # A permuted payload must exercise actual indirection on both ends.
+        graph.edge_index = graph.edge_index.flip(1)
+        graph.edge_vec = graph.edge_vec.flip(0)
+        graph.edge_mask = graph.edge_mask.flip(0)
+    return attach_edge_csr(
+        graph, atype.numel(), canonicalize=canonical
+    ), atype.flatten()
 
 
 def _energy_fitting(
@@ -350,29 +341,6 @@ def _device_filling_nodes() -> int:
     return 2 * 24 * torch.cuda.get_device_properties("cuda").multi_processor_count + 17
 
 
-def _run_in_process(probe: Callable[..., Any], *arguments: Any) -> Any:
-    """Run a CUDA trace in a fresh process to avoid losing late CUPTI records."""
-    module = probe.__module__
-    code = (
-        "import importlib, json, sys\n"
-        "module = importlib.import_module(sys.argv[1])\n"
-        "result = getattr(module, sys.argv[2])(*json.loads(sys.argv[3]))\n"
-        "print('result:', json.dumps(result))\n"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", code, module, probe.__name__, json.dumps(arguments)],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + "\n" + result.stderr
-    (report,) = [
-        line for line in result.stdout.splitlines() if line.startswith("result:")
-    ]
-    return json.loads(report.removeprefix("result:"))
-
-
 def _contact_zones(
     descriptor: DescrptDPA4C,
     graph: NeighborGraph,
@@ -403,36 +371,62 @@ def _arguments(
     graph: NeighborGraph,
     atype: torch.Tensor,
     artifacts: dict[str, torch.Tensor] | None = None,
+    *,
+    spin: torch.Tensor | None = None,
 ) -> tuple:
-    if artifacts is None:
-        stride = 0.002 if graph.edge_vec.is_cuda else 0.01
-        artifacts = build_compression_artifacts(descriptor, stride=stride)
+    """Pack the graph with independent artifacts or the active snapshot."""
+    if artifacts is None and descriptor.compress:
+        tables = compressed_operator_arguments(descriptor, spin)
+        scalars = descriptor._compression_scalars
+    else:
+        if artifacts is None:
+            stride = 0.002 if graph.edge_vec.is_cuda else 0.01
+            artifacts = build_compression_artifacts(descriptor, stride=stride)
+        tables = (
+            artifacts["data"],
+            artifacts["basis_table"],
+            artifacts["basis_matrix"],
+            artifacts["pair_film"],
+            artifacts["pair_mixing"],
+            artifacts["type_embedding"],
+            artifacts["readout_matrices"],
+            artifacts["coupling_meta"],
+            artifacts["coupling_entry"],
+            artifacts["coupling_value"],
+            artifacts["output_mean"],
+            artifacts["output_inv_std"],
+            artifacts["spin_type"][:0] if spin is None else spin,
+            artifacts["spin_pair"],
+            artifacts["spin_type"],
+            contact_edges_input(descriptor),
+        )
+        scalars = (
+            *(float(value) for value in artifacts["info"]),
+            0.0 if descriptor.contact_clamp is None else descriptor.contact_clamp.inner,
+        )
     return (
         graph.edge_index,
         graph.edge_mask,
         graph.destination_order,
         graph.destination_row_ptr,
         atype,
-        artifacts["data"],
-        artifacts["basis_table"],
-        artifacts["basis_matrix"],
-        artifacts["pair_film"],
-        artifacts["pair_mixing"],
-        artifacts["type_embedding"],
-        artifacts["readout_matrices"],
-        artifacts["coupling_meta"],
-        artifacts["coupling_entry"],
-        artifacts["coupling_value"],
-        artifacts["output_mean"],
-        artifacts["output_inv_std"],
-        artifacts["spin_type"][:0],
-        artifacts["spin_pair"],
-        artifacts["spin_type"],
-        contact_edges_input(descriptor),
+        *tables,
         bool(graph.destination_sorted),
         int(descriptor.lmax),
-        *(float(value) for value in artifacts["info"]),
-        0.0 if descriptor.contact_clamp is None else descriptor.contact_clamp.inner,
+        *scalars,
+    )
+
+
+def _graph_slots() -> dict[str, int]:
+    """Map the generic operator schema after the leading edge vectors."""
+    operator = torch.ops.deepmd.dpa4c_graph_compress.default
+    return {arg.name: i for i, arg in enumerate(operator._schema.arguments[1:])}
+
+
+def _moments(nodes: int, device: torch.device, seed: int) -> torch.Tensor:
+    generator = torch.Generator(device=device).manual_seed(seed)
+    return torch.randn(
+        nodes, 3, dtype=torch.float32, device=device, generator=generator
     )
 
 
@@ -447,22 +441,6 @@ def _descriptor_backward(
     return torch.ops.deepmd.dpa4c_graph_compress_backward(
         cotangent, state, edge_vec, *arguments, no_pair, no_pair
     )[:3]
-
-
-def _spin_free(arguments: tuple) -> tuple:
-    """Return the positional arguments of the reference of a spin-free descriptor.
-
-    The reference (`_reference_descriptor`) reads the radial table itself, so
-    the low-rank table and its expansion are dropped, and takes the native
-    spin block by keyword, so the empty spin block is dropped as well.
-    """
-    portable = _portable_inputs(arguments)
-    return (*portable[:15], *portable[18:])
-
-
-def _with_spin(arguments: tuple, spin: torch.Tensor) -> tuple:
-    """Place per-node magnetic moments in the operator's spin slot."""
-    return (*arguments[:17], spin, *arguments[18:])
 
 
 @contextmanager

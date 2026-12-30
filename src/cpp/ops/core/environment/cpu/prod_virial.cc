@@ -36,7 +36,7 @@ void assemble_virial(T* virial,
 #pragma omp atomic
           virial[d] += value;
 #pragma omp atomic
-          atom_virial[j * 9 + d] += value;
+          atom_virial[std::size_t(j) * 9 + d] += value;
         }
       }
     }

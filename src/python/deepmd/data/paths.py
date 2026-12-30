@@ -14,8 +14,8 @@ from pathlib import (
 )
 from typing import (
     TYPE_CHECKING,
-    Any,
     Literal,
+    Self,
 )
 from weakref import (
     WeakValueDictionary,
@@ -28,13 +28,19 @@ from wcmatch.glob import (
     globfilter,
 )
 
+from deepmd.files import (
+    FileIdentity,
+    file_identity,
+)
+
 if TYPE_CHECKING:
     from collections.abc import (
+        Iterable,
         Iterator,
     )
 
-    from typing_extensions import (
-        Self,
+    from numpy.typing import (
+        DTypeLike,
     )
 
 
@@ -65,8 +71,14 @@ class DPPath(ABC):
         """Read an array."""
 
     @abstractmethod
-    def load_txt(self, **kwargs: Any) -> np.ndarray:
-        """Read an array from a text field or its HDF5 counterpart."""
+    def load_txt(
+        self, dtype: DTypeLike = None, *, ndmin: Literal[0, 1, 2] = 0
+    ) -> np.ndarray:
+        """Read a text field with at least zero, one or two dimensions.
+
+        By default text is parsed as floating point and HDF5 retains the
+        stored dtype. An explicit dtype converts either source.
+        """
 
     @abstractmethod
     def save_numpy(self, arr: np.ndarray) -> None:
@@ -136,8 +148,10 @@ class DPOSPath(DPPath):
     def load_numpy(self) -> np.ndarray:
         return np.load(self.path)
 
-    def load_txt(self, **kwargs: Any) -> np.ndarray:
-        return np.loadtxt(self.path, **kwargs)
+    def load_txt(
+        self, dtype: DTypeLike = None, *, ndmin: Literal[0, 1, 2] = 0
+    ) -> np.ndarray:
+        return np.loadtxt(self.path, dtype=dtype, ndmin=ndmin)
 
     def save_numpy(self, arr: np.ndarray) -> None:
         self._check_writable()
@@ -173,7 +187,7 @@ class DPOSPath(DPPath):
 
 # Several systems may share one HDF5 file. Its readers own the handle,
 # so releasing the last live path also releases the file descriptor.
-_readers: WeakValueDictionary[str, h5py.File] = WeakValueDictionary()
+_readers: WeakValueDictionary[FileIdentity, h5py.File] = WeakValueDictionary()
 
 
 class DPH5Path(DPPath):
@@ -183,11 +197,12 @@ class DPH5Path(DPPath):
         self.mode = mode
         self.root_path, _, name = str(path).partition("#")
         self._name = name or "/"
-        handle = _readers.get(self.root_path) if mode == "r" else None
+        identity = file_identity(self.root_path) if mode == "r" else None
+        handle = _readers.get(identity) if identity is not None else None
         if handle is None or not handle.id.valid:
             handle = h5py.File(self.root_path, mode)
-            if mode == "r":
-                _readers[self.root_path] = handle
+            if identity is not None:
+                _readers[identity] = handle
         self._handle = handle
 
     @property
@@ -208,12 +223,20 @@ class DPH5Path(DPPath):
         child._name = name
         return child
 
-    def load_numpy(self) -> np.ndarray:
-        return self.root[self._name][:]
+    def dataset(self) -> h5py.Dataset:
+        """Borrow the dataset for slicing while this path owns its handle."""
+        return self.root[self._name]
 
-    def load_txt(self, dtype: np.dtype | None = None, **kwargs: Any) -> np.ndarray:
-        array = self.load_numpy()
-        return array.astype(dtype) if dtype is not None else array
+    def load_numpy(self) -> np.ndarray:
+        return self.dataset()[...]
+
+    def load_txt(
+        self, dtype: DTypeLike = None, *, ndmin: Literal[0, 1, 2] = 0
+    ) -> np.ndarray:
+        if ndmin not in (0, 1, 2):
+            raise ValueError(f"Expected ndmin of 0, 1 or 2, got {ndmin}.")
+        values = np.asarray(self.load_numpy(), dtype=dtype)
+        return np.array(values, ndmin=ndmin, copy=False)
 
     def save_numpy(self, arr: np.ndarray) -> None:
         file = self.writable_file()
@@ -279,9 +302,49 @@ class DPH5Path(DPPath):
 DatasetFormat = Literal["deepmd", "lmdb"]
 
 
+def read_system_list(datafile: str) -> list[str]:
+    """Read nonempty paths in file order, preserving repeated entries."""
+    with Path(datafile).open(encoding="utf-8") as stream:
+        systems = [path for line in stream if (path := line.strip())]
+    if not systems:
+        raise RuntimeError(f"No system paths found in {datafile!r}.")
+    return systems
+
+
 def is_lmdb(systems: str) -> bool:
     """Return whether a path identifies an LMDB dataset."""
     return systems.endswith(".lmdb") or Path(systems, "data.mdb").is_file()
+
+
+def system_files(
+    systems: Iterable[str], *, outputs: Iterable[str | Path] | None = None
+) -> Iterator[Path]:
+    """Yield files protected from writes for the selected dataset paths.
+
+    HDF5 groups share the entire container. For array directories, creating
+    a missing marker such as ``nopbc`` also changes the input. If every output
+    is new and outside the data file naming scheme, a per-column scan is
+    unnecessary. Existing outputs may be targets of links from any column.
+    """
+    markers = ("type.raw", "type_map.raw", "nopbc")
+    scan_arrays = outputs is None or any(
+        target.name in markers
+        or target.suffix == ".npy"
+        or target.exists()
+        or target.is_symlink()
+        for target in map(Path, outputs)
+    )
+    for system in dict.fromkeys(map(str, systems)):
+        path = Path(system)
+        if not path.is_dir():
+            yield Path(system.partition("#")[0])
+        elif is_lmdb(system):
+            yield path / "data.mdb"
+            yield path / "lock.mdb"
+        elif scan_arrays:
+            for marker in markers:
+                yield path / marker
+            yield from path.glob("set.*/*.npy")
 
 
 def _inside_lmdb(path: Path, root: Path) -> bool:

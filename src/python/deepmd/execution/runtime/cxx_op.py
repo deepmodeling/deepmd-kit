@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+"""Load DeePMD-kit PyTorch operators and query device registrations."""
+
 import os
 import platform
 from ctypes import (
@@ -14,13 +16,13 @@ from pathlib import (
 )
 
 import torch
-from packaging.version import (
-    Version,
-)
 
-from deepmd.execution.runtime.build import (
+from deepmd.build_info import (
     GLOBAL_CONFIG,
     SHARED_LIB_DIR,
+)
+from deepmd.execution.runtime import (
+    TORCH_VERSION,
 )
 
 
@@ -40,104 +42,86 @@ def _verify_loaded_library(module_file: Path) -> None:
         raise RuntimeError(message)
 
 
-def load_library(module_name: str) -> bool:
-    """Load OP library.
-
-    Parameters
-    ----------
-    module_name : str
-        Name of the module
-
-    Returns
-    -------
-    bool
-        Whether the library is loaded successfully
-    """
-    if platform.system() == "Windows":
-        ext = ".dll"
-        prefix = ""
-    else:
-        ext = ".so"
-        prefix = "lib"
-
-    module_file = (SHARED_LIB_DIR / (prefix + module_name)).with_suffix(ext).resolve()
-
-    if module_file.is_file():
-        # Skip if this library was already loaded by torch.ops.load_library.
-        if str(module_file) in torch.ops.loaded_libraries:
-            return True
-        # C++ and LAMMPS can load operators outside torch.ops.load_library.
-        # Loading an additional copy aborts inside the schema constructors.
-        if hasattr(torch.ops.deepmd, "enable_mpi"):
-            if platform.system() == "Linux":
-                _verify_loaded_library(module_file)
-            return True
-        # Repaired wheels resolve MPI only when loading their native module.
-        if GLOBAL_CONFIG.get("cibuildwheel") == "1" and platform.system() in (
-            "Linux",
-            "Darwin",
-        ):
-            load_mpi_library()
-        try:
-            torch.ops.load_library(module_file)
-        except OSError as e:
-            # check: CXX11_ABI_FLAG; version
-            # from our op
-            PT_VERSION = GLOBAL_CONFIG["pt_version"]
-            PT_CXX11_ABI_FLAG = int(GLOBAL_CONFIG["pt_cxx11_abi_flag"])
-            # from torch
-            # strip the local version
-            pt_py_version = Version(torch.__version__).public
-            pt_cxx11_abi_flag = int(torch.compiled_with_cxx11_abi())
-
-            if PT_CXX11_ABI_FLAG != pt_cxx11_abi_flag:
-                raise RuntimeError(
-                    "This deepmd-kit package was compiled with "
-                    f"CXX11_ABI_FLAG={PT_CXX11_ABI_FLAG}, but PyTorch runtime was compiled "
-                    f"with CXX11_ABI_FLAG={pt_cxx11_abi_flag}. These two library ABIs are "
-                    f"incompatible and thus an error is raised when loading {module_name}. "
-                    "You need to rebuild deepmd-kit against this PyTorch "
-                    "runtime."
-                ) from e
-
-            if PT_VERSION != pt_py_version:
-                raise RuntimeError(
-                    "The version of PyTorch used to compile this "
-                    f"deepmd-kit package is {PT_VERSION}, but the version of PyTorch "
-                    f"runtime you are using is {pt_py_version}. These two versions are "
-                    f"incompatible and thus an error is raised when loading {module_name}. "
-                    f"You need to install PyTorch {PT_VERSION}, or rebuild deepmd-kit "
-                    f"against PyTorch {pt_py_version}.\nIf you are using a wheel from "
-                    "PyPI, you may consider rebuilding deepmd-kit with "
-                    "`pip install deepmd-kit --no-binary deepmd-kit` "
-                    "instead."
-                ) from e
+def _check_operator_build(module_file: Path, system: str) -> None:
+    """Verify the linked LibTorch ABI before registering operator schemas."""
+    built_version = GLOBAL_CONFIG["pt_version"].partition("+")[0]
+    if TORCH_VERSION.base_version != built_version:
+        raise RuntimeError(
+            f"{module_file} was built with PyTorch {built_version}, "
+            f"running PyTorch {TORCH_VERSION}. Install PyTorch {built_version} "
+            "or rebuild DeePMD-kit against the installed PyTorch."
+        )
+    if system == "Linux":
+        built_abi = int(GLOBAL_CONFIG["pt_cxx11_abi_flag"])
+        running_abi = int(torch.compiled_with_cxx11_abi())
+        if built_abi != running_abi:
             raise RuntimeError(
-                f"Could not load {module_file}: {e}. Check that its runtime "
-                "dependencies are available to the dynamic loader."
-            ) from e
+                f"{module_file} was built with CXX11_ABI_FLAG={built_abi}, "
+                f"running with CXX11_ABI_FLAG={running_abi}. "
+                "Rebuild DeePMD-kit against the installed PyTorch."
+            )
+
+    # Standalone SDK kernels can target CUDA with a CPU-only LibTorch.
+    # Only device-specific tensor operators constrain the PyTorch build.
+    device = GLOBAL_CONFIG.get("pt_device")
+    if device == "cuda":
+        major = GLOBAL_CONFIG["cuda_version"].partition(".")[0]
+        cuda = torch.version.cuda
+        if cuda is None or cuda.partition(".")[0] != major:
+            raise RuntimeError(
+                f"{module_file} requires PyTorch built for CUDA {major}.x, "
+                f"found PyTorch {TORCH_VERSION} with torch.version.cuda={cuda!r}."
+            )
+    if device == "rocm" and torch.version.hip is None:
+        raise RuntimeError(
+            f"{module_file} requires PyTorch built for ROCm, "
+            f"found PyTorch {TORCH_VERSION} without HIP support."
+        )
+
+
+def _load_operator_library() -> bool:
+    """Load the installed PyTorch operator library at most once."""
+    system = platform.system()
+    filename = "deepmd_op_pt.dll" if system == "Windows" else "libdeepmd_op_pt.so"
+    module_file = (SHARED_LIB_DIR / filename).resolve()
+    if not module_file.is_file():
+        return False
+    _check_operator_build(module_file, system)
+    if str(module_file) in torch.ops.loaded_libraries:
         return True
-    return False
+    # C++ and LAMMPS can load operators outside torch.ops.load_library.
+    # Loading an additional copy aborts inside the schema constructors.
+    if hasattr(torch.ops.deepmd, "enable_mpi"):
+        if system == "Linux":
+            _verify_loaded_library(module_file)
+        return True
+
+    if GLOBAL_CONFIG.get("cibuildwheel") == "1" and system in ("Linux", "Darwin"):
+        _load_mpi_library(system)
+    try:
+        torch.ops.load_library(module_file)
+    except OSError as error:
+        raise RuntimeError(
+            f"Could not load {module_file} ({error}). "
+            "Check that the dynamic loader can find the required libraries."
+        ) from error
+    return True
 
 
-def load_mpi_library() -> None:
-    """Load MPI library.
-
-    When building with cibuildwheel, the link to the MPI library is lost
-    after the wheel is repaired.
-    """
-    if platform.system() == "Linux":
-        libname = "libmpi.so.*"
-    elif platform.system() == "Darwin":
-        libname = "libmpi.*.dylib"
-    else:
-        raise RuntimeError("Unsupported platform")
-    MPI_LIB = next(p for p in metadata.files("mpich") if p.match(libname)).locate()
-    # use CDLL to load the library
-    CDLL(MPI_LIB, mode=RTLD_GLOBAL)
+def _load_mpi_library(system: str) -> None:
+    """Preload the MPI dependency of a repaired wheel before loading operators."""
+    pattern = "libmpi.so.*" if system == "Linux" else "libmpi.*.dylib"
+    files = metadata.files("mpich") or ()
+    library = next((entry for entry in files if entry.match(pattern)), None)
+    if library is None:
+        raise RuntimeError(
+            f"Could not find {pattern} in the installed mpich package. "
+            f"Install an MPICH build for {system}."
+        )
+    CDLL(library.locate(), mode=RTLD_GLOBAL)
 
 
-ENABLE_CUSTOMIZED_OP = load_library("deepmd_op_pt")
+ENABLE_CUSTOMIZED_OP = _load_operator_library()
 
 
 _DISPATCH_KEYS: dict[str, str] = {"cpu": "CPU", "cuda": "CUDA"}

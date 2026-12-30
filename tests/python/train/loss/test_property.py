@@ -13,33 +13,32 @@ from deepmd.train.loss import (
 )
 
 
-def test_constant_property_scale() -> None:
-    """A constant column retains unit weight unless explicitly rescaled."""
+def test_property_scale() -> None:
+    """Property names cannot supply an implicit objective scale."""
 
     def tensor(values: list) -> torch.Tensor:
         return torch.tensor(values, dtype=torch.float64, device=DEVICE)
 
     pred = tensor([[8, 12], [2, 2], [np.nan, np.nan]]).requires_grad_()
     model = {
-        "volume": pred,
+        "_out_std": pred,
         "mask": tensor([[1, 1], [1, 0], [0, 0]]),
-        "_out_bias": tensor([1e25, 1e25]),
-        "_out_std": tensor([0, 2]),
     }
     labels = {
-        "volume": tensor([[6, 4], [3, 6], [np.nan, np.nan]]),
+        "_out_std": tensor([[6, 4], [3, 6], [np.nan, np.nan]]),
     }
-    # Per-atom residuals are (1, 4) and (-1, -4). Doubling both
-    # normalization scales divides the MSE and its gradient by four.
-    for scale, factor in ((None, 1.0), ([2.0, 4.0], 0.25)):
-        loss = PropertyLoss(2, "volume", loss_func="mse", out_std=scale)
+    # Per-atom residuals are (1, 4) and (-1, -4). Component scales
+    # affect only the objective and its gradient.
+    for scale, expected, grad in (
+        (None, 34.0, [[1, 4], [-2, -8], [0, 0]]),
+        ([2.0, 4.0], 2.5, [[0.25, 0.25], [-0.5, -0.5], [0, 0]]),
+    ):
+        loss = PropertyLoss(2, "_out_std", loss_func="mse", out_std=scale)
         value, metrics = loss(1.0, 2, model, labels)
         (gradient,) = torch.autograd.grad(value, pred)
-        assert value.item() == 10.0 * factor
+        assert value.item() == expected
         assert metrics["mae"].item() == 2.5
-        torch.testing.assert_close(
-            gradient, factor * tensor([[1, 1], [-2, -2], [0, 0]])
-        )
+        torch.testing.assert_close(gradient, tensor(grad))
     with pytest.raises(ValueError, match="out_std"):
         PropertyLoss(2, "volume", out_std=[0.0, 2.0])
 

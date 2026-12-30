@@ -9,7 +9,9 @@ atomic parameters and charge state either per frame or once for reuse
 across the batch.
 """
 
-import os
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 
@@ -51,12 +53,13 @@ _COORDS_ALT = np.array(
     dtype=np.float64,
 ).reshape(1, nio.NATOMS, 3)
 
-# The state the archive is frozen with, and one the caller asks for instead.
+# The alternate state separates the two energy references by more than
+# twice the single-precision tolerance so a frame broadcast cannot pass.
 _DEFAULT_CHG_SPIN = np.array([[0.0, 1.0]], dtype=np.float64)
-_OTHER_CHG_SPIN = np.array([[1.0, 2.0]], dtype=np.float64)
+_OTHER_CHG_SPIN = np.array([[1.0, 4.0]], dtype=np.float64)
 
 
-def _write_ref(pt2_path: str, ref_path: str) -> None:
+def _write_ref(archive: Path) -> None:
     """Evaluate the reference cases and write the C++ sidecar."""
     from deepmd.infer import (
         DeepPot,
@@ -67,9 +70,17 @@ def _write_ref(pt2_path: str, ref_path: str) -> None:
         "frame1": (_COORDS_ALT, _DEFAULT_CHG_SPIN),
         "frame0_other_state": (nio.COORDS, _OTHER_CHG_SPIN),
     }
-    sections = {}
+    system = nio.system(nio.COORDS)
+    system.update(
+        coord_alt=_COORDS_ALT,
+        fparam=_FPARAM,
+        aparam=_APARAM,
+        charge_spin=_DEFAULT_CHG_SPIN,
+        other_charge_spin=_OTHER_CHG_SPIN,
+    )
+    sections = {"system": system}
     energies = {}
-    with DeepPot(pt2_path) as dp:
+    with DeepPot(str(archive)) as dp:
         assert dp.has_spin
         for name, (coords, charge_spin) in cases.items():
             sections[name], energies[name] = nio_reference(
@@ -82,23 +93,17 @@ def _write_ref(pt2_path: str, ref_path: str) -> None:
                 charge_spin=charge_spin,
             )
 
-    # Anti-vacuity: the C++ regressions compare frames against each other and
-    # states against each other, and both comparisons need a real difference.
-    assert abs(energies["frame1"] - energies["frame0"]) > 1e-6, (
-        "the two frames must differ, or a multi-frame call answered from the "
-        "first frame alone would still match"
-    )
-    assert abs(energies["frame0_other_state"] - energies["frame0"]) > 1e-6, (
-        "the two charge states must differ, or a call that ignored the "
-        "requested state would still match"
-    )
+        implicit, _ = nio_reference(
+            dp, nio.COORDS, nio.CELL, "implicit default", fparam=_FPARAM, aparam=_APARAM
+        )
+        for key, values in implicit.items():
+            np.testing.assert_allclose(
+                values, sections["frame0"][key], rtol=1e-14, atol=1e-14, equal_nan=False
+            )
 
-    write_expected_ref(
-        ref_path,
-        sections=sections,
-        source_script=__file__,
-    )
-    print(f"Wrote {ref_path}")  # noqa: T201
+    assert abs(energies["frame1"] - energies["frame0"]) > 1e-6
+    assert abs(energies["frame0_other_state"] - energies["frame0"]) > 2e-4
+    write_expected_ref(archive.with_suffix(".expected"), sections, __file__)
 
 
 def main() -> None:
@@ -108,25 +113,23 @@ def main() -> None:
         deserialize_to_file,
     )
 
-    base_dir = model_dir(create=True)
-    pt2_path = os.path.join(base_dir, "deeppot_dpa4c_spin_graph.pt2")
+    archive = model_dir(create=True) / "deeppot_dpa4c_spin_graph.pt2"
 
     config = native_spin_config()
-    config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
+    config["descriptor"].update(
+        add_chg_spin_ebd=True, default_chg_spin=_DEFAULT_CHG_SPIN[0].tolist()
+    )
     config["fitting_net"].update(numb_fparam=2, numb_aparam=1)
     data = {"model": native_spin_weights(config), "model_def_script": config}
 
-    print(f"Exporting to {pt2_path} (lower_kind='graph') ...")  # noqa: T201
-    deserialize_to_file(pt2_path, data, do_atomic_virial=True, lower_kind="graph")
-    print("Export done.")  # noqa: T201
+    print(f"Exporting to {archive}")  # noqa: T201
+    deserialize_to_file(str(archive), data, do_atomic_virial=True, lower_kind="graph")
 
-    md = check_native_spin_metadata(pt2_path, [], message_passing=False)
+    md = check_native_spin_metadata(archive, [], message_passing=False)
     assert md["dim_fparam"] == 2
     assert md["dim_aparam"] == 1
     assert md["dim_chg_spin"] == 2
-    _write_ref(pt2_path, os.path.join(base_dir, "deeppot_dpa4c_spin_graph.expected"))
-
-    print("\nDone!")  # noqa: T201
+    _write_ref(archive)
 
 
 if __name__ == "__main__":

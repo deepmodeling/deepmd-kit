@@ -15,9 +15,7 @@ if(NOT BUILD_CPP_IF AND NOT ENABLE_PYTORCH)
 endif()
 
 enable_language(CXX)
-if(ENABLE_IPI
-   OR DEEPMD_INSTALL_SDK
-   OR USE_CUDA_TOOLKIT)
+if(ENABLE_IPI OR DEEPMD_INSTALL_SDK)
   enable_language(C)
 endif()
 include(Toolchain)

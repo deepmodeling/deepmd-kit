@@ -17,6 +17,9 @@ from deepmd.execution.descriptors.dpa4c import (
 from deepmd.execution.runtime import (
     env,
 )
+from deepmd.execution.runtime.precision import (
+    precision_scope,
+)
 from deepmd.train.update.hybrid_muon import (
     parameter_roles,
 )
@@ -25,7 +28,6 @@ from .support import (
     CONFIG,
     build_graph,
     dense_inputs,
-    edge_features,
     evaluate,
 )
 from .tensors import (
@@ -78,12 +80,27 @@ def test_first_radial_layer_uses_adamw() -> None:
     }
 
 
+def test_float16_padding_preserves_edge_geometry_and_gradients() -> None:
+    """Guard edges and zero-displacement slots leave physical bonds unchanged."""
+    descriptor = tensor_descriptor(precision="float16", channels=8)
+    coord, atype = tensor_cluster()
+    coord = coord[:, :2].requires_grad_()
+    atype = atype[:, :2]
+    nlist = atype.new_tensor([[[1], [0]]])
+    reference = descriptor(coord, atype, nlist)[0]
+    padded = descriptor(coord, atype, torch.nn.functional.pad(nlist, (0, 1), value=-1))[
+        0
+    ]
+    torch.testing.assert_close(padded, reference)
+    (force,) = torch.autograd.grad(padded.sum(), coord)
+    (expected,) = torch.autograd.grad(reference.sum(), coord)
+    assert torch.count_nonzero(expected)
+    torch.testing.assert_close(force, expected)
+
+
 def test_soft_saturation_preserves_float16_values_and_derivatives() -> None:
-    from deepmd.dpmodel.descriptor.dpa4c_nn.attention import (
+    from deepmd.dpmodel.descriptor.dpa4c_nn.utils import (
         soft_saturate,
-    )
-    from deepmd.execution.kernels.dpa4c.attention import (
-        _soft_saturate,
     )
 
     value = torch.tensor(
@@ -98,18 +115,17 @@ def test_soft_saturation_preserves_float16_values_and_derivatives() -> None:
         expected.sum(), reference, create_graph=True
     )
     (expected_second,) = torch.autograd.grad(expected_first.sum(), reference)
-    for saturate in (soft_saturate, _soft_saturate):
-        result = saturate(value, 2.0)
-        (first,) = torch.autograd.grad(result.sum(), value, create_graph=True)
-        (second,) = torch.autograd.grad(first.sum(), value)
-        for actual, target in zip(
-            (result, first, second),
-            (expected, expected_first, expected_second),
-            strict=True,
-        ):
-            torch.testing.assert_close(
-                actual, target.to(torch.float16), rtol=3e-3, atol=5e-4
-            )
+    result = soft_saturate(value, 2.0)
+    (first,) = torch.autograd.grad(result.sum(), value, create_graph=True)
+    (second,) = torch.autograd.grad(first.sum(), value)
+    for actual, target in zip(
+        (result, first, second),
+        (expected, expected_first, expected_second),
+        strict=True,
+    ):
+        torch.testing.assert_close(
+            actual, target.to(torch.float16), rtol=3e-3, atol=5e-4
+        )
 
 
 @pytest.mark.parametrize("structure", [*STRUCTURES, {**RADIAL, **CLAMP}])
@@ -218,23 +234,27 @@ def test_coordinate_gradient_matches_finite_difference() -> None:
     reason="autocast only engages on CUDA",
 )
 @pytest.mark.parametrize("training", [True, False])
-@pytest.mark.parametrize(("amp_infer", "use_amp"), [(False, True), (True, False)])
+@pytest.mark.parametrize(("amp_infer", "train_amp"), [(False, True), (True, False)])
+@pytest.mark.parametrize("magnetic", [False, True])
 def test_amp_spans_the_edge_stage_and_stops_at_its_boundary(
-    use_amp: bool,
+    train_amp: bool,
+    magnetic: bool,
     amp_infer: bool,
     training: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Training and evaluation choose autocast independently.
 
-    The radial trunk and its mode head emit the autocast dtype. Destination
-    reductions and readout operate in the original single precision. CUDA
-    autocast leaves double operands unchanged.
+    The radial trunk and its mode head use autocast only without spin.
+    The resulting edge features always leave the stage in single precision.
     """
     with monkeypatch.context() as context:
         context.setenv("DP_AMP_INFER", "1" if amp_infer else "0")
         descriptor = tensor_descriptor(
-            channels=32, radial_modes=4, precision="float32", use_amp=use_amp
+            channels=32,
+            radial_modes=4,
+            precision="float32",
+            use_spin=[True, False] if magnetic else None,
         )
     descriptor.train(training)
     graph, atype_local = build_graph(descriptor, *tensor_cluster())
@@ -243,25 +263,34 @@ def test_amp_spans_the_edge_stage_and_stops_at_its_boundary(
         edge_vec=graph.edge_vec.to(torch.float32),
     )
 
-    observed: list[torch.dtype] = []
-    handles = [
-        layer.register_forward_hook(
-            lambda module, args, output: observed.append(output.dtype)
-        )
-        for layer in (
-            *descriptor.radial_embedding.layers,
-            descriptor.radial_mode_head,
-        )
-    ]
+    spin = None
+    if magnetic:
+        moments = torch.ones((atype_local.numel(), 3), device=env.DEVICE)
+        spin = descriptor.spin.conditioned_spin(moments, atype_local)
+    layers = [*descriptor.radial_embedding.layers, descriptor.radial_mode_head]
+    observed: dict[torch.nn.Module, list[torch.dtype]] = {layer: [] for layer in layers}
+
+    def record(module: torch.nn.Module, args: tuple, output: torch.Tensor) -> None:
+        observed[module].append(output.dtype)
+
+    handles = [layer.register_forward_hook(record) for layer in layers]
     try:
-        features = edge_features(descriptor, graph, atype_local)
+        with precision_scope(torch.bfloat16 if train_amp else None):
+            features = descriptor.build_edge_features(
+                graph,
+                atype_local,
+                descriptor.pair_film.pair_latent(descriptor.type_embedding.call()),
+                conditioned_spin=spin,
+            )
     finally:
         for handle in handles:
             handle.remove()
 
-    active = use_amp if training else amp_infer
+    active = (train_amp if training else amp_infer) and not magnetic
     expected = torch.bfloat16 if active else torch.float32
-    assert observed and all(dtype is expected for dtype in observed)
+    for layer, dtypes in observed.items():
+        assert dtypes and set(dtypes) == {expected}, layer
     for feature in features:
-        assert feature.dtype == torch.float32
-        assert torch.isfinite(feature).all()
+        if feature is not None:
+            assert feature.dtype == torch.float32
+            assert torch.isfinite(feature).all()

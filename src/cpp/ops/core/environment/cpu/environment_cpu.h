@@ -36,20 +36,21 @@ int format_row(int* output,
                const int* neighbors,
                std::size_t count,
                float rcut,
-               const std::vector<int>& sec) {
+               const std::vector<int>& sec,
+               int mask = -1) {
   std::fill_n(output, sec.back(), -1);
   std::vector<NeighborInfo<float>> candidates;
   candidates.reserve(count);
   const float rcut2 = rcut * rcut;
   for (std::size_t k = 0; k < count; ++k) {
-    const int j = neighbors[k];
+    const int j = neighbors[k] & mask;
     if (type[j] < 0) {
       continue;
     }
     float diff[3];
     for (int d = 0; d < 3; ++d) {
-      diff[d] = static_cast<float>(coord[3 * j + d]) -
-                static_cast<float>(coord[3 * center + d]);
+      diff[d] = static_cast<float>(coord[std::size_t(j) * 3 + d]) -
+                static_cast<float>(coord[std::size_t(center) * 3 + d]);
     }
     const float r2 = dot3(diff, diff);
     if (r2 <= rcut2) {
@@ -79,20 +80,20 @@ void evaluate_row(T* values,
                   int center,
                   const int* neighbors,
                   const std::vector<int>& sec,
-                  float rmin,
-                  float rmax,
+                  detail::type_identity_t<T> rmin,
+                  detail::type_identity_t<T> rmax,
                   const SimulationRegion<T>* region = nullptr) {
-  const int nnei = sec.back();
+  const std::size_t nnei = sec.back();
   if (nnei == 0) {
     return;
   }
   std::fill_n(values, nnei * Components, T(0));
   std::fill_n(deriv, nnei * Components * 3, T(0));
   std::fill_n(rij, nnei * 3, T(0));
-  const T* origin = coord + center * 3;
+  const T* origin = coord + std::size_t(center) * 3;
   for (std::size_t t = 1; t < sec.size(); ++t) {
-    for (int k = sec[t - 1]; k < sec[t] && neighbors[k] >= 0; ++k) {
-      const T* pos = coord + neighbors[k] * 3;
+    for (std::size_t k = sec[t - 1]; k < sec[t] && neighbors[k] >= 0; ++k) {
+      const T* pos = coord + std::size_t(neighbors[k]) * 3;
       T* diff = rij + k * 3;
       if (region) {
         region->diffNearestNeighbor(pos[0], pos[1], pos[2], origin[0],

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Output, layout and communication records of a deployment program."""
 
+import logging
 from dataclasses import (
     asdict,
 )
@@ -20,10 +21,21 @@ from deepmd.dpmodel.model.native_spin_model import (
 from deepmd.dpmodel.serialization import (
     CANONICAL_LOWER_KIND,
 )
+from deepmd.execution.geometry.communication import (
+    supports_exchange,
+)
+from deepmd.execution.kernels.dispatch import (
+    backend_device,
+)
+from deepmd.execution.programs.archive import (
+    COMPACT_INDEX_LAYOUT,
+)
 from deepmd.execution.programs.contract import (
     CanonicalRoute,
     collect_common_graph_metadata,
 )
+
+log = logging.getLogger(__name__)
 
 
 class Communication(Enum):
@@ -52,18 +64,32 @@ def archive_metadata(
     lower_kind: str = "graph",
     canonical_route: CanonicalRoute | None = None,
     with_comm: bool = True,
+    device: torch.device | None = None,
 ) -> dict[str, Any]:
     """Bind the physical outputs, graph layout and communication inputs of a lower."""
     meta = collect_common_graph_metadata(model, lower_kind=lower_kind)
-    # The output definition derives masks, reductions and derivatives from
-    # the physical fitting variables when the archive is loaded.
+    # The fitting variables determine all response shapes and reductions.
+    output_def = model.model_output_def()
     meta["fitting_output_defs"] = [
         field.serialize()
-        for field in model.model_output_def().def_outp.get_data().values()
+        for field in output_def.def_outp.values()
         if field.name != "mask"
     ]
     exchange = communication(model, lower_kind)
-    meta["has_comm_artifact"] = with_comm and exchange is Communication.SEPARATE
+    if exchange is Communication.SEPARATE and not with_comm:
+        exchange = Communication.LOCAL
+    # Fused engines own their exchange. Generic programs need the operator
+    # on the target even when tracing takes place on the CPU.
+    if exchange is not Communication.LOCAL and lower_kind != CANONICAL_LOWER_KIND:
+        target = backend_device(device)
+        if not supports_exchange(target, compact=exchange is Communication.MAIN):
+            log.warning(
+                "The loaded operators do not support feature exchange on %s. "
+                "Exporting a single-domain model.",
+                target,
+            )
+            exchange = Communication.LOCAL
+    meta["has_comm_artifact"] = exchange is Communication.SEPARATE
     meta["graph_main_halo"] = exchange is Communication.MAIN
     meta["has_message_passing"] = bool(model.atomic_model.has_message_passing())
     # Single-rank external graphs can keep periodic images as independent
@@ -78,8 +104,7 @@ def archive_metadata(
         assert canonical_route is not None
         route = canonical_route
         meta["canonical_evaluator"] = route.evaluator
-        meta["canonical_index_dtype"] = "auto"
-        meta["canonical_index_storage"] = "byte_words"
+        meta.update(COMPACT_INDEX_LAYOUT)
         meta["canonical_requires_source_csr"] = route.requires_source_csr
         meta["canonical_requires_reciprocal"] = route.requires_reciprocal
         meta["canonical_has_long_range"] = route.readout is not None

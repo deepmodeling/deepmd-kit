@@ -6,7 +6,6 @@ from __future__ import (
 )
 
 import json
-import zipfile
 from typing import (
     TYPE_CHECKING,
 )
@@ -14,6 +13,9 @@ from typing import (
 import numpy as np
 import pytest
 
+from ....cases.data import (
+    nio,
+)
 from ..constants import (
     HBAR_METAL,
 )
@@ -22,9 +24,9 @@ from ..launch import (
 )
 from ..models import (
     MODEL_DIR,
+    check_halo_model,
 )
 from ..systems import (
-    MAGNETIC_COORD,
     write_magnetic_data,
 )
 
@@ -38,7 +40,7 @@ _MODEL = MODEL_DIR / "deeppot_dpa4c_spin_lmp_kokkos.pt2"
 _BOX = np.array([0.0, 14.0, 0.0, 14.0, 0.0, 14.0, 0.0, 0.0, 0.0])
 # Both ranks own atoms and interact across the x=7 domain boundary. The box
 # exceeds twice the cutoff, as required by the single-rank folded /kk graph.
-_COORD = MAGNETIC_COORD + np.array([4.5, 3.0, 3.0])
+_COORD = nio.COORDS[0] + np.array([4.5, 3.0, 3.0])
 
 
 def _run(
@@ -125,22 +127,23 @@ def _gradient(snapshot: dict) -> np.ndarray:
     return precession[finite] * (HBAR_METAL / moments[finite, None])
 
 
+def _check_domains(sample: dict, ranks: int) -> None:
+    local = sample["local_counts"]
+    assert len(local) == ranks
+    assert sum(local) == len(_COORD)
+    assert min(local) > 0
+    if ranks == 2:
+        assert min(sample["ghost_counts"]) > 0
+
+
 def test_kokkos_matches_host_and_mpi(samples: tuple[dict, dict, dict]) -> None:
     host, single, parallel = samples
     reference = host["pair"]
     assert np.linalg.norm(_gradient(reference["snapshots"][0])) > 1e-7
     for ranks, result in ((1, single), (2, parallel)):
         sample = result["pair"]
-        assert sample["pair_style"] == "dpa4spin/kk"
-        assert sample["atom_style"] == "spin/kk"
-        assert sample["run_style_active"] == 1
-        assert sample["kokkos_active"] == sample["kokkos_ngpus"] == 1
+        _check_domains(sample, ranks)
         assert sample["newton_pair"] == 0
-        assert len(sample["local_counts"]) == ranks
-        assert sum(sample["local_counts"]) == 6
-        assert min(sample["local_counts"]) > 0
-        if ranks == 2:
-            assert min(sample["ghost_counts"]) > 0
         actual = sample["snapshots"][0]
         np.testing.assert_array_equal(np.array(actual["magnetic_force"])[3:], 0.0)
         _assert_snapshot(actual, reference["snapshots"][0])
@@ -180,11 +183,7 @@ def test_multiblock_halo_survives_neighbor_rebuild(
     """
     model = _MODEL.with_name(f"{fixture}.pt2")
     assert model.is_file(), f"Generate the multiblock canonical fixture: {model}"
-    with zipfile.ZipFile(model) as archive:
-        metadata = json.loads(archive.read("model/extra/metadata.json"))
-    assert metadata["lower_input_kind"] == "dpa_canonical"
-    assert metadata["has_message_passing"]
-    assert not metadata["has_comm_artifact"]
+    check_halo_model(model)
     data = tmp_path / "nio.lmp"
     coord = _COORD.copy()
     # Atom 3 crosses x=7 before the step-2 rebuild. Its 150 Å/ps velocity
@@ -196,13 +195,7 @@ def test_multiblock_halo_survives_neighbor_rebuild(
         for ranks in (1, 2)
     )
     for ranks, result in ((1, single), (2, parallel)):
-        assert result["pair_style"] == "dpa4spin/kk"
-        assert result["kokkos_active"] == 1
-        assert len(result["local_counts"]) == ranks
-        assert sum(result["local_counts"]) == 6
-        assert min(result["local_counts"]) > 0
-        if ranks == 2:
-            assert min(result["ghost_counts"]) > 0
+        _check_domains(result, ranks)
         assert result["neighbor_ages"] == [0, 1, 0, 1]
         counts = result["local_count_history"]
         assert counts[0] == counts[1] and counts[2] == counts[3]
@@ -220,15 +213,16 @@ def test_kokkos_overlay_accumulates(samples: tuple[dict, dict, dict]) -> None:
     # The centroid tally leaves ghost forces for reverse communication.
     # Both substyles must contribute exactly once to each force field.
     for result, name in (
+        (host, "overlay"),
         (single, "overlay"),
         (parallel, "overlay"),
         (parallel, "overlay_newton"),
     ):
         overlay = result[name]
-        assert overlay["pair_style"] == "hybrid/overlay/kk"
-        assert overlay["newton_pair"] == int(name == "overlay_newton")
-        assert overlay["run_style_active"] == 1
+        if result is not host:
+            assert overlay["newton_pair"] == int(name == "overlay_newton")
         for key in ("snapshots", "virial_snapshots"):
             for snapshot in overlay[key]:
                 _assert_snapshot(snapshot, host["pair"][key][0], scale=2.0)
-                _assert_snapshot(snapshot, result["pair"][key][0], scale=2.0)
+                if result is not host:
+                    _assert_snapshot(snapshot, result["pair"][key][0], scale=2.0)

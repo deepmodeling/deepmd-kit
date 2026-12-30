@@ -24,3 +24,21 @@ template <>
 struct acc_type<double> {
   using type = double;
 };
+
+namespace dpa4_sezm_kernels {
+
+template <typename acc_t>
+__device__ __forceinline__ acc_t exp_a(acc_t x) {
+  return exp(x);
+}
+template <>
+__device__ __forceinline__ float exp_a<float>(float x) {
+  return __expf(x);
+}
+
+template <typename acc_t>
+__device__ __forceinline__ acc_t sigmoid_a(acc_t x) {
+  return acc_t(1) / (acc_t(1) + exp_a(-x));
+}
+
+}  // namespace dpa4_sezm_kernels

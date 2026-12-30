@@ -3,11 +3,13 @@
 """Export the water model with and without atomic virials for native inference."""
 
 from ...paths import (
+    DEPLOYMENT_EXPECTED,
     DEPLOYMENT_INPUTS,
     model_dir,
 )
 from .gen_common import (
     prepare_runtime,
+    write_expected_ref,
 )
 
 
@@ -21,6 +23,10 @@ def main() -> None:
         deserialize_to_file,
     )
 
+    from ..case import (
+        Case,
+    )
+
     directory = model_dir(create=True)
     data = load_dp_model(str(DEPLOYMENT_INPUTS / "deeppot_sea.yaml"))
     # The traced derivatives and output signature depend on the request.
@@ -29,6 +35,19 @@ def main() -> None:
         ("deeppot_sea_no_atomic_virial.pt2", False),
     ):
         deserialize_to_file(str(directory / name), data, do_atomic_virial=atomic)
+
+    # The independent predictions retain the precision of the YAML records.
+    case = Case(DEPLOYMENT_EXPECTED / "deeppot-testcase.yaml")
+    periodic, isolated, _ = case.results
+    sections = {
+        name: {
+            "expected_e": frame.atomic_energy,
+            "expected_f": frame.force,
+            "expected_v": frame.atomic_virial,
+        }
+        for name, frame in (("pbc", periodic), ("nopbc", isolated))
+    }
+    write_expected_ref(directory / "deeppot_sea.expected", sections, __file__)
 
 
 if __name__ == "__main__":

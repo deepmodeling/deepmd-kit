@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Check property-model dispatch, metadata and inference after export."""
 
-import os
 import tempfile
 import unittest
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 import torch
@@ -51,14 +53,12 @@ class TestDeepEvalProperty(unittest.TestCase):
         cls.model = DPModel(ds, ft, type_map=cls.type_map).to(torch.float64)
         cls.model.eval()
 
-        cls.tmpfile = tempfile.NamedTemporaryFile(suffix=".pte", delete=False)
-        cls.tmpfile.close()
-        deserialize_to_file(cls.tmpfile.name, {"model": cls.model.serialize()})
-        cls.dp = DeepEval(cls.tmpfile.name)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        os.unlink(cls.tmpfile.name)
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        path = str(Path(directory.name) / "model.pte")
+        deserialize_to_file(path, {"model": cls.model.serialize()})
+        cls.dp = DeepEval(path)
+        cls.addClassCleanup(cls.dp.close)
 
     def test_property_metadata(self) -> None:
         self.assertEqual(self.dp.output_kind, "property")

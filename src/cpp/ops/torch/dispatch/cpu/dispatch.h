@@ -8,10 +8,8 @@
 // unusable on any older machine, which matters because the operator library
 // ships inside a wheel and inside the LAMMPS deployment tree.
 //
-// Only two levels exist. AVX-512 doubles the vector width over AVX2 and is
-// the level every Skylake-SP-or-newer server part provides; AVX2 with FMA is
-// the floor for x86-64-v3 and covers everything else. Sub-AVX2 hosts fall
-// back to the reference path rather than to a third compiled level.
+// Select the AVX-512 or AVX2/FMA kernel from the CPU features visible to
+// this process. Use the scalar path if neither is available.
 
 #pragma once
 
@@ -42,24 +40,23 @@ inline Isa host_isa() {
 #if (defined(__GNUC__) || defined(__clang__)) && \
     (defined(__x86_64__) || defined(__i386__))
     __builtin_cpu_init();
+    if (!__builtin_cpu_supports("sse4.2") ||
+        !__builtin_cpu_supports("popcnt") || !__builtin_cpu_supports("avx2") ||
+        !__builtin_cpu_supports("fma")) {
+      return Isa::kScalar;
+    }
     if (__builtin_cpu_supports("avx512f") &&
         __builtin_cpu_supports("avx512dq") &&
         __builtin_cpu_supports("avx512bw") &&
         __builtin_cpu_supports("avx512vl")) {
       return Isa::kAvx512;
     }
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
-      return Isa::kAvx2;
-    }
-#endif
+    return Isa::kAvx2;
+#else
     return Isa::kScalar;
+#endif
   }();
   return resolved;
-}
-
-/// Vector width in `float` lanes of one compiled level.
-constexpr int lanes_of(Isa isa) {
-  return isa == Isa::kAvx512 ? 16 : (isa == Isa::kAvx2 ? 8 : 1);
 }
 
 }  // namespace deepmd_cpu

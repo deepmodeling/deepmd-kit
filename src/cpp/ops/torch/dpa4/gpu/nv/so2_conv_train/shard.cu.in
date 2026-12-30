@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// Generated explicit instantiation shard. The maintained template grid lives
-// in instantiate.cuh; CMake selects one degree and scalar type per source so
-// expensive nvcc template compilation runs in parallel.
+// CMake selects one degree and scalar type from the training grid.
 
-#define DPA4_SCT_L @_degree@
-#define DPA4_SCT_TYPE @_type@
+#define DPA4_DEGREE @_degree@
+#define DPA4_TYPE @_type@
 
 #include "dpa4/gpu/nv/so2_conv_train/instantiate.cuh"

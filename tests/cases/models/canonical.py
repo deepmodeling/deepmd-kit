@@ -10,6 +10,10 @@ from deepmd.execution.runtime import (
     env,
 )
 
+from .parameters import (
+    resample_zero_parameters,
+)
+
 #: A small DPA4.5-like model of three blocks: rising degrees, mixing layers,
 #: the environment seed and a charge/spin condition read as an input.
 _CONFIG = {
@@ -39,11 +43,9 @@ _CONFIG = {
 
 
 def _model(variant: str, config: dict | None = None) -> torch.nn.Module:
-    """The configuration of a variant with every zero parameter redrawn.
+    """Build an evaluation model and resample all-zero parameters with a fixed seed.
 
-    DPA4 zero-initializes its residual output projections, so an untrained
-    model reads no edge; redrawing them makes every block and condition change
-    the outputs.
+    This lets neighbor features affect the prediction through the residual projections.
     """
     config = copy.deepcopy(_CONFIG if config is None else config)
     if variant == "spin":
@@ -51,14 +53,7 @@ def _model(variant: str, config: dict | None = None) -> torch.nn.Module:
     if variant == "zbl":
         config["bridging_method"] = "zbl"
     model = get_model(config).to(env.DEVICE).eval()
-    generator = torch.Generator(device="cpu").manual_seed(11)
-    with torch.no_grad():
-        for parameter in model.parameters():
-            if parameter.numel() and not bool((parameter != 0).any()):
-                parameter.copy_(
-                    0.1
-                    * torch.randn(
-                        parameter.shape, generator=generator, dtype=torch.float64
-                    ).to(parameter)
-                )
+    resample_zero_parameters(
+        model, seed=11, scale=0.1, sample_dtype=torch.float64, scale_after_cast=True
+    )
     return model

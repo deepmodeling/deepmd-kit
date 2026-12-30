@@ -7,7 +7,6 @@ the non-atomic concatenate nor the atomic flat-prefix copy can pad it: the
 former raises on ragged systems and the latter would scatter the rows.
 """
 
-import shutil
 import tempfile
 import unittest
 from pathlib import (
@@ -18,6 +17,7 @@ from unittest.mock import (
 )
 
 import numpy as np
+import pytest
 
 from deepmd.data import random as dp_random
 from deepmd.data.array.system import (
@@ -27,51 +27,46 @@ from deepmd.data.fields import (
     DataRequirementItem,
 )
 
+from ....cases.data.columns import (
+    write_system,
+)
+from ...support.sampling import preserve_data_rng as preserve_data_rng
+
+pytestmark = pytest.mark.usefixtures("preserve_data_rng")
+
 NATOMS = (2, 3)
 NFRAMES = 2
-# One constant per system, so a mis-scattered block is visible as a stray value.
-HESSIAN_VALUES = (1.0, 2.0)
-
-
-def _write_system(root: Path, natoms: int, value: float) -> None:
-    """Write a one-set system whose Hessian is a constant square block."""
-    root.mkdir(parents=True)
-    (root / "type.raw").write_text("\n".join(["0"] * natoms) + "\n")
-    (root / "type_map.raw").write_text("A\n")
-    set_dir = root / "set.000"
-    set_dir.mkdir()
-    rng = np.random.default_rng(natoms)
-    np.save(set_dir / "coord.npy", rng.random((NFRAMES, natoms * 3)))
-    np.save(set_dir / "box.npy", np.tile(np.eye(3).reshape(9) * 20.0, (NFRAMES, 1)))
-    np.save(set_dir / "energy.npy", rng.random((NFRAMES, 1)))
-    dof = natoms * 3
-    np.save(
-        set_dir / "hessian.npy",
-        np.full((NFRAMES, dof * dof), value, dtype=np.float64),
-    )
 
 
 class TestMixedBatchHessian(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmpdir = Path(tempfile.mkdtemp())
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
         systems = []
-        for natoms, value in zip(NATOMS, HESSIAN_VALUES, strict=True):
-            path = self.tmpdir / f"sys_{natoms}"
-            _write_system(path, natoms, value)
+        for natoms in NATOMS:
+            dof = 3 * natoms
+            columns = {
+                "coord": np.arange(NFRAMES * dof).reshape(NFRAMES, dof),
+                "box": np.tile(np.eye(3).reshape(9) * 20.0, (NFRAMES, 1)),
+                "hessian": np.arange(NFRAMES * dof * dof).reshape(NFRAMES, -1),
+            }
             if natoms == NATOMS[0]:
-                np.save(path / "set.000/force.npy", np.ones((NFRAMES, natoms * 3)))
-            systems.append(str(path))
-        self.ds = DeepmdDataSystem(systems, "mixed:2", 1)
+                columns["force"] = np.ones((NFRAMES, dof))
+            systems.append(
+                write_system(
+                    Path(temp.name) / f"sys_{natoms}",
+                    np.zeros(natoms, dtype=np.int32),
+                    [columns],
+                    type_map=["A"],
+                )
+            )
+        self.ds = DeepmdDataSystem(systems, "mixed:2")
         self.ds.add_data_requirements(
             [
-                DataRequirementItem("energy", 1, must=True, high_prec=True),
                 DataRequirementItem("hessian", 1, must=True, special_shape="hessian"),
                 DataRequirementItem("force", 3, atomic=True),
             ]
         )
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_mixed_batch_embeds_each_hessian_block(self) -> None:
         """Square padding and label availability follow the sampled order."""
@@ -91,7 +86,10 @@ class TestMixedBatchHessian(unittest.TestCase):
                 expected = np.zeros((len(order), dof, dof))
                 for frame, source in enumerate(order):
                     size = 3 * NATOMS[source]
-                    expected[frame, :size, :size] = HESSIAN_VALUES[source]
+                    offset = batch["coord"][frame, 0] * size
+                    expected[frame, :size, :size] = (
+                        np.arange(size * size).reshape(size, size) + offset
+                    )
                 np.testing.assert_array_equal(batch["hessian"], expected.reshape(2, -1))
 
 

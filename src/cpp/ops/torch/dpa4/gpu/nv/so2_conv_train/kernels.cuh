@@ -20,47 +20,107 @@
 namespace dpa4_sezm_kernels {
 
 constexpr int kThreads = 256;
-constexpr int kMaxFocus = 4;
+
+// Consecutive edge slots start in different banks. Two activation tiles
+// alternate between layers and share storage with the scalar gate staging.
+struct ValueTile {
+  int activation_stride;
+  int gate_stride;
+  int elements;
+
+  __host__ __device__ ValueTile(int n_focus, int row_w, int lg)
+      : activation_stride(n_focus * row_w + 1),
+        gate_stride(n_focus * lg + 1),
+        elements(2 * activation_stride + gate_stride + n_focus) {}
+};
+
+// One warp computes a single focus logit. Only lane zero consumes it.
+// Resident tiles keep the scalar row in accumulator precision. Composed
+// kernels read the working-precision row produced by the rotation.
+template <typename row_t, typename scalar_t, typename acc_t>
+__device__ __forceinline__ acc_t competition_logit(const row_t* gate,
+                                                   const scalar_t* w_fc,
+                                                   const scalar_t* bias,
+                                                   const scalar_t* norm_scale,
+                                                   int focus,
+                                                   int n_focus,
+                                                   int cf,
+                                                   int lane,
+                                                   acc_t norm_eps,
+                                                   acc_t inv_tau) {
+  acc_t logit = 0;
+  acc_t sq = 0;
+  if (norm_scale != nullptr) {
+    for (int channel = lane; channel < cf; channel += 32) {
+      const acc_t v = (acc_t)gate[channel];
+      logit += v * (acc_t)norm_scale[(long)focus * cf + channel] *
+               (acc_t)w_fc[channel * n_focus + focus];
+      sq += v * v;
+    }
+  } else {
+    for (int channel = lane; channel < cf; channel += 32) {
+      logit += (acc_t)gate[channel] * (acc_t)w_fc[channel * n_focus + focus];
+    }
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    logit += __shfl_down_sync(0xffffffff, logit, offset);
+    sq += __shfl_down_sync(0xffffffff, sq, offset);
+  }
+  if (lane == 0) {
+    if (norm_scale != nullptr) {
+      logit /= sqrt(sq / (acc_t)cf + norm_eps);
+    }
+    if (bias != nullptr) {
+      logit += (acc_t)bias[focus];
+    }
+  }
+  return logit * inv_tau;
+}
 
 template <typename acc_t>
-__device__ __forceinline__ acc_t exp_a(acc_t x) {
-  return exp(x);
-}
-template <>
-__device__ __forceinline__ float exp_a<float>(float x) {
-  return __expf(x);
-}
-
-template <typename acc_t>
-__device__ __forceinline__ acc_t sigmoid_a(acc_t x) {
-  return acc_t(1) / (acc_t(1) + exp_a(-x));
+__device__ __forceinline__ acc_t smooth_weight(acc_t numerator,
+                                               acc_t denominator,
+                                               acc_t smoothing,
+                                               int n_focus) {
+  return numerator / denominator * (acc_t(1) - smoothing) +
+         smoothing / (acc_t)n_focus;
 }
 
-// ---------------------------------------------------------------------------
-// Forward mega kernel: one block per tile of TE edges.
-//
-// The per-edge work is a chain of vector-matrix products against weights the
-// whole graph shares. A single-edge block would re-read every weight column
-// from L2 once per multiply-accumulate (arithmetic intensity of half a FLOP
-// per byte), which pins the kernel to the L2 bandwidth an order of magnitude
-// below the FP32 roof. Tiling TE edges into one block amortizes each weight
-// read over TE register accumulators, multiplying the arithmetic intensity
-// by TE; the activations of every edge in the tile stay resident in shared
-// memory, read as broadcasts.
-//
-// Shared memory layout (accumulator type), per tile slot:
-//   u_a, u_b [TE][F * ROW]   running activations (double buffered)
-//   sig      [TE][F * L*CF]  gate sigmoids of the current layer
-//   alp      [TE][F]         competition weights
-//
-// The competition weight leaves the kernel in accumulator precision rather
-// than the working precision of the surfaces. It is the backward's anchor for
-// the whole head: the closed-form logit gradient reconstructs the softmax from
-// it as p = (alpha - ls/F) / (1 - ls) and divides the traversal's alpha
-// gradient by it. Rounding the anchor to bfloat16 would cost about three
-// decimal digits in both, which no later promotion recovers, while the tensor
-// itself is (E, F) scalars -- negligible next to the (E, F, ROW) surfaces.
-// ---------------------------------------------------------------------------
+// A weight column covers one m = 0 block or one |m| = 1 block. Parity
+// reuses the signed block's weights for both signs but reads separate rows.
+// Each weight load feeds every edge in the tile.
+template <int TE, typename scalar_t, typename acc_t>
+__device__ __forceinline__ void mixing_column(const acc_t* u,
+                                              const scalar_t* w0,
+                                              const scalar_t* w1,
+                                              int focus,
+                                              int column,
+                                              int m0,
+                                              int m1,
+                                              int row_w,
+                                              int stride,
+                                              acc_t (&result)[TE]) {
+  const bool scalar_block = column < m0;
+  const int width = scalar_block ? m0 : m1;
+  const int local = scalar_block ? column : (column - m0) % m1;
+  const int start = focus * row_w + column - local;
+  const scalar_t* w = (scalar_block ? w0 : w1) + (long)focus * width * width;
+#pragma unroll
+  for (int e = 0; e < TE; ++e) {
+    result[e] = 0;
+  }
+#pragma unroll 4
+  for (int i = 0; i < width; ++i) {
+    const acc_t weight = (acc_t)w[(long)i * width + local];
+#pragma unroll
+    for (int e = 0; e < TE; ++e) {
+      result[e] += u[e * stride + start + i] * weight;
+    }
+  }
+}
+
+// One block owns TE edges. Keeping all TE activations in shared memory
+// lets the mixing stack reuse each weight column across these edges.
 template <typename scalar_t, int L, int RANK, int TE>
 __global__ void so2_value_fwd_kernel(
     RotationRows<scalar_t> x,
@@ -103,11 +163,9 @@ __global__ void so2_value_fwd_kernel(
   const int lg = L * cf;
   const int m1 = parity ? lg : 2 * lg;
   const int frow = n_focus * row_w;
-  // Tile-slot strides carry one word of padding: the row width is a
-  // multiple of the bank count, so unpadded slots would land the TE-wide
-  // inner reads of the weight contraction on a single bank.
-  const int frow_p = frow + 1;
-  const int slg_p = n_focus * lg + 1;
+  const ValueTile tile(n_focus, row_w, lg);
+  const int frow_p = tile.activation_stride;
+  const int slg_p = tile.gate_stride;
 
   extern __shared__ char smem_raw[];
   acc_t* u_a = reinterpret_cast<acc_t*>(smem_raw);  // TE * (F * ROW + 1)
@@ -148,46 +206,8 @@ __global__ void so2_value_fwd_kernel(
       gather(x.source);
     }
     acc_t xl[RED];
-#pragma unroll
-    for (int l = 0; l <= L; ++l) {
-      const int base = l * l;
-      acc_t a0 = 0, am = 0, ap = 0;
-#pragma unroll
-      for (int j = 0; j < 2 * l + 1; ++j) {
-        const acc_t xv = xr[base + j];
-        a0 += (acc_t)db[base + j] * xv;
-        if (l >= 1) {
-          am += (acc_t)db[DIM + base - 1 + j] * xv;
-          ap += (acc_t)db[2 * DIM + base - 2 + j] * xv;
-        }
-      }
-      xl[l] = a0;
-      if (l >= 1) {
-        xl[NS0 + l - 1] = am;
-        xl[NS0 + L + l - 1] = ap;
-      }
-    }
-    if (RANK == 0) {
-      const scalar_t* rad = kc + edge * (long)NS0 * c_wide + c;
-#pragma unroll
-      for (int o = 0; o < NS0; ++o) {
-        ub[o * cf] = xl[o] * (acc_t)rad[o * (long)c_wide];
-      }
-#pragma unroll
-      for (int o = 0; o < L; ++o) {
-        const acc_t r = (acc_t)rad[(o + 1) * (long)c_wide];
-        ub[(NS0 + o) * cf] = xl[NS0 + o] * r;
-        ub[(NS0 + L + o) * cf] = xl[NS0 + L + o] * r;
-      }
-    } else {
-      acc_t cbv[RANK > 0 ? RANK : 1];
-#pragma unroll
-      for (int t = 0; t < RANK; ++t) {
-        cbv[t] = (acc_t)cb[t * (long)c_wide + c];
-      }
-      const scalar_t* kb = kc + edge * (long)compact_columns(L, RANK);
-      degree_mix_rows<false, scalar_t, L, RANK>(xl, kb, cbv, ub, cf);
-    }
+    rotate_lane<scalar_t, L>(xr, db, xl);
+    mix_lane<L, RANK>(xl, kc, cb, edge, c, c_wide, ub, cf);
   }
   __syncthreads();
 
@@ -220,37 +240,14 @@ __global__ void so2_value_fwd_kernel(
       // row, accumulated in the same pass.
       acc_t logits[kMaxFocus];
       for (int g = 0; g < n_focus; ++g) {
-        acc_t part = 0;
-        acc_t sq = 0;
-        if (norm_scale != nullptr) {
-          for (int i = lane; i < cf; i += 32) {
-            const acc_t v = u_a[e * frow_p + g * row_w + i];
-            part += v * (acc_t)norm_scale[(long)g * cf + i] *
-                    (acc_t)w_fc[(long)i * n_focus + g];
-            sq += v * v;
-          }
-        } else {
-          for (int i = lane; i < cf; i += 32) {
-            part += u_a[e * frow_p + g * row_w + i] *
-                    (acc_t)w_fc[(long)i * n_focus + g];
-          }
-        }
-        for (int off = 16; off > 0; off >>= 1) {
-          part += __shfl_down_sync(0xffffffff, part, off);
-          sq += __shfl_down_sync(0xffffffff, sq, off);
-        }
-        if (norm_scale != nullptr) {
-          part /= sqrt(sq / (acc_t)cf + norm_eps);
-        }
-        logits[g] = part;
+        const acc_t* gate = u_a + e * frow_p + g * row_w;
+        logits[g] = competition_logit(gate, w_fc, has_bias ? fc_bias : nullptr,
+                                      norm_scale, g, n_focus, cf, lane,
+                                      norm_eps, inv_tau);
       }
       if (lane == 0) {
         acc_t mx = acc_t(-1e30);
         for (int g = 0; g < n_focus; ++g) {
-          if (has_bias) {
-            logits[g] += (acc_t)fc_bias[g];
-          }
-          logits[g] *= inv_tau;
           mx = max(mx, logits[g]);
         }
         acc_t denom = 0;
@@ -258,8 +255,7 @@ __global__ void so2_value_fwd_kernel(
           logits[g] = exp_a(logits[g] - mx);
           denom += logits[g];
         }
-        const acc_t a = logits[f] / denom * (acc_t(1) - label_smooth) +
-                        label_smooth / (acc_t)n_focus;
+        const acc_t a = smooth_weight(logits[f], denom, label_smooth, n_focus);
         alp[e * n_focus + f] = a;
         alpha_out[edge * n_focus + f] = a;
       }
@@ -283,20 +279,8 @@ __global__ void so2_value_fwd_kernel(
     for (int col = threadIdx.x; col < n_focus * cf; col += blockDim.x) {
       const int f = col / cf;
       const int o = col % cf;
-      const scalar_t* w0f = w0 + (long)f * m0 * m0;
       acc_t acc[TE];
-#pragma unroll
-      for (int e = 0; e < TE; ++e) {
-        acc[e] = 0;
-      }
-#pragma unroll 4
-      for (int i = 0; i < m0; ++i) {
-        const acc_t w = (acc_t)w0f[(long)i * m0 + o];
-#pragma unroll
-        for (int e = 0; e < TE; ++e) {
-          acc[e] += u_cur[e * frow_p + f * row_w + i] * w;
-        }
-      }
+      mixing_column(u_cur, w0, w1, f, o, m0, m1, row_w, frow_p, acc);
 #pragma unroll
       for (int e = 0; e < TE; ++e) {
         if (e < n_here) {
@@ -344,36 +328,8 @@ __global__ void so2_value_fwd_kernel(
         for (int e = 0; e < TE; ++e) {
           z[e] = u_nxt[e * frow_p + f * row_w + o];  // staged scalar
         }
-      } else if (o < m0) {
-        const scalar_t* w0f = w0 + (long)f * m0 * m0;
-#pragma unroll
-        for (int e = 0; e < TE; ++e) {
-          z[e] = 0;
-        }
-#pragma unroll 4
-        for (int i = 0; i < m0; ++i) {
-          const acc_t w = (acc_t)w0f[(long)i * m0 + o];
-#pragma unroll
-          for (int e = 0; e < TE; ++e) {
-            z[e] += u_cur[e * frow_p + f * row_w + i] * w;
-          }
-        }
       } else {
-        const scalar_t* w1f = w1 + (long)f * m1 * m1;
-        const int sign_offset = parity ? ((o - m0) / lg) * lg : 0;
-        const int o1 = (o - m0) % m1;
-#pragma unroll
-        for (int e = 0; e < TE; ++e) {
-          z[e] = 0;
-        }
-#pragma unroll 4
-        for (int i = 0; i < m1; ++i) {
-          const acc_t w = (acc_t)w1f[(long)i * m1 + o1];
-#pragma unroll
-          for (int e = 0; e < TE; ++e) {
-            z[e] += u_cur[e * frow_p + f * row_w + m0 + sign_offset + i] * w;
-          }
-        }
+        mixing_column(u_cur, w0, w1, f, o, m0, m1, row_w, frow_p, z);
       }
 #pragma unroll
       for (int e = 0; e < TE; ++e) {
@@ -403,36 +359,10 @@ __global__ void so2_value_fwd_kernel(
   for (int col = threadIdx.x; col < frow; col += blockDim.x) {
     const int f = col / row_w;
     const int o = col % row_w;
-    const scalar_t* w0 =
-        w0_all + (long)n_gated * n_focus * m0 * m0 + (long)f * m0 * m0;
-    const scalar_t* w1 =
-        w1_all + (long)n_gated * n_focus * m1 * m1 + (long)f * m1 * m1;
+    const scalar_t* w0 = w0_all + (long)n_gated * n_focus * m0 * m0;
+    const scalar_t* w1 = w1_all + (long)n_gated * n_focus * m1 * m1;
     acc_t z[TE];
-#pragma unroll
-    for (int e = 0; e < TE; ++e) {
-      z[e] = 0;
-    }
-    if (o < m0) {
-#pragma unroll 4
-      for (int i = 0; i < m0; ++i) {
-        const acc_t w = (acc_t)w0[(long)i * m0 + o];
-#pragma unroll
-        for (int e = 0; e < TE; ++e) {
-          z[e] += u_cur[e * frow_p + f * row_w + i] * w;
-        }
-      }
-    } else {
-      const int sign_offset = parity ? ((o - m0) / lg) * lg : 0;
-      const int o1 = (o - m0) % m1;
-#pragma unroll 4
-      for (int i = 0; i < m1; ++i) {
-        const acc_t w = (acc_t)w1[(long)i * m1 + o1];
-#pragma unroll
-        for (int e = 0; e < TE; ++e) {
-          z[e] += u_cur[e * frow_p + f * row_w + m0 + sign_offset + i] * w;
-        }
-      }
-    }
+    mixing_column(u_cur, w0, w1, f, o, m0, m1, row_w, frow_p, z);
 #pragma unroll
     for (int e = 0; e < TE; ++e) {
       if (e >= n_here) {
@@ -502,27 +432,25 @@ cudaError_t launch_so2_value_fwd(RotationRows<scalar_t> x,
     return cudaSuccess;
   };
   auto by_te = [&](auto rc) -> cudaError_t {
-    switch (te) {
-      case 8:
-        return run(rc, std::integral_constant<int, 8>{});
-      case 4:
-        return run(rc, std::integral_constant<int, 4>{});
-      case 2:
-        return run(rc, std::integral_constant<int, 2>{});
-      default:
-        return run(rc, std::integral_constant<int, 1>{});
+    // Single and mixed precision use the composed path for smaller tiles.
+    if constexpr (std::is_same_v<scalar_t, double>) {
+      switch (te) {
+        case 1:
+          return run(rc, std::integral_constant<int, 1>{});
+        case 2:
+          return run(rc, std::integral_constant<int, 2>{});
+        case 4:
+          return run(rc, std::integral_constant<int, 4>{});
+      }
     }
+    return run(rc, std::integral_constant<int, 8>{});
   };
   switch (rank) {
-#define DPA4_SCT_CASE(R) \
-  case R:                \
+#define DPA4_RANK(R) \
+  case R:            \
     return by_te(std::integral_constant<int, R>{});
-    DPA4_SCT_CASE(0)
-    DPA4_SCT_CASE(1)
-    DPA4_SCT_CASE(2)
-    DPA4_SCT_CASE(3)
-    DPA4_SCT_CASE(4)
-#undef DPA4_SCT_CASE
+#include "dpa4/gpu/nv/ranks.def"
+#undef DPA4_RANK
     default:
       return cudaErrorInvalidValue;
   }

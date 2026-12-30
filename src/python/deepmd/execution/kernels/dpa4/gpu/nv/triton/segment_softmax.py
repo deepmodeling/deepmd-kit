@@ -62,9 +62,11 @@ body in turn.
 Layout contract
 ---------------
 Channels are the trailing axis with width ``C = F * H`` (a handful in
-production); each program owns one destination segment and holds the channel
-vector in registers.  ``alpha`` and the per-node ``alpha_null`` surface are
-saved by the forward, so neither backward re-reduces the segment maxima.
+production). Each program owns one destination segment and holds the channel
+vector in registers. The forward saves the weights and per-node log normalizer.
+A positive envelope can have a squared mass below the working precision.
+The adjoints evaluate the ratios of weight to envelope before contraction
+to retain the slope and curvature of such edges.
 """
 
 from __future__ import (
@@ -83,20 +85,16 @@ from deepmd.execution.runtime.device import (
     is_nvidia,
 )
 
+from . import (
+    TRITON_AVAILABLE,
+)
+
 __all__ = [
-    "SEGMENT_SOFTMAX_TRITON_AVAILABLE",
+    "MAX_CHANNELS",
     "segment_softmax",
 ]
 
-try:
-    import triton
-    import triton.language as tl
-
-    SEGMENT_SOFTMAX_TRITON_AVAILABLE = True
-except ImportError:  # pragma: no cover - exercised only without triton
-    SEGMENT_SOFTMAX_TRITON_AVAILABLE = False
-
-_MAX_CHANNELS = 16
+MAX_CHANNELS = 16
 _SEG_BLOCK = 32  # edges reduced per inner tile; segments iterate in tiles
 
 
@@ -106,7 +104,7 @@ def _segment_softmax_reference(
     null_logit: Tensor,
     dst: Tensor,
     n_nodes: int,
-) -> Tensor:
+) -> tuple[Tensor, Tensor]:
     """Eager ground truth: the scatter/gather softmax with a null mass.
 
     Parameters
@@ -125,8 +123,8 @@ def _segment_softmax_reference(
 
     Returns
     -------
-    Tensor
-        Normalized weights with shape ``(E, C)``, float32.
+    tuple[Tensor, Tensor]
+        Normalized edge and null weights with shapes (E, C) and (N, C).
     """
     n_edge, n_channel = logits.shape
     positive = edge_env > 0.0
@@ -141,14 +139,40 @@ def _segment_softmax_reference(
     group_max = torch.scatter_reduce(
         group_max, 0, dst_index, eff, reduce="amax", include_self=True
     )
-    edge_exp = torch.exp(eff - group_max.index_select(0, dst))
+    # Form the square last so that autograd retains the slope and curvature
+    # when the envelope itself is representable but its square underflows.
+    relative = logits - group_max.detach().index_select(0, dst)
+    scale = torch.exp(0.5 * torch.where(positive[:, None], relative, -torch.inf))
+    edge_exp = (scale * safe_env[:, None]).square()
     denom = torch.zeros(n_nodes, n_channel, dtype=logits.dtype, device=logits.device)
     denom = torch.scatter_add(denom, 0, dst_index, edge_exp)
-    denom = denom + torch.exp(null_logit.unsqueeze(0) - group_max)
-    return edge_exp / denom.index_select(0, dst)
+    null_mass = torch.exp(null_logit.unsqueeze(0) - group_max.detach())
+    denom = denom + null_mass
+    return edge_exp / denom.index_select(0, dst), null_mass / denom
 
 
-if SEGMENT_SOFTMAX_TRITON_AVAILABLE:
+if TRITON_AVAILABLE:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _segment_logits(
+        logits_ptr, env_ptr, order_ptr, tile, offs, end, nc, c_mask, C: tl.constexpr
+    ):
+        """Mask inactive logits but keep all real edges for the final store."""
+        idx = tile + offs
+        e_mask = idx < end
+        edge = tl.load(order_ptr + idx, mask=e_mask, other=0).to(tl.int64)
+        env = tl.load(env_ptr + edge, mask=e_mask, other=0.0)
+        active = e_mask & (env > 0.0)
+        lw = 2.0 * tl.log(tl.where(active, env, 1.0))
+        lg = tl.load(
+            logits_ptr + edge[:, None] * C + nc[None, :],
+            mask=active[:, None] & c_mask[None, :],
+            other=float("-inf"),
+        )
+        eff = tl.where(active[:, None], lg + lw[:, None], float("-inf"))
+        return edge, e_mask, eff
 
     @triton.jit
     def _seg_softmax_fwd_kernel(
@@ -159,6 +183,7 @@ if SEGMENT_SOFTMAX_TRITON_AVAILABLE:
         rowptr_ptr,  # (N + 1,) CSR row pointers
         alpha_ptr,  # (E, C) output weights
         anull_ptr,  # (N, C) output null weights
+        log_z_ptr,  # (N, C) unshifted log normalizer
         C: tl.constexpr,
         CP: tl.constexpr,
         BLOCK_E: tl.constexpr,
@@ -176,53 +201,27 @@ if SEGMENT_SOFTMAX_TRITON_AVAILABLE:
         m = null
         offs = tl.arange(0, BLOCK_E)
         for tile in range(beg, end, BLOCK_E):
-            idx = tile + offs
-            e_mask = idx < end
-            edge = tl.load(order_ptr + idx, mask=e_mask, other=0).to(tl.int64)
-            env = tl.load(env_ptr + edge, mask=e_mask, other=0.0)
-            active = e_mask & (env > 0.0)
-            lw = 2.0 * tl.log(tl.where(active, env, 1.0))
-            lg = tl.load(
-                logits_ptr + edge[:, None] * C + nc[None, :],
-                mask=active[:, None] & c_mask[None, :],
-                other=float("-inf"),
+            edge, e_mask, eff = _segment_logits(
+                logits_ptr, env_ptr, order_ptr, tile, offs, end, nc, c_mask, C
             )
-            eff = tl.where(active[:, None], lg + lw[:, None], float("-inf"))
             m = tl.maximum(m, tl.max(eff, axis=0))
 
         # === Pass 2. Denominator including the null mass ===
         denom = tl.exp(null - m)
         for tile in range(beg, end, BLOCK_E):
-            idx = tile + offs
-            e_mask = idx < end
-            edge = tl.load(order_ptr + idx, mask=e_mask, other=0).to(tl.int64)
-            env = tl.load(env_ptr + edge, mask=e_mask, other=0.0)
-            active = e_mask & (env > 0.0)
-            lw = 2.0 * tl.log(tl.where(active, env, 1.0))
-            lg = tl.load(
-                logits_ptr + edge[:, None] * C + nc[None, :],
-                mask=active[:, None] & c_mask[None, :],
-                other=float("-inf"),
+            edge, e_mask, eff = _segment_logits(
+                logits_ptr, env_ptr, order_ptr, tile, offs, end, nc, c_mask, C
             )
-            eff = tl.where(active[:, None], lg + lw[:, None], float("-inf"))
             denom += tl.sum(tl.exp(eff - m[None, :]), axis=0)
 
         tl.store(anull_ptr + node * C + nc, tl.exp(null - m) / denom, mask=c_mask)
+        tl.store(log_z_ptr + node * C + nc, m + tl.log(denom), mask=c_mask)
 
         # === Pass 3. Normalized weights ===
         for tile in range(beg, end, BLOCK_E):
-            idx = tile + offs
-            e_mask = idx < end
-            edge = tl.load(order_ptr + idx, mask=e_mask, other=0).to(tl.int64)
-            env = tl.load(env_ptr + edge, mask=e_mask, other=0.0)
-            active = e_mask & (env > 0.0)
-            lw = 2.0 * tl.log(tl.where(active, env, 1.0))
-            lg = tl.load(
-                logits_ptr + edge[:, None] * C + nc[None, :],
-                mask=active[:, None] & c_mask[None, :],
-                other=float("-inf"),
+            edge, e_mask, eff = _segment_logits(
+                logits_ptr, env_ptr, order_ptr, tile, offs, end, nc, c_mask, C
             )
-            eff = tl.where(active[:, None], lg + lw[:, None], float("-inf"))
             alpha = tl.exp(eff - m[None, :]) / denom[None, :]
             tl.store(
                 alpha_ptr + edge[:, None] * C + nc[None, :],
@@ -231,10 +230,22 @@ if SEGMENT_SOFTMAX_TRITON_AVAILABLE:
             )
 
     @triton.jit
+    def _weight_over_env(alpha, env, logits_ptr, offset, log_z, mask):
+        """Evaluate alpha / env even if the forward weight underflows."""
+        live = mask & (env[:, None] > 0.0)
+        tiny = live & (alpha == 0.0)
+        logits = tl.load(logits_ptr + offset, mask=tiny, other=0.0)
+        recovered = tl.exp(logits - log_z[None, :]) * env[:, None]
+        ratio = alpha / tl.where(live, env[:, None], 1.0)
+        return tl.where(tiny, recovered, ratio)
+
+    @triton.jit
     def _seg_softmax_bwd_kernel(
         galpha_ptr,  # (E, C) output cotangent
         alpha_ptr,  # (E, C) saved weights
         anull_ptr,  # (N, C) saved null weights
+        log_z_ptr,
+        logits_ptr,
         env_ptr,  # (E,) cutoff envelope
         order_ptr,
         rowptr_ptr,
@@ -272,6 +283,8 @@ if SEGMENT_SOFTMAX_TRITON_AVAILABLE:
         anull = tl.load(anull_ptr + node * C + nc, mask=c_mask, other=0.0)
         tl.store(gnull_ptr + node * C + nc, -anull * s_vec, mask=c_mask)
 
+        log_z = tl.load(log_z_ptr + node * C + nc, mask=c_mask, other=0.0)
+
         # === Pass 2. Per-edge gradients ===
         for tile in range(beg, end, BLOCK_E):
             idx = tile + offs
@@ -287,13 +300,11 @@ if SEGMENT_SOFTMAX_TRITON_AVAILABLE:
             glogit = alpha * (galpha - s_vec[None, :])
             tl.store(glogit_ptr + edge[:, None] * C + nc[None, :], glogit, mask=em)
             env = tl.load(env_ptr + edge, mask=e_mask, other=1.0)
-            env_safe = tl.where(env > 0.0, env, 1.0)
-            genv = tl.sum(glogit, axis=1) * 2.0 / env_safe
-            tl.store(
-                genv_ptr + edge,
-                tl.where(env > 0.0, genv, 0.0),
-                mask=e_mask,
+            ratio = _weight_over_env(
+                alpha, env, logits_ptr, edge[:, None] * C + nc[None, :], log_z, em
             )
+            genv = 2.0 * tl.sum(ratio * (galpha - s_vec[None, :]), axis=1)
+            tl.store(genv_ptr + edge, genv, mask=e_mask)
 
     @triton.jit
     def _seg_softmax_2nd_kernel(
@@ -303,6 +314,8 @@ if SEGMENT_SOFTMAX_TRITON_AVAILABLE:
         galpha_ptr,  # (E, C) output cotangent of the layer
         alpha_ptr,  # (E, C) saved weights
         anull_ptr,  # (N, C) saved null weights
+        log_z_ptr,
+        logits_ptr,
         env_ptr,  # (E,) cutoff envelope
         order_ptr,
         rowptr_ptr,
@@ -323,6 +336,8 @@ if SEGMENT_SOFTMAX_TRITON_AVAILABLE:
         c_mask = nc < C
         offs = tl.arange(0, BLOCK_E)
 
+        log_z = tl.load(log_z_ptr + node * C + nc, mask=c_mask, other=0.0)
+
         # === Pass 1. Segment scalars S, T, U ===
         s_vec = tl.zeros((CP,), dtype=tl.float32)
         t_vec = tl.zeros((CP,), dtype=tl.float32)
@@ -340,14 +355,14 @@ if SEGMENT_SOFTMAX_TRITON_AVAILABLE:
             )
             h = tl.load(h_ptr + edge[:, None] * C + nc[None, :], mask=em, other=0.0)
             env = tl.load(env_ptr + edge, mask=e_mask, other=1.0)
-            env_safe = tl.where(env > 0.0, env, 1.0)
             henv = tl.load(henv_ptr + edge, mask=e_mask, other=0.0)
-            # The envelope cotangent folds onto the logit cotangent, uniformly
-            # over channels: g_env = sum_c(glogit) * 2 / env.
-            h = h + (tl.where(env > 0.0, henv * 2.0 / env_safe, 0.0))[:, None]
+            ratio = _weight_over_env(
+                alpha, env, logits_ptr, edge[:, None] * C + nc[None, :], log_z, em
+            )
+            weighted_h = alpha * h + 2.0 * henv[:, None] * ratio
             s_vec += tl.sum(alpha * galpha, axis=0)
-            t_vec += tl.sum(alpha * h, axis=0)
-            u_vec += tl.sum(alpha * h * galpha, axis=0)
+            t_vec += tl.sum(weighted_h, axis=0)
+            u_vec += tl.sum(weighted_h * galpha, axis=0)
 
         anull = tl.load(anull_ptr + node * C + nc, mask=c_mask, other=0.0)
         h0 = tl.load(hnull_ptr + node * C + nc, mask=c_mask, other=0.0)
@@ -373,34 +388,32 @@ if SEGMENT_SOFTMAX_TRITON_AVAILABLE:
             )
             h_raw = tl.load(h_ptr + edge[:, None] * C + nc[None, :], mask=em, other=0.0)
             env = tl.load(env_ptr + edge, mask=e_mask, other=1.0)
-            env_safe = tl.where(env > 0.0, env, 1.0)
-            active = env > 0.0
             henv = tl.load(henv_ptr + edge, mask=e_mask, other=0.0)
-            fold = tl.where(active, henv * 2.0 / env_safe, 0.0)
-            h = h_raw + fold[:, None]
-
-            dgalpha = alpha * (h - t_vec[None, :] - h0a0[None, :])
+            ratio = _weight_over_env(
+                alpha, env, logits_ptr, edge[:, None] * C + nc[None, :], log_z, em
+            )
+            weighted_env = henv[:, None] * ratio
+            t = (t_vec + h0a0)[None, :]
+            residual = galpha - s_vec[None, :]
+            dgalpha = alpha * (h_raw - t) + 2.0 * weighted_env
             tl.store(dgalpha_ptr + edge[:, None] * C + nc[None, :], dgalpha, mask=em)
 
-            q = h * galpha - h * s_vec[None, :] - (t_vec + h0a0)[None, :] * galpha
-            dlogit = alpha * (q - q_seg[None, :])
+            q = h_raw * residual - t * galpha - q_seg[None, :]
+            dlogit = alpha * q + 2.0 * weighted_env * residual
             tl.store(dlogit_ptr + edge[:, None] * C + nc[None, :], dlogit, mask=em)
 
-            # Envelope gradient: the chain through the folded logit cotangent
-            # plus the direct curvature of ``2 / env``.
-            glogit = alpha * (galpha - s_vec[None, :])
-            denv = tl.sum(dlogit, axis=1) * 2.0 / env_safe - henv * tl.sum(
-                glogit, axis=1
-            ) * 2.0 / (env_safe * env_safe)
-            tl.store(denv_ptr + edge, tl.where(active, denv, 0.0), mask=e_mask)
+            # Combining the two curvature terms leaves one factor of
+            # h_env * alpha / env**2. Never square a small envelope.
+            env_safe = tl.where(env > 0.0, env, 1.0)
+            curvature = weighted_env / env_safe[:, None]
+            denv = 2.0 * tl.sum(ratio * q + curvature * residual, axis=1)
+            tl.store(denv_ptr + edge, denv, mask=e_mask)
 
 
 def _use_triton(tensor: Tensor) -> bool:
     """Return whether the fused path serves this tensor's device and dtype."""
     return (
-        SEGMENT_SOFTMAX_TRITON_AVAILABLE
-        and is_nvidia(tensor.device)
-        and tensor.dtype is torch.float32
+        TRITON_AVAILABLE and is_nvidia(tensor.device) and tensor.dtype is torch.float32
     )
 
 
@@ -410,40 +423,13 @@ def _seg_softmax_impl(
     null_logit: Tensor,
     order: Tensor,
     row_ptr: Tensor,
-    dst: Tensor,
-) -> tuple[Tensor, Tensor]:
-    """Forward: normalized weights and the per-node null weight."""
-    n_edge, n_channel = logits.shape
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Save the normalized weights and segment log normalizers."""
+    n_channel = logits.shape[1]
     n_nodes = row_ptr.shape[0] - 1
-    if not _use_triton(logits):
-        alpha = _segment_softmax_reference(logits, edge_env, null_logit, dst, n_nodes)
-        # The null weight is recomputed cheaply on the reference path.
-        positive = edge_env > 0.0
-        safe_env = torch.where(positive, edge_env, torch.ones_like(edge_env))
-        eff = torch.where(
-            positive.unsqueeze(1),
-            logits + 2.0 * torch.log(safe_env).unsqueeze(1),
-            torch.full_like(logits, float("-inf")),
-        )
-        dst_index = dst.reshape(n_edge, 1).expand(n_edge, n_channel)
-        group_max = null_logit.expand(n_nodes, n_channel).clone()
-        group_max = torch.scatter_reduce(
-            group_max, 0, dst_index, eff, reduce="amax", include_self=True
-        )
-        edge_exp = torch.exp(eff - group_max.index_select(0, dst))
-        denom = torch.zeros(
-            n_nodes, n_channel, dtype=logits.dtype, device=logits.device
-        )
-        denom = torch.scatter_add(denom, 0, dst_index, edge_exp)
-        null_mass = torch.exp(null_logit.unsqueeze(0) - group_max)
-        return alpha, null_mass / (denom + null_mass)
     alpha = torch.empty_like(logits)
-    alpha_null = torch.empty(
-        (n_nodes, n_channel), device=logits.device, dtype=logits.dtype
-    )
-    if n_edge == 0:
-        alpha_null.copy_(torch.ones_like(alpha_null))
-        return alpha, alpha_null
+    alpha_null = logits.new_empty((n_nodes, n_channel))
+    log_z = torch.empty_like(alpha_null)
     cp = triton.next_power_of_2(max(n_channel, 2))
     wrap_triton(_seg_softmax_fwd_kernel)[(n_nodes,)](
         logits,
@@ -453,13 +439,14 @@ def _seg_softmax_impl(
         row_ptr,
         alpha,
         alpha_null,
+        log_z,
         C=n_channel,
         CP=cp,
         BLOCK_E=_SEG_BLOCK,
         num_warps=1,
         num_stages=2,
     )
-    return alpha, alpha_null
+    return alpha, alpha_null, log_z
 
 
 def _seg_softmax_bwd_impl(
@@ -469,31 +456,23 @@ def _seg_softmax_bwd_impl(
     null_logit: Tensor,
     alpha: Tensor,
     alpha_null: Tensor,
+    log_z: Tensor,
     order: Tensor,
     row_ptr: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """First-order backward: logit, envelope and per-node null gradients.
-
-    ``logits`` and ``null_logit`` are carried as explicit operands although
-    the kernel reads only the saved weights: the second-order formula returns
-    the *total* logit and null-logit gradients (the analytic expressions
-    already traverse the weights' dependence on them), so those inputs give
-    the cotangents their autograd edge while the weight operands are declared
-    non-differentiable.
-    """
-    n_edge, n_channel = galpha.shape
+    """Return logit, envelope and per-node null gradients."""
+    n_channel = galpha.shape[1]
     n_nodes = row_ptr.shape[0] - 1
     glogit = torch.empty_like(galpha)
     genv = torch.empty_like(edge_env)
     gnull = torch.empty((n_nodes, n_channel), device=galpha.device, dtype=galpha.dtype)
-    if n_edge == 0:
-        gnull.zero_()
-        return glogit, genv, gnull
     cp = triton.next_power_of_2(max(n_channel, 2))
     wrap_triton(_seg_softmax_bwd_kernel)[(n_nodes,)](
-        galpha.contiguous(),
+        galpha,
         alpha,
         alpha_null,
+        log_z,
+        logits,
         edge_env,
         order,
         row_ptr,
@@ -516,6 +495,8 @@ def _seg_softmax_2nd_impl(
     galpha: Tensor,
     alpha: Tensor,
     alpha_null: Tensor,
+    log_z: Tensor,
+    logits: Tensor,
     edge_env: Tensor,
     order: Tensor,
     row_ptr: Tensor,
@@ -526,23 +507,22 @@ def _seg_softmax_2nd_impl(
     particular arrives expanded from the reduced ``(C,)`` gradient), so every
     kernel operand is compacted to the flat layout the pointers assume.
     """
-    n_edge, n_channel = galpha.shape
+    n_channel = galpha.shape[1]
     n_nodes = row_ptr.shape[0] - 1
     dgalpha = torch.empty_like(galpha)
     dlogit = torch.empty_like(galpha)
     denv = torch.empty_like(edge_env)
     dnull = torch.empty((n_nodes, n_channel), device=galpha.device, dtype=galpha.dtype)
-    if n_edge == 0:
-        dnull.zero_()
-        return dgalpha, dlogit, denv, dnull
     cp = triton.next_power_of_2(max(n_channel, 2))
     wrap_triton(_seg_softmax_2nd_kernel)[(n_nodes,)](
         h_logit.contiguous(),
         h_env.contiguous(),
         h_null.contiguous(),
-        galpha.contiguous(),
+        galpha,
         alpha,
         alpha_null,
+        log_z,
+        logits,
         edge_env,
         order,
         row_ptr,
@@ -571,16 +551,17 @@ _seg_softmax_2nd_op = torch.library.triton_op(
 
 
 @_seg_softmax_op.register_fake
-def _(logits, edge_env, null_logit, order, row_ptr, dst):
+def _(logits, edge_env, null_logit, order, row_ptr):
     n_nodes = row_ptr.shape[0] - 1
     return (
         torch.empty_like(logits),
+        logits.new_empty((n_nodes, logits.shape[1])),
         logits.new_empty((n_nodes, logits.shape[1])),
     )
 
 
 @_seg_softmax_bwd_op.register_fake
-def _(galpha, logits, edge_env, null_logit, alpha, alpha_null, order, row_ptr):
+def _(galpha, logits, edge_env, null_logit, alpha, alpha_null, log_z, order, row_ptr):
     return (
         torch.empty_like(galpha),
         torch.empty_like(edge_env),
@@ -589,7 +570,19 @@ def _(galpha, logits, edge_env, null_logit, alpha, alpha_null, order, row_ptr):
 
 
 @_seg_softmax_2nd_op.register_fake
-def _(h_logit, h_env, h_null, galpha, alpha, alpha_null, edge_env, order, row_ptr):
+def _(
+    h_logit,
+    h_env,
+    h_null,
+    galpha,
+    alpha,
+    alpha_null,
+    log_z,
+    logits,
+    edge_env,
+    order,
+    row_ptr,
+):
     return (
         torch.empty_like(galpha),
         torch.empty_like(galpha),
@@ -599,27 +592,19 @@ def _(h_logit, h_env, h_null, galpha, alpha, alpha_null, edge_env, order, row_pt
 
 
 def _seg_softmax_setup_context(ctx, inputs, output):
-    logits, edge_env, null_logit, order, row_ptr, dst = inputs
-    alpha, alpha_null = output
+    logits, edge_env, null_logit, order, row_ptr = inputs
+    alpha, alpha_null, log_z = output
+    ctx.mark_non_differentiable(alpha_null, log_z)
+    ctx.set_materialize_grads(False)
     ctx.save_for_backward(
-        logits, edge_env, null_logit, alpha, alpha_null, order, row_ptr
+        logits, edge_env, null_logit, alpha.detach(), alpha_null, log_z, order, row_ptr
     )
 
 
-def _seg_softmax_backward(ctx, galpha, galpha_null):
-    """First order; the saved weights make the segment maxima unnecessary.
-
-    The null-weight output exists to carry state to this backward and is not
-    a consumer-facing quantity; its cotangent is structurally zero (a tracer
-    materializes it as zeros), so it does not enter the formula.
-    """
-    logits, edge_env, null_logit, alpha, alpha_null, order, row_ptr = ctx.saved_tensors
-    glogit, genv, gnull = _seg_softmax_bwd_op(
-        galpha, logits, edge_env, null_logit, alpha, alpha_null, order, row_ptr
-    )
-    # The per-node null gradients reduce to the (C,) null-logit gradient in
-    # ATen, which stays differentiable for the second order.
-    return glogit, genv, gnull.sum(dim=0), None, None, None
+def _seg_softmax_backward(ctx, galpha, _galpha_null, _glog_z):
+    """The null and normalizer outputs carry state for both adjoints."""
+    glogit, genv, gnull = _seg_softmax_bwd_op(galpha.contiguous(), *ctx.saved_tensors)
+    return glogit, genv, gnull.sum(dim=0), None, None
 
 
 _seg_softmax_op.register_autograd(
@@ -628,8 +613,12 @@ _seg_softmax_op.register_autograd(
 
 
 def _seg_softmax_bwd_setup_context(ctx, inputs, output):
-    galpha, logits, edge_env, null_logit, alpha, alpha_null, order, row_ptr = inputs
-    ctx.save_for_backward(galpha, alpha, alpha_null, edge_env, order, row_ptr)
+    galpha, logits, edge_env, null_logit, alpha, alpha_null, log_z, order, row_ptr = (
+        inputs
+    )
+    ctx.save_for_backward(
+        galpha, alpha, alpha_null, log_z, logits, edge_env, order, row_ptr
+    )
 
 
 def _seg_softmax_bwd_backward(ctx, h_logit, h_env, h_null):
@@ -640,21 +629,10 @@ def _seg_softmax_bwd_backward(ctx, h_logit, h_env, h_null):
     weights' dependence on those inputs is already folded in -- so the weight
     operands receive no cotangent of their own.
     """
-    galpha, alpha, alpha_null, edge_env, order, row_ptr = ctx.saved_tensors
     dgalpha, dlogit, denv, dnull = _seg_softmax_2nd_op(
-        h_logit,
-        h_env,
-        h_null,
-        galpha,
-        alpha,
-        alpha_null,
-        edge_env,
-        order,
-        row_ptr,
+        h_logit, h_env, h_null, *ctx.saved_tensors
     )
-    # inputs: galpha, logits, edge_env, null_logit, alpha, alpha_null,
-    # order, row_ptr.
-    return dgalpha, dlogit, denv, dnull.sum(dim=0), None, None, None, None
+    return dgalpha, dlogit, denv, dnull.sum(dim=0), None, None, None, None, None
 
 
 _seg_softmax_bwd_op.register_autograd(
@@ -693,5 +671,14 @@ def segment_softmax(
     Tensor
         Normalized weights with shape ``(E, C)``, float32.
     """
-    alpha, _ = _seg_softmax_op(logits, edge_env, null_logit, order, row_ptr, dst)
-    return alpha
+    if not _use_triton(logits):
+        return _segment_softmax_reference(
+            logits, edge_env, null_logit, dst, row_ptr.shape[0] - 1
+        )[0]
+    return _seg_softmax_op(
+        logits.contiguous(),
+        edge_env.contiguous(),
+        null_logit.contiguous(),
+        order.contiguous(),
+        row_ptr.contiguous(),
+    )[0]

@@ -52,6 +52,24 @@ def to_numpy_array(x: Array | None) -> np.ndarray | None:
         return np.from_dlpack(x)
 
 
+def xp_contiguous(x: Array) -> Array:
+    """Make PyTorch tensors contiguous and preserve other arrays as supplied."""
+    return x.contiguous() if array_api_compat.is_torch_array(x) else x
+
+
+def statically_compatible_shape(actual: tuple, expected: tuple) -> bool:
+    """Check rank and concrete extents without guarding symbolic dimensions."""
+    if len(actual) != len(expected):
+        return False
+    static_int = (int, np.integer)
+    return all(
+        not isinstance(actual_dim, static_int)
+        or not isinstance(expected_dim, static_int)
+        or actual_dim == expected_dim
+        for actual_dim, expected_dim in zip(actual, expected, strict=True)
+    )
+
+
 def xp_nonempty_count(size: int, count: int) -> int:
     """Return ``count`` for a nonempty axis and zero for an empty axis.
 
@@ -89,48 +107,37 @@ def xp_asarray_nodetach(
 ) -> Array:
     """Convert an array without detaching a tensor in the target namespace.
 
-    ``torch.asarray`` detaches its input, including ``torch.nn.Parameter``
-    weights. Arrays already in ``xp`` retain their gradient history through
-    the optional dtype cast and device transfer.
+    Arrays already in ``xp`` retain their gradient history through differentiable
+    dtype casts and device transfers. Rewrapping a PyTorch parameter with
+    ``torch.asarray`` would detach it.
 
-    An array from another namespace cannot retain its autograd graph. It is
-    converted through NumPy before entering ``xp``; this also performs the
-    required device-to-host copy when a CUDA-backed model constant is consumed
-    by a NumPy statistics path.
-
-    An array already in ``xp`` normally needs no move, since model buffers and
-    inputs travel together. Tracing breaks that: a CPU export of a
-    CUDA-resident model runs CPU inputs through a module whose buffers stayed
-    on the device, and the mismatch surfaces far downstream as a fake-tensor
-    device error. A requested ``device`` that differs is therefore honoured
-    here, which costs a comparison on the hot path and a copy only in the
-    tracing case.
+    Arrays from another namespace pass through NumPy and lose their
+    original computation graph.
     """
     if array_api_compat.is_array_api_obj(obj):
         if array_api_compat.array_namespace(obj) is xp:
             if dtype is not None and obj.dtype != dtype:
                 obj = xp.astype(obj, dtype)
             if device is not None and array_api_compat.device(obj) != device:
-                # ``xp.asarray`` would detach, which is what this helper exists
-                # to avoid; ``to_device`` is the array-API move that does not.
                 obj = array_api_compat.to_device(obj, device)
             return obj
         obj = to_numpy_array(obj)
+        if obj.dtype == ml_dtypes.bfloat16 and array_api_compat.is_torch_namespace(xp):
+            # PyTorch does not import ml_dtypes arrays. Float32 represents
+            # every bfloat16 value exactly during the host transfer.
+            obj = obj.astype(np.float32)
+            if dtype is None:
+                dtype = xp.bfloat16
     if dtype is None:
         return xp.asarray(obj, device=device)
     return xp.asarray(obj, dtype=dtype, device=device)
 
 
-# array api adds take_along_axis in https://github.com/data-apis/array-api/pull/816
-# but it hasn't been released yet
-# below is a pure Python implementation of take_along_axis
-# https://github.com/data-apis/array-api/issues/177#issuecomment-2093630595
 def xp_swapaxes(a: Array, axis1: int, axis2: int) -> Array:
     xp = array_api_compat.array_namespace(a)
     axes = list(range(a.ndim))
     axes[axis1], axes[axis2] = axes[axis2], axes[axis1]
-    a = xp.permute_dims(a, axes)
-    return a
+    return xp.permute_dims(a, axes)
 
 
 def xp_take_rows(values: Array, indices: Array) -> Array:
@@ -151,17 +158,13 @@ def xp_take_along_axis(arr: Array, indices: Array, axis: int) -> Array:
     if array_api_compat.is_torch_array(indices):
         indices = xp.astype(indices, xp.int64, copy=False)
     if array_api_compat.is_torch_array(arr):
-        # Use torch.gather directly for torch.export dynamic shape compatibility.
-        # array_api_compat's take_along_axis / torch.take_along_dim specializes
-        # the source dimension size to a constant during torch.export tracing,
-        # breaking dynamic shape export.  torch.gather is the underlying
-        # primitive and handles symbolic shapes correctly.
+        # torch.gather preserves dynamic source dimensions during export.
         import torch
 
         return torch.gather(arr, axis, indices)
     if Version(xp.__array_api_version__) >= Version("2024.12"):
-        # see: https://github.com/data-apis/array-api-strict/blob/d086c619a58f35c38240592ef994aa19ca7beebc/array_api_strict/_indexing_functions.py#L30-L39
         return xp.take_along_axis(arr, indices, axis=axis)
+    # For namespaces predating 2024.12, gather flattened rows with per-row offsets.
     arr = xp_swapaxes(arr, axis, -1)
     indices = xp_swapaxes(indices, axis, -1)
 
@@ -208,35 +211,14 @@ def xp_matmul(left: Array, right: Array) -> Array:
 def xp_einsum(subscripts: str, *operands: Array) -> Array:
     """Contract *operands* according to the Einstein summation *subscripts*.
 
-    The array API standard has no ``einsum``, so an array-API-only module has
-    to express a contraction as a chain of ``permute_dims`` / ``reshape`` /
-    ``matmul``. That chain fixes one particular execution order, which is
-    rarely the best one and is opaque to a compiler: a batched contraction
-    written this way reaches PyTorch as ``bmm`` plus transposing copies, where
-    the same expression given to ``torch.einsum`` is free to become a single
-    ``mm`` on a reshaped operand or to fuse into a neighbouring kernel. On the
-    production DPA4 shapes the difference is measurable -- the array-API chain
-    put roughly 150 more contractions per training step on ``bmm`` instead of
-    ``mm``, for about 5% of the step and an extra gigabyte of peak memory.
-
-    Writing the chain by hand is also a correctness-adjacent hazard, because
-    the orders differ by more than a constant. The broadcast spelling
-    ``matmul(x[..., None, :], weight[None, ...])`` makes the node count the
-    matmul batch, so the weight is expanded across it and autograd reduces
-    that whole expansion back to the parameter shape: at production sizes a
-    165 K-element weight became 191 M elements, and its reduce was the single
-    costliest kernel of a training step (a 15x penalty on the affected
-    contraction). Stating the contraction leaves that choice to the backend.
-
-    NumPy and PyTorch provide native ``einsum`` implementations. The Array API
-    implementation covers the contractions needed by ``array_api_strict``.
+    Native NumPy and PyTorch implementations choose a contraction order
+    without explicitly expanding the weights across nodes. Other namespaces
+    use the binary Array API implementation.
 
     Parameters
     ----------
     subscripts : str
         Subscript specification in explicit form, e.g. ``"bfi,ifo->bfo"``.
-        The implicit form (no ``->``) is rejected: it is ambiguous to the
-        fallback and unused here.
     *operands : Array
         Arrays to contract, all from one namespace.
 
@@ -265,22 +247,13 @@ def xp_einsum(subscripts: str, *operands: Array) -> Array:
 def _xp_einsum_fallback(subscripts: str, *operands: Array) -> Array:
     """Array-API-only ``einsum`` for a two-operand contraction.
 
-    Serves the namespaces without a native ``einsum``. The contraction is
-    reduced to the canonical batched matmul: labels shared by both operands
-    and the output are the batch, labels shared by the operands but absent
-    from the output are contracted, and the rest are free on one side each.
-    Each operand is permuted into ``(batch, free, contracted)`` order,
-    flattened to three axes, multiplied, and restored to the requested output
-    order.
+    Use two operands with explicit output labels. Only labels shared by
+    both inputs may be reduced. Diagonals are unsupported.
 
-    Correctness rather than throughput is the aim here: the flattening
-    materializes a copy of each operand whenever the permutation is not a
-    view, which a native ``einsum`` would avoid. That trade is deliberate --
-    every backend used for production has an ``einsum``, and this path exists
-    for the conformance namespaces.
-
-    Only a diagonal (a label repeated within one operand) and an implicit
-    output are rejected; both are absent from this codebase.
+    Shared labels retained in the output are batch axes. The remaining
+    shared labels are contracted and the single-input labels are free.
+    Broadcast each contracted axis before flattening. The matrix product
+    broadcasts the batch axes independently.
     """
     xp = array_api_compat.array_namespace(*operands)
     inputs, output = subscripts.split("->")
@@ -308,24 +281,37 @@ def _xp_einsum_fallback(subscripts: str, *operands: Array) -> Array:
     if set(right) - set(batch) - set(contracted) - set(right_free):
         raise ValueError(f"a label of the right operand vanishes: {subscripts!r}")
 
+    sizes = dict(zip(left, lhs.shape, strict=True))
+    for label, size in zip(right, rhs.shape, strict=True):
+        left_size = sizes.get(label, 1)
+        if left_size != size and 1 not in (left_size, size):
+            raise ValueError(
+                f"Incompatible lengths for {label!r} in {subscripts!r}: "
+                f"{left_size} and {size}."
+            )
+        sizes[label] = size if left_size == 1 else left_size
+
     def prepare(term: str, operand: Array, free: list[str], last: list[str]) -> Array:
-        """Permute to ``(batch, free, last)`` and flatten to three axes."""
+        """Preserve the batch axes and combine the row and column axes."""
+        shape = tuple(
+            sizes[label] if label in contracted else length
+            for label, length in zip(term, operand.shape, strict=True)
+        )
+        if shape != operand.shape:
+            operand = xp.broadcast_to(operand, shape)
         order = batch + free + last
         operand = xp.permute_dims(operand, tuple(term.index(l) for l in order))
         shape = operand.shape
-        split = (len(batch), len(batch) + len(free))
+        split = len(batch) + len(free)
         return xp.reshape(
             operand,
             (
-                math.prod(shape[: split[0]]),
-                math.prod(shape[split[0] : split[1]]),
-                math.prod(shape[split[1] :]),
+                *shape[: len(batch)],
+                math.prod(shape[len(batch) : split]),
+                math.prod(shape[split:]),
             ),
         )
 
-    sizes = dict(zip(left, lhs.shape, strict=True)) | dict(
-        zip(right, rhs.shape, strict=True)
-    )
     out = xp.matmul(
         prepare(left, lhs, left_free, contracted),
         prepare(right, rhs, contracted, right_free),
@@ -354,32 +340,23 @@ def xp_take_first_n(arr: Array, dim: int, n: int) -> Array:
 
 
 def xp_scatter_sum(input: Array, dim: int, index: Array, src: Array) -> Array:
-    """Add values from ``src`` to ``input`` at ``index`` along ``dim``."""
+    """Accumulate ``src`` at ``index`` along ``dim``, summing repeated indices.
+
+    Use the returned array. NumPy may update the input through a flattened
+    view. PyTorch returns a new tensor.
+    """
     if array_api_compat.is_torch_array(input):
-        # PyTorch: use scatter_add (non-mutating version) for better performance
         import torch
 
         return torch.scatter_add(input, dim, index, src)
 
     xp = array_api_compat.array_namespace(input)
-    # Create flat index array matching input shape
     idx = xp.arange(input.size, dtype=xp.int64, device=array_api_compat.device(input))
-    idx = xp.reshape(idx, input.shape)
-
-    # Get flat indices where we want to add values
-    new_idx = xp_take_along_axis(idx, index, axis=dim)
-    new_idx = xp.reshape(new_idx, (-1,))
-
-    # Flatten arrays
-    shape = input.shape
-    input_flat = xp.reshape(input, (-1,))
-    src_flat = xp.reshape(src, (-1,))
-
-    # Add values at the specified indices
-    result = xp_add_at(input_flat, new_idx, src_flat)
-
-    # Reshape back to original shape
-    return xp.reshape(result, shape)
+    indices = xp_take_along_axis(xp.reshape(idx, input.shape), index, axis=dim)
+    result = xp_add_at(
+        xp.reshape(input, (-1,)), xp.reshape(indices, (-1,)), xp.reshape(src, (-1,))
+    )
+    return xp.reshape(result, input.shape)
 
 
 def xp_add_at(x: Array, indices: Array, values: Array) -> Array:
@@ -463,7 +440,8 @@ def xp_sigmoid(x: Array) -> Array:
 
         return torch.sigmoid(x)
     xp = array_api_compat.array_namespace(x)
-    return 1 / (1 + xp.exp(-x))
+    tail = xp.exp(-xp.abs(x))
+    return xp.where(x >= 0, xp.ones_like(tail), tail) / (1 + tail)
 
 
 def xp_softmax(logits: Array) -> Array:
@@ -507,29 +485,6 @@ def xp_erf(x: Array) -> Array:
     return xp.asarray(erf(np.asarray(x)), dtype=x.dtype)
 
 
-def xp_setitem_at(x: Array, mask: Array, values: Array) -> Array:
-    """Set items at boolean mask indices.
-
-    Parameters
-    ----------
-    x : Array
-        The array to modify
-    mask : Array
-        Boolean mask indicating positions to set
-    values : Array
-        Values to set at masked positions
-
-    Returns
-    -------
-    Array
-        PyTorch returns a new tensor. NumPy updates the array in place.
-    """
-    if array_api_compat.is_torch_array(x):
-        x = x.clone()
-    x[mask] = values
-    return x
-
-
 def xp_uniform(like: Array, size: int, low: float = 0.0, high: float = 1.0) -> Array:
     """Draw ``size`` uniform samples in ``[low, high)`` on ``like``'s device.
 
@@ -567,20 +522,3 @@ def xp_uniform(like: Array, size: int, low: float = 0.0, high: float = 1.0) -> A
         xp_asarray_nodetach(xp, drawn, device=array_api_compat.device(like)),
         like.dtype,
     )
-
-
-def xp_bincount(x: Array, weights: Array | None = None, minlength: int = 0) -> Array:
-    """Counts the number of occurrences of each value in x."""
-    xp = array_api_compat.array_namespace(x)
-    if array_api_compat.is_numpy_array(x) or array_api_compat.is_torch_array(x):
-        result = xp.bincount(x, weights=weights, minlength=minlength)
-    else:
-        if weights is None:
-            weights = xp.ones_like(x)
-        result = xp.zeros(
-            (max(minlength, int(xp.max(x)) + 1),),
-            dtype=weights.dtype,
-            device=array_api_compat.device(weights),
-        )
-        result = xp_add_at(result, x, weights)
-    return result

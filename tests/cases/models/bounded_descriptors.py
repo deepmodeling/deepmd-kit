@@ -26,30 +26,45 @@ DPA2_CONFIG = {
 }
 
 
-# A single DPA1 descriptor evaluates the graph without cross-rank exchange.
-DPA1_CONFIG = {
-    "type_map": ["O", "H"],
-    "descriptor": {
-        "type": "se_atten",
-        "sel": 10,
-        "rcut_smth": 2.0,
-        "rcut": 4.0,
+descriptor_dpa3 = {
+    "type": "dpa3",
+    "repflow": {
+        "n_dim": 8,
+        "e_dim": 5,
+        "a_dim": 4,
+        "nlayers": 2,
+        "e_rcut": 3.0,
+        "e_rcut_smth": 0.5,
+        "e_sel": 12,
+        "a_rcut": 3.0,
+        "a_rcut_smth": 0.5,
+        "a_sel": 8,
+        "axis_neuron": 4,
+        "a_compress_rate": 1,
+        "a_compress_e_rate": 2,
+        "a_compress_use_split": True,
+        "update_angle": True,
+        "update_style": "res_residual",
+        "update_residual": 0.1,
+        "update_residual_init": "const",
+        "smooth_edge_update": True,
+    },
+    "activation_function": "silut:10.0",
+    "use_tebd_bias": False,
+    "precision": "float32",
+    "concat_output_tebd": False,
+}
+
+
+def se_e2_a_child() -> dict:
+    return {
+        "type": "se_e2_a",
+        "rcut": 6.0,
+        "rcut_smth": 0.5,
+        "sel": [20, 20],
         "neuron": [2, 4],
         "axis_neuron": 2,
-        "attn": 4,
-        "attn_layer": 0,
-        "attn_dotr": True,
-        "attn_mask": False,
-        "activation_function": "tanh",
-        "scaling_factor": 1.0,
-        "normalize": True,
-        "temperature": 1.0,
         "type_one_side": True,
+        "precision": "float64",
         "seed": 1,
-    },
-    "fitting_net": {
-        "neuron": [4, 4],
-        "resnet_dt": True,
-        "seed": 1,
-    },
-}
+    }

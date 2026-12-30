@@ -277,8 +277,12 @@ def resolve_training_engine(
         do_atomic_virial=do_atomic_virial,
         compute_virial=compute_virial,
         magnetic=learned.add_spin_ebd,
-        second_derivatives=getattr(model, "_hessian_enabled", False)
-        and (request is None or "hessian" in request),
+        second_derivatives=energy
+        and (
+            getattr(model, "_hessian_enabled", False)
+            if request is None
+            else "hessian" in request or "hvp" in request
+        ),
     )
     if fields.second or fields.atom_virial:
         return None
@@ -301,7 +305,7 @@ def resolve_training_engine(
             return None
         head = Head.ENERGY
     else:
-        if pair is not None or long_range:
+        if pair is not None or long_range or fitting.needs_vacuum_descriptor():
             return None
         from deepmd.execution.heads import (
             PropertyFittingNet,
@@ -367,12 +371,52 @@ def resolve_training_engine(
     )
 
 
-class TrainingPlan(NamedTuple):
-    """Implementations for the measured batch and any displaced force calls."""
+class TrainingCall(NamedTuple):
+    """Outputs and kernel bound to one geometry of a training objective."""
 
-    center: TrainingEngine | None
-    displaced: TrainingEngine | None
-    scope: CompileScope
+    request: frozenset[str] | None
+    engine: TrainingEngine | None
+    mask_only: bool
+
+    @property
+    def scope(self) -> CompileScope:
+        if self.mask_only:
+            return CompileScope.NONE
+        return CompileScope.MODEL if self.engine is None else self.engine.scope
+
+
+class TrainingPlan(NamedTuple):
+    """Use the same displaced call for both signs of every finite difference."""
+
+    model: torch.nn.Module
+    request: frozenset[str] | None
+    center: TrainingCall
+    displaced: TrainingCall | None
+
+    @property
+    def scope(self) -> CompileScope:
+        center = self.center.scope
+        if self.displaced is None:
+            return center
+        other = self.displaced.scope
+        # A generic forward requires the full compiler. Two fused calls
+        # on one model can only need the same learned subregion.
+        if center is CompileScope.MODEL or other is CompileScope.MODEL:
+            return CompileScope.MODEL
+        return other if center is CompileScope.NONE else center
+
+
+def finite_difference_requests(
+    request: frozenset[str] | None,
+) -> tuple[frozenset[str] | None, frozenset[str]]:
+    """Select center observables and the force at each displaced geometry."""
+    center = None if request is None else request - {"hvp"}
+    return center, frozenset({"force"})
+
+
+def can_use_graph_mask(request: frozenset[str] | None, *, magnetic: bool) -> bool:
+    """Only a nonmagnetic center can obtain all masks from the physical graph."""
+    return not magnetic and request is not None and request.issubset({"mask"})
 
 
 @torch.enable_grad()
@@ -381,27 +425,28 @@ def bind_training(
     device: torch.device,
     *,
     request: frozenset[str] | None = None,
+    hessian_method: str | None = None,
 ) -> TrainingPlan:
-    """Choose the kernels and compilation scope of a task before sampling."""
-    if not is_nvidia(device) or model_uses_bounded_neighbors(model):
-        return TrainingPlan(None, None, CompileScope.MODEL)
-    displaced = None
-    finite_difference = hvp_method() == "finite_difference"
-    if finite_difference:
-        displaced = resolve_training_engine(
-            model, device=device, request=frozenset({"force"})
-        )
-        # A mask-only center reads the graph's physical rows directly.
-        if request == {"hvp"} and not model.has_spin():
-            scope = CompileScope.MODEL if displaced is None else displaced.scope
-            return TrainingPlan(None, displaced, scope)
-    center = resolve_training_engine(
-        model,
-        device=device,
-        request=request,
-        do_atomic_virial=request is not None and "atom_virial" in request,
+    """Resolve the derivative requirements once for each task."""
+    can_fuse = (
+        hessian_method != "exact"
+        and is_nvidia(device)
+        and not model_uses_bounded_neighbors(model)
     )
-    scope = CompileScope.MODEL if center is None else center.scope
-    if finite_difference and displaced is None:
-        scope = CompileScope.MODEL
-    return TrainingPlan(center, displaced, scope)
+
+    def bind(keys: frozenset[str] | None) -> TrainingCall:
+        mask_only = can_use_graph_mask(keys, magnetic=model.has_spin())
+        engine = None
+        if can_fuse and not mask_only:
+            engine = resolve_training_engine(
+                model,
+                device=device,
+                request=keys,
+                do_atomic_virial=keys is not None and "atom_virial" in keys,
+            )
+        return TrainingCall(keys, engine, mask_only)
+
+    if hessian_method == "finite_difference":
+        center, force = finite_difference_requests(request)
+        return TrainingPlan(model, request, bind(center), bind(force))
+    return TrainingPlan(model, request, bind(request), None)

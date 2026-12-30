@@ -1,17 +1,21 @@
 # Fit water dipoles and polarizabilities
 
-Run from `examples/`. Both models assign a contribution to each of
-64 oxygen atoms. Hydrogen atoms enter the local environments and have
-zero tensor contributions. The atomic labels retain all 192 atoms in
-coordinate order. Frame labels describe the sum over sites.
+Run from `examples/`. With `type_map` set to `["O", "H"]`,
+`atom_exclude_types = [1]` sets hydrogen contributions to zero. Hydrogen
+atoms still enter the local environments. Keep all 192 sites in the
+atomic labels in coordinate order. With `-a`, `dp test` compares only
+the 64 oxygen sites. Frame labels describe the sum over sites.
 
 The `mixed:4` batches draw four frames from systems with atomic or frame
 labels. The loss uses the available labels in each frame.
 
 ## Dipoles
 
-The [dipole input](dipole.json) uses nonperiodic frames with three
-Cartesian components per site.
+The [dipole input](dipole.json) uses three Cartesian components per
+site. The `nopbc` file marks each dipole system as nonperiodic, so the
+reader ignores the bundled `box.npy` files.
+
+<!-- dipole -->
 
 ```bash
 dp train properties/tensors/dipole.json -o dipole.out.json
@@ -19,10 +23,15 @@ dp test -m dipole/model.ckpt-2.pt -s datasets/water/dipole/validation/atomic -n 
 dp test -m dipole/model.ckpt-2.pt -s datasets/water/dipole/validation/global -n 1 -d dipole/frame
 ```
 
+<!-- /dipole -->
+
 ## Polarizabilities
 
-The [polarizability input](polar.json) uses periodic cells with nine
-entries per site, in row-major order.
+The [polarizability input](polar.json) uses periodic cells and nine
+entries per site in row-major order. The predicted tensors are symmetric
+even with `fit_diag` set to `false`. In the first validation frame, the
+reference total has xy and yx components of 0.527 and 0.443. The reported
+errors include this antisymmetric part of the reference.
 
 ```bash
 dp train properties/tensors/polar.json -o polar.out.json

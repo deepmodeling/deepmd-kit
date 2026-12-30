@@ -16,11 +16,8 @@ import torch
 from deepmd.dpmodel.neighbor.graph import (
     unflatten_topologies,
 )
-from deepmd.execution.neighbor.canonical_graph import (
-    canonical_index_bytes,
-    canonical_index_dtype,
-)
 from deepmd.execution.programs.contract import (
+    CanonicalInputs,
     CUDAFreezeProfile,
 )
 from deepmd.execution.programs.samples import (
@@ -139,27 +136,16 @@ class TraceInputs:
         addresses.fill_(storage[nswap:].data_ptr())
         counts = torch.zeros(nswap, dtype=torch.int32, device=_HOST)
         counts[:1] = nghost
-        self.add_exchange(
-            {
-                "send_list": addresses,
-                "send_proc": torch.zeros_like(counts),
-                "recv_proc": torch.zeros_like(counts),
-                "send_num": counts,
-                "recv_num": counts.clone(),
-                "communicator": torch.zeros(1, dtype=torch.int64, device=_HOST),
-                "nlocal": torch.tensor(nloc, dtype=torch.int32, device=_HOST),
-                "nghost": torch.tensor(nghost, dtype=torch.int32, device=_HOST),
-            }
-        )
-
-    def add_exchange(self, comm: dict[str, torch.Tensor]) -> None:
-        """Bind the host exchange tensors with a common dynamic swap axis."""
         start = len(self.fields)
         swaps = {0: torch.export.Dim("nswap", min=0)}
-        for name in ("send_list", "send_proc", "recv_proc", "send_num", "recv_num"):
-            self.add(name, comm[name], swaps, host=True)
-        for name in ("communicator", "nlocal", "nghost"):
-            self.add(name, comm[name], host=True)
+        self.add("send_list", addresses, swaps, host=True)
+        self.add("send_proc", torch.zeros_like(counts), swaps, host=True)
+        self.add("recv_proc", torch.zeros_like(counts), swaps, host=True)
+        self.add("send_num", counts, swaps, host=True)
+        self.add("recv_num", counts.clone(), swaps, host=True)
+        self.add("communicator", addresses.new_zeros(1), host=True)
+        self.add("nlocal", counts.new_tensor(nloc), host=True)
+        self.add("nghost", counts.new_tensor(nghost), host=True)
         self.exchange_names = tuple(self.fields)[start:]
 
 
@@ -182,13 +168,11 @@ def graph_inputs(
     box: torch.Tensor | None = None,
     topologies: dict[str, Topology] | None = None,
     border: dict[str, torch.Tensor] | None = None,
-    comm: dict[str, torch.Tensor] | None = None,
     n_global: torch.Tensor | None = None,
 ) -> TraceInputs:
     """Attach each sample tensor to the dynamic extents of its graph ABI."""
     graph = data.graph
-    with_comm = comm is not None or nswap is not None
-    frames = 1 if with_comm else _graph_dim("nframes", 1, 9)
+    frames = 1 if nswap is not None else _graph_dim("nframes", 1, 9)
     ranked = graph.selection is not None
     molecular = graph.coord is not None
     # The virtual sites share their owner's spin, atom parameters and
@@ -210,98 +194,85 @@ def graph_inputs(
         selection_limit=graph.selection.limit if ranked else None,
         preserve_holes=ranked and graph.selection.preserve_holes,
     )
+    axes: dict[str, dict[int, Any] | None] = {
+        "atype": {0: nodes},
+        "n_node": {0: frames},
+        "n_local": {0: frames},
+        "edge_vec": {0: edges},
+        "destination_row_ptr": {0: nodes + 1},
+        "charge_spin": {0: frames},
+        "n_global": {0: frames},
+        "coord": {0: nodes},
+    }
+    if border is not None:
+        axes["halo_send"] = {0: torch.export.Dim("n_halo_send", min=0)}
+        axes["halo_swaps"] = {0: torch.export.Dim("n_halo_swap", min=0)}
     if canonical:
-        inputs.add("atype", data.atype, {0: nodes})
-        inputs.add("n_node", graph.n_node, {0: frames})
-        inputs.add("n_local", graph.n_local, {0: frames})
         # The byte carrier makes the index width a runtime property. A two-row
         # source CSR placeholder has independent extents from the physical CSR.
-        width = torch.export.Dim("index_word_bytes", min=4, max=8)
-        source = graph.edge_index[0].to(canonical_index_dtype(data.atype.numel()))
-        inputs.add("source", canonical_index_bytes(source), {0: edges, 1: width})
-        inputs.add("edge_vec", graph.edge_vec, {0: edges})
-        inputs.add("destination_row_ptr", graph.destination_row_ptr, {0: nodes + 1})
-        inputs.add(
-            "source_row_ptr",
-            graph.source_row_ptr,
-            {0: torch.export.Dim("n_source_row", min=2)},
+        axes.update(
+            source={0: edges, 1: torch.export.Dim("index_word_bytes", min=4, max=8)},
+            source_row_ptr={0: torch.export.Dim("n_source_row", min=2)},
+            source_order={0: torch.export.Dim("n_source_order", min=2)},
+            spin={0: nodes},
+            communicator=None,
+            box={0: frames},
         )
-        inputs.add(
-            "source_order",
-            graph.source_order,
-            {0: torch.export.Dim("n_source_order", min=2)},
+        if coord is not None and border is None:
+            border = {"communicator": torch.zeros(1, dtype=torch.int64, device=_HOST)}
+        compact = CanonicalInputs.from_graph(
+            graph,
+            atype=data.atype,
+            spin=data.spin,
+            charge_spin=data.charge_spin.double()
+            if data.charge_spin is not None
+            else None,
+            coord=coord.double() if coord is not None else None,
+            box=box.double() if box is not None else None,
+            n_global=n_global,
+            **(border or {}),
         )
-        if data.spin is not None:
-            inputs.add("spin", data.spin, {0: nodes})
-        if data.charge_spin is not None:
-            inputs.add("charge_spin", data.charge_spin.double(), {0: frames})
-    else:
-        axes = {
-            "atype": {0: nodes},
-            "n_node": {0: frames},
-            "n_local": {0: frames},
-            "edge_index": {1: edges},
-            "edge_vec": {0: edges},
-            "edge_mask": {0: edges},
-            # Destination-major producers can omit the identity permutation.
-            # A program without source gathers also accepts an empty source order.
-            "destination_order": {0: torch.export.Dim("n_destination_order", min=0)},
-            "destination_row_ptr": {0: nodes + 1},
-            "source_order": {0: torch.export.Dim("n_source_order", min=0)},
-            "source_row_ptr": {0: nodes + 1},
-            "spin": {0: atoms},
-            "fparam": {0: frames},
-            "aparam": {0: atoms},
-            "charge_spin": {0: frames},
-            "centers": {0: nodes},
-            "displacements": {0: edges},
-            "sources": {0: edges},
-            "coord": {0: nodes},
-            "token_mask": {0: frames, 1: token_count}
-            if token_count is not None
-            else {},
-        }
-        magnetic = data.spin is not None
-        names = data.program_fields(
-            magnetic=magnetic, ranked=ranked, molecular=molecular
-        )
-        values = data.tensor_args(magnetic=magnetic)
-        for name, value in zip(names, values, strict=True):
-            inputs.add(name, value, axes[name])
+        for name, value in compact.named_tensors():
+            inputs.add(
+                name,
+                value,
+                axes[name],
+                host=name in ("communicator", "box", "halo_swaps"),
+            )
+        return inputs
+
+    axes.update(
+        edge_index={1: edges},
+        edge_mask={0: edges},
+        # Destination-major producers can omit the identity permutation.
+        # A program without source gathers also accepts an empty source order.
+        destination_order={0: torch.export.Dim("n_destination_order", min=0)},
+        source_order={0: torch.export.Dim("n_source_order", min=0)},
+        source_row_ptr={0: nodes + 1},
+        spin={0: atoms},
+        fparam={0: frames},
+        aparam={0: atoms},
+        centers={0: nodes},
+        displacements={0: edges},
+        sources={0: edges},
+        token_mask={0: frames, 1: token_count} if token_count is not None else {},
+    )
+    for name, value in data.named_tensors(magnetic=data.spin is not None):
+        inputs.add(name, value, axes[name])
     if owner_index is not None:
         inputs.add("owner_index", owner_index, {0: atoms})
-    if coord is not None:
-        inputs.add("coord", coord.double(), {0: nodes})
-    if coord is not None or border is not None:
-        communicator = (
-            border["communicator"]
-            if border is not None
-            else torch.zeros(1, dtype=torch.int64, device=_HOST)
-        )
-        inputs.add("communicator", communicator, host=True)
-    if box is not None:
-        inputs.add("box", box.double(), {0: frames}, host=True)
+    if border is not None:
+        inputs.add("communicator", border["communicator"], host=True)
     if topologies:
         inputs.add_topologies(topologies, frames, nodes)
     if border is not None:
-        inputs.add(
-            "halo_send",
-            border["halo_send"],
-            {0: torch.export.Dim("n_halo_send", min=0)},
-        )
-        inputs.add(
-            "halo_swaps",
-            border["halo_swaps"],
-            {0: torch.export.Dim("n_halo_swap", min=0)},
-            host=True,
-        )
-    if comm is not None:
-        inputs.add_exchange(comm)
-    elif nswap is not None:
+        inputs.add("halo_send", border["halo_send"], axes["halo_send"])
+        inputs.add("halo_swaps", border["halo_swaps"], axes["halo_swaps"], host=True)
+    if nswap is not None:
         owned = int(graph.n_local[0]) // sites
         inputs.add_communication(owned, data.atype.numel() // sites - owned, nswap)
     if n_global is not None:
-        inputs.add("n_global", n_global, {0: frames})
+        inputs.add("n_global", n_global, axes["n_global"])
     return inputs
 
 
@@ -369,10 +340,10 @@ def trace_inputs(prepared: PreparedModel, *, with_comm: bool) -> TraceInputs:
     border = None
     if meta["graph_main_halo"]:
         from deepmd.execution.geometry.communication import (
-            ensure_comm_registered,
+            ensure_border_exchange_registered,
         )
 
-        ensure_comm_registered()
+        ensure_border_exchange_registered()
         border = synthetic_border_plan(
             sample.inputs.atype.numel(), sample.border_sizes, _HOST
         )

@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""
-Radial building blocks for the DPA4/SeZM descriptor.
-
-This module defines the cutoff envelope, radial basis and radial multilayer
-perceptron used by SeZM.
-"""
+"""Radial basis and channel projections for DPA4-family descriptors."""
 
 from __future__ import (
     annotations,
@@ -29,6 +24,9 @@ from deepmd.dpmodel.binding import (
     module_list,
     set_parameter,
 )
+from deepmd.dpmodel.neighbor.cutoff import (
+    C3CutoffEnvelope,
+)
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
     get_activation_fn,
@@ -39,6 +37,7 @@ from deepmd.dpmodel.nn.seed import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -80,20 +79,10 @@ class RadialMLP(NativeOP):
 
     Notes
     -----
-    All bias terms are disabled (Linear bias=False, RMSNorm bias-free) to
-    guarantee ``RadialMLP(0) = 0``. This is required because the compile path
-    pads masked edges with zero ``edge_rbf``; any non-zero bias would leak
-    spurious features into GIE scatter, causing energy divergence between
-    compile and non-compile paths.
-
-    The hidden RMSNorm normalizes each edge's radial features by their own RMS.
-    When the input ``edge_rbf`` includes the C^3 cutoff envelope, it vanishes
-    at ``rcut``. The RMSNorm divides that envelope out, and its ``eps``
-    floor is crossed as the edge approaches ``rcut``. On a sparse neighborhood
-    (e.g. a dimer) this floor-crossing produces a sharp kink in the potential
-    energy surface just inside the cutoff. Setting ``radial_norm=False`` drops
-    the RMSNorm so the radial features vanish smoothly with the envelope, which
-    restores C^3 smoothness at the cutoff.
+    With zero-preserving activations, bias-free layers keep padded edges at
+    zero. When the input includes a cutoff envelope, RMS normalization can
+    offset its decay until the mean square of the features approaches ``eps``.
+    Set ``radial_norm=False`` to omit this normalization.
     """
 
     _norm_cls = RMSNorm
@@ -171,6 +160,12 @@ class RadialMLP(NativeOP):
             elif isinstance(layer, RMSNorm):
                 yield f"{index}.adam_scale", layer, "adam_scale"
 
+    def _variables(self) -> dict[str, np.ndarray]:
+        return {
+            key: to_numpy_array(getattr(layer, attr))
+            for key, layer, attr in self._parameter_slots()
+        }
+
     def serialize(self) -> dict[str, Any]:
         """Serialize the RadialMLP to a dict."""
         return {
@@ -178,13 +173,10 @@ class RadialMLP(NativeOP):
             "@version": 1,
             "mlp_layers": self.mlp_layers.copy(),
             "activation_function": self.activation_function,
-            "dtype": np.dtype(PRECISION_DICT[self.precision]).name,
+            "dtype": precision_name(self.precision),
             "trainable": self.trainable,
             "radial_norm": self.radial_norm,
-            "@variables": {
-                key: to_numpy_array(getattr(layer, attr))
-                for key, layer, attr in self._parameter_slots()
-            },
+            "@variables": self._variables(),
         }
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
@@ -208,77 +200,6 @@ class RadialMLP(NativeOP):
         obj = cls(**data)
         obj._load_variables(variables)
         return obj
-
-
-class C3CutoffEnvelope(NativeOP):
-    """
-    C^3-continuous polynomial cutoff envelope function.
-
-    This envelope provides a smooth transition to zero at the cutoff radius,
-    ensuring continuity of the function value and the first three derivatives.
-
-    Notes
-    -----
-    For scaled distance ``x = r / rcut`` and ``u = 1 - x``, the envelope is
-    evaluated in the cancellation-free form::
-
-        E_p(x) = u^4 * sum(comb(k + 3, 3) * x^k, k=0..p-1),  for x < 1
-        E_p(x) = 0,                                             for x >= 1
-
-    This positive-coefficient factorization satisfies::
-
-        E(0) = 1,    E(1) = 0
-        E'(1) = 0,   E''(1) = 0,   E'''(1) = 0
-
-    For the default exponent ``p=5``::
-
-        E_5(x) = u^4 * (1 + 4*x + 10*x^2 + 20*x^3 + 35*x^4)
-
-    Parameters
-    ----------
-    rcut : float
-        Cutoff radius in Å.
-    exponent : int, optional
-        Polynomial exponent (p), must be positive. Default is 5.
-
-    Attributes
-    ----------
-    rcut : float
-        Cutoff radius in Å.
-    p : float
-        Polynomial exponent.
-    """
-
-    def __init__(
-        self,
-        rcut: float,
-        exponent: int = 5,
-        *,
-        precision: str = DEFAULT_PRECISION,
-    ) -> None:
-        if rcut <= 0.0:
-            raise ValueError("`rcut` must be positive")
-        if exponent <= 0:
-            raise ValueError("`exponent` must be positive")
-        self.rcut = float(rcut)
-        self.p = int(exponent)
-        self.precision = precision
-        self._series_coefficients = tuple(
-            float(math.comb(k + 3, 3)) for k in range(self.p)
-        )
-
-    def call(self, dst: Any, rcut: float | None = None) -> Any:
-        """Compute the envelope value for given distances."""
-        xp = array_api_compat.array_namespace(dst)
-        radius = self.rcut if rcut is None else rcut
-        u = xp.clip((radius - dst) / radius, min=0.0, max=1.0)
-        x = 1.0 - u
-        # Start Horner evaluation with a scalar to avoid allocating a
-        # constant array of the full edge count.
-        series = self._series_coefficients[-1]
-        for coefficient in reversed(self._series_coefficients[:-1]):
-            series = coefficient + x * series
-        return u**4 * series
 
 
 def parse_basis_type(basis_type: str) -> tuple[str, bool]:
@@ -315,8 +236,6 @@ class RadialBasis(NativeOP):
     """
     Radial basis with an optional C^3 cutoff envelope.
 
-    HybridMuon updates the radial parameters without weight decay.
-
     Notes
     -----
     The Bessel basis uses the normalized sinc function for numerical stability::
@@ -335,6 +254,10 @@ class RadialBasis(NativeOP):
 
         w_n = n * π / rcut, for n = 1..n_radial (in 1/Å)
 
+    For Gaussian bases, ``adam_freqs`` stores centers in Å with a fixed
+    Gaussian width of ``rcut / max(n_radial - 1, 1)``. The ``/fix`` suffix
+    freezes the frequencies or centers.
+
     A positive ``exponent`` multiplies the C^3 cutoff envelope directly into
     the output. Zero selects the raw basis without constructing an envelope.
 
@@ -350,12 +273,12 @@ class RadialBasis(NativeOP):
         evaluated like their family and keep their frequencies or centres
         fixed during training.
     precision : str
-        Floating-point precision for the radial basis frequencies and outputs.
+        Precision of the Bessel frequencies or Gaussian centers.
     exponent : int, optional
         Exponent for the C^3 cutoff envelope polynomial. Zero disables the
         envelope. Default is 7.
     trainable : bool, optional
-        Whether to train the frequencies of a non-fixed basis.
+        Whether to train the frequencies or centers of a non-fixed basis.
     """
 
     _envelope_cls = C3CutoffEnvelope
@@ -384,8 +307,7 @@ class RadialBasis(NativeOP):
         prec = PRECISION_DICT[self.precision.lower()]
         self.pi_tensor = math.pi
 
-        # Frequencies: n*π/rcut, n=1..n_radial
-        # Shape: (1, n_radial), shared across edges.
+        # Bessel frequencies or Gaussian centers are shared across all edges.
         if self.basis_family == "bessel":
             freqs = np.arange(1, self.n_radial + 1, dtype=prec) * (math.pi / self.rcut)
         else:
@@ -396,11 +318,7 @@ class RadialBasis(NativeOP):
         self.gaussian_coeff = -0.5 / (gaussian_width * gaussian_width)
 
         self.envelope = (
-            self._envelope_cls(
-                rcut=self.rcut,
-                exponent=self.exponent,
-                precision=self.precision,
-            )
+            self._envelope_cls(rcut=self.rcut, exponent=self.exponent)
             if self.exponent != 0
             else None
         )
@@ -452,7 +370,7 @@ class RadialBasis(NativeOP):
         return raw
 
     def serialize(self) -> dict[str, Any]:
-        """Serialize RadialBasis including trainable frequencies."""
+        """Store the basis configuration and its frequencies or centers."""
         return {
             "@class": "RadialBasis",
             "@version": 2,
@@ -461,15 +379,21 @@ class RadialBasis(NativeOP):
                 "basis_type": self.basis_type,
                 "n_radial": self.n_radial,
                 "exponent": self.exponent,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+                "precision": precision_name(self.precision),
             },
             "@variables": {"adam_freqs": to_numpy_array(self.adam_freqs)},
         }
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
+        if "adam_freqs" not in variables:
+            raise ValueError("The radial basis record is missing adam_freqs.")
         freqs = np.asarray(
             variables["adam_freqs"], dtype=PRECISION_DICT[self.precision.lower()]
         )
+        if freqs.shape != (1, self.n_radial):
+            raise ValueError(
+                f"Expected adam_freqs with shape (1, {self.n_radial}), got {freqs.shape}."
+            )
         set_parameter(self, "adam_freqs", freqs, trainable=self.trainable)
 
     @classmethod
@@ -498,6 +422,6 @@ class RadialBasis(NativeOP):
             precision=precision,
             trainable=trainable,
         )
-        if variables is not None:
-            obj._load_variables(variables)
+        if version >= 2 or variables is not None:
+            obj._load_variables(variables if variables is not None else {})
         return obj

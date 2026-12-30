@@ -1,28 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # pyright: reportMissingImports=false
 # ruff: noqa: ANN001, ANN202
-"""Segmented force / virial assembly from per-edge energy gradients.
+"""Triton CSR reductions of edge gradients for first-order inference.
 
-Given the per-edge gradient ``g_e = dE / d(edge_vec_e)`` of an edge-based
-energy, the extended force and per-atom virial are
+For an energy gradient ``g_e = dE / d(edge_vec_e)``, the two passes give
 
     ``F_k = sum_{dst(e)=k} g_e - sum_{src(e)=k} g_e``
-    ``W_k = sum_{src(e)=k} ( -g_e (x) edge_vec_e )``.
+    ``W_k = sum_{src(e)=k} (-g_e ⊗ edge_vec_e)``.
 
-The reference assembly issues three ``index_add`` scatters (force to both
-endpoints and virial to the source) plus a materialized ``(E, 9)``
-outer product.  Row-atomic scatters serialize on the colliding edges of each
-atom, so this operator performs two CSR segment-reduction launches instead
-(one over the destination order, one over the source order).  The source pass
-recomputes the per-edge outer product on the fly and attributes it in full to
-that endpoint, matching the canonical DeePMD atom-virial convention. One
-program owns one extended atom; its outputs accumulate in float64 registers,
-which removes atomic serialization and tightens the summation error over the
-reference fp32 atomics.
-
-The operator is inference-only in practice: the caller keeps the reference
-path whenever the force graph must remain differentiable (``create_graph``),
-so no autograd formula is registered.
+Each program owns one extended atom and accumulates in float64 without
+materializing the per-edge virials. A CPU trace uses the same CSR rows.
 """
 
 from __future__ import (
@@ -104,9 +91,7 @@ if FORCE_ASSEMBLY_TRITON_AVAILABLE:
         f_ptr,  # (N_ext, 3)
         w_ptr,  # (N_ext, 9)
         IDENTITY_ORDER: tl.constexpr,
-        FORCE_SIGN: tl.constexpr,  # +1 for the dst pass, -1 for the src pass
-        ACCUMULATE: tl.constexpr,  # add into the outputs instead of overwriting
-        COMPUTE_VIRIAL: tl.constexpr,  # only the source owns atom virial
+        SOURCE: tl.constexpr,
     ):
         """One endpoint pass of the force / virial segment reduction.
 
@@ -124,13 +109,13 @@ if FORCE_ASSEMBLY_TRITON_AVAILABLE:
         f_mask = kf < 3
         w_mask = ((kw // 4) < 3) & ((kw % 4) < 3)
         acc_f = tl.zeros((4,), dtype=tl.float64)
-        if COMPUTE_VIRIAL:
+        if SOURCE:
             acc_w = tl.zeros((16,), dtype=tl.float64)
         for i in range(beg, end):
             e = i if IDENTITY_ORDER else tl.load(order_ptr + i).to(tl.int64)
             g_vec = tl.load(g_ptr + e * 3 + kf, mask=f_mask, other=0.0).to(tl.float64)
             acc_f += g_vec
-            if COMPUTE_VIRIAL:
+            if SOURCE:
                 v_j = tl.load(ev_ptr + e * 3 + kw % 4, mask=(kw % 4) < 3, other=0.0).to(
                     tl.float64
                 )
@@ -138,15 +123,14 @@ if FORCE_ASSEMBLY_TRITON_AVAILABLE:
                     g_ptr + e * 3 + kw // 4, mask=(kw // 4) < 3, other=0.0
                 ).to(tl.float64)
                 acc_w -= g_k * v_j
-        acc_f = acc_f * FORCE_SIGN
         w_col = (kw // 4) * 3 + (kw % 4)
-        if ACCUMULATE:
+        if SOURCE:
             f_prev = tl.load(f_ptr + node * 3 + kf, mask=f_mask, other=0.0).to(
                 tl.float64
             )
-            acc_f += f_prev
+            acc_f = f_prev - acc_f
         tl.store(f_ptr + node * 3 + kf, acc_f.to(f_ptr.dtype.element_ty), mask=f_mask)
-        if COMPUTE_VIRIAL:
+        if SOURCE:
             tl.store(
                 w_ptr + node * 9 + w_col,
                 acc_w.to(w_ptr.dtype.element_ty),
@@ -165,63 +149,7 @@ def _use_triton(tensor: Tensor) -> bool:
     )
 
 
-def _force_assembly_impl(
-    g: Tensor,
-    edge_vec: Tensor,
-    dst_order: Tensor,
-    dst_row_ptr: Tensor,
-    src_order: Tensor,
-    src_row_ptr: Tensor,
-) -> tuple[Tensor, Tensor]:
-    if not _use_triton(g):
-        return _force_assembly_reference(
-            g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr
-        )
-    n_ext = dst_row_ptr.shape[0] - 1
-    force = torch.empty((n_ext, 3), dtype=g.dtype, device=g.device)
-    virial = torch.empty((n_ext, 9), dtype=g.dtype, device=g.device)
-    wrap_triton(_force_segment_kernel)[(n_ext,)](
-        g,
-        edge_vec,
-        dst_order,
-        dst_row_ptr,
-        force,
-        virial,
-        IDENTITY_ORDER=dst_order.numel() == 0,
-        FORCE_SIGN=1,
-        ACCUMULATE=False,
-        COMPUTE_VIRIAL=False,
-        num_warps=1,
-        num_stages=2,
-    )
-    wrap_triton(_force_segment_kernel)[(n_ext,)](
-        g,
-        edge_vec,
-        src_order,
-        src_row_ptr,
-        force,
-        virial,
-        IDENTITY_ORDER=False,
-        FORCE_SIGN=-1,
-        ACCUMULATE=True,
-        COMPUTE_VIRIAL=True,
-        num_warps=1,
-        num_stages=2,
-    )
-    return force, virial
-
-
-_force_assembly_op = torch.library.triton_op(
-    "sezm_triton::edge_force_assembly", mutates_args=()
-)(_force_assembly_impl)
-
-
-@_force_assembly_op.register_fake
-def _(g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr):
-    n_ext = dst_row_ptr.shape[0] - 1
-    return g.new_empty((n_ext, 3)), g.new_empty((n_ext, 9))
-
-
+@torch.library.triton_op("sezm_triton::edge_force_assembly", mutates_args=())
 def edge_force_assembly(
     g: Tensor,
     edge_vec: Tensor,
@@ -243,8 +171,7 @@ def edge_force_assembly(
         ``dst_order`` denotes destination-major edge storage.
     dst_row_ptr, src_row_ptr : Tensor
         CSR offsets into the respective order with shape (N_ext + 1,)
-        (from ``torch.searchsorted`` on the sorted keys); the length carries
-        the extended-atom count, so the atom axis is never specialized.
+        over all extended atoms.
 
     Returns
     -------
@@ -254,6 +181,34 @@ def edge_force_assembly(
         Extended per-atom virial with shape (N_ext, 9), attributed in full to
         the source endpoint of each edge.
     """
-    return _force_assembly_op(
-        g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr
-    )
+    if not _use_triton(g):
+        return _force_assembly_reference(
+            g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr
+        )
+    n_ext = dst_row_ptr.shape[0] - 1
+    g, edge_vec = g.contiguous(), edge_vec.contiguous()
+    force = torch.empty((n_ext, 3), dtype=g.dtype, device=g.device)
+    virial = torch.empty((n_ext, 9), dtype=g.dtype, device=g.device)
+    for order, row_ptr, source in (
+        (dst_order, dst_row_ptr, False),
+        (src_order, src_row_ptr, True),
+    ):
+        wrap_triton(_force_segment_kernel)[(n_ext,)](
+            g,
+            edge_vec,
+            order.contiguous(),
+            row_ptr.contiguous(),
+            force,
+            virial,
+            IDENTITY_ORDER=not source and order.numel() == 0,
+            SOURCE=source,
+            num_warps=1,
+            num_stages=2,
+        )
+    return force, virial
+
+
+@edge_force_assembly.register_fake
+def _(g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr):
+    n_ext = dst_row_ptr.shape[0] - 1
+    return g.new_empty((n_ext, 3)), g.new_empty((n_ext, 9))

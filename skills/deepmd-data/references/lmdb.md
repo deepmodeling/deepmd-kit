@@ -4,7 +4,7 @@ Use one LMDB directory per data split and boundary condition. Each record descri
 
 ## Record layout
 
-Store a MessagePack mapping at key `b"__metadata__"`. Include `nframes`, the ordered `type_map` and `frame_nlocs`, a list of the number of atoms in each record. Use contiguous frame keys starting at `b"000000000000"`. The default `frame_idx_fmt` is `"012d"`. Commit exactly the number of records the metadata advertises.
+Store a MessagePack mapping at key `b"__metadata__"`. Include `nframes`, the ordered `type_map` and `frame_nlocs`, a list of the number of atoms in each record. This list lets the reader obtain atom counts without scanning the records. Use contiguous frame keys starting at `b"000000000000"`. The default `frame_idx_fmt` is `"012d"`. Commit exactly the number of records the metadata advertises.
 
 Each record is a MessagePack mapping. Store arrays as a mapping of `type` (NumPy dtype string), `shape` (dimensions) and `data` (bytes in C order). For `N` atoms use these fields.
 
@@ -20,13 +20,12 @@ Each record is a MessagePack mapping. Store arrays as a mapping of `type` (NumPy
 
 Use the same atom order for all per-atom fields. For isolated molecules the absence of `cells` specifies the boundary. The `nopbc` file belongs to the NPY system. Do not put periodic and isolated frames in one database, since evaluation determines periodicity for the database from a sampled cell.
 
-## Convert a small system and compare the same checkpoint
+## Convert isolated NPY systems
 
-First complete `dp skills read deepmd-data references/molecules.md`. From its `water/` directory, convert each four-frame system. This example assumes one fixed atom list and one set per split with energy, forces and electronic states. It uses the `lmdb` and `msgpack` modules installed with DeePMD-kit.
+Start with `molecules/train` and `molecules/test` in the working directory. Each system needs `type.raw`, `type_map.raw`, `nopbc` and one `set.000` containing `coord.npy`, `energy.npy`, `force.npy` and `charge_spin.npy`. The data preparation block in `dp skills read deepmd-data references/molecules.md` creates two such systems under `water/`. Run the conversion there before or after training. It uses the `lmdb` and `msgpack` modules installed with DeePMD-kit.
 
 ```sh
 python - <<'PY'
-import json
 from pathlib import Path
 
 import lmdb
@@ -65,6 +64,37 @@ for split in ("train", "test"):
                 }
                 txn.put(f"{i:012d}".encode(), msgpack.packb(frame, use_bin_type=True))
             txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+PY
+```
+
+For periodic data, replace the boundary assertion with a check of `box.npy`, include `cells` for each frame and carry through any virial labels. Increase `map_size` for larger datasets. When atom lists vary, store each frame's own `atom_types` and record its atom count in `frame_nlocs`.
+
+## Compare predictions with NPY (optional)
+
+After the O₂ training and test in the molecule guide, use `molecules/model.ckpt-2.pt` on the converted test set. Compare the reference and prediction columns with `molecules/check.e.out` and `molecules/check.f.out` for four energies and eight force vectors.
+
+```sh
+dp test -m molecules/model.ckpt-2.pt -s test.lmdb -n 0 -d molecules/db
+python - <<'PY'
+import numpy as np
+
+for suffix, shape in [("e", (4, 2)), ("f", (8, 6))]:
+    a = np.loadtxt(f"molecules/check.{suffix}.out")
+    b = np.loadtxt(f"molecules/db.{suffix}.out")
+    assert a.shape == b.shape == shape
+    np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-6)
+    print(suffix, a.shape, "max difference", np.abs(a - b).max())
+PY
+```
+
+## Train from LMDB
+
+Use `molecules.json` from the O₂ preparation block in `water/`. Keep the same model and training settings and select the converted training data.
+
+```sh
+python - <<'PY'
+import json
+from pathlib import Path
 
 config = json.loads(Path("molecules.json").read_text())
 config["training"].update(
@@ -75,28 +105,25 @@ config["training"].update(
 Path("lmdb.json").write_text(json.dumps(config, indent=2))
 PY
 
-dp test -m molecules/model.ckpt-2.pt -s test.lmdb -n 0 -d molecules/db
-python - <<'PY'
-import numpy as np
-
-for suffix in ("e", "f"):
-    a = np.loadtxt(f"molecules/check.{suffix}.out")
-    b = np.loadtxt(f"molecules/db.{suffix}.out")
-    np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-6)
-    print(suffix, a.shape, "max difference", np.abs(a - b).max())
-PY
-
 dp train lmdb.json -o lmdb.expanded.json
 dp test -m lmdb/model.ckpt-2.pt -s test.lmdb -n 0
 ```
 
-The comparison checks both reference and prediction columns for four energies and eight force vectors. The subsequent commands exercise training and evaluation directly from LMDB. For periodic data, replace the boundary assertion with a check of `box.npy`, include `cells` for each frame and carry through any virial labels. Increase `map_size` for larger datasets. Use one sample's own `atom_types` and atom count per record when atom lists vary.
+Check for `lmdb/model.ckpt-1.pt` and `lmdb/model.ckpt-2.pt` and finite energy and force errors for four test frames.
 
 ## Missing labels and variable sizes
 
-Omit unavailable optional labels. A stored zero force counts as an observation. An explicit `find_force` of zero marks a force unavailable. A required input such as `charge_spin` with no model default must be supplied for every frame. To let the reader discover available labels, omit `label_availability` from metadata.
+Omit unavailable optional labels. A stored zero force counts as an observation. An explicit `find_force` of zero marks a force unavailable. A required input such as `charge_spin` with no model default must be supplied for every frame.
 
-An optional availability index can avoid a scan of a large database. For example, if all three records have energy and only the first and last have forces, the corresponding metadata entry is
+A positive integer `batch_size` draws that many frames of a common atom count, subject to available records. For different atom counts in one batch, use `"mix:256"` for a budget of 256 atom slots, including any padding needed by the model. An oversized frame forms a batch by itself. Use `"filter:256"` only if you intend to drop larger frames. The NPY rule `"mixed:4"` counts frames and is unavailable for LMDB.
+
+For a variable-size database, `dp test` groups frames by atom count. `-n 0` tests all groups in full. A positive limit applies to each group. Match reference identities within groups before comparing detail rows to another layout.
+
+For custom `auto_prob` blocks, use nonoverlapping ranges of system indices in the original database order. Give every nonempty block positive weight. Check the retained frames after filtering.
+
+## Optional label index
+
+For ordinary training you can omit `label_availability`. This optional metadata index groups frames by their available labels. When resuming a version 1 sampling record, the reader may scan the database to recover these groups if the index is missing. For example, if all three records have energy and only the first and last have forces, the corresponding metadata entry is
 
 ```python
 meta["label_availability"] = {
@@ -107,7 +134,3 @@ meta["label_availability"] = {
 ```
 
 Include every available label in each signature. Use canonical names (`energy`, `force`, `virial`) and omit `find_*` flags. Encode zero-based signature indices in frame order as little-endian unsigned integers of the smallest sufficient width (1, 2, 4 or 8 bytes). A single signature needs no `frame_ids`. Rebuild the index or omit it after filtering or merging records.
-
-A positive integer `batch_size` draws that many frames of a common atom count, subject to available records. For different atom counts in one batch, use `"mix:256"` for a budget of 256 atom slots, including any padding needed by the model. An oversized frame forms a batch by itself. Use `"filter:256"` only if you intend to drop larger frames. The NPY rule `"mixed:4"` counts frames and is unavailable for LMDB.
-
-For a variable-size database, `dp test` groups frames by atom count. `-n 0` tests all groups in full. A positive limit applies to each group. Match reference identities within groups before comparing detail rows to another layout.

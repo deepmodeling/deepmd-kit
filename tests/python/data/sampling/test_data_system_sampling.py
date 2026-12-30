@@ -5,7 +5,6 @@ from pathlib import (
     Path,
 )
 
-import h5py
 import numpy as np
 import pytest
 
@@ -15,37 +14,40 @@ from deepmd.data.array.system import (
 )
 from deepmd.data.batch import (
     next_training_batch,
+    normalize_training_batch,
+    select_frames,
 )
 from deepmd.data.fields import (
+    DataBatch,
     min_pair_dist_requirement,
 )
 from deepmd.data.group import (
     GroupedDataSystem,
 )
+from deepmd.data.samples import (
+    make_stat_input,
+)
 from deepmd.data.sampling import (
     compute_total_numb_batch,
 )
+
+from ....cases.data.columns import (
+    write_system,
+)
+from ...support.sampling import preserve_data_rng as preserve_data_rng
+
+pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 
 def _write_system(tmp_path: Path, hdf5: bool) -> str:
     coord = np.zeros((2, 6))
     coord[:, 3] = [0.5, 2.0]
     box = np.tile(10.0 * np.eye(3).reshape(1, 9), (2, 1))
-    if hdf5:
-        path = tmp_path / "data.h5"
-        with h5py.File(path, "w") as handle:
-            handle["type.raw"] = [0, 0]
-            handle["set.000/coord.npy"] = coord
-            handle["set.000/box.npy"] = box
-            handle["set.000/numb_copy.npy"] = [5, 1]
-    else:
-        path = tmp_path
-        (path / "type.raw").write_text("0\n0\n")
-        (path / "set.000").mkdir()
-        np.save(path / "set.000/coord.npy", coord)
-        np.save(path / "set.000/box.npy", box)
-        np.save(path / "set.000/numb_copy.npy", [5, 1])
-    return str(path)
+    return write_system(
+        tmp_path / "data.h5" if hdf5 else tmp_path,
+        np.array([0, 0]),
+        [{"coord": coord, "box": box, "numb_copy": np.array([5, 1])}],
+    )
 
 
 @pytest.mark.parametrize("hdf5", [False, True], ids=["directory", "hdf5"])
@@ -56,17 +58,13 @@ def test_filter_reaches_last_copy_weighted_draw(
     tmp_path: Path, hdf5: bool, batch_size: int | str, pass_length: int, epoch: int
 ) -> None:
     """Both one-frame and mixed batches reach the valid sixth draw."""
-    data = DeepmdDataSystem([_write_system(tmp_path, hdf5)], batch_size, 1)
+    data = DeepmdDataSystem([_write_system(tmp_path, hdf5)], batch_size)
     requirement = min_pair_dist_requirement(1.0)
     assert requirement is not None
     data.add_data_requirements([requirement])
-    rng = dp_random.get_state()
-    try:
-        # The first five draws select the frame below the distance threshold.
-        dp_random.seed(0)
-        batch = next_training_batch(data, filter_enabled=True)
-    finally:
-        dp_random.set_state(rng)
+    # The first five draws select the frame below the distance threshold.
+    dp_random.seed(0)
+    batch = next_training_batch(data, filter_enabled=True)
     np.testing.assert_array_equal(np.unique(batch["coord"][:, 3]), [2.0])
     assert data.get_batch_pass_length() == pass_length
     np.testing.assert_array_equal(data.get_epoch_batch_counts(1), [epoch])
@@ -75,13 +73,185 @@ def test_filter_reaches_last_copy_weighted_draw(
 def test_group_epoch_and_reader_pass_lengths(tmp_path: Path) -> None:
     """Epochs use source probabilities. Reader passes also include copy weights."""
     path = _write_system(tmp_path, hdf5=False)
-    first = DeepmdDataSystem([path, path], [1, 2], 1, sys_probs=[0.6, 0.4])
-    second = DeepmdDataSystem([path], 1, 1)
+    first = DeepmdDataSystem([path, path], [1, 2], sys_probs=[0.6, 0.4])
+    second = DeepmdDataSystem([path], 1)
     group = GroupedDataSystem([first, second], [0.45, 0.55], seed=0)
 
     # The first source dominates both counts. Scheduling rounds 2 / (0.6 * 0.45)
     # once. Reading takes 6 / 0.6 draws in the first group, sampled at rate 0.45.
     counts = group.get_epoch_batch_counts(world_size=1)
     np.testing.assert_array_equal(counts, [2, 1, 2])
+    np.testing.assert_allclose(group.sys_probs, [0.27, 0.18, 0.55])
     assert compute_total_numb_batch(counts, group.sys_probs) == 8
     assert group.get_batch_pass_length() == 23
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_filter_reads_a_complete_local_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid: bool
+) -> None:
+    """A two-frame pass reaches the second draw or exhausts the reader."""
+    coord = np.zeros((2, 6))
+    coord[:, 3] = [0.1, 2.0 if valid else 0.2]
+    box = np.tile(6.0 * np.eye(3).reshape(1, 9), (2, 1))
+    system = write_system(tmp_path, np.array([0, 1]), [{"coord": coord, "box": box}])
+    data = DeepmdDataSystem([system], batch_size=1, type_map=["O", "H"])
+    assert min_pair_dist_requirement(0.0) is None
+    requirement = min_pair_dist_requirement(0.5)
+    assert requirement is not None
+    assert requirement.key == "pair_margin"
+    assert requirement.default == 0.5
+    assert requirement.source_policy == "derived"
+    data.add_data_requirements([requirement])
+    assert data.get_batch_pass_length() == 2
+    monkeypatch.setattr(dp_random, "shuffle", lambda rows: None)
+    if valid:
+        batch = next_training_batch(data, filter_enabled=True)
+        np.testing.assert_allclose(batch["pair_margin"], 2.0 / 0.5)
+    else:
+        with pytest.raises(RuntimeError, match=r"task 'test'.*2 consecutive batches"):
+            next_training_batch(data, filter_enabled=True, task_key="test")
+    assert data.state_dict()["systems"][0]["iterator"] == 2
+
+
+def test_repeated_system_draws_do_not_exhaust_the_filter(tmp_path: Path) -> None:
+    """Two rejected draws of the same source do not cover both systems."""
+    paths = [
+        write_system(
+            tmp_path / str(index),
+            np.array([0, 0]),
+            [
+                {
+                    "coord": np.array([[0, 0, 0, distance, 0, 0]]),
+                    "box": np.eye(3)[None] * 6,
+                }
+            ],
+        )
+        for index, distance in enumerate((1.0, 2.0))
+    ]
+    data = DeepmdDataSystem(paths, batch_size=1)
+    requirement = min_pair_dist_requirement(1.00000001)
+    assert requirement is not None
+    data.add_data_requirements([requirement])
+    dp_random.seed(2)
+    batch = next_training_batch(data, filter_enabled=True)
+    assert batch["coord"][0, 3] == 2
+    assert [item["set_count"] for item in data.state_dict()["systems"]] == [2, 1]
+    samples = make_stat_input(data, 1, filter_enabled=True)
+    assert len(samples) == 1 and samples[0]["coord"][0, 3] == 2
+    requirement = min_pair_dist_requirement(1.0)
+    assert requirement is not None
+    data.add_data_requirements([requirement])
+    assert len(make_stat_input(data, 1, filter_enabled=True)) == 2
+
+
+def test_training_filter_preserves_ragged_fields() -> None:
+    # Three frames and three nodes require different masks. The zero- and
+    # one-atom frames contain no pairs, so both survive.
+    data = DataBatch(
+        {
+            "atype": np.array([0, 1, 1]),
+            "coord": np.arange(9).reshape(3, 3),
+            "force": np.arange(9).reshape(3, 3),
+            "find_force": np.array([True, False, True]),
+            "n_node": np.array([2, 0, 1]),
+            "energy": np.array([[7.0], [0.0], [0.5]]),
+            "find_pair_margin": np.asarray(True),
+            "pair_margin": np.array([[0.2], [np.inf], [np.inf]]),
+        },
+        per_atom_strides={"atype": 1, "coord": 1, "force": 1},
+    )
+    batch = normalize_training_batch(data, filter_enabled=True)
+    np.testing.assert_array_equal(batch["n_node"], [0, 1])
+    np.testing.assert_array_equal(batch["atype"], [1])
+    np.testing.assert_array_equal(batch["force"], [[6, 7, 8]])
+    np.testing.assert_array_equal(batch["find_force"], [False, True])
+    np.testing.assert_array_equal(batch["energy"], [[0.0], [0.5]])
+
+
+def test_select_rectangular_frames() -> None:
+    batch = {
+        "coord": np.arange(3 * 6, dtype=np.float64).reshape(3, 6),
+        "energy": np.array([[1.0], [2.0], [3.0]]),
+        "find_energy": np.bool_(True),
+        "box": None,
+    }
+    kept = select_frames(batch, np.array([True, False, True]))
+    np.testing.assert_array_equal(kept["coord"], batch["coord"][[0, 2]])
+    np.testing.assert_array_equal(kept["energy"][:, 0], [1.0, 3.0])
+    assert kept["find_energy"]
+    assert kept["box"] is None
+
+
+def test_select_ragged_frames() -> None:
+    # Three frames of two, one and three atoms on one flat node axis.
+    n_node = np.array([2, 1, 3])
+    frame_of_node = np.repeat(np.arange(3), n_node)
+    batch = {
+        "n_node": n_node,
+        "atype": frame_of_node.copy(),
+        "coord": np.repeat(frame_of_node, 3).reshape(6, 3).astype(np.float64),
+        # A per-atom field stored flat, with two entries per atom.
+        "aparam": np.repeat(frame_of_node, 2).astype(np.float64),
+        "energy": np.array([[10.0], [11.0], [12.0]]),
+        "box": np.arange(27, dtype=np.float64).reshape(3, 9),
+    }
+    kept = select_frames(
+        batch,
+        np.array([True, False, True]),
+        per_atom_strides={"atype": 1, "coord": 1, "aparam": 2},
+    )
+    np.testing.assert_array_equal(kept["n_node"], [2, 3])
+    np.testing.assert_array_equal(kept["atype"], [0, 0, 2, 2, 2])
+    np.testing.assert_array_equal(kept["coord"][:, 0], [0, 0, 2, 2, 2])
+    np.testing.assert_array_equal(kept["aparam"], np.repeat([0, 0, 2, 2, 2], 2))
+    np.testing.assert_array_equal(kept["energy"][:, 0], [10.0, 12.0])
+    np.testing.assert_array_equal(kept["box"], batch["box"][[0, 2]])
+
+
+def _copy_system(root: Path, copies: np.ndarray) -> DeepmdDataSystem:
+    system = write_system(
+        root,
+        np.array([0]),
+        [{"coord": np.array([[0, 0, 0], [1, 0, 0]]), "numb_copy": copies}],
+    )
+    (root / "nopbc").touch()
+    return DeepmdDataSystem([system], batch_size=1)
+
+
+def test_invalid_copy_counts_are_rejected_without_truncation(tmp_path: Path) -> None:
+    invalid = [
+        np.array([-1.0, 1.0], dtype=np.float64),
+        np.array([0.5, 1.0], dtype=np.float64),
+        np.array([1.9, 1.0], dtype=np.float32),
+        np.array([np.nan, 1.0], dtype=np.float64),
+        np.array([np.inf, 1.0], dtype=np.float64),
+        np.array([2.0**63, 1.0], dtype=np.float64),
+        np.array([True, False], dtype=bool),
+        np.array([1 << 63, 1], dtype=np.uint64),
+        np.array([-1, 1], dtype=np.int32),
+    ]
+    for index, copies in enumerate(invalid):
+        data = _copy_system(tmp_path / str(index), copies)
+        with pytest.raises(ValueError, match="numb_copy"):
+            make_stat_input(data, 1)
+        with pytest.raises(ValueError, match="numb_copy"):
+            data.get_batch()
+
+
+def test_exact_copy_counts_preserve_multiplicities(tmp_path: Path) -> None:
+    """Training and statistics give each stored frame the same multiplicity."""
+    cases = [
+        (np.array([0.0, 1.0], dtype=np.float64), [1.0]),
+        (np.array([2.0, 1.0], dtype=np.float64), [0.0, 0.0, 1.0]),
+        (np.array([1.0, 2.0], dtype=np.float32), [0.0, 1.0, 1.0]),
+        (np.array([2, 0], dtype=np.uint8), [0.0, 0.0]),
+    ]
+    for index, (copies, expected) in enumerate(cases):
+        data = _copy_system(tmp_path / str(index), copies)
+        sampled = np.concatenate(
+            [row["coord"][:, 0] for row in make_stat_input(data, 10)]
+        )
+        drawn = [data.get_batch()["coord"][0, 0] for _ in expected]
+        np.testing.assert_array_equal(sampled, expected)
+        np.testing.assert_array_equal(np.sort(drawn), expected)

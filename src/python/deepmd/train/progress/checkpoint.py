@@ -6,6 +6,9 @@ from __future__ import (
 )
 
 import logging
+from collections.abc import (
+    Mapping,
+)
 from copy import (
     deepcopy,
 )
@@ -13,24 +16,32 @@ from dataclasses import (
     dataclass,
     field,
 )
+from functools import (
+    cached_property,
+)
+from pathlib import (
+    Path,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
 )
 
 from deepmd.config.branches import (
+    DEFAULT_TASK_KEY,
     resolve_checkpoint_head,
 )
-from deepmd.config.bridging import (
-    expand_bridging_method,
+from deepmd.config.factory import (
+    expand_model_composition,
 )
 from deepmd.data.progress import (
     DATA_PROGRESS_CHECKPOINT_KEY,
 )
-from deepmd.dpmodel.model.expert_merge import (
-    check_expert_state,
+from deepmd.dpmodel.nn.expert_linear import (
+    is_expert_parameter,
 )
-from deepmd.dpmodel.nn.expert_route import (
+from deepmd.dpmodel.nn.experts import (
     element_names,
 )
 from deepmd.dpmodel.spin import (
@@ -44,8 +55,10 @@ from deepmd.execution.checkpoint import (
 from deepmd.pretrained import (
     resolve_model_path,
 )
-from deepmd.train.progress.storage import (
+from deepmd.train.progress import (
     EMA_CHECKPOINT_KEY,
+)
+from deepmd.train.progress.storage import (
     checkpoint_files,
 )
 
@@ -53,10 +66,7 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterator,
-        Mapping,
-    )
-    from pathlib import (
-        Path,
+        Sequence,
     )
 
     import torch
@@ -84,6 +94,32 @@ if TYPE_CHECKING:
     )
 
 log = logging.getLogger(__name__)
+
+FINETUNE_SUFFIXES = (".pt", ".pt2", ".pte")
+type TrainingMode = Literal["init", "restart", "finetune"]
+
+
+def check_expert_state(missing: Sequence[str], unexpected: Sequence[str]) -> None:
+    """Allow weight transfer to add zero-initialized expert parameters.
+
+    Strict restart requires all entries. The model loader checks tensor shapes
+    for both restart and transfer.
+    """
+
+    def summarize(keys: Sequence[str]) -> str:
+        shown = ", ".join(sorted(keys)[:5])
+        return shown if len(keys) <= 5 else f"{shown} and {len(keys) - 5} more"
+
+    required = [name for name in missing if not is_expert_parameter(name)]
+    if required:
+        raise ValueError(
+            f"The checkpoint is missing required non-MoE entries: {summarize(required)}"
+        )
+    if unexpected:
+        raise ValueError(
+            "The checkpoint contains entries absent from the target model: "
+            f"{summarize(unexpected)}"
+        )
 
 
 def _task_type_table(name: str) -> bool:
@@ -138,11 +174,12 @@ def _element_rows(params: dict[str, Any]) -> dict[str, list[str]]:
             for index, child in enumerate(node.get(key, ())):
                 visit(child, f"{path}{key}[{index}].", types)
 
-    # The concise and explicit forms of a bridge share the same weight paths.
-    model = expand_bridging_method(
-        params, add_potential=params.get("fitting_net", {}).get("type") != "property"
+    from deepmd.execution.heads import (
+        BaseFitting,
     )
-    visit(model, "", None)
+
+    # The concise and explicit forms of a bridge share the same weight paths.
+    visit(expand_model_composition(params, fitting_base=BaseFitting), "", None)
     return rows
 
 
@@ -163,21 +200,147 @@ def _frozen_layers(config: dict | list) -> dict:
 
 
 @dataclass(frozen=True)
+class TrainingProgress:
+    """Training state recorded alongside the weights of a restart checkpoint."""
+
+    optimizer: dict[str, Any] | None = None
+    optimizer_parameters: list[tuple[list[str], bool]] | None = None
+    scheduler_step: int = 0
+    grad_scaler: dict[str, Any] | None = None
+    ema: dict[str, Any] | None = None
+    data_progress: dict[str, Any] | None = None
+    training_metrics: dict[str, Any] | None = None
+    validation_progress: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        path: str,
+        run: dict[str, Any] | None,
+        train_infos: dict[str, Any] | None,
+    ) -> TrainingProgress:
+        """Resolve the update clock and optional records before binding the run."""
+        if (
+            run is None
+            or not isinstance(run.get("optimizer"), dict)
+            or not isinstance(train_infos, dict)
+            or "step" not in train_infos
+        ):
+            raise ValueError(
+                f"Cannot restart from '{path}' without optimizer state and "
+                "training step. Use --init-model for weights alone."
+            )
+        step = train_infos["step"]
+        scheduler_step = run.get("scheduler_step", step)
+        if (
+            type(step) is not int
+            or step < 0
+            or type(scheduler_step) is not int
+            or not 0 <= scheduler_step <= step
+        ):
+            raise ValueError(
+                f"Invalid training progress in '{path}'. Expected "
+                "0 <= scheduler_step <= step, got "
+                f"scheduler_step={scheduler_step!r}, step={step!r}."
+            )
+        if "optimizer_parameters" in run and not isinstance(
+            run["optimizer_parameters"], list
+        ):
+            raise ValueError(f"Invalid optimizer parameter order in '{path}'.")
+        return cls(
+            optimizer=run["optimizer"],
+            optimizer_parameters=run.get("optimizer_parameters"),
+            scheduler_step=scheduler_step,
+            grad_scaler=run.get("grad_scaler"),
+            ema=run.get(EMA_CHECKPOINT_KEY),
+            data_progress=run.get(DATA_PROGRESS_CHECKPOINT_KEY),
+            training_metrics=run.get("training_metrics"),
+            validation_progress=run.get("validation_progress") or {},
+        )
+
+    @property
+    def has_display(self) -> bool:
+        """Whether the chief has a metric window or reader cursor to restore."""
+        return bool(self.training_metrics or self.validation_progress)
+
+    def restore_display(
+        self,
+        accumulator: TrainingMetricAccumulator | None,
+        readers: Mapping[str, tuple[Mapping[str, Any], Any]],
+        *,
+        device: torch.device,
+    ) -> None:
+        """Continue the chief's display window and matching validation streams.
+
+        The validation readers maintain their own cursors. Only a reader
+        with an unchanged configuration can resume the saved position.
+        """
+        window = self.training_metrics
+        if accumulator is not None and window:
+            accumulator.load_state_dict(window, device=device)
+        validation = self.validation_progress
+        for key, (params, reader) in readers.items():
+            if key in validation:
+                saved, cursor = validation[key]
+                if params == saved:
+                    reader.load_state_dict(cursor)
+
+
+class _ArchiveModel(Mapping[str, Any]):
+    """Materialize a frozen archive's restored model and state only on weight access."""
+
+    def __init__(self, archive: Any, params: dict[str, Any]) -> None:
+        self._archive = archive
+        self._params = params
+        self._model: torch.nn.Module | None = None
+        self._state: dict[str, Any] | None = None
+
+    @property
+    def model(self) -> torch.nn.Module:
+        if self._model is None:
+            from deepmd.execution.bindings.records import (
+                deserialize_export_model,
+            )
+
+            self._model = deserialize_export_model(
+                self._archive.model_record(), restore_network=True
+            ).cpu()
+        return self._model
+
+    @property
+    def state(self) -> dict[str, Any]:
+        if self._state is None:
+            from deepmd.execution.bindings.state import (
+                ModelState,
+            )
+
+            self._state = ModelState(self.model, self._params).state_dict()
+        return self._state
+
+    def __getitem__(self, key: str) -> Any:
+        return self.state[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.state)
+
+    def __len__(self) -> int:
+        return len(self.state)
+
+
+@dataclass(frozen=True)
 class TrainingSource:
     """Host-side weights and the run state needed by one training operation.
 
-    The training script stays in its original form for initialization and
-    restart, since an omitted compatibility field differs from an explicit
-    value. Fine-tuning resolves the source defaults before deriving its rules.
+    Initialization and restart preserve the distinction between omitted
+    settings and explicit values when applying checkpoint defaults to the
+    target. Fine-tuning resolves source defaults before deriving its rules.
     """
 
     path: str
-    mode: str
+    mode: TrainingMode
     model_params: dict[str, Any]
-    model_state: dict[str, Any]
-    run_state: dict[str, Any] = field(default_factory=dict)
-    frozen_model: torch.nn.Module | None = None
-    inherit_model: bool = False
+    model_state: Mapping[str, Any]
+    progress: TrainingProgress = field(default_factory=TrainingProgress)
 
     @classmethod
     def load(
@@ -186,10 +349,9 @@ class TrainingSource:
         init_model: str | None = None,
         restart_model: str | None = None,
         finetune_model: str | None = None,
-        use_pretrain_script: bool = False,
     ) -> TrainingSource | None:
         """Open the requested source once, retaining optimizer state only for restart."""
-        requests = [
+        requests: list[tuple[TrainingMode, str]] = [
             (mode, str(path))
             for mode, path in (
                 ("init", init_model),
@@ -205,34 +367,35 @@ class TrainingSource:
                 "init_model, restart_model and finetune_model are mutually exclusive."
             )
         mode, path = requests[0]
-        suffixes = (".pt", ".pt2", ".pte") if mode == "finetune" else (".pt",)
-        path = resolve_model_path(path, suffixes=suffixes)
-        if not path.endswith(suffixes):
-            raise ValueError(
-                f"Cannot {mode} training from '{path}'. Expected a model "
-                f"with one of these suffixes: {', '.join(suffixes)}."
-            )
-        if path.endswith((".pte", ".pt2")):
-            from deepmd.execution.bindings.records import (
-                deserialize_export_model,
-            )
-            from deepmd.execution.bindings.state import (
-                ModelState,
-            )
+        suffixes = FINETUNE_SUFFIXES if mode == "finetune" else (".pt",)
+        return cls.from_path(resolve_model_path(path, suffixes=suffixes), mode=mode)
+
+    @classmethod
+    def from_path(cls, path: str, *, mode: TrainingMode) -> TrainingSource:
+        """Read an already resolved local file for one training operation."""
+        # Output checks may run in a different working directory. Preserve
+        # the selected entry as well as any numbered target it points to.
+        path = str(Path(path).absolute())
+        if not path.endswith(".pt"):
+            if mode != "finetune":
+                option = "--init-model" if mode == "init" else "--restart"
+                raise ValueError(f"{option} requires a .pt checkpoint. Got {path!r}.")
+            if not path.endswith(FINETUNE_SUFFIXES):
+                raise ValueError(
+                    f"--finetune accepts .pt, .pt2 or .pte files. Got {path!r}."
+                )
             from deepmd.execution.programs.archive import (
                 read_archive,
             )
 
-            record = read_archive(path).model_record()
-            params = record.get("model_def_script")
+            archive = read_archive(path)
+            params = archive.model_def_script
             if not isinstance(params, dict) or not params:
                 raise ValueError(
                     f"Cannot fine-tune '{path}' without a model_def_script. "
                     "Freeze the training checkpoint with its model configuration."
                 )
-            model = deserialize_export_model(record, restore_network=True).cpu()
-            state = ModelState(model, params).state_dict()
-            return cls(path, mode, params, state, frozen_model=model)
+            return cls(path, mode, params, _ArchiveModel(archive, params))
 
         state, run = read_checkpoint(path)
         extra = state.get("_extra_state", {})
@@ -242,55 +405,31 @@ class TrainingSource:
         if not isinstance(params, dict) or (mode == "finetune" and not params):
             raise ValueError(f"Invalid '_extra_state.model_params' in '{path}'.")
         if mode == "restart":
-            progress = extra.get("train_infos")
-            if (
-                run is None
-                or not isinstance(run.get("optimizer"), dict)
-                or not isinstance(progress, dict)
-                or "step" not in progress
-            ):
-                raise ValueError(
-                    f"Cannot restart from '{path}' without optimizer state and "
-                    "training step. Use --init-model for weights alone."
-                )
-            step = progress["step"]
-            scheduler_step = run.get("scheduler_step", step)
-            if (
-                type(step) is not int
-                or step < 0
-                or type(scheduler_step) is not int
-                or not 0 <= scheduler_step <= step
-            ):
-                raise ValueError(
-                    f"Invalid training progress in '{path}'. Expected "
-                    "0 <= scheduler_step <= step, got "
-                    f"scheduler_step={scheduler_step!r}, step={step!r}."
-                )
-            return cls(path, mode, params, state, run_state=run)
+            progress = TrainingProgress.from_checkpoint(
+                path, run, extra.get("train_infos")
+            )
+            return cls(path, mode, params, state, progress=progress)
         if mode == "finetune":
             normalize_pt_model_params(params)
-        return cls(
-            path,
-            mode,
-            params,
-            state,
-            inherit_model=mode == "init" and use_pretrain_script,
-        )
+        return cls(path, mode, params, state)
+
+    @cached_property
+    def task_params(self) -> dict[str, dict[str, Any]]:
+        """Expose task scripts in checkpoint order, preserving absent metadata."""
+        if "model_dict" in self.model_params:
+            return self.model_params["model_dict"]
+        return {DEFAULT_TASK_KEY: self.model_params} if self.model_params else {}
 
     def select_finetune_head(
         self, head: CheckpointHead = None
     ) -> tuple[TrainingSource, dict[str, Any], str]:
-        """Restrict transfer to one task, including a fresh fitting network.
-
-        A fresh fitting inherits the first available descriptor. Keep the
-        chosen task as the only source, with its original name and weights.
-        """
+        """Select one source task and preserve its original name and weights."""
         if self.mode != "finetune":
             raise ValueError("Selecting a transfer task requires a fine-tuning source.")
         tasks = self.model_params.get("model_dict")
         name = resolve_checkpoint_head(tasks, head)
         if name is None:
-            return self, self.model_params, "Default"
+            return self, self.model_params, DEFAULT_TASK_KEY
         state = checkpoint_head_state(
             self.model_state, self.model_params, name, preserve_name=True
         )
@@ -300,10 +439,8 @@ class TrainingSource:
 
     def finetune_head(self, head: str) -> tuple[torch.nn.Module, dict[str, Any]]:
         """Return an independent model for type remapping and its source script."""
-        if self.frozen_model is not None:
-            # Portable records include resources such as pair tables whose
-            # original paths in the training script need not be accessible.
-            return deepcopy(self.frozen_model), self.model_params
+        if isinstance(self.model_state, _ArchiveModel):
+            return deepcopy(self.model_state.model), self.model_params
         from deepmd.execution.bindings.factory import (
             restore_model_state,
         )
@@ -318,25 +455,24 @@ class TrainingSource:
     @property
     def shared_links(self) -> dict[str, Any] | None:
         """Return the sharing topology of an expanded multi-task script."""
+        if isinstance(self.model_state, _ArchiveModel):
+            return None
         return self.model_state.get("_extra_state", {}).get("shared_links")
 
     def validate_tasks(self, models: Mapping[str, dict[str, Any]]) -> None:
         """Match weight rows and preserve task order and magnetic elements on restart."""
         # Optimizers restore slots by parameter position and task sampling
         # chooses an index. Initialization alone loads weights by task name.
-        branches = self.model_params.get("model_dict")
-        if (
-            self.mode == "restart"
-            and branches is not None
-            and list(branches) != list(models)
-        ):
+        branches = self.task_params
+        named = "model_dict" in self.model_params
+        if self.mode == "restart" and named and list(branches) != list(models):
             raise ValueError(
                 f"Cannot restart '{self.path}' with tasks {list(models)}. "
                 f"Use the checkpoint's model_dict order {list(branches)} "
                 "or --init-model to initialize weights without optimizer state."
             )
         for key, model in models.items():
-            branch = self.model_params if branches is None else branches.get(key, {})
+            branch = branches.get(key if named else DEFAULT_TASK_KEY, {})
             current = _element_rows(model)
             # Missing metadata in a legacy checkpoint and fresh zero-valued
             # expert banks have no saved row assignments to compare.
@@ -360,28 +496,6 @@ class TrainingSource:
                     "spin settings (spin.use_spin, scheme or virtual_scale). "
                     f"The checkpoint requires {expected}, got {actual}."
                 )
-
-    def restore_display(
-        self,
-        accumulator: TrainingMetricAccumulator | None,
-        readers: Mapping[str, tuple[Mapping[str, Any], Any]],
-        *,
-        device: torch.device,
-    ) -> None:
-        """Continue the chief's display window and matching validation streams.
-
-        The validation readers maintain their own cursors. Only a reader
-        with an unchanged configuration can resume the saved position.
-        """
-        window = self.run_state.get("training_metrics")
-        if accumulator is not None and window:
-            accumulator.load_state_dict(window, device=device)
-        validation = self.run_state.get("validation_progress") or {}
-        for key, (params, reader) in readers.items():
-            if key in validation:
-                saved, cursor = validation[key]
-                if params == saved:
-                    reader.load_state_dict(cursor)
 
     def restore_weights(self, wrapper: ModelState) -> None:
         """Load weights into the target architecture before parameter sharding."""
@@ -422,7 +536,7 @@ class TrainingSource:
         """Check that saved tensors identify the expected parameter owners."""
         import torch
 
-        explicit = "optimizer_parameters" in self.run_state
+        explicit = self.progress.optimizer_parameters is not None
         owners: dict[int, int] = {}
         for slot, (names, _) in enumerate(parameters):
             first = None
@@ -450,8 +564,8 @@ class TrainingSource:
     def _matches_optimizer_layout(
         self, parameters: list[tuple[list[str], bool]]
     ) -> bool:
-        if "optimizer_parameters" in self.run_state:
-            if self.run_state["optimizer_parameters"] != parameters:
+        if self.progress.optimizer_parameters is not None:
+            if self.progress.optimizer_parameters != parameters:
                 return False
         else:
             # Without an explicit name table the first occurrence of *any*
@@ -480,18 +594,22 @@ class TrainingSource:
         """
         return (
             self.mode == "restart"
-            and "optimizer" in self.run_state
+            and self.progress.optimizer is not None
             and self._same_freeze_settings(wrapper)
             and self._matches_optimizer_layout(optimizer_parameters(wrapper))
         )
 
     def validate_parameters(
-        self, wrapper: ModelState, parameters: list[tuple[list[str], bool]]
+        self,
+        wrapper: ModelState,
+        parameters: list[tuple[list[str], bool]],
+        *,
+        inherit_model: bool = False,
     ) -> None:
         """Check the effective sharing and ordering before distributing parameters."""
         if self.mode != "restart":
             if (
-                self.inherit_model
+                inherit_model
                 and wrapper.multi_task
                 and self.shared_links is None
                 and not self._matches_sharing(parameters)
@@ -503,7 +621,7 @@ class TrainingSource:
             return
 
         compatible = self._matches_optimizer_layout(parameters)
-        if "optimizer_parameters" not in self.run_state and self.model_params:
+        if self.progress.optimizer_parameters is None and self.model_params:
             # A state_dict detaches parameters. Only the script records which
             # layers were frozen when no explicit optimizer layout is present.
             compatible = compatible and self._same_freeze_settings(wrapper)
@@ -513,10 +631,10 @@ class TrainingSource:
                 "order, trainability or sharing. Use the checkpoint's model settings "
                 "or --init-model to initialize weights without optimizer state."
             )
-        self._validate_optimizer_state(wrapper, parameters)
+        self._validate_optimizer_state(parameters)
 
     def _validate_optimizer_state(
-        self, wrapper: ModelState, parameters: list[tuple[list[str], bool]]
+        self, parameters: list[tuple[list[str], bool]]
     ) -> None:
         """Match stored slots to the complete model before any sharding.
 
@@ -525,9 +643,8 @@ class TrainingSource:
         FSDP records the first path of each parameter instead. The state can
         omit unused slots, but every present slot must belong to the group.
         """
-        import torch
-
-        optimizer = self.run_state["optimizer"]
+        optimizer = self.progress.optimizer
+        assert optimizer is not None
         groups = optimizer.get("param_groups")
         state = optimizer.get("state")
         if (
@@ -551,37 +668,18 @@ class TrainingSource:
                 f"Cannot restart '{self.path}' with a different optimizer parameter "
                 "group or slot order."
             )
-        members = set(keys)
+        members = dict(zip(keys, names, strict=True))
         key_type = int if positional else str
-        for key in state:
+        for key, slot in state.items():
             if type(key) is not key_type or key not in members:
                 raise ValueError(
                     f"Optimizer state in '{self.path}' refers to unknown slot {key!r}."
                 )
-        for key, name, parameter in zip(keys, names, wrapper.parameters(), strict=True):
-            slot = state.get(key, {})
             if not isinstance(slot, dict):
                 raise ValueError(
-                    f"Expected an optimizer state dictionary for {name!r} in '{self.path}'."
+                    f"Expected an optimizer state dictionary for {members[key]!r} "
+                    f"in '{self.path}'."
                 )
-            for moment in (
-                "exp_avg",
-                "exp_avg_sq",
-                "max_exp_avg_sq",
-                "momentum_buffer",
-            ):
-                if moment not in slot:
-                    continue
-                value = slot[moment]
-                if (
-                    not isinstance(value, torch.Tensor)
-                    or value.shape != parameter.shape
-                ):
-                    raise ValueError(
-                        f"Invalid optimizer {moment} for {name!r} in '{self.path}'. "
-                        f"Expected a tensor of shape {tuple(parameter.shape)}, "
-                        f"got {getattr(value, 'shape', type(value))}."
-                    )
 
 
 @dataclass
@@ -620,9 +718,9 @@ class CheckpointWriter:
             model = get_model_state_dict(self.wrapper, options=options)
             if not include_optimizer:
                 return model, None
-            # The distributed serializer initializes empty state with a dummy
-            # update. An overflow before the first update must leave it empty.
-            if self.scheduler.last_epoch == 0 and not self.optimizer.state:
+            # With no moments to shard, the distributed serializer would
+            # perform a dummy update even if no gradients were observed.
+            if not self.optimizer.state:
                 return model, self.optimizer.state_dict()
             return model, get_optimizer_state_dict(
                 self.wrapper, self.optimizer, options=options
@@ -630,7 +728,7 @@ class CheckpointWriter:
         model = self.wrapper.state_dict()
         if not include_optimizer:
             return model, None
-        if self.sharding.shards_optimizer_state:
+        if self.sharding.shards_only_optimizer_state:
             from deepmd.train.update.zero import (
                 collect_optimizer_state,
             )
@@ -697,17 +795,10 @@ class CheckpointWriter:
             validation_state=validation_state,
         )
 
-    def write_ema(
-        self,
-        path: Path,
-        *,
-        step: int,
-        validation_state: dict[str, Any] | None = None,
-    ) -> None:
-        """Write replicated EMA weights without live optimizer or ranking state."""
-        del validation_state
+    def write_ema(self, path: Path, *, step: int) -> None:
+        """Write replicated EMA weights without a restart payload."""
         assert self.ema is not None
-        with self.ema.apply_shadow(self.wrapper.branches):
+        with self.ema.apply_shadow():
             self._save(path, step, *self.collect(include_optimizer=False))
 
     def publish(

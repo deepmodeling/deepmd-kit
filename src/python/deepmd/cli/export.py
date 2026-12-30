@@ -5,6 +5,7 @@ import argparse
 
 from .arguments import (
     command,
+    deferred_logging,
     task_option,
 )
 
@@ -17,15 +18,16 @@ def _freeze(args: argparse.Namespace) -> None:
         export_checkpoint,
     )
 
-    keys = export_checkpoint(
-        args.checkpoint_folder,
-        args.output,
-        head=args.head,
-        lower_kind=args.lower_kind,
-        with_comm=not args.no_comm_artifact,
-        compress=args.compress,
-    )
-    log_citations(keys)
+    with deferred_logging(args, [args.checkpoint_folder]):
+        keys = export_checkpoint(
+            args.checkpoint_folder,
+            args.output,
+            head=args.head,
+            lower_kind=args.lower_kind,
+            with_comm=not args.no_comm_artifact,
+            compress=args.compress,
+        )
+        log_citations(keys)
 
 
 def _compress(args: argparse.Namespace) -> None:
@@ -36,17 +38,18 @@ def _compress(args: argparse.Namespace) -> None:
         compress_file,
     )
 
-    keys = compress_file(
-        args.input,
-        args.output,
-        stride=args.step,
-        extrapolate=args.extrapolate,
-        check_frequency=args.frequency,
-        training_script=args.training_script,
-        recompute_min_nbor_dist=args.recompute_min_nbor_dist,
-    )
-    if keys:
-        log_citations(keys)
+    with deferred_logging(args, [args.input, args.training_script]):
+        keys = compress_file(
+            args.input,
+            args.output,
+            stride=args.step,
+            extrapolate=args.extrapolate,
+            check_frequency=args.frequency,
+            training_script=args.training_script,
+            recompute_min_nbor_dist=args.recompute_min_nbor_dist,
+        )
+        if keys:
+            log_citations(keys)
 
 
 def add_commands(commands: argparse._SubParsersAction) -> None:
@@ -113,8 +116,8 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "-o",
         "--output",
         default="frozen_model_compressed",
-        help="Write an archive for frozen input or a portable model for portable "
-        "input. The prefix defaults to %(default)s.",
+        help="Without a suffix, keep the input archive format (.pt2 or .pte) "
+        "or write .dp for a portable model. The prefix defaults to %(default)s.",
     )
     compress.add_argument(
         "-s",
@@ -129,14 +132,17 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--extrapolate",
         default=5,
         type=int,
-        help="Scale the upper table bound by this factor. Defaults to %(default)s.",
+        help="Scale the upper SE table bound by this factor. Defaults to %(default)s. "
+        "DPA4C tables extend to the radial cutoff.",
     )
     compress.add_argument(
         "-f",
         "--frequency",
         default=-1,
         type=int,
-        help="Steps between overflow checks. Negative values disable checks (default).",
+        help="Record this value in SE table metadata (default %(default)s). "
+        "SE extrapolates along the endpoint tangent without periodic range "
+        "checks. DPA4C uses a bounded radial domain and ignores this option.",
     )
     compress.add_argument(
         "-t",

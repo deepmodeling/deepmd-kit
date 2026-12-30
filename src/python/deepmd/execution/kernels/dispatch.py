@@ -24,13 +24,13 @@ from __future__ import (
 import os
 from contextlib import (
     contextmanager,
+    nullcontext,
 )
 from contextvars import (
     ContextVar,
 )
 from functools import (
     cache,
-    partial,
 )
 from typing import (
     TYPE_CHECKING,
@@ -48,6 +48,7 @@ from deepmd.execution.runtime.device import (
     resolve_device,
 )
 from deepmd.execution.runtime.policy import (
+    BOOL_ENV_VALUES,
     infer_amp_enabled,
 )
 from deepmd.execution.runtime.precision import (
@@ -59,9 +60,9 @@ if TYPE_CHECKING:
         Callable,
         Iterator,
     )
-
-
-_TRUE_VALUES = ("1", "true", "yes", "on")
+    from contextlib import (
+        AbstractContextManager,
+    )
 
 
 class _Target(NamedTuple):
@@ -150,6 +151,17 @@ def parameter_device() -> torch.device:
     return backend_device()
 
 
+def cuda_device(device: torch.device | None) -> AbstractContextManager[None]:
+    """Bind an indexed GPU only when the calling thread needs to switch."""
+    if device is not None and device.type == "cuda" and device.index is not None:
+        if torch.cuda.is_initialized():
+            if torch.cuda.current_device() != device.index:
+                return torch.cuda.device(device)
+        elif torch.cuda.is_available():
+            return torch.cuda.device(device)
+    return nullcontext()
+
+
 @contextmanager
 def kernel_target(
     device: torch.device, *, trace_levels: dict[str, str] | None = None
@@ -158,9 +170,19 @@ def kernel_target(
     active = _target.get()
     if trace_levels is None and active is not None:
         trace_levels = active.trace_levels
+        if device == active.device and trace_levels is None:
+            with cuda_device(device):
+                yield
+            return
+    bind_cuda = trace_levels is None or (
+        device.type == "cuda"
+        and device.index is not None
+        and 0 <= device.index < torch.cuda.device_count()
+    )
     token = _target.set(_Target(device, trace_levels))
     try:
-        yield
+        with cuda_device(device) if bind_cuda else nullcontext():
+            yield
     finally:
         _target.reset(token)
 
@@ -219,10 +241,10 @@ def _triton_level(name: str, levels: tuple[int, ...]) -> int:
 def triton_infer_level() -> int:
     """Select Triton inference kernels for the supported graph layouts.
 
-    Level one enables the environment and convolution kernels, rotations,
-    radial mixing and force assembly. Level two uses tuned launch tables
-    and the fused DPA4 value path. Level three also permits validated
-    DPA4 split-compensated fp16x3 stacks.
+    Level one permits convolution kernels, rotations, radial mixing and
+    force assembly. Level two uses tuned launch tables and the fused DPA4
+    value path. Level three also permits validated DPA4 split-compensated
+    fp16x3 stacks.
     """
     return _triton_level("DP_TRITON_INFER", (0, 1, 2, 3))
 
@@ -239,16 +261,14 @@ def triton_train_level() -> int:
 def cuda_train_level() -> int:
     """Return the CUDA training level selected by ``DP_CUDA_TRAIN``.
 
-    Level zero disables CUDA training kernels. Level one selects individual
-    operators and accepts the Boolean spellings of the training switch.
-    Level two also enables whole-model CUDA training for models whose
-    descriptor provides a training engine.
+    Level zero disables CUDA training kernels. Level one enables supported
+    operators. Level two also permits whole-model execution when a descriptor
+    provides a training engine. Built-in models use the same operators at
+    both levels. Boolean values select level zero or one.
     """
     raw = kernel_setting("DP_CUDA_TRAIN").strip().lower()
-    if raw in _TRUE_VALUES:
-        return 1
-    if raw in ("0", "false", "no", "off"):
-        return 0
+    if raw in BOOL_ENV_VALUES:
+        return int(BOOL_ENV_VALUES[raw])
     if raw == "2":
         return 2
     raise ValueError(
@@ -276,16 +296,8 @@ def cuda_infer_level() -> int:
 def set_dpa4_export_device(model: torch.nn.Module, device: torch.device) -> None:
     """Select DPA4 kernels for the deployment device while tracing on CPU."""
     for module in model.modules():
-        if hasattr(module, "set_export_device"):
-            module.set_export_device(device)
-        if hasattr(module, "_force_block_diag_matmul"):
-            module._force_block_diag_matmul = device.type != "cpu"
-        if hasattr(module, "_force_fused_scatter"):
-            module._force_fused_scatter = is_nvidia(device)
-        if hasattr(module, "_force_fused_geometry"):
-            module._force_fused_geometry = is_nvidia(device)
-        if (grid_pair := getattr(module, "_grid_pair_fn", None)) is not None:
-            module._grid_pair_fn = partial(grid_pair, target_device=device)
+        if (bind := getattr(module, "set_export_device", None)) is not None:
+            bind(device)
 
 
 @torch.compiler.assume_constant_result
@@ -390,33 +402,9 @@ def bind_operator(
         )
 
 
-def ensure_exported_kernels() -> None:
-    """Register all Triton inference schemas before loading an exported graph.
-
-    A deployment can include operators from different functional groups.
-    Loading a program directly does not construct the originating descriptor.
-    """
-    from deepmd.execution.kernels.dpa4.gpu.nv.triton import (  # noqa: F401
-        flash_atten,
-        radial_mix,
-        segment_softmax,
-        so2_block_gemm,
-        so2_rotation,
-        so2_stack_fp16x3,
-        so2_value_path,
-        wigner_monomials,
-    )
-    from deepmd.execution.kernels.environment.gpu.nv import (  # noqa: F401
-        env_mat,
-    )
-    from deepmd.execution.kernels.graph.gpu.nv import (  # noqa: F401
-        triton_force,
-    )
-
-
 def use_cute_infer() -> bool:
     """Select the optional CUTLASS CuTe-DSL value path for eager inference."""
-    if kernel_setting("DP_CUTE_INFER").strip().lower() not in _TRUE_VALUES:
+    if not BOOL_ENV_VALUES.get(kernel_setting("DP_CUTE_INFER").strip().lower()):
         return False
     if not is_nvidia(backend_device_type()):
         return False
@@ -431,7 +419,7 @@ def use_cute_infer() -> bool:
 
 def use_cutile_infer() -> bool:
     """Select the optional cuTile inference path for DPA4 and graph assembly."""
-    if kernel_setting("DP_CUTILE_INFER").strip().lower() not in _TRUE_VALUES:
+    if not BOOL_ENV_VALUES.get(kernel_setting("DP_CUTILE_INFER").strip().lower()):
         return False
     if not is_nvidia(backend_device_type()):
         return False
@@ -445,16 +433,8 @@ def use_cutile_infer() -> bool:
 
 
 def use_amp_infer() -> bool:
-    """Return whether bf16 autocast is enabled for inference.
-
-    The flag is controlled by the ``DP_AMP_INFER`` environment variable and is
-    read at module construction time. It controls inference independently of
-    the descriptor's ``use_amp`` option; training follows ``use_amp`` regardless
-    of this environment variable.
-
-    Returns
-    -------
-    bool
-        ``True`` when ``DP_AMP_INFER`` is set to a truthy value.
-    """
-    return infer_amp_enabled(kernel_setting("DP_AMP_INFER"))
+    """Select descriptor BF16 autocast for a trace, validation or live prediction."""
+    target = _target.get()
+    if target is not None and target.trace_levels is not None:
+        return infer_amp_enabled(kernel_setting("DP_AMP_INFER"))
+    return infer_amp_enabled()

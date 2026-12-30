@@ -1,0 +1,401 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Selection, aggregation and reporting of full validation metrics."""
+
+import math
+from contextlib import (
+    nullcontext,
+)
+from pathlib import (
+    Path,
+)
+from types import (
+    SimpleNamespace,
+)
+
+import numpy as np
+import pytest
+import torch
+
+from deepmd.evaluation.metrics import (
+    ENERGY_FULL_VALIDATION_PROFILE,
+)
+from deepmd.evaluation.reduction import (
+    merge_weighted_errors,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.graph import (
+    forward_graph,
+)
+from deepmd.execution.runtime.env import (
+    DEVICE,
+)
+from deepmd.train.loss.ener import (
+    EnergyLoss,
+)
+from deepmd.train.objective import (
+    ModelWrapper,
+)
+from deepmd.train.reporting.metrics import (
+    ValidationMetricAccumulator,
+    observed_metrics,
+)
+from deepmd.train.reporting.selection import (
+    FullValidator,
+)
+from deepmd.train.reporting.validation import (
+    build_full_validators,
+)
+from deepmd.train.tasks import (
+    TrainingTask,
+)
+
+from ...cases.training.checkpoints import (
+    model_params,
+)
+
+
+def test_full_validation_inherits_comparison_and_records_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = torch.nn.Module()
+    model.has_spin = lambda: True
+    model.atomic_model = SimpleNamespace(contributing_types=lambda: {0})
+    labels = {
+        "type": np.array([[0, 0, 1]], dtype=np.int32),
+        "coord": np.zeros((1, 9)),
+        "energy": np.zeros((1, 1)),
+        "find_energy": 1.0,
+        "atom_ener_coeff": np.array([[1.0, -1.0, np.nan]]),
+        "box": np.eye(3).reshape(1, 9),
+        "virial": np.zeros((1, 9)),
+        "find_virial": 1.0,
+    }
+    data = SimpleNamespace(
+        source_name="water", pbc=True, iter_test=lambda *, chunk_atoms: (labels,)
+    )
+    ema = SimpleNamespace(validation_state={}, apply_shadow=nullcontext)
+    task = TrainingTask(
+        "Default",
+        model,
+        EnergyLoss(1.0, symm_virial=True, enable_atom_ener_coeff=True),
+        validation_data=data,
+    )
+    wrapper = ModelWrapper({task.key: task})
+    params = {
+        "full_validation": True,
+        "ema_full_validation": True,
+        "full_val_start": 0.0,
+        "validation_freq": 1,
+        "save_best": False,
+        "full_val_file": str(tmp_path / "val.log"),
+        "validation_metric": "V:RMSE",
+    }
+    live, averaged = build_full_validators(
+        validating_params=params,
+        wrapper=wrapper,
+        num_steps=2,
+        rank=0,
+        restart_training=True,
+        checkpoint_dir=tmp_path,
+        model_ema=ema,
+    )
+
+    def predict(
+        model: torch.nn.Module,
+        coord: torch.Tensor,
+        types: torch.Tensor,
+        *,
+        request: frozenset[str],
+        **kwargs: object,
+    ) -> dict[str, torch.Tensor]:
+        outputs = {
+            "atom_energy": coord.new_tensor([[[1.0], [-1.0], [0.0]]]),
+            "mask": types == 0,
+            "virial": coord.new_tensor(
+                [[0.0, 3.0, 0.0, -3.0, 0.0, 0.0, 0.0, 0.0, 0.0]]
+            ),
+        }
+        return {key: outputs[key] for key in request}
+
+    monkeypatch.setattr("deepmd.train.reporting.validation.forward_graph", predict)
+    for validator in (live, averaged):
+        validator.restore()
+        result = validator.run(display_step=1)
+        assert result.metrics["rmse_e_per_atom"] == 1.0
+        assert result.metrics["rmse_v_per_atom"] == 0.0
+        assert validator.state_store["full_validation_symm_virial"] is True
+        content = validator.full_val_file.read_text()
+        assert "symm_v=" not in content
+        assert "SYMM_V_RMSE" in content
+        assert "SYMM_V_MAE" in content
+        assert "F_RMSE" in content and "FR_RMSE" not in content
+    task.loss = EnergyLoss(1.0)
+    with pytest.raises(ValueError, match="different symm_virial"):
+        build_full_validators(
+            validating_params=params,
+            wrapper=wrapper,
+            num_steps=2,
+            rank=0,
+            restart_training=True,
+            checkpoint_dir=tmp_path,
+        )
+
+
+def test_energy_ranking_with_exclusions(tmp_path: Path) -> None:
+    """Unit atomic coefficients preserve energy rankings across unequal selections."""
+    params = model_params()
+    params["atom_exclude_types"] = [1]
+    model = get_model(params).to(DEVICE).eval()
+    coord = np.array([[[0.0, 0, 0], [0, 0, 1]], [[0.0, 0, 0], [0, 1, 0]]])
+    types = np.array([[0, 1], [0, 0]])
+    outputs = forward_graph(
+        model,
+        torch.as_tensor(coord, device=DEVICE),
+        torch.as_tensor(types, device=DEVICE),
+        request=frozenset({"energy"}),
+    )
+    energy = outputs["energy"].detach().cpu().numpy().reshape(2, 1)
+    labels = {
+        "type": types,
+        "coord": coord,
+        "find_energy": True,
+        "atom_ener_coeff": np.ones_like(types, dtype=float),
+    }
+    data = SimpleNamespace(
+        source_name="mixed", pbc=False, iter_test=lambda *, chunk_atoms: (labels,)
+    )
+    for enabled in (False, True):
+        loss = EnergyLoss(1.0, enable_atom_ener_coeff=enabled)
+        task = TrainingTask("Default", model, loss, validation_data=data)
+        live, _ = build_full_validators(
+            validating_params={
+                "full_validation": True,
+                "validation_freq": 1,
+                "full_val_start": 0,
+                "save_best": False,
+                "full_val_file": str(tmp_path / "val.log"),
+            },
+            wrapper=ModelWrapper({task.key: task}),
+            num_steps=2,
+            rank=0,
+            restart_training=False,
+            checkpoint_dir=tmp_path,
+        )
+        live.restore()
+        for step, residual in enumerate(([4, 0], [0, 6]), 1):
+            labels["energy"] = energy - np.array(residual)[:, None]
+            result = live.run(display_step=step)
+            assert result.selected_metric_value == pytest.approx((2.0, 1.5)[step - 1])
+        assert live.topk_records[0].step == 2
+
+
+def test_multitask_without_full_validation_has_no_default_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disabling full validation leaves each task's virial convention intact."""
+    from deepmd.train.workflow import (
+        get_trainer,
+        resolve_training,
+    )
+
+    from ...cases.training.multitask import (
+        _descriptor_se_e2_a,
+        _make_multitask_config,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    script = _make_multitask_config(_descriptor_se_e2_a)
+    script["loss_dict"]["model_1"]["symm_virial"] = True
+    trainer = get_trainer(*resolve_training(script))
+    try:
+        assert trainer.tasks["model_1"].loss.symm_virial
+        assert not trainer.tasks["model_2"].loss.symm_virial
+        assert trainer.full_validator is None
+        assert trainer.ema_full_validator is None
+    finally:
+        trainer.close()
+
+
+@pytest.mark.parametrize(
+    "family,key,unit",
+    [
+        ("e", "rmse_e_per_atom", "meV/atom"),
+        ("v", "rmse_v_per_atom", "meV/atom"),
+        ("s", "rmse_s", "meV/Å³"),
+    ],
+)
+def test_full_validation_symmetric_metric_labels(
+    family: str, key: str, unit: str
+) -> None:
+    from deepmd.evaluation.metrics import (
+        ENERGY_FULL_VALIDATION_PROFILE,
+    )
+
+    profile = ENERGY_FULL_VALIDATION_PROFILE
+    selector = profile.resolve_metric(f"{family.upper()}:RMSE")
+    assert selector == f"{family}:rmse"
+    assert profile.metric_key_map[selector] == key
+    for enabled in (False, True):
+        prefix = "SYMM_" if enabled and family in {"v", "s"} else ""
+        columns = profile.columns(selector, symm_virial=enabled)
+        (column,) = [entry for entry in columns if entry.key == key]
+        assert column.label == prefix + family.upper()
+        assert column.kind == "RMSE"
+        assert column.unit == unit
+        assert column.scale == 1000.0
+
+
+def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) -> None:
+    """Two unequal padded batches align sampled counts, full metrics and selection."""
+    loss = EnergyLoss(
+        1.0,
+        start_pref_e=1.0,
+        limit_pref_e=1.0,
+        start_pref_f=1.0,
+        limit_pref_f=1.0,
+        start_pref_v=1.0,
+        limit_pref_v=1.0,
+    )
+    b1 = np.array([[0, 1, -1], [0, 1, 1]], dtype=np.int32)
+    b2 = np.array([[0, -1], [0, 1]], dtype=np.int32)
+
+    def make_batch(
+        atype: np.ndarray,
+        e: tuple[tuple[float, float], tuple[float, float], tuple[bool, bool]]
+        | None = None,
+        f: tuple[float, tuple[bool, bool]] | None = None,
+    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        nf, na = atype.shape
+        pred_e, ref_e, find_e = e or ((0.0, 0.0), (math.nan, math.nan), (False, False))
+        pred_f, find_f = f or (0.0, (False, False))
+        pred = {
+            "energy": np.array(pred_e, dtype=np.float64).reshape(nf, 1),
+            "force": np.full((nf, na, 3), pred_f, dtype=np.float64),
+            "virial": np.zeros((nf, 9), dtype=np.float64),
+            "mask": atype >= 0,
+        }
+        labels = {
+            "type": atype,
+            "energy": np.array(ref_e, dtype=np.float64).reshape(nf, 1),
+            "force": np.broadcast_to(
+                np.where(np.asarray(find_f)[:, None, None], 0.0, np.nan), (nf, na, 3)
+            ).copy(),
+            "virial": np.full((nf, 9), np.nan, dtype=np.float64),
+            "find_energy": np.asarray(find_e, dtype=bool),
+            "find_force": np.asarray(find_f, dtype=bool),
+            "find_virial": np.zeros(nf, dtype=bool),
+        }
+        return pred, labels
+
+    def run_sampled(batches: list[tuple[dict, dict]]) -> dict[str, tuple[float, float]]:
+        acc = ValidationMetricAccumulator(loss)
+        for pred, lab in batches:
+            _, values = loss(1.0, lab["type"].shape[1], pred, lab)
+            acc.add(
+                values, {"atype": lab["type"]}, labels=lab, masks={"mask": pred["mask"]}
+            )
+        return acc.result()
+
+    def run_full(
+        batches: list[tuple[dict, dict]],
+    ) -> list[dict[str, tuple[float, float]]]:
+        return [
+            ENERGY_FULL_VALIDATION_PROFILE.compute_system_metrics(pred, lab, True)
+            for pred, lab in batches
+        ]
+
+    def validator(
+        batches: list[tuple[dict, dict]],
+        metric: str,
+        name: str,
+        *,
+        save_best: bool = False,
+    ) -> FullValidator:
+        validation = FullValidator(
+            batches=run_full(batches),
+            validating_params={
+                "validation_freq": 1,
+                "save_best": save_best,
+                "validation_metric": metric,
+            },
+            state_store={},
+            num_steps=1,
+            start_step=1,
+            rank=0,
+            restart_training=False,
+            checkpoint_dir=tmp_path / name,
+            full_val_file=tmp_path / f"{name}.log",
+        )
+        validation.restore()
+        return validation
+
+    def save_ckpt(_state: dict[str, object]) -> object:
+        return lambda path: path.write_bytes(b"ckpt")
+
+    # Mixed missing labels, real zeros in batch 1 and nonzero errors in batch 2.
+    b1_mixed = make_batch(
+        b1, e=((4.0, 99.0), (4.0, math.nan), (True, False)), f=(0.0, (False, True))
+    )
+    b2_mixed = make_batch(
+        b2, e=((2.0, 99.0), (0.0, math.nan), (True, False)), f=(2.0, (True, False))
+    )
+    mixed = [b1_mixed, b2_mixed]
+    sampled = run_sampled(mixed)
+    full = merge_weighted_errors(run_full(mixed))
+    assert sampled["rmse_e"] == pytest.approx((math.sqrt(2.0), 2.0))
+    assert full["rmse_e_per_atom"] == pytest.approx((math.sqrt(2.0), 2.0))
+    assert full["mae_e_per_atom"] == pytest.approx((1.0, 2.0))
+    assert sampled["rmse_f"] == pytest.approx((1.0, 4.0))
+    assert full["rmse_f"] == pytest.approx((1.0, 12.0))
+    assert full["mae_f"] == pytest.approx((0.5, 12.0))
+    assert math.isnan(sampled["rmse_v"][0]) and sampled["rmse_v"][1] == 0.0
+    assert "rmse_v_per_atom" not in full
+    selected = validator(mixed, "E:RMSE", "mixed", save_best=True).run(
+        display_step=1, prepare_checkpoint=save_ckpt
+    )
+    assert selected is not None and selected.saved_best_path is not None
+    assert selected.selected_metric_value == pytest.approx(math.sqrt(2.0))
+    with pytest.raises(RuntimeError, match="unavailable on the validation dataset"):
+        validator(mixed, "V:RMSE", "missing_v").run(display_step=1)
+
+    # All-missing labels keep zero counts and no observed metrics.
+    all_missing = run_sampled([make_batch(b1), make_batch(b2)])
+    assert all(math.isnan(v) and c == 0.0 for v, c in all_missing.values())
+    assert observed_metrics(all_missing) == {}
+
+    # Observed real-zero errors retain nonzero counts and select cleanly at 0.0.
+    zeros = [
+        b1_mixed,
+        make_batch(
+            b2, e=((0.0, 99.0), (0.0, math.nan), (True, False)), f=(0.0, (True, False))
+        ),
+    ]
+    zero_res = run_sampled(zeros)
+    assert (zero_res["rmse_e"], zero_res["rmse_f"], zero_res["rmse"]) == (
+        (0.0, 2.0),
+        (0.0, 4.0),
+        (0.0, 6.0),
+    )
+    assert observed_metrics(zero_res) == {"rmse": 0.0, "rmse_e": 0.0, "rmse_f": 0.0}
+    zero_sel = validator(zeros, "E:RMSE", "zero", save_best=True).run(
+        display_step=1, prepare_checkpoint=save_ckpt
+    )
+    assert zero_sel is not None and zero_sel.saved_best_path is not None
+    assert zero_sel.selected_metric_value == 0.0
+
+    # Observed non-finite errors keep count > 0 and fail distinctly from missing labels.
+    for tag, nonfinite in (("nan", math.nan), ("inf", math.inf)):
+        bad = [
+            make_batch(b1),
+            make_batch(b2, e=((nonfinite, 0.0), (0.0, math.nan), (True, False))),
+        ]
+        bad_res = run_sampled(bad)
+        for key in ("rmse", "rmse_e"):
+            value, count = bad_res[key]
+            assert count == 1.0
+            assert math.isnan(value) if math.isnan(nonfinite) else math.isinf(value)
+        assert math.isnan(bad_res["rmse_f"][0]) and bad_res["rmse_f"][1] == 0.0
+        with pytest.raises(RuntimeError, match="Non-finite full validation metric"):
+            validator(bad, "E:RMSE", f"bad_{tag}").run(display_step=1)

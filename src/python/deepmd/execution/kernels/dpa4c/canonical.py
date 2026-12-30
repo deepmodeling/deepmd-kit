@@ -5,7 +5,6 @@ from __future__ import (
     annotations,
 )
 
-import dataclasses
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -25,9 +24,23 @@ from deepmd.execution.runtime.device import (
     is_nvidia,
 )
 
-from .graph_compress import (
-    _descriptor_shapes,
+from . import (
+    profile,
+)
+from .reference import (
+    ReferenceInputs,
+)
+from .shapes import (
+    SCALAR_COUNT,
+    SPIN_ARGUMENT_SLOT,
+    TABLE_COUNT,
+    backward_shapes,
     check_split_tensors,
+    descriptor_shapes,
+)
+from .tables import (
+    compressed_operator_arguments,
+    mega_eligible,
 )
 
 if TYPE_CHECKING:
@@ -35,8 +48,10 @@ if TYPE_CHECKING:
         Callable,
     )
 
-    from deepmd.execution.neighbor.canonical_graph import (
+    from deepmd.execution.geometry.communication import (
         BorderPlan,
+    )
+    from deepmd.execution.neighbor.canonical_graph import (
         CanonicalGraph,
     )
     from deepmd.execution.programs.contract import (
@@ -57,11 +72,9 @@ def _canonical_layout(
 ) -> CanonicalRoute | str:
     """Choose the compact operator layout or return the failing condition.
 
-    The compact ABI exists so that a device-resident neighbor list can reach
-    the descriptor without a host round trip, which is a property of the
-    CUDA / Kokkos deployment. Only that backend implements its operators, so
-    a CPU target keeps the generic graph lower, whose operators it does
-    implement and whose extra cost is one index tensor.
+    The compact ABI keeps the neighbor list on the device in a CUDA/Kokkos
+    deployment. A CPU deployment uses the generic graph operators. The CPU
+    reference for the compact ABI supports tracing and numerical comparisons.
 
     Parameters
     ----------
@@ -144,17 +157,13 @@ def _canonical_layout(
         else:
             networks = (fitting, *heads)
 
-    from deepmd.execution.kernels.dpa4c.graph_compress import (
-        cuda_shape_available,
-        mega_eligible,
-    )
     from deepmd.execution.kernels.fitting.graph import (
-        fitting_eligible,
+        fitting_rejection,
     )
 
     if not mega_eligible(descriptor):
         return "the fused kernels are not compiled for the descriptor profile"
-    if not cuda_shape_available(descriptor):
+    if not profile.cuda_shape_available(descriptor):
         spin = getattr(descriptor, "spin", None)
         spin_desc = (
             "none" if spin is None else str(getattr(descriptor, "spin_mode", "orbit"))
@@ -166,13 +175,8 @@ def _canonical_layout(
             f"n_blocks={descriptor.n_blocks}, spin={spin_desc}; "
             "rebuild with -DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON for custom shapes"
         )
-    if not fitting_eligible(fitting, gated=False):
-        return (
-            "the energy fitting is not one the fused fitting kernels reproduce "
-            "(float32 with tanh or silu hidden layers whose widths are "
-            "multiples of four, without width-doubling residuals, resnet_dt, "
-            "frame or atomic parameters or a case embedding)"
-        )
+    if (reason := fitting_rejection(fitting, gated=False)) is not None:
+        return f"the operator cannot fuse the energy fitting because {reason}"
     if readout is None and not op_available():
         return (
             "the loaded library lacks the compact canonical operators "
@@ -213,10 +217,9 @@ def check_canonical(
 ) -> CanonicalRoute:
     """Resolve compact canonical selection, fallback, or rejection for DPA4C.
 
-    Additional message-passing blocks and additive site energies require
-    compact operators for CUDA compression. A portable export of these layouts
-    must also retain the original model when charge conditioning is enabled.
-    Only the compact evaluator exposes compressed Cartesian vector features.
+    Multi-block compression on CUDA requires the compact operators. A
+    portable multiblock graph cannot use folded charge tables. Compression
+    must also preserve the features required by each model term.
 
     Parameters
     ----------
@@ -246,27 +249,21 @@ def check_canonical(
     if not (as_compressed or descriptor.compress):
         return CanonicalRoute(status=CanonicalStatus.FALLBACK)
 
-    # A non-fusible composition can contain a term that reads the vectors
-    # of this descriptor even when the whole model has no compact layout.
     atomic = model.atomic_model
-    if parts is not None and parts[0] is not None:
-        vectors = parts[0].requires_l1()
-    else:
-        vectors = atomic.has_long_range() and any(
-            getattr(term, "descriptor", None) is descriptor and term.requires_l1()
-            for term in atomic.modules()
+    if (reason := atomic.compression_feature_error()) is not None:
+        return CanonicalRoute(
+            status=CanonicalStatus.REJECTED,
+            reason=f"{reason} Deploy the uncompressed model.",
         )
-    required = vectors or requires_canonical_compression(descriptor, device=device)
+    required = requires_canonical_compression(descriptor, device=device)
     layout = _canonical_layout(
         atomic, parts, device=device, as_compressed=as_compressed, required=required
     )
     if isinstance(layout, CanonicalRoute):
         return layout
     if required:
-        if vectors:
-            feature = "a Cartesian vector readout"
-        elif descriptor.has_message_passing():
-            feature = "further message-passing blocks (`n_blocks` > 1)"
+        if descriptor.has_message_passing():
+            feature = "multiple message-passing blocks (`n_blocks` > 1)"
         else:
             feature = "an additive site energy"
         return CanonicalRoute(
@@ -309,13 +306,16 @@ def long_range_op_available() -> bool:
     return operator_available("dpa4c_canonical_compress_long_range_energy_force")
 
 
-#: Position of the per-node magnetic moment among the compression arguments,
-#: which open with the radial table (see ``compressed_operator_arguments``),
-#: and among the inputs that follow ``edge_vec`` in the compact descriptor
-#: operators, where the source indices, the destination row pointers and the
-#: node types precede those arguments.
-_SPIN_ARGUMENT_SLOT = 12
-_SPIN_SLOT = 3 + _SPIN_ARGUMENT_SLOT
+# The compact descriptor takes the edge vectors, source indices, destination
+# pointers and node types before its tables. The fused operators insert the
+# source CSR and frame counts before the node types.
+_DESCRIPTOR_TAIL_COUNT = TABLE_COUNT + SCALAR_COUNT
+_DESCRIPTOR_ARGUMENT_COUNT = 4 + _DESCRIPTOR_TAIL_COUNT
+_ENERGY_FORCE_TAIL_COUNT = _DESCRIPTOR_TAIL_COUNT + 15
+_LONG_RANGE_TAIL_COUNT = _DESCRIPTOR_TAIL_COUNT + 32
+
+# Single-contribution limit in eV/Å for the CUDA fixed-point force sums.
+_FORCE_FIXED_LIMIT = 2.0**30
 
 
 def _forward_fake(
@@ -323,58 +323,10 @@ def _forward_fake(
     source: torch.Tensor,
     destination_row_ptr: torch.Tensor,
     atype: torch.Tensor,
-    table: torch.Tensor,
-    basis_table: torch.Tensor,
-    basis_matrix: torch.Tensor,
-    pair_film: torch.Tensor,
-    pair_mixing: torch.Tensor,
-    type_embedding: torch.Tensor,
-    readout_matrices: torch.Tensor,
-    coupling_meta: torch.Tensor,
-    coupling_entry: torch.Tensor,
-    coupling_value: torch.Tensor,
-    output_mean: torch.Tensor,
-    output_inv_std: torch.Tensor,
-    spin: torch.Tensor,
-    spin_pair: torch.Tensor,
-    spin_type: torch.Tensor,
-    contact_edges: torch.Tensor,
-    lmax: int,
-    table_stride: float,
-    table_max: float,
-    rcut: float,
-    eps: float,
-    degree_floor: float,
-    contact_inner: float,
-    split_tensors: list[torch.Tensor] | None = None,
+    *tail: Any,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    check_split_tensors(split_tensors)
-    del (
-        source,
-        destination_row_ptr,
-        table,
-        basis_table,
-        basis_matrix,
-        pair_film,
-        pair_mixing,
-        readout_matrices,
-        coupling_meta,
-        coupling_entry,
-        coupling_value,
-        output_mean,
-        spin_pair,
-        spin_type,
-        contact_edges,
-        table_stride,
-        table_max,
-        rcut,
-        eps,
-        degree_floor,
-        contact_inner,
-    )
-    return _descriptor_shapes(
-        edge_vec, atype, type_embedding, output_inv_std, spin, lmax
-    )
+    check_split_tensors(*tail[_DESCRIPTOR_TAIL_COUNT:])
+    return descriptor_shapes(edge_vec, atype, tail[:TABLE_COUNT], tail[TABLE_COUNT])
 
 
 def _backward_fake(
@@ -383,30 +335,25 @@ def _backward_fake(
     edge_vec: torch.Tensor,
     *args: Any,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    del descriptor_gradient, state
     check_split_tensors(*args[_DESCRIPTOR_ARGUMENT_COUNT - 1 :])
-    return _backward_shapes(edge_vec, args[_SPIN_SLOT])
+    return backward_shapes(edge_vec, args[3 + SPIN_ARGUMENT_SLOT])
 
 
-def _backward_shapes(
+def _energy_force_shapes(
     edge_vec: torch.Tensor,
-    spin: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return the three backward outputs of one compact call, unpopulated.
-
-    Each absent output is allocated separately, because the schema declares
-    three unannotated results and two of them may not share storage.
-    """
-    if spin.ndim != 2:
-        return (
-            torch.empty_like(edge_vec),
-            edge_vec.new_empty((0,), dtype=torch.float32),
-            edge_vec.new_empty((0,), dtype=torch.float32),
-        )
+    n_node: torch.Tensor,
+    atype: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    """Allocate independent energy, force, virial and mask outputs."""
+    nodes = atype.shape[0]
+    frames = n_node.shape[0]
     return (
-        torch.empty_like(edge_vec),
-        spin.new_empty((spin.shape[0], 3)),
-        torch.empty_like(edge_vec),
+        edge_vec.new_empty(frames, 1, dtype=torch.float64),
+        edge_vec.new_empty(nodes, 1, dtype=torch.float64),
+        edge_vec.new_empty(nodes, 3, dtype=torch.float64),
+        edge_vec.new_empty(frames, 3, 3, dtype=torch.float64),
+        edge_vec.new_empty(nodes, 3, 3, dtype=torch.float32),
+        edge_vec.new_empty(nodes, dtype=torch.int32),
     )
 
 
@@ -422,24 +369,23 @@ def _energy_force_fake(
     *args: Any,
 ) -> tuple[torch.Tensor, ...]:
     check_split_tensors(*args[_ENERGY_FORCE_TAIL_COUNT:])
-    del source, destination_row_ptr, source_row_ptr, source_order, n_local
-    spin = args[_SPIN_ARGUMENT_SLOT]
-    nodes = atype.shape[0]
-    frames = n_node.shape[0]
-    has_spin = spin.ndim == 2
-    # Each output is allocated separately, because the schema declares seven
-    # unannotated results and no two of them may share storage.
-    return (
-        edge_vec.new_empty(frames, 1, dtype=torch.float64),
-        edge_vec.new_empty(nodes, 1, dtype=torch.float64),
-        edge_vec.new_empty(nodes, 3, dtype=torch.float64),
-        edge_vec.new_empty(frames, 3, 3, dtype=torch.float64),
-        edge_vec.new_empty(nodes, 3, 3, dtype=torch.float32),
-        edge_vec.new_empty(nodes, 3, dtype=torch.float64)
-        if has_spin
-        else edge_vec.new_empty((0,), dtype=torch.float32),
-        edge_vec.new_empty(nodes, dtype=torch.int32),
+    return _short_range_shapes(edge_vec, n_node, atype, args[SPIN_ARGUMENT_SLOT])
+
+
+def _short_range_shapes(
+    edge_vec: torch.Tensor,
+    n_node: torch.Tensor,
+    atype: torch.Tensor,
+    spin: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    """Insert the magnetic force before the ownership mask for short-range models."""
+    *values, mask = _energy_force_shapes(edge_vec, n_node, atype)
+    magnetic = (
+        edge_vec.new_empty(atype.shape[0], 3, dtype=torch.float64)
+        if spin.ndim == 2
+        else edge_vec.new_empty((0,), dtype=torch.float32)
     )
+    return (*values, magnetic, mask)
 
 
 def _long_range_energy_force_fake(
@@ -454,19 +400,7 @@ def _long_range_energy_force_fake(
     *args: Any,
 ) -> tuple[torch.Tensor, ...]:
     check_split_tensors(*args[_LONG_RANGE_TAIL_COUNT:])
-    del source, destination_row_ptr, source_row_ptr, source_order, n_local, args
-    nodes = atype.shape[0]
-    frames = n_node.shape[0]
-    # Each output is allocated separately, because the schema declares six
-    # unannotated results and no two of them may share storage.
-    return (
-        edge_vec.new_empty(frames, 1, dtype=torch.float64),
-        edge_vec.new_empty(nodes, 1, dtype=torch.float64),
-        edge_vec.new_empty(nodes, 3, dtype=torch.float64),
-        edge_vec.new_empty(frames, 3, 3, dtype=torch.float64),
-        edge_vec.new_empty(nodes, 3, 3, dtype=torch.float32),
-        edge_vec.new_empty(nodes, dtype=torch.int32),
-    )
+    return _energy_force_shapes(edge_vec, n_node, atype)
 
 
 def _cpu_energy_force(
@@ -485,9 +419,8 @@ def _cpu_energy_force(
     The force and the virial are assembled by index reduction in fp64. The
     per-atom virial is attributed to the source nodes that the source CSR
     lists, and is zero when two-entry placeholders take the place of the CSR.
-    A frame whose energy or virial
-    is not finite reports every force of its nodes, and every magnetic force,
-    as not a number, as the CUDA operator does.
+    A nonfinite frame energy or virial sets all forces of that frame to NaN,
+    including magnetic forces.
     """
     from deepmd.dpmodel.neighbor.graph import (
         frame_id_from_n_node,
@@ -510,20 +443,8 @@ def _cpu_energy_force(
             f"{source_row_ptr.numel()} and {source_order.numel()}"
         )
     if node_count == 0:
-        # An empty node axis holds no energy, force or virial: the outputs
-        # take the layout of the operator with zero frame totals, as in the
-        # CUDA operator.
-        outputs = _energy_force_fake(
-            edge_vec,
-            source,
-            destination_row_ptr,
-            source_row_ptr,
-            source_order,
-            n_node,
-            n_local,
-            atype,
-            *args,
-        )
+        # An empty node axis still requires zero frame totals.
+        outputs = _short_range_shapes(edge_vec, n_node, atype, args[SPIN_ARGUMENT_SLOT])
         outputs[0].zero_()
         outputs[3].zero_()
         return outputs
@@ -532,21 +453,11 @@ def _cpu_energy_force(
     mask = real & node_ownership_mask(n_node, n_local, node_count, frame_id=frame_id)
     atype = torch.where(real, atype, torch.zeros_like(atype))
     seed = mask.to(torch.float64)
-    descriptor_args = (
-        edge_vec,
-        source,
-        destination_row_ptr,
-        atype,
-        *args[:_DESCRIPTOR_TAIL_COUNT],
-    )
-    # The trailing fitting-route table, which a caller may leave to its default,
-    # sets only the speed of the CUDA operator, and so do the trailing cutoffs
-    # of the further blocks: the reference reads them from the records and
-    # evaluates every block on the whole graph.
+    # The reference reads cutoffs from the block records and uses only
+    # forward fitting matrices. The tile and routes apply to CUDA kernels.
     ws, bs, resnets, w_head, b_head, bias_atom_e, act, _tile, pair_table = args[
         _DESCRIPTOR_TAIL_COUNT : _DESCRIPTOR_TAIL_COUNT + 9
     ]
-    # The CPU reference consumes only the forward matrices.
     if len(ws) == len(bs) + 1:
         ws = ws[:-1]
     (
@@ -557,40 +468,41 @@ def _cpu_energy_force(
         communicator,
         _block_rcut,
     ) = (*args[_DESCRIPTOR_TAIL_COUNT + 9 :], *(None,) * 6)[:6]
-    further = {
-        "blocks_record": blocks,
-        "exchange": _self_swap_exchange(
-            halo_send, halo_swaps, communicator, node_count
-        ),
-    }
-    descriptor, state = _cpu_forward(*descriptor_args, **further)
+    inputs = _cpu_inputs(
+        edge_vec,
+        source,
+        destination_row_ptr,
+        atype,
+        *args[:_DESCRIPTOR_TAIL_COUNT],
+        blocks_record=blocks,
+        exchange=_self_swap_exchange(halo_send, halo_swaps, communicator, n_local),
+    )
+    descriptor = inputs.descriptor()
     energy, saved = torch.ops.deepmd.graph_fitting(
         descriptor, atype, ws, bs, resnets, w_head, b_head, bias_atom_e, act
     )
     gradient = torch.ops.deepmd.graph_fitting_backward(
         seed.reshape(-1, 1), saved, ws, bs, resnets, w_head, act
     )
-    edge_gradient, spin_gradient, edge_spin_gradient, pair_energy = _generic_backward(
-        gradient, state, *descriptor_args, pair=(pair_table, seed), **further
+    edge_gradient, spin_gradient, edge_spin_gradient, pair_energy = inputs.cotangents(
+        gradient, pair_table, seed
     )
     if pair_table.numel():
         energy = energy + pair_energy
     atom_energy = energy * seed[:, None]
 
-    edge_index, edge_mask, _ = canonical_cpu_topology(source, destination_row_ptr)
-    keep = edge_mask[:, None].to(torch.float64)
+    keep = inputs.edge_mask[:, None].to(torch.float64)
     g = edge_gradient.to(torch.float64) * keep
     vector = edge_vec.to(torch.float64)[:, None, :]
     outer = -(g[:, :, None] * vector)
-    source_index, destination_index = edge_index[0], edge_index[1]
+    source_index, destination_index = inputs.edge_index
     destination_force = torch.zeros(
         node_count, 3, dtype=torch.float64, device=device
     ).index_add_(0, destination_index, g)
     force = destination_force.clone().index_add_(0, source_index, -g)
-    # A force contribution that lies outside the range of the fixed-point totals
-    # of the CUDA operator -- an edge onto its source, the row of a destination,
-    # or the magnetic contribution of an edge onto its source -- makes its node
-    # report its energy as not a number, as the CUDA operator does.
+    # The CUDA operator marks a node energy as NaN if a destination row
+    # sum or an individual source contribution exceeds the fixed-point range.
+    # The source check also covers the magnetic contribution of each edge.
     out_of_range = (destination_force.abs() >= _FORCE_FIXED_LIMIT).any(1)
     out_of_range[source_index[(g.abs() >= _FORCE_FIXED_LIMIT).any(1)]] = True
     if spin_gradient.ndim == 2:
@@ -645,169 +557,71 @@ def _cpu_energy_force(
     )
 
 
-# The compact ABI drops the three topology tensors of the generic ABI and its
-# leading ``canonical`` flag; the remaining trailing scalars are identical.
-_CANONICAL_SCALAR_COUNT = 7
-
-#: Arguments of the compact descriptor operator: ``edge_vec``, the source
-#: indices, the destination row pointers and the node types, then the
-#: compression artifacts and the trailing geometry scalars.
-_DESCRIPTOR_ARGUMENT_COUNT = 27
-
-#: Magnitude in eV/Å from which a force contribution lies outside the range of
-#: the fixed-point force totals of the CUDA operator (``kForceFixedLimit``).
-_FORCE_FIXED_LIMIT = 2.0**30
-
-#: Descriptor arguments that follow the node types. The fused energy-force
-#: operator passes them after its own graph inputs, which insert the source
-#: CSR and the frame counts before the node types.
-_DESCRIPTOR_TAIL_COUNT = _DESCRIPTOR_ARGUMENT_COUNT - 4
-
-# Fitting, route, and halo arguments between the descriptor and split tensors.
-_ENERGY_FORCE_TAIL_COUNT = _DESCRIPTOR_TAIL_COUNT + 15
-_LONG_RANGE_TAIL_COUNT = _DESCRIPTOR_TAIL_COUNT + 32
-
-
 def _self_swap_exchange(
     send_nodes: torch.Tensor | None,
     swaps: torch.Tensor | None,
     communicator: torch.Tensor | None,
-    node_count: int,
+    n_local: torch.Tensor,
 ) -> Callable[[torch.Tensor], torch.Tensor] | None:
-    """Return the halo exchange of a border plan for the reference evaluation.
+    """Use the common border exchange and its adjoint for a single CPU domain."""
+    from deepmd.execution.geometry.communication import (
+        BorderPlan,
+    )
 
-    The reference runs in one process, so it serves the plans of a single
-    domain, whose swaps all copy rows of this process: swap by swap, the halo
-    rows from the first receive take the rows of the send list, so that a
-    swap may send the rows an earlier swap received. ``None`` without a plan,
-    or for a plan without swaps.
-
-    Raises
-    ------
-    RuntimeError
-        If the plan names another rank or does not fill the halo rows.
-    """
-    if swaps is None or swaps.shape[0] == 0:
+    if swaps is None and send_nodes is None and communicator is None:
         return None
-    if int(communicator.reshape(-1)[0]) != 0:
+    if swaps is None or send_nodes is None or communicator is None:
         raise RuntimeError(
-            "dpa4c_canonical_compress_energy_force: the reference evaluation "
-            "serves the border plan of a single process, but a communicator "
-            "was given"
+            "A border plan requires send nodes, swaps and a communicator."
         )
-    table = swaps.to(device="cpu", dtype=torch.int64).tolist()
-    send = send_nodes.to(torch.int64)
-    copies = []
-    offset = 0
-    expected = table[0][4]
-    for send_rank, receive_rank, sent, received, first in table:
-        if send_rank != receive_rank or sent != received or first != expected:
-            raise RuntimeError(
-                "dpa4c_canonical_compress_energy_force: the reference "
-                "evaluation copies the halo rows of self swaps that fill the "
-                f"halo in order, got the swap {(send_rank, receive_rank, sent, received, first)}"
-            )
-        receive = torch.arange(
-            first, first + received, dtype=torch.int64, device=send.device
-        )
-        copies.append((receive, send[offset : offset + sent]))
-        offset += sent
-        expected = first + received
-    if expected != node_count:
+    if communicator.numel() != 1 or int(communicator.item()) != 0:
         raise RuntimeError(
-            "dpa4c_canonical_compress_energy_force: the swaps of the border "
-            f"plan fill the rows up to {expected} of {node_count}"
+            "The CPU reference requires a single domain and a zero communicator."
         )
-
-    def exchange(rows: torch.Tensor) -> torch.Tensor:
-        for receive, sent in copies:
-            rows = rows.index_copy(
-                0, receive.to(rows.device), rows[sent.to(rows.device)]
-            )
-        return rows
-
-    return exchange
+    if swaps.numel() == 0:
+        return None
+    if n_local.numel() != 1 or swaps.ndim != 2 or swaps.shape[1] != 5:
+        raise RuntimeError("A halo requires one frame and a five-column swap table.")
+    if int(swaps[0, 4]) != int(n_local[0]):
+        raise RuntimeError("The first halo row must follow the owned nodes.")
+    return BorderPlan(send_nodes, swaps, communicator).exchange
 
 
-def _cpu_forward(
-    *args: Any,
+def _cpu_inputs(
+    edge_vec: torch.Tensor,
+    source: torch.Tensor,
+    destination_row_ptr: torch.Tensor,
+    atype: torch.Tensor,
+    *tail: Any,
     blocks_record: torch.Tensor | None = None,
     exchange: Callable[[torch.Tensor], torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    from deepmd.execution.kernels.dpa4c.graph_compress import (
-        _reference_forward as generic_forward,
+) -> ReferenceInputs:
+    """Decode the compact topology and table arguments for the CPU reference."""
+    edge_index, edge_mask, _ = canonical_cpu_topology(source, destination_row_ptr)
+    return ReferenceInputs.from_tables(
+        edge_vec,
+        edge_index,
+        edge_mask,
+        atype,
+        *tail,
+        blocks_record=blocks_record,
+        exchange=exchange,
     )
 
+
+def _cpu_forward(*args: Any) -> tuple[torch.Tensor, torch.Tensor]:
     check_split_tensors(*args[_DESCRIPTOR_ARGUMENT_COUNT:])
-    edge_vec, source, destination_row_ptr, atype, *tail = args[
-        :_DESCRIPTOR_ARGUMENT_COUNT
-    ]
-    edge_index, edge_mask, destination_order = canonical_cpu_topology(
-        source,
-        destination_row_ptr,
-    )
-    return generic_forward(
-        edge_vec,
-        edge_index,
-        edge_mask,
-        destination_order,
-        destination_row_ptr,
-        atype,
-        *tail[:-_CANONICAL_SCALAR_COUNT],
-        True,
-        *tail[-_CANONICAL_SCALAR_COUNT:],
-        blocks_record=blocks_record,
-        exchange=exchange,
-    )
+    return _cpu_inputs(*args[:_DESCRIPTOR_ARGUMENT_COUNT]).forward()
 
 
-def _generic_backward(
+def _cpu_backward(
+    descriptor_gradient: torch.Tensor,
+    state: torch.Tensor,
     *args: Any,
-    pair: tuple[torch.Tensor, torch.Tensor] | None = None,
-    blocks_record: torch.Tensor | None = None,
-    exchange: Callable[[torch.Tensor], torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run the generic reference cotangents on a compact payload.
-
-    ``pair`` is the table and the energy cotangent of an analytical pair
-    potential; the compact descriptor operators carry none.
-    ``blocks_record`` and ``exchange`` are those of the reference descriptor.
-    The results are those of ``_reference_cotangents``.
-    """
-    from deepmd.execution.kernels.dpa4c.graph_compress import (
-        _reference_cotangents as generic_cotangents,
-    )
-
-    check_split_tensors(*args[_DESCRIPTOR_ARGUMENT_COUNT + 2 :])
-    descriptor_gradient, state, edge_vec, source, destination_row_ptr, atype, *tail = (
-        args[: _DESCRIPTOR_ARGUMENT_COUNT + 2]
-    )
-    edge_index, edge_mask, destination_order = canonical_cpu_topology(
-        source,
-        destination_row_ptr,
-    )
-    no_pair = edge_vec.new_empty(0)
-    return generic_cotangents(
-        descriptor_gradient,
-        state,
-        edge_vec,
-        edge_index,
-        edge_mask,
-        destination_order,
-        destination_row_ptr,
-        atype,
-        *tail[:-_CANONICAL_SCALAR_COUNT],
-        True,
-        *tail[-_CANONICAL_SCALAR_COUNT:],
-        *((no_pair, no_pair) if pair is None else pair),
-        blocks_record=blocks_record,
-        exchange=exchange,
-    )
-
-
-def _cpu_backward(*args: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    edge_gradient, spin_gradient, edge_spin_gradient, _ = _generic_backward(*args)
-    return edge_gradient, spin_gradient, edge_spin_gradient
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    check_split_tensors(*args[_DESCRIPTOR_ARGUMENT_COUNT:])
+    inputs = _cpu_inputs(*args[:_DESCRIPTOR_ARGUMENT_COUNT])
+    return inputs.cotangents(descriptor_gradient)[:3]
 
 
 def _cpu_backward_inplace(
@@ -834,6 +648,58 @@ bind_operator(
 )
 
 
+def fused_arguments(
+    descriptor: Any,
+    fitting: Any,
+    graph: CanonicalGraph,
+    atype: torch.Tensor,
+    atom_bias: torch.Tensor,
+    spin: torch.Tensor | None = None,
+) -> tuple:
+    """Pack the common graph, descriptor and energy head of both fused operators."""
+    from deepmd.execution.kernels.fitting.graph import (
+        fitting_operator_arguments,
+        node_tile,
+    )
+
+    network = fitting_operator_arguments(fitting, gated=False)
+    return (
+        graph.edge_vec,
+        graph.source,
+        graph.destination_row_ptr,
+        graph.source_row_ptr,
+        graph.source_order,
+        graph.n_node,
+        graph.n_local,
+        atype,
+        *compressed_operator_arguments(descriptor, spin),
+        int(descriptor.lmax),
+        *descriptor._compression_scalars,
+        *network.canonical_head(atom_bias),
+        node_tile(),
+    )
+
+
+def attention_arguments(
+    descriptor: Any, border: BorderPlan | None
+) -> tuple[torch.Tensor | None, list[float] | None]:
+    """Supply the packed attention blocks and their cutoffs for a compact graph."""
+    if descriptor.attentions:
+        return descriptor.compress_blocks, [float(r) for r in descriptor.block_rcut[1:]]
+    if border is not None:
+        raise ValueError("A border plan requires n_blocks > 1.")
+    return None, None
+
+
+def operator_routes(routes: list[int] | None) -> list[int] | None:
+    """Use None for the default route.
+
+    AOTInductor can deserialize an empty integer list as None, so both
+    representations select the same operator defaults.
+    """
+    return list(routes) if routes else None
+
+
 def dpa4c_canonical_compress_energy_force(
     descriptor: Any,
     fitting: Any,
@@ -844,7 +710,6 @@ def dpa4c_canonical_compress_energy_force(
     pair_table: torch.Tensor | None = None,
     fitting_routes: list[int] | None = None,
     border: BorderPlan | None = None,
-    charge_spin: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -866,24 +731,15 @@ def dpa4c_canonical_compress_energy_force(
     the node energies and forms the frame totals, so that nothing around it
     runs on the node axis.
 
-    The forces are summed in fixed point. A frame whose energy or virial is
-    not finite reports every force of its nodes, and every magnetic force, as
-    not a number, and so does a frame with a force contribution of 2^30 eV/Å
-    or more, which lies outside the range of the sums; its node then reports
-    its energy as not a number. The check covers each contribution, so a sum
-    of three or more smaller ones beyond the range of 2^31 eV/Å, which no
-    configuration short of three atoms within about 0.01 Å of one atom
-    reaches, is not detected.
+    If the magnitude of a force contribution to a fixed-point sum reaches
+    2^30 eV/Å, the affected node reports NaN energy. A nonfinite frame energy
+    or virial sets all forces in that frame to NaN, including magnetic forces.
+    The check cannot detect overflow caused by summing smaller contributions.
 
-    A descriptor of several message-passing blocks evaluates every further
-    block from the records of its compression. On the node set of one domain
-    of a decomposed frame, whose halo nodes follow its owned nodes, the
-    operator then refreshes the features of the halo nodes that the further
-    blocks read through ``border`` and evaluates the owned nodes alone: their
-    energies, the per-node virials of the edges they own, and the force of
-    every edge they own on both of its nodes, so that the forces on the halo
-    nodes are the contributions of this domain, which the caller folds onto
-    their owners.
+    In each domain, halo nodes follow owned nodes. Before each subsequent
+    message-passing block, the operator refreshes halo features through
+    ``border``. It evaluates the owned nodes and accumulates forces on both
+    endpoints of their edges. The caller returns halo forces to their owners.
 
     Parameters
     ----------
@@ -911,16 +767,13 @@ def dpa4c_canonical_compress_energy_force(
         to the node energies and its slope to the edge gradient.
     fitting_routes
         Fitting-route table of the CUDA operator, which sets only its speed
-        (``deepmd.execution.kernels.fitting.gpu.nv.fitting_routes``). ``None`` or an empty
-        table leaves the routes to the rules of the operator.
+        (``deepmd.execution.kernels.fitting.gpu.nv.fitting_routes``). An empty
+        table or ``None`` selects the default routes.
     border
         Border plan of the node set for a descriptor of several blocks, whose
         owned nodes are the leading ``n_local`` nodes of its single frame, or
         ``None`` for a node set without halo nodes. A descriptor of one block
         takes none.
-    charge_spin
-        Optional per-frame electronic state from the canonical interface.
-        Compressed DPA4C reads the state folded into its tables instead.
 
     Returns
     -------
@@ -951,59 +804,20 @@ def dpa4c_canonical_compress_energy_force(
         operator specializes on, or the fused fitting operator cannot
         reproduce the fitting network.
     """
-    from deepmd.execution.kernels.dpa4c.graph_compress import (
-        compressed_operator_arguments,
-        mega_eligible,
-    )
-    from deepmd.execution.kernels.fitting.graph import (
-        fitting_operator_arguments,
-        node_tile,
-    )
-
     if not mega_eligible(descriptor):
         raise ValueError("model is not eligible for compact canonical DPA4C inference")
-    if border is not None and not descriptor.attentions:
-        raise ValueError(
-            "a border plan serves the further message-passing blocks, but the "
-            "descriptor has one block"
-        )
-
-    network = fitting_operator_arguments(fitting, gated=False)
+    blocks, cutoffs = attention_arguments(descriptor, border)
     return torch.ops.deepmd.dpa4c_canonical_compress_energy_force(
-        graph.edge_vec,
-        graph.source,
-        graph.destination_row_ptr,
-        graph.source_row_ptr,
-        graph.source_order,
-        graph.n_node,
-        graph.n_local,
-        atype,
-        *compressed_operator_arguments(descriptor, spin),
-        int(descriptor.lmax),
-        *descriptor._compression_scalars,
-        network.canonical_weights(),
-        network.biases,
-        network.residuals,
-        network.head_weight,
-        network.head_bias,
-        atom_bias.to(torch.float64).contiguous(),
-        network.activation,
-        node_tile(),
+        *fused_arguments(descriptor, fitting, graph, atype, atom_bias, spin),
         graph.edge_vec.new_empty(0) if pair_table is None else pair_table,
-        # No table is passed as None rather than as an empty list: the
-        # AOTInductor proxy executor of torch 2.13 and earlier hands a
-        # serialized empty int list to the operator as None.
-        list(fitting_routes) if fitting_routes else None,
-        descriptor.compress_blocks if descriptor.attentions else None,
+        operator_routes(fitting_routes),
+        blocks,
         *(
             (None, None, None)
             if border is None
             else (border.send_nodes, border.swaps, border.communicator)
         ),
-        [float(cutoff) for cutoff in descriptor.block_rcut[1:]]
-        if descriptor.attentions
-        else None,
-        None,
+        cutoffs,
     )
 
 
@@ -1045,15 +859,8 @@ def evaluate(
     tables = fitting_routes(route)
     pair_table = None if pair_potential is None else pair_potential.pair_table
 
-    def fused_graph() -> CanonicalGraph:
-        # The two-entry source-CSR placeholder suppresses the source virial pass.
-        if do_atomic_virial:
-            return graph
-        return dataclasses.replace(
-            graph,
-            source_row_ptr=graph.source_row_ptr.new_zeros(2),
-            source_order=graph.source_order.new_zeros(2),
-        )
+    if not do_atomic_virial and route.readout is not ReadoutMode.COMPOSED:
+        graph = graph.without_source_csr()
 
     if route.readout is not None:
         from deepmd.execution.kernels.dpa4c.canonical_long_range import (
@@ -1070,7 +877,7 @@ def evaluate(
                     descriptor,
                     fitting,
                     learned.long_range,
-                    fused_graph(),
+                    graph,
                     atype,
                     coord,
                     communicator,
@@ -1085,9 +892,7 @@ def evaluate(
         else:
             if border is not None:
                 raise ValueError(
-                    "a border plan serves further message-passing blocks, "
-                    "which the composition of long-range operators does "
-                    "not evaluate"
+                    "The composed long-range operator does not support border exchange."
                 )
             atype, output_mask = model.atomic_model._prepare_graph_nodes(
                 graph.n_node,
@@ -1109,25 +914,21 @@ def evaluate(
                     output_mask,
                     atom_bias,
                     do_atomic_virial,
-                    charge_spin=charge_spin,
                 )
             )
         return energy, atom_energy, force, virial, atom_virial, None, mask
 
-    # The fused operator derives the ownership mask from the frame counts
-    # itself, so nothing runs on the node axis around it.
     energy, atom_energy, force, virial, atom_virial, force_mag, mask = (
         dpa4c_canonical_compress_energy_force(
             descriptor,
             fitting,
-            fused_graph(),
+            graph,
             atype,
             atom_bias,
             spin,
             pair_table,
             *tables,
             border,
-            charge_spin=charge_spin,
         )
     )
     return energy, atom_energy, force, virial, atom_virial, force_mag, mask

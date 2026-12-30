@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "model/PotentialModel.h"
 
-#include <c10/core/DeviceGuard.h>
 #include <torch/csrc/inductor/aoti_package/model_package_loader.h>
 
 #include <algorithm>
 #include <cstdint>
-#include <map>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -14,6 +12,7 @@
 #include "common.h"
 #include "errors.h"
 #include "execution/canonical.h"
+#include "execution/halo.h"
 #include "graph/ranked.h"
 #include "graph/tensors.h"
 #include "host/batch.h"
@@ -24,16 +23,14 @@
 namespace deepmd::runtime {
 
 template <typename Graph>
-std::vector<torch::Tensor> PotentialModel::run_model_graph(
+EnergyOutputs PotentialModel::run_model_graph(
     const Graph& graph,
-    const torch::Tensor& fparam,
-    const torch::Tensor& aparam,
-    const torch::Tensor& charge_spin,
+    const GraphConditions& conditions,
     const torch::Tensor& coord,
     const std::vector<double>& box,
     const std::vector<at::Tensor>& comm) {
   const auto& program = session_.program;
-  auto inputs = graph_inputs(graph, {}, fparam, aparam, charge_spin);
+  auto inputs = graph_inputs(graph, conditions);
   if (program.long_range) {
     // A periodic frame holds no pair; the mesh describes its interactions.
     const auto vec_dtype =
@@ -50,13 +47,7 @@ std::vector<torch::Tensor> PotentialModel::run_model_graph(
       inputs.insert(inputs.end(), mesh.begin(), mesh.end());
     }
   }
-  inputs.insert(inputs.end(), comm.begin(), comm.end());
-  if (session_.global_count) {
-    session_.global_count->append(inputs, graph.n_local);
-  }
-  const auto& loader =
-      comm.empty() ? session_.loader : session_.with_comm_loader;
-  return loader->run(inputs);
+  return session_.run_graph(inputs, comm);
 }
 
 void PotentialModel::check_frame_domain(const std::vector<double>& box,
@@ -91,92 +82,72 @@ void PotentialModel::check_frame_domain(const std::vector<double>& box,
   // the compact program gathers the owned atoms of the complete frame.
   if (box.empty() && ranks <= 1 && ghosts > 0) {
     throw deepmd_exception(
-        "a model with a long-range module evaluates a complete non-periodic "
-        "system without a box, but this single-rank call carries " +
-        std::to_string(ghosts) +
-        " ghost atoms, the periodic images of a periodic cell; pass the cell "
-        "of a periodic system to a model whose module serves one.");
+        "Received " + std::to_string(ghosts) +
+        " ghost atoms without a cell on one MPI rank. For periodic systems, "
+        "provide the cell and use a model that supports periodic boundaries. "
+        "For non-periodic systems, provide the complete frame without ghosts.");
   }
   if (ranks > 1 && !program.canonical) {
     throw deepmd_exception(
-        "a model with a long-range module evaluates a system decomposed over " +
-        std::to_string(ranks) +
-        " MPI ranks only through the compact canonical lower. Run this "
-        "archive on a single rank.");
+        "Received " + std::to_string(ranks) +
+        " MPI ranks. Run this long-range model on one rank or use a compact "
+        "canonical archive for multi-rank inference.");
   }
 }
 
-template <typename VALUETYPE>
-void PotentialModel::compute(std::vector<double>& ener,
-                             std::vector<VALUETYPE>& force,
-                             std::vector<VALUETYPE>& virial,
-                             AtomicOutputs<VALUETYPE> atomic,
-                             const std::vector<VALUETYPE>& coord,
-                             const std::vector<int>& atype,
-                             const std::vector<VALUETYPE>& box,
-                             const int nghost,
-                             const InputNlist& lmp_list,
-                             const int& ago,
-                             const std::vector<VALUETYPE>& fparam,
-                             const std::vector<VALUETYPE>& aparam,
-                             const std::vector<double>& charge_spin) {
+template <typename T>
+void PotentialModel::compute_external(FrameResults<T> output,
+                                      const FrameInputs<T>& input,
+                                      int nghost,
+                                      const InputNlist& list,
+                                      int ago) {
+  const auto& [coord, atype, box, fparam, aparam, charge_spin, spin] = input;
   const auto& program = session_.program;
-  check_atomic_virial(atomic.virial, program.do_atomic_virial);
-  session_.check_condition(charge_spin, 1);
+  check_inputs(input, output, 1);
   const auto& device = session_.device;
   check_frame_box(box.size());
-  const bool multi_rank = lmp_list.nprocs > 1;
+  const bool multi_rank = list.nprocs > 1;
   const bool bounded = program.bounded;
-  const bool exchange = session_.use_communication(lmp_list);
-  if (canonical_graph_requires_halo() && multi_rank &&
-      lmp_list.world == nullptr) {
-    throw deepmd::deepmd_exception(
-        "a model with further message-passing blocks exchanges the features "
-        "of ghost atoms between the ranks of a decomposed system through "
-        "their communicator, but the neighbor list carries none "
-        "(InputNlist::world).");
-  }
-  if (program.long_range && multi_rank && lmp_list.world == nullptr) {
-    throw deepmd::deepmd_exception(
-        "a model with a long-range module evaluates a system decomposed over "
-        "several MPI ranks through their communicator, but the neighbor list "
-        "carries none (InputNlist::world).");
-  }
-  const void* const world = multi_rank ? lmp_list.world : nullptr;
+  const bool exchange = session_.host_exchange(list);
+  const void* const world = multi_rank ? list.world : nullptr;
   const bool collective =
       exchange ||
       (multi_rank && (canonical_graph_requires_halo() || program.long_range));
-  ExternalFrame<VALUETYPE> frame(coord, atype, aparam, nghost, program.ntypes,
-                                 session_.daparam, collective);
+  ExternalFrame<T> frame(coord, atype, aparam, nghost, program.ntypes,
+                         session_.daparam, collective);
   const int nloc = frame.owned;
   // A ranked graph keeps image rows for the host's reverse communication.
   // Messages on a single domain read owner features at those images.
   const bool fold = !bounded && !multi_rank;
   const std::vector<double> long_range_box(box.begin(), box.end());
-  check_frame_domain(long_range_box, frame.types, frame.ghosts,
-                     lmp_list.nprocs);
-  topology_.prepare(frame, lmp_list, nghost, ago, program, device, exchange);
+  check_frame_domain(long_range_box, frame.types, frame.ghosts, list.nprocs);
   Communication comm;
-  if (exchange) {
-    comm.prepare(lmp_list, nloc, frame.ghosts, &frame.selected);
-    // Selection can empty just one rank on a reused host list. All ranks
-    // must agree before entering the complete graph's feature exchanges.
-    if (!bounded) {
-      comm.check_graph_size(frame.total, frame.finite);
-    }
-  }
+  std::optional<HaloTensors> halo;
+  prepare_domain(
+      collective ? world : nullptr, frame.finite,
+      exchange && !bounded && !frame.total, [&] {
+        if (exchange) {
+          session_.check_exchange(list);
+          comm.prepare(list, nloc, frame.ghosts, &frame.selected, nghost);
+        } else if (canonical_graph_requires_halo() && multi_rank &&
+                   frame.total) {
+          halo = halo_tensors(list, frame.selected, nloc, nghost, device);
+        }
+        topology_.prepare(frame, list, nghost, ago, program, device, exchange);
+      });
   if (!frame.total && !exchange) {
     check_fparam_size(fparam, session_.default_fparam, session_.dfparam);
     // Long-range collectives include empty domains.
     if (program.long_range && multi_rank) {
-      CanonicalInputs::join(session_, world, long_range_box,
-                            host_tally(atomic.virial));
+      CanonicalInputs::join(session_, world,
+                            session_.condition_tensor(charge_spin),
+                            long_range_box, host_tally(output.atomic.virial));
       // No host output copy follows the collective on an empty domain.
       if (device.is_cuda()) {
         synchronize_current_accelerator_stream(device.index());
       }
     }
-    return FrameOutputs::zero(atype.size(), ener, force, virial, atomic);
+    return FrameOutputs::zero(atype.size(), output);
   }
 
   const bool device_compact = program.canonical && device.is_cuda();
@@ -193,10 +164,10 @@ void PotentialModel::compute(std::vector<double>& ener,
   const auto node_coord =
       program.long_range ? positions.narrow(0, 0, count) : at::Tensor();
   const auto evaluate = [&](const auto& graph) {
-    return run_model_graph(graph, fparam_tensor, aparam_tensor, condition,
-                           node_coord, long_range_box, comm.tensors);
+    return run_model_graph(graph, {{}, fparam_tensor, aparam_tensor, condition},
+                           node_coord, long_range_box, comm.inputs());
   };
-  std::vector<at::Tensor> values;
+  EnergyOutputs values;
   if (bounded) {
     const RankedGraph ranked{program, session_.pair_exclude_table};
     auto graph =
@@ -205,9 +176,9 @@ void PotentialModel::compute(std::vector<double>& ener,
     graph.owner_index = topology_.owners;
     values = evaluate(graph);
   } else {
-    const HostGraph model{session_.pair_exclude_host, program.ntypes,
-                          program.rcut, program.edge_fp32,
-                          program.source_csr || program.canonical || exchange};
+    const HostGraph model{
+        program, session_.pair_exclude_host,
+        exchange || program.needs_source_csr(output.atomic.virial)};
     const auto assemble_host = [&]() {
       return model.assemble(topology_.host, frame.coord, frame.types,
                             topology_.nodes, topology_.local);
@@ -220,12 +191,8 @@ void PotentialModel::compute(std::vector<double>& ener,
                     type_tensor(frame.types, count, device), topology_.nodes,
                     topology_.local, session_.pair_exclude_table,
                     program.ntypes, program.rcut,
-                    atomic.virial || program.source_csr)
+                    program.needs_source_csr(output.atomic.virial))
               : compactCanonicalGraph(assemble_host());
-      std::optional<HaloTensors> halo;
-      if (canonical_graph_requires_halo() && multi_rank) {
-        halo = halo_tensors(lmp_list, frame.selected, nloc, device);
-      }
       const CanonicalInputs inputs{
           compact,
           condition,
@@ -234,40 +201,21 @@ void PotentialModel::compute(std::vector<double>& ener,
           {},
           node_coord,
           program.long_range ? cell_tensor(long_range_box) : at::Tensor()};
-      values = inputs.evaluate(session_, host_tally(atomic.virial));
+      values = inputs.evaluate(session_, host_tally(output.atomic.virial));
     } else {
       values = evaluate(assemble_host());
     }
   }
 
-  std::map<std::string, torch::Tensor> output_map;
-  extract_outputs(output_map, session_.output_keys, values);
-  const FrameOutputs outputs{output_map, nloc, multi_rank && !bounded};
-  outputs.copy({frame.original, atype.size()}, ener, force, virial, atomic);
+  const FrameOutputs outputs{values, nloc, count, multi_rank && !bounded};
+  outputs.copy({frame.original, atype.size()}, output);
 }
 
-template <typename VALUETYPE>
-void PotentialModel::compute(std::vector<double>& ener,
-                             std::vector<VALUETYPE>& force,
-                             std::vector<VALUETYPE>& virial,
-                             AtomicOutputs<VALUETYPE> atomic,
-                             const std::vector<VALUETYPE>& coord,
-                             const std::vector<int>& atype,
-                             const std::vector<VALUETYPE>& box,
-                             const std::vector<VALUETYPE>& fparam,
-                             const std::vector<VALUETYPE>& aparam,
-                             const std::vector<double>& charge_spin) {
+template <typename T>
+void PotentialModel::compute_frame(FrameResults<T> output,
+                                   const FrameInputs<T>& input) {
+  const auto& [coord, atype, box, fparam, aparam, charge_spin, spin] = input;
   const auto& program = session_.program;
-  check_atomic_virial(atomic.virial, program.do_atomic_virial);
-  const int nframes = frame_count(coord, atype.size());
-  if (nframes > 1) {
-    compute_nframes(ener, force, virial, atomic, nframes, coord, atype, box,
-                    fparam, aparam, charge_spin);
-    return;
-  }
-  // A single-frame call names at most one charge state, and only one this
-  // model can serve.
-  session_.check_condition(charge_spin, 1);
   const std::vector<double> long_range_box(box.begin(), box.end());
   check_frame_domain(long_range_box, atype);
   const auto& device = session_.device;
@@ -280,11 +228,11 @@ void PotentialModel::compute(std::vector<double>& ener,
   const auto dtype = program.coord_dtype();
   const auto fparam_tensor = make_fparam_tensor(
       fparam, session_.default_fparam, session_.dfparam, device, dtype);
-  std::vector<VALUETYPE> local_aparam;
+  std::vector<T> local_aparam;
   const auto& params =
       frame.local_field("aparam", aparam, session_.daparam, local_aparam);
   if (!nloc) {
-    return FrameOutputs::zero(atype.size(), ener, force, virial, atomic);
+    return FrameOutputs::zero(atype.size(), output);
   }
   const auto aparam_tensor =
       make_aparam_tensor(params, nloc, nloc, session_.daparam, device, dtype);
@@ -295,17 +243,16 @@ void PotentialModel::compute(std::vector<double>& ener,
   const auto node_coord =
       program.long_range ? positions.narrow(0, 0, nloc) : at::Tensor();
   const auto evaluate = [&](const auto& graph) {
-    return run_model_graph(graph, fparam_tensor, aparam_tensor, condition,
+    return run_model_graph(graph, {{}, fparam_tensor, aparam_tensor, condition},
                            node_coord, long_range_box);
   };
-  std::vector<at::Tensor> values;
+  EnergyOutputs values;
   if (program.bounded) {
     const RankedGraph ranked{program, session_.pair_exclude_table};
-    values = evaluate(ranked.standalone(frame, positions, device));
+    values = evaluate(frame.ranked_graph(ranked, positions, device));
   } else {
-    const HostGraph model{session_.pair_exclude_host, program.ntypes,
-                          program.rcut, program.edge_fp32,
-                          program.source_csr || program.canonical};
+    const HostGraph model{program, session_.pair_exclude_host,
+                          program.needs_source_csr(output.atomic.virial)};
     const auto pack = frame.graph(model, device);
     if (program.canonical) {
       const auto compact = compactCanonicalGraph(pack);
@@ -317,66 +264,40 @@ void PotentialModel::compute(std::vector<double>& ener,
           {},
           node_coord,
           program.long_range ? cell_tensor(long_range_box) : at::Tensor()};
-      values = inputs.evaluate(session_, host_tally(atomic.virial));
+      values = inputs.evaluate(session_, host_tally(output.atomic.virial));
     } else {
       values = evaluate(pack);
     }
   }
 
-  std::map<std::string, torch::Tensor> output_map;
-  extract_outputs(output_map, session_.output_keys, values);
-  const FrameOutputs outputs{output_map, nloc};
-  outputs.copy({frame.mapping, atype.size()}, ener, force, virial, atomic);
+  const FrameOutputs outputs{values, nloc, nloc};
+  outputs.copy({frame.mapping, atype.size()}, output);
 }
 
-template <typename VALUETYPE>
-void PotentialModel::compute_nframes(std::vector<double>& ener,
-                                     std::vector<VALUETYPE>& force,
-                                     std::vector<VALUETYPE>& virial,
-                                     AtomicOutputs<VALUETYPE> atomic,
-                                     const int nframes,
-                                     const std::vector<VALUETYPE>& coord,
-                                     const std::vector<int>& atype,
-                                     const std::vector<VALUETYPE>& box,
-                                     const std::vector<VALUETYPE>& fparam,
-                                     const std::vector<VALUETYPE>& aparam,
-                                     const std::vector<double>& charge_spin) {
-  session_.check_condition(charge_spin, nframes);
-  compute_frames(
-      *this, nframes, {coord, atype, box, fparam, aparam, charge_spin, {}},
-      [&](auto& out, const auto& in) {
-        compute(out.energy, out.force, out.virial, out.atomic, in.coord,
-                in.atype, in.box, in.fparam, in.aparam, in.charge_spin);
-      },
-      ener, force, virial, atomic);
-}
-
-template <typename VALUETYPE>
-void PotentialModel::compute_mixed_type_impl(
-    std::vector<double>& ener,
-    std::vector<VALUETYPE>& force,
-    std::vector<VALUETYPE>& virial,
-    AtomicOutputs<VALUETYPE> atomic,
-    const int& nframes,
-    const std::vector<VALUETYPE>& coord,
-    const std::vector<int>& atype,
-    const std::vector<VALUETYPE>& box,
-    const std::vector<VALUETYPE>& fparam,
-    const std::vector<VALUETYPE>& aparam,
-    const std::vector<double>& charge_spin) {
-  // Mixed-type: atype has nframes * natoms elements.
-  // Loop over frames, each with its own atype slice.
-  if (nframes <= 0 || atype.empty() ||
-      atype.size() % static_cast<std::size_t>(nframes) != 0) {
-    throw deepmd::deepmd_exception(
-        "Mixed-type inference requires nframes >= 1, natoms >= 1, and "
-        "atype.size() == nframes * natoms.");
-  }
-  if (coord.size() != atype.size() * 3) {
-    throw deepmd_exception("coord size must equal nframes * natoms * 3.");
-  }
-  compute_nframes(ener, force, virial, atomic, nframes, coord, atype, box,
-                  fparam, aparam, charge_spin);
+template <typename T>
+void PotentialModel::compute_batch(FrameResults<T> output,
+                                   const FrameInputs<T>& input,
+                                   std::optional<int> mixed_frames) {
+  session_.run_synchronous([&] {
+    // A mixed batch supplies one type row for each coordinate row.
+    if (mixed_frames) {
+      if (*mixed_frames <= 0 || input.atype.empty() ||
+          input.atype.size() % static_cast<std::size_t>(*mixed_frames)) {
+        throw deepmd_exception(
+            "Mixed-type inference requires nframes >= 1, natoms >= 1, and "
+            "atype.size() == nframes * natoms.");
+      }
+      if (input.coord.size() != input.atype.size() * 3) {
+        throw deepmd_exception("coord size must equal nframes * natoms * 3.");
+      }
+    }
+    const int frames = mixed_frames
+                           ? *mixed_frames
+                           : frame_count(input.coord, input.atype.size());
+    check_inputs(input, output, frames);
+    compute_frames(*this, frames, input, output,
+                   [&](auto out, const auto& in) { compute_frame(out, in); });
+  });
 }
 
 void PotentialModel::computew(std::vector<double>& ener,
@@ -389,10 +310,8 @@ void PotentialModel::computew(std::vector<double>& ener,
                               const std::vector<double>& fparam,
                               const std::vector<double>& aparam,
                               const std::vector<double>& charge_spin) {
-  session_.run_synchronous([&] {
-    compute(ener, force, virial, atomic, coord, atype, box, fparam, aparam,
-            charge_spin);
-  });
+  compute_batch<double>({ener, force, virial, atomic},
+                        {coord, atype, box, fparam, aparam, charge_spin, {}});
 }
 void PotentialModel::computew(std::vector<double>& ener,
                               std::vector<float>& force,
@@ -404,10 +323,8 @@ void PotentialModel::computew(std::vector<double>& ener,
                               const std::vector<float>& fparam,
                               const std::vector<float>& aparam,
                               const std::vector<double>& charge_spin) {
-  session_.run_synchronous([&] {
-    compute(ener, force, virial, atomic, coord, atype, box, fparam, aparam,
-            charge_spin);
-  });
+  compute_batch<float>({ener, force, virial, atomic},
+                       {coord, atype, box, fparam, aparam, charge_spin, {}});
 }
 void PotentialModel::computew(std::vector<double>& ener,
                               std::vector<double>& force,
@@ -423,8 +340,10 @@ void PotentialModel::computew(std::vector<double>& ener,
                               const std::vector<double>& aparam,
                               const std::vector<double>& charge_spin) {
   session_.run_synchronous([&] {
-    compute(ener, force, virial, atomic, coord, atype, box, nghost, inlist, ago,
-            fparam, aparam, charge_spin);
+    compute_external<double>(
+        {ener, force, virial, atomic},
+        {coord, atype, box, fparam, aparam, charge_spin, {}}, nghost, inlist,
+        ago);
   });
 }
 void PotentialModel::computew(std::vector<double>& ener,
@@ -441,8 +360,10 @@ void PotentialModel::computew(std::vector<double>& ener,
                               const std::vector<float>& aparam,
                               const std::vector<double>& charge_spin) {
   session_.run_synchronous([&] {
-    compute(ener, force, virial, atomic, coord, atype, box, nghost, inlist, ago,
-            fparam, aparam, charge_spin);
+    compute_external<float>(
+        {ener, force, virial, atomic},
+        {coord, atype, box, fparam, aparam, charge_spin, {}}, nghost, inlist,
+        ago);
   });
 }
 void PotentialModel::computew_mixed_type(
@@ -457,10 +378,9 @@ void PotentialModel::computew_mixed_type(
     const std::vector<double>& fparam,
     const std::vector<double>& aparam,
     const std::vector<double>& charge_spin) {
-  session_.run_synchronous([&] {
-    compute_mixed_type_impl(ener, force, virial, atomic, nframes, coord, atype,
-                            box, fparam, aparam, charge_spin);
-  });
+  compute_batch<double>({ener, force, virial, atomic},
+                        {coord, atype, box, fparam, aparam, charge_spin, {}},
+                        nframes);
 }
 void PotentialModel::computew_mixed_type(
     std::vector<double>& ener,
@@ -474,10 +394,9 @@ void PotentialModel::computew_mixed_type(
     const std::vector<float>& fparam,
     const std::vector<float>& aparam,
     const std::vector<double>& charge_spin) {
-  session_.run_synchronous([&] {
-    compute_mixed_type_impl(ener, force, virial, atomic, nframes, coord, atype,
-                            box, fparam, aparam, charge_spin);
-  });
+  compute_batch<float>({ener, force, virial, atomic},
+                       {coord, atype, box, fparam, aparam, charge_spin, {}},
+                       nframes);
 }
 
 template <typename EDGE_TYPE>
@@ -518,27 +437,49 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
   // ghost forces to their owners (the caller's responsibility); a
   // message-passing model instead exchanges ghost features across ranks inside
   // the forward pass, which requires ``comm_nlist`` and the with-comm artifact.
+  if (nloc < 0 || nedge < 0 || nall_nodes < 0 ||
+      (nall_nodes > 0 && nall_nodes < nloc)) {
+    throw deepmd::deepmd_exception(
+        "compute_edges_gpu received nloc=" + std::to_string(nloc) +
+        ", nall_nodes=" + std::to_string(nall_nodes) +
+        ", nedge=" + std::to_string(nedge) +
+        ". Expected nloc >= 0, nedge >= 0, and nall_nodes == 0 or "
+        "nall_nodes >= nloc.");
+  }
   const int nnode = (nall_nodes > 0) ? nall_nodes : nloc;
+  if (!nnode && nedge > 0) {
+    throw deepmd::deepmd_exception("compute_edges_gpu received nedge=" +
+                                   std::to_string(nedge) + " with zero nodes.");
+  }
   const bool extended = nnode != nloc;
-  // A domain can send features even if its own graph has no ghost nodes.
-  const bool multi_rank = comm_nlist && comm_nlist->nprocs > 1;
-  const bool needs_exchange =
-      program.has_message_passing && (extended || multi_rank);
-  const bool use_with_comm = program.has_comm_artifact && comm_nlist;
   if (program.long_range && (extended || comm_nlist != nullptr)) {
     throw deepmd::deepmd_exception(
-        "compute_edges_gpu: a model with a long-range module evaluates a "
-        "complete non-periodic system on a single rank (nall_nodes == nloc and "
-        "no comm_nlist); periodic systems and several ranks require the "
-        "compact canonical lower or evaluation from a neighbor list "
-        "(pair_style deepmd).");
+        "Long-range device-edge inference requires a complete non-periodic "
+        "system on one rank with nall_nodes == nloc and no comm_nlist. "
+        "For periodic systems, provide a host neighbor list and cell. "
+        "For multiple ranks, use a compact canonical archive.");
   }
-  if ((needs_exchange && !use_with_comm) ||
-      (use_with_comm &&
-       (!session_.with_comm_loader || (multi_rank && !comm_nlist->world)))) {
-    throw deepmd_exception(
-        "Distributed graph inference requires a communication neighbor list "
-        "and a loaded with-comm program.");
+  const bool exchange = session_.device_exchange(comm_nlist, extended);
+  session_.check_parameters(fparam.size(), aparam.size());
+  const auto require = [](const void* pointer, const char* name) {
+    if (!pointer) {
+      throw deepmd::deepmd_exception(
+          std::string("compute_edges_gpu requires ") + name + ".");
+    }
+  };
+  if (nnode > 0) {
+    require(d_atype, "d_atype");
+    require(d_force, "d_force");
+    if (nloc > 0) {
+      require(d_atom_energy, "d_atom_energy");
+      if (program.long_range) {
+        require(d_coord, "d_coord");
+      }
+    }
+    if (nedge > 0) {
+      require(d_edge_index, "d_edge_index");
+      require(d_edge_vec, "d_edge_vec");
+    }
   }
   if (!session_.device.is_cuda()) {
     throw deepmd::deepmd_exception(
@@ -548,7 +489,6 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
   check_atomic_virial(d_atom_virial, program.do_atomic_virial);
   session_.run_synchronous([&] {
     const auto& device = session_.device;
-    const c10::DeviceGuard device_guard(device);
     const auto opt_f64 =
         torch::TensorOptions().dtype(torch::kFloat64).device(device);
     const auto opt_edge =
@@ -562,10 +502,13 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
     const auto opt_bool =
         torch::TensorOptions().dtype(torch::kBool).device(device);
 
+    session_.check_condition({}, 1);
     Communication comm;
-    if (use_with_comm) {
-      comm.prepare(*comm_nlist, nloc, nnode - nloc);
-      comm.check_graph_size(nnode);
+    if (exchange) {
+      prepare_domain(comm_nlist->world, true, !nnode, [&] {
+        session_.check_exchange(*comm_nlist);
+        comm.prepare(*comm_nlist, nloc, nnode - nloc);
+      });
     }
     if (!nnode) {
       return;
@@ -634,13 +577,11 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
     {
       canonicalizeGraphPayload(graph_pack, nnode);
     }
-    std::map<std::string, torch::Tensor> out;
-    extract_outputs(
-        out, session_.output_keys,
-        run_model_graph(graph_pack, fparam_tensor, aparam_tensor,
-                        charge_spin_tensor, coord_t, {}, comm.tensors));
-    const auto ae = out.at("atom_energy").reshape({nnode}).slice(0, 0, nloc);
-    const auto force_t = out.at("force").reshape({nnode, 3});
+    const auto out = run_model_graph(
+        graph_pack, {{}, fparam_tensor, aparam_tensor, charge_spin_tensor},
+        coord_t, {}, comm.inputs());
+    const auto ae = out.atom_energy.reshape({nnode}).slice(0, 0, nloc);
+    const auto force_t = out.force.reshape({nnode, 3});
 
     // === Step 5. Copy outputs into caller GPU buffers (D2D) ===
     // Energy is per local atom (nloc); force and per-atom virial span the node
@@ -651,7 +592,7 @@ void PotentialModel::compute_edges_gpu_impl(double* d_atom_energy,
     torch::from_blob(d_force, {nnode, 3}, opt_f64).copy_(force_t);
     if (d_atom_virial) {
       torch::from_blob(d_atom_virial, {nnode, 9}, opt_f64)
-          .copy_(out.at("atom_virial").reshape({nnode, 9}));
+          .copy_(out.atom_virial.reshape({nnode, 9}));
     }
     synchronize_current_accelerator_stream(session_.device.index());
   });
@@ -729,26 +670,13 @@ void PotentialModel::compute_canonical_graph_gpu(
     const std::int64_t edge_storage,
     void* stream,
     const DP_CanonicalStep* step) {
-  const CanonicalRequest call{d_atom_energy,
-                              d_force,
-                              d_virial,
-                              d_atom_virial,
-                              d_atype,
-                              d_source,
-                              index_width,
-                              d_edge_vec,
-                              d_destination_row_ptr,
-                              d_source_row_ptr,
-                              d_source_order,
-                              world,
-                              halo,
-                              nloc,
-                              nall_nodes,
-                              edge_storage,
-                              stream,
-                              step,
-                              d_coord,
-                              box};
+  const CanonicalRequest call{
+      {d_atype, d_source, index_width, d_edge_vec, d_destination_row_ptr,
+       d_source_row_ptr, d_source_order, nloc, nall_nodes, edge_storage},
+      {d_atom_energy, d_force, d_virial, d_atom_virial},
+      {world, halo, stream, step},
+      d_coord,
+      box};
   translate_error([&] { call.submit(session_); });
 }
 

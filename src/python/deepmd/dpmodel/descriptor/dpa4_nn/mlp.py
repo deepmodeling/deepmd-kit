@@ -26,6 +26,7 @@ from deepmd.dpmodel.nn.seed import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -39,34 +40,6 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.nn.network import (
         NativeLayer,
     )
-
-
-def resolve_swiglu_hidden_width(width: int, multiple: int = 8) -> int:
-    r"""Return the parameter-matched SwiGLU hidden width.
-
-    The post-gate width is :math:`8d/3`, rounded up to ``multiple``. The
-    corresponding hidden affine map produces twice this width for the value
-    and gate branches.
-
-    Parameters
-    ----------
-    width
-        Input and output model width.
-    multiple
-        Alignment multiple for the post-gate hidden width.
-
-    Returns
-    -------
-    int
-        Aligned post-gate hidden width.
-    """
-    if width <= 0:
-        raise ValueError(f"`width` must be positive, got {width}")
-    if multiple <= 0:
-        raise ValueError(f"`multiple` must be positive, got {multiple}")
-    numerator = 8 * int(width)
-    denominator = 3 * int(multiple)
-    return int(multiple) * ((numerator + denominator - 1) // denominator)
 
 
 class SwiGLUMLP(NativeOP):
@@ -158,10 +131,9 @@ class SwiGLUMLP(NativeOP):
         Any
             Activated latent state with shape ``(..., mlp_layers[-2])``.
         """
-        output = inputs
-        for layer in self.layers[:-1]:
-            output = self.activation(layer(output))
-        return output
+        if len(self.layers) == 1:
+            return inputs
+        return self.call_hidden_from_affine(self.call_hidden_affine(inputs))
 
     def call_hidden_affine(self, inputs: Any) -> Any:
         """Apply the first hidden affine map without its activation.
@@ -182,6 +154,8 @@ class SwiGLUMLP(NativeOP):
         Any
             Pre-activation with shape ``(..., 2 * mlp_layers[1])``.
         """
+        if len(self.layers) == 1:
+            raise ValueError("A hidden affine projection requires a hidden layer.")
         return self.layers[0](inputs)
 
     def call_hidden_from_affine(self, pre_activation: Any) -> Any:
@@ -198,6 +172,8 @@ class SwiGLUMLP(NativeOP):
         Any
             Final activated latent state with shape ``(..., mlp_layers[-2])``.
         """
+        if len(self.layers) == 1:
+            raise ValueError("A hidden pre-activation requires a hidden layer.")
         output = self.activation(pre_activation)
         for layer in self.layers[1:-1]:
             output = self.activation(layer(output))
@@ -207,7 +183,7 @@ class SwiGLUMLP(NativeOP):
         """Complete the MLP from the first hidden affine pre-activation.
 
         Composing this with :meth:`call_hidden_affine` reproduces
-        :meth:`call` exactly, for any number of hidden layers.
+        :meth:`call` exactly when the network has at least one hidden layer.
 
         Parameters
         ----------
@@ -249,7 +225,7 @@ class SwiGLUMLP(NativeOP):
             "@version": 1,
             "mlp_layers": self.mlp_layers.copy(),
             "output_scale": self.output_scale,
-            "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+            "precision": precision_name(self.precision),
             "trainable": self.trainable,
             "@variables": {
                 key: to_numpy_array(layer.w)
@@ -285,4 +261,4 @@ class SwiGLUMLP(NativeOP):
                     f"Invalid shape for SwiGLUMLP.{key}: "
                     f"expected {layer.w.shape}, got {matrix.shape}."
                 )
-            layer["w"] = matrix
+            layer.set_weight("w", matrix)

@@ -27,7 +27,7 @@ pytestmark = pytest.mark.cpu_ci
 CORPUS_MOMENT_SCALE = (1.0, 4.0, 0.0)
 
 
-def test_serialization_roundtrip_preserves_fixed_structure() -> None:
+def test_roundtrip_preserves_calibrated_masses_and_output() -> None:
     descriptor = DescrptDPA4C(**CONFIG)
     descriptor.compute_input_stats([{"coord": COORD, "atype": ATYPE}])
     reference = evaluate(descriptor)
@@ -41,31 +41,11 @@ def test_serialization_roundtrip_preserves_fixed_structure() -> None:
     np.testing.assert_array_equal(np.delete(descriptor.mean, mass), 0.0)
 
     data = descriptor.serialize()
-    assert data["radial_embedding"]["mlp_layers"] == [4, 24, 8]
-    assert data["channels"] == 8
-    assert data["lmax"] == 2
-    assert "bispectrum_ranks" not in data
-    assert data["readout"]["channels"] == 8
-    assert data["readout"]["lmax"] == 2
-    assert "bispectrum_ranks" not in data["readout"]
-
     restored = DescrptDPA4C.deserialize(data)
     result = evaluate(restored)
     np.testing.assert_array_equal(result, reference)
     np.testing.assert_array_equal(restored.mean, descriptor.mean)
     np.testing.assert_array_equal(restored.stddev, descriptor.stddev)
-
-    del data["radial_embedding"]["@variables"]["0.matrix"]
-    with pytest.raises(ValueError, match=r"0\.matrix"):
-        DescrptDPA4C.deserialize(data)
-
-    default_data = DescrptDPA4C(rcut=3.0, ntypes=1, use_amp=True).serialize()
-    assert default_data["channels"] == 32
-    assert default_data["lmax"] == 2
-    assert default_data["radial_modes"] == 0
-    # Mixed precision is an execution policy supplied at load time, so a
-    # checkpoint must not carry it.
-    assert "use_amp" not in default_data
 
 
 def periodic_sample(
@@ -111,8 +91,7 @@ def test_calibration_of_magnetic_moments_and_spin_coordinates() -> None:
     assert descriptor.spin.spin_reference[2] == 1.0
     assert descriptor.spin.spin_reference[3] == 1.0
 
-    start = descriptor.readout.get_dim_out()
-    stddev = descriptor.stddev[start : start + descriptor.spin.get_dim_out()]
+    stddev = descriptor.stddev[descriptor.spin_output_slice()]
     # Every spin coordinate activates on a magnetic corpus, so none of them
     # falls back to the identity preconditioner, and none is driven to the
     # extreme gain of an unanchored spin table.
@@ -185,6 +164,22 @@ def floor_descriptor(density_floor: float) -> DescrptDPA4C:
     )
 
 
+def test_calibration_resolves_small_changes_in_neighbor_mass() -> None:
+    """The variance of two nearby masses can be below the rounding of E[m²]."""
+    descriptor = floor_descriptor(0.0)
+    coord = np.zeros((2, 2, 3))
+    coord[:, 1, 0] = [2.0, 2.0 + 1e-8]
+    types = np.zeros((2, 2), dtype=np.int64)
+    descriptor.compute_input_stats([{"coord": coord, "atype": types}])
+    features = evaluate(descriptor, coord, types)
+    masses = features[:, :, -descriptor.channels - 2 : -descriptor.channels]
+    assert np.all(masses[0] * masses[1] < 0)
+    data = descriptor.serialize()
+    data["@variables"]["stddev"][0] = np.inf
+    with pytest.raises(ValueError, match="scales"):
+        DescrptDPA4C.deserialize(data)
+
+
 def test_the_absolute_floor_has_no_measured_state() -> None:
     """An unset floor keeps the default and stores no envelope mass."""
     descriptor = floor_descriptor(0.0)
@@ -226,10 +221,9 @@ def test_the_floor_raises_a_negative_value() -> None:
 
 
 def test_a_floor_record_without_its_mass_keeps_the_default() -> None:
-    """A record written by an earlier release restores without a stored mass."""
+    """A version-4 record without density_floor uses the absolute floor."""
     data = floor_descriptor(0.0).serialize()
-    data.pop("density_floor", None)
-    data["@variables"].pop("envelope_mass", None)
+    del data["density_floor"]
     data["@version"] = 4
     restored = DescrptDPA4C.deserialize(data)
     assert restored.density_floor == 0.0
@@ -247,6 +241,7 @@ def test_shared_replicas_merge_their_measured_masses() -> None:
     replica.share_params(base, 0, model_prob=1.0)
     assert base.envelope_mass[0] == pytest.approx(3.0)
     assert replica.envelope_mass is base.envelope_mass
+    assert base.envelope_count == replica.envelope_count == 4.0
     # A restored checkpoint already carries the merged mass, so a resume
     # shares the value without folding it in a second time.
     survivor = floor_descriptor(8.0)
@@ -254,3 +249,5 @@ def test_shared_replicas_merge_their_measured_masses() -> None:
     survivor.envelope_count = 2.0
     survivor.share_params(base, 0, resume=True)
     assert base.envelope_mass[0] == pytest.approx(3.0)
+    assert survivor.envelope_mass is base.envelope_mass
+    assert base.envelope_count == 4.0

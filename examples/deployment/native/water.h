@@ -21,7 +21,7 @@ static void print_result(double energy,
                          const double* virial) {
   printf("energy (eV) %.15g\n", energy);
   for (int i = 0; i < 3; ++i) {
-    printf("force[%d] (eV/A) %.15g %.15g %.15g\n", i, force[3 * i],
+    printf("force[%d] (eV/angstrom) %.15g %.15g %.15g\n", i, force[3 * i],
            force[3 * i + 1], force[3 * i + 2]);
   }
   for (int i = 0; i < 3; ++i) {

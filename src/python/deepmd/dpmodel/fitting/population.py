@@ -46,7 +46,6 @@ class PopulationFitting(InvarFitting):
         return FittingOutputDef(
             [
                 OutputVariableDef(self.var_name, [self.dim_out]),
-                *self._middle_output_def(),
             ]
         )
 

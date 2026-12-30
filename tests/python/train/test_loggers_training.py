@@ -42,7 +42,6 @@ def isolated_logging(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(logger, "propagate", logger.propagate)
     for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("KMP_WARNINGS", os.environ.get("KMP_WARNINGS", ""))
     yield
     for handler in logger.handlers:
         handler.close()
@@ -57,7 +56,7 @@ def _configure_rank(monkeypatch: pytest.MonkeyPatch, rank: int) -> None:
 
 @pytest.mark.parametrize(
     ("rank", "local_rank", "node_visible"),
-    [(0, 0, True), (1, 1, False), (2, 0, True), (2, None, False)],
+    [(0, 0, True), (1, 1, False), (2, 0, True), (2, 1, False), (2, None, False)],
 )
 @pytest.mark.usefixtures("isolated_logging")
 def test_console_scopes_before_distributed_initialization(
@@ -70,7 +69,11 @@ def test_console_scopes_before_distributed_initialization(
     _configure_rank(monkeypatch, rank)
     if local_rank is None:
         monkeypatch.delenv("LOCAL_RANK")
+    else:
+        monkeypatch.setenv("LOCAL_RANK", str(local_rank))
+    previous = os.environ.get("KMP_WARNINGS")
     set_log_handles(logging.DEBUG)
+    assert os.environ.get("KMP_WARNINGS") == previous
     logger = logging.getLogger("deepmd.data.lmdb.reader")
     logger.info("Dataset summary")
     logger.info("Compile finished", extra={"rank_scope": "all"})
@@ -202,10 +205,10 @@ def test_lmdb_scan_worker_inherits_the_rank_file(
     reader = LmdbDataReader(path, ["O", "H"], batch_size=1)
     shared_reader = LmdbDataReader(path, ["O", "H"], batch_size=1)
     try:
-        reader.add_data_requirement(
+        reader.add_data_requirements(
             [DataRequirementItem("force", 3, atomic=True, must=False)]
         )
-        reader._use_scalar_groups(True)
+        reader.use_scalar_groups(True)
         groups = collect_lmdb_sampling_groups(reader)
     finally:
         reader.close()
@@ -224,6 +227,9 @@ def test_node_summary_does_not_take_checkpoint_ownership(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
+    from deepmd.train.loss import (
+        EnergyLoss,
+    )
     from deepmd.train.progress.storage import (
         build_checkpoint_stores,
     )
@@ -236,11 +242,13 @@ def test_node_summary_does_not_take_checkpoint_ownership(
 
     _configure_rank(monkeypatch, 2)
     set_log_handles(logging.INFO)
+    data = SimpleNamespace(
+        get_epoch_batch_counts=lambda world_size: [10], sys_probs=[1.0]
+    )
     schedule = resolve_step_schedule(
         {"numb_epoch": 2},
         multi_task=False,
-        tasks={"Default": TrainingTask("Default", None, None)},
-        epoch_length=lambda _: 10,
+        tasks={"Default": TrainingTask("Default", None, EnergyLoss(1.0), data)},
         rank=2,
     )
     task_schedule = resolve_step_schedule(
@@ -248,13 +256,18 @@ def test_node_summary_does_not_take_checkpoint_ownership(
         multi_task=True,
         tasks={
             "a": TrainingTask(
-                "a", None, None, SimpleNamespace(get_model_sampling_size=lambda: 1)
+                "a",
+                None,
+                EnergyLoss(1.0),
+                SimpleNamespace(get_model_sampling_size=lambda: 1),
             ),
             "b": TrainingTask(
-                "b", None, None, SimpleNamespace(get_model_sampling_size=lambda: 2)
+                "b",
+                None,
+                EnergyLoss(1.0),
+                SimpleNamespace(get_model_sampling_size=lambda: 2),
             ),
         },
-        epoch_length=lambda _: 10,
         rank=2,
     )
     checkpoint_dir = tmp_path / "checkpoints"
@@ -312,12 +325,13 @@ def test_progress_message_appends_the_estimated_finish() -> None:
         batch=100,
         wall_time=18.41,
         eta=100,
-        current_time=datetime.datetime(
-            2026, 6, 7, 5, 21, 29, tzinfo=datetime.timezone.utc
-        ),
+        current_time=datetime.datetime.fromisoformat("2026-06-07T05:21:29"),
     )
 
-    assert message.startswith("Batch     100: total wall time = 18.41 s, eta = 0:01:40")
+    assert (
+        message
+        == "Batch     100: total wall time = 18.41 s, eta = 0:01:40 at 2026-06-07 05:23"
+    )
 
 
 def test_single_task_parameter_count_is_reported_once(
@@ -326,10 +340,12 @@ def test_single_task_parameter_count_is_reported_once(
     with caplog.at_level("INFO", logger=_LOGGER):
         log_parameter_counts({"Default": (1_500_000, 2_000_000)}, multi_task=False)
 
-    assert caplog.records[-1].message == "Model Params:  2.000 M   (Trainable: 1.500 M)"
+    assert [r.message for r in caplog.records if r.name == _LOGGER] == [
+        "Model Params:  2.000 M   (Trainable: 1.500 M)"
+    ]
 
 
-def test_multi_task_parameter_counts_are_flagged_as_approximate(
+def test_multi_task_parameter_counts_explain_shared_parameters(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     with caplog.at_level("INFO", logger=_LOGGER):
@@ -338,7 +354,8 @@ def test_multi_task_parameter_counts_are_flagged_as_approximate(
             multi_task=True,
         )
 
-    messages = [record.message for record in caplog.records]
-    assert "may include duplicates" in messages[0]
-    assert messages[1].startswith("Model Params [a]: 1.000 M")
-    assert messages[2].startswith("Model Params [b]: 0.500 M")
+    assert [r.message for r in caplog.records if r.name == _LOGGER] == [
+        "Counts are per task. Summing them can count shared parameters more than once.",
+        "Model Params [a]: 1.000 M   (Trainable: 1.000 M)",
+        "Model Params [b]: 0.500 M   (Trainable: 0.500 M)",
+    ]

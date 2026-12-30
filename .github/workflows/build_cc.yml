@@ -4,31 +4,6 @@ on:
   workflow_call:
 
 jobs:
-  lammps_headers:
-    name: Compile host styles with LAMMPS ${{ matrix.version }}
-    strategy:
-      matrix:
-        include:
-          - version: 20220623
-            ref: stable_23Jun2022
-          - version: 20261113
-            ref: 62b35e99e8898cf1c4a4ba4495c89ca9e4e48560
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
-        with:
-          repository: lammps/lammps
-          ref: ${{ matrix.ref }}
-          path: lammps-headers
-          sparse-checkout: src
-      - run: |
-          echo 'configure_file(src/integrations/lammps/deepmd_version.h.in "$ENV{RUNNER_TEMP}/deepmd_version.h" @ONLY)' > "$RUNNER_TEMP/version.cmake"
-          cmake -P "$RUNNER_TEMP/version.cmake"
-          c++ -std=c++17 -fsyntax-only -DLMPPLUGIN -DLAMMPS_VERSION_NUMBER=${{ matrix.version }} \
-            -I"$RUNNER_TEMP" -Isrc/cpp/include \
-            -Ilammps-headers/src -Ilammps-headers/src/STUBS -Ilammps-headers/src/EXTRA-FIX \
-            src/integrations/lammps/{pair_base,pair_deepmd,pair_deepspin,compute_deeptensor_atom}.cpp
   buildcc:
     name: Build C++
     runs-on: ubuntu-22.04
@@ -40,7 +15,7 @@ jobs:
       CCACHE_COMPRESS: "true"
       CCACHE_VERSION: "4.14"
       DP_VARIANT: ${{ matrix.dp_variant }}
-      LAMMPS_SOURCE_DIR: ${{ github.workspace }}/build/lammps
+      LAMMPS_SOURCE_DIR: build/lammps
     strategy:
       matrix:
         include:
@@ -64,19 +39,11 @@ jobs:
           python-version: ${{ steps.versions.outputs.PYTHON_VERSION }}
       - uses: lukka/get-cmake@latest
       - run: python -m pip install uv==${{ steps.versions.outputs.UV_VERSION }}
-      - run: tools/ci/uv_with_retry.sh pip install --system --group pin_pytorch_cpu --torch-backend cpu
-      - run: |
-          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.0-1_all.deb \
-          && sudo dpkg -i cuda-keyring_1.0-1_all.deb \
-          && sudo apt-get update \
-          && sudo apt-get -y install "cuda-cudart-dev-${TOOLKIT/./-}" "cuda-nvcc-${TOOLKIT/./-}"
-          echo "CUDA_HOME=/usr/local/cuda-$TOOLKIT" >> "$GITHUB_ENV"
-          echo "/usr/local/cuda-$TOOLKIT/bin" >> "$GITHUB_PATH"
-          "/usr/local/cuda-$TOOLKIT/bin/nvcc" --version
+      - run: tools/ci/uv_with_retry.sh pip install --system --group pin_pytorch --torch-backend cpu
+      - uses: ./.github/actions/setup-cuda-compiler
         if: matrix.dp_variant == 'cuda'
-        env:
-          DEBIAN_FRONTEND: noninteractive
-          TOOLKIT: ${{ matrix.toolkit || steps.versions.outputs.CUDA_VERSION }}
+        with:
+          version: ${{ matrix.toolkit || steps.versions.outputs.CUDA_VERSION }}
       - run: |
           echo 'deb [arch=amd64] https://repo.radeon.com/rocm/apt/6.3/ jammy main' | sudo tee /etc/apt/sources.list.d/rocm.list \
           && printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600' | sudo tee /etc/apt/preferences.d/rocm-pin-600 \
@@ -88,14 +55,17 @@ jobs:
         id: lammps-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ env.LAMMPS_SOURCE_DIR }}
-          key: lammps-source-${{ steps.versions.outputs.LAMMPS_VERSION }}-v1
-      - name: Fetch LAMMPS source
+          path: ${{ env.LAMMPS_SOURCE_DIR }}/src
+          key: lammps-plugin-source-${{ steps.versions.outputs.LAMMPS_VERSION }}-v1
+      - name: Fetch LAMMPS plugin sources
         if: steps.lammps-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          git clone --depth 1 --branch "${{ steps.versions.outputs.LAMMPS_VERSION }}" \
-            https://github.com/lammps/lammps "$LAMMPS_SOURCE_DIR"
+        uses: actions/checkout@v7
+        with:
+          repository: lammps/lammps
+          ref: ${{ steps.versions.outputs.LAMMPS_VERSION }}
+          path: ${{ env.LAMMPS_SOURCE_DIR }}
+          sparse-checkout: src
+          persist-credentials: false
       - name: Install ccache
         shell: bash
         run: |
@@ -126,7 +96,7 @@ jobs:
         env:
           CMAKE_GENERATOR: Ninja
           CMAKE_ARGS: "-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON"
-          LAMMPS_SOURCE_ROOT: ${{ env.LAMMPS_SOURCE_DIR }}
+          LAMMPS_SOURCE_ROOT: ${{ github.workspace }}/${{ env.LAMMPS_SOURCE_DIR }}
           CMAKE_C_COMPILER_LAUNCHER: ccache
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
           CMAKE_CUDA_COMPILER_LAUNCHER: ccache

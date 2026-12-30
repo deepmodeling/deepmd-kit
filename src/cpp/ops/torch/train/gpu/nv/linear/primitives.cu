@@ -26,17 +26,27 @@ __global__ void columns(Field x, Field y, int src, int dst, int width) {
   }
 }
 
-enum class Op { Add, Multiply, Scale, Sigmoid, Tanh, Silu, Gated };
+enum class Op {
+  Add,
+  Multiply,
+  Scale,
+  Sigmoid,
+  Tanh,
+  Silu,
+  LeftGate,
+  RightGate
+};
 
 template <class S, bool Reverse, Op Function>
 __global__ void pointwise(Field x, Field y, Field z, float factor) {
   for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < z.size();
        i += Index(gridDim.x) * blockDim.x) {
-    constexpr bool gated = Function == Op::Gated;
+    constexpr bool right_gate = Function == Op::RightGate;
+    constexpr bool gated = right_gate || Function == Op::LeftGate;
     const Index row = i / z.width, c = i % z.width;
-    const Index a = gated ? row * x.width + c + (factor ? z.width : 0) : i;
+    const Index a = gated ? row * x.width + c + (right_gate ? z.width : 0) : i;
     const Index b =
-        gated ? row * x.width + c + (factor ? 0 : z.width)
+        gated ? row * x.width + c + (right_gate ? 0 : z.width)
               : (y.rows == 1 ? 0 : row * y.width) + (y.width == 1 ? 0 : c);
     S u = x.get<S>(a);
     if constexpr (Reverse) {
@@ -58,8 +68,10 @@ __global__ void pointwise(Field x, Field y, Field z, float factor) {
         x.add(a, adj * (1.f - t * t));
       } else {
         if constexpr (gated) {
+          // A consumed projection shares storage with its cotangent.
+          const S value = x.get<S>(b);
           x.contribute(b, adj * silu_s(u));
-          adj *= x.get<S>(b);
+          adj *= value;
         }
         S t = sigmoid_s(u);
         const S value = adj * t * (1.f + u * (1.f - t));
@@ -156,15 +168,16 @@ Var point(Program& p, Var x, Var y = nullptr, float factor = 0.f) {
   require(!y || ((y->rows == 1 || y->rows == x->rows) &&
                  (y->width == 1 || x->width == y->width)),
           "Invalid elementwise broadcast");
-  auto z = p.result(x->rows, Function == Op::Gated ? x->width / 2 : x->width);
+  constexpr bool gated = Function == Op::LeftGate || Function == Op::RightGate;
+  auto z = p.result(x->rows, gated ? x->width / 2 : x->width);
   p.step(z, [=](Run r) {
     dispatch(r, [&](auto scalar, auto backward) {
-      if constexpr (Function == Op::Gated) {
+      if constexpr (Function == Op::LeftGate) {
         // Packet stores write one plane. A replayed intermediate also
         // needs its primal or coordinate adjoint for the next projection.
         const bool reconstruct =
             r.dual() && (backward.value ? x : z)->reconstruct;
-        if (!reconstruct && x->exclusive && factor == 0 && z->width % 8 == 0 &&
+        if (!reconstruct && x->exclusive && z->width % 8 == 0 &&
             x->precision == z->precision) {
           require(!x->full_adjoint && !z->full_adjoint,
                   "Inconsistent gated channel precision");
@@ -261,7 +274,8 @@ Var Program::sigmoid(Var x) { return point<Op::Sigmoid>(*this, x); }
 Var Program::tanh(Var x) { return point<Op::Tanh>(*this, x); }
 Var Program::silu(Var x) { return point<Op::Silu>(*this, x); }
 Var Program::swiglu(Var x, bool right_gate) {
-  return point<Op::Gated>(*this, x, nullptr, right_gate);
+  return right_gate ? point<Op::RightGate>(*this, x)
+                    : point<Op::LeftGate>(*this, x);
 }
 Var Program::scale(Var x, float factor) {
   return point<Op::Scale>(*this, x, nullptr, factor);

@@ -16,9 +16,16 @@ from unittest.mock import (
 )
 
 import pytest
+import torch
 
 from deepmd.data.progress import (
     collect_training_data_progress,
+)
+from deepmd.execution.graph import (
+    forward_graph,
+)
+from deepmd.train.batches import (
+    Batch,
 )
 from deepmd.train.run import (
     TrainStepResult,
@@ -42,14 +49,6 @@ if TYPE_CHECKING:
     )
 
 
-@pytest.fixture
-def training_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    monkeypatch.chdir(tmp_path)
-    data = tmp_path / "data"
-    _write_directory(data)
-    return _config(data, mode="directory", multitask=False)
-
-
 @pytest.mark.parametrize("average", [False, True])
 def test_skipped_display_step(
     tmp_path: Path, training_config: dict[str, Any], average: bool
@@ -65,6 +64,7 @@ def test_skipped_display_step(
         return TrainStepResult(
             task.key,
             step,
+            learning_rate=1e-3,
             train_results={"rmse": 3.0} if step == 1 else None,
             step_applied=step == 1,
         )
@@ -75,7 +75,9 @@ def test_skipped_display_step(
     with (
         patch.object(trainer, "train_step", side_effect=train_step) as steps,
         patch.object(
-            trainer, "evaluate_validation", side_effect=[{"rmse": i} for i in (1, 2, 3)]
+            trainer,
+            "evaluate_validation",
+            side_effect=[{"rmse": (i, 1.0)} for i in (1, 2, 3)],
         ),
         patch.object(trainer, "run_full_validation", side_effect=validate),
         patch.object(
@@ -108,46 +110,163 @@ def test_skipped_display_step(
 
 
 @pytest.mark.parametrize(
-    ("average", "validation_failure"), [(False, False), (True, False), (True, True)]
+    ("average", "validation_failure"),
+    [(False, None), (True, None), (True, math.inf), (True, math.nan)],
 )
-def test_display_failure_reaches_peers(
-    training_config: dict[str, Any], average: bool, validation_failure: bool
+def test_display_checks_only_observed_metrics(
+    training_config: dict[str, Any], average: bool, validation_failure: float | None
 ) -> None:
     """A skipped update exempts only its training metrics, even with silent logs."""
     training_config["training"].update(numb_steps=3, disp_freq=1, disp_avg=average)
-    notifications: list[bool] = []
-
-    def broadcast(failed: bool) -> bool:
-        notifications.append(failed)
-        return failed
-
-    failure = "Infinity detected" if validation_failure else "NaN detected"
-    for rank, message in enumerate((failure, "Rank 0 failed during training display")):
-        trainer = get_trainer(training_config)
-        trainer.is_distributed = True
-        trainer.rank = rank
-        trainer._configure_metrics()
-        trainer._broadcast_value_from_rank0 = (
-            broadcast if rank == 0 else lambda _: notifications.pop(0)
+    failure = (
+        "Infinity detected"
+        if validation_failure is not None and math.isinf(validation_failure)
+        else "NaN detected"
+    )
+    trainer = get_trainer(training_config)
+    skipped = TrainStepResult("Default", 0, 1e-3, step_applied=False)
+    if validation_failure is not None:
+        second = TrainStepResult("Default", 1, 1e-3, step_applied=False)
+        trainer.evaluate_validation = Mock(
+            side_effect=[
+                {"rmse": (0.0, 1.0)},
+                {"rmse": (validation_failure, 1.0)},
+            ]
         )
-        skipped = TrainStepResult("Default", 0, step_applied=False)
-        if validation_failure:
-            second = TrainStepResult("Default", 1, step_applied=False)
-            trainer.evaluate_validation = Mock(
-                side_effect=[{"rmse": 0.0}, {"rmse": math.inf}]
-            )
-        else:
-            second = TrainStepResult("Default", 1, train_results={"rmse": math.nan})
-        trainer.train_step = Mock(side_effect=[skipped, second])
-        with (
-            patch.object(trainer.lcurve_writer, "log_results"),
-            pytest.raises(RuntimeError, match=message),
-        ):
-            trainer.run()
-        assert trainer.train_step.call_count == 2
-        if rank:
-            assert trainer.metric_accumulator is None
-    assert not notifications
+    else:
+        second = TrainStepResult("Default", 1, 1e-3, train_results={"rmse": math.nan})
+    trainer.train_step = Mock(side_effect=[skipped, second])
+    with (
+        patch.object(trainer.lcurve_writer, "log_results"),
+        pytest.raises(RuntimeError, match=failure),
+    ):
+        trainer.run()
+    assert trainer.train_step.call_count == 2
+
+
+def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
+    tmp_path: Path,
+    training_config: dict[str, Any],
+    tensorboard_writer: Mock,
+) -> None:
+    """Sampled validation keeps real counts across missing, zero and non-finite batches."""
+    training_config["training"].update(
+        numb_steps=1,
+        disp_freq=1,
+        save_freq=0,
+        tensorboard=True,
+    )
+    training_config["training"]["validation_data"]["numb_btch"] = 2
+
+    def make_batches(trainer: Any, mode: str) -> list[Batch]:
+        raw = [trainer.get_data(is_train=False), trainer.get_data(is_train=False)]
+        task = trainer.tasks["Default"]
+        natoms = [int((batch.inputs["atype"] >= 0).sum()) for batch in raw]
+        assert all(count > 0 for count in natoms)
+        outputs: list[dict[str, torch.Tensor]] = []
+        if mode == "zero":
+            for batch in raw:
+                outputs.append(
+                    forward_graph(
+                        task.model,
+                        **batch.inputs,
+                        request=frozenset(("energy", "force")),
+                    )
+                )
+
+        batches: list[Batch] = []
+        for idx, batch in enumerate(raw):
+            labels = {
+                k: v.clone() if torch.is_tensor(v) else v
+                for k, v in batch.labels.items()
+            }
+            if mode == "missing":
+                labels["energy"] = torch.full_like(labels["energy"], math.nan)
+                labels["force"] = torch.full_like(labels["force"], math.nan)
+                labels["find_energy"] = 0.0
+                labels["find_force"] = 0.0
+            elif mode == "zero":
+                if idx == 0:
+                    labels["energy"] = outputs[idx]["energy"].detach().clone()
+                    labels["find_energy"] = 1.0
+                    labels["force"] = torch.full_like(labels["force"], math.nan)
+                    labels["find_force"] = 0.0
+                else:
+                    labels["energy"] = torch.full_like(labels["energy"], math.nan)
+                    labels["find_energy"] = 0.0
+                    labels["force"] = outputs[idx]["force"].detach().clone()
+                    labels["find_force"] = 1.0
+            elif mode == "nonfinite":
+                if idx == 0:
+                    labels["energy"] = torch.full_like(labels["energy"], math.nan)
+                    labels["force"] = torch.full_like(labels["force"], math.nan)
+                    labels["find_energy"] = 0.0
+                    labels["find_force"] = 0.0
+                else:
+                    labels["energy"] = torch.full_like(labels["energy"], math.nan)
+                    labels["find_energy"] = 1.0
+                    labels["force"] = torch.full_like(labels["force"], math.nan)
+                    labels["find_force"] = 0.0
+            batches.append(Batch(batch.inputs, labels))
+        return batches
+
+    trainer = get_trainer(training_config)
+    missing_batches = make_batches(trainer, "missing")
+    trainer.train_step = Mock(
+        return_value=TrainStepResult("Default", 0, 1e-3, step_applied=False)
+    )
+    with (
+        patch.object(trainer, "get_data", side_effect=missing_batches),
+        patch.object(trainer, "save_checkpoint"),
+    ):
+        trainer.run()
+    rows = [
+        line.split()
+        for line in (tmp_path / "lcurve.out").read_text().splitlines()
+        if not line.startswith("#")
+    ]
+    assert len(rows) == 1
+    assert all(math.isnan(float(cell)) for cell in rows[0][1:-1])
+    tensorboard_writer.add_scalar.assert_not_called()
+
+    # Mixed missing + real-zero batches retain real effective counts and log 0.0.
+    tensorboard_writer.reset_mock()
+    trainer = get_trainer(training_config)
+    try:
+        trainer.tensorboard.open(0)
+        zero_batches = make_batches(trainer, "zero")
+        n_frames_0 = zero_batches[0].inputs["atype"].shape[0]
+        n_atoms_0 = int((zero_batches[0].inputs["atype"] >= 0).sum())
+        n_atoms_1 = int((zero_batches[1].inputs["atype"] >= 0).sum())
+        trainer.wrapper.eval()
+        with patch.object(trainer, "get_data", side_effect=zero_batches):
+            stats = trainer.evaluate_validation(trainer.tasks["Default"], 0, 1e-3)
+        assert stats is not None
+        assert stats["rmse_e"] == (0.0, float(n_frames_0))
+        assert stats["rmse_f"] == (0.0, float(n_atoms_1))
+        assert stats["rmse"] == (0.0, float(n_atoms_0 + n_atoms_1))
+        written = {
+            call.args[0]: call.args[1]
+            for call in tensorboard_writer.add_scalar.call_args_list
+        }
+        assert written == {
+            "Default/validation/rmse_e": 0.0,
+            "Default/validation/rmse_f": 0.0,
+            "Default/validation/rmse": 0.0,
+        }
+    finally:
+        trainer.close()
+
+    trainer = get_trainer(training_config)
+    bad_batches = make_batches(trainer, "nonfinite")
+    trainer.train_step = Mock(
+        return_value=TrainStepResult("Default", 0, 1e-3, step_applied=False)
+    )
+    with (
+        patch.object(trainer, "get_data", side_effect=bad_batches),
+        pytest.raises(RuntimeError, match="NaN detected at batch 1: validation RMSE"),
+    ):
+        trainer.run()
 
 
 def test_progress_after_losses_and_final_checkpoint(
@@ -172,17 +291,29 @@ def test_progress_after_losses_and_final_checkpoint(
     assert any(message.startswith("average training time:") for message in messages)
 
 
+def test_reader_closed_when_validation_setup_fails(training_config: dict) -> None:
+    reader = Mock()
+    with (
+        patch(
+            "deepmd.data.sources.get_data",
+            side_effect=[reader, OSError("reader failed")],
+        ),
+        pytest.raises(OSError, match="reader failed"),
+    ):
+        get_trainer(training_config, compute_neighbor_stats=False)
+    reader.close.assert_called_once_with()
+
+
 def test_teardown_when_learning_curve_open_fails(
-    tmp_path: Path, training_config: dict[str, Any]
+    tmp_path: Path, training_config: dict[str, Any], tensorboard_writer: Mock
 ) -> None:
     training_config["training"]["disp_file"] = str(tmp_path / "missing" / "curve.out")
+    training_config["training"]["tensorboard"] = True
     trainer = get_trainer(training_config)
-    with (
-        patch.object(trainer, "on_train_end", wraps=trainer.on_train_end) as close,
-        pytest.raises(FileNotFoundError),
-    ):
+    with pytest.raises(FileNotFoundError):
         trainer.run()
-    close.assert_called_once_with()
+    tensorboard_writer.close.assert_called_once_with()
+    assert trainer.tensorboard.writer is None
 
 
 @pytest.mark.parametrize("average", [False, True])
@@ -205,4 +336,4 @@ def test_multitask_display_preserves_shared_training_stream(
         assert math.isnan(train["second"]["rmse"])
         assert all(math.isfinite(values["rmse"]) for values in valid.values())
     finally:
-        trainer._close_data_systems()
+        trainer.close()

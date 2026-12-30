@@ -4,6 +4,7 @@ from typing import (
     ClassVar,
 )
 
+import numpy as np
 from dargs import (
     Argument,
 )
@@ -16,9 +17,11 @@ from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4DP
 from ....support.descriptor_parity import (
     DescriptorTest,
 )
+from ....support.parameterized import (
+    parameterized_cases,
+)
 from ....support.serialization import (
     INSTALLED_TORCH,
-    parameterized_cases,
 )
 
 if INSTALLED_TORCH:
@@ -28,7 +31,7 @@ else:
 
 
 @parameterized_cases(
-    ({},),
+    ({"sel": 1},),
     ({"basis_type": "gaussian", "s2_activation": [False, False]},),
     ({"basis_type": "gaussian/fix", "so3_readout": "glu"},),
     ({"precision": "float32", "grid_branch": [0, 0, 0], "basis_type": "gaussian"},),
@@ -43,6 +46,14 @@ class TestDPA4(DescriptorTest, unittest.TestCase):
         *descrpt_se_zm_args(),
         Argument("ntypes", int, optional=False),
     ]
+
+    def pass_data_to_cls(self, cls: type, data: dict) -> DescrptDPA4DP:
+        model = cls(**data)
+        # The environment projection starts at zero. Activate it to distinguish
+        # a complete neighborhood from a single nearest neighbor.
+        weight = model.env_seed_embedding.output_proj.w
+        weight[...] = np.random.default_rng(17).normal(0, 0.05, size=weight.shape)
+        return model
 
     @property
     def data(self) -> dict:
@@ -59,7 +70,6 @@ class TestDPA4(DescriptorTest, unittest.TestCase):
             "grid_branch": [1, 1, 1],
             "s2_activation": [False, True],
             "random_gamma": False,
-            "use_amp": False,
             "precision": "float64",
             "trainable": False,
             "seed": 20251208,

@@ -8,6 +8,30 @@
 
 namespace deepmd::long_range {
 
+// A resident scalar head projects the frame once. With the projection
+// Jacobian saved, each local fitting run can overwrite its input rows.
+// Every domain participates in the solve, including empty domains.
+template <class Fit>
+void evaluate_frame(const FeatureReadout& response,
+                    long owned,
+                    long run,
+                    bool gradients,
+                    const Fit& fit,
+                    float* rows,
+                    long stride) {
+  response.project({0, owned, rows, stride});
+  const auto local = [&] {
+    for (long first = 0; first < owned; first += run) {
+      auto* tile = rows + first * stride;
+      fit(first, std::min(run, owned - first), tile, tile);
+    }
+  };
+  response.solve(std::cref(local));
+  if (gradients) {
+    response.accumulate({0, owned, nullptr, stride}, {0, owned, rows, stride});
+  }
+}
+
 // A scalar head with a saved Jacobian can retire the descriptor in place.
 // A head that needs the original features projects all owners first and
 // replays the final block one tile at a time after the solve.
@@ -39,6 +63,9 @@ class ReadoutTiles {
   // participates in one solve, including a domain without owned rows.
   template <class Sweep>
   void evaluate(const Sweep& sweep) const {
+    TORCH_CHECK(!resident_,
+                "A resident readout requires the frame buffer and fitting "
+                "function in evaluate().");
     if (response_ && gradients_ && owned_ > run_) {
       sweep(Pass::Project);
       response_->solve({});
@@ -63,26 +90,8 @@ class ReadoutTiles {
       return;
     }
     sweep(Pass::Project);
-    evaluate_frame(fit, rows, stride);
+    evaluate_frame(*response_, owned_, run_, gradients_, fit, rows, stride);
     sweep(Pass::Pullback);
-  }
-
-  // A scalar projection accepts the complete descriptor at once. The
-  // fitting can overwrite it after the projection has saved its Jacobian.
-  template <class Fit>
-  void evaluate_frame(const Fit& fit, float* rows, long stride) const {
-    response_->project({0, owned_, rows, stride});
-    const auto local = [&] {
-      for (long first = 0; first < owned_; first += run_) {
-        auto* tile = rows + first * stride;
-        fit(first, std::min(run_, owned_ - first), tile, tile);
-      }
-    };
-    response_->solve(std::cref(local));
-    if (gradients_) {
-      response_->accumulate({0, owned_, nullptr, stride},
-                            {0, owned_, rows, stride});
-    }
   }
 
   // A replay supplies a fresh feature tile to the pullback, never another

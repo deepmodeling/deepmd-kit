@@ -1,4 +1,4 @@
-name: Build and upload to PyPI
+name: Build Python distributions
 
 on:
   workflow_call:
@@ -20,6 +20,7 @@ jobs:
             platform_id: manylinux_x86_64
             dp_variant: cuda
             cuda_version: "12.8"
+            test_only: true
           # macos-arm64
           - os: macos-15
             platform_id: macosx_arm64
@@ -28,9 +29,7 @@ jobs:
           - os: windows-2022
             platform_id: win_amd64
             dp_variant: cpu
-          # Exercise the minimum supported Python version on Linux AArch64.
           - os: ubuntu-24.04-arm
-            python: 310
             platform_id: manylinux_aarch64
             dp_variant: cpu
     steps:
@@ -62,19 +61,20 @@ jobs:
         env:
           CIBW_BUILD_VERBOSITY: 1
           CIBW_ARCHS: all
-          CIBW_BUILD: cp${{ matrix.python || steps.versions.outputs.abi }}-${{ matrix.platform_id }}
+          CIBW_BUILD: cp${{ steps.versions.outputs.abi }}-${{ matrix.platform_id }}
           DP_VARIANT: ${{ matrix.dp_variant }}
-          DP_LAMMPS_VERSION: ${{ runner.os != 'Windows' && steps.versions.outputs.LAMMPS_VERSION || '' }}
+          DP_LAMMPS_VERSION: ${{ runner.os != 'Windows' && steps.versions.outputs.LAMMPS_WHEEL_VERSION || '' }}
           CUDA_VERSION: ${{ matrix.dp_variant == 'cuda' && (matrix.cuda_version || steps.versions.outputs.CUDA_VERSION) || '' }}
           CIBW_BUILD_FRONTEND: "build[uv]"
           # uv defaults to 50 concurrent downloads, which can exhaust the
           # macOS runner's socket buffers while installing wheel test extras.
           UV_CONCURRENT_DOWNLOADS: ${{ startsWith(matrix.platform_id, 'macosx_') && '8' || '50' }}
       - uses: actions/upload-artifact@v7
-        if: matrix.cuda_version == null
+        if: ${{ !matrix.test_only }}
         with:
-          name: cibw-cp${{ matrix.python || steps.versions.outputs.abi }}-${{ matrix.platform_id }}-${{ matrix.dp_variant }}
+          name: cibw-cp${{ steps.versions.outputs.abi }}-${{ matrix.platform_id }}-${{ matrix.dp_variant }}
           path: ./wheelhouse/*.whl
+          if-no-files-found: error
   build_sdist:
     name: Build source distribution
     outputs:
@@ -99,69 +99,7 @@ jobs:
         with:
           name: cibw-sdist
           path: dist/*.tar.gz
-
-  upload_pypi:
-    needs: [build_wheels, build_sdist]
-    runs-on: ubuntu-latest
-    permissions:
-      # IMPORTANT: this permission is mandatory for trusted publishing
-      id-token: write
-    if: github.event_name == 'push' && startsWith(github.event.ref, 'refs/tags/v')
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: cibw-*
-          path: dist
-          merge-multiple: true
-      - uses: pypa/gh-action-pypi-publish@release/v1
-
-  build_docker:
-    # use the already built wheels to build docker
-    needs: [build_wheels]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Free Disk Space (Ubuntu)
-        uses: insightsengineering/disk-space-reclaimer@v1
-        with:
-          tools-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          swap-storage: true
-          docker-images: true
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          path: build/docker/dist
-          pattern: cibw-*-manylinux_x86_64-cuda
-          merge-multiple: true
-      - run: cat tools/build/versions.env >> "$GITHUB_ENV"
-      - name: Log in to the Container registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata (tags, labels) for Docker
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ghcr.io/deepmodeling/deepmd-kit
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v7
-        with:
-          context: build/docker
-          file: tools/release/docker/Dockerfile
-          push: ${{ github.repository_owner == 'deepmodeling' && github.event_name == 'push' && github.actor != 'dependabot[bot]' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            CUDA_VERSION=${{ env.CUDA_VERSION }}
-            PYTHON_VERSION=${{ env.PYTHON_VERSION }}
-            UV_VERSION=${{ env.UV_VERSION }}
+          if-no-files-found: error
 
   build_pypi_index:
     needs: [build_wheels, build_sdist]
@@ -179,22 +117,8 @@ jobs:
       - run: pip install dumb-pypi
       - run: |
           ls dist/packages > package_list.txt
-          dumb-pypi --output-dir dist --packages-url ../../packages --package-list package_list.txt --title "DeePMD-kit Developed Packages"
+          dumb-pypi --output-dir dist --packages-url ../../packages --package-list package_list.txt --title "DeePMD-kit Development Builds"
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
         with:
           path: dist
-  deploy_pypi_index:
-    needs: build_pypi_index
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository_owner == 'deepmodeling'
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v5

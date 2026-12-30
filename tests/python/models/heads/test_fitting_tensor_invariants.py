@@ -7,7 +7,7 @@ from ...support.fitting_cases import (
     FittingTest,
     fitting_cases,
 )
-from ...support.serialization import (
+from ...support.parameterized import (
     parameterized,
 )
 from ...support.torch_module import (

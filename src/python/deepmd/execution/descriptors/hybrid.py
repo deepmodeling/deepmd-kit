@@ -28,14 +28,12 @@ class DescrptHybrid(DescriptorModule, DescrptHybridDP):
         model_prob: float | None = 1.0,
         resume: bool = False,
     ) -> None:
-        """Share parameters with base_class for multi-task training.
-
-        Level 0: share all sub-descriptors.
-        """
-        assert self.__class__ == base_class.__class__, (
-            "Only descriptors of the same type can share params!"
-        )
+        """Share all child parameters in descriptor order."""
+        if type(self) is not type(base_class):
+            raise TypeError("Only descriptors of the same type can share parameters.")
         if shared_level != 0:
-            raise NotImplementedError
+            raise NotImplementedError(
+                f"Hybrid descriptors support only shared_level=0, got {shared_level}."
+            )
         for child, base in zip(self.descrpt_list, base_class.descrpt_list, strict=True):
             child.share_params(base, shared_level, model_prob=model_prob, resume=resume)

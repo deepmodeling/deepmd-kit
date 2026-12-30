@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for train_test_split() and cross_validate()."""
+"""Group assignment, held-out errors and label aggregation in cross-validation."""
 
 import json
-import os
-import tempfile
+from dataclasses import (
+    dataclass,
+)
 from pathlib import (
     Path,
 )
@@ -11,10 +12,11 @@ from pathlib import (
 import numpy as np
 import pytest
 
+from dpa_adapt import (
+    DPAFineTuner,
+)
 from dpa_adapt.cv import (
-    _build_fold_groups,
-    _extract_formula,
-    _formula_to_group,
+    _fold_reader,
     cross_validate,
     train_test_split,
 )
@@ -22,302 +24,140 @@ from dpa_adapt.data.loader import (
     load_data,
 )
 
-
-def _write_system(
-    root: str,
-    natoms: int = 2,
-    nframes: int = 3,
-    label_key: str = "energy",
-    elements: list[str] | None = None,
-):
-    """Create a deepmd/npy system dir, load it, return dpdata.System."""
-    if elements is None:
-        elements = ["H", "O"]
-    root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
-    n_atoms = len(elements)
-    (root / "type.raw").write_text(
-        "\n".join(str(i % n_atoms) for i in range(natoms)) + "\n"
-    )
-    (root / "type_map.raw").write_text("\n".join(elements) + "\n")
-    sdir = root / "set.000"
-    sdir.mkdir(exist_ok=True)
-    np.save(sdir / "coord.npy", np.zeros((nframes, natoms * 3)))
-    np.save(sdir / "box.npy", np.tile(np.eye(3).ravel(), (nframes, 1)))
-    np.save(sdir / f"{label_key}.npy", np.ones((nframes, 1)))
-    return load_data(str(root))[0]
-
-
-def _write_oer_tree(
-    tmpdir: str, formulas: list[str], nsets: int = 3, label_key: str = "energy"
-) -> list:
-    """Create an OER-style tree and return loaded dpdata.System objects."""
-    systems = []
-    for formula in formulas:
-        for s in range(1, nsets + 1):
-            sysdir = Path(tmpdir) / f"set_{s:02d}" / formula / "353"
-            sys = _write_system(str(sysdir), natoms=10, nframes=3, label_key=label_key)
-            systems.append(sys)
-    return sorted(systems, key=lambda s: s._dpa_source)
+from .systems import (
+    write_system,
+)
 
 
 def _make_manifest(
-    formula_parts: list[list[str]], test: list[str], tag: str = "ni"
+    tmp_path: Path, parts: list[list[str]], test: tuple[str, ...] = ()
 ) -> str:
-    m = {
-        "meta": {"mode": "stratified", "k": len(formula_parts), "seed": 123},
-        "co": {"test": [], "parts": []},
-        tag: {"test": test, "parts": formula_parts},
-    }
-    fd, path = tempfile.mkstemp(suffix=".json")
-    os.close(fd)
-    Path(path).write_text(json.dumps(m))
-    return path
-
-
-class TestExtractFormula:
-    def test_oer_path_from_dpa_source(self, tmp_path):
-        sys = _write_system(str(tmp_path / "set_01" / "Ni0.5Fe0.5O2H1" / "353"))
-        assert "Ni0.5Fe0.5O2H1" in _extract_formula(sys)
-
-    def test_formula_to_group(self, tmp_path):
-        s1 = _write_system(str(tmp_path / "set_01" / "A" / "1"))
-        s2 = _write_system(str(tmp_path / "set_02" / "A" / "1"))
-        s3 = _write_system(str(tmp_path / "set_01" / "B" / "1"))
-        groups = _formula_to_group([s1, s2, s3])
-        assert groups == ["A", "A", "B"]
-
-
-class TestBuildFoldGroups:
-    @pytest.mark.parametrize("other", ["test", "fold"])
-    def test_overlapping_formulas(self, tmp_path, other):
-        manifest = tmp_path / "split.json"
-        manifest.write_text(
-            json.dumps(
-                {
-                    "co": {"parts": [["A"], ["B"]]},
-                    "ni": {"test": ["A"]}
-                    if other == "test"
-                    else {"parts": [[], ["A"]]},
-                }
-            )
-        )
-        with pytest.raises(ValueError, match=r"multiple splits.*A"):
-            _build_fold_groups(str(manifest))
-
-    def test_three_folds(self):
-        parts = [["A", "B"], ["C", "D"], ["E"]]
-        path = _make_manifest(parts, test=["F"])
-        folds, test = _build_fold_groups(path)
-        assert len(folds) == 3
-        assert folds[0] == {"A", "B"}
-        assert test == {"F"}
-
-
-class TestTrainTestSplit:
-    def test_empty(self):
-        with pytest.raises(ValueError, match="one system"):
-            train_test_split([], group_by="formula")
-
-    @pytest.fixture(autouse=True)
-    def setup(self, tmp_path):
-        self.tmp = tmp_path
-        formulas = [f"Comp{i}" for i in range(10)]
-        self.systems = _write_oer_tree(
-            str(tmp_path), formulas, nsets=2, label_key="energy"
-        )
-
-    @pytest.mark.parametrize("missing", [True, False])
-    def test_manifest_requires_present_groups(self, tmp_path, missing):
-        formulas = _formula_to_group(self.systems)
-        parts = [["absent"], formulas] if missing else [formulas]
-        path = tmp_path / "manifest.json"
-        path.write_text(json.dumps({"ni": {"parts": parts}}))
-        with pytest.raises(ValueError, match="training and validation"):
-            train_test_split(self.systems, manifest=str(path))
-        with pytest.raises(ValueError, match="training and validation"):
-            cross_validate(object(), self.systems, manifest=str(path))
-
-    def test_manifest_split(self):
-        parts = [
-            ["Comp0", "Comp1"],
-            ["Comp2", "Comp3"],
-            ["Comp4", "Comp5"],
-            ["Comp6", "Comp7"],
-            ["Comp8"],
-        ]
-        mpath = _make_manifest(parts, test=["Comp9"])
-        train, valid, test = train_test_split(self.systems, manifest=mpath)
-        assert len(train) == 16, f"got {len(train)}"
-        assert len(valid) == 2
-        assert len(test) == 2
-        t = set(_formula_to_group(train))
-        v = set(_formula_to_group(valid))
-        e = set(_formula_to_group(test))
-        assert len(t & v) == 0
-        assert len(t & e) == 0
-        assert "Comp9" in e
-        assert "Comp8" in v
-
-    def test_group_by_formula(self):
-        train, valid, test = train_test_split(
-            self.systems,
-            group_by="formula",
-            test_size=0.1,
-            valid_size=0.2,
-            seed=42,
-        )
-        t = set(_formula_to_group(train))
-        v = set(_formula_to_group(valid))
-        e = set(_formula_to_group(test))
-        assert len(t & v) == 0
-        assert len(t & e) == 0
-        assert len(v & e) == 0
-
-    def test_group_by_explicit_list(self):
-        groups = _formula_to_group(self.systems)
-        train, valid, test = train_test_split(
-            self.systems,
-            group_by=groups,
-            test_size=0.1,
-            valid_size=0.1,
-            seed=42,
-        )
-        t = set(_formula_to_group(train))
-        v = set(_formula_to_group(valid))
-        assert len(t & v) == 0
-
-    def test_no_training_groups(self):
-        with pytest.raises(ValueError, match="no training groups"):
-            train_test_split(self.systems[:2], group_by=["a", "b"])
-
-    @pytest.mark.parametrize("key", ["test_size", "valid_size"])
-    def test_invalid_size(self, key: str) -> None:
-        for size in (-0.1, 1, float("nan")):
-            with pytest.raises(ValueError, match="test_size"):
-                train_test_split(self.systems, group_by="formula", **{key: size})
-
-    def test_no_group_by_raises(self):
-        with pytest.raises(ValueError, match="Either manifest"):
-            train_test_split(self.systems)
-
-
-class TestCrossValidate:
-    @pytest.fixture(autouse=True)
-    def setup(self, tmp_path):
-        self.tmp = tmp_path
-        formulas = [f"Comp{i}" for i in range(5)]
-        self.systems = _write_oer_tree(
-            str(tmp_path), formulas, nsets=2, label_key="energy"
-        )
-
-    def test_expensive_cv_guard(self):
-        class FakeModel:
-            strategy = "finetune"
-            pretrained = None
-            model_branch = None
-            pooling = "mean"
-
-        with pytest.raises(ValueError, match="allow_expensive_cv"):
-            cross_validate(
-                FakeModel(),
-                self.systems,
-                label_key="energy",
-                cv=3,
-                group_by="formula",
-            )
-
-    @pytest.mark.parametrize("cv", [3, "holdout"])
-    def test_too_few_groups(self, cv):
-        with pytest.raises(ValueError, match="at least"):
-            cross_validate(
-                object(),
-                self.systems,
-                label_key="energy",
-                cv=cv,
-                group_by=[
-                    "same" if cv == "holdout" else str(i % 2)
-                    for i in range(len(self.systems))
-                ],
-            )
-
-    def test_invalid_granularity(self):
-        class FakeModel:
-            strategy = "frozen_sklearn"
-            pretrained = None
-            model_branch = None
-            pooling = "mean"
-
-        with pytest.raises(ValueError, match="granularity"):
-            cross_validate(
-                FakeModel(),
-                self.systems,
-                label_key="energy",
-                cv=5,
-                group_by="formula",
-                granularity="invalid",
-            )
-
-    def test_invalid_cv_value(self):
-        class FakeModel:
-            strategy = "frozen_sklearn"
-            pretrained = None
-            model_branch = None
-            pooling = "mean"
-
-        with pytest.raises(ValueError, match="cv must be"):
-            cross_validate(
-                FakeModel(),
-                self.systems,
-                label_key="energy",
-                cv=1,
-                group_by="formula",
-            )
-
-
-class TestStandardScalerConsistency:
-    def test_same_predictions_on_same_data(self):
-        from sklearn.linear_model import (
-            Ridge,
-        )
-        from sklearn.pipeline import (
-            make_pipeline,
-        )
-        from sklearn.preprocessing import (
-            StandardScaler,
-        )
-
-        from dpa_adapt.predictor import (
-            build_regressor,
-        )
-
-        rng = np.random.default_rng(42)
-        X = rng.normal(size=(100, 32))
-        y = rng.normal(size=(100,))
-
-        head1 = build_regressor("ridge", seed=42)
-        head1.fit(X, y)
-        pred1 = head1.predict(X)
-
-        head2 = make_pipeline(StandardScaler(), Ridge(alpha=1.0, random_state=42))
-        head2.fit(X, y)
-        pred2 = head2.predict(X)
-
-        np.testing.assert_array_almost_equal(pred1, pred2)
+    manifest = tmp_path / "split.json"
+    manifest.write_text(json.dumps({"ni": {"parts": parts, "test": test}}))
+    return str(manifest)
 
 
 @pytest.fixture
-def fold_model(monkeypatch, tmp_path):
-    from types import (
-        SimpleNamespace,
-    )
+def oer_paths(tmp_path: Path) -> list[Path]:
+    """Two sets of the same three formulas, ordered by set and then formula."""
+    return [
+        write_system(tmp_path / batch / formula / "353")
+        for batch in ("set_01", "set_02")
+        for formula in ("A", "B", "Ni0.5Fe0.5O2H1")
+    ]
 
-    model = SimpleNamespace(
-        pretrained="model", model_branch=None, pooling="mean", cached=[]
+
+@pytest.mark.parametrize("other", ["test", "fold"])
+def test_overlapping_formulas(tmp_path: Path, other: str) -> None:
+    manifest = tmp_path / "split.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "co": {"parts": [["A"], ["B"]]},
+                "ni": {"test": ["A"]} if other == "test" else {"parts": [[], ["A"]]},
+            }
+        )
     )
+    with pytest.raises(ValueError, match=r"multiple splits.*A"):
+        train_test_split([object()], manifest=str(manifest))
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_manifest_requires_present_groups(tmp_path: Path, missing: bool) -> None:
+    systems = load_data(write_system(tmp_path / "A" / "353"))
+    parts = [["absent"], ["A"]] if missing else [["A"]]
+    manifest = _make_manifest(tmp_path, parts)
+    with pytest.raises(ValueError, match="training and validation"):
+        train_test_split(systems, manifest=manifest)
+    with pytest.raises(ValueError, match="training and validation"):
+        cross_validate(DPAFineTuner("model.pt"), systems, manifest=manifest)
+
+
+def test_manifest_split(tmp_path: Path, oer_paths: list[Path]) -> None:
+    systems = load_data(oer_paths)
+    manifest = _make_manifest(tmp_path, [["A"], ["B"]], test=("Ni0.5Fe0.5O2H1",))
+    splits = train_test_split(systems, manifest=manifest)
+    assert [list(map(id, split)) for split in splits] == [
+        list(map(id, systems[index::3])) for index in range(3)
+    ]
+
+
+def test_group_by_formula(oer_paths: list[Path]) -> None:
+    systems = load_data(oer_paths)
+    formulas = {
+        id(system): path.parent.name
+        for system, path in zip(systems, oer_paths, strict=True)
+    }
+    splits = train_test_split(systems, group_by="formula")
+    assert {id(system) for split in splits for system in split} == set(formulas)
+    for split in splits:
+        assert len(split) == 2
+        assert len({formulas[id(system)] for system in split}) == 1
+
+
+def test_group_by_explicit_list(oer_paths: list[Path]) -> None:
+    systems = load_data(oer_paths)
+    a1, b1, c1, a2, b2, c2 = systems
+    groups = ["x", "y", "z", "z", "x", "y"]
+    splits = train_test_split(systems, group_by=groups)
+    assert [len(split) for split in splits] == [2, 2, 2]
+    assert {frozenset(map(id, split)) for split in splits} == {
+        frozenset(map(id, pair)) for pair in [(a1, b2), (b1, c2), (c1, a2)]
+    }
+
+
+def test_split_requires_systems_and_groups() -> None:
+    with pytest.raises(ValueError, match="one system"):
+        train_test_split([], group_by="formula")
+    with pytest.raises(ValueError, match="Either manifest"):
+        train_test_split([object()])
+    with pytest.raises(ValueError, match="no training groups"):
+        train_test_split([object(), object()], group_by=["a", "b"])
+
+
+@pytest.mark.parametrize("key", ["test_size", "valid_size"])
+def test_invalid_size(key: str) -> None:
+    for size in (-0.1, 1, float("nan")):
+        with pytest.raises(ValueError, match=key):
+            train_test_split([1, 2, 3], group_by=["a", "b", "c"], **{key: size})
+
+
+def test_neural_strategy_unsupported() -> None:
+    model = DPAFineTuner("model.pt", strategy="finetune")
+    with pytest.raises(ValueError, match="supports only frozen_sklearn"):
+        cross_validate(model, [1, 2], group_by=None, cv=2)
+
+
+@pytest.mark.parametrize(("cv", "groups"), [(3, ["a", "b"]), ("holdout", ["a"])])
+def test_too_few_groups(cv: str | int, groups: list[str]) -> None:
+    with pytest.raises(ValueError, match="at least"):
+        cross_validate(DPAFineTuner("model.pt"), groups, group_by=groups, cv=cv)
+
+
+def test_invalid_cv_options() -> None:
+    model = DPAFineTuner("model.pt")
+    with pytest.raises(ValueError, match="granularity"):
+        cross_validate(model, [1, 2], group_by=None, cv=2, granularity="invalid")
+    with pytest.raises(ValueError, match="cv must be"):
+        cross_validate(model, [1, 2], group_by=None, cv=1)
+
+
+@dataclass
+class _FeatureSystem:
+    """A labeled system with known features and a physical frame count."""
+
+    features: np.ndarray
+    data: dict[str, np.ndarray]
+
+    def __len__(self) -> int:
+        return len(self.features)
+
+
+@pytest.fixture
+def fold_model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> DPAFineTuner:
+    """Supply known features while exercising the tuner's actual regression pipeline."""
 
     def cache(systems: list, **kwargs: object) -> list[Path]:
-        model.cached.extend(systems)
         paths = []
         for index, system in enumerate(systems):
             path = tmp_path / f"features_{index}.npy"
@@ -326,62 +166,125 @@ def fold_model(monkeypatch, tmp_path):
         return paths
 
     monkeypatch.setattr("dpa_adapt.descriptors.cache_descriptors", cache)
-    return model
+    return DPAFineTuner("model.pt", predictor="ridge")
 
 
-class TestManifestCV:
-    @pytest.mark.parametrize(
-        ("granularity", "expected"), [("frame", [6, 3, 0]), ("composition", [3, 3, 0])]
+def test_repeated_systems(fold_model: DPAFineTuner, tmp_path: Path) -> None:
+    roots = [
+        write_system(tmp_path / name, energy=np.full(3, value))
+        for name, value in (("a", 0.0), ("b", 2.0))
+    ]
+    systems = load_data(roots * 2)
+    for system in systems:
+        system.features = np.ones((3, 1))
+    result = cross_validate(fold_model, systems, group_by=None, cv=2)
+    assert result["n_independent"] == 2
+    np.testing.assert_array_equal(result["test_mae"], [2, 2])
+    with pytest.raises(ValueError, match="conflicting groups"):
+        train_test_split(systems, group_by=list("abcd"))
+
+
+def test_scaling_uses_only_training_groups(fold_model: DPAFineTuner) -> None:
+    from sklearn.linear_model import (
+        Ridge,
     )
-    @pytest.mark.parametrize("label_key", ["energy", "bandgap"])
-    def test_manifest_folds(
-        self, tmp_path, granularity, expected, fold_model, label_key
-    ):
-        systems = _write_oer_tree(str(tmp_path), ["A", "B", "C", "D"], nsets=2)
-        manifest = _make_manifest([["A"], ["B"], ["C"]], test=["D"])
-        for system, value in zip(systems, [0, 2, 4, 0, 12, 2, 4, 0], strict=True):
-            system.features = np.arange(6).reshape(3, 2)
-            system.data["energies"] = np.full(3, value)
-            np.save(
-                Path(system._dpa_source) / "set.000" / "bandgap.npy",
-                system.data["energies"],
+    from sklearn.preprocessing import (
+        StandardScaler,
+    )
+
+    features = np.array([1, 2, 3, 10, 20, 30, 100, 200, 300], dtype=float)[:, None]
+    labels = 2 * features[:, 0] + 3
+    names = ["A", "B", "C"]
+    groups = np.repeat(names, 3)
+    systems = [
+        _FeatureSystem(
+            features=features[groups == group],
+            data={"energies": labels[groups == group]},
+        )
+        for group in names
+    ]
+    scores = cross_validate(fold_model, systems, group_by=names, cv=3)
+    for group, score in zip(names, scores["test_mae"], strict=True):
+        valid = groups == group
+        train = ~valid
+        errors = []
+        for population in (features[train], features):
+            scaled = StandardScaler().fit(population).transform(features)
+            regressor = Ridge(alpha=1.0).fit(scaled[train], labels[train])
+            predicted = regressor.predict(scaled[valid])
+            errors.append(np.mean(np.abs(predicted - labels[valid])))
+        expected, leaked = errors
+        assert not np.isclose(expected, leaked)
+        assert score == pytest.approx(expected, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("granularity", "expected", "label_key", "scale"),
+    [("frame", [6, 3, 0], "energy", 1), ("composition", [3, 3, 0], "bandgap", 2)],
+)
+def test_manifest_folds(
+    tmp_path: Path,
+    granularity: str,
+    expected: list[int],
+    fold_model: DPAFineTuner,
+    label_key: str,
+    scale: int,
+) -> None:
+    manifest = _make_manifest(tmp_path, [["A"], ["B"], ["C"]], test=("D",))
+    systems = []
+    for index, values in enumerate(((0, 2, 4), (12, 2, 4))):
+        for formula, value in zip("ABC", values, strict=True):
+            energy = np.full(3, value, dtype=float)
+            root = write_system(
+                tmp_path / str(index) / formula / "353",
+                energy=energy,
+                bandgap=2 * energy,
             )
-        model = fold_model
-        result = cross_validate(
-            model,
+            (system,) = load_data(root)
+            system.features = np.arange(6).reshape(3, 2)
+            systems.append(system)
+
+    # Held-out and unlisted systems have neither features nor labels for CV.
+    systems.extend(
+        load_data([write_system(tmp_path / name / "353") for name in ("D", "E")])
+    )
+    result = cross_validate(
+        fold_model,
+        systems,
+        label_key=label_key,
+        manifest=manifest,
+        cv=1,  # The manifest supplies all validation folds.
+        min_groups_warn=4,
+        granularity=granularity,
+    )
+    assert result["n_independent"] == 3
+    assert any("Only 3 groups." in warning for warning in result["warnings"])
+    np.testing.assert_allclose(
+        result["test_mae"], scale * np.array(expected), atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("granularity", ["frame", "composition"])
+def test_non_scalar_labels(fold_model: DPAFineTuner, granularity: str) -> None:
+    systems = [
+        _FeatureSystem(features=np.ones((3, 2)), data={"forces": np.zeros((3, 2, 3))})
+        for _ in range(2)
+    ]
+    with pytest.raises(ValueError, match="one scalar per frame"):
+        cross_validate(
+            fold_model,
             systems,
-            label_key=label_key,
-            manifest=manifest,
-            min_groups_warn=4,
+            label_key="force",
+            group_by=None,
+            cv=2,
             granularity=granularity,
         )
-        assert sorted(_formula_to_group(model.cached)) == ["A", "A", "B", "B", "C", "C"]
-        assert result["n_independent"] == 3
-        assert any("Only 3 independent" in warning for warning in result["warnings"])
-        np.testing.assert_allclose(result["test_mae"], expected, atol=1e-12)
-
-        for system in systems:
-            system.data["forces"] = np.zeros((3, 10, 3))
-        with pytest.raises(ValueError, match="one scalar per frame"):
-            cross_validate(
-                model,
-                systems,
-                label_key="force",
-                manifest=manifest,
-                granularity=granularity,
-            )
 
 
 @pytest.mark.parametrize("sizes", [(4,), (3, 1)])
-def test_composition_pooling_weights_frames(fold_model, sizes):
-    from types import (
-        SimpleNamespace,
-    )
-
-    from dpa_adapt.cv import (
-        _fold_reader,
-    )
-
+def test_composition_pooling_weights_frames(
+    fold_model: DPAFineTuner, sizes: tuple[int, ...]
+) -> None:
     labels = np.array([0, 0, 0, 12])
     descriptors = np.array([[1, 2], [2, 3], [3, 4], [10, 15]])
     systems = []
@@ -389,90 +292,28 @@ def test_composition_pooling_weights_frames(fold_model, sizes):
     for size in sizes:
         rows = slice(start, start + size)
         systems.append(
-            SimpleNamespace(data={"energies": labels[rows]}, features=descriptors[rows])
+            _FeatureSystem(data={"energies": labels[rows]}, features=descriptors[rows])
         )
         start += size
-    model = fold_model
-    read = _fold_reader(systems, ["A"] * len(systems), "energy", "composition", model)
+    read = _fold_reader(
+        systems, ["A"] * len(systems), "energy", "composition", fold_model
+    )
     features, targets = read({"A"})
     np.testing.assert_allclose(features, [[4, 6]])
     np.testing.assert_allclose(targets, [3])
 
 
-def test_half_precision_labels(tmp_path, fold_model):
-    from dpa_adapt.cv import (
-        _fold_reader,
-    )
-
-    systems = _write_oer_tree(str(tmp_path), ["A", "B"], nsets=1)
-    for system in systems:
-        system.features = np.ones((128, 2))
-        system.data["energies"] = np.tile(
-            np.array([-1024, -1104], dtype=np.float16), 64
+def test_half_precision_labels(fold_model: DPAFineTuner) -> None:
+    systems = [
+        _FeatureSystem(
+            features=np.ones((128, 2)),
+            data={"energies": np.tile(np.array([-1024, -1104], dtype=np.float16), 64)},
         )
-    result = cross_validate(
-        fold_model,
-        systems,
-        label_key="energy",
-        manifest=_make_manifest([["A"], ["B"]], test=[]),
-        granularity="frame",
-    )
+        for _ in range(2)
+    ]
+    result = cross_validate(fold_model, systems, group_by=["A", "B"], cv=2)
     np.testing.assert_allclose(result["test_r2"], [0, 0])
     np.testing.assert_allclose(result["test_mae"], [40, 40])
     read = _fold_reader(systems, ["A", "B"], "energy", "composition", fold_model)
     _, targets = read({"A"})
     np.testing.assert_array_equal(targets, [-1064])
-
-
-@pytest.mark.parametrize("sizes", [(2, 4), (3, None)])
-def test_sidecar_matches_each_coordinate_set(tmp_path, fold_model, sizes):
-    from types import (
-        SimpleNamespace,
-    )
-
-    from dpa_adapt.cv import (
-        _fold_reader,
-    )
-    from dpa_adapt.data.errors import (
-        DPADataError,
-    )
-    from dpa_adapt.data.loader import (
-        _SOURCE_ATTR,
-    )
-
-    for idx, size in enumerate(sizes):
-        folder = tmp_path / f"set.{idx:03d}"
-        folder.mkdir()
-        np.save(folder / "coord.npy", np.zeros((3, 6)))
-        if size is not None:
-            np.save(folder / "bandgap.npy", np.arange(size))
-    system = SimpleNamespace(data={}, features=np.ones((6, 2)))
-    setattr(system, _SOURCE_ATTR, str(tmp_path))
-    read = _fold_reader([system], ["A"], "bandgap", "frame", fold_model)
-    with pytest.raises(DPADataError, match=r"bandgap\.npy"):
-        read({"A"})
-
-
-@pytest.mark.parametrize("fmt", [None, "deepmd/npy", "deepmd/comp", "DEEPMD/NPY"])
-def test_standard_energy_matches_each_set(tmp_path: Path, fmt: str | None) -> None:
-    from shutil import (
-        copytree,
-    )
-
-    from dpa_adapt.data.errors import (
-        DPADataError,
-    )
-    from dpa_adapt.data.loader import (
-        load_labels,
-    )
-
-    _write_system(str(tmp_path))
-    first = tmp_path / "set.000"
-    second = copytree(first, tmp_path / "set.001")
-    systems = load_data(tmp_path, fmt=fmt)
-    for key in ("energy", "energies"):
-        assert load_labels(systems, key).size == 6
-    for folder, size in [(first, 2), (second, 4)]:
-        np.save(folder / "energy.npy", np.ones((size, 1)))
-    with pytest.raises(DPADataError, match=r"energy\.npy"):
-        load_data(tmp_path, fmt=fmt)

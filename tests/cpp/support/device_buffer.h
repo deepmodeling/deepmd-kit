@@ -7,8 +7,17 @@
 
 #include "device.h"
 
-#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 namespace deepmd_test {
+
+template <typename T>
+using HostBuffer = std::vector<T>;
+
+template <typename T>
+const std::vector<T>& read_output(const std::vector<T>& values, size_t) {
+  return values;
+}
+
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 
 // A size allocates uninitialized output storage. Only input buffers receive
 // a host copy. Both are released when a fatal assertion ends the test.
@@ -31,5 +40,12 @@ class DeviceBuffer {
   T* data_ = nullptr;
 };
 
-}  // namespace deepmd_test
+template <typename T>
+std::vector<T> read_output(const DeviceBuffer<T>& buffer, size_t count) {
+  std::vector<T> values(count);
+  deepmd::memcpy_device_to_host(buffer.data(), values);
+  return values;
+}
 #endif
+
+}  // namespace deepmd_test

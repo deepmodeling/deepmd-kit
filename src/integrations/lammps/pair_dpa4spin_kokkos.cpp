@@ -2,7 +2,7 @@
 #ifdef LMP_KOKKOS
 #include "pair_dpa4spin_kokkos.h"
 
-#include <algorithm>
+#include <cstddef>
 
 #include "atom.h"
 #include "atom_kokkos.h"
@@ -29,45 +29,26 @@ void PairDPA4SpinKokkos<DeviceType>::init_style() {
 
   // Spatial and spin fields must have independent DualView ownership flags.
   // Otherwise clearing magnetic forces can discard migrated atom velocities.
-  if (((X_MASK | V_MASK | F_MASK) & (SP_MASK | FM_MASK | FML_MASK)) != 0) {
-    this->error->all(
-        FLERR,
-        "pair style dpa4spin/kk requires distinct spatial and spin "
-        "data masks; use LAMMPS 4 Jul 2026 or newer and rebuild the "
-        "DeePMD-kit plugin against that LAMMPS build.");
-  }
+  static_assert(((X_MASK | V_MASK | F_MASK) & (SP_MASK | FM_MASK | FML_MASK)) ==
+                0);
 
-  // Device residency is what the compact canonical ABI exists for: it is the
-  // only schema whose inputs this style can hand over without a host round
-  // trip.
-  const auto canonical = [](const deepmd_compat::DeepSpin& model) {
-    return model.uses_canonical_graph_inference();
-  };
-  if (!canonical(*this->primary) ||
-      !std::all_of(this->ensemble.begin(), this->ensemble.end(), canonical)) {
-    this->error->all(
-        FLERR,
-        "pair style dpa4spin/kk requires models frozen with the "
-        "compact canonical graph lower; a model frozen with the graph "
-        "lower is served by pair style dpa4spin.");
-  }
-  this->requirements = {};
-  this->requirements.single_model = this->ensemble.empty();
-  this->requirements.include(*this->primary);
-  for (auto& model : this->ensemble) {
-    if (model.cutoff() != this->primary->cutoff()) {
-      this->error->all(FLERR,
-                       "pair style dpa4spin/kk evaluates all models on the "
-                       "same graph, so they must share its cutoff.");
+  // The device interface passes the moments alongside a compact graph.
+  this->init_graph([&](const deepmd_compat::DeepSpin& model,
+                       std::size_t index) {
+    if (!model.uses_canonical_graph_inference()) {
+      this->error->all(
+          FLERR,
+          "Model {} lacks a compact canonical graph. dpa4spin/kk requires "
+          "every model to be frozen with one. For native-spin models frozen "
+          "with a regular graph, use pair_style dpa4spin.",
+          index);
     }
-    this->requirements.include(model);
-  }
-  this->init_graph();
+  });
 }
 
 template <class DeviceType>
 void PairDPA4SpinKokkos<DeviceType>::compute(int eflag, int vflag) {
-  this->compute_device(*this, *this->primary, eflag, vflag);
+  this->compute_device(*this, eflag, vflag);
 }
 
 template <class DeviceType>
@@ -124,10 +105,10 @@ void PairDPA4SpinKokkos<DeviceType>::evaluate_model(
       frame.energy ? this->d_atom_energy.data() : nullptr,
       step ? nullptr : this->d_out_force.data(),
       step ? nullptr : this->d_out_force_mag.data(),
-      frame.global ? this->d_graph_virial.data() : nullptr, atomic_virial,
-      graph.d_model_type.data(), graph.d_source.data(), DP_CANONICAL_INDEX32,
-      graph.d_edge_vec.data(), graph.d_destination_row_ptr.data(),
-      source_row_ptr, source_order, moment,
+      frame.global_virial ? this->d_graph_virial.data() : nullptr,
+      atomic_virial, graph.d_model_type.data(), graph.d_source.data(),
+      DP_CANONICAL_INDEX32, graph.d_edge_vec.data(),
+      graph.d_destination_row_ptr.data(), source_row_ptr, source_order, moment,
       halo ? static_cast<void*>(&this->world) : nullptr, halo,
       graph.nodes.owned, frame.rows, graph.storage_count, frame.stream,
       step ? step : &mapping);

@@ -31,6 +31,9 @@ from deepmd.export.graph import (
     trace_graph,
 )
 
+from ....cases.data.periodic import (
+    periodic_geometry,
+)
 from ....cases.seed import (
     GLOBAL_SEED,
 )
@@ -38,42 +41,28 @@ from ...export.export_helpers import (
     graph_example,
     graph_from_sample,
 )
+from ...support.dpa1_graph import (
+    dpa1_graph_model,
+)
 from .bounded_graph import (
     _assert_bounded_physics,
+    _assert_compressed_physics,
+    _assert_full_neighbors,
     _energy_model,
     _slot_prediction,
-)
-from .compile_utils import (
-    REQUIRES_SUPPORTED_COMPILE,
 )
 
 
 class TestDpa1GraphLower:
     def setup_method(self) -> None:
         self.device = env.DEVICE
-        self.natoms = 5
         self.rcut = 4.0
         self.rcut_smth = 0.5
-        self.sel = 20  # mixed-type single int sel
         self.nt = 2
         self.type_map = ["foo", "bar"]
 
-        generator = torch.Generator(device=self.device).manual_seed(GLOBAL_SEED)
-        cell = torch.rand(
-            [3, 3], dtype=torch.float64, device=self.device, generator=generator
-        )
-        cell = (cell + cell.T) + 5.0 * torch.eye(3, device=self.device)
-        self.cell = cell.unsqueeze(0)  # [1, 3, 3]
-        coord = torch.rand(
-            [self.natoms, 3],
-            dtype=torch.float64,
-            device=self.device,
-            generator=generator,
-        )
-        coord = torch.matmul(coord, cell)
-        self.coord = coord.unsqueeze(0).to(self.device)  # [1, natoms, 3]
-        self.atype = torch.tensor(
-            [[0, 0, 0, 1, 1]], dtype=torch.int64, device=self.device
+        self.coord, self.atype, self.cell = periodic_geometry(
+            [0, 0, 0, 1, 1], self.device
         )
 
     def _make_model(
@@ -81,11 +70,15 @@ class TestDpa1GraphLower:
         attn_layer: int = 0,
         smooth: bool = False,
         precision: str = "float64",
+        descriptor_cls: type[torch.nn.Module] = DescrptDPA1,
     ) -> EnergyModel:
-        ds = DescrptDPA1(
+        options = (
+            {"smooth_type_embedding": smooth} if descriptor_cls is DescrptDPA1 else {}
+        )
+        ds = descriptor_cls(
             self.rcut,
             self.rcut_smth,
-            self.sel,
+            20,
             self.nt,
             neuron=[3, 6],
             axis_neuron=2,
@@ -93,12 +86,12 @@ class TestDpa1GraphLower:
             attn_layer=attn_layer,
             attn_dotr=True,
             attn_mask=False,
-            smooth_type_embedding=smooth,
             activation_function="tanh",
             set_davg_zero=False,
             type_one_side=True,
             precision=precision,
             seed=GLOBAL_SEED,
+            **options,
         ).to(self.device)
         ft = InvarFitting(
             "energy",
@@ -182,7 +175,6 @@ class TestDpa1GraphLower:
         ref = graph_from_sample(sample).evaluate(model, {}, do_atomic_virial=True)
         torch.testing.assert_close(out, ref, rtol=1e-12, atol=1e-12)
 
-    @REQUIRES_SUPPORTED_COMPILE
     def test_compiled_attention_hessian(self) -> None:
         """Reuse a Cartesian pullback as the number of attention pairs changes."""
         model = self._make_model(attn_layer=1).cpu().eval()
@@ -199,19 +191,37 @@ class TestDpa1GraphLower:
                 "hessian"
             ]
             with torch.inference_mode():
-                actual = runner(positions, atype, compute_hessian=True)["hessian"]
+                actual = forward_graph(
+                    model, positions, atype, compute_hessian=True, executor=runner
+                )["hessian"]
             assert len(runner._graphs) == 1
             torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
 
-    def test_smooth_attention_vacant_keys(self) -> None:
+    @pytest.mark.parametrize("descriptor_cls", [DescrptDPA1, DescrptSeAttenV2])
+    def test_smooth_attention_vacant_keys(
+        self, descriptor_cls: type[torch.nn.Module]
+    ) -> None:
         """Only bounded neighborhoods include vacant keys in the softmax."""
-        model = self._make_model(attn_layer=2, smooth=True).eval()
+        model = self._make_model(
+            attn_layer=2, smooth=True, descriptor_cls=descriptor_cls
+        ).eval()
         assert not model_uses_bounded_neighbors(model)
-        full = model(self.coord, self.atype, box=self.cell)
+        attention = model.get_descriptor().se_atten.dpa1_attention
+        vacancies = []
+
+        def capture(module: torch.nn.Module, args: tuple) -> None:
+            vacancies.append(args[1].vacant_count)
+
+        with attention.register_forward_pre_hook(capture):
+            full = model(self.coord, self.atype, box=self.cell)
+        assert vacancies == [None]
+        _assert_full_neighbors(model, self.coord, self.atype, self.cell, full)
         model.get_descriptor().disable_graph_lower()
-        bounded = model(self.coord, self.atype, box=self.cell)
-        assert 1e-10 < (full["energy"] - bounded["energy"]).abs().max() < 1e-3
-        assert (full["force"] - bounded["force"]).abs().max() < 1e-3
+        with attention.register_forward_pre_hook(capture):
+            bounded = model(self.coord, self.atype, box=self.cell)
+        assert len(vacancies) == 2 and (vacancies[1] > 0).any()
+        assert (full["energy"] - bounded["energy"]).abs().max() > 1e-10
+        assert not torch.equal(full["force"], bounded["force"])
         _assert_bounded_physics(model.train(), self.coord, self.atype, self.cell)
 
     @pytest.mark.parametrize(
@@ -267,7 +277,7 @@ class TestDpa1GraphLower:
         descriptor.enable_compression(0.5)
         assert descriptor.compress
         assert descriptor.geo_compress == (options["attn_layer"] == 0)
-        _assert_bounded_physics(model, coord, self.atype)
+        _assert_compressed_physics(model, coord, self.atype)
         actual = model(coord, self.atype)
         for key in ("atom_energy", "force", "virial"):
             torch.testing.assert_close(actual[key], uncompressed[key])
@@ -287,3 +297,33 @@ class TestDpa1GraphLower:
             rtol=1e-12,
             atol=1e-12,
         )
+
+
+@pytest.mark.parametrize("training", [False, True])
+def test_graph_forward_aparam_flattened_frames(training: bool) -> None:
+    """Flattened training aparam must match the canonical per-atom layout."""
+    model = dpa1_graph_model(env.DEVICE, numb_aparam=2).train(training)
+    model.neighbor_graph_method = "dense"
+    nframes, nloc, nda = 2, 3, 2
+    rng = torch.Generator(device=env.DEVICE).manual_seed(GLOBAL_SEED)
+    coord = (
+        torch.rand(
+            nframes, nloc, 3, dtype=torch.float64, device=env.DEVICE, generator=rng
+        )
+        * 3.0
+    )
+    atype = torch.tensor([[0, 1, 0], [1, 0, 1]], device=env.DEVICE)
+    box = torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 9)
+    box = box.repeat(nframes, 1) * 20.0
+    # Distinct values across frames, atoms and components expose indexing errors.
+    aparam = torch.linspace(
+        0.1, 1.2, nframes * nloc * nda, dtype=torch.float64, device=env.DEVICE
+    ).reshape(nframes, nloc, nda)
+    kwargs = {"box": box, "do_atomic_virial": True}
+    ref = model(coord, atype, aparam=aparam, **kwargs)
+    out = model(coord, atype, aparam=aparam.reshape(nframes, nloc * nda), **kwargs)
+    for key in ("atom_energy", "energy", "force", "virial", "atom_virial"):
+        assert torch.isfinite(out[key]).all()
+        torch.testing.assert_close(out[key], ref[key], rtol=1e-10, atol=1e-10)
+    bumped = model(coord, atype, aparam=aparam + 1.5, **kwargs)
+    assert not torch.allclose(out["energy"], bumped["energy"])

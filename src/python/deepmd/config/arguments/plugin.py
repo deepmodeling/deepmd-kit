@@ -88,19 +88,30 @@ class ArgsPlugin:
         factory, alias, doc = self._entries[name]
         result = factory()
         if isinstance(result, list):
+            for index, field in enumerate(result):
+                if not isinstance(field, Argument):
+                    raise TypeError(
+                        f"Argument factory {name!r} must return Arguments, "
+                        f"got {type(field).__name__} at index {index}."
+                    )
             result = Argument(name, dict, sub_fields=result, alias=alias, doc=doc)
         elif not isinstance(result, Argument):
-            raise ValueError(f"Invalid return type {type(result)}")
+            raise TypeError(
+                f"Argument factory {name!r} must return an Argument or a list "
+                f"of Arguments, got {type(result).__name__}."
+            )
         arguments[self, name] = result
         return result
 
     @argument_scope()
-    def get_all_argument(self, exclude_hybrid: bool = False) -> list[Argument]:
-        """Return variants in registration order, excluding nested hybrids."""
+    def get_all_argument(
+        self, allowed: Callable[[str], bool] | None = None
+    ) -> list[Argument]:
+        """Evaluate selected factories in registration order."""
         return [
             self.get_argument(name)
             for name in self._entries
-            if not (exclude_hybrid and name == "hybrid")
+            if allowed is None or allowed(name)
         ]
 
 
@@ -117,19 +128,18 @@ class ComponentVariant(Variant):
         *registries: ArgsPlugin,
         default_tag: str = "",
         doc: str = "",
-        exclude_hybrid: bool = False,
-        extra_choices: Sequence[Argument] = (),
+        allowed: Callable[[str], bool] | None = None,
     ) -> None:
         self._registries = registries
-        self._exclude_hybrid = exclude_hybrid
+        self._allowed = allowed
         choices = [
             choice
             for registry in registries
-            for choice in registry.get_all_argument(exclude_hybrid)
+            for choice in registry.get_all_argument(allowed)
         ]
         super().__init__(
             "type",
-            [*choices, *extra_choices],
+            choices,
             optional=bool(default_tag),
             default_tag=default_tag,
             doc=doc,
@@ -142,11 +152,13 @@ class ComponentVariant(Variant):
             isinstance(tag, str)
             and tag not in self.choice_dict
             and tag not in self.choice_alias
-            and not (self._exclude_hybrid and tag == "hybrid")
-            and load_component(tag)
         ):
+            if not any(tag in registry._entries for registry in self._registries):
+                load_component(tag)
             for registry in self._registries:
-                if tag in registry._entries:
+                if tag in registry._entries and (
+                    self._allowed is None or self._allowed(tag)
+                ):
                     self.add_choice(registry.get_argument(tag))
                     break
         return super().get_choice(argdict, path)

@@ -26,6 +26,9 @@ from deepmd.data.config import (
     resolve_data_groups,
     resolve_data_sources,
 )
+from deepmd.data.fields import (
+    min_pair_dist_requirement,
+)
 from deepmd.data.group import (
     GroupedDataSystem,
 )
@@ -47,6 +50,8 @@ if TYPE_CHECKING:
         LmdbTestDataNlocView,
     )
 
+    TestSystem = DeepmdData | LmdbTestDataNlocView
+
 log = logging.getLogger(__name__)
 
 
@@ -54,6 +59,7 @@ def get_data(
     jdata: DataConfig,
     type_map: list[str] | None,
     *,
+    training: bool = True,
     seed: int | None = None,
     rank: int = 0,
     world_size: int = 1,
@@ -66,6 +72,9 @@ def get_data(
         A data dictionary or a nonempty list of group dictionaries.
     type_map
         Model element names in type order.
+    training
+        Register each group's pair-distance filter for training and statistics.
+        Validation reads every selected frame without this filter.
     seed
         Seed for group selection and LMDB sampling. Distributed readers
         share a default seed so that each rank partitions the same draws.
@@ -84,24 +93,19 @@ def get_data(
     if seed is None and world_size > 1:
         seed = 0
     groups = resolve_data_groups(jdata)
-    needs_composition = len(groups) > 1 or any(
-        len(group.systems) > 1 and any(is_lmdb(path) for path in group.systems)
-        for group in groups
-    )
-    seeds = (
-        iter(data_child_seeds(seed, len(groups) + 1)) if needs_composition else iter(())
-    )
+    resolved = [resolve_data_sources(group) for group in groups]
+    selectors = int(len(groups) > 1) + sum(len(sources) > 1 for sources in resolved)
+    seeds = iter(data_child_seeds(seed, selectors))
     group_sources = []
     arrays = []
-    for group in groups:
-        sources = resolve_data_sources(group)
+    for group, sources in zip(groups, resolved, strict=True):
+        margin = min_pair_dist_requirement(group.min_pair_dist) if training else None
         children = []
         for source in sources:
             if source.format == "deepmd":
                 child = DeepmdDataSystem(
                     systems=list(source.systems),
                     batch_size=source.batch_size,
-                    test_size=1,
                     type_map=type_map,
                     sys_probs=group.sys_probs,
                     auto_prob_style=group.auto_prob or "prob_sys_size",
@@ -121,11 +125,11 @@ def get_data(
                     rank=rank,
                     world_size=world_size,
                 )
+            if margin is not None:
+                child.add_data_requirements([margin])
             children.append(child)
         group_sources.append(children)
 
-    if len({source.mixed_type for source in arrays}) > 1:
-        raise ValueError("All NumPy data systems must agree on mixed_type.")
     ntypes = max(
         source.get_ntypes() for children in group_sources for source in children
     )
@@ -154,12 +158,12 @@ def get_data(
 
 
 def iter_test_systems(
-    source: "str | DeepmdDataSystem | GroupedDataSystem | LmdbDataSystem | DeepmdData | LmdbTestDataNlocView",
+    source: "str | DeepmdDataSystem | GroupedDataSystem | LmdbDataSystem | TestSystem",
     *,
     type_map: list[str] | None = None,
     shuffle_test: bool = False,
     numb_test: float = float("inf"),
-) -> Iterator[tuple["DeepmdData | LmdbTestDataNlocView", str]]:
+) -> Iterator[tuple["TestSystem", str]]:
     """Yield rectangular test readers and their display names.
 
     A path opens one dataset in source atom order. Each distinct atom count
@@ -167,12 +171,10 @@ def iter_test_systems(
     sources retain the frame selection and requirements bound at setup.
     """
     if not isinstance(source, str):
-        systems = getattr(source, "data_systems", None)
-        if systems is None:
-            yield source, ""
-        else:
-            for system in systems:
-                yield system, ""
+        for system in getattr(source, "data_systems", (source,)):
+            if type_map:
+                check_type_map_consistency([type_map, system.get_type_map()])
+            yield system, system.source_name
         return
 
     if not is_lmdb(source):
@@ -197,15 +199,20 @@ def iter_test_systems(
         sizes = {n: len(indices) for n, indices in sorted(groups.items())}
         log.info("# mixed-nloc LMDB: testing %d groups: %s", len(groups), sizes)
     for nloc in sorted(groups):
-        label = f"{source} [nloc={nloc}]" if len(groups) > 1 else source
-        yield LmdbTestDataNlocView(data, nloc), label
+        view = LmdbTestDataNlocView(data, nloc)
+        yield view, view.source_name
 
 
 @dataclass
 class NeighborStatData:
     """Geometry sources for cutoff selection and distance calibration."""
 
-    sources: list["DeepmdDataSystem | LmdbDataReader"]
+    sources: list["DeepmdData | LmdbDataReader"]
+
+    @property
+    def system_dirs(self) -> list[str]:
+        """Return the selected NPY directories, HDF5 groups and LMDB paths."""
+        return [path for source in self.sources for path in source.system_dirs]
 
     def get_ntypes(self) -> int:
         return max(source.get_ntypes() for source in self.sources)
@@ -231,13 +238,8 @@ def get_neighbor_stat_data(
     for group in resolve_data_groups(jdata):
         for source in resolve_data_sources(group):
             if source.format == "deepmd":
-                sources.append(
-                    DeepmdDataSystem(
-                        list(source.systems),
-                        source.batch_size,
-                        1,
-                        type_map=type_map,
-                    )
+                sources.extend(
+                    DeepmdData(path, type_map=type_map) for path in source.systems
                 )
             else:
                 from deepmd.data.lmdb.reader import (

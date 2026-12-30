@@ -15,6 +15,11 @@ from dpa_adapt import (
 from dpa_adapt.data.errors import (
     DPADataError,
 )
+from dpa_adapt.evaluation import (
+    NeuralTask,
+    _ReadoutTester,
+    regression_scores,
+)
 
 
 def test_training_requirements(tmp_path: Path) -> None:
@@ -23,7 +28,9 @@ def test_training_requirements(tmp_path: Path) -> None:
         DPATrainer(valid_systems="valid", type_map=["O"])
     with pytest.raises(ValueError, match="type_map"):
         DPATrainer(**systems)
-    with pytest.raises(ValueError, match="LP requires"):
+    with pytest.raises(
+        ValueError, match=r"pretrained checkpoint.*freeze_backbone=False"
+    ):
         DPATrainer(**systems, type_map=["O"], freeze_backbone=True)
     with pytest.raises(ValueError, match="not found"):
         DPATrainer(**systems, pretrained=str(tmp_path / "absent.pt"))
@@ -61,17 +68,19 @@ def test_scratch_config(systems_npy: list[str], tmp_path: Path) -> None:
         trainer._build_config()
 
 
-def test_existing_checkpoint(tmp_path: Path) -> None:
-    for step in (9, 100):
-        (tmp_path / f"model.ckpt-{step}.pt").touch()
+def test_invalid_checkpoint(tmp_path: Path, systems_npy: list[str]) -> None:
+    path = tmp_path / "model.ckpt-100.pt"
+    path.touch()
     trainer = DPATrainer(
-        train_systems="unused",
-        valid_systems="unused",
+        train_systems=systems_npy,
+        valid_systems=systems_npy,
         type_map=["H", "O"],
         max_steps=50,
         output_dir=str(tmp_path),
     )
-    assert trainer.fit() == str(tmp_path / "model.ckpt-100.pt")
+    with pytest.raises(EOFError):
+        trainer.fit()
+    assert path.read_bytes() == b""
 
 
 def test_conditions_per_set(systems_npy: list[str]) -> None:
@@ -110,3 +119,121 @@ def test_joint_conditions(pretrained: str, systems_npy: list[str]) -> None:
     )
     with pytest.raises(ValueError, match=r"numb_fparam=0.*fparam_dim=2"):
         energy.fit(systems_npy[0], systems_npy[1])
+
+
+def test_trainer_evaluate_streams_without_concatenation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Summary evaluation streams unequal chunks, deduplicates systems and preserves R2."""
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+    from tests.cases.models.dpa3 import (
+        deployment_config,
+    )
+    from tests.cases.training.checkpoints import (
+        _save_pt_checkpoint,
+    )
+
+    from .systems import (
+        write_system,
+    )
+
+    # The target architecture is identical for these two different backbones.
+    params = {name: deployment_config() for name in ("first", "second")}
+    params["first"]["model_branch_alias"] = ["source"]
+    params["second"]["descriptor"]["seed"] = 2
+    models = {name: get_model(config) for name, config in params.items()}
+    pretrained = str(tmp_path / "source.pt")
+    _save_pt_checkpoint(models, {"model_dict": params}, pretrained)
+    # A 4-atom budget splits the 2-atom systems into unequal 2-frame and 1-frame chunks.
+    monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "4")
+    # Large constant offset tests numerical stability of streaming variance for R2.
+    offset = 1e9
+    labels_a = offset + np.array([[1.0, 2.0], [3.0, 6.0], [5.0, 8.0]])
+    labels_b = offset + np.array([[2.0, 4.0], [4.0, 10.0]])
+    sys_a = str(write_system(tmp_path / "sys_a", nframes=3, levels=labels_a))
+    sys_b = str(write_system(tmp_path / "sys_b", nframes=2, levels=labels_b))
+
+    trainer = DPATrainer(
+        pretrained=pretrained,
+        init_branch="source",
+        freeze_backbone=True,
+        property_name="levels",
+        task_dim=2,
+        train_systems=sys_a,
+        valid_systems=sys_b,
+        fitting_net_params={"neuron": [4], "precision": "float64"},
+        max_steps=1,
+        batch_size=1,
+        output_dir=str(tmp_path / "out"),
+    )
+    ckpt = trainer.fit()
+    original = Path(ckpt).read_bytes()
+    trainer.type_map = None
+    trainer.init_branch = "first"
+    assert trainer.fit() == ckpt
+    assert trainer.type_map == ["O", "H"]
+    trainer.init_branch = "second"
+    with pytest.raises(ValueError, match="fresh output_dir"):
+        trainer.fit()
+    trainer.init_branch = "first"
+    trainer.property_name = "other"
+    with pytest.raises(ValueError, match="fresh output_dir"):
+        trainer.fit()
+    trainer.property_name = "levels"
+    trainer.valid_systems = sys_a
+    with pytest.raises(ValueError, match="fresh output_dir"):
+        trainer.fit()
+    assert Path(ckpt).read_bytes() == original
+
+    # Deduplication keeps first occurrence: sys_b (2 frames) then sys_a (3 frames).
+    order = [sys_b, sys_a, sys_b]
+    task = NeuralTask(ckpt)
+    full = task.evaluate(order)
+    assert full.n_frames == 5
+    assert full.n_systems == 2
+    expected_labels = np.vstack((labels_b, labels_a))
+    np.testing.assert_array_equal(full.labels, expected_labels)
+    assert full.predictions.shape == expected_labels.shape
+
+    trainer_metrics = trainer.evaluate(order)
+    streamed = task.evaluate(order, include_arrays=False)
+
+    diff = full.predictions - expected_labels
+    expected_mae = float(np.mean(np.abs(diff)))
+    expected_rmse = float(np.sqrt(np.mean(diff**2)))
+    expected_r2 = 1 - np.mean(diff**2) / np.var(expected_labels - offset)
+
+    assert set(trainer_metrics) == {"mae", "rmse", "n_frames", "n_systems"}
+    assert trainer_metrics["mae"] == pytest.approx(expected_mae)
+    assert trainer_metrics["rmse"] == pytest.approx(expected_rmse)
+    assert trainer_metrics["n_frames"] == 5
+    assert trainer_metrics["n_systems"] == 2
+
+    assert set(streamed) == {"mae", "rmse", "r2", "n_frames", "n_systems"}
+    assert streamed.mae == pytest.approx(expected_mae)
+    assert streamed.rmse == pytest.approx(expected_rmse)
+    assert streamed.r2 == pytest.approx(expected_r2, rel=1e-12, abs=1e-12)
+
+
+def test_summary_variance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A non-binary constant has zero variance for every evaluation chunk size."""
+    from .systems import (
+        write_system,
+    )
+
+    monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "4")
+    const = np.full(3, 0.1)
+    system = write_system(tmp_path / "const", levels=const)
+    assert np.isnan(regression_scores(np.zeros(3), const)[2])
+    tester = _ReadoutTester(
+        predict=lambda coord, box, types, output: {output: np.zeros(len(coord))},
+        label="levels",
+        width=1,
+        include_r2=True,
+    )
+    tester.evaluate(str(system))
+    assert tester.n_frames == 3
+    assert np.isnan(tester.variance.score())
+    assert not tester.labels and not tester.predictions

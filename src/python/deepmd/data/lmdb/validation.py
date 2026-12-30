@@ -6,9 +6,15 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
+from dataclasses import (
+    dataclass,
+)
 from itertools import (
     groupby,
     islice,
+)
+from pathlib import (
+    Path,
 )
 from typing import (
     Any,
@@ -18,28 +24,19 @@ import msgpack
 import numpy as np
 
 from deepmd.data import random as dp_random
-from deepmd.data.batch import (
-    padded_hessian,
-)
 from deepmd.data.fields import (
     DataRequirementItem,
-    DataRequirementSourcePolicy,
     availability_requirement_keys,
     batch_find_flag,
-    type_remap,
 )
 from deepmd.data.sampling import (
     frames_per_test_chunk,
 )
 
-from .availability import (
-    _availability_groups,
-    _StoredAvailability,
-)
 from .fields import (
     _STRUCTURAL_KEYS,
     LmdbDecodeConfig,
-    _decode_value,
+    _batch_hessian,
     _frame_source_available,
     _is_periodic,
     _normalize_box,
@@ -48,122 +45,95 @@ from .fields import (
     _resolve_frame_dtype,
     decode_lmdb_frame,
 )
+from .source import (
+    LmdbIndex,
+    LmdbSource,
+)
 from .storage import (
     _close_lmdb,
-    _frame_nlocs,
+    _decode_value,
     _group_positions_by_value,
     _open_lmdb,
-    _parse_metadata,
-    _read_metadata_of,
 )
 
 log = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class LmdbSelection:
+    """Validation fields and original frame keys retained by a training reader."""
+
+    source: LmdbSource
+    decoder: LmdbDecodeConfig
+    groups: dict[int, np.ndarray]
+
+
 class LmdbTestData:
-    """LMDB-backed data reader for dp test.
+    """Group LMDB frames by atom count for evaluation.
 
-    Mimics the DeepmdData interface used by test_ener():
-    .add(), .get_test(), .mixed_type, .pbc
-
-    For mixed-nloc datasets, frames are grouped by nloc.
-    get_test(nloc=...) returns data for a specific group.
-    Only types used by decoded frames must be supported by the model;
-    unused element-table entries do not restrict the model's type map.
+    Direct evaluation samples each group, while a training selection supplies
+    the exact original keys and field bindings. Only elements in decoded frames
+    must be supported by the model. ``iter_test`` streams compatible chunks.
     """
 
     def __init__(
         self,
-        lmdb_path: str,
+        lmdb_path: str | LmdbSelection,
         type_map: list[str] | None = None,
         shuffle_test: bool = True,
         max_frames: float | None = None,
-        *,
-        _retained_groups: dict[int, np.ndarray] | None = None,
-        **kwargs: Any,
     ) -> None:
-        self.lmdb_path = str(lmdb_path)
-        self._type_map = type_map or []
-        meta = _read_metadata_of(self.lmdb_path)
-        # Every read this class serves walks a group in ascending key order,
-        # which is the pattern kernel readahead exists for.
-        self.nframes, self._frame_fmt, self._natoms_per_type = _parse_metadata(meta)
-        self._stored_availability = _StoredAvailability.from_metadata(
-            meta, self.nframes
-        )
-        self._env = _open_lmdb(self.lmdb_path, sequential=True)
-        self._natoms = sum(self._natoms_per_type)
-        self._ntypes = (
-            len(self._type_map) if self._type_map else len(self._natoms_per_type)
-        )
-
-        self._lmdb_type_map = meta.get("type_map")
-        self._type_remap = type_remap(self._lmdb_type_map, self._type_map or None)
-
-        # Full validation inherits the reader's selection. Reusing its groups
-        # also avoids rescanning files without a frame_nlocs table.
-        if _retained_groups is None:
-            self._nloc_groups = self._select_frames(meta, shuffle_test, max_frames)
+        if isinstance(lmdb_path, LmdbSelection):
+            index = None
+            self._source = lmdb_path.source
+            self.source_name = self._source.path
+            self._decode_config = lmdb_path.decoder
+            self._nloc_groups = lmdb_path.groups
+            self.nframes = sum(len(group) for group in self._nloc_groups.values())
         else:
-            self._nloc_groups = _retained_groups
-            self.nframes = sum(len(group) for group in _retained_groups.values())
+            self.source_name = str(lmdb_path)
+            index = LmdbIndex.read(str(Path(lmdb_path).resolve()))
+            self._source = index.source
+            self._decode_config = self._source.decoder(type_map)
+            self.nframes = self._source.nframes
 
-        # Data requirements
-        self._requirements: dict[str, DataRequirementItem] = {}
-        self._decode_config = LmdbDecodeConfig(
-            ntypes=self._ntypes,
-            natoms=self._natoms,
-            type_remap=self._type_remap,
-            data_requirements=self._requirements,
-            dataset=self.lmdb_path,
-            type_map=self._type_map,
-            lmdb_type_map=self._lmdb_type_map,
-        )
+        self.lmdb_path = self._source.path
+        # Sequential evaluation benefits from readahead. A shared environment
+        # retains the access mode of its first reader.
+        self._env = _open_lmdb(self.lmdb_path, sequential=True)
+        if index is not None:
+            self._nloc_groups = self._select_frames(
+                index.atom_counts(self._env), shuffle_test, max_frames
+            )
 
-        # Keep the original precision for box requirements registered after construction.
-        self._probe_box = None
-        first = next(
-            (indices[0] for indices in self._nloc_groups.values() if len(indices)), None
-        )
-        if first is not None:
-            with self._env.begin() as transaction:
-                raw = transaction.get(format(first, self._frame_fmt).encode())
-            if raw is not None:
-                frame = _remap_keys(msgpack.unpackb(raw, raw=False))
-                self._probe_box = _decode_value(frame.get("box"), copy_arrays=True)
+        # Keep the original box precision for subsequent registrations.
+        self._probe_box = self._read_probe_box()
         self._refresh_pbc()
         self.mixed_type = True
+
+    def _read_probe_box(self) -> Any:
+        """Read the cell of the first present selected frame for PBC detection."""
+        with self._env.begin() as transaction:
+            for indices in self._nloc_groups.values():
+                for index in indices:
+                    raw = self._source.get_frame(transaction, int(index))
+                    if raw is not None:
+                        frame = _remap_keys(msgpack.unpackb(raw, raw=False))
+                        return _decode_value(frame.get("box"), copy_arrays=True)
+        return None
 
     def _refresh_pbc(self) -> None:
         self.pbc = self._probe_box is not None and _is_periodic(
             _normalize_box(self._probe_box, self._decode_config)
         )
 
+    @staticmethod
     def _select_frames(
-        self,
-        meta: dict,
+        nlocs: np.ndarray,
         shuffle_test: bool,
         max_frames: float | None,
     ) -> dict[int, np.ndarray]:
-        """Group the frame indices by atom count, then sample each group.
-
-        Parameters
-        ----------
-        meta : dict
-            The LMDB metadata. ``frame_nlocs`` gives the atom count of every
-            frame; without it the frames have to be scanned for it.
-        shuffle_test : bool
-            Whether the frames of a group are drawn in random order.
-        max_frames : int or float or None
-            Upper bound on the number of frames retained per group. ``None``
-            and a non-finite bound retain the whole group.
-
-        Returns
-        -------
-        dict[int, numpy.ndarray]
-            The retained LMDB frame indices of each atom count.
-        """
-        nlocs = _frame_nlocs(meta, self._env, self._frame_fmt, self._natoms)
+        """Group by atom count before sampling up to max_frames per group."""
         groups = _group_positions_by_value(nlocs)
         keep = (
             None
@@ -179,22 +149,22 @@ class LmdbTestData:
             groups[nloc] = indices if keep is None else indices[:keep]
         return groups
 
-    def _iter_frames(
-        self, frame_indices: Sequence[int], *, include_hessian: bool = True
-    ) -> Iterator[dict[str, Any]]:
+    def _iter_frames(self, frame_indices: Sequence[int]) -> Iterator[dict[str, Any]]:
         """Decode selected frames without holding a read transaction across yields."""
         for index in frame_indices:
             with self._env.begin() as transaction:
-                raw = transaction.get(format(index, self._frame_fmt).encode())
-            if raw is not None:
-                # The decoded arrays can borrow the unpacked bytes until stacking.
-                frame = decode_lmdb_frame(
-                    raw, int(index), self._decode_config, copy_arrays=False
-                )
-                del raw
-                if not include_hessian:
-                    frame.pop("hessian", None)
-                yield frame
+                raw = self._source.read_frame(transaction, int(index))
+            # The decoded arrays can borrow the unpacked bytes until stacking.
+            frame = decode_lmdb_frame(
+                raw, int(index), self._decode_config, copy_arrays=False
+            )
+            del raw
+            for key in ("coord", "atype"):
+                if not isinstance(frame.get(key), np.ndarray):
+                    raise ValueError(
+                        f"Missing {key!r} in LMDB frame {index} of {self.lmdb_path}"
+                    )
+            yield frame
 
     def __del__(self) -> None:
         """Release the LMDB environment ref-count on garbage collection.
@@ -214,22 +184,12 @@ class LmdbTestData:
         """Nloc → the LMDB frame indices retained for that atom count."""
         return self._nloc_groups
 
-    def availability_groups(self, frame_indices: np.ndarray) -> list[np.ndarray]:
-        """Return metadata groups without decoding the validation set."""
-        return _availability_groups(
-            frame_indices, self._requirements, self._stored_availability
-        )
-
     def get_test_by_indices(self, frame_indices: Sequence[int]) -> dict[str, Any]:
         """Stack one homogeneous validation group selected by frame index."""
         if not len(frame_indices):
             raise ValueError("frame_indices must contain at least one frame")
         frames = list(self._iter_frames(frame_indices))
-        nlocs = {
-            len(frame["atype"])
-            for frame in frames
-            if isinstance(frame.get("atype"), np.ndarray)
-        }
+        nlocs = {len(frame["atype"]) for frame in frames}
         if len(nlocs) != 1:
             raise ValueError(
                 "LMDB validation group must contain exactly one atom count, "
@@ -237,48 +197,12 @@ class LmdbTestData:
             )
         return self._stack_frames(frames, nlocs.pop())
 
-    def add(
-        self,
-        key: str,
-        ndof: int,
-        atomic: bool = False,
-        must: bool = True,
-        high_prec: bool = False,
-        repeat: int = 1,
-        default: float = 0.0,
-        dtype: np.dtype | None = None,
-        source_policy: DataRequirementSourcePolicy = "tracked",
-        *,
-        type_sel: list[int] | None = None,
-        output_natoms_for_type_sel: bool = False,
-        special_shape: str | None = None,
+    def add_data_requirements(
+        self, data_requirement: list[DataRequirementItem]
     ) -> None:
-        """Register a label or model input for the selected frames."""
-        requirement = DataRequirementItem(
-            key,
-            ndof,
-            atomic=atomic,
-            must=must,
-            high_prec=high_prec,
-            repeat=repeat,
-            default=default,
-            dtype=dtype,
-            type_sel=type_sel,
-            output_natoms_for_type_sel=output_natoms_for_type_sel,
-            special_shape=special_shape,
-            source_policy=source_policy,
-        )
-        self.add_data_requirement([requirement])
-
-    def add_data_requirement(self, data_requirement: list[DataRequirementItem]) -> None:
-        """Register expected keys from ``DataRequirementItem`` objects.
-
-        Mirrors :meth:`LmdbDataReader.add_data_requirement` so the same
-        requirement list can be forwarded to both the training reader and
-        the full-validation test data.
-        """
-        self._decode_config.add_data_requirement(data_requirement)
-        if "box" in self._requirements:
+        """Register the fields consumed by evaluation."""
+        self._decode_config.add_data_requirements(data_requirement)
+        if "box" in self._decode_config.data_requirements:
             self._refresh_pbc()
 
     def _resolve_dtype(self, key: str) -> np.dtype:
@@ -293,7 +217,13 @@ class LmdbTestData:
             If specified, return only frames with this atom count.
             If None and all frames have the same nloc, return all.
             If None and mixed nloc, return the largest group and log a warning.
-        Returns dict matching DeepmdData.get_test() format:
+
+        Returns
+        -------
+        dict[str, Any]
+            Coordinates with shape (nframes, 3 * nloc), cells with shape
+            (nframes, 9), types with shape (nframes, nloc) and flattened
+            field arrays. Mixed availability flags have shape (nframes,).
         """
         frame_indices, natoms = self._resolve_group(nloc)
         return self._stack_frames(list(self._iter_frames(frame_indices)), natoms)
@@ -325,9 +255,8 @@ class LmdbTestData:
         nloc : int or None, optional
             Atom count selecting the group, resolved as in :meth:`get_test`.
         frame_indices : Sequence[int] or None, optional
-            Frames to serve in place of the whole group, which is how a
-            label-compatible subgroup names itself. They must all have the
-            atom count ``nloc`` selects.
+            Ordered frame keys for a subset of this atom-count group.
+            Repeated keys represent separate occurrences.
 
         Yields
         ------
@@ -338,14 +267,13 @@ class LmdbTestData:
         frame_indices = group_indices if frame_indices is None else frame_indices
         if np.isfinite(numb_test):
             frame_indices = frame_indices[: int(numb_test)]
+        config = self._decode_config
         tracked = tuple(
             (key, f"find_{key}")
-            for key in availability_requirement_keys(self._requirements)
+            for key in availability_requirement_keys(config.data_requirements)
         )
-        grid = next(iter(self._decode_config.frame_major), None)
-        frames = self._iter_frames(
-            frame_indices, include_hessian="hessian" in self._requirements
-        )
+        grid = next(iter(config.frame_major), None)
+        frames = self._iter_frames(frame_indices)
 
         def signature(frame: dict[str, Any]) -> tuple[tuple[str, ...], int]:
             # The decoder resolves every registered field's find flag.
@@ -353,13 +281,16 @@ class LmdbTestData:
             extent = frame[grid].shape[0] if grid is not None else 0
             return present, extent
 
-        hessian = self._requirements.get("hessian")
-        mandatory_hessian = hessian is not None and hessian.must
+        fixed_hessian = hessian_output or any(
+            field.must or field.source_policy == "default"
+            for field in config.hessians.values()
+        )
         for (present, extent), run in groupby(frames, signature):
             step = frames_per_test_chunk(
                 chunk_atoms,
                 natoms,
-                has_hessian=hessian_output or mandatory_hessian or "hessian" in present,
+                has_hessian=fixed_hessian
+                or not config.hessians.keys().isdisjoint(present),
                 frame_extent=extent,
             )
             while batch := list(islice(run, step)):
@@ -388,9 +319,12 @@ class LmdbTestData:
         if nloc is not None:
             if nloc not in self._nloc_groups:
                 raise ValueError(
-                    f"No frames with nloc={nloc}. Available: {sorted(self._nloc_groups.keys())}"
+                    f"No frames with nloc={nloc}. "
+                    f"Available atom counts: {sorted(self._nloc_groups)}"
                 )
             return self._nloc_groups[nloc], nloc
+        if not self._nloc_groups:
+            raise ValueError(f"LMDB dataset {self.lmdb_path!r} contains no frames")
         if len(self._nloc_groups) == 1:
             natoms = next(iter(self._nloc_groups))
             return self._nloc_groups[natoms], natoms
@@ -420,15 +354,9 @@ class LmdbTestData:
         atypes = []
 
         for frame in frames:
-            if "coord" in frame and isinstance(frame["coord"], np.ndarray):
-                coords.append(
-                    frame["coord"]
-                    .reshape(natoms * 3)
-                    .astype(self._resolve_dtype("coord"))
-                )
+            coords.append(frame["coord"].reshape(natoms * 3))
             boxes.append(frame["box"] if frame.get("box") is not None else zero_box)
-            if "atype" in frame and isinstance(frame["atype"], np.ndarray):
-                atypes.append(frame["atype"].reshape(natoms).astype(np.int64))
+            atypes.append(frame["atype"].reshape(natoms))
 
         result["coord"] = (
             np.stack(coords)
@@ -456,10 +384,11 @@ class LmdbTestData:
             for key in (frames[0] if frames else ())
             if key not in _STRUCTURAL_KEYS and not key.startswith("find_")
         )
-        keys.update(dict.fromkeys(self._requirements))
+        config = self._decode_config
+        keys.update(dict.fromkeys(config.data_requirements))
         for key in keys:
             flag = f"find_{key}"
-            if key in self._requirements:
+            if key in config.data_requirements:
                 values = [frame[flag] for frame in frames]
                 result[flag] = batch_find_flag(values)
                 has_key = any(values)
@@ -468,17 +397,18 @@ class LmdbTestData:
                     continue
                 result[flag] = np.float32(1.0)
                 has_key = True
-            if key == "box" or (key == "hessian" and not has_key):
+            if key == "box":
+                continue
+            # Direct reads may include a stored Hessian without registration.
+            if key in config.hessians or key == "hessian":
+                if has_key:
+                    result[key] = np.stack(
+                        [_batch_hessian(frame, key, natoms, config) for frame in frames]
+                    )
                 continue
             arrays: list[np.ndarray] = []
             for frame in frames:
                 value = frame.get(key)
-                if key == "hessian" and not frame[flag]:
-                    value = np.zeros((3 * natoms) ** 2, dtype=self._resolve_dtype(key))
-                elif key == "hessian" and np.size(value) != (3 * natoms) ** 2:
-                    value = padded_hessian(
-                        value, frame["atype"] >= 0, natoms, frame["fid"], self.lmdb_path
-                    )
                 if isinstance(value, np.ndarray):
                     arrays.append(
                         value.astype(self._resolve_dtype(key), copy=False).ravel()
@@ -498,14 +428,10 @@ class LmdbTestData:
 
 
 class LmdbTestDataNlocView:
-    """Expose one stack-compatible subset of :class:`LmdbTestData`.
+    """Select frames with one atom count, optionally restricted by label.
 
-    The underlying :class:`LmdbTestData` groups frames by atom count. This
-    view fixes one ``nloc`` and can additionally select a label-compatible
-    subgroup within it. All other attributes (``pbc``, ``mixed_type``, …)
-    are forwarded to the underlying object. It lets downstream consumers
-    that expect a ``DeepmdData``-style system work on mixed-nloc or
-    partially labeled LMDB datasets without vector find flags.
+    ``get_test`` preserves mixed availability flags. ``iter_test`` splits chunks
+    when label availability or grid size changes.
     """
 
     def __init__(
@@ -517,9 +443,46 @@ class LmdbTestDataNlocView:
         self._inner = lmdb_test_data
         self._nloc = nloc
         self._frame_indices = frame_indices
+        self.source_name = lmdb_test_data.source_name
+        if len(lmdb_test_data.nloc_groups) > 1:
+            self.source_name += f" [nloc={nloc}]"
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+    def get_type_map(self) -> list[str] | None:
+        """Return the element order used to decode these frame indices."""
+        return self._inner._decode_config.type_map
+
+    @property
+    def system_dirs(self) -> list[str]:
+        """Return the database path shared by all atom-count groups."""
+        return [self._inner.lmdb_path]
+
+    def for_evaluation(
+        self, requirements: list[DataRequirementItem]
+    ) -> "LmdbTestDataNlocView":
+        """Bind one evaluation without editing the shared field selection."""
+        data = self._inner
+        selection = LmdbSelection(
+            data._source,
+            data._decode_config.for_validation(requirements),
+            data.nloc_groups,
+        )
+        return LmdbTestDataNlocView(
+            LmdbTestData(selection), self._nloc, self._frame_indices
+        )
+
+    @property
+    def pbc(self) -> bool:
+        return self._inner.pbc
+
+    @property
+    def mixed_type(self) -> bool:
+        return self._inner.mixed_type
+
+    def add_data_requirements(
+        self, data_requirement: list[DataRequirementItem]
+    ) -> None:
+        """Register the evaluation fields shared by this source's groups."""
+        self._inner.add_data_requirements(data_requirement)
 
     def get_test(self) -> dict[str, Any]:
         if self._frame_indices is not None:

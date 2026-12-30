@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from typing import (
-    Any,
-)
+"""Type embeddings and one-hot input remapping."""
 
 import array_api_compat
 import numpy as np
@@ -9,6 +7,7 @@ import numpy as np
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
+    xp_take_rows,
 )
 from deepmd.dpmodel.binding import (
     set_buffer,
@@ -19,9 +18,16 @@ from deepmd.dpmodel.elements.configuration import (
 )
 from deepmd.dpmodel.elements.type_map import (
     get_index_between_two_maps,
+    remap_type_rows,
 )
 from deepmd.dpmodel.nn.network import (
     EmbeddingNet,
+    NativeLayer,
+    canonical_activation,
+    residual_copies,
+)
+from deepmd.dpmodel.nn.seed import (
+    child_seed,
 )
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
@@ -29,29 +35,6 @@ from deepmd.dpmodel.precision import (
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
-
-
-def _array_device_or_none(array: Array) -> Any:
-    try:
-        return array_api_compat.device(array)
-    except AttributeError:
-        return None
-
-
-def remap_type_rows(value: Array, remap_index: list[int]) -> Array:
-    """Select per-type rows, including appended rows for unseen types.
-
-    The negative indices from get_index_between_two_maps refer to the
-    appended target statistics. The gather uses nonnegative array indices
-    on the same device as the source table.
-    """
-    xp = array_api_compat.array_namespace(value)
-    indices = xp.asarray(
-        [i if i >= 0 else i + value.shape[0] for i in remap_index],
-        dtype=xp.int64,
-        device=_array_device_or_none(value),
-    )
-    return xp.take(value, indices, axis=0)
 
 
 def remap_atype_to_padding(atype: Array, ntypes_with_padding: int) -> Array:
@@ -72,11 +55,9 @@ def remap_atype_to_padding(atype: Array, ntypes_with_padding: int) -> Array:
 
     Notes
     -----
-    This sentinel convention is valid only for tables that explicitly include
-    a final padding row, such as descriptor type-embedding and type-pair
-    tables. It must not be used for real-type-only tables such as ``davg``,
-    ``dstd``, or spin masks; virtual entries must be masked or clamped to a
-    valid real type before indexing those tables.
+    Use this mapping only for tables with a dedicated final padding row.
+    Mask invalid types before indexing unpadded tables such as ``davg`` and
+    ``dstd``.
     """
     xp = array_api_compat.array_namespace(atype)
     return xp.where(
@@ -115,12 +96,71 @@ def take_type_embedding(type_embedding: Array, atype: Array) -> Array:
     Negative placeholder types must be remapped explicitly because negative
     gather indices either wrap or fail depending on the array backend.
     """
-    # The caller's atom-type array determines the active backend. Model
-    # conversion keeps the embedding table in that same namespace while
-    # preserving trainable tensors and their gradients.
     xp = array_api_compat.array_namespace(atype)
-    safe_atype = remap_atype_to_padding(atype, type_embedding.shape[0])
-    return xp.take(type_embedding, xp.astype(safe_atype, xp.int64), axis=0)
+    indices = remap_atype_to_padding(atype, type_embedding.shape[0])
+    indices = xp.astype(indices, xp.int64, copy=False)
+    if atype.ndim == 1:
+        return xp_take_rows(type_embedding, indices)
+    values = xp_take_rows(type_embedding, xp.reshape(indices, (-1,)))
+    return xp.reshape(values, (*atype.shape, type_embedding.shape[-1]))
+
+
+def _remap_one_hot(
+    layer: NativeLayer,
+    indices: list[int],
+    has_new_type: bool,
+    seed: list[int] | None,
+) -> Array:
+    r"""Preserve the first layer's output for retained one-hot rows.
+
+    For a linear activation the row-dependent contribution is
+    :math:`W_t d + R_t`, where :math:`d` is the optional timestep and
+    :math:`R_t` is the residual row. After remapping, the weight absorbs
+    the difference between the original and target residuals.
+    """
+    matrix = layer.w
+    xp = array_api_compat.array_namespace(matrix)
+    device = array_api_compat.device(matrix)
+    old_width, features = matrix.shape
+    new_width = len(indices)
+    old_skip = residual_copies(old_width, features) if layer.resnet else 0
+    new_skip = residual_copies(new_width, features) if layer.resnet else 0
+    activation = canonical_activation(layer.activation_function)
+    if (old_skip or new_skip) and activation != "linear":
+        raise ValueError(
+            "Remapping a residual type embedding requires a linear activation."
+        )
+
+    if has_new_type:
+        fresh = np.random.default_rng(seed).random((new_width, features))
+        extension = xp.asarray(fresh, dtype=matrix.dtype, device=device)
+        matrix = xp.concat([matrix, extension], axis=0)
+    weights = remap_type_rows(matrix, indices)
+    if not old_skip and not new_skip:
+        return weights
+
+    def residual(width: int, copies: int) -> Array:
+        eye = xp.eye(width, dtype=matrix.dtype, device=device)
+        return eye if copies == 1 else xp.concat([eye, eye], axis=-1)
+
+    # A fresh row has no source residual. Its sampled contribution is
+    # independent of whether the target width activates a skip connection.
+    delta = xp.zeros_like(weights)
+    if old_skip:
+        old = residual(old_width, old_skip)
+        if has_new_type:
+            old = xp.concat([old, delta], axis=0)
+        delta = remap_type_rows(old, indices)
+    if new_skip:
+        delta = delta - residual(new_width, new_skip)
+    if layer.idt is not None:
+        zero = layer.idt == 0
+        if xp.any(zero & (delta != 0)):
+            raise ValueError(
+                "A zero timestep prevents compensating a changed type residual."
+            )
+        delta = delta / xp.where(zero, xp.ones_like(layer.idt), layer.idt)
+    return weights + delta
 
 
 class TypeEmbedNet(NativeOP):
@@ -140,27 +180,27 @@ class TypeEmbedNet(NativeOP):
     Parameters
     ----------
     ntypes : int
-        Number of atom types
+        Number of atom types.
     neuron : list[int]
-        Number of neurons in each hidden layers of the embedding net
-    resnet_dt
-        Time-step `dt` in the resnet construction: y = x + dt * \phi (Wx + b)
-    activation_function
-        The activation function in the embedding net. Supported options are |ACTIVATION_FN|
-    precision
-        The precision of the embedding net parameters. Supported options are |PRECISION|
-    trainable
-        If the weights of embedding net are trainable.
-    seed
-        Random seed for initializing the network parameters.
-    padding
-        Concat the zero padding to the output, as the default embedding of empty type.
-    use_econf_tebd: bool, Optional
-        Whether to use electronic configuration type embedding.
-    use_tebd_bias : bool, Optional
-        Whether to use bias in the type embedding layer.
-    type_map: list[str], Optional
-        A list of strings. Give the name to each type of atoms.
+        Widths of the embedding layers.
+    resnet_dt : bool
+        Scale the activated branch of a residual layer by a learned timestep.
+    activation_function : str
+        Activation of the embedding layers.
+    precision : str
+        Floating point precision of the parameters.
+    trainable : bool
+        Whether to optimize the embedding parameters.
+    seed : int or list[int] or None
+        Entropy for parameter initialization.
+    padding : bool
+        Append an all-zero row for padding atoms.
+    use_econf_tebd : bool
+        Use electronic configurations as input in place of one-hot vectors.
+    use_tebd_bias : bool
+        Add a bias in each layer.
+    type_map : list[str] or None
+        Element names in atom type order.
     """
 
     embedding_cls = EmbeddingNet
@@ -179,6 +219,7 @@ class TypeEmbedNet(NativeOP):
         use_econf_tebd: bool = False,
         use_tebd_bias: bool = False,
         type_map: list[str] | None = None,
+        _embedding: EmbeddingNet | None = None,
     ) -> None:
         self.ntypes = ntypes
         self.neuron = neuron
@@ -197,6 +238,9 @@ class TypeEmbedNet(NativeOP):
                 self.type_map, precision=self.precision
             )
             set_buffer(self, "econf_tebd", econf)
+        if _embedding is not None:
+            self.embedding_net = _embedding
+            return
         self.embedding_net = self.embedding_cls(
             embed_input_dim,
             self.neuron,
@@ -210,67 +254,48 @@ class TypeEmbedNet(NativeOP):
 
     def call(self) -> Array:
         r"""Return all type embeddings :math:`\mathbf T_t=\mathcal N(\mathbf e_t)`."""
-        sample_array = self.embedding_net[0]["w"]
+        sample_array = self.embedding_net[0].w
         xp = array_api_compat.array_namespace(sample_array)
         if not self.use_econf_tebd:
             embed = self.embedding_net(
                 xp.eye(
                     self.ntypes,
                     dtype=sample_array.dtype,
-                    device=_array_device_or_none(sample_array),
+                    device=array_api_compat.device(sample_array),
                 )
             )
         else:
             backend_econf_tebd = xp.asarray(
                 self.econf_tebd,
                 dtype=sample_array.dtype,
-                device=_array_device_or_none(sample_array),
+                device=array_api_compat.device(sample_array),
             )
             embed = self.embedding_net(backend_econf_tebd)
         if self.padding:
             embed_pad = xp.zeros(
                 (1, embed.shape[-1]),
                 dtype=embed.dtype,
-                device=_array_device_or_none(embed),
+                device=array_api_compat.device(embed),
             )
             embed = xp.concat([embed, embed_pad], axis=0)
         return embed
 
     @classmethod
     def deserialize(cls, data: dict) -> "TypeEmbedNet":
-        """Deserialize the model.
-
-        Parameters
-        ----------
-        data : dict
-            The serialized data
-
-        Returns
-        -------
-        Model
-            The deserialized model
-        """
+        """Restore the recorded network and rebuild electronic inputs."""
         data = data.copy()
         check_version_compatibility(data.pop("@version", 1), 2, 1)
         data_cls = data.pop("@class")
-        assert data_cls == "TypeEmbedNet", f"Invalid class {data_cls}"
+        if data_cls != "TypeEmbedNet":
+            raise ValueError(f"Expected a TypeEmbedNet record, got {data_cls}.")
 
         embedding_net = cls.embedding_cls.deserialize(data.pop("embedding"))
-        # compat with version 1
-        if "use_tebd_bias" not in data:
-            data["use_tebd_bias"] = True
-        type_embedding_net = cls(**data)
-        type_embedding_net.embedding_net = embedding_net
-        return type_embedding_net
+        # Version 1 always includes bias vectors.
+        data.setdefault("use_tebd_bias", True)
+        return cls(_embedding=embedding_net, **data)
 
     def serialize(self) -> dict:
-        """Serialize the model.
-
-        Returns
-        -------
-        dict
-            The serialized data
-        """
+        """Store the type order and learned network without derived inputs."""
         return {
             "@class": "TypeEmbedNet",
             "@version": 2,
@@ -287,96 +312,47 @@ class TypeEmbedNet(NativeOP):
             "embedding": self.embedding_net.serialize(),
         }
 
-    def change_type_map(
-        self, type_map: list[str], model_with_new_type_stat: Any = None
-    ) -> None:
-        """Change the type related params to new ones, according to `type_map` and the original one in the model.
-        If there are new types in `type_map`, statistics will be updated accordingly to `model_with_new_type_stat` for these new types.
+    def change_type_map(self, type_map: list[str]) -> None:
+        """Remap learned one-hot rows or rebuild electronic inputs in target order.
+
+        A residual on either the original or target one-hot input requires
+        a linear first layer so its contribution can be absorbed into the
+        learned matrix.
         """
-        assert self.type_map is not None, (
-            "'type_map' must be defined when performing type changing!"
-        )
-        remap_index, has_new_type = get_index_between_two_maps(self.type_map, type_map)
-        if not self.use_econf_tebd:
-            do_resnet = self.neuron[0] in [
-                self.ntypes,
-                self.ntypes * 2,
-                len(type_map),
-                len(type_map) * 2,
-            ]
-            assert not do_resnet or self.activation_function == "Linear", (
-                "'activation_function' must be 'Linear' when performing type changing on resnet structure!"
-            )
-            first_layer_matrix = self.embedding_net.layers[0].w
-            # Use array_api_compat to handle both numpy and torch
-            xp = array_api_compat.array_namespace(first_layer_matrix)
-            device = _array_device_or_none(first_layer_matrix)
-            eye_vector = xp.eye(
-                self.ntypes,
-                dtype=first_layer_matrix.dtype,
-                device=device,
-            )
-            # preprocess for resnet connection
-            if self.neuron[0] == self.ntypes:
-                first_layer_matrix = first_layer_matrix + eye_vector
-            elif self.neuron[0] == self.ntypes * 2:
-                first_layer_matrix = first_layer_matrix + xp.concat(
-                    [eye_vector, eye_vector], axis=-1
-                )
-
-            # randomly initialize params for the unseen types
-            if has_new_type:
-                # Create random params with same dtype and device as first_layer_matrix
-                extend_type_params = np.random.default_rng().random(
-                    [len(type_map), first_layer_matrix.shape[-1]],
-                )
-                extend_type_params = xp.asarray(
-                    extend_type_params,
-                    dtype=first_layer_matrix.dtype,
-                    device=device,
-                )
-                first_layer_matrix = xp.concat(
-                    [first_layer_matrix, extend_type_params], axis=0
-                )
-
-            first_layer_matrix = remap_type_rows(first_layer_matrix, remap_index)
-            new_ntypes = len(type_map)
-            eye_vector = xp.eye(
-                new_ntypes,
-                dtype=first_layer_matrix.dtype,
-                device=device,
-            )
-
-            if self.neuron[0] == new_ntypes:
-                first_layer_matrix = first_layer_matrix - eye_vector
-            elif self.neuron[0] == new_ntypes * 2:
-                first_layer_matrix = first_layer_matrix - xp.concat(
-                    [eye_vector, eye_vector], axis=-1
-                )
-
-            self.embedding_net.layers[0].num_in = new_ntypes
-            self.embedding_net.layers[0]["w"] = first_layer_matrix
-        else:
+        if self.type_map is None:
+            raise ValueError("Remapping types requires the source type_map.")
+        if self.use_econf_tebd:
             econf, _ = get_econf_tebd(type_map, precision=self.precision)
             set_buffer(self, "econf_tebd", econf)
+        else:
+            indices, has_new_type = get_index_between_two_maps(self.type_map, type_map)
+            first = self.embedding_net[0]
+            # Reserve the child stream after the last initialized layer.
+            seed = child_seed(self.seed, len(self.neuron))
+            first.set_weight("w", _remap_one_hot(first, indices, has_new_type, seed))
+            self.embedding_net.in_dim = first.dim_in()
         self.type_map = type_map
         self.ntypes = len(type_map)
 
 
+def validate_econf_types(type_map: list[str]) -> None:
+    """Check that every type has a tabulated electronic configuration."""
+    missing = [
+        name
+        for name in type_map
+        if name not in normalized_electronic_configuration_embedding
+    ]
+    if missing:
+        raise ValueError(f"Unknown elements in type_map: {missing}.")
+
+
 def get_econf_tebd(
-    type_map: list[str], precision: str = "default"
+    type_map: list[str] | None, precision: str = "default"
 ) -> tuple[Array, int]:
     """Read the normalized spin occupations in model type order."""
-    assert type_map is not None, (
-        "When using electronic configuration type embedding, type_map must be provided!"
-    )
-
+    if type_map is None:
+        raise ValueError("Electronic configuration embeddings require type_map.")
+    validate_econf_types(type_map)
     table = normalized_electronic_configuration_embedding
-    missing_types = [t for t in type_map if t not in table]
-    assert not missing_types, (
-        "When using electronic configuration type embedding, "
-        "all element in type_map should be in periodic table! "
-        f"Found these invalid elements: {missing_types}"
-    )
     embeddings = np.array([table[t] for t in type_map], dtype=PRECISION_DICT[precision])
     return embeddings, ECONF_DIM

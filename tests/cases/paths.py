@@ -17,9 +17,10 @@ DEPLOYMENT_EXPECTED = CASES / "deployment" / "expected"
 _WATER = EXAMPLES / "datasets" / "water"
 WATER_TRAIN = str(_WATER / "train" / "0")
 WATER_VALIDATION = str(_WATER / "validation")
-WATER_DATA = str(DATA / "water" / "data_0")
 WATER_SINGLE = str(DATA / "water" / "single")
-WATER_TABLE = str(DATA / "water" / "zbl_tab_potential" / "H2O_tab_potential.txt")
+SYNTHETIC_THREE_TYPE_TABLE = str(
+    DATA / "water" / "zbl_tab_potential" / "synthetic_three_type.txt"
+)
 NIO_SINGLE = str(DATA / "NiO" / "single")
 
 

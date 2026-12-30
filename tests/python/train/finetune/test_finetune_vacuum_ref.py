@@ -27,9 +27,11 @@ from deepmd.export.compress import (
     compress_model,
 )
 from deepmd.train.prepare.finetune import (
-    get_finetune_rules,
     prepare_finetune_layout,
     transfer_finetune_weights,
+)
+from deepmd.train.prepare.inheritance import (
+    get_finetune_rules,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,

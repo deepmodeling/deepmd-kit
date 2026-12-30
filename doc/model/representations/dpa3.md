@@ -1,10 +1,10 @@
-# Train DPA3 with bond and angle features
+# Train DPA-3 with bond and angle features
 
-Choose DPA3 {cite:p}`Zhang_npjComputMater_2026_DPA3` to control which bonds contribute angular information as well as which atoms exchange messages. Use `model.descriptor.type` equal to `dpa3` with [standard or mixed-type data](../../data/system.md).
+Choose DPA-3 {cite:p}`Zhang_npjComputMater_2026_DPA3` to control which bonds contribute angular information as well as which atoms exchange messages. Use `model.descriptor.type` equal to `dpa3` with [standard or mixed-type data](../../data/system.md).
 
 ## Train a water model
 
-Work in a fresh copy of the source tree's `examples/` directory. Copy the {download}`water training input <../../../examples/training/hybrid/input.json>` to `dpa3.json` there. Replace the entire `model.descriptor` object with this definition.
+Use the following `model.descriptor` in the [water training task](../selection/overview.md#run-a-model-example).
 
 ```json
 {
@@ -26,18 +26,11 @@ Work in a fresh copy of the source tree's `examples/` directory. Copy the {downl
 }
 ```
 
-Set `training.save_ckpt` to `dpa3/model.ckpt` and `training.disp_file` to `dpa3.out` to keep the results separate. Run both commands from `examples/`.
-
-```bash
-dp train dpa3.json
-dp test -m dpa3/model.ckpt-2.pt -s datasets/water/validation -n 1
-```
-
-Check the resolved settings in `out.json` and the energy and force errors on one validation frame. Two training steps check the workflow. Assess accuracy on independent structures spanning the densities and compositions of interest.
+Check `model.descriptor.repflow` in `hybrid.out.json`. The example allows up to 48 neighbors for bonds and 24 for angles at each center.
 
 ## Set bond and angle neighborhoods
 
-DPA3 uses two graphs in a line graph series. Atoms form the first graph, with a directed edge for each selected neighbor. The edges become vertices in the second graph. Two bonds from the same central atom define an angle. For a center $i$ and neighbors $j,k$, the angle feature uses a regularized form of the geometric cosine
+Each selected neighbor defines a directed bond with the central atom. Two eligible bonds at the same center form an angle. In the first graph, bonds connect atoms. In the second, angles connect bonds. For a center $i$ and neighbors $j,k$, the angle feature uses a regularized form of the geometric cosine
 
 ```math
 \cos\theta_{jik} =
@@ -66,4 +59,4 @@ A RepFlow layer updates bonds from their endpoint atoms and, with `update_angle`
 
 The final invariant feature vector for each atom has width `n_dim`. Turning on `concat_output_tebd` appends the type embedding, also of width `n_dim`. To distinguish identical geometries in different electronic states, enable `add_chg_spin_ebd` and supply the [frame charge and spin multiplicity](../outputs/spin.md#frame-charge-and-spin-multiplicity). Supply `default_chg_spin` only when a missing state has a known interpretation.
 
-The `a_compress_rate` setting reduces feature widths inside angular messages. For deployment, [freeze](../../freeze/freeze.md) DPA3 without `--compress`. It does not support tabulated inference.
+The `a_compress_rate` setting reduces feature widths inside angular messages. For deployment, [freeze](../../freeze/freeze.md) DPA-3 without `--compress`. It does not support tabulated inference.

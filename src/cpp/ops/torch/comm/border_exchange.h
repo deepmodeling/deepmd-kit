@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// Border exchange of a domain-decomposed system: the forward communication of
-// border_op, with the send lists on the device of the rows, and its reverse,
-// which accumulates the halo rows onto their atoms.
+// Forward exchange refreshes halo rows from their owners. Reverse exchange
+// accumulates contributions along the same paths in reverse order.
 //
 // The node set of a domain holds its owned rows first, then its halo rows,
 // which are images of atoms that other swaps deliver. A plan describes the
@@ -33,8 +32,8 @@
 // whose storage owns the validated schedule and packed buffers. The second
 // result indicates whether the partition can collectively attempt NCCL
 // activation. MPI serves the plan until activate_border_transport succeeds.
-// Activation returns 0 for MPI, 1 for an eager device exchange before
-// capture, or 2 when the entire partition has warmed the current traffic.
+// BorderActivation describes whether the transport needs an eager
+// exchange before capture.
 // All ranks of the caller's partition prepare collectively
 // at a border rebuild. The optional device mask marks every ghost the model
 // may read before the next rebuild. Only those ghosts and their forwarding
@@ -49,6 +48,8 @@
 #pragma once
 
 #include <cstdint>
+
+#include "border_protocol.h"
 
 namespace at {
 class Tensor;
@@ -90,12 +91,6 @@ struct RowSplit {
 /// Borrow the device order and the two counts for the lifetime of the plan.
 RowSplit border_row_split(const at::Tensor& swaps);
 
-/// Whether the forward exchange leaves any input halo rows untouched.
-bool border_has_pruned_rows(const at::Tensor& swaps);
-
-/// Reserve the largest float32 packet of a prepared plan before capture.
-void reserve_border_exchange(const at::Tensor& swaps, std::int64_t width);
-
 /// The collective transport is selected independently of local packet counts.
 bool border_uses_nccl(const at::Tensor& swaps);
 
@@ -105,6 +100,9 @@ bool border_waits_on_host(const at::Tensor& swaps,
 
 /// Whether the partition can pass device buffers directly to MPI.
 bool border_device_mpi(const at::Tensor& swaps);
+
+/// All partitions have a physical node axis and can send fixed prefixes.
+bool border_fixed_domain(const at::Tensor& swaps);
 
 /// Device collectives share the lifetime and transport of a prepared halo.
 /// False selects the ordinary MPI exchange outside a device replay.
@@ -123,9 +121,6 @@ bool border_sum(const at::Tensor& swaps,
                 double* total,
                 std::int64_t count);
 
-/// Number of ranks in this partition sharing the host's memory.
-int border_local_ranks(const at::Tensor& swaps, const at::Tensor& communicator);
-
 /// Exchange the fields in place on the device of the send list. A reverse
 /// exchange accumulates every received contribution into its original row.
 void border_exchange(BorderFields rows,
@@ -139,16 +134,6 @@ void border_exchange(BorderRows<double> rows,
                      const at::Tensor& swaps,
                      const at::Tensor& communicator,
                      bool reverse);
-
-/// Columns of a row of the swap table of a border plan.
-enum BorderSwapColumn : int {
-  kBorderSendRank = 0,
-  kBorderReceiveRank = 1,
-  kBorderSendCount = 2,
-  kBorderReceiveCount = 3,
-  kBorderFirstReceive = 4,
-  kBorderSwapColumns = 5,
-};
 
 /// Check that a border plan fills the halo rows of a node set of
 /// ``node_count`` rows, that its send list holds the rows of every swap and
@@ -171,11 +156,10 @@ void border_exchange(const at::Tensor& rows,
                      const at::Tensor& swaps,
                      const at::Tensor& communicator);
 
-/// The reverse of border_exchange: add every halo row of ``rows`` onto the row
-/// of the atom it images, swap by swap in reverse order, so that a halo row
-/// that a later swap sent on receives the additions of its own images before
-/// it adds onto the row it was copied from. The halo rows keep their values.
-/// Within one swap, additions onto the same row follow send-list order.
+/// Process swaps in reverse order so that intermediate halo rows receive
+/// contributions before forwarding them to their owners. Within each swap,
+/// add contributions to the same row in send-list order. Only owned rows
+/// hold final totals. This operation does not clear halo rows.
 void border_accumulate(const at::Tensor& rows,
                        const at::Tensor& send_nodes,
                        const at::Tensor& swaps,

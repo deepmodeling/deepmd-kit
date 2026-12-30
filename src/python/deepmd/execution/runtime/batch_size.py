@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+"""PyTorch memory recovery and batching for inference and statistics."""
 
 from collections.abc import (
     Callable,
@@ -10,25 +11,24 @@ from functools import (
 import numpy as np
 import torch
 
+from deepmd.evaluation.budget import AutoBatchSize as AutoBatchSizeBase
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.execution.runtime.budget import AutoBatchSize as AutoBatchSizeBase
 from deepmd.execution.runtime.errors import (
     is_cuda_oom,
 )
 
 
 class AutoBatchSize(AutoBatchSizeBase):
-    """Auto batch size.
+    """Adapt inference batches to recoverable CUDA allocation failures.
 
     Parameters
     ----------
     initial_batch_size : int, default: 1024
-        initial batch size (number of total atoms) when DP_INFER_BATCH_SIZE
-        is not set
-    factor : float, default: 2.
-        increased factor
+        Initial atom budget unless overridden by ``DP_INFER_BATCH_SIZE``.
+    factor : float, default: 2.0
+        Growth and backoff factor, greater than one.
     silent : bool, optional
         Suppress batch size logging.
     device : torch.device, optional
@@ -41,7 +41,6 @@ class AutoBatchSize(AutoBatchSizeBase):
     Successful inference neither profiles the CUDA allocator nor clears its
     cache. CUDA-specific behavior is limited to recognizing and recovering
     from out-of-memory errors.
-
     """
 
     def __init__(
@@ -60,13 +59,10 @@ class AutoBatchSize(AutoBatchSizeBase):
         device = self._device if self._device is not None else env.DEVICE
         return device.type == "cuda"
 
-    def is_oom_error(self, e: Exception) -> bool:
-        """Retry only failures with an explicit device allocation diagnosis."""
-        return self._is_batch_oom(e, None)
-
-    def _is_batch_oom(
-        self, error: Exception, caller_error: BaseException | None
+    def is_oom_error(
+        self, error: Exception, caller_error: BaseException | None = None
     ) -> bool:
+        """Clear cached CUDA allocations only after a confirmed allocation failure."""
         if not is_cuda_oom(error, caller_error):
             return False
         torch.cuda.empty_cache()
@@ -76,12 +72,10 @@ class AutoBatchSize(AutoBatchSizeBase):
 def batch_stat_forward(forward: Callable) -> Callable:
     """Predict output statistics in bounded, gradient-free inference batches.
 
-    A sampled system holds every frame its statistics use, which a large
-    system cannot evaluate at once next to the neighbor lists it builds; the
-    inference controller keeps the prediction within ``DP_INFER_BATCH_SIZE``
-    atoms, retries a CUDA out-of-memory error with smaller batches, and keeps
-    the frame order, which the pairing of predictions with labels relies on.
-    The prediction carries no gradient: the statistics only read values.
+    The controller uses ``DP_INFER_BATCH_SIZE`` as an initial atom budget
+    and always evaluates at least one frame. It retries recoverable CUDA
+    allocation failures with smaller batches and preserves frame order
+    so that predictions remain aligned with labels.
 
     Parameters
     ----------

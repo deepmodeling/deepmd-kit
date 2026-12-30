@@ -6,9 +6,7 @@ The whole stack -- ``n_layers - 1`` gated layers followed by the identity final
 layer -- runs inside one kernel, so neither the inter-layer activation nor the
 gated-layer pre-activation reaches DRAM. The backward recovers the
 pre-activation by replaying the stack from the operator's own input, which
-removes the largest allocation of a SeZM inference step: the saved
-pre-activation tensor is 2.11 GB per interaction block at production edge
-counts.
+avoids storing a pre-activation tensor for each interaction block.
 
 Arithmetic
 ----------
@@ -29,17 +27,6 @@ Layout
 
 The two orientations are the layouts the neighbouring operators already use, so
 neither side pays a repacking copy.
-
-Operator boundary
------------------
-The kernel is exposed as a functional ``custom_op`` paired with an explicit
-closed-form backward operator, so it survives the ``make_fx`` force-autograd
-trace and can be replayed under :func:`torch.no_grad` when the frozen inference
-graph runs. A closed form -- rather than a nested :func:`torch.autograd.grad` --
-is required because the backward operator is dispatched below autograd during
-that replay. A ``custom_op`` is opaque to Inductor: nothing inside it fuses with
-the surrounding graph and its buffers are invisible to the memory planner, so
-only tensors that must cross the boundary do.
 """
 
 from __future__ import (
@@ -47,6 +34,9 @@ from __future__ import (
 )
 
 import math
+from functools import (
+    lru_cache,
+)
 from typing import (
     TYPE_CHECKING,
 )
@@ -62,6 +52,7 @@ from deepmd.execution.kernels.launch.gpu.nv.cutile_configs import (
 )
 
 from .codegen import (
+    TAIL_SCALE,
     Emitter,
     generated_module,
     kernel_variant,
@@ -101,58 +92,43 @@ def _sigmoid(x):
 
 
 @ct.function
-def _contract(x, wh, wl, layer, focus, n_slab, width):
-    """Return ``x @ w`` in fp32 from three fp16 tensor-core products.
+def _accumulate(block, wh, wl, layer, focus, slab, width, head, tail):
+    """Accumulate the three products of one real degree slab."""
+    hi = block.astype(ct.float16)
+    lo = ((block - hi.astype(ct.float32)) * TAIL).astype(ct.float16)
+    wh_tile = ct.reshape(
+        ct.load(wh, (layer, focus, slab, 0), (1, 1, CF, width)), (CF, width)
+    )
+    wl_tile = ct.reshape(
+        ct.load(wl, (layer, focus, slab, 0), (1, 1, CF, width)), (CF, width)
+    )
+    head = ct.mma(hi, wh_tile, head)
+    tail = ct.mma(lo, wh_tile, tail)
+    tail = ct.mma(hi, wl_tile, tail)
+    return head, tail
 
-    The contraction runs over ``n_slab`` real degree slabs rather than over the
-    padded width: the padded weight rows are exact zeros, so skipping them is
-    free. Padding survives only on the output axis, where the extent must be a
-    power of two.
-    """
+
+@ct.function
+def _contract(x, wh, wl, layer, focus, n_slab, width):
+    """Contract real input slabs, skipping the zero-padded weight rows."""
     head = ct.zeros((BE, width), dtype=ct.float32)
     tail = ct.zeros((BE, width), dtype=ct.float32)
     for slab in range(n_slab):
         block = ct.extract(x, (0, slab), (BE, CF))
-        hi = block.astype(ct.float16)
-        lo = ((block - hi.astype(ct.float32)) * TAIL).astype(ct.float16)
-        wh_tile = ct.reshape(
-            ct.load(wh, (layer, focus, slab, 0), (1, 1, CF, width)), (CF, width)
-        )
-        wl_tile = ct.reshape(
-            ct.load(wl, (layer, focus, slab, 0), (1, 1, CF, width)), (CF, width)
-        )
-        head = ct.mma(hi, wh_tile, head)
-        tail = ct.mma(lo, wh_tile, tail)
-        tail = ct.mma(hi, wl_tile, tail)
+        head, tail = _accumulate(block, wh, wl, layer, focus, slab, width, head, tail)
     return head + tail * (1.0 / TAIL)
 
 
 @ct.function
 def _contract_offset(x, offset, wh, wl, layer, focus, n_slab, width):
-    """Return ``(x + e0 * offset) @ w``, with ``offset`` entering the first slab.
-
-    The gate-logit gradient re-enters the backward through the scalar rows only.
-    Folding it into the operand of the contraction that already reads this weight
-    saves one traversal of that weight per gated layer, which is the term this
-    kernel spends its time on.
-    """
+    """Fold the gate-logit gradient into the scalar slab of the backward."""
     head = ct.zeros((BE, width), dtype=ct.float32)
     tail = ct.zeros((BE, width), dtype=ct.float32)
     for slab in range(n_slab):
         block = ct.extract(x, (0, slab), (BE, CF))
         if slab == 0:
             block = block + offset
-        hi = block.astype(ct.float16)
-        lo = ((block - hi.astype(ct.float32)) * TAIL).astype(ct.float16)
-        wh_tile = ct.reshape(
-            ct.load(wh, (layer, focus, slab, 0), (1, 1, CF, width)), (CF, width)
-        )
-        wl_tile = ct.reshape(
-            ct.load(wl, (layer, focus, slab, 0), (1, 1, CF, width)), (CF, width)
-        )
-        head = ct.mma(hi, wh_tile, head)
-        tail = ct.mma(lo, wh_tile, tail)
-        tail = ct.mma(hi, wl_tile, tail)
+        head, tail = _accumulate(block, wh, wl, layer, focus, slab, width, head, tail)
     return head + tail * (1.0 / TAIL)
 
 
@@ -169,32 +145,47 @@ def _gated_layer(u0, u1, w0h, w0l, w1h, w1l, g0h, g0l, g1h, g1l, layer, focus,
 '''
 
 
-def _generate(layout: SO2TileLayout, block_edges: int) -> str:
+def _generate(layout: SO2TileLayout, n_layers: int, block_edges: int) -> str:
     """Return the source of the forward and backward kernels of one configuration."""
     n0, n1 = layout.n_m0, layout.n_m1
     w0, w1 = layout.width_m0, layout.width_m1
-    cf, gated = layout.focus_dim, layout.n_gated
+    cf, gated = layout.focus_dim, n_layers - 1
     source = [
         _HEADER.format(
             lmax=layout.lmax,
             cf=cf,
-            layers=layout.n_layers,
+            layers=n_layers,
             be=block_edges,
-            tail=2048.0,
+            tail=TAIL_SCALE,
         )
     ]
+
+    def emit_input(emit: Emitter, m0: str, m1: str) -> None:
+        for row in range(n0 + n1):
+            emit(
+                f"row{row} = ct.reshape(ct.load(uin, (focus, edge, {row}), (1, BE, CF), "
+                "padding_mode=ct.PaddingMode.ZERO), (BE, CF))"
+            )
+        emit.concat([f"row{r}" for r in range(n0)], layout.pad_m0, m0, "in0")
+        emit.concat([f"row{n0 + r}" for r in range(n1)], layout.pad_m1, m1, "in1")
+
+    def emit_output(emit: Emitter, *, backward: bool) -> None:
+        if backward:
+            tensor, prefix, axes, shape = "gin", "g", "focus, edge", "1, BE, CF"
+        else:
+            tensor, prefix, axes, shape = "out", "u", "edge, focus", "BE, 1, CF"
+        for group, start, count in ((0, 0, n0), (1, n0, n1)):
+            for row in range(count):
+                emit(
+                    f"ct.store({tensor}, ({axes}, {start + row}), "
+                    f"ct.reshape(ct.extract({prefix}{group}, (0, {row}), (BE, CF)), ({shape})))"
+                )
 
     # === Forward ===
     emit = Emitter()
     emit("focus = ct.bid(1)")
     emit("edge = ct.bid(0)")
-    for row in range(n0 + n1):
-        emit(
-            f"row{row} = ct.reshape(ct.load(uin, (focus, edge, {row}), (1, BE, CF), "
-            "padding_mode=ct.PaddingMode.ZERO), (BE, CF))"
-        )
-    emit.concat([f"row{r}" for r in range(n0)], layout.pad_m0, "u0", "f0")
-    emit.concat([f"row{n0 + r}" for r in range(n1)], layout.pad_m1, "u1", "f1")
+    emit_input(emit, "u0", "u1")
     for layer in range(gated):
         emit(
             f"u0, u1 = _gated_layer(u0, u1, w0h, w0l, w1h, w1l, g0h, g0l, g1h, g1l,"
@@ -202,16 +193,7 @@ def _generate(layout: SO2TileLayout, block_edges: int) -> str:
         )
     emit(f"u0 = u0 + _contract(u0, w0h, w0l, {gated}, focus, {n0}, {w0})")
     emit(f"u1 = u1 + _contract(u1, w1h, w1l, {gated}, focus, {n1}, {w1})")
-    for row in range(n0):
-        emit(
-            f"ct.store(out, (edge, focus, {row}), "
-            f"ct.reshape(ct.extract(u0, (0, {row}), (BE, CF)), (BE, 1, CF)))"
-        )
-    for row in range(n1):
-        emit(
-            f"ct.store(out, (edge, focus, {n0 + row}), "
-            f"ct.reshape(ct.extract(u1, (0, {row}), (BE, CF)), (BE, 1, CF)))"
-        )
+    emit_output(emit, backward=False)
     source.append(
         emit.render(
             "\n@ct.kernel",
@@ -228,14 +210,7 @@ def _generate(layout: SO2TileLayout, block_edges: int) -> str:
     emit("focus = ct.bid(1)")
     emit("edge = ct.bid(0)")
     emit("# === Replay the stack forward, keeping each layer's input ===")
-    for row in range(n0 + n1):
-        emit(
-            f"row{row} = ct.reshape(ct.load(uin, (focus, edge, {row}), (1, BE, CF), "
-            "padding_mode=ct.PaddingMode.ZERO), (BE, CF))"
-        )
-    emit.concat([f"row{r}" for r in range(n0)], layout.pad_m0, "a0", "b0")
-    emit.concat([f"row{n0 + r}" for r in range(n1)], layout.pad_m1, "b0_", "b1")
-    emit("c0 = b0_")
+    emit_input(emit, "a0", "c0")
     for layer in range(gated):
         emit(
             f"a{layer + 1}, c{layer + 1} = _gated_layer(a{layer}, c{layer},"
@@ -273,16 +248,7 @@ def _generate(layout: SO2TileLayout, block_edges: int) -> str:
         )
         emit(f"g1 = g1 + _contract(g1 * s1, t1h, t1l, {layer}, focus, {n1}, {w1})")
         emit("g0 = gnext")
-    for row in range(n0):
-        emit(
-            f"ct.store(gin, (focus, edge, {row}), "
-            f"ct.reshape(ct.extract(g0, (0, {row}), (BE, CF)), (1, BE, CF)))"
-        )
-    for row in range(n1):
-        emit(
-            f"ct.store(gin, (focus, edge, {n0 + row}), "
-            f"ct.reshape(ct.extract(g1, (0, {row}), (BE, CF)), (1, BE, CF)))"
-        )
+    emit_output(emit, backward=True)
     source.append(
         emit.render(
             "\n@ct.kernel",
@@ -297,9 +263,10 @@ def _generate(layout: SO2TileLayout, block_edges: int) -> str:
     return "".join(source)
 
 
-def _module(layout: SO2TileLayout, block_edges: int) -> ModuleType:
-    stem = f"sezm_stack_l{layout.lmax}_c{layout.focus_dim}_n{layout.n_layers}_b{block_edges}"
-    return generated_module(stem, _generate(layout, block_edges))
+@lru_cache
+def _module(layout: SO2TileLayout, n_layers: int, block_edges: int) -> ModuleType:
+    stem = f"sezm_stack_l{layout.lmax}_c{layout.focus_dim}_n{n_layers}_b{block_edges}"
+    return generated_module(stem, _generate(layout, n_layers, block_edges))
 
 
 def pack_weights(
@@ -331,17 +298,17 @@ def pack_weights(
         projections (``g0``, ``g1``), and the transposes the backward needs
         (``t0``, ``t1``, ``q0``, ``q1``).
     """
-    n_focus = w0.shape[1]
+    n_layers, n_focus = w0.shape[:2]
     cf = layout.focus_dim
     device = w0.device
 
     padded0 = torch.nn.functional.pad(w0, (0, layout.width_m0 - layout.n_m0 * cf) * 2)
     padded1 = torch.nn.functional.pad(w1, (0, layout.width_m1 - layout.n_m1 * cf) * 2)
 
-    gate0 = gw.new_zeros(layout.n_gated, n_focus, cf, layout.width_m0)
+    gate0 = gw.new_zeros(n_layers - 1, n_focus, cf, layout.width_m0)
     gate0[:, :, :, :cf] = torch.eye(cf, device=device, dtype=gw.dtype)
     gate0[:, :, :, cf : layout.n_m0 * cf] = gw
-    gate1 = gw.new_zeros(layout.n_gated, n_focus, cf, layout.width_m1)
+    gate1 = gw.new_zeros(n_layers - 1, n_focus, cf, layout.width_m1)
     # Degree ``o`` of the ``|m| = 1`` group takes gate ``o mod lmax``, and that
     # group holds exactly two degrees per order, so the mapping is the gate
     # projection repeated once.
@@ -370,8 +337,10 @@ def _launch_forward(
     """Run the fused stack and return the edge-major ``(E, F, ROW)`` activation."""
     n_focus, n_edge, row = u0.shape
     out = u0.new_empty((n_edge, n_focus, row))
+    if n_edge == 0:
+        return out
     config = tile_config("mixing_stack_fwd", layout.key, device=u0.device)
-    module = _module(layout, config.tile)
+    module = _module(layout, packed["w0h"].shape[0], config.tile)
     ct.launch(
         torch.cuda.current_stream(u0.device),
         (math.ceil(n_edge / config.tile), n_focus),
@@ -398,8 +367,10 @@ def _launch_backward(
     """Return the gradient of the fused stack with respect to its input."""
     n_focus, n_edge, _ = u0.shape
     grad_in = torch.empty_like(u0)
+    if n_edge == 0:
+        return grad_in
     config = tile_config("mixing_stack_bwd", layout.key, device=u0.device)
-    module = _module(layout, config.tile)
+    module = _module(layout, packed["w0h"].shape[0], config.tile)
     ct.launch(
         torch.cuda.current_stream(u0.device),
         (math.ceil(n_edge / config.tile), n_focus),
@@ -438,7 +409,9 @@ def _stack_op(
     lmax: int,
     focus_dim: int,
 ) -> Tensor:
-    layout = SO2TileLayout(lmax=lmax, focus_dim=focus_dim, n_layers=w0.shape[0])
+    if u0.shape[1] == 0:
+        return u0.new_empty((0, u0.shape[0], u0.shape[2]))
+    layout = SO2TileLayout(lmax=lmax, focus_dim=focus_dim)
     return _launch_forward(u0.contiguous(), pack_weights(w0, w1, gw, layout), layout)
 
 
@@ -458,7 +431,9 @@ def _stack_bwd_op(
     lmax: int,
     focus_dim: int,
 ) -> Tensor:
-    layout = SO2TileLayout(lmax=lmax, focus_dim=focus_dim, n_layers=w0.shape[0])
+    if u0.shape[1] == 0:
+        return torch.empty_like(u0)
+    layout = SO2TileLayout(lmax=lmax, focus_dim=focus_dim)
     return _launch_backward(
         u0.contiguous(),
         grad_out.contiguous(),

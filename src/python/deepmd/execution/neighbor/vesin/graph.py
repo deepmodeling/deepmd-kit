@@ -55,10 +55,7 @@ def build_neighbor_graph_vesin(
     compact: bool = False,
     search: VesinNeighborSearch | None = None,
 ) -> NeighborGraph:
-    """Build a CARRY-ALL NeighborGraph using vesin.torch's O(N) cell list.
-
-    Mirrors :func:`deepmd.dpmodel.neighbor.graph.build_neighbor_graph_ase`
-    but runs on the input tensor's device via ``vesin.torch``.
+    """Use ``vesin_torch`` to find all local pairs and their images within the cutoff.
 
     Parameters
     ----------
@@ -78,13 +75,12 @@ def build_neighbor_graph_vesin(
         Whether to reorder every edge field into destination-major form. Implies
         ``with_csr=True``.
     pair_excl
-        Optional :class:`~deepmd.dpmodel.neighbor.graph.graph.PairExcludeMask`
-        for model-level ``pair_exclude_types``. When given,
-        :func:`apply_pair_exclusion` is applied after the geometric search. ``None``
-        (default) leaves all geometrically valid edges present.
+        Optional :class:`~deepmd.dpmodel.neighbor.exclusions.PairExcludeMask`
+        applied after the search. By default all geometrically valid edges
+        are retained.
     compact
-        Passed to :func:`apply_pair_exclusion`; see that function for details.
-        Ignored when ``pair_excl`` is ``None``.
+        With a nonempty exclusion list, remove masked edges from storage
+        if True. If False, retain the slots and mark excluded pairs inactive.
     search
         Optional persistent search shared across evaluations. Its skin only
         controls candidate reuse; the returned graph retains the exact cutoff.
@@ -92,7 +88,7 @@ def build_neighbor_graph_vesin(
     Returns
     -------
     graph
-        The carry-all :class:`NeighborGraph` over the LOCAL atoms.
+        The full neighborhood of the local atoms.
     """
     require_vesin_available(coord.device)
     if search is None:
@@ -145,8 +141,8 @@ def build_canonical_graph_vesin(
         None includes all nodes. Inactive nodes remain in the node axis but
         have no incoming or outgoing edges.
     with_source_csr : bool
-        Whether to build the source CSR. ``False`` leaves two-entry zero
-        placeholders for consumers that decline the per-atom virial.
+        Build source ordering when required by the evaluator or per-atom
+        virials. Otherwise, ``False`` leaves two-entry zero placeholders.
 
     Returns
     -------
@@ -183,7 +179,9 @@ def build_canonical_graph_vesin(
         center = torch.empty(0, dtype=torch.int64, device=coord.device)
         source = torch.empty_like(center)
         edge_vec = coord.new_empty((0, 3))
-    elif nf > 1:
+    elif len(centers) == 1:
+        center, source, edge_vec = centers[0], sources[0], vectors[0]
+    else:
         center = torch.cat(centers)
         source = torch.cat(sources)
         edge_vec = torch.cat(vectors)

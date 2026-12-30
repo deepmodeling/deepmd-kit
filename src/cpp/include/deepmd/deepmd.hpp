@@ -1,35 +1,45 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-/*
-Header-only DeePMD-kit C++ 11 library
-
-Link against libdeepmd_c. Copies of a potential, spin model or ensemble share
-one model handle and the charge and spin state installed on that handle.
-A failed initialization leaves the object available for another init call.
-*/
+/**
+ * @file
+ * @brief C++11 interface to libdeepmd_c.
+ *
+ * Call init before querying or evaluating a default-constructed model.
+ * A failed initialization may be retried. Further calls after success
+ * are ignored for potentials, spin models and ensembles. DeepTensor
+ * rejects repeated initialization. Pass .pt2 paths and leave file contents
+ * empty. Models run on their compiled target. For CUDA, gpu_rank must be
+ * nonnegative and selects the rank modulo the visible device count. The
+ * default is zero. CPU models ignore gpu_rank.
+ *
+ * Copies of potential, spin and ensemble models share the C handle,
+ * its current condition and its error status. DeepTensor is move-only.
+ * A successful operation on an initialized handle clears the diagnostic
+ * from a failed operation.
+ */
 
 #pragma once
 
 #include <algorithm>
-#include <cassert>
 #include <cmath>
-#include <cstring>
 #include <exception>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "atomic_outputs.h"
 #include "c_api.h"
+#include "ensemble_statistics.h"
 #include "tensor.h"
 
 namespace deepmd {
 namespace hpp {
 /**
- * @brief General DeePMD-kit exception. Throw if anything doesn't work.
+ * @brief An input check or an operation in the C library failed.
  **/
 struct deepmd_exception : public std::runtime_error {
  public:
@@ -43,677 +53,49 @@ using String = std::unique_ptr<const char, decltype(&DP_DeleteChar)>;
 
 inline void check_status(const char* message) {
   const String error(message, DP_DeleteChar);
-  if (*message) {
-    throw deepmd_exception(message);
+  if (!error) {
+    throw deepmd_exception("No status message was returned.");
   }
-}
-}  // namespace detail
-}  // namespace hpp
-}  // namespace deepmd
-
-#define DP_CHECK_OK(check_func, dp) \
-  ::deepmd::hpp::detail::check_status(check_func(dp))
-
-template <typename FPTYPE>
-inline void _DP_DeepPotCompute(DP_DeepPot* dp,
-                               const int nframes,
-                               const int natom,
-                               const FPTYPE* coord,
-                               const int* atype,
-                               const FPTYPE* cell,
-                               const FPTYPE* fparam,
-                               const FPTYPE* aparam,
-                               const FPTYPE* charge_spin,
-                               double* energy,
-                               FPTYPE* force,
-                               FPTYPE* virial,
-                               FPTYPE* atomic_energy,
-                               FPTYPE* atomic_virial);
-
-template <>
-inline void _DP_DeepPotCompute<double>(DP_DeepPot* dp,
-                                       const int nframes,
-                                       const int natom,
-                                       const double* coord,
-                                       const int* atype,
-                                       const double* cell,
-                                       const double* fparam,
-                                       const double* aparam,
-                                       const double* charge_spin,
-                                       double* energy,
-                                       double* force,
-                                       double* virial,
-                                       double* atomic_energy,
-                                       double* atomic_virial) {
-  // charge_spin == nullptr keeps the version-2 entry point so models without a
-  // charge/spin embedding still work against an older libdeepmd_c.
-  if (charge_spin) {
-    DP_DeepPotCompute3(dp, nframes, natom, coord, atype, cell, fparam, aparam,
-                       charge_spin, energy, force, virial, atomic_energy,
-                       atomic_virial);
-  } else {
-    DP_DeepPotCompute2(dp, nframes, natom, coord, atype, cell, fparam, aparam,
-                       energy, force, virial, atomic_energy, atomic_virial);
+  if (*error) {
+    throw deepmd_exception(error.get());
   }
 }
 
-template <>
-inline void _DP_DeepPotCompute<float>(DP_DeepPot* dp,
-                                      const int nframes,
-                                      const int natom,
-                                      const float* coord,
-                                      const int* atype,
-                                      const float* cell,
-                                      const float* fparam,
-                                      const float* aparam,
-                                      const float* charge_spin,
-                                      double* energy,
-                                      float* force,
-                                      float* virial,
-                                      float* atomic_energy,
-                                      float* atomic_virial) {
-  if (charge_spin) {
-    DP_DeepPotComputef3(dp, nframes, natom, coord, atype, cell, fparam, aparam,
-                        charge_spin, energy, force, virial, atomic_energy,
-                        atomic_virial);
-  } else {
-    DP_DeepPotComputef2(dp, nframes, natom, coord, atype, cell, fparam, aparam,
-                        energy, force, virial, atomic_energy, atomic_virial);
-  }
-}
-
-// support spin
-template <typename FPTYPE>
-inline void _DP_DeepSpinCompute(DP_DeepSpin* dp,
-                                const int nframes,
-                                const int natom,
-                                const FPTYPE* coord,
-                                const FPTYPE* spin,
-                                const int* atype,
-                                const FPTYPE* cell,
-                                const FPTYPE* fparam,
-                                const FPTYPE* aparam,
-                                const FPTYPE* charge_spin,
-                                double* energy,
-                                FPTYPE* force,
-                                FPTYPE* force_mag,
-                                FPTYPE* virial,
-                                FPTYPE* atomic_energy,
-                                FPTYPE* atomic_virial);
+template <class T>
+struct EnergyAPI;
 
 template <>
-inline void _DP_DeepSpinCompute<double>(DP_DeepSpin* dp,
-                                        const int nframes,
-                                        const int natom,
-                                        const double* coord,
-                                        const double* spin,
-                                        const int* atype,
-                                        const double* cell,
-                                        const double* fparam,
-                                        const double* aparam,
-                                        const double* charge_spin,
-                                        double* energy,
-                                        double* force,
-                                        double* force_mag,
-                                        double* virial,
-                                        double* atomic_energy,
-                                        double* atomic_virial) {
-  // charge_spin == nullptr keeps the version-2 entry point so models without a
-  // charge/spin embedding still work against an older libdeepmd_c.
-  if (charge_spin) {
-    DP_DeepSpinCompute3(dp, nframes, natom, coord, spin, atype, cell, fparam,
-                        aparam, charge_spin, energy, force, force_mag, virial,
-                        atomic_energy, atomic_virial);
-  } else {
-    DP_DeepSpinCompute2(dp, nframes, natom, coord, spin, atype, cell, fparam,
-                        aparam, energy, force, force_mag, virial, atomic_energy,
-                        atomic_virial);
-  }
-}
+struct EnergyAPI<double> {
+  static constexpr auto potential = DP_DeepPotCompute3;
+  static constexpr auto potential_list = DP_DeepPotComputeNList3;
+  static constexpr auto mixed = DP_DeepPotComputeMixedType;
+  static constexpr auto spin = DP_DeepSpinCompute3;
+  static constexpr auto spin_list = DP_DeepSpinComputeNList3;
+  static constexpr auto potentials = DP_DeepPotModelDeviCompute3;
+  static constexpr auto potentials_list = DP_DeepPotModelDeviComputeNList3;
+  static constexpr auto spins = DP_DeepSpinModelDeviCompute3;
+  static constexpr auto spins_list = DP_DeepSpinModelDeviComputeNList3;
+};
 
 template <>
-inline void _DP_DeepSpinCompute<float>(DP_DeepSpin* dp,
-                                       const int nframes,
-                                       const int natom,
-                                       const float* coord,
-                                       const float* spin,
-                                       const int* atype,
-                                       const float* cell,
-                                       const float* fparam,
-                                       const float* aparam,
-                                       const float* charge_spin,
-                                       double* energy,
-                                       float* force,
-                                       float* force_mag,
-                                       float* virial,
-                                       float* atomic_energy,
-                                       float* atomic_virial) {
-  if (charge_spin) {
-    DP_DeepSpinComputef3(dp, nframes, natom, coord, spin, atype, cell, fparam,
-                         aparam, charge_spin, energy, force, force_mag, virial,
-                         atomic_energy, atomic_virial);
-  } else {
-    DP_DeepSpinComputef2(dp, nframes, natom, coord, spin, atype, cell, fparam,
-                         aparam, energy, force, force_mag, virial,
-                         atomic_energy, atomic_virial);
-  }
-}
+struct EnergyAPI<float> {
+  static constexpr auto potential = DP_DeepPotComputef3;
+  static constexpr auto potential_list = DP_DeepPotComputeNListf3;
+  static constexpr auto mixed = DP_DeepPotComputeMixedTypef;
+  static constexpr auto spin = DP_DeepSpinComputef3;
+  static constexpr auto spin_list = DP_DeepSpinComputeNListf3;
+  static constexpr auto potentials = DP_DeepPotModelDeviComputef3;
+  static constexpr auto potentials_list = DP_DeepPotModelDeviComputeNListf3;
+  static constexpr auto spins = DP_DeepSpinModelDeviComputef3;
+  static constexpr auto spins_list = DP_DeepSpinModelDeviComputeNListf3;
+};
 
-template <typename FPTYPE>
-inline void _DP_DeepPotComputeNList(DP_DeepPot* dp,
-                                    const int nframes,
-                                    const int natom,
-                                    const FPTYPE* coord,
-                                    const int* atype,
-                                    const FPTYPE* cell,
-                                    const int nghost,
-                                    const DP_Nlist* nlist,
-                                    const int ago,
-                                    const FPTYPE* fparam,
-                                    const FPTYPE* aparam,
-                                    const FPTYPE* charge_spin,
-                                    double* energy,
-                                    FPTYPE* force,
-                                    FPTYPE* virial,
-                                    FPTYPE* atomic_energy,
-                                    FPTYPE* atomic_virial);
-
-template <>
-inline void _DP_DeepPotComputeNList<double>(DP_DeepPot* dp,
-                                            const int nframes,
-                                            const int natom,
-                                            const double* coord,
-                                            const int* atype,
-                                            const double* cell,
-                                            const int nghost,
-                                            const DP_Nlist* nlist,
-                                            const int ago,
-                                            const double* fparam,
-                                            const double* aparam,
-                                            const double* charge_spin,
-                                            double* energy,
-                                            double* force,
-                                            double* virial,
-                                            double* atomic_energy,
-                                            double* atomic_virial) {
-  if (charge_spin) {
-    DP_DeepPotComputeNList3(dp, nframes, natom, coord, atype, cell, nghost,
-                            nlist, ago, fparam, aparam, charge_spin, energy,
-                            force, virial, atomic_energy, atomic_virial);
-  } else {
-    DP_DeepPotComputeNList2(dp, nframes, natom, coord, atype, cell, nghost,
-                            nlist, ago, fparam, aparam, energy, force, virial,
-                            atomic_energy, atomic_virial);
-  }
-}
-
-template <>
-inline void _DP_DeepPotComputeNList<float>(DP_DeepPot* dp,
-                                           const int nframes,
-                                           const int natom,
-                                           const float* coord,
-                                           const int* atype,
-                                           const float* cell,
-                                           const int nghost,
-                                           const DP_Nlist* nlist,
-                                           const int ago,
-                                           const float* fparam,
-                                           const float* aparam,
-                                           const float* charge_spin,
-                                           double* energy,
-                                           float* force,
-                                           float* virial,
-                                           float* atomic_energy,
-                                           float* atomic_virial) {
-  if (charge_spin) {
-    DP_DeepPotComputeNListf3(dp, nframes, natom, coord, atype, cell, nghost,
-                             nlist, ago, fparam, aparam, charge_spin, energy,
-                             force, virial, atomic_energy, atomic_virial);
-  } else {
-    DP_DeepPotComputeNListf2(dp, nframes, natom, coord, atype, cell, nghost,
-                             nlist, ago, fparam, aparam, energy, force, virial,
-                             atomic_energy, atomic_virial);
-  }
-}
-
-// support spin
-template <typename FPTYPE>
-inline void _DP_DeepSpinComputeNList(DP_DeepSpin* dp,
-                                     const int nframes,
-                                     const int natom,
-                                     const FPTYPE* coord,
-                                     const FPTYPE* spin,
-                                     const int* atype,
-                                     const FPTYPE* cell,
-                                     const int nghost,
-                                     const DP_Nlist* nlist,
-                                     const int ago,
-                                     const FPTYPE* fparam,
-                                     const FPTYPE* aparam,
-                                     const FPTYPE* charge_spin,
-                                     double* energy,
-                                     FPTYPE* force,
-                                     FPTYPE* force_mag,
-                                     FPTYPE* virial,
-                                     FPTYPE* atomic_energy,
-                                     FPTYPE* atomic_virial);
-
-template <>
-inline void _DP_DeepSpinComputeNList<double>(DP_DeepSpin* dp,
-                                             const int nframes,
-                                             const int natom,
-                                             const double* coord,
-                                             const double* spin,
-                                             const int* atype,
-                                             const double* cell,
-                                             const int nghost,
-                                             const DP_Nlist* nlist,
-                                             const int ago,
-                                             const double* fparam,
-                                             const double* aparam,
-                                             const double* charge_spin,
-                                             double* energy,
-                                             double* force,
-                                             double* force_mag,
-                                             double* virial,
-                                             double* atomic_energy,
-                                             double* atomic_virial) {
-  if (charge_spin) {
-    DP_DeepSpinComputeNList3(dp, nframes, natom, coord, spin, atype, cell,
-                             nghost, nlist, ago, fparam, aparam, charge_spin,
-                             energy, force, force_mag, virial, atomic_energy,
-                             atomic_virial);
-  } else {
-    DP_DeepSpinComputeNList2(dp, nframes, natom, coord, spin, atype, cell,
-                             nghost, nlist, ago, fparam, aparam, energy, force,
-                             force_mag, virial, atomic_energy, atomic_virial);
-  }
-}
-
-template <>
-inline void _DP_DeepSpinComputeNList<float>(DP_DeepSpin* dp,
-                                            const int nframes,
-                                            const int natom,
-                                            const float* coord,
-                                            const float* spin,
-                                            const int* atype,
-                                            const float* cell,
-                                            const int nghost,
-                                            const DP_Nlist* nlist,
-                                            const int ago,
-                                            const float* fparam,
-                                            const float* aparam,
-                                            const float* charge_spin,
-                                            double* energy,
-                                            float* force,
-                                            float* force_mag,
-                                            float* virial,
-                                            float* atomic_energy,
-                                            float* atomic_virial) {
-  if (charge_spin) {
-    DP_DeepSpinComputeNListf3(dp, nframes, natom, coord, spin, atype, cell,
-                              nghost, nlist, ago, fparam, aparam, charge_spin,
-                              energy, force, force_mag, virial, atomic_energy,
-                              atomic_virial);
-  } else {
-    DP_DeepSpinComputeNListf2(dp, nframes, natom, coord, spin, atype, cell,
-                              nghost, nlist, ago, fparam, aparam, energy, force,
-                              force_mag, virial, atomic_energy, atomic_virial);
-  }
-}
-
-template <typename FPTYPE>
-inline void _DP_DeepPotComputeMixedType(DP_DeepPot* dp,
-                                        const int nframes,
-                                        const int natom,
-                                        const FPTYPE* coord,
-                                        const int* atype,
-                                        const FPTYPE* cell,
-                                        const FPTYPE* fparam,
-                                        const FPTYPE* aparam,
-                                        double* energy,
-                                        FPTYPE* force,
-                                        FPTYPE* virial,
-                                        FPTYPE* atomic_energy,
-                                        FPTYPE* atomic_virial);
-
-template <>
-inline void _DP_DeepPotComputeMixedType<double>(DP_DeepPot* dp,
-                                                const int nframes,
-                                                const int natom,
-                                                const double* coord,
-                                                const int* atype,
-                                                const double* cell,
-                                                const double* fparam,
-                                                const double* aparam,
-                                                double* energy,
-                                                double* force,
-                                                double* virial,
-                                                double* atomic_energy,
-                                                double* atomic_virial) {
-  DP_DeepPotComputeMixedType(dp, nframes, natom, coord, atype, cell, fparam,
-                             aparam, energy, force, virial, atomic_energy,
-                             atomic_virial);
-}
-
-template <>
-inline void _DP_DeepPotComputeMixedType<float>(DP_DeepPot* dp,
-                                               const int nframes,
-                                               const int natom,
-                                               const float* coord,
-                                               const int* atype,
-                                               const float* cell,
-                                               const float* fparam,
-                                               const float* aparam,
-                                               double* energy,
-                                               float* force,
-                                               float* virial,
-                                               float* atomic_energy,
-                                               float* atomic_virial) {
-  DP_DeepPotComputeMixedTypef(dp, nframes, natom, coord, atype, cell, fparam,
-                              aparam, energy, force, virial, atomic_energy,
-                              atomic_virial);
-}
-
-template <typename FPTYPE>
-inline void _DP_DeepPotModelDeviCompute(DP_DeepPotModelDevi* dp,
-                                        const int natom,
-                                        const FPTYPE* coord,
-                                        const int* atype,
-                                        const FPTYPE* cell,
-                                        const FPTYPE* fparam,
-                                        const FPTYPE* aparam,
-                                        const FPTYPE* charge_spin,
-                                        double* energy,
-                                        FPTYPE* force,
-                                        FPTYPE* virial,
-                                        FPTYPE* atomic_energy,
-                                        FPTYPE* atomic_virial);
-
-template <>
-inline void _DP_DeepPotModelDeviCompute<double>(DP_DeepPotModelDevi* dp,
-                                                const int natom,
-                                                const double* coord,
-                                                const int* atype,
-                                                const double* cell,
-                                                const double* fparam,
-                                                const double* aparam,
-                                                const double* charge_spin,
-                                                double* energy,
-                                                double* force,
-                                                double* virial,
-                                                double* atomic_energy,
-                                                double* atomic_virial) {
-  if (charge_spin) {
-    DP_DeepPotModelDeviCompute3(dp, 1, natom, coord, atype, cell, fparam,
-                                aparam, charge_spin, energy, force, virial,
-                                atomic_energy, atomic_virial);
-  } else {
-    DP_DeepPotModelDeviCompute2(dp, 1, natom, coord, atype, cell, fparam,
-                                aparam, energy, force, virial, atomic_energy,
-                                atomic_virial);
-  }
-}
-
-template <>
-inline void _DP_DeepPotModelDeviCompute<float>(DP_DeepPotModelDevi* dp,
-                                               const int natom,
-                                               const float* coord,
-                                               const int* atype,
-                                               const float* cell,
-                                               const float* fparam,
-                                               const float* aparam,
-                                               const float* charge_spin,
-                                               double* energy,
-                                               float* force,
-                                               float* virial,
-                                               float* atomic_energy,
-                                               float* atomic_virial) {
-  if (charge_spin) {
-    DP_DeepPotModelDeviComputef3(dp, 1, natom, coord, atype, cell, fparam,
-                                 aparam, charge_spin, energy, force, virial,
-                                 atomic_energy, atomic_virial);
-  } else {
-    DP_DeepPotModelDeviComputef2(dp, 1, natom, coord, atype, cell, fparam,
-                                 aparam, energy, force, virial, atomic_energy,
-                                 atomic_virial);
-  }
-}
-
-template <typename FPTYPE>
-inline void _DP_DeepSpinModelDeviCompute(DP_DeepSpinModelDevi* dp,
-                                         const int natom,
-                                         const FPTYPE* coord,
-                                         const FPTYPE* spin,
-                                         const int* atype,
-                                         const FPTYPE* cell,
-                                         const FPTYPE* fparam,
-                                         const FPTYPE* aparam,
-                                         const FPTYPE* charge_spin,
-                                         double* energy,
-                                         FPTYPE* force,
-                                         FPTYPE* force_mag,
-                                         FPTYPE* virial,
-                                         FPTYPE* atomic_energy,
-                                         FPTYPE* atomic_virial);
-
-template <>
-inline void _DP_DeepSpinModelDeviCompute<double>(DP_DeepSpinModelDevi* dp,
-                                                 const int natom,
-                                                 const double* coord,
-                                                 const double* spin,
-                                                 const int* atype,
-                                                 const double* cell,
-                                                 const double* fparam,
-                                                 const double* aparam,
-                                                 const double* charge_spin,
-                                                 double* energy,
-                                                 double* force,
-                                                 double* force_mag,
-                                                 double* virial,
-                                                 double* atomic_energy,
-                                                 double* atomic_virial) {
-  // charge_spin == nullptr keeps the version-2 entry point so models without a
-  // charge/spin embedding still work against an older libdeepmd_c.
-  if (charge_spin) {
-    DP_DeepSpinModelDeviCompute3(dp, 1, natom, coord, spin, atype, cell, fparam,
-                                 aparam, charge_spin, energy, force, force_mag,
-                                 virial, atomic_energy, atomic_virial);
-  } else {
-    DP_DeepSpinModelDeviCompute2(dp, 1, natom, coord, spin, atype, cell, fparam,
-                                 aparam, energy, force, force_mag, virial,
-                                 atomic_energy, atomic_virial);
-  }
-}
-
-template <>
-inline void _DP_DeepSpinModelDeviCompute<float>(DP_DeepSpinModelDevi* dp,
-                                                const int natom,
-                                                const float* coord,
-                                                const float* spin,
-                                                const int* atype,
-                                                const float* cell,
-                                                const float* fparam,
-                                                const float* aparam,
-                                                const float* charge_spin,
-                                                double* energy,
-                                                float* force,
-                                                float* force_mag,
-                                                float* virial,
-                                                float* atomic_energy,
-                                                float* atomic_virial) {
-  if (charge_spin) {
-    DP_DeepSpinModelDeviComputef3(
-        dp, 1, natom, coord, spin, atype, cell, fparam, aparam, charge_spin,
-        energy, force, force_mag, virial, atomic_energy, atomic_virial);
-  } else {
-    DP_DeepSpinModelDeviComputef2(dp, 1, natom, coord, spin, atype, cell,
-                                  fparam, aparam, energy, force, force_mag,
-                                  virial, atomic_energy, atomic_virial);
-  }
-}
-
-template <typename FPTYPE>
-inline void _DP_DeepPotModelDeviComputeNList(DP_DeepPotModelDevi* dp,
-                                             const int natom,
-                                             const FPTYPE* coord,
-                                             const int* atype,
-                                             const FPTYPE* cell,
-                                             const int nghost,
-                                             const DP_Nlist* nlist,
-                                             const int ago,
-                                             const FPTYPE* fparam,
-                                             const FPTYPE* aparam,
-                                             const FPTYPE* charge_spin,
-                                             double* energy,
-                                             FPTYPE* force,
-                                             FPTYPE* virial,
-                                             FPTYPE* atomic_energy,
-                                             FPTYPE* atomic_virial);
-
-template <>
-inline void _DP_DeepPotModelDeviComputeNList<double>(DP_DeepPotModelDevi* dp,
-                                                     const int natom,
-                                                     const double* coord,
-                                                     const int* atype,
-                                                     const double* cell,
-                                                     const int nghost,
-                                                     const DP_Nlist* nlist,
-                                                     const int ago,
-                                                     const double* fparam,
-                                                     const double* aparam,
-                                                     const double* charge_spin,
-                                                     double* energy,
-                                                     double* force,
-                                                     double* virial,
-                                                     double* atomic_energy,
-                                                     double* atomic_virial) {
-  if (charge_spin) {
-    DP_DeepPotModelDeviComputeNList3(
-        dp, 1, natom, coord, atype, cell, nghost, nlist, ago, fparam, aparam,
-        charge_spin, energy, force, virial, atomic_energy, atomic_virial);
-  } else {
-    DP_DeepPotModelDeviComputeNList2(dp, 1, natom, coord, atype, cell, nghost,
-                                     nlist, ago, fparam, aparam, energy, force,
-                                     virial, atomic_energy, atomic_virial);
-  }
-}
-
-template <>
-inline void _DP_DeepPotModelDeviComputeNList<float>(DP_DeepPotModelDevi* dp,
-                                                    const int natom,
-                                                    const float* coord,
-                                                    const int* atype,
-                                                    const float* cell,
-                                                    const int nghost,
-                                                    const DP_Nlist* nlist,
-                                                    const int ago,
-                                                    const float* fparam,
-                                                    const float* aparam,
-                                                    const float* charge_spin,
-                                                    double* energy,
-                                                    float* force,
-                                                    float* virial,
-                                                    float* atomic_energy,
-                                                    float* atomic_virial) {
-  if (charge_spin) {
-    DP_DeepPotModelDeviComputeNListf3(
-        dp, 1, natom, coord, atype, cell, nghost, nlist, ago, fparam, aparam,
-        charge_spin, energy, force, virial, atomic_energy, atomic_virial);
-  } else {
-    DP_DeepPotModelDeviComputeNListf2(dp, 1, natom, coord, atype, cell, nghost,
-                                      nlist, ago, fparam, aparam, energy, force,
-                                      virial, atomic_energy, atomic_virial);
-  }
-}
-
-template <typename FPTYPE>
-inline void _DP_DeepSpinModelDeviComputeNList(DP_DeepSpinModelDevi* dp,
-                                              const int natom,
-                                              const FPTYPE* coord,
-                                              const FPTYPE* spin,
-                                              const int* atype,
-                                              const FPTYPE* cell,
-                                              const int nghost,
-                                              const DP_Nlist* nlist,
-                                              const int ago,
-                                              const FPTYPE* fparam,
-                                              const FPTYPE* aparam,
-                                              const FPTYPE* charge_spin,
-                                              double* energy,
-                                              FPTYPE* force,
-                                              FPTYPE* force_mag,
-                                              FPTYPE* virial,
-                                              FPTYPE* atomic_energy,
-                                              FPTYPE* atomic_virial);
-template <>
-inline void _DP_DeepSpinModelDeviComputeNList<double>(DP_DeepSpinModelDevi* dp,
-                                                      const int natom,
-                                                      const double* coord,
-                                                      const double* spin,
-                                                      const int* atype,
-                                                      const double* cell,
-                                                      const int nghost,
-                                                      const DP_Nlist* nlist,
-                                                      const int ago,
-                                                      const double* fparam,
-                                                      const double* aparam,
-                                                      const double* charge_spin,
-                                                      double* energy,
-                                                      double* force,
-                                                      double* force_mag,
-                                                      double* virial,
-                                                      double* atomic_energy,
-                                                      double* atomic_virial) {
-  if (charge_spin) {
-    DP_DeepSpinModelDeviComputeNList3(dp, 1, natom, coord, spin, atype, cell,
-                                      nghost, nlist, ago, fparam, aparam,
-                                      charge_spin, energy, force, force_mag,
-                                      virial, atomic_energy, atomic_virial);
-  } else {
-    DP_DeepSpinModelDeviComputeNList2(
-        dp, 1, natom, coord, spin, atype, cell, nghost, nlist, ago, fparam,
-        aparam, energy, force, force_mag, virial, atomic_energy, atomic_virial);
-  }
-}
-template <>
-inline void _DP_DeepSpinModelDeviComputeNList<float>(DP_DeepSpinModelDevi* dp,
-                                                     const int natom,
-                                                     const float* coord,
-                                                     const float* spin,
-                                                     const int* atype,
-                                                     const float* cell,
-                                                     const int nghost,
-                                                     const DP_Nlist* nlist,
-                                                     const int ago,
-                                                     const float* fparam,
-                                                     const float* aparam,
-                                                     const float* charge_spin,
-                                                     double* energy,
-                                                     float* force,
-                                                     float* force_mag,
-                                                     float* virial,
-                                                     float* atomic_energy,
-                                                     float* atomic_virial) {
-  if (charge_spin) {
-    DP_DeepSpinModelDeviComputeNListf3(dp, 1, natom, coord, spin, atype, cell,
-                                       nghost, nlist, ago, fparam, aparam,
-                                       charge_spin, energy, force, force_mag,
-                                       virial, atomic_energy, atomic_virial);
-  } else {
-    DP_DeepSpinModelDeviComputeNListf2(
-        dp, 1, natom, coord, spin, atype, cell, nghost, nlist, ago, fparam,
-        aparam, energy, force, force_mag, virial, atomic_energy, atomic_virial);
-  }
-}
-
-inline double* _DP_Get_Energy_Pointer(std::vector<double>& vec,
-                                      const int nframes) {
+inline double* energy_pointer(std::vector<double>& vec, size_t nframes) {
   vec.resize(nframes);
   return vec.data();
 }
 
-inline double* _DP_Get_Energy_Pointer(double& vec, const int nframes) {
+inline double* energy_pointer(double& vec, size_t nframes) {
   if (nframes != 1) {
     throw deepmd::hpp::deepmd_exception(
         "Scalar energy requires one frame. Use std::vector<double> for "
@@ -721,10 +103,6 @@ inline double* _DP_Get_Energy_Pointer(double& vec, const int nframes) {
   }
   return &vec;
 }
-
-namespace deepmd {
-namespace hpp {
-namespace detail {
 
 // A null pointer omits a field. An empty domain still participates in the
 // same request as its peers, even if vector::data() returns null.
@@ -736,6 +114,86 @@ T* output_buffer(std::vector<T>* field, size_t count, T& empty) {
   field->resize(count);
   return count ? field->data() : &empty;
 }
+
+// The sentinel remains live until the C call returns, including requests
+// for a field on a rank without atoms.
+template <class T>
+struct EnergyOutputs {
+  T empty;
+  double* energy;
+  T* force;
+  T* magnetic;
+  T* virial;
+  T* atomic_energy;
+  T* atomic_virial;
+
+  template <class Energy>
+  EnergyOutputs(size_t frames,
+                size_t atoms,
+                Energy& e,
+                std::vector<T>& f,
+                std::vector<T>& v,
+                AtomicOutputs<T> atomic,
+                std::vector<T>* fm = nullptr)
+      : energy(energy_pointer(e, frames)),
+        force(output_buffer(&f, frames * atoms * 3, empty)),
+        magnetic(output_buffer(fm, frames * atoms * 3, empty)),
+        virial(output_buffer(&v, frames * 9, empty)),
+        atomic_energy(output_buffer(atomic.energy, frames * atoms, empty)),
+        atomic_virial(output_buffer(atomic.virial, frames * atoms * 9, empty)) {
+  }
+};
+
+template <class T>
+struct EnsembleOutputs {
+  using Rows = std::vector<std::vector<T>>;
+  std::vector<double> energy;
+  std::vector<T> force, magnetic, virial, atomic_energy, atomic_virial;
+  EnergyOutputs<T> buffers;
+
+  EnsembleOutputs(size_t models,
+                  size_t atoms,
+                  AtomicOutputs<std::vector<T>> atomic,
+                  bool spin)
+      : buffers(models,
+                atoms,
+                energy,
+                force,
+                virial,
+                {atomic.energy ? &atomic_energy : nullptr,
+                 atomic.virial ? &atomic_virial : nullptr},
+                spin ? &magnetic : nullptr) {}
+
+  // Each field is contiguous in the C API, with the model axis first.
+  void split(Rows& rows, const std::vector<T>& flat) const {
+    rows.resize(energy.size());
+    const size_t width = flat.size() / energy.size();
+    auto begin = flat.begin();
+    for (auto& row : rows) {
+      row.assign(begin, begin + width);
+      begin += width;
+    }
+  }
+
+  void write(std::vector<double>& e,
+             Rows& f,
+             Rows& v,
+             AtomicOutputs<std::vector<T>> atomic,
+             Rows* fm = nullptr) {
+    split(f, force);
+    split(v, virial);
+    if (fm) {
+      split(*fm, magnetic);
+    }
+    if (atomic.energy) {
+      split(*atomic.energy, atomic_energy);
+    }
+    if (atomic.virial) {
+      split(*atomic.virial, atomic_virial);
+    }
+    e = std::move(energy);
+  }
+};
 
 inline int checked_count(size_t count, const char* field) {
   if (count > std::numeric_limits<int>::max()) {
@@ -799,18 +257,60 @@ inline const T* checked_spin(const std::vector<T>& spin, size_t coord_size) {
   return spin.data();
 }
 
+// Borrow complete arrays. Only a shared row of a multi-frame batch needs
+// storage for expansion to the C ABI.
+template <class T>
+const T* frame_values(const char* name,
+                      const std::vector<T>& values,
+                      size_t width,
+                      size_t frames,
+                      bool optional,
+                      std::vector<T>& storage) {
+  if (values.empty() && (optional || !width)) {
+    return nullptr;
+  }
+  if (width && frames > values.max_size() / width) {
+    throw deepmd_exception(std::string(name) +
+                           " exceeds the maximum array size.");
+  }
+  if (values.size() == frames * width) {
+    return values.data();
+  }
+  if (values.size() != width) {
+    std::string message = std::string(name) + " has " +
+                          std::to_string(values.size()) + " values. Expected " +
+                          std::to_string(width);
+    if (frames > 1 && width) {
+      message += " shared values or " + std::to_string(frames * width) +
+                 " values for " + std::to_string(frames) + " frames";
+    } else {
+      message += " values";
+    }
+    throw deepmd_exception(message + (optional ? " or an empty vector." : "."));
+  }
+  storage.resize(frames * width);
+  for (size_t i = 0; i < frames; ++i) {
+    std::copy(values.begin(), values.end(), storage.begin() + i * width);
+  }
+  return storage.data();
+}
+
 }  // namespace detail
 
+/// Return the build and runtime summary with a prefix on every line.
+inline std::string get_summary(const std::string& prefix) {
+  const detail::String text(DP_GetSummary(prefix.c_str()), DP_DeleteChar);
+  if (!text) {
+    throw deepmd_exception("Could not retrieve the DeePMD-kit summary.");
+  }
+  return text.get();
+}
+
 /**
- * @brief Validate a runtime charge_spin vector and return a raw pointer to it
- * (or nullptr when empty, which falls back to the model's default_chg_spin).
- * @param[in] charge_spin The per-frame charge/spin values.
- * @param[in] dchgspin The model's charge/spin dimension (0 if unsupported).
- * @param[in] nframes The number of frames.
- * @param[out] charge_spin_tiled Scratch storage used when one frame's
- * charge_spin should be broadcast to all frames.
- * @return charge_spin.data() or charge_spin_tiled.data() if non-empty and
- * valid, otherwise nullptr.
+ * @brief Borrow per-frame conditions or broadcast one row into
+ * charge_spin_tiled. Returns null for an omitted or unsupported condition.
+ * Throws deepmd_exception on a length mismatch. Omitting the condition selects
+ * the current one, initially the archive default if present.
  */
 template <typename FPTYPE>
 inline const FPTYPE* validate_charge_spin(
@@ -823,32 +323,17 @@ inline const FPTYPE* validate_charge_spin(
     return nullptr;
   }
   if (dchgspin == 0) {
-    std::cerr << "WARNING: charge_spin was provided, but this model does not "
-                 "support charge/spin conditioning. The provided charge_spin "
-                 "will be ignored."
-              << std::endl;
+    std::cerr << "WARNING: This model does not support charge and spin "
+                 "conditioning. Ignoring charge_spin.\n";
     return nullptr;
   }
-  const size_t dim = static_cast<size_t>(dchgspin);
-  const size_t expected_size = static_cast<size_t>(nframes) * dim;
-  if (charge_spin.size() == expected_size) {
-    return charge_spin.data();
-  }
-  if (charge_spin.size() == dim) {
-    charge_spin_tiled.resize(expected_size);
-    for (unsigned int ff = 0; ff < nframes; ++ff) {
-      std::copy(charge_spin.begin(), charge_spin.end(),
-                charge_spin_tiled.begin() + ff * dim);
-    }
-    return charge_spin_tiled.data();
-  }
-  throw deepmd::hpp::deepmd_exception(
-      "the dim of charge_spin provided is not consistent with what the "
-      "model uses");
+  return detail::frame_values("charge_spin", charge_spin, dchgspin, nframes,
+                              true, charge_spin_tiled);
 }
 
 /**
- * @brief Neighbor list.
+ * @brief A neighbor list borrowing its arrays and communication buffers.
+ * Keep them at stable addresses throughout use. See DP_Nlist.
  **/
 struct InputNlist {
   InputNlist() : InputNlist(0, nullptr, nullptr, nullptr) {}
@@ -914,37 +399,35 @@ struct InputNlist {
     return *this;
   }
   ~InputNlist() { DP_DeleteNlist(nl); }
-  /// @brief C API neighbor list.
+  /// C API neighbor list.
   DP_Nlist* nl;
-  /// @brief Number of core region atoms
+  /// Number of central atoms.
   int inum;
-  /// @brief Array stores the core region atom's index
+  /// Central atom index per row.
   int* ilist;
-  /// @brief Array stores the core region atom's neighbor atom number
+  /// Neighbor count per row.
   int* numneigh;
-  /// @brief Array stores the core region atom's neighbor index
+  /// Neighbor indices per row.
   int** firstneigh;
-  /**
-   * @brief Set mask for this neighbor list.
-   */
-  void set_mask(int mask) { DP_NlistSetMask(nl, mask); };
-  /**
-   * @brief Set mapping for this neighbor list.
-   * @param mapping mapping from all atoms to real atoms, in size nall.
-   */
+  /// Extract indices as firstneigh[row][k] & mask.
+  void set_mask(int mask) { DP_NlistSetMask(nl, mask); }
+  /// Borrow each input atom's local owner index, including ghost rows.
   void set_mapping(int* mapping) { DP_NlistSetMapping(nl, mapping); }
 
  private:
   static DP_Nlist* checked(DP_Nlist* list) {
     std::unique_ptr<DP_Nlist, decltype(&DP_DeleteNlist)> next(list,
                                                               DP_DeleteNlist);
-    DP_CHECK_OK(DP_NlistCheckOK, list);
+    detail::check_status(DP_NlistCheckOK(list));
     return next.release();
   }
 };
 
 /**
- * @brief Convert int vector to InputNlist.
+ * @brief Build a plain list that borrows the neighbor rows.
+ * Allocate ilist, numneigh and firstneigh for from_nlist.size() rows. Keep
+ * source rows alive at stable addresses. Empty rows may have null pointers.
+ * Conversion discards a communication plan. Reapply the mask and owner map.
  * @param[out] to_nlist Neighbor list with storage for each central atom.
  * @param[in] from_nlist Neighbor indices grouped by central atom.
  */
@@ -964,65 +447,117 @@ void inline convert_nlist(InputNlist& to_nlist,
 
 namespace detail {
 
-// Copies of a model, including its base view, share one C handle. The
-// deleter retains the concrete type used by the matching DP_New function.
+struct ParameterLayout {
+  int frame = 0;
+  int atom = 0;
+  bool all_atoms = false;
+  bool default_frame = false;
+  bool spin = false;
+  int condition = 0;
+
+  ParameterLayout() = default;
+  explicit ParameterLayout(DP_DeepBaseModel* model)
+      : frame(DP_DeepBaseModelGetDimFParam(model)),
+        atom(DP_DeepBaseModelGetDimAParam(model)),
+        all_atoms(DP_DeepBaseModelIsAParamNAll(model)),
+        default_frame(DP_DeepBaseModelHasDefaultFParam(model)) {}
+  explicit ParameterLayout(DP_DeepBaseModelDevi* models)
+      : frame(DP_DeepBaseModelDeviGetDimFParam(models)),
+        atom(DP_DeepBaseModelDeviGetDimAParam(models)),
+        all_atoms(DP_DeepBaseModelDeviIsAParamNAll(models)),
+        default_frame(DP_DeepBaseModelDeviHasDefaultFParam(models)) {}
+};
+
+template <class T>
+struct FrameParameters {
+  std::vector<T> frame_storage, atom_storage, condition_storage;
+  const T* frame;
+  const T* atom;
+  const T* condition;
+
+  FrameParameters(const ParameterLayout& layout,
+                  int frames,
+                  size_t atoms,
+                  int ghosts,
+                  const std::vector<T>& fparam,
+                  const std::vector<T>& aparam,
+                  const std::vector<T>& charge_spin = {})
+      : frame(frame_values("fparam",
+                           fparam,
+                           layout.frame,
+                           frames,
+                           layout.default_frame,
+                           frame_storage)),
+        atom(frame_values(
+            "aparam",
+            aparam,
+            (layout.all_atoms ? atoms : atoms - ghosts) * layout.atom,
+            frames,
+            false,
+            atom_storage)),
+        condition(validate_charge_spin(
+            charge_spin, layout.condition, frames, condition_storage)) {}
+};
+
+// Both the typed compute handle and its borrowed base view belong to this
+// state. Assignment through a base reference also transfers the input layout.
 template <class Base>
 class ModelParameters {
+ private:
+  Base* view_ = nullptr;
+
  protected:
-  Base* dpbase = nullptr;
-  int dfparam = 0;
-  int daparam = 0;
-  bool aparam_nall = false;
-  bool has_default_fparam_ = false;
+  ParameterLayout layout;
+
+  Base* base() const {
+    if (!view_) {
+      throw deepmd_exception("Initialize the model with a .pt2 file first.");
+    }
+    return view_;
+  }
 
   template <class Handle>
-  Handle* adopt(Handle* raw,
-                void (*destroy)(Handle*),
-                const char* (*check)(Handle*)) {
+  Handle* handle() const {
+    base();
+    if (layout.spin != is_spin<Handle>()) {
+      throw deepmd_exception("The assigned model has a different type.");
+    }
+    return static_cast<Handle*>(owner_.get());
+  }
+
+  bool initialized() const {
+    if (view_) {
+      std::cerr << "WARNING: The model is already initialized. "
+                   "Ignoring this call to init.\n";
+    }
+    return view_ != nullptr;
+  }
+
+  template <class Handle>
+  void adopt(Handle* raw,
+             void (*destroy)(Handle*),
+             const char* (*check)(Handle*),
+             Base* (*view)(Handle*),
+             int (*width)(Handle*)) {
     std::shared_ptr<Handle> next(raw, destroy);
-    DP_CHECK_OK(check, raw);
-    dpbase = reinterpret_cast<Base*>(raw);
+    check_status(check(raw));
+    Base* base_view = view(raw);
+    ParameterLayout parameters(base_view);
+    parameters.spin = is_spin<Handle>();
+    parameters.condition = width(raw);
+    check_status(check(raw));
+    layout = parameters;
+    view_ = base_view;
     owner_ = std::move(next);
-    return raw;
-  }
-
-  template <typename VALUETYPE>
-  void validate_fparam_aparam(const int& nframes,
-                              const int& nloc,
-                              const std::vector<VALUETYPE>& fparam,
-                              const std::vector<VALUETYPE>& aparam) const {
-    if (fparam.size() != dfparam &&
-        fparam.size() != static_cast<size_t>(nframes) * dfparam &&
-        !(fparam.empty() && has_default_fparam_)) {
-      throw deepmd::hpp::deepmd_exception(
-          "the dim of frame parameter provided is not consistent with what the "
-          "model uses");
-    }
-
-    if (aparam.size() != static_cast<size_t>(daparam) * nloc &&
-        aparam.size() != static_cast<size_t>(nframes) * daparam * nloc) {
-      throw deepmd::hpp::deepmd_exception(
-          "the dim of atom parameter provided is not consistent with what the "
-          "model uses");
-    }
-  }
-  template <typename VALUETYPE>
-  void tile_fparam_aparam(std::vector<VALUETYPE>& out_param,
-                          const int& nframes,
-                          const size_t dparam,
-                          const std::vector<VALUETYPE>& param) const {
-    if (param.size() == dparam) {
-      out_param.resize(static_cast<size_t>(nframes) * dparam);
-      for (int ii = 0; ii < nframes; ++ii) {
-        std::copy(param.begin(), param.end(),
-                  out_param.begin() + static_cast<std::ptrdiff_t>(ii) * dparam);
-      }
-    } else if (param.size() == static_cast<size_t>(nframes) * dparam) {
-      out_param = param;
-    }
   }
 
  private:
+  template <class Handle>
+  static constexpr bool is_spin() {
+    return std::is_same<Handle, DP_DeepSpin>::value ||
+           std::is_same<Handle, DP_DeepSpinModelDevi>::value;
+  }
+
   std::shared_ptr<void> owner_;
 };
 
@@ -1031,7 +566,8 @@ inline std::vector<const char*> model_paths(
     const std::vector<std::string>& contents) {
   if (std::any_of(contents.begin(), contents.end(),
                   [](const std::string& data) { return !data.empty(); })) {
-    throw deepmd_exception("A .pt2 model requires empty file content.");
+    throw deepmd_exception(
+        "Pass .pt2 paths and leave the file contents empty.");
   }
   std::vector<const char*> paths;
   paths.reserve(models.size());
@@ -1044,103 +580,93 @@ inline std::vector<const char*> model_paths(
 }  // namespace detail
 
 /**
- * @brief Deep Potential Base Model.
+ * @brief Shared model metadata.
+ *
+ * For F standalone frames of N > 0 atoms, supply row-major coordinates
+ * (F, N, 3) in angstroms, N common type indices and a cell (F, 9) with
+ * lattice vectors as rows or an empty vector for nonperiodic systems.
+ * Outputs are F double energies in eV, forces (F, N, 3) in eV per angstrom
+ * and virials (F, 9) in eV. Scalar energy requires a single frame.
+ *
+ * Use dim_fparam() values per frame unless a default is available and
+ * dim_aparam() per atom. Each parameter and charge_spin accepts one frame
+ * for broadcast or the full batch. Omit charge_spin when dim_chg_spin()
+ * is zero. The wrapper warns and ignores unsupported conditions. An empty
+ * vector selects the current condition, initially the archive default if
+ * present. Without a default, supply the condition or use set_charge_spin().
+ * A two-value row gives charge in elementary units then spin multiplicity.
+ * For a model restricted to one condition per call, use set_charge_spin()
+ * to change it. Explicit rows must then match the current condition.
+ * @see AtomicOutputs for per-atom fields and external lists.
  **/
 class DeepBaseModel : protected detail::ModelParameters<DP_DeepBaseModel> {
  public:
-  /**
-   * @brief DP Base Model constructor without initialization.
-   **/
   DeepBaseModel() = default;
   virtual ~DeepBaseModel() = default;
 
-  /**
-   * @brief Get the cutoff radius.
-   * @return The cutoff radius.
-   **/
-  double cutoff() const {
-    assert(dpbase);
-    return DP_DeepBaseModelGetCutoff(dpbase);
-  };
-  /**
-   * @brief Get the number of types.
-   * @return The number of types.
-   **/
-  int numb_types() const {
-    assert(dpbase);
-    return DP_DeepBaseModelGetNumbTypes(dpbase);
-  };
-  /**
-   * @brief Get the number of types with spin.
-   * @return The number of types with spin.
-   **/
+  /// Cutoff radius in angstroms.
+  double cutoff() const { return DP_DeepBaseModelGetCutoff(base()); }
+  /// Number of atom types.
+  int numb_types() const { return DP_DeepBaseModelGetNumbTypes(base()); }
+  /// Number of magnetic atom types.
   int numb_types_spin() const {
-    assert(dpbase);
-    return DP_DeepBaseModelGetNumbTypesSpin(dpbase);
-  };
-  /**
-   * @brief Get the type map (element name of the atom types) of this model.
-   * @param[out] type_map The type map of this model.
-   **/
+    return DP_DeepBaseModelGetNumbTypesSpin(base());
+  }
+  /// Space-separated type names in model order.
   void get_type_map(std::string& type_map) {
-    const detail::String names(DP_DeepBaseModelGetTypeMap(dpbase),
+    const detail::String names(DP_DeepBaseModelGetTypeMap(base()),
                                DP_DeleteChar);
+    if (!names) {
+      detail::check_status(DP_DeepBaseModelCheckOK(base()));
+    }
     type_map.assign(names.get());
-  };
+  }
 
   /** Method citation keys in archive order, empty when unspecified. */
   std::vector<std::string> get_citation_keys() const {
     std::vector<std::string> keys;
     while (const char* key =
-               DP_DeepBaseModelGetCitationKey(dpbase, keys.size())) {
+               DP_DeepBaseModelGetCitationKey(base(), keys.size())) {
       keys.emplace_back(key);
     }
     return keys;
   }
 
-  /**
-   * @brief Print the summary of DeePMD-kit, including the version and the build
-   * information.
-   * @param[in] pre The prefix to each line.
-   */
   void print_summary(const std::string& pre) const {
     DP_PrintSummary(pre.c_str());
   }
-  /**
-   * @brief Get the dimension of the frame parameter.
-   * @return The dimension of the frame parameter.
-   **/
+  /// Number of charge and spin values per frame, or zero if unconditioned.
+  int dim_chg_spin() const {
+    base();
+    return layout.condition;
+  }
+
+  /// Number of parameter values per frame.
   int dim_fparam() const {
-    assert(dpbase);
-    return dfparam;
+    base();
+    return layout.frame;
   }
-  /**
-   * @brief Get the dimension of the atomic parameter.
-   * @return The dimension of the atomic parameter.
-   **/
+  /// Number of parameter values per atom.
   int dim_aparam() const {
-    assert(dpbase);
-    return daparam;
+    base();
+    return layout.atom;
   }
-  /**
-   * @brief Check if the model has default frame parameters.
-   * @return true if the model has default frame parameters.
-   **/
+  /// Return true if the model provides default frame parameters.
   bool has_default_fparam() const {
-    assert(dpbase);
-    return has_default_fparam_;
+    base();
+    return layout.default_frame;
   }
 
   /** Whether the current condition requires global normalization. */
   bool requires_global_natoms() const {
-    return DP_DeepBaseModelRequiresGlobalNatoms(dpbase);
+    return DP_DeepBaseModelRequiresGlobalNatoms(base());
   }
 
-  /** Set the global count of model atoms, excluding virtual types and ghosts.
-   */
+  /// Set the global number of physical model atoms. A nonpositive value
+  /// restores per-frame normalization.
   void set_global_natoms(int64_t count) {
-    DP_DeepBaseModelSetGlobalNatoms(dpbase, count);
-    DP_CHECK_OK(DP_DeepBaseModelCheckOK, dpbase);
+    DP_DeepBaseModelSetGlobalNatoms(base(), count);
+    detail::check_status(DP_DeepBaseModelCheckOK(base()));
   }
 };
 
@@ -1152,75 +678,35 @@ class DeepBaseModel : protected detail::ModelParameters<DP_DeepBaseModel> {
  **/
 class DeepPot : public DeepBaseModel {
  public:
-  /**
-   * @brief DP constructor without initialization.
-   **/
   DeepPot() = default;
-  /**
-   * @brief DP constructor with initialization.
-   * @param[in] model Path to the frozen .pt2 model.
-   * @param[in] gpu_rank The GPU rank.
-   * @param[in] file_content Must be empty. The runtime reads the .pt2 file.
-   **/
   DeepPot(const std::string& model,
           const int& gpu_rank = 0,
           const std::string& file_content = "") {
     init(model, gpu_rank, file_content);
   }
-  /**
-   * @brief Initialize the DP.
-   * @param[in] model Path to the frozen .pt2 model.
-   * @param[in] gpu_rank The GPU rank.
-   * @param[in] file_content Must be empty. The runtime reads the .pt2 file.
-   **/
   void init(const std::string& model,
             const int& gpu_rank = 0,
             const std::string& file_content = "") {
-    if (dp) {
-      std::cerr << "WARNING: The model is already initialized." << std::endl;
+    if (initialized()) {
       return;
     }
     const int size = detail::checked_count(file_content.size(), "File size");
-    dp = adopt(DP_NewDeepPotWithParam2(model.c_str(), gpu_rank,
-                                       file_content.c_str(), size),
-               DP_DeleteDeepPot, DP_DeepPotCheckOK);
-    dfparam = DP_DeepPotGetDimFParam(dp);
-    daparam = DP_DeepPotGetDimAParam(dp);
-    dchgspin = DP_DeepPotGetDimChgSpin(dp);
-    aparam_nall = DP_DeepPotIsAParamNAll(dp);
-    has_default_fparam_ = DP_DeepPotHasDefaultFParam(dp);
-  };
-
-  /**
-   * @brief Get the dimension of the charge/spin embedding input.
-   * @return The dimension of the charge/spin input (0 if the model has no
-   *charge/spin embedding).
-   **/
-  int dim_chg_spin() const {
-    assert(dp);
-    return dchgspin;
+    adopt(DP_NewDeepPotWithParam2(model.c_str(), gpu_rank, file_content.c_str(),
+                                  size),
+          DP_DeleteDeepPot, DP_DeepPotCheckOK, DP_DeepPotGetBase,
+          DP_DeepPotGetDimChgSpin);
   }
 
-  /**
-   * @brief Fix the charge/spin condition served for the rest of the run.
-   * It becomes the condition of every later evaluation that is not given one
-   * explicitly. Intended to be called once, before the first evaluation.
-   * @param[in] charge_spin The condition, of length dim_chg_spin().
-   **/
+  /// Set the current condition used when charge_spin is omitted.
   void set_charge_spin(const std::vector<double>& charge_spin) {
-    assert(dp);
-    DP_DeepPotSetChargeSpin(dp, charge_spin.data(),
-                            static_cast<int>(charge_spin.size()));
-    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    auto* dp = handle<DP_DeepPot>();
+    const int width =
+        detail::checked_count(charge_spin.size(), "Condition size");
+    DP_DeepPotSetChargeSpin(dp, charge_spin.data(), width);
+    detail::check_status(DP_DeepPotCheckOK(dp));
   }
 
-  /**
-   * @brief Evaluate a device-resident edge graph with FP64 edge vectors.
-   *
-   * Edge, coordinate, type, and output pointers reside on the model device.
-   * Frame and atomic parameters remain host-resident because LAMMPS assembles
-   * them from computes, fixes, and pair-style settings.
-   */
+  /// See DP_DeepPotComputeEdgesGPU for array shapes and communication.
   void compute_edges_gpu(double* d_atom_energy,
                          double* d_force,
                          double* d_atom_virial,
@@ -1234,6 +720,7 @@ class DeepPot : public DeepBaseModel {
                          const std::vector<double>& aparam,
                          const int nall_nodes = 0,
                          const InputNlist* comm_nlist = nullptr) {
+    auto* dp = handle<DP_DeepPot>();
     DP_DeepPotComputeEdgesGPU(dp, d_atom_energy, d_force, d_atom_virial,
                               d_coord, d_atype, d_edge_index, d_edge_vec, nloc,
                               nedge, fparam.empty() ? nullptr : fparam.data(),
@@ -1241,12 +728,10 @@ class DeepPot : public DeepBaseModel {
                               aparam.empty() ? nullptr : aparam.data(),
                               static_cast<int64_t>(aparam.size()), nall_nodes,
                               comm_nlist != nullptr ? comm_nlist->nl : nullptr);
-    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    detail::check_status(DP_DeepPotCheckOK(dp));
   }
 
-  /**
-   * @brief Evaluate a device-resident edge graph with FP32 edge vectors.
-   */
+  /// See DP_DeepPotComputeEdgesGPUFloat32 for array shapes and communication.
   void compute_edges_gpu(double* d_atom_energy,
                          double* d_force,
                          double* d_atom_virial,
@@ -1260,6 +745,7 @@ class DeepPot : public DeepBaseModel {
                          const std::vector<double>& aparam,
                          const int nall_nodes = 0,
                          const InputNlist* comm_nlist = nullptr) {
+    auto* dp = handle<DP_DeepPot>();
     DP_DeepPotComputeEdgesGPUFloat32(
         dp, d_atom_energy, d_force, d_atom_virial, d_coord, d_atype,
         d_edge_index, d_edge_vec, nloc, nedge,
@@ -1268,24 +754,13 @@ class DeepPot : public DeepBaseModel {
         aparam.empty() ? nullptr : aparam.data(),
         static_cast<int64_t>(aparam.size()), nall_nodes,
         comm_nlist != nullptr ? comm_nlist->nl : nullptr);
-    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    detail::check_status(DP_DeepPotCheckOK(dp));
   }
 
-  /**
-   * @brief Evaluate a compact canonical graph on the model device.
-   *
-   * ``d_virial`` may be null when the virial is not requested.
-   * ``d_atom_virial`` may be null, and then so may the source CSR unless
-   * canonical_graph_requires_source_csr() holds. ``d_coord`` holds the node
-   * positions, ``world`` the MPI communicator of a system on several ranks
-   * and ``box`` the cell of a periodic system, which a model with a
-   * long-range module reads (has_long_range()). ``halo`` is the halo exchange
-   * of a node set with halo nodes, which a model with further message-passing
-   * blocks reads (canonical_graph_requires_halo()) with ``world``. A null
-   * pointer omits any of them for a model that does not read it. A non-null
-   * ``stream`` is the caller's accelerator stream on the model device. The
-   * arguments have the semantics of DP_DPA4ComputeCanonicalGraphGPU2.
-   */
+  /// Evaluate a compact graph with optional engine callbacks.
+  /// @see DP_DPA4ComputeCanonicalGraphGPUStep
+  /// @see DP_DPA4ComputeCanonicalGraphGPU2 for the long-range inputs.
+  /// @see canonical_graph.h for array layout, ownership and stream order.
   void compute_canonical_graph_gpu(double* d_atom_energy,
                                    double* d_force,
                                    double* d_virial,
@@ -1306,542 +781,307 @@ class DeepPot : public DeepBaseModel {
                                    const int64_t edge_storage,
                                    void* stream = nullptr,
                                    const DP_CanonicalStep* step = nullptr) {
+    auto* dp = handle<DP_DeepPot>();
     DP_DPA4ComputeCanonicalGraphGPUStep(
         dp, d_atom_energy, d_force, d_virial, d_atom_virial, d_atype, d_source,
         index_width, d_edge_vec, d_destination_row_ptr, d_source_row_ptr,
         d_source_order, d_coord, world, halo, box, nloc, nall_nodes,
         edge_storage, stream, step);
-    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    detail::check_status(DP_DeepPotCheckOK(dp));
   }
 
-  /**
-   * @brief Query whether every compact canonical evaluation reads the source
-   * CSR.
-   */
+  /// Return true if calls without atomic virials still need the source CSR.
   bool canonical_graph_requires_source_csr() const {
+    auto* dp = handle<DP_DeepPot>();
     const bool result = DP_DeepPotCanonicalGraphRequiresSourceCSR(dp);
-    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    detail::check_status(DP_DeepPotCheckOK(dp));
     return result;
   }
 
-  /**
-   * @brief Query whether a compact canonical evaluation of a node set with
-   * halo nodes requires its halo exchange; see
-   * DP_DeepPotCanonicalGraphRequiresHalo.
-   */
+  /// Return true if halo nodes require a feature exchange.
   bool canonical_graph_requires_halo() const {
+    auto* dp = handle<DP_DeepPot>();
     const bool result = DP_DeepPotCanonicalGraphRequiresHalo(dp);
-    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    detail::check_status(DP_DeepPotCheckOK(dp));
     return result;
   }
 
-  /** Canonical subdivision plan, with zero hops when unavailable. */
+  /// Canonical subdivision plan, with zero hops when unavailable.
   DP_CanonicalSlab canonical_slab() const {
-    return DP_DeepPotGetCanonicalSlab(dp);
+    auto* dp = handle<DP_DeepPot>();
+    const auto slab = DP_DeepPotGetCanonicalSlab(dp);
+    detail::check_status(DP_DeepPotCheckOK(dp));
+    return slab;
   }
 
-  /**
-   * @brief Query whether the model carries a long-range module, which
-   * evaluates complete systems; see DP_DeepPotHasLongRange.
-   */
+  /// A long-range module requires a complete system.
   bool has_long_range() const {
+    auto* dp = handle<DP_DeepPot>();
     const bool result = DP_DeepPotHasLongRange(dp);
-    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    detail::check_status(DP_DeepPotCheckOK(dp));
     return result;
   }
 
-  /**
-   * @brief Query whether the loaded artifact supports device-edge inference.
-   */
+  /// Use host inference if false. Otherwise use compute_canonical_graph_gpu
+  /// for canonical graphs or choose the compute_edges_gpu overload with
+  /// uses_fp32_edge_vectors().
   bool supports_device_edge_inference() const {
+    auto* dp = handle<DP_DeepPot>();
     const bool result = DP_DeepPotSupportsDeviceEdgeInference(dp);
-    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    detail::check_status(DP_DeepPotCheckOK(dp));
     return result;
   }
 
-  /**
-   * @brief Query whether the loaded artifact expects FP32 edge vectors.
-   */
+  /// Return true if ordinary GPU edge vectors must use FP32.
   bool uses_fp32_edge_vectors() const {
+    auto* dp = handle<DP_DeepPot>();
     const bool result = DP_DeepPotUsesFP32EdgeVectors(dp);
-    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    detail::check_status(DP_DeepPotCheckOK(dp));
     return result;
   }
 
-  /**
-   * @brief Query whether the compact canonical graph ABI is active.
-   */
+  /// Return true if the GPU path requires a compact canonical graph.
   bool uses_canonical_graph_inference() const {
+    auto* dp = handle<DP_DeepPot>();
     const bool result = DP_DeepPotUsesCanonicalGraphInference(dp);
-    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    detail::check_status(DP_DeepPotCheckOK(dp));
     return result;
   }
 
-  /**
-   * @brief Evaluate the energy, force and virial by using this DP.
-   * @param[out] ener The system energy.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin input. The array can be of size:
-   * nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored
-   *default_chg_spin.
-   * @warning Natoms should not be zero when computing multiple frames.
-   **/
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
+  void compute(ENERGYVTYPE& ener,
+               std::vector<VALUETYPE>& force,
+               std::vector<VALUETYPE>& virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
     compute(ener, force, virial, {nullptr, nullptr}, coord, atype, box, fparam,
             aparam, charge_spin);
   }
-  /**
-   * @brief Evaluate the energy, force, virial, atomic energy, and atomic virial
-   *by using this DP.
-   * @param[out] ener The system energy.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[out] atom_energy The atomic energy.
-   * @param[out] atom_virial The atomic virial.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin input. The array can be of size:
-   * nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored
-   *default_chg_spin.
-   * @warning Natoms should not be zero when computing multiple frames.
-   **/
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& virial,
-      std::vector<VALUETYPE>& atom_energy,
-      std::vector<VALUETYPE>& atom_virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
+  void compute(ENERGYVTYPE& ener,
+               std::vector<VALUETYPE>& force,
+               std::vector<VALUETYPE>& virial,
+               std::vector<VALUETYPE>& atom_energy,
+               std::vector<VALUETYPE>& atom_virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
     compute(ener, force, virial, {&atom_energy, &atom_virial}, coord, atype,
             box, fparam, aparam, charge_spin);
   }
 
-  /// Each non-null output requests its corresponding per-atom field.
+  /// Select the atomic energy and virial fields independently.
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& virial,
-      const deepmd::AtomicOutputs<VALUETYPE>& atomic,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    const int nframes =
-        detail::frame_count(coord.size(), atype.size(), box.size());
+  void compute(ENERGYVTYPE& ener,
+               std::vector<VALUETYPE>& force,
+               std::vector<VALUETYPE>& virial,
+               const deepmd::AtomicOutputs<VALUETYPE>& atomic,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
+    auto* dp = handle<DP_DeepPot>();
     const size_t natoms = atype.size();
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-
-    double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(coord.size());
-    virial.resize(static_cast<size_t>(nframes) * 9);
-    VALUETYPE* force_ = force.data();
-    VALUETYPE* virial_ = virial.data();
-    const size_t rows = static_cast<size_t>(nframes) * natoms;
-    VALUETYPE empty;
-    auto* atomic_ener_ = detail::output_buffer(atomic.energy, rows, empty);
-    auto* atomic_virial_ =
-        detail::output_buffer(atomic.virial, rows * 9, empty);
-    std::vector<VALUETYPE> fparam_, aparam_;
-    validate_fparam_aparam(nframes, natoms, fparam, aparam);
-    tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
-    tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
-    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
-    std::vector<VALUETYPE> charge_spin_tiled_;
-    const VALUETYPE* charge_spin__ = validate_charge_spin(
-        charge_spin, dchgspin, nframes, charge_spin_tiled_);
-
-    _DP_DeepPotCompute<VALUETYPE>(
-        dp, nframes, natoms, coord_, atype_, box_, fparam__, aparam__,
-        charge_spin__, ener_, force_, virial_, atomic_ener_, atomic_virial_);
-    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    const int nframes = detail::frame_count(coord.size(), natoms, box.size());
+    const detail::FrameParameters<VALUETYPE> params(
+        layout, nframes, natoms, 0, fparam, aparam, charge_spin);
+    detail::EnergyOutputs<VALUETYPE> out(nframes, natoms, ener, force, virial,
+                                         atomic);
+    detail::EnergyAPI<VALUETYPE>::potential(
+        dp, nframes, natoms, coord.data(), atype.data(),
+        box.empty() ? nullptr : box.data(), params.frame, params.atom,
+        params.condition, out.energy, out.force, out.virial, out.atomic_energy,
+        out.atomic_virial);
+    detail::check_status(DP_DeepPotCheckOK(dp));
   }
 
-  /**
-   * @brief Evaluate one frame with an external neighbor list.
-   * @param[out] ener System energy as a scalar or a one-element vector.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[in] coord Atomic coordinates of size natoms x 3.
-   * @param[in] atype Atom types of size natoms.
-   * @param[in] box Nine cell components, or empty for a nonperiodic system.
-   * @param[in] nghost Number of ghost atoms included in natoms.
-   * @param[in] lmp_list The external neighbor list.
-   * @param[in] ago Set to zero when the list is rebuilt.
-   * @param[in] fparam Frame parameters of size dim_fparam.
-   * @param[in] aparam Atomic parameters for the owned atoms, of size
-   * (natoms - nghost) x dim_aparam.
-   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
-   * empty to use the stored default_chg_spin.
-   **/
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const int nghost,
-      const InputNlist& lmp_list,
-      const int& ago,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
+  void compute(ENERGYVTYPE& ener,
+               std::vector<VALUETYPE>& force,
+               std::vector<VALUETYPE>& virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const int nghost,
+               const InputNlist& lmp_list,
+               const int& ago,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
     compute(ener, force, virial, {nullptr, nullptr}, coord, atype, box, nghost,
             lmp_list, ago, fparam, aparam, charge_spin);
   }
-  /**
-   * @brief Evaluate one frame with an external neighbor list.
-   * @param[out] ener System energy as a scalar or a one-element vector.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[out] atom_energy The atomic energy.
-   * @param[out] atom_virial The atomic virial.
-   * @param[in] coord Atomic coordinates of size natoms x 3.
-   * @param[in] atype Atom types of size natoms.
-   * @param[in] box Nine cell components, or empty for a nonperiodic system.
-   * @param[in] nghost Number of ghost atoms included in natoms.
-   * @param[in] lmp_list The external neighbor list.
-   * @param[in] ago Set to zero when the list is rebuilt.
-   * @param[in] fparam Frame parameters of size dim_fparam.
-   * @param[in] aparam Atomic parameters for the owned atoms, of size
-   * (natoms - nghost) x dim_aparam.
-   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
-   * empty to use the stored default_chg_spin.
-   **/
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& virial,
-      std::vector<VALUETYPE>& atom_energy,
-      std::vector<VALUETYPE>& atom_virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const int nghost,
-      const InputNlist& lmp_list,
-      const int& ago,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
+  void compute(ENERGYVTYPE& ener,
+               std::vector<VALUETYPE>& force,
+               std::vector<VALUETYPE>& virial,
+               std::vector<VALUETYPE>& atom_energy,
+               std::vector<VALUETYPE>& atom_virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const int nghost,
+               const InputNlist& lmp_list,
+               const int& ago,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
     compute(ener, force, virial, {&atom_energy, &atom_virial}, coord, atype,
             box, nghost, lmp_list, ago, fparam, aparam, charge_spin);
   }
 
-  /// Each non-null output requests its corresponding per-atom field.
+  /// Select the atomic energy and virial fields independently.
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& virial,
-      const deepmd::AtomicOutputs<VALUETYPE>& atomic,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const int nghost,
-      const InputNlist& lmp_list,
-      const int& ago,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
+  void compute(ENERGYVTYPE& ener,
+               std::vector<VALUETYPE>& force,
+               std::vector<VALUETYPE>& virial,
+               const deepmd::AtomicOutputs<VALUETYPE>& atomic,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const int nghost,
+               const InputNlist& lmp_list,
+               const int& ago,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
+    auto* dp = handle<DP_DeepPot>();
     constexpr int nframes = 1;
     const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
                                                      box.size(), nghost);
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-
-    double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(coord.size());
-    virial.resize(static_cast<size_t>(nframes) * 9);
-    VALUETYPE* force_ = force.data();
-    VALUETYPE* virial_ = virial.data();
-    const size_t rows = static_cast<size_t>(nframes) * natoms;
-    VALUETYPE empty;
-    auto* atomic_ener_ = detail::output_buffer(atomic.energy, rows, empty);
-    auto* atomic_virial_ =
-        detail::output_buffer(atomic.virial, rows * 9, empty);
-    validate_fparam_aparam(nframes, aparam_nall ? natoms : natoms - nghost,
-                           fparam, aparam);
-    const VALUETYPE* fparam__ = fparam.empty() ? nullptr : fparam.data();
-    const VALUETYPE* aparam__ = aparam.empty() ? nullptr : aparam.data();
-    std::vector<VALUETYPE> charge_spin_tiled_;
-    const VALUETYPE* charge_spin__ = validate_charge_spin(
-        charge_spin, dchgspin, nframes, charge_spin_tiled_);
-
-    _DP_DeepPotComputeNList<VALUETYPE>(dp, nframes, natoms, coord_, atype_,
-                                       box_, nghost, lmp_list.nl, ago, fparam__,
-                                       aparam__, charge_spin__, ener_, force_,
-                                       virial_, atomic_ener_, atomic_virial_);
-    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    const detail::FrameParameters<VALUETYPE> params(
+        layout, nframes, natoms, nghost, fparam, aparam, charge_spin);
+    detail::EnergyOutputs<VALUETYPE> out(nframes, natoms, ener, force, virial,
+                                         atomic);
+    detail::EnergyAPI<VALUETYPE>::potential_list(
+        dp, nframes, natoms, coord.data(), atype.data(),
+        box.empty() ? nullptr : box.data(), nghost, lmp_list.nl, ago,
+        params.frame, params.atom, params.condition, out.energy, out.force,
+        out.virial, out.atomic_energy, out.atomic_virial);
+    detail::check_status(DP_DeepPotCheckOK(dp));
   }
-  /**
-   * @brief Evaluate the energy, force and virial by using this DP with the
-   *mixed type.
-   * @param[out] ener The system energy.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[in] nframes The number of frames.
-   * @param[in] coord The coordinates of atoms, with size nframes x natoms x 3.
-   * @param[in] atype The atom types, with size nframes x natoms.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam.
-   **/
+  /// Supply N types per frame, with the same N in each frame. Each call
+  /// uses the current condition. For distinct conditions group frames and
+  /// call set_charge_spin before each group.
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute_mixed_type(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& virial,
-      const int& nframes,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>()) {
+  void compute_mixed_type(ENERGYVTYPE& ener,
+                          std::vector<VALUETYPE>& force,
+                          std::vector<VALUETYPE>& virial,
+                          const int& nframes,
+                          const std::vector<VALUETYPE>& coord,
+                          const std::vector<int>& atype,
+                          const std::vector<VALUETYPE>& box,
+                          const std::vector<VALUETYPE>& fparam = {},
+                          const std::vector<VALUETYPE>& aparam = {}) {
     compute_mixed_type(ener, force, virial, {nullptr, nullptr}, nframes, coord,
                        atype, box, fparam, aparam);
   }
-  /**
-   * @brief Evaluate the energy, force, virial, atomic energy, and atomic virial
-   *by using this DP with the mixed type.
-   * @param[out] ener The system energy.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[out] atom_energy The atomic energy.
-   * @param[out] atom_virial The atomic virial.
-   * @param[in] nframes The number of frames.
-   * @param[in] coord The coordinates of atoms, with size nframes x natoms x 3.
-   * @param[in] atype The atom types, with size nframes x natoms.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam.
-   **/
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute_mixed_type(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& virial,
-      std::vector<VALUETYPE>& atom_energy,
-      std::vector<VALUETYPE>& atom_virial,
-      const int& nframes,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>()) {
+  void compute_mixed_type(ENERGYVTYPE& ener,
+                          std::vector<VALUETYPE>& force,
+                          std::vector<VALUETYPE>& virial,
+                          std::vector<VALUETYPE>& atom_energy,
+                          std::vector<VALUETYPE>& atom_virial,
+                          const int& nframes,
+                          const std::vector<VALUETYPE>& coord,
+                          const std::vector<int>& atype,
+                          const std::vector<VALUETYPE>& box,
+                          const std::vector<VALUETYPE>& fparam = {},
+                          const std::vector<VALUETYPE>& aparam = {}) {
     compute_mixed_type(ener, force, virial, {&atom_energy, &atom_virial},
                        nframes, coord, atype, box, fparam, aparam);
   }
 
-  /// Each non-null output requests its corresponding per-atom field.
+  /// Select the atomic energy and virial fields independently.
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute_mixed_type(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& virial,
-      const deepmd::AtomicOutputs<VALUETYPE>& atomic,
-      const int& nframes,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>()) {
+  void compute_mixed_type(ENERGYVTYPE& ener,
+                          std::vector<VALUETYPE>& force,
+                          std::vector<VALUETYPE>& virial,
+                          const deepmd::AtomicOutputs<VALUETYPE>& atomic,
+                          const int& nframes,
+                          const std::vector<VALUETYPE>& coord,
+                          const std::vector<int>& atype,
+                          const std::vector<VALUETYPE>& box,
+                          const std::vector<VALUETYPE>& fparam = {},
+                          const std::vector<VALUETYPE>& aparam = {}) {
+    auto* dp = handle<DP_DeepPot>();
     const size_t natoms = detail::mixed_type_atoms(nframes, coord.size(),
                                                    atype.size(), box.size());
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-
-    double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(coord.size());
-    virial.resize(static_cast<size_t>(nframes) * 9);
-    VALUETYPE* force_ = force.data();
-    VALUETYPE* virial_ = virial.data();
-    const size_t rows = static_cast<size_t>(nframes) * natoms;
-    VALUETYPE empty;
-    auto* atomic_ener_ = detail::output_buffer(atomic.energy, rows, empty);
-    auto* atomic_virial_ =
-        detail::output_buffer(atomic.virial, rows * 9, empty);
-    std::vector<VALUETYPE> fparam_, aparam_;
-    validate_fparam_aparam(nframes, natoms, fparam, aparam);
-    tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
-    tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
-    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
-
-    _DP_DeepPotComputeMixedType<VALUETYPE>(
-        dp, nframes, natoms, coord_, atype_, box_, fparam__, aparam__, ener_,
-        force_, virial_, atomic_ener_, atomic_virial_);
-    DP_CHECK_OK(DP_DeepPotCheckOK, dp);
+    const detail::FrameParameters<VALUETYPE> params(layout, nframes, natoms, 0,
+                                                    fparam, aparam);
+    detail::EnergyOutputs<VALUETYPE> out(nframes, natoms, ener, force, virial,
+                                         atomic);
+    detail::EnergyAPI<VALUETYPE>::mixed(
+        dp, nframes, natoms, coord.data(), atype.data(),
+        box.empty() ? nullptr : box.data(), params.frame, params.atom,
+        out.energy, out.force, out.virial, out.atomic_energy,
+        out.atomic_virial);
+    detail::check_status(DP_DeepPotCheckOK(dp));
   }
-
- private:
-  DP_DeepPot* dp = nullptr;
-  int dchgspin = 0;
 };
 
 /**
- * @brief Deep Spin.
+ * @brief Evaluate atomic moments with the same layouts as DeepBaseModel.
+ * Supply spin (F, N, 3) in Bohr magnetons, with zeros for nonmagnetic
+ * sites. Magnetic forces have the same shape in eV per Bohr magneton.
  *
  * With an external neighbor list, supply exactly one frame. For standalone
  * batches, use an energy vector with one value per frame.
  **/
 class DeepSpin : public DeepBaseModel {
  public:
-  /**
-   * @brief DP constructor without initialization.
-   **/
   DeepSpin() = default;
-  /**
-   * @brief DP constructor with initialization.
-   * @param[in] model Path to the frozen .pt2 model.
-   * @param[in] gpu_rank The GPU rank.
-   * @param[in] file_content Must be empty. The runtime reads the .pt2 file.
-   **/
   DeepSpin(const std::string& model,
            const int& gpu_rank = 0,
            const std::string& file_content = "") {
     init(model, gpu_rank, file_content);
   }
-  /**
-   * @brief Initialize the DP.
-   * @param[in] model Path to the frozen .pt2 model.
-   * @param[in] gpu_rank The GPU rank.
-   * @param[in] file_content Must be empty. The runtime reads the .pt2 file.
-   **/
   void init(const std::string& model,
             const int& gpu_rank = 0,
             const std::string& file_content = "") {
-    if (dp) {
-      std::cerr << "WARNING: The model is already initialized." << std::endl;
+    if (initialized()) {
       return;
     }
     const int size = detail::checked_count(file_content.size(), "File size");
-    dp = adopt(DP_NewDeepSpinWithParam2(model.c_str(), gpu_rank,
-                                        file_content.c_str(), size),
-               DP_DeleteDeepSpin, DP_DeepSpinCheckOK);
-    dfparam = DP_DeepSpinGetDimFParam(dp);
-    daparam = DP_DeepSpinGetDimAParam(dp);
-    dchgspin = DP_DeepSpinGetDimChgSpin(dp);
-    aparam_nall = DP_DeepSpinIsAParamNAll(dp);
-    has_default_fparam_ = DP_DeepSpinHasDefaultFParam(dp);
-  };
+    adopt(DP_NewDeepSpinWithParam2(model.c_str(), gpu_rank,
+                                   file_content.c_str(), size),
+          DP_DeleteDeepSpin, DP_DeepSpinCheckOK, DP_DeepSpinGetBase,
+          DP_DeepSpinGetDimChgSpin);
+  }
 
   /** Return magnetic-type flags in model type order, or an empty vector
    * when the backend supplies no magnetic-type metadata. */
   std::vector<bool> get_use_spin() const {
-    std::vector<int> flags(numb_types());
-    const int n =
-        DP_DeepSpinGetUseSpin(dp, flags.data(), static_cast<int>(flags.size()));
-    DP_CHECK_OK(DP_DeepSpinCheckOK, dp);
+    auto* dp = handle<DP_DeepSpin>();
+    const int count = numb_types();
+    std::vector<int> flags(count);
+    const int n = DP_DeepSpinGetUseSpin(dp, flags.data(), count);
+    detail::check_status(DP_DeepSpinCheckOK(dp));
     return std::vector<bool>(flags.begin(), flags.begin() + n);
   }
 
-  /**
-   * @brief Get the dimension of the charge/spin embedding input.
-   * @return The dimension of the charge/spin input (0 if the model has no
-   *charge/spin embedding).
-   **/
-  int dim_chg_spin() const {
-    assert(dp);
-    return dchgspin;
-  }
-
-  /**
-   * @brief Fix the charge/spin condition served for the rest of the run.
-   * It becomes the condition of every later evaluation that is not given one
-   * explicitly. Intended to be called once, before the first evaluation.
-   * @param[in] charge_spin The condition, of length dim_chg_spin().
-   **/
+  /// Set the current condition used when charge_spin is omitted.
   void set_charge_spin(const std::vector<double>& charge_spin) {
-    assert(dp);
-    DP_DeepSpinSetChargeSpin(dp, charge_spin.data(),
-                             static_cast<int>(charge_spin.size()));
-    DP_CHECK_OK(DP_DeepSpinCheckOK, dp);
+    auto* dp = handle<DP_DeepSpin>();
+    const int width =
+        detail::checked_count(charge_spin.size(), "Condition size");
+    DP_DeepSpinSetChargeSpin(dp, charge_spin.data(), width);
+    detail::check_status(DP_DeepSpinCheckOK(dp));
   }
 
-  /**
-   * @brief Evaluate a compact canonical graph on the model device.
-   *
-   * Graph, moment, and output pointers reside on the model device; the halo
-   * rows of the moment carry their owner's value. ``d_virial`` may be null
-   * when the virial is not requested. ``d_atom_virial`` may be null, and then
-   * so may the source CSR unless canonical_graph_requires_source_csr()
-   * holds. ``world`` and ``halo`` are the MPI communicator
-   * of a system on several ranks and the halo exchange of a node set with
-   * halo nodes, which a model with further message-passing blocks reads
-   * (canonical_graph_requires_halo()); a null pointer omits either for a
-   * model that does not read it. A non-null ``stream`` is the caller's
-   * accelerator stream on the model device, with the semantics of
-   * DP_DPA4ComputeCanonicalGraphGPU2.
-   */
+  /// Evaluate a compact graph with optional engine callbacks.
+  /// @see DP_DPA4SpinComputeCanonicalGraphGPUStep
+  /// @see DP_DPA4SpinComputeCanonicalGraphGPU2 for the moment inputs.
+  /// @see canonical_graph.h for array layout, ownership and stream order.
   void compute_canonical_graph_gpu(double* d_atom_energy,
                                    double* d_force,
                                    double* d_force_mag,
@@ -1862,1478 +1102,587 @@ class DeepSpin : public DeepBaseModel {
                                    const int64_t edge_storage,
                                    void* stream = nullptr,
                                    const DP_CanonicalStep* step = nullptr) {
+    auto* dp = handle<DP_DeepSpin>();
     DP_DPA4SpinComputeCanonicalGraphGPUStep(
         dp, d_atom_energy, d_force, d_force_mag, d_virial, d_atom_virial,
         d_atype, d_source, index_width, d_edge_vec, d_destination_row_ptr,
         d_source_row_ptr, d_source_order, d_spin, world, halo, nloc, nall_nodes,
         edge_storage, stream, step);
-    DP_CHECK_OK(DP_DeepSpinCheckOK, dp);
+    detail::check_status(DP_DeepSpinCheckOK(dp));
   }
 
-  /**
-   * @brief Query whether the compact canonical graph ABI is active.
-   */
+  /// Return true if the GPU path requires a compact canonical graph.
   bool uses_canonical_graph_inference() const {
+    auto* dp = handle<DP_DeepSpin>();
     const bool result = DP_DeepSpinUsesCanonicalGraphInference(dp);
-    DP_CHECK_OK(DP_DeepSpinCheckOK, dp);
+    detail::check_status(DP_DeepSpinCheckOK(dp));
     return result;
   }
 
-  /**
-   * @brief Query whether every compact canonical evaluation reads the source
-   * CSR; see DP_DeepSpinCanonicalGraphRequiresSourceCSR.
-   */
+  /// Return true if calls without atomic virials still need the source CSR.
   bool canonical_graph_requires_source_csr() const {
+    auto* dp = handle<DP_DeepSpin>();
     const bool result = DP_DeepSpinCanonicalGraphRequiresSourceCSR(dp);
-    DP_CHECK_OK(DP_DeepSpinCheckOK, dp);
+    detail::check_status(DP_DeepSpinCheckOK(dp));
     return result;
   }
 
-  /**
-   * @brief Query whether a compact canonical evaluation of a node set with
-   * halo nodes requires its halo exchange; see
-   * DP_DeepSpinCanonicalGraphRequiresHalo.
-   */
+  /// Return true if halo nodes require a feature exchange.
   bool canonical_graph_requires_halo() const {
+    auto* dp = handle<DP_DeepSpin>();
     const bool result = DP_DeepSpinCanonicalGraphRequiresHalo(dp);
-    DP_CHECK_OK(DP_DeepSpinCheckOK, dp);
+    detail::check_status(DP_DeepSpinCheckOK(dp));
     return result;
   }
 
-  /**
-   * @brief Query whether the native spin scheme is active.
-   */
+  /// Return true if the model takes moments directly as physical inputs.
   bool uses_native_spin_scheme() const {
+    auto* dp = handle<DP_DeepSpin>();
     const bool result = DP_DeepSpinUsesNativeSpinScheme(dp);
-    DP_CHECK_OK(DP_DeepSpinCheckOK, dp);
+    detail::check_status(DP_DeepSpinCheckOK(dp));
     return result;
   }
 
   /** Per-type virtual displacement multipliers, empty for native spin. */
   std::vector<double> virtual_scale() const {
+    auto* dp = handle<DP_DeepSpin>();
     const double* values = DP_DeepSpinGetVirtualScale(dp);
+    detail::check_status(DP_DeepSpinCheckOK(dp));
     if (!values) {
       return {};
     }
     return {values, values + numb_types()};
   }
 
-  /**
-   * @brief Evaluate the energy, force, magnetic force and virial by using this
-   *DP spin model.
-   * @param[out] ener The system energy.
-   * @param[out] force The force on each atom.
-   * @param[out] force_mag The magnetic force on each atom.
-   * @param[out] virial The virial.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should
-   *be of size nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin input. The array can be of size:
-   * nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored default_chg_spin.
-   * @warning Natoms should not be zero when computing multiple frames.
-   **/
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& force_mag,
-      std::vector<VALUETYPE>& virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<VALUETYPE>& spin,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
+  void compute(ENERGYVTYPE& ener,
+               std::vector<VALUETYPE>& force,
+               std::vector<VALUETYPE>& force_mag,
+               std::vector<VALUETYPE>& virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<VALUETYPE>& spin,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
     compute(ener, force, force_mag, virial, {nullptr, nullptr}, coord, spin,
             atype, box, fparam, aparam, charge_spin);
   }
 
-  /**
-   * @brief Evaluate the energy, force, magnetic force, virial, atomic energy,
-   *and atomic virial by using this DP spin model.
-   * @param[out] ener The system energy.
-   * @param[out] force The force on each atom.
-   * @param[out] force_mag The magnetic force on each atom.
-   * @param[out] virial The virial.
-   * @param[out] atom_energy The atomic energy.
-   * @param[out] atom_virial The atomic virial.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should
-   *be of size nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin input. The array can be of size:
-   * nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored default_chg_spin.
-   * @warning Natoms should not be zero when computing multiple frames.
-   **/
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& force_mag,
-      std::vector<VALUETYPE>& virial,
-      std::vector<VALUETYPE>& atom_energy,
-      std::vector<VALUETYPE>& atom_virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<VALUETYPE>& spin,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
+  void compute(ENERGYVTYPE& ener,
+               std::vector<VALUETYPE>& force,
+               std::vector<VALUETYPE>& force_mag,
+               std::vector<VALUETYPE>& virial,
+               std::vector<VALUETYPE>& atom_energy,
+               std::vector<VALUETYPE>& atom_virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<VALUETYPE>& spin,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
     compute(ener, force, force_mag, virial, {&atom_energy, &atom_virial}, coord,
             spin, atype, box, fparam, aparam, charge_spin);
   }
 
-  /// Each non-null output requests its corresponding per-atom field.
+  /// Select the atomic energy and virial fields independently.
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& force_mag,
-      std::vector<VALUETYPE>& virial,
-      const deepmd::AtomicOutputs<VALUETYPE>& atomic,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<VALUETYPE>& spin,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    const int nframes =
-        detail::frame_count(coord.size(), atype.size(), box.size());
+  void compute(ENERGYVTYPE& ener,
+               std::vector<VALUETYPE>& force,
+               std::vector<VALUETYPE>& force_mag,
+               std::vector<VALUETYPE>& virial,
+               const deepmd::AtomicOutputs<VALUETYPE>& atomic,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<VALUETYPE>& spin,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
+    auto* dp = handle<DP_DeepSpin>();
     const size_t natoms = atype.size();
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-
-    double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(coord.size());
-    force_mag.resize(coord.size());
-    virial.resize(static_cast<size_t>(nframes) * 9);
-    VALUETYPE* force_ = force.data();
-    VALUETYPE* force_mag_ = force_mag.data();
-    VALUETYPE* virial_ = virial.data();
-    const size_t rows = static_cast<size_t>(nframes) * natoms;
-    VALUETYPE empty;
-    auto* atomic_ener_ = detail::output_buffer(atomic.energy, rows, empty);
-    auto* atomic_virial_ =
-        detail::output_buffer(atomic.virial, rows * 9, empty);
-    std::vector<VALUETYPE> fparam_, aparam_;
-    validate_fparam_aparam(nframes, natoms, fparam, aparam);
-    tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
-    tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
-    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
-    // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
-    // non-charge_spin models still work against an older libdeepmd_c.
-    std::vector<VALUETYPE> charge_spin_tiled_;
-    const VALUETYPE* charge_spin__ = validate_charge_spin(
-        charge_spin, dchgspin, nframes, charge_spin_tiled_);
-
-    _DP_DeepSpinCompute<VALUETYPE>(dp, nframes, natoms, coord_, spin_, atype_,
-                                   box_, fparam__, aparam__, charge_spin__,
-                                   ener_, force_, force_mag_, virial_,
-                                   atomic_ener_, atomic_virial_);
-    DP_CHECK_OK(DP_DeepSpinCheckOK, dp);
+    const int nframes = detail::frame_count(coord.size(), natoms, box.size());
+    const auto* moments = detail::checked_spin(spin, coord.size());
+    const detail::FrameParameters<VALUETYPE> params(
+        layout, nframes, natoms, 0, fparam, aparam, charge_spin);
+    detail::EnergyOutputs<VALUETYPE> out(nframes, natoms, ener, force, virial,
+                                         atomic, &force_mag);
+    detail::EnergyAPI<VALUETYPE>::spin(
+        dp, nframes, natoms, coord.data(), moments, atype.data(),
+        box.empty() ? nullptr : box.data(), params.frame, params.atom,
+        params.condition, out.energy, out.force, out.magnetic, out.virial,
+        out.atomic_energy, out.atomic_virial);
+    detail::check_status(DP_DeepSpinCheckOK(dp));
   }
 
-  /**
-   * @brief Evaluate one frame with an external neighbor list.
-   * @param[out] ener System energy as a scalar or a one-element vector.
-   * @param[out] force The force on each atom.
-   * @param[out] force_mag The magnetic force on each atom.
-   * @param[out] virial The virial.
-   * @param[in] coord Atomic coordinates of size natoms x 3.
-   * @param[in] spin Atomic spins of size natoms x 3. Use a zero vector
-   * for each nonmagnetic atom.
-   * @param[in] atype Atom types of size natoms.
-   * @param[in] box Nine cell components, or empty for a nonperiodic system.
-   * @param[in] nghost Number of ghost atoms included in natoms.
-   * @param[in] lmp_list The external neighbor list.
-   * @param[in] ago Set to zero when the list is rebuilt.
-   * @param[in] fparam Frame parameters of size dim_fparam.
-   * @param[in] aparam Atomic parameters for the owned atoms, of size
-   * (natoms - nghost) x dim_aparam.
-   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
-   * empty to use the stored default_chg_spin.
-   **/
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& force_mag,
-      std::vector<VALUETYPE>& virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<VALUETYPE>& spin,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const int nghost,
-      const InputNlist& lmp_list,
-      const int& ago,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
+  void compute(ENERGYVTYPE& ener,
+               std::vector<VALUETYPE>& force,
+               std::vector<VALUETYPE>& force_mag,
+               std::vector<VALUETYPE>& virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<VALUETYPE>& spin,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const int nghost,
+               const InputNlist& lmp_list,
+               const int& ago,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
     compute(ener, force, force_mag, virial, {nullptr, nullptr}, coord, spin,
             atype, box, nghost, lmp_list, ago, fparam, aparam, charge_spin);
   }
 
-  /**
-   * @brief Evaluate one frame with an external neighbor list.
-   * @param[out] ener System energy as a scalar or a one-element vector.
-   * @param[out] force The force on each atom.
-   * @param[out] force_mag The magnetic force on each atom.
-   * @param[out] virial The virial.
-   * @param[out] atom_energy The atomic energy.
-   * @param[out] atom_virial The atomic virial.
-   * @param[in] coord Atomic coordinates of size natoms x 3.
-   * @param[in] spin Atomic spins of size natoms x 3. Use a zero vector
-   * for each nonmagnetic atom.
-   * @param[in] atype Atom types of size natoms.
-   * @param[in] box Nine cell components, or empty for a nonperiodic system.
-   * @param[in] nghost Number of ghost atoms included in natoms.
-   * @param[in] lmp_list The external neighbor list.
-   * @param[in] ago Set to zero when the list is rebuilt.
-   * @param[in] fparam Frame parameters of size dim_fparam.
-   * @param[in] aparam Atomic parameters for the owned atoms, of size
-   * (natoms - nghost) x dim_aparam.
-   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
-   * empty to use the stored default_chg_spin.
-   **/
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& force_mag,
-      std::vector<VALUETYPE>& virial,
-      std::vector<VALUETYPE>& atom_energy,
-      std::vector<VALUETYPE>& atom_virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<VALUETYPE>& spin,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const int nghost,
-      const InputNlist& lmp_list,
-      const int& ago,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
+  void compute(ENERGYVTYPE& ener,
+               std::vector<VALUETYPE>& force,
+               std::vector<VALUETYPE>& force_mag,
+               std::vector<VALUETYPE>& virial,
+               std::vector<VALUETYPE>& atom_energy,
+               std::vector<VALUETYPE>& atom_virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<VALUETYPE>& spin,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const int nghost,
+               const InputNlist& lmp_list,
+               const int& ago,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
     compute(ener, force, force_mag, virial, {&atom_energy, &atom_virial}, coord,
             spin, atype, box, nghost, lmp_list, ago, fparam, aparam,
             charge_spin);
   }
 
-  /// Each non-null output requests its corresponding per-atom field.
+  /// Select the atomic energy and virial fields independently.
   template <typename VALUETYPE, typename ENERGYVTYPE>
-  void compute(
-      ENERGYVTYPE& ener,
-      std::vector<VALUETYPE>& force,
-      std::vector<VALUETYPE>& force_mag,
-      std::vector<VALUETYPE>& virial,
-      const deepmd::AtomicOutputs<VALUETYPE>& atomic,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<VALUETYPE>& spin,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const int nghost,
-      const InputNlist& lmp_list,
-      const int& ago,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
+  void compute(ENERGYVTYPE& ener,
+               std::vector<VALUETYPE>& force,
+               std::vector<VALUETYPE>& force_mag,
+               std::vector<VALUETYPE>& virial,
+               const deepmd::AtomicOutputs<VALUETYPE>& atomic,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<VALUETYPE>& spin,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const int nghost,
+               const InputNlist& lmp_list,
+               const int& ago,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
+    auto* dp = handle<DP_DeepSpin>();
     constexpr int nframes = 1;
     const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
                                                      box.size(), nghost);
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-    double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(coord.size());
-    force_mag.resize(coord.size());
-    virial.resize(static_cast<size_t>(nframes) * 9);
-    VALUETYPE* force_ = force.data();
-    VALUETYPE* force_mag_ = force_mag.data();
-    VALUETYPE* virial_ = virial.data();
-    const size_t rows = static_cast<size_t>(nframes) * natoms;
-    VALUETYPE empty;
-    auto* atomic_ener_ = detail::output_buffer(atomic.energy, rows, empty);
-    auto* atomic_virial_ =
-        detail::output_buffer(atomic.virial, rows * 9, empty);
-    validate_fparam_aparam(nframes, aparam_nall ? natoms : natoms - nghost,
-                           fparam, aparam);
-    const VALUETYPE* fparam__ = fparam.empty() ? nullptr : fparam.data();
-    const VALUETYPE* aparam__ = aparam.empty() ? nullptr : aparam.data();
-    // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
-    // non-charge_spin models still work against an older libdeepmd_c.
-    std::vector<VALUETYPE> charge_spin_tiled_;
-    const VALUETYPE* charge_spin__ = validate_charge_spin(
-        charge_spin, dchgspin, nframes, charge_spin_tiled_);
-    _DP_DeepSpinComputeNList<VALUETYPE>(
-        dp, nframes, natoms, coord_, spin_, atype_, box_, nghost, lmp_list.nl,
-        ago, fparam__, aparam__, charge_spin__, ener_, force_, force_mag_,
-        virial_, atomic_ener_, atomic_virial_);
-    DP_CHECK_OK(DP_DeepSpinCheckOK, dp);
+    const auto* moments = detail::checked_spin(spin, coord.size());
+    const detail::FrameParameters<VALUETYPE> params(
+        layout, nframes, natoms, nghost, fparam, aparam, charge_spin);
+    detail::EnergyOutputs<VALUETYPE> out(nframes, natoms, ener, force, virial,
+                                         atomic, &force_mag);
+    detail::EnergyAPI<VALUETYPE>::spin_list(
+        dp, nframes, natoms, coord.data(), moments, atype.data(),
+        box.empty() ? nullptr : box.data(), nghost, lmp_list.nl, ago,
+        params.frame, params.atom, params.condition, out.energy, out.force,
+        out.magnetic, out.virial, out.atomic_energy, out.atomic_virial);
+    detail::check_status(DP_DeepSpinCheckOK(dp));
   }
-
- private:
-  DP_DeepSpin* dp = nullptr;
-  int dchgspin = 0;
 };
 
 /**
- * @brief Deep Potential base model deviation.
+ * @brief Evaluate one frame with every model in path order.
+ *
+ * Provide 3N coordinates and either zero or nine cell values. Each member
+ * returns an energy, 3N force components and nine virial components, with
+ * optional per-atom fields. Ensembles return atomic energies and atomic
+ * virials together. Use the C API to request these fields independently.
+ * The first member supplies type and parameter metadata. Explicit parameters
+ * must match every member's width and ghost layout. Each member using a
+ * default must supply its own.
+ *
+ * For distributed evaluations requiring global normalization, evaluate each
+ * model individually and set its global count of mapped physical atoms.
+ * @see DeepBaseModel
+ * @see AtomicOutputs
  **/
 class DeepBaseModelDevi
     : protected detail::ModelParameters<DP_DeepBaseModelDevi> {
  public:
-  /**
-   * @brief DP model deviation constructor without initialization.
-   **/
   DeepBaseModelDevi() = default;
   virtual ~DeepBaseModelDevi() = default;
 
-  /**
-   * @brief Get the radius required for a shared neighbor list.
-   * @return The largest cutoff radius among all models.
-   **/
-  double cutoff() const {
-    assert(dpbase);
-    return DP_DeepBaseModelDeviGetCutoff(dpbase);
-  };
-  /**
-   * @brief Get the number of types.
-   * @return The number of types.
-   **/
-  int numb_types() const {
-    assert(dpbase);
-    return DP_DeepBaseModelDeviGetNumbTypes(dpbase);
-  };
-  /**
-   * @brief Get the number of types with spin.
-   * @return The number of types with spin.
-   **/
+  /// Largest member cutoff in angstroms.
+  double cutoff() const { return DP_DeepBaseModelDeviGetCutoff(base()); }
+  /// Number of atom types.
+  int numb_types() const { return DP_DeepBaseModelDeviGetNumbTypes(base()); }
+  /// Number of magnetic atom types.
   int numb_types_spin() const {
-    assert(dpbase);
-    return DP_DeepBaseModelDeviGetNumbTypesSpin(dpbase);
-  };
-  /**
-   * @brief Get the dimension of the frame parameter.
-   * @return The dimension of the frame parameter.
-   **/
+    return DP_DeepBaseModelDeviGetNumbTypesSpin(base());
+  }
+  /// Number of charge and spin values per frame, or zero if unconditioned.
+  int dim_chg_spin() const {
+    base();
+    return layout.condition;
+  }
+
+  /// Number of parameter values per frame.
   int dim_fparam() const {
-    assert(dpbase);
-    return dfparam;
+    base();
+    return layout.frame;
   }
-  /**
-   * @brief Get the dimension of the atomic parameter.
-   * @return The dimension of the atomic parameter.
-   **/
+  /// Number of parameter values per atom.
   int dim_aparam() const {
-    assert(dpbase);
-    return daparam;
+    base();
+    return layout.atom;
   }
-  /**
-   * @brief Check if the model has default frame parameters.
-   * @return true if the model has default frame parameters.
-   **/
+  /// Return true if the first member supplies default frame parameters.
   bool has_default_fparam() const {
-    assert(dpbase);
-    return has_default_fparam_;
+    base();
+    return layout.default_frame;
   }
-  /**
-   * @brief Get the dimension of the charge/spin input.
-   * @return Always 0; charge_spin is not supported via the C-API path.
-   **/
-  int dim_chg_spin() const { return 0; }
-  /**
-   * @param[out] avg The average of vectors.
-   * @param[in] xx The vectors of all models.
-   **/
+
+  /// Average the model rows component by component.
   template <typename VALUETYPE>
   void compute_avg(std::vector<VALUETYPE>& avg,
                    const std::vector<std::vector<VALUETYPE>>& xx) {
-    assert(xx.size() == numb_models);
-    if (numb_models == 0) {
-      return;
-    }
-
-    avg.resize(xx[0].size());
-    fill(avg.begin(), avg.end(), VALUETYPE(0.));
-
-    for (unsigned ii = 0; ii < numb_models; ++ii) {
-      for (unsigned jj = 0; jj < avg.size(); ++jj) {
-        avg[jj] += xx[ii][jj];
-      }
-    }
-
-    for (unsigned jj = 0; jj < avg.size(); ++jj) {
-      avg[jj] /= VALUETYPE(numb_models);
-    }
-  };
-  /**
-   * @brief Compute the standard deviation of vectors.
-   * @param[out] std The standard deviation of vectors.
-   * @param[in] avg The average of vectors.
-   * @param[in] xx The vectors of all models.
-   * @param[in] stride The stride to compute the deviation.
-   **/
+    deepmd::detail::ensemble_mean<deepmd_exception>(avg, xx, numb_models);
+  }
+  /// One RMS Euclidean distance from the mean per group of stride components.
   template <typename VALUETYPE>
   void compute_std(std::vector<VALUETYPE>& std,
                    const std::vector<VALUETYPE>& avg,
                    const std::vector<std::vector<VALUETYPE>>& xx,
                    const int& stride) {
-    assert(xx.size() == numb_models);
-    if (numb_models == 0) {
-      return;
-    }
-
-    unsigned ndof = avg.size();
-    unsigned nloc = ndof / stride;
-    assert(nloc * stride == ndof);
-
-    std.resize(nloc);
-    fill(std.begin(), std.end(), VALUETYPE(0.));
-
-    for (unsigned ii = 0; ii < numb_models; ++ii) {
-      for (unsigned jj = 0; jj < nloc; ++jj) {
-        const VALUETYPE* tmp_f = &(xx[ii][static_cast<size_t>(jj) * stride]);
-        const VALUETYPE* tmp_avg = &(avg[static_cast<size_t>(jj) * stride]);
-        for (unsigned dd = 0; dd < stride; ++dd) {
-          VALUETYPE vdiff = tmp_f[dd] - tmp_avg[dd];
-          std[jj] += vdiff * vdiff;
-        }
-      }
-    }
-
-    for (unsigned jj = 0; jj < nloc; ++jj) {
-      std[jj] = sqrt(std[jj] / VALUETYPE(numb_models));
-    }
-  };
-  /**
-   * @brief Compute the relative standard deviation of vectors.
-   * @param[out] std The standard deviation of vectors.
-   * @param[in] avg The average of vectors.
-   * @param[in] eps The level parameter for computing the deviation.
-   * @param[in] stride The stride to compute the deviation.
-   **/
+    deepmd::detail::ensemble_deviation<deepmd_exception>(std, avg, xx,
+                                                         numb_models, stride);
+  }
+  /// Divide deviations in place by the corresponding group mean norm plus eps.
   template <typename VALUETYPE>
   void compute_relative_std(std::vector<VALUETYPE>& std,
                             const std::vector<VALUETYPE>& avg,
                             const VALUETYPE eps,
                             const int& stride) {
-    unsigned ndof = avg.size();
-    unsigned nloc = std.size();
-    assert(nloc * stride == ndof);
-
-    for (unsigned ii = 0; ii < nloc; ++ii) {
-      const VALUETYPE* tmp_avg = &(avg[static_cast<size_t>(ii) * stride]);
-      VALUETYPE f_norm = 0.0;
-      for (unsigned dd = 0; dd < stride; ++dd) {
-        f_norm += tmp_avg[dd] * tmp_avg[dd];
-      }
-      f_norm = sqrt(f_norm);
-      std[ii] /= f_norm + eps;
-    }
-  };
-  /**
-   * @brief Compute the standard deviation of forces.
-   * @param[out] std The standard deviation of forces.
-   * @param[in] avg The average of forces.
-   * @param[in] xx The vectors of all forces.
-   **/
+    deepmd::detail::relative_deviation<deepmd_exception>(std, avg, eps, stride);
+  }
+  /// One deviation per three-component force.
   template <typename VALUETYPE>
   void compute_std_f(std::vector<VALUETYPE>& std,
                      const std::vector<VALUETYPE>& avg,
                      const std::vector<std::vector<VALUETYPE>>& xx) {
     compute_std(std, avg, xx, 3);
-  };
-  /**
-   * @brief Compute the relative standard deviation of forces.
-   * @param[out] std The relative standard deviation of forces.
-   * @param[in] avg The relative average of forces.
-   * @param[in] eps The level parameter for computing the deviation.
-   **/
+  }
+  /// Normalize force deviations in place by the mean force norm plus eps.
   template <typename VALUETYPE>
   void compute_relative_std_f(std::vector<VALUETYPE>& std,
                               const std::vector<VALUETYPE>& avg,
                               const VALUETYPE eps) {
     compute_relative_std(std, avg, eps, 3);
-  };
+  }
 
  protected:
   int numb_models = 0;
 };
 
 /**
- * @brief Deep Potential model deviation for a single frame.
+ * @brief Evaluate one frame with each potential in model order.
+ * With an external list and an empty cell, use long-range interactions
+ * in every member or in none. See DeepBaseModelDevi and AtomicOutputs.
  **/
 class DeepPotModelDevi : public DeepBaseModelDevi {
  public:
-  /**
-   * @brief DP model deviation constructor without initialization.
-   **/
   DeepPotModelDevi() = default;
-  /**
-   * @brief DP model deviation constructor with initialization.
-   * @param[in] models Paths to the frozen .pt2 models.
-   **/
   DeepPotModelDevi(const std::vector<std::string>& models) { init(models); }
-  /**
-   * @brief Initialize the DP model deviation.
-   * @param[in] models Paths to the frozen .pt2 models.
-   * @param[in] gpu_rank The GPU rank.
-   * @param[in] file_content Each entry must be empty.
-   **/
   void init(const std::vector<std::string>& models,
             const int& gpu_rank = 0,
             const std::vector<std::string>& file_content =
                 std::vector<std::string>()) {
-    if (dp) {
-      std::cerr << "WARNING: The model is already initialized." << std::endl;
+    if (initialized()) {
       return;
     }
     auto paths = detail::model_paths(models, file_content);
     const int count = detail::checked_count(paths.size(), "Model count");
-    dp = adopt(DP_NewDeepPotModelDeviWithParam(paths.data(), count, gpu_rank,
-                                               nullptr, 0, nullptr),
-               DP_DeleteDeepPotModelDevi, DP_DeepPotModelDeviCheckOK);
+    adopt(DP_NewDeepPotModelDeviWithParam(paths.data(), count, gpu_rank,
+                                          nullptr, 0, nullptr),
+          DP_DeleteDeepPotModelDevi, DP_DeepPotModelDeviCheckOK,
+          DP_DeepPotModelDeviGetBase, DP_DeepPotModelDeviGetDimChgSpin);
     numb_models = count;
-    dfparam = DP_DeepPotModelDeviGetDimFParam(dp);
-    daparam = DP_DeepPotModelDeviGetDimAParam(dp);
-    dchgspin = DP_DeepPotModelDeviGetDimChgSpin(dp);
-    aparam_nall = DP_DeepPotModelDeviIsAParamNAll(dp);
-    has_default_fparam_ = DP_DeepPotModelDeviHasDefaultFParam(dp);
-  };
-
-  /**
-   * @brief Get the dimension of the charge/spin input.
-   * @return The dimension of the charge/spin input (0 if the models have no
-   *charge/spin embedding).
-   **/
-  int dim_chg_spin() const {
-    assert(dp);
-    return dchgspin;
   }
 
-  /**
-   * @brief Query whether any of the models carries a long-range module; see
-   * DP_DeepPotModelDeviHasLongRange.
-   **/
+  /// Return true if any member includes a long-range module.
   bool has_long_range() const {
-    assert(dp);
+    auto* dp = handle<DP_DeepPotModelDevi>();
     const bool result = DP_DeepPotModelDeviHasLongRange(dp);
-    DP_CHECK_OK(DP_DeepPotModelDeviCheckOK, dp);
+    detail::check_status(DP_DeepPotModelDeviCheckOK(dp));
     return result;
   }
 
-  /**
-   * @brief Fix the charge/spin condition served for the rest of the run.
-   * Applied to every model, so that the deviation is taken between models
-   * under the same condition.
-   * @param[in] charge_spin The condition, of length dim_chg_spin().
-   **/
+  /// Set the current condition used when charge_spin is omitted.
   void set_charge_spin(const std::vector<double>& charge_spin) {
-    assert(dp);
-    DP_DeepPotModelDeviSetChargeSpin(dp, charge_spin.data(),
-                                     static_cast<int>(charge_spin.size()));
-    DP_CHECK_OK(DP_DeepPotModelDeviCheckOK, dp);
+    auto* dp = handle<DP_DeepPotModelDevi>();
+    const int width =
+        detail::checked_count(charge_spin.size(), "Condition size");
+    DP_DeepPotModelDeviSetChargeSpin(dp, charge_spin.data(), width);
+    detail::check_status(DP_DeepPotModelDeviCheckOK(dp));
   }
 
-  /**
-   * @brief Evaluate the energy, force and virial by using this DP model
-   *deviation.
-   * @param[out] ener The system energy.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin input. The array can be of size:
-   * nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored
-   *default_chg_spin.
-   **/
   template <typename VALUETYPE>
-  void compute(
-      std::vector<double>& ener,
-      std::vector<std::vector<VALUETYPE>>& force,
-      std::vector<std::vector<VALUETYPE>>& virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    constexpr int nframes = 1;
-    const size_t natoms =
-        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-
-    // memory will be continuous for std::vector but not
-    // std::vector<std::vector>
-    std::vector<double> energy_flat(numb_models);
-    std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
-                                      natoms * 3);
-    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
-    double* ener_ = energy_flat.data();
-    VALUETYPE* force_ = force_flat.data();
-    VALUETYPE* virial_ = virial_flat.data();
-    std::vector<VALUETYPE> fparam_, aparam_;
-    validate_fparam_aparam(nframes, natoms, fparam, aparam);
-    tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
-    tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
-    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
-    std::vector<VALUETYPE> charge_spin_tiled_;
-    const VALUETYPE* charge_spin__ = validate_charge_spin(
-        charge_spin, dchgspin, nframes, charge_spin_tiled_);
-
-    _DP_DeepPotModelDeviCompute<VALUETYPE>(
-        dp, natoms, coord_, atype_, box_, fparam__, aparam__, charge_spin__,
-        ener_, force_, virial_, nullptr, nullptr);
-    DP_CHECK_OK(DP_DeepPotModelDeviCheckOK, dp);
-
-    // reshape
-    ener.resize(numb_models);
-    force.resize(numb_models);
-    virial.resize(numb_models);
-    for (int i = 0; i < numb_models; i++) {
-      ener[i] = energy_flat[i];
-      force[i].resize(natoms * 3);
-      virial[i].resize(9);
-      for (size_t j = 0; j < natoms * 3; j++) {
-        force[i][j] = force_flat[i * natoms * 3 + j];
-      }
-      for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
-      }
-    }
-  };
-  /**
-   * @brief Evaluate the energy, force, virial, atomic energy, and atomic virial
-   *by using this DP model deviation.
-   * @param[out] ener The system energy.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[out] atom_energy The atomic energy.
-   * @param[out] atom_virial The atomic virial.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin input. The array can be of size:
-   * nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored
-   *default_chg_spin.
-   **/
+  void compute(std::vector<double>& ener,
+               std::vector<std::vector<VALUETYPE>>& force,
+               std::vector<std::vector<VALUETYPE>>& virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
+    evaluate(ener, force, virial, {nullptr, nullptr}, coord, atype, box, 0,
+             nullptr, 0, fparam, aparam, charge_spin);
+  }
   template <typename VALUETYPE>
-  void compute(
-      std::vector<double>& ener,
-      std::vector<std::vector<VALUETYPE>>& force,
-      std::vector<std::vector<VALUETYPE>>& virial,
-      std::vector<std::vector<VALUETYPE>>& atom_energy,
-      std::vector<std::vector<VALUETYPE>>& atom_virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    constexpr int nframes = 1;
-    const size_t natoms =
-        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
+  void compute(std::vector<double>& ener,
+               std::vector<std::vector<VALUETYPE>>& force,
+               std::vector<std::vector<VALUETYPE>>& virial,
+               std::vector<std::vector<VALUETYPE>>& atom_energy,
+               std::vector<std::vector<VALUETYPE>>& atom_virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
+    evaluate(ener, force, virial, {&atom_energy, &atom_virial}, coord, atype,
+             box, 0, nullptr, 0, fparam, aparam, charge_spin);
+  }
 
-    std::vector<double> energy_flat(numb_models);
-    std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
-                                      natoms * 3);
-    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
-    std::vector<VALUETYPE> atom_energy_flat(static_cast<size_t>(numb_models) *
-                                            natoms);
-    std::vector<VALUETYPE> atom_virial_flat(static_cast<size_t>(numb_models) *
-                                            natoms * 9);
-    double* ener_ = energy_flat.data();
-    VALUETYPE* force_ = force_flat.data();
-    VALUETYPE* virial_ = virial_flat.data();
-    VALUETYPE* atomic_ener_ = atom_energy_flat.data();
-    VALUETYPE* atomic_virial_ = atom_virial_flat.data();
-    std::vector<VALUETYPE> fparam_, aparam_;
-    validate_fparam_aparam(nframes, natoms, fparam, aparam);
-    tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
-    tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
-    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
-    std::vector<VALUETYPE> charge_spin_tiled_;
-    const VALUETYPE* charge_spin__ = validate_charge_spin(
-        charge_spin, dchgspin, nframes, charge_spin_tiled_);
-
-    _DP_DeepPotModelDeviCompute<VALUETYPE>(
-        dp, natoms, coord_, atype_, box_, fparam__, aparam__, charge_spin__,
-        ener_, force_, virial_, atomic_ener_, atomic_virial_);
-    DP_CHECK_OK(DP_DeepPotModelDeviCheckOK, dp);
-
-    // reshape
-    ener.resize(numb_models);
-    force.resize(numb_models);
-    virial.resize(numb_models);
-    atom_energy.resize(numb_models);
-    atom_virial.resize(numb_models);
-    for (int i = 0; i < numb_models; i++) {
-      ener[i] = energy_flat[i];
-      force[i].resize(natoms * 3);
-      virial[i].resize(9);
-      atom_energy[i].resize(natoms);
-      atom_virial[i].resize(natoms * 9);
-      for (size_t j = 0; j < natoms * 3; j++) {
-        force[i][j] = force_flat[i * natoms * 3 + j];
-      }
-      for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
-      }
-      for (size_t j = 0; j < natoms; j++) {
-        atom_energy[i][j] = atom_energy_flat[i * natoms + j];
-      }
-      for (size_t j = 0; j < natoms * 9; j++) {
-        atom_virial[i][j] = atom_virial_flat[i * natoms * 9 + j];
-      }
-    }
-  };
-
-  /**
-   * @brief Evaluate one frame with an external neighbor list.
-   * @param[out] ener One system energy per model.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[in] coord Atomic coordinates of size natoms x 3.
-   * @param[in] atype Atom types of size natoms.
-   * @param[in] box Nine cell components, or empty for a nonperiodic system.
-   * @param[in] nghost Number of ghost atoms included in natoms.
-   * @param[in] lmp_list The external neighbor list.
-   * @param[in] ago Set to zero when the list is rebuilt.
-   * @param[in] fparam Frame parameters of size dim_fparam.
-   * @param[in] aparam Atomic parameters for the owned atoms, of size
-   * (natoms - nghost) x dim_aparam.
-   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
-   * empty to use the stored default_chg_spin.
-   **/
   template <typename VALUETYPE>
-  void compute(
-      std::vector<double>& ener,
-      std::vector<std::vector<VALUETYPE>>& force,
-      std::vector<std::vector<VALUETYPE>>& virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const int nghost,
-      const InputNlist& lmp_list,
-      const int& ago,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    constexpr int nframes = 1;
-    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
-                                                     box.size(), nghost);
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-
-    // memory will be continuous for std::vector but not
-    // std::vector<std::vector>
-    std::vector<double> energy_flat(numb_models);
-    std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
-                                      natoms * 3);
-    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
-    double* ener_ = energy_flat.data();
-    VALUETYPE* force_ = force_flat.data();
-    VALUETYPE* virial_ = virial_flat.data();
-    std::vector<VALUETYPE> fparam_, aparam_;
-    validate_fparam_aparam(nframes, (aparam_nall ? natoms : (natoms - nghost)),
-                           fparam, aparam);
-    tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
-    tile_fparam_aparam(aparam_, nframes,
-                       (aparam_nall ? natoms : (natoms - nghost)) * daparam,
-                       aparam);
-    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
-    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
-    std::vector<VALUETYPE> charge_spin_tiled_;
-    const VALUETYPE* charge_spin__ = validate_charge_spin(
-        charge_spin, dchgspin, nframes, charge_spin_tiled_);
-
-    _DP_DeepPotModelDeviComputeNList<VALUETYPE>(
-        dp, natoms, coord_, atype_, box_, nghost, lmp_list.nl, ago, fparam__,
-        aparam__, charge_spin__, ener_, force_, virial_, nullptr, nullptr);
-    DP_CHECK_OK(DP_DeepPotModelDeviCheckOK, dp);
-
-    // reshape
-    ener.resize(numb_models);
-    force.resize(numb_models);
-    virial.resize(numb_models);
-    for (int i = 0; i < numb_models; i++) {
-      ener[i] = energy_flat[i];
-      force[i].resize(natoms * 3);
-      virial[i].resize(9);
-      for (size_t j = 0; j < natoms * 3; j++) {
-        force[i][j] = force_flat[i * natoms * 3 + j];
-      }
-      for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
-      }
-    }
-  };
-  /**
-   * @brief Evaluate one frame with an external neighbor list.
-   * @param[out] ener One system energy per model.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[out] atom_energy The atomic energy.
-   * @param[out] atom_virial The atomic virial.
-   * @param[in] coord Atomic coordinates of size natoms x 3.
-   * @param[in] atype Atom types of size natoms.
-   * @param[in] box Nine cell components, or empty for a nonperiodic system.
-   * @param[in] nghost Number of ghost atoms included in natoms.
-   * @param[in] lmp_list The external neighbor list.
-   * @param[in] ago Set to zero when the list is rebuilt.
-   * @param[in] fparam Frame parameters of size dim_fparam.
-   * @param[in] aparam Atomic parameters for the owned atoms, of size
-   * (natoms - nghost) x dim_aparam.
-   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
-   * empty to use the stored default_chg_spin.
-   **/
+  void compute(std::vector<double>& ener,
+               std::vector<std::vector<VALUETYPE>>& force,
+               std::vector<std::vector<VALUETYPE>>& virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const int nghost,
+               const InputNlist& lmp_list,
+               const int& ago,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
+    evaluate(ener, force, virial, {nullptr, nullptr}, coord, atype, box, nghost,
+             &lmp_list, ago, fparam, aparam, charge_spin);
+  }
   template <typename VALUETYPE>
-  void compute(
-      std::vector<double>& ener,
-      std::vector<std::vector<VALUETYPE>>& force,
-      std::vector<std::vector<VALUETYPE>>& virial,
-      std::vector<std::vector<VALUETYPE>>& atom_energy,
-      std::vector<std::vector<VALUETYPE>>& atom_virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const int nghost,
-      const InputNlist& lmp_list,
-      const int& ago,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    constexpr int nframes = 1;
-    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
-                                                     box.size(), nghost);
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-
-    std::vector<double> energy_flat(numb_models);
-    std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
-                                      natoms * 3);
-    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
-    std::vector<VALUETYPE> atom_energy_flat(static_cast<size_t>(numb_models) *
-                                            natoms);
-    std::vector<VALUETYPE> atom_virial_flat(static_cast<size_t>(numb_models) *
-                                            natoms * 9);
-    double* ener_ = energy_flat.data();
-    VALUETYPE* force_ = force_flat.data();
-    VALUETYPE* virial_ = virial_flat.data();
-    VALUETYPE* atomic_ener_ = atom_energy_flat.data();
-    VALUETYPE* atomic_virial_ = atom_virial_flat.data();
-    std::vector<VALUETYPE> fparam_, aparam_;
-    validate_fparam_aparam(nframes, (aparam_nall ? natoms : (natoms - nghost)),
-                           fparam, aparam);
-    tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
-    tile_fparam_aparam(aparam_, nframes,
-                       (aparam_nall ? natoms : (natoms - nghost)) * daparam,
-                       aparam);
-    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
-    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
-    std::vector<VALUETYPE> charge_spin_tiled_;
-    const VALUETYPE* charge_spin__ = validate_charge_spin(
-        charge_spin, dchgspin, nframes, charge_spin_tiled_);
-
-    _DP_DeepPotModelDeviComputeNList<VALUETYPE>(
-        dp, natoms, coord_, atype_, box_, nghost, lmp_list.nl, ago, fparam__,
-        aparam__, charge_spin__, ener_, force_, virial_, atomic_ener_,
-        atomic_virial_);
-    DP_CHECK_OK(DP_DeepPotModelDeviCheckOK, dp);
-
-    // reshape
-    ener.resize(numb_models);
-    force.resize(numb_models);
-    virial.resize(numb_models);
-    atom_energy.resize(numb_models);
-    atom_virial.resize(numb_models);
-    for (int i = 0; i < numb_models; i++) {
-      ener[i] = energy_flat[i];
-      force[i].resize(natoms * 3);
-      virial[i].resize(9);
-      atom_energy[i].resize(natoms);
-      atom_virial[i].resize(natoms * 9);
-      for (size_t j = 0; j < natoms * 3; j++) {
-        force[i][j] = force_flat[i * natoms * 3 + j];
-      }
-      for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
-      }
-      for (size_t j = 0; j < natoms; j++) {
-        atom_energy[i][j] = atom_energy_flat[i * natoms + j];
-      }
-      for (size_t j = 0; j < natoms * 9; j++) {
-        atom_virial[i][j] = atom_virial_flat[i * natoms * 9 + j];
-      }
-    }
-  };
+  void compute(std::vector<double>& ener,
+               std::vector<std::vector<VALUETYPE>>& force,
+               std::vector<std::vector<VALUETYPE>>& virial,
+               std::vector<std::vector<VALUETYPE>>& atom_energy,
+               std::vector<std::vector<VALUETYPE>>& atom_virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const int nghost,
+               const InputNlist& lmp_list,
+               const int& ago,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
+    evaluate(ener, force, virial, {&atom_energy, &atom_virial}, coord, atype,
+             box, nghost, &lmp_list, ago, fparam, aparam, charge_spin);
+  }
 
  private:
-  DP_DeepPotModelDevi* dp = nullptr;
-  int dchgspin = 0;
+  template <class T>
+  void evaluate(std::vector<double>& energy,
+                std::vector<std::vector<T>>& force,
+                std::vector<std::vector<T>>& virial,
+                AtomicOutputs<std::vector<T>> atomic,
+                const std::vector<T>& coord,
+                const std::vector<int>& types,
+                const std::vector<T>& box,
+                int nghost,
+                const InputNlist* list,
+                int ago,
+                const std::vector<T>& fparam,
+                const std::vector<T>& aparam,
+                const std::vector<T>& charge_spin) {
+    auto* dp = handle<DP_DeepPotModelDevi>();
+    const auto atoms = detail::single_frame_atoms(coord.size(), types.size(),
+                                                  box.size(), nghost);
+    const auto* cell = box.empty() ? nullptr : box.data();
+    const detail::FrameParameters<T> params(layout, 1, atoms, nghost, fparam,
+                                            aparam, charge_spin);
+    detail::EnsembleOutputs<T> result(numb_models, atoms, atomic, false);
+    const auto& out = result.buffers;
+    if (list) {
+      detail::EnergyAPI<T>::potentials_list(
+          dp, 1, atoms, coord.data(), types.data(), cell, nghost, list->nl, ago,
+          params.frame, params.atom, params.condition, out.energy, out.force,
+          out.virial, out.atomic_energy, out.atomic_virial);
+    } else {
+      detail::EnergyAPI<T>::potentials(
+          dp, 1, atoms, coord.data(), types.data(), cell, params.frame,
+          params.atom, params.condition, out.energy, out.force, out.virial,
+          out.atomic_energy, out.atomic_virial);
+    }
+    detail::check_status(DP_DeepPotModelDeviCheckOK(dp));
+    result.write(energy, force, virial, atomic);
+  }
 };
 
 /**
- * @brief Deep Spin model deviation for a single frame.
+ * @brief Evaluate one frame with each spin model in model order.
+ * Each model returns an additional 3N magnetic force components.
+ * See DeepSpin, DeepBaseModelDevi and AtomicOutputs.
  **/
 class DeepSpinModelDevi : public DeepBaseModelDevi {
  public:
-  /**
-   * @brief DP model deviation constructor without initialization.
-   **/
   DeepSpinModelDevi() = default;
-  /**
-   * @brief DP model deviation constructor with initialization.
-   * @param[in] models Paths to the frozen .pt2 models.
-   **/
   DeepSpinModelDevi(const std::vector<std::string>& models) { init(models); }
-  /**
-   * @brief Initialize the DP model deviation.
-   * @param[in] models Paths to the frozen .pt2 models.
-   * @param[in] gpu_rank The GPU rank.
-   * @param[in] file_content Each entry must be empty.
-   **/
   void init(const std::vector<std::string>& models,
             const int& gpu_rank = 0,
             const std::vector<std::string>& file_content =
                 std::vector<std::string>()) {
-    if (dp) {
-      std::cerr << "WARNING: The model is already initialized." << std::endl;
+    if (initialized()) {
       return;
     }
     auto paths = detail::model_paths(models, file_content);
     const int count = detail::checked_count(paths.size(), "Model count");
-    dp = adopt(DP_NewDeepSpinModelDeviWithParam(paths.data(), count, gpu_rank,
-                                                nullptr, 0, nullptr),
-               DP_DeleteDeepSpinModelDevi, DP_DeepSpinModelDeviCheckOK);
+    adopt(DP_NewDeepSpinModelDeviWithParam(paths.data(), count, gpu_rank,
+                                           nullptr, 0, nullptr),
+          DP_DeleteDeepSpinModelDevi, DP_DeepSpinModelDeviCheckOK,
+          DP_DeepSpinModelDeviGetBase, DP_DeepSpinModelDeviGetDimChgSpin);
     numb_models = count;
-    dfparam = DP_DeepSpinModelDeviGetDimFParam(dp);
-    daparam = DP_DeepSpinModelDeviGetDimAParam(dp);
-    dchgspin = DP_DeepSpinModelDeviGetDimChgSpin(dp);
-    aparam_nall = DP_DeepSpinModelDeviIsAParamNAll(dp);
-    has_default_fparam_ = DP_DeepSpinModelDeviHasDefaultFParam(dp);
-  };
-
-  /**
-   * @brief Get the dimension of the charge/spin input.
-   * @return The dimension of the charge/spin input (0 if the models have no
-   *charge/spin embedding).
-   **/
-  int dim_chg_spin() const {
-    assert(dp);
-    return dchgspin;
   }
 
-  /**
-   * @brief Fix the charge/spin condition served for the rest of the run.
-   * Applied to every model, so that the deviation is taken between models
-   * under the same condition.
-   * @param[in] charge_spin The condition, of length dim_chg_spin().
-   **/
+  /// Set the current condition used when charge_spin is omitted.
   void set_charge_spin(const std::vector<double>& charge_spin) {
-    assert(dp);
-    DP_DeepSpinModelDeviSetChargeSpin(dp, charge_spin.data(),
-                                      static_cast<int>(charge_spin.size()));
-    DP_CHECK_OK(DP_DeepSpinModelDeviCheckOK, dp);
+    auto* dp = handle<DP_DeepSpinModelDevi>();
+    const int width =
+        detail::checked_count(charge_spin.size(), "Condition size");
+    DP_DeepSpinModelDeviSetChargeSpin(dp, charge_spin.data(), width);
+    detail::check_status(DP_DeepSpinModelDeviCheckOK(dp));
   }
 
-  /**
-   * @brief Evaluate the energy, force, magnetic force and virial by using this
-   *DP spin model deviation.
-   * @param[out] ener The system energy.
-   * @param[out] force The force on each atom.
-   * @param[out] force_mag The magnetic force on each atom.
-   * @param[out] virial The virial.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should
-   *be of size nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin input. The array can be of size:
-   * nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored
-   *default_chg_spin.
-   **/
   template <typename VALUETYPE>
-  void compute(
-      std::vector<double>& ener,
-      std::vector<std::vector<VALUETYPE>>& force,
-      std::vector<std::vector<VALUETYPE>>& force_mag,
-      std::vector<std::vector<VALUETYPE>>& virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<VALUETYPE>& spin,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    constexpr int nframes = 1;
-    const size_t natoms =
-        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-
-    // memory will be continuous for std::vector but not
-    // std::vector<std::vector>
-    std::vector<double> energy_flat(numb_models);
-    std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
-                                      natoms * 3);
-    std::vector<VALUETYPE> force_mag_flat(static_cast<size_t>(numb_models) *
-                                          natoms * 3);
-    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
-    double* ener_ = energy_flat.data();
-    VALUETYPE* force_ = force_flat.data();
-    VALUETYPE* force_mag_ = force_mag_flat.data();
-    VALUETYPE* virial_ = virial_flat.data();
-    std::vector<VALUETYPE> fparam_, aparam_;
-    validate_fparam_aparam(nframes, natoms, fparam, aparam);
-    tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
-    tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
-    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
-
-    // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
-    // non-charge_spin models still work against an older libdeepmd_c.
-    std::vector<VALUETYPE> charge_spin_tiled_;
-    const VALUETYPE* charge_spin__ = validate_charge_spin(
-        charge_spin, dchgspin, nframes, charge_spin_tiled_);
-    _DP_DeepSpinModelDeviCompute<VALUETYPE>(
-        dp, natoms, coord_, spin_, atype_, box_, fparam__, aparam__,
-        charge_spin__, ener_, force_, force_mag_, virial_, nullptr, nullptr);
-    DP_CHECK_OK(DP_DeepSpinModelDeviCheckOK, dp);
-
-    // reshape
-    ener.resize(numb_models);
-    force.resize(numb_models);
-    force_mag.resize(numb_models);
-    virial.resize(numb_models);
-    for (int i = 0; i < numb_models; i++) {
-      ener[i] = energy_flat[i];
-      force[i].resize(natoms * 3);
-      force_mag[i].resize(natoms * 3);
-      virial[i].resize(9);
-      for (size_t j = 0; j < natoms * 3; j++) {
-        force[i][j] = force_flat[i * natoms * 3 + j];
-      }
-      for (size_t j = 0; j < natoms * 3; j++) {
-        force_mag[i][j] = force_mag_flat[i * natoms * 3 + j];
-      }
-      for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
-      }
-    }
-  };
-  /**
-   * @brief Evaluate the energy, force, magnetic force, virial, atomic energy,
-   * and atomic virial by using this DP spin model deviation.
-   * @param[out] ener The system energy.
-   * @param[out] force The force on each atom.
-   * @param[out] force_mag The magnetic force on each atom.
-   * @param[out] virial The virial.
-   * @param[out] atom_energy The atomic energy.
-   * @param[out] atom_virial The atomic virial.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should
-   *be of size nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin input. The array can be of size:
-   * nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored
-   *default_chg_spin.
-   **/
+  void compute(std::vector<double>& ener,
+               std::vector<std::vector<VALUETYPE>>& force,
+               std::vector<std::vector<VALUETYPE>>& force_mag,
+               std::vector<std::vector<VALUETYPE>>& virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<VALUETYPE>& spin,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
+    evaluate(ener, force, force_mag, virial, {nullptr, nullptr}, coord, spin,
+             atype, box, 0, nullptr, 0, fparam, aparam, charge_spin);
+  }
   template <typename VALUETYPE>
-  void compute(
-      std::vector<double>& ener,
-      std::vector<std::vector<VALUETYPE>>& force,
-      std::vector<std::vector<VALUETYPE>>& force_mag,
-      std::vector<std::vector<VALUETYPE>>& virial,
-      std::vector<std::vector<VALUETYPE>>& atom_energy,
-      std::vector<std::vector<VALUETYPE>>& atom_virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<VALUETYPE>& spin,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    constexpr int nframes = 1;
-    const size_t natoms =
-        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
+  void compute(std::vector<double>& ener,
+               std::vector<std::vector<VALUETYPE>>& force,
+               std::vector<std::vector<VALUETYPE>>& force_mag,
+               std::vector<std::vector<VALUETYPE>>& virial,
+               std::vector<std::vector<VALUETYPE>>& atom_energy,
+               std::vector<std::vector<VALUETYPE>>& atom_virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<VALUETYPE>& spin,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
+    evaluate(ener, force, force_mag, virial, {&atom_energy, &atom_virial},
+             coord, spin, atype, box, 0, nullptr, 0, fparam, aparam,
+             charge_spin);
+  }
 
-    std::vector<double> energy_flat(numb_models);
-    std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
-                                      natoms * 3);
-    std::vector<VALUETYPE> force_mag_flat(static_cast<size_t>(numb_models) *
-                                          natoms * 3);
-    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
-    std::vector<VALUETYPE> atom_energy_flat(static_cast<size_t>(numb_models) *
-                                            natoms);
-    std::vector<VALUETYPE> atom_virial_flat(static_cast<size_t>(numb_models) *
-                                            natoms * 9);
-    double* ener_ = energy_flat.data();
-    VALUETYPE* force_ = force_flat.data();
-    VALUETYPE* force_mag_ = force_mag_flat.data();
-    VALUETYPE* virial_ = virial_flat.data();
-    VALUETYPE* atomic_ener_ = atom_energy_flat.data();
-    VALUETYPE* atomic_virial_ = atom_virial_flat.data();
-    std::vector<VALUETYPE> fparam_, aparam_;
-    validate_fparam_aparam(nframes, natoms, fparam, aparam);
-    tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
-    tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
-    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
-
-    // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
-    // non-charge_spin models still work against an older libdeepmd_c.
-    std::vector<VALUETYPE> charge_spin_tiled_;
-    const VALUETYPE* charge_spin__ = validate_charge_spin(
-        charge_spin, dchgspin, nframes, charge_spin_tiled_);
-    _DP_DeepSpinModelDeviCompute<VALUETYPE>(
-        dp, natoms, coord_, spin_, atype_, box_, fparam__, aparam__,
-        charge_spin__, ener_, force_, force_mag_, virial_, atomic_ener_,
-        atomic_virial_);
-    DP_CHECK_OK(DP_DeepSpinModelDeviCheckOK, dp);
-
-    // reshape
-    ener.resize(numb_models);
-    force.resize(numb_models);
-    force_mag.resize(numb_models);
-    virial.resize(numb_models);
-    atom_energy.resize(numb_models);
-    atom_virial.resize(numb_models);
-    for (int i = 0; i < numb_models; i++) {
-      ener[i] = energy_flat[i];
-      force[i].resize(natoms * 3);
-      force_mag[i].resize(natoms * 3);
-      virial[i].resize(9);
-      atom_energy[i].resize(natoms);
-      atom_virial[i].resize(natoms * 9);
-      for (size_t j = 0; j < natoms * 3; j++) {
-        force[i][j] = force_flat[i * natoms * 3 + j];
-      }
-      for (size_t j = 0; j < natoms * 3; j++) {
-        force_mag[i][j] = force_mag_flat[i * natoms * 3 + j];
-      }
-      for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
-      }
-      for (size_t j = 0; j < natoms; j++) {
-        atom_energy[i][j] = atom_energy_flat[i * natoms + j];
-      }
-      for (size_t j = 0; j < natoms * 9; j++) {
-        atom_virial[i][j] = atom_virial_flat[i * natoms * 9 + j];
-      }
-    }
-  };
-
-  /**
-   * @brief Evaluate one frame with an external neighbor list.
-   * @param[out] ener One system energy per model.
-   * @param[out] force The force on each atom.
-   * @param[out] force_mag The magnetic force on each atom.
-   * @param[out] virial The virial.
-   * @param[in] coord Atomic coordinates of size natoms x 3.
-   * @param[in] spin Atomic spins of size natoms x 3. Use a zero vector
-   * for each nonmagnetic atom.
-   * @param[in] atype Atom types of size natoms.
-   * @param[in] box Nine cell components, or empty for a nonperiodic system.
-   * @param[in] nghost Number of ghost atoms included in natoms.
-   * @param[in] lmp_list The external neighbor list.
-   * @param[in] ago Set to zero when the list is rebuilt.
-   * @param[in] fparam Frame parameters of size dim_fparam.
-   * @param[in] aparam Atomic parameters for the owned atoms, of size
-   * (natoms - nghost) x dim_aparam.
-   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
-   * empty to use the stored default_chg_spin.
-   **/
   template <typename VALUETYPE>
-  void compute(
-      std::vector<double>& ener,
-      std::vector<std::vector<VALUETYPE>>& force,
-      std::vector<std::vector<VALUETYPE>>& force_mag,
-      std::vector<std::vector<VALUETYPE>>& virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<VALUETYPE>& spin,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const int nghost,
-      const InputNlist& lmp_list,
-      const int& ago,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    constexpr int nframes = 1;
-    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
-                                                     box.size(), nghost);
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-    // memory will be continous for std::vector but not std::vector<std::vector>
-    std::vector<double> energy_flat(numb_models);
-    std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
-                                      natoms * 3);
-    std::vector<VALUETYPE> force_mag_flat(static_cast<size_t>(numb_models) *
-                                          natoms * 3);
-    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
-    double* ener_ = energy_flat.data();
-    VALUETYPE* force_ = force_flat.data();
-    VALUETYPE* force_mag_ = force_mag_flat.data();
-    VALUETYPE* virial_ = virial_flat.data();
-    std::vector<VALUETYPE> fparam_, aparam_;
-    validate_fparam_aparam(nframes, (aparam_nall ? natoms : (natoms - nghost)),
-                           fparam, aparam);
-    tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
-    tile_fparam_aparam(aparam_, nframes,
-                       (aparam_nall ? natoms : (natoms - nghost)) * daparam,
-                       aparam);
-    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
-    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
-    // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
-    // non-charge_spin models still work against an older libdeepmd_c.
-    std::vector<VALUETYPE> charge_spin_tiled_;
-    const VALUETYPE* charge_spin__ = validate_charge_spin(
-        charge_spin, dchgspin, nframes, charge_spin_tiled_);
-    _DP_DeepSpinModelDeviComputeNList<VALUETYPE>(
-        dp, natoms, coord_, spin_, atype_, box_, nghost, lmp_list.nl, ago,
-        fparam__, aparam__, charge_spin__, ener_, force_, force_mag_, virial_,
-        nullptr, nullptr);
-    DP_CHECK_OK(DP_DeepSpinModelDeviCheckOK, dp);
-    // reshape
-    ener.resize(numb_models);
-    force.resize(numb_models);
-    force_mag.resize(numb_models);
-    virial.resize(numb_models);
-    for (int i = 0; i < numb_models; i++) {
-      ener[i] = energy_flat[i];
-      force[i].resize(natoms * 3);
-      force_mag[i].resize(natoms * 3);
-      virial[i].resize(9);
-      for (size_t j = 0; j < natoms * 3; j++) {
-        force[i][j] = force_flat[i * natoms * 3 + j];
-      }
-      for (size_t j = 0; j < natoms * 3; j++) {
-        force_mag[i][j] = force_mag_flat[i * natoms * 3 + j];
-      }
-      for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
-      }
-    }
-  };
+  void compute(std::vector<double>& ener,
+               std::vector<std::vector<VALUETYPE>>& force,
+               std::vector<std::vector<VALUETYPE>>& force_mag,
+               std::vector<std::vector<VALUETYPE>>& virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<VALUETYPE>& spin,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const int nghost,
+               const InputNlist& lmp_list,
+               const int& ago,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
+    evaluate(ener, force, force_mag, virial, {nullptr, nullptr}, coord, spin,
+             atype, box, nghost, &lmp_list, ago, fparam, aparam, charge_spin);
+  }
 
-  /**
-   * @brief Evaluate one frame with an external neighbor list.
-   * @param[out] ener One system energy per model.
-   * @param[out] force The force on each atom.
-   * @param[out] force_mag The magnetic force on each atom.
-   * @param[out] virial The virial.
-   * @param[out] atom_energy The atomic energy.
-   * @param[out] atom_virial The atomic virial.
-   * @param[in] coord Atomic coordinates of size natoms x 3.
-   * @param[in] spin Atomic spins of size natoms x 3. Use a zero vector
-   * for each nonmagnetic atom.
-   * @param[in] atype Atom types of size natoms.
-   * @param[in] box Nine cell components, or empty for a nonperiodic system.
-   * @param[in] nghost Number of ghost atoms included in natoms.
-   * @param[in] lmp_list The external neighbor list.
-   * @param[in] ago Set to zero when the list is rebuilt.
-   * @param[in] fparam Frame parameters of size dim_fparam.
-   * @param[in] aparam Atomic parameters for the owned atoms, of size
-   * (natoms - nghost) x dim_aparam.
-   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
-   * empty to use the stored default_chg_spin.
-   **/
   template <typename VALUETYPE>
-  void compute(
-      std::vector<double>& ener,
-      std::vector<std::vector<VALUETYPE>>& force,
-      std::vector<std::vector<VALUETYPE>>& force_mag,
-      std::vector<std::vector<VALUETYPE>>& virial,
-      std::vector<std::vector<VALUETYPE>>& atom_energy,
-      std::vector<std::vector<VALUETYPE>>& atom_virial,
-      const std::vector<VALUETYPE>& coord,
-      const std::vector<VALUETYPE>& spin,
-      const std::vector<int>& atype,
-      const std::vector<VALUETYPE>& box,
-      const int nghost,
-      const InputNlist& lmp_list,
-      const int& ago,
-      const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
-      const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    constexpr int nframes = 1;
-    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
-                                                     box.size(), nghost);
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-    std::vector<double> energy_flat(numb_models);
-    std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
-                                      natoms * 3);
-    std::vector<VALUETYPE> force_mag_flat(static_cast<size_t>(numb_models) *
-                                          natoms * 3);
-    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
-    std::vector<VALUETYPE> atom_energy_flat(static_cast<size_t>(numb_models) *
-                                            natoms);
-    std::vector<VALUETYPE> atom_virial_flat(static_cast<size_t>(numb_models) *
-                                            natoms * 9);
-    double* ener_ = energy_flat.data();
-    VALUETYPE* force_ = force_flat.data();
-    VALUETYPE* force_mag_ = force_mag_flat.data();
-    VALUETYPE* virial_ = virial_flat.data();
-    VALUETYPE* atomic_ener_ = atom_energy_flat.data();
-    VALUETYPE* atomic_virial_ = atom_virial_flat.data();
-    std::vector<VALUETYPE> fparam_, aparam_;
-    validate_fparam_aparam(nframes, (aparam_nall ? natoms : (natoms - nghost)),
-                           fparam, aparam);
-    tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
-    tile_fparam_aparam(aparam_, nframes,
-                       (aparam_nall ? natoms : (natoms - nghost)) * daparam,
-                       aparam);
-    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
-    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
-    // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
-    // non-charge_spin models still work against an older libdeepmd_c.
-    std::vector<VALUETYPE> charge_spin_tiled_;
-    const VALUETYPE* charge_spin__ = validate_charge_spin(
-        charge_spin, dchgspin, nframes, charge_spin_tiled_);
-    _DP_DeepSpinModelDeviComputeNList<VALUETYPE>(
-        dp, natoms, coord_, spin_, atype_, box_, nghost, lmp_list.nl, ago,
-        fparam__, aparam__, charge_spin__, ener_, force_, force_mag_, virial_,
-        atomic_ener_, atomic_virial_);
-    DP_CHECK_OK(DP_DeepSpinModelDeviCheckOK, dp);
-    // reshape
-    ener.resize(numb_models);
-    force.resize(numb_models);
-    force_mag.resize(numb_models);
-    virial.resize(numb_models);
-    atom_energy.resize(numb_models);
-    atom_virial.resize(numb_models);
-    for (int i = 0; i < numb_models; i++) {
-      ener[i] = energy_flat[i];
-      force[i].resize(natoms * 3);
-      force_mag[i].resize(natoms * 3);
-      virial[i].resize(9);
-      atom_energy[i].resize(natoms);
-      atom_virial[i].resize(natoms * 9);
-      for (size_t j = 0; j < natoms * 3; j++) {
-        force[i][j] = force_flat[i * natoms * 3 + j];
-      }
-      for (size_t j = 0; j < natoms * 3; j++) {
-        force_mag[i][j] = force_mag_flat[i * natoms * 3 + j];
-      }
-      for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
-      }
-      for (size_t j = 0; j < natoms; j++) {
-        atom_energy[i][j] = atom_energy_flat[i * natoms + j];
-      }
-      for (size_t j = 0; j < natoms * 9; j++) {
-        atom_virial[i][j] = atom_virial_flat[i * natoms * 9 + j];
-      }
-    }
-  };
+  void compute(std::vector<double>& ener,
+               std::vector<std::vector<VALUETYPE>>& force,
+               std::vector<std::vector<VALUETYPE>>& force_mag,
+               std::vector<std::vector<VALUETYPE>>& virial,
+               std::vector<std::vector<VALUETYPE>>& atom_energy,
+               std::vector<std::vector<VALUETYPE>>& atom_virial,
+               const std::vector<VALUETYPE>& coord,
+               const std::vector<VALUETYPE>& spin,
+               const std::vector<int>& atype,
+               const std::vector<VALUETYPE>& box,
+               const int nghost,
+               const InputNlist& lmp_list,
+               const int& ago,
+               const std::vector<VALUETYPE>& fparam = {},
+               const std::vector<VALUETYPE>& aparam = {},
+               const std::vector<VALUETYPE>& charge_spin = {}) {
+    evaluate(ener, force, force_mag, virial, {&atom_energy, &atom_virial},
+             coord, spin, atype, box, nghost, &lmp_list, ago, fparam, aparam,
+             charge_spin);
+  }
 
  private:
-  DP_DeepSpinModelDevi* dp = nullptr;
-  int dchgspin = 0;
+  template <class T>
+  void evaluate(std::vector<double>& energy,
+                std::vector<std::vector<T>>& force,
+                std::vector<std::vector<T>>& magnetic,
+                std::vector<std::vector<T>>& virial,
+                AtomicOutputs<std::vector<T>> atomic,
+                const std::vector<T>& coord,
+                const std::vector<T>& spin,
+                const std::vector<int>& types,
+                const std::vector<T>& box,
+                int nghost,
+                const InputNlist* list,
+                int ago,
+                const std::vector<T>& fparam,
+                const std::vector<T>& aparam,
+                const std::vector<T>& charge_spin) {
+    auto* dp = handle<DP_DeepSpinModelDevi>();
+    const auto atoms = detail::single_frame_atoms(coord.size(), types.size(),
+                                                  box.size(), nghost);
+    const auto* cell = box.empty() ? nullptr : box.data();
+    const auto* moments = detail::checked_spin(spin, coord.size());
+    const detail::FrameParameters<T> params(layout, 1, atoms, nghost, fparam,
+                                            aparam, charge_spin);
+    detail::EnsembleOutputs<T> result(numb_models, atoms, atomic, true);
+    const auto& out = result.buffers;
+    if (list) {
+      detail::EnergyAPI<T>::spins_list(
+          dp, 1, atoms, coord.data(), moments, types.data(), cell, nghost,
+          list->nl, ago, params.frame, params.atom, params.condition,
+          out.energy, out.force, out.magnetic, out.virial, out.atomic_energy,
+          out.atomic_virial);
+    } else {
+      detail::EnergyAPI<T>::spins(
+          dp, 1, atoms, coord.data(), moments, types.data(), cell, params.frame,
+          params.atom, params.condition, out.energy, out.force, out.magnetic,
+          out.virial, out.atomic_energy, out.atomic_virial);
+    }
+    detail::check_status(DP_DeepSpinModelDeviCheckOK(dp));
+    result.write(energy, force, virial, atomic, &magnetic);
+  }
 };
 
 namespace detail {
@@ -3356,6 +1705,8 @@ struct TensorAPI<float> {
 }  // namespace detail
 
 /// Single-frame dipole and polarizability inference through the C API.
+/// Call init before use. Repeated initialization throws deepmd_exception.
+/// See DP_DeepTensorComputeTensor for external-list restrictions.
 class DeepTensor
     : public deepmd::detail::TensorCompute<DeepTensor, InputNlist> {
  public:
@@ -3370,11 +1721,13 @@ class DeepTensor
     }
     Handle next(DP_NewDeepTensorWithParam(model.c_str(), gpu_rank, nullptr),
                 DP_DeleteDeepTensor);
-    DP_CHECK_OK(DP_DeepTensorCheckOK, next.get());
+    detail::check_status(DP_DeepTensorCheckOK(next.get()));
     handle_ = std::move(next);
   }
 
+  /// Cutoff radius in angstroms.
   double cutoff() const { return DP_DeepTensorGetCutoff(handle()); }
+  /// Number of atom types.
   int numb_types() const { return DP_DeepTensorGetNumbTypes(handle()); }
   int output_dim() const { return DP_DeepTensorGetOutputDim(handle()); }
 
@@ -3384,9 +1737,13 @@ class DeepTensor
     return std::vector<int>(types, types + count);
   }
 
+  /// Space-separated type names in model order.
   void get_type_map(std::string& type_map) const {
     const detail::String names(DP_DeepTensorGetTypeMap(handle()),
                                DP_DeleteChar);
+    if (!names) {
+      detail::check_status(DP_DeepTensorCheckOK(handle()));
+    }
     type_map.assign(names.get());
   }
 
@@ -3416,18 +1773,13 @@ class DeepTensor
     using API = detail::TensorAPI<T>;
     const auto count = detail::single_frame_atoms(coord.size(), atype.size(),
                                                   box.size(), nghost);
-    const auto reserve = [](std::vector<T>* output, size_t size) -> T* {
-      if (!output) {
-        return nullptr;
-      }
-      output->resize(size);
-      return output->data();
-    };
+    T empty;
     const auto width = static_cast<size_t>(output_dim());
-    T* global = reserve(out.global, width);
-    T* force = reserve(out.force, count * width * 3);
-    T* virial = reserve(out.virial, width * 9);
-    T* atom_virial = reserve(out.atom_virial, count * width * 9);
+    T* global = detail::output_buffer(out.global, width, empty);
+    T* force = detail::output_buffer(out.force, count * width * 3, empty);
+    T* virial = detail::output_buffer(out.virial, width * 9, empty);
+    T* atom_virial =
+        detail::output_buffer(out.atom_virial, count * width * 9, empty);
     T* atomic = nullptr;
     int size = 0;
     const auto* cell = box.empty() ? nullptr : box.data();
@@ -3441,72 +1793,58 @@ class DeepTensor
                  &size);
     }
     std::unique_ptr<T[], API> storage(atomic);
-    DP_CHECK_OK(DP_DeepTensorCheckOK, handle());
+    detail::check_status(DP_DeepTensorCheckOK(handle()));
     if (out.atomic) {
       out.atomic->assign(atomic, atomic + size);
     }
   }
 };
 
-/**
- * @brief Read model file to a string.
- * @param[in] model Path to the model.
- * @param[out] file_content Content of the model file.
- **/
+/// Read the file as bytes, including embedded nulls.
 void inline read_file_to_string(std::string model, std::string& file_content) {
   int size;
   const detail::String content(DP_ReadFileToChar2(model.c_str(), &size),
                                DP_DeleteChar);
+  if (!content) {
+    throw deepmd_exception("No file contents or diagnostic were returned.");
+  }
   if (size < 0) {
     throw deepmd_exception(std::string(content.get(), -size));
   }
   file_content.assign(content.get(), size);
-};
+}
 
-/**
- * @brief Get forward and backward map of selected atoms by
- * atom types.
- * @param[out] fwd_map The forward map with size natoms.
- * @param[out] bkw_map The backward map with size nreal.
- * @param[out] nghost_real The number of selected ghost atoms.
- * @param[in] dcoord_ The coordinates of all atoms. Reserved for compatibility.
- * @param[in] datype_ The atom types of all atoms.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] sel_type_ The selected atom types.
- */
+/// Map each input atom to its selected index or -1. bkw_map maps all selected
+/// atoms, including nghost_real ghosts, back to their original indices.
+/// The coordinate argument is unused.
 template <typename VALUETYPE>
 void select_by_type(std::vector<int>& fwd_map,
                     std::vector<int>& bkw_map,
                     int& nghost_real,
-                    const std::vector<VALUETYPE>& dcoord_,
+                    const std::vector<VALUETYPE>&,
                     const std::vector<int>& datype_,
                     const int& nghost,
                     const std::vector<int>& sel_type_) {
   const int natoms = detail::checked_count(datype_.size(), "Atom count");
   const int nsel_type = detail::checked_count(sel_type_.size(), "Type count");
   fwd_map.resize(natoms);
-  // do not know nghost_real at this time
   bkw_map.resize(natoms);
   int nreal;
   DP_SelectByType(natoms, datype_.data(), nghost, nsel_type, sel_type_.data(),
                   fwd_map.data(), &nreal, bkw_map.data(), &nghost_real);
   bkw_map.resize(nreal);
-};
+}
 
-/**
- * @brief Apply the given map to a vector. Assume nframes is 1.
- * @tparam VT The value type of the vector. Only support int.
- * @param[out] out The output vector.
- * @param[in] in The input vector.
- * @param[in] fwd_map The map.
- * @param[in] stride The stride of the input vector.
- */
+/// Copy stride integers per selected atom. Local inputs can use the prefix
+/// of a map including ghosts. Both vectors must be std::vector<int>.
 template <typename VT>
 void select_map(std::vector<VT>& out,
                 const std::vector<VT>& in,
                 const std::vector<int>& fwd_map,
                 const int& stride) {
-  static_assert(std::is_same<int, VT>(), "only support int");
+  static_assert(
+      std::is_same<int, VT>::value,
+      "select_map requires std::vector<int> for both input and output.");
   if (stride <= 0 || in.size() % stride != 0) {
     throw deepmd_exception(
         "Input size must be a multiple of a positive stride.");
@@ -3515,7 +1853,6 @@ void select_map(std::vector<VT>& out,
   if (fwd_map.size() < static_cast<size_t>(nall1)) {
     throw deepmd_exception("Forward map is shorter than the atom count.");
   }
-  // A local input can use the prefix of a map that also includes ghost atoms.
   int nall2 = 0;
   int max_index = -1;
   for (int ii = 0; ii < nall1; ++ii) {
@@ -3529,7 +1866,7 @@ void select_map(std::vector<VT>& out,
   }
   out.resize(static_cast<size_t>(nall2) * stride);
   DP_SelectMapInt(in.data(), fwd_map.data(), stride, nall1, nall2, out.data());
-};
+}
 
 }  // namespace hpp
 }  // namespace deepmd

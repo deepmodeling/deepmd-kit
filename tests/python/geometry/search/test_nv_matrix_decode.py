@@ -27,55 +27,54 @@ from deepmd.execution.neighbor.nvalchemi.runtime import (
 from deepmd.execution.neighbor.ranked import (
     build_ranked_graph,
 )
+from deepmd.execution.runtime.cxx_op import (
+    has_op,
+)
 
 from .graph_checks import (
     edge_multiset,
 )
 
 
-def _edge_set(i, j, s, f):
-    return {
-        (int(f[e]), int(i[e]), int(j[e]), tuple(int(x) for x in s[e]))
-        for e in range(i.shape[0])
-    }
+def _edges(
+    i: torch.Tensor, j: torch.Tensor, shifts: torch.Tensor, frames: torch.Tensor
+) -> list[tuple[int, int, int, tuple[int, ...]]]:
+    return sorted(
+        (frame, center, neighbor, tuple(shift))
+        for frame, center, neighbor, shift in zip(
+            frames.tolist(), i.tolist(), j.tolist(), shifts.tolist(), strict=True
+        )
+    )
 
 
 class TestNvMatrixDecode:
     def test_two_frames_hand_checked(self) -> None:
-        """nf=2, nloc=3, max_neighbors=2; edges and shifts checked by hand."""
+        """Only the first num_neighbors entries of each row are valid."""
         nloc = 3
-        # flattened centers 0..5; frame 0 = atoms 0-2, frame 1 = atoms 3-5.
-        # matrix[dst, slot] = src (flattened); only the first num_neighbors
-        # slots are valid, the rest is stale garbage that MUST be ignored.
         neighbor_matrix = torch.tensor(
-            [
-                [1, 2],  # center 0: neighbors 1, 2
-                [0, 9],  # center 1: neighbor 0 (slot 1 = garbage)
-                [0, 9],  # center 2: neighbor 0 (slot 1 = garbage)
-                [4, 9],  # center 3 (frame 1, local 0): neighbor 4 (local 1)
-                [3, 9],  # center 4 (frame 1, local 1): neighbor 3 (local 0)
-                [9, 9],  # center 5: no neighbors (all garbage)
-            ],
+            [[1, 2], [0, 9], [0, 9], [4, 4], [3, 9], [9, 9]],
             dtype=torch.int32,
         )
-        num_neighbors = torch.tensor([2, 1, 1, 1, 1, 0], dtype=torch.int32)
+        num_neighbors = torch.tensor([2, 1, 1, 2, 1, 0], dtype=torch.int32)
         shifts = torch.zeros((6, 2, 3), dtype=torch.int32)
         shifts[0, 1] = torch.tensor([1, 0, -1], dtype=torch.int32)  # edge 0->2
 
         i, j, s, f = nv_matrix_to_ijs(neighbor_matrix, num_neighbors, shifts, nloc)
 
         assert i.dtype == j.dtype == s.dtype == f.dtype == torch.int64
-        assert _edge_set(i, j, s, f) == {
+        assert _edges(i, j, s, f) == [
             (0, 0, 1, (0, 0, 0)),
             (0, 0, 2, (1, 0, -1)),
             (0, 1, 0, (0, 0, 0)),
             (0, 2, 0, (0, 0, 0)),
-            (1, 0, 1, (0, 0, 0)),  # frame 1: local indices via % nloc
+            # Two valid slots can describe the same image.
+            (1, 0, 1, (0, 0, 0)),
+            (1, 0, 1, (0, 0, 0)),
             (1, 1, 0, (0, 0, 0)),
-        }
+        ]
 
     def test_empty_no_neighbors(self) -> None:
-        """All-zero num_neighbors yields zero edges (no garbage leaks)."""
+        """Zero counts suppress all stored entries."""
         neighbor_matrix = torch.full((4, 3), 7, dtype=torch.int32)
         num_neighbors = torch.zeros((4,), dtype=torch.int32)
         shifts = torch.zeros((4, 3, 3), dtype=torch.int32)
@@ -84,15 +83,10 @@ class TestNvMatrixDecode:
         assert s.shape == (0, 3) and f.shape == (0,)
 
     def test_search_over_real_atoms_only(self) -> None:
-        """A search restricted to the real atoms still reports batch indices.
+        """Lift search indices to batch rows before assigning frame-local indices.
 
-        A mixed-nloc batch is padded to a rectangular width, and the search is
-        given only the real slots, so its output is indexed on those. The decode
-        must lift both endpoints back onto the batch, or the frame and local
-        indices it derives would be meaningless.
-
-        Batch: nf=2, nloc=3, real atoms at flat positions 0, 1, 3, 4, 5 -- that
-        is, frame 0 holds two atoms and frame 1 holds three.
+        Frame 0 has two real atoms and one padded site. All three sites of
+        frame 1 are real.
         """
         node_index = torch.tensor([0, 1, 3, 4, 5], dtype=torch.int64)
         # Search indices 0..4 address those five atoms in order.
@@ -112,24 +106,24 @@ class TestNvMatrixDecode:
         i, j, s, f = nv_matrix_to_ijs(
             neighbor_matrix, num_neighbors, shifts, 3, node_index=node_index
         )
-        assert _edge_set(i, j, s, f) == {
+        assert _edges(i, j, s, f) == [
             (0, 0, 1, (0, 0, 0)),
             (0, 1, 0, (0, 0, 0)),
             (1, 0, 1, (0, 0, 0)),
             (1, 0, 2, (0, 0, 0)),
             (1, 1, 0, (0, 0, 0)),
             (1, 2, 0, (0, 0, 0)),
-        }
+        ]
 
     def test_random_vs_oracle(self) -> None:
-        """Random matrices match a brute-force python oracle."""
+        """The valid prefix of each row determines the edge multiplicity."""
         rng = np.random.default_rng(11)
         nf, nloc, mn = 3, 4, 5
         total = nf * nloc
         num = rng.integers(0, mn + 1, size=total)
         mat = np.zeros((total, mn), dtype=np.int64)
         shf = rng.integers(-2, 3, size=(total, mn, 3))
-        oracle = set()
+        oracle = []
         for dst in range(total):
             frame = dst // nloc
             for slot in range(mn):
@@ -137,7 +131,7 @@ class TestNvMatrixDecode:
                 src = int(rng.integers(frame * nloc, (frame + 1) * nloc))
                 mat[dst, slot] = src
                 if slot < num[dst]:
-                    oracle.add(
+                    oracle.append(
                         (
                             frame,
                             dst % nloc,
@@ -152,7 +146,7 @@ class TestNvMatrixDecode:
             nloc,
         )
         plain = nv_matrix_to_ijs(*inputs)
-        assert _edge_set(*plain) == oracle
+        assert _edges(*plain) == sorted(oracle)
         # Lifting through an identity map preserves both edge order and geometry.
         lifted = nv_matrix_to_ijs(*inputs, node_index=torch.arange(total))
         torch.testing.assert_close(lifted, plain)
@@ -192,17 +186,32 @@ def test_nearest_per_type_is_independent_of_batch_capacity() -> None:
             torch.testing.assert_close(src[dst < 4], expected[expected >= 0])
 
 
-@pytest.mark.skipif(not is_nv_available(), reason="nvalchemi-toolkit-ops not installed")
+@pytest.mark.skipif(
+    not is_nv_available("cpu"), reason="NVALCHEMI CPU search unavailable"
+)
 class TestNvBuilderOnPaddedBatches:
-    """The nv builder withholds phantom atoms from the search itself.
+    """The search sees only real atoms and restores the padded row indices."""
 
-    Its cost grows with the square of the frame width, so a mixed-nloc batch
-    hands it the real atoms alone and lifts the resulting indices back onto the
-    padded batch. Both halves of that have to be exact.
-    """
+    def test_no_real_atoms(self) -> None:
+        """Empty batches and padding preserve the node axis and zero derivatives."""
+        from deepmd.execution.neighbor.nvalchemi.graph import (
+            build_neighbor_graph_nv,
+        )
+
+        for nf, width in ((0, 4), (2, 0), (2, 4)):
+            coord = torch.zeros(nf, width, 3, dtype=torch.float64, requires_grad=True)
+            atype = torch.full((nf, width), -1)
+            graph = build_neighbor_graph_nv(coord, atype, None, 4.0, canonicalize=True)
+            assert graph.n_node.tolist() == [width] * nf
+            assert graph.destination_row_ptr.tolist() == [0] * (nf * width + 1)
+            assert not graph.edge_mask.any()
+            (grad,) = torch.autograd.grad(graph.edge_vec.sum(), coord)
+            torch.testing.assert_close(grad, torch.zeros_like(coord))
 
     @staticmethod
-    def _batch(nlocs, boxlen=9.0, seed=0):
+    def _batch(
+        nlocs: tuple[int, ...], boxlen: float = 9.0, seed: int = 0
+    ) -> tuple[torch.Tensor, ...]:
         rng = np.random.default_rng(seed)
         width = max(nlocs)
         coord = np.zeros((len(nlocs), width, 3))
@@ -241,3 +250,128 @@ class TestNvBuilderOnPaddedBatches:
         assert searched == [sum(nlocs)]
         assert edge_multiset(nv) == edge_multiset(dense)
         np.testing.assert_array_equal(nv.n_node.numpy(), dense.n_node.numpy())
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("count_dtype", [torch.int32, torch.int64])
+def test_matrix_to_graph(device: str, count_dtype: torch.dtype) -> None:
+    """Packing permits output overflow but requires complete input rows."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    if not has_op("nv_matrix_to_canonical_into", device, allow_composite=False):
+        pytest.skip(f"Matrix packing is unavailable on {device}")
+    x = torch.tensor(
+        [[0.0, 0, 0], [1.0, 0, 0], [2.0, 0, 0], [3.0, 0, 0], [4.0, 0, 0], [1.0, 1, 0]],
+        device=device,
+        dtype=torch.float64,
+    )
+    cell = x.new_tensor(
+        [
+            [[1.0, 0, 0], [0.25, 1.0, 0], [0, 0, 4.0]],
+            [[2.0, 0, 0], [0, 2.0, 0], [0, 0, 2.0]],
+            [[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]],
+        ]
+    )
+    cell[1] = float("nan")
+    cell[2, 1:] = float("nan")
+    pbc = x.new_tensor([[1, 1, 1], [0, 0, 0], [1, 0, 0]], dtype=torch.bool)
+    frame = x.new_tensor([0, 0, 0, 1, 1, 2], dtype=torch.int32)
+    matrix = frame.new_tensor(
+        [
+            [0, 1, 2, -1, 6],
+            [0, 2, 1, 3, -1],
+            [1, 0, 0, 0, 0],
+            [4, 3, 3, 3, 3],
+            [3, 3, 3, 3, 3],
+            [5, 5, 5, 5, 5],
+        ]
+    )
+    shifts = matrix.new_zeros((*matrix.shape, 3))
+    shifts[0, 0, 1] = shifts[5, 0, 0] = 1
+    shifts[5, 1, 0] = 2  # The second image lies exactly on the cutoff.
+    shifts[5, 2, 0] = 3  # The outer skin also contains a more distant image.
+    degrees = frame.new_tensor([5, 5, 2, 1, 0, 3], dtype=count_dtype)
+    types = frame.new_tensor([0, 0, 1, 0, 0, 0], dtype=torch.long)
+    keep = torch.eye(2, device=device, dtype=torch.bool)
+
+    def pack(
+        counts: torch.Tensor, k: int, slots: int, canonical: bool
+    ) -> tuple[torch.Tensor, ...]:
+        n = len(counts)
+        rows = types.new_empty(n + 1)
+        src = types.new_empty(slots, dtype=torch.int32 if canonical else torch.long)
+        vectors = x.new_empty(
+            (slots, 3), dtype=torch.float32 if canonical else torch.float64
+        )
+        total = types.new_empty(())
+        dst = types.new_empty(slots)
+        mask = types.new_empty(slots, dtype=torch.bool)
+        order = types.new_empty(slots)
+        ptr = torch.empty_like(rows)
+        torch.ops.deepmd.nv_matrix_to_canonical_into(
+            x[:n],
+            frame[:n],
+            matrix[:n, :k].contiguous(),
+            counts,
+            shifts[:n, :k].contiguous(),
+            cell,
+            pbc,
+            types[:n],
+            keep if k else None,
+            2.0,
+            rows,
+            src.view(torch.uint8).reshape(slots, 4) if canonical else src,
+            vectors,
+            total,
+            None if canonical else dst,
+            None if canonical else mask,
+            None if canonical else ptr,
+            None if canonical else order,
+        )
+        return rows, src, vectors, total, dst, mask, order, ptr
+
+    # An overflowing output still reports the required number of edges.
+    for n, k, slots, expected_total, active in (
+        (0, 0, 2, 0, 0),
+        (6, 0, 2, 0, 0),
+        (6, 5, 2, 5, 0),
+        (6, 5, 16, 5, 5),
+    ):
+        counts = degrees[:n] if k else degrees.new_zeros(n)
+        for canonical in (True, False):
+            row, src, vec, total, dst, mask, order, ptr = pack(
+                counts, k, slots, canonical
+            )
+            assert int(total) == expected_total
+            assert row.tolist() == ([0, 2, 3, 3, 4, 4, 5] if active else [0] * (n + 1))
+            if not canonical:
+                assert mask.tolist() == [True] * active + [False] * (slots - active)
+                assert dst[:active].tolist() == [0, 0, 1, 3, 5][:active]
+                assert dst[active:].tolist() == src[active:].tolist()
+                assert order.tolist() == ([0, 2, 1, 3, 4] if active else []) + list(
+                    range(active, slots)
+                )
+                assert ptr.tolist() == (
+                    [0, 2, 3, 3, 3, 4, 5] if active else [0] * (n + 1)
+                )
+            if active:
+                assert src[:5].tolist() == [0, 1, 0, 4, 5]
+                assert vec[:5].tolist() == [
+                    [0.25, 1, 0],
+                    [1, 0, 0],
+                    [-1, 0, 0],
+                    [1, 0, 0],
+                    [1, 0, 0],
+                ]
+            assert src[active:].tolist() == [
+                i % max(1, n) for i in range(active, slots)
+            ]
+            assert not vec[active:].any()
+
+    # A device assertion invalidates the CUDA context of the test process.
+    if device == "cpu":
+        overflow = 6 if count_dtype == torch.int32 else 2**32 + 1
+        for k, count in [(5, -1), (5, overflow), (0, 1)]:
+            degrees[0] = count
+            with pytest.raises(RuntimeError, match="MATRIX num_neighbors"):
+                pack(degrees, k, 16, True)

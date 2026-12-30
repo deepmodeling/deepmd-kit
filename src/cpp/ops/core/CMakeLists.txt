@@ -15,8 +15,7 @@ function(deepmd_configure_numerics target)
   if(USE_CUDA_TOOLKIT)
     target_compile_definitions(${target}
                                PUBLIC $<BUILD_INTERFACE:DEEPMD_USE_CUDA>)
-    target_link_libraries(${target} PUBLIC deepmd_dyn_cudart
-                                           $<BUILD_INTERFACE:CUDA::toolkit>)
+    target_link_libraries(${target} PUBLIC $<BUILD_INTERFACE:CUDA::toolkit>)
   elseif(USE_ROCM_TOOLKIT)
     target_compile_definitions(${target}
                                PUBLIC $<BUILD_INTERFACE:DEEPMD_USE_ROCM>)
@@ -53,6 +52,9 @@ add_library(
   interactions/cpu/soft_min_switch_virial_grad.cc
   tabulation/cpu/tabulate.cc)
 deepmd_configure_numerics(${LIB_DEEPMD} OPENMP)
+if(USE_CUDA_TOOLKIT)
+  target_link_libraries(${LIB_DEEPMD} PUBLIC deepmd_dyn_cudart)
+endif()
 
 if(USE_CUDA_TOOLKIT OR USE_ROCM_TOOLKIT)
   # The host library owns the neighbor-list transfers for both runtimes.
@@ -75,10 +77,20 @@ if(USE_CUDA_TOOLKIT OR USE_ROCM_TOOLKIT)
 
   set(LIB_DEEPMD_GPU "deepmd_op_${DP_VARIANT}")
   add_library(${LIB_DEEPMD_GPU} SHARED ${gpu_sources})
-  deepmd_configure_numerics(${LIB_DEEPMD_GPU})
-  if(USE_ROCM_TOOLKIT)
+  if(USE_CUDA_TOOLKIT)
+    set_property(TARGET ${LIB_DEEPMD_GPU} PROPERTY CUDA_RUNTIME_LIBRARY Shared)
+    set_property(TARGET ${LIB_DEEPMD_GPU} PROPERTY INSTALL_RPATH
+                                                   "${CUDAToolkit_LIBRARY_DIR}")
+    # A CPU client of the SDK must not load the CUDA device library or its
+    # runtime. Keep the device kernels available to callers that use them.
+    target_link_libraries(
+      ${LIB_DEEPMD}
+      INTERFACE "$<$<PLATFORM_ID:Linux>:-Wl,--push-state,--as-needed>"
+                ${LIB_DEEPMD_GPU} "$<$<PLATFORM_ID:Linux>:-Wl,--pop-state>")
+  else()
     target_link_libraries(${LIB_DEEPMD_GPU} PRIVATE hip::hipcub)
     target_compile_options(${LIB_DEEPMD_GPU} PRIVATE -fno-gpu-rdc)
+    target_link_libraries(${LIB_DEEPMD} INTERFACE ${LIB_DEEPMD_GPU})
   endif()
-  target_link_libraries(${LIB_DEEPMD} INTERFACE ${LIB_DEEPMD_GPU})
+  deepmd_configure_numerics(${LIB_DEEPMD_GPU})
 endif()

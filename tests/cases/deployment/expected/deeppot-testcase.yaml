@@ -1,5 +1,6 @@
 # Water energies, forces, virials and internal features for deeppot_sea.yaml.
 key: se_e2_a
+places: 12
 filename: deeppot_sea.yaml
 ntypes: 2
 rcut: 6.0
@@ -31,9 +32,9 @@ model_def_script:
       },
   }
 results:
-  # ---- Block 1: PBC, 13x13x13 box ----
+  # Periodic cell with an O-H bond across the boundary.
   - coord:
-      [
+      &coord [
         12.83,
         2.56,
         2.18,
@@ -53,7 +54,7 @@ results:
         3.22,
         1.56,
       ]
-    atype: [0, 1, 1, 0, 1, 1]
+    atype: &atype [0, 1, 1, 0, 1, 1]
     box: [13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0]
     atomic_energy:
       [
@@ -352,29 +353,9 @@ results:
         -9.693640503230932515e-02,
         -7.262293909331748454e-01,
       ]
-  # ---- Block 2: NoPBC ----
-  - coord:
-      [
-        12.83,
-        2.56,
-        2.18,
-        12.09,
-        2.87,
-        2.74,
-        00.25,
-        3.32,
-        1.68,
-        3.36,
-        3.00,
-        1.81,
-        3.51,
-        2.51,
-        2.60,
-        4.27,
-        3.22,
-        1.56,
-      ]
-    atype: [0, 1, 1, 0, 1, 1]
+  # Isolated system.
+  - coord: *coord
+    atype: *atype
     box: null
     atomic_energy:
       [
@@ -463,29 +444,9 @@ results:
         3.648086464358726855e-03,
         -5.023397513498603639e-03,
       ]
-  # ---- Block 3: PBC, 19x13x13 box (atoms isolated within rcut) ----
-  - coord:
-      [
-        12.83,
-        2.56,
-        2.18,
-        12.09,
-        2.87,
-        2.74,
-        00.25,
-        3.32,
-        1.68,
-        3.36,
-        3.00,
-        1.81,
-        3.51,
-        2.51,
-        2.60,
-        4.27,
-        3.22,
-        1.56,
-      ]
-    atype: [0, 1, 1, 0, 1, 1]
+  # Periodic cell with no image pairs inside the cutoff.
+  - coord: *coord
+    atype: *atype
     box: [19.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0]
     atomic_energy:
       [

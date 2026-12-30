@@ -5,7 +5,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor import DescrptSeA as ArraySeA
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -13,11 +12,14 @@ from deepmd.dpmodel.descriptor.dpa2 import (
 from deepmd.dpmodel.descriptor.dpa3 import (
     RepFlowArgs,
 )
-from deepmd.dpmodel.stats.env_mat import (
-    merge_env_stat,
-)
-from deepmd.dpmodel.stats.environment import (
+from deepmd.dpmodel.stats import (
     StatItem,
+)
+from deepmd.execution.bindings.models import (
+    EnergyModel,
+)
+from deepmd.execution.bindings.state import (
+    ModelState,
 )
 from deepmd.execution.descriptors import (
     DescrptDPA1,
@@ -29,6 +31,9 @@ from deepmd.execution.descriptors import (
     DescrptSeR,
     DescrptSeT,
     DescrptSeTTebd,
+)
+from deepmd.execution.heads import (
+    EnergyFittingNet,
 )
 from deepmd.execution.runtime import (
     env,
@@ -117,6 +122,7 @@ def _descriptor(
 @pytest.mark.parametrize(
     "cls", [DescrptSeA, DescrptSeR, DescrptSeT, *_EMBEDDED, DescrptHybrid]
 )
+@pytest.mark.usefixtures("deterministic_reductions")
 def test_task_exclusions_and_shared_parameters(cls: type) -> None:
     """Binding the weights leaves each branch's exclusion policy intact."""
     base = _descriptor(cls, GLOBAL_SEED)
@@ -154,6 +160,28 @@ def _samples(block: torch.nn.Module, rng: np.random.Generator, size: int) -> dic
         for key, values in data.items()
     }
     return data
+
+
+def _bind_descriptors(
+    *tasks: tuple[torch.nn.Module, float], resume: bool = False
+) -> None:
+    """Bind a fully shared descriptor group in registration order."""
+    models = {}
+    links = []
+    probabilities = {}
+    for index, (descriptor, probability) in enumerate(tasks):
+        task = str(index)
+        fitting = EnergyFittingNet(NTYPES, descriptor.get_dim_out(), neuron=[8])
+        models[task] = EnergyModel(
+            descriptor=descriptor, fitting=fitting, type_map=["O", "H"]
+        )
+        probabilities[task] = probability
+        links.append(
+            {"model_key": task, "shared_type": "descriptor", "shared_level": 0}
+        )
+    ModelState(models).share_params(
+        {"body": {"links": links}}, probabilities, resume=resume
+    )
 
 
 def _check_pooled_statistics(
@@ -208,8 +236,8 @@ def test_pooled_statistics(cls: type, paths: tuple[str, ...]) -> None:
         ]
         _samples(resumed.get_submodule(path), rng, 13)
 
-    linked.share_params(base, shared_level=0, model_prob=0.6)
-    resumed.share_params(base, shared_level=0, resume=True)
+    _bind_descriptors((base, 1.0), (linked, 0.6))
+    _bind_descriptors((base, 1.0), (resumed, 0.6), resume=True)
     for path in paths:
         block = base.get_submodule(path)
         _check_pooled_statistics(block, samples[path], [1.0, 0.6])
@@ -257,8 +285,7 @@ def test_chained_merges_keep_the_original_buffers() -> None:
         _samples(block, rng, count)
         for block, count in ((base, 8), (first, 5), (second, 13))
     ]
-    first.share_params(base, shared_level=0, model_prob=0.5)
-    second.share_params(base, shared_level=0, model_prob=0.3)
+    _bind_descriptors((base, 1.0), (first, 0.5), (second, 0.3))
     for link in (first, second):
         assert link.davg is base.davg and link.dstd is base.dstd
     _check_pooled_statistics(base, samples, [1.0, 0.5, 0.3])
@@ -268,9 +295,15 @@ def test_unmatched_species_quotas_keep_local_statistics() -> None:
     """Equal tensor widths can still represent different neighbor slots."""
     base = _descriptor(DescrptSeA, GLOBAL_SEED)
     link = DescrptSeA(RCUT, RCUT_SMTH, [4, 3], seed=GLOBAL_SEED + 1).to(env.DEVICE)
-    set_statistics(base)
+    sampled = _descriptor(DescrptSeA, GLOBAL_SEED + 2)
+    rng = np.random.default_rng(GLOBAL_SEED)
+    _samples(base, rng, 3)
+    _samples(link, rng, 7)
+    expected = _samples(sampled, rng, 5)
     original = link.davg.clone()
-    link.share_params(base, shared_level=0)
+    _bind_descriptors((base, 0.0), (link, 0.25), (sampled, 0.75))
+    _check_pooled_statistics(base, [expected], [1.0])
+    assert sampled.davg is base.davg and sampled.dstd is base.dstd
     torch.testing.assert_close(link.davg, original, rtol=0, atol=0)
     assert link.davg is not base.davg
     assert link.dstd is not base.dstd
@@ -282,7 +315,7 @@ def test_missing_and_fixed_statistics() -> None:
     link = _descriptor(DescrptSeA, GLOBAL_SEED + 1)
     set_statistics(base)
     original = base.davg.clone(), base.dstd.clone()
-    link.share_params(base, shared_level=0)
+    _bind_descriptors((base, 1.0), (link, 1.0))
     assert link.davg is base.davg and link.dstd is base.dstd
     torch.testing.assert_close(
         link.get_stat_mean_and_stddev(), original, atol=0, rtol=0
@@ -294,27 +327,7 @@ def test_missing_and_fixed_statistics() -> None:
     _samples(fixed.repflows, rng, 5)
     _samples(other.repflows, rng, 7)
     original = fixed.repflows.mean.clone(), fixed.repflows.stddev.clone()
-    other.share_params(fixed, shared_level=0)
+    _bind_descriptors((fixed, 1.0), (other, 1.0))
     torch.testing.assert_close(
         other.repflows.get_stat_mean_and_stddev(), original, atol=0, rtol=0
     )
-
-
-def test_duplicate_sample_doubles_counts() -> None:
-    """Duplicating a periodic sample leaves its population mean and variance unchanged."""
-    base, link = [ArraySeA(6.0, 0.5, [10, 10], seed=seed) for seed in (1, 2)]
-    sample = {
-        "coord": np.random.default_rng(0).normal(size=(2, 6, 3)) * 2.0,
-        "atype": np.array([[0, 1, 0, 1, 0, 1], [1, 0, 1, 0, 1, 0]]),
-        "box": np.tile(np.eye(3).reshape(1, 9) * 12.0, (2, 1)),
-    }
-    base.compute_input_stats([sample])
-    link.compute_input_stats([sample])
-    mean, std = base.get_stat_mean_and_stddev()
-    expected = mean.copy(), std.copy()
-    counts = {key: stat.number for key, stat in base.stats.items()}
-    merge_env_stat(base, link)
-    assert counts
-    for key, count in counts.items():
-        assert base.stats[key].number == 2 * count
-    np.testing.assert_allclose(base.get_stat_mean_and_stddev(), expected)

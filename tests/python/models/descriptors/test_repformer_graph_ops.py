@@ -1,21 +1,26 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Compare Repformer attention, reductions and derivatives against explicit slots."""
 
-import itertools
+from typing import (
+    Any,
+)
 
 import numpy as np
 import pytest
 
+from deepmd.dpmodel.descriptor.message_passing import (
+    _cal_hg,
+    _make_nei_g1,
+    symmetrization_op,
+)
 from deepmd.dpmodel.descriptor.repformers import (
     Atten2EquiVarApply,
     Atten2Map,
     Atten2MultiHeadApply,
     LocalAtten,
     RepformerLayer,
-    _cal_hg,
     _cal_hg_graph,
-    _make_nei_g1,
-    symmetrization_op,
+    _SmoothAttention,
     symmetrization_op_graph,
 )
 from deepmd.dpmodel.neighbor.graph import (
@@ -36,23 +41,29 @@ def _mk(seed=0):
     return g, h, mask, sw, n_total, dst
 
 
+def _torch_inputs(*arrays: np.ndarray) -> tuple[Any, ...]:
+    torch = pytest.importorskip("torch")
+    return tuple(torch.from_numpy(array) for array in arrays)
+
+
 @pytest.mark.parametrize(
-    "smooth,use_sqrt_nnei", list(itertools.product([True, False], [True, False]))
+    ("smooth", "use_sqrt_nnei", "tensor"),
+    [
+        (True, True, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, False),
+        pytest.param(True, True, True, id="torch"),
+    ],
 )
-def test_cal_hg_graph_parity(smooth, use_sqrt_nnei):
+def test_cal_hg_graph_parity(smooth: bool, use_sqrt_nnei: bool, tensor: bool) -> None:
     g, h, mask, sw, n_total, dst = _mk()
-    ref = _cal_hg(g, h, mask, sw, smooth=smooth, use_sqrt_nnei=use_sqrt_nnei)
-    got = _cal_hg_graph(
-        g.reshape(-1, NG),
-        h.reshape(-1, 3),
-        mask.reshape(-1),
-        sw.reshape(-1),
-        dst,
-        n_total,
-        NNEI,
-        smooth=smooth,
-        use_sqrt_nnei=use_sqrt_nnei,
-    )
+    options = {"smooth": smooth, "use_sqrt_nnei": use_sqrt_nnei}
+    ref = _cal_hg(g, h, mask, sw, **options)
+    inputs = (g.reshape(-1, NG), h.reshape(-1, 3), mask.ravel(), sw.ravel(), dst)
+    if tensor:
+        inputs = _torch_inputs(*inputs)
+    got = _cal_hg_graph(*inputs, n_total, NNEI, **options)
     np.testing.assert_allclose(got, ref.reshape(n_total, 3, NG), rtol=1e-12, atol=1e-12)
 
 
@@ -75,32 +86,7 @@ def test_symmetrization_op_graph_parity(axis_neuron):
     )
 
 
-def test_cal_hg_graph_torch():
-    import torch
-
-    g, h, mask, sw, n_total, dst = _mk(2)
-    ref = _cal_hg_graph(
-        g.reshape(-1, NG),
-        h.reshape(-1, 3),
-        mask.reshape(-1),
-        sw.reshape(-1),
-        dst,
-        n_total,
-        NNEI,
-    )
-    got = _cal_hg_graph(
-        torch.from_numpy(g.reshape(-1, NG)),
-        torch.from_numpy(h.reshape(-1, 3)),
-        torch.from_numpy(mask.reshape(-1)),
-        torch.from_numpy(sw.reshape(-1)),
-        torch.from_numpy(dst),
-        n_total,
-        NNEI,
-    )
-    np.testing.assert_allclose(got.numpy(), ref, rtol=1e-12)
-
-
-def _mk_layer(g1_out_conv: bool, seed: int = 0, **kwargs) -> RepformerLayer:
+def _mk_layer(g1_out_conv: bool = True, seed: int = 0, **kwargs: Any) -> RepformerLayer:
     cfg = {
         "rcut": 4.0,
         "rcut_smth": 0.5,
@@ -135,8 +121,11 @@ def _mk_g1_nlist(seed=3):
     return g1, nlist, mask, sw, src, dst, n_total
 
 
-@pytest.mark.parametrize("g1_out_conv", [True, False])
-def test_update_g1_conv_graph_parity(g1_out_conv):
+@pytest.mark.parametrize(
+    ("g1_out_conv", "tensor"),
+    [(True, False), (False, False), pytest.param(True, True, id="torch")],
+)
+def test_update_g1_conv_graph_parity(g1_out_conv: bool, tensor: bool) -> None:
     layer = _mk_layer(g1_out_conv)
     g1, nlist, mask, sw, src, dst, n_total = _mk_g1_nlist()
     rng = np.random.default_rng(4)
@@ -144,15 +133,10 @@ def test_update_g1_conv_graph_parity(g1_out_conv):
     g1_ext = g1.reshape(NF, NLOC, 8)
     gg1 = _make_nei_g1(g1_ext, np.where(mask, nlist, 0))
     ref = layer._update_g1_conv(gg1, g2, mask, sw)
-    got = layer._update_g1_conv_graph(
-        np.take(g1, src, axis=0),
-        g2.reshape(-1, NG),
-        mask.reshape(-1),
-        sw.reshape(-1),
-        dst,
-        n_total,
-        NNEI,
-    )
+    inputs = (g1[src], g2.reshape(-1, NG), mask.ravel(), sw.ravel(), dst)
+    if tensor:
+        inputs = _torch_inputs(*inputs)
+    got = layer._update_g1_conv_graph(*inputs, n_total, NNEI)
     np.testing.assert_allclose(got, ref.reshape(n_total, -1), rtol=1e-12, atol=1e-12)
 
 
@@ -162,38 +146,12 @@ def test_update_g2_g1g1_graph_parity():
     g1_ext = g1.reshape(NF, NLOC, 8)
     gg1 = _make_nei_g1(g1_ext, np.where(mask, nlist, 0))
     ref = layer._update_g2_g1g1(g1_ext, gg1, mask, sw)
-    got = layer._update_g2_g1g1_graph(g1, src, dst, mask.reshape(-1), sw.reshape(-1))
+    got = layer._update_g2_g1g1_graph(
+        g1, g1[src], dst, mask.reshape(-1), sw.reshape(-1)
+    )
     np.testing.assert_allclose(
         got, ref.reshape(n_total * NNEI, -1), rtol=1e-12, atol=1e-12
     )
-
-
-def test_update_g1_conv_graph_torch():
-    import torch
-
-    layer = _mk_layer(True, seed=6)
-    g1, nlist, mask, sw, src, dst, n_total = _mk_g1_nlist(7)
-    rng = np.random.default_rng(8)
-    g2 = rng.normal(size=(NF, NLOC, NNEI, NG))
-    ref = layer._update_g1_conv_graph(
-        np.take(g1, src, axis=0),
-        g2.reshape(-1, NG),
-        mask.reshape(-1),
-        sw.reshape(-1),
-        dst,
-        n_total,
-        NNEI,
-    )
-    got = layer._update_g1_conv_graph(
-        torch.from_numpy(np.take(g1, src, axis=0)),
-        torch.from_numpy(g2.reshape(-1, NG)),
-        torch.from_numpy(mask.reshape(-1)),
-        torch.from_numpy(sw.reshape(-1)),
-        torch.from_numpy(dst),
-        n_total,
-        NNEI,
-    )
-    np.testing.assert_allclose(got.numpy(), ref, rtol=1e-12, atol=1e-12)
 
 
 def _pairs(mask, dst, n_total):
@@ -209,99 +167,51 @@ def _pairs(mask, dst, n_total):
 
 
 @pytest.mark.parametrize(
-    "has_gate,smooth", [(True, True), (False, True), (True, False)]
+    ("has_gate", "smooth", "heads", "tensor"),
+    [
+        (True, True, 2, False),
+        (False, True, 3, False),
+        (True, False, 3, False),
+        pytest.param(True, True, 2, True, id="torch"),
+    ],
 )
-def test_atten2map_parity(has_gate, smooth):
-    rng = np.random.default_rng(6)
-    a2m = Atten2Map(
-        NG, 4, 2, has_gate=has_gate, smooth=smooth, precision="float64", seed=7
+def test_attention_matrix_and_readouts(
+    has_gate: bool, smooth: bool, heads: int, tensor: bool
+) -> None:
+    g2, h2, mask, sw, n_total, dst = _mk(6)
+    mapping = Atten2Map(
+        NG, 4, heads, has_gate=has_gate, smooth=smooth, precision="float64", seed=7
     )
-    g2 = rng.normal(size=(NF, NLOC, NNEI, NG))
-    h2 = rng.normal(size=(NF, NLOC, NNEI, 3))
-    mask = rng.random((NF, NLOC, NNEI)) > 0.3
-    sw = rng.random((NF, NLOC, NNEI)) * mask
-    n_total = NF * NLOC
-    dst = np.repeat(np.arange(n_total, dtype=np.int64), NNEI)
-    ref = a2m.call(g2, h2, mask, sw)  # (nf, nloc, nnei, nnei, nh)
-    q_e, k_e, pm = _pairs(mask, dst, n_total)
-    got = a2m.call_graph(
-        g2.reshape(-1, NG),
-        h2.reshape(-1, 3),
-        sw.reshape(-1),
-        q_e,
-        k_e,
-        pm,
-        NF * NLOC * NNEI,
-        NNEI,
-    )  # (P, nh)
-    slot = np.arange(NF * NLOC * NNEI) % NNEI
-    ctr = dst[np.asarray(q_e)]
-    f, l = ctr // NLOC, ctr % NLOC
-    ref_pairs = ref[f, l, slot[np.asarray(q_e)], slot[np.asarray(k_e)], :]
-    # NOTE: even for pairs whose query edge is padding, both sides collapse to
-    # an exact 0.0 (dense: post-softmax where(mask, 0, ...); graph: pair_mask
-    # multiply, and in the smooth branch the fully-masked segment_softmax
-    # group also yields exact 0.0), so no restriction to real-query pairs is
-    # needed here -- verified empirically before relying on it.
-    np.testing.assert_allclose(np.asarray(got), ref_pairs, rtol=1e-12, atol=1e-12)
-
-
-@pytest.mark.parametrize(
-    "has_gate,smooth", [(True, True), (False, True), (True, False)]
-)
-def test_atten2_mh_apply_parity(has_gate, smooth):
-    rng = np.random.default_rng(9)
-    nh = 3
-    a2m = Atten2Map(
-        NG, 4, nh, has_gate=has_gate, smooth=smooth, precision="float64", seed=10
-    )
-    mha = Atten2MultiHeadApply(NG, nh, precision="float64", seed=11)
-    g2 = rng.normal(size=(NF, NLOC, NNEI, NG))
-    h2 = rng.normal(size=(NF, NLOC, NNEI, 3))
-    mask = rng.random((NF, NLOC, NNEI)) > 0.3
-    sw = rng.random((NF, NLOC, NNEI)) * mask
-    n_total = NF * NLOC
-    dst = np.repeat(np.arange(n_total, dtype=np.int64), NNEI)
-    e_tot = NF * NLOC * NNEI
-    ref_AA = a2m.call(g2, h2, mask, sw)  # (nf, nloc, nnei, nnei, nh)
-    ref = mha.call(ref_AA, g2)  # (nf, nloc, nnei, ng2)
-    q_e, k_e, pm = _pairs(mask, dst, n_total)
-    got_AA = a2m.call_graph(
-        g2.reshape(-1, NG), h2.reshape(-1, 3), sw.reshape(-1), q_e, k_e, pm, e_tot, NNEI
-    )
-    got = mha.call_graph(got_AA, g2.reshape(-1, NG), q_e, k_e, e_tot)
-    np.testing.assert_allclose(
-        np.asarray(got), ref.reshape(e_tot, NG), rtol=1e-12, atol=1e-12
-    )
-
-
-@pytest.mark.parametrize(
-    "has_gate,smooth", [(True, True), (False, True), (True, False)]
-)
-def test_atten2_ev_apply_parity(has_gate, smooth):
-    rng = np.random.default_rng(12)
-    nh = 3
-    a2m = Atten2Map(
-        NG, 4, nh, has_gate=has_gate, smooth=smooth, precision="float64", seed=13
-    )
-    ev = Atten2EquiVarApply(NG, nh, precision="float64", seed=14)
-    g2 = rng.normal(size=(NF, NLOC, NNEI, NG))
-    h2 = rng.normal(size=(NF, NLOC, NNEI, 3))
-    mask = rng.random((NF, NLOC, NNEI)) > 0.3
-    sw = rng.random((NF, NLOC, NNEI)) * mask
-    n_total = NF * NLOC
-    dst = np.repeat(np.arange(n_total, dtype=np.int64), NNEI)
-    e_tot = NF * NLOC * NNEI
-    ref_AA = a2m.call(g2, h2, mask, sw)  # (nf, nloc, nnei, nnei, nh)
-    ref = ev.call(ref_AA, h2)  # (nf, nloc, nnei, 3)
-    q_e, k_e, pm = _pairs(mask, dst, n_total)
-    got_AA = a2m.call_graph(
-        g2.reshape(-1, NG), h2.reshape(-1, 3), sw.reshape(-1), q_e, k_e, pm, e_tot, NNEI
-    )
-    got = ev.call_graph(got_AA, h2.reshape(-1, 3), q_e, k_e, e_tot)
-    np.testing.assert_allclose(
-        np.asarray(got), ref.reshape(e_tot, 3), rtol=1e-12, atol=1e-12
-    )
+    dense = mapping.call(g2, h2, mask, sw)
+    query, key, valid = _pairs(mask, dst, n_total)
+    n_edges = dst.size
+    inputs = (g2.reshape(-1, NG), h2.reshape(-1, 3), query, key, valid)
+    switch, centers = sw.ravel(), dst
+    if tensor:
+        inputs = _torch_inputs(*inputs)
+        switch, centers = _torch_inputs(switch, centers)
+    rows = None
+    if smooth:
+        rows = _SmoothAttention.full(switch, centers, n_total, NNEI).for_pairs(
+            centers, inputs[2], inputs[3]
+        )
+    attention = mapping.call_graph(*inputs, n_edges, rows)
+    reference = dense.reshape(n_total, NNEI, NNEI, heads)[
+        dst[query], query % NNEI, key % NNEI
+    ]
+    np.testing.assert_allclose(attention, reference, rtol=1e-12, atol=1e-12)
+    # A padded query must not contribute to either readout.
+    np.testing.assert_array_equal(np.asarray(attention)[~mask.ravel()[query]], 0)
+    for cls, slots, edges, seed in (
+        (Atten2MultiHeadApply, g2, inputs[0], 11),
+        (Atten2EquiVarApply, h2, inputs[1], 14),
+    ):
+        readout = cls(NG, heads, precision="float64", seed=seed)
+        expected = readout.call(dense, slots)
+        actual = readout.call_graph(attention, edges, inputs[2], inputs[3], n_edges)
+        np.testing.assert_allclose(
+            actual, expected.reshape(n_edges, -1), rtol=1e-12, atol=1e-12
+        )
 
 
 @pytest.mark.parametrize("smooth", [True, False])
@@ -315,10 +225,9 @@ def test_local_atten_parity(smooth):
         g1,
         np.take(g1, src, axis=0),
         mask.reshape(-1),
-        sw.reshape(-1),
         dst,
         n_total,
-        NNEI,
+        _SmoothAttention.full(sw.ravel(), dst, n_total, NNEI) if smooth else None,
     )
     np.testing.assert_allclose(
         np.asarray(got), ref.reshape(n_total, 8), rtol=1e-12, atol=1e-12
@@ -349,10 +258,9 @@ def test_local_atten_below_phantom_dense_parity() -> None:
         g1,
         gg1.reshape(-1, 1),
         mask.reshape(-1),
-        sw.reshape(-1),
         dst,
         nf * nloc,
-        nnei,  # sel == n_real: phantom count 0
+        _SmoothAttention.full(sw.ravel(), dst, nf * nloc, nnei),
     )
     np.testing.assert_allclose(np.asarray(got), ref.reshape(1, 1), rtol=1e-12, atol=0.0)
     np.testing.assert_allclose(np.asarray(got), [[1.0]], rtol=1e-12)
@@ -370,7 +278,8 @@ def test_local_atten_cutoff_crossing_below_phantom_continuous() -> None:
         gg1 = np.ones((nnei, 1))
         mask = np.ones(nnei, dtype=bool)
         dst = np.zeros(nnei, dtype=np.int64)
-        out = la.call_graph(g1, gg1, mask, sw_edges, dst, n_total, sel)
+        rows = _SmoothAttention.full(sw_edges, dst, n_total, sel)
+        out = la.call_graph(g1, gg1, mask, dst, n_total, rows)
         return float(np.asarray(out)[0, 0])
 
     outside = run(np.array([1.0]))
@@ -412,12 +321,11 @@ def test_atten2map_below_phantom_dense_parity():
     got = a2m.call_graph(
         g2.reshape(-1, 1),
         h2.reshape(-1, 3),
-        sw.reshape(-1),
         q_e,
         k_e,
         pm,
         nf * nloc * nnei,
-        nnei,
+        _SmoothAttention.full(sw.ravel(), dst, n_total, nnei).for_pairs(dst, q_e, k_e),
     )
     ref_pairs = ref[0, 0, np.asarray(q_e) % nnei, np.asarray(k_e) % nnei, :]
     np.testing.assert_allclose(np.asarray(got), ref_pairs, rtol=1e-12, atol=0.0)
@@ -425,43 +333,6 @@ def test_atten2map_below_phantom_dense_parity():
     np.testing.assert_allclose(np.asarray(got), 0.5 / np.sqrt(3.0), rtol=1e-12)
 
 
-def test_atten2map_graph_torch():
-    import torch
-
-    rng = np.random.default_rng(16)
-    a2m = Atten2Map(NG, 4, 2, has_gate=True, smooth=True, precision="float64", seed=17)
-    g2 = rng.normal(size=(NF, NLOC, NNEI, NG))
-    h2 = rng.normal(size=(NF, NLOC, NNEI, 3))
-    mask = rng.random((NF, NLOC, NNEI)) > 0.3
-    sw = rng.random((NF, NLOC, NNEI)) * mask
-    n_total = NF * NLOC
-    dst = np.repeat(np.arange(n_total, dtype=np.int64), NNEI)
-    q_e, k_e, pm = _pairs(mask, dst, n_total)
-    e_tot = NF * NLOC * NNEI
-    ref = a2m.call_graph(
-        g2.reshape(-1, NG), h2.reshape(-1, 3), sw.reshape(-1), q_e, k_e, pm, e_tot, NNEI
-    )
-    got = a2m.call_graph(
-        torch.from_numpy(g2.reshape(-1, NG)),
-        torch.from_numpy(h2.reshape(-1, 3)),
-        torch.from_numpy(sw.reshape(-1)),
-        torch.from_numpy(q_e),
-        torch.from_numpy(k_e),
-        torch.from_numpy(pm),
-        e_tot,
-        NNEI,
-    )
-    np.testing.assert_allclose(got.numpy(), ref, rtol=1e-12, atol=1e-12)
-
-
-# --------------------------------------------------------------------------
-# Whole-layer parity: RepformerLayer.call_graph vs RepformerLayer.call
-# --------------------------------------------------------------------------
-
-# Toggle matrix; each entry is the full set of RepformerLayer kwargs applied
-# on top of _mk_layer's base config (g1_out_conv defaults to True unless
-# overridden). "conv_only" and "no_g2_attn" additionally exercise
-# pairs=None, since neither sets update_g2_has_attn/update_h2 True.
 _LAYER_CASES = {
     "defaults": {},
     "no_g2_attn": {"update_g2_has_attn": False},
@@ -475,6 +346,12 @@ _LAYER_CASES = {
         "update_g2_has_g1g1": False,
         "update_g2_has_attn": False,
         "update_h2": False,
+    },
+    "no_linear1": {
+        "update_g1_has_drrd": False,
+        "update_g1_has_grrg": False,
+        "g1_out_conv": True,
+        "g1_out_mlp": True,
     },
     "no_g1_out": {"g1_out_conv": False, "g1_out_mlp": False},
     "no_chnnl_2_no_gg1": {
@@ -492,17 +369,17 @@ _LAYER_CASES = {
         "g1_out_mlp": False,
     },
 }
-# cases where pairs=None is exercised (neither update_g2_has_attn nor
-# update_h2 is set, so center_edge_pairs is not required)
-_PAIRS_NONE_CASES = {"conv_only", "no_g2_attn"}
 
 
-@pytest.mark.parametrize("case_name", list(_LAYER_CASES))
-def test_repformer_layer_call_graph_parity(case_name):
-    kwargs = dict(_LAYER_CASES[case_name])
-    g1_out_conv = kwargs.pop("g1_out_conv", True)
-    layer = _mk_layer(g1_out_conv, seed=21, **kwargs)
-
+@pytest.mark.parametrize(
+    ("case_name", "tensor"),
+    [
+        *((name, False) for name in _LAYER_CASES),
+        pytest.param("defaults", True, id="torch"),
+    ],
+)
+def test_repformer_layer_call_graph_parity(case_name: str, tensor: bool) -> None:
+    layer = _mk_layer(seed=21, **_LAYER_CASES[case_name])
     g1, nlist, mask, sw, src, dst, n_total = _mk_g1_nlist(23)
     rng = np.random.default_rng(24)
     g2 = rng.normal(size=(NF, NLOC, NNEI, NG))
@@ -517,14 +394,18 @@ def test_repformer_layer_call_graph_parity(case_name):
     mask_flat = mask.reshape(-1)
     sw_flat = sw.reshape(-1)
 
-    if case_name in _PAIRS_NONE_CASES:
-        assert not (layer.update_g2_has_attn or layer.update_h2)
-        pairs = None
-    else:
+    pairs = None
+    if layer.update_chnnl_2 and (layer.update_g2_has_attn or layer.update_h2):
         pairs = _pairs(mask, dst, n_total)
-
+    inputs = (g1, g2_flat, h2_flat, src, dst, mask_flat, sw_flat)
+    if tensor:
+        inputs = _torch_inputs(*inputs)
+        if pairs is not None:
+            pairs = _torch_inputs(*pairs)
+    node = _SmoothAttention.full(inputs[6], inputs[4], n_total, NNEI)
+    edge = node.for_pairs(inputs[4], pairs[0], pairs[1]) if pairs is not None else None
     got_g1, got_g2, got_h2 = layer.call_graph(
-        g1, g2_flat, h2_flat, src, dst, mask_flat, sw_flat, n_total, NNEI, pairs
+        *inputs, n_total, NNEI, pairs, node_attention=node, edge_attention=edge
     )
 
     np.testing.assert_allclose(
@@ -532,41 +413,6 @@ def test_repformer_layer_call_graph_parity(case_name):
     )
     np.testing.assert_allclose(got_g2, ref_g2.reshape(-1, NG), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(got_h2, ref_h2.reshape(-1, 3), rtol=1e-12, atol=1e-12)
-
-
-def test_repformer_layer_call_graph_torch():
-    import torch
-
-    layer = _mk_layer(True, seed=25)
-    g1, nlist, mask, sw, src, dst, n_total = _mk_g1_nlist(26)
-    rng = np.random.default_rng(27)
-    g2 = rng.normal(size=(NF, NLOC, NNEI, NG))
-    h2 = rng.normal(size=(NF, NLOC, NNEI, 3))
-    g2_flat = g2.reshape(-1, NG)
-    h2_flat = h2.reshape(-1, 3)
-    mask_flat = mask.reshape(-1)
-    sw_flat = sw.reshape(-1)
-    pairs = _pairs(mask, dst, n_total)
-
-    ref = layer.call_graph(
-        g1, g2_flat, h2_flat, src, dst, mask_flat, sw_flat, n_total, NNEI, pairs
-    )
-
-    t_pairs = tuple(torch.from_numpy(np.asarray(x)) for x in pairs)
-    got = layer.call_graph(
-        torch.from_numpy(g1),
-        torch.from_numpy(g2_flat),
-        torch.from_numpy(h2_flat),
-        torch.from_numpy(src),
-        torch.from_numpy(dst),
-        torch.from_numpy(mask_flat),
-        torch.from_numpy(sw_flat),
-        n_total,
-        NNEI,
-        t_pairs,
-    )
-    for r, g in zip(ref, got, strict=True):
-        np.testing.assert_allclose(g.numpy(), r, rtol=1e-12, atol=1e-12)
 
 
 def test_local_atten_gradient_continuous_below_phantom() -> None:
@@ -586,10 +432,11 @@ def test_local_atten_gradient_continuous_below_phantom() -> None:
             np.ones((n_total, 1)),
             gg1,
             np.ones(2, dtype=bool),
-            np.ones(2),
             np.zeros(2, dtype=np.int64),
             n_total,
-            sel,
+            _SmoothAttention.full(
+                np.ones(2), np.zeros(2, dtype=np.int64), n_total, sel
+            ),
         )
         return float(np.asarray(o)[0, 0])
 
@@ -629,7 +476,10 @@ def test_atten2map_gradient_continuous_below_phantom():
         # pair logits: {-x*x, -5x, -5x, -25}; -5x crosses -20 at x = 4 with
         # the self pair at -16 in-design and the (1,1) pair statically below
         g2 = np.array([[x], [5.0]])
-        att = a2m.call_graph(g2, h2, np.ones(nnei), q_e, k_e, pm, n_total * nnei, 1)
+        rows = _SmoothAttention.full(np.ones(nnei), dst, n_total, 1).for_pairs(
+            dst, q_e, k_e
+        )
+        att = a2m.call_graph(g2, h2, q_e, k_e, pm, n_total * nnei, rows)
         return float(np.sum(np.asarray(att)))
 
     d = 1e-6
@@ -639,16 +489,20 @@ def test_atten2map_gradient_continuous_below_phantom():
     np.testing.assert_allclose(left, right, rtol=5e-3)
 
 
+def _identity_attention(precision: str) -> LocalAtten:
+    attention = LocalAtten(1, 1, 1, smooth=True, precision=precision, seed=1)
+    attention.mapq.w.fill(1.0)
+    attention.mapkv.w.fill(1.0)
+    attention.head_map.w.fill(1.0)
+    attention.head_map.b.fill(0.0)
+    return attention
+
+
 def test_local_atten_float32_high_logit_backward_finite() -> None:
     """Large positive logits must preserve finite gradients through the inactive tail."""
     import torch
 
-    la = LocalAtten(1, 1, 1, smooth=True, precision="float32", seed=1)
-    la.mapq.w = np.array([[1.0]], dtype=np.float32)
-    la.mapkv.w = np.array([[1.0, 1.0]], dtype=np.float32)
-    la.mapkv.b = np.array([0.0, 0.0], dtype=np.float32)
-    la.head_map.w = np.array([[1.0]], dtype=np.float32)
-    la.head_map.b = np.array([0.0], dtype=np.float32)
+    la = _identity_attention("float32")
     n_total, nnei, sel = 1, 2, 2
 
     gg1_np = np.array([[68.0], [69.0]], dtype=np.float32)
@@ -658,14 +512,14 @@ def test_local_atten_float32_high_logit_backward_finite() -> None:
     # graph route, torch float32, gradients w.r.t. g1 and gg1
     g1_t = torch.ones(n_total, 1, dtype=torch.float32, requires_grad=True, device="cpu")
     gg1_t = torch.from_numpy(gg1_np).clone().requires_grad_(True)
+    dst = torch.zeros(nnei, dtype=torch.int64, device="cpu")
     out_g = la.call_graph(
         g1_t,
         gg1_t,
         torch.from_numpy(mask_np),
-        torch.from_numpy(sw_np),
-        torch.zeros(nnei, dtype=torch.int64, device="cpu"),
+        dst,
         n_total,
-        sel,
+        _SmoothAttention.full(torch.from_numpy(sw_np), dst, n_total, sel),
     )
     out_g.sum().backward()
     assert torch.all(torch.isfinite(g1_t.grad))
@@ -681,7 +535,7 @@ def test_local_atten_float32_high_logit_backward_finite() -> None:
         torch.from_numpy(sw_np.reshape(1, 1, nnei)),
     )
     out_d.sum().backward()
-    np.testing.assert_allclose(float(out_g.sum()), float(out_d.sum()), rtol=1e-6)
+    np.testing.assert_allclose(out_g.detach().sum(), out_d.detach().sum(), rtol=1e-6)
     np.testing.assert_allclose(
         g1_t.grad.numpy().reshape(-1), g1_d.grad.numpy().reshape(-1), rtol=1e-4
     )
@@ -696,21 +550,17 @@ def test_local_atten_float32_log_spaced_sw_matches_float64() -> None:
     sw32 = np.array([1.0, 0.1, 0.01, 5e-7], dtype=np.float32)
 
     def run(prec: str) -> float:
-        la = LocalAtten(1, 1, 1, smooth=True, precision=prec, seed=1)
-        dt = np.float32 if prec == "float32" else np.float64
-        la.mapq.w = np.array([[1.0]], dtype=dt)
-        la.mapkv.w = np.array([[1.0, 1.0]], dtype=dt)
-        la.mapkv.b = np.array([0.0, 0.0], dtype=dt)
-        la.head_map.w = np.array([[1.0]], dtype=dt)
-        la.head_map.b = np.array([0.0], dtype=dt)
+        la = _identity_attention(prec)
+        dt = np.dtype(prec)
         o = la.call_graph(
             np.ones((n_total, 1), dtype=dt),
             np.full((nnei, 1), -30.0, dtype=dt),
             np.ones(nnei, dtype=bool),
-            sw32.astype(dt),
             np.zeros(nnei, dtype=np.int64),
             n_total,
-            sel,
+            _SmoothAttention.full(
+                sw32.astype(dt), np.zeros(nnei, dtype=np.int64), n_total, sel
+            ),
         )
         return float(np.asarray(o)[0, 0])
 

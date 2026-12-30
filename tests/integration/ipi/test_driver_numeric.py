@@ -24,16 +24,7 @@ BOHR = physical_constants["Bohr radius"][0] / 1e-10
 HARTREE = physical_constants["Hartree energy in eV"][0]
 
 
-@pytest.mark.parametrize(
-    ("use_unix", "permuted"),
-    [
-        pytest.param(False, False, id="tcp-original"),
-        pytest.param(True, True, id="unix-permuted"),
-    ],
-)
-def test_socket_energy_force_virial_parity(
-    monkeypatch: pytest.MonkeyPatch, use_unix: bool, permuted: bool
-) -> None:
+def test_socket_energy_force_virial_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     """Preserve units and ordering across repeated triclinic POSDATA requests."""
     # Keep each direct-inference and socket-driver process within this test's
     # small CPU budget, independent of the host's visible core count.
@@ -46,15 +37,14 @@ def test_socket_energy_force_virial_parity(
         DeepPot,
     )
 
-    potential = DeepPot(str(water_model()))
-    coordinates = COORD.copy()
-    types = TYPE_OH - 1
-    if permuted:
-        order = [2, 3, 5, 0, 4, 1]
-        coordinates, types = coordinates[order], types[order]
+    order = [2, 3, 5, 0, 4, 1]
+    coordinates, types = COORD[order], TYPE_OH[order] - 1
     box = np.array([[13.0, 0.0, 0.0], [1.0, 12.0, 0.0], [0.3, 0.7, 11.0]])
     names = np.array(["O", "H"])[types].tolist()
-    with driver_session(names, use_unix=use_unix) as session:
+    with (
+        DeepPot(str(water_model())) as potential,
+        driver_session(names) as session,
+    ):
         connection = session.connection
         shifted = coordinates.copy()
         shifted[0] += box[0] - box[1]

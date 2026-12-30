@@ -32,9 +32,6 @@ if(DEEPMD_PT_CUDA)
 
   target_link_libraries(deepmd_op_pt PRIVATE CUDA::cublas CUDA::cublasLt
                                              CUDA::cufft)
-  set_target_properties(
-    deepmd_op_pt PROPERTIES CUDA_STANDARD ${DEEPMD_PT_CUDA_STANDARD}
-                            CUDA_STANDARD_REQUIRED ON)
   if(DEEPMD_CUDA_PORTABLE_PTX AND NOT CMAKE_CUDA_ARCHITECTURES MATCHES
                                   "^(all|all-major)$")
     if(CMAKE_CUDA_ARCHITECTURES STREQUAL "native")

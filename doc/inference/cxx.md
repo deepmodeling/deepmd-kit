@@ -1,23 +1,25 @@
 # Predict with C and C++
 
-Use a [compiled model](../freeze/freeze.md) for the deployment device and the [native SDK](../install/install-from-source.md). The examples below use `model.pt2` from the {ref}`water example <water-example>`. They evaluate one H–O–H molecule in a periodic 10 Å cube. The [Python example](python.md) uses the entire 192-atom training frame, so its total energy differs.
+Use a [model compiled for the deployment device](../freeze/freeze.md) with either the [native SDK](../install/install-from-source.md) or the [standalone C package](../install/install-from-c-library.md). The examples below use `model.pt2` from the {ref}`water example <water-example>`. They evaluate one H–O–H molecule in a periodic 10 Å cube. The [Python example](python.md) uses the entire 192-atom training frame, so its total energy differs.
 
 ## Build and run the examples
 
-Set `deepmd_root` to the SDK installation prefix. Run from `examples/` in a copy of the source tree, with `model.pt2` in that directory. If you trained in the extracted `water` directory, copy the package to `examples/` first. The native client sources are in `deployment/native/`.
+Run from the extracted `water/` directory or a writable copy of `examples/` in a source checkout. Keep `model.pt2` beside `deployment/`. Set `deepmd_root` to the SDK installation prefix and make the [model runtime](#model-runtime) available. Use CMake 3.25.2 or later and C and C++ compilers. Both installations support these three clients.
 
-```sh
-cmake -S deployment/native -B native-build -DCMAKE_PREFIX_PATH="$deepmd_root"
-cmake --build native-build
-./native-build/infer_water_c model.pt2
-./native-build/infer_water_hpp model.pt2
-./native-build/infer_water_nlist model.pt2
+```{include} ../../examples/deployment/native/README.md
+---
+start-after: <!-- native-build -->
+end-before: <!-- /native-build -->
+---
 ```
 
 The full SDK also builds the native C++ client.
 
-```sh
-./native-build/infer_water_cc model.pt2
+```{include} ../../examples/deployment/native/README.md
+---
+start-after: <!-- native-cpp -->
+end-before: <!-- /native-cpp -->
+---
 ```
 
 The programs should agree on the total energy in eV, three force vectors in eV/Å and the three rows of the virial in eV. For the DPA4C Nano CPU run, expect approximately −465.664 eV and a force on the first hydrogen near `[0.07158, 0.19909, 0]` eV/Å.
@@ -87,19 +89,17 @@ dedent: 2
 ---
 ```
 
-Keep the lists and their backing arrays alive while the model uses them. Include every candidate within the cutoff, even when their count exceeds a bounded model's `sel`. For model deviation, build the shared list using the ensemble's `cutoff()`, which returns the largest cutoff among its members. For interactions across a periodic boundary, supply the required image atoms as ghosts after the owned atoms and map them to their owners. Mark the list as rebuilt when its membership or indexing changes.
+Include every candidate within the cutoff, even beyond a bounded model's [neighbor limit `sel`](../model/selection/neighbors.md). For an ensemble, use its largest cutoff, returned by `cutoff()`. For interactions across a periodic boundary, supply the required image atoms as ghosts after the owned atoms and map them to their owners.
+
+Keep the lists and backing arrays alive while in use. Mark the list as rebuilt when its membership or indexing changes.
 
 ## Model runtime
 
 An application links against the corresponding SDK target. The SDK loads the model runtime when opening the first model. On Linux, use `libdeepmd_runtime.so` and `libdeepmd_op_pt.so` from the same build as the SDK. The client can link without an explicit PyTorch dependency.
 
-The SDK searches for the runtime in order.
+Native installations normally place the libraries together under `lib`. Python wheels with native clients use `deepmd/lib`. For a separate runtime, set {envvar}`DP_BACKEND_PLUGIN_PATH` to its directory. Set {envvar}`DP_PLUGIN_PATH` to the full paths of additional operator libraries. When using Python and the SDK in one process, load the operators from the same installation.
 
-1. Directories in {envvar}`DP_BACKEND_PLUGIN_PATH`, separated by `:` on Unix or `;` on Windows.
-1. The directory containing `libdeepmd_cc`.
-1. The platform's dynamic library search path.
-
-Native installations normally place the libraries together under `lib`. Python wheels with native clients use `deepmd/lib`. For a separate runtime installation, set {envvar}`DP_BACKEND_PLUGIN_PATH` to its directory before starting the application. Use {envvar}`DP_PLUGIN_PATH` for additional operator libraries. When using Python and the SDK in one process, load the operators from the same installation.
+To check which SDK the application loaded, call `deepmd::get_summary("")`, `deepmd::hpp::get_summary("")` or `DP_GetSummary("")` and look for `SDK library path` in the summary. In C, check the returned pointer for `NULL` and release the text with `DP_DeleteChar`.
 
 ## Manage GPU buffers
 
@@ -129,4 +129,8 @@ For one frame of $N$ sites, call `compute(global, atomic, coord, atype, box)`. U
 
 For differentiable models, call `compute(global, force, virial, atomic, atom_virial, coord, atype, box)` for all five outputs. With an external list, append `nghost` and the `InputNlist`. Atomic tensors are zero for excluded atoms and for the last `nghost` sites. Return derivative contributions on ghost sites to the owners by reverse communication.
 
-In C, open the model with `DP_NewDeepTensor` and use `DP_DeepTensorComputeTensor` for atomic tensors or `DP_DeepTensorCompute` for global values and optional derivatives. Pass `NULL` for unwanted outputs. The library allocates the atomic tensor array. Supply the other buffers yourself. Check `DP_DeepTensorCheckOK` before reading outputs and free the message with `DP_DeleteChar`. Release the atomic array with `DP_DeleteDouble` or, for functions ending in `f`, `DP_DeleteFloat`. Close the model with `DP_DeleteDeepTensor`.
+For message-passing tensor models with an external neighbor list, use one MPI rank. Full-neighborhood message passing also requires a complete frame with no retained ghosts. Alternatively, pass the complete frame and let the model build its own list. The LAMMPS `deeptensor/atom` compute always uses the host's list.
+
+In C, open the model with `DP_NewDeepTensor`. Use `DP_DeepTensorComputeTensor` for atomic tensors or `DP_DeepTensorCompute` for global values and optional derivatives. Supply the output buffers other than the atomic array yourself. Pass `NULL` for unwanted outputs.
+
+Check `DP_DeepTensorCheckOK` before reading the outputs and release the message with `DP_DeleteChar`. The library allocates the atomic array and returns its element count in `size`. Free the array with `DP_DeleteDouble`, or with `DP_DeleteFloat` for functions ending in `f`. Close the model with `DP_DeleteDeepTensor`.

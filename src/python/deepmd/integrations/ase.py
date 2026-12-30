@@ -18,6 +18,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
+    Literal,
 )
 
 import numpy as np
@@ -40,6 +41,12 @@ except ModuleNotFoundError as exc:
 from deepmd.infer import (
     DeepPot,
 )
+from deepmd.infer.frames import (
+    InputVersions,
+)
+from deepmd.integrations import (
+    check_type_index,
+)
 from deepmd.integrations.single_domain import (
     load_single_model,
 )
@@ -60,6 +67,17 @@ __all__ = ["DP", "SpinFilter"]
 
 log = logging.getLogger(__name__)
 
+_INFO_INPUTS = ("charge_spin", "fparam", "aparam")
+_PROPERTY_OUTPUTS: dict[str, str] = {
+    "energy": "energy",
+    "free_energy": "energy",
+    "forces": "force",
+    "virial": "virial",
+    "stress": "virial",
+    "magnetic_forces": "force_mag",
+    "magnetic_mask": "mask_mag",
+}
+
 
 class DP(Calculator):
     """Evaluate a DeePMD-kit potential on an ASE structure.
@@ -79,8 +97,8 @@ class DP(Calculator):
         uses the model's element order.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
         Optional ASE neighbor list for bounded neighborhoods.
-    head : str, optional
-        Branch of a multi-task checkpoint.
+    head : str or 0, optional
+        Name of a multi-task branch or 0 for the first branch.
     nlist_backend : str, optional
         Neighbor search for bounded neighborhoods.
         The default ``"auto"`` selects an available accelerated search.
@@ -90,22 +108,18 @@ class DP(Calculator):
         ``"auto"``. Single-frame CUDA inference prefers Vesin. Explicit
         choices are ``"dense"``, ``"ase"``, ``"cell"``, ``"vesin"`` and ``"nv"``.
     neighbor_skin : float, optional
-        Vesin candidate-search skin in angstrom, by default 1.0. Set to zero
-        to rebuild candidates every step. All searches still use the model's
-        exact cutoff for the returned neighbors. Applies to full and bounded
-        neighborhoods independently of checkpoint freezing.
+        Additional search radius in ångströms, by default 1.0. Searches
+        that support caching can reuse candidate pairs between steps.
+        Set this value to zero to disable reuse. The model cutoff stays fixed.
     freeze : bool, optional
         Export an eligible full-neighborhood ``.pt`` checkpoint to ``.pt2``
-        for single-process inference, by default False. Other models ignore
-        this option and are loaded directly. Direct checkpoint inference
-        avoids compilation but can be substantially slower on repeated calls.
+        for single-process inference. The default, False, skips the export
+        step. Other models load directly regardless of this option.
 
-        Each evaluator keeps a private artifact for its selected head and
-        atomically publishes a copy as ``<checkpoint-stem>-ase_single.pt2``
-        beside the checkpoint. Concurrent exports replace only the shared
-        copy. The export omits the multi-rank communication artifact. DPA4C
-        models use compression when supported. Otherwise a warning explains
-        why the export remains uncompressed.
+        Each evaluator keeps a private copy for its selected head. The
+        export replaces ``<checkpoint-stem>-ase_single.pt2`` beside the
+        checkpoint without affecting any private copies. The package omits
+        multi-rank communication and uses DPA4C compression when supported.
 
     Examples
     --------
@@ -144,7 +158,7 @@ class DP(Calculator):
         label: str = "DP",
         type_dict: dict[str, int] | None = None,
         neighbor_list: NewPrimitiveNeighborList | None = None,
-        head: str | None = None,
+        head: str | Literal[0] | None = None,
         nlist_backend: str = "auto",
         freeze: bool = False,
         neighbor_graph_method: str = "auto",
@@ -194,12 +208,16 @@ class DP(Calculator):
             raise TypeError(
                 f"Expected a model path or DeepPot, got {type(model).__name__}."
             )
-        if self.dp.has_spin:
-            self.implemented_properties = [
-                *self.implemented_properties,
-                "magnetic_forces",
-                "magnetic_mask",
-            ]
+        available = self.dp.available_outputs
+        self.implemented_properties = [
+            prop for prop, key in _PROPERTY_OUTPUTS.items() if key in available
+        ]
+        # A single pullback supplies both atomic and magnetic forces.
+        self._force_outputs = tuple(
+            key
+            for key in ("energy", "force", "force_mag", "mask_mag")
+            if key in available
+        )
         self.type_dict = type_dict or {
             name: i for i, name in enumerate(self.dp.get_type_map())
         }
@@ -251,7 +269,7 @@ class DP(Calculator):
             changes.append("numbers")
         if not atoms.info and not previous.info:
             return changes
-        for name in ("charge_spin", "fparam", "aparam"):
+        for name in _INFO_INPUTS:
             old, new = previous.info.get(name), atoms.info.get(name)
             if old is not new and not np.array_equal(old, new):
                 changes.append(name)
@@ -288,7 +306,7 @@ class DP(Calculator):
     @staticmethod
     def _copy_parameters(atoms: Atoms) -> None:
         # Atoms.copy shares the values of its info dictionary.
-        for name in ("charge_spin", "fparam", "aparam"):
+        for name in _INFO_INPUTS:
             if atoms.info.get(name) is not None:
                 atoms.info[name] = np.array(atoms.info[name], copy=True)
 
@@ -317,92 +335,129 @@ class DP(Calculator):
             Changes relative to the previous evaluation. Properties requested
             successively at fixed geometry are evaluated together on later steps.
         """
-        pbc = (self.atoms if atoms is None else atoms).pbc
+        # Align self.atoms with the owner of self.results before any failure path
+        # can raise, including when ASE's get_property pre-populates self.atoms.
+        if atoms is not None:
+            if not self.results:
+                self.atoms = None
+            elif self._snapshot is not None:
+                self.atoms = self._snapshot
+
+        unsupported = [
+            name for name in properties if name not in self.implemented_properties
+        ]
+        if unsupported:
+            raise PropertyNotImplementedError(
+                f"{unsupported[0]} property not implemented"
+            )
+
+        target = self.atoms if atoms is None else atoms
+        pbc = target.pbc
         periodic_axes = np.count_nonzero(pbc)
         if periodic_axes not in (0, 3):
             raise ValueError(
                 "The ASE calculator requires a fully periodic or non-periodic "
                 f"structure, got pbc={pbc.tolist()}."
             )
-        if atoms is not None:
-            self._store_atoms(atoms)
-
-        coord = self.atoms.positions.reshape(1, -1)
-        if not periodic_axes:
-            self._cell = None
-        elif self._cell is None or not np.array_equal(self._cell, self.atoms.cell):
-            self._inverse_volume = 1.0 / self.atoms.get_volume()
-            self._cell = self.atoms.cell.array.copy()
-        cell = self._cell
-        numbers = self.atoms.numbers
-        if (
-            not np.array_equal(numbers, self._cached_numbers)
-            or self.type_dict != self._cached_type_dict
-        ):
-            self._cached_types = np.fromiter(
-                (
-                    self.type_dict[symbol]
-                    for symbol in self.atoms.get_chemical_symbols()
-                ),
-                dtype=np.int32,
-                count=len(numbers),
+        if not periodic_axes and "stress" in properties:
+            raise PropertyNotImplementedError(
+                "Stress is only available for fully periodic structures."
             )
-            self._cached_numbers = numbers.copy()
-            self._cached_type_dict = self.type_dict.copy()
-        atype = self._cached_types
 
-        fparam = self.atoms.info.get("fparam", None)
-        aparam = self.atoms.info.get("aparam", None)
-        charge_spin = self.atoms.info.get("charge_spin", None)
-        spin_inputs = {}
+        spin = None
         if self.dp.has_spin:
-            moments = self.atoms.get_initial_magnetic_moments()
-            if moments.shape != (len(self.atoms), 3):
+            moments = target.get_initial_magnetic_moments()
+            if moments.shape != (len(target), 3):
                 raise ValueError(
                     "Set one three-component initial magnetic moment per atom."
                 )
-            spin_inputs["spin"] = moments[None, ...]
+            spin = moments[None, ...]
+
+        coord = target.positions.reshape(1, -1)
+        if not periodic_axes:
+            cell = None
+            inverse_volume = 0.0
+        elif self._cell is not None and np.array_equal(self._cell, target.cell.array):
+            cell = self._cell
+            inverse_volume = self._inverse_volume
+        else:
+            inverse_volume = 1.0 / target.get_volume()
+            cell = target.cell.array.copy()
+
+        numbers = target.numbers
+        if (
+            self._cached_types is not None
+            and np.array_equal(numbers, self._cached_numbers)
+            and self.type_dict == self._cached_type_dict
+        ):
+            atype = self._cached_types
+        else:
+            ntypes = self.dp.get_ntypes()
+            for index in self.type_dict.values():
+                check_type_index(index, ntypes)
+            atype = np.fromiter(
+                (self.type_dict[symbol] for symbol in target.get_chemical_symbols()),
+                dtype=np.int32,
+                count=len(numbers),
+            )
+
+        inputs = {name: target.info.get(name) for name in _INFO_INPUTS}
+        if spin is not None:
+            inputs["spin"] = spin
         # ASE asks for one property at a time. Optimizers often request
         # forces after energy, or stress after forces, at the same geometry.
         # Keep these requests together on subsequent steps until reset.
-        if not system_changes and self.results:
-            self._repeated_requests.update(properties)
         requested = self._repeated_requests.union(properties)
-        energy_only = requested <= {"energy", "free_energy"}
+        if not periodic_axes:
+            requested.discard("stress")
+        if requested <= {"energy", "free_energy", "magnetic_mask"}:
+            output = (
+                ("energy", "mask_mag") if "magnetic_mask" in requested else ("energy",)
+            )
+        elif "stress" in requested or "virial" in requested:
+            output = (*self._force_outputs, "virial")
+        else:
+            output = self._force_outputs
         outputs = self.dp.predict(
             coords=coord,
             cells=cell,
             atom_types=atype,
-            fparam=fparam,
-            aparam=aparam,
-            charge_spin=charge_spin,
-            output="energy" if energy_only else None,
-            request_virial="stress" in requested or "virial" in requested,
+            output=output,
             # Replacing either snapshot establishes a new input version.
-            _input_versions=(atype, cell),
-            **spin_inputs,
+            _input_versions=InputVersions(types_version=atype, cell_version=cell),
+            **inputs,
         )
-        self.results.clear()
-        self.results["energy"] = outputs["energy"][0, 0]
-        # ASE uses free_energy for force-consistent optimization.
-        self.results["free_energy"] = self.results["energy"]
-        if energy_only:
-            return
-        self.results["forces"] = outputs["force"][0]
-        if self.dp.has_spin:
-            self.results["magnetic_forces"] = outputs["force_mag"][0]
-            self.results["magnetic_mask"] = outputs["mask_mag"].reshape(-1).astype(bool)
-        if "virial" not in outputs:
-            return
-        virial = outputs["virial"][0].reshape(3, 3)
-        self.results["virial"] = virial
 
-        if cell is not None:
-            # ASE uses tensile-positive symmetric stress in Voigt order.
-            stress = -0.5 * (virial + virial.T) * self._inverse_volume
-            self.results["stress"] = stress.flat[[0, 4, 8, 5, 2, 1]]
-        elif "stress" in properties:
-            raise PropertyNotImplementedError
+        energy = outputs["energy"][0, 0]
+        results: dict[str, Any] = {
+            "energy": energy,
+            # ASE uses free_energy for force-consistent optimization.
+            "free_energy": energy,
+        }
+        if "force" in outputs:
+            results["forces"] = outputs["force"][0]
+        if "force_mag" in outputs:
+            results["magnetic_forces"] = outputs["force_mag"][0]
+        if "mask_mag" in outputs:
+            results["magnetic_mask"] = outputs["mask_mag"].reshape(-1).astype(bool)
+        if "virial" in outputs:
+            virial = outputs["virial"][0].reshape(3, 3)
+            results["virial"] = virial
+            if cell is not None:
+                # ASE uses tensile-positive symmetric stress in Voigt order.
+                stress = -0.5 * (virial + virial.T) * inverse_volume
+                results["stress"] = stress.flat[[0, 4, 8, 5, 2, 1]]
+
+        if not system_changes and self.results:
+            self._repeated_requests.update(properties)
+        self._cell = cell
+        self._inverse_volume = inverse_volume
+        if atype is not self._cached_types:
+            self._cached_types = atype
+            self._cached_numbers = numbers.copy()
+            self._cached_type_dict = self.type_dict.copy()
+        self._store_atoms(target)
+        self.results = results
 
 
 class SpinFilter(Filter):
@@ -413,8 +468,14 @@ class SpinFilter(Filter):
     """
 
     def __init__(self, atoms: Atoms, *, relax_positions: bool = False) -> None:
-        if "magnetic_mask" not in getattr(atoms.calc, "implemented_properties", ()):
-            raise ValueError("SpinFilter requires a spin-aware calculator.")
+        implemented = set(getattr(atoms.calc, "implemented_properties", ()))
+        required = {"magnetic_mask", "magnetic_forces"}
+        if relax_positions:
+            required.add("forces")
+        if not required <= implemented:
+            raise ValueError(
+                "SpinFilter requires a spin-aware calculator with derivative support."
+            )
         mask = atoms.calc.get_property("magnetic_mask", atoms)
         if not np.any(mask):
             raise ValueError("The model marks no atoms in this structure as magnetic.")

@@ -3,10 +3,14 @@
 Use `dpdata` with the `deepmd/npy/mixed` and `lmdb` formats. Run from
 `examples/` with the [QM9 molecules](../../datasets/qm9/bands) in place.
 
+<!-- unimol -->
+
 ```bash
 python training/unimol/prepare.py
 dp train training/unimol/input.json -o unimol.out.json
 ```
+
+<!-- /unimol -->
 
 [prepare.py](prepare.py) reads the coordinates and elements from
 `train/0` and `validation` without the property labels. It writes 80

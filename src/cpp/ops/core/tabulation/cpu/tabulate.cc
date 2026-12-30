@@ -29,7 +29,12 @@ void tabulate_fusion_se_a_cpu_impl(FPTYPE* out,
                                    const int nnei,
                                    const int last_layer_size,
                                    const bool is_sorted) {
-  bool enable_se_atten = two_embed != nullptr;
+  const auto layout = spline::Layout<spline::Grid::Radial, FPTYPE>::from_info(
+      table_info, last_layer_size);
+  if (nloc <= 0 || last_layer_size <= 0) {
+    return;
+  }
+  const bool enable_se_atten = two_embed != nullptr;
   memset(out, 0, sizeof(FPTYPE) * nloc * NDESCRPT * last_layer_size);
   // An empty neighbor axis is a valid empty reduction.  Return after
   // initializing the non-empty descriptor output instead of inspecting the
@@ -37,43 +42,34 @@ void tabulate_fusion_se_a_cpu_impl(FPTYPE* out,
   if (nnei <= 0) {
     return;
   }
-  const FPTYPE lower = table_info[0];
-  const FPTYPE upper = table_info[1];
-  const FPTYPE _max = table_info[2];
-  const FPTYPE stride0 = table_info[3];
-  const FPTYPE stride1 = table_info[4];
 #pragma omp parallel for
-  for (int ii = 0; ii < nloc; ii++) {
+  for (std::int64_t ii = 0; ii < nloc; ++ii) {
     FPTYPE ll[NDESCRPT] = {0};
-    FPTYPE ago = em_x[ii * nnei + nnei - 1];
-    bool unloop = false;
+    const FPTYPE last = em_x[ii * nnei + nnei - 1];
     for (int jj = 0; jj < nnei; jj++) {
-      const int em_base = ii * nnei * NDESCRPT + jj * NDESCRPT;
+      const std::int64_t neighbor = ii * nnei + jj;
+      const auto em_base = neighbor * NDESCRPT;
       for (int mm = 0; mm < NDESCRPT; ++mm) {
         ll[mm] = em[em_base + mm];
       }
-      const FPTYPE xx = em_x[ii * nnei + jj];
-      if (ago == xx && ll[1] == 0. && ll[2] == 0. && ll[3] == 0. && is_sorted) {
-        unloop = true;
-      }
-      const auto point = spline::locate<spline::Grid::Radial>(
-          xx, lower, upper, _max, stride0, stride1);
+      const FPTYPE xx = em_x[neighbor];
+      const bool padding = spline::is_padding(is_sorted, xx, last, ll);
+      const int repeats = spline::repeat_count(padding, jj, nnei);
+      const auto point = layout.locate(xx);
       for (int kk = 0; kk < last_layer_size; kk++) {
         const FPTYPE* coeff = table + 6 * (point.index * last_layer_size + kk);
         FPTYPE var = point.value(coeff);
         if (enable_se_atten) {
-          FPTYPE t = two_embed[ii * nnei * last_layer_size +
-                               jj * last_layer_size + kk];
+          FPTYPE t = two_embed[neighbor * last_layer_size + kk];
           var = var * t + var;
         }
 
-        const FPTYPE scale = unloop ? (nnei - jj) * var : var;
+        const FPTYPE scale = repeats * var;
         for (int mm = 0; mm < NDESCRPT; ++mm) {
-          out[ii * last_layer_size * NDESCRPT + mm * last_layer_size + kk] +=
-              scale * ll[mm];
+          out[(ii * NDESCRPT + mm) * last_layer_size + kk] += scale * ll[mm];
         }
       }
-      if (unloop) {
+      if (padding) {
         break;
       }
     }
@@ -94,84 +90,67 @@ void tabulate_fusion_se_a_grad_cpu_impl(FPTYPE* dy_dem_x,
                                         const int nnei,
                                         const int last_layer_size,
                                         const bool is_sorted) {
+  const auto layout = spline::Layout<spline::Grid::Radial, FPTYPE>::from_info(
+      table_info, last_layer_size);
   // Every gradient output has a zero-sized neighbor axis in this case.  Avoid
   // both zero-length memory operations on potentially null tensor pointers and
   // the last-neighbor lookup in the atom loop.
-  if (nnei <= 0) {
+  if (nloc <= 0 || nnei <= 0) {
     return;
   }
-  bool enable_se_atten = two_embed != nullptr;
+  const bool enable_se_atten = two_embed != nullptr;
   memset(dy_dem_x, 0, sizeof(FPTYPE) * nloc * nnei);
   memset(dy_dem, 0, sizeof(FPTYPE) * nloc * nnei * NDESCRPT);
+  if (last_layer_size <= 0) {
+    return;
+  }
   if (enable_se_atten) {
     memset(dy_dtwo, 0, sizeof(FPTYPE) * nloc * nnei * last_layer_size);
   }
-  FPTYPE const lower = table_info[0];
-  FPTYPE const upper = table_info[1];
-  FPTYPE const _max = table_info[2];
-  FPTYPE const stride0 = table_info[3];
-  FPTYPE const stride1 = table_info[4];
 #pragma omp parallel for
-  for (int ii = 0; ii < nloc; ii++) {
+  for (std::int64_t ii = 0; ii < nloc; ++ii) {
     FPTYPE ll[NDESCRPT] = {0};
     FPTYPE rr[NDESCRPT] = {0};
-    FPTYPE ago = em_x[ii * nnei + nnei - 1];
-    bool unloop = false;
+    const FPTYPE last = em_x[ii * nnei + nnei - 1];
     for (int jj = 0; jj < nnei; jj++) {
-      const int em_base = ii * nnei * NDESCRPT + jj * NDESCRPT;
+      const std::int64_t neighbor = ii * nnei + jj;
+      const auto em_base = neighbor * NDESCRPT;
       for (int mm = 0; mm < NDESCRPT; ++mm) {
         ll[mm] = em[em_base + mm];
       }
-      const FPTYPE xx = em_x[ii * nnei + jj];
-      if (ago == xx && ll[1] == 0. && ll[2] == 0. && ll[3] == 0. && is_sorted) {
-        unloop = true;
-      }
-      const auto point = spline::locate<spline::Grid::Radial>(
-          xx, lower, upper, _max, stride0, stride1);
+      const FPTYPE xx = em_x[neighbor];
+      const bool padding = spline::is_padding(is_sorted, xx, last, ll);
+      const int repeats = spline::repeat_count(padding, jj, nnei);
+      const auto point = layout.locate(xx);
       FPTYPE grad = (FPTYPE)0.0;
       for (int kk = 0; kk < last_layer_size; kk++) {
         for (int mm = 0; mm < NDESCRPT; ++mm) {
-          rr[mm] =
-              dy[ii * last_layer_size * NDESCRPT + mm * last_layer_size + kk];
+          rr[mm] = dy[(ii * NDESCRPT + mm) * last_layer_size + kk];
         }
         const FPTYPE* coeff = table + 6 * (point.index * last_layer_size + kk);
         FPTYPE g = point.slope(coeff);
         FPTYPE res = point.value(coeff);
-        FPTYPE resold = res;
+        const FPTYPE ungated = res;
         if (enable_se_atten) {
-          FPTYPE t = two_embed[ii * nnei * last_layer_size +
-                               jj * last_layer_size + kk];
+          FPTYPE t = two_embed[neighbor * last_layer_size + kk];
           res = res * t + res;
           g += t * g;
         }
 
-        FPTYPE dotllrr = dot(ll, rr);
-        if (unloop) {
-          grad += g * dotllrr * (nnei - jj);
-          for (int mm = 0; mm < NDESCRPT; ++mm) {
-            dy_dem[em_base + mm] += res * rr[mm] * (nnei - jj);
-          }
-          if (enable_se_atten) {
-            // Forward folds the complete padding tail using only this first
-            // sentinel's two-embedding value. Its gradient therefore owns the
-            // full repeat count; later padding entries remain independent of
-            // the folded output and retain the zero initialized above.
-            dy_dtwo[ii * nnei * last_layer_size + jj * last_layer_size + kk] +=
-                (nnei - jj) * resold * dotllrr;
-          }
-        } else {
-          grad += g * dotllrr;
-          for (int mm = 0; mm < NDESCRPT; ++mm) {
-            dy_dem[em_base + mm] += res * rr[mm];
-          }
-          if (enable_se_atten) {
-            dy_dtwo[ii * nnei * last_layer_size + jj * last_layer_size + kk] +=
-                resold * dotllrr;
-          }
+        const FPTYPE dotllrr = dot(ll, rr);
+        grad += g * dotllrr * repeats;
+        for (int mm = 0; mm < NDESCRPT; ++mm) {
+          dy_dem[em_base + mm] += res * rr[mm] * repeats;
+        }
+        if (enable_se_atten) {
+          // The first padding slot owns the full ungated spline derivative
+          // with respect to its attention weight.
+          dy_dtwo[neighbor * last_layer_size + kk] +=
+              repeats * ungated * dotllrr;
         }
       }
-      dy_dem_x[ii * nnei + jj] = grad;
-      if (unloop) {
+      dy_dem_x[neighbor] = grad;
+      if (padding) {
         break;
       }
     }
@@ -192,51 +171,46 @@ void tabulate_fusion_se_a_grad_grad_cpu_impl(FPTYPE* dz_dy,
                                              const int nnei,
                                              const int last_layer_size,
                                              const bool is_sorted) {
-  bool enable_se_atten = two_embed != nullptr;
+  const auto layout = spline::Layout<spline::Grid::Radial, FPTYPE>::from_info(
+      table_info, last_layer_size);
+  if (nloc <= 0 || last_layer_size <= 0) {
+    return;
+  }
+  const bool enable_se_atten = two_embed != nullptr;
   memset(dz_dy, 0, sizeof(FPTYPE) * nloc * NDESCRPT * last_layer_size);
   // The second-order output retains the descriptor shape, so initialize the
   // empty reduction to zero before returning.
   if (nnei <= 0) {
     return;
   }
-  const FPTYPE lower = table_info[0];
-  const FPTYPE upper = table_info[1];
-  const FPTYPE _max = table_info[2];
-  const FPTYPE stride0 = table_info[3];
-  const FPTYPE stride1 = table_info[4];
 #pragma omp parallel for
-  for (int ii = 0; ii < nloc; ii++) {
+  for (std::int64_t ii = 0; ii < nloc; ++ii) {
     FPTYPE ll[NDESCRPT] = {0};
     FPTYPE hh[NDESCRPT] = {0};
-    FPTYPE ago = em_x[ii * nnei + nnei - 1];
-    bool unloop = false;
+    const FPTYPE last = em_x[ii * nnei + nnei - 1];
     for (int jj = 0; jj < nnei; jj++) {
-      const int em_base = ii * nnei * NDESCRPT + jj * NDESCRPT;
+      const std::int64_t neighbor = ii * nnei + jj;
+      const auto em_base = neighbor * NDESCRPT;
       for (int mm = 0; mm < NDESCRPT; ++mm) {
         ll[mm] = em[em_base + mm];
         hh[mm] = dz_dy_dem[em_base + mm];
       }
-      const FPTYPE xx = em_x[ii * nnei + jj];
-      FPTYPE dz_xx = dz_dy_dem_x[ii * nnei + jj];
-      if (ago == xx && ll[1] == 0. && ll[2] == 0. && ll[3] == 0. && is_sorted) {
-        unloop = true;
-      }
-      const auto point = spline::locate<spline::Grid::Radial>(
-          xx, lower, upper, _max, stride0, stride1);
+      const FPTYPE xx = em_x[neighbor];
+      FPTYPE dz_xx = dz_dy_dem_x[neighbor];
+      const bool padding = spline::is_padding(is_sorted, xx, last, ll);
+      const int repeats = spline::repeat_count(padding, jj, nnei);
+      const auto point = layout.locate(xx);
       for (int kk = 0; kk < last_layer_size; kk++) {
         const FPTYPE* coeff = table + 6 * (point.index * last_layer_size + kk);
         FPTYPE var_grad = point.slope(coeff);
         FPTYPE var = point.value(coeff);
         FPTYPE two_grad = 0.;
         if (enable_se_atten) {
-          FPTYPE t = two_embed[ii * nnei * last_layer_size +
-                               jj * last_layer_size + kk];
+          FPTYPE t = two_embed[neighbor * last_layer_size + kk];
           // For sorted padding, only the first sentinel has a nonzero
           // two-embedding gradient. The repeat factor below applies its full
           // tail multiplicity to this cotangent.
-          two_grad = dz_dy_dtwo[ii * nnei * last_layer_size +
-                                jj * last_layer_size + kk] *
-                     var;
+          two_grad = dz_dy_dtwo[neighbor * last_layer_size + kk] * var;
           var += var * t;
           var_grad += var_grad * t;
         }
@@ -244,13 +218,12 @@ void tabulate_fusion_se_a_grad_grad_cpu_impl(FPTYPE* dz_dy,
         // Each basis contribution is em * (1 + t) * P(x). Its variation
         // combines the basis direction hh, the radial direction dz_xx and
         // the gate direction dz_dy_dtwo. The gate is zero without attention.
-        const FPTYPE scale = unloop ? (FPTYPE)(nnei - jj) : (FPTYPE)1.;
         for (int mm = 0; mm < NDESCRPT; ++mm) {
-          dz_dy[ii * last_layer_size * NDESCRPT + mm * last_layer_size + kk] +=
-              scale * (var * hh[mm] + (dz_xx * var_grad + two_grad) * ll[mm]);
+          dz_dy[(ii * NDESCRPT + mm) * last_layer_size + kk] +=
+              repeats * (var * hh[mm] + (dz_xx * var_grad + two_grad) * ll[mm]);
         }
       }
-      if (unloop) {
+      if (padding) {
         break;
       }
     }
@@ -271,29 +244,11 @@ void deepmd::tabulate_fusion_se_a_cpu(FPTYPE* out,
                                       const int last_layer_size,
                                       const bool is_sorted,
                                       const int ndescrpt) {
-  deepmd::detail::check_se_a_basis_dimension(ndescrpt);
-  switch (ndescrpt) {
-    case 4:
-      tabulate_fusion_se_a_cpu_impl<FPTYPE, 4>(out, table, table_info, em_x, em,
-                                               two_embed, nloc, nnei,
-                                               last_layer_size, is_sorted);
-      return;
-    case 9:
-      tabulate_fusion_se_a_cpu_impl<FPTYPE, 9>(out, table, table_info, em_x, em,
-                                               two_embed, nloc, nnei,
-                                               last_layer_size, is_sorted);
-      return;
-    case 16:
-      tabulate_fusion_se_a_cpu_impl<FPTYPE, 16>(out, table, table_info, em_x,
-                                                em, two_embed, nloc, nnei,
-                                                last_layer_size, is_sorted);
-      return;
-    case 25:
-      tabulate_fusion_se_a_cpu_impl<FPTYPE, 25>(out, table, table_info, em_x,
-                                                em, two_embed, nloc, nnei,
-                                                last_layer_size, is_sorted);
-      return;
-  }
+  detail::dispatch_se_a_basis_dimension(ndescrpt, [&](auto basis) {
+    tabulate_fusion_se_a_cpu_impl<FPTYPE, decltype(basis)::value>(
+        out, table, table_info, em_x, em, two_embed, nloc, nnei,
+        last_layer_size, is_sorted);
+  });
 }
 
 template <typename FPTYPE>
@@ -311,29 +266,11 @@ void deepmd::tabulate_fusion_se_a_grad_cpu(FPTYPE* dy_dem_x,
                                            const int last_layer_size,
                                            const bool is_sorted,
                                            const int ndescrpt) {
-  deepmd::detail::check_se_a_basis_dimension(ndescrpt);
-  switch (ndescrpt) {
-    case 4:
-      tabulate_fusion_se_a_grad_cpu_impl<FPTYPE, 4>(
-          dy_dem_x, dy_dem, dy_dtwo, table, table_info, em_x, em, two_embed, dy,
-          nloc, nnei, last_layer_size, is_sorted);
-      return;
-    case 9:
-      tabulate_fusion_se_a_grad_cpu_impl<FPTYPE, 9>(
-          dy_dem_x, dy_dem, dy_dtwo, table, table_info, em_x, em, two_embed, dy,
-          nloc, nnei, last_layer_size, is_sorted);
-      return;
-    case 16:
-      tabulate_fusion_se_a_grad_cpu_impl<FPTYPE, 16>(
-          dy_dem_x, dy_dem, dy_dtwo, table, table_info, em_x, em, two_embed, dy,
-          nloc, nnei, last_layer_size, is_sorted);
-      return;
-    case 25:
-      tabulate_fusion_se_a_grad_cpu_impl<FPTYPE, 25>(
-          dy_dem_x, dy_dem, dy_dtwo, table, table_info, em_x, em, two_embed, dy,
-          nloc, nnei, last_layer_size, is_sorted);
-      return;
-  }
+  detail::dispatch_se_a_basis_dimension(ndescrpt, [&](auto basis) {
+    tabulate_fusion_se_a_grad_cpu_impl<FPTYPE, decltype(basis)::value>(
+        dy_dem_x, dy_dem, dy_dtwo, table, table_info, em_x, em, two_embed, dy,
+        nloc, nnei, last_layer_size, is_sorted);
+  });
 }
 
 template <typename FPTYPE>
@@ -351,29 +288,11 @@ void deepmd::tabulate_fusion_se_a_grad_grad_cpu(FPTYPE* dz_dy,
                                                 const int last_layer_size,
                                                 const bool is_sorted,
                                                 const int ndescrpt) {
-  deepmd::detail::check_se_a_basis_dimension(ndescrpt);
-  switch (ndescrpt) {
-    case 4:
-      tabulate_fusion_se_a_grad_grad_cpu_impl<FPTYPE, 4>(
-          dz_dy, table, table_info, em_x, em, two_embed, dz_dy_dem_x, dz_dy_dem,
-          dz_dy_dtwo, nloc, nnei, last_layer_size, is_sorted);
-      return;
-    case 9:
-      tabulate_fusion_se_a_grad_grad_cpu_impl<FPTYPE, 9>(
-          dz_dy, table, table_info, em_x, em, two_embed, dz_dy_dem_x, dz_dy_dem,
-          dz_dy_dtwo, nloc, nnei, last_layer_size, is_sorted);
-      return;
-    case 16:
-      tabulate_fusion_se_a_grad_grad_cpu_impl<FPTYPE, 16>(
-          dz_dy, table, table_info, em_x, em, two_embed, dz_dy_dem_x, dz_dy_dem,
-          dz_dy_dtwo, nloc, nnei, last_layer_size, is_sorted);
-      return;
-    case 25:
-      tabulate_fusion_se_a_grad_grad_cpu_impl<FPTYPE, 25>(
-          dz_dy, table, table_info, em_x, em, two_embed, dz_dy_dem_x, dz_dy_dem,
-          dz_dy_dtwo, nloc, nnei, last_layer_size, is_sorted);
-      return;
-  }
+  detail::dispatch_se_a_basis_dimension(ndescrpt, [&](auto basis) {
+    tabulate_fusion_se_a_grad_grad_cpu_impl<FPTYPE, decltype(basis)::value>(
+        dz_dy, table, table_info, em_x, em, two_embed, dz_dy_dem_x, dz_dy_dem,
+        dz_dy_dtwo, nloc, nnei, last_layer_size, is_sorted);
+  });
 }
 
 template <typename FPTYPE>
@@ -386,26 +305,27 @@ void deepmd::tabulate_fusion_se_t_cpu(FPTYPE* out,
                                       const int nnei_i,
                                       const int nnei_j,
                                       const int last_layer_size) {
+  const auto layout = spline::Layout<spline::Grid::Angular, FPTYPE>::from_info(
+      table_info, last_layer_size);
+  if (nloc <= 0 || last_layer_size <= 0) {
+    return;
+  }
   memset(out, 0, sizeof(FPTYPE) * nloc * last_layer_size);
-  const FPTYPE lower = table_info[0];
-  const FPTYPE upper = table_info[1];
-  const FPTYPE _max = table_info[2];
-  const FPTYPE stride0 = table_info[3];
-  const FPTYPE stride1 = table_info[4];
+  if (nnei_i <= 0 || nnei_j <= 0) {
+    return;
+  }
+  const std::int64_t pairs = std::int64_t(nnei_i) * nnei_j;
 #pragma omp parallel for
-  for (int ii = 0; ii < nloc; ii++) {
-    for (int jj = 0; jj < nnei_i; jj++) {
-      for (int kk = 0; kk < nnei_j; kk++) {
-        const FPTYPE xx = em_x[ii * nnei_i * nnei_j + jj * nnei_j + kk];
-        const FPTYPE weight = em[ii * nnei_i * nnei_j + jj * nnei_j + kk];
-        const auto point = spline::locate<spline::Grid::Angular>(
-            xx, lower, upper, _max, stride0, stride1);
-        for (int mm = 0; mm < last_layer_size; mm++) {
-          const FPTYPE* coeff =
-              table + 6 * (point.index * last_layer_size + mm);
-          FPTYPE var = point.value(coeff);
-          out[ii * last_layer_size + mm] += var * weight;
-        }
+  for (std::int64_t ii = 0; ii < nloc; ++ii) {
+    const std::int64_t end = (ii + 1) * pairs;
+    for (std::int64_t pair = ii * pairs; pair < end; ++pair) {
+      const FPTYPE xx = em_x[pair];
+      const FPTYPE weight = em[pair];
+      const auto point = layout.locate(xx);
+      for (int mm = 0; mm < last_layer_size; mm++) {
+        const FPTYPE* coeff = table + 6 * (point.index * last_layer_size + mm);
+        FPTYPE var = point.value(coeff);
+        out[ii * last_layer_size + mm] += var * weight;
       }
     }
   }
@@ -423,34 +343,35 @@ void deepmd::tabulate_fusion_se_t_grad_cpu(FPTYPE* dy_dem_x,
                                            const int nnei_i,
                                            const int nnei_j,
                                            const int last_layer_size) {
-  memset(dy_dem_x, 0, sizeof(FPTYPE) * nloc * nnei_i * nnei_j);
-  memset(dy_dem, 0, sizeof(FPTYPE) * nloc * nnei_i * nnei_j);
-  FPTYPE const lower = table_info[0];
-  FPTYPE const upper = table_info[1];
-  FPTYPE const _max = table_info[2];
-  FPTYPE const stride0 = table_info[3];
-  FPTYPE const stride1 = table_info[4];
+  const auto layout = spline::Layout<spline::Grid::Angular, FPTYPE>::from_info(
+      table_info, last_layer_size);
+  if (nloc <= 0 || nnei_i <= 0 || nnei_j <= 0) {
+    return;
+  }
+  const std::int64_t pairs = std::int64_t(nnei_i) * nnei_j;
+  memset(dy_dem_x, 0, sizeof(FPTYPE) * nloc * pairs);
+  memset(dy_dem, 0, sizeof(FPTYPE) * nloc * pairs);
+  if (last_layer_size <= 0) {
+    return;
+  }
 #pragma omp parallel for
-  for (int ii = 0; ii < nloc; ii++) {
-    for (int jj = 0; jj < nnei_i; jj++) {
-      for (int kk = 0; kk < nnei_j; kk++) {
-        const FPTYPE xx = em_x[ii * nnei_i * nnei_j + jj * nnei_j + kk];
-        const FPTYPE weight = em[ii * nnei_i * nnei_j + jj * nnei_j + kk];
-        const auto point = spline::locate<spline::Grid::Angular>(
-            xx, lower, upper, _max, stride0, stride1);
-        FPTYPE grad = (FPTYPE)0.0;
-        for (int mm = 0; mm < last_layer_size; mm++) {
-          const FPTYPE rr = dy[ii * last_layer_size + mm];
-          const FPTYPE* coeff =
-              table + 6 * (point.index * last_layer_size + mm);
-          FPTYPE res_grad = point.slope(coeff);
-          FPTYPE res = point.value(coeff);
+  for (std::int64_t ii = 0; ii < nloc; ++ii) {
+    const std::int64_t end = (ii + 1) * pairs;
+    for (std::int64_t pair = ii * pairs; pair < end; ++pair) {
+      const FPTYPE xx = em_x[pair];
+      const FPTYPE weight = em[pair];
+      const auto point = layout.locate(xx);
+      FPTYPE grad = (FPTYPE)0.0;
+      for (int mm = 0; mm < last_layer_size; mm++) {
+        const FPTYPE rr = dy[ii * last_layer_size + mm];
+        const FPTYPE* coeff = table + 6 * (point.index * last_layer_size + mm);
+        FPTYPE res_grad = point.slope(coeff);
+        FPTYPE res = point.value(coeff);
 
-          grad += res_grad * weight * rr;
-          dy_dem[ii * nnei_i * nnei_j + jj * nnei_j + kk] += res * rr;
-        }
-        dy_dem_x[ii * nnei_i * nnei_j + jj * nnei_j + kk] = grad;
+        grad += res_grad * weight * rr;
+        dy_dem[pair] += res * rr;
       }
+      dy_dem_x[pair] = grad;
     }
   }
 }
@@ -467,32 +388,33 @@ void deepmd::tabulate_fusion_se_t_grad_grad_cpu(FPTYPE* dz_dy,
                                                 const int nnei_i,
                                                 const int nnei_j,
                                                 const int last_layer_size) {
+  const auto layout = spline::Layout<spline::Grid::Angular, FPTYPE>::from_info(
+      table_info, last_layer_size);
+  if (nloc <= 0 || last_layer_size <= 0) {
+    return;
+  }
   memset(dz_dy, 0, sizeof(FPTYPE) * nloc * last_layer_size);
-  const FPTYPE lower = table_info[0];
-  const FPTYPE upper = table_info[1];
-  const FPTYPE _max = table_info[2];
-  const FPTYPE stride0 = table_info[3];
-  const FPTYPE stride1 = table_info[4];
+  if (nnei_i <= 0 || nnei_j <= 0) {
+    return;
+  }
+  const std::int64_t pairs = std::int64_t(nnei_i) * nnei_j;
 #pragma omp parallel for
-  for (int ii = 0; ii < nloc; ii++) {
-    for (int jj = 0; jj < nnei_i; jj++) {
-      for (int kk = 0; kk < nnei_j; kk++) {
-        const FPTYPE xx = em_x[ii * nnei_i * nnei_j + jj * nnei_j + kk];
-        const FPTYPE weight = em[ii * nnei_i * nnei_j + jj * nnei_j + kk];
-        FPTYPE dz_em = dz_dy_dem[ii * nnei_i * nnei_j + jj * nnei_j + kk];
-        FPTYPE dz_xx = dz_dy_dem_x[ii * nnei_i * nnei_j + jj * nnei_j + kk];
+  for (std::int64_t ii = 0; ii < nloc; ++ii) {
+    const std::int64_t end = (ii + 1) * pairs;
+    for (std::int64_t pair = ii * pairs; pair < end; ++pair) {
+      const FPTYPE xx = em_x[pair];
+      const FPTYPE weight = em[pair];
+      FPTYPE dz_em = dz_dy_dem[pair];
+      FPTYPE dz_xx = dz_dy_dem_x[pair];
 
-        const auto point = spline::locate<spline::Grid::Angular>(
-            xx, lower, upper, _max, stride0, stride1);
-        for (int mm = 0; mm < last_layer_size; mm++) {
-          const FPTYPE* coeff =
-              table + 6 * (point.index * last_layer_size + mm);
-          FPTYPE var_grad = point.slope(coeff);
-          FPTYPE var = point.value(coeff);
+      const auto point = layout.locate(xx);
+      for (int mm = 0; mm < last_layer_size; mm++) {
+        const FPTYPE* coeff = table + 6 * (point.index * last_layer_size + mm);
+        FPTYPE var_grad = point.slope(coeff);
+        FPTYPE var = point.value(coeff);
 
-          dz_dy[ii * last_layer_size + mm] +=
-              var * dz_em + dz_xx * var_grad * weight;
-        }
+        dz_dy[ii * last_layer_size + mm] +=
+            var * dz_em + dz_xx * var_grad * weight;
       }
     }
   }
@@ -509,10 +431,13 @@ void tabulate_points(T* output,
                      const T* x,
                      std::int64_t rows,
                      int width) {
+  const auto layout = spline::Layout<grid, T>::from_info(info, width);
+  if (rows <= 0 || width <= 0) {
+    return;
+  }
 #pragma omp parallel for
   for (std::int64_t i = 0; i < rows; ++i) {
-    const auto point =
-        spline::locate<grid>(x[i], info[0], info[1], info[2], info[3], info[4]);
+    const auto point = layout.locate(x[i]);
     const T* coeff = table + 6 * point.index * width;
     for (int k = 0; k < width; ++k) {
       output[i * width + k] = point.value(coeff + 6 * k);
@@ -528,10 +453,17 @@ void tabulate_points_grad(T* dx,
                           const T* dy,
                           std::int64_t rows,
                           int width) {
+  const auto layout = spline::Layout<grid, T>::from_info(info, width);
+  if (rows <= 0) {
+    return;
+  }
+  if (width <= 0) {
+    memset(dx, 0, sizeof(T) * rows);
+    return;
+  }
 #pragma omp parallel for
   for (std::int64_t i = 0; i < rows; ++i) {
-    const auto point =
-        spline::locate<grid>(x[i], info[0], info[1], info[2], info[3], info[4]);
+    const auto point = layout.locate(x[i]);
     const T* coeff = table + 6 * point.index * width;
     T sum = 0;
     for (int k = 0; k < width; ++k) {
@@ -549,15 +481,26 @@ void tabulate_points_grad_grad(T* dz_dy,
                                const T* dz_dx,
                                std::int64_t rows,
                                int width) {
+  const auto layout = spline::Layout<grid, T>::from_info(info, width);
+  if (rows <= 0 || width <= 0) {
+    return;
+  }
 #pragma omp parallel for
   for (std::int64_t i = 0; i < rows; ++i) {
-    const auto point =
-        spline::locate<grid>(x[i], info[0], info[1], info[2], info[3], info[4]);
+    const auto point = layout.locate(x[i]);
     const T* coeff = table + 6 * point.index * width;
     for (int k = 0; k < width; ++k) {
       dz_dy[i * width + k] = dz_dx[i] * point.slope(coeff + 6 * k);
     }
   }
+}
+
+inline std::int64_t non_empty_count(int a, int b) {
+  return (a > 0 && b > 0) ? std::int64_t(a) * b : 0;
+}
+
+inline std::int64_t non_empty_count(int a, int b, int c) {
+  return (a > 0 && b > 0 && c > 0) ? std::int64_t(a) * b * c : 0;
 }
 
 }  // namespace
@@ -567,13 +510,13 @@ void deepmd::tabulate_fusion_se_t_tebd_cpu(FPTYPE* out,
                                            const FPTYPE* table,
                                            const FPTYPE* table_info,
                                            const FPTYPE* em_x,
-                                           const FPTYPE* em,
+                                           const FPTYPE*,
                                            const int nloc,
                                            const int nnei_i,
                                            const int nnei_j,
                                            const int last_layer_size) {
   tabulate_points<spline::Grid::Angular>(out, table, table_info, em_x,
-                                         std::int64_t(nloc) * nnei_i * nnei_j,
+                                         non_empty_count(nloc, nnei_i, nnei_j),
                                          last_layer_size);
 }
 
@@ -582,7 +525,7 @@ void deepmd::tabulate_fusion_se_t_tebd_grad_cpu(FPTYPE* dy_dem_x,
                                                 const FPTYPE* table,
                                                 const FPTYPE* table_info,
                                                 const FPTYPE* em_x,
-                                                const FPTYPE* em,
+                                                const FPTYPE*,
                                                 const FPTYPE* dy,
                                                 const int nloc,
                                                 const int nnei_i,
@@ -590,7 +533,7 @@ void deepmd::tabulate_fusion_se_t_tebd_grad_cpu(FPTYPE* dy_dem_x,
                                                 const int last_layer_size) {
   tabulate_points_grad<spline::Grid::Angular>(
       dy_dem_x, table, table_info, em_x, dy,
-      std::int64_t(nloc) * nnei_i * nnei_j, last_layer_size);
+      non_empty_count(nloc, nnei_i, nnei_j), last_layer_size);
 }
 
 template <typename FPTYPE>
@@ -599,7 +542,7 @@ void deepmd::tabulate_fusion_se_t_tebd_grad_grad_cpu(
     const FPTYPE* table,
     const FPTYPE* table_info,
     const FPTYPE* em_x,
-    const FPTYPE* em,
+    const FPTYPE*,
     const FPTYPE* dz_dy_dem_x,
     const int nloc,
     const int nnei_i,
@@ -607,7 +550,7 @@ void deepmd::tabulate_fusion_se_t_tebd_grad_grad_cpu(
     const int last_layer_size) {
   tabulate_points_grad_grad<spline::Grid::Angular>(
       dz_dy, table, table_info, em_x, dz_dy_dem_x,
-      std::int64_t(nloc) * nnei_i * nnei_j, last_layer_size);
+      non_empty_count(nloc, nnei_i, nnei_j), last_layer_size);
 }
 
 template <typename FPTYPE>
@@ -619,7 +562,7 @@ void deepmd::tabulate_fusion_se_r_cpu(FPTYPE* out,
                                       const int nnei,
                                       const int last_layer_size) {
   tabulate_points<spline::Grid::Radial>(
-      out, table, table_info, em, std::int64_t(nloc) * nnei, last_layer_size);
+      out, table, table_info, em, non_empty_count(nloc, nnei), last_layer_size);
 }
 
 template <typename FPTYPE>
@@ -632,7 +575,7 @@ void deepmd::tabulate_fusion_se_r_grad_cpu(FPTYPE* dy_dem,
                                            const int nnei,
                                            const int last_layer_size) {
   tabulate_points_grad<spline::Grid::Radial>(dy_dem, table, table_info, em, dy,
-                                             std::int64_t(nloc) * nnei,
+                                             non_empty_count(nloc, nnei),
                                              last_layer_size);
 }
 
@@ -646,7 +589,7 @@ void deepmd::tabulate_fusion_se_r_grad_grad_cpu(FPTYPE* dz_dy,
                                                 const int nnei,
                                                 const int last_layer_size) {
   tabulate_points_grad_grad<spline::Grid::Radial>(
-      dz_dy, table, table_info, em, dz_dy_dem, std::int64_t(nloc) * nnei,
+      dz_dy, table, table_info, em, dz_dy_dem, non_empty_count(nloc, nnei),
       last_layer_size);
 }
 

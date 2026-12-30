@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # pyright: reportMissingImports=false
-# ruff: noqa: ANN001, ANN201, ANN204, ANN205
+# ruff: noqa: ANN001, ANN201, ANN204
 """
 CuTe-DSL fused forward kernel for the SeZM SO(2) value path.
 
@@ -9,7 +9,8 @@ into a single launch::
 
     gather x[src] -> rotate_to_local (D_to_m)                 [prologue, in smem]
       -> radial degree mix (Kc, channel_basis)                [prologue, in smem]
-      -> 3x (block-diagonal SO2Linear + GatedActivation + residual)   [in smem]
+      -> 2x (block-diagonal SO2Linear + GatedActivation + residual)   [in smem]
+      -> block-diagonal SO2Linear + residual                    [in smem]
       -> x_local (E, F, D_m, Cf)                              [+ pre-mixing l=0 scalar]
 
 The block-diagonal ``SO2Linear`` weight is staged in shared memory once per
@@ -28,91 +29,32 @@ from __future__ import (
     annotations,
 )
 
-import torch
+from typing import (
+    TYPE_CHECKING,
+)
 
-try:
-    import cuda.bindings.driver as cuda
-    import cutlass
-    import cutlass.cute as cute
-    import cutlass.cute.math as cmath
-    from cutlass.cute.runtime import (
-        from_dlpack,
-    )
+from .program import (
+    N_GATED,
+    SEZM_CUTE_AVAILABLE,
+)
 
-    SEZM_CUTE_AVAILABLE = True
-except (ImportError, OSError):  # pragma: no cover - optional CUDA libraries
-    SEZM_CUTE_AVAILABLE = False
-
+if TYPE_CHECKING:
+    import torch
 
 if SEZM_CUTE_AVAILABLE:
+    import cuda.bindings.driver as cuda  # noqa: TC002 - CuTe resolves stream annotations.
+    import cutlass
+    import cutlass.cute as cute
 
-    class ForwardProgram:
-        """Bucketed fused forward program for the SO(2) value path.
+    from .program import (
+        FORWARD_TILE,
+        PackedWeights,
+        ValueProgram,
+        ValueRunner,
+    )
 
-        Parameters
-        ----------
-        lmax : int
-            Maximum spherical harmonic degree.
-        mmax : int
-            Maximum SO(2) order retained in the reduced layout.
-        cf : int
-            Per-focus channel width ``Cf``.
-        n_focus : int
-            Number of focus streams ``F``.
-        n_layers : int
-            Number of SO(2) mixing layers.
-        bucket : int
-            Edges processed per CTA ``B``.
-        threads : int
-            Threads per CTA.
-        rb, rn : int
-            Register micro-tile dimensions (``RB`` bucket rows, ``RN`` output
-            columns per thread) of the block-diagonal GEMM.
-        """
-
-        def __init__(
-            self,
-            *,
-            lmax: int,
-            mmax: int,
-            cf: int,
-            n_focus: int,
-            n_layers: int,
-            bucket: int,
-            threads: int,
-            rb: int,
-            rn: int,
-        ) -> None:
-            self.lmax, self.mmax, self.cf, self.nf, self.nl = (
-                lmax,
-                mmax,
-                cf,
-                n_focus,
-                n_layers,
-            )
-            self._B, self._T, self._RB, self._RN = bucket, threads, rb, rn
-            self.D = (lmax + 1) ** 2
-            self.Dm = (lmax + 1) + sum(2 * (lmax - m + 1) for m in range(1, mmax + 1))
-            self.Cw = n_focus * cf
-            self.gate_out = lmax * cf
-            self.FLAT = self.Dm * cf
-            # Block-diagonal |m| block widths in the flattened coeff*channel axis:
-            # m = 0 spans (lmax + 1) coefficients, each |m| > 0 spans 2*(lmax-m+1).
-            groups = [lmax + 1] + [2 * (lmax - m + 1) for m in range(1, mmax + 1)]
-            self._blocks: list[tuple[int, int]] = []
-            off = 0
-            for g in groups:
-                self._blocks.append((off, g * cf))
-                off += g * cf
-            self._max_sb = max(sb for _, sb in self._blocks)
-            # Shared scratch reused for the resident weight block and, during the
-            # gated activation, the gate weight plus per-edge sigmoid buffer.
-            self._scr = max(
-                self._max_sb * self._max_sb, cf * self.gate_out + bucket * self.gate_out
-            )
-            assert self._B % rb == 0
-            for _, sb in self._blocks:
-                assert sb % rn == 0
+    class ForwardProgram(ValueProgram):
+        """Fused forward program for one edge bucket and one focus stream."""
 
         @cute.jit
         def __call__(
@@ -150,18 +92,11 @@ if SEZM_CUTE_AVAILABLE:
             mFocusGate,
             n_edge: cutlass.Int32,
         ):
-            D = cutlass.const_expr(self.D)
-            Dm = cutlass.const_expr(self.Dm)
             CF = cutlass.const_expr(self.cf)
             FLAT = cutlass.const_expr(self.FLAT)
-            GO = cutlass.const_expr(self.gate_out)
             B = cutlass.const_expr(self._B)
             T = cutlass.const_expr(self._T)
-            RB = cutlass.const_expr(self._RB)
-            RN = cutlass.const_expr(self._RN)
             SCR = cutlass.const_expr(self._scr)
-            GATE_OFF = cutlass.const_expr(self.cf * self.gate_out)
-            NGATE = cutlass.const_expr(self.nl - 1)
 
             tidx, _, _ = cute.arch.thread_idx()
             bucket, focus, _ = cute.arch.block_idx()
@@ -178,42 +113,11 @@ if SEZM_CUTE_AVAILABLE:
                 cutlass.Float32, cute.make_layout((SCR,), stride=(1,)), 16
             )
 
-            # === Step 1. rotate_to_local: s_tmp[b, dm*Cf+c] = sum_k D_to_m x[src] ===
-            # Padding edges (e >= n_edge) clamp their read index; their output rows
-            # are sliced off by the caller.
-            i = tidx
-            while i < B * FLAT:
-                b = i // FLAT
-                rem = i % FLAT
-                dm = rem // CF
-                c = rem % CF
-                e = e0 + b
-                eq = e if e < n_edge else n_edge - 1
-                src = mSrc[eq]
-                acc = cutlass.Float32(0.0)
-                for k in cutlass.range_constexpr(D):
-                    acc += mDtoM[eq, dm, k] * mX[src, k, focus * CF + c]
-                s_tmp[b, rem] = acc
-                i += T
-            cute.arch.sync_threads()
+            # === Step 1. Rotate and mix radial degrees ===
+            self._rotate(mX, mSrc, mDtoM, s_tmp, n_edge, e0, focus, tidx)
+            self._mix(s_tmp, mKc, mCB, s_cur, n_edge, e0, focus, tidx)
 
-            # === Step 2. radial degree mix: s_cur = channel_basis * (Kc @ x_rot) ===
-            i = tidx
-            while i < B * FLAT:
-                b = i // FLAT
-                rem = i % FLAT
-                o = rem // CF
-                c = rem % CF
-                e = e0 + b
-                eq = e if e < n_edge else n_edge - 1
-                acc = cutlass.Float32(0.0)
-                for ii in cutlass.range_constexpr(Dm):
-                    acc += mKc[eq, o, ii] * s_tmp[b, ii * CF + c]
-                s_cur[b, rem] = acc * mCB[focus * CF + c]
-                i += T
-            cute.arch.sync_threads()
-
-            # === Step 3. Emit the pre-mixing l=0 scalar for the focus competition ===
+            # === Step 2. Emit the pre-mixing l=0 scalar for the focus competition ===
             i = tidx
             while i < B * CF:
                 b = i // CF
@@ -222,95 +126,14 @@ if SEZM_CUTE_AVAILABLE:
                 i += T
             cute.arch.sync_threads()
 
-            # === Step 4. Multi-layer gated SO(2) mixing (block-diagonal, residual) ===
-            for lyr in cutlass.range_constexpr(self.nl):
-                # --- SO2Linear: s_tmp = s_cur @ W[lyr, focus] (per |m| block) ---
-                for ob, sb in cutlass.const_expr(self._blocks):
-                    j = tidx
-                    while j < sb * sb:
-                        k = j // sb
-                        n = j % sb
-                        s_scr[k * sb + n] = mW[lyr, focus, ob + k, ob + n]
-                        j += T
-                    cute.arch.sync_threads()
-                    n_mt = cutlass.const_expr((B // RB) * (sb // RN))
-                    racc = cute.make_rmem_tensor(
-                        cute.make_layout((RB, RN)), cutlass.Float32
-                    )
-                    mt = tidx
-                    while mt < n_mt:
-                        bi = (mt // (sb // RN)) * RB
-                        nj = (mt % (sb // RN)) * RN
-                        for r in cutlass.range_constexpr(RB):
-                            for s in cutlass.range_constexpr(RN):
-                                racc[r, s] = cutlass.Float32(0.0)
-                        for k in cutlass.range(sb):
-                            for r in cutlass.range_constexpr(RB):
-                                a_rk = s_cur[bi + r, ob + k]
-                                for s in cutlass.range_constexpr(RN):
-                                    racc[r, s] += a_rk * s_scr[k * sb + nj + s]
-                        for r in cutlass.range_constexpr(RB):
-                            for s in cutlass.range_constexpr(RN):
-                                s_tmp[bi + r, ob + nj + s] = racc[r, s]
-                        mt += T
-                    cute.arch.sync_threads()
+            # === Step 3. Apply two gated residual layers and a linear residual ===
+            for lyr in cutlass.range_constexpr(N_GATED + 1):
+                self._gemm_fwd(s_cur, s_tmp, s_scr, mW, lyr, focus, tidx)
+                if lyr < N_GATED:
+                    self._gated_fwd(s_tmp, s_tmp, s_scr, mGW, mExpand, lyr, focus, tidx)
+                self._add_residual(s_cur, s_tmp, tidx)
 
-                # --- GatedActivation (gated layers) or identity (last layer) ---
-                if lyr < NGATE:
-                    # gate FocusLinear weight -> s_scr[0 : Cf*GO]
-                    j = tidx
-                    while j < CF * GO:
-                        ii = j // GO
-                        o = j % GO
-                        s_scr[ii * GO + o] = mGW[lyr, focus, ii, o]
-                        j += T
-                    cute.arch.sync_threads()
-                    # gate sigmoids from the l=0 scalar -> s_scr[GATE_OFF + b*GO + o]
-                    j = tidx
-                    while j < B * GO:
-                        b = j // GO
-                        o = j % GO
-                        acc = cutlass.Float32(0.0)
-                        for ii in cutlass.range_constexpr(CF):
-                            acc += s_tmp[b, ii] * s_scr[ii * GO + o]
-                        s_scr[GATE_OFF + b * GO + o] = cutlass.Float32(1.0) / (
-                            cutlass.Float32(1.0) + cmath.exp(-acc)
-                        )
-                        j += T
-                    cute.arch.sync_threads()
-                    # l=0: silu(z) = z / (1 + exp(-z))
-                    j = tidx
-                    while j < B * CF:
-                        b = j // CF
-                        c = j % CF
-                        z = s_tmp[b, c]
-                        s_tmp[b, c] = z / (cutlass.Float32(1.0) + cmath.exp(-z))
-                        j += T
-                    # l>0: z * sigmoid(gate[expand[dm-1]])
-                    j = tidx
-                    while j < B * (Dm - 1) * CF:
-                        b = j // ((Dm - 1) * CF)
-                        rem = j % ((Dm - 1) * CF)
-                        d1 = rem // CF
-                        c = rem % CF
-                        lidx = mExpand[d1]
-                        z = s_tmp[b, (d1 + 1) * CF + c]
-                        s_tmp[b, (d1 + 1) * CF + c] = (
-                            z * s_scr[GATE_OFF + b * GO + lidx * CF + c]
-                        )
-                        j += T
-                    cute.arch.sync_threads()
-
-                # --- residual add: s_cur += activation(s_tmp) ---
-                i = tidx
-                while i < B * FLAT:
-                    b = i // FLAT
-                    rem = i % FLAT
-                    s_cur[b, rem] = s_cur[b, rem] + s_tmp[b, rem]
-                    i += T
-                cute.arch.sync_threads()
-
-            # === Step 5. Write the pre-focus-compete local features (E, F, D_m, Cf) ===
+            # === Step 4. Write the pre-focus-compete local features (E, F, D_m, Cf) ===
             i = tidx
             while i < B * FLAT:
                 b = i // FLAT
@@ -320,52 +143,31 @@ if SEZM_CUTE_AVAILABLE:
                 mOut[e0 + b, focus, o, c] = s_cur[b, rem]
                 i += T
 
-    class ForwardRunner:
-        """Compile-once driver for :class:`ForwardProgram`.
-
-        Parameters
-        ----------
-        weights
-            Packed operands shared with the backward runner.
-        lmax, mmax, cf, n_focus, n_layers, bucket, threads, rb, rn
-            Kernel configuration (see :class:`ForwardProgram`).
-        """
+    class ForwardRunner(ValueRunner):
+        """Launch the forward program with a dedicated tile configuration."""
 
         def __init__(
             self,
-            weights,
-            *,
-            lmax: int,
-            mmax: int,
+            weights: PackedWeights,
             cf: int,
             n_focus: int,
-            n_layers: int,
-            bucket: int,
-            threads: int,
-            rb: int,
-            rn: int,
+            *,
+            bucket: int = FORWARD_TILE.bucket,
+            threads: int = FORWARD_TILE.threads,
+            rb: int = FORWARD_TILE.rb,
+            rn: int = FORWARD_TILE.rn,
         ) -> None:
-            self.op = ForwardProgram(
-                lmax=lmax,
-                mmax=mmax,
-                cf=cf,
-                n_focus=n_focus,
-                n_layers=n_layers,
+            program = ForwardProgram(
+                cf,
+                n_focus,
                 bucket=bucket,
                 threads=threads,
                 rb=rb,
                 rn=rn,
+                state_buffers=FORWARD_TILE.state_buffers,
+                gate_buffers=FORWARD_TILE.gate_buffers,
             )
-            self._B = bucket
-            self.nf, self.cf, self.Dm = n_focus, cf, self.op.Dm
-            self._compiled = None
-            self.weights = weights
-
-        @staticmethod
-        def _dyn(t: torch.Tensor, leading: int):
-            return from_dlpack(t, assumed_align=16).mark_layout_dynamic(
-                leading_dim=leading
-            )
+            super().__init__(program, weights)
 
         def __call__(
             self,
@@ -395,28 +197,10 @@ if SEZM_CUTE_AVAILABLE:
                 Pre-mixing l=0 scalar with shape (E, F, Cf).
             """
             n_edge = src.shape[0]
-            n_bucket = (n_edge + self._B - 1) // self._B
-            n_pad = n_bucket * self._B
-            s32 = src.to(torch.int32)
-            if n_pad > n_edge:
-                s32 = torch.cat([s32, s32.new_zeros(n_pad - n_edge)])
-            out = x.new_empty(n_pad, self.nf, self.Dm, self.cf)
-            fgate = x.new_empty(n_pad, self.nf, self.cf)
-            views = (
-                self._dyn(x, 2),
-                self._dyn(s32, 0),
-                self._dyn(d_to_m, 2),
-                self._dyn(kc, 2),
-                from_dlpack(self.weights.channel_basis, assumed_align=16),
-                from_dlpack(self.weights.so2_w, assumed_align=16),
-                from_dlpack(self.weights.gate_w, assumed_align=16),
-                from_dlpack(self.weights.expand, assumed_align=16),
-                self._dyn(out, 3),
-                self._dyn(fgate, 2),
-            )
-            args = (*views, cutlass.Int32(n_edge), cutlass.Int32(n_bucket))
-            stream = cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
-            if self._compiled is None:
-                self._compiled = cute.compile(self.op, *args, stream=stream)
-            self._compiled(*args, stream=stream)
+            bucket = self.op._B
+            n_bucket = (n_edge + bucket - 1) // bucket
+            n_pad = n_bucket * bucket
+            out = x.new_empty(n_pad, self.op.nf, self.op.Dm, self.op.cf)
+            fgate = x.new_empty(n_pad, self.op.nf, self.op.cf)
+            self._run(x, src, d_to_m, kc, n_bucket, out, fgate)
             return out[:n_edge], fgate[:n_edge]

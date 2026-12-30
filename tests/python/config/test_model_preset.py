@@ -24,12 +24,23 @@ from deepmd.dpmodel.elements import (
     PERIODIC_TABLE,
 )
 
-TRAINING = {"training_data": {"systems": ["fake"]}, "numb_steps": 10}
+from ...cases.training.config import (
+    normalize_model,
+)
 
 
-def _normalize_model(model: dict) -> dict:
-    config = {"model": copy.deepcopy(model), "training": copy.deepcopy(TRAINING)}
-    return normalize(config)["model"]
+def _multi_task_input(model: dict, loss: dict) -> dict:
+    tasks = model["model_dict"]
+    return {
+        "model": model,
+        "loss_dict": {key: loss.copy() for key in tasks},
+        "training": {
+            "data_dict": {
+                key: {"training_data": {"systems": ["fake"]}} for key in tasks
+            },
+            "numb_steps": 10,
+        },
+    }
 
 
 def test_explicit_entries_override_and_supplement(
@@ -38,7 +49,7 @@ def test_explicit_entries_override_and_supplement(
     model = {
         "preset": "dpa4-nano-v20260911",
         "type_map": ["O", "H"],
-        "descriptor": {"rcut": 5.0, "use_amp": True, "seed": 1, "so2_layers": 5},
+        "descriptor": {"rcut": 5.0, "seed": 1, "so2_layers": 5},
         "fitting_net": {"seed": 1},
         "data_stat_protect": 0.005,
     }
@@ -55,18 +66,17 @@ def test_explicit_entries_override_and_supplement(
     assert expanded["descriptor"] == {
         **preset["descriptor"],
         "rcut": 5.0,
-        "use_amp": True,
         "seed": 1,
         "mixing_layers": 5,
     }
     assert expanded["fitting_net"] == {**preset["fitting_net"], "seed": 1}
     assert expanded["data_stat_protect"] == 0.005
-    _normalize_model(expanded)
+    normalize_model(expanded)
 
     # Only entries that change a preset value are reported as overrides.
     assert "type_map" in caplog.text
     assert "descriptor.rcut" in caplog.text
-    assert "use_amp" not in caplog.text
+    assert "seed" not in caplog.text
 
 
 def test_restart_resolves_presets_from_recorded_tasks(
@@ -74,13 +84,13 @@ def test_restart_resolves_presets_from_recorded_tasks(
 ) -> None:
     """A restart preserves the saved model and explicit overrides without a catalog."""
     name = "dpa4.5-nano-v20261111"
-    saved = _normalize_model(
+    saved = normalize_model(
         expand_model_preset(
             {
                 "preset": name,
                 "type_map": ["O", "H"],
                 "bridging_method": "nlh",
-                "descriptor": {"rcut": 5.125, "use_amp": True},
+                "descriptor": {"rcut": 5.125, "seed": 21},
                 "pair_exclude_types": [[0, 1]],
             }
         )
@@ -89,13 +99,13 @@ def test_restart_resolves_presets_from_recorded_tasks(
     declaration = {**get_model_preset(name)["descriptor"], "rcut": 5.125}
     monkeypatch.delitem(MODEL_PRESETS, name)
     options = {"preset": name, "bridging_method": "none", "pair_exclude_types": []}
-    single = {**options, "descriptor": {"use_amp": False}}
+    single = {**options, "descriptor": {"seed": 9}}
     restored = expand_model_preset(single, recorded=saved)
-    assert restored["descriptor"] == {**saved["descriptor"], "use_amp": False}
+    assert restored["descriptor"] == {**saved["descriptor"], "seed": 9}
     assert restored["bridging_method"] == "none"
     assert restored["pair_exclude_types"] == []
     assert saved["bridging_method"] == "nlh"
-    assert saved["descriptor"]["use_amp"]
+    assert saved["descriptor"]["seed"] == 21
 
     shared = {
         **options,
@@ -120,9 +130,9 @@ def test_restart_resolves_presets_from_recorded_tasks(
         "model_dict": {"a": saved, "b": other},
     }
     expanded = expand_model_preset(shared, recorded=archived)
-    assert expanded["shared_dict"]["backbone"] == {**declaration, "use_amp": False}
+    assert expanded["shared_dict"]["backbone"] == {**declaration, "seed": 9}
     processed, _ = preprocess_shared_params(expanded)
-    assert _normalize_model(processed["model_dict"]["a"]) == restored
+    assert normalize_model(processed["model_dict"]["a"]) == restored
 
 
 def test_unknown_or_malformed_preset_raises() -> None:
@@ -161,11 +171,11 @@ def test_shared_property_and_energy_presets(preset: str, alias: str) -> None:
     assert energy["bridging_clamp"] == prop["bridging_clamp"] == 0.65
     assert energy["fitting_net"]["vacuum_ref"]
     assert prop["fitting_net"] == head
-    resolved = _normalize_model(prop)
-    assert resolved == _normalize_model(resolved)
+    resolved = normalize_model(prop)
+    assert resolved == normalize_model(resolved)
     assert resolved["fitting_net"]["resnet_dt"]
     prop["fitting_net"]["resnet_dt"] = False
-    assert not _normalize_model(prop)["fitting_net"]["resnet_dt"]
+    assert not normalize_model(prop)["fitting_net"]["resnet_dt"]
 
 
 def test_multi_task_branches_expand_with_shared_references() -> None:
@@ -256,7 +266,7 @@ def test_multi_task_branches_expand_with_shared_references() -> None:
 def test_version_descriptor_options(family: str, version: str, options: dict) -> None:
     """Each generation selects its own radial basis and normalization policy."""
     name = f"{family}-nano-{version}"
-    model = _normalize_model(expand_model_preset({"preset": name}))
+    model = normalize_model(expand_model_preset({"preset": name}))
     assert {key: model["descriptor"][key] for key in options} == options
     descriptor = "dpa4c" if family == "dpa4c" else "dpa4"
     fitting = "ener" if family == "dpa4c" else "dpa4_ener"
@@ -272,19 +282,13 @@ def test_duo_preset_adds_one_block_to_its_grade() -> None:
 
 
 def test_preset_type_order_and_runtime_settings() -> None:
-    from deepmd.dpmodel.elements.configuration import (
-        electronic_configuration_embedding,
-    )
-
     # Architecture grades share the element order. Training controls
     # remain user choices, independent of the selected grade.
     for name, preset in MODEL_PRESETS.items():
-        assert preset["type_map"] == list(electronic_configuration_embedding), name
+        assert preset["type_map"] == list(PERIODIC_TABLE), name
         assert "bridging_method" not in preset, name
         for region in ("descriptor", "fitting_net"):
-            assert {"use_amp", "seed", "sel", "trainable"}.isdisjoint(preset[region]), (
-                name
-            )
+            assert {"seed", "sel", "trainable"}.isdisjoint(preset[region]), name
 
 
 @pytest.mark.parametrize("family,shared_type_map", [("dpa4", False), ("dpa4c", True)])
@@ -325,18 +329,8 @@ def test_multi_task_preset_passes_shared_param_preprocessing(
         )
         assert branch["descriptor"] == nano["descriptor"]
         assert branch["fitting_net"]["neuron"] == nano["fitting_net"]["neuron"]
-    config = {
-        "model": processed,
-        "loss_dict": {"water_1": {"type": "ener"}, "water_2": {"type": "ener"}},
-        "training": {
-            "model_prob": {"water_1": 0.5, "water_2": 0.5},
-            "data_dict": {
-                "water_1": {"training_data": {"systems": ["fake"]}},
-                "water_2": {"training_data": {"systems": ["fake"]}},
-            },
-            "numb_steps": 10,
-        },
-    }
+    config = _multi_task_input(processed, {"type": "ener"})
+    config["training"]["model_prob"] = {"water_1": 0.5, "water_2": 0.5}
     normalized = normalize(config, multi_task=True)
     assert set(normalized["model"]["model_dict"]) == {"water_1", "water_2"}
 
@@ -373,7 +367,7 @@ def test_multi_task_checks_resolved_type_maps(
 def test_multi_task_top_level_regions_are_branch_defaults() -> None:
     model = {
         "preset": "dpa4-nano-v20260911",
-        "descriptor": {"rcut": 7.0},
+        "descriptor": {"rcut": 7.0, "seed": 17},
         "fitting_net": {"seed": 3},
         "shared_dict": {"type_map": ["O", "H"]},
         "model_dict": {
@@ -387,12 +381,14 @@ def test_multi_task_top_level_regions_are_branch_defaults() -> None:
     }
     expanded = expand_model_preset(model)
     water_1 = expanded["model_dict"]["water_1"]
+    assert water_1["descriptor"]["seed"] == 17
     assert water_1["descriptor"]["rcut"] == 7.0
     assert water_1["descriptor"]["lmax"] == 1
     nano = get_model_preset("dpa4-nano-v20260911")
     assert water_1["fitting_net"] == {**nano["fitting_net"], "seed": 3}
     # A branch entry replaces the top-level default as a whole.
     water_2 = expanded["model_dict"]["water_2"]
+    assert "seed" not in water_2["descriptor"]
     assert water_2["descriptor"]["rcut"] == 5.0
     assert water_2["descriptor"]["lmax"] == 2
     assert water_2["fitting_net"]["seed"] == 3
@@ -408,7 +404,7 @@ def test_shared_dict_entries_take_the_top_level_preset_as_base() -> None:
         "preset": "dpa4-nano-v20260911",
         "shared_dict": {
             "type_map": ["O", "H"],
-            "descriptor": {"use_amp": True, "seed": 42},
+            "descriptor": {"trainable": False, "seed": 42},
             "shared_fit": {"dim_case_embd": 2, "seed": 42},
             "unreferenced": {"rcut": 5.0},
         },
@@ -430,7 +426,11 @@ def test_shared_dict_entries_take_the_top_level_preset_as_base() -> None:
     shared = expanded["shared_dict"]
     # Referenced entries: preset region plus the run-specific keys; a shared
     # level suffix in the reference does not change the entry it names.
-    assert shared["descriptor"] == {**nano["descriptor"], "use_amp": True, "seed": 42}
+    assert shared["descriptor"] == {
+        **nano["descriptor"],
+        "trainable": False,
+        "seed": 42,
+    }
     assert shared["shared_fit"] == {
         **nano["fitting_net"],
         "dim_case_embd": 2,
@@ -480,17 +480,7 @@ def test_multi_task_shared_settings_match_inline_entries() -> None:
         return preprocess_shared_params(expand_model_preset(copy.deepcopy(model)))
 
     def normalized_branches(model: dict) -> dict:
-        tasks = list(model["model_dict"])
-        config = {
-            "model": model,
-            "loss_dict": {task: {} for task in tasks},
-            "training": {
-                "data_dict": {
-                    task: {"training_data": {"systems": ["fake"]}} for task in tasks
-                },
-                "numb_steps": 10,
-            },
-        }
+        config = _multi_task_input(model, {})
         config = update_deepmd_input(config, warning=False)
         return normalize(config, multi_task=True)["model"]["model_dict"]
 
@@ -523,19 +513,28 @@ def test_multi_task_bridging_overrides() -> None:
     assert "bridging_method" not in expanded
     processed, shared_links = preprocess_shared_params(expanded)
     assert set(shared_links) == {"descriptor"}
-    config = {
-        "model": processed,
-        "loss_dict": {key: {"type": "ener"} for key in processed["model_dict"]},
-        "training": {
-            "model_prob": dict.fromkeys(processed["model_dict"], 1.0 / 3.0),
-            "data_dict": {
-                key: {"training_data": TRAINING["training_data"]}
-                for key in processed["model_dict"]
-            },
-            "numb_steps": 10,
-        },
-    }
+    config = _multi_task_input(processed, {"type": "ener"})
+    config["training"]["model_prob"] = dict.fromkeys(processed["model_dict"], 1.0 / 3.0)
     normalized = normalize(config, multi_task=True)["model"]["model_dict"]
     for key, method in (("default", "nlh"), ("none", "none"), ("zbl", "zbl")):
         assert expanded["model_dict"][key]["bridging_method"] == method
         assert normalized[key]["bridging_method"] == method
+
+
+@pytest.mark.parametrize("preset", ["dpa4c-mini-v20261111", "dpa4.5-nano-v20261111"])
+def test_property_task_inherits_bridge_settings(preset: str) -> None:
+    task = {
+        "preset": preset,
+        "type_map": ["O", "H"],
+        "descriptor": {"seed": 7},
+        "fitting_net": {
+            "type": "property",
+            "property_name": "virial",
+            "neuron": [16, 16, 32],
+        },
+    }
+    contact = {"bridging_method": "nlh", "bridging_clamp": 0.65, "bridging_support": 2}
+    branches, _ = preprocess_shared_params(
+        expand_model_preset({"model_dict": {"virial": task}, **contact})
+    )
+    assert branches["model_dict"]["virial"] == expand_model_preset({**task, **contact})

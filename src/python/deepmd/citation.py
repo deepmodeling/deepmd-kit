@@ -15,6 +15,9 @@ from typing import (
     Any,
 )
 
+from deepmd.config.multi_task import (
+    split_shared_reference,
+)
 from deepmd.resources import (
     resource,
 )
@@ -50,11 +53,7 @@ def bibliography() -> dict[str, str]:
             or not ("doi" in fields or "url" in fields)
         ):
             raise ValueError(f"Invalid or duplicate citation {key!r} in {path}")
-        label = (
-            "DeePMD-kit v3"
-            if key == SOFTWARE_KEY
-            else fields["annote"].replace(r"\_", "_")
-        )
+        label = fields["annote"].replace(r"\_", "_")
         link = "https://doi.org/" + fields["doi"] if "doi" in fields else fields["url"]
         link = link.strip().replace(r"\%", "%")
         records[key] = f"{' '.join(label.split())} ({link})\n\n{entry.rstrip()}\n\n"
@@ -75,28 +74,23 @@ def log_citations(keys: Iterable[str]) -> None:
 
 _DEEPPOT_SE = "Zhang_BookChap_NIPS_2018_v31_p4436"
 _RADIAL_AND_HYBRID = "Zhang_JChemPhys_2022_v156_p124107"
+_THREE_BODY = (_DEEPPOT_SE, "Wang_NuclFusion_2022_v62_p126013")
+_ATTENTION = (_DEEPPOT_SE, "Zhang_NpjComputMater_2024_v10_p94")
 _INTERPOLATION = "Wang_ApplPhysLett_2019_v114_p244101"
 
 _DESCRIPTOR_KEYS = {
     "se_e2_a": (_DEEPPOT_SE,),
     "se_e2_r": (_DEEPPOT_SE, _RADIAL_AND_HYBRID),
-    "se_e3": (_DEEPPOT_SE, "Wang_NuclFusion_2022_v62_p126013"),
-    "dpa1": (_DEEPPOT_SE, "Zhang_NpjComputMater_2024_v10_p94"),
+    "se_e3": _THREE_BODY,
+    "se_e3_tebd": _THREE_BODY,
+    "se_atten": _ATTENTION,
+    "se_atten_v2": _ATTENTION,
     "dpa2": ("Zhang_npjComputMater_2024_v10_p293",),
     "dpa3": ("Zhang_npjComputMater_2026_DPA3",),
     "dpa4": ("Li_2026_DPA4",),
     "dpa4c": ("Li_2026_DPA4C",),
+    "unimol": ("Zhou_ICLR_2023_UniMol",),
     "hybrid": (_RADIAL_AND_HYBRID,),
-}
-_DESCRIPTOR_ALIASES = {
-    "se_a": "se_e2_a",
-    "se_r": "se_e2_r",
-    "se_at": "se_e3",
-    "se_a_3be": "se_e3",
-    "se_e3_tebd": "se_e3",
-    "se_atten": "dpa1",
-    "se_atten_v2": "dpa1",
-    "sezm": "dpa4",
 }
 _FITTING_KEYS = {
     "dipole": ("Zhang_PhysRevB_2020_v102_p41121",),
@@ -109,12 +103,19 @@ _FITTING_KEYS = {
 
 def _component(value: dict | str, shared: dict) -> dict:
     """Resolve a selected component's name and optional sharing level."""
-    return shared[value.partition(":")[0]] if isinstance(value, str) else value
+    if isinstance(value, str):
+        name, _ = split_shared_reference(value)
+        return shared[name]
+    return value
 
 
 def _descriptor_keys(descriptor: dict, shared: dict) -> Iterator[str]:
-    kind = descriptor.get("type", "").lower()
-    kind = _DESCRIPTOR_ALIASES.get(kind, kind)
+    # The standalone LAMMPS bibliography build needs no component registry.
+    from deepmd.components import (
+        canonical_descriptor_type,
+    )
+
+    kind = canonical_descriptor_type(descriptor.get("type", "").lower())
     yield from _DESCRIPTOR_KEYS.get(kind, ())
     if kind == "hybrid":
         for child in descriptor["list"]:
@@ -128,6 +129,11 @@ def _model_keys(model: dict, shared: dict) -> Iterator[str]:
         kind = model.get("backbone_type", "standard")
     if kind == "spin_ener":
         yield from _model_keys(model["backbone_model"], shared)
+        yield "Yang_PhysRevB_2024_v110_p64427"
+    elif kind == "inner_potential" and model.get("mode", "").lower() == "nlh":
+        yield "Nordlund_PhysRevA_2025_v111_p32818"
+        yield "Nordlund_PhysRevA_2025_v112_p59901"
+        yield "Nordlund_Zenodo_2024_v1"
     elif kind in ("linear", "linear_ener", "zbl"):
         shared = model.get("shared_dict", shared)
         for child in model["models"]:

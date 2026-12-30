@@ -9,6 +9,11 @@ from dargs import (
     Argument,
 )
 
+from deepmd.config.training import (
+    DEFAULT_FULL_VAL_START,
+    full_validation_modes,
+    validate_full_validation_task,
+)
 from deepmd.evaluation.metrics import (
     ENERGY_FULL_VALIDATION_PROFILE,
     FULL_VALIDATION_PROFILES,
@@ -44,80 +49,60 @@ def validating_args() -> Argument:
         )
     )
     doc_full_validation = (
-        "Whether to run an additional full validation pass over the entire "
-        "validation dataset during training. This flow is independent from the "
-        "display-time validation controlled by `training.disp_freq`. Only "
-        "single-task energy or spin-energy training is supported. Multi-task "
-        "and `training.zero_stage >= 2` are not supported."
+        "Evaluate the current model on the entire validation dataset, independently "
+        "of batch sampling at ``training.disp_freq``."
     )
-    doc_validation_freq = (
-        "The frequency, in training steps, of running the full validation pass."
+    doc_validation_freq = "Training steps between full validation passes."
+    doc_save_best = (
+        "Save a checkpoint whenever its validation score ranks among the best "
+        "``max_best_ckpt`` scores."
     )
-    doc_save_best = "Whether to save an extra checkpoint when the selected full validation metric reaches a new best value."
     doc_save_best_dir = (
-        "The directory in which the best checkpoints selected by full "
-        "validation are written (the `best.ckpt` prefix, and the "
-        "`best_ema.ckpt` prefix when EMA full validation is enabled). It is "
-        "created recursively if it does not exist. If not set, the best "
-        "checkpoints are written to the directory determined by "
-        "`training.save_ckpt`. When a separate `training.save_dir` is used, best files are stored in a `<checkpoint basename>.best` subdirectory. To resume an older run with existing best records, set `validating.save_best_dir` to the original best directory."
+        "Directory for selected checkpoints with prefixes ``best.ckpt`` and "
+        "``best_ema.ckpt``. Missing directories are created automatically. By default, "
+        "checkpoints are saved beside ``training.save_ckpt``. If ``training.save_dir`` "
+        "is set, the default is ``<save_dir>/<save_ckpt filename>.best``. "
+        "On restart, point to the directory containing the recorded best checkpoints."
     )
     doc_ema_full_validation = (
-        "Whether to run the full validation flow on the EMA-smoothed model. "
-        "This is independent from `validating.full_validation` and may be "
-        "enabled on its own to validate only the EMA model. It reuses the full "
-        "validation schedule, metric, and start step, writes results to an "
-        "EMA-specific validation log such as `val_ema.log`, and saves EMA best "
-        "checkpoints with a `best_ema.ckpt` prefix. Requires "
-        "`training.enable_ema=true`."
+        "Evaluate the moving average model on the entire validation dataset. "
+        "This option takes effect only with ``training.enable_ema`` and can be "
+        "used on its own. Both models use the same start step, frequency and metric. "
+        "EMA results use a separate log such as ``val_ema.log`` and the "
+        "``best_ema.ckpt`` checkpoint prefix."
     )
     doc_max_best_ckpt = (
-        "The maximum number of top-ranked best checkpoints to keep. The best "
-        "checkpoints are ranked by the selected validation metric in ascending "
-        "order. Default is 1."
+        "Number of top-ranked checkpoints to retain per model. Training and EMA "
+        "checkpoints are ranked separately in ascending order of validation error."
     )
     doc_validation_metric = (
-        "Metric used to determine the best checkpoint during full validation. "
-        "The string is case-insensitive. For energy training the supported "
-        f"values are {energy_metrics}; for spin-energy training they are "
-        f"{spin_metrics}. `E` and `V` are per-atom metrics, `S` is stress, the "
-        "negated virial divided by the cell volume, `F` and `FR` use "
-        "component-wise force errors, and `FM` uses magnetic-force errors, "
-        "matching `dp test`. Both loss prefactors for the selected metric must "
-        "be nonzero. `S` and `V` are two presentations of the virial and both "
-        "require `start_pref_v` and `limit_pref_v`. The validation log reports "
-        "whichever of `S` and `V` is selected, defaulting to `S`."
+        "Case-insensitive metric for ranking checkpoints. Energy training accepts "
+        f"{energy_metrics}. Spin-energy training accepts {spin_metrics}. "
+        "``E`` and ``V`` are per-atom metrics. Stress ``S`` is the negated virial "
+        "divided by the cell volume. ``F`` and ``FR`` use component-wise force "
+        "errors and ``FM`` uses magnetic-force errors, matching ``dp test``. "
+        "Both loss weights for the selected metric must be nonzero. "
+        "``S`` and ``V`` both require ``start_pref_v`` and ``limit_pref_v``. "
+        "The log reports the selected one of ``S`` and ``V``, defaulting to ``S``."
     )
-    doc_full_val_file = "The file for writing full validation results only. This file is independent from `training.disp_file`."
+    doc_full_val_file = "Full validation log, independent of ``training.disp_file``."
     doc_full_val_start = (
-        "The starting point of full validation. `0` means the feature is active "
-        "from the beginning and will trigger at every `validation_freq` steps. "
-        "A value in `(0, 1)` is interpreted as a ratio of `training.numb_steps`. "
-        "`1` disables the feature. A value larger than `1` is interpreted as the "
-        "starting step after integer conversion."
+        "Set to 0 to validate every ``validation_freq`` steps from the beginning. "
+        "A fraction in (0, 1) sets the start step as a share of the total step "
+        "count. A value above 1 sets an absolute start step. Both are rounded "
+        "down to a whole step. Set to 1 to disable both full validation modes."
     )
     doc_compiled_infer = (
-        "Whether to route eval-time forwards (including full validation) "
-        "through `torch.compile` instead of eager. When `true`, this flag is "
-        "translated into `DP_COMPILE_INFER=1` at trainer startup before any "
-        "model is constructed. A manually exported `DP_COMPILE_INFER` takes "
-        "precedence over this option. Requires `training.enable_compile=true`."
+        "Compile validation with ``torch.compile``. Requires ``training.enable_compile``. "
+        "Override with ``DP_COMPILE_INFER``."
     )
     doc_tf32_infer = (
-        "Whether to enable TF32 `high` matmul precision for eval-time forwards "
-        "(including regular validation and full validation). When `true`, this "
-        "flag is translated into `DP_TF32_INFER=1` at trainer startup before any "
-        "model is constructed. A manually exported `DP_TF32_INFER` takes "
-        "precedence over this option. This does not affect training forwards, "
-        "which are controlled by `training.enable_tf32`."
+        "Use TF32 (``high`` matrix multiplication precision) for validation, "
+        "independently of ``training.enable_tf32``. Override with ``DP_TF32_INFER``."
     )
     doc_amp_infer = (
-        "Whether to enable bf16 automatic mixed precision for eval-time forwards "
-        "(including regular validation and full validation). When `true`, this "
-        "flag is translated into `DP_AMP_INFER=1` at trainer startup before any "
-        "model is constructed. A manually exported `DP_AMP_INFER` takes "
-        "precedence over this option. Validation precision is independent of "
-        "`training.enable_amp` and `descriptor.use_amp`."
+        "Use BF16 automatic mixed precision for validation, independently of "
+        "``training.enable_amp``. Override with ``DP_AMP_INFER``."
     )
     args = [
         Argument(
@@ -186,7 +171,7 @@ def validating_args() -> Argument:
             "full_val_start",
             [int, float],
             optional=True,
-            default=0.5,
+            default=DEFAULT_FULL_VAL_START,
             doc=doc_full_val_start,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be greater than or equal to 0",
@@ -220,8 +205,11 @@ def validating_args() -> Argument:
         sub_variants=[],
         optional=True,
         default={},
-        doc="Independent full validation options for single-task energy or "
-        + "spin-energy training.",
+        doc="Compilation and precision options apply to sampled and full "
+        "validation in this training run. Environment variables override the "
+        "corresponding settings. Full validation runs on its own schedule and "
+        "requires single-task energy or spin-energy training, "
+        "``training.validation_data`` and ``training.zero_stage`` below 2.",
     )
 
 
@@ -230,29 +218,21 @@ def validate_full_validation_config(
 ) -> None:
     """Validate cross-section constraints for full validation."""
     validating = data.get("validating") or {}
-    training_params = data.get("training", {}) or {}
-    full_validation_enabled = bool(validating.get("full_validation", False))
-    # EMA full validation only takes effect when EMA itself is enabled; when
-    # `enable_ema` is off the option is silently ignored rather than rejected.
-    ema_full_validation_enabled = bool(
-        validating.get("ema_full_validation", False)
-    ) and bool(training_params.get("enable_ema", False))
-    if not full_validation_enabled and not ema_full_validation_enabled:
+    training = data.get("training") or {}
+    live, ema = full_validation_modes(
+        validating, enable_ema=training.get("enable_ema", False)
+    )
+    if not (live or ema):
         return
-    if float(validating.get("full_val_start", 0.0)) == 1.0:
-        return
-
-    if multi_task:
-        raise ValueError(
-            "validating.full_validation only supports single-task energy training; multi-task training is not supported."
-        )
-
+    validate_full_validation_task(
+        multi_task=multi_task, zero_stage=int(training.get("zero_stage", 0))
+    )
     loss_params = data.get("loss", {})
     loss_type = loss_params.get("type", "ener")
     if loss_type not in ("ener", "ener_spin"):
         raise ValueError(
-            "validating.full_validation only supports single-task energy or "
-            f"spin-energy training; got loss.type={loss_type!r}."
+            "Full validation only supports single-task energy or spin-energy "
+            f"training. Got loss.type={loss_type!r}."
         )
     profile = (
         SPIN_FULL_VALIDATION_PROFILE
@@ -260,28 +240,11 @@ def validate_full_validation_config(
         else ENERGY_FULL_VALIDATION_PROFILE
     )
     metric = str(validating.get("validation_metric", "E:MAE"))
-    prefactors = profile.prefactor_by_metric
-    token = normalize_full_validation_metric(metric)
-    if token not in prefactors:
-        valid_metrics = ", ".join(item.upper() for item in prefactors)
-        raise ValueError(
-            "validating.validation_metric must be one of "
-            f"{valid_metrics} for {profile.name} training, got {metric!r}."
-        )
+    token = profile.resolve_metric(metric)
+    if not training.get("validation_data"):
+        raise ValueError("Full validation requires `training.validation_data`.")
 
-    if not training_params.get("validation_data"):
-        raise ValueError(
-            "full validation requires `training.validation_data`. It is only supported for single-task energy or spin-energy training."
-        )
-
-    zero_stage = int(training_params.get("zero_stage", 0))
-    if zero_stage >= 2:
-        raise ValueError(
-            "validating.full_validation only supports single-task energy "
-            "training with training.zero_stage < 2."
-        )
-
-    pref_start_key, pref_limit_key = prefactors[token]
+    pref_start_key, pref_limit_key = profile.prefactor_by_metric[token]
     pref_start = float(loss_params.get(pref_start_key, 0.0))
     pref_limit = float(loss_params.get(pref_limit_key, 0.0))
     if pref_start == 0.0 or pref_limit == 0.0:

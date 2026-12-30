@@ -1,9 +1,11 @@
 Installation
 ============
 
-Choose the interface that will run the model. Training and Python inference
-use the Python package. A native application uses the SDK or an installed
-C library. A simulator also needs its own adapter.
+Choose the interface that will run the model. The standard Python package
+for training and inference requires Python 3.13 or later. Check the
+:doc:`package requirements <easy-install>` for compatible PyTorch builds.
+A native application uses the SDK or an installed C library. A simulator
+also needs its own adapter.
 
 .. toctree::
    :maxdepth: 1

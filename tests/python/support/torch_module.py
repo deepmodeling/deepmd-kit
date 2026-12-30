@@ -12,6 +12,9 @@ import torch
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
+from deepmd.execution.descriptors.dpa4 import (
+    DescrptDPA4,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -19,9 +22,21 @@ from deepmd.execution.runtime.tensor import (
     to_torch_tensor,
 )
 
+from ...cases.models.dpa4 import (
+    jitter_zero_arrays,
+)
 from .module import (
     ModuleTest,
 )
+
+
+def message_sensitive_descriptor(
+    descriptor: DescrptDPA4, seed: int = 99
+) -> DescrptDPA4:
+    """Perturb zero-initialized residuals so predictions respond to neighbor edges."""
+    device = next(descriptor.parameters()).device
+    data = jitter_zero_arrays(descriptor.serialize(), np.random.default_rng(seed))
+    return DescrptDPA4.deserialize(data).to(device).train(descriptor.training)
 
 
 def _numpy_call(method: Callable[..., Any], device: torch.device) -> Callable[..., Any]:
@@ -29,7 +44,7 @@ def _numpy_call(method: Callable[..., Any], device: torch.device) -> Callable[..
 
     def tensor(value: Any) -> Any:
         if isinstance(value, np.ndarray):
-            return torch.tensor(value, device=device)
+            return to_torch_tensor(value, device=device)
         return value
 
     def call(*args: Any, **kwargs: Any) -> Any:

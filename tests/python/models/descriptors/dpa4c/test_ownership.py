@@ -19,7 +19,9 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 
 from .support import (
+    ATYPE,
     CONFIG,
+    COORD,
     dense_inputs,
     evaluate,
 )
@@ -64,21 +66,12 @@ def test_single_reduction_dense_graph_parity(
         return segment_sum(*args, **kwargs)
 
     monkeypatch.setattr(neighbor_graph, "segment_sum", count_segment_sum)
-    coord_ext, atype_ext, mapping, nlist = dense_inputs(descriptor)
-    dense = descriptor(
-        coord_ext,
-        atype_ext,
-        nlist,
-        mapping=mapping,
-    )[0]
+    dense = evaluate(descriptor)
     assert calls == 1
-
-    graph, atype_local = graph_from_dense_quartet(
-        coord_ext,
-        atype_ext,
-        nlist,
-        mapping,
+    graph = neighbor_graph.build_neighbor_graph(
+        COORD, ATYPE, None, descriptor.get_rcut()
     )
+    atype_local = ATYPE.reshape(-1)
     calls = 0
     features = descriptor.call_graph(graph, atype_local)
     graph_output, rotation = features.invariant, features.rot_mat
@@ -103,7 +96,7 @@ def test_complete_source_neighborhoods_do_not_require_ownership() -> None:
     torch.testing.assert_close(actual, reference, atol=1e-12, rtol=1e-12)
 
     # Only the graph interface can exchange features across ranks.
-    with pytest.raises(NotImplementedError, match="graph lower"):
+    with pytest.raises(NotImplementedError, match="call_graph"):
         descriptor(coord, atype, nlist, mapping=mapping, comm_dict={})
 
 
@@ -118,7 +111,6 @@ def test_complete_source_neighborhoods_do_not_require_ownership() -> None:
         {"basis_type": "gaussian"},
         {"n_radial": 8},
         {"radial_modes": 2},
-        {"use_amp": True},
         {"trainable": False},
         {"type_map": ["H", "O"]},
         {"precision": "float32"},
@@ -130,16 +122,18 @@ def test_sharing_rejects_incompatible_structures(
     """Check each field that determines the interpretation of shared weights."""
     base = DescrptDPA4C(**SHARED_CONFIG)
     replica = DescrptDPA4C(**{**SHARED_CONFIG, "seed": 1, **divergence})
-    with pytest.raises(ValueError, match="identical structural parameters"):
+    with pytest.raises(ValueError, match="DPA4C sharing requires matching") as error:
         replica.share_params(base, 0)
+    assert all(key in str(error.value) for key in divergence)
 
 
 @pytest.mark.cpu_ci
-def test_shared_replica_matches_the_base_descriptor() -> None:
-    base = DescrptDPA4C(**SHARED_CONFIG)
-    replica = DescrptDPA4C(**{**SHARED_CONFIG, "seed": 1})
-    reference = evaluate(base)
-    assert not np.allclose(evaluate(replica), reference)
+def test_shared_replica_retains_the_task_prior() -> None:
+    prior = np.array([[1.0], [-1.0], [0.0]])
+    base = DescrptDPA4C(**SHARED_CONFIG, periodic_prior=prior)
+    replica = DescrptDPA4C(**{**SHARED_CONFIG, "seed": 1}, periodic_prior=-prior)
+    reference = evaluate(DescrptDPA4C(**SHARED_CONFIG, periodic_prior=-prior))
+    assert not np.allclose(evaluate(base), reference)
     replica.share_params(base, 0)
     np.testing.assert_array_equal(evaluate(replica), reference)
 

@@ -30,10 +30,13 @@ class Diagnostic:
     independent site selections. A composite objective counts physical
     atoms in frames with at least one observed term. A step diagnostic
     reports a batch objective with no per-observation decomposition.
+    The convention distinguishes quantities sharing a display name, such
+    as ordinary and relative force errors.
     """
 
     sample: Literal["frame", "populated", "atom", "magnetic", "step", "objective"]
     labels: tuple[str, ...] = ()
+    convention: float | bool | None = None
 
 
 def as_mask(value: Array | float) -> Array | bool:
@@ -101,6 +104,8 @@ class WeightedMetrics:
     def merge(self, batch: Mapping[str, tuple[float, float]]) -> None:
         """Combine unnormalized absolute or squared errors and their weights."""
         for name, (value, weight) in batch.items():
+            if not weight:
+                continue
             total, count = self._totals.get(name, (0.0, 0))
             self._totals[name] = total + value, count + weight
 

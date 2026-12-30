@@ -18,11 +18,9 @@ import numpy as np
 
 from deepmd.data.config import (
     check_type_map_consistency,
-    data_group_configs,
 )
 from deepmd.data.fields import (
     DataBatch,
-    min_pair_dist_requirement,
 )
 from deepmd.data.sampling import (
     compute_total_numb_batch,
@@ -36,9 +34,6 @@ if TYPE_CHECKING:
         Sequence,
     )
 
-    from deepmd.data.config import (
-        DataConfig,
-    )
     from deepmd.data.fields import (
         DataRequirementItem,
         SampledFrameTransform,
@@ -62,26 +57,13 @@ def bind_batches(
     *,
     ragged: bool,
     transform: SampledFrameTransform | None,
-    training: DataConfig | None = None,
 ) -> bool:
     """Bind fields, frame transforms and layout before planning a sampling pass.
 
-    Each configured training group owns its clearance threshold. Validation
-    uses the same label requirements without a training filter. Transform
-    streams follow native source order across nested groups.
+    Each source already owns its group's filter. Transform streams follow
+    native source order across nested groups.
     """
-    groups = data_group_configs(training) if training is not None else [{}]
-    datasets = data.children if len(groups) > 1 else (data,)
-    enabled = []
-    for dataset, group in zip(datasets, groups, strict=True):
-        margin = min_pair_dist_requirement(float(group.get("min_pair_dist", 0.0)))
-        dataset.add_data_requirements(
-            requirements if margin is None else [*requirements, margin]
-        )
-        enabled.append(margin is not None)
-    if len(groups) > 1:
-        data.set_filter_enabled(enabled)
-
+    data.add_data_requirements(requirements)
     for index, source in enumerate(iter_data_sources(data)):
         if transform is not None:
             install = getattr(source, "set_frame_transform", None)
@@ -94,7 +76,14 @@ def bind_batches(
         set_layout = getattr(source, "use_ragged_batches", None)
         if set_layout is not None:
             set_layout(ragged)
-    return any(enabled)
+    return data.pair_filter_enabled
+
+
+def _cumulative_probabilities(probabilities: np.ndarray) -> np.ndarray:
+    """Close the final search interval despite floating-point accumulation."""
+    cdf = np.cumsum(probabilities)
+    cdf[-1] = 1.0
+    return cdf
 
 
 class GroupedDataSystem:
@@ -127,12 +116,9 @@ class GroupedDataSystem:
         self._assigned_probabilities = tuple(probabilities)
         self._uniform = uniform
         self._rng = np.random.default_rng(data_child_seeds(seed, 1)[0])
-        self._probabilities: np.ndarray | None = None
-        self._cdf: np.ndarray | None = None
-        self._filter_enabled: tuple[bool, ...] | None = None
-        self._remaining = 0
         self._pass_length = 0
         self._align_metadata()
+        self._invalidate_sampling()
 
     def _align_metadata(self) -> None:
         """Resolve metadata shared by the native data sources."""
@@ -143,18 +129,22 @@ class GroupedDataSystem:
         self._ntypes = max(source.get_ntypes() for source in sources)
         self.mixed_type = any(source.mixed_type for source in sources)
 
+    def _planned_probabilities(self) -> np.ndarray:
+        """Compute pass probabilities from every child's current consumed position."""
+        return group_probabilities(
+            [
+                child.uniform_nominal_mass if self._uniform else sum(child.nbatches)
+                for child in self.children
+            ],
+            self._assigned_probabilities,
+        )
+
     @property
     def component_probabilities(self) -> np.ndarray:
-        """Return this sampling pass's probabilities over child datasets."""
-        if self._probabilities is None:
-            self._probabilities = group_probabilities(
-                [
-                    child.uniform_nominal_mass if self._uniform else sum(child.nbatches)
-                    for child in self.children
-                ],
-                self._assigned_probabilities,
-            )
-        return self._probabilities
+        """Return the active pass's probabilities, or plan them from current cursors."""
+        if self._remaining and self._probabilities is not None:
+            return self._probabilities
+        return self._planned_probabilities()
 
     @property
     def nbatches(self) -> list[int]:
@@ -173,29 +163,30 @@ class GroupedDataSystem:
             ]
         )
 
-    def set_filter_enabled(self, enabled: Sequence[bool]) -> None:
-        """Bind the configured frame-filter policy to each child stream."""
-        if len(enabled) != len(self.children):
-            raise ValueError("Each data group requires one frame-filter policy.")
-        self._filter_enabled = tuple(enabled)
-        self._invalidate_sampling()
-
     def _batch_context(self, batch: dict[str, Any], child: int) -> dict[str, Any]:
-        if self._filter_enabled is None:
+        """Apply the selected source's policy while retaining its layout and labels."""
+        if not self.pair_filter_enabled:
             return batch
-        return DataBatch(batch, self._filter_enabled[child])
+        enabled = self.children[child].pair_filter_enabled
+        if isinstance(batch, DataBatch):
+            if batch.pair_filter_enabled is None:
+                batch.pair_filter_enabled = enabled
+            return batch
+        return DataBatch(batch, enabled)
 
     def _invalidate_sampling(self) -> None:
-        self._probabilities = None
-        self._cdf = None
+        self.pair_filter_enabled = any(
+            child.pair_filter_enabled for child in self.children
+        )
+        self._probabilities: np.ndarray | None = None
+        self._cdf: np.ndarray | None = None
         self._remaining = 0
 
     def _start_pass(self) -> None:
-        self._probabilities = None
-        probabilities = self.component_probabilities
-        self._cdf = np.cumsum(probabilities)
-        self._cdf[-1] = 1.0
-        self._pass_length = self._reader_pass_length()
+        probabilities = self._planned_probabilities()
+        self._probabilities = probabilities
+        self._cdf = _cumulative_probabilities(probabilities)
+        self._pass_length = self._planned_pass_length(probabilities)
         self._remaining = self._pass_length
 
     @staticmethod
@@ -219,11 +210,14 @@ class GroupedDataSystem:
                 [child.uniform_sampling_mass for child in self.children],
                 self._assigned_probabilities,
             )
-            cdf = np.cumsum(probabilities)
-            cdf[-1] = 1.0
+            cdf = _cumulative_probabilities(probabilities)
         index = int(np.searchsorted(cdf, self._rng.random(), side="right"))
+        batch = self.children[index].get_batch()
         self._remaining -= 1
-        return self._batch_context(self.children[index].get_batch(), index)
+        if self._remaining == 0:
+            self._probabilities = None
+            self._cdf = None
+        return self._batch_context(batch, index)
 
     def _sampling_config(self) -> dict[str, Any]:
         return {
@@ -276,7 +270,7 @@ class GroupedDataSystem:
             raise ValueError("Grouped data progress exceeds its pass length")
         probabilities = state.get("probabilities")
         if probabilities is not None:
-            probabilities = np.asarray(probabilities, dtype=np.float64)
+            probabilities = np.array(probabilities, dtype=np.float64, copy=True)
             if (
                 probabilities.shape != (len(self.children),)
                 or not np.all(np.isfinite(probabilities))
@@ -297,25 +291,42 @@ class GroupedDataSystem:
         self._rng = rng
         self._remaining = state["remaining"]
         self._pass_length = state["pass_length"]
-        self._probabilities = probabilities
-        self._cdf = None if probabilities is None else np.cumsum(probabilities)
-        if self._cdf is not None:
-            self._cdf[-1] = 1.0
-
-    def _reader_pass_length(self) -> int:
-        return compute_total_numb_batch(
-            [child.get_batch_pass_length() for child in self.children],
-            self.component_probabilities,
+        self._probabilities = probabilities if self._remaining else None
+        self._cdf = (
+            None
+            if self._probabilities is None
+            else _cumulative_probabilities(self._probabilities)
         )
 
-    def get_batch_pass_length(self) -> int:
-        """Return the local reader-pass length belonging to the current draw."""
-        return self._pass_length or self._reader_pass_length()
+    def _planned_pass_length(self, probabilities: np.ndarray | None = None) -> int:
+        weights = (
+            self._planned_probabilities() if probabilities is None else probabilities
+        )
+        return compute_total_numb_batch(
+            [child.get_batch_pass_length(planned=True) for child in self.children],
+            weights,
+        )
+
+    def get_batch_pass_length(self, *, planned: bool = False) -> int:
+        """Use the consumed pass for filtering or plan from the current child cursors."""
+        if planned or not self._pass_length:
+            return self._planned_pass_length()
+        return self._pass_length
 
     def get_epoch_batch_counts(self, world_size: int) -> np.ndarray:
         """Expose local optimizer workloads, including each leaf's sharding."""
         return np.concatenate(
             [child.get_epoch_batch_counts(world_size) for child in self.children]
+        )
+
+    def has_eligible_frame(self) -> bool:
+        """Check only sources reachable by the group sampler."""
+        return any(
+            child.has_eligible_frame()
+            for child, weight in zip(
+                self.children, self.component_probabilities, strict=True
+            )
+            if weight > 0
         )
 
     def get_stat_nsystems(self) -> int:
@@ -332,7 +343,9 @@ class GroupedDataSystem:
     def add_data_requirements(self, requirements: list[DataRequirementItem]) -> None:
         for child in self.children:
             child.add_data_requirements(requirements)
-        self._invalidate_sampling()
+        self.pair_filter_enabled = any(
+            child.pair_filter_enabled for child in self.children
+        )
 
     def close(self) -> None:
         for child in self.children:

@@ -2,28 +2,14 @@
 //
 // Retain large heap blocks across inference steps.
 //
-// glibc services an allocation above its dynamic mmap threshold -- capped at
-// 32 MiB on 64-bit -- with mmap, and returns it with munmap on free. Every
-// buffer of a graph-lower step that scales with the edge count crosses that
-// cap on a production system, so each step re-faults its whole working set:
-// the kernel hands back zero pages, and the first touch of each one is a
-// minor fault. The cost is proportional to the working set rather than to the
-// arithmetic, so it appears as a throughput cliff exactly where the step
-// outgrows the cap. Measured on a 125,000-atom diamond supercell with the
-// compressed DPA4C neo grade, raising the thresholds takes one step from 205
-// ms to 90 ms and makes throughput flat in system size.
+// glibc can serve allocations above its dynamic mmap threshold from
+// separate mappings, releasing them on free. Reusing heap blocks reduces
+// page faults across steps at the cost of retaining more resident memory.
+// Set DP_CPU_MALLOC_RETAIN=0 before loading the library to keep the existing
+// allocator settings.
 //
-// Retaining the blocks trades that back for resident memory. The knee is
-// broad: on the same 125,000-atom system a 128 MiB threshold reaches 91% of
-// the throughput at 3.1 GiB resident, 256 MiB reaches all of it at 4.9 GiB,
-// and 1 GiB adds nothing over 256 MiB while reaching 7.2 GiB, against 2.1
-// GiB and less than half the throughput for the glibc default.
-// ``DP_CPU_MALLOC_RETAIN=0`` restores that default for a host that would
-// rather return the memory.
-//
-// The policy is set from a library initializer because both consumers of the
-// fused CPU path -- the Python package and the LAMMPS deployment tree -- load
-// this library and neither shares an earlier entry point.
+// The library initializer runs for both Python and LAMMPS clients before
+// either consumer allocates the inference buffers.
 
 #include <cstdlib>
 #include <cstring>

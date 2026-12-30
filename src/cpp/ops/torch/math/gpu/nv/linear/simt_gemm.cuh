@@ -10,7 +10,9 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "math/compensated_fp32.h"
 
@@ -563,13 +565,15 @@ template <class Tile,
           bool Pipeline = false,
           int Fragment = 0,
           class StagerA,
-          class StagerB>
+          class StagerB,
+          class VisitA = std::nullptr_t>
 __device__ __forceinline__ void gemm_mainloop(GemmStorage<Tile>& smem,
                                               StagerA& sa,
                                               StagerB& sb,
                                               int extent,
                                               const LaneOrigin& o,
-                                              Accumulators<Tile>& acc) {
+                                              Accumulators<Tile>& acc,
+                                              VisitA visit_a = nullptr) {
   Accumulators<Tile> part;
   if constexpr (Fragment) {
     zero_accumulators<Tile>(part);
@@ -605,6 +609,10 @@ __device__ __forceinline__ void gemm_mainloop(GemmStorage<Tile>& smem,
       }
     } else {
       multiply_slice<Tile, Pipeline>(smem.a[buf], smem.b[buf], o, acc);
+    }
+    // A fused reduction can consume the same input tile before reuse.
+    if constexpr (!std::is_same_v<VisitA, std::nullptr_t>) {
+      visit_a(smem.a[buf], s * Tile::depth);
     }
     sa.commit(smem.a[buf ^ 1]);
     sb.commit(smem.b[buf ^ 1]);

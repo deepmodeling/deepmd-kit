@@ -2,8 +2,9 @@
 
 Run from `examples/`. [The DPA4C Nano input](input.json) defines the element
 order, descriptor and fitting network once in `shared_dict`. Both branches
-use these entries. A two-component case embedding identifies the task.
-The first task trains on `datasets/water/train/0`, the second on
+use these entries. With `dim_case_embd` set to 2, the shared fitting network
+receives `[1, 0]` for `water_1` and `[0, 1]` for `water_2`. The first task
+trains on `datasets/water/train/0`, the second on
 `datasets/water/train/2`. Each system contains 80 frames.
 
 ```sh

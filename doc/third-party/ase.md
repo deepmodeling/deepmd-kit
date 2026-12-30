@@ -72,13 +72,10 @@ Start with `auto`. On a trajectory, the default `neighbor_skin=1.0` Å
 allows reuse of candidate neighbors where supported. Interactions still
 use the model cutoff. Set `neighbor_skin=0.0` for unrelated structures.
 
-| Neighborhood | Option                  | Search methods                                |
-| ------------ | ----------------------- | --------------------------------------------- |
-| Bounded      | `nlist_backend`         | `auto`, `native`, `vesin`, `nv`               |
-| Full         | `neighbor_graph_method` | `auto`, `vesin`, `nv`, `cell`, `ase`, `dense` |
-
-See [Python inference](../inference/python.md) for search dependencies and
-[nvalchemi](nvalchemi.md) for batched dynamics with full neighborhoods.
+Use `nlist_backend` for bounded neighborhoods and `neighbor_graph_method`
+for full neighborhoods. See the [Python search options](../inference/python.md#choosing-a-neighbor-search)
+for available methods and dependencies. For batched dynamics with full
+neighborhoods, see [NVALCHEMI](nvalchemi.md).
 
 ## Run two NVE steps
 

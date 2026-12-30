@@ -30,29 +30,9 @@ struct MultipoleRows {
     const int64_t first = offsets ? offsets[blockIdx.x] : 0;
     const int64_t end =
         offsets && blockIdx.x + 1 < gridDim.x ? offsets[blockIdx.x + 1] : size;
-    const int64_t length = (end - first + gridDim.y - 1) / gridDim.y;
-    const int64_t start = first + length * blockIdx.y;
-    return {start, min(end, start + length)};
+    return slice_of_frame(first, end);
   }
 };
-
-inline double* output_data(const at::Tensor& output) {
-  return output.defined() ? output.data_ptr<double>() : nullptr;
-}
-
-template <int Width>
-__global__ void collect_slices(const double* slices,
-                               int count,
-                               double* totals) {
-  if (threadIdx.x < Width) {
-    const auto* row = slices + int64_t{blockIdx.x} * count * Width;
-    double value = 0.0;
-    for (int i = 0; i < count; ++i) {
-      value += row[i * Width + threadIdx.x];
-    }
-    totals[blockIdx.x * Width + threadIdx.x] = value;
-  }
-}
 
 }  // namespace
 }  // namespace deepmd::long_range

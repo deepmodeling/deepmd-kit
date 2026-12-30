@@ -3,28 +3,93 @@
 
 #include <cstdint>
 #include <string>
+#include <type_traits>
 
 #include "errors.h"
 
 namespace deepmd {
 
-inline bool is_supported_se_a_basis_dimension(
-    const std::int64_t ndescrpt) noexcept {
-  return ndescrpt == 4 || ndescrpt == 9 || ndescrpt == 16 || ndescrpt == 25;
-}
-
 namespace detail {
 
-inline void check_se_a_basis_dimension(const std::int64_t ndescrpt) {
-  if (!is_supported_se_a_basis_dimension(ndescrpt)) {
-    throw deepmd_exception(
-        "The environment basis dimension must be 4, 9, 16, or 25, got " +
-        std::to_string(ndescrpt));
+// Each basis dimension selects a distinct CPU and GPU kernel instantiation.
+template <int... Widths>
+struct SeABasis {
+  static bool supports(std::int64_t width) noexcept {
+    for (int candidate : {Widths...}) {
+      if (width == candidate) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[noreturn]] static void reject(std::int64_t width) {
+    std::string message = "Expected an environment basis dimension in {";
+    const char* separator = "";
+    for (int candidate : {Widths...}) {
+      message += separator + std::to_string(candidate);
+      separator = ", ";
+    }
+    throw deepmd_exception(message + "}, got " + std::to_string(width));
+  }
+
+  template <class Apply>
+  static void dispatch(std::int64_t width, Apply& apply) {
+    struct Kernel {
+      int width;
+      void (*run)(Apply&);
+    };
+    static const Kernel kernels[] = {
+        {Widths,
+         [](Apply& f) { f(std::integral_constant<int, Widths>{}); }}...};
+    for (const auto& kernel : kernels) {
+      if (kernel.width == width) {
+        kernel.run(apply);
+        return;
+      }
+    }
+    reject(width);
+  }
+};
+
+using SeABasisDimensions = SeABasis<4, 9, 16, 25>;
+
+template <class Apply>
+void dispatch_se_a_basis_dimension(std::int64_t width, Apply&& apply) {
+  SeABasisDimensions::dispatch(width, apply);
+}
+
+inline void check_se_a_basis_dimension(std::int64_t width) {
+  if (!SeABasisDimensions::supports(width)) {
+    SeABasisDimensions::reject(width);
   }
 }
 
 }  // namespace detail
 
+inline bool is_supported_se_a_basis_dimension(std::int64_t ndescrpt) noexcept {
+  return detail::SeABasisDimensions::supports(ndescrpt);
+}
+
+// CPU and GPU calls keep table_info on the host. Each interpolation row
+// stores six coefficients per output column. For y = f(x), the forward,
+// grad and grad_grad passes compute y, a vector-Jacobian product and a
+// Jacobian-vector product. The last pass differentiates the gradient with
+// respect to the upstream derivative dy only.
+//
+// With N = nloc, K = nnei, D = ndescrpt, I = nnei_i, J = nnei_j and
+// W = last_layer_size, the differentiable inputs and output shapes are
+//   SE-A       em_x[N,K], em[N,K,D], optional two_embed[N,K,W] -> [N,D,W]
+//   SE-R       em[N,K]                                         -> [N,K,W]
+//   SE-T       em_x[N,I,J], em[N,I,J]                          -> [N,W]
+//   SE-T-TEBD  em_x[N,I,J]                                     -> [N,I,J,W]
+// SE-T-TEBD takes the pair dimensions from nloc, nnei_i and nnei_j.
+// The numerical kernels do not read the em pointer for this variant.
+//
+// With is_sorted, the first SE-A entry whose em_x matches the row's last
+// value and whose zero-based em components 1 through 3 are zero represents
+// the entire suffix. If two_embed is non-null, its values at that entry apply
+// to the whole suffix. Pass false when later entries contribute independently.
 template <typename FPTYPE>
 void tabulate_fusion_se_a_cpu(FPTYPE* out,
                               const FPTYPE* table,

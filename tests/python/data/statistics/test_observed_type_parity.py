@@ -12,12 +12,6 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
@@ -28,7 +22,7 @@ def test_observed_types(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preset: list[str] | None
 ) -> None:
     """Declared elements override model metadata but never bias validation."""
-    pytest.importorskip("torch")
+    torch = pytest.importorskip("torch")
     from deepmd.data.paths import (
         DPPath,
     )
@@ -49,6 +43,7 @@ def test_observed_types(
     )
     from deepmd.train.workflow import (
         get_trainer,
+        resolve_training,
     )
 
     from ....cases.training.config import (
@@ -65,15 +60,15 @@ def test_observed_types(
 
     if preset is not None:
         config["model"]["info"] = {"observed_type": preset}
-    config = normalize(update_deepmd_input(config, warning=False))
+    config, bindings = resolve_training(config)
     if preset is not None:
         incomplete = deepcopy(config)
         incomplete["training"]["stat_file"] = None
         incomplete["model"]["info"]["observed_type"] = ["O"]
         incomplete["model"]["preset_out_bias"] = {"energy": {"O": -1.0}}
         with pytest.raises(ValueError, match=r"preset_out_bias.*elements \['H'\]"):
-            get_trainer(incomplete)
-    trainer = get_trainer(deepcopy(config))
+            get_trainer(incomplete, bindings)
+    trainer = get_trainer(deepcopy(config), bindings)
     trainer.run()
     data_types = ["H", "O"]
     observed = data_types if preset is None else preset
@@ -119,6 +114,8 @@ def test_observed_types(
         tol = 1e-12 if GLOBAL_NP_FLOAT_PRECISION == np.float64 else 1e-6
         np.testing.assert_allclose(dp_energy, pt_energy, rtol=tol, atol=tol)
 
-        # Legacy models infer observed types from nonzero output biases.
-        del pt.get_model_def_script()["info"]["observed_type"]
-        assert pt.get_observed_types() == {"type_num": 1, "observed_type": ["O"]}
+    checkpoint = torch.load("model.ckpt.pt", map_location="cpu", weights_only=True)
+    del checkpoint["model"]["_extra_state"]["model_params"]["info"]["observed_type"]
+    torch.save(checkpoint, "without_observed_types.pt")
+    with DeepPot("without_observed_types.pt") as model:
+        assert model.get_observed_types() == {"type_num": 1, "observed_type": ["O"]}

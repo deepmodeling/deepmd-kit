@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.25)
+project(deepmd_c_consumer LANGUAGES C)
+# Independent consumers in a project may request the imported target twice.
+find_package(DeePMD REQUIRED CONFIG)
+find_package(DeePMD REQUIRED CONFIG)
+if(NOT TARGET DeePMD::deepmd_c)
+  message(FATAL_ERROR "DeePMD::deepmd_c target is missing")
+endif()
+add_executable(deepmd_c_consumer main.c)
+target_link_libraries(deepmd_c_consumer PRIVATE DeePMD::deepmd_c)

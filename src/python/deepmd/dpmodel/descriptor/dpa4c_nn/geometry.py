@@ -33,12 +33,13 @@ from deepmd.dpmodel.math.cartesian_harmonics import packed_l2_to_stf as packed_l
 
 SUPPORTED_CHANNELS = (8, 16, 32, 64, 128)
 SUPPORTED_LMAX = (2, 3, 4)
-#: Minimum covalent sum diameter in Å to prevent singular division on H-H pairs.
+#: Optional lower bound in Å for sums of covalent radii. The descriptor
+#: uses the pair-specific data edges of ContactClamp for radial distances.
 MIN_COVALENT_DIAMETER = 1.2
 
 
 def padded_covalent_radii(type_map: Sequence[str], precision: str) -> np.ndarray:
-    """Return covalent radii ``(ntypes + 1,)`` in Å with a safe padding entry."""
+    """Return covalent radii in Å with a final padding radius of 1 Å."""
     from deepmd.dpmodel.elements.radii import (
         covalent_radii_from_type_map,
     )
@@ -57,9 +58,10 @@ def derive_degree_channels(channels: object, lmax: object) -> list[int]:
     The non-scalar widths follow the scalar width sublinearly: each
     non-scalar degree costs ``2 * l + 1`` moment accumulators per channel and
     a Gram quadratic in its width, so a linear profile would let the angular
-    blocks dominate both the reduction payload and the output width. Degree
-    one takes the geometric mean of the scalar width and the floor, degree two
-    takes half of that, and degrees three and above keep a single channel.
+    blocks dominate both the reduction payload and the output width. Round the
+    square root of the scalar width up to a power of two for degree one.
+    Halve that width for degree two. Both widths have a minimum of four.
+    Degrees three and above keep a single channel.
 
     Parameters
     ----------
@@ -91,7 +93,6 @@ def derive_degree_channels(channels: object, lmax: object) -> list[int]:
     if lmax not in SUPPORTED_LMAX:
         raise ValueError(f"`lmax` must be one of {SUPPORTED_LMAX}, got {lmax}")
 
-    # `channels` is a power of two, so the geometric mean is an exact shift.
     exponent = channels.bit_length() - 1
     degree_one = max(4, 1 << ((exponent + 1) // 2))
     degree_two = max(4, degree_one >> 1)

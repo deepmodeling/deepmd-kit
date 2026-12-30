@@ -8,6 +8,7 @@ from contextlib import (
     contextmanager,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
     NamedTuple,
 )
@@ -23,18 +24,17 @@ from deepmd.dpmodel.model.expert_merge import (
 )
 from deepmd.dpmodel.neighbor.contact_clamp import ContactClamp as ContactClampDP
 from deepmd.dpmodel.neighbor.graph import (
-    flatten_topologies,
     unflatten_topologies,
+)
+from deepmd.dpmodel.output_def import (
+    get_hessian_name,
 )
 from deepmd.execution.graph import (
     GraphInputs,
 )
-from deepmd.execution.programs.capabilities import (
-    check_graph_trace_torch_version,
-    check_mesh_compile_torch_version,
-)
 from deepmd.execution.programs.compiler import (
     compile_lower,
+    topology_inputs,
 )
 from deepmd.execution.programs.fx import (
     graph_decompositions,
@@ -42,6 +42,47 @@ from deepmd.execution.programs.fx import (
 from deepmd.execution.programs.samples import (
     build_graph_sample,
 )
+
+if TYPE_CHECKING:
+    from deepmd.dpmodel.neighbor.graph.topology import (
+        Topology,
+    )
+
+
+class GraphArguments:
+    """Pack a compiled call and record the positions of its FX placeholders.
+
+    The graph keeps its optional slots. Counts and directions occupy a slot
+    only when requested. Live buffers follow all batch-dependent inputs.
+    """
+
+    def __init__(
+        self,
+        graph: tuple[torch.Tensor | None, ...],
+        topologies: dict[str, "Topology"],
+        *,
+        n_global: torch.Tensor | None,
+        directions: torch.Tensor | None,
+    ) -> None:
+        data = [*graph, *topology_inputs(topologies)]
+        self.graph = slice(0, len(graph))
+        self.topologies = slice(len(graph), len(data))
+        self.global_arg = None
+        if n_global is not None:
+            self.global_arg = len(data)
+            data.append(n_global)
+        self.direction_arg = None
+        if directions is not None:
+            self.direction_arg = len(data)
+            data.append(directions)
+        self.buffers = slice(len(data), None)
+        self.data = tuple(data)
+
+    def tensor_args(
+        self, buffers: tuple[torch.Tensor, ...]
+    ) -> tuple[torch.Tensor | None, ...]:
+        """Bind the task's current buffers at the point of invocation."""
+        return self.data + buffers
 
 
 class TaskBuffer(NamedTuple):
@@ -114,7 +155,6 @@ def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
             leaf.get_rcut(),
             leaf.get_rcut_smth(),
             () if leaf.requires_full_neighbor_list() else tuple(leaf.get_sel()),
-            getattr(leaf, "use_amp", False),
             getattr(leaf, "use_amp_infer", False),
         )
         for leaf in desc.iter_leaf_descriptors()
@@ -211,7 +251,6 @@ def compile_graph(
     model: torch.nn.Module,
     inputs: GraphInputs,
     *,
-    compile_opts: dict[str, Any] | None = None,
     task_buffers: tuple[TaskBuffer, ...] = (),
     probes: torch.Tensor | None = None,
     n_global: torch.Tensor | None = None,
@@ -234,8 +273,6 @@ def compile_graph(
         The task model in the mode to trace.
     inputs
         Graph fields bound to the current physical batch.
-    compile_opts
-        Inductor options overriding the defaults.
     task_buffers
         Per-task buffers promoted to FX placeholders.
     probes
@@ -261,8 +298,6 @@ def compile_graph(
 
     geometry = inputs.graph
     trace_device = geometry.edge_vec.device
-    check_graph_trace_torch_version(model)
-    check_mesh_compile_torch_version(model, trace_device)
     task_buf_vals_trace = task_buffer_values(task_buffers)
     if topology_names is None:
         topology_names = tuple(model.atomic_model.required_topologies())
@@ -291,54 +326,65 @@ def compile_graph(
         mesh_regime=mesh_regime,
     )
     # FX records casts, including those between position and edge precision.
-    arguments = tuple(
+    graph_fields = tuple(
         value.to(source.dtype) if value is not None and source is not None else None
         for value, source in zip(
             sample.inputs.tensor_args(), inputs.tensor_args(), strict=True
         )
     )
     limit = selection.limit if selection is not None else None
-    topology_values = flatten_topologies(sample.topologies)
-    counts = ()
+    counts = None
     if n_global is not None:
-        counts = (sample.inputs.graph.n_node.to(n_global.dtype).clone(),)
-    topology_end = len(arguments) + len(topology_values)
-    direction_arg = topology_end + len(counts)
-    sample_directions = ()
+        counts = sample.inputs.graph.n_node.to(n_global.dtype).clone()
+    sample_directions = None
     if probe_count:
         # Virtual sites share a Cartesian direction with their physical owner.
         directions = geometry.edge_vec if probes is None else probes
-        sample_directions = (
-            directions.new_ones((sample.coord.shape[0], 3, probe_count)),
-        )
+        sample_directions = directions.new_ones((sample.coord.shape[0], 3, probe_count))
+    arguments = GraphArguments(
+        graph_fields,
+        sample.topologies,
+        n_global=counts,
+        directions=sample_directions,
+    )
 
     def fn(
         *values: torch.Tensor | None,
     ) -> dict[str, torch.Tensor] | tuple[dict[str, torch.Tensor], torch.Tensor]:
         graph = GraphInputs.from_tensor_args(
-            values[: len(arguments)],
+            values[arguments.graph],
             limit=limit,
             preserve_holes=selection is not None and selection.preserve_holes,
             molecular=geometry.coord is not None,
             destination_sorted=geometry.destination_sorted,
         )
-        topologies = unflatten_topologies(
-            topology_names, values[len(arguments) : topology_end]
+        topologies = unflatten_topologies(topology_names, values[arguments.topologies])
+        probes = (
+            values[arguments.direction_arg]
+            if arguments.direction_arg is not None
+            else None
         )
-        probes = values[direction_arg] if probe_count else None
-        task_buf_vals = values[direction_arg + len(sample_directions) :]
-        with _trace_task_buffers(task_buffers, task_buf_vals):
+        n_global = (
+            values[arguments.global_arg] if arguments.global_arg is not None else None
+        )
+        with _trace_task_buffers(task_buffers, values[arguments.buffers]):
             result = graph.evaluate(
                 model,
                 topologies,
                 probes,
                 request=request,
                 do_atomic_virial=do_atomic_virial,
-                n_global=values[topology_end] if counts else None,
+                n_global=n_global,
                 input_precision=input_precision,
             )
             if compute_hessian:
                 product = result.pop("hvp").squeeze(-1)
+                if input_precision is not None:
+                    # A basis column has the precision of the Hessian it represents.
+                    name = get_hessian_name("energy")
+                    product = model._output_type_cast({name: product}, input_precision)[
+                        name
+                    ]
                 return result, product
             return result
 
@@ -350,24 +396,11 @@ def compile_graph(
             compute_hessian=compute_hessian,
             bounded=selection is not None,
         ),
-    )(*arguments, *topology_values, *counts, *sample_directions, *task_buf_vals_trace)
+    )(*arguments.tensor_args(task_buf_vals_trace))
 
-    # Dynamic edge-to-frame reductions use scalar indices that Inductor's
-    # CPU vectorizer cannot lower as a vector scatter.
-    options = {"cpp.simdlen": 0}
-    if trace_device.type == "cpu":
-        if model.training:
-            # Peak-memory scheduling can read a node gradient after its zero
-            # fill but before index_add accumulates the edge contributions.
-            options["reorder_for_peak_memory"] = False
-        if compute_hessian:
-            # With a fixed single thread, CPU Inductor can fuse the read of a
-            # batched scatter result with its zero fill, before the accumulation.
-            # Dynamic threading keeps scatter-add as an ordered ATen reduction.
-            options["cpp.dynamic_threads"] = True
     return compile_lower(
         traced_lower,
-        compile_opts,
-        extra_options=options,
-        direction_arg=direction_arg if compute_hessian else None,
+        device=trace_device,
+        training=model.training,
+        direction_arg=arguments.direction_arg if compute_hessian else None,
     )

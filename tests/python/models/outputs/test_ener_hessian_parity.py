@@ -11,8 +11,10 @@ from deepmd.config.factory import (
     get_model,
 )
 
+from ....cases.data.water import (
+    water_inputs,
+)
 from ...support.model_parity import (
-    _water_inputs,
     standard_model_config,
 )
 
@@ -34,7 +36,7 @@ def test_periodic_energy_derivatives() -> None:
         )
     )
     reference = get_model(data)
-    coords, types, box = _water_inputs()
+    coords, types, box = water_inputs()
     expected = reference(coords, types, box=box)
     model = EnergyModel.deserialize(reference.serialize())
     model.enable_hessian()

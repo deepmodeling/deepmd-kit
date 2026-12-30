@@ -2,6 +2,9 @@
 """Training profiler lifecycle, trace export and TensorBoard event streams."""
 
 import json
+from copy import (
+    deepcopy,
+)
 from pathlib import (
     Path,
 )
@@ -12,9 +15,6 @@ from unittest.mock import (
 import pytest
 import torch
 
-from deepmd.train.prepare.finetune import (
-    get_finetune_rules,
-)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
@@ -23,28 +23,15 @@ from deepmd.train.reporting.profiling import (
 )
 from deepmd.train.workflow import (
     get_trainer,
-)
-
-from ...cases.training.restart import (
-    _config,
-    _write_directory,
+    resolve_training,
+    train_from_config,
 )
 
 
-@pytest.fixture
-def tensorboard_writer(monkeypatch):
-    import sys
-    from types import (
-        SimpleNamespace,
-    )
-
-    writer = Mock()
-    monkeypatch.setitem(
-        sys.modules,
-        "torch.utils.tensorboard",
-        SimpleNamespace(SummaryWriter=lambda **kwargs: writer),
-    )
-    return writer
+def _trace_exporter(text: str = '{"traceEvents":[]}') -> Mock:
+    profiler = Mock()
+    profiler.export_chrome_trace.side_effect = lambda path: Path(path).write_text(text)
+    return profiler
 
 
 @pytest.mark.parametrize("chrome", [False, True])
@@ -62,24 +49,17 @@ def test_single_trace_destination(tmp_path: Path, chrome: bool) -> None:
         rank=0,
         world_size=1,
     )
-    profiler = Mock()
-    profiler.export_chrome_trace.side_effect = lambda path: Path(path).write_text(
-        '{"traceEvents":[]}'
-    )
+    profiler = _trace_exporter()
     output.write(profiler)
     assert trace.is_file() == chrome
     assert len(list(events.glob("rank0.*.pt.trace.json"))) == int(not chrome)
 
 
 def test_training_trace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tensorboard_writer: Mock
+    training_config: dict, monkeypatch: pytest.MonkeyPatch, tensorboard_writer: Mock
 ) -> None:
     """One profiler window captures complete steps for both trace formats."""
-    monkeypatch.chdir(tmp_path)
-    path = tmp_path / "data"
-    _write_directory(path)
-    config = _config(path, mode="directory", multitask=False)
-    config["training"].update(
+    training_config["training"].update(
         numb_steps=20,
         save_freq=1,
         profiling=True,
@@ -89,7 +69,7 @@ def test_training_trace(
         tensorboard=True,
         tensorboard_freq=1,
     )
-    trainer = get_trainer(config)
+    trainer = get_trainer(training_config)
 
     def mark_tail(task_key: str, step: int, more_loss: dict, lr: float) -> None:
         with torch.profiler.record_function(f"train_tail_{step}"):
@@ -100,7 +80,7 @@ def test_training_trace(
             pass
 
     monkeypatch.setattr(trainer, "save_checkpoint", mark_checkpoint)
-    monkeypatch.setattr(trainer, "_write_train_event", mark_tail)
+    monkeypatch.setattr(trainer.tensorboard, "write_train", mark_tail)
     trainer.run()
     assert trainer.profiler is None
     trace = Path("trace.json")
@@ -136,16 +116,19 @@ def test_training_trace(
 
 
 @pytest.mark.parametrize("blocked", [False, True])
-def test_training_profiler_closes_after_failure(tmp_path, monkeypatch, blocked, caplog):
-    monkeypatch.chdir(tmp_path)
-    path = tmp_path / "data"
-    _write_directory(path)
-    config = _config(path, mode="directory", multitask=False)
-    config["training"].update(numb_steps=3, profiling=True)
+def test_training_profiler_closes_after_failure(
+    training_config: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    blocked: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    training_config["training"].update(numb_steps=3, profiling=True)
     if blocked:
+        training_config["training"]["profiling_file"] = "blocked/trace.json"
+    trainer = get_trainer(training_config)
+    if blocked:
+        # The destination becomes unavailable after the initial path check.
         Path("blocked").touch()
-        config["training"]["profiling_file"] = "blocked/trace.json"
-    trainer = get_trainer(config)
     train_step = trainer.train_step
 
     def fail_on_second(task, step):
@@ -174,10 +157,7 @@ def test_profile_outputs_are_rank_specific(tmp_path, suffix):
             profile_file=tmp_path / f"trace{suffix}",
             profile_log_dir=tmp_path / "events",
         )
-        profiler = Mock()
-        profiler.export_chrome_trace.side_effect = lambda path, rank=rank: Path(
-            path
-        ).write_text(
+        profiler = _trace_exporter(
             json.dumps({"rank": rank, "label": '{"'}, indent=2 if rank else None)
         )
         trainer.write(profiler)
@@ -208,34 +188,34 @@ def test_profile_outputs_are_rank_specific(tmp_path, suffix):
         "val.log",
     ],
 )
-def test_trace_rejects_training_outputs(tmp_path, monkeypatch, name):
-    monkeypatch.chdir(tmp_path)
-    _write_directory(tmp_path / "data")
-    config = _config(tmp_path / "data", mode="directory", multitask=False)
-    config["training"].update(numb_steps=3, profiling=True, profiling_file=name)
-    config["validating"] = {"full_validation": True, "full_val_start": 3}
+def test_trace_rejects_training_outputs(training_config: dict, name: str) -> None:
+    training_config["training"].update(
+        numb_steps=3, profiling=True, profiling_file=name
+    )
+    training_config["validating"] = {"full_validation": True, "full_val_start": 3}
     if name == "curve-link":
         try:
             Path(name).symlink_to("lcurve.out")
         except OSError:
             pytest.skip("Cannot create symbolic links")
-    with pytest.raises(ValueError, match="profiling_file conflicts"):
-        get_trainer(config)
+    with pytest.raises(ValueError, match="conflicts"):
+        get_trainer(training_config)
 
 
-def test_ranked_trace_rejects_config_path(tmp_path):
-    output = TraceOutput(tmp_path / "out.json", None, 1, 2)
-    with pytest.raises(ValueError, match="profiling_file conflicts"):
-        output.check_paths(tmp_path / "input.json", tmp_path / "out.rank1.json")
+def test_validation_log_protects_ranked_checkpoints(training_config: dict) -> None:
+    training_config["validating"] = {
+        "full_validation": True,
+        "full_val_start": 0.0,
+        "full_val_file": "best.ckpt-1.t-1.pt",
+    }
+    with pytest.raises(ValueError, match=r"best\.ckpt-1\.t-1\.pt.*conflicts"):
+        get_trainer(training_config)
 
 
 def test_trace_replaces_previous_trace(profile_outputs):
     import gzip
 
-    profiler = Mock()
-    profiler.export_chrome_trace.side_effect = lambda path: Path(path).write_text(
-        '{"traceEvents":[]}'
-    )
+    profiler = _trace_exporter()
     profile_outputs.write(profiler)
     path = profile_outputs.profile_file
     read = gzip.open if path.suffix == ".gz" else open
@@ -243,37 +223,29 @@ def test_trace_replaces_previous_trace(profile_outputs):
         assert json.load(stream) == {"traceEvents": []}
 
 
-def test_trace_protects_external_checkpoint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_training_outputs_protect_external_checkpoint(
+    tmp_path: Path, training_config: dict
 ) -> None:
-    """All three training sources protect the same input file before profiling."""
-    monkeypatch.chdir(tmp_path)
-    data = tmp_path / "data"
-    _write_directory(data)
-    config = _config(data, mode="directory", multitask=False)
-    config["training"].update(numb_steps=1, save_ckpt="seed")
-    get_trainer(config).run()
+    """The resolved input and profiler cannot overwrite source weights."""
+    training_config["training"].update(numb_steps=1, save_ckpt="seed")
+    get_trainer(training_config).run()
     seed = tmp_path / "seed-1.pt"
     saved = seed.read_bytes()
-    config["training"].update(
-        numb_steps=2, save_ckpt="new.ckpt", profiling=True, profiling_file="./seed-1.pt"
-    )
-    for source in ("init_model", "restart_model", "finetune_model"):
-        checkpoint = TrainingSource.load(**{source: str(seed)})
-        links = None
-        if checkpoint.mode == "finetune":
-            config["model"], links = get_finetune_rules(checkpoint, config["model"])
-        with pytest.raises(ValueError, match="profiling_file conflicts"):
-            get_trainer(config, source=checkpoint, finetune_links=links)
-        assert seed.read_bytes() == saved
+    training_config["training"].update(numb_steps=2, save_ckpt="new.ckpt")
+    checkpoint = TrainingSource.load(restart_model="seed.pt")
+    with pytest.raises(ValueError, match=r"seed\.pt.*conflicts"):
+        train_from_config(deepcopy(training_config), checkpoint, output="seed.pt")
+    assert seed.read_bytes() == saved
+    Path("trace").hardlink_to(seed)
+    checkpoint = TrainingSource.load(restart_model=str(seed))
+    training_config["training"].update(profiling=True, profiling_file="trace")
+    with pytest.raises(ValueError, match=r"trace.*conflicts"):
+        get_trainer(*resolve_training(training_config, checkpoint))
+    assert seed.read_bytes() == saved
 
 
-def test_profile_restart_preserves_trace_without_steps(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    data = tmp_path / "data"
-    _write_directory(data)
-    config = _config(data, mode="directory", multitask=False)
-    config["training"].update(
+def test_profile_restart_preserves_trace_without_steps(training_config: dict) -> None:
+    training_config["training"].update(
         numb_steps=1,
         save_freq=1,
         profiling=True,
@@ -281,16 +253,18 @@ def test_profile_restart_preserves_trace_without_steps(tmp_path, monkeypatch):
         enable_profiler=True,
         tensorboard_log_dir="events",
     )
-    get_trainer(config).run()
+    get_trainer(training_config).run()
     trace = Path("trace.json")
     previous = trace.read_bytes()
     events = list(Path("events").glob("*.pt.trace.json"))
     assert len(events) == 1
-    get_trainer(config, restart_model="model.ckpt.pt").run()
+    source = TrainingSource.load(restart_model="model.ckpt.pt")
+    get_trainer(*resolve_training(training_config, source)).run()
     assert trace.read_bytes() == previous == events[0].read_bytes()
     assert list(Path("events").glob("*.pt.trace.json")) == events
-    config["training"]["numb_steps"] = 2
-    get_trainer(config, restart_model="model.ckpt.pt").run()
+    training_config["training"]["numb_steps"] = 2
+    source = TrainingSource.load(restart_model="model.ckpt.pt")
+    get_trainer(*resolve_training(training_config, source)).run()
     assert len(list(Path("events").glob("*.pt.trace.json"))) == 2
     assert trace.read_bytes() != previous
 
@@ -309,10 +283,7 @@ def profile_outputs(tmp_path, request):
 
 @pytest.mark.parametrize("partial", ["", '{"traceEvents": [', '{"traceEvents": [{\n}'])
 def test_incomplete_export_preserves_previous_trace(profile_outputs, partial):
-    profiler = Mock()
-    profiler.export_chrome_trace.side_effect = lambda path: Path(path).write_text(
-        partial
-    )
+    profiler = _trace_exporter(partial)
     with pytest.raises(OSError, match="did not write"):
         profile_outputs.write(profiler)
     assert Path(profiler.export_chrome_trace.call_args.args[0]).suffix == ".json"
@@ -325,10 +296,7 @@ def test_failed_event_copy_preserves_outputs(profile_outputs, monkeypatch):
         Path(dst).write_bytes(b"partial")
         raise OSError("copy interrupted")
 
-    profiler = Mock()
-    profiler.export_chrome_trace.side_effect = lambda path: Path(path).write_text(
-        '{"traceEvents":[]}'
-    )
+    profiler = _trace_exporter()
     monkeypatch.setattr("shutil.copyfile", partial_copy)
     with pytest.raises(OSError, match="copy interrupted"):
         profile_outputs.write(profiler)
@@ -337,13 +305,9 @@ def test_failed_event_copy_preserves_outputs(profile_outputs, monkeypatch):
 
 
 def test_successful_training_reports_profiler_error_inside_except(
-    tmp_path, monkeypatch
-):
-    monkeypatch.chdir(tmp_path)
-    data = tmp_path / "data"
-    _write_directory(data)
-    config = _config(data, mode="directory", multitask=False)
-    config["training"].update(numb_steps=2, profiling=True)
+    training_config: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training_config["training"].update(numb_steps=2, profiling=True)
     profiler = Mock()
     profiler.stop.side_effect = OSError("export failed")
     monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: profiler)
@@ -351,30 +315,33 @@ def test_successful_training_reports_profiler_error_inside_except(
         raise ValueError("handled by caller")
     except ValueError:
         with pytest.raises(OSError, match="export failed"):
-            get_trainer(config).run()
+            get_trainer(training_config).run()
 
 
 @pytest.mark.parametrize("training_fails", [False, True])
 def test_training_resources_close_after_curve_error(
-    tmp_path, monkeypatch, tensorboard_writer, training_fails
-):
-    monkeypatch.chdir(tmp_path)
-    data = tmp_path / "data"
-    _write_directory(data)
-    config = _config(data, mode="directory", multitask=False)
-    config["training"].update(numb_steps=2, profiling=True, tensorboard=True)
-    trainer = get_trainer(config)
+    training_config: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    tensorboard_writer: Mock,
+    training_fails: bool,
+) -> None:
+    training_config["training"].update(numb_steps=2, profiling=True, tensorboard=True)
+    trainer = get_trainer(training_config)
     profiler = Mock()
     monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: profiler)
-    with trainer._open_learning_curve() as real_curve:
+    with trainer.lcurve_writer.open(
+        Path(trainer.disp_file), append=False
+    ) as real_curve:
 
-        def fail_close():
+        def fail_close() -> None:
             real_curve.close()
             raise OSError("curve close failed")
 
         curve = Mock(wraps=real_curve)
         curve.close.side_effect = fail_close
-        monkeypatch.setattr(trainer, "_open_learning_curve", lambda: curve)
+        monkeypatch.setattr(
+            trainer.lcurve_writer, "open", lambda *args, **kwargs: curve
+        )
         if training_fails:
             monkeypatch.setattr(
                 trainer, "train_step", Mock(side_effect=RuntimeError("training failed"))
@@ -388,29 +355,23 @@ def test_training_resources_close_after_curve_error(
         profiler.stop.assert_called_once()
         assert trainer.profiler is None
         tensorboard_writer.close.assert_called_once()
-        assert trainer.writer is None
+        assert trainer.tensorboard.writer is None
 
 
-def test_training_tensorboard_frequency(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_training_tensorboard_frequency(training_config: dict) -> None:
     accumulator = pytest.importorskip(
         "tensorboard.backend.event_processing.event_accumulator"
     )
-    monkeypatch.chdir(tmp_path)
-    path = tmp_path / "data"
-    _write_directory(path)
-    config = _config(path, mode="directory", multitask=False)
-    config["training"].update(
+    training_config["training"].update(
         numb_steps=3,
         tensorboard=True,
         tensorboard_freq=2,
         tensorboard_log_dir="events",
         disp_freq=3,
     )
-    trainer = get_trainer(config)
+    trainer = get_trainer(training_config)
     trainer.run()
-    assert trainer.writer is None
+    assert trainer.tensorboard.writer is None
     log = accumulator.EventAccumulator("events").Reload()
     assert [e.step for e in log.Scalars("train/learning_rate")] == [1, 2]
     validation_tag = next(tag for tag in log.Tags()["scalars"] if "/validation/" in tag)
@@ -421,8 +382,9 @@ def test_training_tensorboard_frequency(
 
     with SummaryWriter("events") as writer:
         writer.add_scalar("train/learning_rate", -1.0, 4)
-    config["training"]["numb_steps"] = 6
-    restart = get_trainer(config, restart_model="model.ckpt.pt")
+    training_config["training"]["numb_steps"] = 6
+    source = TrainingSource.load(restart_model="model.ckpt.pt")
+    restart = get_trainer(*resolve_training(training_config, source))
     restart.run()
     log.Reload()
     rates = log.Scalars("train/learning_rate")
@@ -438,18 +400,14 @@ def test_training_tensorboard_frequency(
 
 
 def test_tensorboard_close_preserves_training_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    training_config: dict,
+    tensorboard_writer: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    pytest.importorskip("tensorboard")
-    monkeypatch.chdir(tmp_path)
-    path = tmp_path / "data"
-    _write_directory(path)
-    config = _config(path, mode="directory", multitask=False)
-    config["training"].update(numb_steps=2, tensorboard=True)
-    trainer = get_trainer(config)
-    writer = Mock()
-    writer.close.side_effect = OSError("flush failed")
-    monkeypatch.setattr("torch.utils.tensorboard.SummaryWriter", lambda **kw: writer)
+    training_config["training"].update(numb_steps=2, tensorboard=True)
+    trainer = get_trainer(training_config)
+    tensorboard_writer.close.side_effect = OSError("flush failed")
     try:
         raise ValueError("handled by caller")
     except ValueError:
@@ -460,5 +418,5 @@ def test_tensorboard_close_preserves_training_error(
     )
     with pytest.raises(RuntimeError, match="training interrupted"):
         trainer.run()
-    assert trainer.writer is None
+    assert trainer.tensorboard.writer is None
     assert "flush failed" in caplog.text

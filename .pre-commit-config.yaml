@@ -56,6 +56,8 @@ repos:
     rev: v4.0.0-alpha.8
     hooks:
       - id: prettier
+        # pre-commit distributes the files across concurrent processes.
+        args: [--no-parallel]
         types_or: [yaml, css]
         exclude: ^\.clang-format$
   # Shell
@@ -90,7 +92,7 @@ repos:
     hooks:
       # C, C++, JavaScript and TypeScript
       - id: insert-license
-        files: \.(c|cc|cpp|js|ts|h|hpp)$
+        files: \.(c|cc|cpp|cu|cuh|js|ts|h|hpp)$
         args:
           - --license-filepath
           - .license-header.txt

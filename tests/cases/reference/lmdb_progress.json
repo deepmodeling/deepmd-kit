@@ -1,0 +1,117 @@
+{
+  "scalar": {
+    "version": 1,
+    "epoch": 0,
+    "batch_index": 1,
+    "seed": 7,
+    "config": {
+      "transaction": 2,
+      "nframes": 8,
+      "type_map": [
+        "O",
+        "H"
+      ],
+      "batch_rule": [
+        2,
+        null,
+        null,
+        null,
+        null
+      ],
+      "ragged": false,
+      "availability_keys": [
+        "atomic_dipole",
+        "force"
+      ],
+      "shuffle": false,
+      "configured_seed": 7,
+      "world_size": 1,
+      "block_targets": "e4ff5e7d7a7f08e9800a3e25cb774533cb20040df30b6ba10f956f9acd0eb3f7"
+    }
+  },
+  "grouped": {
+    "version": 1,
+    "config": {
+      "probabilities": [
+        null,
+        null
+      ],
+      "uniform": false
+    },
+    "rng": {
+      "bit_generator": "PCG64",
+      "state": {
+        "state": 24775880432258237048196866180750067358,
+        "inc": 207992868908969060357788148719858435731
+      },
+      "has_uint32": 0,
+      "uinteger": 0
+    },
+    "remaining": 5,
+    "pass_length": 6,
+    "probabilities": [
+      0.5,
+      0.5
+    ],
+    "children": [
+      {
+        "version": 1,
+        "epoch": 3,
+        "batch_index": 1,
+        "seed": 6,
+        "config": {
+          "transaction": 1,
+          "nframes": 4,
+          "type_map": [
+            "O",
+            "H"
+          ],
+          "batch_rule": [
+            2,
+            null,
+            null,
+            null,
+            5
+          ],
+          "ragged": true,
+          "availability_keys": [
+            "energy"
+          ],
+          "shuffle": true,
+          "configured_seed": 6,
+          "world_size": 1,
+          "block_targets": "9e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bd"
+        }
+      },
+      {
+        "version": 1,
+        "epoch": 5,
+        "batch_index": 0,
+        "seed": 6,
+        "config": {
+          "transaction": 1,
+          "nframes": 4,
+          "type_map": [
+            "O",
+            "H"
+          ],
+          "batch_rule": [
+            2,
+            null,
+            null,
+            null,
+            5
+          ],
+          "ragged": true,
+          "availability_keys": [
+            "energy"
+          ],
+          "shuffle": true,
+          "configured_seed": 6,
+          "world_size": 1,
+          "block_targets": "9e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bd"
+        }
+      }
+    ]
+  }
+}

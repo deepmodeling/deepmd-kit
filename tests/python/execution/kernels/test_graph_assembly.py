@@ -16,6 +16,9 @@ from deepmd.execution.kernels.graph.edge_force_virial import (
     edge_force_virial,
     op_available,
 )
+from deepmd.execution.runtime.cxx_op import (
+    has_op,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -146,3 +149,55 @@ def test_build_graph_csr_rejects_unsorted_destinations() -> None:
     edge_index = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64)
     with pytest.raises(RuntimeError, match="destinations must be sorted"):
         torch.ops.deepmd.build_graph_csr(edge_index, 2, 2)
+
+
+@pytest.mark.skipif(
+    not has_op("nodes", DEVICE, namespace="deepmd_train", allow_composite=False),
+    reason="Requires the CUDA training graph operators",
+)
+def test_training_graph_reference_and_halo_rows() -> None:
+    """Only owned sites feed the outputs and subtract their type references."""
+    ops = torch.ops.deepmd_train
+    with torch.device(DEVICE):
+        # Two physical frames, an unused storage row and two reference sites.
+        types, frame, count, weight, charge = ops.nodes(
+            torch.tensor([0, 1, 1, 0, 0, -1]),
+            torch.tensor([3, 2]),
+            torch.tensor([2, 1]),
+            None,
+            torch.tensor([[-1, 2], [3, 1]], dtype=torch.float32),
+            torch.tensor([[0, 1], [1, 2]], dtype=torch.float32),
+            2,
+            2,
+        )
+        assert types.tolist() == [0, 1, 1, 0, 0, 0, 0, 1]
+        assert frame.tolist() == [0, 0, 0, 1, 1, 2, 3, 4]
+        assert count.tolist() == [2, 1, 0, 1, 1]
+        assert weight.tolist() == [1, 1, 0, 1, 0, 0]
+        assert charge.tolist() == [[-1, 2], [3, 1], [0, 0], [0, 1], [1, 2]]
+        vector = torch.empty((0, 3), dtype=torch.float64)
+        saved = [types, frame, count, vector, weight, charge]
+        graph = [*saved, types.new_empty((2, 0)), torch.empty(0, dtype=torch.bool)]
+        raw = weight.new_tensor([5, 10, 100, 6, 99, 98, 2, 1])[:, None]
+        atomic, total, _ = ops.assemble(
+            graph,
+            raw,
+            None,
+            None,
+            vector.new_zeros(2, 1),
+            vector.new_zeros(1),
+            None,
+            None,
+            None,
+            None,
+            False,
+            False,
+            True,
+            True,
+        )
+        assert atomic[:, 0].tolist() == [3, 9, 0, 4, 0, 0]
+        assert total[:, 0].tolist() == [12, 4]
+        seed, _ = ops.output_seed(
+            saved, None, vector.new_tensor([[2], [5]]), None, None, False, False
+        )
+        assert seed[:, 0].tolist() == [2, 2, 0, 5, 0, 0, -7, -2]

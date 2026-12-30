@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Sampling probabilities and frame selection across data formats."""
 
+import logging
 import os
 from collections.abc import (
-    Iterable,
     Sequence,
 )
 
 import numpy as np
 
 from deepmd.data import random as dp_random
+
+log = logging.getLogger(__name__)
 
 
 def process_sys_probs(
@@ -55,22 +57,63 @@ def process_sys_probs(
     return result / result.sum()
 
 
-def prob_sys_size_ext(
-    keywords: str, nsystems: int, nbatch: Sequence[int] | np.ndarray
-) -> np.ndarray:
-    """Distribute each configured block's weight by its system sizes."""
-    blocks = [part.split(":") for part in keywords.split(";")[1:]]
-    weights = np.asarray([float(block[2]) for block in blocks])
-    if np.any(weights < 0):
-        raise ValueError("The weight of a block must be non-negative.")
-    block_probs = weights / weights.sum()
-    sys_probs = np.zeros(nsystems, dtype=np.float64)
-    sizes = np.asarray(nbatch, dtype=np.float64)
-    for block, probability in zip(blocks, block_probs, strict=True):
-        start, end = int(block[0]), int(block[1])
-        block_sizes = sizes[start:end]
-        sys_probs[start:end] = block_sizes / block_sizes.sum() * probability
-    return sys_probs
+def block_probabilities(
+    auto_prob: str, sizes: Sequence[int] | np.ndarray
+) -> tuple[list[tuple[int, int]], np.ndarray]:
+    """Distribute block weights over systems in their original index order.
+
+    Array readers count batches. LMDB readers count retained frames and keep
+    zero counts for systems removed by the atom limit. Empty blocks receive
+    no weight. The remaining half-open ranges share unit probability.
+    """
+    style, *specs = auto_prob.split(";")
+    if style != "prob_sys_size":
+        raise RuntimeError(f"Unknown auto prob style: {auto_prob}")
+    counts = np.asarray(sizes, dtype=np.float64)
+    if not specs:
+        total = counts.sum()
+        if not total:
+            return [], np.zeros_like(counts)
+        return [(0, len(counts))], counts / total
+
+    blocks = []
+    weights = []
+    empty = []
+    assigned = np.zeros(len(counts), dtype=bool)
+    for spec in specs:
+        first, last, value = spec.split(":")
+        start, end, weight = int(first), int(last), float(value)
+        if not 0 <= start < end <= len(counts):
+            raise ValueError(
+                f"Expected a nonempty system range within [0, {len(counts)}), "
+                f"got {spec!r}."
+            )
+        if not np.isfinite(weight) or weight < 0:
+            raise ValueError(
+                f"Expected a finite non-negative block weight, got {spec!r}."
+            )
+        if assigned[start:end].any():
+            raise ValueError(
+                f"Overlapping sampling block [{start}, {end}) in {auto_prob!r}."
+            )
+        assigned[start:end] = True
+        if not counts[start:end].any():
+            empty.append(spec)
+            continue
+        blocks.append((start, end))
+        weights.append(weight)
+    if empty:
+        log.info("Ignoring empty blocks %s when normalizing sampling weights.", empty)
+    probabilities = np.zeros(len(counts), dtype=np.float64)
+    if not blocks:
+        return [], probabilities
+    mass = np.asarray(weights, dtype=np.float64)
+    if not mass.any():
+        raise ValueError("At least one nonempty sampling block needs positive weight.")
+    for (start, end), probability in zip(blocks, mass / mass.sum(), strict=True):
+        sizes_in_block = counts[start:end]
+        probabilities[start:end] = sizes_in_block / sizes_in_block.sum() * probability
+    return blocks, probabilities
 
 
 def uniform_sampling_weights(batch_nframes: Sequence[float] | np.ndarray) -> np.ndarray:
@@ -97,6 +140,11 @@ def system_probabilities(
     if nsystems == 0:
         raise ValueError("No systems provided.")
     if sys_probs is not None:
+        if len(sys_probs) != nsystems:
+            raise ValueError(
+                f"Expected one sys_probs entry per retained system ({nsystems}), "
+                f"got {len(sys_probs)}."
+            )
         return process_sys_probs(sys_probs, nbatches)
     if auto_prob == "prob_uniform":
         sizes = (
@@ -106,11 +154,8 @@ def system_probabilities(
         )
         weights = uniform_sampling_weights(sizes)
         return group_probabilities(weights, [None] * nsystems)
-    if auto_prob == "prob_sys_size":
-        auto_prob = f"prob_sys_size;0:{nsystems}:1.0"
-    if not auto_prob.startswith("prob_sys_size;"):
-        raise RuntimeError(f"Unknown auto prob style: {auto_prob}")
-    return prob_sys_size_ext(auto_prob, nsystems, nbatches)
+    _, probabilities = block_probabilities(auto_prob, nbatches)
+    return probabilities
 
 
 def group_probabilities(
@@ -140,6 +185,8 @@ def group_probabilities(
 
 def data_child_seeds(seed: int | None, count: int) -> list[int]:
     """Derive independent selection streams for nodes in a dataset hierarchy."""
+    if not count:
+        return []
     if seed is None:
         seed = int(dp_random.choice(2**32))
     return [
@@ -172,27 +219,15 @@ def frames_per_test_chunk(
 
 
 def compute_total_numb_batch(
-    numb_batches: Iterable[int],
+    numb_batches: Sequence[float] | np.ndarray,
     sampler_weights: np.ndarray,
 ) -> int:
-    """Compute total number of batches considering sampler weights.
+    """Compute the draw count needed to cover every sampled system in expectation.
 
-    Parameters
-    ----------
-    numb_batches : Iterable[int]
-        Number of batches for each data system.
-    sampler_weights : np.ndarray
-        Sampling weights for each data system.
-
-    Returns
-    -------
-    int
-        Total number of batches.
-
-    Raises
-    ------
-    ValueError
-        If input validation fails.
+    Normalize the weights to probabilities p and return
+    ``ceil(max(numb_batches[i] / p[i]))`` over positive probabilities.
+    Training epochs use the possibly fractional workload per rank. A reader
+    pass counts actual local draws, including copies and short batches.
     """
     weights = np.asarray(sampler_weights, dtype=np.float64)
     if weights.ndim != 1:

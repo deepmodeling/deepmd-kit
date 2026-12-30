@@ -69,6 +69,9 @@ def _cell_force_virial(
         (N, 3) node positions.
     n_node
         (nf,) per-frame node counts.
+    n_local
+        Owned prefix lengths with shape (nf,). If omitted, all valid nodes
+        are owned.
     node_mask
         (N,) mask of nodes included in the reciprocal sum, or ``None``
         when all owned nodes participate.
@@ -110,6 +113,15 @@ def _cell_force_virial(
     return force, atom_virial, virial
 
 
+def _leaf_names(
+    topology: PairGraph | KGrid | MeshGrid, compute_virial: bool
+) -> tuple[str, ...]:
+    """Select the geometry fields in their declared differentiation order."""
+    if compute_virial:
+        return topology.LEAVES
+    return tuple(name for name in topology.LEAVES if name != "strain")
+
+
 def topology_force_virial(
     topologies: Sequence[PairGraph | KGrid | MeshGrid],
     g_leaves: Sequence[torch.Tensor],
@@ -125,11 +137,18 @@ def topology_force_virial(
     virial: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Accumulate topology pullbacks in leaf order, optionally onto local forces."""
+    fields = [_leaf_names(topology, compute_virial) for topology in topologies]
+    expected = sum(len(names) for names in fields)
+    if len(g_leaves) != expected:
+        raise ValueError(
+            f"Expected {expected} topology gradients, got {len(g_leaves)}."
+        )
     gradients = iter(g_leaves)
-    for topology in topologies:
+    for topology, names in zip(topologies, fields, strict=True):
+        grad = {name: next(gradients) for name in names}
         if isinstance(topology, PairGraph):
             leaf_force, leaf_atom_virial, leaf_virial = pair_force_virial(
-                next(gradients),
+                grad["vec"],
                 topology.vec,
                 topology.index,
                 topology.mask,
@@ -139,8 +158,8 @@ def topology_force_virial(
             )
         else:
             leaf_force, leaf_atom_virial, leaf_virial = _cell_force_virial(
-                next(gradients),
-                next(gradients) if compute_virial else None,
+                grad["coord"],
+                grad.get("strain"),
                 topology.coord,
                 n_node,
                 n_local,
@@ -180,7 +199,6 @@ def active_topology_leaves(
     leaves = tuple(
         getattr(topology, name)
         for topology in active
-        for name in topology.LEAVES
-        if compute_virial or name != "strain"
+        for name in _leaf_names(topology, compute_virial)
     )
     return active, leaves

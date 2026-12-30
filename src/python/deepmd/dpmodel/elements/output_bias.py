@@ -8,6 +8,7 @@ Other outputs remain eligible for statistical calibration.
 
 from collections.abc import (
     Iterable,
+    Sequence,
 )
 from typing import (
     Any,
@@ -15,6 +16,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.dpmodel.array_api import (
+    Array,
+)
 from deepmd.dpmodel.charge_state import (
     validate_charge_state,
 )
@@ -22,21 +26,18 @@ from deepmd.dpmodel.elements.type_map import (
     type_indices,
 )
 
-#: Key of the canonical form that holds, per type, the magnitude of the spin
-#: moment of the isolated atom the preset values belong to. The leading ``@``
-#: keeps it apart from every output name, by which the outputs are addressed.
-#: Its value has one entry per type like that of an output, so the per-type
-#: transformations of the canonical form carry it along.
+# Each key has one entry per type. Outputs use nested lists, spin moments
+# use scalars, and charge and spin multiplicity form a two-value list.
+CanonicalBias = dict[str, Sequence[list[Any] | float | None]]
+
 REFERENCE_SPIN_KEY = "@spin"
-
-#: Key of the canonical form that holds, per type, the charge and spin
-#: multiplicity of the isolated atom the preset values belong to, as
-#: ``[charge, multiplicity]``. It carries the atom-level condition of a table
-#: computed from one electronic state of every element, such as neutral
-#: ground-state atoms.
 REFERENCE_CHARGE_SPIN_KEY = "@charge_spin"
-
 _REFERENCE_KEYS = (REFERENCE_SPIN_KEY, REFERENCE_CHARGE_SPIN_KEY)
+
+
+def add_type_bias(value: Array, atype: Array, bias: Array, std: Array) -> Array:
+    """Shift each atomic output by the bias of its type without rescaling it."""
+    return value + bias[atype]
 
 
 def _split_entry(key: str, entry: Any) -> tuple[Any, float | None, list[float] | None]:
@@ -83,12 +84,6 @@ def _split_entry(key: str, entry: Any) -> tuple[Any, float | None, list[float] |
             f"preset_out_bias['{key}'] entry {entry!r} names only one of "
             "'charge' and 'multiplicity'"
         )
-    if isinstance(charge, bool) or isinstance(multiplicity, bool):
-        raise ValueError(
-            f"preset_out_bias['{key}'] entry {entry!r} names the charge and "
-            f"multiplicity {charge!r}, {multiplicity!r}; both are integers, not "
-            "booleans"
-        )
     condition = (
         None if charge is None else validate_charge_state([charge, multiplicity])
     )
@@ -114,7 +109,7 @@ def _check_moment(moment: Any) -> float | None:
 def canonical_bias(
     preset_out_bias: dict[str, Any] | None,
     type_map: list[str],
-) -> dict[str, list[list | None]] | None:
+) -> CanonicalBias | None:
     """Normalize the ``preset_out_bias`` model option into per-type entries.
 
     Parameters
@@ -135,7 +130,7 @@ def canonical_bias(
 
     Returns
     -------
-    dict[str, list[list | None]] or None
+    CanonicalBias or None
         For every output, one entry per type of ``type_map``: None for a type
         without preset, otherwise the preset as a nested list of floats with
         at least one dimension. When an entry names a spin moment, the key
@@ -154,7 +149,7 @@ def canonical_bias(
     """
     if preset_out_bias is None:
         return None
-    normalized = {}
+    normalized: CanonicalBias = {}
     moments = [
         _check_moment(moment)
         for moment in preset_out_bias.get(REFERENCE_SPIN_KEY, [None] * len(type_map))
@@ -210,6 +205,11 @@ def canonical_bias(
             if entry is None:
                 values.append(None)
                 continue
+            if any(
+                isinstance(v, (bool, np.bool_))
+                for v in np.asarray(entry, dtype=object).flat
+            ):
+                raise ValueError(f"Boolean preset value {entry!r} for output {key!r}.")
             try:
                 value = np.atleast_1d(np.array(entry, dtype=np.float64))
             except (TypeError, ValueError) as err:
@@ -233,9 +233,9 @@ def canonical_bias(
 
 
 def remap_preset_out_bias(
-    preset_out_bias: dict[str, list[list | None]] | None,
+    preset_out_bias: CanonicalBias | None,
     remap_index: list[int],
-) -> dict[str, list[list | None]] | None:
+) -> CanonicalBias | None:
     """Reorder the per-type entries of a normalized preset bias onto a new type map.
 
     Parameters
@@ -245,11 +245,11 @@ def remap_preset_out_bias(
     remap_index
         For every new type, the index of the type in the old type map, or a
         negative index for a type absent from the old type map, as returned by
-        :func:`deepmd.dpmodel.elements.type_map.get_index_between_two_maps`.
+        :func:`deepmd.dpmodel.elements.type_map.type_indices`.
 
     Returns
     -------
-    dict[str, list[list | None]] or None
+    CanonicalBias or None
         The preset bias on the new type map; a new type is unassigned.
     """
     if preset_out_bias is None:
@@ -262,7 +262,7 @@ def remap_preset_out_bias(
 
 def project_preset_out_bias(
     preset: dict[str, Any] | None, source: list[str], target: list[str]
-) -> dict[str, list[list | None]] | None:
+) -> CanonicalBias | None:
     """Map an external preset to a component's element or site order.
 
     Positional values and reference conditions belong to the source map.
@@ -275,7 +275,7 @@ def project_preset_out_bias(
 
 
 def check_preset_out_bias(
-    preset_out_bias: dict[str, list[list | None]] | None,
+    preset_out_bias: CanonicalBias | None,
     keys: list[str],
     distinguish_types: bool | None = None,
 ) -> None:
@@ -315,30 +315,15 @@ def check_preset_out_bias(
         )
 
 
-def preset_assigns(
-    preset_out_bias: dict[str, list[list | None]] | None, key: str
-) -> bool:
-    """Whether the normalized preset fixes the bias of the output ``key`` for at least one type.
-
-    Parameters
-    ----------
-    preset_out_bias
-        Normalized preset bias, or None.
-    key
-        Output name.
-
-    Returns
-    -------
-    bool
-        True if at least one type of the output has a preset entry.
-    """
+def preset_assigns(preset_out_bias: CanonicalBias | None, key: str) -> bool:
+    """Return whether any atom type has a preset value for this output."""
     entries = (preset_out_bias or {}).get(key)
     return entries is not None and any(entry is not None for entry in entries)
 
 
 def make_preset_out_bias(
     ntypes: int,
-    ibias: list[list | np.ndarray | None] | np.ndarray,
+    ibias: Sequence[list | np.ndarray | float | None] | np.ndarray,
 ) -> np.ndarray | None:
     """Assemble the preset bias of one output into a per-type array.
 
@@ -348,8 +333,8 @@ def make_preset_out_bias(
         The number of atom types.
     ibias
         One entry per type: None for a type without preset, otherwise a nested
-        list or array of the output shape. An already assembled array of shape
-        (ntypes, ...) whose unassigned rows hold NaN is returned unchanged.
+        list or array of the output shape. For an assembled array with shape
+        (ntypes, ...), the values and locations of NaNs are preserved.
 
     Returns
     -------
@@ -363,7 +348,7 @@ def make_preset_out_bias(
         If ``ibias`` does not have one entry per type.
     """
     if len(ibias) != ntypes:
-        raise ValueError("the length of preset bias list should be ntypes")
+        raise ValueError(f"Expected {ntypes} preset bias entries, got {len(ibias)}.")
     first = next((entry for entry in ibias if entry is not None), None)
     if first is None:
         return None
@@ -372,7 +357,7 @@ def make_preset_out_bias(
 
 
 def preset_out_bias_rows(
-    preset_out_bias: dict[str, list[list | None]],
+    preset_out_bias: CanonicalBias,
     type_map: list[str],
     observed_types: list[str],
     stored_bias: np.ndarray,
@@ -436,9 +421,8 @@ def preset_out_bias_rows(
         missing = [type_map[ii] for ii in required if unassigned[ii]]
         if missing:
             raise ValueError(
-                f"preset_out_bias['{key}'] does not assign the elements {missing} "
-                "that occur in the data; an assigned output needs a preset for "
-                "every element in the data"
+                f"preset_out_bias[{key!r}] is missing values for observed, "
+                f"non-excluded elements {missing}."
             )
         fill = stored_bias[idx, :, :size] if keep_unassigned else np.zeros_like(preset)
         rows[key] = np.where(unassigned[:, None], fill, preset)
@@ -446,7 +430,7 @@ def preset_out_bias_rows(
 
 
 def recover_nonfinite_preset_bias(
-    preset_out_bias: dict[str, list[list | None]],
+    preset_out_bias: CanonicalBias,
     type_map: list[str],
     stored_bias: np.ndarray,
     keys: list[str],

@@ -2,22 +2,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Generate the compressed CUDA fixture for LAMMPS ``dpa4spin/kk``.
 
-The Kokkos adapter requires the compact canonical graph ABI, which is only
-available for a compressed float32 DPA4C model with a fused fitting network.
-Keep this archive separate from the float64 CPU graph fixture. Both carry
-native spin and no frame, atomic, or charge/spin conditioning parameters.
-
-Run with a CUDA-enabled DeePMD build and a visible GPU. A CPU-only invocation
-fails rather than silently exporting an archive the Kokkos adapter cannot use.
+The Kokkos adapter requires the compact canonical graph ABI. This fixture
+exercises the fused evaluator with a compressed float32 DPA4C model.
+Run it with a CUDA-enabled build and a visible GPU.
 """
 
 from __future__ import (
     annotations,
 )
-
-import copy
-import json
-import zipfile
 
 from ...models.dpa4c import (
     native_spin_config,
@@ -29,12 +21,6 @@ from ...paths import (
 from .gen_common import (
     prepare_runtime,
 )
-
-CFG = native_spin_config()
-CFG["descriptor"]["precision"] = "float32"
-CFG["fitting_net"]["precision"] = "float32"
-# The fused fitting kernel does not support per-layer residual timesteps.
-CFG["fitting_net"]["resnet_dt"] = False
 
 
 def _build_model_data() -> dict:
@@ -48,7 +34,10 @@ def _build_model_data() -> dict:
 
     # Jitter before compression so the tabulated snapshot retains the live
     # native-spin branch, including its derivative at exactly zero spin.
-    model_dict = native_spin_weights(CFG)
+    config = native_spin_config()
+    config["descriptor"]["precision"] = "float32"
+    config["fitting_net"].update(precision="float32", resnet_dt=False)
+    model_dict = native_spin_weights(config)
     model = BaseModel.deserialize(model_dict).to("cpu").eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     route = resolve_canonical_lower(model)
@@ -59,14 +48,17 @@ def _build_model_data() -> dict:
         )
     return {
         "model": model.serialize(),
-        "model_def_script": copy.deepcopy(CFG),
+        "model_def_script": config,
     }
 
 
 def _check_metadata(path: str) -> None:
     """Reject an archive that would exercise a different deployment route."""
-    with zipfile.ZipFile(path) as zf:
-        metadata = json.loads(zf.read("model/extra/metadata.json"))
+    from deepmd.execution.programs.archive import (
+        read_archive,
+    )
+
+    metadata = read_archive(path).metadata
     expected = {
         "type_map": ["Ni", "O"],
         "spin_scheme": "native",
@@ -84,7 +76,6 @@ def _check_metadata(path: str) -> None:
         assert metadata.get(key) == value, (key, metadata.get(key), value)
     for key in ("energy", "force", "force_mag", "virial", "atom_virial"):
         assert key in metadata["output_keys"], key
-    print(json.dumps({key: metadata[key] for key in expected}, indent=2))  # noqa: T201
 
 
 def main() -> None:

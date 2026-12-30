@@ -6,6 +6,12 @@ from __future__ import (
 )
 
 import itertools
+from abc import (
+    abstractmethod,
+)
+from contextlib import (
+    nullcontext,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -21,18 +27,26 @@ from deepmd.dpmodel.array_api import (
     to_numpy_array,
     xp_add_at,
     xp_index_iota,
+    xp_take_along_axis,
     xp_take_rows,
 )
 from deepmd.dpmodel.binding import (
     layers,
-    parameter_list,
     set_buffer,
+)
+from deepmd.dpmodel.compression.records import (
+    load_splines,
+    spline_variables,
 )
 from deepmd.dpmodel.compression.tables import (
     build_tables,
 )
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
+)
+from deepmd.dpmodel.elements.type_map import (
+    map_pair_exclude_types,
+    type_indices,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
@@ -54,18 +68,20 @@ from deepmd.dpmodel.nn.seed import (
 )
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.stats.env_mat import (
-    EnvMatStatSe,
+    compute_env_stats,
 )
 
 from .base_descriptor import (
     BaseDescriptor,
 )
 from .descriptor import (
+    DescriptorBlock,
     neighbor_capacity,
 )
 
@@ -84,51 +100,208 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.update_sel import (
         UpdateSel,
     )
-
-    from .se_t_tebd import (
-        DescrptBlockSeTTebd,
-        DescrptSeTTebd,
+    from deepmd.dpmodel.nn.network import (
+        NetworkCollection,
     )
 
 
-def load_se_tables(descriptor: SpeciesSE | DescrptSeTTebd, variables: dict) -> None:
-    """Restore the frozen spline coefficients and bounds in network order."""
-    descriptor.compress_data = parameter_list(
-        descriptor, variables["compress_data"], trainable=False
-    )
-    descriptor.compress_info = parameter_list(
-        descriptor, variables["compress_info"], trainable=False
-    )
-    descriptor.compress = True
+class TypeEmbeddingBlock(DescriptorBlock):
+    """Shared scalar and type networks of attention and three-body blocks."""
+
+    _pair_exclude_mask_cls = PairExcludeMask
+    _table_context = staticmethod(nullcontext)
+
+    def _init_environment(
+        self,
+        exclude_types: list[tuple[int, int]],
+        type_width: int,
+        seed: int | list[int] | None,
+        trainable: bool,
+    ) -> None:
+        """Prepare shared neighbor masks, embedding networks and normalization."""
+        mode = self.tebd_input_mode
+        if mode not in ("concat", "strip"):
+            raise ValueError(
+                f"tebd_input_mode must be 'concat' or 'strip', got {mode!r}."
+            )
+        network = layers(self)
+
+        def embedding(width: int, index: int) -> NetworkCollection:
+            return network.NetworkCollection(
+                ndim=0,
+                ntypes=self.ntypes,
+                network_type="embedding_network",
+                networks=[
+                    network.EmbeddingNet(
+                        width,
+                        self.neuron,
+                        self.activation_function,
+                        self.resnet_dt,
+                        self.precision,
+                        seed=child_seed(seed, index),
+                        trainable=trainable,
+                    )
+                ],
+            )
+
+        self.emask = self._pair_exclude_mask_cls(self.ntypes, exclude_types)
+        self.embeddings = embedding(1 + type_width if mode == "concat" else 1, 0)
+        self.embeddings_strip = embedding(type_width, 1) if mode == "strip" else None
+        self.env_mat = EnvMat(self.rcut, self.rcut_smth, protection=self.env_protection)
+        shape = (self.ntypes, self.nnei, 4)
+        dtype = PRECISION_DICT[self.precision]
+        self.set_stat_mean_and_stddev(
+            np.zeros(shape, dtype=dtype), np.ones(shape, dtype=dtype)
+        )
+
+    def _slot_type_inputs(
+        self,
+        nlist: Array,
+        valid: Array,
+        atype_ext: Array,
+        atype_embd_ext: Array | None,
+    ) -> Array:
+        """Gather the type inputs of mixed slots without borrowing a real atom.
+
+        For concat mode the padding embedding is the zero vector. In strip
+        mode the index -1 selects that same row before the type network.
+        The returned shape is (nf * nloc, nnei) with a final tebd_dim axis
+        for the embeddings.
+        """
+        xp = array_api_compat.array_namespace(nlist, atype_ext)
+        nf, nloc, nnei = nlist.shape
+        # Gather within each frame so the same indexing also covers nall == nloc.
+        indices = xp.reshape(
+            xp.where(valid, nlist, xp.zeros_like(nlist)), (nf, nloc * nnei)
+        )
+        mask = xp.reshape(valid, (nf * nloc, nnei))
+        if self.tebd_input_mode == "strip":
+            types = xp_take_along_axis(atype_ext, indices, axis=1)
+            types = xp.reshape(types, mask.shape)
+            return xp.where(mask, types, xp.full_like(types, -1))
+
+        assert atype_embd_ext is not None
+        index = xp.broadcast_to(indices[..., None], (nf, nloc * nnei, self.tebd_dim))
+        values = xp_take_along_axis(atype_embd_ext, index, axis=1)
+        values = xp.reshape(values, (nf * nloc, nnei, self.tebd_dim))
+        return xp.where(mask[..., None], values, xp.zeros_like(values))
+
+    def get_sel(self) -> list[int]:
+        """Return the capacities whose sum limits the mixed neighborhood."""
+        return self.sel
+
+    def get_ntypes(self) -> int:
+        return self.ntypes
+
+    def get_rcut(self) -> float:
+        return self.rcut
+
+    def get_rcut_smth(self) -> float:
+        return self.rcut_smth
+
+    def get_env_protection(self) -> float:
+        return self.env_protection
+
+    def get_dim_emb(self) -> int:
+        """Return the width of the scalar embedding network."""
+        return self.neuron[-1]
+
+    def get_dim_out(self) -> int:
+        return self.dim_out
+
+    @property
+    def dim_in(self) -> int:
+        """Return the number of type embedding channels per atom."""
+        return self.tebd_dim
+
+    @property
+    def dim_emb(self) -> int:
+        return self.get_dim_emb()
+
+    def mixed_types(self) -> bool:
+        """All atom types share one neighbor list."""
+        return True
+
+    def has_message_passing(self) -> bool:
+        """Embedding each center requires only its own neighborhood."""
+        return False
+
+    def need_sorted_nlist_for_lower(self) -> bool:
+        """Explicit slots retain their original ranks."""
+        return False
+
+    def compute_input_stats(
+        self,
+        merged: Callable[[], list[dict]] | list[dict],
+        path: DPPath | None = None,
+    ) -> None:
+        """Count vacant and excluded slots in the environment statistics."""
+        compute_env_stats(self, merged, path)
+
+    @abstractmethod
+    def strip_type_table(self, type_embedding: Array) -> Array:
+        """Return type gates in the order used by this block's embedding."""
+
+    def embedding_variables(self) -> dict:
+        """Record the scalar and optional type networks with their input statistics."""
+        data = {
+            "embeddings": self.embeddings.serialize(),
+            "@variables": {
+                "davg": to_numpy_array(self.mean),
+                "dstd": to_numpy_array(self.stddev),
+            },
+        }
+        if self.embeddings_strip is not None:
+            data["embeddings_strip"] = self.embeddings_strip.serialize()
+        return data
+
+    @staticmethod
+    def pop_embedding_variables(data: dict) -> tuple[dict, dict, dict | None]:
+        """Separate the block's state from its constructor arguments."""
+        data.pop("env_mat")
+        return (
+            data.pop("@variables"),
+            data.pop("embeddings"),
+            data.pop("embeddings_strip", None),
+        )
+
+    def _restore_embeddings(
+        self, variables: dict, embeddings: dict, embeddings_strip: dict | None
+    ) -> None:
+        """Restore statistics and networks in the declared type embedding mode."""
+        self.set_stat_mean_and_stddev(variables["davg"], variables["dstd"])
+        collection = layers(self).NetworkCollection
+        self.embeddings = collection.deserialize(embeddings)
+        if self.tebd_input_mode == "strip":
+            if embeddings_strip is None:
+                raise ValueError("Missing type embedding network for strip mode.")
+            self.embeddings_strip = collection.deserialize(embeddings_strip)
 
 
-def se_tables(descriptor: SpeciesSE | DescrptSeTTebd) -> dict:
-    """Return the spline arrays of a portable SE record."""
-    return {
-        "compress_data": [to_numpy_array(d) for d in descriptor.compress_data],
-        "compress_info": [to_numpy_array(i) for i in descriptor.compress_info],
-    }
+def refresh_type_table(descriptor: Any, block: TypeEmbeddingBlock) -> None:
+    """Rebuild frozen gates after the descriptor changes its type embedding."""
+    if descriptor.compress:
+        with block._table_context():
+            gates = block.strip_type_table(descriptor.type_embedding())
+        set_buffer(descriptor, "type_embd_data", gates)
 
 
-def compute_se_stats(
-    descriptor: SpeciesSE | DescrptBlockSeTTebd,
-    merged: Callable[[], list[dict]] | list[dict],
-    path: DPPath | None,
+def remap_type_embedding(
+    descriptor: Any,
+    type_map: list[str],
+    block: TypeEmbeddingBlock,
+    source: BaseDescriptor | None,
 ) -> None:
-    """Normalize each element and slot in the descriptor's working precision."""
-    env_mat_stat = EnvMatStatSe(descriptor)
-    if path is not None:
-        path = path / env_mat_stat.get_hash()
-    env_mat_stat.load_or_compute_stats(merged, path)
-    descriptor.stats = env_mat_stat.stats
-    mean, stddev = env_mat_stat()
-    offset, scale = descriptor.get_stat_mean_and_stddev()
-    xp = array_api_compat.array_namespace(scale)
-    device = array_api_compat.device(scale)
-    if not descriptor.set_davg_zero:
-        offset = xp.asarray(mean, dtype=offset.dtype, copy=True, device=device)
-    scale = xp.asarray(stddev, dtype=scale.dtype, copy=True, device=device)
-    descriptor.set_stat_mean_and_stddev(offset, scale)
+    """Remap an embedding, its environment statistics and any frozen type gates."""
+    descriptor.validate_type_map(type_map, source)
+    source_block = source._environment_blocks()[0] if source is not None else None
+    indices = type_indices(descriptor.type_map, type_map)
+    descriptor.type_embedding.change_type_map(type_map)
+    descriptor.type_map = type_map
+    block.remap_types(
+        indices, map_pair_exclude_types(block.exclude_types, indices), source_block
+    )
+    refresh_type_table(descriptor, block)
 
 
 class SpeciesSE(BaseDescriptor):
@@ -171,8 +344,7 @@ class SpeciesSE(BaseDescriptor):
         self.precision = precision
         self.type_map = type_map
         self.compress = False
-        self.exclude_types = exclude_types
-        self.emask = self._pair_exclude_mask_cls(self.ntypes, self.exclude_types)
+        self.emask = self._pair_exclude_mask_cls(self.ntypes, exclude_types)
 
         # The seed enumerates the Cartesian product with the last species
         # varying fastest. NetworkCollection stores the first species fastest.
@@ -197,15 +369,17 @@ class SpeciesSE(BaseDescriptor):
         self.set_stat_mean_and_stddev(
             np.zeros(shape, dtype=dtype), np.ones(shape, dtype=dtype)
         )
-        self.orig_sel = sel
         self.sel_cumsum = [0, *np.cumsum(sel).tolist()]
-        self.ndescrpt = self.nnei * components
+
+    @property
+    def exclude_types(self) -> list[tuple[int, int]]:
+        """Return exclusions in the order used by the portable record."""
+        return self.emask.ordered_pairs
 
     def reinit_exclude(
         self, exclude_types: list[list[int]] | list[tuple[int, int]] = []
     ) -> None:
-        self.exclude_types = exclude_types
-        self.emask.reinit(self.ntypes, self.exclude_types)
+        self.emask.reinit(self.ntypes, exclude_types)
 
     def __setitem__(self, key: str, value: Array) -> None:
         if key in ("avg", "data_avg", "davg"):
@@ -252,10 +426,6 @@ class SpeciesSE(BaseDescriptor):
         """SE features depend only on the immediate neighborhood."""
         return False
 
-    def has_message_passing_across_ranks(self) -> bool:
-        """No layer exchanges node embeddings across ranks."""
-        return False
-
     def need_sorted_nlist_for_lower(self) -> bool:
         """External rows need no distance ordering before species selection."""
         return False
@@ -264,11 +434,9 @@ class SpeciesSE(BaseDescriptor):
         """Return the distance offset in the reciprocal radial feature."""
         return self.env_protection
 
-    def share_params(
-        self, base_class: Any, shared_level: int, resume: bool = False
-    ) -> NoReturn:
-        """Parameter sharing requires a trainable backend."""
-        raise NotImplementedError
+    def get_dim_emb(self) -> int:
+        """Return the number of channels in each species embedding."""
+        return self.neuron[-1]
 
     def get_ntypes(self) -> int:
         """Return the number of species."""
@@ -284,7 +452,7 @@ class SpeciesSE(BaseDescriptor):
         path: DPPath | None = None,
     ) -> None:
         """Estimate per-species environment statistics from samples or a cache."""
-        compute_se_stats(self, merged, path)
+        compute_env_stats(self, merged, path)
 
     def set_stat_mean_and_stddev(self, mean: Array, stddev: Array) -> None:
         """Set the per-species normalization for all occupied and vacant slots."""
@@ -295,13 +463,21 @@ class SpeciesSE(BaseDescriptor):
         """Return the slot offsets and scales."""
         return self.davg, self.dstd
 
-    def change_type_map(
-        self, type_map: list[str], model_with_new_type_stat: Any = None
+    def _environment_blocks(self) -> tuple[SpeciesSE]:
+        return (self,)
+
+    def validate_type_map(
+        self, type_map: list[str], model_with_new_type_stat: Any | None = None
     ) -> NoReturn:
         """Species-indexed networks require their original element order."""
         raise NotImplementedError(
             f"{type(self).__name__} does not support changing the type map."
         )
+
+    def change_type_map(
+        self, type_map: list[str], model_with_new_type_stat: Any = None
+    ) -> NoReturn:
+        self.validate_type_map(type_map)
 
     def _serialize(self, kind: str, **options: Any) -> dict:
         """Record the species networks and slot statistics in type order."""
@@ -319,7 +495,7 @@ class SpeciesSE(BaseDescriptor):
             "env_protection": self.env_protection,
             "set_davg_zero": self.set_davg_zero,
             "activation_function": self.activation_function,
-            "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+            "precision": precision_name(self.precision),
             "env_mat": self.env_mat.serialize(),
             "embeddings": self.embeddings.serialize(),
             "@variables": {
@@ -330,7 +506,7 @@ class SpeciesSE(BaseDescriptor):
             **options,
         }
         if self.compress:
-            data["compress"] = {"@variables": se_tables(self)}
+            data["compress"] = {"@variables": spline_variables(self)}
         return data
 
     @classmethod
@@ -348,7 +524,8 @@ class SpeciesSE(BaseDescriptor):
         obj.set_stat_mean_and_stddev(variables["davg"], variables["dstd"])
         obj.embeddings = layers(cls).NetworkCollection.deserialize(embeddings)
         if compress is not None:
-            load_se_tables(obj, compress["@variables"])
+            load_splines(obj, compress["@variables"])
+            obj.compress = True
         return obj
 
     @classmethod
@@ -363,6 +540,11 @@ class RadialEmbeddingSE(SpeciesSE):
 
     type_one_side: bool
 
+    def validate_compression(self) -> None:
+        """Check the tabulation prerequisites without binding weights."""
+        if self.compress:
+            raise ValueError("Compression is already enabled.")
+
     def enable_compression(
         self,
         min_nbor_dist: float,
@@ -372,8 +554,7 @@ class RadialEmbeddingSE(SpeciesSE):
         check_frequency: int = -1,
     ) -> None:
         """Tabulate the scalar network for each species or ordered species pair."""
-        if self.compress:
-            raise ValueError("Compression is already enabled.")
+        self.validate_compression()
         self.compress_data, self.compress_info = build_tables(
             self,
             min_nbor_dist,
@@ -474,7 +655,7 @@ def se_embedding(
 
     # Tables follow NetworkCollection order, with the first species varying
     # fastest. A fully excluded network can have an empty table in a record.
-    index = descriptor.embeddings._convert_key(key)
+    index = descriptor.embeddings.slot_index(key)
     table = descriptor.compress_data[index]
     xp = array_api_compat.array_namespace(inputs)
     shape = (*inputs.shape[:-1], descriptor.neuron[-1])
@@ -510,9 +691,10 @@ def _embed(
         size = ntypes * width
         inputs = xp.concat((xp.reshape(slots, (size, 1)), radial), axis=0)
         values = se_embedding(descriptor, (species,), inputs)
-        return xp.reshape(values[:size, :], (ntypes, width, ng)), values[
-            size : values.shape[0], :
-        ]
+        # The explicit stop keeps the data-dependent edge count in the
+        # slice bounds used by the graph compiler.
+        real = values[size : values.shape[0], :]
+        return xp.reshape(values[:size, :], (ntypes, width, ng)), real
 
     # A fixed edge axis keeps center selection independent of device-side
     # counts. Each vacant block needs only its own center network.
@@ -527,9 +709,8 @@ def _embed(
         inputs = xp.concat((slots[ti, :, :], radial), axis=0)
         values = se_embedding(descriptor, (ti, species), inputs)
         vacant.append(values[:width, :])
-        real = xp.where(
-            (centers == ti)[:, None], values[width : values.shape[0], :], real
-        )
+        occupied = values[width : values.shape[0], :]
+        real = xp.where((centers == ti)[:, None], occupied, real)
     return xp.stack(vacant, axis=0), real
 
 

@@ -49,17 +49,42 @@ def build_angular_basis(direction: Array, lmax: int) -> Array:
     ValueError
         If ``lmax`` is outside the supported range.
     """
+    xp = array_api_compat.array_namespace(direction)
+    return xp.concat(harmonic_blocks(direction, lmin=0, lmax=lmax), axis=-1)
+
+
+def harmonic_blocks(direction: Array, *, lmin: int, lmax: int) -> list[Array]:
+    """Evaluate real solid harmonics over a contiguous range of degrees.
+
+    Parameters
+    ----------
+    direction
+        Cartesian vectors with shape ``(..., 3)``. The squared norm in the
+        polynomials preserves homogeneity for non-unit vectors.
+    lmin, lmax
+        First and last degrees, inclusive, between zero and four.
+
+    Returns
+    -------
+    list[Array]
+        One block per degree in ascending order, each with shape
+        ``(..., 2 * degree + 1)``.
+    """
     if lmax < 0 or lmax > MAX_ANGULAR_DEGREE:
         raise ValueError(
             f"`lmax` must be between 0 and {MAX_ANGULAR_DEGREE}, got {lmax}"
         )
+    if not 0 <= lmin <= lmax:
+        raise ValueError(f"`lmin` must be between 0 and {lmax}, got {lmin}")
     xp = array_api_compat.array_namespace(direction)
-    x, y, z = direction[:, 0], direction[:, 1], direction[:, 2]
+    x, y, z = direction[..., 0], direction[..., 1], direction[..., 2]
     squared_norm = x * x + y * y + z * z
-    blocks = [xp.ones_like(x)[:, None]]
-    if lmax >= 1:
+    blocks = []
+    if lmin == 0:
+        blocks.append(xp.ones_like(x)[..., None])
+    if lmin <= 1 <= lmax:
         blocks.append(xp.stack([x, y, z], axis=-1))
-    if lmax >= 2:
+    if lmin <= 2 <= lmax:
         sqrt_three = math.sqrt(3.0)
         blocks.append(
             xp.stack(
@@ -73,7 +98,7 @@ def build_angular_basis(direction: Array, lmax: int) -> Array:
                 axis=-1,
             )
         )
-    if lmax >= 3:
+    if lmin <= 3 <= lmax:
         blocks.append(
             xp.stack(
                 [
@@ -88,7 +113,7 @@ def build_angular_basis(direction: Array, lmax: int) -> Array:
                 axis=-1,
             )
         )
-    if lmax >= 4:
+    if lmin <= 4 <= lmax:
         z_squared = z * z
         x2_minus_y2 = x * x - y * y
         blocks.append(
@@ -123,7 +148,7 @@ def build_angular_basis(direction: Array, lmax: int) -> Array:
                 axis=-1,
             )
         )
-    return xp.concat(blocks, axis=-1)
+    return blocks
 
 
 def packed_l2_to_stf(packed: Array) -> Array:

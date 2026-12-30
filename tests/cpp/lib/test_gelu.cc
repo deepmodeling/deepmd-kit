@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <gtest/gtest.h>
 
-#include <iostream>
+#include <vector>
 
-#include "device.h"
+#include "components.h"
+#include "device_buffer.h"
 #include "gelu.h"
-#include "utilities.h"
 
 class TestGelu : public ::testing::Test {
  protected:
@@ -106,107 +106,49 @@ class TestGelu : public ::testing::Test {
 
   const int nloc = xx.size();
 
-  void SetUp() override {}
-  void TearDown() override {}
+  std::vector<double> dy, dy2;
+
+  void SetUp() override {
+    constexpr double first[] = {1., -0.5, 0.75, -1.};
+    constexpr double second[] = {1., 0.5, -0.25, 1., -0.75, 0.25};
+    for (int i = 0; i < nloc; ++i) {
+      dy.push_back(first[i % 4]);
+      dy2.push_back(second[i % 6]);
+    }
+    ASSERT_EQ(expected_gelu_grad.size(), xx.size());
+    ASSERT_EQ(expected_gelu_grad_grad.size(), xx.size());
+    for (int i = 0; i < nloc; ++i) {
+      expected_gelu_grad[i] *= dy[i];
+      expected_gelu_grad_grad[i] *= dy[i] * dy2[i];
+    }
+  }
 };
 
-TEST_F(TestGelu, gelu_cpu) {
-  std::vector<double> gelu(nloc);
-  deepmd::gelu_cpu<double>(&gelu[0], &xx[0], nloc);
-  EXPECT_EQ(gelu.size(), nloc);
-  EXPECT_EQ(gelu.size(), expected_gelu.size());
-  for (int jj = 0; jj < gelu.size(); ++jj) {
-    EXPECT_LT(fabs(gelu[jj] - expected_gelu[jj]), 1e-5);
-  }
-}
-
-TEST_F(TestGelu, gelu_grad_cpu) {
-  std::vector<double> dy(100, 1.0);
-  std::vector<double> gelu_grad(nloc);
-  deepmd::gelu_grad_cpu<double>(&gelu_grad[0], &xx[0], &dy[0], nloc);
-  EXPECT_EQ(gelu_grad.size(), nloc);
-  EXPECT_EQ(gelu_grad.size(), expected_gelu_grad.size());
-  for (int jj = 0; jj < gelu_grad.size(); ++jj) {
-    EXPECT_LT(fabs(gelu_grad[jj] - expected_gelu_grad[jj]), 1e-5);
-  }
-}
-
-TEST_F(TestGelu, gelu_grad_grad_cpu) {
-  std::vector<double> dy(100, 1.0);
-  std::vector<double> dy_2(100, 1.0);
-  std::vector<double> gelu_grad_grad(nloc);
-  deepmd::gelu_grad_grad_cpu<double>(&gelu_grad_grad[0], &xx[0], &dy[0],
-                                     &dy_2[0], nloc);
-  EXPECT_EQ(gelu_grad_grad.size(), nloc);
-  EXPECT_EQ(gelu_grad_grad.size(), expected_gelu_grad_grad.size());
-  for (int jj = 0; jj < gelu_grad_grad.size(); ++jj) {
-    EXPECT_LT(fabs(gelu_grad_grad[jj] - expected_gelu_grad_grad[jj]), 1e-5);
-  }
+TEST_F(TestGelu, cpu) {
+  std::vector<double> result(nloc);
+  deepmd::gelu_cpu(result.data(), xx.data(), nloc);
+  deepmd_test::expect_components(result, expected_gelu);
+  deepmd::gelu_grad_cpu(result.data(), xx.data(), dy.data(), nloc);
+  deepmd_test::expect_components(result, expected_gelu_grad);
+  deepmd::gelu_grad_grad_cpu(result.data(), xx.data(), dy.data(), dy2.data(),
+                             nloc);
+  deepmd_test::expect_components(result, expected_gelu_grad_grad);
 }
 
 #if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
-TEST_F(TestGelu, gelu_gpu) {
-  std::vector<double> gelu(nloc, 0.0);
-
-  double *gelu_dev = NULL, *xx_dev = NULL;
-  deepmd::malloc_device_memory_sync(gelu_dev, gelu);
-  deepmd::malloc_device_memory_sync(xx_dev, xx);
-  deepmd::gelu_gpu<double>(gelu_dev, xx_dev, nloc);
-  deepmd::memcpy_device_to_host(gelu_dev, gelu);
-  deepmd::delete_device_memory(gelu_dev);
-  deepmd::delete_device_memory(xx_dev);
-
-  EXPECT_EQ(gelu.size(), nloc);
-  EXPECT_EQ(gelu.size(), expected_gelu.size());
-  for (int jj = 0; jj < gelu.size(); ++jj) {
-    EXPECT_LT(fabs(gelu[jj] - expected_gelu[jj]), 1e-5);
-  }
+TEST_F(TestGelu, gpu) {
+  using deepmd_test::DeviceBuffer;
+  DeviceBuffer<double> input(xx), first(dy), second(dy2), output(nloc);
+  std::vector<double> result(nloc);
+  deepmd::gelu_gpu(output.data(), input.data(), nloc);
+  deepmd::memcpy_device_to_host(output.data(), result);
+  deepmd_test::expect_components(result, expected_gelu);
+  deepmd::gelu_grad_gpu(output.data(), input.data(), first.data(), nloc);
+  deepmd::memcpy_device_to_host(output.data(), result);
+  deepmd_test::expect_components(result, expected_gelu_grad);
+  deepmd::gelu_grad_grad_gpu(output.data(), input.data(), first.data(),
+                             second.data(), nloc);
+  deepmd::memcpy_device_to_host(output.data(), result);
+  deepmd_test::expect_components(result, expected_gelu_grad_grad);
 }
-
-TEST_F(TestGelu, gelu_grad_gpu) {
-  std::vector<double> dy(100, 1.0);
-  std::vector<double> gelu_grad(nloc, 0.0);
-
-  double *gelu_grad_dev = NULL, *xx_dev = NULL, *dy_dev = NULL;
-  deepmd::malloc_device_memory_sync(gelu_grad_dev, gelu_grad);
-  deepmd::malloc_device_memory_sync(xx_dev, xx);
-  deepmd::malloc_device_memory_sync(dy_dev, dy);
-  deepmd::gelu_grad_gpu<double>(gelu_grad_dev, xx_dev, dy_dev, nloc);
-  deepmd::memcpy_device_to_host(gelu_grad_dev, gelu_grad);
-  deepmd::delete_device_memory(gelu_grad_dev);
-  deepmd::delete_device_memory(xx_dev);
-  deepmd::delete_device_memory(dy_dev);
-
-  EXPECT_EQ(gelu_grad.size(), nloc);
-  EXPECT_EQ(gelu_grad.size(), expected_gelu_grad.size());
-  for (int jj = 0; jj < gelu_grad.size(); ++jj) {
-    EXPECT_LT(fabs(gelu_grad[jj] - expected_gelu_grad[jj]), 1e-5);
-  }
-}
-
-TEST_F(TestGelu, gelu_grad_grad_gpu) {
-  std::vector<double> dy(100, 1.0);
-  std::vector<double> dy_2(100, 1.0);
-  std::vector<double> gelu_grad_grad(nloc, 0.0);
-
-  double *gelu_grad_grad_dev = NULL, *xx_dev = NULL, *dy_dev = NULL,
-         *dy_2_dev = NULL;
-  deepmd::malloc_device_memory_sync(gelu_grad_grad_dev, gelu_grad_grad);
-  deepmd::malloc_device_memory_sync(xx_dev, xx);
-  deepmd::malloc_device_memory_sync(dy_dev, dy);
-  deepmd::malloc_device_memory_sync(dy_2_dev, dy_2);
-  deepmd::gelu_grad_grad_gpu<double>(gelu_grad_grad_dev, xx_dev, dy_dev,
-                                     dy_2_dev, nloc);
-  deepmd::memcpy_device_to_host(gelu_grad_grad_dev, gelu_grad_grad);
-  deepmd::delete_device_memory(gelu_grad_grad_dev);
-  deepmd::delete_device_memory(xx_dev);
-  deepmd::delete_device_memory(dy_dev);
-  deepmd::delete_device_memory(dy_2_dev);
-
-  EXPECT_EQ(gelu_grad_grad.size(), nloc);
-  EXPECT_EQ(gelu_grad_grad.size(), expected_gelu_grad_grad.size());
-  for (int jj = 0; jj < gelu_grad_grad.size(); ++jj) {
-    EXPECT_LT(fabs(gelu_grad_grad[jj] - expected_gelu_grad_grad[jj]), 1e-5);
-  }
-}
-#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
+#endif

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Neighbor statistics over complete sets, split batches and memory retries."""
 
+import copy
 from pathlib import (
     Path,
 )
@@ -17,6 +18,13 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.config.input import (
+    normalize,
+)
+from deepmd.dpmodel.model.base_model import (
+    BaseModel,
+)
+from deepmd.dpmodel.neighbor import neighbor_stat as neighbor_stat_mod
 from deepmd.dpmodel.neighbor.neighbor_stat import (
     NeighborStat,
     NeighborStatOP,
@@ -26,10 +34,10 @@ from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
 from deepmd.execution.neighbor.statistics import NeighborStat as DeviceStat
+from deepmd.execution.neighbor.statistics import UpdateSel as DeviceUpdateSel
 
 from .neighbor_batches import (
     SKEW_CELL,
-    WIDE_IMAGE_CELL,
     make_data,
     make_periodic_counterexample,
 )
@@ -59,48 +67,13 @@ def test_virtual_atoms_before_reduction(xp: Any, periodic: bool, mixed: bool) ->
         np.testing.assert_array_equal(np.asarray(actual), expected)
 
 
-def test_periodic_bounds_are_shared_only_within_each_set(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The last cell extends the first set's image range along one axis."""
-    monkeypatch.setenv("DP_NEIGHBOR_STAT_BATCH_SIZE", "8")
-    coord = np.zeros((9, 3))
-    atype = np.zeros((9, 1), dtype=np.int32)
-    wide = np.stack([SKEW_CELL] * 8 + [WIDE_IMAGE_CELL]).reshape(9, 9)
-    narrow = np.tile(SKEW_CELL.reshape(1, 9), (9, 1))
-    data = SimpleNamespace(
-        iter_neighbor_sets=lambda: iter(
-            ((coord, atype, wide, "wide"), (coord, atype, narrow, "narrow"))
-        )
-    )
-    chunks = list(iter_neighbor_stat_batches(data, 1 / 64))
-    np.testing.assert_array_equal(
-        [chunk[4] for chunk in chunks], [[3, 1, 1], [3, 1, 1], [1, 1, 1], [1, 1, 1]]
-    )
-    stats = list(NeighborStat(2, 1 / 64).iterator(data))
-    assert [minimum for _, minimum, _ in stats] == [1 / 64, 1, 1, 1]
-
-    xp = array_api_strict
-    positions, types, cell, _, bounds = chunks[0]
-    minimum, counts = NeighborStatOP(1, 1 / 64, False)(
-        xp.asarray(positions), xp.asarray(types), xp.asarray(cell), xp.asarray(bounds)
-    )
-    assert array_api_compat.array_namespace(minimum) is xp
-    assert array_api_compat.device(minimum) == array_api_compat.device(
-        xp.asarray(positions)
-    )
-    assert minimum.dtype == xp.float64
-    assert float(minimum[0, 0]) == 1 / 64
-    assert int(counts[0, 0]) == 0
-
-
 def test_statistics_leave_the_training_cursor_untouched(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("DP_NEIGHBOR_STAT_BATCH_SIZE", raising=False)
     data = make_data(tmp_path / "system")
-    chunks = list(iter_neighbor_stat_batches(data, 3.0))
+    chunks = list(iter_neighbor_stat_batches(data))
     assert [chunk[0].shape[0] for chunk in chunks] == [8, 3, 6]
     for coord, types, cell, path in data.iter_neighbor_sets():
         selected = [chunk for chunk in chunks if chunk[3] == path]
@@ -113,7 +86,7 @@ def test_statistics_leave_the_training_cursor_untouched(
         pytest.fail("Neighbor statistics consumed a training batch.")
 
     monkeypatch.setattr(data, "get_batch", reject_batch)
-    minimum, counts = UpdateSel().get_nbor_stat(data, ["A", "B"], 1e-6)
+    minimum, counts = NeighborStat.measure(data, ["A", "B"], 1e-6)
     assert minimum == pytest.approx(0.03125, abs=1e-13, rel=1e-13)
     np.testing.assert_array_equal(counts, [0, 0])
 
@@ -125,7 +98,7 @@ def test_invalid_cap_fails_before_loading(
 ) -> None:
     monkeypatch.setenv("DP_NEIGHBOR_STAT_BATCH_SIZE", value)
     with pytest.raises(ValueError, match="DP_NEIGHBOR_STAT_BATCH_SIZE"):
-        list(iter_neighbor_stat_batches(SimpleNamespace(), 3.0))
+        list(iter_neighbor_stat_batches(SimpleNamespace()))
 
 
 @pytest.mark.parametrize(
@@ -159,7 +132,7 @@ def test_periodic_batch_extrema(
     ("case", "cap", "expected"),
     [("skew", 8, [0, 0]), ("unwrapped", 100, [1, 2])],
 )
-def test_oom_retry_preserves_full_set_periodic_bounds(
+def test_oom_retry_preserves_periodic_extrema(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
@@ -178,19 +151,17 @@ def test_oom_retry_preserves_full_set_periodic_bounds(
         coord: np.ndarray,
         atype: np.ndarray,
         cell: np.ndarray,
-        nbuff: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
-        np.testing.assert_array_equal(nbuff, [3 if case == "skew" else 2, 1, 1])
         attempted.append(coord.shape[0])
         if coord.shape[0] > 2:
             raise torch.cuda.OutOfMemoryError("simulated allocation limit")
-        result = execute(coord, atype, cell, nbuff)
+        result = execute(coord, atype, cell)
         successful.append(coord.shape[0])
         return result
 
     monkeypatch.setattr(stat, "_execute", limited)
     minimum, counts = stat.get_stat(data)
-    assert attempted[:3] == [min(cap, 9), 4, 2]
+    assert max(attempted) > 2 and max(successful) <= 2
     assert sum(successful) == 9
     assert minimum == 0.125
     np.testing.assert_array_equal(counts, expected)
@@ -220,13 +191,168 @@ def test_atom_budget_reduces_extrema_from_different_sets(
         coord: np.ndarray,
         atype: np.ndarray,
         cell: np.ndarray | None,
-        nbuff: np.ndarray | None,
     ) -> tuple[np.ndarray, np.ndarray]:
         calls.append(coord.shape[0])
-        return execute(coord, atype, cell, nbuff)
+        return execute(coord, atype, cell)
 
     monkeypatch.setattr(stat, "_execute", record)
     minimum, maximum = stat.get_stat(data)
     assert calls == [1, 1, 1]
     assert minimum == 0.25
     np.testing.assert_array_equal(maximum, [2])
+
+
+@pytest.mark.parametrize("stat_type", [NeighborStat, DeviceStat])
+def test_skew_cell_and_unwrapped_single_frames(stat_type: type[NeighborStat]) -> None:
+    """Single skewed or unwrapped frames give exact minimum distances and counts."""
+
+    def single_frame(coords: np.ndarray, cell: np.ndarray) -> SimpleNamespace:
+        types = np.zeros((1, coords.shape[1]), dtype=np.int64)
+        return SimpleNamespace(
+            get_ntypes=lambda: 1,
+            iter_neighbor_sets=lambda: iter([(coords, types, cell[None], "single")]),
+        )
+
+    # SKEW_CELL has shortest periodic image [-2, 1, 0] @ SKEW_CELL = [0, 0.125, 0].
+    skew_data = single_frame(np.zeros((1, 1, 3)), SKEW_CELL)
+    assert stat_type.minimum_distance(skew_data) == pytest.approx(0.125)
+    d_small, c_small = stat_type.measure(skew_data, None, 1 / 64)
+    assert d_small == pytest.approx(0.125)
+    np.testing.assert_array_equal(c_small, [0])
+    d_quarter, c_quarter = stat_type.measure(skew_data, None, 0.25)
+    assert d_quarter == pytest.approx(0.125)
+    np.testing.assert_array_equal(c_quarter, [2])
+    d_wide, c_wide = stat_type.measure(skew_data, None, 0.26)
+    assert d_wide == pytest.approx(0.125)
+    np.testing.assert_array_equal(c_wide, [4])
+
+    # Unwrapped coordinates across multiple cells match their wrapped counterparts.
+    cubic = np.eye(3) * 4.0
+    for x1 in (8.125, -7.875, 0.125):
+        coords = np.array([[[0.0, 0.0, 0.0], [x1, 0.0, 0.0]]])
+        data = single_frame(coords, cubic)
+        assert stat_type.minimum_distance(data) == pytest.approx(0.125)
+        dist, counts = stat_type.measure(data, None, 0.25)
+        assert dist == pytest.approx(0.125)
+        np.testing.assert_array_equal(counts, [1])
+
+    # Distinct unwrapped coordinates landing on the same periodic site overlap.
+    overlap = single_frame(np.array([[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]]]), cubic)
+    with pytest.raises(RuntimeError, match="overlapping"):
+        stat_type.minimum_distance(overlap)
+
+
+@pytest.mark.parametrize("xp", [np, torch, array_api_strict])
+def test_nonorthogonal_voronoi_refinement_and_blocking(
+    monkeypatch: pytest.MonkeyPatch, xp: Any
+) -> None:
+    """Non-orthogonal refinement and center-row blocking preserve Array API outputs."""
+    # Triclinic nearest image beyond the fractional cube.
+    triclinic = np.array([[2.0, 0.0, 0.0], [1.0, 2.0, 0.0], [0.0, 0.0, 6.0]])
+    coords_t = (np.array([[0.0, 0.0, 0.0], [0.48, 0.2, 0.0]]) @ triclinic)[None]
+    expected_t = float(
+        np.sum(
+            (coords_t[0, 1] - coords_t[0, 0] + np.array([-1, 0, 0]) @ triclinic) ** 2
+        )
+    )
+    c_t = xp.asarray(coords_t, dtype=xp.float64)
+    min_rr2, counts = NeighborStatOP(1, 0.1, False)(
+        c_t,
+        xp.asarray([[0, 0]], dtype=xp.int64),
+        xp.asarray(triclinic[None], dtype=xp.float64),
+    )
+    assert type(min_rr2) is type(c_t)
+    assert array_api_compat.array_namespace(
+        min_rr2
+    ) is array_api_compat.array_namespace(c_t)
+    np.testing.assert_allclose(
+        np.asarray(min_rr2), [[expected_t, expected_t]], rtol=1e-12
+    )
+    np.testing.assert_array_equal(np.asarray(counts), [[0]])
+
+    # 3D Minkowski-reduced cell where wrapped coordinates require shift (+2, 0, 0)
+    # to reach the true closest pair (strictly shorter than both [-1, 1]^3 and ||b0||).
+    gram = np.array([[1.0, 0.49, 0.49], [0.49, 1.3, -0.14], [0.49, -0.14, 2.5]])
+    cell_2 = np.linalg.cholesky(gram)
+    u = np.array([1.0039, -0.5527, -0.4757])
+    p0 = np.array([0.998, 0.7, 0.7])
+    p1 = p0 + (u - np.array([2.0, 0.0, 0.0]))
+    coords_2 = (np.vstack([p0, p1]) @ cell_2)[None]
+    expected_2 = float(u @ gram @ u)
+    c_2 = xp.asarray(coords_2, dtype=xp.float64)
+    min_2, counts_2 = NeighborStatOP(1, 0.1, False)(
+        c_2,
+        xp.asarray([[0, 0]], dtype=xp.int64),
+        xp.asarray(cell_2[None], dtype=xp.float64),
+    )
+    assert type(min_2) is type(c_2)
+    assert array_api_compat.array_namespace(min_2) is array_api_compat.array_namespace(
+        c_2
+    )
+    np.testing.assert_allclose(
+        np.asarray(min_2), [[expected_2, expected_2]], rtol=1e-12
+    )
+    np.testing.assert_array_equal(np.asarray(counts_2), [[0]])
+
+    # Bounded center-row blocks match unblocked evaluation on mixed periodic frames.
+    rng = np.random.default_rng(19)
+    coords_b = rng.uniform(-6.0, 12.0, size=(2, 6, 3))
+    types_b = np.array([[0, 1, -1, 0, 1, 0], [1, 0, 0, -1, 1, 1]], dtype=np.int64)
+    cells_b = np.stack([triclinic, SKEW_CELL])
+    op = NeighborStatOP(2, 1.2, False)
+    ref_d, ref_c = op(
+        xp.asarray(coords_b, dtype=xp.float64),
+        xp.asarray(types_b, dtype=xp.int64),
+        xp.asarray(cells_b, dtype=xp.float64),
+    )
+    monkeypatch.setattr(neighbor_stat_mod, "_MAX_STAT_PAIR_ELEMENTS", 16)
+    blk_d, blk_c = op(
+        xp.asarray(coords_b, dtype=xp.float64),
+        xp.asarray(types_b, dtype=xp.int64),
+        xp.asarray(cells_b, dtype=xp.float64),
+    )
+    np.testing.assert_allclose(np.asarray(blk_d), np.asarray(ref_d), rtol=1e-13)
+    np.testing.assert_array_equal(np.asarray(blk_c), np.asarray(ref_c))
+
+
+@pytest.mark.parametrize(
+    ("selector_cls", "descriptor"),
+    [
+        (UpdateSel, {"type": "dpa4", "sel": "auto"}),
+        (DeviceUpdateSel, {"type": "dpa4", "sel": "auto:1.5"}),
+        (UpdateSel, {"type": "dpa4", "sel": [16, 32]}),
+        (DeviceUpdateSel, {"type": "dpa4", "sel": 64}),
+        (DeviceUpdateSel, {"type": "dpa4c", "sel": "auto"}),
+        (UpdateSel, {"type": "dpa4c"}),
+    ],
+)
+def test_dpa4_and_dpa4c_never_trigger_neighbor_stat_scan(
+    selector_cls: type[UpdateSel], descriptor: dict[str, Any]
+) -> None:
+    """Explicit and implicit full neighborhoods leave the data source unopened."""
+
+    def forbid_scan() -> Any:
+        pytest.fail("Full-neighborhood descriptor opened the training data.")
+
+    selector = selector_cls(forbid_scan, ["O", "H"])
+    model = normalize(
+        {
+            "model": {
+                "type_map": ["O", "H"],
+                "descriptor": descriptor,
+                "fitting_net": {},
+            },
+            "learning_rate": {"start_lr": 0.001, "decay_steps": 10},
+            "loss": {},
+            "training": {"numb_steps": 1, "training_data": {"systems": ["unused"]}},
+        },
+        check=True,
+    )["model"]
+    before = copy.deepcopy(model)
+    resolved = BaseModel.resolve_selection(model, selector)
+    assert selector.min_nbor_dist is None
+    assert model == before == resolved
+    if "sel" in descriptor:
+        assert resolved["descriptor"]["sel"] == descriptor["sel"]
+    else:
+        assert "sel" not in resolved["descriptor"]

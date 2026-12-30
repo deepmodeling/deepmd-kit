@@ -2,50 +2,75 @@
 #include "common.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <sstream>
+#include <limits>
 #include <string>
 
-#include "AtomMap.h"
 #include "select_map.h"
+
+namespace {
+
+template <class Select>
+void select_atoms(std::vector<int>& fwd_map,
+                  std::vector<int>& bkw_map,
+                  int& nghost_real,
+                  const std::vector<int>& types,
+                  int nghost,
+                  Select select) {
+  const int nall = types.size();
+  const int nloc = nall - nghost;
+  nghost_real = 0;
+  fwd_map.resize(nall);
+  bkw_map.clear();
+  bkw_map.reserve(nall);
+  for (int i = 0; i < nall; ++i) {
+    if (select(types[i])) {
+      fwd_map[i] = bkw_map.size();
+      bkw_map.push_back(i);
+      if (i >= nloc) {
+        ++nghost_real;
+      }
+    } else {
+      fwd_map[i] = -1;
+    }
+  }
+}
+
+}  // namespace
+
+void deepmd::select_by_type(std::vector<int>& fwd_map,
+                            std::vector<int>& bkw_map,
+                            int& nghost_real,
+                            const std::vector<int>& types,
+                            int nghost,
+                            const std::vector<int>& selected) {
+  auto sorted = selected;
+  std::sort(sorted.begin(), sorted.end());
+  select_atoms(fwd_map, bkw_map, nghost_real, types, nghost, [&](int type) {
+    return std::binary_search(sorted.begin(), sorted.end(), type);
+  });
+}
+
+void deepmd::select_real_atoms(std::vector<int>& fwd_map,
+                               std::vector<int>& bkw_map,
+                               int& nghost_real,
+                               const std::vector<int>& types,
+                               int nghost,
+                               int ntypes) {
+  select_atoms(fwd_map, bkw_map, nghost_real, types, nghost,
+               [ntypes](int type) { return type >= 0 && type < ntypes; });
+}
 
 template <typename VALUETYPE>
 void deepmd::select_by_type(std::vector<int>& fwd_map,
                             std::vector<int>& bkw_map,
                             int& nghost_real,
-                            const std::vector<VALUETYPE>& dcoord_,
+                            const std::vector<VALUETYPE>&,
                             const std::vector<int>& datype_,
                             const int& nghost,
                             const std::vector<int>& sel_type_) {
-  std::vector<int> sel_type(sel_type_);
-  sort(sel_type.begin(), sel_type.end());
-  int nall = datype_.size();
-  int nloc = nall - nghost;
-  int nloc_real = 0;
-  nghost_real = 0;
-  fwd_map.resize(nall);
-  bkw_map.clear();
-  bkw_map.reserve(nall);
-  int cc = 0;
-  for (int ii = 0; ii < nall; ++ii) {
-    // exclude virtual sites
-    // select the type with id < ntypes
-    if (binary_search(sel_type.begin(), sel_type.end(), datype_[ii])) {
-      bkw_map.push_back(ii);
-      if (ii < nloc) {
-        nloc_real += 1;
-      } else {
-        nghost_real += 1;
-      }
-      fwd_map[ii] = cc;
-      cc++;
-    } else {
-      fwd_map[ii] = -1;
-    }
-  }
-  assert((nloc_real + nghost_real) == bkw_map.size());
+  select_by_type(fwd_map, bkw_map, nghost_real, datype_, nghost, sel_type_);
 }
 
 template void deepmd::select_by_type<double>(std::vector<int>& fwd_map,
@@ -68,16 +93,11 @@ template <typename VALUETYPE>
 void deepmd::select_real_atoms(std::vector<int>& fwd_map,
                                std::vector<int>& bkw_map,
                                int& nghost_real,
-                               const std::vector<VALUETYPE>& dcoord_,
+                               const std::vector<VALUETYPE>&,
                                const std::vector<int>& datype_,
                                const int& nghost,
                                const int& ntypes) {
-  std::vector<int> sel_type;
-  for (int ii = 0; ii < ntypes; ++ii) {
-    sel_type.push_back(ii);
-  }
-  deepmd::select_by_type(fwd_map, bkw_map, nghost_real, dcoord_, datype_,
-                         nghost, sel_type);
+  select_real_atoms(fwd_map, bkw_map, nghost_real, datype_, nghost, ntypes);
 }
 
 template void deepmd::select_real_atoms<double>(
@@ -116,32 +136,48 @@ void deepmd::select_real_atoms_coord(std::vector<VALUETYPE>& dcoord,
                                      const int& daparam,
                                      const int& nall,
                                      const bool aparam_nall) {
-  select_real_atoms(fwd_map, bkw_map, nghost_real, dcoord_, datype_, nghost,
-                    ntypes);
-  // resize to nall_real
+  if (nframes <= 0 || daparam < 0 || nghost < 0 ||
+      static_cast<std::size_t>(nghost) > datype_.size()) {
+    throw deepmd_exception(
+        "Expected at least one frame, a nonnegative parameter width "
+        "and no more ghost atoms than typed sites.");
+  }
+  const auto frames = static_cast<std::size_t>(nframes);
+  const auto coord_nall = dcoord_.size() / frames / 3;
+  if (coord_nall < datype_.size() ||
+      coord_nall > std::numeric_limits<int>::max() ||
+      frames * coord_nall * 3 != dcoord_.size()) {
+    throw deepmd_exception(
+        "Expected a complete coordinate triplet for every atom in each frame.");
+  }
+  select_real_atoms(fwd_map, bkw_map, nghost_real, datype_, nghost, ntypes);
   nall_real = bkw_map.size();
   nloc_real = nall_real - nghost_real;
-  dcoord.resize(static_cast<size_t>(nframes) * nall_real * 3);
+  dcoord.resize(frames * nall_real * 3);
   datype.resize(nall_real);
-  // Coordinate buffers can contain an extended atom set while aparam keeps
-  // the caller's original atom stride (for example DeepSpin virtual atoms).
-  // Infer the coordinate stride from its own frame-major buffer instead of
-  // reusing the aparam atom count supplied through ``nall``.
-  const int coord_nall = dcoord_.size() / static_cast<size_t>(nframes) / 3;
-  assert(static_cast<size_t>(nframes) * coord_nall * 3 == dcoord_.size());
-  select_map<VALUETYPE>(dcoord, dcoord_, fwd_map, 3, nframes, nall_real,
-                        coord_nall);
+  // Untyped trailing sites contribute to the frame stride only.
+  select_map<VALUETYPE>(dcoord.begin(), dcoord_.begin(), fwd_map, 3, nframes,
+                        nall_real, static_cast<int>(coord_nall));
   select_map<int>(datype, datype_, fwd_map, 1);
-  // aparam
   if (daparam > 0) {
-    // Atomic parameters store ``daparam`` consecutive components per atom.
-    // Keep the allocation consistent with the stride passed to ``select_map``
-    // below so every remapped component has a valid destination element.
-    aparam.resize(static_cast<size_t>(nframes) *
-                  (aparam_nall ? nall_real : nloc_real) * daparam);
+    if (nall < nghost || static_cast<std::size_t>(nall) > datype_.size()) {
+      throw deepmd_exception(
+          "Expected an atom count between the ghost count "
+          "and the number of typed sites.");
+    }
+    const int input_sites = aparam_nall ? nall : nall - nghost;
+    const int selected_sites = aparam_nall ? nall_real : nloc_real;
+    // Selection preserves input order. The last selected index therefore
+    // determines whether the parameter rows cover the full selection.
+    if (aparam_.size() % daparam ||
+        aparam_.size() / daparam != frames * input_sites ||
+        (selected_sites && bkw_map[selected_sites - 1] >= input_sites)) {
+      throw deepmd_exception(
+          "Atomic parameter rows must cover all selected sites in each frame.");
+    }
+    aparam.resize(frames * selected_sites * daparam);
     select_map<VALUETYPE>(aparam, aparam_, fwd_map, daparam, nframes,
-                          (aparam_nall ? nall_real : nloc_real),
-                          (aparam_nall ? nall : (nall - nghost)));
+                          selected_sites, input_sites);
   }
 }
 
@@ -227,10 +263,7 @@ void deepmd::NeighborListData::copy_from_nlist(const InputNlist& inlist,
   int inum = natoms >= 0 ? natoms : inlist.inum;
   ilist.resize(inum);
   jlist.resize(inum);
-  // Guard against an empty subdomain (inum == 0) and atoms with zero
-  // neighbours (jnum == 0): `&vec[0]` is undefined behaviour for an
-  // empty vector and libstdc++ debug-mode asserts on it. Use data()
-  // and skip the copy when the count is zero.
+  // An empty domain or row may have a null source pointer.
   if (inum > 0) {
     memcpy(ilist.data(), inlist.ilist, inum * sizeof(int));
   }
@@ -247,22 +280,21 @@ void deepmd::NeighborListData::copy_from_nlist(const InputNlist& inlist,
 }
 
 void deepmd::NeighborListData::shuffle(const AtomMap& map) {
-  const std::vector<int>& fwd_map = map.get_fwd_map();
-  shuffle(fwd_map);
+  shuffle(map.get_fwd_map());
 }
 
 void deepmd::NeighborListData::shuffle(const std::vector<int>& fwd_map) {
-  int nloc = fwd_map.size();
-  for (unsigned ii = 0; ii < ilist.size(); ++ii) {
-    if (ilist[ii] >= 0 && ilist[ii] < nloc) {
-      ilist[ii] = fwd_map[ilist[ii]];
+  const auto remap = [&](int& index) {
+    if (index >= 0 && static_cast<std::size_t>(index) < fwd_map.size()) {
+      index = fwd_map[index];
     }
+  };
+  for (int& center : ilist) {
+    remap(center);
   }
-  for (unsigned ii = 0; ii < jlist.size(); ++ii) {
-    for (unsigned jj = 0; jj < jlist[ii].size(); ++jj) {
-      if (jlist[ii][jj] >= 0 && jlist[ii][jj] < nloc) {
-        jlist[ii][jj] = fwd_map[jlist[ii][jj]];
-      }
+  for (auto& row : jlist) {
+    for (int& neighbor : row) {
+      remap(neighbor);
     }
   }
 }
@@ -270,39 +302,32 @@ void deepmd::NeighborListData::shuffle(const std::vector<int>& fwd_map) {
 void deepmd::NeighborListData::shuffle_exclude_empty(
     const std::vector<int>& fwd_map) {
   shuffle(fwd_map);
-  std::vector<int> new_ilist;
-  std::vector<std::vector<int>> new_jlist;
-  new_ilist.reserve(ilist.size());
-  new_jlist.reserve(jlist.size());
-  for (int ii = 0; ii < ilist.size(); ++ii) {
-    if (ilist[ii] >= 0) {
-      new_ilist.push_back(ilist[ii]);
+  // Compact centers and rows together, even when a retained row becomes empty.
+  std::size_t kept = 0;
+  for (std::size_t i = 0; i < ilist.size(); ++i) {
+    if (ilist[i] < 0) {
+      continue;
     }
+    auto& row = jlist[i];
+    row.erase(std::remove_if(row.begin(), row.end(),
+                             [](int neighbor) { return neighbor < 0; }),
+              row.end());
+    ilist[kept] = ilist[i];
+    jlist[kept].swap(row);
+    ++kept;
   }
-  int new_inum = new_ilist.size();
-  for (int ii = 0; ii < jlist.size(); ++ii) {
-    if (ilist[ii] >= 0) {
-      std::vector<int> tmp_jlist;
-      tmp_jlist.reserve(jlist[ii].size());
-      for (int jj = 0; jj < jlist[ii].size(); ++jj) {
-        if (jlist[ii][jj] >= 0) {
-          tmp_jlist.push_back(jlist[ii][jj]);
-        }
-      }
-      new_jlist.push_back(tmp_jlist);
-    }
-  }
-  ilist = new_ilist;
-  jlist = new_jlist;
+  ilist.resize(kept);
+  jlist.resize(kept);
 }
+
 void deepmd::NeighborListData::padding() {
   size_t max_length = 0;
   for (const auto& row : jlist) {
     max_length = std::max(max_length, row.size());
   }
 
-  for (int i = 0; i < jlist.size(); i++) {
-    jlist[i].resize(max_length, -1);
+  for (auto& row : jlist) {
+    row.resize(max_length, -1);
   }
 }
 
@@ -312,10 +337,6 @@ void deepmd::NeighborListData::make_inlist(InputNlist& inlist) {
   firstneigh.resize(nloc);
   for (int ii = 0; ii < nloc; ++ii) {
     numneigh[ii] = jlist[ii].size();
-    // `&vec[0]` is undefined behaviour for empty vectors (libstdc++
-    // debug mode asserts on it).  When numneigh[ii] is 0 the pointer is
-    // never dereferenced; use vector::data() which is well-defined for
-    // empty vectors.  Mirrors the fix in convert_nlist.
     firstneigh[ii] = jlist[ii].data();
   }
   inlist.inum = nloc;
@@ -324,50 +345,13 @@ void deepmd::NeighborListData::make_inlist(InputNlist& inlist) {
   inlist.firstneigh = firstneigh.data();
 }
 
-void throw_env_not_set_warning(std::string env_name) {
-  std::cerr << "DeePMD-kit WARNING: Environmental variable " << env_name
-            << " is not set. "
-            << "Tune " << env_name << " for the best performance. "
-            << "See https://deepmd.rtfd.io/parallelism/ for more information."
-            << std::endl;
-}
-
-void deepmd::get_env_nthreads(int& num_intra_nthreads,
-                              int& num_inter_nthreads) {
-  num_intra_nthreads = 0;
-  num_inter_nthreads = 0;
-  const char* env_intra_nthreads =
-      std::getenv("DP_INTRA_OP_PARALLELISM_THREADS");
-  const char* env_inter_nthreads =
-      std::getenv("DP_INTER_OP_PARALLELISM_THREADS");
-  const char* env_omp_nthreads = std::getenv("OMP_NUM_THREADS");
-  if (env_intra_nthreads &&
-      std::string(env_intra_nthreads) != std::string("") &&
-      atoi(env_intra_nthreads) >= 0) {
-    num_intra_nthreads = atoi(env_intra_nthreads);
-  } else {
-    throw_env_not_set_warning("DP_INTRA_OP_PARALLELISM_THREADS");
-  }
-  if (env_inter_nthreads &&
-      std::string(env_inter_nthreads) != std::string("") &&
-      atoi(env_inter_nthreads) >= 0) {
-    num_inter_nthreads = atoi(env_inter_nthreads);
-  } else {
-    throw_env_not_set_warning("DP_INTER_OP_PARALLELISM_THREADS");
-  }
-  if (!(env_omp_nthreads && std::string(env_omp_nthreads) != std::string("") &&
-        atoi(env_omp_nthreads) >= 0)) {
-    throw_env_not_set_warning("OMP_NUM_THREADS");
-  }
-}
-
 template void deepmd::select_map<int>(std::vector<int>& out,
                                       const std::vector<int>& in,
                                       const std::vector<int>& idx_map,
                                       const int& stride,
                                       const int& nframes,
-                                      const int& nall1,
-                                      const int& nall2);
+                                      const int& out_atoms,
+                                      const int& in_atoms);
 
 template void deepmd::select_map<int>(
     typename std::vector<int>::iterator out,
@@ -375,8 +359,8 @@ template void deepmd::select_map<int>(
     const std::vector<int>& idx_map,
     const int& stride,
     const int& nframes,
-    const int& nall1,
-    const int& nall2);
+    const int& out_atoms,
+    const int& in_atoms);
 
 template void deepmd::select_map_inv<int>(std::vector<int>& out,
                                           const std::vector<int>& in,
@@ -394,8 +378,8 @@ template void deepmd::select_map<float>(std::vector<float>& out,
                                         const std::vector<int>& idx_map,
                                         const int& stride,
                                         const int& nframes,
-                                        const int& nall1,
-                                        const int& nall2);
+                                        const int& out_atoms,
+                                        const int& in_atoms);
 
 template void deepmd::select_map<float>(
     typename std::vector<float>::iterator out,
@@ -403,8 +387,8 @@ template void deepmd::select_map<float>(
     const std::vector<int>& idx_map,
     const int& stride,
     const int& nframes,
-    const int& nall1,
-    const int& nall2);
+    const int& out_atoms,
+    const int& in_atoms);
 
 template void deepmd::select_map_inv<float>(std::vector<float>& out,
                                             const std::vector<float>& in,
@@ -422,8 +406,8 @@ template void deepmd::select_map<double>(std::vector<double>& out,
                                          const std::vector<int>& idx_map,
                                          const int& stride,
                                          const int& nframes,
-                                         const int& nall1,
-                                         const int& nall2);
+                                         const int& out_atoms,
+                                         const int& in_atoms);
 
 template void deepmd::select_map<double>(
     typename std::vector<double>::iterator out,
@@ -431,8 +415,8 @@ template void deepmd::select_map<double>(
     const std::vector<int>& idx_map,
     const int& stride,
     const int& nframes,
-    const int& nall1,
-    const int& nall2);
+    const int& out_atoms,
+    const int& in_atoms);
 
 template void deepmd::select_map_inv<double>(std::vector<double>& out,
                                              const std::vector<double>& in,
@@ -447,11 +431,17 @@ template void deepmd::select_map_inv<double>(
 
 void deepmd::read_file_to_string(std::string model, std::string& file_content) {
   std::ifstream file(model, std::ios::binary);
-  if (file.is_open()) {
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    file_content = buffer.str();
-  } else {
-    throw deepmd::deepmd_exception("Failed to open file: " + model);
+  if (!file) {
+    throw deepmd_exception("Failed to open file: " + model);
   }
+  std::string contents;
+  char block[8192];
+  while (file.read(block, sizeof(block))) {
+    contents.append(block, sizeof(block));
+  }
+  if (file.bad() || !file.eof()) {
+    throw deepmd_exception("Failed to read file: " + model);
+  }
+  contents.append(block, file.gcount());
+  file_content.swap(contents);
 }

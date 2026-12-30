@@ -18,7 +18,6 @@ from deepmd.data.fields import (
 )
 from deepmd.data.lmdb.batch import (
     _merge_lmdb_chunks,
-    collate_lmdb_frames,
 )
 from deepmd.data.lmdb.reader import (
     LmdbDataReader,
@@ -39,6 +38,10 @@ from ....cases.data.lmdb import (
     _create_mixed_nloc_lmdb,
     _make_frame,
 )
+from ...support.lmdb import (
+    incomplete_atomic_labels,
+    phantom_hessians,
+)
 
 
 def test_lmdb_batch_cells(tmp_path: Path) -> None:
@@ -55,7 +58,7 @@ def test_lmdb_batch_cells(tmp_path: Path) -> None:
 
     types = ["O", "H"]
     with closing(LmdbDataReader(path, types, batch_size=2)) as reader:
-        reader.add_data_requirement(
+        reader.add_data_requirements(
             [
                 DataRequirementItem("force", 3, atomic=True),
                 DataRequirementItem(
@@ -74,8 +77,6 @@ def test_lmdb_batch_cells(tmp_path: Path) -> None:
                 batch["pair_margin"][:, 0], [9.9, 0.1, 0.1], atol=1e-6
             )
             np.testing.assert_array_equal(batch["find_force"], [0, 1, 1])
-        with pytest.raises(ValueError, match="periodic and nonperiodic"):
-            collate_lmdb_frames([reader[0], reader[1]])
 
     with closing(LmdbDataSystem(path, types, batch_size=2, num_workers=0)) as data:
         with pytest.raises(ValueError, match="periodic and nonperiodic"):
@@ -116,44 +117,39 @@ def test_unavailable_bias_labels(tmp_path: Path) -> None:
             frame["find_energy"] = 0.0
             txn.put(format(i, "012d").encode(), msgpack.packb(frame, use_bin_type=True))
 
-    with closing(LmdbDataSystem(path, ["O", "H"], batch_size=1, num_workers=0)) as data:
-        data.add_data_requirements([DataRequirementItem("force", 3, atomic=True)])
-        assert compute_output_stats(make_stat_input(data, 1), 2, "energy") == ({}, {})
-    with closing(LmdbDataSystem(path, ["O", "H"], batch_size=1, num_workers=0)) as data:
-        data.add_data_requirements([DataRequirementItem("energy", 1)])
+    _check_unavailable_energy(path, batch_size=1, filtered=False)
+
+
+def _check_unavailable_energy(path: str, *, batch_size: int, filtered: bool) -> None:
+    extra = []
+    if filtered:
+        extra.append(
+            DataRequirementItem("pair_margin", 1, default=1.0, source_policy="derived")
+        )
+    options = {"batch_size": batch_size, "num_workers": 0}
+    with closing(LmdbDataSystem(path, ["O", "H"], **options)) as data:
+        data.add_data_requirements(
+            [DataRequirementItem("force", 3, atomic=True), *extra]
+        )
+        optional = make_stat_input(data, 1, filter_enabled=filtered)
+        if filtered:
+            assert "energy" not in optional[0] and "find_energy" not in optional[0]
+        assert compute_output_stats(optional, 2, "energy") == ({}, {})
+
+    with closing(LmdbDataSystem(path, ["O", "H"], **options)) as data:
+        data.add_data_requirements([DataRequirementItem("energy", 1), *extra])
+        required = make_stat_input(data, 1, filter_enabled=filtered)
         with pytest.raises(
             RuntimeError, match="No available labels for output 'energy'"
         ):
-            compute_output_stats(make_stat_input(data, 1), 2, "energy")
+            compute_output_stats(required, 2, "energy")
 
 
 def test_incomplete_atomic_bias_column(tmp_path: Path) -> None:
     """A flag without data cannot override a complete global energy column."""
-    path = _create_lmdb(str(tmp_path / "atomic.lmdb"), nframes=2, natoms=2)
-    with lmdb.open(path) as env, env.begin(write=True) as txn:
-        for index in range(2):
-            frame = _make_frame(2, seed=index)
-            frame["energies"]["data"] = np.array([2.0 + 2 * index]).tobytes()
-            if index == 0:
-                frame["atomic_energy"] = {
-                    "type": "<f8",
-                    "data": np.array([10.0, 20.0]).tobytes(),
-                }
-            else:
-                frame["find_atomic_energy"] = 0.0
-            txn.put(format(index, "012d").encode(), msgpack.packb(frame))
-
+    path = incomplete_atomic_labels(tmp_path)
     with closing(LmdbDataSystem(path, ["O", "H"], batch_size=2, num_workers=0)) as data:
         data.add_data_requirements([DataRequirementItem("energy", 1)])
-        reader = data._reader
-        for order in ([0, 1], [1, 0]):
-            for batch in (
-                reader.decode_batch(order),
-                collate_lmdb_frames([reader[i] for i in order]),
-                _merge_lmdb_chunks([reader.decode_batch([i]) for i in order]),
-            ):
-                assert "atom_energy" not in batch
-                assert batch["find_atom_energy"] == 0.0
         bias, _ = compute_output_stats(make_stat_input(data, 1), 2, "energy")
         np.testing.assert_allclose(bias["energy"].sum(), 3.0)
 
@@ -166,11 +162,14 @@ def test_optional_energy_across_stat_batches(tmp_path: Path) -> None:
         del frame["energies"]
         frame["find_energy"] = 0.0
         txn.put(b"000000000001", msgpack.packb(frame))
+        labeled = _make_frame(2, seed=2)
+        labeled["energies"]["data"] = np.array([7.0]).tobytes()
+        txn.put(b"000000000002", msgpack.packb(labeled))
 
     with closing(LmdbDataSystem(path, ["O", "H"], batch_size=2, num_workers=0)) as data:
         data.add_data_requirements([DataRequirementItem("force", 3, atomic=True)])
         bias, _ = compute_output_stats(make_stat_input(data, 2), 2, "energy")
-        np.testing.assert_allclose(bias["energy"].sum(), data._reader[2]["energy"])
+        np.testing.assert_allclose(bias["energy"].sum(), 7.0)
 
 
 def test_filtered_bias_labels(tmp_path: Path) -> None:
@@ -183,21 +182,7 @@ def test_filtered_bias_labels(tmp_path: Path) -> None:
             frame["find_energy"] = float(index == 0)
             txn.put(format(index, "012d").encode(), msgpack.packb(frame))
 
-    margin = DataRequirementItem("pair_margin", 1, default=1.0, source_policy="derived")
-    with closing(LmdbDataSystem(path, ["O", "H"], batch_size=2, num_workers=0)) as data:
-        data.add_data_requirements(
-            [DataRequirementItem("force", 3, atomic=True), margin]
-        )
-        samples = make_stat_input(data, 1, min_pair_dist=1.0)
-        assert "energy" not in samples[0] and "find_energy" not in samples[0]
-        assert compute_output_stats(samples, 2, "energy") == ({}, {})
-    with closing(LmdbDataSystem(path, ["O", "H"], batch_size=2, num_workers=0)) as data:
-        data.add_data_requirements([DataRequirementItem("energy", 1), margin])
-        samples = make_stat_input(data, 1, min_pair_dist=1.0)
-        with pytest.raises(
-            RuntimeError, match="No available labels for output 'energy'"
-        ):
-            compute_output_stats(samples, 2, "energy")
+    _check_unavailable_energy(path, batch_size=2, filtered=True)
 
 
 def test_lmdb_model_conditions(tmp_path: Path) -> None:
@@ -232,6 +217,9 @@ def test_optional_atom_columns_across_batches(tmp_path: Path) -> None:
             frame = _make_frame(nloc, seed=i)
             if i == 0:
                 del frame["forces"]
+            else:
+                frame["custom"] = frame["forces"]
+                frame["atom_types"]["shape"] = (1, nloc)
             txn.put(format(i, "012d").encode(), msgpack.packb(frame, use_bin_type=True))
 
     types = ["O", "H"]
@@ -242,6 +230,20 @@ def test_optional_atom_columns_across_batches(tmp_path: Path) -> None:
         np.testing.assert_array_equal(padded["force"][0], forces[2])
         np.testing.assert_array_equal(padded["force"][1, :2], forces[1])
         np.testing.assert_array_equal(padded["force"][1, 2], 0)
+        np.testing.assert_array_equal(padded["custom"], padded["force"])
+    with closing(LmdbDataReader(path, types)) as reader:
+        visits = []
+
+        def observe(frame: dict, index: int) -> dict:
+            visits.append(index)
+            return frame
+
+        reader.set_frame_transform(observe)
+        first = reader.decode_batch([2, 1], ragged=True)
+        assert visits == [2, 1]
+        np.testing.assert_array_equal(
+            first["custom"], np.concatenate([forces[2], forces[1]])
+        )
 
     for workers in (0, 2):
         with closing(
@@ -260,15 +262,16 @@ def test_optional_atom_columns_across_batches(tmp_path: Path) -> None:
 def test_ragged_batches_statistics_and_chunked_validation(tmp_path: Path) -> None:
     """Training, statistics and validation retain every frame of mixed sizes."""
     path = _create_mixed_nloc_lmdb(str(tmp_path / "mixed.lmdb"))
-    data = LmdbDataSystem(path, ["O", "H"], batch_size="mix:30", seed=1, num_workers=0)
-    data.add_data_requirements(
-        [
-            DataRequirementItem("energy", 1, atomic=False, must=False, high_prec=True),
-            DataRequirementItem("force", 3, atomic=True, must=False),
-        ]
-    )
-    data.use_ragged_batches(True)
-    try:
+    with closing(
+        LmdbDataSystem(path, ["O", "H"], batch_size="mix:30", seed=1, num_workers=0)
+    ) as data:
+        data.add_data_requirements(
+            [
+                DataRequirementItem("energy", 1, high_prec=True),
+                DataRequirementItem("force", 3, atomic=True, must=False),
+            ]
+        )
+        data.use_ragged_batches(True)
         batch = data.get_batch()
         assert batch["atype"].ndim == 1
         assert batch["coord"].shape[0] == int(batch["n_node"].sum())
@@ -290,8 +293,6 @@ def test_ragged_batches_statistics_and_chunked_validation(tmp_path: Path) -> Non
                 assert chunk["type"].ndim == 2
                 frame_count += chunk["type"].shape[0]
         assert frame_count == 10
-    finally:
-        data.close()
 
 
 def test_distributed_padding_repeats_the_first_batch_of_each_epoch(
@@ -320,3 +321,30 @@ def test_distributed_padding_repeats_the_first_batch_of_each_epoch(
             ]
             assert first.get_batch_pass_length() == second.get_batch_pass_length() == 3
             assert actual == [*expected, expected[0]]
+
+
+def test_hessians_with_inactive_slots(tmp_path: Path) -> None:
+    path = phantom_hessians(tmp_path)
+    with closing(
+        LmdbDataSystem(path, ["O", "H"], batch_size="mix:120", num_workers=0)
+    ) as ordinary:
+        ordinary.add_data_requirements([DataRequirementItem("force", 3, atomic=True)])
+        ordinary.use_ragged_batches(True)
+        batch = ordinary.get_batch()
+        assert (batch["atype"] >= 0).all() and "hessian" not in batch
+        assert next(ordinary.iter_stat_batches(0))["find_atom_energy"]
+
+    with closing(
+        LmdbDataSystem(path, ["O", "H"], batch_size="mix:120", num_workers=2)
+    ) as data:
+        data.add_data_requirements(
+            [DataRequirementItem("hessian", 1, must=True, special_shape="hessian")]
+        )
+        batch = data.get_batch()
+        width = 3 * batch["atype"].shape[1]
+        for types, flat in zip(batch["atype"], batch["hessian"], strict=True):
+            keep = np.repeat(types >= 0, 3)
+            d = int(keep.sum())
+            expected = np.zeros((width, width))
+            expected[np.ix_(keep, keep)] = np.arange(d * d).reshape(d, d)
+            np.testing.assert_array_equal(flat.reshape(width, width), expected)

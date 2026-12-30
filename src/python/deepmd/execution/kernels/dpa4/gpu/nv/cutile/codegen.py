@@ -22,7 +22,7 @@ from typing import (
     Any,
 )
 
-from deepmd.execution.runtime.cache import (
+from deepmd.cache import (
     BoundedCache,
 )
 
@@ -181,16 +181,12 @@ class Emitter:
     both limits and leaves the arithmetic exact.
     """
 
-    def __init__(self, indent: str = "    ") -> None:
-        self.lines: list[str] = []
-        self.indent = indent
+    def __init__(self, parent: Emitter | None = None) -> None:
+        self._lines: list[str] = [] if parent is None else parent._lines
+        self._indent = "    " if parent is None else parent._indent + "    "
 
     def __call__(self, statement: str = "") -> None:
-        self.lines.append(self.indent + statement if statement else "")
-
-    def extend(self, statements: Sequence[str]) -> None:
-        for statement in statements:
-            self(statement)
+        self._lines.append(self._indent + statement if statement else "")
 
     def concat(self, blocks: Sequence[str], width: int, target: str, tag: str) -> None:
         """Emit a balanced concatenation of ``blocks`` into a ``width``-block tile.
@@ -216,4 +212,4 @@ class Emitter:
 
     def render(self, header: str, signature: Sequence[str]) -> str:
         """Return the complete module source."""
-        return "\n".join([header, *signature, *self.lines]) + "\n"
+        return "\n".join([header, *signature, *self._lines]) + "\n"

@@ -8,13 +8,12 @@
 
 #include <algorithm>
 #include <array>
-#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <vector>
 
-#include "graph_replay.h"
+#include "graph_resources.h"
 
 namespace deepmd::training {
 
@@ -33,6 +32,7 @@ class ReadoutReplay : public torch::CustomClassHolder {
   // Weak intrusive references can outlive the last user of the module.
   void release_resources() override {
     session_.reset();
+    abandoned_.reset();
     candidates_ = {};
   }
 
@@ -54,7 +54,7 @@ class ReadoutReplay : public torch::CustomClassHolder {
     }
     try {
       const std::unique_lock<std::mutex> lease(mutex_, std::try_to_lock);
-      if (lease && key && !c10::GradMode::is_enabled() &&
+      if (lease && key && !abandoned_ && !c10::GradMode::is_enabled() &&
           !c10::InferenceMode::is_enabled()) {
         return dispatch(backward, std::move(*key), inputs, stream, evaluate);
       }
@@ -132,14 +132,16 @@ class ReadoutReplay : public torch::CustomClassHolder {
       if (!session_) {
         session_ = std::make_unique<Session>(stream);
       }
-      session_->record(backward, std::move(key), inputs, evaluate);
+      session_->record(backward, std::move(key), inputs, evaluate, abandoned_);
     } catch (const c10::Error& error) {
       // Recording cannot execute the graph. A missing FFT plan or a
       // private-pool allocation failure can still allow normal execution.
       session_.reset();
       candidate.visits = -1;
-      TORCH_WARN("CUDA readout capture failed. Running the layout directly. ",
-                 error.what_without_backtrace());
+      TORCH_WARN(
+          "Could not capture the readout in a CUDA graph. Running this input "
+          "directly. ",
+          error.what_without_backtrace());
       return evaluate(inputs);
     }
     return session_->submit(backward, inputs);
@@ -173,7 +175,8 @@ class ReadoutReplay : public torch::CustomClassHolder {
     void record(bool backward,
                 Key key,
                 at::TensorList inputs,
-                Evaluate& evaluate) {
+                Evaluate& evaluate,
+                std::unique_ptr<at::cuda::CUDAGraph>& abandoned) {
       Pass pass;
       pass.layout = std::move(key);
       for (const auto& t : inputs) {
@@ -182,19 +185,18 @@ class ReadoutReplay : public torch::CustomClassHolder {
       const std::lock_guard<std::mutex> lock(runtime::device_wide_mutex());
       const c10::cuda::CUDAStreamGuard scope(capture.get());
       auto graph = std::make_unique<at::cuda::CUDAGraph>();
-      graph->capture_begin(pool, cudaStreamCaptureModeThreadLocal);
+      bool ended = false;
       try {
-        pass.output = evaluate(pass.input);
+        runtime::capture_graph(*graph, pool, ended,
+                               [&] { pass.output = evaluate(pass.input); });
       } catch (...) {
-        const auto failure = std::current_exception();
-        try {
-          graph->capture_end();
-        } catch (const c10::Error&) {
-          // A failed CUDA call can invalidate its own recording.
+        // An unfinished capture can retain allocator references beyond the
+        // session. Keep its graph alive and disable capture for this owner.
+        if (!ended) {
+          abandoned = std::move(graph);
         }
-        std::rethrow_exception(failure);
+        throw;
       }
-      graph->capture_end();
       pass.graph = std::move(graph);
       passes[backward] = std::move(pass);
     }
@@ -281,6 +283,7 @@ class ReadoutReplay : public torch::CustomClassHolder {
   std::mutex mutex_;
   std::array<Candidate, 2> candidates_;
   std::unique_ptr<Session> session_;
+  std::unique_ptr<at::cuda::CUDAGraph> abandoned_;
 };
 
 }  // namespace deepmd::training

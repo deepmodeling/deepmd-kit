@@ -29,40 +29,12 @@ if TYPE_CHECKING:
 
 
 def charge_states(charge_spin: Any, width: int) -> np.ndarray:
-    """Read a requested condition as validated charge states.
-
-    Parameters
-    ----------
-    charge_spin : Any
-        Requested condition, of any shape holding a whole number of states.
-    width : int
-        Number of values in one charge state.
-
-    Returns
-    -------
-    np.ndarray
-        The requested states with shape ``(n, width)``.
-
-    Raises
-    ------
-    ValueError
-        If the request does not hold at least one whole state, or names a
-        state that no embedding table row answers.
-    """
-    if width <= 0:
-        raise ValueError(f"a charge state must be at least one value wide, got {width}")
-    values = np.asarray(charge_spin, dtype=np.float64).reshape(-1)
-    if values.size == 0 or values.size % width:
-        raise ValueError(
-            f"charge_spin carries {values.size} values, which is not a positive "
-            f"whole number of {width}-wide charge states."
-        )
+    """Check the model's declared width and validate its frame conditions."""
     if width != CHARGE_STATE_WIDTH:
         raise ValueError(
             f"Expected charge states of width {CHARGE_STATE_WIDTH}, got {width}"
         )
-    validate_charge_states(values)
-    return values.reshape(-1, width)
+    return validate_charge_states(charge_spin)
 
 
 def charge_states_per_frame(
@@ -98,7 +70,9 @@ def charge_states_per_frame(
     return states
 
 
-def single_charge_state(charge_spin: Any, width: int) -> tuple[float, ...]:
+def single_charge_state(
+    charge_spin: Any, width: int, *, nframes: int = 1
+) -> tuple[float, ...]:
     """Reduce a requested condition to the one state a folded snapshot serves.
 
     A folded condition lives in tables that are shared by the whole snapshot,
@@ -125,11 +99,14 @@ def single_charge_state(charge_spin: Any, width: int) -> tuple[float, ...]:
         several states that are not all equal.
     """
     states = charge_states(charge_spin, width)
+    if len(states) not in (1, nframes):
+        raise ValueError(
+            f"Expected one shared charge_spin pair or {nframes} pairs, got {len(states)}."
+        )
     if not bool((states == states[0]).all()):
         raise ValueError(
-            "This model folds one charge state into its frozen tables and "
-            "therefore serves a single state at a time, but charge_spin names "
-            f"{states.shape[0]} states that are not all equal."
+            "All frames in one call must have the same charge_spin pair. "
+            "Evaluate frames with different pairs in separate calls."
         )
     return tuple(states[0].tolist())
 
@@ -179,18 +156,18 @@ class ChargeStateFold:
         """Return the condition in the active constant buffer."""
         return self._applied
 
-    def resolve(self, charge_spin: Any) -> tuple[float, ...]:
+    def resolve(self, charge_spin: Any, nframes: int) -> tuple[float, ...]:
         """Reuse the validated state when a frame repeats the active condition."""
         if charge_spin is None:
             return self._default
         if self._applied is not None:
-            values = np.asarray(charge_spin, dtype=np.float64)
+            charge_spin = np.asarray(charge_spin, dtype=np.float64)
             if (
-                values.size == self.width
-                and tuple(values.reshape(-1).tolist()) == self._applied
+                charge_spin.size == self.width
+                and tuple(charge_spin.reshape(-1).tolist()) == self._applied
             ):
                 return self._applied
-        return single_charge_state(charge_spin, self.width)
+        return single_charge_state(charge_spin, self.width, nframes=nframes)
 
     def apply(self, charge_spin: tuple[float, ...]) -> None:
         """Rebuild the tables for a condition and write them over the constants.
@@ -218,7 +195,9 @@ class ChargeStateFold:
         # there as well. The submitting stream already orders all uses of
         # this model, including any preceding replay on another stream.
         if self._device.type == "cuda":
-            import torch
+            from deepmd.execution.runtime import (
+                torch,
+            )
 
             caller = torch.cuda.current_stream(self._device)
             legacy = torch.cuda.default_stream(self._device)
@@ -233,7 +212,9 @@ class ChargeStateFold:
         self._applied = charge_spin
 
     def _replace_tables(self, charge_spin: tuple[float, ...]) -> None:
-        import torch
+        from deepmd.execution.runtime import (
+            torch,
+        )
 
         # The rebuild consumes the condition in the (1, width) float32 layout
         # the inference lower would receive.

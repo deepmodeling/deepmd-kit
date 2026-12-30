@@ -1,49 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// CUDA kernels of the latent-charge long range of non-periodic frames, by the
-// direct sum over their pairs (schema and formulas in ops.cc, the entry in
-// latent_charge_sum.cu).
+// Non-periodic charge pairs use linear storage and quadratic work. Each
+// thread sums a chunk of one owner's active partners, combining FP32 tile
+// sums with compensation. A fixed-order FP64 reduction combines the chunks.
+// Distributed runs gather partners, share the constrained channel's mean
+// potential and retain each rank's share of the virial.
 //
-// Every node reads every node of its frame, so the memory is linear in the
-// node count while the work is quadratic. One thread owns one node and walks
-// the nodes of its frame in tiles staged in shared memory; the partner of a
-// thread at a given step is the same for the whole block, so each tile entry
-// is a broadcast read. Each pair is evaluated by both of its nodes, which
-// keeps every sum in the registers of its owner: no atomic operation is
-// needed, and the result does not depend on scheduling.
-//
-// Positions are carried relative to the first node of their frame as a
-// double-float pair: a float32 head and the float32 tail of the remainder.
-// The displacement of two nodes, formed as the difference of the heads plus
-// the difference of the tails, keeps the float32 precision of the
-// displacement itself wherever the frame lies, while every pair evaluates in
-// float32; the far field of the erf kernel forms it from the heads alone (see
-// far_batch). For the erf kernel the positions are scaled by alpha, so that
-// the pair loop evaluates erf(x) / x and its slope without a coefficient, and
-// the reduction restores the units.
-//
-// A thread sums one tile in float32 and adds the tile sums with compensated
-// float32 arithmetic. The partner axis is split into contiguous chunks, so
-// that a launch fills the device several times over; every chunk writes its
-// sums, and a second pass adds the chunks in a fixed order in float64. A
-// system too small to fill the device with tiles of kWideTile nodes takes
-// tiles of one warp, so that its pairs spread over more multiprocessors. Its
-// chunks hold kNarrowChunkTiles tiles each, counted from the first partner of
-// each block, rather than equal parts of the partner range: the chunks of a
-// block then do not depend on the partners past the frames of its nodes.
-//
-// The charge constraint and the per-frame virial reduce over the nodes of
-// every frame, in slices whose float64 sums are added in a fixed order, so
-// that every output is independent of scheduling.
-//
-// The nodes whose sums a call evaluates, its owners, are either every node
-// or, across the domains of a decomposed system, the charged nodes of one
-// MPI rank, which the entry gathers with those of every rank into one frame;
-// each rank evaluates its own nodes against the whole frame, so that the
-// quadratic work divides among the ranks. Every rank shifts the constrained
-// channel by the same sum of the gathered charges; the mean potential of the
-// constraint adds the sums of the ranks in rank order, and the per-frame
-// virial is the share of the owners of the rank.
+// Positions are relative to the first active node in each frame. Storing
+// a float32 head and residual preserves the precision of small pair
+// displacements far from the origin. The erf far field uses the heads
+// alone (far_batch). Scaling positions by alpha removes that coefficient
+// from the pair loop. The final reduction restores physical units.
 
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
@@ -57,9 +24,10 @@
 #include <tuple>
 #include <type_traits>
 
-#include "long_range/gpu/nv/charge_sum.h"
-#include "long_range/gpu/nv/frame_sums.cuh"
+#include "long_range/gpu/nv/charge_frames.cuh"
+#include "long_range/gpu/nv/domain_exchange.h"
 
+namespace deepmd::long_range {
 namespace {
 
 // Threads per block of the per-node kernels.
@@ -84,11 +52,6 @@ constexpr int kWideChunkTiles = 2;
 // the zero sums of the tiles past the frame leave it unchanged, as the frame
 // on its own would.
 constexpr int kNarrowChunkTiles = 2;
-
-using deepmd::long_range::kLes;
-using deepmd::long_range::kMaxChannels;
-using deepmd::long_range::kMaxGaussians;
-using deepmd::long_range::kSog;
 
 // Sums of one node: the potential of every channel, the force direction and
 // the six independent components of the virial.
@@ -151,15 +114,8 @@ __global__ void prepare_nodes(const double* __restrict__ coord,
                            __double2float_rn(offset.y - hy),
                            __double2float_rn(offset.z - hz), 0.f);
   frame[node] = f;
-  const double shift = charged && frame_stat != nullptr
-                           ? frame_stat[f * kStatWidth + kStatShift]
-                           : 0.0;
-  for (int c = 0; c < channels; ++c) {
-    const int64_t index = static_cast<int64_t>(node) * channels + c;
-    const double value = charged ? static_cast<double>(charge[index]) : 0.0;
-    pair_charge[index] =
-        static_cast<float>(c == channel ? value - shift : value);
-  }
+  store_charges(charge, pair_charge, node, f, charged, channels, channel,
+                frame_stat);
 }
 
 // K and K'(r) / r of a batch of pairs at the squared distances ``r2``.
@@ -179,11 +135,10 @@ __global__ void prepare_nodes(const double* __restrict__ coord,
 //
 // whose first six terms reach float32 precision there. The relative error of
 // the kernel stays below 1e-6 for every x, that of its slope below 7e-6, the
-// largest just above the threshold. A warp evaluates the series only for a
-// batch with a pair below the threshold: a batch that pairs a node with
-// itself, or a contact shorter than 0.4 / alpha, which for an alpha of 0.5 per
-// angstrom or more is shorter than every bond but that of H2. Every other
-// batch evaluates the closed form without a branch.
+// largest just above the threshold. If any pair in the warp satisfies
+// (alpha r)^2 < kSeriesSquared, the warp uses the series for the pairs
+// below that threshold, including self pairs. Other batches evaluate the
+// closed form without a branch.
 //
 // Beyond x^2 = kFarSquared the float32 kernel equals 1 / x and its slope
 // -1 / x^3 bit for bit: exp(-x^2) and erfc(x) fall below half a unit in the
@@ -191,13 +146,9 @@ __global__ void prepare_nodes(const double* __restrict__ coord,
 // entirely skips the evaluation of erf, which most pairs of a large system
 // do, and forms the displacements of the batch from the heads alone. The
 // omitted tails move a displacement by at most 2^-24 (|x_i| + |x_j|), with x
-// the alpha-scaled offset of a node from the first node of its frame: the
-// rounding of float32 positions over the extent of the frame. Against a
-// distance of at least sqrt(kFarSquared) = 4.5, the relative error of the
-// displacement stays below 2^-24 (|x_i| + |x_j|) / 4.5. For a cluster of
-// 100,000 carbon atoms at alpha = 0.5 per angstrom, with offsets of up to 26
-// units, the potential and the force keep the error of the exact
-// displacements.
+// the alpha-scaled offset from the first active node of the frame.
+// For distances of at least sqrt(kFarSquared) = 4.5, the relative error
+// of the displacement stays below 2^-24 (|x_i| + |x_j|) / 4.5.
 //
 // The sum of Gaussians evaluates sum_k a_k 2^(-c_k r^2) and its slope
 // sum_k s_k 2^(-c_k r^2), s_k = -2 ln(2) c_k a_k, from the staged
@@ -749,17 +700,12 @@ struct PairLaunch {
   int chunk_tiles;
 };
 
-// The launch for the given counts of owners and partners. The blocks of one
-// launch of wide tiles all carry the same work, so the launch fills the
-// resident block slots of the device several times over, which bounds the
-// idle share of the last wave. A frame that spans every partner has at most
-// one chunk per kWideChunkTiles of its tiles, rounded up, so that in a launch
-// with slots to spare no chunk holds more than kWideChunkTiles tiles: the
-// longest block sets the duration of such a launch. A system whose wide
-// blocks would fill less than a third of the resident block slots leaves too
-// few warps on the multiprocessors to hide the latency of the pair loop, and
-// takes narrow tiles in chunks of kNarrowChunkTiles, as many as a frame that
-// spans every partner holds.
+// The wide-tile launch targets kWaves of resident blocks, subject to the
+// limit of one chunk per kWideChunkTiles partner tiles, rounded up. Each
+// block processes a whole-tile partition of its frames' partner range.
+// When the wide blocks would fill less than a third of the resident
+// slots, narrow tiles in chunks of kNarrowChunkTiles expose more warps
+// to hide the latency of the pair loop.
 PairLaunch pair_launch(int owner_count,
                        int partner_count,
                        int resident_blocks_per_multiprocessor) {
@@ -908,53 +854,30 @@ void dispatch_channels(int channels,
 
 }  // namespace
 
-namespace deepmd {
-namespace long_range {
-
-// Evaluates the owner nodes [owner_begin, owner_begin + owner_count) against
-// the nodes of their frames. Returns the outputs of the owners, row r for
-// owner owner_begin + r, and the per-frame virial of the owners. Owners other
-// than every node lie in a single frame. A non-null ``communicator`` spans the
-// domains whose owners share that frame, over which the potential of the
-// constraint is summed.
-ChargeSumOutputs direct_sum(const torch::Tensor& coord,
-                            const torch::Tensor& charge,
-                            const torch::Tensor& node_mask,
-                            const torch::Tensor& n_node_per_frame,
-                            const torch::Tensor& total_charge,
-                            const torch::Tensor& coefficient,
-                            int64_t kernel,
-                            int64_t channel,
-                            double prefactor,
-                            int owner_begin,
-                            int owner_count,
-                            const torch::Tensor* communicator,
-                            LocalNodeExtent::Tally tally,
-                            CanonicalWorkspace* storage) {
-  TORCH_CHECK(coord.size(0) < std::numeric_limits<int>::max() / kThreads,
+FieldResponse ChargeEvaluation::direct_sum(const ChargeRows& rows) const {
+  const int owner_begin = rows.owner_begin;
+  const int owner_count = rows.owner_count;
+  const auto* communicator = rows.communicator;
+  TORCH_CHECK(rows.coord.size(0) < std::numeric_limits<int>::max() / kThreads,
               "latent_charge_sum: too many nodes");
-  const int node_count = static_cast<int>(coord.size(0));
-  const int frame_count = static_cast<int>(n_node_per_frame.size(0));
-  const int64_t channels = charge.size(1);
-  const auto double_options = coord.options();
-  const bool every_node = owner_begin == 0 && owner_count == node_count;
+  const int node_count = static_cast<int>(rows.coord.size(0));
+  const int frame_count = static_cast<int>(rows.n_node_per_frame.size(0));
+  const int channels = static_cast<int>(rows.charge.size(1));
+  const auto double_options = rows.coord.options();
   const bool constrained = channel >= 0;
-  const int constrained_channel = static_cast<int>(channel);
   const bool forces = LocalNodeExtent::forces(tally);
   const bool stress = LocalNodeExtent::stress(tally);
   const bool atomic = tally == LocalNodeExtent::Tally::Atomic;
-  auto [atom_energy, charge_gradient, force, atom_virial, virial] =
-      charge_outputs(charge, owner_count, frame_count, tally);
 
-  const auto counts = n_node_per_frame.to(torch::kInt64).contiguous();
-  const int slice_count = frame_slices(node_count, frame_count);
   const int owner_slice_count = frame_slices(owner_count, frame_count);
   // Every rank contributes the potential to the constrained response,
   // including ranks that need only their local energy.
   const bool response = constrained && (forces || communicator);
   const int components = stress ? 7 : (response ? 1 : 0);
+  auto output = outputs(rows);
+  const auto& terms = output.terms;
   Workspace workspace;
-  const int64_t frame_ptr_at = workspace.reserve<int64_t>(frame_count + 1);
+  const ChargeFrames batch(workspace, rows, channel);
   const int64_t origin_at = workspace.reserve<int64_t>(frame_count);
   // The two float4 position arrays expire before the chunk reduction.
   // Their storage fits the six symmetric moments of every owner.
@@ -964,14 +887,9 @@ ChargeSumOutputs direct_sum(const torch::Tensor& coord,
       workspace.reserve<float>(int64_t{node_count} * channels);
   const int64_t potential_at =
       workspace.reserve<float>(int64_t{owner_count} * channels);
-  const int64_t frame_stat_at =
-      workspace.reserve<double>(int64_t{frame_count} * kStatWidth);
-  const int64_t slice_charge_at =
-      workspace.reserve<double>(int64_t{frame_count} * slice_count * 2);
   const int64_t slice_virial_at = workspace.reserve<double>(
       int64_t{frame_count} * owner_slice_count * components);
-  workspace.allocate(coord.device(), storage);
-  auto* frame_ptr = workspace.at<int64_t>(frame_ptr_at);
+  workspace.allocate(rows.coord.device(), storage);
   auto* origin = workspace.at<int64_t>(origin_at);
   auto* head = workspace.at<float4>(head_at);
   auto* tail = head + node_count;
@@ -979,73 +897,58 @@ ChargeSumOutputs direct_sum(const torch::Tensor& coord,
   auto* frame = workspace.at<int>(frame_at);
   auto* pair_charge = workspace.at<float>(pair_charge_at);
   auto* potential = workspace.at<float>(potential_at);
-  auto* frame_stat =
-      constrained ? workspace.at<double>(frame_stat_at) : nullptr;
-  auto* slice_charge = workspace.at<double>(slice_charge_at);
   auto* slice_virial = workspace.at<double>(slice_virial_at);
 
   const auto stream = at::cuda::getCurrentCUDAStream();
-  frame_offsets<<<1, kOffsetThreads, 0, stream>>>(
-      counts.data_ptr<int64_t>(), frame_count, frame_ptr,
-      node_mask.data_ptr<bool>(), origin);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  if (constrained) {
-    charge_slices<<<dim3(frame_count, slice_count), kFrameThreads, 0, stream>>>(
-        charge.data_ptr<float>(), node_mask.data_ptr<bool>(), frame_ptr,
-        static_cast<int>(channels), constrained_channel, slice_charge);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    charge_shift<<<(frame_count + kFrameThreads - 1) / kFrameThreads,
-                   kFrameThreads, 0, stream>>>(
-        slice_charge, slice_count, frame_count, total_charge.data_ptr<double>(),
-        frame_stat);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-  }
+  const auto prepared = batch.prepare(stream, origin);
+  const auto* frame_ptr = prepared.offsets;
+  auto* frame_stat = prepared.stats;
   // Alpha stays on the device, so that a call never waits for it.
   const double* alpha =
       kernel == kLes ? coefficient.data_ptr<double>() : nullptr;
   prepare_nodes<<<(node_count + kThreads - 1) / kThreads, kThreads, 0,
-                  stream>>>(coord.data_ptr<double>(), charge.data_ptr<float>(),
-                            node_mask.data_ptr<bool>(), frame_ptr, origin,
-                            frame_count, node_count, static_cast<int>(channels),
-                            constrained_channel, alpha, frame_stat, head, tail,
-                            frame, pair_charge);
+                  stream>>>(rows.coord.data_ptr<double>(),
+                            rows.charge.data_ptr<float>(),
+                            rows.node_mask.data_ptr<bool>(), frame_ptr, origin,
+                            frame_count, node_count, channels, channel, alpha,
+                            frame_stat, head, tail, frame, pair_charge);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   if (owner_count > 0) {
-    const DirectSumBuffers buffers{head,
-                                   tail,
-                                   pair_charge,
-                                   frame,
-                                   frame_ptr,
-                                   node_count,
-                                   coefficient.data_ptr<double>(),
-                                   static_cast<int>(coefficient.numel() / 2),
-                                   potential,
-                                   forces ? force.data_ptr<float>() : nullptr,
-                                   moments};
+    const DirectSumBuffers buffers{
+        head,
+        tail,
+        pair_charge,
+        frame,
+        frame_ptr,
+        node_count,
+        coefficient.data_ptr<double>(),
+        gaussians,
+        potential,
+        forces ? terms.force.data_ptr<float>() : nullptr,
+        moments};
     if (kernel == kLes) {
-      dispatch_channels<kLes>(static_cast<int>(channels), buffers, owner_begin,
-                              owner_count, prefactor, stream.stream());
+      dispatch_channels<kLes>(channels, buffers, owner_begin, owner_count,
+                              prefactor, stream.stream());
     } else {
-      dispatch_channels<kSog>(static_cast<int>(channels), buffers, owner_begin,
-                              owner_count, prefactor, stream.stream());
+      dispatch_channels<kSog>(channels, buffers, owner_begin, owner_count,
+                              prefactor, stream.stream());
     }
   }
-  const bool* owner_mask = node_mask.data_ptr<bool>() + owner_begin;
+  const bool* owner_mask = rows.node_mask.data_ptr<bool>() + owner_begin;
   if (components) {
     torch::Tensor owner_frame_storage;
     const int64_t* owner_frame_ptr =
-        owner_frame_offsets(every_node, frame_ptr, owner_count,
-                            counts.options(), owner_frame_storage);
+        owner_frame_offsets(rows, frame_ptr, owner_frame_storage);
     const dim3 owner_slice_grid(frame_count, owner_slice_count);
     const auto sum_slices = stress ? owner_slices<true> : owner_slices<false>;
     sum_slices<<<owner_slice_grid, kFrameThreads, 0, stream>>>(
-        moments, potential, owner_mask, owner_frame_ptr,
-        static_cast<int>(channels), constrained_channel, slice_virial);
+        moments, potential, owner_mask, owner_frame_ptr, channels, channel,
+        slice_virial);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     owner_totals<<<frame_count, 32, 0, stream>>>(
         slice_virial, owner_slice_count,
-        stress ? virial.data_ptr<double>() : nullptr, frame_stat);
+        stress ? terms.frame_virial.data_ptr<double>() : nullptr, frame_stat);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   if (constrained && communicator != nullptr) {
@@ -1061,15 +964,13 @@ ChargeSumOutputs direct_sum(const torch::Tensor& coord,
     project_charges<<<(owner_count + kThreads - 1) / kThreads, kThreads, 0,
                       stream>>>(
         potential, pair_charge + int64_t{owner_begin} * channels, owner_mask,
-        frame + owner_begin, frame_stat, owner_count,
-        static_cast<int>(channels), constrained_channel,
-        atom_energy.data_ptr<double>(),
-        forces ? charge_gradient.data_ptr<float>() : nullptr, moments,
-        atomic ? atom_virial.data_ptr<float>() : nullptr);
+        frame + owner_begin, frame_stat, owner_count, channels, channel,
+        terms.atom_energy.data_ptr<double>(),
+        forces ? output.derivative.data_ptr<float>() : nullptr, moments,
+        atomic ? terms.atom_virial.data_ptr<float>() : nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
-  return {atom_energy, charge_gradient, force, atom_virial, virial};
+  return output;
 }
 
-}  // namespace long_range
-}  // namespace deepmd
+}  // namespace deepmd::long_range

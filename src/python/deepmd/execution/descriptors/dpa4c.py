@@ -24,9 +24,18 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.dpmodel.binding import (
+    set_buffer,
+)
+from deepmd.dpmodel.charge_state import (
+    validate_charge_state,
+)
 from deepmd.dpmodel.descriptor.dpa4c import DescrptDPA4C as DescrptDPA4CDP
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
 )
 from deepmd.execution.bindings.state import (
     share_parameters,
@@ -35,15 +44,12 @@ from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
 )
 from deepmd.execution.geometry.communication import (
+    BorderPlan,
     exchange_graph_rows,
 )
 from deepmd.execution.kernels.dispatch import (
-    fused_energy_force_enabled,
     fused_operators_enabled,
     use_amp_infer,
-)
-from deepmd.execution.neighbor.canonical_graph import (
-    BorderPlan,
 )
 from deepmd.execution.neighbor.contact_clamp import (
     ContactClamp,
@@ -53,14 +59,13 @@ from deepmd.execution.neighbor.exclude_mask import (
 )
 from deepmd.execution.runtime.precision import (
     resolve_amp_mode,
-    training_dtype,
 )
 
 from . import (
     dpa4c_nn,
+    type_tables,
 )
 from .dpa4_nn import (
-    embedding,
     radial,
 )
 
@@ -70,14 +75,14 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
 
     manages_amp: ClassVar[bool] = True
     _components = dpa4c_nn
-    _embedding = embedding
+    _type_tables = type_tables
     _radial = radial
     _mlp_cls = dpa4c_nn.SwiGLUMLP
     _contact_clamp_cls = ContactClamp
     _pair_exclude_mask_cls = PairExcludeMask
 
     def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
-        """Route the sparsely sampled radial basis inputs to AdamW."""
+        """Mark the first radial projection as a sparse-input layer."""
         for parameter in self.radial_embedding.layers[0].parameters():
             yield parameter, "sparse"
 
@@ -89,15 +94,7 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
     }
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        """Construct and parameterize a PyTorch DPA4C descriptor.
-
-        Parameters
-        ----------
-        *args
-            Positional arguments forwarded to the dpmodel DPA4C constructor.
-        **kwargs
-            Keyword arguments forwarded to the dpmodel DPA4C constructor.
-        """
+        """Bind the autocast policy and refresh derived tables after state loads."""
         super().__init__(*args, **kwargs)
         # Eval-time AMP is opted into through the environment and captured
         # once, so a traced graph cannot depend on a later mutation.
@@ -113,29 +110,50 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
             self._cache_compression_tables()
 
     def _cache_compression_tables(self) -> None:
-        """Cache the contact edges after loading the clamp parameters."""
-        from deepmd.execution.kernels.dpa4c.graph_compress import (
+        """Derive operator scalars and contact edges from the current snapshot."""
+        from deepmd.execution.kernels.dpa4c.tables import (
             contact_edges_input,
         )
 
+        self._compression_scalars = (
+            *self.compress_info.detach().cpu().tolist(),
+            0.0 if self.contact_clamp is None else float(self.contact_clamp.inner),
+        )
         with torch.inference_mode(False), torch.no_grad():
-            self._store_compression_buffer(
-                "contact_edges", contact_edges_input(self), persistent=False
+            set_buffer(
+                self,
+                "compress_contact_edges",
+                contact_edges_input(self),
+                persistent=False,
             )
 
     def _load_from_state_dict(
         self,
         state_dict: dict[str, Any],
         prefix: str,
+        local_metadata: dict[str, Any],
         *args: Any,
         **kwargs: Any,
     ) -> None:
-        # Back-compat: checkpoints written by DeePMD-kit 3.2 hold the gather
-        # tables of the angular moments, which are formed by broadcasting;
-        # the stale entries are dropped so that the strict load succeeds.
+        if self.compress:
+            from deepmd.execution.kernels.dpa4c.tables import (
+                validate_coupling_layout,
+            )
+
+            validate_coupling_layout(self, state_dict, prefix + "compress_")
+            # Without snapshot metadata the configured condition must match
+            # the tables. It cannot be inferred from a learned projection.
+            if "default_chg_spin" in local_metadata:
+                self.default_chg_spin = validate_charge_state(
+                    local_metadata["default_chg_spin"]
+                )
+        # The angular reduction uses broadcasting and needs no stored gather
+        # indices. Accept checkpoints containing these derived tables.
         for name in ("angular_channel_index", "angular_harmonic_index"):
             state_dict.pop(prefix + name, None)
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, *args, **kwargs
+        )
         # The CPU kernel prepares these immutable tables once per storage.
         # A state load normally copies into their existing storage; assign=True
         # can also restore aliases of it. Rebind after loading so either path
@@ -144,21 +162,13 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         # still be able to copy into the buffers.
         with torch.inference_mode(False), torch.no_grad():
             for name in ("compress_data", "compress_pair_film", "compress_pair_mixing"):
-                value = self._buffers.get(name)
+                value = getattr(self, name, None)
                 if prefix + name in state_dict and value is not None:
-                    self._buffers[name] = value.clone()
-        # The kernels receive metadata as Python scalars, so loading its
-        # buffer must refresh those values while keeping the configured window.
-        info = self._buffers.get("compress_info")
-        if prefix + "compress_info" in state_dict and info is not None:
-            self._compression_scalars = (
-                *(float(value) for value in info.detach().cpu().tolist()),
-                *self._compression_scalars[info.numel() :],
-            )
+                    set_buffer(self, name, value.clone())
 
     def _try_call_compressed_graph(
         self,
-        graph: Any,
+        graph: NeighborGraph,
         atype: torch.Tensor,
         spin: torch.Tensor | None,
     ) -> torch.Tensor | None:
@@ -172,10 +182,12 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         ):
             return None
         from deepmd.execution.kernels.dpa4c.graph_compress import (
-            cuda_shape_available,
             dpa4c_graph_compress,
             graph_layout_supported,
             op_available,
+        )
+        from deepmd.execution.kernels.dpa4c.profile import (
+            cuda_shape_available,
         )
 
         if not graph_layout_supported(self):
@@ -195,7 +207,7 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
 
     def call_graph(
         self,
-        graph: Any,
+        graph: NeighborGraph,
         atype: torch.Tensor,
         type_embedding: torch.Tensor | None = None,
         comm_dict: dict | None = None,
@@ -229,42 +241,36 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
 
     def build_edge_features(
         self,
-        graph: Any,
+        graph: NeighborGraph,
         *args: Any,
         **kwargs: Any,
     ) -> tuple[torch.Tensor | None, ...]:
         """Build the edge features under the DPA4C mixed-precision policy.
 
-        The edge network uses the selected autocast dtype. Receiver sums and
-        the invariant readout retain their working precision. Spin-conditioned
-        features require full precision through the fourth-order readout and
-        its mixed derivatives.
+        On CUDA, ``training.enable_amp`` selects the autocast dtype for
+        spin-free edge features. Evaluation and inference use ``DP_AMP_INFER``.
+        Spin-conditioned features and Hessian-vector products require full
+        precision. Receiver sums and readout retain their working precision.
 
         Parameters
         ----------
         graph
             Neighbor graph in descriptor compute precision.
         *args
-            Node types, the ordered pair cache, the conditioned spin, and the
-            border-exchange tensors, forwarded unchanged to the
-            backend-neutral implementation.
+            Node types, ordered-pair features, the per-edge conditioning bias
+            and conditioned spins.
 
         Returns
         -------
-        amplitude
-            Masked edge amplitudes with shape ``(E, channels)``.
-        basis
-            Masked Cartesian harmonics with shape ``(E, (lmax + 1) ** 2)``.
-        envelope
-            Masked C³ envelope with shape ``(E,)``.
-        spin_payload
-            Masked per-edge spin payload, or ``None``.
+        tuple
+            Edge features and radial distances as in
+            :meth:`deepmd.dpmodel.descriptor.dpa4c.DescrptDPA4C.build_edge_features`.
         """
         mode = resolve_amp_mode(self)
         if mode is None or not graph.edge_vec.is_cuda:
             return super().build_edge_features(graph, *args, **kwargs)
         if self.spin is not None:
-            if self.training and training_dtype() is not None:
+            if self.training:
                 warnings.warn(
                     "Spin-conditioned DPA4C uses full precision for training.",
                     stacklevel=2,
@@ -356,26 +362,20 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
 
     @classmethod
     def deserialize(cls, data: dict) -> "DescrptDPA4C":
-        """Deserialize DPA4C and restore trainable PyTorch parameters.
-
-        Parameters
-        ----------
-        data
-            Versioned dpmodel descriptor dictionary.
-
-        Returns
-        -------
-        DescrptDPA4C
-            Reconstructed PyTorch descriptor.
-        """
+        """Restore the descriptor and apply its autocast policy to the radial layers."""
         obj = super().deserialize(data)
-        # The restored radial layers each own their autocast output policy.
         obj._apply_autocast_policy()
         return obj
 
     def _load_compression(self, compression: dict) -> None:
         """Restore the compressed payload on the descriptor's device."""
-        self._set_compression(self._compression_variables(compression))
+        from deepmd.execution.kernels.dpa4c.tables import (
+            validate_coupling_layout,
+        )
+
+        artifacts = self._compression_variables(compression)
+        validate_coupling_layout(self, artifacts)
+        self._set_compression(artifacts)
 
     def _set_compression(
         self,
@@ -397,11 +397,6 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         buffer they land in stays out of the state dict.
         """
         device = self.stddev.device
-        info = torch.as_tensor(artifacts["info"])
-        self._compression_scalars = (
-            *(float(value) for value in info.detach().cpu().tolist()),
-            0.0 if self.contact_clamp is None else float(self.contact_clamp.inner),
-        )
         for name in self._COMPRESSION_BUFFER_NAMES:
             dtype = self._COMPRESSION_BUFFER_DTYPES.get(name, torch.float32)
             value = artifacts[name]
@@ -412,50 +407,57 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
                 value = value.to(device=device, dtype=dtype)
             else:
                 value = torch.tensor(value, device=device, dtype=dtype)
-            self._store_compression_buffer(name, value.contiguous())
+            set_buffer(self, f"compress_{name}", value.contiguous())
         self._cache_compression_tables()
         self.compress = True
+        if self.charge_spin_embedding is not None:
+            self.register_state_dict_post_hook(self._save_charge_state)
 
-    def _store_compression_buffer(
-        self,
-        name: str,
-        value: torch.Tensor,
-        persistent: bool = True,
+    @staticmethod
+    def _save_charge_state(
+        module: "DescrptDPA4C",
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
     ) -> None:
-        """Bind one ``compress_``-prefixed artifact, replacing any earlier one.
+        """Keep the condition for untabulated features with the folded tables."""
+        local_metadata["default_chg_spin"] = tuple(module.default_chg_spin)
 
-        Parameters
-        ----------
-        name
-            Artifact name without the ``compress_`` prefix.
-        value
-            Tensor to bind, already in the layout the kernels read.
-        persistent
-            Whether the buffer belongs in the state dict. Artifacts that follow
-            from the configuration alone are rebuilt on every load and are
-            bound without it.
-        """
-        buffer_name = f"compress_{name}"
-        if buffer_name in self._buffers:
-            self._buffers[buffer_name] = value
-        else:
-            self.register_buffer(buffer_name, value, persistent=persistent)
+    def charge_state_constants(self) -> tuple[torch.Tensor, ...]:
+        """Return the folded constants in the order produced by the charge encoder."""
+        if not self.compress or self.charge_spin_embedding is None:
+            return ()
+        from deepmd.execution.kernels.dpa4c.tables import (
+            CHARGE_STATE_ARTIFACTS,
+        )
 
+        return tuple(
+            getattr(self, f"compress_{name}") for name in CHARGE_STATE_ARTIFACTS
+        )
+
+    def rebuild_charge_state(
+        self, charge_spin: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        """Compute the tables in charge_state_constants order on the target device."""
+        from deepmd.execution.kernels.dpa4c.tables import (
+            CHARGE_STATE_ARTIFACTS,
+            charge_state_artifacts,
+        )
+
+        artifacts = charge_state_artifacts(self, charge_spin)
+        return tuple(artifacts[name] for name in CHARGE_STATE_ARTIFACTS)
+
+    @torch.no_grad()
     def apply_charge_state(self, charge_spin: Any) -> None:
-        """Re-specialize a compressed snapshot to a frame charge state.
+        """Rebuild the four charge-dependent tables when the frame condition changes.
 
-        The condition reaches the compiled kernel only through the ordered
-        pair encoder and the centre type table, so a charge state is fully
-        described by four of the frozen artifacts. Rebuilding those four
-        moves the snapshot to a different state at the cost of one evaluation
-        over the finite type table, leaving the radial table, the readout
-        projections, the angular couplings, the per-type spin scalars and the
-        output calibration untouched.
+        Each update evaluates all ``(T + 1) ** 2`` ordered type pairs. The
+        radial table, readout projections, angular couplings, per-type spin
+        scalars and output calibration remain unchanged.
 
-        The state is a constant of a molecular-dynamics run, so this is a
-        load-time operation. Applying it on every step would pay an
-        evaluation over ``(T + 1) ** 2`` ordered pairs for a value that never
-        changes, and that evaluation does not shrink with the system size.
+        The PyTorch state dictionary stores the condition in module metadata.
+        Preserve this metadata or use ``serialize`` when transferring a snapshot
+        across conditions. Bare tensors require a matching default condition.
 
         Parameters
         ----------
@@ -470,44 +472,34 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         """
         if not self.compress:
             raise RuntimeError(
-                "A charge state is applied to the frozen tables of a "
-                "compressed DPA4C snapshot; an uncompressed descriptor reads "
-                "the condition directly on every call."
+                "For an uncompressed DPA4C model with charge conditioning, "
+                "pass `charge_spin` to the forward call."
             )
         if self.charge_spin_embedding is None:
             raise RuntimeError(
                 "This DPA4C was not built with `add_chg_spin_ebd`, so it has "
                 "no charge state to apply."
             )
-        from deepmd.dpmodel.charge_state import (
-            validate_charge_state,
-        )
-        from deepmd.execution.kernels.dpa4c.graph_compress import (
+        from deepmd.execution.kernels.dpa4c.tables import (
             build_charge_state_artifacts,
         )
 
-        state = validate_charge_state(charge_spin)
-        artifacts = build_charge_state_artifacts(self, state)
-        device = self.compress_pair_film.device
+        state, artifacts = build_charge_state_artifacts(self, charge_spin)
         for name, value in artifacts.items():
-            self._buffers[f"compress_{name}"] = value.to(
-                device=device,
-                dtype=torch.float32,
-            ).contiguous()
-
+            set_buffer(self, f"compress_{name}", value)
         self.default_chg_spin = state
 
     def set_stat_mean_and_stddev(self, mean: Any, stddev: Any) -> None:
         """Update output calibration and its compressed snapshot."""
         super().set_stat_mean_and_stddev(mean, stddev)
         if self.compress:
-            from deepmd.execution.kernels.dpa4c.graph_compress import (
+            from deepmd.execution.kernels.dpa4c.tables import (
                 output_calibration,
             )
 
             mu, inv_std = output_calibration(self, self.compress_output_mean.device)
-            self._buffers["compress_output_mean"] = mu
-            self._buffers["compress_output_inv_std"] = inv_std
+            set_buffer(self, "compress_output_mean", mu)
+            set_buffer(self, "compress_output_inv_std", inv_std)
 
     def train(self, mode: bool = True) -> "DescrptDPA4C":
         """Set training mode while preserving compression immutability."""
@@ -536,9 +528,11 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
             requires_canonical_compression,
         )
         from deepmd.execution.kernels.dpa4c.graph_compress import (
-            compression_ineligibility_reason,
             graph_operator_eligible,
             op_available,
+        )
+        from deepmd.execution.kernels.dpa4c.tables import (
+            compression_ineligibility_reason,
         )
 
         reason = compression_ineligibility_reason(self)
@@ -550,6 +544,16 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
             return "the target lacks a compressed operator for this descriptor"
         return None
 
+    def validate_compression(self) -> None:
+        """Check the descriptor profile and charge state before building tables."""
+        from deepmd.execution.kernels.dpa4c.tables import (
+            compression_ineligibility_reason,
+        )
+
+        reason = compression_ineligibility_reason(self)
+        if reason is not None:
+            raise ValueError(reason)
+
     def enable_compression(
         self,
         min_nbor_dist: float,
@@ -558,7 +562,7 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         table_stride_2: float = 0.002,
         check_frequency: int = -1,
     ) -> None:
-        """Build immutable artifacts for the current DPA4C mega kernel.
+        """Build the compressed DPA4C tables for the current weights.
 
         A charge-conditioned descriptor folds ``default_chg_spin`` into the
         frozen type and ordered pair tables. The snapshot therefore evaluates
@@ -586,13 +590,12 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         ------
         ValueError
             If compression is already enabled, the descriptor excludes type
-            pairs, or the descriptor configuration has no compiled CUDA
-            specialization.
+            pairs, the model lacks a supported float32 layout, or
+            ``table_stride_1`` is nonpositive. A charge-conditioned model
+            also requires a valid ``default_chg_spin``.
         """
         del min_nbor_dist, table_extrapolate, table_stride_2, check_frequency
-        if self.compress:
-            raise ValueError("Compression is already enabled.")
-        from deepmd.execution.kernels.dpa4c.graph_compress import (
+        from deepmd.execution.kernels.dpa4c.tables import (
             build_compression_artifacts,
         )
 
@@ -601,7 +604,7 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
     def fused_energy_force_graph(
         self,
         fitting: Any,
-        graph: Any,
+        graph: NeighborGraph,
         atype: torch.Tensor,
         ownership: torch.Tensor,
         get_atom_bias: Callable[[], torch.Tensor],
@@ -621,9 +624,9 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
     ):
         """Evaluate the inference-only compressed energy-force composition.
 
-        Returns ``None`` when the model or graph cannot use the level-two CUDA
-        path, allowing the caller to retain the generic autograd lower. The
-        trailing output is the magnetic force, empty for a spin-free model.
+        Return ``None`` if the model, target or graph cannot use the fused
+        operator so the caller can use autograd. The trailing output is the
+        magnetic force, empty for a spin-free model.
         Only a selected kernel evaluates the isolated-site bias.
         ``pair_table`` carries the truncated analytical pair potential of a
         bridged model, which the backward edge scan evaluates alongside the
@@ -633,7 +636,6 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
             self.training
             or not self.compress
             or bool(self.exclude_types)
-            or not fused_energy_force_enabled()
             or graph.destination_order is None
             or graph.destination_row_ptr is None
             or graph.source_order is None
@@ -646,18 +648,21 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
             graph_operator_eligible,
         )
         from deepmd.execution.kernels.fitting.graph import (
-            fitting_eligible,
+            FittingLayout,
+            fitting_layout,
         )
 
         if (
             not ef_op_available(self.spin is not None)
             or not graph_operator_eligible(self)
-            or not fitting_eligible(fitting, gated=False)
+            or not isinstance(
+                layout := fitting_layout(fitting, gated=False), FittingLayout
+            )
         ):
             return None
         return dpa4c_graph_compress_energy_force(
             self,
-            fitting,
+            layout.pack(),
             graph,
             atype,
             ownership,

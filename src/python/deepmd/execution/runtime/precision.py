@@ -56,7 +56,7 @@ def hvp_method() -> str | None:
     return _hvp_method.get()
 
 
-# None leaves the model in control. Explicit FP32 overrides a BF16 descriptor.
+# A missing schedule and the FP32 phase after a cutoff both disable autocast.
 _training_dtype: ContextVar[torch.dtype | None] = ContextVar(
     "training_dtype", default=None
 )
@@ -70,7 +70,7 @@ def training_dtype() -> torch.dtype | None:
 
 @contextmanager
 def precision_scope(dtype: torch.dtype | None) -> Iterator[None]:
-    """Override descriptor precision for the duration of one computation."""
+    """Bind a training schedule or force full precision for one computation."""
     if dtype is None:
         yield
         return
@@ -94,15 +94,13 @@ def amp_device_error(dtype: torch.dtype, device: torch.device) -> str | None:
 
 
 def resolve_amp_mode(descriptor: Any) -> torch.dtype | None:
-    """Select an autocast dtype without changing the serialized descriptor."""
+    """Use the training schedule or the independently bound evaluation mode."""
     if hvp_method() is not None:
         return None
     if not descriptor.training:
         return torch.bfloat16 if descriptor.use_amp_infer else None
-    override = training_dtype()
-    if override is None:
-        return torch.bfloat16 if descriptor.use_amp else None
-    return None if override is torch.float32 else override
+    dtype = training_dtype()
+    return None if dtype is torch.float32 else dtype
 
 
 def supports_block_kernels(training: bool) -> bool:
@@ -119,27 +117,30 @@ def supports_block_kernels(training: bool) -> bool:
     )
 
 
+def active_triton_level(module: Any) -> int:
+    """Select the bound Triton level for the current mode and derivative order."""
+    if not supports_block_kernels(module.training):
+        return 0
+    return module.triton_train_level if module.training else module.triton_infer_level
+
+
 def descriptor_amp_context(descriptor: Any) -> AbstractContextManager:
     """Autocast the descriptor alone for models without a narrower precision region."""
     if not descriptor.training or descriptor.manages_amp:
         return nullcontext()
-    dtype = training_dtype()
-    if dtype in (None, torch.float32):
+    dtype = resolve_amp_mode(descriptor)
+    if dtype is None:
         return nullcontext()
     return torch.autocast("cuda", dtype=dtype)
 
 
 class MatmulPrecisionPolicy:
     """
-    The fp32 matmul precision that each forward mode runs at.
+    Select FP32 matrix multiplication precision for each forward mode.
 
-    Training follows ``training.enable_tf32`` and evaluation follows
-    ``DP_TF32_INFER``. This allows training with TF32 and validation at
-    full precision in the same run.
-
-    The eval level is sampled at construction, which must therefore happen
-    while the ``validating`` section's environment defaults are in scope; see
-    :func:`deepmd.execution.runtime.policy.scoped_env_defaults`.
+    Training follows ``training.enable_tf32``. Validation uses the precision
+    resolved for the training run. Independent evaluation defaults to the
+    precision selected by ``DP_TF32_INFER`` at construction.
 
     Parameters
     ----------
@@ -147,19 +148,22 @@ class MatmulPrecisionPolicy:
         Whether training forwards may use TF32 tensor cores.
     device : torch.device
         Device on which the matrix multiplications execute.
-
-    Attributes
-    ----------
-    train_precision : str
-        Matmul precision of training forwards.
-    eval_precision : str
-        Matmul precision of evaluation forwards.
+    eval_precision : str, optional
+        Resolved matrix multiplication precision for validation.
     """
 
-    def __init__(self, enable_tf32: bool, *, device: torch.device) -> None:
+    def __init__(
+        self,
+        enable_tf32: bool,
+        *,
+        device: torch.device,
+        eval_precision: str | None = None,
+    ) -> None:
         self._gpu = device.type == "cuda"
         self.train_precision = "high" if enable_tf32 else "highest"
-        self.eval_precision = infer_matmul_precision()
+        self.eval_precision = (
+            infer_matmul_precision() if eval_precision is None else eval_precision
+        )
 
     @contextmanager
     def projected(self, method: str) -> Iterator[None]:

@@ -30,6 +30,7 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
     get_xp_precision,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -54,6 +55,11 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import (
         Array,
     )
+
+
+def node_scalar(value: Array) -> Array:
+    """Extract the scalar channels from packed node features with one focus."""
+    return value[:, 0, 0, :]
 
 
 class DepthAttnRes(NativeOP):
@@ -157,13 +163,14 @@ class DepthAttnRes(NativeOP):
         Parameters
         ----------
         sources
-            Source tensors with identical shape ``(B, ...)``.
+            Pass at least one tensor with shape ``(B, ...)``. All shapes must
+            match. A single source is returned unchanged.
         scalar_extractor
             Function that extracts scalar features from each source with shape
             ``(B, C)`` where ``C=channels``.
         current_x
-            Current tensor state. Required when ``input_dependent=True`` and
-            converted to scalar query features via ``scalar_extractor``.
+            Supply the current state for input-dependent queries with multiple
+            sources. Independent queries ignore this argument.
 
         Returns
         -------
@@ -226,10 +233,13 @@ class DepthAttnRes(NativeOP):
     def _checkpoint_modules(self) -> tuple[str, ...]:
         return ("key_norm", "query_proj") if self.input_dependent else ("key_norm",)
 
-    def serialize(self) -> dict[str, Any]:
+    def _variables(self) -> dict[str, np.ndarray]:
         variables = collect_module_variables(self, self._checkpoint_modules())
         if not self.input_dependent:
             variables["adamw_pseudo_query"] = to_numpy_array(self.adamw_pseudo_query)
+        return variables
+
+    def serialize(self) -> dict[str, Any]:
         return {
             "@class": "DepthAttnRes",
             "@version": 1,
@@ -238,11 +248,11 @@ class DepthAttnRes(NativeOP):
                 "input_dependent": self.input_dependent,
                 "eps": self.eps,
                 "bias": self.query_bias,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+                "precision": precision_name(self.precision),
                 "trainable": self.trainable,
                 "seed": None,
             },
-            "@variables": variables,
+            "@variables": self._variables(),
         }
 
     @classmethod

@@ -31,6 +31,7 @@ from deepmd.dpmodel.binding import (
 from deepmd.dpmodel.math.lebedev import (
     LEBEDEV_PRECISION_TO_NPOINTS,
     load_lebedev_rule,
+    product_lebedev_rule,
 )
 from deepmd.dpmodel.math.spherical_harmonics import (
     real_spherical_harmonics,
@@ -38,14 +39,17 @@ from deepmd.dpmodel.math.spherical_harmonics import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
 
 from .indexing import (
-    build_l_major_index,
-    build_m_major_index,
+    build_rotate_inv_rescale,
+    coefficient_layout,
+    map_degree_idx,
+    resolve_mmax,
     so3_packed_index,
 )
 from .wignerd import (
@@ -79,11 +83,7 @@ class BaseGridProjector(NativeOP):
         coefficient_layout: str,
     ) -> None:
         self.lmax = int(lmax)
-        self.mmax = int(self.lmax if mmax is None else mmax)
-        if self.mmax < 0:
-            raise ValueError("`mmax` must be non-negative")
-        if self.mmax > self.lmax:
-            raise ValueError("`mmax` must be <= `lmax`")
+        self.mmax = resolve_mmax(self.lmax, mmax)
         self.coefficient_layout = str(coefficient_layout).lower()
         if self.coefficient_layout not in {"packed", "m_major"}:
             raise ValueError(
@@ -91,7 +91,6 @@ class BaseGridProjector(NativeOP):
             )
         self.precision = precision
         self.n_frames = int(n_frames)
-        self.packed_dim = int((self.lmax + 1) ** 2)
 
         coeff_index = self._build_coefficient_index()
         to_grid_mat, from_grid_mat = self._build_projection_mats(coeff_index)
@@ -153,11 +152,9 @@ class BaseGridProjector(NativeOP):
 
     def _build_coefficient_index(self) -> np.ndarray:
         """Build the coefficient subset consumed by the projector matrices."""
-        if self.coefficient_layout == "m_major":
-            return build_m_major_index(self.lmax, self.mmax)
-        if self.mmax == self.lmax:
-            return np.arange((self.lmax + 1) ** 2, dtype=np.int64)
-        return build_l_major_index(self.lmax, self.mmax)
+        return coefficient_layout(
+            self.lmax, self.mmax, m_major=self.coefficient_layout == "m_major"
+        )[0]
 
     def _build_projection_mats(
         self,
@@ -205,7 +202,7 @@ class S2GridProjector(BaseGridProjector):
     ) -> None:
         self.parity = bool(parity)
         lmax_i = int(lmax)
-        mmax_i = int(lmax_i if mmax is None else mmax)
+        mmax_i = resolve_mmax(lmax_i, mmax)
         self.grid_method = str(grid_method).lower()
         if self.grid_method not in {"e3nn", "lebedev"}:
             raise ValueError("`grid_method` must be either 'e3nn' or 'lebedev'")
@@ -218,12 +215,8 @@ class S2GridProjector(BaseGridProjector):
         )
         if self.grid_method == "e3nn":
             self.phi_resolution, self.theta_resolution = self.grid_resolution_list
-            self.lebedev_precision = 0
-            self.lebedev_npoints = 0
         else:
-            self.phi_resolution = 0
-            self.theta_resolution = 0
-            self.lebedev_precision, self.lebedev_npoints = self.grid_resolution_list
+            self.lebedev_precision = self.grid_resolution_list[0]
 
         super().__init__(
             lmax=lmax_i,
@@ -233,28 +226,6 @@ class S2GridProjector(BaseGridProjector):
             coefficient_layout=coefficient_layout,
         )
 
-    def _rescale_truncated_orders(self, mat: np.ndarray) -> None:
-        if self.lmax == self.mmax:
-            return
-        for degree in range(self.lmax + 1):
-            if degree <= self.mmax:
-                continue
-            start_idx = degree * degree
-            length = 2 * degree + 1
-            rescale = math.sqrt(length / float(2 * self.mmax + 1))
-            mat[:, :, start_idx : start_idx + length] *= rescale
-
-    def _rescale_truncated_matrix(self, mat: np.ndarray) -> None:
-        if self.lmax == self.mmax:
-            return
-        for degree in range(self.lmax + 1):
-            if degree <= self.mmax:
-                continue
-            start_idx = degree * degree
-            length = 2 * degree + 1
-            rescale = math.sqrt(length / float(2 * self.mmax + 1))
-            mat[:, start_idx : start_idx + length] *= rescale
-
     def _build_projection_mats(
         self,
         coeff_index: np.ndarray,
@@ -263,7 +234,9 @@ class S2GridProjector(BaseGridProjector):
             return self._quadrature_matrices(
                 coeff_index, *load_lebedev_rule(self.lebedev_precision)
             )
-        to_grid, from_grid = self._build_e3nn_projection_mats(coeff_index)
+        to_grid, from_grid = self._quadrature_matrices(
+            coeff_index, *self._product_grid()
+        )
         if (
             self.parity
             and self.phi_resolution % 2 == 0
@@ -277,23 +250,13 @@ class S2GridProjector(BaseGridProjector):
                 (self.theta_resolution - 1 - beta[:, None]) * self.phi_resolution
                 + (alpha[None, :] + self.phi_resolution // 2) % self.phi_resolution
             ).reshape(-1)
-            sign = np.asarray([(-1) ** math.isqrt(int(index)) for index in coeff_index])
+            sign = (-1) ** map_degree_idx(self.lmax)[coeff_index]
             to_grid = 0.5 * (to_grid + to_grid[antipode] * sign[None, :])
             from_grid = 0.5 * (from_grid + from_grid[:, antipode] * sign[:, None])
         return to_grid, from_grid
 
-    def _build_e3nn_projection_mats(
-        self,
-        coeff_index: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        # Under the component normalization, the e3nn ``ToS2Grid``/``FromS2Grid``
-        # product-grid buffers evaluate the real spherical harmonics on the
-        # ``(beta, alpha)`` tensor-product grid: sampling
-        # ``real_spherical_harmonics`` on those grid points reproduces
-        # ``einsum("mbi,am->bai", ToS2Grid.shb, ToS2Grid.sha)``, and synthesis of
-        # the from-grid matrix multiplies in the e3nn beta quadrature weights.
-        # This keeps the e3nn and Lebedev S2 backends drop-in replacements for
-        # the same grid net.
+    def _product_grid(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return e3nn directions and normalized weights in (beta, alpha) order."""
         res_beta = int(self.theta_resolution)
         res_alpha = int(self.phi_resolution)
         betas = (np.arange(res_beta, dtype=np.float64) + 0.5) / res_beta * math.pi
@@ -306,16 +269,6 @@ class S2GridProjector(BaseGridProjector):
                 np.sin(beta_grid) * np.cos(alpha_grid),
             ],
             axis=-1,
-        )
-        harmonics = real_spherical_harmonics(grid_points, self.lmax)
-        scale = math.sqrt(float(self.lmax + 1))
-        degree_factors = np.asarray(
-            [
-                float(2 * degree + 1)
-                for degree in range(self.lmax + 1)
-                for _ in range(2 * degree + 1)
-            ],
-            dtype=np.float64,
         )
         # e3nn beta quadrature weights (``FromS2Grid._quadrature_weights``),
         # one weight per beta row, scaled by ``res_beta**2 / res_alpha``.
@@ -339,49 +292,23 @@ class S2GridProjector(BaseGridProjector):
         )
         quad_weight /= 2.0 * (2 * half) ** 2
         quad_weight = quad_weight * (res_beta**2 / res_alpha)
-        to_grid_mat = harmonics / scale
-        from_grid_mat = harmonics * (
-            quad_weight[:, None, None] * scale * degree_factors[None, None, :]
-        )
-        self._rescale_truncated_orders(to_grid_mat)
-        self._rescale_truncated_orders(from_grid_mat)
-
-        to_grid_mat = np.reshape(to_grid_mat, (res_beta * res_alpha, -1))[
-            :, coeff_index
-        ]
-        from_grid_mat = np.reshape(from_grid_mat, (res_beta * res_alpha, -1)).T[
-            coeff_index, :
-        ]
-        return to_grid_mat, from_grid_mat
+        return grid_points.reshape(-1, 3), np.repeat(quad_weight, res_alpha)
 
     def _quadrature_matrices(
         self, coeff_index: np.ndarray, points: np.ndarray, weights: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         points = np.asarray(points, dtype=np.float64)
         weights = np.asarray(weights, dtype=np.float64)
-        # exact numpy replacement for e3nn spherical_harmonics(
-        #     list(range(lmax + 1)), points, normalize=True, normalization="norm")
-        harmonics = real_spherical_harmonics(points, self.lmax)
-        # Match the component-normalized product-grid convention used by
-        # e3nn's ToS2Grid/FromS2Grid pair so both S2 backends are drop-in
-        # replacements for the same grid net.
+        # Each degree has unit norm on the unit sphere. The analysis factor
+        # 2l+1 inverts its spherical average. Truncated orders receive the
+        # same amplitude compensation in synthesis and analysis.
+        degrees = map_degree_idx(self.lmax)[coeff_index]
+        harmonics = real_spherical_harmonics(points, self.lmax)[:, coeff_index]
         scale = math.sqrt(float(self.lmax + 1))
-        degree_factors = np.asarray(
-            [
-                float(2 * degree + 1)
-                for degree in range(self.lmax + 1)
-                for _ in range(2 * degree + 1)
-            ],
-            dtype=np.float64,
-        )
-        to_grid_mat = harmonics / scale
-        from_grid_mat = harmonics * (weights[:, None] * scale * degree_factors[None, :])
-        self._rescale_truncated_matrix(to_grid_mat)
-        self._rescale_truncated_matrix(from_grid_mat)
-
-        to_grid_mat = to_grid_mat[:, coeff_index]
-        from_grid_mat = from_grid_mat[:, coeff_index].T
-        return to_grid_mat, from_grid_mat
+        compensation = build_rotate_inv_rescale(self.lmax, self.mmax, degrees)
+        synthesis = (harmonics / scale) * compensation
+        analysis = harmonics * (weights[:, None] * scale * (2 * degrees + 1))
+        return synthesis, (analysis * compensation).T
 
     def serialize(self) -> dict[str, Any]:
         return {
@@ -391,7 +318,7 @@ class S2GridProjector(BaseGridProjector):
                 "lmax": self.lmax,
                 "parity": self.parity,
                 "mmax": self.mmax,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+                "precision": precision_name(self.precision),
                 "grid_resolution_list": self.grid_resolution_list,
                 "coefficient_layout": self.coefficient_layout,
                 "grid_method": self.grid_method,
@@ -433,24 +360,23 @@ class SO3GridProjector(BaseGridProjector):
         coefficient_layout: str = "packed",
     ) -> None:
         lmax_i = int(lmax)
-        mmax_i = int(lmax_i if mmax is None else mmax)
         self.kmax = int(kmax)
-        if self.kmax < 0:
-            raise ValueError("`kmax` must be non-negative")
-        self.frame_set = _build_so3_frame_set(self.kmax)
-        self.frame_zero_index = self.frame_set.index(0)
-        self.lebedev_precision, self.lebedev_npoints, self.n_gamma = resolve_so3_grid(
-            lmax_i,
-            kmax=self.kmax,
-            lebedev_precision=lebedev_precision,
+        self.lebedev_precision, _, self.n_gamma = resolve_so3_grid(
+            lmax_i, kmax=self.kmax, lebedev_precision=lebedev_precision
         )
+        self.frame_set = [
+            0,
+            *(frame for k in range(1, self.kmax + 1) for frame in (-k, k)),
+        ]
+        self.frame_zero_index = 0
         super().__init__(
             lmax=lmax_i,
-            mmax=mmax_i,
+            mmax=mmax,
             precision=precision,
             n_frames=len(self.frame_set),
             coefficient_layout=coefficient_layout,
         )
+        # Persist the ordered frame labels alongside the projection matrices.
         set_buffer(self, "frame_values", np.asarray(self.frame_set, dtype=np.int64))
 
     def _build_projection_mats(
@@ -487,23 +413,16 @@ class SO3GridProjector(BaseGridProjector):
         to_grid_mat = np.zeros((grid_size, coeff_dim), dtype=np.float64)
         from_grid_mat = np.zeros((coeff_dim, grid_size), dtype=np.float64)
 
-        for degree in range(self.lmax + 1):
-            degree_factor = float(2 * degree + 1)
-            for m_order in range(-degree, degree + 1):
-                packed_idx = so3_packed_index(degree, m_order)
-                coeff_positions = np.argwhere(coeff_index == packed_idx)
-                if coeff_positions.size == 0:
+        degrees = map_degree_idx(self.lmax)[coeff_index]
+        for pos, (row, degree) in enumerate(zip(coeff_index, degrees, strict=True)):
+            for frame_pos, frame_order in enumerate(self.frame_set):
+                if abs(frame_order) > degree:
                     continue
-                coeff_pos = int(coeff_positions[0, 0])
-                for frame_pos, frame_order in enumerate(self.frame_set):
-                    flat_idx = coeff_pos * len(self.frame_set) + frame_pos
-                    if abs(frame_order) > degree:
-                        continue
-                    row = so3_packed_index(degree, m_order)
-                    col = so3_packed_index(degree, frame_order)
-                    values = wigner_grid[:, row, col]
-                    to_grid_mat[:, flat_idx] = values
-                    from_grid_mat[flat_idx, :] = degree_factor * haar_weight * values
+                flat_idx = pos * self.n_frames + frame_pos
+                col = so3_packed_index(int(degree), frame_order)
+                values = wigner_grid[:, row, col]
+                to_grid_mat[:, flat_idx] = values
+                from_grid_mat[flat_idx, :] = (2 * degree + 1) * haar_weight * values
         return to_grid_mat, from_grid_mat
 
     def serialize(self) -> dict[str, Any]:
@@ -514,7 +433,7 @@ class SO3GridProjector(BaseGridProjector):
                 "lmax": self.lmax,
                 "mmax": self.mmax,
                 "kmax": self.kmax,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+                "precision": precision_name(self.precision),
                 "lebedev_precision": self.lebedev_precision,
                 "coefficient_layout": self.coefficient_layout,
             },
@@ -543,9 +462,9 @@ def resolve_s2_grid_resolution(
     """
     Resolve the default S2 grid resolution.
 
-    For ``method='e3nn'``, the automatic default uses even azimuthal sampling
-    ``R_phi = 2 * mmax + 4`` and even polar sampling
-    ``R_theta = ceil_even(3 * lmax + 2)``.
+    For ``method='e3nn'``, the azimuthal grid integrates the product of
+    two input harmonics and an output harmonic. Its even point count must
+    exceed ``3 * mmax``. The polar grid has ``ceil_even(3 * lmax + 2)`` points.
 
     For ``method='lebedev'``, the automatic default picks the smallest packaged
     Lebedev rule whose algebraic precision is at least ``3 * lmax`` and returns
@@ -555,18 +474,30 @@ def resolve_s2_grid_resolution(
     if method not in {"e3nn", "lebedev"}:
         raise ValueError("`method` must be either 'e3nn' or 'lebedev'")
     if method == "lebedev":
-        required_precision = 3 * int(lmax)
-        for precision, n_points in LEBEDEV_PRECISION_TO_NPOINTS.items():
-            if precision >= required_precision:
-                return [precision, n_points]
-        raise ValueError(
-            f"No packaged Lebedev rule has precision >= {required_precision}"
-        )
+        return list(product_lebedev_rule(lmax))
 
-    phi_resolution = 2 * int(mmax) + 4
+    phi_resolution = max(2 * int(mmax) + 4, 3 * int(mmax) + 1)
+    phi_resolution += phi_resolution % 2
     theta_resolution = 3 * int(lmax) + 2
     theta_resolution += theta_resolution % 2
     return [phi_resolution, theta_resolution]
+
+
+def full_s2_grid_resolution(lmax: int, *, method: str) -> list[int]:
+    """Use square e3nn sampling for complete node coefficients."""
+    resolution = resolve_s2_grid_resolution(lmax, lmax, method=method)
+    if method.lower() == "e3nn":
+        return [max(resolution)] * 2
+    return resolution
+
+
+def _lebedev_rule(precision: int) -> tuple[int, int]:
+    """Resolve a requested algebraic precision to its packaged rule."""
+    precision = int(precision)
+    points = LEBEDEV_PRECISION_TO_NPOINTS.get(precision)
+    if points is None:
+        raise ValueError(f"Lebedev rule with precision {precision} is not packaged")
+    return precision, points
 
 
 def resolve_so3_grid(
@@ -587,30 +518,13 @@ def resolve_so3_grid(
     kmax_i = int(kmax)
     if kmax_i < 0:
         raise ValueError("`kmax` must be non-negative")
-    if lebedev_precision is None:
-        required_precision = 3 * lmax_i
-        for precision, n_points in LEBEDEV_PRECISION_TO_NPOINTS.items():
-            if precision >= required_precision:
-                lebedev_precision = precision
-                lebedev_npoints = n_points
-                break
-        else:
-            raise ValueError(
-                f"No packaged Lebedev rule has precision >= {required_precision}"
-            )
-    else:
-        lebedev_precision = int(lebedev_precision)
-        lebedev_npoints = LEBEDEV_PRECISION_TO_NPOINTS.get(lebedev_precision)
-        if lebedev_npoints is None:
-            raise ValueError(
-                f"Lebedev rule with precision {lebedev_precision} is not packaged"
-            )
-
-    # A quadratic product followed by analysis can contain gamma frequencies up
-    # to ``3*kmax``.  A uniform grid with more samples than that frequency
-    # resolves the integer Fourier modes exactly.
-    n_gamma = 1 if kmax_i == 0 else 3 * kmax_i + 1
-    return int(lebedev_precision), int(lebedev_npoints), int(n_gamma)
+    precision, points = (
+        product_lebedev_rule(lmax_i)
+        if lebedev_precision is None
+        else _lebedev_rule(lebedev_precision)
+    )
+    # Uniform gamma sampling must resolve frequencies up to 3*kmax.
+    return precision, points, 3 * kmax_i + 1
 
 
 def _normalize_s2_grid_resolution(
@@ -631,7 +545,7 @@ def _normalize_s2_grid_resolution(
             )
         precision = int(grid_resolution_list[0])
         n_points = int(grid_resolution_list[1])
-        expected_n_points = LEBEDEV_PRECISION_TO_NPOINTS.get(precision)
+        _, expected_n_points = _lebedev_rule(precision)
         if expected_n_points != n_points:
             raise ValueError(
                 "Lebedev `grid_resolution_list` must match a packaged "
@@ -647,11 +561,3 @@ def _normalize_s2_grid_resolution(
     if method == "e3nn" and resolution[1] % 2:
         raise ValueError("The e3nn S2 grid requires an even polar resolution.")
     return resolution
-
-
-def _build_so3_frame_set(kmax: int) -> list[int]:
-    """Build the symmetric frame-index set with zero first."""
-    kmax_i = int(kmax)
-    if kmax_i < 0:
-        raise ValueError("`kmax` must be non-negative")
-    return [0, *[frame for kk in range(1, kmax_i + 1) for frame in (-kk, kk)]]

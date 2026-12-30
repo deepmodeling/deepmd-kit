@@ -13,18 +13,15 @@ from typing import (
 )
 
 import deepmd
+from deepmd.build_info import (
+    GLOBAL_CONFIG,
+)
 from deepmd.citation import (
     SOFTWARE_KEY,
     bibliography,
 )
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
-)
-from deepmd.execution.runtime.build import (
-    GLOBAL_CONFIG,
-)
-from deepmd.execution.runtime.threads import (
-    get_default_nthreads,
 )
 from deepmd.loggers import (
     is_node_main_process,
@@ -53,19 +50,6 @@ _WELCOME = (
 )
 
 
-def _host_names() -> tuple[str, list[str]]:
-    """Collect MPI host names before selecting which ranks log the summary."""
-    host = socket.gethostname()
-    try:
-        from mpi4py import (
-            MPI,
-        )
-    except ImportError:
-        return host, [host]
-    comm = MPI.COMM_WORLD
-    return host, comm.allgather(host) if comm.Get_size() > 1 else [host]
-
-
 def log_training_summary() -> None:
     """Report the build, execution device and distributed training environment."""
     import torch
@@ -73,8 +57,10 @@ def log_training_summary() -> None:
     from deepmd.execution.runtime import (
         env,
     )
+    from deepmd.execution.runtime.threads import (
+        get_default_nthreads,
+    )
 
-    nodename, nodelist = _host_names()
     if not is_node_main_process():
         return
     build_info = {
@@ -87,10 +73,7 @@ def log_training_summary() -> None:
         "Build Variant": GLOBAL_CONFIG["dp_variant"].upper(),
         "PT Ver": f"v{torch.__version__}-g{torch.version.git_version[:11]}",
     }
-    if len(nodelist) > 1:
-        build_info["World Size"] = str(len(nodelist))
-        build_info["Node List"] = ", ".join(dict.fromkeys(nodelist))
-    build_info["Running on"] = nodename
+    build_info["Running on"] = socket.gethostname()
     build_info["Computing Device"] = str(env.DEVICE).upper()
     if env.DEVICE.type == "cuda":
         build_info["Device Name"] = torch.cuda.get_device_name(env.DEVICE)
@@ -105,13 +88,15 @@ def log_training_summary() -> None:
     if torch.version.cuda is not None or torch.version.hip is not None:
         build_info["Visible GPU Count"] = str(torch.cuda.device_count())
 
-    world_size = os.environ.get("WORLD_SIZE")
-    if world_size is not None:
-        processes = f"{world_size} total"
-        local_world_size = os.environ.get("LOCAL_WORLD_SIZE")
-        if local_world_size is not None:
-            processes += f", {local_world_size} on this node"
-        build_info["Distributed Processes"] = processes
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        world_size = str(torch.distributed.get_world_size())
+    else:
+        world_size = os.environ.get("WORLD_SIZE", "1")
+    processes = f"{world_size} total"
+    local_size = os.environ.get("LOCAL_WORLD_SIZE", "1" if world_size == "1" else None)
+    if local_size is not None:
+        processes += f", {local_size} on this node"
+    build_info["Distributed Processes"] = processes
 
     intra, inter = get_default_nthreads()
     build_info["Num Intra Threads"] = str(intra)
@@ -145,9 +130,7 @@ def log_parameter_counts(
         The ``(trainable, total)`` parameter count of each task, keyed by task
         key and ordered as the trainer orders its tasks.
     multi_task : bool
-        Whether the run trains several task branches. Tasks may share
-        parameters, which per-task counts cannot express, so a multi-task run
-        is reported per task and flagged as approximate.
+        Whether the run trains named task branches.
     """
     if not multi_task:
         trainable, total = next(iter(counts.values()))
@@ -155,10 +138,8 @@ def log_parameter_counts(
             f"Model Params:  {total / 1e6:.3f} M   (Trainable: {trainable / 1e6:.3f} M)"
         )
         return
-    log.warning(
-        "In multitask mode, parameters may be shared across tasks. "
-        "The following per-task counts may include duplicates.",
-        extra={"rank_scope": "node"},
+    log.info(
+        "Counts are per task. Summing them can count shared parameters more than once."
     )
     for task_key, (trainable, total) in counts.items():
         log.info(
@@ -176,29 +157,16 @@ def log_hessian_precision(
     """Report precision settings overridden by Hessian supervision."""
     import torch
 
-    groups: dict[str, list[str]] = {}
-    for key, task in tasks.items():
-        if task.hessian_method is None:
-            continue
-        # An unset schedule leaves autocast to each descriptor.
-        autocast = (
-            any(getattr(m, "use_amp", False) for m in task.model.modules())
-            if amp_dtype is None
-            else amp_dtype in (torch.bfloat16, torch.float16)
-        )
-        disabled = []
-        if autocast:
-            disabled.append("AMP autocast")
-        if matmul_precision != "highest":
-            disabled.append("TF32")
-        if disabled:
-            groups.setdefault(" and ".join(disabled), []).append(key)
-    if groups:
-        changes = (
-            f"{modes} for {', '.join(map(repr, keys))}" if len(tasks) > 1 else modes
-            for modes, keys in groups.items()
-        )
+    disabled = []
+    if amp_dtype in (torch.bfloat16, torch.float16):
+        disabled.append("AMP autocast")
+    if matmul_precision != "highest":
+        disabled.append("TF32")
+    keys = [key for key, task in tasks.items() if task.loss.hessian_method is not None]
+    if disabled and keys:
+        modes = " and ".join(disabled)
+        if len(tasks) > 1:
+            modes += f" for {', '.join(map(repr, keys))}"
         log.info(
-            "Hessian supervision disables %s. Model precision is preserved.",
-            ", ".join(changes),
+            "Hessian supervision disables %s. Model precision is preserved.", modes
         )

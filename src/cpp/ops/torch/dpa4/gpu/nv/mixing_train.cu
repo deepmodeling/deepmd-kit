@@ -17,8 +17,8 @@
 // this operator keeps the whole traversal inside one call. The forward saves
 // only the stacked pre-activations ``z_all`` and the final gated activation
 // ``u_final``: the backward walks the residual recursion in reverse and
-// recovers every layer's input as ``u_l = u_{l+1} - act(z_l)`` from the
-// saved pre-activation, so no per-layer activation is stored.
+// recovers intermediate inputs as ``u_l = u_{l+1} - act(z_l)`` only for
+// the weight gradients. The first layer reads its original input.
 //
 // Block GEMMs and the whole-edge weight-gradient contractions run through
 // cuBLASLt on strided views of the (F, E, ROW) buffers. The library writes the
@@ -26,11 +26,6 @@
 // temporary-and-copy fallback used by a non-contiguous ATen output. The
 // elementwise bodies run as the CUDA kernels below, one thread per
 // (focus, edge, group, channel) site.
-//
-// The mathematics mirrors the fused Triton operators of
-// ``so2_value_path.py`` (`_mixing_stack_reference` and
-// ``_mixing_stack_backward_reference`` are the eager ground truths shared by
-// both implementations).
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -42,33 +37,29 @@
 #include <tuple>
 #include <vector>
 
+#include "dpa4/gpu/nv/launch_check.h"
+#include "math/gpu/nv/linear/cublaslt_train.h"
 #include "sezm_train_ops.cuh"
-#include "train/gpu/nv/linear/cublaslt_train.h"
 
 namespace {
 
 constexpr int kThreads = 256;
 
-#define DPA4_CHECK_LAUNCH(what)                                           \
-  do {                                                                    \
-    cudaError_t err = cudaGetLastError();                                 \
-    TORCH_CHECK(err == cudaSuccess, what, ": ", cudaGetErrorString(err)); \
-  } while (0)
+using dpa4_sezm_kernels::sigmoid_a;
 
-// Pointwise math in the accumulator type ``acc_type<scalar_t>``: float for the
-// float and bfloat16 storage types, double for the optional float64 build.
-template <typename acc_t>
-__device__ __forceinline__ acc_t exp_a(acc_t x) {
-  return exp(x);
-}
-template <>
-__device__ __forceinline__ float exp_a<float>(float x) {
-  return __expf(x);
-}
+struct GateSite {
+  bool scalar;
+  long r0, rn, rp, logit;
+};
 
-template <typename acc_t>
-__device__ __forceinline__ acc_t sigmoid_a(acc_t x) {
-  return acc_t(1) / (acc_t(1) + exp_a(-x));
+__device__ __forceinline__ GateSite gate_site(long tid, int lmax, int cf) {
+  const long row = tid / cf;
+  const int slot = row % (lmax + 1);
+  const long fe = row / (lmax + 1);
+  const long r0 = (fe * (3 * lmax + 1) + slot) * cf + tid % cf;
+  const long width = lmax * cf;
+  return {slot == 0, r0, r0 + width, r0 + 2 * width,
+          (fe * lmax + slot - 1) * cf + tid % cf};
 }
 
 template <typename acc_t>
@@ -101,24 +92,13 @@ __global__ void mixing_gate_fwd_kernel(const scalar_t* __restrict__ u,
   if (tid >= total) {
     return;
   }
-  const int c = tid % cf;
-  const long rest = tid / cf;
-  const int slot = rest % (lmax + 1);
-  const long fe = rest / (lmax + 1);
-
-  const int row_w = (3 * lmax + 1) * cf;
-  const long base = fe * row_w;
-  if (slot == 0) {
-    const acc_t zs = (acc_t)z[base + c];
-    u_next[base + c] = (scalar_t)((acc_t)u[base + c] + zs * sigmoid_a(zs));
+  const auto [scalar, r0, rn, rp, q_idx] = gate_site(tid, lmax, cf);
+  if (scalar) {
+    const acc_t zs = (acc_t)z[r0];
+    u_next[r0] = (scalar_t)((acc_t)u[r0] + zs * sigmoid_a(zs));
     return;
   }
-  const int g = slot - 1;
-  const acc_t sg =
-      sigmoid_a((acc_t)gate_logit[fe * (long)(lmax * cf) + g * cf + c]);
-  const long r0 = base + (long)(1 + g) * cf + c;
-  const long rn = base + (long)(lmax + 1 + g) * cf + c;
-  const long rp = base + (long)(2 * lmax + 1 + g) * cf + c;
+  const acc_t sg = sigmoid_a((acc_t)gate_logit[q_idx]);
   u_next[r0] = (scalar_t)((acc_t)u[r0] + (acc_t)z[r0] * sg);
   u_next[rn] = (scalar_t)((acc_t)u[rn] + (acc_t)z[rn] * sg);
   u_next[rp] = (scalar_t)((acc_t)u[rp] + (acc_t)z[rp] * sg);
@@ -183,38 +163,27 @@ __global__ void mixing_gate_bwd_kernel(scalar_t* __restrict__ g,
   if (tid >= total) {
     return;
   }
-  const int c = tid % cf;
-  const long rest = tid / cf;
-  const int slot = rest % (lmax + 1);
-  const long fe = rest / (lmax + 1);
-
-  const int row_w = (3 * lmax + 1) * cf;
-  const long base = fe * row_w;
-  if (slot == 0) {
-    const acc_t zs = (acc_t)z[base + c];
-    acc_t gs = (acc_t)g[base + c];
+  const auto [scalar, r0, rn, rp, q_idx] = gate_site(tid, lmax, cf);
+  if (scalar) {
+    const acc_t zs = (acc_t)z[r0];
+    acc_t gs = (acc_t)g[r0];
     if (grad_u_up != nullptr) {
-      const scalar_t merged = (scalar_t)(gs + (acc_t)grad_u_up[base + c]);
-      g[base + c] = merged;
+      const scalar_t merged = (scalar_t)(gs + (acc_t)grad_u_up[r0]);
+      g[r0] = merged;
       gs = (acc_t)merged;
     }
     const acc_t s0 = sigmoid_a(zs);
     scalar_t gzs = (scalar_t)(gs * silu_grad_a(zs, s0));
     if (grad_z_up != nullptr) {
-      gzs = (scalar_t)((acc_t)gzs + (acc_t)grad_z_up[base + c]);
+      gzs = (scalar_t)((acc_t)gzs + (acc_t)grad_z_up[r0]);
     }
-    gz[base + c] = gzs;
+    gz[r0] = gzs;
     if (u_prev != nullptr) {
-      u_prev[base + c] = (scalar_t)((acc_t)u_next[base + c] - zs * s0);
+      u_prev[r0] = (scalar_t)((acc_t)u_next[r0] - zs * s0);
     }
     return;
   }
-  const int gi = slot - 1;
-  const long q_idx = fe * (long)(lmax * cf) + gi * cf + c;
   const acc_t sg = sigmoid_a((acc_t)gate_logit[q_idx]);
-  const long r0 = base + (long)(1 + gi) * cf + c;
-  const long rn = base + (long)(lmax + 1 + gi) * cf + c;
-  const long rp = base + (long)(2 * lmax + 1 + gi) * cf + c;
   acc_t g0 = (acc_t)g[r0], gn = (acc_t)g[rn], gp = (acc_t)g[rp];
   if (grad_u_up != nullptr) {
     const scalar_t merged0 = (scalar_t)(g0 + (acc_t)grad_u_up[r0]);
@@ -270,7 +239,6 @@ __global__ void mixing_2nd_gate_kernel(const scalar_t* __restrict__ hz,
                                        const scalar_t* __restrict__ g,
                                        const scalar_t* __restrict__ z,
                                        const scalar_t* __restrict__ gate_logit,
-                                       scalar_t* __restrict__ grad_gz_up,
                                        scalar_t* __restrict__ head,
                                        scalar_t* __restrict__ dz,
                                        scalar_t* __restrict__ dq,
@@ -282,46 +250,25 @@ __global__ void mixing_2nd_gate_kernel(const scalar_t* __restrict__ hz,
   if (tid >= total) {
     return;
   }
-  const int c = tid % cf;
-  const long rest = tid / cf;
-  const int slot = rest % (lmax + 1);
-  const long fe = rest / (lmax + 1);
-
-  const int row_w = (3 * lmax + 1) * cf;
-  const long base = fe * row_w;
-  if (slot == 0) {
-    const acc_t zs = (acc_t)z[base + c];
-    const acc_t gs = (acc_t)g[base + c];
-    const acc_t hzs = (acc_t)hz[base + c];
+  const auto [scalar, r0, rn, rp, q_idx] = gate_site(tid, lmax, cf);
+  if (scalar) {
+    const acc_t zs = (acc_t)z[r0];
+    const acc_t gs = (acc_t)g[r0];
+    const acc_t hzs = (acc_t)hz[r0];
     const acc_t s0 = sigmoid_a(zs);
-    if (grad_gz_up != nullptr) {
-      grad_gz_up[base + c] = hz[base + c];
-    }
-    head[base + c] =
-        (scalar_t)((acc_t)head[base + c] + hzs * silu_grad_a(zs, s0));
-    dz[base + c] = (scalar_t)(hzs * gs * silu_grad2_a(zs, s0));
+    head[r0] = (scalar_t)((acc_t)head[r0] + hzs * silu_grad_a(zs, s0));
+    dz[r0] = (scalar_t)(hzs * gs * silu_grad2_a(zs, s0));
     return;
   }
-  const int gi = slot - 1;
-  const long q_idx = fe * (long)(lmax * cf) + gi * cf + c;
   const acc_t sg = sigmoid_a((acc_t)gate_logit[q_idx]);
   const acc_t d_sig = sg * (acc_t(1) - sg);
   const acc_t dd_sig = d_sig * (acc_t(1) - acc_t(2) * sg);
   const acc_t hq = (acc_t)hq_eff[q_idx];
   const acc_t w = hq * d_sig;
 
-  const long r0 = base + (long)(1 + gi) * cf + c;
-  const long rn = base + (long)(lmax + 1 + gi) * cf + c;
-  const long rp = base + (long)(2 * lmax + 1 + gi) * cf + c;
   const acc_t g0 = (acc_t)g[r0], gn = (acc_t)g[rn], gp = (acc_t)g[rp];
   const acc_t z0 = (acc_t)z[r0], zn = (acc_t)z[rn], zp = (acc_t)z[rp];
   const acc_t h0 = (acc_t)hz[r0], hn = (acc_t)hz[rn], hp = (acc_t)hz[rp];
-
-  if (grad_gz_up != nullptr) {
-    grad_gz_up[r0] = hz[r0];
-    grad_gz_up[rn] = hz[rn];
-    grad_gz_up[rp] = hz[rp];
-  }
 
   const acc_t sum_gz = g0 * z0 + gn * zn + gp * zp;
   const acc_t sum_hg = h0 * g0 + hn * gn + hp * gp;
@@ -338,6 +285,27 @@ __global__ void mixing_2nd_gate_kernel(const scalar_t* __restrict__ hz,
   dz[r0] = (scalar_t)(w * g0);
   dz[rn] = (scalar_t)(w * gn);
   dz[rp] = (scalar_t)(w * gp);
+}
+
+// All lanes participate. Only thread zero reads the block sum.
+template <typename acc_t>
+__device__ __forceinline__ acc_t competition_sum(acc_t acc) {
+  __shared__ acc_t warp_sums[32];
+  for (int off = 16; off > 0; off >>= 1) {
+    acc += __shfl_down_sync(0xffffffff, acc, off);
+  }
+  if ((threadIdx.x & 31) == 0) {
+    warp_sums[threadIdx.x >> 5] = acc;
+  }
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    acc = (threadIdx.x < (int)((blockDim.x + 31) >> 5)) ? warp_sums[threadIdx.x]
+                                                        : acc_t(0);
+    for (int off = 16; off > 0; off >>= 1) {
+      acc += __shfl_down_sync(0xffffffff, acc, off);
+    }
+  }
+  return acc;
 }
 
 // ---------------------------------------------------------------------------
@@ -394,32 +362,18 @@ __global__ void mixing_2nd_final_kernel(
   if (!apply_alpha) {
     return;
   }
-  __shared__ acc_t warp_sums[32];
-  for (int off = 16; off > 0; off >>= 1) {
-    acc += __shfl_down_sync(0xffffffff, acc, off);
-  }
-  if ((threadIdx.x & 31) == 0) {
-    warp_sums[threadIdx.x >> 5] = acc;
-  }
-  __syncthreads();
-  if (threadIdx.x < 32) {
-    acc = (threadIdx.x < (int)((blockDim.x + 31) >> 5)) ? warp_sums[threadIdx.x]
-                                                        : acc_t(0);
-    for (int off = 16; off > 0; off >>= 1) {
-      acc += __shfl_down_sync(0xffffffff, acc, off);
-    }
-    if (threadIdx.x == 0) {
-      grad_alpha_in[row] = acc;
-    }
+  acc = competition_sum(acc);
+  if (threadIdx.x == 0) {
+    grad_alpha_in[row] = acc;
   }
 }
 
 // ---------------------------------------------------------------------------
 // Entry-side gradient of the final store: g_edge = grad_out * alpha in the
 // focus-major layout. One block owns one (edge, focus) row and simultaneously
-// reduces grad_alpha = sum_r grad_out * x_local / alpha. Label smoothing keeps
-// the competition weight strictly positive, so the division recovers the
-// unscaled output exactly while grad_out and alpha are read only once.
+// reduces grad_alpha = sum_r grad_out * x_local / alpha for nonzero alpha.
+// The contraction uses the stored scaled output. Positive label smoothing
+// supplies a lower bound of label_smoothing / n_focus.
 // ---------------------------------------------------------------------------
 template <typename scalar_t>
 __global__ void mixing_entry_bwd_kernel(
@@ -453,23 +407,9 @@ __global__ void mixing_entry_bwd_kernel(
   if (!apply_alpha) {
     return;
   }
-  __shared__ acc_t warp_sums[32];
-  for (int off = 16; off > 0; off >>= 1) {
-    acc += __shfl_down_sync(0xffffffff, acc, off);
-  }
-  if ((threadIdx.x & 31) == 0) {
-    warp_sums[threadIdx.x >> 5] = acc;
-  }
-  __syncthreads();
-  if (threadIdx.x < 32) {
-    acc = (threadIdx.x < (int)((blockDim.x + 31) >> 5)) ? warp_sums[threadIdx.x]
-                                                        : acc_t(0);
-    for (int off = 16; off > 0; off >>= 1) {
-      acc += __shfl_down_sync(0xffffffff, acc, off);
-    }
-    if (threadIdx.x == 0) {
-      grad_alpha[row] = acc / a;
-    }
+  acc = competition_sum(acc);
+  if (threadIdx.x == 0) {
+    grad_alpha[row] = acc / a;
   }
 }
 
@@ -615,22 +555,6 @@ void lt_weight_grad(const at::Tensor& A,
   lt_contract(A, B, C, C, workspace, stream, true, accumulate);
 }
 
-void check_stack_inputs(const at::Tensor& u0,
-                        const at::Tensor& w0_all,
-                        const at::Tensor& w1_all,
-                        const at::Tensor& gw_all,
-                        int64_t lmax,
-                        int64_t focus_dim,
-                        const char* who) {
-  TORCH_CHECK(u0.is_cuda() && u0.dim() == 3, who,
-              ": u0 must be (F, E, ROW) on CUDA");
-  TORCH_CHECK(u0.size(2) == (3 * lmax + 1) * focus_dim, who,
-              ": row width does not match lmax and focus_dim");
-  TORCH_CHECK(w0_all.size(0) == gw_all.size(0) + 1 &&
-                  w1_all.size(0) == gw_all.size(0) + 1,
-              who, ": block weights must carry the final identity layer");
-}
-
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -646,20 +570,12 @@ at::ScalarType alpha_dtype(at::ScalarType working) {
 std::tuple<at::Tensor, at::Tensor, at::Tensor> mixing_fwd(
     at::Tensor u0,
     const at::Tensor& alpha,
-    const at::Tensor& w0_in,
-    const at::Tensor& w1_in,
-    const at::Tensor& gw_in,
+    const at::Tensor& w0_all,
+    const at::Tensor& w1_all,
+    const at::Tensor& gw_all,
     int64_t lmax,
     int64_t focus_dim,
     bool apply_alpha) {
-  check_stack_inputs(u0, w0_in, w1_in, gw_in, lmax, focus_dim,
-                     "sezm_mixing_fwd");
-  // The composed value path transfers ownership of its private rotation
-  // output. A non-contiguous defensive caller still receives private storage.
-  u0 = u0.contiguous();
-  const at::Tensor w0_all = w0_in.contiguous();
-  const at::Tensor w1_all = w1_in.contiguous();
-  const at::Tensor gw_all = gw_in.contiguous();
   const c10::cuda::CUDAGuard guard(u0.device());
   const long n_focus = u0.size(0);
   const long n_edge = u0.size(1);
@@ -705,7 +621,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> mixing_fwd(
           gate_logit.data_ptr<scalar_t>(), u_next.data_ptr<scalar_t>(),
           gate_total, (int)lmax, (int)focus_dim);
     });
-    DPA4_CHECK_LAUNCH("sezm_mixing_fwd gate");
+    dpa4::check_launch("sezm_mixing_fwd gate");
     u = u_next;
   }
   const at::Tensor u_final = u;
@@ -730,49 +646,28 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> mixing_fwd(
         alpha.data_ptr<acc_t>(), x_local.data_ptr<scalar_t>(), fin_total,
         n_edge, (int)n_focus, (int)row_w, apply_alpha);
   });
-  DPA4_CHECK_LAUNCH("sezm_mixing_fwd final");
+  dpa4::check_launch("sezm_mixing_fwd final");
   return {x_local, z_all, u_final};
 }
 
 // ---------------------------------------------------------------------------
-// First-order backward. Mirrors ``_mixing_stack_backward_reference``; the
-// optional upstream gradients fold the outer graph's cotangents of the saved
-// surfaces into the traversal (they arrive materialized under the force-loss
-// trace). The optional ``u0`` is the stack input; when supplied, the bottom
-// layer's weight gradients and retained input surface use the exact value
-// instead of the recovered one. ``with_weights`` selects the weight-gradient
-// contractions (the training step needs them, a pure gradient propagation
-// does not); ``keep_state`` retains the per-layer surfaces the second order
-// linearizes around, in which case every downstream input surface remains a
-// rolling buffer but the adjoint heads, pre-activation gradients and gate
-// projection logits stack per layer.
+// Upstream gradients of the saved forward surfaces enter the gated layers.
+// Only parameter gradients require recovery of intermediate layer inputs.
 // ---------------------------------------------------------------------------
-std::tuple<at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor>
-mixing_bwd(const at::Tensor& grad_out_in,
-           const at::Tensor& x_local_in,
-           const at::Tensor& z_all_in,
-           const at::Tensor& u_final_in,
-           const at::Tensor& alpha_in,
-           const at::Tensor& w0t_in,
-           const at::Tensor& w1t_in,
-           const at::Tensor& gw_in,
-           const at::Tensor& gwt_in,
-           const c10::optional<at::Tensor>& u0_in,
-           const c10::optional<at::Tensor>& grad_z_up_in,
-           const c10::optional<at::Tensor>& grad_u_up_in,
-           int64_t lmax,
-           int64_t focus_dim,
-           bool apply_alpha,
-           bool with_weights,
-           bool keep_state) {
+MixingGradients mixing_bwd(const at::Tensor& grad_out_in,
+                           const at::Tensor& x_local_in,
+                           const at::Tensor& z_all_in,
+                           const at::Tensor& u_final_in,
+                           const at::Tensor& alpha_in,
+                           const MixingWeights& weights,
+                           const at::Tensor& u0,
+                           const c10::optional<at::Tensor>& grad_z_up_in,
+                           const c10::optional<at::Tensor>& grad_u_up_in,
+                           int64_t lmax,
+                           int64_t focus_dim,
+                           bool apply_alpha,
+                           bool with_weights,
+                           bool keep_state) {
   // The elementwise kernels address flat contiguous rows; caller-side views
   // (a compiled graph may forward them) are materialized here.
   const at::Tensor grad_out = grad_out_in.contiguous();
@@ -780,16 +675,7 @@ mixing_bwd(const at::Tensor& grad_out_in,
   const at::Tensor z_all = z_all_in.contiguous();
   const at::Tensor u_final = u_final_in.contiguous();
   const at::Tensor alpha = alpha_in.contiguous();
-  // The transposed weights feed batched matmuls only, which consume the
-  // strided transpose views directly; materializing them would copy every
-  // block weight once per backward call.
-  const at::Tensor w0t_all = w0t_in;
-  const at::Tensor w1t_all = w1t_in;
-  const at::Tensor gw_all = gw_in.contiguous();
-  const at::Tensor gwt_all = gwt_in;
-  const c10::optional<at::Tensor> u0 =
-      u0_in.has_value() ? c10::optional<at::Tensor>(u0_in->contiguous())
-                        : c10::nullopt;
+  const auto& gw_all = weights.gw;
   const c10::optional<at::Tensor> grad_z_up =
       grad_z_up_in.has_value()
           ? c10::optional<at::Tensor>(grad_z_up_in->contiguous())
@@ -806,10 +692,12 @@ mixing_bwd(const at::Tensor& grad_out_in,
   const long m0 = (lmax + 1) * focus_dim;
   const long lg = lmax * focus_dim;
 
-  auto grad_w0 = with_weights ? at::empty(w0t_all.sizes(), w0t_all.options())
-                              : at::empty({0}, w0t_all.options());
-  auto grad_w1 = with_weights ? at::empty(w1t_all.sizes(), w1t_all.options())
-                              : at::empty({0}, w1t_all.options());
+  auto grad_w0 = with_weights
+                     ? at::empty(weights.w0.sizes(), weights.w0.options())
+                     : at::empty({0}, weights.w0t.options());
+  auto grad_w1 = with_weights
+                     ? at::empty(weights.w1.sizes(), weights.w1.options())
+                     : at::empty({0}, weights.w1t.options());
   auto grad_gw =
       with_weights ? at::empty_like(gw_all) : at::empty({0}, gw_all.options());
   // The stacked surfaces exist only for a following second order; the
@@ -818,7 +706,6 @@ mixing_bwd(const at::Tensor& grad_out_in,
   const long n_keep = keep_state ? n_gated : 0;
   auto upstream_all =
       at::empty({n_keep, n_focus, n_edge, row_w}, u_final.options());
-  auto input_all = at::empty({0, n_focus, n_edge, row_w}, u_final.options());
   auto grad_z_all =
       at::empty({keep_state ? n_gated : std::min<long>(n_gated, 1), n_focus,
                  n_edge, row_w},
@@ -830,26 +717,20 @@ mixing_bwd(const at::Tensor& grad_out_in,
   // it whenever the competition is active, independent of the weight
   // contractions.
   auto grad_alpha = at::empty(
-      {n_edge, n_focus},
+      {apply_alpha ? n_edge : 0, n_focus},
       u_final.options().dtype(dpa4_sezm::alpha_dtype(u_final.scalar_type())));
-  if (!apply_alpha) {
-    grad_alpha.zero_();
-  }
   if (n_edge == 0) {
     if (with_weights) {
       grad_w0.zero_();
       grad_w1.zero_();
       grad_gw.zero_();
     }
-    return {at::empty_like(u_final),
+    return {{at::empty_like(u_final), upstream_all, grad_z_all,
+             kept_gate_logit_all},
             grad_alpha,
             grad_w0,
             grad_w1,
-            grad_gw,
-            upstream_all,
-            input_all,
-            grad_z_all,
-            kept_gate_logit_all};
+            grad_gw};
   }
 
   auto stream = at::cuda::getCurrentCUDAStream();
@@ -879,7 +760,7 @@ mixing_bwd(const at::Tensor& grad_out_in,
               grad_alpha.data_ptr<acc_t>(), n_edge, (int)n_focus, (int)row_w,
               apply_alpha);
     });
-    DPA4_CHECK_LAUNCH("sezm_mixing_bwd entry");
+    dpa4::check_launch("sezm_mixing_bwd entry");
   }
 
   // === Final identity layer: dgrad and its weight gradient ===
@@ -894,8 +775,8 @@ mixing_bwd(const at::Tensor& grad_out_in,
   {
     auto gc0 = g_cur.slice(2, 0, m0);
     auto gc1 = g_cur.slice(2, m0, row_w);
-    lt_block_bmm(g0, w0t_all[n_gated], g0, gc0, lt_workspace, stream);
-    lt_block_bmm(g1, w1t_all[n_gated], g1, gc1, lt_workspace, stream);
+    lt_block_bmm(g0, weights.w0t[n_gated], g0, gc0, lt_workspace, stream);
+    lt_block_bmm(g1, weights.w1t[n_gated], g1, gc1, lt_workspace, stream);
   }
   // A gated layer consumes and retains the upstream cotangent in its pointwise
   // pass. The identity-only form has no such consumer.
@@ -915,7 +796,7 @@ mixing_bwd(const at::Tensor& grad_out_in,
   // referenced once its layer's contractions are done, so the recovery
   // ping-pongs between them.
   at::Tensor u_ping, u_pong;
-  const long n_recovered = n_gated - (u0.has_value() && n_gated > 0 ? 1 : 0);
+  const long n_recovered = with_weights && n_gated > 0 ? n_gated - 1 : 0;
   if (n_recovered > 0) {
     // Only a private focus-major conversion can serve as recovery
     // storage. The unscaled single-focus view belongs to the caller.
@@ -926,7 +807,7 @@ mixing_bwd(const at::Tensor& grad_out_in,
   }
   const long gate_total = n_focus * n_edge * (lmax + 1) * focus_dim;
   const long gate_blocks = (gate_total + kThreads - 1) / kThreads;
-  at::Tensor u_next = u_final;
+  at::Tensor u_next = n_recovered > 0 ? u_final : at::Tensor();
   for (long layer = n_gated - 1; layer >= 0; --layer) {
     auto z = z_all[layer];
     auto gate_logit =
@@ -935,14 +816,12 @@ mixing_bwd(const at::Tensor& grad_out_in,
                  lt_workspace, stream);
     auto gz = grad_z_all[keep_state ? layer : 0];
     auto glogit = keep_state ? grad_logit_scratch[0] : gate_logit;
-    // The bottom layer's input is the stack input itself. When the caller
-    // supplies it, the exact value is consumed directly and the dead recovery
-    // store is omitted; the reconstructed value would also accumulate every
-    // preceding layer's working-precision rounding.
-    const bool exact_bottom = (layer == 0 && u0.has_value());
-    at::Tensor u_prev =
-        exact_bottom ? at::Tensor()
-                     : (((n_gated - 1 - layer) % 2 == 0) ? u_ping : u_pong);
+    // The bottom layer consumes the original rotation directly.
+    const bool recover = with_weights && layer > 0;
+    at::Tensor u_prev;
+    if (recover) {
+      u_prev = (n_gated - 1 - layer) % 2 == 0 ? u_ping : u_pong;
+    }
     DPA4_SEZM_DISPATCH_TYPES(u_final.scalar_type(), "mixing_gate_bwd", [&] {
       const scalar_t* grad_u_up_ptr =
           grad_u_up.has_value() && layer == n_gated - 1
@@ -951,34 +830,35 @@ mixing_bwd(const at::Tensor& grad_out_in,
       const scalar_t* grad_z_up_ptr =
           grad_z_up.has_value() ? grad_z_up.value()[layer].data_ptr<scalar_t>()
                                 : nullptr;
-      scalar_t* u_prev_ptr =
-          exact_bottom ? nullptr : u_prev.data_ptr<scalar_t>();
+      const scalar_t* u_next_ptr =
+          recover ? u_next.data_ptr<scalar_t>() : nullptr;
+      scalar_t* u_prev_ptr = recover ? u_prev.data_ptr<scalar_t>() : nullptr;
       if (keep_state) {
         mixing_gate_bwd_kernel<scalar_t, true>
             <<<gate_blocks, kThreads, 0, stream>>>(
                 g_cur.data_ptr<scalar_t>(), z.data_ptr<scalar_t>(),
-                gate_logit.data_ptr<scalar_t>(), u_next.data_ptr<scalar_t>(),
-                grad_u_up_ptr, grad_z_up_ptr, gz.data_ptr<scalar_t>(),
+                gate_logit.data_ptr<scalar_t>(), u_next_ptr, grad_u_up_ptr,
+                grad_z_up_ptr, gz.data_ptr<scalar_t>(),
                 glogit.data_ptr<scalar_t>(), u_prev_ptr, gate_total, (int)lmax,
                 (int)focus_dim);
       } else {
         mixing_gate_bwd_kernel<scalar_t, false>
             <<<gate_blocks, kThreads, 0, stream>>>(
                 g_cur.data_ptr<scalar_t>(), z.data_ptr<scalar_t>(),
-                gate_logit.data_ptr<scalar_t>(), u_next.data_ptr<scalar_t>(),
-                grad_u_up_ptr, grad_z_up_ptr, gz.data_ptr<scalar_t>(), nullptr,
-                u_prev_ptr, gate_total, (int)lmax, (int)focus_dim);
+                gate_logit.data_ptr<scalar_t>(), u_next_ptr, grad_u_up_ptr,
+                grad_z_up_ptr, gz.data_ptr<scalar_t>(), nullptr, u_prev_ptr,
+                gate_total, (int)lmax, (int)focus_dim);
       }
     });
-    DPA4_CHECK_LAUNCH("sezm_mixing_bwd gate");
+    dpa4::check_launch("sezm_mixing_bwd gate");
     // Fold the gate-logit contraction back onto the scalar rows.
     {
       auto gz_s = gz.slice(2, 0, focus_dim);
-      gate_accumulate(glogit, gwt_all[layer], gz_s, lt_workspace, stream);
+      gate_accumulate(glogit, weights.gwt[layer], gz_s, lt_workspace, stream);
     }
     if (with_weights) {
       // Weight gradients contract the layer input against gz.
-      const at::Tensor u_in = exact_bottom ? u0.value() : u_prev;
+      const auto& u_in = layer == 0 ? u0 : u_prev;
       auto gw0_l = grad_w0[layer];
       auto gw1_l = grad_w1[layer];
       auto ggw_l = grad_gw[layer];
@@ -1001,179 +881,78 @@ mixing_bwd(const at::Tensor& grad_out_in,
       auto gc1 = g_cur.slice(2, m0, row_w);
       auto gz0 = gz.slice(2, 0, m0);
       auto gz1 = gz.slice(2, m0, row_w);
-      lt_block_bmm(gz0, w0t_all[layer], gc0, gn0, lt_workspace, stream);
-      lt_block_bmm(gz1, w1t_all[layer], gc1, gn1, lt_workspace, stream);
+      lt_block_bmm(gz0, weights.w0t[layer], gc0, gn0, lt_workspace, stream);
+      lt_block_bmm(gz1, weights.w1t[layer], gc1, gn1, lt_workspace, stream);
       g_cur = g_next;
     }
-    if (!exact_bottom) {
+    if (recover) {
       u_next = u_prev;
     }
   }
-  return {g_cur,     grad_alpha, grad_w0,
-          grad_w1,   grad_gw,    upstream_all,
-          input_all, grad_z_all, kept_gate_logit_all};
+  return {{g_cur, upstream_all, grad_z_all, kept_gate_logit_all},
+          grad_alpha,
+          grad_w0,
+          grad_w1,
+          grad_gw};
 }
 
-// ---------------------------------------------------------------------------
-// Second order of the training backward, for the force-loss regime: the
-// cotangents of the weight-gradient outputs are absent (parameter gradients
-// feed the optimizer, not the force), so the input-recovery routes vanish
-// and the adjoint reduces to the head recursion plus per-layer pointwise
-// second orders. Replays the first order for its linearization points --
-// whose input gradient rides along as the last output -- then walks the
-// layers first to last.
-// ---------------------------------------------------------------------------
-std::tuple<at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor,
-           at::Tensor>
-mixing_bwd2(const at::Tensor& grad_out_in,
-            const at::Tensor& x_local_in,
-            const at::Tensor& z_all_in,
-            const at::Tensor& u_final_in,
-            const at::Tensor& alpha_in,
-            const at::Tensor& w0t_in,
-            const at::Tensor& w1t_in,
-            const at::Tensor& gw_in,
-            const at::Tensor& gwt_in,
-            const c10::optional<at::Tensor>& u0,
-            const at::Tensor& h_u0_in,
-            const c10::optional<at::Tensor>& h_alpha,
-            const c10::optional<at::Tensor>& grad_z_up_in,
-            const c10::optional<at::Tensor>& grad_u_up_in,
-            const c10::optional<at::Tensor>& kept_upstream,
-            const c10::optional<at::Tensor>& kept_grad_z,
-            const c10::optional<at::Tensor>& kept_gate_logit,
-            const c10::optional<at::Tensor>& ggout_scale,
-            int64_t lmax,
-            int64_t focus_dim,
-            bool apply_alpha) {
-  // See mixing_bwd for the layout contract.
-  const at::Tensor grad_out = grad_out_in.contiguous();
-  const at::Tensor x_local = x_local_in.contiguous();
-  const at::Tensor z_all = z_all_in.contiguous();
-  const at::Tensor u_final = u_final_in.contiguous();
-  const at::Tensor alpha = alpha_in.contiguous();
-  // The transposed weights feed batched matmuls only, which consume the
-  // strided transpose views directly; materializing them would copy every
-  // block weight once per backward call.
-  const at::Tensor w0t_all = w0t_in;
-  const at::Tensor w1t_all = w1t_in;
-  const at::Tensor gw_all = gw_in.contiguous();
-  const at::Tensor gwt_all = gwt_in;
-  const at::Tensor h_u0 = h_u0_in.contiguous();
-  const c10::optional<at::Tensor> grad_z_up =
-      grad_z_up_in.has_value()
-          ? c10::optional<at::Tensor>(grad_z_up_in->contiguous())
-          : c10::nullopt;
-  const c10::optional<at::Tensor> grad_u_up =
-      grad_u_up_in.has_value()
-          ? c10::optional<at::Tensor>(grad_u_up_in->contiguous())
-          : c10::nullopt;
-  const c10::cuda::CUDAGuard guard(u_final.device());
-  const long n_focus = u_final.size(0);
-  const long n_edge = u_final.size(1);
-  const long row_w = u_final.size(2);
+// The force loss supplies no cotangents for the weight gradients. Starting
+// from the rotation cotangent, the adjoint walks the layers in forward order.
+MixingCurvature mixing_bwd2(const at::Tensor& grad_out_in,
+                            const at::Tensor& x_local_in,
+                            const at::Tensor& z_all_in,
+                            const at::Tensor& alpha_in,
+                            const MixingWeights& weights,
+                            const MixingState& state,
+                            at::Tensor h,
+                            const c10::optional<at::Tensor>& ggout_scale,
+                            int64_t lmax,
+                            int64_t focus_dim,
+                            bool apply_alpha) {
+  const auto grad_out = grad_out_in.contiguous();
+  const auto z_all = z_all_in.contiguous();
+  const auto x_local = x_local_in.contiguous();
+  const auto alpha = alpha_in.contiguous();
+  const auto& gw_all = weights.gw;
+  const c10::cuda::CUDAGuard guard(h.device());
+  const long n_focus = h.size(0);
+  const long n_edge = h.size(1);
+  const long row_w = h.size(2);
   const long n_gated = gw_all.size(0);
   const long m0 = (lmax + 1) * focus_dim;
-  const bool has_kept_state = kept_upstream.has_value() &&
-                              kept_grad_z.has_value() &&
-                              kept_gate_logit.has_value();
   if (n_edge == 0) {
-    auto grad_u_final = apply_alpha && h_alpha.has_value()
-                            ? at::empty_like(u_final)
-                            : at::empty({0}, u_final.options());
-    auto grad_alpha_in = at::empty(
-        {0, n_focus}, grad_out.options().dtype(
-                          dpa4_sezm::alpha_dtype(grad_out.scalar_type())));
-    auto grad_w0_out = at::zeros(w0t_all.sizes(), w0t_all.options());
-    auto grad_w1_out = at::zeros(w1t_all.sizes(), w1t_all.options());
-    auto grad_gw_out = at::zeros_like(gw_all);
-    auto grad_gz_up = grad_z_up.has_value() ? at::empty_like(z_all)
-                                            : at::empty({0}, z_all.options());
-    auto grad_gu_up = grad_u_up.has_value() ? at::empty_like(u_final)
-                                            : at::empty({0}, u_final.options());
-    auto grad_u0_first = has_kept_state ? at::empty({0}, u_final.options())
-                                        : at::empty_like(u_final);
-    auto grad_x_local_out = ggout_scale.has_value()
-                                ? at::empty_like(grad_out)
-                                : at::empty({0}, grad_out.options());
-    return {at::empty_like(grad_out),
-            at::empty_like(z_all),
-            grad_u_final,
-            grad_alpha_in,
-            grad_w0_out,
-            grad_w1_out,
-            grad_gw_out,
-            at::empty({0}, u_final.options()),
-            grad_gz_up,
-            grad_gu_up,
-            grad_u0_first,
-            grad_x_local_out};
+    auto grad_alpha = at::empty(
+        {0, n_focus}, grad_out.options().dtype(alpha_dtype(h.scalar_type())));
+    return {
+        at::empty_like(grad_out),
+        at::empty_like(z_all),
+        grad_alpha,
+        at::zeros_like(weights.w0),
+        at::zeros_like(weights.w1),
+        at::zeros_like(gw_all),
+        ggout_scale ? at::empty_like(grad_out) : at::empty({0}, h.options())};
   }
   auto stream = at::cuda::getCurrentCUDAStream();
-
-  // === Linearization points: kept by the first order, or replayed ===
-  // When the first-order backward retained its per-layer surfaces (force
-  // regime, where the second differentiation is known to follow), they
-  // arrive directly and the whole replay disappears; otherwise the
-  // traversal is replayed here without the weight contractions. The
-  // replayed input gradient rides along as the last output so a caller
-  // needing both differentiations pays for one traversal either way.
-  at::Tensor grad_u0_first, upstream_all, grad_z_all, gate_logit_all;
-  if (has_kept_state) {
-    upstream_all = kept_upstream.value();
-    grad_z_all = kept_grad_z.value();
-    gate_logit_all = kept_gate_logit.value();
-    grad_u0_first = at::empty({0}, u_final.options());
-  } else {
-    auto replay =
-        mixing_bwd(grad_out, x_local, z_all, u_final, alpha, w0t_all, w1t_all,
-                   gw_all, gwt_all, u0, grad_z_up, grad_u_up, lmax, focus_dim,
-                   apply_alpha, /*with_weights=*/false,
-                   /*keep_state=*/true);
-    grad_u0_first = std::get<0>(replay);
-    upstream_all = std::get<5>(replay);
-    grad_z_all = std::get<7>(replay);
-    gate_logit_all = std::get<8>(replay);
-  }
-
   auto grad_z_out = at::empty_like(z_all);
   auto grad_gw_out = at::empty_like(gw_all);
   // Weight curvatures are emitted in the forward parameter layout. The
   // backward consumes transposed weights, so swapping the two contraction
   // operands evaluates (A^T B)^T directly and avoids a full output transpose.
-  auto grad_w0_out = at::empty(w0t_all.sizes(), w0t_all.options());
-  auto grad_w1_out = at::empty(w1t_all.sizes(), w1t_all.options());
-  auto grad_gz_up = grad_z_up.has_value() ? at::empty_like(z_all)
-                                          : at::empty({0}, z_all.options());
-
-  // ``h_u0`` is the private second output of ``rotate_mix_fwd_pair``. Its
-  // competition-head consumer precedes this traversal, so ownership of the
-  // contiguous storage transfers here and the adjoint recursion updates it
-  // in place without copying the full edge surface.
-  auto h = h_u0;
-  auto hgz = at::empty({n_focus, n_edge, row_w}, u_final.options());
-  auto dq = at::empty({n_focus, n_edge, lmax * focus_dim}, u_final.options());
-  auto lt_workspace = at::empty(
-      {u_final.scalar_type() == at::kDouble ? 0L : (long)kLtWorkspaceBytes},
-      u_final.options().dtype(at::kByte));
+  auto grad_w0_out = at::empty(weights.w0.sizes(), weights.w0.options());
+  auto grad_w1_out = at::empty(weights.w1.sizes(), weights.w1.options());
+  auto hgz = at::empty({n_focus, n_edge, row_w}, h.options());
+  auto dq = at::empty({n_focus, n_edge, lmax * focus_dim}, h.options());
+  auto lt_workspace =
+      at::empty({h.scalar_type() == at::kDouble ? 0L : (long)kLtWorkspaceBytes},
+                h.options().dtype(at::kByte));
   const long gate_total = n_focus * n_edge * (lmax + 1) * focus_dim;
   const long gate_blocks = (gate_total + kThreads - 1) / kThreads;
 
   // === Adjoint traversal, first gated layer to last ===
   for (long layer = 0; layer < n_gated; ++layer) {
     auto z = z_all[layer];
-    auto gz = grad_z_all[layer];
-    auto gate_logit = gate_logit_all[layer];
+    auto gz = state.grad_z[layer];
+    auto gate_logit = state.gate_logit[layer];
 
     // Cotangent of the pre-activation gradient: the residual contraction.
     {
@@ -1181,15 +960,14 @@ mixing_bwd2(const at::Tensor& grad_out_in,
       auto hgz1 = hgz.slice(2, m0, row_w);
       auto h0 = h.slice(2, 0, m0);
       auto h1 = h.slice(2, m0, row_w);
-      auto w0 = w0t_all[layer].transpose(1, 2);
-      auto w1 = w1t_all[layer].transpose(1, 2);
+      auto w0 = weights.w0[layer];
+      auto w1 = weights.w1[layer];
       lt_block_bmm(h0, w0, at::Tensor(), hgz0, lt_workspace, stream);
       lt_block_bmm(h1, w1, at::Tensor(), hgz1, lt_workspace, stream);
     }
     // Effective gate-logit cotangent: the scalar route of the first order's
     // external fold.
-    auto hq_eff =
-        at::empty({n_focus, n_edge, lmax * focus_dim}, u_final.options());
+    auto hq_eff = at::empty({n_focus, n_edge, lmax * focus_dim}, h.options());
     gate_project(hgz.slice(2, 0, focus_dim), gw_all[layer], hq_eff,
                  lt_workspace, stream);
 
@@ -1204,23 +982,20 @@ mixing_bwd2(const at::Tensor& grad_out_in,
     }
 
     // Pointwise second order; the head update runs in place.
-    DPA4_SEZM_DISPATCH_TYPES(u_final.scalar_type(), "mixing_2nd_gate", [&] {
-      scalar_t* grad_gz_up_ptr = grad_z_up.has_value()
-                                     ? grad_gz_up[layer].data_ptr<scalar_t>()
-                                     : nullptr;
+    DPA4_SEZM_DISPATCH_TYPES(h.scalar_type(), "mixing_2nd_gate", [&] {
       mixing_2nd_gate_kernel<scalar_t><<<gate_blocks, kThreads, 0, stream>>>(
           hgz.data_ptr<scalar_t>(), hq_eff.data_ptr<scalar_t>(),
-          upstream_all[layer].data_ptr<scalar_t>(), z.data_ptr<scalar_t>(),
-          gate_logit.data_ptr<scalar_t>(), grad_gz_up_ptr,
-          h.data_ptr<scalar_t>(), grad_z_out[layer].data_ptr<scalar_t>(),
-          dq.data_ptr<scalar_t>(), gate_total, (int)lmax, (int)focus_dim);
+          state.upstream[layer].data_ptr<scalar_t>(), z.data_ptr<scalar_t>(),
+          gate_logit.data_ptr<scalar_t>(), h.data_ptr<scalar_t>(),
+          grad_z_out[layer].data_ptr<scalar_t>(), dq.data_ptr<scalar_t>(),
+          gate_total, (int)lmax, (int)focus_dim);
     });
-    DPA4_CHECK_LAUNCH("sezm_mixing_bwd2 gate");
+    dpa4::check_launch("sezm_mixing_bwd2 gate");
 
     // Trailing contractions of the pointwise second order.
     {
       auto dz_s = grad_z_out[layer].slice(2, 0, focus_dim);
-      gate_accumulate(dq, gwt_all[layer], dz_s, lt_workspace, stream);
+      gate_accumulate(dq, weights.gwt[layer], dz_s, lt_workspace, stream);
       auto ggw_l = grad_gw_out[layer];
       lt_weight_grad(z.slice(2, 0, focus_dim), dq, ggw_l, lt_workspace, stream);
       // ``hq_eff`` is private and dead after the pointwise kernel, which
@@ -1229,9 +1004,6 @@ mixing_bwd2(const at::Tensor& grad_out_in,
                      stream, /*accumulate=*/true);
     }
   }
-
-  // The upstream final-activation gradient joined the head additively.
-  auto grad_gu_up = grad_u_up.has_value() ? h : at::empty({0}, h.options());
 
   // === Final identity layer and the competition scale ===
   // The GEMM half of h_gbar = h + h W; the residual add, the edge-major
@@ -1244,8 +1016,8 @@ mixing_bwd2(const at::Tensor& grad_out_in,
     auto hb1 = final_buf.slice(2, m0, row_w);
     auto h0 = h.slice(2, 0, m0);
     auto h1 = h.slice(2, m0, row_w);
-    auto w0 = w0t_all[n_gated].transpose(1, 2);
-    auto w1 = w1t_all[n_gated].transpose(1, 2);
+    auto w0 = weights.w0[n_gated];
+    auto w1 = weights.w1[n_gated];
     lt_block_bmm(h0, w0, at::Tensor(), hb0, lt_workspace, stream);
     lt_block_bmm(h1, w1, at::Tensor(), hb1, lt_workspace, stream);
   }
@@ -1261,7 +1033,7 @@ mixing_bwd2(const at::Tensor& grad_out_in,
   {
     const at::Tensor gg_scale =
         ggout_scale.has_value() ? ggout_scale->contiguous() : at::Tensor();
-    DPA4_SEZM_DISPATCH_TYPES(u_final.scalar_type(), "mixing_2nd_final", [&] {
+    DPA4_SEZM_DISPATCH_TYPES(h.scalar_type(), "mixing_2nd_final", [&] {
       using acc_t = typename acc_type<scalar_t>::type;
       mixing_2nd_final_kernel<scalar_t>
           <<<n_edge * n_focus, kThreads, 0, stream>>>(
@@ -1276,7 +1048,7 @@ mixing_bwd2(const at::Tensor& grad_out_in,
               grad_alpha_in.data_ptr<acc_t>(), n_edge, (int)n_focus, (int)row_w,
               apply_alpha);
     });
-    DPA4_CHECK_LAUNCH("sezm_mixing_bwd2 final");
+    dpa4::check_launch("sezm_mixing_bwd2 final");
   }
   {
     auto gw0_n = grad_w0_out[n_gated];
@@ -1287,63 +1059,8 @@ mixing_bwd2(const at::Tensor& grad_out_in,
                    lt_workspace, stream);
   }
 
-  at::Tensor grad_u_final;
-  if (apply_alpha && h_alpha.has_value()) {
-    // ``grad_alpha`` contracted the raw cotangent against the unscaled
-    // output; both factors receive its cotangent in turn.
-    // The final-layer scratch is dead after its weight gradients have been
-    // accumulated, so it carries the unscaled output contraction in place.
-    auto y_fm = final_buf;
-    {
-      auto y0 = y_fm.slice(2, 0, m0);
-      auto y1 = y_fm.slice(2, m0, row_w);
-      at::bmm_out(y0, u_final.slice(2, 0, m0),
-                  w0t_all[n_gated].transpose(1, 2));
-      lt_block_bmm(u_final.slice(2, m0, row_w),
-                   w1t_all[n_gated].transpose(1, 2), at::Tensor(), y1,
-                   lt_workspace, stream);
-      y_fm.add_(u_final);
-    }
-    auto ha = h_alpha.value().to(u_final.scalar_type()).unsqueeze(-1);
-    grad_grad_out = grad_grad_out + ha * y_fm.permute({1, 0, 2});
-    auto v = (ha * grad_out).permute({1, 0, 2}).contiguous();
-    // The output contraction is dead after the alpha route above and its
-    // storage becomes the returned final-input curvature.
-    auto hu = y_fm;
-    {
-      auto hu0 = hu.slice(2, 0, m0);
-      auto hu1 = hu.slice(2, m0, row_w);
-      at::bmm_out(hu0, v.slice(2, 0, m0), w0t_all[n_gated]);
-      lt_block_bmm(v.slice(2, m0, row_w), w1t_all[n_gated], at::Tensor(), hu1,
-                   lt_workspace, stream);
-      hu.add_(v);
-    }
-    grad_u_final = hu;
-    {
-      auto gw0_n = grad_w0_out[n_gated];
-      auto gw1_n = grad_w1_out[n_gated];
-      lt_weight_grad(u_final.slice(2, 0, m0), v.slice(2, 0, m0), gw0_n,
-                     lt_workspace, stream, /*accumulate=*/true);
-      lt_weight_grad(u_final.slice(2, m0, row_w), v.slice(2, m0, row_w), gw1_n,
-                     lt_workspace, stream, /*accumulate=*/true);
-    }
-  } else {
-    grad_u_final = at::empty({0}, u_final.options());
-  }
-
-  auto grad_u0_in = at::empty({0}, u_final.options());
-  return {grad_grad_out.contiguous(),
-          grad_z_out,
-          grad_u_final,
-          grad_alpha_in,
-          grad_w0_out,
-          grad_w1_out,
-          grad_gw_out,
-          grad_u0_in,
-          grad_gz_up,
-          grad_gu_up,
-          grad_u0_first,
-          grad_x_local_out};
+  return {grad_grad_out, grad_z_out,  grad_alpha_in,   grad_w0_out,
+          grad_w1_out,   grad_gw_out, grad_x_local_out};
 }
 
 }  // namespace dpa4_sezm

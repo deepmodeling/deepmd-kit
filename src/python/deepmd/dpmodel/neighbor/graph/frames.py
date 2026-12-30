@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Frame layouts for molecular sequences and Cartesian query points."""
 
+from dataclasses import (
+    replace,
+)
+
 import array_api_compat
 
 from deepmd.dpmodel.array_api import (
@@ -10,6 +14,7 @@ from deepmd.dpmodel.array_api import (
 
 from .graph import (
     NeighborGraph,
+    compact_nodes,
 )
 
 
@@ -28,7 +33,10 @@ def prepare_grid(
         or (grid.ndim == 3 and grid.shape[2] != 3)
         or (grid.ndim == 2 and grid.shape[1] % 3)
     ):
-        raise ValueError(f"Expected grid with shape ({nf}, ngrid, 3), got {grid.shape}")
+        raise ValueError(
+            f"Expected grid with shape ({nf}, ngrid, 3) or ({nf}, 3 * ngrid), "
+            f"got {grid.shape}."
+        )
     if grid.shape[1] == 0:
         raise ValueError("grid must contain at least one point per frame")
     xp = array_api_compat.array_namespace(coord, atype, grid)
@@ -87,8 +95,7 @@ def pack_molecules(
         raise ValueError(
             f"Frame width {width} exceeds the molecular limit of {max_frame_size} atoms."
         )
-    # Start and end tokens surround the original columns. A local descriptor
-    # may read column zero even when the corresponding atom is padding.
+    # Start and end tokens surround the original frame columns.
     marker = xp.ones((mask.shape[0], 1), dtype=xp.bool, device=device)
     graph = NeighborGraph(
         n_node=n_node,
@@ -99,3 +106,15 @@ def pack_molecules(
         edge_mask=xp.empty((0,), dtype=xp.bool, device=device),
     )
     return graph, types, index
+
+
+def bind_molecular_edges(
+    molecule: NeighborGraph, graph: NeighborGraph, atype: Array
+) -> NeighborGraph:
+    """Align local edges with the packed coordinates of complete molecules."""
+    xp = array_api_compat.array_namespace(atype)
+    flat = xp.reshape(atype, (-1,))
+    assert molecule.coord is not None
+    if molecule.coord.shape[0] != flat.shape[0]:
+        graph, _ = compact_nodes(graph, flat >= 0)
+    return replace(graph, coord=molecule.coord, token_mask=molecule.token_mask)

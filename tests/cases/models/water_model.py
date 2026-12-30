@@ -4,29 +4,32 @@ from pathlib import (
     Path,
 )
 
-import torch
-
 from deepmd.execution.bindings.factory import (
     get_model,
-)
-from deepmd.execution.bindings.state import (
-    ModelState,
 )
 from deepmd.execution.runtime import (
     env,
 )
 
-from ..data.exchange import (
-    _DPA3_CONFIG,
+from ..training.checkpoints import (
+    _save_pt_checkpoint,
 )
 from .bounded_descriptors import (
-    DPA1_CONFIG,
     DPA2_CONFIG,
+)
+from .dpa1 import (
+    SMALL_DPA1_CONFIG,
+)
+from .dpa3 import (
+    EXCHANGE_CONFIG,
 )
 from .dpa4 import (
     dpa4_model_config,
 )
 from .dpa4c import _config as dpa4c_config
+from .parameters import (
+    resample_zero_parameters,
+)
 from .se_e2_a import (
     model_se_e2_a,
 )
@@ -45,9 +48,9 @@ def _config(kind: str) -> dict:
     else:
         config = copy.deepcopy(
             {
-                "dpa1": DPA1_CONFIG,
+                "dpa1": SMALL_DPA1_CONFIG,
                 "dpa2": DPA2_CONFIG,
-                "dpa3": _DPA3_CONFIG,
+                "dpa3": EXCHANGE_CONFIG,
                 "se_e2_a": model_se_e2_a,
             }[kind]
         )
@@ -62,31 +65,12 @@ def _config(kind: str) -> dict:
     return config
 
 
-def _write_checkpoint(
-    path: Path,
-    kind: str,
-    head: str | None = None,
-    *,
-    config: dict | None = None,
-) -> Path:
-    params = _config(kind) if config is None else copy.deepcopy(config)
-    model = get_model(copy.deepcopy(params)).to("cpu").eval()
-    generator = torch.Generator(device="cpu").manual_seed(17)
-    with torch.no_grad():
-        for parameter in model.parameters():
-            if torch.count_nonzero(parameter) == 0:
-                parameter.copy_(
-                    0.05
-                    * torch.randn(
-                        parameter.shape,
-                        generator=generator,
-                        dtype=parameter.dtype,
-                        device="cpu",
-                    )
-                )
-    wrapper = ModelState(
-        model if head is None else {head: model},
-        model_params=params if head is None else {"model_dict": {head: params}},
-    )
-    torch.save({"model": wrapper.state_dict()}, path)
+def _write_checkpoint(path: Path, config: dict, head: str | None = None) -> Path:
+    """Save a water model with active residual projections and an optional named head."""
+    model = get_model(copy.deepcopy(config)).to("cpu").eval()
+    resample_zero_parameters(model, seed=17, scale=0.05)
+    if head is None:
+        _save_pt_checkpoint(model, config, path)
+    else:
+        _save_pt_checkpoint({head: model}, {"model_dict": {head: config}}, path)
     return path

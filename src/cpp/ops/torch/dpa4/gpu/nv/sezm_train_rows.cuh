@@ -7,6 +7,10 @@
 
 namespace dpa4_sezm_kernels {
 
+constexpr int kMaxFocus = 4;
+constexpr int kWideDegree = 6;
+constexpr int kNarrowChannelLanes = 256;
+constexpr int kWideChannelLanes = 384;
 constexpr int kPairedChannelLanes = 128;
 constexpr int kMediumChannelLanes = 192;
 
@@ -58,5 +62,41 @@ struct RotationRows {
     return {source.channel(edge, c), destination.channel(edge, c)};
   }
 };
+
+// ---------------------------------------------------------------------------
+// Rotation of one channel lane over the packed structural rows:
+// xl[m-major reduced rows] from the gathered feature rows xr. The run stores
+// every m = 0 row first, followed by the m = -1 and m = +1 rows. Within each
+// group the degree-l row starts at l^2, so the three bases are ``l^2``,
+// ``DIM + l^2 - 1`` and ``2 * DIM + l^2 - 2``.
+// ---------------------------------------------------------------------------
+template <typename scalar_t,
+          int L,
+          typename acc_t = typename acc_type<scalar_t>::type>
+__device__ __forceinline__ void rotate_lane(const acc_t* __restrict__ xr,
+                                            const scalar_t* __restrict__ runs,
+                                            acc_t* __restrict__ xl) {
+  constexpr int NS0 = L + 1;
+  constexpr int DIM = (L + 1) * (L + 1);
+#pragma unroll
+  for (int l = 0; l <= L; ++l) {
+    const int base = l * l;
+    acc_t a0 = acc_t(0), am = acc_t(0), ap = acc_t(0);
+#pragma unroll
+    for (int j = 0; j < 2 * l + 1; ++j) {
+      const acc_t xv = xr[base + j];
+      a0 += (acc_t)runs[base + j] * xv;
+      if (l >= 1) {
+        am += (acc_t)runs[DIM + base - 1 + j] * xv;
+        ap += (acc_t)runs[2 * DIM + base - 2 + j] * xv;
+      }
+    }
+    xl[l] = a0;
+    if (l >= 1) {
+      xl[NS0 + l - 1] = am;
+      xl[NS0 + L + l - 1] = ap;
+    }
+  }
+}
 
 }  // namespace dpa4_sezm_kernels

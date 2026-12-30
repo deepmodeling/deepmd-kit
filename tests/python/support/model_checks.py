@@ -25,21 +25,16 @@ from ...cases.data.graphs import (
 from ...cases.seed import (
     GLOBAL_SEED,
 )
+from .module import (
+    ModelMetadata,
+)
 
 
-class ModelTestCase:
+class ModelTestCase(ModelMetadata):
     """Physical output and geometry checks shared by full models."""
 
-    expected_type_map: list[str]
-    expected_rcut: float
-    expected_dim_fparam: int
-    expected_dim_aparam: int
-    expected_sel_type: list[int]
-    expected_aparam_nall: bool
     expected_model_output_type: list[str]
     model_output_equivariant: list[str]
-    expected_sel: list[int]
-    expected_has_message_passing: bool
     forward_wrapper: Callable[[Any], Any]
     aprec_dict: dict[str, float]
     rprec_dict: dict[str, float]
@@ -49,37 +44,28 @@ class ModelTestCase:
     @pytest.mark.cpu_ci
     def test_metadata(self) -> None:
         """Model metadata survives serialization."""
-        for module in self.modules_to_test:
-            self.assertEqual(module.get_type_map(), self.expected_type_map)
-            self.assertAlmostEqual(module.get_rcut(), self.expected_rcut)
-            self.assertEqual(module.get_dim_fparam(), self.expected_dim_fparam)
-            self.assertEqual(module.get_dim_aparam(), self.expected_dim_aparam)
-            self.assertEqual(module.get_sel_type(), self.expected_sel_type)
-            self.assertEqual(module.is_aparam_nall(), self.expected_aparam_nall)
+        options = self.param[2]
+        has_charge = options.get("add_chg_spin_ebd", False)
+        is_property = "band_prop" in self.expected_model_output_type
+        for module in (self.module, self.restored):
+            self.assert_metadata(module)
             self.assertEqual(
                 module.model_output_type(), self.expected_model_output_type
             )
-            self.assertEqual(module.get_nnei(), sum(self.expected_sel))
-            self.assertEqual(module.get_ntypes(), len(self.expected_type_map))
-            self.assertEqual(
-                module.has_message_passing(), self.expected_has_message_passing
-            )
-
             self.assertEqual(module.has_spin(), self.test_spin)
-
-        assert isinstance(self.module.has_chg_spin_ebd(), bool)
-        assert isinstance(self.module.get_dim_chg_spin(), int)
-        dcs = self.module.get_default_chg_spin()
-        assert dcs is None or len(dcs) == self.module.get_dim_chg_spin()
-
-        vn = self.module.get_var_name()
-        assert vn is None or isinstance(vn, str)
-        assert isinstance(self.module.get_intensive(), bool)
-        if vn is None:
-            with self.assertRaises(NotImplementedError):
-                self.module.get_task_dim()
-        else:
-            assert isinstance(self.module.get_task_dim(), int)
+            self.assertIs(module.has_chg_spin_ebd(), has_charge)
+            self.assertEqual(module.get_dim_chg_spin(), 2 if has_charge else 0)
+            self.assertEqual(
+                module.get_default_chg_spin(), options.get("default_chg_spin")
+            )
+            self.assertIs(module.get_intensive(), False)
+            if is_property:
+                self.assertEqual(module.get_var_name(), "band_prop")
+                self.assertEqual(module.get_task_dim(), 3)
+            else:
+                self.assertIsNone(module.get_var_name())
+                with self.assertRaises(NotImplementedError):
+                    module.get_task_dim()
 
     def _batch(
         self, rng: np.random.Generator, nframes: int, *, empty: bool = False
@@ -133,8 +119,7 @@ class ModelTestCase:
         )
         options = {} if "spin" in inputs else {"neighbor_list": DefaultNeighborList()}
         atol = self.aprec_dict.get("test_forward", 0.0)
-        model, restored = self.modules_to_test
-        predict = self.forward_wrapper(model)
+        predict = self.forward_wrapper(self.module)
         expected = predict(**inputs, **options)
         for key, value in expected.items():
             if value is None:
@@ -164,11 +149,11 @@ class ModelTestCase:
         # The restored model builds its own neighborhood. The original evaluates
         # the same periodic images in a different slot order.
         self._assert_predictions(
-            expected, self.forward_wrapper(restored)(**inputs, **options), atol
+            expected, self.forward_wrapper(self.restored)(**inputs, **options), atol
         )
         neighbors = FixedNeighbors(coord, atype, nlist, mapping)
         self._assert_predictions(
-            expected, self._external_prediction(model, inputs, neighbors), atol
+            expected, self._external_prediction(self.module, inputs, neighbors), atol
         )
 
     def _frame(
@@ -181,7 +166,9 @@ class ModelTestCase:
             coord = 4.0 + 2.0 * rng.random((*atype.shape, 3))
         else:
             cell = rng.random((3, 3))
-            cell = cell + cell.T + 5.0 * np.eye(3)
+            if not self.test_spin:
+                cell = cell + cell.T
+            cell = cell + 5.0 * np.eye(3)
             coord = rng.random((*atype.shape, 3)) @ cell
 
         inputs = {"coord": coord, "box": cell[None], "atype": atype}
@@ -301,10 +288,12 @@ class ModelTestCase:
         """Cross the outer and inner cutoffs along each axis and both together."""
         rng = np.random.default_rng(GLOBAL_SEED)
         epsilon = self.epsilon_dict.get("test_smooth", 1e-5)
-        natoms = 10
-        atype = np.concatenate((np.arange(2), rng.integers(0, 2, size=natoms - 2)))
+        # Like-species pairs remain active when unlike pairs are excluded.
+        atype = np.array([0, 0, 0, 0, 0, 1, 0, 0, 1, 0])
+        natoms = len(atype)
         spin = 0.1 * rng.random((natoms, 3))
-        cell = 10.0 * np.eye(3)
+        # The opposite image must stay outside as the direct pair leaves.
+        cell = (2 * self.expected_rcut + 2.0) * np.eye(3)
         coord = np.zeros((4, natoms, 3))
         coord[:, 5:] = rng.random((natoms - 5, 3)) @ cell
         # Rows 1 and 3 move along x, rows 2 and 4 along y. DPA2 and DPA3

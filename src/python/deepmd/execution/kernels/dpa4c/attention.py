@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-r"""Compressed artifacts and portable equations of the further DPA4C blocks.
+r"""Compressed weights and reference equations for DPA4C attention.
 
-A block after the first (:class:`~deepmd.dpmodel.descriptor.dpa4c_nn.BlockAttention`)
-reads features of the edge sources, so none of its maps is a function of the
-pair distance alone that a radial table could hold. Compression therefore
-packs the weights of every further block into one fp32 record in the layout
-the compiled operator reads, and the operator evaluates each block exactly.
+Blocks after the first use source-node features, so their edge maps depend
+on more than pair distance. Compression stores the weights of each such
+block in one FP32 record.
 
 Block :math:`k` corrects the moments of the first block over the edges inside
 its own cutoff. With the attention factor :math:`m=1+t`,
@@ -39,6 +37,13 @@ from typing import (
 )
 
 import torch
+
+from deepmd.dpmodel.descriptor.dpa4c_nn import (
+    soft_saturate,
+)
+from deepmd.dpmodel.neighbor.cutoff import (
+    c3_envelope,
+)
 
 from .profile import (
     HEADS,
@@ -78,19 +83,17 @@ def _aligned8(size: int) -> int:
 
 @dataclass(frozen=True)
 class BlockLayout:
-    r"""Float offsets of the sections of the record of one further block.
+    r"""Float offsets of the sections of the record of one subsequent block.
 
     Every section starts on a 16-byte boundary. Matrices are stored input-major,
     as ``NativeLayer.w``: entry ``(k, c)`` of a map with ``n_out`` outputs is
     at ``offset + k * n_out + c``.
 
-    The two square maps of the edge network each follow the term of the fields
-    that enters the same pre-activation, so that the operator contracts one
-    stacked operand per map: the hidden layer reads ``[F, sat(phi)]`` through
-    ``[W_F; W_phi]``, and the logit reads ``[F, silu(hid)]`` through
-    ``[G; W_O]``, where ``G`` scatters the field gain of head ``h`` onto the
-    channels of that head. Both square maps are also stored transposed, for
-    the backward.
+    Each edge map stacks its field weights above its square weight matrix.
+    The hidden layer multiplies ``[F, sat(phi)]`` by ``[W_F; W_phi]``. The
+    logit multiplies ``[F, silu(hid)]`` by ``[G; W_O]``, where ``G`` distributes
+    the field gain of each head to its channels. The record also stores the
+    transposes of the two square matrices for the backward pass.
 
     Attributes
     ----------
@@ -173,18 +176,9 @@ class BlockLayout:
         """Return the number of fields of an edge, one per degree and head."""
         return self.lmax * HEADS
 
-    @property
-    def source_width(self) -> int:
-        """Return the width of the source features of a node.
-
-        The keys, harmonic-major with the heads innermost, then the encoded
-        state and the neighbor term of the edge hidden layer.
-        """
-        return self.harmonic_width * HEADS + 2 * self.channels
-
 
 def block_layout(profile: DescriptorProfile) -> BlockLayout:
-    """Derive the record layout of a further block from the compiled profile.
+    """Derive the record layout of a subsequent block from the compiled profile.
 
     The layout mirrors ``BlockLayout`` of the operator, which validates the
     record width against it.
@@ -266,13 +260,13 @@ def _check_attention(attention: Any, layout: BlockLayout) -> None:
         )
     if tuple(attention.degree_channels) != layout.degree_channels:
         raise ValueError(
-            "A further DPA4C block reads the degree channels "
+            "A DPA4C attention block reads the degree channels "
             f"{tuple(attention.degree_channels)}, but the descriptor profile "
             f"has {layout.degree_channels}."
         )
     if int(attention.descriptor_dim) != layout.descriptor_width:
         raise ValueError(
-            "A further DPA4C block reads invariants of width "
+            "A DPA4C attention block reads invariants of width "
             f"{attention.descriptor_dim}, but the descriptor emits "
             f"{layout.descriptor_width}."
         )
@@ -284,7 +278,7 @@ def _pack_block(
     layout: BlockLayout,
     device: torch.device,
 ) -> torch.Tensor:
-    """Pack the weights of one further block into its record."""
+    """Pack the weights of one subsequent block into its record."""
     record = torch.zeros(layout.width, dtype=torch.float32, device=device)
 
     def put(offset: int, value: Any) -> None:
@@ -304,10 +298,9 @@ def _pack_block(
     for offset, projection in zip(layout.keys, attention.key_projections, strict=True):
         put(offset, projection.w)
 
-    # The state encoder input and hidden-layer neighbor term form one tile-aligned
-    # matrix of width ``2 * STATE_WIDTH + C_0``, while the two null-mass columns
-    # live in a separate head-major slice so the GEMM grid never pads a partial
-    # tile for two columns.
+    # The state encoder and neighbor projection share one node matrix.
+    # Separate head-major dot products keep the two null-mass columns
+    # outside the projection GEMM.
     channels = layout.channels
     node = torch.zeros(
         layout.descriptor_stride,
@@ -365,7 +358,7 @@ def build_block_artifacts(
     descriptor: Any,
     profile: DescriptorProfile,
 ) -> torch.Tensor:
-    """Pack every further block of a descriptor into the operator records.
+    """Pack each subsequent block of a descriptor into the operator records.
 
     Parameters
     ----------
@@ -402,29 +395,6 @@ def build_block_artifacts(
 # === Portable equations ===
 
 
-def _soft_saturate(value: torch.Tensor, knee: float) -> torch.Tensor:
-    knee_scalar = value.new_full((), knee)
-    scale = torch.where(
-        value >= knee_scalar,
-        value,
-        torch.where(value <= -knee_scalar, -value, knee_scalar),
-    )
-    scaled_value = value / scale
-    scaled_knee = knee_scalar / scale
-    return (
-        knee_scalar
-        * scaled_value
-        / torch.sqrt(scaled_value * scaled_value + scaled_knee * scaled_knee)
-    )
-
-
-def _c3_envelope(radius: torch.Tensor, rcut: float) -> torch.Tensor:
-    u = torch.clamp((rcut - radius) / rcut, min=0.0, max=1.0)
-    x = 1.0 - u
-    series = 1.0 + x * (4.0 + x * (10.0 + x * (20.0 + 35.0 * x)))
-    return u**4 * series
-
-
 def _section(
     record: torch.Tensor, offset: int, rows: int, columns: int
 ) -> torch.Tensor:
@@ -447,7 +417,7 @@ def further_block_moments(
     angular_divisor: torch.Tensor,
     exchange: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
-    """Evaluate one further block on the compressed record.
+    """Evaluate one subsequent block on the compressed record.
 
     The equations are those of
     :class:`~deepmd.dpmodel.descriptor.dpa4c_nn.BlockAttention` followed by the
@@ -509,7 +479,7 @@ def further_block_moments(
         squared = (block * block).sum(dim=1, keepdim=True)
         keys.append(block / torch.sqrt(1.0 + squared / (key_knee * key_knee)))
     keys = torch.cat(keys, dim=1)
-    saturated_invariants = _soft_saturate(invariants, state_knee)
+    saturated_invariants = soft_saturate(invariants, state_knee)
     node_w = _section(
         record, layout.node_weight, layout.descriptor_stride, layout.node_width
     )[: layout.descriptor_width].to(dtype)
@@ -560,15 +530,15 @@ def further_block_moments(
     )
 
     # === Step 3. Logit of every amplitude channel and its correction ===
-    saturated = _soft_saturate(amplitude, amplitude_knee)
+    saturated = soft_saturate(amplitude, amplitude_knee)
+    flat_fields = fields.reshape(edge_count, layout.field_width)
     hidden = (
         source_hidden
-        + fields.reshape(edge_count, layout.field_width)
+        + flat_fields
         @ _section(record, layout.edge_field, layout.field_width, channels).to(dtype)
         + saturated
         @ _section(record, layout.edge_amplitude, channels, channels).to(dtype)
     )
-    flat_fields = fields.reshape(edge_count, layout.field_width)
     logit = (
         source_state
         + flat_fields
@@ -576,7 +546,7 @@ def further_block_moments(
         + torch.nn.functional.silu(hidden)
         @ _section(record, layout.edge_output, channels, channels).to(dtype)
     )
-    block_envelope = _c3_envelope(radius, cutoff)
+    block_envelope = c3_envelope(radius, cutoff)
     delta = amplitude * (block_envelope[:, None] * torch.tanh(logit))
 
     # === Step 4. Softmax transport of the neighbor keys ===

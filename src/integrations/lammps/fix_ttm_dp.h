@@ -13,12 +13,8 @@ struct FixTTMDP : FixTTM {
     const double* const* const* temperature;
 
     double at(int ix, int iy, int iz) const {
-#if LAMMPS_VERSION_NUMBER >= 20221222
       // LAMMPS Grid3d stores the x coordinate contiguously.
       return temperature[iz][iy][ix];
-#else
-      return temperature[ix][iy][iz];
-#endif
     }
   };
 

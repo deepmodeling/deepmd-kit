@@ -5,16 +5,57 @@
 
 #include "test_utils.h"
 
+namespace deepmd_test {
+
+template <typename Evaluate>
+void expect_error(Evaluate evaluate, const std::string& reason) {
+  try {
+    evaluate();
+    FAIL() << "Expected " << reason;
+  } catch (const deepmd::deepmd_exception& e) {
+    EXPECT_NE(std::string(e.what()).find(reason), std::string::npos)
+        << e.what();
+  }
+}
+struct Tolerance {
+  double absolute, relative = 0;
+
+  double operator()(double value) const {
+    return absolute + relative * std::abs(value);
+  }
+};
+
+// At 0.9 angstrom, one float32 ULP of the Ni-Ni force exceeds 1e-4.
+// Scale the tolerance with magnitude and retain an absolute floor near zero.
+template <typename T>
+inline constexpr Tolerance zbl_tolerance{epsilon<T>,
+                                         std::is_same_v<T, float> ? 5e-7 : 0.};
+
+template <typename T, typename U>
+void compare_field(const char* field,
+                   const std::vector<T>& actual,
+                   const std::vector<U>& expected,
+                   Tolerance tolerance) {
+  SCOPED_TRACE(field);
+  ASSERT_EQ(actual.size(), expected.size());
+  for (std::size_t i = 0; i < actual.size(); ++i) {
+    EXPECT_LT(std::abs(actual[i] - expected[i]), tolerance(expected[i]))
+        << "index " << i;
+  }
+}
+
+}  // namespace deepmd_test
+
 template <typename VALUETYPE>
 void check_filtered_totals(double energy,
                            const std::vector<VALUETYPE>& virial,
                            double live_energy,
                            const std::vector<VALUETYPE>& live_virial) {
-  EXPECT_NEAR(energy, live_energy, EPSILON);
+  EXPECT_NEAR(energy, live_energy, deepmd_test::epsilon<VALUETYPE>);
   ASSERT_EQ(virial.size(), 9u);
   ASSERT_EQ(live_virial.size(), 9u);
   for (std::size_t i = 0; i < virial.size(); ++i) {
-    EXPECT_NEAR(virial[i], live_virial[i], EPSILON);
+    EXPECT_NEAR(virial[i], live_virial[i], deepmd_test::epsilon<VALUETYPE>);
   }
 }
 
@@ -27,63 +68,18 @@ void check_removed_atom(const std::vector<VALUETYPE>& rows,
     EXPECT_EQ(rows[i], 0);
   }
   for (std::size_t i = 0; i < live.size(); ++i) {
-    EXPECT_NEAR(rows[i + width], live[i], EPSILON);
+    EXPECT_NEAR(rows[i + width], live[i], deepmd_test::epsilon<VALUETYPE>);
   }
 }
 
-// Reuse the external-list outputs after dropping the first atom. The
-// standalone calculation on the retained cluster supplies every live row.
-template <typename Model, typename T>
-void check_filtered_spin_rows(Model& model,
-                              const std::vector<T>& coord,
-                              const std::vector<T>& spin,
-                              std::vector<int> types,
-                              const deepmd::InputNlist& list,
-                              std::vector<T>& force,
-                              std::vector<T>& magnetic,
-                              std::vector<T>& energy,
-                              std::vector<T>& virial) {
-  double total, live_total;
-  std::vector<T> cell_virial, live_virial, f, m, e, v;
-  const std::vector<T> box;
-  types.front() = -1;
-  model.compute(total, force, magnetic, cell_virial, energy, virial, coord,
-                spin, types, box, 0, list, 1);
-  model.compute(live_total, f, m, live_virial, e, v,
-                std::vector<T>(coord.begin() + 3, coord.end()),
-                std::vector<T>(spin.begin() + 3, spin.end()),
-                std::vector<int>(types.begin() + 1, types.end()), box);
-  check_filtered_totals(total, cell_virial, live_total, live_virial);
-  check_removed_atom(force, f, 3);
-  check_removed_atom(magnetic, m, 3);
-  check_removed_atom(energy, e, 1);
-  check_removed_atom(virial, v, 9);
-}
-
-/**
- * @brief Pad each atom's neighbor list with -1 entries and shuffle.
- *
- * Mimics the Python test_oversized_nlist approach: append n_extra
- * padding entries (-1) to each row, then apply a deterministic
- * permutation so that real neighbors are no longer at the front.
- * This exercises the model's internal distance-sort + truncation.
- */
-inline void _pad_shuffle_nlist(std::vector<std::vector<int>>& nlist_out,
-                               const std::vector<std::vector<int>>& nlist_in,
-                               int n_extra,
-                               unsigned int seed = 42) {
-  nlist_out.resize(nlist_in.size());
-  for (size_t ii = 0; ii < nlist_in.size(); ++ii) {
-    // copy original + pad with -1
-    nlist_out[ii] = nlist_in[ii];
-    for (int jj = 0; jj < n_extra; ++jj) {
-      nlist_out[ii].push_back(-1);
-    }
-    // deterministic shuffle (std::minstd_rand for reproducibility)
-    std::minstd_rand rng(seed + static_cast<unsigned int>(ii));
-    for (size_t jj = nlist_out[ii].size() - 1; jj > 0; --jj) {
-      size_t kk = rng() % (jj + 1);
-      std::swap(nlist_out[ii][jj], nlist_out[ii][kk]);
+// Interleave real neighbors with padding to exercise sorting and truncation.
+inline void pad_shuffle_nlist(std::vector<std::vector<int>>& rows, int extra) {
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    auto& row = rows[i];
+    row.insert(row.end(), extra, -1);
+    std::minstd_rand rng(42 + static_cast<unsigned int>(i));
+    for (std::size_t remaining = row.size(); remaining > 1; --remaining) {
+      std::swap(row[remaining - 1], row[rng() % remaining]);
     }
   }
 }

@@ -42,9 +42,6 @@ from deepmd.execution.heads import (
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.execution.runtime.cxx_op import (
-    ENABLE_CUSTOMIZED_OP,
-)
 from deepmd.export.compress import (
     compress_file,
     compress_model,
@@ -57,6 +54,9 @@ from deepmd.infer import (
     DeepPot,
 )
 
+from ...cases.data.periodic import (
+    periodic_geometry,
+)
 from ...cases.models.bounded_descriptors import (
     DPA2_CONFIG,
 )
@@ -87,22 +87,10 @@ def frozen_se_a(tmp_path_factory: pytest.TempPathFactory) -> str:
     return path
 
 
-@pytest.mark.skipif(not ENABLE_CUSTOMIZED_OP, reason="Custom OP library not built")
 class TestModelCompression:
     def setup_method(self) -> None:
-        generator = torch.Generator(device=env.DEVICE).manual_seed(GLOBAL_SEED)
-        cell = torch.rand(
-            [3, 3], dtype=torch.float64, device=env.DEVICE, generator=generator
-        )
-        cell = (cell + cell.T) + 5.0 * torch.eye(3, device=env.DEVICE)
-        self.cell = cell.reshape(1, 9)
-        coord = torch.rand(
-            [1, 5, 3], dtype=torch.float64, device=env.DEVICE, generator=generator
-        )
-        self.coord = coord @ cell
-        self.atype = torch.tensor(
-            [[0, 0, 0, 1, 1]], dtype=torch.int64, device=env.DEVICE
-        )
+        self.coord, self.atype, cell = periodic_geometry([0, 0, 0, 1, 1], env.DEVICE)
+        self.cell = cell.flatten(1)
 
     def _evaluate(self, model: EnergyModel) -> dict[str, np.ndarray]:
         coord = self.coord.clone().requires_grad_(True)
@@ -170,7 +158,6 @@ class TestModelCompression:
                 )
 
 
-@pytest.mark.skipif(not ENABLE_CUSTOMIZED_OP, reason="Custom OP library not built")
 @pytest.mark.parametrize(
     ("kind", "options"),
     [
@@ -256,22 +243,28 @@ def test_compressed_dpa1_excluded_slots(descriptor_exclusion: bool) -> None:
         descriptor, fitting, type_map=["O", "H"], pair_exclude_types=[[0, 1]]
     ).to(env.DEVICE)
     model.eval()
-    _, stddev = descriptor.get_stat_mean_and_stddev()
+    mean, stddev = descriptor.get_stat_mean_and_stddev()
+    mean[:, :, 0] = 0.2
     stddev[:, 1] = 2.0
-    descriptor.enable_compression(0.5)
 
-    # Each O loses its nearest neighbor H. The other O keeps slot one.
+    # Each O loses its nearest H. The other O keeps slot one. The last H
+    # retains just the H-H pair before descriptor exclusions are applied.
     coord = torch.tensor(
-        [[[0, 0, 0], [1, 0, 0], [2, 0, 0]]],
+        [[[0, 0, 0], [1, 0, 0], [2, 0, 0], [0.95, 1.85, 0]]],
         dtype=torch.float64,
         device=env.DEVICE,
         requires_grad=True,
     )
-    atype = torch.tensor([[0, 1, 0]], device=env.DEVICE)
-    rows = atype.new_tensor([[[-1, 2], [-1, -1], [-1, 0]]])
+    atype = torch.tensor([[0, 1, 0, 1]], device=env.DEVICE)
+    rows = atype.new_tensor([[[-1, 2], [-1, -1], [-1, 0], [1, -1]]])
     invariant, rotation, *_ = descriptor(coord, atype, rows)
     energy = fitting(invariant, atype, gr=rotation)["energy"].sum(dim=1)
     force = -torch.autograd.grad(energy.sum(), coord)[0]
+    if descriptor_exclusion:
+        assert not force[0, -1].any()
+    else:
+        assert force[0, -1].norm() > 1e-6
+    descriptor.enable_compression(0.5)
     for neighbors in (None, DefaultNeighborList()):
         result = model(coord, atype, neighbor_list=neighbors)
         torch.testing.assert_close(result["energy"], energy, rtol=1e-10, atol=1e-10)
@@ -376,3 +369,23 @@ def test_compressed_dpa2_full_neighborhood() -> None:
     )
     model.get_descriptor().compress_data[0].zero_()
     assert not torch.allclose(model(coord, atype)["energy"], actual["energy"])
+
+
+def test_compressed_spin_snapshot(tmp_path: Path) -> None:
+    """A virtual-spin snapshot preserves compression on the graph export path."""
+    from deepmd.config.factory import get_model as get_model_dp
+    from deepmd.execution.bindings.models import (
+        SpinModel,
+    )
+
+    from ...cases.models.virtual_spin import (
+        SPIN_DATA,
+    )
+
+    model = SpinModel.deserialize(get_model_dp(SPIN_DATA).serialize())
+    path = str(tmp_path / "spin.pte")
+    compress_model(model, path, min_nbor_dist=0.5)
+    archive = serialize_from_file(path)
+    assert archive["lower_input_kind"] == "graph"
+    assert archive["bounded_neighbors"] is True
+    assert archive["model"]["backbone_model"]["descriptor"]["compress"]

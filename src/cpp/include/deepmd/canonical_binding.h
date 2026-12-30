@@ -4,6 +4,30 @@
 #include <cstdint>
 
 namespace deepmd {
+namespace detail {
+
+// Only the innermost binding is visible. Store the previous entry in the
+// calling scope so nesting requires no allocation, including on an empty rank.
+template <class Value>
+class BindingScope {
+ public:
+  BindingScope(const void* key, Value value);
+  ~BindingScope();
+  BindingScope(const BindingScope&) = delete;
+  BindingScope& operator=(const BindingScope&) = delete;
+
+  static const Value* lookup(const void* key);
+
+ private:
+  struct Entry {
+    const void* key;
+    Value value;
+  };
+  const Entry previous_;
+  static thread_local Entry current_;
+};
+
+}  // namespace detail
 
 // A binding supplies host metadata for an argument during a single
 // synchronous submission. Only an exact pointer match can use that value.
@@ -19,10 +43,8 @@ class CanonicalBinding {
   static Value lookup(const void* key);
 
  private:
-  const void* key_;
-  Value value_;
-  const CanonicalBinding* previous_;
-  static thread_local const CanonicalBinding* current_;
+  const Value value_;
+  detail::BindingScope<const Value*> binding_;
 };
 
 // A zero limit denotes an arbitrary CSR. A producer with a proven

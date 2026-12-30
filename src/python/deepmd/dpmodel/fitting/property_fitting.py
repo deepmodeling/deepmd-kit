@@ -22,60 +22,26 @@ from deepmd.dpmodel.serialization import (
 )
 
 
+def check_property_name(name: str) -> None:
+    """Reserve atom validity and frame counts for model metadata."""
+    if name in {"mask", "n_node"}:
+        raise ValueError(f"property_name {name!r} is reserved for model metadata.")
+
+
 @InvarFitting.register("property")
 class PropertyFittingNet(InvarFitting):
-    r"""Fitting the rotationally invariant properties of `task_dim` of the system.
+    """Predict a rotationally invariant property with :class:`InvarFitting`.
 
-    Parameters
-    ----------
-    ntypes
-            The number of atom types.
-    dim_descrpt
-            The dimension of the input descriptor.
-    task_dim
-            The dimension of outputs of fitting net.
-    neuron
-            Number of neurons :math:`N` in each hidden layer of the fitting net
-    bias_atom_p
-            Average property per atom for each element.
-    rcond
-            The condition number for the regression of atomic energy.
-    trainable
-            If the weights of fitting net are trainable.
-            Suppose that we have :math:`N_l` hidden layers in the fitting net,
-            this list is of length :math:`N_l + 1`, specifying if the hidden layers and the output layer are trainable.
-    intensive
-            Whether the fitting property is intensive.
-    property_name:
-            The name of fitting property, which should be consistent with the property name in the dataset.
-            If the data file is named `humo.npy`, this parameter should be "humo".
-    resnet_dt
-            Time-step `dt` in the resnet construction:
-            :math:`y = x + dt * \phi (Wx + b)`
-    numb_fparam
-            Number of frame parameter
-    numb_aparam
-            Number of atomic parameter
-    activation_function
-            The activation function :math:`\boldsymbol{\phi}` in the embedding net. Supported options are |ACTIVATION_FN|
-    precision
-            The precision of the embedding net parameters. Supported options are |PRECISION|
-    mixed_types
-            If false, different atomic types uses different fitting net, otherwise different atom types share the same fitting net.
-    exclude_types: list[int]
-            Atomic contributions of the excluded atom types are set zero.
-    type_map: list[str], Optional
-            A list of strings. Give the name to each type of atoms.
-    default_fparam: list[float], optional
-            The default frame parameter. If set, when `fparam.npy` files are not included in the data system,
-            this value will be used as the default value for the frame parameter in the fitting net.
-    distinguish_types : bool
-            Whether to distinguish atom types when computing output statistics.
-    seed : int, optional
-        Random seed for fitting weights.
+    Set ``property_name`` to the label file stem, for example ``gap`` for
+    ``gap.npy``. Each atom predicts ``task_dim`` components. Set ``intensive=True``
+    to average over contributing atoms or ``False`` to sum over them.
+
+    Output statistics set the scale and offset of each component. With
+    ``distinguish_types=False``, all elements share one set of statistics.
     """
 
     output_kind: ClassVar[str] = "property"
+    uses_output_scale = True
     full_graph_head: ClassVar[bool] = True
 
     def __init__(
@@ -86,7 +52,7 @@ class PropertyFittingNet(InvarFitting):
         neuron: list[int] = [128, 128, 128],
         bias_atom_p: Array | None = None,
         rcond: float | None = None,
-        trainable: bool | list[bool] = True,
+        trainable: bool | list[bool] | None = True,
         intensive: bool = False,
         property_name: str = "property",
         resnet_dt: bool = True,
@@ -102,8 +68,10 @@ class PropertyFittingNet(InvarFitting):
         default_fparam: list | None = None,
         distinguish_types: bool = True,
         seed: int | None = None,
+        *,
+        network_records: dict | None = None,
     ) -> None:
-        self.task_dim = task_dim
+        check_property_name(property_name)
         self.intensive = intensive
         self.distinguish_types = distinguish_types
         super().__init__(
@@ -127,7 +95,20 @@ class PropertyFittingNet(InvarFitting):
             type_map=type_map,
             seed=seed,
             default_fparam=default_fparam,
+            network_records=network_records,
         )
+
+    @property
+    def task_dim(self) -> int:
+        """Return the output width stored as both task_dim and dim_out in records."""
+        return self.dim_out
+
+    def calibrate_output(
+        self, value: Array, atype: Array, bias: Array, std: Array
+    ) -> Array:
+        """Restore the property scale before adding its offset."""
+        index = atype if self.distinguish_types else 0
+        return value * std[index] + bias[index]
 
     def output_def(self) -> FittingOutputDef:
         return FittingOutputDef(
@@ -136,11 +117,8 @@ class PropertyFittingNet(InvarFitting):
                     self.var_name,
                     [self.dim_out],
                     reducible=True,
-                    r_differentiable=False,
-                    c_differentiable=False,
                     intensive=self.intensive,
                 ),
-                *self._middle_output_def(),
             ]
         )
 
@@ -149,30 +127,23 @@ class PropertyFittingNet(InvarFitting):
         data = data.copy()
         check_version_compatibility(data.pop("@version"), 7, 1)
         data.setdefault("distinguish_types", False)
+        # The task width takes precedence when a record contains both fields.
         data.pop("dim_out")
         data["property_name"] = data.pop("var_name")
-        data.pop("tot_ener_zero")
-        data.pop("layer_name")
-        data.pop("use_aparam_as_mask", None)
-        data.pop("spin", None)
-        data.pop("atom_ener", None)
-        obj = super().deserialize(data)
-
-        return obj
+        cls._drop_fixed_options(data)
+        return super().deserialize(data)
 
     def serialize(self) -> dict:
-        """Serialize the fitting to dict."""
-        dd = {
-            **InvarFitting.serialize(self),
+        """Record the task width under both version 7 names."""
+        return {
+            **super().serialize(),
+            "@version": 7,
             "type": "property",
             "task_dim": self.task_dim,
             "intensive": self.intensive,
             "distinguish_types": self.distinguish_types,
         }
-        dd["@version"] = 7
-
-        return dd
 
     def get_distinguish_types(self) -> bool:
-        """Get whether the fitting net computes stats which are distinguished between different types of atoms."""
+        """Whether to fit each element's statistics independently."""
         return self.distinguish_types

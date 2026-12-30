@@ -12,8 +12,8 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-    _extend_graph_aparam,
+from deepmd.dpmodel.atomic_model.geometry import (
+    extend_graph_aparam,
 )
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
@@ -27,9 +27,6 @@ from deepmd.execution.geometry.topology import (
     active_topology_leaves,
     releaf_topologies,
     topology_force_virial,
-)
-from deepmd.execution.programs.capabilities import (
-    check_mesh_compile_torch_version,
 )
 from deepmd.execution.programs.compiler import (
     input_dtypes,
@@ -196,11 +193,8 @@ def prepare_long_range(
     readout: type | None = None,
 ) -> LongRangeBatch:
     """Resolve conditions on the same physical frame axis as the charge network."""
-    if aparam is not None and graph.n_local is not None and aparam.ndim == 3:
-        aparam = _extend_graph_aparam(
-            aparam, graph.n_node, graph.n_local, atype.shape[0]
-        )
-    fparam, charge_spin = learned._frame_conditions(
+    aparam = extend_graph_aparam(aparam, graph.n_node, graph.n_local, atype.shape[0])
+    fparam, charge_spin = learned.frame_conditions(
         fparam, charge_spin, graph.n_node.shape[0], graph.edge_vec
     )
     nodes = _Nodes(atype, live, graph.n_node, charge_spin, fparam, aparam)
@@ -254,7 +248,6 @@ def _trace(
     mesh_regime: str | None = None,
 ) -> torch.nn.Module:
     device = invariant.device
-    check_mesh_compile_torch_version(compiler.model, device)
     # Independent node, frame, pair and reciprocal dimensions prevent FX
     # from equating two axes that coincide only in the first batch.
     forbidden = {d for v in state.values() for d in v.shape}

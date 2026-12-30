@@ -5,6 +5,9 @@ from copy import (
 from pathlib import (
     Path,
 )
+from unittest.mock import (
+    Mock,
+)
 
 import h5py
 import ml_dtypes
@@ -15,10 +18,11 @@ from yaml.representer import (
 )
 
 from deepmd.dpmodel.serialization import (
+    bounded_neighbors,
     load_dp_model,
+    read_saved_min_nbor_dist,
     record_to_array,
     save_dp_model,
-    serialize_from_file,
 )
 
 
@@ -94,28 +98,49 @@ def test_save_dp_model_accepts_hdf5_dataset_without_mutation(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize(
-    ("stored_lower_kind", "expected_lower_kind"),
+    ("stored_lower_kind", "bounded"),
     [
-        pytest.param(None, "auto", id="unbound"),
-        pytest.param("graph", "graph", id="preserved"),
-        pytest.param("edge_vec", "graph", id="portable-edges"),
+        (None, None),
+        ("auto", None),
+        ("graph", False),
+        ("edge_vec", False),
+        ("nlist", True),
     ],
 )
-def test_serialize_from_file_declares_lower_semantics(
-    tmp_path: Path,
-    stored_lower_kind: str | None,
-    expected_lower_kind: str,
+def test_portable_neighborhood(
+    tmp_path: Path, stored_lower_kind: str | None, bounded: bool | None
 ) -> None:
-    """Portable records distinguish unbound and concrete lower interfaces."""
+    """Unbound records preserve defaults and edge records use full graphs."""
     data: dict = {"model": {}}
     if stored_lower_kind is not None:
         data["lower_input_kind"] = stored_lower_kind
     model_file = tmp_path / "model.dp"
     save_dp_model(str(model_file), data)
 
-    serialized = serialize_from_file(str(model_file))
+    record = load_dp_model(str(model_file))
+    assert bounded_neighbors(record) is bounded
+    if stored_lower_kind == "edge_vec":
+        assert record["lower_input_kind"] == "graph"
 
-    assert serialized["lower_input_kind"] == expected_lower_kind
+
+def test_read_saved_min_nbor_dist() -> None:
+    """A live distance supersedes the model entry, variables and constants."""
+    record = {
+        "min_nbor_dist": 2.5,
+        "@variables": {"min_nbor_dist": 3.5},
+        "constants": {"min_nbor_dist": 4.5},
+    }
+    model = Mock()
+    model.get_min_nbor_dist.return_value = 1.5
+    assert read_saved_min_nbor_dist(model, record) == 1.5
+    model.get_min_nbor_dist.return_value = None
+    assert read_saved_min_nbor_dist(model, record) == 2.5
+    del record["min_nbor_dist"]
+    assert read_saved_min_nbor_dist(None, record) == 3.5
+    record["@variables"] = None
+    assert read_saved_min_nbor_dist(None, record) == 4.5
+    del record["constants"]
+    assert read_saved_min_nbor_dist(None, record) is None
 
 
 def test_array_record_without_shape() -> None:

@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <c10/cuda/CUDAException.h>
+
+#include "long_range/gpu/nv/workspace.h"
 #include "mesh.cuh"
 
 namespace deepmd::long_range::pme {
@@ -13,6 +16,28 @@ struct Mode {
   double influence, slope;
   int index, mirror;
 };
+
+// The mode sum counts only representatives, including on the zero plane.
+// The factor of two from the conjugate partner cancels the factor of one
+// half for a quadratic energy. A bilinear energy retains both partners.
+__device__ inline void add_stress(const Mode& mode,
+                                  double2 rho,
+                                  const double2* left,
+                                  int64_t i,
+                                  double* virial) {
+  const auto other = left ? left[i] : rho;
+  const double product = rho.x * other.x + rho.y * other.y;
+  const double power = left ? 2.0 * product : product;
+  const double slope = 2.0 * power * mode.slope;
+#pragma unroll
+  for (int a = 0; a < 3; ++a) {
+    virial[4 * a] += power * mode.influence;
+#pragma unroll
+    for (int b = 0; b < 3; ++b) {
+      virial[3 * a + b] += slope * mode.k[a] * mode.k[b];
+    }
+  }
+}
 
 struct Sample {
   double value;
@@ -117,6 +142,73 @@ static __global__ void prepare_modes(const FrameMesh<double>* frames,
   }
 }
 
+inline int modes_per_frame(const MeshShape& grid) {
+  return grid.n[0] * grid.n[1] * (grid.n[2] / 2 + 1);
+}
+
+// The cell, assignment stencils, mode table and contact coefficients
+// remain live for all applications at one geometry. A training sweep may
+// also retain the metric needed for kernel gradients.
+struct MultipoleGeometry {
+  FrameMesh<double>* frames = nullptr;
+  void* stencils = nullptr;
+  Mode* modes = nullptr;
+  double2* contact = nullptr;
+  double2* metric = nullptr;
+
+  // Callers reserve any cell staging and phase storage before allocation.
+  template <class Rows>
+  void allocate(Workspace& storage,
+                const torch::Device& device,
+                const Rows& rows,
+                int order,
+                int width,
+                bool gradients = false) {
+    const auto count = int64_t{rows.frames} * width;
+    const auto frames_at = storage.reserve<FrameMesh<double>>(rows.frames);
+    const auto stencil_at =
+        storage.reserve<uint8_t>(3 * rows.size * stencil_bytes<double>(order));
+    const auto modes_at = storage.reserve<Mode>(count);
+    const auto metric_at = storage.reserve<double2>(gradients ? count : 0);
+    const auto contact_at = storage.reserve<double2>(1);
+    storage.allocate(device);
+    frames = storage.at<FrameMesh<double>>(frames_at);
+    stencils = storage.at<uint8_t>(stencil_at);
+    modes = storage.at<Mode>(modes_at);
+    contact = storage.at<double2>(contact_at);
+    metric = gradients ? storage.at<double2>(metric_at) : nullptr;
+  }
+
+  template <class System, class Rows>
+  void prepare(const System& system,
+               const Rows& rows,
+               const double* coord,
+               const double* cells,
+               MeshShape shape,
+               FrequencyPartition partition,
+               const MeshPlans& plans,
+               const double* volume = nullptr) const {
+    const auto stream = system.stream;
+    store_frame_mesh<<<rows.frames, kGeometryThreads, 0, stream>>>(
+        shape, cells, 1.0, frames, volume);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    const int width = modes_per_frame(partition.grid);
+    prepare_modes<<<dim3(rows.frames, blocks_for(width)), kThreads, 0,
+                    stream>>>(frames, width, system.kernel,
+                              system.coefficient.template data_ptr<double>(),
+                              system.gaussians, plans.factor.data_ptr<double>(),
+                              partition, modes, contact, metric);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    const auto launch = float64_launch(3 * rows.size);
+    dispatch_order(system.order, [&](auto order) {
+      using Stencil = AxisStencil<decltype(order)::value, double>;
+      prepare_stencils<<<launch.blocks, launch.threads, 0, stream>>>(
+          rows, coord, frames, partition, static_cast<Stencil*>(stencils));
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+};
+
 // The complex fields q + i p_x and p_y + i p_z occupy one 32-byte sector.
 // Consecutive lanes update that sector together. Each lane contracts x
 // and y first, then reduces its partial interpolants with the other lanes
@@ -201,11 +293,11 @@ __device__ __forceinline__ void transfer_fields(
     }
   }
   if constexpr (!Assign) {
-    field.value = warp_sum<kChannels>(field.value);
+    field.value = warp_reduce<kWarp, kChannels>(field.value);
     if constexpr (Slopes) {
 #pragma unroll
       for (int d = 0; d < 3; ++d) {
-        field.slope[d] = warp_sum<kChannels>(field.slope[d]);
+        field.slope[d] = warp_reduce<kWarp, kChannels>(field.slope[d]);
       }
       if (lane < kChannels) {
         samples[c] = field;

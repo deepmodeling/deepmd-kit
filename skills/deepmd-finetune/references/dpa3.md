@@ -1,4 +1,4 @@
-# Fine-tune DPA3 and share a descriptor across tasks
+# Fine-tune DPA-3 and share a descriptor across tasks
 
 ## Select a source
 
@@ -16,8 +16,8 @@ dp neighbor-stat -s datasets/water/tiny -r 2.5 --mixed-type
 
 Use the source's actual `descriptor.repflow.e_rcut` and `a_rcut` in Å
 for the two counts on your target systems. The example uses 3.0 and 2.5.
-Compare `max_nbor_size` with `e_sel` and `a_sel` respectively. Both are
-limits across all species, including with dynamic selection. A denser
+Compare the maximum neighbor counts across all types with `e_sel` and
+`a_sel` respectively. These limits still apply with dynamic selection. A denser
 target can truncate neighbors. Changing the limits can also change
 normalization. Inspect `sel_reduce_factor` and validate on dense frames.
 
@@ -26,7 +26,7 @@ type embeddings, `concat_output_tebd` and fitting widths. Keep the
 recorded settings for direct transfer. When `add_chg_spin_ebd` is active,
 check the order and availability of frame charge and multiplicity.
 Use element symbols from the checkpoint when possible. A compatible
-DPA3 descriptor and shared fitting can extend the element list using
+DPA-3 descriptor and shared fitting can extend the element list using
 target statistics. Added elements lack learned source rows. Include
 them in training and validate them separately.
 
@@ -52,7 +52,7 @@ dp train transfer.json --finetune dpa3/model.ckpt-2.pt --use-pretrain-script -o 
 dp test -m transfer/model.ckpt-2.pt -s datasets/water/tiny -n 0
 ```
 
-Verify `transfer.out.json` contains the DPA3 network and `transfer.out`
+Verify `transfer.out.json` contains the DPA-3 network and `transfer.out`
 starts at step 1. For a study, replace the two-frame training system
 and add validation systems as in
 `dp skills read deepmd-finetune references/transfer.md`. Reserve a
@@ -61,10 +61,10 @@ separate test set until model selection is complete.
 ## Retain an existing task while fitting another
 
 Use a shared descriptor and separate fitting networks when datasets have
-different label conventions. Keep the original task's data in the mix to
-measure and limit degradation. The following example deliberately reuses
-the two water frames for both tasks. Replace the data for each
-task before drawing scientific conclusions.
+different label conventions. Include the original task in training to limit
+degradation. Compare the original and adapted models on the same held-out
+frames from that task. The shared water frames below only check task
+selection.
 
 ```bash
 python - <<'PY'
@@ -104,15 +104,10 @@ The relative sampling weights give `target` probability 2/3 at each step.
 A training metric can be `nan` when that task received no batch in the
 display interval. Check the metrics of sampled tasks and validate both.
 
-| Target selection for ordinary energy heads                | Result                                                                                          |
-| --------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Same task name as the source, omit `finetune_head`        | Transfer the head and retain its bias, as for `Default` here.                                   |
-| Set `finetune_head` to a source name or alias             | Transfer that head and adjust its bias to the target labels, even if the names match.           |
-| Choose `"RANDOM"` or omit the field for an unmatched name | Take the first descriptor and initialize a fresh fitting. Specify the desired fitting and loss. |
-
-A single-task checkpoint provides `Default` and can also be selected
-by its recorded `model.task`. Reserve `RANDOM` for the initialization
-policy. All these fine-tuning choices start a new optimizer.
+Here `Default` matches the source task and inherits its bias.
+`target` explicitly selects the same source with `finetune_head`, so
+training adjusts the transferred bias to its labels. For other choices
+see `dp skills read deepmd-finetune references/transfer.md`.
 
 ## Use one head of the multi-task source
 
@@ -129,7 +124,7 @@ dp train transfer.json --finetune ../joint/model.ckpt-4.pt --task target --use-p
 Check the log for `target`. Without a head selection, even a checkpoint
 with a `Default` task can give a fresh fitting during fine-tuning.
 For direct export of the original joint model's selected task, use
-the following commands from `selected/`. DPA3 does not support table
+the following commands from `selected/`. DPA-3 does not support table
 compression.
 
 ```bash

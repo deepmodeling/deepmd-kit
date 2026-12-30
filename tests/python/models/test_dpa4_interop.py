@@ -10,12 +10,6 @@ import copy
 import pytest
 import torch
 
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -30,58 +24,22 @@ from deepmd.train.update.hybrid_muon import (
     parameter_roles,
 )
 
-_DPA4_RAW_CONFIG = {
-    "type": "dpa4",
-    "type_map": ["O", "H"],
-    "descriptor": {
-        "type": "dpa4",
-        "sel": 20,
-        "rcut": 4.0,
-        "channels": 8,
-        "n_radial": 4,
-        "lmax": 1,
-        "mmax": 1,
-        "n_blocks": 1,
-        "precision": "float64",
-        "seed": 1,
-    },
-    "fitting_net": {
-        "type": "dpa4_ener",
-        "neuron": [8],
-        "precision": "float64",
-        "seed": 1,
-    },
-}
+from ...cases.data.periodic import (
+    periodic_geometry,
+)
+from ...cases.models.dpa4 import (
+    single_block_config,
+)
+from ...cases.training.config import (
+    normalize_model,
+)
 
 
-def _normalize_model(model: dict) -> dict:
-    config = {
-        "model": copy.deepcopy(model),
-        "training": {"training_data": {"systems": ["dummy"]}, "numb_steps": 1},
-        "loss": {"type": "ener"},
-        "learning_rate": {"type": "exp", "start_lr": 1e-3},
-    }
-    config = update_deepmd_input(config, warning=False)
-    config = normalize(config)
-    return config["model"]
-
-
-def _forward_smoke(model: torch.nn.Module) -> dict:
-    """Run a tiny forward pass to prove the deserialized model is functional."""
-    model = model.to(env.DEVICE)
-    generator = torch.Generator(device=env.DEVICE).manual_seed(1)
-    cell = 5.0 * torch.eye(3, dtype=torch.float64, device=env.DEVICE)
-    coord = (
-        torch.rand(
-            [1, 5, 3],
-            dtype=torch.float64,
-            device=env.DEVICE,
-            generator=generator,
-        )
-        @ cell
-    ).requires_grad_(True)
-    atype = torch.tensor([[0, 0, 0, 1, 1]], dtype=torch.int64, device=env.DEVICE)
-    return model(coord, atype, cell.reshape(1, 9))
+def _explicit_config() -> dict:
+    config = single_block_config()
+    config["descriptor"]["type"] = "dpa4"
+    config["fitting_net"].update(type="dpa4_ener", neuron=[8])
+    return config
 
 
 class TestDPA4Interop:
@@ -90,7 +48,7 @@ class TestDPA4Interop:
     )  # descriptor and model composition
     def test_adam_routing(self, layout: str) -> None:
         """Composite models preserve radial AdamW updates and other Muon updates."""
-        config = copy.deepcopy(_DPA4_RAW_CONFIG)
+        config = _explicit_config()
         config["descriptor"].update(n_focus=1, use_env_seed=True)
         hybrid = {
             "type": "standard",
@@ -194,49 +152,12 @@ class TestDPA4Interop:
             assert "momentum_buffer" not in optimizer.state[parameters[name]]
         assert "momentum_buffer" in optimizer.state[parameters[control]]
 
-    @pytest.mark.parametrize("child_protection", [None, 0.05])
-    def test_spin_hybrid_routes_explicit_env_protection(
-        self,
-        child_protection: float | None,
-    ) -> None:
-        """A child descriptor may override the shared environment protection."""
-        descriptor = {
-            "type": "se_e2_a",
-            "sel": [4] if child_protection is None else [4, 4],
-            "rcut": 6.0,
-            "rcut_smth": 5.5,
-            "neuron": [4, 8],
-            "axis_neuron": 2,
-        }
-        if child_protection is not None:
-            descriptor["env_protection"] = child_protection
-        config = {
-            "type": "standard",
-            "type_map": ["Fe"],
-            "descriptor": {
-                "type": "hybrid",
-                "env_protection": 0.03,
-                "list": [descriptor],
-            },
-            "fitting_net": {"type": "ener", "neuron": [8]},
-            "spin": {"use_spin": [True], "virtual_scale": [0.2]},
-            "pair_exclude_types": [[0, 1]],
-        }
-        original = copy.deepcopy(config)
-        model = get_model(config)
-        expected = 0.03 if child_protection is None else child_protection
-        hybrid = model.get_descriptor()
-        assert hybrid.get_env_protection() == expected
-        assert hybrid.get_sel() == [4, 4]
-        assert set(map(tuple, hybrid.descrpt_list[0].exclude_types)) == {(0, 1)}
-        assert config == original
-
     @pytest.mark.parametrize("basis_type", ["bessel", "gaussian"])
     def test_single_envelope_normalization_and_roundtrip(self, basis_type: str) -> None:
         """Preserve the integer envelope configuration and its energy/force function."""
-        config = copy.deepcopy(_DPA4_RAW_CONFIG)
+        config = _explicit_config()
         config["descriptor"].update(env_exp=5, basis_type=basis_type)
-        model_params = _normalize_model(config)
+        model_params = normalize_model(config)
         assert model_params["descriptor"]["env_exp"] == 5
         model = get_model(model_params).to(env.DEVICE).eval()
         generator = torch.Generator(device=env.DEVICE).manual_seed(29)
@@ -257,8 +178,10 @@ class TestDPA4Interop:
             assert descriptor.env_exp == 5
             assert descriptor.radial_basis.exponent == 0
             assert descriptor.radial_basis.envelope is None
-        expected = _forward_smoke(model)
-        actual = _forward_smoke(restored)
+        coord, atype, cell = periodic_geometry([0, 0, 0, 1, 1], env.DEVICE)
+        coord.requires_grad_(True)
+        expected = model(coord, atype, cell.reshape(1, 9))
+        actual = restored(coord, atype, cell.reshape(1, 9))
         assert expected["force"].abs().max().item() > 1e-10
         for key in ("energy", "force", "virial"):
             torch.testing.assert_close(

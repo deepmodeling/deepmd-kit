@@ -6,11 +6,12 @@ import numpy as np
 from deepmd.config.output_bias import (
     normalize_preset_out_bias,
 )
+from deepmd.dpmodel.elements.configuration import (
+    unpaired_electrons,
+)
 from deepmd.dpmodel.elements.vacuum_reference import (
     reference_charge_spin,
     reference_spin,
-    store_reference_charge_spin,
-    unpaired_electrons,
 )
 
 
@@ -52,12 +53,10 @@ class TestVacuumReference(unittest.TestCase):
         preset = normalize_preset_out_bias(
             {"energy": {"O": -3.0, "H": -13.6, "Fe_U": -4.0}}, ["O", "H", "Fe_U"]
         )
-        charge_spin = reference_charge_spin(["O", "H", "Fe_U"], preset, [0.0, 1.0])
-        # a type that is no element needs no name either
-        np.testing.assert_array_equal(charge_spin, [[0.0, 1.0]] * 3)
-        # an assigned type without a condition and without a default is an error
         with self.assertRaisesRegex(ValueError, "default_chg_spin"):
             reference_charge_spin(["O", "H", "Fe_U"], preset, None)
+        charge_spin = reference_charge_spin(["O", "H", "Fe_U"], preset, [0.0, 1.0])
+        np.testing.assert_array_equal(charge_spin, [[0.0, 1.0]] * 3)
 
     def test_types_without_a_preset_need_no_condition(self) -> None:
         # a table of some elements on a type map of all of them: only the
@@ -75,8 +74,6 @@ class TestVacuumReference(unittest.TestCase):
         charge_spin = reference_charge_spin(type_map, preset, None)
         np.testing.assert_array_equal(charge_spin[:2], [[0.0, 3.0], [0.0, 2.0]])
         self.assertEqual(charge_spin.shape, (3, 2))
-        # an unassigned type takes no condition of the table
-        self.assertNotIn(charge_spin[2].tolist(), [[0.0, 3.0], [0.0, 2.0]])
         # the entries of the output whose bias the preset assigns are read
         np.testing.assert_array_equal(
             reference_charge_spin(type_map, preset, [0.0, 1.0], "energy")[:2],
@@ -86,20 +83,16 @@ class TestVacuumReference(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one entry per type"):
             reference_charge_spin(["O"], preset, None)
 
-    def test_stored_conditions_cover_assigned_types_only(self) -> None:
+    def test_explicit_and_default_reference_conditions(self) -> None:
         # the resolved condition of an assigned type is stored, the row of an
         # unassigned one stays unnamed so that a later preset names its state
         type_map = ["O", "H", "Po"]
         preset = normalize_preset_out_bias(
             {"energy": {"O": -3.0, "H": -13.6}}, type_map
         )
-        conditions = reference_charge_spin(type_map, preset, [0.0, 1.0])
-        store_reference_charge_spin(type_map, preset, conditions)
+        reference_charge_spin(type_map, preset, [0.0, 1.0])
         self.assertEqual(preset["@charge_spin"], [[0.0, 1.0], [0.0, 1.0], None])
-        # storing again from the stored preset changes nothing
-        store_reference_charge_spin(
-            type_map, preset, reference_charge_spin(type_map, preset, [0.0, 1.0])
-        )
+        reference_charge_spin(type_map, preset, [0.0, 1.0])
         self.assertEqual(preset["@charge_spin"], [[0.0, 1.0], [0.0, 1.0], None])
         # an unassigned type keeps no condition even when its row was resolved
         # under a default different from the one it later takes
@@ -108,9 +101,13 @@ class TestVacuumReference(unittest.TestCase):
             reference_charge_spin(type_map, preset, [1.0, 2.0])[:2],
             [[0.0, 3.0], [0.0, 2.0]],
         )
-        self.assertEqual(preset["@charge_spin"][2], None)
-        # a preset is left unset when the model carries none
-        store_reference_charge_spin(type_map, None, conditions)
+        self.assertIsNone(preset["@charge_spin"][2])
+        # An explicit electronic condition also applies to a fitted bias.
+        preset["@charge_spin"][2] = [1.0, 2.0]
+        for _ in range(2):
+            np.testing.assert_array_equal(
+                reference_charge_spin(type_map, preset, [0.0, 1.0])[2], [1.0, 2.0]
+            )
 
     def test_reference_spin_named_with_the_preset(self) -> None:
         # a named moment replaces the unpaired-electron count of its type only

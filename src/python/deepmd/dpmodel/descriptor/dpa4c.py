@@ -4,21 +4,18 @@ r"""Compact and Compressible degree-wise DPA4 descriptor.
 DPA4C is the compact and compressible degree-wise member of the DPA4 family, a
 graph-native local descriptor for lightweight training and for distillation
 from DPA4. It reuses the DPA4 radial basis, bias-free radial network, type
-embedding, and C³ cutoff envelope, and replaces equivariant message passing
-with center-local moment reductions.
+embedding, and C³ cutoff envelope. Each block builds degree-wise moments
+from the neighborhood of each center.
 
-Degree :math:`\ell` retains :math:`C_\ell` channels from a profile derived
-entirely from the scalar width, for :math:`2\le L\le 4`. Exact degree Grams
-preserve the quadratic channel information, and low-rank Cartesian bispectrum
-probes couple every non-scalar degree triple allowed by the O(3) triangle and
-parity rules.
+For :math:`2\le L\le 4`, the default profile derives the channel widths
+from the scalar width. Set ``degree_channels`` to specify each width
+explicitly. Exact channel Grams preserve quadratic information within each
+degree. Low-rank Cartesian bispectrum probes couple every non-scalar degree
+triple allowed by the O(3) triangle and parity rules.
 
-With one message-passing block, evaluation is a single destination-local
-scan: one payload carries both envelope masses and every degree-wise moment.
-The descriptor then constructs no neighbor pairs, Wigner rotations, or
-source-node features, and reduces the edge axis exactly once. Every further
-block reads per-node features of the edge sources through an attention and
-reduces the same edges once more.
+The first block sums edge moments and both envelope masses in one pass.
+Each subsequent block sums attention masses and weighted keys separately,
+then reduces the reweighted geometric moments.
 """
 
 from __future__ import (
@@ -28,6 +25,9 @@ from __future__ import (
 import dataclasses
 import itertools
 import math
+from functools import (
+    partial,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -46,6 +46,8 @@ from deepmd.dpmodel.binding import (
     set_buffer,
 )
 from deepmd.dpmodel.charge_state import (
+    CHARGE_STATE_WIDTH,
+    canonicalize_charge_spin,
     validate_charge_state,
 )
 from deepmd.dpmodel.neighbor.contact_clamp import (
@@ -61,14 +63,19 @@ from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_SUPPORT,
     drop_retired_descriptor_options,
 )
+from deepmd.dpmodel.nn.network import (
+    resolve_swiglu_hidden_width,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
-    cast_precision,
+    get_promoted_dtype,
     get_xp_precision,
+    precision_name,
+    safe_cast_array,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -76,29 +83,29 @@ from deepmd.dpmodel.serialization import (
 from deepmd.dpmodel.sharing import (
     merge_statistic,
 )
+from deepmd.dpmodel.stats.samples import (
+    StatSampler,
+)
 
 from . import (
     dpa4c_nn,
+    type_tables,
 )
 from .base_descriptor import (
     BaseDescriptor,
 )
 from .dpa4_nn import (
-    embedding,
     radial,
 )
 from .dpa4_nn.mlp import (
     SwiGLUMLP,
-    resolve_swiglu_hidden_width,
 )
 from .dpa4c_nn import (
     build_angular_basis,
-    canonicalize_charge_spin,
-    degree_offsets,
-    derive_bispectrum_ranks,
-    derive_degree_channels,
     derive_spin_channels,
-    validate_degree_channels,
+)
+from .dpa4c_nn.pair_film import (
+    PairHeads,
 )
 from .features import (
     GraphFeatures,
@@ -107,6 +114,7 @@ from .features import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterator,
         Sequence,
     )
 
@@ -115,6 +123,9 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.array_api import (
         Array,
+    )
+    from deepmd.dpmodel.neighbor.graph import (
+        NeighborGraph,
     )
 
 
@@ -132,11 +143,15 @@ class DescrptDPA4C(BaseDescriptor):
 
        d^{(0)}_i=\sum_j\chi_{ij}^2,\qquad
        d^{(+)}_i=\sum_j\chi_{ij}^4,\qquad
-       n^{(\bullet)}_i=\bigl(d^{(\bullet)}_i+\tfrac14\bigr)^{-1/2},\\
+       n^{(\bullet)}_i=\bigl(d^{(\bullet)}_i+\delta\bigr)^{-1/2},\\
        X^{(0)}_{ic}=n^{(0)}_i\sum_j\phi_{ijc},\qquad
        X^{(\ell)}_{ic}
        =n^{(+)}_i\sum_j\chi_{ij}\phi^{(\ell)}_{ijc}
         B^{(\ell)}(\hat{\mathbf r}_{ij}).
+
+    The floor :math:`\delta` is :math:`1/4` when ``density_floor`` is zero.
+    Otherwise it is ``density_floor`` times the measured mean of
+    :math:`d^{(0)}_i` over the sampled atoms.
 
     Degree :math:`\ell` reads the leading :math:`C_\ell` channels of the one
     shared radial map, so the tabulated edge width equals :math:`C_0`. The
@@ -184,8 +199,7 @@ class DescrptDPA4C(BaseDescriptor):
         DPA4 radial basis type: ``"bessel"``, ``"gaussian"`` or their ``/fix``
         forms, which keep the basis parameters fixed during training.
     n_radial
-        Number of DPA4 radial basis functions forming the fixed analytic
-        radial input.
+        Number of DPA4 radial basis functions.
     radial_modes
         Number :math:`R` of shared radial mode profiles that every ordered
         atom-type pair mixes with its own coefficients. Zero leaves each pair
@@ -194,14 +208,11 @@ class DescrptDPA4C(BaseDescriptor):
         Number of message-passing blocks. The first block is the one-hop
         reduction; every further block passes one message from the edge
         sources.
-    use_amp
-        Whether the per-edge stage runs under bfloat16 automatic mixed
-        precision on CUDA during training. This is an execution policy rather
-        than model state: it is never serialized, the backend-neutral
-        equations only record it, and the autocast region itself is a backend
-        concern. Evaluation and inference follow ``DP_AMP_INFER`` instead.
+    sel
+        An automatic selection specification. DPA4C uses all neighbors
+        inside the cutoff without measuring a capacity.
     exclude_types
-        Ordered atom-type pairs excluded from the descriptor.
+        Unordered pairs of atom-type indices excluded from the descriptor.
     precision
         Floating-point precision of descriptor parameters.
     trainable
@@ -240,16 +251,17 @@ class DescrptDPA4C(BaseDescriptor):
         separation of a pair that becomes its data edge (see
         :class:`~deepmd.dpmodel.neighbor.contact_clamp.ContactClamp`).
     density_floor
-        Floor of the two neighborhood normalizers in units of the mean
-        envelope mass of the training neighborhoods, or zero for the absolute
-        default ``1/4``. :meth:`compute_input_stats` measures the mass and
-        stores it with the model, so the normalizers read
-        ``(d + density_floor * m_bar)``.
+        Relative floor of both neighborhood normalizers, in units of the
+        mean envelope mass measured by :meth:`compute_input_stats`.
+        Zero selects the absolute floor of 1/4.
     degree_channels
         Optional widths for degrees zero through ``lmax``. An explicit profile
         determines both the scalar width and maximum degree.
     swiglu_width_multiple
         Alignment of the hidden widths of the radial and pair encoders.
+    periodic_prior
+        Optional checkpoint table with shape ``(ntypes + 1, P)``. Its
+        columns fix the input width of the recorded pair encoder.
 
     Raises
     ------
@@ -265,23 +277,19 @@ class DescrptDPA4C(BaseDescriptor):
         If ``spin`` is given.
     """
 
+    accepts_native_spin = True
     _components = dpa4c_nn
-    _embedding = embedding
+    _type_tables = type_tables
     _radial = radial
     _mlp_cls = SwiGLUMLP
     _contact_clamp_cls = ContactClamp
     _pair_exclude_mask_cls = PairExcludeMask
     _ENVELOPE_EXPONENT = 5
-    # Absolute floor of the neighborhood normalizers, read by the default and
-    # by a record written before ``density_floor`` existed.
+    # Only relative floors need a stored envelope mass.
     _DEGREE_NORM_FLOOR = 0.25
     _EPS = 1.0e-7
     _STAT_EPS = 1.0e-12
-    # Frames drawn per sampled system for the calibration. The count trades
-    # start-up time, linear in it, against the spread of a sample mean. On a
-    # variable-size store the available frames follow the training batch-size
-    # specification and ``data_stat_nbatch``, which for OMat24 leave the pool
-    # far larger than this count.
+    # Sample at most 64 evenly spaced nonempty frames per system.
     _STAT_FRAMES_PER_SAMPLE = 64
     _MODULES = (
         "charge_spin_embedding",
@@ -310,11 +318,8 @@ class DescrptDPA4C(BaseDescriptor):
         "output_inv_std",
         "blocks",
     )
-    # The low-rank radial table and its expansion, which a payload compressed
-    # without that table does not carry; empty artifacts select the radial
-    # table itself, so such a payload loads as the snapshot it was. A payload
-    # of a single-block descriptor compressed before further blocks existed
-    # carries no block records either, and an empty array denotes one block.
+    # Empty basis tables select the full radial table. An empty blocks
+    # array denotes a single message-passing block.
     _OPTIONAL_COMPRESSION_BUFFER_NAMES = ("basis_table", "basis_matrix", "blocks")
 
     def __init__(
@@ -326,7 +331,6 @@ class DescrptDPA4C(BaseDescriptor):
         basis_type: str = "bessel",
         n_radial: int = 16,
         radial_modes: int = 0,
-        use_amp: bool = False,
         exclude_types: list[tuple[int, int]] = [],
         precision: str = DEFAULT_PRECISION,
         trainable: bool = True,
@@ -343,13 +347,22 @@ class DescrptDPA4C(BaseDescriptor):
         density_floor: float = 0.0,
         degree_channels: list[int] | None = None,
         swiglu_width_multiple: int = 8,
+        *,
+        sel: str | None = None,
+        periodic_prior: np.ndarray | None = None,
     ) -> None:
         # === Step 1. Validate the public architecture contract ===
         if spin is not None:
             raise NotImplementedError(
-                "DPA4C configures native spin through `use_spin`; the `spin` "
-                "argument of the common descriptor ABI is not supported."
+                "Set `use_spin` to select magnetic atom types in DPA4C. "
+                "Omit the `spin` constructor argument."
             )
+        if sel is not None:
+            from deepmd.dpmodel.neighbor.update_sel import (
+                parse_auto_sel_ratio,
+            )
+
+            parse_auto_sel_ratio(sel)
         block_rcut = resolve_block_cutoffs(rcut, n_blocks)
         if any(inner > outer for outer, inner in itertools.pairwise(block_rcut)):
             raise ValueError(
@@ -381,15 +394,27 @@ class DescrptDPA4C(BaseDescriptor):
         )
         if type_map is not None and len(type_map) != ntypes:
             raise ValueError("`type_map` must contain one symbol per atom type.")
-        # Validate explicit degree profile or derive the standard profile.
-        self._custom_degree_channels = degree_channels is not None
-        if degree_channels is not None:
-            resolved_degree_channels = validate_degree_channels(degree_channels)
-            channels = resolved_degree_channels[0]
-            lmax = len(resolved_degree_channels) - 1
-        else:
-            resolved_degree_channels = derive_degree_channels(channels, lmax)
-        bispectrum_ranks = derive_bispectrum_ranks(resolved_degree_channels)
+        self.precision = precision_name(precision)
+        self.geometry_precision = np.dtype(
+            get_promoted_dtype(PRECISION_DICT[self.precision])
+        ).name
+        self.trainable = bool(trainable)
+        # Resolve the profile in the readout. Register it after the pair
+        # encoder to retain the checkpoint's optimizer parameter order.
+        readout = self._components.InvariantReadout(
+            channels,
+            lmax,
+            degree_channels=degree_channels,
+            precision=self.precision,
+            trainable=self.trainable,
+            seed=child_seed(seed, 4),
+        )
+        self._custom_degree_channels = readout.custom_degree_channels
+        self.channels = readout.channels
+        self.lmax = readout.lmax
+        self.degree_channels = readout.degree_channels
+        self.bispectrum_ranks = readout.bispectrum_ranks
+        self.degree_offsets = readout.degree_offsets
 
         # === Step 2. Resolve the scalar configuration ===
         # The first cutoff bounds the neighbor graph and the radial
@@ -398,16 +423,9 @@ class DescrptDPA4C(BaseDescriptor):
         self.n_blocks = len(block_rcut)
         self.rcut = block_rcut[0]
         self.ntypes = int(ntypes)
-        self.channels = int(channels)
-        self.lmax = int(lmax)
-        self.degree_channels = resolved_degree_channels
-        self.bispectrum_ranks = bispectrum_ranks
         self.basis_type = str(basis_type).lower()
         self.n_radial = int(n_radial)
         self.radial_modes = int(radial_modes)
-        self.use_amp = bool(use_amp)
-        self.precision = np.dtype(PRECISION_DICT[str(precision).lower()]).name
-        self.trainable = bool(trainable)
         self.type_map = type_map
         self.seed = seed
         self.use_spin = None if use_spin is None else [bool(flag) for flag in use_spin]
@@ -440,9 +458,8 @@ class DescrptDPA4C(BaseDescriptor):
         # The radial basis is raw. One p=5 DPA4 envelope gates the complete
         # role-conditioned amplitude, preserving a single C³ cutoff factor.
         #
-        # Child seeds are numbered contiguously in construction order, so each
-        # trainable component owns one slot and no two components can collide.
-        self.type_embedding = self._embedding.SeZMTypeEmbedding(
+        # Each trainable component has a distinct, fixed child seed index.
+        self.type_embedding = self._type_tables.SeZMTypeEmbedding(
             ntypes=self.ntypes,
             embed_dim=self.channels,
             precision=self.precision,
@@ -481,7 +498,6 @@ class DescrptDPA4C(BaseDescriptor):
         self.edge_envelope = self._radial.C3CutoffEnvelope(
             rcut=self.rcut,
             exponent=self._ENVELOPE_EXPONENT,
-            precision=self.precision,
         )
         self.contact_clamp = (
             None
@@ -496,21 +512,14 @@ class DescrptDPA4C(BaseDescriptor):
             self.channels,
             radial_modes=self.radial_modes,
             spin_channels=self.spin_channels,
+            periodic_prior=periodic_prior,
             swiglu_width_multiple=self.swiglu_width_multiple,
             precision=self.precision,
             trainable=self.trainable,
             seed=child_seed(seed, 3),
         )
-        self.readout = self._components.InvariantReadout(
-            self.channels,
-            self.lmax,
-            degree_channels=(
-                self.degree_channels if self._custom_degree_channels else None
-            ),
-            precision=self.precision,
-            trainable=self.trainable,
-            seed=child_seed(seed, 4),
-        )
+        self.pair_film.check_type_count(self.ntypes)
+        self.readout = readout
         self.spin = (
             None
             if self.use_spin is None
@@ -560,20 +569,12 @@ class DescrptDPA4C(BaseDescriptor):
                 self._radial.C3CutoffEnvelope(
                     rcut=block_cutoff,
                     exponent=self._ENVELOPE_EXPONENT,
-                    precision=self.precision,
                 )
                 for block_cutoff in self.block_rcut[1:]
             ],
         )
 
-        # === Step 4. Lay out the flat moment payload ===
-        # Degree zero owns the leading `channels` entries of the flat layout,
-        # and every higher degree follows in its own harmonic-major block. The
-        # spin families, when present, are appended after the geometric
-        # degrees, leaving every geometric offset intact.
-        self.degree_offsets = degree_offsets(self.degree_channels)
-
-        # === Step 5. Initialize the output calibration state ===
+        # === Step 4. Initialize the output calibration state ===
         mean = np.zeros(
             self.get_dim_out(),
             dtype=PRECISION_DICT[self.precision],
@@ -584,10 +585,7 @@ class DescrptDPA4C(BaseDescriptor):
         # Counts and squared moments are only needed for pooling fresh tasks.
         # The checkpoint records the resulting reference, including unseen types.
         self._spin_moments: np.ndarray | None = None
-        # Mean envelope mass of the training neighborhoods, set by
-        # ``compute_input_stats``; one neighbor until then. Only a descriptor
-        # whose floor reads the mass carries the buffer, so a record of the
-        # absolute default keeps the state it had before the floor existed.
+        # The initial mean mass represents one full-weight neighbor.
         self.density_floor = float(density_floor)
         if self.density_floor > 0.0:
             set_buffer(
@@ -617,11 +615,11 @@ class DescrptDPA4C(BaseDescriptor):
 
     def get_l1_channels(self) -> int:
         """Number of Cartesian vector channels on each output node."""
-        return self.degree_channels[1] if self.lmax else 0
+        return self.degree_channels[1]
 
     def call_graph(
         self,
-        graph: Any,
+        graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
         comm_dict: dict | None = None,
@@ -666,8 +664,8 @@ class DescrptDPA4C(BaseDescriptor):
         Returns
         -------
         GraphFeatures
-            Invariant node features, optional site energies and requested
-            Cartesian vectors. The fitting rotation matrix is absent.
+            Invariant node features and optional Cartesian vectors. The
+            fitting rotation matrix and additive site energy are absent.
 
         Raises
         ------
@@ -679,13 +677,13 @@ class DescrptDPA4C(BaseDescriptor):
             type_embedding = self.type_embedding()
         xp = array_api_compat.array_namespace(graph.edge_vec)
         in_dtype = graph.edge_vec.dtype
-        compute_dtype = get_xp_precision(xp, self.precision)
+        compute_dtype = get_xp_precision(xp, self.geometry_precision)
         if in_dtype != compute_dtype:
             graph = dataclasses.replace(
                 graph,
                 edge_vec=xp.astype(graph.edge_vec, compute_dtype),
             )
-        descriptor, _, site_energy, moments = self._evaluate_graph(
+        descriptor, _, moments = self._evaluate_graph(
             graph,
             atype,
             type_embedding,
@@ -697,15 +695,11 @@ class DescrptDPA4C(BaseDescriptor):
         )
         vectors = None
         if return_l1:
-            if not self.get_l1_channels():
-                raise ValueError("The final moments have no degree-one channels")
             block = moments[:, self.degree_offsets[1] : self.degree_offsets[2]]
             vectors = xp.reshape(block, (moments.shape[0], 3, self.get_l1_channels()))
         if descriptor.dtype != in_dtype:
             descriptor = xp.astype(descriptor, in_dtype)
-        if site_energy is not None and site_energy.dtype != in_dtype:
-            site_energy = xp.astype(site_energy, in_dtype)
-        return GraphFeatures(descriptor, site_energy=site_energy, l1=vectors)
+        return GraphFeatures(descriptor, l1=vectors)
 
     def require_spin(self, spin: Array | None) -> Array:
         """Return the per-node moment a spin-conditioned descriptor must receive.
@@ -735,10 +729,10 @@ class DescrptDPA4C(BaseDescriptor):
         """
         if spin is None:
             raise ValueError(
-                "A spin-conditioned DPA4C requires a per-node magnetic "
-                "moment. Set `model.spin.allow_missing_label` to admit "
-                "systems that carry no spin label; the data pipeline then "
-                "supplies an explicit zero moment."
+                "Spin-conditioned DPA4C requires a per-node magnetic moment. "
+                "For graph evaluation, pass `spin` with shape (N, 3) to "
+                "`call_graph`. For training data with missing labels, "
+                "`model.spin.allow_missing_label` supplies zero moments."
             )
         return spin
 
@@ -768,14 +762,18 @@ class DescrptDPA4C(BaseDescriptor):
         """
         if not self.add_chg_spin_ebd:
             return None
+        if self.compress:
+            charge_spin = None
+        elif charge_spin is not None:
+            xp = array_api_compat.array_namespace(ref)
+            charge_spin = xp.reshape(charge_spin, (-1, CHARGE_STATE_WIDTH))
         return canonicalize_charge_spin(
-            None if self.compress else charge_spin,
+            charge_spin,
             self.default_chg_spin,
             nf=nf,
             ref=ref,
         )
 
-    @cast_precision
     def call(
         self,
         coord_ext: Array,
@@ -788,7 +786,8 @@ class DescrptDPA4C(BaseDescriptor):
     ) -> tuple[Array, None, None, None, Array]:
         """Evaluate a complete neighborhood padded to a common width.
 
-        Model evaluation passes a graph directly to :meth:`call_graph`.
+        Native spin requires ``call_graph(..., spin=...)``. For cross-rank
+        feature exchange, use the PyTorch graph interface.
 
         Parameters
         ----------
@@ -806,8 +805,7 @@ class DescrptDPA4C(BaseDescriptor):
         fparam
             Frame parameters accepted by the common descriptor ABI; unused.
         comm_dict
-            Communication metadata; unsupported by this dense adapter.
-            Cross-rank exchange requires the graph lower.
+            Communication metadata. The dense interface requires ``None``.
         charge_spin
             Frame-level total charge and spin multiplicity with shape
             ``(F, 2)``. Read only when the descriptor is configured with
@@ -835,22 +833,24 @@ class DescrptDPA4C(BaseDescriptor):
         del fparam
         if comm_dict is not None:
             raise NotImplementedError(
-                "DPA4C cross-rank communication requires the graph lower; "
-                "the dense adapter does not support comm_dict."
+                "For cross-rank feature exchange, pass `comm_dict` to "
+                "`call_graph` on the PyTorch DPA4C descriptor."
             )
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         nf, nloc, nnei = nlist.shape
 
         # === Step 1. Convert the dense quartet without compacting its edge axis ===
         graph, atype_local = graph_from_dense_quartet(
-            coord_ext,
+            xp.astype(
+                coord_ext, get_xp_precision(xp, self.geometry_precision), copy=False
+            ),
             atype_ext,
             nlist,
             mapping,
         )
 
         # === Step 2. Evaluate the same graph-native equations ===
-        descriptor, envelope, _, _ = self._evaluate_graph(
+        descriptor, envelope, _ = self._evaluate_graph(
             graph,
             atype_local,
             self.type_embedding(),
@@ -864,22 +864,29 @@ class DescrptDPA4C(BaseDescriptor):
             (nf, nloc, descriptor.shape[-1]),
         )
         envelope = xp.reshape(envelope, (nf, nloc, nnei, 1))
-        return descriptor, None, None, None, envelope
+        return (
+            safe_cast_array(descriptor, self.precision, "global"),
+            None,
+            None,
+            None,
+            safe_cast_array(envelope, self.precision, "global"),
+        )
 
     def _evaluate_graph(
         self,
-        graph: Any,
+        graph: NeighborGraph,
         atype: Array,
         type_embedding: Array,
         spin: Array | None = None,
         charge_spin: Array | None = None,
         comm_dict: dict | None = None,
-    ) -> tuple[Array, Array, Array | None, Array]:
-        """Evaluate the graph-native descriptor equations.
+        *,
+        normalize: bool = True,
+    ) -> tuple[Array, Array, Array]:
+        """Reduce edge moments, apply message passing and read out invariants.
 
-        The pipeline is edge amplitudes, one destination reduction into
-        degree-wise moments, one further reduction per further
-        message-passing block, and the fixed invariant readout.
+        Degrees zero through ``lmax`` share the first reduction. The
+        center's own spin terms enter after neighborhood normalization.
 
         Parameters
         ----------
@@ -900,6 +907,9 @@ class DescrptDPA4C(BaseDescriptor):
             Without communication, every source node must carry its complete
             neighborhood. ``n_local`` specifies energy ownership, not whether
             a node has a complete neighborhood.
+        normalize
+            Apply the stored output statistics to each block. Calibration
+            disables this transform while retaining the spin gate.
 
         Returns
         -------
@@ -907,8 +917,6 @@ class DescrptDPA4C(BaseDescriptor):
             Invariant node features with shape ``(N, get_dim_out())``.
         envelope
             Masked per-edge C³ envelope with shape ``(E, 1)``.
-        site_energy
-            Optional additive energy per node.
         moments
             Final degree-wise moments before the invariant readout.
 
@@ -970,7 +978,7 @@ class DescrptDPA4C(BaseDescriptor):
         )
 
         # === Step 4. Build the masked edge amplitudes and harmonics ===
-        amplitude, basis, envelope, spin_payload = self.build_edge_features(
+        amplitude, basis, envelope, spin_payload, distance = self.build_edge_features(
             graph,
             atype,
             pair_latent,
@@ -995,7 +1003,7 @@ class DescrptDPA4C(BaseDescriptor):
         if self.attentions:
             moments = self.run_further_blocks(
                 graph,
-                atype,
+                distance,
                 moments,
                 center_type_embedding,
                 divisors,
@@ -1003,26 +1011,19 @@ class DescrptDPA4C(BaseDescriptor):
                 basis,
                 envelope,
                 comm_dict,
-                charge_spin=charge_spin,
+                normalize=normalize,
             )
 
-        # === Step 7. Build calibrated invariant features & optional site energy ===
-        descriptor, elec_energy = self.build_invariant_descriptor(
-            moments,
-            center_type_embedding,
-            divisors,
-            graph=graph,
-            atype=atype,
-            edge_envelope=envelope,
-            charge_spin=charge_spin,
-            return_elec_energy=True,
+        # === Step 7. Read out the final invariant features ===
+        descriptor = self.build_invariant_descriptor(
+            moments, center_type_embedding, divisors, normalize=normalize
         )
-        return descriptor, envelope[:, None], elec_energy, moments
+        return descriptor, envelope[:, None], moments
 
     def run_further_blocks(
         self,
-        graph: Any,
-        atype: Array,
+        graph: NeighborGraph,
+        distance: Array,
         moments: Array,
         center_type_embedding: Array,
         divisors: Array,
@@ -1031,7 +1032,7 @@ class DescrptDPA4C(BaseDescriptor):
         envelope: Array,
         comm_dict: dict | None,
         *,
-        charge_spin: Array | None = None,
+        normalize: bool,
     ) -> Array:
         """Run every block after the first and return the final moments.
 
@@ -1048,8 +1049,8 @@ class DescrptDPA4C(BaseDescriptor):
         ----------
         graph
             Neighbor graph in descriptor compute precision.
-        atype
-            Flat node types with shape ``(N,)``.
+        distance
+            Radial distances after contact clamping with shape ``(E,)``.
         moments
             Moments of the first block with shape ``(N, S')``.
         center_type_embedding
@@ -1064,25 +1065,16 @@ class DescrptDPA4C(BaseDescriptor):
             Masked C³ envelope of the first block with shape ``(E,)``.
         comm_dict
             Border-exchange tensors of a domain-decomposed graph, or ``None``.
-        charge_spin
-            Optional charge and spin multiplicity for each frame.
+        normalize
+            Apply the stored output statistics before each attention block.
 
         Returns
         -------
         Array
             Moments of the last block with the shape of ``moments``.
         """
-        xp = array_api_compat.array_namespace(graph.edge_vec)
+        xp = array_api_compat.array_namespace(distance)
         src, dst = graph.edge_index[0], graph.edge_index[1]
-        distance = xp.sqrt(
-            xp.sum(graph.edge_vec * graph.edge_vec, axis=-1) + self._EPS * self._EPS
-        )
-        if self.contact_clamp is not None:
-            distance = self.contact_clamp(
-                distance,
-                self.gather_rows(atype, dst, xp),
-                self.gather_rows(atype, src, xp),
-            )
         for attention, block_envelope in zip(
             self.attentions, self.block_envelopes, strict=True
         ):
@@ -1090,19 +1082,17 @@ class DescrptDPA4C(BaseDescriptor):
                 moments,
                 center_type_embedding,
                 divisors,
-                graph=graph,
-                atype=atype,
-                edge_envelope=envelope,
-                charge_spin=charge_spin,
-                return_elec_energy=False,
+                normalize=normalize,
             )
-            sources = attention.source_features(moments, invariants)
+            sources, centers = attention.node_features(moments, invariants)
             if comm_dict is not None:
                 sources = self.exchange_ghost_rows(sources, comm_dict)
-            block_env_val = block_envelope(distance)
+            block_env_val = xp.astype(
+                block_envelope(distance), envelope.dtype, copy=False
+            )
             block_amplitude, transport = attention(
                 sources,
-                attention.center_features(invariants),
+                centers,
                 amplitude,
                 basis,
                 envelope,
@@ -1162,7 +1152,7 @@ class DescrptDPA4C(BaseDescriptor):
         pair_latent: tuple[Array, Array],
         pair_index: Array,
         edge_hidden_bias: Array | None,
-    ) -> tuple[Array, Array, Array | None, Array | None, Array | None]:
+    ) -> PairHeads:
         """Evaluate the ordered pair conditioning of every edge.
 
         The heads are applied on the coarsest axis over which their argument
@@ -1186,7 +1176,7 @@ class DescrptDPA4C(BaseDescriptor):
 
         Returns
         -------
-        tuple
+        PairHeads
             Radial scale and shift with shape ``(E, channels)``, the
             mode-mixing matrices with shape ``(E, channels, radial_modes)``,
             and the ordered spin scale and shift with shape
@@ -1195,9 +1185,11 @@ class DescrptDPA4C(BaseDescriptor):
         """
         pre_activation, base_shift = pair_latent
         if edge_hidden_bias is None:
-            return tuple(
-                None if table is None else self.gather_rows(table, pair_index)
-                for table in self.pair_film.heads(pre_activation, base_shift)
+            return PairHeads(
+                *(
+                    None if table is None else self.gather_rows(table, pair_index)
+                    for table in self.pair_film.heads(pre_activation, base_shift)
+                )
             )
         return self.pair_film.heads(
             self.gather_rows(pre_activation, pair_index) + edge_hidden_bias,
@@ -1206,12 +1198,12 @@ class DescrptDPA4C(BaseDescriptor):
 
     def build_edge_features(
         self,
-        graph: Any,
+        graph: NeighborGraph,
         atype: Array,
         pair_latent: tuple[Array, Array],
         edge_hidden_bias: Array | None = None,
         conditioned_spin: Array | None = None,
-    ) -> tuple[Array, Array, Array, Array | None]:
+    ) -> tuple[Array, Array, Array, Array | None, Array]:
         r"""Build the enveloped edge amplitudes, harmonics, and spin payload.
 
         The ordered type pair :math:`(a,b)` rescales the one shared radial
@@ -1258,6 +1250,9 @@ class DescrptDPA4C(BaseDescriptor):
         spin_payload
             Masked per-edge spin payload with shape
             ``(E, spin.edge_width)``, or ``None`` for a spin-free descriptor.
+        distance
+            Regularized radial distances with shape ``(E,)`` shared by all
+            block envelopes. Clamping leaves the edge directions unchanged.
         """
         from deepmd.dpmodel.neighbor.graph import (
             apply_pair_exclusion,
@@ -1271,37 +1266,26 @@ class DescrptDPA4C(BaseDescriptor):
         neighbor_type = self.gather_rows(atype, src, xp)
 
         # === Step 2. Build regularized distances and directions ===
-        # sqrt(r^2 + eps^2) keeps the direction finite for coincident or guard
-        # edges. Valid physical edges are unaffected above the 1e-7 Å scale.
-        distance_squared = xp.sum(
-            graph.edge_vec * graph.edge_vec,
-            axis=-1,
-            keepdims=True,
+        # The squared regularizer is smaller than the least positive float16
+        # value. Normalize in geometry precision even on guard and coincident edges.
+        dtype = get_xp_precision(xp, self.precision)
+        edge_vec = xp.astype(
+            graph.edge_vec, get_xp_precision(xp, self.geometry_precision), copy=False
         )
+        distance_squared = xp.sum(edge_vec * edge_vec, axis=-1, keepdims=True)
         distance = xp.sqrt(distance_squared + self._EPS * self._EPS)
-        direction = graph.edge_vec / distance
+        direction = xp.astype(edge_vec / distance, dtype, copy=False)
         real_type = (center_type < self.ntypes) & (neighbor_type < self.ntypes)
         edge_mask = graph.edge_mask & real_type
-        mask = xp.astype(edge_mask[:, None], graph.edge_vec.dtype)
+        mask = xp.astype(edge_mask[:, None], dtype)
 
         # === Step 3. Evaluate the shared DPA4 radial representation ===
-        # DPA4C requests the raw radial basis. One explicit C³ envelope gates
-        # the combined radial and type feature, so the scalar edge amplitude
-        # contains exactly one cutoff factor and vanishes smoothly at rcut.
-        # A bridged model reads every separation through the contact clamp,
-        # which freezes it below the data edge of the pair (set by the contact
-        # record of the training frames, see `ContactClamp`) and
-        # is the identity at and above it; the direction keeps the true
-        # geometry. The envelope of every further
-        # block reads the same separation (see `run_further_blocks`), so every
-        # read of a closing pair's separation is frozen alike: below the clamp
-        # the learned energy no longer depends on that separation, and the
-        # analytical potential alone carries the repulsion.
+        # The radial basis and all envelopes read the clamped distance.
+        # Angular features and spin projections retain the bond direction.
         if self.contact_clamp is not None:
             distance = self.contact_clamp(distance, center_type, neighbor_type)
-        envelope = self.edge_envelope(distance)
-        envelope = envelope * mask
-        radial_basis = self.radial_basis(distance)
+        envelope = xp.astype(self.edge_envelope(distance), dtype, copy=False) * mask
+        radial_basis = xp.astype(self.radial_basis(distance), dtype, copy=False)
         radial_hidden = self.radial_embedding.call_hidden(radial_basis)
         radial = self.radial_embedding.call_output(radial_hidden)
         pair_index = center_type * (self.ntypes + 1) + neighbor_type
@@ -1345,9 +1329,10 @@ class DescrptDPA4C(BaseDescriptor):
         # === Step 6. Gate the amplitude and build the masked harmonics ===
         return (
             amplitude * envelope,
-            self.build_angular_basis(direction) * mask,
+            build_angular_basis(direction, self.lmax) * mask,
             envelope[:, 0],
             spin_payload,
+            distance[:, 0],
         )
 
     def aggregate_moments(
@@ -1362,21 +1347,10 @@ class DescrptDPA4C(BaseDescriptor):
     ) -> tuple[Array, Array]:
         r"""Aggregate every degree-wise moment in one segment reduction.
 
-        Degree zero is additive under the single envelope already carried by
-        the amplitude, whereas every non-scalar degree carries a second
-        envelope factor and its own matched normalizer:
-
-        .. math::
-
-           d^{(0)}_i=\sum_j\chi_{ij}^2,\qquad
-           d^{(+)}_i=\sum_j\chi_{ij}^4,\qquad
-           n^{(\bullet)}_i=\bigl(d^{(\bullet)}_i+\tfrac14\bigr)^{-1/2},\\
-           X^{(0)}_{ic}=n^{(0)}_i\sum_j\phi_{ijc},\qquad
-           X^{(\ell)}_{icm}
-           =n^{(+)}_i\sum_j\chi_{ij}\phi_{ijc}B^{(\ell)}_m(\hat u_{ij}).
-
-        Both envelope masses and both moment blocks share one payload, so the
-        descriptor reduces the edge axis exactly once.
+        The payload contains the squared and fourth-power envelope masses,
+        scalar amplitudes, angular moments and optional neighbor spin terms.
+        The two divisors follow :class:`DescrptDPA4C`. On-site spin terms
+        are appended after division.
 
         Parameters
         ----------
@@ -1554,16 +1528,9 @@ class DescrptDPA4C(BaseDescriptor):
         center_type_embedding: Array,
         divisors: Array,
         *,
-        graph: Any = None,
-        atype: Array | None = None,
-        edge_envelope: Array | None = None,
-        charge_spin: Array | None = None,
-        return_elec_energy: bool = False,
-    ) -> Array | tuple[Array, Array | None]:
-        """Build and calibrate the geometric and center-type output blocks.
-
-        The calibration is the fixed diagonal preconditioner established by
-        :meth:`compute_input_stats`, not a running normalization.
+        normalize: bool,
+    ) -> Array:
+        """Assemble node features, apply the fixed calibration and gate the spin.
 
         Parameters
         ----------
@@ -1572,20 +1539,15 @@ class DescrptDPA4C(BaseDescriptor):
         center_type_embedding
             Center type embeddings with shape ``(N, channels)``.
         divisors
-            The two moment divisors with shape ``(N, 2)``. They close the
-            geometric block, so the calibration treats them like any other
-            invariant and the center-type tail keeps its trailing position.
-        graph, atype, edge_envelope, charge_spin
-            Optional graph and frame inputs for a conditioned readout.
-        return_elec_energy
-            Also return the optional site energy. The invariant readout
-            supplies no additive energy.
+            The two moment divisors with shape ``(N, 2)``.
+        normalize
+            Use the stored shift and scale. During calibration every block
+            uses the identity transform and the same learned spin gate.
 
         Returns
         -------
-        Array or tuple
-            Descriptor with shape ``(N, get_dim_out())``, optionally paired
-            with the site energy or ``None``.
+        Array
+            Descriptor with shape ``(N, get_dim_out())``.
         """
         xp = array_api_compat.array_namespace(moments)
         device = array_api_compat.device(moments)
@@ -1601,35 +1563,31 @@ class DescrptDPA4C(BaseDescriptor):
                     ),
                 )
             )
-        # The two divisors close the geometric block, so the spin invariants
-        # precede them and the center-type tail keeps its trailing position.
         blocks.extend([divisors, center_type_embedding])
         descriptor = xp.concat(blocks, axis=-1)
-        mean = xp_asarray_nodetach(xp, self.mean, device=device)
-        stddev = xp_asarray_nodetach(xp, self.stddev, device=device)
-        calibrated = (descriptor - mean[None, :]) / stddev[None, :]
+        if normalize:
+            mean = xp_asarray_nodetach(xp, self.mean, device=device)
+            stddev = xp_asarray_nodetach(xp, self.stddev, device=device)
+            descriptor = (descriptor - mean[None, :]) / stddev[None, :]
         if self.spin is None:
-            return (calibrated, None) if return_elec_energy else calibrated
-        # === Spin branch gate ===
-        # Applied to the CALIBRATED block, so a closed gate feeds the fitting
-        # network exactly zero whatever calibration was measured, and the
-        # compressed path reproduces it by scaling the inverse deviation of
-        # these columns alone -- an affine map that stays exact at zero.
+            return descriptor
+
+        # A closed gate must zero the spin features even for nonzero shifts.
+        # Compression folds this factor into the same columns of the inverse
+        # standard deviation.
         gate = xp.astype(
             xp_asarray_nodetach(xp, self.spin.spin_gate[...], device=device),
-            calibrated.dtype,
+            descriptor.dtype,
         )
-        start = self._geo_total_dim
-        stop = start + self.spin.get_dim_out()
-        out_desc = xp.concat(
+        spin_block = self.spin_output_slice()
+        return xp.concat(
             [
-                calibrated[:, :start],
-                calibrated[:, start:stop] * gate,
-                calibrated[:, stop:],
+                descriptor[:, : spin_block.start],
+                descriptor[:, spin_block] * gate,
+                descriptor[:, spin_block.stop :],
             ],
             axis=-1,
         )
-        return (out_desc, None) if return_elec_energy else out_desc
 
     # === Backend primitives ===
     # A backend wrapper overrides these to reach native kernels; the equations
@@ -1687,21 +1645,6 @@ class DescrptDPA4C(BaseDescriptor):
             xp = array_api_compat.array_namespace(values)
         return xp.take(values, index, axis=0)
 
-    def build_angular_basis(self, direction: Array) -> Array:
-        """Build real Cartesian harmonics through ``lmax``.
-
-        Parameters
-        ----------
-        direction
-            Regularized edge directions with shape ``(E, 3)``.
-
-        Returns
-        -------
-        Array
-            Packed harmonics with shape ``(E, (lmax + 1) ** 2)``.
-        """
-        return build_angular_basis(direction, self.lmax)
-
     # === Parameter sharing and statistics ===
 
     def share_params(
@@ -1734,10 +1677,14 @@ class DescrptDPA4C(BaseDescriptor):
             raise TypeError("Only DPA4C descriptors can share parameters.")
         signature = self.structure_signature()
         base_signature = base_class.structure_signature()
-        if signature != base_signature:
+        mismatches = [
+            f"{key} (got {value!r} and {base_signature[key]!r})"
+            for key, value in signature.items()
+            if value != base_signature[key]
+        ]
+        if mismatches:
             raise ValueError(
-                "DPA4C parameter sharing requires identical structural "
-                f"parameters, got {signature} and {base_signature}"
+                f"DPA4C sharing requires matching {', '.join(mismatches)}."
             )
         if shared_level != 0:
             raise NotImplementedError("DPA4C supports only shared_level=0.")
@@ -1752,7 +1699,7 @@ class DescrptDPA4C(BaseDescriptor):
                 )
             set_buffer(self.spin, "spin_reference", base_class.spin.spin_reference)
         if self.density_floor > 0.0:
-            from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
+            from deepmd.dpmodel.stats.envelope import (
                 merge_envelope_mass,
             )
 
@@ -1764,66 +1711,51 @@ class DescrptDPA4C(BaseDescriptor):
     def bind_calibration_parameters(self, source: DescrptDPA4C) -> None:
         """Use the same learned layers to measure each task's outputs."""
         for name in (*self._MODULES, "attentions", "spin"):
-            setattr(self, name, getattr(source, name))
+            if name == "pair_film":
+                for field in ("network", *self.pair_film.parameter_names):
+                    setattr(self.pair_film, field, getattr(source.pair_film, field))
+            else:
+                setattr(self, name, getattr(source, name))
 
-    def structure_signature(self) -> tuple:
-        """Return the configuration that must agree between sharing replicas.
+    def structure_signature(self) -> dict[str, Any]:
+        """Return the settings that determine the meaning of shared weights.
 
-        The signature compares two live descriptors and is never persisted,
-        so it may reference execution policy as well as persisted structure.
-
-        It covers every field that fixes the shape or the meaning of a shared
-        module. The block cutoffs, ``basis_type``, and ``n_radial`` define the
-        radial basis and the message-passing blocks; ``ntypes`` defines the type
-        table and the ordered pair index space; ``channels``, ``lmax``, and
-        ``radial_modes`` define every remaining width. Replicas agree on
-        ``use_amp``, their default training precision when no training override
-        is active. The backend selects autocast for each forward call.
-        ``trainable`` decides whether the shared layers
-        carry gradients at all; ``type_map`` fixes what the rows of the shared
-        type table mean; ``use_spin`` fixes both the presence and the row
-        meaning of the shared spin tables; ``add_chg_spin_ebd`` fixes the
-        presence of the condition module and the width of the pair encoder head
-        it drives. Precision itself enters through its resolved dtype so that
-        equivalent spellings agree.
-
-        ``default_chg_spin`` is deliberately absent: it is a fallback for a
-        missing input rather than a property of the shared parameters, so two
-        branches may legitimately default to different charge states.
-
-        ``density_floor`` is present, because it sets the scale of the
-        normalizers every shared module reads; only its measured mass is
-        merged across replicas.
-
-        Branch-local state is deliberately absent: ``exclude_types`` configures
-        the parameter-free pair-exclusion mask, and the contact clamp records
-        the data edges of the branch's own training data, which each replica
-        keeps for itself.
-
-        Returns
-        -------
-        tuple
-            Structural configuration of the shareable modules.
+        Both the magnetic type mask and the spin mode govern shared layers.
+        Each task retains its own fallback charge state, pair exclusions
+        and measured contact edges. The density floor must agree because
+        the tasks pool their envelope masses.
         """
-        return (
-            tuple(self.block_rcut),
-            self.ntypes,
-            self.channels,
-            self.lmax,
-            self.basis_type,
-            self.n_radial,
-            self.radial_modes,
-            self.use_amp,
-            self.trainable,
-            None if self.type_map is None else tuple(self.type_map),
-            None if self.use_spin is None else tuple(self.use_spin),
-            self.spin_mode,
-            self.swiglu_width_multiple,
-            self.add_chg_spin_ebd,
-            self.density_floor,
-            tuple(self.degree_channels),
-            np.dtype(PRECISION_DICT[self.precision]).name,
-        )
+        return {
+            "rcut": self.block_rcut,
+            "ntypes": self.ntypes,
+            "channels": self.channels,
+            "lmax": self.lmax,
+            "basis_type": self.basis_type,
+            "n_radial": self.n_radial,
+            "radial_modes": self.radial_modes,
+            "trainable": self.trainable,
+            "type_map": self.type_map,
+            "use_spin": self.use_spin,
+            "spin_mode": self.spin_mode,
+            "swiglu_width_multiple": self.swiglu_width_multiple,
+            "add_chg_spin_ebd": self.add_chg_spin_ebd,
+            "density_floor": self.density_floor,
+            "degree_channels": self.degree_channels,
+            "precision": self.precision,
+            "prior_dim": self.pair_film.prior_dim,
+        }
+
+    def validate_type_map(
+        self, type_map: list[str], model_with_new_type_stat: Any | None = None
+    ) -> None:
+        """Check the element selection before any model component changes."""
+        if type_map != self.type_map:
+            self._type_selection(type_map)
+
+    def _type_selection(self, type_map: list[str]) -> type_tables.TypeSelection:
+        if self.compress:
+            raise ValueError("Change the DPA4C type map before compression.")
+        return self._type_tables.TypeSelection(self.type_map, type_map)
 
     def change_type_map(
         self,
@@ -1841,22 +1773,13 @@ class DescrptDPA4C(BaseDescriptor):
         """
         if self.type_map == type_map:
             return
-        if self.compress:
-            raise ValueError("Change the DPA4C type map before compression.")
-        selection = self._embedding.TypeSelection(self.type_map, type_map)
-        selection.apply(self)
-        spin = self.spin
-        if spin is not None:
-            spin.ntypes = self.ntypes
-            spin.use_spin = self.use_spin
-            spin.spin_mask = selection.rows(spin.spin_mask)
-            spin.spin_reference = selection.rows(spin.spin_reference)
+        selection = self._type_selection(type_map)
+        type_tables.remap_descriptor_types(self, selection)
+        self.pair_film.remap_types(selection)
+        if self.spin is not None:
+            self.spin.remap_types(selection)
             if self._spin_moments is not None:
                 self._spin_moments = self._spin_moments[selection.padded]
-            spin.adam_spin_vector_weight = selection.rows(spin.adam_spin_vector_weight)
-            spin.adam_spin_quadrupole_weight = selection.rows(
-                spin.adam_spin_quadrupole_weight
-            )
 
     def set_stat_mean_and_stddev(self, mean: Array, stddev: Array) -> None:
         """Store fixed output calibration arrays.
@@ -1874,13 +1797,44 @@ class DescrptDPA4C(BaseDescriptor):
                 "DPA4C output statistics must both have shape "
                 f"{expected}, got {mean.shape} and {stddev.shape}"
             )
+        storage_dtype = np.dtype(PRECISION_DICT[self.precision])
+        with np.errstate(
+            divide="ignore",
+            invalid="ignore",
+            over="ignore",
+            under="ignore",
+        ):
+            stored_mean = np.asarray(to_numpy_array(mean), dtype=storage_dtype)
+            stored_stddev = np.asarray(to_numpy_array(stddev), dtype=storage_dtype)
+            inverse_stddev = np.reciprocal(stored_stddev)
+        invalid_mean = ~np.isfinite(stored_mean)
+        invalid_scale = (
+            ~np.isfinite(stored_stddev)
+            | (stored_stddev <= 0.0)
+            | ~np.isfinite(inverse_stddev)
+            | (inverse_stddev <= 0.0)
+        )
+        if np.any(invalid_mean):
+            raise ValueError(
+                "DPA4C output means are not representable "
+                f"in {storage_dtype.name} at output indices "
+                f"{np.array2string(np.flatnonzero(invalid_mean), threshold=16)}"
+            )
+        if np.any(invalid_scale):
+            raise ValueError(
+                "DPA4C output scales must be "
+                f"positive, finite, and invertible in {storage_dtype.name} "
+                "at output indices "
+                f"{np.array2string(np.flatnonzero(invalid_scale), threshold=16)}"
+            )
         xp = array_api_compat.array_namespace(self.stddev)
         device = array_api_compat.device(self.stddev)
-        stddev = xp.asarray(stddev, dtype=self.stddev.dtype, device=device)
-        if np.any(to_numpy_array(stddev) <= 0.0):
-            raise ValueError("DPA4C output scales must be positive.")
-        self.mean[...] = xp.asarray(mean, dtype=self.mean.dtype, device=device)
-        self.stddev[...] = stddev
+        self.mean[...] = xp_asarray_nodetach(
+            xp, stored_mean, dtype=self.mean.dtype, device=device
+        )
+        self.stddev[...] = xp_asarray_nodetach(
+            xp, stored_stddev, dtype=self.stddev.dtype, device=device
+        )
 
     def get_stat_mean_and_stddev(self) -> tuple[Array, Array]:
         """Return interface-compatible descriptor statistics.
@@ -1906,12 +1860,10 @@ class DescrptDPA4C(BaseDescriptor):
         tail is left unchanged. No sample-dependent normalization is evaluated
         during training or inference.
 
-        The measurement runs with the identity calibration, and the attention
-        of every further block reads the calibrated invariants of the previous
-        block. It is therefore exact for blocks at their initialization, whose
-        output maps are zero, so that every block reproduces the moments of
-        the first; the trainer calibrates a freshly built model, before any
-        pretrained weights are loaded.
+        Each block uses the identity output transform during measurement.
+        At initialization the output maps of every attention block are zero,
+        so each block reproduces the first block's moments independently of
+        the calibration.
 
         A descriptor with a ``density_floor`` additionally measures the mean
         envelope mass of the sampled neighborhoods, which sets the floor of
@@ -1936,7 +1888,7 @@ class DescrptDPA4C(BaseDescriptor):
             spin-conditioned descriptor is calibrated on a system that carries
             no moment.
         """
-        from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
+        from deepmd.dpmodel.stats.envelope import (
             load_or_measure_envelope_mass,
             store_envelope_mass,
         )
@@ -1951,9 +1903,8 @@ class DescrptDPA4C(BaseDescriptor):
         if self.spin is not None:
             self.calibrate_spin_stats([(self, sampled, 1.0)])
 
-        # The floor of the normalizers is a property of the architecture, not
-        # of the calibration, so it is measured before the identity
-        # calibration that the output measurement below requires.
+        # Relative floors enter the moments being measured, so their
+        # envelope mass must be available before the graph evaluation.
         if self.density_floor > 0.0:
             mass, count = load_or_measure_envelope_mass(
                 sampled,
@@ -1965,55 +1916,58 @@ class DescrptDPA4C(BaseDescriptor):
             )
             store_envelope_mass(self, mass, count)
 
+        if (
+            (self.spin is not None or self.density_floor > 0.0)
+            and isinstance(merged, StatSampler)
+            and merged.after_merge is not None
+        ):
+            merged.after_merge.append(partial(self._calibrate_outputs, sampled))
+        else:
+            self._calibrate_outputs(sampled)
+
+    def _calibrate_outputs(self, sampled: list[dict]) -> None:
+        """Measure each task with the input statistics used for training."""
         xp = array_api_compat.array_namespace(self.stddev)
         device = array_api_compat.device(self.stddev)
         dtype = self.stddev.dtype
         total_dim = self.get_dim_out()
         readout_dim = self._geo_total_dim
-        spin_dim = 0 if self.spin is None else self.spin.get_dim_out()
-        spin_block = slice(readout_dim, readout_dim + spin_dim)
-        mass_slice = slice(readout_dim + spin_dim, readout_dim + spin_dim + 2)
-        type_slice = slice(readout_dim + spin_dim + 2, total_dim)
+        spin_block = self.spin_output_slice()
+        mass_start = readout_dim if self.spin is None else spin_block.stop
+        mass_slice = slice(mass_start, mass_start + 2)
+        type_slice = slice(mass_slice.stop, total_dim)
 
         square_sum = np.zeros(total_dim, dtype=np.float64)
-        value_sum = np.zeros(total_dim, dtype=np.float64)
-        # A spin coordinate is exactly zero on every node that carries no
-        # magnetic information, so pooling it over all nodes would scale the
-        # preconditioner with the magnetic fraction of the sample, that is
-        # with the stoichiometry rather than with the physics. The spin block
-        # is therefore averaged over the nodes on which it is active.
-        #
-        # Activity is a property of the coordinate block, not of the value. A
-        # geometric coordinate is legitimately zero on an atom with no
-        # neighbour inside the cutoff, and counting only nonzero values would
-        # scale the geometric preconditioner with the vacuum fraction of the
-        # sample -- the same bias, transposed. The geometric block therefore
-        # keeps the plain node count.
+        mass_mean = np.zeros(2, dtype=np.float64)
+        mass_m2 = np.zeros(2, dtype=np.float64)
+        # Geometric features count every sampled atom. Each spin feature
+        # counts only the nodes on which its value is nonzero.
         active_count = np.zeros(total_dim, dtype=np.float64)
 
-        mean_backup = xp.asarray(self.mean, copy=True)
-        stddev_backup = xp.asarray(self.stddev, copy=True)
-        try:
-            self.mean[...] = 0.0
-            self.stddev[...] = 1.0
-            for system in sampled:
-                for frame in self._calibration_frames(system):
-                    output_np = self._evaluate_calibration_frame(
-                        frame, xp, dtype, device, total_dim
-                    )
-                    if output_np.shape[0] == 0:
-                        continue
-                    square_sum += np.sum(np.square(output_np, dtype=np.float64), axis=0)
-                    value_sum += np.sum(output_np, axis=0, dtype=np.float64)
-                    active_count += output_np.shape[0]
-                    if spin_dim > 0:
-                        active_count[spin_block] += (
-                            np.count_nonzero(output_np[:, spin_block], axis=0)
-                            - output_np.shape[0]
-                        )
-        finally:
-            self.mean[...] = mean_backup
-            self.stddev[...] = stddev_backup
+        frames = (
+            frame for system in sampled for frame in self._calibration_frames(system)
+        )
+        for frame in frames:
+            output_np = self._evaluate_calibration_frame(
+                frame, xp, dtype, device, total_dim
+            )
+            square_sum += np.sum(np.square(output_np, dtype=np.float64), axis=0)
+            # Merge centered sums of squares. Small variations in the two
+            # positive divisors can be far below their absolute offsets.
+            masses = output_np[:, mass_slice].astype(np.float64, copy=False)
+            count = active_count[mass_start]
+            n = masses.shape[0]
+            center = masses.mean(axis=0)
+            delta = center - mass_mean
+            mass_mean += delta * (n / (count + n))
+            mass_m2 += np.square(masses - center).sum(axis=0)
+            mass_m2 += np.square(delta) * (count * n / (count + n))
+            active_count += n
+            if self.spin is not None:
+                active_count[spin_block] += (
+                    np.count_nonzero(output_np[:, spin_block], axis=0)
+                    - output_np.shape[0]
+                )
 
         if not np.any(active_count > 0.0):
             return
@@ -2063,17 +2017,10 @@ class DescrptDPA4C(BaseDescriptor):
         output_stddev[conditioned] = feature_rms[conditioned] / target_rms
         output_mean = np.zeros(total_dim, dtype=np.float64)
 
-        # The two moment divisors are the only outputs carrying their
-        # information on a large offset rather than around zero: their RMS
-        # exceeds a typical invariant by two orders of magnitude, so scaling
-        # alone would leave them at one plus a small fluctuation. They are
-        # standardized; every other coordinate keeps the shared RMS
-        # preconditioner, whose zero mean the readout construction justifies.
-        mass_count = active_count[mass_slice]
-        mass_mean = value_sum[mass_slice] / mass_count
-        mass_stddev = np.sqrt(
-            np.maximum(square_sum[mass_slice] / mass_count - np.square(mass_mean), 0.0)
-        )
+        # The positive divisors can have a large offset relative to their
+        # variation. Center them before scaling so the fitting network sees
+        # changes in local coordination on the same scale as the invariants.
+        mass_stddev = np.sqrt(mass_m2 / active_count[mass_start])
         if np.any(mass_stddev <= self._STAT_EPS):
             raise ValueError(
                 "DPA4C neighborhood masses are constant over the calibration "
@@ -2082,37 +2029,7 @@ class DescrptDPA4C(BaseDescriptor):
         output_mean[mass_slice] = mass_mean
         output_stddev[mass_slice] = mass_stddev / target_rms
 
-        storage_dtype = np.dtype(PRECISION_DICT[self.precision])
-        with np.errstate(
-            divide="ignore",
-            invalid="ignore",
-            over="ignore",
-            under="ignore",
-        ):
-            stored_mean = output_mean.astype(storage_dtype)
-            stored_stddev = output_stddev.astype(storage_dtype)
-            inverse_stddev = np.reciprocal(stored_stddev)
-        invalid_mean = ~np.isfinite(stored_mean)
-        invalid_scale = (
-            ~np.isfinite(stored_stddev)
-            | (stored_stddev <= 0.0)
-            | ~np.isfinite(inverse_stddev)
-            | (inverse_stddev <= 0.0)
-        )
-        if np.any(invalid_mean):
-            raise ValueError(
-                "DPA4C output calibration produced non-representable means "
-                f"in {storage_dtype.name} at output indices "
-                f"{np.array2string(np.flatnonzero(invalid_mean), threshold=16)}"
-            )
-        if np.any(invalid_scale):
-            raise ValueError(
-                "DPA4C output calibration produced scales that are not "
-                f"positive, finite, and invertible in {storage_dtype.name} "
-                "at output indices "
-                f"{np.array2string(np.flatnonzero(invalid_scale), threshold=16)}"
-            )
-        self.set_stat_mean_and_stddev(stored_mean, stored_stddev)
+        self.set_stat_mean_and_stddev(output_mean, output_stddev)
 
     def _evaluate_calibration_frame(
         self,
@@ -2127,17 +2044,18 @@ class DescrptDPA4C(BaseDescriptor):
             build_neighbor_graph,
         )
 
-        coord = xp.asarray(frame["coord"], dtype=dtype, device=device)
+        geometry_dtype = get_xp_precision(xp, self.geometry_precision)
+        coord = xp.asarray(frame["coord"], dtype=geometry_dtype, device=device)
         atype = xp.asarray(frame["atype"], device=device)
         box = (
             None
             if frame["box"] is None
-            else xp.asarray(frame["box"], dtype=dtype, device=device)
+            else xp.asarray(frame["box"], dtype=geometry_dtype, device=device)
         )
         spin = (
             None
             if frame["spin"] is None
-            else xp.asarray(frame["spin"], dtype=dtype, device=device)
+            else xp.asarray(frame["spin"], dtype=geometry_dtype, device=device)
         )
         charge_spin = (
             None
@@ -2147,86 +2065,33 @@ class DescrptDPA4C(BaseDescriptor):
         graph = build_neighbor_graph(
             coord, atype, box, self.get_rcut(), pair_excl=frame["pair_excl"]
         )
-        features = self.call_graph(
+        descriptor, _, _ = self._evaluate_graph(
             graph,
             xp.reshape(atype, (-1,)),
+            self.type_embedding(),
             spin=None if spin is None else xp.reshape(spin, (-1, 3)),
-            charge_spin=charge_spin,
+            charge_spin=self.require_charge_spin(charge_spin, 1, graph.edge_vec),
+            normalize=False,
         )
-        return to_numpy_array(features.invariant).reshape(-1, total_dim)
+        return to_numpy_array(descriptor).reshape(-1, total_dim)
 
-    def _calibration_frames(self, system: dict) -> list[dict]:
-        """Draw the calibration frames of one sampled system.
+    def _sampled_atoms(
+        self, system: dict
+    ) -> Iterator[tuple[slice, slice | np.ndarray, np.ndarray, np.ndarray | None]]:
+        """Select nonempty frames and real atoms for both calibration passes.
 
-        The frames are taken on a linear index grid, so the draw is
-        deterministic and spreads over the whole system rather than over its
-        leading frames.
-
-        Parameters
-        ----------
-        system
-            Sampled system carrying ``coord``, ``atype``, an optional ``box``,
-            for a spin-conditioned descriptor the per-atom moment under either
-            ``model_spin`` or ``spin``, and for a charge-conditioned
-            descriptor the frame condition under ``charge_spin``.
-
-        Returns
-        -------
-        list[dict]
-            Real atoms of each nonempty sampled frame, with a leading frame
-            axis of length one. The ``spin`` and ``charge_spin`` entries are
-            ``None`` when their mechanism is disabled or the frame condition
-            uses the descriptor default.
-
-        Raises
-        ------
-        ValueError
-            If a spin-conditioned descriptor is calibrated on a system that
-            carries no moment under either key.
+        Each result contains the original frame and atom indices followed by
+        the selected types and magnetic moments, with the frame axis intact.
+        The model-facing spin takes precedence when both packings are present.
         """
-        coord = to_numpy_array(system["coord"])
-        nframes = coord.shape[0]
-        coord = np.reshape(coord, (nframes, -1, 3))
-        atype = np.reshape(to_numpy_array(system["atype"]), (nframes, -1))
-        box = system.get("box")
-        box = None if box is None else np.reshape(to_numpy_array(box), (nframes, -1))
-        # The two keys are the two packings the training pipelines use: the
-        # native-spin route hands the moment through as ``spin``, while the
-        # virtual-atom route packs the model-facing arrays under a ``model_``
-        # prefix so they survive next to the physical ones.
-        spin = (
-            None
-            if self.spin is None
-            else self.require_spin(system.get("model_spin", system.get("spin")))
-        )
-        spin = (
-            None if spin is None else np.reshape(to_numpy_array(spin), (nframes, -1, 3))
-        )
-        # The calibration must see the sampled distribution of charge states,
-        # because the fixed diagonal preconditioner it freezes has to hold for
-        # every one of them. A system without the key falls back to the
-        # configured default at the descriptor boundary. A system that states
-        # one condition for all of its frames is broadcast here, so that the
-        # calibration accepts exactly the shapes evaluation accepts.
-        charge_spin = None if not self.add_chg_spin_ebd else system.get("charge_spin")
-        charge_spin = (
-            None
-            if charge_spin is None
-            else np.broadcast_to(
-                np.reshape(to_numpy_array(charge_spin), (-1, 2)),
-                (nframes, 2),
-            )
-        )
-        # Model exclusions apply when building the graph. The descriptor
-        # applies its own exclusions to that graph in call_graph.
-        pairs = system.get("pair_exclude_types")
-        pair_excl = (
-            self._pair_exclude_mask_cls(self.ntypes, pairs, like=self.stddev)
-            if pairs
-            else None
-        )
-        # Exclude padding before sampling and graph construction. The magnetic
-        # and geometric statistics must count the same physical centers.
+        atype = to_numpy_array(system["atype"])
+        nframes = atype.shape[0] if atype.ndim > 1 else system["coord"].shape[0]
+        atype = atype.reshape(nframes, -1)
+        spin = None
+        if self.spin is not None:
+            moments = self.require_spin(system.get("model_spin", system.get("spin")))
+            spin = to_numpy_array(moments).reshape(nframes, -1, 3)
+
         real = atype >= 0
         frames = np.flatnonzero(real.any(axis=1))
         indices = np.linspace(
@@ -2235,21 +2100,41 @@ class DescrptDPA4C(BaseDescriptor):
             num=min(frames.size, self._STAT_FRAMES_PER_SAMPLE),
             dtype=np.int64,
         )
-        sampled = []
         for index in frames[indices]:
             row = slice(index, index + 1)
             keep = slice(None) if real[index].all() else real[index]
-            sampled.append(
-                {
-                    "coord": coord[row, keep],
-                    "atype": atype[row, keep],
-                    "pair_excl": pair_excl,
-                    "box": None if box is None else box[row],
-                    "spin": None if spin is None else spin[row, keep],
-                    "charge_spin": None if charge_spin is None else charge_spin[row],
-                }
-            )
-        return sampled
+            yield row, keep, atype[row, keep], None if spin is None else spin[row, keep]
+
+    def _calibration_frames(self, system: dict) -> Iterator[dict]:
+        """Attach geometry, model exclusions and frame conditions to sampled atoms."""
+        coord = to_numpy_array(system["coord"])
+        nframes = coord.shape[0]
+        coord = coord.reshape(nframes, -1, 3)
+        box = system.get("box")
+        if box is not None:
+            box = to_numpy_array(box).reshape(nframes, -1)
+        charge_spin = system.get("charge_spin") if self.add_chg_spin_ebd else None
+        if charge_spin is not None:
+            pairs = to_numpy_array(charge_spin).reshape(-1, CHARGE_STATE_WIDTH)
+            charge_spin = canonicalize_charge_spin(pairs, None, nf=nframes, ref=pairs)
+
+        # Model exclusions constrain graph construction. Descriptor exclusions
+        # apply separately when the edge amplitudes are evaluated.
+        exclusions = system.get("pair_exclude_types")
+        pair_excl = (
+            self._pair_exclude_mask_cls(self.ntypes, exclusions, like=self.stddev)
+            if exclusions
+            else None
+        )
+        for row, keep, atype, spin in self._sampled_atoms(system):
+            yield {
+                "coord": coord[row, keep],
+                "atype": atype,
+                "pair_excl": pair_excl,
+                "box": None if box is None else box[row],
+                "spin": spin,
+                "charge_spin": None if charge_spin is None else charge_spin[row],
+            }
 
     @staticmethod
     def calibrate_spin_stats(
@@ -2276,16 +2161,14 @@ class DescrptDPA4C(BaseDescriptor):
         if shared.spin is None:
             return
         frames = (
-            (frame, weight)
+            (atype, spin, weight)
             for descriptor, data, weight in active
             for system in data
-            for frame in descriptor._calibration_frames(system)
+            for _, _, atype, spin in descriptor._sampled_atoms(system)
         )
         moments = np.zeros((shared.ntypes + 1, 2), dtype=np.float64)
         count, square_sum = moments.T
-        for frame, weight in frames:
-            atype = frame["atype"].reshape(-1)
-            spin = frame["spin"].reshape(-1, 3)
+        for atype, spin, weight in frames:
             magnitude = np.sum(np.square(spin, dtype=np.float64), axis=-1)
             np.add.at(square_sum, atype, weight * magnitude)
             np.add.at(count, atype, weight)
@@ -2309,18 +2192,8 @@ class DescrptDPA4C(BaseDescriptor):
 
     # === Serialization and neighbor statistics ===
 
-    @property
-    def _has_extended_options(self) -> bool:
-        """Return whether any version-6 option differs from its default."""
-        return self.swiglu_width_multiple != 8
-
     def serialize(self) -> dict:
         """Serialize the descriptor.
-
-        ``use_amp`` is deliberately absent. It selects an execution policy
-        rather than any part of the learned function, so it is supplied by the
-        training configuration and by ``DP_AMP_INFER``, never restored from a
-        checkpoint.
 
         Returns
         -------
@@ -2329,14 +2202,12 @@ class DescrptDPA4C(BaseDescriptor):
             interface statistics.
         """
         extra_options: dict[str, Any] = {}
-        if self._custom_degree_channels:
-            extra_options["degree_channels"] = list(self.degree_channels)
+        version = 5
         if self.swiglu_width_multiple != 8:
             extra_options["swiglu_width_multiple"] = self.swiglu_width_multiple
-        version = 5
-        if self._has_extended_options:
             version = 6
         if self._custom_degree_channels:
+            extra_options["degree_channels"] = list(self.degree_channels)
             version = 7
         data = {
             "@class": "Descriptor",
@@ -2353,7 +2224,7 @@ class DescrptDPA4C(BaseDescriptor):
             "n_radial": self.n_radial,
             "radial_modes": self.radial_modes,
             "exclude_types": self.exclude_types,
-            "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+            "precision": self.precision,
             "trainable": self.trainable,
             "type_map": self.type_map,
             "seed": self.seed,
@@ -2449,6 +2320,7 @@ class DescrptDPA4C(BaseDescriptor):
                 )
             elif module is not None:
                 setattr(obj, name, type(module).deserialize(record))
+        obj.pair_film.check_type_count(obj.ntypes)
         if len(attentions) != len(obj.attentions):
             raise ValueError(
                 f"Serialized descriptor holds {len(attentions)} further "
@@ -2559,33 +2431,23 @@ class DescrptDPA4C(BaseDescriptor):
     def get_dim_out(self) -> int:
         r"""Return the complete invariant descriptor width ``D``.
 
-        The flat equivariant moment state has width
+        The output concatenates geometric invariants, optional spin
+        invariants, two normalization divisors and the center-type embedding,
+        in that order.
 
         .. math::
 
-           S=\sum_{\ell=0}^{L}(2\ell+1)C_\ell,
-
-        where ``C_l = degree_channels[l]`` is derived from the scalar
-        ``channels`` parameter. ``S`` controls edge-reduction work and
-        moment-state memory, but these equivariant coefficients are not
-        exposed directly to the fitting network.
-
-        The invariant output width is
-
-        .. math::
-
-           D=2C_0
+           D &= D_{\mathrm{geo}} + D_{\mathrm{spin}} + 2 + C_0,\\
+           D_{\mathrm{geo}} &= C_0
              +\sum_{\ell=1}^{L}\frac{C_\ell(C_\ell+1)}{2}
-             +D_{\mathrm{bispectrum}}
-             +K_1K_2
-             +2.
+             +D_{\mathrm{bispectrum}} + K_1K_2.
 
-        The two ``C_0`` blocks are the scalar moments and the center-type
-        embedding. The summation contains the exact upper-triangular Gram for
-        each non-scalar degree, ``K_l`` denotes the derived bispectrum rank,
-        the quartic term is the projected ``|Q_b v_a|^2``, and the trailing
-        pair is the two neighborhood masses. The mixing rank does not enter
-        ``D``.
+        The profile ``degree_channels`` gives the widths :math:`C_\ell`,
+        either explicitly or from the scalar width and ``lmax``. The
+        geometric block contains scalar moments, upper-triangular Grams,
+        bispectrum probes of rank :math:`K_\ell` and the projected quartic
+        :math:`|Q_b v_a|^2`. The radial mixing rank does not affect the
+        output width. The spin width is zero for a spin-free descriptor.
 
         ``D_bispectrum`` is the sum over allowed O(3)-even degree triples:
 
@@ -2593,9 +2455,6 @@ class DescrptDPA4C(BaseDescriptor):
         - two equal degrees contribute one symmetric pair count
           ``K * (K + 1) // 2`` times the remaining rank;
         - three equal degrees contribute ``K * (K + 1) * (K + 2) // 6``.
-
-        A spin-conditioned descriptor places the spin invariants ahead of the
-        two divisors.
 
         Returns
         -------
@@ -2641,15 +2500,12 @@ class DescrptDPA4C(BaseDescriptor):
         return self.add_chg_spin_ebd
 
     def get_dim_chg_spin(self) -> int:
-        """Return the runtime width of the frame condition.
+        """Return 2 for a runtime charge and multiplicity pair.
 
-        Compression folds one charge state into the frozen type and ordered
-        pair tables, so the resulting snapshot evaluates that state and
-        consumes no runtime condition. Reporting zero is what routes such a
-        model onto the compact canonical lower, whose argument list carries
-        no conditioning slot.
+        Return 0 if conditioning is disabled or compression has fixed
+        the pair in the model tables.
         """
-        return 0 if self.compress or not self.add_chg_spin_ebd else 2
+        return 0 if self.compress or not self.add_chg_spin_ebd else CHARGE_STATE_WIDTH
 
     def has_default_chg_spin(self) -> bool:
         """Return whether a fallback frame condition is configured."""
@@ -2683,6 +2539,10 @@ class DescrptDPA4C(BaseDescriptor):
         """Return whether graph-native lowering is supported."""
         return True
 
+    def supports_long_range(self) -> bool:
+        """DPA4C is validated for public long-range energy models."""
+        return True
+
     def graph_edge_dtype(self) -> str:
         """Return the edge-geometry dtype accepted by graph deployment.
 
@@ -2692,13 +2552,12 @@ class DescrptDPA4C(BaseDescriptor):
             ``"float32"`` for compressed float32 inference, otherwise
             ``"float64"``.
         """
-        precision = np.dtype(PRECISION_DICT[self.precision]).name
-        return "float32" if self.compress and precision == "float32" else "float64"
+        return "float32" if self.compress and self.precision == "float32" else "float64"
 
     def reinit_exclude(
         self,
         exclude_types: list[tuple[int, int]] | None = None,
     ) -> None:
-        """Rebuild the ordered pair-exclusion mask."""
+        """Rebuild the symmetric type-pair exclusion mask."""
         self.exclude_types = [] if exclude_types is None else list(exclude_types)
         self.emask.reinit(self.ntypes, self.exclude_types)

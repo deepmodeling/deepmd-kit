@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include "graph_replay.h"
+#include "graph_resources.h"
 #include "program.cuh"
 
 namespace deepmd::training {
@@ -21,7 +21,14 @@ namespace deepmd::training {
 // the activation tape, are acquired by the current invocation before lookup.
 class SweepCache {
  public:
-  using Key = std::vector<Index>;
+  struct Key {
+    int device = -1;
+    std::vector<Index> layout;
+
+    bool operator==(const Key& other) const {
+      return device == other.device && layout == other.layout;
+    }
+  };
 
   template <class Emit>
   void run(const Key& key, cudaStream_t stream, Emit emit) {
@@ -65,7 +72,7 @@ class SweepCache {
 
     ~Recording() {
       if (graph) {
-        const deepmd::CleanupDeviceGuard guard(key.front());
+        const deepmd::CleanupDeviceGuard guard(key.device);
         cudaGraphExecDestroy(graph);
       }
     }
@@ -83,7 +90,7 @@ class SweepCache {
     template <class Emit>
     void capture(Emit emit) {
       RECORD_USER_SCOPE("deepmd_train::graph_capture");
-      deepmd::ExecutionStream session(key.front());
+      deepmd::ExecutionStream session(key.device);
       const auto stream = session.get().stream();
       const std::lock_guard<std::mutex> lock(
           deepmd::runtime::device_wide_mutex());

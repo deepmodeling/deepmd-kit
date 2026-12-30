@@ -16,6 +16,11 @@ import numpy as np
 from dpa_adapt.data.errors import (
     DPADataError,
 )
+from dpa_adapt.data.loader import (
+    BOX_DET_TOLERANCE,
+    _get_source,
+    cell_volumes,
+)
 
 if TYPE_CHECKING:
     import dpdata
@@ -24,15 +29,12 @@ if TYPE_CHECKING:
 _ENERGY_MAX_EV_PER_ATOM = 1000.0
 _FORCE_MAX_EV_PER_ANGSTROM = 100.0
 
-# A box matrix with |det| below this is treated as degenerate.
-_BOX_DET_TOLERANCE = 1e-10
-
 
 class Issue(NamedTuple):
     """A single data-quality finding from check_data()."""
 
     severity: Literal["warning", "error"]
-    system: str  # system identifier (source path or hash)
+    system: str  # source path or system[i] for the input at index i
     set_dir: str  # always "" for dpdata systems (no set.* granularity)
     file: str  # data key the issue concerns, e.g. "energies"
     description: str  # human-readable explanation
@@ -45,130 +47,95 @@ def _check_system(
 ) -> list[Issue]:
     """Run all content checks on a single dpdata system."""
     issues: list[Issue] = []
-    name = identifier
 
-    def _issue(severity: str, file: str, description: str) -> Issue:
-        return Issue(severity, name, "", file, description)
+    def report(severity: Literal["error", "warning"], key: str, message: str) -> None:
+        issues.append(Issue(severity, identifier, "", key, message))
 
-    d = system.data
-    coords = np.asarray(d.get("coords"))
-    cells_raw = d.get("cells")
-    energies = d.get("energies")
-    forces = d.get("forces")
+    data = system.data
+    nframes = len(system)
+    fields = {}
+    for key in ("coords", "energies", "forces", "cells"):
+        if data.get(key) is None:
+            continue
+        values = np.asarray(data[key])
+        if len(values) != nframes:
+            report(
+                "error",
+                key,
+                f"{key} has {len(values)} frame(s) but coords has "
+                f"{nframes} and frame counts must align.",
+            )
+            continue
+        invalid = np.count_nonzero(~np.isfinite(values))
+        if invalid:
+            report(
+                "error",
+                key,
+                f"{key} contains {invalid} non-finite value(s) (NaN or Inf).",
+            )
+            continue
+        fields[key] = values
 
-    # --- normalise cells to (n_frames, 3, 3) ---
-    # dpdata versions differ: some return (n_frames, 9), others (n_frames, 3, 3).
-    # Reshape explicitly so downstream checks see a uniform layout.
-    cells = None
-    if cells_raw is not None:
-        cells = np.asarray(cells_raw)
-        if cells.ndim == 2 and cells.shape[1] == 9:
-            try:
-                cells = cells.reshape(-1, 3, 3)
-            except ValueError as exc:
-                raise DPADataError(
-                    f"Cannot reshape cells of shape {cells_raw.shape} to "
-                    f"(-1, 3, 3): {exc}"
-                ) from exc
-        elif cells.ndim == 3 and cells.shape[1:] == (3, 3):
-            pass  # already canonical
-        else:
+    if "cells" in fields and not data.get("nopbc"):
+        cells = fields["cells"]
+        if cells.shape[1:] not in ((9,), (3, 3)):
             raise DPADataError(
-                f"Unexpected cells shape {cells_raw.shape!r}. "
+                f"Unexpected cells shape {cells.shape!r}. "
                 "Expected (n_frames, 9) or (n_frames, 3, 3)."
             )
-
-    # --- NaN / Inf ---
-    for key, arr in (
-        ("coords", coords),
-        ("energies", energies),
-        ("forces", forces),
-        ("cells", cells),
-    ):
-        if arr is None:
-            continue
-        arr = np.asarray(arr)
-        if not np.all(np.isfinite(arr)):
-            n_bad = int(np.count_nonzero(~np.isfinite(arr)))
-            issues.append(
-                _issue(
-                    "error",
-                    key,
-                    f"{key}: contains {n_bad} non-finite value(s) (NaN or Inf).",
-                )
+        volumes = cell_volumes(cells)
+        for frame in np.flatnonzero(volumes < box_det_tol):
+            report(
+                "error",
+                "cells",
+                f"cells: frame {frame} has |det| = {volumes[frame]:.2e} "
+                f"(< tol {box_det_tol:.0e}), likely degenerate box.",
             )
 
-    # --- degenerate box (|det| below tolerance) ---
-    if cells is not None and not d.get("nopbc") and np.all(np.isfinite(cells)):
-        dets = np.abs(np.linalg.det(cells))
-        for fi in np.where(dets < box_det_tol)[0]:
-            issues.append(
-                _issue(
-                    "error",
-                    "cells",
-                    f"cells: frame {int(fi)} has |det| = {dets[fi]:.2e} "
-                    f"(< tol {box_det_tol:.0e}), likely degenerate box.",
+    # Mixed systems store real species per frame and pad virtual sites with -1.
+    species = np.asarray(data.get("real_atom_types", data["atom_types"]))
+    counts = np.count_nonzero(species >= 0, axis=-1)
+    if species.ndim == 1:
+        counts = np.full(nframes, counts, dtype=np.intp)
+    if counts.shape != (nframes,):
+        report(
+            "error",
+            "real_atom_types",
+            f"Expected one type row per frame for {nframes} frames.",
+        )
+    else:
+        for frame in np.flatnonzero(counts == 0):
+            report("error", "atom_types", f"Frame {frame} has no real atoms.")
+        if "energies" in fields:
+            energy = np.abs(fields["energies"].reshape(nframes))
+            suspicious = (counts > 0) & (energy > counts * _ENERGY_MAX_EV_PER_ATOM)
+            for frame in np.flatnonzero(suspicious):
+                report(
+                    "warning",
+                    "energies",
+                    f"energies: frame {frame} has |E/atom| = "
+                    f"{energy[frame] / counts[frame]:.1f} eV/atom "
+                    f"(> {_ENERGY_MAX_EV_PER_ATOM:.0f}), suspicious magnitude.",
                 )
+
+    if "forces" in fields:
+        forces = np.abs(fields["forces"])
+        maxima = forces.max(axis=tuple(range(1, forces.ndim)), initial=0)
+        for frame in np.flatnonzero(maxima > _FORCE_MAX_EV_PER_ANGSTROM):
+            report(
+                "warning",
+                "forces",
+                f"forces: frame {frame} has a force component of "
+                f"{maxima[frame]:.1f} eV/Ang "
+                f"(> {_FORCE_MAX_EV_PER_ANGSTROM:.0f}), suspicious magnitude.",
             )
-
-    # --- energy magnitude (per atom) ---
-    if energies is not None and coords is not None and coords.ndim >= 2:
-        energies = np.asarray(energies)
-        if np.all(np.isfinite(energies)):
-            n_atoms = coords.shape[1]  # dpdata coords: (n_frames, n_atoms, 3)
-            if n_atoms > 0:
-                per_atom = np.abs(energies) / n_atoms
-                for fi in np.where(per_atom > _ENERGY_MAX_EV_PER_ATOM)[0]:
-                    issues.append(
-                        _issue(
-                            "warning",
-                            "energies",
-                            f"energies: frame {int(fi)} has |E/atom| = "
-                            f"{per_atom[fi]:.1f} eV/atom "
-                            f"(> {_ENERGY_MAX_EV_PER_ATOM:.0f}); suspicious magnitude.",
-                        )
-                    )
-
-    # --- force magnitude (per component) ---
-    if forces is not None:
-        forces = np.asarray(forces)
-        if np.all(np.isfinite(forces)):
-            abs_f = np.abs(forces)
-            per_frame_max = abs_f.max(axis=tuple(range(1, abs_f.ndim)))
-            for fi in np.where(per_frame_max > _FORCE_MAX_EV_PER_ANGSTROM)[0]:
-                issues.append(
-                    _issue(
-                        "warning",
-                        "forces",
-                        f"forces: frame {int(fi)} has a force component of "
-                        f"{per_frame_max[fi]:.1f} eV/Ang "
-                        f"(> {_FORCE_MAX_EV_PER_ANGSTROM:.0f}); suspicious magnitude.",
-                    )
-                )
-
-    # --- frame-count alignment ---
-    ref = coords.shape[0] if coords.ndim >= 2 else 0
-    for key in ("cells", "energies", "forces"):
-        arr = d.get(key)
-        if arr is not None:
-            arr = np.asarray(arr)
-            if arr.ndim >= 1 and arr.shape[0] != ref and ref > 0:
-                issues.append(
-                    _issue(
-                        "error",
-                        key,
-                        f"{key} has {arr.shape[0]} frame(s) but coords has "
-                        f"{ref}; frame counts must align.",
-                    )
-                )
-
     return issues
 
 
 def check_data(
     data: dpdata.System | list[dpdata.System],
     strict: bool = False,
-    box_det_tol: float = _BOX_DET_TOLERANCE,
+    box_det_tol: float = BOX_DET_TOLERANCE,
 ) -> list[Issue]:
     """
     Content-level sanity check of one or more dpdata systems.
@@ -203,7 +170,7 @@ def check_data(
     issues: list[Issue] = []
 
     for i, system in enumerate(systems):
-        source = getattr(system, "_dpa_source", None)
+        source = _get_source(system)
         identifier = source if source else f"system[{i}]"
         for issue in _check_system(system, identifier, box_det_tol):
             if strict:

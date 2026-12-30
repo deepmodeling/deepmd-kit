@@ -11,8 +11,8 @@ import re
 import subprocess
 import sys
 from datetime import (
+    UTC,
     datetime,
-    timezone,
 )
 from functools import (
     cache,
@@ -22,13 +22,13 @@ from pathlib import (
 )
 
 import deepmd
-from deepmd.config.presets import (
-    MODEL_PRESETS,
+from deepmd.config.input import (
+    gen_preset_doc,
 )
 
 project = "DeePMD-kit"
 author = "DeepModeling"
-copyright = f"2017-{datetime.now(tz=timezone.utc).year}, {author}"
+copyright = f"2017-{datetime.now(tz=UTC).year}, {author}"
 
 extensions = [
     "deepmodeling_sphinx",
@@ -51,14 +51,14 @@ myst_fence_as_directive = ["math"]
 bibtex_bibfiles = ["../CITATIONS.bib"]
 bibtex_default_style = "unsrt"
 
-_preset_names = ", ".join(f"``{name}``" for name in MODEL_PRESETS)
-rst_epilog = f".. |MODEL_PRESETS| replace:: {_preset_names}"
+rst_epilog = f".. |MODEL_PRESETS| replace:: {gen_preset_doc()}"
 autodoc_member_order = "bysource"
 
 breathe_projects_source = {"deepmd": ("../src/cpp/include", ["deepmd"])}
 breathe_default_project = "deepmd"
 breathe_domain_by_file_pattern = {"*c_api.h": "c", "*canonical_graph.h": "c"}
 breathe_doxygen_config_options = {
+    "STRIP_FROM_PATH": str(Path(__file__).resolve().parents[1] / "src/cpp/include"),
     # Device shims define identical macros for mutually exclusive runtimes.
     "EXCLUDE_PATTERNS": "*/gpu_cuda.h */gpu_rocm.h",
     "TYPEDEF_HIDES_STRUCT": "YES",

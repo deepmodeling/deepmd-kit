@@ -1,25 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""LoRA low-rank fine-tuning support for DPA4/SeZM.
+"""Standalone low-rank adapters for NumPy DPA4 objects.
 
-This module adds two things:
+The adapters factor a weight update per degree for SO(3) and per absolute
+order for SO(2). ``apply_lora_to_sezm`` injects the adapters and selects
+trainable components. ``build_merged_state_dict`` folds them into flat arrays,
+while ``merge_lora_into_base`` replaces the adapters in the object itself.
 
-* ``LoRASO3`` and ``LoRASO2`` subclasses that wrap the corresponding base
-  equivariant linear operators (``SO3Linear`` / ``SO2Linear``).  Each one
-  freezes the pre-trained weights and registers rank-``R`` adapter
-  parameters ``A``/``B`` whose shapes share the base's batch layout
-  (per-``l`` for SO(3), per-``|m|``-group for SO(2)).  The LoRA delta is
-  folded into the *effective* weight before the single large einsum that
-  already exists in the base module; forward FLOPs are therefore identical
-  to the base, and the overhead comes only from an ``O(R)`` weight-side
-  matmul that does not depend on the number of edges or nodes.
-
-* ``apply_lora_to_sezm``, ``merge_lora_into_base`` and a few helpers that
-  select trainable submodules and fold the low-rank updates into the
-  original weights.
-
-The adapter factors have the same batch dimensions as the original
-matrices. Slice-wise optimization therefore applies an independent
-Newton-Schulz update to each degree or absolute-order group.
+The training factory accepts an absent or null ``lora`` option. It does not
+bind these adapters to the training optimizer or checkpoint pipeline.
 """
 
 from __future__ import (
@@ -86,12 +74,9 @@ class LoRASO3(SO3Linear):
     """
     Per-l ELoRA adapter for ``SO3Linear``.
 
-    The pre-trained weight ``self.weight`` (``(lmax+1, C_in, F*C_out)``) is
-    frozen.  Two new 3D parameters ``A_by_l`` (``(lmax+1, rank, C_in)``) and
-    ``B_by_l`` (``(lmax+1, F*C_out, rank)``) share the same ``lmax+1`` batch
-    axis as the base so that ``muon_mode="slice"`` updates every ``l``-block
-    independently.  SO(3) equivariance is preserved because the per-``l``
-    delta only rotates within each ``l``-block (no cross-``l`` mixing).
+    The frozen base has shape (lmax+1, C_in, F*C_out). The factors
+    ``A_by_l`` and ``B_by_l`` share its degree axis. Each update mixes
+    channels within one degree, preserving SO(3) equivariance.
 
     Parameters
     ----------
@@ -103,6 +88,8 @@ class LoRASO3(SO3Linear):
         Scaling numerator; the effective scaling is ``lora_alpha / lora_rank``.
         ``None`` defaults to ``lora_alpha = lora_rank`` (scaling ``1.0``).
     """
+
+    _record_name = "LoRASO3"
 
     def __init__(
         self,
@@ -167,41 +154,18 @@ class LoRASO3(SO3Linear):
         # (L, F*Cout, R) @ (L, R, Cin) -> (L, F*Cout, Cin) -> (L, Cin, F*Cout)
         return xp.permute_dims(xp_matmul(B_by_l, A_by_l), (0, 2, 1)) * self.scaling
 
-    def call(self, x: Array) -> Array:
-        """
-        Parameters
-        ----------
-        x
-            Input features with shape ``(N, D, F, C_in)`` where ``D=(lmax+1)^2``.
-
-        Returns
-        -------
-        Array
-            Output features with shape ``(N, D, F, C_out)``.
-        """
-        xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
-        delta_w = self._compute_delta_weight(xp, device)
-        weight = xp.reshape(
-            xp_asarray_nodetach(xp, self.weight[...], device=device) + delta_w,
-            (self.lmax + 1, self.in_channels, self.n_focus, self.out_channels),
+    def degree_weights(self) -> Array:
+        """Include the per-degree update for evaluation and grid folding."""
+        xp = array_api_compat.array_namespace(self.weight)
+        return self.weight + self._compute_delta_weight(
+            xp, array_api_compat.device(self.weight)
         )
-        expand_index = xp_asarray_nodetach(xp, self.expand_index, device=device)
-        weight_expanded = xp.take(weight, expand_index, axis=0)
-        out = xp_einsum("ndfi,difo->ndfo", x, weight_expanded)  # (N, D, F, Cout)
-        if self.mlp_bias:
-            bias = xp.reshape(
-                xp_asarray_nodetach(xp, self.bias[...], device=device),
-                (self.n_focus, self.out_channels),
-            )
-            out = xp.concat(
-                [
-                    xp.astype(out[:, :1, :, :] + bias[None, None, ...], out.dtype),
-                    out[:, 1:, :, :],
-                ],
-                axis=1,
-            )
-        return out
+
+    def _variables(self) -> dict[str, np.ndarray]:
+        """Flat descriptor records store the effective affine map."""
+        variables = super().serialize()["@variables"]
+        variables["weight"] = to_numpy_array(self.degree_weights())
+        return variables
 
     def call_scalar(self, x: Array) -> Array:
         """Project the scalar coefficient with the degree-zero adapter weight."""
@@ -236,11 +200,7 @@ class LoRASO3(SO3Linear):
             seed=None,
             init_std=0.0,
         )
-        xp = array_api_compat.array_namespace(self.B_by_l)
-        device = array_api_compat.device(self.B_by_l)
-        base.weight = to_numpy_array(
-            self.weight + self._compute_delta_weight(xp, device)
-        )
+        base.weight = to_numpy_array(self.degree_weights())
         if self.bias is not None:
             base.bias = to_numpy_array(self.bias)
         return base
@@ -248,27 +208,11 @@ class LoRASO3(SO3Linear):
     def serialize(self) -> dict[str, Any]:
         """Serialize the LoRASO3 to a dict."""
         data = super().serialize()
-        data["@class"] = "LoRASO3"
         data["config"]["lora_rank"] = self.lora_rank
         data["config"]["lora_alpha"] = self.lora_alpha
         data["@variables"]["A_by_l"] = to_numpy_array(self.A_by_l)
         data["@variables"]["B_by_l"] = to_numpy_array(self.B_by_l)
         return data
-
-    @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> LoRASO3:
-        """Deserialize a LoRASO3 from a dict."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "LoRASO3":
-            raise ValueError(f"Invalid class for LoRASO3: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
-        obj = cls(**config)
-        obj._load_variables(variables)
-        return obj
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
         super()._load_variables(variables)
@@ -298,9 +242,7 @@ class LoRASO2(SO2Linear):
     The base ``call`` logic is inherited unchanged; only ``_order_weights``
     is overridden to fold the LoRA delta into each base block, so the
     block-diagonal assembly and the parity path both apply the adapted map.
-    The ``ΔW_m`` construction does not
-    depend on the edge count ``E``, so the forward FLOPs remain identical to
-    the base.
+    The cost of forming each weight update is independent of the edge count.
 
     Parameters
     ----------
@@ -423,18 +365,17 @@ class LoRASO2(SO2Linear):
             seed=None,
             trainable=True,
         )
-        xp = array_api_compat.array_namespace(self.weight_m0)
-        device = array_api_compat.device(self.weight_m0)
-        base.weight_m0 = to_numpy_array(
-            self.weight_m0 + self._compute_delta_m0(xp, device)
-        )
-        if self.bias0 is not None:
-            base.bias0 = to_numpy_array(self.bias0)
-        for m_idx, w in enumerate(self.weight_m):
-            base.weight_m[m_idx] = to_numpy_array(
-                w + self._compute_delta_m(m_idx, xp, device)
-            )
+        base._load_variables(self._variables())
         return base
+
+    def _variables(self) -> dict[str, np.ndarray]:
+        """Flat descriptor records store the effective order maps."""
+        variables = super().serialize()["@variables"]
+        zero, weights = self._order_weights()
+        variables["weight_m0"] = to_numpy_array(zero)
+        for index, weight in enumerate(weights):
+            variables[f"weight_m.{index}"] = to_numpy_array(weight)
+        return variables
 
     def serialize(self) -> dict[str, Any]:
         data = super().serialize()
@@ -481,14 +422,9 @@ class LoRASO2(SO2Linear):
             setattr(self, name, parameter_list(self, factors, trainable=self.trainable))
 
 
-# ---------------------------------------------------------------------------
-# Fine-tune policy: freeze / unfreeze rules
-# ---------------------------------------------------------------------------
-
-# Leaf parameter names that stay trainable during LoRA fine-tune.  These are small
-# scalar / per-l scales / attention gating weights whose full-rank update costs
-# are negligible but directly absorb the domain shift of the downstream dataset.
-_UNFREEZE_LEAF_NAMES: frozenset[str] = frozenset(
+# The standalone NumPy API marks modules, not individual parameter slots.
+# The parameter names identify small affine scales and attention gates.
+_TRAINABLE_SCALES = frozenset(
     {
         "adam_scale",
         "adam_so2_layer_scales",
@@ -501,64 +437,30 @@ _UNFREEZE_LEAF_NAMES: frozenset[str] = frozenset(
         "adamw_focus_compete_w",
         "adamw_pseudo_query",
         "focus_compete_bias",
-        # Mark the owning LoRASO3 or LoRASO2 module as trainable so its
-        # low-rank updates can receive gradients.
-        "A_by_l",
-        "B_by_l",
-        "A_m0",
-        "B_m0",
-        "A_m",
-        "B_m",
     }
 )
-
-# Leaf names that stay frozen (override any unfreeze rule above).  The backbone
-# pre-training has already converged on these quantities for all-element
-# datasets; downstream fine-tuning should keep them fixed.
-_OVERRIDE_FREEZE_LEAF_NAMES: frozenset[str] = frozenset(
+_TRAINABLE_COMPONENTS = frozenset(
     {
-        "adam_type_embedding",
-        "adam_freqs",
+        "fitting_net",
+        "radial_embedding",
+        "env_seed_embedding",
+        "film_scale_norm",
+        "film_shift_norm",
+        "final_full_attn_res",
+        "final_block_attn_res",
+        "full_attn_res_so2",
+        "full_attn_res_ffns",
+        "block_attn_res_so2",
+        "block_attn_res_ffns",
+        "attn_q_proj",
+        "attn_k_proj",
+        "attn_qk_norm",
+        "attn_output_gate_norm",
+        "focus_compete_norm",
+        "radial_hidden_proj",
+        "so2_layer_attn_res",
     }
 )
-
-# Submodule paths (rooted at the SeZMModel) that get fully unfrozen.
-_UNFREEZE_SUBMODULE_PATHS: tuple[str, ...] = (
-    "atomic_model.fitting_net",
-    "atomic_model.descriptor.radial_embedding",
-    "atomic_model.descriptor.env_seed_embedding",
-    "atomic_model.descriptor.film_scale_norm",
-    "atomic_model.descriptor.film_shift_norm",
-    "atomic_model.descriptor.final_full_attn_res",
-    "atomic_model.descriptor.final_block_attn_res",
-)
-
-# Per-interaction-block submodule paths that get fully unfrozen.  The
-# descriptor stores the block list at ``atomic_model.descriptor.blocks``.
-_UNFREEZE_PER_BLOCK_SUBPATHS: tuple[str, ...] = (
-    "full_attn_res_so2",
-    "full_attn_res_ffns",
-    "block_attn_res_so2",
-    "block_attn_res_ffns",
-    "so2_conv.attn_q_proj",
-    "so2_conv.attn_k_proj",
-    "so2_conv.attn_qk_norm",
-    "so2_conv.attn_output_gate_norm",
-    "so2_conv.focus_compete_norm",
-    "so2_conv.radial_hidden_proj",
-    "so2_conv.so2_layer_attn_res",
-)
-
-_BLOCKS_PATH: str = "atomic_model.descriptor.blocks"
-
-
-# ---------------------------------------------------------------------------
-# NativeOP tree traversal
-# ---------------------------------------------------------------------------
-# Children of a ``NativeOP`` are stored as plain attributes and as
-# ``list``/``tuple`` of ``NativeOP`` (the equivalent of ``nn.ModuleList``).
-# The helpers below walk that object graph to enumerate modules, parameters
-# and a flat weight dictionary.
 
 
 def _iter_named_modules(
@@ -616,15 +518,6 @@ def _module_state_dict(root: NativeOP) -> dict[str, np.ndarray]:
     return {name: value for name, _owner, value in _iter_named_parameters(root)}
 
 
-def _leaf_name(param_name: str) -> str:
-    """Return the owning field name, omitting any trailing list indices."""
-    parts = param_name.split(".")
-    i = len(parts) - 1
-    while i > 0 and parts[i].isdigit():
-        i -= 1
-    return parts[i]
-
-
 def _get_submodule_or_none(root: NativeOP, path: str) -> Any:
     if not path:
         return root
@@ -672,11 +565,11 @@ def apply_lora_to_sezm(
     alpha: float | None = None,
 ) -> NativeOP:
     """
-    Inject LoRA adapters into every ``SO3Linear`` / ``SO2Linear`` of a SeZM
-    model and apply the SeZM fine-tune freeze/unfreeze policy in place.
+    Inject adapters into a standalone NumPy SeZM object in place.
 
-    This function is idempotent-safe: the ``type(mod) is SO3Linear`` (exact
-    type) test prevents re-wrapping a LoRASO3 that is already present.
+    Freeze the base and enable the adapter factors and selected submodules.
+    Existing adapters are retained. This operates on NumPy module attributes
+    independently of the training factory and its parameter bindings.
 
     Parameters
     ----------
@@ -693,15 +586,7 @@ def apply_lora_to_sezm(
     NativeOP
         The same ``model`` after injection (returned for chaining).
     """
-    # === Step 1. Freeze all parameters ===
-    for _name, mod in _iter_named_modules(model):
-        mod.trainable = False
-
-    # === Step 2. Replace SO3Linear / SO2Linear with LoRA subclasses ===
-    # Snapshot named_modules() first so the later in-place replacement does
-    # not invalidate the iterator.  ``type(...) is ...`` is deliberate: it
-    # matches only the exact base class, skipping any pre-existing LoRA
-    # adapter so apply_lora_to_sezm remains idempotent.
+    # Replace only plain projections. Existing adapters keep their factors.
     replacements: list[tuple[Any, str, NativeOP]] = []
     for name, mod in list(_iter_named_modules(model)):
         if type(mod) not in (SO3Linear, SO2Linear):
@@ -731,58 +616,30 @@ def apply_lora_to_sezm(
     for parent, attr, new_mod in replacements:
         _swap_submodule(parent, attr, new_mod)
 
-    # === Step 3. Unfreeze whole submodules (descriptor-level and per-block) ===
-    for path in _UNFREEZE_SUBMODULE_PATHS:
-        sub = _get_submodule_or_none(model, path)
-        if sub is None:
-            continue
-        for _name, mod in _iter_named_modules(sub):
-            mod.trainable = True
-
-    blocks = _get_submodule_or_none(model, _BLOCKS_PATH)
-    if blocks is not None:
-        for block in blocks:
-            for subpath in _UNFREEZE_PER_BLOCK_SUBPATHS:
-                sub = _get_submodule_or_none(block, subpath)
-                if sub is None:
-                    continue
-                for _name, mod in _iter_named_modules(sub):
-                    mod.trainable = True
-
-    # === Step 4. Unfreeze small parameters by leaf name ===
-    # Any name ending in a LoRA-listed leaf or containing ``bias`` becomes
-    # trainable.  The ``"bias" in leaf`` rule deliberately also re-enables the
-    # base biases that ``LoRASO3.__init__`` / ``LoRASO2.__init__`` had frozen
-    # (``SO3Linear.bias``, ``SO2Linear.bias0``); keeping those trainable lets
-    # the LoRA-preserved offsets absorb the downstream mean shift alongside
-    # the low-rank ``ΔW``.  The same rule also unfreezes norm biases
-    # (``EquivariantRMSNorm.bias``, ``ReducedEquivariantRMSNorm.bias0``)
-    # anywhere in the model -- tiny parameter counts, large domain-shift
-    # headroom.  ``adam_scale`` is listed similarly: every RMSNorm scale in
-    # the backbone (per-block ``pre/post_so2_norm``, ``pre/post_ffn_norms``,
-    # ``so2_inter_norms``, etc.) becomes trainable, again at negligible cost.
-    for name, owner, _value in _iter_named_parameters(model):
-        leaf = _leaf_name(name)
-        if leaf in _UNFREEZE_LEAF_NAMES or "bias" in leaf:
-            owner.trainable = True
-
-    # === Step 5. Override-freeze converged parameters by leaf name ===
-    # Must run after steps 3/4 because earlier whole-module unfreezes may
-    # have turned them back on (e.g. ``adam_type_embedding`` inside the
-    # unfrozen ``env_seed_embedding``).
-    for name, owner, _value in _iter_named_parameters(model):
-        leaf = _leaf_name(name)
-        if leaf in _OVERRIDE_FREEZE_LEAF_NAMES:
-            owner.trainable = False
-
-    # === Step 6. Override-freeze every GatedActivation submodule ===
-    # Stable gate patterns; avoids turning on gate_linear.bias via the
-    # step-4 "bias" rule.
-    for _name, mod in _iter_named_modules(model):
+    # Resolve the selection relative to each component, whether the root
+    # is a complete model, a descriptor or an individual block.
+    frozen_gates = set()
+    for path, mod in _iter_named_modules(model):
         if isinstance(mod, GatedActivation):
-            for _sub_name, sub_mod in _iter_named_modules(mod):
-                sub_mod.trainable = False
-
+            frozen_gates.update(id(child) for _, child in _iter_named_modules(mod))
+        fields = {
+            name
+            for name, value in vars(mod).items()
+            if isinstance(value, np.ndarray)
+            or (
+                isinstance(value, (list, tuple))
+                and any(isinstance(x, np.ndarray) for x in value)
+            )
+        }
+        if id(mod) in frozen_gates or {"adam_type_embedding", "adam_freqs"} & fields:
+            mod.trainable = False
+        else:
+            mod.trainable = (
+                isinstance(mod, (LoRASO2, LoRASO3))
+                or bool(_TRAINABLE_COMPONENTS.intersection(path.split(".")))
+                or bool(_TRAINABLE_SCALES & fields)
+                or any("bias" in name for name in fields)
+            )
     return model
 
 
@@ -816,7 +673,13 @@ def build_merged_state_dict(
     dict
         Flat state dict with LoRA adapters folded into base weights.
     """
-    state = deepcopy(_module_state_dict(module)) if state_dict is None else state_dict
+    if state_dict is None:
+        read = getattr(module, "_variables", None)
+        if read is not None:
+            return deepcopy(read())
+        state = deepcopy(_module_state_dict(module))
+    else:
+        state = state_dict
     for name, mod in _iter_named_modules(module):
         key_prefix = prefix + name + "." if name else prefix
         if isinstance(mod, LoRASO3):
@@ -848,14 +711,10 @@ def build_merged_state_dict(
 
 def merge_lora_into_base(model: NativeOP) -> NativeOP:
     """
-    Destructively replace every ``LoRASO3`` / ``LoRASO2`` with its merged
-    plain base module.
+    Replace each adapter in a NumPy object with the corresponding merged layer.
 
-    After this call the model no longer contains LoRA submodules: the
-    optimizer, EMA state, and any compiled callables that reference the old
-    submodules become invalid.  Prefer :func:`build_merged_state_dict` for
-    non-destructive checkpoint export during or after training; this function
-    is primarily useful in tests and offline scripts.
+    Use :func:`build_merged_state_dict` to obtain merged arrays while
+    retaining the adapters in the original object.
     """
     replacements: list[tuple[Any, str, NativeOP]] = []
     for name, mod in list(_iter_named_modules(model)):

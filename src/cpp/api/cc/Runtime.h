@@ -27,4 +27,4 @@ const Runtime& model_runtime(const std::string& model,
                              const std::string& file_content);
 }  // namespace deepmd
 
-extern "C" const deepmd::Runtime* deepmd_runtime_v4(int cxx_abi) noexcept;
+extern "C" const deepmd::Runtime* deepmd_runtime_v5(int cxx_abi) noexcept;

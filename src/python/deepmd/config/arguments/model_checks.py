@@ -6,16 +6,29 @@ from typing import (
     Any,
 )
 
+from deepmd.config.bridging import (
+    bridge_index,
+)
 from deepmd.config.model import (
     descriptor_leaves,
+    fitting_output_kind,
+    owns_vacuum_reference,
     protect_grid_centers,
+    validate_linear_model,
     validate_srtab,
 )
-from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-    check_property_name,
+from deepmd.dpmodel.atomic_model.linear_atomic_model import (
+    resolve_linear_weights,
 )
 from deepmd.dpmodel.descriptor import (
     BaseDescriptor,
+)
+from deepmd.dpmodel.elements.output_bias import (
+    canonical_bias,
+    project_preset_out_bias,
+)
+from deepmd.dpmodel.fitting.property_fitting import (
+    check_property_name,
 )
 
 from .experts import (
@@ -23,29 +36,72 @@ from .experts import (
 )
 
 
-def check_model_config(data: dict[str, Any]) -> None:
+def check_model_config(data: dict[str, Any], *, pretrained: bool) -> None:
     """Check each task independently, including the children of a composition."""
     model = data.get("model", {})
-    for task, branch in model.get("model_dict", {"": model}).items():
-        _check_branch(branch, task)
+    if "model_dict" in model:
+        for task, branch in model["model_dict"].items():
+            _check_branch(branch, f"model.model_dict.{task}", pretrained=pretrained)
+    else:
+        _check_branch(model, "model", pretrained=pretrained)
 
 
-def _check_branch(branch: dict[str, Any], task: str) -> None:
+def _check_child_bias(branch: dict, path: str) -> None:
+    """Reject a child preset that would be replaced during model construction."""
+    elements = branch.get("type_map")
+    for index, child in enumerate(branch["models"]):
+        preset = child.get("preset_out_bias")
+        if not preset or "descriptor" not in child or owns_vacuum_reference(child):
+            continue
+        child_types = child.get("type_map", elements)
+        projected = project_preset_out_bias(
+            branch.get("preset_out_bias"), elements, child_types
+        )
+        if canonical_bias(preset, child_types) != projected:
+            raise ValueError(
+                f"{path}.models[{index}].preset_out_bias differs from the composition. "
+                f"Set {path}.preset_out_bias in the parent type order."
+            )
+
+
+def _check_branch(
+    branch: dict[str, Any],
+    path: str,
+    *,
+    pretrained: bool,
+    parent_types: list[str] | None = None,
+) -> None:
     validate_srtab(branch)
-    for child in branch.get("models", ()):
-        _check_branch(child, task)
+    # Transferred weights retain the source slots even if the target model
+    # omits some elements. The weight loader checks their order against the source.
+    elements = None if pretrained else branch.get("type_map", parent_types)
+    if branch.get("type") == "linear_ener":
+        validate_linear_model(branch)
+        if bridge_index(branch) is None and elements:
+            _check_child_bias(branch, path)
+        resolve_linear_weights(branch.get("weights", "mean"), len(branch["models"]))
+    for index, child in enumerate(branch.get("models", ())):
+        _check_branch(
+            child,
+            f"{path}.models[{index}]",
+            pretrained=pretrained,
+            parent_types=elements,
+        )
     descriptor = branch.get("descriptor")
     if not isinstance(descriptor, dict):
         return
-    for leaf in descriptor_leaves(descriptor):
+    for index, leaf in enumerate(descriptor_leaves(descriptor)):
         cls = BaseDescriptor.find_class_by_type(leaf.get("type"))
         if cls is not None:
             cls.validate_config(leaf)
-    validate_moe_configuration(branch, task)
+        suffix = "" if leaf is descriptor else f".list[{index}]"
+        validate_moe_configuration(leaf, elements, f"{path}.descriptor{suffix}")
     fitting = branch.get("fitting_net", {})
-    if fitting.get("type") == "density":
+    validate_moe_configuration(fitting, elements, f"{path}.fitting_net")
+    output = fitting_output_kind(fitting.get("type"))
+    if output == "density":
         protect_grid_centers(descriptor)
-    elif fitting.get("type") == "property":
+    elif output == "property":
         check_property_name(fitting.get("property_name", "property"))
         if branch.get("long_range") is not None:
             raise ValueError(

@@ -35,20 +35,20 @@ int format_nlist_i_fill_a(std::vector<int>& fmt_nei_idx_a,
   // Rank both sets together before assigning angular and radial slots.
   std::vector<int> nei_idx(nei_idx_a);
   nei_idx.insert(nei_idx.end(), nei_idx_r.begin(), nei_idx_r.end());
-  assert(nei_idx.size() == nei_idx_a.size() + nei_idx_r.size());
   std::vector<NeighborInfo<double> > sel_nei;
-  sel_nei.reserve(nei_idx_a.size() + nei_idx_r.size());
-  for (unsigned kk = 0; kk < nei_idx.size(); ++kk) {
+  sel_nei.reserve(nei_idx.size());
+  const auto offset = std::size_t(i_idx) * 3;
+  for (std::size_t kk = 0; kk < nei_idx.size(); ++kk) {
     double diff[3];
-    const int& j_idx = nei_idx[kk];
+    const int j_idx = nei_idx[kk];
+    const auto neighbor = std::size_t(j_idx) * 3;
     if (b_pbc) {
-      region.diffNearestNeighbor(posi[j_idx * 3 + 0], posi[j_idx * 3 + 1],
-                                 posi[j_idx * 3 + 2], posi[i_idx * 3 + 0],
-                                 posi[i_idx * 3 + 1], posi[i_idx * 3 + 2],
-                                 diff[0], diff[1], diff[2]);
+      region.diffNearestNeighbor(
+          posi[neighbor], posi[neighbor + 1], posi[neighbor + 2], posi[offset],
+          posi[offset + 1], posi[offset + 2], diff[0], diff[1], diff[2]);
     } else {
       for (int dd = 0; dd < 3; ++dd) {
-        diff[dd] = posi[j_idx * 3 + dd] - posi[i_idx * 3 + dd];
+        diff[dd] = posi[neighbor + dd] - posi[offset + dd];
       }
     }
     double rr = sqrt(deepmd::dot3(diff, diff));
@@ -96,15 +96,15 @@ void deepmd::format_nlist_cpu(int* nlist,
                               const InputNlist& in_nlist,
                               const FPTYPE* coord,
                               const int* type,
-                              const int nloc,
-                              const int nall,
+                              const int,
+                              const int,
                               const float rcut,
                               const std::vector<int> sec) {
   for (int row = 0; row < in_nlist.inum; ++row) {
     const int center = in_nlist.ilist[row];
     environment::format_row(nlist + static_cast<size_t>(center) * sec.back(),
                             coord, type, center, in_nlist.firstneigh[row],
-                            in_nlist.numneigh[row], rcut, sec);
+                            in_nlist.numneigh[row], rcut, sec, in_nlist.mask);
   }
 }
 

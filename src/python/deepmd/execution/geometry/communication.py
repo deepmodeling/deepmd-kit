@@ -1,23 +1,178 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Exchange node features using the physical atom communication plan.
+"""Exchange node features in physical atom order.
 
-The CPU and CUDA kernels in ``cpp/ops/torch/comm/ops.cc`` exchange a private
-contiguous copy in both directions. Fake and autograd kernels keep each
-direction opaque to tracing and allow a C++ process to run the exported
-program without a Python interpreter.
+A device send list and a host swap table describe a compact border plan.
+The host pointer interface supplies a separate send list for each swap.
+Both layouts use native kernels for the exchange and its adjoint.
 """
 
 from __future__ import (
     annotations,
 )
 
-import torch
-
-from deepmd.execution.neighbor.canonical_graph import (
-    BorderPlan,
+from dataclasses import (
+    dataclass,
+)
+from functools import (
+    cache,
+)
+from typing import (
+    TYPE_CHECKING,
 )
 
-_registered: bool = False
+import torch
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
+
+
+def supports_exchange(device: torch.device, *, compact: bool) -> bool:
+    """Require both directions of the exchange on the deployment device."""
+    from deepmd.execution.runtime.cxx_op import (
+        has_op,
+    )
+
+    namespace, op = (
+        ("deepmd", "border_exchange") if compact else ("deepmd_export", "border_op")
+    )
+    return all(
+        has_op(name, device, namespace=namespace, allow_composite=False)
+        for name in (op, f"{op}_backward")
+    )
+
+
+def _register_exchange(
+    name: str,
+    fake: Callable,
+    setup_context: Callable,
+    backward: Callable,
+    backward_grad: Callable | None = None,
+) -> None:
+    """Bind an exchange and its adjoint after checking both native schemas."""
+    import deepmd.execution.runtime.cxx_op  # noqa: F401
+
+    # PyTorch can overwrite existing kernels by default. Check both directions
+    # before installing either so a conflict leaves the registry intact.
+    operators = ((name, backward), (f"{name}_backward", backward_grad))
+    for op, derivative in operators:
+        if not torch._C._dispatch_has_kernel(op):
+            raise RuntimeError(
+                f"The loaded DeePMD-kit operator library lacks {op}. "
+                "Build libdeepmd_op_pt.so with the communication operators."
+            )
+        keys = ("Meta", "Autograd") if derivative is not None else ("Meta",)
+        for key in keys:
+            if torch._C._dispatch_has_kernel_for_dispatch_key(op, key):
+                raise RuntimeError(f"{op} already has a registered {key} kernel.")
+    for op, derivative in operators:
+        torch.library.register_fake(op)(fake)
+        if derivative is not None:
+            torch.library.register_autograd(op, derivative, setup_context=setup_context)
+
+
+@dataclass(frozen=True)
+class BorderPlan:
+    """Describe the halo exchange for one domain of a decomposed frame.
+
+    Owned nodes precede halo nodes. Each message-passing block that reads
+    source features refreshes the halo rows from their owners before it
+    evaluates the owned nodes. A single domain requires no swaps.
+
+    Parameters
+    ----------
+    send_nodes
+        Node indices in swap order with shape (M,), int32, on the graph
+        device. Entries beyond the sum of the send counts are unused.
+    swaps
+        CPU int32 table with shape (nswap, 5). Each row contains the send
+        and receive ranks, send and receive counts and first receive index.
+    communicator
+        Address of the MPI_Comm handle in a one-element int64 CPU tensor.
+        Zero denotes a single process.
+    """
+
+    send_nodes: torch.Tensor
+    swaps: torch.Tensor
+    communicator: torch.Tensor
+
+    @classmethod
+    def single_domain(cls, device: torch.device) -> BorderPlan:
+        """Return the plan of a node set without halo nodes."""
+        return cls(
+            send_nodes=torch.zeros(2, dtype=torch.int32, device=device),
+            swaps=torch.zeros(0, 5, dtype=torch.int32, device="cpu"),
+            communicator=torch.zeros(1, dtype=torch.int64, device="cpu"),
+        )
+
+    def exchange(self, rows: torch.Tensor) -> torch.Tensor:
+        """Refresh halo features from their owners.
+
+        The backward pass accumulates each halo gradient on its owner
+        and clears the corresponding halo row.
+
+        Parameters
+        ----------
+        rows
+            Node feature with shape ``(N, W)``, float32 or float64, on the
+            device of the send list.
+
+        Returns
+        -------
+        torch.Tensor
+            A contiguous copy of ``rows`` whose halo rows hold the rows of
+            the atoms they image.
+        """
+        ensure_border_exchange_registered()
+        return torch.ops.deepmd.border_exchange(
+            rows, self.send_nodes, self.swaps, self.communicator
+        )
+
+
+def _border_exchange_fake(
+    rows: torch.Tensor,
+    send_nodes: torch.Tensor,
+    swaps: torch.Tensor,
+    communicator: torch.Tensor,
+) -> torch.Tensor:
+    del send_nodes, swaps, communicator
+    return rows.new_empty(rows.shape)
+
+
+def _border_exchange_setup_context(
+    ctx: torch.autograd.function.FunctionCtx,
+    inputs: tuple[torch.Tensor, ...],
+    output: torch.Tensor,
+) -> None:
+    del output
+    _, send_nodes, swaps, communicator = inputs
+    ctx.save_for_backward(send_nodes, swaps, communicator)
+
+
+def _border_exchange_backward(
+    ctx: torch.autograd.function.FunctionCtx, gradient: torch.Tensor
+) -> tuple[torch.Tensor, None, None, None]:
+    send_nodes, swaps, communicator = ctx.saved_tensors
+    return (
+        torch.ops.deepmd.border_exchange_backward(
+            gradient, send_nodes, swaps, communicator
+        ),
+        None,
+        None,
+        None,
+    )
+
+
+@cache
+def ensure_border_exchange_registered() -> None:
+    """Register both shapes and the gradient of the compact exchange."""
+    _register_exchange(
+        "deepmd::border_exchange",
+        _border_exchange_fake,
+        _border_exchange_setup_context,
+        _border_exchange_backward,
+    )
 
 
 def _exchange_rows(
@@ -85,18 +240,6 @@ def exchange_graph_rows(
     return rows.index_put((site_index,), received.reshape_as(paired))
 
 
-def _check_underlying_ops_loaded() -> None:
-    """Load native schemas before attaching fake and autograd kernels."""
-    import deepmd.execution.runtime.cxx_op  # noqa: F401
-
-    ops = torch.ops.deepmd_export
-    if not hasattr(ops, "border_op") or not hasattr(ops, "border_op_backward"):
-        raise RuntimeError(
-            "torch.ops.deepmd_export.{border_op,border_op_backward} "
-            "are not registered. Build libdeepmd_op_pt.so with the communication operators."
-        )
-
-
 def _border_op_fake(
     sendlist: torch.Tensor,
     sendproc: torch.Tensor,
@@ -143,22 +286,13 @@ def _border_op_backward_grad(
     return None, None, None, None, None, grad_in, None, None, None
 
 
+@cache
 def ensure_comm_registered() -> None:
-    """Register border exchange derivatives and fake kernels before tracing."""
-    global _registered
-    if _registered:
-        return
-    _check_underlying_ops_loaded()
-    for op, backward in (
-        ("deepmd_export::border_op", _border_op_backward),
-        ("deepmd_export::border_op_backward", _border_op_backward_grad),
-    ):
-        try:
-            torch.library.register_fake(op)(_border_op_fake)
-        except RuntimeError as e:
-            if "already has" not in str(e) and "already registered" not in str(e):
-                raise
-        torch.library.register_autograd(
-            op, backward, setup_context=_border_op_setup_context
-        )
-    _registered = True
+    """Register both derivatives of the host pointer exchange before tracing."""
+    _register_exchange(
+        "deepmd_export::border_op",
+        _border_op_fake,
+        _border_op_setup_context,
+        _border_op_backward,
+        _border_op_backward_grad,
+    )

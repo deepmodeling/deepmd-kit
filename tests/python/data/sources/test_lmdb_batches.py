@@ -7,8 +7,8 @@ from contextlib import (
 from pathlib import (
     Path,
 )
-from unittest import (
-    mock,
+from unittest.mock import (
+    patch,
 )
 
 import lmdb
@@ -19,10 +19,11 @@ import pytest
 from deepmd.data.fields import (
     DataRequirementItem,
 )
-from deepmd.data.lmdb import legacy as scalar_plans
+from deepmd.data.lmdb import (
+    prefetch,
+)
 from deepmd.data.lmdb.batch import (
     _merge_lmdb_chunks,
-    collate_lmdb_frames,
     decode_lmdb_batch,
 )
 from deepmd.data.lmdb.fields import (
@@ -30,13 +31,13 @@ from deepmd.data.lmdb.fields import (
     decode_lmdb_frame,
 )
 from deepmd.data.lmdb.layout import (
-    resolve_per_atom_keys,
+    BatchLayout,
 )
 from deepmd.data.lmdb.reader import (
     LmdbDataReader,
 )
-from deepmd.data.lmdb.sampling import (
-    collect_lmdb_sampling_groups,
+from deepmd.data.lmdb.system import (
+    LmdbDataSystem,
 )
 from deepmd.dpmodel.precision import (
     GLOBAL_ENER_FLOAT_PRECISION,
@@ -45,6 +46,7 @@ from deepmd.dpmodel.precision import (
 
 from ....cases.data.lmdb import (
     _create_lmdb,
+    _create_lmdb_with_system_ids,
     _create_mixed_nloc_lmdb,
     _make_frame,
 )
@@ -74,7 +76,7 @@ def test_batch_dtype_and_field_order_are_chunk_independent(tmp_path: Path) -> No
 
 
 def test_parallel_batch_consistency_guards(tmp_path: Path) -> None:
-    """The first record fixes the atom count and field shapes for one chunk."""
+    """The planned atom count and first custom field shape constrain every row."""
     path = _create_lmdb(str(tmp_path / "inconsistent"), nframes=3)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         for index, (count, width) in enumerate(((6, 1), (7, 1), (6, 2))):
@@ -86,14 +88,28 @@ def test_parallel_batch_consistency_guards(tmp_path: Path) -> None:
             }
             txn.put(f"{index:012d}".encode(), msgpack.packb(frame))
 
-    config = LmdbDecodeConfig(ntypes=2, natoms=6, type_remap=None, data_requirements={})
+    config = LmdbDecodeConfig(
+        ntypes=2, natoms=6, type_remap=None, data_requirements={}, dataset=path
+    )
+    layout = BatchLayout.over(np.array([6, 6]), {}, ragged=False)
     with lmdb.open(path, readonly=True) as env, env.begin() as txn:
         for index, message in (
             (1, "the batch layout gives frame 1 6 atoms, but it holds 7"),
             (2, "changes shape within one batch"),
         ):
             with pytest.raises(ValueError, match=message):
-                decode_lmdb_batch(txn, [0, index], "012d", config)
+                decode_lmdb_batch(txn, [0, index], "012d", config, layout)
+
+        with pytest.raises(
+            IndexError,
+            match=r"LMDB frame 9 \(key '000000000009'\) not found in '.*inconsistent'",
+        ):
+            decode_lmdb_batch(txn, [0, 9], "012d", config, layout)
+
+        # A lone custom row cannot be broadcast over a six-atom field.
+        atomic = BatchLayout.over(np.array([6]), {"custom": 1}, ragged=False)
+        with pytest.raises(ValueError, match=r"custom.*frame 0.*Expected 6 rows"):
+            decode_lmdb_batch(txn, [0], "012d", config, atomic)
 
 
 def _expected_mixed_nloc_batch(indices: list[int], nlocs: list[int]) -> dict:
@@ -152,68 +168,57 @@ def test_mixed_atom_counts(mixed: str) -> None:
 
 
 def test_batches_preserve_draw_order_and_pad_only_atoms(mixed: str) -> None:
-    """Compare both assembly paths with the stored arrays in draw order."""
+    """Compare the assembled batch with the stored arrays in draw order."""
     for rule, indices, nlocs in (
         (2, [3, 1], [6, 6]),
         ("mix:36", [4, 0, 8], [9, 6, 12]),
     ):
         with closing(LmdbDataReader(mixed, ["O", "H"], batch_size=rule)) as reader:
-            reader.add_data_requirement(
+            reader.add_data_requirements(
                 [
                     DataRequirementItem("energy", 1, high_prec=True),
                     DataRequirementItem("force", 3, atomic=True),
                 ]
             )
-            frames = [reader[index] for index in indices]
-            per_atom_keys = (
-                resolve_per_atom_keys(frames[0], reader.decode_config)
-                if reader.mixed_nloc
-                else frozenset()
-            )
             expected = _expected_mixed_nloc_batch(indices, nlocs)
-            for batch in (
-                reader.decode_batch(indices),
-                collate_lmdb_frames(frames, per_atom_keys),
-            ):
-                assert batch.keys() == expected.keys() | {"fid"}
-                assert batch["fid"] == indices
-                for key, value in expected.items():
-                    assert batch[key].shape == value.shape
-                    assert batch[key].dtype == value.dtype
-                    np.testing.assert_array_equal(batch[key], value, err_msg=key)
-
-
-def test_mixed_batch_chunks_share_the_parent_layout(mixed: str) -> None:
-    """The wider frame in the last chunk determines padding for all workers."""
-    indices = [0, 8]
-    with closing(LmdbDataReader(mixed, ["O", "H"], "mix:36")) as reader:
-        reader.add_data_requirement(
-            [
-                DataRequirementItem("force", 3, atomic=True),
-                DataRequirementItem("energy", 1),
-                DataRequirementItem("atom_pref", 1, atomic=True, default=2.0, repeat=3),
-            ]
-        )
-        batches = []
-        for ragged in (False, True):
-            reader.use_ragged_batches(ragged)
-            layout = reader.batch_layout(indices)
-            chunks = [
-                decode_lmdb_batch(
-                    reader._transaction(),
-                    [key],
-                    reader.frame_format,
-                    reader.decode_config,
-                    layout.chunk(position, position + 1),
-                )
-                for position, key in enumerate(reader.original_keys(indices))
-            ]
-            merged = _merge_lmdb_chunks(chunks)
             batch = reader.decode_batch(indices)
-            assert merged.keys() == batch.keys()
-            for field, value in batch.items():
-                np.testing.assert_array_equal(merged[field], value, err_msg=field)
+            assert batch.keys() == expected.keys() | {"fid"}
+            assert batch["fid"] == indices
+            for key, value in expected.items():
+                assert batch[key].shape == value.shape
+                assert batch[key].dtype == value.dtype
+                np.testing.assert_array_equal(batch[key], value, err_msg=key)
+
+
+def test_mixed_batch_chunks_share_the_parent_layout(tmp_path: Path) -> None:
+    """The wider frame in the last chunk determines padding for all workers."""
+    path = _create_lmdb_with_system_ids(
+        str(tmp_path / "chunks"), [1, 1], natoms=[6, 12]
+    )
+    batches = []
+    for ragged in (False, True):
+        with closing(
+            LmdbDataSystem(path, ["O", "H"], "mix:36", seed=0, num_workers=2)
+        ) as data:
+            data.add_data_requirements(
+                [
+                    DataRequirementItem("force", 3, atomic=True),
+                    DataRequirementItem("energy", 1),
+                    DataRequirementItem(
+                        "atom_pref", 1, atomic=True, default=2.0, repeat=3
+                    ),
+                ]
+            )
+            data.use_ragged_batches(ragged)
+            with patch.object(
+                prefetch, "_merge_worker_chunks", wraps=prefetch._merge_worker_chunks
+            ) as merge:
+                batch = data.get_batch()
+                assert len(merge.call_args.args[0]) == 2
+            assert batch["fid"] == [0, 1]
             batches.append(batch)
+            with pytest.raises(RuntimeError, match="before the first draw"):
+                data.use_ragged_batches(not ragged)
 
     padded, flat = batches
     assert padded["coord"].shape == (2, 12, 3)
@@ -257,7 +262,7 @@ def test_frame_fields_of_ambiguous_shape(tmp_path: Path) -> None:
             txn.put(f"{i:012d}".encode(), msgpack.packb(frame))
 
     with closing(LmdbDataReader(path, ["O", "H"], "mix:36")) as reader:
-        reader.add_data_requirement(
+        reader.add_data_requirements(
             [
                 DataRequirementItem("energy", 1, must=True),
                 DataRequirementItem("virial", 9),
@@ -306,17 +311,13 @@ def test_derived_pair_margin_uses_frame_geometry(tmp_path: Path) -> None:
     distances = np.array([0.5, 5.0, 1.0, 1.25, 5.0, 1.75])
     for threshold in (8.0, 1.0):
         with closing(LmdbDataReader(path, ["O", "H"], batch_size=6)) as reader:
-            reader.add_data_requirement(
+            reader.add_data_requirements(
                 [
                     DataRequirementItem(
                         "pair_margin", 1, default=threshold, source_policy="derived"
                     )
                 ]
             )
-            with mock.patch.object(
-                scalar_plans, "_raw_frame_availability", side_effect=AssertionError
-            ):
-                assert len(collect_lmdb_sampling_groups(reader)) == 1
             batch = reader.decode_batch(list(range(6)))
             assert batch["find_pair_margin"] == 1.0
             assert batch["pair_margin"].shape == (6, 1)

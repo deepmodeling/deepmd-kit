@@ -1,24 +1,49 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Exercise border exchange with real partitions and one device per local rank."""
+"""Exercise MPI-marked Python tests with real partitions and one device per rank."""
+
+from __future__ import (
+    annotations,
+)
 
 import os
 import sys
 from pathlib import (
     Path,
 )
+from typing import (
+    Any,
+)
 
 import pytest
 from check_reports import (
     check,
 )
-from mpi4py import (
-    MPI,
-)
+
+
+class _Selection:
+    """Require every rank to run the same ordered cases."""
+
+    def __init__(self, comm: Any) -> None:
+        self.comm = comm
+        self.count = 0
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        cases = tuple(item.nodeid for item in session.items)
+        selections = self.comm.allgather(cases)
+        if len(set(selections)) != 1:
+            raise pytest.UsageError(
+                f"MPI ranks collected different tests: {selections}"
+            )
+        self.count = len(cases)
 
 
 def main() -> int:
+    from mpi4py import (
+        MPI,
+    )
+
     world = MPI.COMM_WORLD
-    if world.size != 4 or world.allgather(world.rank) != list(range(4)):
+    if world.size != 4:
         raise RuntimeError(f"expected four MPI ranks, got {world.size}")
     local = world.Split_type(MPI.COMM_TYPE_SHARED)
     os.environ["LOCAL_RANK"] = str(local.rank)
@@ -32,16 +57,14 @@ def main() -> int:
             raise RuntimeError("border exchange requires one GPU per local rank")
         torch.cuda.set_device(local.rank)
 
-    from deepmd.execution.runtime import (
-        cxx_op,
+    from deepmd.execution.runtime.cxx_op import (
+        ENABLE_CUSTOMIZED_OP,
     )
     from deepmd.execution.runtime.env import (
         DEVICE,
     )
 
-    if not cxx_op.has_op(
-        "border_op", DEVICE, namespace="deepmd_export", allow_composite=False
-    ) or not bool(torch.ops.deepmd.enable_mpi()):
+    if not ENABLE_CUSTOMIZED_OP or not bool(torch.ops.deepmd.enable_mpi()):
         raise RuntimeError(f"the installed operators lack MPI support on {DEVICE}")
     libraries = {
         Path(line.split()[-1]).resolve()
@@ -53,7 +76,6 @@ def main() -> int:
         raise RuntimeError(f"expected MPI libraries under {prefix}, got {libraries}")
 
     root = Path(__file__).resolve().parents[2]
-    suite = root / "tests/python/geometry/topology/test_canonical_graph.py"
     if gpu:
         probe = torch.ones(1, device="cuda")
         torch.cuda.synchronize()
@@ -69,15 +91,24 @@ def main() -> int:
         version = MPI.Get_library_version().rstrip("\x00")
         sys.stdout.write(f"{version} {libraries}\n")
 
-    tests = [f"{suite}::test_partition_border_on_empty_and_ghost_only_ranks[{gpu}]"]
-    if not gpu:
-        tests.append(f"{suite}::test_partition_rejects_one_invalid_border_mask")
+    markers = "mpi and mpi_cuda" if gpu else "mpi and mpi_cpu"
     report = root / f"build/reports/mpi-{world.rank}.xml"
+    selection = _Selection(world)
     status = pytest.main(
-        ["-q", "-rs", "-p", "no:cacheprovider", f"--junitxml={report}", *tests]
+        [
+            "-q",
+            "-rs",
+            "-p",
+            "no:cacheprovider",
+            f"--junitxml={report}",
+            "-m",
+            markers,
+            str(root / "tests/integration/mpi"),
+        ],
+        plugins=[selection],
     )
     if status == 0:
-        check(report, count=len(tests), strict=True)
+        check(report, count=selection.count, strict=True)
     return int(status)
 
 

@@ -31,64 +31,37 @@ from __future__ import (
 import dataclasses
 
 from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
-    build_m_major_index,
     get_so3_dim_of_lmax,
+)
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+    compact_degree_kernel_size,
+)
+from deepmd.execution.kernels.dpa4.wigner_tables import (
+    wigner_entries,
 )
 
 from .codegen import (
     next_pow2,
 )
 
-__all__ = ["SO2TileLayout", "m_major_index", "rotation_pairs"]
+__all__ = ["Rotation", "SO2TileLayout"]
 
 
-def m_major_index(lmax: int, mmax: int = 1) -> list[int]:
-    """Return the reduced rows as indices into the full ``(lmax + 1)^2`` basis.
+class Rotation:
+    """Index structural Wigner entries for the two contraction directions.
 
-    Parameters
-    ----------
-    lmax : int
-        Maximum spherical-harmonic degree.
-    mmax : int
-        Maximum retained absolute order.
-
-    Returns
-    -------
-    list[int]
-        Full-basis index of each reduced row, in reduced-row order. Python ints,
-        because the generated kernels embed them as literals.
+    Each packed slot holds the reduced row, dense row and dense column as
+    Python integers. The scalar-order row of every degree covers all dense
+    columns, including degree zero.
     """
-    return [int(index) for index in build_m_major_index(lmax, mmax)]
 
-
-def rotation_pairs(lmax: int, mmax: int = 1) -> list[tuple[int, int]]:
-    """Enumerate the structural non-zeros of the reduced rotation.
-
-    The Wigner-D matrix is block diagonal in the degree, so projecting onto the
-    reduced rows couples reduced row ``r`` only to the full-basis rows of its own
-    degree. The returned order defines the coefficient numbering used by every
-    generated kernel that touches the rotation.
-
-    Parameters
-    ----------
-    lmax : int
-        Maximum spherical-harmonic degree.
-    mmax : int
-        Maximum retained absolute order.
-
-    Returns
-    -------
-    list[tuple[int, int]]
-        ``(reduced_row, full_row)`` pairs, ``sum_r (2 * l_r + 1)`` of them.
-    """
-    pairs = []
-    for reduced, full in enumerate(m_major_index(lmax, mmax)):
-        degree = int(full**0.5)
-        pairs.extend(
-            (reduced, full_row)
-            for full_row in range(degree * degree, (degree + 1) ** 2)
-        )
-    return pairs
+    def __init__(self, lmax: int, mmax: int = 1) -> None:
+        self.entries = tuple(wigner_entries(lmax, mmax))
+        self.by_row: dict[int, list[tuple[int, int]]] = {}
+        self.by_full: dict[int, list[tuple[int, int]]] = {}
+        for slot, (reduced, _, column) in enumerate(self.entries):
+            self.by_row.setdefault(reduced, []).append((slot, column))
+            self.by_full.setdefault(column, []).append((slot, reduced))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -97,13 +70,12 @@ class SO2TileLayout:
 
     Attributes
     ----------
-    lmax, focus_dim, n_layers
+    lmax, focus_dim
         Configuration of the convolution block.
     """
 
     lmax: int
     focus_dim: int
-    n_layers: int
 
     @property
     def key(self) -> tuple[int, int]:
@@ -153,9 +125,4 @@ class SO2TileLayout:
     @property
     def kernel_size(self) -> int:
         """Compact per-edge degree-mixing kernel size at rank one."""
-        return self.n_m0 * self.n_m0 + self.lmax * self.lmax
-
-    @property
-    def n_gated(self) -> int:
-        """Number of gated layers; the final layer is the identity layer."""
-        return self.n_layers - 1
+        return compact_degree_kernel_size(self.lmax, 1)

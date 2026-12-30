@@ -14,6 +14,9 @@ outputs:
   python:
     description: Selected Python version
     value: ${{ steps.python.outputs.python-version }}
+  lammps:
+    description: Source release for native host tests
+    value: ${{ steps.versions.outputs.LAMMPS_VERSION }}
 runs:
   using: composite
   steps:
@@ -36,7 +39,7 @@ runs:
           echo "VIRTUAL_ENV=$venv"
           echo "MPI_HOME=$venv"
           echo "MPICC=$venv/bin/mpicc"
-          echo "LD_LIBRARY_PATH=$venv/lib:${LD_LIBRARY_PATH:-}"
+          echo "LD_LIBRARY_PATH=$venv/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           echo "DP_VARIANT=${{ inputs.device }}"
           echo "DEVICE=${{ inputs.device }}"
           echo "OMP_NUM_THREADS=1"

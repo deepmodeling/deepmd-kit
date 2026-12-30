@@ -15,7 +15,7 @@ Expect a single task, `Default`, with a `dpa4c` descriptor and an `ener`
 fitting network. The definition uses `type_map`. The second command
 returns the requested attribute `type-map`. Use this ordered list for
 integer IDs. With no dataset `type_map.raw`, confirm the original index
-convention before using `type.raw`.
+convention in `type.raw` for fixed types or `real_atom_types.npy` for mixed types.
 
 | Input                                   | When to use it                                                                                                           |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
@@ -53,16 +53,17 @@ the fields. Read `dp skills read deepmd-properties` for other quantities.
 ## Supply the physical conditions
 
 For `B` frames and `N` atom slots, preserve input atom order across all
-per-atom arrays. Pass Cartesian coordinates in Å with shape `(B, N, 3)`.
+per-atom arrays. Pass Cartesian coordinates in Å with shape `(B, N, 3)`
+or flattened by frame as `(B, 3*N)`.
 For a periodic system, flatten the three lattice vectors in Å as rows
 into `(B, 9)`. For an isolated system, pass `None` as the cell argument.
 Keep periodic and isolated frames in separate calls.
 
-Fixed species use a vector of `N` model type indices. For frame-dependent
-types pass an integer array of shape `(B, N)` to `predict`. With `eval`,
-also set `mixed_type=True`. For padded slots preserve `-1` during type
-mapping. Indexing a Python list with `-1` would select its last element.
-Exclude these slots when reducing or plotting atomic results.
+Both `predict` and `eval` accept integer type indices of shape `(N,)`
+for shared species or `(B, N)` for frame-dependent types. Keep `-1`
+for padded slots during type mapping. Indexing a Python list with `-1`
+would select its last element. Exclude these slots when reducing or
+plotting atomic results.
 
 Inspect the selected model in Python before preparing optional arrays.
 This example runs independently from `water/`.
@@ -83,23 +84,34 @@ The water model has a 6 Å cutoff and requires only geometry and types.
 For other models supply the enabled keywords to `predict` or `eval`
 with the same units and order used for training.
 
-| Keyword       | Shape       | Rule                                                                                                                                       |
-| ------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `fparam`      | `(B, P)`    | `P = model.get_dim_fparam()`. Required for positive width without a default. Share one vector with shape `(P,)`.                           |
-| `aparam`      | `(B, N, Q)` | `Q = model.get_dim_aparam()`. Required for positive width. Share `(N, Q)` across frames or `(Q,)` across atoms and frames.                 |
-| `charge_spin` | `(B, 2)`    | For charge-conditioned models, supply one integer pair per frame, total charge in elementary charges followed by spin multiplicity `2S+1`. |
-| `spin`        | `(B, N, 3)` | For `model.has_spin`, pass atomic magnetic moments in Bohr magnetons.                                                                      |
+| Keyword       | Shape       | Rule                                                                                                                       |
+| ------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `fparam`      | `(B, P)`    | `P = model.get_dim_fparam()`. Required for positive width without a default. Share one vector with shape `(P,)`.           |
+| `aparam`      | `(B, N, Q)` | `Q = model.get_dim_aparam()`. Required for positive width. Share `(N, Q)` across frames or `(Q,)` across atoms and frames. |
+| `charge_spin` | `(B, 2)`    | For a frame input, supply each total charge in elementary charges followed by spin multiplicity `2S+1`. Both are integers. |
+| `spin`        | `(B, N, 3)` | For `model.has_spin`, pass atomic magnetic moments in Bohr magnetons.                                                      |
 
-For an isolated molecule with charge conditioning, call
-`model.predict(coords, None, types, charge_spin=states)`. Verify
-`model.has_chg_spin_ebd()` first. An omitted state can silently select
-`default_chg_spin`, for example `[0, 1]` for a neutral singlet. Without
-a stored default the pair is required. Check `charge_spin.npy` in each
-`set.*` directory and the `nopbc` marker at the system root. Compare
-explicit conditions with
-`dp test` as in `dp skills read deepmd-data references/molecules.md`.
-When a compressed model folds the condition into tables, use one state
-per call. Group frames by state and restore their original order afterward.
+If `model.has_chg_spin_ebd()` is true, check `model.get_dim_chg_spin()`.
+
+- A positive width accepts a state per frame. For isolated molecules
+  call `model.predict(coords, None, types, charge_spin=states)`. Each
+  frame in the batch can have a different state. Omitting `charge_spin`
+  selects `default_chg_spin`, for example `[0, 1]` for a neutral singlet.
+  Without a stored default the pair is required.
+- A zero width means that the state is built into the tables. If
+  `model.requires_uniform_charge_spin` is true, the `.pt2` package can
+  rebuild them. Group frames by charge and multiplicity, call the model
+  once per group with its pair and restore the original frame order.
+  Omitting `charge_spin` selects the stored default.
+- With fixed tables, select frames matching the stored state. Omit
+  `charge_spin` only in the call to this model. Even a matching explicit
+  state is rejected.
+
+Keep the original `charge_spin.npy` files. To run `dp test` on data that
+include them, use the checkpoint or a `.pt2` able to rebuild the tables.
+The test command groups consecutive frames by state when required. For
+isolated molecules keep `nopbc` at the system root. See
+`dp skills read deepmd-data references/molecules.md`.
 
 ## Request outputs and check a batch
 
@@ -146,8 +158,11 @@ For magnetic forces, Hessians and their units, read
 
 ## Check portable weights
 
-For the single-task water checkpoint, choose an unused destination and
-reuse `coords`, `cells` and `types` from the first-frame block.
+Continue in the Python session from “Predict the first water frame” in
+`dp skills read deepmd-python-inference`. Choose an unused destination.
+For a single-task checkpoint, `serialize_from_file` extracts the model
+definition and weights. `save_dp_model` writes the portable record without
+optimizer or exponential moving average (EMA) state.
 
 ```python
 from deepmd.dpmodel.serialization import save_dp_model
@@ -156,18 +171,20 @@ from deepmd.export.serialization import serialize_from_file
 save_dp_model("water.dp", serialize_from_file("model.ckpt-2.pt"))
 with DeepPot("water.dp") as model:
     assert model.get_type_map() == order
+    print(model.available_outputs)
     value = model.predict(coords[:1], cells[:1], types, output="energy")
 print(value["energy"].item())
 ```
 
-Expect about −29888.07 eV. Use a checkpoint or exported program for
-energy derivatives. For another model, verify the requested fields are
-available and finite before using them.
+Expect about −29888.07 eV. Check `model.available_outputs` before
+requesting derivatives. The NumPy reference rejects explicit derivative
+requests and can return NaN placeholders in the default tuple. Use a
+checkpoint or exported program for derivatives.
 
 ## Control memory and device placement
 
 Reuse an open model across frames and release it with `with` or `close()`.
-Give each concurrent worker its own instance. Select the checkpoint
+Give each concurrent worker its own instance. For PyTorch models, select the
 device explicitly, for example `device="cuda:0"` for the first visible
 GPU, or use the process default set by `DEVICE`. Check
 `dp skills read deepmd-install` for device and library diagnostics.
@@ -178,9 +195,28 @@ one frame. The budget counts atoms across frames. A single frame still
 has to fit. Reduce `DP_TEST_CHUNK_ATOMS` separately for host memory during
 dataset evaluation.
 
-Start with automatic neighbor search. To compare implementations on a
-checkpoint, use `neighbor_graph_method` for full neighborhoods such as
-DPA4C and DPA4.5 (`"cell"`, `"ase"`, `"vesin"`, `"nv"` or `"dense"`).
-For bounded models use `nlist_backend` (`"native"`, `"vesin"` or `"nv"`).
-`"nv"` selects NVALCHEMI. Dense all-pairs searches can exhaust memory.
-Keep the same cutoff, inputs and output request when comparing results.
+## Choose a neighbor search
+
+For a portable NumPy file, use the built-in search or supply an external
+ASE `neighbor_list` for a supported bounded model. Live NumPy models
+and grids always build their own lists.
+
+For `.pt`, `.pte` and `.pt2`, keep the default `"auto"` unless you need a
+specific search. Check
+`model.metadata["bounded_neighbors"]` and pass the corresponding option
+when opening the model. Keep the same cutoff, inputs and output request
+when comparing results.
+
+- Full neighborhoods such as DPA4C and DPA4.5 use `neighbor_graph_method`.
+  Choose `"cell"` for the native host search, `"ase"` for ASE, `"vesin"`,
+  `"nv"` or `"dense"`. Dense all-pairs searches can exhaust memory.
+- Bounded neighborhoods use `nlist_backend`. Choose `"native"`, `"vesin"`
+  or `"nv"`. For bounded spin models and grids, use `"auto"` or `"native"`.
+- Omit external `neighbor_list` objects for grids and full neighborhoods.
+  For other bounded models, use an external ASE list only with `"auto"`
+  or `"native"`.
+
+The `"vesin"` search requires Vesin's PyTorch bindings. The `"nv"` search
+requires NVALCHEMI Toolkit Ops and Warp for the selected device. For
+successive frames, `neighbor_skin` in Å allows supported searches to reuse
+a neighbor list. See `dp skills read deepmd-simulation references/ase.md`.

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import copy
 import dataclasses
 import math
 from abc import (
@@ -37,6 +38,7 @@ from deepmd.dpmodel.binding import (
     set_buffer,
 )
 from deepmd.dpmodel.elements.output_bias import (
+    add_type_bias,
     canonical_bias,
     check_preset_out_bias,
     preset_assigns,
@@ -68,6 +70,10 @@ from deepmd.dpmodel.precision import (
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
 )
+from deepmd.dpmodel.stats.samples import (
+    StatSampler,
+    map_stat_sampler,
+)
 
 
 class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic model"):
@@ -77,12 +83,19 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
     corresponding coordinates and atom types, together with optional frame,
     atomic, or descriptor-specific conditioning inputs.  Concrete subclasses
     may learn a descriptor-plus-fitting map, interpolate a fixed pair table, or
-    combine outputs from existing atomic models.
+    combine outputs from existing atomic models. Compositions report the
+    capabilities of their components for the selected neighborhood.
+
+    The atomic model that fits an output owns the regression cutoff
+    ``rcond``, including for an output shared by a composition. It stores the
+    fitted bias and standard deviation in fitting-output order.
     """
 
     uses_neighbor_slots = False
+    uses_output_scale = False
     _atom_exclude_mask_cls = AtomExcludeMask
     _pair_exclude_mask_cls = PairExcludeMask
+    _stat_keys = ("out_bias", "out_std")
     out_bias: Array
     out_std: Array
 
@@ -97,15 +110,15 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
     def __init__(
         self,
         type_map: list[str],
-        atom_exclude_types: list[int] = [],
-        pair_exclude_types: list[tuple[int, int]] = [],
+        atom_exclude_types: list[int] | None = None,
+        pair_exclude_types: list[tuple[int, int]] | None = None,
         rcond: float | None = None,
         preset_out_bias: dict | None = None,
         data_stat_protect: float = DEFAULT_STAT_PROTECT,
     ) -> None:
         super().__init__()
         self.type_map = type_map
-        self.reinit_atom_exclude(atom_exclude_types)
+        BaseAtomicModel.reinit_atom_exclude(self, atom_exclude_types)
         self.reinit_pair_exclude(pair_exclude_types)
         self.rcond = rcond
         self.preset_out_bias = canonical_bias(preset_out_bias, type_map)
@@ -142,7 +155,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
 
     def get_pair_exclude_types(self) -> list[tuple[int, int]]:
         """Return the excluded atom-type pairs."""
-        return self.pair_exclude_types
+        return [pair[:] for pair in self.pair_exclude_types]
 
     @abstractmethod
     def get_dim_fparam(self) -> int:
@@ -152,13 +165,28 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
     def get_dim_aparam(self) -> int:
         """Return the dimension of the atomic parameters."""
 
-    @abstractmethod
     def get_sel_type(self) -> list[int]:
         """Return the contributing atom types, or an empty list for all types."""
+        if not self.atom_exclude_types:
+            return []
+        return [i for i in range(self.get_ntypes()) if i not in self.atom_exclude_types]
 
-    @abstractmethod
+    def contributing_types(self) -> set[int] | None:
+        """Keep the all-types shorthand distinct from an empty contribution.
+
+        Only ``None`` denotes an unrestricted selection. A set retains explicit
+        type IDs even when it covers every type or contains no types.
+        """
+        selected = self.get_sel_type()
+        if not selected and not self.atom_exclude_types:
+            return None
+        return set(selected or range(self.get_ntypes())).difference(
+            self.atom_exclude_types
+        )
+
     def is_aparam_nall(self) -> bool:
-        """Whether atomic parameters include halo sites."""
+        """Whether atomic parameters include halo sites in addition to owned atoms."""
+        return False
 
     @abstractmethod
     def mixed_types(self) -> bool:
@@ -187,7 +215,6 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
     ) -> dict[str, Array]:
         """Compute raw atomic outputs on the flat graph node axis."""
 
-    @abstractmethod
     def forward_atomic(
         self,
         extended_coord: Array,
@@ -199,7 +226,11 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
     ) -> dict[str, Array]:
-        """Compute raw outputs from preselected neighbor rows."""
+        """Compute raw outputs from preselected neighbor rows when supported."""
+        raise NotImplementedError(
+            f"{type(self).__name__} requires a NeighborGraph. "
+            "Use forward_common_atomic_graph for atomic predictions."
+        )
 
     def make_atom_mask(self, atype: Array) -> Array:
         """Identify real atoms, excluding negative-type padding sites."""
@@ -273,23 +304,15 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         return observed
 
     def init_out_stat(self, *, uses_output_statistics: bool = True) -> None:
-        """Allocate the output tables and declare whether they calibrate predictions."""
-        ntypes = self.get_ntypes()
+        """Allocate padded tables in the order declared by the fitting head."""
         self.uses_output_statistics = uses_output_statistics
-        self.bias_keys: list[str] = list(self.fitting_output_def().keys())
+        outputs = self.fitting_output_def()
+        self.bias_keys = list(outputs)
         self._check_output_bias(self.preset_out_bias)
-        self.max_out_size = max(
-            [self.atomic_output_def()[kk].size for kk in self.bias_keys]
-        )
-        self.n_out = len(self.bias_keys)
-        out_bias_data = np.zeros(
-            [self.n_out, ntypes, self.max_out_size], dtype=GLOBAL_NP_FLOAT_PRECISION
-        )
-        out_std_data = np.ones(
-            [self.n_out, ntypes, self.max_out_size], dtype=GLOBAL_NP_FLOAT_PRECISION
-        )
-        set_buffer(self, "out_bias", out_bias_data)
-        set_buffer(self, "out_std", out_std_data)
+        width = max(field.size for field in outputs.values())
+        shape = (len(outputs), self.get_ntypes(), width)
+        set_buffer(self, "out_bias", np.zeros(shape, dtype=GLOBAL_NP_FLOAT_PRECISION))
+        set_buffer(self, "out_std", np.ones(shape, dtype=GLOBAL_NP_FLOAT_PRECISION))
 
     def _check_output_bias(
         self, preset: dict | None, distinguish_types: bool | None = None
@@ -312,25 +335,21 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         set_buffer(self, "out_bias", out_bias)
 
     def __setitem__(self, key: str, value: Array) -> None:
-        if key not in ("out_bias", "out_std"):
+        if key not in self._stat_keys:
             raise KeyError(key)
         set_buffer(self, key, value)
 
     def __getitem__(self, key: str) -> Array:
-        if key in ["out_bias"]:
-            return self.out_bias
-        elif key in ["out_std"]:
-            return self.out_std
-        else:
+        if key not in self._stat_keys:
             raise KeyError(key)
+        return getattr(self, key)
 
     def get_type_map(self) -> list[str]:
         """Get the type map."""
         return self.type_map
 
     def fold_vacuum_reference(self) -> None:
-        """Fold the vacuum reference into the fitting bias; nothing to fold without a fitting network."""
-        return
+        """Fold isolated reference contributions into the fitting bias if present."""
 
     def compression_feature_error(self) -> str | None:
         """Return the first feature requirement that compression cannot satisfy."""
@@ -365,29 +384,18 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         """
         return False
 
+    def can_use_full_neighbors(self) -> bool:
+        """Whether the selected graph accepts the complete mixed neighborhood."""
+        return self.mixed_types() and self.uses_graph_lower()
+
     def supports_graph_lower(self) -> bool:
         """Whether the model can use a full graph before neighbor selection."""
         return self.uses_graph_lower()
 
     def fused_decomposition(self) -> "tuple[Any, Any] | None":
-        """Returns the parts a fused energy-force pipeline evaluates, if any.
+        """Return the additive pair ``(learned, pair_potential)`` or None.
 
-        Such a pipeline computes one descriptor-fitting atomic model and,
-        inside the same edge scan, one analytical pair potential. A model that
-        is exactly their plain sum answers with ``(learned, pair_potential)``,
-        either entry ``None`` when absent; every other model answers ``None``
-        (the concrete default) and keeps the autograd lower.
-
-        Generic capability in the sense of :meth:`uses_graph_lower`: the model
-        layer asks instead of reaching into the atomic model for a descriptor,
-        so the answer stays correct for compositions.
-
-        Returns
-        -------
-        tuple[Any, Any] or None
-            The learned descriptor-fitting atomic model and the analytical
-            pair potential, either ``None`` when absent, or ``None`` for a
-            model that is not such a sum.
+        Either component of a supported sum may be absent.
         """
         return None
 
@@ -396,35 +404,21 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         """Whether an intensive term consumes the physical frame size."""
         return False
 
-    def has_long_range(self) -> bool:
-        """Whether the atomic energy carries a long-range module beside a fitting.
+    @property
+    def neutral_requires_global_count(self) -> bool:
+        """Whether neutral frames need the global count for normalization."""
+        return False
 
-        Generic capability (concrete default ``False``): a model wrapping the
-        atomic model asks it whether the energy holds a long-range interaction,
-        e.g. before combining it with a scheme defined for a learned local
-        energy alone.
-        """
+    def has_long_range(self) -> bool:
+        """Whether the atomic energy includes long-range interactions."""
         return False
 
     def required_topologies(self) -> tuple[str, ...]:
-        """Names of the topologies the graph forward reads beside the neighbor graph.
-
-        Generic capability (concrete default: none) in the sense of
-        :meth:`uses_graph_lower`: a long-range module, whose interaction has no
-        cutoff, declares the topology it is evaluated on (see
-        :func:`~deepmd.dpmodel.neighbor.graph.build_topologies`), and
-        every caller of the graph forward builds what is declared.
-        """
+        """Return the names of topologies needed in addition to the neighbor graph."""
         return ()
 
     def topology_params(self) -> dict[str, dict[str, Any]]:
-        """The build parameters of the topologies of :meth:`required_topologies`.
-
-        Generic capability (concrete default: none) in the sense of
-        :meth:`required_topologies`: a module whose topology depends on its
-        own state, such as the wave-number cutoff of a periodic long-range
-        module, which follows its kernel, gives it here, by topology name.
-        """
+        """Return topology parameters by name, using the current interaction kernel."""
         return {}
 
     def _check_long_range_geometry(self) -> None:
@@ -476,54 +470,19 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         )
 
     def supports_native_spin(self) -> bool:
-        """Returns whether this atomic model consumes a per-atom spin input.
-
-        Generic capability (concrete default ``False``), the twin of
-        :meth:`uses_graph_lower`: the model layer asks the atomic model
-        directly instead of reaching into it for a descriptor, so the answer
-        stays correct for architectures with no descriptor at all (analytical
-        terms) and for compositions.
-        """
+        """Whether this model consumes a spin vector per atom."""
         return False
 
     def observe_contacts(self, graph: Any, atype: Array) -> None:
-        """Record the pair separations of a training graph.
-
-        Generic capability (concrete default: nothing to record). A model
-        whose learned part clamps the separations it reads below its data
-        edges records them here, before the batch is evaluated, so that a
-        batch is read with the edges that include its own contacts.
-
-        Parameters
-        ----------
-        graph
-            Neighbor graph of the training batch.
-        atype
-            Flat types of its nodes with shape (N,).
-        """
+        """Record the batch's pair distances before evaluating the contact clamp."""
 
     def has_message_passing_across_ranks(self) -> bool:
-        """Whether multi-rank inference needs a cross-rank ghost exchange.
-
-        Generic capability (concrete default ``False``): the export layer
-        consults it instead of reaching for a descriptor, so the answer
-        stays correct for descriptor-less models and compositions.
-        """
+        """Whether multi-rank inference needs a cross-rank halo exchange."""
         return False
 
     def supports_edge_parallel(self) -> bool:
-        """Whether this atomic model can run under MPI domain decomposition.
-
-        Default ``True``; a model folding state no single rank observes
-        overrides to False.
-        """
+        """Whether this model can run under MPI domain decomposition."""
         return True
-
-    def uses_compact_edge_pairs(self) -> bool:
-        """Whether the graph lower emits compact ``center_edge_pairs``
-        (drives the torch>=2.6 unbacked-SymInt export guard).
-        """
-        return False
 
     def check_graph_selection(self, graph: NeighborGraph) -> None:
         """Validate the selection against the physical model before using edges."""
@@ -606,8 +565,9 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
 
     def reinit_atom_exclude(
         self,
-        exclude_types: list[int] = [],
+        exclude_types: list[int] | None = None,
     ) -> None:
+        exclude_types = list(exclude_types or ())
         self.atom_exclude_types = exclude_types
         if not exclude_types:
             self.atom_excl = None
@@ -620,8 +580,9 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
 
     def reinit_pair_exclude(
         self,
-        exclude_types: list[tuple[int, int]] = [],
+        exclude_types: list[tuple[int, int]] | None = None,
     ) -> None:
+        exclude_types = [pair[:] for pair in exclude_types or ()]
         self.pair_exclude_types = exclude_types
         if not exclude_types:
             self.pair_excl = None
@@ -634,31 +595,54 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
 
     def atomic_output_def(self) -> FittingOutputDef:
         """Attach the validity mask on the same axis as the fitted outputs."""
-        outputs = self.fitting_output_def().get_data()
+        outputs = self.fitting_output_def()
         return FittingOutputDef([*outputs.values(), do_mask(outputs)["mask"]])
+
+    def validate_type_map(self, type_map: list[str]) -> None:
+        """Check the target element set before a composition modifies any child."""
+        if not type_map:
+            raise ValueError("An atomic model requires at least one type.")
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
     ) -> None:
-        """Change the type related params to new ones, according to `type_map` and the original one in the model.
-        If there are new types in `type_map`, statistics will be updated accordingly to `model_with_new_type_stat` for these new types.
+        """Reorder exclusions and output statistics by element.
+
+        A shared calibration applies to every element. For element-specific
+        statistics, unseen rows inherit the target calibration when supplied
+        and otherwise start with zero bias and unit standard deviation.
         """
         remap_index, has_new_type = get_index_between_two_maps(self.type_map, type_map)
-        self.type_map = type_map
-        self.reinit_atom_exclude(
-            map_atom_exclude_types(self.atom_exclude_types, remap_index)
+        self.type_map = list(type_map)
+        # Each component remaps its own exclusions from its original type order.
+        BaseAtomicModel.reinit_atom_exclude(
+            self, map_atom_exclude_types(self.atom_exclude_types, remap_index)
         )
         self.reinit_pair_exclude(
             map_pair_exclude_types(self.pair_exclude_types, remap_index)
         )
         self.preset_out_bias = remap_preset_out_bias(self.preset_out_bias, remap_index)
         bias, std = self.out_bias, self.out_std
-        if has_new_type:
+        if not self.get_compute_stats_distinguish_types():
+            remap_index = [0] * len(type_map)
+        elif has_new_type:
             xp = array_api_compat.array_namespace(bias)
-            extend_shape = (bias.shape[0], len(type_map), *bias.shape[2:])
+            shape = (bias.shape[0], len(type_map), *bias.shape[2:])
             device = array_api_compat.device(bias)
-            extend_bias = xp.zeros(extend_shape, dtype=bias.dtype, device=device)
-            extend_std = xp.ones(extend_shape, dtype=std.dtype, device=device)
+            target = model_with_new_type_stat
+            if (
+                target is not None
+                and target.get_type_map() == type_map
+                and target.bias_keys == self.bias_keys
+                and target.out_bias.shape == shape
+            ):
+                extend_bias = xp.asarray(
+                    target.out_bias, dtype=bias.dtype, device=device
+                )
+                extend_std = xp.asarray(target.out_std, dtype=std.dtype, device=device)
+            else:
+                extend_bias = xp.zeros(shape, dtype=bias.dtype, device=device)
+                extend_std = xp.ones(shape, dtype=std.dtype, device=device)
             bias = xp.concat([bias, extend_bias], axis=1)
             std = xp.concat([std, extend_std], axis=1)
         set_buffer(self, "out_bias", bias[:, remap_index, :])
@@ -765,8 +749,10 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
     def bind_frame_counts(self, graph: NeighborGraph, atype: Array) -> NeighborGraph:
         """Resolve intensive counts before clamping virtual types on the outer graph.
 
-        A positive global count takes precedence. Prefix differences count
-        real rows inside each owned interval, excluding padding and halos.
+        A positive global count takes precedence. Otherwise the denominator
+        counts nonnegative types on the owned interval, excluding padding
+        and halos. A frame with no owned atoms contributes zero. Output
+        exclusions do not change the population of the physical frame.
         """
         if not self.requires_global_count:
             return graph
@@ -822,45 +808,34 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
 
         The graph builder records model-level pair exclusions in
         ``graph.edge_mask``. Each descriptor applies its own exclusions.
-        Ownership, padding and atom exclusions define which nodes contribute
-        to the physical outputs and any long-range interactions.
+        N counts all graph nodes, including halo nodes when present. Only real,
+        owned, non-excluded nodes contribute to the physical outputs.
 
         Parameters
         ----------
         graph
-            neighbor graph for the local atoms (ghost-free)
+            Neighbor graph of the batch.
         atype
-            flat local atom types. N
+            Node types with shape (N,). Negative types denote padding.
         fparam
-            frame parameter. nf x ndf
+            Frame parameters with shape (nf, ndf).
         aparam
-            atomic parameter. N x nda
+            Atomic parameters with shape (N, nda).
         charge_spin
-            frame-level charge/spin conditioning, forwarded unchanged to
-            :meth:`forward_atomic_graph`, which only passes it on to the
-            descriptor's ``call_graph`` for descriptors that declare
-            ``supports_charge_spin``.
+            Charge and spin multiplicity per frame.
         spin
-            flat (N, 3) per-node spin, forwarded unchanged to
-            :meth:`forward_atomic_graph` (and, from there, the descriptor's
-            ``call_graph``); None for spin-less models.
+            Spin vectors with shape (N, 3).
         comm_dict
-            MPI communication metadata forwarded to :meth:`forward_atomic_graph`
-            (and, from there, the descriptor's ``call_graph``). ``None`` for
-            non-parallel inference (default).
+            Communication metadata for parallel inference.
         topologies
-            the topologies of :meth:`required_topologies` by name, built on the
-            node axis of ``graph``; ``None`` when none is required.
+            Additional topologies indexed by :meth:`required_topologies`.
         node_mask
-            flat mask of the nodes an enclosing model counts (real, owned and
-            not excluded there), combined with this model's own; ``None``
-            imposes nothing further.
+            Optional mask of nodes counted by an enclosing model.
 
         Returns
         -------
-        result_dict
-            the result dict on the flat node axis, defined by the `FittingOutputDef`.
-
+        dict
+            Calibrated atomic outputs and their validity mask on the node axis.
         """
         graph, atype_clamped, output_mask = self._prepare_graph_inputs(
             graph, atype, node_mask
@@ -889,43 +864,16 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         *,
         output: str = "all",
     ) -> dict[str, Array]:
-        """Embeddings on the flat node axis, from a forward without derivatives.
+        """Return embeddings on the graph of :meth:`forward_common_atomic_graph`.
 
-        The embedding analogue of :meth:`forward_common_atomic_graph`: the
-        same masks select the counted nodes, and
-        :meth:`forward_embedding_graph` evaluates the embeddings. The per-node
-        embeddings of a virtual atom (type < 0) read zero, while an excluded
-        atom keeps them and is left out of the structural feature only.
+        Choose ``descriptor`` for node features with shape (N, d) or
+        ``atomic_feature`` for the last hidden fitting activation with shape
+        (N, h). Where supported, ``all`` returns both fields and
+        ``structural_feature``, the per-frame sum of atomic features over
+        counted nodes with shape (nf, h).
 
-        Parameters
-        ----------
-        graph
-            neighbor graph for the local atoms (ghost-free)
-        atype
-            flat local atom types. N
-        fparam
-            frame parameter. nf x ndf
-        aparam
-            atomic parameter. N x nda
-        charge_spin
-            frame-level charge/spin conditioning, forwarded to the descriptor
-            as on :meth:`forward_common_atomic_graph`.
-        node_mask
-            flat mask of the nodes an enclosing model counts (real, owned and
-            not excluded there), combined with this model's own; ``None``
-            imposes nothing further.
-        output
-            The node descriptor, the last hidden fitting activation
-            (``"atomic_feature"``), or ``"all"`` including their frame sum.
-
-        Returns
-        -------
-        dict[str, Array]
-            ``descriptor`` with shape (N, d); ``atomic_feature``, the
-            activation after the last hidden layer of the fitting network,
-            with shape (N, h); and ``structural_feature``, the sum of
-            ``atomic_feature`` over the counted nodes of every frame, with
-            shape (nf, h).
+        Virtual atoms have zero node features. Excluded atoms retain their
+        features but do not contribute to the frame sum.
         """
         graph, atype_clamped, output_mask = self._prepare_graph_inputs(
             graph, atype, node_mask
@@ -967,118 +915,34 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         *,
         output: str = "all",
     ) -> dict[str, Array]:
-        """Evaluate the embeddings of :meth:`forward_common_embedding_graph`.
-
-        Only an atomic model with a learned descriptor and fitting network has
-        embeddings; such a model overrides this method.
-
-        Parameters
-        ----------
-        graph
-            neighbor graph for the local atoms (ghost-free)
-        atype
-            flat local atom types, clamped to valid types. N
-        node_mask
-            flat mask of the counted nodes, over which the structural feature
-            sums. N
-        fparam
-            frame parameter. nf x ndf
-        aparam
-            atomic parameter. N x nda
-        charge_spin
-            frame-level charge/spin conditioning.
-        output
-            The node descriptor, the last hidden fitting activation
-            (``"atomic_feature"``), or ``"all"`` including their frame sum.
-
-        Returns
-        -------
-        dict[str, Array]
-            The embeddings of :meth:`forward_common_embedding_graph`.
-
-        Raises
-        ------
-        NotImplementedError
-            For an atomic model without a learned descriptor and fitting
-            network.
-        """
+        """Evaluate the requested embeddings on nodes with valid type indices."""
         raise NotImplementedError(
-            f"{type(self).__name__} has no learned descriptor and fitting "
-            "network, so it provides no embedding."
+            f"{type(self).__name__} has no learned descriptor and fitting network."
         )
 
     def _assert_nlist_pair_excluded(self, nlist: Array, extended_atype: Array) -> None:
-        """Check that the neighbor list omits all excluded type pairs.
-
-        The builder applies model-level ``pair_exclude_types`` once. A caller
-        that bypasses the builder may otherwise include forbidden pairs.
-        This data-dependent check runs only on NumPy inputs, outside traced
-        and compiled programs.
-
-        Parameters
-        ----------
-        nlist
-            neighbor list, shape: nf x nloc x nsel; ``-1`` marks empty slots.
-        extended_atype
-            extended atom types, shape: nf x nall.
-
-        Raises
-        ------
-        AssertionError
-            if a real (``>= 0``) neighbour carries an excluded type pair, i.e.
-            the build seam was skipped. Only when ``self.pair_excl`` is set and
-            ``nlist`` is a numpy array.
-        """
+        """Verify pair exclusions on NumPy neighbor lists outside traced programs."""
         if self.pair_excl is None or not array_api_compat.is_numpy_array(nlist):
             return
-        xp = array_api_compat.array_namespace(nlist)
-        # keep == 0 marks an excluded type pair; a pre-excluded nlist has already
-        # set those neighbours to -1, so any *real* (>= 0) neighbour with keep==0
-        # is a leak (the build seam was skipped).
         keep = self.pair_excl(nlist, extended_atype)
-        leaked = xp.astype(nlist != -1, xp.bool) & (keep == 0)
-        if bool(xp.any(leaked)):
-            n_leak = int(xp.sum(xp.astype(leaked, xp.int64)))
+        excluded = np.count_nonzero((nlist != -1) & (keep == 0))
+        if excluded:
             raise AssertionError(
-                f"forward_common_atomic received a nlist that is NOT "
-                f"pair-excluded: {n_leak} excluded-type neighbour(s) still "
-                "present. Apply pair_exclude_types when building the neighbor list."
+                f"Found {excluded} excluded entries in the neighbor list. "
+                "Apply pair_exclude_types when building the list."
             )
 
     def _assert_graph_pair_excluded(self, graph: NeighborGraph, atype: Array) -> None:
-        """Fail-safe graph analogue of :meth:`_assert_nlist_pair_excluded`.
-
-        A pre-excluded graph has ``edge_mask == False`` on every excluded edge,
-        so any *active* edge whose type pair is excluded is a leak. Eager
-        (numpy) only, for the same reasons.
-
-        Parameters
-        ----------
-        graph
-            neighbor graph reaching the graph seam; only ``edge_mask`` and
-            ``edge_index`` are inspected.
-        atype
-            flat local node types, shape: N (clamped ``>= 0``).
-
-        Raises
-        ------
-        AssertionError
-            if an active edge (``edge_mask`` True) carries an excluded type
-            pair. Only when ``self.pair_excl`` is set and ``graph.edge_mask``
-            is a numpy array.
-        """
+        """Verify that no active edge of a NumPy graph has an excluded type pair."""
         if self.pair_excl is None or not array_api_compat.is_numpy_array(
             graph.edge_mask
         ):
             return
-        xp = array_api_compat.array_namespace(graph.edge_mask)
         keep = self.pair_excl.build_edge_exclude_mask(graph.edge_index, atype)
-        leaked = xp.astype(graph.edge_mask, xp.bool) & (keep == 0)
-        if bool(xp.any(leaked)):
-            n_leak = int(xp.sum(xp.astype(leaked, xp.int64)))
+        excluded = np.count_nonzero(graph.edge_mask.astype(bool) & (keep == 0))
+        if excluded:
             raise AssertionError(
-                f"forward_common_atomic_graph received a graph that is NOT "
-                f"pair-excluded: {n_leak} excluded-type edge(s) still active. "
+                f"Found {excluded} active excluded edges. "
                 "Apply pair_exclude_types when building the graph."
             )
 
@@ -1109,8 +973,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         lead = atom_mask.shape
         for kk in ret_dict.keys():
             out = ret_dict[kk]
-            # explicit trailing product (NOT -1): a zero-atom forward (nloc==0)
-            # has size 0, and numpy cannot infer -1 for a size-0 array.
+            # An explicit width keeps the reshape defined on empty domains.
             trail = math.prod(out.shape[len(lead) :])
             flat = xp.reshape(out, (*lead, trail))
             flat = xp.where(atom_mask[..., None], flat, xp.zeros_like(flat))
@@ -1130,7 +993,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         return False
 
     def get_compute_stats_distinguish_types(self) -> bool:
-        """Get whether the fitting net computes stats which are not distinguished between different types of atoms."""
+        """Whether output statistics are computed separately for each atom type."""
         return True
 
     def compute_fitting_input_stats(
@@ -1140,26 +1003,31 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
 
     def compute_or_load_stat(
         self,
-        sampled_func: Callable[[], list[dict]],
+        sampled_func: Callable[[], list[dict]] | list[dict],
         stat_file_path: DPPath | None = None,
         compute_or_load_out_stat: bool = True,
         preset_observed_type: list[str] | None = None,
     ) -> None:
-        """Compute or load the statistics parameters of the model,
-        such as mean and standard deviation of descriptors or the energy bias of the fitting net.
+        """Use one sample and type order for input and output statistics.
 
-        Parameters
-        ----------
-        sampled_func
-            The lazy sampled function to get data frames from different data systems.
-        stat_file_path
-            The path to the stat file.
-        compute_or_load_out_stat : bool
-            Whether to compute the output statistics.
-            If False, it will only compute the input statistics
-            (e.g. mean and standard deviation of descriptors).
+        A composition calibrates the combined output. Each component computes
+        its own input statistics under its own type map and pair exclusions.
         """
-        raise NotImplementedError
+        sampler = self.prepare_stat_sampler(sampled_func)
+        path = (
+            None if stat_file_path is None else stat_file_path / " ".join(self.type_map)
+        )
+        observed = self._collect_and_set_observed_type(
+            sampler, path, preset_observed_type, compute_or_load_out_stat
+        )
+        self._compute_input_stats(sampler, root=stat_file_path, path=path)
+        if compute_or_load_out_stat:
+            self.compute_or_load_out_stat(sampler, path, data_types=observed)
+
+    def _compute_input_stats(
+        self, sampler: StatSampler, *, root: DPPath | None, path: DPPath | None
+    ) -> None:
+        """Calibrate model inputs. Fixed pair tables have no input statistics."""
 
     def compute_or_load_out_stat(
         self,
@@ -1168,23 +1036,11 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         *,
         data_types: list[str] | None = None,
     ) -> None:
-        """
-        Compute the output statistics (e.g. energy bias) for the fitting net from packed data.
+        """Fit or load output statistics as in :meth:`change_out_bias`.
 
-        Parameters
-        ----------
-        merged : Union[Callable[[], list[dict]], list[dict]]
-            - list[dict]: A list of data samples from various data systems.
-                Each element, `merged[i]`, is a data dictionary containing `keys`: `np.ndarray`
-                originating from the `i`-th data system.
-            - Callable[[], list[dict]]: A lazy function that returns data samples in the above format
-                only when needed. Since the sampling process can be slow and memory-intensive,
-                the lazy function helps by only sampling once.
-        stat_file_path : Optional[DPPath]
-            The path to the stat file.
-        data_types
-            Elements measured for this sample. If omitted, a preset is checked
-            against the elements of ``merged`` itself.
+        The sample contains a dictionary per system. An optional sampler
+        defers reading until required. ``data_types`` supplies the observed
+        elements for validating assigned presets.
         """
         self.change_out_bias(
             merged,
@@ -1193,31 +1049,18 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             observed_type=data_types,
         )
 
-    def _make_wrapped_sampler(
+    def prepare_stat_sampler(
         self,
-        sampled_func: Callable[[], list[dict]],
-    ) -> Callable[[], list[dict]]:
-        """Wrap the sampled function with exclusion types and default fparam.
+        sampled_func: Callable[[], list[dict]] | list[dict],
+        target: "BaseAtomicModel | None" = None,
+    ) -> StatSampler:
+        """Prepare cached samples for this model or a component of a composition.
 
-        The returned callable is cached so that the sampling (which may be
-        expensive) is performed at most once.
-
-        Parameters
-        ----------
-        sampled_func
-            The lazy sampled function to get data frames from different data
-            systems.
-
-        Returns
-        -------
-        Callable[[], list[dict]]
-            A cached wrapper around *sampled_func* that additionally sets
-            ``pair_exclude_types``, ``atom_exclude_types`` and default
-            ``fparam`` on every sample dict when applicable.
+        Each level adds its exclusions and default frame parameters in its
+        own type order. Child transformations leave sibling samples intact.
         """
-        from deepmd.dpmodel.stats.samples import (
-            map_stat_sampler,
-        )
+        if target is not None and target is not self:
+            raise ValueError("The requested component is not part of this model.")
 
         def prepare(sample: dict) -> dict:
             # Child samplers inherit the composition's exclusions. Keep the
@@ -1254,28 +1097,24 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         *,
         atomic_forward: Callable[..., dict[str, Array]] | None = None,
     ) -> None:
-        """Change the output bias according to the input data and the pretrained model.
+        """Fit output biases from labels or residuals, retaining assigned presets.
 
         Parameters
         ----------
-        sample_merged : Union[Callable[[], list[dict]], list[dict]]
-            - list[dict]: A list of data samples from various data systems.
-                Each element, `merged[i]`, is a data dictionary containing `keys`: `np.ndarray`
-                originating from the `i`-th data system.
-            - Callable[[], list[dict]]: A lazy function that returns data samples in the above format
-                only when needed. Since the sampling process can be slow and memory-intensive,
-                the lazy function helps by only sampling once.
-        bias_adjust_mode : str
-            The mode for changing output bias : ['change-by-statistic', 'set-by-statistic']
-            'change-by-statistic' : perform predictions on labels of target dataset,
-                    and do least square on the errors to obtain the target shift as bias.
-            'set-by-statistic' : directly use the statistic output bias in the target dataset.
-            An output assigned in `preset_out_bias` is fixed by the preset in both modes:
-            every element in the data must be assigned, the assigned types take the
-            preset value, and the types absent from the data keep zero
-            ('set-by-statistic') or their stored bias ('change-by-statistic'); no
-            statistics are computed, read or written for such an output, whose
-            output std keeps its stored value.
+        sample_merged
+            One sample dictionary per system, or a function returning that
+            list. :meth:`prepare_stat_sampler` caches the first sample.
+        bias_adjust_mode
+            ``set-by-statistic`` fits labels. ``change-by-statistic`` fits
+            prediction residuals and adds the resulting shifts to the stored
+            bias. For models whose output calibration scales predictions by
+            ``out_std``, constant targets receive a unit scale on initial
+            calibration. Residual fitting preserves the learned scale.
+            An assigned output
+            must specify all observed elements and skips regression and
+            caching. Unassigned elements of that output start at zero in the
+            first mode and retain their values in the second. Its stored
+            standard deviation is unchanged.
         preset_out_bias : dict, optional
             An explicit downstream preset. Assigned outputs use this bias and
             skip fitting; other outputs fit residuals against the stored bias.
@@ -1297,9 +1136,15 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             collect_observed_types,
             compute_output_stats,
         )
+        from deepmd.dpmodel.stats.output import (
+            output_scale,
+        )
 
         if bias_adjust_mode not in ("change-by-statistic", "set-by-statistic"):
-            raise RuntimeError("Unknown bias_adjust_mode mode: " + bias_adjust_mode)
+            raise RuntimeError(
+                "Expected bias_adjust_mode 'set-by-statistic' or "
+                f"'change-by-statistic', got {bias_adjust_mode!r}."
+            )
         change = bias_adjust_mode == "change-by-statistic"
         preset = (
             canonical_bias(preset_out_bias, self.type_map)
@@ -1311,6 +1156,8 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         if not self.uses_output_statistics:
             return
         sampled = sample_merged
+        outputs = self.fitting_output_def()
+        sizes = [outputs[key].size for key in self.bias_keys]
         # A per-call override must not propagate a corrupt checkpoint baseline.
         if change and preset_out_bias is not None and self.preset_out_bias:
             recovered = recover_nonfinite_preset_bias(
@@ -1318,22 +1165,25 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
                 self.type_map,
                 to_numpy_array(self.out_bias),
                 self.bias_keys,
-                [self.atomic_output_def()[kk].size for kk in self.bias_keys],
+                sizes,
             )
             self._store_out_stat(recovered)
         # === Step 1. Outputs fixed by the preset ===
         fitted_keys = self.bias_keys
         if preset:
             if observed_type is None:
-                sampled = sample_merged() if callable(sample_merged) else sample_merged
-                observed_type = collect_observed_types(sampled, self.type_map)
+                # Preserve label declarations when fitting the remaining outputs.
+                if callable(sampled) and not isinstance(sampled, StatSampler):
+                    sampled = StatSampler(sampled)
+                rows = sampled() if callable(sampled) else sampled
+                observed_type = collect_observed_types(rows, self.type_map)
             rows = preset_out_bias_rows(
                 preset,
                 self.type_map,
                 observed_type,
                 to_numpy_array(self.out_bias),
                 self.bias_keys,
-                [self.atomic_output_def()[kk].size for kk in self.bias_keys],
+                sizes,
                 keep_unassigned=change,
                 excluded_types=self.atom_exclude_types,
             )
@@ -1360,7 +1210,17 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             intensive=self.get_intensive(),
             atom_exclude_types=self.atom_exclude_types,
         )
-        self._store_out_stat(out_bias, out_std, add=change)
+        scales = out_std
+        if self.uses_output_scale:
+            scales = (
+                None
+                if change
+                else {
+                    key: output_scale(out_std[key], bias)
+                    for key, bias in out_bias.items()
+                }
+            )
+        self._store_out_stat(out_bias, scales, add=change)
 
     def _store_out_stat(
         self,
@@ -1370,19 +1230,22 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
     ) -> None:
         """Store the output bias, and the output std when given, into the model."""
         ntypes = self.get_ntypes()
-        out_bias_data = np.array(to_numpy_array(self.out_bias))
-        out_std_data = np.array(to_numpy_array(self.out_std))
-        for kk in out_bias.keys():
-            idx = self._get_bias_index(kk)
-            size = self._varsize(self.atomic_output_def()[kk].shape)
-            if not add:
-                out_bias_data[idx, :, :size] = out_bias[kk].reshape(ntypes, size)
+        outputs = self.fitting_output_def()
+        bias = np.array(to_numpy_array(self.out_bias))
+        std = np.array(to_numpy_array(self.out_std)) if out_std is not None else None
+        for key, values in out_bias.items():
+            index = self.bias_keys.index(key)
+            size = outputs[key].size
+            row = bias[index, :, :size]
+            if add:
+                row += values.reshape(ntypes, size)
             else:
-                out_bias_data[idx, :, :size] += out_bias[kk].reshape(ntypes, size)
-            if out_std is not None:
-                out_std_data[idx, :, :size] = out_std[kk].reshape(ntypes, size)
-        set_buffer(self, "out_bias", out_bias_data)
-        set_buffer(self, "out_std", out_std_data)
+                row[...] = values.reshape(ntypes, size)
+            if std is not None and out_std is not None:
+                std[index, :, :size] = out_std[key].reshape(ntypes, size)
+        set_buffer(self, "out_bias", bias)
+        if std is not None:
+            set_buffer(self, "out_std", std)
 
     def _predict_for_bias(
         self,
@@ -1400,7 +1263,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         # The enclosing model owns both the selection limit and the ordering
         # after exclusions. Direct atomic calls retain holes in the given rows.
         full_graph = (
-            self.uses_graph_lower()
+            self.can_use_full_neighbors()
             if bounded_neighbors is None
             else not bounded_neighbors
         )
@@ -1415,7 +1278,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             coord,
             atype,
             box,
-            method="dense" if full_graph else None,
+            bounded_neighbors=not full_graph,
             preserve_holes=True if bounded_neighbors is None else None,
         )
         atom_params, moments, topologies = prepare_graph_fields(
@@ -1431,7 +1294,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             topologies=topologies,
         )
         return restore_model_output(
-            result, self.atomic_output_def().get_data(), index, nframes, nloc
+            result, self.atomic_output_def(), index, nframes, nloc
         )
 
     def _get_forward_wrapper_func(
@@ -1471,11 +1334,11 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
 
     def serialize(self) -> dict:
         return {
-            "type_map": self.type_map,
-            "atom_exclude_types": self.atom_exclude_types,
-            "pair_exclude_types": self.pair_exclude_types,
+            "type_map": list(self.type_map),
+            "atom_exclude_types": self.atom_exclude_types.copy(),
+            "pair_exclude_types": self.get_pair_exclude_types(),
             "rcond": self.rcond,
-            "preset_out_bias": self.preset_out_bias,
+            "preset_out_bias": copy.deepcopy(self.preset_out_bias),
             "@variables": {
                 "out_bias": to_numpy_array(self.out_bias),
                 "out_std": to_numpy_array(self.out_std),
@@ -1495,66 +1358,28 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
             obj[name] = value
         return obj
 
+    @property
+    def output_calibration(
+        self,
+    ) -> Callable[[Array, Array, Array, Array], Array] | None:
+        """Return the transformation from raw predictions to physical units."""
+        return add_type_bias
+
     def apply_out_stat(
         self,
         ret: dict[str, Array],
         atype: Array,
     ) -> dict[str, Array]:
-        """Apply the stat to each atomic output.
-        The developer may override the method to define how the bias is applied
-        to the atomic output of the model.
-
-        Parameters
-        ----------
-        ret
-            The returned dict by the forward_atomic method
-        atype
-            The atom types. nf x nloc
-
-        """
-        if not self.uses_output_statistics:
+        """Calibrate rectangular or flat predictions before applying the node mask."""
+        calibrate = self.output_calibration
+        if not self.uses_output_statistics or calibrate is None:
             return ret
-        out_bias, _ = self._fetch_out_stat(self.bias_keys)
-        for kk in self.bias_keys:
-            # nf x nloc x odims, out_bias: ntypes x odims
-            ret[kk] = ret[kk] + out_bias[kk][atype]
-        return ret
-
-    def _varsize(
-        self,
-        shape: list[int],
-    ) -> int:
-        output_size = 1
-        len_shape = len(shape)
-        for i in range(len_shape):
-            output_size *= shape[i]
-        return output_size
-
-    def _get_bias_index(
-        self,
-        kk: str,
-    ) -> int:
-        res: list[int] = []
-        for i, e in enumerate(self.bias_keys):
-            if e == kk:
-                res.append(i)
-        assert len(res) == 1
-        return res[0]
-
-    def _fetch_out_stat(
-        self,
-        keys: list[str],
-    ) -> tuple[dict[str, Array], dict[str, Array]]:
-        ret_bias = {}
-        ret_std = {}
+        outputs = self.fitting_output_def()
         ntypes = self.get_ntypes()
-        for kk in keys:
-            idx = self._get_bias_index(kk)
-            isize = self._varsize(self.atomic_output_def()[kk].shape)
-            ret_bias[kk] = self.out_bias[idx, :, :isize].reshape(
-                [ntypes] + list(self.atomic_output_def()[kk].shape)  # noqa: RUF005
-            )
-            ret_std[kk] = self.out_std[idx, :, :isize].reshape(
-                [ntypes] + list(self.atomic_output_def()[kk].shape)  # noqa: RUF005
-            )
-        return ret_bias, ret_std
+        for index, key in enumerate(self.bias_keys):
+            field = outputs[key]
+            shape = (ntypes, *field.shape)
+            bias = self.out_bias[index, :, : field.size].reshape(shape)
+            std = self.out_std[index, :, : field.size].reshape(shape)
+            ret[key] = calibrate(ret[key], atype, bias, std)
+        return ret

@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-/**
- * See https://docs.lammps.org/Developer_plugins.html
- */
 #include "compute_deepmd_fparam_dedn.h"
 #include "compute_deeptensor_atom.h"
 #include "deepmd_version.h"
@@ -17,107 +14,71 @@
 
 using namespace LAMMPS_NS;
 
-static Pair* pairdeepmd(LAMMPS* lmp) { return new PairDeepMD(lmp); }
-static Pair* pairdeepspin(LAMMPS* lmp) { return new PairDeepSpin(lmp); }
-static Pair* pairdpa4spin(LAMMPS* lmp) { return new PairDPA4Spin(lmp); }
-
-#ifdef LMP_KOKKOS
-// Runtime plugins do not consume the PairStyle declarations used by LAMMPS'
-// built-in package machinery, so register each Kokkos alias explicitly.
-static Pair* pairdeepmdkokkosdevice(LAMMPS* lmp) {
-  return new PairDeepMDKokkos<LMPDeviceType>(lmp);
-}
-static Pair* pairdeepmdkokkoshost(LAMMPS* lmp) {
-  return new PairDeepMDKokkos<LMPHostType>(lmp);
-}
-static Pair* pairdpa4spinkokkosdevice(LAMMPS* lmp) {
-  return new PairDPA4SpinKokkos<LMPDeviceType>(lmp);
-}
-static Pair* pairdpa4spinkokkoshost(LAMMPS* lmp) {
-  return new PairDPA4SpinKokkos<LMPHostType>(lmp);
-}
-#endif
-
-static Compute* computedeepmdfparamdedn(LAMMPS* lmp, int narg, char** arg) {
-  return new ComputeDeepmdFparamDedn(lmp, narg, arg);
+namespace {
+template <class Style>
+void* create_pair(void* lmp) {
+  return static_cast<Pair*>(new Style(static_cast<LAMMPS*>(lmp)));
 }
 
-static Compute* computedeeptensoratom(LAMMPS* lmp, int narg, char** arg) {
-  return new ComputeDeeptensorAtom(lmp, narg, arg);
+template <class Style>
+void* create_compute(void* lmp, int narg, char** arg) {
+  return static_cast<Compute*>(new Style(static_cast<LAMMPS*>(lmp), narg, arg));
 }
+}  // namespace
 
 extern "C" void lammpsplugin_init(void* lmp, void* handle, void* regfunc) {
-  lammpsplugin_t plugin;
-  lammpsplugin_regfunc register_plugin = (lammpsplugin_regfunc)regfunc;
+  const auto register_plugin = reinterpret_cast<lammpsplugin_regfunc>(regfunc);
+  const auto metadata = [&](const char* style, const char* name,
+                            const char* info, const char* author) {
+    lammpsplugin_t plugin{};
+    plugin.version = LAMMPS_VERSION;
+    plugin.style = style;
+    plugin.name = name;
+    plugin.info = info;
+    plugin.author = author;
+    plugin.handle = handle;
+    return plugin;
+  };
+  const auto pair = [&](const char* name, const char* info, const char* author,
+                        lammpsplugin_factory1* create) {
+    auto plugin = metadata("pair", name, info, author);
+    plugin.creator.v1 = create;
+    register_plugin(&plugin, lmp);
+  };
+  const auto compute = [&](const char* name, const char* info,
+                           const char* author, lammpsplugin_factory2* create) {
+    auto plugin = metadata("compute", name, info, author);
+    plugin.creator.v2 = create;
+    register_plugin(&plugin, lmp);
+  };
 
-  plugin.version = LAMMPS_VERSION;
-  plugin.style = "pair";
-  plugin.name = "deepmd";
-  plugin.info = "deepmd pair style " STR_GIT_SUMM;
-  plugin.author = "Han Wang";
-  plugin.creator.v1 = (lammpsplugin_factory1*)&pairdeepmd;
-  plugin.handle = handle;
-  (*register_plugin)(&plugin, lmp);
-
+  pair("deepmd", "deepmd pair style " STR_GIT_SUMM, "Han Wang",
+       create_pair<PairDeepMD>);
 #ifdef LMP_KOKKOS
-  plugin.version = LAMMPS_VERSION;
-  plugin.style = "pair";
-  plugin.name = "deepmd/kk";
-  plugin.info = "deepmd Kokkos pair style " STR_GIT_SUMM;
-  plugin.author = "Tiancheng Li";
-  plugin.creator.v1 = (lammpsplugin_factory1*)&pairdeepmdkokkosdevice;
-  plugin.handle = handle;
-  (*register_plugin)(&plugin, lmp);
-
-  plugin.name = "deepmd/kk/device";
-  (*register_plugin)(&plugin, lmp);
-
-  plugin.name = "deepmd/kk/host";
-  plugin.creator.v1 = (lammpsplugin_factory1*)&pairdeepmdkokkoshost;
-  (*register_plugin)(&plugin, lmp);
-
-  plugin.name = "dpa4spin/kk";
-  plugin.info = "dpa4spin Kokkos pair style " STR_GIT_SUMM;
-  plugin.author = "Tiancheng Li";
-  plugin.creator.v1 = (lammpsplugin_factory1*)&pairdpa4spinkokkosdevice;
-  (*register_plugin)(&plugin, lmp);
-
-  plugin.name = "dpa4spin/kk/device";
-  (*register_plugin)(&plugin, lmp);
-
-  plugin.name = "dpa4spin/kk/host";
-  plugin.creator.v1 = (lammpsplugin_factory1*)&pairdpa4spinkokkoshost;
-  (*register_plugin)(&plugin, lmp);
+  // LAMMPS resolves all suffixes through plugin registration. The Kokkos
+  // styles require CUDA. For host evaluation use deepmd or dpa4spin without
+  // a suffix.
+  constexpr auto deepmd_info = "deepmd Kokkos pair style " STR_GIT_SUMM;
+  constexpr auto spin_info = "dpa4spin Kokkos pair style " STR_GIT_SUMM;
+  for (const char* name : {"deepmd/kk", "deepmd/kk/device"}) {
+    pair(name, deepmd_info, "Tiancheng Li",
+         create_pair<PairDeepMDKokkos<LMPDeviceType>>);
+  }
+  pair("deepmd/kk/host", deepmd_info, "Tiancheng Li",
+       create_pair<PairDeepMDKokkos<LMPHostType>>);
+  for (const char* name : {"dpa4spin/kk", "dpa4spin/kk/device"}) {
+    pair(name, spin_info, "Tiancheng Li",
+         create_pair<PairDPA4SpinKokkos<LMPDeviceType>>);
+  }
+  pair("dpa4spin/kk/host", spin_info, "Tiancheng Li",
+       create_pair<PairDPA4SpinKokkos<LMPHostType>>);
 #endif
-
-  plugin.version = LAMMPS_VERSION;
-  plugin.style = "pair";
-  plugin.name = "deepspin";
-  plugin.info = "deepspin pair style " STR_GIT_SUMM;
-  plugin.author = "Duo Zhang";
-  plugin.creator.v1 = (lammpsplugin_factory1*)&pairdeepspin;
-  plugin.handle = handle;
-  (*register_plugin)(&plugin, lmp);
-
-  plugin.version = LAMMPS_VERSION;
-  plugin.style = "pair";
-  plugin.name = "dpa4spin";
-  plugin.info = "dpa4spin pair style " STR_GIT_SUMM;
-  plugin.author = "Tiancheng Li";
-  plugin.creator.v1 = (lammpsplugin_factory1*)&pairdpa4spin;
-  plugin.handle = handle;
-  (*register_plugin)(&plugin, lmp);
-
-  plugin.style = "compute";
-  plugin.name = "deeptensor/atom";
-  plugin.info = "compute deeptensor/atom " STR_GIT_SUMM;
-  plugin.author = "Han Wang";
-  plugin.creator.v2 = (lammpsplugin_factory2*)&computedeeptensoratom;
-  (*register_plugin)(&plugin, lmp);
-
-  plugin.name = "deepmd/fparam/dedn";
-  plugin.info = "compute deepmd/fparam/dedn " STR_GIT_SUMM;
-  plugin.author = "Li Fu";
-  plugin.creator.v2 = (lammpsplugin_factory2*)&computedeepmdfparamdedn;
-  (*register_plugin)(&plugin, lmp);
+  pair("deepspin", "deepspin pair style " STR_GIT_SUMM, "Duo Zhang",
+       create_pair<PairDeepSpin>);
+  pair("dpa4spin", "dpa4spin pair style " STR_GIT_SUMM, "Tiancheng Li",
+       create_pair<PairDPA4Spin>);
+  compute("deeptensor/atom", "compute deeptensor/atom " STR_GIT_SUMM,
+          "Han Wang", create_compute<ComputeDeeptensorAtom>);
+  compute("deepmd/fparam/dedn", "compute deepmd/fparam/dedn " STR_GIT_SUMM,
+          "Li Fu", create_compute<ComputeDeepmdFparamDedn>);
 }

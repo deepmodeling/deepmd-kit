@@ -122,6 +122,10 @@ class _Partition:
         self.directory = directory
         self.group = group
         self.collect = collect
+        self.plan_path = self.directory / "plan.json"
+        if not collect:
+            self.plan_bytes = self.plan_path.read_bytes()
+            self.plan_digest = hashlib.sha256(self.plan_bytes).hexdigest()
         self.skipped_modules: dict[str, str] = {}
         self.skips: dict[str, str] = {}
         self.durations: dict[str, float] = defaultdict(float)
@@ -139,14 +143,13 @@ class _Partition:
     def pytest_collection_modifyitems(
         self, config: pytest.Config, items: list[pytest.Item]
     ) -> None:
-        plan = self.directory / "plan.json"
         if self.collect:
             cache = self.directory / "durations.json"
             timings = json.loads(cache.read_text()) if cache.exists() else {}
             groups = _split_items(items, timings, self.group)
             if not groups:
                 raise pytest.UsageError("no tests selected for the CI plan")
-            plan.write_text(
+            self.plan_path.write_text(
                 json.dumps(
                     {
                         "commit": os.environ.get("GITHUB_SHA"),
@@ -160,7 +163,7 @@ class _Partition:
             )
             return
 
-        data = json.loads(plan.read_text())
+        data = json.loads(self.plan_bytes)
         groups = data["groups"]
         if not 1 <= self.group <= len(groups):
             raise pytest.UsageError(f"invalid shard number {self.group}")
@@ -168,17 +171,42 @@ class _Partition:
             raise pytest.UsageError("test plan and checkout have different commits")
         if data["wheel"] != os.environ.get("CI_WHEEL_ID"):
             raise pytest.UsageError("the installed wheel differs from the test plan")
-        expected = Counter(node for group in groups for node in group)
-        if (
-            expected != Counter(item.nodeid for item in items)
-            or data["skipped_modules"] != self.skipped_modules
-        ):
-            raise pytest.UsageError("collection differs from the reference test plan")
+        self._check_collection(items, groups, data["skipped_modules"])
         selected = set(groups[self.group - 1])
         config.hook.pytest_deselected(
             items=[item for item in items if item.nodeid not in selected]
         )
         items[:] = [item for item in items if item.nodeid in selected]
+
+    def _check_collection(
+        self,
+        items: list[pytest.Item],
+        groups: list[list[str]],
+        planned_skips: dict[str, str],
+    ) -> None:
+        expected = Counter(node for group in groups for node in group)
+        actual = Counter(item.nodeid for item in items)
+        if actual == expected and self.skipped_modules == planned_skips:
+            return
+        differences = []
+        for label, delta in (
+            ("missing", expected - actual),
+            ("extra", actual - expected),
+        ):
+            if delta:
+                differences.append(
+                    f"{label} {sum(delta.values())} (first: {min(delta)})"
+                )
+        changed = [
+            module
+            for module in planned_skips.keys() | self.skipped_modules.keys()
+            if planned_skips.get(module) != self.skipped_modules.get(module)
+        ]
+        if changed:
+            differences.append(
+                f"changed module skips {len(changed)} (first: {min(changed)})"
+            )
+        raise pytest.UsageError("Collection changed: " + ", ".join(differences))
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         # The parent call already includes each subtest's duration and result.
@@ -191,20 +219,20 @@ class _Partition:
         elif report.when == "call" and report.passed:
             self.passed.add(report.nodeid)
 
-    def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
+    @pytest.hookimpl(trylast=True)
+    def pytest_sessionfinish(self, session: pytest.Session) -> None:
         if self.collect:
             return
-        plan = self.directory / "plan.json"
+        if session.exitstatus == pytest.ExitCode.OK and not self.passed:
+            session.exitstatus = pytest.ExitCode.NO_TESTS_COLLECTED
         report = {
-            "exitstatus": int(exitstatus),
-            "plan": hashlib.sha256(plan.read_bytes()).hexdigest(),
+            "exitstatus": int(session.exitstatus),
+            "plan": self.plan_digest,
             "skipped": self.skips,
             "passed": sorted(self.passed),
             "durations": self.durations,
         }
         (self.directory / f"shard-{self.group}.json").write_text(json.dumps(report))
-        if exitstatus == pytest.ExitCode.OK and not self.passed:
-            session.exitstatus = pytest.ExitCode.NO_TESTS_COLLECTED
 
 
 def _merge(directory: Path) -> None:

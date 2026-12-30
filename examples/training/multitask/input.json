@@ -7,7 +7,6 @@
         "H"
       ],
       "environment": {
-        "use_amp": false,
         "seed": 1
       },
       "energy": {

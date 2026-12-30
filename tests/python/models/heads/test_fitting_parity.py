@@ -22,10 +22,12 @@ from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
 
+from ...support.parameterized import (
+    parameterized_cases,
+)
 from ...support.serialization import (
     INSTALLED_TORCH,
     PortableRecordTest,
-    parameterized_cases,
 )
 
 if INSTALLED_TORCH:
@@ -128,7 +130,7 @@ class TestEnergyStat(EnergyCase, unittest.TestCase):
 
     param = (True, {"numb_fparam": 3, "numb_aparam": 3})
 
-    def evaluate(self, model: Any, asarray: Callable) -> np.ndarray:
+    def fit_input_stats(self, model: Any, asarray: Callable) -> None:
         rng = np.random.default_rng(20240217)
         samples = [
             {
@@ -144,7 +146,6 @@ class TestEnergyStat(EnergyCase, unittest.TestCase):
             for nf in (2, 3)
         ]
         model.compute_input_stats(samples, protection=1e-2)
-        return super().evaluate(model, asarray)
 
 
 @parameterized_cases(
@@ -220,6 +221,10 @@ class TestPolar(FittingCase, unittest.TestCase):
 
 
 @parameterized_cases(
+    (
+        False,
+        {"neuron": [16, 16], "precision": "float64", "activation_function": "silu"},
+    ),
     (
         True,
         {

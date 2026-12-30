@@ -6,6 +6,9 @@ import zipfile
 from pathlib import (
     Path,
 )
+from unittest import (
+    mock,
+)
 
 import numpy as np
 import pytest
@@ -17,8 +20,9 @@ from deepmd.cli.main import (
 from deepmd.execution.bindings.factory import (
     get_model,
 )
-from deepmd.execution.bindings.state import (
-    ModelState,
+from deepmd.execution.neighbor.canonical_graph import (
+    validate_canonical_graph_shapes,
+    validate_reciprocal_canonical_graph,
 )
 from deepmd.execution.neighbor.vesin.search import (
     is_vesin_torch_available,
@@ -29,11 +33,17 @@ from deepmd.execution.runtime.env import (
 from deepmd.infer import (
     DeepPot,
 )
+from deepmd.infer.graph.verlet import (
+    VerletCache,
+)
 
 from ...cases.models.dpa1 import (
     DPA1_CONFIG,
 )
-from .energy_checks import (
+from ...cases.training.checkpoints import (
+    _save_pt_checkpoint,
+)
+from ..support.energy import (
     _assert_energy_outputs,
 )
 
@@ -50,13 +60,6 @@ def _build_system(
     # Alternate O/H types; both species present regardless of natoms.
     atype = np.array([i % 2 for i in range(natoms)], dtype=np.int32)
     return coords, cells, atype
-
-
-# Two system sizes with different edge counts use the same exported artifact.
-_SYSTEMS = {
-    "small_8": {"natoms": 8, "seed": 20240626},
-    "large_36": {"natoms": 36, "seed": 20240701},
-}
 
 
 def _eager_reference(
@@ -88,9 +91,8 @@ def _eager_reference(
 
 def _freeze_graph(config: dict, output: Path) -> torch.nn.Module:
     model = get_model(copy.deepcopy(config)).double().eval()
-    wrapper = ModelState(model, model_params=config)
     checkpoint = output.with_suffix(".pt")
-    torch.save({"model": wrapper.state_dict()}, checkpoint)
+    _save_pt_checkpoint(model, config, str(checkpoint))
     main(
         [
             "freeze",
@@ -161,15 +163,23 @@ def graph_pt2(
     return output, model
 
 
-@pytest.mark.parametrize(("system", "pbc"), [("small_8", True), ("large_36", False)])
+@pytest.mark.parametrize(
+    "natoms, seed, pbc, exceeds_sel",
+    [(8, 20240626, True, False), (36, 20240701, False, True)],
+    ids=["periodic", "cluster-beyond-selection"],
+)
 def test_graph_pt2_deepeval_parity(
-    graph_pt2: tuple[Path, torch.nn.Module], system: str, pbc: bool
+    graph_pt2: tuple[Path, torch.nn.Module],
+    natoms: int,
+    seed: int,
+    pbc: bool,
+    exceeds_sel: bool,
 ) -> None:
     """Dynamic graph sizes and flattened atomic parameters preserve all outputs."""
     path, model = graph_pt2
-    coords, cells, atype = _build_system(**_SYSTEMS[system])
+    coords, cells, atype = _build_system(natoms, seed)
     box = cells if pbc else None
-    if system == "large_36":
+    if exceeds_sel:
         # Full neighborhoods retain all neighbors, even beyond the nominal sel.
         distances = np.linalg.norm(coords[0, :, None] - coords[0, None, :], axis=-1)
         assert (distances < model.get_rcut()).sum(axis=1).max() - 1 > model.get_nsel()
@@ -191,14 +201,16 @@ def test_graph_pt2_deepeval_parity(
         np.testing.assert_allclose(restored, observed[0], rtol=1e-10, atol=1e-10)
 
 
-@pytest.mark.skipif(not is_vesin_torch_available(), reason="vesin[torch] not installed")
+@pytest.mark.skipif(
+    not is_vesin_torch_available(DEVICE), reason=f"Vesin is unavailable on {DEVICE}"
+)
 @pytest.mark.parametrize("pbc", [True, False])
 def test_graph_pt2_deepeval_vesin_matches_dense(
     graph_pt2: tuple[Path, torch.nn.Module], pbc: bool
 ) -> None:
     """A cached shell matches a fresh dense graph as the positions change."""
     path, model = graph_pt2
-    coords, cells, atype = _build_system(**_SYSTEMS["small_8"])
+    coords, cells, atype = _build_system()
     box = cells if pbc else None
     ap = np.zeros((1, len(atype), 1)) if model.get_dim_aparam() else None
     dense = DeepPot(str(path), neighbor_graph_method="dense")
@@ -287,3 +299,68 @@ def test_graph_evaluator_physical_frame_counts() -> None:
         coords, None, mixed, None, None, None
     )
     assert len(plain) == len(padded) - 1
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_verlet_image_motion_and_source_order(device: str) -> None:
+    """Strain admits a new image only after the cached shell becomes unsafe."""
+    if not VerletCache.supports("vesin", torch.device(device)) or (
+        device == "cuda" and not torch.cuda.is_available()
+    ):
+        pytest.skip(f"Vesin Verlet search is unavailable on {device}")
+    cache = VerletCache(6.0, 1.0, torch.device(device))
+    cell = np.array([[2.35, 0.0, 0.0], [0.3, 12.0, 0.0], [0.4, 0.5, 13.0]])
+    points = np.array([[0.0, 0.0, 0.0], [0.3, 5.9, 0.4], [1.1, 9.0, 1.2]])
+    for i, length in enumerate((2.35, 2.31, 1.95)):
+        cell[0, 0] = length
+        pairs = cache.update(points, cell, None, i > 0)
+        assert pairs is not None
+        graph = pairs.compact(i > 0)
+        validate_canonical_graph_shapes(graph, len(points))
+        validate_reciprocal_canonical_graph(graph)
+        count = int(graph.destination_row_ptr[-1])
+        source = graph.source[:count].long()
+        if i:
+            torch.testing.assert_close(
+                graph.source_order[:count], source.argsort(stable=True)
+            )
+            torch.testing.assert_close(
+                graph.source_row_ptr.diff(), source.bincount(minlength=len(points))
+            )
+        row = source[: graph.destination_row_ptr[1].item()]
+        assert (row == 0).sum() == (6 if i == 2 else 4)
+        assert cache.reference_cell[0, 0] == (1.95 if i == 2 else 2.35)
+    isolated = cache.update(points[:1], None, None, True).compact(True)
+    assert isolated.source.shape == (2,)
+    assert isolated.destination_row_ptr.tolist() == [0, 0]
+
+
+@pytest.mark.skipif(
+    DEVICE.type != "cuda"
+    or not VerletCache.supports("vesin", DEVICE)
+    or not hasattr(torch.ops.deepmd, "_graph_submit"),
+    reason=f"Vesin graph replay requires NVIDIA operators on {DEVICE}",
+)
+def test_verlet_retries_when_edges_enter_the_cutoff() -> None:
+    """Two parallel planes enter interaction range within one cached shell."""
+    model = get_model(copy.deepcopy(DPA1_CONFIG)).double().to(DEVICE).eval()
+    grid = np.indices((4, 4)).reshape(2, -1).T * 0.5
+    plane = np.column_stack((np.zeros(len(grid)), grid))
+    coords = np.vstack((plane, plane + np.array([model.get_rcut() + 0.25, 0, 0])))
+    types = np.arange(len(coords), dtype=np.int32) % 2
+    with DeepPot(
+        model, neighbor_graph_method="vesin", neighbor_skin=2.0, auto_batch_size=False
+    ) as dp:
+        dp.eval(coords, None, types, atomic=True)
+        cache = dp.session.graph.inputs.search.verlet
+        pairs = cache.pairs
+        generation = pairs.generation
+        # Moving one plane by less than half the skin activates every cross pair.
+        coords[len(plane) :, 0] -= 0.9
+        live = len(coords) * (len(coords) - 1)
+        with mock.patch.object(pairs, "compact", wraps=pairs.compact) as compact:
+            actual = dp.eval(coords, None, types, atomic=True)
+        assert cache.pairs.generation is generation
+        first, retry = [call.kwargs["capacity"] for call in compact.call_args_list]
+        assert first < live <= retry <= pairs.capacity
+        _assert_energy_outputs(actual, _eager_reference(model, coords, None, types))

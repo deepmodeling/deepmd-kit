@@ -14,7 +14,7 @@ Compare the (2, 9) array from `DeepDensity.eval` after freezing with `expected.d
 
 - `without_box` omits periodic images. `exclude_oxygen_grid_pair` excludes only the O–X pair under periodic boundaries.
 - `at_atoms` replaces the grid with the listed atom positions to exercise the positive environment protection.
-- `repeated_grid` uses point `i % 9` at index `i` for 4101 points per frame. Its columns sample the default 4096-point chunk boundary and the final point. Both chunked and whole-grid predictions should match the same repetition of `expected.density`.
+- For `repeated_grid`, repeat the nine grid points to obtain 4101 points per frame. Compare each prediction at index `i` with column `i % 9` of `expected.density`, both with the default 4096-point chunks and with batching disabled.
 
 ## Reproduce the training objective
 

@@ -1,22 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Manage testing models in a standard way.
+"""Fixed deployment models and independent predictions.
 
-For each model, a YAML file ending with `-testcase.yaml` must be given. It should contain the following keys:
-
-- `key`: The key of the model.
-- `filename`: The path to the model file.
-- `ntypes`: The number of atomic types.
-- `rcut`: The cutoff radius.
-- `type_map`: The mapping between atomic types and atomic names.
-- `dim_fparam`: The number of frame parameters.
-- `dim_aparam`: The number of atomic parameters.
-- `results`: A list of results. Each result should contain the following keys:
-    - `atype`: The atomic types.
-    - `coord`: The atomic coordinates.
-    - `box`: The simulation box.
-    - `atomic_energy` or `energy` (optional): The atomic energies or the total energy.
-    - `force` (optional): The atomic forces.
-    - `atomic_virial` or `virial` (optional): The atomic virials or the total virial.
+Each frame supplies atom types, coordinates, a cell or null, atomic energies,
+forces and atomic virials. Frame and atom parameters and internal features
+are optional.
 """
 
 import tempfile
@@ -40,6 +27,7 @@ from ..paths import (
     DEPLOYMENT_INPUTS,
 )
 from .generators.gen_common import (
+    _inference_reference,
     export_yaml,
 )
 
@@ -62,7 +50,7 @@ class Result:
         The number of atoms.
     coord : np.ndarray
         The atomic coordinates.
-    box : np.ndarray
+    box : np.ndarray or None
         The simulation box.
     atomic_energy : np.ndarray
         The atomic energies.
@@ -94,32 +82,15 @@ class Result:
             )
         else:
             self.aparam = None
-        if "atomic_energy" in data:
-            self.atomic_energy = np.array(
-                data["atomic_energy"], dtype=np.float64
-            ).reshape(self.nloc, 1)
-            self.energy = np.sum(self.atomic_energy, axis=0)
-        elif "energy" in data:
-            self.atomic_energy = None
-            self.energy = np.array(data["energy"], dtype=np.float64).reshape(1)
-        else:
-            self.atomic_energy = None
-            self.energy = None
-        if "force" in data:
-            self.force = np.array(data["force"], dtype=np.float64).reshape(self.nloc, 3)
-        else:
-            self.force = None
-        if "atomic_virial" in data:
-            self.atomic_virial = np.array(
-                data["atomic_virial"], dtype=np.float64
-            ).reshape(self.nloc, 9)
-            self.virial = np.sum(self.atomic_virial, axis=0)
-        elif "virial" in data:
-            self.atomic_virial = None
-            self.virial = np.array(data["virial"], dtype=np.float64).reshape(9)
-        else:
-            self.atomic_virial = None
-            self.virial = None
+        self.atomic_energy = np.array(data["atomic_energy"], dtype=np.float64).reshape(
+            self.nloc, 1
+        )
+        self.energy = np.asarray(data.get("energy", self.atomic_energy.sum(axis=0)))
+        self.force = np.array(data["force"], dtype=np.float64).reshape(self.nloc, 3)
+        self.atomic_virial = np.array(data["atomic_virial"], dtype=np.float64).reshape(
+            self.nloc, 9
+        )
+        self.virial = np.asarray(data.get("virial", self.atomic_virial.sum(axis=0)))
         if "descriptor" in data:
             self.descriptor = np.array(data["descriptor"], dtype=np.float64).reshape(
                 self.nloc, -1
@@ -148,8 +119,14 @@ class Case:
         with filename.open() as file:
             config = yaml.safe_load(file)
         self.key = config["key"]
+        self.places = config["places"]
+        self.feature_places = config.get("feature_places", self.places)
         self.filename = str(DEPLOYMENT_INPUTS / config["filename"])
-        self.results = [Result(data) for data in config["results"]]
+        self.results = []
+        for frame in config["results"]:
+            if "reference" in frame:
+                frame.update(_inference_reference()[self.key][frame["reference"]])
+            self.results.append(Result(frame))
         self.ntypes = config["ntypes"]
         self.rcut = config["rcut"]
         self.type_map = config["type_map"]

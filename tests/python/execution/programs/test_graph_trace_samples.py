@@ -232,16 +232,15 @@ def test_ranked_molecular_inputs() -> None:
 
 
 def test_graph_export_high_type_sparse_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
-    from deepmd.execution.geometry import derivatives as edge_transform_output
+    from deepmd.execution.kernels.graph import (
+        edge_force_virial,
+    )
     from deepmd.execution.runtime import (
         env,
     )
-    from deepmd.export.snapshot import (
-        prepare_model,
-        resolve_export,
-    )
-    from deepmd.export.tracing import (
-        trace_lower,
+
+    from ...export.export_helpers import (
+        trace_model,
     )
 
     config = {
@@ -260,12 +259,15 @@ def test_graph_export_high_type_sparse_runtime(monkeypatch: pytest.MonkeyPatch) 
     }
     model = get_model(config).to(env.DEVICE).eval()
     # The unfused force assembly reads edge indices directly and needs no source CSR.
-    monkeypatch.setattr(edge_transform_output, "fused_scatter_available", lambda: False)
+    monkeypatch.setattr(edge_force_virial, "op_available", lambda: False)
     monkeypatch.setenv("DP_TRITON_INFER", "0")
-    snapshot = resolve_export("model.pt2", {"model": model.serialize()}, "graph")
-    with snapshot.kernel_policy():
-        prepared = prepare_model(snapshot, do_atomic_virial=True, with_comm=False)
-        lower = trace_lower(prepared)
+    monkeypatch.setenv("DP_CUTILE_INFER", "0")
+    lower = trace_model(
+        {"model": model.serialize()},
+        lower_kind="graph",
+        do_atomic_virial=True,
+        aoti=True,
+    )
     assert lower.metadata["graph_source_csr"] is False
     # The physical selection widths remain available to C++ readers.
     assert lower.metadata["sel"] == model.get_sel()
@@ -282,34 +284,7 @@ def test_graph_export_high_type_sparse_runtime(monkeypatch: pytest.MonkeyPatch) 
         graph = build_neighbor_graph(
             coord, atype, box, model.get_rcut(), canonicalize=True
         )
-        # At run time a single rank can own every node.
-        inputs = (
-            atype.reshape(-1),
-            graph.n_node,
-            graph.n_node.clone(),
-            graph.edge_index,
-            graph.edge_vec,
-            graph.edge_mask,
-            graph.destination_order,
-            graph.destination_row_ptr,
-            graph.source_order,
-            graph.source_row_ptr,
-        )
-        actual = loaded(*inputs, None, None, None)
-        graph.n_local = graph.n_node.clone()
-        reference = model.forward_common_lower_graph(
-            GraphInputs(graph, atype.reshape(-1))
-        )
-        torch.testing.assert_close(
-            actual["energy"], reference["energy_redu"], rtol=1e-10, atol=1e-10
-        )
-        for key, ref_key in (
-            ("force", "energy_derv_r"),
-            ("virial", "energy_derv_c_redu"),
-        ):
-            torch.testing.assert_close(
-                actual[key],
-                reference[ref_key].reshape(actual[key].shape),
-                rtol=1e-10,
-                atol=1e-10,
-            )
+        inputs = GraphInputs.from_graph(graph, atype.reshape(-1), n_local=graph.n_node)
+        actual = loaded(*inputs.tensor_args(magnetic=False))
+        reference = inputs.evaluate(model, {}, do_atomic_virial=True)
+        torch.testing.assert_close(actual, reference, rtol=1e-10, atol=1e-10)

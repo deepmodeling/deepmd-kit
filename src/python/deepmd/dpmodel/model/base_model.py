@@ -7,16 +7,15 @@ from abc import (
 from typing import (
     TYPE_CHECKING,
     Any,
-)
-
-from typing_extensions import (
     Self,
 )
 
 from deepmd.components import (
-    DPA4_TYPES,
     PluginRegistry,
     PluginVariant,
+)
+from deepmd.config.model import (
+    model_components,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
@@ -42,9 +41,7 @@ def model_uses_bounded_neighbors(model: Any) -> bool:
     if atomic.requires_full_neighbor_list():
         return False
     return not (
-        getattr(model, "full_graph_head", False)
-        and model.mixed_types()
-        and atomic.uses_graph_lower()
+        getattr(model, "full_graph_head", False) and model.can_use_full_neighbors()
     )
 
 
@@ -99,20 +96,7 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
 
     @abstractmethod
     def __call__(self, *args: Any, **kwds: Any) -> Any:
-        """Inference method.
-
-        Parameters
-        ----------
-        *args : Any
-            The input data for inference.
-        **kwds : Any
-            The input data for inference.
-
-        Returns
-        -------
-        Any
-            The output of the inference.
-        """
+        """Evaluate the model on the inputs defined by its physical head."""
 
     @abstractmethod
     def get_type_map(self) -> list[str]:
@@ -124,20 +108,15 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
 
     @abstractmethod
     def get_dim_fparam(self) -> int:
-        """Get the number (dimension) of frame parameters of this atomic model."""
+        """Return the number of scalar parameters per frame."""
 
     @abstractmethod
     def get_dim_aparam(self) -> int:
-        """Get the number (dimension) of atomic parameters of this atomic model."""
+        """Return the number of scalar parameters per atom."""
 
     @abstractmethod
     def get_sel_type(self) -> list[int]:
-        """Get the selected atom types of this model.
-
-        Only atoms with selected atom types have atomic contribution
-        to the result of the model.
-        If returning an empty list, all atom types are selected.
-        """
+        """Return contributing atom types, or an empty list for all types."""
 
     @abstractmethod
     def is_aparam_nall(self) -> bool:
@@ -163,20 +142,21 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
         return False
 
     def get_dim_chg_spin(self) -> int:
-        """Return the charge/spin condition width (0 if unsupported)."""
+        """Return the runtime width of the charge and spin condition.
+
+        The width is zero if the condition is absent or folded into tables.
+        """
         return 0
 
     def get_default_chg_spin(self) -> list | None:
-        """Return default charge/spin conditions, or ``None`` if none
-        are configured. ``is not None`` is the support predicate.
+        """Return the default charge and spin multiplicity, or None if unset.
+
+        Use ``has_chg_spin_ebd()`` to check whether the model uses this condition.
         """
         return None
 
     def get_var_name(self) -> str | None:
-        """Return the fitted property's variable name, or ``None`` if
-        this is not a property model. ``is not None`` is the support
-        predicate.
-        """
+        """Return the fitted variable name for a property model, otherwise None."""
         return None
 
     def get_task_dim(self) -> int:
@@ -231,34 +211,35 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
     def get_min_nbor_dist(self) -> float | None:
         """Get the minimum distance between two atoms."""
 
-    @abstractmethod
     def get_nnei(self) -> int:
-        """Returns the total number of selected neighboring atoms in the cut-off radius."""
+        """Return the selected capacity, independent of the current frame."""
+        return self.get_nsel()
 
     @abstractmethod
     def get_nsel(self) -> int:
-        """Returns the total number of selected neighboring atoms in the cut-off radius."""
+        """Return the total number of neighbor slots per physical atom."""
+
+    @classmethod
+    def resolve_selection(cls, config: dict, selector: "UpdateSel") -> dict:
+        """Dispatch training input to the model that owns its neighborhood."""
+        kind, descriptor = model_components(config)
+        if kind == "frozen":
+            return config
+        if descriptor is not config.get("descriptor"):
+            config = {**config, "descriptor": descriptor}
+        return cls.get_class_by_type(kind).update_sel(config, selector)
 
     @classmethod
     @abstractmethod
     def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
-        """Resolve neighbor settings for a training model before construction."""
-        kind = config.get("type", "standard")
-        if kind == "frozen":
-            return config
-        if kind in DPA4_TYPES:
-            kind = "standard"
-        model_cls = cls.get_class_by_type(kind)
-        return model_cls.update_sel(config, selector)
+        """Resolve the component's neighbor settings before construction."""
 
     @abstractmethod
     def get_observed_type_list(self) -> list[str]:
-        """Get observed types (elements) of the model during data statistics.
+        """Estimate observed elements when observation metadata is unavailable.
 
-        Returns
-        -------
-        list[str]
-            A list of the observed type names in this model.
+        A type is inferred to be present if any component of its first output
+        bias exceeds 1e-6 in magnitude.
         """
 
     def enable_compression(
@@ -273,15 +254,19 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
         Parameters
         ----------
         table_extrapolate
-            The scale of model extrapolation
+            Factor extending the tabulation domain for extrapolation.
         table_stride_1
-            The uniform stride of the first table
+            Grid spacing in the primary domain.
         table_stride_2
-            The uniform stride of the second table
+            Grid spacing in the extrapolation domain.
         check_frequency
-            The overflow check frequency
+            Frequency stored in the SE table metadata. SE extrapolates along
+            the endpoint tangent without periodic range checks. DPA4C uses
+            a finite radial domain.
         """
-        raise NotImplementedError("This atomic model doesn't support compression!")
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support compression."
+        )
 
     @classmethod
     def get_model(cls, model_params: dict) -> Self:

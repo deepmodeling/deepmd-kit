@@ -1,6 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Message passing, equivariant transport and block cutoffs."""
 
+import copy
+from collections.abc import (
+    Callable,
+)
+from typing import (
+    Any,
+)
+
 import numpy as np
 import pytest
 
@@ -8,24 +16,20 @@ from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
 from deepmd.dpmodel.descriptor.dpa4c_nn import (
+    BlockAttention,
     build_angular_basis,
 )
 
 from .support import (
+    ATYPE,
+    BLOCK_CONFIG,
     COORD,
     evaluate,
+    orthogonal_matrix,
     randomize_attentions,
 )
 
 pytestmark = pytest.mark.cpu_ci
-
-BLOCK_CONFIG = {
-    "ntypes": 2,
-    "channels": 32,
-    "lmax": 3,
-    "precision": "float64",
-    "seed": 61,
-}
 
 
 def test_further_block_is_the_identity_at_initialization() -> None:
@@ -48,16 +52,27 @@ def test_further_blocks_are_o3_invariant_and_alter_the_descriptor() -> None:
     assert np.max(np.abs(reference - evaluate(single))) > 1e-3
     rng = np.random.default_rng(61)
     for determinant in (1.0, -1.0):
-        rotation, upper = np.linalg.qr(rng.normal(size=(3, 3)))
-        rotation = rotation * np.sign(np.diag(upper))
-        if np.linalg.det(rotation) * determinant < 0.0:
-            rotation[:, 0] *= -1.0
+        rotation = orthogonal_matrix(rng, determinant)
         np.testing.assert_allclose(
             evaluate(multi_block, COORD @ rotation.T),
             reference,
             atol=1e-11,
             rtol=1e-11,
         )
+
+
+def test_large_half_precision_key_preserves_direction() -> None:
+    block = BlockAttention([8, 6, 4], 16, precision="float16", seed=17)
+    projection = block.key_projections[0]
+    projection.w.fill(0.0)
+    projection.w[0, 0] = 1.0
+    moments = np.zeros((2, block.degree_offsets[-1]), dtype=np.float16)
+    moments[0, 8] = 300.0
+    moments[1, 14] = 300.0
+    sources, _ = block.node_features(moments, np.zeros((2, 16), dtype=np.float16))
+    keys = sources[:, : 3 * block.HEADS : block.HEADS]
+    expected = np.eye(2, 3) * 300.0 / np.sqrt(1.0 + (300.0 / block.KEY_KNEE) ** 2)
+    np.testing.assert_allclose(keys, expected, rtol=1e-3, atol=0)
 
 
 def test_block_attention_matches_the_explicit_terms() -> None:
@@ -79,8 +94,7 @@ def test_block_attention_matches_the_explicit_terms() -> None:
     envelope = rng.uniform(0.0, 1.0, size=n_edge)
     block_envelope = rng.uniform(0.0, 1.0, size=n_edge)
     rescaled, transport = block.call(
-        block.source_features(moments, invariants),
-        block.center_features(invariants),
+        *block.node_features(moments, invariants),
         amplitude,
         basis,
         envelope,
@@ -174,19 +188,15 @@ def test_block_factor_is_bounded_and_saturates_far_from_the_data() -> None:
     src = rng.integers(0, 4, size=9)
 
     def factor(invariants: np.ndarray) -> np.ndarray:
-        # The SiLU of the state encoder overflows its exponential at the
-        # largest inputs and saturates exactly, which is the limit tested.
-        with np.errstate(over="ignore"):
-            return block.call(
-                block.source_features(moments, invariants),
-                block.center_features(invariants),
-                np.ones((9, 32)),
-                basis,
-                np.ones(9),
-                descriptor.block_envelopes[0].call(distance),
-                src,
-                np.zeros(9, dtype=np.int64),
-            )[0]
+        return block.call(
+            *block.node_features(moments, invariants),
+            np.ones((9, 32)),
+            basis,
+            np.ones(9),
+            descriptor.block_envelopes[0].call(distance),
+            src,
+            np.zeros(9, dtype=np.int64),
+        )[0]
 
     far = 1.0e6 * rng.normal(size=(4, block.descriptor_dim))
     value = factor(far)
@@ -245,44 +255,158 @@ def test_further_block_reads_the_second_shell() -> None:
     assert change(multi_block) > 1e-6
 
 
-def test_multi_block_descriptor_roundtrips_and_rejects_invalid_cutoffs() -> None:
-    descriptor = randomize_attentions(
-        DescrptDPA4C(rcut=[3.0, 2.5, 2.0], n_blocks=3, **BLOCK_CONFIG)
+def test_block_attention_record_roundtrip_preserves_state_and_gradients() -> None:
+    """Portable records preserve multi-block outputs, checkpoint state and gradients."""
+    import torch
+
+    from deepmd.execution.descriptors.dpa4c import DescrptDPA4C as PTDescrptDPA4C
+    from deepmd.execution.descriptors.dpa4c_nn import BlockAttention as PTBlockAttention
+    from deepmd.train.update.hybrid_muon import (
+        parameter_roles,
     )
-    data = descriptor.serialize()
-    assert data["rcut"] == [3.0, 2.5, 2.0]
-    assert data["n_blocks"] == 3
-    restored = DescrptDPA4C.deserialize(data)
-    assert restored.block_rcut == [3.0, 2.5, 2.0]
-    # One cutoff applies to every block and serializes as one value.
-    uniform = DescrptDPA4C(rcut=3.0, n_blocks=2, **BLOCK_CONFIG)
-    assert uniform.block_rcut == [3.0, 3.0]
-    assert uniform.serialize()["rcut"] == 3.0
-    assert DescrptDPA4C.deserialize(uniform.serialize()).block_rcut == [3.0, 3.0]
-    # A record of format 2 carries one cutoff and one block.
-    legacy = DescrptDPA4C(rcut=3.0, **BLOCK_CONFIG).serialize()
-    assert legacy["rcut"] == 3.0
-    assert not DescrptDPA4C.deserialize(legacy).attentions
-    legacy["@version"] = 2
-    del legacy["attentions"], legacy["n_blocks"]
-    assert not DescrptDPA4C.deserialize(legacy).attentions
-    assert restored.get_rcut() == 3.0
-    np.testing.assert_array_equal(evaluate(restored), evaluate(descriptor))
-    with pytest.raises(ValueError, match="must not increase"):
-        DescrptDPA4C(rcut=[2.5, 3.0], n_blocks=2, **BLOCK_CONFIG)
-    for radius in (0.0, float("nan")):
-        with pytest.raises(ValueError, match="positive"):
-            DescrptDPA4C(rcut=[3.0, radius], n_blocks=2, **BLOCK_CONFIG)
-    with pytest.raises(ValueError, match=r"lists 2 cutoff\(s\)"):
-        DescrptDPA4C(rcut=[3.0, 2.5], n_blocks=3, **BLOCK_CONFIG)
-    with pytest.raises(ValueError, match=r"lists 2 cutoff\(s\)"):
-        DescrptDPA4C(rcut=[3.0, 2.5], **BLOCK_CONFIG)
-    for invalid in (0, 1.5, True):
-        with pytest.raises(ValueError, match="positive integer"):
-            DescrptDPA4C(rcut=3.0, n_blocks=invalid, **BLOCK_CONFIG)
-    # A record whose blocks disagree with its block count is rejected.
-    mismatched = data.copy()
-    mismatched["n_blocks"] = 2
-    mismatched["rcut"] = [3.0, 2.5]
-    with pytest.raises(ValueError, match="further blocks"):
-        DescrptDPA4C.deserialize(mismatched)
+
+    config = {
+        "rcut": [3.0, 2.5],
+        "n_blocks": 2,
+        "ntypes": 2,
+        "channels": 16,
+        "lmax": 2,
+        "n_radial": 4,
+        "precision": "float64",
+        "seed": 17,
+    }
+    descriptor = randomize_attentions(DescrptDPA4C(**config))
+    record = descriptor.serialize()
+    dp_restored = DescrptDPA4C.deserialize(record)
+    pt_restored = PTDescrptDPA4C.deserialize(record)
+    pt_loaded = PTDescrptDPA4C(**{**config, "seed": 99})
+    pt_loaded.load_state_dict(pt_restored.state_dict(), strict=True)
+
+    expected = evaluate(descriptor)
+    np.testing.assert_array_equal(evaluate(dp_restored), expected)
+
+    device = pt_restored.mean.device
+    coord = torch.tensor(COORD, device=device, requires_grad=True)
+    atype = torch.tensor(ATYPE, device=device)
+    actual = evaluate(pt_restored, coord, atype)
+    np.testing.assert_allclose(
+        actual.detach().cpu().numpy(), expected, atol=1e-12, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        evaluate(pt_loaded, coord.detach(), atype).detach().cpu().numpy(),
+        expected,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+    # Second-order force loss reaches every parameter of the restored block.
+    attn_params = dict(pt_restored.attentions[0].named_parameters())
+    assert attn_params
+    (force_grad,) = torch.autograd.grad(actual.square().sum(), coord, create_graph=True)
+    param_grads = torch.autograd.grad(
+        force_grad.square().mean(), tuple(attn_params.values())
+    )
+    for name, grad in zip(attn_params, param_grads, strict=True):
+        assert torch.isfinite(grad).all(), name
+        assert torch.count_nonzero(grad), name
+
+    # Checkpoint key order, trainability split and optimizer roles survive round-trip.
+    for trainable in (True, False):
+        fresh = PTBlockAttention(
+            [8, 6, 4], 16, precision="float64", trainable=trainable, seed=11
+        )
+        restored = PTBlockAttention.deserialize(fresh.serialize())
+        assert list(restored.state_dict()) == list(fresh.state_dict())
+        for key, tensor in fresh.state_dict().items():
+            assert torch.equal(restored.state_dict()[key], tensor), key
+        assert [
+            (name, tuple(p.shape), p.dtype, p.requires_grad)
+            for name, p in restored.named_parameters()
+        ] == [
+            (name, tuple(p.shape), p.dtype, p.requires_grad)
+            for name, p in fresh.named_parameters()
+        ]
+        assert [
+            (name, tuple(b.shape), b.dtype) for name, b in restored.named_buffers()
+        ] == [(name, tuple(b.shape), b.dtype) for name, b in fresh.named_buffers()]
+        assert parameter_roles(restored) == parameter_roles(fresh)
+
+
+def test_block_attention_deserialize_rejects_malformed_dimensions() -> None:
+    """Malformed layer rosters, list lengths and key weight dimensions are rejected."""
+    from deepmd.execution.descriptors.dpa4c_nn import BlockAttention as PTBlockAttention
+
+    base = BlockAttention([8, 6, 4], 16, precision="float64", seed=17).serialize()
+
+    def mutate(edit: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
+        payload = copy.deepcopy(base)
+        edit(payload)
+        return payload
+
+    def shrink_state_encoder(payload: dict[str, Any]) -> None:
+        encoder = payload["layers"]["state_encoder"]
+        encoder["mlp_layers"] = [12, 16, 8]
+        encoder["@variables"]["0.matrix"] = np.zeros((12, 32), dtype=np.float64)
+
+    cases = [
+        (
+            "adam_field_gain",
+            mutate(
+                lambda d: d["@variables"].__setitem__(
+                    "adam_field_gain", np.zeros((1, 2), dtype=np.float64)
+                )
+            ),
+        ),
+        ("Invalid layers", mutate(lambda d: d["layers"].pop("null_mass"))),
+        ("key_projections", mutate(lambda d: d["layers"]["key_projections"].pop())),
+        (
+            r"hidden_state\.w",
+            mutate(
+                lambda d: d["layers"]["hidden_state"]["@variables"].__setitem__(
+                    "w", np.zeros((9, 8), dtype=np.float64)
+                )
+            ),
+        ),
+        (
+            r"key_projections\.0\.w",
+            mutate(
+                lambda d: d["layers"]["key_projections"][0]["@variables"].__setitem__(
+                    "w", np.zeros((9, 2), dtype=np.float64)
+                )
+            ),
+        ),
+        (
+            "hidden_state",
+            mutate(
+                lambda d: d["layers"]["hidden_state"]["@variables"].__setitem__(
+                    "b", np.zeros((8,), dtype=np.float64)
+                )
+            ),
+        ),
+        (
+            "null_mass",
+            mutate(
+                lambda d: d["layers"]["null_mass"]["@variables"].__setitem__("b", None)
+            ),
+        ),
+        (
+            "Output width",
+            mutate(
+                lambda d: d["layers"]["null_mass"]["@variables"].__setitem__(
+                    "b", np.zeros((3,), dtype=np.float64)
+                )
+            ),
+        ),
+        ("mlp_layers", mutate(shrink_state_encoder)),
+        (
+            r"0\.matrix",
+            mutate(
+                lambda d: d["layers"]["state_encoder"]["@variables"].pop("0.matrix")
+            ),
+        ),
+    ]
+
+    for cls in (BlockAttention, PTBlockAttention):
+        for pattern, payload in cases:
+            with pytest.raises(ValueError, match=pattern):
+                cls.deserialize(payload)

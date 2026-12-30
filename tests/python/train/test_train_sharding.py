@@ -10,13 +10,11 @@ from deepmd.train.update.distributed import (
 
 class TestShardingPolicy(unittest.TestCase):
     def test_each_stage_widens_what_is_sharded(self) -> None:
-        # What a stage shards is cumulative, and each of the three decisions
-        # it drives switches over at a different stage.
         expected = {
             0: (False, False, False, False),
             1: (True, True, False, False),
-            2: (True, True, True, False),
-            3: (True, True, True, True),
+            2: (True, False, True, False),
+            3: (True, False, True, True),
         }
         for stage, entry in expected.items():
             with self.subTest(stage=stage):
@@ -24,7 +22,7 @@ class TestShardingPolicy(unittest.TestCase):
                 self.assertEqual(
                     (
                         policy.enabled,
-                        policy.shards_optimizer_state,
+                        policy.shards_only_optimizer_state,
                         policy.shards_parameters,
                         policy.reshards_after_forward,
                     ),

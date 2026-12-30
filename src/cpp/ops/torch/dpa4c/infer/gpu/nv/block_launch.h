@@ -39,6 +39,7 @@
 #include <cuda_runtime.h>
 
 #include "graph_compress_launch.h"
+#include "scan_schedule.cuh"
 
 namespace deepmd_dpa4c {
 
@@ -46,12 +47,14 @@ namespace deepmd_dpa4c {
 /// widths the compiled operator specializes on.
 constexpr int kBlockHeads = 2;
 constexpr int kBlockStateHidden = 16;
-/// Floats of the header of a block record: the cutoff of the block, the knees
-/// of the invariant, key and amplitude saturations, the logit cap and the null
-/// floor of the softmax, and two padding words.
+/// Header of an attention record, followed by two padding words.
+constexpr int kCutoff = 0;
+constexpr int kInvariantKnee = 1;
+constexpr int kKeyKnee = 2;
+constexpr int kAmplitudeKnee = 3;
+constexpr int kLogitCap = 4;
+constexpr int kNullFloor = 5;
 constexpr int kBlockHeader = 8;
-
-constexpr int aligned_floats(int count) { return aligned4(count); }
 
 /// Widths of a further block and the offsets of the sections of its record,
 /// matching ``block_layout`` in deepmd.execution.kernels.dpa4c.attention.
@@ -67,6 +70,7 @@ struct BlockProfile {
   static constexpr int StateHidden = kBlockStateHidden;
   /// Non-scalar harmonic components, those of the keys of a node.
   static constexpr int Harmonics = (Lmax + 1) * (Lmax + 1) - 1;
+  static constexpr int MaxComponents = 2 * Lmax + 1;
   static constexpr int KeyWidth = Harmonics * Heads;
   /// Fields of an edge, one per non-scalar degree and head.
   static constexpr int Fields = Lmax * Heads;
@@ -78,7 +82,7 @@ struct BlockProfile {
   /// The keys are padded to a 16-byte multiple, so that the channels of the
   /// state and of the hidden term start on 16-byte boundaries and load as
   /// vectors.
-  static constexpr int SourceState = aligned_floats(KeyWidth);
+  static constexpr int SourceState = aligned4(KeyWidth);
   static constexpr int SourceHidden = SourceState + Channels;
   static constexpr int SourceWidth = SourceHidden + Channels;
   /// Moments of degrees zero through Lmax, which a further block corrects.
@@ -86,16 +90,14 @@ struct BlockProfile {
   /// Cotangents of a destination that its edges read: the moment gradient of
   /// the geometric degrees, padded to a 16-byte boundary, then that of the
   /// transported keys and of the softmax denominators.
-  static constexpr int CotangentTransport = aligned_floats(GeometricWidth);
+  static constexpr int CotangentTransport = aligned4(GeometricWidth);
   static constexpr int CotangentMass = CotangentTransport + KeyWidth;
-  static constexpr int CotangentWidth = aligned_floats(CotangentMass + Heads);
+  static constexpr int CotangentWidth = aligned4(CotangentMass + Heads);
   /// Transport of a row: the transported keys over their denominators, then
   /// the denominators.
   static constexpr int TransportWidth = KeyWidth + Heads;
-  /// Columns of the input layer of the node maps: the gate and value of the
-  /// SwiGLU state encoder, then the neighbor term of the edge hidden layer.
-  /// The two null-mass columns live in a separate slice so the matrix width
-  /// stays an exact tile multiple (64, 96, 160 for Mini/Neo/Air/Plus-duo).
+  /// Gate, value and neighbor projections. The first column tile reuses
+  /// saturated inputs for the two separately weighted null-mass logits.
   static constexpr int NodeHidden = 2 * StateHidden;
   static constexpr int NodeWidth = NodeHidden + Channels;
 
@@ -107,17 +109,25 @@ struct BlockProfile {
            : degree == 1 ? P::VectorOffset
            : degree == 2 ? P::TensorOffset
            : degree == 3 ? P::HighOffset
-                         : P::HighOffset + 7;
+                         : P::HighOffset + P::High3;
   }
   /// First harmonic of a degree from one in the key layout.
   static constexpr int harmonic_offset(int degree) {
     return degree * degree - 1;
   }
 
+  static constexpr int harmonic_degree(int harmonic) {
+    int degree = 1;
+    for (int l = 2; l <= Lmax; ++l) {
+      degree += harmonic >= harmonic_offset(l);
+    }
+    return degree;
+  }
+
   static constexpr int key_offset(int degree) {
     int offset = kBlockHeader;
     for (int l = 1; l < degree; ++l) {
-      offset += aligned_floats(width_of(l) * Heads);
+      offset += aligned4(width_of(l) * Heads);
     }
     return offset;
   }
@@ -138,11 +148,11 @@ struct BlockProfile {
   /// Null-mass bias ``(Heads,)``, padded to a 16-byte multiple.
   static constexpr int null_bias_offset(int descriptor_stride) {
     return null_weight_offset(descriptor_stride) +
-           aligned_floats(Heads * descriptor_stride);
+           aligned4(Heads * descriptor_stride);
   }
   /// Start of the edge-map section of the record.
   static constexpr int edge_section_offset(int descriptor_stride) {
-    return null_bias_offset(descriptor_stride) + aligned_floats(Heads);
+    return null_bias_offset(descriptor_stride) + aligned4(Heads);
   }
 
   /// Offsets of the edge-map sections relative to ``edge_section_offset``.
@@ -156,7 +166,7 @@ struct BlockProfile {
   static constexpr int output_offset(int degree) {
     int offset = EdgeTransport + Channels * Heads;
     for (int l = 1; l < degree; ++l) {
-      offset += aligned_floats(Heads * width_of(l));
+      offset += aligned4(Heads * width_of(l));
     }
     return offset;
   }
@@ -165,21 +175,6 @@ struct BlockProfile {
   static constexpr int record_width(int descriptor_stride) {
     return edge_section_offset(descriptor_stride) + EdgeSectionWidth;
   }
-};
-
-/// Destination rows of a block of the edge scans at most, and the numbers of
-/// rows that a block may take, the powers of two up to it (scan_block_rows in
-/// block_kernel.cuh).
-constexpr int kBlockRows = 4;
-constexpr int kBlockRowCounts = 3;
-static_assert(kBlockRows == 1 << (kBlockRowCounts - 1),
-              "a block takes the powers of two up to kBlockRows rows");
-
-/// The time of the waves of the blocks of an edge scan over the rows of the
-/// whole system for one, two, ..., kBlockRows rows per block, in a unit of
-/// the scan (scan_waves in block_kernel.cuh).
-struct ScanWaves {
-  long time[kBlockRowCounts] = {};
 };
 
 /// Arguments of one stage of a further block over one run of nodes.
@@ -200,11 +195,7 @@ struct BlockArguments {
   int descriptor_stride = 0;
   int descriptor_divisor_offset = 0;
   int moment_width = 0;
-  int state_width = 0;
   int state_stride = 0;
-  /// Row strides of the halo-exchanged source and cotangent buffers.
-  int source_stride = 0;
-  int cotangent_stride = 0;
   /// Destination rows per block of the edge scans for which the grid of a
   /// launch provides; the blocks take as many or more (scan_block_rows).
   int grid_rows = 0;
@@ -272,32 +263,10 @@ enum class BlockStage : int {
   MapBackward = 4,
 };
 
-/// Stages of the first block that the composition of several blocks launches
-/// one at a time, where a single block launches them together.
-enum class FirstStage : int {
-  /// The invariant readout of ``state_out`` into ``descriptor``.
-  Readout = 0,
-  /// The readout VJP of ``descriptor_gradient`` at ``state`` into
-  /// ``moment_gradient``.
-  NodeBackward = 1,
-  /// The edge scans of the backward from ``moment_gradient``.
-  EdgeBackward = 2,
-};
-
-/// One stage of a further block for one scalar width and angular degree. Every
-/// width of DPA4C_FOR_EACH_CHANNEL and every degree from 2 to 4 is
-/// instantiated in a generated block shard (``c<width>_l<degrees>_block.cu``,
-/// configured by dpa4c/infer/sources.cmake).
+/// Each enabled DPA4C_BISPECTRUM_BLOCK entry instantiates one specialization.
 template <int Channels, int Lmax>
 void launch_block(BlockStage stage,
                   const BlockArguments& arguments,
                   cudaStream_t stream);
-
-/// One stage of the first block, instantiated beside launch_forward /
-/// launch_backward for each SpinLayout shard.
-template <int Channels, int Lmax, SpinLayout Layout>
-void launch_first_stage(FirstStage stage,
-                        const Arguments& arguments,
-                        cudaStream_t stream);
 
 }  // namespace deepmd_dpa4c

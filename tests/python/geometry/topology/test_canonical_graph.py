@@ -17,7 +17,6 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.execution.neighbor.canonical_graph import (
     INT32_MAX,
-    BorderPlan,
     CanonicalGraph,
     canonical_graph_from_neighbor_graph,
     canonical_graph_from_pairs,
@@ -27,6 +26,10 @@ from deepmd.execution.neighbor.canonical_graph import (
     neighbor_graph_from_canonical,
     validate_canonical_graph_shapes,
     validate_reciprocal_canonical_graph,
+)
+
+from ..search.graph_checks import (
+    assert_canonical_edges,
 )
 
 
@@ -124,21 +127,8 @@ def test_reciprocity_checks_periodic_images_and_duplicate_counts() -> None:
         validate_reciprocal_canonical_graph(graph)
 
 
-def test_reciprocity_matching_accepts_periodic_roundoff() -> None:
-    graph = canonical_graph_from_pairs(
-        torch.tensor([0, 0, 1, 1]),
-        torch.tensor([1, 1, 0, 0]),
-        torch.tensor(
-            [[1e-7, 1.0, 0.0], [0.0, 2.0, 0.0], [0.0, -1.0, 0.0], [-1e-7, -2.0, 0.0]]
-        ),
-        torch.tensor([2]),
-        2,
-    )
-    validate_reciprocal_canonical_graph(graph)
-
-
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_periodic_self_images_are_matched_without_host_transfers(device: str) -> None:
+def test_periodic_self_images_need_no_host_vector_matching(device: str) -> None:
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is required")
     coord = torch.zeros(4, 1, 3, dtype=torch.float64, device=device)
@@ -158,6 +148,7 @@ def test_periodic_self_images_are_matched_without_host_transfers(device: str) ->
 def test_only_ambiguous_image_groups_reach_host_matching(device: str) -> None:
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is required")
+    # The first four edges pair periodic images with roundoff in x.
     center = torch.tensor([0, 0, 1, 1, 2, 3, 4, 4], device=device)
     source = torch.tensor([1, 1, 0, 0, 3, 2, 4, 4], device=device)
     vector = torch.tensor(
@@ -250,6 +241,13 @@ def test_index_byte_carrier_preserves_words_without_copy(dtype: torch.dtype) -> 
         )
 
 
+def test_canonical_carrier_requires_a_valid_index_width() -> None:
+    graph = canonical_graph_from_neighbor_graph(_generic_graph(2))
+    source = torch.zeros((2, 5), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="word width"):
+        validate_canonical_graph_shapes(replace(graph, source=source), 1)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("edge_count", [0, 1, 5])
 def test_pairs_preserve_geometry_and_both_csr_views(
@@ -268,42 +266,7 @@ def test_pairs_preserve_geometry_and_both_csr_views(
         4,
     )
     validate_canonical_graph_shapes(graph, 4)
-    torch.testing.assert_close(
-        graph.destination_row_ptr.diff(), torch.bincount(center, minlength=4)
-    )
-    torch.testing.assert_close(
-        graph.source_row_ptr.diff(), torch.bincount(source, minlength=4)
-    )
-    destination = torch.repeat_interleave(
-        torch.arange(4, device=device), graph.destination_row_ptr.diff()
-    )
-    payload = (
-        torch.cat(
-            (
-                destination[:, None],
-                graph.source[:edge_count].to(torch.int64)[:, None],
-                graph.edge_vec[:edge_count],
-            ),
-            dim=1,
-        )
-        .cpu()
-        .tolist()
-    )
-    expected = (
-        torch.cat((center[:, None], source[:, None], vectors[:edge_count]), dim=1)
-        .cpu()
-        .tolist()
-    )
-    assert sorted(payload) == sorted(expected)
-    by_source = graph.source.to(torch.int64).index_select(
-        0, graph.source_order[:edge_count].to(torch.int64)
-    )
-    torch.testing.assert_close(
-        by_source,
-        torch.repeat_interleave(
-            torch.arange(4, device=device), graph.source_row_ptr.diff()
-        ),
-    )
+    assert_canonical_edges(graph, center, source, vectors[:edge_count])
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -347,6 +310,7 @@ def test_neighbor_graph_view_spreads_guards_over_the_nodes(
     physical = int(compact.destination_row_ptr[-1])
     slot = torch.arange(storage, device=device)
     torch.testing.assert_close(view.edge_mask, slot < physical)
+    torch.testing.assert_close(view.edge_vec[:physical], compact.edge_vec[:physical])
     torch.testing.assert_close(
         view.edge_index[0, :physical], compact.source[:physical].to(torch.int64)
     )
@@ -378,271 +342,67 @@ def test_neighbor_graph_view_spreads_guards_over_the_nodes(
         torch.testing.assert_close(getattr(view, name), getattr(rebuilt, name))
 
 
-def _border_exchange_available() -> bool:
-    """Whether the loaded operator library carries the border exchange."""
-    import deepmd.execution.runtime.cxx_op  # noqa: F401
-
-    return hasattr(torch.ops.deepmd, "border_exchange")
-
-
-def _border_plan(device: str) -> tuple[BorderPlan, torch.Tensor]:
-    """A plan of three self swaps whose last forwards a row the first received.
-
-    Returns the plan of a node set of four owned rows and four halo rows, and
-    the row every row of that set holds after the exchange.
-    """
-    plan = BorderPlan(
-        send_nodes=torch.tensor([1, 3, 0, 4], dtype=torch.int32, device=device),
-        swaps=torch.tensor(
-            [[0, 0, 2, 2, 4], [0, 0, 1, 1, 6], [0, 0, 1, 1, 7]], dtype=torch.int32
-        ),
-        communicator=torch.zeros(1, dtype=torch.int64),
-    )
-    return plan, torch.tensor([0, 1, 2, 3, 1, 3, 0, 1], device=device)
-
-
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_border_exchange_refreshes_halo_rows_and_returns_their_gradient(
-    device: str, dtype: torch.dtype
+@pytest.mark.parametrize(
+    ("nodes", "count"),
+    [(1, 0), (1, 1), (1, 2), (3, 0), (3, 1), (3, 2), (3, 3), (3, 4)],
+)
+def test_omitting_source_csr_preserves_the_physical_graph(
+    nodes: int, count: int
 ) -> None:
-    """The exchange copies owners into halo rows; its gradient folds back.
-
-    The halo rows take the rows of the atoms they image, an image of an image
-    included, and the gradient of every halo row is added onto that atom,
-    while the halo rows, whose input values the exchange overwrites, receive
-    none: the exchange matches the gather by the owner of every row.
-    """
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is unavailable")
-    if not _border_exchange_available():
-        pytest.skip("the operator library lacks the border exchange")
-    plan, owner = _border_plan(device)
-    generator = torch.Generator(device="cpu").manual_seed(5)
-    rows = torch.randn(8, 6, generator=generator, dtype=dtype).to(device)
-    cotangent = torch.randn(8, 6, generator=generator, dtype=dtype).to(device)
-    rows.requires_grad_(True)
-    refreshed = plan.exchange(rows)
-    (gradient,) = torch.autograd.grad(refreshed, rows, cotangent)
-    reference_rows = rows.detach().clone().requires_grad_(True)
-    reference = reference_rows[owner]
-    (reference_gradient,) = torch.autograd.grad(reference, reference_rows, cotangent)
-    torch.testing.assert_close(refreshed, reference, rtol=0, atol=0)
-    torch.testing.assert_close(gradient, reference_gradient)
-    assert bool((gradient[4:] == 0).all())
-
-
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_prepared_border_forwards_only_demanded_images(
-    device: str, dtype: torch.dtype
-) -> None:
-    """A corner image needs both intermediate ghosts in earlier swaps."""
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is unavailable")
-    if not _border_exchange_available():
-        pytest.skip("the operator library lacks the border exchange")
-    send = torch.tensor([0, 1, 2, 3, 4, 5], dtype=torch.int32, device=device)
-    table = torch.tensor(
-        [[0, 0, 2, 2, 2], [0, 0, 2, 2, 4], [0, 0, 2, 2, 6]], dtype=torch.int32
+    """For one node, a full source CSR and its placeholder can have identical shapes."""
+    if nodes == 1:
+        center = source = torch.zeros(count, dtype=torch.int64)
+        vectors = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]
+    else:
+        center = torch.tensor([0, 0, 1, 2][:count], dtype=torch.int64)
+        source = torch.tensor([1, 2, 2, 0][:count], dtype=torch.int64)
+        vectors = [[1, 0, 0], [0, 1, 0], [0.5, 0.5, 0], [0, 0, 1]]
+    vec = torch.tensor(vectors[:count], dtype=torch.float64).reshape(count, 3)
+    n_node = torch.tensor([nodes])
+    full = canonical_graph_from_pairs(center, source, vec, n_node, nodes)
+    lean = canonical_graph_from_pairs(
+        center, source, vec, n_node, nodes, with_source_csr=False
     )
-    comm = torch.zeros(1, dtype=torch.int64)
-    needed = torch.zeros(8, dtype=torch.int32, device=device)
-    rows = torch.arange(8 * 37, dtype=dtype, device=device).reshape(8, 37)
-    previous = None
-    for owner in (0, 1):
-        # The storage of both the send list and the mask survives a rebuild.
-        needed.zero_()
-        needed[6 + owner] = 1
-        swaps, nccl = torch.ops.deepmd.prepare_border_exchange(
-            send, table, comm, 8, needed, previous, False
+    for field in ("n_node", "n_local", "source", "edge_vec", "destination_row_ptr"):
+        torch.testing.assert_close(
+            getattr(full, field), getattr(lean, field), rtol=0, atol=0
         )
-        assert not nccl
-        plan = BorderPlan(send_nodes=send, swaps=swaps, communicator=comm)
-        source = rows.clone().requires_grad_()
-        result = plan.exchange(source)
-        expected = rows.clone()
-        expected[2 + owner :: 2] = rows[owner]
-        torch.testing.assert_close(result, expected, rtol=0, atol=0)
-        # Every untouched image retains its incoming gradient. The two
-        # forwarded images and the requested corner contribute to the owner.
-        weights = rows + 1
-        (gradient,) = torch.autograd.grad(result, source, weights)
-        expected_gradient = weights.clone()
-        expected_gradient[owner] += weights[2 + owner :: 2].sum(dim=0)
-        expected_gradient[2 + owner :: 2] = 0
-        torch.testing.assert_close(gradient, expected_gradient, rtol=0, atol=0)
-        previous = swaps
-    torch.testing.assert_close(send, torch.arange(6, dtype=torch.int32, device=device))
+    for tensor in (lean.source_row_ptr, lean.source_order):
+        assert tensor.dtype == torch.int64
+        assert tensor.shape == (2,)
+        assert tensor.device == lean.source.device
+        assert tensor.is_contiguous()
+        torch.testing.assert_close(tensor, torch.zeros(2, dtype=torch.int64))
+    assert lean.source.shape == (max(count, 2),)
+    assert lean.edge_vec.shape == (max(count, 2), 3)
+    assert int(lean.destination_row_ptr[-1]) == count
+    if nodes == 1 and count == 2:
+        assert full.source_order.tolist() == [0, 1]
+        assert full.source_row_ptr.tolist() == [0, 2]
+    validate_canonical_graph_shapes(full, nodes)
+    validate_canonical_graph_shapes(lean, nodes)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_border_repeated_indices_and_reverse_order(device: str) -> None:
-    """Duplicates require reduction and overlapping swaps add in reverse order."""
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is unavailable")
-    if not _border_exchange_available():
-        pytest.skip("the operator library lacks the border exchange")
-    send = torch.tensor([0, 1, 0, 0, 1, 1], dtype=torch.int32, device=device)
-    table = torch.tensor(
-        [[0, 0, 4, 4, 2], [0, 0, 1, 1, 6], [0, 0, 1, 1, 7]], dtype=torch.int32
+@pytest.mark.parametrize("reciprocal", [False, True])
+def test_multi_frame_and_reciprocity_without_source_csr(reciprocal: bool) -> None:
+    """Multi-frame node counts and reciprocal validation ignore placeholder CSR."""
+    n_node = torch.tensor([2, 2], dtype=torch.int64)
+    center = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+    source = torch.tensor([1, 0, 3, 2], dtype=torch.int64)
+    vec = torch.tensor(
+        [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]],
+        dtype=torch.float64,
     )
-    comm = torch.zeros(1, dtype=torch.int64)
-    # Row zero requires stable additions within a swap. Row one requires
-    # descending swap order. Reordering either sum loses its small term.
-    cotangent = torch.tensor(
-        [0, 0, 2**26, 1, -(2**26), 3, -(2**26), 2**26],
-        dtype=torch.float32,
-        device=device,
-    )[:, None].expand(-1, 513)
-    prepared, _ = torch.ops.deepmd.prepare_border_exchange(
-        send, table, comm, 8, None, None, False
+    if not reciprocal:
+        center, source, vec = center[:3], source[:3], vec[:3]
+    lean = canonical_graph_from_pairs(
+        center, source, vec, n_node, 4, with_source_csr=False
     )
-    for swaps in (table, prepared):
-        plan = BorderPlan(send_nodes=send, swaps=swaps, communicator=comm)
-        source = torch.zeros_like(cotangent, requires_grad=True)
-        (gradient,) = torch.autograd.grad(plan.exchange(source), source, cotangent)
-        expected = torch.zeros_like(cotangent)
-        expected[0] = 3
-        expected[1] = 1
-        torch.testing.assert_close(gradient, expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("accelerator", [False, True])
-@pytest.mark.mpi
-def test_partition_border_on_empty_and_ghost_only_ranks(accelerator: bool) -> None:
-    """A ghost-only intermediary forwards demand while an empty rank stays idle."""
-    if not _border_exchange_available() or not bool(torch.ops.deepmd.enable_mpi()):
-        pytest.skip("MPI operators are unavailable")
-    mpi = pytest.importorskip("mpi4py.MPI")
-    world = mpi.COMM_WORLD
-    if world.size < 4:
-        pytest.skip("run with at least four MPI ranks")
-    device = torch.device("cpu")
-    if accelerator:
-        local = world.Split_type(mpi.COMM_TYPE_SHARED)
-        available = torch.cuda.device_count() >= local.size
-        device = torch.device("cuda", local.rank)
-        local.Free()
-        if not world.allreduce(available, op=mpi.LAND):
-            pytest.skip("requires one CUDA device per local rank")
-
-    # Reverse the partition rank order so accidentally using MPI_COMM_WORLD
-    # cannot deliver the expected owner. Rank 2 requests all but the first
-    # row through rank 1. The resulting 256 rows exceed 512 KiB for the
-    # wide features and fit a direct peer write for the FP64 forces.
-    partition = world.Split(0, -world.rank)
-    rank = partition.rank
-    size = partition.size
-    count = 257
-    nodes = count if rank < 3 else 0
-    send = torch.arange(count if rank < 2 else 0, dtype=torch.int32, device=device)
-    first = count if rank == 0 else 0
-    swaps = []
-    for i in range(2):
-        sent = count if rank == i else 0
-        received = count if rank == i + 1 else 0
-        swaps.append([(rank + 1) % size, (rank - 1) % size, sent, received, first])
-        first += received
-    table = torch.tensor(swaps, dtype=torch.int32)
-    communicator = torch.tensor([mpi._addressof(partition)], dtype=torch.int64)
-    mask = torch.zeros(nodes, dtype=torch.int32, device=device)
-    rows = torch.full((nodes, 513), float(rank), device=device)
-    payload = torch.arange((count - 1) * 513, device=device).view(-1, 513)
-    cotangent = torch.zeros_like(rows)
-    expected_gradient = torch.zeros_like(rows)
-    force = torch.zeros((nodes, 3), dtype=torch.float64, device=device)
-    if rank == 0:
-        rows[1:] = payload
-        expected_gradient[1:] = 1
-        force[1:] = 2**-31
-    if rank == 2:
-        mask[1:] = 1
-        cotangent[1:] = 1
-        force[1:] = 1
-    rows.requires_grad_(True)
-    ops = torch.ops.deepmd
-
-    def evaluate(plan: BorderPlan) -> tuple[torch.Tensor, ...]:
-        result = plan.exchange(rows)
-        (gradient,) = torch.autograd.grad(result, rows, cotangent)
-        folded = force.clone()
-        ops.border_accumulate_(folded, send, plan.swaps, communicator)
-        return result.detach(), gradient, folded
-
-    def check(outputs: tuple[torch.Tensor, ...], scale: int = 1) -> None:
-        result, gradient, folded = outputs
-        expected = rows.detach().clone()
-        if rank in (1, 2):
-            expected[1:] = payload * scale
-        torch.testing.assert_close(result, expected, rtol=0, atol=0)
-        torch.testing.assert_close(gradient, expected_gradient * scale, rtol=0, atol=0)
-        if rank == 0:
-            torch.testing.assert_close(folded[1:], scale + force[1:], rtol=0, atol=0)
-        if accelerator:
-            torch.cuda.synchronize(device)
-
-    previous = None
-    for generation in range(3):
-        prepared, capable = ops.prepare_border_exchange(
-            send, table, communicator, nodes, mask, previous, True
-        )
-        plan = BorderPlan(send_nodes=send, swaps=prepared, communicator=communicator)
-        previous = prepared
-        check(evaluate(plan))
-        if not capable:
-            break
-        activation = ops.activate_border_transport(prepared)
-        if not activation:
-            break
-        # Only the middle generation can reuse warm registered packets.
-        if activation == 1:
-            check(evaluate(plan))
-        else:
-            assert activation == 2 and generation == 1
-        if nodes:
-            with torch.cuda.device(device):
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, capture_error_mode="thread_local"):
-                    outputs = evaluate(plan)
-                # Each replay must overwrite both directions of the warm packet.
-                for scale in (2, 1):
-                    if rank == 0:
-                        rows.detach()[1:] = payload * scale
-                    if rank == 2:
-                        cotangent[1:] = scale
-                        force[1:] = scale
-                    graph.replay()
-                    check(outputs, scale)
-                graph.reset()
-        partition.Barrier()
-        ops.select_border_transport(prepared, False, settled=generation == 1)
-        check(evaluate(plan))
-    partition.Free()
-
-
-@pytest.mark.mpi
-def test_partition_rejects_one_invalid_border_mask() -> None:
-    """A local input error must reach all ranks before demand propagation."""
-    if not _border_exchange_available() or not bool(torch.ops.deepmd.enable_mpi()):
-        pytest.skip("MPI operators are unavailable")
-    mpi = pytest.importorskip("mpi4py.MPI")
-    world = mpi.COMM_WORLD
-    if world.size < 2:
-        pytest.skip("run with at least two MPI ranks")
-    rank = world.rank
-    table = torch.tensor(
-        [[(rank + 1) % world.size, (rank - 1) % world.size, 2, 2, 2]],
-        dtype=torch.int32,
-    )
-    mask = torch.ones(3 if rank == 1 else 4, dtype=torch.int32)
-    with pytest.raises(RuntimeError, match="prepare_border_exchange"):
-        torch.ops.deepmd.prepare_border_exchange(
-            torch.arange(2, dtype=torch.int32),
-            table,
-            torch.tensor([mpi._addressof(world)], dtype=torch.int64),
-            4,
-            mask,
-            None,
-            False,
-        )
+    assert lean.source_row_ptr.tolist() == [0, 0]
+    assert lean.source_order.tolist() == [0, 0]
+    torch.testing.assert_close(lean.n_node, n_node, rtol=0, atol=0)
+    if reciprocal:
+        validate_reciprocal_canonical_graph(lean)
+    else:
+        with pytest.raises(ValueError, match="bidirectional"):
+            validate_reciprocal_canonical_graph(lean)

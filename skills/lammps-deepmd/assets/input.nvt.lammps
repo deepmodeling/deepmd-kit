@@ -7,6 +7,7 @@ timestep 0.0005
 thermo 1
 thermo_style custom step atoms temp pe ke etotal press vol
 thermo_modify format float %.15g
-dump trajectory all custom 1 trajectory.lammpstrj id type element x y z fx fy fz
+variable trajectory index trajectory.lammpstrj
+dump trajectory all custom 1 ${trajectory} id type element x y z fx fy fz
 dump_modify trajectory element O H sort id format float %.16g
 run 2

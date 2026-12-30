@@ -11,7 +11,6 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
-    PRECISION_DICT,
     cast_precision,
     get_xp_precision,
 )
@@ -30,6 +29,7 @@ from .se import (
 from .se_angular import (
     angular_pairs,
     angular_rows,
+    angular_terms,
     has_angular_mean,
 )
 
@@ -47,18 +47,14 @@ class DescrptSeT(SpeciesSE):
         \mathcal{D}^i = \sum_{t_j \le t_k} \frac{1}{N_{t_j} N_{t_k}} \sum_{j \in t_j, k \in t_k} \tilde{g}_{jk} \, \mathcal{N}_{t_j, t_k}(\tilde{g}_{jk}),
 
     where :math:`\tilde{g}_{jk} = \boldsymbol{rr}_j \cdot \boldsymbol{rr}_k` is the dot product
-    of the smoothed directional vectors from the environment matrix, :math:`N_{t_j}` and
+    of the normalized directional vectors from the environment matrix, :math:`N_{t_j}` and
     :math:`N_{t_k}` are the configured capacities of the two neighbor types, and
     :math:`\mathcal{N}_{t_j, t_k}` is their embedding network. Only types with
     positive capacity enter the sum. Each same-type block includes both
     orders of every pair and the diagonal.
 
-    The smoothed directional vector :math:`\boldsymbol{rr}_j` is computed as:
-
-    .. math::
-        \boldsymbol{rr}_j = s(r_{ji}) \frac{\boldsymbol{R}_j - \boldsymbol{R}_i}{r_{ji}},
-
-    where :math:`s(r)` is the switching function.
+    Each vector contains the three directional components of the
+    normalized environment matrix row for that neighbor slot.
 
     Parameters
     ----------
@@ -69,30 +65,29 @@ class DescrptSeT(SpeciesSE):
     sel : list[int]
             Neighbor capacity of each species, in type-map order.
     neuron : list[int]
-            Number of neurons in each hidden layer of the embedding network
+            Widths of the embedding layers.
     resnet_dt : bool
             Time-step `dt` in the resnet construction:
             y = x + dt * \phi (Wx + b)
     set_davg_zero : bool
             Set the shift of embedding net input to zero.
     activation_function : str
-            The activation function in the embedding net. Supported options are |ACTIVATION_FN|
+            Activation function of the embedding network.
     env_protection : float
             Protection parameter to prevent division by zero errors during environment matrix calculations.
     exclude_types : list[list[int]]
             The excluded pairs of types which have no interaction with each other.
             For example, `[[0, 1]]` means no interaction between type 0 and type 1.
     precision : str
-            The precision of the embedding net parameters. Supported options are |PRECISION|
+            Precision of the embedding network parameters.
     trainable : bool
-            If the weights of embedding net are trainable.
+            Whether to train the embedding network weights.
     seed : int, Optional
             Random seed for initializing the network parameters.
     type_map: list[str], Optional
-            A list of strings. Give the name to each type of atoms.
+            Element names in type-map order.
     ntypes : int
-            Number of element types.
-            Not used in this descriptor, only to be compat with input.
+            The number of species is inferred from ``len(sel)``.
     """
 
     def __init__(
@@ -130,9 +125,6 @@ class DescrptSeT(SpeciesSE):
             ndim=2,
             components=4,
         )
-        self.filter_neuron = self.neuron
-        self.prec = PRECISION_DICT[precision]
-        self.seed = seed
         # Symmetric neighbor pairs only use the upper triangle. The lower
         # triangle retains its parameter slots, independent of exclusions.
         for first, second in itertools.combinations(range(self.ntypes), 2):
@@ -140,10 +132,6 @@ class DescrptSeT(SpeciesSE):
 
     def get_dim_out(self) -> int:
         """Returns the output dimension of this descriptor."""
-        return self.neuron[-1]
-
-    def get_dim_emb(self) -> int:
-        """Returns the embedding (g2) dimension of this descriptor."""
         return self.neuron[-1]
 
     def get_rotation_dim(self) -> int:
@@ -166,40 +154,16 @@ class DescrptSeT(SpeciesSE):
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, None, None, None, Array]:
-        """Compute the descriptor.
+        """Return invariants, three None entries and switches.
 
-        Parameters
-        ----------
-        coord_ext
-            The extended coordinates of atoms. shape: nf x (nallx3)
-        atype_ext
-            The extended atom types. shape: nf x nall
-        nlist
-            The neighbor list. shape: nf x nloc x nnei
-        mapping
-            The index mapping from extended to local region. not used by this descriptor.
-
-        Returns
-        -------
-        descriptor
-            The descriptor. shape: nf x nloc x ng
-        gr
-            The rotationally equivariant and permutationally invariant single particle
-            representation.
-            This descriptor returns None.
-        g2
-            The rotationally invariant pair-partical representation.
-            This descriptor returns None.
-        h2
-            The rotationally equivariant pair-partical representation.
-            This descriptor returns None.
-        sw
-            The smooth switch function.
+        The invariants have shape (nf, nloc, dim_out). Exclusions mask the
+        input features and leave the EnvMat switches of shape
+        (nf, nloc, nnei, 1) intact.
         """
         del mapping
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         # nf x nloc x nnei x 4
-        rr, diff, ww = self.env_mat(
+        rr, _, ww = self.env_mat(
             coord_ext,
             atype_ext,
             nlist,
@@ -210,43 +174,24 @@ class DescrptSeT(SpeciesSE):
         sec = self.sel_cumsum
 
         ng = self.neuron[-1]
-        result = xp.zeros(
-            [nf * nloc, ng],
-            dtype=get_xp_precision(xp, self.precision),
-            device=array_api_compat.device(coord_ext),
-        )
-        exclude_mask = self.emask(nlist, atype_ext)
-        # merge nf and nloc axis, so for type_one_side == False,
-        # we don't require atype is the same in all frames
-        exclude_mask = xp.reshape(exclude_mask, (nf * nloc, nnei))
-        rr = xp.reshape(rr, (nf * nloc, nnei, 4))
+        result = 0
+        keep = self.emask(nlist, atype_ext)
+        directions = rr[..., 1:] * xp.astype(keep[..., None], rr.dtype)
+        directions = xp.reshape(directions, (nf * nloc, nnei, 3))
 
-        for embedding_idx in itertools.product(
-            range(self.ntypes), repeat=self.embeddings.ndim
-        ):
-            ti, tj = embedding_idx
-            if ti <= tj:
-                # avoid repeat calculation
-                # nfnl x nt_i x 3
-                rr_i = rr[:, sec[ti] : sec[ti + 1], 1:]
-                mm_i = exclude_mask[:, sec[ti] : sec[ti + 1]]
-                rr_i = rr_i * xp.astype(mm_i[:, :, None], rr_i.dtype)
-                # nfnl x nt_j x 3
-                rr_j = rr[:, sec[tj] : sec[tj + 1], 1:]
-                mm_j = exclude_mask[:, sec[tj] : sec[tj + 1]]
-                rr_j = rr_j * xp.astype(mm_j[:, :, None], rr_j.dtype)
-                # nfnl x nt_i x nt_j
-                env_ij = xp.sum(rr_i[:, :, None, :] * rr_j[:, None, :, :], axis=-1)
-                # Apply the scalar embedding to all ordered pairs in this block.
-                values = se_embedding(
-                    self, embedding_idx, xp.reshape(env_ij, (-1, 1)), angular=True
-                )
-                gg = xp.reshape(values, (*env_ij.shape, ng))
-                # nfnl x nt_i x nt_j x ng
-                res_ij = xp.sum(env_ij[:, :, :, None] * gg, axis=(1, 2))
-                result += res_ij * self._pair_scale(ti, tj)
+        for ti, tj in itertools.combinations_with_replacement(range(self.ntypes), 2):
+            left = directions[:, sec[ti] : sec[ti + 1], :]
+            right = directions[:, sec[tj] : sec[tj + 1], :]
+            # Same-species blocks retain both orientations and the diagonal.
+            dot = xp.sum(left[:, :, None, :] * right[:, None, :, :], axis=-1)
+            values = se_embedding(
+                self, (ti, tj), xp.reshape(dot, (-1, 1)), angular=True
+            )
+            gg = xp.reshape(values, (*dot.shape, ng))
+            total = xp.sum(angular_terms(dot[..., None], gg), axis=(1, 2))
+            result = result + total * self._pair_scale(ti, tj)
         # nf x nloc x ng
-        result = xp.reshape(result, (nf, nloc, ng))
+        result = xp.reshape(xp.astype(result, rr.dtype, copy=False), (nf, nloc, ng))
         return result, None, None, None, ww
 
     def call_graph(
@@ -286,7 +231,8 @@ class DescrptSeT(SpeciesSE):
             embedding = se_embedding(self, (ti, tj), pairs.dot, angular=True)
             scale = self._pair_scale(ti, tj)
             result = result + pairs.reduce(embedding, atype.shape[0]) * scale
-        return GraphFeatures.for_fitting(result)
+        dtype = get_xp_precision(xp, self.precision)
+        return GraphFeatures.for_fitting(xp.astype(result, dtype, copy=False))
 
     def serialize(self) -> dict:
         """Write the descriptor configuration, weights and normalization."""

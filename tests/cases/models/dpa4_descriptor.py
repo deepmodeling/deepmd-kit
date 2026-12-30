@@ -6,7 +6,7 @@ from deepmd.config.presets import (
 )
 
 from ..data.cluster import (
-    build_neighbor_list_np,
+    make_inputs,
 )
 
 
@@ -27,9 +27,8 @@ def preset_descriptor_options(preset: str, **overrides: object) -> dict:
 def descriptor_cluster(
     seed: int, n_atoms: int, nsel: int, rcut: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """A two-element cluster with every neighbor within the cutoff."""
-    rng = np.random.default_rng(seed)
-    coord = rng.uniform(0.0, 3.2, size=(n_atoms, 3))
-    atype = rng.integers(0, 2, size=n_atoms)
-    nlist = build_neighbor_list_np(coord[None], rcut, nsel)
-    return coord.reshape(1, -1), atype.reshape(1, -1), nlist
+    """Sample one two-species cluster and return its distance-ranked neighbor list."""
+    coord, atype, nlist = make_inputs(
+        seed=seed, nf=1, nloc=n_atoms, rcut=rcut, nnei=nsel, ntypes=2, extent=3.2
+    )
+    return coord.reshape(1, -1), atype, nlist

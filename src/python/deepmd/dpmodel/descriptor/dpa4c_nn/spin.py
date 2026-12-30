@@ -28,7 +28,7 @@ Family        :math:`\ell`  :math:`\sigma`  Content
 ``V``         1             1               centre and neighbour spin vectors
 ``P``         1             1               bond-projected neighbour spins
 ``Q``         2             0               centre and neighbour spin quadrupoles
-``M0``        0             0               neighbour moment magnitude
+``M0``        0             0               weighted squared spin norm
 ``Mw``        0             0               magnetic effective coordination
 ============  ============  ==============  ====================================
 
@@ -64,14 +64,9 @@ by the shared projected-spin channels; there is no independent general
 antisymmetric exchange tensor. ``exchange`` omits this family and is invariant
 under independent spin-space rotations.
 
-``Mw`` is the one family that does not read the spin *value*: it is the
-radially weighted count of neighbours that carry a magnetic degree of freedom
-at all, and it is therefore nonzero even at vanishing spin. It is retained
-because every other spin family vanishes with the moments, so without it the
-readout cannot distinguish a neighbourhood with no magnetic species from a
-magnetic neighbourhood that happens to be demagnetized -- the distinction that
-separates a paramagnetic configuration from a non-magnetic one. Being
-independent of the spin value, it contributes nothing to the magnetic force.
+``Mw`` measures the weighted coordination of spin-enabled neighbors even
+when their moments vanish. It is independent of the spin values and does
+not contribute to the magnetic force.
 """
 
 from __future__ import (
@@ -99,6 +94,13 @@ from deepmd.dpmodel.descriptor.dpa4c_nn.utils import (
     half_gram,
     half_gram_layout,
 )
+from deepmd.dpmodel.math.cartesian_harmonics import (
+    harmonic_blocks,
+)
+from deepmd.dpmodel.nn.parameters import (
+    restore_parameters,
+    serialize_parameters,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -106,13 +108,13 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
     get_xp_precision,
+    is_half_precision,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
-
-from .geometry import (
-    build_angular_basis,
+from deepmd.dpmodel.spin import (
+    validate_spin_mode,
 )
 
 if TYPE_CHECKING:
@@ -122,6 +124,9 @@ if TYPE_CHECKING:
 
     from deepmd.dpmodel.array_api import (
         Array,
+    )
+    from deepmd.dpmodel.descriptor.type_tables import (
+        TypeSelection,
     )
 
 #: Number of quadrupole channels reduced over neighbours. One channel is
@@ -165,7 +170,132 @@ def derive_spin_channels(degree_channels: Sequence[int]) -> int:
     return int(degree_channels[2])
 
 
-class SpinChannels(NativeOP):
+class SpinLayout:
+    """Dimensions and packing of magnetic features for a degree profile."""
+
+    def __init__(self, degree_channels: Sequence[int], spin_mode: str) -> None:
+        self.spin_mode = validate_spin_mode(spin_mode)
+        self.degree_channels = [int(width) for width in degree_channels]
+        self.spin_channels = derive_spin_channels(self.degree_channels)
+
+    @property
+    def vector_width(self) -> int:
+        r"""Return the channel width of the joint degree-one spin block.
+
+        The block holds the on-site moment, the :math:`C_s` isotropic
+        neighbour channels ``V`` and the :math:`C_s` bond-projected neighbour
+        channels ``P`` in ``orbit`` mode. ``exchange`` omits ``P``.
+        ``P`` is given the full spin width rather than a
+        narrower one because the readout is linear in the emitted Gram
+        entries: the effective radial profile of an interaction is the span of
+        the channel amplitudes the fitting network mixes, so a narrower ``P``
+        would confine the symmetric anisotropic exchange to a smaller function
+        space than the isotropic exchange beside it and than the single-ion
+        anisotropy, which already reaches :math:`C_2=C_s` geometric channels
+        through its cross Gram. Reusing the leading :math:`C_s` amplitudes
+        costs no extra radial evaluation.
+        """
+        return 1 + self.spin_channels * (2 if self.spin_mode == "orbit" else 1)
+
+    @property
+    def quadrupole_width(self) -> int:
+        """Return the channel width of the degree-two spin block."""
+        return 1 + NEIGHBOR_QUADRUPOLE_CHANNELS
+
+    @property
+    def edge_width(self) -> int:
+        """Return the width of the per-edge payload reduced over neighbours.
+
+        The layout is ``[M0, Mw, V_neighbor, P_neighbor, Q_neighbor]`` with
+        the harmonic component as the outer axis of each non-scalar family,
+        matching the geometric moment convention. ``exchange`` omits ``P_neighbor``.
+        """
+        return (
+            2 * self.spin_channels
+            + 3 * self.spin_channels * (2 if self.spin_mode == "orbit" else 1)
+            + 5 * NEIGHBOR_QUADRUPOLE_CHANNELS
+        )
+
+    @property
+    def node_width(self) -> int:
+        """Return the width of the node-local on-site payload ``[V_o, Q_o]``."""
+        return 3 + 5
+
+    @property
+    def moment_width(self) -> int:
+        """Return the total spin moment width appended to the flat state."""
+        return self.edge_width + self.node_width
+
+    def get_dim_out(self) -> int:
+        """Return the invariant width contributed by the spin channels.
+
+        Returns
+        -------
+        int
+            Upper triangles of the two spin Grams, the full cross Gram against
+            the geometric degree-two moments in ``orbit`` mode, and the two
+            scalar families.
+        """
+        # The quadrupole Gram omits the on-site self-term.
+        return (
+            self.vector_width * (self.vector_width + 1) // 2
+            + self.quadrupole_width * (self.quadrupole_width + 1) // 2
+            - 1
+            + (
+                self.quadrupole_width * self.degree_channels[2]
+                if self.spin_mode == "orbit"
+                else 0
+            )
+            + 2 * self.spin_channels
+        )
+
+    def split_neighbors(
+        self, reduced: Array, onsite_vector: Array, onsite_tensor: Array, xp: Any
+    ) -> tuple[Array, Array, Array, Array]:
+        """Unpack normalized neighbor moments and join the on-site channels.
+
+        The reduced rows have shape ``(N, edge_width)``. The on-site vector
+        and quadrupole have shapes ``(N, 3)`` and ``(N, 5)``, respectively.
+        The two scalar blocks precede the joint vector and quadrupole blocks.
+        """
+        nodes = reduced.shape[0]
+        channels = self.spin_channels
+        neighbor_quadrupole = NEIGHBOR_QUADRUPOLE_CHANNELS
+        offset = 0
+        magnitude = reduced[:, offset : offset + channels]
+        offset += channels
+        coordination = reduced[:, offset : offset + channels]
+        offset += channels
+        neighbor_vector = xp.reshape(
+            reduced[:, offset : offset + 3 * channels],
+            (nodes, 3, channels),
+        )
+        offset += 3 * channels
+        bond_channels = channels if self.spin_mode == "orbit" else 0
+        neighbor_bond = xp.reshape(
+            reduced[:, offset : offset + 3 * bond_channels],
+            (nodes, 3, bond_channels),
+        )
+        offset += 3 * bond_channels
+        neighbor_tensor = xp.reshape(
+            reduced[:, offset : offset + 5 * neighbor_quadrupole],
+            (nodes, 5, neighbor_quadrupole),
+        )
+        # The on-site channel leads each block so that its Gram entries
+        # against the neighbour channels, which carry the two-body physics,
+        # occupy the first row of the upper triangle.
+        return (
+            magnitude,
+            coordination,
+            xp.concat(
+                [onsite_vector[:, :, None], neighbor_vector, neighbor_bond],
+                axis=-1,
+            ),
+            xp.concat([onsite_tensor[:, :, None], neighbor_tensor], axis=-1),
+        )
+
+
+class SpinChannels(SpinLayout, NativeOP):
     r"""Accumulate and contract the native spin channels of DPA4C.
 
     The per-atom spin enters through one conditioned node quantity
@@ -228,6 +358,9 @@ class SpinChannels(NativeOP):
         If ``use_spin`` does not have one entry per real atom type.
     """
 
+    _type_parameters = ("adam_spin_vector_weight", "adam_spin_quadrupole_weight")
+    parameter_names = (*_type_parameters, "spin_gate")
+
     def __init__(
         self,
         ntypes: int,
@@ -243,17 +376,11 @@ class SpinChannels(NativeOP):
             raise ValueError(
                 f"`use_spin` must contain {int(ntypes)} entries, got {len(use_spin)}"
             )
-        if spin_mode not in ("exchange", "orbit"):
-            raise ValueError(
-                f"Unknown spin_mode {spin_mode!r}; expected exchange or orbit"
-            )
-        self.spin_mode = spin_mode
+        super().__init__(degree_channels, spin_mode)
         self.ntypes = int(ntypes)
-        self.degree_channels = [int(width) for width in degree_channels]
         self.use_spin = [bool(flag) for flag in use_spin]
         self.precision = str(precision)
         self.trainable = bool(trainable)
-        self.spin_channels = derive_spin_channels(self.degree_channels)
         precision_dtype = PRECISION_DICT[self.precision.lower()]
 
         # === Per-type spin gate ===
@@ -301,10 +428,8 @@ class SpinChannels(NativeOP):
         # and at two spin orders, so no weight inside the branch gates all of
         # them, and a factor applied to the conditioned moment instead would
         # enter the invariants quadratically and leave zero a stationary
-        # point. The descriptor applies it to the CALIBRATED block (see
-        # ``DescrptDPA4C._readout``), so a closed gate contributes exactly
-        # zero whatever the measured calibration is, and the compressed path
-        # carries it as a factor on the inverse deviation alone.
+        # point. DescrptDPA4C.build_invariant_descriptor applies the gate
+        # after calibration so a closed gate zeros every spin feature.
         set_parameter(
             self,
             "spin_gate",
@@ -329,6 +454,16 @@ class SpinChannels(NativeOP):
         )
         set_buffer(self, "quadrupole_gram_index", quadrupole_index[1:])
         set_buffer(self, "quadrupole_gram_scale", quadrupole_scale[1:])
+
+    def remap_types(self, selection: TypeSelection) -> None:
+        """Select the magnetic rows and retain each table's final padding row."""
+        self.ntypes = len(selection.indices)
+        self.use_spin = [self.use_spin[i] for i in selection.indices]
+        set_buffer(self, "spin_mask", selection.rows(self.spin_mask), persistent=False)
+        set_buffer(self, "spin_reference", selection.rows(self.spin_reference))
+        for name in self._type_parameters:
+            weight = selection.rows(getattr(self, name))
+            set_parameter(self, name, weight, trainable=self.trainable)
 
     def call(self, spin_moments: Array, degree_two: Array) -> Array:
         r"""Contract the spin moments into invariants of even spin order.
@@ -369,7 +504,7 @@ class SpinChannels(NativeOP):
         return xp.concat([*parts, magnitude, coordination], axis=-1)
 
     def split(self, spin_moments: Array, xp: Any) -> tuple[Array, Array, Array, Array]:
-        """Split the flat spin moments into their five families.
+        """Unpack two scalar blocks, the joint vector block and the quadrupole block.
 
         Parameters
         ----------
@@ -381,7 +516,8 @@ class SpinChannels(NativeOP):
         Returns
         -------
         magnitude
-            Neighbour moment magnitudes with shape ``(N, spin_channels)``.
+            Weighted sums of squared conditioned neighbour spin norms with
+            shape ``(N, spin_channels)``.
         coordination
             Magnetic effective coordination with shape ``(N, spin_channels)``.
         vector
@@ -391,44 +527,12 @@ class SpinChannels(NativeOP):
         quadrupole
             Degree-two spin block with shape ``(N, 5, quadrupole_width)``.
         """
-        nodes = spin_moments.shape[0]
-        channels = self.spin_channels
-        neighbor_quadrupole = NEIGHBOR_QUADRUPOLE_CHANNELS
-        offset = 0
-        magnitude = spin_moments[:, offset : offset + channels]
-        offset += channels
-        coordination = spin_moments[:, offset : offset + channels]
-        offset += channels
-        neighbor_vector = xp.reshape(
-            spin_moments[:, offset : offset + 3 * channels],
-            (nodes, 3, channels),
-        )
-        offset += 3 * channels
-        bond_channels = channels if self.spin_mode == "orbit" else 0
-        neighbor_bond = xp.reshape(
-            spin_moments[:, offset : offset + 3 * bond_channels],
-            (nodes, 3, bond_channels),
-        )
-        offset += 3 * bond_channels
-        neighbor_tensor = xp.reshape(
-            spin_moments[:, offset : offset + 5 * neighbor_quadrupole],
-            (nodes, 5, neighbor_quadrupole),
-        )
-        offset += 5 * neighbor_quadrupole
-        onsite_vector = spin_moments[:, offset : offset + 3]
-        offset += 3
-        onsite_tensor = spin_moments[:, offset : offset + 5]
-        # The on-site channel leads each block so that its Gram entries
-        # against the neighbour channels, which carry the two-body physics,
-        # occupy the first row of the upper triangle.
-        return (
-            magnitude,
-            coordination,
-            xp.concat(
-                [onsite_vector[:, :, None], neighbor_vector, neighbor_bond],
-                axis=-1,
-            ),
-            xp.concat([onsite_tensor[:, :, None], neighbor_tensor], axis=-1),
+        end = self.edge_width
+        return self.split_neighbors(
+            spin_moments[:, :end],
+            spin_moments[:, end : end + 3],
+            spin_moments[:, end + 3 :],
+            xp,
         )
 
     def conditioned_spin(self, spin: Array, atype: Array) -> Array:
@@ -451,17 +555,19 @@ class SpinChannels(NativeOP):
         xp = array_api_compat.array_namespace(spin)
         device = array_api_compat.device(spin)
         dtype = get_xp_precision(xp, self.precision)
-        # The gate and the reference collapse into one multiplicative table,
-        # which costs one gather instead of two. Every reference entry is
-        # strictly positive -- the estimator seeds the table with ones and
-        # overwrites only strictly positive measurements, and both setters
-        # enforce it -- so the quotient is finite for every type, including
-        # the non-magnetic and padding rows whose gate is zero.
-        gate = xp_asarray_nodetach(xp, self.spin_mask[...], device=device)
-        reference = xp_asarray_nodetach(xp, self.spin_reference[...], device=device)
-        weight = xp.astype(gate / reference, dtype)
-        index = xp.astype(atype, xp.int64)
-        return xp.astype(spin, dtype) * xp.take(weight, index, axis=0)[:, None]
+        # The reciprocal of a representable reference moment can overflow
+        # float16 even when the normalized spin is close to one.
+        compute_dtype = xp.float32 if is_half_precision(dtype) else dtype
+        gate = xp_asarray_nodetach(
+            xp, self.spin_mask, dtype=compute_dtype, device=device
+        )
+        reference = xp_asarray_nodetach(
+            xp, self.spin_reference, dtype=compute_dtype, device=device
+        )
+        index = xp.astype(atype, xp.int64, copy=False)
+        weight = xp.take(gate / reference, index, axis=0)
+        scaled = xp.astype(spin, compute_dtype, copy=False) * weight[:, None]
+        return xp.astype(scaled, dtype, copy=False)
 
     def onsite_payload(self, conditioned_spin: Array, atype: Array) -> Array:
         r"""Build the node-local on-site spin moments.
@@ -499,7 +605,7 @@ class SpinChannels(NativeOP):
             index,
             axis=0,
         )
-        quadrupole = build_angular_basis(conditioned_spin, 2)[:, 4:9]
+        quadrupole = harmonic_blocks(conditioned_spin, lmin=2, lmax=2)[0]
         return xp.concat(
             [
                 conditioned_spin * vector_weight[:, None],
@@ -604,7 +710,7 @@ class SpinChannels(NativeOP):
                     (-1, 3 * channels),
                 )
             )
-        quadrupole = build_angular_basis(neighbor_spin, 2)[:, 4:9]
+        quadrupole = harmonic_blocks(neighbor_spin, lmin=2, lmax=2)[0]
         parts.append(
             xp.reshape(
                 quadrupole[:, :, None]
@@ -613,75 +719,6 @@ class SpinChannels(NativeOP):
             )
         )
         return xp.concat(parts, axis=-1)
-
-    @property
-    def vector_width(self) -> int:
-        r"""Return the channel width of the joint degree-one spin block.
-
-        The block holds the on-site moment, the :math:`C_s` isotropic
-        neighbour channels ``V`` and the :math:`C_s` bond-projected neighbour
-        channels ``P`` in ``orbit`` mode. ``exchange`` omits ``P``.
-        ``P`` is given the full spin width rather than a
-        narrower one because the readout is linear in the emitted Gram
-        entries: the effective radial profile of an interaction is the span of
-        the channel amplitudes the fitting network mixes, so a narrower ``P``
-        would confine the symmetric anisotropic exchange to a smaller function
-        space than the isotropic exchange beside it and than the single-ion
-        anisotropy, which already reaches :math:`C_2=C_s` geometric channels
-        through its cross Gram. Reusing the leading :math:`C_s` amplitudes
-        costs no extra radial evaluation.
-        """
-        return 1 + self.spin_channels * (2 if self.spin_mode == "orbit" else 1)
-
-    @property
-    def quadrupole_width(self) -> int:
-        """Return the channel width of the degree-two spin block."""
-        return 1 + NEIGHBOR_QUADRUPOLE_CHANNELS
-
-    @property
-    def edge_width(self) -> int:
-        """Return the width of the per-edge payload reduced over neighbours.
-
-        The layout is ``[M0, Mw, V_neighbor, P_neighbor, Q_neighbor]`` with
-        the harmonic component as the outer axis of each non-scalar family,
-        matching the geometric moment convention. ``exchange`` omits ``P_neighbor``.
-        """
-        return (
-            2 * self.spin_channels
-            + 3 * self.spin_channels * (2 if self.spin_mode == "orbit" else 1)
-            + 5 * NEIGHBOR_QUADRUPOLE_CHANNELS
-        )
-
-    @property
-    def node_width(self) -> int:
-        """Return the width of the node-local on-site payload ``[V_o, Q_o]``."""
-        return 3 + 5
-
-    @property
-    def moment_width(self) -> int:
-        """Return the total spin moment width appended to the flat state."""
-        return self.edge_width + self.node_width
-
-    def get_dim_out(self) -> int:
-        """Return the invariant width contributed by the spin channels.
-
-        Returns
-        -------
-        int
-            Upper triangles of the two spin Grams, the full cross Gram against
-            the geometric degree-two moments in ``orbit`` mode, and the two
-            scalar families.
-        """
-        return (
-            int(self.vector_gram_index.shape[0])
-            + int(self.quadrupole_gram_index.shape[0])
-            + (
-                self.quadrupole_width * self.degree_channels[2]
-                if self.spin_mode == "orbit"
-                else 0
-            )
-            + 2 * self.spin_channels
-        )
 
     def serialize(self) -> dict[str, Any]:
         """Serialize the spin channels.
@@ -703,11 +740,7 @@ class SpinChannels(NativeOP):
             "trainable": self.trainable,
             "@variables": {
                 "spin_reference": to_numpy_array(self.spin_reference),
-                "adam_spin_vector_weight": to_numpy_array(self.adam_spin_vector_weight),
-                "adam_spin_quadrupole_weight": to_numpy_array(
-                    self.adam_spin_quadrupole_weight
-                ),
-                "spin_gate": to_numpy_array(self.spin_gate),
+                **serialize_parameters(self),
             },
         }
 
@@ -734,7 +767,7 @@ class SpinChannels(NativeOP):
         check_version_compatibility(data.pop("@version"), 1, 1)
         if data.pop("@class") != "SpinChannels":
             raise ValueError("Invalid serialized class for SpinChannels")
-        variables = dict(data.pop("@variables"))
+        variables = data.pop("@variables")
         obj = cls(**data)
         obj.set_variables(variables)
         return obj
@@ -747,28 +780,9 @@ class SpinChannels(NativeOP):
         variables
             Mapping produced by the ``@variables`` block of :meth:`serialize`.
         """
-        precision_dtype = PRECISION_DICT[self.precision.lower()]
-        # Routed through the setter so a restored checkpoint cannot weaken the
-        # strictly-positive reference invariant that ``conditioned_spin`` relies on.
-        self.set_spin_reference(variables["spin_reference"])
-        set_parameter(
-            self,
-            "adam_spin_vector_weight",
-            np.asarray(variables["adam_spin_vector_weight"], dtype=precision_dtype),
-            trainable=self.trainable,
-        )
-        set_parameter(
-            self,
-            "adam_spin_quadrupole_weight",
-            np.asarray(variables["adam_spin_quadrupole_weight"], dtype=precision_dtype),
-            trainable=self.trainable,
-        )
-        set_parameter(
-            self,
-            "spin_gate",
-            np.asarray(variables["spin_gate"], dtype=precision_dtype),
-            trainable=self.trainable,
-        )
+        values = variables.copy()
+        self.set_spin_reference(values.pop("spin_reference"))
+        restore_parameters(self, values)
 
     def set_spin_reference(self, reference: np.ndarray) -> None:
         """Store the per-type reference magnitudes.
@@ -786,7 +800,10 @@ class SpinChannels(NativeOP):
         ValueError
             If the shape is wrong or any entry is not strictly positive.
         """
-        reference = np.asarray(to_numpy_array(reference), dtype=np.float64)
+        with np.errstate(over="ignore", under="ignore"):
+            reference = np.asarray(
+                to_numpy_array(reference), dtype=PRECISION_DICT[self.precision]
+            )
         if reference.shape != (self.ntypes + 1,):
             raise ValueError(
                 "DPA4C spin reference must have shape "
@@ -799,7 +816,8 @@ class SpinChannels(NativeOP):
             )
         # All tasks in a magnetic calibration group read the same buffer.
         xp = array_api_compat.array_namespace(self.spin_reference)
-        self.spin_reference[...] = xp.asarray(
+        self.spin_reference[...] = xp_asarray_nodetach(
+            xp,
             reference,
             dtype=self.spin_reference.dtype,
             device=array_api_compat.device(self.spin_reference),

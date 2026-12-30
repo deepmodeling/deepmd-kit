@@ -15,6 +15,8 @@ from deepmd.evaluation.reduction import (
 )
 from deepmd.train.loss.base import (
     Loss,
+    ScheduledLoss,
+    check_schedule,
     prefactor,
 )
 from deepmd.train.loss.reduction import (
@@ -24,7 +26,7 @@ from deepmd.train.loss.reduction import (
 
 
 @Loss.register("grid_density")
-class GridDensityLoss(Loss):
+class GridDensityLoss(ScheduledLoss):
     """Average squared density residuals over valid points, then over frames.
 
     The point mask records excluded query centers. An empty neighborhood
@@ -39,10 +41,10 @@ class GridDensityLoss(Loss):
         start_pref_d: float = 1.0,
         limit_pref_d: float = 1.0,
     ) -> None:
+        check_schedule(starter_learning_rate, [(start_pref_d, limit_pref_d)])
         self.starter_learning_rate = starter_learning_rate
         self.start_pref_d = start_pref_d
         self.limit_pref_d = limit_pref_d
-        self.has_d = start_pref_d != 0.0 or limit_pref_d != 0.0
 
     def __call__(
         self,
@@ -55,10 +57,6 @@ class GridDensityLoss(Loss):
         """Return the weighted objective and unweighted density errors."""
         pred = model_dict["density"]
         xp = array_api_compat.array_namespace(pred)
-        if not self.has_d:
-            zero = xp.sum(pred) * 0.0
-            return zero, {"rmse": zero}
-
         pred = xp.reshape(pred, (pred.shape[0], -1))
         label = xp.reshape(label_dict["density"], pred.shape)
         frames = label_frames(label_dict)
@@ -85,14 +83,11 @@ class GridDensityLoss(Loss):
     @property
     def training_metrics(self) -> dict[str, Diagnostic]:
         """Each frame contributes a mean over its own valid query points."""
-        names = ("rmse", "rmse_d", "mae_d") if self.has_d else ("rmse",)
-        return dict.fromkeys(names, Diagnostic("populated"))
+        return dict.fromkeys(("rmse", "rmse_d", "mae_d"), Diagnostic("populated"))
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:
         """Declare one mandatory density value per query point."""
-        if not self.has_d:
-            return []
         return [
             DataRequirementItem(
                 "density",

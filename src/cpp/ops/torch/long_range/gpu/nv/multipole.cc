@@ -5,13 +5,14 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/library.h>
 
-#include <cmath>
 #include <limits>
 #include <tuple>
 
-#include "charge_sum.h"
+#include "cells.h"
 #include "domain_exchange.h"
-#include "graph/gpu/nv/edge_force_virial.h"
+#include "graph/gpu/nv/frame.h"
+#include "kernel.h"
+#include "mesh/order.h"
 
 namespace deepmd::long_range {
 namespace {
@@ -45,7 +46,8 @@ at::Tensor MultipoleOperator::source_rows(const at::Tensor& source) const {
   const auto& sys = *system_;
   TORCH_CHECK(
       at::cuda::getCurrentCUDAStream(sys.coord.get_device()) == sys.stream,
-      "multipole_sum: a prepared field belongs to its CUDA stream");
+      "multipole_sum: evaluate the field on the CUDA stream used to prepare "
+      "it.");
   TORCH_CHECK(source.device() == sys.coord.device() &&
                   source.scalar_type() == at::kDouble && source.dim() == 2 &&
                   source.size(0) == sys.rows && source.size(1) == 4,
@@ -158,16 +160,13 @@ std::unique_ptr<MultipoleOperator> prepare_multipole(
   TORCH_CHECK(frames < std::numeric_limits<int>::max() / 2 &&
                   coord.size(0) < std::numeric_limits<int>::max(),
               "multipole_sum: too many frames or nodes");
-  TORCH_CHECK(
-      !box || (box->device().is_cpu() && box->scalar_type() == at::kDouble &&
-               box->dim() == 2 && box->size(0) == frames && box->size(1) == 9),
-      "multipole_sum: box must be CPU float64 with shape (F, 9)");
+  const auto cells = periodic_cells(box, frames);
   TORCH_CHECK(coefficient.device() == coord.device() &&
                   coefficient.scalar_type() == at::kDouble &&
                   coefficient.dim() == 1,
               "multipole_sum: coefficient must be a float64 vector "
               "on the coordinate device");
-  validate_kernel(coefficient, kernel);
+  const int gaussians = validate_kernel(kernel, coefficient.numel());
 
   const c10::cuda::CUDAGuard guard(coord.device());
   auto sys = std::make_shared<MultipoleSystem>();
@@ -185,16 +184,14 @@ std::unique_ptr<MultipoleOperator> prepare_multipole(
   sys->coord = coord.narrow(0, 0, sys->owners).contiguous();
   sys->coefficient = coefficient.contiguous();
   sys->kernel = kernel;
+  sys->gaussians = gaussians;
   sys->stream = at::cuda::getCurrentCUDAStream();
   sys->tally = tally;
   sys->storage = storage;
-  if (periodic_frames(box)) {
-    TORCH_CHECK(
-        order >= 2 && order <= 12 && spacing > 0.0 && std::isfinite(spacing),
-        "multipole_sum: periodic frames require spline order 2 to 12 "
-        "and finite positive spacing");
-    sys->box = box->contiguous();
-    sys->order = order;
+  if (cells.defined()) {
+    sys->order = pme::spline_order(order);
+    pme::check_spacing(spacing);
+    sys->box = cells;
     sys->spacing = spacing;
   }
 
@@ -205,7 +202,7 @@ std::unique_ptr<MultipoleOperator> prepare_multipole(
   if (frames > 1) {
     sys->offsets = offsets.defined()
                        ? offsets.clamp(0, sys->owners)
-                       : frame_row_pointer(n_node_per_frame, sys->owners);
+                       : counts_to_offsets(n_node_per_frame, sys->owners);
     count = sys->offsets.narrow(0, frames, 1);
   }
   sys->mask = frames ? mask & (at::arange(sys->owners, count.options()) < count)

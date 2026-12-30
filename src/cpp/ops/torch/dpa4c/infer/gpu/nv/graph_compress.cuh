@@ -24,6 +24,7 @@
 
 #include <cstdint>
 
+#include "dpa4c/infer/harmonics.h"
 #include "graph/gpu/nv/contact_clamp.cuh"
 #include "graph_compress_launch.h"
 
@@ -34,18 +35,11 @@ using deepmd::clamp_slope;
 using deepmd::clamped_separation;
 
 constexpr unsigned kWarpMask = 0xffffffffu;
-constexpr int kMaxRadialModes = 8;
 constexpr float kSqrtTwo = 1.4142135623730950488f;
 constexpr float kSqrtThree = 1.7320508075688772935f;
 constexpr float kInvSqrtTwo = 0.7071067811865475244f;
 constexpr float kInvSqrtFive = 0.44721359549995793928f;
 constexpr float kInvSqrtSix = 0.4082482904638630164f;
-
-// Unit-Frobenius normalization of the Cartesian 222 Gaunt tensor. The triple
-// product needs only one operator ordering: the three factors are symmetric,
-// so `tr(ABC) = tr((ABC)^T) = tr(CBA) = tr(ACB)` and the two orderings of the
-// contraction are identical.
-constexpr float kBis222Scale = -0.58554004376911988f;
 
 // === Warp primitives ===
 
@@ -150,29 +144,19 @@ locate_table(float radius, float stride, float table_max, int interval_count) {
           !Canonical && radius >= table_max};
 }
 
-/// Address of the two coefficient blocks of one channel.
-///
-/// The interval row contains a quartet and a pair for each channel. Its
-/// stride is six floats times the channel count. Odd widths leave every
-/// other row aligned to eight bytes, so both halves of the quartet must
-/// then be loaded as pairs.
+/// Each even-width interval starts on a 16-byte boundary. Quartets for
+/// all channels precede the two remaining coefficients of each channel.
 struct TableRow {
-  const float2* quartet;
+  const float4* quartet;
   const float2* pair;
-  bool odd_width;
 };
 
-// A split rank of two appends one channel to each even-width base
-// table. A negative rank is resolved at runtime. All other kernels have
-// even widths and use a single vector load for each quartet.
-template <int SplitModes = 0>
 __device__ __forceinline__ TableRow table_row(const float* table,
                                               const TableLocation& location,
                                               int width) {
   const float* row = table + static_cast<long>(location.index) * width * 6;
-  return {reinterpret_cast<const float2*>(row),
-          reinterpret_cast<const float2*>(row + 4 * width),
-          SplitModes == 2 || (SplitModes < 0 && width % 2 != 0)};
+  return {reinterpret_cast<const float4*>(row),
+          reinterpret_cast<const float2*>(row + 4 * width)};
 }
 
 /// The six spline coefficients of one channel of an interval row. A caller
@@ -185,14 +169,7 @@ struct TableCoefficients {
 
 __device__ __forceinline__ TableCoefficients
 table_coefficients(const TableRow& row, int channel) {
-  if (row.odd_width) {
-    const float2* low = row.quartet + 2 * channel;
-    const float2 a = __ldg(low);
-    const float2 b = __ldg(low + 1);
-    return {make_float4(a.x, a.y, b.x, b.y), __ldg(row.pair + channel)};
-  }
-  return {__ldg(reinterpret_cast<const float4*>(row.quartet) + channel),
-          __ldg(row.pair + channel)};
+  return {__ldg(row.quartet + channel), __ldg(row.pair + channel)};
 }
 
 __device__ __forceinline__ float spline_value(const TableCoefficients& k,
@@ -213,9 +190,7 @@ __device__ __forceinline__ float2 spline_value_with_derivative(
     const TableCoefficients& k, float x, bool clamped) {
   const float4 low = k.low;
   const float2 high = k.high;
-  const float value =
-      low.x +
-      (low.y + (low.z + (low.w + (high.x + high.y * x) * x) * x) * x) * x;
+  const float value = spline_value(k, x);
   const float derivative =
       low.y + (2.0f * low.z +
                (3.0f * low.w + (4.0f * high.x + 5.0f * high.y * x) * x) * x) *
@@ -237,12 +212,8 @@ __device__ __forceinline__ float2 evaluate_table_with_derivative(
 
 /// Accumulate the pair-conditioned radial mode residual of one channel.
 ///
-/// The mode axis is innermost in the ordered mixing cache, so a supported rank
-/// of two, four, or eight is covered by at most one 128-bit and one 64-bit
-/// global load, and the shared profile in one matching vector read. Splitting
-/// the shared read into pairs or single elements lowers register pressure but
-/// measures slower at the widest profiles, where the shared-memory
-/// instruction count dominates.
+/// Ranks four and eight read one and two float4 vectors, respectively,
+/// from each of the mixing and profile arrays. Rank two reads one float2.
 __device__ __forceinline__ void accumulate_modes(const float* mixing,
                                                  const float* profile,
                                                  int rank,
@@ -297,117 +268,10 @@ __device__ __forceinline__ void accumulate_modes_with_derivative(
   }
 }
 
-/// Accumulate a pair-conditioned mode residual from lane-held mode profiles
-/// (rank <= kFoldedModes) distributed across ``ModeTiles`` tiles of an
-/// ``EdgeWidth``-lane edge group without staging a shared-memory profile cache.
-template <int EdgeWidth, int ModeTiles>
-__device__ __forceinline__ void accumulate_shfl_modes(
-    const float* mixing,
-    const float (&mode_profiles)[ModeTiles],
-    int rank,
-    int leader,
-    unsigned mask,
-    float& value) {
-  static_assert(EdgeWidth >= 2 && (EdgeWidth & (EdgeWidth - 1)) == 0,
-                "edge group width must be a power of two >= 2");
-  static_assert(ModeTiles * EdgeWidth >= kFoldedModes,
-                "mode profile tiles must cover kFoldedModes");
-  if (rank == 4) {
-    const float4 weight = __ldg(reinterpret_cast<const float4*>(mixing));
-    value = fmaf(
-        weight.x,
-        __shfl_sync(mask, mode_profiles[0 / EdgeWidth], leader + 0 % EdgeWidth),
-        value);
-    value = fmaf(
-        weight.y,
-        __shfl_sync(mask, mode_profiles[1 / EdgeWidth], leader + 1 % EdgeWidth),
-        value);
-    value = fmaf(
-        weight.z,
-        __shfl_sync(mask, mode_profiles[2 / EdgeWidth], leader + 2 % EdgeWidth),
-        value);
-    value = fmaf(
-        weight.w,
-        __shfl_sync(mask, mode_profiles[3 / EdgeWidth], leader + 3 % EdgeWidth),
-        value);
-  } else if (rank == 2) {
-    const float2 weight = __ldg(reinterpret_cast<const float2*>(mixing));
-    value = fmaf(
-        weight.x,
-        __shfl_sync(mask, mode_profiles[0 / EdgeWidth], leader + 0 % EdgeWidth),
-        value);
-    value = fmaf(
-        weight.y,
-        __shfl_sync(mask, mode_profiles[1 / EdgeWidth], leader + 1 % EdgeWidth),
-        value);
-  }
-}
-
-/// Accumulate a mode residual and its radial derivative from lane-held mode
-/// profiles (rank <= kFoldedModes) distributed across ``ModeTiles`` tiles of
-/// an ``EdgeWidth``-lane edge group without shared-memory staging.
-template <int EdgeWidth, int ModeTiles>
-__device__ __forceinline__ void accumulate_shfl_modes_with_derivative(
-    const float* mixing,
-    const float (&mode_profiles)[ModeTiles],
-    const float (&mode_slopes)[ModeTiles],
-    int rank,
-    int leader,
-    unsigned mask,
-    float& value,
-    float& derivative) {
-  static_assert(EdgeWidth >= 2 && (EdgeWidth & (EdgeWidth - 1)) == 0,
-                "edge group width must be a power of two >= 2");
-  static_assert(ModeTiles * EdgeWidth >= kFoldedModes,
-                "mode profile tiles must cover kFoldedModes");
-  if (rank == 4) {
-    const float4 weight = __ldg(reinterpret_cast<const float4*>(mixing));
-    const float p0 =
-        __shfl_sync(mask, mode_profiles[0 / EdgeWidth], leader + 0 % EdgeWidth);
-    const float p1 =
-        __shfl_sync(mask, mode_profiles[1 / EdgeWidth], leader + 1 % EdgeWidth);
-    const float p2 =
-        __shfl_sync(mask, mode_profiles[2 / EdgeWidth], leader + 2 % EdgeWidth);
-    const float p3 =
-        __shfl_sync(mask, mode_profiles[3 / EdgeWidth], leader + 3 % EdgeWidth);
-    const float d0 =
-        __shfl_sync(mask, mode_slopes[0 / EdgeWidth], leader + 0 % EdgeWidth);
-    const float d1 =
-        __shfl_sync(mask, mode_slopes[1 / EdgeWidth], leader + 1 % EdgeWidth);
-    const float d2 =
-        __shfl_sync(mask, mode_slopes[2 / EdgeWidth], leader + 2 % EdgeWidth);
-    const float d3 =
-        __shfl_sync(mask, mode_slopes[3 / EdgeWidth], leader + 3 % EdgeWidth);
-    value = fmaf(weight.x, p0, value);
-    value = fmaf(weight.y, p1, value);
-    value = fmaf(weight.z, p2, value);
-    value = fmaf(weight.w, p3, value);
-    derivative = fmaf(weight.x, d0, derivative);
-    derivative = fmaf(weight.y, d1, derivative);
-    derivative = fmaf(weight.z, d2, derivative);
-    derivative = fmaf(weight.w, d3, derivative);
-  } else if (rank == 2) {
-    const float2 weight = __ldg(reinterpret_cast<const float2*>(mixing));
-    const float p0 =
-        __shfl_sync(mask, mode_profiles[0 / EdgeWidth], leader + 0 % EdgeWidth);
-    const float p1 =
-        __shfl_sync(mask, mode_profiles[1 / EdgeWidth], leader + 1 % EdgeWidth);
-    const float d0 =
-        __shfl_sync(mask, mode_slopes[0 / EdgeWidth], leader + 0 % EdgeWidth);
-    const float d1 =
-        __shfl_sync(mask, mode_slopes[1 / EdgeWidth], leader + 1 % EdgeWidth);
-    value = fmaf(weight.x, p0, value);
-    value = fmaf(weight.y, p1, value);
-    derivative = fmaf(weight.x, d0, derivative);
-    derivative = fmaf(weight.y, d1, derivative);
-  }
-}
-
 __device__ __forceinline__ float c3_envelope(float radius, float rcut) {
   const float u = fminf(fmaxf(__fdiv_rn(rcut - radius, rcut), 0.0f), 1.0f);
   const float x = 1.0f - u;
-  const float series =
-      1.0f + x * (4.0f + x * (10.0f + x * (20.0f + 35.0f * x)));
+  const float series = cutoff_series(x);
   const float u2 = u * u;
   return u2 * u2 * series;
 }
@@ -417,11 +281,8 @@ __device__ __forceinline__ float c3_envelope_derivative(float radius,
   if (radius <= 0.0f || radius >= rcut) {
     return 0.0f;
   }
-  // Differentiating the cutoff polynomial cancels every power below
-  // x^4. The factored form retains the small slope at either endpoint.
   const float u = __fdiv_rn(rcut - radius, rcut);
-  const float x2 = (1.0f - u) * (1.0f - u);
-  return __fdiv_rn(-280.0f * x2 * x2 * u * u * u, rcut);
+  return __fdiv_rn(cutoff_slope(1.0f - u, u), rcut);
 }
 
 // === Edge geometry and angular basis ===
@@ -430,6 +291,9 @@ struct EdgeGeometry {
   float ux;
   float uy;
   float uz;
+  __device__ __forceinline__ Harmonics harmonics() const {
+    return {ux, uy, uz};
+  }
   float squared_distance;  // Unregularized, in Å².
   // Descriptor-regularized length used for its direction.
   float radius;
@@ -446,6 +310,25 @@ struct EdgeGeometry {
   long source;
 };
 
+/// Regularized direction and radius shared by the angular basis and its VJP.
+__device__ __forceinline__ EdgeGeometry edge_direction(float3 vector,
+                                                       float eps) {
+  EdgeGeometry geometry{};
+  const float x = vector.x;
+  const float y = vector.y;
+  const float z = vector.z;
+  geometry.squared_distance = x * x + y * y + z * z;
+  const float square = geometry.squared_distance + eps * eps;
+  geometry.inverse_radius = rsqrtf(square);
+  geometry.radius = square * geometry.inverse_radius;
+  geometry.ux = x * geometry.inverse_radius;
+  geometry.uy = y * geometry.inverse_radius;
+  geometry.uz = z * geometry.inverse_radius;
+  geometry.seen = geometry.radius;
+  geometry.chain = 1.0f;
+  return geometry;
+}
+
 /// Resolve the geometry of one edge from its vector: the true length and
 /// direction, the length that the radial table and the envelope read, and the
 /// slope of that length.
@@ -455,21 +338,9 @@ __device__ __forceinline__ EdgeGeometry edge_geometry(const Arguments& args,
                                                       long source,
                                                       int source_type,
                                                       int center_type) {
-  EdgeGeometry geometry;
+  EdgeGeometry geometry = edge_direction(vector, args.eps);
   geometry.source = source;
   geometry.source_type = source_type;
-  const float x = vector.x;
-  const float y = vector.y;
-  const float z = vector.z;
-  geometry.squared_distance = x * x + y * y + z * z;
-  const float square = geometry.squared_distance + args.eps * args.eps;
-  geometry.inverse_radius = rsqrtf(square);
-  geometry.radius = square * geometry.inverse_radius;
-  geometry.ux = x * geometry.inverse_radius;
-  geometry.uy = y * geometry.inverse_radius;
-  geometry.uz = z * geometry.inverse_radius;
-  geometry.seen = geometry.radius;
-  geometry.chain = 1.0f;
   if constexpr (Bridged) {
     if (args.contact_edges != nullptr) {
       const float edge_length =
@@ -518,195 +389,11 @@ __device__ __forceinline__ float radial_chain(const EdgeGeometry& geometry,
                                table_gradient);
 }
 
-// The Cartesian harmonics are evaluated on the unit direction, so the squared
-// norm that makes each degree traceless is exactly one. Two polynomials that
-// agree on the unit sphere differ by a multiple of `|u|^2 - 1`, whose gradient
-// at a unit vector is purely radial and is therefore annihilated by the
-// tangential projection that closes the coordinate VJP. Substituting the
-// constant is thus exact on the unit sphere for both the value and the
-// projected gradient. The regularized direction departs from unit norm by a
-// relative `eps^2 / rho^2`, far below single precision at any physical
-// separation.
-
 // Degrees zero through two, which every profile evaluates.
 __device__ __forceinline__ void fill_angular_basis(const EdgeGeometry& geometry,
                                                    float (&basis)[9]) {
   basis[0] = 1.0f;
-  basis[1] = geometry.ux;
-  basis[2] = geometry.uy;
-  basis[3] = geometry.uz;
-  basis[4] = kSqrtThree * geometry.ux * geometry.uy;
-  basis[5] = kSqrtThree * geometry.uy * geometry.uz;
-  basis[6] = 0.5f * (3.0f * geometry.uz * geometry.uz - 1.0f);
-  basis[7] = kSqrtThree * geometry.ux * geometry.uz;
-  basis[8] = 0.5f * kSqrtThree *
-             (geometry.ux * geometry.ux - geometry.uy * geometry.uy);
-}
-
-// Real Cartesian harmonics of degrees three and four, addressed by the flat
-// index `m` for degree three and `7 + m` for degree four. These degrees carry
-// one channel, so their components are distributed across the lanes of an edge
-// group. The caller therefore iterates the component at compile time and
-// selects with a lane predicate, which folds the selector below into the one
-// case that lane needs.
-__device__ __forceinline__ float high_basis_value(const EdgeGeometry& geometry,
-                                                  int index) {
-  const float x = geometry.ux;
-  const float y = geometry.uy;
-  const float z = geometry.uz;
-  const float z2 = z * z;
-  const float difference = x * x - y * y;
-  switch (index) {
-    case 0:
-      return 0.79056941504209483f * y * (3.0f * x * x - y * y);
-    case 1:
-      return 3.87298334620741689f * x * y * z;
-    case 2:
-      return 0.61237243569579452f * y * (5.0f * z2 - 1.0f);
-    case 3:
-      return 0.5f * z * (5.0f * z2 - 3.0f);
-    case 4:
-      return 0.61237243569579452f * x * (5.0f * z2 - 1.0f);
-    case 5:
-      return 1.93649167310370844f * z * difference;
-    case 6:
-      return 0.79056941504209483f * x * (x * x - 3.0f * y * y);
-    case 7:
-      return 2.95803989154980802f * x * y * difference;
-    case 8:
-      return 2.09165006633518887f * y * z * (3.0f * x * x - y * y);
-    case 9:
-      return 1.11803398874989485f * x * y * (7.0f * z2 - 1.0f);
-    case 10:
-      return 0.79056941504209483f * y * z * (7.0f * z2 - 3.0f);
-    case 11:
-      return 0.125f * (35.0f * z2 * z2 - 30.0f * z2 + 3.0f);
-    case 12:
-      return 0.79056941504209483f * x * z * (7.0f * z2 - 3.0f);
-    case 13:
-      return 0.55901699437494742f * difference * (7.0f * z2 - 1.0f);
-    case 14:
-      return 2.09165006633518887f * x * z * (x * x - 3.0f * y * y);
-    default:
-      return 0.73950997288745200f *
-             (x * x * x * x - 6.0f * x * x * y * y + y * y * y * y);
-  }
-}
-
-// Accumulate `weight * grad B_index` into the Cartesian derivative triple.
-__device__ __forceinline__ void high_basis_gradient(
-    const EdgeGeometry& geometry, int index, float weight, float (&du)[3]) {
-  const float x = geometry.ux;
-  const float y = geometry.uy;
-  const float z = geometry.uz;
-  const float z2 = z * z;
-  const float difference = x * x - y * y;
-  float dx = 0.0f;
-  float dy = 0.0f;
-  float dz = 0.0f;
-  switch (index) {
-    case 0: {
-      constexpr float k = 0.79056941504209483f;
-      dx = 6.0f * k * x * y;
-      dy = 3.0f * k * difference;
-      break;
-    }
-    case 1: {
-      constexpr float k = 3.87298334620741689f;
-      dx = k * y * z;
-      dy = k * x * z;
-      dz = k * x * y;
-      break;
-    }
-    case 2: {
-      constexpr float k = 0.61237243569579452f;
-      dy = k * (5.0f * z2 - 1.0f);
-      dz = 10.0f * k * y * z;
-      break;
-    }
-    case 3: {
-      dz = 0.5f * (15.0f * z2 - 3.0f);
-      break;
-    }
-    case 4: {
-      constexpr float k = 0.61237243569579452f;
-      dx = k * (5.0f * z2 - 1.0f);
-      dz = 10.0f * k * x * z;
-      break;
-    }
-    case 5: {
-      constexpr float k = 1.93649167310370844f;
-      dx = 2.0f * k * x * z;
-      dy = -2.0f * k * y * z;
-      dz = k * difference;
-      break;
-    }
-    case 6: {
-      constexpr float k = 0.79056941504209483f;
-      dx = 3.0f * k * difference;
-      dy = -6.0f * k * x * y;
-      break;
-    }
-    case 7: {
-      constexpr float k = 2.95803989154980802f;
-      dx = k * y * (3.0f * x * x - y * y);
-      dy = k * x * (x * x - 3.0f * y * y);
-      break;
-    }
-    case 8: {
-      constexpr float k = 2.09165006633518887f;
-      dx = 6.0f * k * x * y * z;
-      dy = 3.0f * k * z * difference;
-      dz = k * y * (3.0f * x * x - y * y);
-      break;
-    }
-    case 9: {
-      constexpr float k = 1.11803398874989485f;
-      dx = k * y * (7.0f * z2 - 1.0f);
-      dy = k * x * (7.0f * z2 - 1.0f);
-      dz = 14.0f * k * x * y * z;
-      break;
-    }
-    case 10: {
-      constexpr float k = 0.79056941504209483f;
-      dy = k * z * (7.0f * z2 - 3.0f);
-      dz = k * y * (21.0f * z2 - 3.0f);
-      break;
-    }
-    case 11: {
-      dz = 17.5f * z2 * z - 7.5f * z;
-      break;
-    }
-    case 12: {
-      constexpr float k = 0.79056941504209483f;
-      dx = k * z * (7.0f * z2 - 3.0f);
-      dz = k * x * (21.0f * z2 - 3.0f);
-      break;
-    }
-    case 13: {
-      constexpr float k = 0.55901699437494742f;
-      dx = 2.0f * k * x * (7.0f * z2 - 1.0f);
-      dy = -2.0f * k * y * (7.0f * z2 - 1.0f);
-      dz = 14.0f * k * difference * z;
-      break;
-    }
-    case 14: {
-      constexpr float k = 2.09165006633518887f;
-      dx = 3.0f * k * z * difference;
-      dy = -6.0f * k * x * y * z;
-      dz = k * x * (x * x - 3.0f * y * y);
-      break;
-    }
-    default: {
-      constexpr float k = 0.73950997288745200f;
-      dx = 4.0f * k * x * (x * x - 3.0f * y * y);
-      dy = -4.0f * k * y * (3.0f * x * x - y * y);
-      break;
-    }
-  }
-  du[0] = fmaf(weight, dx, du[0]);
-  du[1] = fmaf(weight, dy, du[1]);
-  du[2] = fmaf(weight, dz, du[2]);
+  geometry.harmonics().low(basis + 1);
 }
 
 // === Native spin ===
@@ -1017,18 +704,11 @@ __device__ __forceinline__ void basis_vjp(const EdgeGeometry& geometry,
                                           const float (&direction_gradient)[3],
                                           float radial_gradient,
                                           float (&output)[3]) {
-  const float dux =
-      direction_gradient[0] + d_basis[1] +
-      kSqrtThree * (d_basis[4] * geometry.uy + d_basis[7] * geometry.uz +
-                    d_basis[8] * geometry.ux);
-  const float duy =
-      direction_gradient[1] + d_basis[2] +
-      kSqrtThree * (d_basis[4] * geometry.ux + d_basis[5] * geometry.uz -
-                    d_basis[8] * geometry.uy);
-  const float duz =
-      direction_gradient[2] + d_basis[3] +
-      kSqrtThree * (d_basis[5] * geometry.uy + d_basis[7] * geometry.ux) +
-      3.0f * d_basis[6] * geometry.uz;
+  float low[3];
+  geometry.harmonics().low_gradient(d_basis + 1, low);
+  const float dux = direction_gradient[0] + low[0];
+  const float duy = direction_gradient[1] + low[1];
+  const float duz = direction_gradient[2] + low[2];
   const float dot = geometry.ux * dux + geometry.uy * duy + geometry.uz * duz;
   output[0] = (dux - geometry.ux * dot) * geometry.inverse_radius +
               radial_gradient * geometry.ux;
@@ -1036,6 +716,40 @@ __device__ __forceinline__ void basis_vjp(const EdgeGeometry& geometry,
               radial_gradient * geometry.uy;
   output[2] = (duz - geometry.uz * dot) * geometry.inverse_radius +
               radial_gradient * geometry.uz;
+}
+
+struct NeighborSpin {
+  float moment[3];
+  float magnitude;
+  float gate;
+  float scale;
+  float alignment;
+  const float2* film;
+};
+
+template <class P>
+__device__ __forceinline__ NeighborSpin
+neighbor_spin(const Arguments& args,
+              const EdgeGeometry& geometry,
+              long pair,
+              int channel) {
+  NeighborSpin spin{};
+  if constexpr (P::Cs > 0) {
+    const auto weights = load_spin_type(args.spin_type, geometry.source_type);
+    spin.scale = weights.scale;
+    spin.gate = weights.gate;
+    load_conditioned_spin(args.spin, spin.scale, geometry.source, spin.moment);
+    const auto& m = spin.moment;
+    spin.magnitude = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+    if constexpr (P::HasOrbit) {
+      spin.alignment =
+          m[0] * geometry.ux + m[1] * geometry.uy + m[2] * geometry.uz;
+    }
+    spin.film =
+        reinterpret_cast<const float2*>(args.spin_pair + pair * P::Cs * 2) +
+        channel;
+  }
+  return spin;
 }
 
 }  // namespace deepmd_dpa4c

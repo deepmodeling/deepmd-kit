@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Training-stream continuity through checkpoint restoration."""
 
+from collections.abc import (
+    Iterator,
+)
+from contextlib import (
+    closing,
+)
 from copy import (
     deepcopy,
 )
@@ -11,15 +17,10 @@ from shutil import (
     copyfile,
     copytree,
 )
-from typing import (
-    Any,
-)
 from unittest.mock import (
-    Mock,
     patch,
 )
 
-import h5py
 import numpy as np
 import pytest
 import torch
@@ -46,14 +47,11 @@ from deepmd.data.progress import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.train.loss.ener import (
-    EnergyLoss,
-)
-from deepmd.train.prepare.finetune import (
-    get_finetune_rules,
-)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
+)
+from deepmd.train.progress.sampling import (
+    validate_task_rng_checkpoint,
 )
 from deepmd.train.progress.storage import (
     EMA_CHECKPOINT_KEY,
@@ -62,11 +60,11 @@ from deepmd.train.run import (
     Trainer,
 )
 from deepmd.train.tasks import (
-    TrainingTask,
     training_readers,
 )
 from deepmd.train.workflow import (
     get_trainer,
+    resolve_training,
 )
 
 from ....cases.data.lmdb import (
@@ -79,19 +77,15 @@ from ....cases.training.restart import (
     _write_directory,
     _write_lmdb,
 )
+from ...support.sampling import preserve_data_rng as preserve_data_rng
+
+pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 
-def _write_hdf5(path: Path) -> None:
-    """Store the directory fixture in a single HDF5 system."""
-    directory = path.with_suffix("")
-    _write_directory(directory)
-    with h5py.File(path, "w") as handle:
-        handle.create_dataset("system/type.raw", data=[0, 1, 1])
-        handle.create_dataset("system/type_map.raw", data=[b"O", b"H"])
-        for array in directory.glob("set.*/*.npy"):
-            handle.create_dataset(
-                "system/" + array.relative_to(directory).as_posix(), data=np.load(array)
-            )
+def _resume(config: dict, checkpoint: str | Path) -> Trainer:
+    """Resolve a fresh input for each restart of the same training experiment."""
+    source = TrainingSource.load(restart_model=str(checkpoint))
+    return get_trainer(*resolve_training(deepcopy(config), source))
 
 
 @pytest.mark.parametrize(
@@ -133,8 +127,8 @@ def test_restart_matches_uninterrupted_training(
             )
     if mode == "grouped":
         lmdb_paths = [tmp_path / f"part_{index}.lmdb" for index in range(2)]
-        for lmdb_path in lmdb_paths:
-            _write_lmdb(lmdb_path, mixed=False)
+        for index, lmdb_path in enumerate(lmdb_paths):
+            _write_lmdb(lmdb_path, mixed=False, seed=24 + index)
         for task in config["training"]["data_dict"].values():
             task["training_data"] = [
                 {"systems": [str(path)], "batch_size": 1, "prob": 0.4},
@@ -158,7 +152,7 @@ def test_restart_matches_uninterrupted_training(
     # Restart construction and fresh validation readers may consume different
     # random draws; none may leak into the resumed training stream.
     dp_random.seed(9876)
-    restarted = get_trainer(deepcopy(config), restart_model=str(checkpoint))
+    restarted = _resume(config, checkpoint)
     assert restarted.start_step == 5
     actual = _record_training(restarted)
     _assert_records_equal(expected[5:], actual)
@@ -180,15 +174,15 @@ def test_restart_frozen_descriptor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A restart preserves the recorded residual updates of a frozen descriptor."""
-    from ....cases.training.multitask import (
-        _descriptor_dpa3,
+    from ....cases.models.bounded_descriptors import (
+        descriptor_dpa3,
     )
 
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "data"
     _write_directory(path)
     config = _config(path, mode="directory", multitask=False)
-    config["model"]["descriptor"] = {**_descriptor_dpa3, "trainable": False, "seed": 1}
+    config["model"]["descriptor"] = {**descriptor_dpa3, "trainable": False, "seed": 1}
     config["training"].update(numb_steps=3, save_freq=1)
     config = normalize(config)
     get_trainer(deepcopy(config)).run()
@@ -206,8 +200,8 @@ def test_restart_frozen_descriptor(
     # batch supplies no gradient and therefore creates no Adam state for it.
     for index in residuals:
         slots[index] = (slots[index][0], True)
-    torch.save(first, "legacy.pt")
-    get_trainer(deepcopy(config), restart_model="legacy.pt").run()
+    torch.save(first, "trainable_residuals.pt")
+    _resume(config, "trainable_residuals.pt").run()
     assert "trainable=False" in caplog.text
     resumed = torch.load("model.ckpt-2.pt", weights_only=True)
     assert resumed["optimizer_parameters"] == slots
@@ -223,7 +217,7 @@ def test_restart_frozen_descriptor(
     assert any(index in resumed["optimizer"]["state"] for index in residuals)
     resumed.pop("optimizer_parameters")
     torch.save(resumed, "no_flags.pt")
-    get_trainer(deepcopy(config), restart_model="no_flags.pt").run()
+    _resume(config, "no_flags.pt").run()
     actual = torch.load("model.ckpt-3.pt", weights_only=True)
     assert actual["optimizer_parameters"] == slots
     torch.testing.assert_close(
@@ -237,7 +231,7 @@ def test_restart_frozen_descriptor(
     slots[residuals[0]] = (slots[residuals[0]][0], False)
     torch.save(first, "partial.pt")
     with pytest.raises(ValueError, match="trainability"):
-        get_trainer(deepcopy(config), restart_model="partial.pt")
+        _resume(config, "partial.pt")
 
 
 def test_restart_preserves_spin_elements(
@@ -266,8 +260,8 @@ def test_restart_preserves_spin_elements(
     tasks = config["model"]["model_dict"]
     tasks["first"]["spin"].update(use_spin=[0], virtual_scale=[0.314, 0.5])
     tasks["second"]["spin"]["use_spin"] = ["H"]
-    resumed = get_trainer(deepcopy(config), restart_model=checkpoint)
-    resumed._close_data_systems()
+    resumed = _resume(config, checkpoint)
+    resumed.close()
     assert resumed.start_step == 1
     for task, change in (
         ("first", {"use_spin": ["H"]}),
@@ -277,7 +271,7 @@ def test_restart_preserves_spin_elements(
         changed = deepcopy(config)
         changed["model"]["model_dict"][task]["spin"].update(change)
         with pytest.raises(ValueError, match=rf"{task}.*spin\.use_spin"):
-            get_trainer(changed, restart_model=checkpoint)
+            _resume(changed, checkpoint)
 
 
 @pytest.mark.skipif(DEVICE.type != "cuda", reason="CUDA training precision")
@@ -302,12 +296,12 @@ def test_hessian_precision_on_restart(
     assert "first" in notice and "second" not in notice
 
     caplog.clear()
-    resumed = get_trainer(config, restart_model=str(tmp_path / "model.ckpt-1.pt"))
+    resumed = _resume(config, tmp_path / "model.ckpt-1.pt")
     try:
         assert resumed.start_step == resumed.training_amp.cutoff_step
         assert "Hessian supervision" not in caplog.text
     finally:
-        resumed._close_data_systems()
+        resumed.close()
 
 
 @pytest.mark.parametrize("explicit_best_dir", [False, True])
@@ -344,15 +338,15 @@ def test_best_validation_checkpoint_resumes_training(
         other["training"]["save_ckpt"] = "second.ckpt"
         for save_best in (True, False):
             other["validating"]["save_best"] = save_best
-            get_trainer(deepcopy(other))._close_data_systems()
+            get_trainer(deepcopy(other)).close()
             assert all(p.read_bytes() == contents for p, contents in retained.items())
     checkpoint = next(directory.glob("best.ckpt-3.t-*.pt"))
-    restarted = get_trainer(deepcopy(config), restart_model=str(checkpoint))
+    restarted = _resume(config, checkpoint)
     assert restarted.start_step == 3
     _assert_records_equal(expected[3:], _record_training(restarted))
 
 
-def test_legacy_init_finetune_and_deployment(
+def test_progress_omission_during_restart_init_and_finetune(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Only a restart restores progress; deployment snapshots omit it."""
@@ -373,33 +367,43 @@ def test_legacy_init_finetune_and_deployment(
     assert DATA_PROGRESS_CHECKPOINT_KEY not in ema_state
     assert "optimizer" not in ema_state
     assert "optimizer_parameters" not in ema_state
-    legacy = tmp_path / "legacy.pt"
+    incomplete = tmp_path / "without_progress_and_slots.pt"
     state.pop(DATA_PROGRESS_CHECKPOINT_KEY)
     state.pop("optimizer_parameters")
-    torch.save(state, legacy)
-    restarted = get_trainer(deepcopy(config), restart_model=str(legacy))
+    torch.save(state, incomplete)
+    restarted = _resume(config, incomplete)
     assert restarted.start_step == 3
-    restarted._close_data_systems()
+    restarted.close()
     # Parameter shapes cannot distinguish reordered element rows. Even an
     # absent or intentionally discarded data cursor must preserve this check.
-    for source_path, reset in ((legacy, False), (checkpoint, True)):
+    for source_path, reset in ((incomplete, False), (checkpoint, True)):
         reordered = deepcopy(config)
         reordered["model"]["type_map"].reverse()
         reordered["training"]["reset_data_progress"] = reset
         with pytest.raises(ValueError, match="type_map"):
-            get_trainer(reordered, restart_model=str(source_path))
+            _resume(reordered, source_path)
+    # A different exclusion mask can have exactly the stored parameter shapes.
+    changed = deepcopy(config)
+    changed["model"]["descriptor"]["exclude_types"] = [[0, 1]]
+    with pytest.raises(ValueError, match="exclusions"):
+        _resume(changed, checkpoint)
+
     # A deliberately unsupported version proves these paths do not restore it.
     state[DATA_PROGRESS_CHECKPOINT_KEY] = {"version": -1}
     torch.save(state, checkpoint)
-    fresh = get_trainer(deepcopy(config), init_model=str(checkpoint))
+    config["training"]["save_ckpt"] = "fresh/model.ckpt"
+    fresh = get_trainer(
+        *resolve_training(
+            deepcopy(config), TrainingSource.load(init_model=str(checkpoint))
+        )
+    )
     assert fresh.start_step == 0
-    fresh._close_data_systems()
+    fresh.close()
 
     source = TrainingSource.load(finetune_model=str(checkpoint))
-    config["model"], links = get_finetune_rules(source, config["model"])
-    tuned = get_trainer(config, source=source, finetune_links=links)
+    tuned = get_trainer(*resolve_training(config, source))
     assert tuned.start_step == 0
-    tuned._close_data_systems()
+    tuned.close()
     assert "training.reset_data_progress is true" not in caplog.text
 
 
@@ -418,7 +422,7 @@ def test_relocated_restart_can_reset_only_data_progress(
         _write_lmdb(path, mixed=False)
     elif mode == "hdf5":
         path = tmp_path / "data.h5"
-        _write_hdf5(path)
+        _write_directory(path, group="system")
     else:
         path = tmp_path / "data"
         _write_directory(path)
@@ -430,7 +434,7 @@ def test_relocated_restart_can_reset_only_data_progress(
     dp_random.seed(1)
     probe = get_trainer(deepcopy(config))
     first = collect_training_data_progress(training_readers(probe.tasks))
-    probe._close_data_systems()
+    probe.close()
     dp_random.seed(999)
     original = get_trainer(deepcopy(config))
     assert collect_training_data_progress(training_readers(original.tasks)) == first
@@ -439,15 +443,15 @@ def test_relocated_restart_can_reset_only_data_progress(
     changed = deepcopy(config)
     changed["training"]["seed"] = 12
     with pytest.raises(ValueError, match=r"training.seed changed"):
-        get_trainer(changed, restart_model=str(checkpoint))
+        _resume(changed, checkpoint)
 
     state = torch.load(checkpoint, weights_only=True)
     checkpoint_optimizer = state["optimizer"]["state"]
     assert DATA_PROGRESS_CHECKPOINT_KEY in state
-    legacy_state = deepcopy(state)
-    del legacy_state[DATA_PROGRESS_CHECKPOINT_KEY]
-    legacy_path = tmp_path / "legacy.pt"
-    torch.save(legacy_state, legacy_path)
+    without_progress_state = deepcopy(state)
+    del without_progress_state[DATA_PROGRESS_CHECKPOINT_KEY]
+    without_progress_path = tmp_path / "without_data_progress.pt"
+    torch.save(without_progress_state, without_progress_path)
 
     relocated = path.with_name("relocated" + path.suffix)
     if mode == "hdf5":
@@ -459,23 +463,25 @@ def test_relocated_restart_can_reset_only_data_progress(
     config["training"].update(numb_steps=5, save_freq=3, enable_ema=True)
     assert config["training"]["reset_data_progress"] is False
     with pytest.raises(ValueError, match=r"[Pp]rogress"):
-        get_trainer(deepcopy(config), restart_model=str(checkpoint))
+        _resume(config, checkpoint)
     assert "training.reset_data_progress is true" not in caplog.text
 
     config["training"]["seed"] = 12
     dp_random.seed(9876)
-    legacy = get_trainer(deepcopy(config), restart_model=str(legacy_path))
-    expected_lr = legacy.scheduler.get_last_lr()
-    expected_optimizer = deepcopy(legacy.optimizer.state_dict())
-    expected_progress = collect_training_data_progress(training_readers(legacy.tasks))
-    expected = _record_training(legacy)
+    without_progress = _resume(config, without_progress_path)
+    expected_lr = without_progress.scheduler.get_last_lr()
+    expected_optimizer = deepcopy(without_progress.optimizer.state_dict())
+    expected_progress = collect_training_data_progress(
+        training_readers(without_progress.tasks)
+    )
+    expected = _record_training(without_progress)
     dp_random.seed(9876)
     config["training"]["reset_data_progress"] = True
-    reset = get_trainer(deepcopy(config), restart_model=str(checkpoint))
+    reset = _resume(config, checkpoint)
     assert "training.reset_data_progress is true" in caplog.text
-    assert "Batches may repeat" in caplog.text
-    assert "exact data-order continuation is unavailable" in caplog.text
-    assert reset.start_step == legacy.start_step == 3
+    assert "batches may repeat" in caplog.text
+    assert "Rank-local cursors cannot be remapped" not in caplog.text
+    assert reset.start_step == without_progress.start_step == 3
     assert reset._collect_data_progress()["configured_seed"] == 12
     assert reset.scheduler.get_last_lr() == expected_lr
     actual_progress = collect_training_data_progress(training_readers(reset.tasks))
@@ -489,21 +495,21 @@ def test_relocated_restart_can_reset_only_data_progress(
         if torch.is_tensor(value):
             torch.testing.assert_close(value, reset._unwrapped.state_dict()[key])
     _assert_records_equal(expected, _record_training(reset))
-    assert reset.scheduler.get_last_lr() == legacy.scheduler.get_last_lr()
+    assert reset.scheduler.get_last_lr() == without_progress.scheduler.get_last_lr()
     torch.testing.assert_close(
-        reset.optimizer.state_dict(), legacy.optimizer.state_dict()
+        reset.optimizer.state_dict(), without_progress.optimizer.state_dict()
     )
     torch.testing.assert_close(
-        reset.model_ema.state_dict(), legacy.model_ema.state_dict()
+        reset.model_ema.state_dict(), without_progress.model_ema.state_dict()
     )
-    for key, value in legacy._unwrapped.state_dict().items():
+    for key, value in without_progress._unwrapped.state_dict().items():
         if torch.is_tensor(value):
             torch.testing.assert_close(
                 value, reset._unwrapped.state_dict()[key], rtol=1e-12, atol=1e-12
             )
 
 
-def test_changed_world_size_retains_legacy_optimizer_restart(
+def test_changed_world_size_preserves_optimizer_without_progress(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A changed topology keeps native restart state, but not saved data order."""
@@ -518,8 +524,8 @@ def test_changed_world_size_retains_legacy_optimizer_restart(
     state = torch.load(checkpoint, weights_only=True)
     checkpoint_optimizer = state["optimizer"]["state"]
     progress = state.pop(DATA_PROGRESS_CHECKPOINT_KEY)
-    legacy_path = tmp_path / "legacy.pt"
-    torch.save(state, legacy_path)
+    without_progress_path = tmp_path / "without_data_progress.pt"
+    torch.save(state, without_progress_path)
     # Exercise the topology fallback at the native checkpoint-load boundary.
     progress.update(world_size=2, ranks=progress["ranks"] * 2)
     state[DATA_PROGRESS_CHECKPOINT_KEY] = progress
@@ -528,13 +534,13 @@ def test_changed_world_size_retains_legacy_optimizer_restart(
     config["training"]["numb_steps"] = 6
 
     dp_random.seed(9876)
-    legacy = get_trainer(deepcopy(config), restart_model=str(legacy_path))
-    expected_lr = legacy.scheduler.get_last_lr()
-    expected = _record_training(legacy)
+    without_progress = _resume(config, without_progress_path)
+    expected_lr = without_progress.scheduler.get_last_lr()
+    expected = _record_training(without_progress)
     dp_random.seed(9876)
-    changed = get_trainer(deepcopy(config), restart_model=str(changed_path))
+    changed = _resume(config, changed_path)
     assert "world size changed from 2 to 1" in caplog.text
-    assert "exact data-order continuation is unavailable" in caplog.text
+    assert "Rank-local cursors cannot be remapped" in caplog.text
     assert changed.start_step == 3
     assert changed.scheduler.get_last_lr() == expected_lr
     torch.testing.assert_close(
@@ -544,7 +550,7 @@ def test_changed_world_size_retains_legacy_optimizer_restart(
         if torch.is_tensor(value):
             torch.testing.assert_close(value, changed._unwrapped.state_dict()[key])
     _assert_records_equal(expected, _record_training(changed))
-    for key, value in legacy._unwrapped.state_dict().items():
+    for key, value in without_progress._unwrapped.state_dict().items():
         if torch.is_tensor(value):
             torch.testing.assert_close(value, changed._unwrapped.state_dict()[key])
 
@@ -564,6 +570,7 @@ def test_ddp_warmup_preserves_training_progress(tmp_path, monkeypatch) -> None:
     trainer.wrapper = DDPWrapper(trainer.wrapper)
     trainer.enable_compile = True
     with (
+        patch.object(trainer, "get_data", wraps=trainer.get_data) as get_data,
         patch.object(torch.nn.parallel, "DistributedDataParallel", DDPWrapper),
         patch.object(dist, "is_initialized", return_value=True),
         patch.object(dist, "get_world_size", return_value=2),
@@ -571,74 +578,11 @@ def test_ddp_warmup_preserves_training_progress(tmp_path, monkeypatch) -> None:
     ):
         store.return_value.add.return_value = 2
         trainer._precompile_outside_collectives()
-    assert collect_training_data_progress(training_readers(trainer.tasks)) == before
-    trainer._close_data_systems()
-
-
-@pytest.mark.parametrize("rank", [0, 1])
-def test_every_rank_joins_periodic_final_and_bias_saves(
-    tmp_path, monkeypatch, rank
-) -> None:
-    """Run the native loop; only checkpoint boundaries gather rank cursors."""
-    monkeypatch.chdir(tmp_path)
-    path = tmp_path / "data"
-    _write_directory(path)
-    config = _config(path, mode="directory", multitask=False)
-    config["training"].update(
-        numb_steps=3,
-        save_freq=2,
-        disp_training=False,
-        change_bias_after_training=True,
-        enable_ema=True,
+    assert [call.kwargs["task_key"] for call in get_data.call_args_list] == list(
+        trainer.tasks
     )
-    trainer = get_trainer(config)
-    trainer.is_distributed = True
-    trainer.rank = rank
-    trainer.world_size = 2
-    trainer._change_bias_after_training = Mock()
-    gathered = []
-    collectives = []
-
-    def gather(ranks, local):
-        if isinstance(local, bool):
-            collectives.append("preflight")
-        else:
-            collectives.append("progress")
-            gathered.append(deepcopy(local))
-        ranks[:] = [deepcopy(local), deepcopy(local)]
-
-    monkeypatch.setattr(dist, "all_gather_object", gather)
-    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
-    monkeypatch.setattr(trainer, "_broadcast_value_from_rank0", lambda value: value)
-    steps = []
-    save = trainer.save_checkpoint
-
-    def record_save(step):
-        steps.append(step)
-        save(step)
-
-    trainer.save_checkpoint = record_save
-    trainer.run()
-    assert steps == [2, 3, 3]
-    assert len(gathered) == 3  # No per-batch or EMA-snapshot gather.
-    assert collectives == ["preflight", "progress"] * 3
-    trainer._change_bias_after_training.assert_called_once()
-    checkpoint = tmp_path / "model.ckpt-3.pt"
-    assert checkpoint.exists() == (rank == 0)
-    if rank == 0:
-        progress = torch.load(checkpoint, weights_only=True)[
-            DATA_PROGRESS_CHECKPOINT_KEY
-        ]
-        model_rng = gathered[-1].pop("model_rng")
-        for local in progress["ranks"]:
-            torch.testing.assert_close(local.pop("model_rng"), model_rng)
-        assert progress == {
-            "version": 1,
-            "world_size": 2,
-            "configured_seed": config["training"]["seed"],
-            "task_rng": trainer._task_rng.bit_generator.state,
-            "ranks": [gathered[-1]] * 2,
-        }
+    assert collect_training_data_progress(training_readers(trainer.tasks)) == before
+    trainer.close()
 
 
 @pytest.mark.parametrize("save_best", [True, False])
@@ -662,13 +606,14 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
     before = collect_training_data_progress(training_readers(trainer.tasks))
     evaluations = []
 
-    def evaluate() -> dict[str, float]:
-        dp_random.random(30)
-        evaluations.append(len(evaluations) + 1)
-        return {"mae_e_per_atom": float(evaluations[-1])}
+    class Batches:
+        def __iter__(self) -> Iterator[dict[str, tuple[float, float]]]:
+            dp_random.random(30)
+            evaluations.append(len(evaluations) + 1)
+            yield {"mae_e_per_atom": (float(evaluations[-1]), 1.0)}
 
     for validator in (trainer.full_validator, trainer.ema_full_validator):
-        monkeypatch.setattr(validator, "evaluate_all_systems", evaluate)
+        monkeypatch.setattr(validator, "batches", Batches())
     with patch.object(
         trainer, "_collect_data_progress", wraps=trainer._collect_data_progress
     ) as collect:
@@ -695,37 +640,14 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
         assert DATA_PROGRESS_CHECKPOINT_KEY not in ema
     else:
         assert not list(tmp_path.glob("best*.pt"))
-    trainer._close_data_systems()
+    trainer.close()
 
 
-def _progress_trainer(
-    *,
-    world_size: int,
-    rank: int = 0,
-    sampling: str = "synchronized",
-    seed: int = 19,
-    readers: dict[str, Any] | None = None,
-) -> Trainer:
-    """Isolate rank-local checkpoint restoration from statistics and prefetch."""
-    trainer = Trainer.__new__(Trainer)
-    trainer.rank = rank
-    trainer.world_size = world_size
-    trainer.is_distributed = world_size > 1
-    trainer.task_sampling = sampling
-    trainer._configured_data_seed = seed
-    trainer._task_rng = np.random.default_rng(seed)
-    trainer.tasks = {
-        key: TrainingTask(key, torch.nn.Module(), EnergyLoss(1.0), training_data=data)
-        for key, data in (readers or {}).items()
-    }
-    return trainer
-
-
-def test_filtered_rank_progress_restores_its_own_cursor(tmp_path, monkeypatch) -> None:
+def test_filtered_rank_progress_restores_its_own_cursor(tmp_path: Path) -> None:
     """Local filter retries make rank zero's cursor wrong for another rank."""
     path = _create_lmdb(str(tmp_path / "filtered.lmdb"), nframes=12, natoms=2)
 
-    def make_rank(rank):
+    def make_rank(rank: int) -> LmdbDataSystem:
         data = LmdbDataSystem(
             path,
             ["O", "H"],
@@ -742,135 +664,37 @@ def test_filtered_rank_progress_restores_its_own_cursor(tmp_path, monkeypatch) -
                 )
             ]
         )
-        trainer = _progress_trainer(
-            world_size=2, rank=rank, seed=7, readers={"Default": data}
-        )
-        return trainer, data
+        return data
 
-    def read(data):
-        return next_training_batch(data, filter_enabled=True, task_key="Default")
+    def read(data: LmdbDataSystem) -> np.ndarray:
+        batch = next_training_batch(data, filter_enabled=True, task_key="Default")
+        return batch["coord"]
 
-    originals = [make_rank(rank) for rank in range(2)]
-    for _, data in originals:
-        read(data)
-    progress = [
-        collect_training_data_progress(training_readers(trainer.tasks))
-        for trainer, _ in originals
-    ]
-    assert progress[0]["tasks"] != progress[1]["tasks"]
-
-    def gather(ranks, local):
-        ranks[:] = deepcopy(progress)
-
-    monkeypatch.setattr(dist, "all_gather_object", gather)
-    checkpoint = tmp_path / "progress.pt"
-    torch.save(originals[0][0]._collect_data_progress(), checkpoint)
-    envelope = torch.load(checkpoint, weights_only=True)
-    for rank, (_, data) in enumerate(originals):
-        expected = [read(data)["coord"] for _ in range(4)]
-        restored, restored_data = make_rank(rank)
-        local_progress = restored._prepare_data_progress(envelope)
-        restore_training_data_progress(training_readers(restored.tasks), local_progress)
-        actual = [read(restored_data)["coord"] for _ in range(4)]
-        for want, got in zip(expected, actual, strict=True):
-            np.testing.assert_array_equal(want, got)
-        data.close()
-        restored_data.close()
+    progress = []
+    for rank in range(2):
+        with closing(make_rank(rank)) as data:
+            read(data)
+            local = collect_training_data_progress({"Default": data})
+            expected = [read(data) for _ in range(4)]
+        with closing(make_rank(rank)) as restored:
+            restore_training_data_progress({"Default": restored}, local)
+            for want in expected:
+                np.testing.assert_array_equal(want, read(restored))
+        progress.append(local["tasks"])
+    assert progress[0] != progress[1]
 
 
-@pytest.mark.parametrize("saved_size,current_size,rank", [(1, 2, 0), (2, 3, 2)])
-def test_changed_world_size_leaves_data_and_rng_untouched(
-    caplog, saved_size, current_size, rank
-) -> None:
-    """Topology fallback neither remaps a cursor nor restores another rank's RNG."""
-    source = Mock()
-    source.state_dict.return_value = {"cursor": 11}
-    readers = {"Default": source}
-    trainer = _progress_trainer(
-        world_size=current_size, rank=rank, seed=7, readers=readers
-    )
-    task_rng_state = deepcopy(trainer._task_rng.bit_generator.state)
-    local = collect_training_data_progress(readers)
-    local["tasks"]["Default"] = {"cursor": 99}
-    progress = {"version": 1, "world_size": saved_size, "ranks": [local] * saved_size}
-    dp_random.random(5)
-    before = collect_training_data_progress(readers)
-    with patch("deepmd.train.run.prepare_training_data_schedule") as restore:
-        trainer._prepare_data_progress(progress)
-    restore.assert_not_called()
-    source.load_state_dict.assert_not_called()
-    assert collect_training_data_progress(readers) == before
-    assert trainer._task_rng.bit_generator.state == task_rng_state
-    assert ("Checkpoint world size changed" in caplog.text) == (rank == 0)
+def test_rank_validation_precedes_reset_and_topology_change() -> None:
+    progress = {"version": 1, "world_size": 2, "ranks": [{}]}
+    for reset in (True, False):
+        with pytest.raises(ValueError, match="every rank"):
+            validate_task_rng_checkpoint(progress, sampling="synchronized", reset=reset)
 
 
-@pytest.mark.parametrize("rank", [0, 1])
-def test_explicit_reset_leaves_every_task_and_rng_untouched(caplog, rank) -> None:
-    """An explicit reset does not even invoke a task or shared RNG restore."""
-    sources = {"first": Mock(), "second": Mock()}
-    for index, source in enumerate(sources.values()):
-        source.state_dict.return_value = {"cursor": index + 10}
-    trainer = _progress_trainer(world_size=2, rank=rank, seed=7, readers=sources)
-    task_rng_state = deepcopy(trainer._task_rng.bit_generator.state)
-    dp_random.seed(42)
-    local = collect_training_data_progress(sources)
-    for task in local["tasks"]:
-        local["tasks"][task] = {"cursor": 99}
-    progress = {"version": 1, "world_size": 2, "ranks": [local, local]}
-    dp_random.random(5)
-    before = collect_training_data_progress(sources)
-    with (
-        patch("deepmd.train.run.prepare_training_data_schedule") as restore,
-        patch.object(dp_random, "set_state") as set_rng,
-    ):
-        trainer._prepare_data_progress(progress, reset=True)
-    restore.assert_not_called()
-    set_rng.assert_not_called()
-    for source in sources.values():
-        source.load_state_dict.assert_not_called()
-    assert collect_training_data_progress(sources) == before
-    assert trainer._task_rng.bit_generator.state == task_rng_state
-    assert ("training.reset_data_progress is true" in caplog.text) == (rank == 0)
-    assert "Checkpoint world size changed" not in caplog.text
-
-
-@pytest.mark.parametrize(
-    ("changed", "world_size", "reset"),
-    [
-        ({"version": 2}, 2, False),
-        ({"world_size": 3}, 2, True),
-        ({"world_size": 0}, 1, False),
-        ({"world_size": True}, 2, False),
-        ({"world_size": 2.0}, 2, True),
-        ({"ranks": {}}, 1, True),
-        ({"ranks": [None, None]}, 1, False),
-    ],
-)
-def test_malformed_rank_envelope_is_rejected(
-    changed: dict, world_size: int, caplog: pytest.LogCaptureFixture, reset: bool
-) -> None:
-    """Validate the rank envelope before applying topology or reset policies."""
-    trainer = _progress_trainer(world_size=world_size)
-    local = collect_training_data_progress({})
-    progress = {"version": 1, "world_size": 2, "ranks": [local, local]}
-    with pytest.raises(ValueError, match=r"[Dd]ata-progress"):
-        trainer._prepare_data_progress(progress | changed, reset=reset)
-    assert "Checkpoint world size changed" not in caplog.text
-    assert "training.reset_data_progress is true" not in caplog.text
-    trainer._prepare_data_progress(None, reset=reset)
-    assert "training.reset_data_progress is true" not in caplog.text
-
-
-@pytest.mark.parametrize(
-    ("saved_mode", "current_size"), [("synchronized", 2), ("independent", 1)]
-)
-def test_task_sampling_mode_change_requires_reset(
-    saved_mode: str, current_size: int
-) -> None:
+@pytest.mark.parametrize("saved_mode", ["synchronized", "independent"])
+def test_task_sampling_mode_change_requires_reset(saved_mode: str) -> None:
     """A restart cannot silently switch the meaning of its saved task stream."""
     sampling = "independent" if saved_mode == "synchronized" else "synchronized"
-    trainer = _progress_trainer(world_size=current_size, sampling=sampling)
-    before = deepcopy(trainer._task_rng.bit_generator.state)
     progress = {
         **(
             {"format": "per_rank_task_rng"}
@@ -878,37 +702,15 @@ def test_task_sampling_mode_change_requires_reset(
             else {"version": 1}
         ),
         "task_sampling": saved_mode,
-        "configured_seed": 19,
         "world_size": 1,
-        "task_rng": np.random.default_rng(91).bit_generator.state,
         "ranks": [{}],
     }
-    with patch("deepmd.train.run.prepare_training_data_schedule") as restore:
-        with pytest.raises(ValueError, match="Task sampling changed"):
-            trainer._prepare_data_progress(progress)
-        trainer._prepare_data_progress(progress, reset=True)
-    restore.assert_not_called()
-    assert trainer._task_rng.bit_generator.state == before
-
-
-@pytest.mark.parametrize("missing_rank", [0, 1])
-def test_independent_restart_requires_every_rank_rng(missing_rank) -> None:
-    """Do not fall back to the chief's RNG when another rank's state is absent."""
-    trainer = _progress_trainer(world_size=2, sampling="independent")
-    rng = np.random.default_rng(19).bit_generator.state
-    ranks = [{"task_rng": rng}, {"task_rng": rng}]
-    ranks[missing_rank] = {}
-    with pytest.raises(ValueError, match="every rank's RNG state"):
-        trainer._prepare_data_progress(
-            {
-                "format": "per_rank_task_rng",
-                "task_sampling": "independent",
-                "configured_seed": 19,
-                "world_size": 2,
-                "task_rng": rng,
-                "ranks": ranks,
-            }
-        )
+    with pytest.raises(ValueError, match="Task sampling changed"):
+        validate_task_rng_checkpoint(progress, sampling=sampling, reset=False)
+    assert validate_task_rng_checkpoint(progress, sampling=sampling, reset=True) == (
+        1,
+        [{}],
+    )
 
 
 @pytest.mark.parametrize(
@@ -927,69 +729,62 @@ def test_explicit_task_sampling_requires_multiple_models(
     config["training"]["task_sampling"] = sampling
     with pytest.raises((ValueError, RuntimeError), match="at least two tasks"):
         get_trainer(deepcopy(config))
-    # The normal configuration path must reject the option too, before any I/O.
-    from dargs.dargs import (
-        ArgumentError,
+
+
+def test_restart_validates_padded_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restarted full validation normalizes padded non-periodic frames by real atoms."""
+    from deepmd.infer import (
+        DeepEval,
     )
 
-    with pytest.raises((ValueError, ArgumentError), match="task_sampling"):
-        normalize(config, multi_task=multitask)
-
-
-@pytest.mark.parametrize("mode", ["directory", "lmdb"])
-def test_task_sampling_does_not_change_within_task_batches(tmp_path, monkeypatch, mode):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
-    path = tmp_path / ("data" if mode == "directory" else "data.lmdb")
-    if mode == "directory":
-        _write_directory(path)
-    else:
-        _write_lmdb(path, mixed=False)
-    records = []
-    for sampling in ("synchronized", "independent"):
-        trainer = get_trainer(_config(path, mode=mode, task_sampling=sampling))
-        batches = []
-        try:
-            for _ in range(5):
-                # Task draws must not perturb the task-local data streams.
-                for _ in range(17):
-                    trainer.select_task()
-                for key in trainer.tasks:
-                    inputs, labels = trainer.get_data(task_key=key)
-                    batches.append((inputs["coord"].clone(), labels["energy"].clone()))
-        finally:
-            trainer._close_data_systems()
-        records.append(batches)
-    for first, second in zip(*records, strict=True):
-        for a, b in zip(first, second, strict=True):
-            torch.testing.assert_close(a, b, rtol=0, atol=0)
-
-
-def test_independent_topology_change_resets_all_progress(caplog) -> None:
-    trainer = _progress_trainer(world_size=1, sampling="independent")
-    before = deepcopy(trainer._task_rng.bit_generator.state)
-    trainer._prepare_data_progress(
-        {
-            "format": "per_rank_task_rng",
-            "task_sampling": "independent",
-            "world_size": 2,
-            "ranks": [{}, {}],
-        }
-    )
-    assert trainer._task_rng.bit_generator.state == before
-    assert "Checkpoint world size changed" in caplog.text
-
-
-def test_restart_validates_padded_frames(tmp_path, monkeypatch):
-    from types import (
-        SimpleNamespace,
+    from ....cases.data.columns import (
+        write_system,
     )
 
     monkeypatch.chdir(tmp_path)
+    # Four slots per frame force the two padded frames into separate test chunks.
+    monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", "4")
     data = tmp_path / "data"
     _write_directory(data)
+
+    padded = tmp_path / "padded"
+    coords = np.array(
+        [
+            [0.0, 0.0, 0.0, 1.1, 0.0, 0.0, 5.0, 5.0, 5.0, -5.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.2, 0.0, 6.0, 6.0, 6.0],
+        ],
+        dtype=np.float64,
+    )
+    types = np.array([[0, 1, -1, -1], [0, 1, 1, -1]], dtype=np.int32)
+    ref_energy = np.array([[10.0], [12.0]], dtype=np.float64)
+    # Sentinel forces on vacant slots verify that padded atoms do not enter F metrics.
+    ref_force = np.zeros((2, 4, 3), dtype=np.float64)
+    ref_force[0, 2:, :] = 9999.0
+    ref_force[1, 3:, :] = 9999.0
+    write_system(
+        padded,
+        np.array([0, 1, 0, 1]),
+        [
+            {
+                "coord": coords,
+                "real_atom_types": types,
+                "energy": ref_energy,
+                "force": ref_force.reshape(2, 12),
+            }
+        ],
+        type_map=["O", "H"],
+    )
+    (padded / "nopbc").touch()
+
     config = _config(data, mode="directory", multitask=False)
     config["training"].update(numb_steps=3, save_freq=3)
+    config["training"]["validation_data"] = {
+        "systems": [str(padded)],
+        "batch_size": 2,
+        "numb_btch": 1,
+    }
     config["validating"] = {
         "full_validation": True,
         "full_val_start": 3,
@@ -999,75 +794,72 @@ def test_restart_validates_padded_frames(tmp_path, monkeypatch):
         "max_best_ckpt": 1,
     }
     get_trainer(deepcopy(config)).run()
-    best = next(tmp_path.glob("best.ckpt-3.t-*.pt"))
     log = Path("val.log")
-    legacy = "# step E F\n3 500 1\n"
-    log.write_text(legacy)
-    config["training"]["numb_steps"] = 5
-    resumed = get_trainer(config, restart_model=str(best))
-    frame = {
-        "type": np.array([[0, 1, -1, -1]]),
-        "coord": np.zeros((1, 12)),
-        "energy": np.zeros((1, 1)),
-        "force": np.zeros((1, 12)),
-        "find_energy": 1.0,
-        "find_force": 1.0,
+    initial_rows = {
+        int(parts[0]): parts
+        for line in log.read_text().splitlines()
+        if (parts := line.split()) and parts[0].isdigit()
     }
-    system = SimpleNamespace(pbc=False, iter_test=lambda *, chunk_atoms: (frame,))
-    batches = resumed.full_validator.batches
-    monkeypatch.setattr(batches, "validation_data", system)
-    predictions = iter(
-        [
-            {"energy": np.array([[2.0]]), "force": np.zeros((1, 12))},
-            {"energy": np.zeros((1, 1)), "force": np.ones((1, 12))},
-        ]
-    )
-    monkeypatch.setattr(batches, "_predict_outputs", lambda **kwargs: next(predictions))
-    resumed.run()
-    text = log.read_text()
-    assert text.startswith(legacy)
-    assert text.count("real atom counts") == 1
-    row = next(
-        line.split() for line in text.splitlines() if line.strip().startswith("4 ")
-    )
-    assert float(row[1]) == pytest.approx(1000)
-    (selected,) = tmp_path.glob("best.ckpt-*.pt")
-    assert selected.name.startswith("best.ckpt-4.t-")
-    assert get_trainer(config, restart_model=str(selected)).start_step == 4
-
-
-def test_restart_preserves_legacy_best_directory(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    path = tmp_path / "data"
-    _write_directory(path)
-    config = _config(path, mode="directory", multitask=False)
-    config["training"].update(numb_steps=3, save_freq=3)
-    config["validating"] = {
-        "full_validation": True,
-        "full_val_start": 3,
-        "validation_freq": 3,
-        "save_best": True,
-        "max_best_ckpt": 1,
-    }
-    get_trainer(deepcopy(config)).run()
     best = next(tmp_path.glob("best.ckpt-3.t-*.pt"))
-    saved = best.read_bytes()
-    config["training"].update(numb_steps=4, save_dir=str(tmp_path / "new"))
-    config["validating"]["save_best_dir"] = str(tmp_path)
-    resumed = get_trainer(config, restart_model=str(best))
-    assert resumed.start_step == 3
-    resumed.run()
-    assert best.read_bytes() == saved
+    prior_log = "# step E F\n3 500 1\n"
+    log.write_text(prior_log)
+    config["training"]["numb_steps"] = 5
+    _resume(config, best).run()
+
+    text = log.read_text()
+    assert text.startswith(prior_log)
+    assert text.count("E is the energy per included atom.") == 1
+    resumed_rows = {
+        int(parts[0]): parts
+        for line in text[len(prior_log) :].splitlines()
+        if (parts := line.split()) and parts[0].isdigit()
+    }
+    assert set(resumed_rows) == {4, 5}
+    (selected,) = tmp_path.glob("best.ckpt-*.pt")
+    selected_step = int(selected.name.split("-")[1].split(".")[0])
+    candidates = {**initial_rows, **resumed_rows}
+    row = candidates[selected_step]
+    assert float(row[3]) == min(float(cols[3]) for cols in candidates.values())
+
+    # Compare the logged metrics against unpadded evaluation of the selected model.
+    with DeepEval(str(selected)) as model:
+        e0, f0, _ = model.eval(coords[0:1, :6].reshape(1, 2, 3), None, [0, 1])
+        e1, f1, _ = model.eval(coords[1:2, :9].reshape(1, 3, 3), None, [0, 1, 1])
+    energy_per_atom = (
+        np.array([abs(float(e0[0, 0]) - 10.0) / 2.0, abs(float(e1[0, 0]) - 12.0) / 3.0])
+        * 1000.0
+    )
+    force_components = np.concatenate([np.abs(f0).ravel(), np.abs(f1).ravel()]) * 1000.0
+    assert float(row[1]) == pytest.approx(float(np.mean(energy_per_atom)), rel=2e-4)
+    assert float(row[2]) == pytest.approx(
+        float(np.sqrt(np.mean(energy_per_atom**2))), rel=2e-4
+    )
+    assert float(row[3]) == pytest.approx(float(np.mean(force_components)), rel=2e-4)
+    assert float(row[4]) == pytest.approx(
+        float(np.sqrt(np.mean(force_components**2))), rel=2e-4
+    )
+    assert row[5] == "nan" and row[6] == "nan"
+
+    selected_trainer = _resume(config, selected)
+    try:
+        assert selected_trainer.start_step == selected_step
+    finally:
+        selected_trainer.close()
 
 
-def test_empty_save_dir_preserves_best_on_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("nested", [False, True])
+def test_restart_preserves_best_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool
+) -> None:
     monkeypatch.chdir(tmp_path)
     data = tmp_path / "data"
     _write_directory(data)
     config = _config(data, mode="directory", multitask=False)
-    config["training"].update(
-        numb_steps=3, save_freq=3, save_ckpt="runs/model.ckpt", save_dir=""
-    )
+    training = config["training"]
+    training.update(numb_steps=3, save_freq=3)
+    directory = Path("runs") if nested else tmp_path
+    if nested:
+        training.update(save_ckpt="runs/model.ckpt", save_dir="")
     config["validating"] = {
         "full_validation": True,
         "full_val_start": 3,
@@ -1076,10 +868,17 @@ def test_empty_save_dir_preserves_best_on_restart(tmp_path, monkeypatch):
         "max_best_ckpt": 1,
     }
     get_trainer(deepcopy(config)).run()
-    best = next(Path("runs").glob("best.ckpt-3.t-*.pt"))
-    config["training"]["numb_steps"] = 6
-    resumed = get_trainer(config, restart_model=str(best))
-    assert resumed.default_best_dir == Path("runs")
+    (best,) = directory.glob("best.ckpt-3.t-*.pt")
+    saved = best.read_bytes()
+    training["numb_steps"] = 6 if nested else 4
+    if not nested:
+        training["save_dir"] = str(tmp_path / "new")
+        config["validating"]["save_best_dir"] = str(tmp_path)
+    resumed = _resume(config, best)
+    assert resumed.start_step == 3
+    assert resumed.full_validator.store.directory.resolve() == directory.resolve()
     resumed.run()
-    assert len(list(Path("runs").glob("best.ckpt-*.pt"))) == 1
-    assert not Path("runs/model.ckpt.best").exists()
+    assert len(list(directory.glob("best.ckpt-*.pt"))) == 1
+    assert not (directory / "model.ckpt.best").exists()
+    if not nested:
+        assert best.read_bytes() == saved

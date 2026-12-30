@@ -3,8 +3,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <iostream>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,42 +15,51 @@ namespace deepmd {
 
 typedef double ENERGYTYPE;
 
+/// Owned neighbor rows. Row r contains center ilist[r] and neighbors jlist[r].
 struct NeighborListData {
-  /// Array stores the core region atom's index
   std::vector<int> ilist;
-  /// Array stores the core region atom's neighbor index
   std::vector<std::vector<int>> jlist;
-  /// Array stores the number of neighbors of core region atoms
   std::vector<int> numneigh;
-  /// Array stores the the location of the first neighbor of core region atoms
   std::vector<int*> firstneigh;
 
- public:
   /**
    * @brief Copy the neighbor list from an InputNlist.
    * @param[in] inlist The input neighbor list.
-   * @param[in] natoms The number of atoms to copy. If natoms is -1, copy all
-   * atoms.
+   * @param[in] natoms Number of rows to copy, or -1 for all rows.
    */
   void copy_from_nlist(const InputNlist& inlist, const int natoms = -1);
   void shuffle(const std::vector<int>& fwd_map);
   void shuffle(const deepmd::AtomMap& map);
+  /// Drop excluded centers and neighbors, retaining valid empty rows.
   void shuffle_exclude_empty(const std::vector<int>& fwd_map);
+  /// Rebuild this borrowed view after changing row lengths or addresses.
   void make_inlist(InputNlist& inlist);
   void padding();
 };
 
 /**
- * @brief Get forward and backward map of selected atoms by
- * atom types.
- * @param[out] fwd_map The forward map with size natoms.
- * @param[out] bkw_map The backward map with size nreal.
- * @param[out] nghost_real The number of selected ghost atoms.
- * @param[in] dcoord_ The coordinates of all atoms. Reserved for compatibility.
- * @param[in] datype_ The atom types of all atoms.
- * @param[in] nghost The number of ghost atoms.
- * @param[in] sel_type_ The selected atom types.
+ * @brief Select atoms by type in input order, including the trailing ghosts.
+ *
+ * fwd_map maps original indices to selected indices or -1 for an excluded
+ * atom. bkw_map gives the original index of each selected atom. nghost_real
+ * counts selected ghosts.
  */
+void select_by_type(std::vector<int>& fwd_map,
+                    std::vector<int>& bkw_map,
+                    int& nghost_real,
+                    const std::vector<int>& types,
+                    int nghost,
+                    const std::vector<int>& selected);
+
+/// Select types in [0, ntypes) with the same maps as select_by_type.
+void select_real_atoms(std::vector<int>& fwd_map,
+                       std::vector<int>& bkw_map,
+                       int& nghost_real,
+                       const std::vector<int>& types,
+                       int nghost,
+                       int ntypes);
+
+// The coordinate argument of these overloads does not affect selection.
 template <typename VALUETYPE>
 void select_by_type(std::vector<int>& fwd_map,
                     std::vector<int>& bkw_map,
@@ -71,6 +78,16 @@ void select_real_atoms(std::vector<int>& fwd_map,
                        const int& nghost,
                        const int& ntypes);
 
+/**
+ * @brief Gather frame-major coordinates and parameters for real atoms.
+ *
+ * Supply one coordinate triplet per type in each frame. Untyped trailing
+ * triplets are excluded from selection. Atomic parameters have daparam
+ * components per row and cover the first nall sites if aparam_nall is true,
+ * or the first nall - nghost sites otherwise. Include each selected site
+ * that requires parameters.
+ * fwd_map contains -1 for excluded rows.
+ */
 template <typename VALUETYPE>
 void select_real_atoms_coord(std::vector<VALUETYPE>& dcoord,
                              std::vector<int>& datype,
@@ -91,14 +108,12 @@ void select_real_atoms_coord(std::vector<VALUETYPE>& dcoord,
                              const bool aparam_nall = false);
 
 /**
- * @brief Apply the given map to a vector.
- * @param[out] out The output vector.
- * @param[in] in The input vector.
- * @param[in] fwd_map The map.
- * @param[in] stride The stride of the input vector.
- * @param[in] nframes The number of frames.
- * @param[in] nall1 The number of atoms in the input vector.
- * @param[in] nall2 The number of atoms in the output vector.
+ * @brief Scatter each input row i to output row fwd_map[i].
+ *
+ * Each row contains stride components. Negative entries skip the row.
+ * For multiple frames, pass both atom counts per frame, output first and
+ * input second. The vector overload maps the rows present in the input.
+ * The iterator overload maps the entire index range in each frame.
  */
 template <typename VT>
 void select_map(std::vector<VT>& out,
@@ -106,39 +121,35 @@ void select_map(std::vector<VT>& out,
                 const std::vector<int>& fwd_map,
                 const int& stride,
                 const int& nframes = 1,
-                // nall will not take effect if nframes is 1
-                const int& nall1 = 0,
-                const int& nall2 = 0);
+                const int& out_atoms = 0,
+                const int& in_atoms = 0);
 
-/**
- * @brief Apply the given map to a vector.
- * @param[out] out The output vector.
- * @param[in] in The input vector.
- * @param[in] fwd_map The map.
- * @param[in] stride The stride of the input vector.
- * @param[in] nframes The number of frames.
- * @param[in] nall1 The number of atoms in the input vector.
- * @param[in] nall2 The number of atoms in the output vector.
- */
+/// Scatter all rows in fwd_map with the same frame layout as above.
 template <typename VT>
 void select_map(typename std::vector<VT>::iterator out,
                 const typename std::vector<VT>::const_iterator in,
                 const std::vector<int>& fwd_map,
                 const int& stride,
                 const int& nframes = 1,
-                const int& nall1 = 0,
-                const int& nall2 = 0);
+                const int& out_atoms = 0,
+                const int& in_atoms = 0);
 
+/**
+ * @brief Gather input row map[i] into output row i, skipping negative entries.
+ *
+ * Copy stride components per row. The vector overload visits the rows in
+ * the output. The iterator overload visits every entry in the map.
+ */
 template <typename VT>
 void select_map_inv(std::vector<VT>& out,
                     const std::vector<VT>& in,
-                    const std::vector<int>& fwd_map,
+                    const std::vector<int>& map,
                     const int& stride);
 
 template <typename VT>
 void select_map_inv(typename std::vector<VT>::iterator out,
                     const typename std::vector<VT>::const_iterator in,
-                    const std::vector<int>& fwd_map,
+                    const std::vector<int>& map,
                     const int& stride);
 
 /**
@@ -163,30 +174,28 @@ void remap_comm_sendlist(std::vector<std::vector<int>>& new_sendlist,
                          const std::vector<int>& fwd_map);
 
 /**
- * @brief Get the number of threads from the environment variable.
- * @details A warning will be thrown if environment variables are not set.
- * @param[out] num_intra_nthreads The number of intra threads. Read from
- *DP_INTRA_OP_PARALLELISM_THREADS.
- * @param[out] num_inter_nthreads The number of inter threads. Read from
- *DP_INTER_OP_PARALLELISM_THREADS.
- **/
+ * @brief Read DP_INTRA_OP_PARALLELISM_THREADS and
+ * DP_INTER_OP_PARALLELISM_THREADS.
+ *
+ * Unset variables default to zero, which keeps the current PyTorch setting.
+ * Invalid or out-of-range values produce a warning on stderr and use zero.
+ */
 void get_env_nthreads(int& num_intra_nthreads, int& num_inter_nthreads);
 
 /** Load the operators required by the exported model runtime. */
 void load_op_library();
 
 /**
- * @brief Read model file to a string.
- * @param[in] model Path to the model.
- * @param[out] file_content Content of the model file.
+ * @brief Read the file as bytes, including embedded nulls.
+ * @param[in] model Path to the file.
+ * @param[out] file_content Content of the file.
  **/
 void read_file_to_string(std::string model, std::string& file_content);
 
-/**
- * @brief Print the summary of DeePMD-kit, including the version and the build
- * information.
- * @param[in] pre The prefix to each line.
- */
+/// Return SDK build and thread settings with the given prefix on each line.
+std::string get_summary(const std::string& prefix);
+
+/// Write get_summary(pre) to standard output.
 void print_summary(const std::string& pre);
 
 /**
@@ -232,38 +241,25 @@ void fold_back(std::vector<VT>& out,
 }
 
 /**
- * @brief Build the flat ``(ntypes+1)^2`` pair-type keep table.
+ * @brief Build a symmetric, row-major pair mask with width ntypes + 1.
  *
- * The table matches ``PairExcludeMask`` and uses row-major storage over
- * ``[tj][ti]`` (flat index ``tj * (ntypes+1) + ti``); an entry is ``0`` when
- * the ordered pair ``(ti, tj)`` is excluded and ``1`` otherwise.  Both ``(ti,
- * tj)`` and ``(tj, ti)`` are inserted into the exclude set, so the table is
- * symmetric.  Type ``ntypes`` is the reserved virtual-atom row/column.
- *
- * An empty vector represents an empty exclusion set.
- *
- * @param ntypes Number of real atom types.
- * @param exclude_types List of excluded ``(ti, tj)`` type pairs.
+ * A zero excludes both orders of a pair. Type ntypes is the virtual site
+ * sentinel. Pairs outside [0, ntypes] are ignored. An empty exclusion list
+ * yields an empty table.
  */
 inline std::vector<int> buildPairExcludeTable(
     const int ntypes, const std::vector<std::pair<int, int>>& exclude_types) {
   if (exclude_types.empty()) {
     return {};
   }
-  const int n1 = ntypes + 1;
-  std::set<std::pair<int, int>> excl;
-  for (const auto& tt : exclude_types) {
-    excl.insert({tt.first, tt.second});
-    excl.insert({tt.second, tt.first});
-  }
-  // type_mask[tj][ti] == 0 iff (ti, tj) is excluded (mirrors the Python
-  // list comprehension in PairExcludeMask.__init__, reshape(-1)).
-  std::vector<int> type_mask(static_cast<size_t>(n1) * n1, 1);
-  for (int tj = 0; tj < n1; ++tj) {
-    for (int ti = 0; ti < n1; ++ti) {
-      if (excl.count({ti, tj})) {
-        type_mask[static_cast<size_t>(tj) * n1 + ti] = 0;
-      }
+  const std::size_t width = static_cast<std::size_t>(ntypes) + 1;
+  std::vector<int> type_mask(width * width, 1);
+  for (const auto& pair : exclude_types) {
+    const int i = pair.first;
+    const int j = pair.second;
+    if (i >= 0 && i <= ntypes && j >= 0 && j <= ntypes) {
+      type_mask[i * width + j] = 0;
+      type_mask[j * width + i] = 0;
     }
   }
   return type_mask;

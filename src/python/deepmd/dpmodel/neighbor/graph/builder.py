@@ -36,7 +36,6 @@ from . import (
 )
 from .csr import (
     attach_edge_csr,
-    masked_endpoint_csr,
 )
 from .graph import (
     GraphLayout,
@@ -59,8 +58,7 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import (
         Array,
     )
-
-    from .graph import (
+    from deepmd.dpmodel.neighbor.exclusions import (
         PairExcludeMask,
     )
 
@@ -76,6 +74,7 @@ def finalize_neighbor_graph(
     canonicalize: bool = False,
     destination_sorted: bool = False,
     destination_row_ptr: Array | None = None,
+    presorted: bool = False,
 ) -> NeighborGraph:
     """Apply pair exclusions before attaching CSR views to a search result.
 
@@ -83,6 +82,8 @@ def finalize_neighbor_graph(
     A destination-major search may supply the offsets of its active prefix.
     Masking pairs invalidates those offsets and can leave holes in that prefix.
     Stable compaction restores a contiguous prefix without changing its order.
+    A search can declare a grouped prefix with presorted while reserving
+    destination_sorted for an explicit ordering guarantee.
     """
     if pair_excl is not None:
         xp = array_api_compat.array_namespace(graph.edge_mask)
@@ -91,33 +92,20 @@ def finalize_neighbor_graph(
             graph, xp.reshape(types, (-1,)), pair_excl, compact=compact
         )
         if filtered is not graph:
+            presorted = presorted and compact
             destination_sorted = destination_sorted and compact
             destination_row_ptr = None
         graph = filtered
     if not (with_csr or canonicalize):
         return graph
-    if destination_row_ptr is None:
-        return attach_edge_csr(
-            graph,
-            n_nodes,
-            canonicalize=canonicalize,
-            destination_sorted=destination_sorted,
-        )
-
-    # Native searches that emit complete destination rows require only a
-    # source permutation. The graph is owned by the builder until publication.
-    xp = array_api_compat.array_namespace(graph.edge_index)
-    graph.destination_order = xp.arange(
-        graph.edge_index.shape[1],
-        dtype=graph.edge_index.dtype,
-        device=array_api_compat.device(graph.edge_index),
+    return attach_edge_csr(
+        graph,
+        n_nodes,
+        canonicalize=canonicalize,
+        destination_sorted=destination_sorted,
+        destination_row_ptr=destination_row_ptr,
+        presorted=presorted,
     )
-    graph.destination_row_ptr = destination_row_ptr
-    graph.destination_sorted = True
-    graph.source_order, graph.source_row_ptr = masked_endpoint_csr(
-        graph.edge_index[0, :], graph.edge_mask, n_nodes
-    )
-    return graph
 
 
 def _mapped_images(
@@ -155,6 +143,7 @@ def _graph_from_extended_pairs(
     edge_vec: Array | None = None,
     edge_mask: Array | None = None,
     compact: bool = False,
+    selection: NeighborSelection | None = None,
 ) -> NeighborGraph:
     """Map flat centers and frame-local image indices to local nodes and geometry.
 
@@ -187,6 +176,8 @@ def _graph_from_extended_pairs(
         edge_index=edge_index,
         edge_vec=edge_vec,
         edge_mask=edge_mask,
+        selection=selection,
+        destination_sorted=selection is not None,
     )
 
 
@@ -244,8 +235,8 @@ def from_dense_quartet(
         layout = GraphLayout()
     if not compact and layout.edge_capacity is not None:
         raise NotImplementedError(
-            "shape-static from_dense_quartet pads to E=nf*nloc*nsel; "
-            "edge_capacity unsupported here"
+            "compact=False keeps one edge per input slot. "
+            "Omit edge_capacity or set compact=True."
         )
     xp = array_api_compat.array_namespace(extended_coord, nlist, mapping)
     dev = array_api_compat.device(extended_coord)
@@ -368,7 +359,7 @@ def build_neighbor_graph(
         Whether to reorder every edge field into destination-major form. Implies
         ``with_csr=True``.
     pair_excl
-        Optional :class:`~deepmd.dpmodel.neighbor.graph.graph.PairExcludeMask`
+        Optional :class:`~deepmd.dpmodel.neighbor.exclusions.PairExcludeMask`
         for model-level ``pair_exclude_types``. When given,
         :func:`apply_pair_exclusion` is applied after the geometric search. ``None``
         (default) leaves all geometrically valid edges present.
@@ -388,7 +379,7 @@ def build_neighbor_graph(
     graph = _graph_from_extended_pairs(
         extended_coord, mapping, nloc, dst, neighbor, layout, edge_vec=edge_vec
     )
-    graph = finalize_neighbor_graph(
+    return finalize_neighbor_graph(
         graph,
         nf * nloc,
         atype=atype,
@@ -396,11 +387,15 @@ def build_neighbor_graph(
         compact=compact,
         with_csr=with_csr,
         canonicalize=canonicalize,
-        destination_sorted=True,
+        presorted=True,
     )
-    # The dense reference advertises canonical order only on explicit request.
-    graph.destination_sorted = canonicalize
-    return graph
+
+
+def _check_search_method(method: str) -> None:
+    if method not in ("auto", "dense"):
+        raise ValueError(
+            f"Unsupported graph search {method!r}. Expected auto or dense."
+        )
 
 
 def _search_images(
@@ -421,8 +416,6 @@ def _search_images(
     """
     xp = array_api_compat.array_namespace(coord)
     nf, nloc = atype.shape
-    if method not in ("auto", "dense"):
-        raise ValueError(f"Unsupported graph search {method!r}.")
     extended, types, mapping, centers = extend_coordinates(
         coord, atype, box, rcut, n_sources=n_sources
     )
@@ -431,6 +424,7 @@ def _search_images(
             extended, types, nloc, rcut, periodic=box is not None, method=method
         )
     else:
+        _check_search_method(method)
         dst, source, vectors = _dense_pairs(
             extended, types, centers, atype, rcut, n_sources
         )
@@ -501,14 +495,14 @@ def image_candidates(
     """
     xp = array_api_compat.array_namespace(extended)
     vectors = None
-    if method not in ("auto", "dense"):
-        raise ValueError(f"Unsupported bounded graph search {method!r}.")
+    _check_search_method(method)
     if method == "auto" and search.supports_cell_list(
         extended, nloc, periodic=periodic
     ):
         dst, source, distance = search.cell_candidates(extended, types, nloc, rcut)
         dst, source, distance = search.order_by_image(dst, source, distance)
     else:
+        _check_search_method(method)
         dst, source, vectors = _dense_pairs(
             extended, types, extended[:, :nloc, :], types[:, :nloc], rcut
         )
@@ -555,8 +549,8 @@ def build_bounded_graph(
         Precision of the physical coordinates after selection. Defaults to
         the dtype of ``coord``.
     method
-        ``"auto"`` follows the default dense or cell search, while ``"dense"``
-        always uses the all-pairs search.
+        Queries use dense search. For atom-only inputs, auto selects dense
+        or cell search and dense always uses the all-pairs search.
     preserve_holes
         Whether mixed rows count excluded positions in their slot numbers.
     pair_excl
@@ -589,10 +583,25 @@ def build_bounded_graph(
         vectors, physical = edge_displacements(
             src_coord, dst_coord, edge_dtype, coord_dtype
         )
+    if coord_dtype is not None:
+        centers = xp.astype(centers, coord_dtype, copy=False)
     graph = _graph_from_extended_pairs(
-        extended, mapping, nloc, dst, source, GraphLayout(min_edges=0), edge_vec=vectors
+        extended,
+        mapping,
+        nloc,
+        dst,
+        source,
+        GraphLayout(min_edges=0),
+        edge_vec=vectors,
+        selection=NeighborSelection(
+            limit,
+            xp.reshape(centers, (nf * nloc, 3)),
+            physical,
+            preserve_holes,
+            sources,
+        ),
     )
-    graph = finalize_neighbor_graph(
+    return finalize_neighbor_graph(
         graph,
         nf * nloc,
         atype=atype,
@@ -600,17 +609,8 @@ def build_bounded_graph(
         compact=False,
         with_csr=with_csr,
         destination_sorted=True,
+        presorted=True,
     )
-    # Exclusions leave holes in the ranking. Only an attached CSR requires
-    # the sorted flag to certify that active edges occupy a contiguous prefix.
-    if not with_csr:
-        graph.destination_sorted = True
-    if coord_dtype is not None:
-        centers = xp.astype(centers, coord_dtype, copy=False)
-    graph.selection = NeighborSelection(
-        limit, xp.reshape(centers, (nf * nloc, 3)), physical, preserve_holes, sources
-    )
-    return graph
 
 
 class ImageEdges(NamedTuple):
@@ -673,24 +673,40 @@ def ranked_image_graph(
             sources=sources,
         ),
     )
-    types = xp.reshape(atype, (-1,))
     if occupied is not None and not mixed_types:
-        graph.edge_mask = ordered_type_mask(graph, types, sel)
+        graph.edge_mask = ordered_type_mask(graph, xp.reshape(atype, (-1,)), sel)
     if distance is not None:
         graph.edge_mask &= distance <= rcut
-    filtered = apply_pair_exclusion(graph, types, pair_excl)
-    if sort_neighbors and (distance is not None or filtered is not graph):
-        keep = xp.nonzero(filtered.edge_mask)[0]
-        if distance is not None:
-            order = nearest_neighbors(
-                xp_take_rows(dst, keep),
-                xp_take_rows(distance, keep),
-                nf * nloc,
-                sum(sel),
-            )
-            keep = xp_take_rows(keep, order)
-        filtered = ordered_edge_view(filtered, keep)
-    return filtered
+    return finalize_ranked_graph(
+        graph, atype, pair_excl, sort_neighbors=sort_neighbors, distance=distance
+    )
+
+
+def finalize_ranked_graph(
+    graph: NeighborGraph,
+    atype: Array,
+    pair_excl: PairExcludeMask | None,
+    *,
+    sort_neighbors: bool,
+    distance: Array | None = None,
+) -> NeighborGraph:
+    """Apply pair exclusions to selected slots before optional distance ordering."""
+    xp = array_api_compat.array_namespace(atype)
+    filtered = apply_pair_exclusion(graph, xp.reshape(atype, (-1,)), pair_excl)
+    if not sort_neighbors or (distance is None and filtered is graph):
+        return filtered
+    keep = xp.nonzero(filtered.edge_mask)[0]
+    if distance is not None:
+        assert graph.selection is not None
+        nf, nloc = atype.shape
+        order = nearest_neighbors(
+            xp_take_rows(graph.edge_index[1, :], keep),
+            xp_take_rows(distance, keep),
+            nf * nloc,
+            graph.selection.limit,
+        )
+        keep = xp_take_rows(keep, order)
+    return ordered_edge_view(filtered, keep)
 
 
 def build_external_graph(

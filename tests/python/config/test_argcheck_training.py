@@ -7,12 +7,18 @@ from typing import (
 )
 
 import pytest
+from dargs import (
+    Argument,
+)
 from dargs.dargs import (
     ArgumentError,
     ArgumentKeyError,
     ArgumentTypeError,
 )
 
+from deepmd.config.arguments.plugin import (
+    ArgsPlugin,
+)
 from deepmd.config.arguments.training import (
     training_args,
 )
@@ -23,17 +29,28 @@ from deepmd.config.compat import (
 from deepmd.config.input import (
     normalize,
 )
+from deepmd.config.multi_task import (
+    preprocess_shared_params,
+)
 from deepmd.config.precision import (
     AmpSchedule,
 )
 from deepmd.dpmodel.descriptor import (
     BaseDescriptor,
 )
+from deepmd.train.tasks import (
+    iter_training_task_configs,
+)
+from deepmd.train.workflow import (
+    resolve_training,
+)
 
 
 def test_amp_schedule() -> None:
     argument = training_args()
-    values = argument.normalize_value({"numb_steps": 1})
+    values = argument.normalize_value(
+        {"numb_steps": 1, "training_data": {"systems": "dataset"}}
+    )
     assert values["enable_amp"] is None
     invalid_ratio = {**values, "enable_amp": "fp16:1.1"}
     with pytest.raises(ValueError, match=r"training\.enable_amp"):
@@ -64,7 +81,13 @@ def test_amp_schedule() -> None:
 
 def test_checkpoint_defaults() -> None:
     argument = training_args()
-    values = argument.normalize_value({"numb_steps": 1, "max_ckpt_keep": 7})
+    values = argument.normalize_value(
+        {
+            "numb_steps": 1,
+            "max_ckpt_keep": 7,
+            "training_data": {"systems": "dataset"},
+        }
+    )
     argument.check_value(values, strict=True)
     assert values["ema_ckpt_keep"] is None
     assert values["reset_data_progress"] is False
@@ -72,17 +95,14 @@ def test_checkpoint_defaults() -> None:
 
 def test_reset_data_progress_requires_a_boolean() -> None:
     argument = training_args()
+    base = {"numb_steps": 1, "training_data": {"systems": "dataset"}}
     for reset in (True, False):
-        values = argument.normalize_value(
-            {"numb_steps": 1, "reset_data_progress": reset}
-        )
+        values = argument.normalize_value({**base, "reset_data_progress": reset})
         argument.check_value(values, strict=True)
         assert values["reset_data_progress"] is reset
 
     for invalid in (None, 0, "true"):
-        values = argument.normalize_value(
-            {"numb_steps": 1, "reset_data_progress": invalid}
-        )
+        values = argument.normalize_value({**base, "reset_data_progress": invalid})
         with pytest.raises(ArgumentTypeError, match="reset_data_progress"):
             argument.check_value(values, strict=True)
 
@@ -110,17 +130,22 @@ def test_task_sampling_modes() -> None:
             argument.check_value(normalized, strict=True)
 
 
-def test_task_sampling_requires_multiple_tasks() -> None:
-    values = {"numb_steps": 1, "task_sampling": "independent"}
-    single = training_args()
-    with pytest.raises(ArgumentError, match="task_sampling"):
-        single.check_value(single.normalize_value(values), strict=True)
+@pytest.mark.parametrize("mode", ["synchronized", "independent"])
+def test_task_sampling_requires_multiple_tasks(mode: str) -> None:
+    data = {"systems": "dataset"}
+    config = _training_input(data)
+    config["training"]["task_sampling"] = mode
+    with pytest.raises(ValueError, match="task_sampling requires at least two tasks"):
+        normalize(config)
 
-    multi = training_args(multi_task=True)
-    one_task = {"first": {"training_data": {"systems": "dataset"}}}
-    normalized = multi.normalize_value({**values, "data_dict": one_task})
+    config["model"] = {"model_dict": {"first": config["model"]}}
+    config["training"] = {
+        "data_dict": {"first": {"training_data": data}},
+        "numb_steps": 1,
+        "task_sampling": mode,
+    }
     with pytest.raises(ValueError, match="at least two tasks"):
-        multi.check({"training": normalized}, strict=True)
+        normalize(config, multi_task=True)
 
 
 def _training_input(data: dict[str, Any] | list[dict[str, Any]]) -> dict[str, Any]:
@@ -135,29 +160,42 @@ def _training_input(data: dict[str, Any] | list[dict[str, Any]]) -> dict[str, An
 
 
 def test_multitask_descriptor_defaults() -> None:
-    """Each task can adjust exclusions without changing another radial model."""
+    """YAML aliases preserve sharing links and independent task defaults."""
     tasks = ("first", "second")
+    template = {"type_map": ["H"], "descriptor": "radial", "fitting_net": {}}
     config = {
         "model": {
-            "model_dict": {
-                key: {
-                    "type_map": ["H"],
-                    "descriptor": {"type": "se_e2_r", "sel": [1]},
-                    "fitting_net": {},
-                }
-                for key in tasks
-            }
+            "shared_dict": {"radial": {"type": "se_e2_r", "sel": [1]}},
+            "model_dict": dict.fromkeys(tasks, template),
         },
         "training": {
             "numb_steps": 1,
             "data_dict": {key: {"training_data": {"systems": key}} for key in tasks},
         },
     }
+    config["model"], links = preprocess_shared_params(config["model"])
+    assert [link["model_key"] for link in links["radial"]["links"]] == list(tasks)
     models = normalize(config, multi_task=True)["model"]["model_dict"]
     models["first"]["descriptor"]["exclude_types"].append([0, 0])
     second = models["second"]["descriptor"]
     assert second["exclude_types"] == []
     assert BaseDescriptor(ntypes=1, **second).get_ntypes() == 1
+
+    # YAML aliases share containers, but the model type determines each head.
+    first, second = config["model"]["model_dict"].values()
+    first.update(type="dpa4", descriptor={"type": "dpa4"})
+    second["fitting_net"] = first["fitting_net"]
+    for order in (tasks, tasks[::-1]):
+        config["model"]["model_dict"] = {
+            key: config["model"]["model_dict"][key] for key in order
+        }
+        models = normalize(config, multi_task=True)["model"]["model_dict"]
+        assert models["first"]["fitting_net"]["type"] == "dpa4_ener"
+        assert models["second"]["fitting_net"]["type"] == "ener"
+    assert first["fitting_net"] == {}
+    first["model_branch_alias"] = ["second"]
+    with pytest.raises(ValueError, match="already belongs"):
+        normalize(config, multi_task=True)
 
 
 def test_stored_dpa4_input_preserves_training_controls() -> None:
@@ -260,26 +298,221 @@ def test_training_groups_normalize_aliases_without_mutating_input() -> None:
     assert [group["prob"] for group in groups] == [0.6, 0.4]
 
 
-def test_legacy_training_dictionary_remains_a_dictionary() -> None:
-    group = normalize(_training_input({"systems": "dataset"}))["training"][
+def test_legacy_training_data_preserves_sampling_weights() -> None:
+    config = _training_input({"systems": "dataset"})
+    training = config["training"]
+    del training["training_data"]
+    training.update(systems=["a", "b"], sys_prob=[0.8, 0.2])
+    group = normalize(update_deepmd_input(config, warning=False))["training"][
         "training_data"
     ]
-
-    assert isinstance(group, dict)
+    assert group["systems"] == ["a", "b"]
+    assert group["sys_probs"] == [0.8, 0.2]
     assert group["auto_prob"] == "prob_sys_size"
     assert group["batch_size"] == "auto"
 
 
 @pytest.mark.parametrize(
-    "groups",
+    "groups,error,reason",
     [
-        [],
-        [{"systems": "dataset", "unknown_option": True}],
-        [{"systems": "dataset", "prob": -0.1}],
-        [{"systems": "dataset", "prob": 0.6}],
-        [{"systems": "dataset", "prob": float("nan")}],
+        ([], ValueError, "nonempty list"),
+        (
+            [{"systems": "dataset", "unknown_option": True}],
+            ArgumentKeyError,
+            "unknown_option",
+        ),
+        ([{"systems": "dataset", "prob": -0.1}], ValueError, "non-negative"),
+        ([{"systems": "dataset", "prob": 0.6}], ValueError, "remaining probability"),
+        ([{"systems": "dataset", "prob": float("nan")}], ValueError, "finite"),
     ],
 )
-def test_invalid_training_groups_are_rejected(groups: list[dict[str, Any]]) -> None:
-    with pytest.raises((ArgumentError, ValueError)):
+def test_invalid_training_groups_are_rejected(
+    groups: list[dict[str, Any]], error: type[Exception], reason: str
+) -> None:
+    with pytest.raises(error, match=reason):
         normalize(_training_input(groups))
+
+
+def test_nested_plugin_defaults() -> None:
+    """One definition serves all nested uses without sharing mutable defaults."""
+    plugins = ArgsPlugin()
+    revision = 0
+
+    @plugins.register("leaf", alias=["legacy"])
+    def fields() -> list[Argument]:
+        nonlocal revision
+        revision += 1
+        return [Argument("items", list, optional=True, default=[revision])]
+
+    @plugins.register("parent")
+    def parent() -> Argument:
+        return Argument("parent", dict, [plugins.get_argument("leaf")])
+
+    leaf, nested = plugins.get_all_argument()
+    assert leaf.alias == ("legacy",)
+    direct = leaf.normalize_value({})
+    child = nested.normalize_value({"leaf": {}})["leaf"]
+    assert direct == child == {"items": [1]}
+    direct["items"].append(0)
+    assert child["items"] == [1]
+    assert plugins.get_argument("leaf").normalize_value({}) == {"items": [2]}
+
+
+@pytest.mark.parametrize(
+    "task_names", [None, ("only",), ("Default",), ("first", "second")]
+)
+def test_omitted_loss_resolves_independent_energy_defaults(
+    task_names: tuple[str, ...] | None,
+) -> None:
+    """Omitting loss or loss_dict resolves the default ener objective per task."""
+    data = {"training_data": {"systems": ["dataset"]}}
+    model: dict[str, Any] = {"preset": "dpa4c-nano-v20261111"}
+    training: dict[str, Any] = {"numb_steps": 10}
+    if task_names is None:
+        training.update(data)
+    else:
+        model["model_dict"] = {name: {} for name in task_names}
+        training["data_dict"] = {name: copy.deepcopy(data) for name in task_names}
+    config = {
+        "model": model,
+        "learning_rate": {"start_lr": 0.001},
+        "training": training,
+    }
+    explicit = copy.deepcopy(config)
+    if task_names is None:
+        explicit["loss"] = {}
+    else:
+        explicit["loss_dict"] = {name: {} for name in task_names}
+
+    resolved, _ = resolve_training(copy.deepcopy(config))
+    expected, _ = resolve_training(explicit)
+    assert resolved == expected
+
+    tasks = list(iter_training_task_configs(resolved))
+    assert [task.key for task in tasks] == list(task_names or ("Default",))
+    for task in tasks:
+        assert task.loss_params["type"] == "ener"
+        assert task.loss_params["start_pref_e"] == 0.02
+        assert task.loss_params["limit_pref_e"] == 1.0
+    if len(tasks) > 1:
+        assert tasks[0].loss_params is not tasks[1].loss_params
+        resolved["loss_dict"][tasks[0].key]["start_pref_e"] = 5.0
+        assert resolved["loss_dict"][tasks[1].key]["start_pref_e"] == 0.02
+
+
+def test_omitted_single_task_loss_supports_full_validation() -> None:
+    """Full validation sees the default energy weights when loss is omitted."""
+    config = _training_input({"systems": "train"})
+    config["learning_rate"] = {"start_lr": 0.001}
+    config["training"]["validation_data"] = {"systems": "valid"}
+    config["validating"] = {"full_validation": True}
+
+    normalized, _ = resolve_training(copy.deepcopy(config))
+    assert normalized["loss"]["type"] == "ener"
+    assert normalized["loss"]["start_pref_e"] == 0.02
+    assert normalized["loss"]["limit_pref_e"] == 1.0
+
+    config["validating"]["validation_metric"] = "V:MAE"
+    with pytest.raises(ValueError, match="start_pref_v"):
+        resolve_training(config)
+
+
+@pytest.mark.parametrize("task_names", [("only",), ("first", "second")])
+def test_explicit_loss_dict_must_still_cover_every_task(
+    task_names: tuple[str, ...],
+) -> None:
+    """An explicit loss_dict cannot omit tasks or supply unknown task names."""
+    model = {
+        "model_dict": {
+            name: {
+                "type_map": ["H"],
+                "descriptor": {"type": "se_e2_a", "sel": [1]},
+                "fitting_net": {},
+            }
+            for name in task_names
+        }
+    }
+    base = {
+        "model": model,
+        "training": {
+            "numb_steps": 1,
+            "data_dict": {
+                name: {"training_data": {"systems": "dataset"}} for name in task_names
+            },
+        },
+    }
+    for bad_loss_dict, message in (
+        ({}, task_names[0]),
+        ({"other": {}, **{name: {} for name in task_names[1:]}}, task_names[0]),
+        ({**{name: {} for name in task_names}, "extra": {}}, "unknown tasks"),
+    ):
+        cfg = {**copy.deepcopy(base), "loss_dict": bad_loss_dict}
+        with pytest.raises(ValueError, match=message):
+            normalize(cfg, multi_task=True)
+        with pytest.raises(ValueError, match=message):
+            list(iter_training_task_configs(cfg))
+
+
+@pytest.mark.parametrize(
+    "task_names,expected_location",
+    [
+        (None, "training"),
+        (("only",), "training/data_dict/only"),
+        (("first", "second"), "training/data_dict/second"),
+    ],
+)
+def test_missing_training_data_is_diagnosed_upfront(
+    task_names: tuple[str, ...] | None,
+    expected_location: str,
+) -> None:
+    """Complete inputs reject omitted training_data before task readers open."""
+    model: dict[str, Any] = {
+        "type_map": ["H"],
+        "descriptor": {"type": "se_e2_a", "sel": [1]},
+        "fitting_net": {},
+    }
+    training: dict[str, Any] = {"numb_steps": 1}
+    if task_names is not None:
+        model = {"model_dict": {name: copy.deepcopy(model) for name in task_names}}
+        training["data_dict"] = {
+            name: {"training_data": {"systems": "dataset"}} for name in task_names
+        }
+        del training["data_dict"][task_names[-1]]["training_data"]
+    config = {
+        "model": model,
+        "learning_rate": {"start_lr": 0.001},
+        "training": training,
+    }
+
+    with pytest.raises(ArgumentKeyError, match=expected_location):
+        resolve_training(copy.deepcopy(config))
+    with pytest.raises(ValueError, match="training_data is required"):
+        list(iter_training_task_configs(config))
+
+    # Partial inputs without a learning rate keep normalizing when data is present,
+    # and unchecked normalization still handles fragments without training_data.
+    del config["learning_rate"]
+    unchecked = normalize(
+        copy.deepcopy(config), multi_task=task_names is not None, check=False
+    )
+    if task_names is None:
+        assert unchecked["loss"]["type"] == "ener"
+    else:
+        assert list(unchecked["loss_dict"]) == list(task_names)
+
+
+def test_direct_task_iteration_resolves_omitted_multi_task_losses() -> None:
+    """Direct task iteration resolves independent ener losses for named branches."""
+    config = {
+        "model": {"model_dict": {"first": {}, "second": {}}},
+        "training": {
+            "data_dict": {
+                "first": {"training_data": {"systems": "a"}},
+                "second": {"training_data": {"systems": "b"}},
+            }
+        },
+    }
+    tasks = list(iter_training_task_configs(config))
+    assert [task.key for task in tasks] == ["first", "second"]
+    assert tasks[0].loss_params["type"] == tasks[1].loss_params["type"] == "ener"
+    assert tasks[0].loss_params is not tasks[1].loss_params

@@ -4,16 +4,21 @@
 set -euo pipefail
 
 root=$(realpath "$(dirname "$0")/../..")
-build=${BUILD_TMP_DIR:-"$root/build/native"}
-prefix=${INSTALL_PREFIX:-"$root/build/install"}
-models=${DEEPMD_TEST_MODEL_DIR:-"$build/tests/models"}
+build=$(realpath -m -- "${BUILD_TMP_DIR:-"$root/build/native"}")
+prefix=$(realpath -m -- "${INSTALL_PREFIX:-"$root/build/install"}")
+. "$root/tools/ci/model_dir.sh"
 . "$root/tools/build/build_parallel.sh"
 
 if [[ $# == 0 ]]; then
-	BUILD_TMP_DIR="$build" INSTALL_PREFIX="$prefix" "$root/tools/build/build_cc.sh" \
-		-DBUILD_TESTING=ON "-DDEEPMD_TEST_MODEL_DIR=$models"
+	settings=(-DBUILD_TESTING=ON)
+	if [[ -n ${DEEPMD_TEST_MODEL_DIR:-} ]]; then
+		settings+=("-DDEEPMD_TEST_MODEL_DIR=$(realpath -m -- "$DEEPMD_TEST_MODEL_DIR")")
+	fi
+	BUILD_TMP_DIR="$build" INSTALL_PREFIX="$prefix" "$root/tools/build/build_cc.sh" "${settings[@]}"
 elif [[ $# != 1 || $1 != --installed ]]; then
 	echo "Usage: $0 [--installed]" >&2
+	echo "--installed skips the SDK rebuild and reuses the configured build tree." >&2
+	echo "Native CTest targets search the build tree first for runtime libraries." >&2
 	exit 2
 fi
 for library in deepmd_c deepmd_op_pt deepmd_runtime; do
@@ -23,6 +28,7 @@ done
 if [[ ${DP_REUSE_GENERATED_PT_MODELS:-0} != 1 ]]; then
 	cmake --build "$build" --target deepmd_test_models
 fi
+models=$(test_model_directory "$build")
 test -s "$build/tests/models.txt"
 while IFS= read -r model || [[ -n $model ]]; do
 	if [[ ! -s $models/$model ]]; then

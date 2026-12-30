@@ -28,7 +28,7 @@ from deepmd.execution.kernels.dispatch import (
     triton_train_level,
 )
 from deepmd.execution.runtime.precision import (
-    supports_block_kernels,
+    active_triton_level,
 )
 
 from .so3 import (
@@ -50,20 +50,8 @@ class GatedActivation(Module, activation.GatedActivation):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Fast path (``DP_TRITON_INFER >= 1`` or ``DP_TRITON_TRAIN >= 1``): one
-        # kernel per focus stream folds the gate projection, its sigmoid, the
-        # degree expansion and the multiply of the self-gated ``fndc`` layout,
-        # keeping the gate logits and the expanded gates off device memory.
-        # The operator carries a differentiable backward and a hand-derived
-        # second order, so it serves force-loss training as well.
-        #
-        # The binding is bounded by the register footprint the kernel needs to
-        # hold one focus stream's degrees on chip: all degrees at
-        # ``Cf <= 32`` and ``lmax <= 3`` at ``Cf = 64``. The wider shapes are
-        # numerically complete through the operator, but end to end they lose
-        # to the compiler-fused dense expression, whose intermediates the
-        # scheduler shares with the surrounding graph while the operator
-        # boundary forces its saved tensors to materialize.
+        # Wider layouts exceed the measured register budget for a focus
+        # stream. Leave those expressions available to compiler fusion.
         self.triton_infer_level = triton_infer_level()
         self.triton_train_level = triton_train_level()
         self._fused_gated_act = None
@@ -80,7 +68,7 @@ class GatedActivation(Module, activation.GatedActivation):
             and register_footprint_ok
             and max(self.triton_infer_level, self.triton_train_level) >= 1
         ):
-            from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
+            from deepmd.execution.kernels.dpa4.gpu.nv.triton.gated_activation import (
                 fused_gated_activation,
             )
 
@@ -92,15 +80,11 @@ class GatedActivation(Module, activation.GatedActivation):
         gate: torch.Tensor | None = None,
         route: Any = None,
     ) -> torch.Tensor:
-        active_level = (
-            self.triton_train_level if self.training else self.triton_infer_level
-        )
         if (
             self._fused_gated_act is not None
             and gate is None
             and x.is_cuda
-            and active_level >= 1
-            and supports_block_kernels(self.training)
+            and active_triton_level(self) >= 1
         ):
             n_focus, n_edge = x.shape[0], x.shape[1]
             weight = self.gate_linear.weight.view(

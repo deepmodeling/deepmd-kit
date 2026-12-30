@@ -12,7 +12,7 @@ __global__ void atom_virial_reduction(FPTYPE* virial,
   unsigned int tid = threadIdx.x;
   __shared__ FPTYPE data[THREADS_PER_BLOCK];
   data[tid] = (FPTYPE)0.;
-  for (int ii = tid; ii < nall; ii += THREADS_PER_BLOCK) {
+  for (int_64 ii = tid; ii < nall; ii += THREADS_PER_BLOCK) {
     data[tid] += atom_virial[ii * 9 + bid];
   }
   __syncthreads();
@@ -53,7 +53,7 @@ __global__ void virial_deriv_wrt_neighbors(T* atom_virial,
     contribution +=
         net_deriv[a] * rij[slot * 3 + d % 3] * in_deriv[a * 3 + d / 3];
   }
-  atomicAdd(atom_virial + j * 9 + d, contribution);
+  atomicAdd(atom_virial + int_64(j) * 9 + d, contribution);
 }
 
 template <int Components, typename FPTYPE>

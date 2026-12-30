@@ -1,14 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Neutral-atom electron configurations and spin-resolved type embeddings."""
 
-from collections.abc import (
-    Sequence,
-)
-from typing import (
-    Literal,
-    overload,
-)
-
 import numpy as np
 
 from deepmd.dpmodel.elements import (
@@ -67,10 +59,7 @@ def subshell_occupations(element: str) -> dict[tuple[int, str], int]:
     return counts
 
 
-_Orbitals = dict[tuple[int, str], np.ndarray]
-
-
-def _orbital_populations(symbol: str) -> _Orbitals:
+def orbital_populations(symbol: str) -> dict[tuple[int, str], np.ndarray]:
     """Fill each orbital before pairing electrons, listing paired orbitals first."""
     counts = subshell_occupations(symbol)
     orbitals = {}
@@ -84,40 +73,28 @@ def _orbital_populations(symbol: str) -> _Orbitals:
     return orbitals
 
 
-@overload
-def make_econf_embedding(
-    types: Sequence[str], flatten: Literal[True] = True
-) -> dict[str, np.ndarray]: ...
-@overload
-def make_econf_embedding(
-    types: Sequence[str], flatten: Literal[False]
-) -> dict[str, _Orbitals]: ...
-def make_econf_embedding(
-    types: Sequence[str], flatten: bool = True
-) -> dict[str, np.ndarray] | dict[str, _Orbitals]:
-    """Return orbital populations in embedding order or grouped by subshell."""
-    if not flatten:
-        return {symbol: _orbital_populations(symbol) for symbol in types}
-    return {
-        symbol: np.concatenate(list(_orbital_populations(symbol).values()))
-        for symbol in types
-    }
+def unpaired_electrons(type_map: list[str]) -> np.ndarray:
+    """Return one unpaired electron per singly occupied orbital."""
+    unknown = [name for name in type_map if name not in _UNPAIRED]
+    if unknown:
+        raise ValueError(
+            f"Unknown element symbols for the isolated-atom reference: {unknown}."
+        )
+    return np.array([_UNPAIRED[name] for name in type_map], dtype=np.int64)
 
 
-def transform_to_spin_rep(res: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    """Encode 0, 1 and 2 electrons as (-1, -1), (-1, 1) and (1, 1)."""
-    spin = np.array([[-1, -1], [-1, 1], [1, 1]], dtype=np.int32)
-    result = {}
-    for symbol, row in res.items():
-        if np.any((row < 0) | (row > 2)):
-            raise ValueError(f"Expected 0, 1 or 2 electrons per orbital for {symbol}.")
-        result[symbol] = spin[row].reshape(-1)
-    return result
+_ORBITALS = {
+    symbol: np.concatenate(list(orbital_populations(symbol).values()))
+    for symbol in PERIODIC_TABLE
+}
+_UNPAIRED = {name: np.count_nonzero(row == 1) for name, row in _ORBITALS.items()}
 
-
-electronic_configuration_embedding = transform_to_spin_rep(
-    make_econf_embedding(PERIODIC_TABLE)
-)
+# Zero, one and two electrons correspond to two empty spin channels,
+# a single occupied channel and two occupied channels, respectively.
+_SPIN_CHANNELS = np.array([[-1, -1], [-1, 1], [1, 1]], dtype=np.int32)
+electronic_configuration_embedding = {
+    name: _SPIN_CHANNELS[row].reshape(-1) for name, row in _ORBITALS.items()
+}
 _SCALE = 1.0 / np.sqrt(ECONF_DIM)
 normalized_electronic_configuration_embedding = {
     symbol: _SCALE * row for symbol, row in electronic_configuration_embedding.items()

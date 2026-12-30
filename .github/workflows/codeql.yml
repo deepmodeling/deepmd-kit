@@ -38,29 +38,22 @@ jobs:
           python-version: ${{ steps.versions.outputs.PYTHON_VERSION }}
           cache: "pip"
         if: matrix.language == 'c-cpp'
-      - name: "Setup dependencies"
+      - uses: ./.github/actions/setup-cuda-compiler
+        if: matrix.language == 'c-cpp'
+        with:
+          version: ${{ steps.versions.outputs.CUDA_VERSION }}
+      - name: Install CPU PyTorch
         if: matrix.language == 'c-cpp'
         run: |
-          . tools/build/versions.env
-          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.0-1_all.deb \
-           && sudo dpkg -i cuda-keyring_1.0-1_all.deb \
-           && sudo apt-get update \
-           && sudo apt-get -y install "cuda-cudart-dev-${CUDA_VERSION/./-}" "cuda-nvcc-${CUDA_VERSION/./-}"
-          echo "CUDA_HOME=/usr/local/cuda-$CUDA_VERSION" >> "$GITHUB_ENV"
-          echo "/usr/local/cuda-$CUDA_VERSION/bin" >> "$GITHUB_PATH"
-          python -m pip install "uv==$UV_VERSION"
-          uv pip install --system --group pin_pytorch_cpu --torch-backend cpu
-        env:
-          DEBIAN_FRONTEND: noninteractive
-      # Initializes the CodeQL tools for scanning.
+          python -m pip install "uv==${{ steps.versions.outputs.UV_VERSION }}"
+          uv pip install --system --group pin_pytorch --torch-backend cpu
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           queries: security-extended,security-and-quality
-      - name: "Run, Build Application using script"
-        run: |
-          tools/build/build_cc.sh
+      - name: Build the native SDK
+        run: tools/build/build_cc.sh
         env:
           DP_VARIANT: cuda
         if: matrix.language == 'c-cpp'

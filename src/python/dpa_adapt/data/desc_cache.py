@@ -28,6 +28,12 @@ if TYPE_CHECKING:
     import dpdata
 
 
+# Version of the cached descriptor contract. Increment when descriptor
+# evaluation or pooling semantics change feature values for an unchanged
+# checkpoint file and system inputs.
+CACHE_VERSION = 2
+
+
 def _cache_dir() -> Path:
     base = os.environ.get("XDG_CACHE_HOME", os.path.join(str(Path.home()), ".cache"))
     return Path(base) / "dpa_adapt" / "desc_cache"
@@ -68,13 +74,8 @@ def _system_fingerprint(system: dpdata.System) -> str:
     return h.hexdigest()[:16]
 
 
-def descriptor_key(
-    pretrained: str,
-    model_branch: str | None = None,
-    pooling: str = "mean",
-    type_map: list[str] | tuple[str, ...] | None = None,
-) -> str:
-    """Identify one checkpoint revision and feature transform without loading weights.
+def checkpoint_revision(pretrained: str) -> tuple[str, tuple[int, ...]]:
+    """Identify the resolved checkpoint without rereading its weights.
 
     Numbered files and their aliases resolve to the same file. The inode and
     change time distinguish a replacement even when size and mtime are preserved.
@@ -88,16 +89,33 @@ def descriptor_key(
         stat.st_mtime_ns,
         stat.st_ctime_ns,
     )
+    return str(path), revision
+
+
+def descriptor_key(
+    pretrained: str,
+    model_branch: str | None = None,
+    pooling: str = "mean",
+    type_map: list[str] | tuple[str, ...] | None = None,
+) -> str:
+    """Identify one checkpoint revision and feature transform without loading weights."""
     return json.dumps(
-        (str(path), revision, model_branch, "descriptor", pooling, type_map or ())
+        (
+            CACHE_VERSION,
+            *checkpoint_revision(pretrained),
+            model_branch,
+            "descriptor",
+            pooling,
+            type_map or (),
+        )
     )
 
 
 def descriptor_path(system: dpdata.System, key: str) -> Path:
     """Return the cache path for one system under a descriptor identity."""
-    payload = f"{_system_fingerprint(system)}|{key}"
+    payload = f"{CACHE_VERSION}|{_system_fingerprint(system)}|{key}"
     fp = hashlib.sha1(payload.encode()).hexdigest()[:16]
-    return _cache_dir() / "per_system" / f"{fp}.npy"
+    return _cache_dir() / f"v{CACHE_VERSION}" / "per_system" / f"{fp}.npy"
 
 
 def save_descriptors(path: Path, features: np.ndarray) -> None:

@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <string>
 #include <type_traits>
@@ -17,6 +19,7 @@
 
 struct DP_Nlist {
   deepmd::InputNlist nl;
+  bool ready = false;
   std::string exception;
 };
 
@@ -26,12 +29,14 @@ struct DP_DeepBaseModel {
   virtual ~DP_DeepBaseModel() = default;
   virtual deepmd::DeepBaseModel& model() = 0;
   virtual const deepmd::DeepBaseModel& model() const = 0;
-  std::string exception;
+  bool ready = false;
+  mutable std::string exception;
 };
 
 struct DP_DeepBaseModelDevi {
   virtual ~DP_DeepBaseModelDevi() = default;
   virtual deepmd::DeepBaseModelDevi& model() = 0;
+  bool ready = false;
   std::string exception;
 };
 
@@ -59,22 +64,160 @@ struct DP_DeepSpinModelDevi final : DP_DeepBaseModelDevi {
 
 struct DP_DeepTensor {
   std::unique_ptr<deepmd::DeepTensor> model;
+  bool ready = false;
   std::string exception;
 };
 
 namespace {
 
+// Copy file contents and diagnostics byte for byte, including embedded nulls.
+const char* copy_string(const std::string& value) noexcept {
+  auto* output = new (std::nothrow) char[value.size() + 1];
+  if (!output) {
+    return nullptr;
+  }
+  std::copy(value.begin(), value.end(), output);
+  output[value.size()] = '\0';
+  return output;
+}
+
+template <class Handle>
+const char* check_status(const Handle* handle) noexcept {
+  if (!handle) {
+    return copy_string("Handle is null.");
+  }
+  return copy_string(handle->exception);
+}
+
+template <class Handle>
+void record_error(Handle* handle, const char* message) noexcept {
+  const char* text = (message && *message) ? message : "Unknown C++ exception.";
+  try {
+    handle->exception.assign(text);
+  } catch (...) {
+    try {
+      handle->exception.assign("Out of memory.");
+    } catch (...) {
+    }
+  }
+}
+
+// Translate every C++ exception at the C boundary. A successful operation on
+// an initialized handle clears any prior recoverable error; a handle whose
+// construction failed keeps its load diagnostic across non-throwing queries
+// while still reporting new failures.
+template <class Handle, class Operation>
+void invoke(Handle* handle, Operation operation) noexcept {
+  if (!handle) {
+    return;
+  }
+  try {
+    operation();
+    if (handle->ready) {
+      handle->exception.clear();
+    }
+  } catch (const std::exception& error) {
+    record_error(handle, error.what());
+  } catch (...) {
+    record_error(handle, "Unknown C++ exception.");
+  }
+}
+
+template <class Result, class Handle, class Query>
+Result query(Handle* handle, Result result, Query read) noexcept {
+  invoke(handle, [&] { result = read(); });
+  return result;
+}
+
 // C callers inspect constructor errors on the returned handle and release
 // both successful and failed handles through the same DP_Delete function.
 template <class Handle, class Init>
-Handle* make_handle(Init init) {
-  std::unique_ptr<Handle> handle(new Handle);
-  try {
-    init(*handle);
-  } catch (const std::exception& error) {
-    handle->exception = error.what();
+Handle* make_handle(Init init) noexcept {
+  std::unique_ptr<Handle> handle(new (std::nothrow) Handle);
+  if (!handle) {
+    return nullptr;
   }
+  invoke(handle.get(), [&] {
+    init(*handle);
+    handle->ready = true;
+  });
   return handle.release();
+}
+
+void validate_nlist_header(int inum,
+                           int* ilist,
+                           int* numneigh,
+                           int** firstneigh) {
+  if (inum < 0) {
+    throw deepmd::deepmd_exception(
+        "Neighbor list center count must be nonnegative.");
+  }
+  if (inum > 0 && (!ilist || !numneigh || !firstneigh)) {
+    throw deepmd::deepmd_exception(
+        "A nonempty neighbor list requires ilist, numneigh, and firstneigh.");
+  }
+}
+
+void validate_nlist_comm(int nswap,
+                         int* sendnum,
+                         int* recvnum,
+                         int* firstrecv,
+                         int** sendlist,
+                         int* sendproc,
+                         int* recvproc,
+                         int nprocs) {
+  if (nswap < 0) {
+    throw deepmd::deepmd_exception(
+        "Communication swap count must be nonnegative.");
+  }
+  if (nswap > 0 && (!sendnum || !recvnum || !firstrecv || !sendlist ||
+                    !sendproc || !recvproc)) {
+    throw deepmd::deepmd_exception(
+        "A nonempty communication plan requires all swap arrays.");
+  }
+  if (nprocs <= 0) {
+    throw deepmd::deepmd_exception(
+        "Communicator size nprocs must be positive.");
+  }
+}
+
+const deepmd::InputNlist& require_nlist(const DP_Nlist* nlist,
+                                        bool check_rows = true) {
+  if (!nlist) {
+    throw deepmd::deepmd_exception("Provide an external neighbor list.");
+  }
+  if (!nlist->ready) {
+    if (!nlist->exception.empty()) {
+      throw std::runtime_error(nlist->exception);
+    }
+    throw deepmd::deepmd_exception("Invalid external neighbor list.");
+  }
+  const auto& nl = nlist->nl;
+  if (check_rows) {
+    for (int row = 0; row < nl.inum; ++row) {
+      const int count = nl.numneigh[row];
+      if (count < 0) {
+        throw deepmd::deepmd_exception("Neighbor count must be nonnegative.");
+      }
+      if (count > 0 && !nl.firstneigh[row]) {
+        throw deepmd::deepmd_exception(
+            "A nonempty neighbor row requires a non-null neighbor array.");
+      }
+    }
+  }
+  for (int swap = 0; swap < nl.nswap; ++swap) {
+    const int sent = nl.sendnum[swap];
+    const int received = nl.recvnum[swap];
+    if (sent < 0 || received < 0) {
+      throw deepmd::deepmd_exception(
+          "Communication swap counts must be nonnegative.");
+    }
+    if (sent > 0 && !nl.sendlist[swap]) {
+      throw deepmd::deepmd_exception(
+          "A nonempty communication swap requires a non-null sendlist row.");
+    }
+  }
+  return nl;
 }
 
 // The .pt2 runtime loads a file by path. Validate the declared length before
@@ -120,6 +263,7 @@ extern "C" {
 
 DP_Nlist* DP_NewNlist(int inum, int* ilist, int* numneigh, int** firstneigh) {
   return make_handle<DP_Nlist>([&](DP_Nlist& handle) {
+    validate_nlist_header(inum, ilist, numneigh, firstneigh);
     handle.nl = deepmd::InputNlist(inum, ilist, numneigh, firstneigh);
   });
 }
@@ -138,15 +282,24 @@ DP_Nlist* DP_NewNlist_comm(int inum,
                            void* world,
                            int nprocs) {
   return make_handle<DP_Nlist>([&](DP_Nlist& handle) {
+    validate_nlist_header(inum, ilist, numneigh, firstneigh);
+    validate_nlist_comm(nswap, sendnum, recvnum, firstrecv, sendlist, sendproc,
+                        recvproc, nprocs);
     handle.nl = deepmd::InputNlist(inum, ilist, numneigh, firstneigh, nswap,
                                    sendnum, recvnum, firstrecv, sendlist,
                                    sendproc, recvproc, world, nprocs);
   });
 }
 
-void DP_NlistSetMask(DP_Nlist* nl, int mask) { nl->nl.set_mask(mask); }
+void DP_NlistSetMask(DP_Nlist* nl, int mask) {
+  if (nl) {
+    nl->nl.set_mask(mask);
+  }
+}
 void DP_NlistSetMapping(DP_Nlist* nl, int* mapping) {
-  nl->nl.set_mapping(mapping);
+  if (nl) {
+    nl->nl.set_mapping(mapping);
+  }
 }
 void DP_DeleteNlist(DP_Nlist* nl) { delete nl; }
 void DP_DeleteDeepBaseModel(DP_DeepBaseModel* dp) { delete dp; }
@@ -170,6 +323,8 @@ DP_DeepPot* DP_NewDeepPotWithParam2(const char* c_model,
   return load_model<DP_DeepPot>(c_model, gpu_rank, size_file_content);
 }
 
+DP_DeepBaseModel* DP_DeepPotGetBase(DP_DeepPot* dp) { return dp; }
+
 void DP_DeleteDeepPot(DP_DeepPot* dp) { delete dp; }
 
 DP_DeepPotModelDevi* DP_NewDeepPotModelDevi(const char** c_models,
@@ -188,6 +343,10 @@ DP_DeepPotModelDevi* DP_NewDeepPotModelDeviWithParam(
       c_models, n_models, gpu_rank, n_file_contents, size_file_contents);
 }
 
+DP_DeepBaseModelDevi* DP_DeepPotModelDeviGetBase(DP_DeepPotModelDevi* dp) {
+  return dp;
+}
+
 void DP_DeleteDeepPotModelDevi(DP_DeepPotModelDevi* dp) { delete dp; }
 
 DP_DeepSpin* DP_NewDeepSpin(const char* c_model) {
@@ -200,6 +359,8 @@ DP_DeepSpin* DP_NewDeepSpinWithParam2(const char* c_model,
                                       const int size_file_content) {
   return load_model<DP_DeepSpin>(c_model, gpu_rank, size_file_content);
 }
+
+DP_DeepBaseModel* DP_DeepSpinGetBase(DP_DeepSpin* dp) { return dp; }
 
 void DP_DeleteDeepSpin(DP_DeepSpin* dp) { delete dp; }
 
@@ -219,19 +380,13 @@ DP_DeepSpinModelDevi* DP_NewDeepSpinModelDeviWithParam(
       c_models, n_models, gpu_rank, n_file_contents, size_file_contents);
 }
 
+DP_DeepBaseModelDevi* DP_DeepSpinModelDeviGetBase(DP_DeepSpinModelDevi* dp) {
+  return dp;
+}
+
 void DP_DeleteDeepSpinModelDevi(DP_DeepSpinModelDevi* dp) { delete dp; }
 
 }  // extern "C"
-
-// Translate failures at the C boundary, including exceptions from host
-// input conversion before the model runtime is entered.
-#define DP_REQUIRES_OK(dp, xx)         \
-  try {                                \
-    xx;                                \
-  } catch (const std::exception& ex) { \
-    dp->exception = ex.what();         \
-    return;                            \
-  }
 
 namespace {
 template <typename T>
@@ -303,6 +458,7 @@ struct FrameInputs {
       aparam = input_values(ap, frames * sites * width);
     }
     if (state) {
+      // Convert per-frame charge and spin from the input precision to double.
       charge_spin.assign(state, state + frames * model.dp.dim_chg_spin());
     }
   }
@@ -332,6 +488,26 @@ using ModelRows = typename std::conditional<
     std::vector<T>>::type;
 
 template <class T, class Model>
+struct FrameOutputs {
+  using Rows = ModelRows<Model, T>;
+  std::vector<double> energy;
+  Rows force, magnetic, virial, atomic_energy, atomic_virial;
+  deepmd::AtomicOutputs<typename Rows::value_type> atomic;
+
+  FrameOutputs(T* ae, T* av)
+      : atomic(ae ? &atomic_energy : nullptr, av ? &atomic_virial : nullptr) {}
+
+  void write(double* e, T* f, T* v, T* ae, T* av, T* fm = nullptr) const {
+    copy_result(e, energy);
+    copy_result(f, force);
+    copy_result(v, virial);
+    copy_result(ae, atomic_energy);
+    copy_result(av, atomic_virial);
+    copy_result(fm, magnetic);
+  }
+};
+
+template <class T, class Model>
 void compute_potential(Model* dp,
                        const int nframes,
                        const int natoms,
@@ -346,22 +522,16 @@ void compute_potential(Model* dp,
                        T* atomic_energy,
                        T* atomic_virial,
                        const T* charge_spin = nullptr) {
-  FrameInputs<T> input;
-  DP_REQUIRES_OK(dp, input.read(*dp, nframes, natoms, 0, coord, nullptr, atype,
-                                cell, fparam, aparam, charge_spin));
-  std::vector<double> e;
-  ModelRows<Model, T> f, v, ae, av;
-
-  const deepmd::AtomicOutputs<typename ModelRows<Model, T>::value_type> atomic{
-      atomic_energy ? &ae : nullptr, atomic_virial ? &av : nullptr};
-  DP_REQUIRES_OK(
-      dp, dp->dp.compute(e, f, v, atomic, input.coord, input.types, input.cell,
-                         input.fparam, input.aparam, input.charge_spin));
-  copy_result(energy, e);
-  copy_result(force, f);
-  copy_result(virial, v);
-  copy_result(atomic_energy, ae);
-  copy_result(atomic_virial, av);
+  invoke(dp, [&] {
+    FrameInputs<T> input;
+    input.read(*dp, nframes, natoms, 0, coord, nullptr, atype, cell, fparam,
+               aparam, charge_spin);
+    FrameOutputs<T, Model> out(atomic_energy, atomic_virial);
+    dp->dp.compute(out.energy, out.force, out.virial, out.atomic, input.coord,
+                   input.types, input.cell, input.fparam, input.aparam,
+                   input.charge_spin);
+    out.write(energy, force, virial, atomic_energy, atomic_virial);
+  });
 }
 
 template <class T, class Model>
@@ -381,24 +551,16 @@ void compute_spin(Model* dp,
                   T* atomic_energy,
                   T* atomic_virial,
                   const T* charge_spin = nullptr) {
-  FrameInputs<T> input;
-  DP_REQUIRES_OK(dp, input.read(*dp, nframes, natoms, 0, coord, spin, atype,
-                                cell, fparam, aparam, charge_spin));
-  std::vector<double> e;
-  ModelRows<Model, T> f, fm, v, ae, av;
-
-  const deepmd::AtomicOutputs<typename ModelRows<Model, T>::value_type> atomic{
-      atomic_energy ? &ae : nullptr, atomic_virial ? &av : nullptr};
-  DP_REQUIRES_OK(
-      dp, dp->dp.compute(e, f, fm, v, atomic, input.coord, input.spin,
-                         input.types, input.cell, input.fparam, input.aparam,
-                         input.charge_spin));
-  copy_result(energy, e);
-  copy_result(force, f);
-  copy_result(force_mag, fm);
-  copy_result(virial, v);
-  copy_result(atomic_energy, ae);
-  copy_result(atomic_virial, av);
+  invoke(dp, [&] {
+    FrameInputs<T> input;
+    input.read(*dp, nframes, natoms, 0, coord, spin, atype, cell, fparam,
+               aparam, charge_spin);
+    FrameOutputs<T, Model> out(atomic_energy, atomic_virial);
+    dp->dp.compute(out.energy, out.force, out.magnetic, out.virial, out.atomic,
+                   input.coord, input.spin, input.types, input.cell,
+                   input.fparam, input.aparam, input.charge_spin);
+    out.write(energy, force, virial, atomic_energy, atomic_virial, force_mag);
+  });
 }
 
 template <class T, class Model>
@@ -419,24 +581,17 @@ void compute_potential_nlist(Model* dp,
                              T* atomic_energy,
                              T* atomic_virial,
                              const T* charge_spin = nullptr) {
-  FrameInputs<T> input;
-  DP_REQUIRES_OK(
-      dp, input.read(*dp, nframes, natoms, nghost, coord, nullptr, atype, cell,
-                     fparam, aparam, charge_spin, FrameLayout::ExternalList));
-  std::vector<double> e;
-  ModelRows<Model, T> f, v, ae, av;
-
-  const deepmd::AtomicOutputs<typename ModelRows<Model, T>::value_type> atomic{
-      atomic_energy ? &ae : nullptr, atomic_virial ? &av : nullptr};
-  DP_REQUIRES_OK(
-      dp, dp->dp.compute(e, f, v, atomic, input.coord, input.types, input.cell,
-                         nghost, nlist->nl, ago, input.fparam, input.aparam,
-                         input.charge_spin));
-  copy_result(energy, e);
-  copy_result(force, f);
-  copy_result(virial, v);
-  copy_result(atomic_energy, ae);
-  copy_result(atomic_virial, av);
+  invoke(dp, [&] {
+    FrameInputs<T> input;
+    input.read(*dp, nframes, natoms, nghost, coord, nullptr, atype, cell,
+               fparam, aparam, charge_spin, FrameLayout::ExternalList);
+    const auto& nl = require_nlist(nlist);
+    FrameOutputs<T, Model> out(atomic_energy, atomic_virial);
+    dp->dp.compute(out.energy, out.force, out.virial, out.atomic, input.coord,
+                   input.types, input.cell, nghost, nl, ago, input.fparam,
+                   input.aparam, input.charge_spin);
+    out.write(energy, force, virial, atomic_energy, atomic_virial);
+  });
 }
 
 template <class T, class Model>
@@ -459,25 +614,17 @@ void compute_spin_nlist(Model* dp,
                         T* atomic_energy,
                         T* atomic_virial,
                         const T* charge_spin = nullptr) {
-  FrameInputs<T> input;
-  DP_REQUIRES_OK(
-      dp, input.read(*dp, nframes, natoms, nghost, coord, spin, atype, cell,
-                     fparam, aparam, charge_spin, FrameLayout::ExternalList));
-  std::vector<double> e;
-  ModelRows<Model, T> f, fm, v, ae, av;
-
-  const deepmd::AtomicOutputs<typename ModelRows<Model, T>::value_type> atomic{
-      atomic_energy ? &ae : nullptr, atomic_virial ? &av : nullptr};
-  DP_REQUIRES_OK(dp,
-                 dp->dp.compute(e, f, fm, v, atomic, input.coord, input.spin,
-                                input.types, input.cell, nghost, nlist->nl, ago,
-                                input.fparam, input.aparam, input.charge_spin));
-  copy_result(energy, e);
-  copy_result(force, f);
-  copy_result(force_mag, fm);
-  copy_result(virial, v);
-  copy_result(atomic_energy, ae);
-  copy_result(atomic_virial, av);
+  invoke(dp, [&] {
+    FrameInputs<T> input;
+    input.read(*dp, nframes, natoms, nghost, coord, spin, atype, cell, fparam,
+               aparam, charge_spin, FrameLayout::ExternalList);
+    const auto& nl = require_nlist(nlist);
+    FrameOutputs<T, Model> out(atomic_energy, atomic_virial);
+    dp->dp.compute(out.energy, out.force, out.magnetic, out.virial, out.atomic,
+                   input.coord, input.spin, input.types, input.cell, nghost, nl,
+                   ago, input.fparam, input.aparam, input.charge_spin);
+    out.write(energy, force, virial, atomic_energy, atomic_virial, force_mag);
+  });
 }
 
 template <class T>
@@ -494,49 +641,63 @@ void compute_mixed_type(DP_DeepPot* dp,
                         T* virial,
                         T* atomic_energy,
                         T* atomic_virial) {
-  FrameInputs<T> input;
-  DP_REQUIRES_OK(
-      dp, input.read(*dp, nframes, natoms, 0, coord, nullptr, atype, cell,
-                     fparam, aparam, nullptr, FrameLayout::MixedTypes));
-  std::vector<double> e;
-  std::vector<T> f, v, ae, av;
-
-  const deepmd::AtomicOutputs<T> atomic{atomic_energy ? &ae : nullptr,
-                                        atomic_virial ? &av : nullptr};
-  DP_REQUIRES_OK(dp, dp->dp.compute_mixed_type(
-                         e, f, v, atomic, nframes, input.coord, input.types,
-                         input.cell, input.fparam, input.aparam));
-  copy_result(energy, e);
-  copy_result(force, f);
-  copy_result(virial, v);
-  copy_result(atomic_energy, ae);
-  copy_result(atomic_virial, av);
+  invoke(dp, [&] {
+    FrameInputs<T> input;
+    input.read(*dp, nframes, natoms, 0, coord, nullptr, atype, cell, fparam,
+               aparam, nullptr, FrameLayout::MixedTypes);
+    FrameOutputs<T, DP_DeepPot> out(atomic_energy, atomic_virial);
+    dp->dp.compute_mixed_type(out.energy, out.force, out.virial, out.atomic,
+                              nframes, input.coord, input.types, input.cell,
+                              input.fparam, input.aparam);
+    out.write(energy, force, virial, atomic_energy, atomic_virial);
+  });
 }
 
-// Preserve every byte of file contents and diagnostics with an explicit
-// length. Only the space-delimited type map has trailing padding.
-const char* copy_string(const std::string& value) {
-  auto* output = new char[value.size() + 1];
-  std::copy(value.begin(), value.end(), output);
-  output[value.size()] = '\0';
-  return output;
-}
-
+// The C type map omits trailing whitespace even when it is part of the
+// final name in the archive.
 const char* copy_type_map(std::string& names) {
   const auto end =
       std::find_if(names.rbegin(), names.rend(),
                    [](unsigned char c) { return !std::isspace(c); });
   names.erase(end.base(), names.end());
-  return copy_string(names);
+  const char* output = copy_string(names);
+  if (!output) {
+    throw std::bad_alloc();
+  }
+  return output;
+}
+
+const char* read_file_error(const char* message, int* size) noexcept {
+  if (!size) {
+    return nullptr;
+  }
+  const char* text = (message && *message) ? message : "Unknown C++ exception.";
+  const std::size_t max_len =
+      static_cast<std::size_t>(std::numeric_limits<int>::max());
+  const std::size_t clamped = std::min(std::strlen(text), max_len);
+  auto* output = new (std::nothrow) char[clamped + 1];
+  if (!output) {
+    *size = 0;
+    return nullptr;
+  }
+  std::copy_n(text, clamped, output);
+  output[clamped] = '\0';
+  *size = -static_cast<int>(clamped);
+  return output;
 }
 
 std::vector<double> copy_optional_host_values(const double* values,
                                               const int64_t size,
                                               const char* name) {
-  if (size < 0 || (size > 0 && values == nullptr)) {
-    throw deepmd::deepmd_exception(
-        std::string(name) +
-        " requires a non-null pointer and non-negative size");
+  if (size < 0) {
+    throw deepmd::deepmd_exception(std::string(name) +
+                                   " size must be nonnegative. Got " +
+                                   std::to_string(size) + ".");
+  }
+  if (size && !values) {
+    throw deepmd::deepmd_exception(std::string(name) +
+                                   " must be non-null when its size is " +
+                                   std::to_string(size) + ".");
   }
   return input_values(values, static_cast<std::size_t>(size));
 }
@@ -570,20 +731,18 @@ void compute_edges(DP_DeepPot* dp,
                    const int64_t aparam_size,
                    const int nall_nodes,
                    const DP_Nlist* comm_nlist) {
-  try {
+  invoke(dp, [&] {
     const auto fparam_values =
         copy_optional_host_values(fparam, fparam_size, "fparam");
     const auto aparam_values =
         copy_optional_host_values(aparam, aparam_size, "aparam");
     const deepmd::InputNlist* communication =
-        comm_nlist != nullptr ? &comm_nlist->nl : nullptr;
+        comm_nlist ? &require_nlist(comm_nlist, /*check_rows=*/false) : nullptr;
     dp->dp.compute_edges_gpu(d_atom_energy, d_force, d_atom_virial, d_coord,
                              d_atype, d_edge_index, d_edge_vec, nloc, nedge,
                              fparam_values, aparam_values, nall_nodes,
                              communication);
-  } catch (deepmd::deepmd_exception& ex) {
-    dp->exception = std::string(ex.what());
-  }
+  });
 }
 
 template <typename T>
@@ -599,24 +758,28 @@ void compute_tensor(DP_DeepTensor* dt,
                     T* virial,
                     T** atomic,
                     T* atom_virial,
-                    int* size) {
+                    int* size,
+                    bool external_list = false) {
   if (atomic) {
     *atomic = nullptr;
   }
   if (size) {
     *size = 0;
   }
-  if (!dt->model) {
+  if (!dt || !dt->model) {
     return;
   }
-  try {
-    if (natoms < 0 || nghost < 0 || nghost > natoms || (nghost && !list) ||
+  invoke(dt, [&] {
+    if (natoms < 0 || nghost < 0 || nghost > natoms ||
         (natoms && (!coord || !atype))) {
       throw deepmd::deepmd_exception(
-          "Expected 0 <= nghost <= natoms, coordinates and types for each "
-          "atom, and a neighbor list for ghost atoms.");
+          "Expected 0 <= nghost <= natoms and coordinates and types for each "
+          "atom.");
     }
-    if (natoms > std::numeric_limits<int>::max() / dt->model->output_dim()) {
+    const deepmd::InputNlist* nl =
+        external_list ? &require_nlist(list) : nullptr;
+    const int width = dt->model->output_dim();
+    if (width <= 0 || natoms > std::numeric_limits<int>::max() / width) {
       throw deepmd::deepmd_exception("Atomic tensor size exceeds int range.");
     }
     const auto xyz = input_values(coord, static_cast<std::size_t>(natoms) * 3);
@@ -627,31 +790,25 @@ void compute_tensor(DP_DeepTensor* dt,
         global_tensor ? &g : nullptr, force ? &f : nullptr,
         virial ? &v : nullptr, atomic ? &a : nullptr,
         atom_virial ? &av : nullptr};
-    dt->model->evaluate(out, xyz, types, box, nghost,
-                        list ? &list->nl : nullptr);
+    dt->model->evaluate(out, xyz, types, box, nghost, nl);
     if (atomic) {
       *atomic = new T[a.size()];
       copy_result(*atomic, a);
     }
     if (size) {
-      *size = natoms * dt->model->output_dim();
+      *size = natoms * width;
     }
     copy_result(global_tensor, g);
     copy_result(force, f);
     copy_result(virial, v);
     copy_result(atom_virial, av);
-    dt->exception.clear();
-  } catch (const std::exception& error) {
-    dt->exception = error.what();
-  }
+  });
 }
 }  // namespace
 
 extern "C" {
 
-const char* DP_NlistCheckOK(DP_Nlist* nlist) {
-  return copy_string(nlist->exception);
-}
+const char* DP_NlistCheckOK(DP_Nlist* nlist) { return check_status(nlist); }
 
 void DP_DeepPotCompute(DP_DeepPot* dp,
                        const int natoms,
@@ -850,73 +1007,47 @@ void DP_DPA4ComputeCanonicalGraphGPUStep(DP_DeepPot* dp,
                                          const int64_t edge_storage,
                                          void* stream,
                                          const DP_CanonicalStep* step) {
-  DP_REQUIRES_OK(
-      dp, dp->dp.compute_canonical_graph_gpu(
-              d_atom_energy, d_force, d_virial, d_atom_virial, d_atype,
-              d_source, index_width, d_edge_vec, d_destination_row_ptr,
-              d_source_row_ptr, d_source_order, d_coord, world, halo, box, nloc,
-              nall_nodes, edge_storage, stream, step));
+  invoke(dp, [&] {
+    dp->dp.compute_canonical_graph_gpu(
+        d_atom_energy, d_force, d_virial, d_atom_virial, d_atype, d_source,
+        index_width, d_edge_vec, d_destination_row_ptr, d_source_row_ptr,
+        d_source_order, d_coord, world, halo, box, nloc, nall_nodes,
+        edge_storage, stream, step);
+  });
 }
 
 bool DP_DeepPotSupportsDeviceEdgeInference(DP_DeepPot* dp) {
-  try {
-    return dp->dp.supports_device_edge_inference();
-  } catch (deepmd::deepmd_exception& ex) {
-    dp->exception = std::string(ex.what());
-    return false;
-  }
+  return query(dp, false,
+               [&] { return dp->dp.supports_device_edge_inference(); });
 }
 
 bool DP_DeepPotUsesFP32EdgeVectors(DP_DeepPot* dp) {
-  try {
-    return dp->dp.uses_fp32_edge_vectors();
-  } catch (deepmd::deepmd_exception& ex) {
-    dp->exception = std::string(ex.what());
-    return false;
-  }
+  return query(dp, false, [&] { return dp->dp.uses_fp32_edge_vectors(); });
 }
 
 bool DP_DeepPotUsesCanonicalGraphInference(DP_DeepPot* dp) {
-  try {
-    return dp->dp.uses_canonical_graph_inference();
-  } catch (deepmd::deepmd_exception& ex) {
-    dp->exception = std::string(ex.what());
-    return false;
-  }
+  return query(dp, false,
+               [&] { return dp->dp.uses_canonical_graph_inference(); });
 }
 
 bool DP_DeepPotCanonicalGraphRequiresSourceCSR(DP_DeepPot* dp) {
-  try {
-    return dp->dp.canonical_graph_requires_source_csr();
-  } catch (deepmd::deepmd_exception& ex) {
-    dp->exception = std::string(ex.what());
-    return false;
-  }
+  return query(dp, false,
+               [&] { return dp->dp.canonical_graph_requires_source_csr(); });
 }
 
 bool DP_DeepPotCanonicalGraphRequiresHalo(DP_DeepPot* dp) {
-  try {
-    return dp->dp.canonical_graph_requires_halo();
-  } catch (deepmd::deepmd_exception& ex) {
-    dp->exception = std::string(ex.what());
-    return false;
-  }
+  return query(dp, false,
+               [&] { return dp->dp.canonical_graph_requires_halo(); });
 }
 
 DP_CanonicalSlab DP_DeepPotGetCanonicalSlab(const DP_DeepPot* dp) {
-  return dp->dp.canonical_slab();
+  return query(dp, DP_CanonicalSlab{}, [&] { return dp->dp.canonical_slab(); });
 }
 
 bool DP_DeepPotHasLongRange(DP_DeepPot* dp) {
-  try {
-    return dp->dp.has_long_range();
-  } catch (deepmd::deepmd_exception& ex) {
-    dp->exception = std::string(ex.what());
-    return false;
-  }
+  return query(dp, false, [&] { return dp->dp.has_long_range(); });
 }
 
-// multiple frames
 void DP_DeepPotCompute2(DP_DeepPot* dp,
                         const int nframes,
                         const int natoms,
@@ -1057,8 +1188,6 @@ void DP_DeepPotComputeNListf2(DP_DeepPot* dp,
                                  force, virial, atomic_energy, atomic_virial);
 }
 
-// charge_spin-aware variants (version 3): same as the version-2 functions
-// plus a per-frame charge_spin input (nframes x dim_chg_spin, always double).
 void DP_DeepPotCompute3(DP_DeepPot* dp,
                         const int nframes,
                         const int natoms,
@@ -1164,8 +1293,6 @@ void DP_DeepSpinComputeNListf2(DP_DeepSpin* dp,
                             force_mag, virial, atomic_energy, atomic_virial);
 }
 
-// charge_spin-aware spin variants (version 3): same as the version-2 spin
-// functions plus a per-frame charge_spin input (nframes x dim_chg_spin).
 void DP_DeepSpinCompute3(DP_DeepSpin* dp,
                          const int nframes,
                          const int natoms,
@@ -1333,56 +1460,40 @@ void DP_DPA4SpinComputeCanonicalGraphGPUStep(
     const int64_t edge_storage,
     void* stream,
     const DP_CanonicalStep* step) {
-  DP_REQUIRES_OK(
-      dp, dp->dp.compute_canonical_graph_gpu(
-              d_atom_energy, d_force, d_force_mag, d_virial, d_atom_virial,
-              d_atype, d_source, index_width, d_edge_vec, d_destination_row_ptr,
-              d_source_row_ptr, d_source_order, d_spin, world, halo, nloc,
-              nall_nodes, edge_storage, stream, step));
+  invoke(dp, [&] {
+    dp->dp.compute_canonical_graph_gpu(
+        d_atom_energy, d_force, d_force_mag, d_virial, d_atom_virial, d_atype,
+        d_source, index_width, d_edge_vec, d_destination_row_ptr,
+        d_source_row_ptr, d_source_order, d_spin, world, halo, nloc, nall_nodes,
+        edge_storage, stream, step);
+  });
 }
 
 bool DP_DeepSpinUsesCanonicalGraphInference(DP_DeepSpin* dp) {
-  try {
-    return dp->dp.uses_canonical_graph_inference();
-  } catch (deepmd::deepmd_exception& ex) {
-    dp->exception = std::string(ex.what());
-    return false;
-  }
+  return query(dp, false,
+               [&] { return dp->dp.uses_canonical_graph_inference(); });
 }
 
 bool DP_DeepSpinCanonicalGraphRequiresSourceCSR(DP_DeepSpin* dp) {
-  try {
-    return dp->dp.canonical_graph_requires_source_csr();
-  } catch (deepmd::deepmd_exception& ex) {
-    dp->exception = std::string(ex.what());
-    return false;
-  }
+  return query(dp, false,
+               [&] { return dp->dp.canonical_graph_requires_source_csr(); });
 }
 
 bool DP_DeepSpinCanonicalGraphRequiresHalo(DP_DeepSpin* dp) {
-  try {
-    return dp->dp.canonical_graph_requires_halo();
-  } catch (deepmd::deepmd_exception& ex) {
-    dp->exception = std::string(ex.what());
-    return false;
-  }
+  return query(dp, false,
+               [&] { return dp->dp.canonical_graph_requires_halo(); });
 }
 
 const double* DP_DeepSpinGetVirtualScale(const DP_DeepSpin* dp) {
-  const auto& values = dp->dp.virtual_scale();
-  return values.empty() ? nullptr : values.data();
+  return query<const double*>(dp, nullptr, [&] {
+    const auto& values = dp->dp.virtual_scale();
+    return values.empty() ? nullptr : values.data();
+  });
 }
 
 bool DP_DeepSpinUsesNativeSpinScheme(DP_DeepSpin* dp) {
-  try {
-    return dp->dp.uses_native_spin_scheme();
-  } catch (deepmd::deepmd_exception& ex) {
-    dp->exception = std::string(ex.what());
-    return false;
-  }
+  return query(dp, false, [&] { return dp->dp.uses_native_spin_scheme(); });
 }
-
-// end multiple frames
 
 void DP_DeepPotComputeMixedType(DP_DeepPot* dp,
                                 const int nframes,
@@ -1626,7 +1737,6 @@ void DP_DeepPotModelDeviComputeNListf2(DP_DeepPotModelDevi* dp,
                                  force, virial, atomic_energy, atomic_virial);
 }
 
-// charge_spin-aware model-deviation variants (version 3).
 void DP_DeepPotModelDeviCompute3(DP_DeepPotModelDevi* dp,
                                  const int nframes,
                                  const int natoms,
@@ -1732,9 +1842,6 @@ void DP_DeepSpinModelDeviComputeNListf2(DP_DeepSpinModelDevi* dp,
                             force_mag, virial, atomic_energy, atomic_virial);
 }
 
-// charge_spin-aware spin model deviation variants (version 3): same as the
-// version-2 functions plus a per-frame charge_spin input (nframes x
-// dim_chg_spin).
 void DP_DeepSpinModelDeviCompute3(DP_DeepSpinModelDevi* dp,
                                   const int nframes,
                                   const int natoms,
@@ -1829,298 +1936,297 @@ void DP_DeepSpinModelDeviComputeNListf3(DP_DeepSpinModelDevi* dp,
 
 // base model methods
 const char* DP_DeepBaseModelGetTypeMap(DP_DeepBaseModel* dpbase) {
-  std::string type_map;
-  dpbase->model().get_type_map(type_map);
-  return copy_type_map(type_map);
+  return query<const char*>(dpbase, nullptr, [&] {
+    std::string type_map;
+    dpbase->model().get_type_map(type_map);
+    return copy_type_map(type_map);
+  });
 }
 
 const char* DP_DeepBaseModelGetCitationKey(const DP_DeepBaseModel* dpbase,
                                            size_t index) {
-  const auto& keys = dpbase->model().get_citation_keys();
-  return index < keys.size() ? keys[index].c_str() : nullptr;
+  return query<const char*>(dpbase, nullptr, [&] {
+    const auto& keys = dpbase->model().get_citation_keys();
+    return index < keys.size() ? keys[index].c_str() : nullptr;
+  });
 }
 
 double DP_DeepBaseModelGetCutoff(DP_DeepBaseModel* dpbase) {
-  return dpbase->model().cutoff();
+  return query(dpbase, 0.0, [&] { return dpbase->model().cutoff(); });
 }
 
 int DP_DeepBaseModelGetNumbTypes(DP_DeepBaseModel* dpbase) {
-  return dpbase->model().numb_types();
+  return query(dpbase, 0, [&] { return dpbase->model().numb_types(); });
 }
 
 int DP_DeepBaseModelGetNumbTypesSpin(DP_DeepBaseModel* dpbase) {
-  return dpbase->model().numb_types_spin();
+  return query(dpbase, 0, [&] { return dpbase->model().numb_types_spin(); });
 }
 
 int DP_DeepBaseModelGetDimFParam(DP_DeepBaseModel* dpbase) {
-  return dpbase->model().dim_fparam();
+  return query(dpbase, 0, [&] { return dpbase->model().dim_fparam(); });
 }
 
 int DP_DeepBaseModelGetDimAParam(DP_DeepBaseModel* dpbase) {
-  return dpbase->model().dim_aparam();
+  return query(dpbase, 0, [&] { return dpbase->model().dim_aparam(); });
 }
 
 bool DP_DeepBaseModelIsAParamNAll(DP_DeepBaseModel* dpbase) {
-  return dpbase->model().is_aparam_nall();
+  return query(dpbase, false, [&] { return dpbase->model().is_aparam_nall(); });
 }
 
 bool DP_DeepBaseModelHasDefaultFParam(DP_DeepBaseModel* dpbase) {
-  return dpbase->model().has_default_fparam();
+  return query(dpbase, false,
+               [&] { return dpbase->model().has_default_fparam(); });
 }
 
 bool DP_DeepBaseModelRequiresGlobalNatoms(DP_DeepBaseModel* dpbase) {
-  return dpbase->model().requires_global_natoms();
+  return query(dpbase, false,
+               [&] { return dpbase->model().requires_global_natoms(); });
 }
 
 void DP_DeepBaseModelSetGlobalNatoms(DP_DeepBaseModel* dpbase, int64_t count) {
-  DP_REQUIRES_OK(dpbase, dpbase->model().set_global_natoms(count));
+  invoke(dpbase, [&] { dpbase->model().set_global_natoms(count); });
 }
 
 const char* DP_DeepBaseModelCheckOK(DP_DeepBaseModel* dpbase) {
-  return copy_string(dpbase->exception);
+  return check_status(dpbase);
 }
 
 double DP_DeepBaseModelDeviGetCutoff(DP_DeepBaseModelDevi* dpbase) {
-  return dpbase->model().cutoff();
+  return query(dpbase, 0.0, [&] { return dpbase->model().cutoff(); });
 }
 
 int DP_DeepBaseModelDeviGetNumbTypes(DP_DeepBaseModelDevi* dpbase) {
-  return dpbase->model().numb_types();
+  return query(dpbase, 0, [&] { return dpbase->model().numb_types(); });
 }
 
 int DP_DeepBaseModelDeviGetNumbTypesSpin(DP_DeepBaseModelDevi* dpbase) {
-  return dpbase->model().numb_types_spin();
+  return query(dpbase, 0, [&] { return dpbase->model().numb_types_spin(); });
 }
 
 int DP_DeepBaseModelDeviGetDimFParam(DP_DeepBaseModelDevi* dpbase) {
-  return dpbase->model().dim_fparam();
+  return query(dpbase, 0, [&] { return dpbase->model().dim_fparam(); });
 }
 
 int DP_DeepBaseModelDeviGetDimAParam(DP_DeepBaseModelDevi* dpbase) {
-  return dpbase->model().dim_aparam();
+  return query(dpbase, 0, [&] { return dpbase->model().dim_aparam(); });
 }
 
 bool DP_DeepBaseModelDeviIsAParamNAll(DP_DeepBaseModelDevi* dpbase) {
-  return dpbase->model().is_aparam_nall();
+  return query(dpbase, false, [&] { return dpbase->model().is_aparam_nall(); });
 }
 
 bool DP_DeepBaseModelDeviHasDefaultFParam(DP_DeepBaseModelDevi* dpbase) {
-  return dpbase->model().has_default_fparam();
+  return query(dpbase, false,
+               [&] { return dpbase->model().has_default_fparam(); });
 }
 
 const char* DP_DeepBaseModelDeviCheckOK(DP_DeepBaseModelDevi* dpbase) {
-  return copy_string(dpbase->exception);
+  return check_status(dpbase);
 }
 
 // DeepPot methods
 const char* DP_DeepPotGetTypeMap(DP_DeepPot* dp) {
-  return DP_DeepBaseModelGetTypeMap(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelGetTypeMap(DP_DeepPotGetBase(dp));
 }
 
 double DP_DeepPotGetCutoff(DP_DeepPot* dp) {
-  return DP_DeepBaseModelGetCutoff(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelGetCutoff(DP_DeepPotGetBase(dp));
 }
 
 int DP_DeepPotGetNumbTypes(DP_DeepPot* dp) {
-  return DP_DeepBaseModelGetNumbTypes(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelGetNumbTypes(DP_DeepPotGetBase(dp));
 }
 
 int DP_DeepPotGetNumbTypesSpin(DP_DeepPot* dp) {
-  return DP_DeepBaseModelGetNumbTypesSpin(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelGetNumbTypesSpin(DP_DeepPotGetBase(dp));
 }
 
 int DP_DeepPotGetDimFParam(DP_DeepPot* dp) {
-  return DP_DeepBaseModelGetDimFParam(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelGetDimFParam(DP_DeepPotGetBase(dp));
 }
 
 int DP_DeepPotGetDimAParam(DP_DeepPot* dp) {
-  return DP_DeepBaseModelGetDimAParam(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelGetDimAParam(DP_DeepPotGetBase(dp));
 }
 
-int DP_DeepPotGetDimChgSpin(DP_DeepPot* dp) { return dp->dp.dim_chg_spin(); }
+int DP_DeepPotGetDimChgSpin(DP_DeepPot* dp) {
+  return query(dp, 0, [&] { return dp->dp.dim_chg_spin(); });
+}
 
 void DP_DeepPotSetChargeSpin(DP_DeepPot* dp,
                              const double* charge_spin,
                              const int numb_chg_spin) {
-  DP_REQUIRES_OK(dp, set_charge_spin(dp->dp, charge_spin, numb_chg_spin));
+  invoke(dp, [&] { set_charge_spin(dp->dp, charge_spin, numb_chg_spin); });
 }
 
-int DP_DeepSpinGetDimChgSpin(DP_DeepSpin* dp) { return dp->dp.dim_chg_spin(); }
+int DP_DeepSpinGetDimChgSpin(DP_DeepSpin* dp) {
+  return query(dp, 0, [&] { return dp->dp.dim_chg_spin(); });
+}
 
 void DP_DeepSpinSetChargeSpin(DP_DeepSpin* dp,
                               const double* charge_spin,
                               const int numb_chg_spin) {
-  DP_REQUIRES_OK(dp, set_charge_spin(dp->dp, charge_spin, numb_chg_spin));
+  invoke(dp, [&] { set_charge_spin(dp->dp, charge_spin, numb_chg_spin); });
 }
 
 bool DP_DeepPotIsAParamNAll(DP_DeepPot* dp) {
-  return DP_DeepBaseModelIsAParamNAll(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelIsAParamNAll(DP_DeepPotGetBase(dp));
 }
 
 bool DP_DeepPotHasDefaultFParam(DP_DeepPot* dp) {
-  return DP_DeepBaseModelHasDefaultFParam(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelHasDefaultFParam(DP_DeepPotGetBase(dp));
 }
 
 const char* DP_DeepPotCheckOK(DP_DeepPot* dp) {
-  return DP_DeepBaseModelCheckOK(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelCheckOK(DP_DeepPotGetBase(dp));
 }
 
 double DP_DeepPotModelDeviGetCutoff(DP_DeepPotModelDevi* dp) {
-  return DP_DeepBaseModelDeviGetCutoff(static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviGetCutoff(DP_DeepPotModelDeviGetBase(dp));
 }
 
 int DP_DeepPotModelDeviGetNumbTypes(DP_DeepPotModelDevi* dp) {
-  return DP_DeepBaseModelDeviGetNumbTypes(
-      static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviGetNumbTypes(DP_DeepPotModelDeviGetBase(dp));
 }
 
 int DP_DeepPotModelDeviGetNumbTypesSpin(DP_DeepPotModelDevi* dp) {
-  return DP_DeepBaseModelDeviGetNumbTypesSpin(
-      static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviGetNumbTypesSpin(DP_DeepPotModelDeviGetBase(dp));
 }
 
 int DP_DeepPotModelDeviGetDimFParam(DP_DeepPotModelDevi* dp) {
-  return DP_DeepBaseModelDeviGetDimFParam(
-      static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviGetDimFParam(DP_DeepPotModelDeviGetBase(dp));
 }
 
 int DP_DeepPotModelDeviGetDimAParam(DP_DeepPotModelDevi* dp) {
-  return DP_DeepBaseModelDeviGetDimAParam(
-      static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviGetDimAParam(DP_DeepPotModelDeviGetBase(dp));
 }
 
 int DP_DeepPotModelDeviGetDimChgSpin(DP_DeepPotModelDevi* dp) {
-  return dp->dp.dim_chg_spin();
+  return query(dp, 0, [&] { return dp->dp.dim_chg_spin(); });
 }
 
 bool DP_DeepPotModelDeviHasLongRange(DP_DeepPotModelDevi* dp) {
-  try {
-    return dp->dp.has_long_range();
-  } catch (deepmd::deepmd_exception& ex) {
-    dp->exception = std::string(ex.what());
-    return false;
-  }
+  return query(dp, false, [&] { return dp->dp.has_long_range(); });
 }
 
 void DP_DeepPotModelDeviSetChargeSpin(DP_DeepPotModelDevi* dp,
                                       const double* charge_spin,
                                       const int numb_chg_spin) {
-  DP_REQUIRES_OK(dp, set_charge_spin(dp->dp, charge_spin, numb_chg_spin));
+  invoke(dp, [&] { set_charge_spin(dp->dp, charge_spin, numb_chg_spin); });
 }
 
 bool DP_DeepPotModelDeviIsAParamNAll(DP_DeepPotModelDevi* dp) {
-  return DP_DeepBaseModelDeviIsAParamNAll(
-      static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviIsAParamNAll(DP_DeepPotModelDeviGetBase(dp));
 }
 
 bool DP_DeepPotModelDeviHasDefaultFParam(DP_DeepPotModelDevi* dp) {
-  return DP_DeepBaseModelDeviHasDefaultFParam(
-      static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviHasDefaultFParam(DP_DeepPotModelDeviGetBase(dp));
 }
 
 const char* DP_DeepPotModelDeviCheckOK(DP_DeepPotModelDevi* dp) {
-  return DP_DeepBaseModelDeviCheckOK(static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviCheckOK(DP_DeepPotModelDeviGetBase(dp));
 }
 
 // DeepSpin methods
 const char* DP_DeepSpinGetTypeMap(DP_DeepSpin* dp) {
-  return DP_DeepBaseModelGetTypeMap(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelGetTypeMap(DP_DeepSpinGetBase(dp));
 }
 
 double DP_DeepSpinGetCutoff(DP_DeepSpin* dp) {
-  return DP_DeepBaseModelGetCutoff(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelGetCutoff(DP_DeepSpinGetBase(dp));
 }
 
 int DP_DeepSpinGetNumbTypes(DP_DeepSpin* dp) {
-  return DP_DeepBaseModelGetNumbTypes(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelGetNumbTypes(DP_DeepSpinGetBase(dp));
 }
 
 int DP_DeepSpinGetNumbTypesSpin(DP_DeepSpin* dp) {
-  return DP_DeepBaseModelGetNumbTypesSpin(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelGetNumbTypesSpin(DP_DeepSpinGetBase(dp));
 }
 
 int DP_DeepSpinGetUseSpin(DP_DeepSpin* dp, int* flags, int capacity) {
-  try {
+  return query(dp, -1, [&] {
     const auto values = dp->dp.get_use_spin();
-    if (capacity < 0 || values.size() > static_cast<size_t>(capacity) ||
-        (!flags && !values.empty())) {
+    if (capacity < 0 || values.size() > static_cast<size_t>(capacity)) {
       throw deepmd::deepmd_exception(
-          "Output buffer too short for magnetic-type flags");
+          "Magnetic-type flags require capacity of at least " +
+          std::to_string(values.size()) + ". Got " + std::to_string(capacity) +
+          ".");
     }
-    std::copy(values.begin(), values.end(), flags);
+    if (!values.empty()) {
+      if (!flags) {
+        throw deepmd::deepmd_exception("Provide a non-null buffer for " +
+                                       std::to_string(values.size()) +
+                                       " magnetic-type flags.");
+      }
+      std::copy(values.begin(), values.end(), flags);
+    }
     return static_cast<int>(values.size());
-  } catch (const deepmd::deepmd_exception& ex) {
-    dp->exception = ex.what();
-    return -1;
-  }
+  });
 }
 
 int DP_DeepSpinGetDimFParam(DP_DeepSpin* dp) {
-  return DP_DeepBaseModelGetDimFParam(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelGetDimFParam(DP_DeepSpinGetBase(dp));
 }
 
 int DP_DeepSpinGetDimAParam(DP_DeepSpin* dp) {
-  return DP_DeepBaseModelGetDimAParam(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelGetDimAParam(DP_DeepSpinGetBase(dp));
 }
 
 bool DP_DeepSpinIsAParamNAll(DP_DeepSpin* dp) {
-  return DP_DeepBaseModelIsAParamNAll(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelIsAParamNAll(DP_DeepSpinGetBase(dp));
 }
 
 bool DP_DeepSpinHasDefaultFParam(DP_DeepSpin* dp) {
-  return DP_DeepBaseModelHasDefaultFParam(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelHasDefaultFParam(DP_DeepSpinGetBase(dp));
 }
 
 const char* DP_DeepSpinCheckOK(DP_DeepSpin* dp) {
-  return DP_DeepBaseModelCheckOK(static_cast<DP_DeepBaseModel*>(dp));
+  return DP_DeepBaseModelCheckOK(DP_DeepSpinGetBase(dp));
 }
 
 double DP_DeepSpinModelDeviGetCutoff(DP_DeepSpinModelDevi* dp) {
-  return DP_DeepBaseModelDeviGetCutoff(static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviGetCutoff(DP_DeepSpinModelDeviGetBase(dp));
 }
 
 int DP_DeepSpinModelDeviGetNumbTypes(DP_DeepSpinModelDevi* dp) {
-  return DP_DeepBaseModelDeviGetNumbTypes(
-      static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviGetNumbTypes(DP_DeepSpinModelDeviGetBase(dp));
 }
 
 int DP_DeepSpinModelDeviGetNumbTypesSpin(DP_DeepSpinModelDevi* dp) {
-  return DP_DeepBaseModelDeviGetNumbTypesSpin(
-      static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviGetNumbTypesSpin(DP_DeepSpinModelDeviGetBase(dp));
 }
 
 int DP_DeepSpinModelDeviGetDimFParam(DP_DeepSpinModelDevi* dp) {
-  return DP_DeepBaseModelDeviGetDimFParam(
-      static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviGetDimFParam(DP_DeepSpinModelDeviGetBase(dp));
 }
 
 int DP_DeepSpinModelDeviGetDimAParam(DP_DeepSpinModelDevi* dp) {
-  return DP_DeepBaseModelDeviGetDimAParam(
-      static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviGetDimAParam(DP_DeepSpinModelDeviGetBase(dp));
 }
 
 int DP_DeepSpinModelDeviGetDimChgSpin(DP_DeepSpinModelDevi* dp) {
-  return dp->dp.dim_chg_spin();
+  return query(dp, 0, [&] { return dp->dp.dim_chg_spin(); });
 }
 
 void DP_DeepSpinModelDeviSetChargeSpin(DP_DeepSpinModelDevi* dp,
                                        const double* charge_spin,
                                        const int numb_chg_spin) {
-  DP_REQUIRES_OK(dp, set_charge_spin(dp->dp, charge_spin, numb_chg_spin));
+  invoke(dp, [&] { set_charge_spin(dp->dp, charge_spin, numb_chg_spin); });
 }
 
 bool DP_DeepSpinModelDeviIsAParamNAll(DP_DeepSpinModelDevi* dp) {
-  return DP_DeepBaseModelDeviIsAParamNAll(
-      static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviIsAParamNAll(DP_DeepSpinModelDeviGetBase(dp));
 }
 
 bool DP_DeepSpinModelDeviHasDefaultFParam(DP_DeepSpinModelDevi* dp) {
-  return DP_DeepBaseModelDeviHasDefaultFParam(
-      static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviHasDefaultFParam(DP_DeepSpinModelDeviGetBase(dp));
 }
 
 const char* DP_DeepSpinModelDeviCheckOK(DP_DeepSpinModelDevi* dp) {
-  return DP_DeepBaseModelDeviCheckOK(static_cast<DP_DeepBaseModelDevi*>(dp));
+  return DP_DeepBaseModelDeviCheckOK(DP_DeepSpinModelDeviGetBase(dp));
 }
 
 DP_DeepTensor* DP_NewDeepTensor(const char* model) {
@@ -2141,36 +2247,41 @@ DP_DeepTensor* DP_NewDeepTensorWithParam(const char* model,
 
 void DP_DeleteDeepTensor(DP_DeepTensor* dt) { delete dt; }
 
-const char* DP_DeepTensorCheckOK(DP_DeepTensor* dt) {
-  return copy_string(dt->exception);
-}
+const char* DP_DeepTensorCheckOK(DP_DeepTensor* dt) { return check_status(dt); }
 
 const char* DP_DeepTensorGetTypeMap(DP_DeepTensor* dt) {
-  std::string names;
-  if (dt->model) {
-    dt->model->get_type_map(names);
-  }
-  return copy_type_map(names);
+  return query<const char*>(dt, nullptr, [&] {
+    std::string names;
+    if (dt->model) {
+      dt->model->get_type_map(names);
+    }
+    return copy_type_map(names);
+  });
 }
 
 double DP_DeepTensorGetCutoff(DP_DeepTensor* dt) {
-  return dt->model ? dt->model->cutoff() : 0;
+  return query(dt, 0.0, [&] { return dt->model ? dt->model->cutoff() : 0.0; });
 }
 
 int DP_DeepTensorGetNumbTypes(DP_DeepTensor* dt) {
-  return dt->model ? dt->model->numb_types() : 0;
+  return query(dt, 0, [&] { return dt->model ? dt->model->numb_types() : 0; });
 }
 
 int DP_DeepTensorGetOutputDim(DP_DeepTensor* dt) {
-  return dt->model ? dt->model->output_dim() : 0;
+  return query(dt, 0, [&] { return dt->model ? dt->model->output_dim() : 0; });
 }
 
 int DP_DeepTensorGetNumbSelTypes(DP_DeepTensor* dt) {
-  return dt->model ? dt->model->sel_types().size() : 0;
+  return query(dt, 0, [&] {
+    return dt->model ? static_cast<int>(dt->model->sel_types().size()) : 0;
+  });
 }
 
 int* DP_DeepTensorGetSelTypes(DP_DeepTensor* dt) {
-  return dt->model ? const_cast<int*>(dt->model->sel_types().data()) : nullptr;
+  return query<int*>(dt, nullptr, [&] {
+    return dt->model ? const_cast<int*>(dt->model->sel_types().data())
+                     : nullptr;
+  });
 }
 
 void DP_DeleteDouble(double* data) { delete[] data; }
@@ -2208,7 +2319,7 @@ void DP_DeepTensorComputeTensorNList(DP_DeepTensor* dt,
                                      double** atomic,
                                      int* size) {
   compute_tensor<double>(dt, natoms, coord, atype, cell, nghost, list, nullptr,
-                         nullptr, nullptr, atomic, nullptr, size);
+                         nullptr, nullptr, atomic, nullptr, size, true);
 }
 
 void DP_DeepTensorComputeTensorNListf(DP_DeepTensor* dt,
@@ -2221,7 +2332,7 @@ void DP_DeepTensorComputeTensorNListf(DP_DeepTensor* dt,
                                       float** atomic,
                                       int* size) {
   compute_tensor<float>(dt, natoms, coord, atype, cell, nghost, list, nullptr,
-                        nullptr, nullptr, atomic, nullptr, size);
+                        nullptr, nullptr, atomic, nullptr, size, true);
 }
 
 void DP_DeepTensorCompute(DP_DeepTensor* dt,
@@ -2271,7 +2382,7 @@ void DP_DeepTensorComputeNList(DP_DeepTensor* dt,
                                int* size) {
   compute_tensor<double>(dt, natoms, coord, atype, cell, nghost, list,
                          global_tensor, force, virial, atomic, atom_virial,
-                         size);
+                         size, true);
 }
 
 void DP_DeepTensorComputeNListf(DP_DeepTensor* dt,
@@ -2288,13 +2399,23 @@ void DP_DeepTensorComputeNListf(DP_DeepTensor* dt,
                                 float* atom_virial,
                                 int* size) {
   compute_tensor<float>(dt, natoms, coord, atype, cell, nghost, list,
-                        global_tensor, force, virial, atomic, atom_virial,
-                        size);
+                        global_tensor, force, virial, atomic, atom_virial, size,
+                        true);
+}
+
+const char* DP_GetSummary(const char* prefix) {
+  try {
+    return copy_string(deepmd::get_summary(prefix ? prefix : ""));
+  } catch (...) {
+    return nullptr;
+  }
 }
 
 void DP_PrintSummary(const char* c_pre) {
-  std::string pre(c_pre);
-  deepmd::print_summary(pre);
+  try {
+    deepmd::print_summary(c_pre ? c_pre : "");
+  } catch (...) {
+  }
 }
 
 const char* DP_ReadFileToChar(const char* c_model) {
@@ -2302,28 +2423,32 @@ const char* DP_ReadFileToChar(const char* c_model) {
 }
 
 const char* DP_ReadFileToChar2(const char* c_model, int* size) {
-  std::string contents;
   try {
     if (!c_model) {
       throw deepmd::deepmd_exception("Expected a file path.");
     }
+    std::string contents;
     deepmd::read_file_to_string(c_model, contents);
     if (size && contents.size() >
                     static_cast<std::size_t>(std::numeric_limits<int>::max())) {
       throw deepmd::deepmd_exception("File exceeds the C API size limit.");
     }
-  } catch (const std::exception& error) {
-    if (!size) {
+    const char* output = copy_string(contents);
+    if (!output) {
+      if (size) {
+        *size = 0;
+      }
       return nullptr;
     }
-    const std::string message(error.what());
-    *size = -static_cast<int>(message.size());
-    return copy_string(message);
+    if (size) {
+      *size = static_cast<int>(contents.size());
+    }
+    return output;
+  } catch (const std::exception& error) {
+    return read_file_error(error.what(), size);
+  } catch (...) {
+    return read_file_error("Unknown C++ exception.", size);
   }
-  if (size) {
-    *size = static_cast<int>(contents.size());
-  }
-  return copy_string(contents);
 }
 
 void DP_SelectByType(const int natoms,
@@ -2335,23 +2460,43 @@ void DP_SelectByType(const int natoms,
                      int* nreal,
                      int* bkw_map,
                      int* nghost_real) {
-  std::vector<int> atype_(atype, atype + natoms);
-  std::vector<int> sel_type_(sel_type, sel_type + nsel_type);
-  std::vector<int> fwd_map_, bkw_map_;
-  int nghost_real_;
-  deepmd::select_by_type(fwd_map_, bkw_map_, nghost_real_,
-                         std::vector<double>(), atype_, nghost, sel_type_);
-  if (fwd_map) {
-    std::copy(fwd_map_.begin(), fwd_map_.end(), fwd_map);
+  if (natoms < 0 || nghost < 0 || nghost > natoms || nsel_type < 0 ||
+      (natoms > 0 && !atype) || (nsel_type > 0 && !sel_type)) {
+    if (nreal) {
+      *nreal = 0;
+    }
+    if (nghost_real) {
+      *nghost_real = 0;
+    }
+    return;
   }
-  if (bkw_map) {
-    std::copy(bkw_map_.begin(), bkw_map_.end(), bkw_map);
-  }
-  if (nreal) {
-    *nreal = bkw_map_.size();
-  }
-  if (nghost_real) {
-    *nghost_real = nghost_real_;
+  try {
+    const auto atype_ = input_values(atype, static_cast<std::size_t>(natoms));
+    const auto sel_type_ =
+        input_values(sel_type, static_cast<std::size_t>(nsel_type));
+    std::vector<int> fwd_map_, bkw_map_;
+    int nghost_real_ = 0;
+    deepmd::select_by_type(fwd_map_, bkw_map_, nghost_real_, atype_, nghost,
+                           sel_type_);
+    if (fwd_map) {
+      std::copy(fwd_map_.begin(), fwd_map_.end(), fwd_map);
+    }
+    if (bkw_map) {
+      std::copy(bkw_map_.begin(), bkw_map_.end(), bkw_map);
+    }
+    if (nreal) {
+      *nreal = static_cast<int>(bkw_map_.size());
+    }
+    if (nghost_real) {
+      *nghost_real = nghost_real_;
+    }
+  } catch (...) {
+    if (nreal) {
+      *nreal = 0;
+    }
+    if (nghost_real) {
+      *nghost_real = 0;
+    }
   }
 }
 
@@ -2361,12 +2506,27 @@ void DP_SelectMapInt(const int* in,
                      const int nall1,
                      const int nall2,
                      int* out) {
-  std::vector<int> in_(in, in + stride * nall1);
-  std::vector<int> fwd_map_(fwd_map, fwd_map + nall1);
-  std::vector<int> out_(static_cast<size_t>(stride) * nall2);
-  deepmd::select_map(out_, in_, fwd_map_, stride);
-  if (out) {
-    std::copy(out_.begin(), out_.end(), out);
+  if (stride <= 0 || nall1 < 0 || nall2 < 0 ||
+      (nall1 > 0 && (!in || !fwd_map)) || (nall2 > 0 && !out)) {
+    return;
+  }
+  for (int i = 0; i < nall1; ++i) {
+    if (fwd_map[i] >= nall2) {
+      return;
+    }
+  }
+  try {
+    const auto in_ = input_values(
+        in, static_cast<std::size_t>(stride) * static_cast<std::size_t>(nall1));
+    const auto fwd_map_ =
+        input_values(fwd_map, static_cast<std::size_t>(nall1));
+    std::vector<int> out_(static_cast<std::size_t>(stride) *
+                          static_cast<std::size_t>(nall2));
+    deepmd::select_map(out_, in_, fwd_map_, stride);
+    if (out) {
+      std::copy(out_.begin(), out_.end(), out);
+    }
+  } catch (...) {
   }
 }
 

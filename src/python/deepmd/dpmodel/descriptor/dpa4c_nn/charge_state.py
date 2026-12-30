@@ -14,18 +14,10 @@ the type embedding enters DPA4C:
   type-pair encoder, which conditions the scale, shift, mode-mixing and spin
   tables of every ordered pair.
 
-The second route is what makes the conditioning a property of the descriptor
-rather than of the fitting network: it changes how a given geometry maps to
-the degree-wise moments. It enters as a pre-activation bias rather than as a
-shift of the encoder input because the first affine map of that encoder is
-linear and bias free, so the two are equivalent while only the bias form
-lets one shared projection over the finite type table serve every frame.
-
-Both routes are functions of the ordered type pair and of the condition, and
-of nothing that depends on the interatomic distance. Compressed inference can
-therefore fold them into its frozen type and ordered-pair tables without
-changing a single table shape, at the cost of specializing the snapshot to
-one charge state.
+Each frame adds a learned bias to the first pair preactivation. The
+linear projection of the ordered type pairs is shared across frames.
+For a fixed charge and multiplicity, the type shift and pair bias can be
+folded into their corresponding tables.
 
 This module is unrelated to :mod:`~deepmd.dpmodel.descriptor.dpa4c_nn.spin`,
 which carries a per-atom magnetic moment. The two are independent inputs and
@@ -41,34 +33,30 @@ from typing import (
     Any,
 )
 
-import array_api_compat
-import numpy as np
-
 from deepmd.dpmodel.array_api import (
     NativeOP,
 )
-from deepmd.dpmodel.charge_state import (
-    CHARGE_OFFSET,
-    CHARGE_TABLE_ROWS,
-    MULTIPLICITY_TABLE_ROWS,
+from deepmd.dpmodel.nn.network import (
+    resolve_swiglu_hidden_width,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
-    PRECISION_DICT,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
 
-from ..dpa4_nn.embedding import (
-    SeZMTypeEmbedding,
-)
 from ..dpa4_nn.mlp import (
     SwiGLUMLP,
-    resolve_swiglu_hidden_width,
+)
+from ..type_tables import (
+    SeZMTypeEmbedding,
+    frame_embedding_features,
+    frame_embedding_tables,
+    zero_projection,
 )
 
 if TYPE_CHECKING:
@@ -110,6 +98,8 @@ class ChargeStateEmbedding(NativeOP):
     pair_hidden_width
         Width :math:`2H_{\rm pair}` of the ordered pair encoder's hidden
         pre-activation.
+    swiglu_width_multiple
+        Alignment of the hidden width of the condition encoder.
     precision
         Parameter precision.
     trainable
@@ -148,21 +138,12 @@ class ChargeStateEmbedding(NativeOP):
         self.precision = str(precision)
         self.trainable = bool(trainable)
 
-        self.charge_embedding = self._type_embedding_cls(
-            ntypes=CHARGE_TABLE_ROWS,
-            embed_dim=self.channels,
+        self.charge_embedding, self.spin_embedding = frame_embedding_tables(
+            self._type_embedding_cls,
+            self.channels,
             precision=self.precision,
-            seed=child_seed(seed, 0),
             trainable=self.trainable,
-            padding=False,
-        )
-        self.spin_embedding = self._type_embedding_cls(
-            ntypes=MULTIPLICITY_TABLE_ROWS,
-            embed_dim=self.channels,
-            precision=self.precision,
-            seed=child_seed(seed, 1),
-            trainable=self.trainable,
-            padding=False,
+            seed=seed,
         )
         hidden_width = resolve_swiglu_hidden_width(
             self.channels, multiple=self.swiglu_width_multiple
@@ -174,13 +155,7 @@ class ChargeStateEmbedding(NativeOP):
             trainable=self.trainable,
             seed=child_seed(seed, 2),
         )
-        # ``NativeLayer`` has no zero initializer; replicate it by overwriting
-        # the output projection, which leaves the condition inert until the
-        # optimizer moves it.
-        self.network.layers[-1]["w"] = np.zeros(
-            (hidden_width, output_width),
-            dtype=PRECISION_DICT[self.precision.lower()],
-        )
+        zero_projection(self.network.layers[-1])
 
     def call(self, charge_spin: Array) -> tuple[Array, Array]:
         """Embed the frame conditions into the two condition vectors.
@@ -199,15 +174,10 @@ class ChargeStateEmbedding(NativeOP):
             Ordered pair encoder pre-activation bias with shape
             ``(nf, pair_hidden_width)``.
         """
-        xp = array_api_compat.array_namespace(charge_spin)
-        charge = xp.astype(charge_spin[:, 0], xp.int64) + CHARGE_OFFSET
-        multiplicity = xp.astype(charge_spin[:, 1], xp.int64)
-        logits = self.network(
-            xp.concat(
-                (self.charge_embedding(charge), self.spin_embedding(multiplicity)),
-                axis=-1,
-            )
+        features = frame_embedding_features(
+            charge_spin, self.charge_embedding, self.spin_embedding
         )
+        logits = self.network(features)
         return logits[:, : self.channels], logits[:, self.channels :]
 
     def serialize(self) -> dict[str, Any]:
@@ -264,65 +234,3 @@ class ChargeStateEmbedding(NativeOP):
         obj.spin_embedding = cls._type_embedding_cls.deserialize(spin_embedding)
         obj.network = cls._mlp_cls.deserialize(network)
         return obj
-
-
-def canonicalize_charge_spin(
-    charge_spin: Array | None,
-    default: list[float] | None,
-    *,
-    nf: int,
-    ref: Array,
-) -> Array:
-    """Bring a frame-condition argument to the canonical ``(nf, 2)`` form.
-
-    Parameters
-    ----------
-    charge_spin
-        Frame conditions supplied by the caller, or ``None`` to fall back to
-        ``default``. A single pair is broadcast over the frame axis.
-    default
-        Configured fallback ``[charge, multiplicity]``, or ``None`` when the
-        descriptor requires an explicit condition.
-    nf
-        Number of frames.
-    ref
-        Reference array of the caller's compute context. The array namespace,
-        dtype and device are taken from it; deriving the namespace from the
-        NumPy ``default`` instead would break every non-NumPy backend.
-
-    Returns
-    -------
-    Array
-        Frame conditions with shape ``(nf, 2)``.
-
-    Raises
-    ------
-    ValueError
-        If no condition is available, or if the supplied condition does not
-        have shape ``(nf, 2)`` or a shape broadcastable to it.
-    """
-    xp = array_api_compat.array_namespace(ref)
-    if charge_spin is None:
-        if default is None:
-            raise ValueError(
-                "A charge-conditioned DPA4C requires a frame `charge_spin`. "
-                "Set `default_chg_spin` to supply a fallback."
-            )
-        charge_spin = xp.reshape(
-            xp.asarray(
-                np.asarray(default),
-                dtype=ref.dtype,
-                device=array_api_compat.device(ref),
-            ),
-            (1, 2),
-        )
-    else:
-        charge_spin = xp.astype(xp.reshape(charge_spin, (-1, 2)), ref.dtype)
-    if charge_spin.shape[0] == 1 and nf != 1:
-        return xp.broadcast_to(charge_spin, (nf, 2))
-    if charge_spin.shape[0] != nf:
-        raise ValueError(
-            f"`charge_spin` must hold one [charge, multiplicity] pair per "
-            f"frame, expected {nf} rows, got {charge_spin.shape[0]}"
-        )
-    return charge_spin

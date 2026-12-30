@@ -7,19 +7,9 @@ the device type it was compiled for.
 
 ## Load the pair style
 
-For a [source-built plugin](../install/install-lammps.md#install-lammps-plugin-mode)
-with LAMMPS 24 Mar 2022 or later, set `plugin_root` to the plugin
-installation prefix and enable automatic loading in the same shell.
-
-```bash
-export LAMMPS_PLUGIN_PATH="$plugin_root/lib/deepmd_lmp"
-```
-
-For earlier versions or explicit loading, put
-`plugin load /absolute/path/to/libdeepmd_lmp.so` at the start of the
-LAMMPS input. A built-in installation needs neither step.
-If LAMMPS reports an unknown pair style, check the selected executable and
-plugin location before changing the model.
+In each job, [load the pair styles](../install/install-lammps.md#load-the-pair-styles)
+for your installation. If LAMMPS reports an unknown pair style, check
+the selected executable and plugin location before changing the model.
 
 ## Check one water frame
 
@@ -39,19 +29,19 @@ lmp -in deployment/lammps/in.lammps
 
 `run 0` evaluates the first frame of `datasets/water/tiny/set.000` without moving any
 atoms. A warning about the absence of a time integration fix is expected.
-Step 0 should report 192 atoms. Compare `PotEng` with the total energy
-in eV from Python. The quick start CPU example gives about −29888.07 eV.
-To check forces, append this line after `run 0` and run again.
+Step 0 should report 192 atoms. Compare `PotEng` in eV with the
+[Python prediction](../inference/python.md#predict-one-periodic-frame).
+To check forces, set a tag to write a dump after `run 0`.
 
-```lammps
-write_dump all custom forces.dump id type fx fy fz modify sort id format float %.15g
+```bash
+lmp -var style deepmd -var model model.pt2 -var tag cpu -in deployment/lammps/in.lammps
 ```
 
-The first row of atomic data corresponds to Python atom 0. Its force
-should be close to (0.0979, −0.0727, −0.0145) eV/Å. Compare the remaining
-vectors in atom-ID order. Single-precision evaluation can change the last
-digits. For larger differences, check the model, element assignments and
-periodic images.
+In `cpu.dump`, the final three columns give forces in eV/Å. The rows
+are sorted by atom ID, so the first atom corresponds to Python atom 0.
+Compare all force vectors in this order. Single-precision evaluation
+can change the last digits. For larger differences, check the model,
+element assignments and periodic images.
 
 ### Units
 
@@ -137,11 +127,20 @@ pair_coeff * * O H
 | `ttm ID`                          | Electronic temperature from a replicated `fix ttm` grid in a TTM-enabled build |
 | `charge_spin charge multiplicity` | Total charge and spin multiplicity, for example `0 1` for a neutral singlet    |
 
-`ttm` supplies a scalar per atom from its grid cell. For models with only
-a scalar frame parameter, it supplies the mean over nonzero grid cells.
+For a scalar frame parameter, `ttm` supplies the mean over nonzero grid
+cells, or zero if all cells are zero. For a scalar per-atom parameter,
+atoms in the fix group receive their grid cell's temperature and atoms
+outside the group receive zero.
+
+The `ttm` option passes grid temperatures without converting units.
+The [Be frame model](../../examples/training/parameters/frame.json)
+expects $k_B T_e$ in eV. For a uniform electronic temperature of 3000 K,
+use `fparam 0.25852028` instead of `ttm`.
+
 `charge_spin` applies to the entire frame and every model in the ensemble.
-Supply it once for a charge-conditioned model, or omit it to use the
-model's stored default when available. Per-atom moments are separate.
+Supply it once for a charge-conditioned model. If omitted, each member
+uses its own stored default. Check that all members describe the same
+electronic state. Per-atom moments are separate.
 
 During `minimize`, coordinate trials can share a timestep. Use constant
 parameters for known values. Compute-backed parameters are unsupported
@@ -163,16 +162,20 @@ pair_coeff * * O H
 
 Read `devi.out` at multiples of 10 steps. The defaults are
 `out_file model_devi.out` and `out_freq 100`. Set `out_freq 0` to disable
-reporting. The columns after `step` give the following statistics.
+reporting. A fresh run replaces the deviation file. A LAMMPS restart
+appends to it. Choose a separate file for each independent run and keep
+the output path distinct from every input model.
+
+The columns after `step` give the following statistics.
 
 | Suffix      | Quantity and reduction                                                                                                                                                               |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `v`         | For each of nine components of the global virial divided by atom count, take the standard deviation across models. Report the maximum, minimum and root mean square over components. |
 | `f` or `fr` | For each atom, take the root mean square distance of the predicted force vectors from their ensemble mean. Report the maximum, minimum and arithmetic mean over atoms.               |
-| `fm`        | For spin models, the same statistics for magnetic forces before the LAMMPS spin scaling.                                                                                             |
+| `fm`        | Apply the force statistics to magnetic forces before LAMMPS spin scaling. Include every atom, even nonmagnetic sites.                                                                |
 
-`atomic` appends one spatial force deviation per atom in increasing
-atom-ID order. Pair scaling in a hybrid potential does not scale the
+`atomic` requires atom IDs and appends one spatial force deviation per
+atom in increasing ID order. Pair scaling in a hybrid potential does not scale the
 reported deviations.
 
 In `metal` units, `relative L` divides each force deviation by the norm
@@ -187,6 +190,7 @@ uses one norm for the whole virial tensor, so choose its thresholds separately.
 
 ## pair_style `deepspin`
 
+Enable the [SPIN package](../install/install-lammps.md#prepare-a-source-build).
 Use `atom_style spin` and `deepspin` for a [virtual-atom spin
 model](../model/outputs/spin.md) {cite:p}`Yang_PhysRevB_2024_v110_p64427`.
 Provide only the physical atoms in the data file. The
@@ -208,15 +212,19 @@ pair_coeff * * Ni O
 ```
 
 The pair style accepts the constant and compute-backed parameters,
-`ttm`, `charge_spin` and model deviation options above. After increasing
+`ttm`, `charge_spin` and model deviation options above. It checks
+`virtual_len` and `spin_norm` but ignores their supplied values, using
+the virtual-site parameters stored in the model. After increasing
 moment magnitudes, use `run ... pre yes` so the neighbor cutoff covers
 the larger virtual displacements.
 
 ## pair_style `dpa4spin`
 
 Use `dpa4spin` for native magnetic moments in [DPA4](../model/representations/dpa4.md)
-and [DPA4C](../model/representations/dpa4c.md). Set `units metal` and `atom_style spin`.
-Enable the atom map before reading the system on a single MPI rank. The
+and [DPA4C](../model/representations/dpa4c.md). Enable the
+[SPIN package](../install/install-lammps.md#prepare-a-source-build)
+and set `units metal` and `atom_style spin`.
+For a single MPI rank, enable an atom map before `read_data`. The
 {download}`native-spin input <../../examples/deployment/lammps/spin/in.native>` uses
 a {download}`64-atom NiO cell <../../examples/datasets/nio/native.data>`.
 From `examples/`, freeze `spin-native/model.ckpt-2.pt` as `spin-native.pt2`.
@@ -227,15 +235,14 @@ Run the following command and check that the last three columns of
 lmp -log spin-native/log.lammps -in deployment/lammps/spin/in.native
 ```
 
-The input sets the units, atom style and element mapping together.
+The example uses `atom_modify map array`.
 
-```lammps
-units metal
-atom_style spin
-atom_modify map yes
-read_data datasets/nio/native.data
-pair_style dpa4spin spin-native.pt2
-pair_coeff * * Ni O
+```{literalinclude} ../../examples/deployment/lammps/spin/in.native
+---
+language: lammps
+start-at: units
+end-at: pair_coeff
+---
 ```
 
 Host `dpa4spin` accepts the frame and atom parameters from constants,
@@ -245,44 +252,57 @@ and the model deviation options.
 For both spin model families, LAMMPS stores the magnetic
 force $-\partial E/\partial\mathbf{S}$ multiplied by
 $|\mathbf{S}|/\hbar$, where $\mathbf{S}$ is the moment vector in μB.
-This field has units of inverse time (ps⁻¹ in `metal`). Use the
-SPIN package's `fix nve/tspin` to evolve both direction and magnitude when
-available. A lattice-only integrator leaves moments fixed. Avoid using
-`fix nve/spin` for these pair styles because it recomputes the spin field
-from pair styles with names beginning with `spin`.
+This field has units of inverse time (ps⁻¹ in `metal`). A lattice-only
+integrator leaves moments fixed. To evolve the moments, use an integrator
+that reads the magnetic forces from the chosen pair style. The SPIN
+package's `fix nve/spin` recomputes the spin field from pair styles with
+names beginning with `spin` and omits the DeePMD-kit contribution.
 
 ## Run on multiple ranks or CUDA devices
 
 For MPI, keep the communication program when [freezing](../freeze/freeze.md)
-and use `comm_style brick`. Each rank uses at most one GPU. Start with
+and start with `comm_style brick`. Kokkos models with a compact graph
+and no exchange of ghost features can also use `comm_style tiled`.
+Each rank uses at most one GPU. Start with
 the default Newton and neighbor-list settings. Check forces as well as
 energy against one rank before changing the decomposition.
 See [parallel job settings](../troubleshooting/howtoset_num_nodes.md)
 for rank and thread placement.
 
-For a [Kokkos-enabled installation](../install/install-lammps.md), select
-a CUDA model and set `atom_modify map yes` before `read_data`. Run an
-eligible input on one GPU with
+For a [Kokkos-enabled installation](../install/install-lammps.md#kokkos-pair-styles),
+freeze on CUDA and enable an atom map before `read_data`. Keep
+`--lower-kind` at `auto` for styles requiring a compact graph. Check
+the model and target before export.
+
+- `deepmd/kk` requires full neighborhoods. Use `deepmd` for bounded
+  neighborhoods. Ensemble members must agree on cutoff, graph format,
+  edge-vector precision and the presence of long-range interactions.
+  Periodic long-range models require a compact graph.
+- `dpa4spin/kk` requires the SPIN package and a compact graph
+  for every model. Use single-precision DPA4 or compressed DPA4C
+  without frame or atom parameters. All cutoffs must agree. Add
+  `--compress` only for a [compatible DPA4C spin model](../model/representations/dpa4c.md#check-whether-the-model-can-be-compressed).
+
+For the water example, keep the CPU package and use a separate copy of
+`water/` containing `model.ckpt-2.pt`. Run these commands there to export
+for CUDA and evaluate one frame with `deepmd/kk` on one GPU.
 
 ```bash
+DEVICE=cuda dp freeze -c model.ckpt-2.pt -o model.pt2
 lmp -k on g 1 -sf kk -in deployment/lammps/in.lammps
 ```
 
-- `deepmd/kk` requires full neighborhoods. For the water input, freeze
-  the potential on CUDA first. Use `deepmd` for bounded neighborhoods.
-  Ensemble members must agree on cutoff, graph format,
-  edge-vector precision and the presence of long-range interactions.
-  Periodic long-range models require a compact canonical graph.
-- `dpa4spin/kk` requires LAMMPS 4 Jul 2026 or later and a compact
-  canonical graph for every model. Use single-precision DPA4 or compressed
-  DPA4C, without frame or atom parameters. All cutoffs must agree.
+Check the log for `deepmd/kk` and the selected device. Repeat the
+[energy and force checks](#check-one-water-frame) using the CUDA package
+in Python and the same LAMMPS options with a fresh dump tag.
 
 ## compute `deepmd/fparam/dedn`
 
 For a single `deepmd` model with one scalar frame parameter, estimate the
 energy derivative at the value of a variable, compute or fix. The host
 pair style evaluates the energy twice at $x+\delta$ and $x-\delta$ and
-returns the difference divided by $2\delta$.
+divides the energy difference by the actual separation of those two
+parameter values.
 
 ```lammps
 variable x equal 1.2
@@ -292,8 +312,9 @@ thermo_style custom step pe c_deriv
 
 Replace `v_x` with `c_ID` or `f_ID` for a global scalar, or use a one-based
 vector index such as `f_ID[2]`. The last argument is a positive
-perturbation in frame-parameter units. It defaults to `1.0e-6`.
-Check convergence against another perturbation before using the result.
+perturbation in frame-parameter units. It defaults to `1.0e-6`. Choose
+it large enough that the two finite values lie on opposite sides of $x$
+at the working precision. Check convergence by varying the perturbation.
 
 ## compute `deeptensor/atom`
 
@@ -327,13 +348,13 @@ polarizability trained in Å³, undo this factor before converting the volume.
 
 During dynamics, keep the pair style that supplies the forces. Use
 `comm_style brick` and a `bin` or `nsq` neighbor list. If necessary, set
-`comm_modify cutoff` to cover the tensor cutoff plus skin. For
-type-dependent pair cutoffs, use LAMMPS 4 Feb 2025 or later, or the
-29 Aug 2024 stable series from Update 2. Avoid neighbor exclusions, group
+`comm_modify cutoff` to cover the tensor cutoff plus skin. Avoid neighbor exclusions, group
 restrictions and zero `special_bonds` weights that remove required neighbors.
 
-Message-passing tensor models require one rank with an atom map.
-For a full neighborhood they also require a system without ghost atoms.
+The compute uses the [external neighbor list](../inference/cxx.md#dipoles-and-polarizabilities)
+from LAMMPS. Message-passing tensor models require one rank with an atom
+map. For a full neighborhood they also require a complete frame without
+retained ghosts.
 
 ## Compute per-atom stress and heat flux
 
@@ -379,8 +400,7 @@ kspace_modify gewald 0.45
 For a potential trained on PBE0 without dispersion, the LAMMPS
 [`dispersion/d3` style](https://docs.lammps.org/pair_dispersion_d3.html)
 can add D3 during simulation. Choose damping and cutoffs that match the
-target reference method. This example requires LAMMPS 4 Feb 2025 or later
-with the EXTRA-PAIR package.
+target reference method. Enable the EXTRA-PAIR package in LAMMPS.
 
 ```lammps
 pair_style hybrid/overlay deepmd water.pt2 dispersion/d3 original pbe0 30.0 20.0

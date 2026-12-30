@@ -7,7 +7,7 @@ from __future__ import (
 
 import logging
 from collections.abc import (
-    Collection,
+    Iterator,
     Mapping,
 )
 from copy import (
@@ -30,29 +30,29 @@ from dargs.dargs import (
 )
 
 from deepmd.config.arguments.descriptor import (
-    descrpt_args_plugin,
     descrpt_variant_type_args,
 )
-from deepmd.config.arguments.fitting import (
-    fitting_args_plugin,
+from deepmd.config.branches import (
+    DEFAULT_TASK_KEY,
+    resolve_checkpoint_head,
 )
-from deepmd.config.multi_task import (
-    case_indices,
-    shared_finetune_groups,
+from deepmd.config.bridging import (
+    resolve_task_options,
 )
-from deepmd.dpmodel.array_api import (
-    to_numpy_array,
+from deepmd.config.factory import (
+    resolve_fitting_widths,
 )
-from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-    DPAtomicModel,
+from deepmd.config.model import (
+    NEURON_ALIAS,
 )
 from deepmd.dpmodel.elements.type_map import (
     get_index_between_two_maps,
     map_atom_exclude_types,
     map_pair_exclude_types,
     resolve_atom_ener,
+    type_indices,
 )
-from deepmd.dpmodel.nn.expert_route import (
+from deepmd.dpmodel.nn.experts import (
     element_names,
 )
 from deepmd.dpmodel.spin import (
@@ -60,13 +60,15 @@ from deepmd.dpmodel.spin import (
 )
 
 if TYPE_CHECKING:
-    import torch
+    from deepmd.train.progress.checkpoint import (
+        TrainingSource,
+    )
 
 __all__ = [
     "FinetuneRuleItem",
-    "finetune_sharing",
+    "get_finetune_rules",
     "inherit_task",
-    "learned_parts",
+    "project_network",
     "warn_configuration_mismatch_during_finetune",
     "warn_descriptor_config_differences",
 ]
@@ -74,62 +76,82 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 _IGNORED_DESCRIPTOR_KEYS = frozenset({"trainable", "moe"})
-_RUNTIME_DESCRIPTOR_KEYS = frozenset({"seed", "use_amp"})
 _MISSING = object()
 _MAX_DESCRIPTOR_CONFIG_DIFFS = 20
 _MAX_CONFIG_VALUE_LENGTH = 200
 
 
-def finetune_sharing(
-    models: Mapping[str, Any],
-    rules: Mapping[str, Any] | None,
-    groups: dict[str, Any] | None,
+def get_finetune_rules(
+    source: TrainingSource,
+    model_config: dict[str, Any],
+    model_branch: str = "",
+    change_model_params: bool = True,
     *,
-    fresh_long_range: Collection[str],
-) -> dict[str, Any] | None:
-    """Resolve the source of each shared readout after branch transfers.
+    preserve_descriptor_task: bool = False,
+) -> tuple[dict[str, Any], dict[str, FinetuneRuleItem]]:
+    """Derive per-task rules from a checkpoint or frozen model already in memory."""
+    multitask = "model_dict" in model_config
+    if multitask and model_branch:
+        raise ValueError(
+            "Multi-task fine-tuning does not support command-line branch "
+            "selection. Define 'finetune_head' in each model branch."
+        )
 
-    An inherited readout supplies the network regardless of task order.
-    Only the transient binding order changes. The optimizer, sampler and
-    checkpoint retain their original task and group order.
-    """
-    if not rules or not groups:
-        return groups
-    bindings = groups.copy()
-    for name, inherited, fresh in shared_finetune_groups(
-        rules, groups, fresh_long_range=fresh_long_range
-    ):
-        group = groups[name]
-        links = group["links"]
-        if inherited and links[0]["model_key"] in fresh:
-            bindings[name] = {
-                **group,
-                "links": sorted(links, key=lambda item: item["model_key"] in fresh),
-            }
-        # Case codes belong to the task's local fitting. Its long-range
-        # module reads the same code, even when only that module is new.
-        if links[0]["shared_type"] != "fitting_net":
-            continue
-        fitting = models[fresh[0]].get_fitting_net()
-        dimension = getattr(fitting, "dim_case_embd", 0)
-        if not dimension:
-            continue
-        codes = [
-            to_numpy_array(models[key].get_fitting_net().case_embd).tolist()
-            for key in inherited
-        ]
-        if len(fresh) == 1:
-            # A single new task may keep its initial code, including the
-            # zero vector, only if no inherited task uses it.
-            code = to_numpy_array(fitting.case_embd).tolist()
-            if code not in codes:
-                continue
-        for key, index in case_indices(fresh, dimension, inherited=codes).items():
-            models[key].set_case_embd(index)
-    return bindings
+    # Each task owns its inherited defaults, even when input dictionaries
+    # contain shared references to the same settings.
+    targets = {
+        key: deepcopy(task)
+        for key, task in model_config.get(
+            "model_dict", {DEFAULT_TASK_KEY: model_config}
+        ).items()
+    }
+    branches = source.model_params.get("model_dict")
+    # A named single task can be selected by its training name, but its
+    # state dictionary still uses the single-task key.
+    names = (
+        (DEFAULT_TASK_KEY, source.model_params.get("task"))
+        if branches is None
+        else branches
+    )
+    rules = {}
+    for key, target in targets.items():
+        resolve_task_options(target)
+        requested = model_branch or target.get("finetune_head")
+        resume = multitask and requested is None and key in names
+        if multitask and requested is None:
+            requested = key if resume else "RANDOM"
+        fresh = requested == "RANDOM" or (branches is not None and not requested)
+        if branches is None:
+            if requested and not fresh and requested not in names:
+                raise ValueError(
+                    "Single-task pretrained models only provide the "
+                    f"{' or '.join(repr(n) for n in names if n)} branch, "
+                    f"got {requested!r}."
+                )
+            head, params = DEFAULT_TASK_KEY, source.model_params
+        else:
+            # A random readout inherits the first available descriptor.
+            head = resolve_checkpoint_head(branches, 0 if fresh else requested)
+            params = branches[head]
+        rules[key] = inherit_task(
+            target,
+            params,
+            task=key,
+            head=head,
+            random_fitting=fresh,
+            resuming=resume,
+            change_model_params=change_model_params,
+            preserve_descriptor_task=preserve_descriptor_task,
+        )
+    if not multitask:
+        return targets[DEFAULT_TASK_KEY], rules
+    shared = {k: deepcopy(v) for k, v in model_config.items() if k != "model_dict"}
+    return {**shared, "model_dict": targets}, rules
 
 
 def _format_config_value(value: Any) -> str:
+    if value is _MISSING:
+        return "(missing)"
     text = repr(value)
     if len(text) > _MAX_CONFIG_VALUE_LENGTH:
         text = text[: _MAX_CONFIG_VALUE_LENGTH - 3] + "..."
@@ -155,34 +177,26 @@ def _iter_descriptor_config_differences(
     *,
     ignored_keys: frozenset[str],
     indices: list[int] | None,
-) -> list[tuple[str, Any, Any]]:
-    differences: list[tuple[str, Any, Any]] = []
+) -> Iterator[tuple[str, Any, Any]]:
     if isinstance(input_config, Mapping) and isinstance(pretrained_config, Mapping):
-        keys = sorted(set(input_config) | set(pretrained_config))
-        for key in keys:
+        for key in sorted(input_config.keys() | pretrained_config.keys()):
             if key in ignored_keys:
                 continue
-            key_path = f"{prefix}.{key}" if prefix else str(key)
+            path = f"{prefix}.{key}" if prefix else str(key)
             if key == "exclude_types":
                 target = _excluded_pairs(input_config.get(key))
                 source = _excluded_pairs(pretrained_config.get(key), indices)
                 if target != source:
-                    differences.append((key_path, target, source))
-            elif key not in input_config:
-                differences.append((key_path, _MISSING, pretrained_config[key]))
-            elif key not in pretrained_config:
-                differences.append((key_path, input_config[key], _MISSING))
+                    yield path, target, source
             else:
-                differences.extend(
-                    _iter_descriptor_config_differences(
-                        input_config[key],
-                        pretrained_config[key],
-                        key_path,
-                        ignored_keys=ignored_keys,
-                        indices=indices,
-                    )
+                yield from _iter_descriptor_config_differences(
+                    input_config.get(key, _MISSING),
+                    pretrained_config.get(key, _MISSING),
+                    path,
+                    ignored_keys=ignored_keys,
+                    indices=indices,
                 )
-        return differences
+        return
     if (
         isinstance(input_config, list)
         and isinstance(pretrained_config, list)
@@ -190,22 +204,19 @@ def _iter_descriptor_config_differences(
         and all(isinstance(value, Mapping) for value in input_config)
         and all(isinstance(value, Mapping) for value in pretrained_config)
     ):
-        for index, (input_item, pretrained_item) in enumerate(
+        for index, (target, source) in enumerate(
             zip(input_config, pretrained_config, strict=True)
         ):
-            differences.extend(
-                _iter_descriptor_config_differences(
-                    input_item,
-                    pretrained_item,
-                    f"{prefix}[{index}]",
-                    ignored_keys=ignored_keys,
-                    indices=indices,
-                )
+            yield from _iter_descriptor_config_differences(
+                target,
+                source,
+                f"{prefix}[{index}]",
+                ignored_keys=ignored_keys,
+                indices=indices,
             )
-        return differences
+        return
     if input_config != pretrained_config:
-        return [(prefix, input_config, pretrained_config)]
-    return differences
+        yield prefix, input_config, pretrained_config
 
 
 def _descriptor_config_differences(
@@ -226,11 +237,13 @@ def _descriptor_config_differences(
         # A partial descriptor can be replaced by --use-pretrain-script.
         # Compare both raw definitions when either lacks a variant tag.
         target, source = input_descriptor, pretrained_descriptor
-    return _iter_descriptor_config_differences(
-        target,
-        source,
-        ignored_keys=ignored_keys,
-        indices=indices,
+    return list(
+        _iter_descriptor_config_differences(
+            target,
+            source,
+            ignored_keys=ignored_keys,
+            indices=indices,
+        )
     )
 
 
@@ -242,16 +255,8 @@ def _format_descriptor_differences(
     lines = []
     shown = differences[:_MAX_DESCRIPTOR_CONFIG_DIFFS]
     for key, input_value, pretrained_value in shown:
-        input_text = (
-            "(missing)"
-            if input_value is _MISSING
-            else _format_config_value(input_value)
-        )
-        pretrained_text = (
-            "(missing)"
-            if pretrained_value is _MISSING
-            else _format_config_value(pretrained_value)
-        )
+        input_text = _format_config_value(input_value)
+        pretrained_text = _format_config_value(pretrained_value)
         if overwrite:
             lines.append(f"  {key}: {input_text} -> {pretrained_text}")
         else:
@@ -265,7 +270,7 @@ def _format_descriptor_differences(
 def warn_descriptor_config_differences(
     input_descriptor: Mapping[str, Any],
     pretrained_descriptor: Mapping[str, Any],
-    model_branch: str = "Default",
+    model_branch: str = DEFAULT_TASK_KEY,
 ) -> None:
     """Warn when ``--use-pretrain-script`` overwrites descriptor config."""
     # A partial override has no defaults of its own. Only explicit fields
@@ -284,23 +289,23 @@ def warn_descriptor_config_differences(
     if not differences:
         return
     log.warning(
-        "Descriptor configuration in input.json differs from pretrained model "
-        f"(branch '{model_branch}'). The following settings will be overwritten:\n"
-        + _format_descriptor_differences(differences, overwrite=True)
+        "Pretrained branch %r will override the following descriptor settings.\n%s",
+        model_branch,
+        _format_descriptor_differences(differences, overwrite=True),
     )
 
 
 def warn_configuration_mismatch_during_finetune(
     input_descriptor: Mapping[str, Any],
     pretrained_descriptor: Mapping[str, Any],
-    model_branch: str = "Default",
+    model_branch: str = DEFAULT_TASK_KEY,
     *,
     indices: list[int] | None = None,
     inherited: bool = False,
     path: str = "descriptor",
 ) -> None:
     """Warn about descriptor changes that may affect pretrained weight reuse."""
-    ignored_keys = _IGNORED_DESCRIPTOR_KEYS | _RUNTIME_DESCRIPTOR_KEYS
+    ignored_keys = _IGNORED_DESCRIPTOR_KEYS | {"seed"}
     if inherited:
         ignored_keys |= {"exclude_types"}
     differences = _descriptor_config_differences(
@@ -314,10 +319,10 @@ def warn_configuration_mismatch_during_finetune(
     if path != "descriptor":
         differences = [(f"{path}.{key}", a, b) for key, a, b in differences]
     log.warning(
-        "Descriptor configuration mismatch detected between input.json and "
-        f"pretrained model (branch '{model_branch}'). Loading may reinitialize, "
-        "skip or reject incompatible descriptor parameters.\n"
-        + _format_descriptor_differences(differences, overwrite=False)
+        "These descriptor settings differ from pretrained branch %r. "
+        "Incompatible weights may be skipped, reinitialized or rejected.\n%s",
+        model_branch,
+        _format_descriptor_differences(differences, overwrite=False),
     )
 
 
@@ -353,15 +358,6 @@ def _validate_native_spin_finetune(
     return False
 
 
-def learned_parts(model: torch.nn.Module) -> dict[str, DPAtomicModel]:
-    """Index learned atomic models by their state dictionary prefixes."""
-    return {
-        f"{name}.": part
-        for name, part in model.named_modules()
-        if isinstance(part, DPAtomicModel)
-    }
-
-
 def _learned_models(model: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
     """Index descriptor-bearing models by their configuration path."""
     if model.get("type") == "linear_ener":
@@ -384,11 +380,7 @@ def _learned_model_config(
 def _inherit_default_chg_spin(
     target: dict[str, Any], pretrained: Mapping[str, Any]
 ) -> None:
-    """Take the pretrained default charge/spin condition unless the target sets one.
-
-    Only a target descriptor with the charge/spin embedding takes it; every
-    descriptor with ``add_chg_spin_ebd`` also accepts ``default_chg_spin``.
-    """
+    """Inherit a missing default only when the target embeds charge and spin."""
     target_learned = _learned_model_config(target)
     source_learned = _learned_model_config(pretrained)
     if target_learned is None or source_learned is None:
@@ -411,57 +403,21 @@ def _inherit_native_spin_fitting_widths(
     source_learned = _learned_model_config(pretrained)
     if target_learned is None or source_learned is None:
         return
-    descriptor_schema = descrpt_args_plugin.get_argument("dpa4c")
-    fitting_schema = fitting_args_plugin.get_argument("dpa4_ener")
-    descriptor_types = {descriptor_schema.name, *descriptor_schema.alias}
-    glu_types = {fitting_schema.name, *fitting_schema.alias}
-    fitting = target_learned.get("fitting_net", {})
-    source_fitting = source_learned.get("fitting_net", {})
-    if (
-        target_learned["descriptor"].get("type") not in descriptor_types
-        or source_learned["descriptor"].get("type") not in descriptor_types
-        or fitting.get("type") not in glu_types
-        or source_fitting.get("type") not in glu_types
-    ):
+    target_widths = resolve_fitting_widths(dict(target_learned), resolve_auto=False)
+    if target_widths is None or 0 not in target_widths:
         return
-    neuron = fitting_schema.normalize_value(fitting).get("neuron")
-    target_widths = [0] if neuron is None else list(neuron)
-    if 0 not in target_widths:
+    source_widths = resolve_fitting_widths(
+        {"type_map": pretrained["type_map"], **source_learned}
+    )
+    if source_widths is None:
         return
-    source_fitting = fitting_schema.normalize_value(source_fitting)
-    source_neuron = source_fitting.get("neuron")
-    source_widths = [0] if source_neuron is None else list(source_neuron)
     if len(target_widths) != len(source_widths):
         raise ValueError(
             "Automatic native-spin fitting widths require matching layer counts: "
             f"pretrained={len(source_widths)}, target={len(target_widths)}."
         )
-    if 0 in source_widths:
-        from deepmd.dpmodel.descriptor.dpa4c import (
-            DescrptDPA4C,
-        )
-        from deepmd.dpmodel.fitting.dpa4_ener import (
-            _resolve_auto_neuron,
-        )
-
-        descriptor_params = descriptor_schema.normalize_value(
-            source_learned["descriptor"]
-        )
-        descriptor_params.pop("type")
-        type_map = source_learned.get("type_map", pretrained["type_map"])
-        descriptor_params.update(ntypes=len(type_map), type_map=list(type_map))
-        descriptor = DescrptDPA4C(**descriptor_params)
-        source_widths = _resolve_auto_neuron(
-            source_widths,
-            dim_descrpt=descriptor.get_dim_out(),
-            numb_fparam=source_fitting.get("numb_fparam", 0),
-            numb_aparam=source_fitting.get("numb_aparam", 0),
-            dim_case_embd=source_fitting.get("dim_case_embd", 0),
-            case_film_embd=source_fitting.get("case_film_embd", False),
-            use_aparam_as_mask=source_fitting.get("use_aparam_as_mask", False),
-        )
-    for alias in fitting_schema.sub_fields["neuron"].alias:
-        fitting.pop(alias, None)
+    fitting = target_learned["fitting_net"]
+    fitting.pop(NEURON_ALIAS, None)
     fitting["neuron"] = [
         source_width if target_width == 0 else target_width
         for source_width, target_width in zip(source_widths, target_widths, strict=True)
@@ -479,7 +435,7 @@ class FinetuneRuleItem:
 
     source_types: list[str]
     type_map: list[str]
-    model_branch: str = "Default"
+    model_branch: str = DEFAULT_TASK_KEY
     random_fitting: bool = False
     resuming: bool = False
     convert_to_native_spin: bool = False
@@ -527,71 +483,105 @@ class FinetuneRuleItem:
             return None
         if old == self.source_types and new == self.type_map:
             return self.indices
-        return get_index_between_two_maps(old, new)[0]
+        return type_indices(old, new)
 
 
-def _inherit_network(
+def _inherit_element_slots(
+    source: dict[str, Any],
+    target: dict[str, Any],
+    source_types: list[str],
+) -> None:
+    """Keep the pretrained slot order when all source elements own increments."""
+    bank = target.get("moe")
+    if (
+        source.get("moe") is None
+        or bank is None
+        or bank.get("element", True) is not True
+    ):
+        return
+    elements = element_names(source["moe"].get("element", True), source_types)
+    if elements:
+        bank["element"] = elements
+
+
+def project_network(
     region: str,
     network: dict[str, Any],
-    target: dict[str, Any],
-    rule: FinetuneRuleItem,
+    overrides: dict[str, Any],
+    source_types: list[str],
+    target_types: list[str],
+    indices: list[int] | None,
+    *,
+    use_pretrain_script: bool = False,
 ) -> dict[str, Any]:
-    """Apply the target task's type map and overrides to a copy of a network."""
+    """Project an owned source network into target order and apply explicit fields.
+
+    The training script inherits the source architecture and admits only
+    task-specific overrides. Adaptation selects its own fitting options.
+    Explicit values, including empty exclusions, use target indices. Each
+    hybrid child has independent exclusions and expert slots.
+    """
     if network.get("type") == "hybrid":
-        children = target.get("list", ())
+        children = overrides.get("list", ())
         for index, child in enumerate(network["list"]):
-            options = children[index] if index < len(children) else {}
-            _inherit_network(region, child, options, rule)
+            project_network(
+                region,
+                child,
+                children[index] if index < len(children) else {},
+                source_types,
+                target_types,
+                indices,
+                use_pretrain_script=use_pretrain_script,
+            )
         return network
 
-    # A new task keeps its own fitting configuration but can still share
-    # the pretrained element banks. Their slots follow the source weights.
-    fresh = region == "fitting_net" and rule.random_fitting
-    moe = network.get("moe")
-    bank = target.get("moe") if fresh else moe
-    indices = rule.indices
-    if indices is not None and moe is not None and bank is not None:
-        if bank.get("element", True) is True:
-            elements = element_names(moe.get("element", True), rule.source_types)
-            if elements:
-                bank["element"] = elements
-    if fresh:
-        return target
-
-    if "trainable" in network or "trainable" in target:
-        network["trainable"] = target.get("trainable", True)
-    if region == "descriptor" and target.get("default_chg_spin") is not None:
-        network["default_chg_spin"] = target["default_chg_spin"]
-
-    if moe is None and target.get("moe") is not None:
-        network["moe"] = target["moe"]
-
-    # Explicit exclusions, including an empty list, use target indices.
-    # Only inherited indices refer to the type map of the pretrained model.
-    if "exclude_types" in target:
-        network["exclude_types"] = target["exclude_types"]
-    elif indices is not None and network.get("exclude_types"):
-        excluded = network["exclude_types"]
-        if region == "descriptor":
+    if use_pretrain_script:
+        overrides = _network_overrides(region, network, overrides)
+    if indices is not None and "moe" not in overrides:
+        _inherit_element_slots(network, network, source_types)
+    if indices is not None and "exclude_types" not in overrides:
+        excluded = network.get("exclude_types")
+        if excluded and region == "descriptor":
             network["exclude_types"] = [
                 list(pair) for pair in map_pair_exclude_types(excluded, indices)
             ]
-        else:
+        elif excluded:
             network["exclude_types"] = map_atom_exclude_types(excluded, indices)
 
+    source_energies = network.get("atom_ener")
+    network.update(overrides)
     if region == "fitting_net":
-        if "atom_ener" in network or "atom_ener" in target:
+        if "atom_ener" in network:
             network["atom_ener"] = resolve_atom_ener(
-                network.get("atom_ener"), target, rule.type_map, indices
+                source_energies, overrides, target_types, indices
             )
         scale = network.get("scale")
-        if isinstance(scale, float):
-            scale = [scale] * len(rule.source_types)
-        if indices is not None and isinstance(scale, list) and scale:
-            network["scale"] = [
-                scale[i] if 0 <= i < len(scale) else 1.0 for i in indices
-            ]
+        if "scale" not in overrides and indices is not None:
+            if isinstance(scale, float):
+                scale = [scale] * len(source_types)
+            if isinstance(scale, list) and scale:
+                network["scale"] = [
+                    scale[i] if 0 <= i < len(scale) else 1.0 for i in indices
+                ]
     return network
+
+
+def _network_overrides(
+    region: str, source: dict[str, Any], target: dict[str, Any]
+) -> dict[str, Any]:
+    """Select explicit fields accepted when inheriting the pretrained script."""
+    overrides = {}
+    if "trainable" in source or "trainable" in target:
+        overrides["trainable"] = target.get("trainable", True)
+    if source.get("moe") is None and target.get("moe") is not None:
+        overrides["moe"] = target["moe"]
+    if "exclude_types" in target:
+        overrides["exclude_types"] = target["exclude_types"]
+    if region == "descriptor" and target.get("default_chg_spin") is not None:
+        overrides["default_chg_spin"] = target["default_chg_spin"]
+    if region == "fitting_net" and "atom_ener" in target:
+        overrides["atom_ener"] = target["atom_ener"]
+    return overrides
 
 
 def inherit_task(
@@ -617,6 +607,15 @@ def inherit_task(
         inherit_descriptor=change_model_params,
         preserve_descriptor_task=preserve_descriptor_task,
     )
+    if rule.has_new_type:
+        missing = [
+            name
+            for name, index in zip(rule.type_map, rule.indices, strict=True)
+            if index < 0
+        ]
+        log.warning(
+            "Task %r initializes parameters for unseen atom types %s.", task, missing
+        )
     if random_fitting:
         log.warning(
             "Task '%s' uses RANDOM fitting with the descriptor from branch '%s'. "
@@ -646,8 +645,20 @@ def _inherit_model(
                 "pretrained model definition."
             )
         overrides = target.get(region, {})
-        target[region] = _inherit_network(
-            region, deepcopy(network or {}), overrides, rule
+        if region == "fitting_net" and rule.random_fitting:
+            # A fresh task can still share the pretrained element banks.
+            if rule.indices is not None and network is not None:
+                _inherit_element_slots(network, overrides, rule.source_types)
+            target[region] = overrides
+            continue
+        target[region] = project_network(
+            region,
+            deepcopy(network),
+            overrides,
+            rule.source_types,
+            rule.type_map,
+            rule.indices,
+            use_pretrain_script=True,
         )
         if region == "descriptor" and overrides:
             warn_descriptor_config_differences(

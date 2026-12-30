@@ -17,6 +17,7 @@ from deepmd.dpmodel.model.native_spin_model import (
 from ....cases.models.dpa4 import (
     jitter_zero_arrays,
     native_spin_config,
+    nio_model_config,
 )
 
 
@@ -36,7 +37,6 @@ def test_spin_predictions_bias_and_reload() -> None:
     atype = np.array([[0, 0, 1, 0, 1, 1]], dtype=np.int64)
     spin = rng.normal(size=coord.shape)
     box = 8.0 * np.eye(3)[None]
-    predict = model.atomic_model._get_forward_wrapper_func()
     out = model(coord, atype, spin, box=box)
     assert out["energy"].shape == (1, 1)
     assert out["atom_energy"].shape == (1, 6, 1)
@@ -46,13 +46,23 @@ def test_spin_predictions_bias_and_reload() -> None:
     )
     doubled = model(coord, atype, 2.0 * spin, box=box)
     assert not np.allclose(out["energy"], doubled["energy"])
-    for moments, reference in ((spin, out), (2.0 * spin, doubled)):
-        actual = predict(coord, atype, box, spin=moments)
-        np.testing.assert_allclose(
-            actual["energy"], reference["atom_energy"], rtol=1e-12, atol=1e-12
-        )
-
     data = model.serialize()
+    shifts = np.array([0.7, -1.2])
+    for moments, reference in ((spin, out), (2.0 * spin, doubled)):
+        calibrated = BaseModel.deserialize(data)
+        initial = calibrated.get_out_bias().copy()
+        sample = {
+            "coord": coord,
+            "atype": atype,
+            "box": box,
+            "spin": moments,
+            "atom_energy": reference["atom_energy"] + shifts[atype, None],
+            "find_atom_energy": np.float32(1.0),
+        }
+        calibrated.change_out_bias([sample])
+        delta = calibrated.get_out_bias() - initial
+        np.testing.assert_allclose(delta[0, :, 0], shifts, rtol=1e-12, atol=1e-12)
+
     assert data["type"] == "native_spin"
     restored = BaseModel.deserialize(data)
     assert isinstance(restored, NativeSpinEnergyModel)
@@ -62,8 +72,7 @@ def test_spin_predictions_bias_and_reload() -> None:
 
 def test_spin_free_replica_shares_common_layers() -> None:
     base = _jittered_model(seed=3)
-    config = native_spin_config()
-    del config["spin"]
+    config = nio_model_config()
     # Native spin implies parity, which a spin-free replica sets explicitly.
     config["descriptor"]["parity"] = True
     replica = get_model(config)

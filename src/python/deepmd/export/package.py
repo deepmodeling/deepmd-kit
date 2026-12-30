@@ -14,6 +14,9 @@ from typing import (
 import torch
 
 from deepmd.execution.programs.archive import (
+    CHARGE_STATE_PROGRAM,
+    CHECKPOINT_PROGRAM,
+    COMM_PROGRAM,
     symbolic_shapes,
 )
 from deepmd.export.aoti import (
@@ -100,6 +103,32 @@ def _halo_schedule(program: torch.export.ExportedProgram) -> list[str]:
     ]
 
 
+def _tensor_signature(
+    slot: dict[str, Any] | None, *, single_frame: bool = False
+) -> tuple | None:
+    """Compare tensor slots without depending on a trace's symbol names."""
+    if slot is None:
+        return None
+    shape = [n if isinstance(n, int) else None for n in slot["shape"]]
+    # A separate exchange program serves one frame, with a dynamic atom count.
+    if single_frame and shape and shape[0] == 1:
+        shape[0] = None
+    return slot["device"], slot["dtype"], tuple(shape)
+
+
+def _inputs(lower: TracedLower) -> list[tuple]:
+    fields = lower.metadata["program_layout"]["inputs"]
+    return [(field["name"], _tensor_signature(field["tensor"])) for field in fields]
+
+
+def _outputs(lower: TracedLower, *, single_frame: bool = False) -> list[tuple]:
+    slots = lower.metadata["program_layout"]["outputs"]
+    return [
+        (name, _tensor_signature(slot, single_frame=single_frame))
+        for name, slot in zip(lower.metadata["output_keys"], slots, strict=True)
+    ]
+
+
 def _compile_checkpoint(
     destination: Path,
     prepared: PreparedModel,
@@ -109,10 +138,8 @@ def _compile_checkpoint(
     """Package activation recomputation only when it reduces the workspace."""
     checkpoint = trace_lower(prepared, checkpointed=True)
     if (
-        checkpoint.input_names != lower.input_names
-        or checkpoint.program.graph_signature.user_inputs
-        != lower.program.graph_signature.user_inputs
-        or checkpoint.metadata["output_keys"] != lower.metadata["output_keys"]
+        _inputs(checkpoint) != _inputs(lower)
+        or _outputs(checkpoint) != _outputs(lower)
         or _halo_schedule(checkpoint.program) != _halo_schedule(lower.program)
     ):
         raise RuntimeError(
@@ -151,24 +178,25 @@ def compile_programs(
     """Compile into the staging directory and return the nested program files."""
     from deepmd.execution.programs.compat import (
         aoti_graph_layout_guards,
+        configure_inductor,
     )
 
     snapshot = prepared.snapshot
     metadata, profile = lower.metadata, prepared.cuda_profile
     if profile is not None:
+        # The descriptor profile precedes program-specific compiler choices.
         metadata["freeze_profile"] = (
             profile.sample_atoms,
             profile.realize_opcount_threshold,
         )
         metadata["autotune_gemm"] = profile.autotune_gemm
 
-    options = compiler_options(prepared)
-    primary = lower_options(
-        prepared, options, charge_state=prepared.charge_state is not None
-    )
+    options = configure_inductor(aoti=True)
+    options.update(compiler_options(prepared))
+    primary = lower_options(prepared, options)
+    log.debug("Primary AOTInductor options: %s", primary)
     log.info(
-        "Compiling and optimizing the model for efficient inference on %s. "
-        "This typically takes several minutes.",
+        "Compiling the model for %s. This may take several minutes.",
         snapshot.target_device,
     )
     programs: dict[str, Path] = {}
@@ -178,29 +206,28 @@ def compile_programs(
         if len(prepared.checkpoint_units) > 1 and prepared.charge_state is None:
             checkpoint = _compile_checkpoint(destination, prepared, lower, primary)
             if checkpoint is not None:
-                programs["forward_lower_checkpointed.pt2"] = checkpoint
+                programs[CHECKPOINT_PROGRAM] = checkpoint
 
         if metadata["has_comm_artifact"]:
             comm = trace_lower(prepared, with_comm=True)
-            if comm.metadata["output_keys"] != metadata["output_keys"]:
+            if _outputs(comm, single_frame=True) != _outputs(lower, single_frame=True):
                 raise RuntimeError(
                     "The distributed lower changed the model output schema."
                 )
             metadata["comm_layout"] = comm.metadata["program_layout"]
             log.info(
-                "Compiling and optimizing the model for multi-rank inference on %s. "
-                "This may take several more minutes.",
+                "Compiling the MPI program for %s. This may take several more minutes.",
                 snapshot.target_device,
             )
-            path = destination.with_name("forward_lower_with_comm.pt2")
-            compile_lower_package(comm.program, str(path), options, device=device)
-            programs[path.name] = path
+            path = destination.with_name(COMM_PROGRAM)
+            compile_lower_package(comm.program, str(path), primary, device=device)
+            programs[COMM_PROGRAM] = path
 
     if prepared.charge_state is not None:
         log.info("Preparing charge-state updates for inference...")
         state = prepared.charge_state.export(snapshot.target_device)
         metadata["charge_state_layout"] = program_layout(state, ("charge_spin",))
-        path = destination.with_name("charge_state.pt2")
+        path = destination.with_name(CHARGE_STATE_PROGRAM)
         compile_lower_package(state, str(path), options, device=device)
-        programs[path.name] = path
+        programs[CHARGE_STATE_PROGRAM] = path
     return programs

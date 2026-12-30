@@ -45,6 +45,14 @@ def test_environment_rows(xp: ModuleType, width: int) -> None:
     np.testing.assert_array_equal(np.asarray(switch)[0, :2, :, 0], [[0.5, 0], [0.5, 0]])
 
 
+def test_short_half_precision_displacement() -> None:
+    """The distance is representable even though its square rounds to zero."""
+    coord = np.array([[[0, 0, 0], [1e-4, 0, 0]]], dtype=np.float16)
+    row, _, _ = EnvMat(6, 5)(coord, np.array([[0, 0]]), np.array([[[1]]]))
+    expected = np.array([1, 1, 0, 0]) / float(coord[0, 1, 0])
+    np.testing.assert_array_equal(row[0, 0, 0], expected.astype(np.float16))
+
+
 def test_virtual_center_with_zero_placeholder_scale() -> None:
     """Masking before division avoids hidden NaN values on empty centers."""
     xp = array_api_strict
@@ -65,3 +73,13 @@ def test_smooth_weight_endpoints() -> None:
     assert array_api_compat.array_namespace(weight) is xp
     assert weight.dtype == distance.dtype and weight.device == distance.device
     np.testing.assert_array_equal(np.asarray(weight), [1, 1, 1, 1, 1, 0.5, 0, 0])
+    near = np.array([5.988715], dtype=np.float32)
+    u = (near.astype(np.float64) - 0.5) / 5.5
+    expected = 1 - 10 * u**3 + 15 * u**4 - 6 * u**5
+    np.testing.assert_allclose(
+        compute_smooth_weight(near, 0.5, 6.0), expected, rtol=5e-7
+    )
+    outside = np.array([0.1, 0.2, 4.9, 5.0], dtype=np.float32)
+    np.testing.assert_array_equal(
+        compute_smooth_weight(outside, 0.2, 4.9), [1, 1, 0, 0]
+    )

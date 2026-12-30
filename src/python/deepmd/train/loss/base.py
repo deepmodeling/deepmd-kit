@@ -1,16 +1,25 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import math
 from abc import (
     ABC,
     abstractmethod,
 )
 from collections.abc import (
+    Iterable,
     Mapping,
+)
+from typing import (
+    Any,
+    Self,
 )
 
 import array_api_compat
 
 from deepmd.components import (
     PluginRegistry,
+)
+from deepmd.config.loss import (
+    check_loss_weight,
 )
 from deepmd.data.fields import (
     DataRequirementItem,
@@ -22,6 +31,21 @@ from deepmd.dpmodel.array_api import (
 from deepmd.evaluation.reduction import (
     Diagnostic,
 )
+
+
+def check_schedule(
+    starter_learning_rate: float, weights: Iterable[tuple[float, float]]
+) -> None:
+    """Validate both endpoints before interpolating a loss schedule."""
+    if not 0 < starter_learning_rate < math.inf:
+        raise ValueError("starter_learning_rate must be finite and positive.")
+    active = False
+    for start, limit in weights:
+        check_loss_weight(start)
+        check_loss_weight(limit)
+        active = active or start > 0 or limit > 0
+    if not active:
+        raise ValueError("A loss schedule requires at least one active term.")
 
 
 def prefactor(start: float, limit: float, ratio: float) -> float:
@@ -36,6 +60,20 @@ class Loss(ABC, PluginRegistry, registry="loss"):
     return diagnostic metrics alongside it.
     """
 
+    # None requests all model outputs and leaves the curvature method unset.
+    required_outputs: frozenset[str] | None = None
+    hessian_method: str | None = None
+    may_have_unused_parameters: bool = False
+
+    @classmethod
+    def from_config(cls, model: Any, start_lr: float, **params: Any) -> "Loss":
+        """Bind normalized objective settings to a model and reference rate.
+
+        Objectives that need model metadata or a learning-rate schedule
+        supply those constructor arguments here.
+        """
+        return cls(**params)
+
     @abstractmethod
     def __call__(
         self,
@@ -46,6 +84,10 @@ class Loss(ABC, PluginRegistry, registry="loss"):
         mae: bool = False,
     ) -> tuple[Array, dict[str, Array]]:
         """Compute the scalar objective and training diagnostics.
+
+        For spin models, ``model_dict["spin"]`` carries the input condition.
+        The predicted magnetic force and its site mask are ``force_mag`` and
+        ``mask_mag``, respectively.
 
         Returns
         -------
@@ -61,26 +103,12 @@ class Loss(ABC, PluginRegistry, registry="loss"):
         """Declare the default display columns, their labels and sampling units."""
 
     @property
-    def training_metric_names(self) -> tuple[str, ...]:
-        """Return the configured display columns without evaluating a batch."""
-        return tuple(self.training_metrics)
-
-    @property
-    def metric_labels(self) -> Mapping[str, tuple[str, ...]]:
-        """Return optional label dependencies for training-step averages."""
-        return {
-            name: metric.labels
-            for name, metric in self.training_metrics.items()
-            if metric.labels
-        }
-
-    @property
     @abstractmethod
     def label_requirement(self) -> list[DataRequirementItem]:
         """Return data label requirements needed for this loss calculation."""
 
     def frame_transform(
-        self, type_map: list[str], stream: str = "default"
+        self, type_map: list[str], stream: str = "default", *, validation: bool = False
     ) -> SampledFrameTransform | None:
         """Return a per-frame data transform this objective needs, or None.
 
@@ -90,14 +118,13 @@ class Loss(ABC, PluginRegistry, registry="loss"):
         Parameters
         ----------
         type_map : list[str]
-            Element names of the model, which a transform needs in order to map
-            elements onto types.
+            Element names in model type order.
         stream : str
-            Which dataset the transform is for. An objective whose randomness
-            must not be shared between datasets derives its draw sequence from
-            this, so the caller passes something stable and distinct per
-            dataset. The trainer uses ``<task>/training`` and
-            ``<task>/validation``.
+            Stable identifier for the dataset's random stream. The trainer
+            uses ``<task>/training`` and ``<task>/validation``.
+        validation : bool
+            Whether to bind the transform for validation. A transform may
+            use a fixed probe per frame on this split.
         """
         return None
 
@@ -119,3 +146,13 @@ class Loss(ABC, PluginRegistry, registry="loss"):
             loss,
             xp.full_like(loss, xp.nan),
         )
+
+
+class ScheduledLoss(Loss):
+    """An objective with term weights scheduled by the learning rate."""
+
+    @classmethod
+    def from_config(cls, model: Any, start_lr: float, **params: Any) -> Self:
+        """Use the training schedule's reference rate for weight interpolation."""
+        params["starter_learning_rate"] = start_lr
+        return cls(**params)

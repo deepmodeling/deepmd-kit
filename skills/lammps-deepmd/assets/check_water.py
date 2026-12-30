@@ -61,17 +61,22 @@ def main() -> None:
     pair_virial = np.array(pressure) * volume / 1.6021765e6
     # The pair style transposes the DeePMD virial into LAMMPS tensor order.
     expected_virial = virial[0, [0, 4, 8, 3, 6, 7]]
-    for name, actual, expected, atol in (
-        ("energy (eV)", pe, energy.item(), 1e-4),
-        ("force (eV/Å)", atoms[:, 5:], forces[0], 1e-5),
-        ("virial (eV)", pair_virial, expected_virial, 1e-4),
+    for name, unit, actual, expected, atol in (
+        ("energy", "eV", pe, energy.item(), 1e-4),
+        ("force", "eV/Å", atoms[:, 5:], forces[0], 1e-5),
+        ("virial", "eV", pair_virial, expected_virial, 1e-4),
     ):
         if not np.all(np.isfinite(actual)) or not np.all(np.isfinite(expected)):
             raise ValueError(f"Nonfinite {name} in LAMMPS or Python results")
         delta = np.abs(actual - expected)
-        index = np.unravel_index(np.argmax(delta), np.shape(delta))
-        location = f" at {tuple(map(int, index))}" if index else ""
-        sys.stdout.write(f"{name} max absolute error {np.max(delta):.6g}{location}\n")
+        location = ""
+        if name == "force":
+            atom, axis = np.unravel_index(delta.argmax(), delta.shape)
+            location = f" at atom ID {int(atoms[atom, 0])}, {'xyz'[axis]}"
+        elif name == "virial":
+            component = ("xx", "yy", "zz", "xy", "xz", "yz")[delta.argmax()]
+            location = f" in {component}"
+        sys.stdout.write(f"Largest {name} error{location}: {delta.max():.6g} {unit}\n")
         np.testing.assert_allclose(actual, expected, rtol=0, atol=atol, equal_nan=False)
 
 

@@ -1,7 +1,8 @@
 {
   "name": "deepmd-kit",
   "version": "0.0.0",
-  "description": "DeePMD-kit: A deep learning package for many-body potential energy representation and molecular dynamics",
+  "private": true,
+  "description": "Node.js bindings for evaluating frozen Deep Potential models with the DeePMD-kit C library.",
   "main": "index.js",
   "files": [
     "index.js",
@@ -9,7 +10,6 @@
     "deepmdJAVASCRIPT_wrap.cxx"
   ],
   "scripts": {
-    "prepublishOnly": "python prepublish.py",
     "install": "node-gyp rebuild"
   },
   "repository": {
@@ -21,13 +21,10 @@
     "deepmd"
   ],
   "author": "DeepModeling",
-  "license": "LGPL-3.0",
+  "license": "LGPL-3.0-or-later",
   "gypfile": true,
   "bugs": {
     "url": "https://github.com/deepmodeling/deepmd-kit/issues"
   },
-  "homepage": "https://github.com/deepmodeling/deepmd-kit#readme",
-  "devDependencies": {
-    "node-gyp": "^9.3.1"
-  }
+  "homepage": "https://github.com/deepmodeling/deepmd-kit#readme"
 }

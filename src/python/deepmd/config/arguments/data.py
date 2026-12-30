@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """System selection, grouping and batch sizes for training and validation."""
 
-import warnings
-from collections.abc import (
-    Callable,
-)
 from typing import (
     Any,
 )
@@ -18,25 +14,7 @@ from deepmd.data.config import (
 )
 
 
-def deprecate_argument_extra_check(key: str) -> Callable[[dict], bool]:
-    """Generate an extra check to deprecate an argument in sub fields.
-
-    Parameters
-    ----------
-    key : str
-        The name of the deprecated argument.
-    """
-
-    def deprecate_something(data: dict | None) -> bool:
-        if data is not None and key in data:
-            warnings.warn(f"{key} has been removed and takes no effect.", FutureWarning)
-            data.pop(key)
-        return True
-
-    return deprecate_something
-
-
-def _system_fields(auto_prob_note: str, sys_probs: str) -> list[Argument]:
+def _system_fields() -> list[Argument]:
     systems = (
         "One data path or a list of paths. Each path may name a system, an "
         "LMDB dataset or a parent directory. Directories are searched recursively "
@@ -46,24 +24,42 @@ def _system_fields(auto_prob_note: str, sys_probs: str) -> list[Argument]:
     batch_size = (
         "Frames per batch on each rank. Use an integer for every system or "
         "a list of integers in the order of the expanded ``systems`` paths. "
-        "String values set an atom budget per batch.\n\n"
+        "Use one of these strings to control how frames are grouped.\n\n"
         "- ``auto:N`` selects the smallest batch with at least N atoms. "
         "``auto`` uses 32.\n"
         "- ``max:N`` selects the largest batch with at most N atoms. A frame "
         "larger than N forms its own batch.\n"
         "- ``filter:N`` applies the same upper bound and drops oversized systems "
         "or individual oversized LMDB frames.\n"
-        "- ``mix:N`` combines LMDB frames of different sizes. The budget counts "
+        "- ``mixed:N`` draws N NumPy or HDF5 frames. Each frame draws its own "
+        "system, so a system can appear more than once. For N above 1, all "
+        "systems with positive probability must have the same boundary conditions.\n"
+        "- ``mix:N`` combines LMDB frames of different sizes. The atom budget counts "
         "real atoms for concatenated frames and includes padding for rectangular "
         "batches. A frame larger than N forms its own batch."
     )
     doc_auto_prob_style = (
-        "Within-group sampling. ``prob_uniform`` gives each retained system "
+        "Choose a system for each batch, or for each frame with ``mixed:N``. "
+        "``prob_uniform`` gives each retained system "
         "the same long-run share of sampled frames, accounting for different "
-        "batch sizes. ``prob_sys_size`` samples in proportion to batch counts. "
+        "batch sizes. ``prob_sys_size`` samples NumPy or HDF5 systems in proportion "
+        "to batch counts. Within an LMDB dataset, it uses retained frame counts. "
         "To assign a weight to each range of system indices, use "
         "``prob_sys_size;start:end:weight;...``. The end index is exclusive. "
-        "Systems within a range share its weight in proportion to batch counts."
+        "For NumPy or HDF5, number systems in expanded order after ``filter:N`` "
+        "and divide each range's weight in proportion to batch counts. For a "
+        "single LMDB dataset, use the original system indices. Empty ranges "
+        "are dropped and the remaining weights are normalized. "
+        "If the group expands to multiple sources including LMDB, use only "
+        "``prob_sys_size`` or ``prob_uniform``."
+    )
+    sys_probs = (
+        "Specify one probability per retained NumPy or HDF5 system in expanded "
+        "order after ``filter:N``. Probabilities apply per batch or, with ``mixed:N``, "
+        "per frame. Negative entries share the remainder in proportion to batch "
+        "counts. For groups containing LMDB, omit ``sys_probs`` and "
+        "use ``auto_prob``. To weight sources separately during training, put "
+        "them in separate ``training_data`` groups and set each group's ``prob``."
     )
     return [
         Argument("systems", [list[str], str], optional=False, default=".", doc=systems),
@@ -86,7 +82,7 @@ def _system_fields(auto_prob_note: str, sys_probs: str) -> list[Argument]:
             str,
             optional=True,
             default="prob_sys_size",
-            doc=doc_auto_prob_style + auto_prob_note,
+            doc=doc_auto_prob_style,
             alias=["auto_prob_style"],
         ),
         Argument(
@@ -101,30 +97,15 @@ def _system_fields(auto_prob_note: str, sys_probs: str) -> list[Argument]:
 
 
 def training_data_args() -> Argument:
-    doc_sys_probs = (
-        "A list of float if specified. Should be of the same length as `systems`, "
-        "specifying the probability of each system. A group expanding to multiple "
-        "sources including LMDB must omit this option; use separate training_data "
-        "groups with prob to assign source probabilities."
-    )
     doc_min_pair_dist = (
-        "Minimum pairwise atomic distance threshold in Å. "
-        "Frames containing any atom pair closer than this distance are excluded "
-        "from loss computation, as DFT labels for near-collision configurations "
-        "are often unreliable. Set to 0 to disable (default). "
-        "If filtering removes every frame in a batch, the affected rank draws the next batch. "
-        "Note: enabling this adds a geometric check per frame on the CPU side "
-        "of the data pipeline, which may slow down training for large systems. "
-        "To avoid the overhead, consider pre-cleaning the dataset instead."
+        "Exclude frames with atom pairs closer than this distance in Å from "
+        "training and data statistics. Validation is unaffected. Zero disables "
+        "filtering. If no frames remain in a training batch, the affected "
+        "process draws another batch. For large systems, filtering the data "
+        "in advance avoids checking every frame during training."
     )
-
     args = [
-        *_system_fields(
-            " When a group expands to multiple sources including LMDB, only "
-            "prob_sys_size and prob_uniform are supported. Use separate groups to configure "
-            "individual LMDB system probabilities.",
-            doc_sys_probs,
-        ),
+        *_system_fields(),
         Argument(
             "min_pair_dist",
             float,
@@ -149,46 +130,33 @@ def training_data_args() -> Argument:
     doc_training_data = (
         "Training data configured as one dictionary or a nonempty list of group "
         "dictionaries. Each group has its own systems, batch_size and within-group "
-        "sampling rules; prob optionally controls the group's total probability."
+        "sampling rules. Set ``prob`` to control the group's total probability."
     )
     return Argument(
         "training_data",
         [dict, list[dict]],
-        optional=True,
+        optional=False,
         sub_fields=args,
         sub_variants=[],
         doc=doc_training_data,
-        extra_check=deprecate_argument_extra_check("set_prefix"),
     )
 
 
 def validation_data_args() -> Argument:
-    doc_sys_probs = (
-        "A list of float if specified. Should be of the same length as `systems`, "
-        "specifying the probability of each system. Must be omitted when the "
-        "validation data expands to multiple sources including LMDB."
-    )
-    doc_numb_btch = "An integer that specifies the number of batches to be sampled for each validation period."
-
     args = [
-        *_system_fields(
-            " Only prob_sys_size and prob_uniform are supported when systems expands to "
-            "multiple sources including LMDB.",
-            doc_sys_probs,
-        ),
+        *_system_fields(),
         Argument(
             "numb_btch",
             int,
             optional=True,
             default=1,
-            doc=doc_numb_btch,
+            doc="Batches sampled per validation.",
             alias=[
                 "numb_batch",
             ],
         ),
     ]
 
-    doc_validation_data = "Configurations of validation data. Similar to that of training data, except that a `numb_btch` argument may be configured"
     return Argument(
         "validation_data",
         dict,
@@ -196,8 +164,8 @@ def validation_data_args() -> Argument:
         default=None,
         sub_fields=args,
         sub_variants=[],
-        doc=doc_validation_data,
-        extra_check=deprecate_argument_extra_check("set_prefix"),
+        doc="Use one validation data group. Set ``numb_btch`` to control how many "
+        "batches are sampled per validation.",
     )
 
 
@@ -205,13 +173,20 @@ def normalize_training_groups(
     training: dict[str, Any], schema: Argument, *, multi_task: bool, check: bool
 ) -> None:
     """Apply the training-data schema to each element of a group list."""
+    if not isinstance(training, dict):
+        return
     if multi_task:
-        tasks = training.get("data_dict", {}).values()
+        data_dict = training.get("data_dict")
+        if not isinstance(data_dict, dict):
+            return
+        tasks = data_dict.values()
         schema = schema.sub_fields["data_dict"]
     else:
         tasks = (training,)
     group_argument = schema.sub_fields["training_data"]
     for task in tasks:
+        if not isinstance(task, dict):
+            continue
         groups = task.get("training_data")
         if groups is None:
             continue

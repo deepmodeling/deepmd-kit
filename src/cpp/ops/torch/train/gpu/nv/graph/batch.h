@@ -6,7 +6,7 @@
 #include <limits>
 #include <optional>
 
-#include "train/gpu/nv/program.cuh"
+#include "graph.h"
 
 namespace deepmd::training {
 
@@ -63,27 +63,18 @@ struct Batch {
   }
 
   Index frame_count() const { return frames - (n - real) - (n != real); }
-  Index csr_size() const { return 4 * e + 2 * (n + 1); }
+  Index csr_size() const { return Csr<Index>::size(n, e); }
 
   Graph graph(const Tensor& csr) const {
     check_tensor(csr, device);
     TORCH_CHECK(csr.numel() == csr_size(), "Invalid CSR extent");
-    const Index* p = csr.const_data_ptr<Index>();
     return {
-        n,
-        e,
+        {n, e, csr.const_data_ptr<Index>()},
         frames,
         real,
-        p,
-        p + e,
         data[Type].const_data_ptr<Index>(),
         data[Frame].const_data_ptr<Index>(),
         data[Count].const_data_ptr<Index>(),
-        p + 2 * e,
-        p + 2 * e + n + 1,
-        p + 2 * e + 2 * (n + 1),
-        p + 3 * e + 2 * (n + 1),
-        data.size() == Size ? data[Mask].const_data_ptr<bool>() : nullptr,
         data[Charge].numel() ? data[Charge].const_data_ptr<float>() : nullptr};
   }
 
@@ -101,5 +92,20 @@ struct Batch {
         .narrow(0, 0, count);
   }
 };
+
+template <class T>
+const T* optional_data(const Optional& tensor,
+                       const Batch& batch,
+                       Index size,
+                       const char* name) {
+  if (!tensor) {
+    return nullptr;
+  }
+  TORCH_CHECK(tensor->device() == batch.device && tensor->is_contiguous(),
+              "Expected contiguous ", name, " on ", batch.device);
+  TORCH_CHECK(tensor->numel() == size, "Expected ", size, " elements in ", name,
+              ", got ", tensor->numel());
+  return tensor->const_data_ptr<T>();
+}
 
 }  // namespace deepmd::training

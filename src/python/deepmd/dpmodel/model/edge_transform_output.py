@@ -52,7 +52,9 @@ def reduce_atomic_outputs(
     node_capacity: int,
     mask: Array | None = None,
     n_local: Array | None = None,
+    graph_n_local: Array | None = None,
     scalar_sum: Callable[[Array, Array], Array] | None = None,
+    moment_rows: dict[str, Array] | None = None,
 ) -> dict[str, Array]:
     """Reduce only the participating owned nodes of each frame.
 
@@ -76,16 +78,26 @@ def reduce_atomic_outputs(
     mask
         Optional selection with shape (N,) to apply to raw fitting rows.
     n_local
-        Optional lengths of the owned prefixes with shape (nf,).
+        Explicit override for the owned prefix lengths with shape (nf,).
+    graph_n_local
+        Owned prefixes in the input graph. Only raw fitting rows need
+        this filter. An explicit mask selects raw rows even if fit_ret
+        also contains a mask.
     scalar_sum
         Optional segmented reduction of scalar rows with shape (N, 1).
         It consumes the frame counts directly and ignores trailing padding.
+    moment_rows
+        If supplied, collect each site's contribution to a strain-dependent
+        total for its first moment. Means include the inverse frame count.
     """
     result = dict(fit_ret)
-    fields = [field for field in fit_output_def.get_data().values() if field.reducible]
+    fields = [field for field in fit_output_def.values() if field.reducible]
     if not fields:
         return result
 
+    raw_rows = mask is not None or "mask" not in fit_ret
+    if n_local is None and raw_rows:
+        n_local = graph_n_local
     xp = array_api_compat.array_namespace(n_node)
     dtype = get_xp_precision(xp, RESERVED_PRECISION_DICT[GLOBAL_ENER_FLOAT_PRECISION])
     nf = n_node.shape[0]
@@ -95,7 +107,11 @@ def reduce_atomic_outputs(
         scalar_sum = None
     frame = None
     valid = None
-    if n_local is not None or scalar_sum is None:
+    if (
+        n_local is not None
+        or scalar_sum is None
+        or (moment_rows is not None and raw_rows)
+    ):
         frame = frame_id_from_n_node(n_node, n_total=node_capacity)
         valid = (
             node_validity_mask(n_node, node_capacity)
@@ -139,6 +155,13 @@ def reduce_atomic_outputs(
                 count = xp.clip(count, min=1.0)
             total = total / xp.reshape(count, (nf, *trailing))
         result[get_reduce_name(field.name)] = total
+        if moment_rows is not None and field.c_differentiable:
+            if field.intensive:
+                if frame is None:
+                    frame = frame_id_from_n_node(n_node, n_total=node_capacity)
+                weights = xp.take(count, frame, axis=0)
+                values = values / xp.reshape(weights, (node_capacity, *trailing))
+            moment_rows[field.name] = values
     return result
 
 
@@ -148,19 +171,18 @@ def fit_output_to_model_output_graph(
     graph: NeighborGraph,
     mask: Array | None = None,
     n_local: Array | None = None,
-) -> dict[str, Array]:
+) -> dict[str, Array | None]:
     """Return reference predictions with unavailable derivatives set to None."""
-    if n_local is None and (mask is not None or "mask" not in fit_ret):
-        n_local = graph.n_local
-    result = reduce_atomic_outputs(
+    result: dict[str, Array | None] = reduce_atomic_outputs(
         fit_ret,
         fit_output_def,
         graph.n_node,
         node_capacity=next(iter(fit_ret.values())).shape[0],
         mask=mask,
         n_local=n_local,
+        graph_n_local=graph.n_local,
     )
-    for field in ModelOutputDef(fit_output_def).get_data().values():
+    for field in ModelOutputDef(fit_output_def).values():
         if check_deriv(field):
             result[field.name] = None
     return result

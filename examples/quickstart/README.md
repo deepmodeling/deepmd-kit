@@ -1,93 +1,180 @@
 # Train and export a water potential
 
 Train DPA4C Nano for two steps on the CPU, repeat the second step from a
-checkpoint and check the same water configuration in Python and LAMMPS.
-This example checks the workflow. Use a larger training set and independent
-validation before running molecular dynamics.
+checkpoint and compare predictions before and after export. This example
+checks the workflow. Use a larger training set and independent validation
+before running molecular dynamics.
 
 ## Get the example
 
 With DeePMD-kit installed, start in a writable directory without a `water/`
 subdirectory. The example runs offline.
 
-```sh
+<!-- water-get -->
+
+```bash
 dp skills example water
 cd water
 ```
 
-For a source checkout, use a fresh copy of `examples/` as the working
-directory instead. Run all commands from the directory that contains
-`quickstart/`, `datasets/` and `deployment/`.
+<!-- /water-get -->
 
-## Train and resume
+Alternatively, use a writable copy of `examples/` from a source checkout.
+Keep the directory containing `quickstart/`, `datasets/` and `deployment/`
+as your working directory. If you have already trained the model there,
+skip to [Resume from step 1](#resume-from-step-1).
 
-The Nano presets use complete neighborhoods. They need no preliminary
-neighbor survey or special flag. Training still computes the input and
-output statistics needed by the model.
+## Train the potential
 
-`datasets/water/tiny/` contains the first two periodic frames of the
-repository's `examples/datasets/water/train/0/set.000` with coordinates
-wrapped into the cell. Each frame has 64 oxygen atoms (type 0) and 128
-hydrogen atoms (type 1), positions in Å, a total energy in eV and forces
-in eV/Å. There are no virial labels.
+The `dpa4c-nano-v20261111` preset uses single-precision weights and includes
+all neighbors within the cutoff. Training computes model statistics
+without a preliminary neighbor survey. On supported GPUs,
+`training.enable_amp` controls automatic mixed precision. It is off by
+default.
 
-```sh
+`datasets/water/tiny/` contains the first two periodic frames from
+`examples/datasets/water/train/0/set.000` with coordinates wrapped into
+the cell. Each frame has 64 oxygen atoms (type 0), 128 hydrogen atoms
+(type 1), positions and cell vectors in Å, a total energy in eV and
+forces in eV/Å. There are no virial labels.
+
+<!-- water-train -->
+
+```bash
 export DEVICE=cpu
 dp train quickstart/dpa4c.json
+```
+
+<!-- /water-train -->
+
+Each step uses one frame. Check for steps 1 and 2 in `lcurve.out` and
+the two checkpoints `model.ckpt-1.pt` and `model.ckpt-2.pt`. The resolved
+input is in `out.json`.
+
+## Resume from step 1
+
+This optional step repeats the second update. It replaces `model.ckpt-2.pt`
+and `out.json` and appends to `lcurve.out`. Save any files you want to
+compare first. Keep `DEVICE=cpu` in the same shell.
+
+<!-- water-restart -->
+
+```bash
 dp train quickstart/dpa4c.json --restart model.ckpt-1.pt
 ```
 
-The first training run writes `model.ckpt-1.pt` and `model.ckpt-2.pt`.
-The restart restores step 1 and repeats step 2, replacing `model.ckpt-2.pt`.
-Check that the last two rows of `lcurve.out` report step 2 with matching losses.
+<!-- /water-restart -->
+
+The step limit counts from the start of training. Check that the two
+rows for step 2 in `lcurve.out` report matching losses.
+
+## Check the checkpoint
+
+<!-- water-test -->
+
+```bash
+dp show model.ckpt-2.pt type-map
+dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
+```
+
+<!-- /water-test -->
+
+Check that the type map is `['O', 'H']` and the test reports one frame.
+The learning curve measures the batch before each update. The test uses
+the saved weights after step 2. For the first training frame on the CPU,
+expect the following approximate root mean square errors (RMSE).
+
+<!-- water-rmse -->
+
+| Quantity        | RMSE      |
+| --------------- | --------- |
+| Energy per atom | 0.29 eV   |
+| Force component | 0.89 eV/Å |
+
+<!-- /water-rmse -->
 
 ## Export and check the first frame
 
-Freezing a `.pt2` model requires a C++ compiler and can take several minutes.
+Keep `model.ckpt-2.pt` for further training. Freezing a CPU package
+requires a C++ compiler and can take several minutes.
 
-```sh
+<!-- water-freeze -->
+
+```bash
 dp freeze -c model.ckpt-2.pt -o model.pt2
 dp test -m model.pt2 -s datasets/water/tiny -n 1
 ```
 
-Expect an energy RMSE of about 0.29 eV per atom and a force RMSE of about
-0.89 eV/Å on this training frame.
+<!-- /water-freeze -->
 
-Compare the total energy, all force components and the nine virial components
-from the checkpoint and the exported model. The absolute tolerances below
-apply to this example with single-precision weights.
+Check the errors against the same table. To check the export itself,
+compare predictions directly. Run both Python blocks in the same session.
+
+<!-- water-predict -->
 
 ```python
 from pathlib import Path
 
 import numpy as np
+
 from deepmd.infer import DeepPot
 
-data = Path("datasets/water/tiny")
-coord = np.load(data / "set.000/coord.npy")[:1]
-box = np.load(data / "set.000/box.npy")[:1]
-types = np.loadtxt(data / "type.raw", dtype=int)
-with DeepPot("model.ckpt-2.pt") as checkpoint, DeepPot("model.pt2") as archive:
-    reference = checkpoint.eval(coord, box, types)
-    prediction = archive.eval(coord, box, types)
+system = Path("datasets/water/tiny")
+coord = np.load(system / "set.000/coord.npy")[:1].reshape(1, -1, 3)
+cell = np.load(system / "set.000/box.npy")[:1]
+atype = np.loadtxt(system / "type.raw", dtype=int)
+type_map = (system / "type_map.raw").read_text().split()
 
-tolerances = (1e-4, 1e-5, 1e-4)
-for actual, expected, atol in zip(prediction, reference, tolerances, strict=True):
-    np.testing.assert_allclose(actual, expected, rtol=0, atol=atol, equal_nan=False)
+with DeepPot("model.pt2") as model:
+    assert model.get_type_map() == type_map == ["O", "H"]
+    energy, force, virial = model.eval(coord, cell, atype)
 
-energy, force, virial = prediction
-print(energy.item(), force[0, 0], virial[0, 0])
+print(energy.shape, force.shape, virial.shape)
+print(energy[0, 0], force[0, 0], virial[0, 0])
 ```
 
-Expect a total energy near −29888.07 eV, a force on the first oxygen near
-`[0.09787, -0.07274, -0.01446]` eV/Å and a virial xx component near −71.12 eV.
+<!-- /water-predict -->
+
+The first line gives the shapes `(1, 1) (1, 192, 3) (1, 9)`.
+
+<!-- water-prediction -->
+
+For the CPU example, expect a total energy near −29888.07 eV, a force on
+the first oxygen near `[0.097875, -0.072738, -0.014458]` eV/Å and a virial
+xx component near −71.12 eV.
+
+<!-- /water-prediction -->
+
+Compare the total energy, all 576 force components and all nine virial
+components. The absolute tolerances for this single-precision model are
+in eV for energy and virial and in eV/Å for forces. Each line reports
+the largest absolute difference for one quantity.
+
+<!-- water-check -->
+
+```python
+with DeepPot("model.ckpt-2.pt") as model:
+    assert model.get_type_map() == type_map
+    reference = model.eval(coord, cell, atype)
+
+tolerances = {"energy": 1e-4, "force": 1e-5, "virial": 1e-4}
+for name, actual, expected in zip(
+    tolerances, (energy, force, virial), reference, strict=True
+):
+    np.testing.assert_allclose(
+        actual, expected, rtol=0, atol=tolerances[name], equal_nan=False, err_msg=name
+    )
+    print(name, np.max(np.abs(actual - expected)))
+```
+
+<!-- /water-check -->
 
 ## Check the same frame in LAMMPS
 
 With the DeePMD pair style available in LAMMPS, run a single energy and
 force evaluation without advancing the atoms.
 
-```sh
+```bash
 lmp -in deployment/lammps/in.lammps
 ```
 
@@ -96,15 +183,31 @@ The line `pair_coeff * * O H` maps LAMMPS types 1 and 2 to oxygen and
 hydrogen. With `units metal`, check that step 0 reports 192 atoms and
 `PotEng` agrees with the Python total energy in eV.
 
-## Compare model definitions
+For other clients, see the [C and C++ examples](../deployment/native/README.md)
+and [i-PI simulation](../deployment/ipi/README.md).
 
-Use a fresh copy of the example for each run. Keep the same water data and
-type order. Choose one of the following inputs.
+## Compare model inputs
 
-- `dp train quickstart/dpa4.5.json -o dpa4.5.out.json` selects DPA4.5 Nano.
-  Check for two steps in `dpa4.5.out` and the checkpoint
-  `dpa4.5/model.ckpt-2.pt`.
-- `dp train quickstart/dpa4c_explicit.json -o dpa4c_explicit.out.json` specifies
-  the DPA4C descriptor and energy fitting network without a preset.
-  Check that `dpa4c_explicit.out` reproduces the DPA4C Nano training losses.
-  The second checkpoint is `dpa4c_explicit/model.ckpt-2.pt`.
+Run each alternative once in the same directory. Each writes a separate
+resolved input, learning curve and checkpoint directory. Save previous
+results before repeating any run.
+
+<!-- water-compare -->
+
+```bash
+dp train quickstart/dpa4c_explicit.json -o dpa4c_explicit.out.json
+dp train quickstart/dpa4.5.json -o dpa4.5.out.json
+```
+
+<!-- /water-compare -->
+
+The explicit DPA4C input defines the descriptor and fitting network
+without a preset. Compare `model.type_map`, `model.descriptor` and
+`model.fitting_net` in `dpa4c_explicit.out.json` and `out.json`. They
+should agree. Compare losses in `dpa4c_explicit.out` and `lcurve.out`
+by step number, since the restart repeats step 2. The explicit run saves
+`dpa4c_explicit/model.ckpt-2.pt`.
+
+The `dpa4.5-nano-v20261111` preset uses the same frames and type order.
+Check for two steps in `dpa4.5.out` and the checkpoint
+`dpa4.5/model.ckpt-2.pt`.

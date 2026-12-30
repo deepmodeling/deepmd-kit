@@ -12,8 +12,6 @@ from typing import (
     Any,
 )
 
-import torch
-
 from deepmd.dpmodel.neighbor.graph import (
     PME_MESH,
     unflatten_topologies,
@@ -21,6 +19,9 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.execution.programs.archive import (
     place_program,
     symbolic_shapes,
+)
+from deepmd.execution.runtime import (
+    torch,
 )
 from deepmd.export.graph import (
     trace_graph,
@@ -94,24 +95,6 @@ def program_layout(
         "inputs": inputs,
         "outputs": [slot(node) for node in signature.user_outputs],
     }
-
-
-def _relax_shape_guards(graph_module: torch.nn.Module) -> None:
-    """Keep valid empty neighborhoods in the full graph's input domain.
-
-    Full-neighborhood builders supply guarded edge slots. Deferred
-    _assert_scalar guards can specialize these dynamic axes to the trace
-    sample. A constant condition preserves the FX structure needed by
-    the traced derivatives, including those in nested mesh branches.
-    """
-    graph = graph_module.graph
-    for node in list(graph.nodes):
-        if (
-            node.op == "call_function"
-            and node.target is torch.ops.aten._assert_scalar.default
-        ):
-            node.args = (True, node.args[1])
-    graph_module.recompile()
 
 
 class _MeshLower(torch.nn.Module):
@@ -211,11 +194,6 @@ def trace_lower(
             strict=False,
             prefer_deferred_runtime_asserts_over_guards=True,
         )
-
-    if not metadata["bounded_neighbors"]:
-        for module in program.graph_module.modules():
-            if isinstance(module, torch.fx.GraphModule):
-                _relax_shape_guards(module)
 
     # The signature includes the None constants omitted by the AOTI runtime.
     # Bind by position even when a nested FX graph generates argument names.

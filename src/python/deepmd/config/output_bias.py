@@ -10,6 +10,7 @@ from copy import (
 )
 from functools import (
     cache,
+    partial,
 )
 from pathlib import (
     Path,
@@ -19,6 +20,7 @@ from typing import (
 )
 
 from deepmd.dpmodel.elements.output_bias import (
+    CanonicalBias,
     canonical_bias,
 )
 
@@ -42,7 +44,9 @@ def bundled_preset_out_bias_tables() -> dict[str, dict[str, Any]]:
     return {name: entry["values"] for name, entry in database.items()}
 
 
-def load_preset_out_bias_table(spec: str) -> dict[str, Any]:
+def load_preset_out_bias_table(
+    spec: str, *, files: set[str] | None = None
+) -> dict[str, Any]:
     """Look up a preset table by its bundled name or read it from a JSON file.
 
     Parameters
@@ -51,6 +55,8 @@ def load_preset_out_bias_table(spec: str) -> dict[str, Any]:
         The name of a bundled table, or the path of a JSON file keyed by
         element name, relative to the working directory or absolute. A
         bundled name takes precedence.
+    files
+        Record the table's source file for output conflict checks.
 
     Returns
     -------
@@ -65,18 +71,23 @@ def load_preset_out_bias_table(spec: str) -> dict[str, Any]:
     """
     tables = bundled_preset_out_bias_tables()
     if spec in tables:
+        if files is not None:
+            files.add(str(BUNDLED_TABLES_FILE))
         return tables[spec]
     if not Path(spec).is_file():
         raise ValueError(
-            f"the preset_out_bias table {spec!r} is neither one of the bundled "
-            f"tables {sorted(tables)} nor an existing JSON file"
+            f"Unknown preset_out_bias table {spec!r}. Use a bundled table from "
+            f"{sorted(tables)} or a path to a JSON file."
         )
     with open(spec) as stream:
         table = json.load(stream)
+    if files is not None:
+        files.add(str(Path(spec).absolute()))
     if not isinstance(table, dict):
         raise ValueError(
-            f"the preset_out_bias table {spec!r} must be a JSON object keyed by "
-            f"element name, got {type(table).__name__}"
+            f"The preset_out_bias table {spec!r} must be a JSON object keyed by "
+            f"element name, got {type(table).__name__}. "
+            'For example, {"H": -1.1}.'
         )
     return table
 
@@ -92,35 +103,84 @@ def _resolve_tables(
     }
 
 
-def resolve_preset_out_bias_tables(model_config: dict[str, Any]) -> dict[str, Any]:
+def _restart_table(
+    reference: dict[str, Any],
+    preset: dict[str, Any] | None,
+    types: list[str] | None,
+) -> dict[str, Any]:
+    """Retain recorded values and check inline overrides in model order."""
+    if preset and types:
+        # A canonical table stores charge and spin conditions separately
+        # from its energy column. A path refers to the entire saved table.
+        overrides = {
+            key: spec
+            for key, spec in preset.items()
+            if not isinstance(spec, str) or key not in reference
+        }
+        if overrides and canonical_bias(reference | overrides, types) != canonical_bias(
+            reference, types
+        ):
+            raise ValueError(
+                "Restart preset_out_bias differs from the checkpoint's "
+                "isolated-atom reference values or conditions."
+            )
+    return deepcopy(reference)
+
+
+def resolve_preset_out_bias_tables(
+    model_config: dict[str, Any],
+    *,
+    recorded: dict[str, Any] | None = None,
+    files: set[str] | None = None,
+) -> dict[str, Any]:
     """Embed named or file-based tables throughout one model configuration.
 
     Each distinct table is read once. Task branches and composition terms
     own independent copies. A string naming a shared preset is resolved by
-    multi-task preprocessing, outside the output table itself.
+    multi-task preprocessing, outside the output table itself. Restart uses
+    the recorded values and isolated-atom conditions even if an external
+    table has changed. Explicit entries must describe the same reference.
     """
-    read = cache(load_preset_out_bias_table)
+    read = cache(partial(load_preset_out_bias_table, files=files))
 
-    def resolve(model: dict[str, Any]) -> dict[str, Any]:
+    def resolve(
+        model: dict[str, Any], saved: dict[str, Any], types: list[str] | None = None
+    ) -> dict[str, Any]:
+        types = model.get("type_map", saved.get("type_map", types))
         preset = model.get("preset_out_bias")
-        if isinstance(preset, dict) and any(
-            isinstance(spec, str) for spec in preset.values()
+        reference = saved.get("preset_out_bias")
+        if isinstance(reference, dict) and not any(
+            isinstance(value, str) for value in reference.values()
         ):
+            model = {
+                **model,
+                "preset_out_bias": _restart_table(reference, preset, types),
+            }
+        elif isinstance(preset, dict):
             model = {**model, "preset_out_bias": _resolve_tables(preset, read)}
         if "model_dict" in model:
-            branches = {key: resolve(task) for key, task in model["model_dict"].items()}
+            tasks = saved.get("model_dict", {})
+            branches = {
+                key: resolve(task, tasks.get(key, {}), types)
+                for key, task in model["model_dict"].items()
+            }
             model = {**model, "model_dict": branches}
         if "models" in model:
-            model = {**model, "models": [resolve(term) for term in model["models"]]}
+            terms = saved.get("models", ())
+            models = [
+                resolve(term, terms[i] if i < len(terms) else {}, types)
+                for i, term in enumerate(model["models"])
+            ]
+            model = {**model, "models": models}
         return model
 
-    return resolve(model_config)
+    return resolve(model_config, recorded or {})
 
 
 def normalize_preset_out_bias(
     preset_out_bias: dict[str, Any] | None,
     type_map: list[str],
-) -> dict[str, list[list | None]] | None:
+) -> CanonicalBias | None:
     """Resolve external table names and project their entries into model order."""
     if preset_out_bias is None:
         return None

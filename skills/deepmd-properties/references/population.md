@@ -21,7 +21,7 @@ np.save("molecule/set.000/atomic_population.npy", [
     [[4.4, 4.4], [0.3, 0.3], [0.3, 0.3]],
     [[4.3, 4.4], [0.4, 0.3], [0.3, 0.3]],
 ])
-config = json.loads(Path("property.json").read_text())
+config = json.loads(Path("base.json").read_text())
 config["model"]["fitting_net"] = {
     "type": "population", "neuron": [16, 16], "seed": 2,
 }
@@ -87,9 +87,11 @@ the total spin term. Keep at least one term active.
 | `pop_beta_total`  | Frame sum of β     |
 | `spin_total`      | Frame sum of α − β |
 
-`loss_func` supports `mae`, `smooth_mae` (default) and `rmse`. Atomic
-error sums are divided by the mean included atom count per frame.
-Total errors are combined across frames. These terms penalize deviations
-and leave exact electron counts and nonnegativity to be checked on the
-predictions. Report unweighted site errors with
-`"metric": ["mae", "rmse"]`.
+For `loss_func` set to `mae` or `smooth_mae` (default), each term sums
+component errors over the batch. For `rmse`, each term uses the number
+of observed components times their RMSE. Only the two atomic terms are
+divided by the mean number of included atoms per labeled frame.
+
+Set `"metric": ["mae", "rmse"]` to report unweighted site errors pooled
+over both population channels. Check electron counts and nonnegativity
+separately. The loss does not enforce exact conservation.

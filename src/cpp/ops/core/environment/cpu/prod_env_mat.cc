@@ -25,7 +25,7 @@ void produce_environment(T* em,
                          float rcut_smth,
                          const std::vector<int>& sec) {
   const int nnei = sec.back();
-  const int width = nnei * Components;
+  const int_64 width = int_64(nnei) * Components;
   const int_64 nrows = int_64(nframes) * nloc;
   assert(nrows == inlist.inum);
   if (nnei == 0) {
@@ -45,7 +45,7 @@ void produce_environment(T* em,
     T* deriv = em_deriv + output * width * 3;
     deepmd::environment::format_row(
         neighbors, positions, selection_type + frame * nall, center,
-        inlist.firstneigh[row], inlist.numneigh[row], rcut, sec);
+        inlist.firstneigh[row], inlist.numneigh[row], rcut, sec, inlist.mask);
     deepmd::environment::evaluate_row<Components>(
         values, deriv, rij + output * nnei * 3, positions, center, neighbors,
         sec, rcut_smth, rcut);
@@ -59,7 +59,7 @@ void produce_environment(T* em,
       continue;
     }
     const int_64 offset = int_64(t) * width;
-    for (int k = 0; k < width; ++k) {
+    for (int_64 k = 0; k < width; ++k) {
       values[k] = (values[k] - avg[offset + k]) / stddev[offset + k];
       for (int d = 0; d < 3; ++d) {
         deriv[3 * k + d] /= stddev[offset + k];
@@ -78,7 +78,7 @@ void deepmd::prod_env_mat_a_cpu(FPTYPE* em,
                                 const FPTYPE* coord,
                                 const int* type,
                                 const InputNlist& inlist,
-                                const int max_nbor_size,
+                                const int,
                                 const FPTYPE* avg,
                                 const FPTYPE* std,
                                 const int nloc,
@@ -101,7 +101,7 @@ void deepmd::prod_env_mat_r_cpu(FPTYPE* em,
                                 const FPTYPE* coord,
                                 const int* type,
                                 const InputNlist& inlist,
-                                const int max_nbor_size,
+                                const int,
                                 const FPTYPE* avg,
                                 const FPTYPE* std,
                                 const int nloc,

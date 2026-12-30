@@ -9,7 +9,11 @@ import numpy as np
 import pytest
 
 from ....cases.data import (
+    nio,
     water,
+)
+from ....cases.deployment.expected import (
+    read_expected_ref,
 )
 from .. import (
     constants,
@@ -19,14 +23,11 @@ from ..launch import (
 )
 from ..models import (
     MODEL_DIR,
-    read_expected_ref,
 )
 from ..pair import (
     CENTROID_ORDER,
 )
 from ..systems import (
-    ZBL_COORD,
-    ZBL_TYPES,
     write_lmp_data,
 )
 
@@ -58,7 +59,7 @@ def _check_reference(result: dict, stem: str, null_count: int = 0) -> None:
         result["forces"][:count], ref["expected_f"].reshape(-1, 3), atol=1e-8, rtol=0
     )
     np.testing.assert_allclose(
-        -result["virials"][:count] / constants.nktv2p,
+        result["virials"][:count],
         ref["expected_v"].reshape(-1, 9)[:, CENTROID_ORDER],
         atol=1e-8,
         rtol=0,
@@ -71,7 +72,7 @@ def _compare_domains(
     stem: str,
     *,
     args: list[str] | None = None,
-    virial_rtol: float = 1e-8,
+    virial_rtol: float | None = None,
 ) -> dict:
     """Run the same archive with and without cross-domain communication."""
     model = MODEL_DIR / f"deeppot_{stem}.pt2"
@@ -83,14 +84,19 @@ def _compare_domains(
             multi["forces"], single["forces"], atol=1e-4, rtol=1e-3
         )
         np.testing.assert_allclose(
-            multi["virials"], single["virials"], atol=5e-4, rtol=1e-3
+            multi["virials"], single["virials"], atol=5e-4 / constants.nktv2p, rtol=1e-3
         )
     else:
+        if virial_rtol is None:
+            virial_rtol = 0 if stem in ("dpa1_graph", "dpa2") else 1e-8
         rel, absolute = (1e-12, 1e-12) if stem == "dpa2" else (1e-8, 1e-10)
         assert multi["pe"] == pytest.approx(single["pe"], rel=rel, abs=absolute)
         np.testing.assert_allclose(multi["forces"], single["forces"], atol=1e-8, rtol=0)
         np.testing.assert_allclose(
-            multi["virials"], single["virials"], atol=1e-8, rtol=virial_rtol
+            multi["virials"],
+            single["virials"],
+            atol=1e-8 / constants.nktv2p,
+            rtol=virial_rtol,
         )
     return multi
 
@@ -99,26 +105,34 @@ def _compare_domains(
     "stem", ["dpa1_graph", "dpa2_graph", "dpa2", "dpa3_mpi_fp32", "dpa4_graph"]
 )
 def test_ghost_exchange(water_data: dict[str, Path], stem: str) -> None:
-    virial_rtol = 0 if stem in ("dpa1_graph", "dpa2") else 1e-8
-    result = _compare_domains(water_data["metal"], stem, virial_rtol=virial_rtol)
+    result = _compare_domains(water_data["metal"], stem)
     if stem == "dpa1_graph":
         _check_reference(result, stem)
 
 
-@pytest.mark.parametrize("descriptor", ["dpa1", "dpa3"])
-def test_pair_exclusion(
-    water_data: dict[str, Path], descriptor: str, request: pytest.FixtureRequest
+def test_dpa1_pair_exclusion(water_data: dict[str, Path]) -> None:
+    """Check the excluded graph against the independent periodic reference."""
+    stem = "dpa1_pairexcl_graph"
+    result = _compare_domains(water_data["metal"], stem, virial_rtol=0)
+    ref = read_expected_ref(MODEL_DIR / f"deeppot_{stem}.expected")["pbc"]
+    assert result["pe"] == pytest.approx(ref["energy"].item(), rel=0, abs=1e-8)
+    np.testing.assert_allclose(
+        result["forces"], ref["force"].reshape(-1, 3), atol=1e-8, rtol=0
+    )
+    np.testing.assert_allclose(
+        result["virials"].sum(axis=0),
+        ref["virial"].reshape(9)[list(CENTROID_ORDER)],
+        atol=1e-8,
+        rtol=0,
+    )
+
+
+def test_dpa3_pair_exclusion(
+    water_data: dict[str, Path], two_rank_result: dict
 ) -> None:
     """Excluding O-H pairs must change the distributed fixed-weight result."""
-    data = water_data["metal"]
-    if descriptor == "dpa1":
-        baseline = run_pair(data, MODEL_DIR / "deeppot_dpa1_pairexcl_none.pt2")
-        stem = "dpa1_pairexcl_graph"
-    else:
-        baseline = request.getfixturevalue("two_rank_result")
-        stem = "dpa3_pairexcl_mpi"
-    result = _compare_domains(data, stem, virial_rtol=0)
-    assert abs(result["pe"] - baseline["pe"]) > 1e-6
+    result = _compare_domains(water_data["metal"], "dpa3_pairexcl_mpi", virial_rtol=0)
+    assert abs(result["pe"] - two_rank_result["pe"]) > 1e-6
 
 
 @pytest.mark.parametrize("stem", ["dpa1_graph", "dpa2_graph", "dpa2_graph_aparam"])
@@ -132,7 +146,7 @@ def test_ghost_only_rank(
     write_lmp_data(box, water.COORD, water.TYPE_OH, data)
     if stem == "dpa1_graph":
         monkeypatch.setenv("AOTI_RUNTIME_CHECK_INPUTS", "1")
-        _compare_domains(data, stem, virial_rtol=0)
+        _compare_domains(data, stem)
     else:
         args = ["--nsteps", "5", "--neigh-every", "100"]
         if stem.endswith("_aparam"):
@@ -147,7 +161,7 @@ def test_empty_rank_rejection(tmp_path: Path, stem: str) -> None:
     box = water.BOX.copy()
     box[1] = 90
     if stem == "dpa4_zbl_graph":
-        write_lmp_data(box, ZBL_COORD, ZBL_TYPES, data)
+        write_lmp_data(box, nio.ZBL_COORDS[0], nio.ATYPES + 1, data)
     else:
         write_lmp_data(box, water.COORD, water.TYPE_OH, data)
     run_pair(
@@ -162,9 +176,9 @@ def test_empty_rank_rejection(tmp_path: Path, stem: str) -> None:
 def test_zbl_close_pair(tmp_path: Path) -> None:
     """The 0.9 Å Ni pair straddles the slab boundary inside the 1.65 Å clamp."""
     data = tmp_path / "nio.lmp"
-    positions = ZBL_COORD + np.array([5.3, 0.0, 0.0])
+    positions = nio.ZBL_COORDS[0] + np.array([5.3, 0.0, 0.0])
     assert positions[0, 0] < water.BOX[1] / 2 < positions[1, 0]
-    write_lmp_data(water.BOX, positions, ZBL_TYPES, data)
+    write_lmp_data(water.BOX, positions, nio.ATYPES + 1, data)
     _compare_domains(data, "dpa4_zbl_graph")
 
 
@@ -184,7 +198,7 @@ def test_missing_exchange_program(water_data: dict[str, Path]) -> None:
     run_pair(
         water_data["metal"],
         MODEL_DIR / "deeppot_dpa3.pt2",
-        diagnostic="use_loc_mapping=False",
+        diagnostic="This model has no multi-rank communication program.",
     )
 
 
@@ -223,9 +237,9 @@ def test_neighbor_rebuild(
         null_data if exchange else data, DPA3, args=[*trajectory, *options]
     )
     single = run_pair(data, DPA3, nprocs=1, args=trajectory)
-    for key in ("forces", "virials"):
+    for key, atol in (("forces", 1e-6), ("virials", 1e-6 / constants.nktv2p)):
         np.testing.assert_allclose(
-            multi[key][: len(water.COORD)], single[key], atol=1e-6, rtol=1e-6
+            multi[key][: len(water.COORD)], single[key], atol=atol, rtol=1e-6
         )
     assert multi["pe"] == pytest.approx(single["pe"], rel=1e-8, abs=1e-10)
     _check_atomic_rows(multi, 2 if exchange else 0)
@@ -246,8 +260,8 @@ def test_empty_partition(
     single = run_pair(data, DPA3, nprocs=1, args=args)
     monkeypatch.setenv("AOTI_RUNTIME_CHECK_INPUTS", "1")
     multi = run_pair(data, DPA3, args=args)
-    for key in ("forces", "virials"):
-        np.testing.assert_allclose(multi[key], single[key], atol=1e-6, rtol=1e-6)
+    for key, atol in (("forces", 1e-6), ("virials", 1e-6 / constants.nktv2p)):
+        np.testing.assert_allclose(multi[key], single[key], atol=atol, rtol=1e-6)
     assert multi["pe"] == pytest.approx(single["pe"], rel=1e-8, abs=1e-10)
 
 
@@ -269,6 +283,6 @@ def test_null_partition(tmp_path: Path, isolated: bool) -> None:
     multi = run_pair(data, DPA3, args=[*NULL_ARGS, *checks])
     single = run_pair(data, DPA3, nprocs=1, args=NULL_ARGS)
     _check_atomic_rows(multi, len(padding))
-    for key in ("forces", "virials"):
-        np.testing.assert_allclose(multi[key], single[key], atol=1e-8, rtol=0)
+    for key, atol in (("forces", 1e-8), ("virials", 1e-8 / constants.nktv2p)):
+        np.testing.assert_allclose(multi[key], single[key], atol=atol, rtol=0)
     assert multi["pe"] == pytest.approx(single["pe"], rel=0, abs=1e-8)

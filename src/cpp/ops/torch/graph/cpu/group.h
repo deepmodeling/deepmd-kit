@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <ATen/ATen.h>
 #include <ATen/Parallel.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <numeric>
+#include <utility>
 #include <vector>
 
 namespace deepmd {
@@ -12,40 +15,30 @@ namespace deepmd {
 /**
  * @brief Group an edge axis by a node-valued key with a threaded counting sort.
  *
- * The keys are bounded node indices, so sorting them comparison-wise costs a
- * factor of log(E) that a histogram and a prefix sum do not. On a
- * production-sized neighbor list that factor is the dominant cost of building
- * the source-major view of a graph.
- *
- * Each chunk owns a contiguous histogram of its own, indexed by node. That is
- * the layout the two hot passes want: they scatter into random nodes of one
- * chunk, so a chunk-contiguous histogram keeps the working set at one node
- * column -- tens of kilobytes, resident in L2 -- while the node-major
- * alternative spreads each chunk's counters across the whole table and turns
- * every increment into a last-level access. The two prefix passes read across
- * chunks instead, which is strided, but they touch the table once each against
- * the edge axis twice.
- *
- * The chunking is derived from the thread count rather than taken from the
- * scheduler, which keeps the permutation independent of how the work happens
- * to be distributed. The chunk count is capped so the histogram stays a
- * bounded fraction of the payload it describes.
+ * Each chunk owns a contiguous histogram so both edge passes update a
+ * single column. Prefixes across chunks fix the order of equal keys
+ * independently of scheduling. The entry budget limits the number of
+ * chunks, with at least one chunk.
  *
  * @param key Node index of each edge, length ``edge_count``, values in
  *   ``[0, node_count)``.
  * @param edge_count Number of edges to group.
+ * @param capacity Number of slots including the inactive suffix.
  * @param node_count Number of nodes.
  * @param row_ptr Receives the CSR offsets, length ``node_count + 1``.
- * @param order Receives the grouped permutation, length ``edge_count``.
+ * @param order Receives the permutation and identity suffix, length
+ * ``capacity``.
  */
-inline void group_by_node(const std::int64_t* key,
+template <class Index>
+inline void group_by_node(const Index* key,
                           const std::int64_t edge_count,
+                          const std::int64_t capacity,
                           const std::int64_t node_count,
                           std::int64_t* row_ptr,
                           std::int64_t* order) {
-  //: A chunk below this many edges does not pay for its histogram column.
+  // Limit per-chunk overhead on short edge lists.
   constexpr std::int64_t kMinChunkEdges = 1 << 15;
-  //: Upper bound on histogram entries, keeping it near the payload's size.
+  // Budget for all histogram columns.
   constexpr std::int64_t kMaxHistogram = 1 << 23;
   const std::int64_t by_threads = std::max<std::int64_t>(
       std::min<std::int64_t>(at::get_num_threads(),
@@ -54,23 +47,32 @@ inline void group_by_node(const std::int64_t* key,
   const std::int64_t chunks = std::max<std::int64_t>(
       std::min(by_threads, kMaxHistogram / (node_count + 1)), 1);
   const std::int64_t span = (edge_count + chunks - 1) / chunks;
-  const std::int64_t stride = node_count + 1;
-  std::vector<std::int64_t> histogram(
-      static_cast<size_t>(stride) * static_cast<size_t>(chunks), 0);
+  // The last chunk ends at the CSR row boundaries. Its cursor doubles
+  // as the output offset of the next row. A single chunk needs no scratch.
+  row_ptr[0] = 0;
+  auto* last_column = row_ptr + 1;
+  std::fill_n(last_column, node_count, 0);
+  std::vector<std::int64_t> counts((chunks - 1) * node_count);
+  const auto column = [&](std::int64_t chunk) {
+    return chunk == chunks - 1 ? last_column
+                               : counts.data() + chunk * node_count;
+  };
 
   // Counting and filling walk the same chunk boundaries; the cursor a chunk
   // reads in the second pass is the running offset the prefix left behind.
   const auto walk = [&](std::int64_t begin, std::int64_t end, const bool fill) {
     for (std::int64_t chunk = begin; chunk < end; ++chunk) {
-      std::int64_t* column = &histogram[static_cast<size_t>(chunk) * stride];
+      auto* bins = column(chunk);
       const std::int64_t first = chunk * span;
       const std::int64_t last = std::min(first + span, edge_count);
       for (std::int64_t edge = first; edge < last; ++edge) {
-        std::int64_t& slot = column[key[edge]];
+        const auto node = key[edge];
         if (fill) {
-          order[slot++] = edge;
+          order[bins[node]++] = edge;
         } else {
-          ++slot;
+          TORCH_CHECK(node >= 0 && node < node_count, "Expected source in [0, ",
+                      node_count, "), got ", node, " at edge ", edge);
+          ++bins[node];
         }
       }
     }
@@ -78,36 +80,52 @@ inline void group_by_node(const std::int64_t* key,
   at::parallel_for(0, chunks, 1, [&](std::int64_t begin, std::int64_t end) {
     walk(begin, end, /*fill=*/false);
   });
-  at::parallel_for(0, stride, 64, [&](std::int64_t begin, std::int64_t end) {
-    for (std::int64_t node = begin; node < end; ++node) {
-      std::int64_t total = 0;
-      for (std::int64_t chunk = 0; chunk < chunks; ++chunk) {
-        total += histogram[static_cast<size_t>(chunk) * stride + node];
-      }
-      row_ptr[node] = total;
+  // Combine the chunk counts into the last column and convert the
+  // totals into row starts. Each preceding chunk advances the cursor by
+  // its own count before the next chunk can write to the same row.
+  const auto visit_columns = [&](auto update) {
+    if (chunks == 1) {
+      return;
     }
-  });
-  std::int64_t running = 0;
-  for (std::int64_t node = 0; node <= node_count; ++node) {
-    const std::int64_t total = row_ptr[node];
-    row_ptr[node] = running;
-    running += total;
-  }
-  at::parallel_for(0, stride, 64, [&](std::int64_t begin, std::int64_t end) {
-    for (std::int64_t node = begin; node < end; ++node) {
-      std::int64_t cursor = row_ptr[node];
-      for (std::int64_t chunk = 0; chunk < chunks; ++chunk) {
-        std::int64_t& slot =
-            histogram[static_cast<size_t>(chunk) * stride + node];
-        const std::int64_t total = slot;
-        slot = cursor;
-        cursor += total;
-      }
-    }
+    at::parallel_for(
+        0, node_count, 64, [&](std::int64_t begin, std::int64_t end) {
+          for (std::int64_t chunk = 0; chunk < chunks - 1; ++chunk) {
+            auto* bins = column(chunk);
+            for (std::int64_t node = begin; node < end; ++node) {
+              update(last_column[node], bins[node]);
+            }
+          }
+        });
+  };
+  visit_columns([](auto& sum, auto count) { sum += count; });
+  std::exclusive_scan(last_column, last_column + node_count, last_column,
+                      std::int64_t{0});
+  visit_columns([](auto& cursor, auto& count) {
+    const auto n = count;
+    count = cursor;
+    cursor += n;
   });
   at::parallel_for(0, chunks, 1, [&](std::int64_t begin, std::int64_t end) {
     walk(begin, end, /*fill=*/true);
   });
+  for (std::int64_t slot = edge_count; slot < capacity; ++slot) {
+    order[slot] = slot;
+  }
+}
+
+/// Construct the source permutation and offsets for a contiguous host
+/// edge_index of shape (2, E) with int64 source indices in its first row.
+inline std::pair<at::Tensor, at::Tensor> build_source_csr(
+    const at::Tensor& edge_index,
+    std::int64_t node_count,
+    std::int64_t valid_edges) {
+  const auto capacity = edge_index.size(1);
+  auto order = at::empty({capacity}, edge_index.options());
+  auto rows = at::empty({node_count + 1}, edge_index.options());
+  group_by_node(edge_index.const_data_ptr<std::int64_t>(), valid_edges,
+                capacity, node_count, rows.data_ptr<std::int64_t>(),
+                order.data_ptr<std::int64_t>());
+  return {std::move(order), std::move(rows)};
 }
 
 }  // namespace deepmd

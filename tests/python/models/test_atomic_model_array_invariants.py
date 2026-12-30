@@ -20,7 +20,7 @@ from ..support.descriptor_cases import (
 from ..support.module import (
     ModuleTest,
 )
-from ..support.serialization import (
+from ..support.parameterized import (
     parameterized_cases,
 )
 

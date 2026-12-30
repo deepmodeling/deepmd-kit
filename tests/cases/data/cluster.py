@@ -27,9 +27,10 @@ def make_inputs(
     rcut: float = 4.0,
     nnei: int = 8,
     ntypes: int = 3,
+    extent: float = 3.5,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     rng = np.random.default_rng(seed)
-    coord = rng.uniform(0.0, 3.5, size=(nf, nloc, 3))
+    coord = rng.uniform(0.0, extent, size=(nf, nloc, 3))
     atype = rng.integers(0, ntypes, size=(nf, nloc))
     nlist = build_neighbor_list_np(coord, rcut, nnei)
     return coord, atype, nlist

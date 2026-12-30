@@ -32,12 +32,18 @@ inline void reciprocal_cell(T* reciprocal,
 
 }  // namespace detail
 
+// Copies of an owning region have independent cells. Copies of a borrowed
+// view retain the same host or device addresses and require the same lifetime.
 template <typename FPTYPE>
 struct Region {
   FPTYPE* boxt;
   FPTYPE* rec_boxt;
+  /// Own two nine-element arrays in host memory.
   Region();
+  /// Borrow two nine-element host or device arrays for the view lifetime.
   Region(FPTYPE* extern_boxt, FPTYPE* extern_rec_boxt);
+  Region(const Region& other);
+  Region& operator=(Region other);
   ~Region();
 
  private:
@@ -61,7 +67,7 @@ void convert_to_phys_cpu(FPTYPE* rp,
                          const FPTYPE* ri);
 
 #if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
-// only for unittest
+// The region and coordinate arrays refer to device storage.
 template <typename FPTYPE>
 void convert_to_inter_gpu(FPTYPE* ri,
                           const Region<FPTYPE>& region,

@@ -30,6 +30,10 @@ from deepmd.data.paths import (
     DPOSPath,
     DPPath,
 )
+from deepmd.files import (
+    FileIdentity,
+    file_identity,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -65,12 +69,19 @@ class StatFileSpec:
     path: str | None
     mode: StatFileMode = "update"
 
+    @property
+    def target(self) -> Path | None:
+        """Resolve the cache location for both conflict checks and I/O."""
+        return Path(self.path).expanduser().resolve() if self.path is not None else None
+
     def __post_init__(self) -> None:
-        if self.mode not in {"read", "update"}:
+        if self.mode not in ("read", "update"):
             raise ValueError(
                 "`stat_file_mode` must be either 'read' or 'update', "
                 f"but received {self.mode!r}."
             )
+        if self.path is not None and not isinstance(self.path, str):
+            raise ValueError(f"`stat_file` must be a path string, got {self.path!r}.")
         if self.path is not None and not self.path.strip():
             raise ValueError("`stat_file` must not be empty.")
         if self.path is None and self.mode == "read":
@@ -117,24 +128,18 @@ def stat_file_specs_by_task(
             )
         specs = {task_names[0]: spec}
 
-    tasks_by_path: dict[Path, list[str]] = {}
+    owners: dict[FileIdentity, str] = {}
     for task, task_spec in specs.items():
-        if task_spec.path is None:
+        path = task_spec.target
+        if path is None:
             continue
-        path = Path(task_spec.path).expanduser().resolve(strict=False)
-        tasks_by_path.setdefault(path, []).append(task)
-    duplicates = {
-        path: tasks for path, tasks in tasks_by_path.items() if len(tasks) > 1
-    }
-    if duplicates:
-        details = "; ".join(
-            f"{str(path)!r}: {', '.join(repr(task) for task in tasks)}"
-            for path, tasks in duplicates.items()
-        )
-        raise ValueError(
-            "Each training task must use a distinct statistics-cache path; "
-            f"duplicate path(s): {details}."
-        )
+        identity = file_identity(path)
+        if identity in owners:
+            raise ValueError(
+                "Each training task must use a distinct statistics-cache path. "
+                f"{task!r} and {owners[identity]!r} both use {str(path)!r}."
+            )
+        owners[identity] = task
     return specs
 
 
@@ -165,11 +170,11 @@ def open_stat_file(
     ValueError
         If the target has an unsupported type.
     """
-    if spec.path is None:
+    target = spec.target
+    if target is None:
         yield None
         return
 
-    target = Path(spec.path).expanduser().resolve(strict=False)
     if not target.exists() and spec.mode == "read":
         raise FileNotFoundError(
             f"Statistics cache {str(target)!r} does not exist in read mode."
@@ -226,7 +231,7 @@ def load_required_items(
         return None
     missing = [name for name in names if not (path / name).is_file()]
     if missing:
-        if getattr(path, "mode", None) == "r":
+        if path.mode == "r":
             missing_items = ", ".join(repr(name) for name in missing)
             raise FileNotFoundError(
                 f"Read-only statistics cache {path} is missing required "
@@ -265,14 +270,12 @@ def load_paired_items(
     path: DPPath | None,
     pairs: Sequence[tuple[str, str]],
 ) -> dict[str, np.ndarray] | None:
-    """Load complete pairs from a legacy statistics cache.
+    """Load complete pairs from an uninterrupted statistics transaction.
 
-    Read mode requires every requested pair. Update mode preserves the legacy
-    convention that both datasets may be absent for an output unavailable in
-    the sampled data. An output represented by either dataset is valid only
-    when its pair is also present. Statistics writers store every first item
-    before any second item, so an interrupted write leaves at least one
-    incomplete pair.
+    Read-only caches must contain every requested pair. Update mode allows
+    both datasets to be absent for an output without observations. A partial
+    pair or transaction marker invalidates the entire group, even when all
+    pairs were written before an interruption.
 
     Parameters
     ----------
@@ -297,34 +300,23 @@ def load_paired_items(
 
     marker = path / _PAIR_TRANSACTION_MARKER
     if marker.is_file() or marker.is_dir():
-        if getattr(path, "mode", None) == "r":
+        if path.mode == "r":
             raise FileNotFoundError(
                 f"Read-only statistics cache {path} contains an incomplete "
                 "output-statistics transaction."
             )
         return None
 
-    present = {name: (path / name).is_file() for pair in pairs for name in pair}
-    if getattr(path, "mode", None) == "r":
-        missing = [name for pair in pairs for name in pair if not present[name]]
-        if missing:
-            missing_items = ", ".join(repr(name) for name in missing)
-            raise FileNotFoundError(
-                f"Read-only statistics cache {path} is missing required "
-                f"item(s): {missing_items}."
-            )
-        return {name: (path / name).load_numpy() for pair in pairs for name in pair}
-
-    represented = [pair for pair in pairs if any(present[name] for name in pair)]
-    missing = [name for pair in represented for name in pair if not present[name]]
-    if not represented or missing:
-        return None
-
-    return {name: (path / name).load_numpy() for pair in represented for name in pair}
+    if path.mode != "r":
+        pairs = [
+            pair for pair in pairs if any((path / name).is_file() for name in pair)
+        ]
+    names = [name for pair in pairs for name in pair]
+    return load_required_items(path, names) if names else None
 
 
 def _output_stat_preset(assigned_bias: np.ndarray | None) -> np.ndarray:
-    """Canonical per-type constraints; an empty array denotes no assignment."""
+    """Canonical per-type constraints with an empty array for no assignment."""
     if assigned_bias is None or np.isnan(assigned_bias).all():
         return np.empty(0, dtype=np.float64)
     values = np.asarray(assigned_bias, dtype=np.float64)
@@ -336,16 +328,16 @@ def load_output_stats(
     keys: Sequence[str],
     assigned_bias: Mapping[str, np.ndarray | None],
     *,
-    type_mask: np.ndarray | None = None,
+    type_mask: np.ndarray,
     stats_distinguish_types: bool = True,
     intensive: bool = False,
 ) -> tuple[dict[str, np.ndarray] | None, dict[str, np.ndarray] | None]:
     """Load output statistics computed with the same preset constraints.
 
-    A changed constraint requires refitting the whole output: the unassigned
-    types and the residual standard deviation depend on the assigned values.
-    Cache reuse therefore requires a matching preset record for every stored
-    output, including an explicit empty record for unconstrained statistics.
+    A changed constraint requires refitting the whole output because both the
+    unassigned types and the residual deviation depend on the assigned values.
+    Every cached output must match the retained type mask, fitting mode and
+    preset record. An empty preset denotes an unconstrained fit.
 
     Parameters
     ----------
@@ -373,45 +365,43 @@ def load_output_stats(
     FileNotFoundError
         If a read-only cache is incomplete or lacks preset records.
     ValueError
-        If a read-only cache was computed with different preset constraints.
+        If the cached constraints, type mask or fitting mode do not match
+        the requested fit in read-only mode.
     """
     pairs = [(f"bias_atom_{key}", f"std_atom_{key}") for key in keys]
     items = load_paired_items(path, pairs)
-    if items is None:
+    if items is None or path is None:
         return None, None
     cached_keys = [key for key in keys if f"bias_atom_{key}" in items]
     presets = load_required_items(path, [f"preset_bias_{key}" for key in cached_keys])
     if presets is None:
         return None, None
-    if path is not None and type_mask is not None:
-        readonly = getattr(path, "mode", None) == "r"
-        for key in cached_keys:
-            mask = path / f"output_type_mask_{key}"
-            mode = path / f"output_fitting_mode_{key}"
-            if not (
-                mask.is_file()
-                and np.array_equal(mask.load_numpy(), type_mask)
-                and mode.is_file()
-                and np.array_equal(
-                    mode.load_numpy(), [stats_distinguish_types, intensive]
-                )
-            ):
-                if readonly:
-                    raise ValueError(
-                        f"Set stat_file_mode='update' to recompute statistics for {key!r}."
-                    )
-                return None, None
+    policies = {
+        "type_mask": type_mask,
+        "fitting_mode": np.array([stats_distinguish_types, intensive]),
+    }
     for key in cached_keys:
+        for field, expected in policies.items():
+            record = path / f"output_{field}_{key}"
+            if record.is_file() and np.array_equal(record.load_numpy(), expected):
+                continue
+            if path.mode == "r":
+                raise ValueError(
+                    f"The cached {field.replace('_', ' ')} for {key!r} in {path} "
+                    "is missing or differs from the requested value. "
+                    "Set stat_file_mode='update' to recompute it."
+                )
+            return None, None
         if not np.array_equal(
             presets[f"preset_bias_{key}"],
             _output_stat_preset(assigned_bias[key]),
             equal_nan=True,
         ):
-            if getattr(path, "mode", None) == "r":
+            if path.mode == "r":
                 raise ValueError(
                     f"Read-only statistics cache {path} has different preset "
-                    f"constraints for output {key!r}; recompute with "
-                    "stat_file_mode='update'."
+                    f"constraints for output {key!r}. Set stat_file_mode='update' "
+                    "to recompute it."
                 )
             return None, None
     return (
@@ -427,7 +417,7 @@ def save_output_stats(
     std: Mapping[str, np.ndarray],
     assigned_bias: Mapping[str, np.ndarray | None],
     *,
-    type_mask: np.ndarray | None = None,
+    type_mask: np.ndarray,
     stats_distinguish_types: bool = True,
     intensive: bool = False,
 ) -> None:
@@ -477,21 +467,11 @@ def save_output_stats(
         "output_fitting_mode",
     )
     names = [f"{prefix}_{key}" for prefix in prefixes for key in keys]
-    # Sampled fits need an explicit zero only to override a legacy root marker.
-    record_scan = (path / "output_stat_full_scan").is_file()
     items = {
-        **{
-            f"output_stat_full_scan_{key}": np.array([0]) for key in bias if record_scan
-        },
-        **{
-            f"output_type_mask_{key}": type_mask
-            for key in bias
-            if type_mask is not None
-        },
+        **{f"output_type_mask_{key}": type_mask for key in bias},
         **{
             f"output_fitting_mode_{key}": np.array([stats_distinguish_types, intensive])
             for key in bias
-            if type_mask is not None
         },
         **{f"bias_atom_{key}": value for key, value in bias.items()},
         **{f"std_atom_{key}": value for key, value in std.items()},
@@ -503,84 +483,13 @@ def save_output_stats(
     _replace_items(path, names, list(items.items()))
 
 
-def replace_paired_items(
-    path: DPPath,
-    pairs: Sequence[tuple[str, str]],
-    items: Mapping[str, np.ndarray],
-) -> None:
-    """Replace optional pairs as one recoverable statistics transaction.
-
-    All requested datasets are removed before the newly computed complete
-    pairs are written. A transient marker makes an interrupted replacement
-    distinguishable from a valid legacy cache. The marker is removed after
-    every dataset has been flushed, so successful caches retain the legacy
-    layout.
-
-    Parameters
-    ----------
-    path
-        Writable statistics-cache group that owns the pairs.
-    pairs
-        Dataset-name pairs requested by the statistics consumer.
-    items
-        Newly computed datasets. Each requested pair must be either complete
-        or entirely absent.
-
-    Returns
-    -------
-    None
-
-    Raises
-    ------
-    ValueError
-        If the path is read-only, names are duplicated or reserved, an item
-        does not belong to a requested pair, or exactly one item of a pair is
-        supplied.
-    TypeError
-        If the path implementation is unsupported.
-    """
-    pair_list = list(pairs)
-    requested_names = [name for pair in pair_list for name in pair]
-    if len(requested_names) != len(set(requested_names)):
-        raise ValueError("Statistics pair names must be unique.")
-    if _PAIR_TRANSACTION_MARKER in requested_names:
-        raise ValueError(
-            f"{_PAIR_TRANSACTION_MARKER!r} is reserved for cache transactions."
-        )
-
-    unknown_names = set(items).difference(requested_names)
-    if unknown_names:
-        names = ", ".join(repr(name) for name in sorted(unknown_names))
-        raise ValueError(
-            f"Statistics items do not belong to a requested pair: {names}."
-        )
-
-    complete_pairs: list[tuple[str, str]] = []
-    for first, second in pair_list:
-        first_present = first in items
-        second_present = second in items
-        if first_present != second_present:
-            raise ValueError(
-                f"Statistics pair ({first!r}, {second!r}) must be supplied together."
-            )
-        if first_present:
-            complete_pairs.append((first, second))
-
-    ordered_names = [pair[0] for pair in complete_pairs] + [
-        pair[1] for pair in complete_pairs
-    ]
-    _replace_items(
-        path, requested_names, [(name, items[name]) for name in ordered_names]
-    )
-
-
 def _replace_items(
     path: DPPath,
     requested_names: Sequence[str],
     ordered_items: Sequence[tuple[str, np.ndarray]],
 ) -> None:
     """Replace validated datasets using the cache's recoverable transaction."""
-    if getattr(path, "mode", None) == "r":
+    if path.mode == "r":
         raise ValueError("Cannot write to a read-only statistics cache.")
     path.mkdir(parents=True, exist_ok=True)
     if isinstance(path, DPH5Path):

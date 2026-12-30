@@ -1,17 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Two-rank training, gradient reduction and checkpoint transfer on NCCL or Gloo."""
 
-from collections.abc import (
-    Callable,
-)
 from copy import (
     deepcopy,
 )
 from pathlib import (
     Path,
-)
-from tempfile import (
-    TemporaryDirectory,
 )
 from typing import (
     Any,
@@ -23,8 +17,10 @@ from unittest.mock import (
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
+from deepmd.data.sampling import (
+    compute_total_numb_batch,
+)
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
 )
@@ -38,13 +34,14 @@ from deepmd.train.run import (
     Trainer,
 )
 from deepmd.train.workflow import (
+    TrainingBindings,
     get_trainer,
     resolve_training,
 )
 
 from ...cases.paths import (
     REFERENCE,
-    WATER_DATA,
+    WATER_TRAIN,
 )
 from ...cases.training.config import (
     _create_small_system,
@@ -57,34 +54,19 @@ from ...cases.training.multitask import (
     _descriptor_se_e2_a,
     _make_multitask_config,
 )
-from ...python.execution.programs.compile_utils import (
-    REQUIRES_SUPPORTED_COMPILE,
+from ...cases.training.restart import (
+    _assert_records_equal,
+    _record_training,
 )
 from .ddp_launcher import (
-    launch_worker,
+    run_two_ranks,
+    spawn_two_ranks,
 )
 
 pytestmark = pytest.mark.skipif(
     DEVICE.type == "cuda" and torch.cuda.device_count() < 2,
     reason="NCCL DDP tests require at least two GPUs",
 )
-
-
-def _run_two_ranks(
-    worker: Callable[..., dict], *args: Any, shared: bool = False
-) -> tuple[dict, dict]:
-    """Collect CPU snapshots before releasing the workers' output directory."""
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        mp.spawn(
-            launch_worker,
-            args=(worker.__module__, worker.__name__, root, DEVICE.type, shared, args),
-            nprocs=2,
-        )
-        return (
-            torch.load(root / "0.pt", weights_only=True),
-            torch.load(root / "1.pt", weights_only=True),
-        )
 
 
 @pytest.fixture(scope="module")
@@ -100,10 +82,7 @@ def data(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, str]:
 def _trainer(
     config: dict, source: TrainingSource | None = None, branch: str = ""
 ) -> Trainer:
-    config, shared, rules = resolve_training(config, source, model_branch=branch)
-    trainer = get_trainer(
-        config, source=source, shared_links=shared, finetune_links=rules
-    )
+    trainer = get_trainer(*resolve_training(config, source, model_branch=branch))
     assert next(trainer._unwrapped.parameters()).device == DEVICE
     return trainer
 
@@ -124,20 +103,24 @@ def _worker_epoch_schedule(rank: int, data: tuple[str, str]) -> dict:
     config["training"]["training_data"]["batch_size"] = 1 + rank
     trainer = _trainer(config)
     try:
-        return {"local": trainer._epoch_length("Default"), "steps": trainer.num_steps}
+        reader = trainer.tasks["Default"].training_data
+        local = compute_total_numb_batch(
+            reader.get_epoch_batch_counts(dist.get_world_size()), reader.sys_probs
+        )
+        return {"local": local, "steps": trainer.num_steps}
     finally:
-        trainer._close_data_systems()
+        trainer.close()
 
 
 def test_ranks_share_the_chief_epoch_length(data: tuple[str, str]) -> None:
-    first, second = _run_two_ranks(_worker_epoch_schedule, data)
+    first, second = run_two_ranks(_worker_epoch_schedule, data)
     assert first["local"] == 4
     assert second["local"] != first["local"]
     assert first["steps"] == second["steps"] == 4
 
 
 def _worker_filtered_train(rank: int) -> dict:
-    config = _make_config(WATER_DATA, WATER_DATA, numb_steps=4)
+    config = _make_config(WATER_TRAIN, WATER_TRAIN, numb_steps=4)
     training = config["training"]
     # Only about a quarter of the water frames have no pair closer than 0.92 Å.
     training["training_data"].update(batch_size=2, min_pair_dist=0.92)
@@ -160,10 +143,19 @@ def _worker_filtered_train(rank: int) -> dict:
 
 
 def test_filtered_ranks_stay_in_lockstep() -> None:
-    first, second = _run_two_ranks(_worker_filtered_train)
+    first, second = run_two_ranks(_worker_filtered_train)
     assert min(len(first["sizes"]), len(second["sizes"])) >= 4
     assert min(first["sizes"] + second["sizes"]) == 1
     torch.testing.assert_close(first["weights"], second["weights"])
+
+
+def _gradients(trainer: Trainer) -> dict[str, torch.Tensor]:
+    """Copy each available gradient before the next optimizer update."""
+    return {
+        name: p.grad.detach().cpu().clone()
+        for name, p in trainer._unwrapped.named_parameters()
+        if p.grad is not None
+    }
 
 
 def _worker_train(rank: int, config: dict) -> dict:
@@ -174,13 +166,7 @@ def _worker_train(rank: int, config: dict) -> dict:
     def record_gradients(
         optimizer: torch.optim.Optimizer, args: tuple, kwargs: dict
     ) -> None:
-        gradients.append(
-            {
-                name: p.grad.detach().cpu().clone()
-                for name, p in trainer._unwrapped.named_parameters()
-                if p.grad is not None
-            }
-        )
+        gradients.append(_gradients(trainer))
 
     with (
         trainer.optimizer.register_step_pre_hook(record_gradients),
@@ -198,7 +184,7 @@ def _worker_train(rank: int, config: dict) -> dict:
 
 
 def _check_updates(config: dict) -> tuple[list[str], list[str]]:
-    first, second = _run_two_ranks(_worker_train, config)
+    first, second = run_two_ranks(_worker_train, config)
     torch.testing.assert_close(first["weights"], second["weights"])
     assert len(first["gradients"]) == config["training"]["numb_steps"]
     assert all(first["gradients"])
@@ -233,14 +219,12 @@ def test_ddp_population() -> None:
     _check_updates(config)
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_ddp_compile_single_task(data: tuple[str, str]) -> None:
     config = _make_config(*data, numb_steps=2)
     config["training"]["enable_compile"] = True
     _check_updates(config)
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_ddp_compile_multitask(data: tuple[str, str]) -> None:
     config = _make_multitask_config(_descriptor_se_e2_a, data[0], 2)
     config["training"].update(enable_compile=True, task_sampling="independent")
@@ -261,11 +245,7 @@ def _backward(
         **inputs, cur_lr=trainer.scheduler.get_last_lr()[0], label=labels
     )
     loss.backward()
-    return {
-        name: p.grad.detach().cpu().clone()
-        for name, p in trainer._unwrapped.named_parameters()
-        if p.grad is not None
-    }
+    return _gradients(trainer)
 
 
 def _gradient_config(data: tuple[str, str]) -> dict:
@@ -290,7 +270,7 @@ def _worker_gradients(rank: int, data: tuple[str, str]) -> dict:
 def test_ddp_gradient_equals_average(
     data: tuple[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    first, second = _run_two_ranks(_worker_gradients, data)
+    first, second = run_two_ranks(_worker_gradients, data)
     assert not torch.equal(first["inputs"]["coord"], second["inputs"]["coord"])
     torch.testing.assert_close(first["grads"], second["grads"], atol=0, rtol=0)
     monkeypatch.chdir(tmp_path)
@@ -354,7 +334,7 @@ def test_single_process_checkpoint_under_ddp(
     step = 2 if mode == "restart" else 0
     config = _make_config(*data, numb_steps=step + 1)
     config["learning_rate"].update(decay_steps=1, decay_rate=0.5)
-    first, second = _run_two_ranks(_worker_transfer, config, path, mode)
+    first, second = run_two_ranks(_worker_transfer, config, path, mode)
     for rank in (first, second):
         assert rank["step"] == step
         assert rank["lr"] == pytest.approx(1e-3 * 0.5**step, abs=1e-10)
@@ -367,7 +347,7 @@ def test_ddp_finetune(
     data: tuple[str, str], pretrained: tuple[Path, dict], branch: str
 ) -> None:
     path, weights = pretrained
-    first, second = _run_two_ranks(
+    first, second = run_two_ranks(
         _worker_transfer, _make_config(*data, numb_steps=1), path, "finetune", branch
     )
     initial = first["initial"]
@@ -430,7 +410,7 @@ def test_ddp_multitask_finetune(
     for name in ("model_2", "model_3"):
         heads[name]["finetune_head"] = "model_2"
 
-    first, second = _run_two_ranks(_worker_transfer, config, path, "finetune")
+    first, second = run_two_ranks(_worker_transfer, config, path, "finetune")
     initial = first["initial"]
     torch.testing.assert_close(initial, second["initial"])
     torch.testing.assert_close(first["weights"], second["weights"])
@@ -441,7 +421,7 @@ def test_ddp_multitask_finetune(
     single["model"].update(type_map=["O", "H", "B"], descriptor=descriptor)
     calibrated = _trainer(single)
     target_state = _state(calibrated)
-    calibrated._close_data_systems()
+    calibrated.close()
     checked = set()
     for name, value in initial.items():
         if "type_embedding" in name:
@@ -482,7 +462,8 @@ def _check_positional_restart(config: dict[str, Any], checkpoint: str) -> None:
     """Restore a replicated optimizer's integer slots into the sharded tensors."""
     source = TrainingSource.load(restart_model=checkpoint)
     assert source is not None
-    saved = source.run_state["optimizer"]
+    saved = source.progress.optimizer
+    assert saved is not None
     group = saved["param_groups"][0]
     names = group["params"]
     group["params"] = list(range(len(names)))
@@ -491,7 +472,7 @@ def _check_positional_restart(config: dict[str, Any], checkpoint: str) -> None:
         for index, name in enumerate(names)
         if name in saved["state"]
     }
-    resumed = get_trainer(config, source=source)
+    resumed = get_trainer(config, TrainingBindings(source=source))
     try:
         for index, parameter in enumerate(resumed.wrapper.parameters()):
             if index not in saved["state"]:
@@ -506,39 +487,254 @@ def _check_positional_restart(config: dict[str, Any], checkpoint: str) -> None:
                     atol=0,
                 )
     finally:
-        resumed._close_data_systems()
+        resumed.close()
 
 
-def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> dict:
-    """Restore the chief's consolidated checkpoint on every rank."""
+def _local_weights(trainer: Trainer) -> dict[str, torch.Tensor]:
+    """Keep local shards on each rank, including empty partitions."""
+    from torch.distributed.tensor import (
+        DTensor,
+    )
 
-    def make_config(steps: int) -> dict:
-        config = _make_config(*data, numb_steps=steps)
-        config["training"].update(zero_stage=stage, gradient_max_norm=5.0)
-        return resolve_training(config)[0]
+    return {
+        name: (value.to_local() if isinstance(value, DTensor) else value)
+        .detach()
+        .clone()
+        for name, value in trainer._unwrapped.named_parameters()
+    }
 
-    trainer = get_trainer(make_config(2))
+
+def _local_moments(trainer: Trainer) -> dict[str, dict[str, torch.Tensor]]:
+    """Match optimizer state to parameter names, including equal-shaped shards."""
+    from torch.distributed.tensor import (
+        DTensor,
+    )
+
+    optimizer = trainer.optimizer
+    if trainer.sharding.shards_only_optimizer_state:
+        optimizer = optimizer.optim
+    return {
+        name: {
+            key: value.to_local() if isinstance(value, DTensor) else value
+            for key, value in optimizer.state[parameter].items()
+            if key in ("exp_avg", "exp_avg_sq")
+        }
+        for name, parameter in trainer._unwrapped.named_parameters()
+        if parameter in optimizer.state
+    }
+
+
+def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
+    """Resume the third update from the second step on each rank."""
+    # Spawned ranks do not inherit the parent's reduction policy.
+    torch.use_deterministic_algorithms(True)
+    config = _make_config(*data, numb_steps=3)
+    config["training"].update(zero_stage=stage, gradient_max_norm=5.0, save_freq=2)
+    config = resolve_training(config)[0]
+    trainer = get_trainer(deepcopy(config))
     assert next(trainer.wrapper.parameters()).device == DEVICE
-    trainer.run()
+    steps = []
+
+    def record_step(
+        optimizer: torch.optim.Optimizer, args: tuple, kwargs: dict
+    ) -> None:
+        steps.append((_local_weights(trainer), trainer.scheduler.get_last_lr()[0]))
+
+    with trainer.optimizer.register_step_pre_hook(record_step):
+        batches = _record_training(trainer)
     dist.barrier()
     checkpoint = "model.ckpt-2.pt"
+    assert len(steps) == len(batches) == 3
+    trained, learning_rate = steps[-1]
     if stage == 2:
-        _check_positional_restart(make_config(3), checkpoint)
-    resumed = get_trainer(make_config(3), restart_model=checkpoint)
+        _check_positional_restart(deepcopy(config), checkpoint)
+    source = TrainingSource.load(restart_model=checkpoint)
+    resumed = get_trainer(config, TrainingBindings(source=source))
     assert resumed.start_step == 2
-    assert resumed._local_optimizer.state
-    resumed.run()
-    state = torch.load(checkpoint, map_location="cpu", weights_only=True)["model"]
-    return _tensor_shapes(state)
+    assert resumed.scheduler.get_last_lr()[0] == learning_rate
+    torch.testing.assert_close(_local_weights(resumed), trained, rtol=0, atol=0)
+    _assert_records_equal(batches[-1:], _record_training(resumed))
+    updated = _local_weights(resumed)
+    assert any(not torch.equal(value, updated[name]) for name, value in trained.items())
+    torch.testing.assert_close(updated, _local_weights(trainer), rtol=0, atol=0)
+    moments = _local_moments(trainer)
+    assert moments and all(
+        set(slot) == {"exp_avg", "exp_avg_sq"} for slot in moments.values()
+    )
+    torch.testing.assert_close(_local_moments(resumed), moments, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("stage", [1, 2, 3])
+@pytest.mark.usefixtures("deterministic_reductions")
 def test_sharded_checkpoint_restores_whole_model(
-    data: tuple[str, str], pretrained: tuple[Path, dict], stage: int
+    data: tuple[str, str], pretrained: tuple[Path, dict], stage: int, tmp_path: Path
 ) -> None:
     _, unsharded = pretrained
-    first, second = _run_two_ranks(_worker_zero_stage, data, stage, shared=True)
-    assert first == second == _tensor_shapes(unsharded)
+    spawn_two_ranks(_worker_zero_stage, tmp_path, data, stage, device=DEVICE.type)
+    checkpoint = torch.load(
+        tmp_path / "model.ckpt-2.pt", map_location="cpu", weights_only=True
+    )
+    assert _tensor_shapes(checkpoint["model"]) == _tensor_shapes(unsharded)
+
+
+def _full_weights(trainer: Trainer) -> dict[str, torch.Tensor]:
+    """Gather sharded parameters onto CPU for cross-rank equality checks."""
+    from torch.distributed.tensor import (
+        DTensor,
+    )
+
+    return {
+        name: (value.full_tensor() if isinstance(value, DTensor) else value)
+        .detach()
+        .cpu()
+        .clone()
+        for name, value in trainer._unwrapped.named_parameters()
+    }
+
+
+def _worker_fsdp2_fp16_overflow(
+    rank: int, data: tuple[str, str], stage: int
+) -> dict[str, Any]:
+    """Verify FSDP2 + FP16 AMP keeps scale, LR and shards synchronized on overflow."""
+
+    def make_config() -> dict[str, Any]:
+        config = _make_config(*data, numb_steps=3)
+        config["training"].pop("validation_data", None)
+        for key in ("descriptor", "fitting_net"):
+            config["model"][key]["precision"] = "float32"
+        config["learning_rate"].update(decay_steps=1, decay_rate=0.5)
+        config["training"].update(
+            zero_stage=stage,
+            enable_amp="fp16",
+            gradient_max_norm=5.0,
+            save_freq=1,
+            disp_freq=1,
+        )
+        for bound in ("start", "limit"):
+            config["loss"].update({f"{bound}_pref_e": 0.001, f"{bound}_pref_f": 0.001})
+        return resolve_training(config)[0]
+
+    config = make_config()
+    trainer = get_trainer(deepcopy(config))
+    resumed = None
+    try:
+        trainer.on_train_begin()
+        # Exercise TensorBoard's dist.gather_object collective without tensorboard.
+        trainer.tensorboard.directory = str(Path.cwd() / "tb")
+        trainer.tensorboard.frequency = 1
+        task = trainer.tasks["Default"]
+        scaler = trainer.training_amp.scaler
+        assert scaler is not None
+        initial_scale = scaler.get_scale()
+        initial_local = _local_weights(trainer)
+        inject_rank = 0 if stage == 2 else 1
+        inject_value = float("inf") if stage == 2 else float("nan")
+        original_step = trainer._optimizer_step
+
+        def inject_overflow() -> bool:
+            if rank == inject_rank:
+                injected = False
+                for param in trainer.wrapper.parameters():
+                    if param.grad is None:
+                        continue
+                    local = param.grad.to_local()
+                    if local.numel() == 0:
+                        continue
+                    if stage == 2 and param.shape[0] != 1:
+                        continue
+                    local.fill_(inject_value)
+                    injected = True
+                    break
+                assert injected
+            else:
+                for param in trainer.wrapper.parameters():
+                    if param.grad is not None:
+                        assert torch.isfinite(param.grad.to_local()).all()
+            return original_step()
+
+        trainer._optimizer_step = inject_overflow
+        step0 = trainer.train_step(task, 0)
+        trainer._optimizer_step = original_step
+        assert not step0.step_applied
+        assert trainer.scheduler.last_epoch == 0
+        scale0 = scaler.get_scale()
+        assert scale0 == initial_scale / 2
+        lr0 = float(trainer.scheduler.get_last_lr()[0])
+        torch.testing.assert_close(
+            _local_weights(trainer), initial_local, rtol=0, atol=0
+        )
+        trainer.save_checkpoint(1)
+        dist.barrier()
+
+        step1 = trainer.train_step(task, 1)
+        assert step1.step_applied
+        after_step1 = _local_weights(trainer)
+        scale1 = scaler.get_scale()
+        lr1 = float(trainer.scheduler.get_last_lr()[0])
+        epoch1 = trainer.scheduler.last_epoch
+        assert any(
+            value.numel() and not torch.equal(value, initial_local[name])
+            for name, value in after_step1.items()
+        )
+
+        # Restarting from the step-0 overflow checkpoint must match step 1.
+        source = TrainingSource.load(restart_model="model.ckpt-1.pt")
+        resumed = get_trainer(deepcopy(config), TrainingBindings(source=source))
+        resumed.on_train_begin()
+        assert resumed.start_step == 1
+        assert resumed.scheduler.last_epoch == 0
+        assert resumed.training_amp.scaler is not None
+        assert resumed.training_amp.scaler.get_scale() == scale0
+        resumed_step1 = resumed.train_step(resumed.tasks["Default"], 1)
+        assert resumed_step1.step_applied
+        assert resumed.scheduler.last_epoch == epoch1
+        assert float(resumed.scheduler.get_last_lr()[0]) == lr1
+        assert resumed.training_amp.scaler.get_scale() == scale1
+        torch.testing.assert_close(
+            _local_weights(resumed), after_step1, atol=1e-6, rtol=1e-6
+        )
+
+        step2 = trainer.train_step(task, 2)
+        assert step2.step_applied
+        after_step2 = _local_weights(trainer)
+        assert any(
+            value.numel() and not torch.equal(value, after_step1[name])
+            for name, value in after_step2.items()
+        )
+        return {
+            "scales": (scale0, scale1, scaler.get_scale()),
+            "lrs": (lr0, lr1, float(trainer.scheduler.get_last_lr()[0])),
+            "epochs": (0, epoch1, trainer.scheduler.last_epoch),
+            "weights": _full_weights(trainer),
+        }
+    finally:
+        if resumed is not None:
+            resumed.close()
+        trainer.close()
+
+
+@pytest.mark.parametrize("stage", [2, 3])
+def test_fsdp2_fp16_single_rank_overflow_stays_synchronized(
+    data: tuple[str, str], stage: int, tmp_path: Path
+) -> None:
+    if DEVICE.type != "cuda" or torch.cuda.get_device_capability()[0] < 7:
+        pytest.skip("FP16 AMP requires CUDA compute capability 7.0")
+    spawn_two_ranks(
+        _worker_fsdp2_fp16_overflow,
+        tmp_path,
+        data,
+        stage,
+        device=DEVICE.type,
+        shared=True,
+        timeout=60,
+    )
+    first = torch.load(tmp_path / "0.pt", weights_only=True)
+    second = torch.load(tmp_path / "1.pt", weights_only=True)
+    assert first["scales"] == second["scales"]
+    assert first["lrs"] == second["lrs"]
+    assert first["epochs"] == second["epochs"] == (0, 1, 2)
+    assert first["lrs"][0] > first["lrs"][1] > first["lrs"][2]
+    torch.testing.assert_close(first["weights"], second["weights"], rtol=0, atol=0)
 
 
 def _worker_zero_stage_muon(rank: int, data: Path) -> dict:
@@ -559,11 +755,21 @@ def _worker_zero_stage_muon(rank: int, data: Path) -> dict:
         trainer._prefetch.submit()
     trainer.train_step(trainer.tasks["Default"], 0)
     trainer.save_checkpoint(1)
+    prefetched = None
     if trainer._prefetch is not None:
-        trainer._prefetch.close()
+        trainer._prefetch.submit()
+        prefetched = trainer._prefetch.take()
+        assert prefetched is not None
     dist.barrier()
     path = "model.ckpt-1.pt"
-    resumed = get_trainer(config, restart_model=path)
+    source = TrainingSource.load(restart_model=path)
+    resumed = get_trainer(config, TrainingBindings(source=source))
+    if prefetched is not None:
+        fresh = resumed.get_data()
+        torch.testing.assert_close(
+            fresh.inputs["coord"], prefetched.inputs["coord"], rtol=0, atol=0
+        )
+        torch.testing.assert_close(fresh.labels, prefetched.labels, rtol=0, atol=0)
     # Identical next gradients isolate optimizer restoration from the sampler.
     for run in (trainer, resumed):
         for param in run.wrapper.parameters():
@@ -574,6 +780,8 @@ def _worker_zero_stage_muon(rank: int, data: Path) -> dict:
         trainer.wrapper.parameters(), resumed.wrapper.parameters(), strict=True
     ):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
+    trainer.close()
+    resumed.close()
     groups = torch.load(path, map_location="cpu", weights_only=True)["optimizer"][
         "param_groups"
     ]
@@ -600,7 +808,7 @@ def _holds_tensor(value: Any) -> bool:
 def test_zero_stage_1_keeps_weights_out_of_optimizer_state(tmp_path: Path) -> None:
     data = tmp_path / "train.lmdb"
     _create_test_lmdb(str(data), nframes=8, natoms=6)
-    for rank in _run_two_ranks(_worker_zero_stage_muon, data, shared=True):
+    for rank in run_two_ranks(_worker_zero_stage_muon, data, shared=True):
         assert rank["tensor_keys"] == [
             "beta1_pow_device",
             "beta2_pow_device",
@@ -608,12 +816,151 @@ def test_zero_stage_1_keeps_weights_out_of_optimizer_state(tmp_path: Path) -> No
         ]
 
 
+def _worker_zero_stage_muon_split_clock(rank: int, data: tuple[str, str]) -> dict:
+    """Reconcile HybridMuon Adam clocks when only rank 0 splits under ZeRO-1."""
+
+    def make_config(numb_steps: int, *, with_energy: bool) -> dict:
+        config = _make_config(*data, numb_steps=numb_steps)
+        config["model"] = {
+            "type_map": ["O", "H"],
+            "descriptor": {
+                "type": "dpa1",
+                "sel": 12,
+                "rcut_smth": 0.5,
+                "rcut": 3.0,
+                "neuron": [4, 8],
+                "axis_neuron": 4,
+                "attn": 4,
+                "attn_layer": 1,
+                "attn_dotr": True,
+                "seed": 1,
+            },
+            "fitting_net": {"neuron": [6, 6], "seed": 1},
+            "data_stat_nbatch": 1,
+        }
+        config["learning_rate"].update(start_lr=0.05, stop_lr=0.05, decay_steps=100)
+        config["loss"].update(
+            start_pref_e=1.0 if with_energy else 0.0,
+            limit_pref_e=1.0 if with_energy else 0.0,
+            start_pref_f=10.0,
+            limit_pref_f=10.0,
+        )
+        config["optimizer"] = {"type": "HybridMuon", "weight_decay": 0.0}
+        config["training"].update(zero_stage=1, disp_freq=100, save_freq=100)
+        return resolve_training(config)[0]
+
+    # Phase 1: force-only training leaves the fitting output bias without a gradient.
+    phase1 = get_trainer(make_config(2, with_energy=False))
+    phase1.run()
+    phase1.close()
+    dist.barrier()
+
+    ckpt2 = torch.load("model.ckpt-2.pt", map_location="cpu", weights_only=True)
+    beta1, beta2 = ckpt2["optimizer"]["param_groups"][0]["adam_betas"]
+    torch.testing.assert_close(
+        ckpt2["optimizer"]["param_groups"][0]["beta1_pow_device"],
+        torch.tensor(beta1**2),
+        rtol=0.0,
+        atol=1e-6,
+    )
+    names = [aliases[0] for aliases, _ in ckpt2["optimizer_parameters"]]
+    delayed_slots = [
+        i for i in range(len(names)) if i not in ckpt2["optimizer"]["state"]
+    ]
+    assert len(delayed_slots) == 1
+
+    # Phase 2: enabling energy activates the delayed bias on rank 0 while rank 1's
+    # Adam parameters stay on the shared group clock across two updates.
+    source2 = TrainingSource.load(restart_model="model.ckpt-2.pt")
+    phase2 = get_trainer(
+        make_config(5, with_energy=True), TrainingBindings(source=source2)
+    )
+    phase2.on_train_begin()
+    phase2.train_step(phase2.tasks["Default"], 2)
+    phase2.train_step(phase2.tasks["Default"], 3)
+    phase2.save_checkpoint(4)
+    dist.barrier()
+
+    local = phase2.optimizer.optim
+    live_unsplit_adam = sum(
+        1
+        for slot in local.state.values()
+        if "exp_avg" in slot and "bias_correction1" not in slot
+    )
+    # Rank 0 split onto per-parameter clocks; rank 1 remains live on the group clock.
+    assert local._per_parameter_adam_clock == (rank == 0)
+    if rank == 1:
+        assert live_unsplit_adam > 0
+
+    ckpt4 = torch.load("model.ckpt-4.pt", map_location="cpu", weights_only=True)
+    group4 = ckpt4["optimizer"]["param_groups"][0]
+    assert "beta1_pow_device" not in group4 and "beta2_pow_device" not in group4
+    delayed = delayed_slots[0]
+    for slot_id, slot in ckpt4["optimizer"]["state"].items():
+        if "exp_avg" not in slot:
+            continue
+        steps = 2 if slot_id == delayed else 4
+        torch.testing.assert_close(
+            slot["bias_correction1"],
+            torch.tensor(1.0 - beta1**steps),
+            rtol=0.0,
+            atol=1e-6,
+        )
+        torch.testing.assert_close(
+            slot["bias_correction2"],
+            torch.tensor(1.0 - beta2**steps),
+            rtol=0.0,
+            atol=1e-6,
+        )
+
+    # Phase 3: restarting from ckpt-4 must match uninterrupted continuation on step 5.
+    source4 = TrainingSource.load(restart_model="model.ckpt-4.pt")
+    resumed = get_trainer(
+        make_config(5, with_energy=True), TrainingBindings(source=source4)
+    )
+    resumed.on_train_begin()
+    phase2.train_step(phase2.tasks["Default"], 4)
+    resumed.train_step(resumed.tasks["Default"], 4)
+    for expected, actual in zip(
+        phase2._unwrapped.parameters(), resumed._unwrapped.parameters(), strict=True
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0.0, atol=1e-6)
+
+    # Saving again after uninterrupted continuation must still report rank 1's 5-step clock.
+    phase2.save_checkpoint(5)
+    dist.barrier()
+    ckpt5 = torch.load("model.ckpt-5.pt", map_location="cpu", weights_only=True)
+    assert "beta1_pow_device" not in ckpt5["optimizer"]["param_groups"][0]
+    for slot_id, slot in ckpt5["optimizer"]["state"].items():
+        if "exp_avg" not in slot:
+            continue
+        steps = 3 if slot_id == delayed else 5
+        torch.testing.assert_close(
+            slot["bias_correction1"],
+            torch.tensor(1.0 - beta1**steps),
+            rtol=0.0,
+            atol=1e-6,
+        )
+    phase2.close()
+    resumed.close()
+    return {"live_unsplit_adam": live_unsplit_adam}
+
+
+def test_zero_stage_1_reconciles_split_muon_adam_clocks(
+    data: tuple[str, str],
+) -> None:
+    first, second = run_two_ranks(
+        _worker_zero_stage_muon_split_clock, data, shared=True
+    )
+    assert first["live_unsplit_adam"] == 0
+    assert second["live_unsplit_adam"] > 0
+
+
 def _experts_config(data: tuple[str, str], multi_task: bool) -> dict:
     """The router uses element weights on every frame."""
     descriptor = {
         "sel": 40,
         "seed": 1,
-        "use_amp": False,
         "add_chg_spin_ebd": True,
         "default_chg_spin": [0.0, 1.0],
         "moe": {"n_experts": 3, "mat_prob": 0.0},
@@ -647,7 +994,7 @@ def _worker_experts_train(rank: int, config: dict) -> dict:
 
 
 def _check_experts(config: dict) -> None:
-    weights, other = _run_two_ranks(_worker_experts_train, config)
+    weights, other = run_two_ranks(_worker_experts_train, config)
     torch.testing.assert_close(weights, other)
     # Expert and element weights start at zero. Only multiple tasks need
     # trainable task increments alongside the shared weights.
@@ -672,7 +1019,6 @@ def test_ddp_experts(data: tuple[str, str], multi_task: bool) -> None:
     _check_experts(config)
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_ddp_experts_compiled(data: tuple[str, str]) -> None:
     config = _experts_config(data, multi_task=False)
     config["training"]["enable_compile"] = True
@@ -730,6 +1076,6 @@ def _worker_experts_gradients(rank: int, data: tuple[str, str]) -> dict:
 
 def test_element_rows_reduce_to_the_whole_average(data: tuple[str, str]) -> None:
     """Reducing rows of the present elements agrees with full all-reduce."""
-    for result in _run_two_ranks(_worker_experts_gradients, data):
+    for result in run_two_ranks(_worker_experts_gradients, data):
         assert result["error"] < 1e-4
         assert 0 < result["reduced"] < result["whole"]

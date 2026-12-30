@@ -8,6 +8,9 @@ from typing import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
+from deepmd.dpmodel.neighbor.nlist import (
+    apply_pair_exclusion_nlist,
+)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import (
@@ -18,12 +21,9 @@ if TYPE_CHECKING:
 class NeighborList:
     """Strategy that builds the extended neighbor environment from local atoms.
 
-    Implementations turn local coordinates into the extended representation: the
-    coordinates and atom types of local-plus-ghost (periodic-image) atoms, a
-    candidate neighbor list indexing the extended atoms, and a mapping from each
-    extended atom to its local owner. Implementations may retain search storage
-    and neighbor candidates, while ``rcut``/``sel`` are supplied by the model at
-    call time. Returned geometry always describes the current coordinates.
+    Implementations may retain candidate pairs and search storage across
+    calls. Each build evaluates the current coordinates at the cutoff and
+    mixed limit supplied by the model.
     """
 
     def build(
@@ -41,31 +41,48 @@ class NeighborList:
         Parameters
         ----------
         coord
-            local coordinates, shape (nf, nloc, 3) or (nf, nloc*3).
+            Local coordinates with shape (nf, nloc, 3) or (nf, 3 * nloc).
         atype
-            local atom types, shape (nf, nloc).
+            Local atom types with shape (nf, nloc).
         box
-            simulation cell, shape (nf, 3, 3) or (nf, 9); ``None`` for non-periodic.
+            Cells with shape (nf, 3, 3) or (nf, 9). Omit for nonperiodic frames.
         rcut
-            cutoff radius.
+            Cutoff radius in Å.
         sel
-            number of selected neighbors per type.
+            The sum of sel sets the mixed neighbor limit. The model applies
+            per-type quotas to the selected row. The model ranks oversized
+            rows after provider exclusions, then truncates by distance.
         pair_excl : PairExcludeMask or None, optional
             When provided, excluded type pairs are erased from the returned
             neighbor list (entries set to ``-1``) by calling
             :func:`~deepmd.dpmodel.neighbor.nlist.apply_pair_exclusion_nlist`.
-            Subclasses are expected to apply this filter before returning.
+            To preserve vacancies without backfilling, select at most
+            ``sum(sel)`` candidates before clearing excluded slots. Providers
+            overriding build must apply these exclusions before returning.
 
         Returns
         -------
         extended_coord
-            shape (nf, nall, 3).
+            Local and periodic image coordinates with shape (nf, nall, 3).
         extended_atype
-            shape (nf, nall).
+            Local and periodic image types with shape (nf, nall).
         nlist
             Candidate rows with shape (nf, nloc, nnei), indexing the extended
             atoms. A value of -1 denotes a vacant slot.
         mapping
-            shape (nf, nall), mapping each extended atom to its local owner.
+            Local owner of each extended atom with shape (nf, nall).
         """
+        positions, types, rows, owners = self._build(coord, atype, box, rcut, sel)
+        rows = apply_pair_exclusion_nlist(rows, types, pair_excl)
+        return positions, types, rows, owners
+
+    def _build(
+        self,
+        coord: Array,
+        atype: Array,
+        box: Array | None,
+        rcut: float,
+        sel: list[int],
+    ) -> tuple[Array, Array, Array, Array]:
+        """Select geometric candidates before model-level pair exclusions."""
         raise NotImplementedError

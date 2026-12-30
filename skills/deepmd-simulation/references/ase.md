@@ -27,7 +27,8 @@ atoms = read(
     atom_style="atomic",
     Z_of_type={1: 8, 2: 1},
 )
-atoms.calc = DP(model="model.pt2")
+calculator = DP(model="model.pt2")
+atoms.calc = calculator
 print(atoms.get_chemical_formula(), atoms.pbc, atoms.calc.type_dict)
 energy = atoms.get_potential_energy()
 forces = atoms.get_forces()
@@ -53,57 +54,81 @@ Expect `H128O64`, three periodic axes and a first force near
 For a molecule in free space set `pbc=False` and omit stress. The
 calculator accepts either zero or three periodic axes.
 
-## Advance two steps at constant energy
+## Initialize dynamics
 
-Initialize velocities at 300 K, remove center-of-mass motion and use a
-0.5 fs step. Choose fresh output paths for each run.
+Skip to “Relax a structure” for a direct relaxation. For dynamics,
+keep the checked structure `atoms` unchanged. Initialize a copy with
+velocities at 300 K, remove center-of-mass motion and set a 0.5 fs step.
+Each integrator below starts from this same state.
 
 ```python
 from ase import units
 from ase.md.velocitydistribution import Stationary, thermalize_momenta
+
+initial = atoms.copy()
+thermalize_momenta(initial, temperature_K=300, rng=np.random.default_rng(42))
+Stationary(initial)
+dt = 0.5 * units.fs
+```
+
+### Constant energy with Velocity Verlet
+
+Choose fresh output paths for each run.
+
+```python
 from ase.md.verlet import VelocityVerlet
 
-thermalize_momenta(atoms, temperature_K=300, rng=np.random.default_rng(42))
-Stationary(atoms)
-dt = 0.5 * units.fs
-with VelocityVerlet(atoms, timestep=dt, trajectory="nve.traj", logfile="nve.log") as md:
+system = initial.copy()
+system.calc = calculator
+with VelocityVerlet(
+    system, timestep=dt, trajectory="nve.traj", logfile="nve.log"
+) as md:
     md.run(2)
-print(atoms.get_total_energy())
+print(system.get_total_energy())
 ```
 
 Check `nve.log` and `nve.traj` for the initial state and two steps.
 Use total energy, including kinetic energy, to check drift over longer
-NVE runs with progressively smaller time steps. To evaluate saved
-configurations, reuse the calculator on each frame.
+NVE runs with progressively smaller time steps.
+
+Run the following block only after the Velocity Verlet example. It
+evaluates each saved configuration with the same calculator.
 
 ```python
 from ase.io import iread
 
 for index, frame in enumerate(iread("nve.traj", index=":")):
-    frame.calc = atoms.calc
+    frame.calc = calculator
     print(index, frame.get_potential_energy())
 ```
 
-For temperature or pressure control, choose one integrator below in
-place of Velocity Verlet. Start from the checked structure with the
-initialized velocities and time step above. Langevin friction is in
-inverse time. Isotropic NPT requires a fully periodic structure and
-pressure in eV/Å³. Here the target pressure is 1 bar.
+### Constant temperature with Langevin dynamics
+
+Specify the friction in inverse time.
 
 ```python
 from ase.md.langevin import Langevin
 
+system = initial.copy()
+system.calc = calculator
 with Langevin(
-    atoms, timestep=dt, temperature_K=300, friction=0.01 / units.fs, fixcm=False
+    system, timestep=dt, temperature_K=300, friction=0.01 / units.fs, fixcm=False
 ) as md:
     md.run(2)
 ```
 
+### Constant pressure and temperature
+
+Isotropic NPT requires a fully periodic structure and pressure in eV/Å³.
+Here the target pressure is 1 bar.
+
 ```python
 from ase.md.nose_hoover_chain import IsotropicMTKNPT
 
+system = initial.copy()
+system.calc = calculator
 with IsotropicMTKNPT(
-    atoms,
+    system,
     timestep=dt,
     temperature_K=300,
     pressure_au=1.0 * units.bar,
@@ -117,13 +142,15 @@ with IsotropicMTKNPT(
 
 Start from the checked structure. BFGS returns whether the maximum force
 fell below 0.05 eV/Å within two steps. Inspect convergence before using a
-result. To vary the cell as well, pass `FrechetCellFilter(atoms)` from
-`ase.filters` in place of `atoms` for a fully periodic structure.
+result. To vary the cell as well, pass `FrechetCellFilter(system)` from
+`ase.filters` in place of `system` for a fully periodic structure.
 
 ```python
 from ase.optimize import BFGS
 
-opt = BFGS(atoms, trajectory="positions.traj")
+system = atoms.copy()
+system.calc = calculator
+opt = BFGS(system, trajectory="positions.traj")
 print(opt.run(fmax=0.05, steps=2))
 ```
 
@@ -139,12 +166,13 @@ print(opt.run(fmax=0.05, steps=2))
   `potential` open. Set the device, head and neighbor search on that
   predictor. For a path, set `DEVICE` before starting Python, for example
   `DEVICE=cuda:0` for a compatible export on the first visible GPU.
-- Leave neighbor search on `"auto"` initially. For full neighborhoods
-  `neighbor_graph_method` also accepts `"vesin"`, `"nv"`, `"cell"`,
-  `"ase"` or `"dense"`. For bounded neighborhoods use `nlist_backend`
-  with `"native"`, `"vesin"` or `"nv"`. The default `neighbor_skin=1.0` Å
-  permits candidate reuse where supported. For unrelated structures use
-  `neighbor_skin=0.0`. The model cutoff remains unchanged.
+- With a model path, start with automatic neighbor search. To select a
+  method, use `neighbor_graph_method` for full neighborhoods and
+  `nlist_backend` for bounded neighborhoods. See
+  `dp skills read deepmd-python-inference references/model-artifacts.md`
+  for available searches and restrictions. The default `neighbor_skin=1.0` Å
+  permits reuse of candidate neighbors where supported. Use
+  `neighbor_skin=0.0` for unrelated structures. The model cutoff stays fixed.
 
 Provide only the inputs your model uses. Set `atoms.info["charge_spin"]`
 to the total charge and spin multiplicity, e.g. `[0, 1]` for a neutral
@@ -172,12 +200,13 @@ nio = Atoms("NiO", positions=positions, pbc=False)
 nio.calc = DP(model="model.ckpt-2.pt")
 nio.set_initial_magnetic_moments(moments)
 active = nio.calc.get_property("magnetic_mask", nio)
+np.testing.assert_array_equal(active, [True, False])
 print(nio.calc.get_property("magnetic_forces", nio)[active])
 print(BFGS(SpinFilter(nio)).run(fmax=1e-4, steps=2))
 print(nio.get_initial_magnetic_moments())
 ```
 
-Check that only Ni contributes a magnetic force. `SpinFilter` varies
+Only Ni is active in this NiO example. `SpinFilter` varies
 active moments only. Set `relax_positions=True` to optimize positions as
 well. The threshold then applies to both atomic force norms in eV/Å and
 magnetic force norms in eV/μB.

@@ -1,19 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """End-to-end parity of the PyTorch DPA4 accelerated inference paths."""
 
-from typing import (
-    Any,
+import copy
+from types import (
+    SimpleNamespace,
 )
 
 import numpy as np
 import pytest
 import torch
 
-try:
-    import deepmd.execution.runtime.cxx_op  # noqa: F401
-except ImportError:
-    pass
-
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
 )
@@ -30,23 +29,32 @@ from deepmd.execution.descriptors.dpa4_nn.so2 import (
 from deepmd.execution.descriptors.dpa4_nn.wignerd import (
     WignerDCalculator,
 )
+from deepmd.execution.kernels import (
+    dispatch,
+)
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
     edge_radial,
     grid_pair,
     so2_conv,
+    so2_conv_train,
+    wigner_dense,
+    wigner_runs,
     zonal_scatter,
 )
-from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
-    SO2_VALUE_PATH_TRITON_AVAILABLE,
+from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+    TRITON_AVAILABLE,
 )
-from deepmd.execution.kernels.graph.gpu.nv.triton_force import (
-    FORCE_ASSEMBLY_TRITON_AVAILABLE,
+from deepmd.execution.kernels.dpa4.topology import (
+    edge_csr,
 )
 from deepmd.execution.kernels.launch.gpu.nv.cutile_configs import (
     CUTILE_AVAILABLE,
 )
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
 )
 
 from ....cases.data.neighbor_lists import (
@@ -56,55 +64,30 @@ from ....cases.models.dpa4 import (
     four_atom_spin_inputs,
     jitter_zero_arrays,
 )
+from ....cases.models.native_spin import (
+    NATIVE_SPIN_CONFIG,
+)
+from ...support.dpa4_kernels import (
+    kernel_descriptor,
+    trace_so2,
+)
+from ...support.dpa4_parity import (
+    perturb_parameters,
+)
+from .conditioning import (
+    assert_conditioned,
+    deviations,
+)
+
+pytestmark = pytest.mark.usefixtures("portable_baseline")
+requires_cuda = pytest.mark.skipif(
+    not is_nvidia(dispatch.backend_device_type()), reason="Requires an NVIDIA GPU"
+)
 
 
-@pytest.fixture(autouse=True)
-def _portable_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start each comparison with the unfused path, independent of the environment."""
-    for name in (
-        "DP_TRITON_INFER",
-        "DP_CUDA_INFER",
-        "DP_CUTILE_INFER",
-        "DP_CUTE_INFER",
-        "DP_TRITON_TRAIN",
-        "DP_CUDA_TRAIN",
-    ):
-        monkeypatch.setenv(name, "0")
-
-
-def _make_descriptor(
-    ntypes: int,
-    sel: list[int],
-    rcut: float,
-    precision: str = "float32",
-    *,
-    bridged: bool = False,
-    env_exp: int | list[int] | None = None,
-    **overrides: Any,
-) -> DescrptDPA4:
-    options = {
-        "ntypes": ntypes,
-        "sel": sel,
-        "rcut": rcut,
-        "env_exp": env_exp,
-        "channels": 32,
-        "n_radial": 8,
-        "lmax": 2,
-        "mmax": 1,
-        "n_blocks": 2,
-        "mixing_layers": 3,
-        "radial_so2_mode": "degree_channel",
-        "radial_so2_rank": 1,
-        "n_atten_head": 1,
-        "grid_branch": [1, 1, 1],
-        "s2_activation": [False, True],
-        "random_gamma": False,
-        "precision": precision,
-        "seed": 7,
-        "type_map": ["O", "H"][:ntypes] if bridged else None,
-        "contact_clamp": 0.75 if bridged else None,
-    }
-    return DescrptDPA4(**{**options, **overrides})
+def _require_convolution() -> None:
+    if not (so2_conv.op_available() and wigner_runs.op_available()):
+        pytest.skip("Requires CUDA convolution and Wigner runs operators")
 
 
 @pytest.mark.parametrize(
@@ -123,7 +106,7 @@ def test_fp32_only_cuda_bindings(
     monkeypatch.setattr(grid_pair, "op_available", lambda: True)
     monkeypatch.setattr(zonal_scatter, "op_available", lambda: True)
 
-    descriptor = _make_descriptor(
+    descriptor = kernel_descriptor(
         2, [20], 4.0, precision=precision, env_exp=env_exp
     ).eval()
     initial_embeddings = [
@@ -163,18 +146,37 @@ def test_profitability_counts_the_shared_parity_block() -> None:
     a shape whose plain layer exceeds the budget can stay within it.
     """
 
-    def conv(parity: bool) -> object:
+    def conv(parity: bool) -> SimpleNamespace:
         # lmax 1, focus width 64, two focus streams: 73728 multiply-adds per
         # plain layer and 57344 with the shared parity block.
-        return type(
-            "Conv", (), {"so2_focus_dim": 64, "lmax": 1, "n_focus": 2, "parity": parity}
-        )()
+        return SimpleNamespace(so2_focus_dim=64, lmax=1, n_focus=2, parity=parity)
 
     assert not so2_conv._profitable(conv(False))
     assert so2_conv._profitable(conv(True))
 
 
-def test_cuda_edge_csr_preserves_symbolic_node_count() -> None:
+@pytest.mark.parametrize(
+    ("ridge_scale", "depth", "expected"),
+    [(0.14, 2, False), (0.14, 3, True), (0.27, 2, True)],
+)
+def test_degree_one_dispatch_by_device_ridge(
+    monkeypatch: pytest.MonkeyPatch, ridge_scale: float, depth: int, expected: bool
+) -> None:
+    conv = SimpleNamespace(
+        parity=True,
+        so2_focus_dim=32,
+        lmax=1,
+        n_focus=1,
+        so2_linears=[None] * depth,
+        _triton_value_path=object(),
+    )
+    monkeypatch.setattr(so2_conv, "_device_ridge_scale", lambda: ridge_scale)
+    assert so2_conv._profitable(conv) is expected
+    conv._triton_value_path = None
+    assert so2_conv._profitable(conv)
+
+
+def test_edge_csr_preserves_symbolic_node_count() -> None:
     """Keep the CSR row-pointer length tied to the dynamic node axis."""
 
     class EdgeCSR(torch.nn.Module):
@@ -183,7 +185,7 @@ def test_cuda_edge_csr_preserves_symbolic_node_count() -> None:
             key: torch.Tensor,
             nodes: torch.Tensor,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            return so2_conv.edge_csr(key, nodes.shape[0])
+            return edge_csr(key, nodes.shape[0])
 
     key = torch.tensor([0, 2, 1, 6, 2, 0, 5, 3, 6, 4, 1])
     nodes = torch.empty(7)
@@ -207,14 +209,14 @@ def test_cuda_edge_csr_preserves_symbolic_node_count() -> None:
     torch.testing.assert_close(row_ptr, torch.tensor([0, 2, 4, 5, 6, 8]))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@requires_cuda
 @pytest.mark.usefixtures("calibrated_so2_device")
 class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
     def setup_method(self) -> None:
         TestCaseSingleFrameWithNlist.setUp(self)
         self.device = env.DEVICE
 
-    def _inputs(self):
+    def _inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         coord = torch.tensor(
             self.coord_ext, dtype=torch.float32, device=self.device, requires_grad=True
         )
@@ -222,12 +224,67 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
         nlist = torch.tensor(self.nlist, dtype=torch.int64, device=self.device)
         return coord, atype, nlist
 
-    def _step(self, descriptor: DescrptDPA4) -> tuple[np.ndarray, np.ndarray]:
+    def _step(self, descriptor: DescrptDPA4) -> tuple[torch.Tensor, torch.Tensor]:
         """Evaluate one descriptor output and its coordinate gradient."""
         coord, atype, nlist = self._inputs()
         output = descriptor(coord, atype, nlist)[0]
         gradient = torch.autograd.grad(output.sum(), coord)[0]
-        return output.detach().cpu().numpy(), gradient.detach().cpu().numpy()
+        return output.detach(), gradient.detach()
+
+    @pytest.mark.usefixtures("deterministic_reductions")
+    @pytest.mark.parametrize(("degree", "rank", "amp"), [(4, 26, False), (2, 1, True)])
+    def test_convolution_gradient_by_layout(
+        self, monkeypatch: pytest.MonkeyPatch, degree: int, rank: int, amp: bool
+    ) -> None:
+        """Forward and adjoint must support the tile size and active precision."""
+        _require_convolution()
+        monkeypatch.setenv("DP_AMP_INFER", "1" if amp else "0")
+        model = kernel_descriptor(
+            self.nt,
+            self.sel_mix,
+            self.rcut,
+            lmax=degree,
+            radial_so2_rank=rank,
+            parity=True,
+        )
+        data = jitter_zero_arrays(model.serialize(), np.random.default_rng(712))
+        # Under autocast, keep the geometry operators identical so that
+        # rounding before a BF16 projection cannot change the comparison.
+        if amp:
+            monkeypatch.setenv("DP_CUDA_INFER", "1")
+        expected = self._step(DescrptDPA4.deserialize(data).to(self.device).eval())
+        monkeypatch.setenv("DP_CUDA_INFER", "2")
+        accelerated = DescrptDPA4.deserialize(data).to(self.device).eval()
+        actual = self._step(accelerated)
+        if amp:
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        else:
+            torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-5)
+
+    def test_bessel_small_distance(self) -> None:
+        """The bare sinc derivative vanishes smoothly at the origin."""
+        if not edge_radial.op_available():
+            pytest.skip("DPA4 CUDA radial operators are unavailable")
+        freq = torch.tensor([torch.pi / 2], device=self.device)
+        x = freq.new_tensor([0.0, 1e-7, 1e-5, 0.249, 0.251]) / freq
+        x.requires_grad_()
+        factor = torch.ones_like(freq)
+        _, value = edge_radial.edge_radial(
+            x,
+            torch.ones_like(x),
+            freq,
+            factor,
+            factor[:0],
+            4.0,
+            0.0,
+            edge_radial.BESSEL,
+        )
+        (grad,) = torch.autograd.grad(value.sum(), x)
+        t = freq.double() * x.double()
+        reference = freq * torch.sinc(t / torch.pi)
+        (expected,) = torch.autograd.grad(reference.sum(), x)
+        torch.testing.assert_close(value[:, 0], reference.float())
+        torch.testing.assert_close(grad, expected, atol=5e-9, rtol=1e-5)
 
     def test_serialized_radial_basis_reaches_fused_inference(
         self, monkeypatch: pytest.MonkeyPatch
@@ -235,7 +292,7 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
         """Fused inference of a deserialized descriptor reads its learned basis."""
         if not edge_radial.op_available():
             pytest.skip("DPA4 CUDA radial operators are unavailable")
-        data = _make_descriptor(self.nt, self.sel_mix, self.rcut).serialize()
+        data = kernel_descriptor(self.nt, self.sel_mix, self.rcut).serialize()
         data = jitter_zero_arrays(data, np.random.default_rng(73))
         variables = data["@variables"]
         variables["radial_basis.adam_freqs"] = (
@@ -243,7 +300,7 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
         )
         reference = DescrptDPA4.deserialize(data).to(self.device).eval()
         output_ref, gradient_ref = self._step(reference)
-        assert np.max(np.abs(gradient_ref)) > 1e-10
+        assert gradient_ref.abs().max() > 1e-10
 
         monkeypatch.setenv("DP_CUDA_INFER", "1")
         restored = DescrptDPA4.deserialize(data).to(self.device).eval()
@@ -251,15 +308,20 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
         calls: list[tuple[int, ...]] = []
         original = edge_radial.EdgeRadialCuda.__call__
 
-        def spy(operator, edge_len, keep):
+        def spy(
+            operator: edge_radial.EdgeRadialCuda,
+            edge_len: torch.Tensor,
+            keep: torch.Tensor,
+        ) -> tuple[torch.Tensor, ...]:
             calls.append(tuple(edge_len.shape))
             return original(operator, edge_len, keep)
 
         monkeypatch.setattr(edge_radial.EdgeRadialCuda, "__call__", spy)
         output, gradient = self._step(restored)
         assert calls, "the fused radial operator was not used"
-        np.testing.assert_allclose(output, output_ref, rtol=2e-4, atol=2e-5)
-        np.testing.assert_allclose(gradient, gradient_ref, rtol=2e-4, atol=2e-5)
+        torch.testing.assert_close(
+            (output, gradient), (output_ref, gradient_ref), rtol=2e-4, atol=2e-5
+        )
 
     @pytest.mark.parametrize("l_schedule", [[1, 2], [2, 1]])  # rising and falling
     def test_fused_convolution_of_a_lower_degree_block_with_two_focus_streams(
@@ -271,9 +333,8 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
         degree of the descriptor against the node features of the block, which
         span only the block's own degree.
         """
-        if not so2_conv.op_available():
-            pytest.skip("DPA4 CUDA convolution operators are unavailable")
-        data = _make_descriptor(
+        _require_convolution()
+        data = kernel_descriptor(
             self.nt,
             self.sel_mix,
             self.rcut,
@@ -289,12 +350,20 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
         monkeypatch.setenv("DP_CUDA_INFER", "2")
         fused = DescrptDPA4.deserialize(data).to(self.device).eval()
         assert all(block.so2_conv._cuda_conv_fn is not None for block in fused.blocks)
-        assert all(block.so2_conv._cuda_conv_fn._compete for block in fused.blocks)
+        assert all(
+            block.so2_conv._cuda_conv_fn.requires_dense_rotation
+            for block in fused.blocks
+        )
+        calls = trace_so2(monkeypatch, fused)
         output, gradient = self._step(fused)
-        np.testing.assert_allclose(output, output_ref, rtol=2e-4, atol=2e-5)
-        np.testing.assert_allclose(gradient, gradient_ref, rtol=2e-4, atol=2e-5)
+        assert l_schedule.index(1) in calls["_cuda_conv_fn"]
+        torch.testing.assert_close(
+            (output, gradient), (output_ref, gradient_ref), rtol=2e-4, atol=2e-5
+        )
 
-    def test_bridged_inference_takes_the_fused_convolution(self, monkeypatch) -> None:
+    def test_bridged_inference_takes_the_fused_convolution(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A bridged descriptor runs the fused convolution and matches the dense path.
 
         The contact clamp acts on the edge lengths before the envelope and the
@@ -305,16 +374,16 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
         of their clamp, where the clamped descriptor differs from the
         unbridged one.
         """
-        if not so2_conv.op_available():
-            pytest.skip("the DPA4 CUDA inference operators are unavailable")
-        if not SO2_VALUE_PATH_TRITON_AVAILABLE:
+        _require_convolution()
+        if not TRITON_AVAILABLE:
             pytest.skip("Triton is unavailable")
 
-        data = _make_descriptor(
+        data = kernel_descriptor(
             self.nt,
             self.sel_mix,
             self.rcut,
-            bridged=True,
+            type_map=["O", "H"],
+            contact_clamp=0.75,
         ).serialize()
         # Pair distances of the fixture in Å: O-O 1.0 and 2.0, O-H 1.0 and
         # sqrt(2). With the edges below, the O-O pair at 1.0 and the O-H
@@ -337,7 +406,7 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
         dense_output, dense_gradient = self._step(dense)
         control = DescrptDPA4.deserialize(unbridged).to(self.device).eval()
         control_output, _ = self._step(control)
-        assert np.abs(dense_output - control_output).max() > 1e-3
+        assert (dense_output - control_output).abs().max() > 1e-3
 
         monkeypatch.setenv("DP_TRITON_INFER", "1")
         monkeypatch.setenv("DP_CUDA_INFER", "2")
@@ -347,16 +416,18 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
             for module in accelerated.modules()
             if isinstance(module, SO2Convolution)
         )
-        if conv._cuda_conv_fn is None:
-            pytest.skip("the descriptor layout has no fused CUDA convolution")
+        assert conv._cuda_conv_fn is not None
         assert conv._flash_atten_fn is not None
         assert conv._cuda_value_train is None
         assert accelerated._wigner_free_conv
         assert not accelerated._build_full_wigner()
 
-        output, gradient = self._step(accelerated)
-        np.testing.assert_allclose(output, dense_output, rtol=2e-4, atol=2e-5)
-        np.testing.assert_allclose(gradient, dense_gradient, rtol=2e-4, atol=2e-5)
+        calls = trace_so2(monkeypatch, accelerated)
+        actual = self._step(accelerated)
+        assert "_cuda_conv_fn" in calls
+        torch.testing.assert_close(
+            actual, (dense_output, dense_gradient), rtol=2e-4, atol=2e-5
+        )
 
     @pytest.mark.parametrize(
         ("backend", "env_exp"),
@@ -365,25 +436,29 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
     def test_forward_and_coordinate_gradient(
         self, monkeypatch: pytest.MonkeyPatch, backend: str, env_exp: int | None
     ) -> None:
-        if backend == "triton" and not FORCE_ASSEMBLY_TRITON_AVAILABLE:
+        if backend == "cuda":
+            _require_convolution()
+            if not (edge_radial.op_available() and wigner_dense.op_available()):
+                pytest.skip("Requires CUDA radial and Wigner operators")
+        if backend == "triton" and not TRITON_AVAILABLE:
             pytest.skip("Triton is unavailable")
         if backend == "cutile" and not CUTILE_AVAILABLE:
             pytest.skip("cuda.tile is unavailable")
 
-        data = _make_descriptor(
+        data = kernel_descriptor(
             self.nt, self.sel_mix, self.rcut, env_exp=env_exp
         ).serialize()
         data = jitter_zero_arrays(data, np.random.default_rng(73))
         reference = DescrptDPA4.deserialize(data).to(self.device).eval()
 
-        levels = {
-            "triton": ("2", "0", "0"),
-            "cuda": ("0", "2", "0"),
-            "cutile": ("0", "0", "1"),
+        output_ref, grad_ref = self._step(reference)
+        assert grad_ref.abs().max() > 1e-10
+        setting, level, binding = {
+            "triton": ("DP_TRITON_INFER", "2", "_triton_value_path"),
+            "cuda": ("DP_CUDA_INFER", "2", "_cuda_conv_fn"),
+            "cutile": ("DP_CUTILE_INFER", "1", "_cutile_value_path"),
         }[backend]
-        monkeypatch.setenv("DP_TRITON_INFER", levels[0])
-        monkeypatch.setenv("DP_CUDA_INFER", levels[1])
-        monkeypatch.setenv("DP_CUTILE_INFER", levels[2])
+        monkeypatch.setenv(setting, level)
         accelerated = DescrptDPA4.deserialize(data).to(self.device).eval()
 
         so2 = next(
@@ -401,8 +476,7 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
             assert so2._triton_value_path is not None
             assert wigner._use_triton_monomials
         elif backend == "cuda":
-            if so2._cuda_conv_fn is None:
-                pytest.skip("DPA4 CUDA operators are unavailable")
+            assert so2._cuda_conv_fn is not None
             assert accelerated._cuda_radial_fn is not None
             assert accelerated._cuda_wigner_fn is not None
         else:
@@ -410,11 +484,10 @@ class TestDPA4AcceleratedParity(TestCaseSingleFrameWithNlist):
             assert so2._cutile_value_path is not None
             assert wigner._use_cutile_monomials
 
-        output_ref, grad_ref = self._step(reference)
-        assert np.max(np.abs(grad_ref)) > 1e-10
-        output, grad = self._step(accelerated)
-        np.testing.assert_allclose(output, output_ref, rtol=2e-4, atol=2e-5)
-        np.testing.assert_allclose(grad, grad_ref, rtol=2e-4, atol=2e-5)
+        calls = trace_so2(monkeypatch, accelerated)
+        actual = self._step(accelerated)
+        assert binding in calls
+        torch.testing.assert_close(actual, (output_ref, grad_ref), rtol=2e-4, atol=2e-5)
 
 
 def test_launch_tables_follow_the_current_device(
@@ -439,6 +512,19 @@ def test_launch_tables_follow_the_current_device(
         {"GPU": {"gate": {key: (8, 4, 2)}}, "GPU A": {"gate": {key: (16, 4, 2)}}},
     )
     assert tables.entries("gate")[key] == (16, 4, 2)
+    missing = (16, 2)
+    with tables.trial("gate", key) as install:
+        install(None)
+        assert tables.entries("gate")[key] is None
+        with (
+            pytest.raises(RuntimeError, match="discard trial"),
+            tables.trial("gate", missing) as trial,
+        ):
+            trial((16, 4, 2))
+            assert tables.entries("gate")[missing] == (16, 4, 2)
+            raise RuntimeError("discard trial")
+        assert missing not in tables.entries("gate")
+    assert tables.entries("gate")[key] == (16, 4, 2)
     tables.entries("gate")[key] = (32, 8, 1)
     current = 1
     assert tables.entries("gate")[key] == (8, 4, 2)
@@ -458,7 +544,7 @@ def test_packed_weights_follow_replaced_parameters(operation: str) -> None:
     )
 
     def convolution(seed: int) -> SO2Convolution:
-        descriptor = _make_descriptor(2, [8], 4.0, parity=True, seed=seed).eval()
+        descriptor = kernel_descriptor(2, [8], 4.0, parity=True, seed=seed).eval()
         return descriptor.blocks[0].so2_conv
 
     source, target = convolution(3), convolution(4)
@@ -473,45 +559,19 @@ def test_packed_weights_follow_replaced_parameters(operation: str) -> None:
     torch.testing.assert_close(kernel._pack_weights(), expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("lmax", [2, 6])
-def test_wigner_kernels_are_device_buffers_outside_the_state_dict(lmax: int) -> None:
-    """Device moves preserve the active, configuration-derived Wigner kernels."""
-    calculator = WignerDCalculator(lmax, precision="float32").float()
-    tables = {
-        name: value
-        for name, value in calculator.named_buffers()
-        if name.startswith("_small_order_") or name == "_l2_monomial_coeff"
-    }
-    assert "_small_order_C_l2" in tables
-    assert "_l2_monomial_coeff" in tables
-    assert tables.keys().isdisjoint(calculator.state_dict())
-
-    # The identity rotation exposes every entry of the degree-two diagonal.
-    # Alter the converted buffer to detect a stale reference to the FP64 table.
-    coeff = tables["_small_order_C_l2"]
-    quaternion = coeff.new_tensor([[1.0, 0.0, 0.0, 0.0]])
-    rotation, _ = calculator(quaternion)
-    block = rotation[0, 4:9, 4:9]
-    torch.testing.assert_close(
-        block, torch.eye(5, device=coeff.device, dtype=coeff.dtype)
-    )
-    coeff.zero_()
-    rotation, _ = calculator(quaternion)
-    torch.testing.assert_close(rotation[0, 4:9, 4:9], torch.zeros_like(block))
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@requires_cuda
 @pytest.mark.usefixtures("calibrated_so2_device")
 @pytest.mark.parametrize("spin_mode", ["orbit", "exchange"])
 def test_native_spin_cuda_matches_reference_and_symmetry(
     monkeypatch: pytest.MonkeyPatch, spin_mode: str
 ) -> None:
     """The fused inference path preserves scalar spin conditioning and axial parity."""
-    if not so2_conv.op_available():
-        pytest.skip("the DPA4 CUDA inference operators are unavailable")
-    data = _make_descriptor(2, [16], 4.0).serialize()
-    data["config"].update(use_spin=[True, False], spin_mode=spin_mode)
-    native = DescrptDPA4(**data["config"])
+    _require_convolution()
+    if not edge_radial.op_available():
+        pytest.skip("Requires CUDA radial operators")
+    native = kernel_descriptor(
+        2, [16], 4.0, use_spin=[True, False], spin_mode=spin_mode
+    )
     data = jitter_zero_arrays(native.serialize(), np.random.default_rng(319))
     reference = DescrptDPA4.deserialize(data).cuda().eval()
     monkeypatch.setenv("DP_CUDA_INFER", "2")
@@ -535,89 +595,162 @@ def test_native_spin_cuda_matches_reference_and_symmetry(
         return output.detach(), dr.detach(), ds.detach()
 
     expected = evaluate(reference, coord, spin)
+    calls = trace_so2(monkeypatch, fused)
     actual = evaluate(fused, coord, spin)
+    assert "_cuda_conv_fn" in calls
     assert actual[2].abs().max() > 1e-6
-    for got, want in zip(actual, expected, strict=True):
-        torch.testing.assert_close(got, want, atol=3e-5, rtol=3e-4)
+    torch.testing.assert_close(actual, expected, atol=3e-5, rtol=3e-4)
     reversed_spin = evaluate(fused, coord, -spin)
-    for got, want in zip(
-        reversed_spin, (actual[0], actual[1], -actual[2]), strict=True
-    ):
-        torch.testing.assert_close(got, want, atol=0, rtol=0)
+    torch.testing.assert_close(
+        reversed_spin, (actual[0], actual[1], -actual[2]), atol=0, rtol=0
+    )
     inverted = evaluate(fused, -coord, spin)
-    for got, want in zip(inverted, (actual[0], -actual[1], actual[2]), strict=True):
-        torch.testing.assert_close(got, want, atol=3e-5, rtol=3e-4)
+    torch.testing.assert_close(
+        inverted, (actual[0], -actual[1], actual[2]), atol=3e-5, rtol=3e-4
+    )
     zero = evaluate(fused, coord, torch.zeros_like(spin))
     torch.testing.assert_close(zero[2], torch.zeros_like(spin), atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("autocast", [False, True])
-def test_grid_pair_eval_checks_actual_operand_dtype(
-    monkeypatch: pytest.MonkeyPatch, autocast: bool
+@requires_cuda
+@pytest.mark.usefixtures("tf32_disabled", "calibrated_so2_device")
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize(
+    "gate,binding,training",
+    [
+        ("DP_CUDA_INFER", "_cuda_conv_fn", False),
+        ("DP_TRITON_INFER", "_triton_value_path", False),
+        ("DP_CUDA_TRAIN", "_cuda_value_train", True),
+        ("DP_TRITON_TRAIN", "_flash_atten_train_fn", True),
+    ],
+)
+def test_o3_accelerated_model_matches_dense(
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+    gate: str,
+    binding: str,
+    training: bool,
 ) -> None:
-    """AMP grid products use the composition when operands exceed CUDA capability."""
-    if not grid_pair.op_available():
-        pytest.skip("the DPA4 CUDA grid operator is unavailable")
-    monkeypatch.setenv("DP_CUDA_INFER", "1")
-    model = (
-        SO3GridNet(
-            lmax=2,
-            mmax=2,
-            kmax=1,
-            channels=32,
-            n_focus=1,
-            mode="self",
-            op_type="branch",
-            layout="ndfc",
-            parity=True,
-            trainable=True,
-            seed=17,
-            precision="float32",
-        )
-        .cuda()
-        .eval()
+    """Fused value paths preserve parity and force-loss parameter gradients."""
+    config = copy.deepcopy(NATIVE_SPIN_CONFIG)
+    if not native:
+        config.pop("spin")
+    config["enable_tf32"] = False
+    config["descriptor"].update(
+        parity=True,
+        channels=48,
+        focus_dim=32,
+        l_schedule=[1, 2],
+        mixing_layers=[2, 3],
+        precision="float32",
+        message_node_so3=True,
+        ffn_so3_grid=True,
+        grid_branch=[0, 0, 1],
+        so3_readout="mlp",
     )
-    assert model._grid_pair_fn is not None
-    original = grid_pair.grid_pair
-    calls = []
-
-    def fused(
-        left: torch.Tensor,
-        right: torch.Tensor,
-        to_grid: torch.Tensor,
-        from_grid: torch.Tensor,
-        parity_order: torch.Tensor | None = None,
-        even_count: int = 0,
-    ) -> torch.Tensor:
-        calls.append(left.dtype)
-        return original(left, right, to_grid, from_grid, parity_order, even_count)
-
-    monkeypatch.setattr(grid_pair, "grid_pair", fused)
-    generator = torch.Generator(device="cuda").manual_seed(731)
-    shape = (2, model.projector.coeff_dim // model.n_frames, 1, model.query_channels)
-    query = torch.randn(shape, device="cuda", generator=generator)
-    cotangent = torch.randn(
-        2, shape[1], 1, model.output_channels, device="cuda", generator=generator
+    config["fitting_net"]["precision"] = "float32"
+    if gate == "DP_CUDA_INFER":
+        _require_convolution()
+    if gate == "DP_CUDA_TRAIN" and not so2_conv_train.op_available():
+        pytest.skip("Requires CUDA training operators")
+    if gate.startswith("DP_TRITON") and not TRITON_AVAILABLE:
+        pytest.skip("Requires Triton")
+    dense = get_model(config).to("cuda").train(training)
+    perturb_parameters(dense, 541)
+    baseline_calls = trace_so2(monkeypatch, dense.atomic_model.descriptor)
+    coord, atype, spin, _ = (
+        torch.from_numpy(value).to("cuda") for value in four_atom_spin_inputs()
     )
+    args = (atype, spin.float()) if native else (atype,)
+    expected = dense(coord.float(), *args)
+    assert not baseline_calls
 
-    def evaluate() -> tuple[torch.Tensor, torch.Tensor]:
-        value = query.detach().clone().requires_grad_(True)
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
-            output = model(value)
-            loss = (output * cotangent).sum()
-        gradient = torch.autograd.grad(loss, value)[0]
-        return output.detach(), gradient.detach()
-
-    actual = evaluate()
-    assert bool(calls) is not autocast
-    assert all(dtype == torch.float32 for dtype in calls)
-    model._grid_pair_fn = None
-    expected = evaluate()
-    for value, reference in zip(actual, expected, strict=True):
+    monkeypatch.setenv(gate, "1" if training else "2")
+    fused = get_model(config).to("cuda").train(training)
+    fused.load_state_dict(dense.state_dict())
+    calls = trace_so2(monkeypatch, fused.atomic_model.descriptor)
+    actual = fused(coord.float(), *args)
+    assert binding in calls
+    inverted = fused(-coord.float(), *args)
+    for key, sign in (("energy", 1), ("force", -1), ("virial", 1)):
+        torch.testing.assert_close(actual[key], expected[key], atol=2e-5, rtol=2e-4)
         torch.testing.assert_close(
-            value,
-            reference,
-            atol=0.0 if autocast else 3e-5,
-            rtol=0.0 if autocast else 3e-4,
+            inverted[key], sign * actual[key], atol=2e-5, rtol=2e-4
         )
+    if native:
+        assert expected["force_mag"].abs().max() > 1e-8
+        torch.testing.assert_close(
+            actual["force_mag"], expected["force_mag"], atol=2e-5, rtol=2e-4
+        )
+        torch.testing.assert_close(
+            inverted["force_mag"], actual["force_mag"], atol=2e-5, rtol=2e-4
+        )
+    if training:
+        monkeypatch.setenv(gate, "0")
+        gold_config = copy.deepcopy(config)
+        gold_config["descriptor"]["precision"] = "float64"
+        gold_config["fitting_net"]["precision"] = "float64"
+        gold = get_model(gold_config).to("cuda").train()
+        gold.load_state_dict(dense.state_dict())
+        gold_args = (atype, spin) if native else (atype,)
+        gold_out = gold(coord, *gold_args)
+        (gold_out["energy"].sum() + gold_out["force"].square().sum()).backward()
+        for out in (expected, actual):
+            (out["energy"].sum() + out["force"].square().sum()).backward()
+        truth, reference, result = [], [], []
+        for (name, p), q, g in zip(
+            dense.named_parameters(), fused.parameters(), gold.parameters(), strict=True
+        ):
+            if p.grad is None:
+                assert q.grad is None and g.grad is None, name
+            else:
+                # Normalize each parameter tensor independently before the joint
+                # model-level comparison, retaining small gradient tensors while
+                # sharing the observed roundoff budget of the complete chain.
+                scale = g.grad.abs().max().clamp_min(1.0)
+                truth.append((g.grad / scale).flatten())
+                reference.append((p.grad / scale).flatten())
+                result.append((q.grad / scale).flatten())
+        assert_conditioned(
+            deviations(
+                ["force-loss parameter gradients"],
+                [torch.cat(truth)],
+                [torch.cat(reference)],
+                [torch.cat(result)],
+                factor=4.0,
+                working_dtype=torch.float32,
+            )
+        )
+
+
+def test_convolution_weight_planes() -> None:
+    """Both orientations pack four consecutive reduction coefficients per vector."""
+    weight = torch.arange(3 * 2 * 8 * 12, dtype=torch.float32).reshape(3, 2, 8, 12)
+    planes = so2_conv.pack_conv_weight(weight)
+    for plane, matrix in zip(planes.unbind(0), (weight, weight.mT), strict=True):
+        # Recover the logical K,N axes from the physical K/4,N,4 vectors.
+        layers, streams, k, n = matrix.shape
+        restored = plane.reshape(layers, streams, k // 4, n, 4).transpose(-2, -1)
+        torch.testing.assert_close(restored.reshape_as(matrix), matrix, rtol=0, atol=0)
+
+
+def test_triton_infer_level_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``DP_TRITON_INFER`` accepts levels 0..3 and rejects invalid values."""
+    monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
+    monkeypatch.delenv("DP_TRITON_INFER", raising=False)
+    assert dispatch.triton_infer_level() == 0
+    for raw, expected in (("0", 0), ("1", 1), ("2", 2), ("3", 3), (" 2 ", 2)):
+        monkeypatch.setenv("DP_TRITON_INFER", raw)
+        assert dispatch.triton_infer_level() == expected
+    for raw in ("on", "off", "true", "false", "yes", "4", "-1"):
+        monkeypatch.setenv("DP_TRITON_INFER", raw)
+        with pytest.raises(ValueError):
+            dispatch.triton_infer_level()
+
+
+def test_unavailable_triton_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CUDA target without Triton disables nonzero inference levels."""
+    monkeypatch.setenv("DP_TRITON_INFER", "2")
+    monkeypatch.setattr(env, "DEVICE", torch.device("cuda"))
+    monkeypatch.setattr(dispatch, "triton_available", lambda device: False)
+    assert dispatch.triton_infer_level() == 0

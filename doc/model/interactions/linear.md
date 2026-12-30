@@ -37,8 +37,9 @@ For constant weights, the derivative of the weighted sum is the weighted sum of 
 ## Check compatibility
 
 - Each component must predict a differentiable scalar energy and accept mixed atom types. Use the same extensive or intensive convention throughout.
+- The components share a neighborhood. If one requires every neighbor within its cutoff, all must support a full neighborhood. A [pair table](pairtab.md) requires bounded selection.
 - Components inherit the outer `type_map` unless given their own. Each must cover every type in the outer map. Use its own ordering for a component's pair table.
-- Components that consume `fparam` or `aparam` share the corresponding input. Their dimensions and physical interpretation must agree.
+- Components share each `fparam`, `aparam` or `charge_spin` input they use. Its width and physical meaning must agree across those components. The model provides a default for `fparam` or `charge_spin` only when all components using that input specify the same value.
 - Put a [long-range term](long-range.md) on its learned component. For a periodic long-range model, use only one long-range component and leave `atom_exclude_types` and `pair_exclude_types` empty.
 
 For analytical short-range bridging with [DPA4](../representations/dpa4.md#zone-bridging) or [DPA4C](../representations/dpa4c.md#zone-bridging), use the model's bridging settings.

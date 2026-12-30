@@ -2,18 +2,9 @@
 //
 // Shared declarations of the compressed DPA4C CPU kernels.
 //
-// The CPU path keeps the arithmetic of the CUDA path exactly, and changes the
-// two things a cache hierarchy cares about that a warp scheduler does not:
-//
-//   * the radial table is re-laid out coefficient-major, so evaluating the
-//     spline over a block of channels is a chain of contiguous vector fused
-//     multiply-adds rather than a per-channel gather of six scalars;
-//   * a node and all of its edges belong to one thread, so the destination
-//     reduction accumulates in registers and the operator contains no atomic.
-//
-// The re-layout lives here rather than in the compression artifact because
-// one artifact has to serve both devices, and the transposed copy is built by
-// the first call that reads a set of tables and reused by every later one.
+// Each thread owns complete destination rows. The CPU scans read an
+// instruction-set-specific coefficient-major copy of the radial table.
+// This keeps vector loads contiguous while sharing one artifact with CUDA.
 
 #pragma once
 
@@ -27,6 +18,7 @@
 #include <malloc.h>
 #endif
 
+#include "dpa4c/infer/geometry.h"
 #include "graph/pair_potential.h"
 
 namespace deepmd_dpa4c_cpu {
@@ -87,65 +79,25 @@ struct AlignedAllocator {
 
 using AlignedFloats = std::vector<float, AlignedAllocator<float>>;
 
-/// Largest angular degree the kernels compile.
-constexpr int kMaxDegree = 4;
+using deepmd_dpa4c::GeometryLayout;
+using deepmd_dpa4c::kMaxDegree;
 
-/// Every runtime width the kernels derive from the operator inputs.
-///
-/// The CUDA kernels specialize the scalar width at compile time because it
-/// fixes their thread mapping. The CPU kernels vectorize along the channel
-/// axis with a runtime trip count, so only the angular degree and the
-/// presence of radial modes change the compiled body.
-struct Layout {
-  int channels;                         ///< Scalar degree-zero width \f$C_0\f$.
-  int modes;                            ///< Shared radial mode count \f$R\f$.
-  int lmax;                             ///< Maximum angular degree.
-  int degree_channels[kMaxDegree + 1];  ///< Channel width of each degree.
-  int ranks[kMaxDegree];  ///< Probe rank of degrees one through `lmax`.
-  int type_count;         ///< Type-table height \f$T+1\f$.
-  int table_width;        ///< Tabulated width \f$C_0+R\f$.
-  int spline_count;       ///< Number of spline intervals.
+/// CPU scans specialize on angular degree, radial modes and bridging.
+/// Channel widths and table blocking are resolved at runtime.
+struct Layout : GeometryLayout {
+  int modes;         ///< Shared radial mode count.
+  int type_count;    ///< Type-table height \f$T+1\f$.
+  int table_width;   ///< Tabulated width \f$C_0+R\f$.
+  int spline_count;  ///< Number of spline intervals.
 
-  int moment_width;  ///< Flat moment width \f$S\f$.
-  int state_stride;  ///< 32-byte aligned saved-state row stride, multiple of 8.
-  int output_width;  ///< Invariant descriptor width.
-  int gram_base;     ///< First Gram coordinate.
-  int bispectrum_base;  ///< First bispectrum coordinate.
-  int quartic_base;     ///< First projected-quartic coordinate.
-  int divisor_base;     ///< Coordinate of the scalar divisor.
-  int type_base;        ///< First centre-type coordinate.
-  int closed_222_base;  ///< Coordinate of the symmetric 222 block.
+  int state_stride;  ///< Floats per saved row, aligned to 32 bytes.
 
   int block;            ///< Vector width in float lanes.
   int channel_blocks;   ///< Blocks covering the scalar channels.
   int padded_channels;  ///< `channel_blocks * block`.
   int spline_stride;    ///< Floats per prepared spline interval.
-
-  /// Offset of degree `l` inside the flat moment vector.
-  int degree_offset(int degree) const {
-    int offset = 0;
-    for (int lower = 0; lower < degree; ++lower) {
-      offset += (2 * lower + 1) * degree_channels[lower];
-    }
-    return offset;
-  }
+  int mode_offset;      ///< First mode coefficient of each interval.
 };
-
-/// Derive every width from the operator inputs.
-///
-/// \param channels Scalar degree-zero width.
-/// \param modes Shared radial mode count.
-/// \param lmax Maximum angular degree.
-/// \param type_count Type-table height.
-/// \param spline_count Number of spline intervals.
-/// \param block Vector width in float lanes.
-/// \return The complete layout.
-Layout make_layout(int channels,
-                   int modes,
-                   int lmax,
-                   int type_count,
-                   int spline_count,
-                   int block);
 
 /// Radial table, ordered FiLM and mode caches in the layout the kernels read.
 ///
@@ -160,28 +112,15 @@ struct PreparedTables {
   AlignedFloats mixing;  ///< `(type_count^2, modes, padded_channels)`.
 };
 
-/// Build the prepared tables from the compression artifacts.
+/// Inputs and output buffers for one CPU descriptor scan.
 ///
-/// \param table Spline coefficients with shape `(spline_count, 6 * width)`,
-///              quartet block followed by pair block.
-/// \param pair_film Ordered scale and shift with shape `(P, C_0, 2)`.
-/// \param pair_mixing Ordered mode mixing with shape `(P, C_0, R)`, or null.
-/// \param layout Derived widths.
-/// \return Tables in the kernel layout.
-PreparedTables prepare_tables(const float* table,
-                              const float* pair_film,
-                              const float* pair_mixing,
-                              const Layout& layout);
-
-/// Immutable inputs and outputs of one descriptor evaluation.
-///
-/// The graph form addresses an edge through `destination_order` and honours
-/// `edge_mask`; the canonical form addresses it directly and carries neither.
+/// Destination-sorted rows address edges directly. Both direct and
+/// permuted rows honor the mask of each edge.
 struct Arguments {
-  const float* edge_vec;             ///< `(E, 3)` in the model precision.
+  const float* edge_vec;             ///< `(E, 3)` in float32.
   const int64_t* source;             ///< `(E,)` source node of each edge.
   const int64_t* destination_order;  ///< `(E,)` or null for canonical.
-  const bool* edge_mask;             ///< `(E,)` or null for canonical.
+  const bool* edge_mask;             ///< `(E,)` or null if all edges are valid.
   const int64_t* row_ptr;            ///< `(N + 1,)` destination CSR.
   const int64_t* atype;              ///< `(N,)` node types.
 
@@ -198,15 +137,14 @@ struct Arguments {
   /// contact clamp.
   const float* contact_edges;
 
-  float* descriptor;  ///< `(N, D)` output.
-  float* state;       ///< `(N, state_stride)` saved state.
+  float* descriptor;         ///< `(N, D)` output.
+  float* state_out;          ///< Forward output, (N, state_stride).
+  const float* saved_state;  ///< Backward input, (N, state_stride).
 
   const float* descriptor_gradient;  ///< `(N, D)` cotangent, backward only.
   float* edge_gradient;              ///< `(E, 3)` output, backward only.
 
   int64_t node_count;
-  int64_t edge_count;
-  int coupling_count;
 
   float table_stride;
   float table_max;
@@ -225,7 +163,7 @@ struct Arguments {
   /// \f$\phi/2\f$ per edge.
   const float* pair_table;  ///< `((T + 1)^2, kPairRow)` or null.
   const double* pair_seed;  ///< `(N,)`.
-  double* pair_energy;      ///< `(N,)`.
+  double* pair_energy;      ///< One float64 per node in (N, 1), or null.
 };
 
 /// Evaluate the descriptor over one contiguous node range.
@@ -236,6 +174,7 @@ using ScanFunction = void (*)(const Arguments&,
 
 /// Entry points of one compiled instruction-set level.
 struct Kernels {
+  int block;
   ScanFunction forward;
   ScanFunction backward;
 };

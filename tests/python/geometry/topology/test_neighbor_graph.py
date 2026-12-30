@@ -2,6 +2,7 @@
 import unittest
 
 import numpy as np
+import pytest
 
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -130,45 +131,30 @@ class TestNodeValidityMask(unittest.TestCase):
         mask = node_validity_mask(n_node, 8)  # N_max = 8 => 3 padding
         np.testing.assert_array_equal(mask, np.array([True] * 5 + [False] * 3))
 
-    def test_local_plus_halo_ownership(self) -> None:
-        n_node = np.array([3, 4], dtype=np.int64)
-        n_local = np.array([2, 1], dtype=np.int64)
-        mask = node_ownership_mask(n_node, n_local, 7)
-        np.testing.assert_array_equal(
-            mask,
-            np.array([True, True, False, True, False, False, False]),
-        )
+
+@pytest.mark.parametrize(
+    ("nodes", "local", "expected"),
+    [
+        ([5], [3], [1, 1, 1, 0, 0]),
+        ([3, 4], [2, 1], [1, 1, 0, 1, 0, 0, 0]),
+        ([4, 3], [4, 3], [1] * 7),
+        ([2, 3], [0, 2], [0, 0, 1, 1, 0]),
+    ],
+)
+def test_node_ownership(
+    nodes: list[int], local: list[int], expected: list[int]
+) -> None:
+    mask = node_ownership_mask(np.array(nodes), np.array(local), sum(nodes))
+    np.testing.assert_array_equal(mask, expected)
 
 
-class TestPadAndGuardEdges(unittest.TestCase):
-    def setUp(self) -> None:
-        self.edge_index = np.array([[1, 0, 2], [0, 1, 0]], dtype=np.int64)  # E=3
-        self.edge_vec = np.arange(9, dtype=np.float64).reshape(3, 3)
-
-    def test_dynamic_appends_min_edges_guards(self) -> None:
-        # capacity=None (torch): append min_edges masked dummies at the tail
-        ei, ev, em = pad_and_guard_edges(
-            self.edge_index, self.edge_vec, capacity=None, min_edges=2
-        )
-        self.assertEqual(ei.shape, (2, 5))  # 3 real + 2 guard
-        self.assertEqual(ev.shape, (5, 3))
-        np.testing.assert_array_equal(em, np.array([True, True, True, False, False]))
-        # real edges unchanged at the front
-        np.testing.assert_array_equal(ei[:, :3], self.edge_index)
-        np.testing.assert_allclose(ev[:3], self.edge_vec)
-        # guard edges are zero-vec, in-range index (pad_value=0)
-        np.testing.assert_allclose(ev[3:], 0.0)
-        np.testing.assert_array_equal(ei[:, 3:], 0)
-
-    def test_static_capacity_pads_to_E_max(self) -> None:
-        ei, ev, em = pad_and_guard_edges(
-            self.edge_index, self.edge_vec, capacity=6, min_edges=2
-        )
-        self.assertEqual(ei.shape, (2, 6))
-        np.testing.assert_array_equal(
-            em, np.array([True, True, True, False, False, False])
-        )
-
-    def test_overflow_raises(self) -> None:
-        with self.assertRaises(ValueError):
-            pad_and_guard_edges(self.edge_index, self.edge_vec, capacity=2, min_edges=2)
+@pytest.mark.parametrize(("capacity", "size"), [(None, 5), (6, 6)])
+def test_edge_guards(capacity: int | None, size: int) -> None:
+    index = np.array([[1, 0, 2], [0, 1, 0]], dtype=np.int64)
+    vec = np.arange(9, dtype=np.float64).reshape(3, 3)
+    edges, vectors, mask = pad_and_guard_edges(index, vec, capacity, min_edges=2)
+    np.testing.assert_array_equal(mask, np.arange(size) < 3)
+    np.testing.assert_array_equal(edges[:, :3], index)
+    np.testing.assert_array_equal(vectors[:3], vec)
+    np.testing.assert_array_equal(vectors[3:], 0.0)
+    np.testing.assert_array_equal(edges[:, 3:], 0)

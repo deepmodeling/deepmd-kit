@@ -8,20 +8,19 @@ from dargs.dargs import (
     ArgumentKeyError,
 )
 
+from deepmd.config.branches import (
+    resolve_task,
+)
 from deepmd.config.bridging import (
-    drop_retired_window_options,
     expand_bridging_method,
     resolve_bridging_options,
-    route_canonical_learned_options,
 )
 from deepmd.config.compat import (
+    drop_retired_window_options,
     update_deepmd_input,
 )
 from deepmd.config.input import (
     normalize,
-)
-from deepmd.data.fields import (
-    min_pair_dist_requirement,
 )
 from deepmd.dpmodel.neighbor.short_range import (
     drop_retired_descriptor_options,
@@ -57,7 +56,13 @@ def test_bridge_expansion_assigns_each_option_to_its_owner() -> None:
         spin={"scheme": "native", "use_spin": [True, False]},
         pair_exclude_types=[[0, 0]],
         atom_exclude_types=[1],
+        data_stat_nbatch=13,
         data_stat_protect=1e-3,
+        info={"observed_type": ["Ni"]},
+        long_range={"type": "les"},
+        model_branch_alias=["NiO"],
+        finetune_head="source",
+        task="target",
         preset_out_bias={"energy": [None, 1.0]},
     )
     data["descriptor"]["exclude_types"] = [[0, 1]]
@@ -68,10 +73,27 @@ def test_bridge_expansion_assigns_each_option_to_its_owner() -> None:
     assert out["weights"] == "sum"
     assert out["type_map"] == ["Ni", "O"]
     learned, inner = out["models"]
-    for key in ("spin", "pair_exclude_types", "atom_exclude_types"):
+    assert out["type_map"] == learned["type_map"]
+    assert out["type_map"] is not learned["type_map"]
+    for key in (
+        "spin",
+        "pair_exclude_types",
+        "atom_exclude_types",
+        "data_stat_nbatch",
+        "info",
+        "model_branch_alias",
+        "finetune_head",
+        "task",
+    ):
         assert out[key] == data[key]
         assert key not in learned
-    for key in ("descriptor", "fitting_net", "data_stat_protect", "preset_out_bias"):
+    for key in (
+        "descriptor",
+        "fitting_net",
+        "long_range",
+        "data_stat_protect",
+        "preset_out_bias",
+    ):
         assert learned[key] == data[key]
         assert key not in out
     assert learned["type"] == "dpa4"
@@ -158,72 +180,48 @@ def test_retired_windows_only_matter_for_active_bridges() -> None:
 def test_every_branch_of_a_multi_task_section_is_filtered_on_its_own() -> None:
     plain = {"type": "dpa4", "bridging_method": "None", **_RETIRED_MODEL_WINDOW}
     bridged = {**_flag_config(), **_RETIRED_MODEL_WINDOW}
-    out = drop_retired_window_options({"model_dict": {"a": plain, "b": bridged}})
-    assert not set(_RETIRED_MODEL_WINDOW) & set(out["model_dict"]["a"])
-    assert out["model_dict"]["b"] is bridged
-    assert plain["bridging_fraction_inner"] == 0.26
+    config = {"model_dict": {"a": plain, "b": bridged}}
+    original = copy.deepcopy(config)
+    branches = drop_retired_window_options(config)["model_dict"]
+    assert branches["a"] == {"type": "dpa4", "bridging_method": "None"}
+    assert branches["b"] == original["model_dict"]["b"]
+    assert config == original
 
 
-def test_the_children_of_an_unbridged_composition_are_filtered() -> None:
-    child = {"type": "dpa4", "bridging_method": "None", **_RETIRED_MODEL_WINDOW}
-    sibling = {"type": "dpa4", "bridging_method": "None"}
+@pytest.mark.parametrize("bridged", [False, True])
+def test_retired_windows_in_compositions(bridged: bool) -> None:
+    plain = {"type": "dpa4", "bridging_method": "None"}
+    sibling = {"type": "inner_potential", "mode": "ZBL"} if bridged else plain
+    child = {**plain, **_RETIRED_MODEL_WINDOW}
     composition = {"type": "linear_ener", "models": [child, sibling]}
+    original = copy.deepcopy(composition)
     out = drop_retired_window_options(composition)
-    assert not set(_RETIRED_MODEL_WINDOW) & set(out["models"][0])
-    assert out["models"][1] == sibling
-    assert child["bridging_fraction_inner"] == 0.26
+    assert out["models"] == [child if bridged else plain, sibling]
+    assert composition == original
 
 
-def test_the_children_of_a_bridged_composition_are_left_for_the_argument_check() -> (
-    None
-):
-    learned = {"type": "dpa4", "bridging_method": "None", **_RETIRED_MODEL_WINDOW}
-    inner = {"type": "inner_potential", "mode": "ZBL"}
-    composition = {"type": "linear_ener", "models": [learned, inner]}
-    assert drop_retired_window_options(composition) == composition
-
-
-def test_routing_covers_the_argcheck_schema() -> None:
-    """An option must have the same owner in both forms of a bridged model."""
-    from deepmd.config.arguments.model import (
-        model_args,
-        sezm_model_args,
-        standard_model_args,
+def test_explicit_bridge_task_settings() -> None:
+    """The task chooses the sampling budget and source before learning starts."""
+    model = expand_bridging_method(_flag_config())
+    model["models"].reverse()
+    child = model["models"][1]
+    child.update(
+        data_stat_nbatch=20, model_branch_alias=["alias"], finetune_head="source"
     )
-    from deepmd.config.bridging import (
-        _COMPOSITION_KEYS,
-        _LEARNED_CHILD_KEYS,
-        BRIDGING_OPTIONS,
-    )
-
-    schema_keys = {"type"}
-    schema_keys |= set(model_args(exclude_hybrid=True).sub_fields)
-    schema_keys |= set(standard_model_args().sub_fields)
-    schema_keys |= set(sezm_model_args().sub_fields)
-
-    routing = [
-        set(_COMPOSITION_KEYS),
-        set(BRIDGING_OPTIONS),
-        set(_LEARNED_CHILD_KEYS),
-    ]
-    routed = set().union(*routing)
-    assert sum(len(s) for s in routing) == len(routed), (
-        "a key is routed to more than one destination"
-    )
-    assert schema_keys == routed, (
-        f"unrouted argcheck keys: {sorted(schema_keys - routed)}; "
-        f"routed keys absent from the schema: {sorted(routed - schema_keys)}. "
-        "Decide the routing in deepmd.config.bridging and update the "
-        "corresponding tuple."
-    )
-
-
-def test_descriptor_exclusions_leave_the_analytical_term_active() -> None:
-    data = _flag_config()
-    data["descriptor"]["exclude_types"] = [[0, 1]]
-    out = expand_bridging_method(data)
-    assert out["pair_exclude_types"] == []
-    assert out["models"][0]["descriptor"]["exclude_types"] == [[0, 1]]
+    config = {
+        "model": {"model_dict": {"task": model}},
+        "training": {
+            "numb_steps": 1,
+            "data_dict": {"task": {"training_data": {"systems": "dataset"}}},
+        },
+    }
+    tasks = normalize(config, multi_task=True)["model"]["model_dict"]
+    assert resolve_task(tasks, "alias").name == "task"
+    assert tasks["task"]["data_stat_nbatch"] == 20
+    assert tasks["task"]["finetune_head"] == "source"
+    model["finetune_head"] = "other"
+    with pytest.raises(ValueError, match=r"models\[1\]\.finetune_head"):
+        normalize(config, multi_task=True)
 
 
 @pytest.mark.parametrize(
@@ -240,32 +238,9 @@ def test_unsupported_model_type_raises(model_type: str) -> None:
         expand_bridging_method(data)
 
 
-def test_composition_resolves_only_unambiguous_learned_settings() -> None:
-    """Model defaults may appear on either level after input normalization."""
-    composition = {
-        "type": "linear_ener",
-        "type_map": ["Ni", "O"],
-        "data_stat_protect": 0.123,
-        "data_stat_nbatch": 10,
-        "preset_out_bias": {"energy": [1.0, 2.0]},
-    }
-    learned = {"data_stat_protect": 0.01, "data_stat_nbatch": 20}
-    route_canonical_learned_options(composition, learned)
-    assert learned["data_stat_protect"] == 0.123
-    assert learned["data_stat_nbatch"] == 20
-    assert learned["preset_out_bias"] == {"energy": [1.0, 2.0]}
-    assert learned["preset_out_bias"] is not composition["preset_out_bias"]
-    assert "type_map" not in learned
-    route_canonical_learned_options(composition, learned)
-    learned["data_stat_protect"] = 0.456
-    with pytest.raises(ValueError, match="data_stat_protect"):
-        route_canonical_learned_options(composition, learned)
-
-
-def test_min_pair_dist_is_a_distance_in_angstrom() -> None:
-    assert min_pair_dist_requirement(0.0) is None
-    requirement = min_pair_dist_requirement(0.5)
-    assert requirement is not None
-    assert requirement.key == "pair_margin"
-    assert requirement.default == 0.5
-    assert requirement.source_policy == "derived"
+def test_property_contacts_validate_the_method() -> None:
+    config = _flag_config()
+    config["fitting_net"] = {"type": "property"}
+    config["bridging_method"] = "ZLB"
+    with pytest.raises(ValueError, match="ZLB"):
+        expand_bridging_method(config)

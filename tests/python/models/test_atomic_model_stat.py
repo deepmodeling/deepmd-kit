@@ -37,9 +37,17 @@ from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
 )
+from deepmd.dpmodel.stats.samples import (
+    StatSampler,
+)
 
-from ..support.stat_file import (
+from ...cases.models.dpa4 import (
+    single_block_config,
+)
+from ...cases.models.energy import (
     energy_model_params,
+)
+from ..support.stat_file import (
     energy_stat_sample,
 )
 
@@ -88,7 +96,9 @@ def _labels(atomic: bool = False, only_a: bool = False) -> dict:
         "natoms": np.array([[3, 3, *np.bincount(row, minlength=2)] for row in types]),
     }
     if atomic:
-        data["atom_foo"] = np.array([[5.0, 5.0, 5.0], [5.0, 6.0, 7.0]])[..., None]
+        data["atom_foo"] = np.array(
+            [[5.0, 5.0, 5.0], [5.0, 6.0, 13.0 if only_a else 7.0]]
+        )[..., None]
         data["find_atom_foo"] = np.float32(1.0)
     else:
         data["foo"] = np.array([[5.0], [7.0]])
@@ -122,7 +132,7 @@ def test_output_calibration(tmp_path: Path, source: str) -> None:
     with open_stat_file(StatFileSpec(str(cache))) as path:
         model.compute_or_load_out_stat(samples, stat_file_path=path)
     fitted = _predict(model)
-    bias = {"frame": [1, 3], "atomic": [5, 6], "partial": [5.5, 3]}[source]
+    bias = {"frame": [1, 3], "atomic": [5, 6], "partial": [6.5, 3]}[source]
     types = TYPES.ravel()
     np.testing.assert_allclose(
         fitted["foo"],
@@ -143,7 +153,7 @@ def test_output_calibration(tmp_path: Path, source: str) -> None:
     if source == "atomic":
         expected_std[0, 1, 0] = np.sqrt(2 / 3)
     if source == "partial":
-        expected_std[0, 0, 0] = np.std([5, 5, 5, 5, 6, 7])
+        expected_std[0, 0, 0] = np.std([5, 5, 5, 5, 6, 13])
     np.testing.assert_allclose(model.out_std, expected_std, rtol=1e-12, atol=1e-12)
 
     loaded = _model(preset)
@@ -161,7 +171,9 @@ def test_output_calibration(tmp_path: Path, source: str) -> None:
     # The residual fit compensates the learned prediction in addition to the bias.
     loaded.change_out_bias(samples, bias_adjust_mode="change-by-statistic")
     calibrated = _predict(loaded)
-    offsets = np.array([8 / 3, 4 / 3] if source == "atomic" else [2, -5])
+    offsets = np.array(
+        {"frame": [2, -5], "atomic": [8 / 3, 4 / 3], "partial": [3, -5]}[source]
+    )
     np.testing.assert_allclose(
         calibrated["foo"], initial["foo"] + offsets[types, None], rtol=1e-12, atol=1e-12
     )
@@ -174,12 +186,58 @@ def test_output_calibration(tmp_path: Path, source: str) -> None:
     )
     if source == "atomic":
         expected_std[0, :, 0] = [np.std([4, 3, 1]), np.std([2, 1, 1])]
-    if source != "partial":
-        np.testing.assert_allclose(loaded.out_std, expected_std, rtol=1e-12, atol=1e-12)
+    if source == "partial":
+        expected_std[0, 0, 0] = np.std([4, 3, 2, 1, 1, 7])
+    np.testing.assert_allclose(loaded.out_std, expected_std, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("distinguish_types", [True, False])
+def test_property_calibration_follows_remapped_atoms(distinguish_types: bool) -> None:
+    """Inserting an unseen element must not change an existing dimer's prediction."""
+    model = get_model(
+        {
+            "type_map": ["O", "H"],
+            "descriptor": {
+                "type": "dpa1",
+                "rcut": 4.0,
+                "rcut_smth": 3.5,
+                "sel": 2,
+                "neuron": [4, 8],
+                "axis_neuron": 2,
+                "attn_layer": 0,
+                "seed": 3,
+            },
+            "fitting_net": {
+                "type": "property",
+                "distinguish_types": distinguish_types,
+                "neuron": [8],
+                "seed": 5,
+            },
+        }
+    )
+    model.atomic_model.out_bias[0, :, 0] = [2, 7]
+    model.atomic_model.out_std[0, :, 0] = [3, 4]
+    coord = np.array([[[0.0, 0, 0], [2.0, 0, 0]]])
+    reference = model.call_common(coord, np.array([[0, 1]]))["property"]
+    for elements in (["C", "H", "O"], ["H", "O", "C"]):
+        model.change_type_map(elements)
+        types = np.array([[elements.index("O"), elements.index("H")]])
+        actual = model.call_common(coord, types)["property"]
+        np.testing.assert_allclose(actual, reference, rtol=1e-12, atol=1e-12)
 
 
 def test_mixed_labels_and_preset_override() -> None:
     """One calibration may combine pinned atomic, fitted scalar and tensor outputs."""
+    pinned = _model({"foo": {"A": 1.0, "B": 2.0}})
+    baseline = _predict(pinned)
+    sampler = StatSampler(lambda: [_labels()], label_keys=frozenset())
+    pinned.change_out_bias(sampler, bias_adjust_mode="set-by-statistic")
+    fixed = _predict(pinned)
+    np.testing.assert_array_equal(fixed["bar"], baseline["bar"])
+    np.testing.assert_array_equal(
+        fixed["foo"] - baseline["foo"], np.array([1.0, 2.0])[TYPES.ravel(), None]
+    )
+
     data = _labels(atomic=True)
     data.update(pix=np.array([[5.0], [12.0]]), find_pix=np.float32(1.0))
     tensor = np.array([[[7.0, 5.0]], [[13.0, 11.0]]])
@@ -244,6 +302,24 @@ def test_incomplete_preset_rejects_observed_type(atomic: bool) -> None:
         model.compute_or_load_out_stat([_labels(atomic=atomic)])
 
 
+def test_bias_prediction_preserves_atomic_parameter_rows() -> None:
+    """The statistics wrapper must pass each atom its own parameter row."""
+    config = single_block_config()
+    config["fitting_net"].update(numb_aparam=2, neuron=[16])
+    model = get_model(config).atomic_model
+    aparam = np.arange(TYPES.size * 2, dtype=np.float64).reshape(*TYPES.shape, 2) / 10
+    actual = model._get_forward_wrapper_func()(COORD, TYPES, None, aparam=aparam)
+    graph_energies = []
+    for coord, types, values in zip(COORD, TYPES, aparam, strict=True):
+        graph, flat_types, _ = build_batch_graph(
+            model, coord[None], types[None], None, bounded_neighbors=False
+        )
+        graph_energies.append(model(graph, flat_types, aparam=values)["energy"])
+    expected = np.stack(graph_energies)
+    assert not np.allclose(expected[0, 0], expected[0, 1], atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(actual["energy"], expected, rtol=1e-12, atol=1e-12)
+
+
 def test_calibrated_energy_roundtrip() -> None:
     """A constant frame input uses the requested scale floor before and after reload."""
     config = energy_model_params()
@@ -256,7 +332,6 @@ def test_calibrated_energy_roundtrip() -> None:
     inputs = {k: row[k] for k in ("coord", "atype", "fparam", "aparam")}
     expected = model(**inputs)
     restored = BaseModel.deserialize(model.serialize())
-    restored.atomic_model.compute_fitting_input_stats(samples)
     for current in (model, restored):
         np.testing.assert_allclose(
             current.get_fitting_net().fparam_inv_std, 1.0 / 0.123
@@ -268,6 +343,9 @@ def test_calibrated_energy_roundtrip() -> None:
     np.testing.assert_allclose(
         actual["atom_energy"], expected["atom_energy"], rtol=1e-12, atol=1e-12
     )
+    restored.get_fitting_net().fparam_inv_std.fill(0.0)
+    restored.atomic_model.compute_fitting_input_stats(samples)
+    np.testing.assert_allclose(restored.get_fitting_net().fparam_inv_std, 1.0 / 0.123)
     restored.atomic_model.change_out_bias(samples)
     calibrated = restored(**inputs)
     np.testing.assert_allclose(

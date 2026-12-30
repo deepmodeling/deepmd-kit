@@ -8,13 +8,12 @@ from typing import (
     NoReturn,
 )
 
-from deepmd.integrations.lammps import (
+from deepmd.integrations.runtime import (
     get_op_dir,
 )
 
 
 def dp_ipi() -> NoReturn:
     """Run the installed i-PI driver and forward its exit status."""
-    suffix = ".exe" if os.name == "nt" else ""
-    executable = os.path.join(get_op_dir(), "dp_ipi" + suffix)
+    executable = os.path.join(get_op_dir(), "dp_ipi")
     raise SystemExit(subprocess.call([executable, *sys.argv[1:]], close_fds=False))

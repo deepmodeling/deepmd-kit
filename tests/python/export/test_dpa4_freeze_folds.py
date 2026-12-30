@@ -1,36 +1,30 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Grid-branch FFN folding and CSR sorting for DPA4 inference."""
+"""Grid-branch FFN folding for DPA4 inference."""
 
 from __future__ import (
     annotations,
 )
 
-from typing import (
-    Any,
+from copy import (
+    deepcopy,
 )
 
 import numpy as np
 import pytest
 import torch
 
-try:
-    import deepmd.execution.runtime.cxx_op  # noqa: F401
-except ImportError:
-    pass
-
-from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
-    EdgeCache,
-)
 from deepmd.dpmodel.descriptor.dpa4_nn.ffn import EquivariantFFN as EquivariantFFNDP
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
 )
-from deepmd.execution.descriptors.dpa4_nn import edge_cache as edge_cache_module
 from deepmd.execution.descriptors.dpa4_nn.ffn import (
     EquivariantFFN,
 )
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
 )
 
 from ...cases.models.dpa4 import (
@@ -39,6 +33,9 @@ from ...cases.models.dpa4 import (
 from ...cases.models.dpa4_descriptor import (
     descriptor_cluster,
     preset_descriptor_options,
+)
+from ..support.dpa4_kernels import (
+    disable_kernel_levels,
 )
 
 # Representative (SO(3) grid, kmax, branches, bias, parity, lmax) layouts
@@ -133,21 +130,16 @@ def test_fold_is_evaluation_only() -> None:
     layout = (True, 0, 1, True, True, 2)
     data = _ffn_data(layout, seed=23)
     ffn = EquivariantFFN.deserialize(data)
-    keys_before = dict(ffn.state_dict())
-    serialized_before = ffn.serialize()
+    state_before = deepcopy(ffn.state_dict())
+    serialized_before = deepcopy(ffn.serialize())
 
     with pytest.raises(RuntimeError, match="evaluation mode"):
         ffn.prepare_inference_weights()
     ffn.eval().prepare_inference_weights()
     # Non-persistent snapshots: neither the state dict nor the record changes.
-    state = ffn.state_dict()
-    assert state.keys() == keys_before.keys()
-    for key, value in keys_before.items():
-        torch.testing.assert_close(state[key], value, rtol=0, atol=0)
+    torch.testing.assert_close(ffn.state_dict(), state_before, rtol=0, atol=0)
     serialized_after = ffn.serialize()
-    assert serialized_after["config"] == serialized_before["config"]
-    for key, value in serialized_before["@variables"].items():
-        np.testing.assert_array_equal(serialized_after["@variables"][key], value)
+    np.testing.assert_equal(serialized_after, serialized_before)
     assert "grid_branch_proj" not in serialized_after["config"]
     assert "grid_bound" not in serialized_after["config"]
 
@@ -173,22 +165,8 @@ def test_fold_is_evaluation_only() -> None:
     torch.testing.assert_close(ffn(x), replacement(x), rtol=0, atol=0)
 
 
-GATES = (
-    "DP_TRITON_INFER",
-    "DP_CUDA_INFER",
-    "DP_CUTILE_INFER",
-    "DP_CUTE_INFER",
-    "DP_TRITON_TRAIN",
-    "DP_CUDA_TRAIN",
-)
-
 _Inputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 _Result = tuple[torch.Tensor, torch.Tensor]
-
-
-def _clear_fold_gates(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in GATES:
-        monkeypatch.setenv(name, "0")
 
 
 def _descriptor_options(precision: str, nsel: int, rcut: float) -> dict:
@@ -247,7 +225,7 @@ def _branch_fold_results(
 
 def test_descriptor_fold_float64(monkeypatch: pytest.MonkeyPatch) -> None:
     """Grid folding preserves the full descriptor and its coordinate derivative."""
-    _clear_fold_gates(monkeypatch)
+    disable_kernel_levels(monkeypatch)
     nsel, rcut = 12, 4.0
     data = jitter_zero_arrays(
         DescrptDPA4(**_descriptor_options("float64", nsel, rcut)).serialize(),
@@ -265,7 +243,7 @@ def test_prepare_cuda_freeze_folds_every_branch_ffn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The freeze preparation of the descriptor applies the fold."""
-    _clear_fold_gates(monkeypatch)
+    disable_kernel_levels(monkeypatch)
     # The export prepares a CPU copy before tracing.
     descriptor = DescrptDPA4(**_descriptor_options("float32", 12, 4.0))
     descriptor.to("cpu").eval().prepare_cuda_freeze()
@@ -274,7 +252,10 @@ def test_prepare_cuda_freeze_folds_every_branch_ffn(
     assert all(ffn._folded_weight is not None for ffn in ffns)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.skipif(
+    not is_nvidia(env.DEVICE) or not torch.cuda.is_available(),
+    reason="requires an NVIDIA GPU",
+)
 def test_descriptor_fold_on_the_inference_kernels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -286,7 +267,7 @@ def test_descriptor_fold_on_the_inference_kernels(
         make_fx,
     )
 
-    _clear_fold_gates(monkeypatch)
+    disable_kernel_levels(monkeypatch)
     monkeypatch.setenv("DP_TRITON_INFER", "2")
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     nsel, rcut = 24, 4.0
@@ -295,7 +276,7 @@ def test_descriptor_fold_on_the_inference_kernels(
         np.random.default_rng(43),
     )
     inputs = _descriptor_inputs(
-        descriptor_cluster(47, 24, nsel, rcut), torch.device("cuda"), torch.float32
+        descriptor_cluster(47, 24, nsel, rcut), env.DEVICE, torch.float32
     )
     folded, expected, actual = _branch_fold_results(data, inputs)
     torch.testing.assert_close(actual[0], expected[0], rtol=1e-4, atol=1e-5)
@@ -308,55 +289,10 @@ def test_descriptor_fold_on_the_inference_kernels(
         tracing_mode="symbolic",
         _allow_non_fake_inputs=True,
     )(coord, atype, nlist)
+    assert any(
+        node.target is torch.ops.deepmd.dpa4_grid_pair.default
+        for node in traced.graph.nodes
+    )
     torch.testing.assert_close(
         traced(coord, atype, nlist), actual[0], rtol=1e-5, atol=1e-6
     )
-
-
-def _edge_cache(key: torch.Tensor) -> EdgeCache:
-    fields = dict.fromkeys(
-        ("edge_type_feat", "edge_vec", "edge_len", "edge_rbf", "edge_env", "deg")
-    )
-    return EdgeCache(src=key, dst=key, inv_sqrt_deg=None, **fields)
-
-
-@pytest.mark.parametrize(
-    "device",
-    [
-        "cpu",
-        pytest.param(
-            "cuda",
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available(), reason="CUDA is required"
-            ),
-        ),
-    ],
-)
-def test_int32_csr_sort_equals_int64(device: str) -> None:
-    n_node = 1000
-    key = torch.randint(0, n_node, (50_000,), device=device)
-    order, row_ptr = edge_cache_module.cached_edge_csr(_edge_cache(key), "dst", n_node)
-    assert order.dtype == torch.int64 and row_ptr.dtype == torch.int64
-    torch.testing.assert_close(
-        order, torch.argsort(key, dim=0, stable=True), rtol=0, atol=0
-    )
-    counts = torch.bincount(key, minlength=n_node)
-    torch.testing.assert_close(row_ptr[1:], torch.cumsum(counts, 0), rtol=0, atol=0)
-
-
-def test_large_node_counts_keep_int64_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    sorted_dtypes = []
-    argsort = torch.argsort
-
-    def recording_argsort(key: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
-        sorted_dtypes.append(key.dtype)
-        return argsort(key, *args, **kwargs)
-
-    monkeypatch.setattr(torch, "argsort", recording_argsort)
-    key = torch.tensor([5, 1, 3, 1, 0, 5])
-    expected = argsort(key, dim=0, stable=True)
-    for bound in (6, 5):
-        monkeypatch.setattr(edge_cache_module, "_INT32_MAX", bound)
-        order, _ = edge_cache_module.cached_edge_csr(_edge_cache(key), "src", 6)
-        torch.testing.assert_close(order, expected, rtol=0, atol=0)
-    assert sorted_dtypes == [torch.int32, torch.int64]

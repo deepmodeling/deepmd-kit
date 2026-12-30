@@ -6,22 +6,33 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <string>
 #include <vector>
 
 #include "atomic_outputs.h"
 #include "common.h"
 #include "errors.h"
+#include "graph/tensors.h"
 
 namespace deepmd::runtime {
+
+// A single frame and a batch write to the same set of optional outputs.
+template <typename T>
+struct FrameResults {
+  std::vector<ENERGYTYPE>& energy;
+  std::vector<T>& force;
+  std::vector<T>& virial;
+  AtomicOutputs<T> atomic;
+  std::vector<T>* magnetic = nullptr;
+};
 
 // The graph ABI reports one row per node. A folded graph already includes
 // the image forces in its local rows. A distributed graph returns all ghost
 // rows for reverse communication, but only its owned energies contribute.
 struct FrameOutputs {
-  const std::map<std::string, at::Tensor>& values;
+  const EnergyOutputs& values;
   std::int64_t owned;
+  std::int64_t nodes;
   bool reduce_owned = false;
 
   // Rows follow the retained input order. Only external graphs can return
@@ -33,12 +44,8 @@ struct FrameOutputs {
 
   // An empty partition or a frame containing only padding has no model rows.
   template <typename T>
-  static void zero(std::size_t size,
-                   std::vector<ENERGYTYPE>& energy,
-                   std::vector<T>& force,
-                   std::vector<T>& virial,
-                   AtomicOutputs<T> atomic,
-                   std::vector<T>* magnetic = nullptr) {
+  static void zero(std::size_t size, FrameResults<T> output) {
+    auto& [energy, force, virial, atomic, magnetic] = output;
     energy.assign(1, 0);
     force.assign(size * 3, T{});
     virial.assign(9, T{});
@@ -54,29 +61,30 @@ struct FrameOutputs {
   }
 
   template <typename T>
-  void copy(const Rows& rows,
-            std::vector<ENERGYTYPE>& energy,
-            std::vector<T>& force,
-            std::vector<T>& virial,
-            AtomicOutputs<T> atomic,
-            std::vector<T>* magnetic = nullptr) const {
+  void copy(const Rows& rows, FrameResults<T> output) const {
+    auto& [energy, force, virial, atomic, magnetic] = output;
+    if (values.energy.numel() != 1 || values.virial.numel() != 9) {
+      throw deepmd_exception(
+          "A frame requires one energy and nine virial components.");
+    }
     if (reduce_owned) {
       copy_field(energy,
-                 values.at("atom_energy").narrow(0, 0, owned).sum(at::kDouble));
+                 values.atom_energy.narrow(0, 0, owned).sum(at::kDouble));
     } else {
-      copy_field(energy, values.at("energy"));
+      copy_field(energy, values.energy);
     }
-    copy_field(virial, values.at("virial"));
-    copy_rows<3>(rows, force, values.at("force"));
+    copy_field(virial, values.virial);
+    copy_rows<3>("force", rows, force, values.force, nodes);
     if (magnetic) {
-      copy_rows<3>(rows, *magnetic, values.at("force_mag"));
+      copy_rows<3>("force_mag", rows, *magnetic, values.force_mag, nodes);
     }
     if (atomic.energy) {
-      copy_rows<1>(rows, *atomic.energy,
-                   values.at("atom_energy").narrow(0, 0, owned));
+      copy_rows<1>("atom_energy", rows, *atomic.energy,
+                   values.atom_energy.narrow(0, 0, owned), owned);
     }
     if (atomic.virial) {
-      copy_rows<9>(rows, *atomic.virial, values.at("atom_virial"));
+      copy_rows<9>("atom_virial", rows, *atomic.virial, values.atom_virial,
+                   nodes);
     }
   }
 
@@ -89,12 +97,17 @@ struct FrameOutputs {
   }
 
   template <int Width, typename T>
-  static void copy_rows(const Rows& rows,
+  static void copy_rows(const char* name,
+                        const Rows& rows,
                         std::vector<T>& out,
-                        const at::Tensor& field) {
-    const auto count = static_cast<std::size_t>(field.numel() / Width);
-    if (field.numel() % Width || count > rows.indices.size()) {
-      throw deepmd_exception("Invalid atomic output shape for the graph");
+                        const at::Tensor& field,
+                        std::int64_t expected) {
+    const auto count = static_cast<std::size_t>(expected);
+    if (field.numel() != expected * Width || count > rows.indices.size()) {
+      throw deepmd_exception(std::string(name) + " has shape " +
+                             c10::str(field.sizes()) + ". Expected " +
+                             std::to_string(expected) + " rows of " +
+                             std::to_string(Width) + " values.");
     }
     if (!count) {
       out.assign(rows.size * Width, T{});
@@ -115,13 +128,7 @@ struct FrameOutputs {
   }
 };
 
-/**
- * @brief Derive the frame count carried by a per-atom Cartesian input.
- *
- * The standalone entry points take the frame count nowhere in their
- * signature; it is the coordinates that hold it, as a whole multiple of the
- * atom count.
- */
+// Standalone calls supply one type array shared by all coordinate frames.
 template <typename VALUETYPE>
 int frame_count(const std::vector<VALUETYPE>& coord,
                 const std::size_t atom_count) {
@@ -131,10 +138,10 @@ int frame_count(const std::vector<VALUETYPE>& coord,
   }
   const std::size_t stride = atom_count * 3;
   if (coord.size() % stride != 0 || coord.empty()) {
-    throw deepmd::deepmd_exception(
-        "coord holds " + std::to_string(coord.size()) +
-        " values, which is not a whole number of frames of " +
-        std::to_string(atom_count) + " atoms");
+    throw deepmd::deepmd_exception("coord has " + std::to_string(coord.size()) +
+                                   " values. Expected a positive multiple of " +
+                                   std::to_string(stride) + " for " +
+                                   std::to_string(atom_count) + " atoms.");
   }
   if (coord.size() / stride > std::numeric_limits<int>::max()) {
     throw deepmd_exception("Frame count exceeds the supported range.");
@@ -156,10 +163,12 @@ class FrameField {
     const auto expected = static_cast<std::size_t>(nframes) * stride;
     if (!values.empty() && values.size() != expected &&
         !(broadcast && values.size() == stride)) {
-      throw deepmd_exception(std::string(name) + " holds " +
-                             std::to_string(values.size()) + " values but " +
-                             std::to_string(nframes) + " frames require " +
-                             std::to_string(expected));
+      const auto shared =
+          broadcast ? std::to_string(stride) + " shared values or " : "";
+      throw deepmd_exception(
+          std::string(name) + " has " + std::to_string(values.size()) +
+          " values. Expected " + shared + std::to_string(expected) +
+          " values for " + std::to_string(nframes) + " frames.");
     }
   }
 
@@ -191,25 +200,19 @@ struct FrameInputs {
   const std::vector<T>& spin;
 };
 
-template <typename T>
-struct FrameResults {
-  std::vector<ENERGYTYPE> energy;
-  std::vector<T> force, magnetic, virial;
-  AtomicOutputs<T> atomic{nullptr, nullptr};
-};
-
 // Each frame builds its own image list. Reuse the output buffers after
 // appending the folded local rows to their respective batch arrays.
 template <typename T, typename Model, typename Evaluate>
 void compute_frames(const Model& model,
                     int nframes,
                     const FrameInputs<T>& inputs,
-                    Evaluate evaluate,
-                    std::vector<ENERGYTYPE>& energy,
-                    std::vector<T>& force,
-                    std::vector<T>& virial,
-                    AtomicOutputs<T> atomic,
-                    std::vector<T>* magnetic = nullptr) {
+                    FrameResults<T> output,
+                    Evaluate evaluate) {
+  if (nframes == 1) {
+    evaluate(output, inputs);
+    return;
+  }
+  auto& [energy, force, virial, atomic, magnetic] = output;
   const auto atoms =
       inputs.coord.size() / (3 * static_cast<std::size_t>(nframes));
   FrameField<T> xyz(inputs.coord, nframes, 3 * atoms, "coord");
@@ -229,10 +232,15 @@ void compute_frames(const Model& model,
   if (magnetic) {
     magnetic->clear();
   }
+  std::vector<ENERGYTYPE> frame_energy;
+  std::vector<T> frame_force, frame_virial, frame_magnetic;
   std::vector<T> atom_energy, atom_virial;
-  FrameResults<T> frame;
-  frame.atomic = {atomic.energy ? &atom_energy : nullptr,
-                  atomic.virial ? &atom_virial : nullptr};
+  FrameResults<T> frame{frame_energy,
+                        frame_force,
+                        frame_virial,
+                        {atomic.energy ? &atom_energy : nullptr,
+                         atomic.virial ? &atom_virial : nullptr},
+                        magnetic ? &frame_magnetic : nullptr};
   if (atomic.energy) {
     atomic.energy->clear();
   }
@@ -252,7 +260,7 @@ void compute_frames(const Model& model,
     append(force, frame.force);
     append(virial, frame.virial);
     if (magnetic) {
-      append(*magnetic, frame.magnetic);
+      append(*magnetic, frame_magnetic);
     }
     if (atomic.energy) {
       append(*atomic.energy, atom_energy);

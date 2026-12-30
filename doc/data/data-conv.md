@@ -75,11 +75,17 @@ Use `npy_system` as the system path. Each set holds at most 2,000 frames.
 
 Run the DPA4.5 example from `examples/` in a fresh source checkout.
 Its training and validation entries point at separate databases in
-`datasets/water/lmdb/`. Evaluate all 20 validation frames after training.
+`datasets/water/lmdb/`. The validation database contains the first 20
+frames of `datasets/water/train/2`. If you trained on that NumPy system,
+use `datasets/water/validation` for an independent check.
 
-```sh
-dp train training/lmdb/input.json -o lmdb.out.json
-dp test -m lmdb/model.ckpt-2.pt -s datasets/water/lmdb/validation.lmdb -n 0
+For the LMDB example, evaluate all 20 validation frames after training.
+
+```{include} ../../examples/training/lmdb/README.md
+---
+start-after: <!-- lmdb -->
+end-before: <!-- /lmdb -->
+---
 ```
 
 ### Write frame records
@@ -91,8 +97,11 @@ each frame. Use zero-based frame keys encoded as bytes. The default
 `frame_idx_fmt` is `"012d"`, so the first key is `b"000000000000"`.
 
 For each frame, store `atom_types` with shape `(N,)`, `coords` with shape
-`(N, 3)` and, for periodic systems, `cells` with shape `(3, 3)`. The water
-example includes a scalar `energies` and an `(N, 3)` array of `forces`.
+`(N, 3)` and, for periodic systems, `cells` with shape `(3, 3)`. Omit
+`cells` for isolated frames. Use separate LMDB directories for periodic
+and isolated systems.
+
+The water example includes a scalar `energies` and an `(N, 3)` array of `forces`.
 Each array is a mapping with `type` (the NumPy dtype name), `shape`
 (the list of dimensions) and `data` (the raw bytes in C order).
 Use the same [units](system.md#inputs-and-labels) as in NumPy files.
@@ -100,16 +109,17 @@ Use the same [units](system.md#inputs-and-labels) as in NumPy files.
 ### Record missing labels
 
 An optional label is available when its data are present and its
-`find_*` flag, if supplied, is true. A missing force and a measured zero
-force must remain distinguishable. You can omit `label_availability`
-from the metadata and let the reader check each frame.
+`find_*` flag, if supplied, is true. Omit an unavailable force label or
+set `find_force` to 0, even when the array is named `forces`. A stored
+zero without this flag counts as a measured force. Omit `label_availability`
+from the metadata to let the reader check each frame.
 
 To index available labels, use distinct lists of canonical field names.
 For example, this value of `label_availability` describes three frames
 with energy on all three and force only on the first and third.
 
 ```python
-label_availability = {
+metadata["label_availability"] = {
     "version": 1,
     "signatures": [["energy", "force"], ["energy"]],
     "frame_ids": bytes([0, 1, 0]),
@@ -120,9 +130,10 @@ Use `force` for `forces` and exclude the flags themselves. Pack the
 metadata with `msgpack.packb(metadata, use_bin_type=True)`. Each entry in
 `frame_ids` is a zero-based unsigned signature index in little-endian
 order. Use the smallest width of 1, 2, 4 or 8 bytes that can represent
-the largest index. For a single signature, `frame_ids` is optional.
-For zero frames, use empty signatures and an empty byte string.
+`len(signatures) - 1`, even if some signatures are unused. For a single
+signature, `frame_ids` is optional. For zero frames, use empty signatures
+and an empty byte string.
 
-Keep the index consistent with committed records. When filtering, retain
-the original frame indices or rebuild the index. When merging databases,
-rebuild it or omit it.
+A read-only filter can keep the original keys and index. When writing a
+filtered or merged database, number the frames consecutively from zero,
+update `nframes` and `frame_nlocs`, and rebuild or omit `label_availability`.

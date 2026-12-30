@@ -44,9 +44,7 @@ class DisplayInterval:
     steps : int
         Number of training steps performed during the interval.
     eta : int or None
-        Estimated time left in the run, in s. ``None`` for the opening
-        interval, whose rate carries the one-off costs of starting the run and
-        so forecasts nothing.
+        Estimated time left in the run, in s, when available.
     timestamp : datetime.datetime
         Local time at the end of the interval.
     """
@@ -61,14 +59,9 @@ class DisplayInterval:
 class TrainingTimer:
     """Timer producing per-interval progress and a run-level average.
 
-    The remaining time is extrapolated from the rate of the interval that just
-    ended rather than from the average since the run began, because the start
-    of a run also carries one-off costs -- data preparation, graph compilation,
-    autotuning -- that never recur and would otherwise inflate every estimate.
-
-    The reported average deliberately omits the first ``disp_freq`` steps for
-    the same reason, unless the run is too short for the exclusion to leave a
-    meaningful sample.
+    ETA uses the latest completed interval and is omitted at the first display.
+    For runs longer than two display periods, the average excludes intervals
+    ending within the first period after the starting or restart step.
 
     Parameters
     ----------
@@ -111,9 +104,6 @@ class TrainingTimer:
         if self._counts_toward_average(display_step):
             self._timed_time += wall_time
             self._timed_steps += steps
-        # The opening interval absorbs the one-off costs of the run -- data
-        # preparation, graph compilation, autotuning -- and its rate would
-        # forecast a run many times longer than the real one.
         forecasts = self._recorded_any
         self._recorded_any = True
         return DisplayInterval(
@@ -123,7 +113,7 @@ class TrainingTimer:
             eta=int((self._num_steps - display_step) * wall_time / steps)
             if forecasts
             else None,
-            timestamp=datetime.datetime.now(datetime.timezone.utc).astimezone(),
+            timestamp=datetime.datetime.now(datetime.UTC).astimezone(),
         )
 
     def format_average(self) -> str | None:
@@ -149,7 +139,7 @@ class TrainingTimer:
         """Whether an interval ending at ``display_step`` is representative."""
         if self._num_steps - self._start_step <= 2 * self._disp_freq:
             return True
-        return display_step - 1 - self._start_step >= self._disp_freq
+        return display_step > self._start_step + self._disp_freq
 
 
 def format_training_message(
@@ -163,7 +153,7 @@ def format_training_message(
     if eta is None:
         return message
     if current_time is None:
-        current_time = datetime.datetime.now(datetime.timezone.utc).astimezone()
+        current_time = datetime.datetime.now(datetime.UTC).astimezone()
     elif current_time.tzinfo is not None:
         current_time = current_time.astimezone()
     remaining = datetime.timedelta(seconds=eta)
@@ -194,15 +184,28 @@ def format_training_message_per_task(
     return f"Batch {batch:7d}: {prefix}{values}{rate}"
 
 
+@dataclass(frozen=True)
+class _CurveColumn:
+    """Bind one displayed name to its raw metric and data source."""
+
+    task: str
+    key: str
+    label: str
+    validation: bool
+    gap: str
+
+
 class LearningCurveWriter:
     """Keep metric order and column names consistent in the log and data file."""
 
     def __init__(self, *, symm_virial_tasks: Sequence[str] = ()) -> None:
         self.symm_virial_tasks = frozenset(symm_virial_tasks)
         self._previous_header: str | None = None
+        self._columns: list[_CurveColumn] = []
 
     def open(self, path: Path, *, append: bool) -> TextIO:
         """Compare the first row with the last header when continuing a run."""
+        self._columns.clear()
         self._previous_header = ""
         if append and path.exists():
             with path.open() as previous:
@@ -211,13 +214,15 @@ class LearningCurveWriter:
                         self._previous_header = line.rstrip()
         return path.open("a" if append else "w")
 
-    def _display_metrics(self, metrics: LossResults, task_key: str) -> LossResults:
-        if task_key not in self.symm_virial_tasks:
+    def _display_name(self, key: str, task: str) -> str:
+        if task in self.symm_virial_tasks and key in {"rmse_v", "mae_v"}:
+            return key.replace("_v", "_symm_v")
+        return key
+
+    def _display_metrics(self, metrics: LossResults, task: str) -> LossResults:
+        if task not in self.symm_virial_tasks:
             return metrics
-        return {
-            key.replace("_v", "_symm_v") if key in {"rmse_v", "mae_v"} else key: value
-            for key, value in metrics.items()
-        }
+        return {self._display_name(k, task): value for k, value in metrics.items()}
 
     def log_results(
         self,
@@ -254,20 +259,28 @@ class LearningCurveWriter:
     def format_header(
         self, train_results: TaskResults, valid_results: TaskResults
     ) -> str:
-        """Name validation and training columns in the objective's metric order."""
-        header = "# {:5s}".format("step")
+        """Bind columns to the loss declarations carried by the first display."""
+        columns = []
         for task, train in train_results.items():
-            if not train:
-                continue
             suffix = f"_{task}" if len(train_results) > 1 else ""
-            for name in self._display_metrics(train, task):
-                header += "   "
-                if valid_results[task]:
-                    header += f"{name + '_val' + suffix:>11s} "
-                header += f"{name + '_trn' + suffix:>11s}"
+            for key in train or ():
+                name = self._display_name(key, task)
+                gap = "   "
+                if valid_results.get(task) is not None:
+                    label = f"{name}_val{suffix}"
+                    columns.append(_CurveColumn(task, key, label, True, gap))
+                    gap = " "
+                label = f"{name}_trn{suffix}"
+                columns.append(_CurveColumn(task, key, label, False, gap))
+        self._columns = columns
+        header = "# {:5s}".format("step")
+        header += "".join(f"{c.gap}{c.label:>11s}" for c in columns)
         header += "   {:8s}\n".format("lr")
-        header += "# If there is no available reference data, rmse_*_{val,trn} will print nan\n"
-        return header
+        return (
+            header + "# Metrics can be nan when labels are missing. Training metrics "
+            "can also be nan if a task had no successful update in the reported "
+            "batch or averaging interval.\n"
+        )
 
     def write_row(
         self,
@@ -279,21 +292,20 @@ class LearningCurveWriter:
         valid_results: TaskResults,
     ) -> None:
         """Write values in header order, filling missing metrics with NaN."""
-        if self._previous_header is not None:
+        if not self._columns or self._previous_header is not None:
             header = self.format_header(train_results, valid_results)
-            if header.splitlines()[0].rstrip() != self._previous_header:
+            if (
+                self._previous_header is not None
+                and header.splitlines()[0].rstrip() != self._previous_header
+            ):
                 fp.write(header)
             self._previous_header = None
         row = f"{step:7d}"
-        for key, train in train_results.items():
-            if not train:
-                continue
-            valid = valid_results[key]
-            for name, value in train.items():
-                row += "   "
-                if valid:
-                    row += f"{float(valid.get(name, float('nan'))):11.2e} "
-                row += f"{float(value):11.2e}"
+        for column in self._columns:
+            results = valid_results if column.validation else train_results
+            metrics = results.get(column.task) or {}
+            value = float(metrics.get(column.key, float("nan")))
+            row += f"{column.gap}{value:11.2e}"
         fp.write(f"{row}   {learning_rate:8.1e}\n")
         fp.flush()
 

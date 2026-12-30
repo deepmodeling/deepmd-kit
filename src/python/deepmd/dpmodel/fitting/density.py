@@ -40,20 +40,13 @@ class DensityFittingNet(InvarFitting):
         super().__init__("density", ntypes, dim_descrpt, 1, neuron=neuron, **kwargs)
 
     def output_def(self) -> FittingOutputDef:
-        middle = self._middle_output_def()
-        for field in middle:
-            field.query = True
         return FittingOutputDef(
             [
                 OutputVariableDef(
                     self.var_name,
                     [self.dim_out],
-                    reducible=False,
                     query=True,
-                    r_differentiable=False,
-                    c_differentiable=False,
                 ),
-                *middle,
             ]
         )
 

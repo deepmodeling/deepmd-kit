@@ -98,6 +98,13 @@ __device__ __forceinline__ void prefetch_row_sources(const Arguments& args,
   }
 }
 
+/// Return the type in the slot, or 0xFF for an unused slot.
+template <int Slots>
+__device__ __forceinline__ int slot_type(const TypeSlots<Slots>& slots,
+                                         int slot) {
+  return static_cast<int>((slots.types >> (8 * slot)) & 0xFFu);
+}
+
 /// Slot of `type`, a node type of the system: the number of its types below
 /// it.
 template <int Slots>
@@ -106,19 +113,42 @@ __device__ __forceinline__ int type_slot(const TypeSlots<Slots>& slots,
   int slot = 0;
 #pragma unroll
   for (int index = 1; index < Slots; ++index) {
-    slot += type >= static_cast<int>((slots.types >> (8 * index)) & 0xFFu);
+    slot += type >= slot_type(slots, index);
   }
   return slot;
 }
 
-/// Node type of slot `slot` of a system of more than `slot` types.
-template <int Slots>
-__device__ __forceinline__ int slot_type(const TypeSlots<Slots>& slots,
-                                         int slot) {
-  return static_cast<int>((slots.types >> (8 * slot)) & 0xFFu);
-}
-
 // === Lockstep windows ===
+
+// Co-scheduled rows of the canonical edge scans.
+//
+// An edge reads one row of the radial table, and the row is served from L1
+// only while the warps resident on a multiprocessor read nearby rows at the
+// same time. A destination row is sorted by bond length, so a warp sweeps the
+// table from short to long bonds, and warps that start their rows together
+// stay in step. One warp per block lets the block scheduler stagger the
+// resident warps until they read unrelated rows, and a wide table then
+// streams from L2 once per edge. The scans of the wide profiles therefore
+// give one block `Warps` consecutive destination rows, enough warps to fill a
+// multiprocessor on its own, and realign them at bond-length intervals of
+// `kLockstepWindow` with a block barrier. The narrow profiles hold their
+// table in L1 under any schedule and keep blocks of independent rows, as does
+// every system too small to give each multiprocessor two co-scheduled blocks,
+// unless the split scans share its rows among several warps (`row_split`).
+// The widths are the measured optima on disordered diamond carbon; the
+// backward of the high-degree profiles needs the realignment one profile
+// earlier because its edges carry more work between table reads. A spin
+// profile realigns where its spin-free counterpart does, in blocks of fewer
+// rows (`coscheduled_warps`).
+template <int Channels, int Lmax, bool Backward>
+struct Lockstep {
+  static constexpr int Warps =
+      Channels >= 128 || (Backward && Channels >= 64 && Lmax >= 3) ? 24 : 1;
+};
+
+/// Bond-length interval in Å between two realignments of the co-scheduled
+/// rows of one block.
+constexpr float kLockstepWindow = 4.0f;
 
 /// Squared true length of the bond stored at `position`.
 __device__ __forceinline__ float bond_length_squared(const float* edge_vec,
@@ -233,6 +263,44 @@ __device__ __forceinline__ void walk_row(long begin,
     }
   };
   walk_row_windows<Warps>(begin, end, lane, edge_vec, reach, window);
+}
+
+/// Inactive warps borrow node zero and walk an empty interval. They must
+/// participate in every synchronization before suppressing their stores.
+struct ScanRow {
+  int warp;
+  int part;
+  long node;
+  bool active;
+  long begin;
+  long end;
+};
+
+template <int Warps, int Split>
+__device__ __forceinline__ ScanRow scan_row(const Arguments& args, long block) {
+  static_assert(Warps == 1 || Split == 1,
+                "a block either holds several rows or shares one");
+  const int warp = Warps > 1 ? threadIdx.x / kWarpSize : 0;
+  const int part = Split > 1 ? threadIdx.x / kWarpSize : 0;
+  const long index = block * Warps + warp;
+  const bool active = index < args.node_count;
+  const long node = active ? index : 0;
+  const long begin = args.destination_row_ptr[node];
+  return {warp,   part,  node,
+          active, begin, active ? args.destination_row_ptr[node + 1] : begin};
+}
+
+template <bool Slotted, typename Index>
+__device__ __forceinline__ void prefetch_row(const Arguments& args,
+                                             const ScanRow& row,
+                                             int lane) {
+  if (row.part == 0) {
+    prefetch_row_bonds(args, row.begin, row.end, lane);
+    if constexpr (Slotted) {
+      prefetch_row_sources(args, static_cast<const Index*>(args.edge_index),
+                           row.begin, row.end, lane);
+    }
+  }
 }
 
 }  // namespace deepmd_dpa4c

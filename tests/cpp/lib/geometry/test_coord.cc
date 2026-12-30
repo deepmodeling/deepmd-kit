@@ -7,119 +7,65 @@
 #include <tuple>
 #include <vector>
 
+#include "components.h"
 #include "coord.h"
+#include "device_box.h"
 #include "device_buffer.h"
+#include "periodic_images.h"
 
 namespace {
 
-#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
-using deepmd_test::DeviceBuffer;
+using deepmd_test::CopyCase;
+using deepmd_test::two_cells;
 
-std::vector<double> box_data(const deepmd::Region<double>& region) {
-  std::vector<double> values(region.boxt, region.boxt + 9);
-  values.insert(values.end(), region.rec_boxt, region.rec_boxt + 9);
-  return values;
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
+using deepmd_test::box_data;
+using deepmd_test::DeviceBuffer;
+#endif
+
+template <typename Normalize>
+void check_translations(Normalize normalize) {
+  const std::vector<double> positions = {1.83, 1.56, 1.18, 1.09, 1.87, 1.74};
+  const std::vector<double> box = {3.27785716,  0.09190842,  0.14751448,
+                                   0.02331264,  3.36482777,  -0.2999871,
+                                   -0.47510999, -0.38123489, 3.33561809};
+  deepmd::Region<double> region;
+  deepmd::init_region_cpu(region, box.data());
+  const std::array<int, 3> shifts[] = {
+      {10, 11, 12}, {-10, 11, -12}, {10, -11, 12}};
+  for (const auto& shift : shifts) {
+    SCOPED_TRACE(::testing::PrintToString(shift));
+    auto translated = positions;
+    for (size_t i = 0; i < translated.size(); ++i) {
+      for (int d = 0; d < 3; ++d) {
+        translated[i] += shift[d] * box[3 * d + i % 3];
+      }
+    }
+    normalize(translated, region);
+    deepmd_test::expect_components(translated, positions, 1e-12, 3);
+  }
+}
+
+TEST(TestNormCoord, cpu) {
+  check_translations([](auto& coordinates, const auto& region) {
+    deepmd::normalize_coord_cpu(coordinates.data(), coordinates.size() / 3,
+                                region);
+  });
+}
+
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
+TEST(TestNormCoord, gpu) {
+  deepmd::Region<double> empty(nullptr, nullptr);
+  deepmd::normalize_coord_gpu<double>(nullptr, 0, empty);
+  check_translations([](auto& coordinates, const auto& region) {
+    DeviceBuffer<double> box(box_data(region)), input(coordinates);
+    deepmd::Region<double> device_region(box.data(), box.data() + 9);
+    deepmd::normalize_coord_gpu(input.data(), coordinates.size() / 3,
+                                device_region);
+    deepmd::memcpy_device_to_host(input.data(), coordinates);
+  });
 }
 #endif
-
-class TestNormCoord : public ::testing::Test {
- protected:
-  std::vector<double> posi = {
-      1.83, 1.56, 1.18, 1.09, 1.87, 1.74,
-  };
-  std::vector<double> boxt = {3.27785716,  0.09190842,  0.14751448,
-                              0.02331264,  3.36482777,  -0.2999871,
-                              -0.47510999, -0.38123489, 3.33561809};
-  // 10, 11, 12
-  std::vector<double> r0 = {29.16369076, 34.91737099, 39.38270378,
-                            28.42369076, 35.22737099, 39.94270378};
-  // -10, 11, -12
-  std::vector<double> r1 = {-24.990812680000005, 42.22883995,
-                            -43.622419980000004, -25.730812680000003,
-                            42.538839949999996,  -43.06241998};
-  // 10, -11, 12
-  std::vector<double> r2 = {28.65081268, -39.10883995, 45.98241998,
-                            27.91081268, -38.79883995, 46.54241998};
-
-  void check(const std::vector<double>& coordinates) const {
-    for (size_t i = 0; i < posi.size(); ++i) {
-      EXPECT_LT(std::abs(coordinates[i] - posi[i]), 1e-12);
-    }
-  }
-
-  void check_cpu(std::vector<double> coordinates) const {
-    deepmd::Region<double> region;
-    deepmd::init_region_cpu(region, boxt.data());
-    deepmd::normalize_coord_cpu(coordinates.data(), posi.size() / 3, region);
-    check(coordinates);
-  }
-
-#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
-  void check_gpu(std::vector<double> coordinates) const {
-    deepmd::Region<double> region;
-    deepmd::init_region_cpu(region, boxt.data());
-    DeviceBuffer<double> box(box_data(region));
-    deepmd::Region<double> device_region(box.data(), box.data() + 9);
-    DeviceBuffer<double> input(coordinates);
-    deepmd::normalize_coord_gpu(input.data(), posi.size() / 3, device_region);
-    deepmd::memcpy_device_to_host(input.data(), coordinates);
-    check(coordinates);
-  }
-#endif
-};
-
-TEST_F(TestNormCoord, cpu_case0) { check_cpu(r0); }
-TEST_F(TestNormCoord, cpu_case1) { check_cpu(r1); }
-TEST_F(TestNormCoord, cpu_case2) { check_cpu(r2); }
-
-#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
-TEST_F(TestNormCoord, gpu_case0) { check_gpu(r0); }
-TEST_F(TestNormCoord, gpu_case1) { check_gpu(r1); }
-TEST_F(TestNormCoord, gpu_case2) { check_gpu(r2); }
-#endif
-
-struct CopyCase {
-  std::vector<double> coordinates;
-  std::vector<int> types;
-  std::vector<double> box;
-  float cutoff;
-  std::vector<double> expected_coordinates;
-  std::vector<int> expected_types;
-  std::vector<int> expected_owners;
-};
-
-const CopyCase two_cells{
-    {12.83, 2.56, 2.18, 12.09, 2.87, 2.74, 0.25, 3.32, 1.68, 3.36, 3.00, 1.81,
-     3.51, 2.51, 2.60, 4.27, 3.22, 1.56},
-    {0, 1, 1, 0, 1, 1},
-    {13., 0., 0., 0., 13., 0., 0., 0., 13.},
-    6,
-    {
-        12.83, 2.56,  2.18,  12.09, 2.87,  2.74,  0.25,  3.32,  1.68,  3.36,
-        3.00,  1.81,  3.51,  2.51,  2.60,  4.27,  3.22,  1.56,  -0.17, 2.56,
-        2.18,  -0.91, 2.87,  2.74,  -0.17, 2.56,  15.18, -0.91, 2.87,  15.74,
-        -0.17, 15.56, 2.18,  -0.91, 15.87, 2.74,  -0.17, 15.56, 15.18, -0.91,
-        15.87, 15.74, 0.25,  3.32,  14.68, 3.36,  3.00,  14.81, 3.51,  2.51,
-        15.60, 4.27,  3.22,  14.56, 0.25,  16.32, 1.68,  3.36,  16.00, 1.81,
-        3.51,  15.51, 2.60,  4.27,  16.22, 1.56,  0.25,  16.32, 14.68, 3.36,
-        16.00, 14.81, 3.51,  15.51, 15.60, 4.27,  16.22, 14.56, 12.83, 2.56,
-        15.18, 12.09, 2.87,  15.74, 12.83, 15.56, 2.18,  12.09, 15.87, 2.74,
-        12.83, 15.56, 15.18, 12.09, 15.87, 15.74, 13.25, 3.32,  1.68,  16.36,
-        3.00,  1.81,  16.51, 2.51,  2.60,  17.27, 3.22,  1.56,  13.25, 3.32,
-        14.68, 16.36, 3.00,  14.81, 16.51, 2.51,  15.60, 17.27, 3.22,  14.56,
-        13.25, 16.32, 1.68,  16.36, 16.00, 1.81,  16.51, 15.51, 2.60,  17.27,
-        16.22, 1.56,  13.25, 16.32, 14.68, 16.36, 16.00, 14.81, 16.51, 15.51,
-        15.60, 17.27, 16.22, 14.56,
-    },
-    {
-        0, 1, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0,
-        1, 1, 0, 1, 0, 1, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1,
-    },
-    {
-        0, 1, 2, 3, 4, 5, 0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 2, 3,
-        4, 5, 0, 1, 0, 1, 0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 2, 3, 4, 5, 2, 3, 4, 5,
-    },
-};
 
 const CopyCase five_cells{
     {0.041, 0.072, 0.100, 4.053, 0.041, 0.068, 1.130, 0.014, 0.109, 0.018,
@@ -198,7 +144,7 @@ void check_atoms(const CopyCase& input,
   }
 }
 
-void check_copy_cpu(const CopyCase& input, int capacity) {
+void check_copy_cpu(const CopyCase& input, int capacity, int expected_status) {
   deepmd::Region<double> region;
   deepmd::init_region_cpu(region, input.box.data());
   std::vector<double> coordinates(3 * capacity);
@@ -209,25 +155,29 @@ void check_copy_cpu(const CopyCase& input, int capacity) {
       input.coordinates.data(), input.types.data(), input.types.size(),
       capacity, input.cutoff, region);
   ASSERT_EQ(nall, input.expected_types.size());
-  ASSERT_EQ(result, nall > capacity ? 1 : 0);
+  ASSERT_EQ(result, expected_status);
   if (result == 0) {
     check_atoms(input, coordinates, types, owners);
   }
 }
 
-TEST(TestCopyCoord, cpu) { check_copy_cpu(two_cells, 1000); }
-TEST(TestCopyCoord, cpu_lessmem) { check_copy_cpu(two_cells, 40); }
-TEST(TestCopyCoordMoreCell, cpu) { check_copy_cpu(five_cells, 1000); }
-TEST(TestCopyCoordMoreCell, cpu_lessmem) { check_copy_cpu(five_cells, 40); }
+TEST(TestCopyCoord, cpu_capacity_boundary) {
+  for (const auto* input : {&two_cells, &five_cells}) {
+    SCOPED_TRACE(input->cutoff);
+    const int count = input->expected_types.size();
+    check_copy_cpu(*input, count, 0);
+    check_copy_cpu(*input, count - 1, 1);
+  }
+}
 
 #if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
-void check_copy_gpu(const CopyCase& input, int capacity) {
+void check_copy_gpu(const CopyCase& input, int capacity, int expected_status) {
   deepmd::Region<double> region;
   deepmd::init_region_cpu(region, input.box.data());
-  std::vector<int> cells(23);
+  std::vector<int> cells(deepmd::CellInfo::size);
   deepmd::compute_cell_info(cells.data(), input.cutoff, region);
-  const int local_cells = cells[21];
-  const int total_cells = cells[22];
+  const int local_cells = cells[deepmd::CellInfo::local_count];
+  const int total_cells = cells[deepmd::CellInfo::total_count];
   const int nloc = input.types.size();
 
   DeviceBuffer<double> box(box_data(region));
@@ -235,14 +185,15 @@ void check_copy_gpu(const CopyCase& input, int capacity) {
   DeviceBuffer<int> cell_info(cells);
   DeviceBuffer<double> in_coord(input.coordinates), out_coord(3 * capacity);
   DeviceBuffer<int> in_type(input.types), out_type(capacity), mapping(capacity);
-  DeviceBuffer<int> workspace(4 * nloc + 2 * local_cells + 7 * total_cells + 2);
+  const deepmd::CoordWorkspace layout(nloc, local_cells, total_cells);
+  DeviceBuffer<int> workspace(layout.int_count);
   int nall = -1;
   const int result = deepmd::copy_coord_gpu(
       out_coord.data(), out_type.data(), mapping.data(), &nall,
       workspace.data(), in_coord.data(), in_type.data(), nloc, capacity,
       local_cells, total_cells, cell_info.data(), device_region);
   ASSERT_EQ(nall, input.expected_types.size());
-  ASSERT_EQ(result, nall > capacity ? 1 : 0);
+  ASSERT_EQ(result, expected_status);
   if (result == 0) {
     // Only a successful call writes output, and only for the reported atoms.
     std::vector<double> coordinates(3 * nall);
@@ -254,10 +205,14 @@ void check_copy_gpu(const CopyCase& input, int capacity) {
   }
 }
 
-TEST(TestCopyCoord, gpu) { check_copy_gpu(two_cells, 1000); }
-TEST(TestCopyCoord, gpu_lessmem) { check_copy_gpu(two_cells, 40); }
-TEST(TestCopyCoordMoreCell, gpu) { check_copy_gpu(five_cells, 1000); }
-TEST(TestCopyCoordMoreCell, gpu_lessmem) { check_copy_gpu(five_cells, 40); }
+TEST(TestCopyCoord, gpu_capacity_boundary) {
+  for (const auto* input : {&two_cells, &five_cells}) {
+    SCOPED_TRACE(input->cutoff);
+    const int count = input->expected_types.size();
+    check_copy_gpu(*input, count, 0);
+    check_copy_gpu(*input, count - 1, 1);
+  }
+}
 #endif
 
 }  // namespace

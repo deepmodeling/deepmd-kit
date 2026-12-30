@@ -8,10 +8,10 @@ from pathlib import (
     Path,
 )
 
-import h5py
 import lmdb
 import msgpack
 import numpy as np
+import pytest
 
 from deepmd.data.array.system import (
     DeepmdDataSystem,
@@ -39,6 +39,9 @@ from deepmd.dpmodel.stats.bias import (
     compute_output_stats,
 )
 
+from ....cases.data.columns import (
+    write_system,
+)
 from ....cases.data.lmdb import (
     _create_lmdb,
     _make_frame,
@@ -46,16 +49,17 @@ from ....cases.data.lmdb import (
 from ....cases.paths import (
     DATA,
     EXAMPLES,
-    WATER_DATA,
     WATER_TRAIN,
 )
+from ...support.sampling import preserve_data_rng as preserve_data_rng
+
+pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 
 def _samples(
     paths: list[Path],
     type_map: list[str],
     *extra: DataRequirementItem,
-    one_pass: bool = False,
 ) -> list[dict]:
     systems = [str(path) for path in paths]
     requirements = [
@@ -63,9 +67,9 @@ def _samples(
         DataRequirementItem("force", 3, atomic=True),
         *extra,
     ]
-    data = DeepmdDataSystem(systems, batch_size=1, test_size=1, type_map=type_map)
+    data = DeepmdDataSystem(systems, batch_size=1, type_map=type_map)
     data.add_data_requirements(requirements)
-    samples = make_stat_input(data, 2, one_pass=one_pass)
+    samples = make_stat_input(data, 2)
     assert len(samples) == len(systems)
     for row in samples:
         nf, nloc = row["atype"].shape
@@ -78,10 +82,19 @@ def _samples(
     return samples
 
 
-def test_water_parameters() -> None:
+def test_water_parameters(tmp_path: Path) -> None:
     """Only the first ordinary water system supplies frame and atom parameters."""
+    source = Path(WATER_TRAIN)
+    types = np.loadtxt(source / "type.raw", dtype=np.int32)
+    columns = {
+        key: np.load(source / "set.000" / f"{key}.npy")[:2]
+        for key in ("coord", "box", "energy", "force")
+    }
+    columns["fparam"] = np.array([[1.0, 2.0], [3.0, 4.0]])
+    columns["aparam"] = np.full((2, len(types)), 3.0)
+    write_system(tmp_path, types, [columns], type_map=["O", "H"])
     samples = _samples(
-        [Path(WATER_DATA), Path(WATER_TRAIN)],
+        [tmp_path, source],
         ["O", "H"],
         DataRequirementItem("fparam", 2),
         DataRequirementItem("aparam", 1, atomic=True),
@@ -89,26 +102,36 @@ def test_water_parameters() -> None:
     for index, row in enumerate(samples):
         assert row["atype"].shape == (2, 192)
         assert row["find_fparam"] == row["find_aparam"] == (index == 0)
-    np.testing.assert_array_equal(samples[1]["fparam"], np.zeros((2, 2)))
+    for key in ("fparam", "aparam"):
+        np.testing.assert_array_equal(samples[0][key], columns[key])
+        np.testing.assert_array_equal(samples[1][key], 0.0)
 
 
-def test_mixed_type_counts() -> None:
-    (sample,) = _samples([DATA / "data_mixed_type"], ["O", "H"])
-    counts = sample["real_natoms_vec"]
-    assert counts.shape == (2, 4)
+def test_mixed_type_counts(tmp_path: Path) -> None:
+    """The placeholder type table does not describe either frame."""
+    columns = {
+        "coord": np.arange(18.0).reshape(2, 9),
+        "box": np.tile(np.eye(3).ravel() * 20, (2, 1)),
+        "energy": np.array([1.0, 2.0]),
+        "real_atom_types": np.array([[0, 0, 1], [0, 1, 1]], dtype=np.int32),
+    }
+    write_system(tmp_path, np.zeros(3, dtype=int), [columns], type_map=["O", "H"])
+    (sample,) = _samples([tmp_path], ["O", "H"])
+    order = np.argsort(sample["energy"].ravel())
+    np.testing.assert_array_equal(sample["energy"][order, 0], columns["energy"])
+    np.testing.assert_array_equal(sample["atype"][order], columns["real_atom_types"])
     np.testing.assert_array_equal(
-        counts[:, 2:], (sample["atype"][..., None] == [0, 1]).sum(axis=1)
+        sample["real_natoms_vec"][order], [[3, 3, 2, 1], [3, 3, 1, 2]]
     )
 
 
 def test_spin() -> None:
-    """One pass limits the sampler to the available frames in a short system."""
+    """Spin and structural fields retain their values even in a single-frame system."""
     single = DATA / "NiO" / "single"
     samples = _samples(
         [EXAMPLES / "datasets" / "nio" / "train" / "0", single],
         ["Ni", "O"],
         DataRequirementItem("spin", 3, atomic=True, must=True),
-        one_pass=True,
     )
     assert [row["spin"].shape[0] for row in samples] == [2, 1]
     types = np.loadtxt(single / "type.raw", dtype=int).reshape(1, -1)
@@ -118,19 +141,12 @@ def test_spin() -> None:
         np.testing.assert_array_equal(samples[1][key], expected)
 
 
-def test_sparse_sample_weights_and_training_progress(tmp_path: Path) -> None:
-    """A set boundary, a label index and a second source cannot change a fit."""
-    directory = tmp_path / "data"
-    directory.mkdir()
-    (directory / "type.raw").write_text("0 1")
-    archive = tmp_path / "data.h5"
+@pytest.fixture
+def sparse_sources(tmp_path: Path) -> tuple[str, str, str]:
+    """Store two labeled energies after three force-only frames in each format."""
     lmdb_path = _create_lmdb(str(tmp_path / "frames.lmdb"), nframes=5, natoms=2)
-    with (
-        h5py.File(archive, "w") as h5,
-        lmdb.open(lmdb_path) as db,
-        db.begin(write=True) as txn,
-    ):
-        h5["type.raw"] = [0, 1]
+    sets = []
+    with lmdb.open(lmdb_path) as db, db.begin(write=True) as txn:
         metadata = msgpack.unpackb(txn.get(b"__metadata__"))
         metadata["label_availability"] = {
             "version": 1,
@@ -139,8 +155,6 @@ def test_sparse_sample_weights_and_training_progress(tmp_path: Path) -> None:
         }
         txn.put(b"__metadata__", msgpack.packb(metadata))
         for index, ids in enumerate((np.arange(3), np.arange(3, 5))):
-            folder = directory / f"set.{index:03d}"
-            folder.mkdir()
             coord = np.arange(6.0) + ids[:, None]
             values = {
                 "coord": coord,
@@ -150,9 +164,7 @@ def test_sparse_sample_weights_and_training_progress(tmp_path: Path) -> None:
             if index:
                 values["energy"] = np.array([0.0, 8.0])
                 values["atom_ener"] = np.array([[2.0, -2.0], [6.0, 2.0]])
-            for key, column in values.items():
-                np.save(folder / key, column)
-                h5[f"{folder.name}/{key}.npy"] = column
+            sets.append(values)
             for i, frame_id in enumerate(ids):
                 frame = _make_frame(2)
                 if "atom_ener" in values:
@@ -171,32 +183,57 @@ def test_sparse_sample_weights_and_training_progress(tmp_path: Path) -> None:
                         del frame[field]
                 txn.put(f"{frame_id:012d}".encode(), msgpack.packb(frame))
 
-    def datasets(labels: list[DataRequirementItem]) -> GroupedDataSystem:
-        types = ["O", "H"]
-        sources = [
-            DeepmdDataSystem([str(path)], 2, 1, type_map=types)
-            for path in (directory, archive)
-        ]
-        sources.append(LmdbDataSystem(lmdb_path, types, 2, num_workers=0, seed=4))
-        group = GroupedDataSystem(sources, [0.1, 0.6, 0.3], seed=8)
-        group.add_data_requirements(labels)
-        return group
+    types = np.array([0, 1])
+    return (
+        write_system(tmp_path / "data", types, sets),
+        write_system(tmp_path / "data.h5", types, sets),
+        lmdb_path,
+    )
 
+
+def _datasets(
+    paths: tuple[str, str, str], labels: list[DataRequirementItem]
+) -> GroupedDataSystem:
+    types = ["O", "H"]
+    sources = [DeepmdDataSystem([path], 2, type_map=types) for path in paths[:2]]
+    sources.append(LmdbDataSystem(paths[2], types, 2, num_workers=0, seed=4))
+    group = GroupedDataSystem(sources, [0.1, 0.6, 0.3], seed=8)
+    group.add_data_requirements(labels)
+    return group
+
+
+def test_force_only_sample(
+    tmp_path: Path, sparse_sources: tuple[str, str, str]
+) -> None:
     force = DataRequirementItem("force", 3, atomic=True)
     cache = DPPath(str(tmp_path), "r")
-    with closing(datasets([force])) as group:
+    with closing(_datasets(sparse_sources, [force])) as group:
         for data in (*group.children, group):
             # A force-only task uses neither stored energies nor a cached shift.
             sampler = make_stat_sampler(data, 10, labels=[force])
             assert all("energy" not in row for row in sampler())
             assert compute_output_stats(sampler, 2, "energy", cache) == ({}, {})
 
-    with closing(datasets([force, DataRequirementItem("energy", 1)])) as group:
+
+def test_sparse_sample_weights_and_training_progress(
+    sparse_sources: tuple[str, str, str],
+) -> None:
+    """An optional tail search must not consume a training frame."""
+    labels = [
+        DataRequirementItem("force", 3, atomic=True),
+        DataRequirementItem("energy", 1),
+    ]
+    with closing(_datasets(sparse_sources, labels)) as group:
         for source in group.children:
             source.get_batch()
         before = collect_training_data_progress({"training": group})
         for data in (*group.children, group):
             systems = 3 if data is group else 1
+            limited = make_stat_input(data, 1, one_pass=True)
+            with pytest.raises(
+                RuntimeError, match="No available labels for output 'energy'"
+            ):
+                compute_output_stats(limited, 2, "energy")
             sample = make_stat_input(data, 1)
             assert len(sample) == systems
             for row in sample:
@@ -213,8 +250,13 @@ def test_sparse_sample_weights_and_training_progress(tmp_path: Path) -> None:
             np.testing.assert_allclose(std["energy"], 4.0)
         assert collect_training_data_progress({"training": group}) == before
 
-    atomic = [force, DataRequirementItem("atom_ener", 1, atomic=True)]
-    with closing(datasets(atomic)) as group:
+
+def test_atomic_energy_supplement(sparse_sources: tuple[str, str, str]) -> None:
+    atomic = [
+        DataRequirementItem("force", 3, atomic=True),
+        DataRequirementItem("atom_ener", 1, atomic=True),
+    ]
+    with closing(_datasets(sparse_sources, atomic)) as group:
         for data in (*group.children, group):
             # Frame 3 also resolves the two atomic offsets independently.
             sampler = make_stat_sampler(data, 1, labels=atomic)

@@ -27,6 +27,12 @@ def _descriptor_options(config: dict, **options: Any) -> dict:
 
 
 class DescriptorTestCase(TestCaseSingleFrameWithNlist):
+    def setUp(self) -> None:
+        super().setUp()
+        params, self.module_class = self.param
+        self.input_dict = params(self.rcut, self.rcut_smth, self.sel, ["O", "H"])
+        self.module = self.module_class(**self.input_dict)
+
     def _randomize_statistics(
         self, module: Any, rng: np.random.Generator
     ) -> tuple[Any, Any]:
@@ -57,9 +63,12 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
         """Restore the complete prediction and keep statistics keyed by element."""
         rng = np.random.default_rng(GLOBAL_SEED)
         original = self._randomize_statistics(self.module, rng)
-        self.assert_round_trip(
+        features = self.assert_round_trip(
             self.coord_ext, self.atype_ext, self.nlist, mapping=self.mapping
-        )
+        )[0]
+        # A permutation changes the first atom's element while preserving the
+        # neighbors of every center, including slots with nonzero offsets.
+        np.testing.assert_allclose(features[0, self.perm[: self.nloc]], features[1])
         if self._can_change_types():
             elements = ["H", "C", "N", "O"]
             donor = self.module_class(
@@ -72,6 +81,7 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
             self._assert_type_rows(
                 self.module.get_stat_mean_and_stddev(), original, rows
             )
+            self._check_type_map()
 
     def _can_change_types(self) -> bool:
         return (
@@ -104,17 +114,8 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
             )[0]
             np.testing.assert_allclose(actual, expected)
 
-    def test_type_order(self) -> None:
-        """Retain features and exclusions across permutation, growth and shrinkage."""
-        if not self._can_change_types():
-            # Typed slots are fixed networks. A reordered molecule still has
-            # the same per-atom features when neighbor indices follow its rows.
-            predict = self.forward_wrapper(self.module)
-            features = predict(
-                self.coord_ext, self.atype_ext, self.nlist, mapping=self.mapping
-            )[0]
-            np.testing.assert_allclose(features[0, self.perm[: self.nloc]], features[1])
-            return
+    def _check_type_map(self) -> None:
+        """Vary the element table only for descriptors without fixed type slots."""
         for econf, exclude in ((False, [[0, 1]]), (True, [[0, 0]])):
             options = _descriptor_options(
                 self.input_dict, use_econf_tebd=econf, exclude_types=exclude

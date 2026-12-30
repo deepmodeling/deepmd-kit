@@ -14,14 +14,14 @@ from deepmd.execution.programs.contract import (
     ReadoutMode,
     resolve_canonical_lower,
 )
-from deepmd.execution.runtime import (
-    env,
-)
 
 from ....support.long_range import (
     _fused_config,
     _perturbed_model,
-    _tensor,
+)
+from .canonical import (
+    _frame_graph,
+    _self_images,
 )
 from .long_range import (
     REQUIRES_CANONICAL,
@@ -46,10 +46,38 @@ def _assert_outputs(
         assert error <= 1e-5 * scale + 1e-6, (key, error.item(), scale.item())
 
 
+def _evaluate(
+    model: torch.nn.Module,
+    graph: Any,
+    atype_t: torch.Tensor,
+    coord_t: torch.Tensor,
+    box_t: torch.Tensor | None,
+    do_atomic_virial: bool = True,
+    **border: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    return model.forward_lower_canonical_graph(
+        atype_t,
+        graph.n_node,
+        graph.n_local,
+        graph.source,
+        graph.edge_vec,
+        graph.destination_row_ptr,
+        graph.source_row_ptr,
+        graph.source_order,
+        do_atomic_virial=do_atomic_virial,
+        coord=coord_t,
+        box=box_t,
+        **border,
+    )
+
+
 def _check_fitting_layout(
     model: torch.nn.Module, nodes: int, tile: int, layout: str
 ) -> None:
     """Both fitting networks must take the expected route for full and tail tiles."""
+    from deepmd.execution.kernels.fitting.gpu.nv.fitting_routes import (
+        PER_LAYER,
+    )
     from deepmd.execution.kernels.fitting.graph import (
         fitting_operator_arguments,
     )
@@ -65,9 +93,11 @@ def _check_fitting_layout(
         for ws in weights
         for n in runs
     ]
-    if layout == "fused" and -1 in routes:
+    if layout == "fused" and PER_LAYER in routes:
         pytest.skip("the fitting rules take the per-layer kernels on this device")
-    assert all((route == -1) == (layout == "per_layer") for route in routes), routes
+    assert all((route == PER_LAYER) == (layout == "per_layer") for route in routes), (
+        routes
+    )
 
 
 @REQUIRES_CANONICAL
@@ -89,15 +119,6 @@ def test_further_blocks_with_long_range_read_halo_rows(
     the second block, so their folded predictions must match an owned-only
     graph with edges to the corresponding periodic images.
     """
-    from deepmd.dpmodel.neighbor.graph import (
-        NeighborGraph,
-        attach_edge_csr,
-    )
-    from deepmd.execution.neighbor.canonical_graph import (
-        BorderPlan,
-        canonical_graph_from_neighbor_graph,
-    )
-
     shape = FUSED_LAYOUTS[layout]
     model = _perturbed_model(
         _fused_config(
@@ -105,7 +126,7 @@ def test_further_blocks_with_long_range_read_halo_rows(
             periodic=True,
             width=shape["width"],
             charge=shape["charge"],
-            blocks=2,
+            dual_block=True,
         )
     )
     model.atomic_model.long_range.use_mesh_evaluation()
@@ -120,78 +141,18 @@ def test_further_blocks_with_long_range_read_halo_rows(
         model, local[None], atype[None], cell[None]
     )
 
-    def evaluate(
-        graph: Any,
-        atype_t: torch.Tensor,
-        coord_t: torch.Tensor,
-        **border: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
-        return model.forward_lower_canonical_graph(
-            atype_t,
-            graph.n_node,
-            graph.n_local,
-            graph.source,
-            graph.edge_vec,
-            graph.destination_row_ptr,
-            graph.source_row_ptr,
-            graph.source_order,
-            do_atomic_virial=True,
-            coord=coord_t,
-            box=box_t,
-            **border,
-        )
-
     monkeypatch.setenv("DP_NODE_TILE", "0")
-    expected = evaluate(graph, atype_t, coord_t)
+    expected = _evaluate(model, graph, atype_t, coord_t, box_t)
     monkeypatch.setenv("DP_NODE_TILE", str(tile))
 
-    # The node set: the owned atoms, then their images within the cutoff of
-    # the first block of an owned atom, as halo rows.
-    rcut = model.get_rcut()
-    points = _tensor(local)
-    shifts = torch.cartesian_prod(*[torch.tensor([-1.0, 0.0, 1.0])] * 3)
-    shifts = side * shifts[shifts.abs().sum(-1) > 0].to(points)
-    images = (points[None] + shifts[:, None]).reshape(-1, 3)
-    near = (
-        torch.cdist(images, points, compute_mode="donot_use_mm_for_euclid_dist")
-        .amin(-1)
-        .lt(rcut)
-    )
-    points = torch.cat((points, images[near]))
-    local_index = torch.arange(owned, device=env.DEVICE)
-    owner = torch.cat((local_index, local_index.repeat(shifts.shape[0])[near]))
-    distance = torch.cdist(
-        points[:owned], points, compute_mode="donot_use_mm_for_euclid_dist"
-    )
-    destination, source = torch.nonzero(
-        (distance < rcut) & (distance > 1e-8), as_tuple=True
-    )
-    node_count = points.shape[0]
-    halo_graph = canonical_graph_from_neighbor_graph(
-        attach_edge_csr(
-            NeighborGraph(
-                n_node=torch.tensor([node_count], device=env.DEVICE),
-                edge_index=torch.stack((source, destination)),
-                edge_vec=(points[source] - points[destination]).to(torch.float32),
-                edge_mask=torch.ones(
-                    source.shape[0], dtype=torch.bool, device=env.DEVICE
-                ),
-                n_local=torch.tensor([owned], device=env.DEVICE),
-            ),
-            node_count,
-            canonicalize=True,
-        )
-    )
-    halo = node_count - owned
-    plan = BorderPlan(
-        send_nodes=owner[owned:].to(torch.int32).contiguous(),
-        swaps=torch.tensor([[0, 0, halo, halo, owned]], dtype=torch.int32),
-        communicator=torch.zeros(1, dtype=torch.int64),
-    )
-    actual = evaluate(
+    points, owner, plan = _self_images(coord_t, side, model.get_rcut())
+    halo_graph = _frame_graph(points, owned, model.get_rcut())
+    actual = _evaluate(
+        model,
         halo_graph,
         atype_t[owner],
         points,
+        box_t,
         communicator=plan.communicator,
         halo_send=plan.send_nodes,
         halo_swaps=plan.swaps,
@@ -258,26 +219,12 @@ def test_fused_operator_matches_composition(
     )
     _check_fitting_layout(model, atype_t.shape[0], tile, layout)
 
-    def evaluate(do_atomic_virial: bool) -> dict[str, torch.Tensor]:
-        return model.forward_lower_canonical_graph(
-            atype_t,
-            graph.n_node,
-            graph.n_local,
-            graph.source,
-            graph.edge_vec,
-            graph.destination_row_ptr,
-            graph.source_row_ptr,
-            graph.source_order,
-            do_atomic_virial=do_atomic_virial,
-            coord=coord_t,
-            box=box_t,
-        )
-
+    inputs = (model, graph, atype_t, coord_t, box_t)
     for do_atomic_virial in (True, False):
-        fused = evaluate(do_atomic_virial)
+        fused = _evaluate(*inputs, do_atomic_virial)
         with monkeypatch.context() as patch:
             patch.setattr(dpa4c_canonical, "long_range_op_available", lambda: False)
             assert resolve_canonical_lower(model).readout is ReadoutMode.COMPOSED
-            composed = evaluate(do_atomic_virial)
+            composed = _evaluate(*inputs, do_atomic_virial)
         assert set(fused) == set(composed)
         _assert_outputs(fused, composed)

@@ -55,12 +55,13 @@ def _checkpoint_children(
 def collect_module_variables(
     owner: NativeOP, names: Iterable[str], lists: Iterable[str] = ()
 ) -> dict[str, np.ndarray]:
-    """Flatten configured modules and module lists under their state-dict names."""
-    return {
-        f"{name}.{key}": value
-        for name, module in _checkpoint_children(owner, names, lists)
-        for key, value in module.serialize()["@variables"].items()
-    }
+    """Flatten children in checkpoint order, omitting standalone configuration."""
+    variables = {}
+    for name, module in _checkpoint_children(owner, names, lists):
+        read = getattr(module, "_variables", None)
+        child = read() if read is not None else module.serialize()["@variables"]
+        variables.update({f"{name}.{key}": value for key, value in child.items()})
+    return variables
 
 
 def restore_module_variables(

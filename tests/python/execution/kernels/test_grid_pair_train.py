@@ -1,16 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Correctness of the fused coefficient-grid pair operator used in training.
+"""Check a grid projection of a pair product against eager autograd.
 
-The operator evaluates ``from_grid(to_grid(left) * to_grid(right))`` without
-materializing the grid field, which is 39 times larger than its coefficient
-operand at the production SO(3) shape. It is a fixed multilinear composition,
-so the eager autograd of the same expression is exact and arbitrates the
-operator's forward, backward and second order.
-
-The comparison follows the conditioning argument of :mod:`.conditioning`: both
-sides run in the working precision and are judged against the float64
-evaluation of the reference, with the bound expressed as a multiple of the
-eager reference's own distance from that truth.
+Compare values and both derivative orders against a float64 reference
+using the bounds in :mod:`.conditioning`.
 """
 
 from __future__ import (
@@ -36,14 +28,23 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.execution.kernels.dispatch import (
+    backend_device_type,
+)
+from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+    TRITON_AVAILABLE,
+)
 from deepmd.execution.kernels.dpa4.gpu.nv.triton import grid_pair as grid_pair_module
 from deepmd.execution.kernels.dpa4.gpu.nv.triton.grid_pair import (
-    GRID_PAIR_TRITON_AVAILABLE,
     _built_in_launch_config,
     grid_pair_train,
 )
+from deepmd.execution.runtime.device import (
+    is_nvidia,
+)
 
 from .conditioning import (
+    DRAW_SEEDS,
     assert_conditioned,
     deviations,
     grad_chain,
@@ -61,25 +62,28 @@ if TYPE_CHECKING:
     )
 
 pytestmark = [
-    pytest.mark.skipif(not GRID_PAIR_TRITON_AVAILABLE, reason="Triton is unavailable"),
+    pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton is unavailable"),
 ]
 requires_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA is required"
+    not is_nvidia(backend_device_type()), reason="CUDA is required"
 )
-
-# Independent operand draws the verdict is taken over; see
-# :func:`.conditioning.median_deviations`.
-DRAW_SEEDS = (11, 2027, 40529)
 
 
 @pytest.fixture
-def isolated_launch_selection(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Keep selector tests independent of CUDA hardware and prior cache entries."""
-    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "test device")
+def cold_launch_cache() -> Iterator[None]:
+    """Keep selection independent of previous eager and compiled calls."""
     grid_pair_module._select_launch_config.cache_clear()
     yield
     grid_pair_module._select_launch_config.cache_clear()
+
+
+@pytest.fixture
+def isolated_launch_selection(
+    monkeypatch: pytest.MonkeyPatch, cold_launch_cache: None
+) -> None:
+    """Exercise the selector without CUDA hardware."""
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "test device")
 
 
 @pytest.mark.usefixtures("isolated_launch_selection")
@@ -106,7 +110,7 @@ def test_launch_selection_retries_and_caches(
             return SimpleNamespace(_init_handles=init_handles)
 
     kernel = Kernel()
-    shape = ("test_kernel", 147, 64, 2, 3, False, 587, torch.float32)
+    shape = ("fwd", 147, 64, 2, 3, False, 587, torch.float32)
     select = grid_pair_module._select_launch_config
     result = select(kernel, torch.device("cuda:0"), shape, (torch.float32, 2), 1)
     assert result == (32, 32, 1)
@@ -127,8 +131,6 @@ def test_admitted_launch_preserves_runtime_arguments_and_reuses_selection(
     launches = []
 
     class Kernel:
-        fn = SimpleNamespace(__name__="test_kernel")
-
         def warmup(self, *args: object, **kwargs: object) -> SimpleNamespace:
             probes.append((args, kwargs))
             return SimpleNamespace(_init_handles=lambda: loaded.append(True))
@@ -145,18 +147,18 @@ def test_admitted_launch_preserves_runtime_arguments_and_reuses_selection(
     for n_node in (2, 3):
         value = torch.empty(49, n_node, 2, 192, device="cpu").permute(1, 0, 2, 3)
         strides = value.stride()
-        grid_pair_module._launch(kernel, value, 587, 3, False, (value, *strides), 1)
+        assert grid_pair_module._launch(
+            kernel, value, 587, 3, False, (value, *strides), 1, op="fwd"
+        )
         grid, args, kwargs = launches[-1]
         assert grid == (2 * n_node, 2)
         assert args[0] is value
-        assert args[1:-1] == strides
-        assert args[-1] == 2 * n_node
+        assert args[1:] == strides
         assert kwargs == {
             key: val for key, val in probes[0][1].items() if key != "grid"
         }
     assert len(probes) == len(loaded) == 1
     assert len(launches) == 2
-    assert grid_pair_module._select_launch_config.cache_info().hits == 1
 
 
 @pytest.mark.usefixtures("isolated_launch_selection")
@@ -165,20 +167,17 @@ def test_launch_rejection_is_cached_and_reported() -> None:
     attempts = []
 
     class Kernel:
-        fn = SimpleNamespace(__name__="test_kernel")
-
         def warmup(self, *args: object, **kwargs: object) -> None:
             attempts.append((kwargs["C_BLK"], kwargs["BLOCK_G"], kwargs["num_stages"]))
             raise grid_pair_module.triton.runtime.errors.OutOfResources(2, 1, "test")
 
     kernel = Kernel()
-    select = grid_pair_module._select_launch_config
     value = torch.empty(2, 49, 2, 192, device="cpu")
     for _ in range(2):
-        with pytest.raises(grid_pair_module._NoViableConfig, match="P=147, C=64"):
-            grid_pair_module._launch(kernel, value, 587, 3, False, (value,), 1)
+        assert not grid_pair_module._launch(
+            kernel, value, 587, 3, False, (value,), 1, op="fwd"
+        )
     assert len(attempts) == len(set(attempts)) == 8
-    assert select.cache_info().hits == 1
 
 
 @pytest.mark.usefixtures("isolated_launch_selection")
@@ -193,18 +192,17 @@ def test_launch_selection_preserves_compiler_errors() -> None:
 
     kernel = Kernel()
     select = grid_pair_module._select_launch_config
-    shape = ("test_kernel", 147, 64, 2, 3, False, 587, torch.float32)
+    shape = ("fwd", 147, 64, 2, 3, False, 587, torch.float32)
     for _ in range(2):
         with pytest.raises(RuntimeError, match="compiler defect"):
             select(kernel, torch.device("cuda:0"), shape, (torch.float32, 2), 1)
     assert len(attempts) == 2
-    assert select.cache_info().currsize == 0
 
 
 def test_blackwell_launch_table_uses_exact_grid_shape() -> None:
     """Keep production launch pins scoped to the swept device and grid."""
     shape_key = (
-        "_grid_pair_bwd2_kernel",
+        "bwd2",
         147,
         96,
         2,
@@ -266,7 +264,7 @@ class _GridPairCase:
         parity: bool = False,
     ) -> None:
         device = torch.device("cuda")
-        torch.manual_seed(seed)
+        generator = torch.Generator(device=device).manual_seed(seed)
         self.n_frames = n_frames
         coeff_dim = (lmax + 1) ** 2
         degree = torch.repeat_interleave(
@@ -281,23 +279,23 @@ class _GridPairCase:
         self.even_count = (
             int(sum(2 * degree + 1 for degree in range(0, lmax + 1, 2))) * n_frames
         )
-        double = {"device": device, "dtype": torch.float64}
+        double = {"device": device, "dtype": torch.float64, "generator": generator}
 
         self.left = torch.randn(
             n_node, coeff_dim, n_focus, n_frames * channels, **double
         )
-        self.right = torch.randn_like(self.left)
+        self.right = torch.randn(self.left.shape, **double)
         # The projectors are scaled by the grid count so the round trip keeps
         # the operands' magnitude and the comparison is not dominated by one
         # side's dynamic range.
         self.to_grid = torch.randn(n_grid, coeff_dim * n_frames, **double) / (
             n_grid**0.5
         )
-        self.from_grid = torch.randn_like(self.to_grid) / n_grid**0.5
-        self.cotangent = torch.randn_like(self.left)
+        self.from_grid = torch.randn(self.to_grid.shape, **double) / n_grid**0.5
+        self.cotangent = torch.randn(self.left.shape, **double)
         self.second_cotangents = (
-            (0, torch.randn_like(self.left)),
-            (1, torch.randn_like(self.right)),
+            (0, torch.randn(self.left.shape, **double)),
+            (1, torch.randn(self.right.shape, **double)),
         )
 
     @staticmethod
@@ -352,12 +350,7 @@ class _GridPairCase:
         left = make_leaf(self.left)
         right = make_leaf(self.right)
         to_grid, from_grid = self.to_grid.to(dtype), self.from_grid.to(dtype)
-        context = (
-            torch.autocast("cuda", dtype=torch.bfloat16)
-            if amp
-            else torch.autocast("cuda", enabled=False)
-        )
-        with context:
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
             if fused:
                 out = grid_pair_train(
                     left,
@@ -405,21 +398,40 @@ def test_grid_pair_matches_eager_conditioning(
     Degree five with one frame exercises a four-slot remainder on a strided
     operand. Both degree-four widths use the 15 even slots of a 25-slot grid.
     """
+    _compare_grid_pair(
+        shape,
+        amp=amp,
+        n_node=300,
+        parity=parity,
+        eager_strided=strided,
+        fused_strided=strided,
+    )
+
+
+def _compare_grid_pair(
+    shape: tuple[int, ...],
+    *,
+    amp: bool,
+    n_node: int,
+    parity: bool,
+    eager_strided: bool,
+    fused_strided: bool,
+) -> None:
     working = torch.bfloat16 if amp else torch.float32
     runs = []
     for seed in DRAW_SEEDS:
-        case = _GridPairCase(*shape, seed=seed, parity=parity)
+        case = _GridPairCase(*shape, seed=seed, n_node=n_node, parity=parity)
         runs.append(
             deviations(
                 case.quantity_names(),
                 case.evaluate(
-                    fused=False, dtype=torch.float64, amp=False, strided=strided
+                    fused=False, dtype=torch.float64, amp=False, strided=eager_strided
                 ),
                 case.evaluate(
-                    fused=False, dtype=torch.float32, amp=amp, strided=strided
+                    fused=False, dtype=torch.float32, amp=amp, strided=eager_strided
                 ),
                 case.evaluate(
-                    fused=True, dtype=torch.float32, amp=amp, strided=strided
+                    fused=True, dtype=torch.float32, amp=amp, strided=fused_strided
                 ),
                 # The operator walks the grid axis in its natural order while
                 # the eager chain reduces through cuBLAS, so the two agree to
@@ -511,6 +523,14 @@ def test_symbolic_graph_reuses_layout_across_batch_shapes(
         runtime_inputs = make_inputs(11)
         actual = compiled(*runtime_inputs)
     expected = evaluate(*runtime_inputs)
+    # The cotangent derivative is the directional derivative of the product.
+    left, right, h_left, h_right = map(
+        logical_layout, (runtime_inputs[0], runtime_inputs[1], *runtime_inputs[-2:])
+    )
+    derivative = _eager_pair(h_left, right, to_grid, from_grid, n_frames)
+    derivative += _eager_pair(left, h_right, to_grid, from_grid, n_frames)
+    assert derivative.abs().max() > 0
+    torch.testing.assert_close(actual[3], derivative, atol=1e-4, rtol=1e-5)
 
     assert compile_counter.frame_count == 1
     for got, want in zip(actual, expected, strict=True):
@@ -557,7 +577,7 @@ def test_aotautograd_reuses_multifocus_stride_across_batch_shapes() -> None:
     assert compile_counter.frame_count == 1
 
 
-@pytest.mark.usefixtures("tf32_disabled")
+@pytest.mark.usefixtures("tf32_disabled", "cold_launch_cache")
 @pytest.mark.parametrize(
     ("n_focus", "channels", "amp", "force_reference"),
     [
@@ -608,7 +628,7 @@ def test_cold_compiled_force_backward(
             _op: str = op,
             _warmup: Callable[..., CompiledKernel] = kernel.warmup,
             **kwargs: object,
-        ) -> CompiledKernel:
+        ) -> SimpleNamespace:
             probed_ops.add(_op)
             probe_inputs[_op] = (_warmup, args, kwargs)
             if force_reference:
@@ -616,14 +636,16 @@ def test_cold_compiled_force_backward(
                     2, 1, "test"
                 )
             candidate = _warmup(*args, **kwargs)
-            candidate._init_handles()
-            admitted_ops.add(_op)
-            return candidate
+
+            def init_handles() -> None:
+                candidate._init_handles()
+                admitted_ops.add(_op)
+
+            return SimpleNamespace(_init_handles=init_handles)
 
         monkeypatch.setattr(kernel, "warmup", validate_candidate)
 
-    # Degree six reproduces the P=147 resource pressure. The distinct grid
-    # count prevents eager production-shape tests from warming this launch key.
+    # Degree six reproduces the P=147 resource pressure.
     n_frames, coeff_dim, n_grid = 3, 49, 587
     device = torch.device("cuda")
     generator = torch.Generator(device=device).manual_seed(40529)
@@ -752,17 +774,11 @@ def test_parity_split_matches_paired_quadrature(
         raise AssertionError("The parity test requires the fused grid kernels")
 
     monkeypatch.setattr(grid_pair_module, "_eager_projected", reject_fallback)
-    runs = []
-    for seed in DRAW_SEEDS:
-        case = _GridPairCase(*shape, seed=seed, n_node=16, parity=True)
-        runs.append(
-            deviations(
-                case.quantity_names(),
-                case.evaluate(fused=False, dtype=torch.float64, amp=False),
-                case.evaluate(fused=False, dtype=torch.float32, amp=amp),
-                case.evaluate(fused=True, dtype=torch.float32, amp=amp, strided=True),
-                factor=5.0,
-                working_dtype=torch.bfloat16 if amp else torch.float32,
-            )
-        )
-    assert_conditioned(median_deviations(runs))
+    _compare_grid_pair(
+        shape,
+        amp=amp,
+        n_node=16,
+        parity=True,
+        eager_strided=False,
+        fused_strided=True,
+    )

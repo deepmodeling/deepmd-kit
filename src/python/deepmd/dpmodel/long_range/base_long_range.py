@@ -25,50 +25,29 @@ from deepmd.dpmodel.stats import (
 )
 
 
-def check_long_range_support(descriptor: Any) -> None:
-    """Admit only the descriptors whose combination with long-range modules is validated.
-
-    Each module declares which graph features it requires from the descriptor.
-
-    Parameters
-    ----------
-    descriptor
-        The descriptor of the atomic model receiving the long-range module.
-
-    Raises
-    ------
-    NotImplementedError
-        If the descriptor is not among the validated ones.
-    """
-    from deepmd.dpmodel.descriptor.dpa4 import (
-        DescrptDPA4,
-    )
-    from deepmd.dpmodel.descriptor.dpa4c import (
-        DescrptDPA4C,
-    )
-
-    if not isinstance(descriptor, (DescrptDPA4, DescrptDPA4C)):
-        raise NotImplementedError(
-            "long-range modules are currently validated with the DPA4 and "
-            f"DPA4C descriptors only, got {type(descriptor).__name__}"
-        )
-
-
 class BaseLongRange(NativeOP, PluginVariant, PluginRegistry, registry="long range"):
     """Long-range contribution to the atomic energy of a descriptor-fitting model.
 
-    A long-range module reads the requested descriptor features and
-    the topologies it declares, and returns an energy per
-    node in eV. The atomic model adds it to the output of its energy
-    fitting before the output statistics and masks, so every consumer of
-    the atomic model sees one complete potential. The module owns the
-    attribution of its energy to the nodes; the per-frame energy is their
-    sum.
+    A long-range module declares the topologies (:meth:`required_topologies`),
+    optional degree-one Cartesian features (:meth:`requires_l1`) and frame
+    charge/spin conditioning (:meth:`uses_charge_spin`) it reads, and returns
+    an extensive energy per node with shape ``(N, 1)`` in eV. The atomic model
+    validates these requirements at assembly time and adds the contribution to
+    the energy fitting on physical nodes before output statistics and masks, so
+    forces, virials and exact second derivatives follow by differentiating one
+    complete potential with respect to descriptor features and topology leaves.
+
+    Implementations own the attribution of their energy to nodes and must keep
+    masked nodes (``node_mask == False``, including padding and non-owned halo
+    rows) inactive so they neither generate interactions nor leak energy onto
+    owned atoms. When combined with a vacuum-referenced fitting, the atomic
+    model subtracts only local isolated-atom references, so an isolated
+    non-periodic atom with no active pairs contributes zero long-range energy.
     """
 
     @abstractmethod
     def required_topologies(self) -> tuple[str, ...]:
-        """Names of the topologies the module reads beside the neighbor graph."""
+        """Unique, non-empty topology names read beside the neighbor graph."""
 
     def topology_params(self) -> dict[str, dict[str, Any]]:
         """The build parameters of the topologies, by name; none by default."""
@@ -82,11 +61,8 @@ class BaseLongRange(NativeOP, PluginVariant, PluginRegistry, registry="long rang
     def uses_charge_spin(self) -> bool:
         """Whether the module reads the frame-level charge/spin condition."""
 
-    def call(self, *args: Any, **kwargs: Any) -> Array:
-        return self.call_graph(*args, **kwargs)
-
     @abstractmethod
-    def call_graph(
+    def call(
         self,
         descriptor: Array,
         atype: Array,
@@ -120,8 +96,8 @@ class BaseLongRange(NativeOP, PluginVariant, PluginRegistry, registry="long rang
         aparam
             Atomic parameters with shape ``(N, numb_aparam)``.
         charge_spin
-            Frame charge/spin condition with shape ``(nf, 2)``, defaults
-            resolved, when the model takes one.
+            Total charge and spin multiplicity with shape ``(nf, 2)``,
+            including any configured defaults.
         l1
             Requested Cartesian features with shape ``(N, 3, C1)``.
 
@@ -167,8 +143,8 @@ class BaseLongRange(NativeOP, PluginVariant, PluginRegistry, registry="long rang
             If the module cannot be specialized.
         """
         raise NotImplementedError(
-            f"{type(self).__name__} cannot be specialized to a charge/spin "
-            "condition, which the compression of the model requires"
+            "Compression requires folding the charge and spin multiplicity "
+            f"into the model. {type(self).__name__} does not support this operation."
         )
 
     def charge_state_constants(self) -> list[Array]:

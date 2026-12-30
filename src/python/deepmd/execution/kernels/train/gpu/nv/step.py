@@ -45,7 +45,6 @@ def supports_invariant_head(fitting: Any, *, gated: bool = False) -> bool:
         and fitting.precision == "float32"
         and not fitting.numb_fparam
         and not fitting.numb_aparam
-        and not fitting.eval_return_middle_output
     ):
         return False
     net = fitting.nets[()]
@@ -536,7 +535,7 @@ def bind_batch(
 ) -> Batch:
     """Bind physical rows and the optional single-site vacuum tail."""
     vector = graph.edge_vec.detach()
-    condition = learned._frame_charge_spin(charge_spin, graph.n_node.shape[0], vector)
+    condition = learned.frame_charge_spin(charge_spin, graph.n_node.shape[0], vector)
     if learned.add_chg_spin_ebd and condition is None:
         raise ValueError("`charge_spin` is required for this descriptor.")
     isolated = (

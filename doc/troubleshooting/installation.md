@@ -7,13 +7,15 @@ and compare the executable and package paths.
 
 ```bash
 command -v dp
+python --version
 dp --version
 python -c 'import sys, deepmd; print(sys.executable, deepmd.__file__)'
 python -m pip show deepmd-kit torch
 python -m pip check
 ```
 
-An editable installation points to the checkout. A wheel should load from
+Check the [Python and PyTorch requirements](../install/easy-install.md). An editable installation
+points to the checkout. A wheel should load from
 the selected environment. If the locations differ, check the order of
 `PATH` and remove any unrelated checkout from `PYTHONPATH` in that shell.
 Use [the water example](../getting-started/quick_start.rst) to test the
@@ -27,7 +29,7 @@ Check the PyTorch installation used at run time.
 python -c 'import torch; print(torch.__version__, torch.__file__, torch.compiled_with_cxx11_abi())'
 ```
 
-Compare this with the PyTorch release and C++ ABI in the build log.
+Compare the PyTorch patch version and C++ ABI with the build log.
 For undefined symbols, also check whether another SDK is first on the
 dynamic library search path. Use a matching wheel, or rebuild against
 the active PyTorch package with [`PYTORCH_ROOT`](../install/install-from-source.md#install-the-python-interface).
@@ -72,12 +74,15 @@ export CPATH="$CONDA_PREFIX/targets/x86_64-linux/include${CPATH:+:$CPATH}"
 
 ## LAMMPS cannot find the pair style
 
-Verify which `lmp` executable the job launches. For a plugin build, check
-that LAMMPS has the `PLUGIN` package and that `LAMMPS_PLUGIN_PATH` points
-to the directory containing `dpplugin.so`. Loading the plugin explicitly
-by its full path can reveal missing dependencies. Rebuild the plugin
-against the actual LAMMPS sources, MPI and Kokkos configuration after
-changing the simulator.
+Run `command -v lmp` in the job environment and confirm how that
+executable was installed. Follow the [loading instructions](../install/install-lammps.md#load-the-pair-styles)
+for a wheel, a source-built plugin or a built-in style.
+
+For a source-built plugin, verify that LAMMPS has the `PLUGIN` package.
+If using automatic loading, check for `dpplugin.so` in the directory
+listed in `LAMMPS_PLUGIN_PATH`. Explicit loading by full path can
+reveal missing dependencies. Rebuild the plugin against the actual
+LAMMPS sources, MPI and Kokkos configuration after changing the simulator.
 
 For a traditional Make build, disable the existing package with
 `make no-user-deepmd` in the LAMMPS `src` directory before replacing

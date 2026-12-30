@@ -6,6 +6,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 from collections.abc import (
     Iterator,
@@ -63,7 +64,7 @@ class DriverSession:
 
 @contextmanager
 def driver_session(
-    names: Sequence[str] = ("O",), *, use_unix: bool = True, verbose: bool = False
+    names: Sequence[str] = ("O",), *, verbose: bool = False
 ) -> Iterator[DriverSession]:
     """Close the connection after the test's last message, including deliberate EOF."""
     with ExitStack() as stack:
@@ -73,18 +74,11 @@ def driver_session(
             f"{len(names)}\ndp_ipi socket test\n"
             + "".join(f"{name} 0 0 0\n" for name in names)
         )
-        server = stack.enter_context(
-            socket.socket(socket.AF_UNIX if use_unix else socket.AF_INET)
-        )
-        if use_unix:
-            host = f"dpipi_{root.name}"
-            address = Path("/tmp") / f"ipi_{host}"
-            server.bind(str(address))
-            stack.callback(address.unlink, missing_ok=True)
-            port = 0
-        else:
-            server.bind(("127.0.0.1", 0))
-            host, port = server.getsockname()
+        server = stack.enter_context(socket.socket(socket.AF_UNIX))
+        host = f"dpipi_{root.name}"
+        address = Path("/tmp") / f"ipi_{host}"
+        server.bind(str(address))
+        stack.callback(address.unlink, missing_ok=True)
         server.listen(1)
         server.settimeout(30)
         config = root / "config.json"
@@ -92,8 +86,8 @@ def driver_session(
             json.dumps(
                 {
                     "verbose": verbose,
-                    "use_unix": use_unix,
-                    "port": port,
+                    "use_unix": True,
+                    "port": 0,
                     "host": host,
                     "graph_file": str(water_model()),
                     "coord_file": str(coordinate),
@@ -116,10 +110,6 @@ def driver_session(
                 session = DriverSession(connection)
                 yield session
             session.returncode = process.wait(timeout=60)
-        except (TimeoutError, subprocess.TimeoutExpired) as exc:
-            raise AssertionError(
-                f"dp_ipi timed out: {exc}\nstdout:\n{stdout.read_text()}\nstderr:\n{stderr.read_text()}"
-            ) from exc
         finally:
             if process.poll() is None:
                 # The Python entry point can spawn a separate native driver.
@@ -129,5 +119,9 @@ def driver_session(
                 else:
                     process.kill()
                 process.wait()
-        session.stdout = stdout.read_text()
-        session.stderr = stderr.read_text()
+            out, err = stdout.read_text(), stderr.read_text()
+            if (exc := sys.exception()) is not None:
+                exc.add_note(
+                    f"dp_ipi exited with {process.returncode}\nstdout:\n{out}\nstderr:\n{err}"
+                )
+        session.stdout, session.stderr = out, err

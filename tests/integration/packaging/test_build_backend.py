@@ -16,6 +16,9 @@ import pytest
 from packaging.requirements import (
     Requirement,
 )
+from packaging.specifiers import (
+    SpecifierSet,
+)
 
 from tools import build_backend as backend
 from tools.build_backend import (
@@ -34,6 +37,8 @@ if TYPE_CHECKING:
     from pathlib import (
         Path,
     )
+
+_TORCH_REQUIREMENT = "torch>=2.13,<2.15"
 
 
 @pytest.fixture(autouse=True)
@@ -60,13 +65,18 @@ def build_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(key, raising=False)
 
 
+def _vesin_requirements() -> tuple[str, str]:
+    metadata = config.read_pyproject()["tool"]["deepmd_build_backend"]
+    return metadata["vesin"], metadata["vesin-torch"]
+
+
 @pytest.mark.parametrize("interface", ["python", "ipi", "lammps"])
 def test_python_build_interfaces(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     interface: str,
 ) -> None:
-    (tmp_path / "version.py").write_text('__version__ = "2.11.0+cpu"\n')
+    (tmp_path / "version.py").write_text('__version__ = "2.13.1+cpu"\n')
     monkeypatch.setenv("PYTORCH_ROOT", str(tmp_path))
     if interface == "ipi":
         monkeypatch.setenv("DP_ENABLE_IPI", "1")
@@ -75,10 +85,12 @@ def test_python_build_interfaces(
 
     resolved = config.resolve_build_config()
     defines = resolved.settings
+    assert "wheel.py-api" not in defines
+    assert "wheel.platlib" not in defines
     assert defines["cmake.define.ENABLE_PYTORCH"] == "1"
     assert defines["cmake.define.PYTORCH_ROOT"] == str(tmp_path)
     assert resolved.build_requires == ()
-    assert resolved.runtime_requires == ("torch==2.11.0.*",)
+    assert resolved.runtime_requires == ("torch==2.13.1.*", *_vesin_requirements())
     assert defines["cmake.define.BUILD_PY_IF"] == "1"
     assert defines["cmake.define.BUILD_CPP_IF"] == (
         "0" if interface == "python" else "1"
@@ -100,7 +112,7 @@ def test_lammps_kokkos_build_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(RuntimeError, match="requires DP_LAMMPS_VERSION"):
         config.resolve_build_config()
 
-    monkeypatch.setenv("DP_LAMMPS_VERSION", "stable_22Jul2025_update4")
+    monkeypatch.setenv("DP_LAMMPS_VERSION", "test-version")
     defines = config.resolve_build_config().settings
     assert defines["cmake.define.DEEPMD_LAMMPS_KOKKOS"] == "1"
 
@@ -148,37 +160,76 @@ def test_cuda_version_validation(
             config.resolve_build_config()
 
 
+def test_supported_releases() -> None:
+    """Check the minimum Python version and supported PyTorch releases."""
+    project = config.read_pyproject()
+    python = SpecifierSet(project["project"]["requires-python"])
+    assert "3.12" not in python
+    assert "3.13" in python
+    assert "3.14" in python
+    assert project["tool"]["deepmd_build_backend"]["torch"] == _TORCH_REQUIREMENT
+
+
+@pytest.mark.parametrize("version", ["2.12.1", "2.15.0"])
+def test_unsupported_torch_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    """Reject both an incompatible build request and an installed native ABI."""
+    monkeypatch.setenv("PYTORCH_VERSION", version)
+    with monkeypatch.context() as isolated:
+        isolated.setattr(config, "find_torch", lambda _: None)
+        with pytest.raises(RuntimeError, match="torch") as error:
+            backend.get_requires_for_build_wheel()
+        assert version in str(error.value)
+    (tmp_path / "version.py").write_text(f"__version__ = '{version}+cpu'\n")
+    monkeypatch.setenv("PYTORCH_ROOT", str(tmp_path))
+    monkeypatch.setenv("PYTORCH_VERSION", "2.13.0")
+    with pytest.raises(RuntimeError, match="torch") as error:
+        backend.get_requires_for_build_editable()
+    assert f"{version}+cpu" in str(error.value)
+
+
 @pytest.mark.parametrize(
-    "version", ["2.0.1", "2.1.0", "2.2.0", "2.3.0", "2.5.1", "2.11.0", ""]
+    ("version", "build_torch", "runtime_torch"),
+    [
+        ("", _TORCH_REQUIREMENT, _TORCH_REQUIREMENT),
+        ("2.14.1", "torch==2.14.1.*", "torch==2.14.1.*"),
+        ("2.13.0+cu129", "torch==2.13.0+cu129", "torch==2.13.0.*"),
+    ],
 )
 def test_torch_build_and_runtime_versions(
     monkeypatch: pytest.MonkeyPatch,
     version: str,
+    build_torch: str,
+    runtime_torch: str,
 ) -> None:
+    """A local tag selects a build. Wheels require the matching patch release."""
     monkeypatch.setattr(config, "find_torch", lambda _: None)
     monkeypatch.setenv("PYTORCH_VERSION", version)
-    if version == "2.0.1":
-        with pytest.raises(RuntimeError, match=r"torch>=2\.1\.0"):
-            config.resolve_build_config()
-        return
-
-    expected = f"torch=={version}.*" if version else "torch>=2.1.0"
     for requires in (
         backend.get_requires_for_build_wheel(),
         backend.get_requires_for_build_editable(),
     ):
-        assert expected in requires
+        assert [s for s in requires if Requirement(s).name == "torch"] == [build_torch]
         bindings = [s for s in requires if Requirement(s).name == "vesin-torch"]
         assert bool(bindings) == (not version)
     with config.wheel_settings():
         runtime = dynamic_metadata({"field": "dependencies"}, {})["dependencies"]
-    assert [s for s in runtime if Requirement(s).name == "torch"] == [expected]
-    requirements = {Requirement(s).name: Requirement(s) for s in runtime}
-    if version in ("2.1.0", "2.2.0"):
-        assert "vesin" not in requirements
-        assert "vesin-torch" not in requirements
-        return
+    expected = (runtime_torch, *_vesin_requirements())
+    assert config.resolve_build_config().runtime_requires == expected
+    names = {"torch", "vesin", "vesin-torch"}
+    assert [s for s in runtime if Requirement(s).name in names] == list(expected)
+    if version:
+        abi = Requirement(runtime_torch).specifier
+        patch = version.split("+")[0]
+        assert f"{patch}+cpu" in abi
+        assert f"{patch}+cu129" in abi
+        assert f"{patch.rsplit('.', 1)[0]}.2" not in abi
 
+
+def test_vesin_runtime_platforms() -> None:
+    runtime = dynamic_metadata({"field": "dependencies"}, {})["dependencies"]
+    requirements = {Requirement(s).name: Requirement(s) for s in runtime}
     assert requirements["vesin"].extras == {"torch"}
     for name in ("vesin", "vesin-torch"):
         assert "0.5.9" not in requirements[name].specifier
@@ -197,46 +248,51 @@ def test_torch_build_and_runtime_versions(
             )
 
 
-def test_python_only_build_and_optional_dependencies(
+def test_python_only_build(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("DP_ENABLE_PYTORCH", "0")
     monkeypatch.setenv("PYTORCH_ROOT", str(tmp_path / "missing"))
-    monkeypatch.setenv("PYTORCH_VERSION", "2.11.0")
+    monkeypatch.setenv("PYTORCH_VERSION", "2.15.0")
     for requires in (
         backend.get_requires_for_build_wheel(),
         backend.get_requires_for_build_editable(),
     ):
         assert all(Requirement(s).name != "torch" for s in requires)
-    defines = config.resolve_build_config().settings
+    resolved = config.resolve_build_config()
+    assert resolved.runtime_requires == (_TORCH_REQUIREMENT, *_vesin_requirements())
+    defines = resolved.settings
+    assert defines["wheel.platlib"] == "false"
+    assert defines["wheel.py-api"] == "py313"
     assert defines["cmake.define.ENABLE_PYTORCH"] == "0"
     assert defines["cmake.define.BUILD_CPP_IF"] == "0"
     assert defines["cmake.define.PYTORCH_ROOT"] == ""
     with config.wheel_settings():
         runtime = dynamic_metadata({"field": "dependencies"}, {})["dependencies"]
-    assert "torch>=2.1.0" in runtime
+    assert _TORCH_REQUIREMENT in runtime
     required = {Requirement(s).name: Requirement(s) for s in runtime}
     assert {"torch", "vesin", "vesin-torch", "nvalchemi-toolkit-ops"} <= required.keys()
     ops = required["nvalchemi-toolkit-ops"]
-    for python, system, machine, expected in (
-        ("3.10", "Linux", "x86_64", False),
-        ("3.11", "Linux", "x86_64", True),
-        ("3.14", "Darwin", "arm64", True),
-        ("3.15", "Linux", "x86_64", False),
-        ("3.13", "Darwin", "x86_64", False),
-        ("3.12", "Windows", "AMD64", False),
+    for system, machine, expected in (
+        ("Linux", "x86_64", True),
+        ("Darwin", "arm64", True),
+        ("Darwin", "x86_64", False),
+        ("Windows", "AMD64", False),
     ):
         assert (
             ops.marker.evaluate(
-                {
-                    "python_version": python,
-                    "platform_system": system,
-                    "platform_machine": machine,
-                }
+                {"platform_system": system, "platform_machine": machine}
             )
             is expected
         )
+    assert "nvalchemi-toolkit" not in required
+    assert "warp-lang" not in required
+
+
+def test_optional_dependencies() -> None:
+    runtime = dynamic_metadata({"field": "dependencies"}, {})["dependencies"]
+    required = {Requirement(s).name for s in runtime}
     pyproject = config.read_pyproject()
     extras = pyproject["project"]["optional-dependencies"]
     assert set(extras) == {
@@ -251,29 +307,29 @@ def test_python_only_build_and_optional_dependencies(
         "test",
     }
     assert {Requirement(s).name for s in extras["nvalchemi"]} == {"nvalchemi-toolkit"}
-    assert "nvalchemi-toolkit" not in required
-    assert "warp-lang" not in required
     for requirements in extras.values():
         assert requirements
-        assert {Requirement(s).name for s in requirements}.isdisjoint(
-            {*required, "warp-lang"}
-        )
+        assert {Requirement(s).name for s in requirements}.isdisjoint(required)
 
-    # CUDA 12 and CUDA 13 runtime extras are complete and declared conflicting for uv.
+    # CUDA libraries have independent version numbers. The toolkit selects
+    # one compatible set, including cuFFT and cuRAND.
     assert "nvidia-nvjitlink-cu12" in extras["cu12"]
-    assert {
-        "nvidia-cuda-runtime",
-        "nvidia-cublas",
-        "nvidia-nvjitlink",
-        "nvidia-cudnn-cu13",
-    } <= set(extras["cu13"])
+    toolkit, cudnn = map(Requirement, extras["cu13"])
+    assert cudnn.name == "nvidia-cudnn-cu13"
+    assert toolkit.name == "cuda-toolkit" and toolkit.specifier == SpecifierSet(
+        ">=13,<14"
+    )
+    assert {"cudart", "cublas", "cufft", "nvjitlink"} <= toolkit.extras
     conflicts = pyproject["tool"]["uv"]["conflicts"]
     assert [{"extra": "cu12"}, {"extra": "cu13"}] in conflicts
-    assert [{"group": "pin_pytorch_cpu"}, {"group": "pin_pytorch_gpu"}] in conflicts
-    assert any(
-        Requirement(s).name == "warp-lang"
-        for s in pyproject["dependency-groups"]["pin_pytorch_gpu"]
-    )
+    groups = pyproject["dependency-groups"]
+    assert groups["pin_pytorch"] == ["torch==2.13.0"]
+    (warp,) = [
+        dep for dep in map(Requirement, extras["cu12"]) if dep.name == "warp-lang"
+    ]
+    assert warp.name == "warp-lang" and warp.specifier == SpecifierSet("<1.18")
+    assert warp.marker.evaluate({"platform_system": "Linux"})
+    assert not warp.marker.evaluate({"platform_system": "Darwin"})
 
 
 def test_cibuildwheel_pins_stay_build_time_only(
@@ -286,27 +342,27 @@ def test_cibuildwheel_pins_stay_build_time_only(
     with monkeypatch.context() as context:
         context.setattr(config, "find_torch", lambda _: None)
         build_reqs = backend.get_requires_for_build_wheel()
-        pins = config.read_pyproject()["dependency-groups"]["pin_pytorch_cpu"]
+        pins = config.read_pyproject()["dependency-groups"]["pin_pytorch"]
         assert set(pins) <= set(build_reqs)
-        monkeypatch.setenv("PYTORCH_VERSION", "2.10.0")
+        monkeypatch.setenv("PYTORCH_VERSION", "2.13.2")
         explicit = backend.get_requires_for_build_wheel()
         assert [s for s in explicit if Requirement(s).name == "torch"] == [
-            "torch==2.10.0.*"
+            "torch==2.13.2.*"
         ]
 
     # The actual package takes precedence over the fallback build dependency.
     monkeypatch.setenv("PYTORCH_ROOT", str(tmp_path))
-    (tmp_path / "version.py").write_text('__version__ = "2.11.0+cpu"\n')
+    (tmp_path / "version.py").write_text('__version__ = "2.13.1+cpu"\n')
     with config.wheel_settings():
         runtime = dynamic_metadata({"field": "dependencies"}, {})["dependencies"]
-    assert "torch==2.11.0.*" in runtime
+    assert "torch==2.13.1.*" in runtime
     assert ("mpich" in runtime) == (sys.platform in {"linux", "darwin"})
 
     # A source distribution carries host-independent defaults.
     assert dynamic_wheel({"field": "dependencies"}) == {"dependencies": True}
     assert dynamic_wheel({"field": "scripts"}) == {"scripts": True}
     defaults = dynamic_metadata({"field": "dependencies"}, {})["dependencies"]
-    assert "torch>=2.1.0" in defaults
+    assert _TORCH_REQUIREMENT in defaults
     assert "mpich" not in defaults
     scripts = dynamic_metadata({"field": "scripts"}, {})["scripts"]
     assert "dp_ipi" not in scripts
@@ -323,28 +379,28 @@ def test_explicit_torch_root_and_version(
         config.resolve_build_config()
 
     selected.mkdir()
-    for version in ("2.10.0", "2.11.0"):
+    for version in ("2.13.0", "2.13.1"):
         (selected / "version.py").write_text(f"__version__ = {version!r}\n")
         build = config.resolve_build_config()
         assert build.settings["cmake.define.PYTORCH_ROOT"] == str(selected)
-        assert build.runtime_requires == (f"torch=={version}.*",)
+        assert build.runtime_requires == (f"torch=={version}.*", *_vesin_requirements())
 
     # CMake's explicit Torch package takes precedence over the environment.
     package = tmp_path / "torch"
-    (package / "version.py").write_text('__version__ = "2.12.0+cu130"\n')
+    (package / "version.py").write_text('__version__ = "2.13.2+cu130"\n')
     directory = package / "share" / "cmake" / "Torch"
     directory.mkdir(parents=True)
     for name, path in (("Torch_DIR", directory), ("Torch_ROOT", package)):
         build = config.resolve_build_config({f"cmake.define.{name}": str(path)})
-        assert build.settings["cmake.define.DEEPMD_TORCH_VERSION"] == "2.12.0"
-        assert build.runtime_requires == ("torch==2.12.0.*",)
+        assert build.settings["cmake.define.DEEPMD_TORCH_VERSION"] == "2.13.2"
+        assert build.runtime_requires == ("torch==2.13.2.*", *_vesin_requirements())
 
     # pip isolates imports while retaining the target interpreter's platlib.
     monkeypatch.delenv("PYTORCH_ROOT")
     monkeypatch.setattr(config, "find_spec", lambda _: None)
     monkeypatch.setattr(config, "get_path", lambda _: str(tmp_path))
     build = config.resolve_build_config(state="editable")
-    assert build.runtime_requires == ("torch==2.12.0.*",)
+    assert build.runtime_requires == ("torch==2.13.2.*", *_vesin_requirements())
     assert not build.build_requires
 
 
@@ -389,14 +445,14 @@ def test_wheel_tag_follows_cmake_overrides(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("CMAKE_ARGS", "-DBUILD_CPP_IF=OFF")
     assert config.resolve_build_config(user).settings["wheel.platlib"] == "false"
     monkeypatch.setattr(config, "find_torch", lambda _: None)
-    monkeypatch.setenv("PYTORCH_VERSION", "2.11.0")
+    monkeypatch.setenv("PYTORCH_VERSION", "2.13.1")
     monkeypatch.setenv("CMAKE_ARGS", "-DBUILD_CPP_IF=OFF -DENABLE_PYTORCH=ON")
     assert "wheel.platlib" not in config.resolve_build_config(user).settings
     for requirements in (
         backend.get_requires_for_build_wheel,
         backend.get_requires_for_build_editable,
     ):
-        assert "torch==2.11.0.*" in requirements(user)
+        assert "torch==2.13.1.*" in requirements(user)
 
     monkeypatch.setenv("DP_ENABLE_PYTORCH", "1")
     monkeypatch.setenv("CMAKE_ARGS", "-DENABLE_PYTORCH=OFF -DENABLE_IPI=ON")

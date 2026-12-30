@@ -29,7 +29,7 @@ from .descriptor_cases import (
     se_triplet_tebd,
 )
 from .fitting_cases import (
-    make_fitting,
+    make_components,
 )
 from .model_checks import (
     ModelTestCase,
@@ -94,7 +94,11 @@ class ModelTest(ModelTestCase):
         cls.aprec_dict = {}
         cls.rprec_dict = {}
         cls.epsilon_dict = {}
-        cls.module = cls.build_model()
+        cls.expected_sel_type = list(range(len(cls.expected_type_map)))
+        numb_param = cls.param[3].get("numb_param", 0)
+        cls.expected_dim_fparam = numb_param
+        cls.expected_dim_aparam = numb_param
+        cls.prepare_models(cls.build_model())
         cls.output_def = cls.module.translated_output_def()
 
     @classmethod
@@ -102,28 +106,18 @@ class ModelTest(ModelTestCase):
         cls, type_map: list[str], sel: list[int], **options: Any
     ) -> tuple[Any, Any]:
         descriptor, params, descriptor_options, fitting_options = cls.param
-        ds = descriptor(
-            **params(
-                cls.expected_rcut,
-                cls.expected_rcut / 2,
-                sel,
-                type_map,
-                **descriptor_options,
-                **options,
-            )
-        )
-        ft = make_fitting(
+        ds, ft = make_components(
+            descriptor,
+            params,
             cls.fitting_class,
+            cls.expected_rcut,
+            sel,
             type_map,
-            ds.get_dim_out(),
-            ds.mixed_types(),
-            ds.get_rotation_dim(),
+            **descriptor_options,
+            **options,
             **fitting_options,
         )
         cls.expected_has_message_passing = ds.has_message_passing()
-        cls.expected_sel_type = list(range(len(cls.expected_type_map)))
-        cls.expected_dim_fparam = ft.get_dim_fparam()
-        cls.expected_dim_aparam = ft.get_dim_aparam()
         return ds, ft
 
     @classmethod

@@ -1,40 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "map_aparam.h"
 
+#include <algorithm>
+#include <cstddef>
+
 template <typename FPTYPE>
 void deepmd::map_aparam_cpu(FPTYPE* output,
                             const FPTYPE* aparam,
                             const int* nlist,
                             const int& nloc,
                             const int& nnei,
-                            const int& numb_aparam)
-//
-//	output:	nloc x nnei x numb_aparam
-//	aparam:	nall x numb_aparam
-//	nlist:	nloc x nnei
-//
-{
-  for (int ii = 0; ii < nloc; ++ii) {
-    int i_idx = ii;
-    for (int dd = 0; dd < nnei * numb_aparam; ++dd) {
-      output[i_idx * nnei * numb_aparam + dd] = 0.;
-    }
-  }
-
-  // loop over loc atoms
-  for (int ii = 0; ii < nloc; ++ii) {
-    int i_idx = ii;
-    // loop over neighbor atoms
-    for (int jj = 0; jj < nnei; ++jj) {
-      int j_idx = nlist[i_idx * nnei + jj];
-      if (j_idx < 0) {
-        continue;
-      }
-      // loop over elements of aparam
-      for (int dd = 0; dd < numb_aparam; ++dd) {
-        output[ii * nnei * numb_aparam + jj * numb_aparam + dd] =
-            aparam[j_idx * numb_aparam + dd];
-      }
+                            const int& numb_aparam) {
+  const std::size_t slots = std::size_t(nloc) * nnei;
+  for (std::size_t slot = 0; slot < slots; ++slot) {
+    const int neighbor = nlist[slot];
+    auto* row = output + slot * numb_aparam;
+    if (neighbor < 0) {
+      std::fill_n(row, numb_aparam, FPTYPE(0));
+    } else {
+      std::copy_n(aparam + std::size_t(neighbor) * numb_aparam, numb_aparam,
+                  row);
     }
   }
 }

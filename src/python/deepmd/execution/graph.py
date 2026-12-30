@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Geometry, conditions and requested outputs for graph models."""
 
+from collections.abc import (
+    Iterator,
+)
 from dataclasses import (
     replace,
 )
@@ -30,7 +33,10 @@ from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
 from deepmd.execution.programs.training import (
+    TrainingCall,
     TrainingPlan,
+    can_use_graph_mask,
+    finite_difference_requests,
     resolve_training_engine,
 )
 
@@ -38,12 +44,14 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
     )
-    from deepmd.execution.neighbor.canonical_graph import (
+    from deepmd.execution.geometry.communication import (
         BorderPlan,
     )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
     )
+
+_HESSIAN_AXIS_ERROR = "A full Hessian requires a rectangular atom axis."
 
 
 def frame_parameters(
@@ -106,6 +114,17 @@ class GraphInputs(NamedTuple):
     aparam: torch.Tensor | None = None
     charge_spin: torch.Tensor | None = None
 
+    @property
+    def external_precision(self) -> torch.dtype | None:
+        """Restore the input precision of live and exported predictions.
+
+        Ranked and molecular searches receive double-precision positions
+        independently of the working precision of the selected endpoints.
+        """
+        if self.graph.selection is not None or self.graph.coord is not None:
+            return torch.float64
+        return None
+
     @staticmethod
     def program_fields(
         *, magnetic: bool, ranked: bool = False, molecular: bool = False
@@ -121,18 +140,27 @@ class GraphInputs(NamedTuple):
             fields += ("coord", "token_mask")
         return fields
 
+    def named_tensors(
+        self, *, magnetic: bool = True
+    ) -> Iterator[tuple[str, torch.Tensor | None]]:
+        """Read each program slot from its owner, including absent conditions."""
+        graph = self.graph
+        fields = self.program_fields(
+            magnetic=magnetic,
+            ranked=graph.selection is not None,
+            molecular=graph.coord is not None,
+        )
+        for name in fields:
+            if name in self._fields:
+                yield name, getattr(self, name)
+            elif name in _SELECTION:
+                yield name, getattr(graph.selection, name)
+            else:
+                yield name, getattr(graph, name)
+
     def tensor_args(self, *, magnetic: bool = True) -> tuple[torch.Tensor | None, ...]:
         """Flatten only the tensor fields of the selected program signature."""
-        graph = self.graph
-        args = (self.atype, *(getattr(graph, name) for name in _GEOMETRY))
-        if magnetic:
-            args += (self.spin,)
-        args += tuple(getattr(self, name) for name in _CONDITIONS)
-        if graph.selection is not None:
-            args += tuple(getattr(graph.selection, name) for name in _SELECTION)
-        if graph.coord is not None:
-            args += (graph.coord, graph.token_mask)
-        return args
+        return tuple(value for _, value in self.named_tensors(magnetic=magnetic))
 
     @classmethod
     def from_tensor_args(
@@ -153,16 +181,12 @@ class GraphInputs(NamedTuple):
         if limit is not None:
             named["selection"] = NeighborSelection(
                 limit,
-                named.pop("centers"),
-                named.pop("displacements"),
                 preserve_holes=preserve_holes,
-                sources=named.pop("sources"),
+                **{name: named.pop(name) for name in _SELECTION},
             )
-        atype = named.pop("atype")
-        spin = named.pop("spin", None)
-        conditions = {name: named.pop(name) for name in _CONDITIONS}
+        inputs = {name: named.pop(name) for name in cls._fields if name in named}
         graph = NeighborGraph(**named, destination_sorted=destination_sorted)
-        return cls(graph, atype, spin=spin, **conditions)
+        return cls(graph, **inputs)
 
     @classmethod
     def from_graph(
@@ -230,8 +254,7 @@ class GraphInputs(NamedTuple):
         executor: "ModelExecutor | None" = None,
         internal: bool = False,
         compute_virial: bool = True,
-        training_plan: TrainingPlan | None = None,
-        displaced: bool = False,
+        training_call: TrainingCall | None = None,
     ) -> dict[str, torch.Tensor]:
         """Select an implementation before applying the public output contract.
 
@@ -253,8 +276,8 @@ class GraphInputs(NamedTuple):
             and probes is None
             and hessian_layout is None
         ):
-            if training_plan is not None:
-                route = training_plan.displaced if displaced else training_plan.center
+            if training_call is not None:
+                route = training_call.engine
             else:
                 route = resolve_training_engine(
                     model,
@@ -390,10 +413,10 @@ def internal_graph_output(
     """Return model fields before the head translates public names and shapes."""
     definition = model.atomic_output_def()
     hessian = (request is None or "hessian" in request) and any(
-        field.r_hessian for field in definition.get_data().values()
+        field.r_hessian for field in definition.values()
     )
     if hessian and n_node is not None:
-        raise NotImplementedError("Hessian outputs require a rectangular atom axis.")
+        raise NotImplementedError(_HESSIAN_AXIS_ERROR)
     coord, box, grid = grid_input_coordinates(coord, box, grid, aparam)
     coord, box, fparam, aparam, charge_spin, spin, precision = model._input_type_cast(
         coord, box, fparam, aparam, charge_spin, spin
@@ -430,10 +453,10 @@ def internal_graph_output(
         if spin is not None and not model.has_spin():
             extra = tuple(
                 get_deriv_name_mag(key)
-                for key, field in definition.get_data().items()
+                for key, field in definition.items()
                 if field.r_differentiable
             )
-        fields = model.model_output_def().get_data() if n_node is None else {}
+        fields = model.model_output_def() if n_node is None else {}
         return batch.restore(result, fields, width, extra_nodes=extra, grid=grid)
 
     return model._output_type_cast(evaluate(), precision)
@@ -461,8 +484,12 @@ def forward_graph(
     do_atomic_virial: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Prepare compact geometry outside the trace and restore the input layout."""
+    if training_plan is not None and training_plan.model is not model:
+        raise ValueError("The training plan belongs to a different model.")
+    if compute_hessian and probes is not None:
+        raise ValueError("Choose a full Hessian or projected Hessian products.")
     if compute_hessian and n_node is not None:
-        raise ValueError("A full Hessian requires a rectangular atom axis")
+        raise ValueError(_HESSIAN_AXIS_ERROR)
     nframes = atype.shape[0] if n_node is None else n_node.shape[0]
     nloc = atype.shape[1] if n_node is None else 0
     coord, box, grid = grid_input_coordinates(coord, box, grid, aparam)
@@ -490,13 +517,15 @@ def forward_graph(
     )
     graph, types, node_index = inputs.graph, inputs.atype, batch.node_index
     # An empty public request still carries the validity of physical nodes.
-    if (
-        request is not None
-        and request.issubset({"mask"})
-        and spin is None
-        and probes is None
-        and not compute_hessian
-    ):
+    call = None
+    if training_plan is not None:
+        call = training_plan.displaced if displaced else training_plan.center
+    mask_only = (
+        call.mask_only
+        if call is not None and call.request == request
+        else can_use_graph_mask(request, magnetic=spin is not None or model.has_spin())
+    )
+    if mask_only and probes is None and not compute_hessian:
         _, live = model.atomic_model._prepare_graph_nodes(
             graph.n_node, graph.n_local, types, graph.edge_vec
         )
@@ -517,8 +546,7 @@ def forward_graph(
             batch.topologies(model.atomic_model, coord, box),
             probes,
             executor=executor,
-            training_plan=training_plan,
-            displaced=displaced,
+            training_call=call,
             request=fields,
             hessian_layout=layout,
             do_atomic_virial=do_atomic_virial,
@@ -550,6 +578,7 @@ def finite_difference_hvp(
     probes: torch.Tensor,
     displacement: float,
     request: frozenset[str] | None = None,
+    training_plan: TrainingPlan | None = None,
     **inputs: Any,
 ) -> dict[str, torch.Tensor]:
     """Project the force response using centered Cartesian displacements.
@@ -559,9 +588,16 @@ def finite_difference_hvp(
     contact statistics. Each perturbed geometry requires its own neighbors
     and long-range inputs, with the parameter pullback retained for both.
     """
-    center = frozenset() if request == {"hvp"} else request
+    if training_plan is None:
+        center, force = finite_difference_requests(request)
+    else:
+        if training_plan.displaced is None or training_plan.request != request:
+            raise ValueError(
+                "The training plan does not match the finite-difference objective."
+            )
+        center, force = training_plan.center.request, training_plan.displaced.request
+        inputs["training_plan"] = training_plan
     result = forward_graph(model, coord, request=center, **inputs)
-    force = frozenset({"force"})
     products = []
     for direction in probes.unbind(-1):
         delta = displacement * direction.reshape_as(coord)

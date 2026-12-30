@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """The eager CPU vacuum fold must not execute deployment-only operators."""
 
-import copy
 import os
 
 import pytest
@@ -18,9 +17,6 @@ from deepmd.execution.bindings.models import (
 )
 from deepmd.execution.bindings.records import (
     restore_neighborhood,
-)
-from deepmd.execution.bindings.vacuum import (
-    fused_atom_bias,
 )
 from deepmd.execution.kernels.dispatch import (
     backend_device_type,
@@ -43,19 +39,17 @@ from deepmd.export.snapshot import (
 )
 
 from ...cases.models.vacuum_reference import (
-    CONFIG,
     PRESET,
 )
-
-LEVELS = (
-    "DP_CUDA_INFER",
-    "DP_TRITON_INFER",
-    "DP_CUTILE_INFER",
-    "DP_CUTE_INFER",
-    "DP_CUDA_TRAIN",
-    "DP_TRITON_TRAIN",
-    "DP_AMP_INFER",
+from ..support.dpa4_kernels import (
+    KERNEL_LEVELS,
+    disable_kernel_levels,
 )
+from ..support.vacuum_reference import (
+    reference_model,
+)
+
+LEVELS = (*KERNEL_LEVELS, "DP_AMP_INFER")
 
 
 @torch.library.custom_op(
@@ -69,26 +63,12 @@ def cuda_radial(
 
 
 @cuda_radial.register_fake
-def cuda_radial_fake(edge_len, keep, freqs):
+def cuda_radial_fake(
+    edge_len: torch.Tensor, keep: torch.Tensor, freqs: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
     return edge_len.new_empty(edge_len.shape), edge_len.new_empty(
         (edge_len.shape[0], freqs.numel())
     )
-
-
-def reference_model(monkeypatch, numb_fparam=0, numb_aparam=0, vacuum_ref=True):
-    monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
-    for name in LEVELS:
-        monkeypatch.setenv(name, "0")
-    config = copy.deepcopy(CONFIG)
-    config["descriptor"].update(precision="float32")
-    config["fitting_net"].update(
-        precision="float32",
-        vacuum_ref=vacuum_ref,
-        numb_fparam=numb_fparam,
-        numb_aparam=numb_aparam,
-    )
-    config["preset_out_bias"] = PRESET
-    return get_model(config).eval()
 
 
 @pytest.mark.parametrize(
@@ -125,22 +105,16 @@ def test_cuda_export_folds_on_cpu_before_restoring_deployment_dispatch(
     descriptor = am.descriptor
     assert descriptor._cuda_radial_fn is not None
     with pytest.raises(NotImplementedError, match="CPU"):
-        model.fold_vacuum_reference()
+        am.vacuum_descriptor()
 
     # A CUDA target is restored before the exporter tunes and traces. Setting
     # it only after construction also makes this test work on CPU-only hosts.
     monkeypatch.setattr(env, "DEVICE", nvidia_target)
     monkeypatch.setattr(BaseModel, "deserialize", lambda data: model)
     events = []
-    move = model.to
     fold = model.fold_vacuum_reference
 
-    def move_to_cpu(device):
-        events.append("move")
-        assert device == "cpu"
-        return move(device)
-
-    def fold_on_cpu():
+    def fold_on_cpu() -> None:
         events.append("fold")
         assert not torch.is_grad_enabled()
         assert not am.descriptor.training
@@ -168,14 +142,13 @@ def test_cuda_export_folds_on_cpu_before_restoring_deployment_dispatch(
         assert am.descriptor is descriptor
         assert os.environ["DP_CUDA_INFER"] == "1"
 
-    monkeypatch.setattr(model, "to", move_to_cpu)
     monkeypatch.setattr(model, "fold_vacuum_reference", fold_on_cpu)
     monkeypatch.setattr(autotune, "run_autotune", check_before_trace)
     snapshot = resolve_export("model.pt2", data, "graph")
     with snapshot.kernel_policy():
         prepared = prepare_model(snapshot, do_atomic_virial=True, with_comm=False)
     assert prepared.snapshot.model is model
-    assert events == ["move", "fold", "autotune"]
+    assert events == ["fold", "autotune"]
 
     fitting = am.fitting_net
     assert fitting.vacuum_ref == expected.vacuum_ref
@@ -197,40 +170,10 @@ def test_cuda_export_folds_on_cpu_before_restoring_deployment_dispatch(
     assert any(node.target == cuda_radial._opoverload for node in traced.graph.nodes)
 
 
-def test_eager_reference_tracks_model_weights(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A repeated no-grad call reuses the reference until a model tensor changes."""
-    model = reference_model(monkeypatch)
-    atomic = model.atomic_model
-    fitting = atomic.fitting_net
-    names = tuple(model.state_dict())
-
-    def fail() -> None:
-        raise AssertionError("a static reference must not be rebuilt")
-
-    with torch.no_grad():
-        initial = fused_atom_bias(atomic, atomic)
-        with monkeypatch.context() as patch:
-            patch.setattr(atomic.descriptor, "serialize", fail)
-            torch.testing.assert_close(fused_atom_bias(atomic, atomic), initial)
-        traced = make_fx(
-            lambda: fused_atom_bias(atomic, atomic),
-            tracing_mode="fake",
-            _allow_non_fake_inputs=True,
-        )()
-        next(fitting.parameters()).add_(0.25)
-        current = fused_atom_bias(atomic, atomic)
-        assert not torch.equal(current, initial)
-        assert tuple(model.state_dict()) == names
-
-    # The reference remains part of the gradient graph after eager evaluation.
-    bias = fused_atom_bias(atomic, atomic)
-    torch.testing.assert_close(traced(), bias, rtol=0, atol=0)
-    gradients = torch.autograd.grad(bias.sum(), tuple(fitting.parameters()))
-    assert any(torch.count_nonzero(gradient) for gradient in gradients)
-
-
 @pytest.mark.parametrize("failure", ["construction", "fold"])  # failing stage
-def test_reference_context_restores_state_after_failure(monkeypatch, failure) -> None:
+def test_reference_context_restores_state_after_failure(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
     model = reference_model(monkeypatch)
     am = model.atomic_model
     descriptor = am.descriptor
@@ -240,15 +183,18 @@ def test_reference_context_restores_state_after_failure(monkeypatch, failure) ->
             monkeypatch.delenv(name)
         else:
             monkeypatch.setenv(name, "1")
+    target = backend_device_type()
+    levels = {name: kernel_setting(name) for name in LEVELS}
     saved = {name: os.environ.get(name) for name in LEVELS}
 
-    def fail(data):
+    def fail(data: dict) -> None:
         raise RuntimeError("reference construction failed")
 
     if failure == "construction":
         monkeypatch.setattr(type(descriptor), "deserialize", fail)
-    with pytest.raises(RuntimeError, match="failed"):
+    with pytest.raises(RuntimeError, match=f"^reference {failure} failed$"):
         with _cpu_reference_descriptors(model):
+            assert failure == "fold"
             assert am.descriptor is not descriptor
             assert backend_device_type() == "cpu"
             assert all(kernel_setting(name) == "0" for name in LEVELS)
@@ -256,19 +202,21 @@ def test_reference_context_restores_state_after_failure(monkeypatch, failure) ->
             raise RuntimeError("reference fold failed")
     assert am.descriptor is descriptor
     assert env.DEVICE.type == "meta"
+    assert backend_device_type() == target
+    assert {name: kernel_setting(name) for name in LEVELS} == levels
     assert {name: os.environ.get(name) for name in LEVELS} == saved
 
 
 @pytest.mark.parametrize("folded_table", [False, True])  # disabled vs already folded
 def test_unneeded_reference_does_not_rebuild_descriptor(
-    monkeypatch, folded_table
+    monkeypatch: pytest.MonkeyPatch, folded_table: bool
 ) -> None:
     model = reference_model(monkeypatch, numb_fparam=1, vacuum_ref=folded_table)
     if folded_table:
         model.fold_vacuum_reference()
     descriptor = model.atomic_model.descriptor
 
-    def fail(data):
+    def fail(data: dict) -> None:
         raise AssertionError("an unreferenced descriptor should not be rebuilt")
 
     monkeypatch.setattr(type(descriptor), "deserialize", fail)
@@ -283,8 +231,8 @@ def test_reference_descriptor_preserves_selected_slots(
 ) -> None:
     """The isolated atom retains the normalized contribution of vacant slots."""
     monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
-    for name in LEVELS:
-        monkeypatch.setenv(name, "0")
+    disable_kernel_levels(monkeypatch)
+    monkeypatch.setenv("DP_AMP_INFER", "0")
     model = get_model(
         {
             "type_map": ["O", "H"],

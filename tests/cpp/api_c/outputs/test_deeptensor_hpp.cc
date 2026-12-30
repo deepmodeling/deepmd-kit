@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include "c_strings.h"
 #include "deepmd.hpp"
 #include "deeptensor_test_common.h"
 
@@ -25,16 +26,14 @@ TEST(TestDeepTensorC, AtomicBuffer) {
   std::unique_ptr<DP_DeepTensor, decltype(&DP_DeleteDeepTensor)> model(
       DP_NewDeepTensor(DP_TEST_MODELS "/deeptensor_polar.pt2"),
       DP_DeleteDeepTensor);
-  DP_CHECK_OK(DP_DeepTensorCheckOK, model.get());
+  ASSERT_EQ(deepmd_test::read_string(DP_DeepTensorCheckOK(model.get())), "");
   double* atomic = nullptr;
   int size = 0;
   DP_DeepTensorComputeTensor(model.get(), types.size(), coord.data(),
                              types.data(), box.data(), &atomic, &size);
   std::unique_ptr<double[], decltype(&DP_DeleteDouble)> buffer(atomic,
                                                                DP_DeleteDouble);
-  const char* error = DP_DeepTensorCheckOK(model.get());
-  EXPECT_STREQ(error, "");
-  DP_DeleteChar(error);
+  ASSERT_EQ(deepmd_test::read_string(DP_DeepTensorCheckOK(model.get())), "");
   ASSERT_NE(atomic, nullptr);
   ASSERT_EQ(size, 9 * types.size());
   check(std::vector<double>(atomic, atomic + size), "polar");

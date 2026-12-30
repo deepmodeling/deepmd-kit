@@ -11,7 +11,6 @@ from itertools import (
 )
 from typing import (
     Any,
-    TypeVar,
 )
 
 import numpy as np
@@ -80,16 +79,13 @@ def _tensor_versions(module: torch.nn.Module) -> list[tuple[int, int]] | None:
     return versions
 
 
-_Packed = TypeVar("_Packed")
-
-
-def cached_inference_weights(
+def cached_inference_weights[Packed](
     owner: torch.nn.Module,
-    prepare: Callable[[], _Packed],
+    prepare: Callable[[], Packed],
     *,
     device: torch.device,
     layout: tuple[Any, ...],
-) -> _Packed:
+) -> Packed:
     """Reuse one set of derived weights on an evaluation module.
 
     The layout identifies non-tensor choices, including requested
@@ -144,12 +140,7 @@ class Module(torch.nn.Module):
     def _bind_buffer(self, name: str, value: Any, persistent: bool) -> None:
         if name in self.__dict__:
             delattr(self, name)
-        self.register_buffer(
-            name,
-            self._tensor(value, name),
-            persistent=persistent
-            and name not in getattr(type(self), "CONFIG_DERIVED_ARRAYS", ()),
-        )
+        self.register_buffer(name, self._tensor(value, name), persistent=persistent)
 
     def _weight(
         self, value: Any, trainable: bool, name: str = ""

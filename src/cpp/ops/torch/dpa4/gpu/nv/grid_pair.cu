@@ -15,30 +15,12 @@
 //   rg[n, g, c] = sum_p T[g, p] * right[n, p, c]
 //   out[n, p, c] = sum_g F[g, p] * lg[n, g, c] * rg[n, g, c]
 //
-// The grid field is the reason to fuse. Across the model zoo it is 6 to 10
-// times larger than the coefficient operand that produces it -- 2.1 GB per call
-// for 8000 nodes at the widest shape -- and, because the contraction is
-// expressed as an einsum over non-adjacent axes, the compiler surrounds each
-// multiply with full-size layout copies as well. Here the grid field never
-// leaves registers: a warp walks the grid points holding both coefficient
-// operands and the output accumulator, and device traffic drops to the operands
-// and the result.
-//
-// Two resources bound that arrangement, and the zoo spans a wide enough range
-// of
-// ``P`` (12, 27, 48, 75, 108) that both bind:
-//
-//   registers  a lane holding whole coefficient vectors needs ``arrays * P`` of
-//              them, which is 324 for the forward at ``P = 108``;
-//   shared     staging both projectors costs ``2 * G * P`` floats, which is
-//              297 KB at ``P = 108``, past any part.
-//
-// So the warp is split in two dimensions -- ``CPW`` channels by ``GROUP``
-// coefficient slices -- and the projectors are staged one ``GB``-row block at a
-// time. A lane then holds ``ceil(P / GROUP)`` coefficients and the block fits a
-// fixed shared-memory budget, at the cost of one ``log2(GROUP)``-step warp
-// reduction per grid point. ``GROUP == 1`` is the unsplit arrangement and needs
-// no reduction at all, which is what the narrow shapes get.
+// A grid field contains G / P times as many values as its coefficient
+// tensor. Each warp accumulates the product in coefficient space and
+// stages both projectors in row blocks. A warp covers CPW channels with
+// GROUP lanes per channel. Each lane holds three coefficient slices in
+// forward and five in backward. Each slice pads ceil(P / GROUP) values
+// to a multiple of four. A block stages 2 * GB * GROUP * SL floats.
 //
 // Numerics are IEEE fp32. The grid sum runs in the natural order of ``g``, so
 // the result is bitwise reproducible.
@@ -52,15 +34,10 @@
 #include <optional>
 #include <tuple>
 
+#include "dpa4/gpu/nv/launch_check.h"
 #include "math/gpu/nv/angular/grid_product.cuh"
 
 namespace {
-
-#define DPA4_CHECK_LAUNCH(what)                                           \
-  do {                                                                    \
-    cudaError_t err = cudaGetLastError();                                 \
-    TORCH_CHECK(err == cudaSuccess, what, ": ", cudaGetErrorString(err)); \
-  } while (0)
 
 using deepmd::grid::block_rows;
 using deepmd::grid::group_for;
@@ -72,6 +49,31 @@ using deepmd::grid::slice_sum;
 
 constexpr int kThreads = 128;
 constexpr int kWarps = kThreads / kWarp;
+
+template <int P, bool Reverse>
+struct DensePlan {
+  static constexpr int GROUP = group_for(P, Reverse ? 5 : 3);
+  static constexpr int CPW = kWarp / GROUP;
+  static constexpr int SL = slice_len(P, GROUP);
+  static constexpr int GB = block_rows(GROUP * SL);
+  static constexpr int projector = GB * GROUP * SL;
+  static constexpr int bytes = 2 * projector * sizeof(float);
+
+  int pg;
+  long base;
+  bool live;
+
+  __device__ DensePlan(int n_node, int c_wide) {
+    const int warp = blockIdx.x * kWarps + threadIdx.x / kWarp;
+    const int lane = threadIdx.x % kWarp;
+    pg = lane / CPW;
+    const int chunks = (c_wide + CPW - 1) / CPW;
+    const int node = warp / chunks;
+    const int channel = (warp % chunks) * CPW + lane % CPW;
+    live = node < n_node && channel < c_wide;
+    base = static_cast<long>(node) * P * c_wide + channel;
+  }
+};
 
 /// Stage one block of both projectors, reordered for the lane split.
 ///
@@ -113,25 +115,15 @@ __global__ __launch_bounds__(kThreads) void grid_pair_fwd_kernel(
     int n_node,
     int c_wide,
     int n_grid) {
-  constexpr int GROUP = group_for(P, 3);
-  constexpr int CPW = kWarp / GROUP;
-  constexpr int SL = slice_len(P, GROUP);
-  constexpr int GB = block_rows(GROUP * SL);
+  using Plan = DensePlan<P, false>;
+  constexpr int GROUP = Plan::GROUP;
+  constexpr int CPW = Plan::CPW;
+  constexpr int SL = Plan::SL;
+  constexpr int GB = Plan::GB;
+  const auto [pg, base, live] = Plan(n_node, c_wide);
   extern __shared__ float sm[];
   float* sm_t = sm;
-  float* sm_f = sm + static_cast<long>(GB) * GROUP * SL;
-
-  const int warp = blockIdx.x * kWarps + (threadIdx.x >> 5);
-  const int lane = threadIdx.x & (kWarp - 1);
-  const int pg = lane / CPW;
-  const int ci = lane - pg * CPW;
-  // A warp covers ``CPW`` channels, so the channel blocks follow the lane
-  // split.
-  const int chunks = (c_wide + CPW - 1) / CPW;
-  const int node = warp / chunks;
-  const int channel = (warp % chunks) * CPW + ci;
-  const bool live = node < n_node && channel < c_wide;
-  const long base = static_cast<long>(node) * P * c_wide + channel;
+  float* sm_f = sm + Plan::projector;
 
   // === Step 1. Load this lane's coefficient slice ===
   float lv[SL];
@@ -189,25 +181,15 @@ __global__ __launch_bounds__(kThreads) void grid_pair_bwd_kernel(
     int n_node,
     int c_wide,
     int n_grid) {
-  constexpr int GROUP = group_for(P, 5);
-  constexpr int CPW = kWarp / GROUP;
-  constexpr int SL = slice_len(P, GROUP);
-  constexpr int GB = block_rows(GROUP * SL);
+  using Plan = DensePlan<P, true>;
+  constexpr int GROUP = Plan::GROUP;
+  constexpr int CPW = Plan::CPW;
+  constexpr int SL = Plan::SL;
+  constexpr int GB = Plan::GB;
+  const auto [pg, base, live] = Plan(n_node, c_wide);
   extern __shared__ float sm[];
   float* sm_t = sm;
-  float* sm_f = sm + static_cast<long>(GB) * GROUP * SL;
-
-  const int warp = blockIdx.x * kWarps + (threadIdx.x >> 5);
-  const int lane = threadIdx.x & (kWarp - 1);
-  const int pg = lane / CPW;
-  const int ci = lane - pg * CPW;
-  // A warp covers ``CPW`` channels, so the channel blocks follow the lane
-  // split.
-  const int chunks = (c_wide + CPW - 1) / CPW;
-  const int node = warp / chunks;
-  const int channel = (warp % chunks) * CPW + ci;
-  const bool live = node < n_node && channel < c_wide;
-  const long base = static_cast<long>(node) * P * c_wide + channel;
+  float* sm_f = sm + Plan::projector;
 
   // === Step 1. Load this lane's coefficient slice ===
   float lv[SL];
@@ -261,20 +243,6 @@ __global__ __launch_bounds__(kThreads) void grid_pair_bwd_kernel(
   }
 }
 
-/// Channels one warp covers.
-template <int P, int ARRAYS>
-constexpr int channels_per_warp() {
-  return kWarp / group_for(P, ARRAYS);
-}
-
-/// Shared memory one launch needs, in bytes.
-template <int P, int ARRAYS>
-constexpr int shared_bytes() {
-  constexpr int GROUP = group_for(P, ARRAYS);
-  constexpr int span = GROUP * slice_len(P, GROUP);
-  return block_rows(span) * span * 2 * static_cast<int>(sizeof(float));
-}
-
 // Slots and even-degree counts for degrees one to six on a single
 // sphere frame or three rotation-group frames. Dense and parity products
 // support the same coefficient spaces.
@@ -297,7 +265,7 @@ void dispatch_parity(int slots,
 #undef DPA4_PARITY_LAUNCH
 }
 
-int even_slots(int slots) {
+int even_slots(int64_t slots) {
 #define DPA4_PARITY_COUNT(P, E) \
   case P:                       \
     return E;
@@ -318,32 +286,40 @@ void check_grid_inputs(const torch::Tensor& left,
                        const torch::Tensor& to_grid,
                        const torch::Tensor& from_grid,
                        const std::optional<torch::Tensor>& order,
-                       int64_t even_count) {
-  TORCH_CHECK(left.is_cuda() && left.scalar_type() == torch::kFloat,
-              "dpa4_grid_pair: operands must be cuda fp32");
-  TORCH_CHECK(left.dim() == 3 && right.sizes() == left.sizes(),
-              "dpa4_grid_pair: operands must be (N, P, C) of equal shape");
-  TORCH_CHECK(!order.has_value() || left.size(2) % kWarp == 0,
-              "dpa4_grid_pair: parity channel width must be a multiple of 32");
-  const int expected_even = even_slots(static_cast<int>(left.size(1)));
-  TORCH_CHECK(expected_even > 0,
-              "dpa4_grid_pair: unsupported coefficient-slot count");
+                       int64_t even_count,
+                       const char* what) {
+  TORCH_CHECK(left.is_cuda() && left.scalar_type() == torch::kFloat, what,
+              ": operands must be cuda fp32");
+  const auto dev = left.device();
+  TORCH_CHECK(right.device() == dev && right.scalar_type() == torch::kFloat,
+              what, ": right must be cuda fp32 on the left device");
+  TORCH_CHECK(left.dim() == 3 && right.sizes() == left.sizes(), what,
+              ": operands must be (N, P, C) of equal shape");
+  TORCH_CHECK(!order.has_value() || left.size(2) % kWarp == 0, what,
+              ": parity channel width must be a multiple of 32");
+  const int expected_even = even_slots(left.size(1));
+  TORCH_CHECK(expected_even > 0, what, " does not support P = ", left.size(1),
+              " coefficient slots.");
+  TORCH_CHECK(
+      to_grid.device() == dev && to_grid.scalar_type() == torch::kFloat &&
+          from_grid.device() == dev && from_grid.scalar_type() == torch::kFloat,
+      what, ": projectors must be cuda fp32 on the operand device");
   TORCH_CHECK(to_grid.dim() == 2 && from_grid.dim() == 2 &&
                   to_grid.size(1) == left.size(1) &&
                   from_grid.sizes() == to_grid.sizes(),
-              "dpa4_grid_pair: projectors must both be (G, P)");
+              what, ": projectors must both be (G, P)");
   if (order.has_value()) {
-    TORCH_CHECK(order->device() == left.device() &&
+    TORCH_CHECK(order->device() == dev &&
                     order->scalar_type() == torch::kLong && order->dim() == 1 &&
                     order->size(0) == left.size(1) && order->is_contiguous(),
-                "dpa4_grid_pair: parity order must be a contiguous cuda int64 "
-                "slot permutation");
-    TORCH_CHECK(even_count == expected_even,
-                "dpa4_grid_pair: unsupported parity partition: slots=",
-                left.size(1), " even_count=", even_count);
+                what,
+                ": parity order must be a contiguous cuda int64 slot "
+                "permutation");
+    TORCH_CHECK(even_count == expected_even, what,
+                ": unsupported parity partition: slots=", left.size(1),
+                " even_count=", even_count);
   } else {
-    TORCH_CHECK(even_count == 0,
-                "dpa4_grid_pair: even_count requires a parity order");
+    TORCH_CHECK(even_count == 0, what, ": even_count requires a parity order");
   }
 }
 
@@ -356,13 +332,10 @@ torch::Tensor dpa4_grid_pair(torch::Tensor left,
                              const std::optional<torch::Tensor>& parity_order,
                              int64_t even_count) {
   const at::cuda::OptionalCUDAGuard device_guard(left.device());
-  check_grid_inputs(left, right, to_grid, from_grid, parity_order, even_count);
-  left = left.contiguous();
-  right = right.contiguous();
-  to_grid = to_grid.contiguous();
-  from_grid = from_grid.contiguous();
+  check_grid_inputs(left, right, to_grid, from_grid, parity_order, even_count,
+                    "dpa4_grid_pair");
 
-  auto out = torch::empty_like(left);
+  auto out = torch::empty(left.sizes(), left.options());
   const int n_node = static_cast<int>(left.size(0));
   const int p_dim = static_cast<int>(left.size(1));
   const int c_wide = static_cast<int>(left.size(2));
@@ -370,12 +343,16 @@ torch::Tensor dpa4_grid_pair(torch::Tensor left,
   if (n_node == 0 || c_wide == 0) {
     return out;
   }
+  left = left.contiguous();
+  right = right.contiguous();
+  to_grid = to_grid.contiguous();
+  from_grid = from_grid.contiguous();
   auto stream = at::cuda::getCurrentCUDAStream();
 #define DPA4_LAUNCH_GRID_FWD(PV, EV)                                \
   case PV:                                                          \
     grid_pair_fwd_kernel<PV>                                        \
-        <<<warp_grid(n_node, c_wide, channels_per_warp<PV, 3>()),   \
-           dim3(kThreads), shared_bytes<PV, 3>(), stream>>>(        \
+        <<<warp_grid(n_node, c_wide, DensePlan<PV, false>::CPW),    \
+           dim3(kThreads), DensePlan<PV, false>::bytes, stream>>>(  \
             left.data_ptr<float>(), right.data_ptr<float>(),        \
             to_grid.data_ptr<float>(), from_grid.data_ptr<float>(), \
             out.data_ptr<float>(), n_node, c_wide, n_grid);         \
@@ -392,7 +369,7 @@ torch::Tensor dpa4_grid_pair(torch::Tensor left,
     switch (p_dim) { DPA4_GRID_FOR_EACH_P(DPA4_LAUNCH_GRID_FWD) }
   }
 #undef DPA4_LAUNCH_GRID_FWD
-  DPA4_CHECK_LAUNCH("dpa4_grid_pair");
+  dpa4::check_launch("dpa4_grid_pair");
   return out;
 }
 
@@ -405,15 +382,16 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4_grid_pair_backward(
     const std::optional<torch::Tensor>& parity_order,
     int64_t even_count) {
   const at::cuda::OptionalCUDAGuard device_guard(left.device());
-  check_grid_inputs(left, right, to_grid, from_grid, parity_order, even_count);
-  grad_out = grad_out.contiguous();
-  left = left.contiguous();
-  right = right.contiguous();
-  to_grid = to_grid.contiguous();
-  from_grid = from_grid.contiguous();
+  check_grid_inputs(left, right, to_grid, from_grid, parity_order, even_count,
+                    "dpa4_grid_pair_backward");
+  TORCH_CHECK(grad_out.device() == left.device() &&
+                  grad_out.scalar_type() == torch::kFloat &&
+                  grad_out.sizes() == left.sizes(),
+              "dpa4_grid_pair_backward: grad_out must match left in device, "
+              "dtype and shape");
 
-  auto g_left = torch::empty_like(left);
-  auto g_right = torch::empty_like(right);
+  auto g_left = torch::empty(left.sizes(), left.options());
+  auto g_right = torch::empty(right.sizes(), right.options());
   const int n_node = static_cast<int>(left.size(0));
   const int p_dim = static_cast<int>(left.size(1));
   const int c_wide = static_cast<int>(left.size(2));
@@ -421,12 +399,17 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4_grid_pair_backward(
   if (n_node == 0 || c_wide == 0) {
     return {g_left, g_right};
   }
+  grad_out = grad_out.contiguous();
+  left = left.contiguous();
+  right = right.contiguous();
+  to_grid = to_grid.contiguous();
+  from_grid = from_grid.contiguous();
   auto stream = at::cuda::getCurrentCUDAStream();
 #define DPA4_LAUNCH_GRID_BWD(PV, EV)                               \
   case PV:                                                         \
     grid_pair_bwd_kernel<PV>                                       \
-        <<<warp_grid(n_node, c_wide, channels_per_warp<PV, 5>()),  \
-           dim3(kThreads), shared_bytes<PV, 5>(), stream>>>(       \
+        <<<warp_grid(n_node, c_wide, DensePlan<PV, true>::CPW),    \
+           dim3(kThreads), DensePlan<PV, true>::bytes, stream>>>(  \
             grad_out.data_ptr<float>(), left.data_ptr<float>(),    \
             right.data_ptr<float>(), to_grid.data_ptr<float>(),    \
             from_grid.data_ptr<float>(), g_left.data_ptr<float>(), \
@@ -445,7 +428,7 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4_grid_pair_backward(
     switch (p_dim) { DPA4_GRID_FOR_EACH_P(DPA4_LAUNCH_GRID_BWD) }
   }
 #undef DPA4_LAUNCH_GRID_BWD
-  DPA4_CHECK_LAUNCH("dpa4_grid_pair_backward");
+  dpa4::check_launch("dpa4_grid_pair_backward");
   return {g_left, g_right};
 }
 

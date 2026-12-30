@@ -126,8 +126,19 @@ class TestDescrptDPA4:
             ),
         ],
     )
-    def test_supported_feature_roundtrip(self, overrides) -> None:
-        data = make_descriptor(**overrides).serialize()
+    def test_supported_feature_roundtrip(self, overrides: dict) -> None:
+        descriptor = make_descriptor(**overrides)
+        data = descriptor.serialize()
+        attributes = {
+            "so2_attn_res": "so2_attn_res_mode",
+            "full_attn_res": "full_attn_res_mode",
+            "atten_v_proj": "use_atten_v_proj",
+        }
+        for name, value in overrides.items():
+            np.testing.assert_equal(
+                getattr(descriptor, attributes.get(name, name)), value
+            )
+            np.testing.assert_equal(data["config"][name], value)
         dd = DescrptDPA4.deserialize(
             jitter_zero_arrays(data, np.random.default_rng(99))
         )
@@ -140,22 +151,12 @@ class TestDescrptDPA4:
         out2 = np.asarray(dd2.call(coord.reshape(nf, -1), atype, nlist)[0])
         np.testing.assert_array_equal(out1, out2)
 
-    @pytest.mark.parametrize("enabled", [False, True])
-    def test_training_amp_policy_survives_serialization(self, enabled: bool) -> None:
-        """Serialization preserves the configured training precision."""
-        descriptor = make_descriptor(use_amp=enabled)
-        assert descriptor.use_amp is enabled
-        restored = DescrptDPA4.deserialize(descriptor.serialize())
-        assert restored.use_amp is enabled
-
     @pytest.mark.parametrize("version", [1.2, 1.3])  # @version of the record
-    def test_records_with_the_retired_window_options_load(self, version) -> None:
-        """A record of an earlier release loads without its window options.
-
-        The options of the retired bridging window are dropped, and the record
-        computes the same function under the latest version.
-        """
-        descriptor = make_descriptor()
+    def test_records_with_the_retired_window_options_load(self, version: float) -> None:
+        """Removing null window fields preserves the geometry-dependent readout."""
+        descriptor = DescrptDPA4.deserialize(
+            jitter_zero_arrays(make_descriptor().serialize(), np.random.default_rng(88))
+        )
         plain = descriptor.serialize()
         plain["@version"] = version
         plain["config"].update(
@@ -168,71 +169,87 @@ class TestDescrptDPA4:
         coord, atype, nlist = make_inputs()
         nf = atype.shape[0]
         expected = descriptor.call(coord.reshape(nf, -1), atype, nlist)[0]
+        isolated = descriptor.call(
+            coord.reshape(nf, -1), atype, np.full_like(nlist, -1)
+        )[0]
+        assert not np.allclose(expected, isolated)
         actual = restored.call(coord.reshape(nf, -1), atype, nlist)[0]
         np.testing.assert_array_equal(actual, expected)
 
-    def test_pre_spin_versions_keep_their_own_tag(self) -> None:
-        """Version 1.0 predates the spin route and the 1.1 forward math.
-
-        Promoting it would silently switch ``deg_norm_floor`` and the radial
-        envelope, so a payload below 1.1 is left exactly as it was written.
-        """
-        data = make_descriptor().serialize()
+    def test_pre_spin_record_preserves_the_radial_convention(self) -> None:
+        """A fractional edge envelope distinguishes versions 1.0 and 1.1."""
+        data = jitter_zero_arrays(
+            make_descriptor().serialize(), np.random.default_rng(88)
+        )
+        coord = np.array([[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]])
+        atype = np.array([[0, 1]])
+        nlist = np.array([[[1], [0]]])
         data["@version"] = 1.0
-        assert DescrptDPA4.deserialize(data).version == 1.0
+        original = DescrptDPA4.deserialize(data)
+        assert original.version == 1.0
+        expected = original(coord, atype, nlist)[0]
+        restored = DescrptDPA4.deserialize(original.serialize())
+        np.testing.assert_array_equal(restored(coord, atype, nlist)[0], expected)
+        data["@version"] = 1.1
+        current = DescrptDPA4.deserialize(data)
+        assert not np.allclose(current(coord, atype, nlist)[0], expected)
 
-    def test_value_errors(self) -> None:
-        with pytest.raises(ValueError):  # kmax must be <= lmax
-            make_descriptor(kmax=4, lmax=3)
-        with pytest.raises(ValueError):  # m_schedule entries must be <= l_schedule
-            make_descriptor(l_schedule=[2, 2], m_schedule=[3, 1])
-        with pytest.raises(ValueError):  # a rising l_schedule needs no attn res
-            make_descriptor(l_schedule=[2, 3], full_attn_res="independent")
-        with pytest.raises(ValueError):  # sandwich_norm must have length 4
-            make_descriptor(sandwich_norm=[True, False])
-        with pytest.raises(ValueError):  # env_exp must have length 2
-            make_descriptor(env_exp=[7])
-        for floor in (0.0, -1.0, float("inf"), float("nan")):
-            with pytest.raises(ValueError, match="density_floor"):  # positive, finite
-                make_descriptor(density_floor=floor)
-        with pytest.raises(ValueError, match="mixing_layers"):  # one entry per block
-            make_descriptor(mixing_layers=[1, 2, 3])
-        with pytest.raises(ValueError, match="readout_kmax"):  # non-negative
-            make_descriptor(readout_kmax=-1)
-        with pytest.raises(ValueError):  # attn res mode token
-            make_descriptor(full_attn_res="depth")
-        with pytest.raises(ValueError):  # wrong class tag
-            DescrptDPA4.deserialize({"@class": "NotDescriptor", "type": "SeZM"})
-        with pytest.raises(ValueError):  # wrong type tag
-            DescrptDPA4.deserialize({"@class": "Descriptor", "type": "se_e2_a"})
+    @pytest.mark.parametrize(
+        ("options", "field"),
+        [
+            ({"n_blocks": -1}, "n_blocks"),
+            ({"kmax": 4, "lmax": 3}, "kmax"),
+            ({"l_schedule": [2, 2], "m_schedule": [3, 1]}, "m_schedule"),
+            ({"l_schedule": [2, 3], "full_attn_res": "independent"}, "l_schedule"),
+            ({"sandwich_norm": [True, False]}, "sandwich_norm"),
+            ({"env_exp": [7]}, "env_exp"),
+            ({"mixing_layers": [1, 2, 3]}, "mixing_layers"),
+            ({"readout_kmax": -1}, "readout_kmax"),
+            ({"full_attn_res": "depth"}, "full_attn_res"),
+            *[
+                ({"density_floor": floor}, "density_floor")
+                for floor in (0.0, -1.0, np.inf, np.nan)
+            ],
+        ],
+    )
+    def test_invalid_options(self, options: dict, field: str) -> None:
+        with pytest.raises(ValueError, match=field):
+            make_descriptor(**options)
+
+    @pytest.mark.parametrize(
+        ("key", "value", "reason"),
+        [
+            ("@class", "NotDescriptor", "Invalid class"),
+            ("type", "se_e2_a", "Invalid type"),
+        ],
+    )
+    def test_invalid_record_tag(self, key: str, value: str, reason: str) -> None:
+        data = make_descriptor().serialize()
+        data[key] = value
+        with pytest.raises(ValueError, match=reason):
+            DescrptDPA4.deserialize(data)
 
     def test_dpa4_nn_does_not_import_torch(self) -> None:
         """Importing the dpmodel DPA4 modules never pulls in PyTorch."""
+        import json
         import subprocess
         import sys
 
-        code = (
-            "import sys; "
-            "import deepmd.dpmodel.descriptor.dpa4_nn.indexing, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.utils, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.norm, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.radial, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.so3, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.activation, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.wignerd, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.projection, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.grid_net, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.so2, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.attention, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.edge_cache, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.embedding, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.ffn, "
-            "deepmd.dpmodel.descriptor.dpa4_nn.block, "
-            "deepmd.dpmodel.descriptor.dpa4, "
-            "deepmd.dpmodel.fitting.dpa4_ener; "
-            "print('torch' in sys.modules)"
+        code = """
+import importlib
+import json
+import pkgutil
+import sys
+
+sys.path[:] = json.loads(sys.argv[1])
+from deepmd.dpmodel.descriptor import dpa4_nn
+for module in pkgutil.iter_modules(dpa4_nn.__path__, dpa4_nn.__name__ + "."):
+    importlib.import_module(module.name)
+import deepmd.dpmodel.descriptor.dpa4
+import deepmd.dpmodel.fitting.dpa4_ener
+assert "torch" not in sys.modules
+"""
+        subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", code, json.dumps(sys.path)],
+            check=True,
         )
-        out = subprocess.run(
-            [sys.executable, "-c", code], capture_output=True, text=True, check=True
-        )
-        assert out.stdout.strip() == "False"

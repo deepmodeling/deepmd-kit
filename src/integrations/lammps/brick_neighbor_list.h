@@ -112,9 +112,7 @@ struct BrickNeighborList : CommBrick {
                     const HostNeighborRows* list) {
     auto* brick = dynamic_cast<CommBrick*>(comm);
     if (brick == nullptr) {
-      error->all(FLERR,
-                 "DeepMD requires brick swap metadata for this neighbor list; "
-                 "use comm_style brick");
+      error->all(FLERR, "For this DeePMD calculation, use comm_style brick.");
     }
 #ifdef LMP_KOKKOS
     if (auto* kokkos = dynamic_cast<CommKokkos*>(brick)) {

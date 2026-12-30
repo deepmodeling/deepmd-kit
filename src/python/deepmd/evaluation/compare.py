@@ -5,22 +5,24 @@ from __future__ import (
     annotations,
 )
 
-from functools import (
-    partial,
+import logging
+from contextlib import (
+    nullcontext,
 )
 from typing import (
     TYPE_CHECKING,
     Any,
 )
 
-from deepmd.dpmodel.output_def import (
-    readout_names,
+from deepmd.evaluation.dataset import (
+    DatasetEvaluation,
+    EvaluationMetric,
+    SourceEvaluation,
 )
 from deepmd.evaluation.energy import (
     EnergyTester,
 )
 from deepmd.evaluation.inputs import (
-    evaluate_batch,
     model_conditions,
 )
 from deepmd.evaluation.property import (
@@ -35,12 +37,40 @@ from deepmd.evaluation.tensor import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Iterable,
+    )
+    from os import (
+        PathLike,
+    )
+
+    import torch
+
+    from deepmd.config.branches import (
+        CheckpointHead,
+    )
     from deepmd.evaluation.dataset import (
+        DetailFiles,
+        EvaluationSource,
         ModelTester,
     )
     from deepmd.infer import (
         DeepEval,
     )
+    from deepmd.infer.session import (
+        ModelInput,
+    )
+
+__all__ = [
+    "DatasetEvaluation",
+    "EvaluationMetric",
+    "SourceEvaluation",
+    "build_tester",
+    "evaluate_dataset",
+]
+
+
+log = logging.getLogger(__name__)
 
 
 def build_tester(
@@ -56,29 +86,34 @@ def build_tester(
     if symm_virial and kind != "ener":
         raise ValueError("--symm-virial requires an energy or spin-energy model")
 
-    conditions = model_conditions(model)
     inputs: dict[str, Any] = {
-        "predict": partial(evaluate_batch, model.predict, conditions=conditions),
-        "conditions": conditions,
+        "predict": model.predict,
+        "conditions": model_conditions(model),
         "atomic": atomic,
+        "model": model.model_path,
+        "head": model.head,
+        "uniform_charge_spin": model.requires_uniform_charge_spin,
+        "output_kind": kind,
     }
     if kind == "ener":
         return EnergyTester(
             **inputs,
+            readout="energy",
             has_spin=model.has_spin,
             has_hessian=model.has_hessian,
-            supports_hessian=model.supports_hessian,
+            available_outputs=model.available_outputs,
             symm_virial=symm_virial,
         )
     if kind == "density":
-        return DensityTester(**inputs)
+        return DensityTester(**inputs, readout="density")
     if kind == "population":
-        return PopulationTester(**inputs)
+        return PopulationTester(**inputs, readout="population")
 
-    field = model.output_def.def_outp.readout()
-    if field is None:
+    readout = model.output_def.readout(kind)
+    if readout is None:
         raise ValueError(f"Expected a reduced output for {kind!r}.")
-    site, frame = readout_names(field.name, kind)
+    field, site, frame = readout
+    inputs["readout"] = field.name
     if kind in ("dipole", "polar"):
         tensor = DipoleTester if kind == "dipole" else PolarTester
         return tensor(
@@ -87,8 +122,85 @@ def build_tester(
             output=site if atomic else frame,
             ndof=field.size,
             selected_types=model.get_sel_type() or None,
+            available_outputs=model.available_outputs,
         )
     if kind in ("dos", "property"):
         vector = DosTester if kind == "dos" else PropertyTester
         return vector(**inputs, label=frame, atomic_label=site, width=field.size)
     raise ValueError(f"Testing is not supported for output kind {kind!r}.")
+
+
+def evaluate_dataset(
+    model: DeepEval | ModelInput,
+    systems: EvaluationSource | Iterable[EvaluationSource],
+    *,
+    head: CheckpointHead = None,
+    atomic: bool = False,
+    symm_virial: bool = False,
+    shuffle_test: bool = False,
+    numb_test: int = 0,
+    detail_file: str | PathLike[str] | DetailFiles | None = None,
+    device: str | torch.device | None = None,
+) -> DatasetEvaluation:
+    """Evaluate one selected model head across one or more labeled sources.
+
+    Parameters
+    ----------
+    model : DeepEval or ModelInput
+        An open evaluator, model path, live model or serialized model record.
+    systems : str, PathLike, TestSystem or iterable thereof
+        One or more NumPy, HDF5, LMDB or open test data sources. Open
+        readers retain their selected frame order and element indices.
+        Pass a path to shuffle frames or remap elements.
+    head : CheckpointHead, optional
+        Checkpoint task name, alias or ``0`` when loading a model path.
+    atomic : bool, default: False
+        Evaluate per-atom labels when supported by the selected head.
+    symm_virial : bool, default: False
+        Compare the symmetric parts of virial and stress tensors.
+    shuffle_test : bool, default: False
+        Shuffle frames before applying ``numb_test``.
+    numb_test : int, default: 0
+        Maximum frames per system, or per atom count in an LMDB dataset.
+        Zero evaluates all frames.
+    detail_file : str, PathLike or DetailFiles, optional
+        Prefix for reference/prediction details, optionally accompanied by
+        other files that the evaluation must preserve.
+    device : str or torch.device, optional
+        Execution device when loading a PyTorch model.
+
+    Returns
+    -------
+    DatasetEvaluation
+        Pooled and per-source metrics with effective denominators, display
+        units and the selected head identity.
+
+    Raises
+    ------
+    ValueError
+        If ``head`` or ``device`` is provided alongside an already open
+        :class:`~deepmd.infer.DeepEval`.
+    """
+    from deepmd.infer import (
+        DeepEval,
+    )
+
+    if isinstance(model, DeepEval):
+        if head is not None or device is not None:
+            raise ValueError(
+                "Specify head and device when loading a model, not on an open DeepEval."
+            )
+        context = nullcontext(model)
+    else:
+        context = DeepEval(model, head=head, device=device)
+    with context as evaluator:
+        tester = build_tester(evaluator, atomic=atomic, symm_virial=symm_virial)
+        if symm_virial:
+            log.info("Comparing the symmetric parts of the virial and stress tensors.")
+        return tester.evaluate(
+            systems,
+            type_map=evaluator.get_type_map(),
+            shuffle_test=shuffle_test,
+            numb_test=numb_test,
+            detail_file=detail_file,
+        )

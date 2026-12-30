@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Loss functions and their target weights."""
 
+from copy import (
+    deepcopy,
+)
 from typing import (
     Any,
 )
@@ -12,6 +15,9 @@ from dargs import (
 
 from deepmd.config.loss import (
     HVPConfig,
+    check_huber_delta,
+    check_loss_weight,
+    check_relative_f,
     check_smooth_l1_beta,
 )
 
@@ -33,11 +39,12 @@ def _weights(
             float if key == "gf" else [float, int],
             optional=True,
             default=value,
+            extra_check=check_loss_weight,
             doc=f"Nonnegative weight of the {quantity} error {point}.",
         )
         for stage, value, point in (
-            ("start", start, "at the initial learning rate"),
-            ("limit", limit, "as the learning rate approaches zero"),
+            ("start", start, "at ``learning_rate.start_lr``"),
+            ("limit", limit, "at zero learning rate"),
         )
     ]
 
@@ -82,9 +89,10 @@ def _residual_options() -> list[Argument]:
             "relative_f",
             [float, None],
             optional=True,
+            extra_check=check_relative_f,
             doc=(
                 "Divide each atom's Cartesian force residual by the norm of "
-                "its force label plus this shift, in eV/Å."
+                "its force label plus this positive shift, in eV/Å."
             ),
         ),
         Argument(
@@ -124,7 +132,12 @@ def _intensive_energy_virial() -> Argument:
     )
 
 
-@loss_args_plugin.register("ener", alias=["ener_hess"])
+@loss_args_plugin.register(
+    "ener",
+    alias=["ener_hess"],
+    doc="Fit energies, Cartesian forces and optional virials or derivatives. "
+    "Set ``start_pref_h`` or ``limit_pref_h`` to enable Hessian supervision.",
+)
 def loss_ener() -> list[Argument]:
     return [
         *_mechanical_weights(spin=False),
@@ -147,7 +160,9 @@ def loss_ener() -> list[Argument]:
                     default=HVPConfig.method,
                     doc=(
                         "Use exact energy derivatives (`exact`) or centered force "
-                        "differences (`finite_difference`)."
+                        "differences (`finite_difference`). Finite differences "
+                        "require deterministic forces. Disable dropout and set "
+                        "``moe.mat_prob`` to zero for element-specific experts."
                     ),
                 ),
                 Argument(
@@ -210,18 +225,22 @@ def loss_ener() -> list[Argument]:
             [float, list[float]],
             optional=True,
             default=0.01,
-            doc="Huber threshold, shared or listed in energy, force and virial order.",
+            doc="Positive Huber threshold, shared or listed in energy, force and virial order.",
         ),
         _intensive_energy_virial(),
     ]
 
 
-@loss_args_plugin.register("grid_density")
+@loss_args_plugin.register("grid_density", doc="Fit electron densities at grid points.")
 def loss_grid_density() -> list[Argument]:
     return _weights("d", "electron density at query points", 1.0, 1.0)
 
 
-@loss_args_plugin.register("ener_spin")
+@loss_args_plugin.register(
+    "ener_spin",
+    doc="Fit spin-dependent energies and forces. The training input enables "
+    "energy, Cartesian force and magnetic force errors by default.",
+)
 def loss_ener_spin() -> list[Argument]:
     return [
         *_mechanical_weights(spin=True),
@@ -232,7 +251,13 @@ def loss_ener_spin() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register("dos")
+@loss_args_plugin.register(
+    "dos",
+    doc="Fit the density of states. Total spectra and their cumulative values "
+    "use ``dos`` labels. Site-projected spectra and their cumulative values use "
+    "``atom_dos``. The training input enables only the site-projected spectrum "
+    "by default.",
+)
 def loss_dos() -> list[Argument]:
     return [
         *_weights("dos", "density of states (`dos`)"),
@@ -242,7 +267,9 @@ def loss_dos() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register("population")
+@loss_args_plugin.register(
+    "population", doc="Fit atomic electron populations, spins and their totals."
+)
 def loss_population() -> list[Argument]:
     """Return the argument list for the population loss function."""
     targets = {
@@ -291,10 +318,23 @@ def _smooth_l1_beta(terms: str) -> Argument:
     )
 
 
-@loss_args_plugin.register("property")
+@loss_args_plugin.register(
+    "property",
+    doc="Fit invariant properties. For extensive properties, first divide "
+    "predictions and labels by the atom count. For ``mape``, both the objective "
+    "and the metric use the mean absolute value of "
+    "``(prediction - label) / (label + 0.001)``.",
+)
 def loss_property() -> list[Argument]:
-    doc_loss_func = "The loss function to minimize, such as 'mae','smooth_mae'."
-    doc_metric = "The metric for display. This list can include 'smooth_mae', 'mae', 'mse' and 'rmse'."
+    choices = "``smooth_mae``, ``mae``, ``mse``, ``rmse`` and ``mape``"
+    doc_loss_func = (
+        f"Choose one objective from {choices}. Except for ``mape``, the objective "
+        "uses residuals in label units after any per-atom reduction."
+    )
+    doc_metric = (
+        f"Choose one or more metrics from {choices}. Reported metrics use "
+        "residuals without standard deviation scaling."
+    )
     return [
         Argument(
             "loss_func",
@@ -314,26 +354,28 @@ def loss_property() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register("tensor")
+@loss_args_plugin.register(
+    "tensor",
+    doc="Fit dipoles or polarizabilities. Set both ``pref`` and ``pref_atomic``. "
+    "At least one weight must be positive.",
+)
 def loss_tensor() -> list[Argument]:
     doc_global_weight = (
         "Nonnegative weight for the global `dipole.npy` or `polarizability.npy` labels."
     )
     doc_local_weight = (
         "Nonnegative weight for the per-atom `atomic_dipole.npy` or "
-        "`atomic_polarizability.npy` labels. Set at least one of `pref` "
-        "and `pref_atomic` to a positive value."
+        "`atomic_polarizability.npy` labels."
     )
-    doc_enable_atomic_weight = "Weight the per-atom loss using `atomic_weight.npy`."
+    doc_enable_atomic_weight = "Weight per-atom errors with ``atomic_weight.npy``. Missing weights default to one."
     return [
         Argument(
-            "pref", [float, int], optional=False, default=None, doc=doc_global_weight
+            "pref", [float, int], extra_check=check_loss_weight, doc=doc_global_weight
         ),
         Argument(
             "pref_atomic",
             [float, int],
-            optional=False,
-            default=None,
+            extra_check=check_loss_weight,
             doc=doc_local_weight,
         ),
         Argument(
@@ -346,14 +388,23 @@ def loss_tensor() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register("unimol")
+@loss_args_plugin.register(
+    "unimol",
+    doc="Predict element identities, coordinates and pair distances from "
+    "partially masked structures.",
+)
 def loss_unimol() -> list[Argument]:
     doc_masked_token_loss = "Weight of the element-prediction term."
     doc_masked_coord_loss = "Weight of the coordinate-denoising term."
     doc_masked_dist_loss = "Weight of the distance-prediction term."
     doc_x_norm_loss = "Weight of the node-norm regularizer."
     doc_delta_pair_repr_norm_loss = "Weight of the pair-delta-norm regularizer."
-    doc_mask_prob = "Expected fraction of atoms selected for corruption."
+    doc_mask_prob = (
+        "Select this fraction of atoms on average as prediction targets. Use "
+        "a value strictly between 0 and 1. Among selected atoms, "
+        "``leave_unmasked_prob`` and ``random_token_prob`` must sum to at most 1. "
+        "The remaining fraction receives ``[MASK]``."
+    )
     doc_leave_unmasked_prob = (
         "Fraction of the selected atoms left with their true element, still predicted."
     )
@@ -361,7 +412,13 @@ def loss_unimol() -> list[Argument]:
     doc_noise_type = (
         "Coordinate noise distribution: 'uniform', 'normal', 'trunc_normal' or 'none'."
     )
-    doc_noise = "Scale of the coordinate noise, in the units of the coordinates."
+    doc_noise = (
+        "Use the same units as the coordinates. For each Cartesian component, "
+        "this sets the half-width of the uniform distribution or the standard "
+        "deviation of the normal distribution. With ``trunc_normal``, displacements "
+        "are clipped to ±2 standard deviations. Only masked or randomly "
+        "replaced atoms receive noise."
+    )
     doc_data_seed = (
         "Seed for masking and coordinate noise. The same seed and sampling order "
         "reproduce each frame visit independently of the number of decoder workers."
@@ -370,6 +427,7 @@ def loss_unimol() -> list[Argument]:
         Argument(
             "masked_token_loss",
             [float, int],
+            extra_check=check_loss_weight,
             optional=True,
             default=1.0,
             doc=doc_masked_token_loss,
@@ -377,6 +435,7 @@ def loss_unimol() -> list[Argument]:
         Argument(
             "masked_coord_loss",
             [float, int],
+            extra_check=check_loss_weight,
             optional=True,
             default=5.0,
             doc=doc_masked_coord_loss,
@@ -384,6 +443,7 @@ def loss_unimol() -> list[Argument]:
         Argument(
             "masked_dist_loss",
             [float, int],
+            extra_check=check_loss_weight,
             optional=True,
             default=10.0,
             doc=doc_masked_dist_loss,
@@ -391,6 +451,7 @@ def loss_unimol() -> list[Argument]:
         Argument(
             "x_norm_loss",
             [float, int],
+            extra_check=check_loss_weight,
             optional=True,
             default=0.01,
             doc=doc_x_norm_loss,
@@ -398,6 +459,7 @@ def loss_unimol() -> list[Argument]:
         Argument(
             "delta_pair_repr_norm_loss",
             [float, int],
+            extra_check=check_loss_weight,
             optional=True,
             default=0.01,
             doc=doc_delta_pair_repr_norm_loss,
@@ -434,15 +496,11 @@ def loss_unimol() -> list[Argument]:
 
 def loss_variant_type_args() -> Variant:
     doc_loss = (
-        "Select the objective for the fitted quantity. Each term's weight is "
-        "interpolated from its start and limit values in proportion to the "
-        "learning rate. Set both weights to zero to omit the term. "
-        "Energy defaults to `ener`, "
-        "including the alias `ener_hess`. Use `start_pref_h` and `limit_pref_h` for "
-        "Hessian supervision. Dipoles and polarizabilities use `tensor`. "
-        "Use `property` for an invariant property head. "
-        "The `grid_density` objective compares electron densities on a grid. "
-        "Use `population` for per-atom electron populations."
+        "Select the objective for the fitted quantity. Terms with ``start_pref_*`` "
+        "and ``limit_pref_*`` weights vary linearly with the learning rate. During "
+        "warmup from zero to ``learning_rate.start_lr``, each weight moves from "
+        "its limit value to its start value. Set both endpoints to zero to omit "
+        "such a term."
     )
 
     return ComponentVariant(
@@ -452,8 +510,34 @@ def loss_variant_type_args() -> Variant:
     )
 
 
-def loss_args() -> Argument:
-    doc_loss = "Training objective and target weights."
-    return Argument(
-        "loss", dict, [], [loss_variant_type_args()], optional=True, doc=doc_loss
+def loss_args(*, multi_task: bool = False) -> Argument:
+    """Declare and check each task's objective, including conditional options."""
+
+    def check_loss(data: dict[str, Any]) -> bool:
+        for options in data.values() if multi_task else (data,):
+            if options.get("use_huber") and "huber_delta" in options:
+                check_huber_delta(options["huber_delta"])
+        return True
+
+    doc_loss = (
+        "Loss definitions keyed by task name. Omit to use the default ``ener`` "
+        "loss for every task. When specified, every task must appear."
+        if multi_task
+        else "Training objective and target weights. Omit to use the default ``ener`` loss."
     )
+    return Argument(
+        "loss_dict" if multi_task else "loss",
+        dict,
+        [],
+        [loss_variant_type_args()],
+        repeat=multi_task,
+        fold_subdoc=multi_task,
+        optional=True,
+        extra_check=check_loss,
+        doc=doc_loss,
+    )
+
+
+def default_loss_config() -> dict[str, Any]:
+    """Return an independent normalized configuration for the default ``ener`` loss."""
+    return deepcopy(loss_args().normalize_value({}))

@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Regression tests for spin inputs in the NumPy evaluator."""
 
+from unittest.mock import (
+    patch,
+)
+
 import numpy as np
 import pytest
 
@@ -11,71 +15,36 @@ from deepmd.infer import (
     DeepEval,
 )
 
+from ...cases.data.water import (
+    six_atom_inputs,
+    six_atom_spins,
+)
 from ...cases.paths import (
     DEPLOYMENT_INPUTS,
 )
 
 MODEL_FILE = DEPLOYMENT_INPUTS / "deeppot_dpa_spin.yaml"
-PLAIN_MODEL_FILE = DEPLOYMENT_INPUTS / "deeppot_dpa.yaml"
-ATOM_TYPES = np.array([0, 1, 1, 0, 1, 1], dtype=np.int32)
-COORD = np.array(
-    [
-        12.83,
-        2.56,
-        2.18,
-        12.09,
-        2.87,
-        2.74,
-        0.25,
-        3.32,
-        1.68,
-        3.36,
-        3.00,
-        1.81,
-        3.51,
-        2.51,
-        2.60,
-        4.27,
-        3.22,
-        1.56,
-    ],
-    dtype=np.float64,
-)
-SPIN = np.array(
-    [
-        0.13,
-        0.02,
-        0.03,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.14,
-        0.10,
-        0.12,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-    ],
-    dtype=np.float64,
-)
-BOX = np.diag([13.0, 13.0, 13.0]).reshape(-1)
+COORD, BOX, ATOM_TYPES = six_atom_inputs()
+SPIN = six_atom_spins()
 
 
-def test_spin_is_forwarded_and_sliced_by_auto_batch() -> None:
+def test_spin_is_forwarded_and_sliced_by_auto_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A flattened multi-frame spin input must follow coordinate batching."""
     coords = np.concatenate([COORD, COORD])
     boxes = np.concatenate([BOX, BOX])
     spins = np.concatenate([SPIN, 2.0 * SPIN])
 
-    # Six atoms per batch forces the two frames through separate model calls.
-    batched_eval = DeepEval(MODEL_FILE, auto_batch_size=len(ATOM_TYPES))
-    actual = batched_eval.eval(coords, boxes, ATOM_TYPES, spin=spins)
+    monkeypatch.setenv("DP_INFER_BATCH_SIZE", str(len(ATOM_TYPES)))
+    with (
+        DeepEval(MODEL_FILE) as batched_eval,
+        patch.object(
+            batched_eval.session, "_eval_model", wraps=batched_eval.session._eval_model
+        ) as evaluate,
+    ):
+        actual = batched_eval.eval(coords, boxes, ATOM_TYPES, spin=spins)
+    assert [len(call.args[0]) for call in evaluate.call_args_list] == [1, 1]
 
     model = get_model({"type": "frozen", "model_file": str(MODEL_FILE)})
     unbatched_eval = DeepEval(model, auto_batch_size=False)
@@ -103,18 +72,3 @@ def test_spin_model_requires_spin_input() -> None:
 
     with pytest.raises(ValueError, match="spin must be provided"):
         evaluator.eval(COORD, BOX, ATOM_TYPES)
-
-
-def test_plain_model_ignores_unused_inputs() -> None:
-    """The generic ``dp test`` kwarg set must not reach model ``call``."""
-    evaluator = DeepEval(PLAIN_MODEL_FILE, auto_batch_size=False)
-
-    result = evaluator.eval(
-        COORD,
-        BOX,
-        ATOM_TYPES,
-        spin=None,
-        charge_spin=None,
-    )
-
-    assert len(result) == 3

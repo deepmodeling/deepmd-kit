@@ -2,19 +2,27 @@
 // DeepSpin inference for virtual-atom and native-spin models.
 #include <gtest/gtest.h>
 
+#ifdef USE_MPI
+#include <mpi.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <type_traits>
 #include <vector>
 
 #include "DeepSpin.h"
-#include "expected_ref.h"
+#include "deeppot_multiframe_test_common.h"
 #include "model_test_utils.h"
-#include "neighbor_list.h"
+#include "spin_reference.h"
 
 namespace {
+using namespace deepmd_test;
+
 enum class SpinModel { Virtual, Native, NativeZbl };
 
 template <class T>
@@ -35,237 +43,184 @@ void check_zbl_response(const std::vector<T>& force,
   EXPECT_GT(max_magnetic, 1e-6);
 }
 
-template <class T>
-void check_spin(deepmd::DeepSpin& dp,
-                const deepmd_test::ExpectedRef& file,
-                SpinModel model,
-                bool periodic) {
-  const bool native = model != SpinModel::Virtual;
-  const bool zbl = model == SpinModel::NativeZbl;
-  const std::string section = periodic ? "pbc" : "nopbc";
-  SCOPED_TRACE(section);
-  SCOPED_TRACE((std::is_same<T, float>::value ? "float" : "double"));
+template <typename T>
+void check_periodic_images(deepmd::DeepSpin& dp,
+                           const SpinFrame<T>& frame,
+                           const SpinOutput<T>& first,
+                           bool native) {
+  using multiframe::join;
+  const auto& [coord, spin, box, types] = frame;
+  auto second = coord;
+  auto moments = spin;
+  auto cell = box;
+  second[0] = native ? 1.25 : 12.75;
+  second[1] = 2.5;
+  moments[0] += 0.03;
+  cell[3] = 1.5;
+  SpinOutput<T> other;
+  dp.compute(other.energy, other.force, other.magnetic, other.virial,
+             other.sites, other.tensors, second, moments, types, cell);
 
-  std::vector<T> coord, spin, box;
-  std::vector<int> types;
-  if (native) {
-    coord = {1.0, 1.0, 1.0, 3.2, 1.4, 1.1, 1.3, 1.8, 1.0,
-             0.4, 1.2, 1.6, 3.6, 2.0, 1.3, 3.4, 0.7, 1.7};
-    if (zbl) {
-      // A 0.9 A Ni-Ni pair activates both the analytical and spin terms.
-      coord[3] = 1.9;
-      coord[4] = coord[5] = 1.0;
-    }
-    spin = {0.11, 0.05,  -0.02, -0.07, 0.09, 0.03,  0.02,  -0.06, 0.08,
-            0.01, -0.01, 0.02,  -0.02, 0.03, -0.01, 0.015, 0.02,  -0.03};
-    types = {0, 0, 0, 1, 1, 1};
-    box = {6., 0., 0., 0., 6., 0., 0., 0., 6.};
-  } else {
-    coord = {12.83, 2.56, 2.18, 12.09, 2.87, 2.74, 0.25, 3.32, 1.68,
-             3.36,  3.00, 1.81, 3.51,  2.51, 2.60, 4.27, 3.22, 1.56};
-    spin = {0.13, 0.02, 0.03, 0., 0., 0., 0., 0., 0.,
-            0.14, 0.10, 0.12, 0., 0., 0., 0., 0., 0.};
-    types = {0, 1, 1, 0, 1, 1};
-    box = {13., 0., 0., 0., 13., 0., 0., 0., 13.};
+  // An image translation and a change of basis handedness leave the
+  // periodic system invariant, including in a tilted cell.
+  for (int d = 0; d < 3; ++d) {
+    second[d] -= 2 * cell[3 + d];
   }
-  if (!periodic) {
-    box.clear();
-  }
+  std::swap_ranges(cell.begin(), cell.begin() + 3, cell.begin() + 3);
+  std::vector<double> energies;
+  std::vector<T> f, fm, v, e, av;
+  dp.compute(energies, f, fm, v, e, av, join(coord, second),
+             join(spin, moments), types, join(box, cell));
+  ASSERT_EQ(energies.size(), 2u);
+  EXPECT_NEAR(energies[0], first.energy, epsilon<T>);
+  EXPECT_NEAR(energies[1], other.energy, epsilon<T>);
+  compare_field("force", f, join(first.force, other.force), {epsilon<T>});
+  compare_field("magnetic force", fm, join(first.magnetic, other.magnetic),
+                {epsilon<T>});
+  compare_field("virial", v, join(first.virial, other.virial), {epsilon<T>});
+  compare_field("atomic energy", e, join(first.sites, other.sites),
+                {epsilon<T>});
+  compare_field("atomic virial", av, join(first.tensors, other.tensors),
+                {epsilon<T>});
+}
 
-  const auto sites = file.get<T>(section, "expected_e");
-  const auto forces = file.get<T>(section, "expected_f");
-  const auto magnetic = file.get<T>(section, "expected_fm");
-  const auto virial = file.get<T>(section, "expected_tot_v");
-  const auto tensors = file.get<T>(section, "expected_atom_v");
-  ASSERT_EQ(sites.size(), types.size());
-  ASSERT_EQ(forces.size(), coord.size());
-  ASSERT_EQ(magnetic.size(), spin.size());
-  ASSERT_EQ(virial.size(), 9u);
-  ASSERT_EQ(tensors.size(), types.size() * 9);
-  const double total = std::accumulate(sites.begin(), sites.end(), 0.0);
-  // A single float ULP of the ZBL force at this distance exceeds 1e-4.
-  const auto tolerance = [zbl](double expected) {
-    if (std::is_same<T, double>::value) {
-      return 1e-10;
-    }
-    return zbl ? 1e-4 + 5e-7 * std::abs(expected) : 1e-4;
-  };
-  const auto compare = [&](const std::vector<T>& actual,
-                           const std::vector<T>& expected) {
-    ASSERT_EQ(actual.size(), expected.size());
-    for (std::size_t i = 0; i < actual.size(); ++i) {
-      EXPECT_LT(std::abs(actual[i] - expected[i]), tolerance(expected[i]))
-          << "index " << i;
-    }
-  };
+// Reuse the external-list outputs after dropping the first atom. The
+// standalone calculation on the retained cluster supplies every live row.
+template <typename T>
+void check_filtered_spin_rows(deepmd::DeepSpin& dp,
+                              SpinFrame<T> frame,
+                              const deepmd::InputNlist& list,
+                              SpinOutput<T>& output) {
+  auto& [coord, spin, box, types] = frame;
+  types.front() = -1;
+  dp.compute(output.energy, output.force, output.magnetic, output.virial,
+             output.sites, output.tensors, coord, spin, types, box, 0, list, 1);
+  SpinOutput<T> live;
+  dp.compute(live.energy, live.force, live.magnetic, live.virial, live.sites,
+             live.tensors, std::vector<T>(coord.begin() + 3, coord.end()),
+             std::vector<T>(spin.begin() + 3, spin.end()),
+             std::vector<int>(types.begin() + 1, types.end()), box);
+  check_filtered_totals(output.energy, output.virial, live.energy, live.virial);
+  check_removed_atom(output.force, live.force, 3);
+  check_removed_atom(output.magnetic, live.magnetic, 3);
+  check_removed_atom(output.sites, live.sites, 1);
+  check_removed_atom(output.tensors, live.tensors, 9);
+}
 
-  const auto check = [&](double energy, const std::vector<T>& f,
-                         const std::vector<T>& fm, const std::vector<T>& v) {
-    EXPECT_LT(std::abs(energy - total), tolerance(total));
-    compare(f, forces);
-    compare(fm, magnetic);
-    compare(v, virial);
-  };
+template <typename T>
+void check_virtual_padding(deepmd::DeepSpin& dp,
+                           SpinFrame<T> frame,
+                           SpinOutput<T> live) {
+  // A distinct moment in the vacant slot must not replace that of the
+  // following magnetic atom when the real rows are compacted.
+  auto& [xyz, spin, box, types] = frame;
+  xyz.insert(xyz.begin() + 9, {8.1, 7.2, 6.3});
+  spin.insert(spin.begin() + 9, {0.91, -0.73, 0.57});
+  types.insert(types.begin() + 3, -1);
+  NeighborRows rows(full_neighbors(types.size()));
+  rows.jlist[3].clear();
+  for (auto& row : rows.jlist) {
+    row.erase(std::remove(row.begin(), row.end(), 3), row.end());
+  }
+  auto list = rows.view();
+  SpinOutput<T> padded;
+  dp.compute(padded.energy, padded.force, padded.magnetic, padded.virial, xyz,
+             spin, types, box, 0, list, 0);
+  live.force.insert(live.force.begin() + 9, 3, 0);
+  live.magnetic.insert(live.magnetic.begin() + 9, 3, 0);
+  constexpr double tol = std::is_same_v<T, double> ? 1e-10 : 1e-5;
+  ASSERT_NO_FATAL_FAILURE(padded.check(live, {tol}));
+  for (int i = 9; i < 12; ++i) {
+    EXPECT_EQ(padded.force[i], 0);
+    EXPECT_EQ(padded.magnetic[i], 0);
+  }
+}
 
-  {
-    SCOPED_TRACE("standalone");
-    double energy;
-    std::vector<T> f, fm, v;
-    dp.compute(energy, f, fm, v, coord, spin, types, box);
-    ASSERT_NO_FATAL_FAILURE(check(energy, f, fm, v));
-    if (zbl && periodic) {
-      check_zbl_response(f, fm, types);
-    }
-  }
-  {
-    SCOPED_TRACE("standalone atomic");
-    double energy;
-    std::vector<T> f, fm, v, e, av;
-    dp.compute(energy, f, fm, v, e, av, coord, spin, types, box);
-    check(energy, f, fm, v);
-    compare(e, sites);
-    compare(av, tensors);
-
-    if (periodic && !zbl) {
-      SCOPED_TRACE("two cells with distinct spins and equivalent images");
-      auto second = coord;
-      auto moments = spin;
-      auto cell = box;
-      second[0] = native ? 1.25 : 12.75;
-      second[1] = 2.5;
-      moments[0] += 0.03;
-      cell[3] = 1.5;
-      double other;
-      std::vector<T> f2, fm2, v2, e2, av2;
-      dp.compute(other, f2, fm2, v2, e2, av2, second, moments, types, cell);
-
-      // An image translation and a change of basis handedness leave the
-      // periodic system invariant, including in a tilted cell.
-      for (int d = 0; d < 3; ++d) {
-        second[d] -= 2 * cell[3 + d];
-      }
-      std::swap_ranges(cell.begin(), cell.begin() + 3, cell.begin() + 3);
-      const auto join = [](std::vector<T> a, const std::vector<T>& b) {
-        a.insert(a.end(), b.begin(), b.end());
-        return a;
-      };
-      std::vector<double> energies;
-      std::vector<T> bf, bfm, bv, be, bav;
-      dp.compute(energies, bf, bfm, bv, be, bav, join(coord, second),
-                 join(spin, moments), types, join(box, cell));
-      ASSERT_EQ(energies.size(), 2u);
-      EXPECT_NEAR(energies[0], energy, tolerance(energy));
-      EXPECT_NEAR(energies[1], other, tolerance(other));
-      compare(bf, join(f, f2));
-      compare(bfm, join(fm, fm2));
-      compare(bv, join(v, v2));
-      compare(be, join(e, e2));
-      compare(bav, join(av, av2));
-    }
-  }
-
-  // The external list represents a cluster without periodic images.
-  if (periodic) {
-    return;
-  }
-  std::vector<std::vector<int>> rows = {{1, 2, 3, 4, 5}, {0, 2, 3, 4, 5},
-                                        {0, 1, 3, 4, 5}, {0, 1, 2, 4, 5},
-                                        {0, 1, 2, 3, 5}, {0, 1, 2, 3, 4}};
-  std::vector<int> ilist(types.size()), counts(types.size());
-  std::vector<int*> neighbors(types.size());
-  deepmd::InputNlist list(types.size(), ilist.data(), counts.data(),
-                          neighbors.data());
-  convert_nlist(list, rows);
-  {
-    SCOPED_TRACE("external list");
-    double energy;
-    std::vector<T> f, fm, v;
-    dp.compute(energy, f, fm, v, coord, spin, types, box, 0, list, 0);
-    check(energy, f, fm, v);
-    if (!native) {
-      // A null atom between two active sites exercises spin compaction. Its
-      // distinct spin cannot replace that of the next magnetic atom.
-      auto xyz = coord;
-      auto moments = spin;
-      auto padded_types = types;
-      xyz.insert(xyz.begin() + 9, {8.1, 7.2, 6.3});
-      moments.insert(moments.begin() + 9, {0.91, -0.73, 0.57});
-      padded_types.insert(padded_types.begin() + 3, -1);
-      std::vector<std::vector<int>> padded_rows = {
-          {1, 2, 4, 5, 6}, {0, 2, 4, 5, 6}, {0, 1, 4, 5, 6}, {},
-          {0, 1, 2, 5, 6}, {0, 1, 2, 4, 6}, {0, 1, 2, 4, 5}};
-      int centers[7], sizes[7];
-      int* first[7];
-      deepmd::InputNlist padded(7, centers, sizes, first);
-      convert_nlist(padded, padded_rows);
-      double padded_energy;
-      std::vector<T> pf, pm, pv;
-      dp.compute(padded_energy, pf, pm, pv, xyz, moments, padded_types, box, 0,
-                 padded, 0);
-      f.insert(f.begin() + 9, 3, 0);
-      fm.insert(fm.begin() + 9, 3, 0);
-      const auto tol = std::is_same<T, double>::value ? 1e-10 : 1e-5;
-      EXPECT_NEAR(padded_energy, energy, tol);
-      ASSERT_EQ(pf.size(), f.size());
-      ASSERT_EQ(pm.size(), fm.size());
-      ASSERT_EQ(pv.size(), v.size());
-      for (std::size_t i = 0; i < pf.size(); ++i) {
-        EXPECT_NEAR(pf[i], f[i], tol);
-        EXPECT_NEAR(pm[i], fm[i], tol);
-      }
-      for (std::size_t i = 9; i < 12; ++i) {
-        EXPECT_EQ(pf[i], 0);
-        EXPECT_EQ(pm[i], 0);
-      }
-      for (std::size_t i = 0; i < pv.size(); ++i) {
-        EXPECT_NEAR(pv[i], v[i], tol);
-      }
-    }
-  }
-  {
-    SCOPED_TRACE("external list atomic");
-    double energy;
-    std::vector<T> f, fm, v, e, av;
-    dp.compute(energy, f, fm, v, e, av, coord, spin, types, box, 0, list, 0);
-    check(energy, f, fm, v);
-    compare(e, sites);
-    compare(av, tensors);
-    if (!zbl) {
-      check_filtered_spin_rows(dp, coord, spin, types, list, f, fm, e, av);
-    }
-  }
-  if (native) {
-    return;
-  }
-
+template <typename T>
+void check_truncation(deepmd::DeepSpin& dp,
+                      const SpinFrame<T>& frame,
+                      NeighborRows& rows,
+                      const SpinOutput<T>& ref) {
   // An unshifted self candidate must not duplicate the real-virtual
   // partner pair, even when padding precedes the physical neighbors.
-  for (std::size_t i = 0; i < rows.size(); ++i) {
-    rows[i].push_back(static_cast<int>(i));
+  for (std::size_t i = 0; i < rows.jlist.size(); ++i) {
+    rows.jlist[i].push_back(static_cast<int>(i));
   }
-  std::vector<std::vector<int>> padded;
-  _pad_shuffle_nlist(padded, rows, 50);
-  convert_nlist(list, padded);
-  double energy;
-  std::vector<T> f, fm, v;
-  dp.compute(energy, f, fm, v, coord, spin, types, box, 0, list, 0);
-  check(energy, f, fm, v);
+  pad_shuffle_nlist(rows.jlist, 50);
+  const auto evaluate = [&] {
+    auto list = rows.view();
+    SpinOutput<T> out;
+    dp.compute(out.energy, out.force, out.magnetic, out.virial, frame.coord,
+               frame.spin, frame.types, frame.box, 0, list, 0);
+    return out;
+  };
+  evaluate().check(ref);
 
-  // Truncating before sorting must have a measurable effect on this fixture.
-  for (auto& row : padded) {
+  // Truncating before sorting must change the prediction.
+  for (auto& row : rows.jlist) {
     row.resize(1);
   }
-  convert_nlist(list, padded);
-  dp.compute(energy, f, fm, v, coord, spin, types, box, 0, list, 0);
-  bool differs = std::abs(energy - total) > 1e-3;
-  for (std::size_t i = 0; i < forces.size(); ++i) {
-    differs |= std::abs(f.at(i) - forces[i]) > 1e-3;
-    differs |= std::abs(fm.at(i) - magnetic[i]) > 1e-3;
+  const auto out = evaluate();
+  bool differs = std::abs(out.energy - ref.energy) > 1e-3;
+  for (std::size_t i = 0; i < ref.force.size(); ++i) {
+    differs |= std::abs(out.force.at(i) - ref.force[i]) > 1e-3;
+    differs |= std::abs(out.magnetic.at(i) - ref.magnetic[i]) > 1e-3;
   }
-  for (std::size_t i = 0; i < virial.size(); ++i) {
-    differs |= std::abs(v.at(i) - virial[i]) > 1e-3;
+  for (std::size_t i = 0; i < ref.virial.size(); ++i) {
+    differs |= std::abs(out.virial.at(i) - ref.virial[i]) > 1e-3;
   }
   EXPECT_TRUE(differs);
+}
+
+template <typename T>
+void check_spin(deepmd::DeepSpin& dp,
+                const ExpectedRef& file,
+                SpinModel model) {
+  const bool native = model != SpinModel::Virtual;
+  const bool zbl = model == SpinModel::NativeZbl;
+  auto frame = native ? native_frame<T>(file) : virtual_frame<T>();
+  auto& [coord, spin, box, types] = frame;
+  SCOPED_TRACE((std::is_same_v<T, float> ? "float" : "double"));
+  const Tolerance tolerance = zbl ? zbl_tolerance<T> : Tolerance{epsilon<T>};
+  const auto check = [&](const SpinOutput<T>& ref, SpinOutput<T>& totals,
+                         SpinOutput<T>& atomic, const auto&... list) {
+    dp.compute(totals.energy, totals.force, totals.magnetic, totals.virial,
+               coord, spin, types, box, list...);
+    ASSERT_NO_FATAL_FAILURE(totals.check(ref, tolerance));
+    dp.compute(atomic.energy, atomic.force, atomic.magnetic, atomic.virial,
+               atomic.sites, atomic.tensors, coord, spin, types, box, list...);
+    ASSERT_NO_FATAL_FAILURE(atomic.check(ref, tolerance));
+    atomic.check_atomic(ref, tolerance);
+  };
+  {
+    SCOPED_TRACE("periodic");
+    SpinOutput<T> ref, totals, atomic;
+    ASSERT_NO_FATAL_FAILURE(
+        read_spin_reference(ref, file, "pbc", types.size()));
+    ASSERT_NO_FATAL_FAILURE(check(ref, totals, atomic));
+    if (zbl) {
+      check_zbl_response(totals.force, totals.magnetic, types);
+    } else {
+      check_periodic_images(dp, frame, atomic, native);
+    }
+  }
+  SCOPED_TRACE("isolated cluster");
+  box.clear();
+  SpinOutput<T> ref, totals, atomic;
+  ASSERT_NO_FATAL_FAILURE(
+      read_spin_reference(ref, file, "nopbc", types.size()));
+  ASSERT_NO_FATAL_FAILURE(check(ref, totals, atomic));
+  NeighborRows rows(full_neighbors(types.size()));
+  auto list = rows.view();
+  SpinOutput<T> external, external_atomic;
+  ASSERT_NO_FATAL_FAILURE(check(ref, external, external_atomic, 0, list, 0));
+  if (!zbl) {
+    check_filtered_spin_rows(dp, frame, list, external_atomic);
+  }
+  if (!native) {
+    check_virtual_padding(dp, frame, external);
+    check_truncation(dp, frame, rows, ref);
+  }
 }
 
 void check_archive(const std::string& stem, SpinModel model) {
@@ -286,10 +241,8 @@ void check_archive(const std::string& stem, SpinModel model) {
       native ? std::vector<bool>{true, false}
              : std::vector<bool>{true, false, false};
   EXPECT_EQ(dp.get_use_spin(), use_spin);
-  for (bool periodic : {true, false}) {
-    check_spin<double>(dp, file, model, periodic);
-    check_spin<float>(dp, file, model, periodic);
-  }
+  check_spin<double>(dp, file, model);
+  check_spin<float>(dp, file, model);
 }
 
 TEST(TestInferDeepSpinDpa, Inference) {
@@ -359,6 +312,56 @@ TEST(TestInferDeepSpinDpa, periodic_image_derivatives) {
 
 TEST(TestInferDeepSpinDpa4Graph, Inference) {
   check_archive("deeppot_dpa4_spin_graph", SpinModel::Native);
+}
+
+TEST(TestInferDeepSpinDpa4Graph, external_filtered_empty_entry_checks) {
+  deepmd::DeepSpin dp(DP_TEST_MODELS "/deeppot_dpa4_spin_graph.pt2");
+  const std::vector<int> types{-1};
+  const std::vector<double> coord(3, 0.0), spin(3, 0.0), box;
+  std::vector<double> energy, force, magnetic, virial;
+
+  deepmd::InputNlist local_list;
+  ASSERT_NO_THROW(dp.compute(energy, force, magnetic, virial, coord, spin,
+                             types, box, 0, local_list, 0));
+  EXPECT_EQ(energy, (std::vector<double>{0.0}));
+  EXPECT_EQ(force, (std::vector<double>(3, 0.0)));
+  EXPECT_EQ(magnetic, (std::vector<double>(3, 0.0)));
+  EXPECT_EQ(virial, (std::vector<double>(9, 0.0)));
+  EXPECT_THROW(dp.compute(energy, force, magnetic, virial, coord, spin, types,
+                          box, 0, local_list, 0, {1.0}),
+               deepmd::deepmd_exception);
+
+  // A missing communicator is invalid. A null MPI communicator exercises
+  // local validation only.
+  deepmd::InputNlist missing_world;
+  missing_world.nprocs = 2;
+  EXPECT_THROW(dp.compute(energy, force, magnetic, virial, coord, spin, types,
+                          box, 0, missing_world, 0),
+               deepmd::deepmd_exception);
+
+#ifdef USE_MPI
+  MPI_Comm world = MPI_COMM_NULL;
+#else
+  std::int64_t world = 0;
+#endif
+  deepmd::InputNlist distributed_empty;
+  distributed_empty.nprocs = 2;
+  distributed_empty.world = &world;
+  ASSERT_NO_THROW(dp.compute(energy, force, magnetic, virial, coord, spin,
+                             types, box, 0, distributed_empty, 0));
+  EXPECT_EQ(energy, (std::vector<double>{0.0}));
+  EXPECT_EQ(force, (std::vector<double>(3, 0.0)));
+  EXPECT_EQ(magnetic, (std::vector<double>(3, 0.0)));
+  EXPECT_EQ(virial, (std::vector<double>(9, 0.0)));
+
+  const std::vector<double> bad_coord{std::numeric_limits<double>::quiet_NaN(),
+                                      0.0, 0.0};
+  expect_error(
+      [&] {
+        dp.compute(energy, force, magnetic, virial, bad_coord, spin, {0}, box,
+                   0, distributed_empty, 0);
+      },
+      "Non-finite atom coordinates");
 }
 
 TEST(TestInferDeepSpinDpa4Zbl, Inference) {

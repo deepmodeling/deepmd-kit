@@ -5,13 +5,12 @@ The CUDA operator ``deepmd::dpa4_zonal_scatter`` (see
 ``cpp/ops/torch/dpa4/gpu/nv/zonal_scatter.cu``) evaluates the per-edge message of the
 initial embedding and its destination reduction in one pass::
 
-    out[n, r, c] = sum_{dst[e] = n} zonal[e, r] * radial[e, slot[r], c]
+    out[n, 0, c] = 0
+    out[n, r + 1, c] = node_scale[n] * sum_{dst[e] = n} zonal[e, r] * radial[e, slot[r], c]
 
-The reference composition writes the message as an ``(E, R, C)`` tensor before
-scattering it, which is 1.3 GB at the production shape and dominates the cost of
-a step that is otherwise two small operand reads. The fused form keeps the
-message in registers and walks the destination CSR the convolution already
-builds, so the reduction is also atomic free and bitwise reproducible.
+The fused operator keeps the (E, R, C) message in registers and follows the
+stable destination CSR order shared with the convolution. For degree l,
+the radial slot is l - 1.
 """
 
 from __future__ import (
@@ -85,7 +84,7 @@ def _backward(ctx: Any, grad_out: torch.Tensor) -> tuple:
         grad_out, zonal, radial, dst, node_scale
     )
     # ``out = scale * acc``, and the degree floor keeps ``scale`` strictly
-    # positive, so the unscaled reduction is recovered exactly by division.
+    # positive, so division recovers the unscaled reduction.
     g_scale = (grad_out * out).sum(dim=(1, 2)) / node_scale.reshape(-1)
     return g_zonal, g_radial, None, None, None, g_scale, None
 
@@ -117,9 +116,8 @@ def zonal_scatter(
         Zonal coupling with shape (E, R), ``R = (lmax + 1) ** 2 - 1`` packed
         non-scalar rows of degrees 1 to ``lmax``.
     radial : torch.Tensor
-        Per-edge radial features with shape (E, L, C). A single slot is
-        shared across all degrees. For ``L >= lmax``, row ``r``
-        of the message reuses the radial feature of its own degree.
+        Per-edge radial features with shape (E, L, C), where ``L >= lmax``.
+        Every row of degree l uses the radial feature in slot l - 1.
     dst : torch.Tensor
         Destination node index of every edge with shape (E,).
     dst_order : torch.Tensor

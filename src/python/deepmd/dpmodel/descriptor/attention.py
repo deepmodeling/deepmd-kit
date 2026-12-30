@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Gated neighbor attention and stripped embeddings for DPA1 and DPA2 RepInit."""
 
-import math
 from collections.abc import (
     Callable,
 )
@@ -17,32 +16,28 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.data.paths import (
-    DPPath,
-)
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
     to_numpy_array,
-    xp_take_along_axis,
     xp_take_first_n,
     xp_take_rows,
 )
 from deepmd.dpmodel.binding import (
     layers,
     module_list,
-    parameter_list,
     set_buffer,
     set_parameter,
 )
+from deepmd.dpmodel.compression.records import (
+    load_splines,
+    spline_variables,
+)
+from deepmd.dpmodel.math.cartesian_harmonics import (
+    harmonic_blocks,
+)
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
-)
-from deepmd.dpmodel.neighbor.env_mat import (
-    EnvMat,
-)
-from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -64,9 +59,6 @@ from deepmd.dpmodel.neighbor.graph.selection import (
     vacant_neighbor_types,
     vacant_rows,
 )
-from deepmd.dpmodel.nn.network import (
-    NetworkCollection,
-)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -77,22 +69,18 @@ from deepmd.dpmodel.nn.type_embed import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
-from deepmd.dpmodel.stats.env_mat import (
-    EnvMatStatSe,
-)
-from deepmd.dpmodel.stats.environment import (
-    StatItem,
-)
 
 from .descriptor import (
-    DescriptorBlock,
     neighbor_capacity,
+    validate_axis_neuron,
 )
 from .se import (
+    TypeEmbeddingBlock,
     project_edges,
 )
 
@@ -111,12 +99,7 @@ def serialize_attention_tables(descriptor: Any) -> dict:
     """Store the stripped embedding in the descriptor's portable record."""
     variables = {"type_embd_data": to_numpy_array(descriptor.type_embd_data)}
     if descriptor.geo_compress:
-        variables["compress_data"] = [
-            to_numpy_array(d) for d in descriptor.compress_data
-        ]
-        variables["compress_info"] = [
-            to_numpy_array(i) for i in descriptor.compress_info
-        ]
+        variables.update(spline_variables(descriptor))
     return {"@variables": variables, "geo_compress": descriptor.geo_compress}
 
 
@@ -126,12 +109,7 @@ def load_attention_tables(descriptor: Any, compress: dict) -> None:
     set_buffer(descriptor, "type_embd_data", variables["type_embd_data"])
     descriptor.geo_compress = compress.get("geo_compress", False)
     if descriptor.geo_compress:
-        descriptor.compress_data = parameter_list(
-            descriptor, variables["compress_data"], trainable=False
-        )
-        descriptor.compress_info = parameter_list(
-            descriptor, variables["compress_info"], trainable=False
-        )
+        load_splines(descriptor, variables)
     descriptor.compress = True
 
 
@@ -234,10 +212,9 @@ class _GraphAttentionMask(NamedTuple):
     vacant_count: Array | None
 
 
-def np_softmax(x: Array, axis: int = -1) -> Array:
+def masked_softmax(x: Array, axis: int = -1) -> Array:
     """Normalize attention logits, assigning zero weight to fully masked rows."""
     xp = array_api_compat.array_namespace(x)
-    x = xp.where(xp.isnan(x), xp.zeros_like(x), x)
     maximum = xp.max(x, axis=axis, keepdims=True)
     # An isolated center has only -inf keys. A finite shift gives each key
     # zero mass, and a unit denominator keeps the backward pass finite.
@@ -251,14 +228,7 @@ def np_softmax(x: Array, axis: int = -1) -> Array:
 def np_normalize(x: Array, axis: int = -1) -> Array:
     """Normalize nonzero attention projections and preserve zero vectors."""
     xp = array_api_compat.array_namespace(x)
-    # Small half-precision components can underflow when squared, even
-    # though the vector length itself is representable.
-    if x.dtype == getattr(xp, "float16", None):
-        values = xp.astype(x, xp.float32)
-        norm = safe_for_vector_norm(values, axis=axis, keepdims=True)
-        norm = xp.astype(norm, x.dtype)
-    else:
-        norm = safe_for_vector_norm(x, axis=axis, keepdims=True)
+    norm = safe_for_vector_norm(x, axis=axis, keepdims=True)
     return x / xp.where(norm == 0, xp.ones_like(norm), norm)
 
 
@@ -324,52 +294,8 @@ def build_dpa1_moment_basis(
     direction = diff / denominator * xp.astype(basis_mask, diff.dtype)
     radial = switch / denominator / radial_stddev * xp.astype(basis_mask, switch.dtype)
 
-    x, y, z = direction[..., 0], direction[..., 1], direction[..., 2]
-    q = x * x + y * y + z * z
-    sqrt_three = math.sqrt(3.0)
-    degree_two = xp.stack(
-        [
-            sqrt_three * x * y,
-            sqrt_three * y * z,
-            0.5 * (3.0 * z * z - q),
-            sqrt_three * x * z,
-            0.5 * sqrt_three * (x * x - y * y),
-        ],
-        axis=-1,
-    )
-    blocks = [rr, radial * degree_two]
-    if lmax >= 3:
-        degree_three = xp.stack(
-            [
-                math.sqrt(5.0 / 8.0) * y * (3.0 * x * x - y * y),
-                math.sqrt(15.0) * x * y * z,
-                math.sqrt(3.0 / 8.0) * y * (5.0 * z * z - q),
-                0.5 * z * (5.0 * z * z - 3.0 * q),
-                math.sqrt(3.0 / 8.0) * x * (5.0 * z * z - q),
-                0.5 * math.sqrt(15.0) * z * (x * x - y * y),
-                math.sqrt(5.0 / 8.0) * x * (x * x - 3.0 * y * y),
-            ],
-            axis=-1,
-        )
-        blocks.append(radial * degree_three)
-    if lmax >= 4:
-        z2 = z * z
-        x2_minus_y2 = x * x - y * y
-        degree_four = xp.stack(
-            [
-                0.5 * math.sqrt(35.0) * x * y * x2_minus_y2,
-                0.25 * math.sqrt(70.0) * y * z * (3.0 * x * x - y * y),
-                0.5 * math.sqrt(5.0) * x * y * (7.0 * z2 - q),
-                0.25 * math.sqrt(10.0) * y * z * (7.0 * z2 - 3.0 * q),
-                0.125 * (35.0 * z2 * z2 - 30.0 * z2 * q + 3.0 * q * q),
-                0.25 * math.sqrt(10.0) * x * z * (7.0 * z2 - 3.0 * q),
-                0.25 * math.sqrt(5.0) * x2_minus_y2 * (7.0 * z2 - q),
-                0.25 * math.sqrt(70.0) * x * z * (x * x - 3.0 * y * y),
-                0.125 * math.sqrt(35.0) * (x**4 - 6.0 * x * x * y * y + y**4),
-            ],
-            axis=-1,
-        )
-        blocks.append(radial * degree_four)
+    harmonics = harmonic_blocks(direction, lmin=2, lmax=lmax)
+    blocks = [rr, *(radial * block for block in harmonics)]
     return xp.concat(blocks, axis=-1)
 
 
@@ -388,12 +314,17 @@ def build_dpa1_degree_weights(
     return xp.concat(blocks)
 
 
-class GatedAttentionLayer(NativeOP):
-    r"""Projected gated self-attention output.
+def _validate_mask(do_mask: bool) -> None:
+    if do_mask:
+        raise NotImplementedError("DPA1 requires attn_mask=False.")
 
-    With projected queries, keys, and values, the layer returns only the
-    attention output (the residual connection is applied by
-    :class:`NeighborGatedAttentionLayer`):
+
+class GatedAttentionLayer(NativeOP):
+    r"""Single-head gated self-attention with an optional angular weight.
+
+    The layer returns the projected output and the attention weights.
+    Explicit slots retain a singleton head axis in the weights.
+    :class:`NeighborGatedAttentionLayer` applies the residual connection.
 
     .. math::
         Q,K,V=\operatorname{split}(H W_{\mathrm{in}}),\qquad
@@ -411,8 +342,8 @@ class GatedAttentionLayer(NativeOP):
     Here the tildes denote optional per-vector normalization of :math:`Q`,
     :math:`K`, and :math:`V`.  The implementation uses
     :math:`\alpha=(d\,s)^{-1/2}` for ``scaling_factor`` :math:`s`, or the
-    configured ``temperature`` value when it is provided.  Neighbor masks and
-    cutoff smoothing modifies both the logits before softmax and, through
+    configured ``temperature`` value when it is provided.  Cutoff
+    smoothing modifies both the logits before softmax and, through
     :math:`S`, the attention amplitude afterward.  Without smoothing, invalid
     keys are masked before softmax and invalid query rows are zeroed.  The
     optional angular matrix :math:`R` is applied after these operations.
@@ -434,29 +365,34 @@ class GatedAttentionLayer(NativeOP):
         precision: str = DEFAULT_PRECISION,
         seed: int | list[int] | None = None,
         trainable: bool = True,
+        *,
+        _projections: tuple[dict, dict] | None = None,
     ) -> None:
-        """Construct a multi-head neighbor-wise attention net."""
         super().__init__()
-        assert hidden_dim % num_heads == 0, "hidden_dim must be divisible by num_heads"
+        if num_heads != 1:
+            raise ValueError(f"DPA1 requires num_heads=1, got {num_heads}.")
+        _validate_mask(do_mask)
         self.nnei = nnei
         self.embed_dim = embed_dim
         self.hidden_dim = hidden_dim
-        self.num_heads = num_heads
-        self.head_dim = hidden_dim // num_heads
         self.dotr = dotr
-        self.do_mask = do_mask
         self.bias = bias
         self.smooth = smooth
         self.scaling_factor = scaling_factor
         self.temperature = temperature
         self.precision = precision
         self.scaling = (
-            (self.head_dim * scaling_factor) ** -0.5
+            (self.hidden_dim * scaling_factor) ** -0.5
             if temperature is None
             else temperature
         )
         self.normalize = normalize
-        self.in_proj = layers(self).NativeLayer(
+        projection = layers(self).NativeLayer
+        if _projections is not None:
+            self.in_proj = projection.deserialize(_projections[0])
+            self.out_proj = projection.deserialize(_projections[1])
+            return
+        self.in_proj = projection(
             embed_dim,
             hidden_dim * 3,
             bias=bias,
@@ -465,7 +401,7 @@ class GatedAttentionLayer(NativeOP):
             seed=child_seed(seed, 0),
             trainable=trainable,
         )
-        self.out_proj = layers(self).NativeLayer(
+        self.out_proj = projection(
             hidden_dim,
             embed_dim,
             bias=bias,
@@ -477,7 +413,7 @@ class GatedAttentionLayer(NativeOP):
 
     def _split_qkv(self, projected: Array) -> tuple[Array, Array, Array]:
         """Split, normalize and scale the projected attention vectors."""
-        width = self.head_dim
+        width = self.hidden_dim
         q = projected[..., :width]
         k = projected[..., width : 2 * width]
         v = projected[..., 2 * width : 3 * width]
@@ -491,8 +427,6 @@ class GatedAttentionLayer(NativeOP):
         self, q: Array, k: Array, mask: _GraphAttentionMask, shift: float
     ) -> Array:
         """Normalize over ordered keys, including the mass of vacant slots."""
-        if self.num_heads != 1:
-            raise NotImplementedError("DPA1 graph attention requires a single head")
         logits = mask.pairs.dot(q, k)
         if self.smooth:
             logits = (logits + shift) * mask.sw_q * mask.sw_k - shift
@@ -520,14 +454,12 @@ class GatedAttentionLayer(NativeOP):
             return self.out_proj(nei_mask.pairs.combine(weights, v)), weights
 
         xp = array_api_compat.array_namespace(query, nei_mask)
-        # (nf * nloc, num_heads, nnei, head_dim)
-        shape = (-1, self.nnei, self.num_heads, self.head_dim)
-        q = xp.permute_dims(xp.reshape(q, shape), (0, 2, 1, 3))
-        k = xp.permute_dims(xp.reshape(k, shape), (0, 2, 1, 3))
-        v = xp.permute_dims(xp.reshape(v, shape), (0, 2, 1, 3))
-        # Attention weights
-        # (nf x nloc) x num_heads x nnei x nnei
-        attn_weights = q @ xp.permute_dims(k, (0, 1, 3, 2))
+        # Explicit attention weights have shape (nf * nloc, 1, nnei, nnei).
+        shape = (-1, 1, self.nnei, self.hidden_dim)
+        q = xp.reshape(q, shape)
+        k = xp.reshape(k, shape)
+        v = xp.reshape(v, shape)
+        attn_weights = q @ xp.matrix_transpose(k)
         nei_mask = xp.reshape(nei_mask, (-1, self.nnei))
         if self.smooth:
             sw = xp.reshape(sw, (-1, 1, self.nnei))
@@ -540,7 +472,7 @@ class GatedAttentionLayer(NativeOP):
                 attn_weights,
                 xp.full_like(attn_weights, -xp.inf),
             )
-        attn_weights = np_softmax(attn_weights, axis=-1)
+        attn_weights = masked_softmax(attn_weights, axis=-1)
         attn_weights = xp.where(
             nei_mask[:, None, :, None], attn_weights, xp.zeros_like(attn_weights)
         )
@@ -552,30 +484,29 @@ class GatedAttentionLayer(NativeOP):
                 (-1, 1, self.nnei, self.nnei),
             )
             attn_weights = attn_weights * angular_weight
-        # Output projection
-        # (nf x nloc) x num_heads x nnei x head_dim
-        o = attn_weights @ v
-        # (nf x nloc) x nnei x (num_heads x head_dim)
-        o = xp.reshape(
-            xp.permute_dims(o, (0, 2, 1, 3)), (-1, self.nnei, self.hidden_dim)
-        )
-        output = self.out_proj(o)
-        return output, attn_weights
+        output = xp.reshape(attn_weights @ v, (-1, self.nnei, self.hidden_dim))
+        return self.out_proj(output), attn_weights
 
-    def serialize(self) -> dict:
+    def _options(self) -> dict:
+        """Return the attention settings repeated in enclosing records."""
         return {
             "nnei": self.nnei,
             "embed_dim": self.embed_dim,
             "hidden_dim": self.hidden_dim,
-            "num_heads": self.num_heads,
             "dotr": self.dotr,
-            "do_mask": self.do_mask,
+            "do_mask": False,
             "scaling_factor": self.scaling_factor,
             "normalize": self.normalize,
             "temperature": self.temperature,
+            "precision": self.precision,
+        }
+
+    def serialize(self) -> dict:
+        return {
+            **self._options(),
+            "num_heads": 1,
             "bias": self.bias,
             "smooth": self.smooth,
-            "precision": self.precision,
             "in_proj": self.in_proj.serialize(),
             "out_proj": self.out_proj.serialize(),
         }
@@ -585,10 +516,7 @@ class GatedAttentionLayer(NativeOP):
         data = data.copy()
         in_proj = data.pop("in_proj")
         out_proj = data.pop("out_proj")
-        obj = cls(**data)
-        obj.in_proj = layers(cls).NativeLayer.deserialize(in_proj)
-        obj.out_proj = layers(cls).NativeLayer.deserialize(out_proj)
-        return obj
+        return cls(**data, _projections=(in_proj, out_proj))
 
 
 class NeighborGatedAttentionLayer(NativeOP):
@@ -625,26 +553,20 @@ class NeighborGatedAttentionLayer(NativeOP):
         precision: str = DEFAULT_PRECISION,
         seed: int | list[int] | None = None,
         trainable: bool = True,
+        *,
+        _layers: tuple[dict, dict] | None = None,
     ) -> None:
-        """Construct a neighbor-wise attention layer."""
         super().__init__()
-        self.nnei = nnei
-        self.embed_dim = embed_dim
-        self.hidden_dim = hidden_dim
-        self.dotr = dotr
-        self.do_mask = do_mask
-        self.scaling_factor = scaling_factor
-        self.normalize = normalize
-        self.temperature = temperature
-        self.trainable_ln = trainable_ln
-        self.ln_eps = ln_eps
-        self.precision = precision
+        _validate_mask(do_mask)
+        if _layers is not None:
+            self.attention_layer = self._attention_cls.deserialize(_layers[0])
+            self.attn_layer_norm = layers(self).LayerNorm.deserialize(_layers[1])
+            return
         self.attention_layer = self._attention_cls(
             nnei,
             embed_dim,
             hidden_dim,
             dotr=dotr,
-            do_mask=do_mask,
             scaling_factor=scaling_factor,
             normalize=normalize,
             temperature=temperature,
@@ -654,9 +576,9 @@ class NeighborGatedAttentionLayer(NativeOP):
             trainable=trainable,
         )
         self.attn_layer_norm = layers(self).LayerNorm(
-            self.embed_dim,
+            embed_dim,
             eps=ln_eps,
-            trainable=self.trainable_ln,
+            trainable=trainable_ln,
             precision=precision,
             seed=child_seed(seed, 1),
         )
@@ -674,52 +596,28 @@ class NeighborGatedAttentionLayer(NativeOP):
             H_{\mathrm{out}}=\operatorname{LayerNorm}
             \left(H+\operatorname{GatedAttention}(H,M,R,S)\right).
         """
-        residual = x
-        x, _ = self.attention_layer(x, nei_mask, input_r=input_r, sw=sw)
-        x = residual + x
-        x = self.attn_layer_norm(x)
-        return x
+        delta, _ = self.attention_layer(x, nei_mask, input_r=input_r, sw=sw)
+        return self.attn_layer_norm(x + delta)
+
+    def _options(self) -> dict:
+        return {
+            **self.attention_layer._options(),
+            "trainable_ln": self.attn_layer_norm.trainable,
+            "ln_eps": self.attn_layer_norm.eps,
+        }
 
     def serialize(self) -> dict:
-        """Serialize the networks to a dict.
-
-        Returns
-        -------
-        dict
-            The serialized networks.
-        """
         return {
-            "nnei": self.nnei,
-            "embed_dim": self.embed_dim,
-            "hidden_dim": self.hidden_dim,
-            "dotr": self.dotr,
-            "do_mask": self.do_mask,
-            "scaling_factor": self.scaling_factor,
-            "normalize": self.normalize,
-            "temperature": self.temperature,
-            "trainable_ln": self.trainable_ln,
-            "ln_eps": self.ln_eps,
-            "precision": self.precision,
+            **self._options(),
             "attention_layer": self.attention_layer.serialize(),
             "attn_layer_norm": self.attn_layer_norm.serialize(),
         }
 
     @classmethod
     def deserialize(cls, data: dict) -> "NeighborGatedAttentionLayer":
-        """Deserialize the networks from a dict.
-
-        Parameters
-        ----------
-        data : dict
-            The dict to deserialize from.
-        """
         data = data.copy()
-        attention_layer = data.pop("attention_layer")
-        attn_layer_norm = data.pop("attn_layer_norm")
-        obj = cls(**data)
-        obj.attention_layer = cls._attention_cls.deserialize(attention_layer)
-        obj.attn_layer_norm = layers(cls).LayerNorm.deserialize(attn_layer_norm)
-        return obj
+        children = (data.pop("attention_layer"), data.pop("attn_layer_norm"))
+        return cls(**data, _layers=children)
 
 
 class NeighborGatedAttention(NativeOP):
@@ -744,43 +642,38 @@ class NeighborGatedAttention(NativeOP):
         precision: str = DEFAULT_PRECISION,
         seed: int | list[int] | None = None,
         trainable: bool = True,
+        *,
+        _layers: list[dict] | None = None,
     ) -> None:
-        """Construct a neighbor-wise attention net."""
         super().__init__()
-        self.layer_num = layer_num
-        self.nnei = nnei
-        self.embed_dim = embed_dim
-        self.hidden_dim = hidden_dim
-        self.dotr = dotr
-        self.do_mask = do_mask
-        self.scaling_factor = scaling_factor
-        self.normalize = normalize
-        self.temperature = temperature
-        self.trainable_ln = trainable_ln
-        self.ln_eps = ln_eps
-        self.smooth = smooth
-        self.precision = precision
-
-        attention_layers = [
-            self.network_type(
-                nnei,
-                embed_dim,
-                hidden_dim,
-                dotr=dotr,
-                do_mask=do_mask,
-                scaling_factor=scaling_factor,
-                normalize=normalize,
-                temperature=temperature,
-                trainable_ln=trainable_ln,
-                ln_eps=ln_eps,
-                smooth=smooth,
-                precision=precision,
-                seed=child_seed(seed, ii),
-                trainable=trainable,
-            )
-            for ii in range(layer_num)
-        ]
-        self.attention_layers = module_list(self, attention_layers)
+        _validate_mask(do_mask)
+        options = {
+            "nnei": nnei,
+            "embed_dim": embed_dim,
+            "hidden_dim": hidden_dim,
+            "dotr": dotr,
+            "scaling_factor": scaling_factor,
+            "normalize": normalize,
+            "temperature": temperature,
+            "trainable_ln": trainable_ln,
+            "ln_eps": ln_eps,
+            "precision": precision,
+        }
+        if _layers is None:
+            children = [
+                self.network_type(
+                    **options,
+                    smooth=smooth,
+                    seed=child_seed(seed, i),
+                    trainable=trainable,
+                )
+                for i in range(layer_num)
+            ]
+        else:
+            children = [self.network_type.deserialize(layer) for layer in _layers]
+        self.attention_layers = module_list(self, children)
+        if not children:
+            self._empty_options = {**options, "do_mask": False}
 
     def call(
         self,
@@ -814,52 +707,26 @@ class NeighborGatedAttention(NativeOP):
         self.attention_layers[key] = value
 
     def serialize(self) -> dict:
-        """Serialize the networks to a dict.
-
-        Returns
-        -------
-        dict
-            The serialized networks.
-        """
+        """Write the common settings and each layer's individual weights."""
+        children = self.attention_layers
+        options = children[0]._options() if children else self._empty_options
         return {
             "@class": "NeighborGatedAttention",
             "@version": 1,
-            "layer_num": self.layer_num,
-            "nnei": self.nnei,
-            "embed_dim": self.embed_dim,
-            "hidden_dim": self.hidden_dim,
-            "dotr": self.dotr,
-            "do_mask": self.do_mask,
-            "scaling_factor": self.scaling_factor,
-            "normalize": self.normalize,
-            "temperature": self.temperature,
-            "trainable_ln": self.trainable_ln,
-            "ln_eps": self.ln_eps,
-            "precision": self.precision,
-            "attention_layers": [layer.serialize() for layer in self.attention_layers],
+            "layer_num": len(children),
+            **options,
+            "attention_layers": [layer.serialize() for layer in children],
         }
 
     @classmethod
     def deserialize(cls, data: dict) -> "NeighborGatedAttention":
-        """Deserialize the networks from a dict.
-
-        Parameters
-        ----------
-        data : dict
-            The dict to deserialize from.
-        """
         data = data.copy()
         check_version_compatibility(data.pop("@version"), 1, 1)
         data.pop("@class")
-        attention_layers = data.pop("attention_layers")
-        obj = cls(**data)
-        obj.attention_layers = module_list(
-            obj, [cls.network_type.deserialize(layer) for layer in attention_layers]
-        )
-        return obj
+        return cls(_layers=data.pop("attention_layers"), **data)
 
 
-class DescrptBlockSeAtten(DescriptorBlock):
+class DescrptBlockSeAtten(TypeEmbeddingBlock):
     r"""The attention-based descriptor block.
 
     This block computes an embedding matrix using attention mechanism and type embedding.
@@ -887,7 +754,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
     rcut_smth : float
         Where to start smoothing.
     sel : Union[list[int], int]
-        Maximally possible number of selected neighbors.
+        One limit shared by all atom types, equal to the sum for a list.
     ntypes : int
         Number of element types.
     neuron : list[int], optional
@@ -909,7 +776,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
     attn_dotr : bool, optional
         If True, dot the angular gate to the attention weights.
     attn_mask : bool, optional
-        If True, mask the diagonal of attention weights.
+        Only False is supported. Valid neighbors include their own key.
     exclude_types : list[tuple[int, int]], optional
         The excluded pairs of types which have no interaction.
     env_protection : float, optional
@@ -941,7 +808,6 @@ class DescrptBlockSeAtten(DescriptorBlock):
         are 1 through 4.
     """
 
-    _pair_exclude_mask_cls = PairExcludeMask
     _attention_cls = NeighborGatedAttention
 
     def __init__(
@@ -975,16 +841,16 @@ class DescrptBlockSeAtten(DescriptorBlock):
         trainable: bool = True,
         lmax: int = 1,
     ) -> None:
+        _validate_mask(attn_mask)
+        validate_axis_neuron(axis_neuron, neuron[-1], "neuron[-1]")
         self.rcut = rcut
         self.rcut_smth = rcut_smth
         if isinstance(sel, int):
             sel = [sel]
         self.sel = sel
         self.nnei = neighbor_capacity(sel)
-        self.ndescrpt = self.nnei * 4
         self.ntypes = ntypes
         self.neuron = neuron
-        self.filter_neuron = self.neuron
         self.axis_neuron = axis_neuron
         if lmax not in (1, 2, 3, 4):
             raise ValueError(f"`lmax` must be between 1 and 4, got {lmax}")
@@ -998,8 +864,6 @@ class DescrptBlockSeAtten(DescriptorBlock):
         self.attn = attn
         self.attn_layer = attn_layer
         self.attn_dotr = attn_dotr
-        self.attn_mask = attn_mask
-        self.exclude_types = exclude_types
         self.env_protection = env_protection
         self.set_davg_zero = set_davg_zero
         self.activation_function = activation_function
@@ -1020,25 +884,12 @@ class DescrptBlockSeAtten(DescriptorBlock):
         set_parameter(
             self, "adam_degree_gain_raw", degree_gain, trainable=self.trainable
         )
-        self.emask = self._pair_exclude_mask_cls(self.ntypes, self.exclude_types)
-
-        self.tebd_dim_input = self.tebd_dim if self.type_one_side else self.tebd_dim * 2
-        if self.tebd_input_mode in ["concat"]:
-            self.embd_input_dim = 1 + self.tebd_dim_input
-        else:
-            self.embd_input_dim = 1
-        self.embeddings = self._embedding_network(
-            self.embd_input_dim, child_seed(seed, 0)
-        )
-        self.embeddings_strip = (
-            self._embedding_network(self.tebd_dim_input, child_seed(seed, 1))
-            if self.tebd_input_mode == "strip"
-            else None
-        )
+        type_width = self.tebd_dim if self.type_one_side else self.tebd_dim * 2
+        self._init_environment(exclude_types, type_width, seed, self.trainable)
         self.dpa1_attention = self._attention_cls(
             self.attn_layer,
             self.nnei,
-            self.filter_neuron[-1],
+            self.neuron[-1],
             self.attn,
             dotr=self.attn_dotr,
             scaling_factor=self.scaling_factor,
@@ -1052,176 +903,36 @@ class DescrptBlockSeAtten(DescriptorBlock):
             trainable=trainable,
         )
 
-        wanted_shape = (self.ntypes, self.nnei, 4)
-        self.env_mat = EnvMat(self.rcut, self.rcut_smth, protection=self.env_protection)
-        self["davg"] = np.zeros(wanted_shape, dtype=PRECISION_DICT[self.precision])
-        self["dstd"] = np.ones(wanted_shape, dtype=PRECISION_DICT[self.precision])
-        self.orig_sel = self.sel
-
-    def _embedding_network(
-        self, input_dim: int, seed: list[int] | None
-    ) -> NetworkCollection:
-        """Build a shared embedding for all pairs of element types."""
-        network = layers(self)
-        embedding = network.EmbeddingNet(
-            input_dim,
-            self.neuron,
-            self.activation_function,
-            self.resnet_dt,
-            self.precision,
-            seed=seed,
-            trainable=self.trainable,
-        )
-        return network.NetworkCollection(
-            ndim=0,
-            ntypes=self.ntypes,
-            network_type="embedding_network",
-            networks=[embedding],
-        )
-
-    def get_rcut(self) -> float:
-        """Returns the cut-off radius."""
-        return self.rcut
-
-    def get_rcut_smth(self) -> float:
-        """Returns the radius where the neighbor information starts to smoothly decay to 0."""
-        return self.rcut_smth
-
-    def get_nsel(self) -> int:
-        """Returns the number of selected atoms in the cut-off radius."""
-        return sum(self.sel)
-
-    def get_sel(self) -> list[int]:
-        """Returns the number of selected atoms for each type."""
-        return self.sel
-
-    def get_ntypes(self) -> int:
-        """Returns the number of element types."""
-        return self.ntypes
-
-    def get_dim_in(self) -> int:
-        """Returns the input dimension."""
-        return self.dim_in
-
-    def get_dim_out(self) -> int:
-        """Returns the output dimension."""
-        return self.dim_out
-
-    def get_dim_emb(self) -> int:
-        """Returns the output dimension of embedding."""
-        return self.filter_neuron[-1]
-
-    def __setitem__(self, key: str, value: Array) -> None:
-        if key in ("avg", "data_avg", "davg"):
-            set_buffer(self, "mean", value)
-        elif key in ("std", "data_std", "dstd"):
-            set_buffer(self, "stddev", value)
-        else:
-            raise KeyError(key)
-
-    def __getitem__(self, key: str) -> Array:
-        if key in ("avg", "data_avg", "davg"):
-            return self.mean
-        elif key in ("std", "data_std", "dstd"):
-            return self.stddev
-        else:
-            raise KeyError(key)
-
-    def mixed_types(self) -> bool:
-        """If true, the descriptor
-        1. assumes total number of atoms aligned across frames;
-        2. requires a neighbor list that does not distinguish different atomic types.
-
-        If false, the descriptor
-        1. assumes total number of atoms of each atom type aligned across frames;
-        2. requires a neighbor list that distinguishes different atomic types.
-
-        """
-        return True
-
-    def get_env_protection(self) -> float:
-        """Returns the protection of building environment matrix."""
-        return self.env_protection
-
     @property
     def dim_out(self) -> int:
         """Returns the output dimension of this descriptor."""
-        return self.filter_neuron[-1] * self.axis_neuron
+        return self.neuron[-1] * self.axis_neuron
 
-    @property
-    def dim_in(self) -> int:
-        """Returns the atomic input dimension of this descriptor."""
-        return self.tebd_dim
+    def tabulates_radial_embedding(self) -> bool:
+        """Only a stack without attention permits the radial spline table."""
+        return self.attn_layer == 0
 
-    @property
-    def dim_emb(self) -> int:
-        """Returns the output dimension of embedding."""
-        return self.get_dim_emb()
+    def validate_compression(self, *, check_exclusions: bool) -> None:
+        """Check the stripped embedding and any limits on excluded type pairs.
 
-    def compute_input_stats(
-        self,
-        merged: Callable[[], list[dict]] | list[dict],
-        path: DPPath | None = None,
-    ) -> None:
+        Portable DPA1 and RepInit validate the configured exclusion list.
+        The tensor DPA1 evaluator applies exclusions directly to the rows
+        and can tabulate even when all real pairs are masked.
         """
-        Compute the input statistics (e.g. mean and stddev) for the descriptors from packed data.
-
-        Parameters
-        ----------
-        merged : Union[Callable[[], list[dict]], list[dict]]
-            One dictionary of sampled arrays per system, or a callable that
-            loads the samples only when the statistics need to be computed.
-        path : Optional[DPPath]
-            The path to the stat file.
-
-        """
-        # Statistics count vacant and excluded slots in each center's neighborhood.
-        env_mat_stat = EnvMatStatSe(self)
-        if path is not None:
-            path = path / env_mat_stat.get_hash()
-        env_mat_stat.load_or_compute_stats(merged, path)
-        self.stats = env_mat_stat.stats
-        mean, stddev = env_mat_stat()
-        xp = array_api_compat.array_namespace(self.stddev)
-        device = array_api_compat.device(self.stddev)
-        if not self.set_davg_zero:
-            self["davg"] = xp.asarray(
-                mean, dtype=self.mean.dtype, copy=True, device=device
-            )
-        self["dstd"] = xp.asarray(
-            stddev, dtype=self.stddev.dtype, copy=True, device=device
-        )
-
-    def get_stats(self) -> dict[str, StatItem]:
-        """Get the statistics of the descriptor."""
-        if self.stats is None:
-            raise RuntimeError(
-                "The statistics of the descriptor has not been computed."
-            )
-        return self.stats
-
-    def reinit_exclude(
-        self,
-        exclude_types: list[tuple[int, int]] = [],
-    ) -> None:
-        self.exclude_types = exclude_types
-        self.emask.reinit(self.ntypes, self.exclude_types)
-
-    def validate_compression(self) -> None:
-        """Check that the radial network can be tabulated apart from its type gate."""
         if self.tebd_input_mode != "strip":
             raise RuntimeError("Type embedding compression only works in strip mode")
         if self.resnet_dt:
             raise RuntimeError("Model compression requires resnet_dt=False.")
 
-    def validate_compression_exclusions(self) -> None:
-        """Validate the type pairs of a compression request with exclusion limits."""
-        for pair in self.exclude_types:
+        if not check_exclusions:
+            return
+        exclusions = self.exclude_types
+        for pair in exclusions:
             if any(t not in range(self.ntypes) for t in pair):
                 raise RuntimeError(
                     f"Excluded pair {pair} must use type indices in [0, {self.ntypes})."
                 )
-        if len(self.exclude_types) == self.ntypes**2:
+        if len(self.emask.get_exclude_types()) == self.ntypes**2:
             raise RuntimeError(
                 "Model compression requires a nonempty set of type pairs."
             )
@@ -1279,7 +990,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
             radial = self.embeddings[0](ss)
         else:
             values = compression.radial(xp.reshape(ss, (-1, 1)))
-            radial = xp.reshape(values, (*ss.shape[:-1], self.filter_neuron[-1]))
+            radial = xp.reshape(values, (*ss.shape[:-1], self.neuron[-1]))
         return radial * gate + radial
 
     def call(
@@ -1304,31 +1015,17 @@ class DescrptBlockSeAtten(DescriptorBlock):
         )
         nf, nloc, nnei, _ = dmatrix.shape
         atype = xp_take_first_n(atype_ext, 1, nloc)
-        exclude_mask = self.emask(nlist, atype_ext)
-        # nfnl x nnei
-        exclude_mask = xp.reshape(exclude_mask, (nf * nloc, nnei))
-        exclude_mask = xp.astype(exclude_mask, xp.bool)
-        # nfnl x nnei
-        nlist = xp.reshape(nlist, (nf * nloc, nnei))
-        nlist = xp.where(exclude_mask, nlist, xp.full_like(nlist, -1))
-        # nfnl x nnei x 4
-        dmatrix = xp.reshape(dmatrix, (nf * nloc, nnei, 4))
-        # nfnl x nnei x 1
+        keep = xp.astype(self.emask(nlist, atype_ext), xp.bool)
+        valid = keep & (nlist != -1)
+        neighbor = self._slot_type_inputs(nlist, valid, atype_ext, atype_embd_ext)
+        nlist_mask = xp.reshape(valid, (nf * nloc, nnei))
+        sw = xp.where(valid[..., None], sw, xp.zeros_like(sw))
         sw = xp.reshape(sw, (nf * nloc, nnei, 1))
-        # nfnl x nnei
-        nlist_mask = nlist != -1
-        # nfnl x nnei x 1
-        sw = xp.where(nlist_mask[:, :, None], sw, xp.full_like(sw, 0.0))
-        nlist_masked = xp.where(nlist_mask, nlist, xp.zeros_like(nlist))
-        # Gather neighbor info using xp_take_along_axis along axis=1.
-        # This avoids flat (nf*nall,) indexing that creates Ne(nall, nloc)
-        # constraints in torch.export, breaking NoPbc (nall == nloc).
-        nlist_2d = xp.reshape(nlist_masked, (nf, nloc * nnei))  # (nf, nloc*nnei)
 
-        # nfnl x nnei x 4
-        rr = xp.reshape(dmatrix, (nf * nloc, nnei, 4))
-        rr = rr * xp.astype(exclude_mask[:, :, None], rr.dtype)
-        # nfnl x nnei x 1
+        # Preserve the unmasked matrix for the returned directional channels.
+        dmatrix = xp.reshape(dmatrix, (nf * nloc, nnei, 4))
+        exclude_mask = xp.reshape(keep, (nf * nloc, nnei, 1))
+        rr = dmatrix * xp.astype(exclude_mask, dmatrix.dtype)
         ss = rr[..., 0:1]
         moment_basis = rr
         if self.lmax > 1:
@@ -1349,44 +1046,35 @@ class DescrptBlockSeAtten(DescriptorBlock):
                 self.env_protection,
             )
         if self.tebd_input_mode == "concat":
-            # Gather the neighbor features before flattening the frame axis.
-            index = xp.broadcast_to(
-                nlist_2d[:, :, None], (nf, nloc * nnei, self.tebd_dim)
-            )
-            neighbor = xp_take_along_axis(atype_embd_ext, index, axis=1)
-            shape = (nf * nloc, nnei, self.tebd_dim)
-            features = [ss, xp.reshape(neighbor, shape)]
+            features = [ss, neighbor]
             if not self.type_one_side:
                 local = xp_take_first_n(atype_embd_ext, 1, nloc)
                 center = xp.reshape(local, (nf * nloc, 1, self.tebd_dim))
-                features.append(xp.broadcast_to(center, shape))
+                features.append(xp.broadcast_to(center, neighbor.shape))
             gg = self.embeddings[0](xp.concat(features, axis=-1))
-        elif self.tebd_input_mode == "strip":
+        else:
             assert type_embedding is not None
-            nei_type = xp_take_along_axis(atype_ext, nlist_2d, axis=1)
             gg = self._strip_embedding(
                 ss,
                 xp.reshape(atype, (nf * nloc, 1)),
-                xp.reshape(nei_type, (nf * nloc, nnei)),
+                neighbor,
                 type_embedding,
                 sw,
                 compression,
             )
-        else:
-            raise NotImplementedError
 
         gg = self.dpa1_attention(
             gg, nlist_mask, input_r=_attention_direction(rr), sw=sw
         )
         # Each moment sums over the neighbor slots of one center.
         gr = xp.sum(gg[:, :, :, None] * moment_basis[:, :, None, :], axis=1)
-        g2 = xp.reshape(gg, (nf, nloc, self.nnei, self.filter_neuron[-1]))
+        g2 = xp.reshape(gg, (nf, nloc, self.nnei, self.neuron[-1]))
         invariant, rotation = self._contract_moments(gr, coord_ext.dtype)
         return (
             xp.reshape(invariant, (nf, nloc, invariant.shape[-1])),
             g2,
             xp.reshape(dmatrix, (nf, nloc, self.nnei, 4))[..., 1:],
-            xp.reshape(rotation, (nf, nloc, self.filter_neuron[-1], 3)),
+            xp.reshape(rotation, (nf, nloc, self.neuron[-1], 3)),
             xp.reshape(sw, (nf, nloc, nnei, 1)),
         )
 
@@ -1455,7 +1143,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
         """
         xp = array_api_compat.array_namespace(atype)
         edges, slot, count = slots
-        if self.exclude_types:
+        if self.emask.get_exclude_types():
             keep = self.emask.build_edge_exclude_mask(graph.edge_index, safe_atype)
             (retained,) = xp.nonzero(xp_take_rows(keep, edges))
             edges = xp_take_rows(edges, retained)
@@ -1502,7 +1190,8 @@ class DescrptBlockSeAtten(DescriptorBlock):
         # Vacant slots have zero switch and higher moments, but their four
         # normalized channels can contribute through the type embedding.
         owner, empty, multiplicity, _ = extra
-        nei_type = xp.concat((vacant_neighbor_types(graph, atype, owner), nei_type))
+        vacant = vacant_neighbor_types(graph, atype, owner.shape[0])
+        nei_type = xp.concat((vacant, nei_type))
         weight = xp.concat((multiplicity, xp.ones_like(dst)))
         dst = xp.concat((owner, dst))
         env = xp.concat((empty, env), axis=0)
@@ -1554,10 +1243,6 @@ class DescrptBlockSeAtten(DescriptorBlock):
         rot_mat : Array
             Equivariant moments with shape (N, ng, 3).
         """
-        if self.tebd_input_mode not in ("concat", "strip"):
-            raise NotImplementedError(
-                f"graph path does not support tebd_input_mode={self.tebd_input_mode!r}"
-            )
         if type_embedding is None:
             raise ValueError("type_embedding is required for the graph path")
         xp = array_api_compat.array_namespace(graph.edge_vec)
@@ -1640,14 +1325,6 @@ class DescrptBlockSeAtten(DescriptorBlock):
         mask = _GraphAttentionMask(pairs, sw_q, sw_k, angular, vacant_count)
         return self.dpa1_attention(gg, mask)
 
-    def has_message_passing(self) -> bool:
-        """Returns whether the descriptor block has message passing."""
-        return False
-
-    def need_sorted_nlist_for_lower(self) -> bool:
-        """Whether the block requires neighbors sorted by distance."""
-        return False
-
     def serialize(self) -> dict:
         """Serialize the attention block and its learned statistics."""
         data = {
@@ -1666,7 +1343,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
             "attn": self.attn,
             "attn_layer": self.attn_layer,
             "attn_dotr": self.attn_dotr,
-            "attn_mask": self.attn_mask,
+            "attn_mask": False,
             "activation_function": self.activation_function,
             "resnet_dt": self.resnet_dt,
             "scaling_factor": self.scaling_factor,
@@ -1677,32 +1354,37 @@ class DescrptBlockSeAtten(DescriptorBlock):
             "smooth": self.smooth,
             "trainable": self.trainable,
             "type_one_side": self.type_one_side,
-            "precision": np.dtype(PRECISION_DICT[self.precision]).name,
-            "embeddings": self.embeddings.serialize(),
+            "precision": precision_name(self.precision),
             "attention_layers": self.dpa1_attention.serialize(),
-            "env_mat": self.env_mat.serialize(),
             "exclude_types": self.exclude_types,
             "env_protection": self.env_protection,
-            "@variables": {
-                "davg": to_numpy_array(self["davg"]),
-                "dstd": to_numpy_array(self["dstd"]),
-            },
+            "env_mat": self.env_mat.serialize(),
+            **self.embedding_variables(),
         }
         if self.lmax != 1:
             data["lmax"] = self.lmax
             data["@variables"]["degree_gain_raw"] = to_numpy_array(
                 self.adam_degree_gain_raw
             )
-        if self.tebd_input_mode == "strip":
-            data.update({"embeddings_strip": self.embeddings_strip.serialize()})
         return data
+
+    @classmethod
+    def pop_state(cls, data: dict) -> tuple[tuple[dict, dict, dict | None], dict]:
+        """Extract the inline state shared by block and descriptor records."""
+        return cls.pop_embedding_variables(data), data.pop("attention_layers")
+
+    def restore_state(
+        self, embeddings: tuple[dict, dict, dict | None], attention: dict
+    ) -> None:
+        """Restore block weights and the ordered stack of attention layers."""
+        self._restore_embeddings(*embeddings)
+        self.dpa1_attention = self._attention_cls.deserialize(attention)
 
     def _restore_embeddings(
         self, variables: dict, embeddings: dict, embeddings_strip: dict | None
     ) -> None:
         """Restore input statistics and embeddings for DPA1 or DPA2 RepInit."""
-        self["davg"] = variables["davg"]
-        self["dstd"] = variables["dstd"]
+        super()._restore_embeddings(variables, embeddings, embeddings_strip)
         if self.lmax > 1:
             degree_gain = np.asarray(
                 variables["degree_gain_raw"], dtype=PRECISION_DICT[self.precision]
@@ -1710,12 +1392,6 @@ class DescrptBlockSeAtten(DescriptorBlock):
             set_parameter(
                 self, "adam_degree_gain_raw", degree_gain, trainable=self.trainable
             )
-        collection = layers(self).NetworkCollection
-        self.embeddings = collection.deserialize(embeddings)
-        if self.tebd_input_mode == "strip":
-            if embeddings_strip is None:
-                raise ValueError("Missing type embedding network for strip mode.")
-            self.embeddings_strip = collection.deserialize(embeddings_strip)
 
     @classmethod
     def deserialize(cls, data: dict) -> "DescrptBlockSeAtten":
@@ -1724,13 +1400,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
         check_version_compatibility(data.pop("@version"), 2, 1)
         data.pop("@class")
         data.pop("type")
-        variables = data.pop("@variables")
-        embeddings = data.pop("embeddings")
-        embeddings_strip = data.pop("embeddings_strip", None)
-        attention_layers = data.pop("attention_layers")
-        data.pop("env_mat")
-        data.setdefault("lmax", 1)
+        state = cls.pop_state(data)
         obj = cls(**data)
-        obj._restore_embeddings(variables, embeddings, embeddings_strip)
-        obj.dpa1_attention = cls._attention_cls.deserialize(attention_layers)
+        obj.restore_state(*state)
         return obj

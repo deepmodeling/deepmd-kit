@@ -44,5 +44,5 @@ With `concat_output_tebd` enabled, the fitting network receives the final angula
 
 ## Model compression
 
-[Compression](../../freeze/compress.md) requires `"strip"` so the angular network has only one scalar input.
-Set `tebd_input_mode` before training and [build the angular tables](se-e3.md#model-compression) from the trained checkpoint or frozen model.
+For compression, set `tebd_input_mode` to `strip` before training so the angular network has only one scalar input.
+Follow the [SE-T instructions](se-e3.md#model-compression) to build the tables and check which programs use them.

@@ -41,12 +41,20 @@ def _saved_sources(
 ) -> Iterator[tuple[Any, Any]]:
     """Match saved entries to the same set of stateful training sources."""
     if progress.get("version") != DATA_PROGRESS_VERSION:
-        raise ValueError("Unsupported data-progress checkpoint version.")
+        raise ValueError(
+            f"Expected data-progress checkpoint version {DATA_PROGRESS_VERSION}, "
+            f"got {progress.get('version')!r}."
+        )
     tasks = progress.get("tasks")
     if not isinstance(tasks, Mapping):
         raise ValueError("data-progress 'tasks' must be a mapping.")
     if set(tasks) != set(training_data_by_task):
-        raise ValueError("data-progress tasks do not match the training data sources.")
+        missing = sorted(training_data_by_task.keys() - tasks.keys())
+        extra = sorted(tasks.keys() - training_data_by_task.keys())
+        raise ValueError(
+            "Training tasks differ from the saved data sources. "
+            f"The checkpoint lacks {missing} and contains additional tasks {extra}."
+        )
     if "rng" not in progress:
         raise ValueError("data-progress checkpoint is missing the selection RNG.")
     for key, data in training_data_by_task.items():

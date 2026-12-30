@@ -16,11 +16,9 @@ from deepmd.dpmodel.array_api import (
     to_numpy_array,
     xp_add_at,
     xp_asarray_nodetach,
-    xp_bincount,
     xp_einsum,
     xp_maximum_at,
     xp_scatter_sum,
-    xp_setitem_at,
     xp_sigmoid,
     xp_uniform,
 )
@@ -72,39 +70,26 @@ class TestArrayConversion(unittest.TestCase):
         np.testing.assert_allclose(converted, np.array([1.0, 2.0]))
 
     def test_native_tensor_keeps_its_autograd_graph(self) -> None:
+        """Native conversions preserve the source parameter's gradient path."""
         tensor = torch.nn.Parameter(
             torch.tensor([1.0, 2.0], dtype=torch.float64, device=DEVICE)
         )
-        torch_namespace = array_api_compat.array_namespace(tensor)
-
-        converted = xp_asarray_nodetach(torch_namespace, tensor)
-
-        self.assertIs(converted, tensor)
-        self.assertTrue(converted.requires_grad)
-
-    def test_native_tensor_moves_to_a_requested_device(self) -> None:
-        """A requested device is honoured, and the move keeps the graph.
-
-        Model buffers and inputs normally travel together, so this is a no-op.
-        Tracing is the exception: a CPU export of a CUDA-resident model runs
-        CPU inputs through a module whose buffers stayed on the device, and
-        ignoring the request there surfaces as a fake-tensor device error far
-        downstream of the constant that caused it.
-        """
-        tensor = torch.nn.Parameter(
-            torch.tensor([1.0, 2.0], dtype=torch.float64, device=DEVICE)
-        )
-        torch_namespace = array_api_compat.array_namespace(tensor)
-
-        same = xp_asarray_nodetach(
-            torch_namespace, tensor, device=array_api_compat.device(tensor)
-        )
-        self.assertIs(same, tensor)
-
-        other = torch.device("cpu" if DEVICE.type == "cuda" else "meta")
-        moved = xp_asarray_nodetach(torch_namespace, tensor, device=other)
-        self.assertEqual(moved.device.type, other.type)
-        self.assertTrue(moved.requires_grad)
+        namespace = array_api_compat.array_namespace(tensor)
+        assert xp_asarray_nodetach(namespace, tensor) is tensor
+        assert xp_asarray_nodetach(namespace, tensor, device=tensor.device) is tensor
+        if tensor.is_cuda:
+            converted = xp_asarray_nodetach(
+                namespace, tensor, device=torch.device("cpu")
+            )
+            assert converted.device.type == "cpu"
+        else:
+            moved = xp_asarray_nodetach(namespace, tensor, device=torch.device("meta"))
+            assert moved.device.type == "meta"
+            assert moved.requires_grad
+            converted = xp_asarray_nodetach(namespace, tensor, dtype=torch.float32)
+            assert converted.dtype == torch.float32
+        (grad,) = torch.autograd.grad(converted.square().sum(), tensor)
+        torch.testing.assert_close(grad, 2 * tensor)
 
 
 _ARRAYS = [pytest.param(np.asarray, id="numpy")]
@@ -123,20 +108,20 @@ def asarray(request: pytest.FixtureRequest) -> Callable:
 def test_maximum_at(asarray: Callable) -> None:
     """Empty segments and segments containing only negative infinity remain neutral."""
     initial = asarray(np.full(3, -np.inf))
-    indices = asarray(np.array([0, 0, 2, 2], dtype=np.int64))
-    values = asarray(np.array([-np.inf, -np.inf, -2.0, -4.0]))
+    indices = asarray(np.array([0, 0, 2, 2, 2], dtype=np.int64))
+    values = asarray(np.array([-np.inf, -np.inf, -3.0, -2.0, -4.0]))
     result = xp_maximum_at(initial, indices, values)
     np.testing.assert_array_equal(to_numpy_array(result), [-np.inf, -np.inf, -2.0])
 
 
 def test_scatter_sum(asarray: Callable) -> None:
-    initial = asarray(np.zeros((3, 5)))
-    indices = np.array([[0, 1, 2, 0, 0]])
-    result = xp_scatter_sum(initial, 0, asarray(indices), asarray(np.ones((1, 5))))
-    expected = np.eye(3)[indices[0]].T
-    np.testing.assert_allclose(to_numpy_array(result), expected, atol=1e-10)
+    initial = asarray(np.ones((3, 2)))
+    indices = asarray(np.array([[0, 1], [0, 2]]))
+    values = asarray(np.array([[2.0, 3.0], [4.0, 5.0]]))
+    result = xp_scatter_sum(initial, 0, indices, values)
+    np.testing.assert_array_equal(to_numpy_array(result), [[7, 1], [1, 4], [1, 6]])
     if array_api_compat.is_torch_array(initial):
-        np.testing.assert_array_equal(to_numpy_array(initial), 0.0)
+        np.testing.assert_array_equal(to_numpy_array(initial), 1.0)
 
 
 def test_add_at(asarray: Callable) -> None:
@@ -150,23 +135,6 @@ def test_add_at(asarray: Callable) -> None:
         np.testing.assert_array_equal(to_numpy_array(initial), 0.0)
 
 
-def test_bincount(asarray: Callable) -> None:
-    values = asarray(np.array([0, 1, 1, 3, 2, 1, 7]))
-    np.testing.assert_array_equal(
-        to_numpy_array(xp_bincount(values)), [1, 3, 1, 1, 0, 0, 0, 1]
-    )
-    weights = asarray(np.arange(1, 8, dtype=float) / 10)
-    np.testing.assert_allclose(
-        to_numpy_array(xp_bincount(values, weights=weights)),
-        [0.1, 1.1, 0.5, 0.4, 0.0, 0.0, 0.0, 0.7],
-        atol=1e-10,
-    )
-    np.testing.assert_array_equal(
-        to_numpy_array(xp_bincount(values[:4], minlength=10)),
-        [1, 2, 0, 1, 0, 0, 0, 0, 0, 0],
-    )
-
-
 def test_sigmoid(asarray: Callable) -> None:
     values = np.arange(-2.0, 3.0)
     result = xp_sigmoid(asarray(values))
@@ -175,14 +143,10 @@ def test_sigmoid(asarray: Callable) -> None:
     )
 
 
-def test_setitem_at(asarray: Callable) -> None:
-    initial = asarray(np.zeros((5, 3)))
-    mask = asarray(np.array([True, False, True, False, True]))
-    result = xp_setitem_at(initial, mask, asarray(np.ones((3, 3))))
-    expected = np.repeat([[1], [0], [1], [0], [1]], 3, axis=1)
-    np.testing.assert_allclose(to_numpy_array(result), expected, atol=1e-10)
-    if array_api_compat.is_torch_array(initial):
-        np.testing.assert_array_equal(to_numpy_array(initial), 0.0)
+def test_half_precision_sigmoid_tail() -> None:
+    values = np.array([-12.0, 12.0], dtype=np.float16)
+    expected = 1 / (1 + np.exp(-values.astype(np.float64)))
+    np.testing.assert_array_equal(xp_sigmoid(values), expected.astype(np.float16))
 
 
 class TestXpUniform(unittest.TestCase):
@@ -191,12 +155,13 @@ class TestXpUniform(unittest.TestCase):
     @unittest.skipUnless(INSTALLED_TORCH, "PyTorch is not installed")
     def test_torch_seed_replay(self) -> None:
         like = torch.zeros(7, dtype=torch.float64, device=DEVICE)
-        torch.manual_seed(4321)
-        a = xp_uniform(like, 512, 0.0, 2.0 * np.pi)
-        torch.manual_seed(4321)
-        b = xp_uniform(like, 512, 0.0, 2.0 * np.pi)
-        torch.manual_seed(1234)
-        c = xp_uniform(like, 512, 0.0, 2.0 * np.pi)
+        with torch.random.fork_rng():
+            torch.manual_seed(4321)
+            a = xp_uniform(like, 512, 0.0, 2.0 * np.pi)
+            torch.manual_seed(4321)
+            b = xp_uniform(like, 512, 0.0, 2.0 * np.pi)
+            torch.manual_seed(1234)
+            c = xp_uniform(like, 512, 0.0, 2.0 * np.pi)
 
         assert a.shape == (512,)
         assert a.dtype == like.dtype
@@ -211,6 +176,7 @@ class TestXpUniform(unittest.TestCase):
         from deepmd.data import random as dp_random
 
         like = np.zeros(3, dtype=np.float64)
+        self.addCleanup(dp_random.set_state, dp_random.get_state())
         dp_random.seed(777)
         a = xp_uniform(like, 64, -1.0, 1.0)
         dp_random.seed(777)
@@ -244,16 +210,16 @@ def test_projection(asarray: Callable) -> None:
 class TestXpEinsumConsistent(unittest.TestCase):
     """The Array API fallback expresses the same contraction as a batched matmul."""
 
-    def setUp(self) -> None:
-        self.lhs_np, self.rhs_np, self.ref = _projection()
-
-    def test_fallback_matches_the_native_contraction(self) -> None:
-        """The fallback is the reference the non-native namespaces rely on."""
-        result = _xp_einsum_fallback("bfi,ifo->bfo", self.lhs_np, self.rhs_np)
-        np.testing.assert_allclose(self.ref, to_numpy_array(result), atol=1e-12)
-        # Label names carry no meaning beyond their positions.
-        renamed = _xp_einsum_fallback("efi,ifo->efo", self.lhs_np, self.rhs_np)
-        np.testing.assert_allclose(self.ref, to_numpy_array(renamed), atol=1e-12)
+    def test_shared_axes_broadcast_independently(self) -> None:
+        lhs = np.arange(3.0).reshape(1, 1, 3, 1)
+        rhs = np.arange(3.0).reshape(3, 1, 1, 1)
+        for labels in ("ndfi,difo->ndfo", "ndfi,difo->no"):
+            result = _xp_einsum_fallback(labels, lhs, rhs)
+            np.testing.assert_array_equal(result, np.einsum(labels, lhs, rhs))
+            with self.assertRaisesRegex(ValueError, "Incompatible lengths"):
+                _xp_einsum_fallback(
+                    labels, np.ones((1, 2, 3, 1)), np.ones((3, 1, 2, 1))
+                )
 
     def test_fallback_handles_the_plain_matmul(self) -> None:
         rng = np.random.default_rng(7)
@@ -263,40 +229,37 @@ class TestXpEinsumConsistent(unittest.TestCase):
 
     def test_implicit_form_is_rejected(self) -> None:
         """An implicit output would be ambiguous to the fallback."""
+        lhs, rhs, _ = _projection()
         with self.assertRaises(ValueError):
-            xp_einsum("bfi,ifo", self.lhs_np, self.rhs_np)
+            xp_einsum("bfi,ifo", lhs, rhs)
 
     def test_fallback_reorders_the_output(self) -> None:
         """The output order is part of the specification, not of the operands."""
-        result = _xp_einsum_fallback("bfi,ifo->bof", self.lhs_np, self.rhs_np)
-        np.testing.assert_allclose(
-            np.einsum("bfi,ifo->bof", self.lhs_np, self.rhs_np),
-            to_numpy_array(result),
-            atol=1e-12,
-        )
+        lhs, rhs, expected = _projection()
+        result = _xp_einsum_fallback("bfi,ifo->bof", lhs, rhs)
+        np.testing.assert_allclose(expected.swapaxes(1, 2), result, atol=1e-12)
 
     def test_fallback_batches_over_several_labels(self) -> None:
-        """The per-degree, per-focus projection shares two batch labels."""
+        """Per-degree projections may share weights across the focus dimension."""
         rng = np.random.default_rng(31)
         lhs = rng.normal(size=(6, 4, 2, 5))  # (N, D, F, Cin)
         rhs = rng.normal(size=(4, 5, 2, 3))  # (D, Cin, F, Cout)
-        result = _xp_einsum_fallback("ndfi,difo->ndfo", lhs, rhs)
-        np.testing.assert_allclose(
-            np.einsum("ndfi,difo->ndfo", lhs, rhs),
-            to_numpy_array(result),
-            atol=1e-12,
-        )
+        for labels, weights in (
+            ("ndfi,difo->ndfo", rhs),
+            ("ndfi,dio->ndfo", rhs[:, :, 0]),
+        ):
+            actual = _xp_einsum_fallback(labels, lhs, weights)
+            np.testing.assert_allclose(
+                np.einsum(labels, lhs, weights), to_numpy_array(actual), atol=1e-12
+            )
 
     def test_fallback_rejects_what_it_cannot_express(self) -> None:
-        """A contraction outside the implemented shape must not be approximated.
-
-        A label dropped from the output would need a reduction, a repeated
-        label a diagonal, and more than two operands a contraction path;
-        none of the three occurs in this codebase.
-        """
-        for subscripts in ("abc,def->abf", "ab,bc,cd->ad"):
-            with self.assertRaises(ValueError):
-                _xp_einsum_fallback(subscripts, self.lhs_np, self.rhs_np)
+        """The binary fallback cannot extract diagonals or reduce a single input."""
+        lhs, rhs, _ = _projection()
+        with self.assertRaisesRegex(ValueError, "vanishes"):
+            _xp_einsum_fallback("abc,def->abf", lhs, rhs)
         square = np.eye(4)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "diagonal"):
             _xp_einsum_fallback("ii,ij->ij", square, square)
+        with self.assertRaisesRegex(ValueError, "binary"):
+            _xp_einsum_fallback("ab,bc,cd->ad", square, square, square)

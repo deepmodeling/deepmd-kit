@@ -49,10 +49,6 @@ def test_frame_map(
     """The same weight acts on every order and focus belonging to a degree."""
     import torch
 
-    from deepmd.dpmodel.array_api import (
-        _xp_einsum_fallback,
-    )
-
     rng = np.random.default_rng(505)
     mixer = cls(
         lmax=2,
@@ -92,15 +88,13 @@ def test_frame_map(
     x = torch.from_numpy(coeff).requires_grad_()
     weight = torch.from_numpy(restored.weight).requires_grad_()
     restored.weight = weight
-    native = restored.call(x)
-    fallback = _xp_einsum_fallback("ndfi,dio->ndfo", x, weight[degree])
-    for output in (native, fallback):
-        dx, dw = torch.autograd.grad(output, (x, weight), torch.from_numpy(probe))
-        np.testing.assert_allclose(
-            output.detach().numpy(), expected, rtol=1e-12, atol=1e-12
-        )
-        np.testing.assert_allclose(dx.numpy(), grad_coeff, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(dw.numpy(), grad_weight, rtol=1e-12, atol=1e-12)
+    output = restored.call(x)
+    dx, dw = torch.autograd.grad(output, (x, weight), torch.from_numpy(probe))
+    np.testing.assert_allclose(
+        output.detach().numpy(), expected, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(dx.numpy(), grad_coeff, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dw.numpy(), grad_weight, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize("n_frames", [1, 2, 3])
@@ -191,13 +185,25 @@ def test_grid_product(n_frames: int, mode: GridNetMode | None, branches: int) ->
         frames = xp.einsum("dkg,ngfc->ndfkc", xp.asarray(from_mat), grid)
         return frames.reshape(3, 9, 2, -1)
 
-    actual = mixer.call(left, right, scalar_pair, to_grid=to_grid, from_grid=from_grid)
+    def grid_product(
+        a: np.ndarray | torch.Tensor,
+        b: np.ndarray | torch.Tensor,
+        weights: np.ndarray | torch.Tensor | None = None,
+    ) -> np.ndarray | torch.Tensor:
+        value = to_grid(a) * to_grid(b)
+        if weights is not None:
+            xp = torch if torch.is_tensor(value) else np
+            value = xp.einsum(
+                "ngfbc,nfb->ngfc", value.reshape(3, 7, 2, branches, 4), weights
+            )
+        return from_grid(value)
+
+    actual = mixer.call(left, right, scalar_pair, product=grid_product)
     tensor = restored.call(
         torch.from_numpy(left),
         torch.from_numpy(right),
         None if scalar_pair is None else torch.from_numpy(scalar_pair),
-        to_grid=to_grid,
-        from_grid=from_grid,
+        product=grid_product,
     )
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(tensor.numpy(), expected, rtol=1e-12, atol=1e-12)

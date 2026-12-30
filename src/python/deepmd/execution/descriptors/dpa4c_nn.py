@@ -16,7 +16,7 @@ from deepmd.execution.bindings.module import (
 from .dpa4_nn.activation import (
     SwiGLU,
 )
-from .dpa4_nn.embedding import (
+from .type_tables import (
     SeZMTypeEmbedding,
 )
 

@@ -5,7 +5,6 @@ from pathlib import (
     Path,
 )
 
-import numpy as np
 import pytest
 import torch
 
@@ -15,6 +14,9 @@ from deepmd.dpmodel.model.base_model import (
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
+from deepmd.dpmodel.neighbor.graph import (
+    build_neighbor_graph,
+)
 from deepmd.execution.bindings.factory import (
     get_model,
     restore_model_state,
@@ -22,22 +24,27 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.bindings.models import (
     EnergyModel,
 )
-from deepmd.execution.descriptors.dpa4 import (
-    DescrptDPA4,
-)
 from deepmd.execution.runtime import (
     env,
 )
 from deepmd.export.graph import (
     trace_graph,
 )
+from deepmd.export.inputs import (
+    TraceInputs,
+)
 
 from ....cases.data.exchange import (
     _self_comm_dict,
 )
+from ....cases.data.periodic import (
+    periodic_geometry,
+)
 from ....cases.models.dpa4 import (
     dpa4_model_config,
-    jitter_zero_arrays,
+)
+from ....cases.models.native_spin import (
+    build_response_model,
 )
 from ....cases.seed import (
     GLOBAL_SEED,
@@ -46,61 +53,24 @@ from ...export.export_helpers import (
     graph_example,
     graph_from_sample,
 )
+from ...support.torch_module import (
+    message_sensitive_descriptor,
+)
 
 
-def _make_model(device: torch.device) -> EnergyModel:
-    return get_model(dpa4_model_config()).to(device)
-
-
-def _make_message_sensitive_model(device: torch.device, seed: int = 99) -> EnergyModel:
+def _make_message_sensitive_model(device: torch.device) -> EnergyModel:
     """Activate zero-initialized residuals so that energies depend on edges."""
-    model = _make_model(device)
-    ds = model.atomic_model.descriptor
-    data = ds.serialize()
-    data = jitter_zero_arrays(data, np.random.default_rng(seed))
-    jittered = DescrptDPA4.deserialize(data).to(device)
-    model.atomic_model.descriptor = jittered
+    model = get_model(dpa4_model_config()).to(device)
+    model.atomic_model.descriptor = message_sensitive_descriptor(model.get_descriptor())
     return model
 
 
-def _small_graph_inputs(
-    device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Six atoms in a periodic cell with more than one neighbor per atom."""
-    generator = torch.Generator(device=device).manual_seed(GLOBAL_SEED)
-    cell = torch.rand([3, 3], dtype=torch.float64, device=device, generator=generator)
-    cell = (cell + cell.T) + 5.0 * torch.eye(3, device=device)
-    coord = torch.rand([6, 3], dtype=torch.float64, device=device, generator=generator)
-    coord = torch.matmul(coord, cell).unsqueeze(0)  # [1, 6, 3]
-    atype = torch.tensor([[0, 0, 0, 1, 1, 1]], dtype=torch.int64, device=device)
-    box = cell.reshape(1, 9)
-    return coord, atype, box
-
-
-def _graph_from(
-    coord: torch.Tensor, atype: torch.Tensor, box: torch.Tensor, rcut: float
-):
-    """Build a carry-all ``NeighborGraph`` for the small fixture."""
-    from deepmd.dpmodel.neighbor.graph import (
-        build_neighbor_graph,
-    )
-
-    return build_neighbor_graph(coord, atype, box, rcut)
-
-
 def test_dpa4_exchange_border_op_self_communication() -> None:
-    """Real ``border_op`` through the self-send branch: owned rows must be
-    untouched; ghost rows must be overwritten with the sendlist-named owner
-    rows. Exercises the actual custom op end-to-end, no MPI runtime needed.
-    """
+    """A self exchange updates four-dimensional ghost features from their owners."""
     from deepmd.execution.descriptors.dpa4_nn.block import (
         exchange_ghost_features,
     )
-    from deepmd.execution.geometry.communication import (
-        ensure_comm_registered,
-    )
 
-    ensure_comm_registered()
     nlocal, nghost = 4, 3
     n, d, c = nlocal + nghost, 4, 5
     owners = torch.tensor([1, 0, 2], dtype=torch.int32, device="cpu")
@@ -114,25 +84,17 @@ def test_dpa4_exchange_border_op_self_communication() -> None:
         torch.testing.assert_close(out[nlocal + gi], x_in[int(owner)])
 
 
-def test_dpa4_exchange_rejects_spin_comm() -> None:
-    """Graph exchange rejects communication metadata for virtual spin atoms."""
-    from deepmd.execution.descriptors.dpa4_nn.block import (
-        exchange_ghost_features,
-    )
-
-    x = torch.zeros(3, 2, 1, 4, dtype=torch.float64)
-    with pytest.raises(NotImplementedError, match="spin"):
-        exchange_ghost_features(x, {"has_spin": torch.ones(1)})
-
-
 class TestDpa4GraphLower:
     def setup_method(self) -> None:
         self.device = env.DEVICE
-        self.coord, self.atype, self.box = _small_graph_inputs(self.device)
+        self.coord, self.atype, cell = periodic_geometry(
+            [0, 0, 0, 1, 1, 1], self.device
+        )
+        self.box = cell.flatten(1)
 
     def test_requires_full_neighborhood(self) -> None:
         """DPA4 cannot opt into selection-limited neighborhoods."""
-        model = _make_model(self.device).eval()
+        model = get_model(dpa4_model_config()).to(self.device).eval()
         descriptor = model.atomic_model.descriptor
         with pytest.raises(NotImplementedError, match="full neighbor list"):
             descriptor.disable_graph_lower()
@@ -154,7 +116,7 @@ class TestDpa4GraphLower:
         )
 
         model = _make_message_sensitive_model(self.device).eval()
-        reference = model.forward_common(
+        reference = model.call_common(
             self.coord, self.atype, self.box, neighbor_graph_method="dense"
         )
         config = dpa4_model_config()
@@ -170,10 +132,12 @@ class TestDpa4GraphLower:
         restored = restore_model_state(selected.state).to(self.device).eval()
         assert not model_uses_bounded_neighbors(restored)
         assert restored.get_sel() == [1]
-        neighbors = _graph_from(self.coord, self.atype, self.box, model.get_rcut())
+        neighbors = build_neighbor_graph(
+            self.coord, self.atype, self.box, model.get_rcut()
+        )
         degree = torch.bincount(neighbors.edge_index[1, neighbors.edge_mask])
         assert 1 < degree.max() <= model.get_nsel()
-        actual = restored.forward_common(self.coord, self.atype, self.box)
+        actual = restored.call_common(self.coord, self.atype, self.box)
         assert actual["energy_derv_r"].abs().max() > 1e-6
         torch.testing.assert_close(
             actual["energy_redu"], reference["energy_redu"], rtol=1e-10, atol=1e-12
@@ -185,74 +149,11 @@ class TestDpa4GraphLower:
 
         perturbed_coord = self.coord.clone()
         perturbed_coord[0, 0, 0] += 0.1
-        perturbed = restored.forward_common(perturbed_coord, self.atype, self.box)
+        perturbed = restored.call_common(perturbed_coord, self.atype, self.box)
         assert (perturbed["energy_redu"] - actual["energy_redu"]).abs().max() > 1e-6
-
-    def test_graph_lower_torch_export(self) -> None:
-        """Export dynamic edge, node and frame axes and replay a smaller system."""
-        model = _make_message_sensitive_model(self.device).to("cpu")
-        model.eval()
-        sample = graph_example(
-            model,
-            capacity=175,
-            nframes=2,
-            nloc=7,
-            dtype=torch.float64,
-            device=torch.device("cpu"),
-        )
-        traced = trace_graph(model, sample, do_atomic_virial=True)
-        out = traced(*sample.args)
-        ref = graph_from_sample(sample).evaluate(
-            model, {}, internal=True, do_atomic_virial=True
-        )
-        for key in ("energy", "force", "virial"):
-            assert torch.isfinite(out[key]).all(), f"non-finite traced {key}"
-        tol = {"rtol": 1e-12, "atol": 1e-12}
-        torch.testing.assert_close(out["energy"], ref["energy_redu"], **tol)
-        torch.testing.assert_close(
-            out["force"], ref["energy_derv_r"].reshape(out["force"].shape), **tol
-        )
-        torch.testing.assert_close(
-            out["virial"], ref["energy_derv_c_redu"].reshape(out["virial"].shape), **tol
-        )
-
-        exported = torch.export.export(
-            traced,
-            sample.args,
-            dynamic_shapes=sample.dynamic_shapes,
-            strict=False,
-            prefer_deferred_runtime_asserts_over_guards=True,
-        )
-        loaded = exported.module()
-
-        small = graph_example(
-            model,
-            nframes=1,
-            nloc=3,
-            dtype=torch.float64,
-            device=torch.device("cpu"),
-        )
-        out = loaded(*small.args)
-        ref = graph_from_sample(small).evaluate(
-            model, {}, internal=True, do_atomic_virial=True
-        )
-        for key in ("energy", "force", "virial"):
-            assert torch.isfinite(out[key]).all(), f"non-finite exported {key}"
-        tol = {"rtol": 1e-10, "atol": 1e-10}
-        torch.testing.assert_close(out["energy"], ref["energy_redu"], **tol)
-        torch.testing.assert_close(
-            out["force"], ref["energy_derv_r"].reshape(out["force"].shape), **tol
-        )
-        torch.testing.assert_close(
-            out["virial"], ref["energy_derv_c_redu"].reshape(out["virial"].shape), **tol
-        )
 
     def test_graph_lower_do_atomic_virial_filtering(self) -> None:
         """Filtering atomic virials leaves every other graph output unchanged."""
-        from deepmd.dpmodel.output_def import (
-            translate_output,
-        )
-
         model = _make_message_sensitive_model(self.device).to("cpu")
         model.eval()
         sample = graph_example(
@@ -264,28 +165,86 @@ class TestDpa4GraphLower:
             device=torch.device("cpu"),
         )
 
-        def _run(do_atomic_virial: bool) -> dict[str, torch.Tensor]:
-            model_ret = graph_from_sample(sample).evaluate(
-                model, {}, internal=True, do_atomic_virial=do_atomic_virial
-            )
-            return translate_output(
-                model.model_output_def(),
-                model_ret,
-                model.output_kind,
-                do_atomic_virial=do_atomic_virial,
-            )
+        inputs = graph_from_sample(sample)
+        full = inputs.evaluate(model, {}, do_atomic_virial=True)
+        reduced = inputs.evaluate(model, {}, do_atomic_virial=False)
+        assert "atom_virial" in full and "atom_virial" not in reduced
+        del full["atom_virial"]
+        torch.testing.assert_close(full, reduced, rtol=0, atol=0)
 
-        out_true = _run(True)
-        out_false = _run(False)
 
-        assert "atom_virial" in out_true, "requesting the flag must produce the key"
-        assert "atom_virial" not in out_false, (
-            "not requesting the flag must drop the key"
+@pytest.mark.parametrize("spin", [False, True])
+def test_graph_lower_torch_export(spin: bool) -> None:
+    """Trace all physical outputs and replay smaller graphs with dynamic axes."""
+    cpu = torch.device("cpu")
+    model = (
+        build_response_model() if spin else _make_message_sensitive_model(cpu).eval()
+    )
+
+    def example(nframes: int, nloc: int, capacity: int | None = None) -> TraceInputs:
+        moments = None
+        if spin:
+            generator = torch.Generator(device="cpu").manual_seed(GLOBAL_SEED)
+            moments = 0.1 + torch.rand(
+                nframes * nloc, 3, dtype=torch.float64, generator=generator
+            )
+        return graph_example(
+            model,
+            capacity=capacity,
+            nframes=nframes,
+            nloc=nloc,
+            dtype=torch.float64,
+            device=torch.device("cpu"),
+            spin=moments,
         )
-        # Sanity: atom_virial is the ONLY asymmetry between the two outputs.
-        assert set(out_true) - {"atom_virial"} == set(out_false)
-        for key in out_false:
-            assert torch.equal(out_true[key], out_false[key]), (
-                f"do_atomic_virial must be a pure output filter; {key} differs "
-                f"between the True/False calls"
-            )
+
+    def check(
+        program: torch.nn.Module,
+        sample: TraceInputs,
+        tolerance: float,
+        *,
+        magnetic: bool,
+    ) -> None:
+        actual = program(*sample.args)
+        expected = graph_from_sample(sample).evaluate(model, {}, do_atomic_virial=True)
+        n_node = sample.named()["n_node"]
+        nframes = n_node.shape[0]
+        total_nodes = int(n_node.sum())
+        shapes = {
+            "atom_energy": (total_nodes, 1),
+            "energy": (nframes, 1),
+            "force": (total_nodes, 3),
+            "virial": (nframes, 9),
+            "atom_virial": (total_nodes, 9),
+            "mask": (total_nodes,),
+        }
+        if spin:
+            shapes["force_mag"] = (total_nodes, 3)
+            shapes["mask_mag"] = (total_nodes, 1)
+        assert actual.keys() == shapes.keys()
+        for key, shape in shapes.items():
+            assert actual[key].shape == shape, key
+            assert torch.isfinite(actual[key]).all(), key
+        if spin:
+            if magnetic:
+                assert actual["force_mag"].abs().max() > 1e-6
+            else:
+                assert not actual["force_mag"].any()
+        torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+
+    sample = example(2, 7, 175)
+    if spin:
+        assert sample.args[10] is sample.named()["spin"]
+    traced = trace_graph(model, sample, do_atomic_virial=True)
+    check(traced, sample, 1e-12, magnetic=spin)
+    deployed = torch.export.export(
+        traced,
+        sample.args,
+        dynamic_shapes=sample.dynamic_shapes,
+        strict=False,
+        prefer_deferred_runtime_asserts_over_guards=True,
+    ).module()
+    # Three sites own only oxygen. The fourth makes a nickel atom local.
+    check(deployed, example(1, 3), 1e-10, magnetic=False)
+    if spin:
+        check(deployed, example(1, 4), 1e-10, magnetic=True)

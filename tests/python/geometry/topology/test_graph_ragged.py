@@ -1,18 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Ragged n_node test for forward_common_lower_graph.
+"""Per-frame reductions, halo ownership and atomic parameters in ragged graphs."""
 
-Verifies that the flat-N graph transform correctly handles ragged frames
-(n_node=[3,2], N=5): energy shape (5,1), energy_redu shape (2,1),
-energy_derv_r leading dim 5.  All entries must be finite.
-"""
-
+import pytest
 import torch
 
-from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-    _extend_graph_aparam,
+from deepmd.dpmodel.atomic_model.geometry import (
+    extend_graph_aparam,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
+    compact_nodes,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
@@ -68,61 +65,47 @@ def _make_model() -> EnergyModel:
     return EnergyModel(ds, ft, type_map=["A", "B"]).to(env.DEVICE)
 
 
-def _make_ragged_graph(device: torch.device) -> tuple[NeighborGraph, torch.Tensor]:
-    """Build a ragged graph with n_node=[3,2] (N=5).
-
-    Frame 0: atoms 0,1,2 — fully connected (6 directed edges within rcut).
-    Frame 1: atoms 3,4   — fully connected (2 directed edges within rcut).
-    Edge vectors are chosen to be small enough to fall within _RCUT.
-    """
-    rng = torch.Generator(device=device).manual_seed(GLOBAL_SEED)
-    # flat atom types (N=5)
-    atype = torch.tensor([0, 1, 0, 1, 0], dtype=torch.int64, device=device)
-    # n_node per frame
-    n_node = torch.tensor([3, 2], dtype=torch.int64, device=device)
-    # edge_index: all pairs within each frame (flat indices into [0,4])
-    # frame 0: 0↔1, 0↔2, 1↔2  (both directions = 6 edges)
-    # frame 1: 3↔4             (both directions = 2 edges)
-    src = torch.tensor([0, 1, 0, 2, 1, 2, 3, 4], dtype=torch.int64, device=device)
-    dst = torch.tensor([1, 0, 2, 0, 2, 1, 4, 3], dtype=torch.int64, device=device)
-    edge_index = torch.stack([src, dst], dim=0)  # (2, 8)
-    # edge_vec: random small vectors well within rcut
-    edge_vec = (
-        torch.rand(8, 3, dtype=torch.float64, device=device, generator=rng) * 0.5
-    ).detach()
-    edge_mask = torch.ones(8, dtype=torch.bool, device=device)
-    return NeighborGraph(n_node, edge_index, edge_vec, edge_mask, n_local=n_node), atype
-
-
 class TestGraphRagged:
     def setup_method(self) -> None:
-        self.model = _make_model()
-        self.model.eval()
+        self.model = _make_model().eval()
         self.device = env.DEVICE
-        self.graph, self.atype = _make_ragged_graph(self.device)
+        self.coord = torch.tensor(
+            [[0, 0, 0], [0.9, 0, 0], [0, 0.75, 0], [1, 0, 0], [1, 0.5, 1]],
+            dtype=torch.float64,
+            device=self.device,
+        )
+        self.atype = torch.tensor([0, 1, 0, 1, 0], device=self.device)
+        counts = self.atype.new_tensor([3, 2])
+        # All ordered pairs within the two frames.
+        index = self.atype.new_tensor(
+            [[0, 1, 0, 2, 1, 2, 3, 4], [1, 0, 2, 0, 2, 1, 4, 3]]
+        )
+        vectors = self.coord[index[0]] - self.coord[index[1]]
+        mask = torch.ones(len(vectors), dtype=torch.bool, device=self.device)
+        self.graph = NeighborGraph(counts, index, vectors, mask, n_local=counts)
 
-    def test_flat_output_shapes(self) -> None:
-        """Atomic outputs use the flat node axis and reductions use the frame axis."""
-        with torch.no_grad():
-            ret = self.model.forward_common_lower_graph(
-                GraphInputs(self.graph, self.atype), do_atomic_virial=True
-            )
+    @torch.no_grad()
+    def test_frame_outputs_match_independent_calls(self) -> None:
+        """A ragged graph preserves per-frame energies, forces and virials."""
+        ret = self.model.forward_common_lower_graph(
+            GraphInputs(self.graph, self.atype), do_atomic_virial=True
+        )
         assert all(not value.requires_grad for value in ret.values())
-        nodes = self.atype.numel()
-        frames = self.graph.n_node.numel()
-        assert ret["energy"].shape == (nodes, 1)
-        assert ret["energy_redu"].shape == (frames, 1)
-        assert ret["energy_derv_r"].shape[0] == nodes
-        assert ret["energy_derv_c"].shape[0] == nodes
-        assert ret["energy_derv_c_redu"].shape[0] == frames
-        for key in (
-            "energy",
-            "energy_redu",
-            "energy_derv_r",
-            "energy_derv_c",
-            "energy_derv_c_redu",
-        ):
-            assert torch.isfinite(ret[key]).all()
+        frames = [
+            self.model.call_common(
+                self.coord[None, atoms],
+                self.atype[None, atoms],
+                neighbor_graph_method="dense",
+                do_atomic_virial=True,
+            )
+            for atoms in (slice(0, 3), slice(3, 5))
+        ]
+        for key in ("energy", "energy_derv_r", "energy_derv_c"):
+            expected = torch.cat([frame[key][0] for frame in frames])
+            torch.testing.assert_close(ret[key], expected, rtol=1e-12, atol=1e-12)
+        for key in ("energy_redu", "energy_derv_c_redu"):
+            expected = torch.cat([frame[key] for frame in frames])
+            torch.testing.assert_close(ret[key], expected, rtol=1e-12, atol=1e-12)
 
     def test_halo_nodes_do_not_contribute_atomic_energy(self) -> None:
         n_local = torch.tensor([2, 1], dtype=torch.int64, device=self.device)
@@ -148,47 +131,6 @@ class TestGraphRagged:
             torch.tensor([1, 1, 0, 1, 0], dtype=torch.int32, device=self.device),
         )
 
-    def test_ragged_local_aparam_expands_to_halo_axis(self) -> None:
-        n_node = torch.tensor([3, 4], dtype=torch.int64, device=self.device)
-        n_local = torch.tensor([2, 1], dtype=torch.int64, device=self.device)
-        aparam = torch.tensor(
-            [
-                [[1.0, 2.0], [3.0, 4.0]],
-                [[5.0, 6.0], [99.0, 99.0]],
-            ],
-            dtype=torch.float64,
-            device=self.device,
-        )
-        actual = _extend_graph_aparam(aparam, n_node, n_local, 7)
-        expected = torch.tensor(
-            [
-                [1.0, 2.0],
-                [3.0, 4.0],
-                [0.0, 0.0],
-                [5.0, 6.0],
-                [0.0, 0.0],
-                [0.0, 0.0],
-                [0.0, 0.0],
-            ],
-            dtype=torch.float64,
-            device=self.device,
-        )
-        torch.testing.assert_close(actual, expected)
-
-    def test_zero_owned_aparam_expands_to_zeros(self) -> None:
-        n_node = torch.tensor([3], dtype=torch.int64, device=self.device)
-        n_local = torch.tensor([0], dtype=torch.int64, device=self.device)
-        aparam = torch.empty(
-            (1, 0, 2),
-            dtype=torch.float64,
-            device=self.device,
-        )
-        actual = _extend_graph_aparam(aparam, n_node, n_local, 3)
-        torch.testing.assert_close(
-            actual,
-            torch.zeros((3, 2), dtype=torch.float64, device=self.device),
-        )
-
     def test_invariant_to_charge_spin(self) -> None:
         """A descriptor without charge conditioning ignores frame charge and spin."""
         assert self.model.get_descriptor().get_dim_chg_spin() == 0
@@ -205,3 +147,63 @@ class TestGraphRagged:
                 assert with_cs[k] is None
             else:
                 torch.testing.assert_close(with_cs[k], v, rtol=1e-12, atol=1e-12)
+
+
+def test_ragged_local_aparam_expands_to_halo_axis() -> None:
+    n_node = torch.tensor([3, 4], dtype=torch.int64, device=env.DEVICE)
+    n_local = torch.tensor([2, 1], dtype=torch.int64, device=env.DEVICE)
+    aparam = torch.tensor(
+        [
+            [[1.0, 2.0], [3.0, 4.0]],
+            [[5.0, 6.0], [99.0, 99.0]],
+        ],
+        dtype=torch.float64,
+        device=env.DEVICE,
+    )
+    actual = extend_graph_aparam(aparam, n_node, n_local, 7)
+    expected = torch.tensor(
+        [
+            [1.0, 2.0],
+            [3.0, 4.0],
+            [0.0, 0.0],
+            [5.0, 6.0],
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ],
+        dtype=torch.float64,
+        device=env.DEVICE,
+    )
+    torch.testing.assert_close(actual, expected)
+
+
+def test_zero_owned_aparam_expands_to_zeros() -> None:
+    n_node = torch.tensor([3], dtype=torch.int64, device=env.DEVICE)
+    n_local = torch.tensor([0], dtype=torch.int64, device=env.DEVICE)
+    aparam = torch.empty(
+        (1, 0, 2),
+        dtype=torch.float64,
+        device=env.DEVICE,
+    )
+    actual = extend_graph_aparam(aparam, n_node, n_local, 3)
+    torch.testing.assert_close(
+        actual,
+        torch.zeros((3, 2), dtype=torch.float64, device=env.DEVICE),
+    )
+
+
+@pytest.mark.parametrize("size", [0, 2])
+def test_compaction_keeps_empty_frame_offsets(size: int) -> None:
+    counts = torch.tensor([0, size])
+    graph = NeighborGraph(
+        n_node=counts,
+        edge_index=torch.tensor([[1, 0], [0, 1]])[:, :size],
+        edge_vec=torch.zeros((size, 3)),
+        edge_mask=torch.ones(size, dtype=torch.bool),
+    )
+    compacted, kept = compact_nodes(graph, torch.ones(size, dtype=torch.bool))
+    torch.testing.assert_close(compacted.n_node, counts)
+    torch.testing.assert_close(kept, torch.arange(size))
+    torch.testing.assert_close(compacted.edge_index, graph.edge_index)
+    torch.testing.assert_close(compacted.edge_vec, graph.edge_vec)
+    torch.testing.assert_close(compacted.edge_mask, graph.edge_mask)

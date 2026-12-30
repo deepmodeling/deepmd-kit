@@ -6,51 +6,47 @@ from __future__ import (
 )
 
 import copy
+import hashlib
 import json
 import logging
 import os
-from pathlib import (
-    Path,
-)
 from typing import (
     TYPE_CHECKING,
 )
 
-from deepmd.config.bridging import (
-    BRIDGING_OPTIONS,
-    resolve_bridging_options,
-    route_canonical_learned_options,
-)
-from deepmd.config.model import (
-    FITTING_FIELD_ALIASES,
-    canonical_fields,
-)
-from deepmd.dpmodel.elements.type_map import (
-    get_index_between_two_maps,
-    map_pair_exclude_types,
-)
-from deepmd.pretrained import (
-    resolve_model_path,
+from deepmd.execution.checkpoint import (
+    checkpoint_model_params,
+    load_model_state,
 )
 from dpa_adapt._validation import (
     validate_fparam_dim,
+    validate_property,
 )
-from dpa_adapt.data.errors import (
-    DPADataError,
+from dpa_adapt.data.desc_cache import (
+    checkpoint_revision,
+)
+from dpa_adapt.data.loader import (
+    training_systems,
 )
 from dpa_adapt.evaluation import (
+    NeuralTask,
+)
+from dpa_adapt.training import (
+    TRAINING_INPUT,
+    TrainingSchedule,
+    adaptation_inputs,
     checkpoint_store,
-    evaluate_checkpoint,
-    expand_systems,
+    load_pretrained,
+    property_fitting_net,
+    property_loss,
+    resolve_pretrained,
+    train_model,
     training_checkpoint,
 )
 
 if TYPE_CHECKING:
-    from deepmd.train.progress.checkpoint import (
-        TrainingSource,
-    )
-    from dpa_adapt.mft import (
-        MFTFineTuner,
+    from pathlib import (
+        Path,
     )
 
 _LOG = logging.getLogger("dpa_adapt.trainer")
@@ -70,7 +66,6 @@ DPA3_DESCRIPTOR_DEFAULT = {
         "a_rcut_smth": 3.5,
         "a_sel": 300,
         "axis_neuron": 4,
-        "skip_stat": True,
         "a_compress_rate": 1,
         "a_compress_e_rate": 2,
         "a_compress_use_split": True,
@@ -96,208 +91,66 @@ DPA3_DESCRIPTOR_DEFAULT = {
     "use_econf_tebd": False,
 }
 
-DEFAULT_FITTING_NET = {
-    "type": "property",
-    "neuron": [240, 240, 240],
-    "activation_function": "tanh",
-    "resnet_dt": True,
-    "precision": "float32",
-}
-
 _VALID_LOSSES = ("mse", "smooth_mae")
 
 
-def _adaptation_model(params: dict) -> dict:
-    """Express a supported bridge in the same form as a single DPA task.
-
-    A shared descriptor requires a single learned component. Child-specific
-    exclusions cannot be transferred to the whole model without changing
-    the interactions of the other component.
-    """
-    if params.get("type") != "linear_ener":
-        if "descriptor" not in params:
-            raise ValueError("Adaptation requires a DPA descriptor.")
-        return params
-
-    children = params["models"]
-    learned = [child for child in children if "descriptor" in child]
-    inner = [child for child in children if child.get("type") == "inner_potential"]
+def _check_checkpoint(path: Path, step: int, config: dict) -> None:
+    """Confirm that a numbered checkpoint belongs to the requested property run."""
+    state = load_model_state(str(path))
+    model = checkpoint_model_params(state)
+    expected = config["model"]
+    recorded = model.get("info", {}).get("adaptation_source")
+    if recorded != expected.get("info", {}).get("adaptation_source"):
+        raise ValueError(
+            f"Checkpoint {path} does not identify the requested pretrained "
+            "model and task. Choose a fresh output_dir."
+        )
+    fitting = model.get("fitting_net", {})
+    fields = ("type", "property_name", "task_dim", "intensive", "numb_fparam")
     if (
-        len(children) != 2
-        or len(learned) != 1
-        or len(inner) != 1
-        or params.get("weights") != "sum"
+        not any(key.startswith("model.") for key in state)
+        or state["_extra_state"].get("train_infos", {}).get("step") != step
+        or model.get("type_map") != expected["type_map"]
+        or any(
+            fitting.get(key, 0) != expected["fitting_net"].get(key, 0) for key in fields
+        )
     ):
         raise ValueError(
-            "Adapting a linear_ener model requires the sum of one DPA model "
-            "and one inner_potential."
+            f"Checkpoint {path} does not match step {step}, the requested "
+            "property head or the element order. Choose a fresh output_dir."
         )
-    if any(
-        child.get("type_map", params["type_map"]) != params["type_map"]
-        or child.get("pair_exclude_types")
-        or child.get("atom_exclude_types")
-        for child in children
-    ):
-        raise ValueError(
-            "Adapting a bridged model requires a common type_map and "
-            "model-level exclusions on the composition."
-        )
-    model = dict(learned[0])
-    route_canonical_learned_options(params, model)
-    for key in ("type_map", "pair_exclude_types", "atom_exclude_types", "spin"):
-        if key in params:
-            model[key] = params[key]
-    model["bridging_method"] = inner[0].get("mode", "zbl")
-    options = resolve_bridging_options(inner[0])
-    model.update({f"bridging_{key}": value for key, value in options.items()})
-    return model
+    input_path = path.parent / TRAINING_INPUT
+    if input_path.is_file():
+        previous = json.loads(input_path.read_text())
+        if previous.get("model") != expected or any(
+            previous.get("training", {}).get(group) != config["training"][group]
+            for group in ("training_data", "validation_data")
+        ):
+            raise ValueError(
+                f"Model or dataset differs from {input_path}. Choose a fresh output_dir."
+            )
 
 
-def load_pretrained(path: str, branch: str | None) -> tuple[TrainingSource, dict, str]:
-    """Select the source descriptor for both transfer and fresh property heads."""
-    from deepmd.train.progress.checkpoint import (
-        TrainingSource,
-    )
-
-    source = TrainingSource.load(finetune_model=path)
-    assert source is not None
-    selected, params, name = source.select_finetune_head(branch)
-    return selected, _adaptation_model(params), name
-
-
-def adaptation_inputs(params: dict, type_map: list[str]) -> tuple[dict, list[int]]:
-    """Project the shared geometry and return the source index of each target type."""
-    indices, _ = get_index_between_two_maps(params["type_map"], type_map)
-
-    def pairs(values: list) -> list[list[int]]:
-        return [list(pair) for pair in map_pair_exclude_types(values, indices)]
-
-    descriptor = copy.deepcopy(params["descriptor"])
-    if descriptor.get("exclude_types"):
-        descriptor["exclude_types"] = pairs(descriptor["exclude_types"])
-    shared = {"descriptor": descriptor}
-    if params.get("pair_exclude_types"):
-        shared["pair_exclude_types"] = pairs(params["pair_exclude_types"])
-    shared.update({key: params[key] for key in BRIDGING_OPTIONS if key in params})
-    return shared, indices
-
-
-def property_fitting_net(
-    task: DPATrainer | MFTFineTuner, overrides: dict | None
-) -> dict:
-    """Build a fresh property head, including optional per-frame inputs."""
-    fitting = copy.deepcopy(DEFAULT_FITTING_NET)
-    fitting.update(
-        property_name=task.property_name,
-        task_dim=task.task_dim,
-        intensive=task.intensive,
-        seed=task.seed,
-    )
-    if task.fparam_dim:
-        fitting["numb_fparam"] = task.fparam_dim
-    if overrides:
-        fitting.update(canonical_fields(overrides, FITTING_FIELD_ALIASES["property"]))
-    return fitting
-
-
-def property_loss(loss_function: str = "mse") -> dict:
-    """Supervise the reduced property without introducing any derivative targets."""
-    return {"type": "property", "loss_func": loss_function, "metric": ["mae", "rmse"]}
-
-
-def training_options(task: DPATrainer | MFTFineTuner, *, property_task: bool) -> dict:
-    """Set the schedule and output paths shared by single and joint training."""
-    interval = task.decay_steps
-    if interval is None:
-        interval = 1000 if property_task else 5000
-    schedule = {
-        "type": "exp",
-        "start_lr": task.learning_rate,
-        "stop_lr": task.stop_lr,
-        "decay_steps": interval,
-    }
-    if task.warmup_steps > 0:
-        schedule["warmup_steps"] = task.warmup_steps
-    training = {
-        "numb_steps": task.max_steps,
-        "seed": task.seed,
-        "disp_freq": task.disp_freq,
-        "save_freq": task.save_freq,
-        "save_ckpt": os.path.join(task.output_dir, "model.ckpt"),
-        "disp_file": os.path.join(task.output_dir, "lcurve.out"),
-    }
-    if property_task:
-        training["gradient_max_norm"] = 5.0
-    return {"learning_rate": schedule, "training": training}
-
-
-def training_systems(spec: str | list[str], label: str, fparam_dim: int) -> list[str]:
-    """Expand an input once and validate frame parameters before training."""
-    import numpy as np
-
-    systems = expand_systems(spec, label)
-    if fparam_dim == 0:
-        return systems
-    for system in systems:
-        for folder in sorted(Path(system).glob("set.*")):
-            path = folder / "fparam.npy"
-            if not path.is_file():
-                raise DPADataError(f"fparam_dim={fparam_dim} but {path} is missing.")
-            shape = np.load(path, mmap_mode="r").shape
-            if len(shape) != 2 or shape[1] != fparam_dim:
-                raise DPADataError(
-                    f"{path} has shape {shape}, expected a 2-D array "
-                    f"with shape (n_frames, {fparam_dim})."
-                )
-            count = np.load(folder / "coord.npy", mmap_mode="r").shape[0]
-            if shape[0] != count:
-                raise DPADataError(
-                    f"{path} has {shape[0]} rows but set {folder} has {count} frames."
-                )
-    return systems
-
-
-def train_model(
-    config: dict,
-    input_path: Path,
-    source: TrainingSource | None,
-    *,
-    preserve_descriptor_task: bool = False,
-) -> None:
-    """Record the input and run property or joint training on the selected source."""
-    from deepmd.train.workflow import (
-        train_from_config,
-    )
-
-    input_path.write_text(json.dumps(config, indent=2))
-    train_from_config(
-        config,
-        source,
-        preserve_descriptor_task=preserve_descriptor_task,
-        input_file=str(input_path),
-    )
-
-
-class DPATrainer:
+class DPATrainer(TrainingSchedule):
     """
     Train a downstream property head with a frozen or trainable descriptor.
 
     Parameters
     ----------
     pretrained : str or None
-        Path to a DPA pretrained checkpoint (.pt). ``None`` means Scratch.
+        Path to a DPA pretrained checkpoint (.pt). ``None`` trains from scratch.
     init_branch : str
         Branch name in the checkpoint used to initialize the descriptor.
         Only consulted when ``pretrained`` is given.
     freeze_backbone : bool
-        If True, freeze the descriptor (LP mode). Requires ``pretrained``.
+        Freeze the descriptor when True. Requires ``pretrained``.
     property_name : str
         Name of the property npy file under ``set.000/`` (e.g. ``"homo"``).
         Must be a valid Python identifier.
     task_dim : int
         Output dimensionality of the property head. Must be ``>= 1``.
     intensive : bool
-        Whether the property is intensive (mean-pool) or extensive (sum).
+        Average atomic contributions within a frame when True, otherwise sum them.
     train_systems, valid_systems : str or list[str]
         Globs (or list of globs) resolving to deepmd/npy system directories.
         Both required.
@@ -305,9 +158,7 @@ class DPATrainer:
         Element symbols, inferred from the selected pretrained task when omitted.
         Required when training from scratch.
     fitting_net_params : dict, optional
-        Overrides for the property head config (shallow-merged onto the
-        defaults). The defaults are ``DEFAULT_FITTING_NET`` plus
-        ``property_name``, ``task_dim``, ``intensive``, ``seed``.
+        Override the default property head settings, including the label and width.
     fparam_dim : int
         Number of conditioning values in each row of fparam.npy.
     learning_rate, stop_lr : float
@@ -345,7 +196,7 @@ class DPATrainer:
         fparam_dim: int = 0,
         learning_rate: float = 1e-3,
         stop_lr: float = 1e-5,
-        decay_steps: int = 1000,
+        decay_steps: int | None = 1000,
         warmup_steps: int = 0,
         max_steps: int = 100_000,
         batch_size: str | int = "auto:512",
@@ -368,26 +219,31 @@ class DPATrainer:
             raise ValueError("type_map must be a list of element symbol strings.")
         if freeze_backbone and pretrained is None:
             raise ValueError(
-                "LP requires a pretrained checkpoint to freeze. "
-                "Set freeze_backbone=False for Scratch, or pass a pretrained ckpt."
+                "Freezing the descriptor requires a pretrained checkpoint. "
+                "Provide pretrained or set freeze_backbone=False."
             )
         if pretrained is not None:
-            pretrained = resolve_model_path(os.fspath(pretrained))
+            pretrained = resolve_pretrained(os.fspath(pretrained))
             if not os.path.isfile(pretrained):
                 raise ValueError(f"pretrained checkpoint not found: {pretrained!r}.")
-        if not isinstance(property_name, str) or not property_name.isidentifier():
-            raise ValueError(
-                f"property_name must be a valid Python identifier "
-                f"(no spaces or slashes); got {property_name!r}."
-            )
-        if not isinstance(task_dim, int) or task_dim < 1:
-            raise ValueError(f"task_dim must be an int >= 1; got {task_dim!r}.")
+        validate_property(property_name, task_dim)
         if loss_function not in _VALID_LOSSES:
             raise ValueError(
                 f"loss_function must be one of {_VALID_LOSSES}; got {loss_function!r}."
             )
         validate_fparam_dim(fparam_dim)
 
+        super().__init__(
+            learning_rate=learning_rate,
+            stop_lr=stop_lr,
+            decay_steps=decay_steps,
+            warmup_steps=warmup_steps,
+            max_steps=max_steps,
+            seed=seed,
+            output_dir=output_dir,
+            save_freq=save_freq,
+            disp_freq=disp_freq,
+        )
         self.pretrained = pretrained
         self.init_branch = init_branch
         self.freeze_backbone = freeze_backbone
@@ -399,40 +255,47 @@ class DPATrainer:
         self.type_map = type_map
         self.fitting_net_params = fitting_net_params
         self.fparam_dim = fparam_dim
-        self.learning_rate = learning_rate
-        self.stop_lr = stop_lr
-        self.decay_steps = decay_steps
-        self.warmup_steps = warmup_steps
-        self.max_steps = max_steps
         self.batch_size = batch_size
         self.loss_function = loss_function
-        self.seed = seed
-        self.output_dir = output_dir
-        self.save_freq = save_freq
-        self.disp_freq = disp_freq
 
     @property
     def mode(self) -> str:
+        """Return LP for a frozen descriptor or FT for a trainable one, including scratch."""
         return "LP" if self.freeze_backbone else "FT"
 
     def _build_config(self, params: dict | None = None) -> dict:
-        config = training_options(self, property_task=True)
+        config = self.training_options(property_task=True)
+        fitting = property_fitting_net(
+            self.property_name,
+            self.task_dim,
+            intensive=self.intensive,
+            seed=self.seed,
+            fparam_dim=self.fparam_dim,
+            overrides=self.fitting_net_params,
+        )
         for group, systems in (
             ("training_data", self.train_systems),
             ("validation_data", self.valid_systems),
         ):
             config["training"][group] = {
-                "systems": training_systems(systems, group, self.fparam_dim),
+                "systems": training_systems(
+                    systems, group, fitting.get("numb_fparam", 0)
+                ),
                 "batch_size": self.batch_size,
             }
         if params is None:
             model = {"descriptor": copy.deepcopy(DPA3_DESCRIPTOR_DEFAULT)}
+            model["descriptor"]["seed"] = self.seed
         else:
-            model, _ = adaptation_inputs(params, self.type_map)
+            model, _ = adaptation_inputs(
+                params,
+                self.type_map,
+                trainable=not self.freeze_backbone,
+                seed=self.seed,
+            )
             model["finetune_head"] = "RANDOM"
         model["type_map"] = self.type_map
-        model["descriptor"].update(trainable=not self.freeze_backbone, seed=self.seed)
-        model["fitting_net"] = property_fitting_net(self, self.fitting_net_params)
+        model["fitting_net"] = fitting
         config["model"] = model
         config["loss"] = property_loss(self.loss_function)
         return config
@@ -448,42 +311,36 @@ class DPATrainer:
 
         Notes
         -----
-        Idempotency: training is skipped if a checkpoint at step
-        ``>= max_steps`` exists in ``output_dir``. If ``max_steps`` is
-        increased between runs (i.e. only a shorter checkpoint exists),
-        training is restarted from ``pretrained`` — checkpoint resumption is
-        not supported.
+        Training reuses a matching checkpoint at or beyond ``max_steps``.
+        A higher step limit starts a fresh run from the initial model.
+        Use a separate directory when changing the experiment.
         """
-        os.makedirs(self.output_dir, exist_ok=True)
-
-        latest, step = checkpoint_store(self.output_dir).latest()
-        if latest is not None and step >= self.max_steps:
-            _LOG.info("Using existing training checkpoint %s", latest)
-            return str(latest)
-
-        source = params = None
+        source = params = head = None
         if self.pretrained is not None:
-            source, params, _ = load_pretrained(self.pretrained, self.init_branch)
+            source, params, head = load_pretrained(self.pretrained, self.init_branch)
             if self.type_map is None:
                 self.type_map = list(params["type_map"])
         config = self._build_config(params)
-        output = Path(self.output_dir)
-        for label, group in (("train", "training_data"), ("valid", "validation_data")):
-            systems = config["training"][group]["systems"]
-            (output / f"manifest_{label}.txt").write_text("\n".join(systems) + "\n")
+        if source is not None:
+            # A fresh fitting head does not identify the descriptor's source task.
+            # Keep the local checkpoint path out of exported model metadata.
+            revision = json.dumps(checkpoint_revision(source.path)).encode()
+            config["model"]["info"] = {
+                "adaptation_source": {
+                    "head": head,
+                    "revision": hashlib.sha256(revision).hexdigest(),
+                }
+            }
+        latest, step = checkpoint_store(self.output_dir).latest()
+        if latest is not None and step >= self.max_steps:
+            _check_checkpoint(latest, step, config)
+            _LOG.info("Using existing training checkpoint %s", latest)
+            return str(latest)
 
-        train_model(
-            config,
-            output / "input.json",
-            source,
-            preserve_descriptor_task=self.freeze_backbone,
-        )
+        train_model(config, source, preserve_descriptor_task=self.freeze_backbone)
         return training_checkpoint(self.output_dir)
 
     def evaluate(self, test_systems: str | list[str]) -> dict:
         """Return MAE, RMSE and the counts of frames and systems across the test set."""
-        result = evaluate_checkpoint(
-            training_checkpoint(self.output_dir),
-            expand_systems(test_systems, "test_systems"),
-        )
-        return {key: result[key] for key in ("mae", "rmse", "n_frames", "n_systems")}
+        task = NeuralTask(training_checkpoint(self.output_dir))
+        return dict(task.evaluate(test_systems, include_r2=False, include_arrays=False))

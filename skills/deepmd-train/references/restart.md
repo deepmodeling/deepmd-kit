@@ -21,14 +21,22 @@ training `.pt` for resuming. A deployment archive lacks the optimizer.
 
 ## Resume with the same samples
 
-Work from the original run directory. Retain the original input, data
+Work from the original run directory. Retain the resolved network, data
 paths and contents, element and task order, shared references, spin
 settings, exclusions, trainable layers, optimizer, precision, schedule
 and process count. Preserve the seed, batching and sampling settings.
-Use the original launcher for a distributed run.
+Use the original launcher for a distributed run. Restore all tasks in
+their original `model_dict` order.
+
+If initialization or fine-tuning inherited networks with
+`--use-pretrain-script`, use the resolved target input (for example,
+`out.json`) in place of `input.json` below. The restart command needs the
+inherited architecture in place of empty network objects. Current
+checkpoints can restore shared links. For older checkpoints that lack these links,
+restore the original sharing references with the resolved settings.
 
 ```bash
-dp train input.json --restart model.ckpt.pt
+dp train input.json --restart model.ckpt.pt -o resumed.json
 ```
 
 The default link points to the latest saved step. Use a numbered file
@@ -47,24 +55,25 @@ from the total length.
 The full checkpoint restores weights and buffers, optimizer, schedule
 position and applicable loss scaling and moving averages. Current
 checkpoints record sampling positions and random streams for the
-next batch. For a reproducibility check, replay the second step of
-`dp skills read deepmd-train`. Compare its rate and errors with the
-uninterrupted row, then compare saved predictions on identical frames.
+next batch. For a reproducibility check, use **Resume from
+step 1** in `water/quickstart/README.md` from `dp skills example water`.
+Compare the rate and errors with the uninterrupted row, then compare
+saved predictions on identical frames.
 
 ## Resolve a restart failure
 
-- **Missing optimizer or step.** Find the regular training checkpoint.
-  An EMA snapshot stores averaged weights for inference or initialization.
+- **Missing optimizer or step.** An exponential moving average (EMA)
+  snapshot such as `model_ema.ckpt.pt` contains averaged weights. Resume
+  from the regular training checkpoint, such as `model.ckpt.pt`.
   Using `--init-model` starts a separate optimization.
-- **Task, parameter or element mismatch.** Restore the original input.
-  Expanded model entries alone may lose the references that define
-  sharing. Restore all tasks together. To extract one task, use
-  `--finetune` or `dp freeze` with `--task`.
+- **Task, parameter or element mismatch.** Compare the resolved network
+  settings, element order and shared components with the original run.
+  To extract one task, use `--finetune` or `dp freeze` with `--task`.
 - **Different data order.** Restore system paths, HDF5 groups, file
   contents, seeds and sampling rules. Changing the number of processes
   restarts the sampling streams. Older checkpoints without saved
-  positions can also repeat batches. Missing random states limit
-  reproducibility even with the same weights.
+  positions can also repeat batches. If model random states are missing,
+  stochastic operations can give a different update on the same batch.
 - **Intentional change of data or task sampling.** Set
   `training.reset_data_progress` to `true` for that restart only.
   This retains the optimizer and step but restarts data and task
@@ -87,7 +96,7 @@ Keep independent copies of milestones you want to retain indefinitely.
 
 ## Evaluate averaged weights
 
-For an exponential moving average (EMA), set `training.enable_ema` to
+For EMA, set `training.enable_ema` to
 `true` with `training.zero_stage` 0 or 1. The default `ema_decay` of
 0.999 gives each successful update a weight of 0.001 and retains 0.999
 of the preceding average. With the default checkpoint prefix, evaluate

@@ -9,13 +9,25 @@ import logging
 from contextlib import (
     ExitStack,
 )
+from itertools import (
+    chain,
+)
+from pathlib import (
+    Path,
+)
 from typing import (
     TYPE_CHECKING,
 )
 
+from deepmd.pretrained import (
+    resolve_model_path,
+)
+
 from .arguments import (
     command,
+    configure_logging,
     data_options,
+    deferred_logging,
     system_option,
     task_option,
 )
@@ -42,15 +54,14 @@ def _systems(
     """Preserve listed system order or discover systems in supported formats."""
     from deepmd.data.paths import (
         expand_sys_str,
+        read_system_list,
     )
 
     if datafile is not None:
-        with open(datafile) as datalist:
-            systems = [line.strip() for line in datalist if line.strip()]
-    else:
-        systems = expand_sys_str(system, formats=formats)
+        return read_system_list(datafile)
+    systems = expand_sys_str(system, formats=formats)
     if not systems:
-        raise RuntimeError("Did not find valid system")
+        raise RuntimeError(f"No supported systems found under {system!r}.")
     return systems
 
 
@@ -65,7 +76,7 @@ def _configured_systems(
         resolve_task,
     )
     from deepmd.config.compat import (
-        update_deepmd_input,
+        data_sections,
     )
     from deepmd.config.input import (
         j_loader,
@@ -77,36 +88,41 @@ def _configured_systems(
         resolve_data_groups,
     )
 
-    config = update_deepmd_input(j_loader(source))
+    config = data_sections(j_loader(source))
     training = config.get("training", {})
     model_head: CheckpointHead = head
+    selected = None
     if "data_dict" in training:
         cascade_top_level_defaults(config["model"])
         requested = data_task if data_task is not None else head
         selected = resolve_task(config["model"]["model_dict"], requested)
-        training = training["data_dict"][selected.name]
+        training = training["data_dict"].get(selected.name, {})
         if data_task is None:
             model_head = selected
     elif data_task is not None:
         raise ValueError("--data-task requires a multi-task data configuration.")
-    params = training.get(f"{kind}_data")
-    if not params:
-        raise RuntimeError(f"No {kind} data found in input json")
+    key = f"{kind}_data"
+    params = training.get(key)
+    if params is None:
+        task = f" for task {selected.name!r}" if selected is not None else ""
+        raise RuntimeError(f"No {key} configuration{task} in {source!r}.")
     systems = [path for group in resolve_data_groups(params) for path in group.systems]
-    if not systems:
-        raise RuntimeError("Did not find valid system")
     return systems, model_head
 
 
 def _test(args: argparse.Namespace) -> None:
     from deepmd.data import random as dp_random
-    from deepmd.evaluation.compare import (
-        build_tester,
+    from deepmd.data.paths import (
+        system_files,
     )
-    from deepmd.infer import (
-        DeepEval,
+    from deepmd.evaluation.compare import (
+        evaluate_dataset,
+    )
+    from deepmd.evaluation.dataset import (
+        DetailFiles,
     )
 
+    source = resolve_model_path(args.model) if args.log_path else args.model
     model_head: CheckpointHead = args.head
     if args.train_json is not None or args.valid_json is not None:
         training = args.train_json is not None
@@ -120,27 +136,38 @@ def _test(args: argparse.Namespace) -> None:
         raise ValueError("--data-task requires --train-data or --valid-data.")
     else:
         systems = _systems(args.system, args.datafile, formats=("deepmd", "lmdb"))
-    if args.rand_seed is not None:
-        dp_random.seed(args.rand_seed % (2**32))
-
-    with DeepEval(args.model, head=model_head) as model:
-        tester = build_tester(model, atomic=args.atomic, symm_virial=args.symm_virial)
-        if args.symm_virial:
-            log.info("# symm_v=1")
-        errors = tester.evaluate_systems(
+    config = args.train_json or args.valid_json
+    manifests = [Path(path) for path in (config, args.datafile) if path is not None]
+    files = chain([source], manifests, system_files(systems))
+    with deferred_logging(args, files) as logs:
+        if config is not None:
+            log.info(
+                "Reading system paths from %s without training batch-size filters.",
+                config,
+            )
+        if args.rand_seed is not None:
+            dp_random.seed(args.rand_seed % (2**32))
+        details = (
+            DetailFiles(Path(args.detail_file), (*manifests, *logs))
+            if args.detail_file is not None
+            else None
+        )
+        evaluate_dataset(
+            source,
             systems,
-            type_map=model.get_type_map(),
+            head=model_head,
+            atomic=args.atomic,
+            symm_virial=args.symm_virial,
             shuffle_test=args.shuffle_test,
             numb_test=args.numb_test,
-            detail_file=args.detail_file,
+            detail_file=details,
         )
-    log.info("# ----------weighted average of errors----------- ")
-    log.info("# number of systems : %d", len(systems))
-    tester.log_errors(errors)
-    log.info("# ----------------------------------------------- ")
 
 
 def _deviation(args: argparse.Namespace) -> None:
+    from deepmd.data.paths import (
+        system_files,
+    )
     from deepmd.evaluation.model_devi import (
         make_model_devi,
     )
@@ -149,8 +176,14 @@ def _deviation(args: argparse.Namespace) -> None:
     )
 
     systems = _systems(args.system)
+    sources = (
+        [resolve_model_path(path) for path in args.models]
+        if args.log_path
+        else args.models
+    )
+    configure_logging(args, chain([args.output], sources, system_files(systems)))
     with ExitStack() as stack:
-        models = [stack.enter_context(DeepPot(path)) for path in args.models]
+        models = [stack.enter_context(DeepPot(path)) for path in sources]
         make_model_devi(
             models=models,
             systems=systems,
@@ -164,7 +197,11 @@ def _deviation(args: argparse.Namespace) -> None:
 
 
 def _features(args: argparse.Namespace) -> None:
+    from deepmd.data.paths import (
+        system_files,
+    )
     from deepmd.evaluation.features import (
+        descriptor_files,
         write_descriptors,
         write_embeddings,
     )
@@ -173,16 +210,38 @@ def _features(args: argparse.Namespace) -> None:
     )
 
     systems = _systems(args.system, args.datafile)
-    write = write_descriptors if args.command == "eval-desc" else write_embeddings
-    with DeepEval(args.model, head=args.head) as model:
-        write(model, systems=systems, output=args.output, dtype=args.dtype)
+    source = resolve_model_path(args.model) if args.log_path else args.model
+    descriptors = args.command == "eval-desc"
+    targets = (
+        descriptor_files(systems, args.output)
+        if descriptors and args.log_path
+        else [args.output]
+    )
+    configure_logging(
+        args, chain([source, args.datafile], targets, system_files(systems))
+    )
+    write = write_descriptors if descriptors else write_embeddings
+    with DeepEval(source, head=args.head) as model:
+        write(
+            model,
+            systems=systems,
+            output=args.output,
+            dtype=args.dtype,
+            datafile=args.datafile,
+        )
 
 
 def _neighbors(args: argparse.Namespace) -> None:
+    from deepmd.data.paths import (
+        system_files,
+    )
+
     from .neighbor_stat import (
         neighbor_stat,
     )
 
+    systems = _systems(args.system, formats=("deepmd", "lmdb")) if args.log_path else ()
+    configure_logging(args, system_files(systems))
     neighbor_stat(
         system=args.system,
         rcut=args.rcut,
@@ -212,15 +271,15 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--train-data",
         dest="train_json",
         metavar="INPUT",
-        help="Read training systems from this input. Relative paths start in the "
-        "working directory.",
+        help="Read training system paths from a JSON or YAML input, relative to "
+        "the working directory. Training batch-size filters do not apply.",
     )
     data.add_argument(
         "--valid-data",
         dest="valid_json",
         metavar="INPUT",
-        help="Read validation systems from this input. Relative paths start in the "
-        "working directory.",
+        help="Read validation system paths from a JSON or YAML input, relative to "
+        "the working directory. Training batch-size filters do not apply.",
     )
     task_option(test)
     test.add_argument(
@@ -234,7 +293,8 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--numb-test",
         default=0,
         type=int,
-        help="Maximum frames per system. Zero selects all frames (default).",
+        help="Maximum frames per system, or per atom count in an LMDB dataset. "
+        "Zero selects all frames (default).",
     )
     test.add_argument(
         "--shuffle-test", action="store_true", help="Shuffle frames before selection."

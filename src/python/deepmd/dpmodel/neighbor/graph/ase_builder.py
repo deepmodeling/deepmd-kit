@@ -19,7 +19,11 @@ from typing import (
 
 import numpy as np
 
+from deepmd.dpmodel.array_api import (
+    to_numpy_array,
+)
 from deepmd.dpmodel.neighbor.region import (
+    cell_indices,
     image_order,
     normalize_coord,
 )
@@ -43,11 +47,13 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import (
         Array,
     )
+    from deepmd.dpmodel.neighbor.exclusions import (
+        PairExcludeMask,
+    )
 
     from .graph import (
         GraphLayout,
         NeighborGraph,
-        PairExcludeMask,
     )
 
 
@@ -64,8 +70,8 @@ def ase_search_ijs(
         )
     except ImportError as e:
         raise ImportError(
-            "build_neighbor_graph_ase requires the optional 'ase' package; "
-            "install ase or use neighbor-graph method 'dense'."
+            "ASE neighbor search requires the optional 'ase' package. "
+            "Install it with 'pip install ase'."
         ) from e
 
     atoms = Atoms(positions=positions, cell=cell, pbc=cell is not None)
@@ -76,25 +82,20 @@ def _search_frames(
     coord: Array, atype: Array, box: Array | None, n_node: Array | None, rcut: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Search each nonempty frame and restore its original local atom indices."""
-
-    def _to_cpu_numpy(x: Array) -> np.ndarray:
-        return np.asarray(x.detach().cpu()) if hasattr(x, "detach") else np.asarray(x)
-
-    coord_np = _to_cpu_numpy(coord)
-    atype_np = _to_cpu_numpy(atype)
+    coord_np = to_numpy_array(coord)
+    atype_np = to_numpy_array(atype)
     if n_node is None:
-        if (
-            coord_np.ndim != 3
-            or coord_np.shape[-1] != 3
-            or atype_np.shape != coord_np.shape[:2]
+        if atype_np.ndim != 2 or coord_np.shape not in (
+            (*atype_np.shape, 3),
+            (atype_np.shape[0], 3 * atype_np.shape[1]),
         ):
             raise ValueError(
                 "rectangular coord and atype must match; packed coordinates require n_node"
             )
-        nf, nloc = coord_np.shape[:2]
+        nf, nloc = atype_np.shape
         counts = np.full(nf, nloc, dtype=np.int64)
     else:
-        counts = _to_cpu_numpy(n_node)
+        counts = to_numpy_array(n_node)
         if (
             counts.ndim != 1
             or counts.dtype.kind not in "iu"
@@ -110,7 +111,7 @@ def _search_frames(
     coord_np = coord_np.reshape(-1, 3)
     atype_np = atype_np.reshape(-1)
     offsets = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
-    box_np = _to_cpu_numpy(box).reshape(nf, 3, 3) if box is not None else None
+    box_np = to_numpy_array(box).reshape(nf, 3, 3) if box is not None else None
 
     centers, neighbors, shifts, frames = [], [], [], []
     for frame, (start, end) in enumerate(pairwise(offsets)):
@@ -118,7 +119,23 @@ def _search_frames(
         if not keep.size:
             continue
         cell = None if box_np is None else box_np[frame]
-        i, j, image = ase_search_ijs(coord_np[start:end][keep], cell, rcut)
+        positions = coord_np[start:end][keep]
+        if cell is not None:
+            wrap = cell_indices(positions, np.linalg.inv(cell))
+            positions = positions - wrap @ cell
+        # ASE uses a strict radius in double precision. Cover rounding in
+        # the image translation and norm, then apply the inclusive cutoff
+        # to the same endpoint differences as the dense search.
+        eps = np.finfo(np.result_type(positions.dtype, np.float32)).eps
+        extent = np.abs(positions).max() if cell is not None else 0.0
+        radius = rcut + 8 * eps * (rcut + extent)
+        i, j, image = ase_search_ijs(positions, cell, float(radius))
+        sources = positions[j]
+        if cell is not None:
+            sources += image.astype(cell.dtype) @ cell
+            image = image + (wrap[i] - wrap[j]).astype(np.int64)
+        valid = np.linalg.norm(sources - positions[i], axis=-1) <= rcut
+        i, j, image = i[valid], j[valid], image[valid]
         centers.append(keep[i])
         neighbors.append(keep[j])
         shifts.append(np.asarray(image, dtype=np.int64).reshape(-1, 3))
@@ -145,55 +162,17 @@ def build_neighbor_graph_ase(
 ) -> NeighborGraph:
     """Build a full neighbor graph using the ASE cell list.
 
-    Per frame, ASE ``neighbor_list("ijS", atoms, rcut)`` returns center ``i``,
-    neighbor ``j`` and periodic shift ``S`` such that the neighbor image sits at
-    ``positions[j] + S @ cell``. These map directly to the graph convention
-    (src=neighbor=j, dst=center=i), and the edge list is fed to
-    :func:`neighbor_graph_from_ijs` which recomputes ``edge_vec`` from
-    ``coord``/``box`` (ASE's distance vectors are discarded for convention +
-    differentiability consistency).
+    ASE supplies centers, neighbors and lattice shifts. Recompute
+    displacements from the input coordinates and cell to retain derivatives.
 
-    Parameters
-    ----------
-    coord
-        Rectangular (nf, nloc, 3) or frame-major packed (N, 3) coordinates.
-    atype
-        (nf, nloc) or packed (N,) local atom types; ``type < 0`` marks a virtual atom, excluded
-        as center and neighbor (the search itself is type-blind).
-    box
-        (nf, 3, 3) simulation cell, or ``None`` for non-periodic.
-    rcut
-        cutoff radius.
-    layout
-        edge-axis length policy; ``None`` => dynamic (torch) with ``min_edges`` guards.
-    n_node
-        For packed coordinates and flat atom types, the number of nodes in each frame.
-    with_csr
-        Whether to construct destination/source CSR views for a consumer that
-        requires edge-grouped reductions.
-    canonicalize
-        Whether to reorder every edge field into destination-major form. Implies
-        ``with_csr=True``.
-    pair_excl
-        Optional :class:`~deepmd.dpmodel.neighbor.graph.graph.PairExcludeMask`
-        for model-level ``pair_exclude_types``. When given,
-        :func:`apply_pair_exclusion` is applied after the geometric search. ``None``
-        (default) leaves all geometrically valid edges present.
-    compact
-        Passed to :func:`apply_pair_exclusion`; see that function for details.
-        Ignored when ``pair_excl`` is ``None``.
+    Rectangular inputs have coordinates with shape (nf, nloc, 3) or
+    (nf, 3 * nloc) and types with shape (nf, nloc). Packed inputs have
+    shape (N, 3) and (N,) and require a node count per frame in n_node.
+    Exclude negative types at both endpoints. Omit the cell for nonperiodic frames.
 
-    Returns
-    -------
-    graph
-        The carry-all :class:`NeighborGraph` over the LOCAL atoms
-        (one contiguous block per frame), with ``edge_vec`` recomputed
-        differentiably from ``coord``/``box``.
-
-    Raises
-    ------
-    ImportError
-        if the optional ``ase`` package is not installed.
+    Layout and CSR options follow :func:`build_neighbor_graph`. Apply the
+    optional :class:`~deepmd.dpmodel.neighbor.exclusions.PairExcludeMask`
+    after the search, with compaction as in :func:`apply_pair_exclusion`.
     """
     i_all, j_all, shifts, frame_ids, counts = _search_frames(
         coord, atype, box, n_node, rcut
@@ -246,6 +225,10 @@ def ase_candidates(
     rcut: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Refresh one frame's ASE pairs and measure their current distances.
+
+    Supply a dedicated neighbor-list instance. Evaluation may update its
+    cutoffs, pair options and cached positions. A change of shape, pair
+    options or insufficient coverage requires a rebuild.
 
     Returns
     -------
@@ -305,35 +288,6 @@ def ase_candidates(
     return dst, src, images, shifts, distance
 
 
-def _bounded_edges(
-    dst: np.ndarray,
-    src: np.ndarray,
-    shifts: np.ndarray | None,
-    distance: np.ndarray,
-    nloc: int,
-    limit: int,
-    radius: float,
-) -> np.ndarray:
-    """Resolve equal distances by image and owner before truncating each row."""
-    # Keep the complete group at the last slot, including ties beyond limit.
-    counts = np.bincount(dst, minlength=nloc)
-    ids, slots = rank_candidate_rows(distance, counts, len(distance), radius)
-    lengths = distance[ids]
-    equal = (slots[1:] != 0) & (lengths[1:] == lengths[:-1])
-    if np.any(equal):
-        # A new row or distance starts a group. Assign its ID before
-        # extending the tie mask to include the group's first edge.
-        tied = np.concatenate(([False], equal))
-        group = np.cumsum(~tied)
-        tied[:-1] |= equal
-        edges = ids[tied]
-        priority = src[edges]
-        if shifts is not None:
-            priority += image_ranks(shifts.take(edges, axis=0)) * nloc
-        ids[tied] = edges[np.lexsort((priority, group[tied]))]
-    return ids[slots < limit]
-
-
 def ase_image_edges(
     neighbor_list: NewPrimitiveNeighborList,
     coords: np.ndarray,
@@ -382,8 +336,14 @@ def ase_image_edges(
             if cell is not None:
                 ranks.append(image_ranks(offsets.take(ids, axis=0)))
         else:
-            shifts = offsets if cell is not None else None
-            ids = _bounded_edges(dst, src, shifts, distance, nloc, limit, radius)
+            ids, _ = rank_candidate_rows(
+                distance,
+                np.bincount(dst, minlength=nloc),
+                limit,
+                radius,
+                owners=src,
+                shifts=offsets if cell is not None else None,
+            )
         offset = frame * nloc
         frames.append((dst[ids] + offset, src[ids] + offset, images.take(ids, axis=0)))
 

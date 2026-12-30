@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Index mappings between atom type lists."""
 
-import logging
+import array_api_compat
 
-log = logging.getLogger(__name__)
+from deepmd.dpmodel.array_api import (
+    Array,
+    xp_take_rows,
+)
 
 
 def type_indices(source: list[str], target: list[str]) -> list[int]:
@@ -26,10 +29,22 @@ def get_index_between_two_maps(
 ) -> tuple[list[int], bool]:
     """Return transfer indices and whether the target requires fresh rows."""
     indices = type_indices(old_map, new_map)
-    missing = [name for name, i in zip(new_map, indices, strict=True) if i < 0]
-    if missing:
-        log.warning("Initializing parameters for unseen atom types %s.", missing)
-    return indices, bool(missing)
+    return indices, any(i < 0 for i in indices)
+
+
+def remap_type_rows(value: Array, remap_index: list[int]) -> Array:
+    """Select rows in target order, including appended rows for unseen types.
+
+    Negative indices refer to rows at the end of the extended source table.
+    Convert them to nonnegative indices for the device gather.
+    """
+    xp = array_api_compat.array_namespace(value)
+    indices = xp.asarray(
+        [i if i >= 0 else i + value.shape[0] for i in remap_index],
+        dtype=xp.int64,
+        device=array_api_compat.device(value),
+    )
+    return xp_take_rows(value, indices)
 
 
 def map_atom_ener(

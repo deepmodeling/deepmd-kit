@@ -1,20 +1,32 @@
 # Run two water dynamics steps with i-PI
 
 Use the CPU `model.pt2` from the [DPA4C quickstart](../../quickstart/README.md).
-Install i-PI and the `dp_ipi` driver. Run both commands from `examples/`.
+Install i-PI and the `dp_ipi` driver. Run both commands on the same host
+from the directory containing `model.pt2` and `deployment/`, either the
+extracted `water/` or a copy of `examples/`. The example includes the
+[server input](input.xml), [initial structure](conf.xyz) and
+[driver configuration](water.json).
 
 Start the server in the first terminal.
 
-```sh
+<!-- ipi-server -->
+
+```bash
 i-pi deployment/ipi/input.xml
 ```
 
-When i-PI creates the `deepmd-water` Unix socket, start the driver in
-a second terminal on the same host.
+<!-- /ipi-server -->
 
-```sh
+When i-PI creates the `deepmd-water` Unix socket, start the driver in
+a second terminal with the same working directory and environment.
+
+<!-- ipi-driver -->
+
+```bash
 dp_ipi deployment/ipi/water.json
 ```
+
+<!-- /ipi-driver -->
 
 [The XYZ file](conf.xyz) gives the first frame of the tiny water dataset
 in Å. The driver reads the atom order and maps O to 0 and H to 1.

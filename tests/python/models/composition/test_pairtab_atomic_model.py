@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import unittest
-from unittest.mock import (
-    patch,
+from pathlib import (
+    Path,
 )
 
 import numpy as np
+import pytest
 
 from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
     PairTabAtomicModel,
@@ -14,230 +14,120 @@ from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
 
+from .terms import (
+    TABLE,
+)
 
-class TestPairTab(unittest.TestCase):
-    @patch("numpy.loadtxt")
-    def setUp(self, mock_loadtxt) -> None:
-        file_path = "dummy_path"
-        mock_loadtxt.return_value = np.array(
+
+@pytest.fixture
+def model(tmp_path: Path) -> PairTabAtomicModel:
+    path = tmp_path / "pairs.txt"
+    np.savetxt(path, TABLE)
+    return PairTabAtomicModel(str(path), rcut=0.02, sel=2, type_map=["H", "O"])
+
+
+def test_pair_energies_and_reload(model: PairTabAtomicModel) -> None:
+    extended_coord = np.array(
+        [
             [
-                [0.005, 1.0, 2.0, 3.0],
-                [0.01, 0.8, 1.6, 2.4],
-                [0.015, 0.5, 1.0, 1.5],
-                [0.02, 0.25, 0.4, 0.75],
-            ]
-        )
-
-        self.model = PairTabAtomicModel(
-            tab_file=file_path, rcut=0.02, sel=2, type_map=["H", "O"]
-        )
-
-        self.extended_coord = np.array(
-            [
-                [
-                    [0.01, 0.01, 0.01],
-                    [0.01, 0.02, 0.01],
-                    [0.01, 0.01, 0.02],
-                    [0.02, 0.01, 0.01],
-                ],
-                [
-                    [0.01, 0.01, 0.01],
-                    [0.01, 0.02, 0.01],
-                    [0.01, 0.01, 0.02],
-                    [0.05, 0.01, 0.01],
-                ],
-            ]
-        )
-
-        # nframes=2, nall=4
-        self.extended_atype = np.array([[0, 1, 0, 1], [0, 0, 1, 1]])
-
-        # nframes=2, nloc=2, nnei=2
-        self.nlist = np.array([[[1, 2], [0, 2]], [[1, 2], [0, 3]]])
-
-    def test_without_mask(self) -> None:
-        result = self.model.forward_atomic(
-            self.extended_coord, self.extended_atype, self.nlist
-        )
-        expected_result = np.array([[[1.2000], [1.3614]], [[1.2000], [0.4000]]])
-
-        np.testing.assert_allclose(result["energy"], expected_result, 0.0001, 0.0001)
-
-    def test_with_mask(self) -> None:
-        self.nlist = np.array([[[1, -1], [0, 2]], [[1, 2], [0, 3]]])
-
-        result = self.model.forward_atomic(
-            self.extended_coord, self.extended_atype, self.nlist
-        )
-        expected_result = np.array([[[0.8000], [1.3614]], [[1.2000], [0.4000]]])
-
-        np.testing.assert_allclose(result["energy"], expected_result, 0.0001, 0.0001)
-
-    def test_periodic_graph(self) -> None:
-        """An excluded closer pair displaces one image from the selection."""
-        self.model.reinit_pair_exclude([(0, 0)])
-        atype = np.array([[0, 1, -1], [0, 1, 0]])
-        coord = np.zeros((2, 3, 3))
-        coord[:, :, 0] = [0.0, 0.01, 0.005]
-        box = np.tile(np.diag([0.025, 0.1, 0.1]), (2, 1, 1))
-        frames = coord, atype, box, self.model.get_rcut()
-        graph = build_bounded_graph(
-            *frames,
-            limit=self.model.get_nsel(),
-            edge_dtype=coord.dtype,
-            pair_excl=self.model.pair_excl,
-        )
-        result = self.model.forward_common_atomic_graph(graph, atype.ravel())
-        # Both H-O images at 0.01 and 0.015 contribute in the first frame.
-        # The second frame selects the 0.005 H-H pair before excluding it.
-        np.testing.assert_allclose(
-            result["energy"][:, 0], [1.3, 1.3, 0.0, 0.8, 1.8, 1.0]
-        )
-
-        for incompatible in (
-            build_neighbor_graph(*frames, pair_excl=self.model.pair_excl),
-            build_bounded_graph(
-                *frames, limit=1, edge_dtype=coord.dtype, pair_excl=self.model.pair_excl
-            ),
-        ):
-            with self.assertRaisesRegex(ValueError, "mixed neighbor limit"):
-                self.model.forward_common_atomic_graph(incompatible, atype.ravel())
-
-    def test_deserialize(self) -> None:
-        model1 = PairTabAtomicModel.deserialize(self.model.serialize())
-        np.testing.assert_allclose(self.model.tab_data, model1.tab_data)
-        np.testing.assert_allclose(self.model.tab_info, model1.tab_info)
-
-        self.nlist = np.array([[[1, -1], [0, 2]], [[1, 2], [0, 3]]])
-        result = model1.forward_atomic(
-            self.extended_coord, self.extended_atype, self.nlist
-        )
-        expected_result = self.model.forward_atomic(
-            self.extended_coord, self.extended_atype, self.nlist
-        )
-
-        np.testing.assert_allclose(
-            result["energy"], expected_result["energy"], 0.0001, 0.0001
-        )
-
-
-class TestPairTabTwoAtoms(unittest.TestCase):
-    @patch("numpy.loadtxt")
-    def test_extrapolation_nonzero_rmax(self, mock_loadtxt) -> None:
-        """Scenarios to test.
-
-        rcut < rmax:
-            rr < rcut: use table values, or interpolate.
-            rr == rcut: use table values, or interpolate.
-            rr > rcut: should be 0
-        rcut == rmax:
-            rr < rcut: use table values, or interpolate.
-            rr == rcut: use table values, or interpolate.
-            rr > rcut: should be 0
-        rcut > rmax:
-            rr < rmax: use table values, or interpolate.
-            rr == rmax: use table values, or interpolate.
-            rmax < rr < rcut: extrapolate
-            rr >= rcut: should be 0
-
-        """
-        file_path = "dummy_path"
-        mock_loadtxt.return_value = np.array(
-            [
-                [0.005, 1.0],
-                [0.01, 0.8],
-                [0.015, 0.5],
-                [0.02, 0.25],
-            ]
-        )
-
-        # nframes=1, nall=2
-        extended_atype = np.array([[0, 0]])
-
-        # nframes=1, nloc=2, nnei=1
-        nlist = np.array([[[1], [-1]]])
-
-        results = []
-
-        for dist, rcut in zip(
-            [
-                0.01,
-                0.015,
-                0.020,
-                0.015,
-                0.02,
-                0.021,
-                0.015,
-                0.02,
-                0.021,
-                0.025,
-                0.026,
-                0.025,
-                0.025,
-                0.0216161,
+                [0.01, 0.01, 0.01],
+                [0.01, 0.02, 0.01],
+                [0.01, 0.01, 0.02],
+                [0.02, 0.01, 0.01],
             ],
             [
-                0.015,
-                0.015,
-                0.015,
-                0.02,
-                0.02,
-                0.02,
-                0.022,
-                0.022,
-                0.022,
-                0.025,
-                0.025,
-                0.03,
-                0.035,
-                0.025,
+                [0.01, 0.01, 0.01],
+                [0.01, 0.02, 0.01],
+                [0.01, 0.01, 0.02],
+                [0.05, 0.01, 0.01],
             ],
-            strict=True,
-        ):
-            extended_coord = np.array(
-                [
-                    [
-                        [0.0, 0.0, 0.0],
-                        [0.0, dist, 0.0],
-                    ],
-                ]
-            )
+        ]
+    )
 
-            model = PairTabAtomicModel(
-                tab_file=file_path, rcut=rcut, sel=2, type_map=["S"]
-            )
-            results.append(
-                model.forward_atomic(extended_coord, extended_atype, nlist)["energy"]
-            )
+    # nframes=2, nall=4
+    extended_atype = np.array([[0, 1, 0, 1], [0, 0, 1, 1]])
 
-        expected_result = np.stack(
-            [
-                np.array(
-                    [
-                        [
-                            [0.4, 0],
-                            [0.0, 0],
-                            [0.0, 0],
-                            [0.25, 0],
-                            [0, 0],
-                            [0, 0],
-                            [0.25, 0],
-                            [0.125, 0],
-                            [0.0922, 0],
-                            [0, 0],
-                            [0, 0],
-                            [0, 0],
-                            [0.0923, 0],
-                            [0.0713, 0],
-                        ]
-                    ]
-                )
-            ]
-        ).reshape(14, 2)
-        results = np.stack(results).reshape(14, 2)
+    # nframes=2, nloc=2, nnei=2
+    nlist = np.array([[[1, 2], [0, 2]], [[1, 2], [0, 3]]])
 
-        np.testing.assert_allclose(results, expected_result, 0.0001, 0.0001)
+    inputs = extended_coord, extended_atype, nlist
+    expected = np.array([[[1.2000], [1.3614]], [[1.2000], [0.4000]]])
+    np.testing.assert_allclose(
+        model.forward_atomic(*inputs)["energy"], expected, rtol=1e-4, atol=1e-4
+    )
+
+    nlist[0, 0, 1] = -1
+    expected[0, 0] = 0.8
+    masked = model.forward_atomic(*inputs)["energy"]
+    np.testing.assert_allclose(masked, expected, rtol=1e-4, atol=1e-4)
+    restored = PairTabAtomicModel.deserialize(model.serialize())
+    np.testing.assert_allclose(restored.tab_data, model.tab_data)
+    np.testing.assert_allclose(restored.tab_info, model.tab_info)
+    np.testing.assert_allclose(
+        restored.forward_atomic(*inputs)["energy"], masked, rtol=1e-4, atol=1e-4
+    )
 
 
-if __name__ == "__main__":
-    unittest.main(warnings="ignore")
+def test_periodic_graph(model: PairTabAtomicModel) -> None:
+    """An excluded closer pair displaces one image from the selection."""
+    model.reinit_pair_exclude([(0, 0)])
+    atype = np.array([[0, 1, -1], [0, 1, 0]])
+    coord = np.zeros((2, 3, 3))
+    coord[:, :, 0] = [0.0, 0.01, 0.005]
+    box = np.tile(np.diag([0.025, 0.1, 0.1]), (2, 1, 1))
+    frames = coord, atype, box, model.get_rcut()
+    graph = build_bounded_graph(
+        *frames,
+        limit=model.get_nsel(),
+        edge_dtype=coord.dtype,
+        pair_excl=model.pair_excl,
+    )
+    result = model.forward_common_atomic_graph(graph, atype.ravel())
+    # Both H-O images at 0.01 and 0.015 contribute in the first frame.
+    # The second frame selects the 0.005 H-H pair before excluding it.
+    np.testing.assert_allclose(result["energy"][:, 0], [1.3, 1.3, 0.0, 0.8, 1.8, 1.0])
+
+    for incompatible in (
+        build_neighbor_graph(*frames, pair_excl=model.pair_excl),
+        build_bounded_graph(
+            *frames, limit=1, edge_dtype=coord.dtype, pair_excl=model.pair_excl
+        ),
+    ):
+        with pytest.raises(ValueError, match="mixed neighbor limit"):
+            model.forward_common_atomic_graph(incompatible, atype.ravel())
+
+
+def test_rounded_last_interval(tmp_path: Path) -> None:
+    """The last representable interior distance still uses the final polynomial."""
+    path = tmp_path / "pairs.txt"
+    np.savetxt(path, [[1.28, 2.0], [2.56, 1.0], [3.84, 0.0]])
+    table = PairTabAtomicModel(str(path), rcut=3.84, sel=1, type_map=["H"])
+    coord = np.zeros((3, 2, 3))
+    coord[:, 1, 0] = [2.56, np.nextafter(3.84, -np.inf), 3.84]
+    atype = np.zeros((3, 2), dtype=np.int64)
+    neighbors = np.tile([[[1], [0]]], (3, 1, 1))
+    energy = table.forward_atomic(coord, atype, neighbors)["energy"]
+    np.testing.assert_allclose(energy.sum(axis=(1, 2)), [1.0, 0.0, 0.0], atol=1e-14)
+
+
+def test_extrapolation_nonzero_rmax(tmp_path: Path) -> None:
+    """The extrapolated tail contributes only strictly inside the cutoff."""
+    path = tmp_path / "pairs.txt"
+    np.savetxt(path, TABLE[:, :2])
+    for cutoff, distances, expected in (
+        (0.015, [0.010, 0.015, 0.020], [0.4, 0.0, 0.0]),
+        (0.020, [0.015, 0.020, 0.021], [0.25, 0.0, 0.0]),
+        (0.022, [0.015, 0.020, 0.021], [0.25, 0.125, 0.0922]),
+        (0.025, [0.0216161, 0.025, 0.026], [0.0713, 0.0, 0.0]),
+        (0.030, [0.025], [0.0]),
+        (0.035, [0.025], [0.0923]),
+    ):
+        table = PairTabAtomicModel(str(path), rcut=cutoff, sel=2, type_map=["S"])
+        frames = len(distances)
+        coord = np.zeros((frames, 2, 3))
+        coord[:, 1, 1] = distances
+        atype = np.zeros((frames, 2), dtype=np.int64)
+        neighbors = np.tile([[[1], [-1]]], (frames, 1, 1))
+        energy = table.forward_atomic(coord, atype, neighbors)["energy"]
+        np.testing.assert_allclose(energy[:, 0, 0], expected, rtol=1e-4, atol=1e-4)
+        np.testing.assert_array_equal(energy[:, 1, 0], 0.0)

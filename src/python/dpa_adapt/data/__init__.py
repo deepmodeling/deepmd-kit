@@ -6,35 +6,28 @@ All public names are lazily imported so that ``import dpa_adapt.data``
 dpdata, torch, or rdkit.
 """
 
+from dpa_adapt import (
+    _lazy_exports,
+)
+
 _LAZY = {
-    "load_data": (".loader", "load_data"),
-    "load_dataset": (".loader", "load_dataset"),
-    "read_checkpoint_type_map": (".type_map", "read_checkpoint_type_map"),
-    "read_data_type_map_union": (".type_map", "read_data_type_map_union"),
-    "validate_type_map_subset": (".type_map", "validate_type_map_subset"),
-    "convert": (".convert", "convert"),
-    "attach_labels": (".convert", "attach_labels"),
-    "check_data": (".validate", "check_data"),
-    "Issue": (".validate", "Issue"),
-    "DPADataError": (".errors", "DPADataError"),
-    "SmilesDataResult": (".smiles", "SmilesDataResult"),
-    "read_mol_coords": (".smiles", "read_mol_coords"),
-    "smiles_to_3d_coords": (".smiles", "smiles_to_3d_coords"),
-    "smiles_to_npy": (".smiles", "smiles_to_npy"),
-    "predict_records_from_data": (".smiles", "predict_records_from_data"),
-    "records_from_direct_data": (".smiles", "records_from_direct_data"),
+    "load_data": ".loader",
+    "load_dataset": ".loader",
+    "read_checkpoint_type_map": ".type_map",
+    "read_data_type_map_union": ".type_map",
+    "validate_type_map_subset": ".type_map",
+    "convert": ".conversion",
+    "attach_labels": ".conversion",
+    "check_data": ".validate",
+    "Issue": ".validate",
+    "DPADataError": ".errors",
+    "SmilesDataResult": ".smiles",
+    "read_mol_coords": ".smiles",
+    "smiles_to_3d_coords": ".smiles",
+    "smiles_to_npy": ".smiles",
+    "predict_records_from_data": ".smiles",
+    "records_from_direct_data": ".smiles",
 }
 
 __all__ = list(_LAZY)
-
-
-def __getattr__(name: str) -> object:
-    if name in _LAZY:
-        import importlib
-
-        mod_name, attr_name = _LAZY[name]
-        mod = importlib.import_module(mod_name, __package__)
-        attr = getattr(mod, attr_name)
-        globals()[name] = attr
-        return attr
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+__getattr__ = _lazy_exports(globals(), _LAZY)

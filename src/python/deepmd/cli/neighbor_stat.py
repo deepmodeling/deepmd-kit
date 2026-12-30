@@ -43,18 +43,15 @@ def neighbor_stat(
         Maximum neighbor counts with shape (ntypes,) or (1,) for mixed types.
     """
     if find_spec("torch") is None:
-        from deepmd.dpmodel.neighbor.update_sel import (
-            UpdateSel,
+        from deepmd.dpmodel.neighbor.neighbor_stat import (
+            NeighborStat,
         )
     else:
         from deepmd.execution.neighbor.statistics import (
-            UpdateSel,
+            NeighborStat,
         )
 
     data = get_neighbor_stat_data({"systems": system, "batch_size": 1}, type_map)
     if type_map is None:
-        log.info("type_map: %s", data.get_type_map())
-    minimum, counts = UpdateSel().get_nbor_stat(data, type_map, rcut, mixed_type)
-    log.info("min_nbor_dist: %f", minimum)
-    log.info("max_nbor_size: %s", counts)
-    return minimum, counts
+        log.info("Type map: %s", data.get_type_map())
+    return NeighborStat.measure(data, type_map, rcut, mixed_type)

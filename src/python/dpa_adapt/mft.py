@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Joint adaptation of an auxiliary energy model and a downstream task."""
 
+from __future__ import (
+    annotations,
+)
+
 import copy
 import os
-from pathlib import (
-    Path,
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Self,
 )
 
 from deepmd.components import (
@@ -22,26 +28,38 @@ from deepmd.dpmodel.elements.output_bias import (
 )
 from deepmd.dpmodel.elements.type_map import (
     map_atom_exclude_types,
-    resolve_atom_ener,
+)
+from deepmd.train.prepare.inheritance import (
+    project_network,
 )
 from dpa_adapt._validation import (
     validate_fparam_dim,
+    validate_property,
+)
+from dpa_adapt.data.loader import (
+    expand_systems,
+    training_systems,
 )
 from dpa_adapt.evaluation import (
     DotDict,
-    checkpoint_store,
-    evaluate_checkpoint,
-    expand_systems,
+    NeuralTask,
 )
-from dpa_adapt.trainer import (
+from dpa_adapt.training import (
+    TrainingSchedule,
     adaptation_inputs,
+    checkpoint_store,
     load_pretrained,
     property_fitting_net,
     property_loss,
+    resolve_pretrained,
     train_model,
-    training_options,
-    training_systems,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterable,
+        Mapping,
+    )
 
 _ENER_LOSS = {
     "type": "ener",
@@ -54,7 +72,53 @@ _ENER_LOSS = {
 }
 
 
-class MFTFineTuner:
+class _InheritedFitting(dict):
+    """An editable view that distinguishes replacement from nested mutation.
+
+    Assigning a whole field makes it explicit even if its value equals the
+    source. Edits within an inherited list are compared with the original
+    snapshot, independently of the checkpoint selected for training.
+    """
+
+    def __init__(self, source: dict) -> None:
+        super().__init__(copy.deepcopy(source))
+        self._inherited = source.copy()
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._inherited.pop(key, None)
+        super().__setitem__(key, value)
+
+    def update(
+        self,
+        other: Mapping | Iterable[tuple[str, Any]] = (),
+        **kwargs: Any,
+    ) -> None:
+        for key, value in dict(other, **kwargs).items():
+            self[key] = value
+
+    def __ior__(self, other: Mapping | Iterable[tuple[str, Any]]) -> Self:
+        self.update(other)
+        return self
+
+    def overrides(self) -> dict:
+        return {
+            key: value
+            for key, value in self.items()
+            if key not in self._inherited or value != self._inherited[key]
+        }
+
+
+def _energy_settings(settings: dict, default_kind: str = "ener") -> dict:
+    """Resolve energy head aliases before merging a source and overrides."""
+    kind = settings.get("type", default_kind)
+    if kind in FITTING_TYPE_ALIASES["dpa4_ener"]:
+        kind = "dpa4_ener"
+    if kind not in ("ener", "dpa4_ener"):
+        raise ValueError(f"MFT requires an auxiliary energy fitting, got {kind!r}.")
+    return canonical_fields(settings, FITTING_FIELD_ALIASES[kind])
+
+
+class MFTFineTuner(TrainingSchedule):
     """
     Jointly optimize a downstream property or energy head and an auxiliary
     force-field head on a shared DPA descriptor (arXiv:2601.08486).
@@ -70,16 +134,15 @@ class MFTFineTuner:
         Sampling weight of the auxiliary task, in [0, 1]. The downstream
         weight is ``1 - aux_prob`` for property tasks and 1 for energy tasks.
     type_map : list[str], optional
-        The global (shared) type map for MFT training. Both the aux and
-        downstream branches share a single descriptor, which uses this
-        type_map to map element symbols to integer indices. It must be a
-        superset (union) of the elements appearing in both datasets. When
-        omitted, it is inferred from the selected pretrained task.
+        Shared element order covering both datasets. Defaults to the selected
+        energy task's type map.
     fitting_net_params : dict, optional
         Overrides for the selected energy fitting network. The resulting
         architecture must match its pretrained weights. Supply ``atom_ener``
         in the shared type order or use ``[]`` to disable subtraction at the
         zero descriptor. Omitted references follow the checkpoint elements.
+        Replacing a list explicitly, even with an equal list, uses the shared
+        order. An energy downstream task uses the same fitting configuration.
     downstream_task_type : str
         A ``"property"`` task learns a fresh fitting net with a property-only
         loss. An ``"ener"`` task starts from the auxiliary energy fitting net
@@ -91,9 +154,8 @@ class MFTFineTuner:
     task_dim : int
         Output dimensionality of the property head. Default ``1``.
     intensive : bool
-        Whether the property is intensive (mean-pool) or extensive (sum).
-        Default ``True`` (correct for HOMO/LUMO and most molecular
-        properties).
+        Average atomic contributions within each frame for an intensive
+        property or sum them for an extensive property.
     learning_rate : float
         Initial learning rate.
     stop_lr : float
@@ -106,7 +168,10 @@ class MFTFineTuner:
     max_steps : int
         Total training steps.
     batch_size : str | int
-        Batch size (e.g. "auto:32" or 32).
+        Default for both branches of energy adaptation.
+    aux_batch_size, downstream_batch_size : str | int, optional
+        Branch batch sizes. For a property task these default to ``auto:128``
+        and ``auto:512``, respectively.
     seed : int
         Random seed.
     fparam_dim : int
@@ -151,14 +216,7 @@ class MFTFineTuner:
                 f"got {downstream_task_type!r}."
             )
         if downstream_task_type == "property":
-            if not isinstance(property_name, str) or not property_name.isidentifier():
-                raise ValueError(
-                    "property_name is required when "
-                    "downstream_task_type='property' and must be a valid "
-                    f"Python identifier; got {property_name!r}."
-                )
-            if not isinstance(task_dim, int) or task_dim < 1:
-                raise ValueError(f"task_dim must be an int >= 1; got {task_dim!r}.")
+            validate_property(property_name, task_dim)
         validate_fparam_dim(fparam_dim)
         try:
             aux_prob = float(aux_prob)
@@ -169,29 +227,30 @@ class MFTFineTuner:
         if not 0.0 <= aux_prob <= 1.0:
             raise ValueError(f"aux_prob must be in [0, 1]; got {aux_prob!r}.")
 
+        super().__init__(
+            learning_rate=learning_rate,
+            stop_lr=stop_lr,
+            decay_steps=decay_steps,
+            warmup_steps=warmup_steps,
+            max_steps=max_steps,
+            seed=seed,
+            output_dir=output_dir,
+            save_freq=save_freq,
+            disp_freq=disp_freq,
+        )
         self.type_map = type_map
         self.pretrained = os.fspath(pretrained)
         self.aux_branch = aux_branch
         self.aux_prob = aux_prob
         self._fitting_net_params = fitting_net_params
-        self._fitting_defaults: dict = {}
         self.downstream_task_type = downstream_task_type
         self.property_name = property_name
         self.task_dim = task_dim
         self.intensive = intensive
-        self.learning_rate = learning_rate
-        self.stop_lr = stop_lr
-        self.decay_steps = decay_steps
-        self.warmup_steps = warmup_steps
-        self.max_steps = max_steps
         self.batch_size = batch_size
         self.aux_batch_size = aux_batch_size
         self.downstream_batch_size = downstream_batch_size
-        self.seed = seed
         self.fparam_dim = fparam_dim
-        self.output_dir = output_dir
-        self.save_freq = save_freq
-        self.disp_freq = disp_freq
 
         self.train_data = None
         self.aux_data = None
@@ -199,55 +258,41 @@ class MFTFineTuner:
 
     @property
     def fitting_net_params(self) -> dict:
-        """Read the auxiliary fitting configuration only when needed."""
+        """Return explicit settings or an isolated editable view of the source head."""
         if self._fitting_net_params is None:
-            if not self._fitting_defaults:
-                _, params, _ = load_pretrained(self.pretrained, self.aux_branch)
-                self._fitting_defaults = params["fitting_net"]
-            self._fitting_net_params = self._fitting_defaults.copy()
+            _, params, _ = load_pretrained(
+                resolve_pretrained(self.pretrained), self.aux_branch
+            )
+            self._fitting_net_params = _InheritedFitting(params["fitting_net"])
         return self._fitting_net_params
 
     @fitting_net_params.setter
     def fitting_net_params(self, value: dict | None) -> None:
-        # An in-place merge writes the same dictionary back to the property.
-        if value is None or value is not self._fitting_net_params:
-            self._fitting_defaults = {}
         self._fitting_net_params = value
 
     def fitting_net_overrides(self, source: dict) -> dict:
-        """Identify user assignments and in-place edits to inherited fields.
+        """Return explicit settings normalized for the selected energy head."""
+        settings = self._fitting_net_params
+        if isinstance(settings, _InheritedFitting):
+            settings = settings.overrides()
+        return _energy_settings(settings or {}, source.get("type", "ener"))
 
-        A replacement list uses target element order even when its values
-        equal the source list. A retained list can also be edited in place,
-        so compare it with the checkpoint used for this training run.
-        """
-        return {
-            key: value
-            for key, value in (self._fitting_net_params or {}).items()
-            if key not in self._fitting_defaults
-            or value is not self._fitting_defaults[key]
-            or value != source.get(key)
-        }
-
-    def _energy_head(self, params: dict, indices: list[int]) -> dict:
-        """Retain the selected potential while assigning the target task its own identity."""
+    def _energy_head(self, params: dict, indices: list[int] | None) -> dict:
+        """Keep the selected energy model and give the target its own task identity."""
         if "use_srtab" in params and params["type_map"] != self.type_map:
             raise ValueError(
                 "MFT with use_srtab requires the checkpoint type_map in its original "
                 "order because each table column represents a fixed element pair."
             )
-        source = params.get("fitting_net", {})
-        overrides = self.fitting_net_overrides(source)
-        fitting = {}
-        for options in (source, overrides):
-            kind = options.get("type", fitting.get("type", "ener"))
-            if kind in FITTING_TYPE_ALIASES["dpa4_ener"]:
-                kind = "dpa4_ener"
-            if kind not in ("ener", "dpa4_ener"):
-                raise ValueError(
-                    f"MFT requires an auxiliary energy fitting, got {kind!r}."
-                )
-            fitting.update(canonical_fields(options, FITTING_FIELD_ALIASES[kind]))
+        source = _energy_settings(params.get("fitting_net", {}))
+        fitting = project_network(
+            "fitting_net",
+            copy.deepcopy(source),
+            self.fitting_net_overrides(source),
+            params["type_map"],
+            self.type_map,
+            indices,
+        )
 
         # Preserve long-range and switched pair terms. The task identity and
         # observed species belong to the target data.
@@ -258,18 +303,11 @@ class MFTFineTuner:
         }
         head["finetune_head"] = self.aux_branch
         head["fitting_net"] = fitting
-        if "atom_ener" in fitting:
-            fitting["atom_ener"] = resolve_atom_ener(
-                source.get("atom_ener"),
-                overrides,
-                self.type_map,
-                indices if params["type_map"] != self.type_map else None,
-            )
-        if params.get("atom_exclude_types"):
+        if indices is not None and params.get("atom_exclude_types"):
             head["atom_exclude_types"] = map_atom_exclude_types(
                 params["atom_exclude_types"], indices
             )
-        if params.get("preset_out_bias") and params["type_map"] != self.type_map:
+        if indices is not None and params.get("preset_out_bias"):
             preset = normalize_preset_out_bias(
                 params["preset_out_bias"], params["type_map"]
             )
@@ -277,7 +315,7 @@ class MFTFineTuner:
         return head
 
     def _build_config(self, params: dict) -> dict:
-        inputs, indices = adaptation_inputs(params, self.type_map)
+        inputs, indices = adaptation_inputs(params, self.type_map, trainable=True)
         descriptor = inputs.pop("descriptor")
         is_property = self.downstream_task_type == "property"
         downstream_key = self.downstream_head
@@ -293,7 +331,14 @@ class MFTFineTuner:
             downstream_head = {
                 **shared,
                 "finetune_head": "RANDOM",
-                "fitting_net": property_fitting_net(self, {"dim_case_embd": 31}),
+                "fitting_net": property_fitting_net(
+                    self.property_name,
+                    self.task_dim,
+                    intensive=self.intensive,
+                    seed=self.seed,
+                    fparam_dim=self.fparam_dim,
+                    overrides={"dim_case_embd": 31},
+                ),
             }
             downstream_loss = property_loss()
         else:
@@ -314,7 +359,7 @@ class MFTFineTuner:
         )
         downstream_prob = (1.0 - self.aux_prob) if is_property else 1.0
 
-        config = training_options(self, property_task=is_property)
+        config = self.training_options(property_task=is_property)
         training = config["training"]
         training["model_prob"] = {
             self.aux_branch: self.aux_prob,
@@ -339,7 +384,7 @@ class MFTFineTuner:
 
         config["model"] = {
             "shared_dict": {
-                "shared_descriptor": {**descriptor, "trainable": True},
+                "shared_descriptor": descriptor,
                 "type_map": self.type_map,
             },
             "model_dict": {self.aux_branch: aux_head, downstream_key: downstream_head},
@@ -356,7 +401,7 @@ class MFTFineTuner:
         aux_data: str | list[str],
         valid_data: str | list[str] | None = None,
     ) -> None:
-        """Fit the shared descriptor using the downstream and auxiliary systems."""
+        """Fit on downstream and auxiliary systems with optional downstream validation."""
         self.train_data = training_systems(train_data, "train_data", self.fparam_dim)
         self.aux_data = expand_systems(aux_data, "aux_data")
         self.valid_data = (
@@ -365,16 +410,14 @@ class MFTFineTuner:
             else None
         )
         source, params, self.aux_branch = load_pretrained(
-            self.pretrained, self.aux_branch
+            resolve_pretrained(self.pretrained), self.aux_branch
         )
         if self._fitting_net_params is None:
-            self._fitting_defaults = params["fitting_net"]
+            self._fitting_net_params = _InheritedFitting(params["fitting_net"])
         if not self.type_map:
             self.type_map = list(params["type_map"])
         config = self._build_config(params)
-        output = Path(self.output_dir)
-        output.mkdir(parents=True, exist_ok=True)
-        train_model(config, output / "mft_input.json", source)
+        train_model(config, source)
 
     @property
     def downstream_head(self) -> str:
@@ -390,19 +433,16 @@ class MFTFineTuner:
             )
         return str(path)
 
-    def evaluate(self, test_data: str | list[str]) -> DotDict:
-        """Evaluate the downstream property or total energy over all test frames."""
-        return evaluate_checkpoint(
-            self.checkpoint(),
-            expand_systems(test_data, "test_data"),
-            head=self.downstream_head,
+    def downstream_task(self) -> NeuralTask:
+        """Identify the selected task in the final joint checkpoint."""
+        return NeuralTask(
+            self.checkpoint(), self.downstream_head, self.downstream_task_type
         )
 
+    def evaluate(self, test_data: str | list[str]) -> DotDict:
+        """Evaluate the downstream property or total energy over all test frames."""
+        return self.downstream_task().evaluate(test_data, include_r2=False)
+
     def predict(self, test_data: str | list[str]) -> DotDict:
-        """Return frame-level predictions and labels from the downstream property head."""
-        if self.downstream_task_type != "property":
-            raise RuntimeError(
-                "MFT predict() is only supported for downstream_task_type='property'. "
-                "Use evaluate() for energy-mode MFT."
-            )
-        return self.evaluate(test_data)
+        """Predict the property of each frame. Neural prediction requires task labels."""
+        return self.downstream_task().predict(test_data)

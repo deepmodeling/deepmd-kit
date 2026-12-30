@@ -4,9 +4,12 @@
 
 #define MOASPNDIM 3
 #include <fstream>
+#include <string>
+#include <vector>
 
 #include "utilities.h"
 
+/// Call reinitBox with three row-major lattice vectors before using geometry.
 template <typename VALUETYPE>
 class SimulationRegion {
  protected:
@@ -23,8 +26,8 @@ class SimulationRegion {
  public:
   SimulationRegion();
   ~SimulationRegion();
-  double* getBoxTensor() { return boxt; };
-  const double* getBoxTensor() const { return boxt; };
+  double* getBoxTensor() { return boxt; }
+  const double* getBoxTensor() const { return boxt; }
   double* getRecBoxTensor() { return rec_boxt; }
   const double* getRecBoxTensor() const { return rec_boxt; }
   double* getBoxOrigin() { return origin; }
@@ -53,6 +56,9 @@ class SimulationRegion {
   static int getShiftVecTotalSize() { return shift_vec_size; }
 
  public:
+  // Subtract r1 from r0 and correct each periodic fractional component
+  // by at most one period toward [-0.5, 0.5). The shift overloads return
+  // the added lattice coefficients or their Cartesian displacement.
   void diffNearestNeighbor(const VALUETYPE* r0,
                            const VALUETYPE* r1,
                            VALUETYPE* phys) const;
@@ -122,23 +128,12 @@ class SimulationRegion {
   const double* getInterShiftVec(const int index = 0) const;
 
  private:
-  void copy(double* o_v, const double* i_v) const;
-  void naiveTensorDotVector(double* out,
-                            const double* i_t,
-                            const double* i_v) const;
-  void naiveTensorTransDotVector(double* out,
-                                 const double* i_t,
-                                 const double* i_v) const;
-  void tensorDotVector(double* out, const double* i_t, const double* i_v) const;
-  void tensorTransDotVector(double* out,
-                            const double* i_t,
-                            const double* i_v) const;
-  void getFromRestart(double* my_boxv, double* my_orig, bool* period) const;
-  void defaultInitBox(double* my_boxv, double* my_orig, bool* period) const;
-  void apply_periodic(int dim, double* dd) const;
-  void apply_periodic(int dim, double* dd, int& shift) const;
+  struct Image {
+    VALUETYPE delta[3];
+    int shift[3];
+  };
+  Image nearestImage(const VALUETYPE* r0, const VALUETYPE* r1) const;
 
- private:
   std::fstream fp;
 };
 

@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for data loading, dpdata integration, and attach_labels."""
+"""DeePMD and dpdata inputs, frame order and per-set label alignment."""
 
+from pathlib import (
+    Path,
+)
+from shutil import (
+    copytree,
+)
+
+import dpdata
 import numpy as np
 import pytest
 
-from dpa_adapt.data.convert import (
-    _key_from_head,
-    attach_labels,
-)
 from dpa_adapt.data.errors import (
     DPADataError,
 )
@@ -15,33 +19,16 @@ from dpa_adapt.data.loader import (
     load_data,
     load_dataset,
     load_labels,
+    regression_targets,
     system_inputs,
 )
 
-
-def _make_system(tmp_path, name="sys", set_indices=(0,), n_atoms=2, n_frames=3):
-    """Create a minimal deepmd/npy system dir and load it via dpdata."""
-    root = tmp_path / name
-    root.mkdir()
-    (root / "type.raw").write_text("\n".join(str(i % 2) for i in range(n_atoms)) + "\n")
-    (root / "type_map.raw").write_text("H\nO\n")
-    for idx in set_indices:
-        sd = root / f"set.{idx:03d}"
-        sd.mkdir()
-        rng_coord = np.random.default_rng()
-        rng_energy = np.random.default_rng()
-        np.save(sd / "coord.npy", rng_coord.random((n_frames, n_atoms * 3)))
-        np.save(sd / "box.npy", np.tile(np.eye(3).ravel(), (n_frames, 1)))
-        np.save(sd / "energy.npy", rng_energy.random((n_frames,)))
-    return load_data(str(root))[0]
+from .systems import (
+    write_system,
+)
 
 
-# ---------------------------------------------------------------------------
-# set.* sort ordering
-# ---------------------------------------------------------------------------
-
-
-def test_frame_and_label_order(tmp_path):
+def test_frame_and_label_order(tmp_path: Path) -> None:
     root = tmp_path / "sys"
     root.mkdir()
     (root / "type.raw").write_text("0\n")
@@ -58,337 +45,149 @@ def test_frame_and_label_order(tmp_path):
     np.testing.assert_array_equal(load_labels(systems, "energy"), coords[:, 0])
 
 
-def test_label_filter(tmp_path, caplog):
-    first = _make_system(tmp_path, "a")
-    second = _make_system(tmp_path, "b")
-    attach_labels(tmp_path / "b", head="bandgap", values=np.arange(3))
+def test_label_filter(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    first, second = load_data(
+        [
+            write_system(tmp_path / "a", energy=np.arange(3)),
+            write_system(tmp_path / "b", energy=np.arange(3), bandgap=np.arange(3)),
+        ]
+    )
     assert load_dataset([first, second], label_key="bandgap") == [second]
     assert "bandgap" in caplog.text
+    assert str(tmp_path / "a") in caplog.text
     with pytest.raises(DPADataError, match="no valid systems"):
         load_dataset(first, label_key="bandgap")
 
 
-class TestLoadData:
-    def test_path_loads_dpdata_system(self, tmp_path):
-        root = tmp_path / "sys"
-        root.mkdir()
-        (root / "type.raw").write_text("0\n1\n")
-        (root / "type_map.raw").write_text("H\nO\n")
-        sd = root / "set.000"
-        sd.mkdir()
-        np.save(sd / "coord.npy", np.zeros((2, 6)))
-        np.save(sd / "box.npy", np.tile(np.eye(3).ravel(), (2, 1)))
-
-        result = load_data(str(root))
-        assert len(result) == 1
-        import dpdata
-
-        assert isinstance(result[0], dpdata.System)
-
-    def test_mixed_list_paths_and_objects(self, tmp_path):
-        s1 = _make_system(tmp_path, "a")
-        root = tmp_path / "b"
-        root.mkdir()
-        (root / "type.raw").write_text("0\n")
-        (root / "type_map.raw").write_text("H\n")
-        sd = root / "set.000"
-        sd.mkdir()
-        np.save(sd / "coord.npy", np.zeros((2, 3)))
-        np.save(sd / "box.npy", np.tile(np.eye(3).ravel(), (2, 1)))
-
-        result = load_data([s1, str(root)])
-        assert result[0] is s1
-        assert len(result) == 2
-
-    def test_nonexistent_path_raises(self, tmp_path):
-        with pytest.raises(DPADataError, match="does not exist"):
-            load_data(str(tmp_path / "ghost"))
+def test_paths_and_objects(tmp_path: Path) -> None:
+    (first,) = load_data(str(write_system(tmp_path / "a")))
+    assert isinstance(first, dpdata.System)
+    result = load_data([first, str(write_system(tmp_path / "b", nframes=2))])
+    assert result[0] is first
+    assert [len(system) for system in result] == [3, 2]
 
 
-class TestGlob:
-    def test_mixed_files_and_dirs_fails_fast(self, tmp_path):
-        """Glob with deepmd/npy fmt must reject non-directory matches."""
-        # Create a valid deepmd/npy directory
-        _make_system(tmp_path, "sys")
-        # Create a non-directory file
-        (tmp_path / "file.xyz").write_text("dummy")
-
-        with pytest.raises(DPADataError, match="non-directory paths"):
-            load_data(str(tmp_path / "*"))
-
-    def test_explicit_fmt_bypasses_precheck(self, tmp_path):
-        """With an explicit non-deepmd/npy fmt the pre-check is skipped."""
-        (tmp_path / "file.xyz").write_text("6\n\nH 0 0 0\nO 1 1 1\n")
-
-        with pytest.raises(DPADataError, match="Failed to load"):
-            # Not deepmd/npy → skips the directory pre-check, tries dpdata
-            load_data(str(tmp_path / "file.xyz"), fmt="xyz")
+def test_nonexistent_path_raises(tmp_path: Path) -> None:
+    with pytest.raises(DPADataError, match="does not exist"):
+        load_data(str(tmp_path / "ghost"))
 
 
-# ---------------------------------------------------------------------------
-# attach_labels — _key_from_head
-# ---------------------------------------------------------------------------
+def test_mixed_files_and_dirs_fail_fast(tmp_path: Path) -> None:
+    write_system(tmp_path / "sys")
+    (tmp_path / "file.xyz").write_text("dummy")
+    with pytest.raises(DPADataError, match="non-directory paths"):
+        load_data(str(tmp_path / "*"))
 
 
-class TestKeyFromHead:
-    def test_string_head(self):
-        assert _key_from_head("energy") == "energy"
-        assert _key_from_head("bandgap") == "bandgap"
-
-    def test_dict_with_property_name(self):
-        assert (
-            _key_from_head(
-                {"type": "property", "property_name": "bandgap", "task_dim": 1}
-            )
-            == "bandgap"
-        )
-        assert _key_from_head({"property_name": "humo"}) == "humo"
-
-    def test_dict_known_types(self):
-        assert _key_from_head({"type": "dos", "numb_dos": 250}) == "dos"
-        assert _key_from_head({"type": "dipole"}) == "dipole"
-        assert _key_from_head({"type": "polar"}) == "polar"
-
-    def test_dict_unknown_type_raises_with_supported_list(self):
-        with pytest.raises(ValueError, match="Unknown dict head type 'forces'"):
-            _key_from_head({"type": "forces"})
-        with pytest.raises(ValueError, match=r"dos.*dipole|dipole.*dos"):
-            _key_from_head({"type": "unknown_xyz"})
-
-    def test_dict_property_type_without_property_name_raises(self):
-        with pytest.raises(ValueError, match="property_name"):
-            _key_from_head({"type": "property", "task_dim": 1})
-
-    def test_dict_missing_both_keys_raises(self):
-        with pytest.raises(ValueError, match=r"property_name.*type"):
-            _key_from_head({"task_dim": 1})
-
-    def test_non_str_non_dict_raises(self):
-        with pytest.raises(TypeError, match="str or dict"):
-            _key_from_head(42)
+def test_explicit_glob_format(tmp_path: Path) -> None:
+    (tmp_path / "file.xyz").write_text("2\n\nH 0 0 0\nO 1 2 3\n")
+    pattern = str(tmp_path / "*.xyz")
+    with pytest.raises(DPADataError, match="non-directory paths"):
+        load_data(pattern)
+    (system,) = load_data(pattern, fmt="xyz")
+    assert system.data["atom_names"] == ["H", "O"]
+    np.testing.assert_array_equal(system.data["coords"], [[[0, 0, 0], [1, 2, 3]]])
 
 
-def _make_system_path(tmp_path, name="sys", set_indices=(0,), n_atoms=2, n_frames=3):
-    """Create a minimal deepmd/npy system directory on disk (no dpdata loading).
+def test_custom_label(tmp_path: Path) -> None:
+    root = write_system(tmp_path / "sys", property=np.array([10.0, 20.0, 30.0]))
+    (system,) = load_data(root)
+    assert "property" not in system.data
+    np.testing.assert_array_equal(load_labels([system], "property"), [10, 20, 30])
 
-    Returns the **Path** to the system root.
-    """
-    root = tmp_path / name
-    root.mkdir()
-    (root / "type.raw").write_text("\n".join(str(i % 2) for i in range(n_atoms)) + "\n")
-    (root / "type_map.raw").write_text("H\nO\n")
-    for idx in set_indices:
-        sd = root / f"set.{idx:03d}"
-        sd.mkdir()
-        rng_coord = np.random.default_rng()
-        rng_energy = np.random.default_rng()
-        np.save(sd / "coord.npy", rng_coord.random((n_frames, n_atoms * 3)))
-        np.save(sd / "box.npy", np.tile(np.eye(3).ravel(), (n_frames, 1)))
-        np.save(sd / "energy.npy", rng_energy.random((n_frames,)))
-    return root
+    with pytest.raises(DPADataError, match="nonexistent") as error:
+        load_labels([system], "nonexistent")
+    message = str(error.value)
+    assert str(root) in message
+    assert "Available fields" in message and "coords" in message
 
 
-class TestAttachLabels:
-    """Path-based attach_labels: single and multi-system."""
+@pytest.mark.parametrize("fmt", [None, "DEEPMD/COMP"])
+def test_standard_energy_matches_each_set(tmp_path: Path, fmt: str | None) -> None:
+    root = write_system(tmp_path / "sys", energy=np.arange(3, dtype=float))
+    first = root / "set.000"
+    second = copytree(first, root / "set.001")
+    systems = load_data(root, fmt=fmt)
+    for key in ("energy", "energies"):
+        np.testing.assert_array_equal(load_labels(systems, key), [0, 1, 2, 0, 1, 2])
 
-    # ── single-system ────────────────────────────────────────────────────
-
-    def test_string_head_writes_npy(self, tmp_path):
-        sys_path = _make_system_path(tmp_path, name="sys", n_frames=3)
-        attach_labels(sys_path, head="bandgap", values=np.array([1.0, 2.0, 3.0]))
-        written = np.load(sys_path / "set.000" / "bandgap.npy")
-        np.testing.assert_array_equal(written, [1.0, 2.0, 3.0])
-
-    def test_dict_head_property_name(self, tmp_path):
-        sys_path = _make_system_path(tmp_path, name="sys", n_frames=3)
-        values = np.array([[1.0], [2.0], [3.0]])
-        attach_labels(
-            sys_path,
-            head={"type": "property", "property_name": "gap", "task_dim": 1},
-            values=values,
-        )
-        written = np.load(sys_path / "set.000" / "gap.npy")
-        np.testing.assert_array_equal(written, values)
-
-    def test_2d_values_written_correctly(self, tmp_path):
-        sys_path = _make_system_path(tmp_path, name="sys", n_frames=3)
-        values = np.arange(3 * 250, dtype=float).reshape(3, 250)
-        attach_labels(sys_path, head={"type": "dos", "numb_dos": 250}, values=values)
-        written = np.load(sys_path / "set.000" / "dos.npy")
-        assert written.shape == (3, 250)
-        np.testing.assert_array_equal(written, values)
-
-    def test_frame_count_mismatch_raises(self, tmp_path):
-        sys_path = _make_system_path(tmp_path, name="sys", n_frames=3)
-        with pytest.raises(ValueError, match="frames"):
-            attach_labels(sys_path, head="energy", values=np.array([1.0, 2.0]))
-
-    def test_same_key_overwrites(self, tmp_path):
-        sys_path = _make_system_path(tmp_path, name="sys", n_frames=3)
-        attach_labels(sys_path, head="energy", values=np.array([1.0, 2.0, 3.0]))
-        attach_labels(sys_path, head="energy", values=np.array([9.0, 8.0, 7.0]))
-        written = np.load(sys_path / "set.000" / "energy.npy")
-        np.testing.assert_array_equal(written, [9.0, 8.0, 7.0])
-
-    def test_different_keys_are_additive(self, tmp_path):
-        sys_path = _make_system_path(tmp_path, name="sys", n_frames=3)
-        attach_labels(sys_path, head="energy", values=np.array([1.0, 2.0, 3.0]))
-        attach_labels(sys_path, head="bandgap", values=np.array([4.0, 5.0, 6.0]))
-        e_written = np.load(sys_path / "set.000" / "energy.npy")
-        b_written = np.load(sys_path / "set.000" / "bandgap.npy")
-        np.testing.assert_array_equal(e_written, [1.0, 2.0, 3.0])
-        np.testing.assert_array_equal(b_written, [4.0, 5.0, 6.0])
-
-    def test_multi_set_not_implemented(self, tmp_path):
-        sys_path = _make_system_path(
-            tmp_path, name="sys", set_indices=(0, 1), n_frames=3
-        )
-        with pytest.raises(NotImplementedError, match="Multiple set"):
-            attach_labels(sys_path, head="energy", values=np.array([1.0, 2.0, 3.0]))
-
-    def test_no_set_dir_raises(self, tmp_path):
-        empty = tmp_path / "empty"
-        empty.mkdir()
-        (empty / "type.raw").write_text("0\n")
-        with pytest.raises(ValueError, match="No set"):
-            attach_labels(empty, head="energy", values=np.array([1.0]))
-
-    def test_path_is_file_raises(self, tmp_path):
-        f = tmp_path / "not_a_dir"
-        f.write_text("dummy")
-        with pytest.raises(ValueError, match="not a directory"):
-            attach_labels(f, head="energy", values=np.array([1.0]))
-
-    def test_coord_npy_missing_raises(self, tmp_path):
-        sys_path = _make_system_path(tmp_path, name="sys", n_frames=3)
-        (sys_path / "set.000" / "coord.npy").unlink()
-        with pytest.raises(ValueError, match=r"coord\.npy not found"):
-            attach_labels(sys_path, head="energy", values=np.array([1.0, 2.0, 3.0]))
-
-    # ── multi-system ─────────────────────────────────────────────────────
-
-    def test_multi_system_all_written(self, tmp_path):
-        parent = tmp_path / "multi"
-        parent.mkdir()
-        for i in range(3):
-            _make_system_path(parent, name=f"sys_{i:04d}", n_frames=2)
-        values = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
-        attach_labels(parent, head="bandgap", values=values)
-        for i in range(3):
-            written = np.load(parent / f"sys_{i:04d}" / "set.000" / "bandgap.npy")
-            np.testing.assert_array_equal(written, values[i])
-
-    def test_multi_system_1d_values_written_as_one_frame_labels(self, tmp_path):
-        parent = tmp_path / "multi"
-        parent.mkdir()
-        for i in range(3):
-            _make_system_path(parent, name=f"sys_{i:04d}", n_frames=1)
-        values = np.array([1.0, 3.0, 5.0])
-        attach_labels(parent, head="bandgap", values=values)
-        for i in range(3):
-            written = np.load(parent / f"sys_{i:04d}" / "set.000" / "bandgap.npy")
-            np.testing.assert_array_equal(written, [values[i]])
-
-    def test_multi_system_3d_values_multidim_labels(self, tmp_path):
-        # Multi-dim labels in multi-system mode use 3-D values of shape
-        # (n_systems, n_frames, dim); each system's (n_frames, dim) slice is
-        # written verbatim. This is the unambiguous path for a dim-vector
-        # label on a one-frame system.
-        parent = tmp_path / "multi"
-        parent.mkdir()
-        for i in range(3):
-            _make_system_path(parent, name=f"sys_{i:04d}", n_frames=1)
-        values = np.arange(3 * 1 * 4, dtype=float).reshape(3, 1, 4)
-        attach_labels(parent, head={"type": "dos", "numb_dos": 4}, values=values)
-        for i in range(3):
-            written = np.load(parent / f"sys_{i:04d}" / "set.000" / "dos.npy")
-            assert written.shape == (1, 4)
-            np.testing.assert_array_equal(written, values[i])
-
-    def test_multi_system_2d_values_are_per_frame_not_per_dim(self, tmp_path):
-        # A 2-D (n_systems, k) array means k frames per system (one scalar
-        # label per frame) — NOT a single k-dim label per system. On one-frame
-        # systems it therefore mismatches and must raise; the multi-dim case is
-        # served by 3-D (n_systems, 1, dim), see the test above.
-        parent = tmp_path / "multi"
-        parent.mkdir()
-        for i in range(2):
-            _make_system_path(parent, name=f"sys_{i:04d}", n_frames=1)
-        with pytest.raises(ValueError, match="frames"):
-            attach_labels(
-                parent,
-                head="dos",
-                values=np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]),
-            )
-
-    def test_multi_system_values_mismatch_raises(self, tmp_path):
-        parent = tmp_path / "multi"
-        parent.mkdir()
-        _make_system_path(parent, name="sys_0000", n_frames=2)
-        _make_system_path(parent, name="sys_0001", n_frames=2)
-        with pytest.raises(ValueError, match="entries along the first axis"):
-            attach_labels(
-                parent,
-                head="bandgap",
-                values=np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
-            )
-
-    def test_multi_system_no_subdirs_raises(self, tmp_path):
-        empty = tmp_path / "empty"
-        empty.mkdir()
-        with pytest.raises(ValueError, match=r"No set.* directories or system"):
-            attach_labels(empty, head="energy", values=np.array([1.0]))
-
-    def test_multi_system_hidden_dirs_ignored(self, tmp_path):
-        parent = tmp_path / "multi"
-        parent.mkdir()
-        _make_system_path(parent, name="sys_0000", n_frames=2)
-        (parent / ".hidden").mkdir()
-        values = np.array([[1.0, 2.0]])
-        attach_labels(parent, head="bandgap", values=values)
-        written = np.load(parent / "sys_0000" / "set.000" / "bandgap.npy")
-        np.testing.assert_array_equal(written, [1.0, 2.0])
+    # The total length still matches the six coordinate frames.
+    np.save(first / "energy.npy", np.ones((2, 1)))
+    np.save(second / "energy.npy", np.ones((4, 1)))
+    with pytest.raises(DPADataError, match=r"energy\.npy"):
+        load_data(root, fmt=fmt)
 
 
-# ---------------------------------------------------------------------------
-# load_labels — custom label key fallback
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("key", ["energy", "bandgap"])
+def test_missing_label_in_later_set(tmp_path: Path, key: str) -> None:
+    root = write_system(tmp_path / "sys")
+    copytree(root / "set.000", root / "set.001")
+    np.save(root / "set.000" / f"{key}.npy", np.arange(3))
+    with pytest.raises(DPADataError, match=rf"set\.001.*{key}\.npy"):
+        load_labels(load_data(root), key)
 
 
-class TestLoadLabelsCustomKey:
-    """load_labels falls back to set.*/key.npy when key not in dpdata's store."""
+def test_custom_label_matches_each_set(tmp_path: Path) -> None:
+    root = write_system(tmp_path / "sys")
+    first = root / "set.000"
+    second = copytree(first, root / "set.001")
+    np.save(first / "bandgap.npy", np.arange(2))
+    np.save(second / "bandgap.npy", np.arange(4))
+    with pytest.raises(DPADataError, match=r"bandgap\.npy"):
+        load_labels(load_data(root), "bandgap")
 
-    def test_custom_label_key_loaded_from_npy(self, tmp_path):
-        """target_key="property" loads set.000/property.npy directly."""
-        root = tmp_path / "sys"
-        root.mkdir()
-        (root / "type.raw").write_text("0\n1\n")
-        (root / "type_map.raw").write_text("H\nO\n")
-        sd = root / "set.000"
-        sd.mkdir()
-        np.save(sd / "coord.npy", np.zeros((3, 6)))
-        np.save(sd / "box.npy", np.tile(np.eye(3).ravel(), (3, 1)))
-        # Custom label — NOT loaded by dpdata into system.data
-        np.save(sd / "property.npy", np.array([10.0, 20.0, 30.0]))
 
-        [system] = load_data(str(root))
-        assert "property" not in system.data
+def test_scalar_label_shapes_compatible_across_sets_and_systems(
+    tmp_path: Path,
+) -> None:
+    """Scalar labels stored as (N,) and (N, 1) concatenate across sets and systems."""
+    a = write_system(
+        tmp_path / "a",
+        energy=np.arange(3, dtype=float),
+        gap=np.arange(3, dtype=float),
+        vec=np.arange(6, dtype=float).reshape(3, 2),
+    )
+    b = write_system(
+        tmp_path / "b",
+        energy=np.arange(3, 6, dtype=float),
+        gap=np.arange(3, 6, dtype=float).reshape(3, 1),
+        vec=np.arange(6, 12, dtype=float).reshape(3, 2),
+    )
 
-        labels = load_labels([system], "property")
-        np.testing.assert_array_equal(labels, [10.0, 20.0, 30.0])
+    for paths, expected in (
+        ([a, b], np.arange(6, dtype=float)),
+        ([b, a], np.array([3, 4, 5, 0, 1, 2], dtype=float)),
+    ):
+        systems = load_dataset(paths, label_key="gap")
+        values, width = regression_targets(systems, "gap", None)
+        assert width == 1
+        np.testing.assert_array_equal(values, expected)
+        np.testing.assert_array_equal(load_labels(systems, "gap"), expected)
+        stacked = load_labels(systems, ["gap", "energy"])
+        np.testing.assert_array_equal(stacked, np.column_stack((expected, expected)))
 
-    def test_custom_key_not_found_raises_clear_error(self, tmp_path):
-        """When neither dpdata nor set.*/key.npy has the key, error lists both."""
-        root = tmp_path / "sys"
-        root.mkdir()
-        (root / "type.raw").write_text("0\n")
-        (root / "type_map.raw").write_text("H\n")
-        sd = root / "set.000"
-        sd.mkdir()
-        np.save(sd / "coord.npy", np.zeros((2, 3)))
-        np.save(sd / "box.npy", np.tile(np.eye(3).ravel(), (2, 1)))
+    # Multi-column labels keep their 2-D shape across systems.
+    systems = load_dataset([a, b], label_key="vec")
+    vec, width = regression_targets(systems, "vec", None)
+    assert width == 2
+    assert vec.shape == (6, 2)
+    for keys in ([], ["gap", "gap"], ["vec", "energy"]):
+        with pytest.raises(DPADataError, match=r"nonempty|scalar"):
+            regression_targets(systems, keys, None)
+    for shape in ((5,), (6, 2, 1)):
+        with pytest.raises(DPADataError, match="6 frames"):
+            regression_targets(systems, None, np.zeros(shape))
+    for system, count in zip(systems, (2, 4), strict=True):
+        system.data["custom"] = np.zeros(count)
+    with pytest.raises(DPADataError, match="3 frames"):
+        regression_targets(systems, "custom", None)
 
-        [system] = load_data(str(root))
+    # Mix (N,) and (N, 1) across sets within the same system.
+    copytree(b / "set.000", a / "set.001")
+    mixed = load_dataset(a, label_key="gap")
+    np.testing.assert_array_equal(load_labels(mixed, "gap"), np.arange(6, dtype=float))
 
-        with pytest.raises(DPADataError, match="nonexistent"):
-            load_labels([system], "nonexistent")
+    # Genuine width mismatches between scalar and multi-column labels still fail.
+    np.save(a / "set.001" / "gap.npy", np.zeros((3, 2)))
+    with pytest.raises(ValueError, match="same number of dimensions"):
+        load_labels(mixed, "gap")

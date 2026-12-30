@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import dataclasses
 import math
 from collections.abc import (
+    Callable,
     Iterator,
 )
 from contextlib import (
@@ -9,7 +11,7 @@ from contextlib import (
 from typing import (
     TYPE_CHECKING,
     Any,
-    NoReturn,
+    Self,
 )
 
 import array_api_compat
@@ -20,6 +22,8 @@ from deepmd.data.paths import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_take_along_axis,
+    xp_take_first_n,
 )
 from deepmd.dpmodel.binding import (
     buffer_list,
@@ -27,6 +31,7 @@ from deepmd.dpmodel.binding import (
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
+    common_default,
 )
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
@@ -37,10 +42,15 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     full_graph_views,
     needs_ranked_view,
+    ranked_edge_precision,
     ranked_graph_view,
+    supports_ranked_graph,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     nlist_distinguish_types,
+)
+from deepmd.dpmodel.nn.expert_route import (
+    NO_STATE_ROUTER,
 )
 from deepmd.dpmodel.precision import (
     get_xp_precision,
@@ -53,6 +63,24 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.update_sel import (
         UpdateSel,
     )
+    from deepmd.dpmodel.nn.expert_route import (
+        ExpertCondition,
+        ExpertScenario,
+    )
+
+
+def _nlist_distances(coord_ext: Array, nlist: Array) -> Array:
+    """Return pairwise distances for every slot in ``nlist``."""
+    xp = array_api_compat.array_namespace(coord_ext, nlist)
+    nf, nloc, width = nlist.shape
+    positions = xp.reshape(coord_ext, (nf, -1, 3))
+    centers = xp_take_first_n(positions, 1, nloc)
+    indices = xp.reshape(xp.where(nlist >= 0, nlist, 0), (nf, nloc * width, 1))
+    images = xp_take_along_axis(
+        positions, xp.broadcast_to(indices, (nf, nloc * width, 3)), axis=1
+    )
+    vectors = xp.reshape(images, (nf, nloc, width, 3)) - centers[:, :, None, :]
+    return xp.linalg.vector_norm(vectors, axis=-1)
 
 
 def _combine_features(features: list[GraphFeatures]) -> GraphFeatures:
@@ -95,7 +123,11 @@ class DescrptHybrid(BaseDescriptor):
     ----------
     list : list[BaseDescriptor | dict[str, Any]]
         Descriptors in output order. Each entry is a configuration dictionary
-        or a descriptor instance for the same implementation.
+        or an existing descriptor instance, which is used directly.
+    type_map, ntypes
+        Defaults for child dictionaries. Explicit child values take precedence.
+        All children use the same type indices. Named element orders must
+        agree, and children without element names use the shared row order.
     """
 
     _descriptor_base = BaseDescriptor
@@ -105,7 +137,7 @@ class DescrptHybrid(BaseDescriptor):
         self,
         list: list[BaseDescriptor | dict[str, Any]],
         type_map: list[str] | None = None,
-        ntypes: int | None = None,  # to be compat with input
+        ntypes: int | None = None,
     ) -> None:
         super().__init__()
         if not list:
@@ -113,14 +145,31 @@ class DescrptHybrid(BaseDescriptor):
                 "cannot build descriptor from an empty list of descriptors."
             )
         children = []
-        for child in list:
+        names = None
+        for index, child in enumerate(list):
             if isinstance(child, dict):
                 config = child.copy()
                 config.setdefault("type_map", type_map)
                 config.setdefault("ntypes", ntypes)
                 child = self._descriptor_base(**config)
             elif not isinstance(child, BaseDescriptor):
-                raise NotImplementedError
+                raise TypeError(
+                    f"Hybrid child {index} must be a descriptor or configuration dictionary."
+                )
+            actual = child.get_ntypes()
+            if index == 0:
+                expected = actual
+            elif actual != expected:
+                raise ValueError(
+                    f"Hybrid child {index} has {actual} atom types. Expected {expected}."
+                )
+            order = child.get_type_map()
+            if order is not None:
+                if names is not None and order != names:
+                    raise ValueError(
+                        f"Hybrid child {index} has type_map {order}, expected {names}."
+                    )
+                names = order
             children.append(child)
         self.descrpt_list = module_list(self, children)
         if any(
@@ -133,32 +182,26 @@ class DescrptHybrid(BaseDescriptor):
         self.requires_global_count = any(
             child.requires_global_count for child in self.descrpt_list
         )
-        self.numb_descrpt = len(self.descrpt_list)
-        for ii in range(1, self.numb_descrpt):
-            assert (
-                self.descrpt_list[ii].get_ntypes() == self.descrpt_list[0].get_ntypes()
-            ), (
-                f"number of atom types in {ii}th descriptor {self.descrpt_list[0].__class__.__name__} does not match others"
-            )
-        # A full-neighbor child has no finite selection width. Its parameters
-        # can be serialized without materializing any per-type slice indices.
+        # Species-specific children share a row of per-type maxima.
+        by_type = [
+            child.get_sel() for child in self.descrpt_list if not child.mixed_types()
+        ]
+        self._type_capacities = np.max(by_type, axis=0).tolist() if by_type else []
+        # A full-neighborhood child cannot use finite slice indices.
         if self.requires_full_neighbor_list():
             self.nlist_cut_idx = None
             self.sel_no_mixed_types = None
             return
-        # Mixed children consume one distance-ordered prefix, even when
-        # their total capacity was supplied as a sum of per-type counts.
-        by_type = [
-            child.get_sel() for child in self.descrpt_list if not child.mixed_types()
-        ]
-        capacities = np.max(by_type, axis=0).tolist() if by_type else None
-        self.sel_no_mixed_types = capacities if self.mixed_types() else None
+        starts = np.cumsum([0, *self._type_capacities[:-1]]) if by_type else []
+        self.sel_no_mixed_types = (
+            self._type_capacities if by_type and self.mixed_types() else None
+        )
         nlist_cut_idx: list[Array] = []
         for child in self.descrpt_list:
             if child.mixed_types():
+                # Mixed children take the distance prefix of their total quota.
                 cut_idx = np.arange(child.get_nsel(), dtype=np.int64)
             else:
-                starts = np.cumsum([0, *capacities[:-1]])
                 cut_idx = np.concatenate(
                     [
                         np.arange(start, start + count, dtype=np.int64)
@@ -167,6 +210,11 @@ class DescrptHybrid(BaseDescriptor):
                 )
             nlist_cut_idx.append(cut_idx)
         self.nlist_cut_idx = buffer_list(self, nlist_cut_idx)
+
+    @property
+    def neutral_requires_global_count(self) -> bool:
+        """Retain the global count if any child's reference needs it."""
+        return any(child.neutral_requires_global_count for child in self.descrpt_list)
 
     def requires_full_neighbor_list(self) -> bool:
         """Retain every neighbor required by any component descriptor."""
@@ -181,10 +229,6 @@ class DescrptHybrid(BaseDescriptor):
             for child in self.descrpt_list
         )
 
-    def uses_compact_edge_pairs(self) -> bool:
-        """Whether any child enumerates edge pairs with data-dependent sizes."""
-        return any(child.uses_compact_edge_pairs() for child in self.descrpt_list)
-
     def min_frame_size(self) -> int:
         """Smallest supported number of real atoms in a frame."""
         return max(child.min_frame_size() for child in self.descrpt_list)
@@ -195,8 +239,7 @@ class DescrptHybrid(BaseDescriptor):
 
     def supports_ranked_graph(self) -> bool:
         """Only children that consume edges need a bounded neighborhood."""
-        local = [child for child in self.descrpt_list if needs_ranked_view(child)]
-        return bool(local) and all(child.supports_ranked_graph() for child in local)
+        return supports_ranked_graph(self.descrpt_list)
 
     @property
     def uses_neighbor_slots(self) -> bool:
@@ -205,12 +248,7 @@ class DescrptHybrid(BaseDescriptor):
 
     def ranked_edge_precision(self) -> str | None:
         """Retain the original endpoints when child precisions differ."""
-        precisions = {
-            child.ranked_edge_precision()
-            for child in self.descrpt_list
-            if needs_ranked_view(child)
-        }
-        return precisions.pop() if len(precisions) == 1 else None
+        return ranked_edge_precision(self.descrpt_list)
 
     def graph_output_dtype(self, xp: Any, edge_dtype: Any) -> Any:
         """Concatenated features follow the interface precision."""
@@ -229,6 +267,76 @@ class DescrptHybrid(BaseDescriptor):
     def iter_leaf_descriptors(self) -> Iterator[BaseDescriptor]:
         for descriptor in self.descrpt_list:
             yield from descriptor.iter_leaf_descriptors()
+
+    def has_experts(self) -> bool:
+        """Whether any constituent descriptor has MoE."""
+        return any(child.has_experts() for child in self.iter_leaf_descriptors())
+
+    def has_expert_router(self) -> bool:
+        """Whether any constituent descriptor uses an expert router."""
+        return any(child.has_expert_router() for child in self.iter_leaf_descriptors())
+
+    def router_reads_state(self) -> bool:
+        """Whether any constituent descriptor routes on the frame electronic state."""
+        return any(child.router_reads_state() for child in self.iter_leaf_descriptors())
+
+    def slot_elements(self) -> list[str] | None:
+        """Return element slot names when all expert leaves share one slot order."""
+        slots: list[str] | None = None
+        for child in self.iter_leaf_descriptors():
+            child_slots = child.slot_elements()
+            if child_slots is None:
+                continue
+            if slots is None:
+                slots = child_slots
+            elif child_slots != slots:
+                raise ValueError(
+                    "Hybrid children have different element slot orders; "
+                    "inspect each leaf descriptor instead."
+                )
+        return slots
+
+    def branch_local_parameters(self) -> list[Any]:
+        """Return branch-local parameters across all constituent descriptors."""
+        return [
+            parameter
+            for child in self.iter_leaf_descriptors()
+            for parameter in child.branch_local_parameters()
+        ]
+
+    def element_banks(self) -> tuple[list[Any], list[int]]:
+        """Return element banks when all expert leaves share one slot mapping."""
+        banks: list[Any] = []
+        slots: list[int] | None = None
+        for child in self.iter_leaf_descriptors():
+            child_banks, child_slots = child.element_banks()
+            if not child_banks:
+                continue
+            if slots is None:
+                slots = child_slots
+            elif child_slots != slots:
+                raise ValueError(
+                    "Hybrid children have different element slot mappings; "
+                    "inspect each leaf descriptor instead."
+                )
+            banks.extend(child_banks)
+        return banks, [] if slots is None else slots
+
+    def merge_experts(self, scenario: "ExpertScenario") -> Self:
+        """Fold experts in each constituent descriptor for one scenario."""
+        if not self.has_experts():
+            return self
+        if scenario.charge_spin is not None and not self.router_reads_state():
+            raise ValueError(NO_STATE_ROUTER)
+        merged = [
+            child.merge_experts(
+                scenario
+                if scenario.charge_spin is None or child.router_reads_state()
+                else dataclasses.replace(scenario, charge_spin=None)
+            )
+            for child in self.descrpt_list
+        ]
+        return type(self)(list=merged)
 
     def get_rcut(self) -> float:
         """Returns the cut-off radius."""
@@ -278,69 +386,52 @@ class DescrptHybrid(BaseDescriptor):
         return total
 
     def get_default_chg_spin(self) -> list[float] | None:
-        """Returns the default charge_spin value, or None.
+        """Return the common default of children that read runtime conditions.
 
-        ``None`` unless every sub-descriptor that supports charge_spin
-        (``get_dim_chg_spin() > 0``) agrees on the same default value.
+        A condition folded into compression tables needs no runtime input.
         """
-        default_chg_spin = None
-        found_chg_spin = False
-        for descrpt in self.descrpt_list:
-            if descrpt.get_dim_chg_spin() == 0:
-                continue
-            found_chg_spin = True
-            child_default_chg_spin = descrpt.get_default_chg_spin()
-            if child_default_chg_spin is None:
-                return None
-            if default_chg_spin is None:
-                default_chg_spin = child_default_chg_spin
-            elif child_default_chg_spin != default_chg_spin:
-                return None
-        return default_chg_spin if found_chg_spin else None
+        return common_default(
+            child.get_default_chg_spin()
+            for child in self.descrpt_list
+            if child.get_dim_chg_spin() > 0
+        )
 
     def get_rcut_smth(self) -> float:
-        """Returns the radius where the neighbor information starts to smoothly decay to 0."""
-        # may not be a good idea...
-        # Note: Using the minimum rcut_smth might not be appropriate in all scenarios. Consider using a different approach or provide detailed documentation on why the minimum value is chosen.
-        return np.min([descrpt.get_rcut_smth() for descrpt in self.descrpt_list]).item()
+        """Return the earliest smoothing radius. Each child applies its own cutoff."""
+        return min(child.get_rcut_smth() for child in self.descrpt_list)
 
     def get_sel(self) -> list[int]:
-        """Returns the number of selected atoms for each type."""
+        """Return the widest mixed row or the largest capacity for each species."""
         if self.mixed_types():
-            return [
-                np.max(
-                    [descrpt.get_nsel() for descrpt in self.descrpt_list], axis=0
-                ).item()
-            ]
-        else:
-            return np.max(
-                [descrpt.get_sel() for descrpt in self.descrpt_list], axis=0
-            ).tolist()
+            return [max(child.get_nsel() for child in self.descrpt_list)]
+        return self._type_capacities.copy()
 
     def get_ntypes(self) -> int:
         """Returns the number of element types."""
         return self.descrpt_list[0].get_ntypes()
 
-    def get_type_map(self) -> list[str]:
-        """Get the name to each type of atoms."""
-        return self.descrpt_list[0].get_type_map()
+    def get_type_map(self) -> list[str] | None:
+        """Return the shared element order if a child supplies names."""
+        for child in self.descrpt_list:
+            names = child.get_type_map()
+            if names is not None:
+                return names
+        return None
 
     def get_dim_out(self) -> int:
         """Returns the output dimension."""
-        return np.sum([descrpt.get_dim_out() for descrpt in self.descrpt_list]).item()
+        return sum(child.get_dim_out() for child in self.descrpt_list)
 
     def get_dim_emb(self) -> int:
-        """Returns the output dimension."""
-        return np.sum([descrpt.get_dim_emb() for descrpt in self.descrpt_list]).item()
+        """Return the total number of child embedding channels."""
+        return sum(child.get_dim_emb() for child in self.descrpt_list)
 
     def get_rotation_dim(self) -> int:
         """Return the total width of the child rotation matrices."""
         return sum(child.get_rotation_dim() for child in self.descrpt_list)
 
     def mixed_types(self) -> bool:
-        """Returns if the descriptor requires a neighbor list that distinguish different
-        atomic types or not.
-        """
+        """A mixed child requires the parent row to mix all atom types."""
         return any(descrpt.mixed_types() for descrpt in self.descrpt_list)
 
     def has_message_passing(self) -> bool:
@@ -352,22 +443,13 @@ class DescrptHybrid(BaseDescriptor):
         return any(child.uses_multihop_geometry() for child in self.descrpt_list)
 
     def has_message_passing_across_ranks(self) -> bool:
-        """Returns whether per-layer node embeddings need MPI ghost exchange.
-
-        ``True`` if any child descriptor needs cross-rank message passing
-        (e.g. a hybrid wrapping a DPA3 with ``use_loc_mapping=False``).
-        """
+        """Whether any child exchanges intermediate features across ranks."""
         return any(
             descrpt.has_message_passing_across_ranks() for descrpt in self.descrpt_list
         )
 
     def supports_edge_parallel(self) -> bool:
-        """Returns whether the hybrid can run under domain decomposition.
-
-        A veto by any child vetoes the whole concatenation: the hybrid
-        output contains that child's block, so the composite is only as
-        parallel-capable as its least capable member.
-        """
+        """Whether all children support MPI domain decomposition."""
         return all(descrpt.supports_edge_parallel() for descrpt in self.descrpt_list)
 
     def need_sorted_nlist_for_lower(self) -> bool:
@@ -384,32 +466,34 @@ class DescrptHybrid(BaseDescriptor):
             )
         return all_protection[0]
 
-    def share_params(
-        self, base_class: Any, shared_level: Any, resume: bool = False
-    ) -> NoReturn:
-        """
-        Share the parameters of self to the base_class with shared_level during multitask training.
-        If not start from checkpoint (resume is False),
-        some separated parameters (e.g. mean and stddev) will be re-calculated across different classes.
-        """
-        raise NotImplementedError
+    def _type_transfers(
+        self, type_map: list[str], source: Self | None
+    ) -> list[tuple[BaseDescriptor, BaseDescriptor | None]]:
+        """Pair each component with its source before any child changes."""
+        children = self.descrpt_list
+        sources = source.descrpt_list if source is not None else [None] * len(children)
+        pairs = list(zip(children, sources, strict=True))
+        for child, other in pairs:
+            child.validate_type_map(type_map, other)
+        return pairs
+
+    def validate_type_map(
+        self, type_map: list[str], model_with_new_type_stat: Any | None = None
+    ) -> None:
+        """Check every child's type and statistics constraints."""
+        self._type_transfers(type_map, model_with_new_type_stat)
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any = None
     ) -> None:
-        """Change the type related params to new ones, according to `type_map` and the original one in the model.
-        If there are new types in `type_map`, statistics will be updated accordingly to `model_with_new_type_stat` for these new types.
-        """
-        for ii, descrpt in enumerate(self.descrpt_list):
-            descrpt.change_type_map(
-                type_map=type_map,
-                model_with_new_type_stat=model_with_new_type_stat.descrpt_list[ii]
-                if model_with_new_type_stat is not None
-                else None,
-            )
+        """Remap every child using its corresponding source statistics."""
+        for child, source in self._type_transfers(type_map, model_with_new_type_stat):
+            child.change_type_map(type_map, source)
 
     def compute_input_stats(
-        self, merged: list[dict], path: DPPath | None = None
+        self,
+        merged: Callable[[], list[dict]] | list[dict],
+        path: DPPath | None = None,
     ) -> None:
         """Update mean and stddev for descriptor elements."""
         for descrpt in self.descrpt_list:
@@ -433,7 +517,7 @@ class DescrptHybrid(BaseDescriptor):
         """Get mean and stddev for descriptor."""
         mean_list = []
         stddev_list = []
-        for ii, descrpt in enumerate(self.descrpt_list):
+        for descrpt in self.descrpt_list:
             mean_item, stddev_item = descrpt.get_stat_mean_and_stddev()
             mean_list.append(mean_item)
             stddev_list.append(stddev_item)
@@ -445,6 +529,11 @@ class DescrptHybrid(BaseDescriptor):
             child.compression_needs_min_nbor_dist() for child in self.descrpt_list
         )
 
+    def validate_compression(self) -> None:
+        """Check every child before any child binds its tables."""
+        for child in self.descrpt_list:
+            child.validate_compression()
+
     def enable_compression(
         self,
         min_nbor_dist: float,
@@ -453,21 +542,8 @@ class DescrptHybrid(BaseDescriptor):
         table_stride_2: float = 0.1,
         check_frequency: int = -1,
     ) -> None:
-        """Receive the statistics (distance, max_nbor_size and env_mat_range) of the training data.
-
-        Parameters
-        ----------
-        min_nbor_dist
-            The nearest distance between atoms
-        table_extrapolate
-            The scale of model extrapolation
-        table_stride_1
-            The uniform stride of the first table
-        table_stride_2
-            The uniform stride of the second table
-        check_frequency
-            The overflow check frequency
-        """
+        """Enable compression for each child using the same table settings."""
+        self.validate_compression()
         for descrpt in self.descrpt_list:
             descrpt.enable_compression(
                 min_nbor_dist,
@@ -493,38 +569,24 @@ class DescrptHybrid(BaseDescriptor):
         Array | None,
         Array | None,
     ]:
-        """Compute the descriptor.
+        """Evaluate the children on their selected slots in descriptor order.
 
-        Parameters
-        ----------
-        coord_ext
-            The extended coordinates of atoms. shape: nf x (nallx3)
-        atype_ext
-            Extended atom types with shape (nf, nall). Negative types mark padding
-            for components that require complete frames.
-        nlist
-            The neighbor list. shape: nf x nloc x nnei
-        mapping
-            The index mapping, not required by this descriptor.
+        Each child masks neighbors beyond its own cutoff radius before applying
+        its switch and exclusions, and receives ``mapping``, ``comm_dict``,
+        ``charge_spin`` and any supplied ``fparam``. Negative atom types mark
+        padding for children that require complete frames.
 
-        Returns
-        -------
-        descriptor
-            The descriptor. shape: nf x nloc x (ng x axis_neuron)
-        gr
-            The rotationally equivariant and permutationally invariant single particle
-            representation. shape: nf x nloc x ng x 3.
-        g2
-            The rotationally invariant pair-partical representation.
-        h2
-            The rotationally equivariant pair-partical representation.
-        sw
-            The smooth switch function.
+        Invariants have shape (nf, nloc, dim_out), with feature widths
+        summed across children. Available rotation bases concatenate to
+        shape (nf, nloc, rotation_dim, 3) or return None if absent.
+        The final three outputs are None.
         """
         if self.nlist_cut_idx is None:
             raise NotImplementedError(
-                "A hybrid descriptor requiring a full neighbor list needs a "
-                "graph lower. Its per-type neighbor slices can truncate edges."
+                "Fixed slots can omit required neighbors. A hybrid can use a full "
+                "neighbor list only if all children require every neighbor and "
+                "use the full graph. Evaluate bounded and full-neighborhood "
+                "descriptors separately otherwise."
             )
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         features = []
@@ -535,22 +597,38 @@ class DescrptHybrid(BaseDescriptor):
             if self.requires_complete_frames()
             else atype_ext
         )
-        if self.sel_no_mixed_types is not None:
-            nl_distinguish_types = nlist_distinguish_types(
-                nlist,
-                atype_ext,
-                self.sel_no_mixed_types,
-            )
-        else:
-            nl_distinguish_types = None
+        parent_rcut = self.get_rcut()
+        nlist_dist = (
+            _nlist_distances(coord_ext, nlist)
+            if any(child.get_rcut() < parent_rcut for child in self.descrpt_list)
+            else None
+        )
+        vacant = xp.full_like(nlist, -1) if nlist_dist is not None else None
+        nlists_by_rcut: dict[float, Array] = {parent_rcut: nlist}
+        grouped_by_rcut: dict[float, Array] = {}
         for descrpt, nci in zip(self.descrpt_list, self.nlist_cut_idx, strict=True):
+            child_rcut = descrpt.get_rcut()
+            key = child_rcut if child_rcut < parent_rcut else parent_rcut
+            child_nlist = nlists_by_rcut.get(key)
+            if child_nlist is None:
+                assert nlist_dist is not None and vacant is not None
+                child_nlist = xp.where(nlist_dist <= child_rcut, nlist, vacant)
+                nlists_by_rcut[key] = child_nlist
             # cut the nlist to the correct length
             if self.mixed_types() == descrpt.mixed_types():
-                nl = xp.take(nlist, nci, axis=2)
+                nl = xp.take(child_nlist, nci, axis=2)
             else:
                 # mixed_types is True, but descrpt.mixed_types is False
-                assert nl_distinguish_types is not None
-                nl = nl_distinguish_types[:, :, nci]
+                assert self.sel_no_mixed_types is not None
+                grouped = grouped_by_rcut.get(key)
+                if grouped is None:
+                    grouped = nlist_distinguish_types(
+                        child_nlist,
+                        atype_ext,
+                        self.sel_no_mixed_types,
+                    )
+                    grouped_by_rcut[key] = grouped
+                nl = grouped[:, :, nci]
             kwargs = {"comm_dict": comm_dict, "charge_spin": charge_spin}
             if fparam is not None:
                 kwargs["fparam"] = fparam
@@ -573,6 +651,7 @@ class DescrptHybrid(BaseDescriptor):
         type_embedding: Array | None = None,
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
+        condition: "ExpertCondition | None" = None,
     ) -> GraphFeatures:
         """Evaluate each child on the shared nodes and its own neighborhood.
 
@@ -581,9 +660,11 @@ class DescrptHybrid(BaseDescriptor):
         selection. Mixed children take a prefix of the parent row. Species-specific
         children select their own per-type prefixes from the entire row,
         including neighbors beyond the child's total number of slots.
-        Each child owns its type embedding and applies its own switch and
-        descriptor exclusions after selection.
+        Each local child masks edges beyond its own cutoff radius, owns its
+        type embedding, applies its own switch and descriptor exclusions after
+        selection, and receives ``condition`` when it has experts.
         """
+        parent_rcut = self.get_rcut()
         full_views = None
         if self.requires_full_neighbor_list():
             if graph.selection is not None or not self.uses_graph_lower():
@@ -592,7 +673,7 @@ class DescrptHybrid(BaseDescriptor):
                 )
             full_views = full_graph_views(
                 graph,
-                self.get_rcut(),
+                parent_rcut,
                 (child.get_rcut() for child in self.descrpt_list),
             )
         features = []
@@ -605,15 +686,19 @@ class DescrptHybrid(BaseDescriptor):
                 limit = child.get_nsel()
                 prefix = child.mixed_types()
                 precision = child.ranked_edge_precision()
-                key = (limit, prefix, precision)
+                child_rcut = child.get_rcut()
+                rcut = child_rcut if child_rcut < parent_rcut else None
+                key = (limit, prefix, precision, rcut)
                 if key not in views:
                     views[key] = ranked_graph_view(
-                        graph, limit, precision=precision, prefix=prefix
+                        graph, limit, precision=precision, rcut=rcut, prefix=prefix
                     )
                 view = views[key]
-            kwargs = (
-                {"charge_spin": charge_spin} if child.supports_charge_spin() else {}
-            )
+            kwargs: dict[str, Any] = {}
+            if child.supports_charge_spin():
+                kwargs["charge_spin"] = charge_spin
+            if condition is not None and child.has_experts():
+                kwargs["condition"] = condition
             with self._descriptor_amp_context(child):
                 output = child(
                     view,
@@ -644,13 +729,13 @@ class DescrptHybrid(BaseDescriptor):
 
     @classmethod
     def deserialize(cls, data: dict) -> "DescrptHybrid":
-        data = data.copy()
-        class_name = data.pop("@class")
-        assert class_name == "Descriptor"
-        class_type = data.pop("type")
-        assert class_type == "hybrid"
-        check_version_compatibility(data.pop("@version"), 1, 1)
-        obj = cls(
+        class_name = data.get("@class")
+        class_type = data.get("type")
+        if class_name != "Descriptor" or class_type != "hybrid":
+            raise ValueError(
+                f"Expected Descriptor/hybrid, got {class_name!r}/{class_type!r}."
+            )
+        check_version_compatibility(data["@version"], 1, 1)
+        return cls(
             list=[cls._descriptor_base.deserialize(ii) for ii in data["list"]],
         )
-        return obj

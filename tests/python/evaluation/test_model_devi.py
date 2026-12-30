@@ -15,6 +15,9 @@ from deepmd.evaluation.model_devi import (
     calc_model_devi,
     calc_model_devi_v,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.infer import (
     DeepPot,
 )
@@ -119,8 +122,51 @@ def test_real_error_mixed_frames(tmp_path: Path) -> None:
         )
         assert np.isnan(error[0, 1:7]).all()
         np.testing.assert_allclose(error[0, 7], expected[0, 7])
+        params["fitting_net"]["seed"] = 2
+        second = tmp_path / "second.pt"
+        _save_pt_checkpoint(get_model(params), params, second)
+        with DeepPot(second) as other:
+            a, b = [m.eval(coords, None, types) for m in (dp, other)]
+            spread = calc_model_devi(coords, None, types, [dp, other], atomic=True)
+            counts = (types >= 0).sum(axis=1)
+            np.testing.assert_allclose(
+                spread[:, 7], np.abs(a[0] - b[0]).ravel() / (2 * counts)
+            )
+            force_spread = np.linalg.norm(a[1] - b[1], axis=2) / 2
+            np.testing.assert_allclose(
+                spread[:, 8:], np.where(types >= 0, force_spread, 0)
+            )
+        with pytest.raises(ValueError, match="force reference shape"):
+            calc_model_devi(coords, None, types, [dp], real_data={"force": forces[:1]})
         empty = calc_model_devi(coords[:, :0], None, types[:, :0], [dp])
         np.testing.assert_equal(empty[:, 0], [0, 1])
         assert np.isnan(empty[:, 1:]).all()
     expected[4:, 7] = expected[:2, 7]
     np.testing.assert_allclose(np.loadtxt(output), expected, rtol=1e-6)
+
+
+def test_ensemble_conditions_and_reference_axes(tmp_path: Path) -> None:
+    """A flat force table retains its frame axis, including one-atom frames."""
+    model, params = _build_graph_dpa1_model_and_params()
+    plain = tmp_path / "plain.pt"
+    _save_pt_checkpoint(model, params, plain)
+    params["fitting_net"].update(numb_fparam=1, default_fparam=[0.5])
+    conditioned = tmp_path / "conditioned.pt"
+    _save_pt_checkpoint(get_model(params), params, conditioned)
+    coord = np.zeros((2, 1, 3))
+    reference = {"force": np.array([[1.0, 0, 0], [2.0, 0, 0]])}
+    with DeepPot(plain) as first, DeepPot(conditioned) as second:
+        alias = tmp_path / "output"
+        alias.hardlink_to(plain)
+        previous = plain.read_bytes()
+        with pytest.raises(ValueError, match="conflicts with input"):
+            calc_model_devi(coord, None, [0], [first], fname=str(alias))
+        assert plain.read_bytes() == previous
+        result = calc_model_devi(
+            coord, None, [0], [first], real_data=reference, atomic=True
+        )
+        expected = np.repeat([[1.0], [2.0]], 4, axis=1)
+        np.testing.assert_allclose(result[:, [4, 5, 6, 8]], expected)
+        for models in ([first, second], [second, first]):
+            with pytest.raises(ValueError, match="condition"):
+                calc_model_devi(coord, None, [0], models)

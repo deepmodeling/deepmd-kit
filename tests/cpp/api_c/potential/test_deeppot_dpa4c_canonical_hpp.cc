@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// The device-resident entry points of the archives frozen with the compact
-// canonical lower, through deepmd::hpp::DeepPot and
-// deepmd::hpp::DeepSpin and so through DP_DPA4ComputeCanonicalGraphGPU and
-// DP_DPA4SpinComputeCanonicalGraphGPU of the C API (see
-// dpa4c_canonical_test_common.h for the cases).
+// Run the canonical graph cases through the C API wrappers.
 #include <gtest/gtest.h>
 
 #include "deepmd.hpp"
@@ -12,14 +8,25 @@
 namespace deepmd_test {
 namespace dpa4c_canonical {
 
-using Models = ::testing::Types<Potential<deepmd::hpp::DeepPot>,
-                                Spin<deepmd::hpp::DeepSpin>,
-                                Dpa4Potential<deepmd::hpp::DeepPot>,
-                                Dpa4Spin<deepmd::hpp::DeepSpin>>;
+using ModelError = deepmd::hpp::deepmd_exception;
+using PotModel = deepmd::hpp::DeepPot;
+using SpinModel = deepmd::hpp::DeepSpin;
+
+using Models = ::testing::Types<Potential<PotModel, ModelError>,
+                                Spin<SpinModel, ModelError>,
+                                Dpa4Potential<PotModel, ModelError>,
+                                Dpa4Spin<SpinModel, ModelError>>;
 INSTANTIATE_TYPED_TEST_SUITE_P(C, TestInferDpa4cCanonical, Models, CaseNames);
 
-using HaloModels = ::testing::Types<MultiblockPotential<deepmd::hpp::DeepPot>,
-                                    MultiblockSpin<deepmd::hpp::DeepSpin>>;
+using RowModels = ::testing::Types<Potential<PotModel, ModelError>,
+                                   Spin<SpinModel, ModelError>>;
+INSTANTIATE_TYPED_TEST_SUITE_P(C,
+                               TestInferDpa4cCanonicalRows,
+                               RowModels,
+                               CaseNames);
+
+using HaloModels = ::testing::Types<MultiblockPotential<PotModel, ModelError>,
+                                    MultiblockSpin<SpinModel, ModelError>>;
 INSTANTIATE_TYPED_TEST_SUITE_P(C,
                                TestInferDpa4cCanonicalHalo,
                                HaloModels,

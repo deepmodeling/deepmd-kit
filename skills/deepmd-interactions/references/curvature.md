@@ -114,12 +114,12 @@ for name, distances in [("fit.lmdb", [0.72, 0.80]), ("check.lmdb", [0.76])]:
             arrays = {
                 "atom_types": np.array([0, 0]),
                 "coords": np.array([[0., 0., 0.], [r, 0., 0.]]),
-                "energies": np.array([0.5 * dr**2]),
                 "forces": np.array([[dr, 0., 0.], [-dr, 0., 0.]]),
                 "hessian": np.block([[block, -block], [-block, block]]).ravel(),
             }
             record = {k: {"type": v.dtype.str, "shape": v.shape, "data": v.tobytes()}
                       for k, v in arrays.items()}
+            record["energies"] = 0.5 * dr**2
             txn.put(f"{i:012d}".encode(), msgpack.packb(record, use_bin_type=True))
 
 cfg = json.loads(Path("quickstart/dpa4c.json").read_text())
@@ -140,8 +140,9 @@ dp train projected.json -o projected.out.json
 
 Look for `rmse_h_trn` and `rmse_h_val` in `lcurve.out`. The second
 run writes `rmse_hvp_trn` and `rmse_hvp_val` in `projected.out`.
-Each should have two steps with finite errors. These independent
-fits can select different parameter updates.
+Both runs should report finite errors at steps 1 and 2. The projected
+loss samples directions, so the training curves need not coincide.
+Compare both models against the same full reference Hessian below.
 
 To try centered force differences on the same training examples,
 keep the number of probes and give the run separate outputs.

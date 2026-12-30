@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "Runtime.h"
 
+#include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -102,21 +104,12 @@ const std::string& sdk_directory() {
   return directory;
 }
 
-std::string library_file_name(const std::string& library_name) {
-#if defined(_WIN32)
-  return library_name + ".dll";
-#elif defined(__APPLE__)
-  return "lib" + library_name + ".dylib";
-#else
-  return "lib" + library_name + ".so";
-#endif
-}
-
 void* open_library(const std::string& path, std::string& error) {
 #if defined(_WIN32)
   HMODULE handle = LoadLibraryA(path.c_str());
   if (handle == nullptr) {
-    error = "LoadLibrary failed";
+    const DWORD code = GetLastError();
+    error = "LoadLibrary failed with Windows error " + std::to_string(code);
   }
   return reinterpret_cast<void*>(handle);
 #else
@@ -130,12 +123,7 @@ void* open_library(const std::string& path, std::string& error) {
 #endif
 }
 
-// CMake MODULE libraries use .so even on macOS.
-#if defined(_WIN32)
-constexpr char kOperatorLibrary[] = "deepmd_op_pt.dll";
-#else
-constexpr char kOperatorLibrary[] = "libdeepmd_op_pt.so";
-#endif
+constexpr char kOperatorLibrary[] = DEEPMD_OPERATOR_LIBRARY;
 
 #if defined(__linux__)
 int loaded_module(dl_phdr_info* info, size_t, void* data) {
@@ -146,7 +134,8 @@ int loaded_module(dl_phdr_info* info, size_t, void* data) {
 
 bool reuse_pt_operator(std::string name, const std::string& path) {
   // Absolute paths bypass SONAME matching and can register the same PyTorch
-  // schemas twice. Older MODULE builds have no SONAME to look up by name.
+  // schemas twice. If name lookup fails, match a module without a SONAME
+  // by basename. Its presence alone cannot establish build compatibility.
   void* handle = dlopen(name.c_str(), RTLD_NOW | RTLD_NOLOAD);
   if (handle == nullptr && !dl_iterate_phdr(loaded_module, &name)) {
     return false;
@@ -213,7 +202,8 @@ void close_library(void* handle) {
 }
 
 const deepmd::Runtime* load_runtime() {
-  const auto name = library_file_name("deepmd_runtime");
+  constexpr const char* entry_name = "deepmd_runtime_v5";
+  const std::string name = DEEPMD_RUNTIME_LIBRARY;
   std::vector<std::string> candidates;
   if (const char* paths = std::getenv("DP_BACKEND_PLUGIN_PATH")) {
     for (const auto& dir : split_paths(paths)) {
@@ -234,11 +224,11 @@ const deepmd::Runtime* load_runtime() {
       continue;
     }
 #if defined(_WIN32)
-    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v4)>(
-        GetProcAddress(reinterpret_cast<HMODULE>(handle), "deepmd_runtime_v4"));
+    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v5)>(
+        GetProcAddress(reinterpret_cast<HMODULE>(handle), entry_name));
 #else
-    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v4)>(
-        dlsym(handle, "deepmd_runtime_v4"));
+    const auto entry = reinterpret_cast<decltype(&deepmd_runtime_v5)>(
+        dlsym(handle, entry_name));
 #endif
     if (entry) {
       if (const auto* runtime = entry(deepmd::kRuntimeCxxAbi)) {
@@ -248,7 +238,7 @@ const deepmd::Runtime* load_runtime() {
       }
       errors << "\n  " << path << ": incompatible C++ ABI";
     } else {
-      errors << "\n  " << path << ": missing deepmd_runtime_v4";
+      errors << "\n  " << path << ": missing " << entry_name;
     }
     close_library(handle);
   }
@@ -263,6 +253,35 @@ const deepmd::Runtime& loaded_runtime() {
   return *instance;
 }
 
+int thread_count(const char* name, std::ostream* warnings) {
+  const char* value = std::getenv(name);
+  if (!value) {
+    return 0;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const long count = std::strtol(value, &end, 10);
+  if (end != value && *end == '\0' && errno != ERANGE && count >= 0 &&
+      count <= INT_MAX) {
+    return static_cast<int>(count);
+  }
+  if (warnings) {
+    *warnings << "DeePMD-kit WARNING: Expected a nonnegative integer for "
+              << name << ", got '" << value
+              << "'. Keeping the current PyTorch setting.\n";
+  }
+  return 0;
+}
+
+struct ThreadSettings {
+  explicit ThreadSettings(std::ostream* warnings)
+      : intra(thread_count("DP_INTRA_OP_PARALLELISM_THREADS", warnings)),
+        inter(thread_count("DP_INTER_OP_PARALLELISM_THREADS", warnings)) {}
+
+  int intra;
+  int inter;
+};
+
 }  // namespace
 
 const deepmd::Runtime& deepmd::model_runtime(const std::string& model,
@@ -272,8 +291,7 @@ const deepmd::Runtime& deepmd::model_runtime(const std::string& model,
   }
   if (!file_content.empty()) {
     throw deepmd_exception(
-        "In-memory file_content loading is not supported for .pt2 models. "
-        "Please provide a file path instead.");
+        "To load a .pt2 model, pass its path and leave file_content empty.");
   }
   return loaded_runtime();
 }
@@ -283,29 +301,41 @@ void deepmd::load_op_library() {
   std::call_once(loaded, [] { load_operators(loaded_runtime()); });
 }
 
-void deepmd::print_summary(const std::string& pre) {
-  int num_intra_nthreads, num_inter_nthreads;
-  deepmd::get_env_nthreads(num_intra_nthreads, num_inter_nthreads);
-  const auto& directory = sdk_directory();
-  if (!directory.empty()) {
-    std::cout << pre << "SDK library path:   " << directory << "\n";
-  }
-  std::cout << pre << "source:             " + global_git_summ << "\n";
-  std::cout << pre << "source branch:      " + global_git_branch << "\n";
-  std::cout << pre << "source commit:      " + global_git_hash << "\n";
-  std::cout << pre << "source commit at:   " + global_git_date << "\n";
+void deepmd::get_env_nthreads(int& num_intra_nthreads,
+                              int& num_inter_nthreads) {
+  const ThreadSettings threads(&std::cerr);
+  num_intra_nthreads = threads.intra;
+  num_inter_nthreads = threads.inter;
+}
+
+std::string deepmd::get_summary(const std::string& prefix) {
+  std::ostringstream output;
+  const auto field = [&](const char* label, const std::string& value) {
+    if (!value.empty()) {
+      output << prefix << label << value << '\n';
+    }
+  };
+  field("SDK library path:   ", sdk_directory());
+  field("source:             ", global_git_summ);
+  field("source branch:      ", global_git_branch);
+  field("source commit:      ", global_git_hash);
+  field("source commit at:   ", global_git_date);
 #if defined(DEEPMD_USE_CUDA)
-  std::cout << pre << "build variant:      cuda"
-            << "\n";
+  field("build variant:      ", "cuda");
 #elif defined(DEEPMD_USE_ROCM)
-  std::cout << pre << "build variant:      rocm"
-            << "\n";
+  field("build variant:      ", "rocm");
 #else
-  std::cout << pre << "build variant:      cpu"
-            << "\n";
+  field("build variant:      ", "cpu");
 #endif
-  std::cout << pre << "intra_op_parallelism_threads: " << num_intra_nthreads
-            << "\n";
-  std::cout << pre << "inter_op_parallelism_threads: " << num_inter_nthreads
-            << std::endl;
+  const ThreadSettings threads(nullptr);
+  const auto setting = [](int count) {
+    return count ? std::to_string(count) : "0 (keep current PyTorch setting)";
+  };
+  field("intra_op_parallelism_threads: ", setting(threads.intra));
+  field("inter_op_parallelism_threads: ", setting(threads.inter));
+  return output.str();
+}
+
+void deepmd::print_summary(const std::string& pre) {
+  std::cout << get_summary(pre) << std::flush;
 }

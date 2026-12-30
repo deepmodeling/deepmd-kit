@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "charge_readout.h"
 
-#include <tuple>
 #include <utility>
 
 #include "fitting/gpu/nv/fitting_runs.h"
@@ -16,11 +15,7 @@ using Derivative = FittingRuns::Derivative;
 DescriptorLayout checked_layout(DescriptorLayout layout,
                                 const FittingNetwork& network) {
   TORCH_CHECK(layout.stride >= layout.width && layout.run > 0 &&
-                  !network.ws.empty() &&
-                  network.ws.front().size(0) == layout.width &&
-                  network.w_head.numel() * network.plan.columns_per_channel ==
-                      network.ws.back().size(1) &&
-                  network.resnets.size() == network.ws.size(),
+                  network.ws.front().size(0) == layout.width,
               "Expected a scalar charge network matching the descriptor rows");
   return layout;
 }
@@ -107,17 +102,12 @@ InteractionTerms ChargeReadout::solve(const ChargeInteraction& interaction,
     const auto mask = frame_.node_mask.to(at::kBool);
     // The interaction reads the extended domain, even on ghost-only ranks.
     raw_.slice(0, frame_.owned).zero_();
-    FieldResponse response;
-    auto& terms = response.terms;
-    std::tie(terms.atom_energy, response.derivative, terms.force,
-             terms.atom_virial, terms.frame_virial) =
-        latent_charge_sum(frame_.coord, raw_.to(at::kFloat).unsqueeze(1), mask,
-                          frame_.n_node, interaction.total_charge, frame_.box,
-                          interaction.coefficient, frame_.communicator,
-                          interaction.kernel, interaction.channel,
-                          interaction.prefactor, interaction.order,
-                          interaction.spacing, frame_.tally, workspace);
-    return response;
+    return latent_charge_sum(
+        frame_.coord, raw_.to(at::kFloat).unsqueeze(1), mask, frame_.n_node,
+        interaction.total_charge, frame_.box, interaction.coefficient,
+        frame_.communicator, interaction.kernel, interaction.channel,
+        interaction.prefactor, interaction.order, interaction.spacing,
+        frame_.tally, workspace);
   };
   const auto local_work = [&] {
     if (local) {

@@ -16,9 +16,13 @@ from deepmd.data.sampling import (
 )
 
 
-def shuffled_rows(copies: np.ndarray, shuffle_state: tuple | None = None) -> np.ndarray:
+def shuffled_rows(
+    size: int, copies: np.ndarray | None, shuffle_state: tuple | None = None
+) -> np.ndarray:
     """Apply copy weights once and reproduce an active shuffle without advancing RNG."""
-    rows = np.repeat(np.arange(copies.size, dtype=np.int64), copies.ravel())
+    rows = np.arange(size, dtype=np.int64)
+    if copies is not None:
+        rows = np.repeat(rows, copies.ravel())
     if shuffle_state is None:
         dp_random.shuffle(rows)
     else:
@@ -32,14 +36,15 @@ def shuffled_rows(copies: np.ndarray, shuffle_state: tuple | None = None) -> np.
 class FrameSelection:
     """Map each sampled occurrence to its set and local row.
 
-    Availability and grid extents are indexed by set. The two
-    index arrays preserve the order of shuffled or repeated frames.
+    Availability, grid extents and Cartesian matrix presence are indexed
+    by set. The row indices preserve shuffled and repeated frames.
     """
 
     sets: np.ndarray
     rows: np.ndarray
-    flags: dict[str, np.ndarray]
+    flags: tuple[np.ndarray, ...]
     extents: np.ndarray
+    hessian: np.ndarray
 
     def batches(
         self, natoms: int, chunk_atoms: int, numb_test: float, hessian_output: bool
@@ -49,19 +54,17 @@ class FrameSelection:
         if not len(sets):
             return
         changes = np.zeros(len(sets) - 1, dtype=bool)
-        for flags in self.flags.values():
+        for flags in self.flags:
             if np.any(flags != flags[0]):
                 present = flags[sets]
                 changes |= present[1:] != present[:-1]
-        hessian = self.flags.get("find_hessian")
         start = 0
         for stop in np.append(np.flatnonzero(changes) + 1, len(sets)):
             source = sets[start]
             step = frames_per_test_chunk(
                 chunk_atoms,
                 natoms,
-                has_hessian=hessian_output
-                or (hessian is not None and bool(hessian[source])),
+                has_hessian=hessian_output or bool(self.hessian[source]),
                 frame_extent=int(self.extents[source]),
             )
             for begin in range(start, stop, step):

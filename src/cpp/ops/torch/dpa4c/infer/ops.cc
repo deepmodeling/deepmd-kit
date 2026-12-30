@@ -45,25 +45,14 @@
 // which the operator refreshes the features of the halo rows that the
 // further blocks read; it then evaluates the owned rows alone.
 //
-// The fused long-range operator evaluates a model whose atomic energy adds a
-// latent-charge long-range module with a charge network of one channel. It
-// takes the arguments of the fused operator up to `tile`, the network that
-// predicts the charges from the descriptor (`charge_ws` to `charge_act`, in
-// the layout of the energy fitting, with the per-type bias `charge_bias`),
-// the inputs of deepmd::latent_charge_sum (`coord` to `spacing`, see
-// long_range/ops.cc), whose charged nodes are the owned real
-// nodes, the fitting routes, and the further blocks with their cutoffs and
-// the border plan of a node set with halo rows, as the fused operator takes
-// them, whose halo exchange travels on `communicator`. It returns the outputs
-// of the fused operator but the magnetic force: the descriptor carries no
-// spin condition. When `pair_table` is not empty, the operator also evaluates
-// the analytical pair potential of a bridged model, exactly as the fused
-// operator without a long-range module does.
+// The long-range operator predicts one latent charge per owned real atom.
+// It accepts spin-free descriptors and omits the magnetic-force output.
+// The charge network uses the energy fitting layout with a per-type
+// charge_bias. Its field inputs follow deepmd::latent_charge_sum.
 //
-// Every schema carries, next to the radial table, the low-rank table and the
-// expansion that a single-type scan reads instead of the scalar-only channels
-// (empty together when the descriptor admits none; see `low_rank_basis`).
-//
+// Single-type and eligible slotted scans use the low-rank table and expansion
+// together. Both tensors are empty when the descriptor has no such basis.
+
 // Every schema carries the contact clamp of a bridged descriptor as the data
 // edge of every ordered type pair in Å, `contact_edges`, flattened from the
 // ((T + 1), (T + 1)) table in row `center * (T + 1) + neighbor`, together with
@@ -77,121 +66,87 @@
 #include <string>
 
 TORCH_LIBRARY_FRAGMENT(deepmd, library) {
-  library.def(
-      "dpa4c_graph_compress(Tensor edge_vec, Tensor edge_index, "
-      "Tensor edge_mask, Tensor destination_order, "
-      "Tensor destination_row_ptr, Tensor atype, Tensor table, "
-      "Tensor basis_table, Tensor basis_matrix, Tensor pair_film, "
-      "Tensor pair_mixing, Tensor type_embedding, "
-      "Tensor readout_matrices, Tensor coupling_meta, Tensor coupling_entry, "
-      "Tensor coupling_value, Tensor output_mean, Tensor output_inv_std, "
-      "Tensor spin, Tensor spin_pair, Tensor spin_type, Tensor contact_edges, "
-      "bool canonical, int lmax, float table_stride, float table_max, "
-      "float rcut, float eps, float degree_floor, float contact_inner, "
-      "Tensor[]? split_tensors=None) "
-      "-> (Tensor descriptor, Tensor state)");
-  library.def(
-      "dpa4c_graph_compress_backward(Tensor descriptor_gradient, "
-      "Tensor state, Tensor edge_vec, Tensor edge_index, Tensor edge_mask, "
-      "Tensor destination_order, Tensor destination_row_ptr, Tensor atype, "
-      "Tensor table, Tensor basis_table, Tensor basis_matrix, "
-      "Tensor pair_film, Tensor pair_mixing, "
-      "Tensor type_embedding, Tensor readout_matrices, Tensor coupling_meta, "
-      "Tensor coupling_entry, Tensor coupling_value, Tensor output_mean, "
-      "Tensor output_inv_std, Tensor spin, Tensor spin_pair, "
-      "Tensor spin_type, Tensor contact_edges, bool canonical, int lmax, "
-      "float table_stride, float table_max, float rcut, float eps, "
-      "float degree_floor, float contact_inner, Tensor pair_table, "
-      "Tensor pair_seed, Tensor[]? split_tensors=None) "
-      "-> (Tensor edge_gradient, Tensor spin_gradient, "
-      "Tensor edge_spin_gradient, Tensor pair_energy)");
-  library.def(
-      "dpa4c_canonical_compress(Tensor edge_vec, Tensor source, "
-      "Tensor destination_row_ptr, Tensor atype, Tensor table, "
-      "Tensor basis_table, Tensor basis_matrix, Tensor pair_film, "
-      "Tensor pair_mixing, Tensor type_embedding, "
-      "Tensor readout_matrices, Tensor coupling_meta, Tensor coupling_entry, "
-      "Tensor coupling_value, Tensor output_mean, Tensor output_inv_std, "
-      "Tensor spin, Tensor spin_pair, Tensor spin_type, Tensor contact_edges, "
+  const std::string model =
+      "Tensor table, Tensor basis_table, Tensor basis_matrix, Tensor "
+      "pair_film, "
+      "Tensor pair_mixing, Tensor type_embedding, Tensor readout_matrices, "
+      "Tensor coupling_meta, Tensor coupling_entry, Tensor coupling_value, "
+      "Tensor output_mean, Tensor output_inv_std, Tensor spin, Tensor "
+      "spin_pair, "
+      "Tensor spin_type, Tensor contact_edges, ";
+  const std::string parameters =
       "int lmax, float table_stride, float table_max, float rcut, float eps, "
-      "float degree_floor, float contact_inner, "
-      "Tensor[]? split_tensors=None) "
-      "-> (Tensor descriptor, Tensor state)");
+      "float degree_floor, float contact_inner, ";
+  const std::string graph =
+      "Tensor edge_vec, Tensor edge_index, Tensor edge_mask, "
+      "Tensor destination_order, Tensor destination_row_ptr, Tensor atype, " +
+      model + "bool canonical, " + parameters;
+  const std::string canonical =
+      "Tensor edge_vec, Tensor source, Tensor destination_row_ptr, Tensor "
+      "atype, " +
+      model + parameters;
+  const std::string fitting =
+      "Tensor edge_vec, Tensor source, Tensor destination_row_ptr, "
+      "Tensor source_row_ptr, Tensor source_order, Tensor n_node, Tensor "
+      "n_local, "
+      "Tensor atype, " +
+      model + parameters +
+      "Tensor[] ws, Tensor[] bs, int[] resnets, Tensor w_head, Tensor b_head, "
+      "Tensor bias_atom_e, int act, int tile, ";
+
   library.def(
-      "dpa4c_canonical_compress_backward(Tensor descriptor_gradient, "
-      "Tensor state, Tensor edge_vec, Tensor source, "
-      "Tensor destination_row_ptr, Tensor atype, Tensor table, "
-      "Tensor basis_table, Tensor basis_matrix, Tensor pair_film, "
-      "Tensor pair_mixing, Tensor type_embedding, "
-      "Tensor readout_matrices, Tensor coupling_meta, Tensor coupling_entry, "
-      "Tensor coupling_value, Tensor output_mean, Tensor output_inv_std, "
-      "Tensor spin, Tensor spin_pair, Tensor spin_type, Tensor contact_edges, "
-      "int lmax, float table_stride, float table_max, float rcut, float eps, "
-      "float degree_floor, float contact_inner, "
-      "Tensor[]? split_tensors=None) "
-      "-> (Tensor edge_gradient, Tensor spin_gradient, "
-      "Tensor edge_spin_gradient)");
+      ("dpa4c_graph_compress(" + graph +
+       "Tensor[]? split_tensors=None) -> (Tensor descriptor, Tensor state)")
+          .c_str());
   library.def(
-      "dpa4c_canonical_compress_backward_inplace("
-      "Tensor descriptor_gradient, Tensor(a!) state, Tensor edge_vec, "
-      "Tensor source, Tensor destination_row_ptr, Tensor atype, Tensor table, "
-      "Tensor basis_table, Tensor basis_matrix, Tensor pair_film, "
-      "Tensor pair_mixing, Tensor type_embedding, "
-      "Tensor readout_matrices, Tensor coupling_meta, Tensor coupling_entry, "
-      "Tensor coupling_value, Tensor output_mean, Tensor output_inv_std, "
-      "Tensor spin, Tensor spin_pair, Tensor spin_type, Tensor contact_edges, "
-      "int lmax, float table_stride, float table_max, float rcut, float eps, "
-      "float degree_floor, float contact_inner, "
-      "Tensor[]? split_tensors=None) "
-      "-> (Tensor edge_gradient, Tensor spin_gradient, "
-      "Tensor edge_spin_gradient)");
+      ("dpa4c_graph_compress_backward(Tensor descriptor_gradient, Tensor "
+       "state, " +
+       graph +
+       "Tensor pair_table, Tensor pair_seed, Tensor[]? split_tensors=None) "
+       "-> (Tensor edge_gradient, Tensor spin_gradient, Tensor "
+       "edge_spin_gradient, "
+       "Tensor pair_energy)")
+          .c_str());
   library.def(
-      "dpa4c_canonical_compress_energy_force(Tensor edge_vec, "
-      "Tensor source, Tensor destination_row_ptr, Tensor source_row_ptr, "
-      "Tensor source_order, Tensor n_node, Tensor n_local, Tensor atype, "
-      "Tensor table, Tensor basis_table, Tensor basis_matrix, "
-      "Tensor pair_film, Tensor pair_mixing, Tensor type_embedding, "
-      "Tensor readout_matrices, Tensor coupling_meta, Tensor coupling_entry, "
-      "Tensor coupling_value, Tensor output_mean, Tensor output_inv_std, "
-      "Tensor spin, Tensor spin_pair, Tensor spin_type, Tensor contact_edges, "
-      "int lmax, float table_stride, float table_max, float rcut, float eps, "
-      "float degree_floor, float contact_inner, "
-      "Tensor[] ws, Tensor[] bs, int[] resnets, "
-      "Tensor w_head, Tensor b_head, Tensor bias_atom_e, int act, "
-      "int tile, Tensor pair_table, int[]? fitting_routes=None, "
-      "Tensor? blocks=None, Tensor? halo_send=None, Tensor? halo_swaps=None, "
-      "Tensor? communicator=None, float[]? block_rcut=None, "
-      "Tensor[]? split_tensors=None) "
-      "-> (Tensor energy, Tensor atom_energy, Tensor force, Tensor virial, "
-      "Tensor atom_virial, Tensor force_mag, Tensor mask)");
-  const std::string inputs =
-      "(Tensor edge_vec, "
-      "Tensor source, Tensor destination_row_ptr, Tensor source_row_ptr, "
-      "Tensor source_order, Tensor n_node, Tensor n_local, Tensor atype, "
-      "Tensor table, Tensor basis_table, Tensor basis_matrix, "
-      "Tensor pair_film, Tensor pair_mixing, Tensor type_embedding, "
-      "Tensor readout_matrices, Tensor coupling_meta, Tensor coupling_entry, "
-      "Tensor coupling_value, Tensor output_mean, Tensor output_inv_std, "
-      "Tensor spin, Tensor spin_pair, Tensor spin_type, Tensor contact_edges, "
-      "int lmax, float table_stride, float table_max, float rcut, float eps, "
-      "float degree_floor, float contact_inner, "
-      "Tensor[] ws, Tensor[] bs, int[] resnets, "
-      "Tensor w_head, Tensor b_head, Tensor bias_atom_e, int act, int tile, ";
-  const std::string interaction =
-      "Tensor coord, Tensor total_charge, Tensor? box, "
-      "Tensor coefficient, Tensor communicator, int kernel, int channel, "
-      "float prefactor, int order, float spacing, int[]? fitting_routes=None, ";
-  const std::string outputs =
-      "Tensor? blocks=None, Tensor? halo_send=None, Tensor? halo_swaps=None, "
-      "float[]? block_rcut=None, Tensor? pair_table=None, "
-      "Tensor[]? split_tensors=None) "
-      "-> (Tensor energy, Tensor atom_energy, Tensor force, Tensor virial, "
-      "Tensor atom_virial, Tensor mask)";
+      ("dpa4c_canonical_compress(" + canonical +
+       "Tensor[]? split_tensors=None) -> (Tensor descriptor, Tensor state)")
+          .c_str());
+  library.def(("dpa4c_canonical_compress_backward(Tensor descriptor_gradient, "
+               "Tensor state, " +
+               canonical +
+               "Tensor[]? split_tensors=None) "
+               "-> (Tensor edge_gradient, Tensor spin_gradient, Tensor "
+               "edge_spin_gradient)")
+                  .c_str());
+  library.def(("dpa4c_canonical_compress_backward_inplace("
+               "Tensor descriptor_gradient, Tensor(a!) state, " +
+               canonical +
+               "Tensor[]? split_tensors=None) "
+               "-> (Tensor edge_gradient, Tensor spin_gradient, Tensor "
+               "edge_spin_gradient)")
+                  .c_str());
   library.def(
-      ("dpa4c_canonical_compress_long_range_energy_force" + inputs +
+      ("dpa4c_canonical_compress_energy_force(" + fitting +
+       "Tensor pair_table, int[]? fitting_routes=None, Tensor? blocks=None, "
+       "Tensor? halo_send=None, Tensor? halo_swaps=None, Tensor? "
+       "communicator=None, "
+       "float[]? block_rcut=None, Tensor[]? split_tensors=None) "
+       "-> (Tensor energy, Tensor atom_energy, Tensor force, Tensor virial, "
+       "Tensor atom_virial, Tensor force_mag, Tensor mask)")
+          .c_str());
+  library.def(
+      ("dpa4c_canonical_compress_long_range_energy_force(" + fitting +
        "Tensor[] charge_ws, Tensor[] charge_bs, int[] charge_resnets, "
        "Tensor charge_w_head, Tensor charge_b_head, Tensor charge_bias, "
-       "int charge_act, " +
-       interaction + "int[]? charge_fitting_routes=None, " + outputs)
+       "int charge_act, Tensor coord, Tensor total_charge, Tensor? box, "
+       "Tensor coefficient, Tensor communicator, int kernel, int channel, "
+       "float prefactor, int order, float spacing, int[]? fitting_routes=None, "
+       "int[]? charge_fitting_routes=None, Tensor? blocks=None, Tensor? "
+       "halo_send=None, "
+       "Tensor? halo_swaps=None, float[]? block_rcut=None, Tensor? "
+       "pair_table=None, "
+       "Tensor[]? split_tensors=None) "
+       "-> (Tensor energy, Tensor atom_energy, Tensor force, Tensor virial, "
+       "Tensor atom_virial, Tensor mask)")
           .c_str());
 }

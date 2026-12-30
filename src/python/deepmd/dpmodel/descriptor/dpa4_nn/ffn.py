@@ -22,7 +22,7 @@ from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
-    xp_einsum,
+    xp_contiguous,
     xp_matmul,
 )
 from deepmd.dpmodel.binding import (
@@ -39,6 +39,8 @@ from deepmd.dpmodel.nn.seed import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
+    get_promoted_dtype,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -50,15 +52,14 @@ from .activation import (
 from .grid_net import (
     S2GridNet,
     SO3GridNet,
+    grid_operation,
 )
 from .projection import (
-    resolve_s2_grid_resolution,
+    full_s2_grid_resolution,
 )
 from .so3 import (
     SO3Linear,
-)
-from .utils import (
-    get_promoted_dtype,
+    mix_degree_channels,
 )
 from .variables import (
     collect_module_variables,
@@ -75,19 +76,15 @@ class EquivariantFFN(ExpertContainer, NativeOP):
     """
     Full equivariant FFN operating on all spherical harmonic degrees.
 
-    Default structure (glu_activation=False):
-        SO3 linear (in -> hidden) -> GatedActivation -> SO3 linear (hidden -> out)
+    The gated path uses two hidden channel groups when ``glu_activation`` is
+    enabled. The value and gate groups share an input projection. A scalar
+    activation acts on degree zero and gates the higher degrees.
 
-    Default structure (glu_activation=True):
-        SO3 linear (in -> 2*hidden) -> split -> GatedActivation(val, gate) -> SO3 linear (hidden -> out)
-
-    Optional grid-FFN structure (s2_activation=True or ffn_so3_grid=True):
-        SO3 linear (in -> hidden)
-        -> project packed SO(3) coefficients to the S2 or SO3 grid
-        -> grid GLU, polynomial MLP, or scalar-routed attention on hidden features
-        -> project grid features back to packed SO(3) coefficients
-        -> add scalar LinearSwiGLU branch to l=0
-        -> SO3 linear (hidden -> out)
+    The grid path instead produces two operands with K * hidden_channels
+    channels each, where K is the number of frames. It applies a quadratic
+    product, polynomial MLP or scalar-routed product branches on the grid.
+    A separate scalar path contributes to the l=0, k=0 coefficient before
+    the final SO(3) projection.
 
     With ``experts`` every learnable map of the network (the two SO3 linear
     maps and the maps inside the nonlinearity) is an expert map (see
@@ -98,15 +95,6 @@ class EquivariantFFN(ExpertContainer, NativeOP):
     one unit of the route: its rows enter the layout of the route once and
     every map works on that layout.
 
-    GatedActivation serves as the unified "activation" for equivariant networks,
-    analogous to SiLU in standard MLPs, but respecting SO(3) equivariance:
-    - l=0: Uses the specified activation function (or GLU variant when glu_activation=True)
-    - l>0: sigmoid gate from l=0 scalar features
-
-    When glu_activation=True, the first linear outputs 2*hidden_channels, then splits into
-    value and gate branches. This transforms activations like silu->swiglu, gelu->geglu.
-    The split approach is more efficient than two separate linear layers.
-
     A frozen network with a scalar-routed branch grid path composes the branch
     input projections into the first SO3 linear map (see
     :meth:`prepare_inference_weights`). Training and serialization always
@@ -116,6 +104,8 @@ class EquivariantFFN(ExpertContainer, NativeOP):
     ----------
     lmax
         Maximum degree.
+    parity
+        Preserve inversion parity in grid products.
     channels
         Number of channels per (l, m) coefficient.
     hidden_channels
@@ -142,9 +132,8 @@ class EquivariantFFN(ExpertContainer, NativeOP):
     glu_activation
         If True, use GLU-style gating (e.g., silu -> swiglu, gelu -> geglu).
     mlp_bias
-        Whether to use bias in SO3Linear (l=0 bias), GatedActivation
-        (gate linear bias), and the scalar point-wise projection when
-        ``grid_mlp=True``.
+        Enable the scalar SO(3) bias and the coefficient gate bias or the
+        scalar_gate bias on any grid.
     experts
         Number of experts and of element increments ``(n_experts, n_elements)``
         of every learnable map; None builds a plain network.
@@ -196,17 +185,6 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         self.s2_activation = bool(s2_activation)
         self.ffn_so3_grid = bool(ffn_so3_grid)
         self.lebedev_quadrature = bool(lebedev_quadrature)
-        self.s2_grid_method = "lebedev" if self.lebedev_quadrature else "e3nn"
-        base_grid = resolve_s2_grid_resolution(
-            self.lmax,
-            self.lmax,
-            method=self.s2_grid_method,
-        )
-        self.s2_grid_resolution = (
-            [max(base_grid), max(base_grid)]
-            if self.s2_grid_method == "e3nn"
-            else base_grid
-        )
         self.activation_function = str(activation_function)
         self.glu_activation = bool(glu_activation)
         self.mlp_bias = bool(mlp_bias)
@@ -246,46 +224,32 @@ class EquivariantFFN(ExpertContainer, NativeOP):
 
         # === Equivariant nonlinearity path ===
         if self.use_grid_net:
-            grid_op = (
-                "branch"
-                if self.use_grid_branch
-                else ("mlp" if self.use_grid_mlp else "glu")
-            )
+            op, branches = grid_operation(self.use_grid_mlp, self.grid_branch)
+            grid_args = {
+                "parity": self.parity,
+                "lmax": self.lmax,
+                "channels": self.hidden_channels,
+                "n_focus": 1,
+                "mode": "self",
+                "op_type": op,
+                "precision": self.compute_precision,
+                "layout": "ndfc",
+                "grid_branches": branches,
+                "mlp_bias": self.mlp_bias,
+                "experts": self.experts,
+                "trainable": trainable,
+                "seed": seed_act,
+            }
             if self.ffn_so3_grid:
-                self.act = self._so3_grid_cls(
-                    parity=self.parity,
-                    lmax=self.lmax,
-                    kmax=self.kmax,
-                    channels=self.hidden_channels,
-                    n_focus=1,
-                    mode="self",
-                    op_type=grid_op,
-                    precision=self.compute_precision,
-                    layout="ndfc",
-                    grid_branches=max(1, self.grid_branch),
-                    mlp_bias=self.mlp_bias,
-                    experts=self.experts,
-                    trainable=trainable,
-                    seed=seed_act,
-                )
+                self.act = self._so3_grid_cls(kmax=self.kmax, **grid_args)
             else:
+                method = "lebedev" if self.lebedev_quadrature else "e3nn"
                 self.act = self._s2_grid_cls(
-                    parity=self.parity,
-                    lmax=self.lmax,
-                    channels=self.hidden_channels,
-                    n_focus=1,
-                    mode="self",
-                    op_type=grid_op,
-                    precision=self.compute_precision,
-                    layout="ndfc",
-                    grid_resolution_list=self.s2_grid_resolution,
-                    coefficient_layout="packed",
-                    grid_method=self.s2_grid_method,
-                    grid_branches=max(1, self.grid_branch),
-                    mlp_bias=self.mlp_bias,
-                    experts=self.experts,
-                    trainable=trainable,
-                    seed=seed_act,
+                    grid_method=method,
+                    grid_resolution_list=full_s2_grid_resolution(
+                        self.lmax, method=method
+                    ),
+                    **grid_args,
                 )
         else:
             self.act = self._gated_activation_cls(
@@ -320,7 +284,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         self._clear_folded_weights()
 
     def _expert_members(self) -> list[str]:
-        return ["so3_linear_1", "act", "so3_linear_2"]
+        return list(self._VARIABLE_MODULES)
 
     def call(self, x: Any, route: Any = None) -> Any:
         """
@@ -378,9 +342,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
     ) -> Any:
         """Apply the input projection and equivariant nonlinearity."""
         if self._folded_weight is not None and not getattr(self, "training", False):
-            if array_api_compat.is_torch_array(x):
-                x = x.contiguous()
-            return self._activate_folded(x, scalar_only=scalar_only)
+            return self._activate_folded(xp_contiguous(x), scalar_only=scalar_only)
 
         # === Step 1. Input up projection ===
         x = self.so3_linear_1(x, *map_args(route, 0))
@@ -396,7 +358,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
             )
         elif self.glu_activation:
             # Split into value and gate branches along channel dimension
-            nc = (x.shape[-1] + 1) // 2
+            nc = self.hidden_channels
             x_val = x[..., :nc]
             x_gate = x[..., nc:]
             # Pass gate to GatedActivation for GLU-style gating
@@ -450,7 +412,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
 
         # === Step 1. Compose each operand block with its branch projection ===
         # Output columns of ``so3_linear_1`` are ordered (operand, frame, channel).
-        weight = to_numpy_array(self.so3_linear_1.weight)
+        weight = to_numpy_array(self.so3_linear_1.degree_weights())
         dtype = weight.dtype
         weight = weight.astype(np.float64).reshape(
             self.lmax + 1, self.channels, 2, n_frames, hidden
@@ -527,16 +489,11 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         expand_index = xp_asarray_nodetach(
             xp, self.so3_linear_1.expand_index, device=device
         )
-        hidden = xp_einsum("ndfi,difo->ndfo", x, xp.take(weight, expand_index, axis=0))
+        bias = None
         if self.mlp_bias:
             bias = xp_asarray_nodetach(xp, self._folded_bias[...], device=device)
-            hidden = xp.concat(
-                [
-                    xp.astype(hidden[:, :1, :, :] + bias, hidden.dtype),
-                    hidden[:, 1:, :, :],
-                ],
-                axis=1,
-            )
+            bias = xp.reshape(bias, (1, weight.shape[-1]))
+        hidden = mix_degree_channels(x, weight, bias, expand_index)
         # The degree-batched product leaves both operands strided. One stacked
         # copy writes each of them contiguously for the fused grid product.
         split = hidden.shape[-1] // 2
@@ -555,8 +512,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
             )
         # === Step 3. Grid branch product on the projected operands ===
         scalar_pair = xp.reshape(scalar_pair, (n_rows, 1, 2 * self.hidden_channels))
-        if array_api_compat.is_torch_array(scalar_pair):
-            scalar_pair = scalar_pair.contiguous()
+        scalar_pair = xp_contiguous(scalar_pair)
         return self.act.call_projected(
             operands[0],
             operands[1],
@@ -588,7 +544,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
                 "kmax": self.kmax,
                 "grid_mlp": self.use_grid_mlp,
                 "grid_branch": self.grid_branch,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+                "precision": precision_name(self.precision),
                 "s2_activation": self.s2_activation,
                 "ffn_so3_grid": self.ffn_so3_grid,
                 "lebedev_quadrature": self.lebedev_quadrature,

@@ -4,186 +4,136 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 
-#include "comm.h"
-#include "compute.h"
 #include "error.h"
-#include "fix.h"
 #include "force.h"
 #include "input.h"
-#include "modify.h"
-#include "modify_lookup.h"
+#include "pair_deepmd.h"
 #include "update.h"
 #include "variable.h"
 
 using namespace LAMMPS_NS;
 
-/* ---------------------------------------------------------------------- */
-
 ComputeDeepmdFparamDedn::ComputeDeepmdFparamDedn(LAMMPS* lmp,
                                                  int narg,
                                                  char** arg)
-    : Compute(lmp, narg, arg), source_index(-1), delta(1.0e-6), pair(nullptr) {
-  if (narg < 4) {
-    error->all(FLERR, "Illegal compute deepmd/fparam/dedn command");
+    : Compute(lmp, narg, arg) {
+  if (narg != 4 && narg != 5) {
+    error->all(FLERR,
+               "compute deepmd/fparam/dedn expects a source and an optional "
+               "positive delta.");
   }
-
-  std::string token = arg[3];
-  auto lb = token.find('[');
-  auto rb = token.find(']');
-  if (lb != std::string::npos || rb != std::string::npos) {
-    if (lb == std::string::npos || rb == std::string::npos || rb <= lb + 1 ||
-        rb != token.size() - 1) {
-      error->all(FLERR, "Illegal source specification in compute command");
-    }
-    std::string idx = token.substr(lb + 1, rb - lb - 1);
-    char* endptr = nullptr;
-    errno = 0;
-    long one_based = std::strtol(idx.c_str(), &endptr, 10);
-    if (endptr == idx.c_str() || *endptr != '\0' || errno == ERANGE ||
-        one_based < 1 ||
-        one_based > static_cast<long>(std::numeric_limits<int>::max()) + 1L) {
-      error->all(FLERR, "Source index must be a positive 1-based integer");
-    }
-    source_index = static_cast<int>(one_based - 1);
-    token = token.substr(0, lb);
+  const std::string token = arg[3];
+  const auto invalid_source = [&] {
+    error->all(FLERR, "Invalid source '" + token +
+                          "' for compute deepmd/fparam/dedn. Use v_ID, c_ID "
+                          "or f_ID. For a vector, use c_ID[i] or f_ID[i] "
+                          "with i starting at 1.");
+  };
+  const auto bracket = token.find_first_of("[]");
+  if (token.size() <= 2 || token[1] != '_' || bracket <= 2 ||
+      (token[0] != 'v' && token[0] != 'c' && token[0] != 'f')) {
+    invalid_source();
   }
-
-  if (token.rfind("v_", 0) == 0) {
-    source_type = SRC_VAR;
-    source_id = token.substr(2);
-    if (source_index >= 0) {
-      error->all(FLERR,
-                 "Variable source for compute deepmd/fparam/dedn must be "
-                 "scalar");
+  const auto source_id = token.substr(2, bracket - 2);
+  int column = -1;
+  if (bracket != std::string::npos) {
+    if (token[0] == 'v' || token[bracket] != '[' || token.back() != ']') {
+      invalid_source();
     }
-  } else if (token.rfind("c_", 0) == 0) {
-    source_type = SRC_COMPUTE;
-    source_id = token.substr(2);
-  } else if (token.rfind("f_", 0) == 0) {
-    source_type = SRC_FIX;
-    source_id = token.substr(2);
+    const auto index = token.substr(bracket + 1, token.size() - bracket - 2);
+    column = parameter_column(index, std::numeric_limits<int>::max() + 1LL);
+    if (column < 0) {
+      invalid_source();
+    }
+  }
+  if (token[0] == 'v') {
+    source = source_id;
   } else {
-    error->all(FLERR, "Source must be a variable, compute, or fix reference");
-  }
-  if (source_id.empty()) {
-    error->all(FLERR, "Source ID must not be empty");
-  }
-
-  int iarg = 4;
-  if (iarg < narg) {
-    char* endptr = nullptr;
-    errno = 0;
-    delta = std::strtod(arg[iarg], &endptr);
-    if (endptr == arg[iarg] || *endptr != '\0' || errno == ERANGE ||
-        !std::isfinite(delta)) {
-      error->all(FLERR,
-                 "delta must be a finite number in compute deepmd/fparam/dedn");
+    if (token[0] == 'c' && source_id == id) {
+      error->all(FLERR, "compute deepmd/fparam/dedn cannot reference itself.");
     }
-    ++iarg;
+    using Kind = ParameterReference::Kind;
+    source = ParameterReference{token[0] == 'c' ? Kind::Compute : Kind::Fix,
+                                source_id, column};
   }
-  if (iarg != narg) {
-    error->all(FLERR, "Illegal compute deepmd/fparam/dedn command");
+  if (narg == 5) {
+    char* end = nullptr;
+    errno = 0;
+    delta = std::strtod(arg[4], &end);
+    if (end == arg[4] || *end != '\0' || errno == ERANGE ||
+        !std::isfinite(delta) || delta <= 0.) {
+      error->all(FLERR,
+                 "compute deepmd/fparam/dedn requires a finite positive "
+                 "delta, got '" +
+                     std::string(arg[4]) + "'.");
+    }
   }
-  if (delta <= 0.0) {
-    error->all(FLERR, "delta must be > 0 in compute deepmd/fparam/dedn");
-  }
-
   scalar_flag = 1;
   extscalar = 1;
   timeflag = 1;
 }
 
-/* ---------------------------------------------------------------------- */
-
-ComputeDeepmdFparamDedn::~ComputeDeepmdFparamDedn() = default;
-
-/* ---------------------------------------------------------------------- */
-
 void ComputeDeepmdFparamDedn::init() {
-  if (!force->pair) {
-    error->all(FLERR,
-               "compute deepmd/fparam/dedn requires an active pair style");
-  }
   pair = dynamic_cast<PairDeepMD*>(force->pair);
   if (!pair || pair->kokkosable) {
     error->all(FLERR,
                "compute deepmd/fparam/dedn requires the host neighbor list "
-               "of pair_style deepmd");
+               "of pair_style deepmd.");
   }
   if (pair->get_dim_fparam() != 1) {
-    error->all(FLERR,
-               "compute deepmd/fparam/dedn currently supports a single "
-               "frame-parameter dimension only");
+    error->all(FLERR, "compute deepmd/fparam/dedn requires a scalar fparam.");
   }
 }
 
-/* ---------------------------------------------------------------------- */
-
 double ComputeDeepmdFparamDedn::get_source_value() {
-  if (source_type == SRC_VAR) {
-    int ivar = input->variable->find(source_id.c_str());
+  if (const auto* var = std::get_if<std::string>(&source)) {
+    const int ivar = input->variable->find(var->c_str());
     if (ivar < 0) {
-      error->all(FLERR, "Variable source not found: " + source_id);
+      error->all(FLERR, "Variable source not found: " + *var);
+    }
+    if (!input->variable->equalstyle(ivar)) {
+      error->all(FLERR,
+                 "Variable source '" + *var +
+                     "' for compute deepmd/fparam/dedn must be an equal-style "
+                     "variable.");
     }
     return input->variable->compute_equal(ivar);
   }
-
-  if (source_type == SRC_COMPUTE) {
-    Compute* compute = deepmd_compute_by_id(modify, source_id);
-    if (!compute) {
-      error->all(FLERR, "Compute source not found: " + source_id);
-    }
-    if (source_index < 0) {
-      if (!compute->scalar_flag) {
-        error->all(FLERR, "Compute source is not scalar: " + source_id);
-      }
-      invoke_parameter_compute(lmp, compute, Compute::INVOKED_SCALAR);
-      return compute->scalar;
-    }
-    if (!compute->vector_flag) {
-      error->all(FLERR, "Compute source is not vector-valued: " + source_id);
-    }
-    invoke_parameter_compute(lmp, compute, Compute::INVOKED_VECTOR);
-    if (source_index >= compute->size_vector) {
-      error->all(FLERR, "Compute source index is out of range: " + source_id);
-    }
-    return compute->vector[source_index];
-  }
-
-  Fix* fix = deepmd_fix_by_id(modify, source_id);
-  if (!fix) {
-    error->all(FLERR, "Fix source not found: " + source_id);
-  }
-  if (source_index < 0) {
-    if (!fix->scalar_flag) {
-      error->all(FLERR, "Fix source is not scalar: " + source_id);
-    }
-    return fix->compute_scalar();
-  }
-  if (!fix->vector_flag) {
-    error->all(FLERR, "Fix source is not vector-valued: " + source_id);
-  }
-  if (fix->size_vector <= source_index) {
-    error->all(FLERR, "Fix source index is out of range: " + source_id);
-  }
-  return fix->compute_vector(source_index);
+  double value;
+  std::get<ParameterReference>(source).read_frame(lmp, &value, 1);
+  return value;
 }
 
-/* ---------------------------------------------------------------------- */
-
 double ComputeDeepmdFparamDedn::compute_scalar() {
+  if (!pair || pair != force->pair) {
+    error->all(FLERR,
+               "compute deepmd/fparam/dedn must be initialized with an active "
+               "pair_style deepmd before evaluation.");
+  }
+  if (evaluating) {
+    error->all(FLERR, "Circular reference to compute deepmd/fparam/dedn " +
+                          std::string(id) + ".");
+  }
+  // Resolving a variable or compute can call this instance indirectly.
+  struct Reset {
+    bool& active;
+    ~Reset() { active = false; }
+  } reset{evaluating};
+  evaluating = true;
+  const double value = get_source_value();
+  const double upper = value + delta;
+  const double lower = value - delta;
+  const double width = upper - lower;
+  if (!(lower < value && value < upper && std::isfinite(width))) {
+    error->all(FLERR,
+               "compute deepmd/fparam/dedn requires distinct finite "
+               "perturbations on both sides of the source. Check the "
+               "source and adjust delta.");
+  }
+  double local = pair->fparam_energy_difference(upper, lower) / width;
+  MPI_Allreduce(&local, &scalar, 1, MPI_DOUBLE, MPI_SUM, world);
   invoked_scalar = update->ntimestep;
-  double fparam0 = get_source_value();
-  std::vector<double> fparam_plus(1, fparam0 + delta);
-  std::vector<double> fparam_minus(1, fparam0 - delta);
-
-  double one = (pair->eval_energy_with_fparam(fparam_plus) -
-                pair->eval_energy_with_fparam(fparam_minus)) /
-               (2.0 * delta);
-
-  MPI_Allreduce(&one, &scalar, 1, MPI_DOUBLE, MPI_SUM, world);
   return scalar;
 }

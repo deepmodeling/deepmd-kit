@@ -16,6 +16,12 @@ from typing import (
 import torch
 import torch.distributed as dist
 
+from deepmd.config.training import (
+    DEFAULT_FULL_VAL_START,
+    full_validation_modes,
+    resolve_full_validation_start_step,
+    validate_full_validation_task,
+)
 from deepmd.data.sampling import (
     test_chunk_atoms,
 )
@@ -23,13 +29,7 @@ from deepmd.data.sources import (
     iter_test_systems,
 )
 from deepmd.evaluation.metrics import (
-    ENERGY_FULL_VALIDATION_PROFILE,
-    SPIN_FULL_VALIDATION_PROFILE,
     energy_outputs,
-    resolve_full_validation_start_step,
-)
-from deepmd.evaluation.reduction import (
-    label_frames,
 )
 from deepmd.execution.graph import (
     forward_graph,
@@ -51,11 +51,11 @@ from deepmd.train.loss.ener import (
     weighted_energy,
 )
 from deepmd.train.progress.storage import (
+    BEST_CKPT_PREFIX,
+    EMA_BEST_CKPT_PREFIX,
     get_ema_validation_log_path,
 )
 from deepmd.train.reporting.selection import (
-    BEST_CKPT_PREFIX,
-    EMA_BEST_CKPT_PREFIX,
     FullValidator,
     ValidationStage,
 )
@@ -116,13 +116,9 @@ class _ValidationBatches:
         self.executor = task.executor
         self.model_ema = model_ema
         self.auto_batch_size = AutoBatchSize(silent=True, device=env.DEVICE)
-        self.profile = (
-            SPIN_FULL_VALIDATION_PROFILE
-            if task.model.has_spin()
-            else ENERGY_FULL_VALIDATION_PROFILE
-        )
-        self.fdim = task.model.get_dim_fparam()
-        self.adim = task.model.get_dim_aparam()
+        self.profile = task.loss.validation_profile
+        self.included_types = self.model.atomic_model.contributing_types()
+        self.conditions = [field for field in task.conditions if field.key != "grid"]
         self.symm_virial = task.loss.symm_virial
         self.enable_atom_ener_coeff = task.loss.enable_atom_ener_coeff
 
@@ -133,7 +129,7 @@ class _ValidationBatches:
         try:
             with (
                 self.matmul_precision.applied(training=False),
-                self.model_ema.apply_shadow(self.model)
+                self.model_ema.apply_shadow()
                 if self.model_ema is not None
                 else nullcontext(),
             ):
@@ -163,40 +159,35 @@ class _ValidationBatches:
         request = energy_outputs(
             test_data, has_pbc=has_pbc, has_spin=self.profile.needs_spin
         )
-        if self.enable_atom_ener_coeff and "energy" in request:
-            request.remove("energy")
-            request.update(("atom_energy", "mask"))
         if not request:
             return {}
 
         # The reader groups frames by condition availability. A missing
         # optional condition selects the model default, including for spin.
         inputs = {}
+        if self.enable_atom_ener_coeff and "energy" in request:
+            inputs["atom_ener_coeff"] = test_data["atom_ener_coeff"].reshape(
+                nframes, natoms
+            )
         if has_pbc:
             inputs["box"] = test_data["box"].reshape(nframes, 3, 3)
-        if self.fdim and test_data.get("find_fparam"):
-            inputs["fparam"] = test_data["fparam"].reshape(nframes, self.fdim)
-        if self.adim:
-            inputs["aparam"] = test_data["aparam"].reshape(nframes, natoms, self.adim)
-        if test_data.get("find_charge_spin") and self.model.has_chg_spin_ebd():
-            inputs["charge_spin"] = test_data["charge_spin"].reshape(nframes, 2)
-        if self.profile.needs_spin:
-            inputs["spin"] = test_data["spin"].reshape(nframes, natoms, 3)
+        for field in self.conditions:
+            if not field.must and not test_data.get(f"find_{field.key}"):
+                continue
+            axes = (nframes, natoms) if field.atomic else (nframes,)
+            inputs[field.key] = test_data[field.key].reshape(*axes, field.ndof)
         prediction = self._predict_outputs(
             request=frozenset(request),
             coord=test_data["coord"].reshape(nframes, natoms, 3),
             atype=test_data["type"],
             **inputs,
         )
-        if "atom_energy" in request:
-            prediction["energy"] = weighted_energy(
-                prediction,
-                test_data["atom_ener_coeff"],
-                natoms,
-                frames=label_frames(test_data, "energy"),
-            )
         return self.profile.compute_system_metrics(
-            prediction, test_data, natoms, has_pbc, symm_virial=self.symm_virial
+            prediction,
+            test_data,
+            has_pbc,
+            symm_virial=self.symm_virial,
+            energy_counts=prediction.get("energy_counts"),
         )
 
     def _predict_outputs(
@@ -210,8 +201,18 @@ class _ValidationBatches:
         """Apply the task executor and transfer only the requested observations."""
         nframes, natoms = atype.shape
 
+        fields = request
+        count_included = "energy" in request and self.included_types is not None
+        if "atom_ener_coeff" in conditions:
+            fields = request.difference(("energy",)).union(("atom_energy", "mask"))
+        elif count_included:
+            fields = request.union(("mask",))
+
         def predict_batch(
-            positions: np.ndarray, types: np.ndarray, **batch: np.ndarray
+            positions: np.ndarray,
+            types: np.ndarray,
+            atom_ener_coeff: np.ndarray | None = None,
+            **batch: np.ndarray,
         ) -> dict[str, np.ndarray]:
             # Force and virial evaluation differentiates the energy internally.
             output = forward_graph(
@@ -220,11 +221,21 @@ class _ValidationBatches:
                     positions, dtype=GLOBAL_PT_FLOAT_PRECISION, device=env.DEVICE
                 ),
                 torch.as_tensor(types, dtype=torch.long, device=env.DEVICE),
-                request=request,
+                request=fields,
                 executor=self.executor,
                 **{name: to_torch_tensor(value) for name, value in batch.items()},
             )
-            return {key: output[key].detach().cpu().numpy() for key in request}
+            # Sum on the execution device. Only the frame energies and,
+            # for restricted heads, their denominators cross to the host.
+            predicted = {key: output[key].detach() for key in request if key in fields}
+            if atom_ener_coeff is not None:
+                predicted["energy"] = weighted_energy(
+                    output, to_torch_tensor(atom_ener_coeff), natoms
+                ).detach()
+            if count_included:
+                mask = output["mask"].reshape(types.shape)
+                predicted["energy_counts"] = mask.sum(dim=1)
+            return {key: value.cpu().numpy() for key, value in predicted.items()}
 
         return self.auto_batch_size.execute_all(
             predict_batch, nframes, natoms, coord, atype, **conditions
@@ -243,38 +254,32 @@ def build_full_validators(
     sharding: ShardingPolicy | None = None,
 ) -> tuple[FullValidator | None, FullValidator | None]:
     """Bind both validation flows to the same model and execution resources."""
-    live = validating_params.get("full_validation", False)
-    ema = model_ema is not None and validating_params.get("ema_full_validation", False)
+    live, ema = full_validation_modes(
+        validating_params, enable_ema=model_ema is not None
+    )
     if not (live or ema):
         return None, None
     start_step = resolve_full_validation_start_step(
-        validating_params.get("full_val_start", 0.5), num_steps
+        validating_params.get("full_val_start", DEFAULT_FULL_VAL_START), num_steps
     )
-    if start_step is None or start_step > num_steps:
+    if start_step > num_steps:
         return None, None
-    if wrapper.multi_task:
-        raise ValueError(
-            "validating.full_validation only supports single-task energy "
-            "training. Multi-task training is not supported."
-        )
-    if sharding is not None and sharding.shards_parameters:
-        raise ValueError(
-            "validating.full_validation only supports single-task energy "
-            "training with training.zero_stage < 2."
-        )
+    validate_full_validation_task(
+        multi_task=wrapper.multi_task,
+        zero_stage=sharding.stage if sharding is not None else 0,
+    )
     (task,) = wrapper.tasks.values()
     if not isinstance(task.loss, EnergyLoss):
         raise ValueError(
-            "validating.full_validation only supports single-task energy "
-            "or spin-energy training."
+            "Full validation only supports single-task energy or spin-energy training."
         )
     if task.validation_data is None:
         raise ValueError(
-            "validating.full_validation requires `training.validation_data` "
-            "to be configured."
+            "Full validation requires `training.validation_data` to be configured."
         )
     distributed = dist.is_available() and dist.is_initialized()
     log_file = validating_params.get("full_val_file", "val.log")
+    sources = tuple(name for _, name in iter_test_systems(task.validation_data))
 
     def make(*, averaged: bool) -> FullValidator:
         batches = _ValidationBatches(
@@ -283,6 +288,9 @@ def build_full_validators(
         return FullValidator(
             batches=batches,
             profile=batches.profile,
+            validation_sources=sources,
+            energy_coefficients=batches.enable_atom_ener_coeff,
+            included_types=batches.included_types,
             symm_virial=batches.symm_virial,
             validating_params=validating_params,
             state_store=model_ema.validation_state if averaged else wrapper.train_infos,

@@ -2,21 +2,15 @@
 """Consumption-based sampling progress for LMDB iterators."""
 
 import copy
-import hashlib
-from itertools import (
-    islice,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
 )
 
-import msgpack
 import numpy as np
 
 from deepmd.data.fields import (
     SampledFrameTransform,
-    availability_requirement_keys,
 )
 
 from .sampling import (
@@ -36,7 +30,7 @@ if TYPE_CHECKING:
 class BatchCursor:
     """One rank's consumed position, independent of decoding and prefetch."""
 
-    def __init__(self, reader: "LmdbDataReader", sampler: Any) -> None:
+    def __init__(self, reader: "LmdbDataReader", sampler: LmdbBatchSampler) -> None:
         self._reader = reader
         self._sampler = sampler
         self._epoch = 0
@@ -52,16 +46,8 @@ class BatchCursor:
         if self._restore_config is not None:
             self._check_restore_config(self._restore_config)
             self._restore_config = None
-        set_epoch = getattr(self._sampler, "set_epoch", None)
-        if callable(set_epoch):
-            set_epoch(self._epoch)
-        # Standalone iteration advances an LMDB sampler. Keep this pass
-        # intact until its last consumed draw, including diagnostic rewinds.
-        batches = (
-            self._sampler.batches()
-            if isinstance(self._sampler, LmdbBatchSampler)
-            else self._sampler
-        )
+        self._sampler.set_epoch(self._epoch)
+        batches = self._sampler.batches()
         self._pass_length = len(batches)
         if not self._pass_length and not self._batch_index:
             raise StopIteration
@@ -70,14 +56,10 @@ class BatchCursor:
                 f"LMDB batch index {self._batch_index} is out of range "
                 f"for epoch {self._epoch} with {self._pass_length} batches"
             )
-        frame_counts = getattr(self._sampler, "batch_frame_counts", None)
-        self._counts = frame_counts() if frame_counts is not None else None
-        if isinstance(self._sampler, LmdbBatchSampler):
-            # The compact plan slices its order array without materializing
-            # the earlier batches of a partially consumed epoch.
-            self._iterator = iter(batches[self._batch_index :])
-        else:
-            self._iterator = islice(batches, self._batch_index, None)
+        self._counts = self._sampler.batch_frame_counts()
+        # A slice selects the remaining order without materializing earlier
+        # batches or advancing the sampler to its next pass.
+        self._iterator = iter(batches[self._batch_index :])
 
     def indices(self) -> list[int]:
         """Return the pending draw without advancing the saved position."""
@@ -96,12 +78,28 @@ class BatchCursor:
         if self._batch_index == self._pass_length:
             self._epoch += 1
             self._batch_index = 0
+            self._sampler.set_epoch(self._epoch)
+            self._pass_length = 0
             self._iterator = None
+            self._counts = None
+
+    @property
+    def started(self) -> bool:
+        """Whether this cursor has consumed a draw since initialization or restore."""
+        return self._last_pass_length is not None
+
+    @property
+    def planned_pass_length(self) -> int:
+        """Local length of the pass containing the next draw."""
+        self._sampler.set_epoch(self._epoch)
+        return len(self._sampler)
 
     @property
     def batch_pass_length(self) -> int:
         """Length of the pass containing the most recently consumed draw."""
-        return self._last_pass_length or self._pass_length or len(self._sampler)
+        if self._last_pass_length is not None:
+            return self._last_pass_length
+        return self.planned_pass_length
 
     def draw_key(self) -> tuple[int, ...]:
         """Name the queued batch by the cursor that a checkpoint restores."""
@@ -110,8 +108,8 @@ class BatchCursor:
         ):
             return ()
         return (
-            getattr(self._sampler, "_seed", 0),
-            getattr(self._sampler, "rank", 0),
+            self._sampler.seed,
+            self._sampler.rank,
             self._epoch,
             self._batch_index,
         )
@@ -122,51 +120,25 @@ class BatchCursor:
         nsystems = self._reader.sampling_nsystems
         if not nsystems:
             return 0.0
-        indices = self.indices()
-        count = (
-            len(indices) if self._counts is None else self._counts[self._batch_index]
-        )
-        return nsystems / float(count)
+        self.indices()
+        assert self._counts is not None
+        return nsystems / float(self._counts[self._batch_index])
 
     @property
     def uniform_nominal_mass(self) -> float:
-        """Return the systems-per-frame weight averaged over a sampler pass."""
+        """Divide retained systems by the mean frames per step of the pending pass.
+
+        Distributed runs average frame counts across ranks first.
+        """
         nsystems = self._reader.sampling_nsystems
         if not nsystems:
             return 0.0
+        self._sampler.set_epoch(self._epoch)
         return nsystems / float(np.mean(self._sampler.batch_frame_counts()))
 
     def _sampling_config(self) -> dict[str, Any]:
         """Describe sampling without building a pass or reading any frames."""
-        reader, sampler = self._reader, self._sampler
-        if not isinstance(sampler, LmdbBatchSampler):
-            raise TypeError("LMDB progress requires an LMDB batch sampler")
-        rule = reader.batch_rule
-        return {
-            "path": reader.lmdb_path,
-            "transaction": reader._transaction().id(),
-            "nframes": len(reader),
-            "type_map": list(reader.type_map),
-            # Stored sampler identity uses one slot per atom-budget mode.
-            # A filtering reader also applies the maximum-size rule.
-            "batch_rule": [
-                reader.batch_size,
-                rule.size if rule.mode == "auto" else None,
-                rule.size if rule.mode in {"max", "filter"} else None,
-                rule.size if rule.mode == "filter" else None,
-                reader.atom_budget,
-            ],
-            "ragged": reader.ragged_batches,
-            "availability_keys": list(
-                availability_requirement_keys(reader._sampling_requirements)
-            ),
-            "shuffle": sampler._shuffle,
-            "configured_seed": sampler._configured_seed,
-            "world_size": getattr(sampler, "world_size", 1),
-            "block_targets": hashlib.sha256(
-                msgpack.packb(sampler._block_targets, use_bin_type=True)
-            ).hexdigest(),
-        }
+        return self._reader.sampling_config() | self._sampler.sampling_config()
 
     def _check_restore_config(
         self, config: dict[str, Any], *, final: bool = True
@@ -193,10 +165,10 @@ class BatchCursor:
             else self._sampling_config()
         )
         return {
-            "version": 1 if self._reader._scalar_groups else 2,
+            "version": 1 if self._reader.scalar_groups else 2,
             "epoch": self._epoch,
             "batch_index": self._batch_index,
-            "seed": self._sampler._seed,
+            "seed": self._sampler.seed,
             "config": copy.deepcopy(config),
         }
 
@@ -224,7 +196,7 @@ class BatchCursor:
         self._check_restore_config(config, final=False)
         # Version one derived its grouping rule from the source and saved
         # only the active keys.
-        self._reader._use_scalar_groups(
+        self._reader.use_scalar_groups(
             state["version"] == 1, saved_keys=config.get("availability_keys", ())
         )
         if initial_epoch:

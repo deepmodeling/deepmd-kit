@@ -8,8 +8,9 @@ See `dp skills read deepmd-train references/optimization.md`.
 
 ## Build a two-task model
 
-In a fresh directory, extract the water input. This exercise uses the
-same two frames twice to check sharing, sampling and task selection.
+In a fresh directory, extract the water input. This example shares
+both networks and uses the same two frames for both tasks. The learning
+curve shows which task supplied each update.
 For real tasks, replace each task's data and loss in the generated JSON.
 
 ```bash
@@ -64,7 +65,11 @@ Use identical task keys in `model.model_dict`, `loss_dict` and
 `training.data_dict`. Give each task `training_data`, optional
 `validation_data` and its own statistics cache if used. Keep the
 same ordered element map across tasks. Inspect the accepted fields
-with `dp doc-train-input --multi-task --out-type json_schema`.
+with `dp doc-train-input --multi-task --out-type json_schema`. The
+multi-task schema checks each loss, explicit `linear_ener` compositions
+and preset overrides. Run `dp train` to validate shared components,
+references and matching task keys. Inspect the resolved settings in
+`multitask.out.json` before restarting.
 
 - `model.shared_dict` stores named components. Referring to `"elements"`
   reuses settings. Referring to `"environment"` or `"energy"` ties
@@ -79,8 +84,10 @@ with `dp doc-train-input --multi-task --out-type json_schema`.
   `{"seed": 3}` respectively and remove the unused shared entry.
   Each task supplies gradients to the common descriptor and its own
   fitting network.
+- In a mixed run, only tasks requiring neighbor measurements trigger
+  a scan. Check each term's counts in its own type order.
 - DPA4.5 and DPA4C use full descriptor sharing, level 0. Descriptors
-  supporting partial sharing, including DPA3, also accept a reference
+  supporting partial sharing, including DPA-3, also accept a reference
   such as `"environment:1"` for sharing only the type embedding. Use
   full descriptor sharing for compiled training.
 - A supported shared `long_range` entry ties charge-network and kernel
@@ -110,13 +117,16 @@ dp test -m multitask/model.ckpt-4.pt --task Water2 --train-data multitask.json -
 ```
 
 `Water2` selects the `water_2` weights. `--data-task water_1` selects
-the first task's frames independently. Confirm the system path and one
-tested frame with finite errors. In this example `Default` selects
+the first task's frames independently. Expect one tested frame with
+finite errors. To check which dataset was read, use distinct system
+paths and confirm the reported path. In this example `Default` selects
 `water_1` when the model task is omitted. For meaningful comparisons
 use the matching reference labels for each head.
 
-To replay steps 3 and 4 in this disposable example, use the original
-task order and shared references. The command replaces the step 4 file.
+To replay steps 3 and 4, keep the original task order and shared
+references. The command rewrites `multitask.out.json` and the step 4
+checkpoint and appends rows to `multitask.out`. Save copies first if
+you need the original files.
 
 ```bash
 dp train multitask.json -o multitask.out.json --restart multitask/model.ckpt-2.pt

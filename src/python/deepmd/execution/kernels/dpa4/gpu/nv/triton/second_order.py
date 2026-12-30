@@ -9,11 +9,12 @@ supply an autograd formula not only for its forward but also for its backward.
 
 Multilinear structure
 ---------------------
-Every fused operator in this package is *multilinear*: its forward
+For a multilinear operator, each second-order term can be evaluated by
+replacing one input with its cotangent. The forward
 
 .. math::
 
-    y = F(a_1, \\ldots, a_n)
+    y = F(a_1, \ldots, a_n)
 
 is linear in each argument :math:`a_i` separately (the rotations are bilinear in
 the feature and the Wigner-D matrix, the block GEMM in the activation and the
@@ -25,8 +26,8 @@ Write the first-order backward as
 
 .. math::
 
-    B(\\bar y, a_1, \\ldots, a_n) = (g_1, \\ldots, g_n), \\qquad
-    g_j = B_j\\bigl(\\bar y, \\{a_k\\}_{k \\neq j}\\bigr),
+    B(\bar y, a_1, \ldots, a_n) = (g_1, \ldots, g_n), \qquad
+    g_j = B_j\bigl(\bar y, \{a_k\}_{k \neq j}\bigr),
 
 where each :math:`g_j` is independent of :math:`a_j` because :math:`F` is linear
 in it. Given the incoming second-order cotangents :math:`h_j` (the gradient with
@@ -34,18 +35,18 @@ respect to :math:`g_j`), the scalar being differentiated is
 
 .. math::
 
-    S = \\sum_i \\langle h_i, g_i \\rangle
-      = \\sum_i \\langle \\bar y, F(a_1, \\ldots, h_i, \\ldots, a_n) \\rangle,
+    S = \sum_i \langle h_i, g_i \rangle
+      = \sum_i \langle \bar y, F(a_1, \ldots, h_i, \ldots, a_n) \rangle,
 
-using the adjoint identity :math:`\\langle h_i, B_i(\\bar y, \\cdot) \\rangle =
-\\langle \\bar y, F(\\ldots, h_i, \\ldots) \\rangle`. Differentiating :math:`S`
+using the adjoint identity :math:`\langle h_i, B_i(\bar y, \cdot) \rangle =
+\langle \bar y, F(\ldots, h_i, \ldots) \rangle`. Differentiating :math:`S`
 gives the whole second-order formula in terms of :math:`F` and :math:`B`:
 
 .. math::
 
-    \\nabla_{\\bar y} S &= \\sum_i F(a_1, \\ldots, h_i, \\ldots, a_n), \\\\
-    \\nabla_{a_j} S &= \\sum_{i \\neq j}
-        B_j\\bigl(\\bar y, \\{a_k\\}_{k \\neq j, k \\neq i}, h_i\\bigr).
+    \nabla_{\bar y} S &= \sum_i F(a_1, \ldots, h_i, \ldots, a_n), \\
+    \nabla_{a_j} S &= \sum_{i \neq j}
+        B_j\bigl(\bar y, \{a_k\}_{k \neq j, k \neq i}, h_i\bigr).
 
 The bilinear case
 -----------------
@@ -55,18 +56,12 @@ substituting both cotangents at once yields both components correctly:
 
 .. math::
 
-    (\\nabla_{a_1} S, \\nabla_{a_2} S) = B(\\bar y, h_1, h_2).
+    (\nabla_{a_1} S, \nabla_{a_2} S) = B(\bar y, h_1, h_2).
 
-For ``n \\geq 3`` this shortcut is invalid -- substituting every argument would
-introduce cross terms -- so the trilinear operators substitute one cotangent per
-call and keep the components that actually depend on it.
-
-Cost
-----
-The second-order pass costs ``n`` forward launches and one (bilinear) or ``n``
-(general) backward launches, all of them the same kernels the first order uses.
-Components whose cotangent is absent are skipped, so a graph that needs only the
-coordinate gradient does not pay for the parameter path.
+For three or more inputs, substituting all cotangents at once introduces
+cross terms. The unfused calculation uses one forward and one backward
+per nonzero substitution, omitting any gradients the caller does not need.
+A fused kernel can accumulate these terms in one pass.
 """
 
 from __future__ import (
@@ -85,7 +80,25 @@ from torch import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterator,
     )
+
+
+def trilinear_substitutions(
+    first: Tensor,
+    second: Tensor,
+    third: Tensor,
+    h_first: Tensor | None,
+    h_second: Tensor | None,
+    h_third: Tensor | None,
+) -> Iterator[tuple[int, Tensor, Tensor, Tensor]]:
+    """Yield the replaced input index and the three operands of each term."""
+    if h_first is not None:
+        yield 0, h_first, second, third
+    if h_second is not None:
+        yield 1, first, h_second, third
+    if h_third is not None:
+        yield 2, first, second, h_third
 
 
 def bilinear_second_order(
@@ -107,8 +120,8 @@ def bilinear_second_order(
 
     The single backward call is exact because the ``lhs`` component of ``B``
     depends only on ``rhs`` and vice versa, so substituting both cotangents at
-    once cannot mix them. A missing cotangent contributes nothing and is passed
-    to ``B`` as an explicit zero, which keeps the call count at one.
+    once cannot mix them. A single missing operand is replaced by zero.
+    If both are missing, no backward call is needed.
 
     Parameters
     ----------
@@ -128,8 +141,7 @@ def bilinear_second_order(
         Incoming second-order cotangent of the ``rhs`` gradient.
     needs_grad_out : bool, default=True
         Whether the caller consumes the gradient with respect to the output
-        cotangent. It costs two forward launches, so a graph that does not
-        propagate past this point skips them.
+        cotangent. Each supplied input cotangent contributes one forward term.
 
     Returns
     -------
@@ -176,25 +188,3 @@ def accumulate(total: Tensor | None, term: Tensor | None) -> Tensor | None:
     if term is None:
         return total
     return term if total is None else total + term
-
-
-def zeros_like_if_needed(reference: Tensor, needed: bool) -> Tensor | None:
-    """
-    Return a zero tensor shaped like ``reference`` when a gradient is required.
-
-    A backward that is reached with every cotangent absent still has to return a
-    correctly shaped zero for the inputs autograd asked about.
-
-    Parameters
-    ----------
-    reference : Tensor
-        Tensor whose shape, dtype and device the result matches.
-    needed : bool
-        Whether the caller requires a gradient for this input.
-
-    Returns
-    -------
-    Tensor or None
-        A zero tensor when ``needed``, otherwise None.
-    """
-    return torch.zeros_like(reference) if needed else None

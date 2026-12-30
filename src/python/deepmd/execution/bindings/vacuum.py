@@ -8,6 +8,7 @@ from typing import (
     Any,
 )
 
+import ml_dtypes
 import numpy as np
 import torch
 from torch.fx.experimental.proxy_tensor import (
@@ -27,22 +28,52 @@ from deepmd.execution.bindings.module import (
     cached_inference_weights,
 )
 
+_LOW_PRECISIONS = frozenset((np.float16, ml_dtypes.bfloat16, np.float32))
+
+
+def _is_low_precision(module: Any) -> bool:
+    """Whether a component declares a floating precision narrower than FP64."""
+    precision = getattr(module, "precision", None)
+    return (
+        isinstance(precision, str)
+        and PRECISION_DICT.get(precision.lower()) in _LOW_PRECISIONS
+    )
+
+
+def can_fold_vacuum_in_fp64(atomic: Any) -> bool:
+    """Whether a uniform vacuum reference should be evaluated in portable FP64."""
+    fitting = atomic.fitting_net
+    return (
+        not torch.compiler.is_compiling()
+        and get_proxy_mode() is None
+        and fitting.needs_vacuum_descriptor()
+        and fitting.uniform_conditioning()
+        and any(
+            _is_low_precision(module)
+            for module in chain(fitting.modules(), atomic.descriptor.modules())
+        )
+    )
+
 
 def uses_fp64_vacuum(atomic: Any) -> bool:
     """Whether a per-type reference needs a separate FP64 evaluation."""
-    fitting = atomic.fitting_net
     return (
-        fitting.needs_vacuum_descriptor()
-        and not atomic.training
+        not atomic.training
         and not torch.is_grad_enabled()
-        and not torch.compiler.is_compiling()
-        and get_proxy_mode() is None
-        and fitting.uniform_conditioning()
-        and any(
-            PRECISION_DICT.get(getattr(module, "precision", None)) is np.float32
-            for module in chain((fitting,), atomic.descriptor.modules())
-        )
+        and can_fold_vacuum_in_fp64(atomic)
     )
+
+
+def _vacuum_precision(value: Any) -> Any:
+    """Promote lower-precision floating arrays and component precisions to FP64."""
+    if isinstance(value, dict) and "precision" in value:
+        value["precision"] = "float64"
+    elif (
+        isinstance(value, (np.ndarray, np.generic))
+        and value.dtype.type in _LOW_PRECISIONS
+    ):
+        return value.astype(np.float64)
+    return value
 
 
 def static_vacuum_bias(atomic: Any) -> torch.Tensor:
@@ -55,10 +86,10 @@ def static_vacuum_bias(atomic: Any) -> torch.Tensor:
     """
     reference = DPAtomicModel(
         descriptor=DPAtomicModel.base_descriptor_cls.deserialize(
-            network_record(atomic.descriptor.serialize(), fp64=True)
+            network_record(atomic.descriptor.serialize(), transform=_vacuum_precision)
         ),
         fitting=DPAtomicModel.base_fitting_cls.deserialize(
-            network_record(atomic.fitting_net.serialize(), fp64=True)
+            network_record(atomic.fitting_net.serialize(), transform=_vacuum_precision)
         ),
         type_map=atomic.type_map,
         preset_out_bias=atomic.preset_out_bias,
@@ -84,9 +115,9 @@ def cached_vacuum_bias(atomic: Any) -> torch.Tensor:
 def fused_atom_bias(atomic_model: Any, learned: Any) -> torch.Tensor:
     """Collect the per-type energy bias a fused pipeline adds to every atom.
 
-    The fitting net carries its own bias and every atomic model an output
-    bias; a bridged composition keeps the statistics on the composition and
-    leaves the one of its learned part at zero, so the sum covers both forms.
+    Add the fitting bias and the outer atomic bias. A bridged composition
+    holds the output statistics on the outer model. Count the learned
+    child's atomic bias separately, even when it is zero.
 
     Parameters
     ----------

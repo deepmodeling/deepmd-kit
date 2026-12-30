@@ -8,72 +8,58 @@ from __future__ import (
 import torch
 
 
-def _validate_row_ptr(
-    name: str,
-    row_ptr: torch.Tensor,
-    node_count: int,
-    edge_count: int,
-    device: torch.device,
-) -> None:
-    """Validate the bounds and layout of one CSR row-pointer tensor."""
-    if row_ptr.dtype != torch.int64 or row_ptr.shape != (node_count + 1,):
-        raise ValueError(
-            f"graph export requires {name} with shape (N + 1,) and dtype int64"
-        )
-    if (
-        row_ptr.device != device
-        or not bool(torch.all(row_ptr[1:] >= row_ptr[:-1]))
-        or int(row_ptr[0]) != 0
-        or int(row_ptr[-1]) > edge_count
-    ):
-        raise ValueError(f"graph export received invalid {name}")
-
-
 def _validate_permutation_csr(
+    endpoint: torch.Tensor,
     name: str,
     order: torch.Tensor,
     row_ptr: torch.Tensor,
-    endpoint: torch.Tensor,
-    edge_mask: torch.Tensor,
     node_count: int,
-    edge_count: int,
-    device: torch.device,
-) -> None:
-    """Validate that a CSR order covers every active edge in its endpoint row."""
-    if order.dtype not in (torch.int32, torch.int64) or order.shape != (edge_count,):
+    *,
+    identity: bool = False,
+) -> torch.Tensor:
+    """Check endpoint grouping and return the slots covered by the CSR rows."""
+    device = endpoint.device
+    if row_ptr.dtype != torch.int64 or row_ptr.shape != (node_count + 1,):
         raise ValueError(
-            f"graph export requires {name} with shape (E,) and integer dtype"
+            f"graph export requires {name}_row_ptr with shape (N + 1,) and dtype int64"
         )
-    if order.device != device:
-        raise ValueError(f"graph export requires {name} on the edge device")
-    expected = torch.arange(edge_count, dtype=order.dtype, device=device)
-    if not torch.equal(torch.sort(order).values, expected):
-        raise ValueError(f"graph export requires {name} to be an edge permutation")
-
-    active_edge = torch.arange(
-        edge_count,
-        dtype=torch.int64,
-        device=device,
-    )[edge_mask]
-    active_endpoint = endpoint[active_edge]
-    if active_endpoint.numel() and (
-        int(active_endpoint.min()) < 0 or int(active_endpoint.max()) >= node_count
+    if row_ptr.device != device or order.device != device:
+        raise ValueError(f"graph export requires {name} CSR on the edge device")
+    count = int(row_ptr[-1])
+    if (
+        int(row_ptr[0]) != 0
+        or count > endpoint.numel()
+        or not bool(torch.all(row_ptr[1:] >= row_ptr[:-1]))
     ):
-        raise ValueError("graph export received an active edge outside node bounds")
+        raise ValueError(f"graph export received invalid {name}_row_ptr")
+    if order.dtype not in (torch.int32, torch.int64) or order.shape != endpoint.shape:
+        raise ValueError(
+            f"graph export requires {name}_order with shape (E,) and integer dtype"
+        )
+    slots = torch.arange(order.numel(), dtype=order.dtype, device=device)
+    if identity:
+        if not torch.equal(order, slots):
+            raise ValueError(
+                "destination_sorted=True requires an identity destination_order"
+            )
+    elif not torch.equal(torch.sort(order).values, slots):
+        raise ValueError(
+            f"graph export requires {name}_order to be an edge permutation"
+        )
 
-    inverse = torch.empty(edge_count, dtype=torch.int64, device=device)
-    inverse.scatter_(
-        0,
-        order.to(torch.int64),
-        torch.arange(edge_count, dtype=torch.int64, device=device),
+    covered = order[:count]
+    nodes = torch.repeat_interleave(
+        torch.arange(node_count, dtype=endpoint.dtype, device=device),
+        row_ptr.diff(),
+        output_size=count,
     )
-    active_position = inverse[active_edge]
-    row_begin = row_ptr[active_endpoint]
-    row_end = row_ptr[active_endpoint + 1]
-    if not bool(
-        torch.all((row_begin <= active_position) & (active_position < row_end))
-    ):
-        raise ValueError(f"graph export received {name} entries outside their CSR rows")
+    if not torch.equal(endpoint[covered], nodes):
+        raise ValueError(
+            f"graph export received {name}_order entries outside their CSR rows"
+        )
+    mask = torch.zeros_like(endpoint, dtype=torch.bool)
+    mask[covered] = True
+    return mask
 
 
 def validate_graph_csr_for_export(
@@ -107,8 +93,9 @@ def validate_graph_csr_for_export(
     Raises
     ------
     ValueError
-        If an order is not a permutation, a CSR row omits an active edge, or a
-        canonical export does not use the identity destination order.
+        If an order is not a permutation, the two views do not cover the
+        same edges, an active edge is missing, or a destination-sorted
+        graph has a nonidentity destination order.
 
     Notes
     -----
@@ -127,47 +114,24 @@ def validate_graph_csr_for_export(
     ):
         raise ValueError("graph export requires a bool edge_mask with shape (E,)")
 
-    _validate_row_ptr(
-        "destination_row_ptr",
-        destination_row_ptr,
-        node_count,
-        edge_count,
-        edge_index.device,
-    )
-    _validate_row_ptr(
-        "source_row_ptr",
-        source_row_ptr,
-        node_count,
-        edge_count,
-        edge_index.device,
-    )
-    _validate_permutation_csr(
-        "destination_order",
+    destination = _validate_permutation_csr(
+        edge_index[1],
+        "destination",
         destination_order,
         destination_row_ptr,
-        edge_index[1],
-        edge_mask,
         node_count,
-        edge_count,
-        edge_index.device,
+        identity=destination_sorted,
     )
-    _validate_permutation_csr(
-        "source_order",
+    source = _validate_permutation_csr(
+        edge_index[0],
+        "source",
         source_order,
         source_row_ptr,
-        edge_index[0],
-        edge_mask,
         node_count,
-        edge_count,
-        edge_index.device,
     )
-    if destination_sorted:
-        expected = torch.arange(
-            edge_count,
-            dtype=destination_order.dtype,
-            device=destination_order.device,
-        )
-        if not torch.equal(destination_order, expected):
-            raise ValueError(
-                "destination_sorted=True requires an identity destination_order"
-            )
+    # Exclusions can mask a physical edge after both views have been built.
+    # A guard belongs to neither view, and every active slot belongs to both.
+    if not torch.equal(destination, source):
+        raise ValueError("graph export requires both CSR views to cover the same slots")
+    if bool((edge_mask & ~destination).any()):
+        raise ValueError("graph export received an active edge outside the CSR rows")

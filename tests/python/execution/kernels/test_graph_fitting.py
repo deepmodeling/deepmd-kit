@@ -15,12 +15,14 @@ from deepmd.execution.kernels.dispatch import (
     backend_device_type,
 )
 from deepmd.execution.kernels.fitting.graph import (
-    fitting_eligible,
     fitting_operator_arguments,
     op_available,
 )
 from deepmd.execution.runtime.cxx_op import (
     has_op,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -92,13 +94,12 @@ def test_unsupported_networks_reject_conversion() -> None:
         _fitting(inputs=32, width=64),
         _fitting(precision="float64"),
     ):
-        assert not fitting_eligible(fit)
         with pytest.raises(ValueError, match="cannot reproduce"):
             fitting_operator_arguments(fit)
 
 
 @pytest.mark.skipif(
-    DEVICE.type != "cuda" or not has_op("graph_fitting_route_rule", DEVICE),
+    not is_nvidia(DEVICE) or not has_op("graph_fitting_route_rule", DEVICE),
     reason="Requires CUDA fitting routes",
 )
 @pytest.mark.parametrize(
@@ -172,13 +173,16 @@ def test_cpu_fitting_input_contract() -> None:
     bias = torch.zeros(2, dtype=torch.float64)
 
     def evaluate(
-        x: torch.Tensor, types: torch.Tensor, offsets: torch.Tensor
+        x: torch.Tensor,
+        types: torch.Tensor,
+        offsets: torch.Tensor,
+        hidden_bias: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return torch.ops.deepmd.graph_fitting(
             x,
             types,
             network.weights,
-            network.biases,
+            network.biases if hidden_bias is None else hidden_bias,
             network.residuals,
             network.head_weight,
             network.head_bias,
@@ -198,5 +202,27 @@ def test_cpu_fitting_input_contract() -> None:
     empty_energy, empty_saved = evaluate(descriptor[:0], atype[:0], bias)
     assert empty_energy.shape == (0, 1)
     assert empty_saved.numel() == 0
-    energy, _ = evaluate(descriptor, atype, bias)
-    assert torch.isfinite(energy).all()
+    descriptor[0, 0] = torch.nan
+    energy, saved = evaluate(descriptor, atype, bias)
+    assert torch.isnan(energy[0]).all() and torch.isfinite(energy[1:]).all()
+    gradient = torch.ops.deepmd.graph_fitting_backward(
+        torch.ones_like(energy),
+        saved,
+        network.weights,
+        network.biases,
+        network.residuals,
+        network.head_weight,
+        network.activation,
+    )
+    assert torch.isnan(gradient[0]).all() and torch.isfinite(gradient[1:]).all()
+
+    # The first layer projects the input, while later layers have skips.
+    values = torch.ones_like(descriptor)
+    absent = [values.new_empty(0) for _ in network.weights]
+    zero = [values.new_zeros(weight.shape[1]) for weight in network.weights]
+    torch.testing.assert_close(
+        evaluate(values, atype, bias, absent),
+        evaluate(values, atype, bias, zero),
+        atol=0,
+        rtol=0,
+    )

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Export the two independently seeded virtual-spin models for deviation tests."""
+"""Export the second virtual-spin model for deviation tests."""
 
 from ...paths import (
     DEPLOYMENT_INPUTS,
@@ -15,11 +15,8 @@ from .gen_common import (
 def main() -> None:
     prepare_runtime()
     directory = model_dir(create=True)
-    for index, source in enumerate(
-        ("deeppot_dpa_spin.yaml", "deeppot_dpa_spin_md1.yaml")
-    ):
-        target = directory / f"deeppot_dpa_spin_md{index}.pt2"
-        export_yaml(str(DEPLOYMENT_INPUTS / source), str(target))
+    source = DEPLOYMENT_INPUTS / "deeppot_dpa_spin_md1.yaml"
+    export_yaml(str(source), str(directory / source.with_suffix(".pt2").name))
 
 
 if __name__ == "__main__":

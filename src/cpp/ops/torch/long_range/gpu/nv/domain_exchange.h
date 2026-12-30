@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// Exchange of the latent-charge long range between the domains of a
-// decomposed system.
-//
-// A domain is one MPI rank of the communicator that a caller hands to
-// deepmd::latent_charge_sum as an int64 tensor holding the address of its
-// MPI_Comm handle. A zero address stands for a single domain. Gathered rows
-// follow rank order on both MPI and prepared device transports.
+// Long-range fields use the address convention in comm/communicator.h.
+// Each domain is one MPI rank. A zero address denotes a single domain.
+// Prepared partitions reuse rank offsets and use NCCL when the border
+// transport is active. Raw MPI communicators exchange counts on each gather.
 
 #pragma once
 
@@ -30,6 +27,8 @@ int domain_rank(const torch::Tensor& communicator);
 // contiguous float64 matrix of shape (M_r, W) on the CUDA device, with the
 // same W on every rank. Returns the rows of all ranks, of shape (sum_r M_r,
 // W) on the device of ``rows``, and the index of the first row of this rank.
+// Omit gathered to allocate the result. To reuse storage, pass a contiguous
+// float64 matrix of shape (sum_r M_r, W) on the same device as rows.
 std::pair<torch::Tensor, std::int64_t> gather_domain_rows(
     const torch::Tensor& communicator,
     const torch::Tensor& rows,

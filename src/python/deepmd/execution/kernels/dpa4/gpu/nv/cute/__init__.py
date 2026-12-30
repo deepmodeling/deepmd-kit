@@ -11,11 +11,11 @@ from __future__ import (
     annotations,
 )
 
-from .forward import (
-    SEZM_CUTE_AVAILABLE,
-)
 from .operator import (
     make_cute_value_path,
+)
+from .program import (
+    SEZM_CUTE_AVAILABLE,
 )
 
 __all__ = [

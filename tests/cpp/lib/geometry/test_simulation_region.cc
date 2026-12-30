@@ -6,8 +6,10 @@
 #include <vector>
 
 #include "SimulationRegion.h"
+#include "components.h"
 #include "coord.h"
-#include "device.h"
+#include "device_box.h"
+#include "device_buffer.h"
 #include "region.h"
 
 class TestRegion : public ::testing::TestWithParam<bool> {
@@ -43,6 +45,23 @@ class TestRegion : public ::testing::TestWithParam<bool> {
 
 INSTANTIATE_TEST_SUITE_P(Handedness, TestRegion, ::testing::Bool());
 
+TEST(RegionStorage, copies_preserve_ownership) {
+  deepmd::Region<double> cell;
+  const double box[] = {2., 0., 0., 0., 3., 0., 0., 0., 4.};
+  deepmd::init_region_cpu(cell, box);
+  auto copy = cell;
+  cell.boxt[0] = cell.rec_boxt[0] = 0.;
+  EXPECT_EQ(copy.boxt[0], 2.);
+  EXPECT_EQ(copy.rec_boxt[0], 0.5);
+  deepmd::Region<double> view(cell.boxt, cell.rec_boxt);
+  copy = view;
+  cell.boxt[0] = 3.;
+  EXPECT_EQ(copy.boxt[0], 3.);
+  view = cell;
+  cell.boxt[0] = 4.;
+  EXPECT_EQ(view.boxt[0], 3.);
+}
+
 TEST_P(TestRegion, simulation_region) {
   SimulationRegion<double> region;
   region.reinitBox(&ref_boxt[0]);
@@ -69,16 +88,13 @@ TEST_P(TestRegion, simulation_region) {
 }
 
 TEST_P(TestRegion, cpu) {
-  // check rec_box
   deepmd::Region<double> region;
   init_region_cpu(region, &ref_boxt[0]);
   for (int ii = 0; ii < 9; ++ii) {
     EXPECT_LT(fabs(region.rec_boxt[ii] - ref_rec_boxt[ii]), 1e-10);
   }
-  // check volume
   double vol = volume_cpu(region);
   EXPECT_LT(fabs(vol - expected_vol), 1e-10);
-  // check conversion between phys and inter coords.
   double ri[3];
   convert_to_inter_cpu(ri, region, &ref_rp[0]);
   for (int ii = 0; ii < 3; ++ii) {
@@ -110,78 +126,32 @@ TEST_P(TestRegion, cpu) {
 }
 #if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST_P(TestRegion, gpu) {
-  // check rec_box
+  using deepmd_test::DeviceBuffer;
   deepmd::Region<double> region;
-  double *boxt_dev = NULL, *rec_boxt_dev = NULL;
-  double *ref_rp_dev = NULL, *ref_ri_dev = NULL;
-  init_region_cpu(region, &ref_boxt[0]);
-  for (int ii = 0; ii < 9; ++ii) {
-    EXPECT_LT(fabs(region.rec_boxt[ii] - ref_rec_boxt[ii]), 1e-10);
-  }
-  deepmd::malloc_device_memory_sync(boxt_dev, region.boxt, 9);
-  deepmd::malloc_device_memory_sync(rec_boxt_dev, region.rec_boxt, 9);
-  deepmd::malloc_device_memory_sync(ref_rp_dev, ref_rp);
-  deepmd::malloc_device_memory_sync(ref_ri_dev, ref_ri);
-  deepmd::Region<double> region_dev(boxt_dev, rec_boxt_dev);
-  // check volume
-  double vol[1];
-  double* vol_dev = NULL;
-  deepmd::malloc_device_memory(vol_dev, 1);
-  deepmd::volume_gpu(vol_dev, region_dev);
-  deepmd::memcpy_device_to_host(vol_dev, vol, 1);
-  EXPECT_LT(fabs(vol[0] - expected_vol), 1e-10);
-  // check conversion between phys and inter coords.
-  double ri[3];
-  double* ri_dev = NULL;
-  deepmd::malloc_device_memory(ri_dev, 3);
-  deepmd::convert_to_inter_gpu(ri_dev, region_dev, ref_rp_dev);
-  deepmd::memcpy_device_to_host(ri_dev, ri, 3);
-  for (int ii = 0; ii < 3; ++ii) {
-    EXPECT_LT(fabs(ri[ii] - ref_ri[ii]), 1e-10);
-  }
-  double rp2[3];
-  double* rp2_dev = NULL;
-  deepmd::malloc_device_memory(rp2_dev, 3);
-  deepmd::convert_to_phys_gpu(rp2_dev, region_dev, ri_dev);
-  deepmd::memcpy_device_to_host(rp2_dev, rp2, 3);
-  for (int ii = 0; ii < 3; ++ii) {
-    EXPECT_LT(fabs(rp2[ii] - ref_rp[ii]), 1e-10);
-  }
-  double rp[3];
-  double* rp_dev = NULL;
-  deepmd::malloc_device_memory(rp_dev, 3);
-  deepmd::convert_to_phys_gpu(rp_dev, region_dev, ref_ri_dev);
-  deepmd::memcpy_device_to_host(rp_dev, rp, 3);
-  for (int ii = 0; ii < 3; ++ii) {
-    EXPECT_LT(fabs(rp[ii] - ref_rp[ii]), 1e-10);
-  }
-  double ri2[3];
-  double* ri2_dev = NULL;
-  deepmd::malloc_device_memory(ri2_dev, 3);
-  deepmd::convert_to_inter_gpu(ri2_dev, region_dev, rp_dev);
-  deepmd::memcpy_device_to_host(ri2_dev, ri2, 3);
-  for (int ii = 0; ii < 3; ++ii) {
-    EXPECT_LT(fabs(ri2[ii] - ref_ri[ii]), 1e-10);
-  }
-  deepmd::delete_device_memory(boxt_dev);
-  deepmd::delete_device_memory(rec_boxt_dev);
-  deepmd::delete_device_memory(vol_dev);
-  deepmd::delete_device_memory(ref_rp_dev);
-  deepmd::delete_device_memory(ref_ri_dev);
-  deepmd::delete_device_memory(ri_dev);
-  deepmd::delete_device_memory(rp2_dev);
-  deepmd::delete_device_memory(rp_dev);
-  deepmd::delete_device_memory(ri2_dev);
+  deepmd::init_region_cpu(region, ref_boxt.data());
+  DeviceBuffer<double> box(deepmd_test::box_data(region));
+  deepmd::Region<double> device_region(box.data(), box.data() + 9);
+  DeviceBuffer<double> volume(1);
+  deepmd::volume_gpu(volume.data(), device_region);
+  double actual_volume;
+  deepmd::memcpy_device_to_host(volume.data(), &actual_volume, 1);
+  EXPECT_LT(std::abs(actual_volume - expected_vol), 1e-10);
+
+  DeviceBuffer<double> physical(ref_rp), fractional(ref_ri);
+  DeviceBuffer<double> ri(3), rp(3);
+  std::vector<double> result(3);
+  deepmd::convert_to_inter_gpu(ri.data(), device_region, physical.data());
+  deepmd::memcpy_device_to_host(ri.data(), result);
+  deepmd_test::expect_components(result, ref_ri, 1e-10, 3);
+  deepmd::convert_to_phys_gpu(rp.data(), device_region, ri.data());
+  deepmd::memcpy_device_to_host(rp.data(), result);
+  deepmd_test::expect_components(result, ref_rp, 1e-10, 3);
+
+  deepmd::convert_to_phys_gpu(rp.data(), device_region, fractional.data());
+  deepmd::memcpy_device_to_host(rp.data(), result);
+  deepmd_test::expect_components(result, ref_rp, 1e-10, 3);
+  deepmd::convert_to_inter_gpu(ri.data(), device_region, rp.data());
+  deepmd::memcpy_device_to_host(ri.data(), result);
+  deepmd_test::expect_components(result, ref_ri, 1e-10, 3);
 }
-#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
-
-// double square_root (const double xx)
-// {
-//   return sqrt(xx);
-// }
-
-// TEST (SquareRootTest, PositiveNos) {
-//     EXPECT_EQ (18.0, square_root (324.0));
-//     EXPECT_EQ (25.4, square_root (645.16));
-//     EXPECT_EQ (50.332, square_root (2533.310224));
-// }
+#endif

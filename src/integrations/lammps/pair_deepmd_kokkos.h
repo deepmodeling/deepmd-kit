@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// The device pair style is available when the LAMMPS Kokkos package is enabled.
+// All Kokkos aliases require CUDA at runtime. For host evaluation, use
+// deepmd or dpa4spin without a suffix.
 #ifdef PAIR_CLASS
 #ifdef LMP_KOKKOS
 // clang-format off
@@ -17,11 +18,11 @@ PairStyle(deepmd/kk/host,PairDeepMDKokkos<LMPHostType>);
 
 #include <array>
 #include <optional>
-#include <vector>
 
 #include "canonical_slabs_kokkos.h"
 #include "pair_deepmd.h"
 #include "pair_model_kokkos.h"
+#include "parameter_source.h"
 
 namespace LAMMPS_NS {
 
@@ -37,6 +38,7 @@ class PairDeepMDKokkos : public PairModelKokkos<DeviceType, PairDeepMD, false> {
   void settings(int, char**) override;
   void init_style() override;
   void compute(int, int) override;
+  double memory_usage() override;
 
   // CUDA extended lambdas require public enclosing functions.
   int build_edges_device();
@@ -49,8 +51,10 @@ class PairDeepMDKokkos : public PairModelKokkos<DeviceType, PairDeepMD, false> {
     const double* positions = nullptr;
     std::array<double, 9> cell{};
     std::optional<deepmd_compat::InputNlist> comm;
-    std::vector<double> atomic;
+    StepParameters parameters;
   };
+  void prepare_slabs(ModelKokkosStep& frame,
+                     const NeighListKokkos<DeviceType>& list);
   Inputs prepare_inputs(const ModelKokkosStep& frame);
   void evaluate_model(deepmd_compat::DeepPot& model,
                       const ModelKokkosStep& frame,

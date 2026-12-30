@@ -1,33 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Named model presets for the DPA4 family.
-
-A preset names a released model architecture. Writing ``"preset":
-"<family>-<grade>-<version>"`` in the ``model`` section of an input file
-fills in the architecture-defining regions of the model configuration:
-``type``, ``type_map``, ``descriptor``, ``fitting_net`` and optional
-model-level options such as ``bridging_method``. Entries written explicitly
-next to the preset take precedence: ``type``, ``type_map`` and
-``bridging_method`` as a whole, ``descriptor`` and ``fitting_net`` key by key
-within a given component type. Changing the type replaces the component,
-so a cutoff radius or a fitting width can be overridden, and options that are
-not part of an architecture (``use_amp``, ``seed``, charge and spin
-conditioning, ...) are supplied alongside the preset, unless a family or
-version makes one of them part of its architecture.
-
-Preset tables in :mod:`deepmd.config.preset_data` are organised per
-family. Shared descriptor and fitting options are written once, every grade
-lists its scaling knobs, and every version defines its descriptor and fitting
-options and available grades.
-
-In the multi-task layout a preset next to ``model_dict`` is the base of every
-branch and of the ``shared_dict`` entries the branches reference as
-``descriptor`` or ``fitting_net``, so a shared descriptor is written as just
-its run-specific keys.
-
-The model definition is resolved before multi-task sharing, fine-tuning and
-argument checking. On restart, the checkpoint defines the preset defaults
-for each task independently of the installed catalog.
-"""
+"""Expand installed model presets and restore recorded task definitions."""
 
 import logging
 from copy import (
@@ -40,6 +12,7 @@ from typing import (
 from deepmd.components import (
     DESCRIPTOR_TYPE_ALIASES,
     FITTING_TYPE_ALIASES,
+    canonical_descriptor_type,
 )
 from deepmd.config.bridging import (
     BRIDGING_OPTIONS,
@@ -49,6 +22,9 @@ from deepmd.config.model import (
     FITTING_FIELD_ALIASES,
     REPFLOW_FIELD_ALIASES,
     canonical_fields,
+)
+from deepmd.config.multi_task import (
+    split_shared_reference,
 )
 from deepmd.config.preset_data import (
     MODEL_PRESETS,
@@ -62,9 +38,6 @@ __all__ = [
     "get_model_preset",
 ]
 
-# Regions a preset may define. An expanded configuration lists the regions its
-# preset defines first, in this order, followed by the remaining explicit
-# entries in their original order.
 _PRESET_REGIONS = ("type", "type_map", "descriptor", "fitting_net", *BRIDGING_OPTIONS)
 
 # Preset regions whose explicit string value names an entry of ``shared_dict``
@@ -78,27 +51,7 @@ _TYPE_ALIASES = {
 
 
 def get_model_preset(name: str) -> dict[str, Any]:
-    """
-    Return a copy of the model regions defined by a named preset.
-
-    Parameters
-    ----------
-    name : str
-        The preset name, ``<family>-<grade>-<version>``, matched
-        case-insensitively.
-
-    Returns
-    -------
-    dict[str, Any]
-        A deep copy of the preset's ``type`` (when set), ``type_map``,
-        ``descriptor``, ``fitting_net`` and optional model-level options
-        such as ``bridging_method`` (when set).
-
-    Raises
-    ------
-    ValueError
-        If ``name`` is not a string or names no preset.
-    """
+    """Return an independent deep copy of the named preset, ignoring case."""
     return deepcopy(_preset(name))
 
 
@@ -137,28 +90,14 @@ def _hybrid_descriptor(component: Any) -> Any:
     """Resolve the descriptor choice as well as its fields inside a hybrid."""
     if not isinstance(component, dict) or "type" not in component:
         return component
-    tag = component["type"]
-    for name, aliases in DESCRIPTOR_TYPE_ALIASES.items():
-        if tag in aliases:
-            tag = name
-            break
+    tag = canonical_descriptor_type(component["type"])
     return _canonicalize_aliases("descriptor", tag, {**component, "type": tag})
 
 
 def _merge_region(
     region: str, preset_value: Any, explicit: Any, overrides: list[str]
 ) -> Any:
-    """Combine one preset region with its explicit counterpart.
-
-    Components of the same type are merged key by key: explicit keys
-    replace preset keys, other keys supplement the preset, and lists inside
-    are replaced as a whole. Switching component type replaces its entire
-    configuration. ``type``, ``type_map``, ``bridging_method``, and
-    any explicit string reference to ``shared_dict`` for ``type_map``,
-    ``descriptor`` or ``fitting_net`` replace the region entirely. Entries
-    that change a preset value are appended to ``overrides``; a shared-dict
-    reference is wiring, not an override, and is not reported.
-    """
+    """Replace lists as a whole and omit shared references from override logs."""
     if region in ("descriptor", "fitting_net") and isinstance(explicit, dict):
         base = preset_value.get("type")
         selected = explicit.get("type", base)
@@ -182,17 +121,25 @@ def _merge_region(
     return explicit
 
 
-def _log_expansion(name: str, overrides: list[str], scope: str = "") -> None:
+def _log_expansion(
+    name: str, overrides: list[str], scope: str, *, recorded: bool
+) -> None:
+    source = "the checkpoint definition of preset" if recorded else "preset"
     log.info(
-        "Expanded model preset %r%s%s.",
-        name,
+        "%s uses %s %r%s.",
         scope,
-        f" with explicit overrides: {', '.join(overrides)}" if overrides else "",
+        source,
+        name,
+        f" with overrides {', '.join(overrides)}" if overrides else "",
     )
 
 
 def _expand_single(
-    model_config: dict[str, Any], base: dict[str, Any]
+    model_config: dict[str, Any],
+    base: dict[str, Any],
+    *,
+    recorded: bool,
+    task: str | None = None,
 ) -> dict[str, Any]:
     """Apply one task's explicit values to its independent model definition."""
     expanded = deepcopy(base)
@@ -204,7 +151,9 @@ def _expand_single(
         if key in expanded:
             value = _merge_region(key, expanded[key], value, overrides)
         expanded[key] = value
-    _log_expansion(model_config["preset"], overrides)
+    if overrides or task is None:
+        scope = "Model" if task is None else f"Task {task!r}"
+        _log_expansion(model_config["preset"], overrides, scope, recorded=recorded)
     return expanded
 
 
@@ -225,10 +174,8 @@ def _expand_shared_dict(
         for region in ("descriptor", "fitting_net"):
             reference = branch.get(region)
             if isinstance(reference, str):
-                roles.setdefault(reference.partition(":")[0], (task, region))
+                roles.setdefault(split_shared_reference(reference)[0], (task, region))
     expanded: dict[str, Any] = {}
-    overrides: list[str] = []
-    merged: list[str] = []
     for key, entry in shared_dict.items():
         if key in roles and isinstance(entry, dict):
             task, region = roles[key]
@@ -237,59 +184,62 @@ def _expand_shared_dict(
             # effective component in its expanded task instead.
             base = saved.get(key, tasks.get(task, default).get(region))
             if isinstance(base, dict):
+                overrides: list[str] = []
                 entry = _merge_region(region, deepcopy(base), entry, overrides)
-                merged.append(key)
+                if overrides:
+                    _log_expansion(
+                        name,
+                        overrides,
+                        f"Shared entry {key!r}",
+                        recorded=bool(recorded),
+                    )
         expanded[key] = entry
-    if merged:
-        _log_expansion(name, overrides, f" for shared entries {', '.join(merged)}")
     return expanded
 
 
 def expand_model_preset(
     model_config: dict[str, Any], *, recorded: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """
-    Expand the ``preset`` entries of a model configuration.
+    """Expand presets before resolving shared references and training inputs.
 
-    The single-task ``model`` section and every branch of a multi-task
-    ``model_dict`` may carry a ``preset``. In the multi-task layout a
-    ``preset`` next to ``model_dict`` is the default for every branch that
-    has none of its own and the base of the ``shared_dict`` entries that the
-    branches reference as ``descriptor`` or ``fitting_net``; ``type``,
-    ``type_map``, ``descriptor``, ``fitting_net`` and ``bridging_method``
-    written next to ``model_dict`` supply defaults for every branch that
-    expands a preset. The preset supplies ``type``,
-    ``type_map``, ``descriptor``, ``fitting_net`` and optional model-level
-    options such as ``bridging_method``; entries written explicitly take
-    precedence within a given component type. Changing the type replaces the
-    component. The ``preset`` key itself is removed, so the result is a
-    plain model configuration and the function is idempotent. A ``model_dict``
-    or a branch that is not a mapping is left to the argument check.
+    A preset supplies the model type, type map, descriptor, fitting network
+    and any architecture-specific options. Explicit values replace defaults.
+    For a descriptor or fitting of the same type, only the supplied fields
+    are replaced, including whole lists. Changing type replaces the component.
+
+    In multi-task inputs, a preset next to ``model_dict`` supplies the base
+    for branches without their own preset and for shared descriptor and
+    fitting declarations. A branch value replaces the corresponding
+    model-wide override before expansion.
 
     Parameters
     ----------
-    model_config : dict[str, Any]
-        The ``model`` section of an input file. It is not modified; the
-        explicit values it holds are reused in the result rather than copied.
-    recorded : dict[str, Any], optional
-        Resolved model definition saved by a training checkpoint. Each task
-        referring to a preset inherits its own saved values on restart.
+    model_config
+        The model section. Explicit values may be reused in the result.
+    recorded
+        On restart, each task uses its recorded definition instead of
+        looking up the preset in the installed catalog.
 
     Returns
     -------
     dict[str, Any]
-        The expanded model configuration, or ``model_config`` itself when it
-        carries no preset.
+        A model definition without preset keys, or the original object if
+        no preset applies. The input is unchanged.
 
     Raises
     ------
     ValueError
-        If a preset name is not a string or is unknown.
+        If a catalog lookup requires an invalid name or a task has no
+        corresponding recorded definition.
     """
     if "model_dict" not in model_config:
         if "preset" not in model_config:
             return model_config
-        return _expand_single(model_config, recorded or _preset(model_config["preset"]))
+        return _expand_single(
+            model_config,
+            recorded or _preset(model_config["preset"]),
+            recorded=bool(recorded),
+        )
     branches = model_config["model_dict"]
     has_default = "preset" in model_config
     if not isinstance(branches, dict) or (
@@ -338,6 +288,7 @@ def expand_model_preset(
             default,
             recorded,
         )
+    presets: dict[str, list[str]] = {}
     for task, branch in merged_branches.items():
         if not isinstance(branch, dict) or "preset" not in branch:
             continue
@@ -349,6 +300,12 @@ def expand_model_preset(
             base = default
         else:
             base = _preset(branch["preset"])
-        merged_branches[task] = _expand_single(branch, base)
+        presets.setdefault(branch["preset"], []).append(task)
+        merged_branches[task] = _expand_single(
+            branch, base, task=task, recorded=bool(recorded)
+        )
+    for name, tasks in presets.items():
+        source = "checkpoint" if recorded else "catalog"
+        log.info("Expanded %s preset %r for tasks %s.", source, name, tasks)
     expanded["model_dict"] = merged_branches
     return expanded

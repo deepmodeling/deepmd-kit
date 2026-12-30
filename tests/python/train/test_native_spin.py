@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Native-spin data requirements and magnetic-force supervision."""
+
+import copy
+from contextlib import (
+    closing,
+)
+from pathlib import (
+    Path,
+)
+
+import pytest
+import torch
+
+from deepmd.config.branches import (
+    DEFAULT_TASK_KEY,
+)
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.config.input import (
+    normalize,
+)
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.execution.bindings.models import (
+    NativeSpinEnergyModel,
+)
+from deepmd.train.workflow import (
+    get_trainer,
+)
+
+from ...cases.models.native_spin import (
+    NATIVE_SPIN_CONFIG,
+)
+from ...cases.training.config import (
+    native_spin_training_config,
+)
+
+
+@pytest.mark.parametrize("allow_missing", [True, False])
+def test_spin_data_requirement(allow_missing: bool) -> None:
+    """Index and symbol selections reach both the descriptor and the input reader."""
+    from deepmd.train.tasks import (
+        get_additional_data_requirement,
+    )
+
+    config = copy.deepcopy(NATIVE_SPIN_CONFIG)
+    config["spin"]["use_spin"] = [0] if allow_missing else ["Ni"]
+    if allow_missing:
+        config["spin"]["allow_missing_label"] = True
+    model = get_model(config)
+    assert model.spin.use_spin.tolist() == [True, False]
+    assert list(model.atomic_model.descriptor.use_spin) == [True, False]
+    reqs = get_additional_data_requirement(model, config)
+    spin_req = next(rr for rr in reqs if rr.key == "spin")
+    assert spin_req.must is not allow_missing
+    assert spin_req.default == 0.0
+    assert spin_req.source_policy == ("default" if allow_missing else "tracked")
+
+
+@pytest.mark.parametrize(
+    ("conditioned", "magnetic_only"), [(False, False), (True, False), (False, True)]
+)
+def test_magnetic_force_training(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    conditioned: bool,
+    magnetic_only: bool,
+) -> None:
+    """Magnetic-force supervision alone must update spin-embedding weights."""
+    monkeypatch.chdir(tmp_path)
+    config = native_spin_training_config()
+    if conditioned:
+        config["model"]["descriptor"].update(
+            add_chg_spin_ebd=True, default_chg_spin=[0.0, 2.0]
+        )
+    if magnetic_only:
+        config["loss"].update(
+            start_pref_e=0.0,
+            limit_pref_e=0.0,
+            start_pref_fr=0.0,
+            limit_pref_fr=0.0,
+            start_pref_fm=1.0,
+            limit_pref_fm=1.0,
+        )
+    config = normalize(update_deepmd_input(config, warning=False))
+    with closing(get_trainer(config)) as trainer:
+        task = trainer.tasks[DEFAULT_TASK_KEY]
+        model = task.model
+        assert isinstance(model, NativeSpinEnergyModel)
+        assert model.has_chg_spin_ebd() is conditioned
+        weights = {
+            p: p.detach().clone()
+            for name, p in model.named_parameters()
+            if "spin_embedding" in name
+        }
+        for step in range(2):
+            result = trainer.train_step(task, step)
+            assert result.step_applied
+            metrics = result.display_metrics()
+            for key in ("rmse", "rmse_fm"):
+                assert torch.isfinite(metrics[key]) and metrics[key] > 0
+            if magnetic_only:
+                assert "rmse_e" not in metrics and "rmse_fr" not in metrics
+        assert any(p.grad is not None and p.grad.count_nonzero() for p in weights)
+        assert any(not torch.equal(p, initial) for p, initial in weights.items())

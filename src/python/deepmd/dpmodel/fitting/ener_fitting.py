@@ -19,11 +19,11 @@ if TYPE_CHECKING:
 
 @InvarFitting.register("ener")
 class EnergyFittingNet(InvarFitting):
-    # Compose rather than replace the base documentation so AutoAPI/numpydoc
-    # retains the fitting equations and complete Parameters section.
-    __doc__ = r"""Fit scalar atomic energies :math:`E_i=F_\theta(\mathcal D_i)`.
+    r"""Fit scalar atomic energies :math:`E_i=F_\theta(\mathcal D_i)`.
 
-        """ + (InvarFitting.__doc__ or "")
+    :class:`InvarFitting` describes the network, conditioning inputs and
+    isolated-atom references.
+    """
 
     def __init__(
         self,
@@ -36,7 +36,7 @@ class EnergyFittingNet(InvarFitting):
         dim_case_embd: int = 0,
         rcond: float | None = None,
         tot_ener_zero: bool = False,
-        trainable: list[bool] | None = None,
+        trainable: bool | list[bool] | None = None,
         atom_ener: list[float | None] | None = None,
         vacuum_ref: bool = False,
         activation_function: str = "tanh",
@@ -50,6 +50,8 @@ class EnergyFittingNet(InvarFitting):
         seed: int | list[int] | None = None,
         default_fparam: list | None = None,
         moe: dict[str, Any] | None = None,
+        *,
+        network_records: dict | None = None,
     ) -> None:
         super().__init__(
             var_name="energy",
@@ -76,6 +78,7 @@ class EnergyFittingNet(InvarFitting):
             type_map=type_map,
             seed=seed,
             default_fparam=default_fparam,
+            network_records=network_records,
             moe=moe,
         )
 

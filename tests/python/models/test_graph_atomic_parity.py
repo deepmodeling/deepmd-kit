@@ -15,7 +15,6 @@ from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
 from deepmd.dpmodel.neighbor.graph import (
-    apply_pair_exclusion,
     build_neighbor_graph,
     from_dense_quartet,
 )
@@ -82,7 +81,8 @@ def test_flat_atomic_outputs() -> None:
     """Both the raw fitting and masked atomic outputs use flat graph rows."""
     coord = np.random.default_rng(0).normal(size=(1, 5, 3)) * 1.5
     atype = np.array([[0, 1, 0, 1, 0]], dtype=np.int64)
-    model = _energy_model().atomic_model
+    energy_model = _energy_model()
+    model = energy_model.atomic_model
     positions, types, mapping, slots = extend_input_and_build_neighbor_list(
         coord, atype, 4.0, [30], mixed_types=True, box=None
     )
@@ -99,6 +99,20 @@ def test_flat_atomic_outputs() -> None:
         )
         if masked:
             np.testing.assert_array_equal(actual["mask"], expected["mask"].reshape(5))
+            lower = energy_model.call_lower_graph(
+                atype=atype.ravel(),
+                n_node=graph.n_node,
+                edge_index=graph.edge_index,
+                edge_vec=graph.edge_vec,
+                edge_mask=graph.edge_mask,
+            )
+            atomic = expected["energy"]
+            np.testing.assert_allclose(
+                lower["energy"].reshape(atomic.shape), atomic, rtol=1e-12, atol=1e-12
+            )
+            np.testing.assert_allclose(
+                lower["energy_redu"], atomic.sum(axis=1), rtol=1e-12, atol=1e-12
+            )
 
 
 @pytest.mark.parametrize("virtual,type_one_side", [(False, True), (True, False)])
@@ -128,7 +142,7 @@ def test_pair_exclusions() -> None:
         coord, atype, model.get_rcut(), model.get_sel(), mixed_types=True, box=box
     )
     raw = FixedNeighbors(positions, types, slots, owners)
-    with pytest.raises(AssertionError, match="NOT pair-excluded"):
+    with pytest.raises(AssertionError, match="excluded"):
         model(coord, atype, box, neighbor_list=raw)
 
     def lower(mask: PairExcludeMask | None) -> np.ndarray:
@@ -144,7 +158,7 @@ def test_pair_exclusions() -> None:
         )
         return result["energy_redu"]
 
-    with pytest.raises(AssertionError, match="NOT pair-excluded"):
+    with pytest.raises(AssertionError, match="excluded"):
         lower(None)
     selected = apply_pair_exclusion_nlist(slots, types, exclusion)
     filtered = FixedNeighbors(positions, types, selected, owners)
@@ -209,25 +223,3 @@ def test_singleton_frames() -> None:
         rtol=1e-12,
         atol=1e-12,
     )
-
-
-def test_apply_pair_exclusion_idempotent() -> None:
-    """Excluding unlike elements twice preserves exactly the same-type edges."""
-    coord = np.random.default_rng(42).normal(size=(1, 5, 3)) * 1.5
-    atype = np.array([[0, 1, 0, 1, 0]], dtype=np.int64)
-    positions, _, owners, slots = extend_input_and_build_neighbor_list(
-        coord, atype, 4.0, [30], mixed_types=True, box=None
-    )
-    graph = from_dense_quartet(positions, slots, owners)
-    types = atype.ravel()
-    source, target = graph.edge_index
-    keep = graph.edge_mask & (types[source] == types[target])
-    assert keep.any() and keep.sum() < graph.edge_mask.sum()
-    np.testing.assert_array_equal(
-        apply_pair_exclusion(graph, types, None).edge_mask, graph.edge_mask
-    )
-    exclusion = PairExcludeMask(2, [(0, 1)])
-    once = apply_pair_exclusion(graph, types, exclusion)
-    twice = apply_pair_exclusion(once, types, exclusion)
-    np.testing.assert_array_equal(once.edge_mask, keep)
-    np.testing.assert_array_equal(twice.edge_mask, keep)

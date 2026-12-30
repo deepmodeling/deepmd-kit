@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../ops/torch/graph/cpu/group.h"
 #include "common.h"
 #include "errors.h"
 #include "graph/tensors.h"
@@ -19,7 +20,7 @@
 namespace deepmd {
 
 /**
- * @brief Destination-grouped skin topology, cached across neighbor rebuilds.
+ * @brief Cache destination-grouped topology until the next list rebuild.
  *
  * A molecular-dynamics host rebuilds its neighbor list every few tens of
  * steps and reuses it in between, so the topology is cached while the geometry
@@ -45,112 +46,37 @@ struct SkinTopology {
   /// Number of nodes the row pointers span.
   std::int64_t node_count = 0;
 
-  /// Return whether a topology has been built.
+  /// Return true if no topology has been built.
   bool empty() const { return row_ptr.empty(); }
 };
 
-/**
- * @brief Build the cached skin topology from a host neighbor list.
- *
- * The optional ``row_centers`` maps compacted rows to their original centers.
- * Neighbors outside the extended set are discarded. ``fold_to_local`` selects
- * between folding ghost sources onto their owners (single rank) and
- * indexing the extended atoms directly (multi-rank, where ghost features are
- * exchanged instead).
- *
- * @param nlist Neighbor-list rows holding extended indices.
- * @param mapping Extended-to-local owner map, length ``nall``.
- * @param nloc Number of local atoms.
- * @param nall Number of extended atoms.
- * @param node_count Size of the graph's node axis.
- * @param row_centers Center atom of each row, or null when row i centers on i.
- * @param fold_to_local Whether ghost sources fold onto their local owners.
- *
- * @return The destination-grouped skin topology.
- */
+// ExternalFrame and StandaloneFrame supply compact rows in center order.
+// Sources always index extended coordinates. A folded graph reads their
+// features from the local owner instead of an independent ghost node.
 inline SkinTopology buildSkinTopology(
     const std::vector<std::vector<int>>& nlist,
     const std::vector<std::int64_t>& mapping,
-    const int nloc,
-    const int nall,
-    const std::int64_t node_count,
-    const std::vector<int>* row_centers,
-    const bool fold_to_local) {
-  if (fold_to_local && mapping.size() < static_cast<size_t>(nall)) {
-    throw deepmd::deepmd_exception(
-        "folding ghost neighbours onto their local owners needs an owner for "
-        "each of the " +
-        std::to_string(nall) + " extended atoms, but the mapping holds " +
-        std::to_string(mapping.size()) +
-        "; under LAMMPS this is what 'atom_modify map yes' supplies");
-  }
-  const std::int64_t row_count = static_cast<std::int64_t>(nlist.size());
-
-  // === Step 1. Count the neighbours each node contributes ===
-  // A row centers on one node, and no node owns two rows, so counting by
-  // center and filling by center are both race-free over rows.
+    int nloc,
+    int nall,
+    bool fold_to_local) {
   SkinTopology topology;
-  topology.node_count = node_count;
-  topology.row_ptr.assign(node_count + 1, 0);
-  std::vector<std::int64_t> center_of_row(row_count, -1);
-  for (std::int64_t row = 0; row < row_count; ++row) {
-    if (row_centers != nullptr &&
-        static_cast<size_t>(row) >= row_centers->size()) {
-      continue;
-    }
-    const std::int64_t center =
-        row_centers == nullptr ? row : (*row_centers)[static_cast<size_t>(row)];
-    if (center < 0 || center >= nloc || center >= nall ||
-        center >= node_count) {
-      continue;
-    }
-    center_of_row[row] = center;
-    std::int64_t kept = 0;
-    for (const int neighbor : nlist[static_cast<size_t>(row)]) {
-      if (neighbor >= 0 && neighbor < nall) {
-        ++kept;
-      }
-    }
-    topology.row_ptr[center + 1] = kept;
+  topology.node_count = fold_to_local ? nloc : nall;
+  topology.row_ptr.resize(topology.node_count + 1);
+  const auto rows = std::min<std::size_t>(nlist.size(), nloc);
+  for (std::size_t i = 0; i < rows; ++i) {
+    topology.row_ptr[i + 1] = topology.row_ptr[i] + nlist[i].size();
   }
-  for (std::int64_t node = 0; node < node_count; ++node) {
-    topology.row_ptr[node + 1] += topology.row_ptr[node];
-  }
-
-  // === Step 2. Fill the source arrays into each node's range ===
-  const std::int64_t edge_count = topology.row_ptr[node_count];
-  topology.source_ext.resize(edge_count);
-  topology.source_node.resize(edge_count);
-  at::parallel_for(0, row_count, 1, [&](std::int64_t begin, std::int64_t end) {
-    for (std::int64_t row = begin; row < end; ++row) {
-      const std::int64_t center = center_of_row[row];
-      if (center < 0) {
-        continue;
-      }
-      std::int64_t cursor = topology.row_ptr[center];
-      for (const int neighbor : nlist[static_cast<size_t>(row)]) {
-        if (neighbor < 0 || neighbor >= nall) {
-          continue;
-        }
-        std::int64_t source = neighbor;
-        if (fold_to_local) {
-          source = mapping[static_cast<size_t>(neighbor)];
-          // Folding is single-domain, where every extended atom has an owner
-          // among the local ones. An owner outside that range marks a mapping
-          // that was never filled, not a neighbour to skip: skipping would
-          // discard the whole halo and leave a quietly incomplete graph.
-          if (source < 0 || source >= nloc) {
-            throw deepmd::deepmd_exception(
-                "extended atom " + std::to_string(neighbor) + " of " +
-                std::to_string(nall) + " maps to owner " +
-                std::to_string(source) + ", which is not one of the " +
-                std::to_string(nloc) +
-                " local atoms; under LAMMPS an owner for every extended atom "
-                "is what 'atom_modify map yes' supplies");
-          }
-        }
-        topology.source_ext[cursor] = static_cast<std::int32_t>(neighbor);
-        topology.source_node[cursor] = static_cast<std::int32_t>(source);
+  const auto edges = topology.row_ptr[rows];
+  std::fill(topology.row_ptr.begin() + rows + 1, topology.row_ptr.end(), edges);
+  topology.source_ext.resize(edges);
+  topology.source_node.resize(edges);
+  at::parallel_for(0, rows, 1, [&](std::int64_t begin, std::int64_t end) {
+    for (std::int64_t i = begin; i < end; ++i) {
+      auto cursor = topology.row_ptr[i];
+      for (int neighbor : nlist[i]) {
+        topology.source_ext[cursor] = neighbor;
+        topology.source_node[cursor] =
+            fold_to_local ? static_cast<int>(mapping[neighbor]) : neighbor;
         ++cursor;
       }
     }
@@ -160,6 +86,8 @@ inline SkinTopology buildSkinTopology(
 
 /// Upload only the cached topology. The destination of each skin edge is
 /// implicit in the host rows and expands once on the model device.
+/// On CPU the extended source indices borrow topology.source_ext. Keep
+/// the topology alive until those indices are copied or consumed.
 inline std::pair<torch::Tensor, torch::Tensor> uploadSkinTopology(
     SkinTopology& topology, const torch::Device& device) {
   const auto edges = static_cast<std::int64_t>(topology.source_ext.size());
@@ -179,8 +107,7 @@ inline std::pair<torch::Tensor, torch::Tensor> uploadSkinTopology(
   return {torch::stack({src, dst}), ext};
 }
 
-// Both the host assembler and a device producer can supply a sorted,
-// destination-major prefix. The registered implementation groups sources.
+// A destination-major edge list supplied without offsets needs both CSR views.
 inline auto graphCSR(const at::Tensor& index,
                      std::int64_t nodes,
                      std::int64_t edges) {
@@ -254,7 +181,7 @@ inline CanonicalGraphTensorPack assembleCanonicalGraph(
 
 namespace detail {
 
-/// Return whether an edge survives the cutoff and the type exclusion.
+/// Test the geometric bounds in double precision, including the cutoff.
 template <typename VALUETYPE>
 inline bool edge_survives(const VALUETYPE* coord,
                           const std::int64_t source_ext,
@@ -270,7 +197,7 @@ inline bool edge_survives(const VALUETYPE* coord,
   dz = static_cast<double>(coord[source_ext * 3 + 2]) -
        static_cast<double>(coord[center_ext * 3 + 2]);
   const double rr = dx * dx + dy * dy + dz * dz;
-  return rr > 1e-10 && rr <= rcut_squared;
+  return source_ext != center_ext && rr <= rcut_squared;
 }
 
 /// Return whether a type pair is kept, given a flat keep table or none.
@@ -313,7 +240,9 @@ inline bool pair_kept(const int* keep_table,
  * @param with_source_csr Whether the source-major permutation is needed.
  * @param device Target device for the returned tensors.
  *
- * @return The graph pack, with an identity destination permutation.
+ * @return An empty destination_order denotes identity because the edges
+ *   are grouped by destination. Without source CSR, the source fields
+ *   are placeholders and cannot be used for source reductions.
  */
 template <typename VALUETYPE>
 inline GraphTensorPack assembleGraph(const SkinTopology& topology,
@@ -331,6 +260,14 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
   const std::int32_t* source_node = topology.source_node.data();
   const std::int64_t* skin_row_ptr = topology.row_ptr.data();
 
+  const auto keep_edge = [&](std::int64_t edge, std::int64_t node, double& dx,
+                             double& dy, double& dz) {
+    return detail::edge_survives(coord, source_ext[edge], node, rcut_squared,
+                                 dx, dy, dz) &&
+           detail::pair_kept(keep_table, atype, source_node[edge], node,
+                             ntypes);
+  };
+
   // === Step 1. Count the survivors of each node ===
   const auto index_options = torch::TensorOptions().dtype(torch::kInt64);
   auto offsets = torch::empty({node_count + 1}, index_options);
@@ -343,10 +280,7 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
       double dz = 0;
       for (std::int64_t edge = skin_row_ptr[node];
            edge < skin_row_ptr[node + 1]; ++edge) {
-        if (detail::edge_survives(coord, source_ext[edge], node, rcut_squared,
-                                  dx, dy, dz) &&
-            detail::pair_kept(keep_table, atype, source_node[edge], node,
-                              ntypes)) {
+        if (keep_edge(edge, node, dx, dy, dz)) {
           ++kept;
         }
       }
@@ -381,10 +315,7 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
       double dz = 0;
       for (std::int64_t edge = skin_row_ptr[node];
            edge < skin_row_ptr[node + 1]; ++edge) {
-        if (!detail::edge_survives(coord, source_ext[edge], node, rcut_squared,
-                                   dx, dy, dz) ||
-            !detail::pair_kept(keep_table, atype, source_node[edge], node,
-                               ntypes)) {
+        if (!keep_edge(edge, node, dx, dy, dz)) {
           continue;
         }
         source_out[cursor] = source_node[edge];
@@ -419,18 +350,11 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
   pack.edge_index = edge_index.to(device);
   pack.edge_vec = edge_vec.to(device);
   pack.edge_mask = edge_mask.to(device);
-  // Destination grouping is structural here, so the permutation is the
-  // identity and is left empty: the consumers read the rows directly, and
-  // materializing it would cost eight bytes per edge -- 157 MB on a
-  // 125,000-atom system -- of pure redundancy, allocated and filled every step.
   pack.destination_order = torch::empty({0}, index_options.device(device));
   pack.destination_row_ptr = offsets.to(device);
   if (with_source_csr) {
-    // The operator library owns the source view: its grouping is the same
-    // threaded counting sort the Python graph builders use, and the payload
-    // already satisfies its destination-major precondition.
-    std::tie(std::ignore, std::ignore, pack.source_order, pack.source_row_ptr) =
-        graphCSR(edge_index, node_count, real_edges);
+    std::tie(pack.source_order, pack.source_row_ptr) =
+        build_source_csr(edge_index, node_count, real_edges);
     pack.source_order = pack.source_order.to(device);
     pack.source_row_ptr = pack.source_row_ptr.to(device);
   } else {

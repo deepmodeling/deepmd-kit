@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Testing of atomic tensor models, such as dipole and polarizability."""
 
-from collections.abc import (
-    Iterator,
+from __future__ import (
+    annotations,
 )
+
 from dataclasses import (
     dataclass,
 )
@@ -11,19 +12,30 @@ from itertools import (
     groupby,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
     ClassVar,
 )
 
 import numpy as np
 
-from deepmd.data.array.reader import (
-    DeepmdData,
+from deepmd.data.fields import (
+    DataRequirementItem,
 )
 from deepmd.evaluation.dataset import (
+    REFERENCE_UNITS,
     ChunkContext,
     ModelTester,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
+    from deepmd.data.sources import (
+        TestSystem,
+    )
 
 
 @dataclass(kw_only=True)
@@ -39,41 +51,48 @@ class TensorTester(ModelTester):
     label: str
     output: str
     ndof: int
+    available_outputs: frozenset[str]
     components: ClassVar[tuple[str, ...]]
-    report_footer = "The unit of error is the same as the unit of provided label."
+    report_footer = REFERENCE_UNITS
     per_system_only = ("rmse_sqrtn", "rmse_n")
     selected_types: list[int] | None = None
 
-    def add_data_requirements(self, data: DeepmdData) -> None:
-        """Declare the label a tensor test consumes."""
-        super().add_data_requirements(data)
-        data.add(
-            self.label,
-            self.ndof,
-            atomic=self.atomic,
-            must=True,
-            high_prec=False,
-            type_sel=self.selected_types if self.atomic else None,
-            output_natoms_for_type_sel=True,
-        )
+    def label_requirements(self) -> list[DataRequirementItem]:
+        return [
+            DataRequirementItem(
+                self.label,
+                self.ndof,
+                atomic=self.atomic,
+                must=True,
+                type_sel=self.selected_types if self.atomic else None,
+                output_natoms_for_type_sel=True,
+            )
+        ]
 
     def evaluate_chunk(
         self,
-        data: DeepmdData,
+        data: TestSystem,
         test_data: dict[str, Any],
         context: ChunkContext,
     ) -> dict[str, tuple[float, float]]:
         """Evaluate one chunk of a tensor test."""
         types = test_data["type"]
         mask = types >= 0
+        outputs = None
         if self.selected_types is not None:
             mask &= np.isin(types, self.selected_types)
+        elif "mask" in self.available_outputs:
+            # Both unrestricted and fully excluded heads can report an empty
+            # type list. Only the site mask distinguishes them for zero tensors.
+            outputs = self.predict_batch(data, test_data, output=(self.output, "mask"))
+            mask &= outputs["mask"].reshape(types.shape) != 0
         counts = mask.sum(axis=1)
         populated = counts > 0
         if self.atomic and not populated.any():
             return {}
 
-        outputs = self.predict(data, test_data, atomic=self.atomic, output=self.output)
+        if outputs is None:
+            outputs = self.predict_batch(data, test_data, output=self.output)
         prediction = outputs[self.output]
         if self.atomic:
             shape = (*types.shape, self.ndof)
@@ -96,9 +115,9 @@ class TensorTester(ModelTester):
             if self.atomic:
                 counts = counts[populated]
             context.write_detail(
-                context.group_path(".out"),
+                context.path(".out"),
                 self._detail_blocks(reference, prediction, counts),
-                header=self._detail_header(int(counts[0])),
+                header=self._detail_header(None if data.mixed_type else int(counts[0])),
             )
 
         return errors
@@ -122,20 +141,19 @@ class TensorTester(ModelTester):
             )
             start = stop
 
-    def _detail_header(self, sel_natoms: int) -> str:
-        """Return the detail-file header for the layout in use."""
-        if not self.atomic:
-            return " ".join(
-                [f"data_{name}" for name in self.components]
-                + [f"pred_{name}" for name in self.components]
+    def _detail_header(self, count: int | None) -> str:
+        """Use numbered atom columns only for a fixed selection."""
+        if count is None and self.atomic:
+            return (
+                "Each row lists all selected reference tensors, then predictions "
+                f"in the same atom order. Components are {', '.join(self.components)}."
             )
+        indices = range(1, count + 1) if count is not None and self.atomic else ("",)
         return " ".join(
-            [
-                f"{prefix}_{name}{number}"
-                for prefix in ("data", "pred")
-                for number in range(1, sel_natoms + 1)
-                for name in self.components
-            ]
+            f"{prefix}_{component}{index}"
+            for prefix in ("data", "pred")
+            for index in indices
+            for component in self.components
         )
 
 
@@ -144,9 +162,9 @@ class DipoleTester(TensorTester):
 
     components = ("x", "y", "z")
     report = (
-        ("rmse", "Dipole  RMSE       : {}"),
-        ("rmse_sqrtn", "Dipole  RMSE/sqrtN : {}"),
-        ("rmse_n", "Dipole  RMSE/N     : {}"),
+        ("rmse", "Dipole  RMSE", None),
+        ("rmse_sqrtn", "Dipole  RMSE/sqrtN", None),
+        ("rmse_n", "Dipole  RMSE/N", None),
     )
 
 
@@ -155,7 +173,7 @@ class PolarTester(TensorTester):
 
     components = ("pxx", "pxy", "pxz", "pyx", "pyy", "pyz", "pzx", "pzy", "pzz")
     report = (
-        ("rmse", "Polarizability  RMSE       : {}"),
-        ("rmse_sqrtn", "Polarizability  RMSE/sqrtN : {}"),
-        ("rmse_n", "Polarizability  RMSE/N     : {}"),
+        ("rmse", "Polarizability  RMSE", None),
+        ("rmse_sqrtn", "Polarizability  RMSE/sqrtN", None),
+        ("rmse_n", "Polarizability  RMSE/N", None),
     )

@@ -16,6 +16,7 @@ from functools import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    Self,
 )
 
 import numpy as np
@@ -26,25 +27,24 @@ from deepmd.dpmodel.output_def import (
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
-from deepmd.infer.graph.frames import (
-    count_atoms_frames,
+from deepmd.infer.frames import (
+    InputVersions,
     standard_grid,
     standardize_fparam_aparam,
+    standardize_geometry,
+    standardize_spin,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
-    )
-
-    from typing_extensions import (
-        Self,
+        Iterable,
     )
 
     from deepmd.dpmodel.output_def import (
         ModelOutputDef,
     )
-    from deepmd.execution.runtime.budget import (
+    from deepmd.evaluation.budget import (
         AutoBatchSize,
     )
 
@@ -94,6 +94,11 @@ class ModelInfo:
         """Whether the model supplies a default charge state."""
         return self.metadata["default_chg_spin"] is not None
 
+    @property
+    def requires_uniform_charge_spin(self) -> bool:
+        """Whether the evaluation program uses one electronic state per call."""
+        return "charge_state_constants" in self.metadata
+
     def get_dim_chg_spin(self) -> int:
         """Return the condition width, zero for absent or pre-folded states."""
         return int(self.metadata["dim_chg_spin"])
@@ -138,6 +143,16 @@ class ModelInfo:
             )
         return bool(self.metadata["intensive"])
 
+    @property
+    def has_spin(self) -> bool:
+        """Whether the model requires a spin vector for each atom."""
+        return bool(self.metadata["is_spin"])
+
+    @property
+    def use_spin(self) -> list[bool]:
+        """Return per-type spin flags, or an empty list for a nonmagnetic model."""
+        return list(self.metadata.get("use_spin", ()))
+
     def get_ntypes_spin(self) -> int:
         """Spin vectors belong to atoms and require no separate input types."""
         return 0
@@ -149,14 +164,18 @@ class ModelEvaluator(ModelInfo, ABC):
     model_path: str | None
     auto_batch_size: AutoBatchSize | None
 
-    def _bind_interface(self) -> None:
+    head: str | None
+
+    def _bind_interface(self, params: dict[str, Any], *, hessian: bool = False) -> None:
         """Prepare the selected head's public fields and common frame requests."""
-        self._is_spin = bool(self.metadata["is_spin"])
-        self._has_hessian = any(
-            field.r_hessian for field in self.output_def.def_outp.get_data().values()
-        )
+        task = params.get("task")
+        self.head = task if isinstance(task, str) and task else None
         self.graph_outputs = self.output_def.translated(
-            self.output_kind, hessian=self.get_supports_hessian()
+            self.output_kind, hessian=hessian
+        )
+        self._available_outputs = self._supported_outputs()
+        self._has_hessian = self.get_supports_hessian() and any(
+            field.r_hessian for field in self.output_def.def_outp.values()
         )
         self._atomic_keys = tuple(
             key
@@ -164,16 +183,95 @@ class ModelEvaluator(ModelInfo, ABC):
             if self._has_hessian
             or field.category != OutputVariableCategory.DERV_R_DERV_R
         )
-        self._frame_keys = tuple(
+        self._default_keys = tuple(
             key
             for key in self._atomic_keys
             if self.graph_outputs[key].is_frame_output()
         )
-        self._without_virial = tuple(
+        self._default_keys_without_virial = tuple(
             key
-            for key in self._frame_keys
+            for key in self._default_keys
             if self.graph_outputs[key].category != OutputVariableCategory.DERV_C_REDU
         )
+
+    @property
+    def available_outputs(self) -> frozenset[str]:
+        """Public output names that this session actually computes."""
+        return self._available_outputs
+
+    def _supported_outputs(self) -> frozenset[str]:
+        """Resolve the subset of public fields backed by this session."""
+        exported = self.metadata.get("output_keys")
+        keys = (
+            set(self.graph_outputs).intersection(exported)
+            if exported is not None
+            else set(self.graph_outputs)
+        )
+        if not self.metadata.get("do_atomic_virial", True):
+            keys = {
+                key
+                for key in keys
+                if self.graph_outputs[key].category != OutputVariableCategory.DERV_C
+            }
+        return frozenset(keys)
+
+    def _requests_atomic_virial(self, keys: tuple[str, ...]) -> bool:
+        """Whether a requested field resolves the cell derivative by atom."""
+        return any(
+            self.graph_outputs[key].category == OutputVariableCategory.DERV_C
+            for key in keys
+        )
+
+    def _check_schema_names(self, names: tuple[str, ...]) -> None:
+        """Verify that every requested name belongs to this head's public schema."""
+        if self.output_kind == "ener" and "hessian" in names:
+            self._check_hessian()
+        unknown = [key for key in names if key not in self.graph_outputs]
+        if unknown:
+            raise ValueError(
+                f"Unknown outputs {unknown} for {self.output_kind}. "
+                f"Available outputs are {tuple(self.graph_outputs)}."
+            )
+
+    def _unavailable_outputs_error(
+        self, missing: tuple[str, ...]
+    ) -> NotImplementedError:
+        """Describe why requested outputs are unavailable in this session."""
+        if (
+            not self.metadata.get("do_atomic_virial", True)
+            and self._requests_atomic_virial(missing)
+            and all(
+                self.graph_outputs[key].category == OutputVariableCategory.DERV_C
+                for key in missing
+            )
+        ):
+            return NotImplementedError(
+                "This program was exported without atomic virials. "
+                "Use a checkpoint or export a program with atomic virials."
+            )
+        names = ", ".join(missing)
+        available = ", ".join(
+            key for key in self.graph_outputs if key in self._available_outputs
+        )
+        return NotImplementedError(
+            f"This model session does not provide {names}. "
+            f"Available outputs are ({available}). "
+            "Use a checkpoint or exported program with the required outputs."
+        )
+
+    def _validate_request(self, keys: tuple[str, ...], *, explicit: bool) -> None:
+        """Validate the expanded outputs of one request against capabilities."""
+        if not self._available_outputs.issuperset(keys):
+            missing = tuple(
+                dict.fromkeys(key for key in keys if key not in self._available_outputs)
+            )
+            raise self._unavailable_outputs_error(missing)
+
+    def require_outputs(self, outputs: str | Iterable[str]) -> None:
+        """Check the requested names against the selected head and loaded program."""
+        names = (outputs,) if isinstance(outputs, str) else tuple(outputs)
+        self._check_schema_names(names)
+        self._validate_request(names, explicit=True)
 
     def _request_keys(
         self,
@@ -191,34 +289,24 @@ class ModelEvaluator(ModelInfo, ABC):
             names = (output,) if isinstance(output, str) else tuple(output)
             if not names:
                 raise ValueError("Select at least one model output.")
-            if self.output_kind == "ener" and "hessian" in names:
-                self._check_hessian()
-            unknown = [key for key in names if key not in self.graph_outputs]
-            if unknown:
-                raise ValueError(
-                    f"Unknown outputs {unknown} for {self.output_kind}. "
-                    f"Available outputs are {tuple(self.graph_outputs)}."
-                )
-            if not self.metadata.get("do_atomic_virial", True) and any(
-                self.graph_outputs[name].category == OutputVariableCategory.DERV_C
-                for name in names
-            ):
-                raise NotImplementedError(
-                    "This program was exported without atomic virials. "
-                    "Use a checkpoint or export a program with atomic virials."
-                )
-            if len(names) == 1:
-                return names
+            self._check_schema_names(names)
             # Equivalent requests share one graph and replay layout.
-            return tuple(key for key in self.graph_outputs if key in names)
-        keys = (
-            self._atomic_keys
-            if atomic
-            else (self._frame_keys if request_virial else self._without_virial)
-        )
-        if hessian and not self.get_has_hessian():
-            self._check_hessian()
-            return (*keys, "hessian")
+            keys = (
+                names
+                if len(names) == 1
+                else tuple(key for key in self.graph_outputs if key in names)
+            )
+        else:
+            if atomic:
+                keys = self._atomic_keys
+            elif request_virial:
+                keys = self._default_keys
+            else:
+                keys = self._default_keys_without_virial
+            if hessian and not self.get_has_hessian():
+                self._check_hessian()
+                keys = (*keys, "hessian")
+        self._validate_request(keys, explicit=output is not None)
         return keys
 
     def _check_hessian(self) -> None:
@@ -248,14 +336,14 @@ class ModelEvaluator(ModelInfo, ABC):
         for key in keys:
             value = result.get(key)
             field = self.graph_outputs[key]
-            if value is None and field.category == OutputVariableCategory.DERV_R_DERV_R:
+            if value is None and key in self._available_outputs:
                 raise RuntimeError(
-                    "The energy model did not return the requested Hessian."
+                    f"The model did not return the requested output {key!r}."
                 )
             shape = field.inference_shape(nframes, natoms, ngrid)
             if self.output_kind == "polar" and len(field.shape) == 2:
                 shape[-2:] = [field.size]
-            # The NumPy reference and some exports omit individual derivatives.
+            # Implicit NumPy derivative outputs retain their documented placeholders.
             array = (
                 np.full(shape, np.nan, dtype=GLOBAL_NP_FLOAT_PRECISION)
                 if value is None
@@ -293,19 +381,13 @@ class ModelEvaluator(ModelInfo, ABC):
         int,
     ]:
         """Bind every frame axis before batching, preserving coordinate precision."""
-        types = np.asarray(atom_types, dtype=np.int32, order="C")
-        positions = np.asarray(coords, order="C")
-        natoms, nframes = count_atoms_frames(positions, types)
-        positions = positions.reshape(nframes, natoms, 3)
-        if types.shape == (1, natoms):
-            types = types[0]
-        if types.shape not in ((natoms,), (nframes, natoms)):
-            raise ValueError(
-                f"Expected one shared type row or {nframes} rows with {natoms} "
-                f"atom types, got shape {types.shape}."
-            )
-        if cells is not None:
-            cells = np.asarray(cells, order="C").reshape(nframes, 3, 3)
+        positions, cells, types = standardize_geometry(
+            coords,
+            cells,
+            atom_types,
+            self.get_ntypes() - int(self.metadata["has_grid"]),
+        )
+        nframes, natoms = positions.shape[:2]
         fparam, aparam = standardize_fparam_aparam(
             fparam,
             aparam,
@@ -315,25 +397,6 @@ class ModelEvaluator(ModelInfo, ABC):
             self.get_dim_aparam(),
         )
         return positions, cells, types, fparam, aparam, nframes, natoms
-
-    def _spin_input(
-        self, spin: np.ndarray | None, nframes: int, natoms: int
-    ) -> np.ndarray | None:
-        """Restore the frame axis of flattened magnetic moments before batching."""
-        if spin is None:
-            if self._is_spin:
-                raise ValueError("spin must be provided when evaluating a spin model")
-            return None
-        if not self._is_spin:
-            raise ValueError("This model does not accept spin vectors.")
-        spin = np.ascontiguousarray(spin)
-        expected = nframes * natoms * 3
-        if spin.size != expected:
-            raise ValueError(
-                f"spin must contain exactly {expected} values for {nframes} "
-                f"frame(s) and {natoms} atom(s), but received {spin.size}"
-            )
-        return spin.reshape(nframes, natoms, 3)
 
     def _eval_func(self, inner_func: Callable, numb_test: int, natoms: int) -> Callable:
         """Adapt one batch to an automatically sized frame sequence."""
@@ -366,32 +429,56 @@ class ModelEvaluator(ModelInfo, ABC):
         request_virial: bool = True,
         grid: np.ndarray | None = None,
         spin: np.ndarray | None = None,
-        _input_versions: tuple[object | None, object | None] | None = None,
-        **kwargs: Any,
+        grid_batch_size: int | None = None,
+        _input_versions: InputVersions = InputVersions(),
     ) -> dict[str, np.ndarray]:
-        """Resolve all frame axes and conditions before automatic batch selection."""
+        """Bind frame axes and conditions once before splitting points and frames."""
+        if grid is not None:
+            from deepmd.dpmodel.atomic_model.geometry import (
+                validate_grid_inputs,
+            )
+
+            validate_grid_inputs(grid, aparam)
         coords, cells, atom_types, fparam, aparam, nframes, natoms = self._batch_inputs(
             coords, cells, atom_types, fparam, aparam
         )
         keys = self._request_keys(atomic, output, request_virial, hessian)
         grid = standard_grid(grid, nframes, required=self.metadata["has_grid"])
-        spin = self._spin_input(spin, nframes, natoms)
+        spin = standardize_spin(spin, nframes, natoms, required=self.has_spin)
         charge_spin = self.prepare_charge_spin(nframes, charge_spin)
 
-        options = {}
-        if grid is not None:
-            options["grid"] = grid
-        if spin is not None:
-            options["spin"] = spin
-        if charge_spin is not None:
-            options["charge_spin"] = charge_spin
-        if _input_versions is not None:
-            options["versions"] = _input_versions
+        def evaluate(points: np.ndarray | None) -> dict[str, np.ndarray]:
+            width = natoms if points is None else natoms + points.shape[1]
+            return self._eval_func(self._eval_model, nframes, width)(
+                coords,
+                cells,
+                atom_types,
+                fparam,
+                aparam,
+                keys,
+                charge_spin=charge_spin,
+                spin=spin,
+                versions=_input_versions,
+                grid=points,
+            )
 
-        width = natoms if grid is None else natoms + grid.shape[1]
-        return self._eval_func(self._eval_model, nframes, width)(
-            coords, cells, atom_types, fparam, aparam, keys, **options
-        )
+        if grid is None or grid_batch_size is None:
+            return evaluate(grid)
+        if grid_batch_size <= 0:
+            raise ValueError("grid_batch_size must be positive or None")
+        starts = range(0, grid.shape[1], grid_batch_size)
+        if len(starts) == 1:
+            return evaluate(grid)
+
+        # The last block can fit more frames. Restore all frame axes before
+        # joining its point values and validity mask to the preceding blocks.
+        blocks = [
+            evaluate(grid[:, start : start + grid_batch_size]) for start in starts
+        ]
+        return {
+            key: np.concatenate([block[key] for block in blocks], axis=1)
+            for key in keys
+        }
 
     @abstractmethod
     def prepare_charge_spin(
@@ -408,17 +495,21 @@ class ModelEvaluator(ModelInfo, ABC):
         fparam: np.ndarray | None,
         aparam: np.ndarray | None,
         keys: tuple[str, ...],
-        **options: Any,
+        *,
+        charge_spin: np.ndarray | None,
+        spin: np.ndarray | None,
+        versions: InputVersions,
+        grid: np.ndarray | None,
     ) -> dict[str, np.ndarray]:
         """Evaluate one batch and restore the public output axes."""
 
     def get_has_spin(self) -> bool:
-        """Check if the model has spin atom types."""
-        return self._is_spin
+        """Whether the model requires a spin vector for each atom."""
+        return self.has_spin
 
     def get_use_spin(self) -> list[bool]:
         """Return one spin flag per element for a magnetic model."""
-        return list(self.metadata.get("use_spin", ()))
+        return self.use_spin
 
     def get_has_hessian(self) -> bool:
         """Whether the model returns the energy Hessian by default."""
@@ -426,7 +517,7 @@ class ModelEvaluator(ModelInfo, ABC):
 
     def get_supports_hessian(self) -> bool:
         """Whether a request for the energy Hessian can be satisfied."""
-        return self.get_has_hessian()
+        return self.output_kind == "ener" and "hessian" in self._available_outputs
 
     @abstractmethod
     def get_model_def_script(self) -> dict:
@@ -437,26 +528,31 @@ class ModelEvaluator(ModelInfo, ABC):
         coords: np.ndarray,
         cells: np.ndarray | None,
         atom_types: np.ndarray,
-        **kwargs: Any,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
+        charge_spin: np.ndarray | None = None,
+        dtype: str = "fp32",
+        *,
+        output: str = "all",
     ) -> np.ndarray | tuple[np.ndarray, ...]:
         """Return selected features for a batch of frames."""
         raise NotImplementedError(
-            "NumPy reference models do not provide feature extraction. "
-            "Use a .pt checkpoint or a .pt2 or .pte archive with model weights."
+            "This backend does not support feature extraction. "
+            "Load a PyTorch model, checkpoint or archive with the model weights."
         )
 
     def eval_typeebd(self) -> np.ndarray:
         """Return learned features for each atom type."""
         raise NotImplementedError(
-            "NumPy reference models do not provide type embeddings. "
-            "Use a .pt checkpoint or a .pt2 or .pte archive with model weights."
+            "This backend does not support type embeddings. "
+            "Load a PyTorch model, checkpoint or archive with the model weights."
         )
 
     def get_model_size(self) -> dict:
         """Get model parameter count."""
         raise NotImplementedError(
-            "NumPy reference models do not provide parameter counts. "
-            "Use a .pt checkpoint or a .pt2 or .pte archive with model weights."
+            "This backend does not support parameter counts. "
+            "Load a PyTorch model, checkpoint or archive with the model weights."
         )
 
     @abstractmethod

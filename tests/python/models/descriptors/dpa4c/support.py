@@ -6,9 +6,6 @@ import numpy as np
 from deepmd.dpmodel.array_api import (
     Array,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.mlp import (
-    SwiGLUMLP,
-)
 from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
@@ -19,8 +16,9 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
-from deepmd.dpmodel.nn.network import (
-    NativeLayer,
+
+from .....cases.models.dpa4c import (
+    attention_weights,
 )
 
 CONFIG = {
@@ -31,6 +29,13 @@ CONFIG = {
     "n_radial": 4,
     "precision": "float64",
     "seed": 17,
+}
+BLOCK_CONFIG = {
+    "ntypes": 2,
+    "channels": 32,
+    "lmax": 3,
+    "precision": "float64",
+    "seed": 61,
 }
 SPIN_CONFIG = {**CONFIG, "seed": 23, "use_spin": [True, False]}
 
@@ -106,18 +111,19 @@ def randomize_attentions(descriptor: DescrptDPA4C) -> DescrptDPA4C:
     """
     rng = np.random.default_rng(97)
     for block in descriptor.attentions:
-        modules = [
-            module
-            for value in vars(block).values()
-            for module in (value if isinstance(value, list) else [value])
-        ]
-        for module in modules:
-            layers = module.layers if isinstance(module, SwiGLUMLP) else [module]
-            for layer in layers:
-                if isinstance(layer, NativeLayer) and not np.any(layer.w):
-                    layer.w = rng.normal(size=layer.w.shape)
-        block.adam_field_gain = rng.normal(size=block.adam_field_gain.shape)
+        for weight in attention_weights(block):
+            weight[...] = rng.normal(size=weight.shape)
     return descriptor
+
+
+def orthogonal_matrix(rng: np.random.Generator, determinant: float) -> np.ndarray:
+    """Draw an orthogonal transformation with the requested orientation."""
+    rotation, upper = np.linalg.qr(rng.normal(size=(3, 3)))
+    rotation *= np.sign(np.diag(upper))
+    if np.linalg.det(rotation) * determinant < 0.0:
+        rotation[:, 0] *= -1.0
+    np.testing.assert_allclose(np.linalg.det(rotation), determinant, rtol=1e-12)
+    return rotation
 
 
 def make_spin_descriptor(**overrides: object) -> DescrptDPA4C:

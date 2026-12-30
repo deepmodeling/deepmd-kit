@@ -21,24 +21,33 @@ from deepmd.pretrained import (
 )
 
 if TYPE_CHECKING:
+    import ase.neighborlist
     import torch
 
+    from deepmd.config.branches import (
+        CheckpointHead,
+    )
     from deepmd.dpmodel.model.base_model import (
         BaseModel,
     )
-    from deepmd.dpmodel.model.spin_model import (
-        SpinModel,
+    from deepmd.evaluation.budget import (
+        AutoBatchSize,
     )
     from deepmd.infer.session.base import (
         ModelEvaluator,
     )
 
-    ModelInput = (
-        str | PathLike[str] | BaseModel | SpinModel | torch.nn.Module | dict[str, Any]
-    )
+    ModelInput = str | PathLike[str] | BaseModel | torch.nn.Module | dict[str, Any]
 
 
-def open_session(model: ModelInput, **options: Any) -> ModelEvaluator:
+def open_session(
+    model: ModelInput,
+    *,
+    head: CheckpointHead = None,
+    auto_batch_size: bool | int | AutoBatchSize = True,
+    neighbor_list: ase.neighborlist.NewPrimitiveNeighborList | None = None,
+    **torch_options: Any,
+) -> ModelEvaluator:
     """Resolve a model name or path and load only the required execution engine."""
     if isinstance(model, (str, PathLike)):
         model = resolve_model_path(fspath(model))
@@ -47,13 +56,24 @@ def open_session(model: ModelInput, **options: Any) -> ModelEvaluator:
             ReferenceSession,
         )
 
-        return ReferenceSession(model, **options)
+        return ReferenceSession(
+            model,
+            head=head,
+            auto_batch_size=auto_batch_size,
+            neighbor_list=neighbor_list,
+        )
 
     from deepmd.infer.session.torch import (
         InferenceSession,
     )
 
-    return InferenceSession(model, **options)
+    return InferenceSession(
+        model,
+        head=head,
+        auto_batch_size=auto_batch_size,
+        neighbor_list=neighbor_list,
+        **torch_options,
+    )
 
 
 def _is_numpy_model(source: ModelInput) -> bool:
@@ -72,11 +92,8 @@ def _is_numpy_model(source: ModelInput) -> bool:
     from deepmd.dpmodel.model.base_model import (
         BaseModel,
     )
-    from deepmd.dpmodel.model.spin_model import (
-        SpinModel,
-    )
 
-    if isinstance(source, (BaseModel, SpinModel)):
+    if isinstance(source, BaseModel):
         return True
     raise TypeError(
         "Expected a model path, live model or serialized model record, "

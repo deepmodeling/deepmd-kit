@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
+from itertools import (
+    product,
+)
 
 import numpy as np
+import pytest
 
 from deepmd.dpmodel.neighbor.nlist import (
     build_multiple_neighbor_list,
     build_neighbor_list,
     extend_coord_with_ghosts,
     format_nlist,
-    get_multiple_nlist_key,
     nlist_distinguish_types,
 )
 from deepmd.dpmodel.neighbor.region import (
@@ -54,222 +57,67 @@ def _reference_type_neighbor_list(
     return expected
 
 
-class TestDPModelFormatNlist(unittest.TestCase):
-    def setUp(self) -> None:
-        # nloc == 3, nall == 4
-        self.nloc = 3
-        self.nall = 5
-        self.nf, self.nt = 1, 2
-        self.coord_ext = np.array(
+@pytest.mark.parametrize(
+    ("row", "sort", "expected"),
+    [
+        pytest.param([1, 3, -1, 2, 4], False, [1, 3, -1, 2, -1], id="equal"),
+        pytest.param([1, 3, -1, 2], False, [1, 3, -1, 2, -1], id="short"),
+        pytest.param([1, 3, -1, 2], True, [1, 2, 3, -1, -1], id="short-sorted"),
+        pytest.param([-1], True, [-1] * 5, id="empty"),
+        pytest.param([4, 3, -1, -1, 1, 2], False, [1, 2, 3, -1, -1], id="long"),
+    ],
+)
+def test_mixed_slots(row: list[int], sort: bool, expected: list[int]) -> None:
+    """Only sorted rows close gaps, preserving the order of equidistant images."""
+    coord = np.array([[[0, 0, 0], [0, 1, 0], [0, 0, 1], [0, -2, 0], [2.3, 0, 0]]])
+    rows = format_nlist(coord, np.array([[row]]), 5, 2.1, extra_nlist_sort=sort)
+    np.testing.assert_array_equal(rows, [[expected]])
+
+
+def test_type_slots_after_formatting() -> None:
+    coord = np.array([[[0, 0, 0], [0, 1, 0], [0, 0, 1], [0, -2, 0]]], dtype=float)
+    rows = format_nlist(coord, np.array([[[1, 3, -1, 2]]]), 5, 2.1)
+    typed = nlist_distinguish_types(rows, np.array([[0, 0, 1, 0]]), [3, 2])
+    np.testing.assert_array_equal(typed, [[[1, 3, -1, 2, -1]]])
+
+
+@pytest.mark.parametrize(
+    ("positions", "sel", "typed", "expected"),
+    [
+        ([0, 1, 1.5, 2.5, 2], [2, 1], True, [1, 2, 4]),
+        ([0, 1, 1.5, 2, 2.5], [1, 2], True, [1, -1, -1]),
+        ([0, 1, 1.5, 2, 2.5], [1, 2], False, [1, 2, 3]),
+    ],
+)
+def test_mixed_limit_precedes_type_quotas(
+    positions: list[float], sel: list[int], typed: bool, expected: list[int]
+) -> None:
+    coord = np.zeros((1, len(positions), 3))
+    coord[0, :, 0] = positions
+    rows = build_neighbor_list(
+        coord, np.array([[0, 0, 0, 0, 1]]), 1, 3.0, sel, distinguish_types=typed
+    )
+    np.testing.assert_array_equal(rows, [[expected]])
+
+
+def test_type_quotas_with_ghosts_ties_and_virtual_atoms() -> None:
+    coord = np.array(
+        [
+            [[0, 0, 0], [0, 2, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0.5, 0.5, 0]],
             [
                 [0, 0, 0],
-                [0, 1, 0],
-                [0, 0, 1],
-                [0, -2, 0],
-                [2.3, 0, 0],
+                [0, 2.5, 0],
+                [1.2, 0, 0],
+                [-1.2, 0, 0],
+                [0, 1.1, 0],
+                [0.4, 0.4, 0],
             ],
-            dtype=np.float64,
-        ).reshape([1, self.nall * 3])
-        # sel = [5, 2]
-        self.sel = [5, 2]
-        self.expected_nlist = np.array(
-            [
-                [1, 3, -1, -1, -1, 2, -1],
-                [0, -1, -1, -1, -1, 2, -1],
-                [0, 1, -1, -1, -1, -1, -1],
-            ],
-            dtype=int,
-        ).reshape([1, self.nloc, sum(self.sel)])
-        self.atype_ext = np.array([0, 0, 1, 0, 1], dtype=int).reshape([1, self.nall])
-        self.rcut_smth = 0.4
-        self.rcut = 2.1
-
-    def _typed_slots(self, nlist: np.ndarray, *, sort: bool = False) -> np.ndarray:
-        rows = format_nlist(
-            self.coord_ext, nlist, sum(self.sel), self.rcut, extra_nlist_sort=sort
-        )
-        return nlist_distinguish_types(rows, self.atype_ext, self.sel)
-
-    def test_nlist_eq(self) -> None:
-        # n_nnei == nnei
-        nlist = np.array(
-            [
-                [1, 3, -1, -1, -1, 2, -1],
-                [0, -1, -1, -1, -1, 2, -1],
-                [0, 1, -1, -1, -1, -1, -1],
-            ],
-            dtype=np.int64,
-        ).reshape([1, self.nloc, -1])
-        nlist1 = self._typed_slots(nlist)
-        np.testing.assert_allclose(self.expected_nlist, nlist1)
-
-    def test_nlist_st(self) -> None:
-        # n_nnei < nnei
-        nlist = np.array(
-            [
-                [1, 3, -1, 2],
-                [0, -1, -1, 2],
-                [0, 1, -1, -1],
-            ],
-            dtype=np.int64,
-        ).reshape([1, self.nloc, -1])
-        nlist1 = self._typed_slots(nlist)
-        np.testing.assert_allclose(self.expected_nlist, nlist1)
-
-    def test_nlist_st_sort(self) -> None:
-        """Forced sorting must retain padding when the input is short."""
-        nlist = np.array(
-            [
-                [1, 3, -1, 2],
-                [0, -1, -1, 2],
-                [0, 1, -1, -1],
-            ],
-            dtype=np.int64,
-        ).reshape([1, self.nloc, -1])
-        nlist1 = self._typed_slots(nlist, sort=True)
-        np.testing.assert_array_equal(self.expected_nlist, nlist1)
-
-    def test_nlist_st_sort_all_padding(self) -> None:
-        """Forced sorting must also widen an entirely padded short list."""
-        nlist = np.full((self.nf, self.nloc, 1), -1, dtype=np.int64)
-        nlist1 = self._typed_slots(nlist, sort=True)
-        np.testing.assert_array_equal(
-            np.full_like(self.expected_nlist, -1),
-            nlist1,
-        )
-
-    def test_nlist_lt(self) -> None:
-        # n_nnei > nnei
-        nlist = np.array(
-            [
-                [1, 3, -1, -1, -1, 2, -1, -1, 4],
-                [0, -1, 4, -1, -1, 2, -1, 3, -1],
-                [0, 1, -1, -1, -1, 4, -1, -1, 3],
-            ],
-            dtype=np.int64,
-        ).reshape([1, self.nloc, -1])
-        nlist1 = self._typed_slots(nlist)
-        np.testing.assert_allclose(self.expected_nlist, nlist1)
-
-    def test_lower_type_split_matches_early_type_split(self) -> None:
-        """Global candidate selection and early type splits must be equivalent.
-
-        The matrix covers same-type truncation, real batch axes, multiple local
-        atoms, ghosts, exact distance ties, virtual atoms, the global candidate
-        cap, and padded buckets.
-        Keeping it on the shared formatting fixture makes the contract visible
-        beside the other short/equal/long neighbor-list cases.
-        """
-        cases = {
-            "same_type_nearest": {
-                "coord": np.array(
-                    [
-                        [
-                            [0.0, 0.0, 0.0],
-                            [1.0, 0.0, 0.0],
-                            [1.5, 0.0, 0.0],
-                            [2.5, 0.0, 0.0],
-                            [2.0, 0.0, 0.0],
-                        ]
-                    ],
-                    dtype=np.float64,
-                ),
-                "atype": np.array([[0, 0, 0, 0, 1]], dtype=np.int64),
-                "nloc": 1,
-                "sel": [2, 1],
-                "rcut": 3.0,
-                "expected": np.array([[[1, 2, 4]]], dtype=np.int64),
-            },
-            "global_cap_excludes_far_type": {
-                "coord": np.array(
-                    [
-                        [
-                            [0.0, 0.0, 0.0],
-                            [1.0, 0.0, 0.0],
-                            [1.5, 0.0, 0.0],
-                            [2.0, 0.0, 0.0],
-                            [2.5, 0.0, 0.0],
-                        ]
-                    ],
-                    dtype=np.float64,
-                ),
-                "atype": np.array([[0, 0, 0, 0, 1]], dtype=np.int64),
-                "nloc": 1,
-                "sel": [1, 2],
-                "rcut": 3.0,
-                "expected": np.array([[[1, -1, -1]]], dtype=np.int64),
-            },
-            "batched_ghost_ties_virtual_padding": {
-                "coord": np.array(
-                    [
-                        [
-                            [0.0, 0.0, 0.0],
-                            [0.0, 2.0, 0.0],
-                            [1.0, 0.0, 0.0],
-                            [-1.0, 0.0, 0.0],
-                            [0.0, 1.0, 0.0],
-                            [0.5, 0.5, 0.0],
-                        ],
-                        [
-                            [0.0, 0.0, 0.0],
-                            [0.0, 2.5, 0.0],
-                            [1.2, 0.0, 0.0],
-                            [-1.2, 0.0, 0.0],
-                            [0.0, 1.1, 0.0],
-                            [0.4, 0.4, 0.0],
-                        ],
-                    ],
-                    dtype=np.float64,
-                ),
-                "atype": np.array(
-                    [[0, 1, 0, 0, 1, -1], [0, 1, 0, 0, 1, -1]],
-                    dtype=np.int64,
-                ),
-                "nloc": 2,
-                "sel": [3, 2],
-                "rcut": 3.0,
-                "expected": None,
-            },
-        }
-
-        for name, case in cases.items():
-            with self.subTest(name=name):
-                merged = build_neighbor_list(
-                    case["coord"],
-                    case["atype"],
-                    nloc=case["nloc"],
-                    rcut=case["rcut"],
-                    sel=case["sel"],
-                    distinguish_types=False,
-                )
-                lower_formatted = nlist_distinguish_types(
-                    merged, case["atype"], case["sel"]
-                )
-                early_formatted = build_neighbor_list(
-                    case["coord"],
-                    case["atype"],
-                    nloc=case["nloc"],
-                    rcut=case["rcut"],
-                    sel=case["sel"],
-                    distinguish_types=True,
-                )
-                reference = _reference_type_neighbor_list(
-                    case["coord"],
-                    case["atype"],
-                    case["nloc"],
-                    case["rcut"],
-                    case["sel"],
-                )
-
-                np.testing.assert_array_equal(lower_formatted, reference)
-                np.testing.assert_array_equal(early_formatted, reference)
-                if case["expected"] is not None:
-                    np.testing.assert_array_equal(reference, case["expected"])
-                if name == "batched_ghost_ties_virtual_padding":
-                    self.assertTrue(np.any(lower_formatted == -1))
-
-
-dtype = np.float64
+        ]
+    )
+    atype = np.array([[0, 1, 0, 0, 1, -1]] * 2)
+    rows = build_neighbor_list(coord, atype, 2, 3.0, [3, 2])
+    expected = _reference_type_neighbor_list(coord, atype, 2, 3.0, [3, 2])
+    np.testing.assert_array_equal(rows, expected)
 
 
 class TestNeighList(unittest.TestCase):
@@ -278,17 +126,11 @@ class TestNeighList(unittest.TestCase):
         self.nloc = 3
         self.ns = 5 * 5 * 3
         self.nall = self.ns * self.nloc
-        self.cell = np.array([[1, 0, 0], [0.4, 0.8, 0], [0.1, 0.3, 2.1]], dtype=dtype)
-        self.icoord = np.array([[0, 0, 0], [0, 0, 0], [0.5, 0.5, 0.1]], dtype=dtype)
-        self.atype = np.array([-1, 0, 1], dtype=np.int32)
-        [self.cell, self.icoord, self.atype] = [
-            np.expand_dims(ii, 0) for ii in [self.cell, self.icoord, self.atype]
-        ]
-        self.coord = inter2phys(self.icoord, self.cell).reshape([-1, self.nloc * 3])
-        self.cell = self.cell.reshape([-1, 9])
-        [self.cell, self.coord, self.atype] = [
-            np.tile(ii, [self.nf, 1]) for ii in [self.cell, self.coord, self.atype]
-        ]
+        cell = np.array([[1, 0, 0], [0.4, 0.8, 0], [0.1, 0.3, 2.1]])
+        fractional = np.array([[0, 0, 0], [0, 0, 0], [0.5, 0.5, 0.1]])
+        self.cell = np.tile(cell.reshape(1, 9), (self.nf, 1))
+        self.coord = np.tile(inter2phys(fractional, cell).reshape(1, -1), (self.nf, 1))
+        self.atype = np.tile(np.array([-1, 0, 1], dtype=np.int32), (self.nf, 1))
         self.rcut = 1.01
         self.prec = 1e-10
         self.nsel = [10, 10]
@@ -300,194 +142,128 @@ class TestNeighList(unittest.TestCase):
             ]
         )
 
-    def test_build_notype(self) -> None:
+    def test_image_owners_by_species(self) -> None:
         ecoord, eatype, mapping = extend_coord_with_ghosts(
             self.coord, self.atype, self.cell, self.rcut
         )
-        nlist = build_neighbor_list(
-            ecoord,
-            eatype,
-            self.nloc,
-            self.rcut,
-            sum(self.nsel),
-            distinguish_types=False,
-        )
-        np.testing.assert_allclose(nlist[0], nlist[1])
-        nlist_mask = nlist[0] == -1
-        nlist_loc = mapping[0][nlist[0]]
-        nlist_loc[nlist_mask] = -1
-        np.testing.assert_allclose(
-            np.sort(nlist_loc, axis=-1),
-            np.sort(self.ref_nlist, axis=-1),
-        )
-
-    def test_build_type(self) -> None:
-        ecoord, eatype, mapping = extend_coord_with_ghosts(
-            self.coord, self.atype, self.cell, self.rcut
-        )
-        nlist = build_neighbor_list(
-            ecoord,
-            eatype,
-            self.nloc,
-            self.rcut,
-            self.nsel,
-            distinguish_types=True,
-        )
-        np.testing.assert_allclose(nlist[0], nlist[1])
-        nlist_mask = nlist[0] == -1
-        nlist_loc = mapping[0][nlist[0]]
-        nlist_loc[nlist_mask] = -1
-        for ii in range(2):
-            np.testing.assert_allclose(
-                np.sort(np.split(nlist_loc, self.nsel, axis=-1)[ii], axis=-1),
-                np.sort(np.split(self.ref_nlist, self.nsel, axis=-1)[ii], axis=-1),
-            )
+        for typed in (False, True):
+            with self.subTest(typed=typed):
+                rows = build_neighbor_list(
+                    ecoord,
+                    eatype,
+                    self.nloc,
+                    self.rcut,
+                    self.nsel if typed else sum(self.nsel),
+                    distinguish_types=typed,
+                )
+                np.testing.assert_array_equal(
+                    rows, np.broadcast_to(rows[0], rows.shape)
+                )
+                owners = np.take_along_axis(mapping[:, None, :], rows, axis=2)
+                owners[rows < 0] = -1
+                expected = np.broadcast_to(self.ref_nlist, owners.shape)
+                cuts = np.cumsum(self.nsel)[:-1] if typed else []
+                for group, reference in zip(
+                    np.split(owners, cuts, axis=-1),
+                    np.split(expected, cuts, axis=-1),
+                    strict=True,
+                ):
+                    np.testing.assert_array_equal(np.sort(group), np.sort(reference))
 
     def test_build_multiple_nlist(self) -> None:
-        rcuts = [1.01, 2.01]
-        nsels = [20, 80]
-        ecoord, eatype, mapping = extend_coord_with_ghosts(
-            self.coord, self.atype, self.cell, max(rcuts)
+        small, large = (1.01, 20), (2.01, 80)
+        coord, types, _ = extend_coord_with_ghosts(
+            self.coord, self.atype, self.cell, large[0]
         )
-        nlist1 = build_neighbor_list(
-            ecoord,
-            eatype,
-            self.nloc,
-            rcuts[1],
-            nsels[1] - 1,
-            distinguish_types=False,
+        rows = build_neighbor_list(
+            coord, types, self.nloc, large[0], large[1] - 1, distinguish_types=False
         )
-        pad = -1 * np.ones([self.nf, self.nloc, 1], dtype=nlist1.dtype)
-        nlist2 = np.concatenate([nlist1, pad], axis=-1)
-        nlist0 = build_neighbor_list(
-            ecoord,
-            eatype,
-            self.nloc,
-            rcuts[0],
-            nsels[0],
-            distinguish_types=False,
+        expected = build_neighbor_list(
+            coord, types, self.nloc, *small, distinguish_types=False
         )
-        nlists = build_multiple_neighbor_list(ecoord, nlist1, rcuts, nsels)
-        for dd in range(2):
-            self.assertEqual(
-                nlists[get_multiple_nlist_key(rcuts[dd], nsels[dd])].shape[-1],
-                nsels[dd],
-            )
-        np.testing.assert_allclose(
-            nlists[get_multiple_nlist_key(rcuts[0], nsels[0])],
-            nlist0,
-        )
-        np.testing.assert_allclose(
-            nlists[get_multiple_nlist_key(rcuts[1], nsels[1])],
-            nlist2,
+        lists = build_multiple_neighbor_list(coord, rows, [small, large])
+        np.testing.assert_array_equal(lists[small], expected)
+        np.testing.assert_array_equal(
+            lists[large], np.pad(rows, ((0, 0), (0, 0), (0, 1)), constant_values=-1)
         )
 
     def test_extend_coord(self) -> None:
+        # Rotate the last frame so its shifts require its own inverse lattice.
+        cells = self.cell.reshape(self.nf, 3, 3)
+        cells[-1, :, :2] *= -1
+        self.coord[-1].reshape(-1, 3)[:, :2] *= -1
         ecoord, eatype, mapping = extend_coord_with_ghosts(
             self.coord, self.atype, self.cell, self.rcut
         )
-        # expected ncopy x nloc
         self.assertEqual(list(ecoord.shape), [self.nf, self.nall * 3])
         np.testing.assert_array_equal(eatype, np.tile(self.atype, (1, self.ns)))
         np.testing.assert_array_equal(
             mapping, np.tile(np.arange(self.nloc), (self.nf, self.ns))
         )
-        # check the nloc part is identical with original coord
         np.testing.assert_allclose(
             ecoord[:, : self.nloc * 3], self.coord, rtol=self.prec, atol=self.prec
         )
-        # check the shift vectors are aligned with grid
-        shift_vec = (
-            ecoord.reshape([-1, self.ns, self.nloc, 3])
-            - self.coord.reshape([-1, self.nloc, 3])[:, None, :, :]
+        shifts = ecoord.reshape(self.nf, self.nall, 3) - np.tile(
+            self.coord.reshape(self.nf, self.nloc, 3), (1, self.ns, 1)
         )
-        shift_vec = shift_vec.reshape([-1, self.nall, 3])
-        # hack!!! assumes identical cell across frames
-        shift_vec = np.matmul(
-            shift_vec, np.linalg.inv(self.cell.reshape([self.nf, 3, 3])[0])
-        )
-        # nf x nall x 3
-        shift_vec = np.round(shift_vec)
-        # check: identical shift vecs
-        np.testing.assert_allclose(
-            shift_vec[0], shift_vec[1], rtol=self.prec, atol=self.prec
-        )
-        # check: shift idx aligned with grid
-        mm, cc = np.unique(shift_vec[0][:, 0], return_counts=True)
-        np.testing.assert_allclose(
-            mm,
-            np.array([-2, -1, 0, 1, 2], dtype=dtype),
-            rtol=self.prec,
-            atol=self.prec,
-        )
-        np.testing.assert_allclose(
-            cc,
-            np.array([self.ns * self.nloc // 5] * 5, dtype=np.int32),
-            rtol=self.prec,
-            atol=self.prec,
-        )
-        mm, cc = np.unique(shift_vec[1][:, 1], return_counts=True)
-        np.testing.assert_allclose(
-            mm,
-            np.array([-2, -1, 0, 1, 2], dtype=dtype),
-            rtol=self.prec,
-            atol=self.prec,
-        )
-        np.testing.assert_allclose(
-            cc,
-            np.array([self.ns * self.nloc // 5] * 5, dtype=np.int32),
-            rtol=self.prec,
-            atol=self.prec,
-        )
-        mm, cc = np.unique(shift_vec[1][:, 2], return_counts=True)
-        np.testing.assert_allclose(
-            mm,
-            np.array([-1, 0, 1], dtype=dtype),
-            rtol=self.prec,
-            atol=self.prec,
-        )
-        np.testing.assert_allclose(
-            cc,
-            np.array([self.ns * self.nloc // 3] * 3, dtype=np.int32),
-            rtol=self.prec,
-            atol=self.prec,
-        )
+        fractional = shifts @ np.linalg.inv(cells)
+        lattice = np.rint(fractional)
+        np.testing.assert_allclose(fractional, lattice, rtol=self.prec, atol=self.prec)
+        np.testing.assert_array_equal(lattice[0], lattice[1])
+        expected = list(product(range(-2, 3), range(-2, 3), range(-1, 2)))
+        for frame in lattice.reshape(self.nf, self.ns, self.nloc, 3):
+            for atom in range(self.nloc):
+                self.assertEqual(sorted(map(tuple, frame[:, atom])), expected)
 
 
-class TestNlistDistinguishTypes(unittest.TestCase):
-    def test_matches_reference_and_edge_cases(self) -> None:
-        from ....cases.data.neighbor_lists import (
-            asymmetric_nlist_distinguish_types_cases,
-            empty_nlist_distinguish_types_cases,
-        )
+@pytest.mark.parametrize(
+    ("types", "rows", "expected"),
+    [
+        (
+            [[0, 1, 2, 0, 1, 2, 0], [2, 0, 1, 1, 0, -1, 2]],
+            [
+                [[4, 1, 5, 0, -1, 6], [2, 3, 6, 0, 1, 5]],
+                [[3, 5, 2, 6, 1, 0], [-1] * 6],
+            ],
+            [
+                [[0, 6, -1, 4, 5, -1], [3, 6, 0, 1, 2, 5]],
+                [[1, -1, -1, 3, 6, 0], [-1] * 6],
+            ],
+        ),
+        (
+            [[1, 2, 0, 0, 2, 1, 0, 2, -1]],
+            [
+                [
+                    [7, 6, 0, 8, 2, 1, 5],
+                    [4, 7, 1, -1, 3, 6, 2],
+                    [5, -1, 8, -1, -1, -1, -1],
+                ]
+            ],
+            [[[6, 2, -1, 0, 7, 1], [3, 6, 2, -1, 4, 7], [-1, -1, -1, 5, -1, -1]]],
+        ),
+    ],
+)
+def test_asymmetric_type_quotas(types: list, rows: list, expected: list) -> None:
+    result = nlist_distinguish_types(np.array(rows), np.array(types), [3, 1, 2])
+    np.testing.assert_array_equal(result, expected)
 
-        for nlist, atype, sel, expected in asymmetric_nlist_distinguish_types_cases():
-            got = nlist_distinguish_types(nlist, atype, sel)
-            np.testing.assert_array_equal(got, expected)
 
-        for name, nlist, atype, sel, shape in empty_nlist_distinguish_types_cases():
-            with self.subTest(name):
-                got = nlist_distinguish_types(nlist, atype, sel)
-                self.assertEqual(got.shape, shape)
+@pytest.mark.parametrize(
+    ("shape", "nall", "sel"),
+    [((2, 0, 6), 0, [3, 1, 2]), ((2, 3, 0), 5, [0, 0, 0]), ((0, 3, 6), 5, [3, 1, 2])],
+)
+def test_empty_type_slots(shape: tuple[int, ...], nall: int, sel: list[int]) -> None:
+    rows = np.empty(shape, dtype=np.int64)
+    types = np.zeros((shape[0], nall), dtype=np.int64)
+    assert nlist_distinguish_types(rows, types, sel).shape == shape
 
-    def test_large_nall_avoids_quadratic_allocation(self) -> None:
-        from unittest.mock import (
-            patch,
-        )
 
-        import array_api_compat
-
-        from ....cases.data.neighbor_lists import (
-            large_nall_nlist_distinguish_types_case,
-        )
-
-        nlist, atype, sel, expected = large_nall_nlist_distinguish_types_case()
-        # Resolve (and import) the namespace before patching so the mock only
-        # replaces ``tile`` on that module for this call and is restored after.
-        xp = array_api_compat.array_namespace(nlist, atype)
-        with patch.object(
-            xp, "tile", side_effect=AssertionError("xp.tile should not be called")
-        ):
-            out = nlist_distinguish_types(nlist, atype, sel)
-
-        np.testing.assert_array_equal(out, expected)
+def test_sparse_rows_with_large_image_indices() -> None:
+    """The last image competes with the first two for species-specific slots."""
+    nloc, nall = 512, 65536
+    atype = (np.arange(nall, dtype=np.int64) % 2)[None, :]
+    nlist = np.full((1, nloc, 6), -1, dtype=np.int64)
+    nlist[0, :, :3] = [0, nall - 1, 2]
+    out = nlist_distinguish_types(nlist, atype, [2, 2])
+    expected = np.broadcast_to([0, 2, nall - 1, -1], (1, nloc, 4))
+    np.testing.assert_array_equal(out, expected)

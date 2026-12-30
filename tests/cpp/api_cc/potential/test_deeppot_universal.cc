@@ -19,20 +19,10 @@ void check_lmp_nlist_skin_below_model_width(deepmd::DeepPot& dp,
                                             const deepmd_test::DeepPotRef& ref,
                                             const double tol,
                                             const bool set_mapping = true) {
-  const int natoms = static_cast<int>(deepmd_test::deeppot_atype().size());
-  const std::vector<ValueType> coord(deepmd_test::deeppot_coord().begin(),
-                                     deepmd_test::deeppot_coord().end());
-  const std::vector<int> atype = deepmd_test::deeppot_atype();
-  const std::vector<ValueType> box(deepmd_test::deeppot_box().begin(),
-                                   deepmd_test::deeppot_box().end());
   const float rc = static_cast<float>(dp.cutoff());
-  const int nloc = natoms;
-  std::vector<ValueType> coord_cpy;
-  std::vector<int> atype_cpy, mapping;
-  std::vector<std::vector<int>> nlist_wide;
-  _build_nlist<ValueType>(nlist_wide, coord_cpy, atype_cpy, mapping, coord,
-                          atype, box, rc * 2);
-
+  deepmd_test::PeriodicNeighbors<ValueType> input(rc * 2);
+  const auto& coord_cpy = input.coord;
+  const auto& nlist_wide = input.neighbors;
   const double rc2 = static_cast<double>(rc) * static_cast<double>(rc);
   bool has_skin_neighbor = false;
   std::vector<std::vector<int>> nlist_skin(nlist_wide.size());
@@ -57,25 +47,19 @@ void check_lmp_nlist_skin_below_model_width(deepmd::DeepPot& dp,
   }
   ASSERT_TRUE(has_skin_neighbor);
 
-  const int nall = static_cast<int>(coord_cpy.size() / 3);
-  std::vector<int> ilist(nloc), numneigh(nloc);
-  std::vector<int*> firstneigh(nloc);
-  deepmd::InputNlist inlist(nloc, ilist.data(), numneigh.data(),
-                            firstneigh.data());
-  convert_nlist(inlist, nlist_skin);
-  if (set_mapping) {
-    inlist.mapping = mapping.data();
-  }
-
+  const int nloc = input.nloc, nall = input.nall;
+  deepmd_test::NeighborRows rows(std::move(nlist_skin));
+  auto inlist = rows.view(set_mapping ? input.mapping.data() : nullptr);
+  const auto box = cast_values<ValueType>(deepmd_test::deeppot_box());
   for (int ago = 0; ago < 2; ++ago) {
     double energy = 0.0;
     std::vector<ValueType> force_all(nall * 3, 0.0);
     std::vector<ValueType> virial(9, 0.0);
-    dp.compute(energy, force_all, virial, coord_cpy, atype_cpy, box,
+    dp.compute(energy, force_all, virial, coord_cpy, input.types, box,
                nall - nloc, inlist, ago);
 
     std::vector<ValueType> force;
-    _fold_back<ValueType>(force, force_all, mapping, nloc, nall, 3);
+    _fold_back<ValueType>(force, force_all, input.mapping, nloc, nall, 3);
     expect_reference(energy, force, virial, ref, tol);
   }
 }
@@ -83,17 +67,18 @@ void check_lmp_nlist_skin_below_model_width(deepmd::DeepPot& dp,
 TEST(UniversalDeepPotTest, Inference) {
   deepmd::DeepPot dp(DP_TEST_MODELS "/deeppot_sea.pt2");
   const auto& ref = deepmd_test::sea_deeppot_ref();
+  const deepmd_test::SeaMetadata sea;
   std::string type_map;
 
-  EXPECT_DOUBLE_EQ(dp.cutoff(), ref.cutoff);
-  EXPECT_EQ(dp.numb_types(), ref.numb_types);
-  EXPECT_EQ(dp.numb_types_spin(), ref.numb_types_spin);
-  EXPECT_EQ(dp.dim_fparam(), ref.dim_fparam);
-  EXPECT_EQ(dp.dim_aparam(), ref.dim_aparam);
-  EXPECT_EQ(dp.is_aparam_nall(), ref.aparam_nall);
-  EXPECT_EQ(dp.has_default_fparam(), ref.has_default_fparam);
+  EXPECT_DOUBLE_EQ(dp.cutoff(), sea.cutoff);
+  EXPECT_EQ(dp.numb_types(), sea.numb_types);
+  EXPECT_EQ(dp.numb_types_spin(), sea.numb_types_spin);
+  EXPECT_EQ(dp.dim_fparam(), sea.dim_fparam);
+  EXPECT_EQ(dp.dim_aparam(), sea.dim_aparam);
+  EXPECT_EQ(dp.is_aparam_nall(), sea.aparam_nall);
+  EXPECT_EQ(dp.has_default_fparam(), sea.has_default_fparam);
   dp.get_type_map(type_map);
-  EXPECT_EQ(type_map, ref.type_map);
+  EXPECT_EQ(type_map, sea.type_map);
   EXPECT_FALSE(dp.supports_device_edge_inference());
   EXPECT_FALSE(dp.uses_canonical_graph_inference());
   check_sea<double, deepmd::InputNlist>(dp, 1e-10);
@@ -109,7 +94,7 @@ TEST(UniversalDeepPotTest, Inference) {
 struct VariantDeepPotCase {
   std::string name;
   bool incompatible_with_lsan = false;
-  double float_finite_difference_tol = -1.0;
+  double float_finite_difference_tol = deepmd_test::derivative_tolerance<float>;
 };
 
 class VariantDeepPotTest : public ::testing::TestWithParam<VariantDeepPotCase> {
@@ -125,8 +110,8 @@ void check_variant(deepmd::DeepPot& dp,
   Frame<T> frame;
   check_finite_difference<T>(dp, std::is_same<T, float>::value
                                      ? param.float_finite_difference_tol
-                                     : -1.0);
-  check_periodic<deepmd::InputNlist>(dp, frame, ref, tol, true);
+                                     : deepmd_test::derivative_tolerance<T>);
+  check_periodic<deepmd::InputNlist>(dp, frame, ref, tol, {true});
   SCOPED_TRACE("nonperiodic");
   frame.box.clear();
   for (bool atomic : {false, true}) {
@@ -212,33 +197,29 @@ TEST(FParamAParamDeepPotTest, Inference) {
       dp);
   deepmd_test::multiframe::check_parameters<float, deepmd::deepmd_exception>(
       dp);
-  Frame<double> frame;
+  const auto frame = parameter_frame<double>();
   double energy;
   std::vector<double> force, virial;
-  EXPECT_THROW(dp.compute(energy, force, virial, frame.coord,
-                          deepmd_test::fparam_aparam_atype(), frame.box, {},
-                          deepmd_test::aparam_value()),
+  EXPECT_THROW(dp.compute(energy, force, virial, frame.coord, frame.types,
+                          frame.box, {}, frame.aparam),
                deepmd::deepmd_exception);
 }
 
 template <typename T>
-void check_default_fparam(deepmd::DeepPot& dp,
-                          const deepmd_test::DeepPotRef& ref,
-                          const std::vector<T>& fparam,
-                          double tol) {
-  Frame<T> frame;
-  frame.types = deepmd_test::fparam_aparam_atype();
-  frame.fparam = fparam;
-  frame.aparam = cast_values<T>(deepmd_test::aparam_value());
-  frame.check(dp, ref, tol, false);
-  frame.template check_external<deepmd::InputNlist>(dp, ref, tol, dp.cutoff(),
-                                                    true, false);
+void check_default(deepmd::DeepPot& dp, double tol) {
   using deepmd_test::multiframe::join;
-  deepmd_test::multiframe::Results<T> out;
-  dp.compute(out.energy, out.force, out.virial, join(frame.coord, frame.coord),
-             frame.types, join(frame.box, frame.box), frame.fparam,
-             join(frame.aparam, frame.aparam));
-  out.check(ref, ref, false);
+  for (const auto& [frame, ref] : default_frames<T>()) {
+    SCOPED_TRACE(frame.fparam.empty() ? "stored default" : "explicit override");
+    frame.check(dp, ref, tol, false);
+    frame.template check_external<deepmd::InputNlist>(dp, ref, tol, dp.cutoff(),
+                                                      true, false);
+    deepmd_test::multiframe::Results<T> out;
+    dp.compute(out.energy, out.force, out.virial,
+               join(frame.coord, frame.coord), frame.types,
+               join(frame.box, frame.box), frame.fparam,
+               join(frame.aparam, frame.aparam));
+    out.check(ref, ref, false);
+  }
 }
 
 TEST(DefaultFParamDeepPotTest, Inference) {
@@ -246,28 +227,15 @@ TEST(DefaultFParamDeepPotTest, Inference) {
   EXPECT_EQ(dp.dim_fparam(), 1);
   EXPECT_EQ(dp.dim_aparam(), 1);
   EXPECT_TRUE(dp.has_default_fparam());
-  deepmd_test::ExpectedRef file;
-  file.load(DP_TEST_MODELS "/fparam_aparam_default.expected");
-  for (const bool use_default : {true, false}) {
-    SCOPED_TRACE(use_default ? "stored default" : "explicit override");
-    const auto ref = read_reference(file, use_default ? "default" : "override");
-    std::vector<double> fparam;
-    if (!use_default) {
-      fparam = {0.5};
-    }
-    check_default_fparam<double>(dp, ref, fparam, 1e-7);
-    check_default_fparam<float>(dp, ref, cast_values<float>(fparam), 1e-4);
-  }
-  const std::vector<double> coord = deepmd_test::deeppot_coord();
-  const std::vector<int> atype = deepmd_test::fparam_aparam_atype();
-  const std::vector<double> box = deepmd_test::deeppot_box();
-  const std::vector<double> aparam = deepmd_test::aparam_value();
+  check_default<double>(dp, 1e-7);
+  check_default<float>(dp, 1e-4);
+  const auto frame = parameter_frame<double>();
   const std::vector<double> invalid_fparam = {0.1, 0.2};
   double energy = 0.0;
   std::vector<double> force, virial;
 
-  EXPECT_THROW(dp.compute(energy, force, virial, coord, atype, box,
-                          invalid_fparam, aparam),
+  EXPECT_THROW(dp.compute(energy, force, virial, frame.coord, frame.types,
+                          frame.box, invalid_fparam, frame.aparam),
                deepmd::deepmd_exception);
 }
 

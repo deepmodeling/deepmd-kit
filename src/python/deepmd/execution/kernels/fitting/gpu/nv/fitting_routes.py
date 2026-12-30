@@ -1,72 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Freeze-time measurement of compact energy fitting routes.
+"""Measure compact fitting routes on the deployment GPU at freeze time.
 
-Compact energy-force operators evaluate fitting networks over runs of nodes.
-They use fused kernels compiled for the hidden width or, for elementwise
-activations, per-layer kernels. Every route evaluates the same contractions
-in the same order and returns the same bits. At a common clock a route takes
-the time of the waves that its grids take on the device, which depends on how
-full the last of them is, while a board at its power limit clocks each route by
-the power that the route itself draws. The operator derives a route from rules
-when it is given no table. At freeze time, on the deployment device,
-:func:`tune_fitting_routes` measures instead which route serves each run size
-and records the result as a fitting-route table, which names a route only
-where the measurement departs from the rules and leaves them every other run
-size, so that the frozen program runs the code of an untuned one wherever the
-two agree. The table is passed to the operator as a literal of the frozen
-program (:func:`fitting_routes`), which falls back to the rules on a device of
-another fingerprint.
+The native operator groups run sizes into bands with a common routing rule
+and kernel wave counts. Measure both ends of each band. If their winners
+differ, bisect the band to locate the change. Compare interleaved replays
+first and check candidates with sustained runs for each sampled composition.
+A table records only departures from the native rules and applies only on
+devices with a matching fingerprint.
 
-The selected compact engine specifies the largest run and whether to replay
-the fitting in a descriptor block or on identical descriptor inputs alone.
-The activation determines the feasible kernel shapes. For two-layer SwiGLU
-networks, a CTA computes one, two or four complete rows or one output tile of
-a 32- or 64-row panel.
-
-For elementwise activations the run sizes are divided into bands between
-which no compared route changes its number of waves and no rule changes its route
-(``graph_fitting_route_bands``). A route is fastest over a whole band only if
-the fill of its last wave does not decide; the measurement therefore times both
-ends of every band, and where the two ends disagree it bisects the band for the
-run size at which the winner changes. A block benchmark constructs a periodic
-bulk system with one atom per input row and replays a captured CUDA graph
-of the whole operator, as in LAMMPS. For a descriptor of several message-passing blocks the
-operator is that of its first block: the routes change no further block,
-whose scans take the same time on every route and most of the time of the
-operator, so the measurement times what it compares at a fraction of the
-cost.
-
-A sample times the routes in two ways. Within each capture of the operator the
-replays of the routes alternate, so that every route runs at the clocks of a
-lightly loaded board, and a route other than that of the rules is a candidate
-only where its median gain over the rules exceeds :data:`TIE` and the
-half-range of its per-capture gains, half the difference between the largest
-and the smallest of these gains; a deployment captures the operator once and
-sees the gain of one capture. At a common clock the fitting network takes the
-same time whatever the node types of the system, so the alternating replays run
-the node types of the sample alone. A train is a run of consecutive replays of
-one route, timed after a lead-in of further replays of that route; trains time
-the routes at the clocks of a board held at its power limit, where a route that
-draws more power can lose what it wins at a common clock. The loss depends on
-the node types of the system, its composition: the descriptor may run other
-scans for one node type than for several, and so sets the power and the length
-of the step around the fitting network. On an L20 at its 350 W limit, the
-per-layer kernels of a trained Air model at 12,320 nodes gain 1.1% on trains
-with every node carbon and lose 1.4% with three node types. A candidate
-therefore takes a run size only where it loses by no more than :data:`TIE` on
-the trains of two compositions: every node of one type, and the node types of
-the sample. Where a deployment leaves the device idle part of the time, the
-gain of a route lies between its gains in the alternating replays and on the
-trains, as on a V100 at its 300 W limit, where the gain on trains rises towards
-that of the alternating replays as the device idles more. On these compositions
-a route that the measurement selects is therefore not slower than the rules at
-a load in between, beyond the tie and the noise of the measurements.
-
-A latent-charge long-range module evaluated by the fused long-range operator
-runs its charge network through the same routes, by a table of its own. The
-measurement times that network in place of the energy fitting of the fused
-operator without a module, which runs the same kernels on runs of the same
-sizes; a charge network of the key of the energy fitting shares its table.
+A charge head can have different layer widths from the energy head and
+therefore needs a separate measurement. It replaces the energy head in the
+benchmark, which runs the same fitting kernels at the same node counts.
+Heads with identical network keys share a table.
 """
 
 from __future__ import (
@@ -85,7 +30,7 @@ from typing import (
 
 import torch
 
-from deepmd.execution.runtime.cache import (
+from deepmd.cache import (
     BoundedCache,
 )
 
@@ -96,6 +41,7 @@ if TYPE_CHECKING:
 
     from deepmd.execution.kernels.fitting.graph import (
         FittingArguments,
+        FittingLayout,
     )
     from deepmd.execution.programs.contract import (
         CanonicalRoute,
@@ -103,70 +49,39 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-#: First word of a fitting-route table (fitting/graph_fitting.cu).
+#: First word of the native fitting route table.
 ROUTE_TABLE_MAGIC = 0x52545431
-#: Route of the per-layer kernels (fitting/graph_fitting.h).
+#: Force per-layer kernels or defer to the native routing rules.
 PER_LAYER = -1
-#: Choice of a table that leaves the run to the rules of the operator
-#: (fitting/graph_fitting.h).
 RULES = 0
-#: Relative gain within which a route counts as equally fast as that of the
-#: rules. A route other than that of the rules is a candidate where its median
-#: gain over the rules in the alternating replays of a sample exceeds its bound
-#: (:func:`_bound`), the tie or a larger half-range of its per-capture gains. A
-#: candidate replaces the route of the rules only if it loses to that route by
-#: no more than the tie on the trains of one route at a time.
+#: Relative tolerance for comparing replay times.
 TIE = 0.01
-#: Atoms per Å³ of the synthetic systems: diamond, the density of the benchmark
-#: systems.
+#: Synthetic bulk density in atoms per Å³.
 DENSITY = 0.176
-#: Seed of the synthetic systems. The system of a run size is drawn from this
-#: seed and the size, so that it does not depend on the order of the samples.
+#: Each system depends only on this seed and its size.
 SEED = 20261018
-#: Largest run size measured for an operator that evaluates the whole node
-#: axis at once (a node tile of zero), beyond which the choice of the last
-#: interval extends; an operator of node tiles is measured up to its tile.
+#: Untiled operators reuse the final interval beyond the largest measured run.
 MAX_RUN_NODES = 131_072
-#: Run sizes over which every route keeps the grids of its kernels.
+#: Node count per block of a tiled grid.
 BLOCK = 32
-#: Node types of the synthetic systems, drawn at random up to the type count of
-#: the model, as a system of a few elements.
+#: Upper bound on the number of atom types in synthetic systems.
 SYNTHETIC_TYPES = 3
-#: Captures of the operator per route in the stages of one sample, and the
-#: timed replays of every capture. The speed of a captured graph depends on
-#: where its memory lies: at large runs the medians of different captures of
-#: one route scatter by several percent, more than the replays of one capture
-#: do, so a sample decides on the gains of several captures. The first replays of a
-#: capture understate the differences between routes, so every capture takes
-#: untimed warm-up replays first.
+#: Several captures sample variation in graph memory placement.
 STAGE_CAPTURES = (1, 2, 4)
 STAGE_REPLAYS = 3
 WARMUP_REPLAYS = 2
-#: Margins of the stages but the last. A sample decides after such a stage
-#: where the median gain of every route other than that of the rules lies
-#: farther than the margin of the stage from its bound, and after the first
-#: stage only where no route exceeds its bound, so that a departure from the
-#: rules rests on at least three captures, those of the first two stages; the
-#: last stage always decides.
+#: Distances from the gain threshold for early stopping after each stage.
 STAGE_MARGINS = (0.04, 0.015)
-#: Replays per capture of a route whose replay takes less than
-#: SHORT_REPLAY_MS, which cost little.
+#: Short replays use more timing samples per capture.
 SHORT_STAGE_REPLAYS = 9
 SHORT_REPLAY_MS = 2.0
-#: Least device time, in ms, of the replays of a route that lead in to its
-#: timed train, and the device time of the chunks in which the lead-in is
-#: timed. A board at its power limit settles the clock of its multiprocessors
-#: on the power draw of a route within about 0.4 s of switching to it (an L20
-#: at its 350 W limit), so a train is timed only after half a second of its own
-#: replays.
+#: Warm up each route separately before timing its sustained replays.
 LEAD_IN_MS = 500.0
 LEAD_IN_CHUNK_MS = 50.0
-#: Least number of timed replays of a train, and the device time, in ms, that
-#: they span at about the replay time of the lead-in.
+#: Minimum count and target duration of a sustained run.
 TRAIN_REPLAYS = 9
 TRAIN_MS = 100.0
-#: Captures of the trains of each composition of a sample
-#: (:meth:`_RouteBench._train_gain`).
+#: Alternate the capture order to limit sensitivity to clock drift.
 TRAIN_CAPTURES = 2
 
 
@@ -205,22 +120,31 @@ def network_key(fitting: Any) -> tuple | None:
         ``None`` for a network the fused operator cannot evaluate.
     """
     from deepmd.execution.kernels.fitting.graph import (
-        fitting_eligible,
-        fitting_operator_arguments,
+        fitting_layout,
     )
 
-    if not fitting_eligible(fitting):
-        return None
-    network = fitting_operator_arguments(fitting)
-    widths = tuple(
-        int(w.shape[1]) // network.columns_per_channel for w in network.weights
+    layout = fitting_layout(fitting)
+    return None if isinstance(layout, str) else _layout_key(layout)
+
+
+def _layout_key(layout: FittingLayout) -> tuple:
+    from deepmd.execution.kernels.fitting.graph import (
+        hidden_width,
     )
+
     return (
-        int(network.weights[0].shape[0]),
-        widths,
-        tuple(int(r) for r in network.residuals),
-        int(network.activation),
+        int(layout.hidden[0].w.shape[0]),
+        tuple(hidden_width(layer.w, layout.activation) for layer in layout.hidden),
+        tuple(int(layer.resnet) for layer in layout.hidden),
+        layout.activation,
     )
+
+
+def _encode_table(
+    fingerprint: tuple[int, ...], bounds: list[int], choices: list[int]
+) -> tuple[int, ...]:
+    """Pack the native header, inclusive interval bounds and route codes."""
+    return (ROUTE_TABLE_MAGIC, *fingerprint, len(choices), *bounds, *choices)
 
 
 def _fingerprint(device: torch.device) -> tuple[int, ...]:
@@ -238,8 +162,17 @@ def _workload(
 ) -> _Workload:
     """Resolve the engine's run bound and benchmark for the selected device.
 
-    The tuner queries the deployment device. Tracing supplies its cached
-    fingerprint so the graph contains no device query.
+    The engine supplies a maximum run size and a block preparation function.
+    DPA4C measures the head inside its first compact block. An engine returning
+    ``None`` for the function measures the head alone on synthetic descriptor
+    rows. Direct calls to the native routed operator can also force a choice.
+
+    Measurements are shared by device, fingerprint, run bound, preparation
+    function and network key. These identify the available fitting kernels
+    and the run sizes they serve. The sampled block also depends on the
+    descriptor cutoff, type count, spin and pair potential. Those properties
+    do not partition the cache, so a reused table describes the original
+    samples only. Tracing reads the cached fingerprint without querying CUDA.
     """
     from deepmd.execution.kernels.fitting.graph import (
         node_tile,
@@ -317,33 +250,19 @@ def _bulk_graph(rcut: float, node_count: int, device: torch.device) -> Any:
     )
     order = torch.argsort(torch.linalg.vector_norm(vector, dim=-1), stable=True)
     n_node = torch.tensor([node_count], dtype=torch.int64, device=device)
-    graph = canonical_graph_from_pairs(
-        center[order], source[order], vector[order], n_node, node_count
-    )
-    # The operator reads the source CSR only for the per-atom virial, which
-    # LAMMPS declines; it takes two-entry placeholders in its place.
-    return dataclasses.replace(
-        graph,
-        source_row_ptr=graph.source_row_ptr.new_zeros(2),
-        source_order=graph.source_order.new_zeros(2),
+    # The sampled operator omits atomic virials and needs no source CSR.
+    return canonical_graph_from_pairs(
+        center[order],
+        source[order],
+        vector[order],
+        n_node,
+        node_count,
+        with_source_csr=False,
     )
 
 
 class _RouteBench:
-    """Times the selected fitting workload on synthetic inputs.
-
-    The benchmark keeps four counters.
-
-    - ``samples``, the samples of run sizes that it times, those of the
-      bisections of bands included;
-    - ``checked``, the samples that it times on trains;
-    - ``overturned``, the samples in which the trains refuse the candidate of
-      the largest gain in the alternating replays; a sample of two routes
-      besides that of the rules, which runs no alternating replays, never
-      counts;
-    - ``replays``, the replays of the alternating rounds of the samples and
-      those of the trains, their lead-ins included.
-    """
+    """Compare candidate routes for the engine's synthetic workload."""
 
     def __init__(
         self,
@@ -376,10 +295,6 @@ class _RouteBench:
         self.overturned = 0
         self.replays = 0
 
-    def single(self, choice: int) -> list[int]:
-        """Return the table that names ``choice`` for every run size."""
-        return [ROUTE_TABLE_MAGIC, *self.fingerprint, 1, choice]
-
     def _inputs(self, node_count: int) -> tuple:
         raise NotImplementedError
 
@@ -405,7 +320,7 @@ class _RouteBench:
         pool = None
         shift = rotation % len(choices)
         for choice in choices[shift:] + choices[:shift]:
-            table = self.single(choice)
+            table = list(_encode_table(self.fingerprint, [], [choice]))
 
             def call(table: list[int] = table) -> Any:
                 return self._evaluate(inputs, table)
@@ -446,26 +361,12 @@ class _RouteBench:
         self.replays += replays * len(choices)
 
     def winner(self, node_count: int, rule: int, choices: list[int]) -> int:
-        """Return the fastest route on one run size.
+        """Choose one route for this run size.
 
-        Within one capture of the operator the replays of the routes
-        alternate, so every route replays at the same clocks of the device,
-        and the gain of a route over the route of the rules is the ratio of
-        their median replay times, less one. A route is a candidate where its
-        median gain over the captures of the sample exceeds its bound
-        (:func:`_bound`); a deployment captures the operator once and replays
-        that capture, so a gain within the half-range of the per-capture gains
-        is not one that it reliably sees. The sample takes further captures
-        while the gain of any route lies near its bound, and a departure from
-        the rules rests on at least three captures (:data:`STAGE_MARGINS`).
-        The candidates are checked on trains of one route at a time in the
-        order of their gains, and the first that holds there takes the run
-        size (:meth:`_departure`).
-
-        The bisection of a band compares the two routes that won at its ends.
-        Where neither of them is that of the rules, ``choices`` holds these two
-        alone, and the trains decide between them (:meth:`_faster_on_trains`);
-        where one of them is, the sample runs as above.
+        A candidate must beat the rule by more than the gain threshold
+        across interleaved captures. A positive first stage requires at
+        least one more stage. During bisection two alternatives to the
+        rule compete directly in sustained runs.
         """
         if len(choices) == 1:
             return choices[0]
@@ -474,8 +375,7 @@ class _RouteBench:
         if rule not in choices:
             first, second = choices
             return self._faster_on_trains(inputs, first, second)
-        # One untimed round brings the clocks of the device to the load of the
-        # sample, and sets the replays of its captures.
+        # Select the replay count and warm up before collecting samples.
         graphs = self._capture(inputs, choices, 0)
         short = self._replay_ms(graphs[choices[0]]) < SHORT_REPLAY_MS
         replays = SHORT_STAGE_REPLAYS if short else STAGE_REPLAYS
@@ -494,38 +394,15 @@ class _RouteBench:
                 medians = {choice: statistics.median(v) for choice, v in times.items()}
                 for choice in rivals:
                     gains[choice].append(medians[rule] / medians[choice] - 1.0)
-            margins = [
-                statistics.median(gains[choice]) - _bound(gains[choice])
-                for choice in rivals
-            ]
-            settled = stage > 0 or max(margins) <= 0.0
-            if stage == len(STAGE_MARGINS) or (
-                settled
-                and all(abs(margin) > STAGE_MARGINS[stage] for margin in margins)
-            ):
-                break
-        candidates = sorted(
-            (
-                choice
-                for choice, margin in zip(rivals, margins, strict=True)
-                if margin > 0.0
-            ),
-            key=lambda choice: statistics.median(gains[choice]),
-            reverse=True,
-        )
-        return self._departure(inputs, rule, candidates)
+            candidates = _rank_candidates(gains, stage)
+            if candidates is not None:
+                return self._departure(inputs, rule, candidates)
+        raise RuntimeError("Fitting route sampling exhausted the capture schedule.")
 
     def _departure(self, inputs: tuple, rule: int, candidates: list[int]) -> int:
-        """Return the first of ``candidates`` that holds on trains, or the rules.
+        """Accept the first candidate within ``TIE`` of the rule on every composition.
 
-        A candidate holds where its median gain over the route of the rules on
-        the trains is at least ``-TIE`` for every composition of
-        :meth:`_compositions`: within the tie, two routes count as equally fast,
-        on trains as in the alternating replays. The check of a candidate stops
-        at the first composition on which it loses by more. A sample counts as
-        overturned where the trains refuse the candidate of the largest gain,
-        whether a later candidate or the route of the rules then takes the run
-        size.
+        Count a reversal when the leading candidate fails this check.
         """
         if not candidates:
             return rule
@@ -541,12 +418,7 @@ class _RouteBench:
         return rule
 
     def _faster_on_trains(self, inputs: tuple, first: int, second: int) -> int:
-        """Return the faster of two routes on trains of one route at a time.
-
-        The second route is faster where the mean, over the compositions of
-        :meth:`_compositions`, of its median gains over the first on the trains
-        is positive, and the first route otherwise.
-        """
+        """Choose the second route only for a positive mean gain over compositions."""
         self.checked += 1
         gains = [
             self._train_gain(nodes, first, second)
@@ -555,12 +427,7 @@ class _RouteBench:
         return second if statistics.mean(gains) > 0.0 else first
 
     def _train_gain(self, inputs: tuple, incumbent: int, rival: int) -> float:
-        """Return the median gain of ``rival`` over ``incumbent`` on trains.
-
-        Each capture times a train of each route (:meth:`_train_ms`); the
-        captures alternate the order of the two routes, so that a drift of the
-        clocks cancels in the median gain.
-        """
+        """Return the median relative gain over alternating capture orders."""
         gains = []
         for capture in range(TRAIN_CAPTURES):
             graphs = self._capture(inputs, [incumbent, rival], capture)
@@ -571,16 +438,7 @@ class _RouteBench:
         return statistics.median(gains)
 
     def _train_ms(self, graph: Any) -> float:
-        """Return the median replay time, in ms, of a train of one route.
-
-        The timed replays follow a lead-in of at least :data:`LEAD_IN_MS` of
-        device time, after which a board at its power limit has settled its
-        clocks on the route. The lead-in accumulates device time in chunks of
-        about :data:`LEAD_IN_CHUNK_MS`, sized from the time of its first
-        replay. The train spans about :data:`TRAIN_MS` of device time at the
-        mean replay time of the lead-in, in at least :data:`TRAIN_REPLAYS`
-        replays.
-        """
+        """Estimate the repeat count during warmup and return the median time in ms."""
         replay_ms = self._replay_ms(graph)
         chunk = max(1, math.ceil(LEAD_IN_CHUNK_MS / replay_ms))
         lead_in_ms, lead_in = replay_ms, 1
@@ -651,12 +509,7 @@ class _BlockBench(_RouteBench):
         return graph, self.atype[:node_count], spin
 
     def _compositions(self, inputs: tuple) -> list[tuple]:
-        """Return the compositions of the trains of a sample.
-
-        The trains run the graph of the sample with every node of the first
-        node type and with the node types of the sample; for a model of one
-        node type the two coincide, and the trains run it once.
-        """
+        """Compare uniform and sampled compositions when the model has several types."""
         graph, atype, spin = inputs
         one_type = (graph, self.one_type[: atype.shape[0]], spin)
         return [one_type] if self.types == 1 else [one_type, inputs]
@@ -710,26 +563,38 @@ class _FittingBench(_RouteBench):
         )
 
 
-def _bound(gains: list[float]) -> float:
-    """Return the median gain that a route must exceed in the alternating replays.
+def _rank_candidates(gains: dict[int, list[float]], stage: int) -> list[int] | None:
+    """Rank gains above their noise bound, or request another sampling stage.
 
-    The bound is :data:`TIE`, or the half-range of the per-capture gains of
-    the route where that is larger.
+    An improvement must exceed both the tie tolerance and half of its
+    observed range. The first stage can only reject candidates. Later
+    stages continue while any gain lies close to its acceptance boundary.
     """
-    return max(TIE, 0.5 * (max(gains) - min(gains)))
+    medians = {key: statistics.median(values) for key, values in gains.items()}
+    margins = {
+        key: medians[key] - max(TIE, 0.5 * (max(values) - min(values)))
+        for key, values in gains.items()
+    }
+    admitted = [key for key, margin in margins.items() if margin > 0]
+    if stage < len(STAGE_MARGINS) and (
+        (stage == 0 and admitted)
+        or any(abs(margin) <= STAGE_MARGINS[stage] for margin in margins.values())
+    ):
+        return None
+    return sorted(admitted, key=medians.__getitem__, reverse=True)
 
 
 def _choices(
-    device: torch.device, width: int, node_count: int, activation: int = 0, din: int = 0
+    device: torch.device, network: FittingArguments, node_count: int
 ) -> list[int]:
     from deepmd.execution.kernels.fitting.graph import (
         SWIGLU,
     )
 
     fused = torch.ops.deepmd.graph_fitting_route_choices(
-        device.index, width, node_count, activation, din
+        device.index, network.weights, node_count, network.activation
     )
-    return fused if activation == SWIGLU else [PER_LAYER, *fused]
+    return fused if network.activation == SWIGLU else [PER_LAYER, *fused]
 
 
 def _measure(
@@ -740,9 +605,13 @@ def _measure(
     The intervals cover the run sizes up to ``largest``; the last one extends
     beyond it.
     """
+    from deepmd.execution.kernels.fitting.graph import (
+        hidden_width,
+    )
+
     device = bench.device
-    din, columns = network.weights[0].shape
-    width = columns // network.columns_per_channel
+    din = network.weights[0].shape[0]
+    width = hidden_width(network.weights[0], network.activation)
     bounds = torch.ops.deepmd.graph_fitting_route_bands(
         device.index, width, din, largest, network.activation
     )
@@ -752,7 +621,7 @@ def _measure(
         rule = torch.ops.deepmd.graph_fitting_route_rule(
             network.weights, high, network.activation
         )
-        choices = _choices(device, width, high, network.activation, din)
+        choices = _choices(device, network, high)
         if rule not in choices:
             choices.append(rule)
         first = bench.winner(low, rule, choices)
@@ -777,11 +646,8 @@ def _measure(
             intervals.append((BLOCK * lo, first, rule))
             intervals.append((high, last, rule))
         low = high + 1
-    # The table records the rules for every interval that they route as
-    # measured, so that the operator evaluates them there as it does without a
-    # table; naming their route instead would skip that evaluation and its side
-    # effects, such as the loading of the fused kernels that the occupancy
-    # queries of the rules perform under lazy module loading.
+    # Keep the native rule when it agrees with the measurement. Its
+    # occupancy queries can also trigger lazy loading of the fused kernels.
     merged: list[tuple[int, int]] = []
     for high, route, rule in intervals:
         choice = RULES if route == rule else route
@@ -790,29 +656,6 @@ def _measure(
         else:
             merged.append((high, choice))
     return [high for high, _ in merged[:-1]], [choice for _, choice in merged]
-
-
-@torch.no_grad()
-def prepare_fitting_weights(networks: tuple[torch.nn.Module, ...]) -> None:
-    """Pack the immutable weight transposes of the fused canonical networks.
-
-    Each layer occupies one row-major sheet with shape (dout, pitch).
-    The backward streams float4 quads, so its row pitch rounds din up to
-    four elements, including on a descriptor with an unaligned width.
-    """
-    from deepmd.execution.kernels.fitting.graph import (
-        fitting_operator_arguments,
-    )
-
-    for fitting in networks:
-        weights = fitting_operator_arguments(fitting).weights
-        planes = [
-            torch.nn.functional.pad(w.mT, (0, -w.shape[0] % 4)).flatten()
-            for w in weights
-        ]
-        fitting.register_buffer(
-            "_fitting_transposed", torch.cat(planes), persistent=False
-        )
 
 
 def _tune_network(
@@ -824,46 +667,51 @@ def _tune_network(
     """Measure the routes of one selected fitting network.
 
     A no-op for a network and device whose table is already measured in this
-    process, and for a width of which no fused shape runs on the device.
+    process, or when the device has no fused shape for the whole network.
     """
-    key = network_key(fitting)
-    if key is None or (workload, key) in _ROUTE_TABLES:
+    from deepmd.execution.kernels.fitting.graph import (
+        fitting_layout,
+    )
+
+    layout = fitting_layout(fitting)
+    if isinstance(layout, str):
         return
-    din, widths, _, activation = key
-    width = widths[0]
+    key = _layout_key(layout)
+    if (workload, key) in _ROUTE_TABLES:
+        return
+    weights = [layer.w for layer in layout.hidden]
     device, largest = workload.device, workload.largest
     if not any(
         torch.ops.deepmd.graph_fitting_route_choices(
-            device.index, width, nodes, activation, din
+            device.index, weights, nodes, layout.activation
         )
         for nodes in (1, largest)
     ):
-        # No fused shape of the width runs on the device, so the per-layer
-        # kernels serve every run, as the rules route them.
         return
     start = time.perf_counter()
-    # The neighbor search of the samples and the events that time their
-    # replays act on the current device, so the measurement makes the device
-    # of the freeze current; the search launched on another device than that
-    # of its positions would read them out of bounds.
+    # The neighbor search and timing events use the current CUDA device.
+    # Select the deployment device that owns the sample positions.
     with torch.cuda.device(device), torch.no_grad():
         benchmark = _FittingBench if workload.prepare_block is None else _BlockBench
         bench = benchmark(route, workload, fitting, atom_bias)
         bounds, choices = _measure(bench, bench.network, largest)
-    table = (ROUTE_TABLE_MAGIC, *workload.fingerprint, len(choices), *bounds, *choices)
-    _ROUTE_TABLES[(workload, key)] = table
+    _ROUTE_TABLES[(workload, key)] = _encode_table(
+        workload.fingerprint, bounds, choices
+    )
     log.info(
-        "Measured the fitting routes of hidden width %d on %s in %.1f s "
-        "(%d samples, %d of them checked on trains of one route and %d of "
-        "these overturned, %d replays): %d intervals, bounds %s, choices %s",
-        width,
+        "Tuned fitting routes for width %d on %s in %.1f s (%d samples, %d intervals).",
+        key[1][0],
         torch.cuda.get_device_name(device),
         time.perf_counter() - start,
         bench.samples,
+        len(choices),
+    )
+    log.debug(
+        "Fitting route measurement used %d replays and %d sustained comparisons "
+        "with %d reversals. Interval bounds %s, choices %s.",
+        bench.replays,
         bench.checked,
         bench.overturned,
-        bench.replays,
-        len(choices),
         bounds,
         choices,
     )

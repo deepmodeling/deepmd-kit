@@ -17,16 +17,13 @@ from deepmd.dpmodel.neighbor.default import (
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
-    apply_pair_exclusion,
     build_bounded_graph,
     build_external_graph,
 )
 from deepmd.dpmodel.neighbor.graph.builder import (
     ImageEdges,
+    finalize_ranked_graph,
     ranked_image_graph,
-)
-from deepmd.dpmodel.neighbor.graph.selection import (
-    ordered_edge_view,
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
@@ -101,6 +98,14 @@ class AdaptiveNeighborList(NeighborList):
         return self._native
 
 
+def validate_nlist_backend(method: str) -> None:
+    """Check the bounded search name before applying model-specific rules."""
+    supported = ("auto", "native", "vesin", "nv")
+    if method not in supported:
+        choices = ", ".join(map(repr, supported))
+        raise ValueError(f"Unknown nlist_backend {method!r}. Choose one of {choices}.")
+
+
 def make_neighbor_list(
     method: str,
     device: torch.device,
@@ -109,8 +114,7 @@ def make_neighbor_list(
     search: VesinNeighborSearch | None = None,
 ) -> NeighborList | None:
     """Choose a bounded neighbor strategy. None selects native row construction."""
-    if method == "native":
-        return None
+    validate_nlist_backend(method)
     if method == "auto":
         if is_vesin_torch_available(device) or is_nv_available(device):
             return AdaptiveNeighborList(skin=skin, search=search)
@@ -119,11 +123,9 @@ def make_neighbor_list(
         require_vesin_available(device)
         return VesinNeighborList(skin=skin, search=search)
     if method == "nv":
-        require_nv_available(device, "NV neighbor search")
+        require_nv_available(device)
         return NvNeighborList()
-    raise ValueError(
-        f"Unknown neighbor backend {method!r}; expected 'auto', 'native', 'vesin', or 'nv'."
-    )
+    return None
 
 
 def build_ranked_graph(
@@ -165,10 +167,9 @@ def build_ranked_graph(
             coord_dtype=coord_dtype,
             preserve_holes=not sort_neighbors,
         )
-        filtered = apply_pair_exclusion(graph, atype.reshape(-1), pair_excl)
-        if sort_neighbors and filtered is not graph:
-            filtered = ordered_edge_view(filtered, torch.where(filtered.edge_mask)[0])
-        return filtered
+        return finalize_ranked_graph(
+            graph, atype, pair_excl, sort_neighbors=sort_neighbors
+        )
     if type(neighbor_list) not in (NvNeighborList, VesinNeighborList):
         return build_external_graph(
             coords,
@@ -183,7 +184,16 @@ def build_ranked_graph(
             sort_neighbors=sort_neighbors,
             mixed_types=mixed_types,
         )
-    edges, distance = neighbor_list.ranked_edges(coords, atype, box, rcut, sel)
+    has_pair_excl = pair_excl is not None and bool(pair_excl.get_exclude_types())
+    edges = neighbor_list.ranked_edges(
+        coords,
+        atype,
+        box,
+        rcut,
+        sel,
+        mixed_types=mixed_types,
+        require_order=sort_neighbors or has_pair_excl,
+    )
     return ranked_image_graph(
         edges,
         atype,
@@ -193,6 +203,5 @@ def build_ranked_graph(
         edge_dtype=edge_dtype,
         coord_dtype=coord_dtype,
         sort_neighbors=sort_neighbors,
-        distance=distance,
         mixed_types=mixed_types,
     )

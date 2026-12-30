@@ -8,6 +8,10 @@
 /*.out.json
 /*.out
 /*.out.[0-9]*
+/*/*.out
+/*/*.out.[0-9]*
+!/datasets/*.out
+!/datasets/*.out.[0-9]*
 
 # Data conversion and molecular gap prediction
 /converted/
@@ -26,6 +30,8 @@
 /spin-native.pt2
 /spin-virtual.pt2
 /log.lammps
+/frame/log.lammps
+/spin-*/log.lammps
 /nio.dump
 /spin.dump
 /RESTART

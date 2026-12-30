@@ -1,115 +1,58 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "pair_tab.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
-#include <iostream>
+#include <iomanip>
+#include <limits>
+#include <numeric>
+#include <sstream>
 #include <vector>
 
 #include "errors.h"
+#include "utilities.h"
 
-inline void _pair_tabulated_inter(double& ener,
-                                  double& fscale,
-                                  const double* table_info,
-                                  const double* table_data,
-                                  const double* dr) {
-  // info size: 3
-  const double& rmin = table_info[0];
-  const double& hh = table_info[1];
-  const double hi = 1. / hh;
-  const unsigned nspline = unsigned(table_info[2] + 0.1);
-  const unsigned ndata = nspline * 4;
+namespace {
 
-  double r2 = dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2];
-  double rr = sqrt(r2);
-  double uu = (rr - rmin) * hi;
-  // std::cout << rr << " " << rmin << " " << hh << " " << uu << std::endl;
-  if (uu < 0) {
-    std::cerr << "coord go beyond table lower boundary" << std::endl;
-    throw deepmd::deepmd_exception();
-  }
-  int idx = uu;
-  if (idx >= nspline) {
-    fscale = ener = 0;
-    return;
-  }
-  uu -= idx;
-  assert(idx >= 0);
-  assert(uu >= 0 && uu < 1);
+struct PairTable {
+  double minimum;
+  double inverse_step;
+  int intervals;
+  int types;
 
-  const double& a3 = table_data[4 * idx + 0];
-  const double& a2 = table_data[4 * idx + 1];
-  const double& a1 = table_data[4 * idx + 2];
-  const double& a0 = table_data[4 * idx + 3];
+  explicit PairTable(const double* info)
+      : minimum(info[0]),
+        inverse_step(1. / info[1]),
+        intervals(static_cast<int>(info[2] + 0.1)),
+        types(static_cast<int>(info[3] + 0.1)) {}
 
-  double etmp = (a3 * uu + a2) * uu + a1;
-  ener = etmp * uu + a0;
-  fscale = (2. * a3 * uu + a2) * uu + etmp;
-  fscale *= -hi;
-}
-
-template <typename FPTYPE>
-void _pair_tab_jloop(FPTYPE* energy,
-                     FPTYPE* force,
-                     FPTYPE* virial,
-                     int& jiter,
-                     const int& i_idx,
-                     const int& nnei,
-                     const int& i_type_shift,
-                     const double* p_table_info,
-                     const double* p_table_data,
-                     const int& tab_stride,
-                     const FPTYPE* rij,
-                     const FPTYPE* scale,
-                     const int* type,
-                     const int* nlist,
-                     const int* natoms,
-                     const std::vector<int>& sel) {
-  const FPTYPE i_scale = scale[i_idx];
-  for (int ss = 0; ss < sel.size(); ++ss) {
-    int j_type = ss;
-    const double* cur_table_data =
-        p_table_data + (i_type_shift + j_type) * tab_stride;
-    for (int jj = 0; jj < sel[ss]; ++jj) {
-      int j_idx = nlist[i_idx * nnei + jiter];
-      if (j_idx < 0) {
-        jiter++;
-        continue;
-      }
-      assert(j_type == type[j_idx]);
-      double dr[3];
-      for (int dd = 0; dd < 3; ++dd) {
-        dr[dd] = rij[(i_idx * nnei + jiter) * 3 + dd];
-      }
-      double r2 = dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2];
-      double ri = 1. / sqrt(r2);
-      double ener, fscale;
-      _pair_tabulated_inter(ener, fscale, p_table_info, cur_table_data, dr);
-      energy[i_idx] += 0.5 * ener;
-      for (int dd = 0; dd < 3; ++dd) {
-        force[i_idx * 3 + dd] -= fscale * dr[dd] * ri * 0.5 * i_scale;
-        force[j_idx * 3 + dd] += fscale * dr[dd] * ri * 0.5 * i_scale;
-      }
-      for (int dd0 = 0; dd0 < 3; ++dd0) {
-        for (int dd1 = 0; dd1 < 3; ++dd1) {
-          virial[i_idx * 9 + dd0 * 3 + dd1] +=
-              0.5 * fscale * dr[dd0] * dr[dd1] * ri * 0.5 * i_scale;
-          virial[j_idx * 9 + dd0 * 3 + dd1] +=
-              0.5 * fscale * dr[dd0] * dr[dd1] * ri * 0.5 * i_scale;
-        }
-      }
-      jiter++;
+  void evaluate(double& energy,
+                double& force,
+                const double* coefficients,
+                double distance) const {
+    const double position = (distance - minimum) * inverse_step;
+    if (position < 0) {
+      std::ostringstream message;
+      message << std::setprecision(std::numeric_limits<double>::max_digits10)
+              << "Pair distance " << distance
+              << " is below the minimum tabulated distance " << minimum << '.';
+      throw deepmd::deepmd_exception(message.str());
     }
+    if (position >= intervals) {
+      energy = force = 0;
+      return;
+    }
+    const int index = static_cast<int>(position);
+    const double x = position - index;
+    const double* c = coefficients + 4 * index;
+    const double partial = (c[0] * x + c[1]) * x + c[2];
+    energy = partial * x + c[3];
+    force = ((2. * c[0] * x + c[1]) * x + partial) * -inverse_step;
   }
-}
+};
 
-inline void _cum_sum(std::vector<int>& sec, const std::vector<int>& n_sel) {
-  sec.resize(n_sel.size() + 1);
-  sec[0] = 0;
-  for (int ii = 1; ii < sec.size(); ++ii) {
-    sec[ii] = sec[ii - 1] + n_sel[ii - 1];
-  }
-}
+}  // namespace
 
 template <typename FPTYPE>
 void deepmd::pair_tab_cpu(FPTYPE* energy,
@@ -124,48 +67,62 @@ void deepmd::pair_tab_cpu(FPTYPE* energy,
                           const int* natoms,
                           const std::vector<int>& sel_a,
                           const std::vector<int>& sel_r) {
-  std::vector<int> sec_a;
-  std::vector<int> sec_r;
-  _cum_sum(sec_a, sel_a);
-  _cum_sum(sec_r, sel_r);
+  const PairTable table(p_table_info);
   const int nloc = natoms[0];
   const int nall = natoms[1];
-  const int nnei = sec_a.back() + sec_r.back();
-  const int ntypes = int(p_table_info[3] + 0.1);
-  const int nspline = p_table_info[2] + 0.1;
-  const int tab_stride = 4 * nspline;
+  const int nnei = std::accumulate(sel_a.begin(), sel_a.end(), 0) +
+                   std::accumulate(sel_r.begin(), sel_r.end(), 0);
+  std::fill_n(energy, nloc, FPTYPE(0));
+  std::fill_n(force, 3 * nall, FPTYPE(0));
+  std::fill_n(virial, 9 * nall, FPTYPE(0));
 
-  // fill results with 0
-  for (int ii = 0; ii < nloc; ++ii) {
-    int i_idx = ii;
-    energy[i_idx] = 0;
-  }
-  for (int ii = 0; ii < nall; ++ii) {
-    int i_idx = ii;
-    force[i_idx * 3 + 0] = (FPTYPE)0.;
-    force[i_idx * 3 + 1] = (FPTYPE)0.;
-    force[i_idx * 3 + 2] = (FPTYPE)0.;
-    for (int dd = 0; dd < 9; ++dd) {
-      virial[i_idx * 9 + dd] = (FPTYPE)0.;
+  const auto accumulate = [&](int i, int slot, int neighbor_type,
+                              const double* coefficients) {
+    const int j = nlist[slot];
+    if (j < 0) {
+      return;
     }
-  }
-  // compute force of a frame
-  int i_idx = 0;
-  for (int tt = 0; tt < ntypes; ++tt) {
-    for (int ii = 0; ii < natoms[2 + tt]; ++ii) {
-      int i_type = type[i_idx];
-      assert(i_type == tt);
-      const int i_type_shift = i_type * ntypes;
-      int jiter = 0;
-      // a neighbor
-      _pair_tab_jloop(energy, force, virial, jiter, i_idx, nnei, i_type_shift,
-                      p_table_info, p_table_data, tab_stride, rij, scale, type,
-                      nlist, natoms, sel_a);
-      // r neighbor
-      _pair_tab_jloop(energy, force, virial, jiter, i_idx, nnei, i_type_shift,
-                      p_table_info, p_table_data, tab_stride, rij, scale, type,
-                      nlist, natoms, sel_r);
-      i_idx++;
+    assert(type[j] == neighbor_type);
+    const double dr[3] = {rij[3 * slot], rij[3 * slot + 1], rij[3 * slot + 2]};
+    const double distance = std::sqrt(dot3(dr, dr));
+    double value, radial_force;
+    table.evaluate(value, radial_force, coefficients, distance);
+    const double inverse = 1. / distance;
+    energy[i] += 0.5 * value;
+    for (int d = 0; d < 3; ++d) {
+      const double f = radial_force * dr[d] * inverse * 0.5 * scale[i];
+      force[3 * i + d] -= f;
+      force[3 * j + d] += f;
+      for (int k = 0; k < 3; ++k) {
+        const double v =
+            0.5 * radial_force * dr[d] * dr[k] * inverse * 0.5 * scale[i];
+        virial[9 * i + 3 * d + k] += v;
+        virial[9 * j + 3 * d + k] += v;
+      }
+    }
+  };
+
+  // Slots are grouped by type within each angular or radial section.
+  const auto accumulate_row = [&](int i, int center_type) {
+    assert(type[i] == center_type);
+    int slot = i * nnei;
+    for (const auto* counts : {&sel_a, &sel_r}) {
+      for (std::size_t u = 0; u < counts->size(); ++u) {
+        const double* coefficients =
+            p_table_data +
+            (center_type * table.types + u) * 4 * table.intervals;
+        for (int k = 0; k < (*counts)[u]; ++k, ++slot) {
+          accumulate(i, slot, u, coefficients);
+        }
+      }
+    }
+  };
+
+  int i = 0;
+  for (int t = 0; t < table.types; ++t) {
+    const int end = i + natoms[2 + t];
+    for (; i < end; ++i) {
+      accumulate_row(i, t);
     }
   }
 }

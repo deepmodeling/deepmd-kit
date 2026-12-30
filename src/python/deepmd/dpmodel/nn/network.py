@@ -19,8 +19,6 @@ from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
     to_numpy_array,
-    xp_add_at,
-    xp_bincount,
     xp_erf,
     xp_sigmoid,
 )
@@ -39,15 +37,76 @@ from deepmd.dpmodel.nn.seed import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
 
+VALID_ACTIVATION = (
+    "gelu",
+    "gelu_erf",
+    "gelu_tf",
+    "linear",
+    "none",
+    "relu",
+    "relu6",
+    "sigmoid",
+    "silu",
+    "silut",
+    "softplus",
+    "tanh",
+)
+ACTIVATION_PARAMETERS = (
+    'Use "silut:<threshold>" to set the SiLU-to-tanh transition (default 3.0).'
+)
+GELU_SCALE = math.sqrt(2 / math.pi)
+GELU_CUBIC = 0.044715
 
-def sigmoid_t(x: Array) -> Array:
-    """Sigmoid."""
-    return xp_sigmoid(x)
+
+def canonical_activation(name: str) -> str:
+    """Resolve the operation name while leaving SiLU parameters in the input."""
+    name = name.lower()
+    if name == "gelu_tf":
+        return "gelu"
+    if name == "none":
+        return "linear"
+    # Existing records also use custom_silu with an optional threshold.
+    if name.partition(":")[0] in ("silut", "custom_silu"):
+        return "silut"
+    return name
+
+
+def resolve_swiglu_hidden_width(width: int, multiple: int = 8) -> int:
+    r"""Round the parameter-matched SwiGLU width :math:`8d/3` up to a multiple.
+
+    The hidden affine map produces twice this width for the value and gate.
+    """
+    if width <= 0:
+        raise ValueError(f"`width` must be positive, got {width}")
+    if multiple <= 0:
+        raise ValueError(f"`multiple` must be positive, got {multiple}")
+    numerator = 8 * int(width)
+    denominator = 3 * int(multiple)
+    return int(multiple) * ((numerator + denominator - 1) // denominator)
+
+
+def layer_trainability(trainable: bool | list[bool], n_layers: int) -> list[bool]:
+    """Resolve a training flag per layer, including any output projection."""
+    if isinstance(trainable, bool):
+        return [trainable] * n_layers
+    if len(trainable) != n_layers:
+        raise ValueError(
+            f"Expected {n_layers} layer trainability flags, got {len(trainable)}."
+        )
+    return list(trainable)
+
+
+def residual_copies(width_in: int, width_out: int) -> int:
+    """Number of copies of the input in a width-compatible residual."""
+    if width_out == width_in:
+        return 1
+    return 2 if width_out == 2 * width_in else 0
 
 
 def softplus_t(x: Array) -> Array:
@@ -66,7 +125,7 @@ class Identity(NativeOP):
         super().__init__()
 
     def call(self, x: Array) -> Array:
-        """The Identity operation layer."""
+        """Return the input unchanged."""
         return x
 
     def serialize(self) -> dict:
@@ -80,7 +139,35 @@ class Identity(NativeOP):
         return cls()
 
 
-class NativeLayer(NativeOP):
+def _weight_shape(variables: dict[str, Any], rank: int) -> tuple[int, ...]:
+    """Read the input and output dimensions from the stored weight."""
+    weight = variables["w"]
+    if weight is None or weight.ndim != rank:
+        raise ValueError(
+            f"Expected a rank-{rank} weight, got shape {np.shape(weight)}."
+        )
+    return tuple(weight.shape)
+
+
+class WeightedLayer(NativeOP):
+    """Bind trainable weights as parameters and frozen weights as buffers."""
+
+    def __init__(self, trainable: bool, precision: str) -> None:
+        self.trainable = trainable
+        self.precision = precision
+
+    def set_weight(self, name: str, value: Array | None) -> None:
+        """Replace a weight with the layer's training and checkpoint policy."""
+        if self.trainable:
+            set_parameter(self, name, value)
+        else:
+            set_buffer(self, name, value)
+
+    def dim_in(self) -> int:
+        return self.w.shape[0]
+
+
+class NativeLayer(WeightedLayer):
     r"""Native affine neural-network layer with optional residual connection.
 
     The activated branch is
@@ -129,12 +216,20 @@ class NativeLayer(NativeOP):
         precision: str = DEFAULT_PRECISION,
         seed: int | list[int] | None = None,
         trainable: bool = True,
+        *,
+        _variables: dict[str, Any] | None = None,
     ) -> None:
-        self.trainable = trainable
+        super().__init__(trainable, precision)
+        self.activation_function = (
+            activation_function if activation_function is not None else "none"
+        )
+        self.resnet = resnet
         prec = PRECISION_DICT[precision.lower()]
-        self.precision = precision
-        # A timestep scales the branch only for compatible residual widths.
-        use_timestep = use_timestep and (num_out == num_in or num_out == num_in * 2)
+        if _variables is not None:
+            # Expert increments bind after the plain weights define their shapes.
+            NativeLayer._load_variables(self, _variables)
+            return
+        use_timestep = use_timestep and residual_copies(num_in, num_out) > 0
         rng = np.random.default_rng(seed)
         # Weights have variance 1 / (num_in + num_out), biases have unit
         # variance, and residual steps have mean 0.1 and standard deviation
@@ -148,31 +243,13 @@ class NativeLayer(NativeOP):
             if use_timestep
             else None
         )
-        self._set_weight("w", weight)
-        self._set_weight("b", offset)
-        self._set_weight("idt", timestep)
-        self.activation_function = (
-            activation_function if activation_function is not None else "none"
-        )
-        self.resnet = resnet
-        self.check_type_consistency()
+        self.set_weight("w", weight)
+        self.set_weight("b", offset)
+        self.set_weight("idt", timestep)
         self.check_shape_consistency()
 
-    def _set_weight(self, name: str, value: Array | None) -> None:
-        """Frozen affine weights are persistent buffers in the model checkpoint."""
-        if self.trainable:
-            set_parameter(self, name, value)
-        else:
-            set_buffer(self, name, value)
-
     def serialize(self) -> dict:
-        """Serialize the layer to a dict.
-
-        Returns
-        -------
-        dict
-            The serialized layer.
-        """
+        """Record the concrete precision and optional affine vectors."""
         data = {
             "w": to_numpy_array(self.w),
             "b": to_numpy_array(self.b),
@@ -185,100 +262,36 @@ class NativeLayer(NativeOP):
             "use_timestep": self.idt is not None,
             "activation_function": self.activation_function,
             "resnet": self.resnet,
-            # make deterministic
-            "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+            "precision": precision_name(self.precision),
             "trainable": self.trainable,
             "@variables": data,
         }
 
     @classmethod
     def deserialize(cls, data: dict) -> "NativeLayer":
-        """Deserialize the layer from a dict.
-
-        Parameters
-        ----------
-        data : dict
-            The dict to deserialize from.
-        """
+        """Restore a matrix and flattened bias and timestep vectors."""
         data = data.copy()
         check_version_compatibility(data.pop("@version", 1), 2, 1)
         data.pop("@class", None)
         variables = data.pop("@variables")
-        assert variables["w"] is not None and len(variables["w"].shape) == 2
-        num_in, num_out = variables["w"].shape
-        obj = cls(num_in, num_out, **data)
-        obj._load_variables(variables)
-        return obj
+        return cls(*_weight_shape(variables, 2), _variables=variables, **data)
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        self._set_weight("w", variables["w"])
+        self.set_weight("w", variables["w"])
         for name in ("b", "idt"):
             value = variables.get(name)
-            self._set_weight(name, None if value is None else value.ravel())
+            self.set_weight(name, None if value is None else value.ravel())
         self.check_shape_consistency()
 
     def check_shape_consistency(self) -> None:
-        if self.b is not None and self.w.shape[1] != self.b.shape[0]:
-            raise ValueError(
-                f"dim 1 of w {self.w.shape[1]} is not equal to shape "
-                f"of b {self.b.shape[0]}",
-            )
-        if self.idt is not None and self.w.shape[1] != self.idt.shape[0]:
-            raise ValueError(
-                f"dim 1 of w {self.w.shape[1]} is not equal to shape "
-                f"of idt {self.idt.shape[0]}",
-            )
-
-    def check_type_consistency(self) -> None:
-        precision = self.precision
-
-        def check_var(var: Array | None) -> None:
-            if var is not None:
-                # Precision aliases (e.g. double and float64) denote one
-                # dtype even when their framework-specific names differ.
-                dtype_name = str(var.dtype).split(".")[-1]
-                assert PRECISION_DICT[dtype_name] is PRECISION_DICT[precision]
-
-        check_var(self.w)
-        check_var(self.b)
-        check_var(self.idt)
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        if key in ("w", "matrix"):
-            self._set_weight("w", value)
-        elif key in ("b", "bias"):
-            self._set_weight("b", value)
-        elif key == "idt":
-            self._set_weight("idt", value)
-        elif key == "activation_function":
-            self.activation_function = value
-        elif key == "resnet":
-            self.resnet = value
-        elif key == "precision":
-            self.precision = value
-        else:
-            raise KeyError(key)
-
-    def __getitem__(self, key: str) -> Any:
-        if key in ("w", "matrix"):
-            return self.w
-        elif key in ("b", "bias"):
-            return self.b
-        elif key == "idt":
-            return self.idt
-        elif key == "activation_function":
-            return self.activation_function
-        elif key == "resnet":
-            return self.resnet
-        elif key == "precision":
-            return self.precision
-        elif key == "trainable":
-            return self.trainable
-        else:
-            raise KeyError(key)
-
-    def dim_in(self) -> int:
-        return self.w.shape[0]
+        """Each stored vector has one entry per output feature."""
+        for name in ("b", "idt"):
+            value = getattr(self, name)
+            if value is not None and value.shape[0] != self.dim_out():
+                raise ValueError(
+                    f"Output width {self.dim_out()} does not match shape of {name} "
+                    f"{tuple(value.shape)}."
+                )
 
     def dim_out(self) -> int:
         return self.w.shape[1]
@@ -291,19 +304,11 @@ class NativeLayer(NativeOP):
         \mathbf d\odot\boldsymbol\phi(\mathbf x\mathbf W+\mathbf b)`, where
         :math:`\mathbf r` is the configured identity/duplicated residual and
         :math:`\mathbf d=\mathbf 1` when no timestep is used.
-
-        Parameters
-        ----------
-        x : Array
-            The input.
-
-        Returns
-        -------
-        np.ndarray
-            The output.
         """
         if self.w is None or self.activation_function is None:
-            raise ValueError("w, b, and activation_function must be set")
+            raise ValueError(
+                "The layer requires a weight matrix and an activation function."
+            )
         xp = array_api_compat.array_namespace(x)
         device = array_api_compat.device(x)
         w = xp.asarray(self.w[...], device=device)
@@ -313,27 +318,17 @@ class NativeLayer(NativeOP):
         return self._activate(x, y)
 
     def _activate(self, x: Array, y: Array) -> Array:
-        r"""Apply the activation, timestep, and residual operations to the affine output.
+        """Apply the activation, timestep, and residual to the affine output."""
+        return self.add_residual(x, self._activated_branch(x, y))
 
-        Parameters
-        ----------
-        x : Array
-            The input of the layer.
-        y : Array
-            The affine output :math:`\mathbf x\mathbf W+\mathbf b`.
-
-        Returns
-        -------
-        Array
-            The output of the layer.
-        """
-        y = self._activated_branch(x, y)
+    def add_residual(self, x: Array, y: Array) -> Array:
+        """Add the identity or duplicated input to the scaled activated branch."""
         if not self.resnet:
             return y
-        width_in, width_out = self.w.shape
-        if width_out == width_in:
+        copies = residual_copies(*self.w.shape)
+        if copies == 1:
             return y + x
-        if width_out == 2 * width_in:
+        if copies == 2:
             xp = array_api_compat.array_namespace(x)
             return y + xp.concat([x, x], axis=-1)
         return y
@@ -351,7 +346,8 @@ class NativeLayer(NativeOP):
 
 def silu_transition(name: str) -> tuple[float, float, float]:
     """Return the threshold, slope and value for a smooth SiLU-to-tanh join."""
-    threshold = float(name.split(":")[-1]) if ":" in name else 3.0
+    _, separator, value = name.partition(":")
+    threshold = float(value) if separator else 3.0
     sigmoid = 1.0 / (1.0 + math.exp(-threshold))
     value = threshold * sigmoid
     return threshold, sigmoid + value * (1.0 - sigmoid), value
@@ -359,15 +355,15 @@ def silu_transition(name: str) -> tuple[float, float, float]:
 
 def get_activation_fn(activation_function: str) -> Callable[[Array], Array]:
     """Resolve an activation function for Array API inputs."""
-    activation_function = activation_function.lower()
-    if activation_function == "tanh":
+    name = canonical_activation(activation_function)
+    if name == "tanh":
 
         def fn(x: Array) -> Array:
             xp = array_api_compat.array_namespace(x)
             return xp.tanh(x)
 
         return fn
-    elif activation_function == "relu":
+    elif name == "relu":
 
         def fn(x: Array) -> Array:
             xp = array_api_compat.array_namespace(x)
@@ -375,16 +371,14 @@ def get_activation_fn(activation_function: str) -> Callable[[Array], Array]:
             return x * xp.astype(x > 0, x.dtype)
 
         return fn
-    elif activation_function in ("gelu", "gelu_tf"):
+    elif name == "gelu":
 
         def fn(x: Array) -> Array:
             xp = array_api_compat.array_namespace(x)
-            return (
-                0.5 * x * (1 + xp.tanh(math.sqrt(2 / math.pi) * (x + 0.044715 * x**3)))
-            )
+            return 0.5 * x * (1 + xp.tanh(GELU_SCALE * (x + GELU_CUBIC * x**3)))
 
         return fn
-    elif activation_function == "gelu_erf":
+    elif name == "gelu_erf":
 
         def fn(x: Array) -> Array:
             xp = array_api_compat.array_namespace(x)
@@ -393,7 +387,7 @@ def get_activation_fn(activation_function: str) -> Callable[[Array], Array]:
             return 0.5 * x * (1 + xp_erf(x / xp.sqrt(xp.asarray(2.0, dtype=x.dtype))))
 
         return fn
-    elif activation_function == "relu6":
+    elif name == "relu6":
 
         def fn(x: Array) -> Array:
             xp = array_api_compat.array_namespace(x)
@@ -402,31 +396,29 @@ def get_activation_fn(activation_function: str) -> Callable[[Array], Array]:
             )
 
         return fn
-    elif activation_function == "softplus":
+    elif name == "softplus":
         return softplus_t
-    elif activation_function == "sigmoid":
-        return sigmoid_t
-    elif activation_function == "silu":
+    elif name == "sigmoid":
+        return xp_sigmoid
+    elif name == "silu":
 
         def fn(x: Array) -> Array:
-            return x * sigmoid_t(x)
+            return x * xp_sigmoid(x)
 
         return fn
-    elif activation_function.startswith("silut") or activation_function.startswith(
-        "custom_silu"
-    ):
+    elif name == "silut":
         threshold, slope, const = silu_transition(activation_function)
 
         def fn(x: Array) -> Array:
             xp = array_api_compat.array_namespace(x)
             return xp.where(
                 x < threshold,
-                x * sigmoid_t(x),
+                x * xp_sigmoid(x),
                 xp.tanh(slope * (x - threshold)) + const,
             )
 
         return fn
-    elif activation_function in ("none", "linear"):
+    elif name == "linear":
 
         def fn(x: Array) -> Array:
             return x
@@ -436,10 +428,10 @@ def get_activation_fn(activation_function: str) -> Callable[[Array], Array]:
         raise NotImplementedError(activation_function)
 
 
-class LayerNorm(NativeLayer):
+class LayerNorm(WeightedLayer):
     r"""Implementation of layer normalization.
 
-    For features normalized over the final axes, this layer computes
+    For features normalized over the final axis, this layer computes
 
     .. math::
 
@@ -447,7 +439,7 @@ class LayerNorm(NativeLayer):
        \frac{\mathbf x-\mu}{\sqrt{\sigma^2+\epsilon}}+\boldsymbol\beta,
 
     where :math:`\mu` and :math:`\sigma^2` are the mean and variance over
-    those axes.
+    that axis.
 
     Parameters
     ----------
@@ -456,9 +448,9 @@ class LayerNorm(NativeLayer):
     eps : float, optional
         A small value added to prevent division by zero in calculations.
     uni_init : bool, optional
-        If initialize the weights to be zeros and ones.
+        Initialize the scale to one and the shift to zero.
     trainable : bool, optional
-        If the weights are trainable.
+        Whether to optimize the scale and shift.
     precision : str, optional
         The precision of the layer.
     seed : int, optional
@@ -473,13 +465,16 @@ class LayerNorm(NativeLayer):
         trainable: bool = True,
         precision: str = DEFAULT_PRECISION,
         seed: int | list[int] | None = None,
+        *,
+        _variables: dict[str, Any] | None = None,
     ) -> None:
+        super().__init__(trainable, precision)
         self.eps = eps
-        self.uni_init = uni_init
         self.num_in = num_in
-        self.precision = precision
-        self.trainable = trainable
         prec = PRECISION_DICT[precision.lower()]
+        if _variables is not None:
+            self._load_variables(_variables)
+            return
         if uni_init:
             weight = np.ones(num_in, dtype=prec)
             bias = np.zeros(num_in, dtype=prec)
@@ -489,20 +484,12 @@ class LayerNorm(NativeLayer):
                 prec
             )
             bias = rng.normal(size=num_in).astype(prec)
-        self._set_weight("w", weight)
-        self._set_weight("b", bias)
-        self.idt = None
-        self.activation_function = "none"
-        self.resnet = False
+        self.set_weight("w", weight)
+        self.set_weight("b", bias)
+        self.check_shape_consistency()
 
     def serialize(self) -> dict:
-        """Serialize the layer to a dict.
-
-        Returns
-        -------
-        dict
-            The serialized layer.
-        """
+        """Record the scale, shift, and normalization epsilon."""
         data = {
             "w": to_numpy_array(self.w),
             "b": to_numpy_array(self.b),
@@ -518,104 +505,42 @@ class LayerNorm(NativeLayer):
 
     @classmethod
     def deserialize(cls, data: dict) -> "LayerNorm":
-        """Deserialize the layer from a dict.
-
-        Parameters
-        ----------
-        data : dict
-            The dict to deserialize from.
-        """
+        """Restore the normalization width from the scale vector."""
         data = data.copy()
         check_version_compatibility(data.pop("@version", 1), 1, 1)
         data.pop("@class", None)
         variables = data.pop("@variables")
-        if variables["w"] is not None:
-            assert len(variables["w"].shape) == 1
-        if variables["b"] is not None:
-            assert len(variables["b"].shape) == 1
-        (num_in,) = variables["w"].shape
-        obj = cls(num_in, **data)
-        obj._load_variables(variables)
-        return obj
+        return cls(*_weight_shape(variables, 1), _variables=variables, **data)
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        self._set_weight("w", variables["w"])
-        self._set_weight("b", variables["b"])
+        self.set_weight("w", variables["w"])
+        self.set_weight("b", variables["b"])
         self.check_shape_consistency()
 
     def check_shape_consistency(self) -> None:
-        if self.b is not None and self.w.shape[0] != self.b.shape[0]:
+        """Scale and shift use the same feature axis."""
+        if self.b is not None and self.b.shape != self.w.shape:
             raise ValueError(
-                f"dim 0 of w {self.w.shape[0]} is not equal to shape "
-                f"of b {self.b.shape[0]}",
+                f"Scale shape {tuple(self.w.shape)} does not match shape of b "
+                f"{tuple(self.b.shape)}."
             )
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        if key in ("w", "matrix"):
-            self._set_weight("w", value)
-        elif key in ("b", "bias"):
-            self._set_weight("b", value)
-        elif key == "trainable":
-            self.trainable = value
-        elif key == "precision":
-            self.precision = value
-        elif key == "eps":
-            self.eps = value
-        else:
-            raise KeyError(key)
-
-    def __getitem__(self, key: str) -> Any:
-        if key in ("w", "matrix"):
-            return self.w
-        elif key in ("b", "bias"):
-            return self.b
-        elif key == "trainable":
-            return self.trainable
-        elif key == "precision":
-            return self.precision
-        elif key == "eps":
-            return self.eps
-        else:
-            raise KeyError(key)
 
     def dim_out(self) -> int:
         return self.w.shape[0]
 
     def call(self, x: Array) -> Array:
-        r"""Normalize :math:`\mathbf x` and apply learned scale and shift.
-
-        Parameters
-        ----------
-        x : Array
-            The input.
-
-        Returns
-        -------
-        np.ndarray
-            The output.
-        """
-        return self._normalize(x, (self.num_in,), self.w, self.b, self.eps)
-
-    @staticmethod
-    def _normalize(
-        x: Array,
-        shape: tuple[int, ...],
-        weight: Array | None = None,
-        bias: Array | None = None,
-        eps: float = 1e-5,
-    ) -> Array:
+        """Normalize the last axis and apply learned scale and shift."""
         xp = array_api_compat.array_namespace(x)
         # An empty batch has no moments to compute. Keep the affine map
         # connected so that its parameters receive empty sums as gradients.
-        if any(isinstance(d, int) and d == 0 for d in x.shape[: -len(shape)]):
+        if any(isinstance(d, int) and d == 0 for d in x.shape[:-1]):
             x_normalized = x
         else:
-            axes = tuple(range(-len(shape), 0))
-            mean = xp.mean(x, axis=axes, keepdims=True)
-            var = xp.var(x, axis=axes, keepdims=True)
-            x_normalized = (x - mean) / xp.sqrt(var + eps)
-        if weight is not None and bias is not None:
-            x_normalized = x_normalized * weight + bias
+            mean = xp.mean(x, axis=-1, keepdims=True)
+            var = xp.var(x, axis=-1, keepdims=True)
+            x_normalized = (x - mean) / xp.sqrt(var + self.eps)
+        if self.w is not None and self.b is not None:
+            x_normalized = x_normalized * self.w + self.b
         return x_normalized
 
 
@@ -636,13 +561,7 @@ class NativeNet(NativeOP):
         self.check_shape_consistency()
 
     def serialize(self) -> dict:
-        """Serialize the network to a dict.
-
-        Returns
-        -------
-        dict
-            The serialized network.
-        """
+        """Record the layers in execution order."""
         return {
             "@class": "NN",
             "@version": 1,
@@ -651,13 +570,7 @@ class NativeNet(NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict) -> "NativeNet":
-        """Deserialize the network from a dict.
-
-        Parameters
-        ----------
-        data : dict
-            The dict to deserialize from.
-        """
+        """Bind recorded layers using the concrete network class."""
         data = data.copy()
         check_version_compatibility(data.pop("@version", 1), 1, 1)
         data.pop("@class", None)
@@ -677,58 +590,24 @@ class NativeNet(NativeOP):
             expected = self.layers[ii + 1].dim_in()
             if width != expected:
                 raise ValueError(
-                    f"The dim of layer {ii} output ({width}) does not match the dim of layer "
+                    f"Layer {ii} output width ({width}) does not match the dim of layer "
                     f"{ii + 1} input ({expected})."
                 )
 
     def call(self, x: Array) -> Array:
-        """Forward pass.
-
-        Parameters
-        ----------
-        x : Array
-            The input.
-
-        Returns
-        -------
-        np.ndarray
-            The output.
-        """
+        """Apply all layers in order. An empty network returns its input."""
         for layer in self.layers:
             x = layer(x)
         return x
 
     def call_until_last(self, x: Array) -> Array:
-        """Return the output before last layer.
-
-        Parameters
-        ----------
-        x : Array
-            The input.
-
-        Returns
-        -------
-        np.ndarray
-            The output before last layer.
-        """
+        """Return the hidden representation before the output layer."""
         for index in range(len(self.layers) - 1):
             x = self.layers[index](x)
         return x
 
     def call_last(self, x: Array) -> Array:
-        """Return the output of the last layer.
-
-        Parameters
-        ----------
-        x : Array
-            The output before last layer, as returned by
-            :meth:`call_until_last`.
-
-        Returns
-        -------
-        np.ndarray
-            The output of the network.
-        """
+        """Apply the output layer to the hidden representation."""
         return self.layers[-1](x)
 
     def clear(self) -> None:
@@ -736,9 +615,9 @@ class NativeNet(NativeOP):
         for layer in self.layers:
             xp = array_api_compat.array_namespace(layer.w)
             for name in ("w", "b", "idt"):
-                value = layer[name]
+                value = getattr(layer, name)
                 if value is not None:
-                    layer[name] = xp.zeros_like(value)
+                    layer.set_weight(name, xp.zeros_like(value))
 
 
 class EmbeddingNet(NativeNet):
@@ -754,7 +633,7 @@ class EmbeddingNet(NativeNet):
     activation_function
         The activation function.
     resnet_dt
-        Use time step at the resnet architecture.
+        Scale the activated residual branch by a learned timestep.
     precision
         Floating point precision for the model parameters.
     seed : int, optional
@@ -778,27 +657,31 @@ class EmbeddingNet(NativeNet):
         seed: int | list[int] | None = None,
         bias: bool = True,
         trainable: bool | list[bool] = True,
+        *,
+        _layers: Sequence[dict] | None = None,
     ) -> None:
-        if isinstance(trainable, bool):
-            trainable = [trainable] * len(neuron)
-        layers = [
-            self._make_layer(
-                width_in,
-                width_out,
-                bias=bias,
-                use_timestep=resnet_dt,
-                activation_function=activation_function,
-                resnet=True,
-                precision=precision,
-                seed=child_seed(seed, idx),
-                trainable=trainable[idx],
-            )
-            for idx, (width_in, width_out) in enumerate(
-                itertools.pairwise([in_dim, *neuron])
-            )
-        ]
+        if _layers is None:
+            flags = layer_trainability(trainable, len(neuron))
+            layers: Sequence[NativeLayer | dict] = [
+                self._make_layer(
+                    width_in,
+                    width_out,
+                    bias=bias,
+                    use_timestep=resnet_dt,
+                    activation_function=activation_function,
+                    resnet=True,
+                    precision=precision,
+                    seed=child_seed(seed, idx),
+                    trainable=flags[idx],
+                )
+                for idx, (width_in, width_out) in enumerate(
+                    itertools.pairwise([in_dim, *neuron])
+                )
+            ]
+        else:
+            layers = _layers
         super().__init__(layers)
-        self.in_dim = in_dim
+        self.in_dim = self.layers[0].dim_in() if self.layers else in_dim
         self.neuron = neuron
         self.activation_function = activation_function
         self.resnet_dt = resnet_dt
@@ -808,51 +691,36 @@ class EmbeddingNet(NativeNet):
     def _make_layer(self, num_in: int, num_out: int, **kwargs: Any) -> NativeLayer:
         return self.layer_cls(num_in, num_out, **kwargs)
 
-    def serialize(self) -> dict:
-        """Serialize the network to a dict.
-
-        Returns
-        -------
-        dict
-            The serialized network.
-        """
+    def _network_record(self) -> dict:
         return {
-            "@class": "EmbeddingNetwork",
             "@version": self.record_version,
             "in_dim": self.in_dim,
             "neuron": self.neuron.copy(),
             "activation_function": self.activation_function,
             "resnet_dt": self.resnet_dt,
-            "bias": self.bias,
-            # make deterministic
-            "precision": np.dtype(PRECISION_DICT[self.precision]).name,
             "layers": [layer.serialize() for layer in self.layers],
+        }
+
+    def serialize(self) -> dict:
+        """Resolve embedding precision aliases when writing the record."""
+        return {
+            "@class": "EmbeddingNetwork",
+            **self._network_record(),
+            "bias": self.bias,
+            "precision": precision_name(self.precision),
         }
 
     @classmethod
     def deserialize(cls, data: dict) -> "EmbeddingNet":
-        """Deserialize the network from a dict.
-
-        Parameters
-        ----------
-        data : dict
-            The dict to deserialize from.
-        """
+        """Bind recorded layers directly, including an empty embedding."""
         data = data.copy()
         check_version_compatibility(data.pop("@version", 1), cls.record_version, 1)
         data.pop("@class", None)
-        layers = data.pop("layers")
-        obj = cls(**data)
-        obj.layers = module_list(
-            obj, [cls.layer_cls.deserialize(layer) for layer in layers]
-        )
-        obj.check_shape_consistency()
-        return obj
+        return cls(_layers=data.pop("layers"), **data)
 
 
 class FittingNet(EmbeddingNet):
-    """The fitting network. It may be implemented as an embedding
-    net connected with a linear output layer.
+    """Hidden embedding layers followed by a linear output projection.
 
     Parameters
     ----------
@@ -865,7 +733,7 @@ class FittingNet(EmbeddingNet):
     activation_function
         The activation function.
     resnet_dt
-        Use time step at the resnet architecture.
+        Scale the activated residual branch by a learned timestep.
     precision
         Floating point precision for the model parameters.
     bias_out
@@ -873,7 +741,8 @@ class FittingNet(EmbeddingNet):
     seed : int, optional
         Random seed.
     trainable : bool or list[bool], optional
-        Whether the network is trainable.
+        One flag for the whole network or one per layer, with the output
+        projection last.
     """
 
     record_version = 1
@@ -889,11 +758,10 @@ class FittingNet(EmbeddingNet):
         bias_out: bool = True,
         seed: int | list[int] | None = None,
         trainable: bool | list[bool] = True,
+        *,
+        _layers: Sequence[dict] | None = None,
     ) -> None:
-        if trainable is None:
-            trainable = [True] * (len(neuron) + 1)
-        elif isinstance(trainable, bool):
-            trainable = [trainable] * (len(neuron) + 1)
+        flags = layer_trainability(trainable, len(neuron) + 1)
         super().__init__(
             in_dim,
             neuron=neuron,
@@ -901,43 +769,34 @@ class FittingNet(EmbeddingNet):
             resnet_dt=resnet_dt,
             precision=precision,
             seed=seed,
-            trainable=trainable[:-1],
-        )
-        self.layers.append(
-            self._make_layer(
-                neuron[-1] if neuron else in_dim,
-                out_dim,
-                bias=bias_out,
-                use_timestep=False,
-                activation_function=None,
-                resnet=False,
-                precision=precision,
-                seed=child_seed(seed, len(neuron)),
-                trainable=trainable[-1],
-            )
+            trainable=flags[:-1],
+            _layers=_layers,
         )
         self.out_dim = out_dim
         self.bias_out = bias_out
+        if _layers is None:
+            self.layers.append(
+                self._make_layer(
+                    neuron[-1] if neuron else in_dim,
+                    out_dim,
+                    bias=bias_out,
+                    use_timestep=False,
+                    activation_function=None,
+                    resnet=False,
+                    precision=precision,
+                    seed=child_seed(seed, len(neuron)),
+                    trainable=flags[-1],
+                )
+            )
 
     def serialize(self) -> dict:
-        """Serialize the network to a dict.
-
-        Returns
-        -------
-        dict
-            The serialized network.
-        """
+        """Preserve the fitting network's configured precision alias."""
         return {
             "@class": "FittingNetwork",
-            "@version": self.record_version,
-            "in_dim": self.in_dim,
+            **self._network_record(),
             "out_dim": self.out_dim,
-            "neuron": self.neuron.copy(),
-            "activation_function": self.activation_function,
-            "resnet_dt": self.resnet_dt,
             "precision": self.precision,
             "bias_out": self.bias_out,
-            "layers": [layer.serialize() for layer in self.layers],
         }
 
 
@@ -983,7 +842,7 @@ class ExpertLayer(ExpertWeights, NativeLayer):
         )
 
     def _set_expert_weight(self, name: str, value: Array | None) -> None:
-        self._set_weight(name, value)
+        self.set_weight(name, value)
 
     def _plain_weight(self) -> Any:
         return self.w
@@ -1143,7 +1002,6 @@ class NetworkCollection:
         The networks or portable records to initialize with.
     """
 
-    # subclass may override this
     NETWORK_TYPE_MAP: ClassVar[dict[str, type]] = {
         "network": NativeNet,
         "embedding_network": EmbeddingNet,
@@ -1182,8 +1040,13 @@ class NetworkCollection:
             if self[tuple(tt)] is None:
                 raise RuntimeError(f"network for {tt} not found")
 
-    def _convert_key(self, key: int | tuple[int, ...] | str) -> int:
-        """Flatten a type tuple with the first species varying fastest."""
+    def slot_index(self, key: int | tuple[int, ...] | str) -> int:
+        """Return the storage slot with the first species varying fastest.
+
+        Initialization seeds instead follow product order, with the last
+        species varying fastest. Integer keys index the sequence directly.
+        String keys encode a prefix followed by underscore-separated types.
+        """
         if isinstance(key, int):
             return key
         if isinstance(key, str):
@@ -1201,23 +1064,17 @@ class NetworkCollection:
         return sum(index * self.ntypes**axis for axis, index in enumerate(key))
 
     def __getitem__(self, key: int | tuple[int, ...] | str) -> Any:
-        return self._networks[self._convert_key(key)]
+        return self._networks[self.slot_index(key)]
 
     def __setitem__(self, key: int | tuple[int, ...] | str, value: Any) -> None:
         if isinstance(value, dict):
             value = self.network_type.deserialize(value)
         elif value is not None and not isinstance(value, self.network_type):
             raise TypeError(value)
-        self._networks[self._convert_key(key)] = value
+        self._networks[self.slot_index(key)] = value
 
     def serialize(self) -> dict:
-        """Serialize the networks to a dict.
-
-        Returns
-        -------
-        dict
-            The serialized networks.
-        """
+        """Preserve empty slots and the registered network type."""
         network_type_map_inv = {v: k for k, v in self.NETWORK_TYPE_MAP.items()}
         network_type_name = network_type_map_inv[self.network_type]
         return {
@@ -1233,125 +1090,8 @@ class NetworkCollection:
 
     @classmethod
     def deserialize(cls, data: dict) -> "NetworkCollection":
-        """Deserialize the networks from a dict.
-
-        Parameters
-        ----------
-        data : dict
-            The dict to deserialize from.
-        """
+        """Restore the collection in storage order."""
         data = data.copy()
         check_version_compatibility(data.pop("@version", 1), 1, 1)
         data.pop("@class", None)
         return cls(**data)
-
-
-def aggregate(  # noqa: ANN201
-    data,  # noqa: ANN001
-    owners,  # noqa: ANN001
-    average: bool = True,
-    num_owner: int | None = None,
-):
-    """
-    Aggregate rows in data by specifying the owners.
-
-    Parameters
-    ----------
-    data : data tensor to aggregate [n_row, feature_dim]
-    owners : specify the owner of each row [n_row, 1]
-    average : if True, average the rows, if False, sum the rows.
-        Default = True
-    num_owner : the number of owners, this is needed if the
-        max idx of owner is not presented in owners tensor
-        Default = None
-
-    Returns
-    -------
-    output: [num_owner, feature_dim]
-    """
-    xp = array_api_compat.array_namespace(data, owners)
-    dev = array_api_compat.device(data)
-    if num_owner is None or average:
-        # Averaging needs the owner population:
-        #   avg[o] = sum_{r: owners[r] = o} data[r] / count[o].
-        # If num_owner is omitted, bincount also determines the output length.
-        bin_count = xp_bincount(owners)
-        bin_count = xp.where(bin_count == 0, xp.ones_like(bin_count), bin_count)
-        if num_owner is not None and bin_count.shape[0] != num_owner:
-            difference = num_owner - bin_count.shape[0]
-            bin_count = xp.concat(
-                [bin_count, xp.ones(difference, dtype=bin_count.dtype, device=dev)]
-            )
-        else:
-            num_owner = bin_count.shape[0]
-    else:
-        # Sum-reduction with a known owner count only needs:
-        #   out[o] = sum_{r: owners[r] = o} data[r].
-        bin_count = None
-
-    output = xp.zeros((num_owner, data.shape[1]), dtype=data.dtype, device=dev)
-    output = xp_add_at(output, owners, data)
-
-    if average:
-        assert bin_count is not None
-        output = xp.transpose(xp.transpose(output) / bin_count)
-
-    return output
-
-
-def get_graph_index(
-    nlist: Array,
-    nlist_mask: Array,
-    a_nlist_mask: Array,
-    nall: int,
-    use_loc_mapping: bool = True,
-) -> tuple[Array, Array]:
-    """Index flattened edge and angle messages in frame and slot order.
-
-    Parameters
-    ----------
-    nlist
-        Neighbor indices with shape (nf, nloc, nnei). Padding addresses
-        atom zero. With local mapping, indices already address local owners.
-    nlist_mask
-        Valid edge slots with shape (nf, nloc, nnei).
-    a_nlist_mask
-        Angular eligibility within the edge prefix, with shape (nf, nloc, na).
-    nall
-        Number of extended atoms per frame.
-    use_loc_mapping
-        Whether neighbor indices refer to local atoms.
-
-    Returns
-    -------
-    edge_index
-        Center and neighbor rows with shape (2, E).
-    angle_index
-        Center rows and edge pairs (ij, ik) with shape (3, A). Both orders
-        and the diagonal participate in the angular reduction.
-    """
-    xp = array_api_compat.array_namespace(nlist, a_nlist_mask)
-    nf, nloc, _ = nlist.shape
-    na = a_nlist_mask.shape[2]
-    dev = array_api_compat.device(nlist)
-    centers = xp.arange(nf * nloc, dtype=nlist.dtype, device=dev)
-    centers = xp.reshape(centers, (nf, nloc))
-    offset = xp.arange(nf, dtype=nlist.dtype, device=dev) * (
-        nloc if use_loc_mapping else nall
-    )
-    owner = xp.broadcast_to(centers[:, :, None], nlist.shape)
-    neighbor = nlist + offset[:, None, None]
-    valid = xp.astype(nlist_mask, xp.bool, copy=False)
-    edge_index = xp.stack([owner[valid], neighbor[valid]])
-    # The prefix count gives the compact edge ID of every valid slot,
-    # including when exclusions leave holes in the angular prefix.
-    flags = xp.astype(xp.reshape(valid, (-1,)), nlist.dtype)
-    slots = xp.cumulative_sum(flags, dtype=nlist.dtype) - 1
-    prefix = xp.reshape(slots, nlist.shape)[:, :, :na]
-    shape = (nf, nloc, na, na)
-    center = xp.broadcast_to(centers[:, :, None, None], shape)
-    ij = xp.broadcast_to(prefix[:, :, :, None], shape)
-    ik = xp.broadcast_to(prefix[:, :, None, :], shape)
-    pairs = xp.logical_and(a_nlist_mask[:, :, :, None], a_nlist_mask[:, :, None, :])
-    angle_index = xp.stack([center[pairs], ij[pairs], ik[pairs]])
-    return edge_index, angle_index

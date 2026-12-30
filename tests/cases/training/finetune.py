@@ -6,10 +6,11 @@ from copy import (
 from .config import _make_config as training_config
 
 
-def _make_config(system: str, model_params: dict, numb_steps: int = 1) -> dict:
+def _make_config(
+    system: str, model_params: dict | None = None, numb_steps: int = 1
+) -> dict:
     """Use one system for both finetuning and validation."""
-    config = training_config(system, system, numb_steps=numb_steps)
-    config["model"] = deepcopy(model_params)
+    config = training_config(system, system, numb_steps=numb_steps, model=model_params)
     training = config["training"]
     training["training_data"]["batch_size"] = 2
     training["validation_data"]["batch_size"] = 2
@@ -17,9 +18,7 @@ def _make_config(system: str, model_params: dict, numb_steps: int = 1) -> dict:
     return config
 
 
-# Native-spin descriptors, paired with the fitting types they require. Each
-# descriptor entry is deliberately tiny: these tests inspect the parameter tree
-# of a freshly built model, not its predictions.
+# Small native-spin descriptors and their default fitting heads for Fe-C transfer tests.
 _NATIVE_SPIN_DESCRIPTORS = {
     "dpa4": (
         {

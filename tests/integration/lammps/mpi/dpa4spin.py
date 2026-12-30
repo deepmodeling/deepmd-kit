@@ -15,7 +15,6 @@ from pathlib import (
     Path,
 )
 
-import numpy as np
 from lammps import (
     LMP_STYLE_GLOBAL,
     LMP_TYPE_VECTOR,
@@ -25,19 +24,20 @@ from mpi4py import (
     MPI,
 )
 
+from ..pair import (
+    centroid_virials,
+    gather,
+)
 from ..spin import (
     set_pair_scale,
+)
+from .session import (
+    LammpsRuntime,
 )
 
 
 def _snapshot(lmp: lammps, virial: bool = False) -> dict:
     """Collect atom-ID-ordered outputs at the current timestep."""
-
-    # gather() returns atom-ID order, including contributions reverse-communicated
-    # from ghost nodes. All ranks must participate in these collective calls.
-    def gather(name: str, count: int) -> list[list[float]]:
-        return np.array(lmp.gather(name, 1, count)).reshape(-1, count).tolist()
-
     # The pressure compute restricted to the pair reports the global pair
     # virial (xx, yy, zz, xy, xz, yz) over the volume in pressure units; the
     # volume over nktv2p turns it into eV (units metal).
@@ -46,31 +46,15 @@ def _snapshot(lmp: lammps, virial: bool = False) -> dict:
     snapshot = {
         "step": int(lmp.get_thermo("step")),
         "ids": list(lmp.gather_atoms("id", 0, 1)),
-        "force": gather("f", 3),
-        "magnetic_force": gather("c_fmprop", 3),
-        "spin": gather("c_spprop", 4),
+        "force": gather(lmp, "f", 3).tolist(),
+        "magnetic_force": gather(lmp, "c_fmprop", 3).tolist(),
+        "spin": gather(lmp, "c_spprop", 4).tolist(),
         "energy": lmp.get_thermo("pe"),
         "global_virial": [volume * pressure[k] for k in range(6)],
     }
     if virial:
-        # centroid/stress/atom reports the negative per-atom virial in
-        # pressure*volume units; dividing by -nktv2p gives eV (units metal).
-        scale = -1.0 / lmp.extract_global("nktv2p")
-        snapshot["virial"] = (scale * np.array(gather("c_vatom", 9))).tolist()
+        snapshot["virial"] = centroid_virials(lmp, "c_vatom").tolist()
     return snapshot
-
-
-def _cmdargs(kokkos: bool, newton: bool) -> list[str]:
-    cmdargs = ["-log", "none", "-screen", "none"]
-    if kokkos:
-        cmdargs += ["-k", "on", "g", "1", "-pk", "kokkos"]
-        if newton:
-            # The pair still requests a full list for its own evaluation.
-            cmdargs += ["neigh", "half", "newton", "on", "neigh/thread", "off"]
-        else:
-            cmdargs += ["neigh", "full", "newton", "off"]
-        cmdargs += ["comm", "host", "gpu/aware", "off"]
-    return cmdargs
 
 
 def _run(lmp: lammps, args: argparse.Namespace, overlay: bool = False) -> dict:
@@ -116,19 +100,15 @@ def _run(lmp: lammps, args: argparse.Namespace, overlay: bool = False) -> dict:
         "run 0",
     ):
         lmp.command(command)
+    assert lmp.extract_global("pair_style") == style
+    assert lmp.extract_global("atom_style") == atom
+    assert lmp.eval(f"is_active(run_style,{integrator})") == 1
     result = {
-        "pair_style": lmp.extract_global("pair_style"),
-        "run_style_active": lmp.eval(f"is_active(run_style,{integrator})"),
-        "atom_style": lmp.extract_global("atom_style"),
-        "kokkos_active": lmp.extract_setting("kokkos_active"),
-        "kokkos_ngpus": lmp.extract_setting("kokkos_ngpus"),
         "newton_pair": lmp.extract_setting("newton_pair"),
         "local_counts": comm.allgather(lmp.extract_setting("nlocal")),
         "ghost_counts": comm.allgather(lmp.extract_setting("nghost")),
         "snapshots": [_snapshot(lmp)],
     }
-    assert result["pair_style"] == style
-    assert result["atom_style"] == atom
     if args.cadence:
         result["neighbor_ages"] = [lmp.extract_setting("neigh_ago")]
         result["local_count_history"] = [result["local_counts"]]
@@ -141,18 +121,19 @@ def _run(lmp: lammps, args: argparse.Namespace, overlay: bool = False) -> dict:
             )
         return result
     # Repeated computes expose stale ghost magnetic-force accumulation.
-    for _ in range(2):
-        lmp.command("run 0")
-        result["snapshots"].append(_snapshot(lmp))
+    if args.kokkos:
+        for _ in range(2):
+            lmp.command("run 0")
+            result["snapshots"].append(_snapshot(lmp))
     # A per-atom centroid virial switches the graph build and the operator to
     # their source-attributed path; the snapshots above cover the path without
     # it. A compute defined between runs is scheduled by every later run.
     lmp.command("compute vatom all centroid/stress/atom NULL pair")
     result["virial_snapshots"] = []
-    for _ in range(2):
+    for _ in range(2 if args.kokkos else 1):
         lmp.command("run 0")
         result["virial_snapshots"].append(_snapshot(lmp, virial=True))
-    if not overlay:
+    if args.kokkos and not overlay:
         set_pair_scale(lmp, 2.75)
         lmp.command("run 0")
         result["scaled"] = _snapshot(lmp, virial=True)
@@ -178,25 +159,17 @@ def main() -> None:
         f"{MPI.Get_library_version()}"
     )
     results = {}
-    library = None
-    try:
+    with LammpsRuntime(1 if args.kokkos else None) as runtime:
         cases = [("pair", False, False)]
         if not args.cadence:
             cases.append(("overlay", True, False))
             if args.kokkos and args.ranks > 1:
                 cases.append(("overlay_newton", True, True))
         for name, overlay, newton in cases:
-            cmdargs = _cmdargs(args.kokkos, newton)
-            with lammps(cmdargs=cmdargs, comm=MPI.COMM_WORLD) as lmp:
-                library = lmp.lib
+            with runtime.open(newton=newton) as lmp:
                 results[name] = _run(lmp, args, overlay)
         if MPI.COMM_WORLD.rank == 0:
             args.output.write_text(json.dumps(results))
-    finally:
-        # close() destroys each instance but keeps Kokkos initialized for later
-        # instances. Finalize once, even on error, before mpi4py finalizes MPI.
-        if args.kokkos and library is not None:
-            library.lammps_kokkos_finalize()
 
 
 if __name__ == "__main__":

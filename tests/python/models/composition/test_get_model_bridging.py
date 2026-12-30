@@ -2,12 +2,17 @@
 """DPA4 model construction with analytical bridging."""
 
 import copy
+from pathlib import (
+    Path,
+)
 from unittest.mock import (
     Mock,
+    patch,
 )
 
 import numpy as np
 import pytest
+import torch
 
 from deepmd.config.factory import get_model as reference_model
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
@@ -20,6 +25,11 @@ from deepmd.execution.bindings.factory import (
 from ....cases.models.bridging import (
     ZBL_CONFIG,
 )
+from ....cases.models.dpa4 import (
+    jitter_zero_arrays,
+    nio_model_config,
+)
+from ....cases.models.dpa4c import _config as dpa4c_config
 
 
 def _dpa4_standard_config() -> dict:
@@ -38,7 +48,7 @@ def test_bridged_dpa4_forwards_preset() -> None:
 
 def _canonical_config() -> dict:
     """Specify the analytical child independently of the shorthand expansion."""
-    base = _dpa4_standard_config()
+    base = nio_model_config()
     return {
         "type": "linear_ener",
         "weights": "sum",
@@ -139,7 +149,7 @@ def test_bridge_uses_the_learned_neighborhood() -> None:
     cfg["models"][0]["descriptor"]["sel"] = "auto"
     reader = Mock()
     selector = UpdateSel(reader, cfg["type_map"])
-    assert BaseModel.update_sel(cfg, selector) == cfg
+    assert BaseModel.resolve_selection(cfg, selector) == cfg
     reader.assert_not_called()
     assert selector.min_nbor_dist is None
 
@@ -150,8 +160,7 @@ def test_expanded_sugar_with_lora_raises() -> None:
         model_args,
     )
 
-    cfg = _dpa4_standard_config()
-    cfg["type"] = "dpa4"
+    cfg = copy.deepcopy(ZBL_CONFIG)
     cfg = model_args().normalize_value(cfg, trim_pattern="_*")
     assert cfg.get("lora") is None  # normalization default stays buildable
     get_model(copy.deepcopy(cfg))
@@ -248,3 +257,245 @@ class TestInvalidComposition:
         }
         with pytest.raises(NotImplementedError, match="DPA4/SeZM"):
             get_model(cfg)
+
+
+@pytest.mark.parametrize("family", ["dpa4", "dpa4c"])
+def test_renamed_property_head_bridging(tmp_path: Path, family: str) -> None:
+    """Bridging follows the fitting class's output_kind, not its registered name."""
+    from deepmd.dpmodel.fitting import BaseFitting as DPBaseFitting
+    from deepmd.dpmodel.fitting import PropertyFittingNet as DPPropertyFittingNet
+    from deepmd.execution.bindings.state import (
+        ModelState,
+    )
+    from deepmd.train.prepare.finetune import (
+        prepare_finetune_layout,
+        transfer_finetune_weights,
+    )
+    from deepmd.train.prepare.inheritance import (
+        get_finetune_rules,
+    )
+    from deepmd.train.progress.checkpoint import (
+        TrainingSource,
+    )
+
+    if family == "dpa4":
+        base = copy.deepcopy(ZBL_CONFIG)
+    else:
+        base = {
+            **copy.deepcopy(dpa4c_config()),
+            "type_map": ["Ni", "O"],
+            "bridging_method": "ZBL",
+            "bridging_truncation": 1.05,
+            "bridging_clamp": 0.7,
+        }
+    head = {
+        "type": "custom_bandgap",
+        "property_name": "gap",
+        "neuron": [8],
+        "precision": "float64",
+        "seed": 11,
+    }
+    # 0.4 and 1.2 A lie below the Ni-Ni freeze radius (0.7 * 2.2 A) while 1.2 A
+    # exceeds the O-O freeze radius (0.7 * 1.26 A) and 2.5 A exceeds both edges.
+    coord = np.array(
+        [
+            [[0.0, 0.0, 0.0], [0.4, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
+        ],
+        dtype=np.float64,
+    )
+    atype = np.array([[0, 0], [0, 0], [0, 0]], dtype=np.int64)
+    coord_t, atype_t = torch.from_numpy(coord), torch.from_numpy(atype)
+
+    with patch.dict(DPBaseFitting._plugins, {"custom_bandgap": DPPropertyFittingNet}):
+        custom_cfg = {**copy.deepcopy(base), "fitting_net": copy.deepcopy(head)}
+        builtin_cfg = {
+            **copy.deepcopy(base),
+            "fitting_net": {**head, "type": "property"},
+        }
+
+        dp_custom = reference_model(copy.deepcopy(custom_cfg))
+        pt_custom = get_model(copy.deepcopy(custom_cfg)).cpu().eval()
+        np.testing.assert_equal(
+            dp_custom.serialize(),
+            reference_model(copy.deepcopy(builtin_cfg)).serialize(),
+        )
+        np.testing.assert_equal(
+            pt_custom.serialize(),
+            get_model(copy.deepcopy(builtin_cfg)).cpu().eval().serialize(),
+        )
+
+        # Activate zero-initialized residuals so separation changes affect the readout.
+        record = jitter_zero_arrays(dp_custom.serialize(), np.random.default_rng(13))
+        dp_model = type(dp_custom).deserialize(record)
+        pt_model = type(pt_custom).deserialize(record).cpu().eval()
+        dp_out = dp_model(coord, atype)
+        assert "energy" not in dp_out
+        gap_dp = dp_out["gap"]
+        gap_pt = pt_model(coord_t, atype_t)["gap"]
+        np.testing.assert_allclose(gap_dp[0], gap_dp[1], rtol=1e-12, atol=1e-12)
+        assert abs(float(gap_dp[1, 0] - gap_dp[2, 0])) > 1e-3
+        np.testing.assert_allclose(
+            gap_pt.detach().numpy(), gap_dp, rtol=1e-12, atol=1e-12
+        )
+
+        # Element-row validation and fine-tuning preserve the bridged property layout.
+        ckpt_path = tmp_path / f"{family}_gap.pt"
+        torch.save(
+            {"model": ModelState(pt_model, copy.deepcopy(custom_cfg)).state_dict()},
+            ckpt_path,
+        )
+        init_source = TrainingSource.load(init_model=str(ckpt_path))
+        explicit = {
+            k: v
+            for k, v in copy.deepcopy(custom_cfg).items()
+            if not k.startswith("bridging_")
+        }
+        explicit["descriptor"]["contact_clamp"] = 0.7
+        init_source.validate_tasks({"Default": explicit})
+        swapped = copy.deepcopy(explicit)
+        swapped["descriptor"]["type_map"] = ["O", "Ni"]
+        with pytest.raises(ValueError, match=r"descriptor\.type_map"):
+            init_source.validate_tasks({"Default": swapped})
+
+        ft_source = TrainingSource.load(finetune_model=str(ckpt_path))
+        reordered = {**copy.deepcopy(custom_cfg), "type_map": ["O", "Ni"]}
+        updated, rules = get_finetune_rules(
+            ft_source, reordered, change_model_params=True
+        )
+        tuned = get_model(copy.deepcopy(updated)).cpu().eval()
+        prepare_finetune_layout(ft_source, tuned, rules["Default"])
+        transfer_finetune_weights(ft_source, tuned, updated, rules["Default"])
+        torch.testing.assert_close(
+            tuned(coord_t, 1 - atype_t)["gap"], gap_pt, rtol=1e-12, atol=1e-12
+        )
+        assert not torch.allclose(tuned(coord_t, atype_t)["gap"], gap_pt)
+
+
+def test_linear_child_vacuum_reference() -> None:
+    """A DPA4 term needs both its descriptor and head to use its own preset."""
+    child = nio_model_config()
+    child["preset_out_bias"] = {"energy": {"Ni": 2.0}}
+    fitting = child["fitting_net"]
+    fitting["vacuum_ref"] = True
+    config = {
+        "type": "linear_ener",
+        "type_map": child["type_map"],
+        "models": [
+            child,
+            {**child, "fitting_net": {**fitting, "type": "ener"}},
+            {**child, "descriptor": dpa4c_config()["descriptor"]},
+        ],
+    }
+    terms = reference_model(config).atomic_model.models
+    assert [term.fitting_net.vacuum_ref for term in terms] == [True, False, False]
+
+    # Dropping the only assigned element leaves the subtraction active.
+    model = reference_model(child)
+    model.change_type_map(["O"])
+    x, atype = np.zeros((1, 1, 3)), np.array([[0]])
+    restored = type(model).deserialize(model.serialize())
+    np.testing.assert_allclose(
+        restored(x, atype)["energy"], model(x, atype)["energy"], atol=1e-12
+    )
+
+
+def test_standard_dpa4_default_ener_in_compositions() -> None:
+    """Standard models with a DPA4 descriptor keep ener fitting while type='dpa4' uses dpa4_ener."""
+    from deepmd.config.arguments.model import (
+        model_args,
+    )
+
+    fit = {"neuron": [8], "precision": "float64", "seed": 7}
+    shorthand = {**_dpa4_standard_config(), "fitting_net": copy.deepcopy(fit)}
+    standalone = {k: v for k, v in shorthand.items() if not k.startswith("bridging_")}
+    explicit = _canonical_config()
+    del explicit["models"][0]["type"]
+    explicit["models"][0]["fitting_net"] = copy.deepcopy(fit)
+    linear_only = {
+        **copy.deepcopy(explicit),
+        "models": [copy.deepcopy(explicit["models"][0])],
+    }
+
+    shorthand_models = []
+    for factory in (reference_model, get_model):
+        assert (
+            factory(copy.deepcopy(standalone)).serialize()["fitting"]["type"] == "ener"
+        )
+        shorthand_model = factory(copy.deepcopy(shorthand))
+        explicit_model = factory(copy.deepcopy(explicit))
+        assert shorthand_model.serialize()["models"][0]["fitting"]["type"] == "ener"
+        assert (
+            factory(copy.deepcopy(linear_only)).serialize()["models"][0]["fitting"][
+                "type"
+            ]
+            == "ener"
+        )
+        np.testing.assert_equal(explicit_model.serialize(), shorthand_model.serialize())
+        for cfg in (shorthand, explicit):
+            normalized = model_args().normalize_value(
+                copy.deepcopy(cfg), trim_pattern="_*"
+            )
+            assert (
+                factory(normalized).serialize()["models"][0]["fitting"]["type"]
+                == "ener"
+            )
+        shorthand_models.append(shorthand_model)
+
+    coord = np.array([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0]]], dtype=np.float64)
+    atype = np.array([[0, 1]], dtype=np.int64)
+    dp_energy = shorthand_models[0](coord, atype)["energy"]
+    pt_energy = (
+        shorthand_models[1]
+        .cpu()
+        .eval()(torch.from_numpy(coord), torch.from_numpy(atype))["energy"]
+    )
+    np.testing.assert_allclose(
+        pt_energy.detach().numpy(), dp_energy, rtol=1e-12, atol=1e-12
+    )
+
+    # Explicit type='dpa4' still defaults to dpa4_ener and rejects ener in compositions.
+    dpa4_linear = _canonical_config()
+    dpa4_linear["models"] = [
+        {**dpa4_linear["models"][0], "fitting_net": copy.deepcopy(fit)}
+    ]
+    assert (
+        get_model(dpa4_linear).serialize()["models"][0]["fitting"]["type"]
+        == "sezm_ener"
+    )
+
+    dpa4_ener = {
+        **copy.deepcopy(standalone),
+        "type": "dpa4",
+        "fitting_net": {"type": "ener"},
+    }
+    inner = _canonical_config()["models"][1]
+    for invalid in (
+        dpa4_ener,
+        {**copy.deepcopy(shorthand), "type": "dpa4", "fitting_net": {"type": "ener"}},
+        {**_canonical_config(), "models": [dpa4_ener, inner]},
+        {**_canonical_config(), "models": [dpa4_ener]},
+    ):
+        with pytest.raises(ValueError, match="'dpa4_ener' or 'property'"):
+            get_model(copy.deepcopy(invalid))
+
+    # Non-property, non-energy heads and non-DPA4 property bridges remain rejected.
+    with pytest.raises(ValueError, match="energy fitting"):
+        get_model(
+            {**copy.deepcopy(shorthand), "fitting_net": {"type": "dos", "numb_dos": 2}}
+        )
+    with pytest.raises(NotImplementedError, match="DPA4/SeZM"):
+        get_model(
+            {
+                "type_map": ["Ni", "O"],
+                "descriptor": {
+                    "type": "se_e2_a",
+                    "rcut": 4.0,
+                    "rcut_smth": 3.5,
+                    "sel": [8, 8],
+                },
+                "fitting_net": {"type": "property", "property_name": "gap"},
+                "bridging_method": "ZBL",
+            }
+        )

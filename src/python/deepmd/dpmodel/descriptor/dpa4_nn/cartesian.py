@@ -2,65 +2,43 @@
 """
 Cartesian rank-2 tensor-product mixers for DPA4/SeZM.
 
-For message-passing degree ``lmax <= 2`` the per-channel spherical-harmonic
-feature ``(l = 0, 1, 2)`` is isomorphic to a rank-2 Cartesian tensor (a ``3x3``
-matrix) that decomposes into a scalar (the trace), a vector (the antisymmetric
-part), and a symmetric-traceless tensor. A matrix product of two such tensors
-mixes these irreducible components while staying SO(3)-equivariant in the global
-frame, because ``(R X R^T)(R Y R^T) = R (X Y) R^T`` for any rotation ``R``. This
-replaces the rotate-to-local / ``SO2Linear`` stack / rotate-back core of
-:class:`SO2Convolution` without constructing any Wigner-D rotation.
+A channel holds the coefficients of a ``3x3`` matrix in an orthonormal
+Cartesian basis. For ``lmax = 1``, the basis spans the scalar and
+antisymmetric subspaces. For ``lmax = 2``, it also spans the symmetric
+traceless subspace. Matrix multiplication couples the angular degrees and
+commutes with rotations since ``(R X R^T)(R Y R^T) = R (X Y) R^T``.
 
-Two placements share the same scaffold (a per-degree channel linear, a gated
-nonlinearity, and a residual stack) but differ in the right operand of the
-``3x3`` product:
+The two mixers share per-degree channel maps and a gated residual stack.
+They differ in the right operand of the matrix product.
 
-* :class:`EdgeCartesianTensorProduct` runs per edge, before aggregation. The
-  right operand is the edge tensor
-  ``T_e = f_iso I + f_aniso A(r_hat) + f_sym S(r_hat)``, whose per-degree radial
-  weights ``f_*`` carry the edge condition. Because ``T_e`` depends only on the
-  edge direction it is shared across channels, so the product is evaluated
-  through channel-shared packed operators (below) without materializing any
-  ``3x3`` matrix per channel. With ``n_layers = 0`` the message is the single
-  modulation ``x @ T_e`` (no learnable channel-mixing layers); ``n_layers > 0``
-  refines it with the residual stack.
-* :class:`NodeCartesianTensorProduct` runs per node, after aggregation. It
-  couples the aggregated message with the destination node feature through the
-  product of ``linear(message)`` with ``node`` lifted by the orthonormal basis,
-  serving as the Cartesian counterpart of the ``message_node`` grid product.
-  Both operands are per-channel, so the product is the literal ``3x3`` form. The
-  one-sided product ``linear(message) @ node`` is SO(3)-equivariant; the
-  symmetrized product ``linear(message) @ node + node @ linear(message)``
-  additionally preserves the parity of each irreducible component.
-
-Placing the product per node makes its cost scale with the number of nodes
-rather than the number of edges, which is the regime where the Cartesian form is
-cheaper than the per-edge SO(2) rotation.
+* :class:`EdgeCartesianTensorProduct` applies an edge tensor before aggregation.
+  The directional operators ``K_A`` and ``K_S`` are shared across channels.
+  Each channel has its own radial coefficients. With ``n_layers = 0`` only
+  the edge modulation is applied.
+* :class:`NodeCartesianTensorProduct` multiplies the aggregated message by
+  the destination node feature. Both operands are specific to each channel.
+  The one-sided product ``linear(message) @ node`` is SO(3)-equivariant.
+  Adding ``node @ linear(message)`` also preserves the inversion parity
+  of each irreducible component.
 
 Channel-shared edge evaluation
 ------------------------------
-A literal ``to_cart -> Y @ T_e -> from_cart`` round trip materializes a ``3x3``
-matrix for every (edge, channel) pair and runs both basis changes once per
-layer, which is memory-bandwidth and kernel-launch bound. Instead, for a fixed
-edge the map ``y -> from_cart(to_cart(y) @ T_e)`` is linear in the packed
-coefficient ``y`` and splits, by linearity of ``T_e``, into
+Let ``A`` and ``S`` denote the antisymmetric and symmetric traceless edge
+tensors normalized to unit Frobenius norm. Right multiplication by
+``T_e = f_iso I / sqrt(3) + f_aniso A + f_sym S`` acts on packed
+coefficients ``y`` as
 
-    m = (f_iso / sqrt(3)) y + f_aniso (K_A y) + f_sym (K_S y),
+    m = (f_iso / sqrt(3)) y + f_aniso (K_A y) + f_sym (K_S y).
 
-where ``K_A`` and ``K_S`` are ``(D, D)`` packed-basis operators for
-"right-multiply by ``A(r_hat)`` / ``S(r_hat)``". They depend only on the edge
-direction, hence are shared across channels: building them once per edge turns
-the per-layer geometry into a single channel-batched ``bmm(K, y)`` instead of
-two per-channel basis changes plus a per-channel ``3x3`` product. The identity
-component collapses to a scalar rescaling because the basis is orthonormal
-(``<B_p, B_d> = delta_{pd}``).
+The symmetric term is present only for ``lmax = 2``. Orthonormality of
+the basis ``B`` reduces the identity term to a scalar rescaling.
+For a directional component ``G`` its operator has entries
 
-With ``B`` the orthonormal packed-to-Cartesian basis, the projection from an
-edge component ``G`` to its packed right-multiply operator is
-``K_G[p, d] = sum_{k,j} W[p, d, k, j] G[k, j]`` with the fixed tensor
-``W[p, d, k, j] = sum_i B[p, i, j] B[d, i, k]``. The per-degree overall scale of
-``B`` is arbitrary (absorbed by the learnable layers), so it is chosen
-orthonormal for an exact, transpose-free round trip.
+    K_G[p, d] = sum_{k,j} W[p, d, k, j] G[k, j],
+    W[p, d, k, j] = sum_i B[p, i, j] B[d, i, k].
+
+Projecting the directions once per edge avoids materializing a separate
+``3x3`` matrix for every edge and channel in each layer.
 """
 
 from __future__ import (
@@ -71,6 +49,8 @@ import math
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
+    Self,
 )
 
 import array_api_compat
@@ -92,6 +72,8 @@ from deepmd.dpmodel.nn.seed import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
+    get_promoted_dtype,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -107,7 +89,6 @@ from .so3 import (
     SO3Linear,
 )
 from .utils import (
-    get_promoted_dtype,
     safe_norm,
 )
 from .variables import (
@@ -224,7 +205,7 @@ class _CartesianTensorProduct(NativeOP):
 
     Holds the per-degree channel linears, the gated nonlinearities, and the
     residual layer loop. Subclasses register the geometry buffer they need and
-    define ``forward``; the only per-layer difference is the equivariant ``3x3``
+    define ``call``; the only per-layer difference is the equivariant ``3x3``
     product supplied to :meth:`_run_layers`.
 
     Parameters
@@ -255,6 +236,8 @@ class _CartesianTensorProduct(NativeOP):
         If ``lmax`` is not 1 or 2, or ``n_layers`` is negative.
     """
 
+    _record_name: ClassVar[str]
+    _product_options: ClassVar[tuple[str, ...]]
     _linear_cls = SO3Linear
     _activation_cls = GatedActivation
 
@@ -376,13 +359,46 @@ class _CartesianTensorProduct(NativeOP):
         """Load variables keyed by PyTorch state-dict names."""
         restore_module_variables(self, variables, (), self._VARIABLE_LISTS)
 
+    def serialize(self) -> dict[str, Any]:
+        """Store the mixer configuration and the parameters of its residual stack."""
+        return {
+            "@class": self._record_name,
+            "@version": 1,
+            "config": {
+                "lmax": self.lmax,
+                "focus_dim": self.focus_dim,
+                "n_focus": self.n_focus,
+                "n_layers": self.n_layers,
+                "activation_function": self.activation_function,
+                "mlp_bias": self.mlp_bias,
+                **{name: getattr(self, name) for name in self._product_options},
+                "precision": precision_name(self.precision),
+                "trainable": self.trainable,
+                "seed": None,
+            },
+            "@variables": self._variables(),
+        }
+
+    @classmethod
+    def deserialize(cls, data: dict[str, Any]) -> Self:
+        """Rebuild the geometric basis and restore the trainable layers."""
+        name = data["@class"]
+        if name != cls._record_name:
+            raise ValueError(f"Invalid class for {cls._record_name}: {name}")
+        check_version_compatibility(int(data["@version"]), 1, 1)
+        config = dict(data["config"])
+        config["precision"] = str(config["precision"])
+        obj = cls(**config)
+        obj._load_variables(data["@variables"])
+        return obj
+
 
 class EdgeCartesianTensorProduct(_CartesianTensorProduct):
     """
     Edge-wise Cartesian rank-2 tensor-product mixer (SO(3)-equivariant).
 
     Per edge, the source spherical-harmonic feature is mixed with the edge tensor
-    ``T_e = f_iso I + f_aniso A(r_hat) + f_sym S(r_hat)``, whose per-degree radial
+    ``T_e = f_iso I / sqrt(3) + f_aniso A + f_sym S``, whose per-degree radial
     weights ``f_*`` carry the edge condition. The product is evaluated through
     channel-shared packed operators (see the module docstring) so no ``3x3``
     matrix is materialized per channel. Stacking ``n_layers`` such products
@@ -416,6 +432,9 @@ class EdgeCartesianTensorProduct(_CartesianTensorProduct):
     trainable : bool
         Whether parameters are trainable.
     """
+
+    _record_name = "EdgeCartesianTensorProduct"
+    _product_options = ("parity", "eps")
 
     def __init__(
         self,
@@ -499,25 +518,17 @@ class EdgeCartesianTensorProduct(_CartesianTensorProduct):
         # identity component reduces to the scalar ``c_iso`` rescaling in Step 3.
         r_hat = edge_vec / safe_norm(edge_vec, self.eps)  # (E, 3)
         a0, s0 = build_edge_cartesian_tensors(xp.astype(r_hat, x.dtype))
-        a_hat = a0 / math.sqrt(2.0)
-        # einsum "pdkj,ekj->epd" as a flattened matmul contracting the Cartesian
-        # (k, j) entries against ``proj`` reshaped to ``(D * D, 3 * 3)``.
-        k_op = xp.reshape(
-            xp_matmul(
-                xp.reshape(a_hat, (a_hat.shape[0], 9)),
-                xp.permute_dims(xp.reshape(proj, (d * d, 9)), (1, 0)),
-            ),
-            (a_hat.shape[0], d, d),
-        )  # (E, D, D)
+        projection = xp.permute_dims(xp.reshape(proj, (d * d, 9)), (1, 0))
+
+        def project(component: Any) -> Any:
+            # Contract the Cartesian entries in "pdkj,ekj->epd".
+            n_edge = component.shape[0]
+            flat = xp_matmul(xp.reshape(component, (n_edge, 9)), projection)
+            return xp.reshape(flat, (n_edge, d, d))
+
+        k_op = project(a0 / math.sqrt(2.0))
         if self.lmax == 2:
-            s_hat = s0 / math.sqrt(2.0 / 3.0)
-            k_sym = xp.reshape(
-                xp_matmul(
-                    xp.reshape(s_hat, (s_hat.shape[0], 9)),
-                    xp.permute_dims(xp.reshape(proj, (d * d, 9)), (1, 0)),
-                ),
-                (s_hat.shape[0], d, d),
-            )  # (E, D, D)
+            k_sym = project(s0 / math.sqrt(2.0 / 3.0))
             # Stack so one batched matmul per layer covers both components.
             k_op = xp.concat((k_op, k_sym), axis=1)  # (E, 2D, D)
 
@@ -544,45 +555,6 @@ class EdgeCartesianTensorProduct(_CartesianTensorProduct):
             return apply_product(x)
 
         return self._run_layers(x, apply_product)
-
-    def serialize(self) -> dict[str, Any]:
-        """Serialize the EdgeCartesianTensorProduct to a dict."""
-        return {
-            "@class": "EdgeCartesianTensorProduct",
-            "@version": 1,
-            "config": {
-                "lmax": self.lmax,
-                "parity": self.parity,
-                "focus_dim": self.focus_dim,
-                "n_focus": self.n_focus,
-                "n_layers": self.n_layers,
-                "activation_function": self.activation_function,
-                "mlp_bias": self.mlp_bias,
-                "eps": self.eps,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
-                "trainable": self.trainable,
-                "seed": None,
-            },
-            "@variables": self._variables(),
-        }
-
-    @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> EdgeCartesianTensorProduct:
-        """Deserialize an EdgeCartesianTensorProduct from a dict."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "EdgeCartesianTensorProduct":
-            raise ValueError(
-                f"Invalid class for EdgeCartesianTensorProduct: {data_cls}"
-            )
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = dict(data.pop("config"))
-        variables = data.pop("@variables")
-        config["precision"] = str(config["precision"])
-        obj = cls(**config)
-        obj._load_variables(variables)
-        return obj
 
 
 class NodeCartesianTensorProduct(_CartesianTensorProduct):
@@ -629,6 +601,9 @@ class NodeCartesianTensorProduct(_CartesianTensorProduct):
     trainable : bool
         Whether parameters are trainable.
     """
+
+    _record_name = "NodeCartesianTensorProduct"
+    _product_options = ("symmetric",)
 
     def __init__(
         self,
@@ -685,75 +660,23 @@ class NodeCartesianTensorProduct(_CartesianTensorProduct):
             message.dtype,
         )
 
-        # The node feature is the fixed per-node operator; lifting it to its
-        # per-(node, channel) 3x3 form once lets every layer reuse it.
-        # einsum "ndc,dij->ncij" as a flattened matmul over the degree axis.
-        node_cart = xp.reshape(
-            xp_matmul(
-                xp.permute_dims(node, (0, 2, 1)),
-                xp.reshape(basis, (basis.shape[0], -1)),
-            ),
-            (node.shape[0], node.shape[2], 3, 3),
-        )  # (N, C_wide, 3, 3)
+        basis_flat = xp.reshape(basis, (self.ebed_dim, 9))
+        inverse = xp.permute_dims(basis_flat, (1, 0))
+
+        def to_cartesian(packed: Any) -> Any:
+            # Lift the packed coefficients from (N, D, C) to (N, C, 3, 3).
+            flat = xp_matmul(xp.permute_dims(packed, (0, 2, 1)), basis_flat)
+            return xp.reshape(flat, (packed.shape[0], packed.shape[2], 3, 3))
+
+        # The right operand is fixed across residual layers.
+        node_cart = to_cartesian(node)
 
         def apply_product(y: Any) -> Any:
-            # einsum "ndc,dij->ncij" as a flattened matmul over the degree axis.
-            y_cart = xp.reshape(
-                xp_matmul(
-                    xp.permute_dims(y, (0, 2, 1)),
-                    xp.reshape(basis, (basis.shape[0], -1)),
-                ),
-                (y.shape[0], y.shape[2], 3, 3),
-            )  # (N, C_wide, 3, 3)
+            y_cart = to_cartesian(y)
             m_cart = xp_matmul(y_cart, node_cart)
             if self.symmetric:
                 m_cart = m_cart + xp_matmul(node_cart, y_cart)
-            # einsum "ncij,dij->ndc" as a flattened matmul over the Cartesian
-            # (i, j) entries, then transpose back to packed (N, D, C_wide).
-            return xp.permute_dims(
-                xp_matmul(
-                    xp.reshape(m_cart, (m_cart.shape[0], m_cart.shape[1], -1)),
-                    xp.permute_dims(xp.reshape(basis, (basis.shape[0], -1)), (1, 0)),
-                ),
-                (0, 2, 1),
-            )  # (N, D, C_wide)
+            flat = xp.reshape(m_cart, (m_cart.shape[0], m_cart.shape[1], 9))
+            return xp.permute_dims(xp_matmul(flat, inverse), (0, 2, 1))
 
         return self._run_layers(message, apply_product)
-
-    def serialize(self) -> dict[str, Any]:
-        """Serialize the NodeCartesianTensorProduct to a dict."""
-        return {
-            "@class": "NodeCartesianTensorProduct",
-            "@version": 1,
-            "config": {
-                "lmax": self.lmax,
-                "focus_dim": self.focus_dim,
-                "n_focus": self.n_focus,
-                "n_layers": self.n_layers,
-                "symmetric": self.symmetric,
-                "activation_function": self.activation_function,
-                "mlp_bias": self.mlp_bias,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
-                "trainable": self.trainable,
-                "seed": None,
-            },
-            "@variables": self._variables(),
-        }
-
-    @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> NodeCartesianTensorProduct:
-        """Deserialize a NodeCartesianTensorProduct from a dict."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "NodeCartesianTensorProduct":
-            raise ValueError(
-                f"Invalid class for NodeCartesianTensorProduct: {data_cls}"
-            )
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = dict(data.pop("config"))
-        variables = data.pop("@variables")
-        config["precision"] = str(config["precision"])
-        obj = cls(**config)
-        obj._load_variables(variables)
-        return obj

@@ -5,7 +5,6 @@ from __future__ import (
     annotations,
 )
 
-import json
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -13,6 +12,9 @@ from typing import (
 
 import torch
 
+from deepmd.config.branches import (
+    DEFAULT_TASK_KEY,
+)
 from deepmd.execution.bindings.state import (
     ModelState,
 )
@@ -26,10 +28,6 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
 )
-from deepmd.train.tasks import (
-    DEFAULT_TASK_KEY,
-    TrainingTask,
-)
 
 if TYPE_CHECKING:
     from deepmd.config.loss import (
@@ -40,6 +38,9 @@ if TYPE_CHECKING:
     )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
+    )
+    from deepmd.train.tasks import (
+        TrainingTask,
     )
 
 
@@ -103,30 +104,6 @@ class ModelWrapper(ModelState):
             enable_tf32=False, device=env.DEVICE
         )
 
-    def record_observed_types(self, observed: dict[str, list[str] | None]) -> None:
-        """Keep the live model definitions and checkpoint metadata in agreement.
-
-        Zero output bias does not imply an absent species. Only an explicit
-        declaration, a statistics result or a restart record identifies the
-        observed elements. Virtual spin sites are internal to the backbone.
-        """
-        params = self.get_extra_state()["model_params"]
-        branches = params.get("model_dict", {DEFAULT_TASK_KEY: params})
-        for key, branch in branches.items():
-            info = branch.get("info", {})
-            names = info.get("observed_type")
-            if names is None:
-                names = observed.get(key)
-            if names is None:
-                continue
-            model = self.model[key]
-            physical = set(model.get_type_map())
-            elements = [name for name in names if name in physical]
-            info = {**info, "observed_type": elements}
-            branches[key] = {**branch, "info": info}
-            model.model_def_script = json.dumps(branches[key])
-        self.model_params = params if self.multi_task else branches[DEFAULT_TASK_KEY]
-
     def forward(
         self,
         coord: torch.Tensor,
@@ -147,7 +124,7 @@ class ModelWrapper(ModelState):
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
         task = self.tasks[task_key]
         model, objective = task.model, task.loss
-        executor, request = task.executor, task.request
+        executor, request = task.executor, objective.required_outputs
         # Geometry leaves belong to the model evaluation. The batch remains
         # detached so that FSDP can reshard after the force-loss backward.
         input_dict = {
@@ -166,7 +143,7 @@ class ModelWrapper(ModelState):
             input_dict["spin"] = spin
         if grid is not None:
             input_dict["grid"] = grid
-        method = task.hessian_method
+        method = objective.hessian_method
         precision = (
             self.matmul_precision.projected(method)
             if method is not None
@@ -187,6 +164,8 @@ class ModelWrapper(ModelState):
                     model, **input_dict, request=request, executor=executor
                 )
             if spin is not None:
+                # Custom objectives receive the input moments alongside the
+                # predicted magnetic forces and their site mask.
                 prediction["spin"] = spin
             loss, metrics = objective(cur_lr, atype.shape[-1], prediction, label)
         # Only the loss participates in DDP's traversal of the backward graph.

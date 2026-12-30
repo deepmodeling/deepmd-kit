@@ -4,6 +4,9 @@ Choose the operation by deciding what should happen as two atoms approach.
 Use `use_srtab` to replace the learned contribution at close contact, for example with a Ziegler–Biersack–Littmark (ZBL) repulsion.
 Use a `pairtab` component in a [linear model](linear.md) when the pair energy should contribute throughout its range.
 
+Both choices require a descriptor that supports mixed types and a bounded neighborhood.
+DPA4 and DPA4C require full neighborhoods. For analytical short-range repulsion in those models, use [zone bridging](../representations/dpa4.md#zone-bridging).
+
 ## Table file
 
 Supply a whitespace-delimited text file with a distance column in Å followed by pair energies in eV.
@@ -12,14 +15,16 @@ For `["O", "H"]` the columns are distance, O–O, O–H and H–H.
 
 Use strictly increasing distances on a uniform grid.
 With $n$ rows and step $h=(r_{\max}-r_{\min})/(n-1)$, every distance at zero-based index $k$ must be within $0.01h$ of $r_{\min}+kh$.
-Cover the smallest separation you expect. Supply a smooth decay of energy and force at the cutoff.
-When the table ends before the cutoff, the model can extend a zero tail or extrapolate towards zero.
-Check the resulting interaction near both ends of the table.
+Start the grid below the smallest separation you expect. The spline has zero slope at the first knot.
+Keep sampled separations within the table and compare repulsive forces near its lower end with the original potential.
+Supply a smooth decay of energy and force at the cutoff.
+If the table ends before the cutoff, the model pads it with zeros when every energy in the last row is zero. Otherwise it extrapolates toward zero.
+Check the resulting energy and force near the cutoff.
 
-The model interpolates each pair energy $u_{ab}(r)$ with a cubic spline and assigns half of each directed pair contribution to its center,
+Let $t_i$ denote the type index of atom $i$. The model interpolates each pair energy $u_{t_i t_j}(r)$ with a cubic spline and assigns half of each directed pair contribution to its center,
 
 ```math
-U_i=\frac{1}{2}\sum_{j\in n(i)}u_{\alpha_i\alpha_j}(r_{ij}).
+U_i=\frac{1}{2}\sum_{j\in n(i)}u_{t_i t_j}(r_{ij}).
 ```
 
 With both directions present, the two halves count the pair once in the total.
@@ -27,10 +32,18 @@ Allow enough [neighbor slots](../selection/neighbors.md) to retain the interacti
 
 ## Interpolation with a short-range pairwise potential
 
-The {download}`ZBL input <../../../examples/training/zbl/input.json>` reads {download}`H2O_tab_potential.txt <../../../examples/training/zbl/H2O_tab_potential.txt>`. Run `dp train training/zbl/input.json -o zbl.out.json` from `examples/`.
+The {download}`ZBL input <../../../examples/training/zbl/input.json>` reads {download}`H2O_tab_potential.txt <../../../examples/training/zbl/H2O_tab_potential.txt>`.
 Keep the table at the path named in `use_srtab` when training from the input file.
-Use an `ener` fitting network and a descriptor that supports mixed types.
-The table uses the descriptor cutoff $r_c$. This switch cannot be combined with `long_range`.
+Use an `ener` fitting network. The table uses the descriptor cutoff $r_c$.
+Use `use_srtab` only on a standalone model without spin, zone bridging or `long_range`.
+
+For the finite-difference check below, use the default [double-precision interface](../selection/precision.md). If `DP_INTERFACE_PREC` is `low`, run `export DP_INTERFACE_PREC=high` before training and keep it set for the Python check. Explicit network precision settings are independent of this variable.
+
+Run from a fresh copy of `examples/`.
+
+```sh
+dp train training/zbl/input.json -o zbl.out.json
+```
 
 Choose positive `smin_alpha` ($\alpha$) and switch distances `sw_rmin` ($r_a$) and `sw_rmax` ($r_b$), all in Å, with $0<r_a<r_b<r_c$.
 The switch depends on an exponentially weighted mean neighbor distance {cite:p}`Wang_ApplPhysLett_2019_v114_p244101`,
@@ -44,10 +57,10 @@ The switch depends on an exponentially weighted mean neighbor distance {cite:p}`
 Smaller $\alpha$ puts more weight on the closest neighbor.
 The table fraction $w_i$ is one below $r_a$, zero above $r_b$ and follows the [quintic switch](../representations/se-e2-a.md#distances-and-the-cutoff) between those radii.
 An empty environment uses the learned contribution.
-With $D_i$ the learned atomic energy before the composition's output bias $b_{\alpha_i}$,
+Let $E_i^{\rm learned}$ be the learned atomic energy before adding the output bias $b_{t_i}$. The combined contribution is
 
 ```math
-E_i=b_{\alpha_i}+(1-w_i)D_i+w_i U_i.
+E_i=b_{t_i}+(1-w_i)E_i^{\rm learned}+w_i U_i.
 ```
 
 The example transitions from the table to the learned term between 0.5 and 0.8 Å in $\sigma_i$, below the shortest separation in the water data.

@@ -3,8 +3,9 @@
 
 #include <gtest/gtest.h>
 
-#include <numeric>
+#include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "deeppot_universal_data.h"
@@ -14,18 +15,15 @@
 namespace deepmd_test {
 namespace universal {
 
-inline DeepPotRef read_reference(const ExpectedRef& file,
-                                 const std::string& section) {
-  DeepPotRef ref;
-  ref.atomic_energy = file.get(section, "expected_e");
-  ref.force = file.get(section, "expected_f");
-  ref.atomic_virial = file.get(section, "expected_v");
-  return ref;
+inline void check_reference_size(const DeepPotRef& ref, std::size_t atoms) {
+  ASSERT_EQ(ref.atomic_energy.size(), atoms);
+  ASSERT_EQ(ref.force.size(), 3 * atoms);
+  ASSERT_EQ(ref.atomic_virial.size(), 9 * atoms);
 }
 
 inline DeepPotRef fparam_reference() {
   ExpectedRef file;
-  file.load(DP_TEST_MODELS "/fparam_aparam.expected");
+  file.load(DP_TEST_MODELS "/fparam_aparam_default.expected");
   return read_reference(file, "default");
 }
 
@@ -40,20 +38,19 @@ void expect_reference(const double energy,
                       const std::vector<ValueType>& virial,
                       const DeepPotRef& ref,
                       const double tol) {
-  const int natoms = static_cast<int>(ref.atomic_energy.size());
+  const int natoms = static_cast<int>(force.size() / 3);
+  ASSERT_NO_FATAL_FAILURE(check_reference_size(ref, natoms));
   const std::vector<double> expected_virial = total_virial(ref);
 
   ASSERT_EQ(force.size(), static_cast<size_t>(natoms * 3));
   ASSERT_EQ(virial.size(), 9U);
-  ASSERT_EQ(ref.force.size(), static_cast<size_t>(natoms * 3));
-  ASSERT_EQ(ref.atomic_virial.size(), static_cast<size_t>(natoms * 9));
 
   EXPECT_NEAR(energy, total_energy(ref), tol);
   for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_NEAR(force[ii], ref.force[ii], tol);
+    EXPECT_NEAR(force[ii], ref.force[ii], tol) << "force " << ii;
   }
   for (size_t ii = 0; ii < 9; ++ii) {
-    EXPECT_NEAR(virial[ii], expected_virial[ii], tol);
+    EXPECT_NEAR(virial[ii], expected_virial[ii], tol) << "virial " << ii;
   }
 }
 
@@ -67,57 +64,39 @@ void expect_atomic_reference(const double energy,
                              const double tol) {
   const int natoms = static_cast<int>(ref.atomic_energy.size());
 
-  expect_reference(energy, force, virial, ref, tol);
+  ASSERT_NO_FATAL_FAILURE(expect_reference(energy, force, virial, ref, tol));
   ASSERT_EQ(atomic_energy.size(), static_cast<size_t>(natoms));
   ASSERT_EQ(atomic_virial.size(), static_cast<size_t>(natoms * 9));
 
   for (int ii = 0; ii < natoms; ++ii) {
-    EXPECT_NEAR(atomic_energy[ii], ref.atomic_energy[ii], tol);
+    EXPECT_NEAR(atomic_energy[ii], ref.atomic_energy[ii], tol)
+        << "atomic_energy " << ii;
   }
   for (int ii = 0; ii < natoms * 9; ++ii) {
-    EXPECT_NEAR(atomic_virial[ii], ref.atomic_virial[ii], tol);
+    EXPECT_NEAR(atomic_virial[ii], ref.atomic_virial[ii], tol)
+        << "atomic_virial " << ii;
   }
 }
 
-template <typename ValueType, typename Potential>
-void check_finite_difference(Potential& dp, const double level = -1.0) {
-  class Model : public EnergyModelTest<ValueType> {
-    Potential& dp_;
-    const std::vector<int> atype_;
-
-   public:
-    Model(Potential& dp, const std::vector<int>& atype, double level)
-        : dp_(dp), atype_(atype) {
-      if (level > 0.0) {
-        this->level = level;
-      }
-    }
-
-    void compute(double& energy,
-                 std::vector<ValueType>& force,
-                 std::vector<ValueType>& virial,
-                 const std::vector<ValueType>& coord,
-                 const std::vector<ValueType>& box) override {
-      dp_.compute(energy, force, virial, coord, atype_, box);
-    }
+template <typename T, typename Potential>
+void check_finite_difference(Potential& dp,
+                             double tolerance = derivative_tolerance<T>) {
+  const auto coord = cast_values<T>(deeppot_coord());
+  auto box = cast_values<T>(deeppot_box());
+  const auto evaluate = [&](const auto& xyz, const auto& cell, auto& force,
+                            auto& virial) {
+    double energy;
+    dp.compute(energy, force, virial, xyz, deeppot_atype(), cell);
+    return energy;
   };
-
-  const std::vector<ValueType> coord(deepmd_test::deeppot_coord().begin(),
-                                     deepmd_test::deeppot_coord().end());
-  const std::vector<int> atype = deepmd_test::deeppot_atype();
-  std::vector<ValueType> box(deepmd_test::deeppot_box().begin(),
-                             deepmd_test::deeppot_box().end());
-  Model model(dp, atype, level);
-  model.test_f(coord, box);
-  model.test_v(coord, box);
+  check_derivatives(coord, box, evaluate, tolerance);
   box[1] -= 0.4;
   box[2] += 0.5;
   box[4] += 0.2;
   box[3] -= 0.3;
   box[6] -= 0.7;
   box[7] += 0.6;
-  model.test_f(coord, box);
-  model.test_v(coord, box);
+  check_derivatives(coord, box, evaluate, tolerance);
 }
 
 // A single configuration supplies both the C++ SDK and the C header wrapper.
@@ -159,55 +138,33 @@ struct Frame {
     SCOPED_TRACE(cutoff);
     SCOPED_TRACE(set_mapping ? "owner mapping" : "no owner mapping");
     SCOPED_TRACE(atomic ? "atomic" : "totals");
-    std::vector<T> extended;
-    std::vector<int> extended_types, mapping;
-    std::vector<std::vector<int>> rows;
-    const int nloc = types.size();
-    if (box.empty()) {
-      extended = coord;
-      extended_types = types;
-      mapping.resize(nloc);
-      std::iota(mapping.begin(), mapping.end(), 0);
-      rows.resize(nloc);
-      for (int i = 0; i < nloc; ++i) {
-        for (int j = 0; j < nloc; ++j) {
-          if (j != i) {
-            rows[i].push_back(j);
-          }
-        }
-      }
-    } else {
-      _build_nlist(rows, extended, extended_types, mapping, coord, types, box,
-                   cutoff);
-    }
-    const int nall = extended_types.size();
-    std::vector<int> ilist(nloc), counts(nloc);
-    std::vector<int*> neighbors(nloc);
-    List list(nloc, ilist.data(), counts.data(), neighbors.data());
-    convert_nlist(list, rows);
-    if (set_mapping) {
-      list.set_mapping(mapping.data());
-    }
+    PeriodicNeighbors<T> input(coord, types, box, cutoff);
+    NeighborRows rows(std::move(input.neighbors));
+    auto list = rows.view<List>(set_mapping ? input.mapping.data() : nullptr);
+    const int nloc = input.nloc, nall = input.nall;
     for (int ago : {0, 1}) {
       SCOPED_TRACE(ago);
       double energy;
-      std::vector<T> force, virial, sites, tensors, f, e, v;
+      std::vector<T> force, virial, sites, tensors, f, v;
       if (atomic) {
-        dp.compute(energy, force, virial, sites, tensors, extended,
-                   extended_types, box, nall - nloc, list, ago, fparam, aparam,
+        dp.compute(energy, force, virial, sites, tensors, input.coord,
+                   input.types, box, nall - nloc, list, ago, fparam, aparam,
                    charge_spin...);
         ASSERT_EQ(sites.size(), static_cast<size_t>(nall));
         ASSERT_EQ(tensors.size(), static_cast<size_t>(nall * 9));
-        _fold_back(e, sites, mapping, nloc, nall, 1);
-        _fold_back(v, tensors, mapping, nloc, nall, 9);
+        for (int ghost = nloc; ghost < nall; ++ghost) {
+          EXPECT_EQ(sites[ghost], 0) << "ghost atom " << ghost;
+        }
+        sites.resize(nloc);
+        _fold_back(v, tensors, input.mapping, nloc, nall, 9);
       } else {
-        dp.compute(energy, force, virial, extended, extended_types, box,
+        dp.compute(energy, force, virial, input.coord, input.types, box,
                    nall - nloc, list, ago, fparam, aparam, charge_spin...);
       }
       ASSERT_EQ(force.size(), static_cast<size_t>(nall * 3));
-      _fold_back(f, force, mapping, nloc, nall, 3);
+      _fold_back(f, force, input.mapping, nloc, nall, 3);
       if (atomic) {
-        expect_atomic_reference(energy, f, virial, e, v, ref, tol);
+        expect_atomic_reference(energy, f, virial, sites, v, ref, tol);
       } else {
         expect_reference(energy, f, virial, ref, tol);
       }
@@ -220,14 +177,14 @@ void check_periodic(Model& dp,
                     const Frame<T>& frame,
                     const DeepPotRef& ref,
                     double tol,
-                    bool set_mapping) {
+                    std::initializer_list<bool> mappings) {
   for (bool atomic : {false, true}) {
     frame.check(dp, ref, tol, atomic);
-    frame.template check_external<List>(dp, ref, tol, dp.cutoff(), set_mapping,
-                                        atomic);
+    for (bool mapped : mappings) {
+      frame.template check_external<List>(dp, ref, tol, dp.cutoff(), mapped,
+                                          atomic);
+    }
   }
-  frame.template check_external<List>(dp, ref, tol, 2 * dp.cutoff(),
-                                      set_mapping, false);
 
   // Unselected atoms have input slots but no contribution to any output.
   auto filtered = frame;
@@ -241,10 +198,35 @@ void check_periodic(Model& dp,
   expected.atomic_energy.insert(expected.atomic_energy.begin(), 2, 0);
   expected.force.insert(expected.force.begin(), 6, 0);
   expected.atomic_virial.insert(expected.atomic_virial.begin(), 18, 0);
-  for (bool atomic : {false, true}) {
-    filtered.template check_external<List>(dp, expected, tol, dp.cutoff(),
-                                           set_mapping, atomic);
+  for (bool mapped : mappings) {
+    frame.template check_external<List>(dp, ref, tol, 2 * dp.cutoff(), mapped,
+                                        false);
+    for (bool atomic : {false, true}) {
+      filtered.template check_external<List>(dp, expected, tol, dp.cutoff(),
+                                             mapped, atomic);
+    }
   }
+}
+
+template <typename T>
+Frame<T> parameter_frame() {
+  Frame<T> frame;
+  frame.types = fparam_aparam_atype();
+  frame.fparam = cast_values<T>(fparam_value());
+  frame.aparam = cast_values<T>(aparam_value());
+  return frame;
+}
+
+template <typename T>
+std::vector<std::pair<Frame<T>, DeepPotRef>> default_frames() {
+  ExpectedRef file;
+  file.load(DP_TEST_MODELS "/fparam_aparam_default.expected");
+  auto stored = parameter_frame<T>();
+  stored.fparam.clear();
+  auto overridden = stored;
+  overridden.fparam = {0.5};
+  return {{stored, read_reference(file, "default")},
+          {overridden, read_reference(file, "override")}};
 }
 
 template <typename T, typename List, typename Model>
@@ -253,9 +235,8 @@ void check_sea(Model& dp, double tol) {
   Frame<T> frame;
   const auto& ref = sea_deeppot_ref();
   check_finite_difference<T>(dp);
-  check_periodic<List>(dp, frame, ref, tol, true);
   // Dense non-message-passing models also accept ghosts without an owner map.
-  check_periodic<List>(dp, frame, ref, tol, false);
+  check_periodic<List>(dp, frame, ref, tol, {true, false});
   frame.box.clear();
   for (bool atomic : {false, true}) {
     frame.check(dp, sea_deeppot_no_pbc_ref(), tol, atomic);
@@ -265,11 +246,8 @@ void check_sea(Model& dp, double tol) {
 template <typename T, typename List, typename Model>
 void check_fparam(Model& dp, double tol) {
   SCOPED_TRACE((std::is_same<T, float>::value ? "float" : "double"));
-  Frame<T> frame;
-  frame.types = fparam_aparam_atype();
-  frame.fparam = cast_values<T>(fparam_value());
-  frame.aparam = cast_values<T>(aparam_value());
-  check_periodic<List>(dp, frame, fparam_reference(), tol, true);
+  check_periodic<List>(dp, parameter_frame<T>(), fparam_reference(), tol,
+                       {true});
 }
 
 }  // namespace universal

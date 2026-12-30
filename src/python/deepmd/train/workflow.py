@@ -5,7 +5,6 @@ from __future__ import (
     annotations,
 )
 
-import json
 import logging
 import os
 from contextlib import (
@@ -14,8 +13,8 @@ from contextlib import (
 from copy import (
     deepcopy,
 )
-from pathlib import (
-    Path,
+from dataclasses import (
+    replace,
 )
 from typing import (
     TYPE_CHECKING,
@@ -23,7 +22,6 @@ from typing import (
 )
 
 from deepmd.config.compat import (
-    drop_inert_checkpoint_options,
     migrate_training_input,
 )
 from deepmd.config.input import (
@@ -36,6 +34,9 @@ from deepmd.config.multi_task import (
 from deepmd.config.presets import (
     expand_model_preset,
 )
+from deepmd.config.training import (
+    require_learning_rate,
+)
 from deepmd.execution.checkpoint import (
     apply_pt_checkpoint_defaults,
     normalize_pt_model_params,
@@ -45,6 +46,9 @@ from deepmd.train.progress.checkpoint import (
 )
 from deepmd.train.reporting.summary import (
     log_training_summary,
+)
+from deepmd.train.tasks import (
+    TrainingBindings,
 )
 
 if TYPE_CHECKING:
@@ -66,13 +70,15 @@ def resolve_training(
     model_branch: str = "",
     use_pretrain_script: bool = False,
     preserve_descriptor_task: bool = False,
-) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+) -> tuple[dict[str, Any], TrainingBindings]:
     """Resolve one training script before constructing a trainer.
 
-    Returns the normalized input, shared component links and fine-tuning rules.
+    Return the normalized input and its source and parameter bindings.
     Checkpoint inheritance and explicit overrides precede schema defaults.
     """
-    inherited = source is not None and source.inherit_model
+    inherited = source is not None and source.mode == "init" and use_pretrain_script
+    restarting = source is not None and source.mode == "restart"
+    recorded = source.model_params if restarting else None
     shared_links = source.shared_links if inherited else None
     finetune_links = None
     model = config.get("model")
@@ -81,10 +87,6 @@ def resolve_training(
     if model is not None and (
         not inherited or (shared_links is None and "model_dict" in model)
     ):
-        recorded = None
-        if source is not None and source.mode == "restart":
-            recorded = deepcopy(source.model_params)
-            drop_inert_checkpoint_options(recorded)
         model = expand_model_preset(model, recorded=recorded)
         if "model_dict" in model:
             model, shared_links = preprocess_shared_params(model)
@@ -97,9 +99,8 @@ def resolve_training(
                 f"in '{source.path}'."
             )
         config["model"] = normalize_pt_model_params(deepcopy(source.model_params))
-        drop_inert_checkpoint_options(config["model"])
     elif source is not None and source.mode == "finetune":
-        from deepmd.train.prepare.finetune import (
+        from deepmd.train.prepare.inheritance import (
             get_finetune_rules,
         )
 
@@ -112,14 +113,28 @@ def resolve_training(
         )
     elif source is not None:
         apply_pt_checkpoint_defaults(
-            config["model"], source.model_params, restart=source.mode == "restart"
+            config["model"], source.model_params, restart=restarting
         )
+        if restarting and not shared_links:
+            shared_links = source.shared_links
 
     if "RANDOM" in config.get("model", {}).get("model_dict", {}):
         raise ValueError("The task name 'RANDOM' is reserved for fine-tuning.")
-    config = migrate_training_input(config)
-    config = normalize(config, multi_task="model_dict" in config["model"])
-    return config, shared_links, finetune_links
+    bias_files: set[str] = set()
+    config = migrate_training_input(config, recorded=recorded, bias_files=bias_files)
+    require_learning_rate(config)
+    config = normalize(
+        config,
+        multi_task="model_dict" in config["model"],
+        pretrained=source is not None,
+    )
+    return config, TrainingBindings(
+        source=source,
+        shared_links=shared_links,
+        finetune_links=finetune_links,
+        inherit_model=inherited,
+        bias_files=tuple(sorted(bias_files)),
+    )
 
 
 @contextmanager
@@ -155,42 +170,16 @@ def _training_process_group() -> Iterator[None]:
 
 def get_trainer(
     config: dict[str, Any],
-    init_model: str | None = None,
-    restart_model: str | None = None,
-    finetune_model: str | None = None,
-    finetune_links: dict | None = None,
-    shared_links: dict | None = None,
+    bindings: TrainingBindings = TrainingBindings(),
     *,
-    source: TrainingSource | None = None,
     compute_neighbor_stats: bool = True,
 ) -> Trainer:
-    """Build a trainer, recording any measured selections in the normalized input."""
+    """Bind a resolved input, recording measured selections in its configuration."""
     from deepmd.train.run import (
         Trainer,
     )
 
-    if any(path is not None for path in (init_model, restart_model, finetune_model)):
-        if source is not None:
-            raise ValueError("Specify either a training source or a checkpoint path.")
-        source = TrainingSource.load(
-            init_model=init_model,
-            restart_model=restart_model,
-            finetune_model=finetune_model,
-        )
-        if source is not None and source.mode != "finetune":
-            apply_pt_checkpoint_defaults(
-                config["model"], source.model_params, restart=source.mode == "restart"
-            )
-    if source is not None and source.mode == "finetune" and finetune_links is None:
-        raise ValueError("Fine-tuning requires finetune_links from get_finetune_rules.")
-
-    return Trainer(
-        config,
-        source=source,
-        finetune_links=finetune_links,
-        shared_links=shared_links,
-        compute_neighbor_stats=compute_neighbor_stats,
-    )
+    return Trainer(config, bindings, compute_neighbor_stats=compute_neighbor_stats)
 
 
 def train(
@@ -208,9 +197,9 @@ def train(
     Parameters
     ----------
     input_file : str
-        Path to the JSON configuration file.
+        Path to a JSON or YAML training input.
     init_model : str or None
-        Path to a checkpoint to initialise weights from.
+        Path to a checkpoint used to initialize weights.
     restart : str or None
         Path to a checkpoint to restart training from.
     finetune : str or None
@@ -218,29 +207,27 @@ def train(
     model_branch : str
         Branch to select from a multi-task pretrained model.
     use_pretrain_script : bool
-        If True, copy descriptor/fitting params from the pretrained model.
+        For initialization, use the source model definition. For fine-tuning,
+        inherit the selected branch's network settings according to the
+        task's fine-tuning rules.
     skip_neighbor_stat : bool
         Use explicit neighbor capacities without surveying the dataset.
     output : str
-        Where to dump the normalised config.
+        Path for the resolved training input.
     """
-    if sum(path is not None for path in (init_model, restart, finetune)) > 1:
-        raise ValueError("Choose only one of --init-model, --restart and --finetune.")
     if model_branch and finetune is None:
         raise ValueError("--task requires --finetune for training.")
     if use_pretrain_script and init_model is None and finetune is None:
         raise ValueError("--use-pretrain-script requires --init-model or --finetune.")
 
     log.info("Configuration path: %s", input_file)
-    config = j_loader(input_file)
     train_from_config(
-        config,
-        TrainingSource.load(
+        source=TrainingSource.load(
             init_model=init_model,
             restart_model=restart,
             finetune_model=finetune,
-            use_pretrain_script=use_pretrain_script,
         ),
+        config=j_loader(input_file),
         model_branch=model_branch,
         use_pretrain_script=use_pretrain_script,
         skip_neighbor_stat=skip_neighbor_stat,
@@ -271,18 +258,19 @@ def train_from_config(
     model_branch : str
         Task to inherit from a multi-task fine-tuning source.
     use_pretrain_script : bool
-        Inherit the pretrained architecture when resolving fine-tuning rules.
+        Inherit the source definition for initialization or the selected
+        branch's network settings for fine-tuning.
     preserve_descriptor_task : bool
         Retain the selected descriptor's task-specific weights for a frozen
         backbone with a fresh readout.
     skip_neighbor_stat : bool
         Use the supplied neighbor capacities without surveying the dataset.
     input_file : str or None
-        Path of the recorded input, protected from profiler output.
+        Path of the recorded input, protected from training outputs.
     output : str or None
         Destination for the normalized script including measured selections.
     """
-    config, shared_links, finetune_links = resolve_training(
+    config, bindings = resolve_training(
         config,
         source,
         model_branch=model_branch,
@@ -294,18 +282,8 @@ def train_from_config(
     with _training_process_group():
         trainer = get_trainer(
             config,
-            source=source,
-            finetune_links=finetune_links,
-            shared_links=shared_links,
+            replace(bindings, input_file=input_file, output=output),
             compute_neighbor_stats=not skip_neighbor_stat,
         )
-        del source
-        trainer.trace_output.check_paths(
-            *(Path(path) for path in (input_file, output) if path is not None)
-        )
-        if output is not None:
-            trainer._run_on_chief(
-                lambda: Path(output).write_text(json.dumps(config, indent=4)),
-                operation="writing the training configuration",
-            )
+        del bindings, source
         trainer.run()

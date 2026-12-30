@@ -15,15 +15,12 @@
 #include <mutex>
 #include <type_traits>
 
-#include "long_range/gpu/nv/charge_sum.h"
+#include "long_range/gpu/nv/fourier.cuh"
+#include "order.h"
 
 namespace deepmd::long_range::pme {
 
 constexpr int kThreads = 256;
-constexpr int kMaxOrder = 12;
-
-constexpr double kPi = 3.14159265358979323846;
-
 struct MeshShape {
   int n[3];
   // The first point of the meshes of the frame, channel-major, in the mesh
@@ -154,7 +151,6 @@ __global__ void store_frame_mesh(MeshShape mesh,
 
 // Nodes per block of the kernels that spread and interpolate, one warp each.
 constexpr int kStencilWarps = 4;
-constexpr int kWarp = 32;
 
 // The stencil of one node along one axis of its mesh: for each of its p
 // points on the axis, its offset on the flat mesh of a frame along that axis,
@@ -237,19 +233,6 @@ __device__ void axis_stencil(const double* coord,
   }
 }
 
-// The assignment of the p^3 points of a stencil to the lanes of a warp: the
-// lanes take the (k2, k3) pairs, k3 running fastest, so that a warp touches
-// contiguous runs of the mesh, and every lane walks the k1 axis for its
-// pairs; while the pairs are fewer than the lanes, groups of lanes split the
-// k1 axis.
-template <int kOrder>
-struct LaneSlots {
-  static constexpr int kPairs = kOrder * kOrder;
-  static constexpr int kGroups = kPairs >= kWarp ? 1 : kWarp / kPairs;
-  static constexpr int kSlots = kGroups * kPairs;
-  static constexpr int kRounds = (kSlots + kWarp - 1) / kWarp;
-};
-
 // Copies the stencils of a node along its three axes to the shared memory of
 // its warp.
 template <int kOrder, typename Real>
@@ -265,181 +248,6 @@ __device__ __forceinline__ void load_stencil(
     target[word] = source[word];
   }
   __syncwarp();
-}
-
-// Visit the points of one channel in the same order as interpolation.
-// The writer selects a floating-point or fixed-point accumulation.
-template <int kOrder, typename Real, typename Add>
-__device__ __forceinline__ void spread(const AxisStencil<kOrder, Real>* axes,
-                                       Real q,
-                                       int lane,
-                                       Add add) {
-  using Slots = LaneSlots<kOrder>;
-#pragma unroll
-  for (int round = 0; round < Slots::kRounds; ++round) {
-    const int slot = lane + kWarp * round;
-    if (slot < Slots::kSlots) {
-      const int group = slot / Slots::kPairs;
-      const int pair = slot - group * Slots::kPairs;
-      const int k2 = pair / kOrder;
-      const int k3 = pair - k2 * kOrder;
-      const Real weight = q * axes[1].value[k2] * axes[2].value[k3];
-      const int column = axes[1].offset[k2] + axes[2].offset[k3];
-#pragma unroll
-      for (int k1 = group; k1 < kOrder; k1 += Slots::kGroups) {
-        add(axes[0].offset[k1] + column, weight * axes[0].value[k1]);
-      }
-    }
-  }
-}
-
-// The butterfly sums lanes of the same interleaved component. Each
-// component occupies one residue class of the lane index modulo Channels.
-template <int Channels = 1, typename Real>
-__device__ __forceinline__ Real warp_sum(Real value) {
-  static_assert(Channels > 0 && kWarp % Channels == 0);
-#pragma unroll
-  for (int stride = kWarp / 2; stride >= Channels; stride /= 2) {
-    value += __shfl_xor_sync(0xffffffffu, value, stride);
-  }
-  return value;
-}
-
-// One warp interpolates a scalar field and its derivatives with respect
-// to the three scaled fractional coordinates.
-template <int Stride = 1, int kOrder, typename Real>
-__device__ __forceinline__ Real
-interpolate(const AxisStencil<kOrder, Real>* axes,
-            const Real* channel_mesh,
-            int lane,
-            Real (&slope)[3]) {
-  using Slots = LaneSlots<kOrder>;
-  Real phi = 0;
-#pragma unroll
-  for (int round = 0; round < Slots::kRounds; ++round) {
-    const int slot = lane + kWarp * round;
-    if (slot < Slots::kSlots) {
-      const int group = slot / Slots::kPairs;
-      const int pair = slot - group * Slots::kPairs;
-      const int k2 = pair / kOrder;
-      const int k3 = pair - k2 * kOrder;
-      const Real v2 = axes[1].value[k2];
-      const Real v3 = axes[2].value[k3];
-      const Real v23 = v2 * v3;
-      const Real s2v3 = axes[1].slope[k2] * v3;
-      const Real v2s3 = v2 * axes[2].slope[k3];
-      const int column = axes[1].offset[k2] + axes[2].offset[k3];
-#pragma unroll
-      for (int k1 = group; k1 < kOrder; k1 += Slots::kGroups) {
-        const int point = axes[0].offset[k1] + column;
-        const Real value = channel_mesh[int64_t{Stride} * point];
-        const Real v1_value = axes[0].value[k1] * value;
-        phi += v1_value * v23;
-        slope[0] += axes[0].slope[k1] * value * v23;
-        slope[1] += v1_value * s2v3;
-        slope[2] += v1_value * v2s3;
-      }
-    }
-  }
-#pragma unroll
-  for (int d = 0; d < 3; ++d) {
-    slope[d] = warp_sum(slope[d]);
-  }
-  return warp_sum(phi);
-}
-
-// The terms of the transform of the kernel in the precision of the
-// transforms: 1 / (4 alpha^2) of the les kernel, or, for every Gaussian of the
-// sog kernel, its weight a_g (2 pi)^(3/2) sigma_g^3 and half its squared
-// width, from ``coefficient``, which holds alpha, or the amplitudes and then
-// the rates c_g = log2(e) / (2 sigma_g^2).
-template <typename Real>
-struct KernelTerms {
-  Real inv_four_alpha_sq;
-  Real weight[kMaxGaussians];
-  Real half_width_sq[kMaxGaussians];
-};
-
-template <typename Real>
-__device__ void load_kernel_terms(int kernel,
-                                  const double* __restrict__ coefficient,
-                                  int gaussians,
-                                  KernelTerms<Real>& terms) {
-  if (threadIdx.x == 0) {
-    const double alpha = coefficient[0];
-    terms.inv_four_alpha_sq =
-        kernel == kLes ? static_cast<Real>(0.25 / (alpha * alpha)) : Real(0);
-  }
-  // (2 pi)^{3/2}
-  constexpr double kGaussianNorm = 15.749609945722419;
-  for (int g = threadIdx.x; g < gaussians; g += blockDim.x) {
-    // sigma^2 = log2(e) / (2 c) = 1 / (2 c ln 2)
-    const double width_sq = 0.72134752044448170 / coefficient[gaussians + g];
-    terms.weight[g] = static_cast<Real>(coefficient[g] * kGaussianNorm *
-                                        width_sq * sqrt(width_sq));
-    terms.half_width_sq[g] = static_cast<Real>(0.5 * width_sq);
-  }
-}
-
-// The transform of the kernel at k^2 and its derivative with respect to k^2.
-template <typename Real>
-__device__ __forceinline__ void kernel_transform(int kernel,
-                                                 const KernelTerms<Real>& terms,
-                                                 int gaussians,
-                                                 Real k_sq,
-                                                 Real& value,
-                                                 Real& slope) {
-  if (kernel == kLes) {
-    value = 4.f * static_cast<Real>(kPi) *
-            ::exp(-k_sq * terms.inv_four_alpha_sq) / k_sq;
-    slope = value * (-terms.inv_four_alpha_sq - 1.f / k_sq);
-    return;
-  }
-  value = 0.f;
-  slope = 0.f;
-  for (int g = 0; g < gaussians; ++g) {
-    // The virial reuses the rounded product in the slope. Preserve this
-    // rounding when only the value survives dead-code elimination.
-    const Real factor = ::exp(-terms.half_width_sq[g] * k_sq);
-    Real term;
-    if constexpr (std::is_same_v<Real, float>) {
-      term = __fmul_rn(terms.weight[g], factor);
-    } else {
-      term = terms.weight[g] * factor;
-    }
-    value += term;
-    slope -= terms.half_width_sq[g] * term;
-  }
-}
-
-// The contact value K(0) of the kernel.
-__device__ inline double contact_value(int kernel,
-                                       const double* __restrict__ coefficient,
-                                       int gaussians) {
-  if (kernel == kLes) {
-    return 1.1283791670955126 * coefficient[0];
-  }
-  double value = 0.0;
-  for (int g = 0; g < gaussians; ++g) {
-    value += coefficient[g];
-  }
-  return value;
-}
-
-// The contact correction has diagonal (K(0), D, D, D), with D the
-// negative radial slope K'(r)/r at contact.
-__device__ inline double dipole_contact(int kernel,
-                                        const double* coefficient,
-                                        int gaussians) {
-  if (kernel == kLes) {
-    const double alpha = coefficient[0];
-    return (4.0 / (3.0 * sqrt(kPi))) * alpha * alpha * alpha;
-  }
-  double value = 0.0;
-  for (int g = 0; g < gaussians; ++g) {
-    value += coefficient[g] * coefficient[gaussians + g];
-  }
-  return (2.0 * log(2.0)) * value;
 }
 
 // The launch of a kernel of float64 work, one item per thread. The float64
@@ -459,7 +267,8 @@ int stencil_blocks_for(int64_t nodes);
 // Calls ``launch`` with the B-spline order as a compile-time constant, for
 // which the stencil kernels unroll their loops.
 template <typename Launch>
-void dispatch_order(int64_t order, const Launch& launch) {
+decltype(auto) dispatch_order(int64_t order, const Launch& launch) {
+  static_assert(kMinOrder == 2 && kMaxOrder == 12);
   switch (order) {
     case 2:
       return launch(std::integral_constant<int, 2>{});
@@ -488,13 +297,11 @@ void dispatch_order(int64_t order, const Launch& launch) {
   }
 }
 
-// The value of ``evaluate`` at the B-spline order as a compile-time constant.
-template <typename Evaluate>
-auto dispatch_order_value(int64_t order, const Evaluate& evaluate) {
-  decltype(evaluate(std::integral_constant<int, 2>{})) value{};
-  dispatch_order(
-      order, [&](auto order_constant) { value = evaluate(order_constant); });
-  return value;
+template <typename Real>
+int64_t stencil_bytes(int64_t order) {
+  return dispatch_order(order, [](auto p) {
+    return static_cast<int64_t>(sizeof(AxisStencil<decltype(p)::value, Real>));
+  });
 }
 
 // Whether a CUDA graph captures the stream of a call, and that graph.
@@ -504,6 +311,7 @@ struct StreamCapture {
 };
 
 StreamCapture stream_capture(cudaStream_t stream);
+bool pinned_cells(const torch::Tensor& box, const StreamCapture& capture);
 
 // The transforms of real or packed complex meshes of one
 // shape, batched over the channels, and the inverse squared assignment
@@ -546,12 +354,20 @@ struct MeshPlans {
                          const double2* phase);
 };
 
-std::shared_ptr<MeshPlans> mesh_plans(const MeshShape& mesh,
-                                      int channels,
-                                      int order,
-                                      const StreamCapture& capture,
-                                      cudaStream_t stream,
-                                      cufftType type = CUFFT_R2C,
-                                      int axes = 0);
+// One batch can require a different transform for each cell. Bind every
+// plan before retiring entries from the preceding evaluation.
+struct MeshTransform {
+  MeshShape shape;
+  int axes = 0;
+  std::shared_ptr<MeshPlans> plan;
+};
+
+void prepare_mesh_plans(MeshTransform* batch,
+                        size_t count,
+                        int channels,
+                        int order,
+                        const StreamCapture& capture,
+                        cudaStream_t stream,
+                        cufftType type);
 
 }  // namespace deepmd::long_range::pme

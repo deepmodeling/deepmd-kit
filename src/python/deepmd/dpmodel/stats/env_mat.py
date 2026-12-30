@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+"""Descriptor normalization from bounded neighborhoods."""
+
+import logging
+from collections import (
+    defaultdict,
+)
 from collections.abc import (
-    Iterator,
+    Callable,
     Sequence,
 )
 from typing import (
@@ -12,6 +18,10 @@ import numpy as np
 
 from deepmd.data.paths import (
     DPPath,
+)
+from deepmd.data.stat_file import (
+    load_required_items,
+    save_items,
 )
 from deepmd.dpmodel.array_api import (
     Array,
@@ -33,21 +43,26 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     type_slots,
 )
+from deepmd.dpmodel.neighbor.spin import (
+    build_site_graph,
+)
 from deepmd.dpmodel.sharing import (
     merge_statistic,
 )
 from deepmd.dpmodel.stats import (
+    StatItem,
     get_hash,
 )
-from deepmd.dpmodel.stats.environment import EnvMatStat as BaseEnvMatStat
-from deepmd.dpmodel.stats.environment import (
-    StatItem,
+from deepmd.dpmodel.stats.samples import (
+    StatSampler,
 )
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.descriptor.descriptor import (
         DescriptorOp,
     )
+
+log = logging.getLogger(__name__)
 
 
 def pair_exclusion_stat_path(
@@ -60,12 +75,31 @@ def pair_exclusion_stat_path(
     return path / get_hash({"pair_exclude_types": excluded})
 
 
+def compute_env_stats(
+    descriptor: "DescriptorOp",
+    merged: Callable[[], list[dict]] | list[dict],
+    path: DPPath | None = None,
+) -> None:
+    """Load or sample environment moments and set the free normalization terms.
+
+    The descriptor retains the raw moments for pooling across training tasks.
+    A fully prescribed normalization needs neither a cache nor a sample.
+    """
+    if descriptor.set_davg_zero and descriptor.set_stddev_constant:
+        return
+    stat = EnvMatStat(descriptor)
+    if path is not None:
+        path = path / stat.get_hash()
+    stat.load_or_compute_stats(merged, path)
+    stat.apply(shared=False)
+
+
 def merge_env_stat(
     base_obj: "DescriptorOp",
     link_obj: "DescriptorOp",
     model_prob: float | None = 1.0,
 ) -> None:
-    """Merge descriptor env mat stats from link_obj into base_obj.
+    """Pool environment statistics of two tasks in the parameter owner.
 
     The base accumulates observations in units of the first sampled task's
     probability. All linked tasks retain the same normalization buffers.
@@ -80,67 +114,30 @@ def merge_env_stat(
         Relative sampling weight, or ``None`` for the first sampled task
         after a zero-probability owner.
     """
-    if (
-        getattr(base_obj, "stats", None) is None
-        or getattr(link_obj, "stats", None) is None
-    ):
+    if base_obj.stats is None or link_obj.stats is None:
         return
     if base_obj.set_stddev_constant and base_obj.set_davg_zero:
         return
 
-    merged = EnvMatStatSe(base_obj)
+    merged = EnvMatStat(base_obj)
     merged.stats = {
         key: merge_statistic(item, link_obj.stats[key], model_prob)
         for key, item in base_obj.stats.items()
     }
-    mean, stddev = merged()
-    base_obj.stats = merged.stats
-
-    # Earlier tasks already reference these buffers. Every merge updates
-    # their contents in place, respecting the independent offset and scale
-    # constraints of the descriptor.
-    offset, scale = base_obj.get_stat_mean_and_stddev()
-    xp = array_api_compat.array_namespace(scale)
-    device = array_api_compat.device(scale)
-    if not base_obj.set_davg_zero:
-        offset[...] = xp.asarray(mean, dtype=offset.dtype, device=device)
-    if not base_obj.set_stddev_constant:
-        scale[...] = xp.asarray(stddev, dtype=scale.dtype, device=device)
+    merged.apply(shared=True)
 
 
-class EnvMatStat(BaseEnvMatStat):
-    r"""Environment statistics estimating :math:`\mu=\langle R\rangle` and scale."""
-
-    def compute_stat(
-        self, env_mat: dict[str, Array], *, nslots: int | None = None
-    ) -> dict[str, StatItem]:
-        """Compute component moments, including implicit zero rows in the count.
-
-        Parameters
-        ----------
-        env_mat
-            Radial and angular samples with shape (n_edges, n_components).
-        nslots
-            Total number of slots for these centers, including vacant and
-            excluded slots. By default every slot has an explicit row.
-        """
-        stats = {}
-        for key, values in env_mat.items():
-            xp = array_api_compat.array_namespace(values)
-            count = (
-                array_api_compat.size(values)
-                if nslots is None
-                else nslots * values.shape[1]
-            )
-            stats[key] = StatItem(
-                number=count,
-                sum=float(xp.sum(values)),
-                squared_sum=float(xp.sum(xp.square(values))),
-            )
-        return stats
+def _slot_moments(values: Array, nslots: int) -> StatItem:
+    """Count vacant and excluded slots as implicit zero rows."""
+    xp = array_api_compat.array_namespace(values)
+    return StatItem(
+        number=nslots * values.shape[1],
+        sum=float(xp.sum(values)),
+        squared_sum=float(xp.sum(xp.square(values))),
+    )
 
 
-class EnvMatStatSe(EnvMatStat):
+class EnvMatStat:
     """Sample radial and angular statistics on a descriptor's bounded neighborhood.
 
     Each block samples its own cutoff and neighbor quota, including blocks
@@ -153,28 +150,27 @@ class EnvMatStatSe(EnvMatStat):
     """
 
     def __init__(self, descriptor: "DescriptorOp") -> None:
-        super().__init__()
+        self.stats: dict[str, StatItem] = {}
         self.descriptor = descriptor
-        self.last_dim = descriptor.ndescrpt // descriptor.nnei
+        mean, _ = descriptor.get_stat_mean_and_stddev()
+        self.last_dim = mean.shape[-1]
+        if self.last_dim not in (1, 4):
+            raise ValueError(
+                f"Expected 1 radial or 4 full components, got {self.last_dim}."
+            )
+        self.use_exp_switch = bool(getattr(descriptor, "use_exp_switch", False))
 
     def _sample_graph(
-        self,
-        coord: Array,
-        atype: Array,
-        box: Array | None,
-        pair_excl: PairExcludeMask,
-        n_sources: int | None,
-        site_offsets: Array | None,
+        self, system: dict, pair_excl: PairExcludeMask
     ) -> tuple[NeighborGraph, Array]:
         """Build the descriptor's bounded neighborhood and flat center types."""
+        coord = system["coord"]
+        atype = system["atype"]
+        box = system.get("box")
         xp = array_api_compat.array_namespace(coord)
         # Sample using all-pairs distances. Rounding cell coordinates can
         # otherwise change the candidate set as the system size grows.
-        if site_offsets is not None:
-            from deepmd.dpmodel.model.spin_graph import (
-                build_site_graph,
-            )
-
+        if (site_offsets := system.get("site_offsets")) is not None:
             # An image of a virtual site has its owner's lattice rank.
             # Wrapping the two sites independently changes cutoff ties.
             dtype = xp.result_type(coord, site_offsets)
@@ -182,7 +178,7 @@ class EnvMatStatSe(EnvMatStat):
                 coord,
                 atype,
                 site_offsets,
-                self.descriptor.get_ntypes() // 2,
+                system["ntypes_real"],
                 box=box,
                 rcut=self.descriptor.get_rcut(),
                 limit=self.descriptor.get_nsel(),
@@ -200,7 +196,7 @@ class EnvMatStatSe(EnvMatStat):
             edge_dtype=coord.dtype,
             method="dense",
             pair_excl=pair_excl,
-            n_sources=n_sources,
+            n_sources=system.get("n_sources"),
         )
         return graph, xp.reshape(atype, (-1,))
 
@@ -228,26 +224,22 @@ class EnvMatStatSe(EnvMatStat):
             self.descriptor.get_rcut_smth(),
             self.descriptor.get_env_protection(),
             radial_only=self.last_dim == 1,
+            use_exp_switch=self.use_exp_switch,
         )
         return xp_take_rows(types, dst), env
 
-    def iter(
+    def _measure(
         self,
-        data: list[dict[str, Array | list[tuple[int, int]] | int]],
+        data: list[dict],
         *,
         center_type: int | None = None,
-    ) -> Iterator[dict[str, StatItem]]:
-        """Yield moments for each center type in each sampled system."""
-        if self.last_dim not in (1, 4):
-            raise ValueError(
-                f"Expected 1 radial or 4 full components, got {self.last_dim}."
-            )
+    ) -> dict[str, StatItem]:
+        """Pool sampled moments over all systems by center type."""
+        moments: dict[str, StatItem] = defaultdict(StatItem)
         nsel = self.descriptor.get_nsel()
         ntypes = self.descriptor.get_ntypes()
         centers = range(ntypes) if center_type is None else (center_type,)
         for system in data:
-            atype = system["atype"]
-            xp = array_api_compat.array_namespace(atype)
             # Both exclusions zero the raw samples after distance selection.
             # For a given center they exclude an entire neighbor species, so
             # the per-species quotas cannot refill the excluded slots.
@@ -257,26 +249,23 @@ class EnvMatStatSe(EnvMatStat):
                 pair_excl = PairExcludeMask(
                     ntypes, [*pair_excl.get_exclude_types(), *excluded]
                 )
-            graph, atype = self._sample_graph(
-                system["coord"],
-                atype,
-                system.get("box"),
-                pair_excl,
-                system.get("n_sources"),
-                system.get("site_offsets"),
-            )
+            graph, atype = self._sample_graph(system, pair_excl)
+            xp = array_api_compat.array_namespace(atype)
             types, env = self._sample_env_mat(graph, atype)
             # Each center, including an isolated site, contributes its full
             # quota. Negative padding types contribute neither rows nor counts.
             for type_i in centers:
                 ncenters = int(xp.sum(xp.astype(atype == type_i, xp.int64)))
                 rows = xp_take_rows(env, xp.nonzero(types == type_i)[0])
-                samples = {f"r_{type_i}": rows[:, :1]}
+                nslots = ncenters * nsel
+                moments[f"r_{type_i}"] += _slot_moments(rows[:, :1], nslots)
                 if self.last_dim == 4:
-                    samples[f"a_{type_i}"] = rows[:, 1:]
-                yield self.compute_stat(samples, nslots=ncenters * nsel)
+                    moments[f"a_{type_i}"] += _slot_moments(rows[:, 1:], nslots)
+        if not moments:
+            raise ValueError("Environment statistics require at least one sample.")
+        return moments
 
-    def get_stat_keys(self, center_type: int | None = None) -> list[str]:
+    def _keys(self, center_type: int | None = None) -> list[str]:
         """Get the dataset names for one center type or all types."""
         ntypes = self.descriptor.get_ntypes()
         centers = range(ntypes) if center_type is None else (center_type,)
@@ -284,6 +273,66 @@ class EnvMatStatSe(EnvMatStat):
         return [
             f"{component}_{type_i}" for type_i in centers for component in components
         ]
+
+    def load_or_compute_stats(
+        self,
+        data: Callable[[], list[dict]] | list[dict],
+        path: DPPath | None = None,
+    ) -> None:
+        """Restore environment moments or estimate them from the supplied sample.
+
+        A complete group may contain empty rows for a query type. Recompute
+        those rows together and retain the cached moments of the atom types.
+        In read mode the computed rows remain in memory.
+
+        Parameters
+        ----------
+        data
+            Sample rows or a lazy sampler of physical inputs.
+        path
+            Cache directory for this descriptor configuration.
+
+        Raises
+        ------
+        FileNotFoundError
+            If a read-only cache is missing its statistics group or any
+            required dataset.
+        """
+        if self.stats:
+            raise ValueError("The statistics have already been computed.")
+        center_type = None
+        items = load_required_items(path, self._keys())
+        if items is not None:
+            self.stats = {key: StatItem(*values) for key, values in items.items()}
+            log.info("Loaded environment statistics from %s.", path)
+            # Only query centers require observations for every component.
+            center_type = data.query_type if isinstance(data, StatSampler) else None
+            if center_type is None or all(
+                0 < self.stats[key].number < np.inf for key in self._keys(center_type)
+            ):
+                return
+
+        sampled = data() if callable(data) else data
+        measured = self._measure(sampled, center_type=center_type)
+        self.stats.update(measured)
+        if path is None:
+            return
+        if path.mode == "r":
+            log.warning(
+                "Query statistics for type %d were recomputed in memory because "
+                "the statistics cache %s is read-only.",
+                center_type,
+                path,
+            )
+            return
+        save_items(
+            path,
+            {
+                key: np.array([item.number, item.sum, item.squared_sum])
+                for key, item in measured.items()
+            },
+        )
+        log.info("Saved environment statistics to %s.", path)
 
     def get_hash(self) -> str:
         """Identify the sampled neighborhood and the radial transformation."""
@@ -300,41 +349,55 @@ class EnvMatStatSe(EnvMatStat):
         protection = self.descriptor.get_env_protection()
         if protection:
             settings["env_protection"] = protection
+        if self.use_exp_switch:
+            settings["use_exp_switch"] = True
         excluded = self.descriptor.emask.get_exclude_types()
         if excluded:
             settings["exclude_types"] = sorted(excluded)
         return get_hash(settings)
 
-    def __call__(self) -> tuple[Array, Array]:
-        avgs = self.get_avg()
-        stds = self.get_std()
-
-        all_davg = []
-        all_dstd = []
-
-        for type_i in range(self.descriptor.get_ntypes()):
+    def __call__(self) -> tuple[np.ndarray, np.ndarray]:
+        """Repeat each type's radial and angular normalization across slots."""
+        ntypes = self.descriptor.get_ntypes()
+        shape = (ntypes, self.descriptor.get_nsel(), self.last_dim)
+        mean = np.zeros(shape, dtype=np.float64)
+        stddev = np.empty(shape, dtype=np.float64)
+        for type_i in range(ntypes):
+            radial = self.stats[f"r_{type_i}"]
+            mean[type_i, :, 0] = radial.compute_avg()
+            stddev[type_i, :, 0] = radial.compute_std()
             if self.last_dim == 4:
-                davgunit = [[avgs[f"r_{type_i}"], 0, 0, 0]]
-                dstdunit = [
-                    [
-                        stds[f"r_{type_i}"],
-                        stds[f"a_{type_i}"],
-                        stds[f"a_{type_i}"],
-                        stds[f"a_{type_i}"],
-                    ]
-                ]
-            elif self.last_dim == 1:
-                davgunit = [[avgs[f"r_{type_i}"]]]
-                dstdunit = [
-                    [
-                        stds[f"r_{type_i}"],
-                    ]
-                ]
-            davg = np.tile(davgunit, [self.descriptor.get_nsel(), 1])
-            dstd = np.tile(dstdunit, [self.descriptor.get_nsel(), 1])
-            all_davg.append(davg)
-            all_dstd.append(dstd)
-
-        mean = np.stack(all_davg)
-        stddev = np.stack(all_dstd)
+                # A common scale and zero offset preserve rotational symmetry.
+                stddev[type_i, :, 1:] = self.stats[f"a_{type_i}"].compute_std()
         return mean, stddev
+
+    def apply(self, *, shared: bool) -> None:
+        """Store the raw moments and update the descriptor's free buffers.
+
+        Shared buffers retain their identity so tasks already linked to this
+        descriptor see each subsequent contribution to the pooled statistics.
+        """
+
+        def update(target: Array, values: np.ndarray) -> Array:
+            xp = array_api_compat.array_namespace(target)
+            result = xp.asarray(
+                values,
+                dtype=target.dtype,
+                device=array_api_compat.device(target),
+                copy=None if shared else True,
+            )
+            if shared:
+                target[...] = result
+                return target
+            return result
+
+        descriptor = self.descriptor
+        descriptor.stats = self.stats
+        offset, scale = descriptor.get_stat_mean_and_stddev()
+        mean, stddev = self()
+        if not descriptor.set_davg_zero:
+            offset = update(offset, mean)
+        if not descriptor.set_stddev_constant:
+            scale = update(scale, stddev)
+        if not shared:
+            descriptor.set_stat_mean_and_stddev(offset, scale)

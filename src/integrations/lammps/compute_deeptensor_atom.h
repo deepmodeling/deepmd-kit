@@ -9,9 +9,13 @@ ComputeStyle(deeptensor/atom, ComputeDeeptensorAtom)
 #define LMP_COMPUTE_DEEPTENSOR_ATOM_H
 
 #include <utility>
+#include <vector>
 
 #include "compute.h"
-#include "model_frame.h"
+#include "model_common.h"
+#ifdef DP_USE_CXX_API
+#include "deepmd/DeepTensor.h"
+#endif
 
 namespace LAMMPS_NS {
 

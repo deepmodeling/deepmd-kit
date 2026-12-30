@@ -22,7 +22,15 @@ export LAMMPS_PLUGIN_PATH="$PWD/build/install/lib/deepmd_lmp"
 python -m pytest tests/integration/lammps/test_lammps_plugin.py
 ```
 
-Use the same environment to debug the native executable or test with GDB.
+Registration alone does not load a model. Before running a model with the
+SDK plugin, make the SDK, PyTorch and MPICH libraries available in this shell.
+
+```bash
+torch_libs=$(python tools/build/torch_library_path.py)
+export LD_LIBRARY_PATH="$PWD/build/install/lib:$torch_libs:$PWD/.venv/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+Use this shell to debug the native executable or test with GDB.
 
 ```bash
 site=$(python -c 'import sysconfig; print(sysconfig.get_path("platlib"))')

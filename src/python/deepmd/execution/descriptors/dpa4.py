@@ -13,8 +13,15 @@ from typing import (
 import torch
 
 from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4DP
+from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
+    EdgeCache,
+    _edge_cache_from_arrays,
+)
 from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
     BaseGridNet,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
 )
 from deepmd.dpmodel.precision import (
     get_xp_precision,
@@ -42,12 +49,18 @@ from deepmd.execution.neighbor.exclude_mask import (
 from deepmd.execution.programs.contract import (
     CUDAFreezeProfile,
 )
+from deepmd.execution.runtime.device import (
+    is_nvidia,
+)
 from deepmd.execution.runtime.precision import (
     hvp_method,
     resolve_amp_mode,
     supports_block_kernels,
 )
 
+from . import (
+    type_tables,
+)
 from .dpa4_nn import (
     embedding,
     norm,
@@ -71,9 +84,9 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
     """DPA4 descriptor with trainable modules and device-specific kernels."""
 
     manages_amp: ClassVar[bool] = True
-    _kernel_policy = staticmethod(supports_block_kernels)
     router_cls = ConditionRouter
     _embedding = embedding
+    _type_tables = type_tables
     _norm = norm
     _radial = radial
     _attn_res_cls = DepthAttnRes
@@ -83,11 +96,35 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
     _contact_clamp_cls = ContactClamp
     _pair_exclude_mask_cls = PairExcludeMask
 
-    def _use_fused_edge_geometry(self, edge_vec: torch.Tensor) -> bool:
-        """Select the eager tensor device or the pinned deployment target."""
-        if self._force_fused_geometry is None:
-            return edge_vec.is_cuda
-        return self._force_fused_geometry
+    def set_export_device(self, device: torch.device) -> None:
+        """Select fused edge geometry for the deployed device during tracing."""
+        self._force_fused_geometry = is_nvidia(device)
+
+    def _edge_geometry(
+        self, graph: NeighborGraph, *, edge_vec: torch.Tensor, **kwargs: Any
+    ) -> EdgeCache:
+        """Choose the radial and Wigner operators and prepare any shared CSR views."""
+        inference = not self.training and supports_block_kernels(self.training)
+        target = self._force_fused_geometry
+        fused = inference and (edge_vec.is_cuda if target is None else target)
+        wigner = self._cuda_wigner_fn if fused else None
+        cache = _edge_cache_from_arrays(
+            edge_vec=edge_vec,
+            wigner_calc=self.wigner_calc if wigner is None else wigner,
+            build_wigner=self._build_full_wigner(),
+            fused_radial=self._cuda_radial_fn if fused else None,
+            **kwargs,
+        )
+        if self._canonical_slot_csr is not None and inference:
+            cache.csr_cache = self._canonical_slot_csr(graph)
+        return cache
+
+    def prepare_export_weights(self, device: torch.device, *, canonical: bool) -> None:
+        """Pack the selected value paths and reuse canonical edge rows when available."""
+        for block in self.blocks:
+            block.so2_conv.prepare_triton_weights()
+        if canonical:
+            self._prepare_canonical_csr(device)
 
     def _prepare_canonical_csr(self, device: torch.device) -> None:
         """Reuse the compact graph's rows for the bound inference operators."""
@@ -103,23 +140,14 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
             or self.exclude_types
         ):
             return
-        # The fused convolution consumes both endpoints. Separate operators
-        # gather by source in the rotation adjoint and reduce by destination
-        # in the embedding and attention. Their bindings depend on the layout
-        # as well as the independently selected CUDA and Triton levels.
         source = False
         destination = self.gie is not None and self.gie._cuda_scatter
         for block in self.blocks:
-            conv = block.so2_conv
-            if conv._cuda_conv_fn is not None:
-                source = destination = True
+            src, dst = block.so2_conv.inference_csr()
+            source |= src
+            destination |= dst
+            if source and destination:
                 break
-            if conv.triton_infer_level >= 1:
-                source |= (
-                    conv._triton_value_path is not None
-                    or conv._triton_rotate_mix is not None
-                )
-                destination |= conv._flash_atten_fn is not None
         if source or destination:
             self._canonical_slot_csr = partial(
                 canonical_slot_csr, source=source, destination=destination
@@ -129,20 +157,18 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
     def prepare_cuda_freeze(self) -> CUDAFreezeProfile:
         """Prepare immutable FFN, grid projection, element prior and SO(2) weights.
 
-        The composition of the FFN branch projections is exact for every
-        precision and frame order, so it precedes the float32 ``kmax = 0``
-        restriction of the remaining preparations.
+        The branch projections compose algebraically. The product is
+        evaluated in float64 and stored at parameter precision. Only the
+        remaining grid and SO(2) preparations require float32 and ``kmax = 0``.
         """
         from deepmd.execution.descriptors.dpa4_nn.grid_net import (
             prepare_sphere_grid,
         )
 
-        # Both folds are exact in every precision. The element prior depends
-        # only on the atom type, so its projection is constant at inference.
         for module in self.modules():
             if isinstance(module, EquivariantFFN):
                 module.prepare_inference_weights()
-            elif isinstance(module, embedding.SeZMTypeEmbedding):
+            elif isinstance(module, type_tables.SeZMTypeEmbedding):
                 module.fold_element_prior()
         if (
             self.kmax != 0
@@ -150,15 +176,10 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
             or self.use_amp_infer
         ):
             return CUDAFreezeProfile()
-        from deepmd.execution.kernels.dispatch import (
-            triton_infer_level,
-        )
-
-        if self._cuda_infer_level >= 2 or triton_infer_level() >= 2:
-            for block in self.blocks:
-                convolution = block.so2_conv._cuda_conv_fn
-                if convolution is not None:
-                    convolution.prepare_inference_weights()
+        for block in self.blocks:
+            convolution = block.so2_conv._cuda_conv_fn
+            if convolution is not None:
+                convolution.prepare_inference_weights()
         for module in self.modules():
             if isinstance(module, BaseGridNet):
                 prepare_sphere_grid(module)
@@ -194,17 +215,18 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # The fused inference paths of the value and attention streams consume
-        # only the three structural rows of each Wigner degree block, so a block
-        # that binds a packed-run provider never needs the dense pair and the
-        # descriptor skips building it.
+        # A dense rotation is needed if any local-frame consumer reads
+        # entries outside the packed rows of its degree blocks.
+        self._canonical_slot_csr = None
+        self._widest_block_index = (
+            self.l_schedule.index(self.lmax) if self.l_schedule else 0
+        )
         self._wigner_free_conv = bool(self.blocks) and all(
-            getattr(block.so2_conv, "_inference_runs", None) is not None
+            block.so2_conv.supports_packed_wigner(training=False)
             for block in self.blocks
         )
         self._has_packed_training = bool(self.blocks) and all(
-            getattr(block.so2_conv, "_cuda_value_train", None) is not None
-            and block.so2_conv._flash_atten_train_fn is not None
+            block.so2_conv.supports_packed_wigner(training=True)
             for block in self.blocks
         )
 
@@ -212,11 +234,10 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
         # distance and are cheap enough that the compiler inlines them into
         # every consumer and re-evaluates them there. Behind an operator
         # boundary the chain runs once per step.
-        self._cuda_infer_level = cuda_infer_level()
         self._force_fused_geometry: bool | None = None
         self._cuda_radial_fn = None
         self._cuda_wigner_fn = None
-        if self._cuda_infer_level >= 1:
+        if cuda_infer_level() >= 1:
             from deepmd.execution.kernels.dpa4.gpu.nv.cuda.edge_radial import (
                 make_cuda_edge_radial,
             )
@@ -265,21 +286,32 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
         return (
             self._has_packed_training
             and supports_block_kernels(self.training)
-            and self.blocks[0].so2_conv._cuda_run_coeff.is_cuda
+            and self.blocks[self._widest_block_index].so2_conv.training_wigner_on_cuda
         )
 
-    def _shared_wigner_runs(self, edge_cache: Any, lmax: int) -> torch.Tensor | None:
+    def _build_full_wigner(self) -> bool:
+        """Keep dense blocks when the active kernels cannot share packed rotations."""
+        return self._need_full_wigner and self._packed_provider() is None
+
+    def _packed_provider(self) -> Any:
+        """Use the widest block only if all consumers support its representation."""
+        if self.training:
+            if not self._packed_wigner_train:
+                return None
+        elif not self._wigner_free_conv or not supports_block_kernels(self.training):
+            return None
+        return self.blocks[self._widest_block_index].so2_conv.wigner_provider()
+
+    def _shared_wigner_runs(
+        self, edge_cache: EdgeCache, lmax: int
+    ) -> torch.Tensor | None:
         """
         Zonal coupling taken from the packed runs the convolution already builds.
 
-        The active provider -- the fused CUDA convolution, or the packed runs
-        the Triton value path reads instead of the dense pair -- stages a
-        packed block-diagonal Wigner run per edge whose degree-``l`` ``m = 0``
-        row occupies entries ``l ** 2`` to ``(l + 1) ** 2``. That is the same
-        quantity as ``Dt_full[:, row(l, m), col(l, 0)]``, so degrees ``1..lmax``
-        are one contiguous slice and the rotation algebra runs once per step
-        instead of twice. The runs are cached on the edge cache, so whichever
-        consumer comes first pays for them.
+        The packed row for m=0 of degree l spans the half-open interval
+        [l², (l + 1)²). It contains the same coefficients as the corresponding
+        column of the inverse rotation. Degrees 1 through lmax therefore form
+        a single slice of the run cached for the widest convolution.
 
         Parameters
         ----------
@@ -294,19 +326,12 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
             Coupling with shape ``(E, (lmax + 1) ** 2 - 1)``, or ``None`` when
             no convolution supplies runs of at least this degree.
         """
-        if edge_cache.csr_cache is None:
+        if edge_cache.wigner_runs is None or lmax > self.lmax:
             return None
-        if self.training:
-            if not self._packed_wigner_train:
-                return None
-            fused = self.blocks[self._widest_block_index].so2_conv._cuda_value_train
-        else:
-            if not self._wigner_free_conv or not supports_block_kernels(self.training):
-                return None
-            fused = self.blocks[self._widest_block_index].so2_conv._inference_runs
-        if fused is None or lmax > self.lmax:
+        provider = self._packed_provider()
+        if provider is None:
             return None
-        return fused.edge_runs(edge_cache)[:, 1 : (lmax + 1) ** 2]
+        return provider.edge_runs(edge_cache)[:, 1 : (lmax + 1) ** 2]
 
     @classmethod
     def deserialize(cls, data: dict) -> "DescrptDPA4":
@@ -344,8 +369,7 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
         # A legacy checkpoint's routing flag cannot override the full neighborhood.
         state_dict.pop(prefix + "graph_lower_disabled", None)
 
-        # Back-compat: checkpoints predating the version buffer were written
-        # under version 1.1, the last one released before it existed.
+        # Interpret an absent version_tensor as version 1.1 before migration.
         version_key = prefix + "version_tensor"
         if version_key not in state_dict:
             state_dict[version_key] = self.version_tensor.new_tensor(1.1)

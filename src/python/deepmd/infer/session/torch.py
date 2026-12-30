@@ -11,23 +11,38 @@ from typing import (
 )
 
 import numpy as np
-import torch
 
+from deepmd.dpmodel.atomic_model.dp_atomic_model import (
+    DPAtomicModel,
+)
 from deepmd.dpmodel.atomic_model.geometry import (
     grid_input_coordinates,
+)
+from deepmd.dpmodel.atomic_model.linear_atomic_model import (
+    LinearEnergyAtomicModel,
+)
+from deepmd.dpmodel.nn.type_embed import (
+    TypeEmbedNet,
 )
 from deepmd.execution.bindings.records import (
     restore_feature_model,
     serialize_model,
 )
 from deepmd.execution.kernels.dispatch import (
+    cuda_device,
     kernel_target,
 )
 from deepmd.execution.programs.archive import (
     decode_model_record,
 )
+from deepmd.execution.runtime import (
+    torch,
+)
 from deepmd.execution.runtime.batch_size import (
     AutoBatchSize,
+)
+from deepmd.execution.runtime.submission import (
+    GraphSubmission,
 )
 from deepmd.infer.graph.evaluator import (
     GraphEvaluator,
@@ -51,11 +66,38 @@ from deepmd.infer.session.loader import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
     import ase.neighborlist
 
     from deepmd.config.branches import (
         CheckpointHead,
     )
+    from deepmd.dpmodel.atomic_model.base_atomic_model import (
+        BaseAtomicModel,
+    )
+    from deepmd.dpmodel.neighbor.graph import (
+        NeighborGraph,
+    )
+    from deepmd.infer.frames import (
+        InputVersions,
+    )
+
+
+def _element_tables(atomic: BaseAtomicModel) -> Iterator[torch.Tensor]:
+    """Yield descriptor tables in the element order of the enclosing model."""
+    if isinstance(atomic, LinearEnergyAtomicModel):
+        for child, mapping in zip(atomic.models, atomic.mapping_list, strict=True):
+            for table in _element_tables(child):
+                # The last row is padding, independent of the child's element set.
+                yield torch.cat((table.index_select(0, mapping), table[-1:]))
+    elif isinstance(atomic, DPAtomicModel):
+        for leaf in atomic.descriptor.iter_leaf_descriptors():
+            embedding = getattr(leaf, "type_embedding", None)
+            if isinstance(embedding, TypeEmbedNet):
+                yield embedding()
 
 
 class InferenceSession(ModelEvaluator):
@@ -66,33 +108,18 @@ class InferenceSession(ModelEvaluator):
     model_file : str or torch.nn.Module or dict
         The name of a .pt, .pte or .pt2 model file, a live module or its
         serialized model record.
-    head : str or int, optional
-        Selected task in a multi-task checkpoint.
+    head : str or 0, optional
+        Select a checkpoint task by name or alias. Use 0 to inspect the first branch.
     device : str or torch.device, optional
         Execution device. A compiled package fixes its device type.
     auto_batch_size : bool or int or AutoBatchSize, default: True
-        If True, automatic batch size will be used. If int, it will be used
-        as the initial batch size.
-    neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list for a bounded neighborhood. If None, the
-        neighbor list will be built natively. Explicit neighbor lists are
-        rejected for models that need the complete cutoff neighborhood. Use
-        ``neighbor_graph_method="ase"`` for ASE-based graph construction.
-    nlist_backend : str, default: "auto"
-        Bounded models accept ``"auto"``, ``"vesin"``, ``"nv"`` and ``"native"``.
-        Grid and bounded spin models use the native search by default.
-        For full neighborhoods leave ``nlist_backend="auto"`` and set
-        ``neighbor_graph_method``.
-    neighbor_graph_method : str, default: "auto"
-        Search for all neighbors within the cutoff. The default selects an
-        available search for the device and frame count. Explicit choices are
-        ``"dense"``, ``"ase"``, ``"cell"``, ``"vesin"`` and ``"nv"``. The CPU-only
-        ``"cell"`` search transfers the graph to the model device before inference.
-    neighbor_skin : float, default: 0.0
-        Neighbor-search skin in angstrom. Zero disables Verlet caching.
-    **kwargs : dict
-        Keyword arguments.
+        See :class:`deepmd.infer.DeepEval` for the atom budget. Automatic
+        growth depends on the selected device.
+    neighbor_list, nlist_backend, neighbor_graph_method, neighbor_skin
+        Search options for PyTorch models as in :class:`deepmd.infer.DeepEval`.
     """
+
+    _graph: GraphEvaluator | None = None
 
     @torch.inference_mode(False)
     def __init__(
@@ -106,7 +133,6 @@ class InferenceSession(ModelEvaluator):
         nlist_backend: str = "auto",
         neighbor_graph_method: str = "auto",
         neighbor_skin: float = 0.0,
-        **kwargs: Any,
     ) -> None:
         binding = load_model(model_file, head, device)
         self.model_path = model_file if isinstance(model_file, str) else None
@@ -121,12 +147,12 @@ class InferenceSession(ModelEvaluator):
         )
         self.eager = self._model is not None
         self._supports_embedding = self.metadata.get("supports_embedding", False)
-        self._supports_hessian = (
+        hessian = (
             self._model is not None
             and self.output_kind == "ener"
             and self._model.do_grad_r("energy")
         )
-        self._bind_interface()
+        self._bind_interface(binding.params, hessian=hessian)
 
         self.charge_state_fold = binding.charge_state_fold
         self._feature_charge_state: tuple[float, ...] | None = None
@@ -139,17 +165,18 @@ class InferenceSession(ModelEvaluator):
         self.auto_batch_size = AutoBatchSize.from_option(
             auto_batch_size, device=self.device
         )
-        self._graph: GraphEvaluator | None = GraphEvaluator(
-            binding.runner,
-            self.metadata,
-            self.device,
-            outputs=self.graph_outputs,
-            ntypes=self.get_ntypes(),
-            neighbor_list=neighbor_list,
-            nlist_backend=nlist_backend,
-            neighbor_graph_method=neighbor_graph_method,
-            neighbor_skin=neighbor_skin,
-        )
+        with cuda_device(self.device):
+            self._graph = GraphEvaluator(
+                binding.runner,
+                self.metadata,
+                self.device,
+                outputs=self.graph_outputs,
+                ntypes=self.get_ntypes(),
+                neighbor_list=neighbor_list,
+                nlist_backend=nlist_backend,
+                neighbor_graph_method=neighbor_graph_method,
+                neighbor_skin=neighbor_skin,
+            )
 
     @property
     def graph(self) -> GraphEvaluator:
@@ -158,14 +185,21 @@ class InferenceSession(ModelEvaluator):
             raise RuntimeError("The inference session is closed.")
         return self._graph
 
+    def __del__(self) -> None:
+        self.close()
+
     def close(self) -> None:
         """Retire replay buffers before releasing programs, weights and tables."""
-        if self._graph is not None:
+        # Even an independent prediction owns compiled modules. Unloading
+        # them during another session's capture invalidates that capture.
+        if self._graph is None or GraphSubmission.defer_release(self.close):
+            return
+        with cuda_device(self.device):
             self._graph.close()
-            self._graph = None
-            self.charge_state_fold = None
-            self._model = None
-            self._model_json = b""
+        self._graph = None
+        self.charge_state_fold = None
+        self._model = None
+        self._model_json = b""
 
     def eager_record(self) -> dict[str, Any]:
         """Snapshot a live head for export or reconstruction on another device."""
@@ -186,9 +220,9 @@ class InferenceSession(ModelEvaluator):
             raise RuntimeError("The inference session is closed.")
         if not self._model_json:
             raise NotImplementedError(
-                f"{feature} requires the dpmodel instance. This metadata-only "
-                "archive has no 'model.json'. Use a training checkpoint or a "
-                "deployment archive containing the model weights."
+                f"{feature} requires the original model weights. "
+                "Load a .pt checkpoint or a .pt2 or .pte archive that "
+                "includes the model record."
             )
         record = decode_model_record(self._model_json, self.metadata)
         with torch.inference_mode(False), kernel_target(self.device):
@@ -210,16 +244,18 @@ class InferenceSession(ModelEvaluator):
         """
         fold = self.charge_state_fold
         if fold is not None:
-            state = fold.resolve(charge_spin)
+            state = fold.resolve(charge_spin, nframes)
             if feature_model is not None:
                 if state != self._feature_charge_state:
-                    learned, _ = feature_model.atomic_model.fused_decomposition()
-                    learned.descriptor.apply_charge_state(state)
+                    with cuda_device(self.device):
+                        learned, _ = feature_model.atomic_model.fused_decomposition()
+                        learned.descriptor.apply_charge_state(state)
                     self._feature_charge_state = state
             elif state != fold.current:
                 # A captured forward holds pointers to the folded constants.
-                self.graph.invalidate()
-                fold.apply(state)
+                with cuda_device(self.device):
+                    self.graph.invalidate()
+                    fold.apply(state)
             return None
 
         width = self.get_dim_chg_spin()
@@ -243,10 +279,6 @@ class InferenceSession(ModelEvaluator):
             return self._default_charge_spin
         return np.broadcast_to(self._default_charge_spin, (nframes, width))
 
-    def get_supports_hessian(self) -> bool:
-        """Only live energy models with coordinate gradients can differentiate forces."""
-        return self._supports_hessian
-
     def _eval_model(
         self,
         coords: np.ndarray,
@@ -256,16 +288,16 @@ class InferenceSession(ModelEvaluator):
         aparam: np.ndarray | None,
         keys: tuple[str, ...],
         *,
-        charge_spin: np.ndarray | None = None,
-        spin: np.ndarray | None = None,
-        versions: tuple[object | None, object | None] = (None, None),
-        grid: np.ndarray | None = None,
+        charge_spin: np.ndarray | None,
+        spin: np.ndarray | None,
+        versions: InputVersions,
+        grid: np.ndarray | None,
     ) -> dict[str, np.ndarray]:
         """Restore the output axes of one batch before frame concatenation."""
         coords, cells, grid = grid_input_coordinates(coords, cells, grid, aparam)
         # Live derivatives require ordinary tensors from input construction
         # onward. The graph request controls gradient recording.
-        with torch.inference_mode(not self.eager):
+        with torch.inference_mode(not self.eager), kernel_target(self.device):
             result = self.graph.evaluate(
                 coords,
                 cells,
@@ -273,10 +305,10 @@ class InferenceSession(ModelEvaluator):
                 fparam,
                 aparam,
                 keys,
-                charge_spin,
-                spin,
-                versions,
-                grid,
+                charge_spin=charge_spin,
+                spins=spin,
+                versions=versions,
+                grid=grid,
                 batch_size=self.auto_batch_size,
             )
             return self._collect_outputs(
@@ -289,7 +321,7 @@ class InferenceSession(ModelEvaluator):
     @staticmethod
     def _output_array(value: torch.Tensor | np.ndarray) -> np.ndarray:
         if isinstance(value, torch.Tensor):
-            return value.detach().cpu().numpy()
+            return value.numpy(force=True)
         return value
 
     def get_model_def_script(self) -> dict:
@@ -319,12 +351,13 @@ class InferenceSession(ModelEvaluator):
 
     @torch.no_grad()
     def eval_typeebd(self) -> np.ndarray:
-        """Evaluate type embedding.
+        """Return the element embeddings in model order, excluding frame conditions.
 
         Returns
         -------
         np.ndarray
-            Type embedding array of shape ``(ntypes, tebd_dim)``.
+            Features with shape (nrows, embedding_width), including virtual
+            backbone types and a final padding row when present.
 
         Raises
         ------
@@ -333,23 +366,12 @@ class InferenceSession(ModelEvaluator):
         NotImplementedError
             If the archive was loaded in metadata-only mode.
         """
-        from deepmd.dpmodel.nn.type_embed import TypeEmbedNet as TypeEmbedNetDP
-        from deepmd.execution.bindings.models import (
-            SpinModel,
-        )
-
         model = self.feature_model("eval_typeebd")
-        if isinstance(model, SpinModel):
-            # Virtual spin sites share the backbone's type embeddings.
-            model = model.backbone_model
-        out = []
-        for mm in model.modules():
-            if isinstance(mm, TypeEmbedNetDP):
-                out.append(mm())
-        if not out:
+        with kernel_target(self.device), self.graph.precision.applied(training=False):
+            tables = list(_element_tables(model.atomic_model))
+        if not tables:
             raise KeyError("The model has no type embedding networks.")
-        typeebd = torch.cat(out, dim=1)
-        return typeebd.detach().cpu().numpy()
+        return torch.cat(tables, dim=1).cpu().numpy()
 
     def eval_embedding(
         self,
@@ -362,9 +384,12 @@ class InferenceSession(ModelEvaluator):
         dtype: str = "fp32",
         *,
         output: str = "all",
-        **kwargs: Any,
     ) -> np.ndarray | tuple[np.ndarray, ...]:
         """Evaluate one feature or the full set in a single graph pass per batch."""
+        if output not in ("all", "descriptor", "atomic_feature"):
+            raise ValueError(
+                f"Expected 'all', 'descriptor' or 'atomic_feature', got {output!r}."
+            )
         if dtype not in ("fp32", "fp64", "native"):
             raise ValueError("dtype must be one of 'fp32', 'fp64', or 'native'.")
         coords, cells, atom_types, fparam, aparam, nf, na = self._batch_inputs(
@@ -379,7 +404,7 @@ class InferenceSession(ModelEvaluator):
         self, nframes: int, charge_spin: np.ndarray | None, *, output: str = "all"
     ) -> np.ndarray | None:
         """Select the feature source independently of the prediction program."""
-        if self.get_has_spin():
+        if self.has_spin:
             raise NotImplementedError(
                 "Feature extraction is not supported for spin models."
             )
@@ -390,6 +415,34 @@ class InferenceSession(ModelEvaluator):
                 "descriptor and the input of a shared fitting output layer."
             )
         return self.prepare_charge_spin(nframes, charge_spin, feature_model=model)
+
+    def embedding_graph(
+        self,
+        graph: NeighborGraph,
+        atype: torch.Tensor,
+        *,
+        fparam: torch.Tensor | None,
+        aparam: torch.Tensor | None,
+        charge_spin: np.ndarray | torch.Tensor | None,
+        output: str,
+    ) -> dict[str, torch.Tensor]:
+        """Evaluate features on compact nodes after :meth:`prepare_embedding`.
+
+        The caller binds the kernel target while building the graph.
+        Matrix inputs carry the validated frame conditions on the host.
+        A session-built batch already has them in the descriptor precision.
+        """
+        with self.graph.precision.applied(training=False):
+            if isinstance(charge_spin, np.ndarray):
+                charge_spin = self.graph.inputs.charge_spin(charge_spin)
+            return self._model.atomic_model.forward_common_embedding_graph(
+                graph,
+                atype,
+                fparam=fparam,
+                aparam=aparam,
+                charge_spin=charge_spin,
+                output=output,
+            )
 
     @torch.no_grad()
     def _eval_embedding(
@@ -416,7 +469,7 @@ class InferenceSession(ModelEvaluator):
                 charge_spin,
                 descriptor_only=output == "descriptor",
             )
-            features = self._model.atomic_model.forward_common_embedding_graph(
+            features = self.embedding_graph(
                 batch.graph,
                 inputs.atype,
                 fparam=inputs.fparam,

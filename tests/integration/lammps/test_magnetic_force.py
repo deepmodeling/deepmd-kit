@@ -19,6 +19,9 @@ from typing import (
 import numpy as np
 import pytest
 
+from ...cases.data import (
+    nio,
+)
 from .constants import (
     HBAR_METAL,
 )
@@ -30,13 +33,13 @@ from .models import (
 )
 from .pair import (
     Lammps,
+    gather,
     run_pressure,
 )
 from .spin import (
     set_pair_scale,
 )
 from .systems import (
-    MAGNETIC_COORD,
     write_magnetic_data,
 )
 
@@ -55,7 +58,7 @@ _BOX = np.array([0.0, 6.0, 0.0, 6.0, 0.0, 6.0, 0.0, 0.0, 0.0])
 @pytest.fixture
 def data_file(tmp_path: Path) -> Path:
     path = tmp_path / "nio.lmp"
-    write_magnetic_data(path, _BOX, MAGNETIC_COORD)
+    write_magnetic_data(path, _BOX, nio.COORDS[0])
     return path
 
 
@@ -81,18 +84,14 @@ def _system(data_file: Path, style: str = "dpa4spin") -> Iterator[Lammps]:
         yield lmp
 
 
-def _gather(lmp: Lammps, name: str, columns: int) -> np.ndarray:
-    return np.array(lmp.gather(name, 1, columns)).reshape(-1, columns)
-
-
 @pytest.mark.parametrize("magnitude", [0.0, 1e-8, 0.2], ids=["zero", "tiny", "finite"])
 def test_precession_matches_energy_gradient(tmp_path: Path, magnitude: float) -> None:
     """Check every component of |m|/hbar * (-dE/dS), including at S=0."""
     data_file = tmp_path / "nio.lmp"
-    write_magnetic_data(data_file, _BOX, MAGNETIC_COORD, magnitude=magnitude)
+    write_magnetic_data(data_file, _BOX, nio.COORDS[0], magnitude=magnitude)
     with _system(data_file) as lmp:
-        analytic = _gather(lmp, "c_fmprop", 3)[0]
-        initial = _gather(lmp, "c_spprop", 4)[0]
+        analytic = gather(lmp, "c_fmprop", 3)[0]
+        initial = gather(lmp, "c_spprop", 4)[0]
         moment = initial[:3] * initial[3]
         eps = 1e-5
         gradient = np.empty(3)
@@ -127,14 +126,14 @@ def test_precession_matches_energy_gradient(tmp_path: Path, magnitude: float) ->
 def test_deepspin_matches_dpa4spin(data_file: Path) -> None:
     """pair_style deepspin stores the outputs dpa4spin does."""
     with _system(data_file) as lmp:
-        expected = {name: _gather(lmp, name, 3) for name in ("c_fmprop", "f")}
+        expected = {name: gather(lmp, name, 3) for name in ("c_fmprop", "f")}
         energy = lmp.get_thermo("pe")
     assert np.linalg.norm(expected["c_fmprop"]) > 1e-8
     np.testing.assert_array_equal(expected["c_fmprop"][0], 0.0)
     with _system(data_file, style="deepspin") as lmp:
         for name, value in expected.items():
             np.testing.assert_allclose(
-                _gather(lmp, name, 3), value, rtol=1e-10, atol=1e-14
+                gather(lmp, name, 3), value, rtol=1e-10, atol=1e-14
             )
         assert lmp.get_thermo("pe") == pytest.approx(energy, rel=1e-12)
 
@@ -142,20 +141,20 @@ def test_deepspin_matches_dpa4spin(data_file: Path) -> None:
 def test_pair_scale_and_repeated_compute(data_file: Path) -> None:
     """Exercise the actual extract/scale and force accumulation paths."""
     with _system(data_file) as lmp:
-        magnetic_force = _gather(lmp, "c_fmprop", 3)
-        force = _gather(lmp, "f", 3)
+        magnetic_force = gather(lmp, "c_fmprop", 3)
+        force = gather(lmp, "f", 3)
         energy = lmp.get_thermo("pe")
         set_pair_scale(lmp, 2.75)
         for _ in range(2):
             lmp.command("run 0")
             np.testing.assert_allclose(
-                _gather(lmp, "c_fmprop", 3),
+                gather(lmp, "c_fmprop", 3),
                 2.75 * magnetic_force,
                 rtol=1e-10,
                 atol=1e-14,
             )
             np.testing.assert_allclose(
-                _gather(lmp, "f", 3), 2.75 * force, rtol=1e-10, atol=1e-14
+                gather(lmp, "f", 3), 2.75 * force, rtol=1e-10, atol=1e-14
             )
             assert lmp.get_thermo("pe") == pytest.approx(2.75 * energy, rel=1e-12)
 

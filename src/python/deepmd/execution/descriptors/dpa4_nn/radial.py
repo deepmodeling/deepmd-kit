@@ -14,6 +14,9 @@ import torch
 from deepmd.dpmodel.descriptor.dpa4_nn import (
     radial,
 )
+from deepmd.dpmodel.neighbor import (
+    cutoff,
+)
 from deepmd.execution.bindings.module import (
     Module,
 )
@@ -49,7 +52,7 @@ class RadialMLP(Module, radial.RadialMLP):
     _activation = _ScalarActivation
 
 
-class C3CutoffEnvelope(Module, radial.C3CutoffEnvelope):
+class C3CutoffEnvelope(Module, cutoff.C3CutoffEnvelope):
     """Polynomial cutoff envelope for edge distances."""
 
 

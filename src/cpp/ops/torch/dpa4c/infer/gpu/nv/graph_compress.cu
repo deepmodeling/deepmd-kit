@@ -23,8 +23,6 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
-#include <map>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -37,12 +35,14 @@
 #include "comm/communicator.h"
 #include "comm/gpu/nv/halo_plan.h"
 #include "dispatch/gpu/nv/device_profile.h"
+#include "dpa4c/infer/payload.h"
 #include "fitting/gpu/nv/fitting_runs.h"
 #include "graph/canonical_index.h"
 #include "graph/gpu/nv/canonical_pair.h"
 #include "graph/gpu/nv/edge_force_virial.h"
+#include "graph/gpu/nv/frame.h"
 #include "graph/node_type_summary.h"
-#include "graph_compress.cuh"
+#include "graph/pair_potential.h"
 #include "graph_compress_launch.h"
 #include "local_node_extent.h"
 #include "long_range/gpu/nv/domain_exchange.h"
@@ -59,7 +59,7 @@ namespace lr = deepmd::long_range;
 using deepmd::FittingNetwork;
 using deepmd::FittingRuns;
 using deepmd::take_transposed_weights;
-using deepmd::long_range::ReadoutTiles;
+using deepmd::long_range::evaluate_frame;
 using deepmd_dpa4c::Arguments;
 using deepmd_dpa4c::BlockArguments;
 using deepmd_dpa4c::BlockStage;
@@ -101,24 +101,33 @@ Dimensions dimensions_of() {
           P::OutputStride,
           P::OutputDivisor,
           P::C1,
-          deepmd_dpa4c::coupling_record_count(Lmax),
+          P::Geometry.coupling_count,
           P::Cs,
           P::Basis,
           SpinMode};
 }
 
-template <int Channels, int SpinMode>
-Dimensions dimensions_for(int lmax) {
-  switch (lmax) {
-    case 2:
-      return dimensions_of<Channels, 2, SpinMode>();
-    case 3:
-      return dimensions_of<Channels, 3, SpinMode>();
-    case 4:
-      return dimensions_of<Channels, 4, SpinMode>();
-    default:
-      TORCH_CHECK(false, "dpa4c_graph_compress: unsupported lmax ", lmax);
-  }
+/// Layouts are defined for the full profile family. Compiled shape queries
+/// and launches use only the configurations enabled in the current build.
+template <class Body>
+auto with_profile(const char* op, int channels, int lmax, const Body& body) {
+  const auto select_degree = [&](auto width) {
+    switch (lmax) {
+      case 2:
+        return body(width, std::integral_constant<int, 2>{});
+      case 3:
+        return body(width, std::integral_constant<int, 3>{});
+      case 4:
+        return body(width, std::integral_constant<int, 4>{});
+      default:
+        TORCH_CHECK(false, op, ": unsupported lmax ", lmax);
+    }
+  };
+#define DPA4C_WIDTH(C) \
+  if (channels == C) return select_degree(std::integral_constant<int, C>{});
+  DPA4C_FOR_EACH_CHANNEL(DPA4C_WIDTH)
+#undef DPA4C_WIDTH
+  TORCH_CHECK(false, op, ": unsupported channels ", channels);
 }
 
 /// Whether the edge scans prefetch the bond vectors of a canonical graph whose
@@ -129,34 +138,24 @@ bool prefetches_bonds(long bytes) {
   return bytes > deepmd::current_device_caps().l2_bytes;
 }
 
-Dimensions profile_dimensions(int channels,
-                              int lmax,
-                              bool has_spin,
-                              long output_width = 0,
-                              long spin_type_rows = 0,
-                              long type_count = 0) {
-#define DPA4C_DIMENSIONS(width)                                        \
-  if (channels == width) {                                             \
-    if (!has_spin) return dimensions_for<width, 0>(lmax);              \
-    const Dimensions inline_orbit = dimensions_for<width, 1>(lmax);    \
-    if (output_width == inline_orbit.output_width) {                   \
-      TORCH_CHECK(type_count == 0 || spin_type_rows == type_count,     \
-                  "dpa4c_graph_compress: orbit spin_type must have "   \
-                  "shape (type_count, 4)");                            \
-      return inline_orbit;                                             \
-    }                                                                  \
-    const Dimensions inline_exchange = dimensions_for<width, 2>(lmax); \
-    TORCH_CHECK(output_width == inline_exchange.output_width,          \
-                "dpa4c_graph_compress: invalid spin output width ",    \
-                output_width);                                         \
-    TORCH_CHECK(type_count == 0 || spin_type_rows == type_count,       \
-                "dpa4c_graph_compress: exchange spin_type must have "  \
-                "shape (type_count, 4)");                              \
-    return inline_exchange;                                            \
-  }
-  DPA4C_FOR_EACH_CHANNEL(DPA4C_DIMENSIONS)
-#undef DPA4C_DIMENSIONS
-  TORCH_CHECK(false, "dpa4c_graph_compress: unsupported channels ", channels);
+Dimensions profile_dimensions(
+    const char* op, int channels, int lmax, bool has_spin, long output_width) {
+  return with_profile(op, channels, lmax, [&](auto width, auto degree) {
+    constexpr int C = decltype(width)::value;
+    constexpr int L = decltype(degree)::value;
+    if (!has_spin) {
+      return dimensions_of<C, L, 0>();
+    }
+    const auto orbit = dimensions_of<C, L, 1>();
+    if (output_width == orbit.output_width) {
+      return orbit;
+    }
+    const auto exchange = dimensions_of<C, L, 2>();
+    TORCH_CHECK(output_width == exchange.output_width, op,
+                ": spin calibration requires ", orbit.output_width, " or ",
+                exchange.output_width, " values, got ", output_width);
+    return exchange;
+  });
 }
 
 deepmd_dpa4c::SpinLayout spin_layout_of(std::uint8_t spin_mode) {
@@ -183,13 +182,13 @@ void dispatch(int channels,
               cudaStream_t stream) {
   using deepmd_dpa4c::SpinLayout;
   const SpinLayout layout = spin_layout_of(arguments.spin_mode);
-#define DPA4C_BISPECTRUM_FIRST(C, L, TAG, LAYOUT)                 \
+#define DPA4C_BISPECTRUM_FIRST(C, L, LAYOUT)                      \
   if (channels == C && arguments.lmax == L && layout == LAYOUT) { \
     launch_for_layout<C, L, LAYOUT>(backward, arguments, stream); \
     DPA4C_CHECK_LAUNCH("dpa4c_graph_compress");                   \
     return;                                                       \
   }
-#include "kernel_shapes.def"
+#include "compiled_shapes.inc"
   TORCH_CHECK(false, "dpa4c_graph_compress: uncompiled CUDA shape (channels=",
               channels, ", lmax=", arguments.lmax,
               ", spin_mode=", static_cast<int>(arguments.spin_mode),
@@ -204,13 +203,13 @@ void dispatch_first_stage(int channels,
                           cudaStream_t stream) {
   using deepmd_dpa4c::SpinLayout;
   const SpinLayout layout = spin_layout_of(arguments.spin_mode);
-#define DPA4C_BISPECTRUM_FIRST(C, L, TAG, LAYOUT)                             \
+#define DPA4C_BISPECTRUM_FIRST(C, L, LAYOUT)                                  \
   if (channels == C && arguments.lmax == L && layout == LAYOUT) {             \
     deepmd_dpa4c::launch_first_stage<C, L, LAYOUT>(stage, arguments, stream); \
     DPA4C_CHECK_LAUNCH("dpa4c first-block stage");                            \
     return;                                                                   \
   }
-#include "kernel_shapes.def"
+#include "compiled_shapes.inc"
   TORCH_CHECK(false,
               "dpa4c_graph_compress: uncompiled CUDA first-block shape "
               "(channels=",
@@ -231,7 +230,7 @@ void dispatch_block(int channels,
     DPA4C_CHECK_LAUNCH("dpa4c further-block stage");            \
     return;                                                     \
   }
-#include "kernel_shapes.def"
+#include "compiled_shapes.inc"
   TORCH_CHECK(false,
               "dpa4c_graph_compress: uncompiled CUDA further-block shape "
               "(channels=",
@@ -256,28 +255,11 @@ BlockWidths block_widths_of(int descriptor_stride) {
           B::record_width(descriptor_stride)};
 }
 
-template <int Channels>
-BlockWidths block_widths_for(int lmax, int descriptor_stride) {
-  switch (lmax) {
-    case 2:
-      return block_widths_of<Channels, 2>(descriptor_stride);
-    case 3:
-      return block_widths_of<Channels, 3>(descriptor_stride);
-    case 4:
-      return block_widths_of<Channels, 4>(descriptor_stride);
-    default:
-      TORCH_CHECK(false, "dpa4c_graph_compress: unsupported lmax ", lmax);
-  }
-}
-
-BlockWidths block_widths(int channels, int lmax, int descriptor_stride) {
-#define DPA4C_WIDTHS(width)                                  \
-  if (channels == width) {                                   \
-    return block_widths_for<width>(lmax, descriptor_stride); \
-  }
-  DPA4C_FOR_EACH_CHANNEL(DPA4C_WIDTHS)
-#undef DPA4C_WIDTHS
-  TORCH_CHECK(false, "dpa4c_graph_compress: unsupported channels ", channels);
+BlockWidths block_widths(const char* op, int channels, int lmax, int stride) {
+  return with_profile(op, channels, lmax, [&](auto width, auto degree) {
+    return block_widths_of<decltype(width)::value, decltype(degree)::value>(
+        stride);
+  });
 }
 
 bool dpa4c_all_shapes_available() { return DEEPMD_ENABLE_DPA4_ALL_SHAPES != 0; }
@@ -293,11 +275,11 @@ bool dpa4c_shape_compiled(int64_t channels,
   const SpinLayout layout =
       spin_mode == 0 ? SpinLayout::None : SpinLayout::Inline;
   bool has_first = false;
-#define DPA4C_BISPECTRUM_FIRST(C, L, TAG, LAYOUT)       \
+#define DPA4C_BISPECTRUM_FIRST(C, L, LAYOUT)            \
   if (channels == C && lmax == L && layout == LAYOUT) { \
     has_first = true;                                   \
   }
-#include "kernel_shapes.def"
+#include "compiled_shapes.inc"
   if (!has_first) {
     return false;
   }
@@ -307,7 +289,7 @@ bool dpa4c_shape_compiled(int64_t channels,
   if (channels == C && lmax == L) {  \
     has_block = true;                \
   }
-#include "kernel_shapes.def"
+#include "compiled_shapes.inc"
     if (!has_block) {
       return false;
     }
@@ -315,47 +297,10 @@ bool dpa4c_shape_compiled(int64_t channels,
   return true;
 }
 
-/// Immutable tensors and scalars shared by both directions of the operator.
-struct Payload {
-  torch::Tensor edge_index;
-  torch::Tensor edge_mask;
-  torch::Tensor destination_order;
-  torch::Tensor destination_row_ptr;
-  torch::Tensor atype;
-  torch::Tensor table;
-  // Low-rank table of the single-type and slotted scans and its expansion,
-  // empty together when the descriptor carries none.
-  torch::Tensor basis_table;
-  torch::Tensor basis_matrix;
-  torch::Tensor pair_film;
-  torch::Tensor pair_mixing;
-  torch::Tensor type_embedding;
-  torch::Tensor readout_matrices;
-  torch::Tensor coupling_meta;
-  torch::Tensor coupling_entry;
-  torch::Tensor coupling_value;
-  torch::Tensor output_mean;
-  torch::Tensor output_inv_std;
-  // Native spin inputs. Empty together when the descriptor is spin free.
-  torch::Tensor spin;
-  torch::Tensor spin_pair;
-  torch::Tensor spin_type;
-  // Data edge in Å of every ordered type pair, row `center * type_count +
-  // neighbor` of the type table; empty without a contact clamp.
-  torch::Tensor contact_edges;
-  bool canonical;
-  int64_t lmax;
-  double table_stride;
-  double table_max;
-  double rcut;
-  double eps;
-  double degree_floor;
-  // Inner fraction of the contact clamp, in (0, 1) for a launch with edges.
-  double contact_inner;
-  int64_t node_begin = 0;
-};
+using deepmd_dpa4c::check_split_tensors;
+using deepmd_dpa4c::Payload;
 
-IndexKind index_kind_of(const torch::Tensor& edge_index) {
+IndexKind index_kind_of(const char* op, const torch::Tensor& edge_index) {
   switch (edge_index.scalar_type()) {
     case torch::kInt32:
     case torch::kUInt32:
@@ -363,9 +308,9 @@ IndexKind index_kind_of(const torch::Tensor& edge_index) {
     case torch::kInt64:
       return IndexKind::Bits64;
     default:
-      TORCH_CHECK(false,
-                  "dpa4c_graph_compress: edge indices must be int32, uint32, "
-                  "or int64");
+      TORCH_CHECK(false, op,
+                  ": edge_index must be int32, uint32, or int64, got ",
+                  edge_index.scalar_type());
   }
 }
 
@@ -381,205 +326,118 @@ void with_index_type(IndexKind kind, const Body& body) {
   }
 }
 
-Arguments build_arguments(const Payload& payload,
+struct TensorCheck {
+  const char* op;
+  torch::Device device;
+
+  void operator()(const char* name,
+                  const torch::Tensor& tensor,
+                  torch::ScalarType dtype,
+                  int alignment = 1) const {
+    TORCH_CHECK(tensor.is_cuda() && tensor.device() == device &&
+                    tensor.is_contiguous() && tensor.scalar_type() == dtype,
+                op, ": ", name, " must be contiguous ", dtype, " on ", device,
+                ", got ", tensor.scalar_type(), " on ", tensor.device(),
+                " with strides ", tensor.strides());
+    TORCH_CHECK(
+        !tensor.numel() ||
+            reinterpret_cast<std::uintptr_t>(tensor.data_ptr()) % alignment ==
+                0,
+        op, ": ", name, " must be ", alignment, "-byte aligned");
+  }
+};
+
+Arguments build_arguments(const char* op,
+                          const Payload& payload,
                           const torch::Tensor& edge_vec,
                           int channels,
                           const Dimensions& widths) {
-  // A tiled caller passes a slice of the destination row pointer, so the run
-  // length follows the slice while the type table stays system-wide.
   const long node_count = payload.destination_row_ptr.numel() - 1;
   const int type_count = static_cast<int>(payload.type_embedding.size(0));
-  const int radial_modes = payload.pair_mixing.numel() == 0
-                               ? 0
-                               : static_cast<int>(payload.pair_mixing.size(2));
-
   const torch::Device device = edge_vec.device();
-  for (const torch::Tensor* tensor :
-       {&edge_vec, &payload.edge_index, &payload.edge_mask,
-        &payload.destination_order, &payload.destination_row_ptr,
-        &payload.atype, &payload.table, &payload.basis_table,
-        &payload.basis_matrix, &payload.pair_film, &payload.pair_mixing,
-        &payload.type_embedding, &payload.readout_matrices,
-        &payload.coupling_meta, &payload.coupling_entry,
-        &payload.coupling_value, &payload.output_mean, &payload.output_inv_std,
-        &payload.contact_edges}) {
-    TORCH_CHECK(tensor->is_cuda() && tensor->device() == device,
-                "dpa4c_graph_compress: every tensor input must be a CUDA "
-                "tensor on the device of edge_vec");
-    TORCH_CHECK(tensor->is_contiguous(),
-                "dpa4c_graph_compress: all tensor inputs must be contiguous");
+  const TensorCheck check_tensor{op, device};
+  check_tensor("edge_vec", edge_vec, torch::kFloat32);
+  TORCH_CHECK(payload.edge_index.device() == device &&
+                  payload.edge_index.is_contiguous(),
+              op, ": edge_index must be contiguous on ", device);
+  check_tensor("destination_row_ptr", payload.destination_row_ptr,
+               torch::kInt64);
+  check_tensor("atype", payload.atype, torch::kInt64);
+  check_tensor("table", payload.table, torch::kFloat32, 16);
+  check_tensor("basis_table", payload.basis_table, torch::kFloat32, 16);
+  check_tensor("basis_matrix", payload.basis_matrix, torch::kFloat32, 16);
+  check_tensor("pair_film", payload.pair_film, torch::kFloat32, 8);
+  check_tensor("pair_mixing", payload.pair_mixing, torch::kFloat32, 16);
+  check_tensor("type_embedding", payload.type_embedding, torch::kFloat32);
+  check_tensor("readout_matrices", payload.readout_matrices, torch::kFloat32);
+  check_tensor("coupling_meta", payload.coupling_meta, torch::kInt32);
+  check_tensor("coupling_entry", payload.coupling_entry, torch::kInt32);
+  check_tensor("coupling_value", payload.coupling_value, torch::kFloat32);
+  check_tensor("output_mean", payload.output_mean, torch::kFloat32);
+  check_tensor("output_inv_std", payload.output_inv_std, torch::kFloat32);
+  check_tensor("contact_edges", payload.contact_edges, torch::kFloat32);
+  if (payload.destination_order.defined()) {
+    TORCH_CHECK(payload.edge_index.dim() == 2 &&
+                    payload.edge_index.size(0) >= 1 &&
+                    payload.edge_index.size(1) == edge_vec.size(0),
+                op, ": edge_index must include one source per edge");
+    TORCH_CHECK(!payload.edge_mask.numel() ||
+                    payload.edge_mask.numel() == edge_vec.size(0),
+                op, ": edge_mask must be empty or have one entry per edge");
+    check_tensor("destination_order", payload.destination_order,
+                 payload.edge_index.scalar_type());
+    check_tensor("edge_mask", payload.edge_mask, torch::kBool);
   }
-  TORCH_CHECK(payload.destination_order.scalar_type() ==
-                  payload.edge_index.scalar_type(),
-              "dpa4c_graph_compress: destination_order dtype must match "
-              "edge_index");
-  TORCH_CHECK(payload.canonical ||
-                  payload.destination_order.numel() == edge_vec.size(0),
-              "dpa4c_graph_compress: non-canonical input requires one "
-              "destination_order entry per edge");
-  TORCH_CHECK(payload.edge_mask.scalar_type() == torch::kBool,
-              "dpa4c_graph_compress: edge_mask must be bool");
   TORCH_CHECK(
-      payload.destination_row_ptr.scalar_type() == torch::kInt64 &&
-          payload.atype.scalar_type() == torch::kInt64,
-      "dpa4c_graph_compress: row pointers and atom types must be int64");
-  TORCH_CHECK(payload.atype.dim() == 1,
-              "dpa4c_graph_compress: atype must be one-dimensional");
-  TORCH_CHECK(payload.coupling_meta.scalar_type() == torch::kInt32 &&
-                  payload.coupling_entry.scalar_type() == torch::kInt32,
-              "dpa4c_graph_compress: the coupling layout must be int32");
-  for (const torch::Tensor* tensor :
-       {&payload.table, &payload.basis_table, &payload.basis_matrix,
-        &payload.pair_film, &payload.pair_mixing, &payload.type_embedding,
-        &payload.readout_matrices, &payload.coupling_value,
-        &payload.output_mean, &payload.output_inv_std,
-        &payload.contact_edges}) {
-    TORCH_CHECK(tensor->scalar_type() == torch::kFloat32,
-                "dpa4c_graph_compress: tables and weights must be fp32");
-  }
-  TORCH_CHECK(payload.lmax >= 2 && payload.lmax <= 4,
-              "dpa4c_graph_compress: lmax must be 2, 3, or 4");
-  TORCH_CHECK(std::isfinite(payload.table_stride) && payload.table_stride > 0.0,
-              "dpa4c_graph_compress: table_stride must be positive and "
-              "finite, got ",
-              payload.table_stride);
-  TORCH_CHECK(payload.contact_edges.numel() == 0 ||
-                  (payload.contact_inner > 0.0 && payload.contact_inner < 1.0),
-              "dpa4c_graph_compress: the inner fraction of the contact clamp "
-              "must lie strictly between 0 and 1, got ",
-              payload.contact_inner);
-  // The shared mode cache is sized from a compile-time maximum and the split
-  // spline row assumes an even table width, so the rank set is closed.
-  TORCH_CHECK(radial_modes == 0 || radial_modes == 2 || radial_modes == 4 ||
-                  radial_modes == 8,
-              "dpa4c_graph_compress: radial_modes must be 0, 2, 4, or 8, got ",
-              radial_modes);
-  TORCH_CHECK(edge_vec.dim() == 2 && edge_vec.size(1) == 3,
-              "dpa4c_graph_compress: edge_vec must have shape (E, 3)");
-  TORCH_CHECK(payload.table.dim() == 2 && payload.table.size(0) > 0 &&
-                  payload.table.size(1) == 6 * (channels + radial_modes),
-              "dpa4c_graph_compress: invalid radial table shape");
-  // The scans bound the bond-length windows of a row by the table reach, so
-  // the reach lies within the knots of the table.
-  const double table_extent =
-      static_cast<double>(payload.table.size(0)) * payload.table_stride;
-  TORCH_CHECK(payload.table_max >= payload.rcut &&
-                  payload.table_max <= table_extent * (1.0 + 1e-12),
-              "dpa4c_graph_compress: table_max must cover rcut within the ",
-              payload.table.size(0), " intervals of the radial table, got ",
-              payload.table_max, " for rcut ", payload.rcut, " and stride ",
-              payload.table_stride);
+      payload.canonical ||
+          payload.destination_order.numel() == edge_vec.size(0),
+      op,
+      ": non-canonical input requires one destination_order entry per edge");
+  TORCH_CHECK(payload.atype.dim() == 1, op,
+              ": atype must be one-dimensional, got ", payload.atype.sizes());
+  TORCH_CHECK(payload.atype.size(0) == node_count, op,
+              ": atype and destination_row_ptr describe different node counts");
+  const int radial_modes =
+      check_tables(op, payload, channels, widths.degree_one,
+                   widths.coupling_records, widths.output_width);
+  TORCH_CHECK(edge_vec.dim() == 2 && edge_vec.size(1) == 3, op,
+              ": edge_vec must have shape (E, 3), got ", edge_vec.sizes());
   // A low-rank table shares the knots of the radial table and holds the
   // degree-one channels, the basis functions and the modes.
   if (payload.basis_table.numel() != 0) {
-    TORCH_CHECK(widths.basis > 0, "dpa4c_graph_compress: ",
+    TORCH_CHECK(widths.basis > 0, op, ": ",
                 payload.spin.dim() == 2
                     ? std::string("a spin-conditioned descriptor admits")
                     : std::to_string(channels) + " channels admit",
                 " no low-rank radial table");
-    TORCH_CHECK(payload.basis_table.dim() == 2 &&
-                    payload.basis_table.size(0) == payload.table.size(0) &&
-                    payload.basis_table.size(1) ==
-                        6 * (widths.degree_one + widths.basis + radial_modes),
-                "dpa4c_graph_compress: invalid low-rank radial table shape");
-    TORCH_CHECK(
-        payload.basis_matrix.sizes() ==
-            torch::IntArrayRef({widths.basis, channels - widths.degree_one}),
-        "dpa4c_graph_compress: the low-rank expansion must have "
-        "shape (",
-        widths.basis, ", ", channels - widths.degree_one, ")");
+    deepmd_dpa4c::check_shape(
+        op, "basis_table", payload.basis_table,
+        {payload.table.size(0),
+         6 * (widths.degree_one + widths.basis + radial_modes)});
+    deepmd_dpa4c::check_shape(op, "basis_matrix", payload.basis_matrix,
+                              {widths.basis, channels - widths.degree_one});
   } else {
-    TORCH_CHECK(payload.basis_matrix.numel() == 0,
-                "dpa4c_graph_compress: a low-rank expansion requires its "
-                "table");
+    TORCH_CHECK(payload.basis_matrix.numel() == 0, op,
+                ": a low-rank expansion requires its table");
   }
-  TORCH_CHECK(payload.type_embedding.dim() == 2 && type_count > 1,
-              "dpa4c_graph_compress: invalid type embedding shape");
-  TORCH_CHECK(
-      payload.pair_film.sizes() ==
-          torch::IntArrayRef(
-              {static_cast<long>(type_count) * type_count, channels, 2}),
-      "dpa4c_graph_compress: invalid PairFiLM cache shape");
-  TORCH_CHECK(
-      radial_modes == 0 ||
-          payload.pair_mixing.sizes() ==
-              torch::IntArrayRef({static_cast<long>(type_count) * type_count,
-                                  channels, radial_modes}),
-      "dpa4c_graph_compress: invalid mode-mixing cache shape");
-  // The kernel addresses the packed projections with a fixed degree-one
-  // stride, so the padded block must have exactly that extent.
-  TORCH_CHECK(payload.readout_matrices.sizes() ==
-                  torch::IntArrayRef({8, widths.degree_one, widths.degree_one}),
-              "dpa4c_graph_compress: invalid readout matrix shape");
-  TORCH_CHECK(payload.coupling_meta.dim() == 2 &&
-                  payload.coupling_meta.size(1) == 8 &&
-                  payload.coupling_meta.size(0) == widths.coupling_records,
-              "dpa4c_graph_compress: the coupling layout must describe ",
-              widths.coupling_records, " degree triples");
-  TORCH_CHECK(payload.coupling_entry.numel() == payload.coupling_value.numel(),
-              "dpa4c_graph_compress: coupling coordinates and values must "
-              "have equal length");
-  TORCH_CHECK(payload.output_mean.numel() == widths.output_width &&
-                  payload.output_inv_std.numel() == widths.output_width,
-              "dpa4c_graph_compress: invalid output calibration shape");
-  TORCH_CHECK(
-      payload.contact_edges.numel() == 0 ||
-          payload.contact_edges.sizes() ==
-              torch::IntArrayRef({static_cast<long>(type_count) * type_count}),
-      "dpa4c_graph_compress: contact_edges must be empty or have "
-      "shape (type_count^2,)");
-  // The scans read the radial tables, the low-rank expansion, the mode mixing
-  // and the per-type spin table as float4, and the PairFiLM and ordered spin
-  // caches as float2.
-  const auto aligned = [](const torch::Tensor& tensor, std::uintptr_t bytes) {
-    return tensor.numel() == 0 ||
-           reinterpret_cast<std::uintptr_t>(tensor.data_ptr()) % bytes == 0;
-  };
-  TORCH_CHECK(
-      aligned(payload.table, 16) && aligned(payload.basis_table, 16) &&
-          aligned(payload.basis_matrix, 16) &&
-          aligned(payload.pair_mixing, 16) && aligned(payload.spin_type, 16) &&
-          aligned(payload.pair_film, 8) && aligned(payload.spin_pair, 8),
-      "dpa4c_graph_compress: the radial tables, the low-rank "
-      "expansion, the mode mixing and the per-type spin table must be "
-      "16-byte aligned, and the PairFiLM and ordered spin caches "
-      "8-byte aligned");
-  // A run covers ``node_count`` destination rows starting at ``node_begin``;
-  // the type table is system-wide because neighbor lookups index it with
-  // absolute source indices. Whole-system entry points additionally require
-  // the two to describe the same node axis.
-  TORCH_CHECK(payload.atype.size(0) >= payload.node_begin + node_count,
-              "dpa4c_graph_compress: atype does not cover the destination "
-              "node window");
-
-  // === Native spin ===
   const bool has_spin = payload.spin.dim() == 2;
   if (has_spin) {
-    for (const torch::Tensor* tensor :
-         {&payload.spin, &payload.spin_pair, &payload.spin_type}) {
-      TORCH_CHECK(tensor->is_cuda() && tensor->device() == device &&
-                      tensor->is_contiguous() &&
-                      tensor->scalar_type() == torch::kFloat32,
-                  "dpa4c_graph_compress: spin inputs must be contiguous fp32 "
-                  "CUDA tensors on the device of edge_vec");
-    }
-    TORCH_CHECK(payload.spin.dim() == 2 && payload.spin.size(1) == 3 &&
-                    payload.spin.size(0) == payload.atype.size(0),
-                "dpa4c_graph_compress: spin must have shape (N_all, 3)");
-    TORCH_CHECK(
-        payload.spin_pair.sizes() ==
-            torch::IntArrayRef({static_cast<long>(type_count) * type_count,
-                                widths.spin_channels, 2}),
-        "dpa4c_graph_compress: invalid ordered spin cache shape");
-    TORCH_CHECK(payload.spin_type.sizes() ==
-                    torch::IntArrayRef({static_cast<long>(type_count), 4}),
-                "dpa4c_graph_compress: invalid per-type spin table shape");
+    check_tensor("spin", payload.spin, torch::kFloat32);
+    check_tensor("spin_pair", payload.spin_pair, torch::kFloat32, 8);
+    check_tensor("spin_type", payload.spin_type, torch::kFloat32, 16);
+    deepmd_dpa4c::check_shape(op, "spin", payload.spin, {node_count, 3});
+    deepmd_dpa4c::check_shape(
+        op, "spin_pair", payload.spin_pair,
+        {static_cast<long>(type_count) * type_count, widths.spin_channels, 2});
+    deepmd_dpa4c::check_shape(op, "spin_type", payload.spin_type,
+                              {type_count, 4});
   } else {
-    TORCH_CHECK(
-        payload.spin.dim() == 1 && payload.spin.numel() == 0 &&
-            payload.spin_pair.numel() == 0 && payload.spin_type.numel() == 0,
-        "dpa4c_graph_compress: absent spin must be a rank-one empty tensor, "
-        "and spin tables require a spin input");
+    TORCH_CHECK(payload.spin.dim() == 1 && payload.spin.numel() == 0 &&
+                    payload.spin_pair.numel() == 0 &&
+                    payload.spin_type.numel() == 0,
+                op,
+                ": absent spin must be a rank-one empty tensor, "
+                "and spin tables require a spin input");
   }
 
   Arguments arguments;
@@ -606,27 +464,26 @@ Arguments build_arguments(const Payload& payload,
   if (payload.contact_edges.numel() != 0) {
     arguments.contact_edges = payload.contact_edges.data_ptr<float>();
     arguments.contact_inner = static_cast<float>(payload.contact_inner);
-    arguments.bridged = true;
   }
   arguments.canonical = payload.canonical;
   arguments.prefetch_bonds =
       payload.canonical &&
       prefetches_bonds(edge_vec.size(0) * 3 * static_cast<long>(sizeof(float)));
-  arguments.index_kind = index_kind_of(payload.edge_index);
+  arguments.index_kind = index_kind_of(op, payload.edge_index);
   arguments.edge_index = payload.edge_index.data_ptr();
-  arguments.destination_order = payload.destination_order.numel() != 0
-                                    ? payload.destination_order.data_ptr()
-                                    : nullptr;
+  if (payload.destination_order.defined() &&
+      payload.destination_order.numel()) {
+    arguments.destination_order = payload.destination_order.data_ptr();
+  }
   arguments.edge_vec = edge_vec.data_ptr<float>();
-  arguments.edge_mask = payload.edge_mask.numel() != 0
-                            ? payload.edge_mask.data_ptr<bool>()
-                            : nullptr;
+  if (payload.edge_mask.defined() && payload.edge_mask.numel()) {
+    arguments.edge_mask = payload.edge_mask.data_ptr<bool>();
+  }
   arguments.destination_row_ptr = payload.destination_row_ptr.data_ptr<long>();
   if (payload.basis_table.numel() != 0) {
     arguments.basis_table = payload.basis_table.data_ptr<float>();
     arguments.basis_matrix = payload.basis_matrix.data_ptr<float>();
   }
-  arguments.node_begin = payload.node_begin;
   arguments.atype = payload.atype.data_ptr<long>();
   arguments.table = payload.table.data_ptr<float>();
   arguments.pair_film = payload.pair_film.data_ptr<float>();
@@ -642,7 +499,8 @@ Arguments build_arguments(const Payload& payload,
   return arguments;
 }
 
-void check_pair_table(const torch::Tensor& table,
+void check_pair_table(const char* op,
+                      const torch::Tensor& table,
                       const torch::Device& device,
                       long types) {
   TORCH_CHECK(table.is_cuda() && table.device() == device &&
@@ -650,51 +508,9 @@ void check_pair_table(const torch::Tensor& table,
                   table.scalar_type() == torch::kFloat32 &&
                   table.sizes() ==
                       torch::IntArrayRef({types * types, deepmd::kPairRow}),
-              "dpa4c_graph_compress: pair_table must be a contiguous fp32 "
-              "CUDA tensor on the device of edge_vec with shape "
-              "(type_count^2, 16)");
-}
-
-/// Attach the analytical pair potential to one backward launch.
-///
-/// \param arguments Launch bundle of the run.
-/// \param pair_table Series constants and truncation of every ordered type
-///                   pair with shape `((T + 1)^2, kPairRow)`, fp32.
-/// \param device Device of the edge vectors, which the table must share.
-/// \param pair_seed Energy cotangent of the first node of the run, fp64.
-/// \param pair_energy Energy of the first node of the run, fp64; the scan
-///                    adds the pair energy onto it.
-void attach_pair_term(Arguments& arguments,
-                      const torch::Tensor& pair_table,
-                      const torch::Device& device,
-                      const double* pair_seed,
-                      double* pair_energy) {
-  check_pair_table(pair_table, device, arguments.type_count);
-  arguments.pair_table = pair_table.data_ptr<float>();
-  arguments.pair_seed = pair_seed;
-  arguments.pair_energy = pair_energy;
-  arguments.bridged = true;
-}
-
-void add_pair_energy(const Payload& payload,
-                     const torch::Tensor& vectors,
-                     const torch::Tensor& table,
-                     const torch::Tensor& mask,
-                     const torch::Tensor& energy,
-                     long owned,
-                     cudaStream_t stream) {
-  if (!table.numel()) {
-    return;
-  }
-  const long types = payload.type_embedding.size(0);
-  check_pair_table(table, vectors.device(), types);
-  deepmd::add_pair_energy(
-      stream, owned, payload.destination_row_ptr.data_ptr<long>(),
-      payload.edge_index.data_ptr(),
-      index_kind_of(payload.edge_index) == IndexKind::Bits32,
-      vectors.data_ptr<float>(), payload.atype.data_ptr<long>(), types,
-      mask.data_ptr<int>(), table.data_ptr<float>(), nullptr,
-      energy.data_ptr<double>());
+              op, ": pair_table must be a contiguous float32 tensor on ",
+              device, " with shape (", types * types, ", ", deepmd::kPairRow,
+              "), got ", table.sizes(), " on ", table.device());
 }
 
 /// Words that one scan of the node types of a canonical system writes,
@@ -784,13 +600,136 @@ torch::Tensor scan_node_types(const torch::Tensor& atype,
   return words;
 }
 
-void check_split_tensors(
-    const std::optional<std::vector<torch::Tensor>>& split_tensors) {
-  TORCH_CHECK(!split_tensors.has_value() || split_tensors->empty(),
-              "DPA4C CUDA operators do not support non-empty split_tensors");
+std::tuple<torch::Tensor, torch::Tensor> descriptor_forward(
+    const char* op, const Payload& payload, const torch::Tensor& edge_vec) {
+  TORCH_CHECK(edge_vec.is_cuda(), op, ": edge_vec must be a CUDA tensor");
+  const c10::cuda::CUDAGuard device_guard(edge_vec.device());
+  const bool has_spin = payload.spin.dim() == 2;
+  const int channels = checked_channels(op, payload);
+  const Dimensions widths =
+      profile_dimensions(op, channels, static_cast<int>(payload.lmax), has_spin,
+                         payload.output_inv_std.numel());
+  auto edge_vec_float = edge_vec.to(torch::kFloat32).contiguous();
+  Arguments arguments =
+      build_arguments(op, payload, edge_vec_float, channels, widths);
+  const long node_count = arguments.node_count;
+  auto options = edge_vec.options().dtype(torch::kFloat32);
+  if (node_count == 0) {
+    return {torch::empty({0, widths.output_width}, options),
+            torch::empty({0, widths.state_stride}, options)};
+  }
+  auto descriptor_buf =
+      torch::empty({node_count, widths.output_stride}, options);
+  auto state = torch::empty({node_count, widths.state_stride}, options);
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  arguments.descriptor = descriptor_buf.data_ptr<float>();
+  arguments.state_out = state.data_ptr<float>();
+  const torch::Tensor node_types =
+      payload.canonical ? scan_node_types(payload.atype, arguments, stream)
+                        : torch::Tensor();
+  dispatch(channels, false, arguments, stream);
+  auto descriptor =
+      widths.output_stride == widths.output_width
+          ? descriptor_buf
+          : descriptor_buf.narrow(1, 0, widths.output_width).contiguous();
+  return {descriptor, state};
 }
 
-}  // namespace
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+descriptor_backward(const char* op,
+                    const Payload& payload,
+                    const torch::Tensor& edge_vec,
+                    const torch::Tensor& descriptor_gradient,
+                    const torch::Tensor& state,
+                    const torch::Tensor& pair_table,
+                    const torch::Tensor& pair_seed,
+                    bool reuse_state) {
+  TORCH_CHECK(edge_vec.is_cuda(), op, ": edge_vec must be a CUDA tensor");
+  const c10::cuda::CUDAGuard device_guard(edge_vec.device());
+  const bool has_spin = payload.spin.dim() == 2;
+  const int channels = checked_channels(op, payload);
+  const Dimensions widths =
+      profile_dimensions(op, channels, static_cast<int>(payload.lmax), has_spin,
+                         payload.output_inv_std.numel());
+  auto edge_vec_float = edge_vec.to(torch::kFloat32).contiguous();
+  Arguments arguments =
+      build_arguments(op, payload, edge_vec_float, channels, widths);
+  const long node_count = arguments.node_count;
+  TORCH_CHECK(state.is_cuda() && state.device() == edge_vec.device() &&
+                  state.is_contiguous() &&
+                  state.scalar_type() == torch::kFloat32 &&
+                  state.sizes() ==
+                      torch::IntArrayRef({node_count, widths.state_stride}),
+              op, ": invalid saved state");
+  TORCH_CHECK(
+      descriptor_gradient.is_cuda() &&
+          descriptor_gradient.device() == edge_vec.device() &&
+          descriptor_gradient.numel() == node_count * widths.output_width,
+      op, ": invalid descriptor gradient");
+  auto float_options = edge_vec.options().dtype(torch::kFloat32);
+  const auto absent = [&float_options] {
+    return torch::empty({0}, float_options);
+  };
+  const bool has_pair = pair_table.defined() && pair_table.numel() != 0;
+  auto pair_energy =
+      has_pair ? torch::zeros({node_count, 1},
+                              edge_vec.options().dtype(torch::kFloat64))
+               : torch::empty({0}, edge_vec.options().dtype(torch::kFloat64));
+  if (node_count == 0) {
+    if (has_spin) {
+      return {torch::zeros_like(edge_vec),
+              torch::empty({node_count, 3}, float_options),
+              torch::empty(edge_vec.sizes(), float_options), pair_energy};
+    }
+    return {torch::zeros_like(edge_vec), absent(), absent(), pair_energy};
+  }
+  auto descriptor_gradient_float =
+      descriptor_gradient.to(torch::kFloat32).contiguous();
+  if (widths.output_stride != widths.output_width) {
+    auto padded =
+        torch::zeros({node_count, widths.output_stride}, float_options);
+    padded.narrow(1, 0, widths.output_width)
+        .copy_(descriptor_gradient_float.reshape(
+            {node_count, widths.output_width}));
+    descriptor_gradient_float = padded;
+  }
+  auto edge_gradient = torch::empty_like(edge_vec_float);
+  auto moment_gradient = reuse_state ? state : torch::empty_like(state);
+  auto spin_gradient =
+      has_spin ? torch::empty({node_count, 3}, float_options) : absent();
+  auto edge_spin_gradient =
+      has_spin ? torch::empty_like(edge_vec_float) : absent();
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  auto pair_seed_c = has_pair ? pair_seed.contiguous() : torch::Tensor();
+  arguments.descriptor_gradient = descriptor_gradient_float.data_ptr<float>();
+  arguments.state = state.data_ptr<float>();
+  arguments.moment_gradient = moment_gradient.data_ptr<float>();
+  arguments.edge_gradient = edge_gradient.data_ptr<float>();
+  if (has_spin) {
+    arguments.spin_gradient = spin_gradient.data_ptr<float>();
+    arguments.edge_spin_gradient = edge_spin_gradient.data_ptr<float>();
+  }
+  if (has_pair) {
+    TORCH_CHECK(pair_seed_c.is_cuda() &&
+                    pair_seed_c.device() == edge_vec.device() &&
+                    pair_seed_c.numel() == node_count &&
+                    pair_seed_c.scalar_type() == torch::kFloat64,
+                op,
+                ": pair_seed must be an fp64 "
+                "CUDA tensor on the device of edge_vec with one entry per "
+                "node");
+    check_pair_table(op, pair_table, edge_vec.device(), arguments.type_count);
+    arguments.pair_table = pair_table.data_ptr<float>();
+    arguments.pair_seed = pair_seed_c.data_ptr<double>();
+    arguments.pair_energy = pair_energy.data_ptr<double>();
+  }
+  const torch::Tensor node_types =
+      payload.canonical ? scan_node_types(payload.atype, arguments, stream)
+                        : torch::Tensor();
+  dispatch(channels, true, arguments, stream);
+  return {edge_gradient.to(edge_vec.scalar_type()), spin_gradient,
+          edge_spin_gradient, pair_energy};
+}
 
 std::tuple<torch::Tensor, torch::Tensor> dpa4c_graph_compress(
     torch::Tensor edge_vec,
@@ -824,7 +763,8 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4c_graph_compress(
     double degree_floor,
     double contact_inner,
     std::optional<std::vector<torch::Tensor>> split_tensors) {
-  check_split_tensors(split_tensors);
+  constexpr const char* op = "dpa4c_graph_compress";
+  check_split_tensors(op, split_tensors);
   const Payload payload{edge_index,          edge_mask,      destination_order,
                         destination_row_ptr, atype,          table,
                         basis_table,         basis_matrix,   pair_film,
@@ -835,182 +775,7 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4c_graph_compress(
                         canonical,           lmax,           table_stride,
                         table_max,           rcut,           eps,
                         degree_floor,        contact_inner};
-  const long node_count = destination_row_ptr.numel() - 1;
-  // The destination row pointer defines the node axis; the type table must
-  // describe exactly that axis, or the two disagree on how many nodes exist.
-  TORCH_CHECK(atype.size(0) == destination_row_ptr.numel() - 1,
-              "dpa4c_graph_compress: atype and destination_row_ptr describe "
-              "different node counts");
-  TORCH_CHECK(edge_vec.is_cuda(),
-              "dpa4c_graph_compress: edge_vec must be a CUDA tensor");
-  const c10::cuda::CUDAGuard device_guard(edge_vec.device());
-  const bool has_spin = spin.dim() == 2;
-  const int channels = static_cast<int>(type_embedding.size(1));
-  const Dimensions widths = profile_dimensions(
-      channels, static_cast<int>(lmax), has_spin, output_inv_std.numel(),
-      spin_type.dim() == 2 ? spin_type.size(0) : 0, type_embedding.size(0));
-  auto options = edge_vec.options().dtype(torch::kFloat32);
-  if (node_count == 0) {
-    return {torch::empty({0, widths.output_width}, options),
-            torch::empty({0, widths.state_stride}, options)};
-  }
-  auto descriptor_buf =
-      torch::empty({node_count, widths.output_stride}, options);
-  auto state = torch::empty({node_count, widths.state_stride}, options);
-  auto edge_vec_float = edge_vec.to(torch::kFloat32).contiguous();
-  const auto stream = at::cuda::getCurrentCUDAStream();
-  Arguments arguments =
-      build_arguments(payload, edge_vec_float, channels, widths);
-  arguments.descriptor = descriptor_buf.data_ptr<float>();
-  arguments.state_out = state.data_ptr<float>();
-  const torch::Tensor node_types =
-      canonical ? scan_node_types(atype, arguments, stream) : torch::Tensor();
-  dispatch(channels, false, arguments, stream);
-  auto descriptor =
-      widths.output_stride == widths.output_width
-          ? descriptor_buf
-          : descriptor_buf.narrow(1, 0, widths.output_width).contiguous();
-  return {descriptor, state};
-}
-
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-dpa4c_graph_compress_backward_impl(
-    torch::Tensor descriptor_gradient,
-    torch::Tensor state,
-    torch::Tensor edge_vec,
-    torch::Tensor edge_index,
-    torch::Tensor edge_mask,
-    torch::Tensor destination_order,
-    torch::Tensor destination_row_ptr,
-    torch::Tensor atype,
-    torch::Tensor table,
-    torch::Tensor basis_table,
-    torch::Tensor basis_matrix,
-    torch::Tensor pair_film,
-    torch::Tensor pair_mixing,
-    torch::Tensor type_embedding,
-    torch::Tensor readout_matrices,
-    torch::Tensor coupling_meta,
-    torch::Tensor coupling_entry,
-    torch::Tensor coupling_value,
-    torch::Tensor output_mean,
-    torch::Tensor output_inv_std,
-    torch::Tensor spin,
-    torch::Tensor spin_pair,
-    torch::Tensor spin_type,
-    torch::Tensor contact_edges,
-    bool canonical,
-    int64_t lmax,
-    double table_stride,
-    double table_max,
-    double rcut,
-    double eps,
-    double degree_floor,
-    double contact_inner,
-    torch::Tensor pair_table,
-    torch::Tensor pair_seed,
-    std::optional<std::vector<torch::Tensor>> split_tensors,
-    bool reuse_state) {
-  check_split_tensors(split_tensors);
-  const Payload payload{edge_index,          edge_mask,      destination_order,
-                        destination_row_ptr, atype,          table,
-                        basis_table,         basis_matrix,   pair_film,
-                        pair_mixing,         type_embedding, readout_matrices,
-                        coupling_meta,       coupling_entry, coupling_value,
-                        output_mean,         output_inv_std, spin,
-                        spin_pair,           spin_type,      contact_edges,
-                        canonical,           lmax,           table_stride,
-                        table_max,           rcut,           eps,
-                        degree_floor,        contact_inner};
-  const bool has_spin = spin.dim() == 2;
-  const long node_count = destination_row_ptr.numel() - 1;
-  // The destination row pointer defines the node axis; the type table must
-  // describe exactly that axis, or the two disagree on how many nodes exist.
-  TORCH_CHECK(
-      atype.size(0) == destination_row_ptr.numel() - 1,
-      "dpa4c_graph_compress_backward: atype and destination_row_ptr describe "
-      "different node counts");
-  TORCH_CHECK(edge_vec.is_cuda(),
-              "dpa4c_graph_compress_backward: edge_vec must be a CUDA tensor");
-  const c10::cuda::CUDAGuard device_guard(edge_vec.device());
-  const int channels = static_cast<int>(type_embedding.size(1));
-  const Dimensions widths = profile_dimensions(
-      channels, static_cast<int>(lmax), has_spin, output_inv_std.numel(),
-      spin_type.dim() == 2 ? spin_type.size(0) : 0, type_embedding.size(0));
-  TORCH_CHECK(state.is_cuda() && state.device() == edge_vec.device() &&
-                  state.is_contiguous() &&
-                  state.scalar_type() == torch::kFloat32 &&
-                  state.sizes() ==
-                      torch::IntArrayRef({node_count, widths.state_stride}),
-              "dpa4c_graph_compress_backward: invalid saved state");
-  TORCH_CHECK(
-      descriptor_gradient.is_cuda() &&
-          descriptor_gradient.device() == edge_vec.device() &&
-          descriptor_gradient.numel() == node_count * widths.output_width,
-      "dpa4c_graph_compress_backward: invalid descriptor gradient");
-  auto float_options = edge_vec.options().dtype(torch::kFloat32);
-  const auto absent = [&float_options] {
-    return torch::empty({0}, float_options);
-  };
-  const bool has_pair = pair_table.numel() != 0;
-  auto pair_energy =
-      has_pair ? torch::zeros({node_count, 1},
-                              edge_vec.options().dtype(torch::kFloat64))
-               : torch::empty({0}, edge_vec.options().dtype(torch::kFloat64));
-  if (node_count == 0) {
-    if (has_spin) {
-      return {torch::zeros_like(edge_vec),
-              torch::empty({node_count, 3}, float_options),
-              torch::empty(edge_vec.sizes(), float_options), pair_energy};
-    }
-    return {torch::zeros_like(edge_vec), absent(), absent(), pair_energy};
-  }
-  auto descriptor_gradient_float =
-      descriptor_gradient.to(torch::kFloat32).contiguous();
-  if (widths.output_stride != widths.output_width) {
-    auto padded =
-        torch::zeros({node_count, widths.output_stride}, float_options);
-    padded.narrow(1, 0, widths.output_width)
-        .copy_(descriptor_gradient_float.reshape(
-            {node_count, widths.output_width}));
-    descriptor_gradient_float = padded;
-  }
-  auto edge_vec_float = edge_vec.to(torch::kFloat32).contiguous();
-  auto edge_gradient = torch::empty_like(edge_vec_float);
-  auto moment_gradient = reuse_state ? state : torch::empty_like(state);
-  auto spin_gradient =
-      has_spin ? torch::empty({node_count, 3}, float_options) : absent();
-  auto edge_spin_gradient =
-      has_spin ? torch::empty_like(edge_vec_float) : absent();
-  const auto stream = at::cuda::getCurrentCUDAStream();
-  auto pair_seed_c = pair_seed.contiguous();
-  Arguments arguments =
-      build_arguments(payload, edge_vec_float, channels, widths);
-  arguments.descriptor_gradient = descriptor_gradient_float.data_ptr<float>();
-  arguments.state = state.data_ptr<float>();
-  arguments.moment_gradient = moment_gradient.data_ptr<float>();
-  arguments.edge_gradient = edge_gradient.data_ptr<float>();
-  if (has_spin) {
-    arguments.spin_gradient = spin_gradient.data_ptr<float>();
-    arguments.edge_spin_gradient = edge_spin_gradient.data_ptr<float>();
-  }
-  if (has_pair) {
-    TORCH_CHECK(pair_seed_c.is_cuda() &&
-                    pair_seed_c.device() == edge_vec.device() &&
-                    pair_seed_c.numel() == node_count &&
-                    pair_seed_c.scalar_type() == torch::kFloat64,
-                "dpa4c_graph_compress_backward: pair_seed must be an fp64 "
-                "CUDA tensor on the device of edge_vec with one entry per "
-                "node");
-    attach_pair_term(arguments, pair_table, edge_vec.device(),
-                     pair_seed_c.data_ptr<double>(),
-                     pair_energy.data_ptr<double>());
-  }
-  const torch::Tensor node_types =
-      canonical ? scan_node_types(atype, arguments, stream) : torch::Tensor();
-  dispatch(channels, true, arguments, stream);
-  return {edge_gradient.to(edge_vec.scalar_type()), spin_gradient,
-          edge_spin_gradient, pair_energy};
+  return descriptor_forward(op, payload, edge_vec);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
@@ -1050,14 +815,20 @@ dpa4c_graph_compress_backward(
     torch::Tensor pair_table,
     torch::Tensor pair_seed,
     std::optional<std::vector<torch::Tensor>> split_tensors) {
-  return dpa4c_graph_compress_backward_impl(
-      descriptor_gradient, state, edge_vec, edge_index, edge_mask,
-      destination_order, destination_row_ptr, atype, table, basis_table,
-      basis_matrix, pair_film, pair_mixing, type_embedding, readout_matrices,
-      coupling_meta, coupling_entry, coupling_value, output_mean,
-      output_inv_std, spin, spin_pair, spin_type, contact_edges, canonical,
-      lmax, table_stride, table_max, rcut, eps, degree_floor, contact_inner,
-      pair_table, pair_seed, std::move(split_tensors), false);
+  constexpr const char* op = "dpa4c_graph_compress_backward";
+  check_split_tensors(op, split_tensors);
+  const Payload payload{edge_index,          edge_mask,      destination_order,
+                        destination_row_ptr, atype,          table,
+                        basis_table,         basis_matrix,   pair_film,
+                        pair_mixing,         type_embedding, readout_matrices,
+                        coupling_meta,       coupling_entry, coupling_value,
+                        output_mean,         output_inv_std, spin,
+                        spin_pair,           spin_type,      contact_edges,
+                        canonical,           lmax,           table_stride,
+                        table_max,           rcut,           eps,
+                        degree_floor,        contact_inner};
+  return descriptor_backward(op, payload, edge_vec, descriptor_gradient, state,
+                             pair_table, pair_seed, false);
 }
 
 std::tuple<torch::Tensor, torch::Tensor> dpa4c_canonical_compress(
@@ -1089,76 +860,42 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4c_canonical_compress(
     double degree_floor,
     double contact_inner,
     std::optional<std::vector<torch::Tensor>> split_tensors) {
-  source = deepmd::canonical_index_view(source);
-  TORCH_CHECK(source.dim() == 1 && source.numel() == edge_vec.size(0),
-              "dpa4c_canonical_compress: source and edge_vec must share the "
-              "edge axis");
-  auto edge_mask = torch::empty({0}, edge_vec.options().dtype(torch::kBool));
-  auto destination_order = torch::empty({0}, source.options());
-  return dpa4c_graph_compress(
-      edge_vec, source, edge_mask, destination_order, destination_row_ptr,
-      atype, table, basis_table, basis_matrix, pair_film, pair_mixing,
-      type_embedding, readout_matrices, coupling_meta, coupling_entry,
-      coupling_value, output_mean, output_inv_std, spin, spin_pair, spin_type,
-      contact_edges, true, lmax, table_stride, table_max, rcut, eps,
-      degree_floor, contact_inner, std::move(split_tensors));
+  constexpr const char* op = "dpa4c_canonical_compress";
+  check_split_tensors(op, split_tensors);
+  source = deepmd::canonical_source_view(source, edge_vec.size(0), op);
+  const Payload payload{source,
+                        {},
+                        {},
+                        destination_row_ptr,
+                        atype,
+                        table,
+                        basis_table,
+                        basis_matrix,
+                        pair_film,
+                        pair_mixing,
+                        type_embedding,
+                        readout_matrices,
+                        coupling_meta,
+                        coupling_entry,
+                        coupling_value,
+                        output_mean,
+                        output_inv_std,
+                        spin,
+                        spin_pair,
+                        spin_type,
+                        contact_edges,
+                        true,
+                        lmax,
+                        table_stride,
+                        table_max,
+                        rcut,
+                        eps,
+                        degree_floor,
+                        contact_inner};
+  return descriptor_forward(op, payload, edge_vec);
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
-dpa4c_canonical_compress_backward_common(
-    torch::Tensor descriptor_gradient,
-    torch::Tensor state,
-    torch::Tensor edge_vec,
-    torch::Tensor source,
-    torch::Tensor destination_row_ptr,
-    torch::Tensor atype,
-    torch::Tensor table,
-    torch::Tensor basis_table,
-    torch::Tensor basis_matrix,
-    torch::Tensor pair_film,
-    torch::Tensor pair_mixing,
-    torch::Tensor type_embedding,
-    torch::Tensor readout_matrices,
-    torch::Tensor coupling_meta,
-    torch::Tensor coupling_entry,
-    torch::Tensor coupling_value,
-    torch::Tensor output_mean,
-    torch::Tensor output_inv_std,
-    torch::Tensor spin,
-    torch::Tensor spin_pair,
-    torch::Tensor spin_type,
-    torch::Tensor contact_edges,
-    int64_t lmax,
-    double table_stride,
-    double table_max,
-    double rcut,
-    double eps,
-    double degree_floor,
-    double contact_inner,
-    std::optional<std::vector<torch::Tensor>> split_tensors,
-    bool reuse_state) {
-  source = deepmd::canonical_index_view(source);
-  TORCH_CHECK(source.dim() == 1 && source.numel() == edge_vec.size(0),
-              "dpa4c_canonical_compress_backward: source and edge_vec must "
-              "share the edge axis");
-  auto edge_mask = torch::empty({0}, edge_vec.options().dtype(torch::kBool));
-  auto destination_order = torch::empty({0}, source.options());
-  // The compact descriptor operators carry no analytical pair potential; the
-  // fused energy-force operator evaluates it on this ABI.
-  auto no_pair = torch::empty({0}, edge_vec.options().dtype(torch::kFloat32));
-  auto [edge_gradient, spin_gradient, edge_spin_gradient, pair_energy] =
-      dpa4c_graph_compress_backward_impl(
-          descriptor_gradient, state, edge_vec, source, edge_mask,
-          destination_order, destination_row_ptr, atype, table, basis_table,
-          basis_matrix, pair_film, pair_mixing, type_embedding,
-          readout_matrices, coupling_meta, coupling_entry, coupling_value,
-          output_mean, output_inv_std, spin, spin_pair, spin_type,
-          contact_edges, true, lmax, table_stride, table_max, rcut, eps,
-          degree_floor, contact_inner, no_pair, no_pair,
-          std::move(split_tensors), reuse_state);
-  return {edge_gradient, spin_gradient, edge_spin_gradient};
-}
-
+template <bool ReuseState>
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 dpa4c_canonical_compress_backward(
     torch::Tensor descriptor_gradient,
@@ -1191,57 +928,44 @@ dpa4c_canonical_compress_backward(
     double degree_floor,
     double contact_inner,
     std::optional<std::vector<torch::Tensor>> split_tensors) {
-  return dpa4c_canonical_compress_backward_common(
-      descriptor_gradient, state, edge_vec, source, destination_row_ptr, atype,
-      table, basis_table, basis_matrix, pair_film, pair_mixing, type_embedding,
-      readout_matrices, coupling_meta, coupling_entry, coupling_value,
-      output_mean, output_inv_std, spin, spin_pair, spin_type, contact_edges,
-      lmax, table_stride, table_max, rcut, eps, degree_floor, contact_inner,
-      std::move(split_tensors), false);
+  constexpr const char* op = ReuseState
+                                 ? "dpa4c_canonical_compress_backward_inplace"
+                                 : "dpa4c_canonical_compress_backward";
+  check_split_tensors(op, split_tensors);
+  source = deepmd::canonical_source_view(source, edge_vec.size(0), op);
+  const Payload payload{source,
+                        {},
+                        {},
+                        destination_row_ptr,
+                        atype,
+                        table,
+                        basis_table,
+                        basis_matrix,
+                        pair_film,
+                        pair_mixing,
+                        type_embedding,
+                        readout_matrices,
+                        coupling_meta,
+                        coupling_entry,
+                        coupling_value,
+                        output_mean,
+                        output_inv_std,
+                        spin,
+                        spin_pair,
+                        spin_type,
+                        contact_edges,
+                        true,
+                        lmax,
+                        table_stride,
+                        table_max,
+                        rcut,
+                        eps,
+                        degree_floor,
+                        contact_inner};
+  auto [edge, magnetic, edge_magnetic, pair_energy] = descriptor_backward(
+      op, payload, edge_vec, descriptor_gradient, state, {}, {}, ReuseState);
+  return {edge, magnetic, edge_magnetic};
 }
-
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
-dpa4c_canonical_compress_backward_inplace(
-    torch::Tensor descriptor_gradient,
-    torch::Tensor state,
-    torch::Tensor edge_vec,
-    torch::Tensor source,
-    torch::Tensor destination_row_ptr,
-    torch::Tensor atype,
-    torch::Tensor table,
-    torch::Tensor basis_table,
-    torch::Tensor basis_matrix,
-    torch::Tensor pair_film,
-    torch::Tensor pair_mixing,
-    torch::Tensor type_embedding,
-    torch::Tensor readout_matrices,
-    torch::Tensor coupling_meta,
-    torch::Tensor coupling_entry,
-    torch::Tensor coupling_value,
-    torch::Tensor output_mean,
-    torch::Tensor output_inv_std,
-    torch::Tensor spin,
-    torch::Tensor spin_pair,
-    torch::Tensor spin_type,
-    torch::Tensor contact_edges,
-    int64_t lmax,
-    double table_stride,
-    double table_max,
-    double rcut,
-    double eps,
-    double degree_floor,
-    double contact_inner,
-    std::optional<std::vector<torch::Tensor>> split_tensors) {
-  return dpa4c_canonical_compress_backward_common(
-      descriptor_gradient, state, edge_vec, source, destination_row_ptr, atype,
-      table, basis_table, basis_matrix, pair_film, pair_mixing, type_embedding,
-      readout_matrices, coupling_meta, coupling_entry, coupling_value,
-      output_mean, output_inv_std, spin, spin_pair, spin_type, contact_edges,
-      lmax, table_stride, table_max, rcut, eps, degree_floor, contact_inner,
-      std::move(split_tensors), true);
-}
-
-namespace {
 
 // Threads of one block of the prologue and of the per-node results of a
 // batch, and the logical threads whose nodes one block of the single-frame
@@ -1295,6 +1019,7 @@ __global__ void energy_force_prologue_kernel(
     const long* __restrict__ n_local,
     const long* __restrict__ frame_row_ptr,
     const long* __restrict__ atype,
+    long type_count,
     long* __restrict__ node_type,
     double* __restrict__ seed,
     int* __restrict__ mask,
@@ -1308,9 +1033,10 @@ __global__ void energy_force_prologue_kernel(
   for (long node = blockIdx.x * static_cast<long>(blockDim.x) + threadIdx.x;
        node < node_count; node += static_cast<long>(blockDim.x) * gridDim.x) {
     const long raw = atype[node];
+    CUDA_KERNEL_ASSERT(raw < type_count);
     const long type = raw < 0 ? 0 : raw;
     node_type[node] = type;
-    same &= deepmd::scan_node_type(raw < 0 ? raw : type, first, present);
+    same &= deepmd::scan_node_type(raw, first, present);
     const auto span =
         deepmd::resolve_node_frame_span(node, frame_count, frame_row_ptr);
     const bool owned =
@@ -1337,35 +1063,55 @@ __global__ void energy_force_prologue_kernel(
 // virial components.
 constexpr int kEpilogueTotals = 10;
 
-// Per-node results of one evaluation of a single frame, and its totals: the
-// fixed-point force (and magnetic force) totals in fp64, the node energies
-// masked by ownership, zeros for a per-atom virial nobody asked for, and the
-// frame energy and virial. Each block reduces a fixed slice of the nodes in a
-// fixed order, the last block to finish folds the block partials in a fixed
-// order, and only the nodes of the frame, ``[0, n_node[0])``, contribute.
-//
-// The slice of a block is that of kEpilogueThreads logical threads, and every
-// total of a logical thread is carried by a warp of its own: thread ``t`` of
-// the warps of total ``k`` accumulates total ``k`` of the nodes of logical
-// thread ``t`` in node order, each warp reduces its 32 values by the same
-// butterfly, and the warp sums and the block partials combine in the same
-// order whichever warp holds them. The order of every sum is therefore the
-// one of a block of kEpilogueThreads threads carrying all totals, while the
-// double-precision work, which most devices run at a small fraction of the
-// single-precision rate, spreads over kEpilogueTotals times as many warps.
-// The warps of a total also write the per-node results that pair with it.
-//
-// The long-range energy and explicit derivatives occupy the owned prefix.
-// Halo rows receive only the descriptor forces and source virials.
-template <class Real>
+// Long-range energy and explicit derivatives cover owned rows only.
 struct ExplicitTerms {
   long count;
   const double* energy;
-  const Real* force;
+  const float* force;
   const double* frame_virial;
 };
 
-template <class Real, int Totals>
+// Overflow of a fixed-point contribution marks the node energy and its frame.
+__device__ __forceinline__ double node_energy(
+    long node,
+    const double* raw_energy,
+    const double* seed,
+    const unsigned long long* force_fixed,
+    ExplicitTerms extra) {
+  if (force_fixed && force_fixed[node * kForceWords + kForceRangeWord]) {
+    return CUDART_NAN;
+  }
+  const double value = raw_energy[node] * seed[node];
+  return node < extra.count ? value + extra.energy[node] : value;
+}
+
+__device__ __forceinline__ void write_force(
+    long node,
+    int component,
+    const unsigned long long* force_fixed,
+    const unsigned long long* spin_fixed,
+    const float* spin_gradient,
+    ExplicitTerms extra,
+    double* force,
+    double* force_mag) {
+  const long entry = node * 3 + component;
+  const long word = node * kForceWords + component;
+  double value = fixed_point_value(force_fixed[word]);
+  if (node < extra.count) {
+    value += static_cast<double>(extra.force[entry]);
+  }
+  force[entry] = value;
+  if (force_mag) {
+    // The magnetic force negates both on-site and source moment gradients.
+    force_mag[entry] = -(static_cast<double>(spin_gradient[entry]) +
+                         fixed_point_value(spin_fixed[word]));
+  }
+}
+
+// Each block reduces its fixed slice in node order. A warp per total reduces
+// the same logical thread indices by a fixed butterfly. The last block to
+// arrive folds the partials in block order, independent of completion order.
+template <int Totals>
 __global__ void __launch_bounds__(kEpilogueThreads* Totals)
     energy_force_epilogue_kernel(
         long node_count,
@@ -1376,7 +1122,7 @@ __global__ void __launch_bounds__(kEpilogueThreads* Totals)
         const double* __restrict__ raw_energy,
         const double* __restrict__ seed,
         const float* __restrict__ node_virial,
-        ExplicitTerms<Real> extra,
+        ExplicitTerms extra,
         double* __restrict__ force,
         double* __restrict__ force_mag,
         double* __restrict__ atom_energy,
@@ -1398,18 +1144,8 @@ __global__ void __launch_bounds__(kEpilogueThreads* Totals)
        node < node_count;
        node += static_cast<long>(kEpilogueThreads) * gridDim.x) {
     if (Totals == 1 || total == 0) {
-      // A node whose force contributions left the range of the fixed-point
-      // totals reports its energy as not a number, which marks the forces of
-      // its frame.
-      double value = raw_energy[node] * seed[node];
-      if constexpr (Totals > 1) {
-        if (force_fixed[node * kForceWords + kForceRangeWord] != 0) {
-          value = CUDART_NAN;
-        }
-      }
-      if (node < extra.count) {
-        value += extra.energy[node];
-      }
+      const double value = node_energy(
+          node, raw_energy, seed, Totals > 1 ? force_fixed : nullptr, extra);
       atom_energy[node] = value;
       if (node < frame_end) {
         sum += value;
@@ -1417,19 +1153,8 @@ __global__ void __launch_bounds__(kEpilogueThreads* Totals)
       continue;
     }
     if (component < 3) {
-      double value =
-          fixed_point_value(force_fixed[node * kForceWords + component]);
-      if (node < extra.count) {
-        value += static_cast<double>(extra.force[node * 3 + component]);
-      }
-      force[node * 3 + component] = value;
-      if (force_mag != nullptr) {
-        // The magnetic force is minus the energy gradient with respect to the
-        // moment: its on-site part and the neighbour part of its sources.
-        force_mag[node * 3 + component] =
-            -(static_cast<double>(spin_gradient[node * 3 + component]) +
-              fixed_point_value(spin_fixed[node * kForceWords + component]));
-      }
+      write_force(node, component, force_fixed, spin_fixed, spin_gradient,
+                  extra, force, force_mag);
     }
     if (node < frame_end) {
       sum += static_cast<double>(node_virial[node * 9 + component]);
@@ -1518,7 +1243,6 @@ __global__ void __launch_bounds__(kEpilogueThreads* Totals)
 
 // Per-node results of a batch of several frames; the frame totals follow
 // from the segment reductions of the caller.
-template <class Real>
 __global__ void energy_force_nodes_kernel(
     long node_count,
     const unsigned long long* __restrict__ force_fixed,
@@ -1526,7 +1250,7 @@ __global__ void energy_force_nodes_kernel(
     const float* __restrict__ spin_gradient,
     const double* __restrict__ raw_energy,
     const double* __restrict__ seed,
-    ExplicitTerms<Real> extra,
+    ExplicitTerms extra,
     double* __restrict__ force,
     double* __restrict__ force_mag,
     double* __restrict__ atom_energy) {
@@ -1534,25 +1258,10 @@ __global__ void energy_force_nodes_kernel(
        node < node_count; node += static_cast<long>(blockDim.x) * gridDim.x) {
 #pragma unroll
     for (int component = 0; component < 3; ++component) {
-      double value =
-          fixed_point_value(force_fixed[node * kForceWords + component]);
-      if (node < extra.count) {
-        value += static_cast<double>(extra.force[node * 3 + component]);
-      }
-      force[node * 3 + component] = value;
-      if (force_mag != nullptr) {
-        force_mag[node * 3 + component] =
-            -(static_cast<double>(spin_gradient[node * 3 + component]) +
-              fixed_point_value(spin_fixed[node * kForceWords + component]));
-      }
+      write_force(node, component, force_fixed, spin_fixed, spin_gradient,
+                  extra, force, force_mag);
     }
-    double value = force_fixed[node * kForceWords + kForceRangeWord] != 0
-                       ? CUDART_NAN
-                       : raw_energy[node] * seed[node];
-    if (node < extra.count) {
-      value += extra.energy[node];
-    }
-    atom_energy[node] = value;
+    atom_energy[node] = node_energy(node, raw_energy, seed, force_fixed, extra);
   }
 }
 
@@ -1624,7 +1333,6 @@ struct SourceVirialTerms {
 // ``atom_virial_output``, which is zero without ``source_virial``. ``spin`` is
 // null for a model without spin and ``long_range`` for a model without a
 // long-range module.
-template <class Real = float>
 void finish_energy_force(cudaStream_t stream,
                          long node_count,
                          int blocks,
@@ -1649,12 +1357,12 @@ void finish_energy_force(cudaStream_t stream,
       spin != nullptr ? spin->gradient.data_ptr<float>() : nullptr;
   double* force_mag =
       spin != nullptr ? spin->force_mag.data_ptr<double>() : nullptr;
-  ExplicitTerms<Real> extra{};
+  ExplicitTerms extra{};
   if (long_range) {
     extra.count = long_range->atom_energy.size(0);
     extra.energy = long_range->atom_energy.data_ptr<double>();
     if (long_range->force.defined()) {
-      extra.force = long_range->force.data_ptr<Real>();
+      extra.force = long_range->force.data_ptr<float>();
     }
     if (long_range->frame_virial.defined()) {
       extra.frame_virial = long_range->frame_virial.data_ptr<double>();
@@ -1667,7 +1375,7 @@ void finish_energy_force(cudaStream_t stream,
     const auto launch = [&](auto totals) {
       constexpr int count = decltype(totals)::value;
       auto partial = torch::empty({blocks, count}, energy.options());
-      energy_force_epilogue_kernel<Real, count>
+      energy_force_epilogue_kernel<count>
           <<<blocks, kEpilogueThreads * count, 0, stream>>>(
               node_count, step.n_node.data_ptr<long>(), force_words, spin_words,
               spin_gradient, step.raw_energy.data_ptr<double>(),
@@ -1772,12 +1480,13 @@ HaloPlan halo_plan(const char* op,
 struct FurtherBlocks {
   torch::Tensor records;
   std::vector<double> cutoffs;
+  BlockWidths widths;
 
   long count() const { return records.defined() ? records.size(0) : 0; }
 };
 
 __global__ void check_block_cutoff(const float* record, float cutoff) {
-  CUDA_KERNEL_ASSERT(record[0] == cutoff);
+  CUDA_KERNEL_ASSERT(record[deepmd_dpa4c::kCutoff] == cutoff);
 }
 
 /// The further blocks of ``blocks`` and ``block_rcut``, whose cutoffs must not
@@ -1788,12 +1497,21 @@ FurtherBlocks further_blocks(
     const char* op,
     const std::optional<torch::Tensor>& blocks,
     const std::optional<std::vector<double>>& block_rcut,
-    double rcut) {
-  FurtherBlocks further{blocks.value_or(torch::Tensor()), {}};
+    double rcut,
+    const torch::Device& device,
+    BlockWidths widths) {
+  FurtherBlocks further{blocks.value_or(torch::Tensor()), {}, widths};
   TORCH_CHECK(!further.records.defined() || further.records.dim() == 2, op,
               ": the records of the further blocks must form a matrix, got ",
               further.records.sizes());
   const long count = further.count();
+  if (count) {
+    const TensorCheck check_tensor{op, device};
+    check_tensor("blocks", further.records, torch::kFloat32, 16);
+    TORCH_CHECK(further.records.size(1) == widths.record, op,
+                ": block records must have ", widths.record, " columns, got ",
+                further.records.sizes());
+  }
   further.cutoffs = block_rcut.value_or(std::vector<double>(count, rcut));
   TORCH_CHECK(static_cast<long>(further.cutoffs.size()) == count, op,
               ": block_rcut must hold the cutoff of every further block, one "
@@ -1807,14 +1525,6 @@ FurtherBlocks further_blocks(
                 " Å, that of the block before; got ", further.cutoffs[b], " Å");
   }
   if (count > 0 && block_rcut.has_value()) {
-    TORCH_CHECK(
-        further.records.is_cuda() && further.records.is_contiguous() &&
-            further.records.scalar_type() == torch::kFloat32 &&
-            further.records.get_device() == c10::cuda::current_device() &&
-            further.records.size(1) > 0,
-        op,
-        ": block records must be a contiguous float32 matrix on "
-        "the graph's CUDA device");
     for (long b = 0; b < count; ++b) {
       check_block_cutoff<<<1, 1, 0, at::cuda::getCurrentCUDAStream()>>>(
           further.records.data_ptr<float>() + b * further.records.size(1),
@@ -1825,43 +1535,12 @@ FurtherBlocks further_blocks(
   return further;
 }
 
-/// A node buffer of a fused energy-force operator. With further blocks the
-/// runs cover the owned rows alone, so a buffer that the epilogue reads for
-/// every node starts cleared.
-torch::Tensor node_buffer(long block_count,
+/// Clear buffers when rows remain unwritten or a kernel accumulates results.
+torch::Tensor node_buffer(bool clear_rows,
                           at::IntArrayRef shape,
                           const torch::TensorOptions& options) {
-  return block_count > 0 ? torch::zeros(shape, options)
-                         : torch::empty(shape, options);
-}
-
-/// The launch of the first block of a fused energy-force operator over the run
-/// of ``count`` rows from ``begin``, from ``payload``, the canonical payload of
-/// the whole node set: the run writes its descriptor at ``descriptor`` and its
-/// moments at ``state``, and reads the node types that the prologue of the
-/// call scanned into ``words``. The row split of its scans, which sets their
-/// summation order, follows from ``system_nodes``, the rows that the call
-/// evaluates in all, so that every run of a tiled call sums alike.
-Arguments first_block_run(Payload payload,
-                          const torch::Tensor& edge_vec,
-                          int channels,
-                          const Dimensions& widths,
-                          long system_nodes,
-                          long begin,
-                          long count,
-                          float* descriptor,
-                          float* state,
-                          EvaluationWords* words) {
-  payload.destination_row_ptr =
-      payload.destination_row_ptr.slice(0, begin, begin + count + 1);
-  payload.node_begin = begin;
-  Arguments arguments = build_arguments(payload, edge_vec, channels, widths);
-  arguments.system_node_count = system_nodes;
-  arguments.descriptor = descriptor;
-  arguments.state_out = state;
-  arguments.type_mismatch = &words->node_types.type_mismatch;
-  arguments.type_present = present_types(arguments, &words->node_types);
-  return arguments;
+  return clear_rows ? torch::zeros(shape, options)
+                    : torch::empty(shape, options);
 }
 
 // === Edges of a further block ===
@@ -1880,13 +1559,14 @@ constexpr int kSelectWarps = kSelectThreads / deepmd_dpa4c::kWarpSize;
 /// edge and its vector, (storage) and (storage, 3), whose storage may exceed
 /// the edges of the rows.
 struct EdgeGraph {
+  IndexKind index_kind;
   torch::Tensor row_ptr;
   torch::Tensor source;
   torch::Tensor edge_vec;
 };
 
 /// Whether an edge lies inside the cutoff whose square, widened by a relative
-/// 1e-5, is ``bound``. The regularized length of block_geometry is at least
+/// 1e-5, is ``bound``. The regularized length of edge_geometry is at least
 /// the length of the vector, so every edge that the envelope of the cutoff
 /// reads inside it is kept, and the edges kept beyond it carry an envelope of
 /// zero.
@@ -1972,7 +1652,8 @@ EdgeGraph select_block_edges(const EdgeGraph& graph,
   const long rows = graph.row_ptr.numel() - 1;
   const float bound = static_cast<float>(cutoff * cutoff * (1.0 + 1e-5));
   auto counts = torch::zeros({rows + 1}, graph.row_ptr.options());
-  EdgeGraph selected{torch::Tensor(), torch::empty_like(graph.source),
+  EdgeGraph selected{graph.index_kind, torch::Tensor(),
+                     torch::empty_like(graph.source),
                      torch::empty_like(graph.edge_vec)};
   if (rows == 0) {
     selected.row_ptr = counts;
@@ -1984,7 +1665,7 @@ EdgeGraph select_block_edges(const EdgeGraph& graph,
       bound, counts.data_ptr<long>());
   DPA4C_CHECK_LAUNCH("dpa4c count of the edges of a further block");
   selected.row_ptr = counts.cumsum(0);
-  with_index_type(index_kind_of(graph.source), [&](auto index) {
+  with_index_type(graph.index_kind, [&](auto index) {
     using index_t = decltype(index);
     gather_block_edges_kernel<index_t><<<blocks, kSelectThreads, 0, stream>>>(
         graph.row_ptr.data_ptr<long>(),
@@ -2076,7 +1757,7 @@ DynamicRows split_rows(const EdgeGraph& graph,
   const int blocks =
       static_cast<int>((count + kSelectWarps - 1) / kSelectWarps);
   const long* row_ptr = graph.row_ptr.data_ptr<long>();
-  with_index_type(index_kind_of(graph.source), [&](auto index) {
+  with_index_type(graph.index_kind, [&](auto index) {
     using index_t = decltype(index);
     inner_rows_kernel<index_t><<<blocks, kSelectThreads, 0, stream>>>(
         row_ptr, static_cast<const index_t*>(graph.source.data_ptr()), count,
@@ -2112,21 +1793,71 @@ __global__ void first_run_counts(const int* rows,
   counts[1] = run - first;
 }
 
+// Local fitting consumes a descriptor tile and can overwrite it in place.
+struct EnergyFitting {
+  const FittingRuns& runs;
+  cudaStream_t stream;
+  const Dimensions& widths;
+  const long* types;
+  const double* seed;
+  double* energy;
+
+  void operator()(long begin,
+                  long count,
+                  const float* rows,
+                  float* gradient) const {
+    runs.output_and_cotangent(stream, begin, count, rows,
+                              seed ? gradient : nullptr, widths.output_width,
+                              types + begin, seed ? seed + begin : nullptr,
+                              energy + begin, widths.output_stride);
+  }
+};
+
+// Local fitting consumes each run immediately. A charge head waits for all
+// owned descriptors before solving the field.
+struct BlockHead {
+  const EnergyFitting& run;
+  std::function<void()> all;
+  bool gradients;
+};
+
+/// Persistent inputs and run buffers of a multi-block evaluation.
+struct BlockPass {
+  const FurtherBlocks& further;
+  double rcut;
+  // The graph of the first block, its row pointers over the whole node set.
+  const EdgeGraph& graph;
+  const HaloPlan& halo;
+  int channels;
+  bool has_spin;
+  const Dimensions& widths;
+  long node_count;
+  long run;
+  const BlockHead& head;
+  // The descriptor buffer of the operator, a run buffer or, under a deferred
+  // head, a node buffer, and the run buffer of the moment gradient.
+  const torch::Tensor& descriptor;
+  const torch::Tensor& state;
+  // Node buffer of the operator.
+  const torch::Tensor& spin_gradient;
+  unsigned long long* force;
+  cudaStream_t stream;
+};
+
 /// Both block layouts scan the same receiver lists. A certified candidate
 /// mask covers every cutoff in the stack and every step of the plan. Other
 /// callers derive the lists from the instantaneous edges of each cutoff.
 class BlockScans {
  public:
-  template <class Pass>
-  explicit BlockScans(const Pass& pass) : halo_(pass.halo) {
-    const long blocks = pass.records.size(0);
+  explicit BlockScans(const BlockPass& pass) : halo_(pass.halo) {
+    const long blocks = pass.further.records.size(0);
     graphs_.reserve(blocks);
     for (long b = 0; b < blocks; ++b) {
-      const double previous = b == 0 ? pass.rcut : pass.block_rcut[b - 1];
+      const double previous = b == 0 ? pass.rcut : pass.further.cutoffs[b - 1];
       const EdgeGraph& before = b == 0 ? pass.graph : graphs_.back();
       graphs_.push_back(
-          pass.block_rcut[b] < previous
-              ? select_block_edges(before, pass.block_rcut[b], pass.stream)
+          pass.further.cutoffs[b] < previous
+              ? select_block_edges(before, pass.further.cutoffs[b], pass.stream)
               : before);
     }
     if (!halo_.owned || !halo_.crosses_processes()) {
@@ -2170,38 +1901,29 @@ class BlockScans {
     }
   }
 
-  template <class Block, class Launch>
+  template <class Launch>
   void run(BlockStage stage,
-           const Block& block,
+           const BlockArguments& block,
            long b,
            long begin,
            const torch::Tensor& exchanged,
-           const Launch& launch,
-           bool refresh = true) const {
+           const Launch& launch) const {
     if (begin != 0) {
       launch(stage, block);
       return;
     }
     if (!split_.rows && dynamic_.empty()) {
-      if (refresh) {
-        halo_.exchange(exchanged);
-      }
+      halo_.exchange(exchanged);
       launch(stage, block);
       return;
     }
-    Block part = block;
+    BlockArguments part = block;
     part.scan_rows =
         split_.rows ? split_.rows : dynamic_[b].rows.data_ptr<int>();
     part.scan_row_count =
         split_.counts ? split_.counts : dynamic_[b].counts.data_ptr<int>();
-    // Replay uses the same row groups and the already refreshed sources.
-    // Its tile count is rank-local and cannot initiate another exchange.
-    if (refresh) {
-      halo_.exchange({{{exchanged.data_ptr<float>(), exchanged.size(1)}}},
-                     false, [&] { launch(stage, part); });
-    } else {
-      launch(stage, part);
-    }
+    halo_.exchange({{{exchanged.data_ptr<float>(), exchanged.size(1)}}},
+                   [&] { launch(stage, part); });
     if (split_.known && !split_.border) {
       return;
     }
@@ -2216,65 +1938,6 @@ class BlockScans {
   deepmd::RowSplit split_;
   torch::Tensor counts_;
   std::vector<DynamicRows> dynamic_;
-};
-
-// A local energy fitting can retire a descriptor tile in place. A head
-// that borrows the original features receives a separate gradient tile.
-struct EnergyFitting {
-  const FittingRuns& runs;
-  cudaStream_t stream;
-  const Dimensions& widths;
-  const long* types;
-  const double* seed;
-  double* energy;
-
-  void operator()(long begin,
-                  long count,
-                  const float* rows,
-                  float* gradient) const {
-    runs.output_and_cotangent(stream, begin, count, rows,
-                              seed ? gradient : nullptr, widths.output_width,
-                              types + begin, seed ? seed + begin : nullptr,
-                              energy + begin, widths.output_stride);
-  }
-};
-
-// A resident head consumes all owner rows in one call. A tiled head
-// projects each run before its solve and accepts the scalar and Cartesian
-// cotangents at different stages of the descriptor pullback.
-struct BlockHead {
-  const EnergyFitting& run;
-  std::function<void()> all;
-  bool gradients;
-};
-
-/// What the further blocks of a descriptor share with the run loop of the
-/// fused energy-force operator ``op``, which names it in their diagnostics.
-struct BlockPass {
-  const char* op;
-  const torch::Tensor& records;
-  // Cutoff in Å of the first block, that of the graph, and of every further
-  // block, one per record and none above the one before.
-  double rcut;
-  const std::vector<double>& block_rcut;
-  // The graph of the first block, its row pointers over the whole node set.
-  const EdgeGraph& graph;
-  const HaloPlan& halo;
-  int channels;
-  int lmax;
-  bool has_spin;
-  const Dimensions& widths;
-  long node_count;
-  long run;
-  const BlockHead& head;
-  // The descriptor buffer of the operator, a run buffer or, under a deferred
-  // head, a node buffer, and the run buffer of the moment gradient.
-  const torch::Tensor& descriptor;
-  const torch::Tensor& state;
-  // Node buffer of the operator.
-  const torch::Tensor& spin_gradient;
-  unsigned long long* force;
-  cudaStream_t stream;
 };
 
 /// The descriptor of several blocks (block_launch.h) with what it feeds and
@@ -2308,23 +1971,12 @@ template <class FirstArguments, class AttachForce>
 torch::Tensor evaluate_further_blocks(const BlockPass& pass,
                                       const FirstArguments& first_arguments,
                                       const AttachForce& attach_force) {
-  const BlockWidths sizes =
-      block_widths(pass.channels, pass.lmax, pass.widths.output_stride);
-  const torch::Tensor& records = pass.records;
-  TORCH_CHECK(records.device() == pass.descriptor.device() &&
-                  records.scalar_type() == torch::kFloat32 &&
-                  records.dim() == 2 && records.size(1) == sizes.record &&
-                  records.is_contiguous(),
-              pass.op,
-              ": the records of the further blocks must be a contiguous "
-              "float32 matrix of ",
-              sizes.record, " columns on the device of the graph, got ",
-              records.sizes());
+  const BlockWidths& sizes = pass.further.widths;
+  const torch::Tensor& records = pass.further.records;
   const long block_count = records.size(0);
   const long node_count = pass.node_count;
   const long owned = pass.halo.owned;
   const long run = pass.run;
-  const long state_width = pass.widths.moment_width + 2;
   const long state_stride = pass.widths.state_stride;
   const int channels = pass.channels;
   const cudaStream_t stream = pass.stream;
@@ -2378,10 +2030,7 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
     block.descriptor_stride = pass.widths.output_stride;
     block.descriptor_divisor_offset = pass.widths.divisor_offset;
     block.moment_width = pass.widths.moment_width;
-    block.state_width = static_cast<int>(state_width);
     block.state_stride = static_cast<int>(state_stride);
-    block.source_stride = sizes.source;
-    block.cotangent_stride = sizes.cotangent;
     block.first_state = first_state.data_ptr<float>();
     block.previous_state = b == 0 ? first_state.data_ptr<float>()
                                   : states[b - 1].data_ptr<float>();
@@ -2542,7 +2191,22 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
   return block_virial;
 }
 
-}  // namespace
+using Tensor = torch::Tensor;
+using Routes = std::optional<std::vector<int64_t>>;
+
+/// A field solve consumes the complete descriptor of every owned real atom.
+struct ChargeEvaluation {
+  lr::ChargeHead& head;
+  const lr::ChargeInteraction& interaction;
+  const Tensor& coord;
+  const std::optional<Tensor>& box;
+  const Tensor& communicator;
+  Routes routes;
+};
+
+struct EnergyOutputs {
+  Tensor energy, atom_energy, force, virial, atom_virial, force_mag, mask;
+};
 
 // Energy, force and virial of one compressed inference step, evaluated over
 // runs of consecutive destination nodes.
@@ -2556,8 +2220,9 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
 // edge-scale cotangent is materialized: the edge backward adds the source
 // half of every force onto the fixed-point totals and reduces the
 // destination half and the virial over its own row.
-// Nothing is recomputed: the fitting seed is the ownership mask, known up
-// front.
+// A local single-block evaluation reuses its state buffer after each run.
+// The backward scan reconstructs edge amplitudes. With multiple blocks, it
+// also recomputes earlier readouts from saved moments.
 //
 // The operator also owns the node bookkeeping around the network: the
 // ownership mask that selects the energy-contributing nodes, the masked node
@@ -2588,6 +2253,341 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
 //
 // The loop lives here rather than in Python because its trip count follows a
 // dynamic node count, which export cannot trace.
+EnergyOutputs evaluate_energy_force(
+    const char* op,
+    const Tensor& edge_vec,
+    Payload payload,
+    const Tensor& source_row_ptr,
+    const Tensor& source_order,
+    const Tensor& n_node,
+    const Tensor& n_local,
+    std::vector<Tensor>& ws,
+    const std::vector<Tensor>& bs,
+    const std::vector<int64_t>& resnets,
+    const Tensor& w_head,
+    const Tensor& b_head,
+    const Tensor& bias_atom_e,
+    int64_t act,
+    int64_t tile,
+    const Tensor& pair_table,
+    Routes fitting_routes,
+    const std::optional<Tensor>& blocks,
+    const std::optional<Tensor>& halo_send,
+    const std::optional<Tensor>& halo_swaps,
+    const std::optional<Tensor>& halo_communicator,
+    const std::optional<std::vector<double>>& block_rcut,
+    ChargeEvaluation* charge) {
+  auto& source = payload.edge_index;
+  source = deepmd::canonical_source_view(source, edge_vec.size(0), op);
+  const Tensor& destination_row_ptr = payload.destination_row_ptr;
+  const Tensor atype = payload.atype;
+  const bool source_rows = deepmd::check_canonical_inputs(
+      op, edge_vec, source, destination_row_ptr, source_row_ptr, source_order,
+      n_node, n_local, atype);
+  const c10::cuda::CUDAGuard device_guard(edge_vec.device());
+  const long node_count = atype.size(0);
+  const long frame_count = n_node.size(0);
+  const int channels = checked_channels(op, payload);
+  const int lmax = static_cast<int>(payload.lmax);
+  const bool has_spin = payload.spin.dim() == 2;
+  const long type_count = payload.type_embedding.size(0) - 1;
+  TORCH_CHECK(bias_atom_e.dim() == 1 && bias_atom_e.size(0) == type_count, op,
+              ": the energy network must have one bias per type, expected ",
+              type_count, ", got ", bias_atom_e.sizes());
+  if (charge) {
+    TORCH_CHECK(!has_spin, op,
+                ": a descriptor with a spin condition is not supported");
+    const auto& coord = charge->coord;
+    TORCH_CHECK(
+        coord.device() == edge_vec.device() &&
+            coord.sizes() == torch::IntArrayRef({node_count, 3}) &&
+            coord.scalar_type() == torch::kFloat64,
+        op,
+        ": coord must be a float64 tensor of shape (N, 3) on the device "
+        "of edge_vec");
+    const auto& bias = charge->head.bias;
+    TORCH_CHECK(bias.dim() == 1 && bias.size(0) == type_count, op,
+                ": the charge network must have one bias per type");
+  }
+  const Dimensions widths = profile_dimensions(op, channels, lmax, has_spin,
+                                               payload.output_inv_std.numel());
+  const FurtherBlocks further =
+      further_blocks(op, blocks, block_rcut, payload.rcut, edge_vec.device(),
+                     block_widths(op, channels, lmax, widths.output_stride));
+  const long block_count = further.count();
+  const HaloPlan halo =
+      halo_plan(op, halo_send, halo_swaps, halo_communicator, node_count,
+                frame_count, block_count, n_local);
+  // A domain used only for force return has no incoming feature packets.
+  const long local = charge ? lr::domain_rows(charge->communicator) : -1;
+  const long owned = local < 0 ? halo.owned : local;
+  TORCH_CHECK(owned <= node_count && (!block_count || owned == halo.owned), op,
+              ": inconsistent ownership and border plan");
+  const auto f32 = edge_vec.options().dtype(torch::kFloat32);
+  const auto f64 = edge_vec.options().dtype(torch::kFloat64);
+  const auto i64 = edge_vec.options().dtype(torch::kInt64);
+  auto edge_vec_float = edge_vec.to(torch::kFloat32).contiguous();
+  const auto stream = at::cuda::getCurrentCUDAStream();
+
+  // Unannotated outputs have independent storage.
+  torch::Tensor energy, virial;
+  auto atom_energy = torch::empty({node_count, 1}, f64);
+  auto force = torch::empty({node_count, 3}, f64);
+  // A pointer-output caller that omits the atomic tally never reads this
+  // result. Preserve its declared dimensions without a dense zero buffer.
+  const auto tally = frame_tally(n_local, source_rows);
+  const bool gradients = Extent::forces(tally);
+  const bool atom_virial = tally == Extent::Tally::Atomic;
+  auto atom_virial_output =
+      atom_virial ? torch::empty({node_count, 3, 3}, f32)
+                  : torch::zeros({}, f32).expand({node_count, 3, 3});
+  auto force_mag =
+      has_spin ? torch::empty({node_count, 3}, f64) : torch::empty({0}, f32);
+  auto mask =
+      torch::empty({node_count}, edge_vec.options().dtype(torch::kInt32));
+
+  // With further blocks the runs cover the owned rows alone, and every node
+  // backward adds its on-site magnetic gradient, so the node buffers the
+  // epilogue reads start cleared.
+  const bool clear_rows = block_count > 0 || owned < node_count;
+  auto raw_energy = node_buffer(clear_rows, {node_count}, f64);
+  auto seed = torch::empty({node_count}, f64);
+  auto charged = charge ? torch::empty({node_count}, f32.dtype(torch::kBool))
+                        : torch::Tensor();
+  const auto reverse_rows = gradients ? node_count : 0;
+  auto force_fixed = torch::empty({reverse_rows, kForceWords}, i64);
+  auto node_virial = node_buffer(clear_rows, {reverse_rows, 9}, f32);
+  // The on-site magnetic gradient is node local, so a run writes only its own
+  // rows. The neighbour part belongs to source nodes that other runs own and
+  // accumulates in fixed point like the force.
+  auto spin_gradient = has_spin
+                           ? node_buffer(clear_rows, {reverse_rows, 3}, f32)
+                           : torch::Tensor();
+  auto spin_fixed = has_spin ? torch::empty({reverse_rows, kForceWords}, i64)
+                             : torch::Tensor();
+  auto edge_gradient =
+      atom_virial ? torch::empty_like(edge_vec_float) : torch::Tensor();
+  if (atom_virial && owned == 0) {
+    edge_gradient.zero_();
+  }
+  const int blocks_of_epilogue = epilogue_blocks(node_count);
+  auto words =
+      torch::zeros({static_cast<long>(sizeof(EvaluationWords) / sizeof(int))},
+                   edge_vec.options().dtype(torch::kInt32));
+  auto* evaluation_words =
+      reinterpret_cast<EvaluationWords*>(words.data_ptr<int>());
+  // The prologue writes the type rows used by all scans. Keep the original
+  // types for the ownership mask, including negative padding markers.
+  payload.atype = torch::empty({node_count}, i64);
+  const auto& node_type = payload.atype;
+  Arguments base =
+      build_arguments(op, payload, edge_vec_float, channels, widths);
+  base.system_node_count = owned;
+  base.type_mismatch = &evaluation_words->node_types.type_mismatch;
+  base.type_present = present_types(base, &evaluation_words->node_types);
+  const bool has_pair = pair_table.defined() && pair_table.numel() != 0;
+  if (has_pair) {
+    check_pair_table(op, pair_table, edge_vec.device(), base.type_count);
+  }
+  const auto empty_outputs = [&] {
+    return EnergyOutputs{torch::zeros({frame_count, 1}, f64),
+                         atom_energy,
+                         force,
+                         torch::zeros({frame_count, 3, 3}, f64),
+                         atom_virial_output,
+                         force_mag,
+                         mask};
+  };
+  if (!node_count && !charge) {
+    return empty_outputs();
+  }
+  const torch::Tensor frame_row_ptr =
+      frame_count > 1 ? counts_to_offsets(n_node) : torch::Tensor();
+  if (node_count) {
+    energy_force_prologue_kernel<<<blocks_of_epilogue, kEpilogueThreads, 0,
+                                   stream>>>(
+        node_count, frame_count, n_local.data_ptr<long>(),
+        frame_count > 1 ? frame_row_ptr.data_ptr<long>() : nullptr,
+        atype.data_ptr<long>(), type_count, node_type.data_ptr<long>(),
+        seed.data_ptr<double>(), mask.data_ptr<int>(),
+        charge ? charged.data_ptr<bool>() : nullptr,
+        reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
+        has_spin ? reinterpret_cast<unsigned long long*>(
+                       spin_fixed.data_ptr<int64_t>())
+                 : nullptr,
+        evaluation_words);
+    DPA4C_CHECK_LAUNCH("dpa4c energy-force prologue");
+  }
+  const auto wt = take_transposed_weights(ws, bs.size());
+  const FittingLayerPlan plan =
+      fitting_layer_plan(ws, act, FittingActivations::Elementwise);
+  TORCH_CHECK(ws[0].size(0) == widths.output_width, op,
+              ": first fitting weight must have ", widths.output_width,
+              " rows, got ", ws[0].size(0));
+  const long run = tile > 0 ? std::max<long>(1, std::min<long>(tile, owned))
+                            : std::max<long>(1, owned);
+  const long stride = widths.output_stride;
+  auto descriptor = torch::empty({charge ? owned : run, stride}, f32);
+  auto state = torch::empty(
+      {charge && !block_count ? owned : run, widths.state_stride}, f32);
+  const FittingNetwork fitting{plan,   ws,     wt,          bs, resnets,
+                               w_head, b_head, bias_atom_e, act};
+  const FittingRuns runs(stream, fitting, run, owned, std::move(fitting_routes),
+                         f32,
+                         gradients ? Derivative::Immediate : Derivative::None);
+
+  // Runs share the whole-system schedule so tiling preserves summation order.
+  const auto first_arguments = [&](long begin, long count) {
+    TORCH_CHECK(begin >= 0 && count >= 0 && begin <= owned - count, op,
+                ": invalid node window (", begin, ", ", count, ") for ", owned,
+                " owned nodes");
+    Arguments arguments = base;
+    arguments.node_begin = begin;
+    arguments.node_count = count;
+    arguments.destination_row_ptr += begin;
+    arguments.descriptor =
+        descriptor.data_ptr<float>() + (charge ? begin * stride : 0);
+    arguments.state_out = state.data_ptr<float>();
+    return arguments;
+  };
+  // The force assembly of the edge backward of the first block over a run,
+  // and the analytical pair term: the fitting forward has assigned the energy
+  // rows of the run, and the seed is the cotangent the fitting backward
+  // consumed.
+  const auto attach_force = [&](Arguments& arguments, long begin, long count) {
+    arguments.force =
+        reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>());
+    arguments.node_virial = node_virial.data_ptr<float>() + begin * 9;
+    arguments.edge_gradient =
+        atom_virial ? edge_gradient.data_ptr<float>() : nullptr;
+    if (has_spin) {
+      // Node-indexed like the energy, so the run addresses its own slice.
+      arguments.spin_gradient = spin_gradient.data_ptr<float>() + begin * 3;
+      arguments.spin_force =
+          reinterpret_cast<unsigned long long*>(spin_fixed.data_ptr<int64_t>());
+    }
+    // Only the final run reaches the reserved edge slots; its row pointer ends
+    // at the last physical edge, which is exactly where the padding begins.
+    arguments.clear_padding = begin + count == owned;
+    if (has_pair) {
+      arguments.pair_table = pair_table.data_ptr<float>();
+      arguments.pair_seed = seed.data_ptr<double>() + begin;
+      arguments.pair_energy = raw_energy.data_ptr<double>() + begin;
+    }
+  };
+
+  const EnergyFitting energy_fitting{
+      runs,
+      stream,
+      widths,
+      node_type.data_ptr<long>(),
+      gradients ? seed.data_ptr<double>() : nullptr,
+      raw_energy.data_ptr<double>()};
+  lr::InteractionTerms terms;
+  BlockHead head{energy_fitting, {}, gradients};
+  if (charge) {
+    head.all = [&] {
+      const lr::FrameInputs frame{
+          owned,  node_type,     charged, charge->coord,        charge->box,
+          n_node, frame_row_ptr, n_local, charge->communicator, stream,
+          tally};
+      const lr::DescriptorLayout layout{widths.output_width, stride, run};
+      const auto apply = [&](const lr::FeatureReadout& response) {
+        evaluate_frame(response, owned, run, gradients, energy_fitting,
+                       descriptor.data_ptr<float>(), stride);
+      };
+      charge->head.evaluate(frame, layout, charge->interaction, terms,
+                            std::move(charge->routes), apply);
+    };
+  }
+  torch::Tensor block_virial;
+  if (block_count > 0) {
+    const EdgeGraph graph{base.index_kind, destination_row_ptr, source,
+                          edge_vec_float};
+    const BlockPass pass{
+        further,
+        payload.rcut,
+        graph,
+        halo,
+        channels,
+        has_spin,
+        widths,
+        node_count,
+        run,
+        head,
+        descriptor,
+        state,
+        spin_gradient,
+        reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
+        stream};
+    block_virial = evaluate_further_blocks(pass, first_arguments, attach_force);
+  } else if (charge && !owned) {
+    // Empty domains participate in the same field solve as their peers.
+    head.all();
+  } else {
+    const long batch = charge ? owned : run;
+    for (long begin = 0; begin < owned; begin += batch) {
+      const long count = std::min(batch, owned - begin);
+      Arguments arguments = first_arguments(begin, count);
+      RECORD_USER_SCOPE_WITH_INPUTS(
+          "deepmd::canonical_local_run",
+          c10::ArrayRef<c10::IValue>({arguments.node_count}));
+      dispatch(channels, false, arguments, stream);
+      if (charge) {
+        head.all();
+      } else {
+        energy_fitting(begin, count, arguments.descriptor,
+                       arguments.descriptor);
+      }
+      if (gradients) {
+        arguments.descriptor_gradient = arguments.descriptor;
+        arguments.state = arguments.state_out;
+        arguments.moment_gradient = arguments.state_out;
+        attach_force(arguments, begin, count);
+        dispatch(channels, true, arguments, stream);
+      }
+    }
+  }
+  if (!node_count) {
+    return empty_outputs();
+  }
+  if (!gradients && has_pair) {
+    deepmd::add_pair_energy(
+        stream, owned, base.destination_row_ptr, base.edge_index,
+        base.index_kind == IndexKind::Bits32, base.edge_vec, base.atype,
+        base.type_count, mask.data_ptr<int>(), pair_table.data_ptr<float>(),
+        raw_energy.data_ptr<double>());
+  }
+
+  // The further blocks attribute the virial of every edge to the node that
+  // emits it, its source, which is how the per-atom virial attributes it, so
+  // the frame virial and the per-atom virial take it as it is.
+  if (block_virial.defined()) {
+    node_virial.add_(block_virial);
+  }
+  const EpilogueInputs step{n_node, frame_row_ptr, force_fixed,     raw_energy,
+                            seed,   node_virial,   evaluation_words};
+  const SpinTerms spin_terms{spin_fixed, spin_gradient, force_mag};
+  const SourceVirialTerms source_terms{edge_gradient, edge_vec_float,
+                                       source_row_ptr, source_order};
+  finish_energy_force(stream, node_count, blocks_of_epilogue, step,
+                      has_spin ? &spin_terms : nullptr,
+                      atom_virial ? &source_terms : nullptr,
+                      charge ? &terms : nullptr, energy, atom_energy, force,
+                      virial, atom_virial_output);
+  if (block_virial.defined() && atom_virial) {
+    atom_virial_output.add_(block_virial.reshape({node_count, 3, 3}));
+  }
+  // At N=1 and two edge slots, the source CSR and its omitted form
+  // have identical extents. Only the full order is a permutation, even
+  // for padding. Apply the same choice to all virial terms on the device.
+  if (atom_virial && node_count == 1 && source_order.numel() == 2) {
+    atom_virial_output.masked_fill_(source_order[0].eq(source_order[1]), 0);
+  }
+  return {energy,    atom_energy, force, virial, atom_virial_output,
+          force_mag, mask};
+}
+
 std::tuple<torch::Tensor,
            torch::Tensor,
            torch::Tensor,
@@ -2643,286 +2643,46 @@ dpa4c_canonical_compress_energy_force(
     std::optional<torch::Tensor> communicator,
     std::optional<std::vector<double>> block_rcut,
     std::optional<std::vector<torch::Tensor>> split_tensors) {
-  check_split_tensors(split_tensors);
-  const bool source_rows = deepmd::check_canonical_inputs(
-      "dpa4c_canonical_compress_energy_force", edge_vec, source,
-      destination_row_ptr, source_row_ptr, source_order, n_node, n_local,
-      atype);
-  const c10::cuda::CUDAGuard device_guard(edge_vec.device());
-  const long node_count = atype.size(0);
-  const int channels = static_cast<int>(type_embedding.size(1));
-  const bool has_spin = spin.dim() == 2;
-  const Dimensions widths = profile_dimensions(
-      channels, static_cast<int>(lmax), has_spin, output_inv_std.numel(),
-      spin_type.dim() == 2 ? spin_type.size(0) : 0, type_embedding.size(0));
-  const long frame_count = n_node.size(0);
-  const FurtherBlocks further = further_blocks(
-      "dpa4c_canonical_compress_energy_force", blocks, block_rcut, rcut);
-  const long block_count = further.count();
-  const HaloPlan halo =
-      halo_plan("dpa4c_canonical_compress_energy_force", halo_send, halo_swaps,
-                communicator, node_count, frame_count, block_count, n_local);
-  const long owned = halo.owned;
-  const auto f32 = edge_vec.options().dtype(torch::kFloat32);
-  const auto f64 = edge_vec.options().dtype(torch::kFloat64);
-  const auto i64 = edge_vec.options().dtype(torch::kInt64);
-  auto edge_vec_float = edge_vec.to(torch::kFloat32).contiguous();
-  const auto stream = at::cuda::getCurrentCUDAStream();
-
-  // Every output receives its own allocation, so that no two of the seven
-  // unannotated results share storage.
-  torch::Tensor energy, virial;
-  auto atom_energy = torch::empty({node_count, 1}, f64);
-  auto force = torch::empty({node_count, 3}, f64);
-  // A pointer-output caller that omits the atomic tally never reads this
-  // result. Preserve its declared dimensions without a dense zero buffer.
-  const auto tally = frame_tally(n_local, source_rows);
-  const bool gradients = Extent::forces(tally);
-  const bool atom_virial = tally == Extent::Tally::Atomic;
-  auto atom_virial_output =
-      atom_virial ? torch::empty({node_count, 3, 3}, f32)
-                  : torch::zeros({}, f32).expand({node_count, 3, 3});
-  auto force_mag =
-      has_spin ? torch::empty({node_count, 3}, f64) : torch::empty({0}, f32);
-  auto mask =
-      torch::empty({node_count}, edge_vec.options().dtype(torch::kInt32));
-
-  // With further blocks the runs cover the owned rows alone, and every node
-  // backward adds its on-site magnetic gradient, so the node buffers the
-  // epilogue reads start cleared.
-  const bool clear_rows = block_count > 0 || owned < node_count;
-  auto raw_energy = node_buffer(clear_rows, {node_count}, f64);
-  auto seed = torch::empty({node_count}, f64);
-  auto node_type = torch::empty({node_count}, i64);
-  const auto reverse_rows = gradients ? node_count : 0;
-  auto force_fixed = torch::empty({reverse_rows, kForceWords}, i64);
-  auto node_virial = node_buffer(clear_rows, {reverse_rows, 9}, f32);
-  // The on-site magnetic gradient is node local, so a run writes only its own
-  // rows. The neighbour part belongs to source nodes that other runs own and
-  // accumulates in fixed point like the force.
-  auto spin_gradient = has_spin
-                           ? node_buffer(clear_rows, {reverse_rows, 3}, f32)
-                           : torch::Tensor();
-  auto spin_fixed = has_spin ? torch::empty({reverse_rows, kForceWords}, i64)
-                             : torch::Tensor();
-  auto edge_gradient =
-      atom_virial ? torch::empty_like(edge_vec_float) : torch::Tensor();
-  if (atom_virial && owned == 0) {
-    edge_gradient.zero_();
-  }
-  const int blocks_of_epilogue = epilogue_blocks(node_count);
-  auto words =
-      torch::zeros({static_cast<long>(sizeof(EvaluationWords) / sizeof(int))},
-                   edge_vec.options().dtype(torch::kInt32));
-  auto* evaluation_words =
-      reinterpret_cast<EvaluationWords*>(words.data_ptr<int>());
-  if (node_count == 0) {
-    energy = torch::zeros({frame_count, 1}, f64);
-    virial = torch::zeros({frame_count, 3, 3}, f64);
-    return {energy,    atom_energy, force, virial, atom_virial_output,
-            force_mag, mask};
-  }
-  const torch::Tensor frame_row_ptr =
-      frame_count > 1 ? frame_row_pointer(n_node) : torch::Tensor();
-  energy_force_prologue_kernel<<<blocks_of_epilogue, kEpilogueThreads, 0,
-                                 stream>>>(
-      node_count, frame_count, n_local.data_ptr<long>(),
-      frame_count > 1 ? frame_row_ptr.data_ptr<long>() : nullptr,
-      atype.data_ptr<long>(), node_type.data_ptr<long>(),
-      seed.data_ptr<double>(), mask.data_ptr<int>(), nullptr,
-      reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
-      has_spin ? reinterpret_cast<unsigned long long*>(
-                     spin_fixed.data_ptr<int64_t>())
-               : nullptr,
-      evaluation_words);
-  DPA4C_CHECK_LAUNCH("dpa4c energy-force prologue");
-
-  const auto wt = take_transposed_weights(ws, bs.size());
-  const FittingLayerPlan plan = fitting_layer_plan(ws);
-  TORCH_CHECK(plan.n_layer > 0 && ws[0].size(0) == widths.output_width,
-              "dpa4c_canonical_compress_energy_force: first fitting weight "
-              "does not match the descriptor width");
-  const long run = tile > 0 ? std::max<long>(1, std::min<long>(tile, owned))
-                            : std::max<long>(1, owned);
-  auto descriptor = torch::empty({run, widths.output_stride}, f32);
-  auto state = torch::empty({run, widths.state_stride}, f32);
-  const FittingNetwork fitting{plan,   ws,     wt,          bs, resnets,
-                               w_head, b_head, bias_atom_e, act};
-  const FittingRuns runs(stream, fitting, run, owned, std::move(fitting_routes),
-                         f32,
-                         gradients ? Derivative::Immediate : Derivative::None);
-
-  auto empty_index = torch::empty({0}, source.options());
-  auto empty_mask = torch::empty({0}, edge_vec.options().dtype(torch::kBool));
-  const Payload payload{source,
-                        empty_mask,
-                        empty_index,
-                        destination_row_ptr,
-                        node_type,
-                        table,
-                        basis_table,
-                        basis_matrix,
-                        pair_film,
-                        pair_mixing,
-                        type_embedding,
-                        readout_matrices,
-                        coupling_meta,
-                        coupling_entry,
-                        coupling_value,
-                        output_mean,
-                        output_inv_std,
-                        spin,
-                        spin_pair,
-                        spin_type,
-                        contact_edges,
-                        true,
-                        lmax,
-                        table_stride,
-                        table_max,
-                        rcut,
-                        eps,
-                        degree_floor,
-                        contact_inner};
-  // The launch bundle of the first block over the run of ``count`` owned rows
-  // from ``begin``, into the run buffers.
-  const auto first_arguments = [&](long begin, long count) {
-    return first_block_run(payload, edge_vec_float, channels, widths, owned,
-                           begin, count, descriptor.data_ptr<float>(),
-                           state.data_ptr<float>(), evaluation_words);
-  };
-  // The force assembly of the edge backward of the first block over a run,
-  // and the analytical pair term: the fitting forward has assigned the energy
-  // rows of the run, and the seed is the cotangent the fitting backward
-  // consumed.
-  const auto attach_force = [&](Arguments& arguments, long begin, long count) {
-    arguments.force =
-        reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>());
-    arguments.node_virial = node_virial.data_ptr<float>() + begin * 9;
-    arguments.edge_gradient =
-        atom_virial ? edge_gradient.data_ptr<float>() : nullptr;
-    if (has_spin) {
-      // Node-indexed like the energy, so the run addresses its own slice.
-      arguments.spin_gradient = spin_gradient.data_ptr<float>() + begin * 3;
-      arguments.spin_force =
-          reinterpret_cast<unsigned long long*>(spin_fixed.data_ptr<int64_t>());
-    }
-    // Only the final run reaches the reserved edge slots; its row pointer ends
-    // at the last physical edge, which is exactly where the padding begins.
-    arguments.clear_padding = begin + count == owned;
-    if (pair_table.numel() != 0) {
-      attach_pair_term(arguments, pair_table, edge_vec.device(),
-                       seed.data_ptr<double>() + begin,
-                       raw_energy.data_ptr<double>() + begin);
-    }
-  };
-
-  const EnergyFitting energy_fitting{
-      runs,
-      stream,
-      widths,
-      node_type.data_ptr<long>(),
-      gradients ? seed.data_ptr<double>() : nullptr,
-      raw_energy.data_ptr<double>()};
-  torch::Tensor block_virial;
-  if (block_count > 0) {
-    const EdgeGraph graph{destination_row_ptr, source, edge_vec_float};
-    const BlockHead head{energy_fitting, nullptr, gradients};
-    const BlockPass pass{
-        "dpa4c_canonical_compress_energy_force",
-        further.records,
-        rcut,
-        further.cutoffs,
-        graph,
-        halo,
-        channels,
-        static_cast<int>(lmax),
-        has_spin,
-        widths,
-        node_count,
-        run,
-        head,
-        descriptor,
-        state,
-        spin_gradient,
-        reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
-        stream};
-    block_virial = evaluate_further_blocks(pass, first_arguments, attach_force);
-  } else {
-    for (long begin = 0; begin < owned; begin += run) {
-      const long count = std::min(run, owned - begin);
-      Arguments arguments = first_arguments(begin, count);
-      RECORD_USER_SCOPE_WITH_INPUTS(
-          "deepmd::canonical_local_run",
-          c10::ArrayRef<c10::IValue>({arguments.node_count}));
-      dispatch(channels, false, arguments, stream);
-
-      energy_fitting(begin, count, arguments.descriptor, arguments.descriptor);
-      if (!gradients) {
-        continue;
-      }
-
-      arguments.descriptor_gradient = descriptor.data_ptr<float>();
-      arguments.state = state.data_ptr<float>();
-      arguments.moment_gradient = state.data_ptr<float>();
-      attach_force(arguments, begin, count);
-      dispatch(channels, true, arguments, stream);
-    }
-  }
-
-  if (!gradients) {
-    add_pair_energy(payload, edge_vec_float, pair_table, mask, raw_energy,
-                    owned, stream);
-  }
-
-  // The further blocks attribute the virial of every edge to the node that
-  // emits it, its source, which is how the per-atom virial attributes it, so
-  // the frame virial and the per-atom virial take it as it is.
-  if (block_virial.defined()) {
-    node_virial.add_(block_virial);
-  }
-  const EpilogueInputs step{n_node, frame_row_ptr, force_fixed,     raw_energy,
-                            seed,   node_virial,   evaluation_words};
-  const SpinTerms spin_terms{spin_fixed, spin_gradient, force_mag};
-  const SourceVirialTerms source_terms{edge_gradient, edge_vec_float,
-                                       source_row_ptr, source_order};
-  finish_energy_force(stream, node_count, blocks_of_epilogue, step,
-                      has_spin ? &spin_terms : nullptr,
-                      atom_virial ? &source_terms : nullptr, nullptr, energy,
-                      atom_energy, force, virial, atom_virial_output);
-  if (block_virial.defined() && atom_virial) {
-    atom_virial_output.add_(block_virial.reshape({node_count, 3, 3}));
-  }
-  return {energy,    atom_energy, force, virial, atom_virial_output,
-          force_mag, mask};
+  constexpr const char* op = "dpa4c_canonical_compress_energy_force";
+  check_split_tensors(op, split_tensors);
+  Payload payload{source,
+                  {},
+                  {},
+                  destination_row_ptr,
+                  atype,
+                  table,
+                  basis_table,
+                  basis_matrix,
+                  pair_film,
+                  pair_mixing,
+                  type_embedding,
+                  readout_matrices,
+                  coupling_meta,
+                  coupling_entry,
+                  coupling_value,
+                  output_mean,
+                  output_inv_std,
+                  spin,
+                  spin_pair,
+                  spin_type,
+                  contact_edges,
+                  true,
+                  lmax,
+                  table_stride,
+                  table_max,
+                  rcut,
+                  eps,
+                  degree_floor,
+                  contact_inner};
+  auto output = evaluate_energy_force(
+      op, edge_vec, std::move(payload), source_row_ptr, source_order, n_node,
+      n_local, ws, bs, resnets, w_head, b_head, bias_atom_e, act, tile,
+      pair_table, std::move(fitting_routes), blocks, halo_send, halo_swaps,
+      communicator, block_rcut, nullptr);
+  return {output.energy,      output.atom_energy, output.force, output.virial,
+          output.atom_virial, output.force_mag,   output.mask};
 }
 
-namespace {
-
-using Tensor = torch::Tensor;
-using Routes = std::optional<std::vector<int64_t>>;
-
-// The field geometry and local fitting routes follow the projection
-// weights in the operator schema.
-struct FieldInputs {
-  Tensor coord, total_charge;
-  std::optional<Tensor> box;
-  Tensor coefficient, communicator;
-  int64_t kernel, channel;
-  double prefactor;
-  int64_t order;
-  double spacing;
-  Routes fitting_routes;
-};
-
-struct ChargeInputs {
-  lr::ChargeHead weights;
-  FieldInputs field;
-  Routes routes;
-};
-
-// All owned projections precede one field solve. The energy fitting and
-// the field projection share one descriptor pullback.
-template <class Head, class... Parameters>
 std::tuple<torch::Tensor,
            torch::Tensor,
            torch::Tensor,
@@ -2968,291 +2728,82 @@ coupled_energy_force(torch::Tensor edge_vec,
                      torch::Tensor bias_atom_e,
                      int64_t act,
                      int64_t tile,
-                     Parameters... parameters,
+                     std::vector<torch::Tensor> charge_ws,
+                     std::vector<torch::Tensor> charge_bs,
+                     std::vector<int64_t> charge_resnets,
+                     torch::Tensor charge_w_head,
+                     torch::Tensor charge_b_head,
+                     torch::Tensor charge_bias,
+                     int64_t charge_act,
+                     torch::Tensor coord,
+                     torch::Tensor total_charge,
+                     std::optional<torch::Tensor> box,
+                     torch::Tensor coefficient,
+                     torch::Tensor communicator,
+                     int64_t kernel,
+                     int64_t channel,
+                     double prefactor,
+                     int64_t order,
+                     double spacing,
+                     Routes fitting_routes,
+                     Routes charge_fitting_routes,
                      std::optional<torch::Tensor> blocks,
                      std::optional<torch::Tensor> halo_send,
                      std::optional<torch::Tensor> halo_swaps,
                      std::optional<std::vector<double>> block_rcut,
                      std::optional<torch::Tensor> pair_table,
                      std::optional<std::vector<torch::Tensor>> split_tensors) {
-  check_split_tensors(split_tensors);
-  constexpr const char* kOp =
-      "dpa4c_canonical_compress_long_range_energy_force";
-  Head projection{std::move(parameters)...};
-  auto& field = projection.field;
-  const auto& coord = field.coord;
-  const auto& communicator = field.communicator;
-  const bool source_rows = deepmd::check_canonical_inputs(
-      kOp, edge_vec, source, destination_row_ptr, source_row_ptr, source_order,
-      n_node, n_local, atype);
-  const c10::cuda::CUDAGuard device_guard(edge_vec.device());
-  TORCH_CHECK(spin.dim() != 2, kOp,
-              ": a descriptor with a spin condition is not supported");
-  const long node_count = atype.size(0);
-  TORCH_CHECK(coord.is_cuda() && coord.device() == edge_vec.device() &&
-                  coord.dim() == 2 && coord.size(0) == node_count &&
-                  coord.size(1) == 3 && coord.scalar_type() == torch::kFloat64,
-              kOp,
-              ": coord must be a float64 tensor of shape (N, 3) on the device "
-              "of edge_vec");
-  const int channels = static_cast<int>(type_embedding.size(1));
-  const Dimensions widths = profile_dimensions(channels, static_cast<int>(lmax),
-                                               /*has_spin=*/false);
-  const long frame_count = n_node.size(0);
-  const FurtherBlocks further = further_blocks(kOp, blocks, block_rcut, rcut);
-  const long block_count = further.count();
-  // The halo exchange of the further blocks travels on the communicator of
-  // the long range.
-  const HaloPlan halo = halo_plan(
-      kOp, halo_send, halo_swaps,
-      halo_send.has_value() ? std::optional<torch::Tensor>(communicator)
-                            : std::nullopt,
-      node_count, frame_count, block_count, n_local);
-  // A partition used only for force return has no incoming feature
-  // packets. Its prepared domain still identifies the owned prefix.
-  const long local = deepmd::long_range::domain_rows(communicator);
-  const long owned = local < 0 ? halo.owned : local;
-  TORCH_CHECK(owned <= node_count && (!block_count || owned == halo.owned),
-              "Inconsistent long-range ownership and border plan");
-  const auto f32 = edge_vec.options().dtype(torch::kFloat32);
-  const auto f64 = edge_vec.options().dtype(torch::kFloat64);
-  const auto i64 = edge_vec.options().dtype(torch::kInt64);
-  auto edge_vec_float = edge_vec.to(torch::kFloat32).contiguous();
-  const auto stream = at::cuda::getCurrentCUDAStream();
-
-  // Every output receives its own allocation, so that no two of the six
-  // unannotated results share storage.
-  torch::Tensor energy, virial;
-  auto atom_energy = torch::empty({node_count, 1}, f64);
-  auto force = torch::empty({node_count, 3}, f64);
-  // A pointer-output caller that omits the atomic tally never reads this
-  // result. Preserve its declared dimensions without a dense zero buffer.
-  const auto tally = frame_tally(n_local, source_rows);
-  const bool gradients = Extent::forces(tally);
-  const bool atom_virial = tally == Extent::Tally::Atomic;
-  auto atom_virial_output =
-      atom_virial ? torch::empty({node_count, 3, 3}, f32)
-                  : torch::zeros({}, f32).expand({node_count, 3, 3});
-  auto mask =
-      torch::empty({node_count}, edge_vec.options().dtype(torch::kInt32));
-
-  const bool clear_rows = block_count > 0 || owned < node_count;
-  auto raw_energy = node_buffer(clear_rows, {node_count}, f64);
-  auto seed = torch::empty({node_count}, f64);
-  auto charged = torch::empty({node_count}, f32.dtype(torch::kBool));
-  auto node_type = torch::empty({node_count}, i64);
-  const auto reverse_rows = gradients ? node_count : 0;
-  auto force_fixed = torch::empty({reverse_rows, kForceWords}, i64);
-  auto node_virial = node_buffer(clear_rows, {reverse_rows, 9}, f32);
-  auto edge_gradient =
-      atom_virial ? torch::empty_like(edge_vec_float) : torch::Tensor();
-  if (atom_virial && !owned) {
-    edge_gradient.zero_();
-  }
-  const int epilogue = epilogue_blocks(node_count);
-  auto words =
-      torch::zeros({static_cast<long>(sizeof(EvaluationWords) / sizeof(int))},
-                   edge_vec.options().dtype(torch::kInt32));
-  auto* evaluation_words =
-      reinterpret_cast<EvaluationWords*>(words.data_ptr<int>());
-  const torch::Tensor frame_row_ptr =
-      frame_count > 1 ? frame_row_pointer(n_node) : torch::Tensor();
-  auto& charge_bias = projection.weights.bias;
-  TORCH_CHECK(
-      charge_bias.dim() == 1 && charge_bias.size(0) == bias_atom_e.size(0), kOp,
-      ": the charge network must have one bias per type");
-  if (node_count) {
-    energy_force_prologue_kernel<<<epilogue, kEpilogueThreads, 0, stream>>>(
-        node_count, frame_count, n_local.data_ptr<long>(),
-        frame_count > 1 ? frame_row_ptr.data_ptr<long>() : nullptr,
-        atype.data_ptr<long>(), node_type.data_ptr<long>(),
-        seed.data_ptr<double>(), mask.data_ptr<int>(), charged.data_ptr<bool>(),
-        reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
-        nullptr, evaluation_words);
-    DPA4C_CHECK_LAUNCH("dpa4c long-range energy-force prologue");
-  }
-
-  const auto wt = take_transposed_weights(ws, bs.size());
-  const FittingLayerPlan plan = fitting_layer_plan(ws);
-  TORCH_CHECK(plan.n_layer > 0 && ws[0].size(0) == widths.output_width, kOp,
-              ": energy fitting input must match the descriptor width");
-
-  // The descriptor and the moment state of the owners or, with
-  // further blocks, which keep their moments themselves, the moment gradient
-  // of a run.
-  const long run = tile > 0 ? std::max<long>(1, std::min<long>(tile, owned))
-                            : std::max<long>(1, owned);
-  const long width = widths.output_width;
-  const long stride = widths.output_stride;
-  auto descriptor = torch::empty({owned, stride}, f32);
-  auto state =
-      torch::empty({block_count > 0 ? run : owned, widths.state_stride}, f32);
-  auto empty_index = torch::empty({0}, source.options());
-  auto empty_mask = torch::empty({0}, edge_vec.options().dtype(torch::kBool));
-  const Payload payload{source,
-                        empty_mask,
-                        empty_index,
-                        destination_row_ptr,
-                        node_type,
-                        table,
-                        basis_table,
-                        basis_matrix,
-                        pair_film,
-                        pair_mixing,
-                        type_embedding,
-                        readout_matrices,
-                        coupling_meta,
-                        coupling_entry,
-                        coupling_value,
-                        output_mean,
-                        output_inv_std,
-                        spin,
-                        spin_pair,
-                        spin_type,
-                        contact_edges,
-                        true,
-                        lmax,
-                        table_stride,
-                        table_max,
-                        rcut,
-                        eps,
-                        degree_floor,
-                        contact_inner};
-
-  const FittingNetwork fitting{plan,   ws,     wt,          bs, resnets,
-                               w_head, b_head, bias_atom_e, act};
-  const FittingRuns runs(stream, fitting, run, owned,
-                         std::move(field.fitting_routes), f32,
-                         gradients ? Derivative::Immediate : Derivative::None);
-  const EnergyFitting energy_fitting{
-      runs,
-      stream,
-      widths,
-      node_type.data_ptr<long>(),
-      gradients ? seed.data_ptr<double>() : nullptr,
-      raw_energy.data_ptr<double>()};
-
-  const lr::FrameInputs frame{owned,        node_type, charged,       coord,
-                              field.box,    n_node,    frame_row_ptr, n_local,
-                              communicator, stream,    tally};
-  const lr::DescriptorLayout layout{width, stride, run};
+  constexpr const char* op = "dpa4c_canonical_compress_long_range_energy_force";
+  check_split_tensors(op, split_tensors);
+  Payload payload{source,
+                  {},
+                  {},
+                  destination_row_ptr,
+                  atype,
+                  table,
+                  basis_table,
+                  basis_matrix,
+                  pair_film,
+                  pair_mixing,
+                  type_embedding,
+                  readout_matrices,
+                  coupling_meta,
+                  coupling_entry,
+                  coupling_value,
+                  output_mean,
+                  output_inv_std,
+                  spin,
+                  spin_pair,
+                  spin_type,
+                  contact_edges,
+                  true,
+                  lmax,
+                  table_stride,
+                  table_max,
+                  rcut,
+                  eps,
+                  degree_floor,
+                  contact_inner};
+  lr::ChargeHead head{std::move(charge_ws),
+                      std::move(charge_bs),
+                      std::move(charge_resnets),
+                      charge_w_head,
+                      charge_b_head,
+                      charge_bias,
+                      charge_act};
   const lr::ChargeInteraction interaction{
-      field.total_charge, field.coefficient, field.kernel,   field.channel,
-      field.order,        field.spacing,     field.prefactor};
-  lr::InteractionTerms terms;
-  const auto finish_head = [&] {
-    const auto apply = [&](const lr::FeatureReadout& response) {
-      ReadoutTiles(&response, owned, run, gradients)
-          .evaluate_frame(energy_fitting, descriptor.data_ptr<float>(), stride);
-    };
-    projection.weights.evaluate(frame, layout, interaction, terms,
-                                std::move(projection.routes), apply);
-  };
-
-  torch::Tensor block_virial;
-  if (block_count > 0) {
-    const auto first_arguments = [&](long begin, long count) {
-      return first_block_run(payload, edge_vec_float, channels, widths, owned,
-                             begin, count,
-                             descriptor.data_ptr<float>() + begin * stride,
-                             state.data_ptr<float>(), evaluation_words);
-    };
-    const auto attach_force = [&](Arguments& arguments, long begin,
-                                  long count) {
-      arguments.force = reinterpret_cast<unsigned long long*>(
-          force_fixed.data_ptr<int64_t>());
-      arguments.node_virial = node_virial.data_ptr<float>() + begin * 9;
-      arguments.edge_gradient =
-          atom_virial ? edge_gradient.data_ptr<float>() : nullptr;
-      arguments.clear_padding = begin + count == owned;
-      if (pair_table.has_value() && pair_table->numel() != 0) {
-        attach_pair_term(arguments, *pair_table, edge_vec.device(),
-                         seed.data_ptr<double>() + begin,
-                         raw_energy.data_ptr<double>() + begin);
-      }
-    };
-    const EdgeGraph graph{destination_row_ptr, source, edge_vec_float};
-    const BlockHead head{energy_fitting, finish_head, gradients};
-    const torch::Tensor no_spin_gradient;
-    const BlockPass pass{
-        kOp,
-        further.records,
-        rcut,
-        further.cutoffs,
-        graph,
-        halo,
-        channels,
-        static_cast<int>(lmax),
-        /*has_spin=*/false,
-        widths,
-        node_count,
-        run,
-        head,
-        descriptor,
-        state,
-        no_spin_gradient,
-        reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
-        stream};
-    block_virial = evaluate_further_blocks(pass, first_arguments, attach_force);
-  } else if (!owned) {
-    finish_head();
-  } else {
-    Arguments arguments =
-        first_block_run(payload, edge_vec_float, channels, widths, owned, 0,
-                        owned, descriptor.data_ptr<float>(),
-                        state.data_ptr<float>(), evaluation_words);
-    dispatch(channels, false, arguments, stream);
-
-    finish_head();
-
-    if (gradients) {
-      arguments.descriptor_gradient = descriptor.data_ptr<float>();
-      arguments.state = state.data_ptr<float>();
-      arguments.moment_gradient = state.data_ptr<float>();
-      arguments.force = reinterpret_cast<unsigned long long*>(
-          force_fixed.data_ptr<int64_t>());
-      arguments.node_virial = node_virial.data_ptr<float>();
-      arguments.edge_gradient =
-          atom_virial ? edge_gradient.data_ptr<float>() : nullptr;
-      arguments.clear_padding = true;
-      if (pair_table.has_value() && pair_table->numel() != 0) {
-        attach_pair_term(arguments, *pair_table, edge_vec.device(),
-                         seed.data_ptr<double>(),
-                         raw_energy.data_ptr<double>());
-      }
-      dispatch(channels, true, arguments, stream);
-    }
-  }
-
-  // An empty rank still participates in the field and border exchanges.
-  if (node_count == 0) {
-    energy = torch::zeros({frame_count, 1}, f64);
-    virial = torch::zeros({frame_count, 3, 3}, f64);
-    return {energy, atom_energy, force, virial, atom_virial_output, mask};
-  }
-
-  if (!gradients && pair_table) {
-    add_pair_energy(payload, edge_vec_float, *pair_table, mask, raw_energy,
-                    owned, stream);
-  }
-
-  // The further blocks attribute the virial of every edge to the node that
-  // emits it, its source, which is how the per-atom virial attributes it, so
-  // the frame virial and the per-atom virial take it as it is.
-  if (block_virial.defined()) {
-    node_virial.add_(block_virial);
-  }
-  const EpilogueInputs step{n_node, frame_row_ptr, force_fixed,     raw_energy,
-                            seed,   node_virial,   evaluation_words};
-  const SourceVirialTerms source_terms{edge_gradient, edge_vec_float,
-                                       source_row_ptr, source_order};
-  finish_energy_force(stream, node_count, epilogue, step, nullptr,
-                      atom_virial ? &source_terms : nullptr, &terms, energy,
-                      atom_energy, force, virial, atom_virial_output);
-  if (block_virial.defined() && atom_virial) {
-    atom_virial_output.add_(block_virial.reshape({node_count, 3, 3}));
-  }
-  return {energy, atom_energy, force, virial, atom_virial_output, mask};
+      total_charge, coefficient, kernel, channel, order, spacing, prefactor};
+  ChargeEvaluation charge{head, interaction,  coord,
+                          box,  communicator, std::move(charge_fitting_routes)};
+  auto output = evaluate_energy_force(
+      op, edge_vec, std::move(payload), source_row_ptr, source_order, n_node,
+      n_local, ws, bs, resnets, w_head, b_head, bias_atom_e, act, tile,
+      pair_table.value_or(Tensor{}), std::move(fitting_routes), blocks,
+      halo_send, halo_swaps,
+      halo_send ? std::optional<Tensor>(communicator) : std::nullopt,
+      block_rcut, &charge);
+  return {output.energy, output.atom_energy, output.force,
+          output.virial, output.atom_virial, output.mask};
 }
 
 TORCH_LIBRARY_FRAGMENT(deepmd, library) {
@@ -3268,18 +2819,13 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
   library.impl("dpa4c_canonical_compress", torch::kCUDA,
                &dpa4c_canonical_compress);
   library.impl("dpa4c_canonical_compress_backward", torch::kCUDA,
-               &dpa4c_canonical_compress_backward);
+               &dpa4c_canonical_compress_backward<false>);
   library.impl("dpa4c_canonical_compress_backward_inplace", torch::kCUDA,
-               &dpa4c_canonical_compress_backward_inplace);
+               &dpa4c_canonical_compress_backward<true>);
   library.impl("dpa4c_canonical_compress_energy_force", torch::kCUDA,
                &dpa4c_canonical_compress_energy_force);
-  library.impl(
-      "dpa4c_canonical_compress_long_range_energy_force", torch::kCUDA,
-      &coupled_energy_force<ChargeInputs, std::vector<Tensor>,
-                            std::vector<Tensor>, std::vector<int64_t>, Tensor,
-                            Tensor, Tensor, int64_t, Tensor, Tensor,
-                            std::optional<Tensor>, Tensor, Tensor, int64_t,
-                            int64_t, double, int64_t, double, Routes, Routes>);
+  library.impl("dpa4c_canonical_compress_long_range_energy_force", torch::kCUDA,
+               &coupled_energy_force);
 }
 
 }  // namespace

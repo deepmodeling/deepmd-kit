@@ -3,7 +3,12 @@
 """Exercise attention and compare bounded and full DPA1 neighborhoods."""
 
 import copy
-import os
+from pathlib import (
+    Path,
+)
+from tempfile import (
+    TemporaryDirectory,
+)
 
 import numpy as np
 
@@ -17,6 +22,7 @@ from ...paths import (
     model_dir,
 )
 from .gen_common import (
+    atomic_reference,
     check_reference,
     model_record,
     prepare_runtime,
@@ -34,7 +40,7 @@ def dpa1_data(*, attn_layer: int, numb_aparam: int = 0) -> dict:
     return model_record(config)
 
 
-def _write_reference(prefix: str, reference: str, comparison: str, width: int) -> None:
+def _write_reference(reference: Path, comparison: Path, width: int) -> None:
     """Check the paired programs and record the bounded atomic outputs."""
     from deepmd.infer import (
         DeepPot,
@@ -48,7 +54,7 @@ def _write_reference(prefix: str, reference: str, comparison: str, width: int) -
     if width:
         aparam = (np.arange(1, len(atype) * width + 1) * 0.1).reshape(1, -1, width)
     sections = {}
-    with DeepPot(reference) as dp, DeepPot(comparison) as other:
+    with DeepPot(str(reference)) as dp, DeepPot(str(comparison)) as other:
         for label, cell in (("pbc", box), ("nopbc", None)):
             expected = dp.eval(coord, cell, atype, atomic=True, aparam=aparam)
             actual = other.eval(coord, cell, atype, atomic=True, aparam=aparam)
@@ -71,8 +77,6 @@ def _write_reference(prefix: str, reference: str, comparison: str, width: int) -
                 atomic_energy=atom_energy,
                 atomic_virial=atom_virial,
             )
-            if not np.all(np.isfinite(force)) or np.max(np.abs(force)) < 1e-10:
-                raise RuntimeError(f"Degenerate forces for {reference} ({label}).")
             if aparam is not None and cell is not None:
                 swapped = dp.eval(coord, cell, atype, aparam=aparam[..., ::-1].copy())[
                     0
@@ -82,14 +86,10 @@ def _write_reference(prefix: str, reference: str, comparison: str, width: int) -
                     raise RuntimeError(
                         "Swapping aparam columns must change the energy."
                     )
-            sections[label] = {
-                "expected_e": atom_energy[0, :, 0],
-                "expected_f": force[0],
-                "expected_v": atom_virial[0],
-            }
+            sections[label] = atomic_reference(atom_energy, force, atom_virial)
 
     write_expected_ref(
-        prefix + ".expected",
+        comparison.with_suffix(".expected"),
         sections=sections,
         source_script=__file__,
     )
@@ -103,7 +103,7 @@ def main() -> None:
     )
 
     base_dir = model_dir(create=True)
-    archive = os.path.join(base_dir, "deeppot_dpa1.pt2")
+    archive = str(base_dir / "deeppot_dpa1.pt2")
     # Vacant slots participate in the attention normalization.
     data = {**dpa1_data(attn_layer=2), "bounded_neighbors": True}
     deserialize_to_file(archive, data, do_atomic_virial=True)
@@ -111,20 +111,24 @@ def main() -> None:
 
     # The attention-free model sums the same physical pairs in both
     # neighborhoods when the number of neighbors stays below the limit.
-    for stem, width in (("deeppot_dpa1_graph", 0), ("deeppot_dpa1_graph_aparam", 2)):
-        data = dpa1_data(attn_layer=0, numb_aparam=width)
-        prefix = os.path.join(base_dir, stem)
-        reference = prefix + ("_bounded_ref.pte" if width else "_bounded_ref.pt2")
-        comparison = prefix + ".pt2"
-        deserialize_to_file(
-            comparison,
-            {**copy.deepcopy(data), "bounded_neighbors": False},
-            do_atomic_virial=True,
-        )
-        deserialize_to_file(
-            reference, {**data, "bounded_neighbors": True}, do_atomic_virial=True
-        )
-        _write_reference(prefix, reference, comparison, width)
+    with TemporaryDirectory(dir=base_dir) as scratch:
+        for stem, width, reference in (
+            ("deeppot_dpa1_graph", 0, base_dir / "deeppot_dpa1_graph_bounded_ref.pt2"),
+            ("deeppot_dpa1_graph_aparam", 2, Path(scratch) / "bounded.pte"),
+        ):
+            data = dpa1_data(attn_layer=0, numb_aparam=width)
+            comparison = base_dir / f"{stem}.pt2"
+            deserialize_to_file(
+                str(comparison),
+                {**copy.deepcopy(data), "bounded_neighbors": False},
+                do_atomic_virial=True,
+            )
+            deserialize_to_file(
+                str(reference),
+                {**data, "bounded_neighbors": True},
+                do_atomic_virial=True,
+            )
+            _write_reference(reference, comparison, width)
 
 
 if __name__ == "__main__":

@@ -20,12 +20,6 @@ import pytest
 import torch
 
 import deepmd.data.random as dp_random
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
 from deepmd.config.multi_task import (
     preprocess_shared_params,
 )
@@ -52,6 +46,7 @@ from deepmd.execution.runtime.env import (
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
+    optimizer_parameters,
 )
 from deepmd.train.run import (
     Trainer,
@@ -61,18 +56,20 @@ from deepmd.train.workflow import (
     resolve_training,
 )
 
+from ...cases.models.bounded_descriptors import (
+    descriptor_dpa3,
+)
 from ...cases.paths import (
-    WATER_DATA,
+    WATER_TRAIN,
 )
 from ...cases.training.multitask import (
-    _descriptor_dpa3,
     _descriptor_se_e2_a,
     _generate_random_data_dir,
     _make_multitask_config,
 )
-from ..execution.programs.compile_utils import (
-    REQUIRES_SUPPORTED_COMPILE,
-    assert_compiled_training_matches_eager,
+from .compiled import (
+    compare_training_step,
+    paired_trainers,
 )
 
 _energy_data_requirement = [
@@ -134,6 +131,10 @@ _descriptor_dpa2 = {
 }
 
 
+_descriptor_dpa3 = deepcopy(descriptor_dpa3)
+_descriptor_dpa3["repflow"]["fix_stat_std"] = 0.42
+
+
 class MultiTaskTrainTest:
     """Share one read-only pretraining run across independent consumers."""
 
@@ -145,15 +146,14 @@ class MultiTaskTrainTest:
         workdir = tempfile.TemporaryDirectory(prefix="dp_mt_pretrain_")
         cls.addClassCleanup(workdir.cleanup)
         cls.checkpoint = os.path.join(workdir.name, "model.ckpt.pt")
-        cls.curve = os.path.join(workdir.name, "lcurve.out")
         config = _make_multitask_config(
             cls.descriptor, share_fitting=cls.share_fitting, numb_steps=2
         )
         previous = os.getcwd()
         os.chdir(workdir.name)
         try:
-            cls.config, links, _ = resolve_training(config)
-            trainer = get_trainer(deepcopy(cls.config), shared_links=links)
+            cls.config, bindings = resolve_training(config)
+            trainer = get_trainer(deepcopy(cls.config), bindings)
             trainer.run()
             cls.models = trainer.wrapper.model
             cls.addClassCleanup(delattr, cls, "models")
@@ -168,16 +168,10 @@ class MultiTaskTrainTest:
 
     def test_multitask_train_and_restart(self) -> None:
         """The saved heads share the requested weights and keep their own codes."""
-        with open(self.curve) as f:
-            columns = next(f).lstrip("#").split()
-            rows = [line.split() for line in f if not line.startswith("#")]
-        assert rows and all(len(row) == len(columns) for row in rows)
-        for task in ("model_1", "model_2"):
-            assert any(task in column for column in columns)
-
         config = deepcopy(self.config)
         config["training"].update(numb_steps=3, save_freq=3)
-        resumed = get_trainer(config, restart_model=self.checkpoint)
+        source = TrainingSource.load(restart_model=self.checkpoint)
+        resumed = get_trainer(*resolve_training(config, source))
         assert resumed.start_step == 2
         first, second = (resumed.tasks[key].model for key in ("model_1", "model_2"))
         for key, task in resumed.tasks.items():
@@ -233,11 +227,8 @@ class MultiTaskTrainTest:
         for task in ("model_2", "model_3"):
             branches[task]["finetune_head"] = "model_2"
         source = TrainingSource.load(finetune_model=self.checkpoint)
-        config, shared, rules = resolve_training(
-            config, source, use_pretrain_script=True
-        )
         trainer = get_trainer(
-            config, source=source, shared_links=shared, finetune_links=rules
+            *resolve_training(config, source, use_pretrain_script=True)
         )
 
         # Only the resumed head inherits its output calibration. The random
@@ -288,48 +279,47 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
         branches["model_1"]["fitting_net"].update(
             neuron=[16, 16, 16], trainable=[False, True, False, True]
         )
-        script = deepcopy(config)
-        config["model"], links = preprocess_shared_params(config["model"])
-        config = normalize(update_deepmd_input(config, warning=False), multi_task=True)
-        get_trainer(deepcopy(config), shared_links=links).run()
+        get_trainer(*resolve_training(deepcopy(config))).run()
 
         state = torch.load("model.ckpt.pt", map_location="cpu", weights_only=True)
         state.pop("optimizer_parameters")
         state["model"]["_extra_state"].pop("shared_links")
-        torch.save(state, "legacy.pt")
+        torch.save(state, "without_parameter_names_and_links.pt")
 
         # Expanded checkpoints without link metadata rely on the original
         # component references to reconstruct the shared parameter identities.
-        source = TrainingSource.load(init_model="legacy.pt", use_pretrain_script=True)
-        prepared, shared_links, _ = resolve_training(script, source)
-        initialized = get_trainer(prepared, source=source, shared_links=shared_links)
+        source = TrainingSource.load(init_model="without_parameter_names_and_links.pt")
+        initialized = get_trainer(
+            *resolve_training(deepcopy(config), source, use_pretrain_script=True)
+        )
+        self.addCleanup(initialized.close)
         owner = initialized.tasks["model_1"].model.get_descriptor()
         other = initialized.tasks["model_3"].model.get_descriptor()
         self.assertIs(next(owner.parameters()), next(other.parameters()))
-        initialized._close_data_systems()
 
         # The frozen layer moves between two square matrices of equal width.
         frozen = deepcopy(config)
         fitting = frozen["model"]["model_dict"]["model_1"]["fitting_net"]
         fitting["trainable"] = [False, False, True, True]
         # Binding model_3 to model_2 leaves even the unique parameter names intact.
-        rebound = deepcopy(links)
-        rebound["my_descriptor"]["links"][0]["model_key"] = "model_2"
-        for path in ("model.ckpt.pt", "legacy.pt"):
-            resumed = get_trainer(
-                deepcopy(config), restart_model=path, shared_links=links
-            )
+        rebound = deepcopy(config)
+        groups = rebound["model"]["model_dict"]
+        groups["model_1"]["descriptor"], groups["model_2"]["descriptor"] = (
+            groups["model_2"]["descriptor"],
+            groups["model_1"]["descriptor"],
+        )
+        for path in ("model.ckpt.pt", "without_parameter_names_and_links.pt"):
+            source = TrainingSource.load(restart_model=path)
+            resumed = get_trainer(*resolve_training(deepcopy(config), source))
             self.assertEqual(resumed.start_step, 1)
-            resumed._close_data_systems()
-            for model, sharing in ((frozen, links), (config, rebound)):
+            resumed.close()
+            for changed in (frozen, rebound):
                 with self.assertRaisesRegex(ValueError, "optimizer parameter"):
-                    get_trainer(
-                        deepcopy(model), restart_model=path, shared_links=sharing
-                    )
+                    get_trainer(*resolve_training(deepcopy(changed), source))
 
     def test_multitask_finetune_model_params(self) -> None:
         """Pretrained settings may replace the cutoff but preserve trainability."""
-        from deepmd.train.prepare.finetune import (
+        from deepmd.train.prepare.inheritance import (
             get_finetune_rules,
         )
 
@@ -363,7 +353,7 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
         fitting = finetune_config["model"]["shared_dict"]["my_fitting"]
         fitting.update(numb_fparam=1, numb_aparam=1)
         tasks = finetune_config["training"]["data_dict"]
-        water = Path(WATER_DATA)
+        water = Path(WATER_TRAIN)
         natoms = np.loadtxt(water / "type.raw").size
         for offset, (key, task) in enumerate(tasks.items()):
             data = Path(key) / "set.000"
@@ -399,26 +389,20 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
                 "save_freq": 2,
             },
         }
-        single_config, _, _ = resolve_training(single_config)
+        single_config, _ = resolve_training(single_config)
         trainer_st = get_trainer(single_config)
         trainer_st.run()
         ref_model = trainer_st.tasks["Default"].model
         finetune_config["model"]["model_dict"]["model_1"]["finetune_head"] = "Default"
         source = TrainingSource.load(finetune_model="model.ckpt.pt")
-        finetune_config, shared_links_ft, finetune_links = resolve_training(
-            finetune_config, source, use_pretrain_script=True
+        shared_config, bindings = resolve_training(
+            deepcopy(finetune_config), source, use_pretrain_script=True
         )
 
         # The single-task source owns the zero code. A new task sharing its
         # fitting network must use a different code.
-        shared_config = deepcopy(finetune_config)
         shared_config["training"]["save_ckpt"] = "shared.ckpt"
-        shared = get_trainer(
-            deepcopy(shared_config),
-            source=source,
-            shared_links=shared_links_ft,
-            finetune_links=finetune_links,
-        )
+        shared = get_trainer(deepcopy(shared_config), bindings)
         inherited = shared.tasks["model_1"].model.get_fitting_net()
         fresh = shared.tasks["model_2"].model.get_fitting_net()
         for name, parameter in inherited.nets.named_parameters():
@@ -432,8 +416,9 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
             )
 
         shared.run()
-        restarted = get_trainer(shared_config, restart_model="shared.ckpt-1.pt")
-        self.addCleanup(restarted._close_data_systems)
+        restart = TrainingSource.load(restart_model="shared.ckpt-1.pt")
+        restarted = get_trainer(*resolve_training(shared_config, restart))
+        self.addCleanup(restarted.close)
         for key, task in shared.tasks.items():
             torch.testing.assert_close(
                 restarted.tasks[key].model.state_dict(),
@@ -443,11 +428,11 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
             )
 
         # Independent readouts estimate their own input statistics.
+        finetune_config["training"]["save_ckpt"] = "independent.ckpt"
+        for model in finetune_config["model"]["model_dict"].values():
+            model["fitting_net"] = deepcopy(fitting)
         trainer_ft = get_trainer(
-            deepcopy(finetune_config),
-            source=source,
-            shared_links={"my_descriptor": shared_links_ft["my_descriptor"]},
-            finetune_links=finetune_links,
+            *resolve_training(finetune_config, source, use_pretrain_script=True)
         )
         independent = trainer_ft.tasks["model_2"].model.get_fitting_net()
         self.assertEqual(independent.fparam_avg.tolist(), [1.0])
@@ -468,39 +453,53 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
             for name, value in independent.nets.named_parameters()
         )
         trainer_ft.run()
-        self.assertTrue(Path("model.ckpt-1.pt").is_file())
+        self.assertTrue(Path("independent.ckpt-1.pt").is_file())
 
 
 class TestMultiTaskDPA3ShareFit(MultiTaskTrainTest, unittest.TestCase):
     """A mixed-type descriptor and a shared fitting network with case embeddings."""
 
-    descriptor = deepcopy(_descriptor_dpa3)
-    descriptor["repflow"]["fix_stat_std"] = 0.42
+    descriptor = _descriptor_dpa3
     share_fitting = True
 
     def test_freeze_head(self) -> None:
         """Export a trained head and reject missing or invalid head selections."""
-        from deepmd.execution.bindings.models import (
-            BaseModel,
-        )
         from deepmd.export.checkpoint import (
             export_checkpoint,
         )
         from deepmd.export.serialization import (
             serialize_from_file,
         )
+        from deepmd.infer import (
+            DeepPot,
+        )
 
         checkpoint = self.checkpoint
-        output = "frozen_model_1.pte"
-        export_checkpoint(model=checkpoint, output=output, head="model_1")
-        self.assertTrue(os.path.exists(output), "Frozen model not created")
+        output = "frozen_model_2.pte"
+        export_checkpoint(model=checkpoint, output=output, head="model_2")
         data = serialize_from_file(output)
-        self.assertEqual(data["model_def_script"]["task"], "model_1")
-        self.assertIn("model", data)
-        self.assertIsInstance(BaseModel.deserialize(data["model"]), torch.nn.Module)
-        with self.assertRaises(ValueError, msg="Should require --head"):
+        self.assertEqual(data["model_def_script"]["task"], "model_2")
+        coords = np.array([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [-0.3, 0.8, 0.0]]])
+        types = [0, 1, 1]
+        x = torch.as_tensor(coords, device=DEVICE)
+        t = torch.tensor([types], device=DEVICE)
+        first, second = (
+            deepcopy(self.models[key]).eval()(x, t) for key in ("model_1", "model_2")
+        )
+        assert not torch.allclose(first["force"], second["force"])
+        with DeepPot(output) as deployed:
+            actual = deployed.eval(coords, None, types)
+        for key, result in zip(("energy", "force", "virial"), actual, strict=True):
+            np.testing.assert_allclose(
+                result, second[key].detach().cpu().numpy(), rtol=1e-9, atol=1e-9
+            )
+        with self.assertRaisesRegex(
+            ValueError, r"Select a task from \['model_1', 'model_2'\]"
+        ):
             export_checkpoint(model=checkpoint, output="frozen.pte", head=None)
-        with self.assertRaises(ValueError, msg="Should reject invalid head"):
+        with self.assertRaisesRegex(
+            ValueError, r"Unknown task 'nonexistent'.*\['model_1', 'model_2'\]"
+        ):
             export_checkpoint(model=checkpoint, output="frozen.pte", head="nonexistent")
 
 
@@ -512,8 +511,7 @@ class TestMultiTaskDPA3ShareFit(MultiTaskTrainTest, unittest.TestCase):
 def test_change_type_map_stat(descriptor: dict) -> None:
     """Preserve O/H statistics and initialize the new type with or without data."""
     config = _make_multitask_config(descriptor)
-    config["model"], _ = preprocess_shared_params(config["model"])
-    config = normalize(update_deepmd_input(config, warning=False), multi_task=True)
+    config, _ = resolve_training(config)
     model_config = config["model"]["model_dict"]["model_1"]
 
     def model_with_stats(type_map: list[str]) -> torch.nn.Module:
@@ -521,9 +519,8 @@ def test_change_type_map_stat(descriptor: dict) -> None:
         params["type_map"] = type_map
         model = get_model(params).to(DEVICE)
         data = DeepmdDataSystem(
-            systems=process_systems([WATER_DATA]),
+            systems=process_systems([WATER_TRAIN]),
             batch_size=1,
-            test_size=1,
             type_map=type_map,
         )
         data.add_data_requirements(_energy_data_requirement)
@@ -556,8 +553,14 @@ def test_change_type_map_stat(descriptor: dict) -> None:
             )
             added = new.select(axis, len(old_types))
             if reference is None:
-                is_std = key.endswith(("stddev", "dstd", "out_std"))
-                expected = torch.ones_like(added) if is_std else torch.zeros_like(added)
+                # Fixed scales apply to every element, even without samples.
+                scale = descriptor.get("repflow", {}).get("fix_stat_std", 1.0)
+                if key.endswith(("stddev", "dstd")):
+                    expected = torch.full_like(added, scale)
+                elif key.endswith("out_std"):
+                    expected = torch.ones_like(added)
+                else:
+                    expected = torch.zeros_like(added)
                 torch.testing.assert_close(added, expected, msg=key)
             elif key.endswith(("stddev", "dstd")):
                 # The water data have no B atoms. The reference still supplies
@@ -574,20 +577,19 @@ def test_steps_and_prob_follow_epoch_targets(
 ) -> None:
     """With one frame per batch, both tasks have the same epoch length."""
     monkeypatch.chdir(tmp_path)
-    nframes = len(np.load(Path(WATER_DATA) / "set.000" / "coord.npy"))
+    nframes = len(np.load(Path(WATER_TRAIN) / "set.000" / "coord.npy"))
     script = _make_multitask_config(_descriptor_se_e2_a)
     del script["training"]["numb_steps"]
     del script["training"]["model_prob"]
     script["training"]["num_epoch_dict"] = {"model_1": 1.0, "model_2": 3.0}
-    config, links, _ = resolve_training(script)
-    trainer = get_trainer(config, shared_links=links)
+    trainer = get_trainer(*resolve_training(script))
     assert trainer.num_steps == 4 * nframes
     np.testing.assert_allclose(
         [task.probability for task in trainer.tasks.values()], [0.25, 0.75]
     )
+    trainer.close()
 
 
-@REQUIRES_SUPPORTED_COMPILE
 @pytest.mark.parametrize("shared", ["descriptor", "fitting", "both"])
 def test_compile_multitask_correctness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: str
@@ -630,32 +632,23 @@ def test_compile_multitask_correctness(
             task["validation_data"]["systems"] = systems[:1]
         sequence = [(0, 2, 6), (1, 3, 4), (0, 2, 6)]
     else:
-        sequence = [(0, 1, np.loadtxt(Path(WATER_DATA) / "type.raw").size)]
+        sequence = [(0, 1, np.loadtxt(Path(WATER_TRAIN) / "type.raw").size)]
 
-    config, links, _ = resolve_training(config)
-    eager = get_trainer(deepcopy(config), shared_links=deepcopy(links))
-    config["training"]["enable_compile"] = True
-    compiled = get_trainer(config, shared_links=links)
-    compiled.wrapper.load_state_dict(eager.wrapper.state_dict())
-    first, second = (task.executor for task in compiled.tasks.values())
-    shared_cache = first._graphs is second._graphs
-    assert shared_cache == (shared == "both")
-    if shared != "descriptor":
-        for task in compiled.tasks.values():
-            assert task.model.get_fitting_net().case_embd.shape == (2,)
+    with paired_trainers(config) as (eager, compiled):
+        first, second = (task.executor for task in compiled.tasks.values())
+        shared_cache = first._graphs is second._graphs
+        assert shared_cache == (shared == "both")
+        if shared != "descriptor":
+            for task in compiled.tasks.values():
+                assert task.model.get_fitting_net().case_embd.shape == (2,)
 
-    for system, nframes, natoms in sequence:
-        for key in tasks:
-            with patch.object(dp_random, "choice", return_value=system):
-                inputs, labels = eager.get_data(is_train=True, task_key=key)
-            assert inputs["atype"].shape == (nframes, natoms)
-            assert not labels["find_virial"] and not labels["find_atom_ener"]
-            assert_compiled_training_matches_eager(
-                compiled, eager, inputs, labels, task_key=key
-            )
-            assert len(compiled.tasks[key].executor._graphs) == 1
-            eager._optimizer_step()
-            compiled._optimizer_step()
+        for system, nframes, natoms in sequence:
+            for key in tasks:
+                with patch.object(dp_random, "choice", return_value=system):
+                    inputs, labels = eager.get_data(is_train=True, task_key=key)
+                assert inputs["atype"].shape == (nframes, natoms)
+                assert not labels["find_virial"] and not labels["find_atom_ener"]
+                compare_training_step(compiled, eager, inputs, labels, task_key=key)
 
 
 def _gradients_at_fixed_weights(
@@ -688,7 +681,7 @@ def _gradients_at_fixed_weights(
 def test_task_gradients(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Match active head and descriptor gradients to each task trained in isolation."""
     monkeypatch.chdir(tmp_path)
-    config = _make_multitask_config(_descriptor_dpa3, numb_steps=2)
+    config = _make_multitask_config(descriptor_dpa3, numb_steps=2)
     config["model"]["shared_dict"]["my_type_map"] = ["O", "H", "C"]
     config["learning_rate"]["stop_lr"] = config["learning_rate"]["start_lr"]
     tasks = config["training"]["data_dict"]
@@ -703,16 +696,11 @@ def test_task_gradients(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         fitting = config["model"]["model_dict"][key]["fitting_net"]
         fitting.update(seed=index + 1, numb_fparam=2, numb_aparam=3)
 
-    config["model"], links = preprocess_shared_params(config["model"])
-    multi = get_trainer(
-        normalize(
-            update_deepmd_input(deepcopy(config), warning=False), multi_task=True
-        ),
-        shared_links=links,
-    )
+    config, bindings = resolve_training(config)
+    multi = get_trainer(deepcopy(config), bindings)
     first, second = (task.model.get_descriptor() for task in multi.tasks.values())
-    for p, q in zip(first.parameters(), second.parameters(), strict=True):
-        assert p.data_ptr() == q.data_ptr()
+    for name, parameter in first.named_parameters():
+        assert second.get_parameter(name) is parameter
     with patch.object(
         multi, "select_task", side_effect=[multi.tasks[key] for key in tasks]
     ):
@@ -735,9 +723,7 @@ def test_task_gradients(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
                 "seed": 10,
             },
         }
-        single = get_trainer(
-            normalize(update_deepmd_input(single_config, warning=False))
-        )
+        single = get_trainer(*resolve_training(single_config))
         single.tasks["Default"].model.load_state_dict(
             multi.tasks[key].model.state_dict()
         )
@@ -751,6 +737,51 @@ def test_task_gradients(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         torch.testing.assert_close(
             step[key], reference["Default"], atol=1e-10, rtol=1e-10
         )
+
+
+def test_shared_statistics_use_the_pooled_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Measure each branch's realized scale with its own excluded pairs."""
+    from deepmd.dpmodel.neighbor.graph import (
+        build_neighbor_graph,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    config = _make_multitask_config(
+        {
+            "type": "dpa4c",
+            "channels": 8,
+            "rcut": 4.0,
+            "density_floor": 2.0,
+            "precision": "float64",
+            "seed": 11,
+        }
+    )
+    for i, (key, data) in enumerate(config["training"]["data_dict"].items()):
+        path = str(tmp_path / key)
+        _generate_random_data_dir(path, atom_types=[0, 1] * 4, nframes=1, seed=12 + i)
+        for split in ("training_data", "validation_data"):
+            data[split].update(systems=[path], batch_size=1)
+    config, bindings = resolve_training(config)
+    config["model"]["model_dict"]["model_2"]["descriptor"]["exclude_types"] = [[0, 1]]
+    trainer = get_trainer(config, bindings)
+    first, second = (task.model.get_descriptor() for task in trainer.tasks.values())
+    assert first.envelope_mass is second.envelope_mass
+    assert not torch.equal(first.stddev, second.stddev)
+    for task in trainer.tasks.values():
+        descriptor = task.model.get_descriptor()
+        (sample,) = task.sample()
+        coord = torch.as_tensor(sample["coord"], device=DEVICE).reshape(-1, 8, 3)
+        types = torch.as_tensor(sample["atype"], device=DEVICE).reshape(-1, 8)
+        box = torch.as_tensor(sample["box"], device=DEVICE).reshape(-1, 9)
+        graph = build_neighbor_graph(coord, types, box, descriptor.get_rcut())
+        values = descriptor.call_graph(graph, types.flatten()).invariant
+        geometry = values[:, : -descriptor.channels]
+        target = descriptor.type_embedding()[: descriptor.ntypes].square().mean().sqrt()
+        rms = geometry.square().mean(0).sqrt()
+        torch.testing.assert_close(rms, target.expand_as(rms), atol=1e-12, rtol=1e-12)
+        assert geometry[:, -2:].mean(0).abs().max() < 1e-12
 
 
 def _shared_potential_config() -> dict:
@@ -780,7 +811,8 @@ def test_shared_periodic_potential(
     config["model"]["shared_dict"]["interaction"].update(
         periodic=True, k_grid_mode="fixed"
     )
-    config, links, _ = resolve_training(config)
+    script = deepcopy(config)
+    config, _ = resolve_training(config)
     branches = config["model"]["model_dict"]
     single = {k: get_model(branch).to(DEVICE) for k, branch in branches.items()}
     coord = torch.tensor(
@@ -802,8 +834,10 @@ def test_shared_periodic_potential(
     torch.save(ModelState(single, config["model"]).state_dict(), "weights.pt")
 
     # Only the target descriptor excludes O-H. The reciprocal sum is global.
-    branches["model_2"]["descriptor"]["exclude_types"] = [[0, 1]]
-    trainer = get_trainer(config, init_model="weights.pt", shared_links=links)
+    source = TrainingSource.load(init_model="weights.pt")
+    target, bindings = resolve_training(script, source)
+    target["model"]["model_dict"]["model_2"]["descriptor"]["exclude_types"] = [[0, 1]]
+    trainer = get_trainer(target, bindings)
     second.reinit_exclude([(0, 1)])
     losses = []
     for key, weight in (("model_1", 0.4), ("model_2", 0.6)):
@@ -835,6 +869,7 @@ def test_shared_periodic_potential(
     trainer.optimizer.step()
     alpha = first.atomic_model.long_range.kernel.log_alpha
     assert trainer.optimizer.state[alpha]["step"] == 1
+    trainer.close()
 
 
 @pytest.mark.usefixtures("deterministic_reductions")
@@ -868,12 +903,11 @@ def test_shared_potential_restart(
         task.pop("validation_data")
         task["training_data"] = {"systems": str(path), "batch_size": "mix:7"}
 
-    config["model"], links = preprocess_shared_params(config["model"])
-    config = normalize(update_deepmd_input(config, warning=False), multi_task=True)
-    trainer = get_trainer(deepcopy(config), shared_links=links)
+    trainer = get_trainer(*resolve_training(deepcopy(config)))
     records = _record_training(trainer)
     assert [key for key, *_ in records] == ["model_1", "model_2"]
-    resumed = get_trainer(config, restart_model="model.ckpt-1.pt")
+    restart = TrainingSource.load(restart_model="model.ckpt-1.pt")
+    resumed = get_trainer(*resolve_training(config, restart))
     _assert_records_equal(records[1:], _record_training(resumed))
     for run in (trainer, resumed):
         energy, curvature = (task.model for task in run.tasks.values())
@@ -889,5 +923,405 @@ def test_shared_potential_restart(
     )
 
 
-if __name__ == "__main__":
-    unittest.main()
+_FRAMES = {"default": 3, "single": 1, "water": 5}
+_DEFAULT = [1.0, 0.0]
+_PROTECTION = 5e-3
+
+
+def _shared_config(probabilities: tuple[float, ...]) -> dict:
+    return {
+        "model": {
+            "shared_dict": {
+                "elements": ["O", "H"],
+                "environment": _descriptor_se_e2_a.copy(),
+                "head": {
+                    "neuron": [16, 16],
+                    "numb_fparam": 2,
+                    "dim_case_embd": 3,
+                    "default_fparam": _DEFAULT,
+                    "seed": 1,
+                },
+            },
+            "model_dict": {
+                key: {
+                    "type_map": "elements",
+                    "descriptor": "environment",
+                    "fitting_net": "head",
+                    "data_stat_nbatch": 1,
+                    "data_stat_protect": _PROTECTION,
+                }
+                for key in _FRAMES
+            },
+        },
+        "learning_rate": {
+            "type": "exp",
+            "decay_steps": 500,
+            "start_lr": 0.001,
+            "stop_lr": 3.5e-8,
+        },
+        "loss_dict": {key: {"type": "ener"} for key in _FRAMES},
+        "training": {
+            "model_prob": dict(zip(_FRAMES, probabilities, strict=True)),
+            "data_dict": {
+                key: {
+                    "stat_file": f"stats/{key}",
+                    "training_data": {"systems": [key], "batch_size": batch_size},
+                }
+                for key, batch_size in _FRAMES.items()
+            },
+            "numb_steps": 1,
+            "seed": 10,
+            "save_freq": 1,
+        },
+    }
+
+
+@pytest.mark.parametrize("probabilities", [(0.1, 0.3, 0.6), (0.0, 0.3, 0.7)])
+def test_task_statistics_and_case_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probabilities: tuple[float, ...]
+) -> None:
+    """Local caches retain unweighted samples, including missing inputs with defaults."""
+    monkeypatch.chdir(tmp_path)
+    for seed, (key, frames) in enumerate(_FRAMES.items()):
+        _generate_random_data_dir(
+            key, [0, 0, 1, 1, 1, 1], frames, seed, nfparam=0 if key == "default" else 2
+        )
+    trainer = get_trainer(*resolve_training(_shared_config(probabilities)))
+
+    arrays = []
+    heads = []
+    for key, frames in _FRAMES.items():
+        rows = (
+            np.tile(_DEFAULT, (frames, 1))
+            if key == "default"
+            else np.load(Path(key) / "set.000" / "fparam.npy")
+        )
+        arrays.append(rows)
+        expected = np.stack(
+            [np.full(rows.shape[1], len(rows)), rows.sum(0), (rows**2).sum(0)], axis=1
+        )
+        np.testing.assert_almost_equal(
+            np.load(f"stats/{key}/O H/fparam_moments"), expected
+        )
+        heads.append(trainer.tasks[key].model.atomic_model.fitting_net)
+
+    base = heads[0]
+    for head in heads[1:]:
+        assert head.fparam_avg is base.fparam_avg
+        assert head.fparam_inv_std is base.fparam_inv_std
+    values = np.concatenate(arrays)
+    weights = np.repeat(probabilities, [len(rows) for rows in arrays])
+    avg = np.average(values, axis=0, weights=weights)
+    std = np.sqrt(np.average((values - avg) ** 2, axis=0, weights=weights))
+    np.testing.assert_almost_equal(base.fparam_avg.detach().cpu().numpy(), avg)
+    np.testing.assert_almost_equal(
+        base.fparam_inv_std.detach().cpu().numpy(), 1 / np.maximum(std, _PROTECTION)
+    )
+    codes = torch.stack([head.case_embd.reshape(-1) for head in heads])
+    torch.testing.assert_close(
+        codes, torch.eye(3, dtype=codes.dtype, device=codes.device)
+    )
+    trainer.close()
+
+
+def _pooled_env_stat(
+    stat_dirs: list[Path], probs: tuple[float, float], type_index: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute probability-weighted mean and stddev from cached raw environment moments."""
+    from deepmd.dpmodel.stats import (
+        DEFAULT_STAT_PROTECT,
+    )
+
+    def combine(prefix: str) -> tuple[float, float]:
+        number, total, sq = sum(
+            prob * np.load(next(d.rglob(f"{prefix}_{type_index}")))
+            for d, prob in zip(stat_dirs, probs, strict=True)
+        )
+        avg = total / number
+        std = max(np.sqrt(max(sq / number - avg * avg, 0.0)), DEFAULT_STAT_PROTECT)
+        return float(avg), float(std)
+
+    r_avg, r_std = combine("r")
+    _, a_std = combine("a")
+    return np.array([r_avg, 0.0, 0.0, 0.0]), np.array([r_std, a_std, a_std, a_std])
+
+
+@pytest.mark.usefixtures("deterministic_reductions")
+@pytest.mark.parametrize("share_fitting", [True, False])
+def test_finetune_shared_owner_and_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, share_fitting: bool
+) -> None:
+    """Preserve owner weights, merged new-type stats, updates and restart parity."""
+    monkeypatch.chdir(tmp_path)
+    descriptor = {
+        **_descriptor_dpa1,
+        "attn_layer": 0,
+        "set_davg_zero": False,
+        "precision": "float64",
+    }
+    probs = (0.25, 0.75)
+    data_paths = []
+    for seed, (name, offset) in enumerate((("A", 10.0), ("B", -4.0)), start=1):
+        path = tmp_path / f"data_{name}"
+        _generate_random_data_dir(
+            str(path), [0, 1, 2, 0, 1, 2], nframes=3, seed=50 + seed, nfparam=1
+        )
+        fp = path / "set.000" / "fparam.npy"
+        np.save(fp, np.load(fp) + offset)
+        data_paths.append(path)
+
+    def make_cfg(
+        keys: tuple[str, str],
+        *,
+        type_map: list[str] | None = None,
+        stat_dirs: list[Path] | None = None,
+        share_descriptor: bool = True,
+    ) -> dict:
+        cfg = _make_multitask_config(
+            descriptor, numb_steps=2, share_fitting=share_fitting
+        )
+        if type_map is not None:
+            cfg["model"]["shared_dict"]["my_type_map"] = type_map
+        fitting_opt = {"numb_fparam": 1, "precision": "float64"}
+        if share_fitting:
+            cfg["model"]["shared_dict"]["my_fitting"].update(
+                dim_case_embd=2, **fitting_opt
+            )
+        template = cfg["model"]["model_dict"]["model_1"]
+        if not share_fitting:
+            template["fitting_net"].update(fitting_opt)
+        cfg["model"]["model_dict"] = {
+            key: {
+                **deepcopy(template),
+                **({} if share_descriptor else {"descriptor": deepcopy(descriptor)}),
+                **(
+                    {}
+                    if share_fitting
+                    else {"fitting_net": {**template["fitting_net"], "seed": 101 + i}}
+                ),
+            }
+            for i, key in enumerate(keys)
+        }
+        cfg["loss_dict"] = {key: {"type": "ener"} for key in keys}
+        base_data = cfg["training"]["data_dict"]["model_1"]
+        cfg["training"].update(
+            seed=17,
+            save_freq=1,
+            neighbor_graph_method="dense",
+            model_prob=dict(zip(keys, probs, strict=True)),
+            data_dict={
+                key: (
+                    {
+                        "stat_file": str(stat_dirs[i]),
+                        "training_data": {
+                            "systems": [str(data_paths[i])],
+                            "batch_size": 1,
+                        },
+                        "validation_data": {
+                            "systems": [str(data_paths[i])],
+                            "batch_size": 1,
+                        },
+                    }
+                    if stat_dirs is not None
+                    else deepcopy(base_data)
+                )
+                for i, key in enumerate(keys)
+            },
+        )
+        return cfg
+
+    # In-memory two-head source with distinct descriptor and fitting weights.
+    script = resolve_training(make_cfg(("head_0", "B"), share_descriptor=False))[0][
+        "model"
+    ]
+    pretrained = {k: get_model(deepcopy(v)) for k, v in script["model_dict"].items()}
+    stamp = next(
+        n
+        for n, p in pretrained["head_0"].get_descriptor().named_parameters()
+        if p.ndim == 2
+    )
+    fit_stamp = next(
+        n for n, _ in pretrained["head_0"].get_fitting_net().nets.named_parameters()
+    )
+    with torch.no_grad():
+        for idx, model in enumerate(pretrained.values(), start=1):
+            desc, fitting = model.get_descriptor(), model.get_fitting_net()
+            desc.get_parameter(stamp).fill_(float(idx))
+            mean, stddev = desc.get_stat_mean_and_stddev()
+            scale = torch.tensor([0.1, 0.2], dtype=mean.dtype).view(2, 1, 1) * idx
+            mean.copy_(scale.expand_as(mean))
+            stddev.copy_((1.0 + scale).expand_as(stddev))
+            for param in fitting.nets.parameters():
+                param.fill_(0.05 * idx)
+            if share_fitting:
+                model.set_case_embd(idx - 1)
+            fitting.fparam_avg.fill_(3.0 * idx)
+            fitting.fparam_inv_std.fill_(0.5 * idx)
+    source = TrainingSource(
+        "", "finetune", script, ModelState(pretrained, script).state_dict()
+    )
+
+    def assert_desc_owner(
+        trainer: Trainer, keys: tuple[str, str], owner_head: str, stat_dirs: list[Path]
+    ) -> None:
+        first, second = (trainer.tasks[key].model.get_descriptor() for key in keys)
+        param = first.get_parameter(stamp)
+        assert param is second.get_parameter(stamp)
+        expected_desc = pretrained[owner_head].get_descriptor()
+        torch.testing.assert_close(
+            param, expected_desc.get_parameter(stamp).to(param.device), rtol=0, atol=0
+        )
+        mean, stddev = first.get_stat_mean_and_stddev()
+        other_mean, other_std = second.get_stat_mean_and_stddev()
+        assert mean is other_mean and stddev is other_std
+        src_mean, src_std = expected_desc.get_stat_mean_and_stddev()
+        # Target ["H", "O", "C"] remaps pretrained ["O", "H"] rows [1, 0] -> [0, 1].
+        torch.testing.assert_close(
+            mean[:2], src_mean[[1, 0]].to(mean.device), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            stddev[:2], src_std[[1, 0]].to(stddev.device), rtol=0, atol=0
+        )
+        c_mean, c_std = _pooled_env_stat(stat_dirs, probs, type_index=2)
+        torch.testing.assert_close(
+            mean[2], torch.broadcast_to(mean.new_tensor(c_mean), mean[2].shape)
+        )
+        torch.testing.assert_close(
+            stddev[2], torch.broadcast_to(stddev.new_tensor(c_std), stddev[2].shape)
+        )
+
+    # Two inherited heads adding a species retain the first task as owner in both orders.
+    if not share_fitting:
+        for order in (("head_0", "B"), ("B", "head_0")):
+            stat_dirs = [tmp_path / f"stat_{order[0]}_{key}" for key in order]
+            cfg = make_cfg(order, type_map=["H", "O", "C"], stat_dirs=stat_dirs)
+            pair = get_trainer(*resolve_training(cfg, source, use_pretrain_script=True))
+            try:
+                assert list(pair.tasks) == list(order)
+                assert_desc_owner(pair, order, order[0], stat_dirs)
+            finally:
+                pair.close()
+
+    # New task A before inherited B keeps task order ["A", "B"] and binds shared weights to B.
+    ab_stats = [tmp_path / f"stat_ab_{key}" for key in ("A", "B")]
+    resolved, bindings = resolve_training(
+        make_cfg(("A", "B"), type_map=["H", "O", "C"], stat_dirs=ab_stats),
+        source,
+        use_pretrain_script=True,
+    )
+    trainer = get_trainer(deepcopy(resolved), bindings)
+    try:
+        assert list(trainer.tasks) == ["A", "B"]
+        assert_desc_owner(trainer, ("A", "B"), "B", ab_stats)
+        fit_a, fit_b = (trainer.tasks[k].model.get_fitting_net() for k in ("A", "B"))
+        expected_fit = pretrained["B"].get_fitting_net()
+        for name, param in fit_b.nets.named_parameters():
+            other = fit_a.nets.get_parameter(name)
+            assert (other is param) == share_fitting
+            torch.testing.assert_close(
+                param, expected_fit.nets.get_parameter(name).to(DEVICE), rtol=0, atol=0
+            )
+            assert share_fitting or not torch.equal(other, param)
+        torch.testing.assert_close(
+            fit_b.fparam_avg, expected_fit.fparam_avg.to(DEVICE), rtol=0, atol=0
+        )
+        assert (fit_a.fparam_avg is fit_b.fparam_avg) == share_fitting
+        if share_fitting:
+            torch.testing.assert_close(
+                fit_a.case_embd, fit_a.case_embd.new_tensor([0.0, 0.0])
+            )
+            torch.testing.assert_close(
+                fit_b.case_embd, fit_b.case_embd.new_tensor([0.0, 1.0])
+            )
+        else:
+            assert not torch.allclose(fit_a.fparam_avg, fit_b.fparam_avg)
+
+        # With seed=17 and probs=(0.25, 0.75), step 0 updates B and step 1 updates A.
+        trainer.run()
+        expected_tensors = {
+            k: v.detach().clone()
+            for k, v in trainer.wrapper.state_dict().items()
+            if torch.is_tensor(v)
+        }
+        expected_opt = deepcopy(trainer.optimizer.state_dict())
+    finally:
+        trainer.close()
+
+    ckpt1 = tmp_path / "model.ckpt-1.pt"
+    saved = torch.load(ckpt1, map_location="cpu", weights_only=True)
+    # Step 1 (task A) moves shared descriptor and A's fitting; B's fitting moves iff shared.
+    desc_key = f"model.A.atomic_model.descriptor.{stamp}"
+    fit_a_key = f"model.A.atomic_model.fitting_net.nets.{fit_stamp}"
+    fit_b_key = f"model.B.atomic_model.fitting_net.nets.{fit_stamp}"
+    assert not torch.equal(expected_tensors[desc_key].cpu(), saved["model"][desc_key])
+    assert not torch.equal(expected_tensors[fit_a_key].cpu(), saved["model"][fit_a_key])
+    assert (
+        not torch.equal(expected_tensors[fit_b_key].cpu(), saved["model"][fit_b_key])
+    ) == share_fitting
+
+    slots = saved["optimizer_parameters"]
+    cross = [
+        (names, list(dict.fromkeys(n.split(".")[1] for n in names)))
+        for names, _ in slots
+        if len({n.split(".")[1] for n in names}) > 1
+    ]
+    assert cross and all(tasks == ["A", "B"] for _, tasks in cross)
+    assert any(".descriptor." in names[0] for names, _ in cross)
+    assert any(".fitting_net." in names[0] for names, _ in cross) == share_fitting
+
+    expanded = deepcopy(resolved)
+    expanded["model"].pop("shared_dict", None)
+    restart_cases = [("expanded", ckpt1)]
+    if share_fitting:
+        legacy_ckpt = tmp_path / "legacy_first_link.pt"
+        legacy = deepcopy(saved)
+        for group in legacy["model"]["_extra_state"]["shared_links"].values():
+            group["links"] = list(reversed(group["links"]))
+        torch.save(legacy, legacy_ckpt)
+        restart_cases.append(("legacy_first_link", legacy_ckpt))
+
+    for label, path in restart_cases:
+        workdir = tmp_path / f"restart_{label}"
+        workdir.mkdir()
+        monkeypatch.chdir(workdir)
+        resumed = get_trainer(
+            *resolve_training(
+                deepcopy(expanded), TrainingSource.load(restart_model=str(path))
+            )
+        )
+        try:
+            assert list(resumed.tasks) == ["A", "B"], label
+            assert optimizer_parameters(resumed.wrapper) == slots, label
+            desc_a, desc_b = (
+                resumed.tasks[k].model.get_descriptor() for k in ("A", "B")
+            )
+            assert desc_a.get_parameter(stamp) is desc_b.get_parameter(stamp), label
+            assert (
+                desc_a.get_stat_mean_and_stddev()[0]
+                is desc_b.get_stat_mean_and_stddev()[0]
+            ), label
+            assert (
+                desc_a.get_stat_mean_and_stddev()[1]
+                is desc_b.get_stat_mean_and_stddev()[1]
+            ), label
+            fit_a, fit_b = (
+                resumed.tasks[k].model.get_fitting_net() for k in ("A", "B")
+            )
+            assert (
+                next(fit_a.nets.parameters()) is next(fit_b.nets.parameters())
+            ) == share_fitting, label
+            assert (fit_a.fparam_avg is fit_b.fparam_avg) == share_fitting, label
+            resumed.run()
+            actual = resumed.wrapper.state_dict()
+            actual_tensors = {k: actual[k] for k in expected_tensors}
+            torch.testing.assert_close(
+                actual_tensors, expected_tensors, rtol=1e-10, atol=1e-10
+            )
+            torch.testing.assert_close(
+                resumed.optimizer.state_dict()["state"],
+                expected_opt["state"],
+                rtol=1e-10,
+                atol=1e-10,
+            )
+        finally:
+            resumed.close()

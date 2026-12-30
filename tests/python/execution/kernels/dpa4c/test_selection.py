@@ -10,18 +10,21 @@ from typing import (
 import pytest
 import torch
 
-from deepmd.execution.descriptors.dpa4c import (
-    DescrptDPA4C,
+from deepmd.execution.kernels.dpa4c import (
+    graph_compress,
 )
 from deepmd.execution.kernels.dpa4c.graph_compress import (
     all_shapes_available,
-    build_compression_artifacts,
-    cuda_shape_available,
-    dpa4c_graph_compress_energy_force,
     ef_op_available,
     graph_operator_eligible,
-    mega_eligible,
     op_available,
+)
+from deepmd.execution.kernels.dpa4c.profile import (
+    cuda_shape_available,
+)
+from deepmd.execution.kernels.dpa4c.tables import (
+    build_compression_artifacts,
+    mega_eligible,
 )
 
 from .support import (
@@ -30,9 +33,12 @@ from .support import (
     _arguments,
     _build_descriptor,
     _build_graph,
+    _canonical_cluster,
+    _compressed_call,
     _energy_fitting,
+    _graph_slots,
+    _moments,
     _restrict_scalar_rank,
-    _with_spin,
 )
 
 
@@ -51,6 +57,31 @@ def test_spin_descriptor_keeps_the_reference_path() -> None:
     assert not ef_op_available(spin=True)
 
 
+@pytest.mark.parametrize(
+    ("target", "cuda", "hip", "registered", "expected"),
+    [
+        ("cpu", "12.0", None, True, False),
+        ("cuda", None, "6.0", True, False),
+        ("cuda", "12.0", None, False, False),
+        ("cuda", "12.0", None, True, True),
+    ],
+)
+def test_spin_operator_requires_nvidia(
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    cuda: str | None,
+    hip: str | None,
+    registered: bool,
+    expected: bool,
+) -> None:
+    monkeypatch.setattr(torch.version, "cuda", cuda)
+    monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setattr(graph_compress, "backend_device_type", lambda: target)
+    monkeypatch.setattr(graph_compress, "operator_available", lambda name: registered)
+    assert op_available(spin=True) is expected
+    assert ef_op_available(spin=True) is expected
+
+
 def _misaligned(tensor: torch.Tensor) -> torch.Tensor:
     """Return a copy of ``tensor`` that starts four bytes past its alignment."""
     storage = torch.zeros(tensor.numel() + 1, dtype=tensor.dtype, device=tensor.device)
@@ -59,25 +90,28 @@ def _misaligned(tensor: torch.Tensor) -> torch.Tensor:
     return copy
 
 
-@_GPU
-@pytest.mark.parametrize("channels", [8, 64])
-def test_operator_rejects_invalid_launch_inputs(channels: int) -> None:
+@pytest.mark.parametrize(
+    ("device", "channels"),
+    [
+        pytest.param("cpu", 8, marks=_CPU),
+        pytest.param("cuda", 8, marks=_GPU),
+        pytest.param("cuda", 64, marks=_GPU),
+    ],
+)
+def test_operator_rejects_invalid_launch_inputs(device: str, channels: int) -> None:
     """Each malformed argument must fail its own validation before launch.
 
     The narrow descriptor reads the direct table only. The wide descriptor
     carries a low-rank table and its expansion, both subject to vector load
     alignment and shape constraints.
     """
-    descriptor = _build_descriptor(channels)
+    descriptor = _build_descriptor(channels, device=device)
     if channels == 64:
         _restrict_scalar_rank(descriptor, rank=32)
     graph, atype = _build_graph(descriptor, canonical=False)
     arguments = _arguments(descriptor, graph, atype)
     operator = torch.ops.deepmd.dpa4c_graph_compress
-    slots = {
-        arg.name: index
-        for index, arg in enumerate(operator.default._schema.arguments[1:])
-    }
+    slots = _graph_slots()
 
     def reject(name: str, value: torch.Tensor | float, message: str) -> None:
         invalid = list(arguments)
@@ -88,20 +122,29 @@ def test_operator_rejects_invalid_launch_inputs(channels: int) -> None:
     if channels == 8:
         table = arguments[slots["table"]]
         film = arguments[slots["pair_film"]]
-        reject("atype", atype[:, None], "atype must be one-dimensional")
         reject("table_stride", math.nan, "table_stride must be positive and finite")
         reach = 1.01 * table.shape[0] * arguments[slots["table_stride"]]
         reject("table_max", reach, "table_max must cover rcut within")
+        reject("table_max", descriptor.rcut / 2, "table_max must cover rcut within")
+        if device == "cpu":
+            return
+        reject("atype", atype[:, None], "atype must be one-dimensional")
         reject(
             "basis_table",
             torch.zeros_like(table),
             "8 channels admit no low-rank radial table",
         )
         reject("pair_film", _misaligned(film), "8-byte aligned")
-        reject("pair_film", table.new_zeros(9, 4, 2), "PairFiLM")
-        reject("readout_matrices", table.new_zeros(8, 5, 5), "invalid readout matrix")
+        reject("pair_film", table.new_zeros(9, 4, 2), "pair_film must have shape")
         reject(
-            "coupling_meta", table.new_zeros(1, 8, dtype=torch.int32), "degree triples"
+            "readout_matrices",
+            table.new_zeros(8, 5, 5),
+            "readout_matrices must have shape",
+        )
+        reject(
+            "coupling_meta",
+            table.new_zeros(1, 8, dtype=torch.int32),
+            "coupling_meta must have shape",
         )
     else:
         basis_table = arguments[slots["basis_table"]]
@@ -109,12 +152,12 @@ def test_operator_rejects_invalid_launch_inputs(channels: int) -> None:
         reject(
             "basis_table",
             basis_table[:, 6:].contiguous(),
-            "invalid low-rank radial table shape",
+            "basis_table must have shape",
         )
         reject(
             "basis_matrix",
             basis_matrix[1:].contiguous(),
-            "the low-rank expansion must have shape",
+            "basis_matrix must have shape",
         )
         reject(
             "basis_table", basis_table[:0], "a low-rank expansion requires its table"
@@ -123,23 +166,45 @@ def test_operator_rejects_invalid_launch_inputs(channels: int) -> None:
 
 
 @_GPU
+def test_fused_inputs_validate_block_alignment_and_bias_width() -> None:
+    """Contiguous block records need aligned loads and one bias per element."""
+    from deepmd.execution.kernels.dpa4c.canonical import (
+        dpa4c_canonical_compress_energy_force,
+    )
+
+    descriptor = _build_descriptor(32, n_blocks=2)
+    descriptor._set_compression(build_compression_artifacts(descriptor))
+    _, graph, atype = _canonical_cluster(descriptor)
+    fitting = _energy_fitting(descriptor)
+    bias = fitting.bias_atom_e[:, 0]
+    with pytest.raises(RuntimeError, match="one bias per type"):
+        dpa4c_canonical_compress_energy_force(
+            descriptor, fitting, graph, atype, bias[:1]
+        )
+    descriptor.compress_blocks = _misaligned(descriptor.compress_blocks)
+    with pytest.raises(RuntimeError, match="blocks must be 16-byte aligned"):
+        dpa4c_canonical_compress_energy_force(descriptor, fitting, graph, atype, bias)
+
+
+@_GPU
 def test_operator_rejects_unsupported_mode_rank() -> None:
     """An unsupported mode rank would overflow the shared mode cache."""
     descriptor = _build_descriptor(8, radial_modes=2)
     graph, atype = _build_graph(descriptor, canonical=False)
     arguments = list(_arguments(descriptor, graph, atype))
-    table = arguments[5]
+    slots = _graph_slots()
+    table = arguments[slots["table"]]
     channels = descriptor.channels
     # Three modes keep the table and cache shapes mutually consistent while
     # leaving the rank outside the compiled set.
-    arguments[5] = torch.zeros(
+    arguments[slots["table"]] = torch.zeros(
         table.shape[0],
         6 * (channels + 3),
         dtype=torch.float32,
         device="cuda",
     )
-    arguments[9] = torch.zeros(
-        arguments[9].shape[0],
+    arguments[slots["pair_mixing"]] = torch.zeros(
+        arguments[slots["pair_mixing"]].shape[0],
         channels,
         3,
         dtype=torch.float32,
@@ -160,7 +225,8 @@ def test_generic_compression_restores_input_dtype(
     monkeypatch.setenv("DP_CUDA_INFER", "0")
     reference = descriptor.call_graph(graph64, atype).invariant
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    actual = descriptor.call_graph(graph64, atype).invariant
+    with _compressed_call():
+        actual = descriptor.call_graph(graph64, atype).invariant
     assert actual.dtype == graph64.edge_vec.dtype
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
 
@@ -177,9 +243,8 @@ class _ExportModule(torch.nn.Module):
 def test_torch_export(spin_mode: str | None) -> None:
     descriptor = _build_descriptor(32, spin_mode=spin_mode)
     graph, atype = _build_graph(descriptor, canonical=False)
-    arguments = _arguments(descriptor, graph, atype)
-    if spin_mode is not None:
-        arguments = _with_spin(arguments, torch.randn(atype.shape[0], 3, device="cuda"))
+    spin = None if spin_mode is None else _moments(len(atype), atype.device, seed=13)
+    arguments = _arguments(descriptor, graph, atype, spin=spin)
     module = _ExportModule().cuda().eval()
     exported = torch.export.export(
         module,
@@ -191,7 +256,7 @@ def test_torch_export(spin_mode: str | None) -> None:
     torch.testing.assert_close(actual, reference)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@_GPU
 def test_fused_energy_force_refuses_ineligible_fitting() -> None:
     """The fused path must refuse a network the operator cannot represent.
 
@@ -204,17 +269,10 @@ def test_fused_energy_force_refuses_ineligible_fitting() -> None:
     descriptor._set_compression(build_compression_artifacts(descriptor))
     fitting = _energy_fitting(descriptor, 64, resnet_dt=True)
     ownership = torch.ones(atype.shape[0], dtype=torch.bool, device="cuda")
-    with pytest.raises(ValueError, match="cannot reproduce this network"):
-        dpa4c_graph_compress_energy_force(
-            descriptor,
-            fitting,
-            graph,
-            atype,
-            ownership,
-            fitting.bias_atom_e[:, 0],
-            atype.shape[0],
-            True,
-        )
+    result = descriptor.fused_energy_force_graph(
+        fitting, graph, atype, ownership, lambda: fitting.bias_atom_e[:, 0], True
+    )
+    assert result is None
 
 
 @_GPU
@@ -240,7 +298,6 @@ def test_backward_operator_satisfies_its_schema(
 
     descriptor = _build_descriptor(32, spin_mode="orbit" if spin_conditioned else None)
     graph, atype = _build_graph(descriptor, canonical=True)
-    arguments = _arguments(descriptor, graph, atype)
     pair = (
         (
             torch.as_tensor(
@@ -252,18 +309,13 @@ def test_backward_operator_satisfies_its_schema(
         if bridged
         else (graph.edge_vec.new_empty(0),) * 2
     )
-    if spin_conditioned:
-        arguments = _with_spin(
-            arguments,
-            torch.randn(atype.shape[0], 3, dtype=torch.float32, device="cuda"),
-        )
-    output, state = torch.ops.deepmd.dpa4c_graph_compress(
-        graph.edge_vec,
-        *arguments,
-    )
+    spin = _moments(len(atype), atype.device, seed=13) if spin_conditioned else None
+    arguments = _arguments(descriptor, graph, atype, spin=spin)
+    edge = graph.edge_vec.double() if spin_conditioned else graph.edge_vec
+    output, state = torch.ops.deepmd.dpa4c_graph_compress(edge, *arguments)
     torch.library.opcheck(
         torch.ops.deepmd.dpa4c_graph_compress_backward.default,
-        (torch.ones_like(output), state, graph.edge_vec, *arguments, *pair),
+        (torch.ones_like(output), state, edge, *arguments, *pair),
     )
 
 
@@ -277,6 +329,7 @@ def test_selective_compilation_preset_union_and_fallback() -> None:
     ``DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON`` when compiled without extended shapes.
     """
     from deepmd.config.presets import (
+        MODEL_PRESETS,
         expand_model_preset,
     )
     from deepmd.execution.bindings.factory import (
@@ -287,18 +340,28 @@ def test_selective_compilation_preset_union_and_fallback() -> None:
         resolve_canonical_lower,
     )
 
-    preset_cases: list[tuple[str, bool]] = [
+    from .....cases.models.dpa4c import (
+        _compressed_config,
+    )
+
+    shapes = {
+        (definition["channels"], definition["lmax"], definition.get("n_blocks", 1))
+        for config in MODEL_PRESETS.values()
+        if (definition := config["descriptor"])["type"] == "dpa4c"
+    }
+    assert shapes
+    shape_fn = torch.ops.deepmd.dpa4c_shape_compiled
+    for channels, lmax, blocks in shapes:
+        for mode in range(5):
+            assert bool(shape_fn(channels, lmax, blocks > 1, mode)) is (mode < 3)
+
+    # Cover each generation of radial, density and readout settings.
+    for preset, with_spin in (
         ("dpa4c-nano-v20260901", False),
-        ("dpa4c-mini-v20260901", True),
-        ("dpa4c-neo-v20260901", False),
-        ("dpa4c-air-v20260901", True),
-        ("dpa4c-plus-v20260901", False),
-        ("dpa4c-mini-duo-v20260911", False),
         ("dpa4c-neo-duo-v20260911", True),
         ("dpa4c-air-duo-v20261111", False),
         ("dpa4c-plus-duo-v20261111", True),
-    ]
-    for preset, with_spin in preset_cases:
+    ):
         raw: dict[str, Any] = {
             "preset": preset,
             "type_map": ["Fe", "O"],
@@ -312,60 +375,22 @@ def test_selective_compilation_preset_union_and_fallback() -> None:
         assert mega_eligible(desc), (preset, with_spin)
         assert cuda_shape_available(desc), (preset, with_spin)
 
-    shape_fn = torch.ops.deepmd.dpa4c_shape_compiled
-    for channels, lmax in ((8, 2), (32, 2), (64, 2), (64, 3), (128, 3)):
-        for spin_mode in range(5):
-            assert bool(shape_fn(channels, lmax, False, spin_mode)) is (spin_mode < 3)
-        if channels >= 32:
-            for spin_mode in (0, 1):
-                assert shape_fn(channels, lmax, True, spin_mode)
-
     extended_enabled = torch.ops.deepmd.dpa4c_all_shapes_available()
     assert all_shapes_available() is extended_enabled
     assert bool(shape_fn(16, 4, False, 0)) is extended_enabled
     assert bool(shape_fn(16, 4, True, 0)) is extended_enabled
     assert bool(shape_fn(8, 2, True, 0)) is extended_enabled
-    custom_single = DescrptDPA4C(
-        rcut=3.0,
-        ntypes=2,
-        channels=16,
-        lmax=4,
-        n_radial=8,
-        precision="float32",
-        seed=7,
-        type_map=["O", "H"],
-    )
+    custom = _compressed_config(16)
+    custom["type_map"] = ["O", "H"]
+    custom["descriptor"].update(lmax=4, rcut=3.0, seed=7)
+    custom["fitting_net"]["seed"] = 7
+    custom_single = get_model(custom).cpu().eval().atomic_model.descriptor
     assert mega_eligible(custom_single)
     assert cuda_shape_available(custom_single) is extended_enabled
     assert graph_operator_eligible(custom_single) is extended_enabled
 
-    custom_duo = (
-        get_model(
-            {
-                "type_map": ["O", "H"],
-                "descriptor": {
-                    "type": "dpa4c",
-                    "rcut": [3.0, 2.5],
-                    "n_blocks": 2,
-                    "channels": 16,
-                    "lmax": 4,
-                    "n_radial": 8,
-                    "precision": "float32",
-                    "seed": 7,
-                },
-                "fitting_net": {
-                    "type": "ener",
-                    "neuron": [32, 32],
-                    "activation_function": "silu",
-                    "resnet_dt": False,
-                    "precision": "float32",
-                    "seed": 7,
-                },
-            }
-        )
-        .to("cpu")
-        .eval()
-    )
+    custom["descriptor"].update(n_blocks=2, rcut=[3.0, 2.5])
+    custom_duo = get_model(custom).cpu().eval()
     route = resolve_canonical_lower(custom_duo, as_compressed=True)
     if extended_enabled:
         assert route.status is CanonicalStatus.SELECTED, route

@@ -25,13 +25,20 @@ if(NOT TARGET GTest::gtest_main)
 endif()
 
 function(deepmd_add_native_test target)
-  cmake_parse_arguments(PARSE_ARGV 1 test "" "" "DEFAULTS")
-  if(test_UNPARSED_ARGUMENTS)
-    set(test_sources ${test_UNPARSED_ARGUMENTS})
-  else()
-    file(GLOB_RECURSE test_sources CONFIGURE_DEPENDS test_*.cc)
+  cmake_parse_arguments(PARSE_ARGV 1 test "DIRECTORY" "" "DEFAULTS;SOURCES")
+  if(test_UNPARSED_ARGUMENTS
+     OR test_KEYWORDS_MISSING_VALUES
+     OR (test_DIRECTORY AND test_SOURCES))
+    message(
+      FATAL_ERROR "${target} expects DIRECTORY or SOURCES with a file list")
   endif()
-  add_executable(${target} ${test_sources})
+  if(test_DIRECTORY)
+    file(GLOB_RECURSE test_SOURCES CONFIGURE_DEPENDS test_*.cc)
+  endif()
+  if(NOT test_SOURCES)
+    message(FATAL_ERROR "No test sources selected for ${target}")
+  endif()
+  add_executable(${target} ${test_SOURCES})
   target_include_directories(${target}
                              PRIVATE "${PROJECT_SOURCE_DIR}/tests/cpp/support")
   deepmd_target_defaults(${target} ${test_DEFAULTS})
@@ -58,17 +65,26 @@ function(deepmd_add_native_test target)
 endfunction()
 
 function(deepmd_add_api_test target)
-  cmake_parse_arguments(PARSE_ARGV 1 test "" "" "SHARED_SOURCES")
+  cmake_parse_arguments(PARSE_ARGV 1 test "" "" "HEADERS;SHARED_SOURCES")
+  if(test_UNPARSED_ARGUMENTS OR test_KEYWORDS_MISSING_VALUES)
+    message(
+      FATAL_ERROR "${target} expects named HEADERS and SHARED_SOURCES lists")
+  endif()
   if(TARGET deepmd_runtime)
     # The tests instantiate graph assembly and communicator helpers inline.
-    deepmd_add_native_test(${target} DEFAULTS OPENMP MPI)
+    deepmd_add_native_test(${target} DIRECTORY DEFAULTS OPENMP MPI)
   else()
-    deepmd_add_native_test(${target} ${test_SHARED_SOURCES})
+    if(NOT test_SHARED_SOURCES)
+      message(
+        FATAL_ERROR
+          "${target} requires SHARED_SOURCES without the model runtime")
+    endif()
+    deepmd_add_native_test(${target} SOURCES ${test_SHARED_SOURCES})
   endif()
   target_compile_features(${target} PRIVATE cxx_std_17)
   target_link_libraries(${target} PRIVATE ${LIB_DEEPMD_CC})
   target_precompile_headers(${target} PRIVATE [["test_utils.h"]]
-                            ${test_UNPARSED_ARGUMENTS})
+                            ${test_HEADERS})
 
   if(TARGET deepmd_runtime)
     add_dependencies(${target} deepmd_runtime deepmd_op_pt)

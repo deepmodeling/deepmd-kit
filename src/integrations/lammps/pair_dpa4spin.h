@@ -8,7 +8,7 @@ PairStyle(dpa4spin,PairDPA4Spin);
 #ifndef LMP_PAIR_DPA4SPIN_H
 #define LMP_PAIR_DPA4SPIN_H
 
-#include "model_frame.h"
+#include "pair_model_host.h"
 
 namespace LAMMPS_NS {
 

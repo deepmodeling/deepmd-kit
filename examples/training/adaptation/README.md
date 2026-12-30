@@ -7,34 +7,47 @@ is required.
 
 ## Train a source model
 
-```sh
+<!-- adapt-train -->
+
+```bash
 dp train training/adaptation/input.json -o adapt-source.out.json
 ```
 
-The two training steps use `sys_0000` and `sys_0001` under `datasets/qm9/gap/train`
-and write `adapt-source-2.pt`. The DPA4C Nano model uses zero output biases so
-the network learns a signal even when an element-wise fit could reproduce
-both labels exactly. For research, provide a trained
-checkpoint that covers the symbols in `type_map.raw`. For a multi-task
-checkpoint, select a source task with `--model-branch`.
+<!-- /adapt-train -->
+
+The source model samples one molecule per step from `sys_0000` and
+`sys_0001` under `datasets/qm9/gap/train`. After two steps it writes
+`adapt-source-2.pt`. The DPA4C Nano model uses zero output biases so the
+network learns a signal even when an element-wise fit could reproduce
+both labels exactly. For research, provide a trained checkpoint that
+covers the symbols in `type_map.raw`. For a multi-task checkpoint,
+select a source task with `--model-branch`.
 
 ## Fit a random forest
 
-```sh
+<!-- adapt-fit -->
+
+```bash
 dpa-adapt fit --pretrained adapt-source-2.pt --predictor rf \
     --train-data 'datasets/qm9/gap/train/sys_000[23]' --target-key gap --output adapt-gap.pth
-dpaad predict --model adapt-gap.pth --data 'datasets/qm9/gap/test/*' --output adapt-gaps.npy
-dpaad evaluate --model adapt-gap.pth --data 'datasets/qm9/gap/test/*'
+dpa-adapt predict --model adapt-gap.pth --data 'datasets/qm9/gap/test/*' --output adapt-gaps.npy
+dpa-adapt evaluate --model adapt-gap.pth --data 'datasets/qm9/gap/test/*'
 ```
 
-The regressor uses the mean descriptor of each molecule. Keep the source
-checkpoint available when reloading `adapt-gap.pth`. The prediction array has
-shape `(3, 1)` in sorted test directory order. The command reports MAE and
-RMSE in eV and dimensionless R² for those same three molecules.
+<!-- /adapt-fit -->
+
+The regressor uses the mean descriptor of each molecule. The bundle
+`adapt-gap.pth` stores the path `adapt-source-2.pt`. Run `predict` and
+`evaluate` from the directory containing that unchanged checkpoint, or
+pass an absolute checkpoint path to `fit`.
+
+The prediction array has shape `(3, 1)` in sorted test directory order.
+The evaluation reports MAE and RMSE in eV and dimensionless R² for those
+same three molecules.
 
 ## Compare a neural property head
 
-```sh
+```bash
 dpa-adapt fit --strategy frozen_head --pretrained adapt-source-2.pt \
     --train-data 'datasets/qm9/gap/train/sys_000[23]' --valid-data datasets/qm9/gap/train/sys_0004 \
     --target-key gap --batch-size 1 --max-steps 2 --output-dir adapt-head
@@ -46,7 +59,8 @@ Both fits use the same two adaptation molecules. The neural model uses a
 separate validation molecule. Use a new output directory when changing the
 training inputs because a completed run is reused.
 
-`check.py` verifies the prediction order, recomputes the forest errors from
-the stored labels and compares the source and frozen descriptors. With
-only three test molecules the scores illustrate the calculation and cannot
-establish predictive accuracy.
+`check.py` verifies the saved prediction order by predicting one molecule
+at a time. It recomputes the forest MAE and RMSE from the stored labels
+and compares each molecule's mean atomic descriptor before and after
+fitting the head. Three test molecules suffice to check the calculation.
+Use a larger independent set to measure predictive accuracy.

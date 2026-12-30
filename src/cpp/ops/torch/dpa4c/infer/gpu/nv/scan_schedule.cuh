@@ -6,9 +6,10 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
-#include <utility>
+#include <tuple>
 
-#include "block_launch.h"
+#include "dispatch/gpu/nv/device_profile.h"
+#include "layout.h"
 
 namespace deepmd_dpa4c {
 
@@ -47,31 +48,30 @@ class DeviceMemo {
   std::map<int, long> values_;
 };
 
-/// Multiprocessors of `device`.
-inline long multiprocessor_count(int device) {
-  int multiprocessors = 0;
-  check_query(cudaDeviceGetAttribute(&multiprocessors,
-                                     cudaDevAttrMultiProcessorCount, device),
-              "the multiprocessor count");
-  return multiprocessors;
+inline int multiprocessor_count() {
+  const auto& raw = deepmd::current_device_caps().raw;
+  check_query(raw.sm_count_status, "the multiprocessor count");
+  return raw.sm_count;
 }
 
+constexpr int kMaxSplit = 8;
+
 /// Warps that share one destination row: the largest power of two
-/// through `MaxSplit` whose warps fit in one wave of the warps that
+/// through `kMaxSplit` whose warps fit in one wave of the warps that
 /// `Kernel`, the scan of blocks of `Rows` independent rows that serves
 /// the system otherwise, keeps resident across the current device.
-template <auto Kernel, int Rows, int MaxSplit = 8>
+template <auto Kernel, int Rows>
 int row_split(long node_count) {
   static DeviceMemo capacities;
-  const long capacity = capacities.get([](int device) {
+  const long capacity = capacities.get([](int) {
     int resident = 0;
     check_query(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                     &resident, Kernel, Rows * kWarpSize, 0),
                 "the occupancy query of an edge scan");
-    return multiprocessor_count(device) * resident * Rows;
+    return multiprocessor_count() * resident * Rows;
   });
   int split = 1;
-  while (split < MaxSplit && node_count * split * 2 <= capacity) {
+  while (split < kMaxSplit && node_count * split * 2 <= capacity) {
     split *= 2;
   }
   return split;
@@ -86,10 +86,7 @@ bool fills_coscheduled(long node_count) {
   if constexpr (Warps == 1) {
     return false;
   } else {
-    static DeviceMemo capacities;
-    const long capacity = capacities.get(
-        [](int device) { return 2L * multiprocessor_count(device) * Warps; });
-    return node_count >= capacity;
+    return node_count >= 2L * multiprocessor_count() * Warps;
   }
 }
 
@@ -102,31 +99,28 @@ struct ScanResidency {
   size_t local_bytes = 0;
 };
 
-/// Raise the dynamic shared memory of ``kernel`` to ``bytes`` once per kernel
-/// and device, and return the residency of its blocks on the device, none
-/// where a block of the kernel cannot hold that much shared memory.
-template <bool PreferShared = false, typename Kernel>
+/// Cache each launch configuration independently. A scan that exceeds the
+/// device's shared memory limit has zero residency. Other query errors fail
+/// the launch, and the default cache carveout remains unchanged.
+template <typename Kernel>
 inline ScanResidency scan_residency(Kernel kernel, int threads, size_t bytes) {
   static std::mutex mutex;
-  // Keyed by the address of the kernel as an integer, which orders totally.
-  static std::map<std::pair<std::uintptr_t, int>, ScanResidency> residencies;
+  using Key = std::tuple<std::uintptr_t, int, int, size_t>;
+  static std::map<Key, ScanResidency> residencies;
   int device = 0;
   check_query(cudaGetDevice(&device), "the device query");
-  const std::pair<std::uintptr_t, int> key{
-      reinterpret_cast<std::uintptr_t>(kernel), device};
+  const Key key{reinterpret_cast<std::uintptr_t>(kernel), device, threads,
+                bytes};
   const std::lock_guard<std::mutex> lock(mutex);
   const auto known = residencies.find(key);
   if (known != residencies.end()) {
     return known->second;
   }
   ScanResidency residency;
-  check_query(cudaDeviceGetAttribute(&residency.multiprocessors,
-                                     cudaDevAttrMultiProcessorCount, device),
-              "the multiprocessor count");
-  int limit = 0;
-  check_query(cudaDeviceGetAttribute(
-                  &limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device),
-              "the shared memory limit of a block");
+  residency.multiprocessors = multiprocessor_count();
+  const auto& raw = deepmd::current_device_caps().raw;
+  check_query(raw.smem_optin_status, "the shared memory limit of a block");
+  const int limit = raw.smem_optin;
   cudaFuncAttributes attributes;
   check_query(cudaFuncGetAttributes(&attributes, kernel),
               "the attribute query of a further-block scan");
@@ -134,15 +128,11 @@ inline ScanResidency scan_residency(Kernel kernel, int threads, size_t bytes) {
   residency.local_bytes = attributes.localSizeBytes;
   // The static and the dynamic shared memory of a block share its limit.
   if (attributes.sharedSizeBytes + bytes <= static_cast<size_t>(limit)) {
-    check_query(cudaFuncSetAttribute(
-                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                    static_cast<int>(bytes)),
-                "the shared memory of a further-block scan");
-    if constexpr (PreferShared) {
+    if (bytes > static_cast<size_t>(attributes.maxDynamicSharedSizeBytes)) {
       check_query(cudaFuncSetAttribute(
-                      kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                      cudaSharedmemCarveoutMaxShared),
-                  "the shared memory carveout of a further-block scan");
+                      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                      static_cast<int>(bytes)),
+                  "the shared memory of a further-block scan");
     }
     check_query(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                     &residency.per_multiprocessor, kernel, threads, bytes),
@@ -150,6 +140,52 @@ inline ScanResidency scan_residency(Kernel kernel, int threads, size_t bytes) {
   }
   residencies.emplace(key, residency);
   return residency;
+}
+
+/// Candidate row counts are powers of two, smallest first.
+constexpr int kBlockRowCounts = 3;
+__host__ __device__ constexpr int rows_per_block(int choice) {
+  return 1 << choice;
+}
+constexpr int kBlockRows = rows_per_block(kBlockRowCounts - 1);
+
+/// The time of the waves of the blocks of an edge scan over the rows of the
+/// whole system for one, two, ..., kBlockRows rows per block, in a unit of
+/// the scan (scan_waves).
+struct ScanWaves {
+  long time[kBlockRowCounts] = {};
+};
+
+/// The destination rows per block that minimize the time of an edge scan of
+/// panels of ``Edges`` entries over ``nodes`` rows of ``entries`` entries in
+/// all, among the counts 1, 2, ..., kBlockRows of at least ``least``, the
+/// fewest on a tie. ``waves`` holds the time of the waves of every count
+/// (scan_waves). A block of ``r`` rows of ``d`` entries on average scans
+/// ``r d / Edges`` panels and, on average, half a panel more: the part of its
+/// last panel that its rows leave empty. The time is evaluated in integers, so
+/// that the host and the device choose alike. A larger count takes no more
+/// waves, of more panels each, so it wins only at smaller degrees: the choice
+/// never takes fewer rows for fewer entries.
+template <int Edges>
+__host__ __device__ inline int scan_block_rows(const ScanWaves& waves,
+                                               long nodes,
+                                               long entries,
+                                               int least) {
+  int fastest_rows = least;
+  long fastest = -1;
+  for (int choice = 0; choice < kBlockRowCounts; ++choice) {
+    const int rows = rows_per_block(choice);
+    if (rows < least) {
+      continue;
+    }
+    // The panels of a block in units of 1 / (2 Edges nodes).
+    const long time = waves.time[choice] * (2 * rows * entries + Edges * nodes);
+    if (fastest < 0 || time < fastest) {
+      fastest = time;
+      fastest_rows = rows;
+    }
+  }
+  return fastest_rows;
 }
 
 /// Tenths of the time of a full wave of an edge scan that a last wave of one
@@ -176,8 +212,8 @@ inline ScanWaves scan_waves(long nodes, const ScanResidency& residency) {
   const long resident = per_multiprocessor * multiprocessors;
   const long steps = per_multiprocessor > 1 ? per_multiprocessor - 1 : 1;
   ScanWaves waves;
-  for (int choice = 0, rows = 1; choice < kBlockRowCounts;
-       ++choice, rows *= 2) {
+  for (int choice = 0; choice < kBlockRowCounts; ++choice) {
+    const int rows = rows_per_block(choice);
     const long blocks = (nodes + rows - 1) / rows;
     const long rest = blocks % resident;
     long time = 10 * steps * (blocks / resident);

@@ -2,6 +2,9 @@
 """Run two independent DeepMD LAMMPS instances on MPI subcommunicators."""
 
 import argparse
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 from lammps import (
@@ -11,11 +14,15 @@ from mpi4py import (
     MPI,
 )
 
+from ..pair import (
+    atomic_lammps_commands,
+)
+
 
 def main() -> None:
     """Load a different model in each two-rank LAMMPS communicator."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("data_file")
+    parser.add_argument("data_file", type=Path)
     parser.add_argument("model_a")
     parser.add_argument("model_b")
     parser.add_argument("output_a")
@@ -31,39 +38,23 @@ def main() -> None:
     model = args.model_a if color == 0 else args.model_b
     output = args.output_a if color == 0 else args.output_b
 
-    lmp = lammps(comm=comm, cmdargs=["-log", "none"])
-    lmp.commands_list(
-        [
-            "processors 1 2 1",
-            "units metal",
-            "atom_style atomic",
-            "neighbor 2.0 bin",
-            "neigh_modify every 10 delay 0 check no",
-            f"read_data {args.data_file}",
-            "mass 1 16",
-            "mass 2 2",
-            "timestep 0.0005",
-            "fix 1 all nve",
-            f"pair_style deepmd {model}",
-            "pair_coeff * *",
-            "run 0",
-        ]
-    )
-
-    # LAMMPS gather is collective on the instance communicator.  Sorting by
-    # atom id makes each subcommunicator's output directly comparable with the
-    # independent single-instance force arrays.
-    forces_global = lmp.gather_atoms("f", 1, 3)
-    ids_global = lmp.gather_atoms("id", 0, 1)
-    if comm.Get_rank() == 0:
-        natoms = lmp.get_natoms()
-        forces = np.array(forces_global, dtype=np.float64).reshape(natoms, 3)
-        ids = np.array(ids_global, dtype=np.int64).reshape(natoms)
-        np.savetxt(output, forces[np.argsort(ids)])
-
-    # Destroy LAMMPS before freeing the communicator it was constructed with.
-    lmp.close()
-    comm.Free()
+    try:
+        with lammps(comm=comm, cmdargs=["-log", "none"]) as lmp:
+            lmp.commands_list(
+                [
+                    "processors 1 2 1",
+                    *atomic_lammps_commands(args.data_file),
+                    f"pair_style deepmd {model}",
+                    "pair_coeff * *",
+                    "run 0",
+                ]
+            )
+            # Every rank participates in this ID-ordered collective.
+            forces = np.array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3)
+            if comm.Get_rank() == 0:
+                np.savetxt(output, forces)
+    finally:
+        comm.Free()
     parent.Barrier()
     MPI.Finalize()
 

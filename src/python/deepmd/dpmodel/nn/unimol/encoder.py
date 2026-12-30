@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Uni-Mol v1 transformer encoder, ported to the array-API dpmodel layer.
+"""Uni-Mol v1 transformer encoder for the Python Array API.
 
 The maths follows Uni-Mol (https://github.com/deepmodeling/Uni-Mol) at commit
 90f52c4 and the Uni-Core modules it builds on
@@ -12,29 +12,29 @@ The maths follows Uni-Mol (https://github.com/deepmodeling/Uni-Mol) at commit
 Parts of Uni-Core derive in turn from fairseq (Copyright (c) Facebook, Inc. and
 its affiliates, MIT licensed).
 
-Ported files and the classes taken from them:
+The components follow these source modules.
 
-======================================== ==========================================
-upstream                                 classes
-======================================== ==========================================
-unicore/modules/multihead_attention.py   :class:`SelfMultiheadAttention`
-unicore/modules/transformer_encoder_layer.py :class:`TransformerEncoderLayer`
-unimol/models/transformer_encoder_with_pair.py :class:`TransformerEncoderWithPair`
-unimol/models/unimol.py                  :class:`GaussianLayer`, :class:`NonLinearHead`
-======================================== ==========================================
+- ``unicore/modules/multihead_attention.py`` for :class:`SelfMultiheadAttention`
+- ``unicore/modules/transformer_encoder_layer.py`` for :class:`TransformerEncoderLayer`
+- ``unimol/models/transformer_encoder_with_pair.py`` for
+  :class:`TransformerEncoderWithPair`
+- ``unimol/models/unimol.py`` for :class:`GaussianLayer` and :class:`NonLinearHead`
 
-The port keeps upstream's exact order of operations, so that a checkpoint
-converted from Uni-Mol reproduces upstream outputs to floating-point rounding.
-Two upstream quirks are reproduced deliberately and are marked in the code: the
-truncated ``pi`` in the Gaussian basis, and the fp32 cast inside the norm
-regularisers.
+The Gaussian basis uses a truncated value of pi and the norm regularizers
+use float32 arithmetic to reproduce the released checkpoints.
 """
+
+from typing import (
+    ClassVar,
+    Self,
+)
 
 import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
+    xp_softmax,
 )
 from deepmd.dpmodel.binding import (
     layers,
@@ -44,21 +44,7 @@ from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 
-# Uni-Mol's Gaussian basis uses a truncated pi (unimol/models/unimol.py:393-397).
-# Keeping it is required for bitwise agreement with the released weights.
 UNIMOL_PI = 3.14159
-
-
-def softmax(x, axis: int = -1):  # noqa: ANN001, ANN201
-    """Numerically stable softmax over ``axis``.
-
-    Rows that are entirely ``-inf`` would produce NaN, as they do upstream.
-    Uni-Mol never builds such a row: the BOS column is never masked.
-    """
-    xp = array_api_compat.array_namespace(x)
-    x_max = xp.max(x, axis=axis, keepdims=True)
-    e = xp.exp(x - x_max)
-    return e / xp.sum(e, axis=axis, keepdims=True)
 
 
 def _inference_dropout(x: Array, p: float, training: bool) -> Array:
@@ -68,13 +54,8 @@ def _inference_dropout(x: Array, p: float, training: bool) -> Array:
     return x
 
 
-def norm_loss(x, eps: float = 1e-10, tolerance: float = 1.0):  # noqa: ANN001, ANN201
-    """Hinge on the deviation of the row norm from ``sqrt(dim)``.
-
-    Mirrors ``norm_loss`` in unimol/models/transformer_encoder_with_pair.py:101.
-    Upstream evaluates this in fp32 because it pretrains a pure-fp16 model; the
-    cast is reproduced so that the value matches upstream exactly.
-    """
+def norm_loss(x: Array, eps: float = 1e-10, tolerance: float = 1.0) -> Array:
+    """Apply a float32 hinge penalty to the norm's deviation from sqrt(dim)."""
     xp = array_api_compat.array_namespace(x)
     x = xp.astype(x, xp.float32)
     max_norm = x.shape[-1] ** 0.5
@@ -83,11 +64,12 @@ def norm_loss(x, eps: float = 1e-10, tolerance: float = 1.0):  # noqa: ANN001, A
     return xp.where(error > 0, error, xp.zeros_like(error))
 
 
-def masked_mean(mask, value, axis=-1, eps: float = 1e-10):  # noqa: ANN001, ANN201
-    """Mean of ``value`` over ``mask``, then mean over what is left.
+def masked_mean(
+    mask: Array, value: Array, axis: int | tuple[int, ...] = -1, eps: float = 1e-10
+) -> Array:
+    """Average within each frame and then over the batch.
 
-    Mirrors ``masked_mean`` in transformer_encoder_with_pair.py:108. The ``eps``
-    in the denominator is what makes an all-padding row return 0 rather than NaN.
+    An all-padding frame contributes zero through the denominator offset.
     """
     xp = array_api_compat.array_namespace(value)
     mask = xp.astype(mask, value.dtype)
@@ -96,11 +78,37 @@ def masked_mean(mask, value, axis=-1, eps: float = 1e-10):  # noqa: ANN001, ANN2
     return xp.mean(num / den)
 
 
-class NonLinearHead(NativeOP):
-    """Two-layer head, ``linear1 -> activation -> linear2``.
+class _LayerGroup(NativeOP):
+    """Read and write named projections in checkpoint order.
 
-    Mirrors unimol/models/unimol.py:347.
+    The constructor supplies the scalar configuration in both paths. A
+    record supplies each child directly, including its own precision,
+    activation and training policy, independently of the parent defaults.
     """
+
+    _layer_names: ClassVar[tuple[str, ...]]
+
+    def _serialize_layers(self) -> dict[str, dict]:
+        return {name: getattr(self, name).serialize() for name in self._layer_names}
+
+    def _restore_layers(self, records: dict[str, dict], **layer_types: type) -> None:
+        """Load affine projections and any explicitly named non-affine layers."""
+        projection = layers(self).NativeLayer
+        for name in self._layer_names:
+            layer = layer_types.get(name, projection)
+            setattr(self, name, layer.deserialize(records[name]))
+
+    @classmethod
+    def deserialize(cls, data: dict) -> Self:
+        config = data.copy()
+        records = {name: config.pop(name) for name in cls._layer_names}
+        return cls(**config, _layer_records=records)
+
+
+class NonLinearHead(_LayerGroup):
+    """Two affine projections with an activation between them."""
+
+    _layer_names = ("linear1", "linear2")
 
     def __init__(
         self,
@@ -110,6 +118,8 @@ class NonLinearHead(NativeOP):
         hidden: int | None = None,
         precision: str = "float64",
         seed: int | list[int] | None = None,
+        *,
+        _layer_records: dict | None = None,
     ) -> None:
         hidden = hidden or input_dim
         self.input_dim = input_dim
@@ -117,6 +127,9 @@ class NonLinearHead(NativeOP):
         self.activation_function = activation_function
         self.hidden = hidden
         self.precision = precision
+        if _layer_records is not None:
+            self._restore_layers(_layer_records)
+            return
         self.linear1 = layers(self).NativeLayer(
             input_dim,
             hidden,
@@ -132,7 +145,7 @@ class NonLinearHead(NativeOP):
             seed=child_seed(seed, 1),
         )
 
-    def call(self, x):  # noqa: ANN001, ANN201
+    def call(self, x: Array) -> Array:
         return self.linear2(self.linear1(x))
 
     def serialize(self) -> dict:
@@ -142,27 +155,18 @@ class NonLinearHead(NativeOP):
             "hidden": self.hidden,
             "activation_function": self.activation_function,
             "precision": self.precision,
-            "linear1": self.linear1.serialize(),
-            "linear2": self.linear2.serialize(),
+            **self._serialize_layers(),
         }
 
-    @classmethod
-    def deserialize(cls, data: dict) -> "NonLinearHead":
-        data = data.copy()
-        linear1 = data.pop("linear1")
-        linear2 = data.pop("linear2")
-        obj = cls(**data)
-        obj.linear1 = layers(cls).NativeLayer.deserialize(linear1)
-        obj.linear2 = layers(cls).NativeLayer.deserialize(linear2)
-        return obj
 
+class GaussianLayer(_LayerGroup):
+    """Gaussian radial basis with an affine distance transform per pair type.
 
-class GaussianLayer(NativeOP):
-    """Gaussian radial basis with a per-edge-type affine on the distance.
-
-    Mirrors unimol/models/unimol.py:400. ``means`` and ``stds`` are shared by all
-    edge types; ``mul`` and ``bias`` hold one scalar per ordered element pair.
+    All pair types share the means and standard deviations. Each ordered
+    element pair has its own scalar multiplier and bias.
     """
+
+    _layer_names = ("means", "stds", "mul", "bias")
 
     def __init__(
         self,
@@ -171,14 +175,16 @@ class GaussianLayer(NativeOP):
         single_precision_basis: bool = True,
         precision: str = "float64",
         seed: int | list[int] | None = None,
+        *,
+        _layer_records: dict | None = None,
     ) -> None:
         self.k = k
         self.edge_types = edge_types
-        # Upstream evaluates the basis in fp32 because it pretrains an fp16
-        # model (unimol/models/unimol.py:418-420). Keeping that is what makes
-        # the released weights reproduce; set False to keep the working dtype.
         self.single_precision_basis = single_precision_basis
         self.precision = precision
+        if _layer_records is not None:
+            self._restore_layers(_layer_records)
+            return
         # Independent seeds keep tables with the same shape distinct.
         self.means = layers(self).NativeLayer(
             1, k, bias=False, precision=precision, seed=child_seed(seed, 0)
@@ -193,17 +199,17 @@ class GaussianLayer(NativeOP):
             edge_types, 1, bias=False, precision=precision, seed=child_seed(seed, 3)
         )
 
-    def call(self, dist, edge_type):  # noqa: ANN001, ANN201
+    def call(self, dist: Array, edge_type: Array) -> Array:
         """Expand ``dist`` (nf x nt x nt) into ``k`` Gaussians per atom pair."""
         xp = array_api_compat.array_namespace(dist)
         flat = xp.reshape(edge_type, (-1,))
-        # The tables are parameters: they already live on the right device, and
-        # re-wrapping them with asarray would cut them out of the gradient.
+        # Index both parameter tables directly to preserve their gradients.
         mul = xp.reshape(xp.take(self.mul.w, flat, axis=0), (*edge_type.shape, 1))
         bias = xp.reshape(xp.take(self.bias.w, flat, axis=0), (*edge_type.shape, 1))
         mul = xp.astype(mul, dist.dtype)
         bias = xp.astype(bias, dist.dtype)
         x = mul * dist[..., None] + bias
+        # Expand before casting so distance gradients accumulate in the input dtype.
         x = xp.repeat(x, self.k, axis=-1)
         work = xp.float32 if self.single_precision_basis else x.dtype
         x = xp.astype(x, work)
@@ -220,31 +226,20 @@ class GaussianLayer(NativeOP):
             "edge_types": self.edge_types,
             "single_precision_basis": self.single_precision_basis,
             "precision": self.precision,
-            "means": self.means.serialize(),
-            "stds": self.stds.serialize(),
-            "mul": self.mul.serialize(),
-            "bias": self.bias.serialize(),
+            **self._serialize_layers(),
         }
 
-    @classmethod
-    def deserialize(cls, data: dict) -> "GaussianLayer":
-        """Deserialize the basis."""
-        data = data.copy()
-        tables = {key: data.pop(key) for key in ("means", "stds", "mul", "bias")}
-        obj = cls(**data)
-        for key, value in tables.items():
-            setattr(obj, key, layers(cls).NativeLayer.deserialize(value))
-        return obj
 
-
-class SelfMultiheadAttention(NativeOP):
+class SelfMultiheadAttention(_LayerGroup):
     """Self-attention with a fused QKV projection and an additive pair bias.
 
-    Mirrors unicore/modules/multihead_attention.py:12. Only the ``return_attn``
-    path of upstream is kept, because Uni-Mol always takes it: the pre-softmax
-    logits are the pair representation that the next layer biases with.
+    The Uni-Mol encoder uses biased projections and divides queries by the
+    square root of the head dimension. Standalone layers can change the
+    projection biases and query scaling. Each projection stores its bias.
+    A missing query scale denotes the standard head-dimension scaling.
     """
 
+    _layer_names = ("in_proj", "out_proj")
     _apply_dropout = staticmethod(_inference_dropout)
 
     def __init__(
@@ -256,14 +251,20 @@ class SelfMultiheadAttention(NativeOP):
         scaling_factor: float = 1.0,
         precision: str = "float64",
         seed: int | list[int] | None = None,
+        *,
+        _layer_records: dict | None = None,
     ) -> None:
         assert embed_dim % num_heads == 0, "embed_dim must be divisible by num_heads"
         self.embed_dim = embed_dim
         self.num_heads = num_heads
         self.dropout = dropout
         self.head_dim = embed_dim // num_heads
-        self.scaling = (self.head_dim * scaling_factor) ** -0.5
+        self.scaling_factor = scaling_factor
+        self.scaling = (self.head_dim * self.scaling_factor) ** -0.5
         self.precision = precision
+        if _layer_records is not None:
+            self._restore_layers(_layer_records)
+            return
         self.in_proj = layers(self).NativeLayer(
             embed_dim,
             embed_dim * 3,
@@ -279,7 +280,9 @@ class SelfMultiheadAttention(NativeOP):
             seed=child_seed(seed, 1),
         )
 
-    def call(self, query, attn_bias, training: bool = False):  # noqa: ANN001, ANN201
+    def call(
+        self, query: Array, attn_bias: Array, training: bool = False
+    ) -> tuple[Array, Array]:
         """Return the attended values and the biased pre-softmax logits.
 
         Parameters
@@ -302,7 +305,7 @@ class SelfMultiheadAttention(NativeOP):
             qkv[..., i * self.embed_dim : (i + 1) * self.embed_dim] for i in range(3)
         )
 
-        def split_heads(t):  # noqa: ANN001, ANN202
+        def split_heads(t: Array) -> Array:
             t = xp.reshape(t, (nf, nt, self.num_heads, self.head_dim))
             t = xp.permute_dims(t, (0, 2, 1, 3))
             return xp.reshape(t, (nf * self.num_heads, nt, self.head_dim))
@@ -312,12 +315,10 @@ class SelfMultiheadAttention(NativeOP):
         v = split_heads(v)
 
         attn_weights = q @ xp.permute_dims(k, (0, 2, 1))
-        # Upstream adds the bias in place and returns the biased logits, which
-        # become the next layer's bias (multihead_attention.py:100-103).
+        # The biased logits become the next layer's pair bias. BOS remains
+        # visible to every query, so no softmax row is fully masked.
         attn_weights = attn_weights + attn_bias
-        attn = self._apply_dropout(
-            softmax(attn_weights, axis=-1), self.dropout, training
-        )
+        attn = self._apply_dropout(xp_softmax(attn_weights), self.dropout, training)
         o = attn @ v
         o = xp.reshape(o, (nf, self.num_heads, nt, self.head_dim))
         o = xp.permute_dims(o, (0, 2, 1, 3))
@@ -329,29 +330,26 @@ class SelfMultiheadAttention(NativeOP):
             "embed_dim": self.embed_dim,
             "num_heads": self.num_heads,
             "dropout": self.dropout,
+            **(
+                {"scaling_factor": self.scaling_factor}
+                if self.scaling_factor != 1
+                else {}
+            ),
             "precision": self.precision,
-            "in_proj": self.in_proj.serialize(),
-            "out_proj": self.out_proj.serialize(),
+            **self._serialize_layers(),
         }
 
-    @classmethod
-    def deserialize(cls, data: dict) -> "SelfMultiheadAttention":
-        data = data.copy()
-        in_proj = data.pop("in_proj")
-        out_proj = data.pop("out_proj")
-        obj = cls(**data)
-        obj.in_proj = layers(cls).NativeLayer.deserialize(in_proj)
-        obj.out_proj = layers(cls).NativeLayer.deserialize(out_proj)
-        return obj
 
+class TransformerEncoderLayer(_LayerGroup):
+    """Pre-layer-norm transformer block that also returns attention logits."""
 
-class TransformerEncoderLayer(NativeOP):
-    """Pre-layer-norm transformer block that also returns attention logits.
-
-    Mirrors unicore/modules/transformer_encoder_layer.py:15. Uni-Mol never sets
-    ``post_ln``, so only the pre-LN order is implemented.
-    """
-
+    _layer_names = (
+        "self_attn",
+        "self_attn_layer_norm",
+        "fc1",
+        "fc2",
+        "final_layer_norm",
+    )
     _apply_dropout = staticmethod(_inference_dropout)
     _attention_cls = SelfMultiheadAttention
 
@@ -366,6 +364,8 @@ class TransformerEncoderLayer(NativeOP):
         activation_function: str = "gelu_erf",
         precision: str = "float64",
         seed: int | list[int] | None = None,
+        *,
+        _layer_records: dict | None = None,
     ) -> None:
         self.embed_dim = embed_dim
         self.ffn_embed_dim = ffn_embed_dim
@@ -375,6 +375,14 @@ class TransformerEncoderLayer(NativeOP):
         self.activation_dropout = activation_dropout
         self.activation_function = activation_function
         self.precision = precision
+        if _layer_records is not None:
+            self._restore_layers(
+                _layer_records,
+                self_attn=self._attention_cls,
+                self_attn_layer_norm=layers(self).LayerNorm,
+                final_layer_norm=layers(self).LayerNorm,
+            )
+            return
         self.self_attn = self._attention_cls(
             embed_dim,
             attention_heads,
@@ -403,7 +411,9 @@ class TransformerEncoderLayer(NativeOP):
             embed_dim, precision=precision, seed=child_seed(seed, 4)
         )
 
-    def call(self, x, attn_bias, training: bool = False):  # noqa: ANN001, ANN201
+    def call(
+        self, x: Array, attn_bias: Array, training: bool = False
+    ) -> tuple[Array, Array]:
         residual = x
         x = self.self_attn_layer_norm(x)
         x, attn_weights = self.self_attn(x, attn_bias=attn_bias, training=training)
@@ -412,8 +422,7 @@ class TransformerEncoderLayer(NativeOP):
 
         residual = x
         x = self.final_layer_norm(x)
-        # fc1 carries the activation, so the activation dropout sits between
-        # the two linears, as upstream has it.
+        # The first projection includes the activation.
         x = self._apply_dropout(self.fc1(x), self.activation_dropout, training)
         x = self._apply_dropout(self.fc2(x), self.dropout, training)
         x = residual + x
@@ -429,46 +438,17 @@ class TransformerEncoderLayer(NativeOP):
             "activation_dropout": self.activation_dropout,
             "activation_function": self.activation_function,
             "precision": self.precision,
-            "self_attn": self.self_attn.serialize(),
-            "self_attn_layer_norm": self.self_attn_layer_norm.serialize(),
-            "fc1": self.fc1.serialize(),
-            "fc2": self.fc2.serialize(),
-            "final_layer_norm": self.final_layer_norm.serialize(),
+            **self._serialize_layers(),
         }
-
-    @classmethod
-    def deserialize(cls, data: dict) -> "TransformerEncoderLayer":
-        data = data.copy()
-        parts = {
-            key: data.pop(key)
-            for key in (
-                "self_attn",
-                "self_attn_layer_norm",
-                "fc1",
-                "fc2",
-                "final_layer_norm",
-            )
-        }
-        obj = cls(**data)
-        obj.self_attn = cls._attention_cls.deserialize(parts["self_attn"])
-        obj.self_attn_layer_norm = layers(cls).LayerNorm.deserialize(
-            parts["self_attn_layer_norm"]
-        )
-        obj.fc1 = layers(cls).NativeLayer.deserialize(parts["fc1"])
-        obj.fc2 = layers(cls).NativeLayer.deserialize(parts["fc2"])
-        obj.final_layer_norm = layers(cls).LayerNorm.deserialize(
-            parts["final_layer_norm"]
-        )
-        return obj
 
 
 class TransformerEncoderWithPair(NativeOP):
-    """Stack of pre-LN blocks that carries a pair representation.
+    """Stack of pre-layer-norm blocks with a running pair representation.
 
-    Mirrors unimol/models/transformer_encoder_with_pair.py:14. Each block's
-    pre-softmax logits become the next block's bias, so the pair representation
-    is the running sum of per-layer logits. Returns the node representation, the
-    final pair representation, the pair delta, and the two norm regularisers.
+    Each block's pre-softmax logits bias the next block. The pair update is
+    the difference between the accumulated logits and the initial pair bias.
+    Sequence length comes from the embeddings. The standalone record retains
+    ``max_seq_len`` as metadata for the descriptor's nominal cutoff.
     """
 
     _apply_dropout = staticmethod(_inference_dropout)
@@ -489,6 +469,8 @@ class TransformerEncoderWithPair(NativeOP):
         no_final_head_layer_norm: bool = False,
         precision: str = "float64",
         seed: int | list[int] | None = None,
+        *,
+        _layer_records: dict | None = None,
     ) -> None:
         self.encoder_layers = encoder_layers
         self.embed_dim = embed_dim
@@ -502,6 +484,19 @@ class TransformerEncoderWithPair(NativeOP):
         self.activation_function = activation_function
         self.no_final_head_layer_norm = no_final_head_layer_norm
         self.precision = precision
+        if _layer_records is not None:
+            norm = layers(self).LayerNorm
+            self.emb_layer_norm = norm.deserialize(_layer_records["emb_layer_norm"])
+            self.final_layer_norm = norm.deserialize(_layer_records["final_layer_norm"])
+            head_norm = _layer_records["final_head_layer_norm"]
+            self.final_head_layer_norm = (
+                None if head_norm is None else norm.deserialize(head_norm)
+            )
+            blocks = _layer_records["layers"]
+            self.layers = module_list(
+                self, [self._block_cls.deserialize(block) for block in blocks]
+            )
+            return
         self.emb_layer_norm = layers(self).LayerNorm(
             embed_dim, precision=precision, seed=child_seed(seed, 0)
         )
@@ -525,8 +520,7 @@ class TransformerEncoderWithPair(NativeOP):
                 activation_dropout=activation_dropout,
                 activation_function=activation_function,
                 precision=precision,
-                # Each block draws its own numbers; sharing one seed would make
-                # every layer start bitwise identical.
+                # Independent seeds distinguish equally shaped blocks.
                 seed=child_seed(seed, 3 + index),
             )
             for index in range(encoder_layers)
@@ -548,7 +542,9 @@ class TransformerEncoderWithPair(NativeOP):
                 options.add("activation_dropout")
         return options
 
-    def call(self, emb, attn_mask, padding_mask, training: bool = False):  # noqa: ANN001, ANN201
+    def call(
+        self, emb: Array, attn_mask: Array, padding_mask: Array, training: bool = False
+    ) -> tuple[Array, Array, Array, Array, Array]:
         """Run the stack.
 
         Parameters
@@ -571,11 +567,7 @@ class TransformerEncoderWithPair(NativeOP):
         pad = xp.astype(padding_mask, x.dtype)
         x = x * (1 - pad[..., None])
 
-        # Upstream merges padding into the bias as -inf on padded key columns,
-        # so the attention itself never sees a key_padding_mask. It does this
-        # in place, which aliases the saved input bias; the delta below is
-        # therefore taken against the already-filled bias, and the resulting
-        # NaN on padded pairs is overwritten with 0 right after.
+        # Padded keys receive zero attention probability in every block.
         neg_inf = xp.asarray(float("-inf"), dtype=attn_mask.dtype)
         key_pad = xp.astype(padding_mask, xp.bool)[:, None, None, :]
         attn_mask = xp.reshape(attn_mask, (nf, -1, nt, nt))
@@ -591,9 +583,8 @@ class TransformerEncoderWithPair(NativeOP):
 
         x = self.final_layer_norm(x)
 
-        # Padded pairs are dropped from the delta anyway. Upstream reaches that
-        # by computing -inf minus -inf, getting NaN, and overwriting it with 0;
-        # zeroing both operands first gives the same values without the NaN.
+        # The pair update uses the masked input bias. Zero padded keys in
+        # both operands before subtraction to avoid -inf - (-inf).
         out_pair = xp.reshape(attn_mask, (nf, -1, nt, nt))
         zero = xp.zeros_like(out_pair)
         delta_pair_repr = xp.where(key_pad, zero, out_pair) - xp.where(
@@ -636,18 +627,12 @@ class TransformerEncoderWithPair(NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict) -> "TransformerEncoderWithPair":
-        data = data.copy()
-        emb_ln = data.pop("emb_layer_norm")
-        final_ln = data.pop("final_layer_norm")
-        head_ln = data.pop("final_head_layer_norm")
-        blocks = data.pop("layers")
-        obj = cls(**data)
-        obj.emb_layer_norm = layers(cls).LayerNorm.deserialize(emb_ln)
-        obj.final_layer_norm = layers(cls).LayerNorm.deserialize(final_ln)
-        obj.final_head_layer_norm = (
-            None if head_ln is None else layers(cls).LayerNorm.deserialize(head_ln)
+        config = data.copy()
+        names = (
+            "emb_layer_norm",
+            "final_layer_norm",
+            "final_head_layer_norm",
+            "layers",
         )
-        obj.layers = module_list(
-            obj, [cls._block_cls.deserialize(block) for block in blocks]
-        )
-        return obj
+        records = {name: config.pop(name) for name in names}
+        return cls(**config, _layer_records=records)

@@ -33,24 +33,28 @@ the full atom axis in the atomic label file and use zeros at hydrogen sites.
 Set `loss.type` to `tensor`. Supply both `pref` for the frame term and
 `pref_atomic` for the atomic term. Choose nonnegative values with at least
 one positive weight. The loss adds the two weighted mean squared component
-errors. The frame term compares sums over sites. The atomic term compares
-only included sites.
+errors. The frame term compares total tensors. The atomic term compares
+only included sites. In the training log, `rmse_global_*` divides each
+frame residual by its number of included sites before computing the RMSE.
+For the water examples, the divisor is 64.
 
 Systems with frame labels and systems with atomic labels can share a
 training run. An absent label contributes no error. A diagnostic for a
 batch with no corresponding labels can therefore be `nan`. To weight
 individual sites, set `loss.enable_atomic_weight` to `true` and supply
 one value per atom in `atomic_weight.npy`. The weight multiplies the
-residual **before squaring**. Missing weights default to one.
+residual **before squaring**. Missing weights default to one. Supply
+finite values for all components of a labeled tensor, even at zero weight.
 
 ## Check the water examples
 
 Run the dipole example from a fresh copy of `examples/` in the source tree.
 
-```bash
-dp train properties/tensors/dipole.json -o dipole.out.json
-dp test -m dipole/model.ckpt-2.pt -s datasets/water/dipole/validation/atomic -n 1 -a -d dipole/sites
-dp test -m dipole/model.ckpt-2.pt -s datasets/water/dipole/validation/global -n 1 -d dipole/frame
+```{include} ../../../examples/properties/tensors/README.md
+---
+start-after: <!-- dipole -->
+end-before: <!-- /dipole -->
+---
 ```
 
 The `-a` test compares the selected sites. Each row of `dipole/sites.out`
@@ -60,11 +64,15 @@ followed by its prediction in `dipole/frame.out`.
 
 For polarizability, replace `dipole` with `polar` in each command,
 including the data and output paths. Expect nine components per tensor.
+The symmetric model cannot fit an antisymmetric part of the reference
+tensor. Compare opposite off-diagonal entries in your labels.
 
 In Python, open either checkpoint with {py:class}`~deepmd.infer.DeepTensor`.
 Pass the [coordinates, cell and type indices](../../inference/python.md#prepare-your-own-frames)
-to `model.eval(coord, cell, atype)` for the atomic contributions. Set
-`atomic=False` to obtain one tensor per frame.
+to `model.eval(coord, cell, atype)`. By default it returns a tensor for
+every input atom, with zeros at excluded sites. To compare with the
+prediction columns of `dipole/sites.out`, select the oxygen rows and
+flatten them in input order. Set `atomic=False` for frame totals.
 
 For deployment [freeze the model](../../freeze/freeze.md) to `.pt2` and see
 [the native interface](../../inference/cxx.md) or the

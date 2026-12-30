@@ -32,6 +32,15 @@ constexpr int64_t kPairMask = (1LL << kPairShift) - 1;
 constexpr int kDenseBits = 16;
 constexpr int64_t kMaxDenseTable = 1LL << kDenseBits;
 constexpr uint32_t kEmptyKey32 = 0xFFFFFFFFu;
+// Keep compact states nonnegative as signed 32-bit keys, leaving the
+// all-one padding key strictly above every charge and multiplicity.
+constexpr int64_t kMaxCompactCharge =
+    ((kEmptyKey32 >> 1) >> kCsShift) - kChargeOffset;
+constexpr int64_t kMaxWideCharge = (INT64_MAX >> kCsShift) - kChargeOffset;
+// Atomic maxima preserve an invalid input even when the table overflows.
+constexpr int32_t kFallback = 1;
+constexpr int32_t kInvalidState = 2;
+constexpr int32_t kInvalidPair = 3;
 constexpr int kFrameHtCap = 2048;
 constexpr int kFrameMaxUniq = 1024;
 constexpr int kFrameMaxProbe = 512;
@@ -50,6 +59,32 @@ __device__ __forceinline__ uint32_t hash_u32(uint32_t x) {
   x ^= x >> 16;
   return x;
 }
+
+// Each lookup follows a successful insertion with the same probe bound.
+__device__ __forceinline__ uint32_t find_slot(const uint32_t* keys,
+                                              uint32_t key,
+                                              uint32_t mask,
+                                              int probes) {
+  uint32_t slot = hash_u32(key) & mask;
+  for (int step = 0; step < probes; ++step) {
+    if (keys[slot] == key) {
+      return slot;
+    }
+    slot = (slot + 1u) & mask;
+  }
+  __trap();
+  return 0;
+}
+
+struct EdgeKey {
+  uint32_t state, pair;
+
+  __device__ uint32_t pack() const { return (state << kDenseBits) | pair; }
+
+  __device__ static EdgeKey unpack(uint32_t key) {
+    return {key >> kDenseBits, key & uint32_t(kMaxDenseTable - 1)};
+  }
+};
 
 template <int BLK>
 __device__ __forceinline__ void smem_bitonic_sort_u32(uint32_t* keys,
@@ -267,27 +302,26 @@ std::tuple<at::Tensor, at::Tensor> dedup_pairs_cuda(
   return std::make_tuple(u_pair_buf.narrow(0, 0, host_header[1]), edge_uid);
 }
 
-// Electronic states are compacted first. An edge key then combines the
-// destination's state rank with the directed pair in the low bits.
-__device__ __forceinline__ bool encode_frame_cs_key(float q_raw,
-                                                    float m_raw,
-                                                    uint32_t& key_out) {
-  const double q_d = static_cast<double>(q_raw);
-  const double m_d = static_cast<double>(m_raw);
-  // Reject NaN/Inf and out-of-range states so fallback handles arbitrary
-  // inputs.
-  if (!(q_d >= -100.0 && q_d <= 32667.0 && m_d >= 0.0 && m_d <= 65535.0)) {
+// The Python model validates the narrower embedding ranges in
+// dpmodel/charge_state.py. This operator checks integer representability
+// before conversion. Table capacity is independent of the model limits.
+__device__ __forceinline__ bool encode_frame_cs_key(float charge,
+                                                    float multiplicity,
+                                                    uint32_t& key) {
+  if (!(charge >= -kChargeOffset && charge <= kMaxCompactCharge &&
+        multiplicity >= 0 && multiplicity <= kCsMask &&
+        charge == truncf(charge) && multiplicity == truncf(multiplicity))) {
     return false;
   }
-  const int64_t q_i = static_cast<int64_t>(q_raw);
-  const int64_t m_i = static_cast<int64_t>(m_raw);
-  const int64_t q_off = q_i + kChargeOffset;
-  if (q_off < 0 || q_off > 32767 || m_i < 0 || m_i > 65535) {
-    return false;
-  }
-  key_out =
-      (static_cast<uint32_t>(q_off) << kCsShift) | static_cast<uint32_t>(m_i);
+  const auto row = static_cast<uint32_t>(charge + kChargeOffset);
+  key = (row << kCsShift) | static_cast<uint32_t>(multiplicity);
   return true;
+}
+
+__device__ __forceinline__ bool wide_state(float charge, float multiplicity) {
+  return charge > kMaxCompactCharge && double(charge) <= kMaxWideCharge &&
+         multiplicity >= 0 && multiplicity <= kCsMask &&
+         charge == truncf(charge) && multiplicity == truncf(multiplicity);
 }
 
 __global__ void dedup_frames_kernel(const float* __restrict__ charge_spin,
@@ -301,7 +335,7 @@ __global__ void dedup_frames_kernel(const float* __restrict__ charge_spin,
   __shared__ uint32_t smem_rank[kFrameHtCap];
   __shared__ uint32_t smem_keys[kFrameMaxUniq];
   __shared__ int32_t smem_count;
-  __shared__ int32_t smem_overflow;
+  __shared__ int32_t smem_status;
 
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -311,14 +345,16 @@ __global__ void dedup_frames_kernel(const float* __restrict__ charge_spin,
   }
   if (tid == 0) {
     smem_count = 0;
-    smem_overflow = 0;
+    smem_status = 0;
   }
   __syncthreads();
 
   for (int64_t f = tid; f < nf; f += BLK) {
     uint32_t key = 0;
-    if (!encode_frame_cs_key(charge_spin[2 * f], charge_spin[2 * f + 1], key)) {
-      atomicExch(&smem_overflow, 1);
+    const float charge = charge_spin[2 * f], spin = charge_spin[2 * f + 1];
+    if (!encode_frame_cs_key(charge, spin, key)) {
+      atomicMax(&smem_status,
+                wide_state(charge, spin) ? kFallback : kInvalidState);
       continue;
     }
     uint32_t h = hash_u32(key) & MASK;
@@ -332,7 +368,7 @@ __global__ void dedup_frames_kernel(const float* __restrict__ charge_spin,
       h = (h + 1u) & MASK;
     }
     if (!ok) {
-      atomicExch(&smem_overflow, 1);
+      atomicMax(&smem_status, kFallback);
     }
   }
   __syncthreads();
@@ -352,7 +388,7 @@ __global__ void dedup_frames_kernel(const float* __restrict__ charge_spin,
       if (pos < kFrameMaxUniq) {
         smem_keys[pos] = val;
       } else {
-        atomicExch(&smem_overflow, 1);
+        atomicMax(&smem_status, kFallback);
       }
     }
   }
@@ -360,11 +396,11 @@ __global__ void dedup_frames_kernel(const float* __restrict__ charge_spin,
 
   const int k_cs = smem_count;
   if (tid == 0) {
-    header[0] = smem_overflow;
+    header[0] = smem_status;
     header[1] = k_cs;
     header[2] = 0;
   }
-  if (smem_overflow) {
+  if (smem_status) {
     return;
   }
 
@@ -376,28 +412,14 @@ __global__ void dedup_frames_kernel(const float* __restrict__ charge_spin,
     const int64_t u_m = static_cast<int64_t>(key & kCsMask);
     u_cs_vals_buf[2 * r + 0] = static_cast<float>(u_q);
     u_cs_vals_buf[2 * r + 1] = static_cast<float>(u_m);
-    uint32_t h = hash_u32(key) & MASK;
-    for (int step = 0; step < kFrameMaxProbe; ++step) {
-      if (smem_ht[h] == key) {
-        smem_rank[h] = static_cast<uint32_t>(r);
-        break;
-      }
-      h = (h + 1u) & MASK;
-    }
+    smem_rank[find_slot(smem_ht, key, MASK, kFrameMaxProbe)] = r;
   }
   __syncthreads();
 
   for (int64_t f = tid; f < nf; f += BLK) {
     uint32_t key = 0;
     encode_frame_cs_key(charge_spin[2 * f], charge_spin[2 * f + 1], key);
-    uint32_t h = hash_u32(key) & MASK;
-    for (int step = 0; step < kFrameMaxProbe; ++step) {
-      if (smem_ht[h] == key) {
-        frame_cs_id[f] = static_cast<int32_t>(smem_rank[h]);
-        break;
-      }
-      h = (h + 1u) & MASK;
-    }
+    frame_cs_id[f] = smem_rank[find_slot(smem_ht, key, MASK, kFrameMaxProbe)];
   }
 }
 
@@ -415,19 +437,19 @@ __global__ void node_cs_and_insert_edges_kernel(
     int64_t nf,
     uint32_t ht_mask,
     int32_t compact_cap) {
-  if (cuda::atomic_ref<int32_t, cuda::thread_scope_device>(*header).load(
-          cuda::memory_order_relaxed) != 0) {
-    return;
-  }
-
+  // Every pair must fit the wide key even when the frame table overflows
+  // before insertion. In that case frame_cs_id has no initialized entries.
+  const bool compact =
+      cuda::atomic_ref<int32_t, cuda::thread_scope_device>(*header).load(
+          cuda::memory_order_relaxed) == 0;
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
 
-  for (int64_t i = idx; i < N; i += stride) {
+  for (int64_t i = idx; compact && i < N; i += stride) {
     const int64_t f = node_frame[i];
     if (f < 0 || f >= nf) {
-      atomicExch(header, 1);
+      atomicMax(header, kFallback);
       continue;
     }
     node_cs_id[i] = static_cast<int64_t>(frame_cs_id[f]);
@@ -436,17 +458,24 @@ __global__ void node_cs_and_insert_edges_kernel(
   for (int64_t e = idx; e < E; e += stride) {
     const int64_t d = dst[e];
     const int64_t p = pair_index[e];
-    if (d < 0 || d >= N || p < 0 || p >= kMaxDenseTable) {
-      atomicExch(header, 1);
+    if (p < 0 || p > kPairMask) {
+      atomicMax(header, kInvalidPair);
+      continue;
+    }
+    if (!compact) {
+      continue;
+    }
+    if (d < 0 || d >= N || p >= kMaxDenseTable) {
+      atomicMax(header, kFallback);
       continue;
     }
     const int64_t f = node_frame[d];
     if (f < 0 || f >= nf) {
-      atomicExch(header, 1);
+      atomicMax(header, kFallback);
       continue;
     }
     const uint32_t cs = static_cast<uint32_t>(frame_cs_id[f]);
-    const uint32_t key = (cs << kDenseBits) | static_cast<uint32_t>(p);
+    const uint32_t key = EdgeKey{cs, static_cast<uint32_t>(p)}.pack();
     uint32_t h = hash_u32(key) & ht_mask;
     bool inserted = false;
     for (int step = 0; step < kEdgeMaxProbe; ++step) {
@@ -465,7 +494,7 @@ __global__ void node_cs_and_insert_edges_kernel(
           if (pos < compact_cap) {
             compact_keys[pos] = key;
           } else {
-            atomicExch(header, 1);
+            atomicMax(header, kFallback);
           }
           inserted = true;
           break;
@@ -478,7 +507,7 @@ __global__ void node_cs_and_insert_edges_kernel(
       h = (h + 1u) & ht_mask;
     }
     if (!inserted) {
-      atomicExch(header, 1);
+      atomicMax(header, kFallback);
     }
   }
 }
@@ -492,16 +521,10 @@ struct EdgeRanks {
   int64_t *pairs, *states;
 
   __device__ void assign(int row, uint32_t key) const {
-    states[row] = key >> kDenseBits;
-    pairs[row] = key & (kMaxDenseTable - 1);
-    uint32_t slot = hash_u32(key) & mask;
-    for (int step = 0; step < kEdgeMaxProbe; ++step) {
-      if (keys[slot] == key) {
-        ranks[slot] = row;
-        return;
-      }
-      slot = (slot + 1u) & mask;
-    }
+    const auto split = EdgeKey::unpack(key);
+    states[row] = split.state;
+    pairs[row] = split.pair;
+    ranks[find_slot(keys, key, mask, kEdgeMaxProbe)] = row;
   }
 };
 
@@ -580,15 +603,8 @@ __global__ void remap_edge_uid_kernel(const int64_t* __restrict__ dst,
        e < E; e += stride) {
     const uint32_t cs = static_cast<uint32_t>(node_cs_id[dst[e]]);
     const uint32_t p = static_cast<uint32_t>(pair_index[e]);
-    const uint32_t key = (cs << kDenseBits) | p;
-    uint32_t h = hash_u32(key) & ht_mask;
-    for (int step = 0; step < kEdgeMaxProbe; ++step) {
-      if (ht_keys[h] == key) {
-        edge_uid[e] = static_cast<int64_t>(ht_rank[h]);
-        break;
-      }
-      h = (h + 1u) & ht_mask;
-    }
+    const uint32_t key = EdgeKey{cs, p}.pack();
+    edge_uid[e] = ht_rank[find_slot(ht_keys, key, ht_mask, kEdgeMaxProbe)];
   }
 }
 
@@ -605,6 +621,8 @@ dedup_keys_fallback(const at::Tensor& node_frame,
                     const at::Tensor& dst,
                     const at::Tensor& pair_index,
                     const at::Tensor& charge_spin) {
+  // The fallback uses a wider key for directed pairs and retains the
+  // 16-bit multiplicity field in each frame state.
   at::Tensor q_int = charge_spin.select(1, 0).to(at::kLong);
   at::Tensor m_int = charge_spin.select(1, 1).to(at::kLong);
   at::Tensor frame_cs_key = at::bitwise_or(
@@ -765,12 +783,18 @@ dedup_keys_cuda(const at::Tensor& node_frame,
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-  // One synchronization returns the overflow flag and both table sizes.
+  // One synchronization returns the status and both table sizes.
   int32_t host_hdr[3];
   C10_CUDA_CHECK(cudaMemcpyAsync(host_hdr, header, sizeof(host_hdr),
                                  cudaMemcpyDeviceToHost, stream));
   C10_CUDA_CHECK(cudaStreamSynchronize(stream));
 
+  TORCH_CHECK(host_hdr[0] != kInvalidPair,
+              "Expected directed pair indices in [0, ", kPairMask, "]");
+  TORCH_CHECK(host_hdr[0] != kInvalidState, "Expected integer charge in [",
+              -kChargeOffset, ", ", kMaxWideCharge,
+              "] and integer multiplicity in [0, ", kCsMask,
+              "] for pair indexing");
   if (host_hdr[0] != 0) {
     return dedup_keys_fallback(node_frame, dst, pair_index, charge_spin);
   }

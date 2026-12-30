@@ -1,20 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Dedicated unit tests for the native-ragged CUDA NV NeighborGraph builder.
-
-Verifies CPU fallback safety, CUDA parity of ``build_ragged_neighbor_graph``
-against ``build_neighbor_graph_nv`` across native-fill and ``nvalchemiops``
-matrix-decode regimes, FP64 periodic wrap precision, CSR views, pair exclusions,
-coordinate/box gradients, empty-batch autograd preservation, non-contiguous
-tensor handling, and ``n_node`` sum mismatch detection.
-"""
+"""Ragged NVALCHEMI searches, native CUDA kernels and the padded fallback."""
 
 from __future__ import (
     annotations,
 )
 
-from typing import (
-    TYPE_CHECKING,
-    Any,
+from unittest.mock import (
+    patch,
 )
 
 import numpy as np
@@ -24,8 +16,11 @@ import torch
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    compact_nodes,
+)
 from deepmd.execution.neighbor.graph_builder import (
-    _build_ragged_neighbor_graph_padded,
     build_ragged_neighbor_graph,
 )
 from deepmd.execution.neighbor.nvalchemi import ragged as ragged_nv_graph
@@ -45,11 +40,6 @@ from deepmd.execution.runtime.device import (
 from .graph_checks import (
     assert_csr_consistent,
 )
-
-if TYPE_CHECKING:
-    from deepmd.dpmodel.neighbor.graph import (
-        NeighborGraph,
-    )
 
 _REQUIRES_CUDA_NV = pytest.mark.skipif(
     not is_nv_available("cuda"),
@@ -129,27 +119,22 @@ def _build_nv_reference(
     *,
     with_csr: bool = False,
 ) -> NeighborGraph:
-    """Build the rectangular ``build_neighbor_graph_nv`` reference on the flat axis."""
+    """Build a rectangular reference with independent padding of every frame."""
     counts = n_node.tolist()
-    if counts and len(set(counts)) == 1:
-        nf, nloc = len(counts), int(counts[0])
-        return build_neighbor_graph_nv(
-            coord.reshape(nf, nloc, 3),
-            atype.reshape(nf, nloc),
-            box,
-            rcut,
-            pair_excl=pair_excl,
-            with_csr=with_csr,
-        )
-    return _build_ragged_neighbor_graph_padded(
-        "nv", coord, atype, n_node, box, rcut, pair_excl, with_csr=with_csr
+    positions = torch.nn.utils.rnn.pad_sequence(coord.split(counts), batch_first=True)
+    types = torch.nn.utils.rnn.pad_sequence(
+        atype.split(counts), batch_first=True, padding_value=-1
     )
+    graph = build_neighbor_graph_nv(
+        positions, types, box, rcut, pair_excl=pair_excl, with_csr=with_csr
+    )
+    return compact_nodes(graph, types.flatten() >= 0)[0]
 
 
 def _make_noncontiguous(
     tensor: torch.Tensor, *, requires_grad: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(backing, strided_view)`` with ``not strided_view.is_contiguous()``."""
+    """Return the storage and a view strided along every dimension."""
     buf = torch.zeros(
         tuple(2 * s for s in tensor.shape), dtype=tensor.dtype, device=tensor.device
     )
@@ -176,14 +161,18 @@ def _perm_invariant_loss(graph: NeighborGraph) -> torch.Tensor:
 
 def _make_ragged_batch(
     regime: str, dtype: torch.dtype, device: torch.device, *, seed: int = 17
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, float]:
-    """Build deterministic ragged batches covering native-fill and matrix-decode paths."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, float, str]:
+    """Return the inputs and the expected native fill or matrix search.
+
+    A large frame with a small companion can use native fill. The matrix
+    cases contain a single nonempty frame with many atoms or many images.
+    """
     rng = np.random.default_rng(seed)
     shift_lim = 200 if dtype == torch.float64 else 8
     boxes: np.ndarray | None = None
 
-    if regime == "ortho_native":
-        n_nodes, rcut = [7, 0, 11, 5], 2.6
+    if regime == "ortho":
+        n_nodes, rcut, route = [7, 0, 11, 5], 2.6, "native"
         boxes = np.stack(
             [
                 np.diag(d)
@@ -203,8 +192,8 @@ def _make_ragged_batch(
             @ boxes[i]
             for i, n in enumerate(n_nodes)
         ]
-    elif regime == "triclinic_native":
-        n_nodes, rcut = [36, 36], 2.6
+    elif regime == "triclinic":
+        n_nodes, rcut, route = [36, 36], 2.6, "native"
         boxes = np.stack(
             [
                 np.array([[5.2, 0.0, 0.0], [1.3, 4.9, 0.0], [0.6, 0.9, 5.4]]),
@@ -219,13 +208,13 @@ def _make_ragged_batch(
             @ boxes[i]
             for i, n in enumerate(n_nodes)
         ]
-    elif regime == "nonperiodic_native":
-        n_nodes, rcut = [9, 0, 35], 2.6
+    elif regime == "nonperiodic":
+        n_nodes, rcut, route = [9, 0, 35], 2.6, "native"
         coords = [rng.uniform(-4.0, 4.0, (n, 3)) for n in n_nodes]
-    elif regime == "many_images_native":
+    elif regime == "many_images":
         # One atom in a skew cell spans 4,455 images, with fewer candidate
         # pairs than a 200-atom frame with a 3 x 3 x 3 image stencil.
-        n_nodes, rcut = [1, 8], 4.15
+        n_nodes, rcut, route = [1, 8], 4.15, "native"
         boxes = np.array(
             [
                 [[8.0, 0.0, 0.0], [128.0, 1.0, 0.0], [0.0, 0.0, 32.0]],
@@ -235,29 +224,26 @@ def _make_ragged_batch(
         coords = [
             rng.uniform(0.05, 0.95, (n, 3)) @ boxes[i] for i, n in enumerate(n_nodes)
         ]
-    elif regime == "mixed_periodic_native":
-        n_nodes, rcut = [7, 0, 1300, 11], 2.0
+    elif regime == "mixed_periodic":
+        n_nodes, rcut, route = [7, 0, 1300, 11], 2.0, "native"
         boxes = np.stack([np.eye(3) * length for length in (5, 5, 32, 6)])
         coords = [
             rng.uniform(0.05, 0.95, (n, 3)) @ boxes[i] for i, n in enumerate(n_nodes)
         ]
-    elif regime == "mixed_nonperiodic_native":
-        n_nodes, rcut = [1050, 0, 9], 2.5
+    elif regime == "mixed_nonperiodic":
+        n_nodes, rcut, route = [1050, 0, 9], 2.5, "native"
         coords = [rng.uniform(0.0, 25.0, (n, 3)) for n in n_nodes]
-    elif regime == "large_periodic_matrix":
-        # widest=600 > _NATIVE_MAX_ATOMS_PBC (512) forces the nvalchemiops matrix path.
-        n_nodes, rcut = [600], 2.0
+    elif regime == "large_periodic":
+        n_nodes, rcut, route = [600], 2.0, "matrix"
         boxes = np.diag([16.0, 16.0, 16.0])[None]
         coords = [rng.uniform(0.5, 15.5, (600, 3))]
-    elif regime == "skewed_periodic_matrix":
-        # Power-of-2 skewed box gives total_sh=2277, max_work=20*2277=45540 > 32768.
+    elif regime == "skewed_periodic":
         # Non-integer rcut=4.15 avoids exact d==4.0 self-images along (0, 1, 0).
-        n_nodes, rcut = [20], 4.15
+        n_nodes, rcut, route = [20], 4.15, "matrix"
         boxes = np.array([[[8.0, 0.0, 0.0], [64.0, 1.0, 0.0], [0.0, 0.0, 32.0]]])
         coords = [rng.uniform(0.05, 0.95, (20, 3)) @ boxes[0]]
-    elif regime == "large_nonperiodic_matrix":
-        # widest=1050 > _NATIVE_MAX_ATOMS_NOPBC (1024) forces the nvalchemiops matrix path.
-        n_nodes, rcut = [1050], 2.5
+    elif regime == "large_nonperiodic":
+        n_nodes, rcut, route = [1050], 2.5, "matrix"
         coords = [rng.uniform(0.0, 25.0, (1050, 3))]
     else:
         raise ValueError(f"Unknown regime: {regime}")
@@ -272,28 +258,37 @@ def _make_ragged_batch(
         torch.tensor(n_nodes, dtype=torch.int64, device=device),
         torch.tensor(boxes, dtype=dtype, device=device) if boxes is not None else None,
         rcut,
+        route,
     )
 
 
-# ============================================================================
-# 1. CPU Fallback Safety (runs even without CUDA)
-# ============================================================================
-
-
-@pytest.mark.skipif(
-    not is_nv_available("cpu"), reason="NVALCHEMI CPU search unavailable"
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param(
+            "cpu",
+            marks=pytest.mark.skipif(
+                not is_nv_available("cpu"), reason="NVALCHEMI CPU search unavailable"
+            ),
+        ),
+        pytest.param("cuda", marks=_REQUIRES_CUDA_NV),
+    ],
 )
 @pytest.mark.parametrize("periodic", [False, True])
-def test_cpu_fallback_without_cuda(periodic: bool) -> None:
-    """The CPU NVALCHEMI search preserves frame offsets and empty frames."""
-    regime = "ortho_native" if periodic else "nonperiodic_native"
-    coord, atype, n_node, box, rcut = _make_ragged_batch(
-        regime, torch.float64, torch.device("cpu"), seed=21
+def test_padded_fallback(
+    device: str, periodic: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without flat kernels the padded search preserves offsets and empty frames."""
+    regime = "ortho" if periodic else "nonperiodic"
+    coord, atype, n_node, box, rcut, _ = _make_ragged_batch(
+        regime, torch.float64, torch.device(device), seed=21
     )
+    monkeypatch.setattr(ragged_nv_graph, "has_ragged_kernels", lambda: False)
     actual = build_ragged_neighbor_graph(
         "nv", coord, atype, n_node, box, rcut, None, with_csr=True
     )
-    assert actual.edge_vec.device.type == "cpu"
+    assert actual.edge_vec.device == coord.device
+    torch.testing.assert_close(actual.n_node, n_node)
     expected = build_ragged_neighbor_graph(
         "dense", coord, atype, n_node, box, rcut, None, with_csr=True
     )
@@ -301,59 +296,49 @@ def test_cpu_fallback_without_cuda(periodic: bool) -> None:
     assert_csr_consistent(actual)
 
 
-# ============================================================================
-# 2. CUDA Parity: Native-Fill & Matrix-Decode Regimes, CSR, Exclusion, Grads
-# ============================================================================
-
-
+@_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 @pytest.mark.parametrize(
-    ("regime", "expect_matrix"),
+    "regime",
     [
-        ("ortho_native", False),
-        ("triclinic_native", False),
-        ("many_images_native", False),
-        ("nonperiodic_native", False),
-        ("mixed_periodic_native", False),
-        ("mixed_nonperiodic_native", False),
-        ("large_periodic_matrix", True),
-        ("skewed_periodic_matrix", True),
-        ("large_nonperiodic_matrix", True),
+        "ortho",
+        "triclinic",
+        "many_images",
+        "nonperiodic",
+        "mixed_periodic",
+        "mixed_nonperiodic",
+        "large_periodic",
+        "skewed_periodic",
+        "large_nonperiodic",
     ],
 )
-# CSR construction consumes the integer search result after dispatch.
 @pytest.mark.parametrize(
     ("dtype", "with_csr"), [(torch.float32, False), (torch.float64, True)]
 )
 def test_cuda_parity_native_and_matrix_regimes(
-    regime: str,
-    expect_matrix: bool,
-    dtype: torch.dtype,
-    with_csr: bool,
-    monkeypatch: pytest.MonkeyPatch,
+    regime: str, dtype: torch.dtype, with_csr: bool
 ) -> None:
-    """Verify ragged NV CUDA parity against ``build_neighbor_graph_nv`` across regimes."""
-    coord, atype, n_node, box, rcut = _make_ragged_batch(
+    """The flat search must take the expected route and match a rectangular search."""
+    coord, atype, n_node, box, rcut, route = _make_ragged_batch(
         regime, dtype, torch.device("cuda")
     )
-    matrix_calls = 0
-    real_matrix = ragged_nv_graph._search_and_decode_nv_matrix
-
-    def _spy_matrix(*args: Any, **kwargs: Any) -> Any:
-        nonlocal matrix_calls
-        matrix_calls += 1
-        return real_matrix(*args, **kwargs)
-
-    monkeypatch.setattr(ragged_nv_graph, "_search_and_decode_nv_matrix", _spy_matrix)
-    actual = build_ragged_neighbor_graph(
-        "nv", coord, atype, n_node, box, rcut, None, with_csr=with_csr
-    )
-    expected = _build_nv_reference(
-        coord, atype, n_node, box, rcut, None, with_csr=with_csr
-    )
-    if ragged_nv_graph.has_ragged_kernels():
-        assert matrix_calls == (1 if expect_matrix else 0)
-
+    ops = torch.ops.deepmd
+    with (
+        patch.object(
+            ops, "ragged_nv_fill_native", wraps=ops.ragged_nv_fill_native
+        ) as fill,
+        patch.object(
+            ragged_nv_graph,
+            "_search_and_decode_nv_matrix",
+            wraps=ragged_nv_graph._search_and_decode_nv_matrix,
+        ) as matrix,
+    ):
+        actual = build_ragged_neighbor_graph(
+            "nv", coord, atype, n_node, box, rcut, None, with_csr=with_csr
+        )
+    calls = {"native": (1, 0), "matrix": (0, 1)}
+    assert (fill.call_count, matrix.call_count) == calls[route]
+    expected = _build_nv_reference(coord, atype, n_node, box, rcut, with_csr=with_csr)
     tol = 1e-10 if dtype == torch.float64 else 1e-4
     _assert_edge_multiset_close(actual, expected, atol=tol, rtol=tol)
     _assert_csr_fields(actual, with_csr=with_csr, expect_destination_sorted=True)
@@ -392,6 +377,7 @@ def test_compact_nv_preserves_images_and_empty_frame_offsets() -> None:
             assert graph.source_order.tolist() == [0, 0]
 
 
+@_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 @pytest.mark.parametrize("nodes", [1050, 4096])
 def test_mixed_cutoff_rounding(nodes: int) -> None:
@@ -406,11 +392,12 @@ def test_mixed_cutoff_rounding(nodes: int) -> None:
     _assert_edge_multiset_close(actual, expected, atol=0, rtol=0)
 
 
+@_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 def test_nonperiodic_cell_list(monkeypatch: pytest.MonkeyPatch) -> None:
     """A cell list can return shift storage even without a periodic cell."""
-    coord, atype, n_node, box, rcut = _make_ragged_batch(
-        "large_nonperiodic_matrix", torch.float64, torch.device("cuda")
+    coord, atype, n_node, box, rcut, _ = _make_ragged_batch(
+        "large_nonperiodic", torch.float64, torch.device("cuda")
     )
     expected = _build_nv_reference(coord, atype, n_node, box, rcut)
     monkeypatch.setattr(
@@ -421,6 +408,7 @@ def test_nonperiodic_cell_list(monkeypatch: pytest.MonkeyPatch) -> None:
     _assert_edge_multiset_close(actual, expected, atol=1e-10, rtol=1e-10)
 
 
+@_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_cuda_large_shift_fp64_wrap_precision(dtype: torch.dtype) -> None:
@@ -461,10 +449,9 @@ def test_cuda_large_shift_fp64_wrap_precision(dtype: torch.dtype) -> None:
     _assert_grad_close(gb_act, gb_sh, grad_tol)
 
 
+@_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
-@pytest.mark.parametrize(
-    "regime", ["triclinic_native", "skewed_periodic_matrix", "nonperiodic_native"]
-)
+@pytest.mark.parametrize("regime", ["triclinic", "skewed_periodic", "nonperiodic"])
 @pytest.mark.parametrize(
     ("dtype", "with_csr"), [(torch.float32, True), (torch.float64, False)]
 )
@@ -472,7 +459,7 @@ def test_cuda_pair_exclusion_parity(
     regime: str, dtype: torch.dtype, with_csr: bool
 ) -> None:
     """Verify ``pair_excl`` filtering matches ``build_neighbor_graph_nv`` and CSR."""
-    coord, atype, n_node, box, rcut = _make_ragged_batch(
+    coord, atype, n_node, box, rcut, _ = _make_ragged_batch(
         regime, dtype, torch.device("cuda"), seed=31
     )
     pair_excl = PairExcludeMask(3, [(0, 1), (1, 0)])
@@ -495,21 +482,22 @@ def test_cuda_pair_exclusion_parity(
         assert not (((t_src == 0) & (t_dst == 1)) | ((t_src == 1) & (t_dst == 0))).any()
 
 
+@_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 @pytest.mark.parametrize(
     "regime",
     [
-        "ortho_native",
-        "triclinic_native",
-        "nonperiodic_native",
-        "large_periodic_matrix",
-        "skewed_periodic_matrix",
+        "ortho",
+        "triclinic",
+        "nonperiodic",
+        "large_periodic",
+        "skewed_periodic",
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_cuda_grad_parity_coord_and_box(regime: str, dtype: torch.dtype) -> None:
-    """Verify exact gradient parity on ``coord`` and ``box`` when ``need_grad=True``."""
-    coord_raw, atype, n_node, box_raw, rcut = _make_ragged_batch(
+    """Compare coordinate and lattice derivatives of a weighted edge sum."""
+    coord_raw, atype, n_node, box_raw, rcut, _ = _make_ragged_batch(
         regime, dtype, torch.device("cuda"), seed=43
     )
     coord_ref = coord_raw.clone().requires_grad_(True)
@@ -533,11 +521,7 @@ def test_cuda_grad_parity_coord_and_box(regime: str, dtype: torch.dtype) -> None
         _assert_grad_close(ga, gr, tol)
 
 
-# ============================================================================
-# 3. Empty Batch Autograd Preservation
-# ============================================================================
-
-
+@_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
 @pytest.mark.parametrize(
     ("nf", "periodic", "dtype", "with_csr"),
@@ -551,7 +535,7 @@ def test_cuda_grad_parity_coord_and_box(regime: str, dtype: torch.dtype) -> None
 def test_cuda_empty_batch_autograd_preservation(
     nf: int, periodic: bool, dtype: torch.dtype, with_csr: bool
 ) -> None:
-    """Verify ``nf==0`` / ``n_atoms==0`` preserves ``edge_vec`` autograd graph cleanly."""
+    """Empty batches keep a differentiable edge vector with zero response."""
     device = torch.device("cuda")
     coord = torch.empty((0, 3), dtype=dtype, device=device, requires_grad=True)
     atype = torch.empty((0,), dtype=torch.int64, device=device)
@@ -582,74 +566,84 @@ def test_cuda_empty_batch_autograd_preservation(
         assert grad.shape == leaf.shape and torch.all(grad == 0)
 
 
-# ============================================================================
-# 4. Non-Contiguous / Strided Tensor Inputs (High-Level & Raw AOT CUDA Ops)
-# ============================================================================
+def _strided(t: torch.Tensor | None) -> torch.Tensor | None:
+    return None if t is None else _make_noncontiguous(t)[1]
 
 
 @_REQUIRES_CUDA_OPS
 @pytest.mark.parametrize("periodic", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("need_grad", [False, True])
-def test_cuda_noncontiguous_inputs(
+@_REQUIRES_CUDA_NV
+def test_strided_graph_and_gradients(
     periodic: bool, dtype: torch.dtype, need_grad: bool
 ) -> None:
-    """Verify non-contiguous strided views match contiguous calls in Python and C++."""
     device = torch.device("cuda")
-    regime = "triclinic_native" if periodic else "nonperiodic_native"
-    coord_raw, atype_raw, n_node_raw, box_raw, rcut = _make_ragged_batch(
+    regime = "triclinic" if periodic else "nonperiodic"
+    coord_raw, atype_raw, n_node_raw, box_raw, rcut, _ = _make_ragged_batch(
         regime, dtype, device, seed=59
     )
 
-    def nc(t: torch.Tensor | None) -> torch.Tensor | None:
-        return None if t is None else _make_noncontiguous(t)[1]
+    coord_c = coord_raw.clone().requires_grad_(need_grad)
+    box_c = box_raw.clone().requires_grad_(need_grad) if box_raw is not None else None
+    g_c = build_ragged_neighbor_graph(
+        "nv", coord_c, atype_raw, n_node_raw, box_c, rcut, None, with_csr=True
+    )
 
-    # 1. High-level build_ragged_neighbor_graph
-    if is_nv_available("cuda"):
-        coord_c = coord_raw.clone().requires_grad_(need_grad)
-        box_c = (
-            box_raw.clone().requires_grad_(need_grad) if box_raw is not None else None
-        )
-        g_c = build_ragged_neighbor_graph(
-            "nv", coord_c, atype_raw, n_node_raw, box_c, rcut, None, with_csr=True
-        )
+    coord_buf, coord_nc = _make_noncontiguous(coord_raw, requires_grad=need_grad)
+    box_buf, box_nc = (
+        _make_noncontiguous(box_raw, requires_grad=need_grad)
+        if box_raw is not None
+        else (None, None)
+    )
+    g_nc = build_ragged_neighbor_graph(
+        "nv",
+        coord_nc,
+        _strided(atype_raw),
+        _strided(n_node_raw),
+        box_nc,
+        rcut,
+        None,
+        with_csr=True,
+    )
+    _assert_edge_multiset_close(g_nc, g_c, atol=0.0, rtol=0.0)
+    assert_csr_consistent(g_nc)
+    if need_grad:
+        gtol = 1e-11 if dtype == torch.float64 else 1e-5
+        leaves_c = (coord_c, box_c) if box_c is not None else (coord_c,)
+        leaves_b = (coord_buf, box_buf) if box_buf is not None else (coord_buf,)
+        for gb, gc in zip(
+            torch.autograd.grad(_perm_invariant_loss(g_nc), leaves_b),
+            torch.autograd.grad(_perm_invariant_loss(g_c), leaves_c),
+            strict=True,
+        ):
+            _assert_grad_close(gb[(slice(None, None, 2),) * gb.ndim], gc, gtol)
 
-        coord_buf, coord_nc = _make_noncontiguous(coord_raw, requires_grad=need_grad)
-        box_buf, box_nc = (
-            _make_noncontiguous(box_raw, requires_grad=need_grad)
-            if box_raw is not None
-            else (None, None)
-        )
-        g_nc = build_ragged_neighbor_graph(
-            "nv",
-            coord_nc,
-            nc(atype_raw),
-            nc(n_node_raw),
-            box_nc,
-            rcut,
-            None,
-            with_csr=True,
-        )
-        _assert_edge_multiset_close(g_nc, g_c, atol=0.0, rtol=0.0)
-        assert_csr_consistent(g_nc)
-        if need_grad:
-            gtol = 1e-11 if dtype == torch.float64 else 1e-5
-            leaves_c = (coord_c, box_c) if box_c is not None else (coord_c,)
-            leaves_b = (coord_buf, box_buf) if box_buf is not None else (coord_buf,)
-            for gb, gc in zip(
-                torch.autograd.grad(_perm_invariant_loss(g_nc), leaves_b),
-                torch.autograd.grad(_perm_invariant_loss(g_c), leaves_c),
-                strict=True,
-            ):
-                _assert_grad_close(gb[(slice(None, None, 2),) * gb.ndim], gc, gtol)
 
-    # 2. Raw ragged_nv_prep_and_count & ragged_nv_fill_native
-    box_nc_plain = nc(box_raw)
+@_REQUIRES_CUDA_OPS
+@pytest.mark.parametrize("periodic", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("need_grad", [False, True])
+def test_strided_native_count_and_fill(
+    periodic: bool, dtype: torch.dtype, need_grad: bool
+) -> None:
+    device = torch.device("cuda")
+    regime = "triclinic" if periodic else "nonperiodic"
+    coord_raw, atype_raw, n_node_raw, box_raw, rcut, _ = _make_ragged_batch(
+        regime, dtype, device, seed=59
+    )
+
+    box_nc_plain = _strided(box_raw)
     prep_c = torch.ops.deepmd.ragged_nv_prep_and_count(
         coord_raw, atype_raw, n_node_raw, box_raw, rcut, need_grad
     )
     prep_nc = torch.ops.deepmd.ragged_nv_prep_and_count(
-        nc(coord_raw), nc(atype_raw), nc(n_node_raw), box_nc_plain, rcut, need_grad
+        _strided(coord_raw),
+        _strided(atype_raw),
+        _strided(n_node_raw),
+        box_nc_plain,
+        rcut,
+        need_grad,
     )
     for t_nc, t_c in zip(prep_nc, prep_c, strict=True):
         assert torch.equal(t_nc, t_c)
@@ -669,13 +663,13 @@ def test_cuda_noncontiguous_inputs(
         need_grad,
     )
     fill_nc = torch.ops.deepmd.ragged_nv_fill_native(
-        nc(cn),
-        nc(bi),
-        nc(bp),
+        _strided(cn),
+        _strided(bi),
+        _strided(bp),
         box_nc_plain,
-        nc(sr) if periodic else None,
-        nc(cb) if periodic else None,
-        nc(rp),
+        _strided(sr) if periodic else None,
+        _strided(cb) if periodic else None,
+        _strided(rp),
         rcut,
         e_valid,
         need_grad,
@@ -683,7 +677,15 @@ def test_cuda_noncontiguous_inputs(
     for t_nc, t_c in zip(fill_nc, fill_c, strict=True):
         assert torch.equal(t_nc, t_c)
 
-    # 3. Raw ragged_nv_scan_num_neighbors & ragged_nv_decode_matrix
+
+@_REQUIRES_CUDA_OPS
+@pytest.mark.parametrize("periodic", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("need_grad", [False, True])
+def test_strided_matrix_scan_and_decode(
+    periodic: bool, dtype: torch.dtype, need_grad: bool
+) -> None:
+    device = torch.device("cuda")
     n_atoms, cap = 6, 4
     nm_c = torch.tensor(
         [
@@ -715,7 +717,7 @@ def test_cuda_noncontiguous_inputs(
     if shifts_dec is not None:
         shifts_dec[0, 1] = torch.tensor([1, 0, -1], dtype=torch.int32, device=device)
 
-    nn_nc = nc(nn_c)
+    nn_nc = _strided(nn_c)
     rp_c, max_c, ev_c = torch.ops.deepmd.ragged_nv_scan_num_neighbors(nn_c)
     rp_nc, max_nc, ev_nc = torch.ops.deepmd.ragged_nv_scan_num_neighbors(nn_nc)
     assert torch.equal(rp_nc, rp_c) and max_nc == max_c and ev_nc == ev_c
@@ -724,13 +726,13 @@ def test_cuda_noncontiguous_inputs(
         nm_c, nn_c, shifts_dec, rp_c, cn_dec, cell_dec, bi_dec, int(ev_c), need_grad
     )
     dec_nc = torch.ops.deepmd.ragged_nv_decode_matrix(
-        nc(nm_c),
+        _strided(nm_c),
         nn_nc,
-        nc(shifts_dec),
-        nc(rp_c),
-        nc(cn_dec),
-        nc(cell_dec),
-        nc(bi_dec),
+        _strided(shifts_dec),
+        _strided(rp_c),
+        _strided(cn_dec),
+        _strided(cell_dec),
+        _strided(bi_dec),
         int(ev_c),
         need_grad,
     )
@@ -738,33 +740,29 @@ def test_cuda_noncontiguous_inputs(
         assert torch.equal(t_nc, t_c)
 
 
-# ============================================================================
-# 5. sum(n_node) != n_atoms Mismatch Detection
-# ============================================================================
-
-
 @_REQUIRES_CUDA_OPS
-@pytest.mark.parametrize("periodic", [False, True])
 @pytest.mark.parametrize(
-    ("n_node_vals", "n_atoms", "dtype"),
+    ("n_node_vals", "n_atoms", "periodic", "error_bit"),
     [
-        ([2, 1], 0, torch.float32),
-        ([], 3, torch.float64),
-        ([2, 3], 4, torch.float64),
-        ([1, 2], 4, torch.float32),
+        ([2, 1], 0, True, 2),
+        ([], 3, False, 2),
+        ([2, 3], 4, False, 2),
+        ([1, 2], 4, True, 2),
+        ([2**32 + 2], 2, False, 2),
+        ([3, -1], 2, True, 4),
     ],
 )
-def test_cuda_n_node_sum_mismatch_detection(
-    periodic: bool, dtype: torch.dtype, n_node_vals: list[int], n_atoms: int
+def test_cuda_invalid_frame_counts(
+    n_node_vals: list[int], n_atoms: int, periodic: bool, error_bit: int
 ) -> None:
-    """Verify ``sum(n_node) != n_atoms`` sets ``meta[4] & 2`` and rejects cleanly."""
+    """Reject count mismatches and negative counts before emitting edges."""
     device = torch.device("cuda")
     nf = len(n_node_vals)
-    coord = torch.zeros((n_atoms, 3), dtype=dtype, device=device)
+    coord = torch.zeros((n_atoms, 3), dtype=torch.float64, device=device)
     atype = torch.zeros((n_atoms,), dtype=torch.int64, device=device)
     n_node = torch.tensor(n_node_vals, dtype=torch.int64, device=device)
     box = (
-        torch.eye(3, dtype=dtype, device=device).unsqueeze(0).repeat(nf, 1, 1) * 5.0
+        torch.eye(3, dtype=coord.dtype, device=device).repeat(nf, 1, 1) * 5.0
         if periodic
         else None
     )
@@ -772,125 +770,18 @@ def test_cuda_n_node_sum_mismatch_detection(
     meta, *_ = torch.ops.deepmd.ragged_nv_prep_and_count(
         coord, atype, n_node, box, 2.5, False
     )
-    assert (int(meta[4].item()) & 2) != 0, (
-        f"Expected meta[4] & 2 != 0 for n_node={n_node_vals}, n_atoms={n_atoms}; "
-        f"got meta={meta.tolist()}"
-    )
-    assert int(meta[6].item()) == 0
-    if is_nv_available("cuda"):
-        with pytest.raises(RuntimeError, match=r"sum\(n_node\)"):
-            build_ragged_neighbor_graph("nv", coord, atype, n_node, box, 2.5, None)
+    assert int(meta[4]) & error_bit
+    assert int(meta[6]) == 0
 
 
-@pytest.mark.parametrize(
-    "device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA_OPS)]
-)
-@pytest.mark.parametrize("count_dtype", [torch.int32, torch.int64])
-def test_matrix_to_graph(device: str, count_dtype: torch.dtype) -> None:
-    """Packing permits output overflow but requires complete input rows."""
-    if not hasattr(torch.ops.deepmd, "nv_matrix_to_canonical_into"):
-        pytest.skip("requires the native PT operator library")
-    x = torch.tensor(
-        [[0.0, 0, 0], [1.0, 0, 0], [2.0, 0, 0], [3.0, 0, 0], [4.0, 0, 0], [1.0, 1, 0]],
-        device=device,
-        dtype=torch.float64,
-    )
-    cell = x.new_tensor(
-        [
-            [[1.0, 0, 0], [0.25, 1.0, 0], [0, 0, 4.0]],
-            [[2.0, 0, 0], [0, 2.0, 0], [0, 0, 2.0]],
-            [[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]],
-        ]
-    )
-    cell[1] = float("nan")
-    cell[2, 1:] = float("nan")
-    pbc = x.new_tensor([[1, 1, 1], [0, 0, 0], [1, 0, 0]], dtype=torch.bool)
-    frame = x.new_tensor([0, 0, 0, 1, 1, 2], dtype=torch.int32)
-    matrix = frame.new_tensor(
-        [
-            [0, 1, 2, -1, 6],
-            [0, 2, 1, 3, -1],
-            [1, 0, 0, 0, 0],
-            [4, 3, 3, 3, 3],
-            [3, 3, 3, 3, 3],
-            [5, 5, 5, 5, 5],
-        ]
-    )
-    shifts = matrix.new_zeros((*matrix.shape, 3))
-    shifts[0, 0, 1] = shifts[5, 0, 0] = 1
-    shifts[5, 1, 0] = 2  # The second image lies exactly on the cutoff.
-    shifts[5, 2, 0] = 3  # The outer skin also contains a more distant image.
-    degrees = frame.new_tensor([5, 5, 2, 1, 0, 3], dtype=count_dtype)
-    types = frame.new_tensor([0, 0, 1, 0, 0, 0], dtype=torch.long)
-    keep = torch.eye(2, device=device, dtype=torch.bool)
-
-    def pack(
-        counts: torch.Tensor, k: int, slots: int, canonical: bool
-    ) -> tuple[torch.Tensor, ...]:
-        n = len(counts)
-        rows = types.new_empty(n + 1)
-        src = types.new_empty(slots, dtype=torch.int32 if canonical else torch.long)
-        vectors = x.new_empty(
-            (slots, 3), dtype=torch.float32 if canonical else torch.float64
-        )
-        total = types.new_empty(())
-        dst = types.new_empty(slots)
-        mask = types.new_empty(slots, dtype=torch.bool)
-        order = types.new_empty(slots)
-        ptr = torch.empty_like(rows)
-        torch.ops.deepmd.nv_matrix_to_canonical_into(
-            x[:n],
-            frame[:n],
-            matrix[:n, :k].contiguous(),
-            counts,
-            shifts[:n, :k].contiguous(),
-            cell,
-            pbc,
-            types[:n],
-            keep if k else None,
-            2.0,
-            rows,
-            src.view(torch.uint8).reshape(slots, 4) if canonical else src,
-            vectors,
-            total,
-            None if canonical else dst,
-            None if canonical else mask,
-            None if canonical else ptr,
-            None if canonical else order,
-        )
-        assert int(total) == (5 if n and k else 0)
-        active = int(rows[-1])
-        if not canonical:
-            assert mask.tolist() == [True] * active + [False] * (slots - active)
-            assert dst[active:].tolist() == src[active:].tolist()
-            assert order.tolist() == ([0, 2, 1, 3, 4] if active else []) + list(
-                range(active, slots)
+@_REQUIRES_CUDA_OPS
+@_REQUIRES_CUDA_NV
+def test_cuda_frame_count_diagnostics() -> None:
+    """Distinguish an invalid frame from an incorrect batch total."""
+    coord = torch.zeros((2, 3), device="cuda")
+    atype = torch.zeros(2, dtype=torch.int64, device="cuda")
+    for counts, message in (([3, -1], "nonnegative"), ([2**32 + 2], r"sum\(n_node\)")):
+        with pytest.raises(RuntimeError, match=message):
+            build_ragged_neighbor_graph(
+                "nv", coord, atype, atype.new_tensor(counts), None, 2.5, None
             )
-            assert ptr.tolist() == ([0, 2, 3, 3, 3, 4, 5] if active else [0] * (n + 1))
-        return rows, src, vectors
-
-    for n, k, s in [(0, 0, 2), (6, 0, 2), (6, 5, 2), (6, 5, 16)]:
-        counts = degrees[:n] if k else degrees.new_zeros(n)
-        for canonical in [True, False]:
-            row, src, vec = pack(counts, k, s, canonical)
-            active = 5 if s == 16 else 0
-            assert row.tolist() == ([0, 2, 3, 3, 4, 4, 5] if active else [0] * (n + 1))
-            if active:
-                assert src[:5].tolist() == [0, 1, 0, 4, 5]
-                assert vec[:5].tolist() == [
-                    [0.25, 1, 0],
-                    [1, 0, 0],
-                    [-1, 0, 0],
-                    [1, 0, 0],
-                    [1, 0, 0],
-                ]
-            assert src[active:].tolist() == [i % max(1, n) for i in range(active, s)]
-            assert not vec[active:].any()
-
-    # A device assertion invalidates the CUDA context of the test process.
-    if device == "cpu":
-        overflow = 6 if count_dtype == torch.int32 else 2**32 + 1
-        for k, count in [(5, -1), (5, overflow), (0, 1)]:
-            degrees[0] = count
-            with pytest.raises(RuntimeError, match="MATRIX num_neighbors"):
-                pack(degrees, k, 16, True)

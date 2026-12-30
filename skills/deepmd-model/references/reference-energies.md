@@ -1,9 +1,9 @@
 # Fix and verify isolated-atom energies
 
-For ordinary energy training, DeePMD-kit estimates a constant bias per
-element from total energies. At fixed composition those totals only
-constrain a sum of biases. A fitted oxygen bias in a water model need
-not equal an isolated oxygen energy.
+With only frame energy labels, DeePMD-kit estimates a constant bias
+per element from the totals. At fixed composition the labels constrain
+only one combination of biases. A fitted oxygen bias in a water model
+can differ from the isolated oxygen energy.
 
 To reproduce isolated atoms, compute them with the same electronic
 structure method, pseudopotentials, energy convention and units as
@@ -18,19 +18,20 @@ electronic and magnetic reference state for each element explicitly.
 | Assigned                         | `false`                        | The supplied value fixes the bias. The learned contribution at isolation can be nonzero.                                                           |
 | Assigned                         | `true`                         | The model subtracts its own isolated-atom prediction and adds the supplied bias. In the reference state, an isolated atom has the assigned energy. |
 
-Both `v20261111` families request `vacuum_ref`. Seeing `true` in the
-expanded input alone cannot establish an isolated-atom constraint.
-Check the accompanying table and evaluate a single atom. Hand-written
-energy fittings default to `false`. Leave `fitting_net.atom_ener` unset
-when using `vacuum_ref`.
+The `v20261111` DPA4.5 and DPA4C presets enable `vacuum_ref`. To fix
+isolated energies, also assign `preset_out_bias.energy` and test each
+atom in its reference state. Hand-written energy fittings default to
+`false`. Leave `fitting_net.atom_ener` unset when using `vacuum_ref`.
 
 The subtracted value comes from the same network with an isolated atom
 of the same type, the reference electronic state and the same auxiliary
 fitting parameters. A different electronic state or moment can have
 a learned energy difference. Atoms far apart in one molecule still
 share its total charge and multiplicity. Their energy need not approach
-the sum of the separate atomic references. Check any additional energy
-terms separately.
+the sum of the separate atomic references. Check any additional energy terms
+separately. When reusing an earlier `pt_expt` checkpoint, check both
+isolated atoms and representative structures. See the padding conventions
+in `dp skills read deepmd-model references/descriptors.md`.
 
 ## Choose the table format
 
@@ -50,14 +51,15 @@ An assigned output requires values for every contributing element
 present in the training data. Extra table symbols outside the model
 type map are ignored. The model stores the resolved values.
 
-Check the available tables and their coverage offline. `mptraj` uses
-VASP free energy `TOTEN`, `openmd` uses ABACUS PBE plane waves and
-`omol25` specifies neutral ground-state multiplicities. The other tables
-are `domain_cluster`, `omat24`, `omc25` and `odac25`. The four UMA
-tables ending in `24` or `25` come from fairchem (MIT license).
-The OpenMD values use non-spin-polarized atoms at finite smearing.
-The La entry uses the last energy before full convergence. Use a
-table only when its reference matches your labels.
+Check the available tables and their element coverage offline. Use
+a table only when its reference matches your labels.
+
+- `mptraj` uses VASP free energy `TOTEN`.
+- The UMA tables `omat24`, `omol25`, `omc25` and `odac25` come from
+  fairchem (MIT license). `omol25` specifies neutral ground-state
+  multiplicities.
+- `openmd` uses ABACUS PBE plane waves and non-spin-polarized atoms at
+  finite smearing. OpenMD uses the final unconverged energy for La.
 
 ```bash
 python - <<'PY'
@@ -71,11 +73,12 @@ PY
 
 ## Assign the state of each isolated atom
 
-When `descriptor.add_chg_spin_ebd` is enabled, give both `charge` and
-`multiplicity` with `value`. If a table entry omits the pair, it takes
-`descriptor.default_chg_spin`. With no default, declare both fields for
-each assigned type. These atomic states are distinct from the frame
-states in `charge_spin.npy`.
+With `vacuum_ref` and `descriptor.add_chg_spin_ebd` enabled, each
+assigned energy uses `descriptor.default_chg_spin` unless you supply
+both `charge` and `multiplicity` alongside `value`. Without a default,
+supply both fields for every assigned type. The model stores these
+atomic reference states separately from the frame conditions in
+`charge_spin.npy`.
 
 For a native magnetic model, `spin` in a table entry is a **magnitude**
 in the units of the input moments. If omitted it defaults to the neutral

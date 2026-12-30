@@ -33,6 +33,34 @@ size_t compact_dual_bytes(const Dual& view) {
          (host.data() == device.data() ? 0 : compact_view_bytes(device));
 }
 
+// Both passes of the explicit and counted CSR builds select the same
+// physical image in LAMMPS units. Only accepted bonds are converted to
+// model units, even when the output vector has single precision.
+struct ModelNeighborBond {
+  int atom, source;
+  double dx, dy, dz, length2;
+
+  template <class Coordinates, class Mapping>
+  KOKKOS_INLINE_FUNCTION bool select(int entry,
+                                     const Mapping& nodes,
+                                     const Coordinates& x,
+                                     double xi,
+                                     double yi,
+                                     double zi,
+                                     double cutsq) {
+    atom = entry & NEIGHMASK;
+    source = nodes(atom);
+    if (source < 0) {
+      return false;
+    }
+    dx = x(atom, 0) - xi;
+    dy = x(atom, 1) - yi;
+    dz = x(atom, 2) - zi;
+    length2 = dx * dx + dy * dy + dz * dz;
+    return length2 < cutsq;
+  }
+};
+
 // Real atoms occupy contiguous model rows, with owners before sources.
 // An extended domain keeps the ghost suffix. With image folding it keeps
 // only the first copy of each remote tag. A single rank instead resolves
@@ -86,11 +114,10 @@ class CanonicalNodesKokkos : protected Pointers {
              bool multi_rank,
              bool fold_images) {
     extended = multi_rank;
-    unique_sources = extended && fold_images;
-    if (unique_sources && atom->map_style == Atom::MAP_NONE) {
-      error->all(FLERR, "Canonical image folding requires atom_modify map yes");
-    }
+    unique_sources =
+        extended && fold_images && atom->map_style != Atom::MAP_NONE;
     cached_nlocal_ = cached_nghost_ = -1;
+    cached_build_ = -1;
     candidates = {};
     refreshed = false;
     if (d_type_map.is_allocated() && host_type_map == type_idx_map) {
@@ -136,23 +163,25 @@ class CanonicalNodesKokkos : protected Pointers {
     KOKKOS_INLINE_FUNCTION
     void operator()(const int ii, int& longest, std::int64_t& total) const {
       const int i = ilist(ii);
-      const int count = numneigh(i);
+      const int count = loc2model(i) >= 0 ? numneigh(i) : 0;
       longest = count > longest ? count : longest;
-      total += loc2model(i) >= 0 ? count : 0;
+      total += count;
     }
   };
 
   // A neighbor list bounds every fill until its centers or their membership
   // change. The longest list selects the kernel and the total bounds storage.
-  void prepare(NeighListKokkos<DeviceType>* list, bool sync_membership) {
-    refresh(sync_membership);
+  void prepare(const NeighListKokkos<DeviceType>& list) {
+    refresh(true);
     if (refreshed || candidates.longest < 0) {
       Kokkos::parallel_reduce(
           "compact_canonical:candidates",
-          Kokkos::RangePolicy<DeviceType>(0, list->inum),
-          CountCandidates{list->d_ilist, list->d_numneigh, d_loc2model},
+          Kokkos::RangePolicy<DeviceType>(0, list.inum),
+          CountCandidates{list.d_ilist, list.d_numneigh, d_loc2model},
           Kokkos::Max<int>(candidates.longest),
           Kokkos::Sum<std::int64_t>(candidates.total));
+      // An empty partition has no rows to replace the reduction identity.
+      candidates.longest = std::max(0, candidates.longest);
     }
   }
 
@@ -160,8 +189,9 @@ class CanonicalNodesKokkos : protected Pointers {
   // model nodes between two LAMMPS neighbor-list rebuilds.
   void refresh(bool sync_membership) {
     const int nlocal = atom->nlocal, nall = nlocal + atom->nghost;
-    bool need = neighbor->ago == 0 || cached_nlocal_ != nlocal ||
-                cached_nghost_ != atom->nghost;
+    // An intermittent pair may miss the step on which the list was built.
+    bool need = cached_build_ != neighbor->ncalls || neighbor->ago == 0 ||
+                cached_nlocal_ != nlocal || cached_nghost_ != atom->nghost;
     if (!need && has_null_types && nall > 0) {
       atomKK->sync(execution_space, TYPE_MASK);
       const auto type = atomKK->k_type.template view<DeviceType>();
@@ -209,6 +239,7 @@ class CanonicalNodesKokkos : protected Pointers {
     }
     cached_nlocal_ = nlocal;
     cached_nghost_ = atom->nghost;
+    cached_build_ = neighbor->ncalls;
   }
 
   // An extended domain can regain ghost rows after migration without
@@ -309,8 +340,10 @@ class CanonicalNodesKokkos : protected Pointers {
       if (unique_sources) {
         const int slot = atom->map(atom->tag[j]);
         if (slot < 0 || slot >= nall) {
-          error->one(FLERR, "Missing canonical source for atom {}",
-                     atom->tag[j]);
+          error->one(FLERR,
+                     "LAMMPS atom map returned slot {} for atom ID {}. "
+                     "Expected a slot in [0, {}).",
+                     slot, atom->tag[j], nall);
         }
         auto& row = representatives[slot];
         if (row >= 0) {
@@ -327,6 +360,7 @@ class CanonicalNodesKokkos : protected Pointers {
     d_model2loc = publish(k_model2loc);
   }
 
+  bigint cached_build_ = -1;
   int cached_nlocal_ = -1, cached_nghost_ = -1;
   std::vector<int> host_type_map;
   std::vector<std::int64_t> mapped_types;

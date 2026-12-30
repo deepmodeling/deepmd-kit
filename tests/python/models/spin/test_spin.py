@@ -92,8 +92,11 @@ def test_virtual_scale_layouts() -> None:
     np.testing.assert_allclose(magnetic.get_virtual_scale(), expected)
     np.testing.assert_allclose(magnetic.get_virtual_scale_mask(), expected)
     np.testing.assert_allclose(by_type.get_virtual_scale_mask(), expected)
-    scalar = Spin(active, 0.1)
-    np.testing.assert_allclose(scalar.get_virtual_scale(), [0.1] * 4)
+    scalar = Spin(active, 1)
+    np.testing.assert_array_equal(scalar.get_virtual_scale(), [1.0] * 4)
+    for invalid in (True, np.inf, [np.nan, -1.0, 0.0, 1.0]):
+        with pytest.raises(ValueError, match="finite real"):
+            Spin(active, invalid)
     assert scalar.get_pair_exclude_types() == by_type.get_pair_exclude_types()
 
 

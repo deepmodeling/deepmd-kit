@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Radial derivatives at contact and finite differences of complete model energies."""
 
-import copy
-
 import numpy as np
 import pytest
 import torch
@@ -18,91 +16,28 @@ from deepmd.execution.runtime import (
     env,
 )
 
+from ....cases.data.long_range import (
+    _periodic_case,
+)
 from ....cases.models.long_range import (
     KERNELS,
     _config,
-    _periodic_model,
 )
 from ...support.long_range import (
-    _message_sensitive,
+    _assert_energy_derivatives,
     _model,
+    _periodic_model,
     _tensor,
 )
-from .reference import (
-    _periodic_case,
+from ...support.torch_module import (
+    message_sensitive_descriptor,
 )
-
-
-def _assert_energy_derivatives(
-    model: torch.nn.Module,
-    coord: np.ndarray,
-    atype: np.ndarray,
-    box: np.ndarray | None = None,
-    *,
-    force_atol: float,
-    virial_atol: float | None = None,
-    hessian_atol: float | None = None,
-) -> None:
-    """Batch the two signs of every Cartesian or strain perturbation."""
-    types = _tensor(atype, torch.int64)
-    cell = None if box is None else _tensor(box)
-    out = model(_tensor(coord), types, box=cell)
-
-    def negative_slope(samples: torch.Tensor, step: float) -> np.ndarray:
-        minus, plus = samples.detach().chunk(2)
-        return ((minus - plus) / (2 * step)).cpu().numpy()
-
-    def displace(step: float) -> dict[str, torch.Tensor]:
-        delta = np.eye(coord.size).reshape(coord.size, -1, 3) * step
-        positions = np.concatenate((coord - delta, coord + delta))
-        cells = None if cell is None else cell.repeat(len(positions), 1, 1)
-        return model(_tensor(positions), types.repeat(len(positions), 1), box=cells)
-
-    step = 1e-5
-    displaced = displace(step)
-    force_fd = negative_slope(displaced["energy"], step).reshape(coord.shape)
-    assert np.isfinite(force_fd).all() and np.any(force_fd)
-    np.testing.assert_allclose(
-        out["force"].detach().cpu().numpy(), force_fd, atol=force_atol
-    )
-
-    if virial_atol is not None:
-        # Positions and cell vectors transform together at fixed fractional
-        # coordinates. The first virial index is the displaced component.
-        delta = np.eye(9).reshape(9, 3, 3) * step
-        strain = np.concatenate((np.eye(3) - delta, np.eye(3) + delta))
-        transform = strain.transpose(0, 2, 1)
-        samples = model(
-            _tensor(coord @ transform),
-            types.repeat(len(strain), 1),
-            box=None if box is None else _tensor(box @ transform),
-        )
-        virial_fd = negative_slope(samples["energy"], step)
-        np.testing.assert_allclose(
-            out["virial"].detach().cpu().numpy().reshape(3, 3),
-            virial_fd.reshape(3, 3),
-            atol=virial_atol,
-        )
-
-    if hessian_atol is not None:
-        hessian_model = copy.deepcopy(model)
-        hessian_model.enable_hessian()
-        hessian = hessian_model(_tensor(coord), types, box=cell)["hessian"]
-        hessian = hessian.detach().cpu().numpy().reshape(coord.size, coord.size)
-        if box is None:
-            step = 5e-6
-            displaced = displace(step)
-        hessian_fd = negative_slope(displaced["force"], step)
-        hessian_fd = hessian_fd.reshape(coord.size, coord.size).T
-        np.testing.assert_allclose(hessian, hessian_fd, atol=hessian_atol)
-        np.testing.assert_allclose(hessian, hessian.T, atol=1e-10)
 
 
 def test_bridged_force_matches_finite_differences() -> None:
     """The composition differentiates the complete energy once through the shared graph."""
     config = _config("les", constraint=None)
-    # The clamp freezes the separation the descriptor reads below its inner
-    # fraction, which would put a kink into the energy along a finite step.
+    # Disable the clamp to isolate the derivatives of the summed energy.
     config.update(type_map=["O", "H"], bridging_method="ZBL", bridging_clamp=None)
     model = get_model(config).to(env.DEVICE).eval()
     rng = np.random.default_rng(5)
@@ -124,7 +59,8 @@ def test_force_virial_hessian_match_finite_differences(
     atype = np.array([[0, 1, 0, 1]])
     if descriptor == "dpa4":
         # Zero-initialized residuals would make the descriptor edge independent.
-        model = _message_sensitive(model)
+        atomic = model.atomic_model
+        atomic.descriptor = message_sensitive_descriptor(atomic.descriptor)
         displaced = coord.copy()
         displaced[0, 0, 0] += 0.07
         types = _tensor(atype, torch.int64)
@@ -132,7 +68,13 @@ def test_force_virial_hessian_match_finite_differences(
         shift = model(_tensor(displaced), types)["energy"] - energy
         assert shift.abs().item() > 1e-4
     _assert_energy_derivatives(
-        model, coord, atype, force_atol=1e-8, virial_atol=1e-8, hessian_atol=1e-6
+        model,
+        coord,
+        atype,
+        force_atol=1e-8,
+        virial_atol=1e-8,
+        hessian_atol=1e-6,
+        hessian_step=5e-6,
     )
 
 

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "canonical_reduction.cuh"
 #include "comm/border_exchange.h"
 #include "workspace/gpu/nv/workspace.h"
 
@@ -79,10 +80,6 @@ struct EdgeTiles {
     const Index end = extent() - first < width ? extent() : first + width;
     return {first, end, destination};
   }
-};
-
-struct Row {
-  Index node, first, end;
 };
 
 // A contiguous range of CSR rows, a halo permutation, or a list of the

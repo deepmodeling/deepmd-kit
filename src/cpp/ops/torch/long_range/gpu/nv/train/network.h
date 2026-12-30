@@ -13,6 +13,8 @@ struct Layer {
   bool residual = false;
 };
 
+// A gated hidden layer computes value * tanh(gate) without a residual
+// connection or a timestep.
 struct Network {
   std::vector<Layer> layers;
   bool gated;

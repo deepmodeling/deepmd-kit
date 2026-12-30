@@ -9,22 +9,23 @@ from typing import (
     TYPE_CHECKING,
 )
 
-import torch
 from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.execution.geometry.communication import (
+    BorderPlan,
+)
 from deepmd.execution.graph import (
     GraphInputs,
-)
-from deepmd.execution.neighbor.canonical_graph import (
-    BorderPlan,
 )
 from deepmd.execution.neighbor.csr import (
     validate_graph_csr_for_export,
 )
 
 if TYPE_CHECKING:
+    import torch
+
     from deepmd.export.inputs import (
         TraceInputs,
     )
@@ -91,9 +92,7 @@ def trace_graph(
             do_atomic_virial=do_atomic_virial,
             comm_dict=comm,
             n_global=n_global,
-            # The external positions are double precision, even when the
-            # selected endpoints and force accumulation use single precision.
-            input_precision=torch.float64 if limit is not None or molecular else None,
+            input_precision=graph.external_precision,
         )
 
     return make_fx(lower, tracing_mode="symbolic", _allow_non_fake_inputs=True)(

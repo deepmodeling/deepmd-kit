@@ -1,95 +1,131 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+"""Binding model inputs and labels to training tasks and losses."""
+
+from pathlib import (
+    Path,
+)
+
 import numpy as np
 import pytest
+import torch
 
+from deepmd.data.array.system import (
+    DeepmdDataSystem,
+)
 from deepmd.data.batch import (
     next_training_batch,
 )
-from deepmd.data.fields import (
-    DataBatch,
+from deepmd.data.progress import (
+    preserve_training_data_progress,
 )
-from deepmd.data.stat_file import (
-    StatFileSpec,
+from deepmd.data.samples import (
+    make_stat_input,
 )
 from deepmd.dpmodel.stats.bias import (
     compute_output_stats,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
+from deepmd.train.batches import (
+    to_device,
+)
+from deepmd.train.loss import (
+    EnergyLoss,
+)
 from deepmd.train.tasks import (
-    iter_training_task_configs,
+    get_additional_data_requirement,
+)
+from deepmd.train.workflow import (
+    get_trainer,
+    resolve_training,
+)
+
+from ...cases.data.columns import (
+    write_system,
+)
+from ...cases.models.energy import (
+    energy_model_params,
 )
 
 
-def test_training_task_config_preserves_stat_file_mode() -> None:
-    config = {
-        "model": {},
-        "training": {
-            "training_data": {},
-            "stat_file": "stat.hdf5",
-            "stat_file_mode": "read",
-        },
+def test_training_outputs_protect_statistics(training_config: dict) -> None:
+    """Read-only statistics must already exist and survive output conflicts."""
+    path = Path("stat.hdf5")
+    training = training_config["training"]
+    training.update(stat_file=str(path), stat_file_mode="read", numb_steps=1)
+    with pytest.raises(FileNotFoundError, match="read mode"):
+        get_trainer(training_config)
+    training["stat_file_mode"] = "update"
+    get_trainer(training_config).run()
+    stored = path.read_bytes()
+    training.update(stat_file_mode="read", disp_file=str(path))
+    with pytest.raises(ValueError, match="conflicts with input"):
+        get_trainer(training_config)
+    assert path.read_bytes() == stored
+
+
+def test_property_cannot_replace_a_model_input(training_config: dict) -> None:
+    """The data reader routes fparam to inputs even for an unconditional model."""
+    training_config["model"]["fitting_net"] = {
+        "type": "property",
+        "property_name": "fparam",
+        "neuron": [4],
     }
-
-    task = next(iter_training_task_configs(config))
-
-    assert task.stat_file_spec == StatFileSpec("stat.hdf5", "read")
-
-
-def test_output_statistics_count_labeled_frames_across_sources() -> None:
-    """An unlabeled source and padded slots do not change the fitted bias."""
-    plain = {"natoms": np.array([[1, 1, 1]])}
-    labeled = {"energy": np.array([[1.0]]), "find_energy": True}
-    padded = {
-        "natoms": np.tile([2, 2, 2], (2, 1)),
-        "real_natoms_vec": np.tile([2, 2, 1], (2, 1)),
-        "energy": np.array([[5.0], [9.0]]),
-        "find_energy": True,
-    }
-    # Three frames with one physical atom each contribute equal weight.
-    bias, std = compute_output_stats([plain, plain | labeled, padded], 1, "energy")
-    np.testing.assert_allclose(bias["energy"], [[5.0]])
-    np.testing.assert_allclose(std["energy"], [[np.std([1.0, 5.0, 9.0])]])
+    training_config["loss"] = {"type": "property"}
+    with pytest.raises(ValueError, match="label 'fparam' conflicts"):
+        get_trainer(*resolve_training(training_config))
 
 
-@pytest.mark.parametrize("valid", [False, True])
-def test_training_filter_retries_empty_batches_and_preserves_ragged_fields(
-    valid: bool,
+@pytest.mark.parametrize("default", [None, [0.0, 1.0]])
+def test_fparam_data_requirement(default: list[float] | None) -> None:
+    """Frame parameters are mandatory unless the fitting supplies a default."""
+    params = energy_model_params()
+    params["fitting_net"].update(numb_fparam=2, numb_aparam=0, default_fparam=default)
+    (field,) = get_additional_data_requirement(get_model(params))
+    assert field.key == "fparam"
+    assert field.ndof == 2
+    assert field.must is (default is None)
+    if default is None:
+        assert field.source_policy == "tracked"
+        assert field.default == 0.0
+    else:
+        assert field.source_policy == "default"
+        np.testing.assert_array_equal(field.default, default)
+
+
+@pytest.mark.parametrize("force_set", [0, 1])
+def test_mixed_set_statistics_and_force_gradient(
+    tmp_path: Path, force_set: int
 ) -> None:
-    class Data:
-        def __init__(self) -> None:
-            self.calls = 0
+    """Each label contributes exactly once regardless of which set is read first."""
+    sets = [
+        {"coord": np.array([[1.0, 0.0, 0.0]]), "force": np.full((1, 3), 3.0)},
+        {"coord": np.array([[4.0, 0.0, 0.0]]), "energy": np.array([[7.0]])},
+    ]
+    if force_set:
+        sets.reverse()
+    (tmp_path / "nopbc").touch()
+    system = write_system(tmp_path, np.array([0]), sets)
+    loss = EnergyLoss(starter_learning_rate=1.0, start_pref_e=1.0, start_pref_f=1.0)
+    data = DeepmdDataSystem([system], "mixed:2")
+    data.add_data_requirements(loss.label_requirement)
+    with preserve_training_data_progress({"statistics": data}):
+        samples = make_stat_input(data, nbatches=2)
+        bias, _ = compute_output_stats(samples, 1, "energy")
+    np.testing.assert_allclose(bias["energy"], [[7.0]])
 
-        def get_batch(self) -> dict[str, np.ndarray]:
-            self.calls += 1
-            # An all-virtual frame has no rows on the flat node axis.
-            # Three frames and three nodes still require different masks.
-            keep = 1.2 if valid and self.calls == 2 else 0.2
-            return DataBatch(
-                {
-                    "atype": np.array([0, 1, 1]),
-                    "coord": np.arange(9).reshape(3, 3),
-                    "force": np.arange(9).reshape(3, 3),
-                    "find_force": np.array([True, False, True]),
-                    "n_node": np.array([2, 0, 1]),
-                    "energy": np.array([[7.0], [0.0], [0.5]]),
-                    "find_pair_margin": np.asarray(True),
-                    "pair_margin": np.array([[0.2], [keep], [keep]]),
-                },
-                per_atom_strides={"atype": 1, "coord": 1, "force": 1},
-            )
-
-        def get_batch_pass_length(self) -> int:
-            return 2
-
-    data = Data()
-    if not valid:
-        with pytest.raises(RuntimeError, match="No training frame of task 'test'"):
-            next_training_batch(data, filter_enabled=True, task_key="test")
-        assert data.calls == 2
-        return
-    batch = next_training_batch(data, filter_enabled=True, task_key="test")
-    assert data.calls == 2
-    np.testing.assert_array_equal(batch["n_node"], [0, 1])
-    np.testing.assert_array_equal(batch["atype"], [1])
-    np.testing.assert_array_equal(batch["force"], [[6, 7, 8]])
-    np.testing.assert_array_equal(batch["find_force"], [False, True])
-    np.testing.assert_array_equal(batch["energy"], [[0.0], [0.5]])
+    inputs, labels = to_device(next_training_batch(data))
+    coord = inputs["coord"]
+    weight = coord.new_tensor(1.0, requires_grad=True)
+    model = {
+        "energy": torch.full_like(labels["energy"], 7.0),
+        "force": (coord[:, :1] * weight).expand(-1, 3),
+        "mask": inputs["atype"] >= 0,
+    }
+    value, metrics = loss(1.0, 1, model, labels)
+    value.backward()
+    # Only x = 1 carries force labels. The objective is (w - 3)^2.
+    assert value.item() == 4.0
+    assert metrics["rmse_f"].item() == 2.0
+    assert weight.grad.item() == -4.0

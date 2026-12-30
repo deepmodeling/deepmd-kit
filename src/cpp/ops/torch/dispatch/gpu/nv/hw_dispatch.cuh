@@ -27,10 +27,7 @@ inline int adaptive_persistent_blocks(KernelT kernel,
     return 0;
   }
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) {
-    cudaGetLastError();
-    return static_cast<int>(std::min<int64_t>(work_tiles, 1));
-  }
+  workspace::check_cuda(cudaGetDevice(&dev));
   const void* kptr = reinterpret_cast<const void*>(kernel);
   const auto key = std::make_tuple(dev, kptr, threads, dynamic_smem_bytes);
   thread_local std::map<std::tuple<int, const void*, int, size_t>, int64_t>

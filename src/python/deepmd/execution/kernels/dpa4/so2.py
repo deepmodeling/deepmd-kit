@@ -18,7 +18,7 @@ from deepmd.dpmodel.descriptor.dpa4_nn.activation import (
     GatedActivation,
 )
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
-    compact_degree_kernel_layout,
+    compact_degree_kernel_size,
 )
 from deepmd.dpmodel.nn.network import (
     Identity,
@@ -50,7 +50,7 @@ def rotate_mix_supported(conv: SO2Convolution) -> bool:
         and conv.so2_focus_dim in (32, 64, 96, 128)
         and conv.node_wise_grid_product is None
         and conv.so2_linears[0].weight_m0.dtype is torch.float32
-        and (mixer is None or (mixer.mode == "degree_channel" and 1 <= mixer.rank <= 4))
+        and (mixer is None or (uniform_mixer(mixer) and mixer.rank <= 4))
     )
 
 
@@ -136,8 +136,7 @@ def split_precomposed_radial(
     conv : SO2Convolution
         The convolution consuming the coefficients.
     radial_feat : Tensor
-        Compact degree kernel followed by the ``l = 0`` radial features
-        or their precomposed single-head logit.
+        Compact degree kernel followed by the ``l = 0`` radial features.
 
     Returns
     -------
@@ -146,8 +145,7 @@ def split_precomposed_radial(
     rad_l0 : Tensor
         ``l = 0`` radial features with shape (E, 1, C_wide), a strided view
         standing in for the per-degree features, of which every consumer of a
-        precomposed block reads only the ``l = 0`` row. The precomposed
-        single-head logit occupies one column with shape (E, 1).
+        precomposed block reads only the ``l = 0`` row.
 
     Raises
     ------
@@ -155,14 +153,12 @@ def split_precomposed_radial(
         If the packed width differs from the mixer and attention widths.
     """
     n_kc = conv.radial_degree_mixer.proj_out_dim
-    attention_width = 1 if conv._precomposed_radial_logit else conv.hidden_channels
+    attention_width = conv.hidden_channels
     if radial_feat.shape[1] != n_kc + attention_width:
         raise ValueError(
             f"precomposed radial coefficients must have width {n_kc} + "
             f"{attention_width}; got {radial_feat.shape[1]}"
         )
-    if conv._precomposed_radial_logit:
-        return radial_feat[:, :n_kc], radial_feat[:, n_kc:]
     return radial_feat[:, :n_kc], radial_feat[:, None, n_kc:]
 
 
@@ -189,11 +185,9 @@ def degree_kernel(
             f"expected channel basis with shape {(rows, mixer.channels)}, "
             f"got {tuple(basis.shape)}"
         )
-    layout = compact_degree_kernel_layout(conv.lmax, 1, mixer.rank)
-    if kc.shape[1] != layout.projection_width:
-        raise ValueError(
-            f"expected {layout.projection_width} compact degree columns, got {kc.shape[1]}"
-        )
+    width = compact_degree_kernel_size(conv.lmax, 1) * mixer.rank
+    if kc.shape[1] != width:
+        raise ValueError(f"expected {width} compact degree columns, got {kc.shape[1]}")
     return rad_feat, kc, basis, mixer.rank
 
 
@@ -210,14 +204,11 @@ def value_radial_inputs(
 def value_wigner_operand(conv: SO2Convolution, edge_cache: EdgeCache) -> Tensor:
     """Wigner operand of the value and attention streams.
 
-    The dense block-diagonal blocks are the general interface: the array-API
-    rotation, the dense rotation kernels and the zonal coupling gather all read
-    arbitrary entries of them. A block whose fused inference path reads only the
-    structural non-zeros never needs them, and the operators consume one packed
-    run per edge instead (see :mod:`.triton.sezm.wigner_packed`). The transposed
-    rotate-back of the attention span reads the same run. A slot addresses an entry
-    ``(row, column)`` of ``D``, and ``Dt = D^T`` at ``(column, row)`` is that
-    slot.
+    General rotations and zonal gathers can address arbitrary entries of the
+    block-diagonal matrices. When every consumer reads only the structural
+    nonzeros, one packed run per edge serves both directions. The slot for
+    ``D[row, column]`` also stores ``Dt[column, row]`` in the inverse rotation.
+    See :mod:`deepmd.execution.kernels.dpa4.gpu.nv.triton.wigner_packed`.
 
     Parameters
     ----------
@@ -240,11 +231,7 @@ def value_wigner_operand(conv: SO2Convolution, edge_cache: EdgeCache) -> Tensor:
     """
     if edge_cache.D_full is not None:
         return edge_cache.D_full
-    provider = (
-        getattr(conv, "_cuda_value_train", None)
-        if getattr(conv, "training", False)
-        else getattr(conv, "_inference_runs", None)
-    )
+    provider = conv.wigner_provider()
     if provider is None:
         raise RuntimeError(
             "the value stream has no Wigner operand: the dense blocks were "

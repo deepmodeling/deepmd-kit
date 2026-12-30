@@ -7,13 +7,15 @@
 #include <cstdint>
 #include <deque>
 #include <memory_resource>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include "math/gpu/nv/dual.cuh"
-#include "workspace/gpu/nv/workspace.h"
+#include "math/gpu/nv/training_scalar.cuh"
+#include "train/gpu/nv/graph/graph.h"
 
 #ifdef __CUDACC__
 #include <cuda_bf16.h>
@@ -23,10 +25,8 @@
 namespace deepmd::training {
 
 using workspace::check_cuda;
-using workspace::Index;
 using workspace::require;
 using workspace::WorkspaceArena;
-using D = Dual<float>;
 
 // The program precision selects compact storage and GEMM input types.
 // Full-precision fields and accumulators are independent of this selection.
@@ -59,66 +59,6 @@ inline void dispatch_precision(Precision p, Fn fn) {
   } else {
     fn(std::integral_constant<Precision, Precision::FP32>{});
   }
-}
-
-template <class S>
-__device__ inline S scalar(float x) {
-  if constexpr (std::is_same_v<S, D>) {
-    return {x, 0.f};
-  } else {
-    return x;
-  }
-}
-
-__device__ inline float primal(float x) { return x; }
-__device__ inline float primal(D x) { return x.v; }
-__device__ inline float tangent(float) { return 0; }
-__device__ inline float tangent(D x) { return x.d; }
-
-__device__ inline float exp_s(float x) { return expf(x); }
-__device__ inline D exp_s(D x) {
-  float y = expf(x.v);
-  return {y, x.d * y};
-}
-__device__ inline float log_s(float x) { return logf(x); }
-__device__ inline D log_s(D x) { return {logf(x.v), x.d / x.v}; }
-__device__ inline float tanh_s(float x) { return tanhf(x); }
-__device__ inline D tanh_s(D x) {
-  float y = tanhf(x.v);
-  return {y, x.d * (1.f - y * y)};
-}
-__device__ inline float sqrt_s(float x) { return sqrtf(x); }
-__device__ inline D sqrt_s(D x) {
-  float y = sqrtf(x.v);
-  return {y, x.d / (2.f * y)};
-}
-__device__ inline float rsqrt_s(float x) { return rsqrtf(x); }
-__device__ inline D rsqrt_s(D x) {
-  float y = rsqrtf(x.v);
-  return {y, -0.5f * x.d * y * y * y};
-}
-__device__ inline float sigmoid_s(float x) { return 1.f / (1.f + expf(-x)); }
-__device__ inline D sigmoid_s(D x) {
-  float y = sigmoid_s(x.v);
-  return {y, x.d * (1.f - y) * y};
-}
-template <class S>
-__device__ S log1p_s(S x) {
-  if constexpr (std::is_same_v<S, D>) {
-    return {log1pf(x.v), x.d / (1.f + x.v)};
-  } else {
-    return log1pf(x);
-  }
-}
-
-template <class S>
-__device__ inline S softplus_s(S x) {
-  return primal(x) > 0.f ? x + log1p_s(exp_s(-x)) : log1p_s(exp_s(x));
-}
-
-template <class S>
-__device__ inline S silu_s(S x) {
-  return x * sigmoid_s(x);
 }
 #endif
 
@@ -269,17 +209,43 @@ struct Field {
 #endif
 };
 
-using Var = Field*;
-
-struct Graph {
-  Index nodes, edges, frames, real;
-  const Index *src, *dst, *type, *frame, *global;
-  const Index *src_ptr, *dst_ptr, *src_order, *original;
-  const bool* mask;
-  const float* charge;
-
-  __device__ bool active(Index edge) const { return edge < dst_ptr[real]; }
+// Externally owned weights have the same host planning metadata as computed
+// values. Device kernels receive only the Field base of a slot.
+enum class Storage {
+  External,
+  Node,
+  Temporary,
+  Anchor,
+  Parameter,
+  Constant,
+  View
 };
+
+enum class Adjoint { Separate, OutputOnly, LastUse };
+
+struct Slot : Field {
+  Slot() = default;
+  Slot(float* data, Index n, int width)
+      : Field{data, nullptr, nullptr, nullptr, n, width} {
+    parameter = true;
+  }
+
+  Storage storage = Storage::External;
+  Adjoint adjoint = Adjoint::Separate;
+  bool assigned = false;
+  bool skip_input = false;
+  bool clear_tape() const { return !skip_input && needs_clear(); }
+  bool needs_clear() const { return !(exclusive || assigned); }
+  Slot* replacement = nullptr;
+  bool crosses_stage = false;
+  bool geometric = false;
+  // Zero input conversions can still require a packed output cotangent.
+  Index operand_count = -1;
+  Index offset = 0;
+  Slot* base = nullptr;
+};
+
+using Var = Slot*;
 
 enum class Head { Energy, Property, Descriptor };
 
@@ -356,7 +322,7 @@ inline void dispatch(Run run, Fn fn) {
 
 struct Inputs {
   size_t first_active = 0;
-  std::vector<Field> weights;
+  std::vector<Slot> weights;
   struct Buffer {
     std::variant<const float*, const double*, const Index*, const bool*> data;
     Index size;
@@ -364,12 +330,27 @@ struct Inputs {
   std::vector<Buffer> buffers;
   std::vector<Index> integers;
   std::vector<double> reals;
+  size_t int_index = 0, real_index = 0;
+
+  int integer();
+  float real();
+  Config read_config(bool coupled, Pass pass);
+
+  template <class T>
+  static T& next(std::vector<T>& items, size_t& index, const char* name) {
+    if (index >= items.size()) {
+      throw std::invalid_argument(std::string("Missing CUDA training ") + name +
+                                  " at index " + std::to_string(index) +
+                                  ", received " + std::to_string(items.size()));
+    }
+    return items[index++];
+  }
 };
 
 class Program {
  public:
   using Builder = void (*)(Program&);
-  Program(Graph graph, Inputs inputs, Pass pass, Builder build, bool coupled);
+  Program(Graph graph, Inputs inputs, Pass pass, Builder build, Config config);
   const Graph graph;
   const Pass pass;
   Config cfg;
@@ -388,15 +369,23 @@ class Program {
   Var prepare_weight(Var w, Index count);
   template <class T>
   const T* buffer(Index size = -1) {
-    const auto& tensor = inputs_.buffers.at(buffer_index_++);
+    const auto index = buffer_index_;
+    const auto& tensor = Inputs::next(inputs_.buffers, buffer_index_, "buffer");
     const auto* value = std::get_if<const T*>(&tensor.data);
-    require(value != nullptr, "Unexpected CUDA training buffer dtype");
-    require(size < 0 || tensor.size == size,
-            "Unexpected CUDA training buffer extent");
+    if (!value) {
+      throw std::invalid_argument("Unexpected dtype for CUDA training buffer " +
+                                  std::to_string(index));
+    }
+    if (size >= 0 && tensor.size != size) {
+      throw std::invalid_argument(
+          "CUDA training buffer " + std::to_string(index) + " has " +
+          std::to_string(tensor.size) + " elements. Expected " +
+          std::to_string(size) + ".");
+    }
     return *value;
   }
-  int integer();
-  float real();
+  int integer() { return inputs_.integer(); }
+  float real() { return inputs_.real(); }
 
   Var node(Index rows, int width);
   Var temp(Index rows, int width);
@@ -430,6 +419,8 @@ class Program {
       record(y, kernel, true);
     }
   }
+  // The first nonempty output schedules the entire kernel. All nonempty
+  // outputs must have the same traversal and retention requirements.
   template <class Kernel>
   void step(std::initializer_list<Var> outputs, Kernel kernel) {
     for (Var y : outputs) {
@@ -492,7 +483,7 @@ class Program {
   Var cat(const std::vector<Var>& xs);
   Var gather(Var x, const Index* index, Index count);
 
-  Index tape_bytes() const;
+  Index tape_bytes();
   void allocate(WorkspaceArena& work,
                 WorkspaceArena& tape,
                 Index block_size,
@@ -507,27 +498,13 @@ class Program {
   void reverse(Run run);
   Index scratch_size() const { return scratch_; }
   Index operand_size() const { return operands_; }
+  // Packed matrices use eight-element alignment for cuBLASLt.
+  static Index packed_size(Index count, bool packed) {
+    return packed ? 0 : ((count + 7) & ~Index(7));
+  }
   void operands(Var result, Index count);
 
  private:
-  enum class Storage { Node, Temporary, Anchor, Parameter, Constant, View };
-
-  enum class Adjoint { Separate, OutputOnly, LastUse };
-
-  struct Slot : Field {
-    Storage storage;
-    Adjoint adjoint = Adjoint::Separate;
-    bool assigned = false;
-    bool skip_input = false;
-    bool clear_tape() const { return !skip_input && needs_clear(); }
-    bool needs_clear() const { return !(exclusive || assigned); }
-    Var replacement = nullptr;
-    bool crosses_stage = false;
-    bool geometric = false;
-    Index operand_count = 0;
-    Index offset = 0;
-    Var base = nullptr;
-  };
   struct Launch {
     void (*invoke)(const void*, Run);
     const void* args;
@@ -564,7 +541,7 @@ class Program {
       (*static_cast<const Kernel*>(data))(r);
     };
     bindings_.push_back(
-        {static_cast<Slot*>(y),
+        {y,
          {invoke, new (args) Kernel(kernel), Pass::Forward, strict_ != 0},
          matrix});
   }
@@ -572,7 +549,7 @@ class Program {
   std::pmr::monotonic_buffer_resource storage_;
   std::vector<Binding> bindings_;
   Inputs inputs_;
-  size_t weight_index_ = 0, buffer_index_ = 0, int_index_ = 0, real_index_ = 0;
+  size_t weight_index_ = 0, buffer_index_ = 0;
   Index scratch_ = 0, operands_ = 0;
   int depth_ = 0, parameters_ = 0, coordinates_ = 0, strict_ = 0;
   std::deque<Slot> slots_;
@@ -583,8 +560,7 @@ class Program {
     Var source, converted;
   };
   std::vector<Weight> weights_;
-  Index weight_bytes() const;
-  void allocate_weights(WorkspaceArena& tape);
+  void layout_tape(WorkspaceArena& tape);
   void allocate_local(Stage& stage, WorkspaceArena& work);
   void bind_aliases(const std::vector<float*>& gradients);
   void pack_weights(Run run) const;

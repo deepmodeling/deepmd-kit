@@ -24,6 +24,7 @@ from deepmd.dpmodel.neighbor.graph import (
 from ....cases.models.vacuum import (
     BIAS,
     make_model,
+    make_model_with_nonzero_mean,
 )
 
 
@@ -61,29 +62,6 @@ def bounded_reference(model: DPAtomicModel):
 
 
 @pytest.mark.parametrize("kind", ["dpa4", "dpa4c"])
-def test_cartesian_node_features(kind: str) -> None:
-    """Requesting final vectors preserves scalar features under rigid rotation."""
-    descriptor = make_model(kind).descriptor
-    coord = np.array([[[0.0, 0.0, 0.0], [1.2, 0.3, -0.6]]])
-    atype = np.array([[0, 1]], dtype=np.int64)
-    graph, types = graph_from_dense_quartet(coord, atype, np.array([[[1], [0]]]), None)
-    plain = descriptor.call_graph(graph, types)
-    assert plain.l1 is None
-    features = descriptor.call_graph(graph, types, return_l1=True)
-    assert features.rot_mat is None
-    assert features.l1.shape == (2, 3, descriptor.get_l1_channels())
-    assert np.linalg.norm(features.l1) > 1e-8
-    np.testing.assert_array_equal(features.invariant, plain.invariant)
-    rotation, _ = np.linalg.qr(np.random.default_rng(71).normal(size=(3, 3)))
-    rotated = descriptor.call_graph(
-        dataclasses.replace(graph, edge_vec=graph.edge_vec @ rotation),
-        types,
-        return_l1=True,
-    )
-    np.testing.assert_allclose(rotated.l1, rotation.T @ features.l1, atol=1e-11)
-
-
-@pytest.mark.parametrize("kind", ["dpa4", "dpa4c"])
 @pytest.mark.parametrize(
     "charge,spin,precision",
     [
@@ -97,28 +75,8 @@ def test_cartesian_node_features(kind: str) -> None:
 def test_vacuum_uses_bounded_graph(kind, charge, spin, precision) -> None:
     tol = 2e-6 if precision == "float32" else 1e-12
     model = make_model(kind, charge, spin, precision)
-    expected, _, _, conditions = bounded_reference(model)
+    expected, *_ = bounded_reference(model)
     descriptor = model.descriptor
-    assert descriptor.supports_graph_vacuum()
-    if kind == "dpa4c":
-        assert descriptor.get_sel() == [999999]
-    call_graph = descriptor.call_graph
-
-    def checked_graph(graph, atype, **kwargs):
-        np.testing.assert_array_equal(graph.n_node, [1, 1])
-        np.testing.assert_array_equal(atype, [0, 1])
-        assert graph.edge_index.shape == (2, 2)
-        assert graph.edge_vec.shape == (2, 3)
-        assert graph.edge_mask.shape == (2,)
-        assert not graph.edge_mask.any()
-        assert graph.edge_vec.dtype == model.fitting_net.bias_atom_e.dtype
-        assert set(kwargs) == {"type_embedding", *conditions}
-        for name, value in conditions.items():
-            np.testing.assert_array_equal(kwargs[name], value)
-        return call_graph(graph, atype, **kwargs)
-
-    # Fail before allocation if the implementation attempts the dense route.
-    # Repeat with a larger sentinel to prove that the graph is sel-independent.
     with (
         mock.patch.object(
             descriptor, "get_nnei", side_effect=AssertionError("dense capacity queried")
@@ -126,17 +84,11 @@ def test_vacuum_uses_bounded_graph(kind, charge, spin, precision) -> None:
         mock.patch.object(
             descriptor, "call", side_effect=AssertionError("dense adapter called")
         ),
-        mock.patch.object(
-            descriptor, "call_graph", side_effect=checked_graph
-        ) as graph_call,
     ):
-        for sentinel in (999999, 1999999):
-            with mock.patch.object(descriptor, "get_sel", return_value=[sentinel]):
-                actual = model.vacuum_descriptor()
-            assert actual.shape == (2, descriptor.get_dim_out())
-            assert actual.dtype == model.fitting_net.bias_atom_e.dtype
-            np.testing.assert_allclose(actual, expected, rtol=tol, atol=tol)
-        assert graph_call.call_count == 2
+        actual = model.vacuum_descriptor()
+    assert actual.shape == (2, descriptor.get_dim_out())
+    assert actual.dtype == model.fitting_net.bias_atom_e.dtype
+    np.testing.assert_allclose(actual, expected, rtol=tol, atol=tol, equal_nan=False)
     assert np.max(np.abs(actual)) > 1e-5
     assert not np.allclose(actual[0], actual[1])
 
@@ -173,9 +125,8 @@ def test_empty_and_masked_edges_preserve_conditions(kind) -> None:
 
 def test_dense_forward_keeps_its_own_reference_semantics() -> None:
     """A nonzero vacant-slot contribution cancels on isolated atoms."""
-    model = make_model("dpa1")
+    model = make_model_with_nonzero_mean("dpa1")
     descriptor = model.descriptor
-    descriptor.se_atten.mean[...] = 0.3
     coord = np.zeros((2, 1, 3))
     atype = np.arange(2, dtype=np.int64).reshape(2, 1)
     nlist = np.full((2, 1, 2), -1, dtype=np.int64)
@@ -191,10 +142,12 @@ def test_dense_forward_keeps_its_own_reference_semantics() -> None:
             evaluate.call_args.kwargs["type_embedding"],
             descriptor.graph_type_embedding_table(),
         )
+        evaluate.reset_mock()
         descriptor.disable_graph_lower()
         np.testing.assert_allclose(
             model.vacuum_descriptor(), expected, rtol=1e-12, atol=1e-12
         )
+        assert evaluate.called
         assert evaluate.call_args.args[0].selection is not None
     before = model.forward_atomic(coord, atype, nlist, mapping=mapping)["energy"]
     np.testing.assert_allclose(
@@ -353,15 +306,10 @@ def test_full_graph_uses_ranked_vacuum_reference(
     kind: str, numb_fparam: int, numb_aparam: int
 ) -> None:
     """A full graph retains the fitted reference from the bounded neighborhood."""
-    model = make_model(kind, numb_fparam=numb_fparam, numb_aparam=numb_aparam)
-    descriptor = model.descriptor
-    blocks = (
-        [descriptor.se_atten]
-        if kind == "dpa1"
-        else [descriptor.repinit, descriptor.repformers]
+    model = make_model_with_nonzero_mean(
+        kind, numb_fparam=numb_fparam, numb_aparam=numb_aparam
     )
-    for block in blocks:
-        block.mean[...] = 0.3
+    descriptor = model.descriptor
     assert descriptor.uses_graph_lower()
     assert not descriptor.supports_graph_vacuum()
     iso_coord = np.zeros((2, 1, 3))

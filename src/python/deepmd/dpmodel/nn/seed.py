@@ -24,19 +24,9 @@ def child_seed(seed: int | list[int], idx: int) -> list[int]: ...
 
 
 def child_seed(seed: int | list[int] | None, idx: int) -> list[int] | None:
-    """Generate a child seed from a parent seed.
+    """Prepend the child index to the parent entropy sequence.
 
-    Parameters
-    ----------
-    seed
-        The parent seed.
-    idx
-        The index of the child seed.
-
-    Returns
-    -------
-    Optional[list[int]]
-        The child seed.
+    Return None for an unseeded parent.
     """
     # See https://numpy.org/doc/stable/reference/random/parallel.html#sequence-of-integer-seeds
     if seed is None:

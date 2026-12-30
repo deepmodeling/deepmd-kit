@@ -33,11 +33,11 @@ the density normalization and fitted bias.
 
 ## Select the electronic state
 
-For a fresh fit to nonperiodic molecules with known states on every
-frame, use the following `model` value with your element order. Setting
-`default_chg_spin` to `null` requires an explicit state and exposes missing
-files. Use the full procedure in `dp skills read deepmd-data references/molecules.md`
-to replace the water data, train and check the actual states used.
+DPA4.5 enables charge and multiplicity conditioning by default. Missing
+states default to the neutral singlet `[0, 1]` during training and
+prediction. For a fresh fit, set `default_chg_spin` to `null` to
+require an explicit state for every frame. Set `model` as below with
+your element order.
 
 ```json
 {
@@ -53,23 +53,13 @@ to replace the water data, train and check the actual states used.
 }
 ```
 
-Put `nopbc` next to `type.raw` for a nonperiodic system. Each
-`set.*/charge_spin.npy` must follow the coordinate order with one
-`[Q, M]` row per frame. `Q` is the total charge in elementary charges
-and `M = 2S + 1` is the spin multiplicity for total spin `S`. Use
-integral values. The embedding tables accept `-100 <= Q <= 99` and
-`0 <= M <= 99`. Physical multiplicities start at 1. A neutral singlet is
-`[0, 1]`, a singly charged positive doublet `[1, 2]`.
+Prepare the systems and check the expanded options with
+`dp skills read deepmd-data references/molecules.md`. Compare an ion
+or a nonsinglet with the neutral singlet at the same geometry. For
+fine-tuning, check inheritance of the source default with
+`dp skills read deepmd-finetune references/dpa4.md`.
 
-All DPA4.5 presets enable `add_chg_spin_ebd`. Omitting the override above
-leaves `default_chg_spin` at `[0, 1]` for missing states during training
-and prediction. Inspect the expanded options and compare `dp test`
-predictions on a known nonsinglet or ion to `DeepPot.eval` with the
-explicit `charge_spin` argument. Compare that same geometry at `[0, 1]`
-as a control. If the model predicts the same values at both states, the
-comparison cannot establish which state was read.
-
-The two columns condition the descriptor for every atom in the frame.
+Charge and multiplicity condition the descriptor for every atom in the frame.
 Use `fparam` for independent fitting inputs, such as temperature. Atomic
 magnetic moments need `model.spin` and vector data. See
 `dp skills read deepmd-interactions references/spin.md`.
@@ -116,9 +106,8 @@ component defaults.
 python - <<'PY'
 import json
 from pathlib import Path
-from deepmd.config.presets import MODEL_PRESETS, expand_model_preset
+from deepmd.config.presets import expand_model_preset
 
-print(*sorted(MODEL_PRESETS), sep="\n")
 config = json.loads(Path("quickstart/dpa4.5.json").read_text())
 config["model"] = expand_model_preset(config["model"])
 config["training"].update(disp_file="manual.out", save_ckpt="manual/model.ckpt")
@@ -128,29 +117,35 @@ PY
 dp train manual.json -o manual.out.json
 ```
 
-Before customizing, compare `model` in `manual.out.json` and
-`dpa4.5.out.json`. For a hand-designed model set both `model.type` and
+Before customizing, compare `model.type_map`, `model.descriptor` and
+`model.fitting_net` in `manual.out.json` and `dpa4.5.out.json`. For a
+hand-designed model set both `model.type` and
 `model.descriptor.type` to `dpa4`, `model.fitting_net.type` to
 `dpa4_ener`, and set the desired options explicitly. Starting from just
 these type names leaves `parity` and `add_chg_spin_ebd` off.
 
-| Setting                                | Effect and constraints                                                                                                                                                                                                                                                              |
-| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rcut`, `sel`                          | Use one positive cutoff in Å or one per block. The graph covers the largest cutoff. All eligible neighbors contribute at each radius. Selection metadata does not affect the neighborhood or normalization.                                                                         |
-| `basis_type`, `n_radial`, `env_exp`    | The presets use 16 fixed Gaussian centers (`gaussian/fix`). `gaussian` and `bessel` train the centers or frequencies. Append `/fix` to keep them fixed. An integer `env_exp` of 5 applies a smooth envelope to messages only. A pair gives radial and message exponents separately. |
-| `density_floor`                        | DPA4.5 sets 8.0, a multiplier of the training mean of the cutoff-weighted neighborhood mass at each radius. It limits amplification in sparse environments. Use a positive multiplier or `null` for a fixed floor.                                                                  |
-| `l_schedule`, `m_schedule`             | The degree list determines both depth and degree. Without it, `n_blocks` repeats `lmax`. Each order around the bond must be between zero and the block degree. Without an order list, `mmax` caps the order in every block at 1 by default.                                         |
-| `mixing_layers`, `ffn_blocks`          | Set the message mixing depth and the number of feed-forward updates per block. Use an integer or one entry per block. Update all per-block lists together. Rising degrees require `full_attn_res` and `block_attn_res` set to `none`.                                               |
-| `focus_dim`, `n_focus`, `n_atten_head` | Zero width uses `channels`. Each focus stream gets its own width. Positive head counts divide that width, or the combined width when `atten_f_mix` is true. Zero heads uses a weighted sum.                                                                                         |
-| `radial_so2_mode`, `radial_so2_rank`   | Nano uses `none` for elementwise radial scaling. `degree` mixes angular degrees with coefficients shared across channels. `degree_channel` makes the coefficients channel dependent. Here positive rank limits the factorization and zero uses the full kernel.                     |
-| `kmax`, `so3_readout`                  | DPA4.5 uses frame order zero for its angular grids. Nano through Plus use `mlp` to combine angular features before extracting scalars. Pro and Max use `none` to read only the final scalar channels.                                                                               |
-| `use_env_seed`, `readout_norm`         | DPA4.5 uses neighborhood information at initialization and normalizes the readout. Native spin requires `use_env_seed` enabled.                                                                                                                                                     |
-| `fitting_net.neuron`                   | `[0]` selects one gated hidden layer whose width is derived from the fitting input. The width rounds eight thirds of the input dimension up to a multiple of 32. A list of positive widths gives explicit layers.                                                                   |
+When changing depth or width, update the coupled settings together.
 
-The descriptor and fitting weights are `float32`. The water input disables
-`descriptor.use_amp`, which otherwise defaults to true for DPA4.
-`training.enable_amp` can override this training policy. Check precision
-with `dp skills read deepmd-train references/optimization.md`.
+- `l_schedule` sets the degree of each block and the number of blocks.
+  Without it, `n_blocks` repeats `lmax`. Keep each `m_schedule` order
+  between zero and its block's degree. For increasing degrees, set
+  `full_attn_res` and `block_attn_res` to `none`.
+- For `rcut`, `mixing_layers` and `ffn_blocks`, use a single value or one
+  per block. The largest cutoff sets the search radius. Compare memory
+  and step time at the intended density before adding neighbors or layers.
+- `focus_dim` sets each message stream's width. Zero uses `channels`.
+  A positive `n_atten_head` must divide that width or, with
+  `atten_f_mix`, the combined width across `n_focus` streams.
+- Native spin requires `use_env_seed`. For all fields and defaults,
+  run `dp doc-train-input`.
+
+With `use_element_prior` enabled, DPA4 assigns La–Lu and Ac–Lr to group 3,
+standardizes each feature over all 118 elements and selects rows in
+`type_map` order. Reloading a checkpoint preserves the recorded prior.
+
+The presets use `float32` descriptor and fitting weights. Mixed precision
+is off by default. For training options and checks, see
+`dp skills read deepmd-train references/optimization.md`.
 Freeze DPA4 and DPA4.5 with the
 default full neighborhood and omit `--compress`. For radial tabulation,
 see `dp skills read deepmd-model references/dpa4c.md`.

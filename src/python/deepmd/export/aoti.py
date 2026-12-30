@@ -57,15 +57,13 @@ def compile_lower_package(
     *,
     device: str,
 ) -> None:
-    """Compile a program and verify that it runs on the package's device."""
+    """Compile and check that the package records the requested device type."""
     import torch
     from torch._inductor import (
         aoti_compile_and_package,
+        exc,
     )
 
-    from deepmd.execution.programs.capabilities import (
-        _torch_release,
-    )
     from deepmd.execution.programs.compat import (
         aoti_runtime_diagnostics,
     )
@@ -76,38 +74,20 @@ def compile_lower_package(
                 program, package_path=path, inductor_configs=options
             )
         except RuntimeError as error:
-            from torch._inductor import (
-                exc,
+            # Inductor can wrap a code generation failure. Packaging and
+            # allocation errors propagate without a second compilation.
+            cause = (
+                error.inner_exception if isinstance(error, exc.InductorError) else error
             )
-
-            # Inductor wraps internal assertions on versions with InductorError.
-            # Packaging errors, missing compilers and allocation failures propagate.
-            wrapped = isinstance(error, getattr(exc, "InductorError", ()))
-            cause = error.inner_exception if wrapped else error
-            if options.get("epilogue_fusion") and isinstance(
+            if not options.get("epilogue_fusion") or not isinstance(
                 cause, (AssertionError, exc.CppCompileError, exc.CppWrapperCodegenError)
             ):
-                option = "epilogue_fusion"
-            elif wrapped and _torch_release() == (2, 10):
-                from torch._inductor import (
-                    config,
-                )
-                from torch._inductor.codegen.simd import (
-                    CantSplit,
-                )
-
-                # After fusion, merging the frame and atom loops can invalidate
-                # the split chosen for a reduction over a dynamic atom count.
-                option = "loop_ordering_after_fusion"
-                if not isinstance(cause, CantSplit) or not options.get(
-                    option, config.loop_ordering_after_fusion
-                ):
-                    raise
-            else:
                 raise
-            log.warning("Retrying AOTI compilation with %s=False: %s", option, error)
+            log.warning("Retrying AOTI compilation without epilogue fusion: %s", error)
             aoti_compile_and_package(
-                program, package_path=path, inductor_configs={**options, option: False}
+                program,
+                package_path=path,
+                inductor_configs={**options, "epilogue_fusion": False},
             )
 
     # Native and Python loaders select one device for all programs in a
@@ -124,28 +104,8 @@ def compile_lower_package(
 
 
 def compiler_options(model: PreparedModel) -> dict[str, Any]:
-    """Configure large-tensor indexing, stable reductions and CUDA code generation."""
-    from deepmd.execution.programs.compat import (
-        build_inductor_compile_options,
-        patch_aoti_int_array_cache,
-        patch_inductor_force_int64_indexing,
-        patch_inductor_reduction_reloads,
-        patch_inductor_stable_sort_fallback,
-    )
-
-    # Force int64 tensor indexing so the flattened index of a large
-    # data-dependent tensor never wraps past 2**31 into an illegal address,
-    # synchronize cross-warp reduction reloads, and keep the compact edge
-    # counts of per-block cutoffs unbounded.
-    patch_aoti_int_array_cache()
-    patch_inductor_force_int64_indexing()
-    patch_inductor_reduction_reloads()
-    patch_inductor_stable_sort_fallback()
-    # Keep large node and edge extents on the CUDA x axis. In the CPU
-    # gather loop indirect-index assertions can be hoisted above their
-    # index declaration. The graph builders validate the endpoints.
-    options = build_inductor_compile_options(inference=True)
-    options["assert_indirect_indexing"] = False
+    """Return model-specific compiler options shared by all packaged programs."""
+    options: dict[str, Any] = {}
     profile = model.cuda_profile
     if profile is not None:
         # Slot indices depend on the number of centers in each frame. Tune
@@ -164,23 +124,14 @@ def compiler_options(model: PreparedModel) -> dict[str, Any]:
     return options
 
 
-def lower_options(
-    prepared: PreparedModel, options: dict[str, Any], *, charge_state: bool
-) -> dict[str, Any]:
-    """Apply lowering choices that do not apply to an independent rebuild program."""
-    from deepmd.execution.programs.capabilities import (
-        _torch_release,
-    )
-
+def lower_options(prepared: PreparedModel, options: dict[str, Any]) -> dict[str, Any]:
+    """Specialize the primary program without changing the rebuild options."""
+    lower = options.copy()
     snapshot = prepared.snapshot
-    lower = dict(options)
-    # PyTorch 2.10 CPU vectorization corrupts forces for compressed charge tables.
-    if (
-        snapshot.target_device.type == "cpu"
-        and _torch_release() == (2, 10)
-        and charge_state
-    ):
-        lower["cpp.simdlen"] = 1
+    # DPA4 gathers the same node features across successive CPU blocks.
+    # Graph builders validate the endpoints before these repeated gathers.
+    if snapshot.dpa4 and snapshot.target_device.type == "cpu":
+        lower["assert_indirect_indexing"] = False
     if snapshot.route is not None and snapshot.route.runtime_constant_folding:
         lower["aot_inductor.use_runtime_constant_folding"] = True
     if (

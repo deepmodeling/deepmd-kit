@@ -3,32 +3,50 @@
 
 #include <algorithm>
 #include <cmath>
-#include <stdexcept>
+#include <utility>
 
-#include "errors.h"
-#define BOXT_DIM 9
+#include "utilities.h"
 
 using namespace deepmd;
 
-template <typename FPTYPE>
-Region<FPTYPE>::Region() {
-  boxt = new FPTYPE[BOXT_DIM];
-  rec_boxt = new FPTYPE[BOXT_DIM];
-  self_allocated = true;
+namespace {
+constexpr int kCellSize = 9;
 }
 
 template <typename FPTYPE>
-Region<FPTYPE>::Region(FPTYPE* extern_boxt, FPTYPE* extern_rec_boxt) {
-  boxt = extern_boxt;
-  rec_boxt = extern_rec_boxt;
-  self_allocated = false;
+Region<FPTYPE>::Region()
+    : boxt(new FPTYPE[2 * kCellSize]{}),
+      rec_boxt(boxt + kCellSize),
+      self_allocated(true) {}
+
+template <typename FPTYPE>
+Region<FPTYPE>::Region(FPTYPE* extern_boxt, FPTYPE* extern_rec_boxt)
+    : boxt(extern_boxt), rec_boxt(extern_rec_boxt), self_allocated(false) {}
+
+template <typename FPTYPE>
+Region<FPTYPE>::Region(const Region& other)
+    : boxt(other.boxt),
+      rec_boxt(other.rec_boxt),
+      self_allocated(other.self_allocated) {
+  if (self_allocated) {
+    boxt = new FPTYPE[2 * kCellSize];
+    rec_boxt = boxt + kCellSize;
+    std::copy_n(other.boxt, 2 * kCellSize, boxt);
+  }
+}
+
+template <typename FPTYPE>
+Region<FPTYPE>& Region<FPTYPE>::operator=(Region other) {
+  std::swap(boxt, other.boxt);
+  std::swap(rec_boxt, other.rec_boxt);
+  std::swap(self_allocated, other.self_allocated);
+  return *this;
 }
 
 template <typename FPTYPE>
 Region<FPTYPE>::~Region() {
   if (self_allocated) {
     delete[] boxt;
-    delete[] rec_boxt;
   }
 }
 
@@ -36,30 +54,8 @@ template struct deepmd::Region<double>;
 template struct deepmd::Region<float>;
 
 template <typename FPTYPE>
-inline void tensor_dot_vec(FPTYPE* o_v, const FPTYPE* i_t, const FPTYPE* i_v) {
-  o_v[0] = i_v[0] * i_t[0 * 3 + 0] + i_v[1] * i_t[0 * 3 + 1] +
-           i_v[2] * i_t[0 * 3 + 2];
-  o_v[1] = i_v[0] * i_t[1 * 3 + 0] + i_v[1] * i_t[1 * 3 + 1] +
-           i_v[2] * i_t[1 * 3 + 2];
-  o_v[2] = i_v[0] * i_t[2 * 3 + 0] + i_v[1] * i_t[2 * 3 + 1] +
-           i_v[2] * i_t[2 * 3 + 2];
-}
-
-template <typename FPTYPE>
-inline void tensor_t_dot_vec(FPTYPE* o_v,
-                             const FPTYPE* i_t,
-                             const FPTYPE* i_v) {
-  o_v[0] = i_v[0] * i_t[0 * 3 + 0] + i_v[1] * i_t[1 * 3 + 0] +
-           i_v[2] * i_t[2 * 3 + 0];
-  o_v[1] = i_v[0] * i_t[0 * 3 + 1] + i_v[1] * i_t[1 * 3 + 1] +
-           i_v[2] * i_t[2 * 3 + 1];
-  o_v[2] = i_v[0] * i_t[0 * 3 + 2] + i_v[1] * i_t[1 * 3 + 2] +
-           i_v[2] * i_t[2 * 3 + 2];
-}
-
-template <typename FPTYPE>
 void deepmd::init_region_cpu(Region<FPTYPE>& region, const FPTYPE* boxt) {
-  std::copy(boxt, boxt + BOXT_DIM, region.boxt);
+  std::copy_n(boxt, kCellSize, region.boxt);
   const FPTYPE determinant = detail::cell_determinant(region.boxt);
   detail::reciprocal_cell(region.rec_boxt, region.boxt,
                           FPTYPE(1) / determinant);
@@ -69,14 +65,14 @@ template <typename FPTYPE>
 void deepmd::convert_to_inter_cpu(FPTYPE* ri,
                                   const Region<FPTYPE>& region,
                                   const FPTYPE* rp) {
-  tensor_dot_vec(ri, region.rec_boxt, rp);
+  dotmv3(ri, region.rec_boxt, rp);
 }
 
 template <typename FPTYPE>
 void deepmd::convert_to_phys_cpu(FPTYPE* rp,
                                  const Region<FPTYPE>& region,
                                  const FPTYPE* ri) {
-  tensor_t_dot_vec(rp, region.boxt, ri);
+  dotmtv3(rp, region.boxt, ri);
 }
 
 template <typename FPTYPE>

@@ -1,6 +1,6 @@
 Build the documentation
 
-Use a separate environment with Python 3.11+ and pip 25.1+. Make sure
+Use a separate environment with Python 3.13 and pip 25.1+. Make sure
 Doxygen and Make are on PATH. Run these commands from the repository root.
 
     python -m pip install --group docs

@@ -9,7 +9,7 @@
 
 namespace deepmd {
 
-// 8.988e9 / pc.electron_volt / pc.angstrom * (1.602e-19)**2
+// Coulomb constant in eV angstroms per squared elementary charge.
 const double ElectrostaticConvertion = 14.39964535475696995031;
 
 template <typename VALUETYPE>
@@ -19,9 +19,10 @@ struct EwaldParameters {
   VALUETYPE spacing = 4;
 };
 
-// compute the reciprocal part of the Ewald sum.
-// outputs: energy force virial
-// inputs: coordinates charges region
+// Compute the reciprocal Ewald sum for coord[N,3] in angstroms and charge[N]
+// in elementary charges. beta is in inverse angstroms and spacing is in
+// angstroms. The real-space cutoff rcut does not enter this sum. Return
+// energy and a 3 x 3 virial in eV, and force[N,3] in eV per angstrom.
 template <typename VALUETYPE>
 void ewald_recp(VALUETYPE& ener,
                 std::vector<VALUETYPE>& force,

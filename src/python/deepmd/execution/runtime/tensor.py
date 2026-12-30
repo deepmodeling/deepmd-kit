@@ -21,6 +21,27 @@ _NUMPY_TO_TORCH = {
 }
 
 
+def host_tensor(
+    value: np.ndarray, *, dtype: torch.dtype | None = None, device: torch.device | str
+) -> torch.Tensor:
+    """Bind a NumPy view to Torch, sharing compatible host storage.
+
+    A singleton axis can have a negative stride even when NumPy reports
+    C-contiguous storage. Torch also requires native byte order and a
+    writable buffer.
+    """
+    array = np.asarray(value)
+    if not array.dtype.isnative:
+        array = array.astype(array.dtype.newbyteorder("="), order="C")
+    elif (
+        not array.flags.c_contiguous
+        or not array.flags.writeable
+        or min(array.strides, default=0) < 0
+    ):
+        array = array.copy(order="C")
+    return torch.as_tensor(array, dtype=dtype, device=device)
+
+
 @overload
 def to_torch_tensor(
     xx: np.ndarray, *, device: torch.device | None = None
@@ -40,7 +61,7 @@ def to_torch_tensor(
     if xx is None:
         return None
     if not isinstance(xx, np.ndarray):
-        return xx
+        raise TypeError(f"Expected a NumPy array or None, got {type(xx).__name__}.")
     prec = _NUMPY_TO_TORCH.get(xx.dtype.type)
     if prec is None:
         raise ValueError(f"unknown precision {xx.dtype}")

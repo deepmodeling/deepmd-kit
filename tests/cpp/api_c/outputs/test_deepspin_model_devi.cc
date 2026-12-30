@@ -3,134 +3,64 @@
 
 #include <cmath>
 #include <limits>
-#include <string>
+#include <memory>
 #include <vector>
 
-#include "c_api.h"
-#include "test_utils.h"
+#include "c_strings.h"
+#include "model_deviation.h"
 
 namespace {
+using namespace deepmd_test;
 
-void compute_atomic_virial(DP_DeepSpin* dp,
-                           const int natoms,
-                           const double* coord,
-                           const double* spin,
-                           const int* atype,
-                           const double* box,
-                           double* atomic_virial) {
-  DP_DeepSpinCompute2(dp, 1, natoms, coord, spin, atype, box, nullptr, nullptr,
-                      nullptr, nullptr, nullptr, nullptr, nullptr,
-                      atomic_virial);
+template <typename T, typename Single, typename Ensemble>
+void check_virials(DP_DeepSpin* const members[],
+                   DP_DeepSpinModelDevi* ensemble,
+                   Single single,
+                   Ensemble compute) {
+  const auto frame = virtual_frame<T>();
+  const int atoms = frame.types.size();
+  const int width = atoms * 9;
+  const auto nan = std::numeric_limits<T>::quiet_NaN();
+  std::vector<T> expected(2 * width, nan), actual(2 * width, nan);
+  const auto evaluate = [&](auto call, auto* model, T* output) {
+    call(model, 1, atoms, frame.coord.data(), frame.spin.data(),
+         frame.types.data(), frame.box.data(), nullptr, nullptr, nullptr,
+         nullptr, nullptr, nullptr, nullptr, output);
+  };
+  for (int i = 0; i < 2; ++i) {
+    evaluate(single, members[i], expected.data() + i * width);
+    ASSERT_EQ(read_string(DP_DeepSpinCheckOK(members[i])), "");
+  }
+  double separation = 0;
+  for (int i = 0; i < width; ++i) {
+    separation = std::max<double>(separation,
+                                  std::abs(expected[i] - expected[i + width]));
+  }
+  ASSERT_GT(separation, 2 * epsilon<T>);
+  evaluate(compute, ensemble, actual.data());
+  ASSERT_EQ(read_string(DP_DeepSpinModelDeviCheckOK(ensemble)), "");
+  for (int i = 0; i < 2 * width; ++i) {
+    EXPECT_LT(std::abs(actual[i] - expected[i]), epsilon<T>)
+        << "model " << i / width << ", component " << i % width;
+  }
 }
 
-void compute_atomic_virial(DP_DeepSpin* dp,
-                           const int natoms,
-                           const float* coord,
-                           const float* spin,
-                           const int* atype,
-                           const float* box,
-                           float* atomic_virial) {
-  DP_DeepSpinComputef2(dp, 1, natoms, coord, spin, atype, box, nullptr, nullptr,
-                       nullptr, nullptr, nullptr, nullptr, nullptr,
-                       atomic_virial);
-}
-
-void compute_model_devi_atomic_virial(DP_DeepSpinModelDevi* dp,
-                                      const int natoms,
-                                      const double* coord,
-                                      const double* spin,
-                                      const int* atype,
-                                      const double* box,
-                                      double* atomic_virial) {
-  DP_DeepSpinModelDeviCompute2(dp, 1, natoms, coord, spin, atype, box, nullptr,
-                               nullptr, nullptr, nullptr, nullptr, nullptr,
-                               nullptr, atomic_virial);
-}
-
-void compute_model_devi_atomic_virial(DP_DeepSpinModelDevi* dp,
-                                      const int natoms,
-                                      const float* coord,
-                                      const float* spin,
-                                      const int* atype,
-                                      const float* box,
-                                      float* atomic_virial) {
-  DP_DeepSpinModelDeviComputef2(dp, 1, natoms, coord, spin, atype, box, nullptr,
-                                nullptr, nullptr, nullptr, nullptr, nullptr,
-                                nullptr, atomic_virial);
-}
-
-template <class VALUETYPE>
-class TestInferDeepSpinModelDeviC : public ::testing::Test {
- protected:
-  std::vector<VALUETYPE> coord = {12.83, 2.56, 2.18, 12.09, 2.87, 2.74,
-                                  00.25, 3.32, 1.68, 3.36,  3.00, 1.81,
-                                  3.51,  2.51, 2.60, 4.27,  3.22, 1.56};
-  std::vector<VALUETYPE> spin = {0.13, 0.02, 0.03, 0., 0., 0., 0., 0., 0.,
-                                 0.14, 0.10, 0.12, 0., 0., 0., 0., 0., 0.};
-  std::vector<int> atype = {0, 1, 1, 0, 1, 1};
-  std::vector<VALUETYPE> box = {13., 0., 0., 0., 13., 0., 0., 0., 13.};
-
-  DP_DeepSpin* dp = nullptr;
-  DP_DeepSpinModelDevi* dp_md = nullptr;
-
-  void SetUp() override {
-    const char* model = DP_TEST_MODELS "/deeppot_dpa_spin.pt2";
-    const char* models[] = {model, model};
-    dp = DP_NewDeepSpin(model);
-    dp_md = DP_NewDeepSpinModelDevi(models, 2);
-
-    const char* error = DP_DeepSpinCheckOK(dp);
-    const std::string error_message(error);
-    DP_DeleteChar(error);
-    ASSERT_TRUE(error_message.empty()) << error_message;
-
-    error = DP_DeepSpinModelDeviCheckOK(dp_md);
-    const std::string model_devi_error_message(error);
-    DP_DeleteChar(error);
-    ASSERT_TRUE(model_devi_error_message.empty()) << model_devi_error_message;
+TEST(TestInferDeepSpinModelDeviC, copies_atomic_virial_for_every_model) {
+  using Model = std::unique_ptr<DP_DeepSpin, decltype(&DP_DeleteDeepSpin)>;
+  const char* paths[] = {spin_models[0], spin_models[1]};
+  Model first(DP_NewDeepSpin(paths[0]), DP_DeleteDeepSpin);
+  Model second(DP_NewDeepSpin(paths[1]), DP_DeleteDeepSpin);
+  DP_DeepSpin* members[] = {first.get(), second.get()};
+  for (auto* model : members) {
+    ASSERT_EQ(read_string(DP_DeepSpinCheckOK(model)), "");
   }
-
-  void TearDown() override {
-    DP_DeleteDeepSpin(dp);
-    DP_DeleteDeepSpinModelDevi(dp_md);
-  }
-};
-
-TYPED_TEST_SUITE(TestInferDeepSpinModelDeviC, ValueTypes);
-
-TYPED_TEST(TestInferDeepSpinModelDeviC, copies_atomic_virial_for_every_model) {
-  using VALUETYPE = TypeParam;
-  const int natoms = this->atype.size();
-  const int nmodels = 2;
-  const size_t per_model_size = static_cast<size_t>(natoms) * 9;
-  const VALUETYPE sentinel = std::numeric_limits<VALUETYPE>::quiet_NaN();
-
-  std::vector<VALUETYPE> expected(per_model_size, sentinel);
-  compute_atomic_virial(this->dp, natoms, this->coord.data(), this->spin.data(),
-                        this->atype.data(), this->box.data(), expected.data());
-
-  // A NaN sentinel makes an omitted copy-out deterministic even when a valid
-  // model happens to produce zero for some atomic-virial components.
-  std::vector<VALUETYPE> actual(nmodels * per_model_size, sentinel);
-  compute_model_devi_atomic_virial(this->dp_md, natoms, this->coord.data(),
-                                   this->spin.data(), this->atype.data(),
-                                   this->box.data(), actual.data());
-
-  for (size_t ii = 0; ii < per_model_size; ++ii) {
-    ASSERT_FALSE(std::isnan(expected[ii]))
-        << "Single-model reference did not populate element " << ii;
-  }
-  for (int model = 0; model < nmodels; ++model) {
-    for (size_t ii = 0; ii < per_model_size; ++ii) {
-      const size_t output_index = model * per_model_size + ii;
-      EXPECT_FALSE(std::isnan(actual[output_index]))
-          << "Model-deviation output did not populate model " << model
-          << ", element " << ii;
-      EXPECT_LT(std::fabs(actual[output_index] - expected[ii]), EPSILON)
-          << "Unexpected model-major atomic virial at model " << model
-          << ", element " << ii;
-    }
-  }
+  std::unique_ptr<DP_DeepSpinModelDevi, decltype(&DP_DeleteDeepSpinModelDevi)>
+      ensemble(DP_NewDeepSpinModelDevi(paths, 2), DP_DeleteDeepSpinModelDevi);
+  ASSERT_EQ(read_string(DP_DeepSpinModelDeviCheckOK(ensemble.get())), "");
+  check_virials<double>(members, ensemble.get(), DP_DeepSpinCompute2,
+                        DP_DeepSpinModelDeviCompute2);
+  check_virials<float>(members, ensemble.get(), DP_DeepSpinComputef2,
+                       DP_DeepSpinModelDeviComputef2);
 }
 
 }  // namespace

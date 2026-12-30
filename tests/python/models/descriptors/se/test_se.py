@@ -1,9 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Ranked radial, angular and type-embedded smooth descriptors."""
 
+import itertools
+
+import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import descriptor as dp
+from deepmd.dpmodel.neighbor.graph import (
+    build_neighbor_graph,
+)
 from deepmd.execution.descriptors import (
     DescrptSeA,
     DescrptSeR,
@@ -103,3 +110,42 @@ def test_gradient_export(cls: type, compressed: bool) -> None:
     else:
         set_statistics(descriptor)
     check_gradients(descriptor)
+
+
+@pytest.mark.parametrize("cls", [dp.DescrptSeT, dp.DescrptSeTTebd])
+def test_angular_half_precision_normalization(cls: type) -> None:
+    """Sixty-four finite pair terms overflow float16 before averaging."""
+    corners = list(itertools.product((-1.0, 1.0), repeat=3))
+    coord = np.array([[(0.0, 0.0, 0.0), *corners]]) * (2.5 / np.sqrt(3))
+    types = np.zeros((1, 9), dtype=np.int64)
+    slots = np.arange(1, 9).reshape(1, 1, 8)
+    graph = build_neighbor_graph(coord, types, None, 6.0)
+    options = {}
+    if cls is dp.DescrptSeTTebd:
+        options.update(ntypes=1, tebd_input_mode="strip", concat_output_tebd=False)
+    for precision in ("float64", "float16"):
+        model = cls(6.0, 3.0, [8], neuron=[1], seed=42, precision=precision, **options)
+        _, scales = model.get_stat_mean_and_stddev()
+        scales[..., 1:] = 0.04
+        direct = model.call(coord, types, slots)[0][0, 0]
+        if precision == "float64":
+            expected = direct
+            assert expected.item() * 64 > float(np.finfo(np.float16).max)
+        else:
+            compact = model.call_graph(graph, types.ravel()).invariant[0]
+            for result in (direct, compact):
+                np.testing.assert_allclose(result, expected, rtol=1e-3, equal_nan=False)
+
+
+def test_shared_parameters_keep_task_specific_exclusion_state() -> None:
+    params = {"sel": [4], "rcut": 6.0, "rcut_smth": 0.5, "exclude_types": [[0, 0]]}
+    first = DescrptSeA(**params, seed=1)
+    second = DescrptSeA(**params, seed=2)
+    assert first.state_dict()["emask.type_mask"].tolist() == [0, 1, 1, 1]
+    second.load_state_dict(first.state_dict(), strict=True)
+    first.load_state_dict(second.state_dict(), strict=True)
+    second.share_params(first, shared_level=0, resume=True)
+    assert set(second.parameters()) == set(first.parameters())
+    second.reinit_exclude([])
+    assert first.emask.type_mask.tolist() == [0, 1, 1, 1]
+    assert second.emask.type_mask.tolist() == [1, 1, 1, 1]

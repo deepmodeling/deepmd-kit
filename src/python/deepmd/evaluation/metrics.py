@@ -73,6 +73,8 @@ def compute_error_stat(
         return ErrorStat(
             float(np.abs(diff).sum()), float((diff * diff).sum()), diff.size
         )
+    if not np.all(np.isfinite(weight)) or np.any(weight < 0):
+        raise ValueError("Evaluation weights must be finite and nonnegative.")
     observed = weight != 0
     if not observed.all():
         prediction, reference = prediction[observed], reference[observed]
@@ -95,12 +97,6 @@ def stress_scale(box: np.ndarray) -> np.ndarray:
     return -1.0 / np.where(volume > 0, volume, np.nan)[:, None]
 
 
-def real_atom_mask(atype: np.ndarray, nframes: int, natoms: int) -> np.ndarray:
-    """Select non-padding atoms, broadcasting fixed types across frames."""
-    rows = 1 if atype.size == natoms else nframes
-    return np.broadcast_to(atype.reshape(rows, natoms) >= 0, (nframes, natoms))
-
-
 def energy_outputs(
     labels: Mapping[str, Any], *, has_pbc: bool, has_spin: bool
 ) -> set[str]:
@@ -118,28 +114,23 @@ def energy_outputs(
 def compute_energy_type_metrics(
     prediction: dict[str, np.ndarray],
     test_data: dict[str, np.ndarray],
-    natoms: int,
     has_pbc: bool,
     *,
     metric_keys: Mapping[str, tuple[str, str]],
     symm_virial: bool = False,
-    detail: Callable[[str, np.ndarray, np.ndarray], None] | None = None,
-    energy_mask: np.ndarray | None = None,
+    detail: Callable[[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None], None]
+    | None = None,
+    energy_counts: np.ndarray | None = None,
 ) -> dict[str, tuple[float, float]]:
     """Compare named energy outputs for validation and dataset testing.
 
     Each quantity contributes an absolute sum, a squared sum and its own
-    denominator. The optional detail writer receives the same projections,
-    normalizations and units, in input order. Missing references are NaN,
-    so an unlabeled prediction remains distinguishable from a zero label.
+    denominator. The detail writer receives the same projected values
+    with the frame selection and any magnetic site mask, in input order.
     """
-    nframes = len(next(iter(prediction.values())))
-    shape = (nframes, natoms)
-    real = (
-        real_atom_mask(test_data["type"], nframes, natoms)
-        if "type" in test_data
-        else np.ones(shape, dtype=bool)
-    )
+    real = test_data["type"] >= 0
+    shape = real.shape
+    nframes, natoms = shape
     counts = real.sum(axis=1)
     errors: dict[str, tuple[float, float]] = {}
 
@@ -153,17 +144,17 @@ def compute_energy_type_metrics(
         selected: np.ndarray,
         *,
         sites: np.ndarray | None = None,
+        magnetic: np.ndarray | None = None,
         weight: np.ndarray | None = None,
     ) -> None:
         """Select valid frames and sites before subtracting any placeholders."""
         if name not in metric_keys:
             return
-        if detail is not None and weight is None:
-            if not selected.all():
-                valid = selected.reshape((nframes,) + (1,) * (ref.ndim - 1))
-                ref = np.where(valid, ref, np.nan)
-            detail(name, ref, pred)
+        if detail is not None:
+            detail(name, ref, pred, selected, magnetic)
         rows = selected if sites is None else (sites & selected[:, None])
+        if magnetic is not None:
+            rows &= magnetic
         if not rows.any():
             return
         if not rows.all():
@@ -193,22 +184,18 @@ def compute_energy_type_metrics(
 
     selected = frames("energy")
     if selected.any() or detail is not None:
-        # Weighted energies use the sites included by the head. The virial
-        # remains extensive over the entire physical system.
-        energy_counts = counts
-        if energy_mask is not None:
-            included = energy_mask.reshape(shape).astype(bool, copy=False)
-            energy_counts = (real & included).sum(axis=1)
+        # Full validation can restrict the energy sum to a subset of
+        # atoms. Dataset tests and frame virials use all real atoms.
         extensive(
             "energy",
             prediction["energy"].reshape(nframes, 1),
             test_data["energy"].reshape(nframes, 1),
             selected,
-            energy_counts,
+            counts if energy_counts is None else energy_counts,
         )
 
     selected = frames("force")
-    if selected.any() or detail is not None:
+    if selected.any() or (detail is not None and "force" in prediction):
         pred = prediction["force"].reshape(*shape, 3)
         ref = test_data["force"].reshape(*shape, 3)
         record("force", pred, ref, selected, sites=real)
@@ -238,11 +225,12 @@ def compute_energy_type_metrics(
             prediction["force_mag"].reshape(*shape, 3),
             test_data["force_mag"].reshape(*shape, 3),
             selected,
-            sites=real & magnetic,
+            sites=real,
+            magnetic=magnetic,
         )
 
     selected = frames("virial") & has_pbc
-    if selected.any() or detail is not None:
+    if selected.any() or (detail is not None and "virial" in prediction):
         pred = prediction["virial"].reshape(nframes, 9)
         ref = test_data["virial"].reshape(nframes, 9)
         if symm_virial:
@@ -301,8 +289,7 @@ class MetricFamily:
     unit : tuple[str, float]
         Display unit and the factor converting an internal value into it.
     prefactors : tuple[str, str]
-        Loss prefactor keys that must both be active for the family to be
-        trainable.
+        Both weights must be nonzero to select this family for checkpoint ranking.
     """
 
     observable: str
@@ -318,40 +305,37 @@ class MetricFamily:
 
 
 @dataclass(frozen=True)
+class ValidationColumn:
+    """One validation metric and the conversion to its display unit."""
+
+    key: str
+    label: str
+    kind: str
+    unit: str
+    scale: float
+
+
+@dataclass(frozen=True)
 class FullValidationMetricProfile:
-    """Metric family definition for one full validation model class.
+    """Quantities reported for energy or spin-energy validation.
 
-    Bundles every aspect that differs between energy-type and spin-energy full
-    validation so the validator stays data-driven instead of branching on the
-    model class. Every selectable metric, display unit and loss prefactor pair
-    derives from ``families``, so each quantity is declared exactly once.
-
-    Attributes
-    ----------
-    name : str
-        Profile identifier, either ``"energy"`` or ``"spin"``.
-    families : tuple[MetricFamily, ...]
-        Reported quantities in table order. Where several families share a
-        loss prefactor pair, the first one is the default presentation.
-    needs_spin : bool
-        Whether the profile requires spin input and magnetic-force outputs.
-    log_header_note : str
-        One-line legend describing the metric columns.
+    Families appear in table order. When several families share the same
+    loss prefactors, the selected metric determines which one is shown.
+    Otherwise the first family is displayed.
     """
 
     name: str
     families: tuple[MetricFamily, ...]
     needs_spin: bool
-    log_header_note: str
 
     def compute_system_metrics(
         self,
         prediction: dict[str, np.ndarray],
         test_data: dict[str, np.ndarray],
-        natoms: int,
         has_pbc: bool,
         *,
         symm_virial: bool = False,
+        energy_counts: np.ndarray | None = None,
     ) -> dict[str, tuple[float, float]]:
         """Return the validation sums for a batch with its observed counts."""
         metric_keys = {
@@ -361,11 +345,10 @@ class FullValidationMetricProfile:
         return compute_energy_type_metrics(
             prediction,
             test_data,
-            natoms,
             has_pbc,
             metric_keys=metric_keys,
             symm_virial=symm_virial,
-            energy_mask=prediction.get("mask"),
+            energy_counts=energy_counts,
         )
 
     @property
@@ -377,17 +360,17 @@ class FullValidationMetricProfile:
             for kind, key in family.metrics()
         }
 
-    @property
-    def metric_family_by_key(self) -> dict[str, str]:
-        """Map an internal metric key back to its family identifier."""
-        return {
-            key: family.token for family in self.families for _, key in family.metrics()
-        }
-
-    @property
-    def unit_by_family(self) -> dict[str, tuple[str, float]]:
-        """Map a family identifier to its ``(display_unit, scale)``."""
-        return {family.token: family.unit for family in self.families}
+    def resolve_metric(self, metric: str) -> str:
+        """Validate a ranking metric and return its normalized token."""
+        token = normalize_full_validation_metric(metric)
+        available = self.metric_key_map
+        if token not in available:
+            choices = ", ".join(item.upper() for item in available)
+            raise ValueError(
+                "validating.validation_metric must be one of "
+                f"{choices} for {self.name} training, got {metric!r}."
+            )
+        return token
 
     @property
     def prefactor_by_metric(self) -> dict[str, tuple[str, str]]:
@@ -400,39 +383,42 @@ class FullValidationMetricProfile:
 
     def columns(
         self, metric: str, *, symm_virial: bool = False
-    ) -> tuple[tuple[str, str], ...]:
-        """Return the ``val.log`` table layout for a selected metric.
-
-        The table carries one column pair per trained quantity. Where several
-        families present the same quantity, the selected family wins and the
-        first declared family is the fallback, so no quantity is reported
-        twice and the selected metric is always available to the
-        best-checkpoint selector.
-
-        Parameters
-        ----------
-        metric : str
-            Normalized ``validation_metric`` token, such as ``"v:rmse"``.
-
-        Returns
-        -------
-        tuple[tuple[str, str], ...]
-            Ordered ``(header_label, metric_key)`` pairs.
-        """
+    ) -> tuple[ValidationColumn, ...]:
+        """Return the ordered columns for a normalized validation metric."""
         selected = metric.split(":")[0]
         shown: dict[tuple[str, str], MetricFamily] = {}
         for family in self.families:
             if family.prefactors not in shown or family.token == selected:
                 shown[family.prefactors] = family
         return tuple(
-            (
-                f"{metric_family_label(family.token, symm_virial=symm_virial)}_{kind.upper()}",
-                key,
+            ValidationColumn(
+                key=key,
+                label=metric_family_label(family.token, symm_virial=symm_virial),
+                kind=kind.upper(),
+                unit=family.unit[0],
+                scale=family.unit[1],
             )
             for family in shown.values()
             for kind, key in family.metrics()
         )
 
+    @staticmethod
+    def log_header_note(columns: tuple[ValidationColumn, ...]) -> str:
+        """Explain each quantity in the table once, in column order."""
+        labels = dict.fromkeys(column.label for column in columns)
+        return "# " + " ".join(_LEGEND[label] for label in labels) + "\n"
+
+
+_LEGEND = {
+    "E": "E is the energy per included atom.",
+    "F": "F uses force components on real atoms.",
+    "FR": "FR uses real-space force components on real atoms.",
+    "FM": "FM uses magnetic force components on magnetic atoms.",
+    "S": "S is the negative virial divided by cell volume.",
+    "V": "V is the virial per real atom.",
+    "SYMM_S": "SYMM_S is the negative symmetric part of the virial divided by cell volume.",
+    "SYMM_V": "SYMM_V is the symmetric part of the virial per real atom.",
+}
 
 #: Per-atom energy, reported by every profile.
 _ENERGY_FAMILY = MetricFamily(
@@ -463,12 +449,6 @@ _VIRIAL_FAMILY = MetricFamily(
     unit=("meV/atom", 1000.0),
     prefactors=("start_pref_v", "limit_pref_v"),
 )
-#: Legend fragment shared by every profile that reports the second-rank term.
-_SECOND_RANK_NOTE = (
-    "the second-rank column is S, stress as the negated virial divided by the "
-    "cell volume, or V, virial normalized by natoms, following "
-    "`validation_metric`.\n"
-)
 
 ENERGY_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
     name="energy",
@@ -486,10 +466,6 @@ ENERGY_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
         _VIRIAL_FAMILY,
     ),
     needs_spin=False,
-    log_header_note=(
-        "# E and per-atom V use real atom counts. F uses component-wise force errors, and "
-        + _SECOND_RANK_NOTE
-    ),
 )
 
 SPIN_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
@@ -516,10 +492,6 @@ SPIN_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
         _VIRIAL_FAMILY,
     ),
     needs_spin=True,
-    log_header_note=(
-        "# E and per-atom V use real atom counts. FR uses component-wise real-atom force "
-        "errors, FM uses magnetic-atom force errors, and " + _SECOND_RANK_NOTE
-    ),
 )
 
 FULL_VALIDATION_PROFILES: dict[str, FullValidationMetricProfile] = {
@@ -542,15 +514,3 @@ def symmetrize_virial(value: Any) -> Any:
 def normalize_full_validation_metric(metric: str) -> str:
     """Normalize the full validation metric string."""
     return metric.strip().lower()
-
-
-def resolve_full_validation_start_step(
-    full_val_start: float, num_steps: int
-) -> int | None:
-    """Resolve the first step at which full validation becomes active."""
-    start_value = float(full_val_start)
-    if start_value == 1.0:
-        return None
-    if 0.0 <= start_value < 1.0:
-        return int(num_steps * start_value)
-    return int(start_value)

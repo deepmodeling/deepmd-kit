@@ -5,9 +5,6 @@ import sys
 import pytest
 import torch
 
-from deepmd.data.lmdb import (
-    workers,
-)
 from deepmd.execution.runtime import (
     threads,
 )
@@ -54,65 +51,18 @@ def test_nvidia_target(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not is_nvidia("cuda")
 
 
-def test_lmdb_num_workers_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "12")
-    assert workers.get_lmdb_num_workers() == 12
-
-
-@pytest.mark.parametrize(
-    ("configured", "expected_error"),
-    [
-        ("many", "must be a non-negative integer"),
-        ("-1", "must be non-negative"),
-    ],
-)
-def test_lmdb_num_workers_rejects_invalid_override(
-    monkeypatch: pytest.MonkeyPatch,
-    configured: str,
-    expected_error: str,
-) -> None:
-    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", configured)
-    with pytest.raises(ValueError, match=expected_error):
-        workers.get_lmdb_num_workers()
-
-
-@pytest.mark.parametrize(
-    ("configured", "expected_error"),
-    [("many", "positive integer"), ("0", "must be positive")],
-)
-def test_lmdb_num_workers_rejects_invalid_local_world_size(
-    monkeypatch: pytest.MonkeyPatch,
-    configured: str,
-    expected_error: str,
-) -> None:
-    monkeypatch.delenv("DP_LMDB_NUM_WORKERS", raising=False)
-    monkeypatch.setenv("LOCAL_WORLD_SIZE", configured)
-    with pytest.raises(ValueError, match=expected_error):
-        workers.get_lmdb_num_workers()
-
-
-def test_lmdb_num_workers_falls_back_without_affinity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("DP_LMDB_NUM_WORKERS", raising=False)
-    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
-    monkeypatch.delattr(workers.os, "sched_getaffinity", raising=False)
-    monkeypatch.setattr(workers.os, "cpu_count", lambda: 12)
-    assert workers.get_lmdb_num_workers() == 12
-
-
-def test_lmdb_num_workers_partitions_node_budget(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("DP_LMDB_NUM_WORKERS", raising=False)
-    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
-    monkeypatch.setattr(
-        workers.os,
-        "sched_getaffinity",
-        lambda _pid: set(range(80)),
-        raising=False,
+def test_has_op_checks_device_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
+    from deepmd.execution.runtime import (
+        cxx_op,
     )
-    assert workers.get_lmdb_num_workers() == 16
+
+    assert cxx_op.has_op("ragged_nv_prep_and_count", "cpu") is False
+    assert cxx_op.has_op("neighbor_search", "mps") is False
+    monkeypatch.setattr(
+        torch.ops.deepmd, "fake_py_fallback", lambda: None, raising=False
+    )
+    assert cxx_op.has_op("fake_py_fallback", "cpu") is False
+    assert cxx_op.has_op("fake_py_fallback", "cuda") is False
 
 
 def test_threads_already_initialized(
@@ -131,3 +81,17 @@ def test_threads_already_initialized(
     runpy.run_module("deepmd.execution.runtime.env")
     assert "Could not set torch interop threads" in caplog.text
     assert "Could not set torch intra threads" in caplog.text
+
+
+def test_growth_tracks_the_inference_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CUDA-capable host still runs bounded CPU batches."""
+    from deepmd.execution.runtime import (
+        env,
+    )
+    from deepmd.execution.runtime.batch_size import AutoBatchSize as TorchBatchSize
+
+    assert TorchBatchSize().is_gpu_available() == (env.DEVICE.type == "cuda")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
+    assert not TorchBatchSize().is_gpu_available()
+    assert TorchBatchSize(device=torch.device("cuda")).is_gpu_available()

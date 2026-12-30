@@ -15,7 +15,7 @@ from ..support.atomic_model_cases import (
 from ..support.descriptor_cases import (
     dpa2,
 )
-from ..support.serialization import (
+from ..support.parameterized import (
     parameterized_cases,
 )
 from ..support.torch_module import (

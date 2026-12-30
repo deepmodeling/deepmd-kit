@@ -8,15 +8,6 @@
 
 namespace deepmd {
 
-template <class S>
-__device__ float store_component(S x) {
-  if constexpr (std::is_same_v<S, Dual<float>>) {
-    return x.d;
-  } else {
-    return x;
-  }
-}
-
 // An aligned packet spans four FP32 or eight reduced-precision channels.
 template <class T, int Width>
 struct alignas(sizeof(T) * Width < 16 ? sizeof(T) * Width : 16) ChannelVector {
@@ -55,7 +46,7 @@ struct Channels {
     Packet dst;
 #pragma unroll
     for (int k = 0; k < Width; ++k) {
-      dst.data[k] = T(store_component(values[k]));
+      dst.data[k] = T(component(values[k]));
     }
     reinterpret_cast<Packet*>(std::is_same_v<S, Dual<float>> ? d : v)[i] = dst;
     if constexpr (Reconstruct && std::is_same_v<S, Dual<float>>) {

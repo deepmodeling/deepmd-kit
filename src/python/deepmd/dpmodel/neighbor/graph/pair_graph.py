@@ -224,8 +224,7 @@ def check_complete_frames(box: Array | None) -> None:
     """
     if box is not None:
         raise NotImplementedError(
-            "the all-pairs topology of the long-range modules describes "
-            "complete non-periodic systems only; a module evaluates periodic "
-            "cells with `periodic: true` (pass box=None for a non-periodic "
-            "system)"
+            "This long-range model requires non-periodic input. For a "
+            "non-periodic system, omit the cell (box=None). For a periodic "
+            "system, use a model configured with periodic: true."
         )

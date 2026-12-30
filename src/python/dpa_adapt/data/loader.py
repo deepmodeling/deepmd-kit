@@ -27,6 +27,9 @@ from deepmd.data.array.columns import (
 from deepmd.data.paths import (
     DPPath,
 )
+from dpa_adapt.conditions import (
+    DPAConditionError,
+)
 from dpa_adapt.data.errors import (
     DPADataError,
 )
@@ -43,17 +46,13 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 _SOURCE_ATTR = "_dpa_source"
+BOX_DET_TOLERANCE = 1e-10
 
 # dpdata uses plural field names for energies and forces.
 _LABEL_KEY_ALIASES = {
     "energy": "energies",
     "force": "forces",
 }
-
-
-def _resolve_label_key(key: str) -> str:
-    """Map DeePMD labels to dpdata field names."""
-    return _LABEL_KEY_ALIASES.get(key, key)
 
 
 # Type alias covering every form the public API accepts.
@@ -77,6 +76,56 @@ def _set_nframes(set_dir: Path) -> int | None:
     if not coord.is_file():
         return None
     return frame_count(DPPath(str(set_dir)))
+
+
+def _check_frame_parameters(
+    shape: tuple[int, ...],
+    count: int,
+    width: int,
+    source: str,
+    error: type[DPADataError | DPAConditionError],
+) -> None:
+    if len(shape) != 2 or (width and shape[1] != width):
+        raise error(
+            f"{source} has shape {shape}, expected a 2-D array "
+            f"with shape ({count}, {width or 'fparam_dim'})."
+        )
+    if shape[0] != count:
+        raise error(f"{source} has {shape[0]} rows for {count} frames.")
+
+
+def expand_systems(spec: str | list[str], label: str) -> list[str]:
+    """Expand training and evaluation globs in order, keeping the first match."""
+    patterns = [spec] if isinstance(spec, str) else spec
+    systems = []
+    for pattern in patterns:
+        matches = sorted(_glob.glob(pattern))
+        if not matches:
+            raise ValueError(f"{label} pattern {pattern!r} resolved to 0 systems.")
+        systems.extend(matches)
+    if not systems:
+        raise ValueError(f"{label} resolved to 0 systems.")
+    return list(dict.fromkeys(systems))
+
+
+def training_systems(spec: str | list[str], label: str, fparam_dim: int) -> list[str]:
+    """Check neural training inputs using the per-set array headers."""
+    systems = expand_systems(spec, label)
+    if not fparam_dim:
+        return systems
+    for system in systems:
+        for folder in sorted(Path(system).glob("set.*")):
+            path = folder / "fparam.npy"
+            if not path.is_file():
+                raise DPADataError(f"fparam_dim={fparam_dim} but {path} is missing.")
+            _check_frame_parameters(
+                np.load(path, mmap_mode="r").shape,
+                frame_count(DPPath(str(folder))),
+                fparam_dim,
+                str(path),
+                DPADataError,
+            )
+    return systems
 
 
 def _condition_batches(
@@ -122,18 +171,45 @@ def _condition_batches(
         )
 
 
+def frame_parameters(systems: list[dpdata.System], width: int) -> np.ndarray:
+    """Read regressor conditions in frame order, retaining the input column order."""
+    rows = []
+    for index, system in enumerate(systems):
+        source = _get_source(system) or f"system {index}"
+        for frames, batch in _condition_batches(system, ("fparam",)):
+            values = batch.get("fparam")
+            if values is None:
+                raise DPAConditionError(
+                    f"A fit with fparam requires fparam.npy in {source} for "
+                    f"frames {frames.start}:{frames.stop}."
+                )
+            _check_frame_parameters(
+                values.shape,
+                frames.stop - frames.start,
+                width,
+                f"fparam.npy in {source}",
+                DPAConditionError,
+            )
+            rows.append(values)
+    return np.concatenate(rows)
+
+
 def _descriptor_conditions(
     system: dpdata.System, model: DeepEval
 ) -> Iterator[tuple[slice, dict[str, np.ndarray]]]:
     """Read only the selected head's inputs and preserve the per-frame layout."""
     from deepmd.evaluation.inputs import (
+        condition_batches,
         model_conditions,
     )
 
     natoms = len(system.data["atom_types"])
+    # Embedding extraction accepts frame, atom and charge conditions.
+    # Spin inputs belong to prediction and are outside the descriptor API.
     widths = {
-        key: width * natoms if atomic else width
-        for key, width, atomic, _ in model_conditions(model)
+        field.key: field.ndof * natoms if field.atomic else field.ndof
+        for field in model_conditions(model)
+        if field.key != "spin"
     }
     for frames, conditions in _condition_batches(system, widths):
         count = frames.stop - frames.start
@@ -147,8 +223,13 @@ def _descriptor_conditions(
                     f"got shape {values.shape}."
                 )
             # The inference runtime shares writable NumPy buffers.
-            conditions[key] = np.require(values, requirements=["C", "W"])
-        yield frames, conditions
+            conditions[key] = np.require(
+                values.reshape(count, width), requirements=["C", "W"]
+            )
+        for span, chunk in condition_batches(
+            conditions, count, uniform_charge_spin=model.requires_uniform_charge_spin
+        ):
+            yield slice(frames.start + span.start, frames.start + span.stop), chunk
 
 
 def _find_label_npys(source: str | Path, key: str) -> list[Path]:
@@ -269,6 +350,17 @@ def load_data(
     return [system]
 
 
+def _label_source(system: dpdata.System, key: str) -> np.ndarray | list[Path] | None:
+    """Prefer a loaded label, otherwise locate its validated per-set arrays."""
+    field = _LABEL_KEY_ALIASES.get(key, key)
+    if field in system.data:
+        return np.asarray(system.data[field])
+    source = _get_source(system)
+    if source:
+        return _find_label_npys(source, key) or None
+    return None
+
+
 def load_dataset(data: _DataInput, label_key: str = "energy") -> list[dpdata.System]:
     """Return systems carrying the requested label in input order.
 
@@ -276,20 +368,23 @@ def load_dataset(data: _DataInput, label_key: str = "energy") -> list[dpdata.Sys
     missing this label are reported and excluded. At least one labeled
     system is required.
     """
-    resolved = _resolve_label_key(label_key)
     validated = []
     missing = []
     for index, system in enumerate(load_data(data)):
-        source = _get_source(system)
-        if resolved in system.data or (source and _find_label_npys(source, label_key)):
+        if _label_source(system, label_key) is not None:
             validated.append(system)
         else:
-            missing.append(source or f"system[{index}]")
+            missing.append(_get_source(system) or f"system[{index}]")
     if missing:
         _LOG.warning("Skipped systems missing label %r: %s", label_key, missing)
     if not validated:
         raise DPADataError(f"no valid systems found with label_key={label_key!r}.")
     return validated
+
+
+def _normalize_label(values: np.ndarray) -> np.ndarray:
+    """Represent a single scalar per frame as 1-D so (N,) and (N, 1) concatenate."""
+    return values[:, 0] if values.ndim == 2 and values.shape[1] == 1 else values
 
 
 def load_labels(
@@ -298,24 +393,63 @@ def load_labels(
 ) -> np.ndarray:
     """Read labels in system order, stacking named scalar properties as columns."""
     keys = [target_key] if isinstance(target_key, str) else target_key
+    if not keys or any(not key for key in keys) or len(set(keys)) != len(keys):
+        raise DPADataError(f"Expected distinct, nonempty target names, got {keys!r}.")
     columns = []
     for key in keys:
-        resolved = _resolve_label_key(key)
         labels = []
         for system in systems:
-            if resolved in system.data:
-                labels.append(np.asarray(system.data[resolved]))
-                continue
-            source = _get_source(system)
-            paths = _find_label_npys(source, key) if source else []
-            if not paths:
+            source = _label_source(system, key)
+            if source is None:
+                where = _get_source(system) or "the supplied system"
                 raise DPADataError(
-                    f"Label {key!r} not found in {source or 'the supplied system'}. "
+                    f"Label {key!r} not found in {where}. "
                     f"Available fields: {sorted(system.data)}."
                 )
-            labels.extend(np.load(path) for path in paths)
-        columns.append(np.concatenate(labels))
+            if isinstance(source, np.ndarray):
+                if not source.ndim or len(source) != len(system):
+                    raise DPADataError(
+                        f"Expected {key!r} for {len(system)} frames in "
+                        f"{_get_source(system) or 'the supplied system'}, got {source.shape}."
+                    )
+                labels.append(_normalize_label(source))
+            else:
+                labels.extend(_normalize_label(np.load(path)) for path in source)
+        column = np.concatenate(labels)
+        if isinstance(target_key, list) and column.ndim != 1:
+            raise DPADataError(
+                "Each named target in a list must provide one scalar per frame. "
+                f"Got {column.shape} for {key!r}."
+            )
+        columns.append(column)
     return columns[0] if len(columns) == 1 else np.column_stack(columns)
+
+
+def regression_targets(
+    systems: list[dpdata.System],
+    target_key: str | list[str] | None,
+    labels: np.ndarray | None,
+) -> tuple[np.ndarray, int]:
+    """Resolve one source of labels and flatten a single output for scikit-learn."""
+    if target_key is not None:
+        if labels is not None:
+            raise ValueError("target_key and labels are mutually exclusive.")
+        values = load_labels(systems, target_key)
+    elif labels is not None:
+        values = np.asarray(labels)
+    else:
+        raise ValueError("Either target_key or labels must be provided.")
+    count = sum(map(len, systems))
+    if values.ndim not in (1, 2) or len(values) != count or not values.shape[-1]:
+        raise DPADataError(
+            f"Expected a scalar or vector per frame for {count} frames, got {values.shape}."
+        )
+    return _normalize_label(values), 1 if values.ndim == 1 else values.shape[1]
+
+
+def cell_volumes(cells: np.ndarray) -> np.ndarray:
+    """Return absolute volumes in cubic angstroms for flattened or matrix cells."""
+    return np.abs(np.linalg.det(cells.reshape(-1, 3, 3)))
 
 
 def system_inputs(
@@ -324,8 +458,16 @@ def system_inputs(
     """Return flattened coordinates, optional cells and local species indices."""
     data = system.data
     coords = np.asarray(data["coords"]).reshape(len(system), -1)
-    boxes = np.asarray(data["cells"]).reshape(len(system), 9)
-    if data.get("nopbc", False) or np.allclose(boxes, 0):
-        boxes = None
+    boxes = None
+    if not data.get("nopbc", False):
+        boxes = np.asarray(data["cells"]).reshape(len(system), 9)
+        if not np.isfinite(boxes).all() or np.any(
+            cell_volumes(boxes) < BOX_DET_TOLERANCE
+        ):
+            raise DPADataError(
+                f"Expected finite, nondegenerate periodic cells in "
+                f"{_get_source(system) or 'the supplied system'}. "
+                "Mark isolated systems with nopbc."
+            )
     types = np.asarray(data.get("real_atom_types", data["atom_types"]))
     return coords, boxes, types

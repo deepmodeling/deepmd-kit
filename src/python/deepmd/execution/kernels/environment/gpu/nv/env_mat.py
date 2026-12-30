@@ -1,32 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # pyright: reportMissingImports=false
 # ruff: noqa: ANN001, ANN202
-"""Universal fused smooth environment-matrix kernel (``DP_TRITON_INFER >= 1``).
+"""Smooth environment matrices for dense neighbor slots and directed edges.
 
-The smooth environment matrix is the shared front end of every ``se``-family
-descriptor (``se_a``, ``se_r``, ``se_t``, ``se_atten`` / DPA1, and the DPA2/DPA3
-representation blocks): from the neighbor list it forms, per center ``i`` and
-neighbor slot ``n`` (with relative vector ``d = r_j - r_i`` and distance
-``L = |d|``), the normalized quartet
+Direct calls can select the registered operators with ``DP_TRITON_INFER``.
+Importing this module also registers the forward and gradient schemas for
+loading exported programs. Model descriptors choose their own implementation.
 
-    env[0]     = (s(L) / (L + p)            - avg[0]) / std[0]
-    env[1..3]  = (s(L) * d / (L + p)^2      - avg[1..3]) / std[1..3]
-
-where ``s`` is the smooth switch (quintic ``compute_smooth_weight`` or the
-exponential ``compute_exp_sw``), ``p`` the division protection, and ``avg``/
-``std`` the per-type running statistics.  It also returns the relative vector
-``diff = d`` and the switch value ``sw = s(L)``; invalid / padding slots
-(``nlist < 0``) carry a zero switch, a zero ``diff``, and hence ``env = -avg/std``
-(the switch multiplies the raw quartet before the affine normalization).
-
-The eager path expresses this as a chain of roughly ten memory-bound tensor ops
-whose autograd backward -- the force path -- expands into as many gather / norm /
-switch / division gradient kernels; on a 4k-atom cell that backward dominates the
-front end (~0.75 ms).  This module fuses the forward into a single node-parallel
-kernel and replaces the autograd backward with a closed-form one: one kernel
-evaluates the ``d env / d d`` Jacobian (contracted against the upstream grads of
-all three outputs) into a per-edge ``d`` gradient, and a single scatter-add sends
-it to the neighbor (``+``) and center (``-``) coordinates.
+For a neighbor displacement ``d`` with length ``L``, switch ``s`` and
+protection ``p``, the raw row is ``s(L) [1 / q, d / q²]`` with ``q = L + p``.
+Each row is centered and scaled using the center type's statistics. Dense
+padding has zero raw geometry. Edge padding adds one to the length and
+zeros the separate switch output. Callers must mask normalized edge rows.
 
 The analytic Jacobian per slot, with ``q = L + p``, ``W = s(L)`` (masked),
 ``W' = s'(L)`` (masked), ``g_raw = g_env / std``, and ``G = <g_raw[1..3], d>``::
@@ -36,12 +21,10 @@ The analytic Jacobian per slot, with ``q = L + p``, ``W = s(L)`` (masked),
         + g_diff
         + g_sw * W' * (d / L)
 
-The fp32 kernels are inference-only: ``register_autograd`` provides the
-first-order backward used for forces, while force-loss training stays on the
-differentiable eager path at the descriptor routing boundary. They are
-registered as ``triton_op`` so ``make_fx`` / ``torch.export`` capture each
-kernel as one opaque node. Off CUDA, in fp64, or with Triton unavailable the
-operators transparently fall back to the validated eager reference.
+The registered backward computes first-order forces. Only float32
+geometry, statistics and upstream cotangents on NVIDIA GPUs use the
+Triton kernels. Mixed-precision and other inputs use tensor operations
+with the promoted statistical normalization dtype.
 """
 
 from __future__ import (
@@ -60,6 +43,11 @@ from torch.library import (
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
 )
+from deepmd.dpmodel.neighbor.env_mat import (
+    compute_smooth_weight,
+    raw_edge_env_mat,
+)
+from deepmd.dpmodel.neighbor.graph.env import edge_env_mat as _edge_env_mat_reference
 from deepmd.execution.kernels.dispatch import (
     triton_infer_level,
 )
@@ -107,16 +95,13 @@ if TRITON_AVAILABLE:
             # the factored ``-a e w`` produces once ``e`` overflows in fp32.
             dw = tl.where(inside, -a * tl.exp(xarg - e), 0.0)
         else:
-            inside = (L > rmin) & (L < rmax)
-            u = (L - rmin) / (rmax - rmin)
-            u = tl.minimum(tl.maximum(u, 0.0), 1.0)
-            u2 = u * u
-            w = u2 * u * (-6.0 * u2 + 15.0 * u - 10.0) + 1.0
-            dw = tl.where(
-                inside,
-                (-30.0 * u2 * u2 + 60.0 * u2 * u - 30.0 * u2) / (rmax - rmin),
-                0.0,
-            )
+            lower = L <= 0.5 * (rmin + rmax)
+            offset = tl.where(lower, L - rmin, rmax - L)
+            u = tl.maximum(offset, 0.0) / (rmax - rmin)
+            tail = u * u * u * (10.0 + u * (6.0 * u - 15.0))
+            w = tl.where(lower, 1.0 - tail, tail)
+            slope = u * (1.0 - u)
+            dw = -30.0 * slope * slope / (rmax - rmin)
         return w, dw
 
     @triton.jit
@@ -174,10 +159,12 @@ if TRITON_AVAILABLE:
         inv_q = 1.0 / q
 
         base = pid * nnei * C + n * C
-        mb = ti * nnei * C + n * C
+        # Virtual centers have no occupied neighbors and use neutral statistics.
+        stats_mask = nmask & (ti >= 0)
+        mb = tl.maximum(ti, 0) * nnei * C + n * C
         raw0 = w * inv_q
-        mean0 = tl.load(mean_ptr + mb, mask=nmask, other=0.0)
-        std0 = tl.load(std_ptr + mb, mask=nmask, other=1.0)
+        mean0 = tl.load(mean_ptr + mb, mask=stats_mask, other=0.0)
+        std0 = tl.load(std_ptr + mb, mask=stats_mask, other=1.0)
         tl.store(env_ptr + base, (raw0 - mean0) / std0, mask=nmask)
         tl.store(sw_ptr + pid * nnei + n, w, mask=nmask)
 
@@ -192,8 +179,8 @@ if TRITON_AVAILABLE:
             wq2 = w * inv_q2
             for c in tl.static_range(3):
                 dc = tl.where(c == 0, dx, tl.where(c == 1, dy, dz))
-                meanc = tl.load(mean_ptr + mb + (c + 1), mask=nmask, other=0.0)
-                stdc = tl.load(std_ptr + mb + (c + 1), mask=nmask, other=1.0)
+                meanc = tl.load(mean_ptr + mb + (c + 1), mask=stats_mask, other=0.0)
+                stdc = tl.load(std_ptr + mb + (c + 1), mask=stats_mask, other=1.0)
                 tl.store(
                     env_ptr + base + (c + 1), (wq2 * dc - meanc) / stdc, mask=nmask
                 )
@@ -224,9 +211,7 @@ if TRITON_AVAILABLE:
 
         The per-slot ``d`` gradient goes to the neighbor coordinate (``+``, an
         atomic add since neighbors are shared across centers) and, summed over
-        the slots, to the center coordinate (``-``); fusing the scatter here
-        avoids a chain of eager tensor ops (the eager backward's dominant
-        launch-overhead cost).
+        the slots, to the center coordinate (``-``).
         """
         pid = tl.program_id(0)
         f = pid // nloc
@@ -256,11 +241,13 @@ if TRITON_AVAILABLE:
         inv_q = 1.0 / q
         inv_q2 = inv_q * inv_q
         inv_q3 = inv_q2 * inv_q
-        inv_l = tl.where(m, 1.0 / lsafe, 0.0)
+        inv_l = tl.where(m & (lsafe > 0.0), 1.0 / lsafe, 0.0)
 
-        mb = ti * nnei * C + n * C
+        # Virtual centers have no occupied neighbors and use neutral statistics.
+        stats_mask = nmask & (ti >= 0)
+        mb = tl.maximum(ti, 0) * nnei * C + n * C
         gb = pid * nnei * C + n * C
-        std0 = tl.load(std_ptr + mb, mask=nmask, other=1.0)
+        std0 = tl.load(std_ptr + mb, mask=stats_mask, other=1.0)
         g0 = tl.load(genv_ptr + gb, mask=nmask, other=0.0) / std0
 
         gvx = tl.zeros((BLOCK_N,), dtype=g0.dtype)
@@ -269,9 +256,9 @@ if TRITON_AVAILABLE:
         gdot = tl.zeros((BLOCK_N,), dtype=g0.dtype)
         wq2 = w * inv_q2
         if not RADIAL:
-            std1 = tl.load(std_ptr + mb + 1, mask=nmask, other=1.0)
-            std2 = tl.load(std_ptr + mb + 2, mask=nmask, other=1.0)
-            std3 = tl.load(std_ptr + mb + 3, mask=nmask, other=1.0)
+            std1 = tl.load(std_ptr + mb + 1, mask=stats_mask, other=1.0)
+            std2 = tl.load(std_ptr + mb + 2, mask=stats_mask, other=1.0)
+            std3 = tl.load(std_ptr + mb + 3, mask=stats_mask, other=1.0)
             gvx = tl.load(genv_ptr + gb + 1, mask=nmask, other=0.0) / std1
             gvy = tl.load(genv_ptr + gb + 2, mask=nmask, other=0.0) / std2
             gvz = tl.load(genv_ptr + gb + 3, mask=nmask, other=0.0) / std3
@@ -321,12 +308,8 @@ if TRITON_AVAILABLE:
     ):
         """Graph-native (slot-free) environment matrix; one lane per edge.
 
-        The quintic switch is not masked in the env quartet: padding edges
-        (``valid == 0``) instead take ``length + 1`` so the switch decays past
-        the cutoff, matching the dense ``length + ~mask`` guard.  The quartet
-        rows carry nonzero values on padding and are masked downstream by the
-        edge mask.  The separately emitted switch ``sw`` is zeroed on padding,
-        mirroring the dense ``weight * mask`` (it feeds the strip type-pair gate).
+        A padded edge receives a unit length offset and a zero switch
+        output. The caller masks the normalized row separately.
         """
         pid = tl.program_id(0)
         e = pid * BLOCK_E + tl.arange(0, BLOCK_E)
@@ -369,13 +352,14 @@ if TRITON_AVAILABLE:
         n_edge,
         BLOCK_E: tl.constexpr,
     ):
-        """Closed-form ``d env / d edge_vec`` per edge; edge_vec is the leaf, so
-        no scatter -- each edge writes its own gradient row directly.
+        """Closed-form ``d(env, sw) / d edge_vec`` per edge; edge_vec is the
+        leaf, so no scatter -- each edge writes its own gradient row directly.
 
         The env quartet and the separately emitted switch ``sw`` share the same
-        radial dependence on ``|edge_vec|``, so the ``sw`` cotangent folds into
-        the common radial coefficient as ``g_sw * s'(L)``. The ``inv_l`` guard
-        (zero at a zero-length padding edge) keeps that term finite.
+        radial dependence on ``|edge_vec|``, while ``sw`` is zeroed on masked
+        edges. The ``sw`` cotangent therefore folds into the common radial
+        coefficient only on valid edges, and the ``inv_l`` guard keeps zero-
+        length edges finite.
         """
         pid = tl.program_id(0)
         e = pid * BLOCK_E + tl.arange(0, BLOCK_E)
@@ -384,11 +368,11 @@ if TRITON_AVAILABLE:
         dy = tl.load(edge_vec_ptr + e * 3 + 1, mask=m, other=0.0)
         dz = tl.load(edge_vec_ptr + e * 3 + 2, mask=m, other=0.0)
         ct = tl.load(ctype_ptr + e, mask=m, other=0)
-        valid = tl.load(emask_ptr + e, mask=m, other=0)
+        valid = tl.load(emask_ptr + e, mask=m, other=0) != 0
         length = tl.sqrt(dx * dx + dy * dy + dz * dz)
         # safe-norm gradient: zero at a zero-length (padding) edge.
         inv_l = tl.where(length > 0.0, 1.0 / length, 0.0)
-        length = length + tl.where(valid != 0, 0.0, 1.0)
+        length = length + tl.where(valid, 0.0, 1.0)
         denom = length + protection
         sw, dsw = _switch(length, rcut_smth, rcut, sw_c, 0)
         inv_d = 1.0 / denom
@@ -403,7 +387,7 @@ if TRITON_AVAILABLE:
         gvx = tl.load(genv_ptr + e * 4 + 1, mask=m, other=0.0) / s1
         gvy = tl.load(genv_ptr + e * 4 + 2, mask=m, other=0.0) / s2
         gvz = tl.load(genv_ptr + e * 4 + 3, mask=m, other=0.0) / s3
-        gsw = tl.load(gsw_ptr + e, mask=m, other=0.0)
+        gsw = tl.load(gsw_ptr + e, mask=m & valid, other=0.0)
         gdot = gvx * dx + gvy * dy + gvz * dz
         coef = (
             g0 * (dsw * inv_d - sw * inv_d2)
@@ -431,27 +415,15 @@ def _switch_reference(
         # avoiding the 0*inf NaN of the factored form once e overflows in fp32.
         dw = torch.where(inside, -a * torch.exp(xarg - e), torch.zeros_like(length))
     else:
-        inside = (length > rmin) & (length < rmax)
-        u = ((length - rmin) / (rmax - rmin)).clamp(0.0, 1.0)
-        u2 = u * u
-        w = u2 * u * (-6.0 * u2 + 15.0 * u - 10.0) + 1.0
-        dw = torch.where(
-            inside,
-            (-30.0 * u2 * u2 + 60.0 * u2 * u - 30.0 * u2) / (rmax - rmin),
-            torch.zeros_like(length),
-        )
+        w = compute_smooth_weight(length, rmin, rmax)
+        u = torch.minimum(length - rmin, rmax - length).clamp_min(0) / (rmax - rmin)
+        slope = u * (1.0 - u)
+        dw = -30.0 * slope * slope / (rmax - rmin)
     return w, dw
 
 
-def _geometry(
-    coord: Tensor, nlist: Tensor
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Shared prologue: masked neighbor index, relative vector, and safe length.
-
-    Returns ``(mask, j_safe, d, length_safe, center_index)`` with ``d`` the
-    ``(nf, nloc, nnei, 3)`` relative vector and ``length_safe`` its norm with
-    invalid slots pinned to 1 (kept finite; nulled downstream by the mask).
-    """
+def _geometry(coord: Tensor, nlist: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Return occupancy, safe indices, displacements and protected slot lengths."""
     nf, nloc, nnei = nlist.shape
     mask = nlist >= 0
     j = torch.where(mask, nlist, torch.zeros_like(nlist))
@@ -462,7 +434,7 @@ def _geometry(
     d = cj - ci[:, :, None, :]
     length = safe_for_vector_norm(d, axis=-1)
     length_safe = torch.where(mask, length, torch.ones_like(length))
-    return mask, j, d, length_safe, ci
+    return mask, j, d, length_safe
 
 
 def _env_mat_reference(
@@ -477,18 +449,27 @@ def _env_mat_reference(
     protection: float,
     use_exp_switch: bool,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Eager environment matrix, numerically identical to ``prod_env_mat``."""
-    mask, _, d, length_safe, _ = _geometry(coord, nlist)
-    q = length_safe + protection
-    sw_raw, _ = _switch_reference(length_safe, rcut_smth, rcut, use_exp_switch)
-    w = (sw_raw * mask).unsqueeze(-1)
-    t0 = 1.0 / q.unsqueeze(-1)
-    if radial_only:
-        raw = t0 * w
-    else:
-        raw = torch.cat([t0, d / q.unsqueeze(-1) ** 2], dim=-1) * w
-    env = (raw - mean[atype]) / stddev[atype]
-    return env, d * mask.unsqueeze(-1), (sw_raw * mask).unsqueeze(-1)
+    """Normalize occupied slots with the arithmetic dtype of the input statistics.
+
+    The dense operator accepts local types and promotes mixed statistics
+    during normalization. EnvMat rounds each step to the geometry dtype.
+    """
+    mask, _, d, length = _geometry(coord, nlist)
+    raw, sw = raw_edge_env_mat(
+        d,
+        length[..., None],
+        rcut,
+        rcut_smth,
+        protection,
+        radial_only=radial_only,
+        use_exp_switch=use_exp_switch,
+    )
+    occupied = mask[..., None]
+    real = (atype >= 0)[..., None, None]
+    safe_type = atype.clamp_min(0)
+    avg = torch.where(real, mean[safe_type], 0.0)
+    std = torch.where(real, stddev[safe_type], 1.0)
+    return (raw * occupied - avg) / std, d * occupied, sw * occupied
 
 
 def _env_mat_grad_coord_reference(
@@ -508,13 +489,15 @@ def _env_mat_grad_coord_reference(
     """Eager closed-form ``grad_coord`` for the three env-matrix outputs."""
     nf, nloc, nnei = nlist.shape
     nall = coord.shape[1]
-    mask, j, d, length_safe, _ = _geometry(coord, nlist)
+    mask, j, d, length_safe = _geometry(coord, nlist)
     q = length_safe + protection
     sw_raw, dsw_raw = _switch_reference(length_safe, rcut_smth, rcut, use_exp_switch)
     w = sw_raw * mask
     wp = dsw_raw * mask
-    inv_l = torch.where(mask, 1.0 / length_safe, torch.zeros_like(length_safe))
-    g_raw = g_env / stddev[atype]
+    # A protected pair at contact has a zero norm derivative.
+    inv_l = torch.where(mask & (length_safe > 0.0), 1.0 / length_safe, 0.0)
+    std = torch.where((atype >= 0)[..., None, None], stddev[atype.clamp_min(0)], 1.0)
+    g_raw = (g_env / std).to(coord.dtype)
     g0 = g_raw[..., 0]
     if radial_only:
         gdot = torch.zeros_like(g0)
@@ -525,9 +508,9 @@ def _env_mat_grad_coord_reference(
     coef = (
         g0 * (wp / q - w / q**2)
         + gdot * (wp / q**2 - 2.0 * w / q**3)
-        + g_sw[..., 0] * wp
+        + g_sw[..., 0].to(coord.dtype) * wp
     ) * inv_l
-    g_d = coef[..., None] * d + (w / q**2)[..., None] * gv + g_diff
+    g_d = coef[..., None] * d + (w / q**2)[..., None] * gv + g_diff.to(coord.dtype)
     g_d = g_d * mask[..., None]
 
     grad = torch.zeros(nf, nall, 3, dtype=coord.dtype, device=coord.device)
@@ -540,12 +523,24 @@ def _env_mat_grad_coord_reference(
     return grad
 
 
-def _use_triton(coord: Tensor) -> bool:
-    return TRITON_AVAILABLE and is_nvidia(coord.device) and coord.dtype == torch.float32
+def _env_dtype(coord: Tensor, mean: Tensor, stddev: Tensor) -> torch.dtype:
+    """Return the promoted dtype produced by normalizing geometry with statistics."""
+    return torch.promote_types(
+        coord.dtype, torch.promote_types(mean.dtype, stddev.dtype)
+    )
 
 
-def _launch(coord: Tensor, nlist: Tensor, nnei: int):
-    nf, nloc = nlist.shape[0], nlist.shape[1]
+def _use_triton(coord: Tensor, *others: Tensor) -> bool:
+    return (
+        TRITON_AVAILABLE
+        and is_nvidia(coord.device)
+        and coord.dtype == torch.float32
+        and all(tensor.dtype == torch.float32 for tensor in others)
+    )
+
+
+def _launch(nlist: Tensor) -> tuple[tuple[int], int]:
+    nf, nloc, nnei = nlist.shape
     return (nf * nloc,), triton.next_power_of_2(max(nnei, 1))
 
 
@@ -561,7 +556,7 @@ def _env_mat_fwd_impl(
     protection: float,
     use_exp_switch: bool,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    if not _use_triton(coord):
+    if not _use_triton(coord, mean, stddev):
         return _env_mat_reference(
             coord,
             nlist,
@@ -580,7 +575,9 @@ def _env_mat_fwd_impl(
     env = torch.empty(nf, nloc, nnei, channels, dtype=coord.dtype, device=coord.device)
     diff = torch.empty(nf, nloc, nnei, 3, dtype=coord.dtype, device=coord.device)
     sw = torch.empty(nf, nloc, nnei, dtype=coord.dtype, device=coord.device)
-    grid, block_n = _launch(coord, nlist, nnei)
+    if nf == 0 or nloc == 0 or nnei == 0:
+        return env, diff, sw.unsqueeze(-1)
+    grid, block_n = _launch(nlist)
     wrap_triton(_env_mat_fwd_kernel)[grid](
         coord.contiguous(),
         nlist.contiguous(),
@@ -620,7 +617,7 @@ def _env_mat_grad_impl(
     use_exp_switch: bool,
 ) -> Tensor:
     """Coordinate gradient ``(nf, nall, 3)`` scattered from the env-mat outputs."""
-    if not _use_triton(coord):
+    if not _use_triton(coord, stddev, g_env, g_diff, g_sw):
         return _env_mat_grad_coord_reference(
             coord,
             nlist,
@@ -639,7 +636,9 @@ def _env_mat_grad_impl(
     nall = coord.shape[1]
     channels = 1 if radial_only else 4
     grad = torch.zeros(nf, nall, 3, dtype=coord.dtype, device=coord.device)
-    grid, block_n = _launch(coord, nlist, nnei)
+    if nf == 0 or nloc == 0 or nnei == 0:
+        return grad
+    grid, block_n = _launch(nlist)
     wrap_triton(_env_mat_bwd_kernel)[grid](
         coord.contiguous(),
         nlist.contiguous(),
@@ -684,7 +683,9 @@ def _(
     nf, nloc, nnei = nlist.shape
     channels = 1 if radial_only else 4
     return (
-        coord.new_empty((nf, nloc, nnei, channels)),
+        coord.new_empty(
+            (nf, nloc, nnei, channels), dtype=_env_dtype(coord, mean, stddev)
+        ),
         coord.new_empty((nf, nloc, nnei, 3)),
         coord.new_empty((nf, nloc, nnei, 1)),
     )
@@ -760,7 +761,7 @@ def env_mat(
     protection: float = 0.0,
     use_exp_switch: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Fused smooth environment matrix, a drop-in for ``prod_env_mat``.
+    """Evaluate a dense environment matrix and its displacement and switch rows.
 
     Parameters
     ----------
@@ -769,7 +770,8 @@ def env_mat(
     nlist : Tensor
         Neighbor indices with shape (nf, nloc, nnei); ``< 0`` marks padding.
     atype : Tensor
-        Local atom types with shape (nf, nloc), indexing ``mean`` / ``stddev``.
+        Local atom types with shape (nf, nloc), indexing ``mean`` and
+        ``stddev``. Negative types denote virtual centers with empty rows.
     mean : Tensor
         Per-type running average with shape (ntypes, nnei, 4) -- or (ntypes,
         nnei, 1) when ``radial_only``.
@@ -795,24 +797,12 @@ def env_mat(
 
     Notes
     -----
-    Routes fp32 CUDA inference to the Triton operator at
-    ``DP_TRITON_INFER >= 1``; CPU, fp64, and Triton-absent execution use the
-    eager reference. The registered backward is fused for first-order forces;
-    callers route force-loss training to the differentiable eager formulation.
-
-    The scalar hyper-parameters are passed as kernel arguments (fp32) rather than
-    a device tensor: a device tensor built from Python scalars forces a
-    synchronizing host-to-device copy that drains the launch queue every call and
-    dominates the eager cost. In fp32 they are exact; in fp64 they are exact for
-    values representable in fp32 (typical ``rcut`` / ``rcut_smth`` / zero
-    ``protection``) and otherwise perturb the result at ~1e-8.
+    At ``DP_TRITON_INFER >= 1`` a CPU trace records the operator when
+    Triton is installed. Runtime device and precision select its implementation.
+    Scalar parameters are passed directly to avoid a host-to-device copy.
     """
     if coord.dim() == 2:
         coord = coord.reshape(coord.shape[0], -1, 3)
-    # Level gate only: the operator is called unconditionally so that it is
-    # captured as an opaque node under a CPU ``make_fx`` trace during
-    # export, while its implementation resolves the CUDA kernel vs. the eager
-    # reference per the runtime device.
     if triton_infer_level() >= 1 and TRITON_AVAILABLE:
         return _fwd_op(
             coord,
@@ -840,47 +830,8 @@ def env_mat(
     )
 
 
-# ======================================================================
-# Graph-native (edge-stream) environment matrix
-# ======================================================================
-# The edge form is the slot-free analogue used by the graph lower: the relative
-# vector ``edge_vec = r_j - r_i`` is given directly (no neighbor gather), the
-# per-type statistics are indexed by the center (dst) atom only, and the smooth
-# switch is quintic. The backward is w.r.t. ``edge_vec`` (the autograd leaf on
-# the graph path), so no scatter is needed -- each edge owns its gradient row.
-
-# Edges per program block; the kernel is memory-bound, so this is not tuned.
+# Edges per Triton program.
 _EDGE_BLOCK = 256
-
-
-def _edge_env_mat_reference(
-    edge_vec: Tensor,
-    center_type: Tensor,
-    davg: Tensor,
-    dstd: Tensor,
-    rcut: float,
-    rcut_smth: float,
-    protection: float,
-    edge_mask: Tensor | None,
-) -> tuple[Tensor, Tensor]:
-    """Eager per-edge environment matrix, identical to the dpmodel reference.
-
-    Returns ``(env, sw)`` with ``sw`` (E, 1) the switch zeroed on padding
-    edges. The safe norm keeps the autograd force gradient finite at a
-    zero-length padding edge.
-    """
-    length = safe_for_vector_norm(edge_vec, axis=-1, keepdims=True)
-    if edge_mask is not None:
-        length = length + (~edge_mask.bool())[:, None].to(length.dtype)
-    else:
-        length = torch.where(length < 1e-10, torch.ones_like(length), length)
-    denom = length + protection
-    sw, _ = _switch_reference(length, rcut_smth, rcut, False)
-    em = torch.cat([1.0 / denom, edge_vec / denom**2], dim=-1) * sw
-    env = (em - davg[center_type]) / dstd[center_type]
-    if edge_mask is not None:
-        sw = sw * edge_mask[:, None].to(sw.dtype)
-    return env, sw
 
 
 def _edge_env_mat_grad_reference(
@@ -892,34 +843,32 @@ def _edge_env_mat_grad_reference(
     rcut: float,
     rcut_smth: float,
     protection: float,
-    edge_mask: Tensor | None,
+    edge_mask: Tensor,
 ) -> Tensor:
     """Eager closed-form ``grad_edge_vec`` for the per-edge environment matrix.
 
-    ``g_sw`` (E, 1) is the upstream gradient of the switch output; it enters the
-    shared radial coefficient as ``g_sw * s'(L)`` (mirroring the fused kernel).
+    ``g_sw`` (E, 1) is the upstream gradient of the switch output; because the
+    emitted switch is zeroed on masked edges, it enters the shared radial
+    coefficient only on valid edges (mirroring the fused kernel).
     """
     d = edge_vec
     length_raw = safe_for_vector_norm(d, axis=-1)
     inv_l = torch.where(
         length_raw > 0.0, 1.0 / length_raw, torch.zeros_like(length_raw)
     )
-    if edge_mask is not None:
-        length = length_raw + (~edge_mask.bool()).to(d.dtype)
-    else:
-        length = torch.where(
-            length_raw < 1e-10, torch.ones_like(length_raw), length_raw
-        )
+    valid = edge_mask.bool()
+    length = length_raw + (~valid).to(d.dtype)
     denom = length + protection
     sw, dsw = _switch_reference(length, rcut_smth, rcut, False)
-    g_raw = g_env / dstd[center_type]
+    g_raw = (g_env / dstd[center_type]).to(d.dtype)
     g0 = g_raw[:, 0]
     gv = g_raw[:, 1:4]
     gdot = (gv * d).sum(-1)
+    gsw = torch.where(valid, g_sw[:, 0].to(d.dtype), 0.0)
     coef = (
         g0 * (dsw / denom - sw / denom**2)
         + gdot * (dsw / denom**2 - 2.0 * sw / denom**3)
-        + g_sw[:, 0] * dsw
+        + gsw * dsw
     ) * inv_l
     return coef[:, None] * d + (sw / denom**2)[:, None] * gv
 
@@ -934,13 +883,23 @@ def _edge_env_mat_fwd_impl(
     rcut_smth: float,
     protection: float,
 ) -> tuple[Tensor, Tensor]:
-    if not _use_triton(edge_vec):
+    if not _use_triton(edge_vec, davg, dstd):
         return _edge_env_mat_reference(
-            edge_vec, center_type, davg, dstd, rcut, rcut_smth, protection, edge_mask
+            edge_vec,
+            center_type,
+            davg,
+            dstd,
+            rcut,
+            rcut_smth,
+            protection,
+            edge_mask=edge_mask,
+            return_sw=True,
         )
     n_edge = edge_vec.shape[0]
     env = torch.empty(n_edge, 4, dtype=edge_vec.dtype, device=edge_vec.device)
     sw = torch.empty(n_edge, dtype=edge_vec.dtype, device=edge_vec.device)
+    if n_edge == 0:
+        return env, sw.unsqueeze(-1)
     grid = (triton.cdiv(max(n_edge, 1), _EDGE_BLOCK),)
     wrap_triton(_edge_env_mat_fwd_kernel)[grid](
         edge_vec.contiguous(),
@@ -971,7 +930,7 @@ def _edge_env_mat_grad_impl(
     rcut_smth: float,
     protection: float,
 ) -> Tensor:
-    if not _use_triton(edge_vec):
+    if not _use_triton(edge_vec, dstd, g_env, g_sw):
         return _edge_env_mat_grad_reference(
             edge_vec,
             center_type,
@@ -985,6 +944,8 @@ def _edge_env_mat_grad_impl(
         )
     n_edge = edge_vec.shape[0]
     gedge = torch.empty(n_edge, 3, dtype=edge_vec.dtype, device=edge_vec.device)
+    if n_edge == 0:
+        return gedge
     grid = (triton.cdiv(max(n_edge, 1), _EDGE_BLOCK),)
     wrap_triton(_edge_env_mat_bwd_kernel)[grid](
         edge_vec.contiguous(),
@@ -1015,7 +976,9 @@ _edge_grad_op = triton_op("deepmd_triton::edge_env_mat_grad", mutates_args=())(
 @_edge_fwd_op.register_fake
 def _(edge_vec, center_type, edge_mask, davg, dstd, rcut, rcut_smth, protection):
     return (
-        edge_vec.new_empty((edge_vec.shape[0], 4)),
+        edge_vec.new_empty(
+            (edge_vec.shape[0], 4), dtype=_env_dtype(edge_vec, davg, dstd)
+        ),
         edge_vec.new_empty((edge_vec.shape[0], 1)),
     )
 
@@ -1062,7 +1025,7 @@ def edge_env_mat(
     edge_mask: Tensor | None = None,
     return_sw: bool = False,
 ) -> Tensor | tuple[Tensor, Tensor]:
-    """Fused per-edge environment matrix, a drop-in for the dpmodel edge form.
+    """Evaluate slot-independent environment rows on directed edges.
 
     Parameters
     ----------
@@ -1100,21 +1063,24 @@ def edge_env_mat(
 
     Notes
     -----
-    Routes fp32 CUDA inference to the Triton operator at
-    ``DP_TRITON_INFER >= 1`` when an ``edge_mask`` is supplied (the graph path
-    always provides one); it is called unconditionally there so a CPU
-    ``make_fx`` trace captures it as an opaque node, while the implementation
-    resolves the CUDA kernel vs. the eager reference per the runtime device and
-    dtype. The registered backward differentiates ``edge_vec`` (the graph-path
-    force leaf) and folds the switch cotangent when ``return_sw`` feeds a
-    downstream gradient.
+    The direct call records the operator at ``DP_TRITON_INFER >= 1`` with
+    Triton installed and an explicit edge mask. The registered backward
+    combines the environment and switch cotangents on the displacement
+    leaf. The caller must mask normalized rows on padding edges.
     """
     if triton_infer_level() >= 1 and TRITON_AVAILABLE and edge_mask is not None:
         env, sw = _edge_fwd_op(
             edge_vec, center_type, edge_mask, davg, dstd, rcut, rcut_smth, protection
         )
-    else:
-        env, sw = _edge_env_mat_reference(
-            edge_vec, center_type, davg, dstd, rcut, rcut_smth, protection, edge_mask
-        )
-    return (env, sw) if return_sw else env
+        return (env, sw) if return_sw else env
+    return _edge_env_mat_reference(
+        edge_vec,
+        center_type,
+        davg,
+        dstd,
+        rcut,
+        rcut_smth,
+        protection,
+        edge_mask=edge_mask,
+        return_sw=return_sw,
+    )

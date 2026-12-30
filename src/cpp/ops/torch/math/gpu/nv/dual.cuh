@@ -16,38 +16,24 @@ struct Dual {
   __device__ Dual(T value, T tangent = T{}) : v(value), d(tangent) {}
 };
 
-template <typename T>
-__device__ __forceinline__ Dual<T> d_make(T v, T d) {
-  return {v, d};
+// Scalar kernels write values, differentiated kernels write tangents.
+template <class T>
+__device__ inline T component(T x) {
+  return x;
 }
 
-template <typename T>
-__device__ __forceinline__ Dual<T> d_add(Dual<T> a, Dual<T> b) {
-  return {a.v + b.v, a.d + b.d};
-}
-
-template <typename T>
-__device__ __forceinline__ Dual<T> d_sub(Dual<T> a, Dual<T> b) {
-  return {a.v - b.v, a.d - b.d};
-}
-
-template <typename T>
-__device__ __forceinline__ Dual<T> d_mul(Dual<T> a, Dual<T> b) {
-  return {a.v * b.v, a.v * b.d + a.d * b.v};
-}
-
-template <typename T>
-__device__ __forceinline__ Dual<T> d_scale(Dual<T> a, T s) {
-  return {a.v * s, a.d * s};
+template <class T>
+__device__ inline T component(Dual<T> x) {
+  return x.d;
 }
 
 template <class T>
 __device__ inline Dual<T> operator+(Dual<T> a, Dual<T> b) {
-  return d_add(a, b);
+  return {a.v + b.v, a.d + b.d};
 }
 template <class T>
 __device__ inline Dual<T> operator-(Dual<T> a, Dual<T> b) {
-  return d_sub(a, b);
+  return {a.v - b.v, a.d - b.d};
 }
 template <class T>
 __device__ inline Dual<T> operator-(Dual<T> a) {
@@ -55,7 +41,7 @@ __device__ inline Dual<T> operator-(Dual<T> a) {
 }
 template <class T>
 __device__ inline Dual<T> operator*(Dual<T> a, Dual<T> b) {
-  return d_mul(a, b);
+  return {a.v * b.v, a.v * b.d + a.d * b.v};
 }
 template <class T>
 __device__ inline Dual<T> operator/(Dual<T> a, Dual<T> b) {
@@ -80,11 +66,11 @@ __device__ inline Dual<T> operator-(typename Dual<T>::Scalar a, Dual<T> b) {
 }
 template <class T>
 __device__ inline Dual<T> operator*(Dual<T> a, typename Dual<T>::Scalar b) {
-  return d_scale(a, b);
+  return {a.v * b, a.d * b};
 }
 template <class T>
 __device__ inline Dual<T> operator*(typename Dual<T>::Scalar a, Dual<T> b) {
-  return d_scale(b, a);
+  return b * a;
 }
 template <class T>
 __device__ inline Dual<T> operator/(Dual<T> a, typename Dual<T>::Scalar b) {

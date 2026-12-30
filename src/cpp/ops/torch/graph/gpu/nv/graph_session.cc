@@ -59,7 +59,21 @@ class GraphSession : public torch::CustomClassHolder {
     }
   }
 
+  // TorchBind releases the Python interpreter lock during a method call.
+  // Retire the graph and workspace here, before the last Python reference
+  // disappears. Another thread can hold the capture lock while calling Python.
+  void release() {
+    replay_.invalidate();
+    if (workspace_.allocated()) {
+      done_.synchronize();
+    }
+    workspace_ = {};
+    frames_ = 0;
+  }
+
   // Independent batches use the archive's main program and transient storage.
+  // A participating operator may report its peak workspace fraction.
+  // Zero means no estimate is available.
   static double submit(const at::Tensor& local,
                        std::int64_t nodes,
                        std::int64_t tally) {
@@ -88,37 +102,29 @@ class GraphSession : public torch::CustomClassHolder {
     const bool forces = LocalNodeExtent::forces(request);
     const bool resize =
         frames_ != local.numel() || nodes_ != nodes || edges_ != edges;
-    if (resize || forces_ != forces) {
+    if (resize) {
+      // Reclaim the field solver's mesh before budgeting the next layout.
+      release();
+      checkpoint_ =
+          plan_ && plan_->use_checkpoint(local.get_device(), nodes, edges);
+      frames_ = local.numel();
+      nodes_ = nodes;
+      edges_ = edges;
+    } else if (forces_ != forces) {
+      // Energy and derivative plans share the field allocation. Only the
+      // descriptor layout depends on the presence of adjoints.
       replay_.invalidate();
-      if (resize) {
-        // The field solver can retain a large mesh allocation across calls.
-        // Reclaim it before estimating the next layout's memory budget.
-        if (workspace_.allocated()) {
-          done_.synchronize();
-        }
-        workspace_ = {};
-        checkpoint_ =
-            plan_ && plan_->use_checkpoint(local.get_device(), nodes, edges);
-        frames_ = local.numel();
-        nodes_ = nodes;
-        edges_ = edges;
-      } else {
-        // Energy and derivative plans share the field allocation. Only the
-        // descriptor layout depends on the presence of adjoints.
-        workspace_.ready = false;
-        workspace_.panel_bytes = 0;
-        workspace_.replayable = true;
-      }
-      forces_ = forces;
+      workspace_.invalidate_layout();
     }
+    forces_ = forces;
 
     const auto evaluate = [&] {
       const CanonicalWorkspace::Binding binding(local.data_ptr(), &workspace_);
       submit_graph(local, nodes, request, checkpoint_, &species_);
     };
 
-    // A host-backed history cannot be replayed. The warmup determines the
-    // storage policy before the first capture of a layout.
+    // Replay requires both the caller and the workspace to permit capture.
+    // A workspace that uses host callbacks must disable replay during warmup.
     if (replayable && workspace_.replayable) {
       replay_.run({generation, frames_, nodes, edges, tally},
                   local.get_device(), evaluate);
@@ -150,6 +156,7 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       .def(torch::init<std::vector<std::int64_t>,
                        c10::Dict<std::string, double>>())
       .def_static("submit", &GraphSession::submit)
+      .def("release", &GraphSession::release)
       .def("run", &GraphSession::run);
 }
 }  // namespace runtime

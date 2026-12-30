@@ -29,7 +29,7 @@ def reference_parameters(
         ("descriptor", model.get_descriptor().embeddings),
         ("fitting_net", model.get_fitting_net().nets),
     ):
-        for index, layers in enumerate(values[key]):
+        for index, layers in zip(range(nets.ntypes), values[key], strict=True):
             for layer, record in zip(nets[index].layers, layers, strict=True):
                 yield layer.w, record["matrix"]
                 yield layer.b, record["bias"]

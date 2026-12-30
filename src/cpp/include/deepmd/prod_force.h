@@ -3,19 +3,11 @@
 
 namespace deepmd {
 
-/**
- * @brief Produce force from net_deriv and in_deriv.
- *
- * @tparam FPTYPE float or double
- * @param[out] force Atomic forces.
- * @param[in] net_deriv Net derivative.
- * @param[in] in_deriv Environmental derivative.
- * @param[in] nlist Neighbor list.
- * @param[in] nloc The number of local atoms.
- * @param[in] nall The number of all atoms, including ghost atoms.
- * @param[in] nnei The number of neighbors.
- * @param[in] nframes The number of frames.
- */
+// Contract network and environment derivatives into forces with shape
+// (nframes, nall, 3), including ghosts. Each slot in nlist[nframes,nloc,nnei]
+// has four angular (A) or one radial (R) components in net_deriv. in_deriv
+// has three Cartesian derivatives per component. Negative indices mark
+// padding, whose coordinate derivatives must be zero.
 template <typename FPTYPE>
 void prod_force_a_cpu(FPTYPE* force,
                       const FPTYPE* net_deriv,
@@ -27,23 +19,12 @@ void prod_force_a_cpu(FPTYPE* force,
                       const int nframes);
 
 /**
- * @brief Produce force from net_deriv and in_deriv.
- * @details This function is used for multi-threading. Only part of atoms
- *         are computed in this thread. They will be computed in parallel.
+ * @brief Process a contiguous range of flattened frame-center rows.
  *
- * @tparam FPTYPE float or double
- * @param[out] force Atomic forces.
- * @param[in] net_deriv Net derivative.
- * @param[in] in_deriv Environmental derivative.
- * @param[in] nlist Neighbor list.
- * @param[in] nloc The number of local atoms.
- * @param[in] nall The number of all atoms, including ghost atoms.
- * @param[in] nnei The number of neighbors.
- * @param[in] nframes The number of frames.
- * @param[in] thread_nloc The number of local atoms to be computed in this
- * thread.
- * @param[in] thread_start_index The start index of local atoms to be computed
- * in this thread. The index should be in [0, nloc).
+ * Each call clears the entire force buffer and processes the interval
+ * [nframes * thread_start_index, nframes * (thread_start_index + thread_nloc)).
+ * Neighbor contributions can reach atoms outside this range. Use separate
+ * buffers per worker and sum the results.
  */
 template <typename FPTYPE>
 void prod_force_a_cpu(FPTYPE* force,

@@ -20,8 +20,11 @@ import numpy as np
 SCALE = 256
 NTYPES = 3
 
+Records = list[tuple[bool, dict[str, np.ndarray]]]
+Stat = tuple[float, np.ndarray]
 
-def _cross(a, b):
+
+def _cross(a: list[int], b: list[int]) -> tuple[int, int, int]:
     return (
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -29,39 +32,42 @@ def _cross(a, b):
     )
 
 
-def exact_image_bounds(cells, cutoff):
-    """ceil(rcut / face_distance), using integer inequalities and no sqrt."""
-    bounds = [0, 0, 0]
-    for matrix in cells:
-        rows = [[int(v) for v in row] for row in matrix]
-        cross = _cross(rows[1], rows[2])
-        determinant = sum(a * b for a, b in zip(rows[0], cross, strict=True))
-        assert determinant > 0
-        denominator = determinant**2
-        for axis in range(3):
-            face = _cross(rows[(axis + 1) % 3], rows[(axis + 2) % 3])
-            numerator = cutoff**2 * sum(v * v for v in face)
-            bound = math.isqrt(numerator // denominator)
-            if bound * bound * denominator < numerator:
-                bound += 1
-            bounds[axis] = max(bounds[axis], bound)
+def _image_bounds(cell: list[list[int]], cutoff: int) -> list[int]:
+    """Cover both the counting radius and a nearest self-image.
+
+    The shortest basis vector bounds the nearest pair distance from above.
+    Compute ceil(radius / face height) using only integer inequalities.
+    """
+    shortest_sq = min(sum(v * v for v in row) for row in cell)
+    radius_sq = max(shortest_sq, cutoff**2)
+    cross = _cross(cell[1], cell[2])
+    determinant = sum(a * b for a, b in zip(cell[0], cross, strict=True))
+    assert determinant > 0
+    bounds = []
+    for axis in range(3):
+        face = _cross(cell[(axis + 1) % 3], cell[(axis + 2) % 3])
+        numerator = radius_sq * sum(v * v for v in face)
+        bound = math.isqrt(numerator) // determinant
+        if (bound * determinant) ** 2 < numerator:
+            bound += 1
+        bounds.append(bound)
     return bounds
 
 
-def integer_reference(records, cutoff):
-    """Explicitly enumerate real centers, real neighbors and periodic images."""
-    minimum = 100 * SCALE**2  # Existing get_stat initialization.
+def integer_reference(records: Records, cutoff: int) -> tuple[Stat, Stat]:
+    """Enumerate lattice images of integer coordinates inside the primary cell."""
+    minimum = 100 * SCALE**2  # The reported distance is capped at 10 Å.
     maximum = [0] * NTYPES
     mixed_maximum = 0
     for periodic, arrays in records:
         cells = arrays["cell"]
-        bounds = exact_image_bounds(cells, cutoff) if periodic else [0, 0, 0]
-        images = list(itertools.product(*(range(-n, n + 1) for n in bounds)))
         for frame, (coords, types) in enumerate(
             zip(arrays["coord"], arrays["type"], strict=True)
         ):
             coords = [[int(v) for v in row] for row in coords]
             cell = [[int(v) for v in row] for row in cells[frame]]
+            bounds = _image_bounds(cell, cutoff) if periodic else [0, 0, 0]
+            images = list(itertools.product(*(range(-n, n + 1) for n in bounds)))
             shifts = [
                 tuple(sum(image[k] * cell[k][d] for k in range(3)) for d in range(3))
                 for image in images
@@ -90,7 +96,7 @@ def integer_reference(records, cutoff):
     return (distance, np.asarray(maximum)), (distance, np.asarray([mixed_maximum]))
 
 
-def as_data(records: list[tuple[bool, dict[str, np.ndarray]]]) -> SimpleNamespace:
+def as_data(records: Records) -> SimpleNamespace:
     """Keep each physical input available to check for mutation after evaluation."""
     systems = []
     for index, (periodic, arrays) in enumerate(records):
@@ -107,7 +113,7 @@ def as_data(records: list[tuple[bool, dict[str, np.ndarray]]]) -> SimpleNamespac
 
 
 @cache
-def integer_case(seed):
+def integer_case(seed: int) -> tuple[Records, int, tuple[Stat, Stat]]:
     rng = np.random.default_rng(91763 + seed)
     nf = (1, 7, 8, 9, 17, 23)[seed % 6]
     na = (2, 3, 5)[(seed // 6) % 3]
@@ -130,8 +136,6 @@ def integer_case(seed):
         "coord": np.asarray(coords),
         "type": rng.integers(0, NTYPES, size=(nf, na), dtype=np.int32),
     }
-    if seed % 5 == 1:
-        arrays["coord"][:, 1] += 2 * arrays["cell"][:, 0]
     if na >= 3:
         arrays["type"][:, -1] = -1
         arrays["coord"][:, -1] = arrays["coord"][:, 0]
@@ -145,4 +149,9 @@ def integer_case(seed):
         records.append(
             (not periodic, {name: values[:2].copy() for name, values in arrays.items()})
         )
-    return records, cutoff, integer_reference(records, cutoff)
+    reference = integer_reference(records, cutoff)
+    if seed % 5 == 1:
+        for periodic, frames in records:
+            if periodic:
+                frames["coord"][:, 1] += 2 * frames["cell"][:, 0]
+    return records, cutoff, reference

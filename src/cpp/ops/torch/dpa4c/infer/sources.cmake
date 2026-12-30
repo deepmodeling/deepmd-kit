@@ -9,86 +9,90 @@ function(_deepmd_dpa4c_cuda_sources)
     DIRECTORY
     APPEND
     PROPERTY CMAKE_CONFIGURE_DEPENDS "${_shapes}")
-  file(STRINGS "${_shapes}" _lines)
-  set(_in_extended FALSE)
+  file(STRINGS "${_shapes}" _lines REGEX "^[^#]")
   set(_keys)
+  set(_dispatch "")
   foreach(_line IN LISTS _lines)
-    string(REGEX REPLACE "//.*$" "" _line "${_line}")
-    string(STRIP "${_line}" _line)
-    if(_line MATCHES "^#if[ \t]+DEEPMD_ENABLE_DPA4_ALL_SHAPES$"
-       AND NOT _in_extended)
-      set(_in_extended TRUE)
-      continue()
-    elseif(_line MATCHES "^#(else|elif|if[ \t])" OR (_in_extended
-                                                     AND _line MATCHES "^#if"))
-      message(
-        FATAL_ERROR
-          "${_shapes} supports only flat #if DEEPMD_ENABLE_DPA4_ALL_SHAPES blocks"
-      )
-    elseif(_line STREQUAL "#endif")
-      set(_in_extended FALSE)
-      continue()
-    elseif(_in_extended AND NOT DEEPMD_ENABLE_DPA4_ALL_SHAPES)
-      continue()
-    endif()
-
-    if(_line
-       MATCHES
-       "^DPA4C_BISPECTRUM_FIRST\\(([0-9]+),[ \t]*([0-9]+),[ \t]*([a-z]+),[ \t]*([A-Za-z0-9_:]+)\\)$"
-    )
-      set(_width "${CMAKE_MATCH_1}")
-      set(_lmax "${CMAKE_MATCH_2}")
-      set(_tag "${CMAKE_MATCH_3}")
-      set(_layout "${CMAKE_MATCH_4}")
-      set(_header "dpa4c/infer/gpu/nv/graph_compress_kernel.cuh")
-      set(_suffix "")
-      if(NOT _tag STREQUAL "none")
-        set(_suffix "_spin_${_tag}")
-      endif()
-      set(_declarations "")
-      foreach(_dir IN ITEMS forward backward)
-        string(
-          APPEND _declarations
-          "template void launch_${_dir}<${_width}, ${_lmax}, ${_layout}>(\n"
-          "    const Arguments& arguments, cudaStream_t stream);\n")
-      endforeach()
-      string(
-        APPEND
-        _declarations
-        "template void launch_first_stage<${_width}, ${_lmax}, ${_layout}>(\n"
-        "    FirstStage stage, const Arguments& arguments,\n"
-        "    cudaStream_t stream);\n")
-    elseif(_line MATCHES
-           "^DPA4C_BISPECTRUM_BLOCK\\(([0-9]+),[ \t]*([0-9]+)\\)$")
-      set(_width "${CMAKE_MATCH_1}")
-      set(_lmax "${CMAKE_MATCH_2}")
-      set(_header "dpa4c/infer/gpu/nv/block_kernel.cuh")
-      set(_suffix "_block")
-      string(
-        CONCAT _declarations
-               "template void launch_block<${_width}, ${_lmax}>(\n"
-               "    BlockStage stage, const BlockArguments& arguments,\n"
-               "    cudaStream_t stream);\n")
-    elseif(_line MATCHES "^DPA4C_BISPECTRUM_")
+    if(NOT _line MATCHES "^(FIRST|BLOCK) ([0-9]+) ([0-9]+) (preset|extended)$")
       message(FATAL_ERROR "Invalid shape in ${_shapes}: ${_line}")
-    else()
+    endif()
+    set(_stage "${CMAKE_MATCH_1}")
+    set(_width "${CMAKE_MATCH_2}")
+    set(_lmax "${CMAKE_MATCH_3}")
+    if(CMAKE_MATCH_4 STREQUAL "extended" AND NOT DEEPMD_ENABLE_DPA4_ALL_SHAPES)
       continue()
     endif()
+    if(_stage STREQUAL "FIRST")
+      set(_layouts None Inline)
+      set(_header "dpa4c/infer/gpu/nv/graph_compress_kernel.cuh")
+    else()
+      set(_layouts Block)
+      set(_header "dpa4c/infer/gpu/nv/block_kernel.cuh")
+    endif()
 
-    # Narrow kernels share code across degrees. Wider kernels compile one degree
-    # per translation unit to distribute the cost of instantiation.
-    set(_key "c${_width}${_suffix}")
-    if(_width GREATER_EQUAL 64)
-      string(APPEND _key "_l${_lmax}")
-    endif()
-    if(NOT DEFINED _degrees_${_key})
-      list(APPEND _keys "${_key}")
-      set(_header_${_key} "${_header}")
-    endif()
-    string(APPEND _degrees_${_key} "${_lmax}")
-    string(APPEND _instances_${_key} "${_declarations}")
-    set(_name_${_key} "c${_width}_l${_degrees_${_key}}${_suffix}.cu")
+    foreach(_layout IN LISTS _layouts)
+      if(_layout STREQUAL "Block")
+        set(_suffix "_block")
+        string(APPEND _dispatch "DPA4C_BISPECTRUM_BLOCK(${_width}, ${_lmax})\n")
+        string(
+          CONCAT _declarations
+                 "template void launch_block<${_width}, ${_lmax}>(\n"
+                 "    BlockStage stage, const BlockArguments& arguments,\n"
+                 "    cudaStream_t stream);\n")
+      else()
+        set(_suffix "")
+        if(_layout STREQUAL "Inline")
+          set(_suffix "_spin_inline")
+        endif()
+        set(_shape "${_width}, ${_lmax}, SpinLayout::${_layout}")
+        string(APPEND _dispatch "DPA4C_BISPECTRUM_FIRST(${_shape})\n")
+        set(_declarations "")
+        foreach(_dir IN ITEMS forward backward)
+          string(APPEND _declarations
+                 "template void launch_${_dir}<${_shape}>(\n"
+                 "    const Arguments& arguments, cudaStream_t stream);\n")
+        endforeach()
+        string(
+          APPEND _declarations "template void launch_first_stage<${_shape}>(\n"
+          "    FirstStage stage, const Arguments& arguments,\n"
+          "    cudaStream_t stream);\n")
+      endif()
+
+      # Narrow kernels share code across degrees. Wider kernels compile one
+      # degree per translation unit to distribute the cost of instantiation.
+      set(_key "c${_width}${_suffix}")
+      if(_width GREATER_EQUAL 64)
+        string(APPEND _key "_l${_lmax}")
+      endif()
+      if(NOT DEFINED _degrees_${_key})
+        list(APPEND _keys "${_key}")
+        set(_header_${_key} "${_header}")
+      endif()
+      string(APPEND _degrees_${_key} "${_lmax}")
+      string(APPEND _instances_${_key} "${_declarations}")
+      set(_name_${_key} "c${_width}_l${_degrees_${_key}}${_suffix}.cu")
+    endforeach()
   endforeach()
+
+  set(_generated "${CMAKE_CURRENT_BINARY_DIR}/dpa4c/infer/gpu/nv")
+  file(
+    GENERATE
+    OUTPUT "${_generated}/compiled_shapes.inc"
+    CONTENT
+      "#ifndef DPA4C_BISPECTRUM_FIRST
+#define DPA4C_BISPECTRUM_FIRST(C, L, Layout)
+#endif
+#ifndef DPA4C_BISPECTRUM_BLOCK
+#define DPA4C_BISPECTRUM_BLOCK(C, L)
+#endif
+${_dispatch}
+#undef DPA4C_BISPECTRUM_FIRST
+#undef DPA4C_BISPECTRUM_BLOCK
+")
+  set_property(
+    SOURCE dpa4c/infer/gpu/nv/graph_compress.cu
+    APPEND
+    PROPERTY INCLUDE_DIRECTORIES "${_generated}")
 
   # Schedule the widest specializations first without changing the registry.
   list(
@@ -97,8 +101,7 @@ function(_deepmd_dpa4c_cuda_sources)
     ORDER DESCENDING)
   set(_sources)
   foreach(_key IN LISTS _keys)
-    set(_shard
-        "${CMAKE_CURRENT_BINARY_DIR}/dpa4c/infer/gpu/nv/${_name_${_key}}")
+    set(_shard "${_generated}/${_name_${_key}}")
     set(_header "${_header_${_key}}")
     set(_instances "${_instances_${_key}}")
     configure_file(dpa4c/infer/gpu/nv/shard.cu.in "${_shard}" @ONLY)
@@ -145,11 +148,19 @@ if(NOT MSVC
   set_property(
     SOURCE dpa4c/infer/cpu/avx2.cc
     APPEND
-    PROPERTY COMPILE_OPTIONS "-march=x86-64-v3")
+    PROPERTY COMPILE_OPTIONS "-march=x86-64" "-mavx2" "-mfma")
   set_property(
     SOURCE dpa4c/infer/cpu/avx512.cc
     APPEND
-    PROPERTY COMPILE_OPTIONS "-march=x86-64-v4" "-mprefer-vector-width=512"
+    PROPERTY COMPILE_OPTIONS
+             "-march=x86-64"
+             "-mavx2"
+             "-mfma"
+             "-mavx512f"
+             "-mavx512dq"
+             "-mavx512bw"
+             "-mavx512vl"
+             "-mprefer-vector-width=512"
              "-mtune=native")
 endif()
 unset(_dpa4c_isa_sources)

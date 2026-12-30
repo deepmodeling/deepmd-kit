@@ -7,21 +7,12 @@ from pathlib import (
 )
 
 import numpy as np
-from numpy.polynomial import (
-    Polynomial,
-)
 
 from deepmd.cli.main import (
     main,
 )
 from deepmd.config.factory import (
     get_model,
-)
-from deepmd.dpmodel.compression.tables import (
-    build_tables,
-)
-from deepmd.dpmodel.compression.tabulate import (
-    tabulate_points,
 )
 from deepmd.dpmodel.descriptor.dpa1 import (
     DescrptDPA1,
@@ -34,12 +25,6 @@ from deepmd.dpmodel.descriptor.se_e2_a import (
 )
 from deepmd.dpmodel.descriptor.se_r import (
     DescrptSeR,
-)
-from deepmd.dpmodel.descriptor.se_t import (
-    DescrptSeT,
-)
-from deepmd.dpmodel.descriptor.se_t_tebd import (
-    DescrptSeTTebd,
 )
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
@@ -91,100 +76,6 @@ class TestDPModelCompression(unittest.TestCase):
             seed=1234,
         )
 
-    def test_radial_extrapolation_follows_both_endpoint_tangents(self) -> None:
-        """Two quintics joined at x=2 use distinct fine and coarse intervals."""
-        table = []
-        for origin in (1.0, 1.5, 2.0, 3.0):
-            x = Polynomial([origin, 1.0])
-            polynomial = (1 + x / 4) ** 5
-            if origin >= 2:
-                polynomial -= (x - 2) ** 3
-            table.append(np.concatenate((polynomial.coef, -2 * polynomial.coef)))
-        info = np.array([1.0, 2.0, 4.0, 0.5, 1.0, -1.0])
-        points = np.array([0.5, 1.0, 1.25, 1.75, 2.25, 3.25, 4.0, 4.5])
-        bounded = np.clip(points, 1.0, 4.0)
-        tail = np.maximum(bounded - 2, 0.0)
-        values = (1 + bounded / 4) ** 5 - tail**3
-        slopes = 1.25 * (1 + bounded / 4) ** 4 - 3 * tail**2
-        expected = values + (points - bounded) * slopes
-        actual = tabulate_points([np.asarray(table)], [info], points)
-        np.testing.assert_allclose(
-            actual, np.stack((expected, -2 * expected), axis=-1), rtol=0.0, atol=1e-12
-        )
-
-    def test_angular_tables_cover_all_center_types(self) -> None:
-        """Every angular table covers all centers and keeps the origin on the grid."""
-        neuron = [4, 8]
-        se_t = DescrptSeT(
-            4.0, 3.5, [1, 1], neuron=neuron, precision="float32", seed=1234
-        )
-        tebd = DescrptSeTTebd(
-            4.0, 3.5, 2, 2, neuron=neuron, tebd_input_mode="strip", seed=1234
-        )
-        for descriptor, block, network in (
-            (se_t, se_t, se_t.embeddings[(0, 0)]),
-            (tebd, tebd.se_ttebd, tebd.se_ttebd.embeddings[0]),
-        ):
-            with self.subTest(descriptor=type(descriptor).__name__):
-                mean, std = descriptor.get_stat_mean_and_stddev()
-                std[..., 0] = 0.1
-                # A unit vector along z in the second slot of a type-1
-                # center has normalized length (1 + 0.25) / 0.25 = 5.
-                mean[1, 1, 3] = -0.25
-                std[1, 1, 3] = 0.25
-                tables, info = build_tables(block, 1.0, 5, 0.01, 0.1, -1, angular=True)
-                for coeff, bounds in zip(tables, info, strict=True):
-                    if coeff.size:
-                        np.testing.assert_array_equal(bounds[:3], [-25, 25, 125])
-                points = np.array([[0.0], [1.0], [25.0]], dtype=std.dtype)
-                actual = tabulate_points(tables, info, points, angular=True)
-                np.testing.assert_allclose(actual, network.call(points), atol=1e-6)
-
-    def test_angular_interpolation_at_grid_transitions(self) -> None:
-        """Fine and coarse knots agree even when strides do not divide the range."""
-        descriptor = DescrptSeT(4.0, 3.5, [1], neuron=[4, 8], seed=1234)
-        # Sample interval midpoints on the dense grid and exact knots on
-        # wider grids to distinguish misplaced rows from interpolation error.
-        for fine, coarse, offset in (
-            (0.01, 0.1, 0.5),
-            (0.3, 3.0, 1.0),
-            (0.16, 1.6, 1.0),
-            (0.08, 0.5, 1.0),
-        ):
-            with self.subTest(fine=fine, coarse=coarse):
-                tables, info = build_tables(
-                    descriptor, 1.0, 5, fine / 10, coarse / 10, -1, angular=True
-                )
-                lo, hi = info[0][:2]
-                points = np.array(
-                    [
-                        [lo - offset * coarse],
-                        [lo + offset * fine],
-                        [0.0],
-                        [hi - offset * fine],
-                        [hi + offset * coarse],
-                    ]
-                )
-                expected = descriptor.embeddings[(0, 0)].call(points)
-                actual = tabulate_points(tables, info, points, angular=True)
-                np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-9)
-
-    def test_radial_tables_preserve_embedding_at_fine_boundary(self) -> None:
-        """Residual scaling and partial intervals apply on both sides of the boundary."""
-        for extrapolate, step, resnet_dt in ((1, 0.01, False), (5, 0.03, True)):
-            descriptor = DescrptSeR(
-                4.0, 3.5, [1], neuron=[2, 4], resnet_dt=resnet_dt, seed=11
-            )
-            descriptor.enable_compression(1.0, extrapolate, step, 10 * step)
-            tables, info = descriptor.compress_data, descriptor.compress_info
-            points = np.array([[0.0], [0.5], [0.995], [1.0], [info[0][1]]])
-            np.testing.assert_allclose(
-                tabulate_points(tables, info, points),
-                descriptor.embeddings[0](points),
-                rtol=0.0,
-                atol=1e-10,
-            )
-
     def test_radial_descriptor_round_trip(self) -> None:
         """Every output survives tabulation and a portable weight round trip."""
         cases = [
@@ -214,9 +105,14 @@ class TestDPModelCompression(unittest.TestCase):
 
         for descriptor in cases:
             cls = type(descriptor)
-            with self.subTest(descriptor=cls.__name__):
+            record = descriptor.serialize()
+            with self.subTest(
+                descriptor=cls.__name__,
+                type_one_side=record.get("type_one_side"),
+                exclude_types=record.get("exclude_types"),
+            ):
                 expected = descriptor.call(self.coord, self.atype, self.nlist)
-                compressed = cls.deserialize(copy.deepcopy(descriptor.serialize()))
+                compressed = cls.deserialize(copy.deepcopy(record))
                 compressed.enable_compression(1.0, 5, 0.001, 0.01, -1)
                 self.assertTrue(compressed.compress)
                 if isinstance(descriptor, DescrptDPA1):

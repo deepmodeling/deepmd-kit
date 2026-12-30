@@ -65,11 +65,10 @@ class CanonicalEnergy(EnergyOutput):
     ) -> dict[str, torch.Tensor]:
         """Evaluate a compact canonical deployment graph.
 
-        The evaluator selected by
         :func:`~deepmd.execution.programs.contract.resolve_canonical_lower`
-        serves the model: the fused operators of a compact canonical engine,
-        or the graph forward of the model itself on a ``NeighborGraph`` view
-        of the compact graph.
+        selects either a fused engine or the model's graph forward on a
+        ``NeighborGraph`` view of the compact graph. The deployment order
+        follows :class:`~deepmd.execution.programs.contract.CanonicalInputs`.
 
         Parameters
         ----------
@@ -88,46 +87,43 @@ class CanonicalEnergy(EnergyOutput):
         destination_row_ptr
             Destination CSR offsets with shape ``(N + 1,)``, int64.
         source_row_ptr
-            Source CSR offsets with shape ``(N + 1,)``, int64. A DPA4C model
-            evaluated by a fused operator, which every DPA4C model without a
-            long-range module is, also accepts a two-entry placeholder, which
-            declines the per-atom virial; that output is then zero.
+            Source CSR offsets with shape ``(N + 1,)``, int64. DPA4 and the
+            composed long-range DPA4C readout require source ordering. Use
+            two-entry placeholders for ``source_row_ptr`` and ``source_order``
+            only when the evaluator sets ``requires_source_csr=False`` and
+            per-atom virials are not requested.
         source_order
             Source-grouped edge positions with shape ``(S,)``, int64, or a
             two-entry placeholder alongside a placeholder ``source_row_ptr``.
         do_atomic_virial
-            Whether to return the per-node virial.
+            Whether to return the per-node virial. When false, the result
+            omits ``atom_virial`` even if a kernel supplies a zero buffer.
         spin
             Per-node magnetic moments with shape ``(N, 3)`` for a native-spin
             model, or ``None``. Ghost rows carry their owner's moment.
         charge_spin
-            The charge/spin condition of every frame with shape ``(nf,
-            dim_chg_spin)``, float64, for a model that reads it as an input
-            (``get_dim_chg_spin() > 0``); ``None`` otherwise.
+            Frame conditions with shape ``(nf, dim_chg_spin)``, float64.
+            Omit when ``get_dim_chg_spin() == 0``.
         coord
-            Node positions with shape ``(N, 3)`` in Å, float64, for a model
-            with a long-range module; ``None`` otherwise.
+            Node positions in Å with shape ``(N, 3)``, float64, required
+            for long-range interactions.
         communicator
-            For a model with a long-range module or with further
-            message-passing blocks, the address of the MPI_Comm handle of a
-            frame decomposed into domains, one per rank, as an int64 CPU
-            tensor of one element, whose owned nodes are then those of one
-            domain; zero or ``None`` for a complete frame.
+            Address of the ``MPI_Comm`` handle in a one-element int64 CPU
+            tensor. Long-range interactions and halo exchange use the same
+            communicator for a frame partitioned across ranks. Use zero or
+            ``None`` for a complete frame.
         box
-            For a model with a long-range module, the cells of the frames
-            with shape ``(nf, 9)``, float64 on the CPU, the rows of every
-            row-major 3x3 cell its lattice vectors; a zero row marks a
-            complete non-periodic frame, and ``None`` non-periodic frames.
-            The halo nodes of a periodic frame are images of its owned
-            nodes.
-        n_global
-            Optional global owned counts with shape ``(nf,)`` for intensive
-            quantities, passed after the border plan when present.
+            Cells for long-range evaluation with shape ``(nf, 9)``, float64
+            on the CPU. Each row contains three consecutive lattice vectors.
+            A zero row marks a complete non-periodic frame. Omit when every
+            frame is non-periodic.
         halo_send, halo_swaps
-            For a model with further message-passing blocks, the send list and
-            the swap table of the border plan of a single frame (see
-            :class:`~deepmd.execution.neighbor.canonical_graph.BorderPlan`), with
-            ``communicator``; ``None`` for a frame without halo nodes.
+            Send list and swap table for message passing across domains of
+            one frame. See :class:`~deepmd.execution.geometry.communication.BorderPlan`.
+            A direct call on a complete frame may omit both.
+        n_global
+            Global owned atom counts with shape ``(nf,)``, int64, for
+            intensive quantities.
 
         Returns
         -------
@@ -172,21 +168,23 @@ class CanonicalEnergy(EnergyOutput):
         **graph_inputs: torch.Tensor | None,
     ) -> dict[str, torch.Tensor]:
         """Evaluate a bound route on its compact graph and optional frame inputs."""
-        from deepmd.execution.neighbor.canonical_graph import (
+        from deepmd.execution.geometry.communication import (
             BorderPlan,
+        )
+        from deepmd.execution.neighbor.canonical_graph import (
             CanonicalGraph,
             neighbor_graph_from_canonical,
             validate_canonical_graph_shapes,
         )
 
         if (halo_send is None) != (halo_swaps is None):
-            raise ValueError(
-                "the send list and the swap table of a border plan come together"
-            )
+            raise ValueError("Pass halo_send and halo_swaps together.")
         if route.status is CanonicalStatus.REJECTED:
             raise ValueError(route.reason)
         if route.status is not CanonicalStatus.SELECTED:
-            raise ValueError("model is not eligible for compact canonical deployment")
+            raise ValueError(
+                "This model is not eligible for compact canonical deployment."
+            )
         graph = CanonicalGraph(**graph_inputs)
         validate_canonical_graph_shapes(graph, atype.shape[0])
         border = None
@@ -194,7 +192,7 @@ class CanonicalEnergy(EnergyOutput):
             if communicator is None:
                 communicator = torch.zeros(1, dtype=torch.int64, device="cpu")
             border = BorderPlan(halo_send, halo_swaps, communicator)
-        if route.evaluator == "graph":
+        if route.engine is None:
             # The graph forward differentiates the energy with respect to the
             # edge vectors and assembles the force over both CSR views.
             view = neighbor_graph_from_canonical(graph, atype.shape[0])
@@ -206,13 +204,11 @@ class CanonicalEnergy(EnergyOutput):
             return self._translate_eager_call(
                 model_ret, atype, do_atomic_virial=do_atomic_virial
             )
-        assert route.engine is not None and route.parts is not None
+        assert route.parts is not None
         learned, _ = route.parts
         if learned.has_long_range():
             if coord is None:
-                raise ValueError(
-                    "a model with a long-range module reads the node positions"
-                )
+                raise ValueError("Long-range evaluation requires coord.")
             if box is not None and not has_periodic_topology(
                 learned.required_topologies()
             ):
@@ -261,7 +257,7 @@ class CanonicalEnergy(EnergyOutput):
         if do_atomic_virial:
             result["atom_virial"] = atom_virial
         if self.has_spin():
-            result["mask_mag"] = self._spin_active_mask(atype)
+            result["mask_mag"] = self.magnetic_mask(atype)
         return result
 
     def trace_canonical_graph(

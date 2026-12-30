@@ -8,26 +8,26 @@ ComputeStyle(deepmd/fparam/dedn, ComputeDeepmdFparamDedn)
 #ifndef LMP_COMPUTE_DEEPMD_FPARAM_DEDN_H
 #define LMP_COMPUTE_DEEPMD_FPARAM_DEDN_H
 
+#include <string>
+#include <variant>
+
 #include "compute.h"
-#include "pair_deepmd.h"
+#include "parameter_source.h"
 
 namespace LAMMPS_NS {
+class PairDeepMD;
 
 class ComputeDeepmdFparamDedn : public Compute {
  public:
   ComputeDeepmdFparamDedn(class LAMMPS*, int, char**);
-  ~ComputeDeepmdFparamDedn() override;
   void init() override;
   double compute_scalar() override;
 
  private:
-  enum SourceType { SRC_VAR, SRC_COMPUTE, SRC_FIX };
-
-  SourceType source_type;
-  std::string source_id;
-  int source_index;
-  double delta;
-  PairDeepMD* pair;
+  std::variant<std::string, ParameterReference> source;
+  double delta = 1.0e-6;
+  PairDeepMD* pair = nullptr;
+  bool evaluating = false;
 
   double get_source_value();
 };

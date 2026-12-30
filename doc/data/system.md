@@ -13,7 +13,9 @@ For example, `0 1 1` with `O H` in `type_map.raw` describes one oxygen followed
 by two hydrogens. Keep this order in coordinates, forces and every other
 atomic array. If the model's `type_map` is `["H", "O"]`, the reader uses the
 names to map those atoms to `1 0 0`. Without `type_map.raw` the integers
-must already index the model's type map. Include the names whenever possible.
+must already index the model's type map. For NumPy and HDF5 systems, include
+every name in `type_map.raw` in the model's type map, even if no atom in
+the system uses that name.
 
 For a periodic system, store a nonsingular cell in `box.npy` for every
 frame. The three rows give the cell vectors in Å. Use Cartesian coordinates
@@ -36,7 +38,13 @@ matrix, store xx, xy, xz, yx, yy, yz, zx, zy, zz.
 | `fparam.npy`      | `(F, P)`   | `P = numb_fparam` model inputs per frame                                    |
 | `aparam.npy`      | `(F, N*A)` | `A = numb_aparam` inputs per atom, with the parameter index varying fastest |
 | `charge_spin.npy` | `(F, 2)`   | Total charge in elementary charge units, followed by spin multiplicity      |
-| `numb_copy.npy`   | `(F,)`     | Optional nonnegative integer training multiplicity per frame, default 1     |
+| `numb_copy.npy`   | `(F,)`     | Optional nonnegative integer copy count per frame, default 1                |
+
+For NumPy and HDF5, training, full validation and `dp test --shuffle-test`
+apply `numb_copy` before selecting frames. For example, `[2, 0]` includes
+the first frame twice and omits the second. Unshuffled `dp test` visits
+each stored frame once when no limit is set. Omit `numb_copy` on a
+validation set to give each frame equal weight.
 
 For [charge and spin conditioning](../model/outputs/spin.md#frame-charge-and-spin-multiplicity),
 check the row for each frame against the electronic state of its labels.
@@ -78,7 +86,7 @@ Other targets have their own units, output axes and selection rules. See
 
 Use a descriptor that accepts different atom types across frames, such as
 [DPA4.5](../model/representations/dpa4.md), [DPA-1](../model/representations/dpa1.md),
-[DPA-2](../model/representations/dpa2.md) or [DPA3](../model/representations/dpa3.md). For a system with
+[DPA-2](../model/representations/dpa2.md) or [DPA-3](../model/representations/dpa3.md). For a system with
 `N` slots per frame, write
 `N` zeros in `type.raw` and list all type names in `type_map.raw`. Put a
 `real_atom_types.npy` array of shape `(F, N)` in every set. Each row gives
@@ -90,8 +98,12 @@ Use zeros in its coordinates and atomic labels. Only real atoms contribute
 to the energy and force errors. A force loss averaged over all real force
 components gives a frame with more atoms proportionally more weight.
 
-To keep the molecules in separate NumPy systems and combine them at
-training time, use a mixed batch as in `examples/training/nonperiodic/input.json`.
+In each training or validation group, NumPy and HDF5 systems must
+either all use `real_atom_types.npy` in every set or all omit it.
+To draw four frames
+from separate systems in one batch, set [the batch size](../train/training-advanced.md#choose-batches)
+to `"mixed:4"` as in `examples/training/nonperiodic/input.json`. This works
+with either storage layout.
 
 ## LMDB datasets
 

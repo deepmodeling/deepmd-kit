@@ -11,7 +11,10 @@ elseif(
   AND NOT SKBUILD
   AND NOT Torch_DIR
   AND NOT Torch_ROOT)
-  find_package(Python REQUIRED COMPONENTS Interpreter)
+  if(NOT BUILD_PY_IF)
+    find_package(Python ${DEEPMD_PYTHON_VERSION} REQUIRED
+                 COMPONENTS Interpreter)
+  endif()
   execute_process(
     COMMAND
       "${Python_EXECUTABLE}" -c
@@ -30,7 +33,7 @@ if(CUDAToolkit_FOUND AND EXISTS "${CUDAToolkit_NVCC_EXECUTABLE}")
     _deepmd_check_cuda_path(toolkit "${DEEPMD_CUDA_ROOT}"
                             "${CUDA_TOOLKIT_ROOT_DIR}")
   else()
-    set(CUDA_TOOLKIT_ROOT_DIR "${_toolkit}")
+    set(CUDA_TOOLKIT_ROOT_DIR "${DEEPMD_CUDA_ROOT}")
   endif()
 elseif(
   DEEPMD_BYPASS_TORCH_CUDA_CHECK
@@ -83,6 +86,12 @@ endif()
 # automatic results to the current configuration.
 get_cmake_property(_cache_before_torch CACHE_VARIABLES)
 find_package(Torch REQUIRED CONFIG)
+if(NOT Torch_VERSION MATCHES "^2[.](13|14)[.][0-9]+([+].*)?$")
+  message(
+    FATAL_ERROR
+      "Expected PyTorch 2.13.x or 2.14.x, found ${Torch_VERSION} at ${Torch_DIR}."
+  )
+endif()
 # The wheel dependency and the linked Torch libraries must share a release.
 # VERSION_EQUAL compares numeric components independently of local build tags.
 if(DEEPMD_TORCH_VERSION AND NOT Torch_VERSION VERSION_EQUAL
@@ -114,28 +123,110 @@ foreach(
 endforeach()
 unset(_cache_before_torch)
 
-if(Torch_VERSION VERSION_GREATER_EQUAL "2.14.0")
-  set(_torch_standard 20)
-else()
+# ATen headers require the same minimum standard in host and device code.
+if(Torch_VERSION VERSION_LESS "2.14")
   set(_torch_standard 17)
+else()
+  set(_torch_standard 20)
 endif()
 target_compile_features(torch INTERFACE cxx_std_${_torch_standard})
 
+get_target_property(_torch_location torch LOCATION)
+get_filename_component(PyTorch_LIBRARY_PATH "${_torch_location}" DIRECTORY)
+get_filename_component(_torch_root "${PyTorch_LIBRARY_PATH}" DIRECTORY)
+
 # CPU packages may ship CUDA headers. Only the linked device libraries support
-# CUDA tensors, independently of the native kernels enabled for the SDK.
+# GPU tensors, independently of the native kernels enabled for the SDK.
+set(_torch_has_rocm FALSE)
+set(_torch_has_cuda FALSE)
+if(TARGET torch_hip)
+  set(_torch_has_rocm TRUE)
+elseif(TARGET torch_cuda OR TORCH_CUDA_LIBRARIES)
+  set(_torch_has_cuda TRUE)
+endif()
+
+if(USE_CUDA_TOOLKIT AND _torch_has_rocm)
+  message(
+    FATAL_ERROR
+      "USE_CUDA_TOOLKIT=ON is incompatible with the ROCm PyTorch installation at ${Torch_DIR}. "
+      "Select a CUDA or CPU PyTorch build, or configure with USE_ROCM_TOOLKIT=ON."
+  )
+elseif(USE_ROCM_TOOLKIT AND _torch_has_cuda)
+  message(
+    FATAL_ERROR
+      "USE_ROCM_TOOLKIT=ON is incompatible with the CUDA PyTorch installation at ${Torch_DIR}. "
+      "Select a ROCm or CPU PyTorch build, or configure with USE_CUDA_TOOLKIT=ON."
+  )
+endif()
+
+set(DEEPMD_PT_DEVICE cpu)
 set(DEEPMD_PT_CUDA FALSE)
-if(USE_CUDA_TOOLKIT
-   AND NOT TARGET torch_hip
-   AND (TARGET torch_cuda OR TORCH_CUDA_LIBRARIES))
+set(_torch_cuda_version "")
+if(USE_CUDA_TOOLKIT AND _torch_has_cuda)
+  set(_torch_cuda_major "")
+  if(EXISTS "${_torch_root}/version.py")
+    file(READ "${_torch_root}/version.py" _torch_version_text)
+    if(_torch_version_text
+       MATCHES
+       "(^|[\r\n])cuda[ \t]*(:[^\r\n=]*)?=[ \t]*['\"]([0-9]+[.][0-9]+([.][0-9]+)?)['\"]"
+    )
+      set(_torch_cuda_version "${CMAKE_MATCH_3}")
+      string(REGEX MATCH "^([0-9]+)" _torch_cuda_major "${_torch_cuda_version}")
+    endif()
+  elseif(EXISTS "${_torch_root}/build-version")
+    file(READ "${_torch_root}/build-version" _torch_version_text)
+    if(_torch_version_text MATCHES "[+]cu([0-9]+)([0-9])([^0-9]|$)")
+      set(_torch_cuda_major "${CMAKE_MATCH_1}")
+      set(_torch_cuda_version "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}")
+    endif()
+  endif()
+  string(REGEX MATCH "^([0-9]+)" _toolkit_cuda_major "${CUDAToolkit_VERSION}")
+  if(_torch_cuda_major AND NOT _torch_cuda_major STREQUAL _toolkit_cuda_major)
+    message(
+      FATAL_ERROR
+        "CUDA toolkit ${CUDAToolkit_VERSION} does not match PyTorch CUDA ${_torch_cuda_version} at ${Torch_DIR}. "
+        "Select a CUDA ${_torch_cuda_major}.x toolkit matching PyTorch, or select a matching PyTorch installation."
+    )
+  endif()
+
+  set(DEEPMD_PT_DEVICE cuda)
   set(DEEPMD_PT_CUDA TRUE)
   target_compile_definitions(torch INTERFACE DEEPMD_TORCH_HAS_CUDA)
 
-  set(DEEPMD_PT_CUDA_STANDARD ${CMAKE_CUDA_STANDARD})
-  set_if_higher(DEEPMD_PT_CUDA_STANDARD ${_torch_standard})
-elseif(USE_ROCM_TOOLKIT AND TARGET torch_hip)
+  target_compile_features(torch INTERFACE cuda_std_${_torch_standard})
+elseif(USE_ROCM_TOOLKIT AND _torch_has_rocm)
+  set(DEEPMD_PT_DEVICE rocm)
   target_compile_definitions(torch INTERFACE DEEPMD_TORCH_HAS_ROCM)
 endif()
-unset(_torch_standard)
+
+if(DEEPMD_PT_CUDA)
+  if(_torch_cuda_version)
+    message(
+      STATUS
+        "DeePMD PyTorch operators: cuda (CUDAToolkit ${CUDAToolkit_VERSION}, PyTorch CUDA ${_torch_cuda_version})"
+    )
+  else()
+    message(
+      STATUS
+        "DeePMD PyTorch operators: cuda (CUDAToolkit ${CUDAToolkit_VERSION})")
+  endif()
+elseif(DEEPMD_PT_DEVICE STREQUAL "rocm")
+  message(STATUS "DeePMD PyTorch operators: rocm")
+elseif(USE_CUDA_TOOLKIT OR USE_ROCM_TOOLKIT)
+  message(
+    STATUS
+      "DeePMD PyTorch operators: cpu (core ${DP_VARIANT} kernels enabled; PyTorch at ${Torch_DIR} has no ${DP_VARIANT} libraries)"
+  )
+else()
+  message(STATUS "DeePMD PyTorch operators: cpu")
+endif()
+unset(_torch_root)
+unset(_torch_has_rocm)
+unset(_torch_has_cuda)
+unset(_torch_cuda_version)
+unset(_torch_cuda_major)
+unset(_torch_version_text)
+unset(_toolkit_cuda_major)
 
 # Caffe2 appends its compile flags globally. Only the device architecture is
 # common to the framework-independent kernels and the Torch operators.
@@ -166,14 +257,10 @@ if(DEEPMD_PT_CUDA AND NVCC_FLAGS_EXTRA)
   endif()
 endif()
 
-# Linux wheels from PyTorch 2.8 onward use the C++11 ABI without exporting the
-# flag in TORCH_CXX_FLAGS. The core and its consumers must share this ABI.
+# Linux wheels use the C++11 ABI even when TORCH_CXX_FLAGS omits the flag.
 if(TORCH_CXX_FLAGS MATCHES "_GLIBCXX_USE_CXX11_ABI=([01])")
   set(_torch_abi ${CMAKE_MATCH_1})
-elseif(
-  UNIX
-  AND NOT APPLE
-  AND Torch_VERSION VERSION_GREATER_EQUAL "2.8.0")
+elseif(UNIX AND NOT APPLE)
   set(_torch_abi 1)
 elseif(DEFINED OP_CXX_ABI)
   set(_torch_abi ${OP_CXX_ABI})
@@ -189,10 +276,10 @@ endif()
 set(OP_CXX_ABI ${_torch_abi})
 message(STATUS "PyTorch CXX11 ABI: ${OP_CXX_ABI}")
 
-get_target_property(_torch_location torch LOCATION)
-get_filename_component(PyTorch_LIBRARY_PATH "${_torch_location}" DIRECTORY)
 if((USE_PT_PYTHON_LIBS OR BUILD_PY_IF)
    AND IS_DIRECTORY "${PyTorch_LIBRARY_PATH}/../../torch.libs")
   target_link_directories(torch INTERFACE
                           "${PyTorch_LIBRARY_PATH}/../../torch.libs")
 endif()
+unset(_torch_location)
+unset(_torch_standard)

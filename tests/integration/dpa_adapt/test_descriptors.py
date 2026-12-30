@@ -96,6 +96,92 @@ def test_descriptor_pooling_and_predictor(
         predicted.predictions, tuner.predictor.predict(expected).reshape(-1, 1)
     )
 
+    from deepmd.export.checkpoint import (
+        export_checkpoint,
+    )
+
+    pte_path = tmp_path / "exported.pte"
+    export_checkpoint(pretrained, output=str(pte_path), head="selected")
+    np.testing.assert_allclose(
+        extract_descriptors(systems_npy, str(pte_path), pooling=pooling),
+        expected,
+        rtol=1e-10,
+        atol=1e-12,
+    )
+    _check_training_sources(pretrained, systems_npy, pte_path)
+
+
+def _check_training_sources(
+    pretrained: str, systems_npy: list[str], pte_path: Path
+) -> None:
+    """Source inspection uses archive records without an executable program."""
+    import json
+
+    from deepmd.dpmodel.serialization import (
+        save_dp_model,
+    )
+    from deepmd.execution.programs.archive import (
+        read_archive,
+        write_pt2_entries,
+    )
+    from dpa_adapt.training import (
+        load_pretrained,
+        resolve_pretrained,
+    )
+
+    tmp_path = pte_path.parent
+    records = read_archive(str(pte_path))
+    pt2_path = tmp_path / "record.pt2"
+    write_pt2_entries(
+        str(pt2_path),
+        {
+            "metadata.json": json.dumps(records.metadata),
+            "model_def_script.json": json.dumps(records.model_def_script or {}),
+            "model.json": records.model_json.decode(),
+        },
+        {},
+    )
+    dp_path = tmp_path / "portable.dp"
+    save_dp_model(str(dp_path), records.model_record())
+    coexisting_dp = Path(pretrained).with_suffix(".dp")
+    coexisting_dp.write_bytes(dp_path.read_bytes())
+
+    assert read_checkpoint_type_map(Path(pretrained).with_suffix("")) == ["O", "H"]
+    assert read_checkpoint_type_map(Path(pretrained).with_suffix(""), "source") == [
+        "H",
+        "O",
+    ]
+    for archive_path in (pte_path, pt2_path):
+        assert read_checkpoint_type_map(archive_path) == ["H", "O"]
+        assert read_checkpoint_type_map(archive_path.with_suffix("")) == ["H", "O"]
+        assert read_checkpoint_type_map(str(archive_path), "Default") == ["H", "O"]
+        with pytest.raises(ValueError, match="Unknown task"):
+            read_checkpoint_type_map(str(archive_path), "source")
+    with pytest.raises(ValueError, match="Unknown task"):
+        read_checkpoint_type_map(pretrained, "missing")
+    for unsupported in (dp_path, tmp_path / "portable.yaml"):
+        with pytest.raises(ValueError, match=r"Unsupported model file.*\.pt"):
+            read_checkpoint_type_map(unsupported)
+    with pytest.raises(FileNotFoundError, match=r"No model found"):
+        read_checkpoint_type_map(dp_path.with_suffix(""))
+    ambiguous = Path(pretrained).with_suffix(".pte")
+    ambiguous.write_bytes(pte_path.read_bytes())
+    with pytest.raises(ValueError, match="Ambiguous model prefix"):
+        read_checkpoint_type_map(Path(pretrained).with_suffix(""))
+    ambiguous.unlink()
+
+    with pytest.raises(NotImplementedError, match="feature extraction"):
+        extract_descriptors(systems_npy, str(dp_path), cache=False)
+    for source_path, branch in (
+        (Path(pretrained).with_suffix(""), "source"),
+        (pte_path, None),
+        (pt2_path, None),
+    ):
+        _, params, _ = load_pretrained(resolve_pretrained(str(source_path)), branch)
+        assert params["type_map"] == ["H", "O"]
+    with pytest.raises(ValueError, match=r"\.pt, \.pt2 or \.pte"):
+        load_pretrained(resolve_pretrained(str(dp_path)), None)
+
 
 def test_conditioned_descriptor_cache(
     pretrained: str,
@@ -161,7 +247,7 @@ def test_molecular_types(
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     xyz = np.array([[0, 0, 0], [1.5, 0, 0]], dtype=float)
     atoms = [["H", "O"], ["O", "O"], ["H", "H"]]
-    gaps = np.array([1.0, 0.0, 3.0])
+    gaps = np.array([123456.123, 123456.124, 0.0])
     result = smiles_to_npy(
         {"atoms": atoms, "coordinates": [xyz] * 3, "target": gaps},
         output_dir=tmp_path / "data",

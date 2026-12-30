@@ -1,40 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// gen_dpa4c_canonical.py provides compact canonical programs for DPA4 and
-// compressed DPA4C, with energy and native-spin variants. The C++ suite
-// instantiates them for deepmd::DeepPot and deepmd::DeepSpin, the C suite for
-// deepmd::hpp::DeepPot and deepmd::hpp::DeepSpin and so for
-// DP_DPA4ComputeCanonicalGraphGPU and DP_DPA4SpinComputeCanonicalGraphGPU.
-//
-// compute_canonical_graph_gpu evaluates a graph whose buffers, like its
-// outputs, reside on the model device. The cases hand it the graph that the
-// host entry points build from the same coordinates, so the two entry points
-// evaluate one program on equal inputs and agree exactly, or up to rounding
-// for a program whose additions accumulate in a varying order. The graph of
-// one rank has no halo nodes, so the repeated evaluations of a case run
-// eagerly, are captured into a CUDA graph and are replayed. Every evaluation
-// writes into outputs reset to NaN, and no case may fall back from the replay
-// to eager evaluation, so the cases check the results of the replay itself:
-// on the current stream and on a caller's stream, without the optional
-// outputs and inputs, after its inputs change in place, across a change of
-// its key, while another thread holds a capture of its own open, and under a
-// charge state applied at run time. A graph with halo nodes, which domain
-// decomposition hands over, is evaluated eagerly instead.
-//
-// The cases form a typed test suite in this namespace, which each suite
-// instantiates in the same namespace.
+// Compare device-resident DPA4 and DPA4C graphs with host inference
+// through the C++ and C wrapper APIs.
 #pragma once
 
-#include <ATen/record_function.h>
-#include <c10/util/ScopeExit.h>
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <iostream>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "canonical_graph_fixture.h"
@@ -54,7 +31,7 @@
 namespace deepmd_test {
 namespace dpa4c_canonical {
 
-// The charge state applied at run time; the archives are frozen with another.
+// The alternate state differs from the stored charge and multiplicity.
 const std::vector<double> kOtherChargeSpin = {1.0, 2.0};
 
 // Tolerance relative to the largest magnitude of an output. The fixtures are
@@ -69,20 +46,13 @@ constexpr double kReferenceTolerance = 1e-5;
 // vector changes.
 constexpr double kStrain = 1e-4;
 
-// Cycles a caller's stream is held back before an evaluation is enqueued on
-// it: tens of milliseconds, far longer than the evaluation.
-constexpr std::int64_t kHoldCycles = std::int64_t{1} << 27;
-
-// The warning of a replay whose capture failed, which evaluates eagerly from
-// then on.
-constexpr const char* kCaptureWarning = "could not capture the evaluation";
-
 /// The energy model, evaluated through the DeepPot interface ``DP``. The
 /// fused DPA4C operators read the source CSR for the per-atom virial alone
 /// and reproduce an evaluation bitwise.
-template <class DP>
+template <class DP, class ErrorType>
 struct Potential {
   using Evaluator = DP;
+  using Error = ErrorType;
   static constexpr bool kSpin = false;
   static constexpr bool kSourceCsrOptional = true;
   static constexpr bool kReproducible = true;
@@ -94,9 +64,10 @@ struct Potential {
 };
 
 /// The native-spin model, evaluated through the DeepSpin interface ``DS``.
-template <class DS>
+template <class DS, class ErrorType>
 struct Spin {
   using Evaluator = DS;
+  using Error = ErrorType;
   static constexpr bool kSpin = true;
   static constexpr bool kSourceCsrOptional = true;
   static constexpr bool kReproducible = true;
@@ -108,16 +79,16 @@ struct Spin {
 };
 
 /// Two-block counterparts whose intermediate features require halo exchange.
-template <class DP>
-struct MultiblockPotential : Potential<DP> {
+template <class DP, class ErrorType>
+struct MultiblockPotential : Potential<DP, ErrorType> {
   static constexpr const char* kModelPath =
       DP_TEST_MODELS "/deeppot_dpa4c_canonical_multiblock.pt2";
   static constexpr const char* kRefPath =
       DP_TEST_MODELS "/deeppot_dpa4c_canonical_multiblock.expected";
 };
 
-template <class DS>
-struct MultiblockSpin : Spin<DS> {
+template <class DS, class ErrorType>
+struct MultiblockSpin : Spin<DS, ErrorType> {
   static constexpr const char* kModelPath =
       DP_TEST_MODELS "/deeppot_dpa4c_canonical_spin_multiblock.pt2";
   static constexpr const char* kRefPath =
@@ -129,8 +100,8 @@ struct MultiblockSpin : Spin<DS> {
 /// features of halo nodes through the border plan, and the source CSR for
 /// every force. Its scatter additions accumulate in an order that varies
 /// between evaluations, so two evaluations of one graph agree up to rounding.
-template <class DP>
-struct Dpa4Potential : Potential<DP> {
+template <class DP, class ErrorType>
+struct Dpa4Potential : Potential<DP, ErrorType> {
   static constexpr bool kSourceCsrOptional = false;
   static constexpr bool kReproducible = false;
   static constexpr const char* kName = "Dpa4Potential";
@@ -140,8 +111,8 @@ struct Dpa4Potential : Potential<DP> {
       DP_TEST_MODELS "/deeppot_dpa4_canonical.expected";
 };
 
-template <class DS>
-struct Dpa4Spin : Spin<DS> {
+template <class DS, class ErrorType>
+struct Dpa4Spin : Spin<DS, ErrorType> {
   static constexpr bool kSourceCsrOptional = false;
   static constexpr bool kReproducible = false;
   static constexpr const char* kName = "Dpa4Spin";
@@ -202,20 +173,6 @@ inline double largest(const std::vector<double>& values) {
     magnitude = std::max(magnitude, std::abs(value));
   }
   return magnitude;
-}
-
-/// Sum the per-node rows of ``values``, three per node, onto the atoms that
-/// own the nodes.
-inline std::vector<double> fold_onto_owners(const std::vector<double>& values,
-                                            const std::vector<int>& owner,
-                                            const int natoms) {
-  std::vector<double> folded(3 * static_cast<std::size_t>(natoms), 0.0);
-  for (std::size_t node = 0; node < owner.size(); ++node) {
-    for (int dd = 0; dd < 3; ++dd) {
-      folded[3 * owner[node] + dd] += values[3 * node + dd];
-    }
-  }
-  return folded;
 }
 
 #ifdef DEEPMD_TORCH_HAS_CUDA
@@ -279,6 +236,25 @@ class CaptureElsewhere {
 };
 #endif
 
+/// A compact canonical graph on the device, with the owner of each node
+/// and, for the spin model, the moment of each node.
+struct Graph {
+  deepmd::CanonicalGraphTensorPack tensors;
+  torch::Tensor spin;
+  std::vector<int> owner;
+};
+
+// The source CSR describes graph connectivity independently of which
+// virials the caller stores.
+struct Virials {
+  bool total = true;
+  bool atomic = true;
+};
+
+struct Outputs {
+  torch::Tensor atom_energy, force, force_mag, virial, atom_virial;
+};
+
 /// The device-resident entry point of the model of ``Case``.
 template <class Case>
 class TestInferDpa4cCanonical : public ::testing::Test {
@@ -290,38 +266,15 @@ class TestInferDpa4cCanonical : public ::testing::Test {
   Evaluator dp;
   ExpectedRef ref;
   Results host;
-  bool capturing_stderr = false;
 
-  /// A compact canonical graph on the device, with the owner of each node
-  /// and, for the spin model, the moment of each node.
-  struct Graph {
-    deepmd::CanonicalGraphTensorPack tensors;
-    torch::Tensor spin;
-    std::vector<int> owner;
-  };
+  Graph graph;
+  Outputs out;
 
-  // The compact canonical graph of the host entry points, on the device.
-  torch::Tensor graph_atype;
-  torch::Tensor graph_source;
-  torch::Tensor graph_edge_vec;
-  torch::Tensor graph_destination_row_ptr;
-  torch::Tensor graph_source_row_ptr;
-  torch::Tensor graph_source_order;
-  torch::Tensor graph_spin;
-  int nodes = 0;
-  std::int64_t edge_storage = 0;
-  // Outputs reused by the evaluations of a case, whose addresses the replay
-  // of repeated evaluations keys on.
-  torch::Tensor out_atom_energy;
-  torch::Tensor out_force;
-  torch::Tensor out_force_mag;
-  torch::Tensor out_virial;
-  torch::Tensor out_atom_virial;
+  int nodes() const { return graph.tensors.atype.size(0); }
 
   void SetUp() override {
     if (!torch::cuda::is_available()) {
-      GTEST_SKIP() << "Skip because the compact canonical path needs a CUDA "
-                      "device.";
+      GTEST_SKIP() << "Compact canonical inference requires a CUDA device";
     }
 #ifndef DEEPMD_TORCH_HAS_CUDA
     GTEST_SKIP() << "Compact canonical inference requires CUDA operators";
@@ -337,33 +290,16 @@ class TestInferDpa4cCanonical : public ::testing::Test {
     if constexpr (Case::kSpin) {
       system.spin = ref.get<double>("system", "spin");
     }
-    for (const double type : ref.get<double>("system", "atype")) {
-      system.atype.push_back(static_cast<int>(type));
-    }
+    system.atype = ref.get<int>("system", "atype");
     natoms = static_cast<int>(system.atype.size());
     host = compute_host(dp, system);
 
     use_graph(build_graph(system, /*fold=*/true));
     // One rank folds the ghost atoms onto their owners: no halo node.
-    ASSERT_EQ(nodes, natoms);
-    allocate_outputs();
+    ASSERT_EQ(nodes(), natoms);
     // Some cases evaluate on a caller's stream, which is ordered after none
     // of the work that built the graph.
     torch::cuda::synchronize();
-    // A replay whose capture fails evaluates eagerly instead, with the same
-    // results; only its warning tells the two apart.
-    testing::internal::CaptureStderr();
-    capturing_stderr = true;
-  }
-
-  void TearDown() override {
-    if (!capturing_stderr) {
-      return;
-    }
-    const std::string log = testing::internal::GetCapturedStderr();
-    std::cerr << log;
-    EXPECT_EQ(log.find(kCaptureWarning), std::string::npos)
-        << "an evaluation fell back from the replay to eager evaluation";
   }
 
   /// Results of the host entry points of ``model`` for a configuration.
@@ -427,19 +363,24 @@ class TestInferDpa4cCanonical : public ::testing::Test {
   }
 
   /// Compare an extended graph after folding ghost forces onto their owners.
-  void expect_folded(const Results& actual, const std::vector<int>& owner) {
+  void expect_folded(const Results& actual) {
+    const auto check_nodes = [&](const std::vector<double>& values,
+                                 const std::vector<double>& expected,
+                                 int width) {
+      std::vector<double> folded;
+      ASSERT_NO_FATAL_FAILURE(
+          _fold_back(folded, values, graph.owner, natoms, nodes(), width));
+      EXPECT_LT(max_difference(folded, expected),
+                kReferenceTolerance * largest(expected));
+    };
     EXPECT_LT(max_difference(actual.atom_energy, host.atom_energy),
               kReferenceTolerance * largest(host.atom_energy));
-    EXPECT_LT(max_difference(fold_onto_owners(actual.force, owner, natoms),
-                             host.force),
-              kReferenceTolerance * largest(host.force));
+    check_nodes(actual.force, host.force, 3);
+    check_nodes(actual.atom_virial, host.atom_virial, 9);
     EXPECT_LT(max_difference(actual.virial, host.virial),
               kReferenceTolerance * largest(host.virial));
     if constexpr (Case::kSpin) {
-      EXPECT_LT(
-          max_difference(fold_onto_owners(actual.force_mag, owner, natoms),
-                         host.force_mag),
-          kReferenceTolerance * largest(host.force_mag));
+      check_nodes(actual.force_mag, host.force_mag, 3);
     }
   }
 
@@ -451,19 +392,15 @@ class TestInferDpa4cCanonical : public ::testing::Test {
   Graph build_graph(const Configuration& config,
                     const bool fold,
                     double skin = 0) const {
-    std::vector<std::vector<int>> nlist;
-    std::vector<double> coord_cpy;
-    std::vector<int> atype_cpy;
-    std::vector<int> mapping;
-    _build_nlist<double>(nlist, coord_cpy, atype_cpy, mapping, config.coord,
-                         config.atype, config.box,
-                         static_cast<float>(dp.cutoff() + skin));
+    PeriodicNeighbors<double> input(config.coord, config.atype, config.box,
+                                    static_cast<float>(dp.cutoff() + skin));
     const torch::Device device(torch::kCUDA, 0);
     Graph result;
-    result.tensors = canonical_graph(nlist, coord_cpy, atype_cpy, mapping,
-                                     natoms, dp.cutoff(), fold, device);
+    result.tensors =
+        canonical_graph(input.neighbors, input.coord, input.types,
+                        input.mapping, natoms, dp.cutoff(), fold, device);
     const auto& compact = result.tensors;
-    result.owner = mapping;
+    result.owner = std::move(input.mapping);
     result.owner.resize(compact.atype.size(0));
     if constexpr (Case::kSpin) {
       std::vector<float> moments(3 * result.owner.size());
@@ -482,32 +419,22 @@ class TestInferDpa4cCanonical : public ::testing::Test {
     return result;
   }
 
-  /// Evaluate ``graph`` from here on.
-  void use_graph(const Graph& graph) {
-    graph_atype = graph.tensors.atype;
-    graph_source = graph.tensors.source;
-    graph_edge_vec = graph.tensors.edge_vec;
-    graph_destination_row_ptr = graph.tensors.destination_row_ptr;
-    graph_source_row_ptr = graph.tensors.source_row_ptr;
-    graph_source_order = graph.tensors.source_order;
-    graph_spin = graph.spin;
-    nodes = static_cast<int>(graph_atype.size(0));
-    edge_storage = graph_source.size(0);
+  void use_graph(Graph next) {
+    graph = std::move(next);
+    allocate_outputs();
   }
 
   /// Allocate outputs for the graph in use, at new addresses while the
   /// previous ones are held elsewhere.
   void allocate_outputs() {
-    const auto f64 = torch::TensorOptions()
-                         .dtype(torch::kFloat64)
-                         .device(torch::Device(torch::kCUDA, 0));
-    out_atom_energy = torch::empty({natoms}, f64);
-    out_force = torch::empty({nodes, 3}, f64);
+    const auto f64 = graph.tensors.atype.options().dtype(torch::kFloat64);
+    out.atom_energy = torch::empty({natoms}, f64);
+    out.force = torch::empty({nodes(), 3}, f64);
     if constexpr (Case::kSpin) {
-      out_force_mag = torch::empty({nodes, 3}, f64);
+      out.force_mag = torch::empty({nodes(), 3}, f64);
     }
-    out_virial = torch::empty({9}, f64);
-    out_atom_virial = torch::empty({nodes, 9}, f64);
+    out.virial = torch::empty({9}, f64);
+    out.atom_virial = torch::empty({nodes(), 9}, f64);
   }
 
   /// Rewrite the inputs of the graph in place with those of another
@@ -520,15 +447,16 @@ class TestInferDpa4cCanonical : public ::testing::Test {
                          const torch::Tensor& right) {
       return torch::equal(left.to(torch::kInt64), right.to(torch::kInt64));
     };
-    ASSERT_TRUE(same(other.tensors.source, graph_source));
+    ASSERT_TRUE(same(other.tensors.source, graph.tensors.source));
+    ASSERT_TRUE(same(other.tensors.destination_row_ptr,
+                     graph.tensors.destination_row_ptr));
     ASSERT_TRUE(
-        same(other.tensors.destination_row_ptr, graph_destination_row_ptr));
-    ASSERT_TRUE(same(other.tensors.source_row_ptr, graph_source_row_ptr));
-    ASSERT_TRUE(same(other.tensors.source_order, graph_source_order));
-    graph_edge_vec.copy_(other.tensors.edge_vec);
-    graph_atype.copy_(other.tensors.atype);
+        same(other.tensors.source_row_ptr, graph.tensors.source_row_ptr));
+    ASSERT_TRUE(same(other.tensors.source_order, graph.tensors.source_order));
+    graph.tensors.edge_vec.copy_(other.tensors.edge_vec);
+    graph.tensors.atype.copy_(other.tensors.atype);
     if constexpr (Case::kSpin) {
-      graph_spin.copy_(other.spin);
+      graph.spin.copy_(other.spin);
     }
   }
 
@@ -536,76 +464,72 @@ class TestInferDpa4cCanonical : public ::testing::Test {
   /// that leaves an output unwritten fails the comparison.
   void reset_outputs() {
     const double nan = std::numeric_limits<double>::quiet_NaN();
-    out_atom_energy.fill_(nan);
-    out_force.fill_(nan);
+    out.atom_energy.fill_(nan);
+    out.force.fill_(nan);
     if constexpr (Case::kSpin) {
-      out_force_mag.fill_(nan);
+      out.force_mag.fill_(nan);
     }
-    out_virial.fill_(nan);
-    out_atom_virial.fill_(nan);
+    out.virial.fill_(nan);
+    out.atom_virial.fill_(nan);
   }
 
   /// Enqueue an evaluation of the graph on ``stream``, or on the current
-  /// stream when it is null. Without the source CSR the per-atom virial is
-  /// declined.
-  void run_device_entry(void* stream,
-                        const bool source_csr = true,
-                        const bool virial = true,
-                        const DP_HaloExchange* halo = nullptr,
-                        Evaluator* evaluator = nullptr) {
-    auto& model = evaluator ? *evaluator : dp;
-    double* const atom_energy = out_atom_energy.data_ptr<double>();
-    double* const force = out_force.data_ptr<double>();
+  /// stream when it is null.
+  void run_device_entry(Evaluator& model,
+                        int local,
+                        void* stream,
+                        bool source_csr = true,
+                        Virials virials = {},
+                        const DP_HaloExchange* halo = nullptr) {
+    const auto& compact = graph.tensors;
+    const int total = nodes();
+    const auto edges = compact.source.size(0);
+    double* const atom_energy = out.atom_energy.data_ptr<double>();
+    double* const force = out.force.data_ptr<double>();
     double* const total_virial =
-        virial ? out_virial.data_ptr<double>() : nullptr;
+        virials.total ? out.virial.data_ptr<double>() : nullptr;
     double* const atom_virial =
-        source_csr ? out_atom_virial.data_ptr<double>() : nullptr;
-    const auto* const atype = graph_atype.data_ptr<std::int64_t>();
-    const auto* const source = graph_source.data_ptr();
-    const float* const edge_vec = graph_edge_vec.data_ptr<float>();
+        virials.atomic ? out.atom_virial.data_ptr<double>() : nullptr;
+    const auto* const atype = compact.atype.data_ptr<std::int64_t>();
+    const auto* const source = compact.source.data_ptr();
+    const float* const edge_vec = compact.edge_vec.data_ptr<float>();
     const auto* const destination_row_ptr =
-        graph_destination_row_ptr.data_ptr<std::int64_t>();
+        compact.destination_row_ptr.data_ptr<std::int64_t>();
     const std::int64_t* const source_row_ptr =
-        source_csr ? graph_source_row_ptr.data_ptr<std::int64_t>() : nullptr;
+        source_csr ? compact.source_row_ptr.data_ptr<std::int64_t>() : nullptr;
     const std::int64_t* const source_order =
-        source_csr ? graph_source_order.data_ptr<std::int64_t>() : nullptr;
+        source_csr ? compact.source_order.data_ptr<std::int64_t>() : nullptr;
     if constexpr (Case::kSpin) {
       model.compute_canonical_graph_gpu(
-          atom_energy, force, out_force_mag.data_ptr<double>(), total_virial,
-          atom_virial, atype, source, deepmd::canonical_index_width(nodes),
+          atom_energy, force, out.force_mag.data_ptr<double>(), total_virial,
+          atom_virial, atype, source, deepmd::canonical_index_width(total),
           edge_vec, destination_row_ptr, source_row_ptr, source_order,
-          graph_spin.data_ptr<float>(), /*world=*/nullptr, halo, natoms, nodes,
-          edge_storage, stream);
+          graph.spin.data_ptr<float>(), /*world=*/nullptr, halo, local, total,
+          edges, stream);
     } else {
       model.compute_canonical_graph_gpu(
           atom_energy, force, total_virial, atom_virial, atype, source,
-          deepmd::canonical_index_width(nodes), edge_vec, destination_row_ptr,
+          deepmd::canonical_index_width(total), edge_vec, destination_row_ptr,
           source_row_ptr, source_order,
           /*d_coord=*/nullptr, /*world=*/nullptr, halo,
-          /*box=*/nullptr, natoms, nodes, edge_storage, stream);
+          /*box=*/nullptr, local, total, edges, stream);
     }
   }
 
   /// The outputs an evaluation was asked for, copied to the host on the
   /// current stream.
-  Results read_back(const bool source_csr = true,
-                    const bool virial = true) const {
-    const auto host_vector = [](const torch::Tensor& tensor) {
-      const torch::Tensor values = tensor.cpu();
-      return std::vector<double>(values.data_ptr<double>(),
-                                 values.data_ptr<double>() + values.numel());
-    };
+  Results read_back(Virials virials = {}) const {
     Results results;
-    results.atom_energy = host_vector(out_atom_energy);
-    results.force = host_vector(out_force);
+    results.atom_energy = host_vector(out.atom_energy);
+    results.force = host_vector(out.force);
     if constexpr (Case::kSpin) {
-      results.force_mag = host_vector(out_force_mag);
+      results.force_mag = host_vector(out.force_mag);
     }
-    if (virial) {
-      results.virial = host_vector(out_virial);
+    if (virials.total) {
+      results.virial = host_vector(out.virial);
     }
-    if (source_csr) {
-      results.atom_virial = host_vector(out_atom_virial);
+    if (virials.atomic) {
+      results.atom_virial = host_vector(out.atom_virial);
     }
     return results;
   }
@@ -613,20 +537,24 @@ class TestInferDpa4cCanonical : public ::testing::Test {
   /// Evaluate the graph on the current stream, with the halo exchange
   /// ``halo`` of a graph with halo nodes.
   Results evaluate(const bool source_csr = true,
-                   const bool virial = true,
+                   Virials virials = {},
                    const DP_HaloExchange* halo = nullptr) {
     reset_outputs();
-    run_device_entry(nullptr, source_csr, virial, halo);
-    return read_back(source_csr, virial);
+    run_device_entry(dp, natoms, nullptr, source_csr, virials, halo);
+    return read_back(virials);
   }
 
-  // Run eagerly, capture, and replay with the same optional output layout.
   void check_replay(const std::string& label,
+                    int calls,
                     bool source_csr = true,
-                    bool virial = true) {
-    for (int call = 0; call < 3; ++call) {
-      expect_agreement(evaluate(source_csr, virial), host,
-                       label + " call " + std::to_string(call));
+                    Virials virials = {}) {
+    for (int call = 0; call < calls; ++call) {
+      SCOPED_TRACE(label + " call " + std::to_string(call));
+      Results actual;
+      const auto events =
+          observe_graph([&] { actual = evaluate(source_csr, virials); });
+      EXPECT_EQ(events.replays, call == 0 ? 0 : 1);
+      expect_agreement(actual, host, label);
     }
   }
 
@@ -651,16 +579,29 @@ class TestInferDpa4cCanonical : public ::testing::Test {
   };
 
   /// The self exchange of the halo nodes of ``graph``, the graph in use.
-  SelfExchange self_exchange(const Graph& graph) const {
+  SelfExchange self_exchange() const {
     SelfExchange exchange;
-    exchange.halo_nodes = nodes - natoms;
+    exchange.halo_nodes = nodes() - natoms;
     exchange.first = natoms;
     const std::vector<int> owners(graph.owner.begin() + natoms,
                                   graph.owner.end());
     exchange.send_list =
         torch::tensor(owners, torch::TensorOptions().dtype(torch::kInt32))
-            .to(graph_atype.device());
+            .to(graph.tensors.atype.device());
     return exchange;
+  }
+
+  void check_halo(const SelfExchange& exchange, int calls) {
+    const auto plan = exchange.plan();
+    const bool exchanges = dp.canonical_graph_requires_halo();
+    for (int call = 0; call < calls; ++call) {
+      SCOPED_TRACE(call);
+      expect_folded(evaluate(true, {}, exchanges ? &plan : nullptr));
+    }
+    // Rejection leaves a diagnostic on the C handle.
+    EXPECT_THROW(run_device_entry(dp, natoms, nullptr, true, {},
+                                  exchanges ? nullptr : &plan),
+                 typename Case::Error);
   }
 };
 
@@ -668,32 +609,30 @@ TYPED_TEST_SUITE_P(TestInferDpa4cCanonical);
 
 TYPED_TEST_P(TestInferDpa4cCanonical, output_layouts_and_replay) {
   this->expect_reference(this->host, "default_state");
-  this->check_replay("initial outputs");
+  this->check_replay("initial outputs", 3);
 
   // Changing output addresses invalidates the captured graph. Keep the
   // original buffers alive and return to them after the replacement.
-  const std::vector<torch::Tensor> first = {
-      this->out_atom_energy, this->out_force, this->out_force_mag,
-      this->out_virial, this->out_atom_virial};
+  const auto first = this->out;
   this->allocate_outputs();
-  ASSERT_NE(this->out_force.data_ptr(), first[1].data_ptr());
-  this->check_replay("replacement outputs");
-  this->out_atom_energy = first[0];
-  this->out_force = first[1];
-  this->out_force_mag = first[2];
-  this->out_virial = first[3];
-  this->out_atom_virial = first[4];
-  this->check_replay("original outputs");
-  this->check_replay("without virial", true, false);
+  ASSERT_NE(this->out.force.data_ptr(), first.force.data_ptr());
+  this->check_replay("replacement outputs", 3);
+  this->out = first;
+  this->check_replay("original outputs", 3);
+  this->check_replay("atomic virial only", 3, true, {false, true});
 
-  // A rejected call leaves an error on a C API handle.
+  // A rejected call leaves an error on the C handle.
   ASSERT_EQ(this->dp.canonical_graph_requires_source_csr(),
             !TypeParam::kSourceCsrOptional);
-  if constexpr (TypeParam::kSourceCsrOptional) {
-    this->check_replay("without source CSR", false);
-  } else {
-    EXPECT_THROW(this->evaluate(/*source_csr=*/false), std::exception);
+  constexpr bool source_csr = !TypeParam::kSourceCsrOptional;
+  this->check_replay("total virial only", 3, source_csr, {true, false});
+  if constexpr (TypeParam::kSourceCsrOptional && !TypeParam::kSpin) {
+    this->check_replay("forces without virials", 3, false, {false, false});
   }
+  // A missing source view is invalid for an atomic virial request even
+  // when the model can compute forces without it.
+  EXPECT_THROW(this->evaluate(false, {true, TypeParam::kSourceCsrOptional}),
+               typename TypeParam::Error);
 }
 
 TYPED_TEST_P(TestInferDpa4cCanonical, a_caller_stream_orders_the_evaluation) {
@@ -710,15 +649,17 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_caller_stream_orders_the_evaluation) {
       at::cuda::sleep(kHoldCycles);
       this->reset_outputs();
     }
-    this->run_device_entry(stream.stream());
+    const auto events = observe_graph([&] {
+      this->run_device_entry(this->dp, this->natoms, stream.stream());
+    });
+    EXPECT_EQ(events.replays, call == 0 ? 0 : 1);
     const c10::cuda::CUDAStreamGuard guard(stream);
     this->expect_agreement(
         this->read_back(), this->host,
         "call " + std::to_string(call) + " on a caller stream");
   }
 #else
-  GTEST_SKIP() << "Skip because deepmd-kit was built without the CUDA stream "
-                  "API of PyTorch.";
+  GTEST_SKIP() << "This case requires the PyTorch CUDA stream API";
 #endif
 }
 
@@ -746,11 +687,7 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_replay_reads_the_inputs_in_place) {
     }
   }
 
-  // The first call runs eagerly, the second captures and replays.
-  for (int call = 0; call < 2; ++call) {
-    this->expect_agreement(this->evaluate(), this->host,
-                           "call " + std::to_string(call));
-  }
+  this->check_replay("warmup and capture", 2);
   Results previous = this->host;
   for (std::size_t step = 0; step < steps.size(); ++step) {
     const Results expected = this->compute_host(this->dp, steps[step]);
@@ -763,7 +700,10 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_replay_reads_the_inputs_in_place) {
     ASSERT_GT(change, 1e-6) << "step " << step;
     ASSERT_NO_FATAL_FAILURE(this->rewrite_in_place(steps[step]));
     for (int call = 0; call < 2; ++call) {
-      this->expect_agreement(this->evaluate(), expected,
+      Results actual;
+      const auto events = observe_graph([&] { actual = this->evaluate(); });
+      EXPECT_EQ(events.replays, 1);
+      this->expect_agreement(actual, expected,
                              "replay " + std::to_string(call) + " after step " +
                                  std::to_string(step));
     }
@@ -773,99 +713,14 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_replay_reads_the_inputs_in_place) {
 
 TYPED_TEST_P(TestInferDpa4cCanonical,
              a_graph_with_halo_nodes_matches_the_host_entry) {
-  // The unfolded graph gives every ghost atom a node, whose forces the caller
-  // adds to those of its owner, as the reverse communication of domain
-  // decomposition does. Its rows are those of the
-  // folded graph, so its energies, folded forces and virial agree with the
-  // host entry points up to the summation order of the run, which the node
-  // count of the graph configures. An archive whose blocks read features of
-  // halo nodes refreshes them through the swaps of the self exchange.
-  // Give the single-block fixture a halo wider than its owned-row bucket.
-  // Graph construction still filters physical edges at the model cutoff.
-  const auto graph =
-      this->build_graph(this->system, /*fold=*/false,
-                        TypeParam::kSourceCsrOptional ? this->dp.cutoff() : 0.);
-  this->use_graph(graph);
-  ASSERT_GT(this->nodes, this->natoms);
-  this->allocate_outputs();
-  const auto exchange = this->self_exchange(graph);
-  const DP_HaloExchange plan = exchange.plan();
-  const bool exchanges = this->dp.canonical_graph_requires_halo();
-  for (int call = 0; call < 3; ++call) {
-    SCOPED_TRACE("call " + std::to_string(call));
-    this->expect_folded(this->evaluate(true, true, exchanges ? &plan : nullptr),
-                        graph.owner);
-  }
-  if (TypeParam::kSourceCsrOptional && !exchanges) {
-    const auto eager = [&](int count) {
-      typename TypeParam::Evaluator fresh;
-      fresh.init(TypeParam::kModelPath);
-      this->natoms = count;
-      this->reset_outputs();
-      this->run_device_entry(nullptr, true, true, nullptr, &fresh);
-      auto result = this->read_back();
-      result.atom_energy.resize(count);
-      return result;
-    };
-    const int full = this->natoms;
-    const auto large = eager(full);
-    const auto small = eager(full - 1);
-    const auto empty = eager(0);
-    ASSERT_FALSE(empty.atom_virial.empty());
-    for (const double value : empty.atom_virial) {
-      EXPECT_DOUBLE_EQ(value, 0.0);
-    }
-    ASSERT_GT(max_difference(small.force, large.force), 1e-8);
-    deepmd::CanonicalNodeBucket bucket;
-    const auto owned_rows = bucket.update(full, this->nodes);
-    ASSERT_LT(owned_rows, this->nodes);
-    static thread_local std::int64_t launch_rows;
-    static thread_local int replays;
-    replays = 0;
-    const auto handle = at::addThreadLocalCallback(
-        at::RecordFunctionCallback([](const at::RecordFunction& event)
-                                       -> std::unique_ptr<at::ObserverContext> {
-          if (std::string(event.name()) == "deepmd::canonical_local_run") {
-            launch_rows += event.inputs()[0].toInt();
-          } else if (std::string(event.name()) ==
-                     "deepmd::canonical_graph_replay") {
-            ++replays;
-          }
-          return nullptr;
-        })
-            .needsInputs(true)
-            .scopes({at::RecordScope::USER_SCOPE}));
-    const auto cleanup =
-        c10::make_scope_exit([&]() { at::removeCallback(handle); });
-    // New output buffers force an eager launch and then a fresh capture.
-    this->natoms = full;
-    this->allocate_outputs();
-    for (int call = 0; call < 2; ++call) {
-      launch_rows = 0;
-      this->run_device_entry(nullptr);
-      EXPECT_EQ(launch_rows, owned_rows);
-    }
-    for (const int count : {full - 1, full}) {
-      const int before = replays;
-      this->natoms = count;
-      this->out_atom_energy.fill_(123456.0);
-      this->run_device_entry(nullptr);
-      auto actual = this->read_back();
-      if (count < full) {
-        EXPECT_DOUBLE_EQ(actual.atom_energy.at(count), 123456.0);
-      }
-      actual.atom_energy.resize(count);
-      this->expect_agreement(actual, count == full ? large : small,
-                             "owned count");
-      EXPECT_GT(replays, before) << "expected same-key CUDA graph replay";
-    }
-  }
-  // A failed C API call stores its error on the handle, so rejection is
-  // checked after the successful evaluations of that handle: the halo
-  // exchange is refused by an archive without one and required by one with.
-  EXPECT_THROW(
-      this->run_device_entry(nullptr, true, true, exchanges ? nullptr : &plan),
-      std::exception);
+  // Single-block graphs keep a wide halo but filter physical edges at
+  // the model cutoff. Multi-block models refresh intermediate features.
+  const double skin =
+      this->dp.canonical_graph_requires_halo() ? 0. : this->dp.cutoff();
+  this->use_graph(this->build_graph(this->system, false, skin));
+  ASSERT_GT(this->nodes(), this->natoms);
+  const auto exchange = this->self_exchange();
+  this->check_halo(exchange, 3);
 }
 
 TYPED_TEST_P(TestInferDpa4cCanonical, a_capture_elsewhere_stays_valid) {
@@ -874,31 +729,24 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_capture_elsewhere_stays_valid) {
   // the graph of one rank and evaluates a graph with halo nodes eagerly, both
   // without a caller's stream. Neither waits for the whole device, which is
   // invalid while a capture is under way and would invalidate that capture.
-  for (int call = 0; call < 2; ++call) {
-    this->expect_agreement(this->evaluate(), this->host,
-                           "call " + std::to_string(call));
-  }
-  const auto halo = this->build_graph(this->system, /*fold=*/false);
+  this->check_replay("warmup and capture", 2);
+  auto halo = this->build_graph(this->system, /*fold=*/false);
   torch::cuda::synchronize();
   CaptureElsewhere capture;
-  this->expect_agreement(this->evaluate(), this->host,
-                         "a replay while another thread captures");
-  this->use_graph(halo);
-  this->allocate_outputs();
-  const auto exchange = this->self_exchange(halo);
+  Results actual;
+  const auto events = observe_graph([&] { actual = this->evaluate(); });
+  EXPECT_EQ(events.replays, 1);
+  this->expect_agreement(actual, this->host, "replay during another capture");
+  this->use_graph(std::move(halo));
+  const auto exchange = this->self_exchange();
   const DP_HaloExchange plan = exchange.plan();
   const Results eager = this->evaluate(
-      true, true, this->dp.canonical_graph_requires_halo() ? &plan : nullptr);
+      true, {}, this->dp.canonical_graph_requires_halo() ? &plan : nullptr);
   EXPECT_EQ(capture.close(), cudaSuccess)
       << "an evaluation invalidated the capture of another thread";
-  EXPECT_LT(
-      max_difference(fold_onto_owners(eager.force, halo.owner, this->natoms),
-                     this->host.force),
-      kReferenceTolerance * largest(this->host.force))
-      << "an eager evaluation while another thread captures";
+  this->expect_folded(eager);
 #else
-  GTEST_SKIP() << "Skip because deepmd-kit was built without the CUDA stream "
-                  "API of PyTorch.";
+  GTEST_SKIP() << "This case requires the PyTorch CUDA stream API";
 #endif
 }
 
@@ -915,7 +763,7 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_charge_state_reaches_the_replay) {
          "constants of the first state would still match";
   this->expect_reference(other_host, "other_state");
 
-  this->check_replay("default state");
+  this->check_replay("default state", 3);
 #ifdef DEEPMD_TORCH_HAS_CUDA
   // Updating the model may wait for its own evaluation. Device-wide
   // synchronization would invalidate a capture on an unrelated stream.
@@ -925,10 +773,8 @@ TYPED_TEST_P(TestInferDpa4cCanonical, a_charge_state_reaches_the_replay) {
 #ifdef DEEPMD_TORCH_HAS_CUDA
   EXPECT_EQ(capture.close(), cudaSuccess);
 #endif
-  for (int call = 0; call < 3; ++call) {
-    this->expect_agreement(this->evaluate(), other_host,
-                           "call " + std::to_string(call) + " after the state");
-  }
+  this->host = other_host;
+  this->check_replay("changed state", 3);
 }
 
 REGISTER_TYPED_TEST_SUITE_P(TestInferDpa4cCanonical,
@@ -948,23 +794,70 @@ TYPED_TEST_P(TestInferDpa4cCanonicalHalo,
              self_exchange_matches_complete_graph) {
   ASSERT_TRUE(this->dp.canonical_graph_requires_halo());
   this->expect_reference(this->host, "default_state");
-  const auto graph = this->build_graph(this->system, /*fold=*/false);
-  this->use_graph(graph);
-  ASSERT_GT(this->nodes, this->natoms);
-  this->allocate_outputs();
-  const auto exchange = this->self_exchange(graph);
-  const DP_HaloExchange plan = exchange.plan();
-  for (int call = 0; call < 2; ++call) {
-    SCOPED_TRACE("call " + std::to_string(call));
-    this->expect_folded(this->evaluate(true, true, &plan), graph.owner);
-  }
-  // A failed C API call stores its error on the handle, so rejection is
-  // checked after the successful evaluations of that handle.
-  EXPECT_THROW(this->run_device_entry(nullptr), std::exception);
+  this->use_graph(this->build_graph(this->system, false));
+  ASSERT_GT(this->nodes(), this->natoms);
+  const auto exchange = this->self_exchange();
+  this->check_halo(exchange, 2);
 }
 
 REGISTER_TYPED_TEST_SUITE_P(TestInferDpa4cCanonicalHalo,
                             self_exchange_matches_complete_graph);
+
+// A single DPA4C block can replay a local row bucket without a transport.
+template <class Case>
+class TestInferDpa4cCanonicalRows : public TestInferDpa4cCanonical<Case> {};
+
+TYPED_TEST_SUITE_P(TestInferDpa4cCanonicalRows);
+
+TYPED_TEST_P(TestInferDpa4cCanonicalRows, owned_rows_change_within_a_bucket) {
+  ASSERT_FALSE(this->dp.canonical_graph_requires_halo());
+  this->use_graph(this->build_graph(this->system, false, this->dp.cutoff()));
+  const int full = this->natoms;
+  deepmd::CanonicalNodeBucket bucket;
+  const auto owned_rows = bucket.update(full, this->nodes());
+  ASSERT_LT(owned_rows, this->nodes());
+  const auto eager = [&](int count) {
+    typename TypeParam::Evaluator fresh;
+    fresh.init(TypeParam::kModelPath);
+    this->reset_outputs();
+    this->run_device_entry(fresh, count, nullptr);
+    auto result = this->read_back();
+    result.atom_energy.resize(count);
+    return result;
+  };
+  const auto large = eager(full);
+  const auto small = eager(full - 1);
+  const auto empty = eager(0);
+  ASSERT_FALSE(empty.atom_virial.empty());
+  for (double value : empty.atom_virial) {
+    EXPECT_DOUBLE_EQ(value, 0.0);
+  }
+  ASSERT_GT(max_difference(small.force, large.force), 1e-8);
+
+  for (int call = 0; call < 2; ++call) {
+    const auto events =
+        observe_graph([&] { this->run_device_entry(this->dp, full, nullptr); });
+    EXPECT_EQ(events.launch_rows, owned_rows);
+    EXPECT_EQ(events.replays, call);
+  }
+  for (const int count : {full - 1, full}) {
+    this->reset_outputs();
+    this->out.atom_energy.fill_(123456.0);
+    const auto events = observe_graph(
+        [&] { this->run_device_entry(this->dp, count, nullptr); });
+    EXPECT_EQ(events.replays, 1);
+    auto actual = this->read_back();
+    if (count < full) {
+      EXPECT_DOUBLE_EQ(actual.atom_energy.at(count), 123456.0);
+    }
+    actual.atom_energy.resize(count);
+    this->expect_agreement(actual, count == full ? large : small,
+                           "owned count");
+  }
+}
+
+REGISTER_TYPED_TEST_SUITE_P(TestInferDpa4cCanonicalRows,
+                            owned_rows_change_within_a_bucket);
 
 }  // namespace dpa4c_canonical
 }  // namespace deepmd_test

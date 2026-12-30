@@ -2,52 +2,18 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 #include <memory>
-#include <numeric>
 #include <string>
 #include <vector>
 
-#include "c_api.h"
+#include "c_strings.h"
 #include "deepmd.hpp"
-#include "deeppot_universal_test_common.h"
+#include "spin_reference.h"
 
 namespace {
 
-template <typename T>
-void check_spin_values(const deepmd_test::ExpectedRef& reference,
-                       const std::string& section,
-                       double energy,
-                       const std::vector<T>& force,
-                       const std::vector<T>& magnetic,
-                       const std::vector<T>* sites,
-                       double tolerance,
-                       double atomic_tolerance) {
-  const auto expected_e = reference.get(section, "expected_e");
-  const auto expected_f = reference.get(section, "expected_f");
-  const auto expected_m = reference.get(section, "expected_fm");
-  const auto total = std::accumulate(expected_e.begin(), expected_e.end(), 0.0);
-  EXPECT_LT(std::abs(energy - total), tolerance);
-  ASSERT_EQ(force.size(), expected_f.size());
-  ASSERT_EQ(magnetic.size(), expected_m.size());
-  ASSERT_EQ(force.size(), magnetic.size());
-  for (std::size_t i = 0; i < force.size(); ++i) {
-    EXPECT_LT(std::abs(force[i] - expected_f[i]), tolerance);
-    EXPECT_LT(std::abs(magnetic[i] - expected_m[i]), tolerance);
-  }
-  if (sites) {
-    ASSERT_EQ(sites->size(), expected_e.size());
-    for (std::size_t i = 0; i < sites->size(); ++i) {
-      EXPECT_LT(std::abs((*sites)[i] - expected_e[i]), atomic_tolerance);
-    }
-  }
-}
-
-void check_status(DP_DeepSpin* dp) {
-  const char* error = DP_DeepSpinCheckOK(dp);
-  const std::string message(error);
-  DP_DeleteChar(error);
-  ASSERT_TRUE(message.empty()) << message;
-}
+using namespace deepmd_test;
 
 template <typename T, typename Compute>
 void check_spin(DP_DeepSpin* handle,
@@ -56,63 +22,55 @@ void check_spin(DP_DeepSpin* handle,
                 Compute compute,
                 double tolerance,
                 double atomic_tolerance) {
-  using deepmd_test::universal::cast_values;
-  const auto coord = cast_values<T>(deepmd_test::deeppot_coord());
-  auto box = cast_values<T>(deepmd_test::deeppot_box());
-  const auto& types = deepmd_test::deeppot_atype();
-  std::vector<T> spin = {0.13, 0.02, 0.03, 0., 0., 0., 0., 0., 0.,
-                         0.14, 0.10, 0.12, 0., 0., 0., 0., 0., 0.};
-  const int n = static_cast<int>(types.size());
-  const double wrapper_tolerance =
-      std::is_same<T, double>::value ? 1e-10 : 1e-4;
-  double energy;
-  std::vector<T> force, magnetic, virial, sites, tensors;
+  auto frame = virtual_frame<T>();
+  auto& [coord, spin, box, types] = frame;
+  const int n = types.size();
+  const auto nan = std::numeric_limits<T>::quiet_NaN();
   for (const std::string section : {"pbc", "nopbc"}) {
     SCOPED_TRACE(section);
     if (section == "nopbc") {
       box.clear();
     }
-    force.resize(coord.size());
-    magnetic.resize(spin.size());
-    virial.resize(9);
-    sites.resize(n);
-    tensors.resize(n * 9);
+    SpinOutput<double> ref;
+    ASSERT_NO_FATAL_FAILURE(read_spin_reference(ref, reference, section, n));
+    SpinOutput<T> raw;
+    raw.force.assign(n * 3, nan);
+    raw.magnetic.assign(n * 3, nan);
+    raw.virial.assign(9, nan);
+    raw.sites.assign(n, nan);
+    raw.tensors.assign(n * 9, nan);
     compute(handle, 1, n, coord.data(), spin.data(), types.data(),
-            box.empty() ? nullptr : box.data(), nullptr, nullptr, &energy,
-            force.data(), magnetic.data(), virial.data(), sites.data(),
-            tensors.data());
-    ASSERT_NO_FATAL_FAILURE(check_status(handle));
-    check_spin_values(reference, section, energy, force, magnetic, &sites,
-                      tolerance, atomic_tolerance);
+            box.empty() ? nullptr : box.data(), nullptr, nullptr, &raw.energy,
+            raw.force.data(), raw.magnetic.data(), raw.virial.data(),
+            raw.sites.data(), raw.tensors.data());
+    ASSERT_EQ(read_string(DP_DeepSpinCheckOK(handle)), "");
+    raw.check(ref, {tolerance});
+    raw.check_atomic(ref, {atomic_tolerance});
 
     const auto check_wrapper = [&](const auto&... list) {
-      wrapper.compute(energy, force, magnetic, virial, coord, spin, types, box,
-                      list...);
-      check_spin_values<T>(reference, section, energy, force, magnetic, nullptr,
-                           wrapper_tolerance, wrapper_tolerance);
-      wrapper.compute(energy, force, magnetic, virial, sites, tensors, coord,
-                      spin, types, box, list...);
-      check_spin_values(reference, section, energy, force, magnetic, &sites,
-                        wrapper_tolerance, wrapper_tolerance);
+      SpinOutput<T> totals, atomic;
+      wrapper.compute(totals.energy, totals.force, totals.magnetic,
+                      totals.virial, coord, spin, types, box, list...);
+      totals.check(ref);
+      wrapper.compute(atomic.energy, atomic.force, atomic.magnetic,
+                      atomic.virial, atomic.sites, atomic.tensors, coord, spin,
+                      types, box, list...);
+      atomic.check(ref);
+      atomic.check_atomic(ref);
     };
     check_wrapper();
     if (box.empty()) {
-      std::vector<std::vector<int>> rows = {{1, 2, 3, 4, 5}, {0, 2, 3, 4, 5},
-                                            {0, 1, 3, 4, 5}, {0, 1, 2, 4, 5},
-                                            {0, 1, 2, 3, 5}, {0, 1, 2, 3, 4}};
-      std::vector<int> centers(n), counts(n);
-      std::vector<int*> neighbors(n);
-      deepmd::hpp::InputNlist list(n, centers.data(), counts.data(),
-                                   neighbors.data());
-      deepmd::hpp::convert_nlist(list, rows);
+      NeighborRows rows(full_neighbors(n));
+      const auto list = rows.view<deepmd::hpp::InputNlist>();
       check_wrapper(0, list, 0);
     }
   }
   spin.pop_back();
-  EXPECT_THROW(
-      wrapper.compute(energy, force, magnetic, virial, coord, spin, types,
-                      cast_values<T>(deepmd_test::deeppot_box())),
-      deepmd::hpp::deepmd_exception);
+  SpinOutput<T> invalid;
+  EXPECT_THROW(wrapper.compute(invalid.energy, invalid.force, invalid.magnetic,
+                               invalid.virial, coord, spin, types,
+                               universal::cast_values<T>(deeppot_box())),
+               deepmd::hpp::deepmd_exception);
 }
 
 TEST(DeepSpinC, virtual_spin_with_and_without_periodic_images) {
@@ -120,13 +78,11 @@ TEST(DeepSpinC, virtual_spin_with_and_without_periodic_images) {
   std::unique_ptr<DP_DeepSpin, decltype(&DP_DeleteDeepSpin)> dp(
       DP_NewDeepSpin(model), DP_DeleteDeepSpin);
   ASSERT_NE(dp, nullptr);
-  ASSERT_NO_FATAL_FAILURE(check_status(dp.get()));
+  ASSERT_EQ(read_string(DP_DeepSpinCheckOK(dp.get())), "");
   EXPECT_EQ(DP_DeepSpinGetCutoff(dp.get()), 6.0);
   EXPECT_EQ(DP_DeepSpinGetNumbTypes(dp.get()), 3);
   EXPECT_EQ(DP_DeepSpinGetNumbTypesSpin(dp.get()), 1);
-  const char* type_map = DP_DeepSpinGetTypeMap(dp.get());
-  EXPECT_STREQ(type_map, "Ni O H");
-  DP_DeleteChar(type_map);
+  EXPECT_EQ(read_string(DP_DeepSpinGetTypeMap(dp.get())), "Ni O H");
 
   deepmd::hpp::DeepSpin wrapper(model);
   EXPECT_EQ(wrapper.virtual_scale(), (std::vector<double>{0.314, 0., 0.}));

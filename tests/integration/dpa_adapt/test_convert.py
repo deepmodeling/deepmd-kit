@@ -1,32 +1,24 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for convert() routing and validation wiring.
+"""Structure conversion, validation, batch manifests and per-frame labels."""
 
-Uses hand-written VASP POSCAR files as inputs — a single-file, structure-only
-format dpdata reads reliably, which is enough to exercise globbing, tree
-mirroring, the manifest, and skip-on-failure.
-"""
-
-import importlib
 import json
 import logging
 from pathlib import (
     Path,
 )
 
+import numpy as np
 import pytest
 
-from dpa_adapt.data.convert import (
-    _glob_base,
+from dpa_adapt.data import (
+    DPADataError,
+    attach_labels,
     convert,
 )
-from dpa_adapt.data.validate import (
-    Issue,
+
+from .systems import (
+    write_system,
 )
-
-# The dpa_adapt.data package re-exports the convert() function, which shadows
-# the submodule name — grab the real module object for monkeypatching.
-convert_mod = importlib.import_module("dpa_adapt.data.convert")
-
 
 _POSCAR = """\
 Cu O test
@@ -47,279 +39,244 @@ def _write_poscar(path: Path) -> None:
     path.write_text(_POSCAR)
 
 
-# ---------------------------------------------------------------------------
-# _glob_base
-# ---------------------------------------------------------------------------
-
-
-def test_glob_base_recursive_wildcard():
-    assert _glob_base("calcs/**/OUTCAR") == Path("calcs")
-
-
-def test_glob_base_single_wildcard():
-    assert _glob_base("data/raw/*.xyz") == Path("data/raw")
-
-
-def test_glob_base_no_wildcard_uses_parent(tmp_path):
-    f = tmp_path / "only" / "POSCAR"
-    _write_poscar(f)
-    assert _glob_base(str(f)) == f.parent
-
-
-# ---------------------------------------------------------------------------
-# convert() glob batch routing
-# ---------------------------------------------------------------------------
-
-
-def test_convert_glob_mirrors_input_tree(tmp_path):
-    _write_poscar(tmp_path / "in" / "a" / "POSCAR")
-    _write_poscar(tmp_path / "in" / "b" / "c" / "POSCAR")
+@pytest.mark.parametrize(("name", "fmt"), [("POSCAR", None), ("input", "vasp/poscar")])
+def test_single_structure(tmp_path: Path, name: str, fmt: str | None) -> None:
+    source = tmp_path / name
+    _write_poscar(source)
     out = tmp_path / "out"
+    result = convert(str(source), str(out), fmt=fmt)
+    assert result["method"] == "dpdata"
+    assert Path(result["output_dir"]) == out
+    assert (out / "type.raw").read_text().split() == ["0", "1"]
+    np.testing.assert_allclose(np.load(out / "set.000/coord.npy"), [[0, 0, 0, 1, 1, 1]])
 
-    result = convert(
-        str(tmp_path / "in" / "**" / "POSCAR"),
-        str(out),
-        fmt="vasp/poscar",
-        type_map=["Cu", "O"],
-    )
-    results = result["output_dirs"]
 
+def test_conversion_protects_existing_sets(tmp_path: Path) -> None:
+    source = tmp_path / "POSCAR"
+    _write_poscar(source)
+    out = write_system(tmp_path / "out", energy=np.arange(3))
+    nested = out / "set.000/POSCAR"
+    _write_poscar(nested)
+    labels = out / "set.000/energy.npy"
+    original = labels.read_bytes()
+    with pytest.raises(FileExistsError, match="empty directory"):
+        convert(str(source), str(out))
+    with pytest.raises(ValueError, match="containing input"):
+        convert(str(nested), str(out), overwrite=True)
+    assert nested.read_text() == _POSCAR
+    assert labels.read_bytes() == original
+
+
+def test_convert_glob_mirrors_input_tree(tmp_path: Path) -> None:
+    source = tmp_path / "in"
+    out = tmp_path / "out"
+    relative = [Path("a/POSCAR"), Path("b/c/POSCAR")]
+    for path in relative:
+        _write_poscar(source / path)
+    pattern = str(source / "**" / "POSCAR")
+    result = convert(pattern, str(out), fmt="vasp/poscar", type_map=["O", "Cu"])
     assert result["method"] == "batch_dpdata"
-    assert len(results) == 2
-    # input tree mirrored, file stem used as the leaf system directory
-    assert (out / "a" / "POSCAR" / "type.raw").exists()
-    assert (out / "b" / "c" / "POSCAR" / "type.raw").exists()
-    assert (out / "a" / "POSCAR" / "set.000" / "coord.npy").exists()
-    # returned paths point at the created system dirs
-    assert all(Path(r).is_dir() for r in results)
-
-
-def test_convert_glob_writes_manifest(tmp_path):
-    _write_poscar(tmp_path / "in" / "a" / "POSCAR")
-    out = tmp_path / "out"
-    result = convert(
-        str(tmp_path / "in" / "**" / "POSCAR"),
-        str(out),
-        fmt="vasp/poscar",
-        type_map=["O", "Cu"],
-    )
-    assert result["manifest"] == str(out.resolve() / "manifest.json")
-    manifest = json.loads((out / "manifest.json").read_text())
+    assert result["output_dirs"] == [str(out / path) for path in relative]
+    assert result["manifest"] == str(out / "manifest.json")
+    manifest = json.loads(Path(result["manifest"]).read_text())
     assert manifest["fmt"] == "vasp/poscar"
     assert manifest["type_map"] == ["O", "Cu"]
-    assert len(manifest["converted"]) == 1
-    system = Path(result["output_dirs"][0])
-    assert (system / "type_map.raw").read_text().split() == ["O", "Cu"]
-    assert (system / "type.raw").read_text().split() == ["1", "0"]
     assert manifest["skipped"] == []
-    assert manifest["converted"][0]["input"].endswith("POSCAR")
+    assert manifest["converted"] == [
+        {"input": str(source / path), "output": str(out / path)} for path in relative
+    ]
+    for path in relative:
+        system = out / path
+        assert (system / "type_map.raw").read_text().split() == ["O", "Cu"]
+        assert (system / "type.raw").read_text().split() == ["1", "0"]
+        assert (system / "set.000/coord.npy").is_file()
 
 
-def test_convert_glob_skips_bad_file(tmp_path, caplog):
-    _write_poscar(tmp_path / "in" / "good" / "POSCAR")
-    bad = tmp_path / "in" / "bad" / "POSCAR"
-    bad.parent.mkdir(parents=True)
-    bad.write_text("garbage not a poscar\n")
+def test_single_level_glob(tmp_path: Path) -> None:
+    source = tmp_path / "raw"
+    stems = ("a", "b", "c")
+    for stem in stems:
+        _write_poscar(source / f"{stem}.sdf")
     out = tmp_path / "out"
-
-    with caplog.at_level(logging.WARNING, logger="dpa_adapt"):
-        result = convert(
-            str(tmp_path / "in" / "**" / "POSCAR"),
-            str(out),
-            fmt="vasp/poscar",
-            type_map=["Cu", "O"],
-        )
-    results = result["output_dirs"]
-
-    # good file converted, bad file skipped and recorded
-    assert len(results) == 1
-    assert "good" in results[0]
+    (source / "b.in").write_text(_POSCAR.replace("1.0 1.0 1.0", "2.0 2.0 2.0"))
+    with pytest.raises(ValueError, match=r"b\.in.*b\.sdf"):
+        convert(str(source / "*"), str(out), fmt="vasp/poscar")
+    assert not out.exists()
+    write_system(out / "b", energy=np.arange(3))
+    pattern = str(source / "*.sdf")
+    with pytest.raises(FileExistsError, match="empty directory"):
+        convert(pattern, str(out), fmt="vasp/poscar")
+    assert not (out / "a").exists()
+    result = convert(
+        pattern, str(out), fmt="vasp/poscar", overwrite=True, validate=False
+    )
+    assert result["method"] == "batch_dpdata"
+    assert result["output_dirs"] == [str(out / stem) for stem in stems]
+    assert sorted(p.name for p in out.iterdir() if p.is_dir()) == list(stems)
     manifest = json.loads((out / "manifest.json").read_text())
-    assert len(manifest["converted"]) == 1
-    assert len(manifest["skipped"]) == 1
-    assert "bad" in manifest["skipped"][0]["input"]
-    assert manifest["skipped"][0]["error"]
-    assert "skipping" in caplog.text
-    # the empty output subdir left by the failed convert is cleaned up
-    assert not (out / "bad" / "POSCAR").exists()
+    assert manifest["converted"] == [
+        {"input": str(source / f"{stem}.sdf"), "output": str(out / stem)}
+        for stem in stems
+    ]
+    for stem in stems:
+        assert (out / stem / "type.raw").is_file()
+        assert (out / stem / "set.000/coord.npy").is_file()
 
 
-def test_convert_glob_strict_fails_fast_on_bad_file(tmp_path):
-    bad = tmp_path / "in" / "bad" / "POSCAR"
-    bad.parent.mkdir(parents=True)
-    bad.write_text("garbage not a poscar\n")
-    out = tmp_path / "out"
-    with pytest.raises(Exception):
-        convert(
-            str(tmp_path / "in" / "**" / "POSCAR"),
-            str(out),
-            fmt="vasp/poscar",
-            type_map=["Cu", "O"],
-            strict=True,
-        )
-
-
-# ---------------------------------------------------------------------------
-# convert() validation wiring
-# ---------------------------------------------------------------------------
-
-
-def test_convert_validate_true_runs_check(tmp_path, monkeypatch):
-    _write_poscar(tmp_path / "POSCAR")
-    seen = {}
-
-    def _fake_check(data, strict=False):
-        seen["is_system"] = hasattr(data, "data")  # dpdata.System
-        seen["strict"] = strict
-        return []
-
-    monkeypatch.setattr(convert_mod, "check_data", _fake_check)
-    result = convert(
-        str(tmp_path / "POSCAR"),
-        str(tmp_path / "out"),
-        fmt="vasp/poscar",
-        type_map=["Cu", "O"],
-        validate=True,
-    )
-    out = result["output_dir"]
-    assert seen["is_system"] is True  # check_data received a dpdata object
-    assert seen["strict"] is False
-    assert Path(out).exists()
-
-
-def test_convert_validate_false_skips_check(tmp_path, monkeypatch):
-    _write_poscar(tmp_path / "POSCAR")
-
-    def _boom(*a, **k):
-        raise AssertionError("check_data must not run when validate=False")
-
-    monkeypatch.setattr(convert_mod, "check_data", _boom)
-    result = convert(
-        str(tmp_path / "POSCAR"),
-        str(tmp_path / "out"),
-        fmt="vasp/poscar",
-        type_map=["Cu", "O"],
-        validate=False,
-    )
-    out = result["output_dir"]
-    assert Path(out).exists()
-
-
-def test_convert_validation_issues_are_logged(tmp_path, monkeypatch, caplog):
-    _write_poscar(tmp_path / "POSCAR")
-    fake = Issue("error", "sys", "", "energies", "boom description")
-    monkeypatch.setattr(convert_mod, "check_data", lambda data, strict=False: [fake])
-    with caplog.at_level(logging.WARNING, logger="dpa_adapt"):
-        convert(
-            str(tmp_path / "POSCAR"),
-            str(tmp_path / "out"),
-            fmt="vasp/poscar",
-            type_map=["Cu", "O"],
-            validate=True,
-        )
-    assert "boom description" in caplog.text
-
-
-def test_convert_strict_passed_through(tmp_path, monkeypatch):
-    _write_poscar(tmp_path / "POSCAR")
-    seen = {}
-
-    def _fake_check(path, strict=False):
-        seen["strict"] = strict
-        return []
-
-    monkeypatch.setattr(convert_mod, "check_data", _fake_check)
-    convert(
-        str(tmp_path / "POSCAR"),
-        str(tmp_path / "out"),
-        fmt="vasp/poscar",
-        type_map=["Cu", "O"],
-        validate=True,
-        strict=True,
-    )
-    assert seen["strict"] is True
-
-
-# ---------------------------------------------------------------------------
-# convert() glob support
-# ---------------------------------------------------------------------------
-
-
-def test_convert_glob_single_match(tmp_path):
-    """Pass a glob pattern that matches exactly one file → batch output."""
-    raw_dir = tmp_path / "raw"
-    raw_dir.mkdir()
-    _write_poscar(raw_dir / "input.sdf")
-
-    out = tmp_path / "out"
-    result = convert(
-        str(raw_dir / "*.sdf"),
-        str(out),
-        fmt="vasp/poscar",
-        type_map=["Cu", "O"],
-        validate=False,
-    )
-    assert result["method"] == "batch_dpdata"
-    assert len(result["output_dirs"]) == 1
-    system_dir = out / "input"
-    assert system_dir.is_dir()
-    assert (system_dir / "type.raw").exists()
-    assert (system_dir / "set.000" / "coord.npy").exists()
-    assert (out / "manifest.json").exists()
-
-
-def test_convert_glob_multi_match(tmp_path):
-    """Pass a glob pattern matching 3 files → mirrored batch output."""
-    raw_dir = tmp_path / "raw"
-    raw_dir.mkdir()
-    for name in ("a.sdf", "b.sdf", "c.sdf"):
-        _write_poscar(raw_dir / name)
-
-    out = tmp_path / "out"
-    result = convert(
-        str(raw_dir / "*.sdf"),
-        str(out),
-        fmt="vasp/poscar",
-        type_map=["Cu", "O"],
-        validate=False,
-    )
-    assert result["method"] == "batch_dpdata"
-    assert len(result["output_dirs"]) == 3
-    for sub in ("a", "b", "c"):
-        sub_dir = out / sub
-        assert sub_dir.is_dir(), f"missing {sub}"
-        assert (sub_dir / "type.raw").exists()
-        assert (sub_dir / "set.000" / "coord.npy").exists()
-    subdirs = [p.name for p in out.iterdir() if p.is_dir()]
-    assert sorted(subdirs) == ["a", "b", "c"]
-
-
-def test_convert_glob_no_match(tmp_path):
-    """Pass a glob pattern with no matches → FileNotFoundError."""
-    raw_dir = tmp_path / "raw"
-    raw_dir.mkdir()
-
+def test_convert_glob_no_match(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="No files matched pattern"):
-        convert(
-            str(raw_dir / "*.sdf"),
-            str(tmp_path / "out"),
-            fmt="vasp/poscar",
-            type_map=["Cu", "O"],
-            validate=False,
-        )
+        convert(str(tmp_path / "*.sdf"), str(tmp_path / "out"), fmt="vasp/poscar")
 
 
-def test_convert_literal_path_unchanged(tmp_path):
-    """Pass a literal path with no wildcards → works as before."""
-    _write_poscar(tmp_path / "POSCAR")
+def test_convert_glob_bad_structure(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    source = tmp_path / "in"
+    good = source / "good/POSCAR"
+    _write_poscar(good)
+    bad = source / "bad/POSCAR"
+    bad.parent.mkdir()
+    bad.write_text("garbage not a poscar\n")
+    pattern = str(source / "**" / "POSCAR")
     out = tmp_path / "out"
-    result = convert(
-        str(tmp_path / "POSCAR"),
-        str(out),
-        fmt="vasp/poscar",
-        type_map=["Cu", "O"],
-        validate=False,
-    )
-    assert result["method"] == "dpdata"
-    assert Path(result["output_dir"]).is_dir()
-    assert (Path(result["output_dir"]) / "type.raw").exists()
+
+    with pytest.raises(DPADataError, match="Failed to load") as error:
+        convert(pattern, str(out), fmt="vasp/poscar", strict=True)
+    assert str(bad) in str(error.value)
+    assert not (out / "good/POSCAR").exists()
+
+    with caplog.at_level(logging.WARNING, logger="dpa_adapt"):
+        result = convert(pattern, str(out), fmt="vasp/poscar")
+    target = out / "good/POSCAR"
+    assert result["output_dirs"] == [str(target)]
+    assert (target / "type.raw").is_file()
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["converted"] == [{"input": str(good), "output": str(target)}]
+    (skipped,) = manifest["skipped"]
+    assert skipped["input"] == str(bad)
+    assert "Failed to load" in skipped["error"]
+    assert "skipping" in caplog.text
+    # This input fails before the output directory is created.
+    assert not (out / "bad/POSCAR").exists()
+
+
+def test_conversion_validation(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    source = tmp_path / "POSCAR"
+    source.write_text(_POSCAR.replace("1.0 1.0 1.0", "NaN 1.0 1.0"))
+    convert(str(source), str(tmp_path / "unchecked"), validate=False, strict=True)
+    assert "non-finite" not in caplog.text
+    convert(str(source), str(tmp_path / "checked"))
+    assert "non-finite" in caplog.text
+    with pytest.raises(DPADataError, match="non-finite"):
+        convert(str(source), str(tmp_path / "strict"), strict=True)
+
+
+@pytest.mark.parametrize(
+    ("head", "key", "width"),
+    [
+        ({"type": "property", "property_name": "gap", "task_dim": 1}, "gap", 1),
+        ({"property_name": "homo"}, "homo", 1),
+        ({"type": "dos", "numb_dos": 250}, "dos", 250),
+    ],
+)
+def test_attach_labels(tmp_path: Path, head: str | dict, key: str, width: int) -> None:
+    root = write_system(tmp_path / "sys")
+    values = np.arange(3 * width, dtype=float).reshape(3, width)
+    attach_labels(root, head=head, values=values)
+    np.testing.assert_array_equal(np.load(root / "set.000" / f"{key}.npy"), values)
+
+
+@pytest.mark.parametrize(
+    ("head", "error", "match"),
+    [
+        (
+            {"type": "forces"},
+            ValueError,
+            r"Unknown dict head type 'forces'.*dos.*dipole",
+        ),
+        ({"type": "property", "task_dim": 1}, ValueError, "property_name"),
+        ({"task_dim": 1}, ValueError, r"property_name.*type"),
+        (42, TypeError, "str or dict"),
+    ],
+)
+def test_invalid_head(
+    tmp_path: Path, head: object, error: type[Exception], match: str
+) -> None:
+    root = write_system(tmp_path / "sys")
+    with pytest.raises(error, match=match):
+        attach_labels(root, head=head, values=np.arange(3))
+
+
+def test_replacing_one_label_preserves_others(tmp_path: Path) -> None:
+    root = write_system(tmp_path / "sys")
+    coord = root / "set.000/coord.npy"
+    before = coord.read_bytes()
+    (coord.parent / "alias.npy").hardlink_to(coord)
+    for head in ("coord", "alias", {"property_name": "../coord"}, "stru_id"):
+        with pytest.raises(ValueError, match=r"label name|conflicts"):
+            attach_labels(root, head, np.ones(3))
+    assert coord.read_bytes() == before
+    attach_labels(root, "energy", np.array([1.0, 2.0, 3.0]))
+    attach_labels(root, "bandgap", np.array([4.0, 5.0, 6.0]))
+    attach_labels(root, "energy", np.array([9.0, 8.0, 7.0]))
+    np.testing.assert_array_equal(np.load(root / "set.000/energy.npy"), [9, 8, 7])
+    np.testing.assert_array_equal(np.load(root / "set.000/bandgap.npy"), [4, 5, 6])
+
+
+def test_invalid_system_path(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r"No set.*directories or system"):
+        attach_labels(tmp_path, "energy", np.ones(1))
+    file = tmp_path / "file"
+    file.touch()
+    with pytest.raises(ValueError, match="not a directory"):
+        attach_labels(file, "energy", np.ones(1))
+
+
+def test_invalid_coordinate_set(tmp_path: Path) -> None:
+    root = write_system(tmp_path / "sys")
+    with pytest.raises(ValueError, match="frames"):
+        attach_labels(root, "energy", np.ones(2))
+    (root / "set.000/coord.npy").unlink()
+    with pytest.raises(ValueError, match=r"coord\.npy not found"):
+        attach_labels(root, "energy", np.ones(3))
+
+
+def test_multiple_sets_unsupported(tmp_path: Path) -> None:
+    root = write_system(tmp_path / "sys")
+    (root / "set.001").mkdir()
+    with pytest.raises(NotImplementedError, match="Multiple set"):
+        attach_labels(root, "energy", np.ones(3))
+
+
+@pytest.mark.parametrize(
+    ("nframes", "key", "shape"),
+    [(1, "bandgap", (3,)), (2, "bandgap", (3, 2)), (1, "dos", (3, 1, 4))],
+)
+def test_multi_system_labels(
+    tmp_path: Path, nframes: int, key: str, shape: tuple[int, ...]
+) -> None:
+    for name in ("c", "a", "b"):
+        write_system(tmp_path / name, nframes=nframes)
+    (tmp_path / ".hidden").mkdir()
+    values = np.arange(np.prod(shape), dtype=float).reshape(shape)
+    attach_labels(tmp_path, key, values)
+    for index, name in enumerate(("a", "b", "c")):
+        written = np.load(tmp_path / name / "set.000" / f"{key}.npy")
+        np.testing.assert_array_equal(written, np.atleast_1d(values[index]))
+
+
+def test_multi_system_shape_errors(tmp_path: Path) -> None:
+    first = write_system(tmp_path / "a", nframes=1, bandgap=np.array([1.5]))
+    write_system(tmp_path / "b", nframes=2)
+    path = first / "set.000/bandgap.npy"
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="frames"):
+        attach_labels(tmp_path, "bandgap", np.ones(2))
+    assert path.read_bytes() == original
+    with pytest.raises(ValueError, match="entries along the first axis"):
+        attach_labels(tmp_path, "bandgap", np.ones(3))
+    # The second axis of a two-dimensional array counts frames.
+    with pytest.raises(ValueError, match="frames"):
+        attach_labels(tmp_path, "dos", np.ones((2, 3)))

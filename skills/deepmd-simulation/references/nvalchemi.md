@@ -1,12 +1,16 @@
 # Run batched simulations with NVALCHEMI
 
 Use NVIDIA ALCHEMI Toolkit for systems that can have different numbers
-of atoms. The DeePMD-kit wrapper needs a potential with full neighborhoods.
-For bounded neighborhoods, use `dp skills read deepmd-simulation references/ase.md`
+of atoms. Use an energy model that includes every eligible neighbor
+within the cutoff, such as DPA4C. If the model caps the neighbor count,
+use ASE or LAMMPS. See `dp skills read deepmd-simulation references/ase.md`
 or `dp skills read lammps-deepmd`.
 
-Install the full toolkit and ASE on Linux or Apple Silicon with Python
-3.11–3.14. The neighbor operators alone do not provide `nvalchemi.data`.
+Use a DeePMD-kit environment with Python 3.13 or 3.14 on Linux or Apple
+Silicon. Check wheel availability for the toolkit and its operators.
+For NVIDIA GPU runs, first build DeePMD-kit against CUDA-enabled
+PyTorch as in `dp skills read deepmd-install references/packages.md`.
+The neighbor operators alone do not provide `nvalchemi.data`.
 
 ```sh
 python -m pip install 'deepmd-kit[nvalchemi]' ase
@@ -77,8 +81,20 @@ Keep a full matrix neighbor list with both directions of each pair.
 The model's neighbor configuration supplies the correct cutoff and
 format. Recompute neighbors after editing positions or cells by hand.
 For periodic systems retain the cell and matching image shifts.
-If `nv_matrix_to_canonical_into` is unavailable, check the DeePMD-kit
-native operators for the selected device with `dp skills read deepmd-install`.
+
+If the wrapper reports that `deepmd::nv_matrix_to_canonical_into` is
+unavailable, check the selected device in the same Python environment.
+
+```python
+from deepmd.execution.runtime.cxx_op import has_op
+
+print(device, has_op("nv_matrix_to_canonical_into", device))
+```
+
+Expect `True`. If the result is `False`, inspect the installed libraries
+with `dp skills read deepmd-install references/diagnostics.md`.
+
+<!-- nvalchemi-dynamics -->
 
 ## Integrate or relax the batch
 
@@ -130,6 +146,8 @@ For periodic variable-cell relaxation use `LBFGSVariableCell` with stress
 enabled. To let systems proceed to dynamics as they converge, combine
 stages in `FusedStage` and pass the model's neighbor hooks to that workflow.
 
+<!-- /nvalchemi-dynamics -->
+
 ## Supply the model and conditions
 
 The wrapper accepts a checkpoint, a `.dp` model path, a `.pte` program,
@@ -153,6 +171,10 @@ on the model device before computing neighbors or starting dynamics.
 | Frame parameters                   | `batch.fparam`, one row per system, or shared `default_fparam`                                                                                                 |
 | Atomic parameters                  | `batch.aparam`, one row per atom, or shared `default_aparam`                                                                                                   |
 | Native magnetic moments            | `batch.magnetic_moments` with shape `(N, 3)` in μB. Select active `magnetic_forces` in eV/μB with `magnetic_mask`.                                             |
+
+On GPU, update atomic numbers, charge or multiplicity with PyTorch
+in-place operations. After an external write, replace the tensor so
+the wrapper reads the new values.
 
 Match training widths and units. Override parameter field names with
 `fparam_key` and `aparam_key`. For nonmagnetic models retaining descriptor

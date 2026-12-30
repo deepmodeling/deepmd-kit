@@ -1,29 +1,102 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <c10/core/DeviceGuard.h>
+#include <c10/util/SmallVector.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <numeric>
+#include <string>
+#include <vector>
 
 #include "TensorBackend.h"
 #include "graph/ranked.h"
 #include "host/batch.h"
+#include "host/frame.h"
 #include "session/package.h"
 
 namespace deepmd::runtime {
 namespace {
 
+struct TensorOutputSlots {
+  std::size_t count = 0;
+  std::size_t atomic = 0;
+  std::size_t global = 0;
+  std::size_t force = 0;
+  std::size_t virial = 0;
+  std::size_t atom_virial = 0;
+  std::vector<int> shape;
+  int width = 0;
+};
+
+// Fitting metadata declares the tensor axes and its derivatives. The exported
+// program determines the order of the corresponding tensors in the result.
+TensorOutputSlots bind_tensor_outputs(const JsonValue& metadata,
+                                      const std::string& kind,
+                                      bool atomic_virial) {
+  const JsonValue* readout = nullptr;
+  for (const auto& field : metadata.at("fitting_output_defs")) {
+    if (read_flag(field, "reducible")) {
+      if (readout) {
+        throw deepmd_exception("DeepTensor requires one reduced tensor.");
+      }
+      readout = &field;
+    }
+  }
+  if (!readout || !read_flag(*readout, "atomic") ||
+      read_flag(*readout, "query") || read_flag(*readout, "magnetic") ||
+      read_flag(*readout, "intensive") || read_flag(*readout, "r_hessian")) {
+    throw deepmd_exception("DeepTensor requires an additive atomic tensor.");
+  }
+  TensorOutputSlots slots;
+  slots.shape = readout->at("shape").get<std::vector<int>>();
+  const int rank = kind == "dipole" ? 1 : 2;
+  if (slots.shape != std::vector<int>(rank, 3)) {
+    throw deepmd_exception("Invalid component axes for " + kind + ".");
+  }
+  slots.width = rank == 1 ? 3 : 9;
+
+  const auto keys = metadata.at("output_keys").get<std::vector<std::string>>();
+  slots.count = keys.size();
+  const bool virial = read_flag(*readout, "c_differentiable");
+  slots.atomic = output_slot(keys, kind);
+  slots.global = output_slot(keys, "global_" + kind);
+  slots.force =
+      output_slot(keys, "force", read_flag(*readout, "r_differentiable"));
+  slots.virial = output_slot(keys, "virial", virial);
+  slots.atom_virial = output_slot(keys, "atom_virial", virial && atomic_virial);
+  return slots;
+}
+
+void check_tensor_shape(const char* name,
+                        const at::Tensor& field,
+                        int leading,
+                        const std::vector<int>& component_shape,
+                        int trailing = 0) {
+  c10::SmallVector<std::int64_t, 4> expected{leading};
+  expected.append(component_shape.begin(), component_shape.end());
+  if (trailing) {
+    expected.push_back(trailing);
+  }
+  if (field.sizes() != at::IntArrayRef(expected)) {
+    throw deepmd_exception(std::string(name) + " has shape " +
+                           c10::str(field.sizes()) + ". Expected " +
+                           c10::str(at::IntArrayRef(expected)) + ".");
+  }
+}
+
 // The lower returns site-major responses. Each component of a global
 // tensor occupies a contiguous block of sites in the native interface.
 template <typename T>
-void copy_response(std::vector<T>& output,
+void copy_response(const char* name,
+                   std::vector<T>& output,
                    const at::Tensor& field,
                    const FrameOutputs::Rows& rows,
                    int count,
+                   const std::vector<int>& tensor_shape,
                    int components,
                    int width) {
-  if (field.sizes() != at::IntArrayRef({count, components, width})) {
-    throw deepmd_exception("Invalid component-wise tensor derivative shape.");
-  }
-  const auto values = field.transpose(0, 1);
+  check_tensor_shape(name, field, count, tensor_shape, width);
+  const auto values = field.reshape({count, components, width}).transpose(0, 1);
   if (rows.size == static_cast<std::size_t>(count)) {
     FrameOutputs::copy_field(output, values);
     return;
@@ -46,7 +119,12 @@ class TensorModel final : public DeepTensorBackend {
   explicit TensorModel(ModelPackage& package)
       : program_(package.program), device_(package.device()) {
     const auto& metadata = package.metadata;
-    const auto kind = metadata.at("output_kind").get<std::string>();
+    const auto kind_it = metadata.find("output_kind");
+    if (kind_it == metadata.end() || !kind_it->is_string()) {
+      throw deepmd_exception(
+          "Expected a string 'output_kind' in .pt2 metadata.");
+    }
+    const auto kind = kind_it->get<std::string>();
     if (kind != "dipole" && kind != "polar") {
       throw deepmd_exception(
           "DeepTensor expects a dipole or polar model, got " + kind + ".");
@@ -54,30 +132,18 @@ class TensorModel final : public DeepTensorBackend {
     if (program_.canonical || program_.spin_scheme != SpinScheme::None ||
         program_.molecular || program_.main_halo || program_.dim_chg_spin ||
         program_.long_range || read_width(metadata, "dim_fparam") ||
-        read_width(metadata, "dim_aparam")) {
+        read_width(metadata, "dim_aparam") ||
+        (metadata.contains("has_grid") && read_flag(metadata, "has_grid"))) {
       throw deepmd_exception(
           "DeepTensor requires an unconditioned atomic neighbor graph.");
     }
+    slots_ = bind_tensor_outputs(metadata, kind, program_.do_atomic_virial);
     cutoff = program_.rcut;
-    width = kind == "dipole" ? 3 : 9;
+    width = slots_.width;
     type_map = program_.type_map;
     // The fitting mask selects labels, while the SDK preserves every site.
     types.resize(program_.ntypes);
     std::iota(types.begin(), types.end(), 0);
-    const auto keys =
-        metadata.at("output_keys").get<std::vector<std::string>>();
-    output_count_ = keys.size();
-    const auto slot = [&](const std::string& key) -> std::size_t {
-      return std::find(keys.begin(), keys.end(), key) - keys.begin();
-    };
-    atomic_ = slot(kind);
-    global_ = slot("global_" + kind);
-    force_ = slot("force");
-    virial_ = slot("virial");
-    atom_virial_ = slot("atom_virial");
-    if (atomic_ == output_count_ || global_ == output_count_) {
-      throw deepmd_exception("Missing atomic or global " + kind + " output.");
-    }
     host_exclusions_ = package.load_pair_exclusions(exclusions_);
     loader_ = package.load_program(/*single_threaded=*/false);
   }
@@ -95,16 +161,20 @@ class TensorModel final : public DeepTensorBackend {
  private:
   template <typename T>
   void compute(detail::TensorOutputs<T> output, const TensorFrame<T>& input) {
-    if ((output.force && force_ == output_count_) ||
-        (output.virial && virial_ == output_count_) ||
-        (output.atom_virial && atom_virial_ == output_count_)) {
-      throw deepmd_exception(
-          "The tensor model does not provide the requested derivatives.");
-    }
+    const auto require = [&](bool requested, std::size_t slot,
+                             const char* name) {
+      if (requested && slot == slots_.count) {
+        throw deepmd_exception(
+            std::string("This tensor model does not provide ") + name +
+            ". Omit that output or load a model that provides it.");
+      }
+    };
+    require(output.force, slots_.force, "force");
+    require(output.virial, slots_.virial, "virial");
+    require(output.atom_virial, slots_.atom_virial, "atom_virial");
     const c10::DeviceGuard guard(device_);
     const RankedGraph ranked{program_, exclusions_};
-    const HostGraph full{host_exclusions_, program_.ntypes, cutoff,
-                         program_.edge_fp32, program_.source_csr};
+    const HostGraph full{program_, host_exclusions_, program_.source_csr};
     const auto size = input.atype.size();
     if (!input.list) {
       StandaloneFrame frame(input.coord, input.atype, input.box,
@@ -115,7 +185,8 @@ class TensorModel final : public DeepTensorBackend {
       const FrameOutputs::Rows rows{frame.mapping, size};
       if (program_.bounded) {
         const auto xyz = cartesian_tensor(frame.coord, device_);
-        run(ranked.standalone(frame, xyz, device_), output, rows, frame.owned);
+        run(frame.ranked_graph(ranked, xyz, device_), output, rows,
+            frame.owned);
       } else {
         run(frame.graph(full, device_), output, rows, frame.owned);
       }
@@ -179,36 +250,40 @@ class TensorModel final : public DeepTensorBackend {
            detail::TensorOutputs<T> out,
            const FrameOutputs::Rows& rows,
            int owned) {
-    auto inputs = graph_inputs(graph, {}, {}, {}, {});
+    auto inputs = graph_inputs(graph);
     const auto values = loader_->run(inputs);
-    if (values.size() != output_count_) {
+    if (values.size() != slots_.count) {
       throw deepmd_exception("Tensor outputs differ from the .pt2 metadata.");
     }
     const int count = graph.atype.size(0);
     if (out.global) {
-      check_frame_size("global tensor", values[global_].numel(), width);
-      FrameOutputs::copy_field(*out.global, values[global_]);
+      check_tensor_shape("global tensor", values[slots_.global], 1,
+                         slots_.shape);
+      FrameOutputs::copy_field(*out.global, values[slots_.global]);
     }
     if (out.atomic) {
-      const auto local = values[atomic_].narrow(0, 0, owned);
-      check_frame_size("atomic tensor", local.numel(),
-                       static_cast<std::size_t>(owned) * width);
+      check_tensor_shape("atomic tensor", values[slots_.atomic], count,
+                         slots_.shape);
+      const auto local = values[slots_.atomic].narrow(0, 0, owned);
       if (width == 3) {
-        FrameOutputs::copy_rows<3>(rows, *out.atomic, local);
+        FrameOutputs::copy_rows<3>("atomic tensor", rows, *out.atomic, local,
+                                   owned);
       } else {
-        FrameOutputs::copy_rows<9>(rows, *out.atomic, local);
+        FrameOutputs::copy_rows<9>("atomic tensor", rows, *out.atomic, local,
+                                   owned);
       }
     }
     if (out.force) {
-      copy_response(*out.force, values[force_], rows, count, width, 3);
+      copy_response("force", *out.force, values[slots_.force], rows, count,
+                    slots_.shape, width, 3);
     }
     if (out.virial) {
-      check_frame_size("virial", values[virial_].numel(), width * 9);
-      FrameOutputs::copy_field(*out.virial, values[virial_]);
+      check_tensor_shape("virial", values[slots_.virial], 1, slots_.shape, 9);
+      FrameOutputs::copy_field(*out.virial, values[slots_.virial]);
     }
     if (out.atom_virial) {
-      copy_response(*out.atom_virial, values[atom_virial_], rows, count, width,
-                    9);
+      copy_response("atom_virial", *out.atom_virial, values[slots_.atom_virial],
+                    rows, count, slots_.shape, width, 9);
     }
   }
 
@@ -217,7 +292,7 @@ class TensorModel final : public DeepTensorBackend {
   std::unique_ptr<torch::inductor::AOTIModelPackageLoader> loader_;
   std::vector<int> host_exclusions_;
   at::Tensor exclusions_;
-  std::size_t output_count_, atomic_, global_, force_, virial_, atom_virial_;
+  TensorOutputSlots slots_;
 };
 
 }  // namespace

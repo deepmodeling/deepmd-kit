@@ -2,6 +2,9 @@
 """Compare virtual-spin checkpoints and exported models with the same eager weights."""
 
 import copy
+from dataclasses import (
+    dataclass,
+)
 from pathlib import (
     Path,
 )
@@ -14,14 +17,8 @@ from deepmd.config.factory import get_model as get_model_dp
 from deepmd.execution.bindings.models import (
     SpinModel,
 )
-from deepmd.execution.bindings.state import (
-    ModelState,
-)
 from deepmd.execution.runtime import (
     env,
-)
-from deepmd.export.metadata import (
-    archive_metadata,
 )
 from deepmd.export.serialization import (
     deserialize_to_file,
@@ -43,8 +40,14 @@ from ...cases.models.spin import (
 from ...cases.models.virtual_spin import (
     SPIN_DPA3_DATA,
 )
+from ...cases.training.checkpoints import (
+    _save_pt_checkpoint,
+)
+from ..support.energy import (
+    OUTPUT_NAMES,
+)
 from .metadata import (
-    _strip_extra_model_json,
+    strip_extra,
 )
 
 
@@ -52,8 +55,8 @@ def _assert_fitting_output_defs_match(
     model: SpinModel, evaluator: InferenceSession
 ) -> None:
     """The archive describes physical fitting outputs without the internal mask."""
-    model_defs = model.model_output_def().def_outp.get_data()
-    archived = evaluator.output_def.def_outp.get_data()
+    model_defs = model.model_output_def().def_outp
+    archived = evaluator.output_def.def_outp
     assert model_defs.keys() - {"mask"} == archived.keys()
     attrs = (
         "shape",
@@ -72,36 +75,6 @@ def _assert_fitting_output_defs_match(
             assert getattr(field, attr) == getattr(model_defs[name], attr)
 
 
-@pytest.fixture(scope="module", params=[False, True], ids=["plain", "conditioned"])
-def spin_model(
-    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
-) -> tuple[SpinModel, Path, dict]:
-    """Build the checkpoint and portable record from a single set of weights."""
-    config = copy.deepcopy(SPIN_CONFIG)
-    if request.param:
-        config["fitting_net"].update(numb_fparam=1, default_fparam=[0.5], numb_aparam=2)
-    record = get_model_dp(copy.deepcopy(config)).serialize()
-    model = SpinModel.deserialize(copy.deepcopy(record)).to(env.DEVICE).eval()
-    path = tmp_path_factory.mktemp("spin") / "model.pt"
-    wrapper = ModelState(model, model_params=copy.deepcopy(config))
-    torch.save({"model": wrapper.state_dict()}, path)
-    return model, path, {"model": record, "model_def_script": config}
-
-
-def test_virtual_site_metadata() -> None:
-    """Physical types and virtual scales share the site graph's selection limit."""
-    config = copy.deepcopy(SPIN_CONFIG)
-    config["spin"]["virtual_scale"] = 0.25
-    model = SpinModel.deserialize(get_model_dp(config).serialize())
-    metadata = archive_metadata(model)
-    assert metadata["spin_scheme"] == "deepspin"
-    assert metadata["bounded_neighbors"]
-    assert metadata["graph_selection_limit"] == model.backbone_model.get_nsel()
-    assert metadata["graph_reads_displacements"]
-    assert metadata["type_map"] == ["Ni", "O"]
-    assert metadata["virtual_scale"] == [0.25, 0.0]
-
-
 @pytest.mark.parametrize("use_ase", [False, True])
 def test_periodic_site_ties(tmp_path: Path, use_ase: bool) -> None:
     """The physical image determines priority even when a site crosses a face."""
@@ -115,9 +88,7 @@ def test_periodic_site_ties(tmp_path: Path, use_ase: bool) -> None:
     record = get_model_dp(copy.deepcopy(config)).serialize()
     model = SpinModel.deserialize(record).to(env.DEVICE).eval()
     checkpoint = tmp_path / "spin.pt"
-    wrapper = ModelState(model, model_params=config)
-    torch.save({"model": wrapper.state_dict()}, checkpoint)
-    dp = DeepPot(str(checkpoint), neighbor_list=neighbors)
+    _save_pt_checkpoint(model, config, str(checkpoint))
 
     # At x=2 the last slot is tied between x=1 (an image of virtual
     # site 0) and x=3 (local virtual site 2). Moving the first owner by
@@ -162,13 +133,14 @@ def test_periodic_site_ties(tmp_path: Path, use_ase: bool) -> None:
         assert src[dst == base + 1].tolist() == [base + 4, base + 3]
 
     expected = model(coord, types, spin, box, do_atomic_virial=True)
-    actual = dp.eval(
-        coord.float().cpu().numpy(),
-        box.cpu().numpy(),
-        [0, 0, 0],
-        spin=spin.cpu().numpy(),
-        atomic=True,
-    )
+    with DeepPot(checkpoint, neighbor_list=neighbors) as dp:
+        actual = dp.eval(
+            coord.float().cpu().numpy(),
+            box.cpu().numpy(),
+            [0, 0, 0],
+            spin=spin.cpu().numpy(),
+            atomic=True,
+        )
     keys = ("energy", "force", "virial", "atom_energy", "force_mag")
     for value, key in zip(actual[:4] + actual[5:6], keys, strict=True):
         np.testing.assert_allclose(
@@ -179,45 +151,50 @@ def test_periodic_site_ties(tmp_path: Path, use_ase: bool) -> None:
     torch.testing.assert_close(expected["atom_virial"].sum(1), expected["virial"])
 
 
-@pytest.mark.parametrize("suffix", [".pte", ".pt2"])
-def test_spin_inference(
-    spin_model: tuple[SpinModel, Path, dict],
-    suffix: str,
-    request: pytest.FixtureRequest,
-) -> None:
-    """Both magnetic forces and atomic virials follow the physical atom order."""
-    model, checkpoint, data = spin_model
-    output = checkpoint.with_suffix(suffix)
-    deserialize_to_file(str(output), copy.deepcopy(data))
+@dataclass(frozen=True)
+class SpinCase:
+    model: SpinModel
+    path: Path
+    record: dict
+    aparam: np.ndarray | None
+    frames: list[tuple]
+    source: list[tuple[np.ndarray, ...]]
+    checkpoint: list[tuple[np.ndarray, ...]]
 
-    direct = DeepPot(str(checkpoint))
-    frozen = DeepPot(str(output))
-    _assert_fitting_output_defs_match(model, frozen.session)
-    natoms = len(ATYPE)
-    conditioned = bool(model.get_dim_aparam())
-    ap = np.linspace(0.0, 0.5, 2 * natoms) if conditioned else None
-    for dp in (direct, frozen):
-        metadata = dp.metadata
-        assert metadata["lower_input_kind"] == "graph"
-        assert metadata["spin_scheme"] == "deepspin"
-        assert metadata["bounded_neighbors"]
-        assert dp.has_spin and dp.use_spin == [True, False]
-        assert dp.has_default_fparam() is conditioned
-        with pytest.raises(ValueError, match="spin must be provided"):
-            dp.eval(COORD, BOX, ATYPE, aparam=ap)
-        if conditioned:
-            with pytest.raises(ValueError, match="aparam is required"):
-                dp.eval(COORD, BOX, ATYPE, spin=SPIN)
-            inputs = COORD, BOX, ATYPE
-            default = dp.eval(*inputs, spin=SPIN, aparam=ap)
-            explicit = dp.eval(*inputs, spin=SPIN, aparam=ap, fparam=[0.5])
-            for actual, expected in zip(default, explicit, strict=True):
-                np.testing.assert_allclose(actual, expected, atol=1e-10)
-            for kwargs in ({"aparam": ap + 0.5}, {"aparam": ap, "fparam": [1.0]}):
-                energy = dp.eval(*inputs, spin=SPIN, **kwargs)[0]
-                assert not np.allclose(energy, default[0])
 
-    assert frozen.get_ntypes_spin() == 0
+def _check_spin_inputs(dp: DeepPot, ap: np.ndarray | None) -> None:
+    conditioned = ap is not None
+    metadata = dp.metadata
+    assert metadata["lower_input_kind"] == "graph"
+    assert metadata["spin_scheme"] == "deepspin"
+    assert metadata["bounded_neighbors"]
+    assert dp.has_spin and dp.use_spin == [True, False]
+    assert dp.has_default_fparam() is conditioned
+    with pytest.raises(ValueError, match="spin must be provided"):
+        dp.eval(COORD, BOX, ATYPE, aparam=ap)
+    if conditioned:
+        with pytest.raises(ValueError, match="aparam is required"):
+            dp.eval(COORD, BOX, ATYPE, spin=SPIN)
+        inputs = COORD, BOX, ATYPE
+        default = dp.eval(*inputs, spin=SPIN, aparam=ap)
+        explicit = dp.eval(*inputs, spin=SPIN, aparam=ap, fparam=[0.5])
+        for actual, expected in zip(default, explicit, strict=True):
+            np.testing.assert_allclose(actual, expected, atol=1e-10)
+        for kwargs in ({"aparam": ap + 0.5}, {"aparam": ap, "fparam": [1.0]}):
+            energy = dp.eval(*inputs, spin=SPIN, **kwargs)[0]
+            assert not np.allclose(energy, default[0])
+
+
+def _spin_case(directory: Path, *, conditioned: bool) -> SpinCase:
+    """Share predictions from the original weights and the reloaded checkpoint."""
+    config = copy.deepcopy(SPIN_CONFIG)
+    if conditioned:
+        config["fitting_net"].update(numb_fparam=1, default_fparam=[0.5], numb_aparam=2)
+    record = get_model_dp(copy.deepcopy(config)).serialize()
+    model = SpinModel.deserialize(copy.deepcopy(record)).to(env.DEVICE).eval()
+    path = directory / "model.pt"
+    _save_pt_checkpoint(model, copy.deepcopy(config), str(path))
+    ap = np.linspace(0.0, 0.5, 2 * len(ATYPE)) if conditioned else None
     frames = [(COORD, BOX, ATYPE, SPIN), (COORD, None, ATYPE, SPIN)]
     if not conditioned:
         # A virtual site lies inside the cutoff although its owner lies
@@ -232,6 +209,8 @@ def test_spin_inference(
                 (pair, cell, [0, 0], -moments),
             ]
         )
+    source = []
+    keys = (*OUTPUT_NAMES, "force_mag", "mask_mag")
     for coord, box, atype, spin in frames:
         natoms = len(atype)
         reference = model(
@@ -249,7 +228,49 @@ def test_spin_inference(
             else None,
             do_atomic_virial=True,
         )
-        eager = direct.eval(coord, box, atype, atomic=True, spin=spin, aparam=ap)
+        source.append(tuple(reference[key].detach().cpu().numpy() for key in keys))
+    with DeepPot(path) as direct:
+        _check_spin_inputs(direct, ap)
+        checkpoint = [
+            direct.eval(coord, box, atype, atomic=True, spin=spin, aparam=ap)
+            for coord, box, atype, spin in frames
+        ]
+    data = {"model": record, "model_def_script": config}
+    return SpinCase(model, path, data, ap, frames, source, checkpoint)
+
+
+@pytest.fixture(scope="module")
+def plain_spin(tmp_path_factory: pytest.TempPathFactory) -> SpinCase:
+    return _spin_case(tmp_path_factory.mktemp("spin"), conditioned=False)
+
+
+@pytest.fixture(scope="module")
+def conditioned_spin(tmp_path_factory: pytest.TempPathFactory) -> SpinCase:
+    return _spin_case(tmp_path_factory.mktemp("conditioned"), conditioned=True)
+
+
+def _freeze(case: SpinCase, suffix: str) -> Path:
+    output = case.path.with_suffix(suffix)
+    deserialize_to_file(str(output), copy.deepcopy(case.record))
+    return output
+
+
+@pytest.fixture(scope="module")
+def plain_pte(plain_spin: SpinCase) -> Path:
+    return _freeze(plain_spin, ".pte")
+
+
+def _check_spin_inference(case: SpinCase, frozen: DeepPot) -> None:
+    """Both magnetic forces and atomic virials follow the physical atom order."""
+    _assert_fitting_output_defs_match(case.model, frozen.session)
+    ap = case.aparam
+    _check_spin_inputs(frozen, ap)
+    assert frozen.get_ntypes_spin() == 0
+    for frame, source, direct in zip(
+        case.frames, case.source, case.checkpoint, strict=True
+    ):
+        coord, box, atype, spin = frame
+        natoms = len(atype)
         observed = frozen.eval(coord, box, atype, atomic=True, spin=spin, aparam=ap)
         assert [value.shape for value in observed] == [
             (1, 1),
@@ -264,38 +285,48 @@ def test_spin_inference(
         np.testing.assert_allclose(
             observed[4].sum(axis=1), observed[2], rtol=1e-10, atol=1e-10
         )
-        keys = (
-            "energy",
-            "force",
-            "virial",
-            "atom_energy",
-            "atom_virial",
-            "force_mag",
-            "mask_mag",
-        )
-        for key, actual, expected in zip(keys, observed, eager, strict=True):
-            np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)
-            np.testing.assert_allclose(
-                actual,
-                reference[key].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=key,
-            )
+        keys = (*OUTPUT_NAMES, "force_mag", "mask_mag")
+        for key, actual, eager, checkpoint in zip(
+            keys, observed, source, direct, strict=True
+        ):
+            for reference in (eager, checkpoint):
+                np.testing.assert_allclose(
+                    actual, reference, rtol=1e-10, atol=1e-10, err_msg=key
+                )
         reduced = frozen.eval(coord, box, atype, spin=spin, aparam=ap)
         for actual, expected in zip(reduced, observed[:3] + observed[5:], strict=True):
             np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)
 
-    if suffix == ".pte" and not conditioned:
-        meta = checkpoint.with_name("metadata_only.pte")
-        _strip_extra_model_json(output, meta)
-        metadata = DeepPot(str(meta))
+
+def test_spin_inference_pte(plain_spin: SpinCase, plain_pte: Path) -> None:
+    with DeepPot(plain_pte) as dp:
+        _check_spin_inference(plain_spin, dp)
+
+
+def test_spin_inference_pt2(plain_spin: SpinCase) -> None:
+    with DeepPot(_freeze(plain_spin, ".pt2")) as dp:
+        _check_spin_inference(plain_spin, dp)
+
+
+@pytest.mark.parametrize("suffix", [".pte", ".pt2"])
+def test_conditioned_spin_inference(conditioned_spin: SpinCase, suffix: str) -> None:
+    with DeepPot(_freeze(conditioned_spin, suffix)) as dp:
+        _check_spin_inference(conditioned_spin, dp)
+
+
+def test_spin_metadata_only_pte(
+    plain_spin: SpinCase,
+    plain_pte: Path,
+    tmp_path: Path,
+    deterministic_reductions: None,
+) -> None:
+    stripped = tmp_path / "stripped.pte"
+    strip_extra(plain_pte, stripped)
+    with DeepPot(plain_pte) as frozen, DeepPot(stripped) as metadata:
         assert metadata.has_spin == frozen.has_spin
         assert metadata.use_spin == frozen.use_spin
         assert metadata.get_ntypes_spin() == frozen.get_ntypes_spin()
-        _assert_fitting_output_defs_match(model, metadata.session)
-        # A bitwise comparison of two loads requires a fixed CUDA reduction order.
-        request.getfixturevalue("deterministic_reductions")
+        _assert_fitting_output_defs_match(plain_spin.model, metadata.session)
         full = frozen.eval(COORD, BOX, ATYPE, atomic=True, spin=SPIN)
         other = metadata.eval(COORD, BOX, ATYPE, atomic=True, spin=SPIN)
         for actual, expected in zip(other, full, strict=True):

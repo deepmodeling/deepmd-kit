@@ -1,69 +1,19 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # pyright: reportMissingImports=false
 # ruff: noqa: ANN001, ANN202
-"""Fused Triton SO(2)/Wigner rotation operators for the SeZM/DPA4 descriptor.
+"""SO(2) rotations between global and edge-local features.
 
-This module provides a *clean room* Triton implementation of the two rotation
-hot paths used by the SeZM SO(2) convolution:
+Dense rotations use coeff_index in the caller's order. For each edge e,
+rotate_to_local_dense computes W[e, coeff_index, :] @ x[src[e]] with
+shape (Dm, C). Given the inverse matrix, rotate_back_dense computes
+W[e, :, coeff_index] @ x_local[e] with shape (D, C). Both operations
+gather inside the contraction.
 
-``rotate_to_local`` (global -> edge-local reduced frame)
-    For every edge ``e`` with source node ``src[e]``::
-
-        out[e] = Wrows[e] @ x[src[e]]  # (Dm, C)
-        Wrows[e][m, k] = wigner[e, coeff_index[m], k]  # (Dm, D), k < D
-
-    i.e. the eager reference ``bmm(D_to_m, x[src])`` where
-    ``D_to_m = wigner[:, :D, :D].index_select(1, coeff_index)``.
-
-``rotate_back`` (edge-local reduced frame -> global)
-    For every edge ``e``::
-
-        out[e] = Wcols[e] @ x_local[e]  # (D, C)
-        Wcols[e][d, m] = wigner[e, d, coeff_index[m]]  # (D, Dm), d < D
-
-    i.e. the eager reference ``bmm(Dt_from_m, x_local)`` where
-    ``Dt_from_m = wigner[:, :D, :D].index_select(2, coeff_index)``.
-
-Design goals
-------------
-1. **Fuse the gathers into the GEMM.** The eager / ``torch.compile`` path first
-   materializes ``D_to_m`` (or ``Dt_from_m``), shape ``(E, Dm, D)``, *and*
-   ``x[src]``, shape ``(E, D, C)``, before calling ``bmm``. For lmax 10 with
-   E=100k that is ~9 GB of scratch that is written and immediately re-read.
-   We instead gather the Wigner rows/columns (by ``coeff_index``) and the node
-   features (by ``src``) *inside* the kernel, so neither scratch tensor is ever
-   created. Each edge is one tiny GEMM; this also sidesteps the well-known
-   inefficiency of cuBLAS strided-batched GEMM on very small matrices.
-
-2. **Match eager FP32 accuracy.** Every ``tl.dot`` uses
-   ``input_precision="ieee"`` so the contraction runs in true IEEE FP32 (no
-   TF32). This keeps the potential-energy surface smooth.
-
-3. **Compose with SeZM's ``make_fx`` lowering *and* the AOTInductor freeze.**
-   The operators are functional ``torch.library.triton_op`` instances
-   (``mutates_args=()``) with registered fake kernels and autograd formulas; the
-   backward is itself a ``triton_op``, so ``make_fx(tracing_mode="symbolic")``
-   can capture the energy path together with the force autograd graph used by
-   inference. Unlike ``torch.library.custom_op`` (opaque to the compiler, hence
-   emitted as a *runtime dispatcher* call that the C++ ``.pt2`` runtime cannot
-   resolve), a ``triton_op`` wraps its kernel launch in ``wrap_triton`` so
-   Inductor sees through to the Triton kernel and **bakes the cubin into the
-   AOTInductor package**. That is what lets the frozen ``.pt2`` run the Triton
-   path inside the LAMMPS C++ runtime (``PotentialModel`` /
-   ``AOTIModelPackageLoader``), with no Python op registration available. The
-   ``supports_tensor`` device/dtype branch below stays a plain Python ``if``: the
-   op is opaque under ``make_fx`` (CPU trace), and Inductor resolves the branch
-   at compile time on the post-``move_to_device`` CUDA tensors, so CUDA fp32
-   targets bake the Triton kernel while CPU / fp64 targets bake the eager
-   reference.
-
-Shapes / dtypes
----------------
-``x``/``x_local`` and ``wigner`` are float tensors; fp32 is the supported
-precision for the smooth potential-energy surface, while fp16/bf16 inputs
-accumulate in fp32. ``src`` and ``coeff_index`` are int64 tensors. ``E`` (edges)
-may exceed 2**31 elements once multiplied by the per-edge matrix size, so all
-kernels use int64 addressing.
+The mmax=1 kernels derive the canonical order from lmax and read only
+diagonal degree blocks. The inverse accepts a single stream (E, Dm, C)
+or separate focuses (E, F, Dm, Cf), where C = F * Cf. Float32 dots use
+IEEE precision and low-precision inputs accumulate in float32. Source and
+coefficient indices and edge offsets use 64-bit addressing.
 """
 
 from __future__ import (
@@ -79,7 +29,10 @@ from torch.library import (
 )
 
 from . import (
+    TRITON_AVAILABLE,
+    has_no_edges,
     supports_tensor,
+    tile_width,
 )
 from .indexing import (
     build_m_major_index,
@@ -87,18 +40,6 @@ from .indexing import (
 from .second_order import (
     bilinear_second_order,
 )
-
-__all__ = [
-    "TRITON_ROTATION_AVAILABLE",
-]
-
-try:
-    import triton
-    import triton.language as tl
-
-    TRITON_ROTATION_AVAILABLE = True
-except ImportError:  # pragma: no cover - exercised only without triton
-    TRITON_ROTATION_AVAILABLE = False
 
 
 # ======================================================================
@@ -127,6 +68,28 @@ def rotate_back_reference(
     return torch.bmm(dt_from_m, x_local)
 
 
+def rotate_to_local_edge_grad(
+    grad_out: Tensor,
+    x: Tensor,
+    src: Tensor,
+    wigner: Tensor,
+    coeff_index: Tensor,
+    dim_full: int,
+) -> tuple[Tensor, Tensor]:
+    """Return per-edge source gradients and gradients of the Wigner blocks."""
+    w_rows = wigner[:, :dim_full, :dim_full].index_select(1, coeff_index)  # (E,Dm,D)
+    x_src = x.index_select(0, src)  # (E,D,C)
+    grad_x_src = torch.bmm(w_rows.transpose(1, 2), grad_out)  # (E,D,C)
+    grad_rows = torch.bmm(grad_out, x_src.transpose(1, 2))  # (E,Dm,D)
+    grad_block = torch.zeros(
+        grad_out.shape[0], dim_full, dim_full, dtype=wigner.dtype, device=wigner.device
+    )
+    grad_block.index_copy_(1, coeff_index, grad_rows)
+    grad_wigner = torch.zeros_like(wigner)
+    grad_wigner[:, :dim_full, :dim_full] = grad_block
+    return grad_x_src, grad_wigner
+
+
 def _rotate_to_local_bwd_eager(
     grad_out: Tensor,
     x: Tensor,
@@ -135,19 +98,10 @@ def _rotate_to_local_bwd_eager(
     coeff_index: Tensor,
     dim_full: int,
 ) -> tuple[Tensor, Tensor]:
-    """Eager backward of ``rotate_to_local`` returning ``(grad_x, grad_wigner)``."""
-    w_rows = wigner[:, :dim_full, :dim_full].index_select(1, coeff_index)  # (E,Dm,D)
-    x_src = x.index_select(0, src)  # (E,D,C)
-    grad_x_src = torch.bmm(w_rows.transpose(1, 2), grad_out)  # (E,D,C)
-    grad_x = torch.zeros_like(x).index_add_(0, src, grad_x_src)
-    grad_rows = torch.bmm(grad_out, x_src.transpose(1, 2))  # (E,Dm,D)
-    grad_block = torch.zeros(
-        grad_out.shape[0], dim_full, dim_full, dtype=wigner.dtype, device=wigner.device
+    grad_src, grad_wigner = rotate_to_local_edge_grad(
+        grad_out, x, src, wigner, coeff_index, dim_full
     )
-    grad_block.index_copy_(1, coeff_index, grad_rows)
-    grad_wigner = torch.zeros_like(wigner)
-    grad_wigner[:, :dim_full, :dim_full] = grad_block
-    return grad_x, grad_wigner
+    return torch.zeros_like(x).index_add_(0, src, grad_src), grad_wigner
 
 
 def _rotate_back_bwd_eager(
@@ -156,10 +110,13 @@ def _rotate_back_bwd_eager(
     wigner: Tensor,
     coeff_index: Tensor,
     dim_full: int,
+    *,
+    columns: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Eager backward of ``rotate_back`` returning ``(grad_x_local, grad_wigner)``."""
-    w_cols = wigner[:, :dim_full, :dim_full].index_select(2, coeff_index)  # (E,D,Dm)
-    grad_x_local = torch.bmm(w_cols.transpose(1, 2), grad_out)  # (E,Dm,C)
+    if columns is None:
+        columns = wigner[:, :dim_full, :dim_full].index_select(2, coeff_index)
+    grad_x_local = torch.bmm(columns.transpose(1, 2), grad_out)  # (E,Dm,C)
     grad_cols = torch.bmm(grad_out, x_local.transpose(1, 2))  # (E,D,Dm)
     grad_block = torch.zeros(
         grad_out.shape[0], dim_full, dim_full, dtype=wigner.dtype, device=wigner.device
@@ -173,31 +130,8 @@ def _rotate_back_bwd_eager(
 # ======================================================================
 # Tile-size helpers and autotuning configs
 # ======================================================================
-def _tile_dim(value: int) -> int:
-    """Pick a single-tile edge: the next power of two, at least 16.
-
-    Tiles spanning a whole dimension (the non-tiled ``N`` axis and the static
-    ``BLOCK_N``) must be a power of two (``tl.arange``) *and* a multiple of 16
-    (``tl.dot``); powers of two ``>= 16`` satisfy both. Packed dims map as
-    ``16 -> 16`` (lmax 3), ``36 -> 64`` (lmax 5), ``64 -> 64`` (lmax 7),
-    ``121 -> 128`` (lmax 10), ``C=64 -> 64``.
-    """
-    tile = 16
-    target = max(int(value), 1)
-    while tile < target:
-        tile *= 2
-    return tile
-
-
 def _autotune_configs() -> list:
-    """A small curated set of (BLOCK_M, BLOCK_K, num_warps, num_stages) configs.
-
-    The per-edge GEMMs are tiny (M, K, N <= 128). We tile the output-row axis
-    ``M`` across the grid and stream the contraction axis ``K`` in a pipelined
-    loop, so the dominant Wigner load overlaps with the matmul. Autotuning over
-    a handful of shapes lets one source kernel serve lmax 3..10 well (small
-    tiles for lmax 3, larger tiles / more warps for lmax 10).
-    """
+    """Tile the output rows and pipeline the contraction over K."""
     return [
         # Tiny tiles: best for lmax 3 (D=16), where a single 16x16 row tile and a
         # one-shot K step behave like a per-edge matvec with minimal overhead.
@@ -214,13 +148,16 @@ def _autotune_configs() -> list:
     ]
 
 
-if TRITON_ROTATION_AVAILABLE:
+if TRITON_AVAILABLE:
+    import triton
+    import triton.language as tl
+
     _CONFIGS = _autotune_configs()
     _KEY = ["dim_full", "reduced_dim", "channels"]
 
     # Block-diagonal kernels are fully unrolled over l (LMAX constexpr) and over
     # each l-block, with channels vectorized -- there is no GEMM tile to tune, so
-    # we only sweep the warp count / pipeline depth, keyed on the channel width.
+    # only warp count and pipeline depth vary with channel width.
     _BD_CONFIGS = [
         triton.Config({}, num_warps=1, num_stages=1),
         triton.Config({}, num_warps=2, num_stages=1),
@@ -233,13 +170,13 @@ if TRITON_ROTATION_AVAILABLE:
     # ==================================================================
     # Triton kernels
     #
-    # Every kernel is one fused-gather GEMM ``C_out = A @ B`` with:
+    # Each dense rotation uses a fused-gather GEMM ``C_out = A @ B`` with:
     #   * grid = (edge, ceil(M / BLOCK_M)) -- one program per (edge, row-tile),
     #   * a pipelined K-loop streaming BLOCK_K of the contraction at a time,
     #   * the Wigner row/column gather (by ``coeff_index``) and the node-feature
     #     gather (by ``src``) folded into the pointer arithmetic, so neither
     #     ``D_to_m``/``Dt_from_m`` nor ``x[src]`` is ever materialized.
-    # All stores overwrite their tile (idempotent), which keeps autotuning safe.
+    # Source gradients use atomic adds. Autotuning clears their buffer per trial.
     # ==================================================================
     @triton.autotune(configs=_CONFIGS, key=_KEY)
     @triton.jit
@@ -249,7 +186,6 @@ if TRITON_ROTATION_AVAILABLE:
         w_ptr,
         idx_ptr,
         out_ptr,
-        n_edge,
         reduced_dim,
         dim_full,
         channels,
@@ -306,7 +242,6 @@ if TRITON_ROTATION_AVAILABLE:
         w_ptr,
         idx_ptr,
         gx_ptr,
-        n_edge,
         reduced_dim,
         dim_full,
         channels,
@@ -369,7 +304,6 @@ if TRITON_ROTATION_AVAILABLE:
         src_ptr,
         idx_ptr,
         gw_ptr,
-        n_edge,
         reduced_dim,
         dim_full,
         channels,
@@ -435,7 +369,6 @@ if TRITON_ROTATION_AVAILABLE:
         w_ptr,
         inv_ptr,
         out_ptr,
-        n_edge,
         reduced_dim,
         dim_full,
         channels,
@@ -490,7 +423,6 @@ if TRITON_ROTATION_AVAILABLE:
         w_ptr,
         inv_ptr,
         gxl_ptr,
-        n_edge,
         reduced_dim,
         dim_full,
         channels,
@@ -551,7 +483,6 @@ if TRITON_ROTATION_AVAILABLE:
         xl_ptr,
         inv_ptr,
         gw_ptr,
-        n_edge,
         reduced_dim,
         dim_full,
         channels,
@@ -635,7 +566,6 @@ if TRITON_ROTATION_AVAILABLE:
         src_ptr,
         w_ptr,
         out_ptr,
-        n_edge,
         channels,
         x_sn,
         x_sd,
@@ -704,7 +634,6 @@ if TRITON_ROTATION_AVAILABLE:
         w_ptr,
         gx_ptr,
         gw_ptr,
-        n_edge,
         channels,
         go_se,
         go_sr,
@@ -786,177 +715,12 @@ if TRITON_ROTATION_AVAILABLE:
                     mask=cmask,
                 )
 
-    @triton.autotune(configs=_BD_CONFIGS, key=_BD_KEY)
-    @triton.jit
-    def _bd_back_fwd_kernel(
-        xl_ptr,
-        w_ptr,
-        out_ptr,
-        n_edge,
-        channels,
-        xl_se,
-        xl_sr,
-        xl_sc,
-        w_se,
-        w_sr,
-        w_sk,
-        o_se,
-        o_sd,
-        o_sc,
-        LMAX: tl.constexpr,
-        BLOCK_C: tl.constexpr,
-    ):
-        """``out[e, l^2+j, c] = sum_m W[e, l^2+j, l^2+l+m] * x_local[(l,m), c]``."""
-        edge = tl.program_id(0).to(tl.int64)
-        chan = tl.arange(0, BLOCK_C)
-        cmask = chan < channels
-
-        for l in tl.static_range(0, LMAX + 1):
-            base = l * l
-            r0 = base + l  # packed col of order m=0
-            xl0 = tl.load(
-                xl_ptr + edge * xl_se + l * xl_sr + chan * xl_sc,
-                mask=cmask,
-                other=0.0,
-            ).to(tl.float32)
-            if l >= 1:
-                xl_m = tl.load(
-                    xl_ptr + edge * xl_se + (LMAX + l) * xl_sr + chan * xl_sc,
-                    mask=cmask,
-                    other=0.0,
-                ).to(tl.float32)
-                xl_p = tl.load(
-                    xl_ptr + edge * xl_se + (2 * LMAX + l) * xl_sr + chan * xl_sc,
-                    mask=cmask,
-                    other=0.0,
-                ).to(tl.float32)
-            for j in tl.static_range(0, 2 * l + 1):
-                d = base + j  # full packed output row
-                acc = tl.load(w_ptr + edge * w_se + d * w_sr + r0 * w_sk) * xl0
-                if l >= 1:
-                    acc += (
-                        tl.load(w_ptr + edge * w_se + d * w_sr + (r0 - 1) * w_sk) * xl_m
-                    )
-                    acc += (
-                        tl.load(w_ptr + edge * w_se + d * w_sr + (r0 + 1) * w_sk) * xl_p
-                    )
-                tl.store(
-                    out_ptr + edge * o_se + d * o_sd + chan * o_sc,
-                    acc.to(out_ptr.dtype.element_ty),
-                    mask=cmask,
-                )
-
-    @triton.autotune(configs=_BD_CONFIGS, key=_BD_KEY)
-    @triton.jit
-    def _bd_back_bwd_kernel(
-        go_ptr,
-        xl_ptr,
-        w_ptr,
-        gxl_ptr,
-        gw_ptr,
-        n_edge,
-        channels,
-        go_se,
-        go_sd,
-        go_sc,
-        xl_se,
-        xl_sr,
-        xl_sc,
-        w_se,
-        w_sr,
-        w_sk,
-        gxl_se,
-        gxl_sr,
-        gxl_sc,
-        gw_se,
-        gw_sr,
-        gw_sk,
-        LMAX: tl.constexpr,
-        BLOCK_C: tl.constexpr,
-    ):
-        """Fused block-diagonal backward of ``rotate_back``.
-
-        Per edge (full channel width in one program): writes
-        ``grad_x_local[(l,m), :] = sum_j W[l^2+j, l^2+l+m] * grad_out[l^2+j, :]``
-        (no scatter -- ``x_local`` is per-edge) and
-        ``grad_W[l^2+j, l^2+l+m] = sum_c grad_out[l^2+j, c] * x_local[(l,m), c]``.
-        """
-        edge = tl.program_id(0).to(tl.int64)
-        chan = tl.arange(0, BLOCK_C)
-        cmask = chan < channels
-
-        for l in tl.static_range(0, LMAX + 1):
-            base = l * l
-            r0 = base + l  # packed col of order m=0
-            xl0 = tl.load(
-                xl_ptr + edge * xl_se + l * xl_sr + chan * xl_sc,
-                mask=cmask,
-                other=0.0,
-            ).to(tl.float32)
-            gxl0 = tl.zeros((BLOCK_C,), dtype=tl.float32)
-            if l >= 1:
-                xl_m = tl.load(
-                    xl_ptr + edge * xl_se + (LMAX + l) * xl_sr + chan * xl_sc,
-                    mask=cmask,
-                    other=0.0,
-                ).to(tl.float32)
-                xl_p = tl.load(
-                    xl_ptr + edge * xl_se + (2 * LMAX + l) * xl_sr + chan * xl_sc,
-                    mask=cmask,
-                    other=0.0,
-                ).to(tl.float32)
-                gxl_m = tl.zeros((BLOCK_C,), dtype=tl.float32)
-                gxl_p = tl.zeros((BLOCK_C,), dtype=tl.float32)
-            for j in tl.static_range(0, 2 * l + 1):
-                d = base + j  # full packed row (output of forward / grad_out row)
-                go_d = tl.load(
-                    go_ptr + edge * go_se + d * go_sd + chan * go_sc,
-                    mask=cmask,
-                    other=0.0,
-                ).to(tl.float32)
-                w0 = tl.load(w_ptr + edge * w_se + d * w_sr + r0 * w_sk)
-                gxl0 += w0 * go_d
-                tl.store(
-                    gw_ptr + edge * gw_se + d * gw_sr + r0 * gw_sk,
-                    tl.sum(go_d * xl0).to(gw_ptr.dtype.element_ty),
-                )
-                if l >= 1:
-                    wm = tl.load(w_ptr + edge * w_se + d * w_sr + (r0 - 1) * w_sk)
-                    wp = tl.load(w_ptr + edge * w_se + d * w_sr + (r0 + 1) * w_sk)
-                    gxl_m += wm * go_d
-                    gxl_p += wp * go_d
-                    tl.store(
-                        gw_ptr + edge * gw_se + d * gw_sr + (r0 - 1) * gw_sk,
-                        tl.sum(go_d * xl_m).to(gw_ptr.dtype.element_ty),
-                    )
-                    tl.store(
-                        gw_ptr + edge * gw_se + d * gw_sr + (r0 + 1) * gw_sk,
-                        tl.sum(go_d * xl_p).to(gw_ptr.dtype.element_ty),
-                    )
-            tl.store(
-                gxl_ptr + edge * gxl_se + l * gxl_sr + chan * gxl_sc,
-                gxl0.to(gxl_ptr.dtype.element_ty),
-                mask=cmask,
-            )
-            if l >= 1:
-                tl.store(
-                    gxl_ptr + edge * gxl_se + (LMAX + l) * gxl_sr + chan * gxl_sc,
-                    gxl_m.to(gxl_ptr.dtype.element_ty),
-                    mask=cmask,
-                )
-                tl.store(
-                    gxl_ptr + edge * gxl_se + (2 * LMAX + l) * gxl_sr + chan * gxl_sc,
-                    gxl_p.to(gxl_ptr.dtype.element_ty),
-                    mask=cmask,
-                )
-
     @triton.autotune(configs=_BD_CONFIGS, key=["channels"])
     @triton.jit
     def _bd_back_so2_fwd_kernel(
         xl_ptr,
         w_ptr,
         out_ptr,
-        n_edge,
         channels,
         xl_se,
         xl_sf,
@@ -1024,7 +788,6 @@ if TRITON_ROTATION_AVAILABLE:
         w_ptr,
         gxl_ptr,
         gw_ptr,
-        n_edge,
         channels,
         go_se,
         go_sd,
@@ -1131,19 +894,6 @@ def _grid_over_rows(n_edge: int, rows: int):
     return lambda meta: (n_edge, triton.cdiv(rows, meta["BLOCK_M"]))
 
 
-def _has_no_edges(n_edge: int) -> bool:
-    """Return true for eager zero-edge calls without guarding symbolic edges.
-
-    Under ``torch.library.triton_op`` decomposition (AOTInductor freeze), the
-    edge dimension can be a data-dependent SymInt produced from the neighbour
-    list.  Converting it to a Python ``int`` would force a guard such as
-    ``u0 + 2`` and abort export.  We only need the zero-edge early return in
-    eager Python execution; compiled production graphs always see a non-empty
-    representative trace and use dynamic shapes for later calls.
-    """
-    return type(n_edge) is int and n_edge == 0
-
-
 def _inverse_index(coeff_index: Tensor, dim_full: int) -> Tensor:
     """Inverse permutation ``inv[k] = m`` where ``coeff_index[m] == k`` else ``-1``.
 
@@ -1169,7 +919,7 @@ def _launch_rotate_to_local_fwd(
     reduced_dim = int(coeff_index.shape[0])
     channels = int(x.shape[2])
     out = torch.empty((n_edge, reduced_dim, channels), dtype=x.dtype, device=x.device)
-    if _has_no_edges(n_edge):
+    if has_no_edges(n_edge):
         return out
     wrap_triton(_to_local_fwd_kernel)[_grid_over_rows(n_edge, reduced_dim)](
         x,
@@ -1177,7 +927,6 @@ def _launch_rotate_to_local_fwd(
         wigner,
         coeff_index,
         out,
-        n_edge,
         reduced_dim,
         dim_full,
         channels,
@@ -1190,7 +939,7 @@ def _launch_rotate_to_local_fwd(
         out.stride(0),
         out.stride(1),
         out.stride(2),
-        BLOCK_N=_tile_dim(channels),
+        BLOCK_N=tile_width(channels),
     )
     return out
 
@@ -1208,7 +957,7 @@ def _launch_rotate_to_local_bwd(
     channels = int(x.shape[2])
     grad_x = torch.zeros_like(x)
     grad_wigner = torch.zeros_like(wigner)
-    if _has_no_edges(n_edge):
+    if has_no_edges(n_edge):
         return grad_x, grad_wigner
 
     # --- grad_x: per-edge GEMM atomically scattered into grad_x by src ---
@@ -1218,7 +967,6 @@ def _launch_rotate_to_local_bwd(
         wigner,
         coeff_index,
         grad_x,
-        n_edge,
         reduced_dim,
         dim_full,
         channels,
@@ -1231,7 +979,7 @@ def _launch_rotate_to_local_bwd(
         grad_x.stride(0),
         grad_x.stride(1),
         grad_x.stride(2),
-        BLOCK_N=_tile_dim(channels),
+        BLOCK_N=tile_width(channels),
     )
 
     # --- grad_wigner: per-edge GEMM written into rows ``coeff_index`` ---
@@ -1241,7 +989,6 @@ def _launch_rotate_to_local_bwd(
         src,
         coeff_index,
         grad_wigner,
-        n_edge,
         reduced_dim,
         dim_full,
         channels,
@@ -1254,7 +1001,7 @@ def _launch_rotate_to_local_bwd(
         grad_wigner.stride(0),
         grad_wigner.stride(1),
         grad_wigner.stride(2),
-        BLOCK_N=_tile_dim(dim_full),
+        BLOCK_N=tile_width(dim_full),
     )
     return grad_x, grad_wigner
 
@@ -1271,7 +1018,7 @@ def _launch_rotate_back_fwd(
     out = torch.empty(
         (n_edge, dim_full, channels), dtype=x_local.dtype, device=x_local.device
     )
-    if _has_no_edges(n_edge):
+    if has_no_edges(n_edge):
         return out
     inv_index = _inverse_index(coeff_index, dim_full)
     wrap_triton(_back_fwd_kernel)[_grid_over_rows(n_edge, dim_full)](
@@ -1279,7 +1026,6 @@ def _launch_rotate_back_fwd(
         wigner,
         inv_index,
         out,
-        n_edge,
         reduced_dim,
         dim_full,
         channels,
@@ -1292,7 +1038,7 @@ def _launch_rotate_back_fwd(
         out.stride(0),
         out.stride(1),
         out.stride(2),
-        BLOCK_N=_tile_dim(channels),
+        BLOCK_N=tile_width(channels),
     )
     return out
 
@@ -1309,7 +1055,7 @@ def _launch_rotate_back_bwd(
     channels = int(x_local.shape[2])
     grad_x_local = torch.empty_like(x_local)
     grad_wigner = torch.zeros_like(wigner)
-    if _has_no_edges(n_edge):
+    if has_no_edges(n_edge):
         return grad_x_local, grad_wigner
 
     inv_index = _inverse_index(coeff_index, dim_full)
@@ -1318,7 +1064,6 @@ def _launch_rotate_back_bwd(
         wigner,
         inv_index,
         grad_x_local,
-        n_edge,
         reduced_dim,
         dim_full,
         channels,
@@ -1331,14 +1076,13 @@ def _launch_rotate_back_bwd(
         grad_x_local.stride(0),
         grad_x_local.stride(1),
         grad_x_local.stride(2),
-        BLOCK_N=_tile_dim(channels),
+        BLOCK_N=tile_width(channels),
     )
     wrap_triton(_back_bwd_dw_kernel)[_grid_over_rows(n_edge, dim_full)](
         grad_out,
         x_local,
         inv_index,
         grad_wigner,
-        n_edge,
         reduced_dim,
         dim_full,
         channels,
@@ -1351,7 +1095,7 @@ def _launch_rotate_back_bwd(
         grad_wigner.stride(0),
         grad_wigner.stride(1),
         grad_wigner.stride(2),
-        BLOCK_N=_tile_dim(dim_full),
+        BLOCK_N=tile_width(dim_full),
     )
     return grad_x_local, grad_wigner
 
@@ -1365,14 +1109,13 @@ def _launch_bd_to_local_fwd(
     n_edge = src.shape[0]
     channels = int(x.shape[2])
     out = torch.empty((n_edge, 3 * lmax + 1, channels), dtype=x.dtype, device=x.device)
-    if _has_no_edges(n_edge):
+    if has_no_edges(n_edge):
         return out
     wrap_triton(_bd_to_local_fwd_kernel)[(n_edge,)](
         x,
         src,
         wigner,
         out,
-        n_edge,
         channels,
         x.stride(0),
         x.stride(1),
@@ -1384,7 +1127,7 @@ def _launch_bd_to_local_fwd(
         out.stride(1),
         out.stride(2),
         LMAX=lmax,
-        BLOCK_C=_tile_dim(channels),
+        BLOCK_C=tile_width(channels),
     )
     return out
 
@@ -1396,7 +1139,7 @@ def _launch_bd_to_local_bwd(
     channels = int(x.shape[2])
     grad_x = torch.zeros_like(x)
     grad_wigner = torch.zeros_like(wigner)
-    if _has_no_edges(n_edge):
+    if has_no_edges(n_edge):
         return grad_x, grad_wigner
     wrap_triton(_bd_to_local_bwd_kernel)[(n_edge,)](
         grad_out,
@@ -1405,7 +1148,6 @@ def _launch_bd_to_local_bwd(
         wigner,
         grad_x,
         grad_wigner,
-        n_edge,
         channels,
         grad_out.stride(0),
         grad_out.stride(1),
@@ -1423,77 +1165,9 @@ def _launch_bd_to_local_bwd(
         grad_wigner.stride(1),
         grad_wigner.stride(2),
         LMAX=lmax,
-        BLOCK_C=_tile_dim(channels),
+        BLOCK_C=tile_width(channels),
     )
     return grad_x, grad_wigner
-
-
-def _launch_bd_back_fwd(x_local: Tensor, wigner: Tensor, lmax: int) -> Tensor:
-    n_edge = x_local.shape[0]
-    channels = int(x_local.shape[2])
-    dim_full = (lmax + 1) ** 2
-    out = torch.empty(
-        (n_edge, dim_full, channels), dtype=x_local.dtype, device=x_local.device
-    )
-    if _has_no_edges(n_edge):
-        return out
-    wrap_triton(_bd_back_fwd_kernel)[(n_edge,)](
-        x_local,
-        wigner,
-        out,
-        n_edge,
-        channels,
-        x_local.stride(0),
-        x_local.stride(1),
-        x_local.stride(2),
-        wigner.stride(0),
-        wigner.stride(1),
-        wigner.stride(2),
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        LMAX=lmax,
-        BLOCK_C=_tile_dim(channels),
-    )
-    return out
-
-
-def _launch_bd_back_bwd(
-    grad_out: Tensor, x_local: Tensor, wigner: Tensor, lmax: int
-) -> tuple[Tensor, Tensor]:
-    n_edge = x_local.shape[0]
-    channels = int(x_local.shape[2])
-    grad_x_local = torch.empty_like(x_local)
-    grad_wigner = torch.zeros_like(wigner)
-    if _has_no_edges(n_edge):
-        return grad_x_local, grad_wigner
-    wrap_triton(_bd_back_bwd_kernel)[(n_edge,)](
-        grad_out,
-        x_local,
-        wigner,
-        grad_x_local,
-        grad_wigner,
-        n_edge,
-        channels,
-        grad_out.stride(0),
-        grad_out.stride(1),
-        grad_out.stride(2),
-        x_local.stride(0),
-        x_local.stride(1),
-        x_local.stride(2),
-        wigner.stride(0),
-        wigner.stride(1),
-        wigner.stride(2),
-        grad_x_local.stride(0),
-        grad_x_local.stride(1),
-        grad_x_local.stride(2),
-        grad_wigner.stride(0),
-        grad_wigner.stride(1),
-        grad_wigner.stride(2),
-        LMAX=lmax,
-        BLOCK_C=_tile_dim(channels),
-    )
-    return grad_x_local, grad_wigner
 
 
 def _launch_bd_back_so2_fwd(x_local_4d: Tensor, wigner: Tensor, lmax: int) -> Tensor:
@@ -1505,13 +1179,12 @@ def _launch_bd_back_so2_fwd(x_local_4d: Tensor, wigner: Tensor, lmax: int) -> Te
     out = torch.empty(
         (n_edge, dim_full, channels), dtype=x_local_4d.dtype, device=x_local_4d.device
     )
-    if _has_no_edges(n_edge):
+    if has_no_edges(n_edge):
         return out
     wrap_triton(_bd_back_so2_fwd_kernel)[(n_edge,)](
         x_local_4d,
         wigner,
         out,
-        n_edge,
         channels,
         x_local_4d.stride(0),
         x_local_4d.stride(1),
@@ -1525,7 +1198,7 @@ def _launch_bd_back_so2_fwd(x_local_4d: Tensor, wigner: Tensor, lmax: int) -> Te
         out.stride(2),
         LMAX=lmax,
         FOCUS_DIM=focus_dim,
-        BLOCK_C=_tile_dim(channels),
+        BLOCK_C=tile_width(channels),
     )
     return out
 
@@ -1539,7 +1212,7 @@ def _launch_bd_back_so2_bwd(
     channels = n_focus * focus_dim
     grad_x_local = torch.empty_like(x_local_4d)
     grad_wigner = torch.zeros_like(wigner)
-    if _has_no_edges(n_edge):
+    if has_no_edges(n_edge):
         return grad_x_local, grad_wigner
     wrap_triton(_bd_back_so2_bwd_kernel)[(n_edge,)](
         grad_out,
@@ -1547,7 +1220,6 @@ def _launch_bd_back_so2_bwd(
         wigner,
         grad_x_local,
         grad_wigner,
-        n_edge,
         channels,
         grad_out.stride(0),
         grad_out.stride(1),
@@ -1568,7 +1240,7 @@ def _launch_bd_back_so2_bwd(
         grad_wigner.stride(2),
         LMAX=lmax,
         FOCUS_DIM=focus_dim,
-        BLOCK_C=_tile_dim(channels),
+        BLOCK_C=tile_width(channels),
     )
     return grad_x_local, grad_wigner
 
@@ -1665,34 +1337,6 @@ def _block_rotate_to_local_bwd_impl(
         grad_out.contiguous(), x, src.contiguous(), wigner, int(lmax)
     )
 
-
-def _block_rotate_back_impl(x_local: Tensor, wigner: Tensor, lmax: int) -> Tensor:
-    if not supports_tensor(x_local):
-        coeff = build_m_major_index(int(lmax), 1, device=x_local.device)
-        return rotate_back_reference(x_local, wigner, coeff, (int(lmax) + 1) ** 2)
-    return _launch_bd_back_fwd(x_local, wigner, int(lmax))
-
-
-def _block_rotate_back_bwd_impl(
-    grad_out: Tensor, x_local: Tensor, wigner: Tensor, lmax: int
-) -> tuple[Tensor, Tensor]:
-    if not supports_tensor(x_local):
-        coeff = build_m_major_index(int(lmax), 1, device=x_local.device)
-        return _rotate_back_bwd_eager(
-            grad_out, x_local, wigner, coeff, (int(lmax) + 1) ** 2
-        )
-    return _launch_bd_back_bwd(grad_out.contiguous(), x_local, wigner, int(lmax))
-
-
-# ======================================================================
-# Functional triton_op + fake + autograd registration
-# ======================================================================
-# Forward and backward are both *functional* triton_ops (mutates_args=()), so
-# functionalization keeps the full gradient path -- including grad w.r.t.
-# ``wigner`` -- intact under ``torch.compile``. ``triton_op`` (vs ``custom_op``)
-# additionally lets Inductor see through to the wrapped Triton kernel and bake
-# the cubin into the AOTInductor ``.pt2`` so the LAMMPS C++ runtime needs no
-# Python registration.
 
 _rotate_to_local_op = torch.library.triton_op(
     "sezm_triton::rotate_to_local", mutates_args=()
@@ -1828,14 +1472,6 @@ _block_to_local_bwd_op = torch.library.triton_op(
     "sezm_triton::rotate_to_local_block_bwd", mutates_args=()
 )(_block_rotate_to_local_bwd_impl)
 
-_block_back_op = torch.library.triton_op(
-    "sezm_triton::rotate_back_block", mutates_args=()
-)(_block_rotate_back_impl)
-
-_block_back_bwd_op = torch.library.triton_op(
-    "sezm_triton::rotate_back_block_bwd", mutates_args=()
-)(_block_rotate_back_bwd_impl)
-
 
 @_block_to_local_op.register_fake
 def _(x, src, wigner, lmax):
@@ -1845,16 +1481,6 @@ def _(x, src, wigner, lmax):
 @_block_to_local_bwd_op.register_fake
 def _(grad_out, x, src, wigner, lmax):
     return torch.empty_like(x), torch.empty_like(wigner)
-
-
-@_block_back_op.register_fake
-def _(x_local, wigner, lmax):
-    return x_local.new_empty((x_local.shape[0], (int(lmax) + 1) ** 2, x_local.shape[2]))
-
-
-@_block_back_bwd_op.register_fake
-def _(grad_out, x_local, wigner, lmax):
-    return torch.empty_like(x_local), torch.empty_like(wigner)
 
 
 def _block_to_local_setup_context(ctx, inputs, output):
@@ -1891,58 +1517,14 @@ def _block_to_local_bwd_backward(ctx, grad_grad_x, grad_grad_wigner):
     return grad_grad_out, grad_x, None, grad_wigner, None
 
 
-def _block_back_setup_context(ctx, inputs, output):
-    x_local, wigner, lmax = inputs
-    ctx.save_for_backward(x_local, wigner)
-    ctx.lmax = lmax
-
-
-def _block_back_backward(ctx, grad_out):
-    x_local, wigner = ctx.saved_tensors
-    grad_x_local, grad_wigner = _block_back_bwd_op(grad_out, x_local, wigner, ctx.lmax)
-    return grad_x_local, grad_wigner, None
-
-
-def _block_back_bwd_setup_context(ctx, inputs, output):
-    grad_out, x_local, wigner, lmax = inputs
-    ctx.save_for_backward(grad_out, x_local, wigner)
-    ctx.lmax = lmax
-
-
-def _block_back_bwd_backward(ctx, grad_grad_x_local, grad_grad_wigner):
-    """Second order of the block inverse rotation, bilinear in its operands."""
-    grad_out, x_local, wigner = ctx.saved_tensors
-    grad_grad_out, grad_x_local, grad_wigner = bilinear_second_order(
-        lambda a, b: _block_back_op(a, b, ctx.lmax),
-        lambda a, b: _block_back_bwd_op(grad_out, a, b, ctx.lmax),
-        x_local,
-        wigner,
-        grad_grad_x_local,
-        grad_grad_wigner,
-        ctx.needs_input_grad[0],
-    )
-    # inputs: grad_out, x_local, wigner, lmax
-    return grad_grad_out, grad_x_local, grad_wigner, None
-
-
 _block_to_local_op.register_autograd(
     _block_to_local_backward, setup_context=_block_to_local_setup_context
 )
 _block_to_local_bwd_op.register_autograd(
     _block_to_local_bwd_backward, setup_context=_block_to_local_bwd_setup_context
 )
-_block_back_op.register_autograd(
-    _block_back_backward, setup_context=_block_back_setup_context
-)
-_block_back_bwd_op.register_autograd(
-    _block_back_bwd_backward, setup_context=_block_back_bwd_setup_context
-)
 
 
-# ======================================================================
-# Public API
-# ======================================================================
-# --- Public entry points -----------------------------------------------------
 def rotate_to_local_dense(
     x: Tensor, src: Tensor, wigner: Tensor, coeff_index: Tensor, dim_full: int
 ) -> Tensor:
@@ -1978,17 +1560,6 @@ def rotate_to_local_block(x: Tensor, src: Tensor, wigner: Tensor, lmax: int) -> 
     tensor.
     """
     return _block_to_local_op(x, src, wigner, int(lmax))
-
-
-def rotate_back_block(x_local: Tensor, wigner: Tensor, lmax: int) -> Tensor:
-    """Apply the block-diagonal ``local -> global`` rotation.
-
-    Use this when the caller owns the invariant that ``x_local`` is ordered in
-    the canonical m-major ``mmax=1`` layout for ``lmax``.  The block kernel
-    derives the reduced column order from ``lmax`` and does not consume a
-    coefficient-index tensor.
-    """
-    return _block_back_op(x_local, wigner, int(lmax))
 
 
 # ======================================================================
@@ -2107,7 +1678,6 @@ for _rotation_op in (
     _rotate_to_local_op,
     _rotate_back_op,
     _block_to_local_op,
-    _block_back_op,
     _block_back_so2_op,
 ):
     _rotation_op.register_autocast("cuda", torch.bfloat16)

@@ -20,6 +20,7 @@ from deepmd.dpmodel.nn.network import NativeLayer as NativeLayerDP
 from deepmd.dpmodel.nn.network import NativeNet as NativeNetDP
 from deepmd.dpmodel.nn.network import NetworkCollection as NetworkCollectionDP
 from deepmd.dpmodel.nn.network import (
+    canonical_activation,
     silu_transition,
 )
 from deepmd.dpmodel.nn.type_embed import TypeEmbedNet as TypeEmbedNetDP
@@ -46,7 +47,9 @@ class NativeLayer(_AffineModule, NativeLayerDP):
     def call(self, x: torch.Tensor) -> torch.Tensor:
         """Avoid array conversions and parameter aliases in FX proxy tracing."""
         if self.w is None or self.activation_function is None:
-            raise ValueError("w, b, and activation_function must be set")
+            raise ValueError(
+                "The layer requires a weight matrix and an activation function."
+            )
         if x.ndim == 2 and x.shape[1] == 1:
             # For (N, 1) with strides (1, 1), mm backward tests N == 1 to
             # choose a column-major gradient. N can count selected edges or
@@ -67,17 +70,16 @@ class NativeLayer(_AffineModule, NativeLayerDP):
         return y
 
 
-def _torch_activation(x: torch.Tensor, name: str) -> torch.Tensor:
+def _torch_activation(x: torch.Tensor, activation_function: str) -> torch.Tensor:
     """Use native activations to preserve PyTorch fusion and FX tracing."""
-    name = name.lower()
+    name = canonical_activation(activation_function)
     if name == "tanh":
         return torch.tanh(x)
     elif name == "relu":
         return torch.relu(x)
-    elif name in ("gelu", "gelu_tf"):
+    elif name == "gelu":
         return torch.nn.functional.gelu(x, approximate="tanh")
     elif name == "gelu_erf":
-        # Exact GELU; the two names above are the tanh approximation.
         return torch.nn.functional.gelu(x, approximate="none")
     elif name == "relu6":
         return torch.clamp(x, min=0.0, max=6.0)
@@ -87,12 +89,12 @@ def _torch_activation(x: torch.Tensor, name: str) -> torch.Tensor:
         return torch.sigmoid(x)
     elif name == "silu":
         return torch.nn.functional.silu(x)
-    elif name.startswith("silut") or name.startswith("custom_silu"):
-        threshold, slope, const = silu_transition(name)
+    elif name == "silut":
+        threshold, slope, const = silu_transition(activation_function)
         silu = x * torch.sigmoid(x)
         tanh_branch = torch.tanh(slope * (x - threshold)) + const
         return torch.where(x < threshold, silu, tanh_branch)
-    elif name in ("none", "linear"):
+    elif name == "linear":
         return x
     else:
         raise NotImplementedError(name)

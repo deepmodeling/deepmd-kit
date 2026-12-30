@@ -21,7 +21,8 @@ The atomic spin model and `model.long_range` cannot be combined.
 | Virtual sites with SE-A, DPA-1, DPA-2 or DPA-3 | `deepspin` (default)                           | A displacement proportional to the moment represents the spin. Specify `virtual_scale`. |
 
 Choose a native scheme explicitly. Keep `descriptor.use_env_seed`
-enabled on DPA4 and DPA4.5. Use the standard degree profile on
+enabled on DPA4 and DPA4.5; native spin also enables `descriptor.parity`
+on those descriptors. Use the standard degree profile on
 DPA4C, omitting custom `degree_channels`. If the descriptor also uses
 `charge_spin`, supply the frame state independently of the moments.
 
@@ -66,10 +67,9 @@ For symmetric virial labels use `loss.symm_virial: true` and
 
 Start in a fresh directory. This example uses the two-step training
 settings from the water input and generates an isolated Ni–O pair.
-The synthetic energy in eV is half the squared Ni moment measured in
-μB. Its magnetic force is the negative moment in the corresponding
-units. Two distances provide distinct environments for DPA4C
-calibration. Each distance occurs with two different magnetic states.
+The synthetic energy is `E = k |S_Ni|² / 2` with `k = 1 eV/μB²`, so
+the magnetic force is `−k S_Ni` in eV/μB. Two distances provide
+distinct environments for DPA4C calibration. Each distance occurs with two different magnetic states.
 Preserve all four records.
 
 ```sh
@@ -137,23 +137,23 @@ x = np.load("check/set.000/coord.npy").reshape(1, 2, 3)
 s = np.load("check/set.000/spin.npy")
 with DeepPot("model.ckpt-2.pt") as pot:
     assert pot.has_spin and pot.get_type_map() == ["Ni", "O"]
-    e, f, v, fm, mask = pot.eval(x, None, [0, 1], spin=s)
-    np.testing.assert_array_equal(mask[..., 0], [[True, False]])
-    print(fm[mask[..., 0].astype(bool)])
+    result = pot.predict(x, None, [0, 1], spin=s)
+    active = result["mask_mag"][..., 0].astype(bool)
+    np.testing.assert_array_equal(active, [[True, False]])
+    fm = result["force_mag"]
+    print(fm[active])
     ds = np.zeros_like(s)
     ds[0, 0, 2] = 1e-4
-    ep = pot.eval(x, None, [0, 1], spin=s + ds)[0]
-    em = pot.eval(x, None, [0, 1], spin=s - ds)[0]
+    ep = pot.predict(x, None, [0, 1], spin=s + ds, output="energy")["energy"]
+    em = pot.predict(x, None, [0, 1], spin=s - ds, output="energy")["energy"]
     print(fm[0, 0, 2], ((em - ep) / (2 * ds[0, 0, 2])).item())
 PY
 ```
 
-For the default frame outputs, `DeepPot.eval` returns energy
-`(F, 1)` in eV, force `(F, N, 3)` in eV/Å, virial `(F, 9)` in eV,
-magnetic force `(F, N, 3)` in eV/μB and magnetic mask `(F, N, 1)`.
-With `atomic=True`, atomic energy and virial precede the magnetic
-outputs. For periodic data supply the cell vectors in Å in place of
-`None`. Keep the same type order for all atom-indexed arrays.
+`force_mag` has shape `(F, N, 3)` in eV/μB and `mask_mag` has shape
+`(F, N, 1)`. Compare the selected row with the three prediction columns
+of `result.fm.out`. For periodic data supply the cell vectors in Å in
+place of `None`. Keep the same type order for all atom-indexed arrays.
 
 The last two values compare the predicted Ni z magnetic force to
 `[E(S − δ) − E(S + δ)] / (2δ)`. Check that they agree at the
@@ -203,14 +203,16 @@ For mixed-type descriptors allow for the extra neighbors in `sel`.
 Choose capacities from representative structures and moment magnitudes,
 including periodic images. The small quotas above serve the dimer only.
 
-For LAMMPS, use `atom_style spin` with `deepspin` for virtual sites or
-`dpa4spin` for native spins. The simulator's spin field includes a
-factor of `|S|/ℏ` relative to the Python magnetic force. In metal units
-it is in ps⁻¹. Apply this factor to the Python prediction when checking
-a single point, including the zero-moment limit.
+## Compare with LAMMPS
+
+Use a LAMMPS build with the SPIN package and `atom_style spin`.
+Native `dpa4spin` requires `units metal`. For virtual sites, use
+`deepspin`. To compare a single point in metal units, multiply the
+Python magnetic force by `|S|/ℏ` to obtain the LAMMPS spin field
+in ps⁻¹. At zero moment the field is zero for a finite magnetic force.
 
 ```sh
 dp skills read deepmd-model references/reference-energies.md
 dp skills read deepmd-freeze
-dp skills read lammps-deepmd
+dp skills read lammps-deepmd references/commands-and-workflow.md
 ```

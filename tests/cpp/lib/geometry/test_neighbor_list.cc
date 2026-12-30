@@ -2,13 +2,16 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
+#include "SimulationRegion.h"
 #include "device_buffer.h"
 #include "errors.h"
 #include "fmt_nlist.h"
 #include "neighbor_list.h"
+#include "periodic_images.h"
 
 namespace {
 
@@ -65,28 +68,11 @@ void check_gpu(const std::vector<double>& coordinates,
 
 class TestNeighborList : public ::testing::Test {
  protected:
-  std::vector<double> coordinates;
-  int nloc, nall;
-  const float cutoff = 6;
-  Rows expected = {{1, 32, 33, 34, 35}, {0, 32, 33, 34, 35}, {3, 4, 5, 6, 7},
-                   {2, 4, 5, 6, 7},     {2, 3, 5, 6, 7},     {2, 3, 4, 6, 7}};
-
-  void SetUp() override {
-    const std::vector<double> positions = {
-        12.83, 2.56, 2.18, 12.09, 2.87, 2.74, 0.25, 3.32, 1.68,
-        3.36,  3.00, 1.81, 3.51,  2.51, 2.60, 4.27, 3.22, 1.56};
-    const std::vector<int> types = {0, 1, 1, 0, 1, 1};
-    double box[] = {13., 0., 0., 0., 13., 0., 0., 0., 13.};
-    SimulationRegion<double> region;
-    region.reinitBox(box);
-    std::vector<int> copied_types, mapping, cells, ghost_cells;
-    copy_coord(coordinates, copied_types, mapping, cells, ghost_cells,
-               positions, types, cutoff, region);
-    nloc = types.size();
-    nall = coordinates.size() / 3;
-    ASSERT_EQ(expected.size(), nloc);
-    ASSERT_EQ(nall, 48);
-  }
+  const int nloc = deepmd_test::two_cells.types.size();
+  const int nall = deepmd_test::two_cells.expected_types.size();
+  const float cutoff = deepmd_test::two_cells.cutoff;
+  std::vector<double> coordinates = deepmd_test::two_cells.expected_coordinates;
+  Rows expected = deepmd_test::image_neighbors;
 
   void add_sparse_frame() {
     // The second frame has just one pair. Reusing the first frame's
@@ -139,8 +125,151 @@ TEST_F(TestNeighborList, cpu_multiple_frames) {
   check_cpu(10);
 }
 
+TEST(TestNeighborListStandalone, cpu_empty_axes) {
+  deepmd::InputNlist list(1, nullptr, nullptr, nullptr);
+  int max_size = -1;
+  EXPECT_EQ(deepmd::build_nlist_cpu<double>(list, &max_size, nullptr, 0, 0, 0,
+                                            1.0f, 1),
+            0);
+  EXPECT_EQ(list.inum, 0);
+  EXPECT_EQ(max_size, 0);
+
+  max_size = -1;
+  EXPECT_EQ(deepmd::build_nlist_cpu<double>(list, &max_size, nullptr, 2, 2, 2,
+                                            1.0f, 0),
+            0);
+  EXPECT_EQ(list.inum, 0);
+  EXPECT_EQ(max_size, 0);
+}
+
+void sort_rows(Rows& rows) {
+  for (auto& row : rows) {
+    std::sort(row.begin(), row.end());
+  }
+}
+
+void reference_open_shells(Rows& inner,
+                           Rows& outer,
+                           const std::vector<double>& coord,
+                           int nloc,
+                           double rc0,
+                           double rc1) {
+  const int nall = coord.size() / 3;
+  const double rc02 = rc0 > 0 ? rc0 * rc0 : 0.0;
+  const double rc12 = rc1 * rc1;
+  inner.assign(nloc, {});
+  outer.assign(nloc, {});
+  for (int i = 0; i < nloc; ++i) {
+    for (int j = 0; j < nall; ++j) {
+      if (j == i) {
+        continue;
+      }
+      double r2 = 0.0;
+      for (int d = 0; d < 3; ++d) {
+        const double diff = coord[3 * i + d] - coord[3 * j + d];
+        r2 += diff * diff;
+      }
+      if (r2 < rc02) {
+        inner[i].push_back(j);
+      } else if (r2 < rc12) {
+        outer[i].push_back(j);
+      }
+    }
+  }
+}
+
+TEST(TestNeighborListGrid, extended_grid_nonzero_local_and_extended_origins) {
+  // Verify absolute cell indexing, extended-origin flattening, and search
+  // radius computation from global_grid rather than nat_end.
+  double box[] = {8., 0., 0., 0., 8., 0., 0., 0., 8.};
+  SimulationRegion<double> region;
+  region.reinitBox(box);
+  const std::vector<int> global_grid = {8, 8, 8};
+  const std::vector<int> nat_stt = {3, 2, 1};
+  const std::vector<int> nat_end = {5, 4, 3};
+  // Distinct extended origins: positive, zero, and negative across axes.
+  const std::vector<int> ext_stt = {1, 0, -1};
+  const std::vector<int> ext_end = {7, 6, 5};
+  // With global_grid = 8 (cell width 1.0), rc1 = 1.3 requires radius 2.
+  // Using nat_end instead of global_grid would compute radius 1 and miss
+  // atoms two cells away in cell 1 on axis 0 and cell -1 on axis 2.
+  const double rc0 = 0.5;
+  const double rc1 = 1.3;
+  const int nloc = 3;
+  const std::vector<double> coord = {
+      3.1,  2.1, 1.1,   // local in (3, 2, 1), at nat_stt boundary
+      3.4,  2.1, 1.1,   // local in (3, 2, 1), within rc0 of atom 0
+      4.85, 3.9, 2.9,   // local in (4, 3, 2), at nat_end - 1 boundary
+      1.9,  2.1, 1.1,   // image in (1, 2, 1), 2 cells below atom 0 on x
+      3.1,  2.1, -0.1,  // image in (3, 2, -1), 2 cells below atom 0 on z
+      6.05, 3.9, 2.9,   // image in (6, 3, 2), 2 cells above atom 2 on x
+      3.9,  2.1, 1.1,   // image in (3, 2, 1), within rc1 of atoms 0 and 1
+  };
+
+  Rows inner, outer, expected_inner, expected_outer;
+  build_nlist(inner, outer, coord, nloc, rc0, rc1, nat_stt, nat_end, ext_stt,
+              ext_end, region, global_grid);
+  reference_open_shells(expected_inner, expected_outer, coord, nloc, rc0, rc1);
+  sort_rows(inner);
+  sort_rows(outer);
+  EXPECT_EQ(inner, expected_inner);
+  EXPECT_EQ(outer, expected_outer);
+
+  // Zero-origin full-grid control matching the original subdomain boundary.
+  double box4[] = {4., 0., 0., 0., 4., 0., 0., 0., 4.};
+  region.reinitBox(box4);
+  const std::vector<int> grid4 = {4, 4, 4};
+  const std::vector<double> pair = {2.8, 1.5, 1.5, 3.2, 1.5, 1.5};
+  for (bool nonzero : {false, true}) {
+    SCOPED_TRACE(nonzero);
+    const std::vector<int> lo = {nonzero ? 1 : 0, 0, 0};
+    const std::vector<int> hi = {3, 4, 4};
+    const std::vector<int> elo = {nonzero ? 0 : -1, -1, -1};
+    const std::vector<int> ehi = {4, 5, 5};
+    build_nlist(inner, outer, pair, 1, -1.0, 0.6, lo, hi, elo, ehi, region,
+                grid4);
+    EXPECT_TRUE(inner[0].empty());
+    EXPECT_EQ(outer[0], std::vector<int>({1}));
+  }
+}
+
+TEST(TestNeighborListGrid, periodic_grid_matches_minimum_image) {
+  double box[] = {6.0, 0.4, 0.0, 0.0, 6.2, 0.3, 0.2, 0.0, 6.5};
+  SimulationRegion<double> region;
+  region.reinitBox(box);
+  const std::vector<int> grid = {4, 4, 4};
+  const double rc0 = 0.8;
+  const double rc1 = 1.4;
+  // Pairs straddle the periodic faces in both positive and negative directions.
+  const std::vector<double> coord = {
+      0.2, 0.3, 0.2, 5.9, 0.7, 0.2, 0.4, 5.4, 0.3, 3.0, 3.1, 3.2, 3.5, 3.1, 3.2,
+  };
+
+  Rows grid_inner, grid_outer, ref_inner, ref_outer;
+  build_nlist(grid_inner, grid_outer, coord, rc0, rc1, grid, region);
+  build_nlist(ref_inner, ref_outer, coord, rc0, rc1, &region);
+  sort_rows(grid_inner);
+  sort_rows(grid_outer);
+  sort_rows(ref_inner);
+  sort_rows(ref_outer);
+  EXPECT_EQ(grid_inner, ref_inner);
+  EXPECT_EQ(grid_outer, ref_outer);
+
+  const std::vector<int> sel0 = {0, 3};
+  const std::vector<int> sel1 = {1, 2, 4};
+  Rows sel_inner, sel_outer;
+  build_nlist(sel_inner, sel_outer, coord, sel0, sel1, rc0, rc1, grid, region);
+  sort_rows(sel_inner);
+  sort_rows(sel_outer);
+  EXPECT_EQ(sel_inner[0], std::vector<int>({1}));
+  EXPECT_EQ(sel_outer[0], std::vector<int>({2}));
+  EXPECT_EQ(sel_inner[3], std::vector<int>({4}));
+  EXPECT_TRUE(sel_outer[3].empty());
+  EXPECT_TRUE(sel_inner[1].empty() && sel_outer[1].empty());
+}
+
 #if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
-TEST(TestNeighborListGpuConversion, rejects_row_larger_than_capacity) {
+TEST(TestNeighborListGpuConversion, rejects_invalid_counts) {
   std::vector<int> ilist = {0};
   std::vector<int> numneigh = {GPU_MAX_NBOR_SIZE + 1};
   std::vector<int> neighbors(numneigh[0], 0);
@@ -157,10 +286,16 @@ TEST(TestNeighborListGpuConversion, rejects_row_larger_than_capacity) {
     FAIL() << "Expected an oversized neighbor-list row to be rejected";
   } catch (const deepmd::deepmd_exception_nlist_capacity& error) {
     const std::string message = error.what();
-    EXPECT_NE(message.find("4097 neighbors"), std::string::npos);
-    EXPECT_NE(message.find("capacity 4096"), std::string::npos);
+    EXPECT_NE(message.find(std::to_string(numneigh.front()) + " neighbors"),
+              std::string::npos);
+    EXPECT_NE(message.find("capacity " + std::to_string(GPU_MAX_NBOR_SIZE)),
+              std::string::npos);
   }
 
+  numneigh.front() = -1;
+  EXPECT_THROW(deepmd::convert_nlist_gpu_device(gpu_nlist, cpu_nlist,
+                                                gpu_memory, GPU_MAX_NBOR_SIZE),
+               deepmd::deepmd_exception_nlist_capacity);
   EXPECT_EQ(gpu_nlist.inum, 0);
   EXPECT_EQ(gpu_nlist.ilist, nullptr);
   EXPECT_EQ(gpu_nlist.numneigh, nullptr);
@@ -188,6 +323,45 @@ TEST(TestNeighborListStandalone, gpu_tail_segment_prefix_scan) {
     coordinates[3 * i] = i * 10.0;
   }
   check_gpu(coordinates, nloc, nall, 1.0, nall, Rows(nloc), 0);
+}
+
+TEST(TestNeighborListStandalone, gpu_empty_axes_skip_zero_block_launches) {
+  deepmd::InputNlist list(1, nullptr, nullptr, nullptr);
+  int max_size = -1;
+  EXPECT_EQ(deepmd::build_nlist_gpu<double>(list, &max_size, nullptr, nullptr,
+                                            0, 0, 0, 1.0f, 1),
+            0);
+  EXPECT_EQ(list.inum, 0);
+  EXPECT_EQ(max_size, 0);
+
+  max_size = -1;
+  EXPECT_EQ(deepmd::build_nlist_gpu<double>(list, &max_size, nullptr, nullptr,
+                                            2, 2, 2, 1.0f, 0),
+            0);
+  EXPECT_EQ(list.inum, 0);
+  EXPECT_EQ(max_size, 0);
+
+  DeviceBuffer<int> centers(2), counts(2);
+  deepmd::InputNlist zero_nall(0, centers.data(), counts.data(), nullptr);
+  max_size = -1;
+  EXPECT_EQ(deepmd::build_nlist_gpu<double>(zero_nall, &max_size, nullptr,
+                                            nullptr, 2, 0, 0, 1.0f, 1),
+            0);
+  EXPECT_EQ(zero_nall.inum, 2);
+  EXPECT_EQ(max_size, 0);
+  std::vector<int> host_centers(2), host_counts(2, -1);
+  deepmd::memcpy_device_to_host(centers.data(), host_centers);
+  deepmd::memcpy_device_to_host(counts.data(), host_counts);
+  EXPECT_EQ(host_centers, std::vector<int>({0, 1}));
+  EXPECT_EQ(host_counts, std::vector<int>({0, 0}));
+
+  deepmd::use_nlist_map(nullptr, nullptr, 0, 4);
+  deepmd::use_nlist_map(nullptr, nullptr, 4, 0);
+  deepmd::use_nei_info_gpu(nullptr, nullptr, nullptr, nullptr, nullptr, 0, 4, 2,
+                           false);
+  deepmd::use_nei_info_gpu(nullptr, nullptr, nullptr, nullptr, nullptr, 4, 0, 2,
+                           false);
+  deepmd::filter_ftype_gpu(nullptr, nullptr, 0);
 }
 #endif
 

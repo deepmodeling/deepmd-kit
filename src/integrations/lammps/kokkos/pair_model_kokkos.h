@@ -10,17 +10,17 @@
 
 #include "canonical_halo_kokkos.h"
 #include "compact_canonical_graph_kokkos.h"
+#ifdef DEEPMD_CANONICAL_BINDING
+#include "deepmd/canonical_profile.h"
+#endif
+#include "error.h"
+#include "force_fields_kokkos.h"
 #include "kokkos_base.h"
-#include "model_frame.h"
+#include "model_common.h"
 #include "neigh_request.h"
+#include "reverse_comm_kokkos.h"
 
 namespace LAMMPS_NS {
-
-#if LAMMPS_VERSION_NUMBER < 20250910
-using ModelKokkosCommBuffer = DAT::tdual_xfloat_1d;
-#else
-using ModelKokkosCommBuffer = DAT::tdual_double_1d;
-#endif
 
 // Accelerator stream of an execution space, which a device-resident model
 // evaluation is enqueued on so that it is ordered after the graph build and
@@ -40,17 +40,37 @@ inline void* compact_canonical_stream(const Kokkos::Cuda& space) {
 // LAMMPS step. An ensemble reuses these inputs and consumes each result
 // before the next model overwrites the output buffers.
 struct ModelKokkosStep {
-  void* stream;
-  bool direct, source_csr, energy, global, per_atom;
-  bool independent = false;
+  void* stream = nullptr;
+  bool stream_submission = false;
+  bool energy = false;
+  bool global_virial = false;
+  bool atomic_virial = false;
+  bool deviation = false;
+  bool driving = true;
+  bool independent_retry = false;
   bool partitioned = false;
+  std::size_t replicas = 0;
   std::int64_t row_bound = 0;
   CanonicalDomain partition;
   int rows = 0;
   int edges = 0;
-  bool deviation = false;
 
-  bool buffered() const { return !direct || partitioned || partition.retry; }
+  // Slabs supply their own callbacks and accumulate forces across replicas.
+  // Secondary ensemble members use direct output buffers so they never scatter
+  // into LAMMPS force arrays or allocate private capture pools while idle.
+  bool use_callbacks() const {
+    return stream_submission && !partitioned && driving;
+  }
+  bool stage_forces() const { return !use_callbacks() || partition.retry; }
+
+  ModelKokkosStep ensemble_step() const {
+    ModelKokkosStep member = *this;
+    member.driving = false;
+    member.energy = true;
+    member.independent_retry = false;
+    member.partition.retry = false;
+    return member;
+  }
 };
 
 // The host pair supplies the model and its physical units. On the device,
@@ -61,7 +81,7 @@ template <class DeviceType, class HostPair, bool Magnetic>
 class PairModelKokkos : public HostPair, public KokkosBase {
   using Graph = CompactCanonicalGraphKokkos<DeviceType>;
   using Values = Kokkos::View<double*, DeviceType>;
-  using Buffer = ModelKokkosCommBuffer;
+  using Buffer = typename ModelGhostFold<DeviceType>::Buffer;
   static constexpr int width = Magnetic ? 6 : 3;
   static constexpr auto force_mask = Magnetic ? F_MASK | FM_MASK : F_MASK;
 
@@ -186,11 +206,12 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     typename ForceView::value_type* data;
     std::size_t row_stride, column_stride;
     int nodes;
+    double* capture;
 
     bool operator==(const ForceTarget& other) const {
       return data == other.data && nodes == other.nodes &&
              row_stride == other.row_stride &&
-             column_stride == other.column_stride;
+             column_stride == other.column_stride && capture == other.capture;
     }
 
     KOKKOS_INLINE_FUNCTION
@@ -229,17 +250,21 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     current = next;
   }
 
-  void bind_forces(bool reverse) {
+  void bind_forces(bool reverse, bool capture) {
     this->atomKK->sync(this->execution_space, force_mask);
     const auto f = this->atomKK->k_f.template view<DeviceType>();
     const int rows = compact_graph.nodes.total;
-    bind_target(d_target, force_target,
-                ForceTarget{f.data(), f.stride(0), f.stride(1), rows});
+    double* const capture_force = capture ? d_out_force.data() : nullptr;
+    bind_target(
+        d_target, force_target,
+        ForceTarget{f.data(), f.stride(0), f.stride(1), rows, capture_force});
     if constexpr (Magnetic) {
       const auto fm = this->atomKK->k_fm.template view<DeviceType>();
       const auto sp = this->atomKK->k_sp.template view<DeviceType>();
+      double* const capture_mag = capture ? d_out_force_mag.data() : nullptr;
       bind_target(d_magnetic_target, magnetic_target,
-                  MagneticTarget{{fm.data(), fm.stride(0), fm.stride(1), rows},
+                  MagneticTarget{{fm.data(), fm.stride(0), fm.stride(1), rows,
+                                  capture_mag},
                                  sp.data(),
                                  sp.stride(0),
                                  sp.stride(1)});
@@ -262,39 +287,66 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     }
   }
 
+  // The stable target records carry the physical force and spin addresses,
+  // strides and active node count. Replay captures the records' addresses,
+  // model row extent, unit conversions and capacity guard by value.
+  struct ForceScatter {
+    const ForceTarget* destination;
+    const MagneticTarget* magnetic;
+    const int* model2loc;
+    const std::int64_t* count;
+    std::int64_t capacity;
+    int rows;
+    double scale, precession;
+
+    void append_layout(std::vector<std::int64_t>& layout) const {
+      Graph::append(layout, destination);
+      Graph::append(layout, model2loc);
+      Graph::append(layout, count);
+      Graph::append(layout, capacity);
+      Graph::append(layout, rows);
+      Graph::append(layout, scale);
+      if constexpr (Magnetic) {
+        Graph::append(layout, magnetic);
+        Graph::append(layout, precession);
+      }
+    }
+  };
+
   template <class Force, class MagneticForce>
-  void scatter_force(const Force* force, const MagneticForce* force_mag) {
-    const auto& nodes = compact_graph.nodes;
-    const auto* model2loc =
-        nodes.halo_mapping() ? nodes.d_model2loc.data() : nullptr;
-    const double scale = this->scale[1][1] * this->force_unit_cvt_factor;
-    const double precession =
-        this->scale[1][1] * this->precession_unit_cvt_factor;
-    const auto destination = d_target;
-    const auto magnetic = d_magnetic_target;
-    const auto* count = compact_graph.guarded_count();
-    const auto capacity = compact_graph.storage_count;
+  void scatter_force(ForceScatter scatter,
+                     const Force* force,
+                     const MagneticForce* force_mag) {
     Kokkos::parallel_for(
         "deepmd/kk:scatter_f",
         Kokkos::RangePolicy<DeviceType>(compact_graph.step_space(), 0,
-                                        scatter_rows),
+                                        scatter.rows),
         KOKKOS_LAMBDA(const int m) {
-          const auto f = destination();
-          if (m >= f.nodes || (count && *count > capacity)) {
+          const auto f = *scatter.destination;
+          if (m >= f.nodes ||
+              (scatter.count && *scatter.count > scatter.capacity)) {
             return;
           }
-          const int i = model2loc ? model2loc[m] : m;
+          const int i = scatter.model2loc ? scatter.model2loc[m] : m;
           const auto offset = 3 * static_cast<std::size_t>(m);
           for (int d = 0; d < 3; ++d) {
-            f(i, d) += scale * force[offset + d];
+            const double value = force[offset + d];
+            f(i, d) += scatter.scale * value;
+            if (f.capture) {
+              f.capture[offset + d] = value;
+            }
           }
           if (Magnetic && force_mag) {
-            const auto target = magnetic();
+            const auto target = *scatter.magnetic;
             const double magnitude =
                 target.spin[i * target.row_stride + 3 * target.column_stride];
-            const double factor = precession * magnitude;
+            const double factor = scatter.precession * magnitude;
             for (int d = 0; d < 3; ++d) {
-              target.fm(i, d) += factor * force_mag[offset + d];
+              const double value = force_mag[offset + d];
+              target.fm(i, d) += factor * value;
+              if (target.fm.capture) {
+                target.fm.capture[offset + d] = value;
+              }
             }
           }
         });
@@ -351,22 +403,45 @@ class PairModelKokkos : public HostPair, public KokkosBase {
   }
 
   int model_device() override {
+    Error& errors = *this->error;
 #ifdef KOKKOS_ENABLE_CUDA
     using Space = typename DeviceType::execution_space;
     if constexpr (std::is_same_v<Space, Kokkos::Cuda>) {
       if (!this->atomKK) {
-        this->error->all(FLERR, "DeePMD Kokkos pair styles require -k on");
+        errors.all(FLERR, "DeePMD Kokkos pair styles require -k on");
       }
       return Space().cuda_device();
     }
 #endif
-    this->error->all(
-        FLERR,
-        "DeePMD Kokkos pair styles require a CUDA execution space. "
-        "Use the unsuffixed pair style for host evaluation.");
+    errors.all(FLERR,
+               "DeePMD Kokkos pair styles require a CUDA execution space. "
+               "Use the unsuffixed pair style for host evaluation.");
   }
 
-  void init_graph() {
+  // Every model reads the same physical graph. Reserve the union of its
+  // members' halo and transpose requirements, then bind each member's
+  // actual inputs when it runs.
+  template <class Check>
+  void init_graph(const Check& check) {
+    requirements = {};
+    requirements.single_model = this->ensemble.empty();
+    requirements.long_range = this->long_range;
+    const auto& primary = *this->primary;
+    const auto include = [&](const auto& model, std::size_t index) {
+      if (index > 1 && model.cutoff() != primary.cutoff()) {
+        this->error->all(FLERR, "Model {} has a different cutoff from model 1.",
+                         index);
+      }
+      check(model, index);
+      if (canonical_graph) {
+        requirements.include(model);
+      }
+    };
+    include(primary, 1);
+    for (std::size_t i = 0; i < this->ensemble.size(); ++i) {
+      include(this->ensemble[i], i + 2);
+    }
+
     multi_rank = this->comm->nprocs > 1;
     auto request = this->neighbor->find_request(this);
     request->set_kokkos_device(true);
@@ -380,41 +455,38 @@ class PairModelKokkos : public HostPair, public KokkosBase {
       d_graph_virial =
           Kokkos::View<double[9], DeviceType>("deepmd/kk:graph_virial");
     }
-    const bool fold_images = requirements.reads_halo &&
-                             requirements.single_short_range() &&
-                             this->atom->map_style != Atom::MAP_NONE;
+    const bool fold_images =
+        requirements.reads_halo && requirements.single_short_range();
     compact_graph.setup(this->type_idx_map, multi_rank, fold_images);
   }
 
-  template <class Style, class Model>
-  void compute_device(Style& style, Model& model, int eflag, int vflag) {
+  template <class Style>
+  void compute_device(Style& style, int eflag, int vflag) {
     auto frame = request_step(eflag, vflag);
-    prepare_graph(style, model, frame);
-    compute_frame(style, model, frame);
+    prepare_graph(style, frame);
+    compute_frame(style, frame);
   }
 
   ModelKokkosStep request_step(int eflag, int vflag) {
     this->prepare_tallies(eflag, vflag);
-    void* const stream =
+    ModelKokkosStep frame;
+    frame.stream =
         compact_canonical_stream(typename DeviceType::execution_space());
-    const bool deviation = this->model_deviation.due();
-    // Model deviation reads each force before the next model replaces it.
-    const bool direct = canonical_graph && stream && !deviation;
-    // Intermittent frame tallies must not change the addresses in a
-    // collective replay or in a graph with a recorded source transpose.
-    const bool fixed =
-        requirements.source_csr ||
-        (multi_rank && canonical_graph && (direct || !requirements.reads_halo));
-    const bool global = this->vflag_global || deviation || fixed;
-    const bool energy_requested =
-        !direct || fixed || this->eflag_global || this->eflag_atom;
-    ModelKokkosStep frame{stream,
-                          direct,
-                          requirements.source_csr || this->cvflag_atom,
-                          energy_requested,
-                          global,
-                          this->cvflag_atom || (!canonical_graph && global)};
-    frame.deviation = deviation;
+    frame.deviation = this->model_deviation.due();
+    // Stream submission keeps the primary graph and collective halo transport
+    // invariant across deviation steps; the scatter record optionally captures
+    // raw model-unit forces into d_out_force when deviation is due.
+    frame.stream_submission = canonical_graph && frame.stream;
+    // Intermittent tallies must not change the addresses in a collective
+    // replay or in a graph with a recorded source transpose.
+    const bool fixed = requirements.source_csr ||
+                       (multi_rank && canonical_graph &&
+                        (frame.stream_submission || !requirements.reads_halo));
+    frame.global_virial = this->vflag_global || frame.deviation || fixed;
+    frame.atomic_virial =
+        this->cvflag_atom || (!canonical_graph && frame.global_virial);
+    frame.energy = !frame.stream_submission || fixed || this->eflag_global ||
+                   this->eflag_atom;
     return frame;
   }
 
@@ -429,20 +501,22 @@ class PairModelKokkos : public HostPair, public KokkosBase {
                        Tally tally) {
     CanonicalHaloBindings<DeviceType> bindings(
         compact_graph, frame.partition, this->world, frame.row_bound,
-        !atomic && !this->domain->box_change && this->scale[1][1] == 1.);
+        !atomic && !frame.atomic_virial && !this->domain->box_change &&
+            this->scale[1][1] == 1.);
 
     DP_CanonicalStep step{};
+    auto* callbacks = frame.use_callbacks() ? &step : nullptr;
     const auto evaluate = [&] {
       if (!canonical_graph) {
         Kokkos::deep_copy(d_out_force, 0.);
         Kokkos::deep_copy(d_atom_energy, 0.);
-        if (frame.per_atom) {
+        if (frame.atomic_virial) {
           Kokkos::deep_copy(d_atom_virial, 0.);
         }
       } else if (!frame.rows) {
         // No per-node output is read on this rank. A long-range solver
         // still participates in its partition-wide evaluation.
-        if (frame.global) {
+        if (frame.global_virial) {
           Kokkos::deep_copy(d_graph_virial, 0.);
         }
         if (!multi_rank || !requirements.long_range) {
@@ -453,20 +527,20 @@ class PairModelKokkos : public HostPair, public KokkosBase {
         Kokkos::fence();
       }
       try {
-        style.evaluate_model(
-            model, frame, input, atomic ? d_atom_virial.data() : nullptr,
-            frame.direct && !frame.partitioned ? &step : nullptr);
+        style.evaluate_model(model, frame, input,
+                             atomic ? d_atom_virial.data() : nullptr,
+                             callbacks);
       } catch (deepmd_compat::deepmd_exception& e) {
         this->error->one(FLERR, e.what());
       }
     };
 
     for (;;) {
-      if (frame.direct && !frame.partitioned) {
-        prepare_step(step, frame.buffered());
+      if (callbacks) {
+        prepare_step(*callbacks, frame.stage_forces());
       }
       evaluate();
-      if (bindings.repeat()) {
+      if (frame.driving && bindings.repeat()) {
 #ifdef DEEPMD_CANONICAL_BINDING
         if (deepmd::canonical_profiling()) {
           deepmd::canonical_profile(model_device())
@@ -477,7 +551,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
         continue;
       }
       const bool complete = tally();
-      if (!frame.independent || frame.partitioned ||
+      if (!frame.independent_retry || frame.partitioned ||
           !compact_graph.overflow(complete)) {
         break;
       }
@@ -485,15 +559,15 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     }
   }
 
-  template <class Style, class Model>
-  void compute_frame(Style& style, Model& model, const ModelKokkosStep& frame) {
+  template <class Style>
+  void compute_frame(Style& style, const ModelKokkosStep& frame) {
     const auto input = style.prepare_inputs(frame);
     reserve_outputs(frame);
     // With either Newton flag set, LAMMPS clears and returns the shared
     // ghost forces once for all substyles, even for a full neighbor list.
     const bool reverse_forces =
         multi_rank && !frame.partition.fold && !this->force->newton;
-    bind_forces(reverse_forces);
+    bind_forces(reverse_forces, frame.deviation && !frame.stage_forces());
 
     double energy = 0.;
     std::vector<double> virial;
@@ -504,12 +578,14 @@ class PairModelKokkos : public HostPair, public KokkosBase {
       if (this->vflag_global || frame.deviation) {
         virial = output_virial(style);
       }
-      return this->vflag_global ||
+      return this->vflag_global || frame.deviation ||
              (this->eflag_global && compact_graph.nodes.owned);
     };
-    evaluate_device(style, model, frame, input, this->cvflag_atom, tally);
-    if (frame.buffered()) {
-      scatter_force(d_out_force.data(), d_out_force_mag.data());
+    evaluate_device(style, *this->primary, frame, input, this->cvflag_atom,
+                    tally);
+    if (frame.stage_forces()) {
+      scatter_force(force_scatter(), d_out_force.data(),
+                    d_out_force_mag.data());
     }
     if (reverse_forces) {
       ghost_fold.fold(this->comm, this->world, this, width);
@@ -533,16 +609,23 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     }
     if (frame.deviation) {
       auto& outputs = this->model_deviation;
-      store_outputs(0, virial);
+      const int columns = outputs.width();
+      ghost_fold.begin_rows(this->lmp, compact_graph.nodes, columns);
+      const auto store = [&](int model, const std::vector<double>& tensor) {
+        outputs.store_virial(model, tensor);
+        ghost_fold.store_columns(compact_graph.nodes, columns, model * width,
+                                 d_out_force.data(), d_out_force_mag.data());
+      };
+      store(0, virial);
+      const auto member = frame.ensemble_step();
       for (std::size_t i = 0; i < this->ensemble.size(); ++i) {
-        evaluate_device(style, this->ensemble[i], frame, input, false,
+        evaluate_device(style, this->ensemble[i], member, input, false,
                         [] { return false; });
-        store_outputs(i + 1, output_virial(style));
+        store(i + 1, output_virial(style));
       }
-      if (multi_rank) {
-        ghost_fold.fold(this->comm, this->world, this, outputs.rows(),
-                        outputs.width());
-      }
+      const auto local = static_cast<std::size_t>(this->atom->nlocal);
+      outputs.rows().resize(local * columns);
+      ghost_fold.collect_rows(this->lmp, this, columns, outputs.rows().data());
       outputs.write(unit, this->force_unit_cvt_factor);
     }
   }
@@ -556,41 +639,40 @@ class PairModelKokkos : public HostPair, public KokkosBase {
   Values d_atom_energy, d_out_force, d_out_force_mag, d_atom_virial;
   Kokkos::View<double[9], DeviceType> d_graph_virial;
 
-  template <class Style, class Model>
-  void prepare_graph(Style& style, Model& model, ModelKokkosStep& frame) {
-    auto* list = static_cast<NeighListKokkos<DeviceType>*>(this->list);
-    const bool short_range = frame.direct && !requirements.long_range;
-    frame.independent = short_range && !multi_rank && requirements.source_csr;
+  template <class Style>
+  void prepare_graph(Style& style, ModelKokkosStep& frame) {
+    auto& list = *static_cast<NeighListKokkos<DeviceType>*>(this->list);
     if (canonical_graph) {
-      compact_graph.nodes.prepare(list, multi_rank);
+      const bool short_range =
+          frame.stream_submission && !requirements.long_range;
+      frame.independent_retry =
+          short_range && !multi_rank && requirements.source_csr;
+      compact_graph.nodes.prepare(list);
       frame.partition =
-          halo_exchange.partition(this->lmp, compact_graph, *list, requirements,
-                                  frame.direct, frame.per_atom);
+          halo_exchange.partition(this->lmp, compact_graph, list, requirements,
+                                  frame.stream_submission, frame.atomic_virial);
       if constexpr (!Magnetic) {
-        frame.partitioned =
-            frame.independent && requirements.single_model && style.slabs &&
-            style.slabs->needed(compact_graph, *list, this->type_idx_map);
+        style.prepare_slabs(frame, list);
       }
       if (frame.partitioned) {
         this->global_atoms.require();
         frame.rows = compact_graph.nodes.total;
       } else {
+        CanonicalGraphPlan plan;
+        plan.source_csr = requirements.source_csr || frame.atomic_virial;
+        plan.pad_nodes =
+            multi_rank && !frame.partition.halo && !requirements.long_range;
+        plan.defer_fill = short_range && !frame.partition.fixed_storage &&
+                          !this->domain->box_change;
+        plan.storage = frame.partition.edge_storage(frame.independent_retry);
         frame.rows = compact_graph.materialize(
-            list, this->cutoff, this->dist_unit_cvt_factor, frame.source_csr,
-            multi_rank && !frame.partition.halo && !requirements.long_range,
-            short_range && !frame.partition.collective &&
-                !this->domain->box_change,
-            frame.partition.edge_storage(frame.independent));
+            list, this->cutoff, this->dist_unit_cvt_factor, plan);
         if (short_range && requirements.source_csr) {
-          frame.row_bound = list->d_neighbors.extent(1);
+          frame.row_bound = list.d_neighbors.extent(1);
         }
       }
 #ifdef DEEPMD_CANONICAL_BINDING
       if (compact_graph.nodes.refreshed && deepmd::canonical_profiling()) {
-        std::size_t replicas = 0;
-        if constexpr (!Magnetic) {
-          replicas = frame.partitioned ? style.slabs->replicas() : 0;
-        }
         deepmd::canonical_profile(model_device())
             << "event=geometry rank=" << this->comm->me
             << " owned=" << compact_graph.nodes.owned << " nodes=" << frame.rows
@@ -598,7 +680,7 @@ class PairModelKokkos : public HostPair, public KokkosBase {
             << " candidates=" << compact_graph.nodes.candidates.total
             << " storage=" << compact_graph.storage_count
             << " fixed=" << compact_graph.fixed_extent
-            << " replicas=" << replicas << '\n';
+            << " replicas=" << frame.replicas << '\n';
       }
 #endif
     } else if constexpr (!Magnetic) {
@@ -607,9 +689,10 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     }
     // Every rank joins the membership vote and denominator update, including
     // ranks with no owned atoms and ranks that skip local inference.
-    this->global_atoms.update(model, this->ensemble, this->atom->natoms,
-                              compact_graph.nodes.owned, this->world,
-                              multi_rank, compact_graph.nodes.refreshed);
+    this->global_atoms.update(*this->primary, this->ensemble,
+                              this->atom->natoms, compact_graph.nodes.owned,
+                              this->world, multi_rank,
+                              compact_graph.nodes.refreshed);
   }
 
   void reserve_outputs(const ModelKokkosStep& frame) {
@@ -620,116 +703,92 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     const auto local = static_cast<std::size_t>(this->atom->nlocal);
     const auto force_size = 3 * static_cast<std::size_t>(scatter_rows);
     const auto virial_size = 9 * static_cast<std::size_t>(frame.rows);
-    if (frame.energy && d_atom_energy.extent(0) < local) {
+    if ((frame.energy || frame.deviation) && d_atom_energy.extent(0) < local) {
       d_atom_energy = Values("deepmd/kk:atom_energy", local);
     }
-    if (frame.buffered() && d_out_force.extent(0) < force_size) {
+    if ((frame.stage_forces() || frame.deviation) &&
+        d_out_force.extent(0) < force_size) {
       d_out_force = Values("deepmd/kk:out_force", force_size);
       if constexpr (Magnetic) {
         d_out_force_mag = Values("dpa4spin/kk:out_force_mag", force_size);
       }
     }
-    if (frame.per_atom && d_atom_virial.extent(0) < virial_size) {
+    if (frame.atomic_virial && d_atom_virial.extent(0) < virial_size) {
       d_atom_virial = Values("deepmd/kk:atom_virial", virial_size);
     }
   }
 
  private:
-  // A buffered consumer isolates speculative results from the integrator.
-  // Both force fields are contiguous triples in model-node order.
-  void stage_vector(const DP_DeviceField& field, Values output) const {
-    const int rows = scatter_rows;
-    if (!rows) {
-      return;
-    }
-    const auto size = 3 * static_cast<std::size_t>(rows);
-    const auto target =
-        Kokkos::subview(output, Kokkos::make_pair(std::size_t{0}, size));
-    const auto copy = [&](const auto* data) {
-      using Source =
-          Kokkos::View<decltype(data), DeviceType, Kokkos::MemoryUnmanaged>;
-      Kokkos::deep_copy(compact_graph.step_space(), target, Source(data, size));
-    };
-    if (field.item_size == sizeof(float)) {
-      copy(static_cast<const float*>(field.data));
-    } else {
-      copy(static_cast<const double*>(field.data));
-    }
+  ForceScatter force_scatter() const {
+    const auto& nodes = compact_graph.nodes;
+    return {d_target.data(),
+            d_magnetic_target.data(),
+            nodes.halo_mapping() ? nodes.d_model2loc.data() : nullptr,
+            compact_graph.guarded_count(),
+            compact_graph.storage_count,
+            scatter_rows,
+            this->scale[1][1] * this->force_unit_cvt_factor,
+            this->scale[1][1] * this->precession_unit_cvt_factor};
   }
 
-  void prepare_step(DP_CanonicalStep& step, bool buffered) {
+  // A staged consumer isolates speculative results from the integrator.
+  // Both force fields are contiguous triples in model-node order.
+  template <class T>
+  void stage_vector(const T* data, Values output) const {
+    if (!scatter_rows) {
+      return;
+    }
+    const auto size = 3 * static_cast<std::size_t>(scatter_rows);
+    const auto target =
+        Kokkos::subview(output, Kokkos::make_pair(std::size_t{0}, size));
+    using Source = Kokkos::View<const T*, DeviceType, Kokkos::MemoryUnmanaged>;
+    Kokkos::deep_copy(compact_graph.step_space(), target, Source(data, size));
+  }
+
+  void prepare_step(DP_CanonicalStep& step, bool staged) {
     step.context = this;
     step.bind_stream = [](void* context, void* stream) {
       static_cast<PairModelKokkos*>(context)->compact_graph.bind_stream(stream);
     };
-    // A staged consumer captures the output addresses and row extent.
-    // A direct consumer captures the current atom mapping and target records.
-    const auto& nodes = compact_graph.nodes;
+    step.fill = nullptr;
     step_layout.clear();
-    Graph::append(step_layout, buffered);
-    if (buffered) {
+    Graph::append(step_layout, staged);
+    if (staged) {
       Graph::append(step_layout, scatter_rows);
       Graph::append(step_layout, d_out_force.data());
       if constexpr (Magnetic) {
         Graph::append(step_layout, d_out_force_mag.data());
       }
+      step.consume = [](void* context, const DP_DeviceField* fields,
+                        int count) {
+        auto* pair = static_cast<PairModelKokkos*>(context);
+        consume_force_fields<Magnetic>(
+            pair->error, fields, count,
+            [pair](const auto* force, const auto* mag) {
+              pair->stage_vector(force, pair->d_out_force);
+              if constexpr (Magnetic) {
+                pair->stage_vector(mag, pair->d_out_force_mag);
+              }
+            });
+      };
     } else {
-      Graph::append(step_layout,
-                    this->scale[1][1] * this->force_unit_cvt_factor);
-      Graph::append(step_layout,
-                    nodes.halo_mapping() ? nodes.d_model2loc.data() : nullptr);
-      Graph::append(step_layout, d_target.data());
-      Graph::append(step_layout, compact_graph.guarded_count());
-      if constexpr (Magnetic) {
-        Graph::append(step_layout, d_magnetic_target.data());
-      }
+      step_scatter = force_scatter();
+      step_scatter.append_layout(step_layout);
+      step.consume = [](void* context, const DP_DeviceField* fields,
+                        int count) {
+        auto* pair = static_cast<PairModelKokkos*>(context);
+        consume_force_fields<Magnetic>(
+            pair->error, fields, count,
+            [pair](const auto* force, const auto* mag) {
+              pair->scatter_force(pair->step_scatter, force, mag);
+            });
+      };
     }
     compact_graph.prepare_step(step, step_layout);
     if (compact_graph.deferred) {
       step.fill = [](void* context) {
         static_cast<PairModelKokkos*>(context)->compact_graph.launch_fill();
       };
-    }
-    if (buffered) {
-      step.consume = [](void* context, const DP_DeviceField* fields,
-                        int count) {
-        auto* pair = static_cast<PairModelKokkos*>(context);
-        pair->check_fields(count);
-        pair->stage_vector(fields[0], pair->d_out_force);
-        if constexpr (Magnetic) {
-          pair->stage_vector(fields[1], pair->d_out_force_mag);
-        }
-      };
-    } else {
-      step.consume = [](void* context, const DP_DeviceField* fields,
-                        int count) {
-        auto* pair = static_cast<PairModelKokkos*>(context);
-        pair->check_fields(count);
-        const auto scatter = [&](const auto* force) {
-          if constexpr (Magnetic) {
-            if (fields[1].item_size == sizeof(float)) {
-              pair->scatter_force(force,
-                                  static_cast<const float*>(fields[1].data));
-            } else {
-              pair->scatter_force(force,
-                                  static_cast<const double*>(fields[1].data));
-            }
-          } else {
-            pair->scatter_force(force, static_cast<const double*>(nullptr));
-          }
-        };
-        if (fields[0].item_size == sizeof(float)) {
-          scatter(static_cast<const float*>(fields[0].data));
-        } else {
-          scatter(static_cast<const double*>(fields[0].data));
-        }
-      };
-    }
-  }
-
-  void check_fields(int count) {
-    if (count != (Magnetic ? 2 : 1)) {
-      this->error->one(FLERR, "Unexpected number of canonical force fields");
     }
   }
 
@@ -749,49 +808,15 @@ class PairModelKokkos : public HostPair, public KokkosBase {
     return result;
   }
 
-  std::vector<double> output_rows(const Values& values) const {
-    const auto count = 3 * static_cast<std::size_t>(compact_graph.nodes.total);
-    const auto nall = this->atom->nlocal + this->atom->nghost;
-    std::vector<double> result(3 * static_cast<std::size_t>(nall), 0.);
-    if (!count) {
-      return result;
-    }
-    std::vector<double> packed;
-    if (compact_graph.nodes.halo_mapping()) {
-      packed.resize(count);
-    }
-    Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged> host(
-        packed.empty() ? result.data() : packed.data(), count);
-    const auto rows = Kokkos::make_pair(std::size_t{0}, count);
-    Kokkos::deep_copy(host, Kokkos::subview(values, rows));
-    if (!packed.empty()) {
-      const auto atoms = compact_graph.nodes.k_model2loc.view_host();
-      for (int m = 0; m < compact_graph.nodes.total; ++m) {
-        std::copy_n(packed.data() + 3 * std::size_t(m), 3,
-                    result.data() + 3 * std::size_t(atoms(m)));
-      }
-    }
-    return result;
-  }
-
-  void store_outputs(int model, const std::vector<double>& virial) {
-    const auto force = output_rows(d_out_force);
-    if constexpr (Magnetic) {
-      this->model_deviation.store(model, force, virial,
-                                  output_rows(d_out_force_mag));
-    } else {
-      this->model_deviation.store(model, force, virial);
-    }
-  }
-
   int scatter_rows = 0;
   Values d_local_energy;
+  ForceScatter step_scatter{};
   ForceTarget force_target{};
   Kokkos::View<ForceTarget, DeviceType> d_target;
   MagneticTarget magnetic_target{};
   Kokkos::View<MagneticTarget, DeviceType> d_magnetic_target;
   std::vector<std::int64_t> step_layout;
-  CompactCanonicalGhostFold<DeviceType, Buffer> ghost_fold;
+  ModelGhostFold<DeviceType> ghost_fold;
 };
 
 }  // namespace LAMMPS_NS

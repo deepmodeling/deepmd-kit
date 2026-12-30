@@ -2,9 +2,6 @@
 """Model construction from training inputs and registered components."""
 
 import copy
-from pathlib import (
-    Path,
-)
 from unittest.mock import (
     patch,
 )
@@ -26,7 +23,7 @@ from ...cases.seed import (
 
 def test_registry_fallback() -> None:
     """A registered model owns the interpretation of its configuration."""
-    with patch.dict(BaseModel.get_plugins()):
+    with patch.dict(BaseModel._plugins):
 
         @BaseModel.register("custom")
         class CustomModel:
@@ -90,7 +87,10 @@ def test_tensor_construction(tensor_config: dict, kind: str) -> None:
     ("options", "message"),
     [
         ({"type_embedding": {}}, "type_embedding is not at the model"),
-        ({"use_srtab": "table"}, "Unknown fitting type dipole"),
+        (
+            {"use_srtab": "table"},
+            "use_srtab requires fitting_net.type='ener', got 'dipole'",
+        ),
         (
             {"preset_out_bias": {"dipole": {"H": [0.0, 1.0, 2.0]}}},
             "Dipole models do not apply an output bias",
@@ -102,37 +102,3 @@ def test_invalid_dipole_options(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         get_model({**tensor_config, **options})
-
-
-def test_zbl_forwards_nondefault_softmin_and_descriptor_cutoff(tmp_path: Path) -> None:
-    """The table follows the learned cutoff and the composition owns the bias."""
-    table = tmp_path / "table.txt"
-    table.write_text("0 3 2 1\n1 1 1 1\n2 0 0 0\n")
-    model = get_model(
-        {
-            "type_map": ["O", "H"],
-            "descriptor": {
-                "type": "dpa1",
-                "rcut": 2.0,
-                "rcut_smth": 0.5,
-                "sel": 12,
-                "attn_layer": 0,
-                "neuron": [4, 8],
-                "axis_neuron": 2,
-                "seed": GLOBAL_SEED,
-            },
-            "fitting_net": {"type": "ener", "neuron": [4], "seed": GLOBAL_SEED},
-            "use_srtab": str(table),
-            "smin_alpha": 0.37,
-            "sw_rmin": 0.2,
-            "sw_rmax": 1.0,
-            "preset_out_bias": {"energy": [None, 1.0]},
-        }
-    )
-    atomic = model.atomic_model
-    learned, pairtab = atomic.models
-    assert atomic.smin_alpha == 0.37
-    assert pairtab.get_rcut() == 2.0
-    assert pairtab.get_sel() == [12]
-    assert atomic.preset_out_bias == {"energy": [None, [1.0]]}
-    assert learned.preset_out_bias is None

@@ -21,9 +21,6 @@ from deepmd.pretrained import (
 from dpa_adapt._validation import (
     validate_pooling,
 )
-from dpa_adapt.conditions import (
-    DPAConditionError,
-)
 from dpa_adapt.data.desc_cache import (
     descriptor_key,
     descriptor_path,
@@ -33,10 +30,9 @@ from dpa_adapt.data.errors import (
     DPADataError,
 )
 from dpa_adapt.data.loader import (
-    _condition_batches,
     _DataInput,
     _descriptor_conditions,
-    _get_source,
+    frame_parameters,
     load_data,
     system_inputs,
 )
@@ -61,32 +57,6 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 
 
-def frame_parameters(systems: list[dpdata.System], width: int) -> dict[str, np.ndarray]:
-    """Read a complete set of frame conditions for a fitted regressor."""
-    rows = []
-    for index, system in enumerate(systems):
-        source = _get_source(system) or f"system {index}"
-        for frames, batch in _condition_batches(system, ("fparam",)):
-            values = batch.get("fparam")
-            count = frames.stop - frames.start
-            if values is None:
-                raise DPAConditionError(
-                    f"A fit with fparam requires fparam.npy in {source} for "
-                    f"frames {frames.start}:{frames.stop}."
-                )
-            if (
-                values.ndim != 2
-                or len(values) != count
-                or (width and values.shape[1] != width)
-            ):
-                raise DPAConditionError(
-                    f"fparam.npy in {source} has shape {values.shape}, expected "
-                    f"({count}, {width or 'fparam_dim'})."
-                )
-            rows.append(values)
-    return {f"fparam_{i}": col for i, col in enumerate(np.concatenate(rows).T)}
-
-
 class DescriptorExtractor:
     """Reuse a single inference session for all systems with the same task."""
 
@@ -101,7 +71,7 @@ class DescriptorExtractor:
         self.pretrained = resolve_model_path(str(pretrained))
         self.model_branch = model_branch
         self.pooling = pooling
-        self.type_map = type_map
+        self.type_map = list(type_map) if type_map is not None else None
         self._model: DeepEval | None = None
         self._key: str | None = None
 
@@ -169,13 +139,13 @@ class DescriptorExtractor:
         return key
 
     def _cached(
-        self, system: dpdata.System, path: Path, *, materialize: bool = False
+        self, system: dpdata.System, path: Path, *, required_on_disk: bool = False
     ) -> np.ndarray:
         if path.is_file():
             try:
                 # Cross-validation reads each fold lazily. Mapping the array
                 # checks its header and extent without loading its feature rows.
-                return np.load(path, mmap_mode="r" if materialize else None)
+                return np.load(path, mmap_mode="r" if required_on_disk else None)
             except (OSError, EOFError, ValueError) as exc:
                 _LOG.warning("Cannot read descriptor cache %s: %s", path, exc)
 
@@ -183,10 +153,20 @@ class DescriptorExtractor:
         try:
             save_descriptors(path, features)
         except OSError as exc:
-            if materialize:
+            if required_on_disk:
                 raise
             _LOG.warning("Cannot save descriptor cache %s: %s", path, exc)
         return features
+
+    def ensure_cached(self, systems: list[dpdata.System]) -> list[Path]:
+        """Return readable cache paths in system order, writing missing arrays."""
+        key = self._cache_key()
+        paths = []
+        for system in systems:
+            path = descriptor_path(system, key)
+            self._cached(system, path, required_on_disk=True)
+            paths.append(path)
+        return paths
 
     def extract(
         self, systems: list[dpdata.System], *, cache: bool = True
@@ -206,18 +186,23 @@ class DescriptorExtractor:
         ]
         return features[0] if len(features) == 1 else np.concatenate(features)
 
-    def transform(
-        self,
-        systems: list[dpdata.System],
-        conditions: ConditionManager | None,
-        fparam_dim: int,
-    ) -> np.ndarray:
-        """Apply the same feature transform to prediction and committee inputs."""
-        features = self.extract(systems)
-        if conditions is None:
-            return features
-        context = conditions.transform(frame_parameters(systems, fparam_dim))
-        return np.concatenate([features, context], axis=1)
+
+def regression_features(
+    features: np.ndarray,
+    systems: list[dpdata.System],
+    fparam_dim: int,
+    conditions: ConditionManager | None = None,
+) -> np.ndarray:
+    """Append frame conditions in the same order for fitting and prediction."""
+    if not fparam_dim and conditions is None:
+        return features
+    context = frame_parameters(systems, fparam_dim)
+    if conditions is not None:
+        # A bundled manager defines its own named column order and scaling.
+        context = conditions.transform(
+            {f"fparam_{i}": col for i, col in enumerate(context.T)}
+        )
+    return np.column_stack((features, context))
 
 
 def cache_descriptors(
@@ -227,16 +212,10 @@ def cache_descriptors(
     pooling: str = "mean",
     type_map: list[str] | None = None,
 ) -> list[Path]:
-    """Materialize missing descriptors for lazy, per-fold reads."""
-    paths = []
+    """Materialize pooled features for lazy per-fold reads, then release the session."""
     reader = DescriptorExtractor(pretrained, model_branch, pooling, type_map)
     with closing(reader):
-        key = reader._cache_key()
-        for system in systems:
-            path = descriptor_path(system, key)
-            reader._cached(system, path, materialize=True)
-            paths.append(path)
-    return paths
+        return reader.ensure_cached(systems)
 
 
 def extract_descriptors(
@@ -245,6 +224,7 @@ def extract_descriptors(
     model_branch: str | None = None,
     pooling: str = "mean",
     cache: bool = True,
+    type_map: list[str] | None = None,
 ) -> np.ndarray:
     """
     Extract pooled DPA descriptors for one or more deepmd/npy systems.
@@ -263,6 +243,8 @@ def extract_descriptors(
     cache : bool
         Cache descriptors by geometry, species, conditions, checkpoint,
         branch and pooling method.
+    type_map : list[str], optional
+        Element order for systems without element names.
 
     Returns
     -------
@@ -270,5 +252,6 @@ def extract_descriptors(
         Pooled descriptor features, shape ``(n_frames_total, feat_dim)``.
         ``feat_dim`` depends on the pooling strategy.
     """
-    with closing(DescriptorExtractor(pretrained, model_branch, pooling)) as reader:
+    reader = DescriptorExtractor(pretrained, model_branch, pooling, type_map)
+    with closing(reader):
         return reader.extract(load_data(data), cache=cache)

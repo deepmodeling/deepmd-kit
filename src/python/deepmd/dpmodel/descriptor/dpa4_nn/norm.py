@@ -30,6 +30,7 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
     get_xp_precision,
+    precision_name,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -38,6 +39,39 @@ from deepmd.dpmodel.serialization import (
 from .indexing import (
     map_degree_idx,
 )
+
+
+def _channel_rms(x: Any, scale: Any, precision: str, eps: float) -> Any:
+    """Normalize the final axis and apply broadcast channel scales."""
+    xp = array_api_compat.array_namespace(x)
+    scale = xp_asarray_nodetach(xp, scale[...], device=array_api_compat.device(x))
+    dtype = x.dtype
+    x = xp.astype(x, get_xp_precision(xp, precision))
+    inv_rms = 1.0 / xp.sqrt(xp.mean(x * x, axis=-1, keepdims=True) + eps)
+    return xp.astype(x * inv_rms * scale, dtype)
+
+
+def _balance_weights(
+    degrees: np.ndarray, lmax: int, mmax: int, channels: int, dtype: Any
+) -> np.ndarray:
+    """Give every degree equal total weight across its retained coefficients."""
+    invalid = np.flatnonzero((degrees < 0) | (degrees > lmax))
+    if invalid.size:
+        index = invalid[0]
+        raise ValueError(
+            f"Degree {degrees[index]} at position {index} is outside [0, {lmax}]."
+        )
+    # The channel average is folded into each coefficient's weight.
+    scale = 1.0 / ((lmax + 1) * channels)
+    weights = (scale / (2 * np.minimum(degrees, mmax) + 1)).astype(dtype)
+    zero = np.flatnonzero(weights == 0)
+    if zero.size:
+        index = zero[0]
+        raise ValueError(
+            f"Zero balance weight at position {index} for degree {degrees[index]} "
+            f"in [0, {lmax}] with precision {weights.dtype}."
+        )
+    return weights
 
 
 class RMSNorm(NativeOP):
@@ -95,17 +129,7 @@ class RMSNorm(NativeOP):
         Array
             Normalized array with shape `(..., C)`, same dtype as input.
         """
-        xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
-        in_dtype = x.dtype
-        x = xp.astype(x, get_xp_precision(xp, self.precision))
-        inv_rms = 1.0 / xp.sqrt(xp.mean(x * x, axis=-1, keepdims=True) + self.eps)
-        scale = xp.reshape(
-            xp_asarray_nodetach(xp, self.adam_scale[...], device=device),
-            (1,) * (x.ndim - 1) + (self.channels,),
-        )
-        x = x * inv_rms * scale
-        return xp.astype(x, in_dtype)
+        return _channel_rms(x, self.adam_scale, self.precision, self.eps)
 
     def serialize(self) -> dict[str, Any]:
         return {
@@ -114,7 +138,7 @@ class RMSNorm(NativeOP):
             "config": {
                 "channels": self.channels,
                 "eps": self.eps,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+                "precision": precision_name(self.precision),
                 "trainable": self.trainable,
             },
             "@variables": {"adam_scale": to_numpy_array(self.adam_scale)},
@@ -224,18 +248,10 @@ class EquivariantRMSNorm(NativeOP):
             persistent=False,
         )
 
-        # Pre-fuse degree balancing and channel averaging into a single weight:
-        #   w_d = 1 / ((2l+1) * (lmax+1) * C)
-        # so that
-        #   mean_variance = sum(x^2 * balance_weight, axis=(1, 3))
-        # directly computes the shared RMS statistic without allocating an
-        # intermediate (N, D, F, C) buffer beyond x^2 itself.
-        weights_list = []
-        scale = 1.0 / ((self.lmax + 1) * self.channels)
-        for l in range(self.lmax + 1):
-            w = scale / (2 * l + 1)
-            weights_list.extend([w] * (2 * l + 1))
-        set_buffer(self, "balance_weight", np.asarray(weights_list, dtype=prec))
+        weights = _balance_weights(
+            expand_index, self.lmax, self.lmax, self.channels, prec
+        )
+        set_buffer(self, "balance_weight", weights)
 
     def call(self, x: Any) -> Any:
         """
@@ -286,7 +302,7 @@ class EquivariantRMSNorm(NativeOP):
                 "channels": self.channels,
                 "n_focus": self.n_focus,
                 "eps": self.eps,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+                "precision": precision_name(self.precision),
                 "trainable": self.trainable,
             },
             "@variables": {
@@ -399,21 +415,9 @@ class ReducedEquivariantRMSNorm(NativeOP):
         degree_index_m = to_numpy_array(degree_index_m).astype(np.int64, copy=False)
         set_buffer(self, "degree_index_m", degree_index_m)
 
-        # Pre-fuse degree balancing and channel averaging into a single weight:
-        #   w_d = 1 / (n_coeff_l * (lmax+1) * C)
-        # where n_coeff_l is the number of retained coefficients for degree l in
-        # the reduced layout.
-        weights = np.zeros(degree_index_m.size, dtype=prec)
-        scale = 1.0 / ((self.lmax + 1) * self.channels)
-        for l in range(self.lmax + 1):
-            n_coeff_l = 2 * min(l, self.mmax) + 1
-            w_l = scale / float(n_coeff_l)
-            weights[degree_index_m == l] = w_l
-        if np.any(weights == 0):
-            raise ValueError(
-                "ReducedEquivariantRMSNorm: balance_weight has zeros; "
-                "degree_index_m may be invalid."
-            )
+        weights = _balance_weights(
+            degree_index_m, self.lmax, self.mmax, self.channels, prec
+        )
         set_buffer(self, "balance_weight", weights)
 
         set_parameter(
@@ -497,7 +501,7 @@ class ReducedEquivariantRMSNorm(NativeOP):
                 "degree_index_m": to_numpy_array(self.degree_index_m),
                 "n_focus": self.n_focus,
                 "eps": self.eps,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+                "precision": precision_name(self.precision),
                 "trainable": self.trainable,
             },
             "@variables": {
@@ -516,19 +520,25 @@ class ReducedEquivariantRMSNorm(NativeOP):
             raise ValueError(f"Invalid class for ReducedEquivariantRMSNorm: {data_cls}")
         version = int(data.pop("@version"))
         check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
+        config = dict(data.pop("config"))
         variables = data.pop("@variables")
+        # The version-one configuration repeats the index for standalone
+        # readers. The checkpoint buffer determines the actual layout.
+        config["degree_index_m"] = variables["degree_index_m"]
         obj = cls(**config)
-        obj._load_variables(variables)
+        obj._load_affine_and_balance(variables)
         return obj
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        prec = PRECISION_DICT[self.precision.lower()]
         set_buffer(
             self,
             "degree_index_m",
             np.asarray(variables["degree_index_m"], dtype=np.int64),
         )
+        self._load_affine_and_balance(variables)
+
+    def _load_affine_and_balance(self, variables: dict[str, np.ndarray]) -> None:
+        prec = PRECISION_DICT[self.precision.lower()]
         set_buffer(
             self,
             "balance_weight",
@@ -552,10 +562,8 @@ class ScalarRMSNorm(NativeOP):
     """
     Lightweight per-focus RMSNorm for scalar branches.
 
-    This is the unified scalar norm used by SeZM:
-    - `n_focus=1` naturally degenerates to the single-stream behavior.
-    - `n_focus>1` uses independent learnable scales per focus stream.
-    Bias is intentionally omitted to keep the gate paths minimal.
+    A single scale row broadcasts across all leading dimensions. Multiple
+    rows apply independent channel scales to the penultimate focus axis.
 
     Parameters
     ----------
@@ -600,28 +608,15 @@ class ScalarRMSNorm(NativeOP):
         Parameters
         ----------
         x
-            Input array with shape (B, F, C) or (B, C) when `n_focus=1`.
+            Input with shape (..., F, C) or (..., C) for a single focus.
 
         Returns
         -------
         Array
             Normalized array with the same shape as input and same dtype.
         """
-        xp = array_api_compat.array_namespace(x)
-        device = array_api_compat.device(x)
-        in_dtype = x.dtype
-        x = xp.astype(x, get_xp_precision(xp, self.precision))
-
-        if x.ndim == 2:
-            inv_rms = 1.0 / xp.sqrt(xp.mean(x * x, axis=-1, keepdims=True) + self.eps)
-            x = x * inv_rms
-            x = x * xp_asarray_nodetach(xp, self.adam_scale[...], device=device)[0, :]
-            return xp.astype(x, in_dtype)
-
-        inv_rms = 1.0 / xp.sqrt(xp.mean(x * x, axis=-1, keepdims=True) + self.eps)
-        x = x * inv_rms
-        x = x * xp_asarray_nodetach(xp, self.adam_scale[...], device=device)[None, ...]
-        return xp.astype(x, in_dtype)
+        scale = self.adam_scale[0, :] if self.n_focus == 1 else self.adam_scale
+        return _channel_rms(x, scale, self.precision, self.eps)
 
     def serialize(self) -> dict[str, Any]:
         return {
@@ -631,7 +626,7 @@ class ScalarRMSNorm(NativeOP):
                 "channels": self.channels,
                 "n_focus": self.n_focus,
                 "eps": self.eps,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+                "precision": precision_name(self.precision),
                 "trainable": self.trainable,
             },
             "@variables": {"adam_scale": to_numpy_array(self.adam_scale)},

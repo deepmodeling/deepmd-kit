@@ -1,18 +1,23 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import tempfile
 import unittest
-from unittest.mock import (
-    MagicMock,
-    patch,
+from pathlib import (
+    Path,
 )
 
 import numpy as np
+import pytest
 
+from deepmd.config.factory import (
+    get_model,
+)
 from deepmd.data.paths import (
     DPPath,
 )
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
+)
+from deepmd.dpmodel.atomic_model.inner_potential import (
+    InnerPotentialAtomicModel,
 )
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     DPZBLLinearEnergyAtomicModel,
@@ -27,6 +32,9 @@ from deepmd.dpmodel.descriptor import (
 from deepmd.dpmodel.fitting.invar_fitting import (
     InvarFitting,
 )
+from deepmd.dpmodel.model import (
+    LinearEnergyModel,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
@@ -36,6 +44,12 @@ from ....cases.data.graphs import (
 )
 from ....cases.data.neighbor_lists import (
     TestCaseSingleFrameWithNlist,
+)
+from ....cases.models.dpa4 import (
+    nio_model_config,
+)
+from .terms import (
+    TABLE,
 )
 
 
@@ -71,134 +85,62 @@ def _energy_model(
     )
 
 
-class TestWeightCalculation(unittest.TestCase):
-    @patch("numpy.loadtxt")
-    def test_pairwise(self, mock_loadtxt) -> None:
-        file_path = "dummy_path"
-        mock_loadtxt.return_value = np.array(
-            [
-                [0.05, 1.0, 2.0, 3.0],
-                [0.1, 0.8, 1.6, 2.4],
-                [0.15, 0.5, 1.0, 1.5],
-                [0.2, 0.25, 0.4, 0.75],
-                [0.25, 0.0, 0.0, 0.0],
-            ]
+def test_switched_energies_and_reload(tmp_path: Path) -> None:
+    """A one-neighbor row switches with its distance. An empty row stays learned."""
+    path = tmp_path / "pairs.txt"
+    table = TABLE.copy()
+    table[:, 0] *= 10
+    np.savetxt(path, np.vstack([table, [0.25, 0.0, 0.0, 0.0]]))
+    type_map = ["O", "H"]
+    learned = _energy_model(type_map)
+    pair = PairTabAtomicModel(str(path), rcut=0.3, sel=2, type_map=type_map)
+    model = DPZBLLinearEnergyAtomicModel(
+        learned, pair, sw_rmin=0.1, sw_rmax=0.25, type_map=type_map
+    )
+    for invalid in ({"smin_alpha": 0.0}, {"sw_rmax": 0.1}, {"sw_rmin": np.nan}):
+        with pytest.raises(ValueError):
+            DPZBLLinearEnergyAtomicModel.deserialize({**model.serialize(), **invalid})
+    restored = DPZBLLinearEnergyAtomicModel.deserialize(model.serialize())
+    distances = np.sort(np.r_[np.linspace(0.05, 0.3, 10), 0.1, 0.25])
+    coord = np.zeros((distances.size, 2, 3))
+    coord[:, 1, 1] = distances
+    atype = np.zeros(coord.shape[:2], dtype=np.int64)
+    nlist = np.full((distances.size, 2, model.get_nsel()), -1, dtype=np.int64)
+    nlist[:, 0, 0] = 1
+    inputs = coord, atype, nlist
+    dp = learned.forward_atomic(*inputs)["energy"]
+    tab = pair.forward_atomic(coord, atype, nlist[..., : pair.get_nsel()])["energy"]
+    x = np.clip((distances - 0.1) / 0.15, 0.0, 1.0)
+    fraction = x**3 * (10 - 15 * x + 6 * x**2)
+    transition = (distances > 0.1) & (distances < 0.25)
+    assert np.all(dp[transition, 0] != 0) and np.all(tab[transition, 0] != 0)
+    expected = dp.copy()
+    expected[:, 0, 0] = fraction * dp[:, 0, 0] + (1 - fraction) * tab[:, 0, 0]
+    for candidate in (model, restored):
+        np.testing.assert_allclose(
+            candidate.forward_atomic(*inputs)["energy"],
+            expected,
+            rtol=1e-12,
+            atol=1e-12,
         )
-        extended_atype = np.array([[0, 0]])
-        nlist = np.array([[[1], [-1]]])
 
-        ds = DescrptDPA1(
-            rcut_smth=0.3,
-            rcut=0.4,
-            sel=[3],
-            ntypes=2,
-        )
-        ft = InvarFitting(
-            "energy",
-            2,
-            ds.get_dim_out(),
-            1,
-            mixed_types=ds.mixed_types(),
-        )
-
-        type_map = ["foo", "bar"]
-        zbl_model = PairTabAtomicModel(
-            tab_file=file_path, rcut=0.3, sel=2, type_map=type_map
-        )
-        dp_model = DPAtomicModel(ds, ft, type_map=type_map)
-
-        wgt_model = DPZBLLinearEnergyAtomicModel(
-            dp_model,
-            zbl_model,
-            sw_rmin=0.1,
-            sw_rmax=0.25,
-            type_map=type_map,
-        )
-        wgt_res = []
-        for dist in np.linspace(0.05, 0.3, 10):
-            extended_coord = np.array(
-                [
-                    [
-                        [0.0, 0.0, 0.0],
-                        [0.0, dist, 0.0],
-                    ],
-                ]
-            )
-
-            wgt_model.forward_atomic(extended_coord, extended_atype, nlist)
-
-            wgt_res.append(wgt_model.zbl_weight)
-        results = np.stack(wgt_res).reshape(10, 2)
-        excepted_res = np.array(
-            [
-                [1.0, 0.0],
-                [1.0, 0.0],
-                [0.9995, 0.0],
-                [0.9236, 0.0],
-                [0.6697, 0.0],
-                [0.3303, 0.0],
-                [0.0764, 0.0],
-                [0.0005, 0.0],
-                [0.0, 0.0],
-                [0.0, 0.0],
-            ],
-        )
-        np.testing.assert_allclose(results, excepted_res, rtol=0.0001, atol=0.0001)
+    with pytest.raises(ValueError, match="Pair table"):
+        restored.change_type_map(["H", "O", "C"])
+    assert restored.get_type_map() == type_map
+    restored.change_type_map(["H", "O"])
+    np.testing.assert_allclose(
+        restored.forward_atomic(coord, 1 - atype, nlist)["energy"],
+        expected,
+        rtol=1e-12,
+        atol=1e-12,
+    )
 
 
-class TestIntegration(unittest.TestCase, TestCaseSingleFrameWithNlist):
+class TestLinearWeights(unittest.TestCase, TestCaseSingleFrameWithNlist):
     def setUp(self) -> None:
         TestCaseSingleFrameWithNlist.setUp(self)
 
-    @patch("numpy.loadtxt")
-    def test_self_consistency(self, mock_loadtxt: MagicMock) -> None:
-        file_path = "dummy_path"
-        mock_loadtxt.return_value = np.array(
-            [
-                [0.005, 1.0, 2.0, 3.0],
-                [0.01, 0.8, 1.6, 2.4],
-                [0.015, 0.5, 1.0, 1.5],
-                [0.02, 0.25, 0.4, 0.75],
-            ]
-        )
-        ds = DescrptDPA1(
-            self.rcut,
-            self.rcut_smth,
-            sum(self.sel),
-            self.nt,
-        )
-        ft = InvarFitting(
-            "energy",
-            self.nt,
-            ds.get_dim_out(),
-            1,
-            mixed_types=ds.mixed_types(),
-        )
-        type_map = ["foo", "bar"]
-        dp_model = DPAtomicModel(ds, ft, type_map=type_map)
-        zbl_model = PairTabAtomicModel(
-            file_path, self.rcut, sum(self.sel), type_map=type_map
-        )
-        model = DPZBLLinearEnergyAtomicModel(
-            dp_model,
-            zbl_model,
-            sw_rmin=0.1,
-            sw_rmax=0.25,
-            type_map=type_map,
-        )
-        restored = DPZBLLinearEnergyAtomicModel.deserialize(model.serialize())
-        ret0 = model.forward_atomic(self.coord_ext, self.atype_ext, self.nlist)
-        ret1 = restored.forward_atomic(self.coord_ext, self.atype_ext, self.nlist)
-        np.testing.assert_allclose(
-            ret0["energy"],
-            ret1["energy"],
-        )
-
     def test_linear_weights(self) -> None:
-        from deepmd.dpmodel.model.dp_linear_model import (
-            LinearEnergyModel,
-        )
-
         type_map = ["foo", "bar"]
         inputs = self.coord_ext, self.atype_ext, self.nlist
         models = []
@@ -237,74 +179,126 @@ class TestIntegration(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 np.testing.assert_allclose(lower["atom_energy"], expected)
                 np.testing.assert_allclose(lower["energy"], expected.sum(axis=1))
 
-    def test_full_graph_child_cutoffs(self) -> None:
-        """Each term must see the same edges as a search at its own cutoff."""
-        type_map = ["O", "H"]
-        short = _energy_model(type_map, rcut=1.2)
-        long = _energy_model(type_map, rcut=3.5, seed=2)
-        for model in (short, long):
-            # A zero switching function alone cannot remove a normalized edge.
-            model.descriptor.se_atten.mean[..., 0] = 0.3
-        total = LinearEnergyAtomicModel([short, long], type_map=type_map, weights="sum")
-        coord = np.array([[[0.0, 0, 0], [1.0, 0, 0], [2.5, 0, 0]]])
-        atype = np.array([[0, 1, 0]])
 
-        def energy(model: DPAtomicModel | LinearEnergyAtomicModel) -> np.ndarray:
-            graph = build_neighbor_graph(coord, atype, None, model.get_rcut())
-            return model.forward_common_atomic_graph(graph, atype.ravel())["energy"]
+def test_full_graph_child_cutoffs() -> None:
+    """Each term must see the same edges as a search at its own cutoff."""
+    type_map = ["O", "H"]
+    short = _energy_model(type_map, rcut=1.2)
+    long = _energy_model(type_map, rcut=3.5, seed=2)
+    for model in (short, long):
+        # A zero switching function alone cannot remove a normalized edge.
+        model.descriptor.se_atten.mean[..., 0] = 0.3
+    total = LinearEnergyAtomicModel([short, long], type_map=type_map, weights="sum")
+    coord = np.array([[[0.0, 0, 0], [1.0, 0, 0], [2.5, 0, 0]]])
+    atype = np.array([[0, 1, 0]])
 
-        np.testing.assert_allclose(
-            energy(total), energy(short) + energy(long), rtol=1e-12, atol=1e-12
-        )
+    def energy(model: DPAtomicModel | LinearEnergyAtomicModel) -> np.ndarray:
+        graph = build_neighbor_graph(coord, atype, None, model.get_rcut())
+        return model.forward_common_atomic_graph(graph, atype.ravel())["energy"]
 
-    def test_child_statistics(self) -> None:
-        """A shared cache distinguishes pair masks and type orders."""
-        type_map = ["O", "H"]
-        parent = LinearEnergyAtomicModel(
-            [
-                _energy_model(type_map, ((0, 1),)),
-                _energy_model(type_map),
-                _energy_model(type_map, descriptor_pairs=((0, 1),)),
-                _energy_model(["H", "O"]),
-            ],
-            type_map=type_map,
-            pair_exclude_types=[(1, 1)],
-        )
-        references = [
-            _energy_model(type_map, ((0, 1), (1, 1))),
-            _energy_model(type_map, ((1, 1),)),
-            _energy_model(type_map, ((0, 1), (1, 1))),
-            _energy_model(["H", "O"], ((0, 0),)),
+    np.testing.assert_allclose(
+        energy(total), energy(short) + energy(long), rtol=1e-12, atol=1e-12
+    )
+
+
+def test_child_statistics(tmp_path: Path) -> None:
+    """A shared cache distinguishes pair masks and type orders."""
+    type_map = ["O", "H"]
+    parent = LinearEnergyAtomicModel(
+        [
+            _energy_model(type_map, ((0, 1),)),
+            _energy_model(type_map),
+            _energy_model(type_map, descriptor_pairs=((0, 1),)),
+            _energy_model(["H", "O"]),
+        ],
+        type_map=type_map,
+        pair_exclude_types=[(1, 1)],
+    )
+    references = [
+        _energy_model(type_map, ((0, 1), (1, 1))),
+        _energy_model(type_map, ((1, 1),)),
+        _energy_model(type_map, ((0, 1), (1, 1))),
+        _energy_model(["H", "O"], ((0, 0),)),
+    ]
+
+    def sample() -> list[dict]:
+        return [
+            {
+                "coord": np.array([[[0.0, 0, 0], [1.2, 0, 0], [0.0, 1.4, 0]]]),
+                "atype": np.array([[0, 1, 1]]),
+            }
         ]
 
-        def sample() -> list[dict]:
-            return [
-                {
-                    "coord": np.array([[[0.0, 0, 0], [1.2, 0, 0], [0.0, 1.4, 0]]]),
-                    "atype": np.array([[0, 1, 1]]),
-                }
-            ]
+    parent.compute_or_load_stat(
+        sample,
+        DPPath(str(tmp_path), "a"),
+        compute_or_load_out_stat=False,
+        preset_observed_type=type_map,
+    )
+    for child, ref in zip(parent.models, references, strict=True):
+        rows = sample()
+        if ref.get_type_map() != type_map:
+            rows[0]["atype"] = 1 - rows[0]["atype"]
+        ref.compute_or_load_stat(
+            lambda rows=rows: rows,
+            compute_or_load_out_stat=False,
+            preset_observed_type=type_map,
+        )
+        np.testing.assert_allclose(
+            child.descriptor.get_stat_mean_and_stddev(),
+            ref.descriptor.get_stat_mean_and_stddev(),
+        )
 
-        with tempfile.TemporaryDirectory() as directory:
-            parent.compute_or_load_stat(
-                sample,
-                DPPath(directory, "a"),
-                compute_or_load_out_stat=False,
-                preset_observed_type=type_map,
-            )
-        for child, ref in zip(parent.models, references, strict=True):
-            rows = sample()
-            if ref.get_type_map() != type_map:
-                rows[0]["atype"] = 1 - rows[0]["atype"]
-            ref.compute_or_load_stat(
-                lambda rows=rows: rows,
-                compute_or_load_out_stat=False,
-                preset_observed_type=type_map,
-            )
-            np.testing.assert_allclose(
-                child.descriptor.get_stat_mean_and_stddev(),
-                ref.descriptor.get_stat_mean_and_stddev(),
-            )
+
+def test_linear_graph_requires_compatible_neighborhoods(tmp_path: Path) -> None:
+    """A bounded component cannot truncate an analytical full-cutoff term."""
+    path = tmp_path / "pairs.txt"
+    np.savetxt(path, TABLE)
+    inputs = {"type_map": ["Ni", "O"], "rcut": 4.0, "sel": [8]}
+    full = InnerPotentialAtomicModel(**inputs)
+    compatible = LinearEnergyAtomicModel(
+        [full, InnerPotentialAtomicModel(**inputs)], type_map=["Ni", "O"], weights="sum"
+    )
+    assert compatible.uses_graph_lower()
+    assert not compatible.supports_native_spin()
+    mixed = LinearEnergyAtomicModel(
+        [full, PairTabAtomicModel(str(path), rcut=0.02, sel=8, type_map=["Ni", "O"])],
+        type_map=["Ni", "O"],
+        weights="sum",
+    )
+    with pytest.raises(ValueError, match="full neighbor list"):
+        LinearEnergyModel(atomic_model_=mixed)
+
+
+def _learned(dim: int, default: list[float] | None) -> DPAtomicModel:
+    config = nio_model_config()
+    config["fitting_net"].update(numb_fparam=dim, default_fparam=default)
+    return get_model(config).atomic_model
+
+
+def test_composition_frame_parameters() -> None:
+    """Only children consuming frame parameters constrain their common default."""
+    first = _learned(1, [1.0])
+    with pytest.raises(ValueError, match="fparam dimension"):
+        LinearEnergyAtomicModel(
+            [first, _learned(2, None)], type_map=["Ni", "O"], weights="sum"
+        )
+    for default in ([1.0], [0.0], None):
+        model = LinearEnergyAtomicModel(
+            [first, _learned(1, default)], type_map=["Ni", "O"], weights="sum"
+        )
+        shared = default == [1.0]
+        assert model.has_default_fparam() is shared
+        assert model.get_default_fparam() == ([1.0] if shared else None)
+
+
+def test_incompatible_intensive_terms(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linear combinations require consistent intensive or extensive outputs."""
+    first = InnerPotentialAtomicModel(type_map=["Ni", "O"], rcut=4.0)
+    second = InnerPotentialAtomicModel(type_map=["Ni", "O"], rcut=4.0)
+    monkeypatch.setattr(second, "get_intensive", lambda: True)
+    with pytest.raises(ValueError, match="intensive and extensive"):
+        LinearEnergyAtomicModel([first, second], type_map=["Ni", "O"], weights="sum")
 
 
 class TestChangeTypeMap(unittest.TestCase):
@@ -319,6 +313,23 @@ class TestChangeTypeMap(unittest.TestCase):
                 type_map=["foo", "bar"],
                 weights="sum",
             )
+
+    def test_rejected_element_keeps_every_child_in_order(self) -> None:
+        types = ["Ni", "O"]
+        model = LinearEnergyModel(
+            models=[
+                InnerPotentialAtomicModel(type_map=types, rcut=r) for r in (6.0, 4.0)
+            ],
+            type_map=types,
+            weights="sum",
+        )
+        x = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+        atype = np.array([[0, 0]])
+        before = model(x, atype)["energy"]
+        with self.assertRaisesRegex(ValueError, "cutoff"):
+            model.change_type_map(["O", "Ni", "Cs"])
+        self.assertEqual(model.get_type_map(), types)
+        np.testing.assert_array_equal(model(x, atype)["energy"], before)
 
     def test_rebuilds_submodel_type_mappings(self) -> None:
         """Runtime type IDs must follow the submodels after a map change."""

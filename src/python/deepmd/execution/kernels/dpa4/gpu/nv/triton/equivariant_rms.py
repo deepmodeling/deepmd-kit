@@ -21,13 +21,13 @@ from torch.library import (
     wrap_triton,
 )
 
-try:
+from . import (
+    TRITON_AVAILABLE,
+)
+
+if TRITON_AVAILABLE:
     import triton
     import triton.language as tl
-except ImportError:
-    triton = None
-
-if triton is not None:
 
     @triton.jit
     def _center(x: tl.tensor, scalar: tl.tensor, channels: tl.constexpr) -> tl.tensor:

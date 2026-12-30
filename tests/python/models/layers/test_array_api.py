@@ -4,9 +4,6 @@
 import numpy as np
 import pytest
 import torch
-from packaging.version import (
-    Version,
-)
 from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
@@ -25,10 +22,6 @@ def test_hint_dynamic_size_eager(size: int) -> None:
 
 
 @pytest.mark.parametrize("operation", ["nonzero", "repeat"])
-@pytest.mark.skipif(
-    Version(torch.__version__.split("+")[0]) < Version("2.6"),
-    reason="Compact graph export requires torch >= 2.6",
-)
 def test_hint_dynamic_size_symbolic(operation: str) -> None:
     def fn(repeats):
         if operation == "nonzero":

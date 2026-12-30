@@ -27,8 +27,7 @@
 using namespace LAMMPS_NS;
 
 namespace {
-// Sum over the model nodes of their nine-component virial, the components in
-// one pass, as an array reduction of Kokkos.
+// Sum all nine virial components over owned and ghost model nodes in one pass.
 template <class DeviceType>
 struct NodeVirialSum {
   using execution_space = typename DeviceType::execution_space;
@@ -55,11 +54,24 @@ struct NodeVirialSum {
 }  // namespace
 
 template <class DeviceType>
+double PairDeepMDKokkos<DeviceType>::memory_usage() {
+  return Base::memory_usage() +
+         (slabs ? slabs->memory_usage() : std::size_t{0}) +
+         compact_view_bytes(d_coord_model) + compact_view_bytes(d_model_type) +
+         compact_view_bytes(d_edge_offset) + compact_view_bytes(d_edge_index) +
+         compact_view_bytes(d_edge_vec) + compact_view_bytes(d_edge_vec_float);
+}
+
+template <class DeviceType>
 void PairDeepMDKokkos<DeviceType>::retire_models() {
   Base::retire_models();
   slabs.reset();
+  d_coord_model = {};
+  d_model_type = {};
+  d_edge_offset = {};
   // A same-size explicit graph can require a different edge precision.
   edge_capacity = 0;
+  edge_vec_fp32 = false;
   d_edge_index = {};
   d_edge_vec_float = {};
   d_edge_vec = {};
@@ -81,13 +93,6 @@ template <class DeviceType>
 void PairDeepMDKokkos<DeviceType>::init_style() {
   PairDeepMD::init_style();
 
-  if (!this->primary->supports_device_edge_inference()) {
-    this->error->all(
-        FLERR,
-        "Pair style deepmd/kk requires a full-neighborhood .pt2 model "
-        "exported for the GPU. Use pair style deepmd for CPU models "
-        "or bounded neighborhoods.");
-  }
   // A local edge graph folds ghost neighbours onto their local owner through
   // the atom map; without it the fold returns -1 and corrupts the graph.
   if (this->atom->map_style == Atom::MAP_NONE) {
@@ -96,53 +101,41 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
         "pair style deepmd/kk needs an atom map; add 'atom_modify map "
         "yes' to the input.");
   }
-  this->requirements = {};
-  this->requirements.single_model = this->ensemble.empty();
-  this->requirements.long_range = this->long_range;
-  if (this->canonical_graph) {
-    this->requirements.include(*this->primary);
-  }
-  // The further models of an ensemble evaluate the graph of the first one,
-  // so they take its cutoff, its input schema and its long-range module; the
-  // graph carries the source CSR, and the halo exchange is planned, when any
-  // of them reads it.
-  for (auto& model : this->ensemble) {
-    if (model.cutoff() != this->primary->cutoff() ||
-        !model.supports_device_edge_inference() ||
-        model.uses_fp32_edge_vectors() != edge_vec_fp32 ||
-        model.uses_canonical_graph_inference() != this->canonical_graph ||
-        model.has_long_range() != this->primary->has_long_range()) {
+  this->init_graph([&](const deepmd_compat::DeepPot& model, std::size_t index) {
+    if (!model.supports_device_edge_inference()) {
       this->error->all(
           FLERR,
-          "Pair style deepmd/kk requires full-neighborhood GPU models "
-          "with the same cutoff, input schema and long-range module "
-          "for every member of an ensemble.");
+          "Model {} does not support deepmd/kk. Use a full-neighborhood "
+          ".pt2 model exported for the GPU or use pair_style deepmd.",
+          index);
     }
-    if (this->canonical_graph) {
-      this->requirements.include(model);
+    if (model.uses_canonical_graph_inference() != this->canonical_graph) {
+      this->error->all(FLERR, "Model {} uses a different graph format.", index);
     }
-  }
-  // PairDeepMD::init_style() has confined a model with a long-range module to
-  // a system periodic in every dimension or in none. The device edge path
-  // passes such a module no cell, so a periodic system reaches it through the
-  // compact canonical lower alone.
+    if (model.uses_fp32_edge_vectors() != edge_vec_fp32) {
+      this->error->all(
+          FLERR, "Model {} uses a different edge-vector precision.", index);
+    }
+    if (model.has_long_range() != this->primary->has_long_range()) {
+      this->error->all(
+          FLERR, "Model {} differs from model 1 in long-range support.", index);
+    }
+  });
+  // The explicit edge interface has no cell input.
   if (this->long_range && !this->canonical_graph &&
       !this->domain->nonperiodic) {
     this->error->all(
         FLERR,
-        "pair style deepmd/kk evaluates a periodic system with a "
-        "long-range module only through the compact canonical lower. "
-        "Use pair_style deepmd for this model.");
+        "Periodic long-range models require a compact canonical graph with "
+        "deepmd/kk. Use pair_style deepmd for this model.");
   }
-  this->init_graph();
 }
 
 template <class DeviceType>
 int PairDeepMDKokkos<DeviceType>::build_edges_device() {
   const int nlocal = this->atom->nlocal;
   const int nall = this->atom->nlocal + this->atom->nghost;
-  this->compact_graph.nodes.refresh(this->multi_rank &&
-                                    this->global_atoms.needs_membership());
+  this->compact_graph.nodes.refresh(this->global_atoms.needs_membership());
   const int nnode_model = this->compact_graph.nodes.total;
 
   // === Neighbor list and atom views on the device ===
@@ -202,13 +195,9 @@ int PairDeepMDKokkos<DeviceType>::build_edges_device() {
         const int jnum = d_numneigh(i);
         int c = 0;
         for (int jj = 0; jj < jnum; ++jj) {
-          int j = d_neighbors(i, jj);
-          j &= NEIGHMASK;
-          if (candidate_to_model(j) < 0) {
-            continue;
-          }
-          const double dx = x(j, 0) - xi, dy = x(j, 1) - yi, dz = x(j, 2) - zi;
-          if (dx * dx + dy * dy + dz * dz < cutsq) {
+          ModelNeighborBond bond{};
+          if (bond.select(d_neighbors(i, jj), candidate_to_model, x, xi, yi, zi,
+                          cutsq)) {
             ++c;
           }
         }
@@ -285,27 +274,23 @@ int PairDeepMDKokkos<DeviceType>::build_edges_device() {
         const int jnum = d_numneigh(i);
         std::int64_t e = edge_offset(i);
         for (int jj = 0; jj < jnum; ++jj) {
-          int j = d_neighbors(i, jj);
-          j &= NEIGHMASK;
-          const int mj = candidate_to_model(j);
-          if (mj < 0) {
+          ModelNeighborBond bond{};
+          if (!bond.select(d_neighbors(i, jj), candidate_to_model, x, xi, yi,
+                           zi, cutsq)) {
             continue;
           }
-          const double dx = x(j, 0) - xi, dy = x(j, 1) - yi, dz = x(j, 2) - zi;
-          if (dx * dx + dy * dy + dz * dz < cutsq) {
-            edge_index(e) = mj;            // src (model node)
-            edge_index(nedge_l + e) = mi;  // dst (model node)
-            if (write_fp32_edge) {
-              edge_vec_float(3 * e + 0) = static_cast<float>(dx * inv_dist);
-              edge_vec_float(3 * e + 1) = static_cast<float>(dy * inv_dist);
-              edge_vec_float(3 * e + 2) = static_cast<float>(dz * inv_dist);
-            } else {
-              edge_vec(3 * e + 0) = dx * inv_dist;
-              edge_vec(3 * e + 1) = dy * inv_dist;
-              edge_vec(3 * e + 2) = dz * inv_dist;
-            }
-            ++e;
+          edge_index(e) = bond.source;
+          edge_index(nedge_l + e) = mi;
+          if (write_fp32_edge) {
+            edge_vec_float(3 * e + 0) = static_cast<float>(bond.dx * inv_dist);
+            edge_vec_float(3 * e + 1) = static_cast<float>(bond.dy * inv_dist);
+            edge_vec_float(3 * e + 2) = static_cast<float>(bond.dz * inv_dist);
+          } else {
+            edge_vec(3 * e + 0) = bond.dx * inv_dist;
+            edge_vec(3 * e + 1) = bond.dy * inv_dist;
+            edge_vec(3 * e + 2) = bond.dz * inv_dist;
           }
+          ++e;
         }
       });
   return nedge;
@@ -315,15 +300,10 @@ template <class DeviceType>
 const double* PairDeepMDKokkos<DeviceType>::model_node_positions() {
   this->atomKK->sync(this->execution_space, X_MASK);
   auto x = this->atomKK->k_x.template view<DeviceType>();
-  // A long-range module reads the positions relative to the origin of the
-  // box, as the plain pair style passes them, since its per-atom virial in a
-  // periodic cell depends on the origin; other models read them only through
-  // quantities that do not. Without virtual atoms the model nodes are the
-  // leading atoms, whose coordinates are already those positions in the
-  // length unit of the model at a conversion factor of one.
-  const double x0 = this->long_range ? this->domain->boxlo[0] : 0.0;
-  const double y0 = this->long_range ? this->domain->boxlo[1] : 0.0;
-  const double z0 = this->long_range ? this->domain->boxlo[2] : 0.0;
+  // Long-range per-atom virials use coordinates relative to the box origin.
+  const double x0 = this->domain->boxlo[0];
+  const double y0 = this->domain->boxlo[1];
+  const double z0 = this->domain->boxlo[2];
   // The model borrows only contiguous double-precision Cartesian triples.
   if constexpr (std::is_same_v<typename decltype(x)::value_type, double>) {
     if (x.stride(0) == 3 && x.stride(1) == 1 &&
@@ -356,7 +336,23 @@ const double* PairDeepMDKokkos<DeviceType>::model_node_positions() {
 
 template <class DeviceType>
 void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
-  this->compute_device(*this, *this->primary, eflag, vflag);
+  this->compute_device(*this, eflag, vflag);
+}
+
+template <class DeviceType>
+void PairDeepMDKokkos<DeviceType>::prepare_slabs(
+    ModelKokkosStep& frame, const NeighListKokkos<DeviceType>& list) {
+  if (!frame.independent_retry || !this->requirements.single_model || !slabs) {
+    return;
+  }
+  frame.partitioned =
+      slabs->prepare_plan(this->compact_graph, list, this->type_idx_map);
+#ifdef DEEPMD_CANONICAL_BINDING
+  if (frame.partitioned && this->compact_graph.nodes.refreshed &&
+      deepmd::canonical_profiling()) {
+    frame.replicas = slabs->replicas();
+  }
+#endif
 }
 
 template <class DeviceType>
@@ -364,7 +360,7 @@ typename PairDeepMDKokkos<DeviceType>::Inputs
 PairDeepMDKokkos<DeviceType>::prepare_inputs(const ModelKokkosStep& frame) {
   Inputs input;
   auto& graph = this->compact_graph;
-  input.atomic = this->step_parameters();
+  input.parameters = this->step_parameters();
   if (this->canonical_graph) {
     if (this->long_range && (frame.rows || this->multi_rank)) {
       input.positions = model_node_positions();
@@ -377,15 +373,14 @@ PairDeepMDKokkos<DeviceType>::prepare_inputs(const ModelKokkosStep& frame) {
   // Ghost-only ranks relay model rows. Empty ranks join the graph-size
   // check before any rank enters the first feature exchange.
   if (this->multi_rank) {
-    input.comm.emplace(graph.nodes.has_null_types
-                           ? this->halo_exchange.projected_neighbors(
-                                 *this->comm, graph, &this->world)
-                           : this->make_comm_nlist());
+    input.comm.emplace(
+        this->halo_exchange.explicit_neighbors(this->lmp, graph, &this->world));
   }
   if (this->long_range && (graph.nodes.owned || input.comm)) {
     input.positions = model_node_positions();
   }
-  if (graph.nodes.has_null_types && !input.atomic.empty()) {
+  auto& atomic = input.parameters.atomic;
+  if (graph.nodes.has_null_types && !atomic.empty()) {
     // Compaction preserves owner order, so the retained rows can move
     // toward the beginning of the same parameter array.
     const auto model2loc = graph.nodes.k_model2loc.view_host();
@@ -393,11 +388,10 @@ PairDeepMDKokkos<DeviceType>::prepare_inputs(const ModelKokkosStep& frame) {
     for (int m = 0; m < graph.nodes.owned; ++m) {
       const int i = model2loc(m);
       if (i != m) {
-        std::copy_n(input.atomic.begin() + i * dim, dim,
-                    input.atomic.begin() + m * dim);
+        std::copy_n(atomic.begin() + i * dim, dim, atomic.begin() + m * dim);
       }
     }
-    input.atomic.resize(graph.nodes.owned * dim);
+    atomic.resize(graph.nodes.owned * dim);
   }
   return input;
 }
@@ -414,8 +408,8 @@ void PairDeepMDKokkos<DeviceType>::evaluate_model(
     auto* list = static_cast<NeighListKokkos<DeviceType>*>(this->list);
     slabs->evaluate(graph, *list, this->cutoff, this->dist_unit_cvt_factor,
                     model, frame.stream, this->d_out_force, this->d_atom_energy,
-                    this->d_graph_virial, this->d_atom_virial, frame.global,
-                    frame.per_atom);
+                    this->d_graph_virial, this->d_atom_virial,
+                    frame.global_virial, frame.atomic_virial);
     return;
   }
   if (this->canonical_graph) {
@@ -430,21 +424,23 @@ void PairDeepMDKokkos<DeviceType>::evaluate_model(
     model.compute_canonical_graph_gpu(
         frame.energy ? this->d_atom_energy.data() : nullptr,
         step ? nullptr : this->d_out_force.data(),
-        frame.global ? this->d_graph_virial.data() : nullptr, atomic_virial,
-        graph.d_model_type.data(), graph.d_source.data(), DP_CANONICAL_INDEX32,
-        graph.d_edge_vec.data(), graph.d_destination_row_ptr.data(),
-        source_row_ptr, source_order, input.positions, world, halo, cell,
-        graph.nodes.owned, frame.rows, graph.storage_count, frame.stream, step);
+        frame.global_virial ? this->d_graph_virial.data() : nullptr,
+        atomic_virial, graph.d_model_type.data(), graph.d_source.data(),
+        DP_CANONICAL_INDEX32, graph.d_edge_vec.data(),
+        graph.d_destination_row_ptr.data(), source_row_ptr, source_order,
+        input.positions, world, halo, cell, graph.nodes.owned, frame.rows,
+        graph.storage_count, frame.stream, step);
     return;
   }
   if (graph.nodes.owned || input.comm) {
     const auto evaluate = [&](const auto* edges) {
       model.compute_edges_gpu(
           this->d_atom_energy.data(), this->d_out_force.data(),
-          frame.per_atom ? this->d_atom_virial.data() : nullptr,
+          frame.atomic_virial ? this->d_atom_virial.data() : nullptr,
           input.positions, d_model_type.data(), d_edge_index.data(), edges,
-          graph.nodes.owned, frame.edges, this->fparam, input.atomic,
-          graph.nodes.total, input.comm ? &*input.comm : nullptr);
+          graph.nodes.owned, frame.edges, input.parameters.frame,
+          input.parameters.atomic, graph.nodes.total,
+          input.comm ? &*input.comm : nullptr);
     };
     if (edge_vec_fp32) {
       evaluate(d_edge_vec_float.data());
@@ -456,8 +452,6 @@ void PairDeepMDKokkos<DeviceType>::evaluate_model(
 
 template <class DeviceType>
 void PairDeepMDKokkos<DeviceType>::reduce_node_virial() {
-  // Explicit edge inputs return per-node contributions over both the
-  // local and extended ghost rows of this rank.
   Kokkos::parallel_reduce(
       "deepmd/kk:vsum",
       Kokkos::RangePolicy<DeviceType>(this->compact_graph.step_space(), 0,

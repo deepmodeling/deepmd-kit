@@ -5,17 +5,22 @@ description: Check energy, forces and stress, label trajectories or run dynamics
 
 # Check a potential in a simulation client
 
-Use ASE for single structures, relaxation and dynamics, dpdata to label
-a trajectory, or NVALCHEMI to evolve a batch of systems. Use i-PI for
-socket-based dynamics or embed a model in a native or Node.js application.
+Choose a client for the water example. All six use the same CPU
+`model.pt2`. Only the first three need the reference predictions below.
+
+| Client and task                         | Additional files in `water/`                     | Guide                     |
+| --------------------------------------- | ------------------------------------------------ | ------------------------- |
+| ASE single points, relaxation, dynamics | `deployment/lammps/water.lmp`, `water-check.npz` | `references/ase.md`       |
+| dpdata trajectory labeling              | `datasets/water/tiny/`, `water-check.npz`        | `references/dpdata.md`    |
+| NVALCHEMI batched simulations           | `water-check.npz`                                | `references/nvalchemi.md` |
+| i-PI socket-based dynamics              | `deployment/ipi/`                                | `references/ipi.md`       |
+| C and C++ applications                  | `deployment/native/`                             | `references/sdk.md`       |
+| Node.js applications                    | `deployment/native/predict.cjs`                  | `references/nodejs.md`    |
+
+To open a guide, pass its path to `dp skills read`. For ASE run
 
 ```sh
 dp skills read deepmd-simulation references/ase.md
-dp skills read deepmd-simulation references/dpdata.md
-dp skills read deepmd-simulation references/nvalchemi.md
-dp skills read deepmd-simulation references/ipi.md
-dp skills read deepmd-simulation references/sdk.md
-dp skills read deepmd-simulation references/nodejs.md
 ```
 
 For LAMMPS, MPI and Kokkos, use `dp skills read lammps-deepmd`.
@@ -24,9 +29,11 @@ and `dp skills read deepmd-freeze`.
 
 ## Start with a known structure
 
-Use the `water` directory from `dp skills read deepmd-train`. To start
-from scratch, run these commands in a fresh directory. In the printed
-guide, follow “Train and resume” and “Export and check the first frame”.
+Start in `water/` with the matching CPU export `model.pt2`. If you have
+only the checkpoint, follow “Export and check the first frame” in
+`quickstart/README.md` with `DEVICE=cpu`. From scratch, use a fresh
+directory and follow “Train the potential”, “Check the checkpoint”
+and “Export and check the first frame” in the printed guide.
 
 ```sh
 dp skills example water
@@ -34,11 +41,14 @@ cd water
 cat quickstart/README.md
 ```
 
-Run the client examples from `water/` with the CPU export `model.pt2`.
 The C, C++ and Node.js examples use one water molecule. The other
-clients use the 192-atom periodic cell. For ASE, dpdata and NVALCHEMI,
-save the checkpoint predictions for both frames in a fresh file.
-Reuse that file across these three clients.
+clients use the 192-atom periodic cell.
+
+## Prepare water-check.npz for ASE, dpdata and NVALCHEMI
+
+Run in `water/` with `model.ckpt-2.pt` and `datasets/water/tiny/` from
+the same training run. Save both frames and the checkpoint predictions
+in a fresh file. Reuse it across these three clients.
 
 ```sh
 export DEVICE=cpu

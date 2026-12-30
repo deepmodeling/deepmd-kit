@@ -13,11 +13,26 @@ import torch
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dpa4c.graph_compress import (
+from deepmd.execution.kernels.dispatch import (
+    backend_device_type,
+)
+from deepmd.execution.kernels.dpa4c.canonical import (
+    dpa4c_canonical_compress_energy_force,
+    op_available,
+)
+from deepmd.execution.kernels.dpa4c.tables import (
     build_compression_artifacts,
-    dpa4c_graph_compress_energy_force,
+)
+from deepmd.execution.neighbor.canonical_graph import (
+    canonical_graph_from_pairs,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
 )
 
+from .....cases.models.dpa4c import (
+    activate_blocks,
+)
 from .canonical import (
     _check_canonical_against_reference,
     _energy_derivatives,
@@ -31,15 +46,32 @@ from .support import (
     _build_descriptor,
     _build_graph,
     _canonical_cluster,
+    _cotangent,
     _descriptor_backward,
     _device_filling_nodes,
     _energy_fitting,
     _fused_arguments,
+    _graph_slots,
+    _moments,
     _restrict_scalar_rank,
-    _with_spin,
 )
 
-pytestmark = _GPU
+_CANONICAL = pytest.mark.skipif(
+    not is_nvidia(backend_device_type()) or not op_available(),
+    reason="Requires the CUDA canonical DPA4C operator",
+)
+
+
+def _compact_arguments(arguments: tuple, index_dtype: torch.dtype) -> tuple:
+    """Remove generic ordering and masking fields for destination-sorted edges."""
+    slots = _graph_slots()
+    return (
+        arguments[slots["edge_index"]][0].to(index_dtype),
+        arguments[slots["destination_row_ptr"]],
+        arguments[slots["atype"]],
+        *arguments[slots["table"] : slots["canonical"]],
+        *arguments[slots["lmax"] :],
+    )
 
 
 @pytest.mark.parametrize(
@@ -53,6 +85,7 @@ pytestmark = _GPU
         (128, torch.int64, False, "exchange"),
     ],
 )
+@_GPU
 def test_compact_canonical_parity(
     channels: int,
     index_dtype: torch.dtype,
@@ -63,21 +96,13 @@ def test_compact_canonical_parity(
         channels, spin_mode=spin_mode, **(_CLAMP if clamped else {})
     )
     graph, atype = _build_graph(descriptor, canonical=True)
-    arguments = _arguments(descriptor, graph, atype)
-    if spin_mode is not None:
-        moment = torch.randn(atype.shape[0], 3, device="cuda")
-        arguments = _with_spin(arguments, moment)
+    spin = _moments(len(atype), atype.device, seed=13) if spin_mode else None
+    arguments = _arguments(descriptor, graph, atype, spin=spin)
     generic_output, generic_state = torch.ops.deepmd.dpa4c_graph_compress(
         graph.edge_vec,
         *arguments,
     )
-    canonical_arguments = (
-        graph.edge_index[0].to(index_dtype),
-        graph.destination_row_ptr,
-        atype,
-        *arguments[5:21],
-        *arguments[22:],
-    )
+    canonical_arguments = _compact_arguments(arguments, index_dtype)
     compact_output, compact_state = torch.ops.deepmd.dpa4c_canonical_compress(
         graph.edge_vec,
         *canonical_arguments,
@@ -85,7 +110,7 @@ def test_compact_canonical_parity(
     torch.testing.assert_close(compact_output, generic_output)
     torch.testing.assert_close(compact_state, generic_state)
 
-    cotangent = torch.randn_like(generic_output)
+    cotangent = _cotangent(generic_output)
     generic_gradient = _descriptor_backward(
         cotangent,
         generic_state,
@@ -107,22 +132,17 @@ def test_compact_canonical_parity(
 
 
 @pytest.mark.parametrize("channels", [8, 128])
+@_GPU
 def test_compact_inplace_backward_reuses_state(channels: int) -> None:
     descriptor = _build_descriptor(channels)
     graph, atype = _build_graph(descriptor, canonical=True, node_count=23)
     arguments = _arguments(descriptor, graph, atype)
-    canonical_arguments = (
-        graph.edge_index[0].to(torch.uint32),
-        graph.destination_row_ptr,
-        atype,
-        *arguments[5:21],
-        *arguments[22:],
-    )
+    canonical_arguments = _compact_arguments(arguments, torch.uint32)
     output, state = torch.ops.deepmd.dpa4c_canonical_compress(
         graph.edge_vec,
         *canonical_arguments,
     )
-    cotangent = torch.randn_like(output)
+    cotangent = _cotangent(output)
     reference = torch.ops.deepmd.dpa4c_canonical_compress_backward(
         cotangent,
         state,
@@ -144,6 +164,7 @@ def test_compact_inplace_backward_reuses_state(channels: int) -> None:
     ("channels", "fitting_width", "fitting_depth"),
     [(8, 32, 1), (8, 64, 2), (128, 256, 3)],
 )
+@_GPU
 def test_fused_energy_force_parity(
     channels: int,
     fitting_width: int,
@@ -160,16 +181,10 @@ def test_fused_energy_force_parity(
         device="cuda",
     )
     ownership = torch.ones(atype.shape[0], dtype=torch.bool, device="cuda")
-    fused = dpa4c_graph_compress_energy_force(
-        descriptor,
-        fitting,
-        graph,
-        atype,
-        ownership,
-        fitting.bias_atom_e[:, 0],
-        atype.shape[0],
-        True,
+    fused = descriptor.fused_energy_force_graph(
+        fitting, graph, atype, ownership, lambda: fitting.bias_atom_e[:, 0], True
     )
+    assert fused is not None
 
     edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
     arguments = _arguments(descriptor, graph, atype, artifacts)
@@ -200,6 +215,7 @@ def test_fused_energy_force_parity(
         (128, 3, 4, True, "coscheduled", 6),
     ],
 )
+@_GPU
 def test_compact_canonical_tiling_is_equivalent(
     channels: int,
     lmax: int,
@@ -224,10 +240,6 @@ def test_compact_canonical_tiling_is_equivalent(
             (12 * multiprocessors, 24 * multiprocessors),
         ),
     }[system]
-    from deepmd.execution.kernels.dpa4c.canonical import (
-        dpa4c_canonical_compress_energy_force,
-    )
-
     descriptor = _build_descriptor(
         channels, lmax, radial_modes, type_map=_WIDE_TYPE_MAP[:type_count]
     )
@@ -262,6 +274,7 @@ def test_compact_canonical_tiling_is_equivalent(
 
 
 @pytest.mark.parametrize(("bridged", "frames", "halo"), [(False, 1, 0), (True, 2, 3)])
+@_GPU
 def test_fused_canonical_cpu_reference_matches_the_kernel(
     bridged: bool,
     frames: int,
@@ -303,6 +316,7 @@ def test_fused_canonical_cpu_reference_matches_the_kernel(
         (128, 3, 4, True, "exchange"),
     ],
 )
+@_GPU
 def test_single_type_canonical_matches_the_reference(
     channels: int,
     lmax: int,
@@ -322,6 +336,7 @@ def test_single_type_canonical_matches_the_reference(
 @pytest.mark.parametrize(
     ("single_type", "placeholders"), [(True, False), (False, True)]
 )
+@_GPU
 def test_canonical_halo_nodes_match_the_reference(
     single_type: bool,
     placeholders: bool,
@@ -358,10 +373,7 @@ def _force_case(
     _, graph, atype = _canonical_cluster(descriptor, frames=frames)
     moments = None
     if spin:
-        generator = torch.Generator(device="cuda").manual_seed(13)
-        moments = torch.randn(
-            atype.shape[0], 3, dtype=torch.float32, device="cuda", generator=generator
-        )
+        moments = _moments(len(atype), atype.device, seed=13)
     return descriptor, _energy_fitting(descriptor), graph, atype, moments
 
 
@@ -384,6 +396,7 @@ def _assert_broken_frames(
 
 
 @pytest.mark.parametrize(("frames", "spin"), [(1, False), (2, True)])
+@_GPU
 def test_non_finite_energy_marks_the_forces_of_its_frame(
     frames: int, spin: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -401,6 +414,7 @@ def test_non_finite_energy_marks_the_forces_of_its_frame(
         _assert_broken_frames(operator(*inputs), broken, graph.n_node, spin)
 
 
+@_GPU
 def test_an_incomplete_source_csr_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     """A source CSR is complete or two-entry placeholders, and nothing else.
 
@@ -422,6 +436,7 @@ def test_an_incomplete_source_csr_is_refused(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.parametrize("spin", [False, True])
+@_GPU
 def test_an_empty_graph_has_no_energy(
     spin: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -473,6 +488,7 @@ def test_an_empty_graph_has_no_energy(
 
 
 @pytest.mark.parametrize(("frames", "spin"), [(2, False), (1, True), (2, True)])
+@_GPU
 def test_out_of_range_forces_mark_their_frame(
     frames: int, spin: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -572,3 +588,111 @@ def test_out_of_range_forces_mark_their_frame(
     assert broken.any()
     _assert_broken_frames(expected, broken, graph.n_node, spin)
     _assert_broken_frames(evaluate(arguments, scale), broken, graph.n_node, spin)
+
+
+@_CANONICAL
+@pytest.mark.parametrize("physical_edges", [0, 1, 2], ids=["E0", "E1", "E2"])
+def test_gpu_n1_storage2_boundary(physical_edges: int) -> None:
+    """Two edge slots may hold a source permutation or two unused zeros."""
+    descriptor = _build_descriptor(32, n_blocks=2 if physical_edges == 2 else 1)
+    if descriptor.n_blocks > 1:
+        activate_blocks(descriptor, seed=97)
+    descriptor._set_compression(build_compression_artifacts(descriptor))
+    fitting = _energy_fitting(descriptor)
+    vectors = {
+        0: [],
+        1: [[1.0, 0.0, 0.0]],
+        2: [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
+    }[physical_edges]
+    center = torch.zeros(physical_edges, dtype=torch.int64, device="cuda")
+    source = torch.zeros(physical_edges, dtype=torch.int64, device="cuda")
+    vec = torch.tensor(vectors, dtype=torch.float32, device="cuda").reshape(
+        physical_edges, 3
+    )
+    atype = torch.zeros(1, dtype=torch.int64, device="cuda")
+
+    results = []
+    for with_source_csr in (True, False):
+        graph = canonical_graph_from_pairs(
+            center,
+            source,
+            vec,
+            torch.ones(1, dtype=torch.int64, device="cuda"),
+            1,
+            with_source_csr=with_source_csr,
+        )
+        energy, _, force, virial, atomic, _, _ = dpa4c_canonical_compress_energy_force(
+            descriptor, fitting, graph, atype, fitting.bias_atom_e[:, 0]
+        )
+        if with_source_csr:
+            torch.testing.assert_close(atomic.double(), virial, atol=1e-6, rtol=1e-5)
+            if physical_edges:
+                assert torch.count_nonzero(virial) > 0
+        else:
+            assert torch.count_nonzero(atomic) == 0
+        results.append((energy, force, virial))
+
+    full, lean = results
+    for actual, expected in zip(lean, full, strict=True):
+        torch.testing.assert_close(actual, expected)
+
+
+@_CANONICAL
+@pytest.mark.parametrize(
+    ("frames", "channels", "lmax", "radial_modes"),
+    [(1, 8, 2, 0), (2, 64, 3, 4), (2, 128, 3, 4)],
+)
+def test_gpu_multinode_request_sequence(
+    frames: int,
+    channels: int,
+    lmax: int,
+    radial_modes: int,
+) -> None:
+    """Restoring source CSR preserves frame results and restores per-atom virials."""
+    descriptor = _build_descriptor(channels, lmax=lmax, radial_modes=radial_modes)
+    descriptor._set_compression(build_compression_artifacts(descriptor))
+    fitting = _energy_fitting(descriptor)
+
+    position = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.1, 0.2, 0.0], [0.1, 1.2, 0.3], [8.0, 8.0, 8.0]],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    center_one = torch.tensor([1, 0, 2, 1, 0, 2], device="cuda")
+    source_one = torch.tensor([0, 2, 1, 2, 1, 0], device="cuda")
+    center = torch.cat([center_one + 4 * frame for frame in range(frames)])
+    source = torch.cat([source_one + 4 * frame for frame in range(frames)])
+    edge_vec = (position[source_one] - position[center_one]).repeat(frames, 1)
+    n_node = torch.full((frames,), 4, dtype=torch.int64, device="cuda")
+    atype = torch.tensor([0, 1, 0, 1], device="cuda").repeat(frames)
+    full = canonical_graph_from_pairs(center, source, edge_vec, n_node, 4 * frames)
+    lean = canonical_graph_from_pairs(
+        center, source, edge_vec, n_node, 4 * frames, with_source_csr=False
+    )
+
+    assert full.source_row_ptr.numel() == 4 * frames + 1
+    assert full.source_order.numel() == 6 * frames
+    assert lean.source_row_ptr.numel() == lean.source_order.numel() == 2
+
+    results = []
+    with torch.no_grad():
+        for graph in (full, lean, full):
+            outputs = dpa4c_canonical_compress_energy_force(
+                descriptor, fitting, graph, atype, fitting.bias_atom_e[:, 0]
+            )
+            results.append(tuple(value.clone() for value in outputs))
+
+    assert torch.count_nonzero(results[0][3]) > 0
+    torch.testing.assert_close(
+        results[0][4].double().reshape(frames, 4, 3, 3).sum(1),
+        results[0][3],
+        atol=1e-6,
+        rtol=1e-5,
+    )
+    assert torch.count_nonzero(results[1][4]) == 0
+    for index in (0, 1, 2, 3, 6):
+        assert torch.isfinite(results[0][index]).all()
+        assert torch.equal(results[0][index], results[1][index])
+        assert torch.equal(results[0][index], results[2][index])
+    assert torch.isfinite(results[0][4]).all()
+    assert torch.equal(results[0][4], results[2][4])

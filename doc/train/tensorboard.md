@@ -4,13 +4,17 @@
 
 Set {ref}`training.validation_data.systems <training/validation_data/systems>` to the systems reserved for validation. The [water example](training.md) ships with training frames only. In a source checkout, work from a copy of `examples/` and set `systems` in `training.validation_data` to `["datasets/water/validation"]` in `quickstart/dpa4c.json`.
 
-At each reporting step, `lcurve.out` adds `_val` columns beside the training errors. Set `training.disp_freq` to the interval in steps. The first step is also reported. {ref}`numb_btch <training/validation_data/numb_btch>` selects how many batches to draw across the validation data. Sampled errors can fluctuate because the frames change.
+With [sharding stages 2 and 3](parallel-training.md#shard-training-state), training skips sampled validation. Otherwise, `lcurve.out` adds `_val` columns beside the training errors at each reporting step. Set `training.disp_freq` to the interval in steps. The first step is also reported. {ref}`numb_btch <training/validation_data/numb_btch>` selects how many batches to draw across the validation data. Sampled errors can fluctuate because the frames change.
 
-A `nan` in an individual column can indicate a missing reference label or a [task](multi-task-training.md) without a successful update in the interval. Check the data and task name before interpreting a missing value. Inspect nonfinite losses on labeled training batches separately.
+The training columns in `lcurve.out` report successful updates on rank 0. With independent [task sampling](multi-task-training.md), a task can show `nan` here even if it contributes gradients on another rank. A missing reference label can also produce `nan`. Investigate nonfinite losses on labeled training batches separately.
+
+With `training.disp_avg` enabled, each training column averages the available step metrics in the display interval. A batch with magnetic force labels but no magnetic sites contributes a zero magnetic force term. Validation counts only the observed magnetic force components on active sites.
 
 ## Select a checkpoint using the full validation set
 
-For a single energy or spin-energy task with `training.zero_stage` below 2, configure `training.validation_data` and add the top-level `validating` section. This example ranks checkpoints by the root mean square error of the force components. Supply force labels and enable the force term in the loss.
+Full validation requires a single energy or spin-energy model without `model_dict` and `training.zero_stage` below 2. Configure `training.validation_data` and add a top-level `validating` section. Supply labels for the selected quantity and set both its starting and limiting loss weights to nonzero values.
+
+Use `F:RMSE` for the water energy model to rank checkpoints by the root mean square error of force components. For a spin-energy model, choose `FR:RMSE` for spatial forces or `FM:RMSE` for magnetic forces. See [spin loss weights](../model/outputs/spin.md#train-and-check-a-nio-frame).
 
 ```json
 {
@@ -25,7 +29,11 @@ For a single energy or spin-energy task with `training.zero_stage` below 2, conf
 }
 ```
 
-This runs a separate pass every 1,000 steps. For the two-step water run, set `validation_freq` to 1 instead. Read `val.log` for the metric values, units and paths of the selected `best.ckpt` files. The ranking uses the full set. For force RMSE, squared errors and valid component counts accumulate across batches before taking the square root. See [testing a model](../test/test.md) to evaluate a chosen checkpoint on a separate test set.
+This runs a separate pass every 1,000 steps. For the two-step water run, set `validation_freq` to 1. Read `val.log` for the metric values, units and paths of the selected `best.ckpt` files.
+
+Full validation applies the [frame copy counts](../data/system.md#inputs-and-labels). For force RMSE, squared errors and valid component counts accumulate across batches before taking the square root. Per-atom energy errors use the number of atoms contributing to the energy. If the model excludes atoms, [`dp test`](../test/test.md#interpret-energy-and-force-errors) can give a different result because it divides by all real atoms.
+
+On restart, changing the validation paths, ranking metric or energy normalization starts a separate ranking. The same applies when a previous ranking lacks this information. Use a fresh path for changed validation data.
 
 With [EMA](training-advanced.md#keep-checkpoints) enabled, set `validating.ema_full_validation` to `true` to rank averaged weights independently. The default log is `val_ema.log` and the selected files use the `best_ema.ckpt` prefix.
 
@@ -47,7 +55,7 @@ In a fresh [water example](training.md), add these fields to the existing `train
 }
 ```
 
-Run `dp train quickstart/dpa4c.json` from the example root. Once event files appear under `log/`, start TensorBoard from a second terminal in that directory.
+Run `dp train quickstart/dpa4c.json` from the example root. Once event files appear under `log/`, open a second terminal in the example root, alongside `quickstart/` and `log/`, and start TensorBoard.
 
 ```bash
 tensorboard --logdir log

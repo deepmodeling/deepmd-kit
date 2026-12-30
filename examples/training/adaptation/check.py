@@ -18,7 +18,12 @@ def main() -> None:
     labels = np.stack([np.load(path / "set.000/gap.npy") for path in systems])
     predictions = np.load("adapt-gaps.npy")
     assert predictions.shape == labels.shape == (3, 1)
-    metrics = DPAPredictor("adapt-gap.pth").evaluate(systems)
+    with DPAPredictor("adapt-gap.pth") as model:
+        individual = np.concatenate(
+            [model.predict(path).predictions for path in systems]
+        )
+        metrics = model.evaluate(systems)
+    np.testing.assert_allclose(individual, predictions)
     np.testing.assert_allclose(metrics.predictions, predictions)
     np.testing.assert_array_equal(metrics.labels, labels)
     errors = predictions - labels

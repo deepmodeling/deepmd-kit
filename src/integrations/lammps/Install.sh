@@ -6,10 +6,6 @@ set -eu
 mode=$1
 if [[ $mode == 1 ]]; then
 	source ./env.sh
-	if ((lmp_version >= 20210831)) && [[ ! -e ../fix_ttm.cpp ]]; then
-		echo "Enable EXTRA-FIX before USER-DEEPMD." >&2
-		exit 1
-	fi
 fi
 
 # All files in the staged package use LAMMPS's standard copy rules.

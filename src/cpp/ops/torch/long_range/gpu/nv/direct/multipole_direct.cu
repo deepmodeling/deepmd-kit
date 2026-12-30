@@ -13,6 +13,7 @@
 #include <memory>
 
 #include "long_range/gpu/nv/multipole.cuh"
+#include "long_range/gpu/nv/workspace.h"
 #include "multipole_direct.cuh"
 
 namespace deepmd::long_range {
@@ -393,10 +394,9 @@ class MultipoleDirect final : public MultipoleOperator {
     const auto run = [&](auto kernel, auto symmetric) {
       constexpr int kind = decltype(kernel)::value;
       constexpr bool paired = decltype(symmetric)::value;
-      const int count = kind == kSog ? sys.coefficient.numel() / 2 : 0;
       direct_pairs<kind, pass, Bilinear, paired>
-          <<<grid, kWarp, 0, sys.stream>>>(nodes_, coeff, count, xs, sources,
-                                           partial);
+          <<<grid, kWarp, 0, sys.stream>>>(nodes_, coeff, sys.gaussians, xs,
+                                           sources, partial);
     };
     const auto select = [&](auto kernel) {
       if (symmetric_) {

@@ -34,10 +34,8 @@ from deepmd.execution.programs.archive import (
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.export import compress as compression
 from deepmd.export import (
     serialization,
-    snapshot,
 )
 from deepmd.export.checkpoint import (
     export_checkpoint,
@@ -66,12 +64,16 @@ def test_freeze_missing_neighbor_statistics_explains_compression_command(
     tmp_path: Path,
 ) -> None:
     """Models needing data statistics point to the CLI that accepts them."""
-    checkpoint = _write_checkpoint(tmp_path / "model.pt", "se_e2_a")
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", _config("se_e2_a"))
     output = tmp_path / "model.pte"
     with pytest.raises(ValueError, match="dp compress") as error:
         main(["freeze", "-c", str(checkpoint), "-o", str(output), "--compress"])
     assert "without --compress" in str(error.value)
     assert not output.exists()
+    with pytest.raises(ValueError, match="output path"):
+        export_checkpoint(str(checkpoint), str(tmp_path / "model.dp"))
+    with pytest.raises(ValueError, match=r"\.pt checkpoint"):
+        export_checkpoint(str(output), str(checkpoint))
 
 
 @pytest.mark.parametrize(
@@ -92,9 +94,17 @@ def test_freeze_preserves_dpa1_neighborhood(
     checkpoint = tmp_path / "model.pt"
     wrapper = ModelState(model, model_params=config)
     torch.save({"model": wrapper.state_dict()}, checkpoint)
-    output = str(tmp_path / "model.pte")
-
-    args = ["freeze", "-c", str(checkpoint), "-o", output, "--lower-kind", lower_kind]
+    output = str(tmp_path / "model.001.pte")
+    destination = output.removesuffix(".pte") if checkpoint_bounded else output
+    args = [
+        "freeze",
+        "-c",
+        str(checkpoint),
+        "-o",
+        destination,
+        "--lower-kind",
+        lower_kind,
+    ]
     if compress:
         args.extend(["--compress", "--single-rank"])
     main(args)
@@ -150,7 +160,7 @@ def test_freeze_compression_uses_neutral_reference(tmp_path: Path) -> None:
             "H": {"value": 0.0, "charge": 0, "multiplicity": 2},
         }
     }
-    checkpoint = _write_checkpoint(tmp_path / "model.pt", "dpa4c", config=config)
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", config)
     original = checkpoint.read_bytes()
     reference = get_model(config).eval()
     ModelState(reference, model_params=config).load_state_dict(
@@ -221,77 +231,12 @@ def test_freeze_compression_uses_neutral_reference(tmp_path: Path) -> None:
 
     coords = np.array([[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [-0.3, 0.8, 0.0]])
     cell = np.eye(3) * 8.0
-    expected = DeepPot(str(checkpoint)).eval(coords, cell, [0, 1, 1], atomic=True)
-    actual = DeepPot(str(output)).eval(coords, cell, [0, 1, 1], atomic=True)
+    with DeepPot(str(checkpoint)) as eager, DeepPot(str(output)) as frozen:
+        expected = eager.eval(coords, cell, [0, 1, 1], atomic=True)
+        actual = frozen.eval(coords, cell, [0, 1, 1], atomic=True)
     assert np.max(np.abs(expected[1])) > 1e-5
     for result, reference in zip(actual, expected, strict=True):
         np.testing.assert_allclose(result, reference, rtol=1e-5, atol=1e-6)
-
-
-@pytest.mark.parametrize(
-    ("options", "error"),
-    [
-        ({"exclude_types": [[0, 1]]}, "non-empty `exclude_types`"),
-        (
-            {"add_chg_spin_ebd": True, "default_chg_spin": None},
-            "requires `default_chg_spin`",
-        ),
-        ({"radial_modes": 3}, "radial_modes"),
-        (
-            {"n_blocks": 2, "add_chg_spin_ebd": True, "default_chg_spin": [0, 1]},
-            "compact canonical",
-        ),
-    ],
-    ids=["exclusions", "charge", "width", "blocks"],
-)
-def test_unsupported_compression(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-    options: dict,
-    error: str,
-) -> None:
-    """Automatic and explicit export agree on the unsupported configuration."""
-    config = _config("dpa4c")
-    config["descriptor"].update(options)
-    model = get_model(config).eval()
-    assert not compression.can_auto_compress(model)
-    assert "Freezing without compression" in caplog.text
-    assert error in caplog.text
-    output = tmp_path / "explicit.pt2"
-    with pytest.raises(ValueError, match=error):
-        compression.compress_model(model, str(output))
-    assert not output.exists()
-
-
-def test_cuda_compression_rejects_excluded_pairs(nvidia_target: torch.device) -> None:
-    """A multi-block NVIDIA export requires an unfiltered canonical graph."""
-    config = _config("dpa4c")
-    config["descriptor"]["n_blocks"] = 2
-    config["pair_exclude_types"] = [[0, 1]]
-    reason = snapshot.compressed_export_unsupported_reason(
-        get_model(config).eval(), device=nvidia_target
-    )
-    assert reason is not None and "pair_exclude_types" in reason
-
-
-def test_compression_respects_required_vectors(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A bridged model checks vector availability before compression and on reload."""
-    config = _config("dpa4c")
-    config.update(bridging_method="ZBL", long_range={"type": "latent_charge"})
-    scalar = get_model(config).eval()
-    assert compression.can_auto_compress(scalar)
-    scalar.enable_compression()
-    record = {"model": scalar.serialize()}
-
-    model = get_model(config).eval()
-    learned, _ = model.atomic_model.fused_decomposition()
-    monkeypatch.setattr(type(learned.long_range), "requires_l1", lambda self: True)
-    assert not compression.can_auto_compress(model)
-    with pytest.raises(NotImplementedError, match="degree-one"):
-        model.enable_compression()
-    assert not learned.descriptor.compress
-    with pytest.raises(NotImplementedError, match="degree-one"):
-        snapshot.resolve_export("model.pt2", record, "auto")
 
 
 @pytest.mark.cpu_ci
@@ -301,7 +246,7 @@ def test_ase_float64_fallback_exports_and_evaluates(
     config = _config("dpa4c")
     config["descriptor"]["precision"] = "float64"
     config["fitting_net"]["precision"] = "float64"
-    checkpoint = _write_checkpoint(tmp_path / "model.pt", "dpa4c", config=config)
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", config)
     output = tmp_path / "explicit.pt2"
     with pytest.raises(ValueError, match="requires descriptor precision"):
         export_checkpoint(str(checkpoint), str(output), compress=True)

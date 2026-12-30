@@ -5,6 +5,9 @@ from __future__ import (
     annotations,
 )
 
+from pathlib import (
+    Path,
+)
 from typing import (
     TYPE_CHECKING,
 )
@@ -17,6 +20,28 @@ if TYPE_CHECKING:
     )
 
     import torch
+
+
+_INTEGRATION = Path(__file__).parent / "integration"
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Validate MPI ownership before pytest applies marker filters."""
+    for item in items:
+        mpi = item.get_closest_marker("mpi") is not None
+        targeted = any(
+            item.get_closest_marker(mark) for mark in ("mpi_cpu", "mpi_cuda")
+        )
+        in_suite = item.path.is_relative_to(_INTEGRATION / "mpi")
+        # LAMMPS launches its own ranks inside each host test.
+        if mpi and not targeted and item.path.is_relative_to(_INTEGRATION / "lammps"):
+            continue
+        if mpi != targeted or mpi != in_suite:
+            raise pytest.UsageError(
+                f"{item.nodeid}: MPI cases belong in tests/integration/mpi "
+                "and require mpi plus mpi_cpu or mpi_cuda"
+            )
 
 
 @pytest.fixture

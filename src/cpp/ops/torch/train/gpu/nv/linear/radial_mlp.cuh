@@ -56,6 +56,30 @@ inline void launch(void (*kernel)(Pack, Index),
   kernel<<<grid, threads, smem, stream>>>(pack, rows);
 }
 
+// A unit input direction gives the slope with respect to the radial input.
+__device__ __forceinline__ float2 gaussian(float x, float center, float coeff) {
+  const float d = x - center;
+  const float value = expf(coeff * d * d);
+  return make_float2(value, 2.f * coeff * d * value);
+}
+
+// Full tiles use a fixed trip count. The tail reads only initialized groups.
+template <int Groups, class Accumulate>
+__device__ __forceinline__ void reduce_groups(bool full,
+                                              int valid,
+                                              Accumulate accumulate) {
+  if (full) {
+#pragma unroll 2
+    for (int g = 0; g < Groups; ++g) {
+      accumulate(g);
+    }
+  } else {
+    for (int g = 0; g < valid; ++g) {
+      accumulate(g);
+    }
+  }
+}
+
 // Each warp accumulates eight hidden rows. Ordinary gradients keep the
 // Gaussian basis in shared memory only for H=32. The wider kernel and the
 // joint VJP recompute it after the hidden activations expire.
@@ -69,22 +93,42 @@ struct GradientTile {
   static constexpr int rows = 4 * groups;
   static constexpr int stride = 2 * H + 4;
   static constexpr int output_stride = C | 1;
-  static constexpr int activations =
-      Joint ? 6 * H : 3 * H + (H == 32 ? N_RBF : 0);
-  static constexpr size_t w1 = groups * activations * sizeof(float4);
+  // The output projection and layer-2 adjoints have disjoint lifetimes.
+  // Each hidden plane holds four edges per group. A pair of planes fits
+  // both halves of the gated projection or a value and its output seed.
+  static constexpr int plane = groups * H;
+  static constexpr int gates = Joint ? 2 * plane : plane;
+  static constexpr int slopes = gates + 2 * plane;
+  static constexpr int end = Joint ? slopes + 2 * plane : slopes;
+  static constexpr bool keep_basis = !Joint && H == 32;
+  static constexpr int basis = keep_basis ? end : 0;
+  static constexpr size_t w1 =
+      (end + (keep_basis ? groups * N_RBF : 0)) * sizeof(float4);
   static constexpr size_t w0 = w1 + H * stride * sizeof(float);
   static constexpr size_t w2 = w0 + N_RBF * stride * sizeof(float);
   static constexpr size_t centers = w2 + H * output_stride * sizeof(float);
   static constexpr size_t bytes = centers + N_RBF * sizeof(float);
 
-  __device__ static __forceinline__ void stage(const WeightVjp& br,
-                                               unsigned char* smem) {
-    auto* hidden = reinterpret_cast<float*>(smem + w1);
-    auto* up = reinterpret_cast<float*>(smem + w0);
-    auto* down = reinterpret_cast<float*>(smem + w2);
+  float4 *h1, *dh1, *gv, *gv_slope, *h2, *dh2, *gy, *primal, *rbf;
+  float *hidden, *up, *down, *center;
+
+  __device__ GradientTile(const WeightVjp& br, unsigned char* smem)
+      : h1(reinterpret_cast<float4*>(smem)),
+        dh1(h1 + plane),
+        gv(h1 + gates),
+        gv_slope(h1 + slopes),
+        h2(Joint ? gv_slope : gv),
+        dh2(gv),
+        gy(gv + plane),
+        primal(h2 + plane),
+        rbf(h1 + basis),
+        hidden(reinterpret_cast<float*>(smem + w1)),
+        up(reinterpret_cast<float*>(smem + w0)),
+        down(reinterpret_cast<float*>(smem + w2)),
+        center(reinterpret_cast<float*>(smem + centers)) {
     const int tid = threadIdx.x;
     if (tid < N_RBF) {
-      reinterpret_cast<float*>(smem + centers)[tid] = br.centers[tid];
+      center[tid] = br.centers[tid];
     }
     for (int i = tid; i < H * 2 * H; i += threads) {
       hidden[i / (2 * H) * stride + i % (2 * H)] = br.w1[i];

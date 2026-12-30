@@ -15,8 +15,18 @@ from typing import (
 )
 
 from deepmd.config.branches import (
+    DEFAULT_TASK_KEY,
     CheckpointHead,
     resolve_checkpoint_head,
+)
+from deepmd.config.compat import (
+    drop_inert_checkpoint_options,
+)
+from deepmd.config.model import (
+    fitting_output_kind,
+)
+from deepmd.config.multi_task import (
+    split_shared_reference,
 )
 
 log = logging.getLogger(__name__)
@@ -65,7 +75,9 @@ def read_checkpoint(filename: str) -> tuple[dict[str, Any], dict[str, Any] | Non
     has an empty run state. Keeping these distinct lets a weight edit retain
     the input layout without retaining a second copy of the model.
     """
-    import torch
+    from deepmd.execution.runtime import (
+        torch,
+    )
 
     payload = torch.load(str(filename), map_location="cpu", weights_only=True)
     if not isinstance(payload, dict):
@@ -81,13 +93,14 @@ def read_checkpoint(filename: str) -> tuple[dict[str, Any], dict[str, Any] | Non
     params = extra.get("model_params") if isinstance(extra, dict) else None
     frozen = set()
     if isinstance(params, dict):
-        branches = params.get("model_dict", {"Default": params})
+        branches = params.get("model_dict", {DEFAULT_TASK_KEY: params})
         if not isinstance(branches, dict) or not all(
             isinstance(cfg, dict) for cfg in branches.values()
         ):
             raise ValueError(
                 f"Expected a dictionary of model branches in '{filename}'."
             )
+        drop_inert_checkpoint_options(params)
         frozen = {name for name, cfg in branches.items() if cfg.get("type") == "frozen"}
 
     # Preserve serialized parameter order when removing execution wrappers.
@@ -153,13 +166,22 @@ def checkpoint_head_state(
         weights["_extra_state"] = {**extra, "model_params": script}
         return weights
 
-    selected = {key: value for key, value in extra.items() if key != "shared_links"}
+    selected = {
+        key: value
+        for key, value in extra.items()
+        if key not in ("shared_links", "srtab_vacuum_ref")
+    }
+    references = extra.get("srtab_vacuum_ref", {})
+    if name in references:
+        selected["srtab_vacuum_ref"] = {
+            name if preserve_name else DEFAULT_TASK_KEY: references[name]
+        }
     branch = script["model_dict"][name]
     selected["model_params"] = (
         {**script, "model_dict": {name: branch}} if preserve_name else branch
     )
     prefix = f"model.{name}."
-    target = prefix if preserve_name else "model.Default."
+    target = prefix if preserve_name else f"model.{DEFAULT_TASK_KEY}."
     weights = {
         target + key.removeprefix(prefix): value
         for key, value in state.items()
@@ -171,15 +193,18 @@ def checkpoint_head_state(
 
 def _property_defaults(
     model: dict[str, Any], recorded: Mapping[str, Any], *, restart: bool = False
-) -> bool:
-    """Resolve property statistics and report use of the historical default.
+) -> None:
+    """Resolve property statistics and warn once if an unrecorded mode is used.
 
     Resolve inline heads and ``name:level`` references in each script's own
     sharing scope. Restart inherits the recorded mode across repeated saves.
     Weight initialization uses the fresh training default for modern records.
     An explicit input setting always wins.
     """
-    seen: set[tuple[int, int]] = set()
+    from deepmd.execution.heads import (
+        BaseFitting,
+    )
+
     legacy = False
 
     def fitting(
@@ -187,35 +212,24 @@ def _property_defaults(
     ) -> Mapping[str, Any] | None:
         head = config.get("fitting_net")
         if isinstance(head, str):
-            head = shared.get(head.split(":", 1)[0])
+            head = shared.get(split_shared_reference(head)[0])
         if (
             isinstance(head, Mapping)
-            and str(head.get("type", "")).lower() == "property"
+            and fitting_output_kind(head.get("type"), fitting_base=BaseFitting)
+            == "property"
         ):
             return head
         return None
 
     def visit(
-        config: Any,
-        source: Any,
+        config: Mapping[str, Any],
+        source: Mapping[str, Any],
         shared: Mapping[str, Any],
         archived: Mapping[str, Any],
     ) -> None:
         nonlocal legacy
-        if isinstance(config, (list, tuple)) and isinstance(source, (list, tuple)):
-            for child, saved in zip(config, source, strict=False):
-                visit(child, saved, shared, archived)
-            return
-        if not isinstance(config, Mapping) or not isinstance(source, Mapping):
-            return
-        pair = (id(config), id(source))
-        if pair in seen:
-            return
-        seen.add(pair)
-        if isinstance(config.get("shared_dict"), Mapping):
-            shared = config["shared_dict"]
-        if isinstance(source.get("shared_dict"), Mapping):
-            archived = source["shared_dict"]
+        shared = config.get("shared_dict", shared)
+        archived = source.get("shared_dict", archived)
         head = fitting(config, shared)
         saved_head = fitting(source, archived)
         if (
@@ -228,12 +242,24 @@ def _property_defaults(
                 legacy = True
             elif restart:
                 head["distinguish_types"] = saved_head["distinguish_types"]
-        for key, child in config.items():
-            if key in source:
-                visit(child, source[key], shared, archived)
+        # Tasks correspond by name, while a composition records its terms in
+        # model order. User metadata can contain arbitrary keys and values.
+        tasks = source.get("model_dict", {})
+        for name, task in config.get("model_dict", {}).items():
+            if name in tasks:
+                visit(task, tasks[name], shared, archived)
+        for child, saved in zip(
+            config.get("models", ()), source.get("models", ()), strict=False
+        ):
+            visit(child, saved, shared, archived)
 
     visit(model, recorded, {}, {})
-    return legacy
+    if legacy:
+        log.warning(
+            "For property heads without a recorded distinguish_types setting, "
+            "the default is False. These heads share output statistics across "
+            "atom types."
+        )
 
 
 def normalize_pt_model_params(model_params: dict[str, Any]) -> dict[str, Any]:
@@ -242,12 +268,7 @@ def normalize_pt_model_params(model_params: dict[str, Any]) -> dict[str, Any]:
     Property heads without a recorded statistics mode use a common distribution
     across all types. Fresh training scripts have their own constructor default.
     """
-    if _property_defaults(model_params, model_params):
-        log.warning(
-            "The `distinguish_types` option is missing from a property fitting "
-            "network in a PyTorch checkpoint. Defaulting to False for backward "
-            "compatibility."
-        )
+    _property_defaults(model_params, model_params)
     return model_params
 
 
@@ -262,10 +283,5 @@ def apply_pt_checkpoint_defaults(
     Restart retains the recorded property statistics mode. Initialization
     transfers weights and only needs the default for an unrecorded mode.
     """
-    if _property_defaults(model_params, checkpoint_model_params, restart=restart):
-        log.warning(
-            "The `distinguish_types` option is missing from a property fitting "
-            "network in the model config and checkpoint. Defaulting to False "
-            "for backward compatibility."
-        )
+    _property_defaults(model_params, checkpoint_model_params, restart=restart)
     return model_params

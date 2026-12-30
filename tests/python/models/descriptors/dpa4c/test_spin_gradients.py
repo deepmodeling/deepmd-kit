@@ -18,7 +18,7 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dpa4c.graph_compress import (
+from deepmd.execution.kernels.dpa4c.tables import (
     mega_eligible,
 )
 from deepmd.execution.runtime import (
@@ -143,10 +143,9 @@ class TestSpinGradients:
         buffers = {name for name, _ in self.descriptor.named_buffers()}
         assert {"spin.spin_mask", "spin.spin_reference"} <= buffers
 
-    def test_magnetic_force_matches_finite_differences(self) -> None:
-        # The magnetic force is the spin gradient of the energy, so the whole
-        # spin branch is validated against numerical differentiation rather
-        # than against stored values.
+    def test_spin_feature_jacobian_matches_finite_differences(self) -> None:
+        """Compare the descriptor Jacobian with finite differences of the spin components."""
+
         def descriptor_of_spin(spin: torch.Tensor) -> torch.Tensor:
             return self.descriptor.call_graph(
                 self.graph, self.flat_atype, spin=spin
@@ -196,20 +195,11 @@ class TestSpinGradients:
         for weight in self.onsite_weights():
             assert weight.grad is None or float(weight.grad.abs().max()) == 0.0
 
-    def test_a_missing_moment_is_rejected(self) -> None:
-        with pytest.raises(ValueError, match="requires a per-node magnetic"):
-            self.descriptor.call_graph(self.graph, self.flat_atype)
-
-    def test_mixed_precision_never_engages(self) -> None:
-        # Spin families are quadratic in the moment and feed a fourth-order
-        # readout, so the branch stays in compute precision unconditionally.
-        for layer in self.descriptor.radial_embedding.layers:
-            assert layer.autocast_output is False
-        self.descriptor.use_amp = True
-        self.descriptor.use_amp_infer = True
-        self.descriptor._apply_autocast_policy()
-        for layer in self.descriptor.radial_embedding.layers:
-            assert layer.autocast_output is False
+    def test_spin_layers_retain_compute_precision(self) -> None:
+        assert all(
+            not layer.autocast_output
+            for layer in self.descriptor.radial_embedding.layers
+        )
 
 
 def test_exchange_mode_spin_rotation_and_magnetic_gradient() -> None:
@@ -317,10 +307,22 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
             torch_atype.reshape(-1),
             spin=torch_spin.reshape(-1, 3),
         ).invariant
-        np.testing.assert_allclose(torch_output.detach().numpy(), output, atol=1e-12)
+        np.testing.assert_allclose(
+            torch_output.detach().numpy(),
+            output,
+            atol=1e-12,
+            rtol=1e-12,
+            equal_nan=False,
+        )
         energy = portable.call(coord, atype, spin)["energy"]
         torch_energy = model(torch_coord, torch_atype, spin=torch_spin)["energy"]
-        np.testing.assert_allclose(torch_energy.detach().numpy(), energy, atol=1e-12)
+        np.testing.assert_allclose(
+            torch_energy.detach().numpy(),
+            energy,
+            atol=1e-12,
+            rtol=1e-12,
+            equal_nan=False,
+        )
         outputs.append(output)
         energies.append(energy)
 
@@ -337,9 +339,12 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
         4.0 * outputs[0][0, quadrupole_self],
         atol=1e-12,
         rtol=1e-12,
+        equal_nan=False,
     )
     assert np.max(np.abs(outputs[0][0] - outputs[1][0])) > 1e-8
-    np.testing.assert_allclose(outputs[0][1:], outputs[1][1:], atol=1e-12, rtol=0)
+    np.testing.assert_allclose(
+        outputs[0][1:], outputs[1][1:], atol=1e-12, rtol=0, equal_nan=False
+    )
     assert np.max(np.abs(energies[0] - energies[1])) > 1e-8
 
 

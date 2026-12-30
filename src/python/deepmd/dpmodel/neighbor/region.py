@@ -3,6 +3,8 @@ import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
+    to_numpy_array,
+    xp_take_rows,
 )
 
 
@@ -18,20 +20,10 @@ def phys2inter(
     coord: Array,
     cell: Array,
 ) -> Array:
-    """Convert physical coordinates to internal(direct) coordinates.
+    """Convert Cartesian coordinates to fractional coordinates.
 
-    Parameters
-    ----------
-    coord : Array
-        physical coordinates of shape [*, na, 3].
-    cell : Array
-        simulation cell tensor of shape [*, 3, 3].
-
-    Returns
-    -------
-    inter_coord: Array
-        the internal coordinates
-
+    Positions have shape (..., na, 3). Lattice vectors are the rows of
+    the cell with shape (..., 3, 3).
     """
     return coord @ inverse_cell(cell)
 
@@ -40,20 +32,10 @@ def inter2phys(
     coord: Array,
     cell: Array,
 ) -> Array:
-    """Convert internal(direct) coordinates to physical coordinates.
+    """Convert fractional coordinates to Cartesian coordinates.
 
-    Parameters
-    ----------
-    coord : Array
-        internal coordinates of shape [*, na, 3].
-    cell : Array
-        simulation cell tensor of shape [*, 3, 3].
-
-    Returns
-    -------
-    phys_coord: Array
-        the physical coordinates
-
+    Positions have shape (..., na, 3). Lattice vectors are the rows of
+    the cell with shape (..., 3, 3).
     """
     xp = array_api_compat.array_namespace(coord, cell)
     return xp.matmul(coord, cell)
@@ -138,18 +120,37 @@ def to_face_distance(
         above the face spanned by the other two lattice vectors.
     """
     xp = array_api_compat.array_namespace(cell)
-    cshape = cell.shape
-    dist = b_to_face_distance(xp.reshape(cell, (-1, 3, 3)))
-    return xp.reshape(dist, tuple(list(cshape[:-2]) + [3]))  # noqa:RUF005
-
-
-def b_to_face_distance(cell: Array) -> Array:
-    xp = array_api_compat.array_namespace(cell)
     volume = xp.abs(xp.linalg.det(cell))
-    c_yz = xp.linalg.cross(cell[:, 1, ...], cell[:, 2, ...], axis=-1)
-    _h2yz = volume / xp.linalg.vector_norm(c_yz, axis=-1)
-    c_zx = xp.linalg.cross(cell[:, 2, ...], cell[:, 0, ...], axis=-1)
-    _h2zx = volume / xp.linalg.vector_norm(c_zx, axis=-1)
-    c_xy = xp.linalg.cross(cell[:, 0, ...], cell[:, 1, ...], axis=-1)
-    _h2xy = volume / xp.linalg.vector_norm(c_xy, axis=-1)
-    return xp.stack([_h2yz, _h2zx, _h2xy], axis=1)
+    heights = []
+    for i, j in ((1, 2), (2, 0), (0, 1)):
+        normal = xp.linalg.cross(cell[..., i, :], cell[..., j, :], axis=-1)
+        heights.append(volume / xp.linalg.vector_norm(normal, axis=-1))
+    return xp.stack(heights, axis=-1)
+
+
+def cell_volume(cell: Array) -> Array:
+    """Return absolute scalar triple products for cells with shape (..., 3, 3)."""
+    if array_api_compat.is_torch_array(cell):
+        a, b, c = cell.unbind(-2)
+        return (a * b.cross(c, dim=-1)).sum(-1).abs()
+    xp = array_api_compat.array_namespace(cell)
+    a, b, c = xp.unstack(cell, axis=-2)
+    return xp.abs(xp.sum(a * xp.linalg.cross(b, c), axis=-1))
+
+
+def image_bounds(cell: Array, rcut: float) -> Array:
+    """Bound translations on each lattice axis across all frames of a batch."""
+    xp = array_api_compat.array_namespace(cell)
+    heights = to_face_distance(xp.reshape(cell, (-1, 3, 3)))
+    return xp.max(xp.astype(xp.ceil(rcut / heights), xp.int64), axis=0)
+
+
+def image_shifts(bounds: Array) -> Array:
+    """Enumerate integer translations in shell order with lexicographic ties."""
+    xp = array_api_compat.array_namespace(bounds)
+    device = array_api_compat.device(bounds)
+    # The grid shape requires host integers. Read all three bounds together.
+    limits = to_numpy_array(bounds).tolist()
+    axes = [xp.arange(-b, b + 1, dtype=xp.int64, device=device) for b in limits]
+    shifts = xp.reshape(xp.stack(xp.meshgrid(*axes, indexing="ij"), axis=-1), (-1, 3))
+    return xp_take_rows(shifts, image_order(shifts))

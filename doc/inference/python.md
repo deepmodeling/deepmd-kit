@@ -8,46 +8,33 @@ To select a device for a checkpoint, pass `device` when opening it. For example,
 
 Run the Python blocks in order from the `water` directory of the {ref}`water example <water-example>`. The slice `[:1]` selects the first frame while retaining its frame axis. The example uses 192 atoms and orders its types as oxygen (0) and hydrogen (1).
 
-```python
-from pathlib import Path
-
-import numpy as np
-
-from deepmd.infer import DeepPot
-
-system = Path("datasets/water/tiny")
-coord = np.load(system / "set.000/coord.npy")[:1].reshape(1, -1, 3)
-cell = np.load(system / "set.000/box.npy")[:1]
-atype = np.loadtxt(system / "type.raw", dtype=int)
-type_map = (system / "type_map.raw").read_text().split()
-
-with DeepPot("model.pt2") as model:
-    assert model.get_type_map() == type_map == ["O", "H"]
-    energy, force, virial = model.eval(coord, cell, atype)
-
-print(energy.shape, force.shape, virial.shape)
-print(energy[0, 0], force[0, 0], virial[0, 0])
+```{include} ../../examples/quickstart/README.md
+---
+start-after: <!-- water-predict -->
+end-before: <!-- /water-predict -->
+---
 ```
 
-The first line prints `(1, 1) (1, 192, 3) (1, 9)`. The second gives the total energy, the force vector on the first atom and the $xx$ component of the virial. On the CPU example, expect approximately −29888.07 eV, `[0.097875, -0.072738, -0.014458]` eV/Å and −71.12 eV, respectively. Use [independent test data](../test/test.md) to assess accuracy.
+The first line gives the shapes `(1, 1) (1, 192, 3) (1, 9)`. The second gives the energy, the first force vector and the $xx$ component of the virial.
+
+```{include} ../../examples/quickstart/README.md
+---
+start-after: <!-- water-prediction -->
+end-before: <!-- /water-prediction -->
+---
+```
+
+Use [independent test data](../test/test.md) to assess accuracy.
 
 ## Check the export
 
 Evaluate the same frame with the checkpoint used for freezing. Compare every component in input order. For the DPA4C Nano CPU example, the absolute tolerances below are in eV for energy and virial and in eV/Å for forces. The network weights are single precision.
 
-```python
-with DeepPot("model.ckpt-2.pt") as model:
-    assert model.get_type_map() == type_map
-    reference = model.eval(coord, cell, atype)
-
-tolerances = {"energy": 1e-4, "force": 1e-5, "virial": 1e-4}
-for name, actual, expected in zip(
-    tolerances, (energy, force, virial), reference, strict=True
-):
-    np.testing.assert_allclose(
-        actual, expected, rtol=0, atol=tolerances[name], equal_nan=False
-    )
-    print(name, np.max(np.abs(actual - expected)))
+```{include} ../../examples/quickstart/README.md
+---
+start-after: <!-- water-check -->
+end-before: <!-- /water-check -->
+---
 ```
 
 Each line reports the largest absolute difference for one quantity. If the check fails, verify the checkpoint step, task, type map, boundary conditions and inference precision before comparing errors against labels.
@@ -62,9 +49,26 @@ For $B$ frames with $N$ atoms each, pass three arrays to `model.eval(coord, cell
 | `cell`  | `(B, 9)`    | Three lattice vectors in Å, flattened row by row. Use `None` for nonperiodic frames |
 | `atype` | `(N,)`      | Zero-based indices into `model.get_type_map()`, shared by all frames                |
 
-If your data and model list elements in different orders, map each atom's type by element name before calling `eval`. For [mixed types](../data/system.md#mixed-type), pass `mixed_type=True` and `atype` with shape `(B, N)`. Padding slots have type `-1`.
+For [frame-dependent types](../data/system.md#mixed-type), pass an integer array of shape `(B, N)` to `eval` or `predict`. If the data and model list elements in different orders, remap the nonnegative indices by element name. Preserve the padding index `-1` and exclude padded rows from analysis.
 
-The first three outputs always follow this order for an energy model.
+Supply any [model conditions](#supply-model-conditions) required by the selected task. Reuse the model across frames. Give each concurrent worker its own instance. The `with` block releases the model's resources on exit. Call `model.close()` explicitly if you manage its lifetime yourself.
+
+### Supply model conditions
+
+Pass the following keyword arguments to `eval` or `predict` as needed. The model reports the widths $P$ and $Q$ through `get_dim_fparam()` and `get_dim_aparam()`. See [inputs and labels](../data/system.md#inputs-and-labels) for the corresponding on-disk layouts.
+
+| Keyword       | Python shape | When required                                                                    |
+| ------------- | ------------ | -------------------------------------------------------------------------------- |
+| `fparam`      | `(B, P)`     | The model takes frame parameters and has no `default_fparam`                     |
+| `aparam`      | `(B, N, Q)`  | The model takes atomic parameters                                                |
+| `charge_spin` | `(B, 2)`     | The model takes total charge and spin multiplicity and has no `default_chg_spin` |
+| `spin`        | `(B, N, 3)`  | A spin model requires a magnetic moment in $\mu_B$ per atom                      |
+
+Each `charge_spin` row holds `[charge, multiplicity]` for a whole frame. For a [linear combination](../model/interactions/linear.md#check-compatibility), omit a parameter only if the terms that use it share a default. For [compressed DPA4C](../model/representations/dpa4c.md#model-compression) with fixed tables, omit `charge_spin`. If the package can rebuild its tables, group frames by state and pass one state per call.
+
+### Read the results
+
+For an energy model, `eval` returns the following three arrays first.
 
 | Output   | Shape       | Meaning                                                      |
 | -------- | ----------- | ------------------------------------------------------------ |
@@ -74,13 +78,11 @@ The first three outputs always follow this order for an energy model.
 
 Use the [cell volume and sign convention](../test/test.md#evaluate-stress) to convert the virial to stress. Additional outputs follow in this order when present.
 
-- `atomic=True` adds atomic energies `(B, N, 1)` and atomic virials `(B, N, 9)`. These are model contributions. Dividing a frame total by the number of real atoms gives the average per atom.
-- A [spin model](../model/outputs/spin.md) takes `spin` in $\mu_B$ with shape `(B, N, 3)` and adds magnetic forces in eV/$\mu_B$ with shape `(B, N, 3)` and a magnetic-site mask `(B, N, 1)`. Use only sites selected by the mask.
+- `atomic=True` adds atomic energies `(B, N, 1)` and atomic virials `(B, N, 9)`. These are model contributions. If a Python export omits `atom_virial` from `model.available_outputs`, request the energies alone with `model.predict(coord, cell, atype, output="atom_energy")`.
+- A [spin model](../model/outputs/spin.md) adds magnetic forces in eV/$\mu_B$ with shape `(B, N, 3)` and a magnetic-site mask `(B, N, 1)`. Use only sites selected by the mask.
 - If `model.supports_hessian` is true, `hessian=True` requests the [energy Hessian](../model/outputs/hessian.md) in eV/Å². It comes last, with shape `(B, 3*N, 3*N)` and both axes ordered by atom, then $x,y,z$. Models with `model.has_hessian` return it by default.
 
-Supply any [additional model inputs](embedding.md#supply-model-conditions) required by the selected task. Use `DeepPopulation` for [atomic electron populations](../model/outputs/population.md#predict-populations) and `DeepDensity` for [electron density at query points](../model/outputs/density.md#predict-on-a-grid).
-
-Reuse the model across frames. Give each concurrent worker its own instance. The `with` block releases the model's resources on exit. Call `model.close()` explicitly if you manage its lifetime yourself.
+Use `DeepPopulation` for [atomic electron populations](../model/outputs/population.md#predict-populations) and `DeepDensity` for [electron density at query points](../model/outputs/density.md#predict-on-a-grid).
 
 ## Request a named output
 
@@ -100,7 +102,7 @@ with DeepPot("model.dp") as model:
 print(numpy_energy[0, 0])
 ```
 
-The NumPy reference does not differentiate the energy. Use a checkpoint or an exported program for forces and virials.
+With portable weights, `eval` fills the unavailable force and virial arrays with `NaN`. Request only `energy` with `predict` as above for a NumPy calculation. Use a checkpoint or exported program for derivatives.
 
 ## Choosing a neighbor search
 
@@ -119,7 +121,9 @@ For models with a neighbor limit such as [SE-A](../model/representations/se-e2-a
 | `"vesin"`       | Use Vesin's cell lists through its PyTorch bindings                                                                    |
 | `"nv"`          | Use the CPU or CUDA search provided by `nvalchemi-toolkit-ops`                                                         |
 
-Bounded spin and grid models use the native search by default. With an external ASE neighbor list, leave `nlist_backend` at its default. For ordinary bounded energy models, pass an `ase.neighborlist.NewPrimitiveNeighborList` as `neighbor_list` with the model cutoff, `bothways=True` and `self_interaction=False`. Grid models require the native search.
+For bounded spin and grid models, leave `nlist_backend` on `"auto"` or set it to `"native"`. Grid models cannot use an external list. [Uni-Mol](../model/representations/unimol.md) uses the complete molecule.
+
+For an ordinary bounded energy model, you can pass a dedicated `ase.neighborlist.NewPrimitiveNeighborList` as `neighbor_list`. Use the model cutoff, `bothways=True` and `self_interaction=False`. Leave `nlist_backend` at its default. Evaluation updates the list's cache and may change its cutoffs and pair options. Keep a separate list for each model instance.
 
 ### Full neighborhoods
 

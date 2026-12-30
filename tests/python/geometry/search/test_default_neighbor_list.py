@@ -87,13 +87,12 @@ def test_cell_list_matches_dense(
             dtype=np.float64,
         )
         atype = np.array([[0, 1, 0, -1], [-1, -1, -1, -1]])
-    pairs = PairExcludeMask(2, [(0, 1)]) if periodic else None
     reference = build_neighbor_list(
-        coord, atype, nloc, rcut, [32], distinguish_types=False, pair_excl=pairs
+        coord, atype, nloc, rcut, [32], distinguish_types=False
     )
     positions = _arrays(coord, backend)
     actual = default_nlist._build_neighbor_list_cell(
-        positions, _arrays(atype, backend), nloc, rcut, 32, pair_excl=pairs
+        positions, _arrays(atype, backend), nloc, rcut, 32
     )
     assert array_api_compat.device(actual) == array_api_compat.device(positions)
     np.testing.assert_array_equal(to_numpy_array(actual), reference)

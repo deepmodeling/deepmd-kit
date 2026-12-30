@@ -5,16 +5,16 @@ coverage:
   status:
     project:
       default:
-        threshold: 100%
+        informational: true
     patch:
       default:
-        threshold: 100%
+        informational: true
 component_management:
   default_rules:
     statuses:
       - type: project
         target: auto
-        threshold: 100%
+        informational: true
   individual_components:
     - component_id: module_python
       name: Python

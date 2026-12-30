@@ -59,11 +59,13 @@ python -m pytest -q -rs "$root/tests/python/cli/test_argument_parser.py"
 
 For an editable installation, the module path should point into
 `src/python/deepmd/` in your checkout. Check the selected tests and
-skip reasons. Remove your temporary files after inspecting the results.
+skip reasons.
 
 - For [model components](doc/development/create-a-model.md), compare the
-  physical outputs and the gradients the task uses. Start from the
-  [water input](examples/quickstart/dpa4c.json).
+  physical outputs and the gradients the task uses. To run the
+  [water input](examples/quickstart/dpa4c.json) with its data, run
+  `dp skills example water` from the temporary directory. Change to
+  `water/` and run `dp train quickstart/dpa4c.json`.
 - For [native changes](doc/development/cmake.md), build the affected
   target and run CTest in the build directory. Exercise the installed
   client. Native tests live under `tests/cpp/`, host tests under
@@ -74,13 +76,16 @@ skip reasons. Remove your temporary files after inspecting the results.
 - For [documentation](doc/README), build and preview the site. Run edited
   commands and code samples in the documented working directory.
 
+Return to the repository root and remove your temporary files after
+inspecting the results.
+
 ## Submit and review
 
-Return to the repository root. The [pre-commit checks](.pre-commit-config.yaml)
-cover Python, native code, documentation and build files. Use `prek install`
-to enable the hooks locally. Some hooks rewrite files. Review the staged
-changes, including any generated edits, and exclude local data and build
-products.
+The [pre-commit checks](.pre-commit-config.yaml) cover Python, native code,
+documentation and build files. To enable the hooks locally, install `prek`
+with `python -m pip install prek`, then run `prek install`.
+Some hooks rewrite files. Review the staged changes, including any
+generated edits, and exclude local data and build products.
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) for commit
 messages and pull request titles, for example

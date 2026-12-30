@@ -8,6 +8,7 @@ from dataclasses import (
 import pytest
 import torch
 
+from deepmd.config.factory import get_model as get_model_dp
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -19,11 +20,20 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     NeighborSelection,
 )
+from deepmd.execution.bindings.models import (
+    SpinModel,
+)
 from deepmd.execution.descriptors.dpa2 import (
     DescrptDPA2,
 )
 from deepmd.execution.descriptors.dpa3 import (
     DescrptDPA3,
+)
+from deepmd.execution.geometry.spin import (
+    build_spin_graph,
+)
+from deepmd.execution.graph import (
+    GraphInputs,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -32,8 +42,14 @@ from deepmd.execution.runtime.env import (
 from ....cases.data.exchange import (
     _self_comm_dict,
 )
+from ....cases.models.virtual_spin import (
+    SPIN_DPA3_DATA,
+)
 from ....cases.seed import (
     GLOBAL_SEED,
+)
+from .bounded_graph import (
+    _set_slot_statistics,
 )
 
 
@@ -89,13 +105,7 @@ def _descriptor(name: str) -> DescrptDPA2 | DescrptDPA3:
 def test_halo_exchange(name: str, exchange: str) -> None:
     """Only features follow the owner, each image keeps its own displacement."""
     desc = _descriptor(name).to(DEVICE)
-    means, scales = desc.get_stat_mean_and_stddev()
-    for mean, scale in zip(means, scales, strict=True):
-        values = torch.linspace(
-            0.05, 0.2, mean.numel(), dtype=mean.dtype, device=DEVICE
-        )
-        mean.copy_(values.reshape_as(mean))
-        scale.add_(mean)
+    _set_slot_statistics(desc)
 
     # Each center sees both the neighboring atom and its periodic image.
     # The second frame has different bond lengths and type assignments.
@@ -151,23 +161,63 @@ def test_halo_exchange(name: str, exchange: str) -> None:
     )
 
 
-def test_spin_exchange() -> None:
-    """Reverse exchange adds each ghost gradient to its own real or virtual site."""
-    block = _descriptor("repflow").repflows
-    owners = torch.tensor([1, 0, 1], dtype=torch.int32, device="cpu")
-    comm = _self_comm_dict(owners, nlocal=2)
-    # Owned and ghost blocks each store real rows before virtual rows.
-    comm["site_index"] = torch.tensor(
-        [[0, 2], [1, 3], [4, 7], [5, 8], [6, 9]], device=DEVICE
-    )
-    rows = torch.arange(10 * block.n_dim, dtype=torch.float64, device=DEVICE).reshape(
-        10, block.n_dim
-    )
-    rows.requires_grad_()
-    actual = block._exchange_ghosts_graph(rows, comm)
-    expected = rows[[0, 1, 2, 3, 1, 0, 1, 3, 2, 3]]
-    torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(
-        torch.autograd.grad(actual.square().sum(), rows),
-        torch.autograd.grad(expected.square().sum(), rows),
-    )
+def test_spin_dpa3_eager_parity() -> None:
+    """A physical halo carries both sites as the spin changes at fixed geometry."""
+    model = SpinModel.deserialize(get_model_dp(SPIN_DPA3_DATA).serialize())
+    model.cpu().eval()
+    box = torch.eye(3, dtype=torch.float64) * 12.32
+    coord = box.new_tensor([[1.0, 1.3, 1.3], [2.06, 1.5, 1.4], [9.2, 1.3, 1.3]])
+    atype = torch.tensor([0, 1, 0])
+    spin = torch.zeros_like(coord)
+    spin[0, 0], spin[2, 0] = -2.0, 2.0
+
+    # Across the periodic boundary the two magnetic atoms are 4.12 Å apart.
+    # Their virtual sites enter the 4 Å cutoff for only one spin orientation.
+    nloc = len(coord)
+    owners = torch.tensor([2, 0, 1], dtype=torch.int32)
+    mapping = torch.cat((torch.arange(nloc), owners))
+    extended = coord[mapping]
+    extended[nloc] -= box[0]
+    extended[nloc + 1 :] += box[0]
+    comm = _self_comm_dict(owners, nloc)
+    offset = model.virtual_displacement(spin, atype, model.virtual_scale_mask)
+    radius = model.get_rcut() + 2 * torch.linalg.vector_norm(offset, dim=-1).max()
+    candidates = torch.cdist(coord, extended).fill_diagonal_(torch.inf) <= radius
+    dst, src = torch.where(candidates)
+    edges = torch.stack((src, dst))
+    mask = torch.ones_like(src, dtype=torch.bool)
+
+    for interacting, moment in ((True, spin), (False, -spin)):
+        moments = moment[mapping]
+        batch = build_spin_graph(
+            model,
+            extended,
+            atype[mapping],
+            moments,
+            torch.tensor([len(mapping)]),
+            torch.tensor([nloc]),
+            edges,
+            mask,
+        )
+        inputs = GraphInputs.from_graph(
+            batch.graph, batch.atype, n_local=batch.graph.n_local, spin=moments
+        )
+        result = inputs.evaluate(model, {}, comm_dict=comm, do_atomic_virial=True)
+        mapped = inputs.evaluate(
+            model, {}, comm_dict={"owner_index": mapping}, do_atomic_virial=True
+        )
+        torch.testing.assert_close(result, mapped, atol=1e-12, rtol=0)
+        assert bool(result["force_mag"][nloc:].any()) == interacting
+        expected = model(
+            coord[None], atype[None], moment[None], box[None], do_atomic_virial=True
+        )
+        for key in ("force", "force_mag", "atom_virial"):
+            local, halo = result[key].split(nloc)
+            actual = local.index_add(0, owners, halo)
+            torch.testing.assert_close(actual, expected[key][0], atol=1e-12, rtol=0)
+        for key in ("atom_energy", "mask_mag"):
+            torch.testing.assert_close(
+                result[key][:nloc], expected[key][0], atol=1e-12, rtol=0
+            )
+        for key in ("energy", "virial"):
+            torch.testing.assert_close(result[key], expected[key], atol=1e-12, rtol=0)

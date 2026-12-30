@@ -36,3 +36,11 @@ SPINS = np.array(
 # A 0.9 Å Ni-Ni pair activates both analytical repulsion and magnetic forces.
 ZBL_COORDS = COORDS.copy()
 ZBL_COORDS[0, 1] = [1.9, 1.0, 1.0]
+
+
+def system(coord: np.ndarray, *, spin: bool = True) -> dict[str, np.ndarray]:
+    """Return the six-site input fields consumed by the native clients."""
+    fields = {"coord": coord, "atype": ATYPES, "box": CELL}
+    if spin:
+        fields["spin"] = SPINS
+    return fields

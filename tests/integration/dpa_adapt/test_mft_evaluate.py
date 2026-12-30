@@ -16,6 +16,9 @@ from dpa_adapt import (
     DPAFineTuner,
     MFTFineTuner,
 )
+from dpa_adapt.evaluation import (
+    NeuralTask,
+)
 
 
 @pytest.mark.parametrize("task", ["ener", "property"])
@@ -83,18 +86,36 @@ def test_joint_training_and_evaluation(
     np.testing.assert_allclose(result.predictions, expected)
     assert result.mae == pytest.approx(np.mean(np.abs(expected - labels)))
     assert result.rmse == pytest.approx(np.sqrt(np.mean((expected - labels) ** 2)))
+
     if task == "property":
         np.testing.assert_allclose(
             tuner.predict(systems_npy[1]).predictions, expected[:1]
         )
-        path = tuner.freeze(str(tmp_path / "property.pte"))
+        rejected_dir = tmp_path / "rejected"
+        for suffix in (".pt", ".dp", ".pth"):
+            with pytest.raises(ValueError, match=r"\.pte or \.pt2"):
+                tuner.freeze(rejected_dir / f"property{suffix}")
+        assert not rejected_dir.exists()
+        path = tuner.freeze()
+        assert path == str((tmp_path / "frozen_model.pte").absolute())
         with DeepEval(path) as frozen:
             np.testing.assert_allclose(
                 frozen.eval(coords, cells, [0, 1], fparam=fparam)[0], expected
             )
     else:
+        selected = NeuralTask(str(output / "model.ckpt-2.pt"), head=name, kind=task)
+        summary = selected.evaluate(
+            [systems_npy[1], *systems_npy], include_arrays=False
+        )
+        assert set(summary) == {"mae", "rmse", "r2", "n_frames", "n_systems"}
+        for key, value in summary.items():
+            assert value == pytest.approx(result[key])
         with pytest.raises(RuntimeError, match="only supported"):
             tuner.predict(systems_npy)
+        path = tuner.freeze(tmp_path / "downstream.001")
+        assert path == str((tmp_path / "downstream.001.pte").absolute())
+        with DeepEval(path) as frozen:
+            np.testing.assert_allclose(frozen.eval(coords, cells, [0, 1])[0], expected)
 
 
 def test_evaluate_missing_checkpoint(tmp_path: Path) -> None:

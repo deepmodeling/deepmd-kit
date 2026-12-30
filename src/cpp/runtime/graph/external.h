@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "graph/ranked.h"
+#include "host/frame.h"
 
 namespace deepmd::runtime {
 

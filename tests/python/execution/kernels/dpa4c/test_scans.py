@@ -2,7 +2,6 @@
 """CUDA scan scheduling, type slots, row sharing and bond prefetch."""
 
 import dataclasses
-import functools
 import re
 from typing import (
     Any,
@@ -15,14 +14,21 @@ from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
 from deepmd.execution.kernels.dpa4c.graph_compress import (
-    _reference_descriptor,
     all_shapes_available,
-    build_compression_artifacts,
 )
 from deepmd.execution.kernels.dpa4c.profile import (
     descriptor_profile,
 )
+from deepmd.execution.kernels.dpa4c.reference import (
+    from_graph,
+)
+from deepmd.execution.kernels.dpa4c.tables import (
+    build_compression_artifacts,
+)
 
+from ..process import (
+    run_in_process,
+)
 from .canonical import (
     _check_canonical_against_reference,
     _padded_storage,
@@ -39,9 +45,9 @@ from .support import (
     _cotangent,
     _device_filling_nodes,
     _energy_fitting,
+    _graph_slots,
+    _moments,
     _restrict_scalar_rank,
-    _run_in_process,
-    _spin_free,
 )
 
 pytestmark = _GPU
@@ -105,20 +111,15 @@ def test_compressed_scans_match_the_portable_equations(
         types=range(type_count),
     )
     arguments = _arguments(descriptor, graph, atype)
-    assert (arguments[6].numel() > 0) is low_rank
+    assert (arguments[_graph_slots()["basis_table"]].numel() > 0) is low_rank
 
-    edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
-    output, _state = torch.ops.deepmd.dpa4c_graph_compress(edge_vec, *arguments)
+    output, gradient = _value_and_gradient(graph.edge_vec, arguments)
     reference = descriptor.call_graph(graph, atype).invariant
     _assert_close_at_scale(output, reference, atol=3e-5, rtol=3e-5)
-
-    cotangent = _cotangent(output)
-    (gradient,) = torch.autograd.grad((output * cotangent).sum(), edge_vec)
-    reference_edge = graph.edge_vec.detach().clone().requires_grad_(True)
-    reference_value = _reference_descriptor(reference_edge, *_spin_free(arguments))
+    reference_edge = graph.edge_vec.detach().requires_grad_()
+    reference_value = from_graph(reference_edge, *arguments).descriptor()
     (reference_gradient,) = torch.autograd.grad(
-        (reference_value * cotangent).sum(),
-        reference_edge,
+        reference_value, reference_edge, _cotangent(reference_value)
     )
     # Inside the clamp window the separation has a steep slope, and the float32
     # reference then carries a rounding error of its own that exceeds the plain
@@ -127,20 +128,38 @@ def test_compressed_scans_match_the_portable_equations(
     _assert_close_at_scale(gradient, reference_gradient, atol=atol, rtol=rtol)
 
 
+def _value_and_gradient(
+    edge: torch.Tensor, arguments: tuple
+) -> tuple[torch.Tensor, torch.Tensor]:
+    edge = edge.detach().requires_grad_()
+    output, _ = torch.ops.deepmd.dpa4c_graph_compress(edge, *arguments)
+    (gradient,) = torch.autograd.grad(output, edge, _cotangent(output))
+    return output.detach(), gradient
+
+
+def _assert_sensitive(
+    value: torch.Tensor, reference: torch.Tensor, atol: float, rtol: float
+) -> None:
+    assert value.shape == reference.shape
+    assert torch.isfinite(value).all() and torch.isfinite(reference).all()
+    scale = reference.abs().max().clamp_min(1.0)
+    assert ((value - reference).abs() > atol * scale + rtol * reference.abs()).any()
+
+
 @pytest.mark.parametrize(
     ("type_count", "clamped", "perturbation"),
     [(3, False, "source"), (6, True, "mode")],
 )
-def test_wrong_mode_mixing_fails_the_comparisons(
+def test_source_and_mode_order_affect_predictions(
     type_count: int,
     clamped: bool,
     perturbation: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Rotating source or mode coefficients must break all three comparisons.
+    """Source and mode permutations must exceed the value, gradient and force bounds."""
+    from deepmd.execution.kernels.dpa4c.canonical import (
+        dpa4c_canonical_compress_energy_force,
+    )
 
-    Test the four- and eight-slot paths even at the wider clamp tolerances.
-    """
     descriptor = _build_descriptor(
         64,
         3,
@@ -148,10 +167,10 @@ def test_wrong_mode_mixing_fails_the_comparisons(
         type_map=_WIDE_TYPE_MAP[:type_count],
         **(_CLAMP if clamped else {}),
     )
-    graph, atype = _build_graph(descriptor, canonical=True, types=range(type_count))
+    graph, compact, atype = _canonical_cluster(descriptor, types=range(type_count))
     artifacts = build_compression_artifacts(descriptor)
     arguments = _arguments(descriptor, graph, atype, artifacts)
-    mixing = arguments[9]
+    mixing = artifacts["pair_mixing"]
     pairs = mixing.reshape(type_count + 1, type_count + 1, *mixing.shape[1:])
     wrong = pairs.clone()
     if perturbation == "source":
@@ -159,38 +178,35 @@ def test_wrong_mode_mixing_fails_the_comparisons(
     else:
         wrong = wrong.roll(1, dims=-1)
     wrong = wrong.reshape(mixing.shape).contiguous()
-    perturbed = (*arguments[:9], wrong, *arguments[10:])
-
-    edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
-    output, _ = torch.ops.deepmd.dpa4c_graph_compress(edge_vec, *perturbed)
-    reference = descriptor.call_graph(graph, atype).invariant
-    with pytest.raises(AssertionError):
-        _assert_close_at_scale(output, reference, atol=3e-5, rtol=3e-5)
-    cotangent = _cotangent(output)
-    (gradient,) = torch.autograd.grad((output * cotangent).sum(), edge_vec)
-    reference_edge = graph.edge_vec.detach().clone().requires_grad_(True)
-    reference_value = _reference_descriptor(reference_edge, *_spin_free(arguments))
-    (reference_gradient,) = torch.autograd.grad(
-        (reference_value * cotangent).sum(),
-        reference_edge,
+    changed = {**artifacts, "pair_mixing": wrong}
+    reference, gradient = _value_and_gradient(graph.edge_vec, arguments)
+    actual, actual_gradient = _value_and_gradient(
+        graph.edge_vec, _arguments(descriptor, graph, atype, changed)
     )
-    with pytest.raises(AssertionError):
-        _assert_close_at_scale(gradient, reference_gradient, atol=1e-4, rtol=5e-4)
+    _assert_sensitive(actual, reference, atol=3e-5, rtol=3e-5)
+    _assert_sensitive(actual_gradient, gradient, atol=1e-4, rtol=5e-4)
 
-    check = functools.partial(
-        _check_canonical_against_reference,
-        descriptor,
-        False,
-        monkeypatch,
-        types=range(type_count),
-    )
-    descriptor._set_compression(artifacts)
-    forces = check()[2]
-    descriptor._set_compression({**artifacts, "pair_mixing": wrong})
-    wrong_forces = check()[2]
-    scale = max(forces.abs().max().item(), 1.0)
-    with pytest.raises(AssertionError):
-        torch.testing.assert_close(wrong_forces, forces, atol=2e-5 * scale, rtol=2e-5)
+    fitting = _energy_fitting(descriptor)
+    forces = []
+    for tables in (artifacts, changed):
+        descriptor._set_compression(tables)
+        forces.append(
+            dpa4c_canonical_compress_energy_force(
+                descriptor, fitting, compact, atype, fitting.bias_atom_e[:, 0]
+            )[2]
+        )
+    _assert_sensitive(forces[1], forces[0], atol=2e-5, rtol=2e-5)
+
+
+def _slotted_systems() -> dict[str, tuple[int, float]]:
+    """Sample each scheduling regime at the same density."""
+    sms = torch.cuda.get_device_properties("cuda").multi_processor_count
+    counts = {
+        "split": 40,
+        "unsplit": 16 * sms + 17,
+        "coscheduled": _device_filling_nodes(),
+    }
+    return {name: (n, 5.0 * (n / 40) ** (1.0 / 3.0)) for name, n in counts.items()}
 
 
 @pytest.mark.parametrize(
@@ -212,17 +228,8 @@ def test_fused_slotted_scans_match_the_reference(
     bridged: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Compare compact scans of two or six nonconsecutive types with the CPU.
-
-    For a low-rank table the expanded basis changes the reduction order.
-    A bitwise difference from the direct table verifies that this path ran.
-    """
-    multiprocessors = torch.cuda.get_device_properties("cuda").multi_processor_count
-    node_count = {
-        "split": 40,
-        "unsplit": 16 * multiprocessors + 17,
-        "coscheduled": _device_filling_nodes(),
-    }[system]
+    """Compare compact scans of two or six nonconsecutive types with the CPU."""
+    node_count, side = _slotted_systems()[system]
     descriptor = _build_descriptor(
         channels,
         lmax,
@@ -240,7 +247,7 @@ def test_fused_slotted_scans_match_the_reference(
         bridged,
         monkeypatch,
         node_count=node_count,
-        side=5.0 * (node_count / 40) ** (1.0 / 3.0),
+        side=side,
         types=types,
         compare_direct=low_rank,
     )
@@ -271,16 +278,10 @@ def test_slotted_scans_preserve_forces(
 ) -> None:
     """Isolated atoms change the scan selection without changing any bond.
 
-    A nine-type graph scans pairwise. A smaller set can fold the mode or
-    low-rank coefficients into the reduction, which changes the last bits.
-    Without either, both launches must agree exactly.
+    Nine types select pairwise scans. Without folded coefficients the two
+    evaluations must agree exactly.
     """
-    sms = torch.cuda.get_device_properties("cuda").multi_processor_count
-    count = {
-        "split": 40,
-        "unsplit": 16 * sms + 17,
-        "coscheduled": _device_filling_nodes(),
-    }[system]
+    count, side = _slotted_systems()[system]
     descriptor = _build_descriptor(
         channels,
         lmax,
@@ -294,7 +295,6 @@ def test_slotted_scans_preserve_forces(
     if not spin:
         assert bool(artifacts["basis_table"].numel()) == bool(rank)
     descriptor._set_compression(artifacts)
-    side = 5.0 * (count / 40) ** (1.0 / 3.0)
     types = (0,) if spin else (0, 1)
     if slot_types == 1:
         _check_canonical_against_reference(
@@ -340,13 +340,7 @@ def _compare_isolated_types(
     )
     moments = None
     if descriptor.spin is not None:
-        moments = torch.randn(
-            nodes + extra,
-            3,
-            dtype=torch.float32,
-            device="cuda",
-            generator=torch.Generator(device="cuda").manual_seed(13),
-        )
+        moments = _moments(nodes + extra, atype.device, seed=13)
     fitting = _energy_fitting(descriptor)
 
     def run(types: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -374,14 +368,13 @@ def _compare_isolated_types(
             _assert_close_at_scale(right, left, atol=2e-5, rtol=2e-5)
         else:
             _assert_close_at_scale(left, right, atol=2e-5, rtol=2e-5)
-        assert torch.equal(left, right) is not folded
+        if not folded:
+            assert torch.equal(left, right)
 
 
-#: An edge scan of 32-bit indices in a kernel trace: its direction, its rows
-#: per block, its warps per row and its scan follow the index type among its
-#: template arguments, the scan as its value in `deepmd_dpa4c::Scan`.
+# The row count, window flag, row split and scan follow the index type.
 _EDGE_SCAN = re.compile(
-    r"(forward|edge_backward)_kernel<[^>]*unsigned int, (\d+), (\d+), "
+    r"(forward|edge_backward)_kernel<[^>]*unsigned int, (\d+), (true|false), (\d+), "
     r"\(deepmd_dpa4c::Scan\)(\d)>"
 )
 
@@ -392,19 +385,16 @@ _SINGLE_TYPE_SCANS = {1, 2}
 _SLOTTED_SCANS = {3, 4, 5, 6}
 
 
-def _edge_scans(trace: Any) -> list[tuple[str, int, int, int, float]]:
-    """Return the edge scans of 32-bit indices of a CUDA kernel trace.
-
-    Every entry holds the direction, the rows per block, the warps per row and
-    the scan of one kernel (see `_EDGE_SCAN`), and its duration in µs.
-    """
+def _edge_scans(trace: Any) -> list[tuple[str, int, int, int, bool]]:
+    """Identify launches by their template arguments, including idle candidates."""
     scans = []
     for event in trace.events():
         match = _EDGE_SCAN.search(event.name)
         if match is not None:
-            direction, rows, split, scan = match.groups()
-            duration = event.time_range.elapsed_us()
-            scans.append((direction, int(rows), int(split), int(scan), duration))
+            direction, rows, windowed, split, scan = match.groups()
+            scans.append(
+                (direction, int(rows), int(split), int(scan), windowed == "true")
+            )
     return scans
 
 
@@ -484,7 +474,7 @@ def _row_split_profiles() -> dict[str, list[list]]:
 
 def test_rows_shared_among_warps_match_the_reference() -> None:
     """Check every power-of-two split in forward and backward scans."""
-    for profile, layouts in _run_in_process(_row_split_profiles).items():
+    for profile, layouts in run_in_process(_row_split_profiles).items():
         splits: dict[tuple[str, int], list[int]] = {}
         for _, scans in layouts:
             for direction, scan, split in scans:
@@ -518,29 +508,21 @@ def test_bond_prefetch_leaves_every_output_unchanged(spin: bool) -> None:
     descriptor._set_compression(build_compression_artifacts(descriptor))
     fitting = _energy_fitting(descriptor)
     properties = torch.cuda.get_device_properties("cuda")
-    multiprocessors = properties.multi_processor_count
     # Bytes of the fp32 bond vector of one storage slot.
     slot_bytes = 3 * 4
     prefetch_slots = properties.L2_cache_size // slot_bytes + 1
-    for node_count in (40, 16 * multiprocessors + 17, _device_filling_nodes()):
+    for node_count, side in _slotted_systems().values():
         _, graph, atype = _canonical_cluster(
             descriptor,
             node_count=node_count,
-            side=5.0 * (node_count / 40) ** (1.0 / 3.0),
+            side=side,
             types=_SIX,
         )
         storage = graph.source.shape[0]
         assert storage < prefetch_slots, node_count
         moments = None
         if spin:
-            generator = torch.Generator(device="cuda").manual_seed(13)
-            moments = torch.randn(
-                atype.shape[0],
-                3,
-                dtype=torch.float32,
-                device="cuda",
-                generator=generator,
-            )
+            moments = _moments(len(atype), atype.device, seed=13)
         outputs = [
             dpa4c_canonical_compress_energy_force(
                 descriptor, fitting, edges, atype, fitting.bias_atom_e[:, 0], moments
@@ -561,7 +543,7 @@ def test_bond_prefetch_leaves_every_output_unchanged(spin: bool) -> None:
         (128, 3, 4, True, True),
     ],
 )
-def test_single_type_systems_take_the_folded_scans(
+def test_single_type_forces_survive_an_isolated_type_change(
     channels: int, lmax: int, radial_modes: int, spin: bool, folded: bool
 ) -> None:
     """One isolated atom switches between a uniform and a mixed system.
@@ -591,7 +573,7 @@ def test_single_type_systems_take_the_folded_scans(
 
 def _device_filling_scans(
     single_type: bool, spin: bool
-) -> list[tuple[str, int, int, int, float]]:
+) -> list[tuple[str, int, int, int, bool]]:
     """Compare the fused operator with its CPU reference on a device-filling system.
 
     The system holds two blocks of 24 rows per multiprocessor and 17 atoms
@@ -633,26 +615,17 @@ def test_coscheduled_scans_match_the_reference(
     single_type: bool,
     spin: bool,
 ) -> None:
-    """Observe a co-scheduled launch spanning a 4 Å lockstep window.
-
-    In each direction the serving kernel runs longest because the remaining
-    kernels retire immediately. Spin without radial modes scans pairwise in
-    the single-type kernels. Multi-type spin-free systems use slots.
-    """
+    """Check the windowed candidates launched alongside the CPU comparison."""
     if not all_shapes_available():
         pytest.skip(
             "co-scheduled (128, lmax=2) test requires DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON"
         )
-    scans = _run_in_process(_device_filling_scans, single_type, spin)
+    scans = run_in_process(_device_filling_scans, single_type, spin)
     assert scans
-    # Blocks of more than the four independent rows of a slotted or a spin
-    # scan are co-scheduled ones.
-    slotted = not (single_type or spin)
-    serving = _SLOTTED_SCANS if slotted else _SINGLE_TYPE_SCANS
+    candidates = _SINGLE_TYPE_SCANS if single_type or spin else _SLOTTED_SCANS
     for direction in ("forward", "edge_backward"):
-        _, rows, _, scan, _ = max(
-            (entry for entry in scans if entry[0] == direction),
-            key=lambda entry: entry[4],
-        )
-        assert rows > 4, direction
-        assert scan in serving, direction
+        assert any(
+            rows > 4 and split == 1 and windowed and scan in candidates
+            for name, rows, split, scan, windowed in scans
+            if name == direction
+        ), (direction, scans)

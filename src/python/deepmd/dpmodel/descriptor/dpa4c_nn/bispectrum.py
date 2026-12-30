@@ -13,6 +13,7 @@ from dataclasses import (
 )
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
 import numpy as np
@@ -238,7 +239,7 @@ def build_bispectrum_layout(
     ValueError
         If the rank profile does not match ``lmax``.
     """
-    triples = enumerate_degree_triples(lmax)
+    triples, coupling_tables = _coupling_tables(lmax)
     ranks = tuple(int(rank) for rank in ranks)
     if len(ranks) != lmax:
         raise ValueError(f"`ranks` must contain {lmax} entries, got {len(ranks)}")
@@ -254,7 +255,6 @@ def build_bispectrum_layout(
             probe_offsets=(0,),
         )
 
-    _, coupling_tables = _coupling_tables(lmax)
     coupling_offsets = [0]
     probe_offsets = [0]
     coupling_parts = []
@@ -286,11 +286,10 @@ def derive_bispectrum_ranks(
     The exact degree Gram determines a degree-one block up to the physical
     rotation group, but for degree two it determines the packed coefficients
     only up to O(5), of which the physical rotations form a three-parameter
-    subgroup. The cubic contractions resolve the remaining orientation for the
-    probed channels alone, so ``K_2`` trades that resolution against the width
-    of the cubic and quartic blocks. Raising ``K_2`` to ``C_2`` was measured to
-    give a small accuracy gain that does not justify the wider invariant
-    output, so the compact profile is fixed.
+    subgroup. The cubic contractions probe the remaining orientation.
+    The probe ranks are ``K_1 = C_2``, ``K_2 = 2`` and ``K_l = 1`` for ``l > 2``,
+    where ``C_2`` is the number of degree-two channels. ``K_2`` affects the
+    widths of both the cubic and quartic blocks.
 
     Parameters
     ----------
@@ -313,3 +312,61 @@ def derive_bispectrum_ranks(
             f"{len(degree_channels)}"
         )
     return [int(degree_channels[2]), 2] + [1] * (len(degree_channels) - 3)
+
+
+def contract_bispectrum(
+    coupling: Any,
+    value_1: Any,
+    value_2: Any,
+    value_3: Any,
+    xp: Any,
+) -> Any:
+    """Contract one angular coupling without backend-specific ``einsum``.
+
+    Parameters
+    ----------
+    coupling
+        Cartesian Gaunt tensor with shape
+        ``(2 * l1 + 1, 2 * l2 + 1, 2 * l3 + 1)``.
+    value_1
+        First degree block with shape ``(N, 2 * l1 + 1, K_1)``.
+    value_2
+        Second degree block with shape ``(N, 2 * l2 + 1, K_2)``.
+    value_3
+        Third degree block with shape ``(N, 2 * l3 + 1, K_3)``.
+    xp
+        Array namespace associated with the degree blocks.
+
+    Returns
+    -------
+    Any
+        Ordered contractions with shape ``(N, K_1 * K_2 * K_3)``.
+    """
+    n_nodes = value_1.shape[0]
+    rank_1 = value_1.shape[-1]
+    rank_2 = value_2.shape[-1]
+    rank_3 = value_3.shape[-1]
+    dim_1, dim_2, dim_3 = coupling.shape
+
+    first = xp.matmul(
+        xp.permute_dims(value_1, (0, 2, 1)),
+        xp.reshape(coupling, (dim_1, dim_2 * dim_3)),
+    )
+    first = xp.reshape(first, (n_nodes, rank_1, dim_2, dim_3))
+    first = xp.reshape(
+        xp.permute_dims(first, (0, 1, 3, 2)),
+        (n_nodes, rank_1 * dim_3, dim_2),
+    )
+    second = xp.matmul(first, value_2)
+    second = xp.reshape(
+        second,
+        (n_nodes, rank_1, dim_3, rank_2),
+    )
+    second = xp.reshape(
+        xp.permute_dims(second, (0, 1, 3, 2)),
+        (n_nodes, rank_1 * rank_2, dim_3),
+    )
+    return xp.reshape(
+        xp.matmul(second, value_3),
+        (n_nodes, rank_1 * rank_2 * rank_3),
+    )

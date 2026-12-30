@@ -1,23 +1,23 @@
 # Match a model to your data
 
 For a first interatomic potential, follow the {ref}`water quickstart <water-example>`.
-If you already have weights, [inspect the checkpoint](inspect.md) to identify the task and type order before changing the training input.
+If you already have weights, [inspect the checkpoint](inspect.md) for the task and type order, then [check the pretrained model](pretrained.md) on your target system.
 
 ## Choose the prediction
 
 | What you want to predict                         | Model and data requirements                                                                                                                                                                      |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Potential energy, forces and virial              | [Fit an energy](../outputs/energy.md) and differentiate it with respect to atomic coordinates and cell deformation. Use [spin energy](../outputs/spin.md) for magnetic degrees of freedom.       |
-| Energy curvature or its action on a displacement | Use [Hessian or Hessian-vector targets](../outputs/hessian.md). Keep the differentiable checkpoint for on-demand derivatives.                                                                    |
+| Energy curvature or its action on a displacement | Request a [Hessian](../outputs/hessian.md) from an energy checkpoint with differentiable forces. To train on curvature, supply full reference matrices for the full or projected loss.           |
 | A dipole or polarizability                       | Use a [tensor fitting](../outputs/tensor.md) and a descriptor with a rotation basis, such as SE-A.                                                                                               |
-| An invariant property                            | Match the [property](../outputs/property.md) dimension and atomic or frame reduction to the labels.                                                                                              |
+| An invariant property                            | Supply one value per frame for each [property](../outputs/property.md) component. Sum atomic contributions for extensive properties or average them for intensive properties.                    |
 | Electronic structure                             | Choose [density of states](../outputs/dos.md) for an energy grid, [populations](../outputs/population.md) for atom labels or [electron density](../outputs/density.md) for spatial query points. |
 | A molecular representation from conformations    | See the [Uni-Mol workflow](../representations/unimol.md) for its input and training objectives.                                                                                                  |
 
 ## Read the model definition
 
 The quickstart selects a [DPA4C](../representations/dpa4c.md) energy model in `quickstart/dpa4c.json`.
-The `preset` supplies the architecture. Fields written alongside it override its settings.
+The {ref}`preset <model-presets>` supplies the architecture. Fields written alongside it override its settings.
 
 ```{literalinclude} ../../../examples/quickstart/dpa4c.json
 ---
@@ -51,7 +51,9 @@ The [training input reference](../../train/train-input.rst) lists the accepted f
 ## Choose the representation and interactions
 
 - For a local model with separate neighbor counts by type, choose [SE-A](../representations/se-e2-a.md) for distances and angles. Use [SE-R](../representations/se-e2-r.md) for radial features or [SE-T](../representations/se-e3.md) to embed pairs of neighbors explicitly. A [hybrid](../representations/hybrid.md) can use a shorter cutoff for angular information.
-- To share networks across species, consider [type embeddings](../representations/type-embeddings.md) and [DPA-1](../representations/dpa1.md). For learned representations with multiple interaction layers, see [DPA-2](../representations/dpa2.md), [DPA3](../representations/dpa3.md), [DPA4](../representations/dpa4.md) and [DPA4C](../representations/dpa4c.md). To reuse learned parameters, start with a [pretrained model](pretrained.md).
+- To share networks across species, consider [type embeddings](../representations/type-embeddings.md) and [DPA-1](../representations/dpa1.md).
+- [DPA-2](../representations/dpa2.md) starts with a wide neighborhood and exchanges messages over shorter bonds. [DPA-3](../representations/dpa3.md) uses separate cutoffs for bonds and angles.
+- [DPA4](../representations/dpa4.md) resolves angular features about each bond axis. [DPA4C](../representations/dpa4c.md) supports radial tabulation at deployment with one or more blocks.
 - For additional physical interactions, choose a [long-range term](../interactions/long-range.md), a [sum of energies](../interactions/linear.md), a [short-range switch](../interactions/pairtab.md) or a [QM/MM correction](../interactions/dprc.md) according to what is already included in the labels.
 
 Choose the [cutoff and neighbor selection](neighbors.md) and [precision](precision.md) before [training](../../train/training.md).

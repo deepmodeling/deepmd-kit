@@ -10,10 +10,8 @@ derives from the pair distance::
 
 An empty basis-envelope series selects the raw basis, without ``E_p2``.
 
-Written as tensor operations this chain is cheap enough that the compiler
-inlines it into every consumer of ``env`` and ``rbf`` and re-evaluates it there,
-so a 96 MB pass is paid several times over. Behind an operator boundary it runs
-once.
+The fused operator computes the envelope with shape (E, 1) and the basis
+with shape (E, n_radial) once for all consumers.
 
 The basis frequencies are inference-time constants here and take no gradient;
 the path is only selected outside training.
@@ -23,7 +21,6 @@ from __future__ import (
     annotations,
 )
 
-import math
 from typing import (
     Any,
 )
@@ -33,6 +30,9 @@ from torch._subclasses.fake_tensor import (
     FakeTensor,
 )
 
+from deepmd.dpmodel.neighbor.cutoff import (
+    series_coefficients,
+)
 from deepmd.execution.kernels.dispatch import (
     bind_operator,
 )
@@ -47,7 +47,6 @@ __all__ = [
     "edge_radial",
     "make_cuda_edge_radial",
     "op_available",
-    "series_coefficients",
 ]
 
 BESSEL = 0
@@ -61,11 +60,6 @@ _MAX_SERIES = 16
 def op_available() -> bool:
     """Check the CUDA implementation and its coordinate pullback."""
     return supports_inference("dpa4_edge_radial")
-
-
-def series_coefficients(exponent: int) -> tuple[float, ...]:
-    """Positive binomial coefficients of the C3 envelope series."""
-    return tuple(float(math.comb(k + 3, 3)) for k in range(exponent))
 
 
 def supported(exponent_env: int, exponent_rbf: int) -> bool:
@@ -200,7 +194,7 @@ class EdgeRadialCuda:
         self._rcut = float(envelope.rcut)
         self._gaussian_coeff = float(basis.gaussian_coeff)
         self._basis_type = BESSEL if basis.basis_family == "bessel" else GAUSSIAN
-        self._env = series_coefficients(envelope.p)
+        self._env = envelope.coefficients
         self._rbf = series_coefficients(basis.exponent)
         self._series: tuple[torch.Tensor, torch.Tensor] | None = None
 
@@ -238,7 +232,7 @@ class EdgeRadialCuda:
             ``C3CutoffEnvelope`` and ``RadialBasis`` scaled by ``keep``.
         """
         env_series, rbf_series = self.series(edge_len.device)
-        return torch.ops.deepmd.dpa4_edge_radial(
+        return edge_radial(
             edge_len,
             keep,
             self._basis.adam_freqs,

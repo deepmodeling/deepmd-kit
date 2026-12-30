@@ -31,6 +31,21 @@ constexpr double ev_per_hartree = 27.21138602;
 constexpr int header_size = 12;
 static_assert(sizeof(double) == 8, "i-PI requires 64-bit floating-point data.");
 
+int read_port(const json& port, bool use_unix) {
+  if (!port.is_number_integer()) {
+    throw std::invalid_argument("port = " + port.dump() +
+                                " must be an integer.");
+  }
+  if (use_unix) {
+    return 0;
+  }
+  if (port < 1 || port > 65535) {
+    throw std::invalid_argument("TCP port = " + port.dump() +
+                                " must be in [1, 65535].");
+  }
+  return port.get<int>();
+}
+
 TypeMap read_type_map(const json& config) {
   const auto mapping = config.find("atom_type");
   if (mapping == config.end() || !mapping->is_object()) {
@@ -60,20 +75,30 @@ std::vector<int> read_atom_types(const std::string& file,
     throw std::runtime_error("cannot open file " + file);
   }
   // The socket library takes a signed byte count for the 3N coordinates.
-  constexpr auto max_atoms =
+  constexpr int64_t max_atoms =
       std::numeric_limits<int>::max() / (3 * sizeof(double));
-  int32_t count;
   std::string line;
-  if (!(xyz >> count) || count <= 0 || static_cast<size_t>(count) > max_atoms ||
-      !std::getline(xyz, line) || !std::getline(xyz, line)) {
-    throw std::invalid_argument("Invalid XYZ header in " + file);
+  std::getline(xyz, line);
+  std::istringstream header(line);
+  int64_t count;
+  if (!(header >> count) || count <= 0 || !(header >> std::ws).eof() ||
+      !std::getline(xyz, line)) {
+    throw std::invalid_argument(
+        "Invalid XYZ header in " + file +
+        ". Expected a positive atom count followed by a comment line.");
+  }
+  if (count > max_atoms) {
+    throw std::invalid_argument("Invalid XYZ header in " + file +
+                                ". The maximum atom count is " +
+                                std::to_string(max_atoms) + ".");
   }
   std::vector<int> types;
   types.reserve(count);
   for (int32_t i = 0; i < count; ++i) {
     if (!std::getline(xyz, line)) {
-      throw std::invalid_argument("Missing atom " + std::to_string(i + 1) +
-                                  " in " + file);
+      throw std::invalid_argument(
+          "Missing atom " + std::to_string(i + 1) + " in " + file +
+          ". Expected one record per atom after the comment line.");
     }
     std::istringstream row(line);
     std::string name, field;
@@ -83,8 +108,9 @@ std::vector<int> read_atom_types(const std::string& file,
       ++fields;
     }
     if (fields != 3 && fields != 6 && fields != 9) {
-      throw std::invalid_argument("Invalid XYZ record for atom " +
-                                  std::to_string(i + 1) + " in " + file);
+      throw std::invalid_argument(
+          "Invalid XYZ record for atom " + std::to_string(i + 1) + " in " +
+          file + ". Expected an atom name followed by 3, 6 or 9 fields.");
     }
     const auto type = mapping.find(name);
     if (type == mapping.end()) {
@@ -139,6 +165,10 @@ void transpose_and_scale(double* out, const double* in, double scale) {
 }
 
 void run(const json& config) {
+  const auto host = config.at("host").get<std::string>();
+  const bool use_unix = config.at("use_unix");
+  int port = read_port(config.at("port"), use_unix);
+  const bool verbose = config.at("verbose");
   const auto mapping = read_type_map(config);
   const auto types = read_atom_types(config.at("coord_file"), mapping);
   const int32_t natoms = types.size();
@@ -152,10 +182,7 @@ void run(const json& config) {
                                   std::to_string(ntypes) + ").");
     }
   }
-  const auto host = config.at("host").get<std::string>();
-  int port = config.at("port");
-  int inet = !config.at("use_unix").get<bool>();
-  const bool verbose = config.at("verbose");
+  int inet = !use_unix;
   int socket;
   open_socket_(&socket, &inet, &port, host.c_str());
 

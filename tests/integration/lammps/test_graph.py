@@ -12,25 +12,27 @@ import numpy as np
 import pytest
 
 from ...cases.data import (
+    nio,
     water,
+)
+from ...cases.deployment.expected import (
+    read_expected_ref,
 )
 from . import (
     constants,
 )
 from .models import (
     MODEL_DIR,
-    read_expected_ref,
 )
 from .pair import (
     CENTROID_ORDER,
     Lammps,
     atomic_lammps_commands,
     check_water,
+    check_water_outputs,
     run_pressure,
 )
 from .systems import (
-    ZBL_COORD,
-    ZBL_TYPES,
     write_lmp_data,
 )
 
@@ -101,13 +103,12 @@ def test_full_and_bounded_graph(lammps: Lammps, water_data: dict[str, Path]) -> 
     model = MODEL_DIR / "deeppot_dpa2_graph.pt2"
     reference = read_expected_ref(model.with_suffix(".expected"))["pbc"]
     data = water_data["metal"]
-    energy, ids, forces = check_water(data, model, reference)
+    energy, forces = check_water(data, model, reference)
     bounded = MODEL_DIR / "deeppot_dpa2_graph_bounded_ref.pt2"
     lammps.commands_list(atomic_lammps_commands(data, atom_map="yes"))
     lammps.command(f"pair_style deepmd {bounded}")
     lammps.command("pair_coeff * *")
     lammps.command("run 0")
-    np.testing.assert_array_equal(ids, lammps.numpy.extract_atom("id")[: len(ids)])
     assert energy == pytest.approx(lammps.get_thermo("pe"), rel=0, abs=1e-6)
     np.testing.assert_allclose(
         forces, lammps.gather_atoms("f", 1, 3), atol=1e-6, rtol=0
@@ -125,6 +126,36 @@ def test_periodic_images_require_map(
     lammps.command("pair_coeff * *")
     with pytest.raises(Exception, match="atom_modify map yes"):
         lammps.command("run 0")
+
+
+def test_hybrid_preserves_cross_interactions(lammps: Lammps) -> None:
+    """Mapping only type 1 must preserve the force of both cross-type LJ pairs."""
+    model = MODEL_DIR / "deeppot_sea.pt2"
+    lammps.commands_list(
+        [
+            "units metal",
+            "atom_style atomic",
+            "atom_modify map yes",
+            "region cell block 0 12 0 12 0 12",
+            "create_box 2 cell",
+            "create_atoms 1 single 5 5 5",
+            "create_atoms 1 single 6 5 5",
+            "create_atoms 2 single 5 7 5",
+            "mass * 1",
+            f"pair_style hybrid lj/cut 6 deepmd {model}",
+            "pair_coeff * * lj/cut 0.1 1",
+            "pair_coeff 1*2 1*2 deepmd O NULL",
+            "pair_coeff 2 2 lj/cut 0.1 1",
+            "run 0",
+        ]
+    )
+    # For sigma = 1 angstrom, the force on atom 3 comes only from LJ pairs.
+    displacement = np.array([[0.0, 2, 0], [-1.0, 2, 0]])
+    inverse_r2 = 1 / np.sum(displacement**2, axis=1)
+    inverse_r6 = inverse_r2**3
+    factors = 24 * 0.1 * inverse_r2 * inverse_r6 * (2 * inverse_r6 - 1)
+    force = np.array(lammps.gather_atoms("f", 1, 3)).reshape(-1, 3)
+    np.testing.assert_allclose(force[2], factors @ displacement, atol=1e-12, rtol=0)
 
 
 @pytest.mark.parametrize(
@@ -161,7 +192,7 @@ def test_zbl_atomic_tallies(lammps: Lammps, tmp_path: Path) -> None:
     ref = read_expected_ref(model.with_suffix(".expected"))["lammps"]
     assert np.max(np.abs(ref["f"])) > 1e2
     data = tmp_path / "nio.lmp"
-    write_lmp_data(water.BOX, ZBL_COORD, ZBL_TYPES, data)
+    write_lmp_data(water.BOX, nio.ZBL_COORDS[0], nio.ATYPES + 1, data)
     lammps.commands_list(atomic_lammps_commands(data, atom_map="yes", masses=(58, 16)))
     lammps.commands_list(
         [
@@ -201,7 +232,4 @@ def test_single_rank_exchange_archive(
     lammps.command(f"pair_style deepmd {model}")
     lammps.command("pair_coeff * *")
     lammps.command("run 0")
-    assert lammps.get_thermo("pe") == pytest.approx(reference["expected_e"].sum())
-    assert np.array(lammps.gather_atoms("f", 1, 3)) == pytest.approx(
-        reference["expected_f"].ravel()
-    )
+    check_water_outputs(lammps, reference, "metal", centroid=False)

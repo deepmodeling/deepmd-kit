@@ -24,16 +24,25 @@ corresponding directory name.
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | [long_range](long_range/input.json) | DPA4C with periodic latent Ewald summation and zero total charge.                                                                  |
 | [reference](reference/input.json)   | DPA4C with fixed isolated-atom energies from [e0.json](reference/e0.json).                                                         |
-| [bridging](bridging/input.json)     | DPA4C with short-range ZBL repulsion and contact distances estimated for each element pair.                                        |
+| [bridging](bridging/input.json)     | DPA4C with analytical ZBL repulsion and a smooth lower bound on the distances used by the descriptor.                              |
 | [hybrid](hybrid/input.json)         | A single fitting network using both 4 Å SE-A and 6 Å SE-R features.                                                                |
 | [linear](linear/input.json)         | A sum of two learned energies with different cutoffs.                                                                              |
 | [pairtab](pairtab/input.json)       | A learned energy plus a fixed dispersion table.                                                                                    |
 | [zbl](zbl/input.json)               | A transition from a repulsive pair table to a learned potential as the soft minimum neighbor distance increases from 0.5 to 0.8 Å. |
 
 Most inputs use the two frames of `datasets/water/tiny`. The bridging
-example uses all 80 frames of `datasets/water/train/0` to estimate
-short-distance limits. Neither a typical water configuration nor the
-training error establishes accuracy at close contact.
+example draws two single-frame batches from the 80 frames in
+`datasets/water/train/0` on one process. For each element pair, the
+threshold can decrease only when the per-frame minima below the covalent
+bond length occupy three distinct 10⁻⁶ Å intervals. This run therefore
+keeps the initial thresholds.
+
+In the `zbl` example, all separations in the two training frames and the
+first validation frame exceed 0.8 Å. Use the
+[0.65 Å O–H force check](../../doc/model/interactions/pairtab.md#interpolation-with-a-short-range-pairwise-potential)
+to exercise the switch. Repeat at 0.4 Å, where only the table contributes
+to the force. The hydrogen force along the bond should equal the negative
+slope of the O–H table, about 314.70 eV/Å.
 
 The isolated-atom energies in `e0.json` are illustrative values in eV.
 For a physical fit, calculate them with the same reference method and
@@ -41,12 +50,14 @@ energy convention as the training data.
 
 The [repulsion](zbl/H2O_tab_potential.txt) and [dispersion](pairtab/dftd3.txt)
 tables give distance in Å followed by O–O, O–H and H–H energies in eV.
-The example D3 table uses a coarse 0.1 Å grid. A source for generating D3
-data is [simple-dftd3](https://github.com/dftd3/simple-dftd3). The water
+These tables illustrate the input format. Use independently validated
+pair energies for simulation. The D3 table uses a coarse 0.1 Å grid.
+You can generate D3 data with
+[simple-dftd3](https://github.com/dftd3/simple-dftd3). The water
 labels omit dispersion, so fitting the sum to these labels makes the
-network compensate for the table. For simulations with dispersion, train
-on uncorrected labels and add the correction once at simulation time,
-for example with the LAMMPS
+network compensate for the table. To add dispersion during a simulation,
+train the learned model without the pair table on the uncorrected labels.
+Apply the correction once in LAMMPS, for example with the
 [dispersion/d3 pair style](https://docs.lammps.org/pair_dispersion_d3.html).
 
 ## Merge experts for one task
@@ -66,7 +77,9 @@ Each of the four updates samples one task. In `experts.out`, the sampled
 task should have finite errors. The other task has no measurements for
 that step.
 
-Merge the first task and keep its individual element weights.
+Merge `water_1` at its default charge and spin multiplicity. The option
+`--elements all` retains separate weights for O and H. Keep the complete
+`experts/model.ckpt-4.pt` checkpoint to resume training.
 
 ```sh
 dp moe-merge experts/model.ckpt-4.pt --task water_1 --elements all -o experts/water_1.pt

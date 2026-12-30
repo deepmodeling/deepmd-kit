@@ -39,7 +39,9 @@ Every task must use the same ordered `type_map`. A named `type_map`, `spin` or `
 
 For independent fitting networks, replace the `"energy"` reference in each branch with a `fitting_net` object, for example `{"seed": 2}` in the first branch and `{"seed": 3}` in the second. Remove the unused `energy` entry from `shared_dict`.
 
-For a shared descriptor with parameters $\theta_d$ and task-specific fitting weights $\theta_t$, a step for task $t$ evaluates its loss $L_t(x_t;\theta_d,\theta_t)$ on batch $x_t$. The gradients update the shared descriptor and that task's fitting network. This description of DPA-2 training is adapted from Zhang et al. {cite:p}`Zhang_npjComputMater_2024_v10_p293` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+In the example, a step on `water_1` updates the shared descriptor and the shared fitting network. With separate fitting networks, the same step updates the shared descriptor and only the `water_1` fitting network.
+
+The description of multi-task training is adapted from Zhang et al. {cite:p}`Zhang_npjComputMater_2024_v10_p293` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 ### Share only part of the model
 
@@ -69,7 +71,7 @@ To repeat steps 3 and 4 of the example, run the following command in the same di
 dp train training/multitask/input.json -o multitask.out.json --restart multitask/model.ckpt-2.pt
 ```
 
-Use the original input to preserve all sharing and sampling choices. Restart restores the entire run. For a single output, select the task by name or alias when [fine-tuning](finetuning.md#fine-tuning-from-a-multi-task-pre-trained-model) or [freezing](../freeze/freeze.md). A frozen single-head model already identifies the selected weights.
+[Restart all tasks](training-advanced.md#resume-training) in their original `model_dict` order. Preserve their sharing and sampling choices. For a single output, select the task by name or alias when [fine-tuning](finetuning.md#fine-tuning-from-a-multi-task-pre-trained-model) or [freezing](../freeze/freeze.md). A frozen single-head model already identifies the selected weights.
 
 ## Multi-task input reference
 

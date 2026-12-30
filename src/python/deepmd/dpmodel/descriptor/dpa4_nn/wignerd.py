@@ -11,8 +11,12 @@ from __future__ import (
 )
 
 import math
+from dataclasses import (
+    dataclass,
+)
 from itertools import (
     permutations,
+    product,
 )
 from typing import (
     Any,
@@ -35,137 +39,85 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     get_xp_precision,
 )
-from deepmd.dpmodel.serialization import (
-    check_version_compatibility,
+
+from .utils import (
+    safe_norm,
 )
 
 
-class CaseCoefficients:
-    """
-    Polynomial tables for one magnitude-ordered branch of the quaternion Wigner path.
-
-    The generic Wigner-D evaluation factors each matrix element into:
-    - a phase term carried by the arguments of ``Ra`` and ``Rb``;
-    - a real magnitude term evaluated by Horner recursion.
-
-    The magnitude formula has two numerically stable branches, depending on whether
-    ``|Ra| >= |Rb|`` or the opposite. Each branch stores the branch-specific Horner
-    coefficients and the powers of ``|Ra|`` / ``|Rb|`` that sit outside the Horner
-    polynomial.
-    """
-
-    def __init__(
-        self,
-        *,
-        coeff: np.ndarray,
-        horner: np.ndarray,
-        poly_len: np.ndarray,
-        ra_exp: np.ndarray,
-        rb_exp: np.ndarray,
-        sign: np.ndarray,
-    ) -> None:
-        self.coeff = coeff
-        self.horner = horner
-        self.poly_len = poly_len
-        self.ra_exp = ra_exp
-        self.rb_exp = rb_exp
-        self.sign = sign
-
-
+@dataclass(frozen=True)
 class WignerPolynomialCoefficients:
-    """
-    Precomputed coefficient tables for the generic quaternion Wigner evaluator.
+    """Runtime tables for evaluating one half of each complex Wigner block.
 
-    Only one half of each real block is stored explicitly. The remaining entries are
-    reconstructed from the exact symmetry
-
-    ``D^l_{-m',-m} = (-1)^(m' - m) * conj(D^l_{m',m})``.
-
-    This keeps the runtime path branch-free with respect to ``(l, m', m)`` while
-    preserving the exact packed ``(l, m)`` layout used everywhere else in SeZM.
+    The remaining entries follow from conjugate symmetry,
+    ``D^l_{-m',-m} = (-1)^(m' - m) * conj(D^l_{m',m})``. The flat gather
+    restores the packed matrix from primary, derived and zero entries.
     """
 
-    def __init__(
-        self,
-        *,
-        lmin: int,
-        lmax: int,
-        size: int,
-        max_poly_len: int,
-        n_primary: int,
-        n_derived: int,
-        primary_row: np.ndarray,
-        primary_col: np.ndarray,
-        case1: CaseCoefficients,
-        case2: CaseCoefficients,
-        mp_plus_m: np.ndarray,
-        m_minus_mp: np.ndarray,
-        diagonal_mask: np.ndarray,
-        anti_diagonal_mask: np.ndarray,
-        special_2m: np.ndarray,
-        anti_diag_sign: np.ndarray,
-        derived_row: np.ndarray,
-        derived_col: np.ndarray,
-        derived_primary_idx: np.ndarray,
-        derived_sign: np.ndarray,
+    size: int
+    coefficients: np.ndarray
+    degree: np.ndarray
+    ra_power: np.ndarray
+    rb_power: np.ndarray
+    rb_sign: np.ndarray
+    derived_primary_idx: np.ndarray
+    derived_sign: np.ndarray
+    flat_gather_idx: np.ndarray
+
+
+@dataclass(frozen=True)
+class _MonomialGroup:
+    """One or two adjacent degrees evaluated in a common monomial basis."""
+
+    degrees: tuple[int, ...]
+    coefficient_name: str
+    exponent_name: str
+
+
+_POLY_LMIN = 11
+
+
+def _monomial_groups(lmax: int) -> tuple[_MonomialGroup, ...]:
+    """Pair odd degrees with the following even degree when present."""
+    groups = []
+    stop = min(lmax + 1, _POLY_LMIN)
+    for first in range(3, stop, 2):
+        degrees = tuple(range(first, min(first + 2, stop)))
+        last = degrees[-1]
+        name = f"C_l{first}" if first == last else f"C_combined_l{first}l{last}"
+        groups.append(_MonomialGroup(degrees, name, f"exp_l{last}"))
+    return tuple(groups)
+
+
+def generate_monomials(
+    n_vars: int,
+    total_degree: int,
+) -> list[tuple[int, ...]]:
+    """List exponent tuples of a fixed total degree in lexicographic order.
+
+    Each tuple has length ``n_vars`` and sums to ``total_degree``. Its
+    position identifies the same column in the fit and derivative tables.
+    """
+    monomials: list[tuple[int, ...]] = []
+
+    def _recurse(
+        remaining_vars: int,
+        remaining_degree: int,
+        current: list[int],
     ) -> None:
-        self.lmin = int(lmin)
-        self.lmax = int(lmax)
-        self.size = int(size)
-        self.max_poly_len = int(max_poly_len)
-        self.n_primary = int(n_primary)
-        self.n_derived = int(n_derived)
+        if remaining_vars == 1:
+            monomials.append((*current, remaining_degree))
+            return
+        for i in range(remaining_degree + 1):
+            _recurse(remaining_vars - 1, remaining_degree - i, [*current, i])
 
-        self.primary_row = primary_row
-        self.primary_col = primary_col
-        self.case1 = case1
-        self.case2 = case2
-        self.mp_plus_m = mp_plus_m
-        self.m_minus_mp = m_minus_mp
-        self.diagonal_mask = diagonal_mask
-        self.anti_diagonal_mask = anti_diagonal_mask
-        self.special_2m = special_2m
-        self.anti_diag_sign = anti_diag_sign
-        self.derived_row = derived_row
-        self.derived_col = derived_col
-        self.derived_primary_idx = derived_primary_idx
-        self.derived_sign = derived_sign
-
-
-def _small_order_kernel_names(lmax: int) -> tuple[str, ...]:
-    """Name the polynomial tables through degree ten in increasing degree order.
-
-    The degree-two table contracts four quaternion components directly.
-    Higher degrees use monomial coefficients and their exponent tables.
-    Each even degree also stores the preceding odd degree in the same
-    monomial basis for a single matrix product.
-    """
-    names = ["C_l2"]
-    for degree in range(3, min(lmax, 10) + 1):
-        names.append(f"C_l{degree}")
-        if degree % 2 == 0:
-            names.append(f"C_combined_l{degree - 1}l{degree}")
-        names.append(f"exp_l{degree}")
-    return tuple(names)
-
-
-def _safe_norm_nd(x: Any, eps: float = 1e-7) -> Any:
-    """Compute an ``L2`` norm with smooth epsilon regularization."""
-    xp = array_api_compat.array_namespace(x)
-    in_dtype = x.dtype
-    # ``str(dtype)`` matches both "float16" and "bfloat16" across namespaces.
-    promote = "float16" in str(in_dtype)
-    if promote:
-        x = xp.astype(x, xp.float32)
-    norm = xp.sqrt(xp.sum(x * x, axis=-1, keepdims=True) + eps * eps)
-    if promote:
-        norm = xp.astype(norm, in_dtype)
-    return norm
+    _recurse(n_vars, total_degree, [])
+    return monomials
 
 
 def quaternion_normalize(q: Any, eps: float = 1e-7) -> Any:
     """Normalize quaternions with a differentiable epsilon floor."""
-    return q / _safe_norm_nd(q, eps)
+    return q / safe_norm(q, eps)
 
 
 def quaternion_multiply(q1: Any, q2: Any) -> Any:
@@ -291,7 +243,7 @@ def _build_edge_quaternion_chart_pos_z(
     edge_unit: Any,
     eps: float,
 ) -> Any:
-    """Quaternion chart that is exact away from the ``-Z`` pole."""
+    """Quaternion chart regular away from the ``-Z`` pole."""
     xp = array_api_compat.array_namespace(edge_unit)
     x = edge_unit[..., 0]
     y = edge_unit[..., 1]
@@ -304,7 +256,7 @@ def _build_edge_quaternion_chart_neg_z(
     edge_unit: Any,
     eps: float,
 ) -> Any:
-    """Quaternion chart that is exact away from the ``+Z`` pole."""
+    """Quaternion chart regular away from the ``+Z`` pole."""
     xp = array_api_compat.array_namespace(edge_unit)
     x = edge_unit[..., 0]
     y = edge_unit[..., 1]
@@ -322,16 +274,10 @@ def build_edge_quaternion(
     """
     Build stable edge quaternions for the SeZM local ``+Z`` convention.
 
-    The returned quaternion represents the global->local edge rotation, so applying its
-    rotation matrix to the unit edge direction yields exactly ``(0, 0, 1)``. Two exact
-    quaternion charts are used:
-
-    - a ``+Z`` chart that is regular everywhere except the antipodal ``-Z`` pole;
-    - a ``-Z`` chart that is regular everywhere except the antipodal ``+Z`` pole.
-
-    Both charts encode the same edge-aligned local frame. A smooth ``C^inf`` blend in
-    the overlap region removes the hard pole switch while keeping the represented
-    rotation on the correct quaternion branch.
+    Both charts align the edge with local ``+Z`` and may differ by a roll
+    about that axis. The ``+Z`` chart is regular away from the ``-Z`` pole
+    and the ``-Z`` chart is regular away from the ``+Z`` pole. Their overlap
+    uses sign-aligned normalized interpolation with a smooth blend weight.
 
     Parameters
     ----------
@@ -346,11 +292,11 @@ def build_edge_quaternion(
     Returns
     -------
     Array
-        Unit quaternions with shape ``(E, 4)`` in ``(w, x, y, z)`` order.
+        Regularized quaternions with shape ``(E, 4)`` in ``(w, x, y, z)`` order.
     """
     xp = array_api_compat.array_namespace(edge_vec)
     if edge_len is None:
-        edge_len = _safe_norm_nd(edge_vec, eps)
+        edge_len = safe_norm(edge_vec, eps)
     else:
         edge_len = xp.sqrt(edge_len * edge_len + eps * eps)
     edge_unit = edge_vec / edge_len
@@ -364,20 +310,13 @@ class WignerDCalculator(NativeOP):
     """
     Quaternion-driven Wigner-D blocks for the SeZM packed real spherical basis.
 
-    Input quaternions represent the global->local edge rotation that sends the edge
-    direction to local ``+Z``. The returned block-diagonal matrix keeps the packed
-    SeZM real spherical-harmonics layout, so downstream code continues to consume
-    ``D_full`` and ``Dt_full`` directly.
+    The scalar block is the identity. Degrees one and two use a Cartesian
+    rotation and a degree-four quaternion contraction, respectively. Degrees
+    three through ten share monomial projections in adjacent pairs. Higher
+    degrees use the generic polynomial evaluator.
 
-    Runtime structure:
-    - ``l=0``: scalar identity block;
-    - ``l=1``: direct quaternion -> Cartesian rotation -> real l=1 block;
-    - ``l=2``: dedicated degree-4 quaternion tensor contraction;
-    - ``l=3,4``: dedicated quaternion monomial kernels;
-    - ``l=5,6``: dedicated quaternion monomial kernels;
-    - ``l=7,8``: dedicated quaternion monomial kernels;
-    - ``l=9,10``: dedicated quaternion monomial kernels;
-    - ``l>=11``: generic quaternion polynomial path with precomputed coefficient tables.
+    The descriptor owns the record. It supplies the precision, angular cutoff
+    and degree-one convention when restoring the calculator.
     """
 
     _SMALL_ORDER_CACHE_CPU_FP64: ClassVar[dict[str, np.ndarray] | None] = None
@@ -395,7 +334,8 @@ class WignerDCalculator(NativeOP):
         self.precision = precision
         self.eps = float(eps)
         self.dim_full = (self.lmax + 1) ** 2
-        self.poly_lmin = 11
+        self.poly_lmin = _POLY_LMIN
+        self._groups = _monomial_groups(self.lmax)
         self.poly_offset = self.poly_lmin * self.poly_lmin
 
         set_buffer(self, "l1_perm", np.array([1, 2, 0], dtype=np.int64))
@@ -407,12 +347,8 @@ class WignerDCalculator(NativeOP):
                 self.lmax,
                 lmin=self.poly_lmin,
             )
-            blocks = self._precompute_real_basis_blocks(
-                lmin=self.poly_lmin,
-                lmax=self.lmax,
-            )
             U_re, U_im, U_re_t, U_im_t = self._assemble_block_diagonal_real_basis(
-                blocks
+                lmin=self.poly_lmin, lmax=self.lmax
             )
             set_buffer(self, "poly_u_re", U_re)
             set_buffer(self, "poly_u_im", U_im)
@@ -426,7 +362,7 @@ class WignerDCalculator(NativeOP):
         # it, so the index is fully determined by ``lmax``. A gather avoids
         # in-place block assignment during export.
         dim = self.dim_full
-        small_lmax = min(self.lmax, 10)
+        small_lmax = min(self.lmax, self.poly_lmin - 1)
         segments = [(ell * ell, 2 * ell + 1) for ell in range(small_lmax + 1)]
         if self.lmax >= self.poly_lmin:
             segments.append((self.poly_offset, dim - self.poly_offset))
@@ -462,76 +398,11 @@ class WignerDCalculator(NativeOP):
             ``(D_full, Dt_full)`` with shape ``(E, (lmax+1)^2, (lmax+1)^2)``.
         """
         xp = array_api_compat.array_namespace(edge_quaternion)
-        dtype = get_xp_precision(xp, self.precision)
         device = array_api_compat.device(edge_quaternion)
-        edge_quaternion = quaternion_normalize(
-            xp.astype(edge_quaternion, dtype),
-            eps=self.eps,
-        )
         n_edge = edge_quaternion.shape[0]
-
-        blocks = [xp.ones((n_edge, 1, 1), dtype=dtype, device=device)]
-        if self.lmax >= 1:
-            blocks.append(self._compute_l1_block(edge_quaternion))
-
-        if self.lmax >= 2:
-            blocks.append(self._compute_l2_block(edge_quaternion))
-
-        if self.lmax >= 3:
-            if self.lmax >= 4:
-                D_l3, D_l4 = self._compute_l3l4_blocks(edge_quaternion)
-                blocks.append(D_l3)
-                blocks.append(D_l4)
-            else:
-                blocks.append(self._compute_l3_block(edge_quaternion))
-
-        if self.lmax >= 5:
-            if self.lmax >= 6:
-                D_l5, D_l6 = self._compute_l5l6_blocks(edge_quaternion)
-                blocks.append(D_l5)
-                blocks.append(D_l6)
-            else:
-                blocks.append(self._compute_l5_block(edge_quaternion))
-
-        if self.lmax >= 7:
-            if self.lmax >= 8:
-                D_l7, D_l8 = self._compute_l7l8_blocks(edge_quaternion)
-                blocks.append(D_l7)
-                blocks.append(D_l8)
-            else:
-                blocks.append(self._compute_l7_block(edge_quaternion))
-
-        if self.lmax >= 9:
-            if self.lmax >= 10:
-                D_l9, D_l10 = self._compute_l9l10_blocks(edge_quaternion)
-                blocks.append(D_l9)
-                blocks.append(D_l10)
-            else:
-                blocks.append(self._compute_l9_block(edge_quaternion))
-
-        if self.lmax >= self.poly_lmin:
-            ra_re, ra_im, rb_re, rb_im = self._quaternion_to_ra_rb_real(edge_quaternion)
-            D_re, D_im = self._wigner_d_matrix_realpair(
-                ra_re,
-                ra_im,
-                rb_re,
-                rb_im,
-                self.poly_coeffs,
-                dtype=dtype,
-            )
-            D_poly = self._wigner_d_pair_to_real(
-                D_re,
-                D_im,
-                (
-                    self.poly_u_re,
-                    self.poly_u_im,
-                    self.poly_u_re_t,
-                    self.poly_u_im_t,
-                ),
-                lmax=self.lmax,
-                lmin=self.poly_lmin,
-            )
-            blocks.append(D_poly)
+        blocks, poly = self._rotation_blocks(edge_quaternion, lmin=0)
+        if poly is not None:
+            blocks.append(poly)
 
         # Off-diagonal entries gather a scalar zero block. Its (E, 1, 1)
         # shape keeps the padding distinct from (E, 1) distance adjoints
@@ -575,169 +446,139 @@ class WignerDCalculator(NativeOP):
         -------
         Array
             Zonal coupling with shape
-            ``(E, (lmax + 1) ** 2 - lmin ** 2)``.
+            ``(E, max(0, (lmax + 1) ** 2 - lmin ** 2))``.
         """
         lmin = int(lmin)
         if lmin < 1:
             raise ValueError("`lmin` must be >= 1")
         xp = array_api_compat.array_namespace(edge_quaternion)
+        if self.lmax < lmin:
+            return xp.zeros(
+                (edge_quaternion.shape[0], 0),
+                dtype=get_xp_precision(xp, self.precision),
+                device=array_api_compat.device(edge_quaternion),
+            )
+        blocks, poly = self._rotation_blocks(edge_quaternion, lmin)
+        zonal = [block[:, degree, :] for degree, block in enumerate(blocks, lmin)]
+        if poly is not None:
+            for degree in range(max(lmin, self.poly_lmin), self.lmax + 1):
+                offset = degree * degree - self.poly_offset
+                end = offset + 2 * degree + 1
+                zonal.append(poly[:, offset + degree, offset:end])
+        return xp.concat(zonal, axis=1)
+
+    def _rotation_blocks(
+        self, edge_quaternion: Any, lmin: int
+    ) -> tuple[list[Any], Any | None]:
+        """Evaluate individual low degrees and one packed high-degree matrix."""
+        xp = array_api_compat.array_namespace(edge_quaternion)
         dtype = get_xp_precision(xp, self.precision)
         device = array_api_compat.device(edge_quaternion)
-        n_edge = edge_quaternion.shape[0]
-        if self.lmax < lmin:
-            return xp.zeros((n_edge, 0), dtype=dtype, device=device)
-        edge_quaternion = quaternion_normalize(
-            xp.astype(edge_quaternion, dtype),
-            eps=self.eps,
-        )
-
-        zonal_blocks: list[Any] = []
+        q = quaternion_normalize(xp.astype(edge_quaternion, dtype), eps=self.eps)
+        n_edge = q.shape[0]
+        blocks = []
+        if lmin == 0:
+            blocks.append(xp.ones((n_edge, 1, 1), dtype=dtype, device=device))
         if lmin <= 1 <= self.lmax:
-            zonal_blocks.append(self._compute_l1_block(edge_quaternion)[:, 1, :])
-
+            blocks.append(self._compute_l1_block(q))
         if lmin <= 2 <= self.lmax:
-            zonal_blocks.append(self._compute_l2_block(edge_quaternion)[:, 2, :])
+            blocks.append(self._compute_l2_block(q))
 
-        if self.lmax >= 3 and lmin <= 4:
-            if self.lmax >= 4:
-                D_l3, D_l4 = self._compute_l3l4_blocks(edge_quaternion)
-                if lmin <= 3:
-                    zonal_blocks.append(D_l3[:, 3, :])
-                zonal_blocks.append(D_l4[:, 4, :])
-            else:
-                zonal_blocks.append(self._compute_l3_block(edge_quaternion)[:, 3, :])
-
-        if self.lmax >= 5 and lmin <= 6:
-            if self.lmax >= 6:
-                D_l5, D_l6 = self._compute_l5l6_blocks(edge_quaternion)
-                if lmin <= 5:
-                    zonal_blocks.append(D_l5[:, 5, :])
-                zonal_blocks.append(D_l6[:, 6, :])
-            else:
-                zonal_blocks.append(self._compute_l5_block(edge_quaternion)[:, 5, :])
-
-        if self.lmax >= 7 and lmin <= 8:
-            if self.lmax >= 8:
-                D_l7, D_l8 = self._compute_l7l8_blocks(edge_quaternion)
-                if lmin <= 7:
-                    zonal_blocks.append(D_l7[:, 7, :])
-                zonal_blocks.append(D_l8[:, 8, :])
-            else:
-                zonal_blocks.append(self._compute_l7_block(edge_quaternion)[:, 7, :])
-
-        if self.lmax >= 9 and lmin <= 10:
-            if self.lmax >= 10:
-                D_l9, D_l10 = self._compute_l9l10_blocks(edge_quaternion)
-                if lmin <= 9:
-                    zonal_blocks.append(D_l9[:, 9, :])
-                zonal_blocks.append(D_l10[:, 10, :])
-            else:
-                zonal_blocks.append(self._compute_l9_block(edge_quaternion)[:, 9, :])
-
-        if self.lmax >= self.poly_lmin and lmin <= self.lmax:
-            ra_re, ra_im, rb_re, rb_im = self._quaternion_to_ra_rb_real(edge_quaternion)
-            D_re, D_im = self._wigner_d_matrix_realpair(
-                ra_re,
-                ra_im,
-                rb_re,
-                rb_im,
-                self.poly_coeffs,
+        for group in self._groups:
+            last = group.degrees[-1]
+            if last < lmin:
+                continue
+            monomials = self._monomial_matrix(q, group.exponent_name, 2 * last)
+            coeff = xp_asarray_nodetach(
+                xp,
+                getattr(self, f"_small_order_{group.coefficient_name}"),
                 dtype=dtype,
+                device=device,
             )
-            D_poly = self._wigner_d_pair_to_real(
-                D_re,
-                D_im,
-                (
-                    self.poly_u_re,
-                    self.poly_u_im,
-                    self.poly_u_re_t,
-                    self.poly_u_im_t,
-                ),
-                lmax=self.lmax,
-                lmin=self.poly_lmin,
-            )
-            poly_lmin = max(lmin, self.poly_lmin)
+            flat = xp_matmul(monomials, xp.permute_dims(coeff, (1, 0)))
             offset = 0
-            for degree in range(self.poly_lmin, self.lmax + 1):
-                block_size = 2 * degree + 1
-                block_end = offset + block_size
-                if degree >= poly_lmin:
-                    zonal_blocks.append(D_poly[:, offset + degree, offset:block_end])
-                offset = block_end
+            for degree in group.degrees:
+                width = 2 * degree + 1
+                end = offset + width * width
+                if degree >= lmin:
+                    block = xp.reshape(flat[:, offset:end], (n_edge, width, width))
+                    blocks.append(block)
+                offset = end
 
-        return xp.concat(zonal_blocks, axis=1)
+        poly = None
+        if self.lmax >= self.poly_lmin:
+            poly = self._polynomial_blocks(
+                q,
+                self.poly_coeffs,
+                (self.poly_u_re, self.poly_u_im, self.poly_u_re_t, self.poly_u_im_t),
+            )
+        return blocks, poly
 
     @classmethod
     def _get_small_order_cache_cpu_fp64(cls, lmax: int) -> dict[str, np.ndarray]:
         """Generate the required low-order kernel coefficients on CPU fp64."""
-        target_lmax = min(max(int(lmax), 2), 10)
+        target_lmax = min(lmax, _POLY_LMIN - 1)
         if cls._SMALL_ORDER_CACHE_CPU_FP64 is None:
             cls._SMALL_ORDER_CACHE_CPU_FP64 = {}
         cache = cls._SMALL_ORDER_CACHE_CPU_FP64
-        required_names = _small_order_kernel_names(target_lmax)
-        if any(name not in cache for name in required_names):
+        if f"exp_l{target_lmax}" not in cache:
             cache.update(cls._generate_small_order_cache_cpu_fp64(target_lmax))
         return cache
 
     def _set_small_order_kernels(self, kernels: dict[str, np.ndarray]) -> None:
         """Bind only the tables for the configured degrees on the calculator."""
-        for name in _small_order_kernel_names(self.lmax):
-            set_buffer(self, f"_small_order_{name}", kernels[name], persistent=False)
+        set_buffer(self, "_small_order_C_l2", kernels["C_l2"], persistent=False)
+        for group in self._groups:
+            for name in (group.coefficient_name, group.exponent_name):
+                set_buffer(
+                    self, f"_small_order_{name}", kernels[name], persistent=False
+                )
 
     @classmethod
     def _generate_small_order_cache_cpu_fp64(cls, lmax: int) -> dict[str, np.ndarray]:
-        """
-        Generate the low-order kernel coefficients from the generic SeZM reference path.
+        """Fit float64 monomial coefficients to generic Wigner blocks.
 
-        The coefficients are exact module constants. They are solved once in fp64 on CPU,
-        validated against the generic quaternion polynomial evaluator, and then reused by
-        every `WignerDCalculator` instance.
+        The fit uses a seeded sample of unit quaternions. The cache retains
+        both odd-degree projections and paired projections so that smaller
+        angular cutoffs can reuse the tables.
         """
-        target_lmax = min(max(int(lmax), 2), 10)
         rng = np.random.default_rng(20260404)
 
-        max_monomials = math.comb(2 * target_lmax + 3, 3)
+        max_monomials = math.comb(2 * lmax + 3, 3)
         n_fit = min(2048, max(128, 2 * max_monomials))
         q_fit = rng.standard_normal((n_fit, 4))
         q_fit = quaternion_normalize(q_fit, eps=float(np.finfo(np.float64).eps))
-        ref_blocks = cls._compute_generic_reference_blocks(q_fit, lmax=target_lmax)
+        ref_blocks = cls._compute_generic_reference_blocks(q_fit, lmax=lmax)
 
-        monomials: dict[int, list[tuple[int, int, int, int]]] = {}
-        exponents: dict[int, np.ndarray] = {}
-        coefficients: dict[int, np.ndarray] = {}
+        monomials: dict[int, list[tuple[int, ...]]] = {}
         cache: dict[str, np.ndarray] = {}
-
-        for ell in range(2, target_lmax + 1):
-            monomials[ell] = cls._generate_monomials(4, 2 * ell)
-            exponents[ell] = cls._monomials_to_exponent_tensor(monomials[ell])
+        for degree in range(2, lmax + 1):
+            terms = generate_monomials(4, 2 * degree)
+            monomials[degree] = terms
+            exponents = np.array(terms, dtype=np.int64)
             coeff = cls._solve_monomial_coefficients(
-                q_fit,
-                ref_blocks[ell],
-                exponents[ell],
+                q_fit, ref_blocks[degree], exponents
             )
-            if ell == 2:
-                cache["C_l2"] = cls._build_l2_contraction_tensor(coeff, monomials[2])
-            else:
-                coefficients[ell] = coeff
-                cache[f"C_l{ell}"] = coeff
-                cache[f"exp_l{ell}"] = exponents[ell]
-
-        combined_builders = {
-            4: ("C_combined_l3l4", cls._build_combined_l3l4),
-            6: ("C_combined_l5l6", cls._build_combined_l5l6),
-            8: ("C_combined_l7l8", cls._build_combined_l7l8),
-            10: ("C_combined_l9l10", cls._build_combined_l9l10),
-        }
-        for even_ell, (name, builder) in combined_builders.items():
-            if target_lmax >= even_ell:
-                odd_ell = even_ell - 1
-                cache[name] = builder(
-                    coefficients[odd_ell],
-                    coefficients[even_ell],
-                    monomials[odd_ell],
-                    monomials[even_ell],
+            if degree == 2:
+                # Descending exponent order follows the first occurrence of
+                # each monomial in a row-major fourfold quaternion product.
+                cache["exp_l2"] = np.ascontiguousarray(exponents[::-1])
+                cache["C_l2"], cache["C_l2_monomial"] = cls._build_l2_tables(
+                    coeff[:, ::-1], cache["exp_l2"]
                 )
+            else:
+                cache[f"exp_l{degree}"] = exponents
+                cache[f"C_l{degree}"] = coeff
 
+        for group in _monomial_groups(lmax):
+            if len(group.degrees) == 2:
+                odd, even = group.degrees
+                cache[group.coefficient_name] = cls._combine_monomial_coefficients(
+                    cache[f"C_l{odd}"],
+                    cache.pop(f"C_l{even}"),
+                    monomials[odd],
+                    monomials[even],
+                )
         return cache
 
     @classmethod
@@ -752,25 +593,8 @@ class WignerDCalculator(NativeOP):
             lmax,
             lmin=2,
         )
-        blocks = cls._precompute_real_basis_blocks(
-            lmin=2,
-            lmax=lmax,
-        )
-        ra_re, ra_im, rb_re, rb_im = cls._quaternion_to_ra_rb_real(edge_quaternion)
-        D_re, D_im = cls._wigner_d_matrix_realpair(
-            ra_re,
-            ra_im,
-            rb_re,
-            rb_im,
-            coeffs,
-        )
-        D_ref = cls._wigner_d_pair_to_real(
-            D_re,
-            D_im,
-            blocks,
-            lmax=lmax,
-            lmin=2,
-        )
+        basis = cls._assemble_block_diagonal_real_basis(lmin=2, lmax=lmax)
+        D_ref = cls._polynomial_blocks(edge_quaternion, coeffs, basis)
         ref_blocks: dict[int, np.ndarray] = {}
         offset = 0
         for ell in range(2, lmax + 1):
@@ -795,145 +619,52 @@ class WignerDCalculator(NativeOP):
         return np.ascontiguousarray(np.linalg.lstsq(M, Y, rcond=None)[0].T)
 
     @staticmethod
-    def _build_l2_contraction_tensor(
-        C_l2_flat: np.ndarray,
-        monomials: list[tuple[int, int, int, int]],
-    ) -> np.ndarray:
-        """Expand degree-4 monomial coefficients into the symmetric einsum tensor form."""
-        C_l2 = np.zeros((5, 5, 4, 4, 4, 4), dtype=C_l2_flat.dtype)
-        for flat_idx, coeff_row in enumerate(C_l2_flat):
-            i = flat_idx // 5
-            j = flat_idx % 5
-            for coeff, (a, b, c, d) in zip(coeff_row, monomials, strict=True):
-                if abs(float(coeff)) < 1e-15:
-                    continue
-                pool = [0] * a + [1] * b + [2] * c + [3] * d
-                unique_permutations = set(permutations(pool, 4))
-                share = coeff / len(unique_permutations)
-                for p0, p1, p2, p3 in unique_permutations:
-                    C_l2[i, j, p0, p1, p2, p3] = share
-        return C_l2
+    def _build_l2_tables(
+        coeff: np.ndarray,
+        exponents: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Construct dense and compact degree-two tables from the same fit.
+
+        Each monomial splits equally over its distinct index permutations.
+        Summing the shares in float64 preserves the rounding of the dense
+        coefficients in the compact representation.
+        """
+        dense = np.zeros((5, 5, 4, 4, 4, 4), dtype=coeff.dtype)
+        compact = np.zeros((len(exponents), 25), dtype=coeff.dtype)
+        for column, powers in enumerate(exponents):
+            indices = np.repeat(np.arange(4, dtype=np.int64), powers)
+            tuples = set(permutations(indices))
+            values = coeff[:, column]
+            share = np.where(np.abs(values) < 1e-15, 0.0, values) / len(tuples)
+            for a, b, c, d in tuples:
+                dense[:, :, a, b, c, d] = share.reshape(5, 5)
+                compact[column] += share
+        return dense, compact
 
     @staticmethod
-    def _generate_monomials(
-        n_vars: int,
-        total_degree: int,
-    ) -> list[tuple[int, ...]]:
-        """Generate all monomials of fixed total degree in lexicographic order."""
-        monomials: list[tuple[int, ...]] = []
-
-        def _recurse(
-            remaining_vars: int,
-            remaining_degree: int,
-            current: list[int],
-        ) -> None:
-            if remaining_vars == 1:
-                monomials.append((*current, remaining_degree))
-                return
-            for i in range(remaining_degree + 1):
-                _recurse(remaining_vars - 1, remaining_degree - i, [*current, i])
-
-        _recurse(n_vars, total_degree, [])
-        return monomials
-
-    @staticmethod
-    def _monomials_to_exponent_tensor(
-        monomials: list[tuple[int, ...]],
+    def _combine_monomial_coefficients(
+        odd_coeff: np.ndarray,
+        even_coeff: np.ndarray,
+        odd_terms: list[tuple[int, ...]],
+        even_terms: list[tuple[int, ...]],
     ) -> np.ndarray:
-        """Convert monomial tuples to an ``int64`` exponent table."""
-        return np.array(monomials, dtype=np.int64)
+        """Lift the odd block to the next degree's monomial basis.
 
-    @staticmethod
-    def _build_combined_l3l4(
-        C_l3: np.ndarray,
-        C_l4: np.ndarray,
-        monomials_l3: list[tuple[int, int, int, int]],
-        monomials_l4: list[tuple[int, int, int, int]],
-    ) -> np.ndarray:
-        """Lift the ``l=3`` basis to degree 8 and stack it with the ``l=4`` basis."""
-        mono8_to_idx = {mono: idx for idx, mono in enumerate(monomials_l4)}
-        C_l3_lifted = np.zeros(
-            (C_l3.shape[0], len(monomials_l4)),
-            dtype=C_l3.dtype,
-        )
-        for j, (a, b, c, d) in enumerate(monomials_l3):
-            for mono8 in (
+        Multiplication by the sum of squared quaternion components raises
+        the polynomial degree by two and preserves values on the unit sphere.
+        The odd block precedes the even block in the shared projection.
+        """
+        index = {term: i for i, term in enumerate(even_terms)}
+        lifted = np.zeros((odd_coeff.shape[0], len(even_terms)), dtype=odd_coeff.dtype)
+        for column, (a, b, c, d) in enumerate(odd_terms):
+            for term in (
                 (a + 2, b, c, d),
                 (a, b + 2, c, d),
                 (a, b, c + 2, d),
                 (a, b, c, d + 2),
             ):
-                C_l3_lifted[:, mono8_to_idx[mono8]] += C_l3[:, j]
-        return np.concatenate([C_l3_lifted, C_l4], axis=0)
-
-    @staticmethod
-    def _build_combined_l5l6(
-        C_l5: np.ndarray,
-        C_l6: np.ndarray,
-        monomials_l5: list[tuple[int, int, int, int]],
-        monomials_l6: list[tuple[int, int, int, int]],
-    ) -> np.ndarray:
-        """Lift the ``l=5`` basis to degree 12 and stack it with the ``l=6`` basis."""
-        mono12_to_idx = {mono: idx for idx, mono in enumerate(monomials_l6)}
-        C_l5_lifted = np.zeros(
-            (C_l5.shape[0], len(monomials_l6)),
-            dtype=C_l5.dtype,
-        )
-        for j, (a, b, c, d) in enumerate(monomials_l5):
-            for mono12 in (
-                (a + 2, b, c, d),
-                (a, b + 2, c, d),
-                (a, b, c + 2, d),
-                (a, b, c, d + 2),
-            ):
-                C_l5_lifted[:, mono12_to_idx[mono12]] += C_l5[:, j]
-        return np.concatenate([C_l5_lifted, C_l6], axis=0)
-
-    @staticmethod
-    def _build_combined_l7l8(
-        C_l7: np.ndarray,
-        C_l8: np.ndarray,
-        monomials_l7: list[tuple[int, int, int, int]],
-        monomials_l8: list[tuple[int, int, int, int]],
-    ) -> np.ndarray:
-        """Lift the ``l=7`` basis to degree 16 and stack it with the ``l=8`` basis."""
-        mono16_to_idx = {mono: idx for idx, mono in enumerate(monomials_l8)}
-        C_l7_lifted = np.zeros(
-            (C_l7.shape[0], len(monomials_l8)),
-            dtype=C_l7.dtype,
-        )
-        for j, (a, b, c, d) in enumerate(monomials_l7):
-            for mono16 in (
-                (a + 2, b, c, d),
-                (a, b + 2, c, d),
-                (a, b, c + 2, d),
-                (a, b, c, d + 2),
-            ):
-                C_l7_lifted[:, mono16_to_idx[mono16]] += C_l7[:, j]
-        return np.concatenate([C_l7_lifted, C_l8], axis=0)
-
-    @staticmethod
-    def _build_combined_l9l10(
-        C_l9: np.ndarray,
-        C_l10: np.ndarray,
-        monomials_l9: list[tuple[int, int, int, int]],
-        monomials_l10: list[tuple[int, int, int, int]],
-    ) -> np.ndarray:
-        """Lift the ``l=9`` basis to degree 20 and stack it with the ``l=10`` basis."""
-        mono20_to_idx = {mono: idx for idx, mono in enumerate(monomials_l10)}
-        C_l9_lifted = np.zeros(
-            (C_l9.shape[0], len(monomials_l10)),
-            dtype=C_l9.dtype,
-        )
-        for j, (a, b, c, d) in enumerate(monomials_l9):
-            for mono20 in (
-                (a + 2, b, c, d),
-                (a, b + 2, c, d),
-                (a, b, c + 2, d),
-                (a, b, c, d + 2),
-            ):
-                C_l9_lifted[:, mono20_to_idx[mono20]] += C_l9[:, j]
-        return np.concatenate([C_l9_lifted, C_l10], axis=0)
+                lifted[:, index[term]] += odd_coeff[:, column]
+        return np.concatenate([lifted, even_coeff], axis=0)
 
     @staticmethod
     def _precompute_powers(
@@ -942,10 +673,8 @@ class WignerDCalculator(NativeOP):
     ) -> Any:
         """Precompute powers ``q_i^k`` as a dense table with shape ``(4, max_power+1, E)``.
 
-        The table is built by an explicit multiply chain: a ``cumprod`` over
-        the short power axis lowers to a scan whose forward and leave-one-out
-        backward cost several milliseconds per model call at typical edge
-        counts, whereas the unrolled chain stays a fusable pointwise sequence.
+        Explicit multiplication keeps the short power chain pointwise in
+        forward and backward evaluation.
         """
         xp = array_api_compat.array_namespace(q)
         components = xp.permute_dims(q, (1, 0))
@@ -1028,320 +757,17 @@ class WignerDCalculator(NativeOP):
         out = xp_matmul(q4_flat, xp.permute_dims(c_flat, (1, 0)))
         return xp.reshape(out, (n_edge, 5, 5))
 
-    def _compute_l3_block(self, edge_quaternion: Any) -> Any:
-        """Compute the ``l=3`` block from the dedicated degree-6 monomial kernel."""
-        xp = array_api_compat.array_namespace(edge_quaternion)
-        device = array_api_compat.device(edge_quaternion)
-        n_edge = edge_quaternion.shape[0]
-        monomials = self._monomial_matrix(edge_quaternion, "exp_l3", 6)
-        c = xp_asarray_nodetach(
-            xp,
-            self._small_order_C_l3,
-            dtype=edge_quaternion.dtype,
-            device=device,
-        )
-        D_flat = xp_matmul(monomials, xp.permute_dims(c, (1, 0)))
-        return xp.reshape(D_flat, (n_edge, 7, 7))
-
-    def _compute_l3l4_blocks(
-        self,
-        edge_quaternion: Any,
-    ) -> tuple[Any, Any]:
-        """Compute the ``l=3`` and ``l=4`` blocks from one shared degree-8 kernel."""
-        xp = array_api_compat.array_namespace(edge_quaternion)
-        device = array_api_compat.device(edge_quaternion)
-        n_edge = edge_quaternion.shape[0]
-        monomials = self._monomial_matrix(edge_quaternion, "exp_l4", 8)
-        c = xp_asarray_nodetach(
-            xp,
-            self._small_order_C_combined_l3l4,
-            dtype=edge_quaternion.dtype,
-            device=device,
-        )
-        D_flat = xp_matmul(monomials, xp.permute_dims(c, (1, 0)))
-        D_l3 = xp.reshape(D_flat[:, :49], (n_edge, 7, 7))
-        D_l4 = xp.reshape(D_flat[:, 49:], (n_edge, 9, 9))
-        return D_l3, D_l4
-
-    def _compute_l5_block(self, edge_quaternion: Any) -> Any:
-        """Compute the ``l=5`` block from the dedicated degree-10 monomial kernel."""
-        xp = array_api_compat.array_namespace(edge_quaternion)
-        device = array_api_compat.device(edge_quaternion)
-        n_edge = edge_quaternion.shape[0]
-        monomials = self._monomial_matrix(edge_quaternion, "exp_l5", 10)
-        c = xp_asarray_nodetach(
-            xp,
-            self._small_order_C_l5,
-            dtype=edge_quaternion.dtype,
-            device=device,
-        )
-        D_flat = xp_matmul(monomials, xp.permute_dims(c, (1, 0)))
-        return xp.reshape(D_flat, (n_edge, 11, 11))
-
-    def _compute_l5l6_blocks(
-        self,
-        edge_quaternion: Any,
-    ) -> tuple[Any, Any]:
-        """Compute the ``l=5`` and ``l=6`` blocks from one shared degree-12 kernel."""
-        xp = array_api_compat.array_namespace(edge_quaternion)
-        device = array_api_compat.device(edge_quaternion)
-        n_edge = edge_quaternion.shape[0]
-        monomials = self._monomial_matrix(edge_quaternion, "exp_l6", 12)
-        c = xp_asarray_nodetach(
-            xp,
-            self._small_order_C_combined_l5l6,
-            dtype=edge_quaternion.dtype,
-            device=device,
-        )
-        D_flat = xp_matmul(monomials, xp.permute_dims(c, (1, 0)))
-        D_l5 = xp.reshape(D_flat[:, :121], (n_edge, 11, 11))
-        D_l6 = xp.reshape(D_flat[:, 121:], (n_edge, 13, 13))
-        return D_l5, D_l6
-
-    def _compute_l7_block(self, edge_quaternion: Any) -> Any:
-        """Compute the ``l=7`` block from the dedicated degree-14 monomial kernel."""
-        xp = array_api_compat.array_namespace(edge_quaternion)
-        device = array_api_compat.device(edge_quaternion)
-        n_edge = edge_quaternion.shape[0]
-        powers = self._precompute_powers(edge_quaternion, 14)
-        monomials = self._build_monomial_matrix(
-            powers,
-            xp_asarray_nodetach(xp, self._small_order_exp_l7, device=device),
-        )
-        c = xp_asarray_nodetach(
-            xp,
-            self._small_order_C_l7,
-            dtype=edge_quaternion.dtype,
-            device=device,
-        )
-        D_flat = xp_matmul(monomials, xp.permute_dims(c, (1, 0)))
-        return xp.reshape(D_flat, (n_edge, 15, 15))
-
-    def _compute_l7l8_blocks(
-        self,
-        edge_quaternion: Any,
-    ) -> tuple[Any, Any]:
-        """Compute the ``l=7`` and ``l=8`` blocks from one shared degree-16 kernel."""
-        xp = array_api_compat.array_namespace(edge_quaternion)
-        device = array_api_compat.device(edge_quaternion)
-        n_edge = edge_quaternion.shape[0]
-        powers = self._precompute_powers(edge_quaternion, 16)
-        monomials = self._build_monomial_matrix(
-            powers,
-            xp_asarray_nodetach(xp, self._small_order_exp_l8, device=device),
-        )
-        c = xp_asarray_nodetach(
-            xp,
-            self._small_order_C_combined_l7l8,
-            dtype=edge_quaternion.dtype,
-            device=device,
-        )
-        D_flat = xp_matmul(monomials, xp.permute_dims(c, (1, 0)))
-        D_l7 = xp.reshape(D_flat[:, :225], (n_edge, 15, 15))
-        D_l8 = xp.reshape(D_flat[:, 225:], (n_edge, 17, 17))
-        return D_l7, D_l8
-
-    def _compute_l9_block(self, edge_quaternion: Any) -> Any:
-        """Compute the ``l=9`` block from the dedicated degree-18 monomial kernel."""
-        xp = array_api_compat.array_namespace(edge_quaternion)
-        device = array_api_compat.device(edge_quaternion)
-        n_edge = edge_quaternion.shape[0]
-        powers = self._precompute_powers(edge_quaternion, 18)
-        monomials = self._build_monomial_matrix(
-            powers,
-            xp_asarray_nodetach(xp, self._small_order_exp_l9, device=device),
-        )
-        c = xp_asarray_nodetach(
-            xp,
-            self._small_order_C_l9,
-            dtype=edge_quaternion.dtype,
-            device=device,
-        )
-        D_flat = xp_matmul(monomials, xp.permute_dims(c, (1, 0)))
-        return xp.reshape(D_flat, (n_edge, 19, 19))
-
-    def _compute_l9l10_blocks(
-        self,
-        edge_quaternion: Any,
-    ) -> tuple[Any, Any]:
-        """Compute the ``l=9`` and ``l=10`` blocks from one shared degree-20 kernel."""
-        xp = array_api_compat.array_namespace(edge_quaternion)
-        device = array_api_compat.device(edge_quaternion)
-        n_edge = edge_quaternion.shape[0]
-        powers = self._precompute_powers(edge_quaternion, 20)
-        monomials = self._build_monomial_matrix(
-            powers,
-            xp_asarray_nodetach(xp, self._small_order_exp_l10, device=device),
-        )
-        c = xp_asarray_nodetach(
-            xp,
-            self._small_order_C_combined_l9l10,
-            dtype=edge_quaternion.dtype,
-            device=device,
-        )
-        D_flat = xp_matmul(monomials, xp.permute_dims(c, (1, 0)))
-        D_l9 = xp.reshape(D_flat[:, :361], (n_edge, 19, 19))
-        D_l10 = xp.reshape(D_flat[:, 361:], (n_edge, 21, 21))
-        return D_l9, D_l10
-
     @staticmethod
-    def _factorial_table(n: int) -> np.ndarray:
-        """Return ``[0!, 1!, ..., n!]`` in the requested dtype/device."""
-        table = np.zeros(n + 1, dtype=np.float64)
-        table[0] = 1.0
-        for i in range(1, n + 1):
-            table[i] = table[i - 1] * i
-        return table
-
-    @staticmethod
-    def _binomial(n: int, k: int, factorial: np.ndarray) -> float:
-        """Evaluate ``C(n, k)`` from a precomputed factorial table."""
-        if k < 0 or k > n:
-            return 0.0
-        return float(factorial[n] / (factorial[k] * factorial[n - k]))
-
-    @staticmethod
-    def _allocate_case_coeffs(
-        n_primary: int,
-        max_poly_len: int,
-    ) -> CaseCoefficients:
-        """Allocate one branch of Horner tables for the quaternion Wigner evaluator."""
-        return CaseCoefficients(
-            coeff=np.zeros(n_primary, dtype=np.float64),
-            horner=np.zeros((n_primary, max_poly_len), dtype=np.float64),
-            poly_len=np.zeros(n_primary, dtype=np.int64),
-            ra_exp=np.zeros(n_primary, dtype=np.float64),
-            rb_exp=np.zeros(n_primary, dtype=np.float64),
-            sign=np.zeros(n_primary, dtype=np.float64),
-        )
-
-    @staticmethod
-    def _compute_case_coefficients(
-        case: CaseCoefficients,
-        idx: int,
-        ell: int,
-        mp: int,
-        m: int,
-        sqrt_factor: float,
-        factorial: np.ndarray,
-        *,
-        is_case1: bool,
-    ) -> None:
-        """
-        Fill one Horner branch for a fixed ``(ell, mp, m)`` entry.
-
-        The closed-form quaternion Wigner formula is reorganized so that only the ratio
-        ``-(|Rb|/|Ra|)^2`` or ``-(|Ra|/|Rb|)^2`` enters the Horner chain. This avoids a
-        large family of per-entry runtime branches and keeps the generic path stable for
-        every ``ell``.
-        """
-        if is_case1:
-            rho_min = max(0, mp - m)
-            rho_max = min(ell + mp, ell - m)
-        else:
-            rho_min = max(0, -(mp + m))
-            rho_max = min(ell - m, ell - mp)
-
-        if rho_min > rho_max:
-            return
-
-        if is_case1:
-            binom1 = WignerDCalculator._binomial(ell + mp, rho_min, factorial)
-            binom2 = WignerDCalculator._binomial(ell - mp, ell - m - rho_min, factorial)
-        else:
-            binom1 = WignerDCalculator._binomial(ell + mp, ell - m - rho_min, factorial)
-            binom2 = WignerDCalculator._binomial(ell - mp, rho_min, factorial)
-        case.coeff[idx] = sqrt_factor * binom1 * binom2
-
-        poly_len = rho_max - rho_min + 1
-        case.poly_len[idx] = poly_len
-        for i, rho in enumerate(range(rho_max, rho_min, -1)):
-            if is_case1:
-                n1 = ell + mp - rho + 1
-                n2 = ell - m - rho + 1
-                d1 = rho
-                d2 = m - mp + rho
-            else:
-                n1 = ell - m - rho + 1
-                n2 = ell - mp - rho + 1
-                d1 = rho
-                d2 = mp + m + rho
-            if d1 != 0 and d2 != 0:
-                case.horner[idx, i] = (n1 * n2) / (d1 * d2)
-
-        if is_case1:
-            case.ra_exp[idx] = 2 * ell + mp - m - 2 * rho_min
-            case.rb_exp[idx] = m - mp + 2 * rho_min
-            case.sign[idx] = (-1) ** rho_min
-        else:
-            case.ra_exp[idx] = mp + m + 2 * rho_min
-            case.rb_exp[idx] = 2 * ell - mp - m - 2 * rho_min
-            case.sign[idx] = ((-1) ** (ell - m)) * ((-1) ** rho_min)
-
-    @staticmethod
-    def _finalize_case_coefficients(
-        case: CaseCoefficients,
-        max_poly_len: int,
-    ) -> None:
-        """Attach runtime-ready masks and fused coefficients for one Horner branch."""
-        step_count = np.clip(case.poly_len - 1, 0, None)
-        if max_poly_len > 1:
-            horner_step_mask = (
-                np.arange(max_poly_len - 1, dtype=case.poly_len.dtype)[None, :]
-                < step_count[:, None]
-            )
-        else:
-            horner_step_mask = np.zeros((case.poly_len.shape[0], 0), dtype=np.bool_)
-        case.valid_mask = case.poly_len > 0
-        case.horner_step_mask = horner_step_mask
-        case.signed_coeff = case.sign * case.coeff
-
-    @staticmethod
-    def _vectorized_horner(
-        ratio: Any,
-        horner_coeffs: Any,
-        horner_step_mask: Any,
-    ) -> Any:
-        """Evaluate many varying-length Horner chains in one batched loop."""
-        xp = array_api_compat.array_namespace(ratio)
-        device = array_api_compat.device(ratio)
-        n_batch = ratio.shape[0]
-        n_elements = horner_coeffs.shape[0]
-        result = xp.ones((n_batch, n_elements), dtype=ratio.dtype, device=device)
-        if horner_step_mask.shape[1] == 0:
-            return result
-        ratio = ratio[:, None]
-        for i in range(horner_step_mask.shape[1]):
-            new_result = 1.0 + result * (ratio * horner_coeffs[None, :, i])
-            result = xp.where(horner_step_mask[None, :, i], new_result, result)
-        return result
-
-    @staticmethod
-    def _compute_case_magnitude(
-        log_ra: Any,
-        log_rb: Any,
-        ratio: Any,
-        case: CaseCoefficients,
-    ) -> Any:
-        """Compute the real magnitude factor for one stable Horner branch."""
-        xp = array_api_compat.array_namespace(log_ra)
-        device = array_api_compat.device(log_ra)
-        horner_sum = WignerDCalculator._vectorized_horner(
-            ratio,
-            xp_asarray_nodetach(xp, case.horner, device=device),
-            xp_asarray_nodetach(xp, case.horner_step_mask, device=device),
-        )
-        ra_powers = xp.exp(
-            log_ra[:, None]
-            * xp_asarray_nodetach(xp, case.ra_exp, device=device)[None, :]
-        )
-        rb_powers = xp.exp(
-            log_rb[:, None]
-            * xp_asarray_nodetach(xp, case.rb_exp, device=device)[None, :]
-        )
-        signed_coeff = xp_asarray_nodetach(xp, case.signed_coeff, device=device)
-        magnitude = signed_coeff[None, :] * ra_powers * rb_powers
-        return magnitude * horner_sum
+    def _complex_powers(re: Any, im: Any, degree: int) -> tuple[Any, Any]:
+        """Tabulate complex powers from zero through the largest angular order."""
+        xp = array_api_compat.array_namespace(re)
+        real = [xp.ones_like(re)]
+        imag = [xp.zeros_like(im)]
+        for _ in range(degree):
+            x, y = real[-1], imag[-1]
+            real.append(x * re - y * im)
+            imag.append(x * im + y * re)
+        return xp.stack(real, axis=1), xp.stack(imag, axis=1)
 
     @staticmethod
     def _build_complex_to_real_sh_block(ell: int) -> np.ndarray:
@@ -1367,46 +793,21 @@ class WignerDCalculator(NativeOP):
                 U[row, m + ell] = ((-1) ** m) * 1j * inv_sqrt2
         return U
 
-    @staticmethod
-    def _precompute_real_basis_blocks(
-        *,
-        lmin: int,
-        lmax: int,
-    ) -> list[tuple[np.ndarray, np.ndarray]]:
-        """Precompute complex-to-real basis transforms for ``ell in [lmin, lmax]``."""
-        if lmin > lmax:
-            return []
-        blocks: list[tuple[np.ndarray, np.ndarray]] = []
-        for ell in range(lmin, lmax + 1):
-            U = WignerDCalculator._build_complex_to_real_sh_block(ell)
-            blocks.append((U.real.astype(np.float64), U.imag.astype(np.float64)))
-        return blocks
-
-    @staticmethod
+    @classmethod
     def _assemble_block_diagonal_real_basis(
-        U_blocks: list[tuple[np.ndarray, np.ndarray]],
+        cls, *, lmin: int, lmax: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Assemble per-``ell`` real-basis blocks into one block-diagonal transform."""
-        if not U_blocks:
-            empty = np.zeros((0, 0), dtype=np.float64)
-            return empty, empty, empty, empty
-
-        size = sum(U_re.shape[0] for U_re, _ in U_blocks)
-        U_re_full = np.zeros((size, size), dtype=np.float64)
-        U_im_full = np.zeros((size, size), dtype=np.float64)
-        offset = 0
-        for U_re, U_im in U_blocks:
-            block_size = U_re.shape[0]
-            block_end = offset + block_size
-            U_re_full[offset:block_end, offset:block_end] = U_re
-            U_im_full[offset:block_end, offset:block_end] = U_im
-            offset = block_end
-        return (
-            U_re_full,
-            U_im_full,
-            np.ascontiguousarray(U_re_full.T),
-            np.ascontiguousarray(U_im_full.T),
-        )
+        """Assemble the complex-to-real basis and its contiguous transposes."""
+        size = (lmax + 1) ** 2 - lmin * lmin
+        real = np.zeros((size, size), dtype=np.float64)
+        imag = np.zeros_like(real)
+        for degree in range(lmin, lmax + 1):
+            block = cls._build_complex_to_real_sh_block(degree)
+            start = degree * degree - lmin * lmin
+            rows = slice(start, start + 2 * degree + 1)
+            real[rows, rows] = block.real
+            imag[rows, rows] = block.imag
+        return real, imag, np.ascontiguousarray(real.T), np.ascontiguousarray(imag.T)
 
     @staticmethod
     def _quaternion_to_ra_rb_real(
@@ -1428,174 +829,84 @@ class WignerDCalculator(NativeOP):
         z = q[..., 3]
         return w, -z, y, -x
 
-    @staticmethod
+    @classmethod
     def _precompute_wigner_coefficients(
-        lmax: int,
-        *,
-        lmin: int = 0,
+        cls, lmax: int, *, lmin: int = 0
     ) -> WignerPolynomialCoefficients:
-        """
-        Precompute the generic quaternion Wigner coefficient tables.
-
-        The runtime path only performs batched Horner evaluation and symmetry scatter.
-        All factorial ratios, branch exponents, and packed matrix indices are resolved once
-        here, which keeps the forward path independent of ``ell`` and stable for arbitrary
-        ``lmax``.
-        """
+        """Tabulate the homogeneous quaternion polynomials and symmetry gather."""
         if lmin < 0:
             raise ValueError("`lmin` must be non-negative")
         if lmax < lmin:
             raise ValueError("`lmax` must be >= `lmin`")
 
-        factorial = WignerDCalculator._factorial_table(2 * lmax + 1)
-        n_total = sum((2 * ell + 1) ** 2 for ell in range(lmin, lmax + 1))
-        n_primary = sum(
-            1
-            for ell in range(lmin, lmax + 1)
-            for mp in range(-ell, ell + 1)
-            for m in range(-ell, ell + 1)
-            if mp + m > 0 or (mp + m == 0 and mp >= 0)
-        )
-        n_derived = n_total - n_primary
-        max_poly_len = lmax + 1
+        # Pick one representative of each conjugate pair. The nonnegative
+        # row half of the antidiagonal includes the fixed point (0, 0).
+        primary = []
+        derived = []
+        for ell in range(lmin, lmax + 1):
+            for mp, m in product(range(-ell, ell + 1), repeat=2):
+                if mp + m > 0 or (mp + m == 0 and mp >= 0):
+                    primary.append((ell, mp, m))
+                else:
+                    derived.append((ell, mp, m))
+
+        # Every off-block position gathers the trailing zero in the packed
+        # array of primary and derived values. The central index of each
+        # degree block is ell**2 + ell relative to the full basis.
+        n_primary = len(primary)
         size = (lmax + 1) ** 2 - lmin * lmin
+        gather = np.full((size, size), n_primary + len(derived), dtype=np.int64)
+        coefficients = np.zeros((lmax + 1, n_primary), dtype=np.float64)
+        degree = np.empty(n_primary, dtype=np.int64)
+        for idx, (ell, mp, m) in enumerate(primary):
+            center = ell * (ell + 1) - lmin * lmin
+            gather[center + mp, center + m] = idx
+            scale = math.sqrt(
+                math.comb(2 * ell, ell + mp) / math.comb(2 * ell, ell + m)
+            )
+            first = max(0, mp - m)
+            last = min(ell + mp, ell - m)
+            degree[idx] = last - first
+            for rho in range(first, last + 1):
+                coefficients[rho - first, idx] = (
+                    (-1) ** rho
+                    * math.comb(ell + mp, rho)
+                    * math.comb(ell - mp, ell - m - rho)
+                    * scale
+                )
 
-        primary_row = np.zeros(n_primary, dtype=np.int64)
-        primary_col = np.zeros(n_primary, dtype=np.int64)
-        mp_plus_m = np.zeros(n_primary, dtype=np.float64)
-        m_minus_mp = np.zeros(n_primary, dtype=np.float64)
-        diagonal_mask = np.zeros(n_primary, dtype=np.bool_)
-        anti_diagonal_mask = np.zeros(n_primary, dtype=np.bool_)
-        special_2m = np.zeros(n_primary, dtype=np.float64)
-        anti_diag_sign = np.zeros(n_primary, dtype=np.float64)
-        case1 = WignerDCalculator._allocate_case_coeffs(
-            n_primary,
-            max_poly_len,
-        )
-        case2 = WignerDCalculator._allocate_case_coeffs(
-            n_primary,
-            max_poly_len,
-        )
-        derived_row = np.zeros(n_derived, dtype=np.int64)
-        derived_col = np.zeros(n_derived, dtype=np.int64)
-        derived_primary_idx = np.zeros(n_derived, dtype=np.int64)
-        derived_sign = np.zeros(n_derived, dtype=np.float64)
+        derived_primary_idx = np.empty(len(derived), dtype=np.int64)
+        derived_sign = np.empty(len(derived), dtype=np.float64)
+        for idx, (ell, mp, m) in enumerate(derived):
+            center = ell * (ell + 1) - lmin * lmin
+            gather[center + mp, center + m] = n_primary + idx
+            derived_primary_idx[idx] = gather[center - mp, center - m]
+            derived_sign[idx] = (-1) ** (mp - m)
 
-        primary_map: dict[tuple[int, int], int] = {}
-        primary_idx = 0
-        block_start = 0
-        for ell in range(lmin, lmax + 1):
-            block_size = 2 * ell + 1
-            for mp_local in range(block_size):
-                mp = mp_local - ell
-                for m_local in range(block_size):
-                    m = m_local - ell
-                    row = block_start + mp_local
-                    col = block_start + m_local
-                    is_primary = (mp + m > 0) or (mp + m == 0 and mp >= 0)
-                    if not is_primary:
-                        continue
-
-                    primary_map[(row, col)] = primary_idx
-                    primary_row[primary_idx] = row
-                    primary_col[primary_idx] = col
-                    mp_plus_m[primary_idx] = mp + m
-                    m_minus_mp[primary_idx] = m - mp
-                    diagonal_mask[primary_idx] = mp == m
-                    anti_diagonal_mask[primary_idx] = mp == -m
-                    special_2m[primary_idx] = 2 * m
-                    anti_diag_sign[primary_idx] = (-1) ** (ell - m)
-
-                    sqrt_factor = math.sqrt(
-                        float(factorial[ell + m] * factorial[ell - m])
-                        / float(factorial[ell + mp] * factorial[ell - mp])
-                    )
-                    WignerDCalculator._compute_case_coefficients(
-                        case1,
-                        primary_idx,
-                        ell,
-                        mp,
-                        m,
-                        sqrt_factor,
-                        factorial,
-                        is_case1=True,
-                    )
-                    WignerDCalculator._compute_case_coefficients(
-                        case2,
-                        primary_idx,
-                        ell,
-                        mp,
-                        m,
-                        sqrt_factor,
-                        factorial,
-                        is_case1=False,
-                    )
-                    primary_idx += 1
-            block_start += block_size
-
-        derived_idx = 0
-        block_start = 0
-        for ell in range(lmin, lmax + 1):
-            block_size = 2 * ell + 1
-            for mp_local in range(block_size):
-                mp = mp_local - ell
-                for m_local in range(block_size):
-                    m = m_local - ell
-                    row = block_start + mp_local
-                    col = block_start + m_local
-                    is_primary = (mp + m > 0) or (mp + m == 0 and mp >= 0)
-                    if is_primary:
-                        continue
-
-                    derived_row[derived_idx] = row
-                    derived_col[derived_idx] = col
-                    derived_primary_idx[derived_idx] = primary_map[
-                        (block_start + (-mp + ell), block_start + (-m + ell))
-                    ]
-                    derived_sign[derived_idx] = (-1) ** (mp - m)
-                    derived_idx += 1
-            block_start += block_size
-
-        WignerDCalculator._finalize_case_coefficients(case1, max_poly_len)
-        WignerDCalculator._finalize_case_coefficients(case2, max_poly_len)
-
-        coeffs = WignerPolynomialCoefficients(
-            lmin=lmin,
-            lmax=lmax,
+        _, rows, cols = np.asarray(primary, dtype=np.int64).T
+        return WignerPolynomialCoefficients(
             size=size,
-            max_poly_len=max_poly_len,
-            n_primary=n_primary,
-            n_derived=n_derived,
-            primary_row=primary_row,
-            primary_col=primary_col,
-            case1=case1,
-            case2=case2,
-            mp_plus_m=mp_plus_m,
-            m_minus_mp=m_minus_mp,
-            diagonal_mask=diagonal_mask,
-            anti_diagonal_mask=anti_diagonal_mask,
-            special_2m=special_2m,
-            anti_diag_sign=anti_diag_sign,
-            derived_row=derived_row,
-            derived_col=derived_col,
+            coefficients=coefficients,
+            degree=degree,
+            ra_power=rows + cols,
+            rb_power=np.abs(cols - rows),
+            rb_sign=np.where(cols < rows, -1.0, 1.0),
             derived_primary_idx=derived_primary_idx,
             derived_sign=derived_sign,
+            flat_gather_idx=gather.reshape(-1),
         )
 
-        # Functional scatter index: maps each flat ``(row, col)`` of the packed
-        # ``(size, size)`` matrix to its source slot in
-        # ``concat([primary, derived, zero])``. Off-block positions point at the
-        # trailing zero slot so a single gather assembles the full matrix.
-        flat_to_src = np.full(size * size, n_primary + n_derived, dtype=np.int64)
-        flat_to_src[primary_row * size + primary_col] = np.arange(
-            n_primary, dtype=np.int64
-        )
-        flat_to_src[derived_row * size + derived_col] = n_primary + np.arange(
-            n_derived, dtype=np.int64
-        )
-        coeffs.flat_gather_idx = flat_to_src
-
-        return coeffs
+    @classmethod
+    def _polynomial_blocks(
+        cls,
+        q: Any,
+        coeffs: WignerPolynomialCoefficients,
+        basis: tuple[Any, Any, Any, Any],
+    ) -> Any:
+        """Evaluate the generic Wigner polynomials in the packed real basis."""
+        ra_re, ra_im, rb_re, rb_im = cls._quaternion_to_ra_rb_real(q)
+        D_re, D_im = cls._wigner_d_matrix_realpair(ra_re, ra_im, rb_re, rb_im, coeffs)
+        return cls._wigner_d_pair_to_real(D_re, D_im, basis)
 
     @staticmethod
     def _wigner_d_matrix_realpair(
@@ -1604,175 +915,81 @@ class WignerDCalculator(NativeOP):
         rb_re: Any,
         rb_im: Any,
         coeffs: WignerPolynomialCoefficients,
-        *,
-        dtype: Any = None,
     ) -> tuple[Any, Any]:
         """
         Evaluate the complex Wigner blocks in real/imaginary form.
 
-        The runtime path uses only real arithmetic. The complex phase is represented by
-        two real tensors, while the polynomial and magnitude algebra is evaluated in
-        ``fp64`` before the result is cast back to the requested output dtype.
+        Each primary entry factors into ``Ra ** (mp + m)``, a power of
+        ``Rb`` or its conjugate, and a homogeneous polynomial in the squared
+        magnitudes. Keeping the complex powers in Cartesian form preserves
+        transverse derivatives when either factor vanishes at a pole.
         """
         xp = array_api_compat.array_namespace(ra_re)
         device = array_api_compat.device(ra_re)
         n_batch = ra_re.shape[0]
-        output_dtype = ra_re.dtype if dtype is None else dtype
-        if coeffs.size == 0:
-            zeros = xp.zeros((n_batch, 0, 0), dtype=output_dtype, device=device)
-            return zeros, zeros
-
+        output_dtype = ra_re.dtype
         f64 = xp.float64
-        ra_re = xp.astype(ra_re, f64)
-        ra_im = xp.astype(ra_im, f64)
-        rb_re = xp.astype(rb_re, f64)
-        rb_im = xp.astype(rb_im, f64)
+        ra_re = xp.astype(ra_re, f64, copy=False)
+        ra_im = xp.astype(ra_im, f64, copy=False)
+        rb_re = xp.astype(rb_re, f64, copy=False)
+        rb_im = xp.astype(rb_im, f64, copy=False)
 
         def cv(arr: np.ndarray) -> Any:
             return xp_asarray_nodetach(xp, arr, device=device)
 
-        eps = float(np.finfo(np.float64).eps)
-        eps_sq = eps * eps
-        ra_sq = ra_re * ra_re + ra_im * ra_im
-        rb_sq = rb_re * rb_re + rb_im * rb_im
-        ra_small = ra_sq <= eps_sq
-        rb_small = rb_sq <= eps_sq
-        ra = xp.sqrt(xp.clip(ra_sq, min=eps_sq))
-        rb = xp.sqrt(xp.clip(rb_sq, min=eps_sq))
-        general_mask = ~ra_small & ~rb_small
-        use_case1 = (ra >= rb) & general_mask
-        use_case2 = (ra < rb) & general_mask
+        lmax = coeffs.coefficients.shape[0] - 1
+        ra_sq = (ra_re * ra_re + ra_im * ra_im)[:, None]
+        rb_sq = (rb_re * rb_re + rb_im * rb_im)[:, None]
+        coefficients = cv(coeffs.coefficients)
+        degree = cv(coeffs.degree)
+        # Step k evaluates the degree-k sum by multiplying the preceding
+        # terms by |Ra|² and appending the pure |Rb|^(2k) term.
+        value = coefficients[0, :][None, :]
+        rb_term = rb_sq
+        for k in range(1, lmax + 1):
+            updated = value * ra_sq + coefficients[k, :][None, :] * rb_term
+            value = xp.where(degree[None, :] >= k, updated, value)
+            rb_term = rb_term * rb_sq
 
-        safe_ra_re = xp.where(ra_small, xp.ones_like(ra_re), ra_re)
-        safe_ra_im = xp.where(ra_small, xp.zeros_like(ra_im), ra_im)
-        safe_rb_re = xp.where(rb_small, xp.ones_like(rb_re), rb_re)
-        safe_rb_im = xp.where(rb_small, xp.zeros_like(rb_im), rb_im)
-        phia = xp.atan2(safe_ra_im, safe_ra_re)
-        phib = xp.atan2(safe_rb_im, safe_rb_re)
+        def powers(re: Any, im: Any, indices: np.ndarray) -> tuple[Any, Any]:
+            real, imag = WignerDCalculator._complex_powers(re, im, 2 * lmax)
+            index = cv(indices)
+            return xp.take(real, index, axis=1), xp.take(imag, index, axis=1)
 
-        phase = (
-            phia[:, None] * cv(coeffs.mp_plus_m)[None, :]
-            + phib[:, None] * cv(coeffs.m_minus_mp)[None, :]
-        )
-        exp_phase_re = xp.cos(phase)
-        exp_phase_im = xp.sin(phase)
-
-        safe_ra = xp.clip(ra, min=eps)
-        safe_rb = xp.clip(rb, min=eps)
-        log_ra = xp.log(safe_ra)
-        log_rb = xp.log(safe_rb)
-
-        result_re = xp.zeros((n_batch, coeffs.n_primary), dtype=f64, device=device)
-        result_im = xp.zeros((n_batch, coeffs.n_primary), dtype=f64, device=device)
-
-        special_2m = cv(coeffs.special_2m)
-        anti_rows = ra_small
-        anti_log_rb = xp.where(anti_rows, log_rb, xp.zeros_like(log_rb))
-        anti_phib = xp.where(anti_rows, phib, xp.zeros_like(phib))
-        rb_power_mag = xp.exp(anti_log_rb[:, None] * special_2m[None, :])
-        rb_power_phase = anti_phib[:, None] * special_2m[None, :]
-        anti_diag_sign = cv(coeffs.anti_diag_sign)
-        anti_re = anti_diag_sign[None, :] * rb_power_mag * xp.cos(rb_power_phase)
-        anti_im = anti_diag_sign[None, :] * rb_power_mag * xp.sin(rb_power_phase)
-        anti_mask = ra_small[:, None] & cv(coeffs.anti_diagonal_mask)[None, :]
-        result_re = xp.where(anti_mask, anti_re, result_re)
-        result_im = xp.where(anti_mask, anti_im, result_im)
-
-        diag_rows = rb_small & ~ra_small
-        diag_log_ra = xp.where(diag_rows, log_ra, xp.zeros_like(log_ra))
-        diag_phia = xp.where(diag_rows, phia, xp.zeros_like(phia))
-        ra_power_mag = xp.exp(diag_log_ra[:, None] * special_2m[None, :])
-        ra_power_phase = diag_phia[:, None] * special_2m[None, :]
-        diag_re = ra_power_mag * xp.cos(ra_power_phase)
-        diag_im = ra_power_mag * xp.sin(ra_power_phase)
-        diag_mask = diag_rows[:, None] & cv(coeffs.diagonal_mask)[None, :]
-        result_re = xp.where(diag_mask, diag_re, result_re)
-        result_im = xp.where(diag_mask, diag_im, result_im)
-
-        ratio1 = -(rb * rb) / (safe_ra * safe_ra)
-        case1_rows = use_case1
-        magnitude1 = WignerDCalculator._compute_case_magnitude(
-            xp.where(case1_rows, log_ra, xp.zeros_like(log_ra)),
-            xp.where(case1_rows, log_rb, xp.zeros_like(log_rb)),
-            xp.where(case1_rows, ratio1, xp.zeros_like(ratio1)),
-            coeffs.case1,
-        )
-        val1_re = magnitude1 * exp_phase_re
-        val1_im = magnitude1 * exp_phase_im
-        mask1 = case1_rows[:, None] & cv(coeffs.case1.valid_mask)[None, :]
-        result_re = xp.where(mask1, val1_re, result_re)
-        result_im = xp.where(mask1, val1_im, result_im)
-
-        ratio2 = -(ra * ra) / (safe_rb * safe_rb)
-        case2_rows = use_case2
-        magnitude2 = WignerDCalculator._compute_case_magnitude(
-            xp.where(case2_rows, log_ra, xp.zeros_like(log_ra)),
-            xp.where(case2_rows, log_rb, xp.zeros_like(log_rb)),
-            xp.where(case2_rows, ratio2, xp.zeros_like(ratio2)),
-            coeffs.case2,
-        )
-        val2_re = magnitude2 * exp_phase_re
-        val2_im = magnitude2 * exp_phase_im
-        mask2 = case2_rows[:, None] & cv(coeffs.case2.valid_mask)[None, :]
-        result_re = xp.where(mask2, val2_re, result_re)
-        result_im = xp.where(mask2, val2_im, result_im)
+        ar, ai = powers(ra_re, ra_im, coeffs.ra_power)
+        br, bi = powers(rb_re, rb_im, coeffs.rb_power)
+        bi = bi * cv(coeffs.rb_sign)[None, :]
+        result_re = value * (ar * br - ai * bi)
+        result_im = value * (ar * bi + ai * br)
 
         # Symmetry completion + scatter as one functional gather (see
         # ``_precompute_wigner_coefficients`` for ``flat_gather_idx``).
         derived_primary_idx = cv(coeffs.derived_primary_idx)
         derived_sign = cv(coeffs.derived_sign)
-        primary_re = xp.take(result_re, derived_primary_idx, axis=1)
-        primary_im = xp.take(result_im, derived_primary_idx, axis=1)
-        derived_re = derived_sign[None, :] * primary_re
-        derived_im = -derived_sign[None, :] * primary_im
         zero_col = xp.zeros((n_batch, 1), dtype=f64, device=device)
         flat_idx = cv(coeffs.flat_gather_idx)
-        D_re = xp.reshape(
-            xp.take(
-                xp.concat([result_re, derived_re, zero_col], axis=1),
-                flat_idx,
-                axis=1,
-            ),
-            (n_batch, coeffs.size, coeffs.size),
-        )
-        D_im = xp.reshape(
-            xp.take(
-                xp.concat([result_im, derived_im, zero_col], axis=1),
-                flat_idx,
-                axis=1,
-            ),
-            (n_batch, coeffs.size, coeffs.size),
-        )
-        return xp.astype(D_re, output_dtype), xp.astype(D_im, output_dtype)
+
+        def assemble(primary: Any, sign: Any) -> Any:
+            derived = sign[None, :] * xp.take(primary, derived_primary_idx, axis=1)
+            packed = xp.concat([primary, derived, zero_col], axis=1)
+            matrix = xp.reshape(
+                xp.take(packed, flat_idx, axis=1),
+                (n_batch, coeffs.size, coeffs.size),
+            )
+            return xp.astype(matrix, output_dtype)
+
+        return assemble(result_re, derived_sign), assemble(result_im, -derived_sign)
 
     @staticmethod
     def _wigner_d_pair_to_real(
         D_re: Any,
         D_im: Any,
-        U_blocks: list[tuple[np.ndarray, np.ndarray]] | tuple[Any, Any, Any, Any],
-        *,
-        lmax: int,
-        lmin: int,
+        basis: tuple[Any, Any, Any, Any],
     ) -> Any:
-        """
-        Convert complex Wigner blocks to the current real packed basis.
-
-        Each block applies the SeZM complex-to-real basis transform for its degree.
-        This preserves the packed ``(l, m)`` contract of ``D_full`` and ``Dt_full``.
-        """
+        """Compute the real part of the basis change U D U^H."""
         xp = array_api_compat.array_namespace(D_re)
         device = array_api_compat.device(D_re)
-        n_batch = D_re.shape[0]
-        if lmin > lmax:
-            return xp.zeros((n_batch, 0, 0), dtype=D_re.dtype, device=device)
-
-        if isinstance(U_blocks, list):
-            U_re, U_im, U_re_t, U_im_t = (
-                WignerDCalculator._assemble_block_diagonal_real_basis(U_blocks)
-            )
-        else:
-            U_re, U_im, U_re_t, U_im_t = U_blocks
-
+        U_re, U_im, U_re_t, U_im_t = basis
         U_re = xp_asarray_nodetach(xp, U_re, dtype=D_re.dtype, device=device)
         U_im = xp_asarray_nodetach(xp, U_im, dtype=D_re.dtype, device=device)
         U_re_t = xp_asarray_nodetach(xp, U_re_t, dtype=D_re.dtype, device=device)
@@ -1781,23 +998,3 @@ class WignerDCalculator(NativeOP):
         temp_re = xp_matmul(D_re, U_re_t) + xp_matmul(D_im, U_im_t)
         temp_im = xp_matmul(D_im, U_re_t) - xp_matmul(D_re, U_im_t)
         return xp_matmul(U_re, temp_re) - xp_matmul(U_im, temp_im)
-
-    def serialize(self) -> dict[str, Any]:
-        """Serialize WignerDCalculator (lmax and precision are stored by parent)."""
-        return {
-            "@class": "WignerDCalculator",
-            "@version": 1,
-        }
-
-    @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> WignerDCalculator:
-        """Deserialize WignerDCalculator - parent handles lmax/precision reconstruction."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "WignerDCalculator":
-            raise ValueError(f"Invalid class for WignerDCalculator: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        raise NotImplementedError(
-            "WignerDCalculator.deserialize should be called by parent with lmax/precision"
-        )

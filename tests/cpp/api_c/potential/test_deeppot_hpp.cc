@@ -80,13 +80,10 @@ TEST(DeepPotHpp, frame_and_site_parameters) {
 
 template <typename T>
 void check_default(DeepPot& dp, double tolerance) {
-  Frame<T> frame;
-  frame.types = deepmd_test::fparam_aparam_atype();
-  frame.aparam = cast_values<T>(deepmd_test::aparam_value());
-  const auto reference = fparam_reference();
-  frame.check(dp, reference, tolerance, false);
-  frame.fparam = cast_values<T>(deepmd_test::fparam_value());
-  frame.check(dp, reference, tolerance, false);
+  for (const auto& [frame, ref] : default_frames<T>()) {
+    SCOPED_TRACE(frame.fparam.empty() ? "stored default" : "explicit override");
+    frame.check(dp, ref, tolerance, false);
+  }
 }
 
 TEST(DeepPotHpp, stored_frame_parameter) {

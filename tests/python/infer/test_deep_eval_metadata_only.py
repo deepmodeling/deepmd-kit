@@ -1,18 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Check deployment metadata, predictions and inspection without portable weights."""
 
-from __future__ import (
-    annotations,
-)
-
-import tempfile
-import unittest
-import zipfile
 from pathlib import (
     Path,
 )
 
 import numpy as np
+import pytest
 import torch
 
 from deepmd.execution.bindings.models import (
@@ -32,147 +26,41 @@ from deepmd.infer import (
 )
 
 from .metadata import (
-    _strip_extra_model_json,
+    check_metadata_only,
+    strip_extra,
 )
 
 
-class TestDeepEvalMetadataOnlyPte(unittest.TestCase):
-    """End-to-end parity between full and metadata-only ``.pte`` archives."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.rcut = 4.0
-        cls.rcut_smth = 0.5
-        cls.sel = [6, 6]
-        cls.type_map = ["O", "H"]
-        cls.ntypes = len(cls.type_map)
-
-        ds = DescrptSeA(cls.rcut, cls.rcut_smth, cls.sel, seed=0)
-        ft = EnergyFittingNet(
-            cls.ntypes,
-            ds.get_dim_out(),
-            mixed_types=ds.mixed_types(),
-            seed=7,
-        )
-        model = EnergyModel(ds, ft, type_map=cls.type_map)
-        cls.model = model.to(torch.float64).eval()
-        cls.model_data = {"model": cls.model.serialize()}
-
-        # ----- freeze to .pte (full + metadata-only variants) -----
-        cls._tmpdir = tempfile.TemporaryDirectory()
-        tmp_root = Path(cls._tmpdir.name)
-        cls.full_path = tmp_root / "full.pte"
-        cls.meta_only_path = tmp_root / "meta_only.pte"
-        deserialize_to_file(str(cls.full_path), cls.model_data)
-        _strip_extra_model_json(cls.full_path, cls.meta_only_path)
-
-        cls.dp_full = DeepPot(str(cls.full_path))
-        cls.dp_meta = DeepPot(str(cls.meta_only_path))
-
-        # ----- a deterministic sample for numeric parity -----
-        rng = np.random.default_rng(42)
-        cls.natoms = 5
-        cls.coord = rng.random((1, cls.natoms, 3), dtype=np.float64) * 6.0
-        cls.cell = (np.eye(3, dtype=np.float64) * 12.0).reshape(1, 9)
-        cls.atype = np.array([0, 1, 0, 1, 0], dtype=np.int32)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._tmpdir.cleanup()
-
-    # ----- archive layout sanity ------------------------------------
-
-    def test_meta_only_archive_has_no_extra_model_json(self) -> None:
-        with zipfile.ZipFile(self.meta_only_path, "r") as zf:
-            names = zf.namelist()
-        self.assertFalse(
-            any(n.endswith("extra/model.json") for n in names),
-            msg="extra/model.json must be absent in the metadata-only archive",
-        )
-        self.assertTrue(
-            any(n.endswith("extra/metadata.json") for n in names),
-            msg="extra/metadata.json is mandatory and must survive zip surgery",
-        )
-
-    # ----- metadata-level parity ------------------------------------
-
-    def test_metadata_level_accessors_match(self) -> None:
-        """All metadata-level queries agree between the two archives."""
-        for dp in (self.dp_full, self.dp_meta):
-            self.assertEqual(dp.session.get_numb_dos(), 0)
-            self.assertFalse(dp.supports_hessian)
-            with self.assertRaisesRegex(NotImplementedError, "Hessian"):
-                dp.eval(self.coord, self.cell, self.atype, hessian=True)
-        full = self.dp_full.session
-        meta = self.dp_meta.session
-        self.assertEqual(full.get_rcut(), meta.get_rcut())
-        self.assertEqual(full.get_ntypes(), meta.get_ntypes())
-        self.assertEqual(full.get_type_map(), meta.get_type_map())
-        self.assertEqual(full.get_dim_fparam(), meta.get_dim_fparam())
-        self.assertEqual(full.get_dim_aparam(), meta.get_dim_aparam())
-        self.assertEqual(full.has_default_fparam(), meta.has_default_fparam())
-        self.assertEqual(full.get_sel_type(), meta.get_sel_type())
-        self.assertEqual(full.get_has_spin(), meta.get_has_spin())
-        self.assertEqual(full.get_use_spin(), meta.get_use_spin())
-        self.assertEqual(full.output_kind, meta.output_kind)
-
-    def test_eval_numeric_parity(self) -> None:
-        """All requested outputs are bitwise identical across the two archives."""
-        inputs = self.coord, self.cell, self.atype
-        for atomic in (False, True):
-            full = self.dp_full.eval(*inputs, atomic=atomic)
-            meta = self.dp_meta.eval(*inputs, atomic=atomic)
-            for actual, expected in zip(meta, full, strict=True):
-                np.testing.assert_array_equal(actual, expected)
-
-    def test_full_archive_parameter_count(self) -> None:
-        counts = self.dp_full.get_model_size()
-        self.assertEqual(
-            counts["total"], sum(p.numel() for p in self.model.parameters())
-        )
-        self.assertEqual(
-            self.dp_full.get_observed_types(), {"type_num": 0, "observed_type": []}
-        )
-
-    def test_inspection_requires_model_json(self) -> None:
-        for method in ("get_model_size", "get_observed_types", "serialize"):
-            with self.subTest(method=method):
-                with self.assertRaisesRegex(NotImplementedError, "metadata-only"):
-                    getattr(self.dp_meta, method)()
-
-        evaluator = self.dp_meta
-        with self.assertRaises(NotImplementedError):
-            evaluator.eval_typeebd()
-        for evaluate in (evaluator.eval_descriptor, evaluator.eval_fitting_last_layer):
-            with self.assertRaises(NotImplementedError):
-                evaluate(self.coord, self.cell, self.atype)
-        with self.assertRaisesRegex(
-            NotImplementedError, "requires the dpmodel instance"
-        ):
-            evaluator.eval_embedding(self.coord, self.cell, self.atype)
-
-    def test_missing_metadata_json_is_rejected(self) -> None:
-        """A ``.pte`` stripped of ``metadata.json`` must raise on load.
-
-        Metadata is the minimum contract — unlike ``model.json`` it
-        must always be present.
-        """
-        # Keep a real exported program in the broken archive. Reuse the
-        # immutable full fixture instead of tracing another identical graph
-        # merely to remove its metadata; all other entries are copied intact.
-        with tempfile.TemporaryDirectory() as tmp:
-            broken = Path(tmp) / "no_metadata.pte"
-            with (
-                zipfile.ZipFile(self.full_path, "r") as zin,
-                zipfile.ZipFile(broken, "w") as zout,
-            ):
-                for info in zin.infolist():
-                    if info.filename.endswith("extra/metadata.json"):
-                        continue
-                    zout.writestr(info, zin.read(info.filename))
-            with self.assertRaisesRegex(ValueError, "missing 'metadata.json'"):
-                DeepPot(str(broken))
+@pytest.fixture(scope="module")
+def sea_pte(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, EnergyModel]:
+    descriptor = DescrptSeA(4.0, 0.5, [6, 6], seed=0)
+    fitting = EnergyFittingNet(
+        2, descriptor.get_dim_out(), mixed_types=descriptor.mixed_types(), seed=7
+    )
+    model = (
+        EnergyModel(descriptor, fitting, type_map=["O", "H"]).to(torch.float64).eval()
+    )
+    path = tmp_path_factory.mktemp("sea") / "model.pte"
+    deserialize_to_file(str(path), {"model": model.serialize()})
+    return path, model
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_metadata_only_pte(
+    sea_pte: tuple[Path, EnergyModel], tmp_path: Path, deterministic_reductions: None
+) -> None:
+    path, model = sea_pte
+    stripped = tmp_path / "stripped.pte"
+    strip_extra(path, stripped)
+    coords = np.random.default_rng(42).random((1, 5, 3)) * 6.0
+    cells = np.eye(3).reshape(1, 9) * 12.0
+    types = np.array([0, 1, 0, 1, 0], dtype=np.int32)
+    check_metadata_only(path, stripped, model, (coords, cells, types))
+
+
+def test_missing_metadata_json_is_rejected(
+    sea_pte: tuple[Path, EnergyModel], tmp_path: Path
+) -> None:
+    broken = tmp_path / "no_metadata.pte"
+    strip_extra(sea_pte[0], broken, "metadata.json")
+    with pytest.raises(ValueError, match=r"missing 'metadata\.json'"):
+        DeepPot(broken)

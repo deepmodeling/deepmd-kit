@@ -9,12 +9,6 @@ from collections.abc import (
 from contextlib import (
     contextmanager,
 )
-from copy import (
-    deepcopy,
-)
-from functools import (
-    cached_property,
-)
 from itertools import (
     count,
 )
@@ -103,68 +97,54 @@ def model_constants(model: Any) -> dict[str, Any]:
 
 
 def traverse_model_dict(
-    model_obj: Any, callback: Callable, is_variable: bool = False
+    model_obj: Any, callback: Callable[[Any], Any], is_variable: bool = False
 ) -> Any:
-    """Traverse a model dict and call callback on each variable.
+    """Map variable records and non-null leaves under ``@variables`` in order.
 
-    Parameters
-    ----------
-    model_obj : object
-        The model object to traverse.
-    callback : callable
-        The callback function to call on each variable.
-    is_variable : bool, optional
-        Whether the current node is a variable.
-
-    Returns
-    -------
-    object
-        The model object after traversing.
+    The result owns its containers. Marked variable records pass to the
+    callback as a whole. Arrays outside variable subtrees remain shared.
     """
     if isinstance(model_obj, dict):
         if model_obj.get("@is_variable", False):
             return callback(model_obj)
-        for kk, vv in model_obj.items():
-            model_obj[kk] = traverse_model_dict(
-                vv, callback, is_variable=is_variable or kk == "@variables"
+        return {
+            key: traverse_model_dict(
+                value, callback, is_variable or key == "@variables"
             )
-    elif isinstance(model_obj, list):
-        for ii, vv in enumerate(model_obj):
-            model_obj[ii] = traverse_model_dict(vv, callback, is_variable=is_variable)
-    elif model_obj is None:
-        return model_obj
-    elif is_variable:
-        model_obj = callback(model_obj)
-    return model_obj
+            for key, value in model_obj.items()
+        }
+    if isinstance(model_obj, list):
+        return [
+            traverse_model_dict(value, callback, is_variable) for value in model_obj
+        ]
+    return callback(model_obj) if is_variable and model_obj is not None else model_obj
 
 
-def network_record(value: Any, *, fp64: bool = False) -> Any:
-    """Recover the network without its optional deployment tables.
+def network_record(value: Any, *, transform: Callable[[Any], Any] | None = None) -> Any:
+    """Copy the network without deployment tables or their folded charge state.
 
-    Isolated-site calculations can additionally promote the layer
-    specifications and weights together for evaluation in double precision.
+    Apply ``transform`` to each node after rebuilding its children. The
+    callback can edit the copied containers and replace individual weights.
     Unchanged arrays remain shared with the portable record.
     """
     if isinstance(value, dict):
-        record = {
-            key: network_record(item, fp64=fp64)
+        descriptor = value.get("descriptor")
+        value = {
+            key: network_record(item, transform=transform)
             for key, item in value.items()
             if key != "compress" or not isinstance(item, dict)
         }
-        if fp64 and "precision" in record:
-            record["precision"] = "float64"
-        if fp64 and "use_amp" in record:
-            record["use_amp"] = False
-        return record
-    if isinstance(value, list):
-        return [network_record(item, fp64=fp64) for item in value]
-    if (
-        fp64
-        and isinstance(value, np.ndarray)
-        and value.dtype in (np.float16, np.float32)
-    ):
-        return value.astype(np.float64)
-    return value
+        # A conditioned descriptor and its long-range constraint share one
+        # frame input. Removing the tables restores that input to both terms.
+        if (
+            isinstance(descriptor, dict)
+            and isinstance(descriptor.get("compress"), dict)
+            and (long_range := value.get("long_range")) is not None
+        ):
+            long_range.pop("charge_state", None)
+    elif isinstance(value, list):
+        value = [network_record(item, transform=transform) for item in value]
+    return value if transform is None else transform(value)
 
 
 def bounded_neighbors(record: dict) -> bool | None:
@@ -191,33 +171,22 @@ def execution_model(record: dict) -> dict:
     return network_record(model) if record.get("auxiliary_tables") else model
 
 
-def read_saved_min_nbor_dist(
-    model: Any | None, model_dict: dict
-) -> tuple[float | None, str]:
-    """Read a measured neighbor distance from the model or portable record.
+def read_saved_min_nbor_dist(model: Any | None, model_dict: dict) -> float | None:
+    """Read the live minimum distance, falling back to the portable record.
 
-    A live model's buffer takes precedence over the top-level scalar and
-    any distance stored among the portable variables. Pass None for a
-    portable record without a corresponding live model.
-
-    Returns
-    -------
-    float or None
-        The stored minimal neighbor distance, None if the model has none.
-    str
-        Human-readable description of where the value was read from.
+    The top-level scalar takes precedence over the variable and constant
+    records. An unmeasured distance remains unset.
     """
-    min_nbor_dist = model.get_min_nbor_dist() if model is not None else None
-    if min_nbor_dist is not None:
-        return float(min_nbor_dist), "the model"
-    min_nbor_dist = model_dict.get("min_nbor_dist")
-    if min_nbor_dist is not None:
-        return float(min_nbor_dist), "the model file"
-    for group in ("@variables", "constants"):
-        min_nbor_dist = (model_dict.get(group) or {}).get("min_nbor_dist")
-        if min_nbor_dist is not None:
-            return float(min_nbor_dist), f"the model file ({group})"
-    return None, ""
+    if model is not None and (value := model.get_min_nbor_dist()) is not None:
+        return float(value)
+    for source in (
+        model_dict,
+        model_dict.get("@variables"),
+        model_dict.get("constants"),
+    ):
+        if source is not None and (value := source.get("min_nbor_dist")) is not None:
+            return float(value)
+    return None
 
 
 def deserialize_model(record: dict, *, external_neighbors: bool = False) -> "BaseModel":
@@ -229,9 +198,6 @@ def deserialize_model(record: dict, *, external_neighbors: bool = False) -> "Bas
     from deepmd.dpmodel.model.base_model import (
         BaseModel,
     )
-    from deepmd.dpmodel.model.make_model import (
-        Model,
-    )
 
     bounded = bounded_neighbors(record)
     model = BaseModel.deserialize(execution_model(record))
@@ -241,13 +207,7 @@ def deserialize_model(record: dict, *, external_neighbors: bool = False) -> "Bas
                 "A model saved with a full cutoff graph cannot be combined "
                 "with an external neighbor_list."
             )
-        # A virtual-site wrapper can delegate to a full-graph backbone
-        # while its own physical neighborhood still has a selection limit.
-        if not (
-            isinstance(model, Model)
-            and model.mixed_types()
-            and model.atomic_model.uses_graph_lower()
-        ):
+        if not model.can_use_full_neighbors():
             raise ValueError(
                 f"{type(model).__name__} cannot evaluate the recorded full neighborhood."
             )
@@ -255,26 +215,10 @@ def deserialize_model(record: dict, *, external_neighbors: bool = False) -> "Bas
     elif bounded or external_neighbors:
         model.atomic_model.check_bounded_neighbors()
     model.model_def_script = json.dumps(record.get("model_def_script") or {})
-    minimum, _ = read_saved_min_nbor_dist(model, record)
+    minimum = read_saved_min_nbor_dist(model, record)
     if minimum is not None:
         model.min_nbor_dist = minimum
     return model
-
-
-def _copy_model_containers(model_obj: Any) -> Any:
-    """Copy only containers that :func:`traverse_model_dict` mutates.
-
-    Arrays and other variable objects can be large or may not support ``deepcopy``.
-    They remain shared because traversal replaces their entries in parent containers
-    without modifying the variable objects themselves.
-    """
-    if isinstance(model_obj, dict):
-        if model_obj.get("@is_variable", False):
-            return model_obj
-        return {key: _copy_model_containers(value) for key, value in model_obj.items()}
-    if isinstance(model_obj, list):
-        return [_copy_model_containers(value) for value in model_obj]
-    return model_obj
 
 
 def array_to_record(value: Any) -> Any:
@@ -307,7 +251,7 @@ def array_to_record(value: Any) -> Any:
 
 def model_to_array_records(model_dict: dict) -> dict:
     """Encode array variables without mutating the model or duplicating its NumPy arrays."""
-    return traverse_model_dict(_copy_model_containers(model_dict), array_to_record)
+    return traverse_model_dict(model_dict, array_to_record)
 
 
 def record_to_array(value: Any) -> Any:
@@ -374,7 +318,7 @@ def save_dp_model(filename: str, model_dict: dict) -> None:
         "software": "deepmd-kit",
         "version": __version__,
         # use UTC+0 time
-        "time": str(datetime.datetime.now(tz=datetime.timezone.utc)),
+        "time": str(datetime.datetime.now(tz=datetime.UTC)),
     }
     if filename_extension == ".dp":
         index = count()
@@ -390,9 +334,7 @@ def save_dp_model(filename: str, model_dict: dict) -> None:
                     return dataset.name
                 return f.create_dataset(name, data=value).name
 
-            model_dict = traverse_model_dict(
-                _copy_model_containers(model_dict), save_variable
-            )
+            model_dict = traverse_model_dict(model_dict, save_variable)
             save_dict = {
                 **extra_dict,
                 **model_dict,
@@ -441,225 +383,3 @@ def load_dp_model(filename: str) -> dict:
     if model_dict.get("lower_input_kind") == "edge_vec":
         model_dict["lower_input_kind"] = "graph"
     return model_dict
-
-
-def serialize_from_file(filename: str) -> dict:
-    """Read a portable model record with explicit lower-input semantics.
-
-    A portable file contains parameters and may specify the input interface
-    used for prediction. An unspecified interface is reported as ``"auto"`` so
-    the runtime can select one supported by the model.
-
-    Parameters
-    ----------
-    filename : str
-        The DPModel filename.
-
-    Returns
-    -------
-    dict
-        The serialized model data with declared lower-input semantics.
-    """
-    model_dict = load_dp_model(filename)
-    model_dict.setdefault("lower_input_kind", "auto")
-    return model_dict
-
-
-def format_big_number(x: int) -> str:
-    """Format a big number with suffixes.
-
-    Parameters
-    ----------
-    x : int
-        The number to format.
-
-    Returns
-    -------
-    str
-        The formatted string.
-    """
-    if x >= 1_000_000_000:
-        return f"{x / 1_000_000_000:.1f}B"
-    elif x >= 1_000_000:
-        return f"{x / 1_000_000:.1f}M"
-    elif x >= 1_000:
-        return f"{x / 1_000:.1f}K"
-    else:
-        return str(x)
-
-
-class Node:
-    """A node in a serialization tree.
-
-    Examples
-    --------
-    >>> model_dict = load_dp_model("model.dp")  # Example filename
-    >>> root_node = Node.deserialize(model_dict["model"])
-    >>> print(root_node)
-    """
-
-    def __init__(
-        self,
-        name: str,
-        children: dict[str, "Node"],
-        data: dict[str, Any],
-        variables: dict[str, Any],
-    ) -> None:
-        self.name = name
-        self.children: dict[str, Node] = children
-        self.data: dict[str, Any] = data
-        self.variables: dict[str, Any] = variables
-
-    @cached_property
-    def size(self) -> int:
-        """Get the size of the node.
-
-        Returns
-        -------
-        int
-            The size of the node.
-        """
-        total_size = 0
-
-        def count_variables(x: Any) -> Any:
-            nonlocal total_size
-            if isinstance(x, np.ndarray):
-                total_size += x.size
-            return x
-
-        traverse_model_dict(
-            self.variables,
-            count_variables,
-            is_variable=True,
-        )
-        for child in self.children.values():
-            total_size += child.size
-        return total_size
-
-    @classmethod
-    def deserialize(cls, data: Any) -> "Node":
-        """Deserialize a Node from a dictionary.
-
-        Parameters
-        ----------
-        data : Any
-            The data to deserialize from.
-
-        Returns
-        -------
-        Node
-            The deserialized node.
-        """
-        if isinstance(data, dict):
-            return cls.from_dict(data)
-        elif isinstance(data, list):
-            return cls.from_list(data)
-        else:
-            raise ValueError("Cannot deserialize Node from non-dict/list data.")
-
-    @classmethod
-    def from_dict(cls, data_dict: dict) -> "Node":
-        """Create a Node from a dictionary.
-
-        Parameters
-        ----------
-        data_dict : dict
-            The dictionary to create the node from.
-
-        Returns
-        -------
-        Node
-            The created node.
-        """
-        class_name = data_dict.get("@class")
-        type_name = data_dict.get("type")
-        if class_name is not None:
-            if type_name is not None:
-                name = f"{class_name} {type_name}"
-            else:
-                name = class_name
-        else:
-            name = "Node"
-        variables = {}
-        children = {}
-        data = {}
-        for kk, vv in data_dict.items():
-            if kk == "@variables":
-                variables = deepcopy(vv)
-            elif isinstance(vv, dict):
-                children[kk] = cls.from_dict(vv)
-            elif isinstance(vv, list):
-                # drop if no children inside a list
-                list_node = cls.from_list(vv)
-                if len(list_node.children) > 0:
-                    children[kk] = list_node
-            else:
-                data[kk] = vv
-        return cls(name, children, data, variables)
-
-    @classmethod
-    def from_list(cls, data_list: list[Any]) -> "Node":
-        """Create a Node from a list.
-
-        Parameters
-        ----------
-        data_list : list
-            The list to create the node from.
-
-        Returns
-        -------
-        Node
-            The created node.
-        """
-        variables = {}
-        children = {}
-        data = {}
-        for ii, vv in enumerate(data_list):
-            if isinstance(vv, dict):
-                children[f"{ii:d}"] = cls.from_dict(vv)
-            elif isinstance(vv, list):
-                children[f"{ii:d}"] = cls.from_list(vv)
-            else:
-                data[f"{ii:d}"] = vv
-        return cls("ListNode", children, data, variables)
-
-    def __str__(self) -> str:
-        elbow = "└──"
-        pipe = "│  "
-        tee = "├──"
-        blank = "   "
-        linebreak = "\n"
-        buff = []
-        buff.append(f"{self.name} (size={format_big_number(self.size)})")
-        children_buff = []
-        for ii, (kk, vv) in enumerate(self.children.items()):
-            # add indentation
-            child_repr = str(vv)
-            if len(children_buff) > 0:
-                # check if it is the same as the last one
-                last_repr = children_buff[-1][1]
-                if child_repr == last_repr:
-                    # merge
-                    last_kk, _ = children_buff[-1]
-                    children_buff[-1] = (f"{last_kk}, {kk}", last_repr)
-                    continue
-            children_buff.append((kk, child_repr))
-
-        def format_list_keys(kk: str) -> str:
-            if self.name == "ListNode":
-                keys = kk.split(", ")
-                if len(keys) > 2:
-                    return f"[{keys[0]}...{keys[-1]}]"
-            return kk
-
-        def format_value(vv: str, current_index: int) -> str:
-            return vv.replace(
-                linebreak,
-                linebreak + (pipe if current_index < len(children_buff) - 1 else blank),
-            )
-
-        buff.extend(
-            f"{tee if ii < len(children_buff) - 1 else elbow}{format_list_keys(kk)} -> {format_value(vv, ii)}"
-            for ii, (kk, vv) in enumerate(children_buff)
-        )
-        return "\n".join(buff)

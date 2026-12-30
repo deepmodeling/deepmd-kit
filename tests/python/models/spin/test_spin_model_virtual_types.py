@@ -16,6 +16,9 @@ from deepmd.dpmodel.model.spin_graph import (
 from deepmd.dpmodel.model.spin_model import (
     SpinModel,
 )
+from deepmd.dpmodel.neighbor.spin import (
+    build_site_graph,
+)
 
 MODEL_CONFIG = {
     "type_map": ["A", "B", "C"],
@@ -48,18 +51,40 @@ def model() -> SpinModel:
     return get_model(MODEL_CONFIG)
 
 
-def test_spin_expansion_preserves_virtual_types(model: SpinModel) -> None:
-    """A padding atom and its spin partner must both stay virtual."""
+@pytest.mark.parametrize("strict", [False, True])
+def test_spin_expansion_preserves_virtual_types(model: SpinModel, strict: bool) -> None:
+    """Both sites of a padding atom retain their type and zero displacement."""
+    xp = pytest.importorskip("array_api_strict") if strict else np
+    coord = xp.asarray(np.arange(9, dtype=np.float64).reshape(1, 3, 3))
+    atype = xp.asarray([[0, -1, 2]], dtype=xp.int64 if strict else xp.int32)
+    offset = model.virtual_displacement(
+        xp.ones_like(coord), atype, model.virtual_scale_mask
+    )
+    graph, types = build_site_graph(
+        coord,
+        atype,
+        offset,
+        model.ntypes_real,
+        rcut=model.get_rcut(),
+        limit=model.atomic_model.get_nsel(),
+        pair_excl=model.atomic_model.pair_excl,
+        coord_dtype=coord.dtype,
+        edge_dtype=coord.dtype,
+    )
+    np.testing.assert_array_equal(to_numpy_array(types), [0, -1, 2, 3, -1, 5])
+    centers = to_numpy_array(graph.selection.centers)
+    np.testing.assert_array_equal(centers[:3], to_numpy_array(coord)[0])
+    np.testing.assert_array_equal(centers[3:5], centers[:2])
+    np.testing.assert_array_equal(centers[5], centers[2] + 0.5)
+    np.testing.assert_array_equal(
+        to_numpy_array(model.magnetic_mask(atype))[..., 0], [[False, False, True]]
+    )
+
+
+def test_spin_predictions_ignore_padding(model: SpinModel) -> None:
     coord = np.arange(9, dtype=np.float64).reshape(1, 3, 3)
     atype = np.array([[0, -1, 2]], dtype=np.int32)
     spin = np.ones_like(coord)
-
-    coord_updated, atype_updated = model.process_spin_input(coord, atype, spin)
-
-    np.testing.assert_array_equal(atype_updated, [[0, -1, 2, 3, -1, 5]])
-    np.testing.assert_array_equal(coord_updated[:, 4], coord[:, 1])
-    np.testing.assert_array_equal(model.magnetic_mask(atype)[:, 1], False)
-
     prediction = model(coord, atype, spin, box=None)
     np.testing.assert_array_equal(prediction["atom_energy"][:, 1], 0.0)
     np.testing.assert_array_equal(prediction["mask_mag"][:, 1], False)
@@ -101,7 +126,16 @@ def test_virtual_sites_follow_the_element_order() -> None:
         "attn_layer": 0,
     }
     spin = {"use_spin": [True, False, True], "virtual_scale": [0.2, -0.7]}
-    model = get_model({**MODEL_CONFIG, "descriptor": descriptor, "spin": spin})
+    config = {
+        **MODEL_CONFIG,
+        "descriptor": descriptor,
+        "spin": spin,
+        "fitting_net": {**MODEL_CONFIG["fitting_net"], "vacuum_ref": True},
+        "preset_out_bias": {"energy": {"A": 1.0}},
+    }
+    model = get_model(
+        {**config, "pair_exclude_types": [[0, 1]], "atom_exclude_types": [1]}
+    )
     coord = np.array([[[0.0, 0.0, 0.0], [1.6, 0.0, 0.0], [0.0, 1.3, 0.0]]])
     moments = np.array([[[0.2, 1.0, 0.1], [0.1, -0.3, 0.2], [0.2, 0.3, 0.4]]])
     before = model(coord, np.array([[0, 1, 2]]), moments)
@@ -111,6 +145,21 @@ def test_virtual_sites_follow_the_element_order() -> None:
         after = target(coord, np.array([[1, 0, 2]]), moments)
         np.testing.assert_array_equal(after["mask_mag"], before["mask_mag"])
         np.testing.assert_allclose(after["energy"], before["energy"], rtol=1e-10)
+
+    # The new nonmagnetic D site coincides with its placeholder. It must
+    # have zero isolated energy, just as if the placeholder were absent.
+    elements = ["B", "D", "A", "C"]
+    donor = get_model(
+        {**config, "type_map": elements, "spin": {**spin, "use_spin": ["A", "C"]}}
+    )
+    model.change_type_map(elements, donor)
+    isolated = np.zeros((1, 1, 3))
+    for target in (model, SpinModel.deserialize(model.serialize())):
+        result = target(isolated, np.array([[1]]), isolated)
+        np.testing.assert_allclose(result["energy"], 0.0, atol=1e-12)
+        atomic = target.atomic_model
+        assert set(atomic.atom_exclude_types) == {0, 4, 5, 6, 7}
+        assert (2, 0) in atomic.pair_excl.get_exclude_types()
 
 
 def test_real_type_sequence_bias_override(model: SpinModel) -> None:
@@ -178,15 +227,32 @@ def test_external_sites_preserve_ownership_and_padding(model: SpinModel) -> None
         np.testing.assert_array_equal(moved[name], result[name])
 
 
-def test_virtual_type_lookup_supports_array_api_strict(model: SpinModel) -> None:
-    """The masked lookup must not rely on NumPy negative-index semantics."""
-    xp = pytest.importorskip("array_api_strict")
-    coord = xp.asarray(np.arange(9, dtype=np.float64).reshape(1, 3, 3))
-    atype = xp.asarray(np.array([[0, -1, 2]], dtype=np.int64))
-    spin = xp.ones_like(coord)
-    coord_updated, atype_updated = model.process_spin_input(coord, atype, spin)
-    np.testing.assert_array_equal(to_numpy_array(atype_updated), [[0, -1, 2, 3, -1, 5]])
-    np.testing.assert_array_equal(to_numpy_array(coord_updated)[:, 4], [[3, 4, 5]])
-    np.testing.assert_array_equal(
-        to_numpy_array(model.magnetic_mask(atype))[..., 0], [[False, False, True]]
+def test_virtual_sites_follow_the_owner_displacement() -> None:
+    """An SE-A backbone expands Ni and O sites but cannot reorder its type slots."""
+    model = get_model(
+        {
+            "type_map": ["Ni", "O"],
+            "descriptor": {**MODEL_CONFIG["descriptor"], "sel": [10, 10]},
+            "fitting_net": MODEL_CONFIG["fitting_net"],
+            "spin": {"use_spin": [True, False], "virtual_scale": [0.314]},
+        }
     )
+    coord = np.arange(12, dtype=np.float64).reshape(4, 3)
+    types = np.array([0, 1, 1, 0])
+    spin = np.random.default_rng(12).normal(size=coord.shape)
+    graph, sites = build_spin_graph(
+        model,
+        coord,
+        types,
+        spin,
+        np.array([4]),
+        np.array([4]),
+        np.empty((2, 0), dtype=np.int64),
+        np.empty(0, dtype=bool),
+    )
+    np.testing.assert_array_equal(sites, np.concatenate((types, types + 2)))
+    np.testing.assert_array_equal(graph.selection.centers[:4], coord)
+    expected = coord + spin * np.where(types == 0, 0.314, 0.0)[:, None]
+    np.testing.assert_allclose(graph.selection.centers[4:], expected, atol=1e-12)
+    with pytest.raises(NotImplementedError):
+        model.change_type_map(["O", "Ni"])

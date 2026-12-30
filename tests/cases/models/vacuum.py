@@ -115,3 +115,19 @@ def make_model(
         type_map=TYPE_MAP,
         preset_out_bias={"energy": BIAS},
     )
+
+
+def make_model_with_nonzero_mean(
+    kind: str, *, numb_fparam: int = 0, numb_aparam: int = 0
+) -> DPAtomicModel:
+    """Distinguish bounded vacuum descriptors from empty full-neighbor graphs."""
+    model = make_model(kind, numb_fparam=numb_fparam, numb_aparam=numb_aparam)
+    descriptor = model.descriptor
+    blocks = (
+        [descriptor.se_atten]
+        if kind == "dpa1"
+        else [descriptor.repinit, descriptor.repformers]
+    )
+    for block in blocks:
+        block.mean[...] = 0.3
+    return model

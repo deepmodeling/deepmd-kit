@@ -14,7 +14,7 @@ distances finite even when a query coincides with an atom.
 | `density.npy`        | `(F, G, 1)` | Density in the same point order, for example electrons per Å³ |
 
 G is the positive number of query points per frame. Keep G fixed within
-a system. Put other grid sizes in separate systems. For periodic data,
+a system and a batch. Separate systems by grid size. For periodic data,
 use the same Cartesian convention for cell vectors, atoms and points.
 Keep the density units consistent. The model accepts frame parameters.
 Omit atomic parameters and external neighbor lists for grid queries.
@@ -36,7 +36,7 @@ points = np.array([[0., 0., 0.], [0.3, 0., 0.], [0., 0.5, 0.], [10., 10., 10.]])
 rho = np.array([[2., 1., 0.3, 0.], [2., 1.1, 0.3, 0.]])
 np.save(data / "grid.npy", np.stack([points, points]))
 np.save(data / "density.npy", rho[..., None])
-config = json.loads(Path("property.json").read_text())
+config = json.loads(Path("base.json").read_text())
 model = config["model"]
 model["type_map"].append("X")
 model["descriptor"].update(sel=[2, 2, 0], env_protection=0.1)
@@ -61,21 +61,31 @@ xyz = np.load("molecule/set.000/coord.npy").reshape(2, 3, 3)
 grid = np.load("molecule/set.000/grid.npy")
 types = [0, 1, 1]
 with DeepDensity("model.ckpt-2.pt") as model:
-    result = model.predict(xyz, None, types, grid=grid, atomic=True, grid_batch_size=2)
-    rho = result["density"]
-    assert rho.shape == result["mask"].shape == (2, 4)
-    assert result["mask"].all() and np.isfinite(rho).all()
     full = model.eval(xyz, None, types, grid, grid_batch_size=None)
+    order = np.array([2, 0, 3, 1])
+    queries = grid.copy()
+    queries[1] = grid[1, order]
+    result = model.predict(xyz, None, types, grid=queries, atomic=True, grid_batch_size=2)
+    rho, mask = result["density"], result["mask"]
+    assert rho.shape == mask.shape == (2, 4)
+    inverse = np.argsort(order)
+    rho = np.stack([rho[0], rho[1, inverse]])
+    mask = np.stack([mask[0], mask[1, inverse]])
+    assert mask.all() and np.isfinite(rho).all()
     np.testing.assert_allclose(rho, full, rtol=1e-6, atol=1e-7)
 PY
 ```
+
+The chunked call permutes only the second frame's queries. Restore the
+input order, check that every point is valid and compare the densities.
 
 `eval` returns one array with shape `(F, G)`. For a single frame you can
 pass grid coordinates with shape `(G, 3)`. For multiple frames supply the
 full frame axis, even for identical grids. Lower `grid_batch_size` from
 the default 4096 to limit points per frame in one call. The result keeps
-the input order. Use the point mask directly. An excluded query type
-would remove its points from comparison.
+the input order. Use `rho[mask.astype(bool)]` to select
+included points. Apply the same mask to the references. An excluded
+query type removes its points from comparison.
 
 ## Interpret the errors
 

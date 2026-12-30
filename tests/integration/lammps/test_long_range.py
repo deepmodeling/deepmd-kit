@@ -2,31 +2,24 @@
 """Cell conventions, boundary validation and MPI exchange for long-range models."""
 
 import os
-from importlib.metadata import (
-    version,
-)
 from pathlib import (
     Path,
 )
 
 import numpy as np
 import pytest
-from packaging.version import (
-    Version,
-)
 
 from ...cases.data import (
     water,
 )
-from . import (
-    constants,
+from ...cases.deployment.expected import (
+    read_expected_ref,
 )
 from .launch import (
     run_pair,
 )
 from .models import (
     MODEL_DIR,
-    read_expected_ref,
 )
 from .pair import (
     CENTROID_ORDER,
@@ -41,11 +34,6 @@ CLUSTER = MODEL_DIR / "deeppot_dpa4c_long_range.pt2"
 PERIODIC = MODEL_DIR / "deeppot_dpa4c_long_range_periodic.pt2"
 COMPRESSED = MODEL_DIR / "deeppot_dpa4c_long_range_compressed.pt2"
 TRICLINIC = np.array([0, 13, 0, 12.5, 0, 13.5, 0.6, -0.4, 0.8])
-# AOTInductor only supports complex buffers for mesh derivatives from 2.12.
-mesh_graph = pytest.mark.skipif(
-    Version(version("torch")).release[:2] < (2, 12),
-    reason="periodic graph freezing requires torch >= 2.12",
-)
 cuda = pytest.mark.skipif(
     os.environ.get("DP_VARIANT") != "cuda",
     reason="compressed long-range fixtures require the CUDA build",
@@ -90,11 +78,11 @@ def _check_reference(
         ("dpa4c_long_range", "default"),
         ("dpa4c_long_range", "explicit"),
         ("dpa4_long_range", "default"),
-        pytest.param("dpa4_long_range_periodic", "periodic", marks=mesh_graph),
-        pytest.param("dpa4c_long_range_periodic", "periodic", marks=mesh_graph),
-        pytest.param("dpa4c_long_range_periodic", "cluster", marks=mesh_graph),
-        pytest.param("dpa4c_long_range_periodic_bridged", "periodic", marks=mesh_graph),
-        pytest.param("dpa4c_long_range_periodic_bridged", "cluster", marks=mesh_graph),
+        ("dpa4_long_range_periodic", "periodic"),
+        ("dpa4c_long_range_periodic", "periodic"),
+        ("dpa4c_long_range_periodic", "cluster"),
+        ("dpa4c_long_range_periodic_bridged", "periodic"),
+        ("dpa4c_long_range_periodic_bridged", "cluster"),
     ],
 )
 def test_graph_cell(
@@ -117,9 +105,9 @@ def test_graph_cell(
 @pytest.mark.parametrize(
     ("model", "boundary", "message"),
     [
-        (CLUSTER, "p p p", "long-range module"),
-        (CLUSTER, "p p f", "every dimension"),
-        pytest.param(PERIODIC, "p p f", "every dimension", marks=mesh_graph),
+        (CLUSTER, "p p p", "supports only non-periodic systems"),
+        (CLUSTER, "p p f", "p on all three axes"),
+        (PERIODIC, "p p f", "p on all three axes"),
     ],
 )
 def test_unsupported_boundaries(
@@ -135,10 +123,10 @@ def test_unsupported_boundaries(
 @pytest.mark.parametrize(
     ("boundary", "long_range_first", "message"),
     [
-        ("p p p", True, "long-range module"),
-        ("p p p", False, "long-range module"),
-        ("f f f", True, "every model carries one"),
-        ("f f f", False, "every model carries one"),
+        ("p p p", True, "supports only non-periodic systems"),
+        ("p p p", False, "supports only non-periodic systems"),
+        ("f f f", True, "in every ensemble model or in none"),
+        ("f f f", False, "in every ensemble model or in none"),
     ],
 )
 def test_mixed_boundaries(
@@ -182,7 +170,7 @@ def test_uncompressed_mpi_rejected(water_data: dict[str, Path]) -> None:
         water_data["metal"],
         CLUSTER,
         args=["--boundary", "f f f"],
-        diagnostic="compact canonical lower",
+        diagnostic="compact canonical archive for multi-rank inference",
     )
 
 
@@ -245,7 +233,7 @@ def test_compressed_cell(
         result["forces"], reference["expected_f"].reshape(6, 3), rtol=0, atol=1e-5
     )
     np.testing.assert_allclose(
-        -result["virials"] / constants.nktv2p,
+        result["virials"],
         reference["expected_v"].reshape(6, 9)[:, CENTROID_ORDER],
         rtol=0,
         atol=1e-5,
@@ -286,8 +274,8 @@ def test_compressed_domains(
     assert result["pe"] == pytest.approx(reference["pe"], rel=1e-6)
     np.testing.assert_allclose(result["forces"], reference["forces"], rtol=0, atol=1e-5)
     np.testing.assert_allclose(
-        result["virials"] / constants.nktv2p,
-        reference["virials"] / constants.nktv2p,
+        result["virials"],
+        reference["virials"],
         rtol=0,
         atol=1e-5,
     )

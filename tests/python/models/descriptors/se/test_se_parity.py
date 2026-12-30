@@ -21,9 +21,11 @@ from deepmd.dpmodel import (
 from ....support.descriptor_parity import (
     DescriptorTest,
 )
+from ....support.parameterized import (
+    parameterized_cases,
+)
 from ....support.serialization import (
     INSTALLED_TORCH,
-    parameterized_cases,
 )
 
 if INSTALLED_TORCH:
@@ -75,7 +77,7 @@ class TestSeAStat(AngularDescriptor, unittest.TestCase):
         {"type_one_side": False, "env_protection": 1e-8, "activation_function": "tanh"},
     )
 
-    def evaluate(self, model: Any, asarray: Callable) -> tuple:
+    def fit_input_stats(self, model: Any, asarray: Callable) -> None:
         model.compute_input_stats(
             [
                 {
@@ -87,7 +89,6 @@ class TestSeAStat(AngularDescriptor, unittest.TestCase):
                 }
             ]
         )
-        return super().evaluate(model, asarray)
 
 
 @parameterized_cases(

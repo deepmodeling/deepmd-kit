@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// The device-resident entry points of the archives frozen with the compact
-// canonical lower, through deepmd::DeepPot and deepmd::DeepSpin (see
-// dpa4c_canonical_test_common.h for the cases).
+// Run the canonical graph cases through the C++ API.
 #include <gtest/gtest.h>
 
 #include <utility>
@@ -16,6 +14,10 @@
 
 namespace deepmd_test {
 namespace dpa4c_canonical {
+
+using ModelError = deepmd::deepmd_exception;
+using PotModel = deepmd::DeepPot;
+using SpinModel = deepmd::DeepSpin;
 
 TEST(CanonicalNodeTypes, padding_preserves_dispatch_and_ghosts_contribute) {
   const auto dispatch = [](std::vector<long> types) {
@@ -42,7 +44,7 @@ TEST(CanonicalNodeBucket, reuses_logical_extent_after_large_shrink) {
 }
 
 using TestStandaloneCanonical =
-    TestInferDpa4cCanonical<Potential<deepmd::DeepPot>>;
+    TestInferDpa4cCanonical<Potential<PotModel, ModelError>>;
 
 TEST_F(TestStandaloneCanonical, padding_does_not_contribute) {
   const std::vector<double> box;
@@ -64,14 +66,21 @@ TEST_F(TestStandaloneCanonical, padding_does_not_contribute) {
   }
 }
 
-using Models = ::testing::Types<Potential<deepmd::DeepPot>,
-                                Spin<deepmd::DeepSpin>,
-                                Dpa4Potential<deepmd::DeepPot>,
-                                Dpa4Spin<deepmd::DeepSpin>>;
+using Models = ::testing::Types<Potential<PotModel, ModelError>,
+                                Spin<SpinModel, ModelError>,
+                                Dpa4Potential<PotModel, ModelError>,
+                                Dpa4Spin<SpinModel, ModelError>>;
 INSTANTIATE_TYPED_TEST_SUITE_P(CXX, TestInferDpa4cCanonical, Models, CaseNames);
 
-using HaloModels = ::testing::Types<MultiblockPotential<deepmd::DeepPot>,
-                                    MultiblockSpin<deepmd::DeepSpin>>;
+using RowModels = ::testing::Types<Potential<PotModel, ModelError>,
+                                   Spin<SpinModel, ModelError>>;
+INSTANTIATE_TYPED_TEST_SUITE_P(CXX,
+                               TestInferDpa4cCanonicalRows,
+                               RowModels,
+                               CaseNames);
+
+using HaloModels = ::testing::Types<MultiblockPotential<PotModel, ModelError>,
+                                    MultiblockSpin<SpinModel, ModelError>>;
 INSTANTIATE_TYPED_TEST_SUITE_P(CXX,
                                TestInferDpa4cCanonicalHalo,
                                HaloModels,

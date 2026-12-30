@@ -1,7 +1,8 @@
-#!/usr/bin/env python3
-
 # SPDX-License-Identifier: LGPL-3.0-or-later
+"""Uniform distance grids and clamped splines for pair potentials."""
+
 import logging
+import math
 from typing import (
     Any,
 )
@@ -19,115 +20,149 @@ log = logging.getLogger(__name__)
 
 
 class PairTab:
-    """Pairwise tabulated potential.
+    """Pair energies on a uniform distance grid.
 
     Parameters
     ----------
     filename
-            File name for the short-range tabulated potential.
-            The table is a text data file with (N_t + 1) * N_t / 2 + 1 columes.
-            The first colume is the distance between atoms.
-            The second to the last columes are energies for pairs of certain types.
-            For example we have two atom types, 0 and 1.
-            The columes from 2nd to 4th are for 0-0, 0-1 and 1-1 correspondingly.
-    rcut : float, optional
-        cutoff raduis for the tabulated potential
+        Text file with strictly increasing, evenly spaced distances in the
+        first column. The remaining columns contain upper-triangular pair
+        energies in type order, e.g. 0-0, 0-1, 1-1 for two types.
+    rcut
+        Cutoff distance. Defaults to the last distance in the file.
     """
 
-    def __init__(self, filename: str | None, rcut: float | None = None) -> None:
-        """Constructor."""
-        self.data_type = np.float64
+    data_type = np.float64
+
+    def __init__(self, filename: str, rcut: float | None = None) -> None:
         self.reinit(filename, rcut)
 
-    def reinit(self, filename: str | None, rcut: float | None = None) -> None:
-        """Initialize the tabulated interaction.
-
-        Parameters
-        ----------
-        filename
-            File name for the short-range tabulated potential.
-            The table is a text data file with (N_t + 1) * N_t / 2 + 1 columes.
-            The first colume is the distance between atoms.
-            The second to the last columes are energies for pairs of certain types.
-            For example we have two atom types, 0 and 1.
-            The columes from 2nd to 4th are for 0-0, 0-1 and 1-1 correspondingly.
-        rcut : float, optional
-            cutoff raduis for the tabulated potential
-        """
+    def reinit(self, filename: str, rcut: float | None = None) -> None:
+        """Reload the potential and construct the spline for the given cutoff."""
         if filename is None:
-            self.tab_info, self.tab_data = None, None
-            return
-        vdata = np.loadtxt(filename, dtype=self.data_type)
-        rmin = vdata[0][0]
-        rmax = vdata[-1][0]
-        dx = np.diff(vdata[:, 0])
-        if not np.all(dx > 0):
+            raise ValueError("A pair potential requires a table file.")
+        vdata = np.loadtxt(filename, dtype=self.data_type, ndmin=2)
+        nrows, ncols = vdata.shape
+        if nrows < 2:
             raise ValueError(
-                f"The distance grid in the pairwise table {filename} is not "
-                "strictly increasing. The tabulated potential must be provided "
-                "on a uniform grid with distances sorted in ascending order and "
-                "without duplicated rows. Please regrid the table."
+                f"Expected at least two distances in {filename}, got {nrows}."
             )
-        # validate against absolute node positions rather than per-interval
-        # spacing: consumers (the C++ kernel and _make_data) index by
-        # rmin + i * hh, so that is what must stay accurate, not each dx.
-        n = vdata.shape[0]
-        hh = (rmax - rmin) / (n - 1)
-        deviation = np.abs(
-            vdata[:, 0] - (rmin + hh * np.arange(n, dtype=self.data_type))
-        )
-        tol = 1e-2 * abs(hh)
-        if np.any(deviation > tol):
-            bad_row = int(np.argmax(deviation > tol))
+        distances = vdata[:, 0]
+        if not np.all(np.isfinite(distances)) or not np.all(np.diff(distances) > 0):
             raise ValueError(
-                f"The distance grid in the pairwise table {filename} is not "
-                "evenly spaced. The tabulated potential must be provided on a "
-                f"uniform grid, but row {bad_row} (distance "
-                f"{vdata[bad_row, 0]}) does not match the constant step "
-                f"inferred from rmin and rmax ({hh}). Please regrid the "
-                "table to use a constant distance step."
+                f"Distances in {filename} must be finite and strictly increasing."
             )
-        ncol = vdata.shape[1] - 1
-        n0 = (-1 + np.sqrt(1 + 8 * ncol)) * 0.5
-        ntypes = int(n0 + 0.1)
-        assert ntypes * (ntypes + 1) // 2 == ncol, (
-            f"number of volumes provided in {filename} does not match guessed number of types {ntypes}"
-        )
+        # The evaluator locates knots by absolute position, so the tolerance
+        # applies to the accumulated error from the start of the grid.
+        rmin, rmax = distances[0], distances[-1]
+        hh = (rmax - rmin) / (nrows - 1)
+        expected = rmin + hh * np.arange(nrows, dtype=self.data_type)
+        uneven = np.abs(distances - expected) > 1e-2 * hh
+        if np.any(uneven):
+            row = int(np.argmax(uneven))
+            raise ValueError(
+                f"Distances in {filename} must be evenly spaced. At row {row}, "
+                f"expected {expected[row]} for step {hh}, got {distances[row]}."
+            )
+        npairs = ncols - 1
+        ntypes = (math.isqrt(1 + 8 * npairs) - 1) // 2
+        if ntypes < 1 or ntypes * (ntypes + 1) // 2 != npairs:
+            raise ValueError(
+                f"Expected n(n+1)/2 pair-energy columns for n atom types in "
+                f"{filename}, got {npairs}."
+            )
 
+        if not np.all(np.isfinite(vdata[:, 1:])):
+            raise ValueError(f"Pair energies in {filename} must be finite.")
+        cutoff = rmax if rcut is None else rcut
+        if not math.isfinite(cutoff) or cutoff <= 0:
+            raise ValueError(f"Expected a finite positive cutoff, got {cutoff}.")
+        if cutoff > rmax:
+            vdata = self._extend_grid(vdata, hh, cutoff)
+        nspline = len(vdata) - 1
+        info = np.array([rmin, hh, nspline, ntypes])
+        data = self._make_data(vdata, hh, ntypes)
+        if rmin < cutoff <= rmin + nspline * hh:
+            # Evaluate the last active interval from the left. Even adjacent
+            # zero knots can enclose nonzero energy and force.
+            grid = (cutoff - rmin) / hh
+            index = min(math.ceil(grid), nspline) - 1
+            u = grid - index
+            coeff = data[:, :, index, :]
+            a, b, c, d = np.moveaxis(coeff, -1, 0)
+            energy = ((a * u + b) * u + c) * u + d
+            slope = (3 * a * u + 2 * b) * u + c
+            tolerance = 16 * np.finfo(data.dtype).eps * np.max(np.abs(coeff), axis=-1)
+            if np.any((np.abs(energy) > tolerance) | (np.abs(slope) > tolerance)):
+                log.warning(
+                    "The tabulated energy or force does not decay to zero at rcut."
+                )
+
+        # Publish the grid and its coefficients together after fitting.
+        # The portable record retains the endpoint of the input table.
         self.vdata = vdata
-        self.rmin = rmin
-        self.rmax = rmax
-        self.hh = hh
-        self.ntypes = ntypes
+        self.rmin, self.rmax, self.hh = rmin, rmax, hh
+        self.ntypes, self.rcut, self.nspline = ntypes, cutoff, nspline
+        self.tab_info, self.tab_data = info, data.reshape(-1)
 
-        # check table data against rcut and update tab_file if needed, table upper boundary is used as rcut if not provided.
-        self.rcut = rcut if rcut is not None else self.rmax
-        self._check_table_upper_boundary()
-        self.nspline = (
-            self.vdata.shape[0] - 1
-        )  # this nspline is updated based on the expanded table.
-        self.tab_info = np.array([self.rmin, self.hh, self.nspline, self.ntypes])
-        self.tab_data = self._make_data()
+    @staticmethod
+    def record_coefficients(data: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+        """Read the evaluation buffers without reconstructing the knot values."""
+        check_version_compatibility(data.get("@version", 1), 1, 1)
+        variables = data["@variables"]
+        return variables["tab_info"], variables["tab_data"]
+
+    @staticmethod
+    def coefficient_grid(info: np.ndarray, data: np.ndarray) -> np.ndarray:
+        """Validate the grid and view coefficients by type pair and interval."""
+        if info is None or data is None:
+            raise ValueError("A pair potential requires both tab_info and tab_data.")
+        if info.shape != (4,) or not np.all(np.isfinite(info)) or info[1] <= 0:
+            raise ValueError("Expected a finite pair grid with a positive step.")
+        intervals, types = info[2:]
+        nspline, ntypes = int(intervals), int(types)
+        if nspline < 1 or ntypes < 1 or intervals != nspline or types != ntypes:
+            raise ValueError(
+                f"Expected positive integer interval and type counts, got "
+                f"{intervals} and {types}."
+            )
+        shape = (ntypes, ntypes, nspline, 4)
+        if data.shape not in (shape, (math.prod(shape),)):
+            raise ValueError(
+                f"Expected pair coefficients with shape {shape} or its flattened "
+                f"form, got {data.shape}."
+            )
+        return data.reshape(shape)
+
+    @classmethod
+    def _from_buffers(
+        cls, info: np.ndarray, coefficients: np.ndarray, rcut: float
+    ) -> "PairTab":
+        """Restore the common grid fields before loading or deriving the knots."""
+        grid = cls.coefficient_grid(info, coefficients)
+        table = cls.__new__(cls)
+        table.rmin, table.hh = info[:2]
+        table.ntypes = grid.shape[0]
+        table.nspline = grid.shape[2]
+        table.rcut = rcut
+        table.tab_info = info
+        table.tab_data = grid.reshape(-1)
+        return table
 
     @classmethod
     def from_coefficients(
         cls, info: np.ndarray, coefficients: np.ndarray, rcut: float
     ) -> "PairTab":
-        """Recover the portable table from the spline buffers of a live model.
+        """Recover a portable table from the spline buffers of a live model.
 
         Each interval stores coefficients in descending powers of a unit
-        coordinate. The value at the left knot is the constant coefficient.
-        Evaluating the final polynomial at one gives the remaining endpoint.
-        Pair columns follow the upper triangle of the model's type order.
+        coordinate. The left knot is the constant coefficient. Evaluating
+        the final polynomial at one gives the last knot of the stored grid.
         """
-        table = cls(None)
-        table.rmin, table.hh, intervals, types = info
-        table.nspline, table.ntypes = int(intervals), int(types)
-        table.rcut = rcut
+        table = cls._from_buffers(info, coefficients, rcut)
         table.rmax = table.rmin + table.hh * table.nspline
-        table.tab_info = info
-        table.tab_data = coefficients.reshape(-1)
-        pairs = coefficients[np.triu_indices(table.ntypes)]
+        grid = table.tab_data.reshape(table.ntypes, table.ntypes, table.nspline, 4)
+        pairs = grid[np.triu_indices(table.ntypes)]
         table.vdata = np.empty(
             (table.nspline + 1, pairs.shape[0] + 1), dtype=coefficients.dtype
         )
@@ -139,14 +174,15 @@ class PairTab:
         return table
 
     def serialize(self) -> dict:
+        """Store numeric metadata as JSON and YAML scalars, preserving array dtypes."""
         return {
             "@class": "PairTab",
             "@version": 1,
-            "rmin": self.rmin,
-            "rmax": self.rmax,
-            "hh": self.hh,
+            "rmin": float(self.rmin),
+            "rmax": float(self.rmax),
+            "hh": float(self.hh),
             "ntypes": self.ntypes,
-            "rcut": self.rcut,
+            "rcut": float(self.rcut),
             "nspline": self.nspline,
             "@variables": {
                 "vdata": self.vdata,
@@ -157,195 +193,56 @@ class PairTab:
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> "PairTab":
-        data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 1, 1)
-        data.pop("@class")
-        variables = data.pop("@variables")
-        tab = PairTab(None, None)
-        tab.vdata = variables["vdata"]
-        tab.rmin = data["rmin"]
-        tab.rmax = data["rmax"]
-        tab.hh = data["hh"]
-        tab.ntypes = data["ntypes"]
-        tab.rcut = data["rcut"]
-        tab.nspline = data["nspline"]
-        tab.tab_info = variables["tab_info"]
-        tab.tab_data = variables["tab_data"]
-        return tab
+        """Restore the original grid endpoint and the complete extended table."""
+        table = cls._from_buffers(*cls.record_coefficients(data), data["rcut"])
+        table.vdata = data["@variables"]["vdata"]
+        table.rmax = data["rmax"]
+        return table
 
-    def _check_table_upper_boundary(self) -> None:
-        """Update User Provided Table Based on `rcut`.
-
-        This function checks the upper boundary provided in the table against rcut.
-        If the table upper boundary values decay to zero before rcut, padding zeros will
-        be added to the table to cover rcut; if the table upper boundary values do not decay to zero
-        before ruct, extrapolation will be performed till rcut.
-
-        Examples
-        --------
-        table = [[0.005 1.    2.    3.   ]
-                [0.01  0.8   1.6   2.4  ]
-                [0.015 0.    1.    1.5  ]]
-
-        rcut = 0.022
-
-        new_table = [[0.005 1.    2.    3.   ]
-                    [0.01  0.8   1.6   2.4  ]
-                    [0.015 0.    1.    1.5  ]
-                    [0.02  0.    0.    0.   ]
-
-        ----------------------------------------------
-
-        table = [[0.005 1.    2.    3.   ]
-                [0.01  0.8   1.6   2.4  ]
-                [0.015 0.5   1.    1.5  ]
-                [0.02  0.25  0.4   0.75 ]
-                [0.025 0.    0.1   0.   ]
-                [0.03  0.    0.    0.   ]]
-
-        rcut = 0.031
-
-        new_table = [[0.005 1.    2.    3.   ]
-                    [0.01  0.8   1.6   2.4  ]
-                    [0.015 0.5   1.    1.5  ]
-                    [0.02  0.25  0.4   0.75 ]
-                    [0.025 0.    0.1   0.   ]
-                    [0.03  0.    0.    0.   ]
-                    [0.035 0.    0.    0.   ]]
-        """
-        upper_val = self.vdata[-1][1:]
-        upper_idx = self.vdata.shape[0] - 1
-        self.ncol = self.vdata.shape[1]
-
-        # the index in table for the grid point of rcut, always give the point after rcut.
-        rcut_idx = int(np.ceil(self.rcut / self.hh - self.rmin / self.hh))
-        if np.all(upper_val == 0):
-            # if table values decay to `0` after rcut
-            if self.rcut < self.rmax and np.any(self.vdata[rcut_idx - 1][1:] != 0):
-                log.warning(
-                    "The energy provided in the table does not decay to 0 at rcut."
-                )
-            # if table values decay to `0` at rcut, do nothing
-
-            # if table values decay to `0` before rcut, pad table with `0`s.
-            elif self.rcut > self.rmax:
-                pad_zero = np.zeros(
-                    (rcut_idx - upper_idx, self.ncol), dtype=self.vdata.dtype
-                )
-                pad_zero[:, 0] = np.linspace(
-                    self.rmax + self.hh,
-                    self.rmax + self.hh * (rcut_idx - upper_idx),
-                    rcut_idx - upper_idx,
-                    dtype=self.vdata.dtype,
-                )
-                self.vdata = np.concatenate((self.vdata, pad_zero), axis=0)
-        else:
-            # if table values do not decay to `0` at rcut
-            if self.rcut <= self.rmax:
-                log.warning(
-                    "The energy provided in the table does not decay to 0 at rcut."
-                )
-            # if rcut goes beyond table upper bond, need extrapolation, ensure values decay to `0` before rcut.
-            else:
-                log.warning(
-                    "The rcut goes beyond table upper boundary, performing extrapolation."
-                )
-                pad_extrapolation = np.zeros(
-                    (rcut_idx - upper_idx, self.ncol), dtype=self.vdata.dtype
-                )
-
-                pad_extrapolation[:, 0] = np.linspace(
-                    self.rmax + self.hh,
-                    self.rmax + self.hh * (rcut_idx - upper_idx),
-                    rcut_idx - upper_idx,
-                    dtype=self.vdata.dtype,
-                )
-                # need to calculate table values to fill in with cubic spline
-                pad_extrapolation = self._extrapolate_table(pad_extrapolation)
-
-                self.vdata = np.concatenate((self.vdata, pad_extrapolation), axis=0)
-
-    def get(self) -> tuple[np.array, np.array]:
-        """Get the serialized table."""
+    def get(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return the grid metadata and flattened spline coefficients."""
         return self.tab_info, self.tab_data
 
-    def _extrapolate_table(self, pad_extrapolation: np.array) -> np.array:
-        """Soomth extrapolation between table upper boundary and rcut.
-
-        This method should only be used when the table upper boundary `rmax` is smaller than `rcut`, and
-        the table upper boundary values are not zeros. To simplify the problem, we use a single
-        cubic spline between `rmax` and `rcut` for each pair of atom types. One can substitute this extrapolation
-        to higher order polynomials if needed.
-
-        There are two scenarios:
-            1. `ruct` - `rmax` >= hh:
-                Set values at the grid point right before `rcut` to 0, and perform exterapolation between
-                the grid point and `rmax`, this allows smooth decay to 0 at `rcut`.
-            2. `rcut` - `rmax` < hh:
-                Set values at `rmax + hh` to 0, and perform extrapolation between `rmax` and `rmax + hh`.
-
-        Parameters
-        ----------
-        pad_extrapolation : np.array
-            The emepty grid that holds the extrapolation values.
-
-        Returns
-        -------
-        np.array
-            The cubic spline extrapolation.
-        """
-        # in theory we should check if the table has at least two rows.
-        slope = self.vdata[-1, 1:] - self.vdata[-2, 1:]  # shape of (ncol-1, )
-
-        # for extrapolation, we want values decay to `0` prior to `ruct` if possible
-        # here we try to find the grid point prior to `rcut`
-        grid_point = (
-            -2 if pad_extrapolation[-1, 0] / self.hh - self.rmax / self.hh >= 2 else -1
+    @staticmethod
+    def _extend_grid(vdata: np.ndarray, hh: float, cutoff: float) -> np.ndarray:
+        """Extend a decayed table with zeros or fit a cubic tail to zero."""
+        rmin, rmax = vdata[0, 0], vdata[-1, 0]
+        count = max(1, math.ceil(cutoff / hh - rmin / hh) - (len(vdata) - 1))
+        extra = np.zeros((count, vdata.shape[1]), dtype=vdata.dtype)
+        extra[:, 0] = np.linspace(
+            rmax + hh, rmax + hh * count, count, dtype=vdata.dtype
         )
-        temp_grid = np.stack((self.vdata[-1, :], pad_extrapolation[grid_point, :]))
-        vv = temp_grid[:, 1:]
-        xx = temp_grid[:, 0]
-        cs = CubicSpline(xx, vv, bc_type=((1, slope), (1, np.zeros_like(slope))))
-        xx_grid = pad_extrapolation[:, 0]
-        res = cs(xx_grid)
+        if np.any(vdata[-1, 1:] != 0):
+            log.warning("Extrapolating the pair table beyond its last distance.")
+            # With at least two added steps in grid units, the cubic reaches
+            # zero at the penultimate knot. Rounding at this boundary matters.
+            if extra[-1, 0] / hh - rmax / hh >= 2:
+                extra = extra[:-1]
+            slope = vdata[-1, 1:] - vdata[-2, 1:]
+            ends = np.stack((vdata[-1], extra[-1]))
+            spline = CubicSpline(
+                ends[:, 0], ends[:, 1:], bc_type=((1, slope), (1, np.zeros_like(slope)))
+            )
+            extra[:, 1:] = spline(extra[:, 0])
+        return np.concatenate((vdata, extra), axis=0)
 
-        pad_extrapolation[:, 1:] = res
-
-        # Note: when doing cubic spline, if we want to ensure values decay to zero prior to `rcut`
-        # this may cause values be positive post `rcut`, we need to overwrite those values to zero
-        pad_extrapolation = (
-            pad_extrapolation if grid_point == -1 else pad_extrapolation[:-1, :]
-        )
-        return pad_extrapolation
-
-    def _make_data(self) -> np.ndarray:
-        data = np.zeros(
-            [self.ntypes * self.ntypes * 4 * self.nspline], dtype=self.data_type
-        )
-        stride = 4 * self.nspline
-        idx_iter = 0
-        xx = self.vdata[:, 0]
-        for t0 in range(self.ntypes):
-            for t1 in range(t0, self.ntypes):
-                vv = self.vdata[:, 1 + idx_iter]
-                cs = CubicSpline(xx, vv, bc_type="clamped")
-                dd = cs(xx, 1)
-                dd *= self.hh
-                dtmp = np.zeros(stride, dtype=self.data_type)
-                for ii in range(self.nspline):
-                    dtmp[ii * 4 + 0] = 2 * vv[ii] - 2 * vv[ii + 1] + dd[ii] + dd[ii + 1]
-                    dtmp[ii * 4 + 1] = (
-                        -3 * vv[ii] + 3 * vv[ii + 1] - 2 * dd[ii] - dd[ii + 1]
-                    )
-                    dtmp[ii * 4 + 2] = dd[ii]
-                    dtmp[ii * 4 + 3] = vv[ii]
-                data[
-                    (t0 * self.ntypes + t1) * stride : (t0 * self.ntypes + t1) * stride
-                    + stride
-                ] = dtmp
-                data[
-                    (t1 * self.ntypes + t0) * stride : (t1 * self.ntypes + t0) * stride
-                    + stride
-                ] = dtmp
-                idx_iter += 1
+    @staticmethod
+    def _make_data(vdata: np.ndarray, hh: float, ntypes: int) -> np.ndarray:
+        """Build clamped cubic coefficients in descending powers of the unit interval."""
+        data = np.empty((ntypes, ntypes, len(vdata) - 1, 4), dtype=vdata.dtype)
+        radii = vdata[:, 0]
+        first, second = np.triu_indices(ntypes)
+        for column, (i, j) in enumerate(zip(first, second, strict=True), start=1):
+            values = vdata[:, column]
+            spline = CubicSpline(radii, values, bc_type="clamped")
+            # dV/du = hh * dV/dr for u = (r - r_i) / hh.
+            slopes = spline(radii, 1) * hh
+            v0, v1 = values[:-1], values[1:]
+            d0, d1 = slopes[:-1], slopes[1:]
+            data[i, j, :, 0] = 2 * v0 - 2 * v1 + d0 + d1
+            data[i, j, :, 1] = -3 * v0 + 3 * v1 - 2 * d0 - d1
+            data[i, j, :, 2] = d0
+            data[i, j, :, 3] = v0
+            if i != j:
+                data[j, i] = data[i, j]
         return data

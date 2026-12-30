@@ -1,34 +1,29 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#pragma once
+
 #include <vector>
 
 namespace deepmd {
+
 /**
- * Group atoms into different fragments according to indexes.
- *
- * @param[out] fragments The indexes of atoms that each fragment contains.
- * Fragment has been sorted.
- * @param[in] idxs The indexes of the fragment that each atom belongs to. -1
- * will be ignored.
+ * @brief Append one group per fragment ID in ascending ID order.
+ * @param[in,out] fragments Atom indices in input order within each group.
+ * @param[in] idxs Fragment ID of each atom. ID -1 is ignored.
  */
 void group_atoms_cpu(std::vector<std::vector<int>>& fragments,
                      const std::vector<int>& idxs);
+
 /**
- * DPRc pairwise map.
+ * @brief Build one QM map and one QM/MM row for every MM fragment.
  *
- * @param[out] forward_qm_map Forward map for QM atoms.
- * @param[out] backward_qm_map Backward map for QM atoms.
- * @param[out] forward_qmmm_map Forward map for QM/MM atoms.
- * @param[out] backward_qmmm_map Backward map for QM/MM atoms.
- * @param[out] nloc_qm The number of local QM atoms.
- * @param[out] nloc_qmmm The number of local QM/MM atoms.
- * @param[out] nall_qm The number of all QM atoms, including local and ghost
- * atoms.
- * @param[out] nall_qmmm The number of all QM/MM atoms, including local and
- * ghost atoms.
- * @param[in] fragments The indexes of atoms that each fragment contains.
- * Assume that only the first fragment consists of QM atoms.
- * @param[in] nloc The number of local atoms.
- * @param[in] nall The number of all atoms, including local and ghost atoms.
+ * Only the first fragment consists of QM atoms. Forward maps give original
+ * atom indices and backward maps give positions in the selected row. Missing
+ * entries are -1. The QM forward and backward widths are nall_qm and nall,
+ * respectively, with nloc_qm local QM atoms.
+ *
+ * Each QM/MM forward row has width nall_qmmm. Local and ghost sections
+ * are separately padded to widths nloc_qmmm and nall_qmmm - nloc_qmmm.
+ * QM atoms precede MM atoms in each section. Each backward row has width nall.
  */
 void dprc_pairwise_map_cpu(std::vector<int>& forward_qm_map,
                            std::vector<int>& backward_qm_map,

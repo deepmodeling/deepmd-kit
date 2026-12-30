@@ -43,12 +43,16 @@ map so the model can identify periodic images of local atoms.
 ```sh
 export DEVICE=cpu
 dp freeze -c frame/model.ckpt-2.pt -o frame.pt2
-lmp -in deployment/lammps/fparam.in
+lmp -log frame/log.lammps -in deployment/lammps/fparam.in
 ```
 
 [The LAMMPS input](../../deployment/lammps/fparam.in) supplies
 `fparam 0.25852028` for the first frame of `e3000_i2000`. With `units metal`,
-step 0 should report 54 atoms and a `PotEng` close to the second column of
-`frame.e.out` (about −160.39 eV on the CPU). The unit mass is a placeholder
-for this static check. Use verified masses and a validated potential for
-dynamics.
+step 0 in `frame/log.lammps` should report 54 atoms and a `PotEng` close to
+the second column of `frame.e.out` (about −160.39 eV on the CPU). To check
+the temperature dependence, set `fparam` to `0.68938740` in a copy of the
+input and repeat the calculation with a separate log. At the same
+coordinates, expect about −161.06 eV.
+
+The unit mass is a placeholder for this static check. Use verified masses
+and a validated potential for dynamics.

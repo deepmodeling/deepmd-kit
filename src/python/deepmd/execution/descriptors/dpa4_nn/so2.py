@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""SO(2) runtime bindings for accelerated inference kernels.
+"""SO(2) runtime bindings for training and inference.
 
 The accelerated implementations cover three operations:
 
@@ -9,9 +9,8 @@ The accelerated implementations cover three operations:
 
 Triton, CuTe, and cuTile are mutually exclusive complete SO(2) paths. The
 hand-written CUDA operators form an independent cumulative layer and take
-precedence where their factories bind. Every gate is resolved at construction
-so export records a static dispatch choice; training and unsupported layouts
-retain the dpmodel reference path.
+precedence where their factories bind. Training and inference select kernels
+independently. Unsupported layouts use the array implementation.
 """
 
 from __future__ import (
@@ -36,6 +35,9 @@ from deepmd.dpmodel.descriptor.dpa4_nn.so2 import SO2Linear as SO2LinearDP
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     destination_operand,
 )
+from deepmd.dpmodel.precision import (
+    get_xp_precision,
+)
 from deepmd.execution.bindings.module import (
     Module,
 )
@@ -50,7 +52,11 @@ from deepmd.execution.kernels.dispatch import (
 from deepmd.execution.kernels.dpa4.so2 import (
     uniform_mixer,
 )
+from deepmd.execution.kernels.dpa4.topology import (
+    cached_edge_csr,
+)
 from deepmd.execution.runtime.precision import (
+    active_triton_level,
     supports_block_kernels,
 )
 
@@ -59,9 +65,6 @@ from .activation import (
 )
 from .attn_res import (
     DepthAttnRes,
-)
-from .edge_cache import (
-    cached_edge_csr,
 )
 from .grid_net import (
     S2GridNet,
@@ -77,32 +80,9 @@ from .so3 import (
     SO3Linear,
 )
 
-
-def _active_triton_level(module: Any) -> int:
-    """Return the Triton dispatch level governing the module's current mode.
-
-    The levels are read at construction to decide which kernels to bind, but
-    consulted here at call time: inference and training are separate gates,
-    and a module built with both bound must follow whichever one matches the
-    mode it is being called in.
-
-    Parameters
-    ----------
-    module : Any
-        Module carrying ``triton_infer_level`` and ``triton_train_level``.
-
-    Returns
-    -------
-    int
-        The training level in training mode, the inference level otherwise.
-    """
-    if not supports_block_kernels(module.training):
-        return 0
-    return module.triton_train_level if module.training else module.triton_infer_level
-
-
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Iterator,
     )
 
@@ -116,55 +96,45 @@ class SO2Linear(Module, SO2LinearDP):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Export override for the block-diagonal vs dense matmul branch below.
-        # ``None`` keeps the runtime ``x_flat.is_cuda`` dispatch; the freeze sets
-        # it so the AOTI graph follows the *target* device, not the CPU trace.
         self._force_block_diag_matmul: bool | None = None
 
-        # Fast path (``DP_TRITON_INFER >= 1`` or ``DP_TRITON_TRAIN >= 1``):
-        # the per-|m|-block batched bmm + cat of ``_block_diagonal_matmul`` is
-        # replaced by a fused Triton BN=64 block-diagonal GEMM that consumes
-        # the strided operands without a contiguity copy. Bound only when
-        # Triton is available and every block width aligns to BN=64;
-        # otherwise the eager path is kept. The operator carries its own
-        # differentiable backward, so it serves force-loss training too. The
-        # gates are read once at construction so they are compile-time
-        # constants in the traced (``make_fx``) graph.
+        # The block GEMM reads strided operands directly when each
+        # coefficient block is aligned to its output tile.
         self.triton_infer_level = triton_infer_level()
         self.triton_train_level = triton_train_level()
         self._block_diag_gemm = None
         if max(self.triton_infer_level, self.triton_train_level) >= 1:
+            from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+                TRITON_AVAILABLE,
+            )
             from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_block_gemm import (
-                SO2_BLOCK_GEMM_TRITON_AVAILABLE,
                 block_diag_gemm,
                 slices_supported,
             )
 
-            if SO2_BLOCK_GEMM_TRITON_AVAILABLE and slices_supported(
-                self._block_diag_slices
-            ):
+            if TRITON_AVAILABLE and slices_supported(self._block_diag_slices):
                 self._block_diag_gemm = block_diag_gemm
 
     def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
         if self.bias0 is not None:
             yield self.bias0, "adam"
 
+    def set_export_device(self, device: torch.device) -> None:
+        """Select the block-diagonal contraction for non-CPU deployments."""
+        self._force_block_diag_matmul = device.type != "cpu"
+
     def _block_diagonal_matmul(
         self, x_flat: torch.Tensor, weight: torch.Tensor
     ) -> torch.Tensor:
-        # The dense einsum is a CPU-only fallback: its block ``torch.cat`` lowering
-        # trips an Inductor AVX2 C++ codegen bug, so only CPU needs it. Every other
-        # device uses the block-diagonal contraction, which skips the structural
-        # off-|m| zeros. ``make_fx`` resolves this Python branch at trace time, so
-        # the freeze pins ``_force_block_diag_matmul`` to the AOTI target device
-        # (tracing always runs on CPU regardless of where the artifact will run).
+        # Dense CPU contraction avoids the AVX2 Inductor lowering of
+        # concatenated blocks. An export may trace a non-CPU target on CPU.
         if self._force_block_diag_matmul is None:
             use_block_diag = not x_flat.is_cpu
         else:
             use_block_diag = self._force_block_diag_matmul
         if not use_block_diag:
             return torch.einsum("fei,ifo->feo", x_flat, weight)
-        if self._block_diag_gemm is not None and _active_triton_level(self) >= 1:
+        if self._block_diag_gemm is not None and active_triton_level(self) >= 1:
             # The fused GEMM consumes the ``(F, D_m*Cin, D_m*Cout)`` presentation
             # directly from the strided weight, so the permute is applied here and
             # the contiguity copy the dpmodel ``bmm`` cat path would need is
@@ -180,13 +150,8 @@ class DynamicRadialDegreeMixer(Module, DynamicRadialDegreeMixerDP):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Fast path (``DP_TRITON_INFER >= 1`` or ``DP_TRITON_TRAIN >= 1``): a
-        # fused Triton kernel replaces the dense scatter and the tiny batched
-        # matmul of the ``degree_channel`` low-rank branch in the ``mmax == 1``
-        # layout. The operator carries its own differentiable backward with a
-        # ``channel_basis`` gradient, so it serves force-loss training too.
-        # The gates are read once at construction so they are compile-time
-        # constants in the traced (``make_fx``) graph.
+        # The mmax=1 low-rank operator differentiates through the channel
+        # basis and supports a second derivative for force-loss training.
         self.triton_infer_level = triton_infer_level()
         self.triton_train_level = triton_train_level()
         self._radial_mix_block = None
@@ -204,46 +169,11 @@ class DynamicRadialDegreeMixer(Module, DynamicRadialDegreeMixerDP):
     def _mix_rank_compact(
         self, compact: torch.Tensor, x_local: torch.Tensor
     ) -> torch.Tensor:
-        if self._radial_mix_block is not None and _active_triton_level(self) >= 1:
+        if self._radial_mix_block is not None and active_triton_level(self) >= 1:
             return self._radial_mix_block(
                 compact, x_local, self.channel_basis, self.lmax
             )
         return super()._mix_rank_compact(compact, x_local)
-
-
-def _packed_wigner_supported(conv: SO2Convolution) -> bool:
-    """Whether the inference value and attention streams read packed runs.
-
-    Both the value path (``so2_rotate_mix``) and the flash aggregation perform
-    the rotation themselves and read only the structural non-zeros of a degree
-    block, so a packed run carries everything they need and the dense
-    ``(E, D, D)`` pair -- about eleven times wider at ``lmax = 3`` -- is never
-    built. The rule needs both bindings, because the rotate-back of a block
-    without the flash aggregation falls back to the dense rotation kernel, and
-    it needs the packed-run operator.
-
-    Parameters
-    ----------
-    conv : SO2Convolution
-        The convolution block to test.
-
-    Returns
-    -------
-    bool
-        ``True`` when this block's inference consumers serve the packed layout.
-    """
-    if (
-        conv.mmax != 1
-        or conv.triton_infer_level < 2
-        or conv._triton_value_path is None
-        or conv._flash_atten_fn is None
-    ):
-        return False
-    from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv import (
-        runs_op_available,
-    )
-
-    return runs_op_available() and torch.cuda.is_available()
 
 
 class EdgeCartesianTensorProduct(Module, cartesian.EdgeCartesianTensorProduct):
@@ -261,9 +191,7 @@ class NodeCartesianTensorProduct(Module, cartesian.NodeCartesianTensorProduct):
 
 
 class SO2Convolution(Module, SO2ConvolutionDP):
-    """SO(2) convolution with opt-in accelerated inference kernels."""
-
-    _kernel_policy = staticmethod(supports_block_kernels)
+    """SO(2) convolution with independent training and inference kernels."""
 
     _so2_linear_cls = SO2Linear
     _degree_mixer_cls = DynamicRadialDegreeMixer
@@ -282,11 +210,6 @@ class SO2Convolution(Module, SO2ConvolutionDP):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._packed_weight_names: set[str] = set()
-        # The inference gates are read once at construction so they become
-        # compile-time constants in the traced (``make_fx``) graph. Triton,
-        # CuTe and cuTile claim the same SO(2) value path and are mutually
-        # exclusive; the hand-written CUDA operators form an independent,
-        # cumulative layer and take precedence where their factories bind.
         self.triton_infer_level = triton_infer_level()
         self.triton_train_level = triton_train_level()
         self.use_triton_infer = self.triton_infer_level >= 1
@@ -294,19 +217,18 @@ class SO2Convolution(Module, SO2ConvolutionDP):
         self.use_cutile_infer = use_cutile_infer()
         if sum((self.use_triton_infer, self.use_cute_infer, self.use_cutile_infer)) > 1:
             raise ValueError(
-                "DP_TRITON_INFER, DP_CUTE_INFER and DP_CUTILE_INFER are mutually "
-                "exclusive: each selects a complete accelerated inference path. "
-                "Enable exactly one of them."
+                "Enable at most one of DP_TRITON_INFER, DP_CUTE_INFER and DP_CUTILE_INFER."
             )
-        self._cute_value_path = None
-        self._triton_value_path = None
-        self._cutile_value_path = None
-        self._cached_edge_csr_fn = cached_edge_csr
 
-        # === Triton rotation kernels: block for mmax == 1, dense otherwise ===
-        # The rotation operators carry differentiable backwards (the force
-        # loss traverses them twice), so the training gate binds them as well;
-        # ``_active_triton_level`` then selects the path per mode.
+        self._bind_rotations()
+        # The complete CUDA convolution compares its cost with the
+        # selected value path before taking over the attention reduction.
+        self._bind_value_paths()
+        self._bind_attention()
+        self._bind_wigner_runs()
+
+    def _bind_rotations(self) -> None:
+        """Use order-block rotations at mmax=1 and dense rotations otherwise."""
         self._rotate_to_local_fn = None
         self._rotate_back_fn = None
         if max(self.triton_infer_level, self.triton_train_level) >= 1:
@@ -317,44 +239,36 @@ class SO2Convolution(Module, SO2ConvolutionDP):
                 rotate_to_local_dense,
             )
 
+            # Read the coefficient table from the active module at call
+            # time so copied models use their own device-resident buffers.
             if self.mmax == 1:
-                self._rotate_to_local_fn = lambda x, src, wigner: rotate_to_local_block(
-                    x, src, wigner, self.lmax
-                )
-                # The block kernel reads the (E, F, D_m, Cf) focus layout directly,
-                # so the rotate-back path passes ``x_local`` before the global
-                # reshape and the transpose-back copy is skipped.
-                self._rotate_back_fn = lambda x_local, wigner: rotate_back_block_so2(
-                    x_local, wigner, self.lmax
-                )
+                self._rotate_to_local_fn = rotate_to_local_block
+                self._rotate_back_fn = rotate_back_block_so2
             else:
-                self._rotate_to_local_fn = lambda x, src, wigner: rotate_to_local_dense(
-                    x, src, wigner, self.coeff_index_m, self.ebed_dim_full
-                )
-                self._rotate_back_fn = lambda x_local, wigner: rotate_back_dense(
-                    x_local, wigner, self.coeff_index_m, self.ebed_dim_full
-                )
+                self._rotate_to_local_fn = rotate_to_local_dense
+                self._rotate_back_fn = rotate_back_dense
 
-        # === Step 12. Optional fused flash-attention aggregation kernel ===
-        # Folds the entire ``n_atten_head > 0`` value aggregation -- block-diagonal
-        # rotate-back, inverse-rotation rescale, envelope-gated softmax weighting,
-        # and the destination scatter -- into a single destination-segmented
-        # kernel, removing the transient ``x_message`` and weighted-value edge
-        # tensors and the ``index_add`` round trip; the op itself dispatches to an
-        # eager reference off the CUDA fp32 path. The output-side head gate stays
-        # a cheap node-level elementwise applied after the kernel.
-        #
-        # A training kernel needs a second derivative. Bind the two modes
-        # independently so cuTile inference can coexist with Triton training.
-        if self._flash_atten_layout_ok and self.use_cutile_infer:
+    def _bind_attention(self) -> None:
+        """Select head aggregation independently for training and inference."""
+        flash_layout = (
+            self.n_atten_head > 0
+            and self.mmax == 1
+            and self.needs_local_frame
+            and not self.atten_f_mix
+            and self.attn_v_proj is None
+            and self.attn_o_proj is None
+        )
+        self._flash_atten_fn = None
+        self._flash_atten_train_fn = None
+        if flash_layout and self.use_cutile_infer:
             from deepmd.execution.kernels.dpa4.gpu.nv.cutile.flash_atten import (
                 flash_atten_aggregate,
+                flash_layout_supported,
             )
 
-            self._flash_atten_fn = flash_atten_aggregate
-        if self._flash_atten_layout_ok and (
-            self.use_triton_infer or self.triton_train_level >= 1
-        ):
+            if flash_layout_supported(self.so2_focus_dim, self.n_atten_head):
+                self._flash_atten_fn = flash_atten_aggregate
+        if flash_layout and (self.use_triton_infer or self.triton_train_level >= 1):
             from deepmd.execution.kernels.dpa4.gpu.nv.triton.flash_atten import (
                 flash_atten_aggregate,
             )
@@ -364,99 +278,70 @@ class SO2Convolution(Module, SO2ConvolutionDP):
             if self.triton_train_level >= 1:
                 self._flash_atten_train_fn = flash_atten_aggregate
 
-        # === Step 13. Optional fused Triton SO(2) value-path operators ===
-        # Fuses rotate-to-local, the radial degree mixing, the gated mixing
-        # stack, and the focus competition of ``so2_message`` into the
-        # ``sezm_triton::so2_rotate_mix`` / ``so2_mixing_stack`` operators.
-        # The factory validates the block layout (``mmax == 1``, gated stack
-        # with an identity final layer, supported focus widths) and returns
-        # ``None`` otherwise, leaving the reference path in charge. The value
-        # path resolves its launch configurations from the swept tables, so
-        # it engages at ``DP_TRITON_INFER >= 2``; at level 3 the factory
-        # additionally routes the mixing stack through the fp16x3 tensor-core
-        # operator on shapes whose configuration passed the fp64 validation
-        # sweep.
+        # A complete CUDA convolution takes precedence over separate value
+        # and aggregation operators and forms its own logits.
+        self._cuda_conv_fn = None
+        if cuda_infer_level() >= 2 and flash_layout:
+            from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv import (
+                make_cuda_so2_conv,
+            )
+
+            self._cuda_conv_fn = make_cuda_so2_conv(self)
+
+        # Segment softmax and flash aggregation share destination CSR rows.
+        self._segment_softmax_fn = None
+        if (
+            max(self.triton_infer_level, self.triton_train_level) >= 1
+            and self.compute_precision == "float32"
+        ):
+            from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+                TRITON_AVAILABLE,
+            )
+            from deepmd.execution.kernels.dpa4.gpu.nv.triton.segment_softmax import (
+                MAX_CHANNELS,
+                segment_softmax,
+            )
+
+            channels = self.attn_n_focus * self.n_atten_head
+            if TRITON_AVAILABLE and channels <= MAX_CHANNELS:
+                self._segment_softmax_fn = segment_softmax
+
+    def _bind_value_paths(self) -> None:
+        """Bind the mutually exclusive inference stack and the training value path."""
+        self._cute_value_path = None
+        self._triton_value_path = None
+        self._cutile_value_path = None
         if self.triton_infer_level >= 2:
             from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
                 make_triton_value_path,
             )
 
             self._triton_value_path = make_triton_value_path(self)
-
-        # === Step 13b. Optional fused CUDA SO(2) convolution ===
-        # One hand-written CUDA operator spans the complete per-edge path:
-        # rotate-to-local, the radial degree mixing, the gated mixing stack, the
-        # inverse rotation, the attention weighting and the destination
-        # reduction. It therefore supersedes both the fused value path and the
-        # flash aggregation, and takes precedence over them when the block
-        # matches its supported configuration. The factory returns ``None``
-        # otherwise, leaving whichever narrower path is bound in charge.
-        #
-        # The operator forms the attention logits inside its own kernel.
-        self._cuda_conv_fn = None
-        if cuda_infer_level() >= 2 and self._flash_atten_layout_ok:
-            from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
-                make_cuda_so2_conv,
-            )
-
-            self._cuda_conv_fn = make_cuda_so2_conv(self)
-
-        # === Step 14. Optional fused CuTe SO(2) value-path operator ===
-        # Experimental alternative backend; mutually exclusive with the Triton
-        # flag (enforced above). The factory validates the block layout and
-        # returns ``None`` otherwise, leaving the dense reference path in charge.
-        if self.use_cute_infer:
+        elif self.use_cute_infer:
             from deepmd.execution.kernels.dpa4.gpu.nv.cute import (
                 make_cute_value_path,
             )
 
             self._cute_value_path = make_cute_value_path(self)
-
-        # === Step 15. Optional fused cuTile SO(2) value-path operators ===
-        # Complete cuTile inference path, mutually exclusive with the two gates
-        # above. The factory validates the block layout and returns ``None``
-        # otherwise, leaving the dense reference path in charge.
-        if self.use_cutile_infer:
+        elif self.use_cutile_infer:
             from deepmd.execution.kernels.dpa4.gpu.nv.cutile.so2_value_path import (
                 make_cutile_value_path,
             )
 
             self._cutile_value_path = make_cutile_value_path(self)
 
-        # === Step 16. Optional fused rotate-mix operator ===
-        # One edge-parallel kernel gathers the source features, applies the
-        # block-diagonal Wigner rotation and the radial degree mixing, and
-        # writes the focus-major mixing input directly; the degree-expanded
-        # local intermediate and its relayout never reach the traced graph.
-        # The operator carries a differentiable backward and a hand-derived
-        # second order, so it serves force-loss training.
-        #
-        # The operator is quadrilinear, so a force loss re-enters its forward
-        # and backward several times for the second order. That fixed cost is
-        # repaid only where the materialization it removes is large: the wide
-        # hidden widths. Below the bound the separate rotation and radial-mix
-        # kernels win end to end, so the binding follows the measured
-        # crossover (see :func:`_rotate_mix_supported`).
+        # The rotate-mix operator supports the force-loss second derivative.
+        # Its factory checks both the degree layout and the hidden width.
         self._triton_rotate_mix = None
-        if (
-            max(self.triton_infer_level, self.triton_train_level) >= 1
-            and self.hidden_channels >= 128
-        ):
+        if max(self.triton_infer_level, self.triton_train_level) >= 1:
             from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_value_path import (
                 make_triton_rotate_mix,
             )
 
             self._triton_rotate_mix = make_triton_rotate_mix(self)
 
-        # === Step 17. Optional fused CUDA SO(2) value path (training) ===
-        # One CUDA operator spans the training value stream up to the attention
-        # aggregation: rotate-to-local, radial degree mixing, the cross-focus
-        # competition weight, the whole gated mixing stack and the final
-        # identity layer. Narrow layouts stay in a resident tile kernel; wide
-        # layouts compose the rotation kernels and strided cuBLASLt contractions
-        # behind the same differentiable boundary. The attention span stays on
-        # the Triton operator composition inside the traced graph. Bound under
-        # ``DP_CUDA_TRAIN=1``; ``so2_message`` dispatches to it in training mode.
+        # Training fuses the value path up to attention aggregation.
+        self._cuda_value_train = None
         if cuda_train_enabled():
             from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
                 make_cuda_so2_value,
@@ -464,45 +349,22 @@ class SO2Convolution(Module, SO2ConvolutionDP):
 
             self._cuda_value_train = make_cuda_so2_value(self)
 
-        # === Step 18. Optional fused destination-segmented attention softmax ===
-        # One CSR-segmented operator per direction replaces the
-        # scatter/gather softmax chain of the attention weights, sharing the
-        # destination-sorted view with the flash aggregation; its backward and
-        # hand-derived second order keep the force-loss trace from expanding
-        # the chain into materialized surfaces and serialized scatters. fp64
-        # compute keeps the reference path.
-        self._segment_softmax_fn = None
-        if (
-            max(self.triton_infer_level, self.triton_train_level) >= 1
-            and self.compute_precision == "float32"
-            and self.attn_n_focus * self.n_atten_head <= 16
-        ):
-            from deepmd.execution.kernels.dpa4.gpu.nv.triton.segment_softmax import (
-                SEGMENT_SOFTMAX_TRITON_AVAILABLE,
-                segment_softmax,
-            )
-
-            if SEGMENT_SOFTMAX_TRITON_AVAILABLE:
-                self._segment_softmax_fn = segment_softmax
-
-        # === Step 19. Packed Wigner runs of the inference value stream ===
-        # The fused CUDA convolution and the packed Triton consumers each carry
-        # the whole rotation in ``3 D - 2`` numbers per edge, so a block whose
-        # inference path stays inside them lets the descriptor skip the dense
-        # ``(E, D, D)`` pair. A block that needs dense entries -- a competing
-        # focus scale, a dense rotation, a zonal gather over arbitrary Wigner
-        # rows -- binds no provider and keeps the dense pair for the whole
-        # descriptor.
+    def _bind_wigner_runs(self) -> None:
+        """Skip dense rotations only when all inference consumers accept packed rows."""
         self._inference_runs = None
         if self._cuda_conv_fn is not None:
-            if not self._cuda_conv_fn._compete:
-                self._inference_runs = self._cuda_conv_fn
-        elif _packed_wigner_supported(self):
-            from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv import (
+            if not self._cuda_conv_fn.requires_dense_rotation:
+                self._inference_runs = self._cuda_conv_fn.runs
+        elif self._triton_value_path is not None and self._flash_atten_fn is not None:
+            # Without flash aggregation the inverse rotation needs the
+            # dense matrix, even if the forward rotation accepts packed rows.
+            from deepmd.execution.kernels.dpa4.gpu.nv.cuda.wigner_runs import (
                 WignerRuns,
+                op_available,
             )
 
-            self._inference_runs = WignerRuns(self.lmax)
+            if op_available() and torch.cuda.is_available():
+                self._inference_runs = WignerRuns(self.lmax)
 
     def _register_inference_buffer(self, name: str, weight: torch.Tensor) -> None:
         """Keep prepared layouts separate from fixed geometric tables."""
@@ -527,9 +389,129 @@ class SO2Convolution(Module, SO2ConvolutionDP):
             yield self.adamw_focus_compete_w, "adamw"
         if self.focus_compete_bias is not None:
             yield self.focus_compete_bias, "adam"
-        if not self.edge_cartesian and self.adam_so2_layer_scales is not None:
+        if self.adam_so2_layer_scales is not None:
             for scale in self.adam_so2_layer_scales:
                 yield scale, "adam"
+
+    def inference_csr(self) -> tuple[bool, bool]:
+        """Return the source and destination CSR requirements of the bound kernels."""
+        if self._cuda_conv_fn is not None:
+            return True, True
+        if not self.use_triton_infer:
+            return False, False
+        source = (
+            self._triton_value_path is not None or self._triton_rotate_mix is not None
+        )
+        return source, self._flash_atten_fn is not None
+
+    def wigner_provider(self) -> Any:
+        """Return the packed rotation provider for the active value path."""
+        if self.training:
+            return self._cuda_value_train
+        return self._inference_runs
+
+    @property
+    def training_wigner_on_cuda(self) -> bool:
+        """Follow the packed Wigner table when the model moves between devices."""
+        return self._cuda_value_train is not None and self._cuda_run_coeff.is_cuda
+
+    def supports_packed_wigner(self, *, training: bool) -> bool:
+        """Check that both value and attention can consume packed rotations."""
+        if training:
+            return (
+                self._cuda_value_train is not None
+                and self._flash_atten_train_fn is not None
+            )
+        return self._inference_runs is not None
+
+    def prepare_triton_weights(self) -> None:
+        """Pack the active Triton value path after launch tuning."""
+        if self._triton_value_path is not None and self._cuda_conv_fn is None:
+            self._triton_value_path.prepare_inference_weights()
+
+    def prepare_checkpoint_runs(self, edge_cache: EdgeCache) -> None:
+        """Materialize shared rotation runs before activation recomputation."""
+        if edge_cache.wigner_runs is None or not supports_block_kernels(self.training):
+            return
+        if not self.training and self._cuda_conv_fn is not None:
+            provider = self._cuda_conv_fn.runs
+        elif edge_cache.D_full is None:
+            provider = self.wigner_provider()
+        else:
+            return
+        if provider is not None:
+            provider.edge_runs(edge_cache)
+
+    def _forward_attention(
+        self, x: torch.Tensor, edge_cache: EdgeCache, radial_feat: torch.Tensor
+    ) -> torch.Tensor:
+        if supports_block_kernels(self.training):
+            if not self.training and self._cuda_conv_fn is not None:
+                return self._forward_attention_cuda(x, edge_cache, radial_feat)
+            aggregate = (
+                self._flash_atten_train_fn if self.training else self._flash_atten_fn
+            )
+            if aggregate is not None:
+                return self._forward_attention_flash(
+                    x, edge_cache, radial_feat, aggregate
+                )
+        return super()._forward_attention(x, edge_cache, radial_feat)
+
+    def _forward_attention_cuda(
+        self, x: torch.Tensor, edge_cache: EdgeCache, radial_feat: torch.Tensor
+    ) -> torch.Tensor:
+        """Fuse the complete edge convolution and output gate."""
+        scalars = self._attention_scalars(x)
+        radial = self._cuda_conv_fn.radial_features(radial_feat)
+        query, key = self.attention_qk(scalars)
+        gate = self.attention_head_gate(scalars)
+        out = self._cuda_conv_fn(x, edge_cache, radial, query, key, gate)
+        return out.to(dtype=get_xp_precision(torch, self.precision))
+
+    def _forward_attention_flash(
+        self,
+        x: torch.Tensor,
+        edge_cache: EdgeCache,
+        radial_feat: torch.Tensor,
+        aggregate: Callable[..., torch.Tensor],
+    ) -> torch.Tensor:
+        """Rotate and reduce local messages in destination CSR order."""
+        scalars = self._attention_scalars(x)
+        local, radial = self._local_message(x, edge_cache, radial_feat)
+        weights = self._attention_weights(
+            scalars, edge_cache, self._radial_bias(radial)
+        )
+        gate = self.attention_head_gate(scalars)
+        order, row_ptr = cached_edge_csr(edge_cache, "dst", x.shape[0])
+        out = aggregate(
+            local,
+            self._flash_rotation_operand(edge_cache),
+            self.rotate_inv_rescale_full,
+            weights,
+            order,
+            row_ptr,
+            edge_cache.dst,
+            self.lmax,
+            self.n_atten_head,
+        )
+        out = out * self.broadcast_head_gate(gate)[:, None, :]
+        return out.to(dtype=get_xp_precision(torch, self.precision))
+
+    def _local_message(
+        self, x: torch.Tensor, edge_cache: EdgeCache, radial_feat: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select a value path with the derivatives required by the current mode."""
+        if supports_block_kernels(self.training):
+            if self.training:
+                if self._cuda_value_train is not None and x.is_cuda:
+                    return self._cuda_value_train(x, edge_cache, radial_feat)
+            elif self._triton_value_path is not None:
+                return self._triton_value_path(x, edge_cache, radial_feat)
+            elif self._cutile_value_path is not None:
+                return self._cutile_value_path(x, edge_cache, radial_feat)
+            elif self._cute_value_path is not None:
+                return self._cute_value_path(x, edge_cache, radial_feat)
+        return super()._local_message(x, edge_cache, radial_feat)
 
     def _flash_rotation_operand(self, edge_cache: EdgeCache) -> torch.Tensor:
         """Return the Wigner rotation operand consumed by the flash attention kernel."""
@@ -547,10 +529,7 @@ class SO2Convolution(Module, SO2ConvolutionDP):
         edge_cache: EdgeCache,
         radial_feat: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self._triton_rotate_mix is not None and _active_triton_level(self) >= 1:
-            # The operator's backward reduces through the source CSR view,
-            # built once per step and kept on the edge cache.
-            cached_edge_csr(edge_cache, "src", x.shape[0])
+        if self._triton_rotate_mix is not None and active_triton_level(self) >= 1:
             u0, rad_feat = self._triton_rotate_mix(x, edge_cache, radial_feat)
             x_local = u0.view(
                 self.n_focus,
@@ -567,7 +546,7 @@ class SO2Convolution(Module, SO2ConvolutionDP):
         edge_cache: EdgeCache,
         n_nodes: int,
     ) -> torch.Tensor:
-        active_level = _active_triton_level(self)
+        active_level = active_triton_level(self)
         if (
             self._segment_softmax_fn is not None
             and attn_logits.is_cuda
@@ -602,27 +581,32 @@ class SO2Convolution(Module, SO2ConvolutionDP):
 
     def _rotation_active(self) -> bool:
         """Whether the bound rotation kernels serve the current mode."""
-        return self._rotate_to_local_fn is not None and _active_triton_level(self) >= 1
+        return self._rotate_to_local_fn is not None and active_triton_level(self) >= 1
 
     def _rotate_to_local(
         self, x: torch.Tensor, edge_cache: EdgeCache
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self._rotation_active():
-            # ``self._rotate_to_local_fn`` was bound in ``__init__`` (the block
-            # kernel for the m-major ``mmax == 1`` layout, dense otherwise).
+            rotation = (
+                (self.lmax,)
+                if self.mmax == 1
+                else (self.coeff_index_m, self.ebed_dim_full)
+            )
             D_full = edge_cache.D_full
-            x_local = self._rotate_to_local_fn(x, edge_cache.src, D_full)
+            x_local = self._rotate_to_local_fn(x, edge_cache.src, D_full, *rotation)
             destination = destination_operand(self, edge_cache)
             if destination is not None:
                 # The rotation is linear in the gathered row, so the
                 # destination term of the two-source message rotates in its
                 # own launch and adds to the rotated source rows.
                 x_local = x_local + self._rotate_to_local_fn(
-                    destination, edge_cache.dst, D_full
+                    destination, edge_cache.dst, D_full, *rotation
                 )
             x_dst_local: torch.Tensor | None = None
             if self.node_wise_grid_product is not None:
-                x_dst_local = self._rotate_to_local_fn(x, edge_cache.dst, D_full)
+                x_dst_local = self._rotate_to_local_fn(
+                    x, edge_cache.dst, D_full, *rotation
+                )
             return x_local, x_dst_local
         return super()._rotate_to_local(x, edge_cache)
 
@@ -634,12 +618,14 @@ class SO2Convolution(Module, SO2ConvolutionDP):
             if self.mmax == 1:
                 # The block kernel consumes the (E, F, D_m, Cf) focus layout in
                 # place, folding the inverse transpose into its channel addressing.
-                return self._rotate_back_fn(x_local, Dt_full)
+                return self._rotate_back_fn(x_local, Dt_full, self.lmax)
             # Restore reduced global layout (E, D_m, C_wide) for the dense kernel.
             x_std = (
                 x_local.transpose(1, 2)
                 .contiguous()
                 .reshape(n_edge, self.reduced_dim, self.hidden_channels)
             )
-            return self._rotate_back_fn(x_std, Dt_full)
+            return self._rotate_back_fn(
+                x_std, Dt_full, self.coeff_index_m, self.ebed_dim_full
+            )
         return super()._rotate_back(x_local, edge_cache, n_edge)

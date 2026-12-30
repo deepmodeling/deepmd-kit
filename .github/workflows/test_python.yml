@@ -3,20 +3,35 @@ name: Test Python
 on:
   workflow_call:
     inputs:
-      python:
-        type: string
-        default: ""
       device:
         type: string
         default: cpu
 
 env:
   CUDA_VISIBLE_DEVICES: ${{ inputs.device == 'cuda' && '0' || '' }}
-  SUITE: ${{ inputs.device }}-${{ inputs.python || 'default' }}
+  SUITE: ${{ inputs.device }}
 
 jobs:
+  compile_torch_214:
+    name: Compile training with PyTorch 2.14
+    if: inputs.device == 'cpu'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-tests
+      - name: Build against the selected CPU PyTorch installation
+        run: |
+          . tools/build/build_parallel.sh
+          tools/ci/uv_with_retry.sh pip install --torch-backend cpu torch==2.14.1 pytest pytest-timeout
+          PYTORCH_ROOT=$(python -c 'from importlib.util import find_spec; print(find_spec("torch").submodule_search_locations[0])')
+          export PYTORCH_ROOT
+          tools/ci/uv_with_retry.sh pip install --torch-backend cpu .
+          uv pip check
+          python -c "from deepmd.execution.runtime.cxx_op import ENABLE_CUSTOMIZED_OP; assert ENABLE_CUSTOMIZED_OP"
+      - run: tools/ci/python_tests.sh compile
+
   build:
-    name: Build and collect ${{ inputs.device }} Python ${{ inputs.python || 'default' }}
+    name: Build and collect ${{ inputs.device }} Python tests
     runs-on: &runner ${{ fromJSON(inputs.device == 'cuda' && '["self-hosted","gpu","linux-x64"]' || '["ubuntu-22.04"]') }}
     outputs:
       groups: ${{ steps.collect.outputs.groups }}
@@ -26,10 +41,15 @@ jobs:
       - id: setup
         uses: ./.github/actions/setup-tests
         with:
-          python: ${{ inputs.python }}
           device: ${{ inputs.device }}
           toolkit: ${{ inputs.device == 'cuda' }}
       - run: tools/ci/wheel.sh python
+      - uses: actions/upload-artifact@v7
+        if: always() && inputs.device == 'cuda'
+        with:
+          name: neighbor-search-${{ env.SUITE }}
+          path: build/reports/neighbor-search.xml
+          if-no-files-found: error
       - uses: actions/cache/restore@v6.1.0
         with:
           path: build/reports/durations.json
@@ -50,9 +70,12 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ env.SUITE }}
-          path: |
-            build/wheel/
-            build/reports/plan.json
+          path: build/wheel/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plan-${{ env.SUITE }}
+          path: build/reports/plan.json
           if-no-files-found: error
 
   shard:
@@ -72,7 +95,12 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: wheel-${{ env.SUITE }}
-          path: build
+          path: build/wheel
+      - &download-plan
+        uses: actions/download-artifact@v8
+        with:
+          name: plan-${{ env.SUITE }}
+          path: build/reports
       - run: tools/ci/wheel.sh shard
       - run: tools/ci/python_tests.sh run ${{ matrix.group }}
       - uses: actions/upload-artifact@v7
@@ -82,7 +110,6 @@ jobs:
           path: |
             build/reports/shard-*
             build/reports/.coverage.*
-            ${{ matrix.group == 1 && 'build/reports/plan.json' || '' }}
           include-hidden-files: true
           if-no-files-found: error
 
@@ -98,6 +125,7 @@ jobs:
         with:
           python-version: ${{ needs.build.outputs.python }}
       - run: python -m pip install pytest coverage
+      - *download-plan
       - uses: actions/download-artifact@v8
         with:
           pattern: results-${{ env.SUITE }}-*

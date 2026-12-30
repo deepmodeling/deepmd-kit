@@ -7,6 +7,9 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
+from contextlib import (
+    contextmanager,
+)
 from pathlib import (
     Path,
 )
@@ -21,51 +24,58 @@ import numpy as np
 from deepmd.data.config import (
     BatchRule,
 )
+from deepmd.data.distance import (
+    pair_margin_frame_mask,
+)
 from deepmd.data.fields import (
     DataRequirementItem,
-    SampledFrameTransform,
     availability_requirement_keys,
-    type_remap,
 )
 from deepmd.data.lmdb.availability import (
     _availability_groups,
     _AvailabilityIndex,
-    _StoredAvailability,
 )
 from deepmd.data.lmdb.batch import (
     decode_lmdb_batch,
 )
 from deepmd.data.lmdb.fields import (
+    _FRAME_LEVEL_KEYS,
+    _RECORD_METADATA,
     LmdbDecodeConfig,
-    _decode_value,
     _is_periodic,
     _remap_keys,
-    _resolve_frame_dtype,
     decode_lmdb_frame,
 )
 from deepmd.data.lmdb.layout import (
     BatchLayout,
-    per_atom_strides,
-    resolve_per_atom_keys,
 )
 from deepmd.data.lmdb.legacy import (
     _scalar_group_index,
 )
+from deepmd.data.lmdb.source import (
+    LmdbIndex,
+)
 from deepmd.data.lmdb.storage import (
     _close_lmdb,
-    _frame_nlocs,
-    _frame_table,
+    _decode_value,
     _group_positions_by_value,
     _open_lmdb,
-    _parse_metadata,
-    _read_metadata_of,
+    _owns_lmdb,
+    _snapshot_id,
 )
 from deepmd.data.lmdb.validation import (
+    LmdbSelection,
     LmdbTestData,
     LmdbTestDataNlocView,
 )
 
 log = logging.getLogger(__name__)
+
+
+def _atom_axis(encoded: Any, nloc: int) -> bool:
+    """Test whether an undeclared field has one row per atom."""
+    array = _decode_value(encoded, copy_arrays=False)
+    return isinstance(array, np.ndarray) and array.ndim > 0 and array.shape[0] == nloc
 
 
 class LmdbDataReader:
@@ -93,32 +103,18 @@ class LmdbDataReader:
     type_map : list[str] or None
         Model element names. A missing map preserves the stored type indices.
     batch_size : int or str
-        Batch size rule used to derive per-nloc batch sizes. Supports:
+        For each atom count, an integer targets that many frames and
+        ``auto:N`` targets ``ceil(N / nloc)`` frames per batch. Bare ``auto``
+        uses 32 atoms. The final batch of each group may be shorter.
 
-        - ``int``: fixed, identical batch size for every nloc group.
-        - ``"auto"`` / ``"auto:N"``: ``ceil(N / nloc)`` per nloc group
-          (``N=32`` for bare ``"auto"``). Acts as a *lower* bound —
-          each batch has at least ``N`` atoms, but may exceed ``N``
-          by up to ``nloc - 1``.
-        - ``"max:N"``: ``max(1, floor(N / nloc))`` per nloc group.
-          Acts as an *upper* bound for groups with ``nloc <= N``
-          (batch has at most ``N`` atoms). For groups with
-          ``nloc > N`` the ``max(1, ...)`` floor kicks in: ``bsi=1``
-          and a single-frame batch still carries ``nloc`` atoms,
-          which exceeds ``N``.
-        - ``"filter:N"``: same per-nloc formula as ``"max:N"`` **and**
-          drops every frame whose ``nloc > N`` from the dataset. By
-          construction every retained batch has at most ``N`` atoms.
-        - ``"mix:N"``: mixed-nloc batching with an atom-axis budget of
-          ``N``. Frames of different atom counts share a batch, whose atom
-          axis holds at most ``N`` entries: the total atom count under the
-          ragged layout, the padded ``nframes * max_nloc`` under the
-          rectangular one. This is the natural extension of ``"max:N"``:
-          the bound is on the decoded batch, and a lone frame with
-          ``nloc > N`` still forms a batch of its own. Filling batches
-          rather than cutting them at atom-count boundaries also keeps the
-          frame-level loss terms closer to the weighting an atom budget asks
-          for than ``"max:N"`` manages; see :func:`_chop_mixed_nloc`.
+        ``max:N`` targets ``max(1, floor(N / nloc))`` frames. A frame with more
+        than ``N`` atoms forms a batch of its own. ``filter:N`` drops such
+        frames before applying the same rule.
+
+        ``mix:N`` can combine different atom counts up to a budget of ``N``
+        atom slots. The budget counts concatenated slots for ragged batches
+        and ``nframes * max_nloc`` for padded batches. A single oversized
+        frame still forms a batch of its own.
     """
 
     def __init__(
@@ -133,42 +129,32 @@ class LmdbDataReader:
                 "The 'mixed' batch_size rule requires NumPy or HDF5 systems."
             )
         self.lmdb_path = str(Path(lmdb_path).resolve())
-        self._type_map = type_map or []
-        # Read before opening the frame-serving environment, which disables
-        # the readahead this one large sequential value depends on. Training
-        # draws frames in shuffled order and so leaves it disabled.
-        meta = _read_metadata_of(self.lmdb_path)
-        self.nframes, self._frame_fmt, self._natoms_per_type = _parse_metadata(meta)
-        self._stored_availability = _StoredAvailability.from_metadata(
-            meta, self.nframes
-        )
+        # Read large metadata records sequentially before opening the
+        # random-read environment for training.
+        index = LmdbIndex.read(self.lmdb_path)
+        self._source = index.source
+        self._type_map = list(type_map or [])
+        self._decode_config = self._source.decoder(self._type_map)
         self._env = _open_lmdb(self.lmdb_path)
-        self._natoms = sum(self._natoms_per_type)
-        self._ntypes = len(type_map) if type_map else len(self._natoms_per_type)
-
-        self._lmdb_type_map = meta.get("type_map")
-        self._type_remap = type_remap(self._lmdb_type_map, type_map)
-
-        # The parent transaction serves synchronous reads. Decoder workers open
-        # independent process-local environments and transactions.
         self._txn = self._env.begin()
+        self.snapshot_id = _snapshot_id(self.lmdb_path, self._txn)
         self._closed = False
 
         # Filtering changes dataset indices, but system numbers in auto_prob
         # blocks always refer to the original file.
-        orig_frame_nlocs = _frame_nlocs(meta, self._env, self._frame_fmt, self._natoms)
-        orig_frame_system_ids = _frame_table(meta, "frame_system_ids")
+        orig_frame_nlocs = index.atom_counts(self._env)
+        orig_frame_system_ids = index.system_ids
         self._nsystems = (
             int(orig_frame_system_ids.max()) + 1
-            if orig_frame_system_ids is not None
+            if orig_frame_system_ids is not None and orig_frame_system_ids.size
             else 1
         )
-        del meta
+        del index
 
         # Determine which original-index frames survive the filter. Without
         # ``filter:N`` every frame is retained, and the identity mapping is
         # left as the ``arange`` so no frame is copied through a mask.
-        retained_keys = np.arange(self.nframes, dtype=np.int64)
+        retained_keys = np.arange(self._source.nframes, dtype=np.int64)
         if self.batch_rule.mode == "filter":
             limit = self.batch_rule.size
             n_dropped = int(np.count_nonzero(orig_frame_nlocs > limit))
@@ -176,39 +162,27 @@ class LmdbDataReader:
                 retained_keys = retained_keys[orig_frame_nlocs <= limit]
                 log.info(
                     f"LMDB filter:{limit} drops {n_dropped}/"
-                    f"{self.nframes} frames with nloc > {limit} "
+                    f"{self._source.nframes} frames with nloc > {limit} "
                     f"({self.lmdb_path})."
                 )
 
-        # Dataset-index → original LMDB frame key. ``__getitem__`` looks up
-        # this table so that ``reader[i]`` is a valid LMDB read for every
-        # ``0 <= i < len(reader)``, no matter how many frames were filtered.
-        self._retained_keys: np.ndarray = retained_keys
-
-        # Re-key _frame_nlocs / _frame_system_ids into the dataset-index
-        # space so that every downstream consumer (nloc_groups, system_groups,
-        # LmdbBatchSampler, _resample_indices_by_blocks) operates in a single,
-        # self-consistent indexing scheme.
-        keys_are_identity = retained_keys.size == self.nframes
+        # Dense indices address the retained frames in source order. Only
+        # the file and its label index use the original frame keys.
+        self._retained_keys = retained_keys
+        keys_are_identity = retained_keys.size == self._source.nframes
         self._keys_are_identity = keys_are_identity
         self._frame_nlocs = (
             orig_frame_nlocs if keys_are_identity else orig_frame_nlocs[retained_keys]
         )
 
-        if orig_frame_system_ids is None:
-            self._frame_system_ids: np.ndarray | None = None
-        elif keys_are_identity:
-            self._frame_system_ids = orig_frame_system_ids
-        else:
-            self._frame_system_ids = orig_frame_system_ids[retained_keys]
-
-        # Dataset indices cover the retained frames in source order.
+        self._frame_system_ids = (
+            orig_frame_system_ids
+            if orig_frame_system_ids is None or keys_are_identity
+            else orig_frame_system_ids[retained_keys]
+        )
         self.nframes = int(retained_keys.size)
 
-        # Group retained frames by nloc using dataset indices (0..len-1).
-        # Statistics collection consumes these groups in every batching mode,
-        # because per-nloc groups are the largest units that stack without
-        # padding.
+        # Statistics always use rectangular groups, including for mix:N.
         self._nloc_groups = _group_positions_by_value(self._frame_nlocs)
 
         # Frames per original system id; the sid numbering is preserved (no
@@ -232,10 +206,8 @@ class LmdbDataReader:
             mean_nloc = max(1.0, float(self._frame_nlocs.mean()))
             self.batch_size = max(1, int(self.batch_rule.size / mean_nloc))
         else:
-            self.batch_size = self.batch_rule.frames(self._natoms)
+            self.batch_size = self.batch_rule.frames(self._source.natoms)
 
-        # Data requirements tracking
-        self._data_requirements: dict[str, DataRequirementItem] = {}
         self._data_requirements_frozen = False
         self._data_requirements_revision = 0
         self._test_views: list[LmdbTestDataNlocView] | None = None
@@ -243,29 +215,12 @@ class LmdbDataReader:
         self._saved_atomic_keys: tuple[str, ...] = ()
         self._scalar_index: _AvailabilityIndex | None = None
         self._scalar_index_revision = -1
-        self._decode_config = LmdbDecodeConfig(
-            ntypes=self._ntypes,
-            natoms=self._natoms,
-            type_remap=self._type_remap,
-            data_requirements=self._data_requirements,
-            dataset=self.lmdb_path,
-            type_map=self._type_map,
-            lmdb_type_map=self._lmdb_type_map,
-        )
         # Which fields carry an atom axis follows from the registered
         # requirements, so this cache is invalidated when they change.
-        self._per_atom_strides: dict[str, int] | None = None
+        self._inferred_strides: dict[str, int] = {}
         # Batches are rectangular until a consumer that reads a flat node axis
         # asks otherwise; see :meth:`use_ragged_batches`.
         self._ragged_batches = False
-
-    def _resolve_dtype(self, key: str) -> np.dtype:
-        """Resolve the target numpy dtype for a given key.
-
-        Priority: DataRequirementItem.dtype > DataRequirementItem.high_prec >
-        built-in defaults (energy=high, others=normal).
-        """
-        return _resolve_frame_dtype(self._decode_config, key)
 
     def __del__(self) -> None:
         """Release the parent LMDB transaction and environment."""
@@ -293,6 +248,38 @@ class LmdbDataReader:
             raise RuntimeError("cannot read from a closed LMDB reader")
         return transaction
 
+    @contextmanager
+    def sequential_transaction(self) -> Iterator[lmdb.Transaction | None]:
+        """Yield a sequential transaction or request an isolated scan.
+
+        A shared random-read environment must stay open for other readers.
+        Only its sole owner can switch readahead and restore the original
+        transaction mode after a scan, including when the scan fails.
+        """
+        transaction = self._transaction()
+        if self._env.flags()["readahead"]:
+            yield transaction
+            return
+        if not _owns_lmdb(self.lmdb_path, self._env):
+            yield None
+            return
+        transaction.abort()
+        self._txn = None
+        self._env = None
+        _close_lmdb(self.lmdb_path)
+        try:
+            sequential = _open_lmdb(self.lmdb_path, sequential=True)
+            with sequential.begin() as scan:
+                yield scan
+        finally:
+            _close_lmdb(self.lmdb_path)
+            self._env = _open_lmdb(self.lmdb_path)
+            self._txn = self._env.begin()
+            if _snapshot_id(self.lmdb_path, self._txn) != self.snapshot_id:
+                raise RuntimeError(
+                    f"LMDB changed during a sequential scan: {self.lmdb_path}"
+                )
+
     def get_batch_size_for_nloc(self, nloc: int) -> int:
         """Resolve a rectangular batch size at the supplied atom count."""
         return self.batch_rule.frames(nloc)
@@ -303,54 +290,35 @@ class LmdbDataReader:
     def __getitem__(self, index: int) -> dict[str, Any]:
         """Read frame from LMDB, decode, remap keys, return dict of numpy arrays.
 
-        ``index`` is a dataset-level index in ``[0, len(self))``. Under
-        ``filter:N`` the LMDB key space may have gaps (dropped frames), so
-        we translate through ``self._retained_keys`` before hitting LMDB.
+        ``index`` addresses the retained dataset. Under ``filter:N``, the
+        original file key may differ from the dataset index.
         """
         self._data_requirements_frozen = True
-        if index < 0 or index >= self.nframes:
-            raise IndexError(f"dataset index {index} out of range [0, {self.nframes})")
-        original_key = int(self._retained_keys[index])
-        key = format(original_key, self._frame_fmt).encode()
-        raw = self._transaction().get(key)
-        if raw is None:
-            raise IndexError(
-                f"Frame {original_key} not found in LMDB (dataset index {index})"
-            )
-        return decode_lmdb_frame(
+        original_key = self._original_key(index)
+        raw = self._source.read_frame(self._transaction(), original_key)
+        frame = decode_lmdb_frame(
             raw,
             original_key,
             self._decode_config,
             copy_arrays=True,
         )
+        # A direct read exposes a field-sized default. Only batch consumers
+        # expand missing Cartesian matrices to a shared atom width.
+        for key, field in self._decode_config.hessians.items():
+            if key not in frame:
+                frame[key] = np.full(
+                    field.ndof, field.default, dtype=field.resolved_dtype
+                )
+        return frame
+
+    def _original_key(self, index: int) -> int:
+        if index < 0 or index >= self.nframes:
+            raise IndexError(f"dataset index {index} out of range [0, {self.nframes})")
+        return int(self._retained_keys[index])
 
     def original_keys(self, indices: Sequence[int]) -> list[int]:
         """Translate dataset indices to original integer LMDB keys."""
-        keys: list[int] = []
-        for index in indices:
-            index = int(index)
-            if index < 0 or index >= self.nframes:
-                raise IndexError(
-                    f"dataset index {index} out of range [0, {self.nframes})"
-                )
-            keys.append(int(self._retained_keys[index]))
-        return keys
-
-    def batch_pad_nloc(self, indices: Sequence[int]) -> int:
-        """Return the atom count every frame of one batch is padded to.
-
-        Parameters
-        ----------
-        indices : Sequence[int]
-            Dataset indices forming one batch.
-
-        Returns
-        -------
-        int
-            The largest atom count in the batch. Batches drawn from a single
-            nloc group return that group's atom count, so padding is a no-op.
-        """
-        return int(self._frame_nlocs[np.asarray(indices, dtype=np.int64)].max())
+        return [self._original_key(index) for index in indices]
 
     def batch_layout(
         self,
@@ -424,7 +392,7 @@ class LmdbDataReader:
         """
         self._ragged_batches = ragged and self.mixed_nloc
 
-    def per_atom_strides(self, index: int = 0) -> dict[str, int]:
+    def per_atom_strides(self, index: int | None = None) -> dict[str, int]:
         """Return the leading-axis entries per atom of each per-atom field.
 
         A task's selected columns have known axes, so layout planning needs
@@ -438,8 +406,8 @@ class LmdbDataReader:
         Parameters
         ----------
         index : int, optional
-            Dataset index of the frame used to initialize the cached strides.
-            Batch consumers supply a member of their selected indices.
+            Inspect undeclared fields in the selected frame. Without an
+            index, return the strides resolved for the current batches.
 
         Returns
         -------
@@ -449,37 +417,59 @@ class LmdbDataReader:
         config = self._decode_config
         if config.select_fields and config.data_requirements:
             return config.atom_strides
-        if self._per_atom_strides is None:
-            frame = self[index]
-            keys = set(resolve_per_atom_keys(frame, config))
-            inferred = keys - config.atom_strides.keys()
-            for nloc, indices in self._nloc_groups.items():
-                if nloc == self._frame_nlocs[index] or not inferred:
+        if index is not None:
+            self._infer_atom_axes(index)
+        return config.atom_strides | {
+            key: stride for key, stride in self._inferred_strides.items() if stride
+        }
+
+    def _infer_atom_axes(self, index: int) -> None:
+        """Classify newly observed optional fields using raw shapes alone."""
+        config = self._decode_config
+        record = self._raw_fields(index)
+        nloc = self._frame_nlocs[index]
+        unknown = record.keys() - self._inferred_strides.keys()
+        unknown -= (
+            _FRAME_LEVEL_KEYS
+            | _RECORD_METADATA
+            | config.batch_fields
+            | config.atom_strides.keys()
+        )
+        fields = {
+            key
+            for key in unknown
+            if not key.startswith("find_") and record[key] is not None
+        }
+        atomic = {key for key in fields if _atom_axis(record[key], nloc)}
+        # A frame property's width can match one of the system sizes.
+        # Check the other sizes once per new field. A missing value gives
+        # no evidence about the field's axis.
+        for size, indices in self._nloc_groups.items():
+            if not atomic:
+                break
+            if size != nloc:
+                self._check_atom_axes(atomic, size, indices)
+        self._inferred_strides.update({key: int(key in atomic) for key in fields})
+
+    def _check_atom_axes(
+        self, atomic: set[str], size: int, indices: np.ndarray
+    ) -> None:
+        unseen = atomic.copy()
+        for index in indices:
+            sample = self._raw_fields(int(index))
+            for key in unseen.intersection(sample):
+                if sample[key] is None:
                     continue
-                pending = inferred.copy()
-                for other in indices:
-                    key = format(
-                        int(self._retained_keys[other]), self._frame_fmt
-                    ).encode()
-                    raw = self._transaction().get(key)
-                    if raw is None:
-                        raise IndexError(f"Frame {key.decode()} not found in LMDB")
-                    record = _remap_keys(msgpack.unpackb(raw, raw=False))
-                    present = pending & record.keys()
-                    for field in present:
-                        value = _decode_value(record[field], copy_arrays=False)
-                        if not (
-                            isinstance(value, np.ndarray)
-                            and value.ndim >= 1
-                            and value.shape[0] == nloc
-                        ):
-                            keys.remove(field)
-                            inferred.remove(field)
-                    pending -= present
-                    if not pending:
-                        break
-            self._per_atom_strides = config.atom_strides | per_atom_strides(frame, keys)
-        return self._per_atom_strides
+                unseen.remove(key)
+                if not _atom_axis(sample[key], size):
+                    atomic.remove(key)
+            if not unseen:
+                break
+
+    def _raw_fields(self, index: int) -> dict[str, Any]:
+        """Inspect available shapes without transforming or requiring a frame."""
+        raw = self._source.get_frame(self._transaction(), self._original_key(index))
+        return _remap_keys(msgpack.unpackb(raw, raw=False)) if raw is not None else {}
 
     def decode_batch(
         self,
@@ -509,15 +499,20 @@ class LmdbDataReader:
         return decode_lmdb_batch(
             self._transaction(),
             self.original_keys(indices),
-            self._frame_fmt,
+            self.frame_format,
             self._decode_config,
             self.batch_layout(indices, ragged=ragged, draw=draw),
         )
 
     @property
+    def system_dirs(self) -> list[str]:
+        """Return the physical LMDB source used for this selection."""
+        return [self.lmdb_path]
+
+    @property
     def frame_format(self) -> str:
         """Format specification used for integer LMDB frame keys."""
-        return self._frame_fmt
+        return self._source.frame_format
 
     @property
     def decode_config(self) -> LmdbDecodeConfig:
@@ -540,7 +535,7 @@ class LmdbDataReader:
         """Whether parent-process LMDB resources have been released."""
         return self._closed
 
-    def add_data_requirement(
+    def add_data_requirements(
         self,
         data_requirement: list[DataRequirementItem],
         *,
@@ -556,25 +551,53 @@ class LmdbDataReader:
             raise RuntimeError(
                 "LMDB data requirements must be registered before reading any frame"
             )
-        self._decode_config.add_data_requirement(data_requirement)
+        self._decode_config.add_data_requirements(data_requirement)
         self._decode_config.select_fields |= select_fields
         self._data_requirements_revision += 1
-        self._per_atom_strides = None
+        self._inferred_strides.clear()
         self._test_views = None
 
     @property
     def _sampling_requirements(self) -> dict[str, DataRequirementItem]:
         """Project labels onto the field names used to partition a saved pass."""
         if not self._saved_atomic_keys:
-            return self._data_requirements
+            return self._decode_config.data_requirements
         # A cursor may be restored before the training labels are registered.
         names = self._decode_config.source_names
         aliases = {names[key]: key for key in self._saved_atomic_keys if key in names}
         return {
-            aliases.get(key, key): item for key, item in self._data_requirements.items()
+            aliases.get(key, key): item
+            for key, item in self._decode_config.data_requirements.items()
         }
 
-    def _use_scalar_groups(
+    @property
+    def scalar_groups(self) -> bool:
+        """Whether sampling follows the scalar-only grouping convention."""
+        return self._scalar_groups
+
+    def sampling_config(self) -> dict[str, Any]:
+        """Identify the source and grouping rules without reading frame data."""
+        rule = self.batch_rule
+        return {
+            "path": self.lmdb_path,
+            "transaction": self._transaction().id(),
+            "nframes": self.nframes,
+            "type_map": list(self.type_map),
+            # The checkpoint has one slot per budget. Filtering also uses max.
+            "batch_rule": [
+                self.batch_size,
+                rule.size if rule.mode == "auto" else None,
+                rule.size if rule.mode in {"max", "filter"} else None,
+                rule.size if rule.mode == "filter" else None,
+                self.atom_budget,
+            ],
+            "ragged": self.ragged_batches,
+            "availability_keys": list(
+                availability_requirement_keys(self._sampling_requirements)
+            ),
+        }
+
+    def use_scalar_groups(
         self, required: bool, *, saved_keys: Sequence[str] = ()
     ) -> None:
         """Select the grouping rule fixed by a scalar consumer or saved plan."""
@@ -594,7 +617,7 @@ class LmdbDataReader:
         index can produce mixed batches, with frame-aligned availability.
         A scalar-only sampler plan carries its own grouping convention.
         """
-        if self._scalar_groups and self._stored_availability is None and len(indices):
+        if self._scalar_groups and self._source.availability is None and len(indices):
             if self._scalar_index_revision != self._data_requirements_revision:
                 self._scalar_index = _scalar_group_index(
                     self, availability_requirement_keys(self._sampling_requirements)
@@ -605,14 +628,14 @@ class LmdbDataReader:
         return _availability_groups(
             indices,
             self._sampling_requirements,
-            self._stored_availability,
+            self._source.availability,
             None if self._keys_are_identity else self._retained_keys,
         )
 
     @property
     def data_requirements(self) -> list[DataRequirementItem]:
         """Registered data requirements in insertion order."""
-        return list(self._data_requirements.values())
+        return list(self._decode_config.data_requirements.values())
 
     @property
     def data_requirements_revision(self) -> int:
@@ -650,28 +673,23 @@ class LmdbDataReader:
         their state between training batches.
         """
         self._decode_config.frame_transform = transform
-        self._per_atom_strides = None
+        self._inferred_strides.clear()
         self._test_views = None
 
     def test_data(self) -> "LmdbTestData":
         """Build a fixed validation view of the same input and label contract."""
         # Validation reads original LMDB keys, including for the label index
         # and the periodicity probe. Reader groups hold dense dataset indices.
-        snapshot = LmdbTestData(
-            self.lmdb_path,
-            type_map=list(self.type_map),
-            shuffle_test=False,
-            _retained_groups={
-                nloc: self._retained_keys[indices]
-                for nloc, indices in self._nloc_groups.items()
-            },
+        return LmdbTestData(
+            LmdbSelection(
+                self._source,
+                self._decode_config.for_validation(),
+                {
+                    nloc: self._retained_keys[indices]
+                    for nloc, indices in self._nloc_groups.items()
+                },
+            )
         )
-        snapshot.add_data_requirement(self.data_requirements)
-        snapshot._decode_config.select_fields = self._decode_config.select_fields
-        transform = self._decode_config.frame_transform
-        if isinstance(transform, SampledFrameTransform):
-            snapshot._decode_config.frame_transform = transform
-        return snapshot
 
     @property
     def data_systems(self) -> list[LmdbTestDataNlocView]:
@@ -679,9 +697,8 @@ class LmdbDataReader:
         if self._test_views is None:
             snapshot = self.test_data()
             self._test_views = [
-                LmdbTestDataNlocView(snapshot, nloc, indices)
-                for nloc, group in snapshot.nloc_groups.items()
-                for indices in snapshot.availability_groups(group)
+                LmdbTestDataNlocView(snapshot, nloc)
+                for nloc in sorted(snapshot.nloc_groups)
             ]
         return self._test_views
 
@@ -750,11 +767,26 @@ class LmdbDataReader:
 
     def get_type_map(self) -> list[str]:
         """Name the element rows in the decoded geometry."""
-        return self._type_map or self._lmdb_type_map or []
+        return self._decode_config.type_map or []
 
     def get_ntypes(self) -> int:
         """Return the decoded type count, including unobserved elements."""
-        return self._ntypes or len(self.get_type_map())
+        return self._decode_config.ntypes
+
+    def has_eligible_frame(self) -> bool:
+        """Scan retained keys outside the current rank's shuffled subsample."""
+        margin = self._decode_config.pair_margin
+        if margin is None:
+            return bool(len(self))
+        config = self._decode_config.for_validation([margin])
+        config.frame_transform = None
+        transaction = self._transaction()
+        for index in self._retained_keys:
+            raw = self._source.read_frame(transaction, int(index))
+            frame = decode_lmdb_frame(raw, int(index), config, copy_arrays=False)
+            if np.any(pair_margin_frame_mask(frame, True)):
+                return True
+        return False
 
     def iter_neighbor_sets(
         self, max_frames: int = 2000

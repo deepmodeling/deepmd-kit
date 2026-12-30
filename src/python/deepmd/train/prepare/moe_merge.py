@@ -7,7 +7,15 @@ individual weight increments. Other elements use only the shared weights.
 
 import logging
 
-import torch
+from deepmd.dpmodel.serialization import (
+    staged_model_path,
+)
+from deepmd.execution.runtime import (
+    torch,
+)
+from deepmd.train.progress.storage import (
+    check_checkpoint_output,
+)
 
 log = logging.getLogger(__name__)
 
@@ -29,9 +37,8 @@ def moe_merge(
     output
         Path of the merged checkpoint.
     elements
-        Elements that keep weights of their own in the merged model, or
-        ``["all"]`` for every element with them; None or empty merges into the
-        plain model.
+        Elements retaining individual weight increments. Use ``["all"]`` to
+        keep every available increment. None or an empty list keeps none.
     charge_spin
         Frame charge and spin multiplicity; None takes the model default.
     head
@@ -81,6 +88,7 @@ def moe_merge(
         raise ValueError(
             f"Expected a .pt checkpoint for expert merging, got {source!r}."
         )
+    check_checkpoint_output(source, output)
     selected = select_checkpoint_head(load_model_state(source), head, require_head=True)
     if selected.head is None and head is not None:
         raise ValueError(
@@ -92,8 +100,7 @@ def moe_merge(
     elements = list(elements or [])
     if ALL_ELEMENTS in elements and len(elements) > 1:
         raise ValueError(
-            f"`{ALL_ELEMENTS}` names every element with weights of its own and "
-            f"stands alone; got {elements}"
+            f"Use '--elements {ALL_ELEMENTS}' alone or list individual elements."
         )
     scenario = ExpertScenario(
         charge_spin=charge_spin,
@@ -108,6 +115,11 @@ def moe_merge(
     record["model"] = merged.serialize()
     record["model_def_script"] = params
     result = deserialize_export_model(record)
-    torch.save({"model": ModelState(result, model_params=params).state_dict()}, output)
-    kept = "no element" if not elements else " ".join(elements)
-    log.info("Saved the merged model to %s (weights of their own: %s)", output, kept)
+    state = ModelState(result, model_params=params).state_dict()
+    with staged_model_path(output) as staged:
+        torch.save({"model": state}, staged)
+    log.info(
+        "Saved merged model to %s. Elements retaining individual weight increments: %s.",
+        output,
+        " ".join(elements) or "none",
+    )

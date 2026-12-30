@@ -8,6 +8,7 @@ from deepmd.dpmodel.fitting import (
     DipoleFitting,
     InvarFitting,
     PolarFitting,
+    PropertyFittingNet,
 )
 
 from ....cases.seed import (
@@ -55,13 +56,7 @@ def test_middle_output(
     plain = fitting(descriptor, atype, **inputs)
     assert "middle_output" not in plain
     assert "middle_output" not in fitting.output_def().keys()
-    fitting.set_return_middle_output(True)
-    definition = fitting.output_def()["middle_output"]
-    assert definition.shape == [6]
-    assert not definition.reducible
-    assert not definition.r_differentiable
-    assert not definition.c_differentiable
-    result = fitting(descriptor, atype, **inputs)
+    result = fitting(descriptor, atype, return_middle_output=True, **inputs)
     assert result[key].shape == (*atype.shape, *shape)
     np.testing.assert_array_equal(result[key], plain[key])
     hidden = result["middle_output"]
@@ -71,14 +66,22 @@ def test_middle_output(
         mask = atype == species
         np.testing.assert_allclose(hidden[mask], net.call_until_last(columns)[mask])
 
-    fitting.set_return_middle_output(False)
-    once = fitting.call(descriptor, atype, return_middle_output=True, **inputs)
-    np.testing.assert_array_equal(once["middle_output"], hidden)
     assert "middle_output" not in fitting(descriptor, atype, **inputs)
     assert "middle_output" not in fitting.output_def().keys()
 
 
-def test_hidden_layer_required() -> None:
-    fitting = InvarFitting("energy", 2, 4, 1, neuron=[], seed=GLOBAL_SEED)
-    with pytest.raises(ValueError, match="at least one hidden layer"):
-        fitting.set_return_middle_output(True)
+def test_linear_features_and_property_name() -> None:
+    """A physical property may use the feature name in a prediction alone."""
+    descriptor = np.arange(8.0).reshape(1, 2, 4)
+    types = np.array([[0, 1]])
+    fitting = PropertyFittingNet(2, 4, neuron=[], seed=GLOBAL_SEED)
+    result = fitting(descriptor, types, return_middle_output=True)
+    np.testing.assert_array_equal(result["middle_output"], descriptor)
+    named = PropertyFittingNet.deserialize(
+        {**fitting.serialize(), "var_name": "middle_output"}
+    )
+    np.testing.assert_array_equal(
+        named(descriptor, types)["middle_output"], result["property"]
+    )
+    with pytest.raises(ValueError, match="middle_output"):
+        named(descriptor, types, return_middle_output=True)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <gtest/gtest.h>
 
-#include <utility>
+#include <vector>
 
 #include "common.h"
 #ifdef BUILD_PYTORCH
@@ -17,20 +17,9 @@ TEST(PairExcludeTable, empty_exclude_is_identity_table) {
 }
 
 TEST(PairExcludeTable, symmetric_and_correct_for_one_pair) {
-  // ntypes=2, exclude the (0,1) pair. Table is flat (ntypes+1)^2 = 9.
-  const int ntypes = 2;
-  const int n1 = ntypes + 1;
-  const auto table =
-      deepmd::buildPairExcludeTable(ntypes, {std::make_pair(0, 1)});
-  ASSERT_EQ(table.size(), static_cast<size_t>(n1) * n1);
-  // Excluded (both directions): center 0 <-> neighbour 1.
-  EXPECT_EQ(table[0 * n1 + 1], 0);  // center type 0, neighbour type 1
-  EXPECT_EQ(table[1 * n1 + 0], 0);  // center type 1, neighbour type 0
-  // Kept: same-type and virtual-type (ntypes) rows/cols.
-  EXPECT_EQ(table[0 * n1 + 0], 1);
-  EXPECT_EQ(table[1 * n1 + 1], 1);
-  EXPECT_EQ(table[0 * n1 + 2], 1);  // virtual (empty) neighbour type
-  EXPECT_EQ(table[2 * n1 + 1], 1);
+  // The last row and column represent virtual atoms.
+  const auto table = deepmd::buildPairExcludeTable(2, {{0, 1}});
+  EXPECT_EQ(table, (std::vector<int>{1, 0, 1, 0, 1, 1, 1, 1, 1}));
 }
 
 #ifdef BUILD_PYTORCH

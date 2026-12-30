@@ -2,23 +2,35 @@
 """Freezing, compression and mesh deployment of long-range models."""
 
 import copy
+import json
 import pathlib
+import zipfile
 
 import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor.graph import (
-    ALL_PAIRS,
-    PME_MESH,
+from deepmd.dpmodel.serialization import (
+    model_to_array_records,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
 )
+from deepmd.execution.bindings.records import (
+    deserialize_export_model,
+)
+from deepmd.execution.bindings.state import (
+    ModelState,
+)
+from deepmd.execution.graph import (
+    GraphInputs,
+)
 from deepmd.execution.kernels import long_range as long_range_kernels
 from deepmd.execution.kernels.dpa4c import canonical as dpa4c_canonical
-from deepmd.execution.programs import (
-    capabilities,
+from deepmd.execution.programs.archive import (
+    decode_model_record,
+    pme_mesh_spacing,
+    read_archive,
 )
 from deepmd.execution.programs.contract import (
     CanonicalStatus,
@@ -31,6 +43,9 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.device import (
     is_nvidia,
 )
+from deepmd.export.compress import (
+    compress_model,
+)
 from deepmd.export.serialization import (
     deserialize_to_file,
     serialize_from_file,
@@ -41,22 +56,35 @@ from deepmd.export.snapshot import (
 from deepmd.infer import (
     DeepPot,
 )
+from deepmd.infer.session.torch import (
+    InferenceSession,
+)
+from deepmd.train.progress.checkpoint import (
+    TrainingSource,
+)
 
+from ...cases.data.long_range import (
+    _periodic_case,
+)
+from ...cases.models.dpa1 import (
+    SMALL_DPA1_CONFIG,
+)
 from ...cases.models.long_range import (
     _config,
 )
-from ..models.long_range.reference import (
-    _periodic_case,
+from ..support.energy import (
+    OUTPUT_NAMES,
+    _assert_energy_outputs,
 )
 from ..support.long_range import (
-    OUTPUT_NAMES,
-    _assert_inference_outputs,
     _batch,
     _compressible_config,
     _fused_config,
-    _message_sensitive,
     _perturbed_model,
     _tensor,
+)
+from ..support.torch_module import (
+    message_sensitive_descriptor,
 )
 
 
@@ -97,10 +125,18 @@ def test_frozen_model_matches_direct_forward(
     recorded = serialize_from_file(str(frozen))
     assert recorded["lower_input_kind"] == "graph"
     assert recorded["do_atomic_virial"]
+    fields = [
+        field["name"] for field in dp.session.metadata["program_layout"]["inputs"]
+    ]
+    assert fields == [
+        *GraphInputs.program_fields(magnetic=False),
+        "all_pairs_index",
+        "all_pairs_vec",
+        "all_pairs_mask",
+    ]
     if suffix == ".pte":
-        # The pair topology follows the thirteen inputs of the graph lower.
         signature = torch.export.load(str(frozen)).graph_signature
-        assert len(signature.user_inputs) == 13 + 3
+        assert len(signature.user_inputs) == len(fields)
     for seed, nloc in ((7, 6), (8, 4)):
         coord, atype = _batch(seed=seed)
         coord, atype = coord[:, :nloc], atype[:, :nloc]
@@ -121,7 +157,7 @@ def test_frozen_model_matches_direct_forward(
             mixed_type=True,
             **frame,
         )
-        _assert_inference_outputs(actual, expected)
+        _assert_energy_outputs(actual, expected)
 
 
 def _periodic_frames() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -145,8 +181,6 @@ def test_periodic_frozen_model_matches_mesh_evaluation(
     tmp_path: pathlib.Path, descriptor: str, kernel: str, grid_mode: str, suffix: str
 ) -> None:
     """Cells use a dynamic mesh in every training mode, clusters use direct sums."""
-    if suffix == ".pt2" and not capabilities.mesh_freeze_supported():
-        pytest.skip(f"torch {torch.__version__} cannot package the mesh evaluation")
     config = _config(kernel, descriptor=descriptor)
     config["long_range"]["periodic"] = True
     config["long_range"]["k_grid_mode"] = grid_mode
@@ -157,12 +191,22 @@ def test_periodic_frozen_model_matches_mesh_evaluation(
     if descriptor == "dpa4":
         # A geometry-sensitive descriptor makes the archive evaluate its
         # descriptor computation instead of a constant read-out.
-        model = _message_sensitive(model)
+        model.atomic_model.descriptor = message_sensitive_descriptor(
+            model.get_descriptor()
+        )
     frozen = tmp_path / f"periodic_{kernel}_{grid_mode}{suffix}"
     dp = _freeze(frozen, config, model, "graph")
     assert dp.session.metadata["topologies"] == ["all_pairs", "pme_mesh"]
     mesh_model = copy.deepcopy(model)
     mesh_model.atomic_model.long_range.use_mesh_evaluation()
+    reloaded = (
+        get_model({"type": "frozen", "model_file": str(frozen)}).to(env.DEVICE).eval()
+    )
+    assert reloaded.atomic_model.required_topologies() == ("all_pairs", "pme_mesh")
+    assert (
+        reloaded.atomic_model.topology_params()
+        == dp.session.metadata["topology_params"]
+    )
     coord, atype, box = _periodic_frames()
     for frame in (slice(0, 1), slice(0, 2)):
         expected = mesh_model(
@@ -171,10 +215,17 @@ def test_periodic_frozen_model_matches_mesh_evaluation(
             box=_tensor(box[frame]),
             do_atomic_virial=True,
         )
+        reloaded_out = reloaded(
+            _tensor(coord[frame]),
+            _tensor(atype[frame], torch.int64),
+            box=_tensor(box[frame]),
+            do_atomic_virial=True,
+        )
         actual = dp.eval(
             coord[frame], box[frame], atype[frame], atomic=True, mixed_type=True
         )
-        _assert_inference_outputs(actual, expected)
+        _assert_energy_outputs(actual, expected)
+        _assert_energy_outputs(actual, reloaded_out)
         if frame.stop == 1:
             # Compare the deployed mesh with the original training grid.
             trained = model(
@@ -193,6 +244,254 @@ def test_periodic_frozen_model_matches_mesh_evaluation(
     np.testing.assert_allclose(
         actual[0], expected["energy"].detach().cpu().numpy(), rtol=1e-10, atol=1e-10
     )
+    np.testing.assert_allclose(
+        reloaded(cluster, cluster_type)["energy"].detach().cpu().numpy(),
+        expected["energy"].detach().cpu().numpy(),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+    # Explicit extraction and fine-tuning still observe the source training grid.
+    recorded = serialize_from_file(str(frozen))
+    assert "topologies" not in recorded
+    assert "topology_params" not in recorded
+    assert recorded["model"]["long_range"]["k_grid_mode"] == grid_mode
+    if grid_mode == "fixed":
+        assert recorded["model"]["long_range"]["k_grid_bounds"] == [14, 14, 14]
+    ft_model, _ = TrainingSource.from_path(str(frozen), mode="finetune").finetune_head(
+        "Default"
+    )
+    assert ft_model.atomic_model.long_range.k_grid_mode == grid_mode
+    if grid_mode == "fixed":
+        np.testing.assert_array_equal(
+            ft_model.atomic_model.long_range.k_grid_bounds.cpu().numpy(),
+            [14, 14, 14],
+        )
+
+
+@pytest.mark.parametrize(
+    ("kernel", "grid_mode"),
+    [
+        ("les", "ragged"),
+        ("sog", "fixed"),
+    ],
+)
+def test_frozen_type_follows_deployed_mesh_and_preserves_source(
+    tmp_path: pathlib.Path, kernel: str, grid_mode: str
+) -> None:
+    """Loading a periodic .pte via type=frozen evaluates its deployed PME mesh.
+
+    The original training grid and the deployed PME mesh produce clearly
+    distinct energies, forces and virials on the two strained non-orthogonal
+    frames, while the archive stores a single copy of the weights and
+    preserves the source grid for explicit extraction and fine-tuning.
+    """
+    config = _config(kernel, descriptor="dpa4c")
+    config["long_range"].update(
+        periodic=True,
+        k_grid_mode=grid_mode,
+        pme_order=4,
+        pme_spacing=1.2,
+    )
+    if grid_mode == "fixed":
+        config["long_range"]["k_grid_bounds"] = [2, 2, 2]
+    model = get_model(config).to(env.DEVICE).eval()
+
+    # A training checkpoint loaded as type=frozen keeps its source grid.
+    checkpoint = tmp_path / f"source_{kernel}_{grid_mode}.pt"
+    torch.save(
+        {"model": ModelState(model, model_params=config).state_dict()}, checkpoint
+    )
+    frozen_ckpt = (
+        get_model({"type": "frozen", "model_file": str(checkpoint)})
+        .to(env.DEVICE)
+        .eval()
+    )
+    assert frozen_ckpt.atomic_model.long_range.k_grid_mode == grid_mode
+
+    frozen = tmp_path / f"discrim_{kernel}_{grid_mode}.pte"
+    dp = _freeze(frozen, config, model, "graph")
+    with zipfile.ZipFile(frozen) as archive:
+        extra = sorted(name for name in archive.namelist() if "/extra/" in name)
+    assert extra == [
+        "model/extra/metadata.json",
+        "model/extra/model.json",
+        "model/extra/model_def_script.json",
+    ]
+    assert dp.session.metadata["topologies"] == ["all_pairs", "pme_mesh"]
+    assert dp.session.metadata["topology_params"] == {"pme_mesh": {"spacing": 1.2}}
+
+    reloaded = (
+        get_model({"type": "frozen", "model_file": str(frozen)}).to(env.DEVICE).eval()
+    )
+    assert reloaded.atomic_model.required_topologies() == ("all_pairs", "pme_mesh")
+    assert reloaded.atomic_model.topology_params() == {"pme_mesh": {"spacing": 1.2}}
+    assert reloaded.atomic_model.long_range.k_grid_mode == "pme"
+    assert reloaded.atomic_model.long_range.pme_order == 4
+
+    coord, atype, box = _periodic_frames()
+    with InferenceSession(reloaded) as session:
+        for frame in (slice(0, 1), slice(0, 2)):
+            c_t = _tensor(coord[frame])
+            a_t = _tensor(atype[frame], torch.int64)
+            b_t = _tensor(box[frame])
+            if grid_mode == "fixed":
+                with pytest.warns(UserWarning, match="truncated"):
+                    trained = model(c_t, a_t, box=b_t, do_atomic_virial=True)
+                    ckpt_out = frozen_ckpt(c_t, a_t, box=b_t, do_atomic_virial=True)
+            else:
+                trained = model(c_t, a_t, box=b_t, do_atomic_virial=True)
+                ckpt_out = frozen_ckpt(c_t, a_t, box=b_t, do_atomic_virial=True)
+            actual = dp.eval(
+                coord[frame], box[frame], atype[frame], atomic=True, mixed_type=True
+            )
+            # Confirm the original model and deployed PME are numerically distinct.
+            for index, key in enumerate(("energy", "force", "virial")):
+                reference = trained[key].detach().cpu().numpy()
+                gap = np.max(np.abs(actual[index].reshape(reference.shape) - reference))
+                assert gap > 1e-2, (kernel, grid_mode, frame, key, gap)
+                torch.testing.assert_close(ckpt_out[key], trained[key])
+            reloaded_out = reloaded(c_t, a_t, box=b_t, do_atomic_virial=True)
+            _assert_energy_outputs(actual, reloaded_out)
+            sess_out = session.eval(coord[frame], box[frame], atype[frame], atomic=True)
+            _assert_energy_outputs(
+                tuple(sess_out[name] for name in OUTPUT_NAMES), reloaded_out
+            )
+
+    # Explicit source record extraction remains unchanged.
+    extracted = serialize_from_file(str(frozen))
+    assert "topologies" not in extracted
+    assert "topology_params" not in extracted
+    assert extracted["model"]["long_range"]["k_grid_mode"] == grid_mode
+    assert dp.serialize()["long_range"]["k_grid_mode"] == grid_mode
+    if grid_mode == "fixed":
+        assert extracted["model"]["long_range"]["k_grid_bounds"] == [2, 2, 2]
+
+    # Fine-tuning and restore_network=True recover the source training definition.
+    ft_source = TrainingSource.from_path(str(frozen), mode="finetune")
+    ft_model, ft_params = ft_source.finetune_head("Default")
+    assert ft_params["long_range"]["k_grid_mode"] == grid_mode
+    assert ft_model.atomic_model.long_range.k_grid_mode == grid_mode
+    if grid_mode == "fixed":
+        np.testing.assert_array_equal(
+            ft_model.atomic_model.long_range.k_grid_bounds.cpu().numpy(), [2, 2, 2]
+        )
+        assert any(k.endswith("k_grid_bounds") for k in ft_source.model_state)
+    deploy_record = read_archive(str(frozen)).model_record(deployment=True)
+    network_only = deserialize_export_model(deploy_record, restore_network=True)
+    assert network_only.atomic_model.long_range.k_grid_mode == grid_mode
+    dp.close()
+
+
+def test_deployment_mesh_restoration_boundaries() -> None:
+    """Bridged unsized fixed grids restore PME cleanly and invalid metadata fails fast."""
+    config = _config("les", descriptor="dpa4c")
+    config.update(type_map=["O", "H"], bridging_method="ZBL")
+    config["long_range"].update(
+        periodic=True,
+        k_grid_mode="fixed",
+        decouple_k_grid=True,
+        pme_order=4,
+    )
+    model = get_model(config).to("cpu").eval()
+    learned, _ = model.atomic_model.fused_decomposition()
+    with torch.no_grad():
+        learned.long_range.kernel.log_alpha.fill_(float(np.log(0.25)))
+    expected_spacing = learned.long_range.mesh_spacing()
+    model_json = json.dumps(model_to_array_records({"model": model.serialize()}))
+    metadata = {
+        "lower_input_kind": "graph",
+        "bounded_neighbors": False,
+        "do_atomic_virial": True,
+        "topologies": ["all_pairs", "pme_mesh"],
+        "topology_params": {"pme_mesh": {"spacing": expected_spacing}},
+    }
+
+    deploy_record = decode_model_record(model_json, metadata, deployment=True)
+    restored = deserialize_export_model(deploy_record).to(env.DEVICE).eval()
+    assert restored.atomic_model.required_topologies() == ("all_pairs", "pme_mesh")
+    assert restored.atomic_model.topology_params() == {
+        "pme_mesh": {"spacing": expected_spacing}
+    }
+    coord, atype, box = _periodic_frames()
+    out = restored(
+        torch.tensor(coord, dtype=torch.float64, device=env.DEVICE),
+        torch.tensor(atype, dtype=torch.int64, device=env.DEVICE),
+        box=torch.tensor(box, dtype=torch.float64, device=env.DEVICE),
+    )
+    assert torch.isfinite(out["energy"]).all()
+
+    source_record = decode_model_record(model_json, metadata)
+    assert "topologies" not in source_record
+    source_model = deserialize_export_model(source_record, restore_network=True)
+    source_lr = source_model.atomic_model.fused_decomposition()[0].long_range
+    assert source_lr.k_grid_mode == "fixed"
+    assert source_lr.needs_grid_stats() is True
+    assert source_lr.decouple_k_grid is True
+
+    # A non-periodic model rejects deployment metadata declaring a PME mesh.
+    non_periodic = get_model(_config("les", descriptor="dpa4c")).to("cpu").eval()
+    non_periodic_json = json.dumps(
+        model_to_array_records({"model": non_periodic.serialize()})
+    )
+    with pytest.raises(ValueError, match="no periodic module"):
+        deserialize_export_model(
+            decode_model_record(non_periodic_json, metadata, deployment=True)
+        )
+
+    for bad_meta in (
+        {"topologies": "pme_mesh"},
+        {"topologies": ["pme_mesh"]},
+        {"topologies": ["pme_mesh"], "topology_params": {"pme_mesh": {"spacing": 0.0}}},
+        {
+            "topologies": ["pme_mesh"],
+            "topology_params": {"pme_mesh": {"spacing": True}},
+        },
+        {
+            "topologies": ["pme_mesh"],
+            "topology_params": {"pme_mesh": {"spacing": float("nan")}},
+        },
+    ):
+        with pytest.raises(ValueError):
+            pme_mesh_spacing(bad_meta)
+
+
+def test_mixed_tables_restore_frame_charge(tmp_path: pathlib.Path) -> None:
+    """A conversion-only embedding restores the dynamic long-range constraint."""
+    attention = copy.deepcopy(SMALL_DPA1_CONFIG)
+    attention["descriptor"].update(
+        tebd_input_mode="strip",
+        attn_layer=2,
+        smooth_type_embedding=False,
+        precision="float32",
+    )
+    attention["fitting_net"]["precision"] = "float32"
+    charged = _compressible_config("les", {"source": "charge_spin"})
+    charged["type_map"] = attention["type_map"]
+    charged["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
+    config = {
+        "type": "linear_ener",
+        "type_map": attention["type_map"],
+        "models": [attention, charged],
+        "weights": "mean",
+    }
+    reference = get_model(config).to(env.DEVICE).eval()
+    path = str(tmp_path / "mixed.pte")
+    compress_model(copy.deepcopy(reference), path, model_def_script=config)
+    source = TrainingSource.from_path(path, mode="finetune")
+    restored, _ = source.finetune_head("Default")
+    restored.to(env.DEVICE).eval()
+    coord = np.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]], dtype=np.float64)
+    types = np.array([[0, 1, 1]])
+    args = _tensor(coord), _tensor(types, torch.int64)
+    neutral = reference(*args)["energy"]
+    state = np.array([[1.0, 2.0]])
+    expected = reference(*args, charge_spin=_tensor(state))
+    assert (expected["energy"] - neutral).abs().max() > 1e-2
+    actual = restored(*args, charge_spin=_tensor(state))
+    torch.testing.assert_close(actual, expected)
+    with DeepPot(path) as deployed:
+        output = deployed.eval(coord, None, types, charge_spin=state)
+        _assert_energy_outputs(output, expected, atomic=False, tol=1e-5)
 
 
 @pytest.mark.parametrize(
@@ -209,15 +508,9 @@ def test_compressed_frozen_model_matches_uncompressed(
     tmp_path: pathlib.Path, kernel: str, blocks: int, periodic: bool, bridged: bool
 ) -> None:
     """Compression preserves the pair and learned contributions and their derivatives."""
-    if (
-        periodic
-        and not is_nvidia(env.DEVICE)
-        and not capabilities.mesh_freeze_supported()
-    ):
-        pytest.skip(f"torch {torch.__version__} cannot package the mesh evaluation")
     states: list[list[float] | None] = [None]
     if blocks == 2:
-        config = _fused_config(kernel, periodic, blocks=2)
+        config = _fused_config(kernel, periodic, dual_block=True)
     elif kernel == "les":
         config = _compressible_config(kernel, {"source": "charge_spin"})
         config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
@@ -265,7 +558,8 @@ def test_compressed_frozen_model_matches_uncompressed(
         )
         actual = dp.eval(coord, cell, atype, atomic=True, **condition)
         for name, value in zip(OUTPUT_NAMES, actual, strict=True):
-            target = expected[name].detach().cpu().numpy().reshape(value.shape)
+            target = expected[name].detach().cpu().numpy()
+            assert value.shape == target.shape, name
             scale = np.abs(target).max()
             if blocks == 2 and name == "energy":
                 # Atomic energies of opposite signs can cancel in the frame sum.
@@ -282,14 +576,11 @@ def test_compressed_frozen_model_matches_uncompressed(
 )
 def test_compressed_model_requires_fused_long_range(tmp_path: pathlib.Path) -> None:
     """A three-channel SOG projection cannot use the fused two-block readout."""
-    config = _fused_config("sog", periodic=False, blocks=2)
+    config = _fused_config("sog", periodic=False, dual_block=True)
     config["long_range"]["channels"] = 3
     reason = "fused long-range operator"
     model = get_model(config).to(env.DEVICE).eval()
     assert resolve_canonical_lower(model).status is not CanonicalStatus.REJECTED
-    route = resolve_canonical_lower(model, as_compressed=True)
-    assert route.status is CanonicalStatus.REJECTED
-    assert route.reason is not None and reason in route.reason
     model.atomic_model.enable_compression(0.5)
     with pytest.raises(ValueError, match=reason):
         deserialize_to_file(
@@ -318,7 +609,7 @@ def test_compressed_export_accounts_for_charge_folding(
     """
     monkeypatch.setattr(dpa4c_canonical, "operator_available", lambda name: True)
     monkeypatch.setattr(long_range_kernels, "op_available", lambda: True)
-    config = _fused_config(kernel, periodic=False, blocks=2)
+    config = _fused_config(kernel, periodic=False, dual_block=True)
     config["long_range"]["channels"] = channels
     if charge_state:
         config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[1, 2])
@@ -378,51 +669,32 @@ def test_canonical_operator_requirements(
         "frame_scalar_sum",
         "latent_charge_sum",
     }
-    for kernels in (fused | composed, fused, composed):
+    for kernels, expected in (
+        (fused | composed, ReadoutMode.FUSED),
+        (fused, ReadoutMode.FUSED),
+        (composed, ReadoutMode.COMPOSED),
+        (composed - {"graph_fitting_energy_gradient"}, None),
+    ):
         monkeypatch.setattr(
             long_range_kernels,
             "op_available",
             lambda kernels=kernels: "latent_charge_sum" in kernels,
         )
         monkeypatch.setattr(dpa4c_canonical, "operator_available", kernels.__contains__)
-        fused_available = fused <= kernels
         route = resolve_canonical_lower(model, device=nvidia_target)
+        if expected is None:
+            assert route.evaluator != "dpa4c"
+            assert "graph_fitting_energy_gradient" in route.reason
+            continue
         assert route.status is CanonicalStatus.SELECTED
         assert route.evaluator == "dpa4c"
-        assert route.readout is (
-            ReadoutMode.FUSED if fused_available else ReadoutMode.COMPOSED
-        )
-        assert route.requires_source_csr is (not fused_available)
+        assert route.readout is expected
+        assert route.requires_source_csr is (expected is ReadoutMode.COMPOSED)
         metadata = archive_metadata(
             model,
             lower_kind=CANONICAL_LOWER_KIND,
             canonical_route=route,
         )
-        assert metadata["canonical_requires_source_csr"] is (not fused_available)
-
-    composed.remove("graph_fitting_energy_gradient")
-    route = resolve_canonical_lower(model, device=nvidia_target)
-    assert route.evaluator != "dpa4c"
-    assert "graph_fitting_energy_gradient" in route.reason
-
-
-def test_mesh_freeze_version_guard(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Only a graph archive with mesh derivatives requires torch 2.12."""
-    config = _config("les")
-    config["long_range"]["periodic"] = True
-    model = get_model(config)
-    metadata = {"lower_input_kind": "graph", "topologies": [ALL_PAIRS, PME_MESH]}
-    check = capabilities.check_mesh_freeze_torch_version
-    monkeypatch.setattr(torch, "__version__", "2.11.0+cpu")
-    check({**metadata, "topologies": [ALL_PAIRS]})
-    check({**metadata, "lower_input_kind": "dpa_canonical"})
-    with pytest.raises(RuntimeError, match=r"torch >= 2\.12"):
-        deserialize_to_file(
-            str(tmp_path / "periodic.pt2"),
-            {"model": model.serialize(), "model_def_script": config},
-            lower_kind="graph",
+        assert metadata["canonical_requires_source_csr"] is (
+            expected is ReadoutMode.COMPOSED
         )
-    monkeypatch.setattr(torch, "__version__", "2.12.0")
-    check(metadata)

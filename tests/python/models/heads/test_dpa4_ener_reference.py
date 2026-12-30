@@ -9,25 +9,22 @@ from deepmd.dpmodel.fitting.dpa4_ener import (
     SeZMEnergyFittingNet,
 )
 
+from ....cases.models.fitting import (
+    DIM_DESCRPT,
+    fitting_inputs,
+)
 
-def make_fitting(**overrides) -> SeZMEnergyFittingNet:
+
+def make_fitting(**overrides: object) -> SeZMEnergyFittingNet:
     kwargs = {
         "ntypes": 2,
-        "dim_descrpt": 12,
+        "dim_descrpt": DIM_DESCRPT,
         "neuron": [16],
         "precision": "float64",
         "seed": 7,
     }
     kwargs.update(overrides)
     return SeZMEnergyFittingNet(**kwargs)
-
-
-def make_inputs(nf=2, nloc=5, dim=12, ntypes=2, seed=0):
-    rng = np.random.default_rng(seed)
-    descriptor = rng.normal(size=(nf, nloc, dim))
-    atype = rng.integers(0, ntypes, size=(nf, nloc))
-    atype[0, 0], atype[0, 1] = 0, 1
-    return descriptor, atype
 
 
 class TestGuards:
@@ -39,20 +36,16 @@ class TestGuards:
         with pytest.raises(ValueError, match="neuron"):
             make_fitting(neuron=[-1])
 
-    @pytest.mark.parametrize(
-        "key",
-        [
-            (0, 0),  # wrong length (ndim=1)
-            (-1,),  # negative type index
-            (2,),  # type index >= ntypes
-            5,  # int index out of bounds
-        ],
-    )  # invalid network-collection keys
-    def test_network_collection_invalid_key(self, key) -> None:
-        fitting = make_fitting()
-        # __getitem__ raises KeyError per the lookup-method convention
-        with pytest.raises(KeyError):
-            fitting.nets[key]
+    def test_network_collection_invalid_key(self) -> None:
+        nets = make_fitting(mixed_types=False).nets
+        assert nets[(0,)] is nets[0]
+        with pytest.raises(KeyError, match="length"):
+            nets[(0, 0)]
+        for key in ((-1,), (2,)):
+            with pytest.raises(KeyError, match="type indices"):
+                nets[key]
+        with pytest.raises(KeyError, match="maps to index"):
+            nets[5]
 
 
 def test_auto_neuron() -> None:
@@ -99,7 +92,7 @@ class TestRoundtrip:
     def test_case_embedding_roundtrip(self, film: bool) -> None:
         fitting = make_fitting(dim_case_embd=2, case_film_embd=film)
         fitting.set_case_embd(1)
-        descriptor, atype = make_inputs()
+        descriptor, atype = fitting_inputs()
         if film:
             # The projectors start at zero, where the modulation is the
             # identity; random projectors make the round trip carry them.
@@ -125,7 +118,7 @@ class TestRoundtrip:
             random = np.random.default_rng(17)
             for weight in fitting.nets[()].case_film.projectors:
                 weight[:] = random.normal(size=weight.shape)
-        descriptor, atype = make_inputs()
+        descriptor, atype = fitting_inputs()
         expected = fitting(descriptor, atype)["energy"]
         fitting.fold_case_embedding()
         assert fitting.dim_case_embd == 0
@@ -163,7 +156,7 @@ class TestRoundtrip:
         assert fit2.resnet_dt is resnet_dt
         assert all(net.bias_out is bias_out for net in fit2.nets.networks)
         assert set(fit2.serialize()) == set(data)
-        descriptor, atype = make_inputs()
+        descriptor, atype = fitting_inputs()
         out1 = fit.call(descriptor, atype)["energy"]
         out2 = fit2.call(descriptor, atype)["energy"]
         assert out1.shape == (2, 5, 1)
@@ -187,25 +180,34 @@ class TestRoundtrip:
 
 
 class TestForward:
+    def test_call_graph_matches_dense(self) -> None:
+        """The flat GLU readout preserves atom order to float64 precision."""
+        fitting = make_fitting(neuron=[24, 24])
+        descriptor, atype = fitting_inputs()
+        dense = fitting(descriptor, atype)["energy"]
+        rows = descriptor.reshape(-1, DIM_DESCRPT)
+        flat = fitting.call_graph(rows, atype.ravel())["energy"]
+        np.testing.assert_allclose(flat, dense.reshape(-1, 1), rtol=1e-12, atol=1e-14)
+
     def test_bias_atom_e_added(self) -> None:
         fit = make_fitting()
         bias = np.array([[1.5], [-2.5]])
         fit["bias_atom_e"] = bias
-        descriptor, atype = make_inputs()
+        descriptor, atype = fitting_inputs()
         out0 = make_fitting().call(descriptor, atype)["energy"]
         out1 = fit.call(descriptor, atype)["energy"]
         np.testing.assert_allclose(out1 - out0, bias[atype], rtol=1e-12, atol=1e-14)
 
     def test_exclude_types_zeroed(self) -> None:
         fit = make_fitting(exclude_types=[0])
-        descriptor, atype = make_inputs()
+        descriptor, atype = fitting_inputs()
         out = fit.call(descriptor, atype)["energy"]
         assert np.all(out[atype == 0] == 0.0)
         assert np.all(out[atype == 1] != 0.0)
 
     def test_default_fparam_matches_explicit(self) -> None:
         fit = make_fitting(numb_fparam=2, default_fparam=[0.25, -0.75])
-        descriptor, atype = make_inputs()
+        descriptor, atype = fitting_inputs()
         out_default = fit.call(descriptor, atype)["energy"]
         fparam = np.tile(np.array([[0.25, -0.75]]), (2, 1))
         out_explicit = fit.call(descriptor, atype, fparam=fparam)["energy"]

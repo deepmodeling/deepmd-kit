@@ -2,8 +2,12 @@
 
 Use the [NVIDIA ALCHEMI Toolkit](https://github.com/NVIDIA/nvalchemi-toolkit)
 to evolve several systems together. They may have different atom counts.
-Install the toolkit and ASE in your DeePMD-kit environment on Linux or Apple
-Silicon with Python 3.11–3.14.
+Use [Python 3.13 or 3.14](../install/easy-install.md) on Linux or
+Apple Silicon. Check that wheels for the toolkit and its operators are
+available for your platform. For NVIDIA GPU simulations,
+[build DeePMD-kit with CUDA-enabled PyTorch](../install/install-from-source.md#cuda-requirements-for-pytorch)
+to include the GPU neighbor conversion operator. Then install the full
+toolkit and ASE in the same environment.
 
 ```bash
 python -m pip install 'deepmd-kit[nvalchemi]' ase
@@ -71,62 +75,16 @@ and type 1 for hydrogen.
 A stress request requires a cell in each system. A nonperiodic frame
 with a supplied cell returns zero stress. For isolated molecules loaded
 by `AtomicData.from_atoms`, omit `compute_stress=True`. Recompute
-neighbors after editing a cell or moving atoms by hand.
+neighbors after editing a cell or moving atoms by hand. On a GPU, update
+atomic numbers, charge or spin with PyTorch operations. After an external
+write, replace the corresponding tensor so the wrapper sees the change.
 
-## Integrate the batch
-
-Use the batch above. Initialize velocities independently for each system
-at 300 K. The integrator updates the batch in place. The model's hooks
-update neighbor lists before force evaluations. A 1 Å neighbor skin permits
-candidate reuse at fixed volume.
-
-```python
-from nvalchemi.dynamics import NVE, initialize_velocities
-
-temperature = batch.positions.new_full((batch.num_graphs,), 300.0)
-initialize_velocities(
-    batch.velocities, batch.atomic_masses, temperature, batch.batch_idx
-)
-with DeePMDModelWrapper("model.pt2", device=device, neighbor_skin=1.0) as model:
-    md = NVE(model, dt=0.5, hooks=model.make_neighbor_hooks())
-    md.run(batch, n_steps=2)
-    print(batch.energy.flatten().tolist())
+```{include} ../../skills/deepmd-simulation/references/nvalchemi.md
+---
+start-after: <!-- nvalchemi-dynamics -->
+end-before: <!-- /nvalchemi-dynamics -->
+---
 ```
-
-The time step is in fs. Check that the printed potential energies are
-finite and in frame order. To test conservation over a longer NVE run,
-include kinetic energy. To maintain temperature, use `NVTLangevin` with
-`temperature=temperature` in K and `friction=0.01` in fs⁻¹. For `NPT`,
-use periodic systems, enable `compute_stress` and keep `neighbor_skin=0.0`.
-Specify pressure in eV/Å³, positive for compression, and thermostat and
-barostat times in fs.
-
-## Relax each structure
-
-Rebuild the batch from the starting structures to avoid continuing from
-the dynamics run. The FIRE2 optimizer tests each system for convergence
-against a maximum force in eV/Å. A step limit alone does not establish
-convergence.
-
-```python
-from nvalchemi.dynamics import ConvergenceHook, FIRE2
-
-batch = Batch.from_data_list(samples)
-with DeePMDModelWrapper("model.pt2", device=device) as model:
-    optimizer = FIRE2(
-        model,
-        dt=0.2,
-        hooks=model.make_neighbor_hooks(),
-        convergence_hook=ConvergenceHook.from_fmax(0.05),
-    )
-    optimizer.run(batch, n_steps=2)
-    print(batch.positions[0])
-```
-
-To relax cells as well, use `LBFGSVariableCell` with periodic cells and
-stress enabled. Use `FusedStage` to let individual systems enter a
-subsequent dynamics stage as they converge. Supply the model's neighbor
-hooks to the combined workflow.
 
 ## Choose the potential and extra inputs
 
@@ -138,8 +96,11 @@ The wrapper also accepts a training checkpoint, portable `.dp` weights,
 a `.pte` program or an in-memory model. Use `head` for a
 multi-task checkpoint. With `freeze=True`, loading a checkpoint or `.dp`
 file writes `<stem>-nvalchemi_single.pt2` next to the resolved source.
-Reuse this file directly to avoid compiling again. Eligible DPA4C models
-use compression automatically. For a live model the export stays private.
+Each export from the same source replaces this file, even when the
+selected head changes. Existing wrappers keep their private copies.
+Save separate files to reuse several heads without recompiling.
+Eligible DPA4C models use compression automatically. For a live model
+the export stays private.
 
 Supply model-specific values before computing neighbors or starting MD.
 Use the widths and units from training.

@@ -13,7 +13,6 @@ import torch
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     frame_id_from_n_node,
-    node_ownership_mask,
     segment_sum,
 )
 from deepmd.execution.programs.fx import (
@@ -163,11 +162,7 @@ class CoordinateVirial:
         n = coord.shape[0]
         weighted = None
         if atomic is not None:
-            weights = coord.detach()
-            if graph.n_local is not None:
-                owned = node_ownership_mask(graph.n_node, graph.n_local, n)
-                weights = torch.where(owned[:, None], weights, 0.0)
-            weighted = center_gradient(atomic, graph.edge_vec, weights).to(
+            weighted = center_gradient(atomic, graph.edge_vec, coord.detach()).to(
                 gradient.dtype
             )
 

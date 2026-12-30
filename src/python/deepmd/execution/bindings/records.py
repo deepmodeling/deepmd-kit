@@ -18,10 +18,37 @@ from deepmd.dpmodel.serialization import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Mapping,
+    )
+
+    import numpy as np
     import torch
 
 
-def serialize_model(model: torch.nn.Module, model_def_script: dict | None) -> dict:
+def unfolded_bias(model: torch.nn.Module) -> dict[str, np.ndarray]:
+    """Save the per-type offsets subject to rounding when folding vacuum energies."""
+    from deepmd.dpmodel.array_api import (
+        to_numpy_array,
+    )
+    from deepmd.dpmodel.atomic_model.linear_atomic_model import (
+        learned_atomic_models,
+    )
+
+    return {
+        str(index): to_numpy_array(part.fitting_net.bias_atom_e).copy()
+        for index, part in enumerate(learned_atomic_models(model.atomic_model))
+        if part.fitting_net.needs_vacuum_descriptor()
+        and part.fitting_net.uniform_conditioning()
+    }
+
+
+def serialize_model(
+    model: torch.nn.Module,
+    model_def_script: dict | None,
+    *,
+    unfolded_bias: dict[str, np.ndarray] | None = None,
+) -> dict:
     """Snapshot the selected model, its construction parameters and neighbor statistic."""
     from deepmd.dpmodel.model.base_model import (
         model_uses_bounded_neighbors,
@@ -37,16 +64,77 @@ def serialize_model(model: torch.nn.Module, model_def_script: dict | None) -> di
         "bounded_neighbors": model_uses_bounded_neighbors(model),
         "supports_embedding": model_supports_embedding(model),
     }
+    if unfolded_bias:
+        record["@variables"] = {"unfolded_bias": unfolded_bias}
     minimum = model.get_min_nbor_dist()
     if minimum is not None:
         record["min_nbor_dist"] = float(minimum)
     return record
 
 
-def _bind_eager_state(model: torch.nn.Module, record: dict) -> None:
-    """Restore the selected neighborhood and distance statistic on a live model."""
+def enable_mesh_evaluation(
+    model: torch.nn.Module, *, spacing: float | None = None
+) -> bool:
+    """Switch periodic long-range modules of a live model to PME mesh evaluation.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        Live model whose periodic long-range modules are configured for deployment.
+    spacing : float or None, optional
+        Explicit maximum mesh spacing, in Å, overriding each module's derived
+        spacing when restoring a recorded deployment policy.
+
+    Returns
+    -------
+    bool
+        Whether at least one periodic module switched to mesh evaluation.
+    """
+    applied = False
+    for module in model.modules():
+        use_mesh = getattr(module, "use_mesh_evaluation", None)
+        if use_mesh is None or not getattr(module, "periodic", False):
+            continue
+        use_mesh(spacing=spacing)
+        applied = True
+    return applied
+
+
+def restore_deployment_evaluation(
+    model: torch.nn.Module, record: Mapping[str, Any]
+) -> None:
+    """Apply a deployment program's reciprocal-space policy to a live model.
+
+    Periodic long-range modules trained with explicit reciprocal grids deploy
+    on a dynamic PME mesh at the spacing recorded in archive metadata. Applying
+    the switch on the restored live module preserves the source record schema
+    without conflicting with fixed-grid bound checks.
+    """
+    from deepmd.execution.programs.archive import (
+        pme_mesh_spacing,
+    )
+
+    spacing = pme_mesh_spacing(record)
+    if spacing is None:
+        return
+    if not enable_mesh_evaluation(model, spacing=spacing):
+        raise ValueError(
+            f"{type(model).__name__} has no periodic module supporting "
+            "the recorded PME mesh evaluation."
+        )
+
+
+def _bind_eager_state(
+    model: torch.nn.Module,
+    record: dict,
+    *,
+    deployment_evaluation: bool = True,
+) -> None:
+    """Restore the selected neighborhood, evaluation policy and distance statistic."""
     restore_neighborhood(model, bounded_neighbors(record))
-    minimum, _ = read_saved_min_nbor_dist(model, record)
+    if deployment_evaluation:
+        restore_deployment_evaluation(model, record)
+    minimum = read_saved_min_nbor_dist(model, record)
     if minimum is not None:
         model.min_nbor_dist = minimum
 
@@ -131,11 +219,13 @@ def deserialize_export_model(
 ) -> torch.nn.Module:
     """Restore portable weights with the selected program's neighborhood.
 
-    The executable uses its declared embedding and neighborhood. Training
-    and tabulation restore the underlying network and unfused fitting offsets instead.
+    The executable uses its declared embedding, neighborhood and any recorded
+    deployment evaluation policy. Training and tabulation restore the
+    underlying network, source evaluation policy and unfused fitting offsets
+    instead.
     """
     model = _deserialize_weights(record, restore_network=restore_network)
-    _bind_eager_state(model, record)
+    _bind_eager_state(model, record, deployment_evaluation=not restore_network)
     if restore_network:
         _restore_training_bias(model, record)
     return model
@@ -145,11 +235,11 @@ def _restore_training_bias(model: torch.nn.Module, record: dict) -> None:
     """Recover the fitting offsets before transferring any element rows."""
     import torch
 
+    from deepmd.dpmodel.atomic_model.linear_atomic_model import (
+        learned_atomic_models,
+    )
     from deepmd.dpmodel.elements.output_bias import (
         preset_assigns,
-    )
-    from deepmd.dpmodel.model.expert_merge import (
-        learned_atomic_models,
     )
     from deepmd.execution.bindings.vacuum import (
         static_vacuum_bias,

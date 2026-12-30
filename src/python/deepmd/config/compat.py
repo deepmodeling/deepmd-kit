@@ -1,15 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Conversion of stored training inputs to the current schema."""
 
-import json
 import warnings
-from collections.abc import (
-    Iterator,
-    Sequence,
-)
-from pathlib import (
-    Path,
-)
 from typing import (
     Any,
 )
@@ -17,10 +9,20 @@ from typing import (
 import numpy as np
 
 from deepmd.components import (
-    DESCRIPTOR_TYPE_ALIASES,
+    DPA4_DESCRIPTOR_TYPES,
+    DPA4_TYPES,
 )
 from deepmd.config.bridging import (
-    drop_retired_window_options,
+    BRIDGING_OPTIONS,
+)
+from deepmd.config.model import (
+    TASK_OPTIONS,
+    descriptor_leaves,
+    has_bridging,
+    validate_linear_sharing,
+)
+from deepmd.config.multi_task import (
+    split_shared_reference,
 )
 from deepmd.config.output_bias import (
     resolve_preset_out_bias_tables,
@@ -29,235 +31,48 @@ from deepmd.config.presets import (
     expand_model_preset,
 )
 
+_SET_PREFIX_MESSAGE = "Removed set_prefix. Training reads data from set.* directories."
 
-def convert_input_v0_v1(
-    jdata: dict[str, Any], warning: bool = True, dump: str | Path | None = None
-) -> dict[str, Any]:
-    """Convert input from v0 format to v1.
 
-    Parameters
-    ----------
-    jdata : dict[str, Any]
-        loaded json/yaml file
-    warning : bool, optional
-        whether to show deprecation warning, by default True
-    dump : Optional[Union[str, Path]], optional
-        whether to dump converted file, by default None
+def data_sections(config: dict[str, Any]) -> dict[str, Any]:
+    """Locate tasks and datasets without loading model assets or optimizer options.
 
-    Returns
-    -------
-    dict[str, Any]
-        converted output
+    Flat inputs and scripts with ``training.systems`` predate the dedicated
+    ``training_data`` section. Only data selection applies to flat scripts.
     """
-    if not jdata["use_smooth"]:
-        raise ValueError("Only smooth descriptors are supported in version 0 inputs.")
-    output = {
-        "model": {
-            "descriptor": _smth_descriptor(jdata),
-            "fitting_net": _fitting_net(jdata),
-        },
-        "learning_rate": _learning_rate(jdata),
-        "loss": _loss(jdata),
-        "training": _training(jdata),
+    training = config.get("training", config)
+    if "systems" not in training:
+        return config
+    if "training_data" in training:
+        raise ValueError("Both systems and training_data are present.")
+    fields = (
+        "systems",
+        "batch_size",
+        "sys_prob",
+        "sys_probs",
+        "sys_weights",
+        "auto_prob",
+        "auto_prob_style",
+    )
+    inputs = {key: value for key, value in training.items() if key in fields}
+    if "sys_prob" in inputs and "sys_probs" not in inputs:
+        inputs["sys_probs"] = inputs.pop("sys_prob")
+    if "training" not in config:
+        return {
+            "model": {"type_map": config.get("type_map")},
+            "training": {"training_data": inputs},
+        }
+    options = {
+        key: value
+        for key, value in training.items()
+        if key not in fields and key != "set_prefix"
     }
-    if warning:
-        _warning_input_v0_v1(dump)
-    if dump is not None:
-        with open(dump, "w") as fp:
-            json.dump(output, fp, indent=4)
-    return output
-
-
-def _warning_input_v0_v1(fname: str | Path | None) -> None:
-    msg = (
-        "It seems that you are using a deepmd-kit input of version 0.x.x, "
-        "which is deprecated. we have converted the input to >2.0.0 compatible"
-    )
-    if fname is not None:
-        msg += f", and output it to file {fname}"
-    warnings.warn(msg)
-
-
-def _required_field(data: dict[str, Any], key: str, alias: str) -> Any:
-    """Read a required field from a version 0 input, preferring its current name."""
-    if key in data:
-        return data[key]
-    if alias not in data:
-        raise RuntimeError(f"json database must provide key {key}")
-    warnings.warn(f"the key {alias} is deprecated, please use {key} instead")
-    return data[alias]
-
-
-def _smth_descriptor(jdata: dict[str, Any]) -> dict[str, Any]:
-    """Convert data to v1 input for smooth descriptor.
-
-    Parameters
-    ----------
-    jdata : dict[str, Any]
-        parsed input json/yaml data
-
-    Returns
-    -------
-    dict[str, Any]
-        dict with descriptor parameters
-    """
-    descriptor = {}
-    seed = jdata.get("seed")
-    if seed is not None:
-        descriptor["seed"] = seed
-    descriptor["type"] = "se_a"
-    descriptor["sel"] = jdata["sel_a"]
-    _jcopy(jdata, descriptor, ("rcut",))
-    descriptor["rcut_smth"] = jdata.get("rcut_smth", descriptor["rcut"])
-    descriptor["neuron"] = jdata["filter_neuron"]
-    descriptor["axis_neuron"] = _required_field(jdata, "axis_neuron", "n_axis_neuron")
-    descriptor["resnet_dt"] = False
-    if "resnet_dt" in jdata:
-        descriptor["resnet_dt"] = jdata["filter_resnet_dt"]
-
-    return descriptor
-
-
-def _fitting_net(jdata: dict[str, Any]) -> dict[str, Any]:
-    """Convert data to v1 input for fitting net.
-
-    Parameters
-    ----------
-    jdata : dict[str, Any]
-        parsed input json/yaml data
-
-    Returns
-    -------
-    dict[str, Any]
-        dict with fitting net parameters
-    """
-    fitting_net = {}
-
-    seed = jdata.get("seed")
-    if seed is not None:
-        fitting_net["seed"] = seed
-    fitting_net["neuron"] = _required_field(jdata, "fitting_neuron", "n_neuron")
-    fitting_net["resnet_dt"] = True
-    if "resnet_dt" in jdata:
-        fitting_net["resnet_dt"] = jdata["resnet_dt"]
-    if "fitting_resnet_dt" in jdata:
-        fitting_net["resnet_dt"] = jdata["fitting_resnet_dt"]
-    return fitting_net
-
-
-def _learning_rate(jdata: dict[str, Any]) -> dict[str, Any]:
-    """Convert data to v1 input for learning rate section.
-
-    Parameters
-    ----------
-    jdata : dict[str, Any]
-        parsed input json/yaml data
-
-    Returns
-    -------
-    dict[str, Any]
-        dict with learning rate parameters
-    """
-    learning_rate = {}
-    learning_rate["type"] = "exp"
-    _jcopy(jdata, learning_rate, ("decay_steps", "decay_rate", "start_lr"))
-    return learning_rate
-
-
-def _loss(jdata: dict[str, Any]) -> dict[str, Any]:
-    """Convert data to v1 input for loss function.
-
-    Parameters
-    ----------
-    jdata : dict[str, Any]
-        parsed input json/yaml data
-
-    Returns
-    -------
-    dict[str, Any]
-        dict with loss function parameters
-    """
-    loss: dict[str, Any] = {}
-    _jcopy(
-        jdata,
-        loss,
-        (
-            "start_pref_e",
-            "limit_pref_e",
-            "start_pref_f",
-            "limit_pref_f",
-            "start_pref_v",
-            "limit_pref_v",
-        ),
-    )
-    if "start_pref_ae" in jdata:
-        loss["start_pref_ae"] = jdata["start_pref_ae"]
-    if "limit_pref_ae" in jdata:
-        loss["limit_pref_ae"] = jdata["limit_pref_ae"]
-    return loss
-
-
-def _training(jdata: dict[str, Any]) -> dict[str, Any]:
-    """Convert data to v1 input for training.
-
-    Parameters
-    ----------
-    jdata : dict[str, Any]
-        parsed input json/yaml data
-
-    Returns
-    -------
-    dict[str, Any]
-        dict with training parameters
-    """
-    training = {}
-    seed = jdata.get("seed")
-    if seed is not None:
-        training["seed"] = seed
-
-    _jcopy(jdata, training, ("systems", "set_prefix", "stop_batch", "batch_size"))
-    training["disp_file"] = "lcurve.out"
-    if "disp_file" in jdata:
-        training["disp_file"] = jdata["disp_file"]
-    training["disp_freq"] = jdata["disp_freq"]
-    training["numb_test"] = jdata["numb_test"]
-    training["save_freq"] = jdata["save_freq"]
-    training["save_ckpt"] = jdata["save_ckpt"]
-    training["disp_training"] = jdata["disp_training"]
-    training["time_training"] = jdata["time_training"]
-    if "profiling" in jdata:
-        training["profiling"] = jdata["profiling"]
-        if training["profiling"]:
-            training["profiling_file"] = jdata["profiling_file"]
-    return training
-
-
-def _jcopy(src: dict[str, Any], dst: dict[str, Any], keys: Sequence[str]) -> None:
-    """Copy specified keys from one dict to another.
-
-    Parameters
-    ----------
-    src : dict[str, Any]
-        source dictionary
-    dst : dict[str, Any]
-        destination dictionary, will be modified in place
-    keys : Sequence[str]
-        list of keys to copy
-    """
-    for k in keys:
-        if k in src:
-            dst[k] = src[k]
+    return {**config, "training": {**options, "training_data": inputs}}
 
 
 def remove_decay_rate(jdata: dict[str, Any]) -> None:
-    """Convert decay_rate to stop_lr.
-
-    Parameters
-    ----------
-    jdata : dict[str, Any]
-        input data
-    """
-    lr = jdata["learning_rate"]
+    """Replace decay_rate with the implied final learning rate."""
+    lr = jdata.get("learning_rate", {})
     if "decay_rate" in lr:
         decay_rate = lr["decay_rate"]
         start_lr = lr["start_lr"]
@@ -268,109 +83,10 @@ def remove_decay_rate(jdata: dict[str, Any]) -> None:
         lr.pop("decay_rate")
 
 
-def convert_input_v1_v2(
-    jdata: dict[str, Any], warning: bool = True, dump: str | Path | None = None
-) -> dict[str, Any]:
-    tr_cfg = jdata["training"]
-    tr_data_keys = {
-        "systems",
-        "set_prefix",
-        "batch_size",
-        "sys_prob",
-        "auto_prob",
-        # alias included
-        "sys_weights",
-        "auto_prob_style",
-    }
-
-    tr_data_cfg = {k: v for k, v in tr_cfg.items() if k in tr_data_keys}
-    new_tr_cfg = {k: v for k, v in tr_cfg.items() if k not in tr_data_keys}
-    new_tr_cfg["training_data"] = tr_data_cfg
-    if "training_data" in tr_cfg:
-        raise RuntimeError(
-            "Both v1 (training/systems) and v2 (training/training_data) parameters are given."
-        )
-
-    jdata["training"] = new_tr_cfg
-
-    # remove deprecated arguments
-    remove_decay_rate(jdata)
-
-    if warning:
-        _warning_input_v1_v2(dump)
-    if dump is not None:
-        with open(dump, "w") as fp:
-            json.dump(jdata, fp, indent=4)
-
-    return jdata
-
-
-def _warning_input_v1_v2(fname: str | Path | None) -> None:
-    msg = (
-        "It seems that you are using a deepmd-kit input of version 1.x.x, "
-        "which is deprecated. we have converted the input to >2.0.0 compatible"
-    )
-    if fname is not None:
-        msg += f", and output it to file {fname}"
-    warnings.warn(msg)
-
-
-def deprecate_numb_test(
-    jdata: dict[str, Any], warning: bool = True, dump: str | Path | None = None
-) -> dict[str, Any]:
-    """Deprecate `numb_test` since v2.1. It has taken no effect since v2.0.
-
-    See `#1243 <https://github.com/deepmodeling/deepmd-kit/discussions/1243>`_.
-
-    Parameters
-    ----------
-    jdata : dict[str, Any]
-        loaded json/yaml file
-    warning : bool, optional
-        whether to show deprecation warning, by default True
-    dump : Optional[Union[str, Path]], optional
-        whether to dump converted file, by default None
-
-    Returns
-    -------
-    dict[str, Any]
-        converted output
-    """
-    try:
-        jdata.get("training", {}).pop("numb_test")
-    except KeyError:
-        pass
-    else:
-        if warning:
-            warnings.warn(
-                "The argument training->numb_test has been deprecated since v2.0.0. "
-                "Use training->validation_data->batch_size instead."
-            )
-
-    if dump is not None:
-        with open(dump, "w") as fp:
-            json.dump(jdata, fp, indent=4)
-    return jdata
-
-
 def migrate_training_warmup(
     jdata: dict[str, Any], warning: bool = True
 ) -> dict[str, Any]:
-    """
-    Migrate legacy warmup settings from training to learning_rate.
-
-    Parameters
-    ----------
-    jdata : dict[str, Any]
-        Input configuration dictionary.
-    warning : bool, optional
-        Whether to show a deprecation warning, by default True.
-
-    Returns
-    -------
-    dict[str, Any]
-        Updated configuration dictionary.
-    """
+    """Move training warmup settings, rejecting duplicate definitions first."""
     training = jdata.get("training")
     if not isinstance(training, dict):
         return jdata
@@ -391,14 +107,7 @@ def migrate_training_warmup(
             )
         return jdata
 
-    moved_keys = []
-    conflict_keys = []
-    # === Step 1. Check for conflicts first (read-only pass) ===
-    for key in legacy_keys:
-        if key in lr:
-            conflict_keys.append(key)
-
-    # Raise error if there are conflicting definitions before mutating
+    conflict_keys = [key for key in legacy_keys if key in lr]
     if conflict_keys:
         raise ValueError(
             "Conflicting warmup settings found in both 'training' and "
@@ -406,52 +115,64 @@ def migrate_training_warmup(
             "Please define warmup settings only in 'learning_rate'."
         )
 
-    # === Step 2. Move legacy warmup keys ===
     for key in legacy_keys:
-        value = training.pop(key)
-        lr[key] = value
-        moved_keys.append(key)
-
-    if warning and moved_keys:
+        lr[key] = training.pop(key)
+    if warning:
         warnings.warn(
-            "Legacy warmup settings under training were moved to learning_rate: "
-            f"{', '.join(moved_keys)}."
+            "Moved legacy warmup settings from training to learning_rate: "
+            f"{', '.join(legacy_keys)}.",
+            stacklevel=2,
         )
     return jdata
 
 
-def update_deepmd_input(
-    jdata: dict[str, Any], warning: bool = True, dump: str | Path | None = None
-) -> dict[str, Any]:
+def update_deepmd_input(jdata: dict[str, Any], warning: bool = True) -> dict[str, Any]:
     """Expand model presets and translate a training script to the current schema."""
     if "model" in jdata:
         jdata["model"] = expand_model_preset(jdata["model"])
-    return migrate_training_input(jdata, warning=warning, dump=dump)
+    return migrate_training_input(jdata, warning=warning)
 
 
 def migrate_training_input(
-    jdata: dict[str, Any], warning: bool = True, dump: str | Path | None = None
+    jdata: dict[str, Any],
+    warning: bool = True,
+    *,
+    recorded: dict[str, Any] | None = None,
+    bias_files: set[str] | None = None,
 ) -> dict[str, Any]:
     """Translate historical inputs after model sharing and inheritance are resolved."""
     if "model" not in jdata:
-        jdata = convert_input_v0_v1(jdata, warning, None)
-        jdata = convert_input_v1_v2(jdata, False, None)
-        jdata = deprecate_numb_test(jdata, False, dump)
-    elif "systems" in jdata["training"]:
-        jdata = convert_input_v1_v2(jdata, warning, None)
-        jdata = deprecate_numb_test(jdata, False, dump)
-    else:
-        jdata = deprecate_numb_test(jdata, warning, dump)
-
-    jdata = migrate_training_warmup(jdata, warning=warning)
+        raise ValueError(
+            "Training requires a model section. Set model.type_map in dataset element order "
+            "or choose a model preset."
+        )
+    training = jdata.get("training", {})
+    if "systems" in training:
+        if warning and "set_prefix" in training:
+            warnings.warn(_SET_PREFIX_MESSAGE, stacklevel=2)
+        jdata = data_sections(jdata)
+        training = jdata["training"]
+        remove_decay_rate(jdata)
+    if "numb_test" in training:
+        training.pop("numb_test")
+        if warning:
+            warnings.warn(
+                "Removed training.numb_test. Set training.validation_data.batch_size "
+                "to choose the number of frames per validation batch.",
+                stacklevel=2,
+            )
+    migrate_training_warmup(jdata, warning=warning)
     _migrate_optimizer(jdata, warning=warning)
-    model = resolve_preset_out_bias_tables(jdata["model"])
+    model = resolve_preset_out_bias_tables(
+        jdata["model"], recorded=recorded, files=bias_files
+    )
     jdata["model"] = drop_retired_window_options(model)
+    drop_retired_defaults(jdata, warning=warning, recorded=recorded)
     return jdata
 
 
 def _migrate_optimizer(jdata: dict[str, Any], *, warning: bool) -> None:
-    """Move explicit training-level optimizer settings before resolving defaults."""
+    """Training-level values take precedence over the optimizer section."""
     training_cfg = jdata.get("training", {})
     optimizer_cfg = jdata.get("optimizer", {})
     if not isinstance(optimizer_cfg, dict):
@@ -468,56 +189,160 @@ def _migrate_optimizer(jdata: dict[str, Any], *, warning: bool) -> None:
         "lr_adjust_coeff",
     )
     legacy = {key: training_cfg.pop(key) for key in keys if key in training_cfg}
-    if legacy:
-        if "opt_type" in legacy:
-            legacy["type"] = legacy.pop("opt_type")
-        jdata["optimizer"] = {**optimizer_cfg, **legacy}
-        if warning:
-            warnings.warn(
-                "Placing optimizer parameters (opt_type, adam_beta1, etc.) in the training section "
-                "is deprecated. Use a separate 'optimizer' section with 'type' field instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
+    if not legacy:
+        return
+    if "opt_type" in legacy:
+        legacy["type"] = legacy.pop("opt_type")
+    jdata["optimizer"] = {**optimizer_cfg, **legacy}
+    if warning:
+        message = (
+            "Moved optimizer settings from training to optimizer. "
+            "Training values take precedence."
+        )
+        conflicts = [
+            f"training.{'opt_type' if key == 'type' else key} overrides optimizer.{key}"
+            for key in legacy
+            if key in optimizer_cfg
+        ]
+        if conflicts:
+            message += " " + ", ".join(conflicts) + "."
+        warnings.warn(message, DeprecationWarning, stacklevel=2)
 
 
-def _retired_model_options(
+_RETIRED_WINDOW_KEYS = (
+    "bridging_r_inner",
+    "bridging_r_outer",
+    "bridging_fraction_inner",
+    "bridging_fraction_outer",
+)
+
+
+def drop_retired_window_options(model: Any) -> Any:
+    """Remove obsolete window settings unless an active bridge needs validation.
+
+    Children of a composition containing an inner potential retain their
+    original settings. The input is never modified.
+    """
+    if not isinstance(model, dict):
+        return model
+    if not has_bridging(model):
+        model = {
+            key: value
+            for key, value in model.items()
+            if key not in _RETIRED_WINDOW_KEYS
+        }
+    if isinstance(model.get("model_dict"), dict):
+        model = {
+            **model,
+            "model_dict": {
+                key: drop_retired_window_options(branch)
+                for key, branch in model["model_dict"].items()
+            },
+        }
+    children = model.get("models")
+    if isinstance(children, list) and not any(
+        isinstance(child, dict) and child.get("type") == "inner_potential"
+        for child in children
+    ):
+        model = {
+            **model,
+            "models": [drop_retired_window_options(child) for child in children],
+        }
+    return model
+
+
+def _descriptor_settings(descriptor: dict[str, Any], family: str | None = None) -> None:
+    """Keep the model definition independent of the training precision policy."""
+    for leaf in descriptor_leaves(descriptor):
+        if leaf.get("type", family) in DPA4_DESCRIPTOR_TYPES:
+            leaf.pop("use_amp", None)
+
+
+def _drop_model_options(
     model: dict[str, Any],
-) -> Iterator[tuple[dict[str, Any], str, bool | None]]:
-    """Yield each retired option with its owning model and historical default."""
+    *,
+    checkpoint: bool,
+    shared: dict[str, Any] | None = None,
+    recorded: dict[str, Any] | None = None,
+) -> None:
+    """Keep effective settings for each model and its shared components."""
+    model.pop("data_bias_nsample", None)
     if "model_dict" in model:
-        for branch in model["model_dict"].values():
-            yield from _retired_model_options(branch)
+        shared = model.get("shared_dict", {})
+        if checkpoint:
+            # Resolved task records can coexist with the original declarations
+            # used to rebuild shared components when a preset is restored.
+            for entry in shared.values():
+                if isinstance(entry, dict):
+                    _descriptor_settings(entry)
+        saved = recorded.get("model_dict", {}) if recorded else {}
+        for name, branch in model["model_dict"].items():
+            _drop_model_options(
+                branch, checkpoint=checkpoint, shared=shared, recorded=saved.get(name)
+            )
         return
 
-    yield model, "data_stat_full", False
-    yield model, "srtab_add_bias", True
-    if model.get("type") in ("dpa4", *DESCRIPTOR_TYPE_ALIASES["dpa4"]):
-        yield model, "use_compile", False
-        yield model, "enable_tf32", True
-        yield model, "lora", None
-    elif model.get("type") == "linear_ener":
+    if checkpoint:
+        descriptor = model.get("descriptor")
+        if isinstance(descriptor, str) and shared:
+            descriptor = shared.get(split_shared_reference(descriptor)[0])
+        if isinstance(descriptor, dict):
+            _descriptor_settings(descriptor, model.get("type"))
+    defaults: dict[str, bool | None] = {"data_stat_full": False, "srtab_add_bias": True}
+    if model.get("type") in DPA4_TYPES:
+        defaults.update(use_compile=False, enable_tf32=True, lora=None)
+    for key, default in defaults.items():
+        value = model.get(key)
+        if value is default or (checkpoint and isinstance(value, type(default))):
+            model.pop(key, None)
+
+    if model.get("type") == "linear_ener":
+        validate_linear_sharing(model)
+        model.pop("shared_dict", None)
         for child in model.get("models", []):
-            yield from _retired_model_options(child)
+            if checkpoint or recorded is not None:
+                # The task record determines the sampling and head settings
+                # in a checkpoint, independently of any values on its terms.
+                for key in TASK_OPTIONS:
+                    if key in child and recorded is not None and key in recorded:
+                        model.setdefault(key, recorded[key])
+                    child.pop(key, None)
+            # Normalized standalone inputs can leave inactive bridge settings
+            # on a saved child. Active bridges still require an explicit term.
+            if not has_bridging(child):
+                for key in BRIDGING_OPTIONS:
+                    child.pop(key, None)
+            _drop_model_options(child, checkpoint=checkpoint, shared=shared)
 
 
-def drop_retired_defaults(data: dict[str, Any]) -> None:
-    """Accept defaults written to saved training inputs, keeping overrides for validation."""
+def _drop_set_prefix(section: Any, warning: bool) -> None:
+    if isinstance(section, dict) and "set_prefix" in section:
+        del section["set_prefix"]
+        if warning:
+            warnings.warn(_SET_PREFIX_MESSAGE, FutureWarning, stacklevel=3)
+
+
+def drop_retired_defaults(
+    data: dict[str, Any],
+    *,
+    warning: bool = True,
+    recorded: dict[str, Any] | None = None,
+) -> None:
+    """Accept inert fields in stored inputs, keeping active overrides for validation."""
     training = data.get("training", {})
     if type(training.get("acc_freq")) is int and training["acc_freq"] == 1:
         del training["acc_freq"]
-    for model, key, default in _retired_model_options(data.get("model", {})):
-        if model.get(key) is default:
-            model.pop(key, None)
+    for task in training.get("data_dict", {"": training}).values():
+        groups = task.get("training_data")
+        for group in groups if isinstance(groups, list) else (groups,):
+            _drop_set_prefix(group, warning)
+        _drop_set_prefix(task.get("validation_data"), warning)
+    rate = data.get("learning_rate")
+    if isinstance(rate, dict):
+        rate.pop("scale_by_worker", None)
+    _drop_model_options(data.get("model", {}), checkpoint=False, recorded=recorded)
 
 
 def drop_inert_checkpoint_options(model: dict[str, Any]) -> None:
-    """Remove unused model settings from a checkpoint script inherited for training.
-
-    Neither value of the retired boolean flags affected the recorded model.
-    Precision and compilation follow the training section. Only a null LoRA
-    setting is inert. Other values remain subject to strict validation.
-    """
-    for section, key, default in _retired_model_options(model):
-        if isinstance(section.get(key), type(default)):
-            section.pop(key, None)
+    """Separate a saved model definition from its training and execution settings."""
+    _drop_model_options(model, checkpoint=True)

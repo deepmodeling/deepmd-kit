@@ -27,7 +27,9 @@ def conditioned_pairs(
     pair : Tensor
         Directed type-pair index of each edge.
     charge_spin : Tensor
-        Electronic conditions with shape (nframes, 2).
+        Integer-valued charge and multiplicity with shape (nframes, 2),
+        validated by :mod:`deepmd.dpmodel.charge_state` against the half-open
+        ranges ``CHARGE_RANGE`` and ``MULTIPLICITY_RANGE``, respectively.
     pair_count : int
         Number of possible directed type pairs, including padding types.
     capture : bool

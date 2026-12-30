@@ -1,10 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "soft_min_switch.h"
 
+#include <algorithm>
 #include <cmath>
-#include <iostream>
+#include <cstddef>
+#include <vector>
 
 #include "switcher.h"
+#include "utilities.h"
+
+namespace {
+
+template <typename T>
+struct ActiveNeighbor {
+  size_t slot;
+  T distance;
+  T scaled_offset;
+  T weight;
+};
+
+}  // namespace
 
 template <typename FPTYPE>
 void deepmd::soft_min_switch_cpu(FPTYPE* sw_value,
@@ -16,73 +31,82 @@ void deepmd::soft_min_switch_cpu(FPTYPE* sw_value,
                                  const FPTYPE& alpha,
                                  const FPTYPE& rmin,
                                  const FPTYPE& rmax) {
-  // fill results with 0
-  for (int ii = 0; ii < nloc; ++ii) {
-    sw_value[ii] = (FPTYPE)0.;
+  if (nloc <= 0) {
+    return;
   }
-  for (int ii = 0; ii < nloc * nnei; ++ii) {
-    sw_deriv[ii * 3 + 0] = (FPTYPE)0.;
-    sw_deriv[ii * 3 + 1] = (FPTYPE)0.;
-    sw_deriv[ii * 3 + 2] = (FPTYPE)0.;
+  std::fill_n(sw_value, nloc, FPTYPE(0));
+  if (nnei <= 0) {
+    return;
   }
-  // compute force of a frame
-  for (int ii = 0; ii < nloc; ++ii) {
-    int i_idx = ii;
-    FPTYPE aa = 0;
-    FPTYPE bb = 0;
-    for (int jj = 0; jj < nnei; ++jj) {
-      int j_idx = nlist[i_idx * nnei + jj];
-      if (j_idx < 0) {
+  std::fill_n(sw_deriv, static_cast<size_t>(3) * nloc * nnei, FPTYPE(0));
+
+  std::vector<ActiveNeighbor<FPTYPE>> active;
+  active.reserve(static_cast<size_t>(nnei));
+
+  // Shift exponents by each row's minimum neighbor distance so valid rows keep
+  // unit-scale weights when exp(-r / alpha) would underflow, while rows with
+  // no valid neighbors remain at zero.
+  for (int i = 0; i < nloc; ++i) {
+    active.clear();
+    FPTYPE min_r = FPTYPE(0);
+    const size_t begin = static_cast<size_t>(i) * nnei;
+    const size_t end = begin + static_cast<size_t>(nnei);
+    for (size_t slot = begin; slot < end; ++slot) {
+      if (nlist[slot] < 0) {
         continue;
       }
-      int rij_idx_shift = (i_idx * nnei + jj) * 3;
-      FPTYPE dr[3] = {rij[rij_idx_shift + 0], rij[rij_idx_shift + 1],
-                      rij[rij_idx_shift + 2]};
-      FPTYPE rr2 = dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2];
-      FPTYPE rr = sqrt(rr2);
-      FPTYPE ee = exp(-rr / alpha);
-      aa += ee;
-      bb += rr * ee;
+      const FPTYPE* dr = rij + 3 * slot;
+      const FPTYPE r = std::sqrt(deepmd::dot3(dr, dr));
+      if (active.empty() || r < min_r) {
+        min_r = r;
+      }
+      active.push_back({slot, r, FPTYPE(0), FPTYPE(0)});
     }
-    // When the whole neighbor row is padded (j_idx < 0 for every jj),
-    // aa and bb stay at zero.  Dividing bb/aa (or dd/(aa*aa) below)
-    // would produce NaN and contaminate the downstream force/virial
-    // results.  In that no-neighbor case we keep the zero-initialized
-    // sw_value/sw_deriv and skip the rest of the loop body.  See issue
-    // #5651 for details.
-    if (aa == 0) {
+    if (active.empty()) {
       continue;
     }
-    FPTYPE smin = bb / aa;
-    FPTYPE vv, dd;
-    spline5_switch(vv, dd, smin, rmin, rmax);
-    // value of switch
-    sw_value[i_idx] = vv;
-    // deriv of switch distributed as force
-    for (int jj = 0; jj < nnei; ++jj) {
-      int j_idx = nlist[i_idx * nnei + jj];
-      if (j_idx < 0) {
+
+    FPTYPE weight_sum = FPTYPE(0);
+    FPTYPE weighted_delta = FPTYPE(0);
+    FPTYPE weighted_u = FPTYPE(0);
+    for (auto& item : active) {
+      const FPTYPE delta = item.distance - min_r;
+      const FPTYPE u = delta == FPTYPE(0) ? FPTYPE(0) : delta / alpha;
+      const FPTYPE weight = std::exp(-u);
+      item.scaled_offset = u;
+      item.weight = weight;
+      if (weight == FPTYPE(0)) {
         continue;
       }
-      int rij_idx_shift = (ii * nnei + jj) * 3;
-      FPTYPE dr[3] = {rij[rij_idx_shift + 0], rij[rij_idx_shift + 1],
-                      rij[rij_idx_shift + 2]};
-      FPTYPE rr2 = dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2];
-      FPTYPE rr = sqrt(rr2);
-      FPTYPE ee = exp(-rr / alpha);
-      FPTYPE pref_c = ((FPTYPE)1. / rr - (FPTYPE)1. / alpha) * ee;
-      FPTYPE pref_d = (FPTYPE)1. / (rr * alpha) * ee;
-      FPTYPE ts;
-      ts = dd / (aa * aa) * (aa * pref_c + bb * pref_d);
-      sw_deriv[rij_idx_shift + 0] += ts * dr[0];
-      sw_deriv[rij_idx_shift + 1] += ts * dr[1];
-      sw_deriv[rij_idx_shift + 2] += ts * dr[2];
-      // std::cout << ii << " "  << jj << " " << j_idx << "   "
-      //      << vv << " "
-      //      << sw_deriv[rij_idx_shift+0) << " "
-      //      << sw_deriv[rij_idx_shift+1) << " "
-      //      << sw_deriv[rij_idx_shift+2) << " "
-      //      << std::endl;
+      weight_sum += weight;
+      weighted_delta += delta * weight;
+      weighted_u += u * weight;
+    }
+
+    const FPTYPE mean_distance = min_r + weighted_delta / weight_sum;
+    FPTYPE slope = FPTYPE(0);
+    deepmd::spline5_switch(sw_value[i], slope, mean_distance, rmin, rmax);
+    if (slope == FPTYPE(0)) {
+      continue;
+    }
+
+    // With p_j = w_j / sum_k w_k and u_j = (r_j - min_r) / alpha,
+    // d(mean_distance)/dr_j = p_j * (1 + mean_u - u_j). Using u_j directly
+    // avoids cancellation between mean_distance and r_j when alpha is small.
+    const FPTYPE mean_u = weighted_u / weight_sum;
+    for (const auto& item : active) {
+      if (item.weight == FPTYPE(0) || item.distance == FPTYPE(0)) {
+        continue;
+      }
+      const FPTYPE weight_share = item.weight / weight_sum;
+      const FPTYPE dmean_dr =
+          weight_share * (FPTYPE(1) + (mean_u - item.scaled_offset));
+      const FPTYPE scale = slope * dmean_dr;
+      const size_t base = 3 * item.slot;
+      const FPTYPE* dr = rij + base;
+      for (int d = 0; d < 3; ++d) {
+        sw_deriv[base + d] = scale * (dr[d] / item.distance);
+      }
     }
   }
 }

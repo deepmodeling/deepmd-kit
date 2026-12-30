@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Angular moments, invariant contractions and descriptor dimensions."""
 
+from collections import (
+    Counter,
+)
+
 import numpy as np
 import pytest
 
@@ -218,17 +222,21 @@ def test_bispectrum_and_quartic_match_explicit_references() -> None:
             projected[degrees[1] - 1],
             projected[degrees[2] - 1],
             optimize=True,
-        ).reshape(3, -1)
-        probe_start, probe_end = descriptor.readout.probe_offsets[
-            triple_index : triple_index + 2
-        ]
-        reduced = (
-            full[
-                :,
-                descriptor.readout.probe_index[probe_start:probe_end],
-            ]
-            * descriptor.readout.probe_scale[None, probe_start:probe_end]
         )
+        # Channel tuples from equal-degree axes form one orbit under permutation.
+        # The first tuple in lexicographic order is its representative.
+        groups: Counter = Counter()
+        for channels in np.ndindex(full.shape[1:]):
+            key = tuple(sorted(zip(degrees, channels, strict=True)))
+            groups[tuple(channel for _, channel in key)] += 1
+        reduced = np.stack(
+            [
+                full[(slice(None), *indices)] * np.sqrt(count)
+                for indices, count in groups.items()
+            ],
+            axis=1,
+        )
+        full = full.reshape(3, -1)
         # Equal-degree axes emit one representative per orbit. The
         # multiplicity scale exists so that dropping the rest preserves
         # the norm of the full symmetric tensor.

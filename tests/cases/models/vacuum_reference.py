@@ -12,5 +12,5 @@ CONFIG["descriptor"].update(
     use_spin=[True, False], add_chg_spin_ebd=True, default_chg_spin=[0, 1]
 )
 TYPE_MAP = CONFIG["type_map"]
-BIAS = np.array([[-3.0], [0.5]])
-PRESET = {"energy": {"O": float(BIAS[0, 0]), "H": float(BIAS[1, 0])}}
+PRESET = {"energy": {"O": -3.0, "H": 0.5}}
+BIAS = np.array([[PRESET["energy"][element]] for element in TYPE_MAP])

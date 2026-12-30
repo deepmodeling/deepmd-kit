@@ -10,6 +10,8 @@ from typing import (
 
 from deepmd.components import (
     DPA4_DESCRIPTOR_TYPES,
+    DPA4_ENERGY_FITTINGS,
+    DPA4_TYPES,
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
@@ -17,6 +19,10 @@ from deepmd.dpmodel.stats import (
 
 DEFAULT_STAT_NBATCH = 10
 NEURON_ALIAS = "n_neuron"
+LINEAR_MODEL_TYPES = ("standard", "dpa4", "pairtab", "inner_potential")
+SRTAB_OPTIONS = ("use_srtab", "smin_alpha", "sw_rmin", "sw_rmax")
+LINEAR_PARENT_OPTIONS = ("spin", *SRTAB_OPTIONS)
+TASK_OPTIONS = ("data_stat_nbatch", "finetune_head", "task", "model_branch_alias")
 
 # An alias supplied as a preset override replaces the corresponding canonical
 # field. The same names are accepted when the component is supplied in full.
@@ -68,12 +74,49 @@ def learned_model_defaults() -> dict[str, Any]:
     return {
         "data_stat_nbatch": DEFAULT_STAT_NBATCH,
         "data_stat_protect": DEFAULT_STAT_PROTECT,
-        "data_bias_nsample": 10,
         "preset_out_bias": None,
         "task": None,
         "model_branch_alias": [],
-        "info": {},
     }
+
+
+def model_components(data: dict) -> tuple[str, dict | None]:
+    """Resolve the model family and descriptor for construction and selection."""
+    kind = data.get("type", "standard")
+    if kind in DPA4_TYPES:
+        return "standard", {"type": "dpa4", **data.get("descriptor", {})}
+    return kind, data.get("descriptor")
+
+
+def fitting_type_of(data: dict[str, Any]) -> str:
+    """Return the fitting component name declared or implied by a model config."""
+    default = "dpa4_ener" if data.get("type") in DPA4_TYPES else "ener"
+    fitting = data.get("fitting_net")
+    if isinstance(fitting, dict) and fitting.get("type") is not None:
+        return fitting["type"]
+    return default
+
+
+def owns_vacuum_reference(data: dict[str, Any]) -> bool:
+    """A DPA4 term with its dedicated energy head owns its isolated-atom reference."""
+    return (
+        data["descriptor"].get("type") in DPA4_TYPES
+        and fitting_type_of(data) in DPA4_ENERGY_FITTINGS
+    )
+
+
+def fitting_output_kind(
+    tag: str | None, *, fitting_base: type | None = None
+) -> str | None:
+    """Read the output declared in the caller's component registry."""
+    if fitting_base is None:
+        from deepmd.dpmodel.fitting import (
+            BaseFitting,
+        )
+
+        fitting_base = BaseFitting
+    component = fitting_base.find_class_by_type(tag)
+    return getattr(component, "output_kind", None)
 
 
 def descriptor_leaves(descriptor: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -138,7 +181,52 @@ def validate_srtab(data: dict) -> None:
                 "`use_srtab` switching is not supported on linear_ener or its "
                 "sub-models. An additive table is a separate `pairtab` sub-model."
             )
-    elif "use_srtab" in data and ("spin" in data or has_bridging(data)):
+        return
+    if "use_srtab" not in data:
+        return
+    if "spin" in data or has_bridging(data):
         raise NotImplementedError(
             "`use_srtab` switching cannot be combined with spin or bridging_method."
         )
+    if data.get("long_range") is not None:
+        raise NotImplementedError("Remove long_range when using use_srtab.")
+    fitting_type = fitting_type_of(data)
+    if fitting_type != "ener":
+        raise ValueError(
+            f"use_srtab requires fitting_net.type='ener', got {fitting_type!r}."
+        )
+    for field in ("sw_rmin", "sw_rmax"):
+        if field not in data:
+            raise ValueError(f"use_srtab requires {field}.")
+
+
+def validate_linear_sharing(data: dict) -> None:
+    """Only an empty shared dictionary in a stored composition is inert."""
+    if "shared_dict" in data and data["shared_dict"] != {}:
+        raise NotImplementedError(
+            "Only multi-task models support shared_dict. "
+            "Define each linear_ener component inline."
+        )
+
+
+def validate_linear_model(data: dict) -> None:
+    """Check the composition before binding any descriptors or pair tables."""
+    validate_linear_sharing(data)
+    if data.get("long_range") is not None:
+        raise ValueError("Set `long_range` on a learned linear_ener sub-model.")
+    for child in data["models"]:
+        kind = child.get("type", "standard")
+        if kind not in LINEAR_MODEL_TYPES and kind not in DPA4_TYPES:
+            raise ValueError(
+                f"Unknown linear_ener sub-model {kind!r}. Choose from {LINEAR_MODEL_TYPES}."
+            )
+        if has_bridging(child):
+            raise ValueError(
+                "`bridging_method` is not supported on a linear_ener sub-model. "
+                "Add an `inner_potential` child to the composition."
+            )
+        for option in ("lora", *LINEAR_PARENT_OPTIONS):
+            if child.get(option) is not None:
+                raise NotImplementedError(
+                    f"`{option}` is not supported on a linear_ener sub-model."
+                )

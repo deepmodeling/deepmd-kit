@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Batch geometry shared by eager and compiled model forwards."""
 
-from dataclasses import (
-    replace,
+from collections.abc import (
+    Mapping,
 )
 from typing import (
     TYPE_CHECKING,
@@ -14,6 +14,7 @@ import torch
 
 from deepmd.dpmodel.atomic_model.geometry import (
     build_ranked_graph,
+    check_single_domain_ownership,
     restore_model_output,
 )
 from deepmd.dpmodel.model.base_model import (
@@ -25,9 +26,11 @@ from deepmd.dpmodel.neighbor.exclusions import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_bounded_graph,
-    compact_nodes,
     pack_molecules,
     prepare_grid,
+)
+from deepmd.dpmodel.neighbor.graph.frames import (
+    bind_molecular_edges,
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
     ordered_edge_view,
@@ -53,18 +56,18 @@ def check_owned_frames(
     n_node: torch.Tensor,
     n_local: torch.Tensor | None,
     communicator: torch.Tensor | None = None,
-    periodic_marks: torch.Tensor | None = None,
+    box: torch.Tensor | None = None,
+    *,
+    topologies: Mapping[str, "Topology"] | None = None,
 ) -> None:
-    """Reject halo nodes in the non-periodic frames of a single domain with a long-range module.
+    """Require complete ownership for molecular and nonperiodic all-pairs frames.
 
-    The module sums over every pair of atoms of a non-periodic frame, so a
-    frame that one domain holds whole owns all its nodes; halo nodes would
-    carry no charge and remove their interactions from the sum. Across the
-    domains of a communicator, every domain owns its share of the frame
-    instead. The halo nodes of a periodic frame are images of its atoms,
-    which carry no charge: the reciprocal-space sum holds the images itself.
-    The counts are read eagerly only: a traced lower receives them from
-    callers that check them.
+    A single domain must own all atoms of a complete molecule or an isolated
+    frame whose energy sums over every atom pair. Distributed domains own
+    separate parts of the frame. Periodic images can remain in the halo
+    because the reciprocal-space sum accounts for them.
+
+    Traced programs rely on their callers to validate the node counts.
 
     Parameters
     ----------
@@ -75,11 +78,10 @@ def check_owned_frames(
     communicator
         The communicator input of the compact lower, a CPU tensor holding the
         address of an MPI_Comm handle or zero, or ``None`` for a single domain.
-    periodic_marks
-        A tensor with a nonzero entry when the frames are periodic, such as
-        their cells or the frame mask of a reciprocal-space topology, or
-        ``None`` for non-periodic frames. It is read only after the fake
-        check, so that a traced lower computes nothing on it.
+    box
+        Cells of a compact graph. An all-zero tensor denotes an isolated batch.
+    topologies
+        Long-range inputs of an ordinary graph, including any reciprocal grid.
 
     Raises
     ------
@@ -94,23 +96,9 @@ def check_owned_frames(
         return
     if communicator is not None and int(communicator.reshape(-1)[0]) != 0:
         return
-    if periodic_marks is not None and bool(torch.any(periodic_marks != 0)):
+    if box is not None and bool(torch.any(box)):
         return
-    if not torch.equal(n_local, n_node):
-        raise ValueError(
-            "a model with a long-range module evaluates complete non-periodic "
-            "frames on a single domain, whose graph owns every node (n_local "
-            f"== n_node), but got n_local {n_local.tolist()} for n_node "
-            f"{n_node.tolist()}"
-        )
-
-
-def _select_nodes(value: torch.Tensor, index: torch.Tensor | None) -> torch.Tensor:
-    # Compaction preserves input order. Equal lengths imply the identity
-    # without reading the index values back from the device.
-    if index is None or index.numel() == value.shape[0]:
-        return value
-    return value.index_select(0, index)
+    check_single_domain_ownership(n_node, n_local, topologies)
 
 
 class BatchGraph(NamedTuple):
@@ -125,14 +113,14 @@ class BatchGraph(NamedTuple):
         """Number of output rows per frame before rectangular restoration."""
         return self.graph.n_node
 
-    @classmethod
-    def from_rectangular(
-        cls, graph: NeighborGraph, atype: torch.Tensor
-    ) -> "BatchGraph":
-        """Compact padded frames once for all geometry and per-atom fields."""
-        flat = atype.reshape(-1)
-        compact, index = compact_nodes(graph, flat >= 0)
-        return cls(compact, _select_nodes(flat, index), index)
+    def record_stream(self, stream: torch.cuda.Stream) -> None:
+        """Keep prefetched graph storage alive on the consuming CUDA stream."""
+        tensors = [self.atype, self.node_index, *vars(self.graph).values()]
+        if self.graph.selection is not None:
+            tensors.extend(vars(self.graph.selection).values())
+        for tensor in tensors:
+            if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                tensor.record_stream(stream)
 
     def requires_rebuild(
         self,
@@ -160,24 +148,17 @@ class BatchGraph(NamedTuple):
     def bind_molecular_edges(
         self, graph: NeighborGraph, atype: torch.Tensor
     ) -> "BatchGraph":
-        """Align selected edges with the packed atoms of complete molecules.
-
-        A rectangular search includes the padding rows on its node axis.
-        The molecular token axis still spans the original sequence width.
-        """
-        if self.atype.numel() != atype.numel():
-            graph, _ = compact_nodes(graph, atype.reshape(-1) >= 0)
-        graph = replace(graph, coord=self.graph.coord, token_mask=self.graph.token_mask)
-        return self._replace(graph=graph)
+        """Keep the molecular output indices while attaching selected local edges."""
+        return self._replace(graph=bind_molecular_edges(self.graph, graph, atype))
 
     def nodes(self, value: torch.Tensor) -> torch.Tensor:
         """Select physical rows from a field with a flat leading node axis."""
-        return _select_nodes(value, self.node_index)
+        return graph_builder.select_nodes(value, self.node_index)
 
     def restore(
         self,
         result: dict[str, torch.Tensor],
-        fields: dict[str, OutputVariableDef],
+        fields: Mapping[str, OutputVariableDef],
         width: int,
         *,
         extra_nodes: tuple[str, ...] = (),
@@ -225,11 +206,12 @@ class SiteBatchGraph(BatchGraph):
 def _ranked_batch(
     graph: NeighborGraph, atype: torch.Tensor, n_node: torch.Tensor | None
 ) -> BatchGraph:
-    types = atype.reshape(-1)
     if n_node is not None:
-        graph, index = compact_nodes(graph, types >= 0)
-        return BatchGraph(graph, _select_nodes(types, index), None)
-    # Vacant mixed slots can read the first type in the original frame.
+        graph, types, _ = graph_builder.compact_rectangular_graph(graph, atype)
+        return BatchGraph(graph, types, None)
+    types = atype.reshape(-1)
+    # Rectangular inputs share the ranked graph's node axis; an identity index
+    # lets output restoration reshape directly without compaction.
     index = torch.arange(types.shape[0], dtype=torch.int64, device=atype.device)
     return BatchGraph(graph, types, index)
 
@@ -260,6 +242,13 @@ def build_bounded_batch(
         n_sources=n_sources,
     )
     return _ranked_batch(graph, atype, None)
+
+
+def reads_broadcast_buffers(model: torch.nn.Module) -> bool:
+    """Whether neighbor construction reads buffers broadcast during DDP forward."""
+    return model.atomic_model.pair_excl is not None or hasattr(
+        model, "virtual_scale_mask"
+    )
 
 
 def build_batch_graph(
@@ -325,7 +314,7 @@ def build_batch_graph(
         )
     n_sources = None
     if n_node is not None:
-        coord, atype = graph_builder.pad_frames(coord, atype, n_node)
+        coord, atype, _ = graph_builder.pad_frames(coord, atype, n_node)
     elif grid is not None:
         n_sources = atype.shape[1]
         coord, atype = prepare_grid(coord, atype, grid, atomic.get_ntypes() - 1)
@@ -365,33 +354,8 @@ def _build_full_batch_graph(
         )
         return BatchGraph(graph, atype, None)
 
-    if method == "nv":
-        from deepmd.execution.neighbor.nvalchemi import ragged as ragged_nv_graph
-
-        if ragged_nv_graph.supports_flat_nv_search(coord, atype, box, rcut):
-            # Search on the physical axis. The same frame-major index restores
-            # rectangular outputs and identifies Cartesian Hessian directions.
-            mask = atype >= 0
-            index = torch.nonzero(mask.reshape(-1)).flatten()
-            types = _select_nodes(atype.reshape(-1), index)
-            if len(atype) == 1 and index.numel():
-                graph = ragged_nv_graph.build_single_frame_graph_nv(
-                    coord, types, index, box, rcut, pair_excl, with_csr=with_csr
-                )
-            else:
-                graph = ragged_nv_graph.try_build_flat_neighbor_graph_nv(
-                    _select_nodes(coord.reshape(atype.numel(), 3), index),
-                    types,
-                    mask.sum(dim=1),
-                    box,
-                    rcut,
-                    pair_excl,
-                    with_csr=with_csr,
-                )
-            if graph is not None:
-                return BatchGraph(graph, types, index)
-
-    graph = graph_builder.build_neighbor_graph_for_method(
-        method, coord, atype, box, rcut, pair_excl, with_csr=with_csr
+    return BatchGraph(
+        *graph_builder.build_rectangular_neighbor_graph(
+            method, coord, atype, box, rcut, pair_excl, with_csr=with_csr
+        )
     )
-    return BatchGraph.from_rectangular(graph, atype)

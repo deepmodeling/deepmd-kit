@@ -22,10 +22,10 @@ symbols. A grade such as Nano alone does not establish compatibility.
 - When `descriptor.add_chg_spin_ebd` is enabled, put one row of total
   charge and spin multiplicity in `set.*/charge_spin.npy` per frame,
   in that order. Keep `nopbc` next to `type.raw` for isolated systems.
-  The DPA4.5 presets default missing states to `[0, 1]`. A non-null
-  target `default_chg_spin` overrides the source. A missing or null
-  value can inherit the source default during fine-tuning. Check
-  `out.json` and verify a known charged or nonsinglet frame against
+  Fine-tuning uses the target default after preset expansion. Omitting
+  `default_chg_spin` in a DPA4.5 preset selects `[0, 1]`. Setting it
+  to `null` can restore a source default. Check the resolved value in
+  `out.json` and verify a charged or nonsinglet frame against
   explicit inputs as in `dp skills read deepmd-data references/molecules.md`.
 - To keep isolated-atom references, supply `model.preset_out_bias.energy`
   in the target and verify `fitting_net.vacuum_ref`. Match the energy
@@ -60,10 +60,11 @@ cp -R quickstart datasets downstream/
 cd downstream
 dp train quickstart/dpa4.5.json --finetune ../dpa4.5/model.ckpt-2.pt --use-pretrain-script
 dp test -m dpa4.5/model.ckpt-2.pt -s datasets/water/tiny -n 0
+cd ..
 ```
 
-Verify the inherited architecture in `out.json`, both steps in
-`dpa4.5.out` and two frames in the test output. This checks transfer
+Verify the inherited architecture in `downstream/out.json`, both steps
+in `downstream/dpa4.5.out` and two frames in the test output. This checks transfer
 only. For your own input, retain the original `model.type` and
 task-level settings and select `--task NAME` for a multi-task source.
 The shared-task procedure in
@@ -74,12 +75,11 @@ model settings in every branch.
 ## Adapt and merge a mixture of experts
 
 An expert model combines shared weights with contributions selected by
-a router. To try this on DPA4.5, return to the parent `water/` directory.
+a router. Run this optional DPA4.5 example from `water/`.
 This example adds expert weights to the ordinary source. Their additional
 contributions start at zero.
 
 ```bash
-cd ..
 python - <<'PY'
 import json
 from pathlib import Path
@@ -136,15 +136,25 @@ the moments and magnetic force labels. Frame multiplicity alone cannot
 supply atomic moments. Native spin cannot be combined with
 `model.long_range`.
 
-- Widening the first fitting layer's input must preserve its residual
-  structure. For a residual-capable layer, the output width must differ
-  from the input width and twice that width both before and after
-  widening. If incompatible, configure a fresh fitting and deliberately
-  select `RANDOM`, checking which descriptor it selects.
-- For DPA4C with a `dpa4_ener` fitting, automatic hidden widths inherit
-  the source widths. Explicit widths and the layer count must match.
+- For **DPA4 and DPA4.5**, native spin keeps the descriptor output width
+  and fitting input width unchanged, so fitting transfer has no
+  residual-widening restriction. Native spin always enables
+  `descriptor.parity`. A DPA4.5 source already sets `parity: true` and
+  retains its geometric energy at zero moments; a spin-free DPA4 source
+  with `parity: false` is projected onto reflection-even operators,
+  which removes reflection-odd couplings and can change the geometric
+  energy.
+- For **DPA4C**, native spin appends magnetic channels and widens the
+  first fitting layer's input. To transfer that layer, its residual
+  connection must be inactive in both models: for a residual-capable
+  first layer, the output width must differ from both the input width
+  and twice that width before and after widening (even with `resnet_dt`
+  set to `false`). If incompatible, configure a fresh fitting and
+  select `RANDOM`, checking which descriptor it selects. With a
+  `dpa4_ener` or `sezm_ener` fitting, automatic hidden widths inherit
+  the source widths; explicit widths and the layer count must match.
   Magnetic inputs are calibrated from target data before the energy
-  bias correction. Shared descriptors use shared calibration.
+  bias correction, and shared descriptors use a common calibration.
 - Preserve the active magnetic elements on transfer from a native-spin
   source and on restart. Check the magnetic-site mask, energy, atomic
   forces and magnetic forces on independent configurations. Reverse all
@@ -153,12 +163,14 @@ supply atomic moments. Native spin cannot be combined with
 
 ## Export the validated potential
 
-Select the numbered target checkpoint using validation results. For the
-single-task DPA4.5 example, run from `water/downstream/`.
+Select the numbered target checkpoint using validation results. From
+`water/`, export the ordinary fine-tuned DPA4.5 potential below. The
+source checkpoint has the same filename under `dpa4.5/`. To export the
+merged experts instead, select `merged.pt` and use a separate output.
 
 ```bash
-dp freeze -c dpa4.5/model.ckpt-2.pt -o tuned.pt2
-dp test -m tuned.pt2 -s datasets/water/tiny -n 0
+dp freeze -c downstream/dpa4.5/model.ckpt-2.pt -o downstream/tuned.pt2
+dp test -m downstream/tuned.pt2 -s datasets/water/tiny -n 0
 ```
 
 Use full neighborhoods. DPA4 and DPA4.5 do not support `--compress`.

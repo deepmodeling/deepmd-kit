@@ -20,7 +20,7 @@ from deepmd.dpmodel.neighbor.neighbor_stat import (
 )
 from deepmd.dpmodel.spin import (
     DEFAULT_SPIN_SCHEME,
-    is_native_spin_scheme,
+    parse_spin_scheme,
     virtual_neighbor_slots,
 )
 
@@ -31,9 +31,6 @@ if TYPE_CHECKING:
 
     import numpy as np
 
-    from deepmd.data.array.system import (
-        DeepmdDataSystem,
-    )
     from deepmd.data.sources import (
         NeighborStatData,
     )
@@ -43,14 +40,21 @@ log = logging.getLogger(__name__)
 
 def parse_auto_sel_ratio(sel: str) -> float:
     """Read the multiplier of an automatic selection specification."""
-    words = sel.split(":") if isinstance(sel, str) else []
-    if not words or words[0] != "auto" or len(words) > 2:
-        raise RuntimeError(f"invalid auto sel format {sel}")
-    ratio = 1.1 if len(words) == 1 else float(words[1])
+    message = (
+        "Expected 'auto' or 'auto:<factor>' with a positive finite factor, "
+        f"got {sel!r}."
+    )
+    parts = sel.split(":") if isinstance(sel, str) else []
+    if not parts or parts[0] != "auto" or len(parts) > 2:
+        raise RuntimeError(message)
+    if len(parts) == 1:
+        return 1.1
+    try:
+        ratio = float(parts[1])
+    except ValueError:
+        raise ValueError(message) from None
     if not math.isfinite(ratio) or ratio <= 0:
-        raise ValueError(
-            f"Expected a positive finite selection multiplier, got {sel!r}"
-        )
+        raise ValueError(message)
     return ratio
 
 
@@ -76,8 +80,9 @@ class UpdateSel:
         self._model_types = self._data_types
         self._recorded = recorded or {}
         spin = self._recorded.get("spin")
-        self._virtual = spin is not None and not is_native_spin_scheme(
-            spin.get("scheme", DEFAULT_SPIN_SCHEME)
+        self._virtual = (
+            spin is not None
+            and parse_spin_scheme(spin.get("scheme", DEFAULT_SPIN_SCHEME)) is None
         )
         self._stats: dict[tuple[float, bool], tuple[float, np.ndarray]] = {}
 
@@ -122,7 +127,7 @@ class UpdateSel:
         elif isinstance(saved, (int, list)):
             # Equal total widths can still allocate different species to the
             # statistics and weights of a bounded descriptor.
-            if self._limits(sel, mixed_type, config) != self._limits(
+            if self._slot_layout(sel, mixed_type, config) != self._slot_layout(
                 saved, mixed_type, config
             ):
                 raise ValueError(
@@ -133,23 +138,40 @@ class UpdateSel:
             return sel
 
         counts = self._counts(rcut, mixed_type)
-        limits = self._limits(sel, mixed_type, config)
-        for index, (count, limit) in enumerate(zip(counts, limits, strict=False)):
-            # A zero quota explicitly excludes a species.
-            if limit and count > limit:
+        limits = [sel] if isinstance(sel, int) else sel
+        if mixed_type:
+            total = sum(limits)
+            if total and counts[0] > total:
                 log.warning(
-                    "sel of type %d is not enough! The expected value is "
-                    "not less than %d, but you set it to %d. The accuracy "
-                    "of your model may get worse.",
+                    "The largest neighborhood contains %d atoms within %g Å, "
+                    "exceeding %s=%d.",
+                    counts[0],
+                    rcut,
+                    field,
+                    total,
+                )
+            return sel
+
+        # Only physical species appear in the survey. A zero quota excludes
+        # the species, and virtual slots have no separate observed counts.
+        for index, limit in enumerate(limits[: len(counts)]):
+            if limit and counts[index] > limit:
+                log.warning(
+                    "The largest neighborhood contains %d atoms of type %d "
+                    "within %g Å, exceeding %s[%d]=%d.",
+                    counts[index],
                     index,
-                    count,
+                    rcut,
+                    field,
+                    index,
                     limit,
                 )
         return sel
 
-    def _limits(
+    def _slot_layout(
         self, sel: int | list[int], mixed_type: bool, config: dict
     ) -> list[int]:
+        """Compare restart capacities in the slot order seen by the descriptor."""
         limits = [sel] if isinstance(sel, int) else sel
         if mixed_type:
             return [sum(limits)]
@@ -165,61 +187,30 @@ class UpdateSel:
                 "Neighbor selection 'auto' or 'auto:factor' requires statistics. "
                 "Set explicit counts or omit --skip-neighbor-stat."
             )
+        data = self._get_data()
+        source_types = (
+            self._data_types if mixed_type else data.get_type_map() or self._data_types
+        )
         key = (rcut, mixed_type)
         if key not in self._stats:
-            self._stats[key] = self.get_nbor_stat(
-                self._get_data(), self._data_types, rcut, mixed_type=mixed_type
+            self._stats[key] = self.neighbor_stat.measure(
+                data, source_types, rcut, mixed_type=mixed_type
             )
         counts = self._stats[key][1]
-        if mixed_type or not self._data_types or self._model_types == self._data_types:
+        if mixed_type or not self._model_types:
             return counts
-        # A component can also support elements absent from the parent task.
-        by_type = dict(zip(self._data_types, counts, strict=True))
+        if len(counts) != len(source_types):
+            raise ValueError(
+                f"Neighbor statistics measured {len(counts)} atom types, "
+                f"but type_map {source_types} defines {len(source_types)}."
+            )
+        if self._model_types == source_types:
+            return counts
+        # Align measured counts to the component's type order, zeroing absent species.
+        by_type = dict(zip(source_types, counts, strict=True))
         return [by_type.get(element, 0) for element in self._model_types]
 
-    def wrap_up_4(self, xx: float) -> int:
-        return 4 * ((int(xx) + 3) // 4)
-
-    def get_nbor_stat(
-        self,
-        train_data: DeepmdDataSystem | NeighborStatData,
-        type_map: list[str] | None,
-        rcut: float,
-        mixed_type: bool = False,
-    ) -> tuple[float, np.ndarray]:
-        """Get the neighbor statistics of the data.
-
-        Parameters
-        ----------
-        train_data : DeepmdDataSystem or NeighborStatData
-            The training data.
-        type_map : Optional[list[str]]
-            The type map.
-        rcut : float
-            The cutoff radius.
-        mixed_type : bool, optional
-            Whether to mix the types.
-
-        Returns
-        -------
-        min_nbor_dist : float
-            The minimum neighbor distance.
-        max_nbor_size : np.ndarray
-            The maximum neighbor size.
-        """
-        map_ntypes = 0 if type_map is None else len(type_map)
-        ntypes = max(map_ntypes, train_data.get_ntypes())
-        neistat = self.neighbor_stat(ntypes, rcut, mixed_type=mixed_type)
-        return neistat.get_stat(train_data)
-
-    def get_min_nbor_dist(
-        self,
-        train_data: DeepmdDataSystem | NeighborStatData,
-    ) -> float:
-        min_nbor_dist, _ = self.get_nbor_stat(
-            train_data,
-            None,  # type_map doesn't affect min_nbor_dist
-            1e-6,  # we don't need the max_nbor_size
-            mixed_type=True,  # mixed_types doesn't affect min_nbor_dist
-        )
-        return min_nbor_dist
+    @staticmethod
+    def wrap_up_4(value: float) -> int:
+        """Discard the fractional part before rounding up to a multiple of four."""
+        return 4 * ((int(value) + 3) // 4)

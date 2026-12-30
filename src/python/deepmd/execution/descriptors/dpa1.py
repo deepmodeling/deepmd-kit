@@ -27,7 +27,6 @@ from deepmd.execution.descriptors.base_descriptor import (
 )
 from deepmd.execution.descriptors.se import (
     TabulatedSE,
-    table_parameters,
 )
 from deepmd.execution.layers.network import (
     TypeEmbedNet,
@@ -57,6 +56,7 @@ class DescrptBlockSeAtten(DescriptorModule, attention.DescrptBlockSeAtten):
     """Embedding and attention state shared by DPA1 and DPA2 RepInit."""
 
     _pair_exclude_mask_cls = PairExcludeMask
+    _table_context = staticmethod(torch.no_grad)
     _attention_cls = NeighborGatedAttention
 
     def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
@@ -69,6 +69,13 @@ class AttentionDescriptor(GraphLowerState, TabulatedSE):
     """Bind the type table and optional radial splines of a stripped embedding."""
 
     _type_embedding_cls = TypeEmbedNet
+    _check_compression_exclusions = False
+
+    def validate_compression(self) -> None:
+        """Check the tabulation prerequisites without binding weights."""
+        super().validate_compression()
+        block = self._compression_block()
+        block.validate_compression(check_exclusions=self._check_compression_exclusions)
 
     def enable_compression(
         self,
@@ -79,25 +86,23 @@ class AttentionDescriptor(GraphLowerState, TabulatedSE):
         check_frequency: int = -1,
     ) -> None:
         """Precompute type gates and tabulate radial embeddings without attention."""
-        if self.compress:
-            raise ValueError("Compression is already enabled.")
+        self.validate_compression()
         block = self._compression_block()
-        block.validate_compression()
+        radial = block.tabulates_radial_embedding()
         with torch.no_grad():
             gates = block.strip_type_table(self.type_embedding())
-        if block.attn_layer == 0:
-            self.compress_data, self.compress_info = table_parameters(
+        if radial:
+            self._tabulate(
                 block,
                 min_nbor_dist,
                 table_extrapolate,
                 table_stride_1,
                 table_stride_2,
                 check_frequency,
-                training=self.training,
             )
 
         set_buffer(self, "type_embd_data", gates)
-        self.geo_compress = block.attn_layer == 0
+        self.geo_compress = radial
         self.compress = True
 
 
@@ -129,9 +134,6 @@ class DPA1Common(AttentionDescriptor):
                 if alias in state_dict:
                     state_dict.setdefault(prefix + name, state_dict.pop(alias))
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-
-    def _environment_blocks(self) -> tuple[DescriptorModule, ...]:
-        return (self.se_atten,)
 
 
 class DescrptDPA1(DPA1Common, DescrptDPA1DP):

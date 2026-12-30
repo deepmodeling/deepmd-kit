@@ -8,6 +8,10 @@ Modules
     rotation, the radial degree mixer, the gated mixing stack, the inverse
     rotation, the attention weighting and the destination reduction, plus its
     analytic backward.
+:mod:`.so2_conv_train`
+    Trainable SO(2) value path with a force-loss double backward.
+:mod:`.wigner_runs`
+    Packed Wigner rows for convolution and zonal embedding.
 :mod:`.wigner_dense`
     The fused dense Wigner build: the packed block-diagonal pair
     ``(D_full, Dt_full)`` evaluated from edge quaternions as fitted sparse
@@ -21,19 +25,3 @@ Modules
 :mod:`.edge_radial`
     The fused cutoff envelope and radial basis of the pair distance.
 """
-
-from .so2_conv import (
-    SO2ConvCuda,
-    WignerRuns,
-    make_cuda_so2_conv,
-    op_available,
-    runs_op_available,
-)
-
-__all__ = [
-    "SO2ConvCuda",
-    "WignerRuns",
-    "make_cuda_so2_conv",
-    "op_available",
-    "runs_op_available",
-]

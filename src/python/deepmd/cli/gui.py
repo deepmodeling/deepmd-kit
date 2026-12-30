@@ -5,6 +5,7 @@ import argparse
 
 from .arguments import (
     command,
+    configure_logging,
 )
 
 
@@ -32,6 +33,7 @@ def add_command(commands: argparse._SubParsersAction) -> None:
 
 
 def _gui(args: argparse.Namespace) -> None:
+    configure_logging(args)
     try:
         from dpgui import (
             start_dpgui,

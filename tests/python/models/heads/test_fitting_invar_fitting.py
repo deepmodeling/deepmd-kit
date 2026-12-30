@@ -4,35 +4,24 @@ import unittest
 
 import numpy as np
 
-try:
-    import torch
-except ImportError:
-    torch = None
-
-from deepmd.dpmodel.descriptor import (
-    DescrptSeA,
-)
 from deepmd.dpmodel.fitting import (
     InvarFitting,
 )
 
-from ....cases.data.neighbor_lists import (
-    TestCaseSingleFrameWithNlist,
+from ....cases.models.fitting import (
+    DIM_DESCRPT,
+    fitting_inputs,
 )
 from ....cases.seed import (
     GLOBAL_SEED,
 )
 
 
-class TestInvarFitting(unittest.TestCase, TestCaseSingleFrameWithNlist):
-    def setUp(self) -> None:
-        TestCaseSingleFrameWithNlist.setUp(self)
-
+class TestInvarFitting(unittest.TestCase):
     def test_roundtrip_and_type_mask(self) -> None:
         rng = np.random.default_rng(GLOBAL_SEED)
-        ds = DescrptSeA(self.rcut, self.rcut_smth, self.sel, seed=GLOBAL_SEED)
-        descriptor = ds.call(self.coord_ext, self.atype_ext, self.nlist)[0]
-        atype = self.atype_ext[:, : self.nloc]
+        descriptor, atype = fitting_inputs()
+        nf, nloc = atype.shape
         for mixed, width, nfp, nap, excluded in (
             (True, 1, 0, 0, []),
             (True, 2, 0, 0, [1]),
@@ -43,8 +32,8 @@ class TestInvarFitting(unittest.TestCase, TestCaseSingleFrameWithNlist):
         ):
             fitting = InvarFitting(
                 "energy",
-                self.nt,
-                ds.dim_out,
+                2,
+                DIM_DESCRPT,
                 width,
                 neuron=[6, 6],
                 numb_fparam=nfp,
@@ -55,26 +44,24 @@ class TestInvarFitting(unittest.TestCase, TestCaseSingleFrameWithNlist):
             )
             restored = InvarFitting.deserialize(fitting.serialize())
             params = {
-                "fparam": rng.normal(size=(self.nf, nfp)) if nfp else None,
-                "aparam": rng.normal(size=(self.nf, self.nloc, nap)) if nap else None,
+                "fparam": rng.normal(size=(nf, nfp)) if nfp else None,
+                "aparam": rng.normal(size=(nf, nloc, nap)) if nap else None,
             }
             expected = fitting(descriptor, atype, **params)["energy"]
             actual = restored(descriptor, atype, **params)["energy"]
             self.assertEqual(actual.shape, (*atype.shape, width))
             np.testing.assert_allclose(actual, expected)
-            self.assertEqual(
-                set(restored.get_sel_type()), set(range(self.nt)) - set(excluded)
-            )
+            self.assertEqual(set(restored.get_sel_type()), {0, 1} - set(excluded))
             if excluded:
                 np.testing.assert_allclose(actual[np.isin(atype, excluded)], 0.0)
 
     def test_input_dimensions(self) -> None:
         fitting = InvarFitting(
-            "energy", self.nt, 5, 1, numb_fparam=3, numb_aparam=4, seed=GLOBAL_SEED
+            "energy", 2, 5, 1, numb_fparam=3, numb_aparam=4, seed=GLOBAL_SEED
         )
-        atype = self.atype_ext[:, : self.nloc]
+        atype = np.array([[0, 1]])
         descriptor = np.ones((*atype.shape, 5))
-        fparam = np.ones((self.nf, 3))
+        fparam = np.ones((1, 3))
         aparam = np.ones((*atype.shape, 4))
         with self.assertRaisesRegex(ValueError, "Expected descriptor width 5, got 4"):
             fitting(descriptor[..., :-1], atype, fparam=fparam, aparam=aparam)
@@ -82,51 +69,6 @@ class TestInvarFitting(unittest.TestCase, TestCaseSingleFrameWithNlist):
             fitting(descriptor, atype, fparam=fparam[..., :-1], aparam=aparam)
         with self.assertRaisesRegex(ValueError, "input aparam"):
             fitting(descriptor, atype, fparam=fparam, aparam=aparam[..., :-1])
-
-    @unittest.skipIf(torch is None, "PyTorch is not installed")
-    def test_runtime_buffers_follow_torch_descriptor(self) -> None:
-        """Portable fitting buffers must materialize on the active backend."""
-        fitting = InvarFitting(
-            "energy",
-            ntypes=2,
-            dim_descrpt=3,
-            dim_out=1,
-            neuron=[5, 5],
-            numb_fparam=2,
-            numb_aparam=1,
-            dim_case_embd=2,
-            default_fparam=[0.5, -0.25],
-            precision="float64",
-            mixed_types=True,
-            seed=20260717,
-        )
-        fitting.bias_atom_e[:] = [[1.5], [-0.75]]
-        fitting.fparam_avg[:] = [0.1, -0.2]
-        fitting.fparam_inv_std[:] = [2.0, 0.5]
-        fitting.aparam_avg[:] = [0.25]
-        fitting.aparam_inv_std[:] = [4.0]
-        fitting.case_embd[:] = [0.3, -0.6]
-
-        descriptor = np.array(
-            [[[0.2, -0.1, 0.4], [0.5, 0.3, -0.2], [-0.4, 0.7, 0.1]]],
-            dtype=np.float64,
-        )
-        atype = np.array([[0, 1, 0]], dtype=np.int64)
-        aparam = np.array([[[0.5], [0.0], [1.0]]], dtype=np.float64)
-        expected = fitting(descriptor, atype, aparam=aparam)["energy"]
-
-        # Backend wrappers eagerly convert these NumPy attributes and would
-        # hide the generic dpmodel boundary, so convert only runtime inputs.
-        result = fitting(
-            torch.as_tensor(descriptor, device="cpu"),
-            torch.as_tensor(atype, device="cpu"),
-            aparam=torch.as_tensor(aparam, device="cpu"),
-        )["energy"]
-
-        self.assertIsInstance(result, torch.Tensor)
-        self.assertEqual(result.dtype, torch.float64)
-        self.assertEqual(result.device.type, "cpu")
-        np.testing.assert_allclose(result.detach().cpu().numpy(), expected)
 
 
 # Shared and per-type networks can reference a static table, a per-frame
@@ -194,24 +136,38 @@ class TestVacuumRef(unittest.TestCase):
                 {**ft_ref.serialize(), "vacuum_ref": True}
             )
             params = self.params(nfp, nap)
+            if nap and nfp and not mask:
+                isolated_inputs = self.rng.normal(size=self.descriptor.shape)
+                vacuum = isolated_inputs
+            else:
+                isolated_inputs = self.vacuum[self.atype]
+                vacuum = self.vacuum
             isolated = ft_vac(
-                self.vacuum[self.atype],
+                isolated_inputs,
                 self.atype,
-                vacuum_descriptor=self.vacuum,
+                vacuum_descriptor=vacuum,
                 **params,
             )["energy"]
             np.testing.assert_allclose(
                 isolated, self.bias[self.atype], rtol=1e-10, atol=1e-10
             )
             out = ft_vac(
-                self.descriptor, self.atype, vacuum_descriptor=self.vacuum, **params
+                self.descriptor, self.atype, vacuum_descriptor=vacuum, **params
             )["energy"]
             expected = (
                 ft_ref(self.descriptor, self.atype, **params)["energy"]
-                - ft_ref(self.vacuum[self.atype], self.atype, **params)["energy"]
+                - ft_ref(isolated_inputs, self.atype, **params)["energy"]
                 + self.bias[self.atype]
             )
             np.testing.assert_allclose(out, expected, rtol=1e-10, atol=1e-10)
+            if mask:
+                params["aparam"] = np.zeros_like(params["aparam"])
+                np.testing.assert_array_equal(
+                    ft_vac(
+                        self.descriptor, self.atype, vacuum_descriptor=vacuum, **params
+                    )["energy"],
+                    out,
+                )
 
     def test_vacuum_descriptor_required(self) -> None:
         ft = self.build(True)

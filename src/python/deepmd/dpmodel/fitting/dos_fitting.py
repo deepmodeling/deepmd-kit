@@ -4,14 +4,8 @@ from typing import (
     ClassVar,
 )
 
-import numpy as np
-
 from deepmd.dpmodel.array_api import (
     Array,
-    to_numpy_array,
-)
-from deepmd.dpmodel.binding import (
-    set_buffer,
 )
 from deepmd.dpmodel.fitting.invar_fitting import (
     InvarFitting,
@@ -36,14 +30,18 @@ from deepmd.dpmodel.serialization import (
 
 @InvarFitting.register("dos")
 class DOSFittingNet(InvarFitting):
-    # Compose rather than replace the base documentation so AutoAPI/numpydoc
-    # retains the fitting equations and complete Parameters section.
-    __doc__ = r"""Fit DOS vectors :math:`\mathbf D_i=F_\theta(\mathcal D_i)`.
+    """Predict a density-of-states vector per atom with :class:`InvarFitting`.
 
-        """ + (InvarFitting.__doc__ or "")
+    Each vector has ``numb_dos`` energy bins, with an optional ``bias_dos``
+    row for each type.
+    """
 
     output_kind: ClassVar[str] = "dos"
-    bias_dos: Array
+
+    @property
+    def bias_dos(self) -> Array:
+        """Return the DOS bias in the current element order."""
+        return self.bias_atom_e
 
     def __init__(
         self,
@@ -57,7 +55,7 @@ class DOSFittingNet(InvarFitting):
         dim_case_embd: int = 0,
         bias_dos: Array | None = None,
         rcond: float | None = None,
-        trainable: bool | list[bool] = True,
+        trainable: bool | list[bool] | None = True,
         activation_function: str = "tanh",
         precision: str = DEFAULT_PRECISION,
         mixed_types: bool = False,
@@ -66,14 +64,9 @@ class DOSFittingNet(InvarFitting):
         type_map: list[str] | None = None,
         seed: int | list[int] | None = None,
         default_fparam: list | None = None,
+        *,
+        network_records: dict | None = None,
     ) -> None:
-        set_buffer(
-            self,
-            "bias_dos",
-            bias_dos
-            if bias_dos is not None
-            else np.zeros((ntypes, numb_dos), dtype=DEFAULT_PRECISION),
-        )
         super().__init__(
             var_name="dos",
             ntypes=ntypes,
@@ -95,6 +88,7 @@ class DOSFittingNet(InvarFitting):
             type_map=type_map,
             seed=seed,
             default_fparam=default_fparam,
+            network_records=network_records,
         )
 
     def output_def(self) -> FittingOutputDef:
@@ -104,10 +98,7 @@ class DOSFittingNet(InvarFitting):
                     self.var_name,
                     [self.dim_out],
                     reducible=True,
-                    r_differentiable=False,
-                    c_differentiable=False,
                 ),
-                *self._middle_output_def(),
             ]
         )
 
@@ -116,20 +107,10 @@ class DOSFittingNet(InvarFitting):
         data = data.copy()
         check_version_compatibility(data.pop("@version", 1), 5, 1)
         data["numb_dos"] = data.pop("dim_out")
-        data.pop("tot_ener_zero", None)
         data.pop("var_name", None)
-        data.pop("layer_name", None)
-        data.pop("use_aparam_as_mask", None)
-        data.pop("spin", None)
-        data.pop("atom_ener", None)
+        cls._drop_fixed_options(data)
         return super().deserialize(data)
 
     def serialize(self) -> dict:
         """Serialize the fitting to dict."""
-        dd = {
-            **super().serialize(),
-            "type": "dos",
-        }
-        dd["@variables"]["bias_atom_e"] = to_numpy_array(self.bias_atom_e)
-
-        return dd
+        return {**super().serialize(), "type": "dos"}

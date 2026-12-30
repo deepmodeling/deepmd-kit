@@ -135,6 +135,16 @@ pairs and has quadratic cost. `periodic` defaults to `false` and rejects
 cells. With `periodic: true`, frames without a cell still use the direct
 sum. Keep different boundary conditions in separate batches.
 
+Check the direct sum with two identical isolated atoms. Use one LES
+channel with `kernel.trainable` false, `descriptor.add_chg_spin_ebd` true
+and `charge_constraint.source` set to `charge_spin`. Set the total
+charge to +2 and keep the multiplicity fixed. Use two separations
+`r1` and `r2` in Å beyond the local cutoff with no pair exclusions
+or other atomic inputs. Symmetry and the constraint give each atom
+charge +1. The local energies cancel, so `E(r2) - E(r1)` should equal
+`14.3996 × [K(r2) - K(r1)]` in eV. Periodic translation alone cannot
+check this contribution.
+
 For periodic data supply a nonsingular `set.*/box.npy` of shape
 `(frames, 9)` with the three lattice vectors as rows in Å. The
 reciprocal sum removes the free-space self interaction and omits the
@@ -154,6 +164,15 @@ It sets the relative weight at the wave-number cutoff `k_max`. The
 default mesh spacing is `0.75 π / k_max`. Set `decouple_k_grid: true`
 to keep the initial cutoff as the kernel trains. Check convergence on
 your largest and most skewed cells as well as at typical dimensions.
+A shared PME mesh satisfies the spacing limit for all cells in a batch.
+Batching a small cell with a larger one can refine that mesh and change
+the result slightly. Compare the same frame alone and in a mixed batch
+when establishing the mesh tolerance.
+
+If recalibrating with `dp change-bias --mode set`, check the charge
+network's input statistics and any fixed reciprocal bounds. Calibration
+updates the statistics and can initialize missing bounds. Recheck forces
+and energies across the range of cells.
 
 ## Check combinations and deployment
 
@@ -166,12 +185,12 @@ your largest and most skewed cells as well as at typical dimensions.
 - For `linear_ener` put `long_range` on a learned submodel and pair
   exclusions on the composition. A periodic long-range term must be
   the only long-range term in the combination.
-- CPU training with compiled PME requires PyTorch 2.13 or later.
-  Use `training.enable_compile: false` for earlier versions. Periodic
-  `.pt2` export without the CUDA long-range operator requires PyTorch
-  2.12 or later. A frozen model uses PME for periodic frames even
-  after `fixed` or `ragged` training. Check the reloaded energy, forces
-  and virial against the same checkpoint on the same cells.
+- For the supported PyTorch builds, see
+  `dp skills read deepmd-install references/packages.md`. To train
+  without compilation, set `training.enable_compile` to `false`.
+- A frozen model uses PME for periodic frames even after `fixed` or
+  `ragged` training. Check the reloaded energy, forces and virial against
+  the same checkpoint on the same cells.
 - In LAMMPS use `pair_style deepmd` with a `.pt2` model, enable
   `atom_modify map yes` before reading the system, and select three
   periodic axes or none. A separate electrostatic solver for these
@@ -179,21 +198,18 @@ your largest and most skewed cells as well as at typical dimensions.
   deviation run, include a long-range term in every model.
 
 For a periodic `deepmd/kk` run or multi-rank long-range simulation, use
-a compatible compressed DPA4C CUDA package. The long-range operator
-requires an NVIDIA target, at most 32 SOG terms, spline order at most
-12, no pair exclusions and a charge network without frame or atomic
-parameters. A single block without bridging allows up to eight channels.
-For bridging or multiple blocks use one channel and a `float32` charge
-network with `tanh` or `silu` layers of widths divisible by four, with
-`resnet_dt` off and no width-doubling residuals. Check the first hidden
-layer against the input width too. Use `--lower-kind auto`, keep
-`DP_AMP_INFER=0` and `DP_TF32_INFER=0` and verify the selected execution
-path. Without this operator use a single rank and host `deepmd` for
-periodic systems.
+a compatible compressed DPA4C CUDA package. Before training, check
+the separate requirements for `charge_net` and `fitting_net` in the
+compression guide below. Use `--lower-kind auto`, `DP_AMP_INFER=0` and
+`DP_TF32_INFER=0`. After reloading, expect `lower_input_kind` to be
+`dpa_canonical` and `canonical_has_long_range` to be `true`. Confirm
+actual operator execution in a GPU trace. Without this operator, use one
+rank and the host `deepmd` style for periodic systems.
 
 ```sh
 dp skills read deepmd-model references/short-range.md
-dp skills read deepmd-freeze
+dp skills read deepmd-freeze references/compression.md
+dp skills read deepmd-freeze references/gpu.md
 dp skills read lammps-deepmd
 ```
 

@@ -5,6 +5,9 @@ from __future__ import (
     annotations,
 )
 
+from itertools import (
+    chain,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -15,16 +18,17 @@ import numpy as np
 from deepmd.data.array.reader import (
     DeepmdData,
 )
-from deepmd.data.sampling import (
-    test_chunk_atoms,
+from deepmd.data.paths import (
+    system_files,
 )
 from deepmd.evaluation.inputs import (
-    add_model_conditions,
+    ENERGY_LABELS,
     evaluate_batch,
+    evaluation_batches,
     model_conditions,
 )
-from deepmd.evaluation.metrics import (
-    real_atom_mask,
+from deepmd.files import (
+    check_output_paths,
 )
 
 if TYPE_CHECKING:
@@ -33,6 +37,9 @@ if TYPE_CHECKING:
         Sequence,
     )
 
+    from deepmd.data.fields import (
+        DataRequirementItem,
+    )
     from deepmd.infer import (
         DeepPot,
     )
@@ -44,6 +51,10 @@ def _component_deviation(
     """Return the componentwise RMS over models and its reference."""
     if reference is None:
         reference = np.mean(values, axis=0)
+    elif reference.shape != values.shape[1:]:
+        raise ValueError(
+            f"Expected reference shape {values.shape[1:]}, got {reference.shape}."
+        )
     residual = values - reference
     np.square(residual, out=residual)
     return np.sqrt(np.mean(residual, axis=0)), reference
@@ -165,6 +176,51 @@ def write_model_devi_out(
     return devi
 
 
+def _ensemble_inputs(
+    models: Sequence[DeepPot],
+) -> tuple[list[str], tuple[DataRequirementItem, ...]]:
+    """Bind an agreed element order and the strictest condition requirements."""
+    if not models:
+        raise ValueError("Model deviation requires at least one energy model.")
+    elements = models[0].get_type_map()
+    fields = {item.key: item for item in model_conditions(models[0])}
+    for model in models[1:]:
+        if model.get_type_map() != elements:
+            raise RuntimeError("The models do not have the same type map.")
+        conditions = model_conditions(model)
+        if len(conditions) != len(fields):
+            raise ValueError("Model deviation requires the same condition fields.")
+        for item in conditions:
+            current = fields.get(item.key)
+            if current is None or (current.ndof, current.atomic) != (
+                item.ndof,
+                item.atomic,
+            ):
+                raise ValueError(
+                    f"Inconsistent condition {item.key!r} in model deviation."
+                )
+            if item.must:
+                fields[item.key] = item
+    return elements, tuple(fields.values())
+
+
+def _reference(name: str, value: np.ndarray, nframes: int, natoms: int) -> np.ndarray:
+    """Restore component axes before removing empty frames."""
+    shape, alternate = {
+        "energy": ((nframes, 1), (nframes,)),
+        "virial": ((nframes, 9), (nframes, 3, 3)),
+        "force": ((nframes, natoms, 3), (nframes, natoms * 3)),
+    }[name]
+    array = np.asarray(value)
+    if array.shape not in (shape, alternate) and not (
+        nframes == 1 and array.shape in (shape[1:], alternate[1:])
+    ):
+        raise ValueError(
+            f"Expected {name} reference shape {shape} or {alternate}, got {array.shape}."
+        )
+    return array.reshape(shape)
+
+
 def calc_model_devi(
     coord: np.ndarray,
     box: np.ndarray | None,
@@ -195,19 +251,21 @@ def calc_model_devi(
         Shared types with shape (natoms,) or mixed types with shape
         (nframes, natoms). A type of -1 denotes a padding slot.
     models : sequence of DeepPot
-        Open energy models with the same element order.
+        Open energy models with the same element order and condition fields.
     fname : str, optional
         Append results to this file.
     frequency : int, optional
         Simulation steps between successive frames.
     mixed_type : bool, optional
-        Whether the types depend on the frame.
+        Accepted for compatibility. The shape of ``atype`` determines the layout.
     fparam, aparam : np.ndarray, optional
         Frame and atomic parameters, shared by all models.
     real_data : mapping, optional
         Reference energy and virial per real atom and atomic forces, keyed
-        by ``energy``, ``virial`` and ``force``. Omitted fields yield NaN.
-        A value of None selects the ensemble mean.
+        by ``energy``, ``virial`` and ``force``. Each frame contains one energy,
+        nine virial components and three force components per atom in input
+        order. The component axes may be flattened within each frame.
+        Omitted fields yield NaN. A value of None selects the ensemble mean.
     atomic : bool, optional
         Include each atom's force deviation in input order.
     relative, relative_v : float, optional
@@ -231,14 +289,51 @@ def calc_model_devi(
     >>> from deepmd.evaluation.model_devi import calc_model_devi
     >>> from deepmd.infer import DeepPot
     >>> import numpy as np
-    >>> coord = np.array([[1, 0, 0], [0, 0, 1.5], [1, 0, 3]]).reshape([1, -1])
-    >>> cell = np.diag(10 * np.ones(3)).reshape([1, -1])
-    >>> atype = [1, 0, 1]
+    >>> coord = np.array([[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]]])
+    >>> cell = 10 * np.eye(3)[None, ...]
     >>> with DeepPot("model.000.pt2") as first, DeepPot("model.001.pt2") as second:
+    ...     elements = first.get_type_map()
+    ...     assert elements == second.get_type_map()
+    ...     atype = [elements.index(symbol) for symbol in ("O", "H", "H")]
     ...     model_devi = calc_model_devi(coord, cell, atype, [first, second])
     """
-    if not models:
-        raise ValueError("Model deviation requires at least one energy model.")
+    _ensemble_inputs(models)
+    if fname:
+        check_output_paths([fname], (m.model_path for m in models if m.model_path))
+    devi = _deviations(
+        coord,
+        box,
+        atype,
+        models=models,
+        frequency=frequency,
+        real_data=real_data,
+        atomic=atomic,
+        relative=relative,
+        relative_v=relative_v,
+        fparam=fparam,
+        aparam=aparam,
+        charge_spin=charge_spin,
+        spin=spin,
+    )
+    if fname:
+        write_model_devi_out(devi, fname, atomic=atomic)
+    return devi
+
+
+def _deviations(
+    coord: np.ndarray,
+    box: np.ndarray | None,
+    atype: np.ndarray | list[int],
+    *,
+    models: Sequence[DeepPot],
+    real_data: Mapping[str, np.ndarray | None] | None,
+    atomic: bool,
+    relative: float | None,
+    relative_v: float | None,
+    frequency: int = 1,
+    **conditions: np.ndarray | None,
+) -> np.ndarray:
+    """Evaluate a frame batch with a bound model ensemble."""
     atype = np.asarray(atype)
     natoms = atype.shape[-1]
     fields = tuple(
@@ -248,17 +343,7 @@ def calc_model_devi(
     )
     if fields:
         predictions = [
-            model.predict(
-                coord,
-                box,
-                atype,
-                fparam=fparam,
-                aparam=aparam,
-                charge_spin=charge_spin,
-                spin=spin,
-                mixed_type=mixed_type,
-                output=fields,
-            )
+            model.predict(coord, box, atype, output=fields, **conditions)
             for model in models
         ]
         nframes = len(predictions[0][fields[0]])
@@ -268,7 +353,7 @@ def calc_model_devi(
         nframes = (
             len(np.asarray(coord).reshape(-1, natoms, 3)) if natoms else len(coord)
         )
-    mask = real_atom_mask(atype, nframes, natoms)
+    mask = np.broadcast_to(atype >= 0, (nframes, natoms))
     counts = mask.sum(axis=1, keepdims=True)
     valid = slice(None) if counts.all() else counts[:, 0] > 0
     devi = np.full((nframes, 8 + (natoms if atomic else 0)), np.nan, dtype=np.float64)
@@ -278,7 +363,7 @@ def calc_model_devi(
     reference = {
         key: None
         if real_data is None or real_data[key] is None
-        else real_data[key][valid]
+        else _reference(key, real_data[key], nframes, natoms)[valid]
         for key in fields
     }
     if "virial" in reference:
@@ -301,15 +386,13 @@ def calc_model_devi(
         energies = np.stack([pred["energy"][valid] for pred in predictions])
         energies /= counts[valid]
         devi[valid, 7] = calc_model_devi_e(energies, reference["energy"])
-    if fname:
-        write_model_devi_out(devi, fname, atomic=atomic)
     return devi
 
 
 def _references(data: dict[str, Any]) -> dict[str, np.ndarray]:
     """Convert only measured labels to the public per-atom convention."""
     types = data["type"]
-    counts = real_atom_mask(types, *types.shape).sum(axis=1, keepdims=True)
+    counts = (types >= 0).sum(axis=1, keepdims=True)
     refs = {}
     for key in ("energy", "virial"):
         if data["find_" + key]:
@@ -318,7 +401,7 @@ def _references(data: dict[str, Any]) -> dict[str, np.ndarray]:
                 values, counts, where=counts > 0, out=np.full_like(values, np.nan)
             )
     if data["find_force"]:
-        refs["force"] = data["force"].reshape(*types.shape, 3)
+        refs["force"] = data["force"]
     return refs
 
 
@@ -332,36 +415,27 @@ def make_model_devi(
     atomic: bool = False,
     relative: float | None = None,
     relative_v: float | None = None,
-) -> list[np.ndarray]:
+) -> None:
     """Append one block of deviations per system in trajectory order.
 
-    The open models must share the element order and input conditions.
+    All models must agree on element order, field names, widths and per-frame
+    or per-atom layout. Each model must supply its own default for any
+    omitted optional input. Explicit zeros are passed to every model.
+
     Each system starts at step zero with ``frequency`` steps between frames.
     With ``real_error``, compute RMS errors against available measurements.
     Missing labels yield NaN. Each system must provide at least one energy,
     force or virial label. The remaining options follow :func:`calc_model_devi`.
-
-    Returns
-    -------
-    list of np.ndarray
-        One array of statistics per system, in file order.
     """
-    if not models:
-        raise ValueError("Model deviation requires at least one energy model.")
-    first = models[0]
-    tmap = first.get_type_map()
-    if any(model.get_type_map() != tmap for model in models[1:]):
-        raise RuntimeError("The models do not have the same type map.")
-    conditions = model_conditions(first)
+    tmap, conditions = _ensemble_inputs(models)
+    sources = (model.model_path for model in models if model.model_path)
+    check_output_paths([output], chain(sources, system_files(systems)))
+    uniform_state = any(model.requires_uniform_charge_spin for model in models)
+    fields = [*conditions, *ENERGY_LABELS] if real_error else list(conditions)
 
-    results = []
     for path in systems:
         dataset = DeepmdData(path, shuffle_test=False, type_map=tmap, sort_atoms=False)
-        add_model_conditions(dataset, conditions)
-        if real_error:
-            dataset.add("energy", 1, high_prec=True)
-            dataset.add("force", 3, atomic=True)
-            dataset.add("virial", 9)
+        dataset.add_data_requirements(fields)
 
         # Consecutive chunks have uniform label availability and preserve
         # trajectory order, including frames with no available reference.
@@ -370,7 +444,7 @@ def make_model_devi(
         output_rows[:, 0] = np.arange(dataset.nframes, dtype=np.int64) * frequency
         offset = 0
         has_labels = False
-        for data in dataset.iter_test(chunk_atoms=test_chunk_atoms()):
+        for data in evaluation_batches(dataset, uniform_charge_spin=uniform_state):
             rows = slice(offset, offset + len(data["coord"]))
             offset = rows.stop
             real_data = None
@@ -380,7 +454,7 @@ def make_model_devi(
                     continue
                 has_labels = True
             devi = evaluate_batch(
-                calc_model_devi,
+                _deviations,
                 dataset,
                 data,
                 models=models,
@@ -396,5 +470,4 @@ def make_model_devi(
                 f"--real_error requires energy, force or virial labels in {path}."
             )
         write_model_devi_out(output_rows, output, header=path, atomic=atomic)
-        results.append(output_rows)
-    return results
+        del output_rows

@@ -29,8 +29,18 @@ endfunction()
 # Install metadata with the actual destination supplied to cmake --install. The
 # first pass substitutes build properties and leaves the prefix token.
 function(deepmd_install_config template output destination)
-  configure_file("${template}" "${output}.in" @ONLY)
-  install(CODE "configure_file(\"${output}.in\" \"${output}\" @ONLY)" ${ARGN})
+  if(output MATCHES "[.]h$")
+    set(escape ESCAPE_QUOTES)
+  endif()
+  # An at sign in a Git ref is literal even when it encloses a variable name in
+  # the second pass that binds the installation prefix.
+  foreach(ref IN ITEMS GIT_BRANCH GIT_SUMM)
+    string(REPLACE "@" "@deepmd_at@" ${ref} "${${ref}}")
+  endforeach()
+  configure_file("${template}" "${output}.in" @ONLY ${escape})
+  install(CODE "set(deepmd_at \"@\")
+          configure_file(\"${output}.in\" \"${output}\" @ONLY ${escape})"
+          ${ARGN})
   install(
     FILES "${output}"
     DESTINATION "${destination}"
@@ -56,6 +66,32 @@ function(deepmd_runtime_paths target)
       list(APPEND paths "${origin}/../../torch/lib")
     endif()
     list(APPEND paths "${PyTorch_LIBRARY_PATH}")
+    # CUDA PyTorch extensions directly link toolkit libraries (cudart, cuBLAS,
+    # cuFFT). Resolve the NVIDIA wheel libraries shipped alongside PyTorch
+    # before the host loader cache so wheels and SDKs do not mix toolkit builds
+    # or fail on hosts without a system CUDA installation.
+    if(DEEPMD_PT_CUDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0"
+         AND CUDAToolkit_VERSION VERSION_LESS "14.0")
+        set(_cuda_subdirs "nvidia/cu13/lib")
+      elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.0"
+             AND CUDAToolkit_VERSION VERSION_LESS "13.0")
+        set(_cuda_subdirs "nvidia/cuda_runtime/lib" "nvidia/cublas/lib"
+                          "nvidia/cufft/lib")
+      else()
+        set(_cuda_subdirs)
+      endif()
+      foreach(_subdir IN LISTS _cuda_subdirs)
+        if(BUILD_PY_IF)
+          list(APPEND paths "${origin}/../../${_subdir}")
+        endif()
+        get_filename_component(
+          _cuda_dir "${PyTorch_LIBRARY_PATH}/../../${_subdir}" ABSOLUTE)
+        if(IS_DIRECTORY "${_cuda_dir}")
+          list(APPEND paths "${_cuda_dir}")
+        endif()
+      endforeach()
+    endif()
   endif()
   # MPI wrappers can inject a search path before the target's own origin.
   # Resolve colocated libraries first and retain MPI as an external dependency.

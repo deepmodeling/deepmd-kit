@@ -12,14 +12,9 @@ from typing import (
 import torch
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
-        EdgeCache,
-    )
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
-
-_INT32_MAX = torch.iinfo(torch.int32).max
 
 
 def canonical_slot_csr(
@@ -82,52 +77,3 @@ def canonical_slot_csr(
         order = torch.empty_like(pos).scatter(0, target, slot)
         result[endpoint] = order, ptr.index_select(0, rows) + guard_prefix
     return result
-
-
-def cached_edge_csr(
-    edge_cache: EdgeCache, endpoint: str, n_node: int | torch.SymInt
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the CSR view of one edge endpoint, built once per step.
-
-    Several accelerated operators walk the edges of one endpoint in segment
-    order: the fused convolution and the initial embedding on the CUDA path,
-    the flash aggregation and the rotate-mix backward on the Triton path. They
-    all share one edge set, so the sorted view is built once and kept on the
-    edge cache; whichever consumer runs first pays for it.
-
-    Parameters
-    ----------
-    edge_cache : EdgeCache
-        The step's edge feature cache.
-    endpoint : str
-        ``"dst"`` or ``"src"``.
-    n_node : int or torch.SymInt
-        Number of nodes the endpoint indexes into.
-
-    Returns
-    -------
-    tuple of torch.Tensor
-        The stable sorting permutation with shape (E,) and the row pointer with
-        shape (n_node + 1,), both int64. Stability fixes the within-segment
-        edge order, which is what makes the segment reductions bitwise
-        reproducible.
-    """
-    store = getattr(edge_cache, "csr_cache", None)
-    cached = None if store is None else store.get(endpoint)
-    if cached is not None:
-        return cached
-    key = getattr(edge_cache, endpoint)
-    # A radix sort passes over every bit of its key type. The endpoint indices
-    # lie in [0, n_node), so below 2**31 nodes the int32 narrowing is exact and
-    # halves the passes; the stable permutation of equal key values is unique,
-    # hence identical to the int64 sort. Larger graphs keep the int64 key. A
-    # symbolic node count makes the comparison a shape guard; an exported graph
-    # keeps the int32 branch, whose node count device memory bounds far below
-    # 2**31.
-    sort_key = key.to(torch.int32) if n_node <= _INT32_MAX else key
-    order = torch.argsort(sort_key, dim=0, stable=True)
-    counts = key.new_zeros(n_node).scatter_add(0, key, torch.ones_like(key))
-    row_ptr = torch.cat([counts.new_zeros(1), torch.cumsum(counts, 0)])
-    if store is not None:
-        store[endpoint] = (order, row_ptr)
-    return order, row_ptr

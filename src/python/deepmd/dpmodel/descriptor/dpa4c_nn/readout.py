@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import itertools
 import math
 from typing import (
     TYPE_CHECKING,
@@ -41,6 +42,7 @@ from deepmd.dpmodel.serialization import (
 
 from .bispectrum import (
     build_bispectrum_layout,
+    contract_bispectrum,
     derive_bispectrum_ranks,
 )
 from .geometry import (
@@ -50,6 +52,9 @@ from .geometry import (
     validate_degree_channels,
 )
 from .utils import (
+    deserialize_projection,
+    half_gram,
+    half_gram_layout,
     orthonormal_columns,
 )
 
@@ -136,16 +141,12 @@ class InvariantReadout(NativeOP):
         gram_scale_parts = []
         gram_offsets = [0]
         for width in self.degree_channels[1:]:
-            row, column = np.triu_indices(width)
-            gram_index_parts.append((row * width + column).astype(np.int64))
-            gram_scale_parts.append(np.where(row == column, 1.0, math.sqrt(2.0)))
-            gram_offsets.append(gram_offsets[-1] + row.size)
+            index, scale = half_gram_layout(width, dtype)
+            gram_index_parts.append(index)
+            gram_scale_parts.append(scale)
+            gram_offsets.append(gram_offsets[-1] + index.size)
         set_buffer(self, "gram_index", np.concatenate(gram_index_parts))
-        set_buffer(
-            self,
-            "gram_scale",
-            np.concatenate(gram_scale_parts).astype(dtype),
-        )
+        set_buffer(self, "gram_scale", np.concatenate(gram_scale_parts))
         self.gram_offsets = tuple(gram_offsets)
 
         # === Step 3. Bispectrum layout and low-rank probes ===
@@ -183,15 +184,16 @@ class InvariantReadout(NativeOP):
             )
             # The projection weights are overwritten below, so the basis draw
             # reuses the same child seed to stay reproducible.
-            projection["w"] = orthonormal_columns(
+            weight = orthonormal_columns(
                 width,
                 rank,
                 np.random.default_rng(degree_seed),
                 dtype,
             )
+            projection.set_weight("w", weight)
             self.probe_projections.append(projection)
 
-        self.bispectrum_dim = int(self.probe_index.shape[0])
+        self.bispectrum_dim = layout.dim_out
         self.quartic_dim = self.bispectrum_ranks[0] * self.bispectrum_ranks[1]
 
     def aligned_blocks(self, moments: Any) -> list[Any]:
@@ -207,12 +209,11 @@ class InvariantReadout(NativeOP):
             )
             for degree in range(self.lmax + 1)
         ]
-        aligned = list(blocks)
         for degree, projection in zip(
             self._aligned_degrees, self.channel_alignment, strict=True
         ):
-            aligned[degree] = projection(blocks[degree])
-        return aligned
+            blocks[degree] = projection(blocks[degree])
+        return blocks
 
     def call(
         self,
@@ -232,7 +233,8 @@ class InvariantReadout(NativeOP):
             Flat moment tensor with shape ``(N, S)``, where
             ``S = sum((2 * l + 1) * degree_channels[l])``.
         aligned
-            Optional precomputed aligned degree blocks from :meth:`aligned_blocks`.
+            Optional blocks from :meth:`aligned_blocks` computed with the same
+            moments and channel-alignment weights.
 
         Returns
         -------
@@ -277,33 +279,12 @@ class InvariantReadout(NativeOP):
         list[Any]
             Upper-triangular Gram blocks for degrees one through ``lmax``.
         """
-        device = array_api_compat.device(blocks[0])
-        gram_index = xp_asarray_nodetach(
-            xp,
-            self.gram_index,
-            device=device,
-        )
-        gram_scale = xp_asarray_nodetach(
-            xp,
-            self.gram_scale,
-            device=device,
-        )
-        parts = []
-        for degree, block in enumerate(blocks[1:]):
-            gram = xp.matmul(
-                xp.permute_dims(block, (0, 2, 1)),
-                block,
+        return [
+            half_gram(block, self.gram_index[start:end], self.gram_scale[start:end], xp)
+            for block, (start, end) in zip(
+                blocks[1:], itertools.pairwise(self.gram_offsets), strict=True
             )
-            flat = xp.reshape(
-                gram,
-                (block.shape[0], self.degree_channels[degree + 1] ** 2),
-            )
-            start, end = self.gram_offsets[degree : degree + 2]
-            parts.append(
-                xp.take(flat, gram_index[start:end], axis=1)
-                * gram_scale[None, start:end]
-            )
-        return parts
+        ]
 
     def build_bispectrum(
         self,
@@ -360,7 +341,7 @@ class InvariantReadout(NativeOP):
                 coupling_start, coupling_end = self.coupling_offsets[
                     triple_index : triple_index + 2
                 ]
-                full = self.contract_bispectrum(
+                full = contract_bispectrum(
                     xp.reshape(
                         coupling[coupling_start:coupling_end],
                         (2 * degree_1 + 1, 2 * degree_2 + 1, 2 * degree_3 + 1),
@@ -434,64 +415,6 @@ class InvariantReadout(NativeOP):
         )
         return full, quartic
 
-    def contract_bispectrum(
-        self,
-        coupling: Any,
-        value_1: Any,
-        value_2: Any,
-        value_3: Any,
-        xp: Any,
-    ) -> Any:
-        """Contract one angular coupling without backend-specific ``einsum``.
-
-        Parameters
-        ----------
-        coupling
-            Cartesian Gaunt tensor with shape
-            ``(2 * l1 + 1, 2 * l2 + 1, 2 * l3 + 1)``.
-        value_1
-            First degree block with shape ``(N, 2 * l1 + 1, K_1)``.
-        value_2
-            Second degree block with shape ``(N, 2 * l2 + 1, K_2)``.
-        value_3
-            Third degree block with shape ``(N, 2 * l3 + 1, K_3)``.
-        xp
-            Array namespace associated with the degree blocks.
-
-        Returns
-        -------
-        Any
-            Ordered contractions with shape ``(N, K_1 * K_2 * K_3)``.
-        """
-        n_nodes = value_1.shape[0]
-        rank_1 = value_1.shape[-1]
-        rank_2 = value_2.shape[-1]
-        rank_3 = value_3.shape[-1]
-        dim_1, dim_2, dim_3 = coupling.shape
-
-        first = xp.matmul(
-            xp.permute_dims(value_1, (0, 2, 1)),
-            xp.reshape(coupling, (dim_1, dim_2 * dim_3)),
-        )
-        first = xp.reshape(first, (n_nodes, rank_1, dim_2, dim_3))
-        first = xp.reshape(
-            xp.permute_dims(first, (0, 1, 3, 2)),
-            (n_nodes, rank_1 * dim_3, dim_2),
-        )
-        second = xp.matmul(first, value_2)
-        second = xp.reshape(
-            second,
-            (n_nodes, rank_1, dim_3, rank_2),
-        )
-        second = xp.reshape(
-            xp.permute_dims(second, (0, 1, 3, 2)),
-            (n_nodes, rank_1 * rank_2, dim_3),
-        )
-        return xp.reshape(
-            xp.matmul(second, value_3),
-            (n_nodes, rank_1 * rank_2 * rank_3),
-        )
-
     def get_dim_out(self) -> int:
         """Return the geometric output width.
 
@@ -556,13 +479,22 @@ class InvariantReadout(NativeOP):
         alignment = data.pop("channel_alignment")
         probes = data.pop("probe_projections")
         obj = cls(**data)
-        if len(alignment) != len(obj.channel_alignment):
-            raise ValueError("Serialized alignment projection count is invalid.")
-        if len(probes) != len(obj.probe_projections):
-            raise ValueError("Serialized probe projection count is invalid.")
-        load_layer = layers(cls).NativeLayer.deserialize
-        obj.channel_alignment = module_list(obj, [load_layer(r) for r in alignment])
-        obj.probe_projections = module_list(
-            obj, [None if r is None else load_layer(r) for r in probes]
-        )
+        for name, records in (
+            ("channel_alignment", alignment),
+            ("probe_projections", probes),
+        ):
+            layers_to_load = getattr(obj, name)
+            if len(records) != len(layers_to_load):
+                raise ValueError(
+                    f"Invalid projection count for InvariantReadout.{name}."
+                )
+            loaded = [
+                deserialize_projection(
+                    layer, record, f"InvariantReadout.{name}.{index}"
+                )
+                for index, (layer, record) in enumerate(
+                    zip(layers_to_load, records, strict=True)
+                )
+            ]
+            setattr(obj, name, module_list(obj, loaded))
         return obj

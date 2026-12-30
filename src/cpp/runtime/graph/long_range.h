@@ -3,17 +3,29 @@
 
 #include <torch/torch.h>
 
-#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
 
+#include "../../ops/core/long_range/mesh_size.h"
+#include "graph/cell.h"
 #include "graph/tensors.h"
 
 namespace deepmd {
 namespace runtime {
+
+// The exported pair axis accepts two or more entries. The Python tracing
+// sample uses four guards to distinguish this dynamic axis from axes of
+// length two and three. Periodic frames need only the guards at runtime.
+inline std::vector<torch::Tensor> buildGuardPairTopology(
+    const torch::Device& device, const torch::ScalarType vec_dtype) {
+  const auto options = torch::TensorOptions().device(device);
+  return {torch::zeros({2, 2}, options.dtype(torch::kInt64)),
+          torch::zeros({2, 3}, options.dtype(vec_dtype)),
+          torch::zeros({2}, options.dtype(torch::kBool))};
+}
 
 /**
  * @brief Build the all-pairs topology a long-range module of the graph lower
@@ -53,83 +65,28 @@ inline std::vector<torch::Tensor> buildAllPairsTopology(
   const torch::Tensor mask =
       applyPairExclusion(index, torch::ones({index.size(1)}, mask_options),
                          atype, type_mask_table, ntypes);
-  return {torch::cat({index, torch::zeros({2, 2}, index_options)}, 1),
-          torch::cat({vec, torch::zeros({2, 3}, vec.options())}, 0),
-          torch::cat({mask, torch::zeros({2}, mask_options)})};
+  const auto guard = buildGuardPairTopology(coord.device(), vec_dtype);
+  return {torch::cat({index, guard[0]}, 1), torch::cat({vec, guard[1]}),
+          torch::cat({mask, guard[2]})};
 }
 
 /**
- * @brief Build the all-pairs topology of a periodic frame, which holds no
- * pair: the reciprocal-space topology describes the interactions.
- *
- * Counterpart of Python ``empty_pair_graph`` for the exported lower: two
- * masked guard pairs, the lower bound of its pair axis. Python pads four,
- * which keeps the pair axis of a traced sample apart from the axes of length
- * two and three; the exported lower accepts any length from two on.
- */
-inline std::vector<torch::Tensor> buildGuardPairTopology(
-    const torch::Device& device, const torch::ScalarType vec_dtype) {
-  const auto options = torch::TensorOptions().device(device);
-  return {torch::zeros({2, 2}, options.dtype(torch::kInt64)),
-          torch::zeros({2, 3}, options.dtype(vec_dtype)),
-          torch::zeros({2}, options.dtype(torch::kBool))};
-}
-
-/**
- * @brief The smallest even integer of at least ``n`` without a prime factor
- * above 7.
- */
-inline std::int64_t evenFftSize(std::int64_t n) {
-  std::int64_t m = std::max<std::int64_t>(2, n + n % 2);
-  while (true) {
-    std::int64_t rest = m;
-    for (const std::int64_t p : {2, 3, 5, 7}) {
-      while (rest % p == 0) {
-        rest /= p;
-      }
-    }
-    if (rest == 1) {
-      return m;
-    }
-    m += 2;
-  }
-}
-
-/**
- * @brief The size of the mesh of a periodic frame along its lattice vectors.
- *
- * Twin of Python ``mesh_dims_of_cells`` and of the long-range operator for a
- * single frame: along every lattice vector ``a_d`` the mesh holds the
- * smallest even number of points without a prime factor above 7 of at least
- * ``ceil(|a_d| / spacing)``. The squared length sums the squares of the
- * components, each rounded on its own as Python forms it; the explicit fma of
- * a square with zero is that rounded square, which the compiler does not
- * fuse into the sum, so that the three size the mesh identically whatever
- * the floating-point contraction of the build.
+ * @brief Return the FFT mesh dimensions along the cell's lattice vectors.
  *
  * @param box The row-major cell, the rows its lattice vectors, nine values in
  * the length unit of the model.
  * @param spacing The largest mesh spacing, in the length unit of the model.
- * @throw deepmd::deepmd_exception If the mesh exceeds 2^20 points along a
- * lattice vector, the limit of the operator.
+ * @throw deepmd::deepmd_exception If the requested size before FFT rounding
+ * is not below 2^20 points per axis.
  */
 inline std::array<std::int64_t, 3> meshDims(const std::vector<double>& box,
                                             const double spacing) {
   std::array<std::int64_t, 3> dims = {};
   for (int d = 0; d < 3; ++d) {
-    const double* v = box.data() + 3 * d;
-    const double length =
-        std::sqrt(std::fma(v[0], v[0], 0.0) + std::fma(v[1], v[1], 0.0) +
-                  std::fma(v[2], v[2], 0.0));
-    const double points = std::ceil(length / spacing);
-    if (!(points < double(1 << 20))) {
-      throw deepmd::deepmd_exception(
-          "the mesh of the cell exceeds 2^20 points along a lattice vector; "
-          "a lattice vector of " +
-          std::to_string(length) + " at a mesh spacing of " +
-          std::to_string(spacing) + " needs " + std::to_string(points) + ".");
-    }
-    dims[d] = evenFftSize(static_cast<std::int64_t>(points));
+    dims[d] = long_range::mesh_axis_size(
+        box.data() + 3 * d, spacing, [](const std::string& message) {
+          throw deepmd::deepmd_exception(message);
+        });
   }
   return dims;
 }
@@ -165,10 +122,7 @@ inline std::vector<torch::Tensor> buildMeshTopology(
     }
     dims = meshDims(box, spacing);
   }
-  const double volume =
-      std::abs(cell[0] * (cell[4] * cell[8] - cell[5] * cell[7]) -
-               cell[1] * (cell[3] * cell[8] - cell[5] * cell[6]) +
-               cell[2] * (cell[3] * cell[7] - cell[4] * cell[6]));
+  const double volume = std::abs(deepmd::detail::cell_determinant(cell.data()));
   // The copy detaches the tensor from the local array, which a conversion
   // to float64 on the host would alias.
   const auto cell_tensor =

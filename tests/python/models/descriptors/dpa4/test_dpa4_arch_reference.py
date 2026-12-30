@@ -5,8 +5,8 @@ from __future__ import (
     annotations,
 )
 
-from typing import (
-    Any,
+from unittest.mock import (
+    Mock,
 )
 
 import numpy as np
@@ -14,9 +14,6 @@ import pytest
 
 from deepmd.config.factory import (
     get_model,
-)
-from deepmd.config.input import (
-    normalize,
 )
 from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
@@ -27,12 +24,14 @@ from .....cases.data.cluster import (
 )
 from .....cases.models.dpa4 import (
     dpa4_model_config,
+    jitter_zero_arrays,
+)
+from .....cases.training.config import (
+    normalize_model,
 )
 
-# === Per-block FFN schedules ===
 
-
-def make_descriptor(**overrides) -> DescrptDPA4:
+def make_descriptor(**overrides: object) -> DescrptDPA4:
     """Build a small float64 DPA4 descriptor two blocks tall by default."""
     kwargs = {
         "ntypes": 2,
@@ -62,63 +61,55 @@ def run_forward(
     return descriptor.call(coord.reshape(nf, -1), atype, nlist, mapping=None)[0]
 
 
-def array_elements(node: Any) -> int:
-    """Count the elements of every array in a serialized tree."""
-    if isinstance(node, dict):
-        return sum(array_elements(value) for value in node.values())
-    if isinstance(node, (list, tuple)):
-        return sum(array_elements(value) for value in node)
-    if isinstance(node, np.ndarray):
-        return int(node.size)
-    return 0
-
-
-def ffn_elements(block: Any) -> int:
-    """Count the serialized elements of the FFN subblocks of one block."""
-    return sum(array_elements(ffn.serialize()) for ffn in block.ffns)
-
-
 def test_identical_list_reproduces_integer_path() -> None:
     """An all-equal list yields the same parameters and outputs as the integer.
 
     The serialized config echoes the option form the user wrote, so only the
     parameter tree and the forward output are compared here.
     """
-    as_integer = make_descriptor(ffn_blocks=2)
-    as_list = make_descriptor(ffn_blocks=[2, 2])
+    as_integer = make_descriptor(ffn_blocks=2, mixing_layers=1)
+    as_list = make_descriptor(ffn_blocks=[2, 2], mixing_layers=[1, 1])
     np.testing.assert_equal(
         as_list.serialize()["@variables"], as_integer.serialize()["@variables"]
     )
     inputs = make_inputs(ntypes=2, nf=1, nnei=12)
     assert np.array_equal(run_forward(as_list, inputs), run_forward(as_integer, inputs))
+    as_list.share_params(as_integer, shared_level=0)
 
 
-def test_doubled_depth_doubles_the_ffn_parameters() -> None:
-    """Under one geometry, two stages cost exactly twice one stage."""
-    descriptor = make_descriptor(l_schedule=[2, 2], ffn_blocks=[1, 2])
-    shallow, deep = descriptor.blocks
-    assert [len(block.ffns) for block in (shallow, deep)] == [1, 2]
-    shallow_stage = array_elements(shallow.ffns[0].serialize())
-    deep_stages = [array_elements(ffn.serialize()) for ffn in deep.ffns]
-    assert deep_stages == [shallow_stage, shallow_stage]
-    assert ffn_elements(deep) == 2 * ffn_elements(shallow)
-
-
-def test_moe_routes_follow_the_per_block_schedule() -> None:
-    """Mixture-of-experts units keep the block order under a non-uniform depth.
-
-    The expert route slices the FFN units of a block out of one flat unit
-    list, so the per-block depth must line up with that list's order.
-    """
+def test_moe_routes_follow_the_per_block_schedule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An identifiable expert contribution reaches each FFN and the scalar readout."""
     descriptor = make_descriptor(
         l_schedule=[2, 3, 4, 4], ffn_blocks=[1, 1, 2, 2], moe={"n_experts": 2}
     )
-    block_units = [ffn for block in descriptor.blocks for ffn in block.ffns]
-    assert descriptor._n_block_units() == len(block_units) == 6
-    assert descriptor._expert_units()[: len(block_units)] == block_units
-    assert np.isfinite(
-        run_forward(descriptor, make_inputs(ntypes=2, nf=1, nnei=12))
-    ).all()
+    first, second, third, fourth = descriptor.blocks
+    units = [
+        first.ffns[0],
+        second.ffns[0],
+        third.ffns[0],
+        third.ffns[1],
+        fourth.ffns[0],
+        fourth.ffns[1],
+        *descriptor.readout_pre_layers,
+        descriptor.output_ffn,
+    ]
+    probability = np.arange(1, len(units) + 1) / (len(units) + 1)
+    router = descriptor.expert_router
+    router.adamw_head.fill(0.0)
+    router.head_bias[...] = np.log(
+        np.stack([probability, 1 - probability], axis=1)
+    ).ravel()
+    for unit in units:
+        unit.so3_linear_1.expert_weight[0].fill(1.0)
+        monkeypatch.setattr(unit, "_forward", Mock(wraps=unit._forward))
+    result = run_forward(descriptor, make_inputs(ntypes=2, nf=1, nnei=12))
+    assert np.isfinite(result).all()
+    for unit, expected in zip(units, probability, strict=True):
+        route = unit._forward.call_args.args[1]
+        delta = route.map(0).weight - unit.so3_linear_1.weight
+        np.testing.assert_allclose(delta, expected, rtol=1e-12, atol=1e-12)
 
 
 def test_ffn_neurons_sets_the_hidden_width_independently() -> None:
@@ -126,21 +117,6 @@ def test_ffn_neurons_sets_the_hidden_width_independently() -> None:
     descriptor = make_descriptor(ffn_neurons=32, ffn_blocks=[1, 3])
     widths = {ffn.hidden_channels for block in descriptor.blocks for ffn in block.ffns}
     assert widths == {32}
-
-
-def test_serialize_roundtrip_keeps_the_schedule() -> None:
-    """The rebuilt descriptor restores the per-block depth and its outputs."""
-    descriptor = make_descriptor(l_schedule=[2, 3, 4, 4], ffn_blocks=[1, 1, 2, 2])
-    rebuilt = DescrptDPA4.deserialize(descriptor.serialize())
-    assert rebuilt.ffn_blocks == [1, 1, 2, 2]
-    assert rebuilt.ffn_block_schedule == [1, 1, 2, 2]
-    assert [len(block.ffns) for block in rebuilt.blocks] == [1, 1, 2, 2]
-    np.testing.assert_equal(rebuilt.serialize(), descriptor.serialize())
-    inputs = make_inputs(ntypes=2, nf=1, nnei=12)
-    expected = run_forward(descriptor, inputs)
-    assert expected.shape == (*inputs[1].shape, descriptor.get_dim_out())
-    assert np.isfinite(expected).all()
-    np.testing.assert_array_equal(run_forward(rebuilt, inputs), expected)
 
 
 @pytest.mark.parametrize(
@@ -158,28 +134,31 @@ def test_descriptor_requires_configured_weights(key: str, reason: str) -> None:
         DescrptDPA4.deserialize(data)
 
 
-def test_model_config_reaches_the_block_list() -> None:
-    """A normalized model config carries the schedule into the built blocks.
-
-    This is the path a training or freeze entry point takes: the config is
-    normalized, the model is built once, and the per-block depth is already
-    resolved in the module graph that the export consumes.
-    """
+def test_model_roundtrip_keeps_the_schedule() -> None:
+    """Check the FFN schedule from normalized input through the restored model."""
     model_config = dpa4_model_config()
     model_config["type"] = "standard"
-    model_config["descriptor"]["l_schedule"] = [2, 3, 4, 4]
-    model_config["descriptor"]["ffn_blocks"] = [1, 1, 2, 2]
-    config = normalize(
-        {
-            "model": model_config,
-            "learning_rate": {"start_lr": 1e-3},
-            "loss": {},
-            "training": {"training_data": {"systems": ["x"]}, "numb_steps": 1},
-        }
+    schedule = [1, 1, 2, 2]
+    model_config["descriptor"].update(
+        l_schedule=[2, 3, 4, 4], ffn_blocks=schedule, random_gamma=False
     )
-    model = get_model(config["model"])
+    config = normalize_model(model_config)
+    assert config["descriptor"]["ffn_blocks"] == schedule
+    model = get_model(config)
+    model = type(model).deserialize(
+        jitter_zero_arrays(model.serialize(), np.random.default_rng(29))
+    )
     descriptor = model.atomic_model.descriptor
-    assert descriptor.ffn_blocks == [1, 1, 2, 2]
-    assert [len(block.ffns) for block in descriptor.blocks] == [1, 1, 2, 2]
-    rebuilt = type(model).deserialize(model.serialize())
-    assert rebuilt.atomic_model.descriptor.ffn_block_schedule == [1, 1, 2, 2]
+    rebuilt = type(model).deserialize(model.serialize()).atomic_model.descriptor
+    for candidate in (descriptor, rebuilt):
+        assert candidate.ffn_blocks == schedule
+        assert candidate.ffn_block_schedule == schedule
+        assert [len(block.ffns) for block in candidate.blocks] == schedule
+    np.testing.assert_equal(rebuilt.serialize(), descriptor.serialize())
+    inputs = make_inputs(ntypes=2, nf=1, nnei=12)
+    expected = run_forward(descriptor, inputs)
+    assert expected.shape == (*inputs[1].shape, descriptor.get_dim_out())
+    assert np.isfinite(expected).all()
+    isolated = run_forward(descriptor, (*inputs[:2], np.full_like(inputs[2], -1)))
+    assert not np.allclose(expected, isolated)
+    np.testing.assert_array_equal(run_forward(rebuilt, inputs), expected)

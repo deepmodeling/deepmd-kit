@@ -8,10 +8,8 @@ field. That expression is the core of every grid operator of the model: the
 parameter-free node product, the polynomial grid MLP, and the branch mixer at a
 single branch, where its softmax router is identically one.
 
-At the production SO(3) shape the grid field is 39 times larger than the
-coefficient operand that produces it, so the unfused form is dominated by
-writing and rereading it -- plus, because the projection is expressed as an
-einsum over non-adjacent axes, by full-size layout copies around each multiply.
+For inputs with shape (N, P, C), each projected field has shape (N, G, C).
+The fused kernel accumulates the product directly in coefficient space.
 """
 
 from __future__ import (
@@ -35,23 +33,17 @@ from deepmd.execution.runtime.device import (
 )
 
 __all__ = [
+    "FULL_READOUT_SLOTS",
     "SUPPORTED_PARITY_SLOTS",
     "SUPPORTED_SLOTS",
-    "bind_grid_pair",
+    "coefficient_grid_pair",
     "grid_pair",
     "op_available",
 ]
 
-# Coefficient-slot counts the operator is instantiated for, mirroring
-# ``DPA4_GRID_FOR_EACH_P`` in ``cpp/ops/torch/dpa4/gpu/nv/grid_pair.cu``. ``P`` is the
-# coefficient dimension times the frame count, so the SO(3) grids of degrees one
-# to six give ``3 * (l + 1)^2`` and the single-frame grids give ``(l + 1)^2``.
-SUPPORTED_SLOTS = frozenset(
-    frames * (degree + 1) ** 2 for frames in (1, 3) for degree in range(1, 7)
-)
-# SO(3) layouts whose CUDA scalar readout uses quadrature when a grid is
-# underintegrated, with the number of even slots for a parity projection.
-_SCALAR_QUADRATURE_EVEN_SLOTS = {
+# Each native DPA4_GRID_FOR_EACH_P instantiation specifies a slot count
+# P = n_frames * (lmax + 1)^2 and the corresponding number of even slots.
+_EVEN_SLOTS = {
     4: 1,
     9: 6,
     12: 3,
@@ -65,12 +57,10 @@ _SCALAR_QUADRATURE_EVEN_SLOTS = {
     108: 45,
     147: 84,
 }
-# Layouts whose underintegrated quadrature and Haar products are known to agree
-# with the full projection. The scalar readout falls back to the unfused path
-# for every other layout; the parity table above covers strictly more layouts
-# because the halved sphere only changes how the integral is evaluated.
-_SCALAR_FULL_READOUT_SLOTS = {9: 6, 12: 3, 27: 18, 48: 18, 75: 45, 108: 45, 147: 84}
-SUPPORTED_PARITY_SLOTS = frozenset(_SCALAR_QUADRATURE_EVEN_SLOTS.items())
+SUPPORTED_SLOTS = frozenset(_EVEN_SLOTS)
+SUPPORTED_PARITY_SLOTS = frozenset(_EVEN_SLOTS.items())
+# Underintegrated grids that use full quadrature for scalar readout.
+FULL_READOUT_SLOTS = frozenset({9, 12, 27, 48, 75, 108, 147})
 
 
 def op_available() -> bool:
@@ -78,35 +68,7 @@ def op_available() -> bool:
     return supports_inference("dpa4_grid_pair")
 
 
-def bind_grid_pair(module: Any, even_count: int = 0) -> None:
-    """Select the CUDA implementation and preserve the scalar readout convention."""
-    if not op_available():
-        return
-    projector = module.projector
-    slots = int(projector.to_grid_mat.shape[1])
-    if even_count:
-        fused = (slots, even_count) in SUPPORTED_PARITY_SLOTS
-    else:
-        fused = slots in SUPPORTED_SLOTS
-    module._grid_pair_fn = _coefficient_grid_pair if fused else None
-    # Prefer the full projection for a scalar-only result when the grid's
-    # own channels fit. The full forward can also fuse widened branch operands.
-    full = fused and (not even_count or module.channels % 32 == 0)
-    if module._scalar_product_weight is None:
-        module._full_grid_scalar = full
-    elif projector.lebedev_precision < 2 * projector.lmax:
-        # Underintegration gives different quadrature and Haar products,
-        # including at channel widths that evaluate the quadrature unfused.
-        even_slots = _SCALAR_FULL_READOUT_SLOTS.get(slots)
-        module._full_grid_scalar = even_slots is not None and (
-            even_count == 0 or even_count == even_slots
-        )
-    else:
-        # The scalar formulas agree. A single frame needs only a dot product.
-        module._full_grid_scalar = full and projector.n_frames != 1
-
-
-def _coefficient_grid_pair(
+def coefficient_grid_pair(
     left: torch.Tensor,
     right: torch.Tensor,
     to_grid: torch.Tensor,

@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Frame conditions and element references for charge and spin."""
+"""Optional node-level partitioning of charge and unpaired electrons.
+
+These records describe coordination-weighted node conditions. The DPA4
+descriptor embeds the full frame charge and multiplicity directly. Vacuum
+reference states belong to the atomic model.
+"""
 
 from dataclasses import (
     dataclass,
@@ -38,13 +43,7 @@ class ChargeSpinCondition:
 
 
 def default_reference_charge_spin(ntypes: int, dtype: Any) -> np.ndarray:
-    """Reference condition ``(0, 1)`` of every type.
-
-    The neutral singlet is the condition the model is referenced to when its
-    preset names no per-element state; an atomic model that knows the state
-    its preset belongs to replaces this table through
-    ``set_reference_charge_spin``.
-    """
+    """Build neutral singlet references for a node-level condition table."""
     reference = np.zeros((ntypes, 2), dtype=dtype)
     reference[:, 1] = 1.0
     return reference

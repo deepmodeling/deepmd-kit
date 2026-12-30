@@ -1,8 +1,8 @@
 # Choose packages for the target machine
 
-Use a fresh Python environment for each incompatible runtime. Check the
-target before choosing files. In particular, a login node and a compute
-node can differ in operating system libraries and GPU visibility.
+For supported versions see `dp skills read deepmd-install`. Check the target
+before choosing files. A login node and a compute node can differ in
+operating system libraries and GPU visibility.
 
 ```bash
 python -c 'import platform, sys; print(sys.version, platform.platform(), platform.machine())'
@@ -16,6 +16,7 @@ expect. The filename alone does not establish the PyTorch or GPU build.
 
 ## Select PyTorch and optional dependencies
 
+For an offline target, go to “Prepare a disconnected installation”.
 For a specific CPU, NVIDIA CUDA or AMD ROCm build, install the selected
 PyTorch wheel from a trusted distribution for that device and driver.
 In a directory containing one such wheel, preview the DeePMD-kit install
@@ -27,12 +28,18 @@ python -m pip install --dry-run --only-binary=deepmd-kit 'deepmd-kit>=4,<5'
 ```
 
 If pip proposes replacing PyTorch, check the DeePMD-kit wheel's required
-PyTorch release. Choose a compatible pair or build against the installed
-PyTorch. Keep dependency checks enabled. For compiled training, use
-PyTorch 2.11.x, 2.12.x or 2.13.x. Compiled training on a periodic PME mesh
-needs 2.13.x on CPU. Freezing the mesh graph into `.pt2` needs at least 2.12.
+PyTorch patch release and device build. Choose a compatible pair or
+build against the installed PyTorch. Keep dependency checks enabled.
 
-For NVIDIA, choose CUDA 13 where supported or a compatible CUDA 12 stack.
+For NVIDIA, choose CUDA 13 where the GPU, driver and PyTorch support it.
+For a V100, use CUDA 12 with `sm_70` support in both PyTorch and the
+DeePMD-kit extensions. Check the actual builds before installing.
+The default Linux x86-64 wheel includes standalone CUDA kernels and
+builds its PyTorch operators against CPU LibTorch (`pt_device: cpu`).
+A GPU PyTorch wheel enables ordinary GPU tensors but cannot supply
+missing CUDA operators such as compressed DPA4C. Check actual
+registration with `dp skills read deepmd-install references/diagnostics.md`,
+or build against the matching GPU PyTorch below.
 When the build requires separate NVIDIA runtime libraries, select the
 matching `cu13` or `cu12` extra, never both. These packages cannot enable
 GPU execution in a CPU-only PyTorch build. PyTorch uses the device name
@@ -41,9 +48,11 @@ GPU execution in a CPU-only PyTorch build. PyTorch uses the device name
 Specify optional software in the same install or download request, for
 example `'deepmd-kit[lmp]>=4,<5'`. Use `ipi` for the i-PI server, `mpi` for
 mpi4py, `dpa-adapt` for DPA-ADAPT dependencies or `nvalchemi` for the full
-NVALCHEMI Toolkit on supported systems. The toolkit and its operator
-package have different roles. The base installation already requests
-the operators on Linux and non-Intel macOS with Python 3.11–3.14.
+NVALCHEMI Toolkit. DeePMD-kit requests the operators by default and
+the full toolkit with this extra on Linux and Apple Silicon running
+Python 3.13 or 3.14. On later Python versions pip skips both packages.
+When the preview shows the intended packages, repeat the install command
+without `--dry-run`.
 
 ## Prepare a disconnected installation
 
@@ -53,6 +62,20 @@ or pass `--index-url` with the approved mirror URL. Use the same extras
 and version constraint throughout. For custom wheels, pass their paths
 as requirements to `pip download` so the collection includes those builds.
 Check any published checksums before transferring the collection.
+
+If no prebuilt wheel provides the required PyTorch and CUDA operator
+support, first build a wheel in an environment with the matching target
+PyTorch installed, using the compiler, `PYTORCH_ROOT` and
+explicit `DP_VARIANT` settings in “Build for an existing PyTorch
+installation” below. From the unpacked source distribution root, replace
+the install command with `DP_VARIANT=cuda python -m pip wheel --no-deps -w dist .`
+(omitting `DP_VARIANT=cuda` for CPU or using `DP_VARIANT=rocm` for ROCm).
+For an offline build with no network access, pre-install the build
+dependencies (`scikit-build-core>=1`, `packaging`, `cmake>=3.25.2`,
+`setuptools-scm`, `hatch-fancy-pypi-readme>=23.2` and Ninja) and add
+`--no-build-isolation`. Use that wheel as the supplied build below.
+
+For a published wheel, collect and check the dependencies as follows.
 
 ```bash
 python -m pip download --only-binary=:all: --dest wheelhouse 'deepmd-kit>=4,<5'
@@ -84,18 +107,29 @@ to the index. Keep credentials out of logs.
 
 ## Build for an existing PyTorch installation
 
-When there is no compatible wheel, use the unpacked source distribution
-for the requested version. From its root, with a compatible C++ compiler,
-point the build at the installed PyTorch. This example builds CPU operators.
+When there is no compatible wheel, unpack the source distribution for the
+requested version. For PyTorch extensions and the native model runtime,
+use a compiler supporting C++17 for PyTorch 2.13 or C++20 for PyTorch 2.14.
+For CUDA builds, `nvcc` must support the same standard. From the source
+root, point the build at the installed PyTorch. This example builds CPU
+operators.
 
 ```bash
 export PYTORCH_ROOT="$(python -c 'import torch; print(torch.__path__[0])')"
 python -m pip install .
 ```
 
-For GPU operators, keep `PYTORCH_ROOT` and replace the install command.
-For NVIDIA, set `CUDA_HOME` to the toolkit matching `torch.version.cuda`.
-Check that both PyTorch and the compiler support the target GPU architecture.
+For GPU operators, keep `PYTORCH_ROOT` pointing at the matching GPU
+PyTorch installation and replace the install command. `DP_VARIANT`
+defaults to `cpu` even when GPU PyTorch and CUDA are installed, so
+NVIDIA operator builds must set `DP_VARIANT=cuda` explicitly. Building
+with `DP_VARIANT=cuda` against a CPU-only PyTorch compiles SDK CUDA
+numerical libraries without PyTorch CUDA custom operators such as
+compressed DPA4C. For NVIDIA, set `CUDA_HOME` to the toolkit matching
+`torch.version.cuda`. Check that PyTorch and the compiler support the
+target GPU architecture. For a V100, confirm `sm_70` in the PyTorch
+architecture list on the target and set `export CUDAARCHS=70` before
+building the extensions.
 
 ```bash
 export CUDAToolkit_ROOT="$CUDA_HOME"
@@ -105,18 +139,25 @@ python -c 'import torch; print(torch.version.cuda, torch.cuda.get_arch_list())'
 DP_VARIANT=cuda python -m pip install .
 ```
 
+When rebuilding offline from an unpacked source distribution without
+network access, pass `--no-build-isolation --no-deps` with the matching
+GPU PyTorch and build dependencies already installed in the active
+environment, then verify `pt_device` and CUDA operator registration with
+`dp skills read deepmd-install references/diagnostics.md`.
+
 For ROCm, use the corresponding PyTorch build, set `ROCM_ROOT` to its
 matching toolkit, check `torch.version.hip` and run
 `DP_VARIANT=rocm python -m pip install .`. Keep the compiler toolkit
 available for jobs that compile models for the accelerator.
 
-For Python development use `python -m pip install -e .`. Rebuild after
-native changes and select a fresh build directory when changing compilers
-or libraries, for example with `-Cbuild-dir=build/local-cpu`. If a build
-runs out of memory, reduce `CMAKE_BUILD_PARALLEL_LEVEL`. For an offline
-target, build the wheel on the matching connected machine first with
-`python -m pip wheel --no-deps -w dist .`, then collect its dependencies
-with the download procedure above.
+If compilation runs out of memory, reduce `CMAKE_BUILD_PARALLEL_LEVEL`,
+for example with `export CMAKE_BUILD_PARALLEL_LEVEL=2`.
+
+For Python development, use `python -m pip install -e .` and rebuild
+after native changes. When changing compilers or libraries, select a
+fresh build directory, for example with `-Cbuild-dir=build/local-cpu`.
+
+## Read a portable model with NumPy
 
 For NumPy evaluation of portable `.dp` records, the standard package
 suffices. Without a C++ compiler, `DP_ENABLE_PYTORCH=0 python -m pip install .`

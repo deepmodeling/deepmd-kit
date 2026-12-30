@@ -116,7 +116,7 @@ __global__ void packet_kernel(Map<T, Order> map, ReceiverCSR rows, int64_t n) {
 #pragma unroll
     for (int c = 0; c < width; ++c) {
       const T value = warp_reduce(partial[c]);
-      if (lane == c) {
+      if (lane == (c & 31)) {
         atomicAdd(map.gx + (i + 1) * Packet::nodes - width + c, value);
       }
     }

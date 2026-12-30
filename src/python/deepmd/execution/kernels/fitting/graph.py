@@ -1,46 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Bindings for the fused energy fitting operator of the graph lower.
+"""Fused scalar fitting networks on the flat node axis.
 
-The operator ``deepmd::graph_fitting`` evaluates the whole energy fitting
-network on the flat node axis -- one fp32 SIMT GEMM kernel per layer, with the
-bias, activation, residual and energy head fused into its epilogue -- and
-returns the per-atom energy in fp64. The registered backward chains the layer
-dgrads from the saved pre-activations, exposing the descriptor gradient that
-the force / virial assembly differentiates through.
-``deepmd::graph_fitting_energy_gradient``
-evaluates the energy and the descriptor cotangent of an inference step
-together, in one kernel for the whole network where that kernel serves the
-run, with results bitwise those of the per-layer kernels. The CPU and CUDA kernels
-share the operator schemas in ``cpp/ops/torch/fitting``.
+The CPU and CUDA implementations of ``deepmd::graph_fitting`` use float32
+hidden layers and emit per-node energies in float64. A second output holds
+the data needed to differentiate with respect to the descriptor. Layer i
+occupies N times its weight's output width, immediately after the preceding
+layers. Its contents depend on the kernel. For example, the CPU tanh kernel
+saves the activation output. The matching backward interprets the buffer
+without retaining the input descriptor.
 
-The operator is descriptor-agnostic: any graph-lowered energy model whose
-fitting is a plain MLP over the flat node axis (see
-:func:`fitting_eligible`) dispatches here, regardless of which descriptor
-produced the input.
-
-Usage and pitfalls
-------------------
-* The forward's second output packs the layer pre-activations as one flat
-  buffer, chunk per layer, written by the GEMMs themselves; the activations are
-  a forward-only transient in a two-slot ping-pong. The buffer is an autograd
-  save, never a user-facing value, and is marked non-differentiable.
-* The backward re-derives each activation derivative from the saved
-  pre-activation and the layer bias, so it takes the biases and the activation
-  code as arguments. It infers the node count and descriptor width from the
-  saved buffer and first weight, deliberately not retaining the descriptor
-  tensor, which allows inference memory planners to reuse descriptor storage
-  for its gradient after the fitting forward.
-* The head bias is passed as a device tensor, not a Python float: reading a
-  value host-side (``.item()``) inside the dispatch path would fail under
-  symbolic tracing (``GuardOnDataDependentSymNode``) and force a GPU sync per
-  step in eager mode.
-* ``Tensor[]`` op inputs (weights / biases) are pytree list nodes: the
-  backward must return a matching ``list`` of ``None`` for each, while
-  ``int[]`` inputs are single leaves taking a single ``None``.
-* The operator represents exactly the networks :func:`fitting_eligible`
-  accepts and silently computes something else for any other network, so
-  every entry point builds its arguments through
-  :func:`fitting_operator_arguments`, which validates before it converts.
+The joint energy and gradient operator accepts an ownership seed and writes
+the descriptor cotangent into the input storage. Both operators keep the
+head bias on the device so tracing and eager execution need no scalar read.
 """
 
 import os
@@ -49,6 +20,7 @@ from dataclasses import (
 )
 from typing import (
     Any,
+    NamedTuple,
 )
 
 import torch
@@ -64,19 +36,21 @@ from deepmd.execution.runtime.device import (
 
 __all__ = [
     "FittingArguments",
+    "FittingLayout",
     "energy_and_input_gradient",
-    "fitting_eligible",
+    "fitting_energy_and_gradient",
+    "fitting_layout",
     "fitting_operator_arguments",
+    "fitting_rejection",
     "graph_fitting",
+    "hidden_width",
     "node_tile",
     "op_available",
+    "prepare_fitting_weights",
 ]
 
-#: Nodes evaluated per run of a tiled inference pipeline. The tile bounds
-#: every node-scale allocation that a run retires, and at this size the extra
-#: launches are a fraction of a percent of a saturated step while every GEMM
-#: grid still spans many waves of the device.
-#: ``DP_NODE_TILE`` overrides it; zero evaluates the whole node axis at once.
+#: Bound the node-scale allocations of tiled inference. Setting
+#: ``DP_NODE_TILE`` to zero evaluates the whole node axis at once.
 _DEFAULT_TILE = 131072
 
 
@@ -99,110 +73,124 @@ ACT_CODES = {"tanh": 0, "silu": 1}
 SWIGLU = 2
 
 
-def _layers(fit: Any) -> tuple[list[Any], Any, int] | None:
+def hidden_width(weight: torch.Tensor, activation: int) -> int:
+    """Return the hidden width after combining the SwiGLU value and gate."""
+    columns = int(weight.shape[1])
+    return columns // 2 if activation == SWIGLU else columns
+
+
+class FittingLayout(NamedTuple):
+    """Validated layers before any tensor packing."""
+
+    hidden: list[Any]
+    head: Any
+    activation: int
+
+    def pack(self, transposed: torch.Tensor | None = None) -> "FittingArguments":
+        """Pack the validated layers with optional immutable transpose planes."""
+        hidden, head, activation = self
+        empty = hidden[0].w.new_empty(0)
+        return FittingArguments(
+            weights=[layer.w.contiguous() for layer in hidden],
+            transposed=transposed,
+            biases=[
+                layer.b.contiguous() if layer.b is not None else empty
+                for layer in hidden
+            ],
+            residuals=[1 if layer.resnet else 0 for layer in hidden],
+            head_weight=head.w.reshape(-1).contiguous(),
+            head_bias=(
+                head.b.to(torch.float32).contiguous() if head.b is not None else empty
+            ),
+            activation=activation,
+        )
+
+
+def fitting_layout(fit: Any, *, gated: bool | None = None) -> FittingLayout | str:
+    """Return the layers the operator can evaluate or the reason for rejection.
+
+    A single mixed-type network must map the descriptor to a linear scalar
+    head. Its float32 hidden layers share one activation and have widths
+    aligned to four floats. Identity residuals are allowed on elementwise
+    layers. Layers with a learned timestep use the reference implementation.
+    Each fitting head decides whether to use the operator.
+
+    Parameters
+    ----------
+    fit
+        Energy or charge fitting module.
+    gated
+        Require SwiGLU when true or an elementwise activation when false.
+        The standalone operators accept either layout.
+    """
     from deepmd.dpmodel.fitting.dpa4_ener import (
         GLUFittingNet,
     )
 
+    if fit.numb_fparam or fit.numb_aparam or fit.dim_case_embd:
+        return "the network requires frame, atomic or case inputs"
+    if getattr(fit, "exclude_types", None):
+        return "the network excludes atom types"
+    if getattr(fit, "remove_vaccum_contribution", None) is not None:
+        return "the network subtracts its value at the zero descriptor"
+    if fit.has_experts():
+        return "the network uses expert weights"
+    if not fit.mixed_types or len(fit.nets._networks) != 1:
+        return "all atom types must share one network"
+
     net = fit.nets[0]
     if isinstance(net, GLUFittingNet):
-        if (
-            not is_nvidia(backend_device_type())
-            or net.activation_function != "silu"
-            or len(net.hidden_layers) != 2
+        if gated is False:
+            return "the operator requires elementwise hidden activations"
+        if not is_nvidia(backend_device_type()):
+            return "SwiGLU fitting requires an NVIDIA GPU"
+        if net.activation_function != "silu" or len(net.hidden_layers) != 2:
+            return "gated fitting requires two SwiGLU hidden layers"
+        hidden = list(net.hidden_layers)
+        head = net.output_layer
+        width = hidden[1].w.shape[0]
+        if width % 32 or width > 1024:
+            return "SwiGLU widths must be multiples of 32 up to 1024"
+        if head.w.shape[0] != width or any(
+            layer.w.shape[1] != 2 * width or layer.resnet for layer in hidden
         ):
-            return None
-        first, second = net.hidden_layers
-        width = second.w.shape[0]
-        if (
-            width % 32
-            or width > 1024
-            or any(
-                layer.w.shape[1] != 2 * width or layer.resnet
-                for layer in (first, second)
-            )
-            or net.output_layer.w.shape[0] != width
-        ):
-            return None
-        return list(net.hidden_layers), net.output_layer, SWIGLU
-    if len(net.layers) < 2:
-        return None
-    *hidden, head = net.layers
-    acts = {str(layer.activation_function).lower() for layer in hidden}
-    if len(acts) != 1 or not acts.issubset(ACT_CODES):
-        return None
-    return hidden, head, ACT_CODES[acts.pop()]
+            return "SwiGLU layers must share one width and omit residuals"
+        activation = SWIGLU
+    else:
+        if gated is True:
+            return "the operator requires SwiGLU hidden layers"
+        if len(net.layers) < 2:
+            return "at least one hidden layer is required"
+        *hidden, head = net.layers
+        acts = {str(layer.activation_function).lower() for layer in hidden}
+        if len(acts) != 1 or not acts.issubset(ACT_CODES):
+            return "all hidden layers must use the same tanh or SiLU activation"
+        activation = ACT_CODES[acts.pop()]
 
-
-def fitting_eligible(fit: Any, *, gated: bool | None = None) -> bool:
-    """Whether the fused fitting operator can serve this network.
-
-    Requires a single mixed-types energy net with tanh, SiLU or SwiGLU on every hidden
-    layer, fp32 weights and biases, no layer timestep, a linear scalar head
-    without residual, float4-aligned hidden widths, and no frame / atomic
-    parameters, case embedding, expert weights, type exclusion or subtraction
-    at the zero descriptor. Hidden identity residuals are supported.
-    Width-doubling residuals use the reference path.
-
-    A per-layer timestep is a supported configuration of the reference
-    network but not of this operator. Nothing prevents it technically -- the
-    scale is a length-``dout`` vector, so the backward could form
-    ``act'(pre + b) * idt`` from the same saved pre-activation -- but the
-    deployed models do not use one, and carrying it would add a load and a
-    multiply per element to the forward and to both backward epilogues.
-
-    Parameters
-    ----------
-    fit : EnergyFittingNet
-        The fitting module.
-    gated : bool, optional
-        Require a SwiGLU network when true or an elementwise activation
-        when false. The standalone graph fitting operators accept both.
-
-    Returns
-    -------
-    bool
-        ``True`` when the fused operator reproduces the reference forward.
-    """
-    if fit.eval_return_middle_output:
-        return False
-    if fit.numb_fparam or fit.numb_aparam or fit.dim_case_embd:
-        return False
-    if getattr(fit, "exclude_types", None):
-        return False
-    if getattr(fit, "remove_vaccum_contribution", None) is not None:
-        return False
-    if fit.has_experts() or not fit.mixed_types or len(fit.nets._networks) != 1:
-        return False
-    spec = _layers(fit)
-    if spec is None:
-        return False
-    hidden, head, code = spec
-    if gated is not None and (code == SWIGLU) != gated:
-        return False
     if str(head.activation_function).lower() not in ("none", "linear"):
-        return False
-    if head.w.shape[1] != 1 or head.idt is not None or head.resnet:
-        return False
-    if any(layer.idt is not None for layer in hidden):
-        return False
-    tensors = [
-        tensor
-        for layer in (*hidden, head)
-        for tensor in (layer.w, layer.b)
-        if tensor is not None
-    ]
-    if any(tensor.dtype != torch.float32 for tensor in tensors):
-        return False
-    if any(
-        layer.resnet and layer.w.shape[1] == 2 * layer.w.shape[0] for layer in hidden
-    ):
-        return False
-    # The kernels address every hidden row, bias and head weight in aligned
-    # float4 quads, so each hidden width is a positive multiple of four.
-    return all(
-        int(layer.w.shape[1]) % 4 == 0 and int(layer.w.shape[1]) > 0 for layer in hidden
-    )
+        return "the output layer must be linear"
+    if head.w.shape[1] != 1 or head.resnet:
+        return "the output layer must have one channel and no residual"
+    for layer in (*hidden, head):
+        if layer.idt is not None:
+            return "the network uses learned timesteps (resnet_dt)"
+        if layer.w.dtype != torch.float32 or (
+            layer.b is not None and layer.b.dtype != torch.float32
+        ):
+            return "all weights and biases must use float32"
+    for layer in hidden:
+        inputs, columns = layer.w.shape
+        if layer.resnet and columns == 2 * inputs:
+            return "the network uses width-doubling residuals"
+        if columns <= 0 or columns % 4:
+            return "hidden widths must be positive multiples of four"
+    return FittingLayout(hidden, head, activation)
+
+
+def fitting_rejection(fit: Any, *, gated: bool | None = None) -> str | None:
+    """Explain why a compact operator cannot represent the fitting network."""
+    layout = fitting_layout(fit, gated=gated)
+    return layout if isinstance(layout, str) else None
 
 
 @dataclass(frozen=True)
@@ -236,20 +224,24 @@ class FittingArguments:
     head_bias: torch.Tensor
     activation: int
 
-    @property
-    def columns_per_channel(self) -> int:
-        """Number of preactivation columns per output channel."""
-        return 2 if self.activation == SWIGLU else 1
+    def canonical_head(self, atom_bias: torch.Tensor) -> tuple[Any, ...]:
+        """Pack the shared energy or charge head of a compact operator.
 
-    def canonical_weights(self) -> list[torch.Tensor]:
-        """Append the packed backward planes after the forward matrices.
-
-        The energy and charge networks share the dispatcher's argument
-        budget, so each carries both layouts in its weight list.
+        Both heads share the dispatcher's argument budget. Each carries its
+        optional packed backward planes after its forward weight matrices.
         """
-        if self.transposed is None:
-            return self.weights
-        return [*self.weights, self.transposed]
+        weights = self.weights
+        if self.transposed is not None:
+            weights = [*weights, self.transposed]
+        return (
+            weights,
+            self.biases,
+            self.residuals,
+            self.head_weight,
+            self.head_bias,
+            atom_bias.to(torch.float64).contiguous(),
+            self.activation,
+        )
 
 
 def fitting_operator_arguments(
@@ -257,18 +249,12 @@ def fitting_operator_arguments(
 ) -> FittingArguments:
     """Convert a fitting network into fused operator arguments.
 
-    The operator represents exactly the networks :func:`fitting_eligible`
-    accepts. For anything else it does not fail; it evaluates a different
-    network, dropping whatever it cannot represent. Validation therefore
-    belongs at every boundary that converts a module into operator arguments,
-    which is what this function is.
-
     Parameters
     ----------
     fit : EnergyFittingNet
         The fitting module.
     gated : bool, optional
-        Activation layout required by the consumer, as in :func:`fitting_eligible`.
+        Activation layout required by the consumer, as in :func:`fitting_layout`.
 
     Returns
     -------
@@ -280,33 +266,32 @@ def fitting_operator_arguments(
     ValueError
         If the fused operator cannot reproduce this network.
     """
-    if not fitting_eligible(fit, gated=gated):
+    layout = fitting_layout(fit, gated=gated)
+    if isinstance(layout, str):
         raise ValueError(
-            "the fused fitting operator cannot reproduce this network; test "
-            "fitting_eligible() first and fall back to the reference path"
+            f"The fused fitting operator cannot reproduce this network because {layout}."
         )
-    spec = _layers(fit)
-    assert spec is not None
-    hidden, head, activation = spec
-    empty = hidden[0].w.new_empty(0)
-    return FittingArguments(
-        weights=[layer.w.contiguous() for layer in hidden],
-        transposed=getattr(fit, "_fitting_transposed", None),
-        biases=[
-            layer.b.contiguous() if layer.b is not None else empty for layer in hidden
-        ],
-        residuals=[1 if layer.resnet else 0 for layer in hidden],
-        head_weight=head.w.reshape(-1).contiguous(),
-        head_bias=(
-            head.b.to(torch.float32).contiguous() if head.b is not None else empty
-        ),
-        activation=activation,
-    )
+    return layout.pack(getattr(fit, "_fitting_transposed", None))
 
 
-# ======================================================================
-# Fake (meta) implementations and the autograd bridge
-# ======================================================================
+@torch.no_grad()
+def prepare_fitting_weights(networks: tuple[torch.nn.Module, ...]) -> None:
+    """Pack immutable transposes for the backward pass of compact inference.
+
+    Each sheet has shape (dout, pitch). Rows of four-float vectors require
+    rounding the input width up to the next multiple of four.
+    """
+    for fitting in networks:
+        weights = fitting_operator_arguments(fitting).weights
+        planes = [
+            torch.nn.functional.pad(w.mT, (0, -w.shape[0] % 4)).flatten()
+            for w in weights
+        ]
+        fitting.register_buffer(
+            "_fitting_transposed", torch.cat(planes), persistent=False
+        )
+
+
 def _forward_fake(
     x: torch.Tensor,
     atype: torch.Tensor,
@@ -375,6 +360,8 @@ def _backward(ctx: Any, d_e: torch.Tensor, d_saved: Any) -> tuple:
     d_x = torch.ops.deepmd.graph_fitting_backward(
         d_e, saved, list(ws), list(bs), ctx.resnets, w_head, ctx.act
     )
+    # Tensor lists are pytree nodes. Each weight and bias needs its own
+    # absent gradient, whereas the integer residual flags form one leaf.
     none_list = [None] * ctx.n_layers
     return (d_x, None, none_list, none_list, None, None, None, None, None)
 
@@ -390,7 +377,7 @@ bind_operator("graph_fitting_energy_gradient", _energy_gradient_fake)
 
 
 def energy_and_input_gradient(
-    fit: Any,
+    network: FittingArguments,
     descriptor: torch.Tensor,
     atype: torch.Tensor,
     ownership: torch.Tensor,
@@ -400,14 +387,14 @@ def energy_and_input_gradient(
 
     Inference seeds the fitting backward with the ownership mask, which is
     known before the forward runs, so both directions are evaluated together
-    over node tiles and the pre-activations never reach node scale. The
+    over node tiles without storing all hidden rows at once. The
     cotangent is returned in the descriptor's own storage, which inference no
     longer needs once the forward has consumed it.
 
     Parameters
     ----------
-    fit : EnergyFittingNet
-        The fitting module.
+    network : FittingArguments
+        Validated and packed fitting layers.
     descriptor : torch.Tensor
         Flat descriptor with shape (N, nd), fp32 and contiguous.
     atype : torch.Tensor
@@ -425,7 +412,6 @@ def energy_and_input_gradient(
         Cotangent of the descriptor with shape (N, nd), fp32. This is the
         descriptor tensor itself, overwritten in place.
     """
-    network = fitting_operator_arguments(fit)
     energy = torch.ops.deepmd.graph_fitting_energy_gradient(
         descriptor,
         atype,
@@ -442,18 +428,38 @@ def energy_and_input_gradient(
     return energy, descriptor
 
 
+def fitting_energy_and_gradient(
+    network: FittingArguments,
+    node_descriptor: torch.Tensor,
+    atype: torch.Tensor,
+    ownership: torch.Tensor,
+    atom_bias: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return owned atomic energies and overwrite the descriptor with its gradient.
+
+    The native operator uses the ownership mask as the derivative seed.
+    Its raw energy includes all nodes, so the graph readout applies the same
+    mask to the energy before reducing it over a frame.
+    """
+    energy, gradient = energy_and_input_gradient(
+        network, node_descriptor, atype, ownership, atom_bias
+    )
+    return energy * ownership[:, None].to(energy.dtype), gradient
+
+
 def graph_fitting(
     fit: Any,
     descriptor: torch.Tensor,
     atype: torch.Tensor,
     atom_bias: torch.Tensor,
+    *,
+    layout: FittingLayout | None = None,
 ) -> dict[str, torch.Tensor]:
     """Fused energy fitting on the flat node axis.
 
-    Drop-in for ``GeneralFitting.call_graph`` on the configuration accepted
-    by :func:`fitting_eligible`; the descriptor gradient flows through the
-    registered backward so the force / virial assembly differentiates
-    end-to-end.
+    The fitting head supplies the validated layers from its eligibility
+    check. The registered backward supplies the descriptor gradient for
+    force and virial assembly.
 
     Parameters
     ----------
@@ -465,13 +471,16 @@ def graph_fitting(
         Flat node atom types with shape (N,), int64.
     atom_bias : torch.Tensor
         Per-type energy bias added to the network output, shape (ntypes, 1).
+    layout : FittingLayout, optional
+        Validated layers from the fitting head's eligibility check. Direct
+        calls without a layout validate the network before packing.
 
     Returns
     -------
     dict[str, torch.Tensor]
         ``{fit.var_name: energy}`` with energy shape (N, 1), fp64.
     """
-    arguments = fitting_operator_arguments(fit)
+    arguments = fitting_operator_arguments(fit) if layout is None else layout.pack()
     e, _saved = torch.ops.deepmd.graph_fitting(
         descriptor.to(torch.float32).contiguous(),
         atype.contiguous(),

@@ -1,50 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # pyright: reportMissingImports=false
 # ruff: noqa: ANN001, ANN202
-"""Triton ``BN=64`` block-diagonal fp32 GEMM for the SeZM/DPA4 ``SO2Linear``.
+"""Block-diagonal SO(2) contractions with strided operands.
 
-The ``SO2Linear`` mixing contracts an activation ``x`` of shape ``(F, E, K)``
-with a per-focus block-diagonal weight ``W`` of shape ``(F, K, N)``. The eager
-path (``_block_diagonal_matmul``) slices the diagonal ``|m|`` blocks and issues a
-``torch.bmm`` per block, concatenating the outputs. Two structural costs remain:
+Each launch multiplies one diagonal block of the activation (F, E, K) and
+the weights (F, K, N). Output tiles of width 64 must lie inside one block.
+Float32 dot products use IEEE precision.
 
-* the assembled weight is presented as a *strided* view
-  (``permute(1, 0, 2)`` of the stored ``(K, F, N)`` parameter), and the block
-  concatenation materializes a fresh output; and
-* the pow2 column tiling that cuBLAS/Triton default to wastes ~25% on the
-  ``N = 192`` block (192 rounds up to 256).
-
-This module drives the block-diagonal contraction with one Triton launch per
-diagonal ``|m|`` block (the block dims are ``constexpr`` so the contraction loop
-is statically sized and fully pipelined). Each launch
-
-1. consumes the strided ``(F, K, N)`` weight and the ``(F, E, K)`` activation
-   *without any contiguity copy* (all access is via strides), streaming only its
-   block's contraction range and never touching the structural off-``|m|`` zeros
-   or concatenating a fresh output, and
-2. tiles the output ``N`` axis at exactly ``BN = 64`` -- a divisor of both 128
-   and 192 -- so no column is padded.
-
-Every ``tl.dot`` runs with ``input_precision="ieee"`` (true IEEE fp32, no TF32),
-matching the smooth potential-energy-surface contract of the descriptor.
-
-Composability
--------------
-The forward and backward are functional ``torch.library.triton_op`` instances
-(``mutates_args=()``) with registered fake kernels and an autograd formula, so
-``make_fx(tracing_mode="symbolic") -> aot_module_simplified -> Inductor`` captures
-the energy path together with the force autograd graph. ``triton_op`` +
-``wrap_triton`` (vs ``custom_op``) lets Inductor see through to the Triton kernel
-and bake the cubin into the AOTInductor ``.pt2``, exactly as
-``so2_rotation.py`` / ``radial_mix.py`` do.
-
-Inference-only contract
------------------------
-The operator is opt-in and only used in evaluation, where the force is obtained
-from ``autograd.grad(energy, coord)``. The block-diagonal weight is a parameter
-(never a function of the coordinates), so the backward returns the gradient
-w.r.t. the activation ``x`` -- which carries the coordinate path -- and ``None``
-for the weight, mirroring the parameter handling in ``radial_mix.py``.
+The backward pass computes gradients for the operands that require them.
+The activation-gradient operator returns only grad_x and has its own
+second-order rule. It uses batched matrix products so a compiled force
+graph can share views of the output cotangent across blocks.
 """
 
 from __future__ import (
@@ -60,41 +26,18 @@ from torch.library import (
 )
 
 from . import (
+    TRITON_AVAILABLE,
+    has_no_edges,
     supports_tensor,
 )
 
-# Activation-gradient backend for the force path.
-#
-# ``False`` (default): the backward uses the eager per-block ``bmm``, whose
-# ``grad_out`` slices the Inductor memory planner reads through
-# ``reinterpret_tensor`` (no copy), so the compiled force graph reuses the
-# edge-sized gradient buffers and peak memory tracks the committed baseline. The
-# Triton backward is faster in isolation (~1.4x over cuBLAS) but issues one
-# launch per diagonal block; Inductor materializes a separate ``grad_out`` copy
-# for each such consumer, inflating the compiled force-graph peak by ~13% for a
-# ~1-2% end-to-end gain. The trade is unfavorable, so it remains opt-in.
-_TRITON_BACKWARD = False
-
 __all__ = [
-    "SO2_BLOCK_GEMM_TRITON_AVAILABLE",
     "block_diag_gemm",
     "block_diag_gemm_reference",
     "slices_supported",
 ]
 
-try:
-    import triton
-    import triton.language as tl
 
-    SO2_BLOCK_GEMM_TRITON_AVAILABLE = True
-except ImportError:  # pragma: no cover - exercised only without triton
-    SO2_BLOCK_GEMM_TRITON_AVAILABLE = False
-
-
-# The BM=128, BN=64, BK=32 / 8-warp / 3-stage tile is the cuBLAS-beating config
-# for these block shapes. BN is *fixed* at 64 -- the divisor of 128 and 192 that
-# removes the pow2 column padding -- because the N-tile -> block mapping assumes
-# each tile lies wholly inside one diagonal block.
 _BM = 128
 _BN = 64
 _BK = 32
@@ -136,8 +79,8 @@ def _block_diag_gemm_bwd_reference(
 ) -> Tensor:
     """Eager backward: ``grad_x = grad_out @ W^T`` per diagonal block.
 
-    Only the activation gradient is produced; the weight is a parameter and is
-    never differentiated on the inference force path.
+    This operator handles the activation gradient. The parent backward
+    contracts the weight gradient separately when requested.
 
     Parameters
     ----------
@@ -168,7 +111,9 @@ def _block_diag_gemm_bwd_reference(
 # Triton kernels (one launch per diagonal block; the block dims KLEN / NLEN are
 # constexpr so the contraction loop is statically sized and fully pipelined)
 # ======================================================================
-if SO2_BLOCK_GEMM_TRITON_AVAILABLE:
+if TRITON_AVAILABLE:
+    import triton
+    import triton.language as tl
 
     @triton.jit
     def _block_gemm_fwd_kernel(
@@ -232,75 +177,6 @@ if SO2_BLOCK_GEMM_TRITON_AVAILABLE:
         c_ptrs = c_ptr + bid * scb + (offs_m[:, None] * sce + offs_n[None, :] * scn)
         tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=m_mask)
 
-    @triton.jit
-    def _block_gemm_dx_kernel(
-        go_ptr,
-        wt_ptr,
-        gx_ptr,
-        n_edge,
-        k0,
-        n0,
-        sgb,
-        sge,
-        sgn,
-        swb,
-        swn,
-        swk,
-        sxb,
-        sxe,
-        sxk,
-        BM: tl.constexpr,
-        BN: tl.constexpr,
-        BK: tl.constexpr,
-        KLEN: tl.constexpr,
-        NLEN: tl.constexpr,
-    ):
-        """One diagonal block of the activation gradient ``GX = GO @ W^T``.
-
-        Contraction over the block's ``NLEN`` output axis: ``grad_x[e, k] =
-        sum_n grad_out[e, n] W[k, n]``. The full ``grad_out`` / ``grad_x`` buffers
-        are addressed with the block offsets ``n0 / k0`` applied inside the kernel
-        (no slice views, which Inductor clones on the strided focus-major grad).
-        ``weight_t`` is ``Wt[n, k]`` with a contiguous ``k`` axis so both operands
-        load coalesced with no register transpose.
-        """
-        pid = tl.program_id(0)
-        bid = tl.program_id(1).to(tl.int64)
-        num_pid_k: tl.constexpr = KLEN // BN
-        pid_m = pid // num_pid_k
-        pid_k = pid % num_pid_k
-
-        offs_m = (pid_m * BM + tl.arange(0, BM)).to(tl.int64)
-        offs_k = (k0 + pid_k * BN + tl.arange(0, BN)).to(tl.int64)
-        offs_c = tl.arange(0, BK)  # contraction over the block's N axis
-
-        go_ptrs = (
-            go_ptr + bid * sgb + (offs_m[:, None] * sge + (n0 + offs_c[None, :]) * sgn)
-        )
-        wt_ptrs = (
-            wt_ptr + bid * swb + ((n0 + offs_c[:, None]) * swn + offs_k[None, :] * swk)
-        )
-
-        acc = tl.zeros((BM, BN), dtype=tl.float32)
-        m_mask = offs_m[:, None] < n_edge
-        for _ in range(0, NLEN, BK):
-            go = tl.load(go_ptrs, mask=m_mask, other=0.0)
-            wt = tl.load(wt_ptrs)
-            acc = tl.dot(go, wt, acc, input_precision="ieee")
-            go_ptrs += BK * sgn
-            wt_ptrs += BK * swn
-
-        gx_ptrs = gx_ptr + bid * sxb + (offs_m[:, None] * sxe + offs_k[None, :] * sxk)
-        tl.store(gx_ptrs, acc.to(gx_ptr.dtype.element_ty), mask=m_mask)
-
-
-# ======================================================================
-# Launch wrappers
-# ======================================================================
-def _has_no_edges(n_edge) -> bool:
-    """Return true only for eager zero-edge calls; never guards a SymInt."""
-    return type(n_edge) is int and n_edge == 0
-
 
 def _launch_forward(
     x_flat: Tensor, weight: Tensor, slices: list[tuple[int, int, int, int]], n_out: int
@@ -309,7 +185,7 @@ def _launch_forward(
     out = torch.empty(
         (n_focus, n_edge, n_out), dtype=x_flat.dtype, device=x_flat.device
     )
-    if _has_no_edges(n_edge):
+    if has_no_edges(n_edge):
         return out
     m_tiles = triton.cdiv(n_edge, _BM)
     for in0, in1, out0, out1 in slices:
@@ -341,56 +217,6 @@ def _launch_forward(
     return out
 
 
-def _launch_backward_dx(
-    grad_out: Tensor,
-    weight: Tensor,
-    slices: list[tuple[int, int, int, int]],
-    k_out: int,
-) -> Tensor:
-    n_focus, n_edge, _ = grad_out.shape
-    grad_x = torch.empty(
-        (n_focus, n_edge, k_out), dtype=grad_out.dtype, device=grad_out.device
-    )
-    if _has_no_edges(n_edge):
-        return grad_x
-    # Pre-transpose the (small, constant) weight to (F, N, K) with a contiguous
-    # K axis so the N-contraction kernel loads it coalesced (see kernel doc).
-    # The weight is a parameter, so Inductor constant-folds this in the frozen
-    # graph; eagerly it is a sub-megabyte copy.
-    weight_t = weight.transpose(1, 2).contiguous()
-    m_tiles = triton.cdiv(n_edge, _BM)
-    for in0, in1, out0, out1 in slices:
-        klen, nlen = in1 - in0, out1 - out0
-        wrap_triton(_block_gemm_dx_kernel)[(m_tiles * (klen // _BN), n_focus)](
-            grad_out,
-            weight_t,
-            grad_x,
-            n_edge,
-            in0,
-            out0,
-            grad_out.stride(0),
-            grad_out.stride(1),
-            grad_out.stride(2),
-            weight_t.stride(0),
-            weight_t.stride(1),
-            weight_t.stride(2),
-            grad_x.stride(0),
-            grad_x.stride(1),
-            grad_x.stride(2),
-            BM=_BM,
-            BN=_BN,
-            BK=_BK,
-            KLEN=klen,
-            NLEN=nlen,
-            num_warps=_NUM_WARPS,
-            num_stages=_NUM_STAGES,
-        )
-    return grad_x
-
-
-# ======================================================================
-# Dispatch helpers (triton on CUDA float, eager otherwise)
-# ======================================================================
 def _unflatten_slices(slices_flat: list[int]) -> list[tuple[int, int, int, int]]:
     """Rebuild ``(in0, in1, out0, out1)`` blocks from the flat ``list[int]``.
 
@@ -413,10 +239,7 @@ def _forward_impl(x_flat: Tensor, weight: Tensor, slices_flat: list[int]) -> Ten
 
 def _backward_impl(grad_out: Tensor, weight: Tensor, slices_flat: list[int]) -> Tensor:
     slices = _unflatten_slices(slices_flat)
-    if not _TRITON_BACKWARD or not supports_tensor(grad_out):
-        return _block_diag_gemm_bwd_reference(grad_out, weight, slices)
-    k_out = max(in1 for _, in1, _, _ in slices)
-    return _launch_backward_dx(grad_out, weight, slices, k_out)
+    return _block_diag_gemm_bwd_reference(grad_out, weight, slices)
 
 
 # ======================================================================
@@ -521,7 +344,7 @@ def _bd_gemm_bwd_setup_context(ctx, inputs, output):
 def _bd_gemm_bwd_backward(ctx, grad_grad_x):
     """Second order of the GEMM, bilinear in ``(x_flat, weight)``.
 
-    The first-order backward produces only the activation gradient
+    The activation-gradient operator computes
     ``B_x(g, W)``, so the second order carries a single incoming cotangent and
     the bilinear identity reduces to one forward and one weight contraction.
     """
@@ -553,25 +376,9 @@ _bd_gemm_op.register_autocast("cuda", torch.bfloat16)
 def slices_supported(
     slices: list[tuple[int, int, int, int]], block_n: int = _BN
 ) -> bool:
-    """Return whether every block boundary/width aligns to ``block_n``.
+    """Check that each slice boundary is a multiple of block_n.
 
-    The BN-tiled kernel maps each ``BN``-wide output (input) tile to a single
-    diagonal block, which requires every block edge and width to be a multiple of
-    ``block_n`` so no tile straddles two blocks. Callers gate the Triton path on
-    this (e.g. an even ``lmax`` makes the ``m=0`` block width ``(lmax+1)*C`` an
-    odd count and may break alignment); unsupported layouts fall back to eager.
-
-    Parameters
-    ----------
-    slices : list of (int, int, int, int)
-        The ``(in0, in1, out0, out1)`` diagonal blocks in m-major order.
-    block_n : int
-        Column tile width; every block edge and width must be a multiple of it.
-
-    Returns
-    -------
-    bool
-        ``True`` when every block boundary and width is a multiple of ``block_n``.
+    The default matches the column tile width of this kernel.
     """
     return all(
         edge % block_n == 0

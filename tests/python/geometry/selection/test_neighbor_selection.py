@@ -50,13 +50,10 @@ def test_periodic_image_counts_with_absent_type(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("descriptor", "expected", "minimum"),
+    ("descriptor", "expected"),
     [
-        ({"type": "dpa1", "rcut": 6.0}, 28, 0.125),
-        ({"type": "se_e2_a", "rcut": 6.0, "sel": [16, 16]}, [16, 16], 0.125),
-        ({"type": "dpa4", "rcut": 6.0, "sel": [16, 32]}, [16, 32], None),
-        ({"type": "dpa4", "rcut": 6.0, "sel": "auto:1.5"}, "auto:1.5", None),
-        ({"type": "dpa4c", "rcut": 6.0}, None, None),
+        ({"type": "dpa1", "rcut": 6.0}, 28),
+        ({"type": "se_e2_a", "rcut": 6.0, "sel": [16, 16]}, [16, 16]),
         (
             {
                 "type": "hybrid",
@@ -66,15 +63,13 @@ def test_periodic_image_counts_with_absent_type(tmp_path: Path) -> None:
                 ],
             },
             [28, [16, 16]],
-            0.125,
         ),
     ],
 )
-def test_model_prepares_bounded_and_full_neighbors(
+def test_model_prepares_bounded_neighbors(
     tmp_path: Path,
     descriptor: dict,
-    expected: int | list | str | None,
-    minimum: float | None,
+    expected: int | list,
 ) -> None:
     """The mixed count is 25, the maximum per species is 13 and padding is inert."""
     frame = tmp_path / "set.000"
@@ -106,14 +101,11 @@ def test_model_prepares_bounded_and_full_neighbors(
         check=True,
     )["model"]
     before = copy.deepcopy(model)
-    updated = BaseModel.update_sel(model, selector)
+    updated = BaseModel.resolve_selection(model, selector)
     assert model == before
-    assert selector.min_nbor_dist == minimum
+    assert selector.min_nbor_dist == 0.125
     result = updated["descriptor"]
-    if expected is None:
-        assert updated == before
-        assert "sel" not in result
-    elif "list" in result:
+    if "list" in result:
         assert [term["sel"] for term in result["list"]] == expected
         assert BaseDescriptor(**result, ntypes=2).get_sel() == [32]
     else:

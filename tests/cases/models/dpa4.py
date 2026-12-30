@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Shared DPA4 fixtures for the Python tests and native inference generators."""
 
-from collections.abc import (
-    Callable,
-)
+import copy
 from typing import (
     Any,
 )
@@ -147,29 +145,57 @@ def jitter_zero_arrays(node: Any, rng: np.random.Generator) -> Any:
     return node
 
 
-def check_reordered_child_exclusion(child: dict, get_model: Callable) -> None:
-    """Check exclusions in the child type map and in a projected parent map."""
-    import copy
-    import warnings
-
-    import pytest
-
-    child["type_map"] = ["O", "C", "H"]
+def single_block_config(**model_overrides: Any) -> dict:
+    """Build a single DPA4 block with component types inferred from the model."""
     model = {
-        "type": "linear_ener",
-        "type_map": ["O", "H", "C"],
-        "weights": "sum",
-        "models": [child],
-        "pair_exclude_types": [[0, 1]],
+        "type": "dpa4",
+        "type_map": ["O", "H"],
+        "descriptor": {
+            "sel": 20,
+            "rcut": 4.0,
+            "channels": 8,
+            "n_radial": 4,
+            "lmax": 1,
+            "mmax": 1,
+            "n_blocks": 1,
+            "precision": "float64",
+            "seed": 1,
+        },
+        "fitting_net": {
+            "precision": "float64",
+            "seed": 1,
+        },
     }
-    child["descriptor"]["exclude_types"] = [[0, 1]]
-    with pytest.warns(FutureWarning, match="pair_exclude_types"):
-        get_model(copy.deepcopy(model))
-    child["descriptor"]["exclude_types"] = [[0, 2]]
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "error", "Using descriptor.exclude_types", FutureWarning
-        )
-        get_model(copy.deepcopy(model))
-        model["type_map"] = ["O", "H"]
-        get_model(copy.deepcopy(model))
+    model.update(model_overrides)
+    return model
+
+
+def expert_model_config(
+    descriptor_moe: dict | None = None,
+    fitting_moe: dict | None = None,
+    *,
+    vacuum_ref: bool = False,
+) -> dict:
+    """Return a fresh H/C/O model with optional expert maps and atomic references."""
+    from deepmd.config.presets import (
+        expand_model_preset,
+    )
+
+    model = expand_model_preset(
+        {"preset": "dpa4.5-nano-v20261111", "type_map": ["H", "C", "O"]}
+    )
+    model["descriptor"].update(
+        sel=40,
+        seed=1,
+        precision="float64",
+        add_chg_spin_ebd=True,
+        default_chg_spin=[0.0, 1.0],
+    )
+    model["fitting_net"].update(seed=1, precision="float64", vacuum_ref=vacuum_ref)
+    if vacuum_ref:
+        model["preset_out_bias"] = {"energy": {"H": -13.6, "C": -150.0, "O": -430.1}}
+    if descriptor_moe is not None:
+        model["descriptor"]["moe"] = copy.deepcopy(descriptor_moe)
+    if fitting_moe is not None:
+        model["fitting_net"]["moe"] = copy.deepcopy(fitting_moe)
+    return model

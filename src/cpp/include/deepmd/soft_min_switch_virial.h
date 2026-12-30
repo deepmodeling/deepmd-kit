@@ -3,6 +3,7 @@
 
 namespace deepmd {
 
+// See soft_min_switch.h for the frame layout and derivative conventions.
 template <typename FPTYPE>
 void soft_min_switch_virial_cpu(FPTYPE* virial,
                                 FPTYPE* atom_virial,
@@ -14,4 +15,4 @@ void soft_min_switch_virial_cpu(FPTYPE* virial,
                                 const int nall,
                                 const int nnei);
 
-}
+}  // namespace deepmd

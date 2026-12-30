@@ -110,8 +110,9 @@ def test_fused_fitting_matches_portable(
         ener_fitting, "graph_fitting", wraps=ener_fitting.graph_fitting
     ) as fused:
         actual = fitting.call_graph(descriptor, atype, **kwargs)["energy"]
-        fitting.set_return_middle_output(True)
-        with_middle = fitting.call_graph(descriptor, atype, **kwargs)
+        with_middle = fitting.call_graph(
+            descriptor, atype, return_middle_output=True, **kwargs
+        )
     fused.assert_called_once()
     torch.testing.assert_close(with_middle, reference)
     torch.testing.assert_close(actual, reference["energy"], atol=2e-5, rtol=2e-5)

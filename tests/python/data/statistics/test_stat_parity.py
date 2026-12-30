@@ -8,12 +8,15 @@ from typing import (
     Any,
 )
 
-import h5py
 import numpy as np
 import pytest
 
 from deepmd.data.paths import (
     DPPath,
+)
+from deepmd.data.stat_file import (
+    StatFileSpec,
+    open_stat_file,
 )
 from deepmd.dpmodel.stats.bias import (
     compute_output_stats,
@@ -95,7 +98,9 @@ def test_atomic_residuals_across_system_sizes() -> None:
     def forward(coord: np.ndarray, *args: Any, **kwargs: Any) -> dict[str, np.ndarray]:
         return {"dos": coord[..., :2]}
 
-    bias, std = compute_output_stats(samples, 4, "dos", model_forward=forward)
+    bias, std = compute_output_stats(
+        samples, 4, "dos", model_forward=forward, intensive=True, atom_exclude_types=[2]
+    )
     np.testing.assert_allclose(bias["dos"], [[3, -3], [0, 0], [4, -4], [0, 0]])
     np.testing.assert_allclose(
         std["dos"], np.repeat([[np.std([1, 3, 5])], [1], [2], [1]], 2, axis=1)
@@ -108,9 +113,6 @@ def test_output_stats_cache_depends_on_model_predictions(tmp_path: Path) -> None
     sample["coord"] = np.zeros((2, 4, 3))
     sample["box"] = None
     filename = str(tmp_path / "stat.h5")
-    with h5py.File(filename, "w"):
-        pass
-    path = DPPath(filename, "a")
 
     def no_sampling() -> list[dict]:
         pytest.fail("Absolute output statistics must remain reusable")
@@ -157,43 +159,45 @@ def test_output_stats_cache_depends_on_model_predictions(tmp_path: Path) -> None
             np.testing.assert_array_equal(cached["energy"], actual["energy"])
         return bias
 
-    preset = {"energy": [None, [0.25]]}
-    original = check_absolute(preset)
-    fresh_dir = tmp_path / "delta"
-    fresh_dir.mkdir()
-    fresh_path = DPPath(str(fresh_dir), "a")
-    for value in (0.25, 1.5):
+    with open_stat_file(StatFileSpec(filename)) as path:
+        preset = {"energy": [None, [0.25]]}
+        original = check_absolute(preset)
+        fresh_dir = tmp_path / "delta"
+        fresh_dir.mkdir()
+        fresh_path = DPPath(str(fresh_dir), "a")
+        for value in (0.25, 1.5):
 
-        def predict(coord: Any, atype: Any, box: Any, **kwargs: Any) -> dict[str, Any]:
-            return {"energy": atype[..., None] * 0 + value, "mask": atype * 0 + 1}
+            def predict(
+                coord: Any, atype: Any, box: Any, **kwargs: Any
+            ) -> dict[str, Any]:
+                return {"energy": atype[..., None] * 0 + value, "mask": atype * 0 + 1}
 
-        expected = expected_bias(preset, value)
-        for target in (path, fresh_path):
-            bias, _ = compute_output_stats(
-                [sample],
-                2,
-                ["energy"],
-                stat_file_path=target,
-                model_forward=predict,
-                preset_bias=preset,
-            )
-            np.testing.assert_allclose(bias["energy"], expected[:, None])
-        assert not list(fresh_dir.iterdir())
+            expected = expected_bias(preset, value)
+            for target in (path, fresh_path):
+                bias, _ = compute_output_stats(
+                    [sample],
+                    2,
+                    ["energy"],
+                    stat_file_path=target,
+                    model_forward=predict,
+                    preset_bias=preset,
+                )
+                np.testing.assert_allclose(bias["energy"], expected[:, None])
+            assert not list(fresh_dir.iterdir())
 
-    # A residual fit must leave the absolute cache intact.
-    np.testing.assert_array_equal(load(preset)[0]["energy"], original)
+        # A residual fit must leave the absolute cache intact.
+        np.testing.assert_array_equal(load(preset)[0]["energy"], original)
 
-    # Removing, adding or changing a constraint changes the fitted free rows.
-    for constraint in (
-        None,
-        {"energy": [None, [1.5]]},
-        {"energy": [[-0.5], None]},
-        {"energy": [None, 2.0]},
-        {"energy": [None, [2.0]]},
-        {"energy": [None, None]},
-        None,
-    ):
-        check_absolute(constraint)
+        # Removing, adding or changing a constraint changes the fitted free rows.
+        for constraint in (
+            None,
+            {"energy": [None, [1.5]]},
+            {"energy": [[-0.5], None]},
+            {"energy": [None, 2.0]},
+        ):
+            check_absolute(constraint)
+        unconstrained = check_absolute({"energy": [None, None]})
+        np.testing.assert_array_equal(load(None)[0]["energy"], unconstrained)
 
 
 @pytest.mark.parametrize("intensive", [True, False])
@@ -233,3 +237,19 @@ def test_masked_residual(intensive: bool, expected: float) -> None:
         model_forward=forward,
     )
     np.testing.assert_allclose(bias["p"].flatten(), [expected, 0])
+
+
+def test_output_statistics_count_labeled_frames_across_sources() -> None:
+    """An unlabeled source and padded slots do not change the fitted bias."""
+    plain = {"natoms": np.array([[1, 1, 1]])}
+    labeled = {"energy": np.array([[1.0]]), "find_energy": True}
+    padded = {
+        "natoms": np.tile([2, 2, 2], (2, 1)),
+        "real_natoms_vec": np.tile([2, 2, 1], (2, 1)),
+        "energy": np.array([[5.0], [9.0]]),
+        "find_energy": True,
+    }
+    # Three frames with one physical atom each contribute equal weight.
+    bias, std = compute_output_stats([plain, plain | labeled, padded], 1, "energy")
+    np.testing.assert_allclose(bias["energy"], [[5.0]])
+    np.testing.assert_allclose(std["energy"], [[np.std([1.0, 5.0, 9.0])]])

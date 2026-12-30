@@ -98,11 +98,17 @@ an atom budget. These examples use 512 atoms.
 Check `n_bch` and `prob` in the startup summary. The default `auto_prob`
 of `"prob_sys_size"` draws in proportion to batch counts.
 `"prob_uniform"` balances expected sampled frame counts per system,
-accounting for unequal batch sizes. Use `sys_probs` in expanded system
-order for explicit batch probabilities. Equal batch probabilities can
-yield unequal numbers of frames.
+accounting for unequal batch sizes. Equal batch probabilities can yield
+unequal numbers of frames.
 
-To allocate a fixed share of updates to each collection, set
+For NPY or HDF5, give one `sys_probs` entry per retained system in
+expansion order. With `filter:512`, omit systems with more than 512
+atom slots in `type.raw`. Normally each batch draws one system. With
+`mixed:4` each of the four frames draws a system separately. Omit
+`sys_probs` in groups containing LMDB.
+For multiple sources in such a group, use `prob_sys_size` or
+`prob_uniform`. To assign a source a fixed share of updates, give it
+its own group with `prob`. Set
 `training.training_data` to a list like this with your paths.
 
 ```json
@@ -127,7 +133,6 @@ To allocate a fixed share of updates to each collection, set
 Check group probabilities separately from probabilities within each
 group. Groups without `prob` divide the unassigned share in proportion
 to batch counts. When all groups have weights, they must sum to one.
-Use separate groups to weight different sources that include LMDB.
 See `dp skills read deepmd-data references/lmdb.md` for packing and
 storage details.
 
@@ -156,12 +161,14 @@ according to the desired schedule.
 | `cosine` | Use a smooth decay over the post-warmup steps with small slopes at both ends.                                                                             |
 | `wsd`    | Hold the peak rate until the last `decay_phase_ratio` fraction. Choose `inverse_linear`, `linear` or `cosine` for `decay_type` and use a positive target. |
 
-Set either `warmup_steps` or `warmup_ratio` and leave at least one decay
-step. Warmup starts at `warmup_start_factor × start_lr`, zero by default.
-The first successful update uses schedule index 0. In the two-step
-water input the factor is the square root of 0.1, so `lr` reads
-`1.0e-03` and `3.2e-04`. The configured target of `1.0e-04` is at
-index 2, after the last update.
+For optional warmup, set either `warmup_steps` or `warmup_ratio` and
+leave at least one decay step. Warmup starts at
+`warmup_start_factor × start_lr`, zero by default.
+
+The first successful update uses schedule index 0. The two-step water
+example skips warmup and multiplies the learning rate by √0.1 after
+each update. The curve reports `lr` values of `1.0e-03` and `3.2e-04`.
+The configured target of `1.0e-04` is at index 2, after the last update.
 
 The default `optimizer.type` is `Adam`. `AdamW` decouples weight decay
 from the adaptive gradient. `HybridMuon` applies Muon to eligible
@@ -174,14 +181,15 @@ clipping. Check the source of large gradients before clipping them.
 
 Check `model.descriptor.precision` and `model.fitting_net.precision`
 in the resolved input. The water template uses float32 for both.
-Turning off automatic mixed precision (AMP) preserves those choices.
+Automatic mixed precision (AMP) is off by default. To keep it off, omit
+`training.enable_amp` or set it to `null`. For a baseline, also keep
+`training.enable_tf32` false.
 
-- For a baseline, keep `model.descriptor.use_amp` false where supported,
-  omit `training.enable_amp` and keep `training.enable_tf32` false.
-  A null `enable_amp` preserves the descriptor policy.
-- On supported GPUs, `training.enable_amp` accepts `"bf16"` or `"fp16"`
-  and overrides the descriptor policy. On NVIDIA GPUs the minimum
-  compute capabilities are 8.0 for BF16 and 7.0 for FP16. On CPU an
+- To enable AMP on a supported GPU, set `training.enable_amp` to
+  `"bf16"` or `"fp16"`. DPA4 and DPA4.5 use it for interaction blocks
+  and spin-free DPA4C for edge features. Native-spin DPA4C uses full
+  precision. On NVIDIA GPUs the minimum compute capabilities are 8.0
+  for BF16 and 7.0 for FP16. On CPU an
   explicit request warns and runs without AMP. FP16 uses dynamic loss
   scaling. A rejected update consumes a batch but leaves the rate
   schedule at the same index.
@@ -206,14 +214,17 @@ For a longer run, enable `training.tensorboard`, set `tensorboard_log_dir`
 to `"log"` and choose `tensorboard_freq`. With the optional TensorBoard
 package installed, run `tensorboard --logdir log` in the run directory.
 Inspect `train/learning_rate` and `Default/train/rmse_f` for a single
-ordinary force task. For a trace, `training.profiling: true` writes
-`timeline.json` by default. It captures steps 17–19, or up to the last
-three remaining steps in a shorter run.
+ordinary force task. Set `training.profiling` to `true` to record
+steps 17–19 of this invocation, or up to its last three steps for a
+shorter run. The default file is `timeline.json`, or
+`timeline.rank<R>.json` for rank R in a distributed run.
 
-With a suitable compiler, `training.enable_compile: true` compiles
-training. On NVIDIA GPUs with the corresponding operators installed,
-`DP_CUDA_TRAIN=1` enables supported individual kernels and level 2
-also allows supported whole-model training. These options leave
-device selection separate. Confirm actual execution in a trace and
+With a suitable compiler, set `training.enable_compile` to `true` to
+compile supported parts of the model during training. Choose the
+device with `DEVICE`. On NVIDIA GPUs with the required operators
+installed, `DP_CUDA_TRAIN=1` enables individual CUDA kernels.
+`DP_CUDA_TRAIN=2` also permits whole-model execution when the descriptor
+provides a training engine. Built-in models use the same operators at
+both levels. Confirm actual execution in a trace and
 compare errors, startup, steady step time and memory at the same
 batch size and precision before adopting a change.

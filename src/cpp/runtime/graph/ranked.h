@@ -6,18 +6,12 @@
 #include <cstdint>
 #include <limits>
 #include <utility>
+#include <vector>
 
-#include "host/frame.h"
-#include "session/archive.h"
+#include "graph/assembly.h"
+#include "session/layout.h"
 
 namespace deepmd::runtime {
-
-// The program reads the position of each center, and image geometry only
-// when a descriptor or a strain derivative needs it in a second precision.
-// An owner index exchanges features locally without merging image forces.
-struct RankedGraphTensorPack : GraphTensorPack {
-  at::Tensor centers, displacements, sources, coord, token_mask, owner_index;
-};
 
 struct RankedGraph {
   const ProgramMetadata& program;
@@ -60,30 +54,20 @@ struct RankedGraph {
     return {pairs.index_select(1, order), extended.index_select(0, order)};
   }
 
-  RankedGraphTensorPack standalone(StandaloneFrame& frame,
-                                   const at::Tensor& positions,
-                                   const torch::Device& device) const {
-    const auto [index, images] = upload(frame.skin(), device);
-    auto graph = assemble(index, images, positions,
-                          type_tensor(frame.types, frame.types.size(), device),
-                          frame.owned, frame.owned, &frame);
-    if (program.reads_owner) {
-      graph.owner_index = at::arange(frame.owned, graph.atype.options());
-    }
-    return graph;
-  }
-
   // Physical positions and moments include images, whereas count covers
   // only the nodes retained for message passing and output reduction.
-  RankedGraphTensorPack assemble(const at::Tensor& index,
-                                 const at::Tensor& images,
-                                 const at::Tensor& positions,
-                                 const at::Tensor& types,
-                                 std::int64_t count,
-                                 std::int64_t owned,
-                                 StandaloneFrame* frame = nullptr,
-                                 const at::Tensor& spin = {},
-                                 const at::Tensor& scale = {}) const {
+  // External lists preserve candidate order for ties. A standalone search
+  // provides translation priorities, empty when there are no images.
+  RankedGraphTensorPack assemble(
+      const at::Tensor& index,
+      const at::Tensor& images,
+      const at::Tensor& positions,
+      const at::Tensor& types,
+      std::int64_t count,
+      std::int64_t owned,
+      const std::vector<std::int64_t>* shift_rank = nullptr,
+      const at::Tensor& spin = {},
+      const at::Tensor& scale = {}) const {
     const bool paired = program.spin_scheme == SpinScheme::Virtual;
     auto sites = positions;
     auto species = types;
@@ -117,7 +101,7 @@ struct RankedGraph {
     // Rank in the search precision. Round each endpoint to model precision
     // before subtraction, retaining the unrounded image for mixed consumers.
     const auto ids =
-        select(index, images, sites, graph.atype, local, paired, frame);
+        select(index, images, sites, graph.atype, local, paired, shift_rank);
     graph.edge_index = index.index_select(1, ids);
     const auto src = images.index_select(0, ids);
     const auto dst = graph.edge_index.select(0, 1);
@@ -196,7 +180,7 @@ struct RankedGraph {
                     const at::Tensor& types,
                     std::int64_t local,
                     bool paired,
-                    StandaloneFrame* frame) const {
+                    const std::vector<std::int64_t>* shift_rank) const {
     if (program.selection_limit == 0 || images.numel() == 0) {
       return at::empty({0}, images.options());
     }
@@ -212,15 +196,16 @@ struct RankedGraph {
     // Virtual sites retain their ranks and receive a mask after selection.
     distance.masked_fill_(~valid, std::numeric_limits<double>::infinity());
     at::Tensor by_distance;
-    if (frame) {
+    if (shift_rank) {
       // A cell search visits spatial bins. Restore the image order used
       // for distance ties: translation, site block, then physical owner.
       auto priority = index.select(0, 0);
-      if (!frame->shift_rank.empty()) {
-        auto& ranks = frame->shift_rank;
-        const auto size = static_cast<std::int64_t>(ranks.size());
-        auto shifts = torch::from_blob(ranks.data(), {size}, at::kLong)
-                          .to(index.device());
+      if (!shift_rank->empty()) {
+        const auto size = static_cast<std::int64_t>(shift_rank->size());
+        auto shifts =
+            torch::from_blob(const_cast<std::int64_t*>(shift_rank->data()),
+                             {size}, at::kLong)
+                .to(index.device());
         if (paired) {
           shifts = pack_sites(shifts, shifts, local / 2);
         }
@@ -242,7 +227,7 @@ struct RankedGraph {
                       starts.index_select(0, sorted);
     const auto keep =
         (rank < program.selection_limit) & valid.index_select(0, order);
-    if (paired && frame && !frame->shift_rank.empty()) {
+    if (paired && shift_rank && !shift_rank->empty()) {
       order = reselect_sites(order, keep, sorted, distance, images, local,
                              sites.size(0));
     }

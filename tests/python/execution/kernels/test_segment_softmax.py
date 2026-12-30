@@ -1,21 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Correctness of the destination-segmented attention softmax operator.
-
-The operator normalizes the attention logits over each destination segment
-against a per-channel null mass, with the cutoff envelope entering as
-``env**2`` so a muted edge drops out of the normalization entirely. Forward,
-backward and second order each run as one CSR-segmented kernel, so a force
-loss traverses the normalization without expanding the scatter/gather chain
-into materialized surfaces.
-
-The operator runs in float32 on both sides of the comparison (the caller casts
-the logits before the call, since the normalization is where a reduced-precision
-maximum would shift the whole segment). What is verified is therefore the
-segmented reduction itself: the eager reference builds the same quantity out of
-``scatter_reduce`` and ``index_select``, and the two are held to the
-conditioning argument of :mod:`.conditioning`, plus the exact invariants the
-normalization must satisfy.
-"""
+"""Compare segmented attention weights and their first and second derivatives."""
 
 from __future__ import (
     annotations,
@@ -24,13 +8,25 @@ from __future__ import (
 import pytest
 import torch
 
+from deepmd.execution.kernels.dispatch import (
+    backend_device_type,
+)
+from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+    TRITON_AVAILABLE,
+)
 from deepmd.execution.kernels.dpa4.gpu.nv.triton.segment_softmax import (
-    SEGMENT_SOFTMAX_TRITON_AVAILABLE,
     _segment_softmax_reference,
     segment_softmax,
 )
+from deepmd.execution.kernels.dpa4.topology import (
+    edge_csr,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
+)
 
 from .conditioning import (
+    DRAW_SEEDS,
     assert_conditioned,
     deviations,
     grad_chain,
@@ -38,10 +34,8 @@ from .conditioning import (
 )
 
 pytestmark = [
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required"),
-    pytest.mark.skipif(
-        not SEGMENT_SOFTMAX_TRITON_AVAILABLE, reason="Triton is unavailable"
-    ),
+    pytest.mark.skipif(not is_nvidia(backend_device_type()), reason="CUDA is required"),
+    pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton is unavailable"),
 ]
 
 # ``(n_node, n_edge, n_channel)``: the deployed attention widths are one or two
@@ -53,10 +47,6 @@ SOFTMAX_SHAPES = [
     (64, 512, 16),
     (1, 96, 4),
 ]
-
-# Independent operand draws the verdict is taken over; see
-# :func:`.conditioning.median_deviations`.
-DRAW_SEEDS = (11, 2027, 40529)
 
 
 class _SegmentSoftmaxCase:
@@ -76,26 +66,24 @@ class _SegmentSoftmaxCase:
         muted_fraction: float = 0.15,
     ) -> None:
         device = torch.device("cuda")
-        torch.manual_seed(seed)
+        generator = torch.Generator(device=device).manual_seed(seed)
         self.n_node, self.n_edge = n_node, n_edge
-
-        self.dst = torch.randint(0, n_node, (n_edge,), device=device, dtype=torch.long)
-        self.logits = torch.randn(n_edge, n_channel, device=device, dtype=torch.float64)
-        envelope = torch.rand(n_edge, device=device, dtype=torch.float64)
+        draw = {"device": device, "generator": generator}
+        self.dst = torch.randint(0, n_node, (n_edge,), **draw)
+        self.logits = torch.randn(n_edge, n_channel, dtype=torch.float64, **draw)
+        envelope = torch.rand(n_edge, dtype=torch.float64, **draw)
         # A muted edge (non-positive envelope) must leave the normalization
         # entirely, not merely be scaled to zero afterwards; the frozen-zone
         # invariance of the model depends on it.
-        muted = torch.rand(n_edge, device=device) < muted_fraction
+        muted = torch.rand(n_edge, **draw) < muted_fraction
         self.envelope = envelope.masked_fill(muted, 0.0)
-        self.null_logit = torch.randn(n_channel, device=device, dtype=torch.float64)
-        self.cotangent = torch.randn_like(self.logits)
-        self.second_cotangents = ((0, torch.randn_like(self.logits)),)
-
-        order = torch.argsort(self.dst, dim=0, stable=True)
-        counts = self.dst.new_zeros(n_node).scatter_add(
-            0, self.dst, torch.ones_like(self.dst)
+        self.null_logit = torch.randn(n_channel, dtype=torch.float64, **draw)
+        self.cotangent = torch.randn(self.logits.shape, dtype=torch.float64, **draw)
+        self.second_cotangents = (
+            (0, torch.randn(self.logits.shape, dtype=torch.float64, **draw)),
         )
-        self.csr = (order, torch.cat([counts.new_zeros(1), torch.cumsum(counts, 0)]))
+
+        self.csr = edge_csr(self.dst, n_node)
 
     @staticmethod
     def quantity_names() -> list[str]:
@@ -124,7 +112,7 @@ class _SegmentSoftmaxCase:
         if fused:
             alpha = segment_softmax(logits, envelope, null_logit, *self.csr, self.dst)
         else:
-            alpha = _segment_softmax_reference(
+            alpha, _ = _segment_softmax_reference(
                 logits, envelope, null_logit, self.dst, self.n_node
             )
         return grad_chain(alpha, [logits], self.cotangent, self.second_cotangents)
@@ -132,9 +120,17 @@ class _SegmentSoftmaxCase:
 
 @pytest.mark.parametrize(("n_node", "n_edge", "n_channel"), SOFTMAX_SHAPES)
 def test_float32_matches_eager_conditioning(
-    n_node: int, n_edge: int, n_channel: int
+    n_node: int, n_edge: int, n_channel: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Hold the segmented operator to the eager reference's float32 error."""
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+        segment_softmax as implementation,
+    )
+
+    def reject_fallback(*args: torch.Tensor) -> None:
+        pytest.fail("NVIDIA float32 forward fell back to the eager reference")
+
+    monkeypatch.setattr(implementation, "_segment_softmax_reference", reject_fallback)
     runs = []
     for seed in DRAW_SEEDS:
         case = _SegmentSoftmaxCase(n_node, n_edge, n_channel, seed=seed)
@@ -170,3 +166,34 @@ def _assert_normalization(case: _SegmentSoftmaxCase, alpha: torch.Tensor) -> Non
     # saturates: this is what lets a node with no surviving neighbour stay
     # well defined.
     assert torch.all(segment_mass < 1.0), "a segment consumed the null mass"
+
+
+def test_envelope_curvature_and_strided_gradients() -> None:
+    """A positive edge retains curvature after its squared mass underflows."""
+    device = torch.device("cuda")
+    dst = torch.tensor([0, 1, 1, 1], device=device)
+    csr = edge_csr(dst, 3)
+    logits = torch.tensor(
+        [[0.0, 0.2, 0.1, 0.5], [0.0, 0.4, -0.4, 0.7]], device=device
+    ).T
+    env = logits.new_tensor([[3.62e-24, 1.0], [0.4, 2.0], [0.2, 3.0], [0.0, 4.0]])[:, 0]
+    null = logits.new_tensor([0.0, 2.0, 0.0, 1.0])[::2]
+    cotangent = logits.new_tensor([[1.0, 2.0, 0.2, -1.0], [0.0, 0.8, -0.2, 0.5]]).T
+
+    def evaluate(dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
+        inputs = tuple(x.to(dtype).requires_grad_() for x in (logits, env, null))
+        weight = segment_softmax(*inputs, *csr, dst)
+        first = torch.autograd.grad(
+            weight, inputs, cotangent.to(dtype), create_graph=True
+        )
+        projection = (inputs[0], torch.ones_like(inputs[1]), inputs[2] + 1.0)
+        second = torch.autograd.grad(first, inputs, projection)
+        return tuple(x.double() for x in (weight, *first, *second))
+
+    actual = evaluate(torch.float32)
+    expected = evaluate(torch.float64)
+    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=1e-5)
+    # For a single edge and equal logits, alpha = e**2 / (1 + e**2).
+    assert actual[2][0].item() == pytest.approx(2 * env[0].item(), abs=0)
+    assert actual[5][0].item() == pytest.approx(2.0)
+    assert actual[2][-1] == actual[5][-1] == 0

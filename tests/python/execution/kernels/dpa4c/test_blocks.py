@@ -13,24 +13,29 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor.graph import (
-    NeighborGraph,
-    attach_edge_csr,
-)
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dpa4c.graph_compress import (
-    _reference_backward,
-    _reference_forward,
+from deepmd.execution.geometry.communication import (
+    BorderPlan,
+)
+from deepmd.execution.kernels.dpa4c.reference import (
+    from_graph,
+)
+from deepmd.execution.kernels.dpa4c.tables import (
     build_compression_artifacts,
 )
 
+from .....cases.models.dpa4c import (
+    activate_blocks,
+)
 from .canonical import (
     _check_canonical_against_reference,
     _check_fused,
     _energy_derivatives,
+    _frame_graph,
     _padded_storage,
+    _self_images,
     _to_cpu,
 )
 from .support import (
@@ -55,49 +60,14 @@ def test_empty_multiblock_reference_preserves_feature_width(node_count: int) -> 
     expected = descriptor.call_graph(graph, atype).invariant
     artifacts = build_compression_artifacts(descriptor)
     arguments = _arguments(descriptor, graph, atype, artifacts)
-    output, state = _reference_forward(
-        graph.edge_vec, *arguments, blocks_record=artifacts["blocks"]
-    )
+    inputs = from_graph(graph.edge_vec, *arguments, blocks_record=artifacts["blocks"])
+    output, _ = inputs.forward()
     assert output.shape == (node_count, descriptor.get_dim_out())
     torch.testing.assert_close(output, expected)
-    gradients = _reference_backward(
-        torch.ones_like(output),
-        state,
-        graph.edge_vec,
-        *arguments,
-        graph.edge_vec.new_empty(0),
-        graph.edge_vec.new_empty(0),
-        blocks_record=artifacts["blocks"],
-    )
+    gradients = inputs.cotangents(torch.ones_like(output))
     assert gradients[0].shape == (0, 3)
     for gradient in gradients:
         assert torch.isfinite(gradient).all()
-
-
-def _activate_blocks(descriptor: DescrptDPA4C) -> None:
-    """Draw every zero-initialized map and the field gains of the further blocks."""
-    generator = np.random.default_rng(97)
-    with torch.no_grad():
-        for block in descriptor.attentions:
-            for module in block.modules():
-                weight = getattr(module, "w", None)
-                if (
-                    isinstance(weight, torch.Tensor)
-                    and weight.ndim == 2
-                    and not weight.any()
-                ):
-                    weight.copy_(
-                        torch.as_tensor(
-                            generator.normal(size=tuple(weight.shape)),
-                            dtype=weight.dtype,
-                        )
-                    )
-            gain = block.adam_field_gain
-            gain.copy_(
-                torch.as_tensor(
-                    generator.normal(size=tuple(gain.shape)), dtype=gain.dtype
-                )
-            )
 
 
 def _build_block_descriptor(
@@ -124,7 +94,7 @@ def _build_block_descriptor(
         spin_mode=spin_mode,
         **clamp,
     )
-    _activate_blocks(descriptor)
+    activate_blocks(descriptor, seed=97)
     return descriptor
 
 
@@ -146,26 +116,25 @@ def test_further_blocks_match_the_uncompressed_model(
     clamped: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The fused operator of several blocks reproduces the uncompressed model.
+    """Compare energy, forces and virials with the uncompressed model.
 
-    The energy, the forces, the virial and the per-atom virial of the
-    compressed descriptor and the fused fitting are compared with those of the
-    uncompressed descriptor and fitting differentiated by autograd. The record
-    of every further block is packed from the trained maps, so the comparison
-    covers the packing as well as the kernels; and the further blocks must
-    change the energy by a hundred times the tolerance, which a descriptor of
-    fresh blocks would not. A contact clamp makes every block read the
-    separation of a close pair at its clamped value, since the states that the
-    further blocks pass on are built from the first block; the cluster holds
-    pairs in the frozen zone, in the transition zone and beyond the data edge,
-    and the per-atom virial, which the model attributes to the source of every
-    edge, pins the attribution of the forces of the further blocks.
+    Activating later blocks makes their omission observable. Per-atom virials
+    locate each contribution on its source atom. Clamped separations enter
+    the first block and propagate to every later block, so the sample spans
+    frozen, transition and unmodified contacts.
     """
     clamp = _CLAMP if clamped else {}
     descriptor = _build_descriptor(
         channels, lmax, radial_modes, rcut=list(rcut), n_blocks=len(rcut), **clamp
     )
-    neighbor_graph, graph, atype = _canonical_cluster(descriptor)
+    if channels == 8:
+        # The cube's diameter is below both cutoffs. Every other atom
+        # belongs to the row, including the 49th neighbor.
+        neighbor_graph, graph, atype = _canonical_cluster(descriptor, 50, 1.5)
+        assert torch.all(graph.destination_row_ptr.diff() == 49)
+        assert torch.all(graph.source_row_ptr.diff() == 49)
+    else:
+        neighbor_graph, graph, atype = _canonical_cluster(descriptor)
     if clamped:
         assert min(_contact_zones(descriptor, neighbor_graph, atype)) > 8
     fitting = _energy_fitting(descriptor)
@@ -181,7 +150,7 @@ def test_further_blocks_match_the_uncompressed_model(
     # Zero-initialized maps leave the first block unchanged.
     with torch.no_grad():
         first_energy = uncompressed(neighbor_graph.edge_vec).sum().double()
-    _activate_blocks(descriptor)
+    activate_blocks(descriptor, seed=97)
     edge_vec = neighbor_graph.edge_vec.detach().requires_grad_(True)
     atom_energy = uncompressed(edge_vec)
     energy = atom_energy.detach().sum().double()
@@ -311,46 +280,6 @@ def _assert_outputs_close(
         _assert_close_at_scale(value.cpu().to(reference.dtype), reference, 2e-5, 2e-5)
 
 
-def _frame_graph(
-    points: torch.Tensor,
-    owned: int,
-    rcut: float,
-    owner: torch.Tensor | None = None,
-) -> Any:
-    """Return the compact canonical graph of the rows of the first ``owned`` atoms.
-
-    Every atom within ``rcut`` of an owned atom is the source of one of its
-    edges. The node set holds every atom, the rows of the others without
-    edges, or, given the ``owner`` of every atom, the owned atoms alone, every
-    edge then leading from the owner of its source.
-    """
-    from deepmd.execution.neighbor.canonical_graph import (
-        canonical_graph_from_neighbor_graph,
-    )
-
-    distance = torch.cdist(
-        points[:owned], points, compute_mode="donot_use_mm_for_euclid_dist"
-    )
-    destination, source = torch.nonzero(
-        (distance < rcut) & (distance > 1e-8), as_tuple=True
-    )
-    edge_vec = (points[source] - points[destination]).to(torch.float32)
-    node_count = points.shape[0]
-    if owner is not None:
-        source = owner[source]
-        node_count = owned
-    graph = NeighborGraph(
-        n_node=torch.tensor([node_count], device=points.device),
-        edge_index=torch.stack((source, destination)),
-        edge_vec=edge_vec,
-        edge_mask=torch.ones(source.shape[0], dtype=torch.bool, device=points.device),
-        n_local=torch.tensor([owned], device=points.device),
-    )
-    return canonical_graph_from_neighbor_graph(
-        attach_edge_csr(graph, node_count, canonicalize=True)
-    )
-
-
 def _border_images(
     points: np.ndarray, side: float, cut: float
 ) -> tuple[np.ndarray, np.ndarray, list[list[int]], list[int]]:
@@ -411,30 +340,11 @@ def test_halo_rows_match_the_folded_frame(
     clamped: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A node set with halo rows and its border plan matches the folded frame.
+    """Folding image forces and virials onto their owners recovers the periodic frame.
 
-    The owned atoms of a periodic frame keep complete rows, and every periodic
-    image within reach becomes a halo row without edges, which the border plan
-    refreshes from its owner before every further block: by one self swap of
-    all images, or by the six swaps of one process of a LAMMPS brick
-    decomposition, whose later swaps forward images received by earlier ones.
-    The forces of the halo rows, folded onto their owners, and every other
-    output match those of the folded frame, in which every edge leads from the
-    owner itself, on the device and in the CPU reference. Under a contact
-    clamp every edge reads the clamped separation of its pair, including the
-    edges between an owner and an image across a face of the frame.
-
-    A plan that names a communicator crosses processes, and the operator then
-    scans the rows whose edges read no halo row while it exchanges the halo
-    rows, and the other rows after the exchange. An operator library without
-    MPI copies the rows of the self swaps of such a plan on the device, which
-    the crossing case takes; the CPU reference serves single-process plans
-    alone.
+    The crossing case uses a placeholder communicator to exercise overlapping
+    exchange and computation. Only a library without MPI can ignore its address.
     """
-    from deepmd.execution.neighbor.canonical_graph import (
-        BorderPlan,
-    )
-
     crossing = swaps == "lammps-crossing"
     if crossing and bool(torch.ops.deepmd.enable_mpi()):
         pytest.skip("an operator library with MPI reads the communicator")
@@ -451,23 +361,7 @@ def test_halo_rows_match_the_folded_frame(
     local_type = torch.arange(owned, device="cuda") % 2
     cut = max(rcut)
     if swaps == "self":
-        shifts = torch.cartesian_prod(*[torch.tensor([-1.0, 0.0, 1.0])] * 3)
-        shifts = side * shifts[shifts.abs().sum(-1) > 0].to(local)
-        images = (local[None] + shifts[:, None]).reshape(-1, 3)
-        near = (
-            torch.cdist(images, local, compute_mode="donot_use_mm_for_euclid_dist")
-            .amin(-1)
-            .lt(cut)
-        )
-        points = torch.cat((local, images[near]))
-        local_index = torch.arange(owned, device="cuda")
-        owner = torch.cat((local_index, local_index.repeat(shifts.shape[0])[near]))
-        halo = points.shape[0] - owned
-        plan = BorderPlan(
-            send_nodes=owner[owned:].to(torch.int32).contiguous(),
-            swaps=torch.tensor([[0, 0, halo, halo, owned]], dtype=torch.int32),
-            communicator=torch.zeros(1, dtype=torch.int64),
-        )
+        points, owner, plan = _self_images(local, side, cut)
     else:
         images, owner_array, table, send = _border_images(
             local.cpu().numpy(), side, cut + 0.5

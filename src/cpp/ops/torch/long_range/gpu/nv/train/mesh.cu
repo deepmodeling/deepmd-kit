@@ -11,7 +11,7 @@
 
 #include "jet.cuh"
 #include "long_range/gpu/nv/mesh/multipole_mesh.cuh"
-#include "long_range/gpu/nv/multipole.cuh"
+#include "long_range/gpu/nv/response.h"
 #include "spectrum.cuh"
 
 namespace deepmd::long_range::training {
@@ -163,7 +163,7 @@ __global__ void propagate(Spectrum spec,
   if (virial) {
 #pragma unroll
     for (int j = 0; j < 9; ++j) {
-      const auto sum = warp_sum(stress[j]);
+      const auto sum = warp_reduce(stress[j]);
       if (threadIdx.x % kWarp == 0) {
         atomicAdd(virial + 9LL * f + j, sum);
       }
@@ -199,18 +199,19 @@ __global__ void response(MeshRows nodes,
         }
         continue;
       }
-      const double self = c ? diagonal.y : diagonal.x;
-      const double field = samples ? samples[j].value : contact ? y.v[j] : 0.0;
-      y.v[j] = field - self * x.v[j];
-      if (y.d) {
-        double tangent = contact ? y.d[j] : 0.0;
-        if (samples) {
+      double value = samples ? samples[j].value : contact ? y.v[j] : 0.0;
+      double tangent = y.d && contact ? y.d[j] : 0.0;
+      if (y.d && samples) {
 #pragma unroll
-          for (int d = 0; d < 3; ++d) {
-            tangent += du[d] * samples[j].slope[d];
-          }
+        for (int d = 0; d < 3; ++d) {
+          tangent += du[d] * samples[j].slope[d];
         }
-        y.d[j] = tangent - self * x.d[j];
+      }
+      spec.subtract_contact(diagonal, c, j, x, primal, value,
+                            y.d ? &tangent : nullptr, charge, dipole);
+      y.v[j] = value;
+      if (y.d) {
+        y.d[j] = tangent;
       }
       if (other) {
 #pragma unroll
@@ -218,11 +219,6 @@ __global__ void response(MeshRows nodes,
           slope[d] +=
               primal.v[j] * samples[j].slope[d] + x.v[j] * other[j].slope[d];
         }
-      }
-      if (primal.v && spec.grad) {
-        const double weight = y.d ? x.d[j] * primal.v[j] + x.v[j] * primal.d[j]
-                                  : x.v[j] * primal.v[j];
-        (c ? dipole : charge) -= weight;
       }
     }
     if (active && other) {
@@ -266,45 +262,18 @@ class MeshField final : public Field {
     TORCH_CHECK(nodes_.frames <= limit / 2,
                 "PME: two channels per frame exceed the FFT batch limit");
     const auto stream = batch.stream;
-    plans_ = mesh_plans(shape, 2 * nodes_.frames, batch.order,
-                        stream_capture(stream), stream, CUFFT_Z2Z);
+    MeshTransform transform{shape};
+    prepare_mesh_plans(&transform, 1, 2 * nodes_.frames, batch.order,
+                       stream_capture(stream), stream, CUFFT_Z2Z);
+    plans_ = std::move(transform.plan);
     entries_ = 2LL * nodes_.frames * mesh_points(shape);
-    modes_ = nx * ny * (nz / 2 + 1);
-    const int64_t count = int64_t{nodes_.frames} * modes_;
-    const auto bytes = dispatch_order_value(batch.order, [](auto order) {
-      return sizeof(AxisStencil<decltype(order)::value, double>);
-    });
-    const auto cells_at = workspace_.reserve<FrameMesh<double>>(nodes_.frames);
-    const auto stencil_at =
-        workspace_.reserve<uint8_t>(3 * nodes_.size * bytes);
-    const auto geometry_at = workspace_.reserve<Mode>(count);
-    const auto metric_at = workspace_.reserve<double2>(spec_.grad ? count : 0);
-    const auto contact_at = workspace_.reserve<double2>(1);
-    workspace_.allocate(batch.coord.device());
-    auto* cells = workspace_.at<FrameMesh<double>>(cells_at);
-    nodes_.cells = cells;
-    stencils_ = workspace_.at<uint8_t>(stencil_at);
-    geometry_ = workspace_.at<Mode>(geometry_at);
-    metric_ = spec_.grad ? workspace_.at<double2>(metric_at) : nullptr;
-    contact_ = workspace_.at<double2>(contact_at);
-    const FrequencyPartition partition{0, 0, shape};
-    store_frame_mesh<<<nodes_.frames, kGeometryThreads, 0, stream>>>(
-        shape, batch.box.data_ptr<double>(), 1.0, cells,
-        batch.volume.data_ptr<double>());
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    prepare_modes<<<dim3(nodes_.frames, blocks_for(modes_)), kThreads, 0,
-                    stream>>>(cells, modes_, batch.kernel, spec_.coefficient,
-                              spec_.gaussians, output_data(plans_->factor),
-                              partition, geometry_, contact_, metric_);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const auto launch = float64_launch(3 * nodes_.size);
-    dispatch_order(batch.order, [&](auto order) {
-      using Stencil = AxisStencil<decltype(order)::value, double>;
-      prepare_stencils<<<launch.blocks, launch.threads, 0, stream>>>(
-          nodes_, output_data(batch.coord), cells, partition,
-          static_cast<Stencil*>(stencils_));
-    });
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    modes_ = modes_per_frame(shape);
+    geometry_.allocate(workspace_, batch.coord.device(), nodes_, batch.order,
+                       modes_, spec_.grad != nullptr);
+    nodes_.cells = geometry_.frames;
+    geometry_.prepare(batch, nodes_, output_data(batch.coord),
+                      output_data(batch.box), shape, {0, 0, shape}, *plans_,
+                      output_data(batch.volume));
   }
 
   Jet apply(const Jet& x, const Jet* primal) override {
@@ -349,10 +318,12 @@ class MeshField final : public Field {
       const dim3 blocks(nodes_.frames, blocks_for(modes_));
       if (tangent) {
         propagate<true><<<blocks, kThreads, 0, stream>>>(
-            spec_, geometry_, metric_, modes_, a, b, force != nullptr, virial);
+            spec_, geometry_.modes, geometry_.metric, modes_, a, b,
+            force != nullptr, virial);
       } else {
         propagate<false><<<blocks, kThreads, 0, stream>>>(
-            spec_, geometry_, metric_, modes_, a, b, force != nullptr, virial);
+            spec_, geometry_.modes, geometry_.metric, modes_, a, b,
+            force != nullptr, virial);
       }
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       sample_grid(a.v, work, out.v, samples);
@@ -364,7 +335,7 @@ class MeshField final : public Field {
       }
     }
     response<<<blocks_for(nodes_.size), kThreads, 0, stream>>>(
-        nodes_, spec_, contact_, lhs, rhs, out, samples, other, force);
+        nodes_, spec_, geometry_.contact, lhs, rhs, out, samples, other, force);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;
   }
@@ -376,7 +347,7 @@ class MeshField final : public Field {
     dispatch_order(batch_.order, [&](auto order) {
       constexpr int Order = decltype(order)::value;
       const auto* stencil =
-          static_cast<const AxisStencil<Order, double>*>(stencils_);
+          static_cast<const AxisStencil<Order, double>*>(geometry_.stencils);
       auto* values = reinterpret_cast<double*>(grid.v);
       if (grid.d) {
         transfer<Order, Transfer::SpreadTangent>
@@ -406,7 +377,7 @@ class MeshField final : public Field {
     dispatch_order(batch_.order, [&](auto order) {
       constexpr int Order = decltype(order)::value;
       const auto* stencil =
-          static_cast<const AxisStencil<Order, double>*>(stencils_);
+          static_cast<const AxisStencil<Order, double>*>(geometry_.stencils);
       auto* values = reinterpret_cast<double*>(grid);
       if (samples) {
         transfer<Order, Transfer::Slopes>
@@ -428,10 +399,7 @@ class MeshField final : public Field {
   Workspace workspace_;
   int64_t entries_ = 0;
   int modes_ = 0;
-  void* stencils_ = nullptr;
-  Mode* geometry_ = nullptr;
-  double2* metric_ = nullptr;
-  double2* contact_ = nullptr;
+  MultipoleGeometry geometry_;
 };
 
 }  // namespace

@@ -1,18 +1,24 @@
 # Extract descriptors and fitting features
 
-Use `dp eval-desc` for [descriptors alone](../test/test.md#evaluate-descriptors). Use `dp embed` for the descriptor, the input to the final fitting projection and a feature vector for the whole structure. Neither command needs reference labels.
+Use `dp eval-desc` for per-atom descriptors or `dp embed` to include fitting and structural features. Neither command needs reference labels.
 
 Start from a training checkpoint (`.pt`) or a [frozen model](../freeze/freeze.md) (`.pte` or `.pt2`) that includes weights. For a multi-task checkpoint, select the task with `--task`. Compare features from the same model and head so that each column has the same meaning.
 
+Use a NumPy or HDF5 [system](../data/system.md) with the same geometry, types and [model conditions](python.md#supply-model-conditions) as for prediction. For compressed models with state-dependent tables, group frames by charge and multiplicity.
+
 ## Save and read a feature file
 
-From the `water` directory of the {ref}`water example <water-example>`, run the following command for both frames.
+In the `water/` directory of the {ref}`water example <water-example>`, choose the output you need. Each command processes the two frames in input order.
 
 ```sh
+dp eval-desc -m model.ckpt-2.pt -s datasets/water/tiny -o desc
 dp embed -m model.ckpt-2.pt -s datasets/water/tiny -o embedding.hdf5
 ```
 
-The command creates or replaces the HDF5 file. It names each group after its system directory. To process several systems, pass a parent directory to `-s` or replace `-s datasets/water/tiny` with `-f systems.txt` and list one directory per line. Repeated names receive suffixes such as `_1` and `_2`. Check each group's `system` attribute for the original path.
+- `dp eval-desc` writes `desc/tiny.npy` with shape `(2, 192, 70)`. Its axes are frame, atom and descriptor component. The default precision is `native`.
+- `dp embed` creates or replaces `embedding.hdf5` with one group per system. The default feature precision is `fp32`. Check each group's `system` attribute for the source path.
+
+For several systems, pass a parent directory to `-s` or use `-f systems.txt` with one path per line. Output filenames and group names use the final component of each system path. Repeated names receive suffixes such as `_1` and `_2`. Use fresh output paths to keep earlier results.
 
 ```python
 import h5py
@@ -37,7 +43,7 @@ The descriptor and fitting widths depend on the model. With no hidden fitting la
 
 ## Extract features in Python
 
-Reuse the arrays from [predicting one frame](python.md#predict-one-periodic-frame). The three arrays returned by `eval_embedding` have the same order as the first three rows of the table. The method computes them in one pass without evaluating forces or virials.
+Reuse the arrays from [predicting one frame](python.md#predict-one-periodic-frame). Use `model.eval_descriptor(coord, cell, atype)` for the descriptor alone. The `eval_embedding` method returns the descriptor, the atomic features and their masked sum for each frame in one pass without evaluating forces or virials.
 
 ```python
 with DeepPot("model.ckpt-2.pt") as model:
@@ -48,22 +54,10 @@ print(descriptor.shape, atomic.shape, structural.shape)
 
 The three shapes are `(1, 192, 70)`, `(1, 192, 96)` and `(1, 96)`. When comparing these values with the file, use the same frames and batch size. Floating-point reductions can differ slightly between batches. Set {envvar}`DP_TEST_CHUNK_ATOMS` to `192` for `dp embed` to process one water frame at a time.
 
-To change the output precision, set `dtype` in Python or `--dtype` on the command line. Both accept `fp32`, `fp64` and `native` (the model's output precision). Embeddings default to `fp32`. Descriptors requested alone default to `native`.
-
-## Supply model conditions
-
-Include the same [system fields](../data/system.md) used for prediction. In the table, $B$ is the number of frames, $N$ is the number of atoms, and the model reports the widths $P$ and $Q$ through `get_dim_fparam()` and `get_dim_aparam()`.
-
-| File in each set  | Python keyword | Shape       | When required                                                                    |
-| ----------------- | -------------- | ----------- | -------------------------------------------------------------------------------- |
-| `fparam.npy`      | `fparam`       | `(B, P)`    | The model takes frame parameters and has no `default_fparam`                     |
-| `aparam.npy`      | `aparam`       | `(B, N, Q)` | The model takes atomic parameters                                                |
-| `charge_spin.npy` | `charge_spin`  | `(B, 2)`    | The model takes total charge and spin multiplicity and has no `default_chg_spin` |
-
-Each `charge_spin` row is a pair `[charge, multiplicity]`. For a linear combination, all conditioned terms must agree on a default to use it implicitly. Otherwise supply the pair explicitly. For compressed tables that depend on this pair, use one state per call and group systems by state.
+To change the output precision, set `dtype` in Python or `--dtype` on the command line. Both accept `fp32`, `fp64` and `native` (the model's output precision). The Python methods use the same defaults as the commands.
 
 ## Check model support
 
 Use a non-spin model with a learned descriptor and a fitting network that exposes its final hidden features. Energy, dipole, polarizability, density-of-states and property models can provide these features. For non-energy tasks the structure sum is a summary of features and may differ from the model's physical reduction.
 
-A combined potential such as a ZBL-bridged model exposes the features of its first learned term. A table-only potential has no learned representation. For a Uni-Mol pretraining head, request only the descriptor with `eval_descriptor` or `dp eval-desc`.
+A combined potential such as a ZBL-bridged model exposes the features of its first learned term. A table-only potential has no learned representation. For [Uni-Mol](../model/representations/unimol.md), use a supervised property head. The pretraining head is unavailable through these commands.

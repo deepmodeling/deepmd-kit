@@ -1,43 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include <string.h>
+#include "pair_base.h"
 
 #include <algorithm>
-#include <cerrno>
-#include <cmath>
-#include <cstdlib>
-#include <iostream>
+#include <cstring>
 #include <limits>
 #include <sstream>
+#include <string_view>
+#include <utility>
 
 #include "atom.h"
-#ifdef LMP_KOKKOS
-#include "atom_kokkos.h"
-#include "atom_masks.h"
-#endif
+#include "citeme.h"
 #include "comm.h"
-#include "compute.h"
-#include "domain.h"
+#include "deepmd_citations.h"
+#include "deepmd_version.h"
 #include "error.h"
-#include "fix.h"
 #include "force.h"
 #include "lammps.h"
 #include "memory.h"
-#include "modify.h"
-#include "neigh_list.h"
-#include "neigh_request.h"
 #include "neighbor.h"
-#include "output.h"
 #include "update.h"
 #include "utils.h"
-#if LAMMPS_VERSION_NUMBER >= 20210831
-// in lammps #2902, fix_ttm members turns from private to protected
-#define USE_TTM 1
-#include "fix_ttm_dp.h"
-#endif
-
-#include "deepmd_version.h"
-#include "modify_lookup.h"
-#include "pair_base.h"
 
 using namespace LAMMPS_NS;
 using namespace std;
@@ -65,344 +47,22 @@ int LAMMPS_NS::deepmd_node_rank(MPI_Comm world) {
 #endif
 }
 
-void PairDeepBaseModel::parse_spin_vector_option(
-    const string& option,
-    int& iarg,
-    int narg,
-    char** arg,
-    bool (*is_key)(const string&)) {
-  // Each option takes one number per spin type. The archive fixes the
-  // virtual displacements, so the pair style only validates these inputs.
-  if (numb_types_spin == 0) {
-    error->all(FLERR, "Illegal " + option +
-                          ", the model carries its spin parameters and takes "
-                          "no " +
-                          option + " option");
-  }
-  for (int ii = 0; ii < numb_types_spin; ++ii) {
-    if (iarg + ii + 1 >= narg || is_key(arg[iarg + ii + 1])) {
-      error->all(FLERR, "Illegal " + option + ", the dimension should be " +
-                            to_string(numb_types_spin));
-    }
-    utils::numeric(FLERR, arg[iarg + ii + 1], false, lmp);
-  }
-  iarg += numb_types_spin + 1;
-}
-
-// Inner rRESPA substeps can change positions without advancing ntimestep.
-void LAMMPS_NS::prepare_parameter_computes(LAMMPS* lmp) {
-  if (lmp->update->whichflag == 2) {
-    lmp->error->all(
-        FLERR,
-        "Compute-derived model parameters are unsupported during minimization");
-  }
-  if (strncmp(lmp->update->integrate_style, "respa", 5) == 0) {
-    lmp->modify->clearstep_compute();
-    return;
-  }
-  const auto step = lmp->update->ntimestep;
-  for (int i = 0; auto* c = deepmd_compute_by_index(lmp->modify, i); ++i) {
-    if (c->invoked_scalar != step) {
-      c->invoked_flag &= ~Compute::INVOKED_SCALAR;
-    }
-    if (c->invoked_vector != step) {
-      c->invoked_flag &= ~Compute::INVOKED_VECTOR;
-    }
-    if (c->invoked_array != step) {
-      c->invoked_flag &= ~Compute::INVOKED_ARRAY;
-    }
-    if (c->invoked_peratom != step) {
-      c->invoked_flag &= ~Compute::INVOKED_PERATOM;
-    }
-    if (c->invoked_local != step) {
-      c->invoked_flag &= ~Compute::INVOKED_LOCAL;
+// Unknown keys from a newer archive do not affect model compatibility.
+void LAMMPS_NS::cite_deepmd(CiteMe* citeme, const std::string& key) {
+  for (const auto& entry : citations) {
+    if (key == entry.key) {
+      citeme->add(entry.text);
+      return;
     }
   }
 }
 
-// A compute invoked directly by a pair can read a different execution space
-// and different atom fields than the pair. Reuse of its result needs no sync.
-void LAMMPS_NS::invoke_parameter_compute(LAMMPS* lmp,
-                                         Compute* compute,
-                                         int output) {
-  if (compute->invoked_flag & output) {
-    return;
+// CiteMe deduplicates entries across models, pair styles and runs.
+void PairDeepBaseModel::cite_model(const vector<string>& keys) const {
+  cite_deepmd(lmp->citeme, software_key);
+  for (const auto& key : keys) {
+    cite_deepmd(lmp->citeme, key);
   }
-#ifdef LMP_KOKKOS
-  if (lmp->atomKK) {
-    lmp->atomKK->sync(compute->execution_space, compute->datamask_read);
-  }
-#endif
-  switch (output) {
-    case Compute::INVOKED_SCALAR:
-      compute->compute_scalar();
-      break;
-    case Compute::INVOKED_VECTOR:
-      compute->compute_vector();
-      break;
-    case Compute::INVOKED_PERATOM:
-      compute->compute_peratom();
-      break;
-  }
-  compute->invoked_flag |= output;
-}
-
-void LAMMPS_NS::make_fparam_from_compute(LAMMPS* lmp,
-                                         const std::string& compute_fparam_id,
-                                         int dim_fparam,
-                                         std::vector<double>& fparam) {
-  Compute* compute = deepmd_compute_by_id(lmp->modify, compute_fparam_id);
-  if (!compute) {
-    lmp->error->all(
-        FLERR, "compute " + compute_fparam_id + " for fparam is not found");
-  }
-  fparam.resize(dim_fparam);
-
-  if (dim_fparam == 1) {
-    if (!compute->scalar_flag) {
-      lmp->error->all(FLERR, "compute " + compute_fparam_id +
-                                 " does not provide a scalar for fparam");
-    }
-    invoke_parameter_compute(lmp, compute, Compute::INVOKED_SCALAR);
-    fparam[0] = compute->scalar;
-  } else if (dim_fparam > 1) {
-    if (!compute->vector_flag) {
-      lmp->error->all(FLERR, "compute " + compute_fparam_id +
-                                 " does not provide a vector for fparam");
-    }
-    invoke_parameter_compute(lmp, compute, Compute::INVOKED_VECTOR);
-    // Variable-length computes update size_vector when they are invoked, so
-    // validate the realized length rather than their initial zero capacity.
-    if (compute->size_vector < dim_fparam) {
-      lmp->error->all(FLERR, "compute " + compute_fparam_id +
-                                 " vector is shorter than fparam dimension");
-    }
-    double* cvector = compute->vector;
-    if (!cvector) {
-      lmp->error->all(FLERR, "compute " + compute_fparam_id +
-                                 " returned a null vector for fparam");
-    }
-    for (int jj = 0; jj < dim_fparam; ++jj) {
-      fparam[jj] = cvector[jj];
-    }
-  }
-}
-
-void LAMMPS_NS::make_fparam_from_fix(LAMMPS* lmp,
-                                     const std::string& fix_fparam_id,
-                                     int dim_fparam,
-                                     int fix_fparam_index,
-                                     std::vector<double>& fparam) {
-  Fix* fix = deepmd_fix_by_id(lmp->modify, fix_fparam_id);
-  if (!fix) {
-    lmp->error->all(FLERR, "fix id is not found: " + fix_fparam_id);
-  }
-  fparam.resize(dim_fparam);
-
-  if (fix_fparam_index < 0) {
-    if (!fix->scalar_flag) {
-      lmp->error->all(FLERR, "fix " + fix_fparam_id +
-                                 " does not provide a scalar for fparam");
-    }
-    std::fill(fparam.begin(), fparam.end(), fix->compute_scalar());
-  } else {
-    if (!fix->vector_flag) {
-      lmp->error->all(FLERR, "fix " + fix_fparam_id +
-                                 " does not provide a vector for fparam");
-    }
-    if (fix_fparam_index > fix->size_vector - dim_fparam) {
-      lmp->error->all(FLERR, "fix " + fix_fparam_id +
-                                 " vector is shorter than fparam dimension");
-    }
-    for (int jj = 0; jj < dim_fparam; ++jj) {
-      fparam[jj] = fix->compute_vector(fix_fparam_index + jj);
-    }
-  }
-}
-
-template <typename Source, typename Prepare>
-static void copy_atomic_parameters(LAMMPS* lmp,
-                                   Source* source,
-                                   const std::string& label,
-                                   int dim_aparam,
-                                   std::vector<double>& aparam,
-                                   Prepare prepare) {
-  if (!source->peratom_flag) {
-    lmp->error->all(FLERR,
-                    label + " does not provide per-atom data for aparam");
-  }
-  // LAMMPS represents per-atom vectors with zero columns and per-atom
-  // arrays with a positive column count. Validate that layout before
-  // invoking the compute so the corresponding result pointer is safe to use.
-  if (dim_aparam == 1 && source->size_peratom_cols != 0) {
-    lmp->error->all(FLERR,
-                    label + " does not provide a per-atom vector for aparam");
-  }
-  if (dim_aparam > 1 && source->size_peratom_cols < dim_aparam) {
-    lmp->error->all(FLERR,
-                    label + " array has fewer columns than aparam dimension");
-  }
-  prepare();
-  int nlocal = lmp->atom->nlocal;
-  aparam.resize(static_cast<size_t>(dim_aparam) * nlocal);
-
-  // Empty MPI subdomains legitimately have no per-atom storage. The result is
-  // already an empty vector, so do not require output pointers in that case.
-  if (nlocal == 0) {
-    return;
-  }
-  if (dim_aparam == 1) {
-    double* cvector = source->vector_atom;
-    if (!cvector) {
-      lmp->error->one(FLERR,
-                      label + " returned a null per-atom vector for aparam");
-    }
-    aparam.assign(cvector, cvector + nlocal);
-  } else if (dim_aparam > 1) {
-    double** carray = source->array_atom;
-    if (!carray) {
-      lmp->error->one(FLERR,
-                      label + " returned a null per-atom array for aparam");
-    }
-    for (int ii = 0; ii < nlocal; ++ii) {
-      if (!carray[ii]) {
-        lmp->error->one(
-            FLERR, label + " returned a null per-atom array row for aparam");
-      }
-      for (int jj = 0; jj < dim_aparam; ++jj) {
-        aparam[ii * dim_aparam + jj] = carray[ii][jj];
-      }
-    }
-  }
-}
-
-void LAMMPS_NS::make_aparam_from_fix(LAMMPS* lmp,
-                                     const std::string& id,
-                                     int dim_aparam,
-                                     std::vector<double>& aparam) {
-  auto* fix = deepmd_fix_by_id(lmp->modify, id);
-  if (!fix || !fix->peratom_flag || fix->peratom_freq <= 0 ||
-      lmp->update->ntimestep % fix->peratom_freq != 0) {
-    lmp->error->all(
-        FLERR,
-        "Fix " + id + " does not provide per-atom data on this timestep");
-  }
-  copy_atomic_parameters(lmp, fix, "fix " + id, dim_aparam, aparam, [] {});
-}
-
-void LAMMPS_NS::make_aparam_from_compute(LAMMPS* lmp,
-                                         const std::string& compute_aparam_id,
-                                         int dim_aparam,
-                                         std::vector<double>& aparam) {
-  Compute* compute = deepmd_compute_by_id(lmp->modify, compute_aparam_id);
-  if (!compute) {
-    lmp->error->all(
-        FLERR, "compute " + compute_aparam_id + " for aparam is not found");
-  }
-  copy_atomic_parameters(lmp, compute, "compute " + compute_aparam_id,
-                         dim_aparam, aparam, [lmp, compute] {
-                           invoke_parameter_compute(lmp, compute,
-                                                    Compute::INVOKED_PERATOM);
-                         });
-}
-
-#ifdef USE_TTM
-static FixTTMDP::Grid ttm_grid(LAMMPS* lmp, const string& id) {
-  const auto* fix = dynamic_cast<FixTTM*>(deepmd_fix_by_id(lmp->modify, id));
-  if (!fix) {
-    lmp->error->all(FLERR, "Expected a fix ttm with ID " + id);
-  }
-#if LAMMPS_VERSION_NUMBER >= 20221222
-  // Distributed TTM fixes store only the local grid and its ghost cells.
-  if (fix->pergrid_flag) {
-    lmp->error->all(FLERR, "ttm requires a replicated grid, but fix " + id +
-                               " uses " + fix->style);
-  }
-#endif
-  return FixTTMDP::read(*fix);
-}
-
-void PairDeepBaseModel::make_ttm_fparam(vector<double>& fparam) {
-  const auto grid = ttm_grid(lmp, ttm_fix_id);
-  int count = 0;
-  double total = 0.0;
-  for (int iz = 0; iz < grid.nz; ++iz) {
-    for (int iy = 0; iy < grid.ny; ++iy) {
-      for (int ix = 0; ix < grid.nx; ++ix) {
-        const double temperature = grid.at(ix, iy, iz);
-        total += temperature;
-        count += temperature != 0.0;
-      }
-    }
-  }
-  // The mean excludes zero-temperature cells and is zero for an empty set.
-  fparam.assign(1, count ? total / count : 0.0);
-}
-
-static int ttm_cell(double offset, double inverse_width, int count) {
-  // Between neighbor rebuilds an atom can cross the lower periodic boundary.
-  // Floor assigns a negative fractional index to the cell below zero.
-  const double cell = std::floor(offset * inverse_width);
-  if (cell >= 0 && cell < count) {
-    return static_cast<int>(cell);
-  }
-  const int wrapped = static_cast<int>(std::fmod(cell, count));
-  return wrapped < 0 ? wrapped + count : wrapped;
-}
-
-void PairDeepBaseModel::make_ttm_aparam(vector<double>& daparam) {
-  const auto grid = ttm_grid(lmp, ttm_fix_id);
-#ifdef LMP_KOKKOS
-  if (atomKK) {
-    atomKK->sync(Host, X_MASK | MASK_MASK);
-  }
-#endif
-  const double dxinv = grid.nx / domain->xprd;
-  const double dyinv = grid.ny / domain->yprd;
-  const double dzinv = grid.nz / domain->zprd;
-  const auto* lo = domain->boxlo;
-  daparam.assign(atom->nlocal, 0.0);
-  for (int i = 0; i < atom->nlocal; ++i) {
-    if (atom->mask[i] & grid.groupbit) {
-      const auto* x = atom->x[i];
-      const int ix = ttm_cell(x[0] - lo[0], dxinv, grid.nx);
-      const int iy = ttm_cell(x[1] - lo[1], dyinv, grid.ny);
-      const int iz = ttm_cell(x[2] - lo[2], dzinv, grid.nz);
-      daparam[i] = grid.at(ix, iy, iz);
-    }
-  }
-}
-#endif
-
-std::vector<double> PairDeepBaseModel::step_parameters(bool override_frame) {
-  std::vector<double> atomic;
-  if (!compute_aparam_id.empty() || !compute_fparam_id.empty()) {
-    prepare_parameter_computes(lmp);
-  }
-  if (!compute_aparam_id.empty()) {
-    make_aparam_from_compute(lmp, compute_aparam_id, dim_aparam, atomic);
-  } else if (!fix_aparam_id.empty()) {
-    make_aparam_from_fix(lmp, fix_aparam_id, dim_aparam, atomic);
-  } else if (!aparam.empty()) {
-    make_uniform_aparam(atomic, aparam, atom->nlocal);
-#ifdef USE_TTM
-  } else if (!ttm_fix_id.empty() && dim_aparam > 0) {
-    make_ttm_aparam(atomic);
-#endif
-  }
-  if (!override_frame) {
-    if (!compute_fparam_id.empty()) {
-      make_fparam_from_compute(lmp, compute_fparam_id, dim_fparam, fparam);
-    } else if (!fix_fparam_id.empty()) {
-      make_fparam_from_fix(lmp, fix_fparam_id, dim_fparam, fix_fparam_index,
-                           fparam);
-#ifdef USE_TTM
-    } else if (!ttm_fix_id.empty() && dim_aparam == 0) {
-      make_ttm_fparam(fparam);
-#endif
-    }
-  }
-  return atomic;
 }
 
 PairDeepBaseModel::PairDeepBaseModel(LAMMPS* lmp, ModelStyle style)
@@ -411,173 +71,247 @@ PairDeepBaseModel::PairDeepBaseModel(LAMMPS* lmp, ModelStyle style)
   no_virial_fdotr_compute = 1;
   restartinfo = 1;
   // Enable the compute centroid/stress/atom interface for the atomic virial.
-#if LAMMPS_VERSION_NUMBER >= 20201130
   centroidstressflag = CENTROID_AVAIL;
-#else
-  centroidstressflag = 2;
-#endif
   pppmflag = style != ModelStyle::DPA4Spin;
   respa_enable = 0;
   writedata = 0;
 
-  cutoff = 0.;
-  numb_types_spin = 0;
-  scale = NULL;
-  dim_fparam = 0;
-  dim_aparam = 0;
-  dim_chg_spin = 0;
-  is_restart = false;
-  // set comm size needed by this Pair
   comm_reverse = 1;
-
-  print_summary("  ");
+  print_summary();
 }
 
-static bool parameter_keyword(const string& word) {
-  return word == "fparam" || word == "aparam" || word == "charge_spin" ||
-         word == "fparam_from_compute" || word == "aparam_from_compute" ||
-         ModelDeviation::is_option(word);
-}
+namespace {
+enum class Option {
+  Unknown,
+  OutFreq,
+  OutFile,
+  Atomic,
+  Relative,
+  RelativeV,
+  ChargeSpin,
+  SpinVector,
+  Frame,
+  Atom,
+  FrameCompute,
+  AtomCompute,
+  FrameFix,
+  AtomFix,
+  Temperature
+};
 
-static bool deepspin_keyword(const string& word) {
-  return parameter_keyword(word) || word == "ttm" || word == "virtual_len" ||
-         word == "spin_norm";
-}
-
-PairDeepBaseModel::Keyword PairDeepBaseModel::keywords() const {
-  if (model_style == ModelStyle::DPA4Spin) {
-    return [](const string& word) {
-      return parameter_keyword(word) || word == "fparam_from_fix" ||
-             word == "aparam_from_fix";
-    };
+Option option_for(std::string_view word) {
+  static constexpr std::pair<std::string_view, Option> options[] = {
+      {"out_freq", Option::OutFreq},
+      {"out_file", Option::OutFile},
+      {"atomic", Option::Atomic},
+      {"relative", Option::Relative},
+      {"relative_v", Option::RelativeV},
+      {"charge_spin", Option::ChargeSpin},
+      {"fparam", Option::Frame},
+      {"aparam", Option::Atom},
+      {"fparam_from_compute", Option::FrameCompute},
+      {"aparam_from_compute", Option::AtomCompute},
+      {"fparam_from_fix", Option::FrameFix},
+      {"aparam_from_fix", Option::AtomFix},
+      {"ttm", Option::Temperature},
+      {"virtual_len", Option::SpinVector},
+      {"spin_norm", Option::SpinVector},
+  };
+  for (const auto& [name, option] : options) {
+    if (word == name) {
+      return option;
+    }
   }
-  if (model_style == ModelStyle::DeepMD) {
-    return [](const string& word) {
-      return word == "fparam_from_fix" || deepspin_keyword(word);
-    };
+  return Option::Unknown;
+}
+}  // namespace
+
+vector<string> PairDeepBaseModel::model_paths(int narg, char** arg) const {
+  int count = 0;
+  while (count < narg && option_for(arg[count]) == Option::Unknown) {
+    ++count;
   }
-  return deepspin_keyword;
+  if (count == 0) {
+    error->all(FLERR, "Specify the model paths before the pair_style options.");
+  }
+  return vector<string>(arg, arg + count);
 }
 
-void PairDeepBaseModel::reset_options() {
-  model_deviation.reset();
-  fparam.clear();
-  aparam.clear();
+ModelDeviation::Options PairDeepBaseModel::parse_options(int narg,
+                                                         char** arg,
+                                                         int iarg) {
+  ModelDeviation::Options output;
+  frame_source = {};
+  atom_source = {};
   charge_spin.clear();
-  compute_fparam_id.clear();
-  compute_aparam_id.clear();
-  fix_fparam_id.clear();
-  fix_aparam_id.clear();
-  fix_fparam_index = -1;
-  ttm_fix_id.clear();
-  type_idx_map.clear();
-}
-
-void PairDeepBaseModel::parse_options(int narg,
-                                      char** arg,
-                                      int iarg,
-                                      Keyword is_key) {
-  string frame_source, atom_source;
-  const auto set_source = [&](bool frame, const string& key) {
+  bool spin_options = false;
+  const auto has_value = [&] {
+    return iarg < narg && option_for(arg[iarg]) == Option::Unknown;
+  };
+  const auto value = [&](const string& message) {
+    if (!has_value()) {
+      error->all(FLERR, message);
+    }
+    return arg[iarg++];
+  };
+  const auto numbers = [&](const string& key, int count, bool spin = false) {
+    vector<double> values;
+    values.reserve(count);
+    while (has_value() && (static_cast<int>(values.size()) < count ||
+                           utils::is_double(arg[iarg]))) {
+      values.push_back(utils::numeric(FLERR, arg[iarg++], false, lmp));
+    }
+    if (static_cast<int>(values.size()) != count) {
+      const string units = count == 1 ? " numeric value" : " numeric values";
+      const string order =
+          spin ? (count == 1 ? " per spin type" : " in spin type order") : "";
+      error->all(FLERR, key + " expects " + to_string(count) + units + order +
+                            ", got " + to_string(values.size()) + ".");
+    }
+    return values;
+  };
+  const auto select = [&](bool frame, const string& key) -> ParameterSource& {
     if (model_style == ModelStyle::DPA4Spin && kokkosable) {
       error->all(FLERR, "Frame and atomic parameters require host dpa4spin");
     }
-    auto& source = frame ? frame_source : atom_source;
     const string parameter = frame ? "fparam" : "aparam";
     if ((frame ? dim_fparam : dim_aparam) == 0) {
       error->all(FLERR, key + " requires a model with " + parameter);
     }
-    if (!source.empty()) {
-      error->all(FLERR, "Multiple sources for " + parameter + ": " + source +
-                            " and " + key);
+    auto& source = frame ? frame_source : atom_source;
+    if (!std::holds_alternative<std::monostate>(source)) {
+      error->all(FLERR, "Multiple sources for " + parameter +
+                            ". Remove the extra option '" + key + "'.");
     }
-    source = key;
+    return source;
   };
-  const auto read_values = [&](vector<double>& values, int count) {
-    const string key = arg[iarg++];
-    for (int i = 0; i < count; ++i) {
-      if (iarg == narg || is_key(arg[iarg])) {
-        error->all(FLERR, "Illegal " + key + ", the dimension should be " +
-                              to_string(count));
-      }
-      values.push_back(utils::numeric(FLERR, arg[iarg++], false, lmp));
-    }
-  };
+
   while (iarg < narg) {
-    const string key(arg[iarg]);
-    if (!is_key(key)) {
-      error->all(FLERR,
-                 "Illegal pair_style command\nwrong number of parameters\n");
-    }
-    if (const int used = model_deviation.parse(narg, arg, iarg, is_key)) {
-      iarg += used;
-    } else if (key == "fparam" || key == "aparam") {
-      const bool frame = key == "fparam";
-      set_source(frame, key);
-      read_values(frame ? fparam : aparam, frame ? dim_fparam : dim_aparam);
-    } else if (key == "charge_spin") {
-      if (!dim_chg_spin) {
-        error->all(FLERR, "The model has no charge/spin condition");
-      }
-      if (!charge_spin.empty()) {
-        error->all(FLERR, "Specify charge_spin only once per pair_style");
-      }
-      read_values(charge_spin, dim_chg_spin);
-    } else if (key == "ttm") {
-#ifdef USE_TTM
-      if (iarg + 1 >= narg || is_key(arg[iarg + 1])) {
-        error->all(FLERR, "invalid ttm key: should be ttm ttm_fix_id(str)");
-      }
-      // The electron temperature supplies one value per atom, or one
-      // per frame when the model has no atom parameters.
-      if ((dim_aparam > 0 ? dim_aparam : dim_fparam) != 1) {
-        error->all(FLERR, "ttm requires a scalar atom or frame parameter");
-      }
-      set_source(dim_aparam == 0, key);
-      ttm_fix_id = arg[iarg + 1];
-      iarg += 2;
-#else
-      error->all(FLERR,
-                 "The deepmd-kit was compiled without support for TTM, please "
-                 "rebuild it with LAMMPS version >=20210831");
-#endif
-    } else if (key == "fparam_from_compute" || key == "aparam_from_compute") {
-      if (iarg + 1 >= narg || is_key(arg[iarg + 1])) {
-        error->all(FLERR, key + " expects a compute ID");
-      }
-      const bool frame = key == "fparam_from_compute";
-      set_source(frame, key);
-      auto& id = frame ? compute_fparam_id : compute_aparam_id;
-      id = arg[iarg + 1];
-      iarg += 2;
-    } else if (key == "fparam_from_fix" || key == "aparam_from_fix") {
-      if (iarg + 1 >= narg || is_key(arg[iarg + 1])) {
-        error->all(FLERR, key + " expects a fix ID");
-      }
-      const bool frame = key == "fparam_from_fix";
-      set_source(frame, key);
-      auto& id = frame ? fix_fparam_id : fix_aparam_id;
-      id = arg[iarg + 1];
-      if (frame && iarg + 2 < narg && !is_key(arg[iarg + 2])) {
-        char* endptr = nullptr;
-        errno = 0;
-        long one_based = std::strtol(arg[iarg + 2], &endptr, 10);
-        if (endptr == arg[iarg + 2] || *endptr != '\0' || errno == ERANGE ||
-            one_based < 1 ||
-            one_based > static_cast<long>(std::numeric_limits<int>::max())) {
-          error->all(FLERR,
-                     "invalid fparam_from_fix key: vector index must be a "
-                     "positive 1-based integer");
+    const string key = arg[iarg++];
+    const auto option = option_for(key);
+    switch (option) {
+      case Option::Atomic:
+        output.atomic = true;
+        break;
+      case Option::OutFile:
+        // A path may coincide with a keyword.
+        if (iarg == narg) {
+          error->all(FLERR, "out_file requires a path.");
         }
-        fix_fparam_index = static_cast<int>(one_based - 1);
-        iarg += 3;
-      } else {
-        iarg += 2;
+        output.out_file = arg[iarg++];
+        break;
+      case Option::OutFreq: {
+        const string message =
+            "out_freq must be a nonnegative integer. Use 0 to disable "
+            "reporting.";
+        output.out_freq = utils::inumeric(FLERR, value(message), false, lmp);
+        if (output.out_freq < 0) {
+          error->all(FLERR, message);
+        }
+        break;
       }
-    } else if (key == "virtual_len" || key == "spin_norm") {
-      parse_spin_vector_option(key, iarg, narg, arg, is_key);
+      case Option::Relative:
+        output.relative = utils::numeric(
+            FLERR, value("relative requires a force level."), false, lmp);
+        break;
+      case Option::RelativeV:
+        output.relative_v = utils::numeric(
+            FLERR, value("relative_v requires a virial level."), false, lmp);
+        break;
+      case Option::ChargeSpin:
+        if (!dim_chg_spin) {
+          error->all(FLERR, "The model has no charge/spin condition");
+        }
+        if (!charge_spin.empty()) {
+          error->all(FLERR, "Specify charge_spin only once per pair_style");
+        }
+        charge_spin = numbers(key, dim_chg_spin);
+        break;
+      case Option::SpinVector:
+        if (numb_types_spin == 0 || model_style == ModelStyle::DPA4Spin) {
+          error->all(FLERR, "Illegal " + key +
+                                ", the model carries its spin parameters and "
+                                "takes no " +
+                                key + " option");
+        }
+        numbers(key, numb_types_spin, true);
+        spin_options = true;
+        break;
+      case Option::Frame:
+      case Option::Atom: {
+        const bool frame = option == Option::Frame;
+        auto& source = select(frame, key);
+        source = numbers(key, frame ? dim_fparam : dim_aparam);
+        break;
+      }
+      case Option::FrameCompute:
+      case Option::AtomCompute:
+      case Option::FrameFix:
+      case Option::AtomFix: {
+        if (option == Option::FrameFix && model_style == ModelStyle::DeepSpin) {
+          error->all(FLERR,
+                     "For deepspin, use fparam or fparam_from_compute "
+                     "instead of fparam_from_fix.");
+        }
+        if (option == Option::AtomFix && model_style != ModelStyle::DPA4Spin) {
+          error->all(FLERR, "aparam_from_fix requires host dpa4spin.");
+        }
+        const bool frame =
+            option == Option::FrameCompute || option == Option::FrameFix;
+        const bool fix =
+            option == Option::FrameFix || option == Option::AtomFix;
+        const auto* id =
+            value(key + (fix ? " expects a fix ID" : " expects a compute ID"));
+        auto& source = select(frame, key);
+        // A multi-value compute supplies the vector prefix. Only fixes
+        // accept an explicit start column or broadcast a scalar.
+        int column = !fix && frame && dim_fparam > 1 ? 0 : -1;
+        if (option == Option::FrameFix && has_value()) {
+          const string token = arg[iarg++];
+          column = parameter_column(token, std::numeric_limits<int>::max());
+          if (column < 0) {
+            error->all(FLERR,
+                       "fparam_from_fix expects a positive one-based "
+                       "vector index, got '" +
+                           token + "'.");
+          }
+        }
+        using Kind = ParameterReference::Kind;
+        source =
+            ParameterReference{fix ? Kind::Fix : Kind::Compute, id, column};
+        break;
+      }
+      case Option::Temperature: {
+        if (model_style == ModelStyle::DPA4Spin) {
+          error->all(FLERR, "ttm requires deepmd or deepspin.");
+        }
+#ifdef DEEPMD_LMP_TTM
+        const auto* id =
+            value("The ttm option requires the ID of a fix ttm command.");
+        // The electron temperature supplies one value per atom, or one per
+        // frame when the model has no atom parameters.
+        if ((dim_aparam > 0 ? dim_aparam : dim_fparam) != 1) {
+          error->all(FLERR, "ttm requires a scalar atom or frame parameter");
+        }
+        select(dim_aparam == 0, key) = TemperatureSource{id};
+#else
+        error->all(FLERR,
+                   "For ttm, rebuild the DeePMD-kit LAMMPS interface with "
+                   "the EXTRA-FIX sources for fix ttm.");
+#endif
+        break;
+      }
+      case Option::Unknown:
+        error->all(FLERR, "Unexpected pair_style argument '" + key + "'.");
     }
   }
+  if (spin_options && comm->me == 0) {
+    error->warning(
+        FLERR,
+        "The model defines the spin parameters. The pair style checks "
+        "virtual_len and spin_norm but ignores their values.");
+  }
+  return output;
 }
 
 void PairDeepBaseModel::print_settings(const vector<string>& models,
@@ -586,72 +320,54 @@ void PairDeepBaseModel::print_settings(const vector<string>& models,
     return;
   }
   std::ostringstream info;
-  info << "  >>> Info of model(s):\n"
-       << "  using " << model_deviation.models() << " model(s):";
+  info << "  Model files (" << models.size() << "):";
   for (const auto& path : models) {
     info << " " << path;
   }
-  info << "\n  rcut in model:      " << cutoff
-       << "\n  ntypes in model:    " << numb_types << "\n";
+  info << "\n  Maximum cutoff (LAMMPS distance units): " << cutoff
+       << "\n  Types in the first model: " << numb_types << "\n";
   const auto values = [&](const string& label, const vector<double>& data) {
-    if (!data.empty()) {
-      info << "  using " << label << ":";
-      for (double value : data) {
-        info << "  " << value;
-      }
-      info << "\n";
-    }
-  };
-  values("charge_spin", charge_spin);
-  values("fparam(s)", fparam);
-  values("aparam(s)", aparam);
-  if (!compute_fparam_id.empty()) {
-    info << "  using compute id (fparam): " << compute_fparam_id << "\n";
-  }
-  if (!fix_fparam_id.empty()) {
-    info << "  using fix id (fparam): " << fix_fparam_id;
-    if (fix_fparam_index >= 0) {
-      info << "[" << fix_fparam_index + 1 << "]";
+    info << "  " << label << ":";
+    for (double value : data) {
+      info << " " << value;
     }
     info << "\n";
+  };
+  const auto source = [&](const string& name, const ParameterSource& config) {
+    if (const auto* data = std::get_if<vector<double>>(&config)) {
+      values(name, *data);
+    } else if (const auto* ref = std::get_if<ParameterReference>(&config)) {
+      const bool fix = ref->kind == ParameterReference::Kind::Fix;
+      info << "  " << name << (fix ? "_from_fix: " : "_from_compute: ")
+           << ref->id;
+      if (fix && ref->column >= 0) {
+        info << " " << ref->column + 1;
+      }
+      info << "\n";
+    } else if (const auto* ttm = std::get_if<TemperatureSource>(&config)) {
+      info << "  ttm (" << name << "): " << ttm->fix_id << "\n";
+    }
+  };
+  if (!charge_spin.empty()) {
+    values("charge_spin", charge_spin);
   }
-  if (!compute_aparam_id.empty()) {
-    info << "  using compute id (aparam): " << compute_aparam_id << "\n";
-  }
-  if (!fix_aparam_id.empty()) {
-    info << "  using fix id (aparam): " << fix_aparam_id << "\n";
-  }
-  if (!ttm_fix_id.empty()) {
-    info << "  using ttm fix: " << ttm_fix_id
-         << (dim_aparam > 0 ? " (aparam)\n" : " (fparam)\n");
-  }
+  source("fparam", frame_source);
+  source("aparam", atom_source);
   utils::logmesg(lmp, info.str());
 }
 
-void PairDeepBaseModel::print_summary(const string pre) const {
-  if (comm->me == 0) {
-    // capture cout to a string, then call LAMMPS's utils::logmesg
-    // https://stackoverflow.com/a/4043813/9567349
-    std::stringstream buffer;
-    std::streambuf* sbuf = std::cout.rdbuf();
-    std::cout.rdbuf(buffer.rdbuf());
-
-    cout << "Summary of lammps deepmd module ..." << endl;
-    cout << pre << ">>> Info of deepmd-kit:" << endl;
-#ifdef DP_USE_CXX_API
-    deepmd::print_summary(pre);
-#else
-    DP_PrintSummary(pre.c_str());
-#endif
-    cout << pre << ">>> Info of lammps module:" << endl;
-    cout << pre << "source:             " << STR_GIT_SUMM << endl;
-    cout << pre << "source branch:      " << STR_GIT_BRANCH << endl;
-    cout << pre << "source commit:      " << STR_GIT_HASH << endl;
-    cout << pre << "source commit at:   " << STR_GIT_DATE << endl;
-
-    std::cout.rdbuf(sbuf);
-    utils::logmesg(lmp, buffer.str());
+void PairDeepBaseModel::print_summary() const {
+  if (comm->me != 0) {
+    return;
   }
+  std::ostringstream info;
+  info << "DeePMD-kit SDK\n"
+       << deepmd_compat::get_summary("  ") << "DeePMD-kit LAMMPS interface\n"
+       << "  source:             " << STR_GIT_SUMM << "\n"
+       << "  source branch:      " << STR_GIT_BRANCH << "\n"
+       << "  source commit:      " << STR_GIT_HASH << "\n"
+       << "  source commit at:   " << STR_GIT_DATE << "\n";
+  utils::logmesg(lmp, info.str());
 }
 
 PairDeepBaseModel::~PairDeepBaseModel() {
@@ -662,16 +378,7 @@ PairDeepBaseModel::~PairDeepBaseModel() {
   }
 }
 
-void PairDeepBaseModel::allocate() {
-  allocated = 1;
-  int n = atom->ntypes;
-
-  memory->create(setflag, n + 1, n + 1, "pair:setflag");
-  memory->create(cutsq, n + 1, n + 1, "pair:cutsq");
-  memory->create(scale, n + 1, n + 1, "pair:scale");
-}
-
-void PairDeepBaseModel::set_coefficients(int narg, char** arg) {
+void PairDeepBaseModel::read_type_names(int narg, char** arg) {
   if (narg < 2) {
     error->all(FLERR, "Incorrect args for pair coefficients");
   }
@@ -682,18 +389,42 @@ void PairDeepBaseModel::set_coefficients(int narg, char** arg) {
   if (ilo != 1 || jlo != 1 || ihi != n || jhi != n) {
     error->all(FLERR, "Set the scale for all atom types with pair_coeff * *.");
   }
-  if (model_style == ModelStyle::DPA4Spin && narg - 2 > n) {
-    error->all(FLERR,
-               "pair_coeff lists more elements than the system has atom "
-               "types.");
+  if (narg - 2 > n) {
+    if (model_style == ModelStyle::DPA4Spin) {
+      error->all(FLERR,
+                 "pair_coeff lists more elements than the system has atom "
+                 "types.");
+    }
+    error->warning(FLERR, "pair_coeff ignores elements beyond the " +
+                              to_string(n) + " atom types.");
   }
   type_names.assign(arg + 2, arg + narg);
-  if (!allocated) {
-    allocate();
+}
+
+void PairDeepBaseModel::assign_type_pairs() {
+  const int n = atom->ntypes;
+  const bool remap = allocated;
+  if (!remap) {
+    allocated = 1;
+    memory->create(setflag, n + 1, n + 1, "pair:setflag");
+    memory->create(cutsq, n + 1, n + 1, "pair:cutsq");
+    memory->create(scale, n + 1, n + 1, "pair:scale");
   }
+  // PairHybrid replaces the previous owner of each selected type pair.
+  // Standalone and additive styles retain zero contributions for NULL types.
+  const std::string_view style = force->pair_style;
+  const bool exclusive =
+      style == "hybrid" || style == "hybrid/omp" || style == "hybrid/kk";
+  one_coeff = 0;
   for (int i = 1; i <= n; ++i) {
+    const bool mapped = type_idx_map[i - 1] >= 0;
+    // Only dropping a selected type requires PairHybrid to clear this
+    // substyle's previous assignments. This operation requires literal * *.
+    if (exclusive && remap && setflag[i][i] && !mapped) {
+      one_coeff = 1;
+    }
     for (int j = i; j <= n; ++j) {
-      setflag[i][j] = 1;
+      setflag[i][j] = !exclusive || (mapped && type_idx_map[j - 1] >= 0);
       scale[i][j] = 1.;
     }
   }
@@ -707,11 +438,10 @@ void PairDeepBaseModel::map_types(const vector<string>& model_types) {
     if (model_style == ModelStyle::DPA4Spin && count < n) {
       error->all(
           FLERR,
-          "pair_coeff * * maps atom type i onto model element i, but "
-          "the system has " +
-              to_string(n) + " atom types and the model only " +
-              to_string(count) +
-              "; list the elements explicitly, e.g. pair_coeff * * Fe C.");
+          "Without element names, LAMMPS type i maps to model index i - 1. "
+          "The system has " +
+              to_string(n) + " types and the model has " + to_string(count) +
+              " elements. Specify one element or NULL per type.");
     }
     if (count > n) {
       error->warning(
@@ -751,8 +481,8 @@ void PairDeepBaseModel::write_restart(FILE*) {
 }
 
 double PairDeepBaseModel::memory_usage() {
-  return Pair::memory_usage() + global_atoms.memory_usage() +
-         model_deviation.memory_usage() + sizeof(int) * type_idx_map.capacity();
+  return Pair::memory_usage() + model_deviation.memory_usage() +
+         sizeof(int) * type_idx_map.capacity();
 }
 
 // LAMMPS permits a units command after pair_style until the box is created.
@@ -781,21 +511,15 @@ void PairDeepBaseModel::prepare_tallies(int eflag, int vflag) {
   ev_init(eflag, vflag);
   if (vflag_atom) {
     error->all(FLERR,
-               "6-element atomic virial is not supported. Use compute "
-               "centroid/stress/atom command for 9-element atomic virial.");
+               "Six-component atomic virials are unsupported. To compute the "
+               "nine-component centroid stress from pair interactions, use "
+               "'compute cv all centroid/stress/atom NULL pair'.");
   }
 }
 
 void PairDeepBaseModel::init_style() {
   set_units();
-  model_deviation.invalidate_neighbors();
-#if LAMMPS_VERSION_NUMBER >= 20220324
   neighbor->add_request(this, NeighConst::REQ_FULL);
-#else
-  int irequest = neighbor->request(this, instance_me);
-  neighbor->requests[irequest]->half = 0;
-  neighbor->requests[irequest]->full = 1;
-#endif
 }
 
 double PairDeepBaseModel::init_one(int i, int j) {
@@ -817,16 +541,4 @@ void* PairDeepBaseModel::extract(const char* str, int& dim) {
     return (void*)scale;
   }
   return NULL;
-}
-
-void make_uniform_aparam(vector<double>& daparam,
-                         const vector<double>& aparam,
-                         const int& nlocal) {
-  unsigned dim_aparam = aparam.size();
-  daparam.resize(static_cast<size_t>(dim_aparam) * nlocal);
-  for (int ii = 0; ii < nlocal; ++ii) {
-    for (int jj = 0; jj < dim_aparam; ++jj) {
-      daparam[ii * dim_aparam + jj] = aparam[jj];
-    }
-  }
 }

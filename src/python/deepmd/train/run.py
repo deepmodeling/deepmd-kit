@@ -6,10 +6,12 @@ from __future__ import (
 )
 
 import gc
+import json
 import logging
 import math
 import time
 from contextlib import (
+    ExitStack,
     contextmanager,
 )
 from dataclasses import (
@@ -17,6 +19,9 @@ from dataclasses import (
 )
 from functools import (
     partial,
+)
+from itertools import (
+    chain,
 )
 from pathlib import (
     Path,
@@ -27,28 +32,29 @@ from typing import (
     TextIO,
 )
 
-import numpy as np
 import torch
 import torch.distributed as dist
 
+from deepmd.config.branches import (
+    DEFAULT_TASK_KEY,
+)
+from deepmd.config.training import (
+    require_learning_rate,
+    task_sampling_mode,
+)
 from deepmd.data.batch import (
     Prefetchable,
     next_training_batch,
     normalize_batch,
 )
+from deepmd.data.paths import (
+    system_files,
+)
 from deepmd.data.progress import (
-    DATA_PROGRESS_CHECKPOINT_KEY,
     collect_training_data_progress,
     prepare_training_data_schedule,
     preserve_training_data_progress,
     restore_training_data_progress,
-)
-from deepmd.data.sampling import (
-    compute_total_numb_batch,
-)
-from deepmd.execution.neighbor.contact_clamp import (
-    active_contact_clamps,
-    synchronize_contact_edges,
 )
 from deepmd.execution.programs.executor import (
     compile_tasks,
@@ -61,15 +67,18 @@ from deepmd.execution.runtime import (
     env,
 )
 from deepmd.execution.runtime.policy import (
-    infer_compile_enabled,
-    infer_env_defaults,
-    scoped_env_defaults,
+    validation_policy,
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
 )
+from deepmd.files import (
+    check_output_paths,
+)
 from deepmd.loggers import (
+    activate_file_logging,
     is_node_main_process,
+    log_destinations,
 )
 from deepmd.train.batches import (
     Batch,
@@ -91,7 +100,7 @@ from deepmd.train.prepare.initialization import (
 )
 from deepmd.train.progress.checkpoint import (
     CheckpointWriter,
-    TrainingSource,
+    TrainingProgress,
     optimizer_parameters,
 )
 from deepmd.train.progress.sampling import (
@@ -102,25 +111,25 @@ from deepmd.train.progress.sampling import (
     restore_task_rng,
     task_rng_checkpoint,
     task_rng_rank_state,
-    task_sampling_mode,
     validate_task_rng_checkpoint,
 )
 from deepmd.train.progress.storage import (
-    EMA_CHECKPOINT_KEY,
     build_checkpoint_stores,
-    get_ema_checkpoint_prefix,
+    check_checkpoint_conflicts,
 )
 from deepmd.train.reporting.curve import (
     LearningCurveWriter,
-    LossResults,
     TaskResults,
     TrainingTimer,
     log_interval,
 )
 from deepmd.train.reporting.metrics import (
+    MetricResults,
     TrainingMetricAccumulator,
     ValidationMetricAccumulator,
-    metric_available,
+    metric_availability,
+    metric_values,
+    observed_metrics,
 )
 from deepmd.train.reporting.profiling import (
     TraceOutput,
@@ -129,6 +138,9 @@ from deepmd.train.reporting.summary import (
     log_hessian_precision,
     log_parameter_counts,
 )
+from deepmd.train.reporting.tensorboard import (
+    TensorBoard,
+)
 from deepmd.train.reporting.validation import (
     build_full_validators,
 )
@@ -136,8 +148,9 @@ from deepmd.train.schedule import (
     resolve_step_schedule,
 )
 from deepmd.train.tasks import (
-    DEFAULT_TASK_KEY,
+    TrainingBindings,
     TrainingTask,
+    load_readers,
     training_readers,
 )
 from deepmd.train.update.amp import (
@@ -145,9 +158,11 @@ from deepmd.train.update.amp import (
 )
 from deepmd.train.update.distributed import (
     ShardingPolicy,
+    active_contact_clamps,
     broadcast_model_stat,
     distribute,
     run_on_chief,
+    synchronize_contact_edges,
 )
 from deepmd.train.update.ema import (
     ModelEMA,
@@ -157,15 +172,11 @@ from deepmd.train.update.gradient import (
     clip_grad_norm_,
     compute_grad_norm_,
 )
-from deepmd.train.update.hybrid_muon import (
-    HybridMuonOptimizer,
-    parameter_roles,
-)
 from deepmd.train.update.learning_rate import (
     make_learning_rate_schedule,
 )
 from deepmd.train.update.optimizer import (
-    create_optimizer,
+    OptimizerPlan,
 )
 
 if TYPE_CHECKING:
@@ -174,9 +185,12 @@ if TYPE_CHECKING:
         Iterator,
         Mapping,
     )
+    from types import (
+        TracebackType,
+    )
 
-    from deepmd.train.prepare.inheritance import (
-        FinetuneRuleItem,
+    from deepmd.train.tasks import (
+        TrainingTaskConfig,
     )
 
 log = logging.getLogger(__name__)
@@ -187,14 +201,16 @@ class TrainStepResult:
     """Outcome of one training batch.
 
     The zero-based step counts consumed batches. A rejected update advances
-    this clock but contributes no training metrics. The detached scalar
+    this clock but contributes no training metrics. The learning rate is the
+    value supplied to the loss on that batch. The detached scalar
     ``train_results`` describe the forward pass before the parameter update.
-    Interval averaging uses ``labels`` for per-metric availability. Neither
-    requires a host read until display.
+    Display reporting and interval averaging use ``labels`` for per-metric
+    availability. Neither requires a host read until display.
     """
 
     task_key: str
     step: int
+    learning_rate: float
     train_results: Mapping[str, Any] | None = None
     step_applied: bool = True
     labels: Mapping[str, Any] | None = None
@@ -207,12 +223,18 @@ class TrainStepResult:
 
 
 def _check_total_rmse(
-    metrics: LossResults | None, *, step: int, task: str, phase: str
+    metrics: Mapping[str, tuple[float, float]] | None,
+    *,
+    step: int,
+    task: str,
+    phase: str,
 ) -> None:
-    """Check the total RMSE independently of optional per-label diagnostics."""
+    """Check an observed total RMSE independently of optional per-label diagnostics."""
     if metrics is None or "rmse" not in metrics:
         return
-    value = metrics["rmse"]
+    value, count = metrics["rmse"]
+    if count <= 0:
+        return
     if not math.isfinite(value):
         reason = "NaN" if math.isnan(value) else "Infinity"
         raise RuntimeError(
@@ -232,6 +254,24 @@ def _count_parameters(model: torch.nn.Module) -> tuple[int, int]:
     return trainable, total
 
 
+def _close_on_exit(stack: ExitStack, close: Callable[[], None], name: str) -> None:
+    """Preserve the first failure, including a failure from an earlier close."""
+
+    def release(
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        try:
+            close()
+        except (OSError, RuntimeError, ValueError):
+            if exc is None:
+                raise
+            log.exception("Could not close the training %s", name)
+
+    stack.push(release)
+
+
 class Trainer:
     """Train one or more tasks in their configured order.
 
@@ -239,12 +279,8 @@ class Trainer:
     ----------
     config : dict
         Normalized training configuration.
-    source : TrainingSource or None
-        Weights and optional state for initialization, restart or fine-tuning.
-    finetune_links : dict or None
-        Transfer rules keyed by target task.
-    shared_links : dict or None
-        Model components that share parameter identities across tasks.
+    bindings : TrainingBindings
+        Source checkpoint and shared or transferred parameters.
     compute_neighbor_stats : bool
         Measure the neighbor statistics required by each task and record any
         estimated capacities in the normalized input.
@@ -255,34 +291,61 @@ class Trainer:
     def __init__(
         self,
         config: dict[str, Any],
+        bindings: TrainingBindings = TrainingBindings(),
         *,
-        source: TrainingSource | None = None,
-        finetune_links: dict[str, FinetuneRuleItem] | None = None,
-        shared_links: dict | None = None,
         compute_neighbor_stats: bool = True,
     ) -> None:
+        self._config = config
+        self._step_resources = ExitStack()
+        source = bindings.source
+        self.restart_training = source is not None and source.mode == "restart"
+        self._configure_run()
+        require_learning_rate(config)
+        configs = prepare_task_configs(
+            config,
+            compute_neighbor_stats=compute_neighbor_stats,
+            recorded=source.task_params
+            if source is not None and self.restart_training
+            else None,
+        )
+        with ExitStack() as resources:
+            registered = set()
+
+            def register_reader(reader: Any) -> None:
+                close = getattr(reader, "close", None)
+                if close is not None and id(reader) not in registered:
+                    _close_on_exit(resources, close, "reader")
+                    registered.add(id(reader))
+
+            # Descriptor construction and the precision policy read the same
+            # validation defaults, scoped to this training run.
+            with validation_policy(config.get("validating") or {}) as policy:
+                self.matmul_precision = MatmulPrecisionPolicy(
+                    enable_tf32=bool(config["training"].get("enable_tf32", False)),
+                    device=env.DEVICE,
+                    eval_precision=policy.matmul_precision,
+                )
+                readers = load_readers(
+                    configs.values(),
+                    seed=self._configured_data_seed,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    distributed=self.is_distributed,
+                    register_reader=register_reader,
+                )
+                self.tasks = build_tasks(config, configs, bindings, readers=readers)
+            self._initialize(bindings, configs, compile_infer=policy.compiled_infer)
+            self._readers = resources.pop_all()
+
+    def _configure_run(self) -> None:
+        """Resolve device, rank, sampling stream and reporting options."""
         # NCCL object collectives and FSDP resolve the current device before
         # the first forward. Bind the selected ordinal before any collective.
         if env.DEVICE.type == "cuda":
             torch.cuda.set_device(env.DEVICE)
-        self.restart_training = source is not None and source.mode == "restart"
-        if source is not None and self.restart_training and not shared_links:
-            shared_links = source.shared_links
-        model_params = config["model"]
-        training_params = config["training"]
-        self.tensorboard_dir = (
-            training_params.get("tensorboard_log_dir", "log")
-            if training_params.get("tensorboard")
-            else None
-        )
-        self.tensorboard_freq = training_params.get("tensorboard_freq", 1)
-        if self.tensorboard_dir is not None and self.tensorboard_freq < 1:
-            raise ValueError("tensorboard_freq must be positive")
-        self.writer = None
+        model_params = self._config["model"]
+        training_params = self._config["training"]
         self._configured_data_seed = training_params.get("seed")
-        validating_params = config.get("validating", {}) or {}
-
-        # === Step 1. Resolve rank-local sampling and execution policies ===
         named = "model_dict" in model_params
         num_tasks = len(model_params["model_dict"]) if named else 1
         self.is_distributed = dist.is_available() and dist.is_initialized()
@@ -292,6 +355,7 @@ class Trainer:
             training_params, self.rank, self.world_size
         )
         self.profiler = None
+        self.tensorboard = TensorBoard(training_params, self.rank, self.world_size)
         self.task_sampling = task_sampling_mode(training_params, num_tasks)
         # Keep task draws separate from rank-local data-loader draws.
         self._task_rng = make_task_rng(
@@ -320,7 +384,6 @@ class Trainer:
         self.disp_file = training_params.get("disp_file", "lcurve.out")
         self.disp_freq = training_params.get("disp_freq", 1000)
         self.disp_avg = training_params.get("disp_avg", False)
-        self.save_ckpt = training_params.get("save_ckpt", "model.ckpt")
         self.save_freq = training_params.get("save_freq", 1000)
         self.display_in_training = training_params.get("disp_training", True)
         self.timing_in_training = training_params.get("time_training", True)
@@ -332,100 +395,52 @@ class Trainer:
             training_params.get("enable_amp"), env.DEVICE
         )
 
-        # === Step 2. Bind readers, models and objectives in task order ===
-        configs = prepare_task_configs(
-            config,
-            compute_neighbor_stats=compute_neighbor_stats,
-            recorded=source.model_params
-            if source is not None and source.mode == "restart"
-            else None,
-        )
-        # Descriptor construction and the precision policy read the same
-        # validation defaults, scoped to this training run.
-        with scoped_env_defaults(infer_env_defaults(validating_params)):
-            compile_infer = infer_compile_enabled()
-            self.matmul_precision = MatmulPrecisionPolicy(
-                enable_tf32=bool(training_params.get("enable_tf32", False)),
-                device=env.DEVICE,
-            )
-            self.tasks = build_tasks(
-                config,
-                configs,
-                source,
-                rank=self.rank,
-                world_size=self.world_size,
-                distributed=self.is_distributed,
-            )
+    def _initialize(
+        self,
+        bindings: TrainingBindings,
+        configs: Mapping[str, TrainingTaskConfig],
+        *,
+        compile_infer: bool,
+    ) -> None:
+        """Bind statistics, sampling and execution in parameter dependency order."""
+        source = bindings.source
+        progress = source.progress if source is not None else TrainingProgress()
+
+        # === Step 1. Restore task state and resolve data-dependent schedules ===
+        protected = self._check_statistics_paths(bindings, configs)
         self.wrapper = ModelWrapper(
             self.tasks,
-            model_params=config["model"],
+            model_params=self._config["model"],
             matmul_precision=self.matmul_precision,
         )
-        if source is None and shared_links:
-            self.wrapper.bind_calibration_parameters(shared_links)
         changed = initialize_statistics(
             self.wrapper,
             configs,
             source,
-            finetune_links,
+            bindings.finetune_links,
+            bindings.shared_links,
             amp=self.training_amp.dtype is not None,
             run_on_chief=self._run_on_chief,
             broadcast=self._broadcast_value_from_rank0,
         )
         self.start_step = self.wrapper.train_infos["step"]
 
-        # === Step 3. Resolve the schedule against the restored data layout ===
-        run_state = source.run_state if source is not None else {}
         data_progress = self._prepare_data_progress(
-            run_state.get(DATA_PROGRESS_CHECKPOINT_KEY),
-            reset=training_params.get("reset_data_progress", False),
+            progress.data_progress,
+            reset=self._config["training"].get("reset_data_progress", False),
         )
-        schedule = resolve_step_schedule(
-            training_params,
-            multi_task=named,
-            tasks=self.tasks,
-            epoch_length=self._epoch_length,
-            broadcast=self._broadcast_value_from_rank0,
-            rank=self.rank,
-        )
-        self.num_steps = schedule.num_steps
-        self.training_amp.bind_steps(self.num_steps)
-        self.select_task = bind_task_selection(
-            self.tasks, schedule.model_prob, self._task_rng
-        )
+        self._bind_schedule()
 
-        # num_steps is final here, so a retention ratio can be converted into an
-        # absolute keep count once.
-        self.ckpt_store, self.ema_ckpt_store = build_checkpoint_stores(
-            training_params,
-            num_steps=self.num_steps,
-            ema_prefix=get_ema_checkpoint_prefix(self.save_ckpt),
-            rank=self.rank,
-            run_on_chief=self._run_on_chief,
-        )
-
-        self.default_best_dir = (
-            self.ckpt_store.directory / (self.ckpt_store.prefix.name + ".best")
-            if training_params.get("save_dir")
-            else self.ckpt_store.prefix.parent
-        )
-
-        self.lr_schedule = make_learning_rate_schedule(
-            config["learning_rate"], self.num_steps
-        )
-
-        self.gradient_max_norm = training_params.get("gradient_max_norm", 0.0)
-        self.nonfinite_grad_guard = NonFiniteGradGuard()
-
-        # === Step 4. Bind parameter identities before sharding ===
-        shared_links = bind_parameters(
+        # === Step 2. Resolve shared parameter identities before sharding ===
+        bind_parameters(
             self.wrapper,
             configs,
             source,
-            finetune_links,
-            shared_links,
+            bindings.finetune_links,
+            bindings.shared_links,
             changed=changed,
             distributed=self.is_distributed,
+            is_chief=self.rank == 0,
             run_on_chief=self._run_on_chief,
         )
         # A survey of the target data supersedes any source checkpoint's
@@ -436,12 +451,153 @@ class Trainer:
         self._contact_clamps = active_contact_clamps(self.wrapper)
         parameters = optimizer_parameters(self.wrapper)
         if source is not None:
-            source.validate_parameters(self.wrapper, parameters)
-        optimizer_params = config["optimizer"]
-        roles = (
-            parameter_roles(self.wrapper)
-            if optimizer_params.get("type") == "HybridMuon"
-            else ()
+            source.validate_parameters(
+                self.wrapper, parameters, inherit_model=bindings.inherit_model
+            )
+
+        # === Step 3. Bind all consumers to the live parameters ===
+        self._bind_optimizer(progress)
+        self._bind_checkpointing(
+            configs, parameters, progress, resume_readers=data_progress is not None
+        )
+        self._bind_execution(bindings.shared_links, compile_infer=compile_infer)
+        self._resolved_input_path = bindings.output
+        self._run_on_chief(
+            partial(self._check_output_paths, bindings, protected),
+            operation="checking training outputs",
+        )
+        activate_file_logging()
+        for validator in (self.full_validator, self.ema_full_validator):
+            if validator is not None:
+                validator.restore()
+        if is_node_main_process(self.rank):
+            log_parameter_counts(
+                {
+                    key: _count_parameters(task.model)
+                    for key, task in self.tasks.items()
+                },
+                multi_task=self._unwrapped.multi_task,
+            )
+
+        # Statistics and setup can read batches. Resume the consumed stream
+        # only after every speculative read has completed.
+        restore_training_data_progress(training_readers(self.tasks), data_progress)
+        restore_model_rng(
+            progress.data_progress,
+            env.DEVICE,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+    def _data_files(self, outputs: list[Path]) -> Iterator[Path]:
+        """Identify the data containers of all active readers on the chief."""
+        systems = (
+            path
+            for task in self.tasks.values()
+            for reader in (task.training_data, task.validation_data)
+            if reader is not None
+            for path in reader.system_dirs
+        )
+        return system_files(systems, outputs=outputs)
+
+    def _check_statistics_paths(
+        self, bindings: TrainingBindings, configs: Mapping[str, TrainingTaskConfig]
+    ) -> list[Path]:
+        """Protect data before calibration and retain each cache as an input."""
+        protected = [] if bindings.input_file is None else [Path(bindings.input_file)]
+        protected.extend(map(Path, bindings.bias_files))
+        source = bindings.source
+        if source is not None and source.path and not self.restart_training:
+            protected.append(Path(source.path))
+        caches = []
+        writable = []
+        for config in configs.values():
+            if bindings.reference_state is None:
+                protected.extend(map(Path, config.pair_tables()))
+            spec = config.stat_file_spec
+            path = spec.target
+            if path is not None:
+                caches.append(path)
+                if spec.mode == "update":
+                    writable.append(path)
+        if writable and not self.restart_training:
+            self._run_on_chief(
+                partial(
+                    check_output_paths,
+                    writable,
+                    chain(protected, self._data_files(writable)),
+                ),
+                operation="checking statistics caches",
+            )
+        return protected + caches
+
+    def _check_output_paths(
+        self, bindings: TrainingBindings, protected: list[Path]
+    ) -> None:
+        """Protect inputs and checkpoint names before restoring validation rankings."""
+        stores = [self.ckpt_store]
+        if self.model_ema is not None:
+            stores.append(self.ema_ckpt_store)
+        reserved = [store.alias for store in stores]
+        if self.ckpt_store.pointer_file is not None:
+            reserved.append(self.ckpt_store.pointer_file)
+        outputs = self.trace_output.destinations()
+        if bindings.output is not None:
+            outputs.append(Path(bindings.output))
+        if self.display_in_training:
+            outputs.append(Path(self.disp_file))
+        outputs.extend(log_destinations(self.world_size))
+        validators = [
+            validator
+            for validator in (self.full_validator, self.ema_full_validator)
+            if validator is not None
+        ]
+        outputs.extend(validator.full_val_file for validator in validators)
+        ranked = [validator.store for validator in validators if validator.save_best]
+        check_checkpoint_conflicts(outputs + protected, [*stores, *ranked])
+        # A restart may use the current alias or numbered checkpoint itself.
+        # Only ordinary text and trace outputs must avoid the source weights.
+        if self.restart_training:
+            check_output_paths(outputs, [bindings.source.path])
+        files = outputs + reserved
+        check_output_paths(files, chain(protected, self._data_files(files)))
+
+    def _bind_schedule(self) -> None:
+        """Choose tasks and reporting clocks against the restored data layout."""
+        training_params = self._config["training"]
+        schedule = resolve_step_schedule(
+            training_params,
+            multi_task=self.wrapper.multi_task,
+            tasks=self.tasks,
+            world_size=self.world_size,
+            broadcast=self._broadcast_value_from_rank0,
+            rank=self.rank,
+        )
+        self.num_steps = schedule.num_steps
+        self.training_amp.bind_steps(self.num_steps)
+        self.select_task = bind_task_selection(
+            self.tasks, schedule.model_prob, self._task_rng
+        )
+
+        # The retention ratio depends on the resolved step count.
+        self.ckpt_store, self.ema_ckpt_store = build_checkpoint_stores(
+            training_params,
+            num_steps=self.num_steps,
+            rank=self.rank,
+            run_on_chief=self._run_on_chief,
+        )
+
+        self.lr_schedule = make_learning_rate_schedule(
+            self._config["learning_rate"], self.num_steps
+        )
+
+    def _bind_optimizer(self, progress: TrainingProgress) -> None:
+        """Plan the update before sharding and restore the successful-update clock."""
+        training_params = self._config["training"]
+        self.gradient_max_norm = training_params.get("gradient_max_norm", 0.0)
+        self.nonfinite_grad_guard = NonFiniteGradGuard()
+        plan = OptimizerPlan(
+            self.wrapper, self._config["optimizer"], checkpoint=progress.optimizer
         )
         self._element_rows = None
         if self.is_distributed:
@@ -451,34 +607,22 @@ class Trainer:
             if self.sharding.enabled:
                 log.info(self.sharding.describe())
 
-        # === Step 5. Restore the optimizer and successful-update clocks ===
         live_parameters = list(self.wrapper.parameters())
         # LambdaLR multiplies each group's initial rate by the scheduled
         # factor. A warmup can start at zero, so the base must stay nonzero.
         initial_lr = float(self.lr_schedule.start_lr)
-        self.optimizer = create_optimizer(
+        self.optimizer, self._deferred_optimizer = plan.bind(
             self.wrapper,
             live_parameters,
-            optimizer_params,
             self.sharding,
             initial_lr=initial_lr,
-            roles=roles,
             multiple_tasks=len(self.tasks) > 1,
-            checkpoint=run_state["optimizer"] if self.restart_training else None,
+            gradient_max_norm=self.gradient_max_norm,
+            device=env.DEVICE,
         )
         self._step_parameters = [p for p in live_parameters if p.requires_grad]
-        self._local_optimizer = (
-            self.optimizer.optim if self.sharding.stage == 1 else self.optimizer
-        )
-        self._defer_clipping = (
-            isinstance(self._local_optimizer, HybridMuonOptimizer)
-            and not self.sharding.shards_parameters
-            and env.DEVICE.type == "cuda"
-            and self.gradient_max_norm > 0
-        )
-        self._last_train_lr: tuple[int, float] | None = None
         self._set_training_precision(self.start_step)
-        self.training_amp.restore(run_state.get("grad_scaler"))
+        self.training_amp.restore(progress.grad_scaler)
         if self.rank == 0 and env.DEVICE.type == "cuda":
             log_hessian_precision(
                 self.tasks,
@@ -487,11 +631,10 @@ class Trainer:
             )
         # The scheduler counts successful updates. The AMP cutoff and data
         # cursor use the number of consumed batches, including skipped steps.
-        scheduler_step = run_state.get("scheduler_step", self.start_step)
         self.scheduler = torch.optim.lr_scheduler.LambdaLR(
             self.optimizer,
             lambda step: self.lr_schedule.value(step) / initial_lr,
-            last_epoch=scheduler_step - 1,
+            last_epoch=progress.scheduler_step - 1,
         )
 
         # The shadow tracks the raw models, whose parameter tensors the compiled
@@ -500,12 +643,21 @@ class Trainer:
             ModelEMA(
                 self._unwrapped.branches,
                 decay=float(training_params.get("ema_decay", 0.999)),
-                state=run_state.get(EMA_CHECKPOINT_KEY),
+                state=progress.ema,
             )
             if training_params.get("enable_ema")
             else None
         )
 
+    def _bind_checkpointing(
+        self,
+        configs: Mapping[str, TrainingTaskConfig],
+        parameters: list[tuple[list[str], bool]],
+        progress: TrainingProgress,
+        *,
+        resume_readers: bool,
+    ) -> None:
+        """Restore the display window and register its readers for the next save."""
         self._configure_metrics()
         validation_readers = {}
         if (
@@ -518,14 +670,12 @@ class Trainer:
                 for key, task in self.tasks.items()
                 if task.validation_data is not None
             }
-        if source is not None and (
-            run_state.get("training_metrics") or run_state.get("validation_progress")
-        ):
+        if progress.has_display:
             self._run_on_chief(
                 partial(
-                    source.restore_display,
+                    progress.restore_display,
                     self.metric_accumulator,
-                    validation_readers if data_progress is not None else {},
+                    validation_readers if resume_readers else {},
                     device=env.DEVICE,
                 ),
                 operation="restoring learning curve progress",
@@ -543,23 +693,27 @@ class Trainer:
             validation_readers=validation_readers,
         )
 
-        # === Step 6. Bind execution and validation to the live parameters ===
+    def _bind_execution(
+        self, shared_links: dict[str, Any] | None, *, compile_infer: bool
+    ) -> None:
+        """Prepare each task's training and validation programs."""
+        training_params = self._config["training"]
+        validating_params = self._config.get("validating") or {}
         configure_neighbor_graph_method(
             self.tasks, training_params.get("neighbor_graph_method", "auto")
         )
         for key, task in self.tasks.items():
             with self._training_context(key):
                 task.training_plan = bind_training(
-                    task.model, env.DEVICE, request=task.request
+                    task.model,
+                    env.DEVICE,
+                    request=task.loss.required_outputs,
+                    hessian_method=task.loss.hessian_method,
                 )
         if self.enable_compile:
-            compile_opts = training_params.get("compile_options", {})
-            if compile_opts:
-                log.info("torch.compile options: %s", compile_opts)
             executors = compile_tasks(
                 self._unwrapped.model,
                 {key: task.training_plan for key, task in self.tasks.items()},
-                compile_opts=compile_opts,
                 compile_eval=compile_infer,
                 shared_links=shared_links,
             )
@@ -572,43 +726,18 @@ class Trainer:
             num_steps=self.num_steps,
             rank=self.rank,
             restart_training=self.restart_training,
-            checkpoint_dir=Path(
-                validating_params.get("save_best_dir") or self.default_best_dir
+            checkpoint_dir=self.ckpt_store.best_directory(
+                validating_params.get("save_best_dir")
             ),
             model_ema=self.model_ema,
             sharding=self.sharding,
-        )
-        self.trace_output.check_paths(
-            Path(self.disp_file),
-            Path(source.path) if source is not None else None,
-            stores=(self.ckpt_store, self.ema_ckpt_store),
-            validators=(self.full_validator, self.ema_full_validator),
-        )
-        if is_node_main_process(self.rank):
-            log_parameter_counts(
-                {
-                    key: _count_parameters(task.model)
-                    for key, task in self.tasks.items()
-                },
-                multi_task=named,
-            )
-
-        # Statistics and setup can read batches. Resume the consumed stream
-        # only after every speculative read has completed.
-        restore_training_data_progress(training_readers(self.tasks), data_progress)
-        restore_model_rng(
-            run_state.get(DATA_PROGRESS_CHECKPOINT_KEY),
-            env.DEVICE,
-            rank=self.rank,
-            world_size=self.world_size,
         )
 
     def _configure_metrics(self) -> None:
         self.metric_accumulator = None
         if self.rank == 0 and self.display_in_training and self.disp_avg:
             self.metric_accumulator = TrainingMetricAccumulator(
-                {k: task.loss.training_metric_names for k, task in self.tasks.items()},
-                {k: task.loss.metric_labels for k, task in self.tasks.items()},
+                {k: task.loss.training_metrics for k, task in self.tasks.items()},
                 disp_freq=self.disp_freq,
             )
         self.lcurve_writer = LearningCurveWriter(
@@ -618,10 +747,6 @@ class Trainer:
                 if getattr(task.loss, "symm_virial", False)
             ]
         )
-
-    # ------------------------------------------------------------------
-    # Data helpers
-    # ------------------------------------------------------------------
 
     def get_data(
         self,
@@ -643,57 +768,22 @@ class Trainer:
             Device inputs, including any prefetched geometry, and aligned labels.
         """
         task = self.tasks[task_key]
-        data_sys = task.training_data if is_train else task.validation_data
-        if data_sys is None:
-            return Batch({}, {})
-        if is_train and self._prefetch is not None:
+        if not is_train:
+            if task.validation_data is None:
+                raise ValueError(f"No validation reader for task {task_key!r}.")
+            return to_device(normalize_batch(task.validation_data.get_batch()))
+
+        if self._prefetch is not None:
             pending = self._prefetch.take()
             if pending is not None:
                 return pending
 
-        batch = (
-            next_training_batch(
-                data_sys,
-                filter_enabled=task.filter_enabled,
-                task_key=task_key,
-            )
-            if is_train
-            else normalize_batch(data_sys.get_batch())
+        batch = next_training_batch(
+            task.training_data,
+            filter_enabled=task.filter_enabled,
+            task_key=task_key,
         )
         return to_device(batch)
-
-    def _epoch_length(self, model_key: str) -> int:
-        """Return the steps this rank takes during one epoch of a task.
-
-        Parameters
-        ----------
-        model_key : str
-            Key of the task whose training data is measured.
-
-        Returns
-        -------
-        int
-            Nominal number of optimizer steps in one training epoch.
-
-        Notes
-        -----
-        The epoch length is ``ceil(max_i(local_batches[i] / sys_probs[i]))``.
-        Each LMDB contributes its sampler's rank-local workload, including
-        its own distributed padding. Replicated NumPy readers contribute
-        their global batch counts divided by world size. Size-based sampling
-        uses global source sizes without per-rank padding; uniform sampling
-        corrects for each native stream's rank-averaged batch frame count.
-        This scheduled workload differs from a replicated reader's pass length,
-        which is exposed separately through ``get_batch_pass_length``.
-        """
-        data = self.tasks[model_key].training_data
-        return compute_total_numb_batch(
-            data.get_epoch_batch_counts(self.world_size), data.sys_probs
-        )
-
-    # ------------------------------------------------------------------
-    # Distribution helpers
-    # ------------------------------------------------------------------
 
     @property
     def _unwrapped(self) -> ModelWrapper:
@@ -719,26 +809,12 @@ class Trainer:
         )
 
     def _broadcast_value_from_rank0(self, value: Any) -> Any:
-        """Return rank 0's copy of ``value`` on every rank.
-
-        Unseeded task-selection RNG state must agree across ranks at startup.
-        Epoch lengths round a quotient of sampling probabilities that is often
-        an exact integer in real arithmetic, so a last-bit difference between
-        ranks -- as reduction kernels dispatched for different CPU features
-        produce -- flips the rounded result and hence ``num_steps``. Ranks that
-        disagree on ``num_steps`` also disagree on the full-validation start
-        step and deadlock on mismatched collective calls, so the whole world
-        adopts rank 0's value.
-        """
+        """Keep task draws and collective boundaries identical on every rank."""
         if not self.is_distributed:
             return value
         holder = [value]
         dist.broadcast_object_list(holder, src=0, device=env.DEVICE)
         return holder[0]
-
-    # ------------------------------------------------------------------
-    # Checkpointing
-    # ------------------------------------------------------------------
 
     def _collect_data_progress(self) -> dict[str, Any]:
         """Gather compact rank-local progress only at a checkpoint boundary."""
@@ -768,27 +844,18 @@ class Trainer:
         saved_world_size, ranks = validate_task_rng_checkpoint(
             progress, sampling=sampling, reset=reset
         )
-        if reset:
+        if reset or saved_world_size != self.world_size:
             if self.rank == 0:
-                log.warning(
-                    "training.reset_data_progress is true. Model, optimizer and "
-                    "step are restored, but training data order and selection "
-                    "RNG restart from their newly initialized state. Batches "
-                    "may repeat; exact data-order continuation is unavailable."
+                reason = (
+                    "training.reset_data_progress is true."
+                    if reset
+                    else f"Checkpoint world size changed from {saved_world_size} "
+                    f"to {self.world_size}. Rank-local cursors cannot be remapped."
                 )
-            return None
-        if saved_world_size != self.world_size:
-            # Model/optimizer/step restart has always allowed a new topology.
-            # Rank-local cursors cannot be remapped safely, particularly after
-            # filtering, so retain the freshly initialized data and RNG instead.
-            if self.rank == 0:
                 log.warning(
-                    "Checkpoint world size changed from %d to %d. Model, optimizer "
-                    "and step are restored, but training data order and selection "
-                    "RNG restart from their newly initialized state; exact "
-                    "data-order continuation is unavailable.",
-                    saved_world_size,
-                    self.world_size,
+                    "%s Model weights, optimizer state and step are restored. "
+                    "Data order and task sampling start over, so batches may repeat.",
+                    reason,
                 )
             return None
         task_rng = restore_task_rng(
@@ -825,7 +892,7 @@ class Trainer:
     @contextmanager
     def _training_context(self, task_key: str) -> Iterator[None]:
         """Keep the objective's precision active through its parameter pullback."""
-        method = self.tasks[task_key].hessian_method
+        method = self.tasks[task_key].loss.hessian_method
         if method is not None:
             with self.matmul_precision.projected(method):
                 yield
@@ -849,20 +916,20 @@ class Trainer:
             gc.collect()
             if env.DEVICE.type == "cuda":
                 torch.cuda.empty_cache()
-            self._precompile_outside_collectives(step)
+            self._precompile_outside_collectives()
 
     @torch.compiler.disable
     def _optimizer_step(self) -> bool:
         """Unscale the global gradient and advance clocks only on a successful update."""
         scaler = self.training_amp.scaler
-        local = self._local_optimizer
+        local = self._deferred_optimizer
         # This choice must be independent of the local ZeRO partition. A
         # skipped optimizer update still participates in every rank broadcast.
-        fused = scaler is not None and self._defer_clipping
+        fused = scaler is not None and local is not None
         if scaler is not None and not fused:
             scaler.unscale_(self.optimizer)
         norm = scale = skip = None
-        if self._defer_clipping:
+        if local is not None:
             norm, scale = compute_grad_norm_(
                 self._step_parameters,
                 self.gradient_max_norm,
@@ -913,22 +980,14 @@ class Trainer:
                 for clamp, contacts in records:
                     clamp.adopt(contacts)
 
-    def _precompile_outside_collectives(self, step: int | None = None) -> None:
-        """Trigger every training-graph compilation before the first collective.
+    def _precompile_outside_collectives(self) -> None:
+        """Compile each task before synchronizing gradients across ranks.
 
-        The first optimization step both compiles the model and joins the
-        first gradient all-reduce. Compilation of the larger configurations
-        runs for tens of minutes with unbounded variance across ranks (GEMM
-        autotuning benchmarks on each rank's own device), so a rank still
-        compiling while its peers sit in that all-reduce trips the NCCL
-        watchdog and aborts the job. One forward and backward per task on the
-        *inner* module therefore runs first: the compiled artifacts are keyed
-        by the module and its input shapes, so warming them there is what the
-        optimization step reuses. ``torch.autograd.grad`` compiles the same
-        backward without accumulating parameter gradients; the reducer hooks
-        attached to ``AccumulateGrad`` therefore remain dormant. A rendezvous
-        store barrier (which has no watchdog) then aligns the ranks before the
-        first real step.
+        Compilation times vary by rank. Running the inner module with
+        torch.autograd.grad compiles the training backward without accumulating
+        parameter gradients or activating DDP reducer hooks. Waiting through
+        the rendezvous store keeps faster ranks out of timed collectives until
+        all peers are ready.
         """
         if not self.enable_compile:
             return
@@ -943,8 +1002,14 @@ class Trainer:
         ]
         if not tasks:
             return
+        # A process group may outlive several training runs starting at the
+        # same step. Allocate a distinct rendezvous before ranks start work.
+        store = dist.distributed_c10d._get_default_store()
+        generation = self._broadcast_value_from_rank0(
+            store.add("deepmd/precompile", 1) if self.rank == 0 else None
+        )
         log.info(
-            "Compiling training graphs before the first collective.",
+            "Compiling training graphs before gradient synchronization.",
             extra={"rank_scope": "all"},
         )
         start = time.time()
@@ -963,47 +1028,42 @@ class Trainer:
         if env.DEVICE.type == "cuda":
             torch.cuda.synchronize(env.DEVICE)
         log.info(
-            "Training graphs ready in %.1f s; waiting for the other ranks.",
+            "Training graphs ready in %.1f s. Waiting for the other ranks.",
             time.time() - start,
             extra={"rank_scope": "all"},
         )
-        store = dist.distributed_c10d._get_default_store()
-        key = f"deepmd/precompile_ready/{self.start_step if step is None else step}"
+        key = f"deepmd/precompile_ready/{generation}"
         world_size = dist.get_world_size()
         ready = int(store.add(key, 1))
         while ready < world_size:
             time.sleep(2)
             ready = int(store.add(key, 0))
-        log.info("All %d ranks compiled; entering the optimization loop.", world_size)
+        log.info("All %d ranks compiled. Starting optimization.", world_size)
 
     def run(self) -> None:
-        """Run the training loop with the configured tasks."""
-        log.info("Start to train %d steps.", self.num_steps)
-        try:
+        """Publish the resolved input and train."""
+        with self._readers:
+            if self._resolved_input_path is not None:
+                self._run_on_chief(
+                    lambda: Path(self._resolved_input_path).write_text(
+                        json.dumps(self._config, indent=4)
+                    ),
+                    operation="writing the training configuration",
+                )
+            log.info(
+                "Training from step %d to step %d.", self.start_step, self.num_steps
+            )
             self._precompile_outside_collectives()
-            self._run_steps()
+            with self._step_resources:
+                self._run_steps()
             if self.change_bias_after_training and self.num_steps > self.start_step:
                 self._change_bias_after_training()
                 self.save_checkpoint(self.num_steps)
-        finally:
-            if self._prefetch is not None:
-                self._prefetch.close()
-                self._prefetch = None
-            self._close_data_systems()
-        if self.rank == 0:
-            log.info(f"Trained model has been saved to: {self.save_ckpt}")
 
-    def _close_data_systems(self) -> None:
-        """Release each distinct reader once, including asynchronous pipelines."""
-        closed: set[int] = set()
-        for task in self.tasks.values():
-            for data in (task.training_data, task.validation_data):
-                if data is None or id(data) in closed:
-                    continue
-                closed.add(id(data))
-                close = getattr(data, "close", None)
-                if close is not None:
-                    close()
+    def close(self) -> None:
+        """Release resources of a trainer used outside the complete training loop."""
+        with self._readers:
+            self._step_resources.close()
 
     def _change_bias_after_training(self) -> None:
         self._run_on_chief(
@@ -1019,44 +1079,37 @@ class Trainer:
         if self.full_validator is None and self.ema_full_validator is None:
             return
 
-        def prepare_live() -> dict[str, Any]:
+        def prepare_live(state: dict[str, Any]) -> Callable[[Path], None]:
             self.ensure_finite_gradients_for_checkpoint()
-            return {"data_progress": self._collect_data_progress()}
+            return partial(
+                self.checkpoints.write,
+                step=display_step,
+                data_progress=self._collect_data_progress(),
+                validation_state=state,
+            )
+
+        def prepare_ema(state: dict[str, Any]) -> Callable[[Path], None]:
+            self.ensure_finite_gradients_for_checkpoint()
+            return partial(self.checkpoints.write_ema, step=display_step)
 
         # A restartable snapshot records both validation rankings for this step.
-        for validator, save, prepare in (
-            (
-                self.ema_full_validator,
-                self.checkpoints.write_ema,
-                self.ensure_finite_gradients_for_checkpoint,
-            ),
-            (self.full_validator, self.checkpoints.write, prepare_live),
+        for validator, prepare in (
+            (self.ema_full_validator, prepare_ema),
+            (self.full_validator, prepare_live),
         ):
             if validator is not None:
-                validator.run(
-                    display_step=display_step,
-                    save_checkpoint=save,
-                    prepare_checkpoint=prepare,
-                )
+                validator.run(display_step=display_step, prepare_checkpoint=prepare)
 
     def on_train_begin(self) -> None:
-        """Switch the wrapper to training mode."""
+        """Start reporting and optional asynchronous batch preparation."""
         self.wrapper.train()
-        if self.tensorboard_dir is not None:
-            self._last_event_time = time.monotonic()
-            if self.rank == 0:
-                from torch.utils.tensorboard import (
-                    SummaryWriter,
-                )
-
-                self.writer = SummaryWriter(
-                    log_dir=self.tensorboard_dir,
-                    purge_step=self.start_step + 1,
-                )
+        self.tensorboard.open(self.start_step)
+        _close_on_exit(self._step_resources, self.tensorboard.close, "TensorBoard")
         self.profiler = self.trace_output.create_profiler(
             self.num_steps - self.start_step, device=env.DEVICE
         )
         if self.profiler is not None:
+            _close_on_exit(self._step_resources, self._stop_profiler, "profiler")
             self.profiler.start()
 
         # Only a deterministic queued decode can run ahead of task selection,
@@ -1073,6 +1126,15 @@ class Trainer:
             self._prefetch = BatchPrefetch(
                 data, task.model, distributed=self.is_distributed
             )
+            _close_on_exit(self._step_resources, self._stop_prefetch, "prefetch")
+
+    def _stop_profiler(self) -> None:
+        profiler, self.profiler = self.profiler, None
+        profiler.stop()
+
+    def _stop_prefetch(self) -> None:
+        prefetch, self._prefetch = self._prefetch, None
+        prefetch.close()
 
     def _can_prefetch(self, step: int) -> bool:
         # Checkpoints and validation can inspect or rewind the data reader.
@@ -1086,48 +1148,6 @@ class Trainer:
             for validator in (self.full_validator, self.ema_full_validator)
         )
 
-    def on_train_end(self) -> None:
-        try:
-            if self.profiler is not None:
-                self._close_resource(self.profiler.stop, "profiler")
-        finally:
-            self.profiler = None
-            writer, self.writer = self.writer, None
-            if writer is not None:
-                self._close_resource(writer.close, "writer")
-
-    def _close_resource(self, close: Callable[[], None], name: str) -> None:
-        """Keep the first failure while releasing all training resources."""
-        try:
-            close()
-        except (OSError, RuntimeError, ValueError):
-            if not self._training_failed:
-                self._training_failed = True
-                raise
-            log.exception("Could not close the training %s", name)
-
-    def _write_train_event(
-        self, task_key: str, step: int, metrics: dict[str, Any], lr: float
-    ) -> None:
-        records = [(task_key, metrics)]
-        if self.is_distributed:
-            records = [None] * self.world_size if self.rank == 0 else None
-            dist.gather_object((task_key, metrics), records, dst=0)
-        if self.writer is None:
-            return
-        grouped = {}
-        for task_name, rank_values in records:
-            for key, value in rank_values.items():
-                grouped.setdefault((task_name, key), []).append(value)
-        for (task_name, key), samples in grouped.items():
-            self.writer.add_scalar(f"{task_name}/train/{key}", np.mean(samples), step)
-        self.writer.add_scalar("train/learning_rate", lr, step)
-        now = time.monotonic()
-        self.writer.add_scalar(
-            "train/interval_seconds", now - self._last_event_time, step
-        )
-        self._last_event_time = now
-
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
         """Run one optimizer step."""
         task_key = task.key
@@ -1136,7 +1156,6 @@ class Trainer:
         if switching:
             self._switch_training_precision(step)
         cur_lr_sched = self.scheduler.get_last_lr()[0]
-        self._last_train_lr = (step, cur_lr_sched)
         batch = self.get_data(is_train=True, task_key=task_key)
         if self._prefetch is not None:
             self._prefetch.prepare(batch)
@@ -1170,40 +1189,29 @@ class Trainer:
             self._prefetch.observe_overlap()
         if self.is_distributed and self._contact_clamps:
             synchronize_contact_edges(self._contact_clamps)
-        if (
-            step_applied
-            and self.tensorboard_dir is not None
-            and (step == 0 or (step + 1) % self.tensorboard_freq == 0)
-        ):
-            fields = task.loss.metric_labels
+        if step_applied and self.tensorboard.should_write(step + 1):
+            available = metric_availability(task.loss.training_metrics, batch.labels)
             event = {
-                key: float(value)
-                for key, value in more_loss.items()
-                if "l2_" not in key and metric_available(fields, key, batch.labels)
+                key: float(value) for key, value in more_loss.items() if available[key]
             }
-            self._write_train_event(task_key, step + 1, event, cur_lr_sched)
+            self.tensorboard.write_train(task_key, step + 1, event, cur_lr_sched)
+        report = self.metric_accumulator is not None or self._should_display(step + 1)
         return TrainStepResult(
             task_key=task_key,
             step=step,
+            learning_rate=cur_lr_sched,
             step_applied=step_applied,
-            labels=batch.labels if self.metric_accumulator is not None else None,
-            train_results=(
-                {key: value for key, value in more_loss.items() if "l2_" not in key}
-                if step_applied
-                and (
-                    self.metric_accumulator is not None
-                    or self._should_display(step + 1)
-                )
-                else None
-            ),
+            labels=batch.labels if step_applied and report else None,
+            train_results=more_loss if step_applied and report else None,
         )
 
     def evaluate_validation(
         self,
         task: TrainingTask,
         step: int,
-    ) -> dict[str, float] | None:
-        """Evaluate validation loss terms for one task.
+        learning_rate: float,
+    ) -> MetricResults | None:
+        """Evaluate validation diagnostics and effective counts for one task.
 
         Sharded parameters are gathered by the forward itself, which makes it
         a collective operation, while the display runs on the chief alone.
@@ -1215,90 +1223,70 @@ class Trainer:
         metrics = ValidationMetricAccumulator(task.loss)
         for _ii in range(task.valid_numb_batch):
             val_input, val_label = self.get_data(is_train=False, task_key=task.key)
-            if not val_input:
-                break
             _vloss, vmore, masks = self._unwrapped(
                 **val_input,
-                cur_lr=self.learning_rate(step),
+                cur_lr=learning_rate,
                 label=val_label,
                 task_key=task.key,
             )
             metrics.add(
                 {
-                    key: value.detach().double() if torch.is_tensor(value) else value
+                    key: value.double() if torch.is_tensor(value) else value
                     for key, value in vmore.items()
-                    if "l2_" not in key
                 },
                 val_input,
                 labels=val_label,
                 masks=masks,
             )
             del _vloss, vmore, masks
-        valid_results = metrics.average()
-        if self.writer is not None:
-            for key, value in valid_results.items():
-                self.writer.add_scalar(f"{task.key}/validation/{key}", value, step + 1)
+        valid_results = metrics.result()
+        self.tensorboard.write_validation(
+            task.key, step + 1, observed_metrics(valid_results)
+        )
         return valid_results
-
-    def learning_rate(self, step: int) -> float:
-        """Report the rate used by the current batch even after skipped updates."""
-        if self._last_train_lr is not None and self._last_train_lr[0] == step:
-            return float(self._last_train_lr[1])
-        return float(self.lr_schedule.value(step))
 
     def _run_steps(self) -> None:
         """Advance the consumed-batch clock, including rejected AMP updates."""
         start_step, num_steps = self.start_step, self.num_steps
-        fout: TextIO | None = None
-        # Only this loop owns failures raised during resource cleanup.
-        self._training_failed = True
-        try:
-            self.on_train_begin()
-            fout = self._open_learning_curve()
-            timer = TrainingTimer(
-                start_step=start_step,
-                num_steps=num_steps,
-                disp_freq=self.disp_freq,
-            )
-            select_task = self.select_task
-            for step in range(start_step, num_steps):
-                task = select_task()
-                step_result = self.train_step(task, step)
-                if step_result.step_applied and self.metric_accumulator is not None:
-                    self.metric_accumulator.add(
-                        task.key,
-                        step_result.display_metrics(),
-                        labels=step_result.labels,
-                    )
-                display_step = step + 1
+        self.on_train_begin()
+        fout = self._open_learning_curve()
+        timer = TrainingTimer(
+            start_step=start_step,
+            num_steps=num_steps,
+            disp_freq=self.disp_freq,
+        )
+        select_task = self.select_task
+        for step in range(start_step, num_steps):
+            task = select_task()
+            step_result = self.train_step(task, step)
+            if step_result.step_applied and self.metric_accumulator is not None:
+                self.metric_accumulator.add(
+                    task.key,
+                    step_result.display_metrics(),
+                    labels=step_result.labels,
+                )
+            display_step = step + 1
 
-                if self._should_display(display_step):
-                    self._run_on_chief(
-                        partial(self._display, step_result, timer, fout),
-                        operation=f"training display at step {display_step}",
-                    )
-                    if self.metric_accumulator is not None:
-                        self.metric_accumulator.reset()
+            if self._should_display(display_step):
+                self._run_on_chief(
+                    partial(self._display, step_result, timer, fout),
+                    operation=f"training display at step {display_step}",
+                )
+                if self.metric_accumulator is not None:
+                    self.metric_accumulator.reset()
 
-                # Release batch storage before validation or the next forward.
-                del step_result
-                self.run_full_validation(display_step=display_step)
+            # Release batch storage before validation or the next forward.
+            del step_result
+            self.run_full_validation(display_step=display_step)
 
-                # Each rank contributes its own consumed cursor, even in
-                # replicated training without optimizer sharding.
-                if self._should_save(display_step):
-                    self.save_checkpoint(display_step)
-                if self.profiler is not None:
-                    self.profiler.step()
+            # Each rank contributes its own consumed cursor, even in
+            # replicated training without optimizer sharding.
+            if self._should_save(display_step):
+                self.save_checkpoint(display_step)
+            if self.profiler is not None:
+                self.profiler.step()
 
-            self._log_average_step_time(timer)
-            self._training_failed = False
-        finally:
-            try:
-                if fout is not None:
-                    self._close_resource(fout.close, "learning curve")
-            finally:
-                self.on_train_end()
+        self._log_average_step_time(timer)
 
     def _display(
         self,
@@ -1309,10 +1297,9 @@ class Trainer:
         """Report the interval without treating rejected updates as samples."""
         display_step = result.step + 1
         train, valid = self.collect_display_results(result)
-        lr = self.learning_rate(result.step)
         self.lcurve_writer.log_results(
             step=display_step,
-            learning_rate=lr,
+            learning_rate=result.learning_rate,
             train_results=train,
             valid_results=valid,
         )
@@ -1322,7 +1309,7 @@ class Trainer:
         self.lcurve_writer.write_row(
             fout,
             step=display_step,
-            learning_rate=lr,
+            learning_rate=result.learning_rate,
             train_results=train,
             valid_results=valid,
         )
@@ -1332,33 +1319,50 @@ class Trainer:
     ) -> tuple[TaskResults, TaskResults]:
         """Check the observed objectives on the chief at the display boundary."""
         step = step_result.step
-        train: TaskResults = {}
-        sampled = set()
+        train_metrics: dict[str, MetricResults] = {}
         for key, task in self.tasks.items():
             if self.metric_accumulator is not None:
-                train[key] = self.metric_accumulator.average(key)
-                if self.metric_accumulator.count(key):
-                    sampled.add(key)
+                train_metrics[key] = self.metric_accumulator.result(key)
                 continue
-            current: Mapping[str, Any] = {}
             if key == step_result.task_key and step_result.step_applied:
                 current = step_result.display_metrics()
-                sampled.add(key)
-            train[key] = {
-                name: float(current.get(name, math.nan))
-                for name in task.loss.training_metric_names
-            }
+                available = metric_availability(
+                    task.loss.training_metrics, step_result.labels
+                )
+                train_metrics[key] = {
+                    name: (
+                        (float(current.get(name, math.nan)), 1.0)
+                        if observed
+                        else (math.nan, 0.0)
+                    )
+                    for name, observed in available.items()
+                }
+            else:
+                train_metrics[key] = dict.fromkeys(
+                    task.loss.training_metrics, (math.nan, 0.0)
+                )
 
         # Validation samples every configured task, including those with no
         # successful optimizer update in the training window.
-        valid = self._validation_metrics(step)
+        valid_metrics = self._validation_metrics(step, step_result.learning_rate)
         for key in self.tasks:
-            if key in sampled:
-                _check_total_rmse(train[key], step=step + 1, task=key, phase="training")
-            _check_total_rmse(valid[key], step=step + 1, task=key, phase="validation")
-        return train, valid
+            _check_total_rmse(
+                train_metrics[key], step=step + 1, task=key, phase="training"
+            )
+            _check_total_rmse(
+                valid_metrics[key], step=step + 1, task=key, phase="validation"
+            )
+        return (
+            {key: metric_values(stats) for key, stats in train_metrics.items()},
+            {
+                key: None if stats is None else metric_values(stats)
+                for key, stats in valid_metrics.items()
+            },
+        )
 
-    def _validation_metrics(self, step: int) -> TaskResults:
+    def _validation_metrics(
+        self, step: int, learning_rate: float
+    ) -> dict[str, MetricResults | None]:
         """Evaluate sampled validation without advancing shared training readers."""
         validation = {
             id(task.validation_data)
@@ -1377,7 +1381,7 @@ class Trainer:
         try:
             with preserve_training_data_progress(shared):
                 return {
-                    key: self.evaluate_validation(task, step)
+                    key: self.evaluate_validation(task, step, learning_rate)
                     for key, task in self.tasks.items()
                 }
         finally:
@@ -1395,6 +1399,7 @@ class Trainer:
                 Path(self.disp_file),
                 append=self.restart_training or self.start_step > 0,
             )
+            _close_on_exit(self._step_resources, stream.close, "learning curve")
 
         self._run_on_chief(open_curve, operation="opening the learning curve")
         return stream

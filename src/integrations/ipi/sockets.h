@@ -5,10 +5,9 @@
 extern "C" {
 #endif
 
-void error(const char* msg);
-
-/* The Fortran-compatible interface uses TCP for inet > 0 and a Unix domain
-   socket otherwise. The Unix address is /tmp/ipi_<host>. */
+/* The Fortran interface connects to host on *port over TCP for *inet > 0
+   or to the Unix domain socket /tmp/ipi_<host> otherwise. On success,
+   *psockfd receives the connected descriptor. Errors terminate the client. */
 void open_socket_(int* psockfd, int* inet, int* port, const char* host);
 
 /* Transfer exactly len bytes, retrying partial and interrupted operations.

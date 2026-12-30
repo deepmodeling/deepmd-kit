@@ -16,28 +16,6 @@ namespace deepmd::long_range::pme::spectral {
 
 using namespace fft;
 
-// The mode sum counts only representatives, including on the zero plane.
-// The factor of two from the conjugate partner cancels the factor of one
-// half for a quadratic energy.
-__device__ inline void add_stress(const Mode& mode,
-                                  Complex rho,
-                                  const Complex* left,
-                                  int64_t i,
-                                  double* virial) {
-  const auto other = left ? left[i] : rho;
-  const double product = rho.x * other.x + rho.y * other.y;
-  const double power = left ? 2.0 * product : product;
-  const double slope = 2.0 * power * mode.slope;
-#pragma unroll
-  for (int a = 0; a < 3; ++a) {
-    virial[4 * a] += power * mode.influence;
-#pragma unroll
-    for (int b = 0; b < 3; ++b) {
-      virial[3 * a + b] += slope * mode.k[a] * mode.k[b];
-    }
-  }
-}
-
 struct Grid {
   FrequencyPartition partition;
   int frames;
@@ -368,7 +346,7 @@ static __global__ void collect_stress(const double* slices,
   for (int i = threadIdx.x; i < count; i += kWarp) {
     sum += slices[(int64_t{frame} * count + i) * 9 + entry];
   }
-  sum = warp_sum(sum);
+  sum = warp_reduce(sum);
   if (threadIdx.x == 0) {
     total[9LL * frame + entry] = sum;
   }

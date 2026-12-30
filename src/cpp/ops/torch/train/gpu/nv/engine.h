@@ -42,18 +42,14 @@ struct FeatureRows {
   FeatureRows(const Program& p, Index first, Index count);
 };
 
-Index build_csr(const Graph& g,
-                const Index* index,
-                void* scratch,
-                cudaStream_t stream);
 void initialize(const Program& p,
                 const double* vector,
                 Seeds seed,
                 Index frames,
                 cudaStream_t stream);
-// After tiled accumulation, pass the full planes' gradient pointers as
-// feature seeds. One exponent applies to the whole batch, including the
-// contributions of overlapping tiles and the direct output seed.
+// Pass full feature cotangents directly. For tiled evaluation, accumulate
+// overlapping contributions into each full plane before passing its gradient.
+// One exponent applies to the entire batch, including the direct output seed.
 void seed_output(const Program& p,
                  const float* weight,
                  Seeds seed,
@@ -68,17 +64,4 @@ void scatter(const Program& p,
              const double* vector,
              Forces out,
              cudaStream_t stream);
-void short_range(const Index* type,
-                 const Index* frame,
-                 const Index* index,
-                 const double* vector,
-                 const bool* mask,
-                 const float* weight,
-                 const float* pairs,
-                 Index stride,
-                 Index count,
-                 double* energy,
-                 Forces out,
-                 cudaStream_t stream);
-
 }  // namespace deepmd::training

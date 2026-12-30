@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Neural and geometric building blocks for DPA4C."""
+"""DPA4C model components and independent numerical tools.
+
+The descriptor and compressed inference share the moment layout and
+invariant contractions. Bispectrum couplings use degree-13 Lebedev
+quadrature independently of the antipodal harmonic transforms.
+"""
+
+from deepmd.dpmodel.charge_state import (
+    canonicalize_charge_spin,
+)
 
 from .attention import (
     BlockAttention,
@@ -12,7 +21,6 @@ from .bispectrum import (
 )
 from .charge_state import (
     ChargeStateEmbedding,
-    canonicalize_charge_spin,
 )
 from .geometry import (
     MAX_ANGULAR_DEGREE,

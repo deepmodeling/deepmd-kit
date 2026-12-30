@@ -14,10 +14,9 @@ from typing import (
 )
 
 import torch
-import torch.distributed as dist
 
 from deepmd.dpmodel.neighbor.contact_clamp import (
-    CONTACT_RESOLUTION,
+    CONTACT_BIN_SCALE,
 )
 from deepmd.dpmodel.neighbor.contact_clamp import ContactClamp as ContactClampDP
 from deepmd.execution.bindings.module import (
@@ -41,11 +40,8 @@ def _has_contact_kernel(name: str) -> bool:
 class ContactClamp(Module, ContactClampDP):
     """Contact clamp whose record and edges are buffers updated in place.
 
-    The clamp acts in training as in evaluation, so a training batch is read
-    as the deployed model reads it: the contacts of the fewer frames below an
-    edge are read through the clamp. A trainable descriptor observes each
-    batch before evaluation. A frozen descriptor retains its contact history
-    and the resulting edges.
+    Training and inference use the same clamp. A frozen clamp leaves its
+    contact history and distance thresholds unchanged.
     """
 
     frozen: bool = False
@@ -84,7 +80,7 @@ class ContactClamp(Module, ContactClampDP):
                 node_frame.long().contiguous(),
                 self.start,
                 self.contacts,
-                1.0 / CONTACT_RESOLUTION,
+                CONTACT_BIN_SCALE,
             )
         )
 
@@ -108,7 +104,7 @@ class ContactClamp(Module, ContactClampDP):
                 frame.long().contiguous(),
                 self.start,
                 self.contacts,
-                1.0 / CONTACT_RESOLUTION,
+                CONTACT_BIN_SCALE,
             )
         else:
             contacts = self.observed(
@@ -176,34 +172,3 @@ def require_checkpoint_contact_records(
                         f"Cannot restore the active contact clamp: missing {key!r}. "
                         "A model trained with a bridging window requires retraining."
                     )
-
-
-def active_contact_clamps(module: torch.nn.Module) -> list[ContactClamp]:
-    """Return the distinct contact clamps that observe training batches."""
-    return [m for m in module.modules() if isinstance(m, ContactClamp) and not m.frozen]
-
-
-@torch.no_grad()
-def synchronize_contact_edges(clamps: list[ContactClamp]) -> None:
-    """Merge the training tasks' distinct active contact records across ranks.
-
-    The trainer binds the clamps in the same order on each rank. All ranks
-    participate after every step, including ranks training a different task.
-    """
-    if not clamps or not (dist.is_available() and dist.is_initialized()):
-        return
-    flat = torch.cat([clamp.contacts.reshape(-1) for clamp in clamps])
-    # Infinite entries mark unfilled slots; the all-gather carries them as is.
-    world_size = dist.get_world_size()
-    # The collective concatenates the inputs of the ranks into one flat output.
-    gathered = flat.new_empty(world_size * flat.numel())
-    # PyTorch 2.13 deprecated the old name for this collective.
-    all_gather = getattr(dist, "all_gather_single", None) or dist.all_gather_into_tensor
-    all_gather(gathered, flat)
-    gathered = gathered.reshape(world_size, flat.numel())
-    offset = 0
-    for clamp in clamps:
-        size = clamp.contacts.numel()
-        records = gathered[:, offset : offset + size].reshape(-1, *clamp.contacts.shape)
-        clamp.adopt(clamp.merged(records))
-        offset += size

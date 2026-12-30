@@ -130,7 +130,9 @@ __global__ void sphere_kernel(Field pair,
 
 // The pair has shape (N, (L + 1)^2, 2, C), the product (N, (L + 1)^2, C).
 // Dense projectors have shapes (points, (L + 1)^2) and ((L + 1)^2, points).
-// A zero point count selects polar and azimuthal tables for 32-channel tiles.
+// For L >= 2, points = 0 selects the separable polar and azimuthal tables.
+// This layout requires C to be a multiple of 32. Dense projectors use a
+// positive point count.
 template <int L, Precision P>
 void launch_sphere_product(Run run,
                            Field x,
@@ -144,6 +146,8 @@ void launch_sphere_product(Run run,
   // sheet and round only at the store, including the compact AMP path.
   if constexpr (L >= 2) {
     if (!points) {
+      require(y.width > 0 && y.width % 32 == 0,
+              "Separable spherical products require full 32-channel groups");
       using T = StorageType<P>;
       auto cast = [](float* ptr) { return reinterpret_cast<T*>(ptr); };
       float* grad = run.reverse() ? (run.dual() ? y.h : y.g) : nullptr;

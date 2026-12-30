@@ -1,4 +1,4 @@
-# Choose SE, DPA1, DPA2 or a hybrid descriptor
+# Choose SE, DPA-1, DPA-2 or a hybrid descriptor
 
 Start in a new directory with `dp skills example water` and `cd water`.
 A descriptor turns an atom's neighborhood into features. The examples
@@ -28,7 +28,8 @@ Where supported, `"sel": "auto"` estimates counts from the training data
 using a factor of 1.1 and returns multiples of four. Use a string
 such as `"auto:1.2"` to specify a factor greater than one. Keep the
 statistics pass enabled and inspect the resolved values. Repeat the
-measurement at every distinct cutoff.
+measurement at every distinct cutoff. On restart, `auto` reuses the
+saved capacities. Keep explicit counts consistent with the checkpoint.
 
 ## Train a DeepPot-SE model
 
@@ -85,7 +86,7 @@ and `-o` path. Retain the element order.
 For a dipole or polarizability, include a component such as SE-A that
 provides a rotation basis. See `dp skills read deepmd-properties`.
 
-## DPA1 with neighbor attention
+## DPA-1 with neighbor attention
 
 Use `dpa1` (alias of `se_atten`) for type embeddings and attention over
 neighbors of the same center. This is a complete `model.descriptor`.
@@ -107,18 +108,33 @@ neighbors of the same center. This is a complete `model.descriptor`.
 }
 ```
 
-Ordinary spin-free DPA1 energy models use every eligible neighbor in
+Ordinary spin-free DPA-1 energy models use every eligible neighbor in
 range. The mixed capacity `sel` still enters normalization. A bounded
 export can change predictions even when all neighbors fit because empty
 slots can enter smooth attention.
 
+### Reuse an earlier `pt_expt` checkpoint
+
+Bounded DPA-1 (`dpa1`, `se_atten`, `se_atten_v2`) and `se_e3_tebd`
+use a fixed type for vacant and excluded slots. This keeps predictions
+independent of which atom comes first. Check representative structures
+with vacant slots and compare isolated atoms in their reference states.
+Even full-neighborhood DPA-1 and DPA-2 evaluate `vacuum_ref` with vacant
+slots, so their reference energies can also differ.
+
+### Configure the type embedding
+
 For a separated type embedding set `tebd_input_mode` to `strip`. The
 `se_atten_v2` variant fixes this mode and smooth type embeddings, so
-omit both settings for that variant. With zero attention layers and
-`descriptor.resnet_dt` false the full-neighborhood program can use radial and type
-tables. See `dp skills read deepmd-freeze references/compression.md`.
+omit both settings for that variant.
 
-## DPA2 with two radii
+For DPA-1 radial tabulation, use a full neighborhood and train with
+`tebd_input_mode` set to `strip`, `attn_layer` set to 0 and
+`descriptor.resnet_dt` set to `false`. Then run `dp freeze` with
+`--compress`. For models with attention, check the restrictions in
+`dp skills read deepmd-freeze references/compression.md`.
+
+## DPA-2 with two radii
 
 Use `repinit` to describe a wider neighborhood, then `repformer` for
 shorter-range exchanges. In this configuration, three-body features

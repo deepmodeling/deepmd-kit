@@ -1,33 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""
-Real spherical harmonics matching the e3nn convention used by SeZM.
+"""Real spherical harmonics in the e3nn ``"norm"`` convention.
 
-The Lebedev grid projection uses the following convention::
-
-    e3nn.o3.spherical_harmonics(
-        list(range(lmax + 1)), vecs, normalize=True, normalization="norm"
-    )
-
-Empirically verified e3nn convention facts (probed on basis vectors and
-random points, matching to machine precision):
-
-- Output layout: for each degree ``l`` from 0 to ``lmax``, a block of
-  ``2l + 1`` components ordered ``m = -l, ..., +l``; component ``l*l + l + m``
-  is the order-``m`` harmonic.
-- Axis convention: e3nn uses ``y`` as the polar axis. The ``l = 1`` block
-  under ``normalization="norm"`` is exactly the unit input vector
-  ``(x, y, z)`` in ``m = (-1, 0, +1)`` order, i.e. the standard z-polar real
-  spherical harmonics evaluated with axes ``(x_s, y_s, z_s) = (z, x, y)``.
-- Phase convention: no Condon-Shortley phase. Negative orders carry
-  ``sin(m * phi)``, positive orders ``cos(m * phi)`` with
-  ``phi = atan2(x, z)``.
-- Normalization ``"norm"``: ``Y_lm = sqrt(4*pi / (2l+1)) * Y_lm^{orthonormal}``
-  so that ``sum_m Y_lm(v)^2 = 1`` for every unit vector ``v``.
-- ``normalize=True``: input vectors are normalized internally before
-  evaluation, making the output invariant to the input vector length.
-- Zero vectors: e3nn clamps the norm instead of dividing by zero, so a zero
-  input vector yields ``[Y00, 0, 0, ...] = [1, 0, 0, ...]``. This module
-  reproduces that exactly (no NaN, no runtime warning).
+The polar axis is ``y`` and the azimuth is ``phi = atan2(x, z)``. For ``m > 0``,
+orders ``-m`` and ``+m`` use ``sin(m * phi)`` and ``cos(m * phi)``, respectively,
+without the Condon-Shortley phase. The degree-one block is the unit
+direction in Cartesian order ``(x, y, z)``.
 """
 
 import numpy as np
@@ -36,28 +13,23 @@ __all__ = ["real_spherical_harmonics"]
 
 
 def real_spherical_harmonics(vecs: np.ndarray, lmax: int) -> np.ndarray:
-    r"""Evaluate real spherical harmonics in the e3nn ``"norm"`` convention.
+    r"""Evaluate harmonics with unit squared norm per degree on the sphere.
 
-    Exactly matches ``e3nn.o3.spherical_harmonics(list(range(lmax + 1)),
-    vecs, normalize=True, normalization="norm")`` (see module docstring).
-
-    For :math:`m>0`, using the e3nn polar-axis convention, the components are
+    For :math:`m > 0` the normalized associated Legendre functions give
 
     .. math::
 
        Y_{l,-m}=\sqrt{2}\,N_{lm}P_l^m(\cos\theta)\sin(m\phi),\qquad
        Y_{l,m}=\sqrt{2}\,N_{lm}P_l^m(\cos\theta)\cos(m\phi),
 
-    with :math:`Y_{l,0}=N_{l0}P_l(\cos\theta)` and normalization chosen so
-    that :math:`\sum_{m=-l}^lY_{lm}(\hat{\mathbf r})^2=1`.
+    where :math:`N_{lm}=\sqrt{(l-m)!/(l+m)!}` and
+    :math:`Y_{l,0}=P_l(\cos\theta)`.
 
     Parameters
     ----------
     vecs
-        Input vectors with shape ``(..., 3)``. They do not need to be
-        normalized; vectors are normalized internally (e3nn
-        ``normalize=True``). Zero vectors map to ``[1, 0, 0, ...]``
-        exactly as in e3nn (which clamps the norm before dividing).
+        Vectors with shape ``(..., 3)``. Nonzero vectors are normalized before
+        evaluation. Zero vectors map to ``[1, 0, 0, ...]``.
     lmax
         Maximum angular degree, any non-negative integer.
 
@@ -74,9 +46,6 @@ def real_spherical_harmonics(vecs: np.ndarray, lmax: int) -> np.ndarray:
         raise ValueError(f"vecs must have shape (..., 3), got {vecs.shape}")
     lead_shape = vecs.shape[:-1]
     vecs = vecs.reshape(-1, 3)
-    # normalize=True: e3nn normalizes the input vectors internally.
-    # e3nn clamps the norm, so zero vectors stay zero instead of becoming
-    # NaN; the corresponding l >= 1 output components are zeroed below.
     norm = np.linalg.norm(vecs, axis=-1, keepdims=True)
     zero_mask = norm == 0.0
     vecs = vecs / np.where(zero_mask, 1.0, norm)
@@ -124,9 +93,7 @@ def real_spherical_harmonics(vecs: np.ndarray, lmax: int) -> np.ndarray:
             base = sqrt2 * scale * pbar[ll][m]
             out[:, center - m] = base * sin_mphi[m]
             out[:, center + m] = base * cos_mphi[m]
-    # e3nn zero-vector behavior: the clamped-norm zero vector evaluates the
-    # degree-l polynomials at the origin, giving exactly [1, 0, 0, ...].
-    # The theta/phi recurrences above are ill-defined there, so enforce it.
+    # The polar angles are undefined at the origin.
     zero_out = np.zeros((lmax + 1) ** 2, dtype=np.float64)
     zero_out[0] = 1.0
     out = np.where(zero_mask, zero_out, out)

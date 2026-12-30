@@ -4,7 +4,7 @@ Use DPA-1 {cite:p}`Zhang_NpjComputMater_2024_v10_p94` to share an embedding netw
 It accepts both standard and mixed-type [datasets](../../data/system.md).
 
 Use this `model.descriptor` in the [water training task](../selection/overview.md#run-a-model-example). The type `dpa1` is an alias of {ref}`se_atten <model[standard]/descriptor[se_atten]>`.
-One attention layer mixes neighbor features inside 4 Å.
+The example uses one attention layer and a 4 Å cutoff.
 
 ```json
 {
@@ -23,9 +23,16 @@ One attention layer mixes neighbor features inside 4 Å.
 }
 ```
 
-To [tabulate the radial embedding](#model-compression), set `tebd_input_mode` to `strip` and `attn_layer` to 0 before training.
+The example combines geometric features with the type vector of the central atom before fitting its energy.
 
-![DPA-1 constructs neighbor embeddings, applies gated attention and passes invariant features and the center type to the fitting network. The right panel shows learned type vectors.](../../images/model_se_atten.jpg)
+| Stage          | Input and result                                                                                |
+| -------------- | ----------------------------------------------------------------------------------------------- |
+| Pair embedding | Combine one radial input with two 8-component type vectors to produce 16 features per neighbor. |
+| Attention      | Mix features across neighbors of the same center using the cosine of each bond angle.           |
+| Contraction    | Contract with the environment matrix to obtain $16\times 4=64$ invariant features.              |
+| Energy fitting | Append the center's 8 type components and map the 72 inputs to one atomic energy.               |
+
+To [tabulate the radial embedding](#model-compression), set `tebd_input_mode` to `strip` and `attn_layer` to 0 before training.
 
 ## Neighbor selection
 
@@ -44,7 +51,7 @@ Let $q_j$ be the normalized radial input from the [SE-A environment matrix](se-e
 With [type vectors](type-embeddings.md) $T_j$ and $T_i$, the pair input is $P_j=[T_j,T_i]$, or $P_j=T_j$ for `type_one_side` enabled.
 
 - In `concat` mode, $G_j=\mathcal N([q_j,P_j])$.
-- In `strip` mode, $G_j=\mathcal N_r(q_j)\odot[1+w_j\mathcal N_t(P_j)]$. Here $\odot$ denotes elementwise multiplication. The factor $w_j$ is the cutoff weight for smooth type embeddings and one otherwise.
+- In `strip` mode, $G_j=\mathcal N_r(q_j)\odot[1+w_j\mathcal N_t(P_j)]$. Here $\odot$ denotes elementwise multiplication. The factor $w_j$ is the cutoff weight when `smooth_type_embedding` is true and one otherwise.
 
 {ref}`se_atten_v2 <model[standard]/descriptor[se_atten_v2]>` fixes `tebd_input_mode` to `strip` and `smooth_type_embedding` to true.
 Omit both options for this variant.
@@ -55,6 +62,8 @@ Set `attn_layer` to the number of attention layers. With zero layers, the descri
 Each layer projects its input $G$ into queries $Q$, keys $K$ and values $V$ of width `attn`.
 With `normalize` enabled, each projected vector is normalized before use.
 For the default scaling, the logits are $L=QK^{\mathsf T}/\sqrt{d}$, where $d$ is the projected width.
+
+The `dpa1` example uses ordinary attention. Set `smooth_type_embedding` to `true` to apply the cutoff to the attention weights and, in `strip` mode, to the type gate. The `se_atten_v2` variant applies the cutoff in both places.
 
 For ordinary attention, $A$ is the row-wise softmax of $L$ over valid neighbors.
 For smooth attention, let $S_{jk}=w(r_{ij})w(r_{ik})$ be the product of the two cutoff weights.

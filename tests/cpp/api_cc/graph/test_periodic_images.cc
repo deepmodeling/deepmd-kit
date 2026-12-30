@@ -9,6 +9,22 @@
 #include "program_metadata.h"
 #include "test_utils.h"
 
+namespace {
+template <typename T>
+void check_images(std::vector<std::vector<int>> rows,
+                  const std::vector<int>& centers,
+                  std::vector<int> mapping,
+                  const std::vector<T>& coord) {
+  deepmd_test::NeighborRows neighbors(std::move(rows));
+  auto list = neighbors.view(mapping.data());
+  std::copy(centers.begin(), centers.end(), list.ilist);
+  const int ghosts = static_cast<int>(mapping.size() - centers.size());
+  const deepmd::runtime::ExternalFrame<T> frame(
+      coord, std::vector<int>(mapping.size()), {}, ghosts, 1, 0);
+  frame.skin(list, ghosts, deepmd::runtime::SourceRows::Folded, true);
+}
+}  // namespace
+
 template <typename Value>
 class TestReciprocalNlist : public ::testing::Test {};
 
@@ -16,33 +32,26 @@ TYPED_TEST_SUITE(TestReciprocalNlist, ValueTypes);
 
 TYPED_TEST(TestReciprocalNlist, PeriodicCoordinateRoundoff) {
   std::vector<TypeParam> coord{99.9, 0, 0, 0.1, 1, 0, 100.1, 1, 0, -0.1, 0, 0};
-  const std::vector<std::int64_t> mapping{0, 1, 1, 0};
-  EXPECT_NO_THROW(deepmd::runtime::check_reciprocal_nlist(
-      {{2}, {3}}, {0, 1}, mapping, coord, 2, 4));
+  const std::vector<int> mapping{0, 1, 1, 0};
+  EXPECT_NO_THROW(check_images({{2}, {3}}, {0, 1}, mapping, coord));
   // A geometric mismatch above the coordinate uncertainty is still rejected.
   coord[9] = -0.11;
-  EXPECT_THROW(deepmd::runtime::check_reciprocal_nlist({{2}, {3}}, {0, 1},
-                                                       mapping, coord, 2, 4),
+  EXPECT_THROW(check_images({{2}, {3}}, {0, 1}, mapping, coord),
                deepmd::deepmd_exception);
 }
 
 TYPED_TEST(TestReciprocalNlist, PeriodicImageMultiplicity) {
   const std::vector<TypeParam> coord{0, 0, 0, 0, 1,     0,  1e-7, 1,
                                      0, 0, 2, 0, -1e-7, -1, 0};
-  const std::vector<std::int64_t> mapping{0, 1, 1, 1, 0};
-  EXPECT_NO_THROW(deepmd::runtime::check_reciprocal_nlist(
-      {{0, 4}, {3, 2}}, {1, 0}, mapping, coord, 2, 5));
-  EXPECT_THROW(deepmd::runtime::check_reciprocal_nlist({{2, 2}, {0, 4}}, {0, 1},
-                                                       mapping, coord, 2, 5),
+  const std::vector<int> mapping{0, 1, 1, 1, 0};
+  EXPECT_NO_THROW(check_images({{0, 4}, {3, 2}}, {1, 0}, mapping, coord));
+  EXPECT_THROW(check_images({{2, 2}, {0, 4}}, {0, 1}, mapping, coord),
                deepmd::deepmd_exception);
-  EXPECT_THROW(deepmd::runtime::check_reciprocal_nlist({{2, 3}, {0}}, {0, 1},
-                                                       mapping, coord, 2, 5),
+  EXPECT_THROW(check_images({{2, 3}, {0}}, {0, 1}, mapping, coord),
                deepmd::deepmd_exception);
   const std::vector<TypeParam> self{0, 0, 0, 1, 0, 0, -1, 0, 0};
-  EXPECT_NO_THROW(deepmd::runtime::check_reciprocal_nlist(
-      {{1, 2}}, {0}, {0, 0, 0}, self, 1, 3));
-  EXPECT_THROW(deepmd::runtime::check_reciprocal_nlist({{1, 1}}, {0}, {0, 0, 0},
-                                                       self, 1, 3),
+  EXPECT_NO_THROW(check_images({{1, 2}}, {0}, {0, 0, 0}, self));
+  EXPECT_THROW(check_images({{1, 1}}, {0}, {0, 0, 0}, self),
                deepmd::deepmd_exception);
 }
 
@@ -80,7 +89,7 @@ TEST(TestNeighborList, RankedPeriodicImages) {
       index, images,
       deepmd::runtime::cartesian_tensor(frame.coord, torch::kCPU),
       deepmd::runtime::type_tensor(frame.types, frame.owned, torch::kCPU),
-      frame.owned, frame.owned, &frame);
+      frame.owned, frame.owned, &frame.shift_rank);
 
   // The two closest sources share their owner but have distinct images.
   const auto expected =
@@ -98,8 +107,8 @@ TEST(TestNeighborList, RankedCoordinates) {
   const deepmd::runtime::ProgramMetadata program(metadata);
   const deepmd::runtime::RankedGraph model{program, {}};
   const auto build = [&](deepmd::runtime::StandaloneFrame& frame) {
-    return model.standalone(
-        frame, deepmd::runtime::cartesian_tensor(frame.coord, torch::kCPU),
+    return frame.ranked_graph(
+        model, deepmd::runtime::cartesian_tensor(frame.coord, torch::kCPU),
         torch::kCPU);
   };
 
@@ -112,6 +121,14 @@ TEST(TestNeighborList, RankedCoordinates) {
   ASSERT_EQ(images.numel(), 2);
   EXPECT_EQ(images.sum().item<float>(), 0.f);
   EXPECT_EQ(images.abs().sum().item<float>(), 2.f);
+
+  // The last pair lies just inside the cutoff. Translating both endpoints
+  // by the bin origin before subtraction rounds its distance above 6.
+  const std::vector<double> line{-5., 0, 0, 0.024, 0, 0, 6.023999999999999,
+                                 0,   0};
+  const deepmd::runtime::StandaloneFrame chain(line, {0, 1, 1}, {}, 2, 6.,
+                                               true);
+  EXPECT_EQ(chain.neighbors, (std::vector<std::vector<int>>{{1}, {0, 2}, {1}}));
 
   // A nonperiodic search may translate the origin for binning. At model
   // precision this translation changes the rounded endpoint difference.

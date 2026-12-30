@@ -2,958 +2,357 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <numeric>
 #include <vector>
 
-#include "device.h"
 #include "tabulate.h"
+#include "tabulation_test.h"
 
 namespace {
 
-constexpr double kLower = -1.0;
-constexpr double kUpper = 1.0;
-constexpr double kMax = 2.0;
-constexpr double kMin = -kMax;
-constexpr double kStride0 = 1.0;
-constexpr double kStride1 = 1.0;
-constexpr int kLastLayerSize = 1;
-constexpr double kFiniteDiffStep = 1e-6;
+using deepmd_test::read_output;
+using deepmd_test::Values;
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
+using deepmd_test::DeviceValues;
+#endif
+
+constexpr double kStep = 1e-6;
 constexpr double kTolerance = 1e-10;
-constexpr double kTwoEmbed = 0.75;
 
-const std::vector<double> kTableInfo = {kLower,   kUpper,   kMax,
-                                        kStride0, kStride1, -1.0};
-const std::vector<double> kOffGridTableInfo = {kLower,   kUpper,   2.5,
-                                               kStride0, kStride1, -1.0};
-
-const std::vector<double> kTable = {
-    10.0, 2.0,  3.0,  0.25, -0.5,  0.1,    //
-    20.0, -1.0, 0.5,  -0.2, 0.25,  -0.05,  //
-    30.0, 4.0,  -2.0, 1.0,  0.1,   0.2,    //
-    40.0, -3.0, 1.0,  0.5,  -0.25, 0.05,
+const Values kInfo = {-1., 1., 2., 1., 1., -1.};
+const Values kOffGridInfo = {-1., 1., 2.5, 1., 1., -1.};
+const Values kTable = {
+    10.0, 2.0, 3.0,  0.25, -0.5, 0.1, 20.0, -1.0, 0.5, -0.2, 0.25,  -0.05,
+    30.0, 4.0, -2.0, 1.0,  0.1,  0.2, 40.0, -3.0, 1.0, 0.5,  -0.25, 0.05,
 };
 
-struct LocatedXx {
-  int table_idx;
-  double offset;
-  double extrapolate_delta;
+struct Endpoint {
+  double x;
+  double value;
+  double slope;
+
+  double tangent(double point) const { return value + slope * (point - x); }
 };
 
-double poly5(const double* coeff, const double xx) {
-  return coeff[0] +
-         (coeff[1] +
-          (coeff[2] + (coeff[3] + (coeff[4] + coeff[5] * xx) * xx) * xx) * xx) *
-             xx;
+// The upper radial and angular endpoints use rows 2 and 3 at offset 1.
+// The partial radial interval stops halfway through row 3.
+constexpr Endpoint kRadialLeft{-1., 10., 2.};
+constexpr Endpoint kRadialRight{2., 33.3, 4.4};
+constexpr Endpoint kAngularLeft{-2., 10., 2.};
+constexpr Endpoint kAngularRight{2., 38.3, -0.25};
+constexpr Endpoint kOffGridRight{2.5, 38.7984375, -1.734375};
+
+template <class Function>
+double central_diff(Function evaluate, double x) {
+  return (evaluate(x + kStep) - evaluate(x - kStep)) / (2 * kStep);
 }
 
-double poly5_grad(const double* coeff, const double xx) {
-  return coeff[1] +
-         (2.0 * coeff[2] +
-          (3.0 * coeff[3] + (4.0 * coeff[4] + 5.0 * coeff[5] * xx) * xx) * xx) *
-             xx;
-}
-
-LocatedXx locate_se_a_or_r(const double xx,
-                           const std::vector<double>& table_info) {
-  const double lower = table_info[0];
-  const double upper = table_info[1];
-  const double max = table_info[2];
-  const double stride0 = table_info[3];
-  const double stride1 = table_info[4];
-  if (xx < lower) {
-    return {0, 0.0, xx - lower};
+template <class Forward, class Gradient>
+void check_linear(Endpoint end,
+                  double x,
+                  Forward forward,
+                  Gradient gradient,
+                  double scale = 1.) {
+  SCOPED_TRACE(x);
+  const double slope = gradient(x);
+  EXPECT_NEAR(forward(x), scale * end.tangent(x), kTolerance);
+  EXPECT_NEAR(slope, scale * end.slope, kTolerance);
+  if (x != end.x) {
+    EXPECT_NEAR(central_diff(forward, x), slope, 1e-8);
+    EXPECT_NEAR(central_diff(gradient, x), 0., 1e-10);
   }
-  if (xx < upper) {
-    const int table_idx = static_cast<int>((xx - lower) / stride0);
-    return {table_idx, xx - (table_idx * stride0 + lower), 0.0};
+}
+
+template <class Projection>
+void check_second(const Values& actual, Values dy, Projection projection) {
+  ASSERT_EQ(actual.size(), dy.size());
+  for (size_t i = 0; i < dy.size(); ++i) {
+    auto projected = [&](double weight) {
+      auto perturbed = dy;
+      perturbed[i] = weight;
+      return projection(perturbed);
+    };
+    EXPECT_NEAR(actual[i], central_diff(projected, dy[i]), 1e-8) << i;
   }
-  if (xx < max) {
-    const int first_stride = static_cast<int>((upper - lower) / stride0);
-    const int table_idx =
-        first_stride + static_cast<int>((xx - upper) / stride1);
-    return {table_idx, xx - ((table_idx - first_stride) * stride1 + upper),
-            0.0};
+}
+
+template <class Buffer, class Forward, class Grad, class GradGrad>
+void check_se_a(Forward forward, Grad grad, GradGrad grad_grad) {
+  constexpr double embedding = 0.75;
+  const Values direction_x = {0.6};
+  const Values direction_em = {0.2, -0.3, 0.4, -0.5};
+  const Buffer table(kTable), em(Values{1., -0.25, 0.5, -0.75});
+  const Buffer vx(direction_x), vem(direction_em), two(Values{embedding});
+  const Buffer unit(Values{1., 0., 0., 0.});
+  Buffer output(4), dx(1), dem(4), dtwo(1);
+
+  for (bool embedded : {false, true}) {
+    SCOPED_TRACE(embedded);
+    const double* gate = embedded ? two.data() : nullptr;
+    auto value = [&](double x) {
+      const Buffer point(Values{x});
+      forward(output.data(), table.data(), kInfo.data(), point.data(),
+              em.data(), gate, 1, 1, 1, true, 4);
+      return read_output(output, 4)[0];
+    };
+    auto backward = [&](double x, const Buffer& upstream) {
+      const Buffer point(Values{x});
+      grad(dx.data(), dem.data(), embedded ? dtwo.data() : nullptr,
+           table.data(), kInfo.data(), point.data(), em.data(), gate,
+           upstream.data(), 1, 1, 1, true, 4);
+      return read_output(dx, 1)[0];
+    };
+    auto slope = [&](double x) { return backward(x, unit); };
+    if (embedded) {
+      constexpr double x = 2.25;
+      check_linear(kRadialRight, x, value, slope, 1. + embedding);
+      backward(x, unit);
+      EXPECT_NEAR(read_output(dtwo, 1)[0], kRadialRight.tangent(x), kTolerance);
+      continue;
+    }
+    check_linear(kRadialRight, 2., value, slope);
+    for (const auto& end : {kRadialLeft, kRadialRight}) {
+      const double x = end.x + (end.x < 0 ? -0.25 : 0.25);
+      SCOPED_TRACE(x);
+      check_linear(end, x, value, slope);
+      const Buffer point(Values{x});
+      grad_grad(output.data(), table.data(), kInfo.data(), point.data(),
+                em.data(), nullptr, vx.data(), vem.data(), nullptr, 1, 1, 1,
+                true, 4);
+      const auto actual = read_output(output, 4);
+      check_second(actual, {0.1, -0.2, 0.3, -0.4}, [&](const Values& dy) {
+        const double grad_x = backward(x, Buffer(dy));
+        const auto grad_em = read_output(dem, 4);
+        return std::inner_product(grad_em.begin(), grad_em.end(),
+                                  direction_em.begin(),
+                                  grad_x * direction_x[0]);
+      });
+    }
   }
-
-  const int first_stride = static_cast<int>((upper - lower) / stride0);
-  const double boundary_xx = std::nextafter(max, lower);
-  const int table_idx =
-      first_stride + static_cast<int>((boundary_xx - upper) / stride1);
-  return {table_idx, max - ((table_idx - first_stride) * stride1 + upper),
-          xx - max};
 }
 
-LocatedXx locate_se_a_or_r(const double xx) {
-  return locate_se_a_or_r(xx, kTableInfo);
-}
-
-LocatedXx locate_se_t(const double xx, const std::vector<double>& table_info) {
-  const double lower = table_info[0];
-  const double upper = table_info[1];
-  const double max = table_info[2];
-  const double min = -max;
-  const double stride0 = table_info[3];
-  const double stride1 = table_info[4];
-  if (xx < min) {
-    return {0, 0.0, xx - min};
+template <class Buffer, class Forward, class Grad, class GradGrad>
+void check_se_r(Forward forward, Grad grad, GradGrad grad_grad) {
+  const Values direction = {0.6};
+  const Buffer table(kTable), vx(direction);
+  Buffer output(1), dx(1);
+  for (const auto& end : {kRadialLeft, kRadialRight, kOffGridRight}) {
+    const auto& info = end.x == kOffGridRight.x ? kOffGridInfo : kInfo;
+    auto value = [&](double x) {
+      const Buffer point(Values{x});
+      forward(output.data(), table.data(), info.data(), point.data(), 1, 1, 1);
+      return read_output(output, 1)[0];
+    };
+    auto backward = [&](double x, const Values& dy) {
+      const Buffer point(Values{x}), upstream(dy);
+      grad(dx.data(), table.data(), info.data(), point.data(), upstream.data(),
+           1, 1, 1);
+      return read_output(dx, 1)[0];
+    };
+    auto slope = [&](double x) { return backward(x, {1.}); };
+    const double x = end.x + (end.x < 0 ? -0.25 : 0.25);
+    SCOPED_TRACE(x);
+    check_linear(end, end.x, value, slope);
+    check_linear(end, x, value, slope);
+    const Buffer point(Values{x});
+    grad_grad(output.data(), table.data(), info.data(), point.data(), vx.data(),
+              1, 1, 1);
+    check_second(read_output(output, 1), {0.1}, [&](const Values& dy) {
+      return backward(x, dy) * direction[0];
+    });
   }
-  if (xx < lower) {
-    const int table_idx = static_cast<int>((xx - min) / stride1);
-    return {table_idx, xx - (table_idx * stride1 + min), 0.0};
+}
+
+template <class Buffer, class Forward, class Grad, class GradGrad>
+void check_se_t(Forward forward, Grad grad, GradGrad grad_grad) {
+  const Values direction_x = {0.6}, direction_weight = {-0.4};
+  const Buffer table(kTable), vx(direction_x), vw(direction_weight);
+  Buffer output(1), dx(1), dw(1);
+  // Along the path (lookup, weight) = (x, x), the total derivative
+  // of x*f(x) is the sum of the two partial derivatives.
+  auto value = [&](double x) {
+    const Buffer point(Values{x});
+    forward(output.data(), table.data(), kInfo.data(), point.data(),
+            point.data(), 1, 1, 1, 1);
+    return read_output(output, 1)[0];
+  };
+  for (const auto& end : {kAngularLeft, kAngularRight}) {
+    for (double x : {end.x, end.x + (end.x < 0 ? -0.25 : 0.25)}) {
+      SCOPED_TRACE(x);
+      const Buffer point(Values{x});
+      auto backward = [&](const Values& dy) {
+        const Buffer upstream(dy);
+        grad(dx.data(), dw.data(), table.data(), kInfo.data(), point.data(),
+             point.data(), upstream.data(), 1, 1, 1, 1);
+      };
+      backward({1.});
+      const double grad_x = read_output(dx, 1)[0];
+      const double grad_weight = read_output(dw, 1)[0];
+      EXPECT_NEAR(value(x), x * end.tangent(x), kTolerance);
+      EXPECT_NEAR(grad_x, x * end.slope, kTolerance);
+      EXPECT_NEAR(grad_weight, end.tangent(x), kTolerance);
+      EXPECT_NEAR(central_diff(value, x), grad_x + grad_weight, 1e-5);
+      if (x != end.x) {
+        grad_grad(output.data(), table.data(), kInfo.data(), point.data(),
+                  point.data(), vx.data(), vw.data(), 1, 1, 1, 1);
+        check_second(read_output(output, 1), {0.1}, [&](const Values& dy) {
+          backward(dy);
+          return read_output(dx, 1)[0] * direction_x[0] +
+                 read_output(dw, 1)[0] * direction_weight[0];
+        });
+      }
+    }
   }
-  if (xx < upper) {
-    const int first_stride = static_cast<int>((lower - min) / stride1);
-    const int table_idx =
-        first_stride + static_cast<int>((xx - lower) / stride0);
-    return {table_idx, xx - ((table_idx - first_stride) * stride0 + lower),
-            0.0};
+}
+
+template <class Buffer, class Forward, class Grad, class GradGrad>
+void check_se_t_tebd(Forward forward, Grad grad, GradGrad grad_grad) {
+  const Values direction = {0.6};
+  const Buffer table(kTable), vx(direction);
+  Buffer output(1), dx(1);
+  auto value = [&](double x) {
+    const Buffer point(Values{x});
+    forward(output.data(), table.data(), kInfo.data(), point.data(), nullptr, 1,
+            1, 1, 1);
+    return read_output(output, 1)[0];
+  };
+  auto backward = [&](double x, const Values& dy) {
+    const Buffer point(Values{x}), upstream(dy);
+    grad(dx.data(), table.data(), kInfo.data(), point.data(), nullptr,
+         upstream.data(), 1, 1, 1, 1);
+    return read_output(dx, 1)[0];
+  };
+  auto slope = [&](double x) { return backward(x, {1.}); };
+  for (const auto& end : {kAngularLeft, kAngularRight}) {
+    const double x = end.x + (end.x < 0 ? -0.25 : 0.25);
+    SCOPED_TRACE(x);
+    check_linear(end, end.x, value, slope);
+    check_linear(end, x, value, slope);
+    const Buffer point(Values{x});
+    grad_grad(output.data(), table.data(), kInfo.data(), point.data(), nullptr,
+              vx.data(), 1, 1, 1, 1);
+    check_second(read_output(output, 1), {0.1}, [&](const Values& dy) {
+      return backward(x, dy) * direction[0];
+    });
   }
-  if (xx < max) {
-    const int first_stride = static_cast<int>((lower - min) / stride1) +
-                             static_cast<int>((upper - lower) / stride0);
-    const int table_idx =
-        first_stride + static_cast<int>((xx - upper) / stride1);
-    return {table_idx, xx - ((table_idx - first_stride) * stride1 + upper),
-            0.0};
+}
+
+TEST(TabulateExtrapolate, SeACpu) {
+  check_se_a<Values>(deepmd::tabulate_fusion_se_a_cpu<double>,
+                     deepmd::tabulate_fusion_se_a_grad_cpu<double>,
+                     deepmd::tabulate_fusion_se_a_grad_grad_cpu<double>);
+}
+
+TEST(TabulateExtrapolate, SeRCpu) {
+  check_se_r<Values>(deepmd::tabulate_fusion_se_r_cpu<double>,
+                     deepmd::tabulate_fusion_se_r_grad_cpu<double>,
+                     deepmd::tabulate_fusion_se_r_grad_grad_cpu<double>);
+}
+
+TEST(TabulateExtrapolate, SeTCpu) {
+  check_se_t<Values>(deepmd::tabulate_fusion_se_t_cpu<double>,
+                     deepmd::tabulate_fusion_se_t_grad_cpu<double>,
+                     deepmd::tabulate_fusion_se_t_grad_grad_cpu<double>);
+}
+
+TEST(TabulateExtrapolate, SeTTebdCpu) {
+  check_se_t_tebd<Values>(
+      deepmd::tabulate_fusion_se_t_tebd_cpu<double>,
+      deepmd::tabulate_fusion_se_t_tebd_grad_cpu<double>,
+      deepmd::tabulate_fusion_se_t_tebd_grad_grad_cpu<double>);
+}
+
+TEST(TabulateExtrapolate, SegmentBoundaryAndAdmissionCpu) {
+  // In float32, nextafter(lo, -end) and nextafter(hi, lo) round
+  // (x - origin) / stride up to the segment count. Each must stay in its own
+  // segment rather than jumping to the adjacent segment's knot origin.
+  const float fine = 0.3f, coarse = 0.6f, lo = -fine, hi = fine;
+  const float end = hi + coarse;
+  const std::vector<float> info = {lo, hi, end, fine, coarse, -1.0f};
+  const std::vector<float> table = {
+      10.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 20.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+      30.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0.0f, 40.0f, -3.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+  };
+  const float x_lo = std::nextafter(lo, -end);
+  const float x_hi = std::nextafter(hi, lo);
+  const float dy[2] = {1.0f, 1.0f};
+  const float angular_x[2] = {x_lo, x_hi};
+  float out[2] = {}, dx[2] = {};
+  deepmd::tabulate_fusion_se_t_tebd_cpu<float>(out, table.data(), info.data(),
+                                               angular_x, nullptr, 2, 1, 1, 1);
+  deepmd::tabulate_fusion_se_t_tebd_grad_cpu<float>(
+      dx, table.data(), info.data(), angular_x, nullptr, dy, 2, 1, 1, 1);
+  EXPECT_NEAR(out[0], 10.0f + 2.0f * (x_lo + end), 1e-5f);
+  EXPECT_NEAR(dx[0], 2.0f, 1e-5f);
+  EXPECT_NEAR(out[1], 30.0f + 4.0f * (x_hi - 0.0f), 1e-5f);
+  EXPECT_NEAR(dx[1], 4.0f, 1e-5f);
+
+  float radial_out = 0.0f, radial_dx = 0.0f;
+  deepmd::tabulate_fusion_se_r_cpu<float>(&radial_out, table.data(),
+                                          info.data(), &x_hi, 1, 1, 1);
+  deepmd::tabulate_fusion_se_r_grad_cpu<float>(&radial_dx, table.data(),
+                                               info.data(), &x_hi, dy, 1, 1, 1);
+  EXPECT_NEAR(radial_out, 20.0f - 1.0f * (x_hi - 0.0f), 1e-5f);
+  EXPECT_NEAR(radial_dx, -1.0f, 1e-5f);
+}
+
+template <class Radial, class Angular>
+void check_invalid_layouts(Radial radial, Angular angular) {
+  // Invalid layouts must be rejected before any coefficient or data access.
+  const std::vector<double> bad_infos[] = {
+      {0.0, 0.5, 2.0, 1.0, 1.0, -1.0},  // lower < upper with zero fine rows
+      {0.0, 1.0, 2.0, 0.0, 1.0, -1.0},  // non-positive fine stride
+      {2.0, 1.0, 2.0, 0.5, 1.0, -1.0},  // inverted bounds
+      {0.0, 1.0, 1.0, 2.0, 1.0, -1.0},  // fine-only with zero fine rows
+  };
+  for (const auto& bad : bad_infos) {
+    EXPECT_THROW(radial(nullptr, nullptr, bad.data(), nullptr, 0, 0, 1),
+                 deepmd::deepmd_exception);
   }
-
-  const int first_stride = static_cast<int>((lower - min) / stride1) +
-                           static_cast<int>((upper - lower) / stride0);
-  const double boundary_xx = std::nextafter(max, min);
-  const int table_idx =
-      first_stride + static_cast<int>((boundary_xx - upper) / stride1);
-  return {table_idx, max - ((table_idx - first_stride) * stride1 + upper),
-          xx - max};
+  const std::vector<double> bad_angular = {-0.5, 0.5, 1.0, 0.5, 1.0, -1.0};
+  EXPECT_THROW(angular(nullptr, nullptr, bad_angular.data(), nullptr, nullptr,
+                       0, 0, 0, 1),
+               deepmd::deepmd_exception);
+  const std::vector<double> wide_info = {0.0, 1e6, 2e6, 1.0, 1.0, -1.0};
+  EXPECT_THROW(radial(nullptr, nullptr, wide_info.data(), nullptr, 0, 0, 1000),
+               deepmd::deepmd_exception);
 }
 
-LocatedXx locate_se_t(const double xx) { return locate_se_t(xx, kTableInfo); }
-
-double expected_table_value(const LocatedXx& located) {
-  const double* coeff = &kTable[located.table_idx * 6];
-  return poly5(coeff, located.offset) +
-         poly5_grad(coeff, located.offset) * located.extrapolate_delta;
-}
-
-double expected_table_grad(const LocatedXx& located) {
-  return poly5_grad(&kTable[located.table_idx * 6], located.offset);
-}
-
-double se_a_value(const double xx) {
-  std::vector<double> out(4 * kLastLayerSize);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {1.0, 0.0, 0.0, 0.0};
-  deepmd::tabulate_fusion_se_a_cpu<double>(
-      out.data(), kTable.data(), kTableInfo.data(), em_x.data(), em.data(),
-      nullptr, 1, 1, kLastLayerSize);
-  return out[0];
-}
-
-double se_a_grad(const double xx) {
-  std::vector<double> dy_dem_x(1);
-  std::vector<double> dy_dem(4);
-  std::vector<double> dy_dtwo(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {1.0, 0.0, 0.0, 0.0};
-  const std::vector<double> dy = {1.0, 0.0, 0.0, 0.0};
-  deepmd::tabulate_fusion_se_a_grad_cpu<double>(
-      dy_dem_x.data(), dy_dem.data(), dy_dtwo.data(), kTable.data(),
-      kTableInfo.data(), em_x.data(), em.data(), nullptr, dy.data(), 1, 1,
-      kLastLayerSize);
-  return dy_dem_x[0];
-}
-
-double se_a_value_with_two_embed(const double xx) {
-  std::vector<double> out(4 * kLastLayerSize);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {1.0, 0.0, 0.0, 0.0};
-  const std::vector<double> two_embed = {kTwoEmbed};
-  deepmd::tabulate_fusion_se_a_cpu<double>(
-      out.data(), kTable.data(), kTableInfo.data(), em_x.data(), em.data(),
-      two_embed.data(), 1, 1, kLastLayerSize);
-  return out[0];
-}
-
-void se_a_grad_with_two_embed(const double xx,
-                              double& dy_dem_x,
-                              double& dy_dtwo) {
-  std::vector<double> dy_dem_x_vec(1);
-  std::vector<double> dy_dem(4);
-  std::vector<double> dy_dtwo_vec(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {1.0, 0.0, 0.0, 0.0};
-  const std::vector<double> two_embed = {kTwoEmbed};
-  const std::vector<double> dy = {1.0, 0.0, 0.0, 0.0};
-  deepmd::tabulate_fusion_se_a_grad_cpu<double>(
-      dy_dem_x_vec.data(), dy_dem.data(), dy_dtwo_vec.data(), kTable.data(),
-      kTableInfo.data(), em_x.data(), em.data(), two_embed.data(), dy.data(), 1,
-      1, kLastLayerSize);
-  dy_dem_x = dy_dem_x_vec[0];
-  dy_dtwo = dy_dtwo_vec[0];
-}
-
-double se_a_dem_x_grad_with_two_embed(const double xx) {
-  double dy_dem_x = 0.0;
-  double dy_dtwo = 0.0;
-  se_a_grad_with_two_embed(xx, dy_dem_x, dy_dtwo);
-  return dy_dem_x;
-}
-
-double se_r_value(const double xx, const std::vector<double>& table_info) {
-  std::vector<double> out(1);
-  const std::vector<double> em = {xx};
-  deepmd::tabulate_fusion_se_r_cpu(out.data(), kTable.data(), table_info.data(),
-                                   em.data(), 1, 1, kLastLayerSize);
-  return out[0];
-}
-
-double se_r_value(const double xx) { return se_r_value(xx, kTableInfo); }
-
-double se_r_grad(const double xx, const std::vector<double>& table_info) {
-  std::vector<double> dy_dem(1);
-  const std::vector<double> em = {xx};
-  const std::vector<double> dy = {1.0};
-  deepmd::tabulate_fusion_se_r_grad_cpu(dy_dem.data(), kTable.data(),
-                                        table_info.data(), em.data(), dy.data(),
-                                        1, 1, kLastLayerSize);
-  return dy_dem[0];
-}
-
-double se_r_grad(const double xx) { return se_r_grad(xx, kTableInfo); }
-
-double se_t_value(const double xx) {
-  std::vector<double> out(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {xx};
-  deepmd::tabulate_fusion_se_t_cpu(out.data(), kTable.data(), kTableInfo.data(),
-                                   em_x.data(), em.data(), 1, 1, 1,
-                                   kLastLayerSize);
-  return out[0];
-}
-
-void se_t_grad(const double xx, double& dy_dem_x, double& dy_dem) {
-  std::vector<double> dy_dem_x_vec(1);
-  std::vector<double> dy_dem_vec(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {xx};
-  const std::vector<double> dy = {1.0};
-  deepmd::tabulate_fusion_se_t_grad_cpu(
-      dy_dem_x_vec.data(), dy_dem_vec.data(), kTable.data(), kTableInfo.data(),
-      em_x.data(), em.data(), dy.data(), 1, 1, 1, kLastLayerSize);
-  dy_dem_x = dy_dem_x_vec[0];
-  dy_dem = dy_dem_vec[0];
-}
-
-double se_t_tebd_value(const double xx) {
-  std::vector<double> out(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {xx};
-  deepmd::tabulate_fusion_se_t_tebd_cpu(out.data(), kTable.data(),
-                                        kTableInfo.data(), em_x.data(),
-                                        em.data(), 1, 1, 1, kLastLayerSize);
-  return out[0];
-}
-
-double se_t_tebd_grad(const double xx) {
-  std::vector<double> dy_dem_x(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {xx};
-  const std::vector<double> dy = {1.0};
-  deepmd::tabulate_fusion_se_t_tebd_grad_cpu(
-      dy_dem_x.data(), kTable.data(), kTableInfo.data(), em_x.data(), em.data(),
-      dy.data(), 1, 1, 1, kLastLayerSize);
-  return dy_dem_x[0];
-}
-
-double dot_vector(const std::vector<double>& lhs,
-                  const std::vector<double>& rhs) {
-  double value = 0.0;
-  for (std::size_t ii = 0; ii < lhs.size(); ++ii) {
-    value += lhs[ii] * rhs[ii];
-  }
-  return value;
-}
-
-double se_a_grad_projection(const double xx, const std::vector<double>& dy) {
-  std::vector<double> dy_dem_x(1);
-  std::vector<double> dy_dem(4);
-  std::vector<double> dy_dtwo(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {1.0, -0.25, 0.5, -0.75};
-  const std::vector<double> dz_dy_dem_x = {0.6};
-  const std::vector<double> dz_dy_dem = {0.2, -0.3, 0.4, -0.5};
-  deepmd::tabulate_fusion_se_a_grad_cpu<double>(
-      dy_dem_x.data(), dy_dem.data(), dy_dtwo.data(), kTable.data(),
-      kTableInfo.data(), em_x.data(), em.data(), nullptr, dy.data(), 1, 1,
-      kLastLayerSize);
-  return dot_vector(dy_dem_x, dz_dy_dem_x) + dot_vector(dy_dem, dz_dy_dem);
-}
-
-std::vector<double> se_a_grad_grad_dy(const double xx) {
-  std::vector<double> dz_dy(4 * kLastLayerSize);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {1.0, -0.25, 0.5, -0.75};
-  const std::vector<double> dz_dy_dem_x = {0.6};
-  const std::vector<double> dz_dy_dem = {0.2, -0.3, 0.4, -0.5};
-  const std::vector<double> dz_dy_dtwo(1);
-  deepmd::tabulate_fusion_se_a_grad_grad_cpu<double>(
-      dz_dy.data(), kTable.data(), kTableInfo.data(), em_x.data(), em.data(),
-      nullptr, dz_dy_dem_x.data(), dz_dy_dem.data(), dz_dy_dtwo.data(), 1, 1,
-      kLastLayerSize);
-  return dz_dy;
-}
-
-double se_r_grad_projection(const double xx, const std::vector<double>& dy) {
-  std::vector<double> dy_dem(1);
-  const std::vector<double> em = {xx};
-  const std::vector<double> dz_dy_dem = {0.6};
-  deepmd::tabulate_fusion_se_r_grad_cpu(dy_dem.data(), kTable.data(),
-                                        kTableInfo.data(), em.data(), dy.data(),
-                                        1, 1, kLastLayerSize);
-  return dot_vector(dy_dem, dz_dy_dem);
-}
-
-std::vector<double> se_r_grad_grad_dy(const double xx) {
-  std::vector<double> dz_dy(1);
-  const std::vector<double> em = {xx};
-  const std::vector<double> dz_dy_dem = {0.6};
-  deepmd::tabulate_fusion_se_r_grad_grad_cpu(
-      dz_dy.data(), kTable.data(), kTableInfo.data(), em.data(),
-      dz_dy_dem.data(), 1, 1, kLastLayerSize);
-  return dz_dy;
-}
-
-double se_t_grad_projection(const double xx, const std::vector<double>& dy) {
-  std::vector<double> dy_dem_x(1);
-  std::vector<double> dy_dem(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {xx};
-  const std::vector<double> dz_dy_dem_x = {0.6};
-  const std::vector<double> dz_dy_dem = {-0.4};
-  deepmd::tabulate_fusion_se_t_grad_cpu(
-      dy_dem_x.data(), dy_dem.data(), kTable.data(), kTableInfo.data(),
-      em_x.data(), em.data(), dy.data(), 1, 1, 1, kLastLayerSize);
-  return dot_vector(dy_dem_x, dz_dy_dem_x) + dot_vector(dy_dem, dz_dy_dem);
-}
-
-std::vector<double> se_t_grad_grad_dy(const double xx) {
-  std::vector<double> dz_dy(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {xx};
-  const std::vector<double> dz_dy_dem_x = {0.6};
-  const std::vector<double> dz_dy_dem = {-0.4};
-  deepmd::tabulate_fusion_se_t_grad_grad_cpu(
-      dz_dy.data(), kTable.data(), kTableInfo.data(), em_x.data(), em.data(),
-      dz_dy_dem_x.data(), dz_dy_dem.data(), 1, 1, 1, kLastLayerSize);
-  return dz_dy;
-}
-
-double se_t_tebd_grad_projection(const double xx,
-                                 const std::vector<double>& dy) {
-  std::vector<double> dy_dem_x(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {xx};
-  const std::vector<double> dz_dy_dem_x = {0.6};
-  deepmd::tabulate_fusion_se_t_tebd_grad_cpu(
-      dy_dem_x.data(), kTable.data(), kTableInfo.data(), em_x.data(), em.data(),
-      dy.data(), 1, 1, 1, kLastLayerSize);
-  return dot_vector(dy_dem_x, dz_dy_dem_x);
-}
-
-std::vector<double> se_t_tebd_grad_grad_dy(const double xx) {
-  std::vector<double> dz_dy(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {xx};
-  const std::vector<double> dz_dy_dem_x = {0.6};
-  deepmd::tabulate_fusion_se_t_tebd_grad_grad_cpu(
-      dz_dy.data(), kTable.data(), kTableInfo.data(), em_x.data(), em.data(),
-      dz_dy_dem_x.data(), 1, 1, 1, kLastLayerSize);
-  return dz_dy;
+TEST(TabulateExtrapolate, InvalidLayoutsCpu) {
+  check_invalid_layouts(deepmd::tabulate_fusion_se_r_cpu<double>,
+                        deepmd::tabulate_fusion_se_t_cpu<double>);
 }
 
 #if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
-double se_a_value_gpu(const double xx) {
-  std::vector<double> out(4 * kLastLayerSize);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {1.0, 0.0, 0.0, 0.0};
-  double *out_dev = nullptr, *table_dev = nullptr, *em_x_dev = nullptr,
-         *em_dev = nullptr;
-  deepmd::malloc_device_memory_sync(out_dev, out);
-  deepmd::malloc_device_memory_sync(table_dev, kTable);
-  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::tabulate_fusion_se_a_gpu<double>(out_dev, table_dev,
-                                           kTableInfo.data(), em_x_dev, em_dev,
-                                           nullptr, 1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(out_dev, out);
-  deepmd::delete_device_memory(out_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_x_dev);
-  deepmd::delete_device_memory(em_dev);
-  return out[0];
+TEST(TabulateExtrapolate, InvalidLayoutsGpu) {
+  check_invalid_layouts(deepmd::tabulate_fusion_se_r_gpu<double>,
+                        deepmd::tabulate_fusion_se_t_gpu<double>);
 }
 
-double se_a_grad_gpu(const double xx) {
-  std::vector<double> dy_dem_x(1);
-  std::vector<double> dy_dem(4);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {1.0, 0.0, 0.0, 0.0};
-  const std::vector<double> dy = {1.0, 0.0, 0.0, 0.0};
-  double *dy_dem_x_dev = nullptr, *dy_dem_dev = nullptr, *table_dev = nullptr,
-         *em_x_dev = nullptr, *em_dev = nullptr, *dy_dev = nullptr;
-  deepmd::malloc_device_memory_sync(dy_dem_x_dev, dy_dem_x);
-  deepmd::malloc_device_memory_sync(dy_dem_dev, dy_dem);
-  deepmd::malloc_device_memory_sync(table_dev, kTable);
-  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::malloc_device_memory_sync(dy_dev, dy);
-  deepmd::tabulate_fusion_se_a_grad_gpu<double>(
-      dy_dem_x_dev, dy_dem_dev, nullptr, table_dev, kTableInfo.data(), em_x_dev,
-      em_dev, nullptr, dy_dev, 1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(dy_dem_x_dev, dy_dem_x);
-  deepmd::delete_device_memory(dy_dem_x_dev);
-  deepmd::delete_device_memory(dy_dem_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_x_dev);
-  deepmd::delete_device_memory(em_dev);
-  deepmd::delete_device_memory(dy_dev);
-  return dy_dem_x[0];
+TEST(TabulateExtrapolate, SeAGpu) {
+  check_se_a<DeviceValues>(deepmd::tabulate_fusion_se_a_gpu<double>,
+                           deepmd::tabulate_fusion_se_a_grad_gpu<double>,
+                           deepmd::tabulate_fusion_se_a_grad_grad_gpu<double>);
 }
 
-double se_r_value_gpu(const double xx) {
-  std::vector<double> out(1);
-  const std::vector<double> em = {xx};
-  double *out_dev = nullptr, *table_dev = nullptr, *em_dev = nullptr;
-  deepmd::malloc_device_memory_sync(out_dev, out);
-  deepmd::malloc_device_memory_sync(table_dev, kTable);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::tabulate_fusion_se_r_gpu<double>(
-      out_dev, table_dev, kTableInfo.data(), em_dev, 1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(out_dev, out);
-  deepmd::delete_device_memory(out_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_dev);
-  return out[0];
+TEST(TabulateExtrapolate, SeRGpu) {
+  check_se_r<DeviceValues>(deepmd::tabulate_fusion_se_r_gpu<double>,
+                           deepmd::tabulate_fusion_se_r_grad_gpu<double>,
+                           deepmd::tabulate_fusion_se_r_grad_grad_gpu<double>);
 }
 
-double se_r_grad_gpu(const double xx) {
-  std::vector<double> dy_dem(1);
-  const std::vector<double> em = {xx};
-  const std::vector<double> dy = {1.0};
-  double *dy_dem_dev = nullptr, *table_dev = nullptr, *em_dev = nullptr,
-         *dy_dev = nullptr;
-  deepmd::malloc_device_memory_sync(dy_dem_dev, dy_dem);
-  deepmd::malloc_device_memory_sync(table_dev, kTable);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::malloc_device_memory_sync(dy_dev, dy);
-  deepmd::tabulate_fusion_se_r_grad_gpu<double>(dy_dem_dev, table_dev,
-                                                kTableInfo.data(), em_dev,
-                                                dy_dev, 1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(dy_dem_dev, dy_dem);
-  deepmd::delete_device_memory(dy_dem_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_dev);
-  deepmd::delete_device_memory(dy_dev);
-  return dy_dem[0];
+TEST(TabulateExtrapolate, SeTGpu) {
+  check_se_t<DeviceValues>(deepmd::tabulate_fusion_se_t_gpu<double>,
+                           deepmd::tabulate_fusion_se_t_grad_gpu<double>,
+                           deepmd::tabulate_fusion_se_t_grad_grad_gpu<double>);
 }
 
-double se_t_value_gpu(const double xx) {
-  std::vector<double> out(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {xx};
-  double *out_dev = nullptr, *table_dev = nullptr, *em_x_dev = nullptr,
-         *em_dev = nullptr;
-  deepmd::malloc_device_memory_sync(out_dev, out);
-  deepmd::malloc_device_memory_sync(table_dev, kTable);
-  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::tabulate_fusion_se_t_gpu<double>(out_dev, table_dev,
-                                           kTableInfo.data(), em_x_dev, em_dev,
-                                           1, 1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(out_dev, out);
-  deepmd::delete_device_memory(out_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_x_dev);
-  deepmd::delete_device_memory(em_dev);
-  return out[0];
-}
-
-void se_t_grad_gpu(const double xx, double& dy_dem_x, double& dy_dem) {
-  std::vector<double> dy_dem_x_vec(1);
-  std::vector<double> dy_dem_vec(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {xx};
-  const std::vector<double> dy = {1.0};
-  double *dy_dem_x_dev = nullptr, *dy_dem_dev = nullptr, *table_dev = nullptr,
-         *em_x_dev = nullptr, *em_dev = nullptr, *dy_dev = nullptr;
-  deepmd::malloc_device_memory_sync(dy_dem_x_dev, dy_dem_x_vec);
-  deepmd::malloc_device_memory_sync(dy_dem_dev, dy_dem_vec);
-  deepmd::malloc_device_memory_sync(table_dev, kTable);
-  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::malloc_device_memory_sync(dy_dev, dy);
-  deepmd::tabulate_fusion_se_t_grad_gpu<double>(
-      dy_dem_x_dev, dy_dem_dev, table_dev, kTableInfo.data(), em_x_dev, em_dev,
-      dy_dev, 1, 1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(dy_dem_x_dev, dy_dem_x_vec);
-  deepmd::memcpy_device_to_host(dy_dem_dev, dy_dem_vec);
-  deepmd::delete_device_memory(dy_dem_x_dev);
-  deepmd::delete_device_memory(dy_dem_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_x_dev);
-  deepmd::delete_device_memory(em_dev);
-  deepmd::delete_device_memory(dy_dev);
-  dy_dem_x = dy_dem_x_vec[0];
-  dy_dem = dy_dem_vec[0];
-}
-
-double se_t_tebd_value_gpu(const double xx) {
-  std::vector<double> out(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {xx};
-  double *out_dev = nullptr, *table_dev = nullptr, *em_x_dev = nullptr,
-         *em_dev = nullptr;
-  deepmd::malloc_device_memory_sync(out_dev, out);
-  deepmd::malloc_device_memory_sync(table_dev, kTable);
-  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::tabulate_fusion_se_t_tebd_gpu<double>(
-      out_dev, table_dev, kTableInfo.data(), em_x_dev, em_dev, 1, 1, 1,
-      kLastLayerSize);
-  deepmd::memcpy_device_to_host(out_dev, out);
-  deepmd::delete_device_memory(out_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_x_dev);
-  deepmd::delete_device_memory(em_dev);
-  return out[0];
-}
-
-double se_t_tebd_grad_gpu(const double xx) {
-  std::vector<double> dy_dem_x(1);
-  const std::vector<double> em_x = {xx};
-  const std::vector<double> em = {xx};
-  const std::vector<double> dy = {1.0};
-  double *dy_dem_x_dev = nullptr, *table_dev = nullptr, *em_x_dev = nullptr,
-         *em_dev = nullptr, *dy_dev = nullptr;
-  deepmd::malloc_device_memory_sync(dy_dem_x_dev, dy_dem_x);
-  deepmd::malloc_device_memory_sync(table_dev, kTable);
-  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::malloc_device_memory_sync(dy_dev, dy);
-  deepmd::tabulate_fusion_se_t_tebd_grad_gpu<double>(
-      dy_dem_x_dev, table_dev, kTableInfo.data(), em_x_dev, em_dev, dy_dev, 1,
-      1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(dy_dem_x_dev, dy_dem_x);
-  deepmd::delete_device_memory(dy_dem_x_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_x_dev);
-  deepmd::delete_device_memory(em_dev);
-  deepmd::delete_device_memory(dy_dev);
-  return dy_dem_x[0];
-}
-
-double se_a_grad_projection_gpu(const double xx,
-                                const std::vector<double>& dy) {
-  std::vector<double> dy_dem_x(1);
-  std::vector<double> dy_dem(4);
-  std::vector<double> table = kTable;
-  std::vector<double> em_x = {xx};
-  std::vector<double> em = {1.0, -0.25, 0.5, -0.75};
-  std::vector<double> dy_host = dy;
-  const std::vector<double> dz_dy_dem_x = {0.6};
-  const std::vector<double> dz_dy_dem = {0.2, -0.3, 0.4, -0.5};
-  double *dy_dem_x_dev = nullptr, *dy_dem_dev = nullptr, *table_dev = nullptr,
-         *em_x_dev = nullptr, *em_dev = nullptr, *dy_dev = nullptr;
-  deepmd::malloc_device_memory_sync(dy_dem_x_dev, dy_dem_x);
-  deepmd::malloc_device_memory_sync(dy_dem_dev, dy_dem);
-  deepmd::malloc_device_memory_sync(table_dev, table);
-  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::malloc_device_memory_sync(dy_dev, dy_host);
-  deepmd::tabulate_fusion_se_a_grad_gpu<double>(
-      dy_dem_x_dev, dy_dem_dev, nullptr, table_dev, kTableInfo.data(), em_x_dev,
-      em_dev, nullptr, dy_dev, 1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(dy_dem_x_dev, dy_dem_x);
-  deepmd::memcpy_device_to_host(dy_dem_dev, dy_dem);
-  deepmd::delete_device_memory(dy_dem_x_dev);
-  deepmd::delete_device_memory(dy_dem_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_x_dev);
-  deepmd::delete_device_memory(em_dev);
-  deepmd::delete_device_memory(dy_dev);
-  return dot_vector(dy_dem_x, dz_dy_dem_x) + dot_vector(dy_dem, dz_dy_dem);
-}
-
-std::vector<double> se_a_grad_grad_dy_gpu(const double xx) {
-  std::vector<double> dz_dy(4 * kLastLayerSize);
-  std::vector<double> table = kTable;
-  std::vector<double> em_x = {xx};
-  std::vector<double> em = {1.0, -0.25, 0.5, -0.75};
-  std::vector<double> dz_dy_dem_x = {0.6};
-  std::vector<double> dz_dy_dem = {0.2, -0.3, 0.4, -0.5};
-  double *dz_dy_dev = nullptr, *table_dev = nullptr, *em_x_dev = nullptr,
-         *em_dev = nullptr, *dz_dy_dem_x_dev = nullptr,
-         *dz_dy_dem_dev = nullptr;
-  deepmd::malloc_device_memory_sync(dz_dy_dev, dz_dy);
-  deepmd::malloc_device_memory_sync(table_dev, table);
-  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::malloc_device_memory_sync(dz_dy_dem_x_dev, dz_dy_dem_x);
-  deepmd::malloc_device_memory_sync(dz_dy_dem_dev, dz_dy_dem);
-  deepmd::tabulate_fusion_se_a_grad_grad_gpu<double>(
-      dz_dy_dev, table_dev, kTableInfo.data(), em_x_dev, em_dev, nullptr,
-      dz_dy_dem_x_dev, dz_dy_dem_dev, nullptr, 1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(dz_dy_dev, dz_dy);
-  deepmd::delete_device_memory(dz_dy_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_x_dev);
-  deepmd::delete_device_memory(em_dev);
-  deepmd::delete_device_memory(dz_dy_dem_x_dev);
-  deepmd::delete_device_memory(dz_dy_dem_dev);
-  return dz_dy;
-}
-
-double se_r_grad_projection_gpu(const double xx,
-                                const std::vector<double>& dy) {
-  std::vector<double> dy_dem(1);
-  std::vector<double> table = kTable;
-  std::vector<double> em = {xx};
-  std::vector<double> dy_host = dy;
-  const std::vector<double> dz_dy_dem = {0.6};
-  double *dy_dem_dev = nullptr, *table_dev = nullptr, *em_dev = nullptr,
-         *dy_dev = nullptr;
-  deepmd::malloc_device_memory_sync(dy_dem_dev, dy_dem);
-  deepmd::malloc_device_memory_sync(table_dev, table);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::malloc_device_memory_sync(dy_dev, dy_host);
-  deepmd::tabulate_fusion_se_r_grad_gpu<double>(dy_dem_dev, table_dev,
-                                                kTableInfo.data(), em_dev,
-                                                dy_dev, 1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(dy_dem_dev, dy_dem);
-  deepmd::delete_device_memory(dy_dem_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_dev);
-  deepmd::delete_device_memory(dy_dev);
-  return dot_vector(dy_dem, dz_dy_dem);
-}
-
-std::vector<double> se_r_grad_grad_dy_gpu(const double xx) {
-  std::vector<double> dz_dy(1);
-  std::vector<double> table = kTable;
-  std::vector<double> em = {xx};
-  std::vector<double> dz_dy_dem = {0.6};
-  double *dz_dy_dev = nullptr, *table_dev = nullptr, *em_dev = nullptr,
-         *dz_dy_dem_dev = nullptr;
-  deepmd::malloc_device_memory_sync(dz_dy_dev, dz_dy);
-  deepmd::malloc_device_memory_sync(table_dev, table);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::malloc_device_memory_sync(dz_dy_dem_dev, dz_dy_dem);
-  deepmd::tabulate_fusion_se_r_grad_grad_gpu<double>(
-      dz_dy_dev, table_dev, kTableInfo.data(), em_dev, dz_dy_dem_dev, 1, 1,
-      kLastLayerSize);
-  deepmd::memcpy_device_to_host(dz_dy_dev, dz_dy);
-  deepmd::delete_device_memory(dz_dy_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_dev);
-  deepmd::delete_device_memory(dz_dy_dem_dev);
-  return dz_dy;
-}
-
-double se_t_grad_projection_gpu(const double xx,
-                                const std::vector<double>& dy) {
-  std::vector<double> dy_dem_x(1);
-  std::vector<double> dy_dem(1);
-  std::vector<double> table = kTable;
-  std::vector<double> em_x = {xx};
-  std::vector<double> em = {xx};
-  std::vector<double> dy_host = dy;
-  const std::vector<double> dz_dy_dem_x = {0.6};
-  const std::vector<double> dz_dy_dem = {-0.4};
-  double *dy_dem_x_dev = nullptr, *dy_dem_dev = nullptr, *table_dev = nullptr,
-         *em_x_dev = nullptr, *em_dev = nullptr, *dy_dev = nullptr;
-  deepmd::malloc_device_memory_sync(dy_dem_x_dev, dy_dem_x);
-  deepmd::malloc_device_memory_sync(dy_dem_dev, dy_dem);
-  deepmd::malloc_device_memory_sync(table_dev, table);
-  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::malloc_device_memory_sync(dy_dev, dy_host);
-  deepmd::tabulate_fusion_se_t_grad_gpu<double>(
-      dy_dem_x_dev, dy_dem_dev, table_dev, kTableInfo.data(), em_x_dev, em_dev,
-      dy_dev, 1, 1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(dy_dem_x_dev, dy_dem_x);
-  deepmd::memcpy_device_to_host(dy_dem_dev, dy_dem);
-  deepmd::delete_device_memory(dy_dem_x_dev);
-  deepmd::delete_device_memory(dy_dem_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_x_dev);
-  deepmd::delete_device_memory(em_dev);
-  deepmd::delete_device_memory(dy_dev);
-  return dot_vector(dy_dem_x, dz_dy_dem_x) + dot_vector(dy_dem, dz_dy_dem);
-}
-
-std::vector<double> se_t_grad_grad_dy_gpu(const double xx) {
-  std::vector<double> dz_dy(1);
-  std::vector<double> table = kTable;
-  std::vector<double> em_x = {xx};
-  std::vector<double> em = {xx};
-  std::vector<double> dz_dy_dem_x = {0.6};
-  std::vector<double> dz_dy_dem = {-0.4};
-  double *dz_dy_dev = nullptr, *table_dev = nullptr, *em_x_dev = nullptr,
-         *em_dev = nullptr, *dz_dy_dem_x_dev = nullptr,
-         *dz_dy_dem_dev = nullptr;
-  deepmd::malloc_device_memory_sync(dz_dy_dev, dz_dy);
-  deepmd::malloc_device_memory_sync(table_dev, table);
-  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::malloc_device_memory_sync(dz_dy_dem_x_dev, dz_dy_dem_x);
-  deepmd::malloc_device_memory_sync(dz_dy_dem_dev, dz_dy_dem);
-  deepmd::tabulate_fusion_se_t_grad_grad_gpu<double>(
-      dz_dy_dev, table_dev, kTableInfo.data(), em_x_dev, em_dev,
-      dz_dy_dem_x_dev, dz_dy_dem_dev, 1, 1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(dz_dy_dev, dz_dy);
-  deepmd::delete_device_memory(dz_dy_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_x_dev);
-  deepmd::delete_device_memory(em_dev);
-  deepmd::delete_device_memory(dz_dy_dem_x_dev);
-  deepmd::delete_device_memory(dz_dy_dem_dev);
-  return dz_dy;
-}
-
-double se_t_tebd_grad_projection_gpu(const double xx,
-                                     const std::vector<double>& dy) {
-  std::vector<double> dy_dem_x(1);
-  std::vector<double> table = kTable;
-  std::vector<double> em_x = {xx};
-  std::vector<double> em = {xx};
-  std::vector<double> dy_host = dy;
-  const std::vector<double> dz_dy_dem_x = {0.6};
-  double *dy_dem_x_dev = nullptr, *table_dev = nullptr, *em_x_dev = nullptr,
-         *em_dev = nullptr, *dy_dev = nullptr;
-  deepmd::malloc_device_memory_sync(dy_dem_x_dev, dy_dem_x);
-  deepmd::malloc_device_memory_sync(table_dev, table);
-  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::malloc_device_memory_sync(dy_dev, dy_host);
-  deepmd::tabulate_fusion_se_t_tebd_grad_gpu<double>(
-      dy_dem_x_dev, table_dev, kTableInfo.data(), em_x_dev, em_dev, dy_dev, 1,
-      1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(dy_dem_x_dev, dy_dem_x);
-  deepmd::delete_device_memory(dy_dem_x_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_x_dev);
-  deepmd::delete_device_memory(em_dev);
-  deepmd::delete_device_memory(dy_dev);
-  return dot_vector(dy_dem_x, dz_dy_dem_x);
-}
-
-std::vector<double> se_t_tebd_grad_grad_dy_gpu(const double xx) {
-  std::vector<double> dz_dy(1);
-  std::vector<double> table = kTable;
-  std::vector<double> em_x = {xx};
-  std::vector<double> em = {xx};
-  std::vector<double> dz_dy_dem_x = {0.6};
-  double *dz_dy_dev = nullptr, *table_dev = nullptr, *em_x_dev = nullptr,
-         *em_dev = nullptr, *dz_dy_dem_x_dev = nullptr;
-  deepmd::malloc_device_memory_sync(dz_dy_dev, dz_dy);
-  deepmd::malloc_device_memory_sync(table_dev, table);
-  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
-  deepmd::malloc_device_memory_sync(em_dev, em);
-  deepmd::malloc_device_memory_sync(dz_dy_dem_x_dev, dz_dy_dem_x);
-  deepmd::tabulate_fusion_se_t_tebd_grad_grad_gpu<double>(
-      dz_dy_dev, table_dev, kTableInfo.data(), em_x_dev, em_dev,
-      dz_dy_dem_x_dev, 1, 1, 1, kLastLayerSize);
-  deepmd::memcpy_device_to_host(dz_dy_dev, dz_dy);
-  deepmd::delete_device_memory(dz_dy_dev);
-  deepmd::delete_device_memory(table_dev);
-  deepmd::delete_device_memory(em_x_dev);
-  deepmd::delete_device_memory(em_dev);
-  deepmd::delete_device_memory(dz_dy_dem_x_dev);
-  return dz_dy;
+TEST(TabulateExtrapolate, SeTTebdGpu) {
+  check_se_t_tebd<DeviceValues>(
+      deepmd::tabulate_fusion_se_t_tebd_gpu<double>,
+      deepmd::tabulate_fusion_se_t_tebd_grad_gpu<double>,
+      deepmd::tabulate_fusion_se_t_tebd_grad_grad_gpu<double>);
 }
 #endif
-
-double central_diff(double (*fn)(double), const double xx) {
-  return (fn(xx + kFiniteDiffStep) - fn(xx - kFiniteDiffStep)) /
-         (2.0 * kFiniteDiffStep);
-}
-
-double grad_central_diff(double (*fn)(double), const double xx) {
-  return (fn(xx + kFiniteDiffStep) - fn(xx - kFiniteDiffStep)) /
-         (2.0 * kFiniteDiffStep);
-}
-
-void expect_linear_tail(double (*value_fn)(double),
-                        double (*grad_fn)(double),
-                        const double xx,
-                        const LocatedXx& located) {
-  EXPECT_NEAR(value_fn(xx), expected_table_value(located), kTolerance);
-  EXPECT_NEAR(grad_fn(xx), expected_table_grad(located), kTolerance);
-  EXPECT_NEAR(central_diff(value_fn, xx), grad_fn(xx), 1e-8);
-  EXPECT_NEAR(grad_central_diff(grad_fn, xx), 0.0, 1e-10);
-}
-
-void expect_boundary(double (*value_fn)(double),
-                     double (*grad_fn)(double),
-                     const double xx,
-                     const LocatedXx& located) {
-  EXPECT_NEAR(value_fn(xx), expected_table_value(located), kTolerance);
-  EXPECT_NEAR(grad_fn(xx), expected_table_grad(located), kTolerance);
-}
-
-void expect_se_t_lookup_tail(double (*value_fn)(double),
-                             void (*grad_fn)(double, double&, double&),
-                             const double xx) {
-  const LocatedXx located = locate_se_t(xx);
-  const double expected_value = expected_table_value(located);
-  const double expected_grad = expected_table_grad(located);
-  double dy_dem_x = 0.0;
-  double dy_dem = 0.0;
-  grad_fn(xx, dy_dem_x, dy_dem);
-  EXPECT_NEAR(value_fn(xx), xx * expected_value, kTolerance);
-  EXPECT_NEAR(dy_dem_x, xx * expected_grad, kTolerance);
-  EXPECT_NEAR(dy_dem, expected_value, kTolerance);
-  EXPECT_NEAR(central_diff(value_fn, xx), dy_dem_x + dy_dem, 1e-5);
-}
-
-using GradGradFn = std::vector<double> (*)(double);
-using ProjectionFn = double (*)(double, const std::vector<double>&);
-
-void expect_grad_grad_matches_dy_finite_diff(GradGradFn grad_grad_fn,
-                                             ProjectionFn projection_fn,
-                                             const double xx,
-                                             std::vector<double> dy) {
-  const std::vector<double> actual = grad_grad_fn(xx);
-  ASSERT_EQ(actual.size(), dy.size());
-  for (std::size_t ii = 0; ii < dy.size(); ++ii) {
-    std::vector<double> dy_plus = dy;
-    std::vector<double> dy_minus = dy;
-    dy_plus[ii] += kFiniteDiffStep;
-    dy_minus[ii] -= kFiniteDiffStep;
-    const double reference =
-        (projection_fn(xx, dy_plus) - projection_fn(xx, dy_minus)) /
-        (2.0 * kFiniteDiffStep);
-    EXPECT_NEAR(actual[ii], reference, 1e-8);
-  }
-}
 
 }  // namespace
-
-TEST(TabulateExtrapolate, SeAUsesC1LinearTails) {
-  expect_linear_tail(se_a_value, se_a_grad, kLower - 0.25,
-                     locate_se_a_or_r(kLower - 0.25));
-  expect_boundary(se_a_value, se_a_grad, kMax, locate_se_a_or_r(kMax));
-  expect_linear_tail(se_a_value, se_a_grad, kMax + 0.25,
-                     locate_se_a_or_r(kMax + 0.25));
-}
-
-TEST(TabulateExtrapolate, SeAWithTwoEmbedUsesC1LinearTail) {
-  const double xx = kMax + 0.25;
-  const LocatedXx located = locate_se_a_or_r(xx);
-  double dy_dem_x = 0.0;
-  double dy_dtwo = 0.0;
-  se_a_grad_with_two_embed(xx, dy_dem_x, dy_dtwo);
-  EXPECT_NEAR(se_a_value_with_two_embed(xx),
-              (1.0 + kTwoEmbed) * expected_table_value(located), kTolerance);
-  EXPECT_NEAR(dy_dem_x, (1.0 + kTwoEmbed) * expected_table_grad(located),
-              kTolerance);
-  EXPECT_NEAR(dy_dtwo, expected_table_value(located), kTolerance);
-  EXPECT_NEAR(central_diff(se_a_value_with_two_embed, xx), dy_dem_x, 1e-8);
-  EXPECT_NEAR(grad_central_diff(se_a_dem_x_grad_with_two_embed, xx), 0.0,
-              1e-10);
-}
-
-TEST(TabulateExtrapolate, SeRUsesC1LinearTails) {
-  expect_linear_tail(se_r_value, se_r_grad, kLower - 0.25,
-                     locate_se_a_or_r(kLower - 0.25));
-  expect_boundary(se_r_value, se_r_grad, kMax, locate_se_a_or_r(kMax));
-  expect_linear_tail(se_r_value, se_r_grad, kMax + 0.25,
-                     locate_se_a_or_r(kMax + 0.25));
-}
-
-TEST(TabulateExtrapolate, SeROffGridMaxUsesBoundarySegment) {
-  const double max = kOffGridTableInfo[2];
-  for (const double xx : {max, max + 0.25}) {
-    const LocatedXx located = locate_se_a_or_r(xx, kOffGridTableInfo);
-    EXPECT_NEAR(se_r_value(xx, kOffGridTableInfo),
-                expected_table_value(located), kTolerance);
-    EXPECT_NEAR(se_r_grad(xx, kOffGridTableInfo), expected_table_grad(located),
-                kTolerance);
-  }
-}
-
-TEST(TabulateExtrapolate, GradGradKernelsMatchDyFiniteDifferenceInTails) {
-  for (const double xx : {kLower - 0.25, kMax + 0.25}) {
-    expect_grad_grad_matches_dy_finite_diff(
-        se_a_grad_grad_dy, se_a_grad_projection, xx, {0.1, -0.2, 0.3, -0.4});
-    expect_grad_grad_matches_dy_finite_diff(se_r_grad_grad_dy,
-                                            se_r_grad_projection, xx, {0.1});
-  }
-  for (const double xx : {kMin - 0.25, kMax + 0.25}) {
-    expect_grad_grad_matches_dy_finite_diff(se_t_grad_grad_dy,
-                                            se_t_grad_projection, xx, {0.1});
-    expect_grad_grad_matches_dy_finite_diff(
-        se_t_tebd_grad_grad_dy, se_t_tebd_grad_projection, xx, {0.1});
-  }
-}
-
-TEST(TabulateExtrapolate, SeTUsesLinearLookupTails) {
-  for (const double xx : {kMin - 0.25, kMin, kMax, kMax + 0.25}) {
-    expect_se_t_lookup_tail(se_t_value, se_t_grad, xx);
-  }
-}
-
-TEST(TabulateExtrapolate, SeTTebdUsesC1LinearTails) {
-  expect_linear_tail(se_t_tebd_value, se_t_tebd_grad, kMin - 0.25,
-                     locate_se_t(kMin - 0.25));
-  expect_boundary(se_t_tebd_value, se_t_tebd_grad, kMax, locate_se_t(kMax));
-  expect_linear_tail(se_t_tebd_value, se_t_tebd_grad, kMax + 0.25,
-                     locate_se_t(kMax + 0.25));
-}
-
-#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
-TEST(TabulateExtrapolate, SeAGpuUsesC1LinearTails) {
-  expect_linear_tail(se_a_value_gpu, se_a_grad_gpu, kLower - 0.25,
-                     locate_se_a_or_r(kLower - 0.25));
-  expect_boundary(se_a_value_gpu, se_a_grad_gpu, kMax, locate_se_a_or_r(kMax));
-  expect_linear_tail(se_a_value_gpu, se_a_grad_gpu, kMax + 0.25,
-                     locate_se_a_or_r(kMax + 0.25));
-}
-
-TEST(TabulateExtrapolate, SeRGpuUsesC1LinearTails) {
-  expect_linear_tail(se_r_value_gpu, se_r_grad_gpu, kLower - 0.25,
-                     locate_se_a_or_r(kLower - 0.25));
-  expect_boundary(se_r_value_gpu, se_r_grad_gpu, kMax, locate_se_a_or_r(kMax));
-  expect_linear_tail(se_r_value_gpu, se_r_grad_gpu, kMax + 0.25,
-                     locate_se_a_or_r(kMax + 0.25));
-}
-
-TEST(TabulateExtrapolate, SeTGpuUsesLinearLookupTails) {
-  for (const double xx : {kMin - 0.25, kMin, kMax, kMax + 0.25}) {
-    expect_se_t_lookup_tail(se_t_value_gpu, se_t_grad_gpu, xx);
-  }
-}
-
-TEST(TabulateExtrapolate, SeTTebdGpuUsesC1LinearTails) {
-  expect_linear_tail(se_t_tebd_value_gpu, se_t_tebd_grad_gpu, kMin - 0.25,
-                     locate_se_t(kMin - 0.25));
-  expect_boundary(se_t_tebd_value_gpu, se_t_tebd_grad_gpu, kMax,
-                  locate_se_t(kMax));
-  expect_linear_tail(se_t_tebd_value_gpu, se_t_tebd_grad_gpu, kMax + 0.25,
-                     locate_se_t(kMax + 0.25));
-}
-
-TEST(TabulateExtrapolate, GpuGradGradKernelsMatchDyFiniteDifferenceInTails) {
-  for (const double xx : {kLower - 0.25, kMax + 0.25}) {
-    expect_grad_grad_matches_dy_finite_diff(se_a_grad_grad_dy_gpu,
-                                            se_a_grad_projection_gpu, xx,
-                                            {0.1, -0.2, 0.3, -0.4});
-    expect_grad_grad_matches_dy_finite_diff(
-        se_r_grad_grad_dy_gpu, se_r_grad_projection_gpu, xx, {0.1});
-  }
-  for (const double xx : {kMin - 0.25, kMax + 0.25}) {
-    expect_grad_grad_matches_dy_finite_diff(
-        se_t_grad_grad_dy_gpu, se_t_grad_projection_gpu, xx, {0.1});
-    expect_grad_grad_matches_dy_finite_diff(
-        se_t_tebd_grad_grad_dy_gpu, se_t_tebd_grad_projection_gpu, xx, {0.1});
-  }
-}
-#endif

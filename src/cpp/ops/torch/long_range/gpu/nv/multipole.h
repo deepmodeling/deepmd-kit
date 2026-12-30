@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <cuda_runtime_api.h>
+
 #include <memory>
 #include <optional>
 #include <utility>
 
-#include "long_range/gpu/nv/readout/readout.h"
+#include "local_node_extent.h"
+#include "response.h"
 
 namespace deepmd::long_range {
 
@@ -16,7 +19,7 @@ struct MultipoleSystem {
   at::Tensor coord, mask, offsets, box, coefficient, communicator;
   at::Tensor partner_coord, partner_mask;
   std::int64_t rows, owners, partners, first, frames;
-  int kernel, order, domains, rank;
+  int kernel, gaussians, order, domains, rank;
   double spacing;
   cudaStream_t stream;
   LocalNodeExtent::Tally tally;
@@ -64,9 +67,9 @@ class MultipoleOperator {
   at::Tensor apply(const at::Tensor& source, Saved* save = nullptr);
 
   // Return the atomic contributions to X^T A X / 2 or L^T A X. A force
-  // request also returns A X as derivative and the explicit geometry
-  // derivatives at fixed Cartesian moments. The saved overload reuses
-  // the left field of a preceding apply(L, &saved).
+  // request also returns A X and the explicit geometry derivatives at
+  // fixed Cartesian moments. For L^T A X, the returned field differentiates
+  // with respect to L. The saved overload reuses apply(L, &saved).
   FieldResponse evaluate(const at::Tensor& source, const at::Tensor& left = {});
   FieldResponse evaluate(const at::Tensor& source, const Saved& left);
 
@@ -84,6 +87,8 @@ class MultipoleOperator {
                      FieldResponse& output) = 0;
 };
 
+// Keep coordinates, cells and kernel coefficients unchanged until the
+// last evaluation on the preparing stream completes.
 std::unique_ptr<MultipoleOperator> prepare_multipole(
     const at::Tensor& coord,
     const at::Tensor& node_mask,

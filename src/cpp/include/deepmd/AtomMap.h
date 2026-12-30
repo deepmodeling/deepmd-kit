@@ -4,6 +4,13 @@
 #include <vector>
 
 namespace deepmd {
+/**
+ * @brief Stable grouping of the supplied atom range by type.
+ *
+ * forward groups the atoms and backward restores their original order.
+ * Both operations copy stride components per atom. For multiple frames,
+ * pass the full frame width nall in atoms, including any unpermuted suffix.
+ */
 class AtomMap {
  public:
   AtomMap();
@@ -22,7 +29,9 @@ class AtomMap {
                 const int nframes = 1,
                 const int nall = 0) const;
   const std::vector<int>& get_type() const { return atype; }
+  /// Map original indices to sorted indices.
   const std::vector<int>& get_fwd_map() const { return fwd_idx_map; }
+  /// Map sorted indices to original indices.
   const std::vector<int>& get_bkw_map() const { return idx_map; }
 
  private:

@@ -58,7 +58,8 @@ class LmdbDataSystem:
     lmdb_path
         Path to the LMDB directory.
     type_map
-        Model element names. Without a map, the LMDB atom counts define the type count.
+        Model element names. Without a model map, use the stored element
+        names or, when absent, the number of per-type atom counts.
     batch_size
         Batch size spec; ``int``, ``"auto"``, ``"auto:N"``, ``"max:N"``,
         ``"filter:N"``, or ``"mix:N"`` for mixed-nloc batching.
@@ -92,12 +93,15 @@ class LmdbDataSystem:
         self._reader = LmdbDataReader(lmdb_path, type_map, batch_size)
 
         block_targets = None
-        if auto_prob_style is not None and self._reader.frame_system_ids is not None:
+        if auto_prob_style is not None:
             block_targets = compute_block_targets(
                 auto_prob_style,
                 self._reader.nsystems,
                 self._reader.system_nframes,
             )
+            if self._reader.frame_system_ids is None:
+                # Without a system table the cursor identifies one unweighted source.
+                block_targets = None
 
         if world_size > 1:
             self._sampler: LmdbBatchSampler | DistributedLmdbBatchSampler = (
@@ -138,6 +142,12 @@ class LmdbDataSystem:
         ragged : bool
             Whether to concatenate frames instead of padding them.
         """
+        if (
+            self._reader.mixed_nloc
+            and self._reader.ragged_batches != ragged
+            and self._batch_iterator.layout_bound
+        ):
+            raise RuntimeError("Choose the LMDB batch layout before the first draw.")
         self._reader.use_ragged_batches(ragged)
 
     def get_batch(self) -> dict[str, Any]:
@@ -171,19 +181,24 @@ class LmdbDataSystem:
 
     @property
     def uniform_nominal_mass(self) -> float:
-        """Return the pending pass's mean systems-per-frame selection weight."""
+        """Return the nominal selection weight for the pending pass."""
         return self._batch_iterator.uniform_nominal_mass
 
     def get_epoch_batch_counts(self, world_size: int) -> np.ndarray:
         """Return the actual local workload after distributed batch padding."""
         return np.asarray([len(self._sampler)], dtype=np.float64)
 
+    @property
+    def pair_filter_enabled(self) -> bool:
+        """Whether this source computes pair margins for training."""
+        return self._reader.decode_config.pair_margin is not None
+
     def get_type_map(self) -> list[str]:
-        return self.type_map
+        return self._reader.get_type_map()
 
     @property
     def system_dirs(self) -> list[str]:
-        return [self._reader.lmdb_path]
+        return self._reader.system_dirs
 
     @cached_property
     def _stat_groups(self) -> list[tuple[int, np.ndarray]]:
@@ -201,6 +216,10 @@ class LmdbDataSystem:
                 for nloc, rows in _group_positions_by_value(counts).items():
                     groups.append((nloc, indices[rows]))
         return groups
+
+    def has_eligible_frame(self) -> bool:
+        """Check all retained frames independently of the training cursor."""
+        return self._reader.has_eligible_frame()
 
     def get_stat_nsystems(self) -> int:
         """Return the number of rectangular statistical populations."""
@@ -222,13 +241,14 @@ class LmdbDataSystem:
     def add_data_requirements(
         self, data_requirement: list[DataRequirementItem]
     ) -> None:
-        self._reader.add_data_requirement(data_requirement, select_fields=True)
+        self._reader.add_data_requirements(data_requirement, select_fields=True)
 
     def set_frame_transform(
         self,
         transform: Callable[[dict[str, Any], int], dict[str, Any]] | None,
     ) -> None:
         """Install a per-frame transform on the underlying reader."""
+        self._batch_iterator.discard_prefetch()
         self._reader.set_frame_transform(transform)
 
     def close(self) -> None:
@@ -248,13 +268,15 @@ class LmdbDataSystem:
         """Return one logical LMDB training dataset."""
         return 1
 
-    def get_batch_pass_length(self) -> int:
-        """Return the local pass length belonging to the last returned batch."""
+    def get_batch_pass_length(self, *, planned: bool = False) -> int:
+        """Return the local length of the last draw's pass or the next planned pass."""
+        if planned:
+            return self._batch_iterator.planned_pass_length
         return self._batch_iterator.batch_pass_length
 
     def get_ntypes(self) -> int:
         """Return the type count used to decode frames."""
-        return self._reader.decode_config.ntypes
+        return self._reader.get_ntypes()
 
     @property
     def nbatches(self) -> list[int]:
@@ -268,7 +290,7 @@ class LmdbDataSystem:
 
     @property
     def type_map(self) -> list[str]:
-        return self._reader.type_map
+        return self._reader.get_type_map()
 
     @property
     def mixed_type(self) -> bool:
@@ -276,7 +298,7 @@ class LmdbDataSystem:
 
     @property
     def data_systems(self) -> list[LmdbTestDataNlocView]:
-        """Share the reader's bounded, label-aware validation views."""
+        """Share one validation view per atom count in original frame order."""
         return self._reader.data_systems
 
     def print_summary(self, name: str) -> None:

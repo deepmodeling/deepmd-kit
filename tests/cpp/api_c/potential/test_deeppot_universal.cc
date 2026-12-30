@@ -4,10 +4,12 @@
 #include <string>
 #include <vector>
 
-#include "c_api.h"
+#include "c_strings.h"
 #include "deeppot_universal_test_common.h"
 
 namespace {
+
+using deepmd_test::read_string;
 
 using namespace deepmd_test::universal;
 
@@ -20,12 +22,7 @@ class DeepPotCTest : public ::testing::Test {
     check_status();
   }
 
-  void check_status() {
-    const char* error = DP_DeepPotCheckOK(dp);
-    const std::string message(error);
-    DP_DeleteChar(error);
-    ASSERT_TRUE(message.empty()) << message;
-  }
+  void check_status() { ASSERT_EQ(read_string(DP_DeepPotCheckOK(dp)), ""); }
 
   void TearDown() override { DP_DeleteDeepPot(dp); }
 };
@@ -73,21 +70,20 @@ void check_legacy(DP_DeepPot* dp, double tol, Compute compute) {
 TEST_F(DeepPotCTest, Inference) {
   ASSERT_NO_FATAL_FAILURE(load(DP_TEST_MODELS "/deeppot_sea.pt2"));
   const auto& ref = deepmd_test::sea_deeppot_ref();
+  const deepmd_test::SeaMetadata sea;
 
-  EXPECT_DOUBLE_EQ(DP_DeepPotGetCutoff(dp), ref.cutoff);
-  EXPECT_EQ(DP_DeepPotGetNumbTypes(dp), ref.numb_types);
-  EXPECT_EQ(DP_DeepPotGetNumbTypesSpin(dp), ref.numb_types_spin);
-  EXPECT_EQ(DP_DeepPotGetDimFParam(dp), ref.dim_fparam);
-  EXPECT_EQ(DP_DeepPotGetDimAParam(dp), ref.dim_aparam);
-  EXPECT_EQ(DP_DeepPotIsAParamNAll(dp), ref.aparam_nall);
-  EXPECT_EQ(DP_DeepPotHasDefaultFParam(dp), ref.has_default_fparam);
+  EXPECT_DOUBLE_EQ(DP_DeepPotGetCutoff(dp), sea.cutoff);
+  EXPECT_EQ(DP_DeepPotGetNumbTypes(dp), sea.numb_types);
+  EXPECT_EQ(DP_DeepPotGetNumbTypesSpin(dp), sea.numb_types_spin);
+  EXPECT_EQ(DP_DeepPotGetDimFParam(dp), sea.dim_fparam);
+  EXPECT_EQ(DP_DeepPotGetDimAParam(dp), sea.dim_aparam);
+  EXPECT_EQ(DP_DeepPotIsAParamNAll(dp), sea.aparam_nall);
+  EXPECT_EQ(DP_DeepPotHasDefaultFParam(dp), sea.has_default_fparam);
   EXPECT_FALSE(DP_DeepPotSupportsDeviceEdgeInference(dp));
   EXPECT_FALSE(DP_DeepPotUsesFP32EdgeVectors(dp));
   EXPECT_FALSE(DP_DeepPotUsesCanonicalGraphInference(dp));
 
-  const char* type_map = DP_DeepPotGetTypeMap(dp);
-  EXPECT_STREQ(type_map, ref.type_map.c_str());
-  DP_DeleteChar(type_map);
+  EXPECT_EQ(read_string(DP_DeepPotGetTypeMap(dp)), sea.type_map);
 
   check_compute<double>(dp, ref, 1e-10, DP_DeepPotCompute2, false);
   check_legacy<double>(dp, 1e-10, DP_DeepPotCompute);
@@ -102,9 +98,8 @@ TEST_F(DeepPotCTest, Inference) {
                           nullptr, nullptr, energy, nullptr, nullptr, nullptr,
                           nullptr);
   DP_DeleteNlist(empty);
-  const char* error = DP_DeepPotCheckOK(dp);
-  EXPECT_NE(std::string(error).find("exactly one frame"), std::string::npos);
-  DP_DeleteChar(error);
+  const auto error = read_string(DP_DeepPotCheckOK(dp));
+  EXPECT_NE(error.find("exactly one frame"), std::string::npos) << error;
   EXPECT_EQ(energy[0], 123.0);
   EXPECT_EQ(energy[1], 456.0);
 }
@@ -119,6 +114,7 @@ TEST_F(DeepPotCTest, AtomicEnergiesWithoutAtomicVirials) {
                      types.data(), deepmd_test::deeppot_box().data(), nullptr,
                      nullptr, nullptr, nullptr, nullptr, sites.data(), nullptr);
   ASSERT_NO_FATAL_FAILURE(check_status());
+  ASSERT_EQ(sites.size(), ref.atomic_energy.size());
   for (size_t i = 0; i < sites.size(); ++i) {
     EXPECT_NEAR(sites[i], ref.atomic_energy[i], 1e-10);
   }

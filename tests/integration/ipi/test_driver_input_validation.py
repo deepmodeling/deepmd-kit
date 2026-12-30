@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Validate the complete atom type map before connecting to i-PI."""
+"""Validate the endpoint and atom types before connecting to i-PI."""
 
 import json
 import subprocess
@@ -15,15 +15,20 @@ from .driver_session import (
 
 
 def run_driver(
-    tmp_path: Path, model: Path, mapping: dict[str, float] | None
+    tmp_path: Path,
+    model: Path,
+    mapping: dict[str, float] | None,
+    *,
+    header: str = "1",
+    port: float = 31415,
 ) -> subprocess.CompletedProcess[str]:
     coord = tmp_path / "coord.xyz"
-    coord.write_text("1\nwater\nO 0 0 0\n")
+    coord.write_text(f"{header}\nwater\nO 0 0 0\n")
     config = tmp_path / "config.json"
     settings = {
         "verbose": False,
-        "use_unix": True,
-        "port": 31415,
+        "use_unix": False,
+        "port": port,
         "host": "unused",
         "graph_file": str(model),
         "coord_file": str(coord),
@@ -38,6 +43,20 @@ def run_driver(
         text=True,
         timeout=10,
     )
+
+
+@pytest.mark.parametrize("port", [0, 65537, 31415.5])
+def test_invalid_tcp_port(tmp_path: Path, port: float) -> None:
+    result = run_driver(tmp_path, tmp_path / "missing.pt2", {"O": 0}, port=port)
+    assert result.returncode == 1, result.stderr
+    assert f"port = {port} must be" in result.stderr
+
+
+@pytest.mark.parametrize("header", ["1.5", "\n1"])
+def test_invalid_atom_count(tmp_path: Path, header: str) -> None:
+    result = run_driver(tmp_path, tmp_path / "missing.pt2", {"O": 0}, header=header)
+    assert result.returncode == 1, result.stderr
+    assert "Invalid XYZ header" in result.stderr
 
 
 @pytest.mark.parametrize(

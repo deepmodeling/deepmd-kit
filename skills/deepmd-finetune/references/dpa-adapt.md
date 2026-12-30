@@ -10,7 +10,9 @@ The command `dpa-adapt` and the Python package `dpa_adapt` use the same
 workflows. Inspect the source with `dp show source.pt --json`. Choose a
 checkpoint with a descriptor covering the data elements and conditions.
 Use `--model-branch NAME` for a multi-task source, or `--aux-branch NAME`
-for joint training.
+for joint training. For `fit`, `cv` and `extract-descriptors`, use
+`--type-map O,H` to specify the element order for unnamed inputs or
+a neural target. Match the order used by the data.
 
 | `fit --strategy`           | What is trained                                                      | Output and evaluation                                |
 | -------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------- |
@@ -27,9 +29,9 @@ checkpoint at the same path.
 
 ## Fit and check a regressor offline
 
-In `water/` after `dp skills read deepmd-train`, use total energies in
-eV as an example scalar label. The two training frames serve only to
-check the data flow. A research evaluation needs independent systems.
+In `water/` after training DPA4C Nano with `quickstart/README.md`, use
+total energies in eV as an example scalar label. The two training
+frames serve only to check the data flow. A research evaluation needs independent systems.
 
 ```bash
 dpa-adapt data validate --data datasets/water/tiny
@@ -81,34 +83,41 @@ Neural adaptation requires a descriptor. For a composite `linear_ener`
 source, use a sum of one DPA term and one `inner_potential` with the
 same ordered type map. Define exclusions on the composition.
 
+Use a fresh output directory when changing data, settings or source
+weights. Both `frozen_head` and `finetune` require validation data and
+can reuse a numbered checkpoint at or beyond `--max-steps`. Check
+its task, target label and element order before reuse. Raising the
+limit above the latest checkpoint starts a fresh fit from the source.
+
 ```bash
-dpa-adapt data validate --data 'train/*' 'valid/*' 'test/*'
+dpa-adapt data validate --data 'train/*' 'valid/*'
 dpa-adapt fit --strategy frozen_head --pretrained source.pt \
     --train-data 'train/*' --valid-data 'valid/*' --target-key gap \
     --batch-size 1 --max-steps 2 --disp-freq 1 --output-dir gap-head
-dp test -m gap-head/model.ckpt-2.pt -s test -n 0
+dp test -m gap-head/model.ckpt-2.pt -s valid -n 0
 ```
 
 Inspect `gap-head/input.json`, the training and validation manifests,
-`gap-head/lcurve.out` and the number of test frames. For a full update repeat
-with `--strategy finetune` in a new output directory. Both strategies
-require validation data. They reuse an existing numbered checkpoint at
-or beyond `--max-steps`. Raising the limit above the last checkpoint
-starts again from the source. Use a fresh directory when changing data,
-settings or source weights.
+`gap-head/lcurve.out` and the number of validation frames. To train
+the descriptor as well, repeat with `--strategy finetune` in a fresh
+output directory and compare on the same validation systems.
 
 - Use `--no-intensive` for an extensive property summed over atoms.
   For a vector label, supply one array with shape `(n_frames, task_dim)`
   and set `--task-dim` for the neural head. Only `frozen_sklearn` accepts
   a list such as `--target-key homo,lumo` for separate scalar files.
-- To include frame context, set `--fparam-dim N` and supply `fparam.npy`
+- To include frame context in `fit` or `cv`, set `--fparam-dim N`. Supply `fparam.npy`
   with shape `(n_frames, N)` and identical column order and units in
   every set. Fixed-feature regressors standardize context using training
   statistics. Neural heads take the columns as fitting inputs.
   Supply any source-required `charge_spin.npy` or `aparam.npy` as well.
-- Compare fixed descriptors with `dpa_adapt.extract_descriptors` on the
-  same systems using `cache=False`, the source task and identical pooling.
-  A frozen head fit should preserve these features to numerical precision.
+- Compare fixed features with `dpa_adapt.extract_descriptors`. Set
+  `model_branch` only for a multi-task source. Leave it unset for
+  the single-task property checkpoint. Set `cache=False` and use
+  identical frames and pooling. A frozen descriptor should preserve
+  pooled features to numerical precision. To compare individual atoms,
+  use `eval_descriptor` as in
+  `dp skills read deepmd-finetune references/transfer.md`.
 
 ## Share the descriptor with an auxiliary potential
 
@@ -122,14 +131,19 @@ dpa-adapt fit --strategy mft --pretrained source.pt --aux-data 'aux/*' \
     --aux-prob 0.5 --aux-batch-size 1 --downstream-batch-size 1 \
     --max-steps 4 --disp-freq 1 --output-dir joint-gap
 dp show joint-gap/model.ckpt-4.pt model-branch --json
-dp test -m joint-gap/model.ckpt-4.pt --task property -s test -n 0
+cat joint-gap/lcurve.out
+dp test -m joint-gap/model.ckpt-4.pt --task property -s valid -n 0
 ```
 
 Use one type map covering both datasets. It defaults to the energy
 head's map and can be specified with `--mft-type-map H,C,N,O` for those
 elements. A switched pair table requires the original order. The property
 task uses a new head. For `--aux-prob p` the sampling weights are `p`
-and `1 - p`. Check both tasks received updates.
+and `1 - p`. Confirm the validation frame count. With `--disp-freq 1`,
+look for a finite training metric (`_trn`) from each task in
+`joint-gap/lcurve.out`. Validation metrics alone do not show which
+tasks supplied updates. If either task has no recorded update, check
+the sampling weights and training log before extending the trial.
 
 For `--downstream-task-type ener` the task is `DOWNSTREAM` and inherits
 the energy fitting. Provide energy, force and virial labels according
@@ -150,7 +164,22 @@ dpa-adapt cv --pretrained source.pt --data 'train/*' --label-key gap \
 
 For related structures, put runs in one directory per group and use
 `--data 'train/*/*' --group-by formula`. The parent directory name
-defines the group. `frame` scores individual frames. The default
-`composition` averages features and scalar labels within each group.
+defines the group. `frame` scores individual frames. `composition` averages
+features and scalar labels within each group. The CLI defaults to
+`composition`. Python's `cross_validate` defaults to `frame`. Set
+granularity explicitly when comparing scores.
 Check the reported independent group count before interpreting fold
-scores. Keep the final test systems out of this selection.
+scores. Keep each system in one group and hold out the test systems.
+
+## Evaluate the selected checkpoint
+
+After choosing the strategy and training length, evaluate the selected
+checkpoint once on `test/`. For example, if you selected the
+joint property model, run the command below. For a single-task fit,
+substitute its checkpoint and omit `--task property`.
+
+```bash
+dp test -m joint-gap/model.ckpt-4.pt --task property -s test -n 0
+```
+
+Confirm the number of test frames and report the gap errors in eV.

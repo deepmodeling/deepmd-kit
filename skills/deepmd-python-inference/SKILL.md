@@ -10,9 +10,10 @@ metadata:
 # Predict and verify energy, forces and virial
 
 Use a trusted training checkpoint (`.pt`) directly or load an exported
-program (`.pte` or `.pt2`). For the CPU example, follow
-`dp skills read deepmd-train` through the restart. Run the commands and
-Python blocks from the resulting `water/` directory.
+program (`.pte` or `.pt2`). Run the CPU example in `water/` with
+`datasets/water/tiny` and the DPA4C Nano checkpoint `model.ckpt-2.pt`.
+If either is missing, follow the first training run in
+`dp skills read deepmd-train`.
 
 ## Predict the first water frame
 
@@ -22,9 +23,11 @@ dp show model.ckpt-2.pt type-map observed-type --json
 ```
 
 Check `tasks.Default.type-map`. The model assigns O to 0 and H to 1.
-`observed-type` lists elements seen during statistics collection and can
-have a different order. For a multi-task checkpoint, select the task
-before mapping the atoms. Read
+`observed-type` may have a different order. It can be declared, collected
+or restored. When the record is missing, DeePMD-kit estimates coverage
+from output biases and can miss elements with zero bias. Check the
+training data for actual coverage. For a multi-task checkpoint, select
+the task before mapping the atoms. Read
 `dp skills read deepmd-python-inference references/model-artifacts.md`
 for task selection, input conditions, batches and atomic outputs.
 
@@ -65,26 +68,14 @@ expect approximately the following values.
 
 ## Check the compiled model
 
-If you have already frozen `model.pt2` from this checkpoint on CPU,
-continue in the same session. Otherwise follow `dp skills read deepmd-freeze`
-first. The tolerances below apply to this single-precision water example.
-
-```python
-with DeepPot("model.pt2") as archive:
-    assert archive.get_type_map() == order
-    frozen = archive.predict(coords[:1], cells[:1], types)
-
-for key, atol in (("energy", 1e-4), ("force", 1e-5), ("virial", 1e-4)):
-    print(key, np.max(np.abs(frozen[key] - result[key])))
-    np.testing.assert_allclose(
-        frozen[key], result[key], rtol=0, atol=atol, equal_nan=False
-    )
-```
-
-Expect all three checks to pass. If one fails, verify the checkpoint
-step, task, input conditions, precision and target device. The printed
-values are maximum absolute differences in eV, eV/Å and eV respectively.
-The two frames are training examples. Use independent data for accuracy.
+In `water/`, open the bundled `quickstart/README.md` at “Export and check
+the first frame”. If you already have a CPU `model.pt2` from this
+checkpoint, run just the two Python blocks there in the same session.
+Otherwise follow the export commands first. The comparison checks the
+type maps and reports the largest absolute difference for each of total
+energy, force and virial. If a check fails, verify the checkpoint step,
+task, input conditions, precision and target device. Use independent
+data to assess accuracy.
 
 ## Choose the next operation
 

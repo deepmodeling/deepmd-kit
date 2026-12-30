@@ -8,15 +8,19 @@ checkout. Choose the build for the program that will open the model.
 | Train, fine-tune or export                         | [Python with PyTorch](#install-the-python-interface) | Python package, `dp` and native operators                |
 | Read portable weights without compiling extensions | [NumPy reference](#numpy-reference)                  | Python package without compiled extensions               |
 | Embed inference in a native application            | [C and C++ SDK](#install-deepmd-kits-c-interface)    | Headers, shared libraries, model runtime and i-PI client |
+| Use Python and a native client in one process      | [Joint SDK](#use-python-and-the-sdk-in-one-process)  | Python and the SDK sharing one set of operators          |
 | Add a simulator to an existing installation        | [External C library](install-from-c-library.md)      | Clients linked to the installed SDK                      |
 
 ## Install the Python interface
 
-Use Python 3.10 or later and a C++ compiler compatible with the selected
-PyTorch package. Start in a fresh environment.
+Use a [supported Python and PyTorch combination](easy-install.md).
+The PyTorch extensions and LibTorch runtime require C++17 with PyTorch
+2.13.x and C++20 with 2.14.x. For CUDA builds, check that `nvcc` also
+supports the required standard. This example starts in a fresh Python
+3.13 environment.
 
 ```bash
-python -m venv .venv
+python3.13 -m venv .venv
 . .venv/bin/activate
 python -m pip install --upgrade pip
 ```
@@ -41,11 +45,12 @@ outside the checkout, then run the
 ### Select a PyTorch build
 
 Install the [PyTorch build](https://pytorch.org/get-started/locally/)
-for your platform. For compiled training, select a supported release
-(2.11.x, 2.12.x or 2.13.x). Point the isolated build at this package to
-reuse the installed libraries.
+for your platform and device. Check the installed version and point
+the isolated build at the same package. The native extensions require
+the matching PyTorch patch version at run time.
 
 ```bash
+python -c 'import torch; print(torch.__version__)'
 export PYTORCH_ROOT="$(python -c 'import torch; print(torch.__path__[0])')"
 ```
 
@@ -72,9 +77,15 @@ DP_VARIANT=cuda python -m pip install .
 ```
 
 For NVIDIA GPUs, `torch.version.cuda` must report the CUDA version of
-the PyTorch build. A CPU-only package can accompany native CUDA kernels,
-but it cannot execute CUDA tensor operators. Keep the toolkit available
-to jobs that compile models for CUDA deployment.
+the PyTorch build, and the selected CUDA toolkit must share the same
+major version as PyTorch. A CPU-only package can accompany native CUDA
+kernels, but it cannot execute CUDA tensor operators. On Linux, CUDA
+PyTorch operator wheels resolve PyTorch's companion NVIDIA library
+directories (`nvidia/cu13/lib` for CUDA 13, or
+`nvidia/{cuda_runtime,cublas,cufft}/lib` for CUDA 12) relative to the
+installed package rather than hardcoding a build-host toolkit path.
+Keep the toolkit available to jobs that compile models for CUDA
+deployment.
 
 ### ROCm
 
@@ -115,10 +126,16 @@ to choose a file for prediction or training.
 
 ## Install DeePMD-kit's C++ interface
 
-The SDK includes both the C and C++ interfaces. Use CMake 3.25.2 or later,
-C and C++ compilers, and LibTorch with the AOTInductor package loader
-header `torch/csrc/inductor/aoti_package/model_package_loader.h`. On Linux,
-use the C++ standard library ABI of that LibTorch build.
+All SDK builds require CMake 3.25.2 or later and C and C++ compilers.
+Building the model runtime also requires LibTorch 2.13.x or 2.14.x with the
+AOTInductor package loader header
+`torch/csrc/inductor/aoti_package/model_package_loader.h`.
+On Linux, use the C++ standard library ABI of that LibTorch build.
+
+To build the C and C++ interfaces for a separate runtime, replace
+`-DUSE_PT_PYTHON_LIBS=ON` below with `-DENABLE_PYTORCH=OFF`. Supply
+the matching runtime and operator libraries when
+[loading the model](../inference/cxx.md#model-runtime).
 
 To use PyTorch from the active Python environment, configure the SDK in
 its own build directory.
@@ -144,16 +161,18 @@ Adjust the configure command for these installations.
   `-DTorch_DIR=/path/to/libtorch/share/cmake/Torch`.
 - For native device kernels, add `-DUSE_CUDA_TOOLKIT=ON` or
   `-DUSE_ROCM_TOOLKIT=ON`. Choose one toolkit per build directory.
-- For headers and libraries that use a separately installed model runtime,
-  set `-DENABLE_PYTORCH=OFF`. Supply the matching runtime and operator
-  libraries when [loading the model](../inference/cxx.md#model-runtime).
 
 ### Use Python and the SDK in one process
 
-Build both from the same source and PyTorch installation so that the
-process loads a single set of operators. With `PYTORCH_ROOT` and
-`deepmd_root` set as above, use one build directory for the Python
-installation and the SDK component.
+Install both interfaces together in one build. Prepare the
+[Python environment and PyTorch build](#select-a-pytorch-build) and set
+`PYTORCH_ROOT` to the installed PyTorch package. Choose an installation
+prefix for the SDK, for example `export deepmd_root="$HOME/deepmd"`.
+Both clients should load one set of operators.
+
+The command below builds CPU operators by default. For a GPU build,
+set `DP_VARIANT=cuda` or `DP_VARIANT=rocm` on this pip command as well.
+Use a fresh build directory when switching variants.
 
 ```bash
 CMAKE_ARGS="-DBUILD_CPP_IF=ON -DDEEPMD_INSTALL_SDK=ON" \
@@ -164,25 +183,21 @@ cmake --install build/combined --component sdk --prefix "$deepmd_root"
 On Linux, the SDK prefix lies outside the Python wheel's library layout.
 In each job, activate the build environment and add its PyTorch libraries
 and any NVIDIA dependencies, including NCCL, to the search path.
+Run the library lookup from the DeePMD-kit repository root. For MPI
+builds, first include the matching MPI library directory in
+`LD_LIBRARY_PATH`, for example `$VIRTUAL_ENV/lib` for the MPICH wheel.
+An MPI-enabled wheel also needs that MPI runtime when Python loads
+the operators, even for single-process jobs.
 
 ```bash
-torch_dirs=$(python - <<'PY'
-from pathlib import Path
-
-import torch
-
-root = Path(torch.__file__).resolve().parent
-dirs = [root / "lib", *sorted(root.parent.glob("nvidia/*/lib"))]
-print(":".join(map(str, dirs)))
-PY
-)
+torch_dirs=$(python tools/build/torch_library_path.py)
 export LD_LIBRARY_PATH="$deepmd_root/lib:$torch_dirs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ldd "$deepmd_root/lib/libdeepmd_runtime.so" "$deepmd_root/lib/libdeepmd_op_pt.so"
 ```
 
 Check both listings for missing libraries and paths to other SDKs.
-For an MPI build, include the matching MPI library directory in
-`LD_LIBRARY_PATH`, for example `$VIRTUAL_ENV/lib` for the MPICH wheel.
+When running both clients together, check the process's loaded libraries
+for a single `libdeepmd_op_pt.so` from this build.
 
 ## Select build options
 
@@ -196,7 +211,7 @@ a running program see [Runtime environment variables](../env.md).
 | `DP_VARIANT`                    | Build `cpu` (default), `cuda` or `rocm` operators.                                                   |
 | `DP_ENABLE_PYTORCH`             | Build PyTorch operators by default. Set to `0` to skip compilation of those operators.               |
 | `PYTORCH_ROOT`                  | Select the installed `torch` package directory for compilation.                                      |
-| `PYTORCH_VERSION`               | Request a PyTorch version if the build cannot find an installed package.                             |
+| `PYTORCH_VERSION`               | Select a supported PyTorch release if the build cannot find an installed package.                    |
 | `CUDAToolkit_ROOT`, `ROCM_ROOT` | Locate a toolkit. ROCm also accepts `ROCM_PATH`.                                                     |
 | `DP_ENABLE_IPI`                 | Set to `1` to include the [i-PI client](install-ipi.md).                                             |
 | `DP_LAMMPS_VERSION`             | Set a LAMMPS Git tag to fetch its sources and build the [plugin](install-lammps.md).                 |

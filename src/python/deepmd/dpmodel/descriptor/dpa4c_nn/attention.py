@@ -15,7 +15,6 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     NativeOP,
-    to_numpy_array,
     xp_asarray_nodetach,
     xp_sigmoid,
 )
@@ -32,12 +31,17 @@ from deepmd.dpmodel.nn.network import (
     NativeLayer,
     softplus_t,
 )
+from deepmd.dpmodel.nn.parameters import (
+    restore_parameters,
+    serialize_parameters,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
+    is_half_precision,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -46,25 +50,17 @@ from deepmd.dpmodel.serialization import (
 from ..dpa4_nn.mlp import (
     SwiGLUMLP,
 )
+from ..type_tables import (
+    zero_projection,
+)
 from .geometry import (
     degree_offsets,
 )
 from .utils import (
+    deserialize_projection,
     orthonormal_columns,
     soft_saturate,
 )
-
-#: Single sub-layers of a block, serialized by name.
-_SINGLE_LAYERS = (
-    "hidden_state",
-    "hidden_field",
-    "hidden_amplitude",
-    "hidden_output",
-    "transport_radial",
-    "null_mass",
-)
-#: Per-degree sub-layer lists of a block, serialized by name.
-_LAYER_LISTS = ("key_projections", "transport_outputs")
 
 
 class BlockAttention(NativeOP):
@@ -112,17 +108,15 @@ class BlockAttention(NativeOP):
        {\zeta_{ih}+\sum_j\mu_{ijh}}O_h^{(\ell)},\qquad
        \mu_{ijh}=\chi_k^2\chi_{ij}^2e^{c\tanh(a_{ijh}/c)},
 
-    with a radial weight :math:`\rho_{ijh}` of the saturated amplitude. Every
-    learned map reads saturated inputs, so close contacts, which drive the
-    moments, the invariants and the amplitude far outside the sampled range,
-    cannot drive the maps outside the range they were trained on.
+    with a radial weight :math:`\rho_{ijh}` of the saturated amplitude.
+    Saturation bounds the invariant features and amplitudes supplied to the
+    learned maps, as well as the norms of the projected keys.
 
-    Every output map starts at zero, so a block starts as the identity, and
-    every term vanishes with the C³ envelope :math:`\chi_k` of the block at
-    its cutoff. Source features are formed per
-    node by :meth:`source_features` and center features by
-    :meth:`center_features`; a distributed caller refreshes the ghost rows of
-    the source features in between.
+    At initialization the amplitude multiplier is one and transport vanishes,
+    so each block reproduces the first block's moments. Both corrections
+    vanish at the block cutoff through the C³ envelope :math:`\chi_k`.
+    A distributed caller refreshes only the source rows returned by
+    :meth:`node_features` before evaluating the edges.
 
     Parameters
     ----------
@@ -155,6 +149,19 @@ class BlockAttention(NativeOP):
     NULL_FLOOR = 1.0e-6
 
     _mlp_cls = SwiGLUMLP
+    parameter_names = ("adam_field_gain",)
+    #: Serialized sub-modules in checkpoint registration order.
+    _MODULES = (
+        "state_encoder",
+        "hidden_state",
+        "hidden_field",
+        "hidden_amplitude",
+        "hidden_output",
+        "transport_radial",
+        "transport_outputs",
+        "null_mass",
+        "key_projections",
+    )
 
     def __init__(
         self,
@@ -186,7 +193,7 @@ class BlockAttention(NativeOP):
                 seed=child_seed(seed, next(seeds)),
             )
             if zero:
-                built["w"] = np.zeros((n_in, n_out), dtype=dtype)
+                zero_projection(built)
             return built
 
         # === Step 1. Keys with orthonormal columns where the width allows ===
@@ -194,13 +201,14 @@ class BlockAttention(NativeOP):
         for degree in range(1, n_degree + 1):
             width = self.degree_channels[degree]
             projection = layer(width, heads, zero=False)
-            projection["w"] = orthonormal_columns(
+            weight = orthonormal_columns(
                 width,
                 heads,
                 np.random.default_rng(child_seed(seed, next(seeds))),
                 dtype,
                 positive_diagonal=False,
             )
+            projection.set_weight("w", weight)
             key_projections.append(projection)
 
         # === Step 2. Logit terms of the neighbor ===
@@ -216,9 +224,7 @@ class BlockAttention(NativeOP):
             trainable=self.trainable,
             seed=child_seed(seed, next(seeds)),
         )
-        self.state_encoder.layers[-1]["w"] = np.zeros(
-            (self.STATE_WIDTH, channels), dtype=dtype
-        )
+        zero_projection(self.state_encoder.layers[-1])
         self.hidden_state = layer(self.descriptor_dim, channels, zero=False)
         self.hidden_field = layer(n_degree * heads, channels, zero=False)
         self.hidden_amplitude = layer(channels, channels, zero=False)
@@ -241,9 +247,9 @@ class BlockAttention(NativeOP):
             trainable=self.trainable,
             seed=child_seed(seed, next(seeds)),
         )
-        self.null_mass["w"] = np.zeros((self.descriptor_dim, heads), dtype=dtype)
+        zero_projection(self.null_mass)
         # softplus(0.5413) = 1 gives the null the mass of one full edge.
-        self.null_mass["b"] = np.full(heads, 0.5413, dtype=dtype)
+        self.null_mass.set_weight("b", np.full(heads, 0.5413, dtype=dtype))
         # The checkpoint places the per-degree keys after the null-mass head.
         self.key_projections = module_list(self, key_projections)
 
@@ -280,12 +286,12 @@ class BlockAttention(NativeOP):
 
     # === Node features ===
 
-    def source_features(
+    def node_features(
         self,
         moments: Any,
         invariants: Any,
-    ) -> Any:
-        """Build the per-node features that every edge reads from its source.
+    ) -> tuple[Any, Any]:
+        """Project the source and center features from a shared node state.
 
         Parameters
         ----------
@@ -298,10 +304,12 @@ class BlockAttention(NativeOP):
 
         Returns
         -------
-        Any
-            Source features with shape ``(N, key_width + 2 * C_0)``: the keys,
-            harmonic-major with the heads innermost, the state, and the
-            neighbor term of the hidden layer.
+        sources
+            Source features with shape ``(N, key_width + 2 * C_0)``. The keys
+            are harmonic-major with the heads innermost, followed by the
+            state and the neighbor term of the hidden layer.
+        centers
+            Center null-mass logits with shape ``(N, H)``.
         """
         xp = array_api_compat.array_namespace(moments)
         n_node = moments.shape[0]
@@ -316,13 +324,15 @@ class BlockAttention(NativeOP):
             )
             # The saturation acts on the norm of every head, which keeps its
             # direction and therefore its transformation law.
+            dtype = block.dtype
+            if is_half_precision(dtype):
+                block = xp.astype(block, xp.float32)
             norm_squared = xp.sum(block * block, axis=1, keepdims=True)
-            blocks.append(
-                block / xp.sqrt(1.0 + norm_squared / (self.KEY_KNEE * self.KEY_KNEE))
-            )
+            key = block / xp.sqrt(1.0 + norm_squared / (self.KEY_KNEE * self.KEY_KNEE))
+            blocks.append(xp.astype(key, dtype, copy=False))
         keys = xp.reshape(xp.concat(blocks, axis=1), (n_node, self.key_width))
         saturated = soft_saturate(invariants, self.STATE_KNEE)
-        return xp.concat(
+        sources = xp.concat(
             [
                 keys,
                 self.state_encoder(saturated),
@@ -330,10 +340,7 @@ class BlockAttention(NativeOP):
             ],
             axis=1,
         )
-
-    def center_features(self, invariants: Any) -> Any:
-        """Return the null-mass logits of every center with shape ``(N, H)``."""
-        return self.null_mass(soft_saturate(invariants, self.STATE_KNEE))
+        return sources, self.null_mass(saturated)
 
     # === Edge evaluation ===
 
@@ -357,7 +364,7 @@ class BlockAttention(NativeOP):
         sources
             Source features of every node with shape ``(N, key_width + 2 * C_0)``.
         centers
-            Center features of every node with shape ``(N, H)``.
+            Null-mass logits for the attention denominator with shape ``(N, H)``.
         amplitude
             Enveloped first-block edge amplitudes with shape ``(E, C_0)``.
         basis
@@ -370,7 +377,8 @@ class BlockAttention(NativeOP):
         src, dst
             Source and destination node of every edge with shape ``(E,)``.
         dst_hidden
-            Optional contribution from each center with shape ``(N, C_0)``.
+            Optional center contribution with shape ``(N, C_0)`` added to the
+            source hidden state. DPA4C and its compressed form omit this term.
 
         Returns
         -------
@@ -463,13 +471,14 @@ class BlockAttention(NativeOP):
         dict[str, Any]
             Versioned configuration and parameters.
         """
-        layer_data: dict[str, Any] = {
-            name: [layer.serialize() for layer in getattr(self, name)]
-            for name in _LAYER_LISTS
-        }
-        for name in _SINGLE_LAYERS:
-            layer_data[name] = getattr(self, name).serialize()
-        layer_data["state_encoder"] = self.state_encoder.serialize()
+        layer_data: dict[str, Any] = {}
+        for name in self._MODULES:
+            child = getattr(self, name)
+            layer_data[name] = (
+                child.serialize()
+                if hasattr(child, "serialize")
+                else [layer.serialize() for layer in child]
+            )
         return {
             "@class": "BlockAttention",
             "@version": 1,
@@ -478,7 +487,7 @@ class BlockAttention(NativeOP):
             "precision": self.precision,
             "trainable": self.trainable,
             "layers": layer_data,
-            "@variables": {"adam_field_gain": to_numpy_array(self.adam_field_gain)},
+            "@variables": serialize_parameters(self),
         }
 
     @classmethod
@@ -498,33 +507,49 @@ class BlockAttention(NativeOP):
         Raises
         ------
         ValueError
-            If the payload does not describe a :class:`BlockAttention`.
+            If the payload does not match the structure of a
+            :class:`BlockAttention`.
         """
         data = data.copy()
         check_version_compatibility(data.pop("@version"), 1, 1)
         if data.pop("@class") != "BlockAttention":
             raise ValueError("Invalid serialized class for BlockAttention")
         layer_data = data.pop("layers")
-        load_layer = layers(cls).NativeLayer.deserialize
         variables = data.pop("@variables")
         obj = cls(**data)
-        for name in _LAYER_LISTS:
-            records = layer_data[name]
-            if len(records) != len(getattr(obj, name)):
-                raise ValueError(
-                    f"Serialized `{name}` holds {len(records)} layers, expected "
-                    f"{len(getattr(obj, name))}."
+        if not isinstance(layer_data, dict):
+            raise ValueError("Serialized `layers` of BlockAttention must be a dict.")
+        expected = set(cls._MODULES)
+        if set(layer_data) != expected:
+            raise ValueError(
+                "Invalid layers for BlockAttention: "
+                f"missing {sorted(expected - layer_data.keys())}, "
+                f"unexpected {sorted(layer_data.keys() - expected)}."
+            )
+        for name in cls._MODULES:
+            target = getattr(obj, name)
+            record = layer_data[name]
+            if hasattr(target, "serialize"):
+                setattr(
+                    obj,
+                    name,
+                    deserialize_projection(target, record, f"BlockAttention.{name}"),
                 )
-            setattr(obj, name, module_list(obj, [load_layer(r) for r in records]))
-        for name in _SINGLE_LAYERS:
-            setattr(obj, name, load_layer(layer_data[name]))
-        obj.state_encoder = cls._mlp_cls.deserialize(layer_data["state_encoder"])
-        set_parameter(
-            obj,
-            "adam_field_gain",
-            np.asarray(
-                variables["adam_field_gain"], dtype=PRECISION_DICT[obj.precision]
-            ),
-            trainable=obj.trainable,
-        )
+                continue
+            if not isinstance(record, (list, tuple)) or len(record) != len(target):
+                actual = (
+                    len(record)
+                    if isinstance(record, (list, tuple))
+                    else type(record).__name__
+                )
+                raise ValueError(
+                    f"Serialized `{name}` holds {actual} layers, expected "
+                    f"{len(target)}."
+                )
+            loaded = [
+                deserialize_projection(layer, item, f"BlockAttention.{name}.{index}")
+                for index, (layer, item) in enumerate(zip(target, record, strict=True))
+            ]
+            setattr(obj, name, module_list(obj, loaded))
+        restore_parameters(obj, variables)
         return obj

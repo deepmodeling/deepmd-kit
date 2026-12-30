@@ -1,16 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Periodic-table descriptors that give every element type a smooth prior.
+"""Element features for the periodic-table prior.
 
-The eight descriptors place an element on the axes that decide its chemistry:
-its period and group, its covalent radius, the logarithm of its atomic number,
-and the occupations of its valence ``s``, ``p``, ``d`` and ``f`` subshells.
-They vary continuously along the table, so a model that reads them can share
-strength between neighbouring elements instead of learning every type from the
-data alone.
-
-The descriptors are deliberately independent of any data set: they are a
-function of the element symbol and of published tables only, which makes a
-model built from them reproducible from its ``type_map``.
+For new models, ``element_prior`` standardizes eight columns over all 118
+elements before selecting rows in ``type_map`` order. These features are
+period, group, covalent radius, log atomic number and the occupations of
+the valence ``s``, ``p``, ``d`` and ``f`` subshells. La-Lu and Ac-Lr use group 3.
+Optional padding appends a zero row. Saved priors retain their recorded values.
 """
 
 from __future__ import (
@@ -56,8 +51,6 @@ ELEMENT_PRIOR_FEATURES: tuple[str, ...] = (
 
 #: Atomic number of the last element of each period.
 _PERIOD_LAST_Z: tuple[int, ...] = (2, 10, 18, 36, 54, 86, 118)
-#: Atomic number of the first element of every period beyond the first.
-_PERIOD_FIRST_Z: dict[int, int] = {2: 3, 3: 11, 4: 19, 5: 37, 6: 55, 7: 87}
 
 
 def period_of(element: str) -> int:
@@ -74,34 +67,18 @@ def _period_of_z(z: int) -> int:
 
 
 def _group_of_z(z: int) -> int:
-    """Return the group of an atomic number.
-
-    Main-group, transition and post-transition elements take their IUPAC
-    group. The fifteen lanthanides and the fifteen actinides carry group 3, the
-    group of the column they are placed under, so the descriptor stays
-    continuous across the f block instead of leaving those elements undefined.
-    """
+    """Return the IUPAC group, assigning all lanthanides and actinides to 3."""
     period = _period_of_z(z)
     if period == 1:
         return 1 if z == 1 else 18
-    index = z - _PERIOD_FIRST_Z[period]
-    if index < 2:
-        return index + 1
-    index -= 2
-    if period in (6, 7):
-        if index < 15:
-            return 3
-        index -= 15
-        if index < 9:
-            return index + 4
-        index -= 9
-        return index + 13
-    if period in (4, 5):
-        if index < 10:
-            return index + 3
-        index -= 10
-        return index + 13
-    return index + 13
+    position = z - _PERIOD_LAST_Z[period - 2]
+    if position <= 2:
+        return position
+    if period <= 3:
+        return position + 10
+    if period >= 6:
+        return max(3, position - 14)
+    return position
 
 
 def valence_occupations(element: str) -> tuple[int, int, int, int]:

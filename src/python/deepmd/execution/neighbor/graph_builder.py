@@ -10,14 +10,19 @@ from typing import (
     TYPE_CHECKING,
 )
 
+import numpy as np
 import torch
 
 from deepmd.dpmodel.neighbor.graph import (
+    GraphLayout,
     build_neighbor_graph,
     build_neighbor_graph_ase,
+    canonicalize_neighbor_graph,
     compact_nodes,
+    neighbor_graph_from_ijs,
 )
 from deepmd.execution.neighbor import (
+    canonical_graph,
     cell_graph_builder,
 )
 from deepmd.execution.neighbor.nvalchemi import (
@@ -29,6 +34,7 @@ from deepmd.execution.neighbor.nvalchemi.graph import (
 )
 from deepmd.execution.neighbor.vesin import search as vesin_search
 from deepmd.execution.neighbor.vesin.graph import (
+    build_canonical_graph_vesin,
     build_neighbor_graph_vesin,
 )
 
@@ -38,6 +44,9 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
+    )
+    from deepmd.execution.neighbor.canonical_graph import (
+        CanonicalGraph,
     )
     from deepmd.execution.neighbor.vesin.search import (
         VesinNeighborSearch,
@@ -122,56 +131,103 @@ def _batched_graph_builder(device: torch.device, *, training: bool) -> str:
 
 
 def pad_frames(
-    coord: torch.Tensor, atype: torch.Tensor, n_node: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Widen ragged frames for a rectangular candidate search."""
-    nf = int(n_node.shape[0])
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    n_node: torch.Tensor,
+    spin: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Place flat positions, types and optional spins on one rectangular layout.
+
+    Empty frames retain their rows. Padding has type -1 and zero vectors.
+    """
+    nf = n_node.shape[0]
     width = int(n_node.max()) if nf else 0
-    # Position of each flat node in the padded batch, built without a pass over
-    # the frames: its frame times the width, plus its rank within that frame.
+    # The coordinate extent supplies the output size without reading a
+    # second scalar from the device for the sum of the frame counts.
     frame = torch.repeat_interleave(
         torch.arange(nf, dtype=n_node.dtype, device=n_node.device),
         n_node,
         output_size=coord.shape[0],
     )
     offset = torch.cumsum(n_node, 0) - n_node
-    # The node total is the leading axis of the flat coordinates, so it is read
-    # from the shape rather than from ``n_node.sum()``: summing on the device
-    # and reading the result back synchronizes the stream once per step.
     slot = (
         torch.arange(coord.shape[0], dtype=n_node.dtype, device=n_node.device)
         - offset[frame]
     )
-    padded_index = frame * width + slot
+    index = frame * width + slot
 
-    padded_coord = coord.new_zeros((nf * width, 3))
-    # A negative type excludes padding from the geometric search.
-    padded_atype = atype.new_full((nf * width,), -1)
-    padded_coord[padded_index] = coord
-    padded_atype[padded_index] = atype
-    padded_coord = padded_coord.reshape(nf, width, 3)
-    padded_atype = padded_atype.reshape(nf, width)
+    def pad_vectors(values: torch.Tensor) -> torch.Tensor:
+        padded = values.new_zeros((nf * width, 3))
+        padded[index] = values
+        return padded.reshape(nf, width, 3)
 
-    return padded_coord, padded_atype
+    types = atype.new_full((nf * width,), -1)
+    types[index] = atype
+    return (
+        pad_vectors(coord),
+        types.reshape(nf, width),
+        None if spin is None else pad_vectors(spin),
+    )
 
 
-def _build_ragged_neighbor_graph_padded(
+def select_nodes(value: torch.Tensor, index: torch.Tensor | None) -> torch.Tensor:
+    """Gather physical rows from a field in frame-major order."""
+    # Compaction preserves input order. Equal lengths imply the identity
+    # without reading the index values back from the device.
+    if index is None or index.numel() == value.shape[0]:
+        return value
+    return value.index_select(0, index)
+
+
+def compact_rectangular_graph(
+    graph: NeighborGraph, atype: torch.Tensor
+) -> tuple[NeighborGraph, torch.Tensor, torch.Tensor]:
+    """Map each physical node back to its original rectangular output slot."""
+    flat = atype.reshape(-1)
+    compact, index = compact_nodes(graph, flat >= 0)
+    return compact, select_nodes(flat, index), index
+
+
+def build_rectangular_neighbor_graph(
     method: str,
     coord: torch.Tensor,
     atype: torch.Tensor,
-    n_node: torch.Tensor,
     box: torch.Tensor | None,
     rcut: float,
     pair_excl: PairExcludeMask | None,
     *,
     with_csr: bool = False,
-) -> NeighborGraph:
-    """Widen a flat ragged batch to a rectangular shape, search, and compact back."""
-    padded_coord, padded_atype = pad_frames(coord, atype, n_node)
+) -> tuple[NeighborGraph, torch.Tensor, torch.Tensor]:
+    """Search physical atoms and retain the map back to the original frame slots.
+
+    The detached single-frame NV search wraps the rectangular coordinates
+    before selecting real atoms to preserve cutoff ties.
+    """
+    if method == "nv" and ragged.supports_flat_nv_search(coord, atype, box, rcut):
+        mask = atype >= 0
+        index = torch.nonzero(mask.reshape(-1)).flatten()
+        types = select_nodes(atype.reshape(-1), index)
+        if len(atype) == 1 and index.numel():
+            graph = ragged.build_single_frame_graph_nv(
+                coord, types, index, box, rcut, pair_excl, with_csr=with_csr
+            )
+        else:
+            graph = ragged.try_build_flat_neighbor_graph_nv(
+                select_nodes(coord.reshape(atype.numel(), 3), index),
+                types,
+                mask.sum(dim=1),
+                box,
+                rcut,
+                pair_excl,
+                with_csr=with_csr,
+            )
+        if graph is not None:
+            return graph, types, index
+
     graph = build_neighbor_graph_for_method(
-        method, padded_coord, padded_atype, box, rcut, pair_excl, with_csr=with_csr
+        method, coord, atype, box, rcut, pair_excl, with_csr=with_csr
     )
-    return compact_nodes(graph, padded_atype.reshape(-1) >= 0)[0]
+    return compact_rectangular_graph(graph, atype)
 
 
 def build_ragged_neighbor_graph(
@@ -222,16 +278,18 @@ def build_ragged_neighbor_graph(
         )
         if graph is not None:
             return graph
-    return _build_ragged_neighbor_graph_padded(
-        method, coord, atype, n_node, box, rcut, pair_excl, with_csr=with_csr
+    padded_coord, padded_atype, _ = pad_frames(coord, atype, n_node)
+    graph = build_neighbor_graph_for_method(
+        method, padded_coord, padded_atype, box, rcut, pair_excl, with_csr=with_csr
     )
+    return compact_nodes(graph, padded_atype.reshape(-1) >= 0)[0]
 
 
 def build_neighbor_graph_for_method(
     method: str,
-    coord: torch.Tensor,
-    atype: torch.Tensor,
-    box: torch.Tensor | None,
+    coord: np.ndarray | torch.Tensor,
+    atype: np.ndarray | torch.Tensor,
+    box: np.ndarray | torch.Tensor | None,
     rcut: float,
     pair_excl: PairExcludeMask | None,
     *,
@@ -239,7 +297,11 @@ def build_neighbor_graph_for_method(
     canonicalize: bool = False,
     search: VesinNeighborSearch | None = None,
 ) -> NeighborGraph:
-    """Build a carry-all graph with the selected neighbor search."""
+    """Build a full neighborhood on the input device.
+
+    Dense and ASE searches also accept NumPy arrays. Cell, Vesin and
+    NVALCHEMI searches take tensors.
+    """
     if method == "vesin":
         return build_neighbor_graph_vesin(
             coord,
@@ -273,3 +335,108 @@ def build_neighbor_graph_for_method(
         canonicalize=canonicalize,
         pair_excl=pair_excl,
     )
+
+
+def inference_search_device(method: str, device: torch.device) -> torch.device | None:
+    """Return the tensor search device or None for a NumPy host search."""
+    if method in ("dense", "ase"):
+        return None
+    return torch.device("cpu") if method == "cell" else device
+
+
+def guarantees_reciprocal_edges(method: str, pair_excl: PairExcludeMask | None) -> bool:
+    """Check whether every retained pair has both image directions.
+
+    Dense ghost subtraction can round one member of a pair across the cutoff
+    in a skew cell. Filtered searches also require explicit validation.
+    """
+    return pair_excl is None and method in ("cell", "ase", "vesin", "nv")
+
+
+def build_inference_graph(
+    method: str,
+    coord: np.ndarray | torch.Tensor,
+    atype: np.ndarray | torch.Tensor,
+    box: np.ndarray | torch.Tensor | None,
+    rcut: float,
+    pair_excl: PairExcludeMask | None,
+    *,
+    canonical: bool,
+    with_source_csr: bool,
+    edge_dtype: torch.dtype,
+    has_padding: bool,
+    search: VesinNeighborSearch,
+) -> NeighborGraph | CanonicalGraph:
+    """Search complete frames without renumbering the rectangular node axis.
+
+    The host supplies padding information to avoid a device reduction.
+    Only unfiltered device searches can supply compact rows directly.
+    """
+    nf, width = atype.shape
+    if (nf == 0 or width == 0) and not canonical:
+        # No endpoint exists for a masked storage slot in an empty graph.
+        empty = np.empty(0, dtype=np.int64)
+        return neighbor_graph_from_ijs(
+            empty,
+            empty,
+            empty.reshape(0, 3),
+            np.empty((nf, 0, 3), dtype=np.float64),
+            None,
+            empty,
+            np.zeros(nf, dtype=np.int64),
+            layout=GraphLayout(min_edges=0),
+            canonicalize=True,
+        )
+    if pair_excl is None and isinstance(coord, torch.Tensor):
+        if method == "cell" and nf == 1 and not has_padding:
+            return cell_graph_builder.build_neighbor_graph_fused(
+                coord.reshape(-1, 3),
+                atype.reshape(-1),
+                box.reshape(3, 3) if box is not None else None,
+                rcut,
+                edge_dtype=edge_dtype,
+            )
+        if method == "vesin" and canonical:
+            return build_canonical_graph_vesin(
+                coord,
+                box.reshape(nf, 3, 3) if box is not None else None,
+                rcut,
+                search,
+                node_mask=atype >= 0 if has_padding else None,
+                with_source_csr=with_source_csr,
+            )
+        # Compacting a padded frame would change the offsets of later frames.
+        if method == "nv" and not has_padding:
+            positions = coord.reshape(-1, 3)
+            types = atype.reshape(-1)
+            counts = types.new_full((nf,), width)
+            if canonical:
+                graph = ragged.build_canonical_graph_nv(
+                    positions, types, counts, box, rcut, with_source_csr=with_source_csr
+                )
+            else:
+                graph = ragged.try_build_flat_neighbor_graph_nv(
+                    positions, types, counts, box, rcut, None, with_csr=True
+                )
+            if graph is not None:
+                return graph
+    return build_neighbor_graph_for_method(
+        method, coord, atype, box, rcut, pair_excl, canonicalize=True, search=search
+    )
+
+
+def canonical_graph_for_inference(
+    graph: NeighborGraph,
+    method: str,
+    node_count: int,
+    *,
+    pair_excl: PairExcludeMask | None,
+    requires_reciprocal: bool,
+) -> CanonicalGraph:
+    """Pack a single-domain search result after transfer to the model device."""
+    if not graph.destination_sorted:
+        graph = canonicalize_neighbor_graph(graph, node_count)
+    result = canonical_graph.canonical_graph_from_neighbor_graph(graph)
+    if requires_reciprocal and not guarantees_reciprocal_edges(method, pair_excl):
+        canonical_graph.validate_reciprocal_canonical_graph(result)
+    return result

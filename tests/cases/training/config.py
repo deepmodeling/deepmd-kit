@@ -1,12 +1,70 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Training configurations for shared or synthetic periodic water systems."""
+"""Small training inputs for model, transfer and data tests."""
 
-import os
+from copy import (
+    deepcopy,
+)
+from pathlib import (
+    Path,
+)
 
+import numpy as np
+
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.config.input import (
+    normalize,
+)
+
+from ..data.columns import (
+    write_system,
+)
 from ..paths import (
+    NIO_SINGLE,
     WATER_TRAIN,
     WATER_VALIDATION,
 )
+
+
+def minimal_input(model: dict) -> dict:
+    """Wrap a model definition in a one-step training input for normalization."""
+    return {
+        "model": deepcopy(model),
+        "training": {"training_data": {"systems": ["dummy"]}, "numb_steps": 1},
+        "loss": {"type": "ener"},
+        "learning_rate": {"type": "exp", "start_lr": 1e-3},
+    }
+
+
+def normalize_model(model: dict) -> dict:
+    """Resolve model defaults using the training input schema."""
+    config = update_deepmd_input(minimal_input(model), warning=False)
+    return normalize(config)["model"]
+
+
+def water_model() -> dict:
+    """Return the two-species SE-A definition used for water training."""
+    return {
+        "type_map": ["O", "H"],
+        "descriptor": {
+            "type": "se_e2_a",
+            "sel": [6, 12],
+            "rcut_smth": 0.50,
+            "rcut": 3.00,
+            "neuron": [8, 16],
+            "resnet_dt": False,
+            "axis_neuron": 4,
+            "type_one_side": True,
+            "seed": 1,
+        },
+        "fitting_net": {
+            "neuron": [16, 16],
+            "resnet_dt": True,
+            "seed": 1,
+        },
+        "data_stat_nbatch": 1,
+    }
 
 
 def _make_config(
@@ -14,29 +72,11 @@ def _make_config(
     validation_system: str = WATER_VALIDATION,
     *,
     numb_steps: int = 5,
+    model: dict | None = None,
 ) -> dict:
-    """Construct a small SE-A model and its training and validation batches."""
+    """Train the given model or a small SE-A network with one frame per batch."""
     return {
-        "model": {
-            "type_map": ["O", "H"],
-            "descriptor": {
-                "type": "se_e2_a",
-                "sel": [6, 12],
-                "rcut_smth": 0.50,
-                "rcut": 3.00,
-                "neuron": [8, 16],
-                "resnet_dt": False,
-                "axis_neuron": 4,
-                "type_one_side": True,
-                "seed": 1,
-            },
-            "fitting_net": {
-                "neuron": [16, 16],
-                "resnet_dt": True,
-                "seed": 1,
-            },
-            "data_stat_nbatch": 1,
-        },
+        "model": water_model() if model is None else deepcopy(model),
         "learning_rate": {
             "type": "exp",
             "decay_steps": 500,
@@ -75,20 +115,7 @@ def _create_small_system(
     path: str, natoms_o: int = 2, natoms_h: int = 4, nframes: int = 10
 ) -> None:
     """Create a minimal deepmd data system with few atoms."""
-    import numpy as np
-
     natoms = natoms_o + natoms_h
-    set_dir = os.path.join(path, "set.000")
-    os.makedirs(set_dir, exist_ok=True)
-
-    with open(os.path.join(path, "type.raw"), "w") as f:
-        for _ in range(natoms_o):
-            f.write("0\n")
-        for _ in range(natoms_h):
-            f.write("1\n")
-    with open(os.path.join(path, "type_map.raw"), "w") as f:
-        f.write("O\nH\n")
-
     rng = np.random.default_rng(42)
     box_len = 5.0
     box = np.zeros((nframes, 9), dtype=np.float32)
@@ -99,8 +126,51 @@ def _create_small_system(
     energy = rng.normal(-100, 10, size=(nframes,)).astype(np.float32)
     force = rng.normal(0, 1, size=(nframes, natoms * 3)).astype(np.float32)
     virial = rng.normal(0, 1, size=(nframes, 9)).astype(np.float32)
-    np.save(os.path.join(set_dir, "coord.npy"), coord)
-    np.save(os.path.join(set_dir, "force.npy"), force)
-    np.save(os.path.join(set_dir, "energy.npy"), energy)
-    np.save(os.path.join(set_dir, "box.npy"), box)
-    np.save(os.path.join(set_dir, "virial.npy"), virial)
+    arrays = {
+        "coord": coord,
+        "force": force,
+        "energy": energy,
+        "box": box,
+        "virial": virial,
+    }
+    types = np.repeat([0, 1], [natoms_o, natoms_h])
+    write_system(Path(path), types, [arrays], type_map=["O", "H"])
+
+
+def native_spin_training_config(numb_steps: int = 2) -> dict:
+    """Train a NiO model with both mechanical and magnetic force labels."""
+    model = {
+        "type": "dpa4",
+        "type_map": ["Ni", "O"],
+        "descriptor": {
+            "type": "dpa4",
+            "rcut": 4.0,
+            "sel": 40,
+            "channels": 8,
+            "n_radial": 4,
+            "lmax": 1,
+            "mmax": 1,
+            "n_blocks": 1,
+            "precision": "float64",
+            "seed": 1,
+        },
+        "fitting_net": {
+            "type": "dpa4_ener",
+            "neuron": [8],
+            "precision": "float64",
+            "seed": 1,
+        },
+        "spin": {"use_spin": [True, False], "scheme": "native"},
+    }
+    config = _make_config(NIO_SINGLE, NIO_SINGLE, numb_steps=numb_steps, model=model)
+    config["loss"] = {
+        "type": "ener_spin",
+        "start_pref_e": 0.02,
+        "limit_pref_e": 1,
+        "start_pref_fr": 1000,
+        "limit_pref_fr": 1,
+        "start_pref_fm": 1000,
+        "limit_pref_fm": 1,
+    }
+    config["training"]["disp_freq"] = 1
+    return config

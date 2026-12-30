@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Real training checkpoint writers with controllable live and averaged weights."""
+
+from pathlib import (
+    Path,
+)
+
+import torch
+
+from deepmd.train.reporting.selection import (
+    FullValidator,
+)
+from deepmd.train.run import (
+    Trainer,
+)
+from deepmd.train.workflow import (
+    get_trainer,
+    resolve_training,
+)
+
+from .config import (
+    _make_config,
+)
+
+
+def checkpoint_trainer(directory: Path, *, stage: int = 0) -> Trainer:
+    """Keep distinct live and averaged weights through the real publication path."""
+    config = _make_config(numb_steps=10)
+    config["training"].update(
+        save_ckpt=str(directory / "model.ckpt"),
+        disp_file=str(directory / "lcurve.out"),
+        enable_ema=True,
+        zero_stage=stage,
+    )
+    config["validating"] = {
+        "full_validation": True,
+        "ema_full_validation": True,
+        "validation_freq": 1,
+        "full_val_start": 0.0,
+        "full_val_file": str(directory / "val.log"),
+    }
+    trainer = get_trainer(*resolve_training(config), compute_neighbor_stats=False)
+    with torch.no_grad():
+        for parameter in trainer.wrapper.parameters():
+            parameter.fill_(3.0)
+        for shadow in trainer.model_ema.shadow_params.values():
+            shadow.fill_(2.0)
+    return trainer
+
+
+def validate_candidate(
+    trainer: Trainer,
+    validator: FullValidator,
+    *,
+    step: int,
+    metric: float,
+    ema: bool = False,
+) -> Path:
+    """Rank one known error through the trainer and return its candidate path."""
+    trainer.full_validator = None if ema else validator
+    trainer.ema_full_validator = validator if ema else None
+    validator.batches = [{validator.metric_key: (metric, 1.0)}]
+    trainer.run_full_validation(display_step=step)
+    return validator.store.directory / f"{validator.store.prefix}-{step}.t-1.pt"
+
+
+def record_recovered_gradients(trainer: Trainer) -> None:
+    """A later finite gradient must not hide the earlier failed training step."""
+    trainer.nonfinite_grad_guard.update(torch.tensor(float("nan"), device="cpu"))
+    for parameter in trainer.wrapper.parameters():
+        parameter.grad = torch.ones_like(parameter)
+    trainer.nonfinite_grad_guard.update(torch.tensor(1.0, device="cpu"))

@@ -14,11 +14,23 @@ the model task, units, reference method, energy zero, element names and
 boundary conditions against the labels. For the file layout and required
 conditions, read `dp skills read deepmd-data`.
 
+Run all systems together for per-system and pooled errors.
+
 ```bash
-mkdir -p details
-mkdir details/selected || exit 1
+dp test -m selected.pt -s held_out -n 0
+```
+
+With `--atomic`, atomic energy errors are reported per system only.
+To save separate detail files, start with one system.
+
+<!-- held-out-test -->
+
+```bash
+mkdir -p details && mkdir details/selected &&
 dp test -m selected.pt -s held_out/system_000 -n 0 -d details/selected/system_000
 ```
+
+<!-- /held-out-test -->
 
 The command uses a fresh directory to protect existing results. For each
 additional system repeat the `dp test` line with a distinct prefix, such
@@ -30,7 +42,8 @@ a separate output directory.
 Use one data source per command. The default `-n 0` evaluates all frames.
 A positive `-n` limits each system, or each atom-count group in a mixed-size
 LMDB. For a reproducible sample add `--shuffle-test --rand-seed 7`.
-Omit shuffling when matching details to input frames.
+For NPY and HDF5, shuffling applies `numb_copy` before selection.
+Omit shuffling when matching details to stored frames.
 
 | Option                    | Data source                                                                                                  |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------ |
@@ -38,6 +51,10 @@ Omit shuffling when matching details to input frames.
 | `-f systems.txt`          | Read one system path per line in the given order. Avoid duplicates.                                          |
 | `--train-data input.json` | Use the training systems from the input.                                                                     |
 | `--valid-data input.json` | Use the configured validation systems. Run from the original training directory for relative paths.          |
+
+The input-file options select paths without replaying batch filters or
+sampling probabilities. Check frame identities before comparing with
+validation logs. See `dp skills read deepmd-train references/own-data.md`.
 
 For a multi-task checkpoint, use `dp show selected.pt model-branch` and
 pass `--task NAME` to `dp test`. With a multi-task input, this selects
@@ -48,7 +65,8 @@ units match. With a single-task export and a multi-task input, use only
 
 ## Reproduce the report on the water example
 
-After `dp skills read deepmd-train` through the restart, run in `water/`.
+Run in `water/` with `datasets/water/tiny` and the DPA4C Nano checkpoint
+`model.ckpt-2.pt` from the first training run in `dp skills read deepmd-train`.
 These two training frames check file layout and arithmetic.
 
 ```bash
@@ -124,8 +142,11 @@ and `.fm.out` as described in `dp skills read deepmd-interactions references/spi
 - For each observable, pool absolute errors for MAE and squared errors
   for RMSE. Divide each sum by its own valid component count, then take
   the square root for RMSE. Normalize extensive quantities per frame
-  before pooling per-atom errors. The final summary pools observations
-  across systems. Report unavailable labels separately.
+  before pooling per-atom errors. The final summary pools only systems
+  evaluated in the same invocation. Report unavailable labels separately.
+- For weighted force errors, apply `atom_pref` to each Cartesian component
+  and divide by the sum of those component weights. Zero weights make no
+  contribution. Ordinary force errors include all labeled real atoms.
 - Report each system and the pooled data with units, counts, MAE, RMSE,
   worst components and reference spread (`std(ddof=0)`). On parity plots
   put reference on the horizontal axis and prediction on the vertical,

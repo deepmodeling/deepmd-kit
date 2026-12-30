@@ -17,6 +17,9 @@ from deepmd.execution.runtime import (
     env,
 )
 
+from ...cases.data.periodic import (
+    periodic_geometry,
+)
 from ...cases.seed import (
     GLOBAL_SEED,
 )
@@ -35,22 +38,8 @@ class TestEnergyModel(unittest.TestCase):
         self.nt = 2
         self.type_map = ["foo", "bar"]
 
-        generator = torch.Generator(device=self.device).manual_seed(GLOBAL_SEED)
-        cell = torch.rand(
-            [3, 3], dtype=torch.float64, device=self.device, generator=generator
-        )
-        cell = (cell + cell.T) + 5.0 * torch.eye(3, device=self.device)
-        self.cell = cell.unsqueeze(0)  # [1, 3, 3]
-        coord = torch.rand(
-            [self.natoms, 3],
-            dtype=torch.float64,
-            device=self.device,
-            generator=generator,
-        )
-        coord = torch.matmul(coord, cell)
-        self.coord = coord.unsqueeze(0).to(self.device)  # [1, natoms, 3]
-        self.atype = torch.tensor(
-            [[0, 0, 0, 1, 1]], dtype=torch.int64, device=self.device
+        self.coord, self.atype, self.cell = periodic_geometry(
+            [0, 0, 0, 1, 1], self.device
         )
 
     def _make_model(

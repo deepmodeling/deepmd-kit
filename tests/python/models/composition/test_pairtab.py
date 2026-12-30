@@ -11,12 +11,38 @@ import torch
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
 )
+from deepmd.dpmodel.serialization import (
+    load_dp_model,
+    save_dp_model,
+)
 from deepmd.execution.bindings.atomic_model import (
     PairTabAtomicModel,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+
+from ....cases.paths import (
+    SYNTHETIC_THREE_TYPE_TABLE,
+)
+
+
+def test_three_type_pairs() -> None:
+    """Both ends of each dimer receive half its energy at the last input knot."""
+    model = PairTabAtomicModel(
+        tab_file=SYNTHETIC_THREE_TYPE_TABLE, rcut=4.0, sel=1, type_map=["O", "H", "B"]
+    ).to(DEVICE)
+    types = torch.triu_indices(3, 3, device=DEVICE).T.contiguous()
+    coord = torch.zeros((6, 2, 3), dtype=torch.float64, device=DEVICE)
+    coord[:, 1, 0] = 1.0
+    graph = build_bounded_graph(
+        coord, types, None, model.get_rcut(), model.get_nnei(), edge_dtype=coord.dtype
+    )
+    energies = model(graph, types.flatten())["energy"].reshape(6, 2)
+    reference = torch.arange(1, 7, dtype=coord.dtype, device=DEVICE) * 0.5
+    torch.testing.assert_close(
+        energies, reference[:, None].expand(-1, 2), atol=1e-12, rtol=0
+    )
 
 
 def test_pairtab_lennard_jones(tmp_path: Path) -> None:
@@ -72,3 +98,11 @@ def test_pairtab_lennard_jones(tmp_path: Path) -> None:
     model.load_state_dict(state)
     restored = PairTabAtomicModel.deserialize(model.serialize()).to(DEVICE)
     torch.testing.assert_close(pair_energy(restored), 2 * expected, atol=2e-10, rtol=0)
+
+    # A single-precision coefficient buffer must remain portable through HDF5.
+    path = str(tmp_path / "pair.dp")
+    restored.float()
+    save_dp_model(path, {"model": restored.serialize()})
+    portable = PairTabAtomicModel.deserialize(load_dp_model(path)["model"]).to(DEVICE)
+    torch.testing.assert_close(portable.tab_data, restored.tab_data, rtol=0, atol=0)
+    torch.testing.assert_close(portable.tab_info, restored.tab_info, rtol=0, atol=0)

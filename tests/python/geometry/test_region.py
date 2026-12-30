@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import unittest
-
 import numpy as np
 
 from deepmd.dpmodel.neighbor.region import (
@@ -8,46 +6,18 @@ from deepmd.dpmodel.neighbor.region import (
     to_face_distance,
 )
 
-from ...cases.seed import (
-    GLOBAL_SEED,
-)
 
-
-class TestRegion(unittest.TestCase):
-    def setUp(self) -> None:
-        self.cell = np.array(
+def test_batched_lattices() -> None:
+    cells = np.array(
+        [
             [[1, 0, 0], [0.4, 0.8, 0], [0.1, 0.3, 2.1]],
-        )
-        self.cell = np.reshape(self.cell, [1, 1, -1, 3])
-        self.cell = np.tile(self.cell, [4, 5, 1, 1])
-        self.prec = 1e-8
-
-    def test_inter_to_phys(self) -> None:
-        rng = np.random.default_rng(GLOBAL_SEED)
-        inter = rng.normal(size=[4, 5, 3, 3])
-        phys = inter2phys(inter, self.cell)
-        for ii in range(4):
-            for jj in range(5):
-                expected_phys = np.matmul(inter[ii, jj], self.cell[ii, jj])
-                np.testing.assert_allclose(
-                    phys[ii, jj], expected_phys, rtol=self.prec, atol=self.prec
-                )
-
-    def test_to_face_dist(self) -> None:
-        cell0 = self.cell[0][0]
-        vol = np.linalg.det(cell0)
-        # area of surfaces xy, xz, yz
-        sxy = np.linalg.norm(np.cross(cell0[0], cell0[1]))
-        sxz = np.linalg.norm(np.cross(cell0[0], cell0[2]))
-        syz = np.linalg.norm(np.cross(cell0[1], cell0[2]))
-        # vol / area gives distance
-        dz = vol / sxy
-        dy = vol / sxz
-        dx = vol / syz
-        expected = np.array([dx, dy, dz])
-        dists = to_face_distance(self.cell)
-        for ii in range(4):
-            for jj in range(5):
-                np.testing.assert_allclose(
-                    dists[ii][jj], expected, rtol=self.prec, atol=self.prec
-                )
+            [[0, 2, 0], [-3, 0, 0], [0, 0, 4]],
+        ]
+    )[None]
+    fractional = np.array([[[[0.5, 0.0, 0.25]], [[0.0, -0.5, 0.5]]]])
+    expected = np.array([[[[0.525, 0.075, 0.525]], [[1.5, 0.0, 2.0]]]])
+    np.testing.assert_allclose(
+        inter2phys(fractional, cells), expected, rtol=1e-8, atol=1e-8
+    )
+    heights = 1 / np.linalg.norm(np.linalg.inv(cells), axis=-2)
+    np.testing.assert_allclose(to_face_distance(cells), heights, rtol=1e-8, atol=1e-8)

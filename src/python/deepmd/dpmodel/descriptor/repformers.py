@@ -7,6 +7,8 @@ from functools import (
 )
 from typing import (
     Any,
+    NamedTuple,
+    Self,
 )
 
 import array_api_compat
@@ -18,8 +20,8 @@ from deepmd.data.paths import (
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
+    statically_compatible_shape,
     to_numpy_array,
-    xp_take_along_axis,
     xp_take_first_n,
     xp_take_rows,
 )
@@ -27,7 +29,6 @@ from deepmd.dpmodel.binding import (
     layers,
     module_list,
     parameter_list,
-    set_buffer,
 )
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
@@ -52,6 +53,9 @@ from deepmd.dpmodel.neighbor.graph.env import (
 from deepmd.dpmodel.neighbor.graph.pairs import (
     grouped_edge_pairs,
 )
+from deepmd.dpmodel.neighbor.graph.segment import (
+    slot_occupancy,
+)
 from deepmd.dpmodel.neighbor.graph.selection import (
     TypeSlots,
     subslots,
@@ -69,320 +73,33 @@ from deepmd.dpmodel.serialization import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.stats.env_mat import (
-    EnvMatStatSe,
-)
-from deepmd.dpmodel.stats.environment import (
-    StatItem,
+    compute_env_stats,
 )
 
 from .attention import (
-    np_softmax,
+    masked_softmax,
 )
 from .descriptor import (
     DescriptorBlock,
     FeatureMapping,
     neighbor_capacity,
+    validate_axis_neuron,
 )
-
-
-def xp_transpose_01423(x: Array) -> Array:
-    xp = array_api_compat.array_namespace(x)
-    x_shape2 = x.shape[2]
-    x_shape3 = x.shape[3]
-    x_shape4 = x.shape[4]
-    x = xp.reshape(x, (x.shape[0], x.shape[1], x_shape2 * x_shape3, x_shape4))
-    x = xp.matrix_transpose(x)
-    x = xp.reshape(x, (x.shape[0], x.shape[1], x_shape4, x_shape2, x_shape3))
-    return x
-
-
-def xp_transpose_01342(x: Array) -> Array:
-    xp = array_api_compat.array_namespace(x)
-    x_shape2 = x.shape[2]
-    x_shape3 = x.shape[3]
-    x_shape4 = x.shape[4]
-    x = xp.reshape(x, (x.shape[0], x.shape[1], x_shape2, x_shape3 * x_shape4))
-    x = xp.matrix_transpose(x)
-    x = xp.reshape(x, (x.shape[0], x.shape[1], x_shape3, x_shape4, x_shape2))
-    return x
-
-
-def _statically_compatible_shape(
-    actual: tuple,
-    expected: tuple,
-) -> bool:
-    if len(actual) != len(expected):
-        return False
-    static_int = (int, np.integer)
-    return all(
-        not isinstance(actual_dim, static_int)
-        or not isinstance(expected_dim, static_int)
-        or actual_dim == expected_dim
-        for actual_dim, expected_dim in zip(actual, expected, strict=True)
-    )
-
-
-def get_residual(
-    _dim: int,
-    _scale: float,
-    _mode: str = "norm",
-    trainable: bool = True,
-    precision: str = "float64",
-    seed: int | list[int] | None = None,
-) -> Array:
-    """
-    Get residual tensor for one update vector.
-
-    Parameters
-    ----------
-    _dim : int
-        The dimension of the update vector.
-    _scale
-        The initial scale of the residual tensor. See `_mode` for details.
-    _mode
-        The mode of residual initialization for the residual tensor.
-        - "norm" (default): init residual using normal with `_scale` std.
-        - "const": init residual using element-wise constants of `_scale`.
-    trainable
-        Whether the projection weights are trainable. Frozen projections start
-        with zero residual scales. The scales have independent optimizer slots.
-    precision
-        The precision of the residual tensor.
-    """
-    residual = np.zeros(_dim, dtype=PRECISION_DICT[precision])
-    rng = np.random.default_rng(seed=seed)
-    if trainable:
-        if _mode == "norm":
-            residual = rng.normal(scale=_scale, size=_dim).astype(
-                PRECISION_DICT[precision]
-            )
-        elif _mode == "const":
-            residual.fill(_scale)
-        else:
-            raise RuntimeError(f"Unsupported initialization mode '{_mode}'!")
-    return residual
-
-
-def _make_nei_g1(
-    g1_ext: Array,
-    nlist: Array,
-) -> Array:
-    """
-    Make neighbor-wise atomic invariant rep.
-
-    Parameters
-    ----------
-    g1_ext
-        Extended atomic invariant rep, with shape [nf, nall, ng1].
-    nlist
-        Neighbor list, with shape [nf, nloc, nnei].
-
-    Returns
-    -------
-    gg1: Array
-        Neighbor-wise atomic invariant rep, with shape [nf, nloc, nnei, ng1].
-    """
-    xp = array_api_compat.array_namespace(g1_ext, nlist)
-    # nlist: nf x nloc x nnei
-    nf, nloc, nnei = nlist.shape
-    # g1_ext: nf x nall x ng1
-    ng1 = g1_ext.shape[-1]
-    # index: nf x (nloc x nnei) x ng1
-    index = xp.tile(xp.reshape(nlist, (nf, nloc * nnei, 1)), (1, 1, ng1))
-    # gg1  : nf x (nloc x nnei) x ng1
-    gg1 = xp_take_along_axis(g1_ext, index, axis=1)
-    # gg1  : nf x nloc x nnei x ng1
-    gg1 = xp.reshape(gg1, (nf, nloc, nnei, ng1))
-    return gg1
-
-
-def _apply_nlist_mask(
-    gg: Array,
-    nlist_mask: Array,
-) -> Array:
-    """
-    Apply nlist mask to neighbor-wise rep tensors.
-
-    Parameters
-    ----------
-    gg
-        Neighbor-wise rep tensors, with shape [nf, nloc, nnei, d].
-    nlist_mask
-        Neighbor list mask, where zero means no neighbor, with shape [nf, nloc, nnei].
-    """
-    xp = array_api_compat.array_namespace(gg, nlist_mask)
-    masked_gg = xp.where(nlist_mask[:, :, :, None], gg, xp.zeros_like(gg))
-    return masked_gg
-
-
-def _apply_switch(gg: Array, sw: Array) -> Array:
-    """
-    Apply switch function to neighbor-wise rep tensors.
-
-    Parameters
-    ----------
-    gg
-        Neighbor-wise rep tensors, with shape [nf, nloc, nnei, d].
-    sw
-        The switch function, which equals 1 within the rcut_smth range, smoothly decays from 1 to 0 between rcut_smth and rcut,
-        and remains 0 beyond rcut, with shape [nf, nloc, nnei].
-    """
-    # gg: nf x nloc x nnei x d
-    # sw: nf x nloc x nnei
-    return gg * sw[:, :, :, None]
-
-
-def _cal_hg(
-    g: Array,
-    h: Array,
-    nlist_mask: Array,
-    sw: Array,
-    smooth: bool = True,
-    epsilon: float = 1e-4,
-    use_sqrt_nnei: bool = True,
-) -> Array:
-    """
-    Calculate the transposed rotation matrix.
-
-    Parameters
-    ----------
-    g
-        Neighbor-wise/Pair-wise invariant rep tensors, with shape [nf, nloc, nnei, ng].
-    h
-        Neighbor-wise/Pair-wise equivariant rep tensors, with shape [nf, nloc, nnei, 3].
-    nlist_mask
-        Neighbor list mask, where zero means no neighbor, with shape [nf, nloc, nnei].
-    sw
-        The switch function, which equals 1 within the rcut_smth range, smoothly decays from 1 to 0 between rcut_smth and rcut,
-        and remains 0 beyond rcut, with shape [nf, nloc, nnei].
-    smooth
-        Whether to use smoothness in processes such as attention weights calculation.
-    epsilon
-        Protection of 1./nnei.
-    use_sqrt_nnei : bool, optional
-        Whether to use the square root of the number of neighbors for symmetrization_op normalization instead of using the number of neighbors directly.
-
-    Returns
-    -------
-    hg
-        The transposed rotation matrix, with shape [nf, nloc, 3, ng].
-    """
-    xp = array_api_compat.array_namespace(g, h, nlist_mask, sw)
-    # g: nf x nloc x nnei x ng
-    # h: nf x nloc x nnei x 3
-    # msk: nf x nloc x nnei
-    nf, nloc, nnei, _ = g.shape
-    ng = g.shape[-1]
-    # nf x nloc x nnei x ng
-    g = _apply_nlist_mask(g, nlist_mask)
-    if not smooth:
-        # nf x nloc
-        if not use_sqrt_nnei:
-            invnnei = 1.0 / (epsilon + xp.sum(xp.astype(nlist_mask, g.dtype), axis=-1))
-        else:
-            invnnei = 1.0 / (
-                epsilon + xp.sqrt(xp.sum(xp.astype(nlist_mask, g.dtype), axis=-1))
-            )
-        # nf x nloc x 1 x 1
-        invnnei = invnnei[:, :, xp.newaxis, xp.newaxis]
-    else:
-        g = _apply_switch(g, sw)
-        if not use_sqrt_nnei:
-            invnnei = (1.0 / float(nnei)) * xp.ones(
-                (nf, nloc, 1, 1), dtype=g.dtype, device=array_api_compat.device(g)
-            )
-        else:
-            invnnei = (1.0 / (float(nnei) ** 0.5)) * xp.ones(
-                (nf, nloc, 1, 1), dtype=g.dtype, device=array_api_compat.device(g)
-            )
-    # nf x nloc x 3 x ng
-    hg = xp.matmul(xp.matrix_transpose(h), g) * invnnei
-    return hg
-
-
-def _cal_grrg(hg: Array, axis_neuron: int) -> Array:
-    """
-    Calculate the atomic invariant rep.
-
-    Parameters
-    ----------
-    hg
-        The transposed rotation matrix, with shape [nf, nloc, 3, ng].
-    axis_neuron
-        Size of the submatrix.
-
-    Returns
-    -------
-    grrg
-        Atomic invariant rep, with shape [nf, nloc, (axis_neuron * ng)].
-    """
-    xp = array_api_compat.array_namespace(hg)
-    # nf x nloc x 3 x ng
-    nf, nloc, _, ng = hg.shape
-    # nf x nloc x 3 x axis
-    hgm = hg[..., :axis_neuron]
-    # nf x nloc x axis_neuron x ng
-    grrg = xp.matmul(xp.matrix_transpose(hgm), hg) / (3.0**1)
-    # nf x nloc x (axis_neuron * ng)
-    grrg = xp.reshape(grrg, (nf, nloc, axis_neuron * ng))
-    return grrg
-
-
-def symmetrization_op(
-    g: Array,
-    h: Array,
-    nlist_mask: Array,
-    sw: Array,
-    axis_neuron: int,
-    smooth: bool = True,
-    epsilon: float = 1e-4,
-    use_sqrt_nnei: bool = True,
-) -> Array:
-    """
-    Symmetrization operator to obtain atomic invariant rep.
-
-    Parameters
-    ----------
-    g
-        Neighbor-wise/Pair-wise invariant rep tensors, with shape [nf, nloc, nnei, ng].
-    h
-        Neighbor-wise/Pair-wise equivariant rep tensors, with shape [nf, nloc, nnei, 3].
-    nlist_mask
-        Neighbor list mask, where zero means no neighbor, with shape [nf, nloc, nnei].
-    sw
-        The switch function, which equals 1 within the rcut_smth range, smoothly decays from 1 to 0 between rcut_smth and rcut,
-        and remains 0 beyond rcut, with shape [nf, nloc, nnei].
-    axis_neuron
-        Size of the submatrix.
-    smooth
-        Whether to use smoothness in processes such as attention weights calculation.
-    epsilon
-        Protection of 1./nnei.
-    use_sqrt_nnei : bool, optional
-        Whether to use the square root of the number of neighbors for symmetrization_op normalization instead of using the number of neighbors directly.
-
-    Returns
-    -------
-    grrg
-        Atomic invariant rep, with shape [nf, nloc, (axis_neuron * ng)].
-    """
-    # g: nf x nloc x nnei x ng
-    # h: nf x nloc x nnei x 3
-    # msk: nf x nloc x nnei
-    nf, nloc, nnei, _ = g.shape
-    # nf x nloc x 3 x ng
-    hg = _cal_hg(
-        g,
-        h,
-        nlist_mask,
-        sw,
-        smooth=smooth,
-        epsilon=epsilon,
-        use_sqrt_nnei=use_sqrt_nnei,
-    )
-    # nf x nloc x (axis_neuron x ng)
-    grrg = _cal_grrg(hg, axis_neuron)
-    return grrg
+from .message_passing import (
+    _DEGREE_EPS,
+    MessagePassingLayer,
+    _apply_nlist_mask,
+    _cal_grrg,
+    _cal_hg,
+    _make_nei_g1,
+    _neighbor_scale,
+    combine_updates,
+    get_residual,
+    local_feature_mapping,
+    restore_layers,
+    symmetrization_op,
+    validate_update,
+)
 
 
 def _cal_hg_graph(
@@ -394,7 +111,7 @@ def _cal_hg_graph(
     n_total: int,
     nnei: int,
     smooth: bool = True,
-    epsilon: float = 1e-4,
+    epsilon: float = _DEGREE_EPS,
     use_sqrt_nnei: bool = True,
 ) -> Array:
     """Graph twin of :func:`_cal_hg`: hg[n, a, b] = sum_{e: dst(e)=n} h_e[a] g_e[b].
@@ -429,40 +146,14 @@ def _cal_hg_graph(
     """
     xp = array_api_compat.array_namespace(g, h)
     g = g * xp.astype(edge_mask[:, None], g.dtype)
-    if not smooth:
-        deg = segment_sum(xp.astype(edge_mask, g.dtype), dst, n_total)  # (N,)
-        if not use_sqrt_nnei:
-            invnnei = 1.0 / (epsilon + deg)
-        else:
-            invnnei = 1.0 / (epsilon + xp.sqrt(deg))
-        invnnei = invnnei[:, None, None]
-    else:
+    degree = None
+    if smooth:
         g = g * sw[:, None]
-        invnnei = 1.0 / float(nnei) if not use_sqrt_nnei else 1.0 / (float(nnei) ** 0.5)
-    hg = segment_sum(h[:, :, None] * g[:, None, :], dst, n_total)  # (N, 3, ng)
-    return hg * invnnei
-
-
-def _cal_grrg_graph(hg: Array, axis_neuron: int) -> Array:
-    """Graph twin of :func:`_cal_grrg` (node-local, no neighbor axis).
-
-    Parameters
-    ----------
-    hg
-        Transposed rotation matrix per node, with shape [n_total, 3, ng].
-    axis_neuron
-        Size of the submatrix of hg (embedding matrix).
-
-    Returns
-    -------
-    grrg : Array
-        Atomic invariant rep, with shape [n_total, axis_neuron * ng].
-    """
-    xp = array_api_compat.array_namespace(hg)
-    n, _, ng = hg.shape
-    hgm = hg[..., :axis_neuron]  # (N, 3, axis)
-    grrg = xp.matmul(xp.matrix_transpose(hgm), hg) / (3.0**1)  # (N, axis, ng)
-    return xp.reshape(grrg, (n, axis_neuron * ng))
+    else:
+        degree = segment_sum(xp.astype(edge_mask, g.dtype), dst, n_total)[:, None, None]
+    scale = _neighbor_scale(nnei, degree, use_sqrt_nnei, epsilon)
+    hg = segment_sum(h[:, :, None] * g[:, None, :], dst, n_total)
+    return hg * scale
 
 
 def symmetrization_op_graph(
@@ -475,41 +166,10 @@ def symmetrization_op_graph(
     nnei: int,
     axis_neuron: int,
     smooth: bool = True,
-    epsilon: float = 1e-4,
+    epsilon: float = _DEGREE_EPS,
     use_sqrt_nnei: bool = True,
 ) -> Array:
-    """Graph twin of :func:`symmetrization_op`.
-
-    Parameters
-    ----------
-    g
-        Flat edge-wise invariant rep, with shape [n_edge, ng].
-    h
-        Flat edge-wise equivariant rep, with shape [n_edge, 3].
-    edge_mask
-        Edge mask, where zero means no edge, with shape [n_edge].
-    sw
-        The switch function per edge, with shape [n_edge].
-    dst
-        Destination (center) node index of each edge, with shape [n_edge].
-    n_total
-        Total number of nodes.
-    nnei
-        The block sel (the smooth-branch normalization constant).
-    axis_neuron
-        Size of the submatrix of hg (embedding matrix).
-    smooth
-        Whether to use the smooth (sw-weighted, sel-normalized) branch.
-    epsilon
-        Degree-normalization protection for the non-smooth branch.
-    use_sqrt_nnei
-        Whether to normalize by sqrt(nnei) instead of nnei.
-
-    Returns
-    -------
-    grrg : Array
-        Atomic invariant rep, with shape [n_total, axis_neuron * ng].
-    """
+    """Compute rotational invariants by reducing edges onto their centers."""
     hg = _cal_hg_graph(
         g,
         h,
@@ -522,50 +182,56 @@ def symmetrization_op_graph(
         epsilon=epsilon,
         use_sqrt_nnei=use_sqrt_nnei,
     )
-    return _cal_grrg_graph(hg, axis_neuron)
+    return _cal_grrg(hg, axis_neuron)
 
 
-def _smooth_attention(
-    logits: Array,
-    query: Array,
-    mask: Array,
-    n_queries: int,
-    sel: int,
-    shift: float,
-    key_switch: Array,
-    vacant_count: Array | None,
-    query_switch: Array | None = None,
-) -> Array:
-    """Weight keys by the cutoff envelope before and after normalization.
+class _SmoothAttention(NamedTuple):
+    """Cutoff envelopes and slot occupancy shared by all layers of a block."""
 
-    Edge queries also carry an envelope, constant across the keys in their
-    row. At a vanishing key envelope the logit reaches ``-shift``, the
-    contribution of one vacant key to the softmax.
-    """
-    xp = array_api_compat.array_namespace(logits)
-    logits = logits + shift
-    if query_switch is not None:
-        logits = logits * query_switch[:, None]
-    logits = logits * key_switch[:, None] - shift
-    # Only full neighborhoods can exceed sel. Their signed count requires
-    # the key envelope to keep the denominator positive and continuous.
-    phantom_count = None
-    if vacant_count is None:
-        degree = segment_sum(xp.astype(mask, logits.dtype), query, n_queries)
-        phantom_count = sel - degree
-    weights = segment_softmax(
-        logits,
-        query,
-        n_queries,
-        mask=mask,
-        phantom_count=phantom_count,
-        phantom_logit=-shift,
-        slot_weight=key_switch if vacant_count is None else None,
-        vacant_count=vacant_count,
-    )
-    if query_switch is not None:
-        weights = weights * query_switch[:, None]
-    return weights * key_switch[:, None]
+    key_switch: Array
+    vacant_count: Array
+    occupancy: Array | None = None
+    query_switch: Array | None = None
+
+    @classmethod
+    def full(cls, sw: Array, dst: Array, n_total: int, capacity: int) -> Self:
+        """Assign slots once per center, with zero switch on masked edges."""
+        occupancy, vacant = slot_occupancy(sw, dst, n_total, capacity)
+        return cls(sw, vacant, occupancy)
+
+    def for_pairs(self, dst: Array, query: Array, key: Array) -> Self:
+        """Each edge query sees all keys of its center, including itself."""
+        return type(self)(
+            xp_take_rows(self.key_switch, key),
+            xp_take_rows(self.vacant_count, dst),
+            None if self.occupancy is None else xp_take_rows(self.occupancy, key),
+            xp_take_rows(self.key_switch, query),
+        )
+
+    def normalize(
+        self, logits: Array, query: Array, mask: Array, n_queries: int, shift: float
+    ) -> Array:
+        """Apply the envelopes before and after the segmented softmax.
+
+        An edge query carries an envelope constant across its row. At a
+        vanishing key envelope the logit reaches the vacant logit -shift.
+        """
+        logits = logits + shift
+        if self.query_switch is not None:
+            logits = logits * self.query_switch[:, None]
+        logits = logits * self.key_switch[:, None] - shift
+        weights = segment_softmax(
+            logits,
+            query,
+            n_queries,
+            mask=mask,
+            phantom_logit=-shift,
+            vacant_count=self.vacant_count,
+            occupancy=self.occupancy,
+        )
+        if self.query_switch is not None:
+            weights = weights * self.query_switch[:, None]
+        return weights * self.key_switch[:, None]
 
 
 class Atten2Map(NativeOP):
@@ -646,7 +312,7 @@ class Atten2Map(NativeOP):
         g2qk = self.mapqk(g2)
         g2qk = xp.reshape(g2qk, (nf, nloc, nnei, nd, nh * 2))
         # nf x nloc x (nh x 2) x nnei x nd
-        g2qk = xp_transpose_01423(g2qk)
+        g2qk = xp.permute_dims(g2qk, (0, 1, 4, 2, 3))
         # nf x nloc x nh x nnei x nd
         g2q = g2qk[:, :, :nh, :, :]
         g2k = g2qk[:, :, nh:, :, :]
@@ -665,35 +331,31 @@ class Atten2Map(NativeOP):
             ] - self.attnw_shift
         else:
             attnw = xp.where(attnw_mask, xp.full_like(attnw, -xp.inf), attnw)
-        attnw = np_softmax(attnw, axis=-1)
+        attnw = masked_softmax(attnw, axis=-1)
         attnw = xp.where(attnw_mask, xp.zeros_like(attnw), attnw)
         # nf x nloc x nh x nnei x nnei
         attnw = xp.where(attnw_mask_c, xp.zeros_like(attnw), attnw)
         if self.smooth:
             attnw = attnw * sw[:, :, None, :, None] * sw[:, :, None, None, :]
         # The same angular product gates logits and weights the output.
-        return xp_transpose_01342(attnw * (h2h2t[:, :, None, :, :] / 3.0**0.5))
+        weights = attnw * (h2h2t[:, :, None, :, :] / 3.0**0.5)
+        return xp.permute_dims(weights, (0, 1, 3, 4, 2))
 
     def call_graph(
         self,
         g2: Array,
         h2: Array,
-        sw: Array,
         q_e: Array,
         k_e: Array,
         pair_mask: Array,
         e_tot: int,
-        sel: int,
-        *,
-        vacant_count: Array | None = None,
+        attention: _SmoothAttention | None,
     ) -> Array:
-        """Graph twin of :meth:`call`: per-pair attention map over edges sharing a center.
+        """Compute attention between pairs of edges that share a center.
 
-        The dense (nnei, nnei) square becomes ordered+self edge pairs; the
-        softmax over the key axis becomes a segment_softmax grouped by the
-        query edge. The dense post-softmax query-row AND key-column zeroing
-        both collapse to ``pair_mask`` (a pair is real iff BOTH edges are
-        real).
+        Each query edge attends to all edges of its center, including
+        itself. The pair mask selects entries for which both query and
+        key edges are active.
 
         Parameters
         ----------
@@ -701,8 +363,6 @@ class Atten2Map(NativeOP):
             Flat edge-wise pair invariant rep, with shape [n_edge, ng2].
         h2
             Flat edge-wise pair equivariant rep, with shape [n_edge, 3].
-        sw
-            The switch function per edge, with shape [n_edge].
         q_e
             Query edge index of each pair, with shape [n_pair].
         k_e
@@ -711,11 +371,8 @@ class Atten2Map(NativeOP):
             Pair validity (both edges real), with shape [n_pair].
         e_tot
             Total number of edges (the number of softmax segments).
-        sel
-            The block sel: the fixed dense softmax width used for the
-            phantom-count compensation of the smooth branch.
-        vacant_count
-            Vacant keys per query edge for a bounded neighborhood.
+        attention
+            Smooth attention inputs per query edge, or None for ordinary softmax.
 
         Returns
         -------
@@ -725,8 +382,8 @@ class Atten2Map(NativeOP):
         Notes
         -----
         Smooth attention includes every vacant key in the denominator at
-        ``exp(-attnw_shift)``. Full neighborhoods use signed counts to
-        preserve continuity when an edge crosses the cutoff beyond ``sel``.
+        ``exp(-attnw_shift)``. Full neighborhoods share fractional slot
+        occupancy as edges cross the cutoff beyond ``sel``.
         """
         xp = array_api_compat.array_namespace(g2, h2)
         e_ax = g2.shape[0]
@@ -743,32 +400,13 @@ class Atten2Map(NativeOP):
         h2h2t = xp.sum(xp.take(h2, q_e, axis=0) * xp.take(h2, k_e, axis=0), axis=-1)
         if self.has_gate:
             attnw = attnw * h2h2t[:, None]
-        if self.smooth:
-            sw_q = xp.take(sw, q_e, axis=0)
-            sw_k = xp.take(sw, k_e, axis=0)
-            attnw = _smooth_attention(
-                attnw,
-                q_e,
-                pair_mask,
-                e_tot,
-                sel,
-                self.attnw_shift,
-                sw_k,
-                vacant_count,
-                query_switch=sw_q,
-            )
+        if attention is not None:
+            attnw = attention.normalize(attnw, q_e, pair_mask, e_tot, self.attnw_shift)
         else:
             attnw = segment_softmax(attnw, q_e, e_tot, mask=pair_mask)
         return attnw * (h2h2t[:, None] / 3.0**0.5)
 
     def serialize(self) -> dict:
-        """Serialize the networks to a dict.
-
-        Returns
-        -------
-        dict
-            The serialized networks.
-        """
         return {
             "@class": "Atten2Map",
             "@version": 1,
@@ -784,13 +422,6 @@ class Atten2Map(NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict) -> "Atten2Map":
-        """Deserialize the networks from a dict.
-
-        Parameters
-        ----------
-        data : dict
-            The dict to deserialize from.
-        """
         data = data.copy()
         check_version_compatibility(data.pop("@version"), 1, 1)
         data.pop("@class")
@@ -852,14 +483,13 @@ class Atten2MultiHeadApply(NativeOP):
         g2v = self.mapv(g2)
         g2v = xp.reshape(g2v, (nf, nloc, nnei, ng2, nh))
         # nf x nloc x nh x nnei x ng2
-        g2v = xp_transpose_01423(g2v)
-        # g2v = np.linalg.norm(g2v, axis=-1)
+        g2v = xp.permute_dims(g2v, (0, 1, 4, 2, 3))
         # nf x nloc x nh x nnei x nnei
-        AA = xp_transpose_01423(AA)
+        AA = xp.permute_dims(AA, (0, 1, 4, 2, 3))
         # nf x nloc x nh x nnei x ng2
         ret = xp.matmul(AA, g2v)
         # nf x nloc x nnei x ng2 x nh
-        ret = xp_transpose_01342(ret)
+        ret = xp.permute_dims(ret, (0, 1, 3, 4, 2))
         ret = xp.reshape(ret, (nf, nloc, nnei, (ng2 * nh)))
         # nf x nloc x nnei x ng2
         return self.head_map(ret)
@@ -897,13 +527,6 @@ class Atten2MultiHeadApply(NativeOP):
         return self.head_map(ret)  # (E, ng2)
 
     def serialize(self) -> dict:
-        """Serialize the networks to a dict.
-
-        Returns
-        -------
-        dict
-            The serialized networks.
-        """
         return {
             "@class": "Atten2MultiHeadApply",
             "@version": 1,
@@ -916,13 +539,6 @@ class Atten2MultiHeadApply(NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict) -> "Atten2MultiHeadApply":
-        """Deserialize the networks from a dict.
-
-        Parameters
-        ----------
-        data : dict
-            The dict to deserialize from.
-        """
         data = data.copy()
         check_version_compatibility(data.pop("@version"), 1, 1)
         data.pop("@class")
@@ -936,6 +552,9 @@ class Atten2MultiHeadApply(NativeOP):
 
 class Atten2EquiVarApply(NativeOP):
     r"""Equivariant attention application preserving rotation laws.
+
+    ``input_dim`` records the invariant pair width. The head map combines
+    attention heads independently for each Cartesian component.
 
     For attention matrix :math:`A_{ijk}^{(h)}` and equivariant neighbor vectors
     :math:`\mathbf h_{ik}`, each head produces
@@ -976,18 +595,11 @@ class Atten2EquiVarApply(NativeOP):
         h2: Array,  # nf x nloc x nnei x 3
     ) -> Array:
         xp = array_api_compat.array_namespace(AA, h2)
-        nf, nloc, nnei, _ = h2.shape
-        nh = self.head_num
-        # nf x nloc x nh x nnei x nnei
-        AA = xp_transpose_01423(AA)
-        h2m = xp.expand_dims(h2, axis=2)
-        # nf x nloc x nh x nnei x 3
-        h2m = xp.tile(h2m, (1, 1, nh, 1, 1))
-        # nf x nloc x nh x nnei x 3
-        ret = xp.matmul(AA, h2m)
+        # Broadcast each Cartesian vector over the attention heads.
+        AA = xp.permute_dims(AA, (0, 1, 4, 2, 3))
+        ret = xp.matmul(AA, h2[:, :, None, :, :])
         # nf x nloc x nnei x 3 x nh
-        ret = xp_transpose_01342(ret)
-        ret = xp.reshape(ret, (nf, nloc, nnei, 3, nh))
+        ret = xp.permute_dims(ret, (0, 1, 3, 4, 2))
         # nf x nloc x nnei x 3
         return xp.squeeze(self.head_map(ret), axis=-1)
 
@@ -1021,13 +633,6 @@ class Atten2EquiVarApply(NativeOP):
         return xp.squeeze(self.head_map(ret), axis=-1)  # (E, 3)
 
     def serialize(self) -> dict:
-        """Serialize the networks to a dict.
-
-        Returns
-        -------
-        dict
-            The serialized networks.
-        """
         return {
             "@class": "Atten2EquiVarApply",
             "@version": 1,
@@ -1039,13 +644,6 @@ class Atten2EquiVarApply(NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict) -> "Atten2EquiVarApply":
-        """Deserialize the networks from a dict.
-
-        Parameters
-        ----------
-        data : dict
-            The dict to deserialize from.
-        """
         data = data.copy()
         check_version_compatibility(data.pop("@version"), 1, 1)
         data.pop("@class")
@@ -1132,9 +730,8 @@ class LocalAtten(NativeOP):
         # nf x nloc x nnei x (nd+ni) x nh
         gg1kv = self.mapkv(gg1)
         gg1kv = xp.reshape(gg1kv, (nf, nloc, nnei, nd + ni, nh))
-        gg1kv = xp_transpose_01423(gg1kv)
+        gg1kv = xp.permute_dims(gg1kv, (0, 1, 4, 2, 3))
         # nf x nloc x nh x nnei x nd, nf x nloc x nh x nnei x ng1
-        # gg1k, gg1v = xp.split(gg1kv, [nd], axis=-1)
         gg1k = gg1kv[:, :, :, :, :nd]
         gg1v = gg1kv[:, :, :, :, nd:]
 
@@ -1153,7 +750,7 @@ class LocalAtten(NativeOP):
             ) - self.attnw_shift
         else:
             attnw = xp.where(attnw_mask, xp.full_like(attnw, -xp.inf), attnw)
-        attnw = np_softmax(attnw, axis=-1)
+        attnw = masked_softmax(attnw, axis=-1)
         attnw = xp.where(attnw_mask, xp.zeros_like(attnw), attnw)
         if self.smooth:
             attnw = attnw * xp.expand_dims(sw, axis=-2)
@@ -1171,17 +768,11 @@ class LocalAtten(NativeOP):
         g1: Array,
         gg1: Array,
         edge_mask: Array,
-        sw: Array,
         dst: Array,
         n_total: int,
-        sel: int,
-        *,
-        vacant_count: Array | None = None,
+        attention: _SmoothAttention | None,
     ) -> Array:
-        """Graph twin of :meth:`call`: per-center attention over its edges.
-
-        The dense softmax over the neighbor axis becomes a segment_softmax
-        over ``dst``.
+        """Compute attention over the incoming edges of each center.
 
         Parameters
         ----------
@@ -1192,18 +783,13 @@ class LocalAtten(NativeOP):
             [n_edge, ng1].
         edge_mask
             Edge mask, where zero means no edge, with shape [n_edge].
-        sw
-            The switch function per edge, with shape [n_edge].
         dst
             Destination (center) node index of each edge, with shape
             [n_edge].
         n_total
             Total number of nodes (the number of softmax segments).
-        sel
-            The block sel: the fixed dense softmax width used for the
-            phantom-count compensation of the smooth branch.
-        vacant_count
-            Vacant keys per center for a bounded neighborhood.
+        attention
+            Smooth attention inputs per center, or None for ordinary softmax.
 
         Returns
         -------
@@ -1222,9 +808,9 @@ class LocalAtten(NativeOP):
         gg1k = gg1kv[:, :nd, :]  # (E, nd, nh)
         gg1v = gg1kv[:, nd:, :]  # (E, ni, nh)
         attnw = xp.sum(xp.take(g1q, dst, axis=0) * gg1k, axis=1) / nd**0.5  # (E, nh)
-        if self.smooth:
-            attnw = _smooth_attention(
-                attnw, dst, edge_mask, n_total, sel, self.attnw_shift, sw, vacant_count
+        if attention is not None:
+            attnw = attention.normalize(
+                attnw, dst, edge_mask, n_total, self.attnw_shift
             )
         else:
             attnw = segment_softmax(attnw, dst, n_total, mask=edge_mask)
@@ -1235,13 +821,6 @@ class LocalAtten(NativeOP):
         return self.head_map(ret)  # (N, ng1)
 
     def serialize(self) -> dict:
-        """Serialize the networks to a dict.
-
-        Returns
-        -------
-        dict
-            The serialized networks.
-        """
         return {
             "@class": "LocalAtten",
             "@version": 1,
@@ -1258,13 +837,6 @@ class LocalAtten(NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict) -> "LocalAtten":
-        """Deserialize the networks from a dict.
-
-        Parameters
-        ----------
-        data : dict
-            The dict to deserialize from.
-        """
         data = data.copy()
         check_version_compatibility(data.pop("@version"), 1, 1)
         data.pop("@class")
@@ -1278,9 +850,56 @@ class LocalAtten(NativeOP):
         return obj
 
 
-class RepformerLayer(NativeOP):
+def _layer_options(owner: "RepformerLayer | DescrptBlockRepformers") -> dict:
+    """Use the same settings for layer construction and standalone records."""
+    return {
+        "rcut": owner.rcut,
+        "rcut_smth": owner.rcut_smth,
+        "sel": owner.sel,
+        "ntypes": owner.ntypes,
+        "g1_dim": owner.g1_dim,
+        "g2_dim": owner.g2_dim,
+        "axis_neuron": owner.axis_neuron,
+        "update_g1_has_conv": owner.update_g1_has_conv,
+        "update_g1_has_drrd": owner.update_g1_has_drrd,
+        "update_g1_has_grrg": owner.update_g1_has_grrg,
+        "update_g1_has_attn": owner.update_g1_has_attn,
+        "update_g2_has_g1g1": owner.update_g2_has_g1g1,
+        "update_g2_has_attn": owner.update_g2_has_attn,
+        "update_h2": owner.update_h2,
+        "attn1_hidden": owner.attn1_hidden,
+        "attn1_nhead": owner.attn1_nhead,
+        "attn2_hidden": owner.attn2_hidden,
+        "attn2_nhead": owner.attn2_nhead,
+        "attn2_has_gate": owner.attn2_has_gate,
+        "activation_function": owner.activation_function,
+        "update_style": owner.update_style,
+        "smooth": owner.smooth,
+        "precision": owner.precision,
+        "trainable_ln": owner.trainable_ln,
+        "use_sqrt_nnei": owner.use_sqrt_nnei,
+        "g1_out_conv": owner.g1_out_conv,
+        "g1_out_mlp": owner.g1_out_mlp,
+        "ln_eps": owner.ln_eps,
+    }
+
+
+class RepformerLayer(MessagePassingLayer):
     r"""Residual representation update :math:`(G_1,G_2,H_2)^{l+1}=\Phi_l(...)`."""
 
+    _projections = (
+        "linear1",
+        "linear2",
+        "g1_self_mlp",
+        "proj_g1g2",
+        "proj_g1g1g2",
+        "attn2g_map",
+        "attn2_mh_apply",
+        "attn2_lm",
+        "attn2_ev_apply",
+        "loc_attn",
+    )
+    _residuals = ("g1_residual", "g2_residual", "h2_residual")
     _attn2g_map_cls = Atten2Map
     _attn2_mh_apply_cls = Atten2MultiHeadApply
     _attn2_ev_apply_cls = Atten2EquiVarApply
@@ -1323,15 +942,12 @@ class RepformerLayer(NativeOP):
         trainable: bool = True,
     ) -> None:
         super().__init__()
-        self.epsilon = 1e-4  # protection of 1./nnei
         self.rcut = rcut
         self.rcut_smth = rcut_smth
         self.ntypes = ntypes
         sel = [sel] if isinstance(sel, int) else sel
-        self.nnei = sum(sel)
         assert len(sel) == 1
         self.sel = sel
-        self.sec = self.sel
         self.axis_neuron = axis_neuron
         self.activation_function = activation_function
         self.act = get_activation_fn(self.activation_function)
@@ -1362,14 +978,15 @@ class RepformerLayer(NativeOP):
         self.ln_eps = ln_eps
         self.precision = precision
 
-        assert update_residual_init in ("norm", "const"), (
-            "Expected 'norm' or 'const' for update_residual_init, "
-            f"got {update_residual_init!r}."
-        )
+        validate_update(update_style, update_residual_init)
+        if update_g1_has_grrg:
+            validate_axis_neuron(axis_neuron, g2_dim, "g2_dim")
+        if update_g1_has_drrd:
+            validate_axis_neuron(axis_neuron, g1_dim, "g1_dim")
         residual = partial(
             get_residual,
-            _scale=update_residual,
-            _mode=update_residual_init,
+            scale=update_residual,
+            mode=update_residual_init,
             precision=precision,
             trainable=trainable,
         )
@@ -1377,18 +994,20 @@ class RepformerLayer(NativeOP):
         g2_residual = []
         h2_residual = []
 
-        if self.update_style == "res_residual":
-            g1_residual.append(residual(g1_dim, seed=child_seed(seed, 0)))
-
         g1_in_dim = self.cal_1_dim(g1_dim, g2_dim, self.axis_neuron)
         linear = layers(self).NativeLayer
-        self.linear1 = linear(
-            g1_in_dim,
-            g1_dim,
-            precision=precision,
-            seed=child_seed(seed, 1),
-            trainable=trainable,
-        )
+        if g1_in_dim > 0:
+            if self.update_style == "res_residual":
+                g1_residual.append(residual(g1_dim, seed=child_seed(seed, 0)))
+            self.linear1 = linear(
+                g1_in_dim,
+                g1_dim,
+                precision=precision,
+                seed=child_seed(seed, 1),
+                trainable=trainable,
+            )
+        else:
+            self.linear1 = None
         self.linear2 = None
         self.proj_g1g2 = None
         self.proj_g1g1g2 = None
@@ -1520,25 +1139,12 @@ class RepformerLayer(NativeOP):
             ret += g2d
         return ret
 
-    def _update_h2(
-        self,
-        h2: Array,
-        attn: Array,
-    ) -> Array:
-        """
-        Calculate the attention weights update for pair-wise equivariant rep.
-
-        Parameters
-        ----------
-        h2
-            Pair-wise equivariant rep tensors, with shape nf x nloc x nnei x 3.
-        attn
-            Attention weights from g2 attention, with shape nf x nloc x nnei x nnei x nh2.
-        """
-        assert self.attn2_ev_apply is not None
-        # nf x nloc x nnei x nh2
-        h2_1 = self.attn2_ev_apply(attn, h2)
-        return h2_1
+    def _convolution_features(self, gg1: Array, g2: Array) -> tuple[Array, Array]:
+        """Match widths before the elementwise convolution product."""
+        assert self.proj_g1g2 is not None
+        if self.g1_out_conv:
+            return gg1, self.proj_g1g2(g2)
+        return self.proj_g1g2(gg1), g2
 
     def _update_g1_conv(
         self,
@@ -1547,58 +1153,17 @@ class RepformerLayer(NativeOP):
         nlist_mask: Array,
         sw: Array,
     ) -> Array:
-        """
-        Calculate the convolution update for atomic invariant rep.
-
-        Parameters
-        ----------
-        gg1
-            Neighbor-wise atomic invariant rep, with shape nf x nloc x nnei x ng1.
-        g2
-            Pair invariant rep, with shape nf x nloc x nnei x ng2.
-        nlist_mask
-            Neighbor list mask, where zero means no neighbor, with shape nf x nloc x nnei.
-        sw
-            The switch function, which equals 1 within the rcut_smth range, smoothly decays from 1 to 0 between rcut_smth and rcut,
-            and remains 0 beyond rcut, with shape nf x nloc x nnei.
-        """
+        """Sum masked products over the fixed neighbor slots."""
         xp = array_api_compat.array_namespace(gg1, g2, nlist_mask, sw)
-        assert self.proj_g1g2 is not None
-        nf, nloc, nnei, _ = g2.shape
-        ng1 = gg1.shape[-1]
-        ng2 = g2.shape[-1]
-        if not self.g1_out_conv:
-            # gg1  : nf x nloc x nnei x ng2
-            gg1 = self.proj_g1g2(gg1)
-            gg1 = xp.reshape(gg1, (nf, nloc, nnei, ng2))
-        else:
-            # gg1  : nf x nloc x nnei x ng1
-            gg1 = xp.reshape(gg1, (nf, nloc, nnei, ng1))
-        # nf x nloc x nnei x ng2/ng1
+        gg1, g2 = self._convolution_features(gg1, g2)
         gg1 = _apply_nlist_mask(gg1, nlist_mask)
-        if not self.smooth:
-            # normalized by number of neighbors, not smooth
-            # nf x nloc
-            invnnei = 1.0 / (
-                self.epsilon + xp.sum(xp.astype(nlist_mask, gg1.dtype), axis=-1)
-            )
-            # nf x nloc x 1
-            invnnei = invnnei[:, :, xp.newaxis]
+        degree = None
+        if self.smooth:
+            gg1 = gg1 * sw[..., None]
         else:
-            gg1 = _apply_switch(gg1, sw)
-            invnnei = (1.0 / float(nnei)) * xp.ones(
-                (nf, nloc, 1), dtype=gg1.dtype, device=array_api_compat.device(gg1)
-            )
-        if not self.g1_out_conv:
-            # nf x nloc x ng2
-            g1_11 = xp.sum(g2 * gg1, axis=2) * invnnei
-        else:
-            # nf x nloc x ng1
-            g2 = self.proj_g1g2(g2)
-            g2 = xp.reshape(g2, (nf, nloc, nnei, ng1))
-            # nb x nloc x ng1
-            g1_11 = xp.sum(g2 * gg1, axis=2) * invnnei
-        return g1_11
+            degree = xp.sum(xp.astype(nlist_mask, gg1.dtype), axis=-1)[..., None]
+        scale = _neighbor_scale(g2.shape[2], degree, use_sqrt=False)
+        return xp.sum(g2 * gg1, axis=2) * scale
 
     def _update_g1_conv_graph(
         self,
@@ -1610,53 +1175,21 @@ class RepformerLayer(NativeOP):
         n_total: int,
         nnei: int,
     ) -> Array:
-        """
-        Graph twin of :meth:`_update_g1_conv` (segment_sum over dst).
+        """Sum products by center, using capacity ``nnei`` for smooth normalization.
 
-        Parameters
-        ----------
-        gg1
-            Edge-wise atomic invariant rep, with shape [n_edge, ng1].
-        g2
-            Edge-wise pair invariant rep, with shape [n_edge, ng2].
-        edge_mask
-            Edge mask, where zero means no edge, with shape [n_edge].
-        sw
-            The switch function, with shape [n_edge].
-        dst
-            Destination (center) node index of each edge, with shape [n_edge].
-        n_total
-            Total number of nodes.
-        nnei
-            The block sel: the smooth-branch normalization constant AND the
-            fixed dense softmax width for the attention phantom-count
-            compensation (see :meth:`Atten2Map.call_graph`).
-
-        Returns
-        -------
-        g1_conv : Array
-            Convolution-updated node channel, with shape [n_total, ng1].
+        The output width is ng1 for a separate convolution update and ng2
+        for the concatenated update.
         """
         xp = array_api_compat.array_namespace(gg1, g2, edge_mask, sw)
-        assert self.proj_g1g2 is not None
-        if not self.g1_out_conv:
-            # gg1  : n_edge x ng2
-            gg1 = self.proj_g1g2(gg1)
-        # else gg1  : n_edge x ng1
+        gg1, g2 = self._convolution_features(gg1, g2)
         gg1 = gg1 * xp.astype(edge_mask[:, None], gg1.dtype)
-        if not self.smooth:
-            # normalized by number of neighbors, not smooth
-            deg = segment_sum(xp.astype(edge_mask, gg1.dtype), dst, n_total)  # (N,)
-            invnnei = (1.0 / (self.epsilon + deg))[:, None]  # (N, 1)
-        else:
+        degree = None
+        if self.smooth:
             gg1 = gg1 * sw[:, None]
-            invnnei = 1.0 / float(nnei)
-        if not self.g1_out_conv:
-            # (N, ng2)
-            return segment_sum(g2 * gg1, dst, n_total) * invnnei
-        # (N, ng1)
-        g2p = self.proj_g1g2(g2)
-        return segment_sum(g2p * gg1, dst, n_total) * invnnei
+        else:
+            degree = segment_sum(xp.astype(edge_mask, gg1.dtype), dst, n_total)[:, None]
+        scale = _neighbor_scale(nnei, degree, use_sqrt=False)
+        return segment_sum(g2 * gg1, dst, n_total) * scale
 
     def _update_g2_g1g1(
         self,
@@ -1665,65 +1198,86 @@ class RepformerLayer(NativeOP):
         nlist_mask: Array,  # nf x nloc x nnei
         sw: Array,  # nf x nloc x nnei
     ) -> Array:
-        """
-        Update the g2 using element-wise dot g1_i * g1_j.
-
-        Parameters
-        ----------
-        g1
-            Atomic invariant rep, with shape nf x nloc x ng1.
-        gg1
-            Neighbor-wise atomic invariant rep, with shape nf x nloc x nnei x ng1.
-        nlist_mask
-            Neighbor list mask, where zero means no neighbor, with shape nf x nloc x nnei.
-        sw
-            The switch function, which equals 1 within the rcut_smth range, smoothly decays from 1 to 0 between rcut_smth and rcut,
-            and remains 0 beyond rcut, with shape nf x nloc x nnei.
-        """
-        xp = array_api_compat.array_namespace(g1, gg1, nlist_mask, sw)
-        ret = xp.expand_dims(g1, axis=-2) * gg1
-        # nf x nloc x nnei x ng1
-        ret = _apply_nlist_mask(ret, nlist_mask)
-        if self.smooth:
-            ret = _apply_switch(ret, sw)
-        return ret
+        """Multiply endpoint features and zero the unoccupied neighbor slots."""
+        ret = _apply_nlist_mask(g1[..., None, :] * gg1, nlist_mask)
+        return ret * sw[..., None] if self.smooth else ret
 
     def _update_g2_g1g1_graph(
         self,
         g1: Array,
-        src: Array,
+        gg1: Array,
         dst: Array,
         edge_mask: Array,
         sw: Array,
     ) -> Array:
-        """
-        Graph twin of :meth:`_update_g2_g1g1`: per-edge g1_center * g1_neighbor.
-
-        Parameters
-        ----------
-        g1
-            Atomic invariant rep, with shape [n_total, ng1].
-        src
-            Source (neighbor) node index of each edge, with shape [n_edge].
-        dst
-            Destination (center) node index of each edge, with shape [n_edge].
-        edge_mask
-            Edge mask, where zero means no edge, with shape [n_edge].
-        sw
-            The switch function, with shape [n_edge].
-
-        Returns
-        -------
-        g1g1 : Array
-            Per-edge center-neighbor g1 product, with shape [n_edge, ng1].
-        """
-        xp = array_api_compat.array_namespace(g1, edge_mask, sw)
-        # (n_edge, ng1)
-        ret = xp.take(g1, dst, axis=0) * xp.take(g1, src, axis=0)
+        """Multiply each center row by its gathered neighbor features."""
+        xp = array_api_compat.array_namespace(g1, gg1, edge_mask, sw)
+        ret = xp.take(g1, dst, axis=0) * gg1
         ret = ret * xp.astype(edge_mask[:, None], ret.dtype)
-        if self.smooth:
-            ret = ret * sw[:, None]
-        return ret
+        return ret * sw[:, None] if self.smooth else ret
+
+    @property
+    def _needs_neighbors(self) -> bool:
+        return (
+            self.update_g1_has_drrd
+            or self.update_g1_has_conv
+            or self.update_g1_has_attn
+            or self.update_g2_has_g1g1
+        )
+
+    def _combine(
+        self,
+        g1: Array,
+        g2: Array,
+        h2: Array,
+        *,
+        convolution: Array | None,
+        grrg: Array | None,
+        drrd: Array | None,
+        local_attention: Array | None,
+        endpoint_product: Array | None,
+        pair_attention: Array | None,
+        vector_attention: Array | None,
+    ) -> tuple[Array, Array, Array]:
+        """Assemble projection inputs and residuals in checkpoint order."""
+        xp = array_api_compat.array_namespace(g1, g2, h2)
+        # Node residuals follow the active self projection, separate
+        # convolution, joint projection and local attention, in that order.
+        node_updates = [g1]
+        mlp = []
+        if self.g1_self_mlp is None:
+            mlp.append(g1)
+        else:
+            node_updates.append(self.act(self.g1_self_mlp(g1)))
+        if convolution is not None:
+            if self.g1_out_conv:
+                node_updates.append(convolution)
+            else:
+                mlp.append(convolution)
+        if grrg is not None:
+            mlp.append(grrg)
+        if drrd is not None:
+            mlp.append(drrd)
+        if self.linear1 is not None:
+            node_updates.append(self.act(self.linear1(xp.concat(mlp, axis=-1))))
+        if local_attention is not None:
+            node_updates.append(local_attention)
+
+        if self.linear2 is not None:
+            pair_updates = [g2, self.act(self.linear2(g2))]
+            if endpoint_product is not None:
+                assert self.proj_g1g1g2 is not None
+                pair_updates.append(self.proj_g1g1g2(endpoint_product))
+            if pair_attention is not None:
+                assert self.attn2_lm is not None
+                pair_updates.append(self.attn2_lm(pair_attention))
+            g2 = combine_updates(pair_updates, self.update_style, self.g2_residual)
+            vectors = [h2]
+            if vector_attention is not None:
+                vectors.append(vector_attention)
+            h2 = combine_updates(vectors, self.update_style, self.h2_residual)
+        g1 = combine_updates(node_updates, self.update_style, self.g1_residual)
+        return g1, g2, h2
 
     def call(
         self,
@@ -1733,139 +1287,60 @@ class RepformerLayer(NativeOP):
         nlist: Array,  # nf x nloc x nnei
         nlist_mask: Array,  # nf x nloc x nnei
         sw: Array,  # switch func, nf x nloc x nnei
-    ) -> tuple[Array, Array]:
-        """
-        Parameters
-        ----------
-        g1_ext : nf x nall x ng1         extended single-atom channel
-        g2 : nf x nloc x nnei x ng2  pair-atom channel, invariant
-        h2 : nf x nloc x nnei x 3    pair-atom channel, equivariant
-        nlist : nf x nloc x nnei        neighbor list (padded neis are set to 0)
-        nlist_mask : nf x nloc x nnei   masks of the neighbor list. real nei 1 otherwise 0
-        sw : nf x nloc x nnei        switch function
+    ) -> tuple[Array, Array, Array]:
+        """Apply one layer to local nodes and their fixed-width neighbor slots.
 
-        Returns
-        -------
-        g1:     nf x nloc x ng1         updated single-atom channel
-        g2:     nf x nloc x nnei x ng2  updated pair-atom channel, invariant
-        h2:     nf x nloc x nnei x 3    updated pair-atom channel, equivariant
+        ``nlist`` addresses the extended node features. The result contains
+        invariant nodes with shape (nf, nloc, ng1), invariant pairs with shape
+        (nf, nloc, nnei, ng2) and vectors with shape (nf, nloc, nnei, 3).
         """
-        xp = array_api_compat.array_namespace(g1_ext, g2, h2, nlist, nlist_mask, sw)
-        cal_gg1 = (
-            self.update_g1_has_drrd
-            or self.update_g1_has_conv
-            or self.update_g1_has_attn
-            or self.update_g2_has_g1g1
-        )
-
         nf, nloc, nnei, _ = g2.shape
-        # g1, _ = xp.split(g1_ext, [nloc], axis=1)
         g1 = xp_take_first_n(g1_ext, 1, nloc)
-        assert _statically_compatible_shape(g1.shape[:2], (nf, nloc))
-        assert _statically_compatible_shape(h2.shape[:3], (nf, nloc, nnei))
-
-        g2_update: list[Array] = [g2]
-        h2_update: list[Array] = [h2]
-        g1_update: list[Array] = [g1]
-        g1_mlp: list[Array] = [g1] if not self.g1_out_mlp else []
-        if self.g1_out_mlp:
-            assert self.g1_self_mlp is not None
-            g1_self_mlp = self.act(self.g1_self_mlp(g1))
-            g1_update.append(g1_self_mlp)
-
-        if cal_gg1:
-            gg1 = _make_nei_g1(g1_ext, nlist)
-        else:
-            gg1 = None
-
-        if self.update_chnnl_2:
-            # mlp(g2)
-            assert self.linear2 is not None
-            # nf x nloc x nnei x ng2
-            g2_1 = self.act(self.linear2(g2))
-            g2_update.append(g2_1)
-
-            if self.update_g2_has_g1g1:
-                # linear(g1_i * g1_j)
-                assert gg1 is not None
-                assert self.proj_g1g1g2 is not None
-                g2_update.append(
-                    self.proj_g1g1g2(self._update_g2_g1g1(g1, gg1, nlist_mask, sw))
-                )
-
-            if self.update_g2_has_attn or self.update_h2:
-                # gated_attention(g2, h2)
-                assert self.attn2g_map is not None
-                # nf x nloc x nnei x nnei x nh
-                AAg = self.attn2g_map(g2, h2, nlist_mask, sw)
-
-                if self.update_g2_has_attn:
-                    assert self.attn2_mh_apply is not None
-                    assert self.attn2_lm is not None
-                    # nf x nloc x nnei x ng2
-                    g2_2 = self.attn2_mh_apply(AAg, g2)
-                    g2_2 = self.attn2_lm(g2_2)
-                    g2_update.append(g2_2)
-
-                if self.update_h2:
-                    # linear_head(attention_weights * h2)
-                    h2_update.append(self._update_h2(h2, AAg))
-
-        if self.update_g1_has_conv:
+        assert statically_compatible_shape(g1.shape[:2], (nf, nloc))
+        assert statically_compatible_shape(h2.shape[:3], (nf, nloc, nnei))
+        gg1 = _make_nei_g1(g1_ext, nlist) if self._needs_neighbors else None
+        product = pair = vector = None
+        if self.proj_g1g1g2 is not None:
             assert gg1 is not None
-            g1_conv = self._update_g1_conv(gg1, g2, nlist_mask, sw)
-            if not self.g1_out_conv:
-                g1_mlp.append(g1_conv)
-            else:
-                g1_update.append(g1_conv)
+            product = self._update_g2_g1g1(g1, gg1, nlist_mask, sw)
+        if self.attn2g_map is not None:
+            weights = self.attn2g_map(g2, h2, nlist_mask, sw)
+            if self.attn2_mh_apply is not None:
+                pair = self.attn2_mh_apply(weights, g2)
+            if self.attn2_ev_apply is not None:
+                vector = self.attn2_ev_apply(weights, h2)
 
-        if self.update_g1_has_grrg:
-            g1_mlp.append(
-                symmetrization_op(
-                    g2,
-                    h2,
-                    nlist_mask,
-                    sw,
-                    self.axis_neuron,
-                    smooth=self.smooth,
-                    epsilon=self.epsilon,
-                    use_sqrt_nnei=self.use_sqrt_nnei,
-                )
+        def invariant(features: Array) -> Array:
+            return symmetrization_op(
+                features,
+                h2,
+                nlist_mask,
+                sw,
+                self.axis_neuron,
+                smooth=self.smooth,
+                use_sqrt_nnei=self.use_sqrt_nnei,
             )
 
-        if self.update_g1_has_drrd:
-            assert gg1 is not None
-            g1_mlp.append(
-                symmetrization_op(
-                    gg1,
-                    h2,
-                    nlist_mask,
-                    sw,
-                    self.axis_neuron,
-                    smooth=self.smooth,
-                    epsilon=self.epsilon,
-                    use_sqrt_nnei=self.use_sqrt_nnei,
-                )
-            )
-
-            # nf x nloc x [ng1+ng2+(axisxng2)+(axisxng1)]
-            #                  conv   grrg      drrd
-        g1_1 = self.act(self.linear1(xp.concat(g1_mlp, axis=-1)))
-        g1_update.append(g1_1)
-
-        if self.update_g1_has_attn:
-            assert gg1 is not None
-            assert self.loc_attn is not None
-            g1_update.append(self.loc_attn(g1, gg1, nlist_mask, sw))
-
-        # update
-        if self.update_chnnl_2:
-            g2_new = self.list_update(g2_update, "g2")
-            h2_new = self.list_update(h2_update, "h2")
-        else:
-            g2_new, h2_new = g2, h2
-        g1_new = self.list_update(g1_update, "g1")
-        return g1_new, g2_new, h2_new
+        conv = drrd = attention = None
+        if gg1 is not None:
+            if self.update_g1_has_conv:
+                conv = self._update_g1_conv(gg1, g2, nlist_mask, sw)
+            if self.update_g1_has_drrd:
+                drrd = invariant(gg1)
+            if self.loc_attn is not None:
+                attention = self.loc_attn(g1, gg1, nlist_mask, sw)
+        return self._combine(
+            g1,
+            g2,
+            h2,
+            convolution=conv,
+            grrg=invariant(g2) if self.update_g1_has_grrg else None,
+            drrd=drrd,
+            local_attention=attention,
+            endpoint_product=product,
+            pair_attention=pair,
+            vector_attention=vector,
+        )
 
     def call_graph(
         self,
@@ -1880,20 +1355,17 @@ class RepformerLayer(NativeOP):
         nnei: int,
         pairs: tuple[Array, Array, Array] | None = None,
         *,
-        vacant_count: Array | None = None,
+        node_attention: _SmoothAttention | None,
+        edge_attention: _SmoothAttention | None,
     ) -> tuple[Array, Array, Array]:
-        """Graph twin of :meth:`call`. One residual update of (g1, g2, h2) on
-        the flat node/edge axes; the neighbor axis of every dense reduction is
-        replaced by segment ops over ``dst``.
+        """Apply one message layer using segmented reductions over ``dst``.
 
         Parameters
         ----------
         g1
             Flat node-wise atomic invariant rep, with shape [n_total, ng1].
-            Unlike :meth:`call`, this is the FULL node channel with no
-            local/ghost slice: ghost-free graphs have no ghosts, and extended
-            (multi-rank) graphs deliberately compute ghost rows here and let
-            the later communication step overwrite them.
+            All rows participate, including halo rows that the next
+            communication step replaces with their owners' features.
         g2
             Flat edge-wise pair invariant rep, with shape [n_edge, ng2].
         h2
@@ -1909,15 +1381,13 @@ class RepformerLayer(NativeOP):
         n_total
             Total number of nodes.
         nnei
-            The block sel: the smooth-branch normalization constant AND the
-            fixed dense softmax width for the attention phantom-count
-            compensation (see :meth:`Atten2Map.call_graph`).
+            Capacity for smooth normalization and attention denominators.
         pairs
             ``(q_e, k_e, pair_mask)`` from
             :func:`~deepmd.dpmodel.neighbor.graph.center_edge_pairs`.
-            Required iff ``self.update_g2_has_attn or self.update_h2``.
-        vacant_count
-            Vacant keys per center for smooth attention in bounded neighborhoods.
+            Required for invariant or equivariant pair attention.
+        node_attention, edge_attention
+            Cutoff and slot data per center and per edge query, respectively.
 
         Returns
         -------
@@ -1926,480 +1396,82 @@ class RepformerLayer(NativeOP):
         h2_new : [n_edge, 3]        updated edge channel, equivariant
         """
         xp = array_api_compat.array_namespace(g1, g2, h2)
-        cal_gg1 = (
-            self.update_g1_has_drrd
-            or self.update_g1_has_conv
-            or self.update_g1_has_attn
-            or self.update_g2_has_g1g1
+        gg1 = xp.take(g1, src, axis=0) if self._needs_neighbors else None
+        product = pair = vector = None
+        if self.proj_g1g1g2 is not None:
+            assert gg1 is not None
+            product = self._update_g2_g1g1_graph(g1, gg1, dst, edge_mask, sw)
+        if self.attn2g_map is not None:
+            assert pairs is not None, "Edge attention requires pairs sharing a center."
+            q_e, k_e, pair_mask = pairs
+            e_tot = g2.shape[0]
+            weights = self.attn2g_map.call_graph(
+                g2, h2, q_e, k_e, pair_mask, e_tot, edge_attention
+            )
+            if self.attn2_mh_apply is not None:
+                pair = self.attn2_mh_apply.call_graph(weights, g2, q_e, k_e, e_tot)
+            if self.attn2_ev_apply is not None:
+                vector = self.attn2_ev_apply.call_graph(weights, h2, q_e, k_e, e_tot)
+
+        def invariant(features: Array) -> Array:
+            return symmetrization_op_graph(
+                features,
+                h2,
+                edge_mask,
+                sw,
+                dst,
+                n_total,
+                nnei,
+                self.axis_neuron,
+                smooth=self.smooth,
+                use_sqrt_nnei=self.use_sqrt_nnei,
+            )
+
+        conv = drrd = attention = None
+        if gg1 is not None:
+            if self.update_g1_has_conv:
+                conv = self._update_g1_conv_graph(
+                    gg1, g2, edge_mask, sw, dst, n_total, nnei
+                )
+            if self.update_g1_has_drrd:
+                drrd = invariant(gg1)
+            if self.loc_attn is not None:
+                attention = self.loc_attn.call_graph(
+                    g1, gg1, edge_mask, dst, n_total, node_attention
+                )
+        return self._combine(
+            g1,
+            g2,
+            h2,
+            convolution=conv,
+            grrg=invariant(g2) if self.update_g1_has_grrg else None,
+            drrd=drrd,
+            local_attention=attention,
+            endpoint_product=product,
+            pair_attention=pair,
+            vector_attention=vector,
         )
-        e_tot = g2.shape[0]
-
-        g2_update: list[Array] = [g2]
-        h2_update: list[Array] = [h2]
-        g1_update: list[Array] = [g1]
-        g1_mlp: list[Array] = [g1] if not self.g1_out_mlp else []
-        if self.g1_out_mlp:
-            assert self.g1_self_mlp is not None
-            g1_update.append(self.act(self.g1_self_mlp(g1)))
-
-        gg1 = xp.take(g1, src, axis=0) if cal_gg1 else None  # (E, ng1)
-
-        if self.update_chnnl_2:
-            assert self.linear2 is not None
-            g2_update.append(self.act(self.linear2(g2)))
-
-            if self.update_g2_has_g1g1:
-                assert self.proj_g1g1g2 is not None
-                g2_update.append(
-                    self.proj_g1g1g2(
-                        self._update_g2_g1g1_graph(g1, src, dst, edge_mask, sw)
-                    )
-                )
-
-            if self.update_g2_has_attn or self.update_h2:
-                assert self.attn2g_map is not None
-                assert pairs is not None, (
-                    "center_edge_pairs required for g2 attention on the graph path"
-                )
-                q_e, k_e, pair_mask = pairs
-                AAg = self.attn2g_map.call_graph(
-                    g2,
-                    h2,
-                    sw,
-                    q_e,
-                    k_e,
-                    pair_mask,
-                    e_tot,
-                    nnei,
-                    vacant_count=(
-                        xp_take_rows(vacant_count, dst)
-                        if vacant_count is not None
-                        else None
-                    ),
-                )  # (P, nh)
-                if self.update_g2_has_attn:
-                    assert self.attn2_mh_apply is not None
-                    assert self.attn2_lm is not None
-                    g2_2 = self.attn2_mh_apply.call_graph(AAg, g2, q_e, k_e, e_tot)
-                    g2_update.append(self.attn2_lm(g2_2))
-                if self.update_h2:
-                    assert self.attn2_ev_apply is not None
-                    h2_update.append(
-                        self.attn2_ev_apply.call_graph(AAg, h2, q_e, k_e, e_tot)
-                    )
-
-        if self.update_g1_has_conv:
-            assert gg1 is not None
-            g1_conv = self._update_g1_conv_graph(
-                gg1, g2, edge_mask, sw, dst, n_total, nnei
-            )
-            if not self.g1_out_conv:
-                g1_mlp.append(g1_conv)
-            else:
-                g1_update.append(g1_conv)
-
-        if self.update_g1_has_grrg:
-            g1_mlp.append(
-                symmetrization_op_graph(
-                    g2,
-                    h2,
-                    edge_mask,
-                    sw,
-                    dst,
-                    n_total,
-                    nnei,
-                    self.axis_neuron,
-                    smooth=self.smooth,
-                    epsilon=self.epsilon,
-                    use_sqrt_nnei=self.use_sqrt_nnei,
-                )
-            )
-
-        if self.update_g1_has_drrd:
-            assert gg1 is not None
-            g1_mlp.append(
-                symmetrization_op_graph(
-                    gg1,
-                    h2,
-                    edge_mask,
-                    sw,
-                    dst,
-                    n_total,
-                    nnei,
-                    self.axis_neuron,
-                    smooth=self.smooth,
-                    epsilon=self.epsilon,
-                    use_sqrt_nnei=self.use_sqrt_nnei,
-                )
-            )
-
-        g1_1 = self.act(self.linear1(xp.concat(g1_mlp, axis=-1)))
-        g1_update.append(g1_1)
-
-        if self.update_g1_has_attn:
-            assert gg1 is not None
-            assert self.loc_attn is not None
-            g1_update.append(
-                self.loc_attn.call_graph(
-                    g1,
-                    gg1,
-                    edge_mask,
-                    sw,
-                    dst,
-                    n_total,
-                    nnei,
-                    vacant_count=vacant_count,
-                )
-            )
-
-        if self.update_chnnl_2:
-            g2_new = self.list_update(g2_update, "g2")
-            h2_new = self.list_update(h2_update, "h2")
-        else:
-            g2_new, h2_new = g2, h2
-        g1_new = self.list_update(g1_update, "g1")
-        return g1_new, g2_new, h2_new
-
-    def list_update_res_avg(
-        self,
-        update_list: list[Array],
-    ) -> Array:
-        nitem = len(update_list)
-        uu = update_list[0]
-        for ii in range(1, nitem):
-            uu = uu + update_list[ii]
-        return uu / (float(nitem) ** 0.5)
-
-    def list_update_res_incr(self, update_list: list[Array]) -> Array:
-        nitem = len(update_list)
-        uu = update_list[0]
-        scale = 1.0 / (float(nitem - 1) ** 0.5) if nitem > 1 else 0.0
-        for ii in range(1, nitem):
-            uu = uu + scale * update_list[ii]
-        return uu
-
-    def list_update_res_residual(
-        self, update_list: list[Array], update_name: str = "g1"
-    ) -> Array:
-        nitem = len(update_list)
-        uu = update_list[0]
-        if update_name == "g1":
-            for ii, vv in enumerate(self.g1_residual):
-                uu = uu + vv * update_list[ii + 1]
-        elif update_name == "g2":
-            for ii, vv in enumerate(self.g2_residual):
-                uu = uu + vv * update_list[ii + 1]
-        elif update_name == "h2":
-            for ii, vv in enumerate(self.h2_residual):
-                uu = uu + vv * update_list[ii + 1]
-        else:
-            raise NotImplementedError
-        return uu
-
-    def list_update(self, update_list: list[Array], update_name: str = "g1") -> Array:
-        if self.update_style == "res_avg":
-            return self.list_update_res_avg(update_list)
-        elif self.update_style == "res_incr":
-            return self.list_update_res_incr(update_list)
-        elif self.update_style == "res_residual":
-            return self.list_update_res_residual(update_list, update_name=update_name)
-        else:
-            raise RuntimeError(f"unknown update style {self.update_style}")
 
     def serialize(self) -> dict:
-        """Serialize the networks to a dict.
-
-        Returns
-        -------
-        dict
-            The serialized networks.
-        """
-        data = {
+        """Record the layer configuration, active projections and residual weights."""
+        return {
             "@class": "RepformerLayer",
             "@version": 2,
-            "rcut": self.rcut,
-            "rcut_smth": self.rcut_smth,
-            "sel": self.sel,
-            "ntypes": self.ntypes,
-            "g1_dim": self.g1_dim,
-            "g2_dim": self.g2_dim,
-            "axis_neuron": self.axis_neuron,
+            **_layer_options(self),
             "update_chnnl_2": self.update_chnnl_2,
-            "update_g1_has_conv": self.update_g1_has_conv,
-            "update_g1_has_drrd": self.update_g1_has_drrd,
-            "update_g1_has_grrg": self.update_g1_has_grrg,
-            "update_g1_has_attn": self.update_g1_has_attn,
-            "update_g2_has_g1g1": self.update_g2_has_g1g1,
-            "update_g2_has_attn": self.update_g2_has_attn,
-            "update_h2": self.update_h2,
-            "attn1_hidden": self.attn1_hidden,
-            "attn1_nhead": self.attn1_nhead,
-            "attn2_hidden": self.attn2_hidden,
-            "attn2_nhead": self.attn2_nhead,
-            "attn2_has_gate": self.attn2_has_gate,
-            "activation_function": self.activation_function,
-            "update_style": self.update_style,
-            "smooth": self.smooth,
-            "precision": self.precision,
-            "trainable_ln": self.trainable_ln,
-            "use_sqrt_nnei": self.use_sqrt_nnei,
-            "g1_out_conv": self.g1_out_conv,
-            "g1_out_mlp": self.g1_out_mlp,
-            "ln_eps": self.ln_eps,
-            "linear1": self.linear1.serialize(),
+            **self._serialize_variables(),
         }
-        if self.update_chnnl_2:
-            data.update(
-                {
-                    "linear2": self.linear2.serialize(),
-                }
-            )
-        if self.update_g1_has_conv:
-            data.update(
-                {
-                    "proj_g1g2": self.proj_g1g2.serialize(),
-                }
-            )
-        if self.update_g2_has_g1g1:
-            data.update(
-                {
-                    "proj_g1g1g2": self.proj_g1g1g2.serialize(),
-                }
-            )
-        if self.update_g2_has_attn or self.update_h2:
-            data.update(
-                {
-                    "attn2g_map": self.attn2g_map.serialize(),
-                }
-            )
-            if self.update_g2_has_attn:
-                data.update(
-                    {
-                        "attn2_mh_apply": self.attn2_mh_apply.serialize(),
-                        "attn2_lm": self.attn2_lm.serialize(),
-                    }
-                )
-
-            if self.update_h2:
-                data.update(
-                    {
-                        "attn2_ev_apply": self.attn2_ev_apply.serialize(),
-                    }
-                )
-        if self.update_g1_has_attn:
-            data.update(
-                {
-                    "loc_attn": self.loc_attn.serialize(),
-                }
-            )
-        if self.g1_out_mlp:
-            data.update(
-                {
-                    "g1_self_mlp": self.g1_self_mlp.serialize(),
-                }
-            )
-        if self.update_style == "res_residual":
-            data.update(
-                {
-                    "@variables": {
-                        "g1_residual": [to_numpy_array(aa) for aa in self.g1_residual],
-                        "g2_residual": [to_numpy_array(aa) for aa in self.g2_residual],
-                        "h2_residual": [to_numpy_array(aa) for aa in self.h2_residual],
-                    }
-                }
-            )
-        return data
-
-    @classmethod
-    def deserialize(cls, data: dict) -> "RepformerLayer":
-        """Deserialize the networks from a dict.
-
-        Parameters
-        ----------
-        data : dict
-            The dict to deserialize from.
-        """
-        data = data.copy()
-        check_version_compatibility(data.pop("@version"), 2, 1)
-        data.pop("@class")
-        linear1 = data.pop("linear1")
-        update_chnnl_2 = data["update_chnnl_2"]
-        update_g1_has_conv = data["update_g1_has_conv"]
-        update_g2_has_g1g1 = data["update_g2_has_g1g1"]
-        update_g2_has_attn = data["update_g2_has_attn"]
-        update_h2 = data["update_h2"]
-        update_g1_has_attn = data["update_g1_has_attn"]
-        update_style = data["update_style"]
-        g1_out_mlp = data["g1_out_mlp"]
-
-        linear2 = data.pop("linear2", None)
-        proj_g1g2 = data.pop("proj_g1g2", None)
-        proj_g1g1g2 = data.pop("proj_g1g1g2", None)
-        attn2g_map = data.pop("attn2g_map", None)
-        attn2_mh_apply = data.pop("attn2_mh_apply", None)
-        attn2_lm = data.pop("attn2_lm", None)
-        attn2_ev_apply = data.pop("attn2_ev_apply", None)
-        loc_attn = data.pop("loc_attn", None)
-        g1_self_mlp = data.pop("g1_self_mlp", None)
-        variables = data.pop("@variables", {})
-        g1_residual = variables.get("g1_residual", data.pop("g1_residual", []))
-        g2_residual = variables.get("g2_residual", data.pop("g2_residual", []))
-        h2_residual = variables.get("h2_residual", data.pop("h2_residual", []))
-
-        obj = cls(**data)
-        linear = layers(cls).NativeLayer
-        obj.linear1 = linear.deserialize(linear1)
-        if update_chnnl_2:
-            assert isinstance(linear2, dict)
-            obj.linear2 = linear.deserialize(linear2)
-        if update_g1_has_conv:
-            assert isinstance(proj_g1g2, dict)
-            obj.proj_g1g2 = linear.deserialize(proj_g1g2)
-        if update_g2_has_g1g1:
-            assert isinstance(proj_g1g1g2, dict)
-            obj.proj_g1g1g2 = linear.deserialize(proj_g1g1g2)
-        if update_g2_has_attn or update_h2:
-            assert isinstance(attn2g_map, dict)
-            obj.attn2g_map = cls._attn2g_map_cls.deserialize(attn2g_map)
-            if update_g2_has_attn:
-                assert isinstance(attn2_mh_apply, dict)
-                assert isinstance(attn2_lm, dict)
-                obj.attn2_mh_apply = cls._attn2_mh_apply_cls.deserialize(attn2_mh_apply)
-                obj.attn2_lm = layers(cls).LayerNorm.deserialize(attn2_lm)
-            if update_h2:
-                assert isinstance(attn2_ev_apply, dict)
-                obj.attn2_ev_apply = cls._attn2_ev_apply_cls.deserialize(attn2_ev_apply)
-        if update_g1_has_attn:
-            assert isinstance(loc_attn, dict)
-            obj.loc_attn = cls._loc_attn_cls.deserialize(loc_attn)
-        if g1_out_mlp:
-            assert isinstance(g1_self_mlp, dict)
-            obj.g1_self_mlp = linear.deserialize(g1_self_mlp)
-        if update_style == "res_residual":
-            obj.g1_residual = parameter_list(obj, g1_residual)
-            obj.g2_residual = parameter_list(obj, g2_residual)
-            obj.h2_residual = parameter_list(obj, h2_residual)
-        return obj
 
 
 class DescrptBlockRepformers(DescriptorBlock):
-    r"""
-    The repformer descriptor block.
+    """Update invariant node features and invariant and equivariant pair features.
 
-    The repformer block iteratively updates single-atom (:math:`\mathcal{G}_1`),
-    pair-atom (:math:`\mathcal{G}_2`), and equivariant pair-atom (:math:`\mathcal{H}_2`)
-    representations through multiple layers:
-
-    **Update of :math:`\mathcal{G}_1` (single-atom representation):**
-
-    The update can include multiple terms:
-
-    - Convolution term: :math:`\mathcal{G}_1^{i,l+1} \leftarrow \mathcal{G}_1^{i,l} + \mathrm{MLP}(\sum_j \mathcal{G}_2^{ij,l} \odot \mathcal{G}_1^{j,l})`
-    - GRRG term: :math:`\mathcal{G}_1^{i,l+1} \leftarrow \mathcal{G}_1^{i,l} + \mathrm{MLP}((\mathcal{G}_2^{i,l})^T \mathcal{H}_2^{i,l} (\mathcal{H}_2^{i,l})^T \mathcal{G}_{2,<}^{i,l})`
-    - DRRD term: :math:`\mathcal{G}_1^{i,l+1} \leftarrow \mathcal{G}_1^{i,l} + \mathrm{MLP}((\mathcal{G}_1^{j,l})^T \mathcal{H}_2^{i,l} (\mathcal{H}_2^{i,l})^T \mathcal{G}_{1,<}^{j,l})`
-    - Attention term: :math:`\mathcal{G}_1^{i,l+1} \leftarrow \mathcal{G}_1^{i,l} + \mathrm{SelfAttention}(\mathcal{G}_1^{i,l}, \mathcal{G}_1^{j,l})`
-
-    **Update of :math:`\mathcal{G}_2` (pair-atom representation):**
-
-    - G1xG1 term: :math:`\mathcal{G}_2^{ij,l+1} \leftarrow \mathcal{G}_2^{ij,l} + \mathrm{MLP}(\mathcal{G}_1^{i,l} \otimes \mathcal{G}_1^{j,l})`
-    - Attention term: :math:`\mathcal{G}_2^{ij,l+1} \leftarrow \mathcal{G}_2^{ij,l} + \mathrm{GatedSelfAttention}(\mathcal{G}_2^{ij,l})`
-
-    **Update of :math:`\mathcal{H}_2` (equivariant pair-atom representation):**
-
-    .. math::
-        \mathcal{H}_2^{ij,l+1} = \mathcal{H}_2^{ij,l} + \mathrm{MLP}(\mathcal{G}_2^{ij,l}) \odot \mathcal{R}^{ij}.
-
-    The final descriptor is the iteratively updated single-atom representation:
-
-    .. math::
-        \mathcal{D}^i = \mathcal{G}_1^{i,L},
-
-    where :math:`L` is the number of repformer layers.
-
-    Parameters
-    ----------
-    rcut : float
-        The cut-off radius.
-    rcut_smth : float
-        Where to start smoothing. For example the 1/r term is smoothed from rcut to rcut_smth.
-    sel : int
-        Maximally possible number of selected neighbors.
-    ntypes : int
-        Number of element types
-    nlayers : int, optional
-        Number of repformer layers.
-    g1_dim : int, optional
-        Dimension of the first graph convolution layer.
-    g2_dim : int, optional
-        Dimension of the second graph convolution layer.
-    axis_neuron : int, optional
-        Size of the submatrix of G (embedding matrix).
-    direct_dist : bool, optional
-        Whether to use direct distance information (1/r term) in the repformer block.
-    update_g1_has_conv : bool, optional
-        Whether to update the g1 rep with convolution term.
-    update_g1_has_drrd : bool, optional
-        Whether to update the g1 rep with the drrd term.
-    update_g1_has_grrg : bool, optional
-        Whether to update the g1 rep with the grrg term.
-    update_g1_has_attn : bool, optional
-        Whether to update the g1 rep with the localized self-attention.
-    update_g2_has_g1g1 : bool, optional
-        Whether to update the g2 rep with the g1xg1 term.
-    update_g2_has_attn : bool, optional
-        Whether to update the g2 rep with the gated self-attention.
-    update_h2 : bool, optional
-        Whether to update the h2 rep.
-    attn1_hidden : int, optional
-        The hidden dimension of localized self-attention to update the g1 rep.
-    attn1_nhead : int, optional
-        The number of heads in localized self-attention to update the g1 rep.
-    attn2_hidden : int, optional
-        The hidden dimension of gated self-attention to update the g2 rep.
-    attn2_nhead : int, optional
-        The number of heads in gated self-attention to update the g2 rep.
-    attn2_has_gate : bool, optional
-        Whether to use gate in the gated self-attention to update the g2 rep.
-    activation_function : str, optional
-        The activation function in the embedding net.
-    update_style : str, optional
-        Style to update a representation.
-        Supported options are:
-        -'res_avg': Updates a rep `u` with: u = 1/\\sqrt{n+1} (u + u_1 + u_2 + ... + u_n)
-        -'res_incr': Updates a rep `u` with: u = u + 1/\\sqrt{n} (u_1 + u_2 + ... + u_n)
-        -'res_residual': Updates a rep `u` with: u = u + (r1*u_1 + r2*u_2 + ... + r3*u_n)
-        where `r1`, `r2` ... `r3` are residual weights defined by `update_residual`
-        and `update_residual_init`.
-    update_residual : float, optional
-        When update using residual mode, the initial std of residual vector weights.
-    update_residual_init : str, optional
-        When update using residual mode, the initialization mode of residual vector weights.
-    set_davg_zero : bool, optional
-        Set the normalization average to zero.
-    precision : str, optional
-        The precision of the embedding net parameters.
-    smooth : bool, optional
-        Whether to use smoothness in processes such as attention weights calculation.
-    exclude_types : list[list[int]], optional
-        The excluded pairs of types which have no interaction with each other.
-        For example, `[[0, 1]]` means no interaction between type 0 and type 1.
-    env_protection : float, optional
-        Protection parameter to prevent division by zero errors during environment matrix calculations.
-        For example, when using paddings, there may be zero distances of neighbors, which may make division by zero error during environment matrix calculations without protection.
-    trainable_ln : bool, optional
-        Whether to use trainable shift and scale weights in layer normalization.
-    use_sqrt_nnei : bool, optional
-        Whether to use the square root of the number of neighbors for symmetrization_op normalization instead of using the number of neighbors directly.
-    g1_out_conv : bool, optional
-        Whether to put the convolutional update of g1 separately outside the concatenated MLP update.
-    g1_out_mlp : bool, optional
-        Whether to put the self MLP update of g1 separately outside the concatenated MLP update.
-    ln_eps : float, optional
-        The epsilon value for layer normalization.
-    seed : int, optional
-        The random seed for initialization.
-    trainable : bool, default: True
-        Whether the block is trainable
+    Each layer can combine convolution, invariant contractions and local
+    attention to update nodes. Optional pair updates project the elementwise
+    product of endpoint features or mix pairs with attention weights. The
+    final layer updates nodes only. With ``direct_dist``, the initial pair
+    features are distance and displacement divided by ``rcut``.
+    See :class:`.dpa2.RepformerArgs` for switching and residual weights.
     """
 
     _layer_cls = RepformerLayer
@@ -2449,14 +1521,13 @@ class DescrptBlockRepformers(DescriptorBlock):
         self.rcut = rcut
         self.rcut_smth = rcut_smth
         self.ntypes = ntypes
+        if nlayers < 0:
+            raise ValueError(f"Expected nlayers >= 0, got {nlayers}.")
         self.nlayers = nlayers
         sel = [sel] if isinstance(sel, int) else sel
         self.nnei = neighbor_capacity(sel)
-        self.ndescrpt = self.nnei * 4  # use full descriptor.
         assert len(sel) == 1
         self.sel = sel
-        self.sec = self.sel
-        self.split_sel = self.sel
         self.axis_neuron = axis_neuron
         self.set_davg_zero = set_davg_zero
         self.g1_dim = g1_dim
@@ -2480,7 +1551,6 @@ class DescrptBlockRepformers(DescriptorBlock):
         self.direct_dist = direct_dist
         self.act = get_activation_fn(self.activation_function)
         self.smooth = smooth
-        self.exclude_types = exclude_types
         self.emask = self._pair_exclude_mask_cls(self.ntypes, exclude_types)
         self.env_protection = env_protection
         self.precision = precision
@@ -2489,7 +1559,6 @@ class DescrptBlockRepformers(DescriptorBlock):
         self.g1_out_conv = g1_out_conv
         self.g1_out_mlp = g1_out_mlp
         self.ln_eps = ln_eps
-        self.epsilon = 1e-4
 
         self.g2_embd = layers(self).NativeLayer(
             1,
@@ -2498,129 +1567,72 @@ class DescrptBlockRepformers(DescriptorBlock):
             seed=child_seed(seed, 0),
             trainable=trainable,
         )
-        self.layers = module_list(self, [])
-        for ii in range(nlayers):
-            self.layers.append(
+        options = _layer_options(self)
+        self.layers = module_list(
+            self,
+            [
                 self._layer_cls(
-                    self.rcut,
-                    self.rcut_smth,
-                    self.sel,
-                    self.ntypes,
-                    self.g1_dim,
-                    self.g2_dim,
-                    axis_neuron=self.axis_neuron,
+                    **options,
                     update_chnnl_2=(ii != nlayers - 1),
-                    update_g1_has_conv=self.update_g1_has_conv,
-                    update_g1_has_drrd=self.update_g1_has_drrd,
-                    update_g1_has_grrg=self.update_g1_has_grrg,
-                    update_g1_has_attn=self.update_g1_has_attn,
-                    update_g2_has_g1g1=self.update_g2_has_g1g1,
-                    update_g2_has_attn=self.update_g2_has_attn,
-                    update_h2=self.update_h2,
-                    attn1_hidden=self.attn1_hidden,
-                    attn1_nhead=self.attn1_nhead,
-                    attn2_has_gate=self.attn2_has_gate,
-                    attn2_hidden=self.attn2_hidden,
-                    attn2_nhead=self.attn2_nhead,
-                    activation_function=self.activation_function,
-                    update_style=self.update_style,
-                    update_residual=self.update_residual,
-                    update_residual_init=self.update_residual_init,
-                    smooth=self.smooth,
-                    trainable_ln=self.trainable_ln,
-                    ln_eps=self.ln_eps,
-                    precision=precision,
-                    use_sqrt_nnei=self.use_sqrt_nnei,
-                    g1_out_conv=self.g1_out_conv,
-                    g1_out_mlp=self.g1_out_mlp,
+                    update_residual=update_residual,
+                    update_residual_init=update_residual_init,
                     seed=child_seed(child_seed(seed, 1), ii),
                     trainable=trainable,
                 )
-            )
+                for ii in range(nlayers)
+            ],
+        )
 
         wanted_shape = (self.ntypes, self.nnei, 4)
         self.env_mat = EnvMat(self.rcut, self.rcut_smth, protection=self.env_protection)
         self["davg"] = np.zeros(wanted_shape, dtype=PRECISION_DICT[self.precision])
         self["dstd"] = np.ones(wanted_shape, dtype=PRECISION_DICT[self.precision])
-        self.orig_sel = self.sel
 
     def get_rcut(self) -> float:
-        """Returns the cut-off radius."""
+        """Return the neighbor cutoff in Å."""
         return self.rcut
 
     def get_rcut_smth(self) -> float:
-        """Returns the radius where the neighbor information starts to smoothly decay to 0."""
+        """Return the smoothing radius in Å."""
         return self.rcut_smth
 
     def get_env_protection(self) -> float:
-        """Returns the protection of building environment matrix."""
+        """Return the distance offset in the environment matrix."""
         return self.env_protection
 
-    def get_nsel(self) -> int:
-        """Returns the number of selected atoms in the cut-off radius."""
-        return sum(self.sel)
-
     def get_sel(self) -> list[int]:
-        """Returns the number of selected atoms for each type."""
+        """Return the mixed-type neighbor capacity."""
         return self.sel
 
     def get_ntypes(self) -> int:
-        """Returns the number of element types."""
+        """Return the number of element types."""
         return self.ntypes
 
-    def get_dim_in(self) -> int:
-        """Returns the input dimension."""
-        return self.dim_in
-
     def get_dim_out(self) -> int:
-        """Returns the output dimension."""
+        """Return the width of the node features."""
         return self.dim_out
 
     def get_dim_emb(self) -> int:
-        """Returns the embedding dimension g2."""
+        """Return the number of rotation basis vectors."""
         return self.g2_dim
 
-    def __setitem__(self, key: str, value: Array) -> None:
-        if key in ("avg", "data_avg", "davg"):
-            set_buffer(self, "mean", value)
-        elif key in ("std", "data_std", "dstd"):
-            set_buffer(self, "stddev", value)
-        else:
-            raise KeyError(key)
-
-    def __getitem__(self, key: str) -> Array:
-        if key in ("avg", "data_avg", "davg"):
-            return self.mean
-        elif key in ("std", "data_std", "dstd"):
-            return self.stddev
-        else:
-            raise KeyError(key)
-
     def mixed_types(self) -> bool:
-        """If true, the descriptor
-        1. assumes total number of atoms aligned across frames;
-        2. requires a neighbor list that does not distinguish different atomic types.
-
-        If false, the descriptor
-        1. assumes total number of atoms of each atom type aligned across frames;
-        2. requires a neighbor list that distinguishes different atomic types.
-
-        """
+        """Use a single neighbor list for all species."""
         return True
 
     @property
     def dim_out(self) -> int:
-        """Returns the output dimension of this descriptor."""
+        """Return the width of the node features."""
         return self.g1_dim
 
     @property
     def dim_in(self) -> int:
-        """Returns the atomic input dimension of this descriptor."""
+        """Return the width of the input node features."""
         return self.g1_dim
 
     @property
     def dim_emb(self) -> int:
-        """Returns the embedding dimension g2."""
+        """Return the number of rotation basis vectors."""
         return self.get_dim_emb()
 
     def compute_input_stats(
@@ -2628,62 +1640,8 @@ class DescrptBlockRepformers(DescriptorBlock):
         merged: Callable[[], list[dict]] | list[dict],
         path: DPPath | None = None,
     ) -> None:
-        """
-        Compute the input statistics (e.g. mean and stddev) for the descriptors from packed data.
-
-        Parameters
-        ----------
-        merged : Union[Callable[[], list[dict]], list[dict]]
-            One dictionary of sampled arrays per system, or a callable that
-            loads the samples only when the statistics need to be computed.
-        path : Optional[DPPath]
-            The path to the stat file.
-
-        """
-        env_mat_stat = EnvMatStatSe(self)
-        if path is not None:
-            path = path / env_mat_stat.get_hash()
-        env_mat_stat.load_or_compute_stats(merged, path)
-        self.stats = env_mat_stat.stats
-        mean, stddev = env_mat_stat()
-        xp = array_api_compat.array_namespace(self.stddev)
-        device = array_api_compat.device(self.stddev)
-        if not self.set_davg_zero:
-            self["davg"] = xp.asarray(
-                mean, dtype=self.mean.dtype, copy=True, device=device
-            )
-        self["dstd"] = xp.asarray(
-            stddev, dtype=self.stddev.dtype, copy=True, device=device
-        )
-
-    def get_stats(self) -> dict[str, StatItem]:
-        """Get the statistics of the descriptor."""
-        if self.stats is None:
-            raise RuntimeError(
-                "The statistics of the descriptor has not been computed."
-            )
-        return self.stats
-
-    def reinit_exclude(
-        self,
-        exclude_types: list[tuple[int, int]] = [],
-    ) -> None:
-        self.exclude_types = exclude_types
-        self.emask.reinit(self.ntypes, exclude_types)
-
-    def _exchange_ghosts(
-        self,
-        g1: Array,
-        feature_mapping: FeatureMapping | None,
-        comm_dict: dict | None,
-        nall: int,
-        nloc: int,
-    ) -> Array:
-        """Refresh periodic images or delegate inter-rank exchange to the backend."""
-        del comm_dict, nall, nloc
-        if feature_mapping is None:
-            raise ValueError("Extended feature rows require a local atom mapping.")
-        return feature_mapping.gather(g1)
+        """Fit the variable normalization terms from cached or sampled moments."""
+        compute_env_stats(self, merged, path)
 
     def uses_edge_pairs(self) -> bool:
         """Only layers updating edge channels can require attention pairs."""
@@ -2811,15 +1769,19 @@ class DescrptBlockRepformers(DescriptorBlock):
             else:
                 query, key = grouped_edge_pairs(dst, slots.count)
                 pairs = query, key, xp.ones_like(query, dtype=xp.bool)
-        # Ranked or fixed-width neighborhoods have a nonnegative vacancy
-        # count. Full neighborhoods can exceed sel and require signed counts.
-        vacant_count = None
+        # Bounded keys leave explicit vacancies. In a full neighborhood
+        # the same fractional slot assignment serves all queries of a center.
+        node_attention = edge_attention = None
         if self.smooth and (pairs is not None or self.update_g1_has_attn):
             if slots is not None:
-                vacant_count = self.nnei - slots.count
+                node_attention = _SmoothAttention(sw, self.nnei - slots.count)
             elif static_nnei is not None and static_nnei <= self.nnei:
                 degree = segment_sum(xp.astype(edge_mask, xp.int64), dst, n_total)
-                vacant_count = self.nnei - degree
+                node_attention = _SmoothAttention(sw, self.nnei - degree)
+            else:
+                node_attention = _SmoothAttention.full(sw, dst, n_total, self.nnei)
+            if pairs is not None:
+                edge_attention = node_attention.for_pairs(dst, pairs[0], pairs[1])
         for ll in self.layers:
             if comm_dict is not None:
                 g1 = self._exchange_ghosts_graph(g1, comm_dict)
@@ -2834,7 +1796,8 @@ class DescrptBlockRepformers(DescriptorBlock):
                 n_total,
                 self.nnei,
                 pairs,
-                vacant_count=vacant_count,
+                node_attention=node_attention,
+                edge_attention=edge_attention,
             )
         h2g2 = _cal_hg_graph(
             g2,
@@ -2845,7 +1808,6 @@ class DescrptBlockRepformers(DescriptorBlock):
             n_total,
             self.nnei,
             smooth=self.smooth,
-            epsilon=self.epsilon,
             use_sqrt_nnei=self.use_sqrt_nnei,
         )  # (N, 3, ng2)
         rot_mat = xp.matrix_transpose(h2g2)  # (N, ng2, 3)
@@ -2861,6 +1823,7 @@ class DescrptBlockRepformers(DescriptorBlock):
         type_embedding: Array | None = None,
         comm_dict: dict | None = None,
     ) -> tuple[Array, Array, Array, Array, Array]:
+        del comm_dict, type_embedding
         xp = array_api_compat.array_namespace(nlist, coord_ext, atype_ext)
         exclude_mask = self.emask(nlist, atype_ext)
         exclude_mask = xp.astype(exclude_mask, xp.bool)
@@ -2870,8 +1833,8 @@ class DescrptBlockRepformers(DescriptorBlock):
             coord_ext,
             atype_ext,
             nlist,
-            self.mean[...],
-            self.stddev[...],
+            self.mean,
+            self.stddev,
         )
         nf, nloc, nnei, _ = dmatrix.shape
         # nf x nloc x nnei
@@ -2879,9 +1842,9 @@ class DescrptBlockRepformers(DescriptorBlock):
         # nf x nloc x nnei
         sw = xp.reshape(sw, (nf, nloc, nnei))
         sw = xp.where(nlist_mask, sw, xp.zeros_like(sw))
-        # nf x nloc x tebd_dim
+        assert atype_embd_ext is not None
         atype_embd = xp_take_first_n(atype_embd_ext, 1, nloc)
-        assert _statically_compatible_shape(atype_embd.shape, (nf, nloc, self.g1_dim))
+        assert statically_compatible_shape(atype_embd.shape, (nf, nloc, self.g1_dim))
 
         g1 = self.act(atype_embd)
         # nf x nloc x nnei x 1,  nf x nloc x nnei x 3
@@ -2893,25 +1856,17 @@ class DescrptBlockRepformers(DescriptorBlock):
             h2 = h2 / self.rcut
         # nf x nloc x nnei x ng2
         g2 = self.act(self.g2_embd(g2))
-        # set all padding positions to index of 0
-        # if a neighbor is real or not is indicated by nlist_mask
-        nlist = xp.where(nlist == -1, xp.zeros_like(nlist), nlist)
-        nall = atype_ext.shape[1]
+        # Masked slots use index zero for a valid gather.
+        nlist = xp.where(nlist_mask, nlist, xp.zeros_like(nlist))
+        mapping = local_feature_mapping(mapping, nloc, atype_ext.shape[1], self.nlayers)
         feature_mapping = (
             FeatureMapping.from_mapping(mapping, self.g1_dim)
             if mapping is not None
             else None
         )
-        for ll in self.layers:
-            g1_ext = self._exchange_ghosts(g1, feature_mapping, comm_dict, nall, nloc)
-            g1, g2, h2 = ll(
-                g1_ext,
-                g2,
-                h2,
-                nlist,
-                nlist_mask,
-                sw,
-            )
+        for layer in self.layers:
+            extended = feature_mapping.gather(g1) if feature_mapping is not None else g1
+            g1, g2, h2 = layer(extended, g2, h2, nlist, nlist_mask, sw)
 
         # nf x nloc x 3 x ng2
         h2g2 = _cal_hg(
@@ -2920,13 +1875,9 @@ class DescrptBlockRepformers(DescriptorBlock):
             nlist_mask,
             sw,
             smooth=self.smooth,
-            epsilon=self.epsilon,
             use_sqrt_nnei=self.use_sqrt_nnei,
         )
-        # (nf x nloc) x ng2 x 3
-        # rot_mat = xp.transpose(h2g2, (0, 1, 3, 2))
-        rot_mat = xp.matrix_transpose(h2g2)
-        return g1, g2, h2, xp.reshape(rot_mat, (nf, nloc, self.dim_emb, 3)), sw
+        return g1, g2, h2, xp.matrix_transpose(h2g2), sw
 
     def has_message_passing(self) -> bool:
         """Returns whether the descriptor block has message passing."""
@@ -2945,13 +1896,21 @@ class DescrptBlockRepformers(DescriptorBlock):
         """Whether the block requires neighbors sorted by distance."""
         return False
 
+    def _serialize_variables(self) -> dict:
+        """Record the embeddings, message layers and normalization arrays."""
+        return {
+            "g2_embd": self.g2_embd.serialize(),
+            "repformer_layers": [layer.serialize() for layer in self.layers],
+            "@variables": {
+                "davg": to_numpy_array(self.mean),
+                "dstd": to_numpy_array(self.stddev),
+            },
+        }
+
     def _restore_variables(self, data: dict) -> None:
         """Restore weights and normalization from a descriptor or standalone block."""
         self.g2_embd = layers(self).NativeLayer.deserialize(data["g2_embd"])
-        self.layers = module_list(
-            self,
-            [self._layer_cls.deserialize(item) for item in data["repformer_layers"]],
-        )
+        self.layers = restore_layers(self, data["repformer_layers"])
         variables = data["@variables"]
         self.set_stat_mean_and_stddev(variables["davg"], variables["dstd"])
 
@@ -2970,47 +1929,14 @@ class DescrptBlockRepformers(DescriptorBlock):
     def serialize(self) -> dict[str, Any]:
         """Serialize the descriptor block."""
         return {
-            "rcut": self.rcut,
-            "rcut_smth": self.rcut_smth,
-            "sel": self.sel,
-            "ntypes": self.ntypes,
+            **_layer_options(self),
             "nlayers": self.nlayers,
-            "g1_dim": self.g1_dim,
-            "g2_dim": self.g2_dim,
-            "axis_neuron": self.axis_neuron,
             "direct_dist": self.direct_dist,
-            "update_g1_has_conv": self.update_g1_has_conv,
-            "update_g1_has_drrd": self.update_g1_has_drrd,
-            "update_g1_has_grrg": self.update_g1_has_grrg,
-            "update_g1_has_attn": self.update_g1_has_attn,
-            "update_g2_has_g1g1": self.update_g2_has_g1g1,
-            "update_g2_has_attn": self.update_g2_has_attn,
-            "update_h2": self.update_h2,
-            "attn1_hidden": self.attn1_hidden,
-            "attn1_nhead": self.attn1_nhead,
-            "attn2_hidden": self.attn2_hidden,
-            "attn2_nhead": self.attn2_nhead,
-            "attn2_has_gate": self.attn2_has_gate,
-            "activation_function": self.activation_function,
-            "update_style": self.update_style,
             "update_residual": self.update_residual,
             "update_residual_init": self.update_residual_init,
             "set_davg_zero": self.set_davg_zero,
-            "smooth": self.smooth,
             "exclude_types": self.exclude_types,
             "env_protection": self.env_protection,
-            "precision": self.precision,
-            "trainable_ln": self.trainable_ln,
-            "use_sqrt_nnei": self.use_sqrt_nnei,
-            "g1_out_conv": self.g1_out_conv,
-            "g1_out_mlp": self.g1_out_mlp,
-            "ln_eps": self.ln_eps,
-            # variables
-            "g2_embd": self.g2_embd.serialize(),
-            "repformer_layers": [layer.serialize() for layer in self.layers],
             "env_mat": self.env_mat.serialize(),
-            "@variables": {
-                "davg": to_numpy_array(self["davg"]),
-                "dstd": to_numpy_array(self["dstd"]),
-            },
+            **self._serialize_variables(),
         }

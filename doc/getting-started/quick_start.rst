@@ -20,98 +20,73 @@ The first command copies the input and data from your installation.
 Run all subsequent commands from ``water/`` in the same shell. A copy
 of the source tree's ``examples/`` directory has the same relative paths.
 
-.. code-block:: bash
-
-   dp skills example water
-   cd water
-   export DEVICE=cpu
-
-Each periodic frame in ``datasets/water/tiny/`` contains 64 water molecules.
-The integers in ``type.raw`` index the elements in ``type_map.raw`` from zero,
-so 0 means oxygen and 1 means hydrogen. The arrays in ``set.000/`` contain
-coordinates and cell vectors in Å, total energies in eV and atomic forces
-in eV/Å.
+.. include:: ../../examples/quickstart/README.md
+   :parser: myst
+   :start-after: <!-- water-get -->
+   :end-before: <!-- /water-get -->
 
 Train the potential
 -------------------
 
-Train a :doc:`DPA4C <../model/representations/dpa4c>` potential on energies and forces.
-The input selects ``dpa4c-nano-v20261111`` with single-precision weights.
-Each step uses one frame.
+Train a :doc:`DPA4C <../model/representations/dpa4c>` model on energies and forces.
 
-.. code-block:: bash
-
-   dp train quickstart/dpa4c.json
-
-Check that ``lcurve.out`` contains steps 1 and 2. The corresponding
-checkpoints are ``model.ckpt-1.pt`` and ``model.ckpt-2.pt``.
+.. include:: ../../examples/quickstart/README.md
+   :parser: myst
+   :start-after: ## Train the potential
+   :end-before: ## Resume from step 1
 
 .. _water-restart:
 
 Resume from step 1
 ------------------
 
-Restore the first checkpoint and repeat the last update. This replaces
-``model.ckpt-2.pt`` in the example directory.
+.. include:: ../../examples/quickstart/README.md
+   :parser: myst
+   :start-after: ## Resume from step 1
+   :end-before: ## Check the checkpoint
 
-.. code-block:: bash
+.. _water-rmse:
 
-   dp train quickstart/dpa4c.json --restart model.ckpt-1.pt
-   dp show model.ckpt-2.pt type-map
-   dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
+Check the first frame against the labels
+----------------------------------------
 
-The step limit in the input is the total for the run. Training stops
-again at step 2. Check that the two step-2 rows in ``lcurve.out`` agree,
-that the type map is ``['O', 'H']`` and that the test reports one frame.
+.. include:: ../../examples/quickstart/README.md
+   :parser: myst
+   :start-after: ## Check the checkpoint
+   :end-before: ## Export and check the first frame
 
 Compare predictions after export
 --------------------------------
 
 Keep the checkpoint for :doc:`further training <../train/index>`.
-:doc:`Freeze <../freeze/freeze>` it to a compiled package for the device
-on which you will run the simulation.
+:doc:`Freeze <../freeze/freeze>` it for the device on which you will
+run the simulation.
 
-.. code-block:: bash
+.. include:: ../../examples/quickstart/README.md
+   :parser: myst
+   :start-after: <!-- water-freeze -->
+   :end-before: <!-- /water-freeze -->
 
-   dp freeze -c model.ckpt-2.pt -o model.pt2
-   dp test -m model.pt2 -s datasets/water/tiny -n 1
-
-Compare the two test reports. For this frame, a CPU run should give
-the following approximate root mean square errors (RMSE).
-
-.. list-table::
-   :header-rows: 1
-
-   * - Quantity
-     - Expected error
-   * - Energy per atom
-     - 0.29 eV
-   * - Force component
-     - 0.89 eV/Å
-
-The dataset has no virial labels. Use the :doc:`Python example
-<../inference/python>` to compare total energy, all 576 force components
-and all nine virial components directly between the checkpoint and the
-export. Agreement checks the export on this frame.
+Check the errors against the :ref:`same table <water-rmse>`. To verify
+the export, follow the :doc:`Python example <../inference/python>` to
+compare total energy, all 576 force components and all nine virial
+components directly between the checkpoint and the exported model.
+The dataset has no virial labels.
 
 With the DeePMD pair style available, follow the :doc:`LAMMPS guide
 <../third-party/lammps-command>` to run ``deployment/lammps/in.lammps``
 from ``water/``. This input uses metal units, maps types 1 and 2 to O and H
 and evaluates the first frame without moving the atoms. Compare the
-potential energy with the Python total energy. Both should be about
-−29888.07 eV.
+potential energy with the Python total energy in eV.
+
+.. _water-inputs:
 
 Compare model inputs
 --------------------
 
-The example includes two other inputs for the same frames. Use a fresh
-copy of the example for each training run.
-
-* ``quickstart/dpa4.5.json`` selects :doc:`DPA4.5 <../model/representations/dpa4>` with
-  ``dpa4.5-nano-v20261111``. Compare the training errors in ``dpa4.5.out``.
-* ``quickstart/dpa4c_explicit.json`` specifies the DPA4C descriptor and
-  energy fitting network directly. Compare its settings with those of
-  the preset. This run writes ``dpa4c_explicit.out``.
+.. include:: ../../examples/quickstart/README.md
+   :parser: myst
+   :start-after: ## Compare model inputs
 
 Use your own structures
 -----------------------

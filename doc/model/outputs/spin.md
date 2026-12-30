@@ -38,6 +38,10 @@ single value, one per type, or one per magnetic type in `type_map` order.
 The model places a virtual site at $\mathbf r_i+c_i\mathbf S_i$, with
 $c_i$ the corresponding scale. Supply only the real atoms in the data.
 
+To check the [virial](energy.md#forces-and-virials), strain the
+cell at fixed fractional positions of the real atoms and fixed Cartesian
+magnetic moments. Rebuild the virtual sites after each strain.
+
 SE-A duplicates the per-type [neighbor limits](../selection/neighbors.md) for the virtual
 types. Mixed-type descriptors keep the specified capacity, so allow for
 the extra neighbors. A small moment puts the virtual site close to its
@@ -52,6 +56,9 @@ directly. Set `model.spin.scheme` to match the reference calculations.
 | --------------------------- | ---------------------------------------- | -------------------------------------------------------- |
 | With spin–orbit coupling    | `native:soc`, `native` or `native:orbit` | Spins and positions rotate together                      |
 | Without spin–orbit coupling | `native:nonsoc` or `native:exchange`     | All spins may rotate together independently of positions |
+
+In zero external field, reversing all magnetic moments together leaves
+the native-spin energy unchanged and reverses the magnetic forces.
 
 Native models also accept `model.spin.allow_missing_label` set to `true`
 to fill missing spin inputs with zero during training. Use it only when
@@ -71,9 +78,11 @@ labels see [the comparison convention](energy.md#symmetric-virial-labels).
 
 Run from a fresh copy of `examples/` in the source tree.
 
-```bash
-dp train properties/spin/native.json -o spin-native.out.json
-dp test -m spin-native/model.ckpt-2.pt -s datasets/nio/validation -n 1 -d spin-native/check
+```{include} ../../../examples/properties/spin/README.md
+---
+start-after: <!-- spin-native -->
+end-before: <!-- /spin-native -->
+---
 ```
 
 This example uses native spin with DPA4C Nano. The test writes 32 atomic
@@ -99,9 +108,10 @@ whole frame. It supplies no local spin directions.
 
 Enable `model.descriptor.add_chg_spin_ebd`. Store `[charge, multiplicity]`
 in `set.*/charge_spin.npy` with shape `(nframes, 2)`, or as the two-element
-`charge_spin` array of each [LMDB frame](../../data/system.md). The accepted integer
-ranges are −100 through 99 for the charge and 0 through 99 for the
-multiplicity. For example, `[-1, 3]` is a triplet with charge $-1$ in units of
+`charge_spin` array of each [LMDB frame](../../data/system.md). For total
+spin $S$, the physical multiplicity is $2S+1$ and starts at 1. The embedding
+accepts integer charges from −100 to 99 and multiplicity indices from 0
+to 99. For example, `[-1, 3]` is a triplet with charge $-1$ in units of
 the elementary charge. Set `model.descriptor.default_chg_spin` to the
 state to use when this field is missing, such as `[0, 1]` for a neutral
 singlet. Supply the same state during inference.

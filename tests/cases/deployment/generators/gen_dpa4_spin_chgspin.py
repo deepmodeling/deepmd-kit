@@ -8,22 +8,19 @@ projections make the responses distinguishable. The reference file records
 both states for the C++ periodic and isolated systems and the LAMMPS cell.
 """
 
-import copy
-import os
-
 import numpy as np
 
 from ...data import (
     nio,
 )
 from ...models.dpa4 import (
-    jitter_zero_arrays,
     native_spin_config,
 )
 from ...paths import (
     model_dir,
 )
 from .gen_common import (
+    model_record,
     prepare_runtime,
     write_expected_ref,
 )
@@ -42,23 +39,6 @@ CHG_SPIN_CONFIG["descriptor"].update(
 _JITTER_SEED = 20260726
 
 
-def _build_model_dict() -> dict:
-    """Build the combined dpmodel from config+seed and jitter in place."""
-    from deepmd.config.factory import (
-        get_model,
-    )
-
-    model = get_model(copy.deepcopy(CHG_SPIN_CONFIG))
-    assert model.get_dim_chg_spin() == 2, (
-        f"expected the combined native-spin DPA4 to expose dim_chg_spin == 2, "
-        f"got {model.get_dim_chg_spin()}"
-    )
-    assert model.get_default_chg_spin() is not None
-    model_dict = model.serialize()
-    model_dict = jitter_zero_arrays(model_dict, np.random.default_rng(_JITTER_SEED))
-    return model_dict
-
-
 def main() -> None:
     prepare_runtime()
 
@@ -66,23 +46,12 @@ def main() -> None:
         deserialize_to_file,
     )
 
-    base_dir = model_dir(create=True)
-    pt2_path = os.path.join(base_dir, "deeppot_dpa4_spin_chgspin.pt2")
-    ref_path = os.path.join(base_dir, "deeppot_dpa4_spin_chgspin.expected")
-
-    # ---- 1. Build the jittered dpmodel dict from config+seed ----
-    model_dict = _build_model_dict()
-    data = {
-        "model": model_dict,
-        "model_def_script": CHG_SPIN_CONFIG,
-    }
-
-    # ---- 2. Freeze directly to graph-kind .pt2 ----
-    print(f"Exporting to {pt2_path} (lower_kind='graph') ...")  # noqa: T201
-    deserialize_to_file(pt2_path, data, do_atomic_virial=True, lower_kind="graph")
-    print("Export done.")  # noqa: T201
+    archive = model_dir(create=True) / "deeppot_dpa4_spin_chgspin.pt2"
+    data = model_record(CHG_SPIN_CONFIG, jitter_seed=_JITTER_SEED)
+    print(f"Exporting to {archive}")  # noqa: T201
+    deserialize_to_file(str(archive), data, do_atomic_virial=True, lower_kind="graph")
     # A runtime condition and its default exercise distinct C++ calls.
-    md = check_native_spin_metadata(pt2_path, [], message_passing=True)
+    md = check_native_spin_metadata(archive, [], message_passing=True)
     assert md["dim_chg_spin"] == 2
     assert md["has_default_chg_spin"] is True
     assert md["default_chg_spin"] == _DEFAULT_CHG_SPIN
@@ -93,11 +62,16 @@ def main() -> None:
 
     # A large LAMMPS cell keeps periodic images beyond the ghost cutoff.
     cells = {"pbc": nio.CELL, "nopbc": None, "lammps": (np.eye(3) * 13.0).reshape(1, 9)}
-    sections = {}
+    system = nio.system(nio.COORDS)
+    system.update(
+        charge_spin=np.array(_DEFAULT_CHG_SPIN),
+        other_charge_spin=np.array(_EXPLICIT_CHG_SPIN),
+    )
+    sections = {"system": system}
     energies = {}
-    with DeepPot(pt2_path) as dp:
+    with DeepPot(str(archive)) as dp:
         assert dp.has_spin
-        assert dp.session.get_dim_chg_spin() == 2
+        assert dp.get_dim_chg_spin() == 2
         for name, cell in cells.items():
             default = f"{name}_default"
             explicit = f"{name}_explicit"
@@ -111,7 +85,7 @@ def main() -> None:
                 explicit,
                 charge_spin=np.array([_EXPLICIT_CHG_SPIN]),
             )
-            assert abs(energies[explicit] - energies[default]) > 1e-6, (
+            assert abs(energies[explicit] - energies[default]) > 1e-3, (
                 f"{name}: charge and spin conditions must change the energy"
             )
 
@@ -128,7 +102,7 @@ def main() -> None:
                 arr, sections["pbc_default"][key], rtol=1e-14, atol=1e-14
             )
         assert abs(energy - energies["pbc_default"]) < 1e-12
-    write_expected_ref(ref_path, sections, source_script=__file__)
+    write_expected_ref(archive.with_suffix(".expected"), sections, __file__)
 
 
 if __name__ == "__main__":

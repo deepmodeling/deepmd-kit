@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Bind portable readouts to trainable networks and task-local state."""
 
+from typing import (
+    Any,
+)
+
 from deepmd.dpmodel import fitting as dp
 from deepmd.execution.bindings.module import (
     Module,
@@ -46,6 +50,20 @@ class PropertyFittingNet(InvariantFittingModule, dp.PropertyFittingNet):
 
 class DOSFittingNet(FittingModule, dp.DOSFittingNet):
     """Predict the density of states on a fixed energy grid."""
+
+    def _save_to_state_dict(
+        self, destination: dict, prefix: str, keep_vars: bool
+    ) -> None:
+        """Write both checkpoint names for the same per-type bias."""
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        destination[prefix + "bias_dos"] = destination[prefix + "bias_atom_e"]
+
+    def _load_from_state_dict(
+        self, state_dict: dict, prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        """Load the bias_atom_e values used for prediction in dual-key records."""
+        state_dict.pop(prefix + "bias_dos", None)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
 class DipoleFitting(FittingModule, dp.DipoleFitting):

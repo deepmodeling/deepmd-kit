@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Neighbor graph fields and storage capacities.
 
-The valid node prefix satisfies ``arange(N) < sum(n_node)``. Edge validity
+The prefix occupied by frame blocks satisfies ``arange(N) < sum(n_node)``. Edge validity
 is stored explicitly because exclusions can leave holes in the edge axis.
 """
 
@@ -22,6 +22,9 @@ import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     xp_nonempty_count,
+)
+from deepmd.dpmodel.precision import (
+    get_xp_precision,
 )
 
 if TYPE_CHECKING:
@@ -49,13 +52,20 @@ class NeighborSelection:
     """Retain excluded positions when the input is an already selected row."""
     sources: Array | None = None
     """Image positions for children evaluating geometry at different precisions."""
-    vacant_type: int | None = None
-    """Type of vacant mixed slots, or None to read the first frame column."""
+    vacant_type: int = -1
+    """Embedding type of vacant mixed slots.
+
+    Ordinary neighborhoods use the padding ID -1. Query neighborhoods
+    assign the reserved query type to vacancies in all rows.
+    """
 
 
 @dataclass
 class NeighborGraph:
-    """Edge-graph neighbor list. Node axis is flat ``N = sum(n_node)``.
+    """Local interactions on a flat node axis of length N.
+
+    The first sum(n_node) positions hold frame blocks that may include
+    masked atoms. Remaining positions are padding.
 
     Local models use differentiable edge displacements. Complete molecular
     frames use the coordinate leaf directly. The ``(2, .)`` layout of edge and
@@ -72,7 +82,7 @@ class NeighborGraph:
     edge_vec: Array
     """(E, 3) float  r_src - r_dst (neighbor - center); the local displacement leaf."""
     edge_mask: Array
-    """(E,) bool  real (1) vs padding (0). Always stored (no n_edge to derive from)."""
+    """(E,) bool  True for active edges. Excluded and padded slots are false."""
     n_local: Array | None = None
     """(nf,) int  multi-rank owned-vs-halo split; owned = first n_local[f]. None = all local."""
     n_global: Array | None = field(default=None, kw_only=True)
@@ -80,7 +90,7 @@ class NeighborGraph:
     angle_index: Array | None = None
     """(2, A) int  [edge_a, edge_b] sharing a center; into [0, E). None if no angles."""
     angle_mask: Array | None = None
-    """(A,) bool  real vs padding on the angle axis. None if no angles."""
+    """(A,) bool  Active pairs of active edges. None if no angles."""
     destination_order: Array | None = field(default=None, kw_only=True)
     """(E,) edge permutation grouped by destination; same dtype as edge_index."""
     destination_row_ptr: Array | None = field(default=None, kw_only=True)
@@ -103,7 +113,11 @@ class NeighborGraph:
 
     @property
     def global_count(self) -> Array:
-        """Use positive global, then owned, then total node counts per frame."""
+        """Use positive global, then owned, then total node counts per frame.
+
+        This fallback uses counts alone. It cannot infer the number of valid
+        atoms in a padded frame or supply an intensive observable's denominator.
+        """
         xp = array_api_compat.array_namespace(self.n_node)
         count = self.n_node
         for owned in (self.n_local, self.n_global):
@@ -155,7 +169,11 @@ class NeighborGraph:
 
 @dataclass
 class GraphLayout:
-    """Optional capacities for padded graph axes and guards for dynamic edges."""
+    """Optional capacities for padded graph axes and guards for dynamic edges.
+
+    The length of n_node determines the frame count. The frame_capacity
+    field does not request frame padding or overflow checks.
+    """
 
     edge_capacity: int | None = None
     angle_capacity: int | None = None
@@ -164,10 +182,53 @@ class GraphLayout:
     min_edges: int = 2
 
     def edge_guards(self, n_nodes: int) -> int:
-        """Dynamic guards require an addressable node zero even when masked."""
+        """A masked edge still requires an addressable endpoint."""
         if self.edge_capacity is not None:
+            if self.edge_capacity > 0 and n_nodes == 0:
+                raise ValueError(
+                    f"edge_capacity={self.edge_capacity} requires at least one node"
+                )
             return 0
         return xp_nonempty_count(n_nodes, self.min_edges)
+
+
+def isolated_graph(
+    ntypes: int,
+    *,
+    reference: Array,
+    limit: int | None = None,
+    precision: str | None = None,
+) -> NeighborGraph:
+    """Build an isolated reference frame per atom type.
+
+    A ranked descriptor evaluates vacant slots at its own edge precision.
+    For mixed precisions it retains the image coordinate axis. A full
+    neighborhood uses masked guards for the dynamic edge axis.
+    """
+    xp = array_api_compat.array_namespace(reference)
+    device = array_api_compat.device(reference)
+    dtype = reference.dtype
+    selection = None
+    if limit is not None:
+        if precision is not None:
+            dtype = get_xp_precision(xp, precision)
+        selection = NeighborSelection(
+            limit,
+            xp.zeros((ntypes, 3), dtype=reference.dtype, device=device),
+            None,
+            sources=xp.zeros((0, 3), dtype=dtype, device=device)
+            if precision is None
+            else None,
+        )
+    guards = GraphLayout().edge_guards(ntypes) if selection is None else 0
+    return NeighborGraph(
+        n_node=xp.ones((ntypes,), dtype=xp.int64, device=device),
+        edge_index=xp.zeros((2, guards), dtype=xp.int64, device=device),
+        edge_vec=xp.zeros((guards, 3), dtype=dtype, device=device),
+        edge_mask=xp.zeros((guards,), dtype=xp.bool, device=device),
+        destination_sorted=True,
+        selection=selection,
+    )
 
 
 def pad_and_guard_edges(
@@ -381,7 +442,14 @@ def append_isolated_frames(
 def node_ownership_mask(
     n_node: Array, n_local: Array, n_total: int, *, frame_id: Array | None = None
 ) -> Array:
-    """Return the owned-node mask for a local-plus-halo graph.
+    """Return the owned-node mask for a local-plus-halo graph."""
+    return owned_node_indices(n_node, n_local, n_total, frame_id=frame_id)[1]
+
+
+def owned_node_indices(
+    n_node: Array, n_local: Array, n_total: int, *, frame_id: Array | None = None
+) -> tuple[Array, Array]:
+    """Locate nodes within frames and identify owned rows.
 
     Each frame occupies one contiguous block of ``n_node[f]`` nodes, with its
     ``n_local[f]`` owned nodes first and halo nodes after them.
@@ -400,6 +468,8 @@ def node_ownership_mask(
     Returns
     -------
     Array
+        Index within the frame for each node.
+    Array
         Boolean ownership mask with shape ``(n_total,)``.
     """
     xp = array_api_compat.array_namespace(n_node, n_local)
@@ -411,7 +481,7 @@ def node_ownership_mask(
     frame_start = frame_end - n_node
     index_in_frame = node_index - xp.take(frame_start, frame_id, axis=0)
     local_count = xp.take(n_local, frame_id, axis=0)
-    return index_in_frame < local_count
+    return index_in_frame, index_in_frame < local_count
 
 
 def apply_pair_exclusion(
@@ -646,22 +716,21 @@ def expand_node_values(values: Array, keep_index: Array, n_total: int) -> Array:
 
 
 def node_validity_mask(n_node: Array, n_total: int) -> Array:
-    """Derive the (n_total,) real-vs-padding node mask from per-frame counts.
+    """Select positions inside frame blocks, including negative-type placeholders.
 
-    Compact-prefix layout: the first ``sum(n_node)`` nodes are real, the rest
-    are padding. jit-safe (no Python ``int`` cast on the traced sum).
+    Frame blocks occupy the first ``sum(n_node)`` positions on the node axis.
 
     Parameters
     ----------
     n_node
-        (nf,) per-frame REAL node counts.
+        Per-frame block lengths with shape (nf,).
     n_total
         Size of the (possibly padded) flat node axis ``N``.
 
     Returns
     -------
     mask
-        (n_total,) boolean mask, ``True`` for the real-node compact prefix.
+        Boolean mask with shape (n_total,), false beyond the frame blocks.
     """
     xp = array_api_compat.array_namespace(n_node)
     idx = xp.arange(n_total, dtype=n_node.dtype, device=array_api_compat.device(n_node))

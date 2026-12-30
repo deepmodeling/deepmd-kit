@@ -20,6 +20,9 @@ from deepmd.dpmodel.precision import (
 from .base_descriptor import (
     BaseDescriptor,
 )
+from .descriptor import (
+    validate_axis_neuron,
+)
 from .features import (
     GraphFeatures,
 )
@@ -60,14 +63,14 @@ class DescrptSeA(RadialEmbeddingSE):
     sel : list[int]
             Neighbor capacity of each species, in type-map order.
     neuron : list[int]
-            Number of neurons in each hidden layer of the embedding network :math:`\mathcal{N}`
+            Widths of the embedding layers.
     axis_neuron
             Number of the axis neuron :math:`M_2` (number of columns of the sub-matrix of the embedding matrix)
     resnet_dt
             Time-step `dt` in the resnet construction:
             y = x + dt * \phi (Wx + b)
     trainable
-            If the weights of embedding net are trainable.
+            Whether to train the embedding network weights.
     type_one_side
             Use one network per neighbor species when true, or one per ordered
             center-neighbor species pair when false.
@@ -79,16 +82,15 @@ class DescrptSeA(RadialEmbeddingSE):
     set_davg_zero
             Set the shift of embedding net input to zero.
     activation_function
-            The activation function in the embedding net. Supported options are |ACTIVATION_FN|
+            Activation function of the embedding network.
     precision
-            The precision of the embedding net parameters. Supported options are |PRECISION|
+            Precision of the embedding network parameters.
     spin
             Must be ``None``.
     type_map: list[str], Optional
-            A list of strings. Give the name to each type of atoms.
+            Element names in type-map order.
     ntypes : int
-            Number of element types.
-            Not used in this descriptor, only to be compat with input.
+            The number of species is inferred from ``len(sel)``.
 
     Limitations
     -----------
@@ -126,6 +128,7 @@ class DescrptSeA(RadialEmbeddingSE):
         if spin is not None:
             raise NotImplementedError("spin is not implemented")
 
+        validate_axis_neuron(axis_neuron, neuron[-1], "neuron[-1]")
         super().__init__(
             rcut=rcut,
             rcut_smth=rcut_smth,
@@ -151,10 +154,6 @@ class DescrptSeA(RadialEmbeddingSE):
         """Returns the output dimension of this descriptor."""
         return self.neuron[-1] * self.axis_neuron
 
-    def get_dim_emb(self) -> int:
-        """Returns the embedding (g2) dimension of this descriptor."""
-        return self.neuron[-1]
-
     @cast_precision
     def call(
         self,
@@ -166,34 +165,11 @@ class DescrptSeA(RadialEmbeddingSE):
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, Array, None, None, Array]:
-        """Compute the descriptor.
+        """Return invariants, a rotation basis, two None entries and switches.
 
-        Parameters
-        ----------
-        coord_ext
-            The extended coordinates of atoms. shape: nf x (nallx3)
-        atype_ext
-            The extended atom types. shape: nf x nall
-        nlist
-            The neighbor list. shape: nf x nloc x nnei
-        mapping
-            The index mapping from extended to local region. not used by this descriptor.
-
-        Returns
-        -------
-        descriptor
-            The descriptor. shape: nf x nloc x (ng x axis_neuron)
-        gr
-            The rotationally equivariant and permutationally invariant single particle
-            representation. shape: nf x nloc x ng x 3
-        g2
-            The rotationally invariant pair-partical representation.
-            this descriptor returns None
-        h2
-            The rotationally equivariant pair-partical representation.
-            this descriptor returns None
-        sw
-            The smooth switch function.
+        The invariants have shape (nf, nloc, dim_out) and the basis has
+        shape (nf, nloc, dim_emb, 3). Exclusions mask the input features
+        and leave the EnvMat switches of shape (nf, nloc, nnei, 1) intact.
         """
         del mapping
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)

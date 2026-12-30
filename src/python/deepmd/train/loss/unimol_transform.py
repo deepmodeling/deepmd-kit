@@ -19,6 +19,11 @@ from collections.abc import (
 from copy import (
     copy,
 )
+from dataclasses import (
+    InitVar,
+    dataclass,
+    field,
+)
 from typing import (
     Any,
 )
@@ -29,7 +34,8 @@ from deepmd.data.fields import (
     SampledFrameTransform,
 )
 from deepmd.dpmodel.descriptor.unimol import (
-    unimol_vocabulary,
+    UNIMOL_MASK_TOKEN,
+    UniMolVocabulary,
 )
 from deepmd.dpmodel.nn.seed import (
     stream_entropy,
@@ -46,8 +52,118 @@ def _sample_rng(seed: int, epoch: int, index: int) -> np.random.RandomState:
 
 
 def center_coordinates(coordinates: np.ndarray) -> np.ndarray:
-    """Move the centroid to the origin. Mirrors ``NormalizeDataset``."""
+    """Center the clean molecule at the origin before adding noise."""
     return (coordinates - coordinates.mean(axis=0)).astype(np.float32)
+
+
+@dataclass(eq=False)
+class _Corruption:
+    """Fixed token replacement and coordinate noise rules for one vocabulary."""
+
+    num_types: InitVar[int]
+    special_indices: InitVar[Sequence[int]]
+    pad_idx: int
+    mask_idx: int
+    mask_prob: float
+    leave_unmasked_prob: float
+    random_token_prob: float
+    noise_type: str
+    noise: float
+    weights: np.ndarray | None = field(init=False, default=None)
+
+    def __post_init__(self, num_types: int, special_indices: Sequence[int]) -> None:
+        if not 0.0 < self.mask_prob < 1.0:
+            raise ValueError(f"mask_prob must be in (0, 1), got {self.mask_prob}.")
+        for name, value in (
+            ("leave_unmasked_prob", self.leave_unmasked_prob),
+            ("random_token_prob", self.random_token_prob),
+        ):
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} must be in [0, 1], got {value}.")
+        total = self.random_token_prob + self.leave_unmasked_prob
+        if total > 1.0:
+            raise ValueError(
+                "random_token_prob and leave_unmasked_prob must sum to at most 1, "
+                f"got {total}."
+            )
+        if self.noise_type not in ("uniform", "normal", "trunc_normal", "none"):
+            raise ValueError(
+                "noise_type must be 'uniform', 'normal', 'trunc_normal' or 'none', "
+                f"got {self.noise_type!r}."
+            )
+        if not self.random_token_prob:
+            return
+        weights = np.ones(num_types, dtype=np.float64)
+        weights[list(special_indices)] = 0
+        count = weights.sum()
+        if not count:
+            raise ValueError(
+                "Random replacement requires at least one eligible element."
+            )
+        self.weights = weights / count
+
+    def _noise(self, rng: np.random.RandomState, n: int) -> np.ndarray | float:
+        if self.noise_type == "uniform":
+            return rng.uniform(low=-self.noise, high=self.noise, size=(n, 3))
+        if self.noise_type == "none":
+            return 0.0
+        delta = rng.randn(n, 3) * self.noise
+        if self.noise_type == "trunc_normal":
+            np.clip(delta, -2 * self.noise, 2 * self.noise, out=delta)
+        return delta
+
+    def apply(
+        self, tokens: np.ndarray, coordinates: np.ndarray, rng: np.random.RandomState
+    ) -> dict[str, np.ndarray]:
+        """Sample token and coordinate perturbations in the Uni-Mol draw order."""
+        tokens = np.asarray(tokens)
+        sz = len(tokens)
+        if not sz:
+            raise ValueError("Uni-Mol corruption requires at least one atom.")
+        # A random addend rounds the count probabilistically, so a small
+        # molecule can end up with no masked atom at all.
+        num_mask = int(self.mask_prob * sz + rng.rand())
+        mask_idc = rng.choice(sz, num_mask, replace=False)
+        mask = np.full(sz, False, dtype=bool)
+        mask[mask_idc] = True
+
+        targets = np.full(len(mask), self.pad_idx, dtype=np.int64)
+        targets[mask] = tokens[mask]
+
+        # The second draw separates retained tokens from random replacements.
+        # A deterministic choice consumes no draw.
+        total = self.random_token_prob + self.leave_unmasked_prob
+        replace = None
+        if total:
+            selected = mask & (rng.rand(sz) < total)
+            if not self.random_token_prob:
+                mask ^= selected
+            elif not self.leave_unmasked_prob:
+                replace = selected
+            else:
+                keep = rng.rand(sz) < self.leave_unmasked_prob / total
+                mask ^= selected & keep
+                replace = selected & ~keep
+
+        new_tokens = np.array(tokens, dtype=np.int64, copy=True)
+        new_tokens[mask] = self.mask_idx
+
+        num_mask = int(mask.sum())
+        new_coord = np.copy(coordinates)
+        new_coord[mask, :] += self._noise(rng, num_mask)
+
+        if replace is not None and self.weights is not None:
+            num_rand = int(replace.sum())
+            if num_rand:
+                new_tokens[replace] = rng.choice(
+                    len(self.weights), num_rand, p=self.weights
+                )
+
+        return {
+            "tokens": new_tokens,
+            "targets": targets,
+            "coordinates": new_coord.astype(np.float32, copy=False),
+        }
 
 
 def mask_points(
@@ -67,97 +183,42 @@ def mask_points(
     noise_type: str = "uniform",
     noise: float = 1.0,
 ) -> dict[str, np.ndarray]:
-    """Corrupt a frame the way Uni-Mol pretraining does.
+    """Select atoms for Uni-Mol token prediction and coordinate denoising.
 
-    Mirrors ``MaskPointsDataset.__getitem_cached__``. Of the selected atoms, 90%
-    become ``[MASK]``, 5% become a random element and 5% are left alone; all
-    three go into the loss targets. Coordinate noise lands on the masked and the
-    randomly replaced atoms, not on the ones left alone.
+    ``mask_prob`` is the expected fraction of selected atoms and must be
+    strictly between zero and one. By default each selected atom has a
+    90% chance of receiving ``[MASK]``, a 5% chance of receiving a random
+    element and a 5% chance of keeping its original token. The latter two
+    probabilities must each lie in [0, 1] and sum to at most one. All
+    selected atoms contribute targets.
 
-    The order of the random draws matters and is kept: the rounding draw, the
-    selection, the two split draws, the noise, then the random elements.
+    Noise applies to masked and randomly reassigned atoms. ``uniform``
+    samples each component in ``[-noise, noise]``. ``normal`` uses standard
+    deviation ``noise`` and ``trunc_normal`` clips these draws at two
+    standard deviations. ``none`` leaves all coordinates unchanged.
+
+    Replaying a sample requires the same draw order for rounding, site
+    selection, replacement decisions, noise and random elements.
 
     Returns
     -------
     dict
-        ``tokens`` and ``coordinates`` are the corrupted inputs; ``targets``
+        ``tokens`` and ``coordinates`` are the corrupted inputs. ``targets``
         holds the true element at every selected position and ``pad_idx``
         elsewhere.
     """
-    assert 0.0 < mask_prob < 1.0
-    assert 0.0 <= random_token_prob <= 1.0
-    assert 0.0 <= leave_unmasked_prob <= 1.0
-    assert random_token_prob + leave_unmasked_prob <= 1.0
-
-    weights = None
-    if random_token_prob > 0.0:
-        weights = np.ones(num_types, dtype=np.float64)
-        weights[list(special_indices)] = 0
-        weights = weights / weights.sum()
-
-    rng = _sample_rng(seed, epoch, index)
-
-    def noise_f(n: int) -> np.ndarray | float:
-        if noise_type == "trunc_normal":
-            return np.clip(rng.randn(n, 3) * noise, -noise * 2.0, noise * 2.0)
-        if noise_type == "normal":
-            return rng.randn(n, 3) * noise
-        if noise_type == "uniform":
-            return rng.uniform(low=-noise, high=noise, size=(n, 3))
-        if noise_type == "none":
-            return 0.0
-        raise ValueError(
-            f"unknown noise_type {noise_type!r}; it must be one of "
-            "'uniform', 'normal', 'trunc_normal' or 'none'"
-        )
-
-    sz = len(tokens)
-    assert sz > 0
-    # A random addend rounds the count probabilistically, so a small
-    # molecule can end up with no masked atom at all.
-    num_mask = int(mask_prob * sz + rng.rand())
-    mask_idc = rng.choice(sz, num_mask, replace=False)
-    mask = np.full(sz, False, dtype=bool)
-    mask[mask_idc] = True
-
-    targets = np.full(len(mask), pad_idx, dtype=np.int64)
-    targets[mask] = np.asarray(tokens)[mask]
-
-    rand_or_unmask_prob = random_token_prob + leave_unmasked_prob
-    if rand_or_unmask_prob > 0.0:
-        rand_or_unmask = mask & (rng.rand(sz) < rand_or_unmask_prob)
-        if random_token_prob == 0.0:
-            unmask, rand_mask = rand_or_unmask, None
-        elif leave_unmasked_prob == 0.0:
-            unmask, rand_mask = None, rand_or_unmask
-        else:
-            unmask_prob = leave_unmasked_prob / rand_or_unmask_prob
-            decision = rng.rand(sz) < unmask_prob
-            unmask = rand_or_unmask & decision
-            rand_mask = rand_or_unmask & (~decision)
-    else:
-        unmask = rand_mask = None
-
-    if unmask is not None:
-        mask = mask ^ unmask
-
-    new_tokens = np.copy(np.asarray(tokens))
-    new_tokens[mask] = mask_idx
-
-    num_mask = int(mask.sum())
-    new_coord = np.copy(coordinates)
-    new_coord[mask, :] += noise_f(num_mask)
-
-    if rand_mask is not None:
-        num_rand = rand_mask.sum()
-        if num_rand > 0:
-            new_tokens[rand_mask] = rng.choice(num_types, num_rand, p=weights)
-
-    return {
-        "tokens": new_tokens.astype(np.int64),
-        "targets": targets.astype(np.int64),
-        "coordinates": new_coord.astype(np.float32),
-    }
+    policy = _Corruption(
+        num_types,
+        special_indices,
+        pad_idx,
+        mask_idx,
+        mask_prob,
+        leave_unmasked_prob,
+        random_token_prob,
+        noise_type,
+        noise,
+    )
+    return policy.apply(tokens, coordinates, _sample_rng(seed, epoch, index))
 
 
 class UniMolFrameTransform(SampledFrameTransform):
@@ -173,68 +234,73 @@ class UniMolFrameTransform(SampledFrameTransform):
     type_map : Sequence[str]
         Element names of the model. It must contain ``mask_token``, since a
         masked atom has to be expressible as a type.
+    type_map_tokens : Sequence[str], optional
+        Vocabulary in descriptor order. Defaults to the Uni-Mol v1 vocabulary.
     seed : int
         Seed combined with the frame index and its sampled visit.
     mask_token : str
         Name of the pseudo-element standing for ``[MASK]``.
     stream : str
         Label identifying the task and dataset split.
-    **mask_kwargs
-        Passed to :func:`mask_points`.
+    mask_prob, leave_unmasked_prob, random_token_prob : float
+        Selection and replacement probabilities for :func:`mask_points`.
+    noise_type : str
+        Coordinate noise distribution for :func:`mask_points`.
+    noise : float
+        Coordinate noise scale in Å.
     """
 
     def __init__(
         self,
         type_map: Sequence[str],
         *,
+        type_map_tokens: Sequence[str] | None = None,
         seed: int = 1,
-        mask_token: str = "[MASK]",
+        mask_token: str = UNIMOL_MASK_TOKEN,
         stream: str = "default",
-        **mask_kwargs: float | str,
+        mask_prob: float = 0.15,
+        leave_unmasked_prob: float = 0.05,
+        random_token_prob: float = 0.05,
+        noise_type: str = "uniform",
+        noise: float = 1.0,
     ) -> None:
-        vocabulary = unimol_vocabulary()
-        token_of = {sym: i for i, sym in enumerate(vocabulary)}
-        type_map = list(type_map)
-        if mask_token not in type_map:
+        vocabulary = UniMolVocabulary(type_map, type_map_tokens)
+        if mask_token not in type_map or mask_token not in vocabulary.token_of:
             raise ValueError(
-                f"the model type_map must contain {mask_token!r} for Uni-Mol "
-                "pretraining, because masked atoms are carried as a pseudo-element"
+                f"Uni-Mol pretraining requires {mask_token!r} in the model "
+                "type_map and descriptor vocabulary."
             )
-        if "epoch" in mask_kwargs:
-            raise TypeError(
-                "The corruption epoch is determined by the sampled frame visit."
-            )
-        type_index = {sym: i for i, sym in enumerate(type_map)}
-        self.vocabulary = vocabulary
         self.seed = seed
-        self.mask_kwargs = mask_kwargs
-        self.pad = token_of["[PAD]"]
-        self.mask_idx = token_of[mask_token]
-        self.type_to_token = np.array(
-            [token_of.get(sym, token_of["[UNK]"]) for sym in type_map], dtype=np.int64
-        )
+        mask_idx = vocabulary.token_of[mask_token]
+        self.type_to_token = vocabulary.type_to_token
+        type_index = {sym: i for i, sym in enumerate(type_map)}
         self.token_to_type = np.array(
-            [type_index.get(sym, 0) for sym in vocabulary], dtype=np.int64
+            [type_index.get(sym, 0) for sym in vocabulary.tokens], dtype=np.int64
         )
         # The unknown token has no unique inverse element mapping.
-        self.type_map = type_map
+        self.type_map = list(type_map)
         self.untokenizable = np.array(
-            [i for i, sym in enumerate(type_map) if sym not in token_of],
+            [i for i, sym in enumerate(type_map) if sym not in vocabulary.token_of],
             dtype=np.int64,
         )
-        # Only elements in the model type map can be sampled as replacements.
-        # Other tokens would alias a different element on the inverse mapping.
-        specials = [
-            token_of[s] for s in ("[PAD]", "[CLS]", "[SEP]", "[UNK]", mask_token)
+        # Every random replacement must map back to an element of the model.
+        specials = (*vocabulary.special_indices, mask_idx)
+        excluded = [
+            i
+            for i, sym in enumerate(vocabulary.tokens)
+            if i in specials or sym not in type_index
         ]
-        self.excluded = [
-            *specials,
-            *(
-                i
-                for i, sym in enumerate(vocabulary)
-                if i not in specials and sym not in type_index
-            ),
-        ]
+        self.corruption = _Corruption(
+            len(vocabulary.tokens),
+            excluded,
+            vocabulary.pad_idx,
+            mask_idx,
+            mask_prob,
+            leave_unmasked_prob,
+            random_token_prob,
+            noise_type,
+            noise,
+        )
         self.stream = stream_entropy(stream)
         self._source_index = 0
         self._visits = 0
@@ -254,7 +320,12 @@ class UniMolFrameTransform(SampledFrameTransform):
         dataset: str = "",
         draw: tuple[int, ...] = (),
     ) -> dict[str, Any]:
-        """Corrupt one frame and attach the labels the objective reads."""
+        """Corrupt one frame and attach its labels.
+
+        A nonempty ``draw`` reproduces the corruption for a given frame,
+        source and stream. Omitting it advances this transform's own visit
+        counter.
+        """
         coord = np.asarray(frame["coord"], dtype=np.float64).reshape(-1, 3)
         atype = np.asarray(frame["atype"], dtype=np.int64).reshape(-1)
         if self.untokenizable.size and bool(np.any(np.isin(atype, self.untokenizable))):
@@ -265,8 +336,6 @@ class UniMolFrameTransform(SampledFrameTransform):
                 f"Uni-Mol cannot express element(s) {unknown} in frame "
                 f"{frame_index} of {dataset}. Use a supported type_map."
             )
-        # The sampler includes the rank, pass, batch and row in the draw.
-        # Direct indexed reads have no sampler and redraw on each visit.
         if not draw:
             draw = (self._visits,)
             self._visits += 1
@@ -277,21 +346,15 @@ class UniMolFrameTransform(SampledFrameTransform):
         result["coord"] = np.zeros_like(coord)
         result["atype"] = atype.copy()
         result["unimol_coord_target"] = np.zeros_like(coord)
-        result["unimol_token_target"] = np.full_like(atype, self.pad)
+        result["unimol_token_target"] = np.full_like(atype, self.corruption.pad_idx)
         if present.any():
             sites = slice(None) if present.all() else present
             centered = center_coordinates(coord[sites])
-            corrupted = mask_points(
+            epoch = hash((self.stream, self._source_index, *draw))
+            corrupted = self.corruption.apply(
                 self.type_to_token[atype[sites]],
                 centered,
-                num_types=len(self.vocabulary),
-                special_indices=self.excluded,
-                pad_idx=self.pad,
-                mask_idx=self.mask_idx,
-                seed=self.seed,
-                epoch=hash((self.stream, self._source_index, *draw)),
-                index=frame_index,
-                **self.mask_kwargs,
+                _sample_rng(self.seed, epoch, frame_index),
             )
             result["coord"][sites] = corrupted["coordinates"]
             result["atype"][sites] = self.token_to_type[corrupted["tokens"]]

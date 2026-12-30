@@ -25,15 +25,21 @@ def safe_for_vector_norm(
 ) -> Any:
     """Compute the vector norm with zero gradient at the origin."""
     xp = array_api_compat.array_namespace(x)
+    dtype = x.dtype
+    # A representable half-precision displacement can have a zero square.
+    promote = dtype == getattr(xp, "float16", None)
+    if promote:
+        x = xp.astype(x, xp.float32)
     mask = xp.sum(xp.square(x), axis=axis, keepdims=True) > 0
     if keepdims:
         mask_squeezed = mask
     else:
         mask_squeezed = xp.squeeze(mask, axis=axis)
-    return xp.where(
+    norm = xp.where(
         mask_squeezed,
         xp.linalg.vector_norm(
             xp.where(mask, x, xp.ones_like(x)), axis=axis, keepdims=keepdims, ord=ord
         ),
         xp.zeros_like(mask_squeezed, dtype=x.dtype),
     )
+    return xp.astype(norm, dtype) if promote else norm

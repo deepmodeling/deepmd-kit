@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # pyright: reportMissingImports=false
-# ruff: noqa: ANN001, ANN201, ANN202, ANN204, ANN205
+# ruff: noqa: ANN001, ANN201, ANN202, ANN204
 """
 CuTe-DSL fused recompute-backward kernel for the SeZM SO(2) value path.
 
 Given the upstream gradients ``g_out`` (w.r.t. the pre-focus-compete local
 features ``x_local``) and ``g_fgate`` (w.r.t. the pre-mixing ``l = 0`` scalar),
 one bucketed kernel recomputes the forward value path from the small saved
-inputs (``x``, ``D_to_m``, ``Kc``) entirely on chip and backpropagates it,
+inputs (``x``, ``src``, ``D_to_m``, ``Kc``) entirely on chip and backpropagates it,
 emitting the position-path gradients that carry the ``edge_vec`` -> force
 dependence::
 
@@ -23,8 +23,8 @@ the rotation. This kernel is specialized to the three-layer ``[gated, gated,
 identity]`` mixing stack of the deployed configuration.
 
 Buffers per CTA (one focus of a bucket of ``B`` edges): four ``B x (D_m*Cf)``
-scratch tensors plus one ``max_block^2`` weight/gate scratch, inside the sm_90
-shared-memory limit at ``B = 16``. All accumulation is fp32 IEEE.
+scratch tensors and one shared weight and gate workspace. All accumulation is
+fp32 IEEE.
 """
 
 from __future__ import (
@@ -33,75 +33,32 @@ from __future__ import (
 
 import torch
 
-from .forward import (
+from .program import (
+    LMAX,
+    MMAX,
+    N_GATED,
     SEZM_CUTE_AVAILABLE,
 )
 
 if SEZM_CUTE_AVAILABLE:
-    import cuda.bindings.driver as cuda
+    import cuda.bindings.driver as cuda  # noqa: TC002 - CuTe resolves stream annotations.
     import cutlass
     import cutlass.cute as cute
     import cutlass.cute.math as cmath
-    from cutlass.cute.runtime import (
-        from_dlpack,
+
+    from .program import (
+        BACKWARD_TILE,
+        PackedWeights,
+        ValueProgram,
+        ValueRunner,
     )
 
-    class BackwardProgram:
-        """Bucketed fused recompute-backward program for the SO(2) value path.
-
-        Parameters
-        ----------
-        lmax, mmax, cf, n_focus, n_layers, bucket, threads, rb, rn
-            Kernel configuration (see :class:`.forward.ForwardProgram`).
-        """
-
-        def __init__(
-            self,
-            *,
-            lmax: int,
-            mmax: int,
-            cf: int,
-            n_focus: int,
-            n_layers: int,
-            bucket: int,
-            threads: int,
-            rb: int,
-            rn: int,
-        ) -> None:
-            self.lmax, self.mmax, self.cf, self.nf, self.nl = (
-                lmax,
-                mmax,
-                cf,
-                n_focus,
-                n_layers,
-            )
-            self._B, self._T, self._RB, self._RN = bucket, threads, rb, rn
-            self.D = (lmax + 1) ** 2
-            self.Dm = (lmax + 1) + sum(2 * (lmax - m + 1) for m in range(1, mmax + 1))
-            self.Cw = n_focus * cf
-            self.gate_out = lmax * cf
-            self.ngroup = 1 + 2 * mmax
-            self.FLAT = self.Dm * cf
-            groups = [lmax + 1] + [2 * (lmax - m + 1) for m in range(1, mmax + 1)]
-            self._blocks: list[tuple[int, int]] = []
-            off = 0
-            for g in groups:
-                self._blocks.append((off, g * cf))
-                off += g * cf
-            self._max_sb = max(sb for _, sb in self._blocks)
-            self._scr = max(
-                self._max_sb * self._max_sb,
-                cf * self.gate_out + 2 * bucket * self.gate_out,
-            )
-            assert self._B % rb == 0
-            for _, sb in self._blocks:
-                assert sb % rn == 0
+    class BackwardProgram(ValueProgram):
+        """Fused backward program for one edge bucket and one focus stream."""
 
         @cute.jit
         def __call__(
             self,
-            mGout,
-            mGfg,
             mX,
             mSrc,
             mDtoM,
@@ -110,6 +67,8 @@ if SEZM_CUTE_AVAILABLE:
             mW,
             mGW,
             mExpand,
+            mGout,
+            mGfg,
             mGx,
             mGD,
             mGKc,
@@ -182,48 +141,14 @@ if SEZM_CUTE_AVAILABLE:
                 16,
             )
 
-            # === Step 1. Forward recompute: store z_0 -> b1, z_1 -> b2 ===
-            # b0 carries the running layer input h_l; b3 is the activation temp.
-            i = tidx
-            while i < B * FLAT:
-                b = i // FLAT
-                rem = i % FLAT
-                dm = rem // CF
-                c = rem % CF
-                e = e0 + b
-                eq = e if e < n_edge else n_edge - 1
-                src = mSrc[eq]
-                acc = cutlass.Float32(0.0)
-                for k in cutlass.range_constexpr(D):
-                    acc += mDtoM[eq, dm, k] * mX[src, k, focus * CF + c]
-                b1[b, rem] = acc
-                i += T
-            cute.arch.sync_threads()
-            i = tidx
-            while i < B * FLAT:
-                b = i // FLAT
-                rem = i % FLAT
-                o = rem // CF
-                c = rem % CF
-                e = e0 + b
-                eq = e if e < n_edge else n_edge - 1
-                acc = cutlass.Float32(0.0)
-                for ii in cutlass.range_constexpr(Dm):
-                    acc += mKc[eq, o, ii] * b1[b, ii * CF + c]
-                b0[b, rem] = acc * mCB[focus * CF + c]
-                i += T
-            cute.arch.sync_threads()
-            for lyr in cutlass.range_constexpr(self.nl - 1):
+            # === Step 1. Preserve each gated layer's preactivation in b1 or b2 ===
+            self._rotate(mX, mSrc, mDtoM, b1, n_edge, e0, focus, tidx)
+            self._mix(b1, mKc, mCB, b0, n_edge, e0, focus, tidx)
+            for lyr in cutlass.range_constexpr(N_GATED):
                 zbuf = b1 if lyr == 0 else b2
                 self._gemm_fwd(b0, zbuf, s_w, mW, lyr, focus, tidx)
                 self._gated_fwd(zbuf, b3, s_w, mGW, mExpand, lyr, focus, tidx)
-                i = tidx
-                while i < B * FLAT:
-                    b = i // FLAT
-                    rem = i % FLAT
-                    b0[b, rem] = b0[b, rem] + b3[b, rem]
-                    i += T
-                cute.arch.sync_threads()
+                self._add_residual(b0, b3, tidx)
 
             # === Step 2. Reverse the residual stack; b0 accumulates grad_h ===
             i = tidx
@@ -235,35 +160,16 @@ if SEZM_CUTE_AVAILABLE:
                 b0[b, rem] = mGout[e0 + b, focus, o, c]
                 i += T
             cute.arch.sync_threads()
-            # layer 2 (identity): grad_z = grad_out; grad_h += W_2^T @ grad_z
-            self._gemm_bwd(b0, b3, s_w, mW, self.nl - 1, focus, tidx)
-            i = tidx
-            while i < B * FLAT:
-                b = i // FLAT
-                rem = i % FLAT
-                b0[b, rem] = b0[b, rem] + b3[b, rem]
-                i += T
-            cute.arch.sync_threads()
-            # layer 1 (gated): grad_z_1 -> b2 in place; grad_h += W_1^T @ grad_z_1
-            self._gated_bwd(b2, b0, s_w, mGW, mExpand, 1, focus, tidx)
-            self._gemm_bwd(b2, b3, s_w, mW, 1, focus, tidx)
-            i = tidx
-            while i < B * FLAT:
-                b = i // FLAT
-                rem = i % FLAT
-                b0[b, rem] = b0[b, rem] + b3[b, rem]
-                i += T
-            cute.arch.sync_threads()
-            # layer 0 (gated): grad_z_0 -> b1 in place; grad_h += W_0^T @ grad_z_0
-            self._gated_bwd(b1, b0, s_w, mGW, mExpand, 0, focus, tidx)
-            self._gemm_bwd(b1, b3, s_w, mW, 0, focus, tidx)
-            i = tidx
-            while i < B * FLAT:
-                b = i // FLAT
-                rem = i % FLAT
-                b0[b, rem] = b0[b, rem] + b3[b, rem]
-                i += T
-            cute.arch.sync_threads()
+            # The last layer has no gate. Each gated layer overwrites its
+            # saved preactivation with the corresponding gradient.
+            self._gemm_bwd(b0, b3, s_w, mW, N_GATED, focus, tidx)
+            self._add_residual(b0, b3, tidx)
+            for step in cutlass.range_constexpr(N_GATED):
+                lyr = N_GATED - 1 - step
+                zbuf = b1 if lyr == 0 else b2
+                self._gated_bwd(zbuf, b0, s_w, mGW, mExpand, lyr, focus, tidx)
+                self._gemm_bwd(zbuf, b3, s_w, mW, lyr, focus, tidx)
+                self._add_residual(b0, b3, tidx)
             # add the focus-competition gradient into the l=0 row
             i = tidx
             while i < B * CF:
@@ -274,22 +180,7 @@ if SEZM_CUTE_AVAILABLE:
             cute.arch.sync_threads()
 
             # === Step 3. Radial + rotation backward; b0 holds grad_h0 ===
-            # recompute x_rot -> b1
-            i = tidx
-            while i < B * FLAT:
-                b = i // FLAT
-                rem = i % FLAT
-                dm = rem // CF
-                c = rem % CF
-                e = e0 + b
-                eq = e if e < n_edge else n_edge - 1
-                src = mSrc[eq]
-                acc = cutlass.Float32(0.0)
-                for k in cutlass.range_constexpr(D):
-                    acc += mDtoM[eq, dm, k] * mX[src, k, focus * CF + c]
-                b1[b, rem] = acc
-                i += T
-            cute.arch.sync_threads()
+            self._rotate(mX, mSrc, mDtoM, b1, n_edge, e0, focus, tidx)
             # grad_Kc[o, ii] = sum_c channel_basis[c] * grad_h0[o, c] * x_rot[ii, c]
             i = tidx
             while i < B * Dm * Dm:
@@ -352,43 +243,6 @@ if SEZM_CUTE_AVAILABLE:
                 i += T
 
         @cute.jit
-        def _gemm_fwd(self, hbuf, zbuf, s_w, mW, lyr, focus, tidx):
-            """Recompute ``zbuf = hbuf @ W[lyr, focus]`` (block-diagonal)."""
-            T = cutlass.const_expr(self._T)
-            RB = cutlass.const_expr(self._RB)
-            RN = cutlass.const_expr(self._RN)
-            B = cutlass.const_expr(self._B)
-            for ob, sb in cutlass.const_expr(self._blocks):
-                j = tidx
-                while j < sb * sb:
-                    s_w[(j // sb) * sb + (j % sb)] = mW[
-                        lyr, focus, ob + (j // sb), ob + (j % sb)
-                    ]
-                    j += T
-                cute.arch.sync_threads()
-                n_mt = cutlass.const_expr((B // RB) * (sb // RN))
-                racc = cute.make_rmem_tensor(
-                    cute.make_layout((RB, RN)), cutlass.Float32
-                )
-                mt = tidx
-                while mt < n_mt:
-                    bi = (mt // (sb // RN)) * RB
-                    nj = (mt % (sb // RN)) * RN
-                    for r in cutlass.range_constexpr(RB):
-                        for s in cutlass.range_constexpr(RN):
-                            racc[r, s] = cutlass.Float32(0.0)
-                    for k in cutlass.range(sb):
-                        for r in cutlass.range_constexpr(RB):
-                            a_rk = hbuf[bi + r, ob + k]
-                            for s in cutlass.range_constexpr(RN):
-                                racc[r, s] += a_rk * s_w[k * sb + nj + s]
-                    for r in cutlass.range_constexpr(RB):
-                        for s in cutlass.range_constexpr(RN):
-                            zbuf[bi + r, ob + nj + s] = racc[r, s]
-                    mt += T
-                cute.arch.sync_threads()
-
-        @cute.jit
         def _gemm_bwd(self, gzbuf, ghbuf, s_w, mW, lyr, focus, tidx):
             """Compute ``ghbuf = W[lyr, focus]^T @ gzbuf`` (block-diagonal)."""
             T = cutlass.const_expr(self._T)
@@ -426,52 +280,6 @@ if SEZM_CUTE_AVAILABLE:
                 cute.arch.sync_threads()
 
         @cute.jit
-        def _gated_fwd(self, zbuf, abuf, s_w, mGW, mExpand, lyr, focus, tidx):
-            """Recompute ``abuf = GatedActivation(zbuf)`` (silu l=0, gate l>0)."""
-            CF = cutlass.const_expr(self.cf)
-            GO = cutlass.const_expr(self.gate_out)
-            Dm = cutlass.const_expr(self.Dm)
-            B = cutlass.const_expr(self._B)
-            T = cutlass.const_expr(self._T)
-            SIG_OFF = cutlass.const_expr(self.cf * self.gate_out)
-            j = tidx
-            while j < CF * GO:
-                s_w[(j // GO) * GO + (j % GO)] = mGW[lyr, focus, j // GO, j % GO]
-                j += T
-            cute.arch.sync_threads()
-            j = tidx
-            while j < B * GO:
-                b = j // GO
-                o = j % GO
-                acc = cutlass.Float32(0.0)
-                for ii in cutlass.range_constexpr(CF):
-                    acc += zbuf[b, ii] * s_w[ii * GO + o]
-                s_w[SIG_OFF + b * GO + o] = cutlass.Float32(1.0) / (
-                    cutlass.Float32(1.0) + cmath.exp(-acc)
-                )
-                j += T
-            cute.arch.sync_threads()
-            j = tidx
-            while j < B * CF:
-                b = j // CF
-                c = j % CF
-                z = zbuf[b, c]
-                abuf[b, c] = z / (cutlass.Float32(1.0) + cmath.exp(-z))
-                j += T
-            j = tidx
-            while j < B * (Dm - 1) * CF:
-                b = j // ((Dm - 1) * CF)
-                rem = j % ((Dm - 1) * CF)
-                d1 = rem // CF
-                c = rem % CF
-                lidx = mExpand[d1]
-                abuf[b, (d1 + 1) * CF + c] = (
-                    zbuf[b, (d1 + 1) * CF + c] * s_w[SIG_OFF + b * GO + lidx * CF + c]
-                )
-                j += T
-            cute.arch.sync_threads()
-
-        @cute.jit
         def _gated_bwd(self, zbuf, gabuf, s_w, mGW, mExpand, lyr, focus, tidx):
             """Backprop the gated activation in place: ``zbuf`` (z_l) -> grad_z_l.
 
@@ -486,29 +294,12 @@ if SEZM_CUTE_AVAILABLE:
             CF = cutlass.const_expr(self.cf)
             GO = cutlass.const_expr(self.gate_out)
             Dm = cutlass.const_expr(self.Dm)
-            LMAX = cutlass.const_expr(self.lmax)
-            NG = cutlass.const_expr(self.ngroup)
+            NG = cutlass.const_expr(1 + 2 * MMAX)
             B = cutlass.const_expr(self._B)
             T = cutlass.const_expr(self._T)
             SIG_OFF = cutlass.const_expr(self.cf * self.gate_out)
             GGL_OFF = cutlass.const_expr(self.cf * self.gate_out + B * self.gate_out)
-            j = tidx
-            while j < CF * GO:
-                s_w[(j // GO) * GO + (j % GO)] = mGW[lyr, focus, j // GO, j % GO]
-                j += T
-            cute.arch.sync_threads()
-            j = tidx
-            while j < B * GO:
-                b = j // GO
-                o = j % GO
-                acc = cutlass.Float32(0.0)
-                for ii in cutlass.range_constexpr(CF):
-                    acc += zbuf[b, ii] * s_w[ii * GO + o]
-                s_w[SIG_OFF + b * GO + o] = cutlass.Float32(1.0) / (
-                    cutlass.Float32(1.0) + cmath.exp(-acc)
-                )
-                j += T
-            cute.arch.sync_threads()
+            self._gate_projection(zbuf, s_w, mGW, lyr, focus, tidx)
             # g_gl[L, c] = (sum over the (1 + 2*mmax) |m| groups) * sigmoid'(gate).
             # For degree l = L + 1 the contributing coefficients are dm = 1 + L + k*lmax.
             j = tidx
@@ -552,52 +343,31 @@ if SEZM_CUTE_AVAILABLE:
                 j += T
             cute.arch.sync_threads()
 
-    class BackwardRunner:
-        """Compile-once driver for :class:`BackwardProgram` (force-path gradients).
-
-        Parameters
-        ----------
-        weights
-            Packed weights (see :class:`.forward.ForwardRunner`).
-        lmax, mmax, cf, n_focus, n_layers, bucket, threads, rb, rn
-            Kernel configuration.
-        """
+    class BackwardRunner(ValueRunner):
+        """Launch the backward program with a dedicated tile configuration."""
 
         def __init__(
             self,
-            weights,
-            *,
-            lmax: int,
-            mmax: int,
+            weights: PackedWeights,
             cf: int,
             n_focus: int,
-            n_layers: int,
-            bucket: int,
-            threads: int,
-            rb: int,
-            rn: int,
+            *,
+            bucket: int = BACKWARD_TILE.bucket,
+            threads: int = BACKWARD_TILE.threads,
+            rb: int = BACKWARD_TILE.rb,
+            rn: int = BACKWARD_TILE.rn,
         ) -> None:
-            self.op = BackwardProgram(
-                lmax=lmax,
-                mmax=mmax,
-                cf=cf,
-                n_focus=n_focus,
-                n_layers=n_layers,
+            program = BackwardProgram(
+                cf,
+                n_focus,
                 bucket=bucket,
                 threads=threads,
                 rb=rb,
                 rn=rn,
+                state_buffers=BACKWARD_TILE.state_buffers,
+                gate_buffers=BACKWARD_TILE.gate_buffers,
             )
-            self._B = bucket
-            self.nf, self.cf, self.Dm, self.D = n_focus, cf, self.op.Dm, self.op.D
-            self._compiled = None
-            self.weights = weights
-
-        @staticmethod
-        def _dyn(t: torch.Tensor, leading: int):
-            return from_dlpack(t, assumed_align=16).mark_layout_dynamic(
-                leading_dim=leading
-            )
+            super().__init__(program, weights)
 
         def __call__(
             self,
@@ -629,43 +399,24 @@ if SEZM_CUTE_AVAILABLE:
                 Radial degree-kernel gradient with shape (E, D_m, D_m).
             """
             n_edge = src.shape[0]
-            n_bucket = (n_edge + self._B - 1) // self._B
-            n_pad = n_bucket * self._B
-            s32 = src.to(torch.int32)
-            g_out_p, g_fg_p = g_out, g_fgate
+            bucket = self.op._B
+            n_bucket = (n_edge + bucket - 1) // bucket
+            n_pad = n_bucket * bucket
             if n_pad > n_edge:
-                s32 = torch.cat([s32, s32.new_zeros(n_pad - n_edge)])
-                g_out_p = torch.cat(
+                g_out = torch.cat(
                     [g_out, g_out.new_zeros(n_pad - n_edge, *g_out.shape[1:])]
                 )
-                g_fg_p = torch.cat(
+                g_fgate = torch.cat(
                     [g_fgate, g_fgate.new_zeros(n_pad - n_edge, *g_fgate.shape[1:])]
                 )
             grad_x = torch.zeros_like(x)
             grad_d = torch.zeros(
-                n_pad, self.Dm, self.D, device=x.device, dtype=torch.float32
+                n_pad, self.op.Dm, self.op.D, device=x.device, dtype=torch.float32
             )
             grad_kc = torch.zeros(
-                n_pad, self.Dm, self.Dm, device=x.device, dtype=torch.float32
+                n_pad, self.op.Dm, self.op.Dm, device=x.device, dtype=torch.float32
             )
-            views = (
-                self._dyn(g_out_p, 3),
-                self._dyn(g_fg_p, 2),
-                self._dyn(x, 2),
-                self._dyn(s32, 0),
-                self._dyn(d_to_m, 2),
-                self._dyn(kc, 2),
-                from_dlpack(self.weights.channel_basis, assumed_align=16),
-                from_dlpack(self.weights.so2_w, assumed_align=16),
-                from_dlpack(self.weights.gate_w, assumed_align=16),
-                from_dlpack(self.weights.expand, assumed_align=16),
-                self._dyn(grad_x, 2),
-                self._dyn(grad_d, 2),
-                self._dyn(grad_kc, 2),
+            self._run(
+                x, src, d_to_m, kc, n_bucket, g_out, g_fgate, grad_x, grad_d, grad_kc
             )
-            args = (*views, cutlass.Int32(n_edge), cutlass.Int32(n_bucket))
-            stream = cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
-            if self._compiled is None:
-                self._compiled = cute.compile(self.op, *args, stream=stream)
-            self._compiled(*args, stream=stream)
             return grad_x, grad_d[:n_edge], grad_kc[:n_edge]

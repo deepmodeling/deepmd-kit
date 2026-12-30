@@ -4,9 +4,7 @@
 #include <torch/types.h>
 
 #include <cstdint>
-#include <optional>
 #include <tuple>
-#include <utility>
 
 // Source-attributed per-node virial of a canonical graph from stored edge
 // cotangents, atom_virial[node] = sum(src=node) -g_e (x) edge_vec_e. The edge
@@ -19,34 +17,6 @@ void canonical_source_virial(const torch::Tensor& edge_gradient,
                              const torch::Tensor& source_row_ptr,
                              const torch::Tensor& source_order,
                              torch::Tensor& atom_virial);
-
-// Exclusive prefix of the per-frame node counts as int64, so that frame ``f``
-// spans ``[row_ptr[f], row_ptr[f + 1])`` of the node axis. A supplied node
-// capacity clips every boundary to the available rows.
-torch::Tensor frame_row_pointer(
-    const torch::Tensor& n_node_per_frame,
-    std::optional<int64_t> node_capacity = std::nullopt);
-
-// Physical frame sizes for intensive terms. Positive global counts take
-// precedence. The local prefix can include virtual types and the single
-// frame case needs no offset table.
-torch::Tensor frame_atom_counts(const torch::Tensor& types,
-                                const torch::Tensor& offsets,
-                                const torch::Tensor& local,
-                                const torch::Tensor& global);
-
-// Reduce node energy (N, 1) and optional virial (N, 9) over shared frame
-// offsets. Both accept FP32 or FP64 and accumulate in FP64. The energy
-// totals retain their input dtype. The virial totals are FP64 with shape
-// (F, 9), or undefined when the node virial is undefined.
-std::pair<torch::Tensor, torch::Tensor> frame_energy_virial(
-    const torch::Tensor& energy,
-    const torch::Tensor& virial,
-    const torch::Tensor& offsets);
-
-// Per-frame total of a node scalar with shape (N, 1), with shape (nf, 1).
-torch::Tensor frame_scalar_sum(torch::Tensor node_scalar,
-                               torch::Tensor n_node_per_frame);
 
 // Scatter dE/d(edge_vec) into per-node force, per-frame virial and (optional)
 // per-node virial. A rank-two ``edge_spin_gradient`` adds the per-source total

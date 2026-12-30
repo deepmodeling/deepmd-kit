@@ -3,7 +3,6 @@
 
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
 
 import array_api_compat
@@ -15,20 +14,15 @@ from deepmd.dpmodel.array_api import (
 )
 
 from .region import (
-    image_order,
+    image_bounds,
+    image_shifts,
     normalize_coord,
-    to_face_distance,
 )
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import (
         PairExcludeMask,
     )
-
-
-def _arange_nbuff(nbuff: Array, index: int, xp: Any, device: Any) -> Array:
-    bound = int(nbuff[index])
-    return xp.arange(-bound, bound + 1, 1, dtype=xp.int64, device=device)
 
 
 def extend_coordinates(
@@ -244,12 +238,12 @@ def nlist_distinguish_types(
 
 def _pad_rows(rows: Array, limit: int) -> Array:
     """Append vacancies to a short row after all selection steps."""
-    nf, nloc, width = rows.shape
+    width = rows.shape[-1]
     if width >= limit:
         return rows
     xp = array_api_compat.array_namespace(rows)
     padding = xp.full(
-        (nf, nloc, limit - width),
+        (*rows.shape[:-1], limit - width),
         -1,
         dtype=rows.dtype,
         device=array_api_compat.device(rows),
@@ -317,69 +311,45 @@ def format_nlist(
     return _pad_rows(selected, nnei)
 
 
-def get_multiple_nlist_key(rcut: float, nsel: int) -> str:
-    return str(rcut) + "_" + str(nsel)
-
-
 def build_multiple_neighbor_list(
     coord: Array,
     nlist: Array,
-    rcuts: list[float],
-    nsels: list[int],
-) -> dict[str, Array]:
-    """Input one neighbor list, and produce multiple neighbor lists with
-    different cutoff radius and numbers of selection out of it.  The
-    required rcuts and nsels should be smaller or equal to the input nlist.
+    requests: list[tuple[float, int]],
+) -> dict[tuple[float, int], Array]:
+    """Select independent prefixes of an ordered neighbor list.
 
     Parameters
     ----------
-    coord : Array
-        exptended coordinates of shape [batch_size, nall x 3]
-    nlist : Array
-        Neighbor list of shape [batch_size, nloc, nsel], the neighbors
-        should be stored in an ascending order.
-    rcuts : list[float]
-        list of cut-off radius in ascending order.
-    nsels : list[int]
-        maximal number of neighbors in ascending order.
+    coord
+        Extended coordinates with shape (nf, nall, 3) or (nf, 3 * nall).
+    nlist
+        Distance-ordered image indices with shape (nf, nloc, width).
+        Vacancies retain their positions.
+    requests
+        Pairs of inclusive cutoff in Å and maximum row width, in any order.
 
     Returns
     -------
-    nlist_dict : dict[str, Array]
-        A dict of nlists, key given by get_multiple_nlist_key(rc, nsel)
-        value being the corresponding nlist.
-
+    dict
+        One list per distinct pair, padded with -1 to the requested width.
     """
-    xp = array_api_compat.array_namespace(coord, nlist)
-    assert len(rcuts) == len(nsels)
-    if len(rcuts) == 0:
+    if not requests:
         return {}
-    nb, nloc, nsel = nlist.shape
-    if nsel < nsels[-1]:
-        pad = -1 * xp.ones(
-            (nb, nloc, nsels[-1] - nsel),
-            dtype=nlist.dtype,
-            device=array_api_compat.device(nlist),
-        )
-        nlist = xp.concat([nlist, pad], axis=-1)
-        nsel = nsels[-1]
-    coord1 = xp.reshape(coord, (nb, -1, 3))
-    coord0 = xp_take_first_n(coord1, 1, nloc)
-    nlist_mask = nlist == -1
-    tnlist_0 = xp.where(nlist_mask, xp.zeros_like(nlist), nlist)
-    index = xp.tile(xp.reshape(tnlist_0, (nb, nloc * nsel, 1)), (1, 1, 3))
-    coord2 = xp_take_along_axis(coord1, index, axis=1)
-    coord2 = xp.reshape(coord2, (nb, nloc, nsel, 3))
-    diff = coord2 - coord0[:, :, None, :]
-    rr = xp.linalg.vector_norm(diff, axis=-1)
-    rr = xp.where(nlist_mask, xp.full_like(rr, float("inf")), rr)
-    nlist0 = nlist
-    ret = {}
-    for rc, ns in zip(rcuts[::-1], nsels[::-1], strict=True):
-        tnlist_1 = nlist0[:, :, :ns]
-        tnlist_1 = xp.where(rr[:, :, :ns] > rc, xp.full_like(tnlist_1, -1), tnlist_1)
-        ret[get_multiple_nlist_key(rc, ns)] = tnlist_1
-    return ret
+    xp = array_api_compat.array_namespace(coord, nlist)
+    nlist = _pad_rows(nlist, max(width for _, width in requests))
+    nf, nloc, width = nlist.shape
+    positions = xp.reshape(coord, (nf, -1, 3))
+    centers = xp_take_first_n(positions, 1, nloc)
+    indices = xp.reshape(xp.where(nlist == -1, 0, nlist), (nf, nloc * width, 1))
+    images = xp_take_along_axis(
+        positions, xp.broadcast_to(indices, (nf, nloc * width, 3)), axis=1
+    )
+    vectors = xp.reshape(images, (nf, nloc, width, 3)) - centers[:, :, None, :]
+    distance = xp.linalg.vector_norm(vectors, axis=-1)
+    return {
+        (rcut, limit): xp.where(distance[..., :limit] > rcut, -1, nlist[..., :limit])
+        for rcut, limit in dict.fromkeys(requests)
+    }
 
 
 def extend_coord_with_ghosts(
@@ -389,33 +359,30 @@ def extend_coord_with_ghosts(
     rcut: float,
     nbuff: Array | None = None,
 ) -> tuple[Array, Array, Array]:
-    """Extend the coordinates of the atoms by appending periodic images.
-    The number of images is large enough to ensure all the neighbors
-    within rcut are appended.
+    """Append periodic images and map them to their local owners.
 
     Parameters
     ----------
-    coord : Array
-        original coordinates of shape [-1, nloc*3].
-    atype : Array
-        atom type of shape [-1, nloc].
-    cell : Array
-        simulation cell tensor of shape [-1, 9].
-    rcut : float
-        the cutoff radius
-    nbuff : Array, optional
-        Integer periodic-image bounds of shape [3], shared across frames.
-        If omitted, compute the bounds from the supplied cells and cutoff.
+    coord
+        Local coordinates with shape (nf, nloc, 3) or (nf, 3 * nloc).
+    atype
+        Local types with shape (nf, nloc).
+    cell
+        Cells with shape (nf, 3, 3) or (nf, 9). None retains only local atoms.
+    rcut
+        Cutoff radius in Å.
+    nbuff
+        Optional integer image bounds with shape (3,) shared by all frames.
+        The default covers the cutoff for every cell.
 
     Returns
     -------
-    extended_coord: Array
-        extended coordinates of shape [-1, nall*3].
-    extended_atype: Array
-        extended atom type of shape [-1, nall].
-    index_mapping: Array
-        mapping extended index to the local index
-
+    extended_coord
+        Coordinates with shape (nf, 3 * nall) in lattice shell order.
+    extended_atype
+        Types with shape (nf, nall).
+    index_mapping
+        Local owner indices with shape (nf, nall).
     """
     xp = array_api_compat.array_namespace(coord, atype)
     nf, nloc = atype.shape
@@ -435,31 +402,8 @@ def extend_coord_with_ghosts(
         coord = xp.reshape(coord, (nf, nloc, 3))
         cell = xp.reshape(cell, (nf, 3, 3))
         if nbuff is None:
-            to_face = to_face_distance(cell)
-            nbuff = xp.astype(xp.ceil(rcut / to_face), xp.int64)
-            nbuff = xp.max(nbuff, axis=0)
-        device = array_api_compat.device(coord)
-        xi = _arange_nbuff(nbuff, 0, xp, device)
-        yi = _arange_nbuff(nbuff, 1, xp, device)
-        zi = _arange_nbuff(nbuff, 2, xp, device)
-        xyz = xp.linalg.outer(
-            xi, xp.asarray([1, 0, 0], device=array_api_compat.device(xi))
-        )[:, xp.newaxis, xp.newaxis, :]
-        xyz = (
-            xyz
-            + xp.linalg.outer(
-                yi, xp.asarray([0, 1, 0], device=array_api_compat.device(yi))
-            )[xp.newaxis, :, xp.newaxis, :]
-        )
-        xyz = (
-            xyz
-            + xp.linalg.outer(
-                zi, xp.asarray([0, 0, 1], device=array_api_compat.device(zi))
-            )[xp.newaxis, xp.newaxis, :, :]
-        )
-        xyz = xp.reshape(xyz, (-1, 3))
-        xyz = xp.astype(xyz, coord.dtype)
-        shift_idx = xp.take(xyz, image_order(xyz), axis=0)
+            nbuff = image_bounds(cell, rcut)
+        shift_idx = xp.astype(image_shifts(nbuff), coord.dtype)
         ns, _ = shift_idx.shape
         nall = ns * nloc
         # Contract lattice indices with the cell vectors of each frame.

@@ -21,11 +21,10 @@ uniform neutralizing background. The energy is attributed to the atoms as
 images create at atom :math:`i`, as the pair sum of a non-periodic system
 splits every pair term evenly between its atoms.
 
-Two evaluations serve the topologies of
-:mod:`~deepmd.dpmodel.neighbor.graph.reciprocal_graph`:
-:func:`kspace_energy` sums over explicit wave numbers, and
-:func:`mesh_energy` evaluates the same sum by the smooth particle-mesh Ewald
-method on a mesh.
+:func:`prepare_reciprocal` builds an explicit Fourier or smooth particle-mesh
+Ewald operator for the batch. :func:`charge_energy` converts its per-node
+contractions to energies. :func:`kspace_energy` and :func:`mesh_energy` also
+accept the corresponding grids directly.
 """
 
 import math
@@ -112,7 +111,18 @@ def _strained_volume(volume: Array, strain: Array) -> Array:
 
 
 class KSpaceOperator(NamedTuple):
-    """Blocked Fourier sum with fixed phases and differentiable wave numbers."""
+    r"""Blocked Fourier sum with fixed phases and differentiable wave numbers.
+
+    The same phases determine the structure factors and the node potentials
+    in kernel units,
+    :math:`\phi_i / k_e = \frac{1}{V} \sum_{\mathbf{k}\ne 0} \hat K(\mathbf{k})
+    [\cos(\mathbf{k} \cdot \mathbf{r}_i) \mathrm{Re}\,\hat\rho +
+    \sin(\mathbf{k} \cdot \mathbf{r}_i) \mathrm{Im}\,\hat\rho] - K(0) q_i`.
+    Every frame pairs the wave numbers of its row of :attr:`KGrid.vec` with
+    the nodes of its row of :attr:`KGrid.slot`, in products batched over the
+    frames and the blocks of their wave numbers. The geometry is strained by
+    :attr:`KGrid.strain` (see :class:`KGrid`).
+    """
 
     index: Array
     valid: Array
@@ -205,17 +215,7 @@ def kspace_energy(
     k_grid: KGrid,
     kernel: BaseInteractionKernel,
 ) -> Array:
-    r"""Energy of the periodic frames over explicit wave numbers, per atom.
-
-    The structure factors of the wave numbers of every frame come from the
-    phases of its nodes, and the potential at a node from the same phases:
-    :math:`\phi_i = \frac{k_e}{V} \sum_{\mathbf{k}} \hat K(\mathbf{k})
-    [\cos(\mathbf{k} \cdot \mathbf{r}_i) \mathrm{Re}\,\hat\rho +
-    \sin(\mathbf{k} \cdot \mathbf{r}_i) \mathrm{Im}\,\hat\rho] - k_e K(0) q_i`.
-    Every frame pairs the wave numbers of its row of :attr:`KGrid.vec` with
-    the nodes of its row of :attr:`KGrid.slot`, in products batched over the
-    frames and the blocks of their wave numbers. The geometry is strained by
-    :attr:`KGrid.strain` (see :class:`KGrid`).
+    """Energy of the periodic frames over explicit wave numbers, per atom.
 
     Parameters
     ----------
@@ -234,7 +234,7 @@ def kspace_energy(
         non-periodic batch, whose k grid holds no nodes, has zero energy.
     """
     operator = prepare_kspace(charge, k_grid, kernel)
-    return (0.5 * COULOMB_CONSTANT) * operator.interaction(charge)
+    return charge_energy(operator, charge)
 
 
 def bspline_integer_weights(order: int) -> np.ndarray:
@@ -364,7 +364,27 @@ class ContactOperator(NamedTuple):
 
 
 class MeshOperator(NamedTuple):
-    """Smooth particle-mesh assignment and its adjoint on a shared FFT grid."""
+    r"""Smooth particle-mesh assignment and its adjoint on a shared FFT grid.
+
+    The charges spread to the mesh of every frame with B-splines of order
+    ``order`` along the fractional coordinates. An FFT gives the
+    spectrum :math:`Q(\mathbf{m})` of the charge mesh. The influence function
+
+    .. math::
+        G(\mathbf{m}) = \frac{1}{V} \hat K(\mathbf{k}_{\mathbf{m}})
+        \prod_d |D_d(m_d)|^{-2},
+        \qquad \mathbf{k}_{\mathbf{m}} = 2\pi B^{-1} \mathbf{m},
+
+    corrects for the spreading. In kernel units the mesh potential is the
+    inverse transform of :math:`G Q` and the potential at a node its
+    interpolation by the same B-splines. :math:`|\mathbf{k}|^2` is the
+    quadratic form :math:`(2\pi)^2 \mathbf{m}^\mathsf{T} W \mathbf{m}` of the
+    reciprocal metric :math:`W = A^\mathsf{T} A`, :math:`A = S^{-\mathsf{T}}
+    B^{-1}` of the strained cell, and the strain scales the volume by
+    :math:`\det S`; the fractional coordinates do not depend on it. The zero
+    mode carries no weight, nor do the modes at the Nyquist frequency of an
+    axis, which have no unique wave number.
+    """
 
     dims: tuple[int, int, int]
     full_fft: bool
@@ -429,7 +449,17 @@ def prepare_mesh(
     full_fft: bool = False,
     node_mask: Array | None = None,
 ) -> MeshOperator | ContactOperator:
-    """Prepare the stencil, reciprocal metric and spectral weights for one batch."""
+    """Prepare the stencil, reciprocal metric and spectral weights for one batch.
+
+    The ``like`` array sets the precision and device. Pass sources with shape
+    (N, channels), or (N, 4) when ``dipoles=True``. The ``node_mask`` applies
+    only to coordinates. Zero the excluded source rows before applying the
+    operator.
+
+    A mesh without spectral modes needs only the contact correction. Other
+    meshes use the half spectrum unless ``full_fft`` is set or the last axis
+    has two points, in which case the FFT uses the full spectrum.
+    """
     xp = array_api_compat.array_namespace(like)
     device = array_api_compat.device(like)
     dtype = like.dtype
@@ -532,6 +562,19 @@ def prepare_mesh(
 ReciprocalOperator = KSpaceOperator | MeshOperator | ContactOperator
 
 
+def charge_energy(
+    operator: ReciprocalOperator,
+    charge: Array,
+    prefactor: float = COULOMB_CONSTANT,
+) -> Array:
+    """Return per-node energies with shape (N,) for charges with shape (N, C).
+
+    The contraction counts both ends of each pair. The prefactor converts
+    kernel units to energy, in eV for the default Coulomb constant.
+    """
+    return (0.5 * prefactor) * operator.interaction(charge)
+
+
 def prepare_reciprocal(
     topologies: dict[str, Any],
     k_grid_mode: str,
@@ -576,27 +619,10 @@ def mesh_energy(
     frame_id: Array,
     kernel: BaseInteractionKernel,
     order: int,
+    *,
+    prefactor: float = COULOMB_CONSTANT,
 ) -> Array:
-    r"""Energy of the periodic frames by the smooth particle-mesh Ewald method, per atom.
-
-    The charges spread to the mesh of every frame with B-splines of order
-    ``order`` along the fractional coordinates; a real FFT gives the half
-    spectrum :math:`Q(\mathbf{m})` of the charge mesh. The influence function
-
-    .. math::
-        G(\mathbf{m}) = \frac{k_e}{V} \hat K(\mathbf{k}_\mathbf{m})
-        \prod_d |D_d(m_d)|^{-2},
-        \qquad \mathbf{k}_\mathbf{m} = 2\pi B^{-1} \mathbf{m},
-
-    corrects for the spreading, so that the potential on the mesh is the
-    inverse transform of :math:`G Q` and the potential at a node its
-    interpolation by the same B-splines. :math:`|\mathbf{k}|^2` is the
-    quadratic form :math:`(2\pi)^2 \mathbf{m}^\mathsf{T} W \mathbf{m}` of the
-    reciprocal metric :math:`W = A^\mathsf{T} A`, :math:`A = S^{-\mathsf{T}}
-    B^{-1}` of the strained cell, and the strain scales the volume by
-    :math:`\det S`; the fractional coordinates do not depend on it. The zero
-    mode carries no weight, nor do the modes at the Nyquist frequency of an
-    axis, which have no unique wave number.
+    """Per-atom energy of periodic frames from smooth particle-mesh Ewald.
 
     Parameters
     ----------
@@ -610,6 +636,8 @@ def mesh_energy(
         The pair kernel.
     order
         The order of the B-splines.
+    prefactor
+        Energy conversion factor in eV Å.
 
     Returns
     -------
@@ -620,4 +648,4 @@ def mesh_energy(
     operator = prepare_mesh(
         charge, mesh, frame_id, kernel, order, channels=charge.shape[1]
     )
-    return (0.5 * COULOMB_CONSTANT) * operator.interaction(charge)
+    return charge_energy(operator, charge, prefactor)

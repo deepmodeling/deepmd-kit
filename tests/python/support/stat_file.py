@@ -23,35 +23,6 @@ from deepmd.dpmodel.array_api import (
 )
 
 
-def energy_model_params() -> dict[str, Any]:
-    """Return a minimal energy-model configuration.
-
-    Returns
-    -------
-    dict[str, Any]
-        Model parameters shared by backend round-trip tests.
-    """
-    return {
-        "type_map": ["O", "H"],
-        "descriptor": {
-            "type": "se_e2_a",
-            "sel": [4, 4],
-            "rcut": 3.0,
-            "rcut_smth": 2.5,
-            "neuron": [4, 8],
-            "axis_neuron": 4,
-            "precision": "float64",
-        },
-        "fitting_net": {
-            "type": "ener",
-            "neuron": [8],
-            "numb_fparam": 1,
-            "numb_aparam": 1,
-            "precision": "float64",
-        },
-    }
-
-
 def energy_stat_sample() -> list[dict[str, Any]]:
     """Return NumPy statistics input for the minimal energy model.
 
@@ -119,34 +90,20 @@ def _model_stat_values(model: Any) -> dict[str, np.ndarray]:
 def assert_energy_stat_cache_round_trip(
     model_factory: Callable[[], Any],
     stat_file: Path,
-    *,
-    sample_factory: Callable[[], list[dict[str, Any]]] = energy_stat_sample,
 ) -> None:
-    """Verify that an energy model reads the cache it writes without sampling.
-
-    Parameters
-    ----------
-    model_factory
-        Factory returning a new backend model for each cache pass.
-    stat_file
-        HDF5 statistics-cache path.
-    sample_factory
-        Factory returning statistics input in the backend's array format.
-
-    Returns
-    -------
-    None
-
-    Raises
-    ------
-    AssertionError
-        If the generated cache has an invalid key set or read mode samples data.
-    """
+    """Fit energy statistics and verify cache hits in update and read modes."""
     update_model = model_factory()
     with open_stat_file(StatFileSpec(str(stat_file))) as stat_path:
         assert stat_path is not None
-        update_model.compute_or_load_stat(sample_factory, stat_path)
-    expected_values = _model_stat_values(update_model)
+        update_model.compute_or_load_stat(energy_stat_sample, stat_path)
+    assert_energy_stat_cache_hit(model_factory, stat_file, update_model)
+
+
+def assert_energy_stat_cache_hit(
+    model_factory: Callable[[], Any], stat_file: Path, fitted: Any
+) -> None:
+    """Load the stored statistics without sampling or changing cache bytes."""
+    expected_values = _model_stat_values(fitted)
 
     with h5py.File(stat_file, "r") as file:
         assert "tasks" not in file
@@ -158,7 +115,7 @@ def assert_energy_stat_cache_round_trip(
     original = stat_file.read_bytes()
 
     def unexpected_sample() -> list[dict[str, Any]]:
-        raise AssertionError("A complete read-only cache must not sample data.")
+        raise AssertionError("A complete cache must not sample data.")
 
     for mode in ("update", "read"):
         read_model = model_factory()
@@ -166,7 +123,6 @@ def assert_energy_stat_cache_round_trip(
             assert stat_path is not None
             read_model.compute_or_load_stat(unexpected_sample, stat_path)
         actual_values = _model_stat_values(read_model)
-        assert actual_values.keys() == expected_values.keys()
         for name, expected in expected_values.items():
             np.testing.assert_allclose(actual_values[name], expected)
         assert stat_file.read_bytes() == original

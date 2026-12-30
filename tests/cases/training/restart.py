@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Small systems and batch records for local and distributed continuation tests."""
 
+from collections.abc import (
+    Iterator,
+)
 from copy import (
     deepcopy,
 )
@@ -8,8 +11,6 @@ from pathlib import (
     Path,
 )
 
-import lmdb
-import msgpack
 import numpy as np
 import torch
 
@@ -31,69 +32,66 @@ from deepmd.train.tasks import (
     TrainingTask,
 )
 
+from ..data.columns import (
+    write_system,
+)
+from ..data.lmdb import (
+    write_lmdb,
+)
+from .lmdb_training import (
+    _encode_array,
+)
 
-def _write_directory(path: Path) -> None:
-    path.mkdir()
-    np.savetxt(path / "type.raw", [0, 1, 1], fmt="%d")
-    (path / "type_map.raw").write_text("O H\n")
+
+def _write_directory(path: Path, *, group: str = "") -> None:
     rng = np.random.RandomState(24)
-    for index in range(2):
-        target = path / f"set.{index:03d}"
-        target.mkdir()
-        np.save(target / "coord.npy", rng.uniform(0.5, 2.5, (2, 9)))
-        np.save(target / "box.npy", np.tile(np.eye(3).reshape(1, 9) * 8, (2, 1)))
-        np.save(target / "energy.npy", np.arange(index * 2, index * 2 + 2) * 0.01)
-        np.save(target / "force.npy", rng.normal(size=(2, 9)) * 0.01)
-
-
-def _write_lmdb(path: Path, *, mixed: bool, periodic: bool = True) -> None:
-    def encode(array: np.ndarray) -> dict:
-        return {
-            "nd": None,
-            "type": str(array.dtype),
-            "kind": "",
-            "shape": list(array.shape),
-            "data": array.tobytes(),
+    sets = [
+        {
+            "coord": rng.uniform(0.5, 2.5, (2, 9)),
+            "box": np.tile(np.eye(3).reshape(1, 9) * 8, (2, 1)),
+            "energy": np.arange(index * 2, index * 2 + 2) * 0.01,
+            "force": rng.normal(size=(2, 9)) * 0.01,
         }
+        for index in range(2)
+    ]
+    write_system(path, np.array([0, 1, 1]), sets, type_map=["O", "H"], group=group)
 
+
+def _write_lmdb(
+    path: Path, *, mixed: bool, periodic: bool = True, seed: int = 24
+) -> None:
+    """Use a distinct seed per shard so equal frame indices identify different data."""
     nlocs = [3, 4, 3, 4, 3, 4] if mixed else [3] * 4
-    rng = np.random.RandomState(24)
-    with lmdb.open(str(path), map_size=10 * 1024 * 1024) as env:
-        with env.begin(write=True) as txn:
-            txn.put(
-                b"__metadata__",
-                msgpack.packb(
-                    {
-                        "nframes": len(nlocs),
-                        "frame_idx_fmt": "012d",
-                        "frame_nlocs": nlocs,
-                        "type_map": ["O", "H"],
-                        "system_info": {"natoms": [1, 2], "nframes": len(nlocs)},
-                    },
-                    use_bin_type=True,
-                ),
-            )
-            for index, nloc in enumerate(nlocs):
-                frame = {
-                    "atom_numbs": [1, nloc - 1],
-                    "atom_names": ["O", "H"],
-                    "atom_types": encode(np.array([0] + [1] * (nloc - 1))),
-                    "orig": encode(np.zeros(3)),
-                    "coords": encode(rng.uniform(0.5, 2.5, (nloc, 3))),
-                    "energies": encode(np.array(index * 0.01)),
-                    "forces": encode(rng.normal(size=(nloc, 3)) * 0.01),
-                }
-                if periodic:
-                    frame["cells"] = encode(np.eye(3) * 8)
-                if mixed:
-                    frame["virials"] = encode(np.eye(3) * 0.05)
-                    frame["hessian"] = encode(
-                        np.eye(nloc * 3, dtype=np.float32).ravel()
-                    )
-                txn.put(
-                    f"{index:012d}".encode(),
-                    msgpack.packb(frame, use_bin_type=True),
+    metadata = {
+        "nframes": len(nlocs),
+        "frame_idx_fmt": "012d",
+        "frame_nlocs": nlocs,
+        "type_map": ["O", "H"],
+        "system_info": {"natoms": [1, 2], "nframes": len(nlocs)},
+    }
+
+    def frames() -> Iterator[dict]:
+        rng = np.random.RandomState(seed)
+        for index, nloc in enumerate(nlocs):
+            frame = {
+                "atom_numbs": [1, nloc - 1],
+                "atom_names": ["O", "H"],
+                "atom_types": _encode_array(np.array([0] + [1] * (nloc - 1))),
+                "orig": _encode_array(np.zeros(3)),
+                "coords": _encode_array(rng.uniform(0.5, 2.5, (nloc, 3))),
+                "energies": _encode_array(np.array(index * 0.01)),
+                "forces": _encode_array(rng.normal(size=(nloc, 3)) * 0.01),
+            }
+            if periodic:
+                frame["cells"] = _encode_array(np.eye(3) * 8)
+            if mixed:
+                frame["virials"] = _encode_array(np.eye(3) * 0.05)
+                frame["hessian"] = _encode_array(
+                    np.eye(nloc * 3, dtype=np.float32).ravel()
                 )
+            yield frame
+
+    write_lmdb(path, metadata, frames())
 
 
 def _config(

@@ -10,10 +10,8 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 if(DEEPMD_C_ROOT)
   set_if_higher(CMAKE_CXX_STANDARD 11)
-elseif(USE_CUDA_TOOLKIT OR USE_ROCM_TOOLKIT)
-  set_if_higher(CMAKE_CXX_STANDARD 17)
 else()
-  set_if_higher(CMAKE_CXX_STANDARD 14)
+  set_if_higher(CMAKE_CXX_STANDARD 17)
 endif()
 
 # Torch can enable CUDA even for a host-only DeePMD build. The compiler and

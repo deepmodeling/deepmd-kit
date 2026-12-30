@@ -7,37 +7,46 @@ separate files for plain and compressed predictions.
 
 ## Start from the file you have
 
-Run the following alternatives from the water example directory after the
-DPA4C Nano restart. Select the deployment device before either command.
-For CPU export run `export DEVICE=cpu`. For a specific NVIDIA GPU, follow
-`dp skills read deepmd-freeze references/gpu.md`.
+### DPA4C Nano water example
 
-- From a checkpoint, freeze and compress in one pass. Add `--task NAME`
-  for a multi-task checkpoint.
+Work in `water/` with `datasets/water/tiny/`. Choose one input
+below. For CPU export set `export DEVICE=cpu`. For an NVIDIA GPU, use
+the device and precision settings in
+`dp skills read deepmd-freeze references/gpu.md` before exporting.
+
+- From a checkpoint, use `model.ckpt-2.pt` from the first training run in
+  `dp skills read deepmd-train`. Freeze and compress in one pass.
+  For a multi-task checkpoint add `--task NAME`.
 
   ```sh
   dp freeze -c model.ckpt-2.pt --compress -o compressed.pt2
   ```
 
-- From an uncompressed `.pt2` or `.pte` containing portable weights,
-  rebuild a deployment file with explicit table spacing. Set the output
-  suffix to `.pt2` for LAMMPS. A bare output prefix selects `.pte`.
+- From an uncompressed export, use `model.pt2` from
+  `dp skills read deepmd-freeze` or a matching `.pte`.
+  The file must contain the portable weights. Rebuild it with explicit
+  table spacing. Without an output suffix, `dp compress` keeps the
+  input archive format. Specify `.pt2` for LAMMPS.
 
   ```sh
   dp compress -i model.pt2 -o compressed.pt2 --step 0.01
   ```
 
-- From a portable model supporting NumPy tabulation, such as SE-A, use
-  `dp compress -i model.dp -o compressed.dp`. Portable input and output
-  use `.dp`, `.yaml` or `.yml`. Generate DPA4C and SE-T tables from a
-  checkpoint or deployment archive.
+### Portable model
+
+For your own model supporting NumPy tabulation, such as SE-A, run
+`dp compress -i model.dp -o compressed.dp` beside the input file.
+Portable input and output use `.dp`, `.yaml` or `.yml`. The default
+output suffix for portable input is `.dp`. Generate DPA4C and SE-T
+tables from a checkpoint or deployment archive.
 
 ## Check the descriptor
 
-Use `dp show model.ckpt-2.pt descriptor fitting-net --json` to inspect the
-trained configuration. Keep its exclusions, elements, precision and
-neighborhood. Export without compression if a required feature conflicts
-with tabulation.
+Run `dp show INPUT descriptor fitting-net --json`, replacing `INPUT` with
+the file selected above. If the archive lacks the model definition,
+consult the training input or original checkpoint. Keep its exclusions,
+elements, precision and neighborhood. Export without compression if a
+required feature conflicts with tabulation.
 
 | Descriptor or neighborhood                            | Effect in an exported program                                                                                                                                                             |
 | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -53,22 +62,49 @@ check these settings in `repinit`. Choose these settings before training.
 Changing to `--lower-kind nlist` can change the physics even when all
 neighbors fit, since empty slots can enter the attention normalization.
 
-DPA4C compression requires a `float32` descriptor, standard degree
-channels and empty `descriptor.exclude_types`. Supported `channels` are
-8, 16, 32, 64 and 128, `lmax` is 2, 3 or 4 and `radial_modes` is 0, 2,
-4 or 8. Default CUDA builds cover the preset shapes. For a different
-supported shape, check for a build with `DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON`.
+DPA4C compression requires a `float32` descriptor with empty
+`descriptor.exclude_types`. Omit `degree_channels` for the standard
+profile. Supported `channels` are 8, 16, 32, 64 and 128. Use 2, 3 or 4 for
+`lmax` and 0, 2, 4 or 8 for `radial_modes`. Default CUDA builds cover
+the preset shapes. For another supported shape, check for a build
+with `DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON`.
 
-For multiple DPA4C blocks on NVIDIA GPUs, use automatic layout selection
-and `.pt2`. The fused energy network requires shared `float32` layers
-with `tanh` or `silu`, hidden widths divisible by four, no width-doubling
-residuals and `resnet_dt` false. Atom and pair exclusions, frame and atom
-parameters or a remaining case embedding can prevent this route.
-For charge-conditioned tables, set `default_chg_spin` in training and
-check each target state separately. On CPU, keep a charge-conditioned
-multi-block model uncompressed. For the state format read
-`dp skills read deepmd-model references/dpa4c.md`. For long-range or
-spin models also read `dp skills read deepmd-interactions`.
+For charge-conditioned tables, set `default_chg_spin` in training.
+On CPU, keep a charge-conditioned multi-block model uncompressed. If you
+need to change states, use a `.pt2` that can rebuild its tables or keep
+the uncompressed model. Check each target state separately. See
+`dp skills read deepmd-python-inference references/model-artifacts.md`
+for fixed tables, state selection and batching. For training settings,
+see `dp skills read deepmd-model references/dpa4c.md`.
+
+## Check the DPA4C CUDA requirements
+
+For multiple blocks use `--lower-kind auto` and `.pt2`. The compact CUDA
+path requires an eligible descriptor and no atom or pair exclusions.
+Use a shared scalar `fitting_net` with
+`float32` weights, at least one hidden layer and `resnet_dt` false. Use
+the same `tanh` or `silu` activation in all hidden layers and make each
+hidden width divisible by four. Avoid width-doubling residuals,
+including from the input to the first hidden layer. Frame or atomic
+parameters, active experts or a remaining case embedding prevent this path.
+
+For a latent-charge long-range term, the compact path also requires LES
+or SOG with at most 32 Gaussians, spline order at most 12 and no frame
+or atomic parameters in `long_range.charge_net`.
+
+- One block without bridging can use a separate
+  charge network with up to eight channels. The energy `fitting_net`
+  still has to meet the requirements above.
+- With a bridge or multiple blocks, use one charge
+  channel. The charge network must meet the same fused network
+  requirements as `fitting_net`.
+
+Keep `DP_AMP_INFER=0` and `DP_TF32_INFER=0`. Check the reloaded
+`lower_input_kind` and `canonical_has_long_range`, then inspect device
+events as shown in `dp skills read deepmd-freeze references/gpu.md`.
+For the physical settings and MPI restrictions, see
+`dp skills read deepmd-interactions references/long-range.md`. For spin
+models see `dp skills read deepmd-interactions references/spin.md`.
 
 ## Set the range and spacing
 
@@ -92,35 +128,48 @@ interpolation error. The default is 0.01. Radial tables use this spacing
 in the fine region and ten times this spacing in the coarse region.
 Angular tables use ten and one hundred times the base spacing,
 respectively. `--extrapolate` scales the outer bound (default 5).
-These settings cannot establish model accuracy at very short distances.
+Beyond the table, SE extrapolates along the endpoint tangent.
+`--frequency` records a value in SE table metadata. It does not schedule
+range checks. DPA4C ignores this option. These settings cannot establish
+model accuracy at very short distances.
 
-## Verify the exported file
+## Verify the compressed DPA4C water export
+
+These checks use `compressed.pt2` from either water route above. For a
+different model substitute its output file, evaluation data and task
+conditions.
 
 ```sh
 dp show compressed.pt2 serialization-tree
 dp test -m compressed.pt2 -s datasets/water/tiny -n 1
 ```
 
-Look for the stored `compress` data. If the export log says the program
-evaluates the embedding network, the tables only accompany the weights.
-For a frozen energy model, inspect the program directly in Python.
+Look for the stored `compress` data. In the archive metadata, a true `auxiliary_tables` flag
+marks conversion-only tables. A missing or false flag cannot confirm
+interpolation. Check both the predictions and the operations that ran.
+
+For NVIDIA GPUs follow the comparison and trace in
+`dp skills read deepmd-freeze references/gpu.md` with your archive name.
+For CPU water run both Python blocks under “Export and check the first
+frame” in `quickstart/README.md`, replacing `model.pt2` with
+`compressed.pt2`. The force and virial can be `float32` while total
+energy is `float64`. Continue in the same session.
 
 ```python
-from deepmd.infer import DeepPot
+from torch.profiler import ProfilerActivity, profile
 
-with DeepPot("compressed.pt2") as model:
-    meta = model.metadata
-    print("bounded neighbors", meta["bounded_neighbors"])
-    print("tables for conversion only", meta.get("auxiliary_tables", False))
-    print("graph edge precision", meta["graph_edge_dtype"])
+print(energy.dtype, force.dtype, virial.dtype)
+with DeepPot("compressed.pt2", device="cpu") as model:
+    print(model.metadata.get("auxiliary_tables", False))
+    with profile(activities=[ProfilerActivity.CPU]) as trace:
+        model.eval(coord, cell, atype)
+print([event.key for event in trace.key_averages() if "dpa4c" in event.key])
 ```
 
-Use the conversion flag together with the presence of tables. An
-uncompressed model can also report `False`. For DPA4C Nano, compare
-`compressed.pt2` to the checkpoint using the same first frame as in
-`dp skills read deepmd-freeze`. Also compare against the plain export on
-the same device. Inspect maximum component errors and array dtypes.
-For the compressed CPU water model, force and virial can be `float32`
-while total energy is `float64`. Use `atomic=True` in both calls to
-`DeepPot.eval` when checking atomic energies and virials. Include dense
-environments and short contacts before timing a simulation.
+For this Nano example expect `deepmd::dpa4c_graph_compress` and
+`deepmd::dpa4c_graph_compress_backward`. Other models can use different
+interpolation paths. Repeat the numerical comparison against the plain
+export on the same device. To include atomic energies and virials use
+the five-output comparison in `dp skills read deepmd-freeze references/gpu.md`
+with the matching device and filename. On CPU omit `torch.cuda.set_device(device)`.
+Include dense environments and short contacts before timing a simulation.

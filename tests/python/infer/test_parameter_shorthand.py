@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Check frame and site parameters before and after automatic batching."""
 
+import warnings
 from pathlib import (
     Path,
 )
-from typing import (
-    Any,
+from unittest.mock import (
+    patch,
 )
 
 import numpy as np
@@ -15,8 +16,14 @@ from deepmd.config.factory import get_model as get_reference_model
 from deepmd.dpmodel.serialization import (
     save_dp_model,
 )
+from deepmd.execution.runtime.tensor import (
+    host_tensor,
+)
 from deepmd.infer import (
     DeepEval,
+)
+from deepmd.infer.frames import (
+    standardize_fparam_aparam,
 )
 
 _COORDS = np.array(
@@ -30,7 +37,7 @@ _FPARAM = np.array([0.25, -0.5])
 _APARAM = np.array([[0.1], [0.2], [0.3]])
 
 
-def _config(descriptor: str, dim_aparam: int = 1) -> dict:
+def _config(descriptor: str, dim_aparam: int = 1, dim_fparam: int = 2) -> dict:
     return {
         "type_map": ["Ni", "O"],
         "descriptor": {
@@ -42,82 +49,116 @@ def _config(descriptor: str, dim_aparam: int = 1) -> dict:
         },
         "fitting_net": {
             "neuron": [8, 8],
-            "numb_fparam": 2,
+            "numb_fparam": dim_fparam,
             "numb_aparam": dim_aparam,
             "seed": 17,
         },
     }
 
 
-def _backend(descriptor: str, *, auto_batch_size: bool = False) -> DeepEval:
+def _backend(
+    descriptor: str,
+    *,
+    auto_batch_size: bool | int = False,
+    dim_fparam: int = 2,
+    dim_aparam: int = 1,
+) -> DeepEval:
     from deepmd.execution.bindings.factory import (
         get_model,
     )
 
     return DeepEval(
-        get_model(_config(descriptor)), auto_batch_size=auto_batch_size, device="cpu"
+        get_model(_config(descriptor, dim_aparam=dim_aparam, dim_fparam=dim_fparam)),
+        auto_batch_size=auto_batch_size,
+        device="cpu",
     )
 
 
+@pytest.mark.parametrize("suffix", [".dp", ".pt"])
 def test_batch_views_and_parameter_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, suffix: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Shared inputs stay views until the current batch is selected."""
+    """Slice shared views by frame and preserve both conditioning axes."""
+    monkeypatch.delenv("DP_INFER_BATCH_SIZE", raising=False)
     params = _config("se_e2_a", dim_aparam=2)
-    path = str(tmp_path / "model.dp")
-    save_dp_model(path, {"model": get_reference_model(params).serialize()})
+    path = str(tmp_path / f"model{suffix}")
+    if suffix == ".dp":
+        save_dp_model(path, {"model": get_reference_model(params).serialize()})
+    else:
+        from deepmd.execution.bindings.factory import (
+            get_model,
+        )
+
+        from ...cases.training.checkpoints import (
+            _save_pt_checkpoint,
+        )
+
+        _save_pt_checkpoint(get_model(params), params, path)
     atoms = len(_TYPES)
-    full = DeepEval(path, auto_batch_size=False)
-    split = DeepEval(path, auto_batch_size=atoms)
     inputs = _COORDS, np.tile(np.eye(3) * 10, (2, 1, 1)), _TYPES
     site = np.arange(atoms * 2, dtype=float).reshape(atoms, 2) / 10
     fparam = np.stack((_FPARAM, -_FPARAM))
     aparam = np.stack((site, site + 0.35))
-    actual = split.predict(*inputs, fparam=fparam, aparam=aparam, output="energy")
-    expected = full.predict(*inputs, fparam=fparam, aparam=aparam, output="energy")
-    np.testing.assert_allclose(
-        actual["energy"], expected["energy"], rtol=1e-10, atol=1e-10
-    )
-    assert not np.allclose(actual["energy"][0], actual["energy"][1])
+    with DeepEval(path, auto_batch_size=False) as full:
+        for invalid in ("fparam", "aparam"):
+            data = {"fparam": fparam, "aparam": aparam, invalid: np.zeros(3)}
+            with pytest.raises(
+                RuntimeError, match=rf"shared {invalid} values.*got shape"
+            ):
+                full.predict(*inputs, **data)
 
-    for invalid, message in (
-        ("fparam", "wrong size of frame param"),
-        ("aparam", "wrong size of atomic param"),
-    ):
-        data = {"fparam": fparam, "aparam": aparam, invalid: np.zeros(3)}
-        with pytest.raises(RuntimeError, match=message):
-            split.predict(*inputs, **data)
+        fixed = _COORDS[:1], inputs[1][:1], _TYPES
+        params = {"fparam": _FPARAM, "aparam": site}
+        baseline = full.predict(*fixed, output="energy", **params)["energy"]
+        for key, value in params.items():
+            varied = {**params, key: value + 0.5}
+            changed = full.predict(*fixed, output="energy", **varied)["energy"]
+            assert not np.allclose(changed, baseline), key
 
-    evaluate = split.session._eval_model
-    frames = []
-
-    def check_views(
-        coords: np.ndarray,
-        cells: np.ndarray,
-        types: np.ndarray,
-        fp: np.ndarray,
-        ap: np.ndarray,
-        keys: tuple[str, ...],
-    ) -> dict[str, Any]:
-        frames.append(len(coords))
-        assert np.shares_memory(fp, _FPARAM) and not fp.flags.writeable
-        assert np.shares_memory(ap, site) and not ap.flags.writeable
-        return evaluate(coords, cells, types, fp, ap, keys)
-
-    monkeypatch.setattr(split.session, "_eval_model", check_views)
-    for shared in (site, site[0]):
-        actual = split.predict(*inputs, fparam=_FPARAM, aparam=shared)
-        expected = full.predict(
-            *inputs,
-            fparam=np.tile(_FPARAM, (2, 1)),
-            aparam=np.broadcast_to(shared, (2, atoms, 2)).copy(),
-        )
-        assert actual.keys() == expected.keys() == {"energy", "force", "virial"}
-        for name in actual:
-            np.testing.assert_allclose(
-                actual[name], expected[name], rtol=1e-10, atol=1e-10
+        for fp, ap in ((_FPARAM, site), (_FPARAM, site[0]), (fparam, aparam)):
+            expected = full.predict(
+                *inputs,
+                fparam=np.broadcast_to(fp, (2, 2)).copy(),
+                aparam=np.broadcast_to(ap, (2, atoms, 2)).copy(),
             )
-    assert frames == [1, 1, 1, 1]
+            with (
+                DeepEval(path, auto_batch_size=atoms) as split,
+                patch.object(
+                    split.session, "_eval_model", wraps=split.session._eval_model
+                ) as evaluate,
+            ):
+                actual = split.predict(*inputs, fparam=fp, aparam=ap)
+            assert actual.keys() == expected.keys() == {"energy", "force", "virial"}
+            assert not np.allclose(actual["energy"][0], actual["energy"][1])
+            for name in actual:
+                np.testing.assert_allclose(
+                    actual[name], expected[name], rtol=1e-10, atol=1e-10, equal_nan=True
+                )
+            assert [len(call.args[0]) for call in evaluate.call_args_list] == [1, 1]
+            if fp is _FPARAM:
+                for call in evaluate.call_args_list:
+                    frame, atomic = call.args[3:5]
+                    assert np.shares_memory(frame, fp) and not frame.flags.writeable
+                    assert np.shares_memory(atomic, ap) and not atomic.flags.writeable
+
+
+def test_integral_positions_preserve_fractional_inputs() -> None:
+    """Integral positions leave cell vectors and conditioning values unrounded."""
+    coords = _COORDS[:1].astype(np.int32)
+    cells = np.eye(3) * 3.75
+    with DeepEval(get_reference_model(_config("se_e2_a"))) as evaluator:
+        params = {
+            "output": ("energy", "atom_energy"),
+            "fparam": _FPARAM,
+            "aparam": _APARAM,
+        }
+        reference = evaluator.predict(
+            coords.astype(np.float64), cells, _TYPES, **params
+        )
+        actual = evaluator.predict(coords, cells, _TYPES, **params)
+        for name in reference:
+            np.testing.assert_array_equal(actual[name], reference[name])
+        np.testing.assert_allclose(actual["atom_energy"].sum(1), actual["energy"])
 
 
 def test_eval_parameter_shorthand() -> None:
@@ -190,5 +231,156 @@ def test_eval_embedding_standardizes_parameter_shorthand(
         split.eval_embedding(*args, aparam=_APARAM)
     with pytest.raises(ValueError, match="aparam is required"):
         split.eval_embedding(*args, fparam=_FPARAM)
-    with pytest.raises(RuntimeError, match="got wrong size of frame param"):
+    with pytest.raises(RuntimeError, match=r"shared fparam values.*got shape"):
         split.eval_embedding(*args, fparam=_FPARAM[:1], aparam=_APARAM)
+
+
+@pytest.mark.parametrize("descriptor", ["se_e2_a", "dpa1"])
+def test_reversed_host_views_and_split_tail(
+    descriptor: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Negative-stride, read-only and non-native host views match copied controls."""
+    monkeypatch.delenv("DP_INFER_BATCH_SIZE", raising=False)
+    coords = np.concatenate((_COORDS, _COORDS[:1] + 0.2), axis=0)
+    cells = np.stack([np.eye(3) * (10.0 + i) for i in range(3)], axis=0)
+    rev_fp = np.stack((_FPARAM, -_FPARAM, _FPARAM * 0.5))[::-1]
+    rev_ap = np.stack((_APARAM, _APARAM + 0.4, _APARAM - 0.2))[::-1]
+    coords_1f, cells_1f = coords[::-1][2:3], cells[::-1][2:3]
+    types_ro, cells_ro = _TYPES.copy(), cells[:1].copy()
+    types_ro.setflags(write=False)
+    cells_ro.setflags(write=False)
+
+    with (
+        _backend(descriptor, auto_batch_size=False) as full,
+        _backend(descriptor, auto_batch_size=2 * len(_TYPES)) as split,
+    ):
+        expected = full.predict(
+            coords, cells, _TYPES, fparam=rev_fp.copy(), aparam=rev_ap.copy()
+        )
+        assert not np.allclose(expected["energy"][0], expected["energy"][1])
+        assert not np.allclose(expected["energy"][1], expected["energy"][2])
+        with patch.object(
+            split.session, "_eval_model", wraps=split.session._eval_model
+        ) as evaluate:
+            actual = split.predict(
+                coords, cells, types_ro, fparam=rev_fp, aparam=rev_ap
+            )
+        for name in ("energy", "force", "virial"):
+            np.testing.assert_allclose(
+                actual[name], expected[name], rtol=1e-10, atol=1e-10
+            )
+        assert [len(call.args[0]) for call in evaluate.call_args_list] == [2, 1]
+        for tail in evaluate.call_args_list[-1].args[3:5]:
+            assert tail.flags.c_contiguous and any(s < 0 for s in tail.strides)
+
+        for actual_arr, ref_arr in zip(
+            split.eval_embedding(
+                coords, cells, types_ro, fparam=rev_fp, aparam=rev_ap, dtype="fp64"
+            ),
+            full.eval_embedding(
+                coords,
+                cells,
+                _TYPES,
+                fparam=rev_fp.copy(),
+                aparam=rev_ap.copy(),
+                dtype="fp64",
+            ),
+            strict=True,
+        ):
+            np.testing.assert_allclose(actual_arr, ref_arr, rtol=1e-10, atol=1e-10)
+
+        # Single-frame reversed slices keep negative axis-0 strides despite C-contiguity.
+        assert coords_1f.flags.c_contiguous and coords_1f.strides[0] < 0
+        assert cells_1f.flags.c_contiguous and cells_1f.strides[0] < 0
+        act_1f = full.predict(
+            coords_1f, cells_1f, types_ro, fparam=rev_fp[:1], aparam=rev_ap[:1]
+        )
+        for name in ("energy", "force", "virial"):
+            np.testing.assert_allclose(
+                act_1f[name], expected[name][:1], rtol=1e-10, atol=1e-10
+            )
+        hess_ref = full.predict(
+            coords[:1],
+            cells[:1],
+            _TYPES,
+            fparam=rev_fp[:1].copy(),
+            aparam=rev_ap[:1].copy(),
+            output="hessian",
+        )["hessian"]
+        hess_act = full.predict(
+            coords_1f,
+            cells_1f,
+            types_ro,
+            fparam=rev_fp[:1],
+            aparam=rev_ap[:1],
+            output="hessian",
+        )["hessian"]
+        np.testing.assert_allclose(hess_act, hess_ref, rtol=1e-10, atol=1e-10)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            be_out = full.predict(
+                coords[:1].astype(">f8"),
+                cells_ro,
+                types_ro,
+                fparam=rev_fp[0],
+                aparam=rev_ap[0],
+                output="energy",
+            )["energy"]
+        assert not [w for w in caught if issubclass(w.category, UserWarning)]
+        np.testing.assert_allclose(
+            be_out, expected["energy"][:1], rtol=1e-10, atol=1e-10
+        )
+
+
+def test_host_staging_zero_copy_and_empty_parameters() -> None:
+    """Normal host arrays avoid copies; dim-0 models reject empty parameters."""
+    import torch
+
+    arr = np.arange(6, dtype=np.float32).reshape(2, 3)
+    staged = host_tensor(arr, device="cpu")
+    assert staged.dtype == torch.float32 and staged.data_ptr() == arr.ctypes.data
+
+    ro, be = np.broadcast_to(arr[:1], (2, 3)), arr.astype(">f4")[::-1][1:2]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ro_t, be_t = host_tensor(ro, device="cpu"), host_tensor(be, device="cpu")
+    assert not [w for w in caught if issubclass(w.category, UserWarning)]
+    assert ro_t.dtype == be_t.dtype == torch.float32
+    np.testing.assert_array_equal(ro_t.numpy(), ro)
+    np.testing.assert_array_equal(be_t.numpy(), be)
+
+    nframes, natoms, _ = _COORDS.shape
+    with (
+        _backend("se_e2_a", dim_fparam=0, dim_aparam=0) as sea,
+        DeepEval(
+            get_reference_model(_config("se_e2_a", dim_aparam=0, dim_fparam=0)),
+            auto_batch_size=False,
+        ) as ref,
+    ):
+        for evaluator in (sea, ref):
+            with pytest.raises(ValueError, match="does not accept frame parameters"):
+                evaluator.predict(_COORDS, None, _TYPES, fparam=[], output="energy")
+            with pytest.raises(ValueError, match="does not accept atomic parameters"):
+                evaluator.predict(
+                    _COORDS,
+                    None,
+                    _TYPES,
+                    aparam=np.empty((nframes, natoms, 0)),
+                    output="energy",
+                )
+
+    fp_zero, ap_zero = standardize_fparam_aparam(
+        np.array([0.5], dtype=np.float32),
+        np.empty((nframes, 0, 1), dtype=np.float32),
+        nframes,
+        0,
+        1,
+        1,
+    )
+    assert fp_zero is not None and fp_zero.dtype == np.float32
+    assert (
+        ap_zero is not None
+        and ap_zero.shape == (nframes, 0, 1)
+        and ap_zero.dtype == np.float32
+    )

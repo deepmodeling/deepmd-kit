@@ -6,10 +6,8 @@ The CUDA operator ``deepmd::dpa4_so2_conv`` (see
 ``SO2Convolution``: the attention logits and their envelope-gated segment
 softmax, the Wigner rotation into the edge frame, the radial degree mixer, the
 gated mixing stack, the inverse rotation, the attention weighting, the
-destination reduction and the output-side head gate. It replaces the
-composition of the attention-weight build, ``so2_rotate_mix``,
-``so2_mixing_stack`` and ``flash_atten_aggregate``, and none of the per-edge
-intermediates of that composition reach device memory.
+destination reduction and the output-side head gate. The operator returns the
+node aggregate and three auxiliary tensors for the coordinate backward pass.
 
 Supported configuration
 -----------------------
@@ -21,20 +19,19 @@ and focus width only; every other dimension is a runtime argument. A bridged
 model reaches the kernels unchanged, because its contact clamp acts on the edge
 lengths before the envelope and the radial features are built.
 
-Usage and pitfalls
+Execution contract
 ------------------
-* The CSR views of both endpoints are built once per step with :func:`edge_csr`
-  and cached on the edge cache; the source-major pair rides through the forward
-  only so the autograd context can hand it to the backward. Stable sorting is
-  what fixes the summation order and keeps the reductions bitwise reproducible.
+* Consumers share stable endpoint permutations and row pointers. Forward
+  reduces by destination and saves the source view for backward. Stable
+  ordering fixes the summation order within each segment.
 * The operator computes the attention weights itself with an online softmax
   whose running maximum starts at the null-mass logit, matching the reference
   ``segment_envelope_gated_softmax`` exactly, and emits the finished weights as
   an output. The backward consumes those weights in the kernel and assembles
   the softmax, logit, query, key, radial-bias and envelope cotangents from
   plain tensor operations that the compile pipeline fuses.
-* ``alpha``, ``pre_gate`` and ``z_all`` are auxiliary outputs and never receive
-  a real gradient; ``set_materialize_grads(False)`` skips their zero fill.
+* ``alpha``, ``pre_gate`` and ``z_all`` carry the saved attention, gate input and
+  preactivations. ``set_materialize_grads(False)`` skips their zero gradients.
 * Eager calls pack the current parameters into forward and transpose planes.
   CUDA freeze prepares the same planes once on the private evaluation copy
   and traces them as constants.
@@ -45,11 +42,8 @@ Usage and pitfalls
 * Cross-focus competition scales the finished weight outside the softmax, so it
   rides through the kernel as an optional per-``(edge, focus)`` multiplier and
   the backward splits its cotangent from the raw softmax weight.
-* A two-source block (``two_source_message``) gathers
-  ``x[src] + destination_message[dst]`` for every edge through the separate
-  operator ``deepmd::dpa4_so2_conv_dual``, whose backward also returns the
-  destination cotangent; the one-sided schema recorded by frozen models is
-  unchanged.
+* When the destination operand is present, each edge gathers
+  ``x[src] + x_dst[dst]`` and its adjoint reduces onto both endpoints.
 """
 
 from __future__ import (
@@ -68,9 +62,13 @@ from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
 from deepmd.execution.kernels.dispatch import (
     backend_device,
     bind_operator,
+    use_amp_infer,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv import (
     supports_inference,
+)
+from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
+    wigner_runs,
 )
 from deepmd.execution.kernels.dpa4.so2 import (
     degree_kernel,
@@ -78,8 +76,8 @@ from deepmd.execution.kernels.dpa4.so2 import (
     mixing_weights,
     uniform_mixer,
 )
-from deepmd.execution.kernels.dpa4.wigner_tables import (
-    wigner_run_tables,
+from deepmd.execution.kernels.dpa4.topology import (
+    cached_edge_csr,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,
@@ -87,40 +85,10 @@ from deepmd.execution.runtime.device import (
 
 __all__ = [
     "SO2ConvCuda",
-    "dual_op_available",
     "make_cuda_so2_conv",
     "op_available",
     "pack_conv_weight",
 ]
-
-_SUPPORTED_FOCUS_DIMS = (32, 64)
-_MAX_LMAX = 6
-
-
-def edge_csr(
-    key: torch.Tensor, n_node: int | torch.SymInt
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Build the CSR view of one endpoint array.
-
-    Parameters
-    ----------
-    key : torch.Tensor
-        Endpoint indices with shape (E,).
-    n_node : int or torch.SymInt
-        Number of nodes the endpoints index into.
-
-    Returns
-    -------
-    tuple of torch.Tensor
-        The stable sorting permutation with shape (E,) and the row pointer with
-        shape (n_node + 1,). Stability fixes the within-segment edge order, which
-        is what makes the operator's segment reductions bitwise reproducible.
-    """
-    order = torch.argsort(key, dim=0, stable=True)
-    counts = key.new_zeros(n_node).scatter_add(0, key, torch.ones_like(key))
-    row_ptr = torch.cat([counts.new_zeros(1), torch.cumsum(counts, 0)])
-    return order, row_ptr
 
 
 def op_available() -> bool:
@@ -128,59 +96,9 @@ def op_available() -> bool:
     return supports_inference("dpa4_so2_conv")
 
 
-def runs_op_available() -> bool:
-    """Check the CUDA implementation and its coordinate pullback."""
-    return supports_inference("dpa4_wigner_runs")
-
-
-def dual_op_available() -> bool:
-    """Check the CUDA implementation and its coordinate pullback."""
-    return supports_inference("dpa4_so2_conv_dual")
-
-
-def _runs_fake(
-    quat: torch.Tensor,
-    mono_coeff: torch.Tensor,
-    mono_exp: torch.Tensor,
-    lmax: int,
-) -> torch.Tensor:
-    del mono_exp, lmax
-    return quat.new_empty(quat.shape[0], mono_coeff.shape[0])
-
-
-def _runs_backward_fake(
-    grad_runs: torch.Tensor,
-    quat: torch.Tensor,
-    dmono_coeff: torch.Tensor,
-    dmono_exp: torch.Tensor,
-) -> torch.Tensor:
-    del grad_runs, dmono_coeff, dmono_exp
-    return torch.empty_like(quat)
-
-
-def _runs_setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
-    del output
-    quat, mono_coeff, mono_exp, lmax = inputs
-    del mono_coeff, mono_exp
-    ctx.lmax = int(lmax)
-    ctx.save_for_backward(quat)
-    ctx.set_materialize_grads(False)
-
-
-def _runs_backward(ctx: Any, grad_runs: torch.Tensor) -> tuple:
-    (quat,) = ctx.saved_tensors
-    _, dmono_coeff, _, dmono_exp = wigner_run_tables(ctx.lmax)
-    g_quat = torch.ops.deepmd.dpa4_wigner_runs_backward(
-        grad_runs.contiguous(),
-        quat,
-        dmono_coeff.to(quat.device),
-        dmono_exp.to(quat.device),
-    )
-    return g_quat, None, None, None
-
-
 def _forward_fake(
     x: torch.Tensor,
+    x_dst: torch.Tensor | None,
     src: torch.Tensor,
     dst: torch.Tensor,
     dst_order: torch.Tensor,
@@ -225,10 +143,12 @@ def _backward_fake(
     grad_out: torch.Tensor,
     z_all: torch.Tensor,
     x: torch.Tensor,
-    src: torch.Tensor,
+    x_dst: torch.Tensor | None,
     dst: torch.Tensor,
     src_order: torch.Tensor,
     src_rowptr: torch.Tensor,
+    dst_order: torch.Tensor,
+    dst_rowptr: torch.Tensor,
     runs: torch.Tensor,
     kc: torch.Tensor,
     cb: torch.Tensor,
@@ -241,59 +161,24 @@ def _backward_fake(
     lmax: int,
     focus_dim: int,
     rank: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    del grad_out, z_all, src, dst, src_order, src_rowptr
+) -> tuple[torch.Tensor, ...]:
+    del grad_out, z_all, dst, src_order, src_rowptr, dst_order, dst_rowptr
     del cb, w0, w1, gw, head_gate, rescale
     del lmax, focus_dim, rank
     return (
-        torch.empty_like(x),
-        torch.empty_like(runs),
-        torch.empty_like(kc),
-        torch.empty_like(alpha),
+        x.new_empty(x.shape),
+        x.new_empty(x.shape) if x_dst is not None else x.new_empty(0),
+        runs.new_empty(runs.shape),
+        kc.new_empty(kc.shape),
+        alpha.new_empty(alpha.shape),
     )
 
 
-def _dual_forward_fake(
-    x: torch.Tensor, x_dst: torch.Tensor, *rest: Any
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    del x_dst
-    return _forward_fake(x, *rest)
-
-
-def _dual_backward_fake(
-    grad_out: torch.Tensor,
-    z_all: torch.Tensor,
-    x: torch.Tensor,
-    x_dst: torch.Tensor,
-    src: torch.Tensor,
-    dst: torch.Tensor,
-    src_order: torch.Tensor,
-    src_rowptr: torch.Tensor,
-    dst_order: torch.Tensor,
-    dst_rowptr: torch.Tensor,
-    *rest: Any,
-) -> tuple[torch.Tensor, ...]:
-    del dst_order, dst_rowptr
-    g_x, g_runs, g_kc, g_alpha = _backward_fake(
-        grad_out, z_all, x, src, dst, src_order, src_rowptr, *rest
-    )
-    return g_x, torch.empty_like(x_dst), g_runs, g_kc, g_alpha
-
-
-def _save_context(
-    ctx: Any,
-    inputs: tuple[Any, ...],
-    output: tuple,
-    destination: tuple[Any, Any, Any],
-) -> None:
-    """Save what the backward of either operator form reads.
-
-    ``inputs`` follows the one-sided schema; ``destination`` holds the
-    destination operand and its CSR view of a two-source call, or three
-    ``None`` entries.
-    """
+def _setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple) -> None:
+    """Save attention and convolution inputs for the coordinate adjoint."""
     (
         x,
+        x_dst,
         src,
         dst,
         dst_order,
@@ -319,9 +204,11 @@ def _save_context(
         focus_dim,
         rank,
     ) = inputs
-    del dst_order, dst_rowptr, null_logit, rad0
+    del null_logit, rad0
     ctx.save_for_backward(
-        *destination,
+        x_dst,
+        dst_order,
+        dst_rowptr,
         output[1],
         output[2],
         output[3],
@@ -350,22 +237,8 @@ def _save_context(
     ctx.set_materialize_grads(False)
 
 
-def _setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple) -> None:
-    _save_context(ctx, inputs, output, (None, None, None))
-
-
-def _dual_setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple) -> None:
-    x, x_dst, src, dst, dst_order, dst_rowptr, *rest = inputs
-    _save_context(
-        ctx,
-        (x, src, dst, dst_order, dst_rowptr, *rest),
-        output,
-        (x_dst, dst_order, dst_rowptr),
-    )
-
-
-def _input_cotangents(ctx: Any, grad_out: torch.Tensor) -> dict[str, Any]:
-    """Cotangents of every differentiable input of either operator form."""
+def _backward(ctx: Any, grad_out: torch.Tensor, *aux: Any) -> tuple:
+    """Differentiate the node aggregate with respect to both message inputs."""
     (
         x_dst,
         dst_order,
@@ -393,35 +266,35 @@ def _input_cotangents(ctx: Any, grad_out: torch.Tensor) -> dict[str, Any]:
         rescale,
     ) = ctx.saved_tensors
     grad_out = grad_out.contiguous()
-    shared = (runs, kc, cb, w0, w1, gw, alpha, head_gate, rescale)
-    statics = (ctx.lmax, ctx.focus_dim, ctx.rank)
-    if x_dst is None:
-        g_x, g_runs, g_kc, g_weight = torch.ops.deepmd.dpa4_so2_conv_backward(
-            grad_out, z_all, x, src, dst, src_order, src_rowptr, *shared, *statics
-        )
-        g_x_dst = None
-    else:
-        g_x, g_x_dst, g_runs, g_kc, g_weight = (
-            torch.ops.deepmd.dpa4_so2_conv_dual_backward(
-                grad_out,
-                z_all,
-                x,
-                x_dst,
-                src,
-                dst,
-                src_order,
-                src_rowptr,
-                dst_order,
-                dst_rowptr,
-                *shared,
-                *statics,
-            )
-        )
+    g_x, g_x_dst, g_runs, g_kc, g_weight = torch.ops.deepmd.dpa4_so2_conv_backward(
+        grad_out,
+        z_all,
+        x,
+        x_dst,
+        dst,
+        src_order,
+        src_rowptr,
+        dst_order,
+        dst_rowptr,
+        runs,
+        kc,
+        cb,
+        w0,
+        w1,
+        gw,
+        alpha,
+        head_gate,
+        rescale,
+        ctx.lmax,
+        ctx.focus_dim,
+        ctx.rank,
+    )
 
     # === Step 1. Head-gate cotangent, a node-level reduction ===
     n_node, n_focus, n_head = head_gate.shape
+    head_dim = ctx.focus_dim // n_head
     g_head_gate = (
-        (grad_out * pre_gate).sum(1).reshape(n_node, n_focus, n_head, -1).sum(-1)
+        (grad_out * pre_gate).sum(1).reshape(n_node, n_focus, n_head, head_dim).sum(-1)
     )
 
     # === Step 2. Softmax and logit cotangents ===
@@ -446,7 +319,6 @@ def _input_cotangents(ctx: Any, grad_out: torch.Tensor) -> dict[str, Any]:
     g_logit = raw_alpha * (g_alpha - seg.index_select(0, dst))  # (E, F, H)
 
     # === Step 3. Query, key, radial-bias and envelope cotangents ===
-    head_dim = ctx.focus_dim // n_head
     n_edge = alpha.shape[0]
     inv = float(head_dim) ** -0.5
     q_heads = q.reshape(n_node, n_focus, n_head, head_dim)
@@ -468,63 +340,34 @@ def _input_cotangents(ctx: Any, grad_out: torch.Tensor) -> dict[str, Any]:
         torch.zeros_like(env_flat),
     ).reshape(env.shape)
 
-    return {
-        "x": g_x,
-        "x_dst": g_x_dst,
-        "runs": g_runs,
-        "kc": g_kc,
-        "q": g_q.reshape(q.shape),
-        "k": g_k.reshape(k.shape),
-        "env": g_env,
-        "rad0": g_rad0,
-        "fscale": g_fscale,
-        "head_gate": g_head_gate,
-    }
-
-
-# Input names of the one-sided operator schema, in order.
-_INPUT_NAMES = (
-    "x",
-    "src",
-    "dst",
-    "dst_order",
-    "dst_rowptr",
-    "src_order",
-    "src_rowptr",
-    "runs",
-    "kc",
-    "cb",
-    "w0",
-    "w1",
-    "gw",
-    "q",
-    "k",
-    "logit_w",
-    "null_logit",
-    "env",
-    "rad0",
-    "fscale",
-    "head_gate",
-    "rescale",
-    "lmax",
-    "focus_dim",
-    "rank",
-)
-# The two-source schema inserts its destination operand after ``x``.
-_DUAL_INPUT_NAMES = ("x", "x_dst", *_INPUT_NAMES[1:])
-
-
-def _backward(ctx: Any, grad_out: torch.Tensor, *aux: Any) -> tuple:
-    # ``alpha``, ``pre_gate`` and ``z_all`` are auxiliary outputs.
-    del aux
-    grads = _input_cotangents(ctx, grad_out)
-    return tuple(grads.get(name) for name in _INPUT_NAMES)
-
-
-def _dual_backward(ctx: Any, grad_out: torch.Tensor, *aux: Any) -> tuple:
-    del aux
-    grads = _input_cotangents(ctx, grad_out)
-    return tuple(grads.get(name) for name in _DUAL_INPUT_NAMES)
+    return (
+        g_x,
+        g_x_dst if x_dst is not None else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,  # endpoints and CSR views
+        g_runs,
+        g_kc,
+        None,
+        None,
+        None,
+        None,  # channel basis and packed weights
+        g_q.reshape(q.shape),
+        g_k.reshape(k.shape),
+        None,
+        None,  # radial projection and null logit
+        g_env,
+        g_rad0,
+        g_fscale,
+        g_head_gate,
+        None,
+        None,
+        None,
+        None,  # degree scale and static layout
+    )
 
 
 bind_operator(
@@ -534,20 +377,6 @@ bind_operator(
     setup_context=_setup_context,
 )
 bind_operator("dpa4_so2_conv_backward", _backward_fake)
-bind_operator(
-    "dpa4_so2_conv_dual",
-    _dual_forward_fake,
-    backward=_dual_backward,
-    setup_context=_dual_setup_context,
-)
-bind_operator("dpa4_so2_conv_dual_backward", _dual_backward_fake)
-bind_operator(
-    "dpa4_wigner_runs",
-    _runs_fake,
-    backward=_runs_backward,
-    setup_context=_runs_setup_context,
-)
-bind_operator("dpa4_wigner_runs_backward", _runs_backward_fake)
 
 
 def pack_conv_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -563,101 +392,20 @@ def pack_conv_weight(weight: torch.Tensor) -> torch.Tensor:
     return torch.stack((plane(weight), plane(weight.mT)))
 
 
-class WignerRuns:
-    """Packed block-diagonal Wigner runs of one degree, built once per cache.
-
-    Every consumer of the rotation reads only the three structural rows of a
-    degree block, so one packed run of ``3 D - 2`` entries per edge carries the
-    whole rotation in both directions (see
-    :mod:`deepmd.execution.kernels.dpa4.gpu.nv.triton.wigner_packed`). The run is a
-    differentiable function of the edge quaternions: ``deepmd::dpa4_wigner_runs``
-    evaluates it from fitted monomial tables, and its registered backward
-    contracts the run cotangent accumulated over all consumers back onto the
-    quaternions in one pass. Building it is cheaper than the dense pair it
-    replaces by the ratio of the widths, and it is the operand both the fused
-    CUDA convolution and the Triton value path read.
-
-    The run is cached on the edge cache beside the CSR views, keyed by degree,
-    so the interaction blocks and the initial embedding of one step share a
-    single build and a single gradient buffer.
-
-    Parameters
-    ----------
-    lmax : int
-        Maximum spherical-harmonic degree of the run.
-    """
-
-    def __init__(self, lmax: int) -> None:
-        self.lmax = int(lmax)
-        # Polynomial tables, fitted once per degree and materialized on the
-        # compute device at the first call.
-        self._tables_cpu = wigner_run_tables(self.lmax)
-        self._tables: tuple[torch.Tensor, ...] | None = None
-
-    def tables(self, device: torch.device) -> tuple[torch.Tensor, ...]:
-        """The packed-run polynomial tables on the compute device."""
-        if self._tables is None or self._tables[0].device != device:
-            self._tables = tuple(t.to(device) for t in self._tables_cpu)
-        return self._tables
-
-    def edge_runs(self, edge_cache: Any) -> torch.Tensor:
-        """
-        Packed runs of every edge, built once per cache.
-
-        Parameters
-        ----------
-        edge_cache : Any
-            The step's edge feature cache, holding the edge quaternions and the
-            per-step tensor store.
-
-        Returns
-        -------
-        torch.Tensor
-            The packed runs with shape (E, 3 D - 2). Entries ``l ** 2`` to
-            ``(l + 1) ** 2`` of a row are the ``m = 0`` Wigner row of degree
-            ``l``, which is also the zonal coupling the initial embedding needs.
-        """
-        store = getattr(edge_cache, "csr_cache", None)
-        if store is None:
-            # A cache-less caller pays for its own build, as the CSR views do.
-            store = {}
-        key = f"runs:{self.lmax}"
-        runs = store.get(key)
-        if runs is None:
-            quat = edge_cache.edge_quat.contiguous()
-            tables = self.tables(quat.device)
-            runs = torch.ops.deepmd.dpa4_wigner_runs(
-                quat, tables[0], tables[2], self.lmax
-            )
-            store[key] = runs
-        return runs
-
-
 class SO2ConvCuda:
     """Per-convolution entry driving the fused CUDA value path.
 
-    The call contract replaces the reference ``so2_message(...,
-    return_local=True)`` followed by the flash aggregation and the output head
-    gate: it consumes the node features and returns the gated destination
-    aggregate with shape ``(N, D, C_wide)``.
+    The kernel combines ``_local_message``, flash aggregation and the output
+    head gate. It consumes node features and returns a gated destination
+    aggregate with shape (N, D, C_wide).
     """
 
     def __init__(self, conv: Any) -> None:
         self._conv = conv
         mixer = conv.radial_degree_mixer
         self._rank = 0 if mixer is None else int(mixer.rank)
-        self._compete = bool(conv.focus_compete and conv.n_focus > 1)
-        # The packed runs this operator consumes, shared with every other
-        # consumer of the same edge cache and degree.
-        self._runs = WignerRuns(conv.lmax)
-
-    def run_tables(self, device: torch.device) -> tuple[torch.Tensor, ...]:
-        """The packed-run tables on the compute device."""
-        return self._runs.tables(device)
-
-    def edge_runs(self, edge_cache: Any) -> torch.Tensor:
-        """Packed runs of every edge with shape (E, 3 D - 2)."""
-        return self._runs.edge_runs(edge_cache)
+        self.requires_dense_rotation = bool(conv.focus_compete and conv.n_focus > 1)
+        self.runs = wigner_runs.WignerRuns(conv.lmax)
 
     def radial_features(self, radial_feat: torch.Tensor) -> torch.Tensor:
         """Project the per-edge radial features, as the reference path does.
@@ -729,7 +477,7 @@ class SO2ConvCuda:
             ]  # (E, L+1, rank)
             keff = torch.einsum("eir,rc->eic", sel, cb)  # (E, L+1, C_wide)
             scalar = (keff * x_local).sum(1)  # (E, C_wide)
-        gate_src = scalar.reshape(-1, conv.n_focus, cf)  # (E, F, Cf)
+        gate_src = scalar.reshape(scalar.shape[0], conv.n_focus, cf)  # (E, F, Cf)
         return conv._focus_alpha(gate_src).to(dtype=x.dtype)
 
     def __call__(
@@ -774,37 +522,27 @@ class SO2ConvCuda:
         rad_feat, kc, cb, _ = degree_kernel(conv, rad_feat)
         kc = kc.flatten(1)
         rad_l0 = rad_feat[:, 0, :]
-        if self._compete:
+        if self.requires_dense_rotation:
             fscale = self._focus_scale(x, x_dst, edge_cache, rad_l0, kc, cb)
         else:
             fscale = x.new_empty(0)
         w0, w1, gw = self._pack_weights()
-        # Both interaction blocks share the edge set, so the two CSR views are
-        # built once per step and kept in the edge cache. The source-major pair
-        # only rides through the forward so the autograd context can hand it to
-        # the backward.
-        store = edge_cache.csr_cache if edge_cache.csr_cache is not None else {}
-        if "dst" not in store:
-            store["dst"] = edge_csr(edge_cache.dst, n_node)
-        if "src" not in store:
-            store["src"] = edge_csr(edge_cache.src, n_node)
-        csr = store["dst"] + store["src"]
-        runs = self.edge_runs(edge_cache)
+        # The destination view drives the reduction. The source view is
+        # saved for the coordinate backward.
+        csr = cached_edge_csr(edge_cache, "dst", n_node) + cached_edge_csr(
+            edge_cache, "src", n_node
+        )
+        runs = self.runs.edge_runs(edge_cache)
         # The null mass enters the kernel in log space, matching the reference
         # softmax that seeds every segment maximum with it.
         null_logit = torch.log(
             torch.nn.functional.softplus(conv.adamw_attn_z_bias_raw) + float(conv.eps)
         ).reshape(conv.n_focus, conv.n_atten_head)
         logit_w = conv.adamw_attn_logit_w.permute(1, 0, 2).contiguous()  # (F, Cf, H)
-        # A two-source block runs the operator form that adds the destination
-        # rows; the one-sided form keeps the schema of frozen models.
-        if x_dst is None:
-            op, operands = torch.ops.deepmd.dpa4_so2_conv, (x.contiguous(),)
-        else:
-            op = torch.ops.deepmd.dpa4_so2_conv_dual
-            operands = (x.contiguous(), x_dst.contiguous())
-        out, _, _, _ = op(
-            *operands,
+        c_wide = conv.n_focus * conv.so2_focus_dim
+        out, _, _, _ = torch.ops.deepmd.dpa4_so2_conv(
+            x.contiguous(),
+            x_dst.contiguous() if x_dst is not None else None,
             edge_cache.src,
             edge_cache.dst,
             *csr,
@@ -814,11 +552,11 @@ class SO2ConvCuda:
             w0,
             w1,
             gw,
-            q_node.reshape(n_node, -1).contiguous(),
-            k_node.reshape(n_node, -1).contiguous(),
+            q_node.reshape(n_node, c_wide).contiguous(),
+            k_node.reshape(n_node, c_wide).contiguous(),
             logit_w,
             null_logit,
-            edge_cache.edge_env.reshape(-1).contiguous(),
+            edge_cache.edge_env.reshape(runs.shape[0]).contiguous(),
             rad_l0.contiguous(),
             fscale,
             head_gate.contiguous(),
@@ -835,9 +573,10 @@ def _is_supported(conv: Any) -> bool:
     mixer = conv.radial_degree_mixer
     return (
         conv.mmax == 1
-        and 1 <= conv.lmax <= _MAX_LMAX
         and conv.n_atten_head == 1
-        and conv.so2_focus_dim in _SUPPORTED_FOCUS_DIMS
+        # Mixed precision changes the interaction-block operands even
+        # when parameters and geometric inputs are stored in float32.
+        and not use_amp_infer()
         # The fused softmax shares the attention layout with the value stream.
         and conv.attn_n_focus == conv.n_focus
         and conv.attn_focus_dim == conv.so2_focus_dim
@@ -853,21 +592,10 @@ def _is_supported(conv: Any) -> bool:
     )
 
 
-# Heaviest per-edge mixing-stack layer the fused convolution is worth taking
-# over, in fused multiply-adds, calibrated on an RTX PRO 6000 Blackwell.
-# The operator trades device traffic for float32 SIMT arithmetic, so its
-# profit falls as that arithmetic grows. Measured as the end-to-end difference
-# between taking the convolution over and leaving it on the Triton path:
-# +43 % at 27.6 kFMA (``mini``) against -4 % at 112.6 kFMA (``neo``, whose
-# second focus stream is why a width threshold misjudges it) and -9 % at
-# 225.3 kFMA (``air``). The threshold sits between the measured signs.
+# On an RTX PRO 6000 Blackwell the end-to-end crossover against the Triton
+# composition lies between 27.6 and 112.6 kFMA per edge per layer. Scale this
+# arithmetic budget by the target's FP32 throughput per byte of DRAM bandwidth.
 _MAX_PROFITABLE_LAYER_FMA = 65536
-
-# Ridge point (fp32 FLOP per DRAM byte) of the calibration part. The traffic
-# the takeover saves is fixed by the shape while its cost is fp32 time, so the
-# break-even arithmetic scales with the ridge of the executing device: an H20
-# at roughly one seventh of this ridge admits no zoo checkpoint, matching the
-# measured 0.79x of ``mini`` there.
 _RIDGE_REF = 73.2
 
 
@@ -888,10 +616,8 @@ def _profitable(conv: Any) -> bool:
     ``GATE = lmax * Cf``; every focus stream repeats it. A reflection-preserving
     (parity) map shares one ``W_u`` block between the two signs of an order, so
     the operator multiplies both signs, each of width ``M1 / 2``, by that block:
-    ``M1^2 / 2`` multiply-adds. That count sizes the float32 arithmetic the
-    operator takes on and is what its profit turns on, normalized by how much
-    of that arithmetic the executing device buys per byte of the traffic it
-    saves.
+    ``M1^2 / 2`` multiply-adds. The budget applies to the sum over focus
+    streams and scales with the device's FP32 throughput per byte.
     """
     cf = conv.so2_focus_dim
     m0 = (conv.lmax + 1) * cf
@@ -918,12 +644,9 @@ def make_cuda_so2_conv(conv: Any) -> SO2ConvCuda | None:
     """
     Build the fused CUDA value-path entry for a convolution block.
 
-    Declines a block the operator does not serve, and also one it serves but
-    would slow down: the fused convolution is float32 SIMT where the Triton
-    composition it replaces is bandwidth bound, so it wins at the narrower
-    degrees and loses once the per-edge arithmetic outgrows that advantage.
-    Declining leaves the block on the Triton path, which is what
-    ``DP_CUDA_INFER=1`` would have done, so raising the level never costs time.
+    Select the fused convolution when the block is supported and the estimated
+    arithmetic cost fits the device budget. Otherwise the caller keeps the
+    configured fallback.
 
     Parameters
     ----------
@@ -937,9 +660,21 @@ def make_cuda_so2_conv(conv: Any) -> SO2ConvCuda | None:
         supported configuration and the substitution is expected to pay;
         otherwise ``None``, and the caller keeps the Triton or reference path.
     """
-    supported = dual_op_available() if conv.two_source_message else op_available()
     if not (
-        supported and runs_op_available() and _is_supported(conv) and _profitable(conv)
+        op_available()
+        and wigner_runs.op_available()
+        and _is_supported(conv)
+        and _profitable(conv)
     ):
         return None
+    mixer = conv.radial_degree_mixer
+    with torch.cuda.device(backend_device()):
+        if not torch.ops.deepmd.dpa4_so2_conv_supported(
+            conv.lmax,
+            conv.so2_focus_dim,
+            conv.n_focus,
+            0 if mixer is None else int(mixer.rank),
+            conv.parity,
+        ):
+            return None
     return SO2ConvCuda(conv)

@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # pyright: reportMissingImports=false
 # ruff: noqa: ANN001, ANN202
-r"""Second order of the gated SO(2) activation.
+r"""Gated SO(2) activation and its derivatives.
 
-The SO(2) mixing stack is the only part of the SeZM descriptor that is not
-multilinear, so it is the only one whose second derivative cannot be assembled
-from its own forward and backward. This module supplies that derivative for the
-nonlinear core of one layer; the stack orchestration (the block GEMMs and the
-traversal over layers) lives in :mod:`.so2_value_path`.
+One layer combines SiLU on scalar rows with sigmoid gates on value rows.
+The standalone activation and both mixing stacks share these pointwise
+operations and their analytic derivatives.
 
 Operation
 ---------
@@ -33,17 +31,17 @@ Given the output cotangent :math:`\bar u`, writing
 
 .. math::
 
-    \bar z_s &= \bar u_s\,A(s) + \bigl(\bar q\,\sigma'(q)\bigr) G^{\mathsf T},\\
+    \bar z_s &= \bar u_s\,A(s) + \bar q G^{\mathsf T},\\
     \bar z_r &= \bar u_r\,\sigma(q)_{g(r)},\\
     \bar q_g &= \Sigma_g\,\sigma'(q)_g,
         \qquad \Sigma_g = \sum_{r \in g} \bar u_r z_r .
 
-The contraction of the gate-logit gradient back onto the scalar rows is either
-folded into this kernel or left to the caller, depending on which is cheaper at
-the channel width in play; ``fold_logit`` selects between them.
+When fold_logit is true, the caller adds the projection of the logit
+gradient. Otherwise, the kernel adds it.
 
 Second order
 ------------
+Let :math:`S = \langle h_z, \bar z\rangle + \langle h_q, \bar q\rangle`.
 Differentiating the first order at incoming cotangents :math:`h_z` (of
 :math:`\bar z`) and :math:`h_q` (of :math:`\bar q`) needs the second derivatives
 
@@ -77,8 +75,8 @@ with the logit term collecting both routes through the gate,
 
 The gate projection's gradient, :math:`s^{\mathsf T}(\partial S/\partial q)`
 plus :math:`h_{z,s}^{\mathsf T}\bar q` when the contraction was folded in,
-reduces the whole edge axis and is left to cuBLAS; everything above is
-elementwise apart from two ``Cf x LG`` projections and is fused into one kernel.
+reduces over all edges via a batched matrix product. Wide projections
+use the ATen expression for the second derivative.
 """
 
 from __future__ import (
@@ -94,24 +92,24 @@ from torch.library import (
 )
 
 from . import (
+    TRITON_AVAILABLE,
+    has_no_edges,
     supports_tensor,
 )
 from .tile_configs import (
+    GATE_BMM_MIN_FOCUS_DIM,
+    gate_config,
     gated_second_order_config,
+    point_config,
+    point_recompute_config,
+    point_train_config,
+    recompute_config,
 )
 
 __all__ = [
-    "GATED_ACTIVATION_TRITON_AVAILABLE",
+    "fused_gated_activation",
     "gated_activation_second_order",
 ]
-
-try:
-    import triton
-    import triton.language as tl
-
-    GATED_ACTIVATION_TRITON_AVAILABLE = True
-except ImportError:  # pragma: no cover - exercised only without triton
-    GATED_ACTIVATION_TRITON_AVAILABLE = False
 
 
 def gated_activation_second_order_reference(
@@ -222,7 +220,15 @@ def gated_activation_second_order_reference(
     return grad_wrt_grad, grad_wrt_z, grad_wrt_gw
 
 
-if GATED_ACTIVATION_TRITON_AVAILABLE:
+if TRITON_AVAILABLE:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _gate_channels(CF: tl.constexpr):
+        """Pad the contraction axis to the minimum width of a Triton dot."""
+        width: tl.constexpr = triton.next_power_of_2(max(16, CF))
+        return tl.arange(0, width)
 
     @triton.jit
     def _second_order_kernel(
@@ -255,16 +261,14 @@ if GATED_ACTIVATION_TRITON_AVAILABLE:
         """
         ROW: tl.constexpr = (3 * L + 1) * CF
         LG: tl.constexpr = L * CF
-        CP: tl.constexpr = triton.next_power_of_2(CF)
 
         pid_m = tl.program_id(0)
         fid = tl.program_id(1).to(tl.int64)
-        n_focus = tl.num_programs(1)
 
         offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
         m_mask = offs_m < n_edge
         mm = m_mask[:, None]
-        nc = tl.arange(0, CP)
+        nc = _gate_channels(CF)
         cm = mm & (nc < CF)[None, :]
         wm = ((nc < CF)[:, None]) & ((nc < CF)[None, :])
 
@@ -285,7 +289,7 @@ if GATED_ACTIVATION_TRITON_AVAILABLE:
                 tl.float32
             )
         else:
-            hz_s = tl.zeros((BLOCK_M, CP), dtype=tl.float32)
+            hz_s = tl.zeros((BLOCK_M, nc.shape[0]), dtype=tl.float32)
         s0 = tl.sigmoid(z_s)
         d_silu = s0 * (1.0 - s0)
         # d/ds of the SiLU derivative.
@@ -340,22 +344,18 @@ if GATED_ACTIVATION_TRITON_AVAILABLE:
                     hz_row[:, None] + (rp + nc)[None, :], mask=cm, other=0.0
                 ).to(tl.float32)
             else:
-                hz_r0 = tl.zeros((BLOCK_M, CP), dtype=tl.float32)
-                hz_rn = tl.zeros((BLOCK_M, CP), dtype=tl.float32)
-                hz_rp = tl.zeros((BLOCK_M, CP), dtype=tl.float32)
+                hz_r0 = tl.zeros((BLOCK_M, nc.shape[0]), dtype=tl.float32)
+                hz_rn = tl.zeros((BLOCK_M, nc.shape[0]), dtype=tl.float32)
+                hz_rp = tl.zeros((BLOCK_M, nc.shape[0]), dtype=tl.float32)
 
             # Effective logit cotangent: the incoming one plus, when the scalar
             # contraction is folded into this operator, the route through it.
             if HAS_HQ:
-                h_q = (
-                    tl.load(
-                        hq_row[:, None] + (g * CF + nc)[None, :], mask=cm, other=0.0
-                    )
-                    .to(tl.float32)
-                    .to(tl.float32)
-                )
+                h_q = tl.load(
+                    hq_row[:, None] + (g * CF + nc)[None, :], mask=cm, other=0.0
+                ).to(tl.float32)
             else:
-                h_q = tl.zeros((BLOCK_M, CP), dtype=tl.float32)
+                h_q = tl.zeros((BLOCK_M, nc.shape[0]), dtype=tl.float32)
             if not FOLD_LOGIT:
                 h_q = h_q + tl.dot(hz_s, gw_g, input_precision="ieee")
             weighted = h_q * d_sig
@@ -408,7 +408,7 @@ def gated_activation_second_order(
     out_z: Tensor | None = None,
     add_to: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Differentiate one gated layer's backward, fused into a single kernel.
+    """Differentiate one gated layer with respect to its inputs and projection.
 
     Parameters
     ----------
@@ -464,7 +464,7 @@ def gated_activation_second_order(
         return head, out_z, result[2]
     lmax = int(lmax)
     focus_dim = int(focus_dim)
-    n_focus, n_edge, row = z.shape
+    n_focus, n_edge = z.shape[:2]
     gate_width = lmax * focus_dim
     grad_wrt_grad = torch.empty_like(grad)
     grad_wrt_z = torch.empty_like(z) if out_z is None else out_z
@@ -512,3 +512,778 @@ def gated_activation_second_order(
             grad_sig * sig * (1.0 - sig),
         )
     return grad_wrt_grad, grad_wrt_z, grad_wrt_gw
+
+
+if TRITON_AVAILABLE:
+
+    @triton.jit
+    def _stack_gate_kernel(
+        u_ptr,
+        z_ptr,  # z_all stack, layer selected by ``layer``
+        gw_ptr,  # (NL, F, CF, L*CF) stacked gate projections
+        v_ptr,  # (F, E, ROW) layer output, focus-major
+        sig_ptr,  # (F, E, L*CF); output when SIG_IN == 0, input when SIG_IN == 1
+        n_edge,
+        layer,
+        L: tl.constexpr,
+        CF: tl.constexpr,
+        SIG_IN: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        """Gate evaluation and ``m = 0`` finish: ``v = u + act(z)`` on the m0 rows.
+
+        Register tiles are ``CP`` wide (``CF`` padded to a power of two) with a
+        column mask, so non-power-of-two focus widths are supported; padded dot
+        lanes carry zeros and are never stored.  With ``SIG_IN`` the sigmoid
+        projection has already been produced by a cuBLAS bmm (wide-channel
+        regime) and this kernel only reads it.
+        """
+        ROW: tl.constexpr = (3 * L + 1) * CF
+        LG: tl.constexpr = L * CF
+
+        pid_m = tl.program_id(0)
+        fid = tl.program_id(1).to(tl.int64)
+        n_focus = tl.num_programs(1)
+
+        offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+        m_mask = offs_m < n_edge
+        mm = m_mask[:, None]
+        nc = _gate_channels(CF)
+        cm = mm & (nc < CF)[None, :]
+        wm = ((nc < CF)[:, None]) & ((nc < CF)[None, :])
+
+        u_row = u_ptr + fid * n_edge * ROW + offs_m * ROW
+        z_row = z_ptr + (layer * n_focus + fid) * n_edge * ROW + offs_m * ROW
+        v_row = v_ptr + fid * n_edge * ROW + offs_m * ROW
+        sig_row = sig_ptr + (fid * n_edge + offs_m) * LG
+
+        # l = 0 scalar rows pass through silu. Loads widen to fp32 for the
+        # sigmoid; stores narrow back to the output dtype.
+        z_s = tl.load(z_row[:, None] + nc[None, :], mask=cm, other=0.0).to(tl.float32)
+        u_s = tl.load(u_row[:, None] + nc[None, :], mask=cm, other=0.0)
+        tl.store(v_row[:, None] + nc[None, :], u_s + z_s * tl.sigmoid(z_s), mask=cm)
+
+        # Per-group sigmoid gates and the gated m = 0 rows.
+        for g in tl.static_range(L):
+            if SIG_IN:
+                sig_g = tl.load(
+                    sig_row[:, None] + (g * CF + nc)[None, :], mask=cm, other=0.0
+                )
+            else:
+                gw_g = tl.load(
+                    gw_ptr
+                    + (layer * n_focus + fid) * CF * LG
+                    + nc[:, None] * LG
+                    + (g * CF + nc)[None, :],
+                    mask=wm,
+                    other=0.0,
+                ).to(tl.float32)
+                sig_g = tl.sigmoid(tl.dot(z_s, gw_g, input_precision="ieee"))
+                tl.store(sig_row[:, None] + (g * CF + nc)[None, :], sig_g, mask=cm)
+            z_g = tl.load(
+                z_row[:, None] + ((1 + g) * CF + nc)[None, :], mask=cm, other=0.0
+            )
+            u_g = tl.load(
+                u_row[:, None] + ((1 + g) * CF + nc)[None, :], mask=cm, other=0.0
+            )
+            tl.store(
+                v_row[:, None] + ((1 + g) * CF + nc)[None, :],
+                u_g + z_g * sig_g,
+                mask=cm,
+            )
+
+    @triton.jit
+    def _stack_recompute_kernel(
+        z_ptr,  # z_all stack (NL, F, E, ROW), layer selected by ``layer``
+        gw_ptr,  # (NL, F, CF, L*CF) stacked gate projections
+        sig_ptr,  # (F, E, L*CF) output
+        n_edge,
+        layer,
+        L: tl.constexpr,
+        CF: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        """Recompute the gate sigmoids from the saved pre-activation (backward)."""
+        ROW: tl.constexpr = (3 * L + 1) * CF
+        LG: tl.constexpr = L * CF
+
+        pid_m = tl.program_id(0)
+        fid = tl.program_id(1).to(tl.int64)
+        n_focus = tl.num_programs(1)
+
+        offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+        m_mask = offs_m < n_edge
+        mm = m_mask[:, None]
+        nc = _gate_channels(CF)
+        cm = mm & (nc < CF)[None, :]
+        wm = ((nc < CF)[:, None]) & ((nc < CF)[None, :])
+
+        z_row = z_ptr + (layer * n_focus + fid) * n_edge * ROW + offs_m * ROW
+        z_s = tl.load(z_row[:, None] + nc[None, :], mask=cm, other=0.0).to(tl.float32)
+        sig_row = sig_ptr + (fid * n_edge + offs_m) * LG
+        for g in tl.static_range(L):
+            gw_g = tl.load(
+                gw_ptr
+                + (layer * n_focus + fid) * CF * LG
+                + nc[:, None] * LG
+                + (g * CF + nc)[None, :],
+                mask=wm,
+                other=0.0,
+            ).to(tl.float32)
+            sig_g = tl.sigmoid(tl.dot(z_s, gw_g, input_precision="ieee"))
+            tl.store(sig_row[:, None] + (g * CF + nc)[None, :], sig_g, mask=cm)
+
+    @triton.jit
+    def _stack_point_bwd_kernel(
+        g_ptr,  # (F, E, ROW) upstream gradient of the layer output
+        z_ptr,  # z_all stack, layer selected by ``layer``
+        sig_ptr,  # (F, E, L*CF) gate sigmoids
+        gwt_ptr,  # (NL, F, L*CF, CF) transposed gate projections
+        gz_ptr,  # (F, E, ROW) pre-activation gradient output
+        gl_ptr,  # (F, E, L*CF) gate-logit gradient output
+        un_ptr,  # (F, E, ROW) layer output, read only when RECOVER_INPUT
+        up_ptr,  # (F, E, ROW) layer input, written only when RECOVER_INPUT
+        n_edge,
+        layer,
+        L: tl.constexpr,
+        CF: tl.constexpr,
+        GLOGIT_OUT: tl.constexpr,
+        GLOGIT_STORE: tl.constexpr,
+        RECOMPUTE_SIG: tl.constexpr,
+        RECOVER_INPUT: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        """Pointwise part of the gated-layer backward.
+
+        Produces the pre-activation gradient ``gz`` for the value rows and the
+        gate-path contribution to the ``l = 0`` scalar rows.  The gate-logit
+        contraction back to the scalars is either folded in as a ``CP x CP``
+        register dot (small ``CF``) or emitted to ``gl`` for an external
+        batched GEMM (wide-channel regime, where the register dot spills);
+        ``GLOGIT_OUT`` selects between the two.
+
+        ``GLOGIT_STORE`` is independent of that choice: training contracts the
+        gate-logit gradient against the pre-activation to form the gate weight's
+        gradient, so it must be written out even when the contraction back to
+        the scalars was folded into the register dot.
+
+        ``RECOVER_INPUT`` additionally reconstructs the layer's input from its
+        output, ``u_l = u_{l+1} - act(z_l)``. The activation is already in
+        registers here, so the layer input the weight gradient contracts against
+        costs no extra pass and no stored activation in the forward.
+        """
+        ROW: tl.constexpr = (3 * L + 1) * CF
+        LG: tl.constexpr = L * CF
+
+        pid_m = tl.program_id(0)
+        fid = tl.program_id(1).to(tl.int64)
+        n_focus = tl.num_programs(1)
+
+        offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+        m_mask = offs_m < n_edge
+        mm = m_mask[:, None]
+        nc = _gate_channels(CF)
+        cm = mm & (nc < CF)[None, :]
+        wm = ((nc < CF)[:, None]) & ((nc < CF)[None, :])
+
+        g_row = g_ptr + fid * n_edge * ROW + offs_m * ROW
+        z_row = z_ptr + (layer * n_focus + fid) * n_edge * ROW + offs_m * ROW
+        gz_row = gz_ptr + fid * n_edge * ROW + offs_m * ROW
+        sig_row = sig_ptr + (fid * n_edge + offs_m) * LG
+        gl_row = gl_ptr + (fid * n_edge + offs_m) * LG
+        un_row = un_ptr + fid * n_edge * ROW + offs_m * ROW
+        up_row = up_ptr + fid * n_edge * ROW + offs_m * ROW
+
+        # l = 0 value path: silu backward. Loads are widened to fp32: the
+        # sigmoid and the register dots require it, and stores narrow back to
+        # the output dtype.
+        z_s = tl.load(z_row[:, None] + nc[None, :], mask=cm, other=0.0).to(tl.float32)
+        g_s = tl.load(g_row[:, None] + nc[None, :], mask=cm, other=0.0).to(tl.float32)
+        s0 = tl.sigmoid(z_s)
+        gz_s = g_s * s0 * (1.0 + z_s * (1.0 - s0))
+        if RECOVER_INPUT:
+            un_s = tl.load(un_row[:, None] + nc[None, :], mask=cm, other=0.0)
+            tl.store(up_row[:, None] + nc[None, :], un_s - z_s * s0, mask=cm)
+
+        for g in tl.static_range(L):
+            if RECOMPUTE_SIG:
+                # The transposed gate weight is already required by the
+                # backward contraction.  Reading its transpose here removes
+                # the intermediate sigmoid surface and a separate kernel.
+                gw_g = tl.load(
+                    gwt_ptr
+                    + (layer * n_focus + fid) * LG * CF
+                    + (g * CF + nc)[None, :] * CF
+                    + nc[:, None],
+                    mask=wm,
+                    other=0.0,
+                ).to(tl.float32)
+                sig_g = tl.sigmoid(tl.dot(z_s, gw_g, input_precision="ieee"))
+            else:
+                sig_g = tl.load(
+                    sig_row[:, None] + (g * CF + nc)[None, :], mask=cm, other=0.0
+                )
+            gr0 = tl.load(
+                g_row[:, None] + ((1 + g) * CF + nc)[None, :], mask=cm, other=0.0
+            )
+            zr0 = tl.load(
+                z_row[:, None] + ((1 + g) * CF + nc)[None, :], mask=cm, other=0.0
+            )
+            tl.store(
+                gz_row[:, None] + ((1 + g) * CF + nc)[None, :], gr0 * sig_g, mask=cm
+            )
+            rn = (L + 1) + g
+            grn = tl.load(g_row[:, None] + (rn * CF + nc)[None, :], mask=cm, other=0.0)
+            zrn = tl.load(z_row[:, None] + (rn * CF + nc)[None, :], mask=cm, other=0.0)
+            tl.store(gz_row[:, None] + (rn * CF + nc)[None, :], grn * sig_g, mask=cm)
+            rp = (2 * L + 1) + g
+            grp = tl.load(g_row[:, None] + (rp * CF + nc)[None, :], mask=cm, other=0.0)
+            zrp = tl.load(z_row[:, None] + (rp * CF + nc)[None, :], mask=cm, other=0.0)
+            tl.store(gz_row[:, None] + (rp * CF + nc)[None, :], grp * sig_g, mask=cm)
+            if RECOVER_INPUT:
+                # The three gated rows of this group, undone from the output.
+                un_r0 = tl.load(
+                    un_row[:, None] + ((1 + g) * CF + nc)[None, :], mask=cm, other=0.0
+                )
+                tl.store(
+                    up_row[:, None] + ((1 + g) * CF + nc)[None, :],
+                    un_r0 - zr0 * sig_g,
+                    mask=cm,
+                )
+                un_rn = tl.load(
+                    un_row[:, None] + (rn * CF + nc)[None, :], mask=cm, other=0.0
+                )
+                tl.store(
+                    up_row[:, None] + (rn * CF + nc)[None, :],
+                    un_rn - zrn * sig_g,
+                    mask=cm,
+                )
+                un_rp = tl.load(
+                    un_row[:, None] + (rp * CF + nc)[None, :], mask=cm, other=0.0
+                )
+                tl.store(
+                    up_row[:, None] + (rp * CF + nc)[None, :],
+                    un_rp - zrp * sig_g,
+                    mask=cm,
+                )
+            # Gate path: three value rows share gate group g.
+            g_sig = gr0 * zr0 + grn * zrn + grp * zrp
+            g_logit = g_sig * sig_g * (1.0 - sig_g)
+            if GLOGIT_STORE:
+                tl.store(gl_row[:, None] + (g * CF + nc)[None, :], g_logit, mask=cm)
+            if not GLOGIT_OUT:
+                gwt_g = tl.load(
+                    gwt_ptr
+                    + (layer * n_focus + fid) * LG * CF
+                    + (g * CF + nc)[:, None] * CF
+                    + nc[None, :],
+                    mask=wm,
+                    other=0.0,
+                ).to(tl.float32)
+                gz_s = tl.dot(
+                    g_logit.to(tl.float32), gwt_g, gz_s, input_precision="ieee"
+                )
+
+        tl.store(gz_row[:, None] + nc[None, :], gz_s, mask=cm)
+
+    @triton.jit
+    def _gated_act_fwd_kernel(
+        z_ptr,  # (F, E, ROW) pre-activation, focus-major
+        gw_ptr,  # (F, CF, L*CF) gate projection
+        v_ptr,  # (F, E, ROW) activated output
+        n_edge,
+        L: tl.constexpr,
+        CF: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        """Standalone gated activation forward: ``v = act(z)``.
+
+        The scalar rows pass through SiLU; each degree group's sigmoid gate
+        scales the three value rows (the ``m = 0`` row and the signed
+        ``|m| = 1`` pair) that share it. The scalar rows generate the gate
+        through a register dot product.
+        """
+        ROW: tl.constexpr = (3 * L + 1) * CF
+        LG: tl.constexpr = L * CF
+
+        pid_m = tl.program_id(0)
+        fid = tl.program_id(1).to(tl.int64)
+
+        offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+        m_mask = offs_m < n_edge
+        mm = m_mask[:, None]
+        nc = _gate_channels(CF)
+        cm = mm & (nc < CF)[None, :]
+        wm = ((nc < CF)[:, None]) & ((nc < CF)[None, :])
+
+        z_row = z_ptr + fid * n_edge * ROW + offs_m * ROW
+        v_row = v_ptr + fid * n_edge * ROW + offs_m * ROW
+
+        # l = 0 scalar rows pass through SiLU. Loads widen to fp32 for the
+        # sigmoid; stores narrow back to the output dtype.
+        z_s = tl.load(z_row[:, None] + nc[None, :], mask=cm, other=0.0).to(tl.float32)
+        tl.store(v_row[:, None] + nc[None, :], z_s * tl.sigmoid(z_s), mask=cm)
+
+        for g in tl.static_range(L):
+            gw_g = tl.load(
+                gw_ptr + fid * CF * LG + nc[:, None] * LG + (g * CF + nc)[None, :],
+                mask=wm,
+                other=0.0,
+            ).to(tl.float32)
+            sig_g = tl.sigmoid(tl.dot(z_s, gw_g, input_precision="ieee"))
+            r0 = (1 + g) * CF
+            rn = ((L + 1) + g) * CF
+            rp = ((2 * L + 1) + g) * CF
+            z_r0 = tl.load(z_row[:, None] + (r0 + nc)[None, :], mask=cm, other=0.0)
+            z_rn = tl.load(z_row[:, None] + (rn + nc)[None, :], mask=cm, other=0.0)
+            z_rp = tl.load(z_row[:, None] + (rp + nc)[None, :], mask=cm, other=0.0)
+            tl.store(v_row[:, None] + (r0 + nc)[None, :], z_r0 * sig_g, mask=cm)
+            tl.store(v_row[:, None] + (rn + nc)[None, :], z_rn * sig_g, mask=cm)
+            tl.store(v_row[:, None] + (rp + nc)[None, :], z_rp * sig_g, mask=cm)
+
+
+_PointwiseConfig = tuple[int, int, int]
+_PointBackwardSchedule = tuple[bool, _PointwiseConfig, _PointwiseConfig]
+
+
+def _point_backward_schedule(
+    focus_dim: int, lmax: int, *, train: bool = False
+) -> _PointBackwardSchedule:
+    """Resolve the gate-projection and pointwise backward schedule.
+
+    The training traversal recovers each layer's input and stores the
+    gate-logit gradient inside the same kernel, a heavier register profile
+    with its own swept table; ``train`` selects it. The fused-recompute win
+    list applies to the inference profile only.
+    """
+    if train:
+        # The training entries are swept with the gate sigmoids recomputed
+        # inside the pointwise kernel (below the bmm regime), so the schedule
+        # must launch the same variant.
+        recompute_inside = focus_dim < GATE_BMM_MIN_FOCUS_DIM
+        return (
+            recompute_inside,
+            point_train_config(focus_dim, lmax),
+            recompute_config(focus_dim, lmax),
+        )
+    fused_config = point_recompute_config(focus_dim, lmax)
+    return (
+        fused_config is not None,
+        fused_config or point_config(focus_dim, lmax),
+        recompute_config(focus_dim, lmax),
+    )
+
+
+def _launch_stack_point_backward(
+    grad: Tensor,
+    z_all: Tensor,
+    gw_all: Tensor,
+    gwt_all: Tensor,
+    sig: Tensor,
+    grad_z: Tensor,
+    grad_logit: Tensor,
+    n_edge: int | torch.SymInt,
+    layer: int,
+    *,
+    lmax: int,
+    focus_dim: int,
+    n_focus: int,
+    use_bmm: bool,
+    schedule: _PointBackwardSchedule,
+    layer_output: Tensor | None = None,
+    layer_input: Tensor | None = None,
+    store_logit: bool = True,
+) -> None:
+    """Launch one gated layer's projection and pointwise backward.
+
+    Passing ``layer_output`` and ``layer_input`` additionally recovers this
+    layer's input from its output inside the same kernel, which is what the
+    weight gradient contracts against.
+    """
+    recompute_sigmoid, point_cfg, recompute_cfg = schedule
+    if not recompute_sigmoid:
+        if use_bmm:
+            torch.sigmoid(
+                torch.bmm(z_all[layer, :, :, :focus_dim], gw_all[layer]).float(),
+                out=sig,
+            )
+        else:
+            block_m, warps, stages = recompute_cfg
+            wrap_triton(_stack_recompute_kernel)[
+                (triton.cdiv(n_edge, block_m), n_focus)
+            ](
+                z_all,
+                gw_all,
+                sig,
+                n_edge,
+                layer,
+                L=lmax,
+                CF=focus_dim,
+                BLOCK_M=block_m,
+                num_warps=warps,
+                num_stages=stages,
+            )
+    _launch_point(
+        grad,
+        z_all,
+        sig,
+        gwt_all,
+        grad_z,
+        grad_logit,
+        n_edge,
+        layer,
+        lmax=lmax,
+        focus_dim=focus_dim,
+        n_focus=n_focus,
+        use_bmm=use_bmm,
+        config=point_cfg,
+        store_logit=store_logit,
+        recompute_sigmoid=recompute_sigmoid,
+        layer_output=layer_output,
+        layer_input=layer_input,
+    )
+
+
+def _launch_gate(
+    u: Tensor,
+    z_all: Tensor,
+    gw_all: Tensor,
+    out: Tensor,
+    sig: Tensor,
+    layer: int,
+    lmax: int,
+    focus_dim: int,
+    config: _PointwiseConfig,
+) -> None:
+    """Project scalar features and apply one gate to the m = 0 rows."""
+    n_focus, n_edge = u.shape[:2]
+    use_bmm = focus_dim >= GATE_BMM_MIN_FOCUS_DIM
+    if use_bmm:
+        torch.sigmoid(torch.bmm(z_all[layer, :, :, :focus_dim], gw_all[layer]), out=sig)
+    block_m, warps, stages = config
+    wrap_triton(_stack_gate_kernel)[(triton.cdiv(n_edge, block_m), n_focus)](
+        u,
+        z_all,
+        gw_all,
+        out,
+        sig,
+        n_edge,
+        layer,
+        L=lmax,
+        CF=focus_dim,
+        SIG_IN=use_bmm,
+        BLOCK_M=block_m,
+        num_warps=warps,
+        num_stages=stages,
+    )
+
+
+def _launch_point(
+    grad: Tensor,
+    z_all: Tensor,
+    sig: Tensor,
+    gwt_all: Tensor,
+    grad_z: Tensor,
+    grad_logit: Tensor,
+    n_edge: int | torch.SymInt,
+    layer: int,
+    *,
+    lmax: int,
+    focus_dim: int,
+    n_focus: int,
+    use_bmm: bool,
+    config: _PointwiseConfig,
+    store_logit: bool,
+    recompute_sigmoid: bool,
+    layer_output: Tensor | None = None,
+    layer_input: Tensor | None = None,
+) -> None:
+    """Launch the pointwise derivative with the selected projection schedule."""
+    block_m, warps, stages = config
+    recover = layer_output is not None and layer_input is not None
+    wrap_triton(_stack_point_bwd_kernel)[(triton.cdiv(n_edge, block_m), n_focus)](
+        grad,
+        z_all,
+        sig,
+        gwt_all,
+        grad_z,
+        grad_logit,
+        layer_output if recover else grad,
+        layer_input if recover else grad,
+        n_edge,
+        layer,
+        L=lmax,
+        CF=focus_dim,
+        GLOGIT_OUT=use_bmm,
+        GLOGIT_STORE=store_logit,
+        RECOMPUTE_SIG=recompute_sigmoid,
+        RECOVER_INPUT=recover,
+        BLOCK_M=block_m,
+        num_warps=warps,
+        num_stages=stages,
+    )
+
+
+def _gate_values(scalar: Tensor, gw: Tensor) -> tuple[Tensor, Tensor]:
+    """Compute the scalar and degree sigmoids once per activation."""
+    return torch.sigmoid(scalar), torch.sigmoid(torch.bmm(scalar, gw))
+
+
+def _apply_gate(z: Tensor, silu_sig: Tensor, sig: Tensor) -> Tensor:
+    """Use the same degree gates for m = 0, -1 and +1."""
+    focus_dim = silu_sig.shape[-1]
+    m0 = focus_dim + sig.shape[-1]
+    return torch.cat(
+        [
+            z[:, :, :focus_dim] * silu_sig,
+            z[:, :, focus_dim:m0] * sig,
+            z[:, :, m0:] * sig.repeat(1, 1, 2),
+        ],
+        dim=-1,
+    )
+
+
+def _stack_point_bwd_reference(
+    grad: Tensor, z: Tensor, gwt: Tensor, silu_sig: Tensor, sig: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Differentiate the gate and project the logit cotangent onto the scalar rows."""
+    focus_dim = silu_sig.shape[-1]
+    m0 = focus_dim + sig.shape[-1]
+    scalar = z[:, :, :focus_dim]
+    sig2 = sig.repeat(1, 1, 2)
+    gz_scalar = grad[:, :, :focus_dim] * silu_sig * (1.0 + scalar * (1.0 - silu_sig))
+    gz_gated0 = grad[:, :, focus_dim:m0] * sig
+    gz_gated1 = grad[:, :, m0:] * sig2
+
+    grad_sig = (grad[:, :, focus_dim:m0] * z[:, :, focus_dim:m0]) + (
+        grad[:, :, m0:] * z[:, :, m0:]
+    ).view(sig.shape[0], sig.shape[1], 2, sig.shape[2]).sum(2)
+    grad_logit = grad_sig * sig * (1.0 - sig)
+    gz_scalar = gz_scalar + torch.bmm(grad_logit, gwt)
+    return torch.cat([gz_scalar, gz_gated0, gz_gated1], dim=-1), grad_logit
+
+
+def _gated_act_impl(
+    z: Tensor,
+    gw: Tensor,
+    gwt: Tensor,
+    lmax: int,
+    focus_dim: int,
+) -> Tensor:
+    """Apply the standalone gated activation.
+
+    The transposed gate projection is unused by the forward; it travels with
+    the operator so the backward and the second order read it without a
+    transposing copy of their own.
+    """
+    if not supports_tensor(z):
+        dtype = torch.promote_types(z.dtype, torch.float32)
+        scalar = z[:, :, :focus_dim].to(dtype)
+        silu_sig, sig = _gate_values(scalar, gw.to(dtype))
+        return _apply_gate(z, silu_sig.to(z.dtype), sig.to(z.dtype))
+    lmax = int(lmax)
+    focus_dim = int(focus_dim)
+    n_focus, n_edge, row = z.shape
+    out = torch.empty((n_focus, n_edge, row), device=z.device, dtype=z.dtype)
+    if has_no_edges(n_edge):
+        return out
+    block_m, warps, stages = gate_config(focus_dim, lmax)
+    wrap_triton(_gated_act_fwd_kernel)[(triton.cdiv(n_edge, block_m), n_focus)](
+        z,
+        gw,
+        out,
+        n_edge,
+        L=lmax,
+        CF=focus_dim,
+        BLOCK_M=block_m,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    return out
+
+
+def _gated_act_bwd_impl(
+    grad: Tensor,
+    z: Tensor,
+    gw: Tensor,
+    gwt: Tensor,
+    lmax: int,
+    focus_dim: int,
+) -> tuple[Tensor, Tensor]:
+    """Differentiate a standalone activation and its gate projection."""
+    if not supports_tensor(grad):
+        return _stack_point_bwd_reference(
+            grad, z, gwt, *_gate_values(z[:, :, :focus_dim], gw)
+        )
+    return _point_backward(
+        grad,
+        z,
+        gw,
+        gwt,
+        lmax,
+        focus_dim,
+        use_bmm=False,
+        schedule=_point_backward_schedule(focus_dim, lmax, train=True),
+    )
+
+
+def _point_backward(
+    grad: Tensor,
+    z: Tensor,
+    gw: Tensor,
+    gwt: Tensor,
+    lmax: int,
+    focus_dim: int,
+    *,
+    use_bmm: bool,
+    schedule: _PointBackwardSchedule,
+) -> tuple[Tensor, Tensor]:
+    """Apply the pointwise derivative without reconstructing residual inputs."""
+    lmax = int(lmax)
+    focus_dim = int(focus_dim)
+    n_focus, n_edge, row = grad.shape
+    gate_width = lmax * focus_dim
+    device, dtype = grad.device, grad.dtype
+    grad_z = torch.empty((n_focus, n_edge, row), device=device, dtype=dtype)
+    grad_logit = torch.empty(
+        (n_focus, n_edge, gate_width), device=device, dtype=torch.float32
+    )
+    if has_no_edges(n_edge):
+        return grad_z, grad_logit
+    _launch_stack_point_backward(
+        grad,
+        z.unsqueeze(0),
+        gw.unsqueeze(0),
+        gwt.unsqueeze(0),
+        torch.empty_like(grad_logit),
+        grad_z,
+        grad_logit,
+        n_edge,
+        0,
+        lmax=lmax,
+        focus_dim=focus_dim,
+        n_focus=n_focus,
+        use_bmm=use_bmm,
+        schedule=schedule,
+    )
+    if use_bmm:
+        grad_z[:, :, :focus_dim] += torch.bmm(grad_logit.to(dtype), gwt)
+    return grad_z, grad_logit
+
+
+_gated_act_op = torch.library.triton_op("sezm_triton::gated_act", mutates_args=())(
+    _gated_act_impl
+)
+_gated_act_bwd_op = torch.library.triton_op(
+    "sezm_triton::gated_act_bwd", mutates_args=()
+)(_gated_act_bwd_impl)
+
+
+@_gated_act_op.register_fake
+def _(z, gw, gwt, lmax, focus_dim):
+    return torch.empty_like(z)
+
+
+@_gated_act_bwd_op.register_fake
+def _(grad, z, gw, gwt, lmax, focus_dim):
+    n_focus, n_edge, row = grad.shape
+    return (
+        torch.empty_like(grad),
+        grad.new_empty((n_focus, n_edge, lmax * focus_dim), dtype=torch.float32),
+    )
+
+
+def _gated_act_setup_context(ctx, inputs, output):
+    z, gw, gwt, lmax, focus_dim = inputs
+    ctx.save_for_backward(z, gw, gwt)
+    ctx.lmax = lmax
+    ctx.focus_dim = focus_dim
+
+
+def _gated_act_backward(ctx, grad):
+    """First order of the standalone gated activation."""
+    z, gw, gwt = ctx.saved_tensors
+    lmax, focus_dim = int(ctx.lmax), int(ctx.focus_dim)
+    grad_z, grad_logit = _gated_act_bwd_op(
+        grad.contiguous(), z, gw, gwt, lmax, focus_dim
+    )
+    # The gate weight reduces the whole edge axis, which cuBLAS handles well;
+    # expressed in ATen it stays differentiable for the second order.
+    grad_gw = torch.bmm(z[:, :, :focus_dim].transpose(1, 2), grad_logit.to(z.dtype))
+    return grad_z, grad_gw, None, None, None
+
+
+_gated_act_op.register_autograd(
+    _gated_act_backward, setup_context=_gated_act_setup_context
+)
+
+
+def _gated_act_bwd_setup_context(ctx, inputs, output):
+    grad, z, gw, gwt, lmax, focus_dim = inputs
+    ctx.save_for_backward(grad, z, gw, gwt)
+    ctx.lmax = lmax
+    ctx.focus_dim = focus_dim
+
+
+def _gated_act_bwd_backward(ctx, grad_grad_z, grad_grad_logit):
+    """Differentiate the standalone gate with compact cotangents."""
+    grad, z, gw, gwt = ctx.saved_tensors
+    grad_wrt_grad, grad_wrt_z, grad_wrt_gw = gated_activation_second_order(
+        grad_grad_z.contiguous() if grad_grad_z is not None else None,
+        grad_grad_logit.to(z.dtype).contiguous()
+        if grad_grad_logit is not None
+        else None,
+        grad,
+        z,
+        gw,
+        gwt,
+        ctx.lmax,
+        ctx.focus_dim,
+        fold_logit=False,
+    )
+    return grad_wrt_grad, grad_wrt_z, grad_wrt_gw, None, None, None
+
+
+_gated_act_bwd_op.register_autograd(
+    _gated_act_bwd_backward, setup_context=_gated_act_bwd_setup_context
+)
+
+
+_gated_act_op.register_autocast("cuda", torch.bfloat16)
+_gated_act_bwd_op.register_autocast("cuda", torch.bfloat16)
+
+
+def fused_gated_activation(
+    z: Tensor,
+    gw: Tensor,
+    gwt: Tensor,
+    lmax: int,
+    focus_dim: int,
+) -> Tensor:
+    """Apply the gated SO(2) activation of one layer as a fused operator.
+
+    The scalar (``l = 0``) rows pass through SiLU and drive one sigmoid gate
+    per degree; each gate scales the three value rows that share it.
+
+    Parameters
+    ----------
+    z : Tensor
+        Pre-activation in the focus-major m-major layout, with shape
+        ``(F, E, ROW)`` where ``ROW = (3 * lmax + 1) * Cf``.
+    gw : Tensor
+        Gate projection with shape ``(F, Cf, lmax * Cf)``, contiguous.
+    gwt : Tensor
+        Transposed gate projection with shape ``(F, lmax * Cf, Cf)``,
+        contiguous.  Carried alongside ``gw`` so the backward reads it
+        without a transposing copy.
+    lmax : int
+        Maximum degree.
+    focus_dim : int
+        Per-focus channel width ``Cf``.
+
+    Returns
+    -------
+    Tensor
+        Activated features with shape ``(F, E, ROW)``.
+    """
+    return _gated_act_op(z, gw, gwt, int(lmax), int(focus_dim))

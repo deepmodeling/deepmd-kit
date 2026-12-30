@@ -18,9 +18,10 @@ void PairDPA4Spin::init_style() {
   PairModelHost::init_style();
   const std::string style = force->pair_style;
   if (!atom->sp_flag) {
-    error->all(FLERR, "pair style " + style +
-                          " only supports spin atoms, please use pair style "
-                          "deepmd instead.");
+    error->all(FLERR, style +
+                          " requires spin attributes. Use atom_style spin for "
+                          "a spin model or pair_style deepmd for a "
+                          "nonmagnetic model.");
   }
   // Native spin assigns one model node and one magnetic force to each atom.
   const auto native = [](deepmd_compat::DeepSpin& model) {

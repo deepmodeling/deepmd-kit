@@ -16,6 +16,8 @@ from deepmd.dpmodel.array_api import (
     Array,
 )
 from deepmd.dpmodel.neighbor.graph import (
+    KGrid,
+    MeshGrid,
     NeighborGraph,
     build_bounded_graph,
     build_external_graph,
@@ -23,7 +25,14 @@ from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph_ase,
     compact_nodes,
     expand_node_values,
+    frame_id_from_n_node,
     pack_molecules,
+)
+from deepmd.dpmodel.neighbor.graph.frames import (
+    bind_molecular_edges,
+)
+from deepmd.dpmodel.neighbor.graph.graph import (
+    owned_node_indices,
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
@@ -32,13 +41,80 @@ from deepmd.dpmodel.output_def import (
     OutputVariableDef,
 )
 from deepmd.dpmodel.precision import (
+    coordinate_dtype,
     get_xp_precision,
 )
 
 if TYPE_CHECKING:
+    from deepmd.dpmodel.neighbor.graph.topology import (
+        Topology,
+    )
+
     from .base_atomic_model import (
         BaseAtomicModel,
     )
+
+
+def check_single_domain_ownership(
+    n_node: Array, n_local: Array, topologies: Mapping[str, "Topology"] | None
+) -> None:
+    """Require complete molecules and isolated all-pairs frames on one domain.
+
+    A periodic frame may contain halo images. A reciprocal grid with a
+    cutoff below the first lattice mode still lists the frame's nodes.
+    The first slot is nonnegative in every nonempty periodic frame.
+    """
+    if n_local.shape != n_node.shape:
+        raise ValueError(
+            f"Expected n_local with shape {n_node.shape}, got {n_local.shape}."
+        )
+    xp = array_api_compat.array_namespace(n_node)
+    incomplete = n_local != n_node
+    if topologies:
+        periodic = next((t for t in topologies.values() if t.PERIODIC), None)
+        if isinstance(periodic, KGrid):
+            incomplete = incomplete & ~xp.any(periodic.slot[:, :1] >= 0, axis=1)
+        elif isinstance(periodic, MeshGrid):
+            incomplete = incomplete & ~periodic.mask
+    if xp.any(incomplete):
+        raise ValueError(
+            "A complete frame must own every node (n_local == n_node). "
+            f"Got n_local={n_local} and n_node={n_node}."
+        )
+
+
+def extend_graph_aparam(
+    aparam: Array | None,
+    n_node: Array,
+    n_local: Array | None,
+    n_total: int,
+) -> Array | None:
+    """Map local parameters to the graph axis, leaving flat inputs unchanged.
+
+    Rectangular parameters with shape (nf, width, dim) enumerate the owned
+    prefix of each frame. Halo and padding nodes select a shared zero row,
+    which remains addressable even when the local width is zero.
+    """
+    if aparam is None or n_local is None or aparam.ndim != 3:
+        return aparam
+    xp = array_api_compat.array_namespace(aparam, n_node, n_local)
+    frame_id = frame_id_from_n_node(n_node, n_total=n_total)
+    position, owned = owned_node_indices(n_node, n_local, n_total, frame_id=frame_id)
+    nf, width, dim = aparam.shape
+    rows = xp.reshape(aparam, (nf * width, dim))
+    sentinel = xp.zeros(
+        (1, dim), dtype=aparam.dtype, device=array_api_compat.device(aparam)
+    )
+    index = xp.where(
+        owned, frame_id * width + position, xp.full_like(frame_id, nf * width)
+    )
+    return xp.take(xp.concat((rows, sentinel), axis=0), index, axis=0)
+
+
+def validate_grid_inputs(grid: Array | None, aparam: Array | None) -> None:
+    """Reject atomic parameters when the graph also contains query nodes."""
+    if grid is not None and aparam is not None:
+        raise ValueError("Grid queries do not accept atomic parameters.")
 
 
 def grid_input_coordinates(
@@ -53,13 +129,11 @@ def grid_input_coordinates(
     positions before neighbor ranking. Integral positions use float64 to
     preserve fractional cell vectors and query coordinates.
     """
+    validate_grid_inputs(grid, aparam)
     if grid is None:
         return coord, box, None
-    if aparam is not None:
-        raise ValueError("Grid queries do not accept atomic parameters.")
     xp = array_api_compat.array_namespace(coord, grid)
-    if xp.isdtype(coord.dtype, "integral"):
-        coord = xp.astype(coord, xp.float64)
+    coord = xp.astype(coord, coordinate_dtype(xp, coord.dtype), copy=False)
     if box is not None:
         box = xp.astype(box, coord.dtype, copy=False)
     return coord, box, xp.astype(grid, coord.dtype, copy=False)
@@ -125,6 +199,7 @@ def build_batch_graph(
     atype: Array,
     box: Array | None,
     *,
+    bounded_neighbors: bool = True,
     method: str | None = None,
     neighbor_list: NeighborList | None = None,
     preserve_holes: bool | None = None,
@@ -133,9 +208,10 @@ def build_batch_graph(
     """Build a graph, flat types and their indices in the rectangular input.
 
     Full neighborhoods use the requested search or an all-pairs search by
-    default. Bounded neighborhoods retain the original columns because vacant
-    slots can depend on the type at the first column. A molecular component
-    instead reads that information from the token mask of its packed graph.
+    default and compact out negative-type padding columns. Bounded
+    neighborhoods keep the rectangular node axis of the ranked search directly
+    with an identity index. A molecular component packs physical atoms and
+    records the original frame layout in the token mask of its packed graph.
 
     Parameters
     ----------
@@ -146,8 +222,11 @@ def build_batch_graph(
         with shape (nf, nloc). Negative types mark padding.
     box
         Periodic cells or None for nonperiodic frames.
+    bounded_neighbors
+        Apply the model's selection limit unless it requires all neighbors.
     method
-        Explicit full-cutoff search, either "dense" or "ase".
+        Search algorithm. Full neighborhoods support "dense" (the default)
+        and "ase". Ranked searches use "auto" by default.
     neighbor_list
         External source of bounded neighbor rows.
     preserve_holes
@@ -158,13 +237,13 @@ def build_batch_graph(
     """
     xp = array_api_compat.array_namespace(atype)
     flat = xp.reshape(atype, (-1,))
-    if method is not None or atomic.requires_full_neighbor_list():
+    if not bounded_neighbors or atomic.requires_full_neighbor_list():
         if neighbor_list is not None:
             atomic.check_bounded_neighbors()
             raise ValueError(
                 "neighbor_list cannot be combined with a full neighbor graph."
             )
-        if not (atomic.mixed_types() and atomic.uses_graph_lower()):
+        if not atomic.can_use_full_neighbors():
             raise NotImplementedError(
                 "A full neighbor graph requires every component to support "
                 "a mixed-type neighborhood without selection limits."
@@ -212,13 +291,10 @@ def build_batch_graph(
         neighbor_list=neighbor_list,
         preserve_holes=preserve_holes,
         n_sources=n_sources,
+        method="auto" if method is None else method,
     )
     if molecule is not None:
-        if index.shape[0] != flat.shape[0]:
-            graph, _ = compact_nodes(graph, flat >= 0)
-        graph.coord = molecule.coord
-        graph.token_mask = molecule.token_mask
-        return graph, types, index
+        return bind_molecular_edges(molecule, graph, atype), types, index
     index = xp.arange(
         flat.shape[0], dtype=xp.int64, device=array_api_compat.device(flat)
     )
@@ -269,15 +345,15 @@ def prepare_graph_fields(
 
 
 def restore_model_output(
-    result: Mapping[str, Array],
-    fields: dict[str, OutputVariableDef],
+    result: Mapping[str, Array | None],
+    fields: Mapping[str, OutputVariableDef],
     node_index: Array,
     nf: int,
     nloc: int,
     *,
     extra_nodes: tuple[str, ...] = (),
     grid: Array | None = None,
-) -> dict[str, Array]:
+) -> dict[str, Array | None]:
     """Restore node fields to their input columns, filling padding with zeros.
 
     A single-atom batch can have the same number of nodes and frames.

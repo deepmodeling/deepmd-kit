@@ -21,14 +21,14 @@ the environment and agent configuration unchanged.
 | -------------------------------------------------------------------- | ------------------------- |
 | Install and check the package, device and libraries                  | `deepmd-install`          |
 | Prepare data, units and molecular charge and multiplicity            | `deepmd-data`             |
-| Select a preset, write a descriptor or assign isolated-atom energies | `deepmd-model`            |
+| Pick a preset, configure a descriptor or set isolated-atom energies  | `deepmd-model`            |
 | Train, distribute work and resume from checkpoints                   | `deepmd-train`            |
 | Adapt weights, transfer elements and select task heads               | `deepmd-finetune`         |
-| Configure long-range interactions, spins, Hessians and HVPs          | `deepmd-interactions`     |
+| Set up long-range terms, spins, Hessians and Hessian–vector products | `deepmd-interactions`     |
 | Train properties, tensors and electronic outputs                     | `deepmd-properties`       |
 | Predict, evaluate, extract features and compare models               | `deepmd-python-inference` |
 | Freeze and compress for a target device                              | `deepmd-freeze`           |
-| Load a plugin, check units and run dynamics                          | `lammps-deepmd`           |
+| Load the LAMMPS plugin, check units and run dynamics                 | `lammps-deepmd`           |
 | Use ASE, dpdata, NVALCHEMI, native clients, Node.js or i-PI          | `deepmd-simulation`       |
 
 Each guide lists its detailed topics with commands to read them. For
@@ -42,22 +42,25 @@ dp skills read deepmd-freeze references/gpu.md
 ## Try the water workflow
 
 From a writable directory, copy the DPA4C and DPA4.5 Nano training
-inputs, shared periodic frames and the LAMMPS, native and i-PI examples.
+inputs, shared periodic frames and the LAMMPS, native, Node.js and i-PI
+examples.
 
 ```bash
 dp skills example water
 ```
 
 This creates `./water` and stops if that path already exists. The copy is
-independent of the installation. Use `water/quickstart/README.md` to run the example
-yourself, or give an agent this task.
+independent of the installation. Use `water/quickstart/README.md` to run
+the example yourself, or give an agent this task.
 
-> Read the installed deepmd-train guide. Use my existing water directory.
-> Train DPA4C Nano for two steps on the CPU and replay step 2 from the
-> first checkpoint.
-> Follow the export guide and compare energy, forces and virial for the
-> first frame before and after freezing. Report the files, completed steps
-> and largest discrepancy for each quantity.
+> Read the installed `deepmd-train` guide. In the fresh `water/` directory
+> I just copied, train DPA4C Nano for two steps on the CPU. Resume from
+> step 1 to replay step 2, replacing `model.ckpt-2.pt` and `out.json` in
+> that directory and appending to `lcurve.out`. Check for a C++ compiler
+> and follow `deepmd-freeze` to export `model.pt2` for the CPU. Compare
+> the energy and every force and virial component on the same first frame
+> before and after export. Report the files, completed steps and largest
+> absolute difference for each quantity.
 
 The expected outputs are two checkpoints and a compiled `model.pt2`.
 The comparison checks the exported model on a training frame. Assess

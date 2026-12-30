@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-#include <c10/core/impl/VirtualGuardImpl.h>
+#include <c10/core/DeviceGuard.h>
 #include <torch/csrc/inductor/aoti_package/model_package_loader.h>
 #include <torch/torch.h>
 
@@ -13,6 +13,7 @@
 #include "Runtime.h"
 #include "common.h"
 #include "session/archive.h"
+#include "session/layout.h"
 
 namespace deepmd::runtime {
 
@@ -35,6 +36,7 @@ class ModelPackage {
   using Loader = torch::inductor::AOTIModelPackageLoader;
   const std::string path_;
   torch::Device device_{torch::kCPU};
+  c10::OptionalDeviceGuard guard_;
 
  public:
   ArchiveReader archive;
@@ -63,7 +65,7 @@ class ModelPackage {
       device_ = torch::Device(torch::kCUDA, index);
       // Torch owns the program's device, independently of the toolchain
       // selected for the standalone numerical library.
-      c10::impl::VirtualGuardImpl(device_.type()).setDevice(device_);
+      guard_.reset_device(device_);
       std::cout << "load model from: " << model << " to gpu " << index
                 << std::endl;
     } else {
@@ -84,7 +86,6 @@ class ModelPackage {
           "The .pt2 program_layout.device does not match the compiled target " +
           target + ".");
     }
-    configure_threads();
     return loader;
   }
 
@@ -99,24 +100,6 @@ class ModelPackage {
       table = torch::tensor(host, torch::kInt32).to(device_);
     }
     return host;
-  }
-
- private:
-  static void configure_threads() {
-    int intra, inter;
-    get_env_nthreads(intra, inter);
-    if (inter &&
-        static_cast<std::size_t>(inter) != at::get_num_interop_threads()) {
-      try {
-        at::set_num_interop_threads(inter);
-      } catch (const c10::Error& error) {
-        // PyTorch disallows changing the pool after parallel work starts.
-        std::cerr << "WARNING: " << error.what() << std::endl;
-      }
-    }
-    if (intra) {
-      at::set_num_threads(intra);
-    }
   }
 };
 

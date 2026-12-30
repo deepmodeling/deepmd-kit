@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import dataclasses
+import itertools
 from collections.abc import (
     Callable,
 )
 from typing import (
     TYPE_CHECKING,
     Any,
-    NoReturn,
 )
 
 import array_api_compat
@@ -16,7 +16,6 @@ from deepmd.data.paths import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    to_numpy_array,
     xp_take_first_n,
     xp_take_rows,
 )
@@ -27,8 +26,8 @@ from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
 )
 from deepmd.dpmodel.elements.type_map import (
-    get_index_between_two_maps,
     map_pair_exclude_types,
+    type_indices,
 )
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
@@ -46,19 +45,16 @@ from deepmd.dpmodel.neighbor.graph.selection import (
 )
 from deepmd.dpmodel.neighbor.nlist import (
     build_multiple_neighbor_list,
-    get_multiple_nlist_key,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.dpmodel.nn.type_embed import (
     TypeEmbedNet,
-    remap_type_rows,
     take_type_embedding,
 )
 from deepmd.dpmodel.precision import (
     cast_precision,
-    get_xp_precision,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -72,16 +68,23 @@ from .attention import (
 )
 from .base_descriptor import (
     BaseDescriptor,
+    SelectableDescriptor,
 )
 from .descriptor import (
     DescriptorBlock,
-    extend_descrpt_stat,
+    neighbor_capacity,
 )
 from .features import (
     GraphFeatures,
 )
+from .message_passing import (
+    BlockArgs,
+)
 from .repformers import (
     DescrptBlockRepformers,
+)
+from .se import (
+    refresh_type_table,
 )
 from .se_t_tebd import (
     DescrptBlockSeTTebd,
@@ -93,370 +96,268 @@ if TYPE_CHECKING:
     )
 
 
-class RepinitArgs:
-    r"""Representation initialization parameters for :math:`\mathcal G`."""
+@dataclasses.dataclass
+class RepinitArgs(BlockArgs):
+    r"""Two-body and optional three-body embeddings for RepInit.
 
-    def __init__(
-        self,
-        rcut: float,
-        rcut_smth: float,
-        nsel: int,
-        neuron: list[int] = [25, 50, 100],
-        axis_neuron: int = 16,
-        tebd_dim: int = 8,
-        tebd_input_mode: str = "concat",
-        set_davg_zero: bool = True,
-        activation_function: str = "tanh",
-        resnet_dt: bool = False,
-        type_one_side: bool = False,
-        use_three_body: bool = False,
-        three_body_neuron: list[int] = [2, 4, 8],
-        three_body_sel: int = 40,
-        three_body_rcut: float = 4.0,
-        three_body_rcut_smth: float = 0.5,
-    ) -> None:
-        r"""The constructor for the RepinitArgs class which defines the parameters of the repinit block in DPA2 descriptor.
+    Parameters
+    ----------
+    rcut : float
+        Two-body cutoff in Å.
+    rcut_smth : float
+        Start of polynomial smoothing in Å. The switch vanishes at ``rcut``.
+    nsel : int or list[int]
+        Two-body neighbor capacity.
+    neuron : list[int], optional
+        Hidden widths of the two-body embedding network. Equal or doubled
+        widths enable skip connections.
+    axis_neuron : int, optional
+        Number of embedding channels used as the contraction basis.
+    tebd_dim : int, optional
+        Width of each type embedding.
+    tebd_input_mode : str, optional
+        Combine type and distance inputs by ``concat`` or ``strip``.
+    set_davg_zero : bool, optional
+        Fix the normalization mean at zero.
+    activation_function : str, optional
+        Activation in the embedding networks.
+    resnet_dt : bool, optional
+        Use a trainable scale in skip connections.
+    type_one_side : bool, optional
+        Embed only the neighbor type in the two-body network.
+    use_three_body : bool, optional
+        Append three-body features before the projection into Repformer.
+    three_body_neuron : list[int], optional
+        Hidden widths of the three-body embedding network.
+    three_body_sel : int, optional
+        Three-body neighbor capacity.
+    three_body_rcut : float, optional
+        Three-body cutoff in Å.
+    three_body_rcut_smth : float, optional
+        Start of polynomial smoothing in Å. The switch vanishes at
+        ``three_body_rcut``.
+    """
 
-        Parameters
-        ----------
-        rcut : float
-            The cut-off radius.
-        rcut_smth : float
-            Where to start smoothing. For example the 1/r term is smoothed from rcut to rcut_smth.
-        nsel : int
-            Maximally possible number of selected neighbors.
-        neuron : list, optional
-            Number of neurons in each hidden layers of the embedding net.
-            When two layers are of the same size or one layer is twice as large as the previous layer,
-            a skip connection is built.
-        axis_neuron : int, optional
-            Size of the submatrix of G (embedding matrix).
-        tebd_dim : int, optional
-            The dimension of atom type embedding.
-        tebd_input_mode : str, optional
-            The input mode of the type embedding. Supported modes are ['concat', 'strip'].
-        set_davg_zero : bool, optional
-            Set the normalization average to zero.
-        activation_function : str, optional
-            The activation function in the embedding net.
-        resnet_dt : bool, optional
-            Whether to use a "Timestep" in the skip connection.
-        type_one_side : bool, optional
-            Whether to use one-side type embedding.
-        use_three_body : bool, optional
-            Whether to concatenate three-body representation in the output descriptor.
-        three_body_neuron : list, optional
-            Number of neurons in each hidden layers of the three-body embedding net.
-            When two layers are of the same size or one layer is twice as large as the previous layer,
-            a skip connection is built.
-        three_body_sel : int, optional
-            Maximally possible number of selected neighbors in the three-body representation.
-        three_body_rcut : float, optional
-            The cut-off radius in the three-body representation.
-        three_body_rcut_smth : float, optional
-            Where to start smoothing in the three-body representation.
-            For example the 1/r term is smoothed from three_body_rcut to three_body_rcut_smth.
-        """
-        self.rcut = rcut
-        self.rcut_smth = rcut_smth
-        self.nsel = nsel
-        self.neuron = neuron
-        self.axis_neuron = axis_neuron
-        self.tebd_dim = tebd_dim
-        self.tebd_input_mode = tebd_input_mode
-        self.set_davg_zero = set_davg_zero
-        self.activation_function = activation_function
-        self.resnet_dt = resnet_dt
-        self.type_one_side = type_one_side
-        self.use_three_body = use_three_body
-        self.three_body_neuron = three_body_neuron
-        self.three_body_sel = three_body_sel
-        self.three_body_rcut = three_body_rcut
-        self.three_body_rcut_smth = three_body_rcut_smth
+    rcut: float
+    rcut_smth: float
+    nsel: int | list[int]
+    neuron: list[int] = dataclasses.field(default_factory=lambda: [25, 50, 100])
+    axis_neuron: int = 16
+    tebd_dim: int = 8
+    tebd_input_mode: str = "concat"
+    set_davg_zero: bool = True
+    activation_function: str = "tanh"
+    resnet_dt: bool = False
+    type_one_side: bool = False
+    use_three_body: bool = False
+    three_body_neuron: list[int] = dataclasses.field(default_factory=lambda: [2, 4, 8])
+    three_body_sel: int = 40
+    three_body_rcut: float = 4.0
+    three_body_rcut_smth: float = 0.5
 
-    def __getitem__(self, key: str) -> Any:
-        if hasattr(self, key):
-            return getattr(self, key)
-        else:
-            raise KeyError(key)
+    def two_body_options(self) -> dict:
+        """Resolve the two-body block fields from the RepInit settings."""
+        options = {
+            key: value
+            for key, value in self.serialize().items()
+            if not key.startswith("three_body_") and key != "use_three_body"
+        }
+        options["sel"] = options.pop("nsel")
+        return options
 
-    def serialize(self) -> dict:
+    def three_body_options(self) -> dict:
+        """Use the same type embedding and activation for both blocks."""
         return {
-            "rcut": self.rcut,
-            "rcut_smth": self.rcut_smth,
-            "nsel": self.nsel,
-            "neuron": self.neuron,
-            "axis_neuron": self.axis_neuron,
+            "rcut": self.three_body_rcut,
+            "rcut_smth": self.three_body_rcut_smth,
+            "sel": self.three_body_sel,
+            "neuron": self.three_body_neuron,
             "tebd_dim": self.tebd_dim,
             "tebd_input_mode": self.tebd_input_mode,
             "set_davg_zero": self.set_davg_zero,
             "activation_function": self.activation_function,
             "resnet_dt": self.resnet_dt,
-            "type_one_side": self.type_one_side,
-            "use_three_body": self.use_three_body,
-            "three_body_neuron": self.three_body_neuron,
-            "three_body_sel": self.three_body_sel,
-            "three_body_rcut": self.three_body_rcut,
-            "three_body_rcut_smth": self.three_body_rcut_smth,
         }
 
-    @classmethod
-    def deserialize(cls, data: dict) -> "RepinitArgs":
-        return cls(**data)
 
-
-class RepformerArgs:
-    r"""Representation update parameters for :math:`\mathcal G^{l+1}=\Phi_l(\mathcal G^l)`."""
-
-    def __init__(
-        self,
-        rcut: float,
-        rcut_smth: float,
-        nsel: int,
-        nlayers: int = 3,
-        g1_dim: int = 128,
-        g2_dim: int = 16,
-        axis_neuron: int = 4,
-        direct_dist: bool = False,
-        update_g1_has_conv: bool = True,
-        update_g1_has_drrd: bool = True,
-        update_g1_has_grrg: bool = True,
-        update_g1_has_attn: bool = True,
-        update_g2_has_g1g1: bool = True,
-        update_g2_has_attn: bool = True,
-        update_h2: bool = False,
-        attn1_hidden: int = 64,
-        attn1_nhead: int = 4,
-        attn2_hidden: int = 16,
-        attn2_nhead: int = 4,
-        attn2_has_gate: bool = False,
-        activation_function: str = "tanh",
-        update_style: str = "res_avg",
-        update_residual: float = 0.001,
-        update_residual_init: str = "norm",
-        set_davg_zero: bool = True,
-        trainable_ln: bool = True,
-        use_sqrt_nnei: bool = True,
-        g1_out_conv: bool = True,
-        g1_out_mlp: bool = True,
-        ln_eps: float | None = 1e-5,
-    ) -> None:
-        r"""The constructor for the RepformerArgs class which defines the parameters of the repformer block in DPA2 descriptor.
-
-        Parameters
-        ----------
-        rcut : float
-            The cut-off radius.
-        rcut_smth : float
-            Where to start smoothing. For example the 1/r term is smoothed from rcut to rcut_smth.
-        nsel : int
-            Maximally possible number of selected neighbors.
-        nlayers : int, optional
-            Number of repformer layers.
-        g1_dim : int, optional
-            Dimension of the first graph convolution layer.
-        g2_dim : int, optional
-            Dimension of the second graph convolution layer.
-        axis_neuron : int, optional
-            Size of the submatrix of G (embedding matrix).
-        direct_dist : bool, optional
-            Whether to use direct distance information (1/r term) in the repformer block.
-        update_g1_has_conv : bool, optional
-            Whether to update the g1 rep with convolution term.
-        update_g1_has_drrd : bool, optional
-            Whether to update the g1 rep with the drrd term.
-        update_g1_has_grrg : bool, optional
-            Whether to update the g1 rep with the grrg term.
-        update_g1_has_attn : bool, optional
-            Whether to update the g1 rep with the localized self-attention.
-        update_g2_has_g1g1 : bool, optional
-            Whether to update the g2 rep with the g1xg1 term.
-        update_g2_has_attn : bool, optional
-            Whether to update the g2 rep with the gated self-attention.
-        update_h2 : bool, optional
-            Whether to update the h2 rep.
-        attn1_hidden : int, optional
-            The hidden dimension of localized self-attention to update the g1 rep.
-        attn1_nhead : int, optional
-            The number of heads in localized self-attention to update the g1 rep.
-        attn2_hidden : int, optional
-            The hidden dimension of gated self-attention to update the g2 rep.
-        attn2_nhead : int, optional
-            The number of heads in gated self-attention to update the g2 rep.
-        attn2_has_gate : bool, optional
-            Whether to use gate in the gated self-attention to update the g2 rep.
-        activation_function : str, optional
-            The activation function in the embedding net.
-        update_style : str, optional
-            Style to update a representation.
-            Supported options are:
-            -'res_avg': Updates a rep `u` with: u = 1/\\sqrt{n+1} (u + u_1 + u_2 + ... + u_n)
-            -'res_incr': Updates a rep `u` with: u = u + 1/\\sqrt{n} (u_1 + u_2 + ... + u_n)
-            -'res_residual': Updates a rep `u` with: u = u + (r1*u_1 + r2*u_2 + ... + r3*u_n)
-            where `r1`, `r2` ... `r3` are residual weights defined by `update_residual`
-            and `update_residual_init`.
-        update_residual : float, optional
-            When update using residual mode, the initial std of residual vector weights.
-        update_residual_init : str, optional
-            When update using residual mode, the initialization mode of residual vector weights.
-        set_davg_zero : bool, optional
-            Set the normalization average to zero.
-        trainable_ln : bool, optional
-            Whether to use trainable shift and scale weights in layer normalization.
-        use_sqrt_nnei : bool, optional
-            Whether to use the square root of the number of neighbors for symmetrization_op normalization instead of using the number of neighbors directly.
-        g1_out_conv : bool, optional
-            Whether to put the convolutional update of g1 separately outside the concatenated MLP update.
-        g1_out_mlp : bool, optional
-            Whether to put the self MLP update of g1 separately outside the concatenated MLP update.
-        ln_eps : float, optional
-            The epsilon value for layer normalization.
-        """
-        self.rcut = rcut
-        self.rcut_smth = rcut_smth
-        self.nsel = nsel
-        self.nlayers = nlayers
-        self.g1_dim = g1_dim
-        self.g2_dim = g2_dim
-        self.axis_neuron = axis_neuron
-        self.direct_dist = direct_dist
-        self.update_g1_has_conv = update_g1_has_conv
-        self.update_g1_has_drrd = update_g1_has_drrd
-        self.update_g1_has_grrg = update_g1_has_grrg
-        self.update_g1_has_attn = update_g1_has_attn
-        self.update_g2_has_g1g1 = update_g2_has_g1g1
-        self.update_g2_has_attn = update_g2_has_attn
-        self.update_h2 = update_h2
-        self.attn1_hidden = attn1_hidden
-        self.attn1_nhead = attn1_nhead
-        self.attn2_hidden = attn2_hidden
-        self.attn2_nhead = attn2_nhead
-        self.attn2_has_gate = attn2_has_gate
-        self.activation_function = activation_function
-        self.update_style = update_style
-        self.update_residual = update_residual
-        self.update_residual_init = update_residual_init
-        self.set_davg_zero = set_davg_zero
-        self.trainable_ln = trainable_ln
-        self.use_sqrt_nnei = use_sqrt_nnei
-        self.g1_out_conv = g1_out_conv
-        self.g1_out_mlp = g1_out_mlp
-        #  to keep consistent with default value in this backends
-        if ln_eps is None:
-            ln_eps = 1e-5
-        self.ln_eps = ln_eps
-
-    def __getitem__(self, key: str) -> Any:
-        if hasattr(self, key):
-            return getattr(self, key)
-        else:
-            raise KeyError(key)
-
-    def serialize(self) -> dict:
-        return {
-            "rcut": self.rcut,
-            "rcut_smth": self.rcut_smth,
-            "nsel": self.nsel,
-            "nlayers": self.nlayers,
-            "g1_dim": self.g1_dim,
-            "g2_dim": self.g2_dim,
-            "axis_neuron": self.axis_neuron,
-            "direct_dist": self.direct_dist,
-            "update_g1_has_conv": self.update_g1_has_conv,
-            "update_g1_has_drrd": self.update_g1_has_drrd,
-            "update_g1_has_grrg": self.update_g1_has_grrg,
-            "update_g1_has_attn": self.update_g1_has_attn,
-            "update_g2_has_g1g1": self.update_g2_has_g1g1,
-            "update_g2_has_attn": self.update_g2_has_attn,
-            "update_h2": self.update_h2,
-            "attn1_hidden": self.attn1_hidden,
-            "attn1_nhead": self.attn1_nhead,
-            "attn2_hidden": self.attn2_hidden,
-            "attn2_nhead": self.attn2_nhead,
-            "attn2_has_gate": self.attn2_has_gate,
-            "activation_function": self.activation_function,
-            "update_style": self.update_style,
-            "update_residual": self.update_residual,
-            "update_residual_init": self.update_residual_init,
-            "set_davg_zero": self.set_davg_zero,
-            "trainable_ln": self.trainable_ln,
-            "use_sqrt_nnei": self.use_sqrt_nnei,
-            "g1_out_conv": self.g1_out_conv,
-            "g1_out_mlp": self.g1_out_mlp,
-            "ln_eps": self.ln_eps,
-        }
-
-    @classmethod
-    def deserialize(cls, data: dict) -> "RepformerArgs":
-        return cls(**data)
-
-
-@BaseDescriptor.register("dpa2")
-class DescrptDPA2(BaseDescriptor):
-    r"""The DPA-2 descriptor[1]_.
-
-    The DPA-2 descriptor combines a repinit block and a repformer block to extract
-    atomic representations. The overall descriptor is computed as:
-
-    .. math::
-        \mathcal{D}^i = \mathrm{Repformer}(\mathrm{Linear}(\mathrm{Repinit}(\mathcal{R}^i, \mathcal{T}^i))),
-
-    where :math:`\mathcal{R}^i` is the environment matrix and :math:`\mathcal{T}^i` is the
-    type embedding.
-
-    The repinit block computes initial node and edge representations using attention-based
-    message passing. The repformer block further refines these representations through
-    multiple layers of graph convolution and attention mechanisms.
-
-    The final output dimension is:
-
-    .. math::
-        \dim(\mathcal{D}^i) = \text{g1\_dim} + \text{tebd\_dim} \quad (\text{if concat\_output\_tebd}).
+@dataclasses.dataclass
+class RepformerArgs(BlockArgs):
+    r"""Repformer node and pair message updates.
 
     Parameters
     ----------
-    repinit : Union[RepinitArgs, dict]
-        The arguments used to initialize the repinit block, see docstr in `RepinitArgs` for details information.
-    repformer : Union[RepformerArgs, dict]
-        The arguments used to initialize the repformer block, see docstr in `RepformerArgs` for details information.
-    concat_output_tebd : bool, optional
-        Whether to concat type embedding at the output of the descriptor.
-    precision : str, optional
-        The precision of the embedding net parameters.
-    smooth : bool, optional
-        Whether to use smoothness in processes such as attention weights calculation.
-    exclude_types : list[list[int]], optional
-        The excluded pairs of types which have no interaction with each other.
-        For example, `[[0, 1]]` means no interaction between type 0 and type 1.
-    env_protection : float, optional
-        Protection parameter to prevent division by zero errors during environment matrix calculations.
-        For example, when using paddings, there may be zero distances of neighbors, which may make division by zero error during environment matrix calculations without protection.
-    trainable : bool, optional
-        If the parameters are trainable.
-    seed : int, optional
-        (Unused yet) Random seed for parameter initialization.
-    add_tebd_to_repinit_out : bool, optional
-        Whether to add type embedding to the output representation from repinit before inputting it into repformer.
-    use_econf_tebd : bool, Optional
-        Whether to use electronic configuration type embedding.
-    use_tebd_bias : bool, Optional
-        Whether to use bias in the type embedding layer.
-    type_map : list[str], Optional
-        A list of strings. Give the name to each type of atoms.
+    rcut : float
+        Cutoff in Å.
+    rcut_smth : float
+        Start of polynomial smoothing in Å. The switch vanishes at ``rcut``.
+    nsel : int or list[int]
+        Neighbor capacity for normalization and bounded lists.
+    nlayers : int, optional
+        Number of Repformer layers. The last layer updates nodes only.
+    g1_dim : int, optional
+        Width of the invariant node features.
+    g2_dim : int, optional
+        Width of the invariant pair features.
+    axis_neuron : int, optional
+        Number of basis vectors for invariant contractions.
+    direct_dist : bool, optional
+        Initialize pair features with distance and displacement divided by
+        ``rcut``. Otherwise use the normalized environment matrix.
+    update_g1_has_conv : bool, optional
+        Convolve neighboring node features with pair features.
+    update_g1_has_drrd : bool, optional
+        Contract neighboring node features with pair vectors.
+    update_g1_has_grrg : bool, optional
+        Contract invariant pair features with pair vectors.
+    update_g1_has_attn : bool, optional
+        Include local attention over neighboring nodes.
+    update_g2_has_g1g1 : bool, optional
+        Project the elementwise product of the endpoint features.
+    update_g2_has_attn : bool, optional
+        Mix invariant pair features by attention.
+    update_h2 : bool, optional
+        Mix three-component directional features by attention.
+    attn1_hidden, attn1_nhead : int, optional
+        Per-head width and head count for node attention.
+    attn2_hidden, attn2_nhead : int, optional
+        Per-head width and head count for pair attention.
+    attn2_has_gate : bool, optional
+        Gate pair attention logits by the directional dot product.
+    activation_function : str, optional
+        Activation of the embedding and update layers.
+    update_style : str, optional
+        Message combination rule from :func:`.message_passing.combine_updates`.
+        Defaults to ``res_avg``.
+    update_residual : float, optional
+        Standard deviation for ``norm`` or initial value for ``const``.
+        Frozen projections start with zero residual weights.
+    update_residual_init : str, optional
+        Use ``norm`` (default) or ``const`` for residual weights.
+    set_davg_zero : bool, optional
+        Fix the normalization mean at zero.
+    trainable_ln : bool, optional
+        Train the scale and shift of layer normalization.
+    use_sqrt_nnei : bool, optional
+        Divide vector contractions by the square root of the neighbor
+        count instead of the count itself.
+    g1_out_conv : bool, optional
+        Add the convolution separately from the concatenated node update.
+    g1_out_mlp : bool, optional
+        Apply the self projection separately from the concatenated node update.
+    ln_eps : float, optional
+        Layer normalization epsilon. A null value selects 1e-5.
+    """
 
-    Returns
-    -------
-    descriptor:         torch.Tensor
-        the descriptor of shape nf x nloc x g1_dim.
-        invariant single-atom representation.
-    g2:                 torch.Tensor
-        invariant pair-atom representation.
-    h2:                 torch.Tensor
-        equivariant pair-atom representation.
-    rot_mat:            torch.Tensor
-        rotation matrix for equivariant fittings
-    sw:                 torch.Tensor
-        The switch function for decaying inverse distance.
+    rcut: float
+    rcut_smth: float
+    nsel: int | list[int]
+    nlayers: int = 3
+    g1_dim: int = 128
+    g2_dim: int = 16
+    axis_neuron: int = 4
+    direct_dist: bool = False
+    update_g1_has_conv: bool = True
+    update_g1_has_drrd: bool = True
+    update_g1_has_grrg: bool = True
+    update_g1_has_attn: bool = True
+    update_g2_has_g1g1: bool = True
+    update_g2_has_attn: bool = True
+    update_h2: bool = False
+    attn1_hidden: int = 64
+    attn1_nhead: int = 4
+    attn2_hidden: int = 16
+    attn2_nhead: int = 4
+    attn2_has_gate: bool = False
+    activation_function: str = "tanh"
+    update_style: str = "res_avg"
+    update_residual: float = 0.001
+    update_residual_init: str = "norm"
+    set_davg_zero: bool = True
+    trainable_ln: bool = True
+    use_sqrt_nnei: bool = True
+    g1_out_conv: bool = True
+    g1_out_mlp: bool = True
+    ln_eps: float | None = 1e-5
+
+    def __post_init__(self) -> None:
+        if self.ln_eps is None:
+            self.ln_eps = 1e-5
+
+    def block_options(self) -> dict:
+        """Translate the neighbor count to the block selection field."""
+        options = self.serialize()
+        options["sel"] = options.pop("nsel")
+        return options
+
+
+def _neighborhoods(
+    repinit: RepinitArgs, repformer: RepformerArgs
+) -> list[tuple[float, int]]:
+    """Order block neighborhoods by cutoff and verify the nested capacities."""
+
+    def capacity(value: int | list[int], name: str) -> int:
+        return neighbor_capacity([value] if isinstance(value, int) else value, name)
+
+    initial = capacity(repinit.nsel, "repinit.nsel")
+    update = capacity(repformer.nsel, "repformer.nsel")
+    if repinit.rcut <= repformer.rcut or initial <= update:
+        raise ValueError(
+            f"repinit.rcut ({repinit.rcut}) and repinit.nsel ({initial}) must "
+            f"exceed repformer.rcut ({repformer.rcut}) and repformer.nsel ({update})."
+        )
+    neighborhoods = [(repformer.rcut, update), (repinit.rcut, initial)]
+    if repinit.use_three_body:
+        width = capacity(repinit.three_body_sel, "repinit.three_body_sel")
+        neighborhoods.append((repinit.three_body_rcut, width))
+        neighborhoods.sort()
+        if any(a[1] > b[1] for a, b in itertools.pairwise(neighborhoods)):
+            raise ValueError(
+                "Neighbor capacity must increase monotonically with cutoff. "
+                f"Got repformer ({repformer.rcut}, {update}), "
+                f"repinit ({repinit.rcut}, {initial}) and "
+                f"repinit.three_body ({repinit.three_body_rcut}, {width})."
+            )
+    return neighborhoods
+
+
+@BaseDescriptor.register("dpa2")
+class DescrptDPA2(SelectableDescriptor):
+    """The DPA-2 descriptor [1]_.
+
+    RepInit builds node features from two-body embeddings and an optional
+    three-body term. Repformer updates node and pair features. The final node
+    width is ``g1_dim``, plus ``tebd_dim`` when ``concat_output_tebd`` is enabled.
+
+    Parameters
+    ----------
+    ntypes : int
+        Number of element types.
+    repinit : RepinitArgs or dict
+        Initial embeddings and neighbor selection.
+    repformer : RepformerArgs or dict
+        Message updates on a smaller neighborhood.
+    concat_output_tebd : bool, optional
+        Append each atom's type embedding to its node features.
+    precision : str, optional
+        Numeric precision for the embedding network.
+    smooth : bool, optional
+        Apply the cutoff switch to messages and attention weights.
+    exclude_types : list[list[int]], optional
+        Type pairs omitted from message passing.
+    env_protection : float, optional
+        Offset added to distance denominators in the environment matrix.
+    trainable : bool, optional
+        Train the projection weights.
+    seed : int or list[int], optional
+        Random seed for parameter initialization.
+    add_tebd_to_repinit_out : bool, optional
+        Add the projected type embedding to the RepInit output.
+    use_econf_tebd : bool, optional
+        Initialize type features from electronic configurations.
+    use_tebd_bias : bool, optional
+        Include a bias in the type embedding layer.
+    type_map : list[str], optional
+        Element names in type order.
 
     References
     ----------
@@ -474,11 +375,8 @@ class DescrptDPA2(BaseDescriptor):
     def __init__(
         self,
         ntypes: int,
-        # args for repinit
         repinit: RepinitArgs | dict,
-        # args for repformer
         repformer: RepformerArgs | dict,
-        # kwargs for descriptor
         concat_output_tebd: bool = True,
         precision: str = "float64",
         smooth: bool = True,
@@ -491,116 +389,36 @@ class DescrptDPA2(BaseDescriptor):
         use_tebd_bias: bool = False,
         type_map: list[str] | None = None,
     ) -> None:
-        def init_subclass_params(sub_data: dict | Any, sub_class: type) -> Any:
-            if isinstance(sub_data, dict):
-                return sub_class(**sub_data)
-            elif isinstance(sub_data, sub_class):
-                return sub_data
-            else:
-                raise ValueError(
-                    f"Input args must be a {sub_class.__name__} class or a dict!"
-                )
-
-        self.repinit_args = init_subclass_params(repinit, RepinitArgs)
-        self.repformer_args = init_subclass_params(repformer, RepformerArgs)
-
+        self.repinit_args = RepinitArgs.deserialize(repinit, name="repinit")
+        self.repformer_args = RepformerArgs.deserialize(repformer, name="repformer")
+        self.neighborhoods = _neighborhoods(self.repinit_args, self.repformer_args)
+        block_options = {
+            "ntypes": ntypes,
+            "exclude_types": exclude_types,
+            "env_protection": env_protection,
+            "precision": precision,
+            "smooth": smooth,
+            "trainable": trainable,
+        }
         self.repinit = self._repinit_cls(
-            self.repinit_args.rcut,
-            self.repinit_args.rcut_smth,
-            self.repinit_args.nsel,
-            ntypes,
+            **self.repinit_args.two_body_options(),
+            **block_options,
             attn_layer=0,
-            neuron=self.repinit_args.neuron,
-            axis_neuron=self.repinit_args.axis_neuron,
-            tebd_dim=self.repinit_args.tebd_dim,
-            tebd_input_mode=self.repinit_args.tebd_input_mode,
-            set_davg_zero=self.repinit_args.set_davg_zero,
-            exclude_types=exclude_types,
-            env_protection=env_protection,
-            activation_function=self.repinit_args.activation_function,
-            precision=precision,
-            resnet_dt=self.repinit_args.resnet_dt,
-            smooth=smooth,
-            type_one_side=self.repinit_args.type_one_side,
             seed=child_seed(seed, 0),
-            trainable=trainable,
         )
         self.use_three_body = self.repinit_args.use_three_body
+        self.repinit_three_body = None
         if self.use_three_body:
             self.repinit_three_body = self._repinit_three_body_cls(
-                self.repinit_args.three_body_rcut,
-                self.repinit_args.three_body_rcut_smth,
-                self.repinit_args.three_body_sel,
-                ntypes,
-                neuron=self.repinit_args.three_body_neuron,
-                tebd_dim=self.repinit_args.tebd_dim,
-                tebd_input_mode=self.repinit_args.tebd_input_mode,
-                set_davg_zero=self.repinit_args.set_davg_zero,
-                exclude_types=exclude_types,
-                env_protection=env_protection,
-                activation_function=self.repinit_args.activation_function,
-                precision=precision,
-                resnet_dt=self.repinit_args.resnet_dt,
-                smooth=smooth,
+                **self.repinit_args.three_body_options(),
+                **block_options,
                 seed=child_seed(seed, 5),
-                trainable=trainable,
             )
-        else:
-            self.repinit_three_body = None
         self.repformers = self._repformers_cls(
-            self.repformer_args.rcut,
-            self.repformer_args.rcut_smth,
-            self.repformer_args.nsel,
-            ntypes,
-            nlayers=self.repformer_args.nlayers,
-            g1_dim=self.repformer_args.g1_dim,
-            g2_dim=self.repformer_args.g2_dim,
-            axis_neuron=self.repformer_args.axis_neuron,
-            direct_dist=self.repformer_args.direct_dist,
-            update_g1_has_conv=self.repformer_args.update_g1_has_conv,
-            update_g1_has_drrd=self.repformer_args.update_g1_has_drrd,
-            update_g1_has_grrg=self.repformer_args.update_g1_has_grrg,
-            update_g1_has_attn=self.repformer_args.update_g1_has_attn,
-            update_g2_has_g1g1=self.repformer_args.update_g2_has_g1g1,
-            update_g2_has_attn=self.repformer_args.update_g2_has_attn,
-            update_h2=self.repformer_args.update_h2,
-            attn1_hidden=self.repformer_args.attn1_hidden,
-            attn1_nhead=self.repformer_args.attn1_nhead,
-            attn2_hidden=self.repformer_args.attn2_hidden,
-            attn2_nhead=self.repformer_args.attn2_nhead,
-            attn2_has_gate=self.repformer_args.attn2_has_gate,
-            activation_function=self.repformer_args.activation_function,
-            update_style=self.repformer_args.update_style,
-            update_residual=self.repformer_args.update_residual,
-            update_residual_init=self.repformer_args.update_residual_init,
-            set_davg_zero=self.repformer_args.set_davg_zero,
-            smooth=smooth,
-            exclude_types=exclude_types,
-            env_protection=env_protection,
-            precision=precision,
-            trainable_ln=self.repformer_args.trainable_ln,
-            use_sqrt_nnei=self.repformer_args.use_sqrt_nnei,
-            g1_out_conv=self.repformer_args.g1_out_conv,
-            g1_out_mlp=self.repformer_args.g1_out_mlp,
-            ln_eps=self.repformer_args.ln_eps,
+            **self.repformer_args.block_options(),
+            **block_options,
             seed=child_seed(seed, 1),
-            trainable=trainable,
         )
-        self.rcsl_list = [
-            (self.repformers.get_rcut(), self.repformers.get_nsel()),
-            (self.repinit.get_rcut(), self.repinit.get_nsel()),
-        ]
-        if self.use_three_body:
-            self.rcsl_list.append(
-                (self.repinit_three_body.get_rcut(), self.repinit_three_body.get_nsel())
-            )
-        self.rcsl_list.sort()
-        for ii in range(1, len(self.rcsl_list)):
-            assert self.rcsl_list[ii - 1][1] <= self.rcsl_list[ii][1], (
-                "rcut and sel are not in the same order"
-            )
-        self.rcut_list = [ii[0] for ii in self.rcsl_list]
-        self.nsel_list = [ii[1] for ii in self.rcsl_list]
         self.use_econf_tebd = use_econf_tebd
         self.use_tebd_bias = use_tebd_bias
         self.type_map = type_map
@@ -619,18 +437,14 @@ class DescrptDPA2(BaseDescriptor):
         self.concat_output_tebd = concat_output_tebd
         self.precision = precision
         self.smooth = smooth
-        self.exclude_types = exclude_types
         self.env_protection = env_protection
-        self.rcut_smth = self.repinit.get_rcut_smth()
         self.trainable = trainable
         self.add_tebd_to_repinit_out = add_tebd_to_repinit_out
         self.compress = False
         self.geo_compress = False
-        self._graph_lower_disabled = False
 
         self.repinit_out_dim = self.repinit.dim_out
-        if self.repinit_args.use_three_body:
-            assert self.repinit_three_body is not None
+        if self.repinit_three_body is not None:
             self.repinit_out_dim += self.repinit_three_body.dim_out
 
         if self.repinit_out_dim == self.repformers.dim_in:
@@ -654,41 +468,34 @@ class DescrptDPA2(BaseDescriptor):
                 seed=child_seed(seed, 4),
                 trainable=trainable,
             )
-        assert self.repinit.rcut > self.repformers.rcut
-        assert self.repinit.sel[0] > self.repformers.sel[0]
-
         self.tebd_dim = self.repinit_args.tebd_dim
-        self.rcut = self.repinit.get_rcut()
         self.ntypes = ntypes
-        self.sel = self.repinit.sel
-        self.precision = precision
 
     def get_rcut(self) -> float:
-        """Returns the cut-off radius."""
-        return self.rcut
+        """Return the largest cutoff required by any active block, in Å."""
+        return self.neighborhoods[-1][0]
 
     def get_rcut_smth(self) -> float:
-        """Returns the radius where the neighbor information starts to smoothly decay to 0."""
-        return self.rcut_smth
-
-    def get_nsel(self) -> int:
-        """Returns the number of selected atoms in the cut-off radius."""
-        return sum(self.sel)
+        """Return the two-body RepInit smoothing radius in Å."""
+        return self.repinit.get_rcut_smth()
 
     def get_sel(self) -> list[int]:
-        """Returns the number of selected atoms for each type."""
-        return self.sel
+        """Return the widest mixed row, retaining the two-body layout on ties."""
+        three_body = self.repinit_three_body
+        if three_body is not None and three_body.get_nsel() > self.repinit.get_nsel():
+            return three_body.get_sel()
+        return self.repinit.get_sel()
 
     def get_ntypes(self) -> int:
-        """Returns the number of element types."""
+        """Return the number of element types."""
         return self.ntypes
 
-    def get_type_map(self) -> list[str]:
-        """Get the name to each type of atoms."""
+    def get_type_map(self) -> list[str] | None:
+        """Return the element names in type order, when available."""
         return self.type_map
 
     def get_dim_out(self) -> int:
-        """Returns the output dimension of this descriptor."""
+        """Return the width of the node features."""
         ret = self.repformers.dim_out
         if self.concat_output_tebd:
             ret += self.tebd_dim
@@ -699,22 +506,12 @@ class DescrptDPA2(BaseDescriptor):
         return self.repformers.dim_emb
 
     def mixed_types(self) -> bool:
-        """If true, the descriptor
-        1. assumes total number of atoms aligned across frames;
-        2. requires a neighbor list that does not distinguish different atomic types.
-
-        If false, the descriptor
-        1. assumes total number of atoms of each atom type aligned across frames;
-        2. requires a neighbor list that distinguishes different atomic types.
-
-        """
+        """Use one neighbor list for all species."""
         return True
 
     def has_message_passing(self) -> bool:
         """Returns whether the descriptor has message passing."""
-        return any(
-            [self.repinit.has_message_passing(), self.repformers.has_message_passing()]
-        )
+        return self.repformers.has_message_passing()
 
     def has_message_passing_across_ranks(self) -> bool:
         """Return whether Repformer must refresh halo features between layers."""
@@ -725,25 +522,8 @@ class DescrptDPA2(BaseDescriptor):
         return True
 
     def get_env_protection(self) -> float:
-        """Returns the protection of building environment matrix."""
+        """Return the distance offset in the environment matrix."""
         return self.env_protection
-
-    @property
-    def uses_neighbor_slots(self) -> bool:
-        """Whether each block consumes a distance-ranked neighborhood."""
-        return not self.uses_graph_lower()
-
-    def supports_ranked_graph(self) -> bool:
-        """Evaluate the same descriptor with explicit neighbor ranks."""
-        return True
-
-    def supports_graph_vacuum(self) -> bool:
-        """Ranked neighborhoods retain the normalized rows of vacant slots."""
-        return self.uses_neighbor_slots
-
-    def uses_graph_lower(self) -> bool:
-        """Return whether the model uses the full neighborhood by default."""
-        return not self._graph_lower_disabled and self.supports_graph_lower()
 
     def supports_graph_lower(self) -> bool:
         """Check the graph implementation for both descriptor blocks.
@@ -757,92 +537,36 @@ class DescrptDPA2(BaseDescriptor):
             return False
         return self.repinit.tebd_input_mode in ("concat", "strip")
 
-    def graph_type_embedding_table(self) -> Array:
-        """Full type-embedding table consumed by the graph-route forward.
-
-        Returns
-        -------
-        Array
-            The ``(ntypes + 1, tebd_dim)`` table from ``type_embedding``.
-        """
-        return self.type_embedding()
-
-    def uses_compact_edge_pairs(self) -> bool:
-        """Return whether any Repformer layer consumes pairs of edges."""
-        return self.repformers.uses_edge_pairs()
-
-    def disable_graph_lower(self) -> None:
-        """Select finite neighbor slots for each block of the descriptor."""
-        self._graph_lower_disabled = True
-
-    def share_params(
-        self, base_class: Any, shared_level: int, resume: bool = False
-    ) -> NoReturn:
-        """
-        Share the parameters of self to the base_class with shared_level during multitask training.
-        If not start from checkpoint (resume is False),
-        some separated parameters (e.g. mean and stddev) will be re-calculated across different classes.
-        """
-        raise NotImplementedError
-
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any = None
     ) -> None:
-        """Change the type related params to new ones, according to `type_map` and the original one in the model.
-        If there are new types in `type_map`, statistics will be updated accordingly to `model_with_new_type_stat` for these new types.
-        """
-        assert self.type_map is not None, (
-            "'type_map' must be defined when performing type changing!"
-        )
-        remap_index, has_new_type = get_index_between_two_maps(self.type_map, type_map)
+        """Remap type embeddings, exclusions and statistics to the target order."""
+        self.validate_type_map(type_map, model_with_new_type_stat)
+        remap_index = type_indices(self.type_map, type_map)
+        self.type_embedding.change_type_map(type_map)
         self.type_map = type_map
-        self.type_embedding.change_type_map(type_map=type_map)
-        self.exclude_types = map_pair_exclude_types(self.exclude_types, remap_index)
+        pairs = map_pair_exclude_types(self.exclude_types, remap_index)
         self.ntypes = len(type_map)
-        repinit = self.repinit
-        repformers = self.repformers
-        repinit_three_body = self.repinit_three_body
-        if has_new_type:
-            # the avg and std of new types need to be updated
-            extend_descrpt_stat(
-                repinit,
-                type_map,
-                des_with_stat=model_with_new_type_stat.repinit
-                if model_with_new_type_stat is not None
-                else None,
-            )
-            extend_descrpt_stat(
-                repformers,
-                type_map,
-                des_with_stat=model_with_new_type_stat.repformers
-                if model_with_new_type_stat is not None
-                else None,
-            )
-            if self.use_three_body:
-                extend_descrpt_stat(
-                    repinit_three_body,
-                    type_map,
-                    des_with_stat=model_with_new_type_stat.repinit_three_body
-                    if model_with_new_type_stat is not None
-                    else None,
-                )
-        repinit.ntypes = self.ntypes
-        repformers.ntypes = self.ntypes
-        repinit.reinit_exclude(self.exclude_types)
-        repformers.reinit_exclude(self.exclude_types)
-        repinit["davg"] = remap_type_rows(repinit["davg"], remap_index)
-        repinit["dstd"] = remap_type_rows(repinit["dstd"], remap_index)
-        repformers["davg"] = remap_type_rows(repformers["davg"], remap_index)
-        repformers["dstd"] = remap_type_rows(repformers["dstd"], remap_index)
-        if self.use_three_body:
-            repinit_three_body.ntypes = self.ntypes
-            repinit_three_body.reinit_exclude(self.exclude_types)
-            repinit_three_body["davg"] = remap_type_rows(
-                repinit_three_body["davg"], remap_index
-            )
-            repinit_three_body["dstd"] = remap_type_rows(
-                repinit_three_body["dstd"], remap_index
-            )
+        blocks = self._environment_blocks()
+        sources = (
+            model_with_new_type_stat._environment_blocks()
+            if model_with_new_type_stat is not None
+            else (None,) * len(blocks)
+        )
+        for block, source in zip(blocks, sources, strict=True):
+            block.remap_types(remap_index, pairs, source)
+        refresh_type_table(self, self.repinit)
+
+    @property
+    def exclude_types(self) -> list[tuple[int, int]]:
+        """Read the ordered exclusions from the active environment mask."""
+        return self.repinit.exclude_types
+
+    def _environment_blocks(self) -> tuple[DescriptorBlock, ...]:
+        """List blocks in the order of the descriptor statistics."""
+        if self.repinit_three_body is not None:
+            return self.repinit, self.repformers, self.repinit_three_body
+        return self.repinit, self.repformers
 
     @property
     def dim_out(self) -> int:
@@ -850,7 +574,7 @@ class DescrptDPA2(BaseDescriptor):
 
     @property
     def dim_emb(self) -> int:
-        """Returns the embedding dimension g2."""
+        """Return the number of rotation basis vectors."""
         return self.get_dim_emb()
 
     def compute_input_stats(
@@ -858,74 +582,29 @@ class DescrptDPA2(BaseDescriptor):
         merged: Callable[[], list[dict]] | list[dict],
         path: DPPath | None = None,
     ) -> None:
-        """
-        Compute the input statistics (e.g. mean and stddev) for the descriptors from packed data.
-
-        Parameters
-        ----------
-        merged : Union[Callable[[], list[dict]], list[dict]]
-            - list[dict]: A list of data samples from various data systems.
-                Each element, `merged[i]`, is a data dictionary containing `keys`: `torch.Tensor`
-                originating from the `i`-th data system.
-            - Callable[[], list[dict]]: A lazy function that returns data samples in the above format
-                only when needed. Since the sampling process can be slow and memory-intensive,
-                the lazy function helps by only sampling once.
-        path : Optional[DPPath]
-            The path to the stat file.
-
-        """
-        descrpt_list = [self.repinit, self.repformers]
-        if self.use_three_body:
-            descrpt_list.append(self.repinit_three_body)
-        for ii, descrpt in enumerate(descrpt_list):
-            descrpt.compute_input_stats(merged, path)
+        """Fit the environment statistics of each active block."""
+        for block in self._environment_blocks():
+            block.compute_input_stats(merged, path)
 
     def set_stat_mean_and_stddev(
         self,
         mean: list[Array],
         stddev: list[Array],
     ) -> None:
-        """Update mean and stddev for descriptor."""
-        descrpt_list = [self.repinit, self.repformers]
-        if self.use_three_body:
-            descrpt_list.append(self.repinit_three_body)
-        for ii, descrpt in enumerate(descrpt_list):
-            descrpt.set_stat_mean_and_stddev(mean[ii], stddev[ii])
+        """Assign the normalization arrays in block order."""
+        for block, avg, std in zip(
+            self._environment_blocks(), mean, stddev, strict=True
+        ):
+            block.set_stat_mean_and_stddev(avg, std)
 
-    def get_stat_mean_and_stddev(
-        self,
-    ) -> tuple[list[Array], list[Array]]:
-        """Get mean and stddev for descriptor."""
-        mean_list = [self.repinit.mean, self.repformers.mean]
-        stddev_list = [
-            self.repinit.stddev,
-            self.repformers.stddev,
-        ]
-        if self.use_three_body:
-            mean_list.append(self.repinit_three_body.mean)
-            stddev_list.append(self.repinit_three_body.stddev)
-        return mean_list, stddev_list
-
-    def _repinit_forward(
-        self,
-        nlist: Array,
-        coord_ext: Array,
-        atype_ext: Array,
-        g1_ext: Array,
-        mapping: Array | None,
-        type_embedding: Array,
-    ) -> Array:
-        """Compute the two-body contribution to the initial node features."""
-        g1, _, _, _, _ = self.repinit(
-            nlist,
-            coord_ext,
-            atype_ext,
-            g1_ext,
-            mapping,
-            type_embedding=type_embedding,
-            compression=attention_tables(self),
-        )
-        return g1
+    def get_stat_mean_and_stddev(self) -> tuple[list[Array], list[Array]]:
+        """Return the normalization arrays in block order."""
+        means, stddevs = [], []
+        for block in self._environment_blocks():
+            mean, stddev = block.get_stat_mean_and_stddev()
+            means.append(mean)
+            stddevs.append(stddev)
+        return means, stddevs
 
     def _project_repinit(self, g1: Array, type_embedding: Array) -> Array:
         """Project the concatenated RepInit features to the Repformer width."""
@@ -955,11 +634,12 @@ class DescrptDPA2(BaseDescriptor):
         atype_ext
             Extended atom types with shape (nf, nall).
         nlist
-            Neighbor indices with shape (nf, nloc, repinit_nsel).
+            Distance-ordered neighbor indices with shape (nf, nloc, nsel),
+            where ``nsel`` is the largest active block capacity.
         mapping
             Local owner indices of the extended atoms with shape (nf, nall).
         comm_dict
-            Inter-rank exchange plan for Repformer. Omit for local evaluation.
+            Reserved for the graph entry point. Use ``call_graph`` for halo exchange.
 
         Returns
         -------
@@ -976,38 +656,24 @@ class DescrptDPA2(BaseDescriptor):
         """
         del fparam, charge_spin
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
-        nframes, nloc, _ = nlist.shape
-        nall = xp.reshape(coord_ext, (nframes, -1)).shape[1] // 3
-        nlist_dict = build_multiple_neighbor_list(
-            coord_ext,
-            nlist,
-            self.rcut_list,
-            self.nsel_list,
-        )
+        nloc = nlist.shape[1]
+        nlist_dict = build_multiple_neighbor_list(coord_ext, nlist, self.neighborhoods)
         type_embedding = self.type_embedding()
-        g1_ext = xp.reshape(
-            take_type_embedding(type_embedding, xp.reshape(atype_ext, (-1,))),
-            (nframes, nall, self.tebd_dim),
-        )
+        g1_ext = take_type_embedding(type_embedding, atype_ext)
         g1_inp = xp_take_first_n(g1_ext, 1, nloc)
-        g1 = self._repinit_forward(
-            nlist_dict[
-                get_multiple_nlist_key(self.repinit.get_rcut(), self.repinit.get_nsel())
-            ],
+        g1, _, _, _, _ = self.repinit(
+            nlist_dict[self.repinit.get_rcut(), self.repinit.get_nsel()],
             coord_ext,
             atype_ext,
             g1_ext,
             mapping,
-            type_embedding,
+            type_embedding=type_embedding,
+            compression=attention_tables(self),
         )
         if self.repinit_three_body is not None:
-            g1_three_body, _, _, _, _ = self.repinit_three_body(
-                nlist_dict[
-                    get_multiple_nlist_key(
-                        self.repinit_three_body.get_rcut(),
-                        self.repinit_three_body.get_nsel(),
-                    )
-                ],
+            three_body = self.repinit_three_body
+            g1_three_body, _, _, _, _ = three_body(
+                nlist_dict[three_body.get_rcut(), three_body.get_nsel()],
                 coord_ext,
                 atype_ext,
                 g1_ext,
@@ -1018,11 +684,7 @@ class DescrptDPA2(BaseDescriptor):
         g1 = self._project_repinit(g1, g1_inp)
         # Repformer extends node features to periodic images before each layer.
         g1, g2, h2, rot_mat, sw = self.repformers(
-            nlist_dict[
-                get_multiple_nlist_key(
-                    self.repformers.get_rcut(), self.repformers.get_nsel()
-                )
-            ],
+            nlist_dict[self.repformers.get_rcut(), self.repformers.get_nsel()],
             coord_ext,
             atype_ext,
             g1,
@@ -1071,12 +733,8 @@ class DescrptDPA2(BaseDescriptor):
             matrix with shape (N, dim_emb, 3).
         """
         xp = array_api_compat.array_namespace(graph.edge_vec, atype)
-        dev = array_api_compat.device(graph.edge_vec)
-        # Edge displacements are nested in the graph, outside cast_precision.
-        in_dtype = graph.edge_vec.dtype
-        prec = get_xp_precision(xp, self.precision)
-        if in_dtype != prec:
-            graph = dataclasses.replace(graph, edge_vec=xp.astype(graph.edge_vec, prec))
+        edge_dtype = graph.edge_vec.dtype
+        graph = self._cast_graph_edges(graph, xp)
         slots = None
         if graph.selection is None:
             dist = safe_for_vector_norm(graph.edge_vec, axis=-1)
@@ -1115,9 +773,7 @@ class DescrptDPA2(BaseDescriptor):
         tebd_table = (
             type_embedding if type_embedding is not None else self.type_embedding()
         )
-        # The table remains on the gradient tape during the type lookup.
-        atype_local = xp.asarray(atype, device=dev)
-        g1_inp = take_type_embedding(tebd_table, atype_local)
+        g1_inp = take_type_embedding(tebd_table, atype)
         repinit_graph, repinit_width, repinit_slots = _block_graph(self.repinit)
         g1, _ = self.repinit(
             repinit_graph,
@@ -1148,30 +804,10 @@ class DescrptDPA2(BaseDescriptor):
         )
         if self.concat_output_tebd:
             g1 = xp.concat([g1, g1_inp], axis=-1)
-        if slots is not None:
-            return GraphFeatures.for_fitting(g1, rot_mat)
-        if in_dtype != prec:
-            g1 = xp.astype(g1, in_dtype)
-            rot_mat = xp.astype(rot_mat, in_dtype)
-        return GraphFeatures(g1, rot_mat)
-
-    @staticmethod
-    def _repinit_variables(block: DescrptBlockSeAtten | DescrptBlockSeTTebd) -> dict:
-        """Record the input statistics and networks common to both RepInit blocks."""
-        variables = {
-            "embeddings": block.embeddings.serialize(),
-            "env_mat": EnvMat(block.rcut, block.rcut_smth).serialize(),
-            "@variables": {
-                "davg": to_numpy_array(block["davg"]),
-                "dstd": to_numpy_array(block["dstd"]),
-            },
-        }
-        if block.tebd_input_mode == "strip":
-            variables["embeddings_strip"] = block.embeddings_strip.serialize()
-        return variables
+        return self._graph_features(graph, g1, rot_mat, edge_dtype)
 
     def serialize(self) -> dict:
-        repformers = self.repformers
+        """Record the descriptor and each block's nested environment state."""
         data = {
             "@class": "Descriptor",
             "type": "dpa2",
@@ -1194,25 +830,27 @@ class DescrptDPA2(BaseDescriptor):
         }
         if self.add_tebd_to_repinit_out:
             data["tebd_transform"] = self.tebd_transform.serialize()
-        repinit_variable = self._repinit_variables(self.repinit)
+        # The nested environment record stores the radii. Protection belongs
+        # to the descriptor, while standalone blocks store it in the matrix.
+        for name, block in (
+            ("repinit_variable", self.repinit),
+            ("repinit_three_body_variable", self.repinit_three_body),
+        ):
+            if block is not None:
+                data[name] = {
+                    **block.embedding_variables(),
+                    "env_mat": EnvMat(block.rcut, block.rcut_smth).serialize(),
+                }
+        repinit_variable = data["repinit_variable"]
         if self._graph_lower_disabled:
             repinit_variable["@variables"]["graph_lower_disabled"] = True
         if self.compress:
             repinit_variable["compress"] = serialize_attention_tables(self)
-        data["repinit_variable"] = repinit_variable
+        repformers = self.repformers
         data["repformers_variable"] = {
-            "g2_embd": repformers.g2_embd.serialize(),
-            "repformer_layers": [layer.serialize() for layer in repformers.layers],
+            **repformers._serialize_variables(),
             "env_mat": EnvMat(repformers.rcut, repformers.rcut_smth).serialize(),
-            "@variables": {
-                "davg": to_numpy_array(repformers["davg"]),
-                "dstd": to_numpy_array(repformers["dstd"]),
-            },
         }
-        if self.repinit_three_body is not None:
-            data["repinit_three_body_variable"] = self._repinit_variables(
-                self.repinit_three_body
-            )
         return data
 
     @classmethod
@@ -1231,8 +869,8 @@ class DescrptDPA2(BaseDescriptor):
         repformer = data.pop("repformer_args").copy()
         if version < 3:
             repformer.update(use_sqrt_nnei=False, g1_out_conv=False, g1_out_mlp=False)
-        data["repinit"] = RepinitArgs(**data.pop("repinit_args"))
-        data["repformer"] = RepformerArgs(**repformer)
+        data["repinit"] = data.pop("repinit_args")
+        data["repformer"] = repformer
         data.setdefault("use_tebd_bias", True)
         compress = repinit_variable.get("compress")
         obj = cls(**data)

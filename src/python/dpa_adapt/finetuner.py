@@ -1,47 +1,46 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Adapt a DPA descriptor with a scikit-learn regressor or a DeePMD fitting head."""
 
-import logging
+from __future__ import (
+    annotations,
+)
+
 import os
+from functools import (
+    partial,
+)
 from pathlib import (
     Path,
 )
 from typing import (
-    ClassVar,
+    TYPE_CHECKING,
+    Self,
 )
-
-import dpdata
-import numpy as np
 
 from dpa_adapt._validation import (
+    STRATEGIES,
     validate_fparam_dim,
     validate_pooling,
-    validate_predictor_path,
-)
-from dpa_adapt.conditions import (
-    ConditionManager,
 )
 from dpa_adapt.data.loader import (
     load_data,
-    load_labels,
 )
 from dpa_adapt.descriptors import (
     DescriptorExtractor,
-    frame_parameters,
 )
 from dpa_adapt.evaluation import (
     DotDict,
-    evaluate_checkpoint,
-    evaluate_regressor,
-    expand_systems,
-    r2_score,
-    training_checkpoint,
+    NeuralTask,
 )
 from dpa_adapt.predictor import (
-    build_regressor,
+    FittedRegressor,
 )
 
-_LOG = logging.getLogger("dpa_adapt")
+if TYPE_CHECKING:
+    import numpy as np
+    from sklearn.pipeline import (
+        Pipeline,
+    )
 
 
 class DPAFineTuner:
@@ -76,8 +75,8 @@ class DPAFineTuner:
     task_dim : int
         Output dimensionality of the property fitting net.
     intensive : bool
-        If True (default), the property is intensive and frame-averaged;
-        if False it is extensive (summed).
+        Average atomic contributions within each frame for an intensive
+        property or sum them for an extensive property.
     init_branch : str or None
         Override ``model_branch`` for single-task adaptation.
     learning_rate, stop_lr : float
@@ -90,22 +89,21 @@ class DPAFineTuner:
     warmup_steps : int
         Linear LR warmup steps (deepmd-kit native).  0 = disabled.
     max_steps : int
-        Total training steps (LP / FT / MFT).
+        Total neural training steps.
     batch_size : str or int
         DeePMD-kit batch-size spec (e.g. ``"auto:512"`` or 128).
     loss_function : str
-        ``"mse"`` or ``"smooth_mae"`` (training paradigms).
+        ``"mse"`` or ``"smooth_mae"`` for ``frozen_head`` and ``finetune``.
     fitting_net_params : dict or None
-        Extra kwargs merged into the fitting-net config (e.g.
-        ``{"neuron": [128, 128]}``).  Applies to ``frozen_head``,
-        ``finetune``, and ``mft`` strategies.
+        Overrides for the neural property head in single-task training or
+        the auxiliary energy head in joint training. A downstream energy
+        task reuses the auxiliary head configuration.
     fparam_dim : int
         Dimension of per-frame context features (e.g. temperature,
         humidity).  When > 0, ``set.*/fparam.npy`` of shape
         ``(n_frames, fparam_dim)`` is read automatically for all
-        strategies.  For ``frozen_sklearn``, fparam columns are
-        standardized and concatenated to the descriptor via
-        ``ConditionManager``. For an MFT energy task, a positive value must
+        strategies. The scikit-learn pipeline scales raw conditions in file
+        order with the pooled descriptors. For an MFT energy task, a positive value must
         match the pretrained energy head's ``numb_fparam``. Default 0.
     output_dir : str
         Directory for training inputs, checkpoints and logs.
@@ -117,22 +115,19 @@ class DPAFineTuner:
     aux_prob : float
         (MFT only) Sampling weight of the auxiliary task.
     type_map : list[str] or None
-        Element symbols. Joint training requires a map that covers both datasets.
-        Auto-detected from the checkpoint if not provided.
+        Neural training defaults to the selected source task's element order.
+        Joint training requires an order covering both datasets. Fixed features
+        use the data's element names, falling back to this order for unnamed
+        types. The checkpoint must cover all supplied elements.
     downstream_task_type : str
         (MFT only) Task type of the downstream head (``"property"`` etc.).
     aux_batch_size : str or int or None
-        (MFT only) Batch-size spec for the auxiliary head.
+        Auxiliary batch size. Defaults to ``auto:128`` for a property task or
+        ``batch_size`` for an energy task.
     downstream_batch_size : str or int or None
-        (MFT only) Batch-size spec for the downstream head.
+        Downstream batch size. Defaults to ``auto:512`` for a property task or
+        ``batch_size`` for an energy task.
     """
-
-    _VALID_STRATEGIES: ClassVar[set[str]] = {
-        "frozen_sklearn",
-        "frozen_head",
-        "finetune",
-        "mft",
-    }
 
     def __init__(
         self,
@@ -166,11 +161,8 @@ class DPAFineTuner:
         downstream_batch_size: str | int | None = None,
     ) -> None:
         validate_pooling(pooling)
-        if strategy not in self._VALID_STRATEGIES:
-            raise ValueError(
-                f"strategy must be one of {sorted(self._VALID_STRATEGIES)}; "
-                f"got {strategy!r}"
-            )
+        if strategy not in STRATEGIES:
+            raise ValueError(f"strategy must be one of {STRATEGIES}, got {strategy!r}")
         validate_fparam_dim(fparam_dim)
 
         self.strategy = strategy
@@ -182,56 +174,76 @@ class DPAFineTuner:
         self.fparam_dim = fparam_dim
         self.type_map = type_map
         self.output_dir = output_dir
-        self._fitted = False
-        self._target_key: str | list[str] | None = None
-        self._task_dim = 1
-        self.predictor = None
-        self._extractor: DescriptorExtractor | None = None
-        self._condition_manager: ConditionManager | None = None
-        self._mft = None
+        self._result: FittedRegressor | None = None
+        self._trained_task: NeuralTask | None = None
         if strategy == "frozen_sklearn":
             return
 
-        options = {
-            "pretrained": self.pretrained,
+        settings = {
             "property_name": property_name,
             "task_dim": task_dim,
             "intensive": intensive,
             "fitting_net_params": fitting_net_params,
             "learning_rate": learning_rate,
             "stop_lr": stop_lr,
+            "decay_steps": decay_steps,
             "warmup_steps": warmup_steps,
             "max_steps": max_steps,
             "batch_size": batch_size,
-            "fparam_dim": fparam_dim,
-            "seed": seed,
-            "output_dir": output_dir,
             "save_freq": save_freq,
             "disp_freq": disp_freq,
         }
-        if decay_steps is not None:
-            options["decay_steps"] = decay_steps
         if strategy == "mft":
             from dpa_adapt.mft import (
                 MFTFineTuner,
             )
 
-            self._mft = MFTFineTuner(
-                **options,
+            self._joint = partial(
+                MFTFineTuner,
+                **settings,
                 aux_branch=aux_branch,
                 aux_prob=aux_prob,
-                type_map=type_map,
                 downstream_task_type=downstream_task_type,
                 aux_batch_size=aux_batch_size,
                 downstream_batch_size=downstream_batch_size,
             )
         else:
-            self._training = {
-                **options,
-                "freeze_backbone": strategy == "frozen_head",
-                "init_branch": init_branch if init_branch is not None else model_branch,
-                "loss_function": loss_function,
-            }
+            from dpa_adapt.trainer import (
+                DPATrainer,
+            )
+
+            self._single = partial(
+                DPATrainer,
+                **settings,
+                freeze_backbone=strategy == "frozen_head",
+                init_branch=model_branch if init_branch is None else init_branch,
+                loss_function=loss_function,
+            )
+
+    @property
+    def predictor(self) -> Pipeline | None:
+        """Return the fitted scikit-learn pipeline, if available."""
+        return self._result.predictor if self._result is not None else None
+
+    def close(self) -> None:
+        """Release the descriptor session without discarding the fitted estimator."""
+        if self._result is not None:
+            self._result.extractor.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        self.close()
+
+    def _training_inputs(self, elements: list[str] | None) -> dict:
+        return {
+            "pretrained": self.pretrained,
+            "type_map": elements,
+            "seed": self.seed,
+            "fparam_dim": self.fparam_dim,
+            "output_dir": self.output_dir,
+        }
 
     def fit(
         self,
@@ -247,248 +259,158 @@ class DPAFineTuner:
 
         *frozen_sklearn* (default): extract descriptors, fit sklearn head.
         *frozen_head* / *finetune*: run ``dp train``.
-        *mft*: multi-task fine-tuning (property head + force-field head).
+        *mft*: jointly train a downstream task and an auxiliary energy head.
 
         Parameters
         ----------
         train_data : str | list[str]
             Path(s) to deepmd/npy system directories.
         valid_data : str | list[str], optional
-            Validation system directories.  Required for training paradigms;
-            ignored by ``frozen_sklearn``.
+            Required for ``frozen_head`` and ``finetune``, optional for joint
+            training, and ignored by ``frozen_sklearn``.
         type_map : list[str], optional
             Element symbols.  Auto-inferred from the checkpoint and data
             ``type_map.raw`` when not provided.
         target_key : str or list[str], optional
             (frozen_sklearn) Label key, e.g. ``"energy"``.
         labels : np.ndarray, optional
-            (frozen_sklearn) Pre-computed labels.
+            Unnamed regressor labels. Supply these or ``target_key``. For unnamed
+            labels, ``evaluate()`` reads the default ``property`` label.
         fmt : str, optional
             dpdata input format for the scikit-learn strategy.
         aux_data : str | list[str], optional
             (mft only) Auxiliary training system directories.  Required when
-            ``strategy='mft'``; must be absent otherwise.
+            ``strategy='mft'`` and must be absent otherwise.
+
+        Returns
+        -------
+        str or None
+            The numbered checkpoint path for single-task neural training, the
+            output directory for joint training or None for a fitted regressor.
         """
-        if type_map is not None:
-            self.type_map = type_map
-        if self._mft is not None:
+        elements = self.type_map if type_map is None else type_map
+        if self.strategy == "mft":
             if aux_data is None:
                 raise ValueError(
                     "strategy='mft' requires aux_data for the energy task."
                 )
-            self._mft.type_map = self.type_map
-            self._mft.fit(train_data, aux_data, valid_data=valid_data)
-            self.type_map = self._mft.type_map
-            self._fitted = True
-            return self.output_dir
+            joint = self._joint(**self._training_inputs(elements))
+            joint.fit(train_data, aux_data, valid_data=valid_data)
+            self._trained_task = joint.downstream_task()
+            self.type_map = joint.type_map
+            return joint.output_dir
         if aux_data is not None:
             raise ValueError(
                 f"aux_data requires strategy='mft', got {self.strategy!r}."
             )
         if self.strategy == "frozen_sklearn":
-            self._fit_sklearn(train_data, target_key, labels, fmt)
+            result = FittedRegressor.fit(
+                load_data(train_data, fmt=fmt),
+                extractor=DescriptorExtractor(
+                    self.pretrained, self.model_branch, self.pooling, elements
+                ),
+                predictor_type=self.predictor_type,
+                seed=self.seed,
+                fparam_dim=self.fparam_dim,
+                target_key=target_key,
+                labels=labels,
+            )
+            self.close()
+            self._result = result
+            self.type_map = elements
             return None
 
-        from dpa_adapt.trainer import (
-            DPATrainer,
-        )
-
-        trainer = DPATrainer(
-            **self._training,
+        trainer = self._single(
+            **self._training_inputs(elements),
             train_systems=train_data,
             valid_systems=valid_data,
-            type_map=self.type_map,
         )
         checkpoint = trainer.fit()
+        self._trained_task = NeuralTask(checkpoint)
         self.type_map = trainer.type_map
-        self._fitted = True
         return checkpoint
 
-    def _fit_sklearn(
-        self,
-        data: str | list[str],
-        target_key: str | list[str] | None = None,
-        labels: np.ndarray | None = None,
-        fmt: str | None = None,
-    ) -> None:
-        """Fit a scikit-learn regressor on pooled and conditioned features."""
-        if target_key is not None and labels is not None:
-            raise ValueError(
-                "target_key and labels are mutually exclusive; provide only one."
-            )
-        if target_key is None and labels is None:
-            raise ValueError("Either target_key or labels must be provided.")
-
-        self._target_key = target_key if target_key is not None else "property"
-
-        systems = load_data(data, fmt=fmt)
-        if self._extractor is not None:
-            self._extractor.close()
-        self._extractor = DescriptorExtractor(
-            self.pretrained, self.model_branch, self.pooling, self.type_map
-        )
-        features = self._extractor.extract(systems)
-        self._condition_manager = None
-        if self.fparam_dim > 0:
-            conditions = frame_parameters(systems, self.fparam_dim)
-            self._condition_manager = ConditionManager()
-            context = self._condition_manager.fit_transform(conditions)
-            features = np.concatenate([features, context], axis=1)
-
-        if labels is not None:
-            y = np.asarray(labels)
-        else:
-            y = load_labels(systems, self._target_key)
-
-        self._task_dim = 1 if y.ndim == 1 else y.shape[-1]
-        y_flat = y.ravel() if self._task_dim == 1 else y
-
-        self.predictor = build_regressor(self.predictor_type, self.seed, self._task_dim)
-        self.predictor.fit(features, y_flat)
-        self._fitted = True
-
-    def predict(self, data: str | list[str], fmt: str | None = None) -> DotDict:
-        """
-        Predict with the adapted model.
-
-        ``frozen_sklearn`` extracts features and runs the fitted sklearn
-        predictor. Training strategies evaluate the selected property head
-        directly on the training checkpoint.
-
-        Parameters
-        ----------
-        data : str | list[str]
-            Path(s) to deepmd/npy system directories.
-        fmt : str, optional
-            dpdata input format for the scikit-learn strategy.
-
-        Returns
-        -------
-        DotDict
-            ``predictions`` : np.ndarray, shape (n_frames, task_dim)
-        """
-        if self.strategy == "frozen_sklearn":
-            predictions, _ = self._predict_sklearn(data, fmt)
-            return DotDict(predictions=predictions)
+    def _neural_task(self, fmt: str | None) -> NeuralTask:
+        """Use the fitted task, or locate an existing run when opening a directory."""
         if fmt is not None:
             raise ValueError("Neural prediction requires DeePMD system directories.")
-        if self._mft is not None:
-            return self._mft.predict(data)
-        return evaluate_checkpoint(
-            training_checkpoint(self.output_dir), expand_systems(data, "data")
+        if self._trained_task is not None:
+            return self._trained_task
+        if self.strategy == "mft":
+            return self._joint(**self._training_inputs(self.type_map)).downstream_task()
+        from dpa_adapt.training import (
+            training_checkpoint,
         )
 
-    def _predict_sklearn(
-        self, data: str | list[str], fmt: str | None
-    ) -> tuple[np.ndarray, list[dpdata.System]]:
-        """Retain the input systems so evaluation reads labels from the same frames."""
-        if not self._fitted or self._extractor is None:
-            raise RuntimeError(
-                "predict() was called before fit(). Train the model with fit() first."
-            )
-        systems = load_data(data, fmt=fmt)
-        features = self._extractor.transform(
-            systems, self._condition_manager, self.fparam_dim
-        )
-        raw = self.predictor.predict(features)
-        predictions = np.asarray(raw).reshape(-1, self._task_dim)
-        return predictions, systems
+        return NeuralTask(training_checkpoint(self.output_dir))
 
-    def evaluate(self, data: str | list[str], fmt: str | None = None) -> DotDict:
-        """
-        Predict on ``data`` and compute evaluation metrics against stored labels.
+    def _regressor(self) -> FittedRegressor:
+        if self._result is None:
+            raise RuntimeError("Called before fit(). Train the model with fit() first.")
+        return self._result
 
-        Parameters
-        ----------
-        data : str | list[str]
-            Path(s) to deepmd/npy system directories with label files.
-        fmt : str, optional
-            dpdata input format for the scikit-learn strategy.
+    def predict(self, data: str | list[str], fmt: str | None = None) -> DotDict:
+        """Return predictions with shape (n_frames, task_dim).
 
-        Returns
-        -------
-        DotDict
-            mae, rmse, r2 : float
-            predictions   : np.ndarray, shape (n_frames, task_dim)
-            labels        : np.ndarray, shape (n_frames, task_dim)
+        Fixed-feature regression accepts unlabeled data and an optional
+        dpdata format. Neural prediction requires labels for the selected
+        task and also returns labels, errors and frame and system counts.
+        For joint energy training use ``evaluate()``.
         """
         if self.strategy == "frozen_sklearn":
-            predictions, systems = self._predict_sklearn(data, fmt)
-            labels = load_labels(systems, self._target_key)
-            return evaluate_regressor(predictions, labels, self._target_key)
+            return self._regressor().predict(load_data(data, fmt=fmt))
+        return self._neural_task(fmt).predict(data)
 
-        if self._mft is not None:
-            if fmt is not None:
-                raise ValueError(
-                    "fmt is not supported for mft evaluate(). "
-                    "Provide deepmd/npy system directories."
-                )
-            result = self._mft.evaluate(data)
-        else:
-            result = self.predict(data, fmt=fmt)
+    def evaluate(self, data: str | list[str], fmt: str | None = None) -> DotDict:
+        """Return predictions, labels, MAE, RMSE and R² for labeled systems.
 
-        result.r2 = r2_score(result.predictions, result.labels)
-        return result
+        Each metric is a float for a single label name, including a vector-valued
+        label. For a list of names, each metric is a dictionary keyed by label
+        name. Only the scikit-learn strategy accepts a dpdata format.
+        """
+        if self.strategy == "frozen_sklearn":
+            return self._regressor().evaluate(load_data(data, fmt=fmt))
+        return self._neural_task(fmt).evaluate(data)
 
-    def freeze(self, output_path: str | None = None) -> str:
+    def freeze(self, output_path: str | os.PathLike[str] | None = None) -> str:
         """Save a predictor bundle or export the fitted DeePMD task.
 
         Parameters
         ----------
-        output_path : str, optional
+        output_path : str or path-like, optional
             Path to the scikit-learn bundle (default ``frozen_model.pth``) or
-            exported DeePMD model (default ``frozen_model.pte``).
+            exported DeePMD model (default ``frozen_model.pte``; bare and
+            numbered prefixes also default to ``.pte``).
 
         Returns
         -------
         str
             Path to the saved file.
         """
-        if not self._fitted:
+        if self.strategy == "frozen_sklearn":
+            return self._regressor().save(
+                os.fspath(output_path) if output_path else "frozen_model.pth"
+            )
+        if self._trained_task is None:
             raise RuntimeError(
                 "freeze() was called before fit(). Train the model with fit() first."
             )
 
-        if self.strategy != "frozen_sklearn":
-            from deepmd.export.checkpoint import (
-                export_checkpoint,
-            )
+        from deepmd.export import (
+            with_default_suffix,
+        )
+        from deepmd.export.checkpoint import (
+            export_checkpoint,
+        )
 
-            path = Path(output_path or "frozen_model.pte").absolute()
-            if path.suffix not in {".pte", ".pt2"}:
-                raise ValueError("Use a .pte or .pt2 output path for a DeePMD model.")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if self._mft is not None:
-                checkpoint, head = self._mft.checkpoint(), self._mft.downstream_head
-            else:
-                checkpoint, head = training_checkpoint(self.output_dir), None
-            export_checkpoint(checkpoint, output=str(path), head=head)
-            return str(path)
-
-        if self.predictor is None or self._extractor is None:
-            raise RuntimeError(
-                "freeze() expected a fitted sklearn predictor, but none was found."
-            )
-
-        bundle = {
-            "format_version": 1,
-            "pretrained": self._extractor.pretrained,
-            "model_branch": self.model_branch,
-            "predictor": self.predictor,
-            "target_key": self._target_key,
-            "type_map": self.type_map,
-            "task_dim": self._task_dim,
-            "predictor_type": self.predictor_type,
-            "pooling": self.pooling,
-            "condition_manager": self._condition_manager,
-            "fparam_dim": self.fparam_dim,
-        }
-
-        output_path = str(output_path or "frozen_model.pth")
-        validate_predictor_path(output_path)
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        import torch
-
-        torch.save(bundle, output_path)
-        _LOG.info("Predictor bundle saved to %s", output_path)
-        return output_path
+        target = os.fspath(output_path) if output_path else "frozen_model"
+        path = Path(with_default_suffix(target, ".pte")).absolute()
+        if path.suffix not in {".pte", ".pt2"}:
+            raise ValueError("Use a .pte or .pt2 output path for a DeePMD model.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        export_checkpoint(
+            self._trained_task.checkpoint,
+            output=str(path),
+            head=self._trained_task.head,
+        )
+        return str(path)

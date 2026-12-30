@@ -12,12 +12,20 @@ from typing import (
 
 import torch
 
-# Both readout modes trace the descriptor's canonical operator schemas.
-import deepmd.execution.kernels.dpa4c.canonical  # noqa: F401
+from .canonical import (
+    attention_arguments,
+    fused_arguments,
+    operator_routes,
+)
+from .tables import (
+    compressed_operator_arguments,
+)
 
 if TYPE_CHECKING:
-    from deepmd.execution.neighbor.canonical_graph import (
+    from deepmd.execution.geometry.communication import (
         BorderPlan,
+    )
+    from deepmd.execution.neighbor.canonical_graph import (
         CanonicalGraph,
     )
 
@@ -56,11 +64,9 @@ def dpa4c_canonical_compress_long_range_energy_force(
     It derives the ownership mask from the frame counts, and the charged
     nodes of the module are the owned real nodes.
 
-    A descriptor of several message-passing blocks evaluates every further
-    block as that operator does, and the charges read the descriptor of the
-    last block. A node set of one domain of a decomposed frame, whose halo
-    nodes follow its owned nodes, refreshes the features of its halo nodes
-    through ``border`` and evaluates its owned nodes alone, as there.
+    The charge head reads the final descriptor block. In each domain,
+    halo nodes follow owned nodes. The operator refreshes halo features
+    through ``border`` and evaluates only the owned nodes.
 
     Parameters
     ----------
@@ -105,8 +111,11 @@ def dpa4c_canonical_compress_long_range_energy_force(
         Series constants of the analytical pair potential of a bridged
         model with shape ``((T + 1) ** 2, 16)``, or ``None``. The operator
         adds its energy to the node energies and its slope to the edge
-        gradient in the same edge scan as the descriptor backward, as the
-        fused operator without a long-range module does.
+        gradient in the same edge scan as the descriptor backward.
+    charge_spin
+        Optional charge and multiplicity for each frame, with shape (F, 2).
+        An unfolded charge constraint reads the first column. The descriptor
+        uses the state stored in its tables.
 
     Returns
     -------
@@ -124,48 +133,18 @@ def dpa4c_canonical_compress_long_range_energy_force(
     mask
         Ownership mask with shape ``(N,)``, int32.
     """
-    from deepmd.execution.kernels.dpa4c.graph_compress import (
-        compressed_operator_arguments,
-    )
-    from deepmd.execution.kernels.fitting.graph import (
-        fitting_operator_arguments,
-        node_tile,
-    )
     from deepmd.execution.kernels.long_range import (
         interaction_arguments,
     )
 
-    if border is not None and not descriptor.attentions:
-        raise ValueError(
-            "a border plan serves the further message-passing blocks, but the "
-            "descriptor has one block"
-        )
-    network = fitting_operator_arguments(fitting, gated=False)
+    blocks, cutoffs = attention_arguments(descriptor, border)
     field = interaction_arguments(
         long_range, coord, box, charge_spin, graph.n_node.shape[0]
     )
     if communicator is None:
         communicator = torch.zeros(1, dtype=torch.int64, device="cpu")
     return torch.ops.deepmd.dpa4c_canonical_compress_long_range_energy_force(
-        graph.edge_vec,
-        graph.source,
-        graph.destination_row_ptr,
-        graph.source_row_ptr,
-        graph.source_order,
-        graph.n_node,
-        graph.n_local,
-        atype,
-        *compressed_operator_arguments(descriptor),
-        int(descriptor.lmax),
-        *descriptor._compression_scalars,
-        network.canonical_weights(),
-        network.biases,
-        network.residuals,
-        network.head_weight,
-        network.head_bias,
-        atom_bias.to(torch.float64).contiguous(),
-        network.activation,
-        node_tile(),
+        *fused_arguments(descriptor, fitting, graph, atype, atom_bias),
         *long_range.canonical_head(),
         field.coord,
         field.total_charge,
@@ -177,18 +156,12 @@ def dpa4c_canonical_compress_long_range_energy_force(
         field.prefactor,
         field.order,
         field.spacing,
-        # No table is passed as None rather than as an empty list: the
-        # AOTInductor proxy executor of torch 2.13 and earlier hands a
-        # serialized empty int list to the operator as None.
-        list(fitting_routes) if fitting_routes else None,
-        list(charge_fitting_routes) if charge_fitting_routes else None,
-        descriptor.compress_blocks if descriptor.attentions else None,
+        operator_routes(fitting_routes),
+        operator_routes(charge_fitting_routes),
+        blocks,
         *((None, None) if border is None else (border.send_nodes, border.swaps)),
-        [float(cutoff) for cutoff in descriptor.block_rcut[1:]]
-        if descriptor.attentions
-        else None,
+        cutoffs,
         pair_table,
-        None,
     )
 
 
@@ -204,8 +177,6 @@ def dpa4c_canonical_long_range_energy_force(
     ownership: torch.Tensor,
     atom_bias: torch.Tensor,
     do_atomic_virial: bool,
-    *,
-    charge_spin: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Evaluate compressed DPA4C and its long-range module from a compact graph.
 
@@ -263,9 +234,9 @@ def dpa4c_canonical_long_range_energy_force(
     atom_virial
         Per-node virial with shape ``(N, 3, 3)`` in eV, or an empty tensor.
     """
-    from deepmd.execution.kernels.dpa4c.graph_compress import (
-        compressed_operator_arguments,
+    from deepmd.execution.kernels.fitting.graph import (
         fitting_energy_and_gradient,
+        fitting_operator_arguments,
     )
     from deepmd.execution.kernels.graph.edge_force_virial import (
         canonical_edge_force_virial,
@@ -279,7 +250,6 @@ def dpa4c_canonical_long_range_energy_force(
         *compressed_operator_arguments(descriptor),
         int(descriptor.lmax),
         *descriptor._compression_scalars,
-        None,
     )
     node_descriptor, state = torch.ops.deepmd.dpa4c_canonical_compress(
         graph.edge_vec, *operator_args
@@ -296,7 +266,11 @@ def dpa4c_canonical_long_range_energy_force(
         node_descriptor, atype, ownership, graph.n_node, coord, communicator, box
     )
     atom_energy, descriptor_gradient = fitting_energy_and_gradient(
-        fitting, node_descriptor, atype, ownership, atom_bias
+        fitting_operator_arguments(fitting),
+        node_descriptor,
+        atype,
+        ownership,
+        atom_bias,
     )
     edge_gradient, _, _ = torch.ops.deepmd.dpa4c_canonical_compress_backward_inplace(
         descriptor_gradient + long_range_gradient,

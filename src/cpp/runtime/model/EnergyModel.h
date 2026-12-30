@@ -2,6 +2,7 @@
 #pragma once
 
 #include "graph/external.h"
+#include "host/batch.h"
 #include "session/energy.h"
 
 namespace deepmd::runtime {
@@ -29,6 +30,9 @@ class EnergyModel : public Interface {
     type_map = session_.program.type_map;
   }
   int dim_chg_spin() const override { return session_.condition_width; }
+  void check_charge_spin(const std::vector<double>& condition) const override {
+    session_.check_condition_update(condition);
+  }
   void set_charge_spin(const std::vector<double>& charge_spin) override {
     translate_error([&] { session_.set_condition(charge_spin); });
   }
@@ -49,6 +53,16 @@ class EnergyModel : public Interface {
   }
 
  protected:
+  template <typename T>
+  void check_inputs(const FrameInputs<T>& inputs,
+                    FrameResults<T> outputs,
+                    int frames) const {
+    check_atomic_virial(outputs.atomic.virial,
+                        session_.program.do_atomic_virial);
+    session_.check_parameters(inputs.fparam.size(), inputs.aparam.size());
+    session_.check_condition(inputs.charge_spin, frames);
+  }
+
   EnergySession session_;
   ExternalTopology topology_;
 };

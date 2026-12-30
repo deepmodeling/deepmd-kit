@@ -1,8 +1,6 @@
-#include "device.h"
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "activation/gelu_math.h"
 #include "gelu.h"
-
-__device__ inline double _tanh(double x) { return tanh(x); }
-__device__ inline float _tanh(float x) { return tanhf(x); }
 
 template <typename FPTYPE>
 __global__ void gelu(FPTYPE* out, const FPTYPE* xx, const int_64 size) {
@@ -10,10 +8,7 @@ __global__ void gelu(FPTYPE* out, const FPTYPE* xx, const int_64 size) {
   if (idx >= size) {
     return;
   }
-  out[idx] = xx[idx] * (FPTYPE)0.5 *
-             ((FPTYPE)1.0 +
-              _tanh((FPTYPE)SQRT_2_PI * (xx[idx] + (FPTYPE)0.044715 * xx[idx] *
-                                                       xx[idx] * xx[idx])));
+  out[idx] = deepmd::activation::gelu(xx[idx]);
 }
 
 template <typename FPTYPE>
@@ -25,15 +20,7 @@ __global__ void gelu_grad(FPTYPE* out,
   if (idx >= size) {
     return;
   }
-  // out[idx] = xx[idx] * 0.5 * (1.0 + tanh(SQRT_2_PI * (xx[idx] + 0.044715 *
-  // xx[idx] * xx[idx] *xx[idx])));
-  const FPTYPE var =
-      _tanh((FPTYPE)SQRT_2_PI *
-            (xx[idx] + (FPTYPE)0.044715 * xx[idx] * xx[idx] * xx[idx]));
-  out[idx] =
-      dy[idx] * ((FPTYPE)0.5 * SQRT_2_PI * xx[idx] * ((FPTYPE)1. - var * var) *
-                     ((FPTYPE)0.134145 * xx[idx] * xx[idx] + (FPTYPE)1.) +
-                 (FPTYPE)0.5 * var + (FPTYPE)0.5);
+  out[idx] = deepmd::activation::gelu_grad(xx[idx], dy[idx]);
 }
 
 template <typename FPTYPE>
@@ -46,19 +33,7 @@ __global__ void gelu_grad_grad(FPTYPE* out,
   if (idx >= size) {
     return;
   }
-  // out[idx] = xx[idx] * 0.5 * (1.0 + tanh(SQRT_2_PI * (xx[idx] + 0.044715 *
-  // xx[idx] * xx[idx] *xx[idx])));
-  const FPTYPE var1 =
-      _tanh((FPTYPE)SQRT_2_PI *
-            (xx[idx] + (FPTYPE)0.044715 * xx[idx] * xx[idx] * xx[idx]));
-  const FPTYPE var2 = (FPTYPE)SQRT_2_PI * ((FPTYPE)1. - var1 * var1) *
-                      ((FPTYPE)0.134145 * xx[idx] * xx[idx] + (FPTYPE)1.);
-  out[idx] = dy[idx] * dy_2[idx] *
-             ((FPTYPE)0.134145 * (FPTYPE)SQRT_2_PI * xx[idx] * xx[idx] *
-                  ((FPTYPE)1. - var1 * var1) -
-              (FPTYPE)SQRT_2_PI * xx[idx] * var2 *
-                  ((FPTYPE)0.134145 * xx[idx] * xx[idx] + (FPTYPE)1.) * var1 +
-              var2);
+  out[idx] = deepmd::activation::gelu_grad_grad(xx[idx], dy[idx], dy_2[idx]);
 }
 
 namespace deepmd {

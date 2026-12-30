@@ -7,7 +7,6 @@
 #include <torch/library.h>
 
 #include <limits>
-#include <type_traits>
 
 namespace {
 
@@ -24,6 +23,11 @@ struct Contact {
   }
 };
 
+// Match the separately rounded products in sum(edge_vec * edge_vec).
+// Contracting them with additions can move a contact across a bin boundary.
+__device__ float square(float x) { return __fmul_rn(x, x); }
+__device__ double square(double x) { return __dmul_rn(x, x); }
+
 struct EdgeColumns {
   const int64_t* center;
   const int64_t* neighbor;
@@ -31,6 +35,11 @@ struct EdgeColumns {
 
   __device__ Contact operator[](int64_t i) const {
     return {center[i], neighbor[i], frame[i]};
+  }
+
+  template <class T>
+  __device__ T distance(const T* values, int64_t i) const {
+    return values[i];
   }
 };
 
@@ -46,12 +55,15 @@ struct GraphColumns {
     CUDA_KERNEL_ASSERT(a >= 0 && a < nodes && b >= 0 && b < nodes);
     return {type[a], type[b], frame[a]};
   }
-};
 
-// Match the separately rounded products in sum(edge_vec * edge_vec).
-// Contracting them with additions can move a contact across a bin boundary.
-__device__ float square(float x) { return __fmul_rn(x, x); }
-__device__ double square(double x) { return __dmul_rn(x, x); }
+  template <class T>
+  __device__ T distance(const T* vectors, int64_t i) const {
+    const T* v = vectors + 3 * i;
+    // ATen assigns a contiguous three-element row to two lanes. Lane
+    // zero reduces x and z before adding lane one's contribution.
+    return sqrt(square(v[0]) + square(v[2]) + square(v[1]));
+  }
+};
 
 // Distances are nonnegative. Their unsigned IEEE representations have
 // the same order as the values, including the +infinity padding.
@@ -81,15 +93,7 @@ __global__ void frame_minima(Keys keys,
     return;
   }
   const int64_t pair = key.pair(stride);
-  T value;
-  if constexpr (std::is_same_v<Keys, GraphColumns>) {
-    const T* v = data + 3 * i;
-    // ATen assigns a contiguous three-element row to two lanes. Lane
-    // zero reduces x and z before adding lane one's contribution.
-    value = sqrt(square(v[0]) + square(v[2]) + square(v[1]));
-  } else {
-    value = data[i];
-  }
+  const T value = keys.distance(data, i);
   if (!(value >= 0 && value < start[pair])) {
     return;
   }
@@ -150,41 +154,40 @@ __global__ void merge_minima(Keys keys,
   }
 }
 
-template <bool Graph>
-at::Tensor contact_record(const at::Tensor& data,
-                          const at::Tensor& first,
-                          const at::Tensor& second,
-                          const at::Tensor& mask,
-                          const at::Tensor& frame,
-                          const at::Tensor& start,
-                          const at::Tensor& contacts,
-                          double bin_scale) {
+void check_column(const at::Tensor& column,
+                  const char* name,
+                  at::Device device) {
+  TORCH_CHECK(column.device() == device && column.is_contiguous(),
+              "contact_record expected contiguous ", name, " on ", device,
+              ", got ", column.device(), " with strides ", column.strides());
+}
+
+template <typename Keys>
+at::Tensor record_minima(Keys keys,
+                         const at::Tensor& data,
+                         const at::Tensor& mask,
+                         const at::Tensor& start,
+                         const at::Tensor& contacts,
+                         double bin_scale) {
   const auto n = mask.numel();
-  const auto stride = start.size(0);
   TORCH_CHECK(data.is_cuda() && data.is_contiguous() &&
                   (data.scalar_type() == at::kFloat ||
                    data.scalar_type() == at::kDouble),
               "contact_record requires contiguous CUDA float or double input");
-  for (const auto* t : {&first, &second, &mask, &frame, &start, &contacts}) {
-    TORCH_CHECK(t->device() == data.device() && t->is_contiguous(),
-                "contact_record requires contiguous inputs on the same device");
-  }
-  if constexpr (Graph) {
-    TORCH_CHECK(
-        data.dim() == 2 && data.size(0) == n && data.size(1) == 3 &&
-            first.dim() == 2 && first.size(0) == 2 && first.size(1) == n &&
-            second.numel() == frame.numel(),
-        "expected (E, 3) vectors, (2, E) indices and one frame per node");
-  } else {
-    TORCH_CHECK(data.numel() == n && first.numel() == n &&
-                    second.numel() == n && frame.numel() == n,
-                "expected one distance, type pair, mask and frame per edge");
-  }
-  TORCH_CHECK(
-      start.dim() == 2 && start.size(1) == stride && contacts.dim() == 3 &&
-          contacts.size(0) == stride && contacts.size(1) == stride &&
-          contacts.size(2) > 0 && bin_scale > 0,
-      "contact_record expects square pair tables and positive resolution");
+  check_column(mask, "mask", data.device());
+  check_column(start, "start", data.device());
+  check_column(contacts, "contacts", data.device());
+  TORCH_CHECK(start.dim() == 2 && contacts.dim() == 3 &&
+                  start.size(1) == start.size(0) &&
+                  contacts.size(0) == start.size(0) &&
+                  contacts.size(1) == start.size(0),
+              "Expected start (T, T) and contacts (T, T, K), got ",
+              start.sizes(), " and ", contacts.sizes(), ".");
+  const auto stride = start.size(0);
+  const auto support = contacts.size(2);
+  TORCH_CHECK(support > 0 && bin_scale > 0,
+              "K and bin_scale must be positive, got ", support, " and ",
+              bin_scale, ".");
   c10::cuda::CUDAGuard guard(data.device());
   auto result = contacts.clone();
   if (n == 0) {
@@ -202,16 +205,6 @@ at::Tensor contact_record(const at::Tensor& data,
   auto minima = at::full({slots}, std::numeric_limits<double>::infinity(),
                          data.options().dtype(at::kDouble));
   auto* ids = reinterpret_cast<Word*>(owners.data_ptr<int64_t>());
-  const auto keys = [&] {
-    if constexpr (Graph) {
-      const auto* index = first.data_ptr<int64_t>();
-      return GraphColumns{index, index + n, second.data_ptr<int64_t>(),
-                          frame.data_ptr<int64_t>(), second.numel()};
-    } else {
-      return EdgeColumns{first.data_ptr<int64_t>(), second.data_ptr<int64_t>(),
-                         frame.data_ptr<int64_t>()};
-    }
-  }();
   const int blocks = (n + threads - 1) / threads;
   AT_DISPATCH_FLOATING_TYPES(data.scalar_type(), "contact_record", [&] {
     frame_minima<<<blocks, threads, 0, stream>>>(
@@ -220,15 +213,59 @@ at::Tensor contact_record(const at::Tensor& data,
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   merge_minima<<<slots / threads, threads, 0, stream>>>(
-      keys, stride, ids, minima.data_ptr<double>(), contacts.size(2), bin_scale,
+      keys, stride, ids, minima.data_ptr<double>(), support, bin_scale,
       result.data_ptr<double>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return result;
 }
 
+at::Tensor contact_record(const at::Tensor& distance,
+                          const at::Tensor& center,
+                          const at::Tensor& neighbor,
+                          const at::Tensor& mask,
+                          const at::Tensor& frame,
+                          const at::Tensor& start,
+                          const at::Tensor& contacts,
+                          double bin_scale) {
+  const auto n = mask.numel();
+  TORCH_CHECK(distance.numel() == n && center.numel() == n &&
+                  neighbor.numel() == n && frame.numel() == n,
+              "Expected one distance, type pair, mask and frame per edge");
+  check_column(center, "center", distance.device());
+  check_column(neighbor, "neighbor", distance.device());
+  check_column(frame, "frame", distance.device());
+  const EdgeColumns keys{center.data_ptr<int64_t>(),
+                         neighbor.data_ptr<int64_t>(),
+                         frame.data_ptr<int64_t>()};
+  return record_minima(keys, distance, mask, start, contacts, bin_scale);
+}
+
+at::Tensor graph_contact_record(const at::Tensor& edge_vec,
+                                const at::Tensor& edge_index,
+                                const at::Tensor& atype,
+                                const at::Tensor& mask,
+                                const at::Tensor& node_frame,
+                                const at::Tensor& start,
+                                const at::Tensor& contacts,
+                                double bin_scale) {
+  const auto n = mask.numel();
+  TORCH_CHECK(edge_vec.dim() == 2 && edge_vec.size(0) == n &&
+                  edge_vec.size(1) == 3 && edge_index.dim() == 2 &&
+                  edge_index.size(0) == 2 && edge_index.size(1) == n &&
+                  atype.numel() == node_frame.numel(),
+              "Expected (E, 3) vectors, (2, E) indices and one frame per node");
+  check_column(edge_index, "edge_index", edge_vec.device());
+  check_column(atype, "atype", edge_vec.device());
+  check_column(node_frame, "node_frame", edge_vec.device());
+  const auto* index = edge_index.data_ptr<int64_t>();
+  const GraphColumns keys{index, index + n, atype.data_ptr<int64_t>(),
+                          node_frame.data_ptr<int64_t>(), atype.numel()};
+  return record_minima(keys, edge_vec, mask, start, contacts, bin_scale);
+}
+
 }  // namespace
 
 TORCH_LIBRARY_IMPL(deepmd, CUDA, library) {
-  library.impl("contact_record", &contact_record<false>);
-  library.impl("contact_record.graph", &contact_record<true>);
+  library.impl("contact_record", &contact_record);
+  library.impl("contact_record.graph", &graph_contact_record);
 }

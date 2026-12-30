@@ -7,21 +7,10 @@ same pre-rotate-back per-focus local features the aggregation consumes.
 
 Supported configuration
 -----------------------
-The factory validates the block layout and returns ``None`` when it does not
-match, in which case the convolution keeps the dense reference path. Support is
-deliberately narrower than the Triton path in two respects, both forced by the
-tile model rather than by effort:
-
-- the focus width must be a power of two, because it is a tile extent, which
-  excludes the non-power-of-two width the Triton kernels handle by masking;
-- the radial degree mixer must be the rank-one ``degree_channel`` form, whose
-  per-edge kernel is a scalar per degree pair and therefore elementwise.
-
-Cross-focus competition is also excluded: it would make the stack output depend
-on a softmax over focus streams, and no deployed configuration in the DPA4
-family enables it together with more than one focus stream. A two-source block,
-whose message adds a destination row to every gathered source row, keeps the
-dense reference path as well.
+The focus width is a tile extent and must be a power of two. The radial
+mixer must be rank-one ``degree_channel``, giving one scalar per degree
+pair. Two-source messages and competition across multiple focus streams
+use the dense path.
 """
 
 from __future__ import (
@@ -41,6 +30,7 @@ from deepmd.execution.kernels.dpa4.so2 import (
     mixing_stack_supported,
     mixing_weights,
     uniform_mixer,
+    value_radial_inputs,
 )
 from deepmd.execution.kernels.launch.gpu.nv.cutile_configs import (
     CUTILE_AVAILABLE,
@@ -64,15 +54,22 @@ if TYPE_CHECKING:
         SO2Convolution,
     )
 
-__all__ = ["make_cutile_value_path"]
+__all__ = ["make_cutile_value_path", "value_layout_supported"]
 
 _MAX_LMAX = 6
+
+
+def value_layout_supported(lmax: int, focus_dim: int) -> bool:
+    """Check degree and tile extent for rotation and the mixing stack."""
+    return (
+        1 <= lmax <= _MAX_LMAX and focus_dim > 0 and focus_dim == next_pow2(focus_dim)
+    )
 
 
 class CuTileValuePath:
     """Run the SO(2) value path of one convolution through the cuTile operators.
 
-    The call contract mirrors ``so2_message(..., return_local=True)``: it returns
+    The outputs match those of ``_local_message``. The operator returns
     the per-focus local features ``(E, F, D_m, Cf)`` and the projected radial
     features whose ``l = 0`` slice feeds the attention aggregation.
 
@@ -92,24 +89,27 @@ class CuTileValuePath:
     def __call__(
         self, x: Tensor, edge_cache: EdgeCache, radial_feat: Tensor
     ) -> tuple[Tensor, Tensor]:
-        """Return the local features and the projected radial features."""
+        """Project per-degree radial features and rotate dense Wigner blocks.
+
+        The cuTile binding consumes the original three-dimensional features.
+        Precomposed mixer and attention coefficients use other bindings.
+        """
+        if radial_feat.ndim != 3:
+            raise ValueError(
+                "cuTile requires radial features with shape (E, lmax + 1, C), "
+                f"got {tuple(radial_feat.shape)}"
+            )
         conv = self._conv
         n_edge = edge_cache.src.shape[0]
         w0, w1, gw = mixing_weights(conv, differentiable=False, compact_parity=False)
 
-        rad_feat = (
-            conv.radial_hidden_proj(radial_feat)
-            if conv.radial_hidden_proj is not None
-            else radial_feat
-        )
-        mixer = conv.radial_degree_mixer
-        compact = torch.matmul(rad_feat.reshape(n_edge, -1), mixer.weight)
+        rad_feat, compact, basis, _ = value_radial_inputs(conv, radial_feat)
         u0 = so2_rotate_mix(
             x.contiguous(),
             edge_cache.src,
             edge_cache.D_full,
             compact.contiguous(),
-            mixer.channel_basis.reshape(-1).contiguous(),
+            basis.contiguous(),
             conv.lmax,
             conv.so2_focus_dim,
             conv.n_focus,
@@ -129,14 +129,12 @@ def _is_supported(conv: SO2Convolution) -> bool:
     edge frame skips it entirely -- and the contract of this predicate is to
     decline, never to raise: the caller falls back to the dense reference.
     """
-    focus_dim = conv.so2_focus_dim
     if (
         conv.mmax != 1
-        or not 1 <= conv.lmax <= _MAX_LMAX
+        or not value_layout_supported(conv.lmax, conv.so2_focus_dim)
         or conv.mixing_layers < 2
         or conv.edge_cartesian
         or not conv.needs_local_frame
-        or focus_dim != next_pow2(focus_dim)
         or conv.node_wise_grid_product is not None
         or (conv.focus_compete and conv.n_focus > 1)
         # The rotate-mix operator gathers only the source rows.

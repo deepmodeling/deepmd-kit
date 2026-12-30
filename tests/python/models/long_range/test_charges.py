@@ -14,24 +14,40 @@ from deepmd.dpmodel.long_range import (
 from deepmd.dpmodel.model import BaseModel as BaseModelDP
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
+    PME_MESH,
+    segment_sum,
+)
+from deepmd.execution.bindings.atomic_model import (
+    DPAtomicModel,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
 )
+from deepmd.execution.bindings.models import (
+    EnergyModel,
+)
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
+)
+from deepmd.execution.interactions import (
+    BaseLongRange,
 )
 from deepmd.execution.runtime import (
     env,
 )
 
 from ....cases.models.long_range import (
+    KERNELS,
     _config,
 )
-from ...support.long_range import (
+from ...support.energy import (
     OUTPUT_NAMES,
+)
+from ...support.long_range import (
+    _assert_energy_derivatives,
     _batch,
     _model,
+    _periodic_model,
     _set_constant_charges,
     _tensor,
     _vacuum_model,
@@ -42,19 +58,20 @@ from ...support.long_range import (
 def test_energy_matches_direct_pair_sum(kernel: str, descriptor: str) -> None:
     """With fixed charges the energy is the documented pair sum, attributed half per atom."""
     model = _model(kernel, constraint=None, descriptor=descriptor)
-    _set_constant_charges(model.atomic_model, [1.0, -0.5])
+    charges = [1.0, -0.5]
+    _set_constant_charges(model.atomic_model, charges)
     coord = np.array([[[0.0, 0.0, 0.0], [1.3, 0.0, 0.0], [0.0, 2.1, 0.4]]])
     atype = np.array([[0, 1, 1]])
     out = model(_tensor(coord), _tensor(atype, torch.int64))
-    charge = np.array([1.0, -0.5, -0.5])
-    expected = np.zeros(3)
-    for i, j in zip(*np.triu_indices(3, k=1), strict=True):
+    charge = np.asarray(charges)[atype[0]]
+    expected = np.zeros_like(charge)
+    for i, j in zip(*np.triu_indices(len(charge), k=1), strict=True):
         r = np.linalg.norm(coord[0, i] - coord[0, j])
         if kernel == "les":
-            value = math.erf(0.8 * r) / r
+            value = math.erf(KERNELS[kernel]["alpha"] * r) / r
         else:
-            amplitude = np.array([0.7, -0.2, 0.1])
-            width = np.array([0.8, 1.7, 3.2])
+            amplitude = np.asarray(KERNELS[kernel]["amplitude"])
+            width = np.asarray(KERNELS[kernel]["width"])
             value = np.sum(amplitude * np.exp(-(r**2) / (2 * width**2)))
         expected[[i, j]] += 0.5 * COULOMB_CONSTANT * charge[i] * charge[j] * value
     np.testing.assert_allclose(out["energy"].item(), expected.sum(), rtol=1e-12)
@@ -146,6 +163,13 @@ def test_empty_and_single_atom_frames() -> None:
     single = model(coord[:1, :1], atype[:1, :1])
     torch.testing.assert_close(single["energy"][0], out["energy"][0])
 
+    charged = _model("les", constraint=None)
+    _set_constant_charges(charged.atomic_model, [1.0, -0.5])
+    isolated = charged(coord, atype)
+    assert not isolated["energy"][[0, 2]].count_nonzero()
+    assert not isolated["force"][[0, 2]].count_nonzero()
+    assert isolated["energy"][1].abs().item() > 1e-6
+
 
 def test_permutation_and_rigid_motion_invariance() -> None:
     """The energy is invariant under atom permutation, translation and rotation."""
@@ -180,6 +204,7 @@ def test_constraint_default_matches_explicit_target(source: str) -> None:
         explicit = {"fparam": _tensor(np.array([[2.0], [2.0]]))}
         other = {"fparam": _tensor(np.array([[0.0], [0.0]]))}
     model = get_model(config).to(env.DEVICE).eval()
+    _set_constant_charges(model.atomic_model, [0.0, 0.0])
     coord, atype = _batch()
     coord, atype = coord[:2], atype[:2]
     implicit_out = model(coord, atype)
@@ -187,7 +212,9 @@ def test_constraint_default_matches_explicit_target(source: str) -> None:
     torch.testing.assert_close(implicit_out["energy"], explicit_out["energy"])
     torch.testing.assert_close(implicit_out["force"], explicit_out["force"])
     other_out = model(coord, atype, **other)
-    assert (other_out["energy"] - implicit_out["energy"]).abs().max() > 1e-6
+    assert implicit_out["energy"].abs().min() > 1e-6
+    assert not other_out["energy"].count_nonzero()
+    assert not other_out["force"].count_nonzero()
 
 
 def _assert_excluded_pair(model: torch.nn.Module, charge: float) -> None:
@@ -195,7 +222,9 @@ def _assert_excluded_pair(model: torch.nn.Module, charge: float) -> None:
     coord = _tensor(np.array([[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [8.0, 0.0, 0.0]]]))
     atype = _tensor(np.array([[0, 0, 1]]), torch.int64)
     out = model(coord, atype)
-    expected = COULOMB_CONSTANT * charge**2 * math.erf(3.2) / 4.0
+    expected = (
+        COULOMB_CONSTANT * charge**2 * math.erf(4.0 * KERNELS["les"]["alpha"]) / 4.0
+    )
     np.testing.assert_allclose(out["energy"].item(), expected, rtol=1e-12)
     assert out["force"][0, 2].abs().max() == 0
 
@@ -229,6 +258,8 @@ def test_linear_composition_owns_pair_exclusions(descriptor: str) -> None:
     model = get_model(copy.deepcopy(composition)).to(env.DEVICE).eval()
     _set_constant_charges(model.atomic_model.models[0], [1.0, -1.0])
     _assert_excluded_pair(model, 1.0)
+    with pytest.raises(NotImplementedError, match="atom_exclude_types"):
+        get_model({**composition, "atom_exclude_types": [1]})
     for key, value, error, match in (
         ("pair_exclude_types", [[0, 1]], ValueError, "from the composition"),
         ("atom_exclude_types", [1], NotImplementedError, "atom_exclude_types"),
@@ -343,10 +374,6 @@ def test_linear_composition_combines_complete_energies() -> None:
         .eval()
     )
     standalone = [get_model(term).to(env.DEVICE).eval() for term in terms]
-    record = standalone[0].serialize()
-    assert record["@version"] == 2
-    assert "long_range" not in record
-    assert not standalone[0].atomic_model.has_long_range()
     for index, model in enumerate(standalone):
         model.atomic_model.load_state_dict(
             composition.atomic_model.models[index].state_dict()
@@ -392,6 +419,14 @@ def test_constraint_removes_the_common_charge_bias() -> None:
 
 def test_serialization_round_trip() -> None:
     """The portable record and the state dict preserve the perturbed charge network."""
+    local_config = _config("sog")
+    del local_config["long_range"]
+    local = get_model(local_config)
+    local_record = local.serialize()
+    assert local_record["@version"] == 2
+    assert "long_range" not in local_record
+    assert not local.atomic_model.has_long_range()
+
     model = _model("sog")
     rng = np.random.default_rng(5)
     with torch.no_grad():
@@ -401,6 +436,7 @@ def test_serialization_round_trip() -> None:
     expected = model(coord, atype)
     record = model.serialize()
     assert record["@version"] == 3
+    assert "long_range" in record and model.atomic_model.has_long_range()
     restored = type(model).deserialize(copy.deepcopy(record)).to(env.DEVICE).eval()
     torch.testing.assert_close(restored(coord, atype)["energy"], expected["energy"])
     rebuilt = _model("sog")
@@ -439,8 +475,7 @@ def test_construction_is_reproducible() -> None:
     assert any(not torch.equal(weight, changed[key]) for key, weight in first.items())
 
 
-def test_unsupported_combinations_fail() -> None:
-    """Unsupported inputs, routes, combinations and descriptors are rejected."""
+def test_incompatible_cell_and_missing_topologies() -> None:
     model = _model("les")
     coord, atype = _batch()
     box = 10.0 * torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 9)
@@ -449,37 +484,335 @@ def test_unsupported_combinations_fail() -> None:
     batch = build_batch_graph(model, "dense", coord, atype, None, None)
     with pytest.raises(ValueError, match=ALL_PAIRS):
         model.atomic_model.forward_common_atomic_graph(batch.graph, batch.atype)
-    config = _config("les")
-    config["spin"] = {"use_spin": [True, False], "scheme": "native"}
-    with pytest.raises(NotImplementedError):
-        get_model(config)
-    config = _config("les")
-    config["use_srtab"] = "table.txt"
-    config["sw_rmin"], config["sw_rmax"] = 0.5, 1.0
-    with pytest.raises(NotImplementedError, match="ZBL"):
-        get_model(config)
-    config = _config("les")
-    config["atom_exclude_types"] = [1]
-    with pytest.raises(NotImplementedError, match="atom_exclude_types"):
-        get_model(config)
-    child = _config("les")
-    child["type"] = "standard"
-    with pytest.raises(NotImplementedError, match="atom_exclude_types"):
-        get_model(
-            {
-                "type": "linear_ener",
-                "type_map": child["type_map"],
-                "weights": "sum",
-                "models": [child],
-                "atom_exclude_types": [1],
-            }
+
+    atomic = _periodic_model("les", "pme").atomic_model
+    xyz, types = coord[0], atype[0]
+    counts = types.new_tensor([len(types)])
+    topologies = atomic.build_topologies(xyz, counts, box, atype=types)
+    assert set(topologies) == {ALL_PAIRS, PME_MESH}
+    periodic_batch = build_batch_graph(
+        _periodic_model("les", "pme"), "dense", coord[:1], atype[:1], box, None
+    )
+    with pytest.raises(NotImplementedError, match="single domain"):
+        atomic.forward_common_atomic_graph(
+            periodic_batch.graph,
+            periodic_batch.atype,
+            comm_dict={},
+            topologies=topologies,
         )
-    config = _config("les")
-    config["descriptor"] = {
-        "type": "se_e2_a",
-        "rcut": 3.0,
-        "rcut_smth": 2.0,
-        "sel": [8, 8],
-    }
-    with pytest.raises(NotImplementedError, match="DPA4 and DPA4C"):
-        get_model(config)
+    del topologies[PME_MESH]
+    with pytest.raises(ValueError, match=PME_MESH):
+        atomic.forward_common_atomic_graph(
+            periodic_batch.graph, periodic_batch.atype, topologies=topologies
+        )
+    module = atomic.long_range
+    features = xyz.new_zeros((len(types), module.charge_net.dim_descrpt))
+    with pytest.raises(KeyError, match=PME_MESH):
+        module(features, types, types >= 0, counts, topologies)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (
+            {"spin": {"use_spin": [True, False], "scheme": "native"}},
+            "native spin is not supported for a model with a long-range module",
+        ),
+        ({"use_srtab": "table.txt", "sw_rmin": 0.5, "sw_rmax": 1.0}, "use_srtab"),
+        ({"atom_exclude_types": [1]}, "atom_exclude_types"),
+        (
+            {
+                "descriptor": {
+                    "type": "se_e2_a",
+                    "rcut": 3.0,
+                    "rcut_smth": 2.0,
+                    "sel": [8, 8],
+                }
+            },
+            "DPA4 and DPA4C",
+        ),
+        (
+            {
+                "descriptor": {
+                    "type": "hybrid",
+                    "list": [
+                        {"type": "dpa4c", "rcut": 3.0, "channels": 8, "lmax": 2},
+                        {"type": "dpa4c", "rcut": 3.0, "channels": 8, "lmax": 2},
+                    ],
+                }
+            },
+            "DPA4 and DPA4C",
+        ),
+    ],
+)
+def test_unsupported_model_options(options: dict, message: str) -> None:
+    with pytest.raises(NotImplementedError, match=message):
+        get_model({**_config("les"), **options})
+
+
+class _ContractLongRange(BaseLongRange):
+    """Minimal long-range module exercising feature, topology and derivative contracts."""
+
+    def __init__(
+        self,
+        *,
+        topologies: tuple[str, ...] = (ALL_PAIRS,),
+        l1: bool = False,
+        bad_shape: bool = False,
+    ) -> None:
+        super().__init__()
+        self._topologies = topologies
+        self._l1 = l1
+        self._bad_shape = bad_shape
+
+    def required_topologies(self) -> tuple[str, ...]:
+        return self._topologies
+
+    def requires_l1(self) -> bool:
+        return self._l1
+
+    def uses_charge_spin(self) -> bool:
+        return False
+
+    def call(
+        self,
+        descriptor: torch.Tensor,
+        atype: torch.Tensor,
+        node_mask: torch.Tensor,
+        n_node: torch.Tensor,
+        topologies: dict,
+        fparam: torch.Tensor | None = None,
+        aparam: torch.Tensor | None = None,
+        charge_spin: torch.Tensor | None = None,
+        l1: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        pairs = topologies[ALL_PAIRS]
+        n = descriptor.shape[0]
+        if self._bad_shape:
+            return descriptor.new_zeros((n,))
+        assert l1 is not None
+        dipole = l1.to(pairs.vec.dtype).sum(dim=-1)
+        dipole = torch.where(node_mask[:, None], dipole, torch.zeros_like(dipole))
+        src, dst = pairs.index[0], pairs.index[1]
+        r_sq = (pairs.vec * pairs.vec).sum(dim=-1)
+        weight = torch.exp(-0.1 * r_sq)
+        pi, pj = dipole[src], dipole[dst]
+        e_pair = weight * (
+            (pi * pj).sum(dim=-1)
+            + 0.3 * (pi * pairs.vec).sum(dim=-1) * (pj * pairs.vec).sum(dim=-1)
+        )
+        half = 0.5 * torch.where(pairs.mask, e_pair, torch.zeros_like(e_pair))
+        energy = segment_sum(half, src, n) + segment_sum(half, dst, n)
+        return energy.reshape(n, 1)
+
+    def serialize(self) -> dict:
+        return {"type": "contract_probe"}
+
+
+def test_long_range_public_support_and_contracts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Public descriptor opt-in is distinct from topology, l=1, condition, graph and vacuum checks."""
+    base_config = _config("les")
+    base_config.pop("long_range")
+    base = get_model(base_config).to(env.DEVICE).eval()
+    descriptor = base.atomic_model.descriptor
+    fitting = base.atomic_model.fitting_net
+
+    # Non-energy and intensive heads are rejected before component assembly.
+    prop_config = copy.deepcopy(base_config)
+    prop_config["fitting_net"] = {"type": "property", "task_dim": 1, "neuron": [8]}
+    prop_model = get_model(prop_config)
+    with pytest.raises(ValueError, match="extensive, differentiable scalar energy"):
+        DPAtomicModel(
+            prop_model.atomic_model.descriptor,
+            prop_model.atomic_model.fitting_net,
+            ["A", "B"],
+            long_range=_ContractLongRange(),
+        )
+
+    # Topology declarations must be non-empty, unique and known.
+    for bad_topologies, match in (
+        ((), "at least one required topology"),
+        ((ALL_PAIRS, ALL_PAIRS), "duplicate required topologies"),
+        (("unknown_topology",), "unknown topology"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            DPAtomicModel(
+                descriptor,
+                fitting,
+                ["A", "B"],
+                long_range=_ContractLongRange(topologies=bad_topologies),
+            )
+
+    # DPA4 with lmax=0 stays within public support for scalar long-range,
+    # but fails the separate l=1 requirement.
+    dpa4_l0_config = _config("les", descriptor="dpa4")
+    dpa4_l0_config["descriptor"].update(lmax=0, mmax=0, kmax=0)
+    dpa4_l0 = get_model(dpa4_l0_config)
+    assert dpa4_l0.atomic_model.descriptor.supports_long_range()
+    assert dpa4_l0.atomic_model.descriptor.get_l1_channels() == 0
+    with pytest.raises(ValueError, match="degree-one"):
+        DPAtomicModel(
+            dpa4_l0.atomic_model.descriptor,
+            dpa4_l0.atomic_model.fitting_net,
+            ["A", "B"],
+            long_range=_ContractLongRange(l1=True),
+        )
+
+    # The descriptor and the charge constraint must fold the same state.
+    cs_config = _config("les", constraint={"source": "charge_spin"})
+    with pytest.raises(ValueError, match="add_chg_spin_ebd"):
+        get_model(cs_config)
+    cs_config["descriptor"].update(
+        n_radial=8,
+        precision="float32",
+        add_chg_spin_ebd=True,
+        default_chg_spin=[0.0, 1.0],
+    )
+    cs_config["fitting_net"]["precision"] = "float32"
+    conditioned = get_model(cs_config).eval().atomic_model
+    conditioned.descriptor.enable_compression(0.5)
+    with pytest.raises(ValueError, match="folds the charge/spin condition"):
+        DPAtomicModel(
+            conditioned.descriptor,
+            conditioned.fitting_net,
+            ["A", "B"],
+            long_range=conditioned.long_range,
+        )
+
+    # Graph-domain invariants hold independently of public descriptor opt-in.
+    for attr, value in (
+        ("uses_graph_lower", lambda: False),
+        ("uses_neighbor_slots", True),
+        ("mixed_types", lambda: False),
+        ("requires_complete_frames", lambda: True),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(descriptor, attr, value)
+            with pytest.raises(NotImplementedError, match="NeighborGraph"):
+                DPAtomicModel(
+                    descriptor, fitting, ["A", "B"], long_range=_ContractLongRange()
+                )
+
+    # Active vacuum_ref requires graph-native isolated references.
+    vac_atomic = _vacuum_model().atomic_model
+    with monkeypatch.context() as patch:
+        patch.setattr(vac_atomic.descriptor, "supports_graph_vacuum", lambda: False)
+        with pytest.raises(ValueError, match="isolated reference atoms on the graph"):
+            DPAtomicModel(
+                vac_atomic.descriptor,
+                copy.deepcopy(vac_atomic.fitting_net),
+                vac_atomic.type_map,
+                preset_out_bias=vac_atomic.preset_out_bias,
+                long_range=_ContractLongRange(),
+            )
+
+    # Ownership and full-neighborhood capabilities, plus output shape validation.
+    valid = DPAtomicModel(
+        descriptor,
+        fitting,
+        ["A", "B"],
+        long_range=_ContractLongRange(bad_shape=True),
+    ).to(env.DEVICE)
+    assert valid.requires_full_neighbor_list()
+    assert not valid.supports_ranked_graph()
+    assert not valid.supports_edge_parallel()
+    coord, atype = _batch()
+    batch = build_batch_graph(
+        EnergyModel(atomic_model_=valid).eval(),
+        "dense",
+        coord[:1],
+        atype[:1],
+        None,
+        None,
+    )
+    tops = valid.build_topologies(coord[0], batch.graph.n_node, None, atype=batch.atype)
+    with pytest.raises(ValueError, match="Expected long-range energy with shape"):
+        valid.forward_common_atomic_graph(batch.graph, batch.atype, topologies=tops)
+
+
+@pytest.mark.parametrize("descriptor_kind", ["dpa4", "dpa4c"])
+def test_l1_long_range_vacuum_derivatives_and_short_range_isolation(
+    descriptor_kind: str,
+) -> None:
+    """Short-range paths do not materialize l=1; l=1 long-range preserves vacuum and 1st/2nd derivatives."""
+    config = _config("les", constraint=None, descriptor=descriptor_kind)
+    config.pop("long_range")
+    config["type_map"] = ["O", "H"]
+    config["preset_out_bias"] = {"energy": {"O": -3.0, "H": 0.5}}
+    config["descriptor"].update(
+        add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0], precision="float64"
+    )
+    if descriptor_kind == "dpa4":
+        config["descriptor"].update(random_gamma=False)
+    config["fitting_net"].update(precision="float64", vacuum_ref=True)
+
+    short_range = get_model(config).to(env.DEVICE).eval()
+    sr_bias = short_range.atomic_model.out_bias.clone()
+    sr_bias[0, :, 0] = torch.tensor([-3.0, 0.5], dtype=torch.float64, device=env.DEVICE)
+    short_range.atomic_model.set_out_bias(sr_bias)
+
+    coord_np = np.random.default_rng(42).uniform(0.0, 2.5, (1, 3, 3))
+    atype_np = np.array([[0, 1, 1]], dtype=np.int64)
+    coord = _tensor(coord_np)
+    atype = _tensor(atype_np, torch.int64)
+
+    # Short-range evaluation never requests or materializes degree-one vectors.
+    seen_l1: list[tuple[bool, object]] = []
+    sr_desc = short_range.atomic_model.descriptor
+    orig_call_graph = sr_desc.call_graph
+
+    def spy_call_graph(*args: object, **kwargs: object) -> object:
+        features = orig_call_graph(*args, **kwargs)
+        seen_l1.append((bool(kwargs.get("return_l1", False)), features.l1))
+        return features
+
+    sr_desc.call_graph = spy_call_graph
+    sr_out = short_range(coord, atype)
+    sr_desc.call_graph = orig_call_graph
+    assert seen_l1 and all(not requested and l1 is None for requested, l1 in seen_l1)
+
+    # Assemble the l=1 long-range model on the same vacuum-referenced backbone.
+    atomic = DPAtomicModel(
+        descriptor=copy.deepcopy(sr_desc),
+        fitting=copy.deepcopy(short_range.atomic_model.fitting_net),
+        type_map=["O", "H"],
+        preset_out_bias=short_range.atomic_model.preset_out_bias,
+        long_range=_ContractLongRange(l1=True),
+    ).to(env.DEVICE)
+    atomic.set_out_bias(sr_bias.clone())
+    model = EnergyModel(atomic_model_=atomic).to(env.DEVICE).eval()
+
+    out = model(coord, atype, do_atomic_virial=True)
+    assert (out["energy"] - sr_out["energy"]).abs().item() > 1e-4
+
+    # Vacuum reference: isolated atom keeps its reference bias and folds exactly.
+    isolated = model(
+        coord[:, :1], atype[:, :1], charge_spin=_tensor(np.array([[0.0, 1.0]]))
+    )
+    torch.testing.assert_close(
+        isolated["energy"].reshape(()),
+        torch.tensor(-3.0, dtype=torch.float64, device=env.DEVICE),
+        rtol=0,
+        atol=1e-12,
+    )
+    folded = copy.deepcopy(model)
+    folded.fold_vacuum_reference()
+    torch.testing.assert_close(
+        folded(coord, atype)["energy"], out["energy"], atol=1e-12, rtol=0
+    )
+
+    _assert_energy_derivatives(
+        model,
+        coord_np,
+        atype_np,
+        output=out,
+        step=1e-6,
+        force_atol=1e-7,
+        virial_atol=1e-7,
+        hessian_atol=1e-6,
+    )
+    torch.testing.assert_close(
+        out["atom_virial"].sum(1), out["virial"], atol=1e-11, rtol=0
+    )

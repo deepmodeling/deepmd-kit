@@ -28,7 +28,7 @@ from deepmd.config.input import (
 )
 
 from ...cases.paths import (
-    WATER_DATA,
+    WATER_TRAIN,
 )
 
 torch = pytest.importorskip("torch")
@@ -39,7 +39,6 @@ def _training_metrics(metrics: dict[str, Any]) -> dict[str, float]:
     return {
         key: float(value.detach()) if torch.is_tensor(value) else float(value)
         for key, value in metrics.items()
-        if "l2_" not in key
     }
 
 
@@ -61,7 +60,7 @@ def _config(multi_task: bool, validation: bool, disp_avg: bool) -> dict[str, Any
     }
     data = {
         "training_data": {
-            "systems": [WATER_DATA],
+            "systems": [WATER_TRAIN],
             "batch_size": 1,
         }
     }
@@ -165,6 +164,12 @@ def test_display_matches_optimization_metrics(
     rows = [line.split() for line in lines if not line.startswith("#")]
     assert [int(row[0]) for row in rows] == [1, 3, 6]
     assert any("_val" in column for column in columns) is validation
+    required = {
+        f"{metric}_trn_{task}" if multi_task else f"{metric}_trn"
+        for task, values in observations
+        for metric in values
+    }
+    assert sorted(column for column in columns if "_trn" in column) == sorted(required)
     previous_step = 0
     for row in rows:
         assert len(row) == len(columns)
@@ -194,8 +199,12 @@ def test_restart_between_displays(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Resume the interval and the independent sampled validation readers."""
+    from deepmd.train.progress.checkpoint import (
+        TrainingSource,
+    )
     from deepmd.train.workflow import (
         get_trainer,
+        resolve_training,
     )
 
     monkeypatch.chdir(tmp_path)
@@ -214,10 +223,11 @@ def test_restart_between_displays(
     saved = torch.load("model.ckpt-2.pt", map_location="cpu", weights_only=True)
     saved.pop("training_metrics")
     saved.pop("validation_progress")
-    torch.save(saved, "legacy.pt")
-    for checkpoint in ("model.ckpt-2.pt", "legacy.pt"):
+    torch.save(saved, "without_pending_metrics.pt")
+    for checkpoint in ("model.ckpt-2.pt", "without_pending_metrics.pt"):
         curve.write_text("".join(lines[:-1]))
-        resumed = get_trainer(deepcopy(config), restart_model=checkpoint)
+        source = TrainingSource.load(restart_model=checkpoint)
+        resumed = get_trainer(*resolve_training(deepcopy(config), source))
         assert resumed.start_step == 2
         resumed.run()
         rows = [
@@ -227,9 +237,9 @@ def test_restart_between_displays(
         ]
         assert [int(row[0]) for row in rows] == [1, 3]
         for name, actual, value in zip(columns, rows[-1], expected, strict=True):
-            if checkpoint == "legacy.pt" and name.endswith("_trn_a"):
+            if checkpoint == "without_pending_metrics.pt" and name.endswith("_trn_a"):
                 assert math.isnan(float(actual))
-            elif checkpoint == "legacy.pt" and "_val_" in name:
+            elif checkpoint == "without_pending_metrics.pt" and "_val_" in name:
                 assert math.isfinite(float(actual))
             else:
                 assert actual == value, name

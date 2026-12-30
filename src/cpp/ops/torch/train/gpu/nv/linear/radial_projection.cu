@@ -7,68 +7,120 @@ namespace {
 
 using namespace math;
 
-// The hidden rows follow the order in which lanes emit the gate products.
-template <int H, int THREADS>
-__device__ __forceinline__ void stage_projection(const Projection& br,
-                                                 float* s_w0,
-                                                 float* s_w1,
-                                                 float* s_w2) {
-  constexpr int W_COLS = (2 * H) / WARP_SIZE;
-  const int c_out = br.c_out;
-  float* s_c = s_w2 + H * c_out;
-  const int tid = threadIdx.x;
-  for (int i = tid; i < N_RBF * 2 * H; i += THREADS) {
-    s_w0[i] = br.w0[i];
+// The last projection uses each branch's output width. The launch reserves
+// enough space for the widest branch, including its Gaussian centers.
+template <int H, int Warps, int Edges, bool Slopes>
+struct ProjectionTile {
+  static constexpr int columns = 2 * H / WARP_SIZE;
+  static constexpr int rows = Edges * (Slopes ? 2 : 1);
+  static constexpr int warp_elements = H * rows;
+  static constexpr int w1 = N_RBF * 2 * H;
+  static constexpr int hidden = w1 + H * 2 * H;
+  static constexpr int w2 = hidden + Warps * warp_elements;
+
+  __host__ __device__ static constexpr int centers(int width) {
+    return w2 + H * width;
   }
-  for (int i = tid; i < H * 2 * H; i += THREADS) {
-    const int slot = i / (2 * H);
-    const int col = i - slot * (2 * H);
-    const int orig = (slot & 15) * W_COLS + (slot >> 4);
-    s_w1[i] = br.w1[orig * (2 * H) + col];
+
+  static constexpr size_t bytes(int width) {
+    return (centers(width) + N_RBF) * sizeof(float);
   }
-  for (int i = tid; i < H * c_out; i += THREADS) {
-    const int slot = i / c_out;
-    const int col = i - slot * c_out;
-    const int orig = (slot & 15) * W_COLS + (slot >> 4);
-    s_w2[i] = br.w2[orig * c_out + col];
+
+  float *up, *weights, *down, *center;
+  float4* values;
+
+  __device__ ProjectionTile(const Projection& br, float* data)
+      : up(data),
+        weights(data + w1),
+        down(data + w2),
+        center(data + centers(br.c_out)),
+        values(reinterpret_cast<float4*>(
+            data + hidden + (threadIdx.x / WARP_SIZE) * warp_elements)) {
+    constexpr int threads = Warps * WARP_SIZE;
+    const int tid = threadIdx.x;
+    for (int i = tid; i < w1; i += threads) {
+      up[i] = br.w0[i];
+    }
+    // Both projections read the hidden rows in the order in which the
+    // two half-warps emit their gate products.
+    auto stage = [&](float* target, const float* source, int width) {
+      for (int i = tid; i < H * width; i += threads) {
+        const int slot = i / width;
+        const int original = (slot & 15) * columns + (slot >> 4);
+        target[i] = source[original * width + i - slot * width];
+      }
+    };
+    stage(weights, br.w1, 2 * H);
+    stage(down, br.w2, br.c_out);
+    if (tid < N_RBF) {
+      center[tid] = br.centers[tid];
+    }
+    __syncthreads();
   }
-  if (tid < N_RBF) {
-    s_c[tid] = br.centers[tid];
+
+  // A packet holds four values or two values followed by their slopes.
+  // The two half-warps exchange opposite edge halves to align gate and
+  // value channels. Both projections reuse the same hidden plane.
+  __device__ __forceinline__ void store_gate(
+      const float (&acc)[rows][columns]) const {
+    constexpr int chunks = rows / 8;
+    constexpr int entries = Slopes ? 2 : 4;
+    const int lane = threadIdx.x & 31, half = lane >> 4;
+    __syncwarp();
+#pragma unroll
+    for (int c = 0; c < columns; ++c) {
+#pragma unroll
+      for (int ch = 0; ch < chunks; ++ch) {
+        float out[4];
+        auto exchange = [&](int i) {
+          const float lo = acc[4 * ch + i][c];
+          const float hi = acc[4 * (chunks + ch) + i][c];
+          const float other = __shfl_xor_sync(FULL_MASK, half ? lo : hi, 16);
+          return half ? make_float2(other, hi) : make_float2(lo, other);
+        };
+#pragma unroll
+        for (int i = 0; i < entries; ++i) {
+          const float2 pair = exchange(i);
+          if constexpr (Slopes) {
+            const float2 tangent = exchange(2 + i);
+            float s, ds;
+            silu_d01(pair.x, s, ds);
+            out[i] = s * pair.y;
+            out[2 + i] = ds * tangent.x * pair.y + s * tangent.y;
+          } else {
+            out[i] = silu_s(pair.x) * pair.y;
+          }
+        }
+        const int slot = c * 16 + (lane & 15);
+        values[(half * chunks + ch) * H + slot] =
+            make_float4(out[0], out[1], out[2], out[3]);
+      }
+    }
+    __syncwarp();
   }
-  __syncthreads();
-}
+};
 
 template <int H, int N_WARPS, int B_EDGES, int MIN_BLKS, int UNROLL_L2>
 __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
     radial_mlp_2l_fwd_fp32_kernel(Projections pack, int64_t E) {
   static_assert(H == 32 || H == 64, "H must be 32 or 64");
   static_assert(B_EDGES == 8 || B_EDGES == 16, "B_EDGES must be 8 or 16");
-  constexpr int THREADS = N_WARPS * WARP_SIZE;
-  constexpr int W_COLS = (2 * H) / WARP_SIZE;  // 2 for H=32, 4 for H=64
+  using Tile = ProjectionTile<H, N_WARPS, B_EDGES, false>;
   constexpr int HALF_B = B_EDGES / 2;
-  constexpr int F4_PER_HALF = HALF_B / 4;
-  constexpr size_t OFF_W0 = 0;
-  constexpr size_t OFF_W1 = OFF_W0 + N_RBF * (2 * H) * sizeof(float);
-  constexpr size_t OFF_H = OFF_W1 + H * (2 * H) * sizeof(float);
-  constexpr size_t OFF_W2 = OFF_H + N_WARPS * H * B_EDGES * sizeof(float);
-
-  extern __shared__ unsigned char smem_raw[];
-  float* s_w0 = reinterpret_cast<float*>(smem_raw + OFF_W0);
-  float* s_w1 = reinterpret_cast<float*>(smem_raw + OFF_W1);
-  float* s_h = reinterpret_cast<float*>(smem_raw + OFF_H);
-  float* s_w2 = reinterpret_cast<float*>(smem_raw + OFF_W2);
-
-  stage_projection<H, THREADS>(pack.br[blockIdx.y], s_w0, s_w1, s_w2);
+  constexpr int W_COLS = Tile::columns;
+  constexpr int F4_PER_HALF = Tile::rows / 8;
+  extern __shared__ __align__(16) float storage[];
+  const Tile tile(pack.br[blockIdx.y], storage);
 
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int lane16 = lane & 15;
   const int half = lane >> 4;
-  float4* wh_f4 = reinterpret_cast<float4*>(s_h + warp_id * (H * B_EDGES));
-  const float4* sw0_f4 = reinterpret_cast<const float4*>(s_w0);
-  const float4* sw1_f4 = reinterpret_cast<const float4*>(s_w1);
-  const float2* sw0_f2 = reinterpret_cast<const float2*>(s_w0);
-  const float2* sw1_f2 = reinterpret_cast<const float2*>(s_w1);
+  float4* wh_f4 = tile.values;
+  const float4* sw0_f4 = reinterpret_cast<const float4*>(tile.up);
+  const float4* sw1_f4 = reinterpret_cast<const float4*>(tile.weights);
+  const float2* sw0_f2 = reinterpret_cast<const float2*>(tile.up);
+  const float2* sw1_f2 = reinterpret_cast<const float2*>(tile.weights);
 
   const int64_t num_wtiles = (E + B_EDGES - 1) / B_EDGES;
   const int64_t stride_w = static_cast<int64_t>(gridDim.x) * N_WARPS;
@@ -81,10 +133,9 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
     {
       const float* __restrict__ x = pack.br[blockIdx.y].x;
       const float coeff = pack.br[blockIdx.y].coeff;
-      const float* s_c = s_w2 + H * pack.br[blockIdx.y].c_out;
       const float x_in =
           (lane < B_EDGES && (e_base + lane) < E) ? x[e_base + lane] : 0.0f;
-      const float ck = s_c[lane16];
+      const float ck = tile.center[lane16];
 #pragma unroll
       for (int ch = 0; ch < F4_PER_HALF; ++ch) {
         float bv[4];
@@ -93,8 +144,7 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
           const int bidx = (half * F4_PER_HALF + ch) * 4 + m;
           const float xe = __shfl_sync(FULL_MASK, x_in, bidx);
           if (e_base + bidx < E) {
-            const float d = xe - ck;
-            bv[m] = expf(coeff * d * d);
+            bv[m] = gaussian(xe, ck, coeff).x;
           } else {
             bv[m] = 0.0f;
           }
@@ -142,31 +192,9 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
       }
     }
 
-    // Parallel 32-lane SwiGLU Layer 1: exchange upper/lower edge halves via
-    // xor-16 shuffle and write conflict-free float4 rows at slot = c*16+lane16.
-    __syncwarp();
-#pragma unroll
-    for (int c = 0; c < W_COLS; ++c) {
-#pragma unroll
-      for (int ch = 0; ch < F4_PER_HALF; ++ch) {
-        float h4[4];
-#pragma unroll
-        for (int m = 0; m < 4; ++m) {
-          const int b_lo = ch * 4 + m;
-          const int b_hi = HALF_B + ch * 4 + m;
-          const float send_val = (half == 0) ? acc[b_hi][c] : acc[b_lo][c];
-          const float recv_val = __shfl_xor_sync(FULL_MASK, send_val, 16);
-          const float g = (half == 0) ? acc[b_lo][c] : recv_val;
-          const float v = (half == 0) ? recv_val : acc[b_hi][c];
-          h4[m] = (g * t_sigmoid(g)) * v;
-        }
-        wh_f4[(half * F4_PER_HALF + ch) * H + c * 16 + lane16] =
-            make_float4(h4[0], h4[1], h4[2], h4[3]);
-      }
-    }
-    __syncwarp();
+    tile.store_gate(acc);
 
-    // Step 3: Layer 2 ([B_EDGES, H] @ [H, 2H]) over permuted s_w1 rows.
+    // Step 3: Layer 2 ([B_EDGES, H] @ [H, 2H]) over permuted rows.
 #pragma unroll
     for (int b = 0; b < B_EDGES; ++b) {
 #pragma unroll
@@ -202,27 +230,7 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
       }
     }
 
-    __syncwarp();
-#pragma unroll
-    for (int c = 0; c < W_COLS; ++c) {
-#pragma unroll
-      for (int ch = 0; ch < F4_PER_HALF; ++ch) {
-        float h4[4];
-#pragma unroll
-        for (int m = 0; m < 4; ++m) {
-          const int b_lo = ch * 4 + m;
-          const int b_hi = HALF_B + ch * 4 + m;
-          const float send_val = (half == 0) ? acc[b_hi][c] : acc[b_lo][c];
-          const float recv_val = __shfl_xor_sync(FULL_MASK, send_val, 16);
-          const float g = (half == 0) ? acc[b_lo][c] : recv_val;
-          const float v = (half == 0) ? recv_val : acc[b_hi][c];
-          h4[m] = (g * t_sigmoid(g)) * v;
-        }
-        wh_f4[(half * F4_PER_HALF + ch) * H + c * 16 + lane16] =
-            make_float4(h4[0], h4[1], h4[2], h4[3]);
-      }
-    }
-    __syncwarp();
+    tile.store_gate(acc);
 
     // Step 4: Output projection ([B_EDGES, H] @ [H, c_out]), parallelized
     // across 4 edge groups when c_out <= 8 and 2 edge halves when c_out <= 16.
@@ -241,7 +249,7 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
 #pragma unroll 4
             for (int slot = 0; slot < H; ++slot) {
               const float2 h2 = wh_f2[(ch * H + slot) * 2 + sub];
-              const float w = s_w2[slot * c_out + c];
+              const float w = tile.down[slot * c_out + c];
               y0 += h2.x * w;
               y1 += h2.y * w;
             }
@@ -257,7 +265,7 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
 #pragma unroll 4
             for (int slot = 0; slot < H; ++slot) {
               const float4 hf = wh_f4[q * H + slot];
-              const float w = s_w2[slot * c_out + c];
+              const float w = tile.down[slot * c_out + c];
               ya[0] += hf.x * w;
               ya[1] += hf.y * w;
               ya[2] += hf.z * w;
@@ -281,7 +289,7 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
           }
 #pragma unroll 4
           for (int slot = 0; slot < H; ++slot) {
-            const float w = s_w2[slot * c_out + lane16];
+            const float w = tile.down[slot * c_out + lane16];
 #pragma unroll
             for (int ch = 0; ch < F4_PER_HALF; ++ch) {
               const float4 hf = wh_f4[(half * F4_PER_HALF + ch) * H + slot];
@@ -308,7 +316,7 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
           }
 #pragma unroll 4
           for (int slot = 0; slot < H; ++slot) {
-            const float w = s_w2[slot * c_out + lane];
+            const float w = tile.down[slot * c_out + lane];
 #pragma unroll
             for (int ch = 0; ch < B_EDGES / 4; ++ch) {
               const float4 hf = wh_f4[ch * H + slot];
@@ -343,33 +351,21 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
   }
   static_assert(H == 32 || H == 64, "H must be 32 or 64");
   static_assert(B_EDGES == 4 || B_EDGES == 8, "B_EDGES must be 4 or 8");
-  constexpr int THREADS = N_WARPS * WARP_SIZE;
-  constexpr int W_COLS = (2 * H) / WARP_SIZE;
-  constexpr int HALF_B = B_EDGES / 2;
-  constexpr int F4_PER_HALF =
-      HALF_B / 2;  // each float4 holds 2 primal + 2 tangent
-  constexpr size_t OFF_W0 = 0;
-  constexpr size_t OFF_W1 = OFF_W0 + N_RBF * (2 * H) * sizeof(float);
-  constexpr size_t OFF_H = OFF_W1 + H * (2 * H) * sizeof(float);
-  constexpr size_t OFF_W2 = OFF_H + N_WARPS * H * (2 * B_EDGES) * sizeof(float);
-
-  extern __shared__ unsigned char smem_raw[];
-  float* s_w0 = reinterpret_cast<float*>(smem_raw + OFF_W0);
-  float* s_w1 = reinterpret_cast<float*>(smem_raw + OFF_W1);
-  float* s_h = reinterpret_cast<float*>(smem_raw + OFF_H);
-  float* s_w2 = reinterpret_cast<float*>(smem_raw + OFF_W2);
-
-  stage_projection<H, THREADS>(pack.br[blockIdx.y], s_w0, s_w1, s_w2);
+  using Tile = ProjectionTile<H, N_WARPS, B_EDGES, true>;
+  constexpr int W_COLS = Tile::columns;
+  constexpr int F4_PER_HALF = Tile::rows / 8;
+  extern __shared__ __align__(16) float storage[];
+  const Tile tile(pack.br[blockIdx.y], storage);
 
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int lane16 = lane & 15;
   const int half = lane >> 4;
-  float4* wh_f4 = reinterpret_cast<float4*>(s_h + warp_id * (H * 2 * B_EDGES));
-  const float4* sw0_f4 = reinterpret_cast<const float4*>(s_w0);
-  const float4* sw1_f4 = reinterpret_cast<const float4*>(s_w1);
-  const float2* sw0_f2 = reinterpret_cast<const float2*>(s_w0);
-  const float2* sw1_f2 = reinterpret_cast<const float2*>(s_w1);
+  float4* wh_f4 = tile.values;
+  const float4* sw0_f4 = reinterpret_cast<const float4*>(tile.up);
+  const float4* sw1_f4 = reinterpret_cast<const float4*>(tile.weights);
+  const float2* sw0_f2 = reinterpret_cast<const float2*>(tile.up);
+  const float2* sw1_f2 = reinterpret_cast<const float2*>(tile.weights);
 
   const int64_t num_wtiles = (E + B_EDGES - 1) / B_EDGES;
   const int64_t stride_w = static_cast<int64_t>(gridDim.x) * N_WARPS;
@@ -382,29 +378,21 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
     {
       const float* __restrict__ x = pack.br[blockIdx.y].x;
       const float coeff = pack.br[blockIdx.y].coeff;
-      const float* s_c = s_w2 + H * pack.br[blockIdx.y].c_out;
       const float x_in =
           (lane < B_EDGES && (e_base + lane) < E) ? x[e_base + lane] : 0.0f;
-      const float ck = s_c[lane16];
+      const float ck = tile.center[lane16];
 #pragma unroll
       for (int ch = 0; ch < F4_PER_HALF; ++ch) {
         const int b0 = (half * F4_PER_HALF + ch) * 2;
         const int b1 = b0 + 1;
         const float x0 = __shfl_sync(FULL_MASK, x_in, b0);
         const float x1 = __shfl_sync(FULL_MASK, x_in, b1);
-        float bv0 = 0.f, bv1 = 0.f, db0 = 0.f, db1 = 0.f;
-        if (e_base + b0 < E) {
-          const float d = x0 - ck;
-          bv0 = expf(coeff * d * d);
-          db0 = (2.0f * coeff * d) * bv0;
-        }
-        if (e_base + b1 < E) {
-          const float d = x1 - ck;
-          bv1 = expf(coeff * d * d);
-          db1 = (2.0f * coeff * d) * bv1;
-        }
+        const auto a =
+            e_base + b0 < E ? gaussian(x0, ck, coeff) : make_float2(0.f, 0.f);
+        const auto b =
+            e_base + b1 < E ? gaussian(x1, ck, coeff) : make_float2(0.f, 0.f);
         wh_f4[(half * F4_PER_HALF + ch) * N_RBF + lane16] =
-            make_float4(bv0, bv1, db0, db1);
+            make_float4(a.x, b.x, a.y, b.y);
       }
     }
     __syncwarp();
@@ -450,37 +438,9 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
       }
     }
 
-    __syncwarp();
-#pragma unroll
-    for (int c = 0; c < W_COLS; ++c) {
-#pragma unroll
-      for (int ch = 0; ch < F4_PER_HALF; ++ch) {
-        float out4[4];
-        const int lo = ch * 4;
-        const int hi = (F4_PER_HALF + ch) * 4;
-#pragma unroll
-        for (int m = 0; m < 2; ++m) {
-          const float send_p = (half == 0) ? acc[hi + m][c] : acc[lo + m][c];
-          const float send_t =
-              (half == 0) ? acc[hi + 2 + m][c] : acc[lo + 2 + m][c];
-          const float recv_p = __shfl_xor_sync(FULL_MASK, send_p, 16);
-          const float recv_t = __shfl_xor_sync(FULL_MASK, send_t, 16);
-          const float gp = (half == 0) ? acc[lo + m][c] : recv_p;
-          const float gt = (half == 0) ? acc[lo + 2 + m][c] : recv_t;
-          const float vp = (half == 0) ? recv_p : acc[hi + m][c];
-          const float vt = (half == 0) ? recv_t : acc[hi + 2 + m][c];
-          float s, ds;
-          silu_d01(gp, s, ds);
-          out4[m] = s * vp;
-          out4[2 + m] = ds * gt * vp + s * vt;
-        }
-        wh_f4[(half * F4_PER_HALF + ch) * H + c * 16 + lane16] =
-            make_float4(out4[0], out4[1], out4[2], out4[3]);
-      }
-    }
-    __syncwarp();
+    tile.store_gate(acc);
 
-    // Step 3: Dual Layer 2 ([2*B_EDGES, H] @ [H, 2H]) over permuted s_w1.
+    // Step 3: Dual Layer 2 ([2*B_EDGES, H] @ [H, 2H]) over permuted rows.
 #pragma unroll
     for (int b = 0; b < 2 * B_EDGES; ++b) {
 #pragma unroll
@@ -520,36 +480,7 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
       }
     }
 
-    __syncwarp();
-#pragma unroll
-    for (int c = 0; c < W_COLS; ++c) {
-#pragma unroll
-      for (int ch = 0; ch < F4_PER_HALF; ++ch) {
-        float dh[2], h[2];
-        const int lo = ch * 4;
-        const int hi = (F4_PER_HALF + ch) * 4;
-#pragma unroll
-        for (int m = 0; m < 2; ++m) {
-          const float send_p = (half == 0) ? acc[hi + m][c] : acc[lo + m][c];
-          const float send_t =
-              (half == 0) ? acc[hi + 2 + m][c] : acc[lo + 2 + m][c];
-          const float recv_p = __shfl_xor_sync(FULL_MASK, send_p, 16);
-          const float recv_t = __shfl_xor_sync(FULL_MASK, send_t, 16);
-          const float gp = (half == 0) ? acc[lo + m][c] : recv_p;
-          const float gt = (half == 0) ? acc[lo + 2 + m][c] : recv_t;
-          const float vp = (half == 0) ? recv_p : acc[hi + m][c];
-          const float vt = (half == 0) ? recv_t : acc[hi + 2 + m][c];
-          float s, ds;
-          silu_d01(gp, s, ds);
-          h[m] = s * vp;
-          dh[m] = ds * gt * vp + s * vt;
-        }
-        const int index = (half * F4_PER_HALF + ch) * H + c * 16 + lane16;
-
-        wh_f4[index] = make_float4(h[0], h[1], dh[0], dh[1]);
-      }
-    }
-    __syncwarp();
+    tile.store_gate(acc);
 
     // Step 4: Project values and directional slopes.
 
@@ -563,7 +494,7 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
 #pragma unroll 4
         for (int j = 0; j < H; ++j) {
           const float4 h = wh_f4[p * H + j];
-          const float w = s_w2[j * br.c_out + col];
+          const float w = tile.down[j * br.c_out + col];
           y.x += h.x * w;
           y.y += h.y * w;
           y.z += h.z * w;
@@ -586,6 +517,24 @@ __global__ void __launch_bounds__(N_WARPS* WARP_SIZE, MIN_BLKS)
   }
 }
 
+__device__ __forceinline__ float4 load_basis(const WeightVjp& br,
+                                             const float* centers,
+                                             int64_t first,
+                                             int64_t edges) {
+  const int lane = threadIdx.x & 31;
+  const float x = lane < 8 && first + lane < edges ? br.x[first + lane] : 0.f;
+  const float center = centers[lane & 15];
+  float values[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int index = (lane >> 4) * 4 + i;
+    const float input = __shfl_sync(FULL_MASK, x, index);
+    values[i] =
+        first + index < edges ? gaussian(input, center, br.coeff).x : 0.f;
+  }
+  return make_float4(values[0], values[1], values[2], values[3]);
+}
+
 template <int C_OUT>
 __global__ void __launch_bounds__(128, 3)
     weights_32_fp32_kernel(WeightGradients pack, int64_t E) {
@@ -601,33 +550,8 @@ __global__ void __launch_bounds__(128, 3)
   constexpr int ROWS_W1 = H / G::warps;
   constexpr int ROWS_W2 = H / G::warps;
 
-  constexpr size_t OFF_H1 = 0;
-  constexpr size_t OFF_GV = OFF_H1 + N_G4 * H * sizeof(float4);
-  constexpr size_t OFF_B = OFF_GV + N_G4 * (2 * H) * sizeof(float4);
-  constexpr size_t OFF_H2 = OFF_GV;
-  constexpr size_t OFF_GY = OFF_GV + N_G4 * H * sizeof(float4);
-
-  extern __shared__ unsigned char smem_raw[];
-  auto s_h1 = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_H1)[idx];
-  };
-  auto s_gv = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_GV)[idx];
-  };
-  auto s_b = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_B)[idx];
-  };
-  auto s_h2 = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_H2)[idx];
-  };
-  auto s_gy = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_GY)[idx];
-  };
-  const auto* s_w1 = reinterpret_cast<const float*>(smem_raw + G::w1);
-  const auto* s_w0 = reinterpret_cast<const float*>(smem_raw + G::w0);
-  const auto* s_w2 = reinterpret_cast<const float*>(smem_raw + G::w2);
-  const auto* s_c = reinterpret_cast<const float*>(smem_raw + G::centers);
-  G::stage(pack.br[blockIdx.y], smem_raw);
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  const G tile(pack.br[blockIdx.y], smem_raw);
 
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -636,7 +560,7 @@ __global__ void __launch_bounds__(128, 3)
   const int g0 = warp_id * 2;
   const int g1 = g0 + 1;
 
-  const float4* sw1_f4 = reinterpret_cast<const float4*>(s_w1);
+  const float4* sw1_f4 = reinterpret_cast<const float4*>(tile.hidden);
 
   float acc_w0[4][2]{};
   float acc_w1[8][H / 16]{};
@@ -651,44 +575,24 @@ __global__ void __launch_bounds__(128, 3)
     const bool full_tile = (valid_te == T_E);
     const int64_t e_base = tile_base + warp_id * 8;
 
-    // Step 1: RBF into persistent s_b (100% active across all 32 lanes).
-    float4 db_loc = make_float4(0, 0, 0, 0);
+    // Keep the Gaussian basis until the first weight reduction.
     if (e_base < E) {
-      const float* __restrict__ x = pack.br[blockIdx.y].x;
-      const float coeff = pack.br[blockIdx.y].coeff;
-      const float x_in =
-          (lane < 8 && (e_base + lane) < E) ? x[e_base + lane] : 0.0f;
-      const float ck = s_c[lane16];
-      float bv[4];
-#pragma unroll
-      for (int m = 0; m < 4; ++m) {
-        const int idx = half * 4 + m;
-        const float xe = __shfl_sync(FULL_MASK, x_in, idx);
-        if (e_base + idx < E) {
-          const float d = xe - ck;
-          const float b = expf(coeff * d * d);
-          bv[m] = b;
-
-        } else {
-          bv[m] = 0.0f;
-        }
-      }
-      s_b((g0 + half) * N_RBF + lane16) =
-          make_float4(bv[0], bv[1], bv[2], bv[3]);
+      tile.rbf[(g0 + half) * N_RBF + lane16] =
+          load_basis(pack.br[blockIdx.y], tile.center, e_base, E);
     }
     __syncwarp();
 
-    // Step 2: Layer 1 forward -> s_h1.
+    // Compute the first hidden layer.
     float4 dg1_0, dv1_0, dg1_1, dv1_1;
     if (e_base < E) {
       float4 g_0 = make_float4(0, 0, 0, 0), g_1 = make_float4(0, 0, 0, 0);
       float4 v_0 = make_float4(0, 0, 0, 0), v_1 = make_float4(0, 0, 0, 0);
 #pragma unroll 4
       for (int k = 0; k < N_RBF; ++k) {
-        const float4 b0 = s_b(g0 * N_RBF + k);
-        const float4 b1 = s_b(g1 * N_RBF + k);
-        const float wg = s_w0[k * W0_STRIDE + lane];
-        const float wv = s_w0[k * W0_STRIDE + H + lane];
+        const float4 b0 = tile.rbf[g0 * N_RBF + k];
+        const float4 b1 = tile.rbf[g1 * N_RBF + k];
+        const float wg = tile.up[k * W0_STRIDE + lane];
+        const float wv = tile.up[k * W0_STRIDE + H + lane];
         g_0.x += b0.x * wg;
         g_0.y += b0.y * wg;
         g_0.z += b0.z * wg;
@@ -706,22 +610,22 @@ __global__ void __launch_bounds__(128, 3)
         v_1.z += b1.z * wv;
         v_1.w += b1.w * wv;
       }
-      s_h1(g0 * H + lane) = swiglu_d01_f4(g_0, v_0, dg1_0, dv1_0);
-      s_h1(g1 * H + lane) = swiglu_d01_f4(g_1, v_1, dg1_1, dv1_1);
+      tile.h1[g0 * H + lane] = swiglu_d01_f4(g_0, v_0, dg1_0, dv1_0);
+      tile.h1[g1 * H + lane] = swiglu_d01_f4(g_1, v_1, dg1_1, dv1_1);
     }
     __syncwarp();
 
-    // Step 3: Layer 2 forward -> s_h2 (aliased with s_gv) + load s_gy.
+    // Project the second layer and load its output adjoints.
     float4 dg2_0, dv2_0, dg2_1, dv2_1;
     if (e_base < E) {
       float4 g_0 = make_float4(0, 0, 0, 0), g_1 = make_float4(0, 0, 0, 0);
       float4 v_0 = make_float4(0, 0, 0, 0), v_1 = make_float4(0, 0, 0, 0);
 #pragma unroll 8
       for (int i = 0; i < H; ++i) {
-        const float4 h0 = s_h1(g0 * H + i);
-        const float4 h1 = s_h1(g1 * H + i);
-        const float wg = s_w1[i * W1_STRIDE + lane];
-        const float wv = s_w1[i * W1_STRIDE + H + lane];
+        const float4 h0 = tile.h1[g0 * H + i];
+        const float4 h1 = tile.h1[g1 * H + i];
+        const float wg = tile.hidden[i * W1_STRIDE + lane];
+        const float wv = tile.hidden[i * W1_STRIDE + H + lane];
         g_0.x += h0.x * wg;
         g_0.y += h0.y * wg;
         g_0.z += h0.z * wg;
@@ -739,8 +643,8 @@ __global__ void __launch_bounds__(128, 3)
         v_1.z += h1.z * wv;
         v_1.w += h1.w * wv;
       }
-      s_h2(g0 * H + lane) = swiglu_d01_f4(g_0, v_0, dg2_0, dv2_0);
-      s_h2(g1 * H + lane) = swiglu_d01_f4(g_1, v_1, dg2_1, dv2_1);
+      tile.h2[g0 * H + lane] = swiglu_d01_f4(g_0, v_0, dg2_0, dv2_0);
+      tile.h2[g1 * H + lane] = swiglu_d01_f4(g_1, v_1, dg2_1, dv2_1);
 
       if (lane16 < C_OUT) {
         const float* __restrict__ gy = pack.br[blockIdx.y].value_grad;
@@ -750,46 +654,32 @@ __global__ void __launch_bounds__(128, 3)
           const int64_t e = e_base + half * 4 + m;
           gyv[m] = (e < E) ? gy[e * C_OUT + lane16] : 0.0f;
         }
-        s_gy((g0 + half) * C_OUT + lane16) =
+        tile.gy[(g0 + half) * C_OUT + lane16] =
             make_float4(gyv[0], gyv[1], gyv[2], gyv[3]);
       }
     }
     __syncthreads();
 
-    // Stage A1: Accumulate dW2 + compute hbar2 before overwriting s_h2/s_gy.
+    // Finish the output contraction before reusing both planes.
     if (lane < C_OUT) {
       const int row_base = warp_id * ROWS_W2;
-      if (full_tile) {
-#pragma unroll 2
-        for (int g = 0; g < N_G4; ++g) {
-          const float4 gy4 = s_gy(g * C_OUT + lane);
+      reduce_groups<N_G4>(full_tile, valid_g4, [&](int g) {
+        const float4 gy = tile.gy[g * C_OUT + lane];
 #pragma unroll
-          for (int r = 0; r < ROWS_W2; ++r) {
-            const float4 h2r = s_h2(g * H + row_base + r);
-            acc_w2[r] +=
-                h2r.x * gy4.x + h2r.y * gy4.y + h2r.z * gy4.z + h2r.w * gy4.w;
-          }
+        for (int r = 0; r < ROWS_W2; ++r) {
+          const float4 h = tile.h2[g * H + row_base + r];
+          acc_w2[r] += h.x * gy.x + h.y * gy.y + h.z * gy.z + h.w * gy.w;
         }
-      } else {
-        for (int g = 0; g < valid_g4; ++g) {
-          const float4 gy4 = s_gy(g * C_OUT + lane);
-#pragma unroll
-          for (int r = 0; r < ROWS_W2; ++r) {
-            const float4 h2r = s_h2(g * H + row_base + r);
-            acc_w2[r] +=
-                h2r.x * gy4.x + h2r.y * gy4.y + h2r.z * gy4.z + h2r.w * gy4.w;
-          }
-        }
-      }
+      });
     }
 
     float4 hb2_0 = make_float4(0, 0, 0, 0), hb2_1 = make_float4(0, 0, 0, 0);
     if (e_base < E) {
 #pragma unroll
       for (int c = 0; c < C_OUT; ++c) {
-        const float4 gy0 = s_gy(g0 * C_OUT + c);
-        const float4 gy1 = s_gy(g1 * C_OUT + c);
-        const float w = s_w2[lane * W2_STRIDE + c];
+        const float4 gy0 = tile.gy[g0 * C_OUT + c];
+        const float4 gy1 = tile.gy[g1 * C_OUT + c];
+        const float w = tile.down[lane * W2_STRIDE + c];
         hb2_0.x += gy0.x * w;
         hb2_0.y += gy0.y * w;
         hb2_0.z += gy0.z * w;
@@ -802,30 +692,29 @@ __global__ void __launch_bounds__(128, 3)
     }
     __syncthreads();
 
-    // Step 4: Layer 2 SwiGLU reverse -> s_gv.
+    // The second gate adjoint replaces the output projection.
     if (e_base < E) {
-      s_gv(g0 * (2 * H) + lane) = mul4(hb2_0, dg2_0);
-      s_gv(g1 * (2 * H) + lane) = mul4(hb2_1, dg2_1);
-      s_gv(g0 * (2 * H) + H + lane) = mul4(hb2_0, dv2_0);
-      s_gv(g1 * (2 * H) + H + lane) = mul4(hb2_1, dv2_1);
+      tile.gv[g0 * (2 * H) + lane] = mul4(hb2_0, dg2_0);
+      tile.gv[g1 * (2 * H) + lane] = mul4(hb2_1, dg2_1);
+      tile.gv[g0 * (2 * H) + H + lane] = mul4(hb2_0, dv2_0);
+      tile.gv[g1 * (2 * H) + H + lane] = mul4(hb2_1, dv2_1);
     }
     __syncthreads();
 
-    // Step 5: Layer 2 linear reverse (float4 sw1_f4) + Stage A2: dW1 (R=8,
-    // C=2).
+    // Propagate layer 2 adjoints and accumulate dW1 in 8-by-2 tiles.
     float4 hb1_0 = make_float4(0, 0, 0, 0), hb1_1 = make_float4(0, 0, 0, 0);
     if (e_base < E) {
 #pragma unroll 8
       for (int j4 = 0; j4 < 16; ++j4) {
         const int j = j4 * 4;
-        const float4 g0a = s_gv(g0 * (2 * H) + j + 0);
-        const float4 g0b = s_gv(g0 * (2 * H) + j + 1);
-        const float4 g0c = s_gv(g0 * (2 * H) + j + 2);
-        const float4 g0d = s_gv(g0 * (2 * H) + j + 3);
-        const float4 g1a = s_gv(g1 * (2 * H) + j + 0);
-        const float4 g1b = s_gv(g1 * (2 * H) + j + 1);
-        const float4 g1c = s_gv(g1 * (2 * H) + j + 2);
-        const float4 g1d = s_gv(g1 * (2 * H) + j + 3);
+        const float4 g0a = tile.gv[g0 * (2 * H) + j + 0];
+        const float4 g0b = tile.gv[g0 * (2 * H) + j + 1];
+        const float4 g0c = tile.gv[g0 * (2 * H) + j + 2];
+        const float4 g0d = tile.gv[g0 * (2 * H) + j + 3];
+        const float4 g1a = tile.gv[g1 * (2 * H) + j + 0];
+        const float4 g1b = tile.gv[g1 * (2 * H) + j + 1];
+        const float4 g1c = tile.gv[g1 * (2 * H) + j + 2];
+        const float4 g1d = tile.gv[g1 * (2 * H) + j + 3];
         const float4 w = sw1_f4[lane * W1_F4 + j4];
         hb1_0.x += g0a.x * w.x + g0b.x * w.y + g0c.x * w.z + g0d.x * w.w;
         hb1_0.y += g0a.y * w.x + g0b.y * w.y + g0c.y * w.z + g0d.y * w.w;
@@ -841,18 +730,18 @@ __global__ void __launch_bounds__(128, 3)
     {
       const int row_base = warp_id * ROWS_W1;
       if (full_tile) {
-        float4 gv0 = s_gv(0 * (2 * H) + lane);
-        float4 gv1 = s_gv(0 * (2 * H) + 32 + lane);
+        float4 gv0 = tile.gv[0 * (2 * H) + lane];
+        float4 gv1 = tile.gv[0 * (2 * H) + 32 + lane];
 #pragma unroll 2
         for (int g = 0; g < N_G4; ++g) {
-          float4 n0v, n1v;
+          float4 n0v = gv0, n1v = gv1;
           if (g + 1 < N_G4) {
-            n0v = s_gv((g + 1) * (2 * H) + lane);
-            n1v = s_gv((g + 1) * (2 * H) + 32 + lane);
+            n0v = tile.gv[(g + 1) * (2 * H) + lane];
+            n1v = tile.gv[(g + 1) * (2 * H) + 32 + lane];
           }
 #pragma unroll
           for (int r = 0; r < ROWS_W1; ++r) {
-            const float4 h1r = s_h1(g * H + row_base + r);
+            const float4 h1r = tile.h1[g * H + row_base + r];
             acc_w1[r][0] +=
                 h1r.x * gv0.x + h1r.y * gv0.y + h1r.z * gv0.z + h1r.w * gv0.w;
             acc_w1[r][1] +=
@@ -863,11 +752,11 @@ __global__ void __launch_bounds__(128, 3)
         }
       } else {
         for (int g = 0; g < valid_g4; ++g) {
-          const float4 gv0 = s_gv(g * (2 * H) + lane);
-          const float4 gv1 = s_gv(g * (2 * H) + 32 + lane);
+          const float4 gv0 = tile.gv[g * (2 * H) + lane];
+          const float4 gv1 = tile.gv[g * (2 * H) + 32 + lane];
 #pragma unroll
           for (int r = 0; r < ROWS_W1; ++r) {
-            const float4 h1r = s_h1(g * H + row_base + r);
+            const float4 h1r = tile.h1[g * H + row_base + r];
             acc_w1[r][0] +=
                 h1r.x * gv0.x + h1r.y * gv0.y + h1r.z * gv0.z + h1r.w * gv0.w;
             acc_w1[r][1] +=
@@ -878,12 +767,12 @@ __global__ void __launch_bounds__(128, 3)
     }
     __syncthreads();
 
-    // Stage B: Layer 1 SwiGLU reverse -> s_gv (s_b and db_loc already live).
+    // The first gate adjoint shares storage with the second.
     if (e_base < E) {
-      s_gv(g0 * (2 * H) + lane) = mul4(hb1_0, dg1_0);
-      s_gv(g1 * (2 * H) + lane) = mul4(hb1_1, dg1_1);
-      s_gv(g0 * (2 * H) + H + lane) = mul4(hb1_0, dv1_0);
-      s_gv(g1 * (2 * H) + H + lane) = mul4(hb1_1, dv1_1);
+      tile.gv[g0 * (2 * H) + lane] = mul4(hb1_0, dg1_0);
+      tile.gv[g1 * (2 * H) + lane] = mul4(hb1_1, dg1_1);
+      tile.gv[g0 * (2 * H) + H + lane] = mul4(hb1_0, dv1_0);
+      tile.gv[g1 * (2 * H) + H + lane] = mul4(hb1_1, dv1_1);
     }
     __syncthreads();
 
@@ -891,18 +780,18 @@ __global__ void __launch_bounds__(128, 3)
     {
       const int row_base = warp_id * ROWS_W0;
       if (full_tile) {
-        float4 gv0 = s_gv(0 * (2 * H) + lane);
-        float4 gv1 = s_gv(0 * (2 * H) + 32 + lane);
+        float4 gv0 = tile.gv[0 * (2 * H) + lane];
+        float4 gv1 = tile.gv[0 * (2 * H) + 32 + lane];
 #pragma unroll 2
         for (int g = 0; g < N_G4; ++g) {
-          float4 n0v, n1v;
+          float4 n0v = gv0, n1v = gv1;
           if (g + 1 < N_G4) {
-            n0v = s_gv((g + 1) * (2 * H) + lane);
-            n1v = s_gv((g + 1) * (2 * H) + 32 + lane);
+            n0v = tile.gv[(g + 1) * (2 * H) + lane];
+            n1v = tile.gv[(g + 1) * (2 * H) + 32 + lane];
           }
 #pragma unroll
           for (int r = 0; r < ROWS_W0; ++r) {
-            const float4 br = s_b(g * N_RBF + row_base + r);
+            const float4 br = tile.rbf[g * N_RBF + row_base + r];
             acc_w0[r][0] +=
                 br.x * gv0.x + br.y * gv0.y + br.z * gv0.z + br.w * gv0.w;
             acc_w0[r][1] +=
@@ -913,11 +802,11 @@ __global__ void __launch_bounds__(128, 3)
         }
       } else {
         for (int g = 0; g < valid_g4; ++g) {
-          const float4 gv0 = s_gv(g * (2 * H) + lane);
-          const float4 gv1 = s_gv(g * (2 * H) + 32 + lane);
+          const float4 gv0 = tile.gv[g * (2 * H) + lane];
+          const float4 gv1 = tile.gv[g * (2 * H) + 32 + lane];
 #pragma unroll
           for (int r = 0; r < ROWS_W0; ++r) {
-            const float4 br = s_b(g * N_RBF + row_base + r);
+            const float4 br = tile.rbf[g * N_RBF + row_base + r];
             acc_w0[r][0] +=
                 br.x * gv0.x + br.y * gv0.y + br.z * gv0.z + br.w * gv0.w;
             acc_w0[r][1] +=
@@ -946,32 +835,8 @@ __global__ void __launch_bounds__(256, 1)
   constexpr int W1_F4 = W1_STRIDE / 4;
   constexpr int W2_STRIDE = G::output_stride;
 
-  constexpr size_t OFF_H1 = 0;
-  constexpr size_t OFF_GV = OFF_H1 + N_G4 * H * sizeof(float4);
-  constexpr size_t OFF_H2 = OFF_GV;
-  constexpr size_t OFF_GY = OFF_GV + N_G4 * H * sizeof(float4);
-
-  extern __shared__ unsigned char smem_raw[];
-  auto s_h1 = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_H1)[idx];
-  };
-  auto s_gv = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_GV)[idx];
-  };
-  auto s_h2 = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_H2)[idx];
-  };
-  auto s_gy = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_GY)[idx];
-  };
-  auto s_b_re = [&](int idx) __attribute__((always_inline)) -> float4& {
-    return reinterpret_cast<float4*>(smem_raw + OFF_H1)[idx];
-  };
-  const auto* s_w1 = reinterpret_cast<const float*>(smem_raw + G::w1);
-  const auto* s_w0 = reinterpret_cast<const float*>(smem_raw + G::w0);
-  const auto* s_w2 = reinterpret_cast<const float*>(smem_raw + G::w2);
-  const auto* s_c = reinterpret_cast<const float*>(smem_raw + G::centers);
-  G::stage(pack.br[blockIdx.y], smem_raw);
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  const G tile(pack.br[blockIdx.y], smem_raw);
 
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -982,7 +847,7 @@ __global__ void __launch_bounds__(256, 1)
   const int n0 = lane;
   const int n1 = lane + 32;
 
-  const float4* sw1_f4 = reinterpret_cast<const float4*>(s_w1);
+  const float4* sw1_f4 = reinterpret_cast<const float4*>(tile.hidden);
 
   float acc_w0[4][2]{};
   float acc_w1[8][H / 16]{};
@@ -997,51 +862,36 @@ __global__ void __launch_bounds__(256, 1)
     const bool full_tile = (valid_te == T_E);
     const int64_t e_base = tile_base + warp_id * 8;
 
-    // Step 1: RBF into warp's own s_h2 slice (no cross-warp overlap).
+    // Each warp owns one disjoint slice of the hidden plane.
     if (e_base < E) {
-      const float* __restrict__ x = pack.br[blockIdx.y].x;
-      const float coeff = pack.br[blockIdx.y].coeff;
-      const float x_in =
-          (lane < 8 && (e_base + lane) < E) ? x[e_base + lane] : 0.0f;
-      const float ck = s_c[lane16];
-      float bv[4];
-#pragma unroll
-      for (int m = 0; m < 4; ++m) {
-        const int idx = half * 4 + m;
-        const float xe = __shfl_sync(FULL_MASK, x_in, idx);
-        if (e_base + idx < E) {
-          const float d = xe - ck;
-          bv[m] = expf(coeff * d * d);
-        } else {
-          bv[m] = 0.0f;
-        }
-      }
-      s_h2((g0 + half) * H + lane16) = make_float4(bv[0], bv[1], bv[2], bv[3]);
+      tile.h2[(g0 + half) * H + lane16] =
+          load_basis(pack.br[blockIdx.y], tile.center, e_base, E);
     }
     __syncwarp();
 
-    // Step 2: Layer 1 forward (pipelined, 2 neurons/lane).
+    // Pipeline two first-layer neurons per lane.
     float4 dg1_m[2][2], dv1_m[2][2];
     if (e_base < E) {
       float4 g_00 = make_float4(0, 0, 0, 0), g_01 = make_float4(0, 0, 0, 0);
       float4 g_10 = make_float4(0, 0, 0, 0), g_11 = make_float4(0, 0, 0, 0);
       float4 v_00 = make_float4(0, 0, 0, 0), v_01 = make_float4(0, 0, 0, 0);
       float4 v_10 = make_float4(0, 0, 0, 0), v_11 = make_float4(0, 0, 0, 0);
-      float4 b0 = s_h2(g0 * H + 0), b1 = s_h2(g1 * H + 0);
-      float wg0 = s_w0[0 * W0_STRIDE + n0], wg1 = s_w0[0 * W0_STRIDE + n1];
-      float wv0 = s_w0[0 * W0_STRIDE + H + n0],
-            wv1 = s_w0[0 * W0_STRIDE + H + n1];
+      float4 b0 = tile.h2[g0 * H + 0], b1 = tile.h2[g1 * H + 0];
+      float wg0 = tile.up[0 * W0_STRIDE + n0],
+            wg1 = tile.up[0 * W0_STRIDE + n1];
+      float wv0 = tile.up[0 * W0_STRIDE + H + n0],
+            wv1 = tile.up[0 * W0_STRIDE + H + n1];
 #pragma unroll 2
       for (int k = 0; k < N_RBF; ++k) {
-        float4 nb0, nb1;
-        float nwg0, nwg1, nwv0, nwv1;
+        float4 nb0 = b0, nb1 = b1;
+        float nwg0 = wg0, nwg1 = wg1, nwv0 = wv0, nwv1 = wv1;
         if (k + 1 < N_RBF) {
-          nb0 = s_h2(g0 * H + k + 1);
-          nb1 = s_h2(g1 * H + k + 1);
-          nwg0 = s_w0[(k + 1) * W0_STRIDE + n0];
-          nwg1 = s_w0[(k + 1) * W0_STRIDE + n1];
-          nwv0 = s_w0[(k + 1) * W0_STRIDE + H + n0];
-          nwv1 = s_w0[(k + 1) * W0_STRIDE + H + n1];
+          nb0 = tile.h2[g0 * H + k + 1];
+          nb1 = tile.h2[g1 * H + k + 1];
+          nwg0 = tile.up[(k + 1) * W0_STRIDE + n0];
+          nwg1 = tile.up[(k + 1) * W0_STRIDE + n1];
+          nwv0 = tile.up[(k + 1) * W0_STRIDE + H + n0];
+          nwv1 = tile.up[(k + 1) * W0_STRIDE + H + n1];
         }
         g_00.x += b0.x * wg0;
         g_00.y += b0.y * wg0;
@@ -1082,35 +932,40 @@ __global__ void __launch_bounds__(256, 1)
         wv0 = nwv0;
         wv1 = nwv1;
       }
-      s_h1(g0 * H + n0) = swiglu_d01_f4(g_00, v_00, dg1_m[0][0], dv1_m[0][0]);
-      s_h1(g1 * H + n0) = swiglu_d01_f4(g_01, v_01, dg1_m[0][1], dv1_m[0][1]);
-      s_h1(g0 * H + n1) = swiglu_d01_f4(g_10, v_10, dg1_m[1][0], dv1_m[1][0]);
-      s_h1(g1 * H + n1) = swiglu_d01_f4(g_11, v_11, dg1_m[1][1], dv1_m[1][1]);
+      tile.h1[g0 * H + n0] =
+          swiglu_d01_f4(g_00, v_00, dg1_m[0][0], dv1_m[0][0]);
+      tile.h1[g1 * H + n0] =
+          swiglu_d01_f4(g_01, v_01, dg1_m[0][1], dv1_m[0][1]);
+      tile.h1[g0 * H + n1] =
+          swiglu_d01_f4(g_10, v_10, dg1_m[1][0], dv1_m[1][0]);
+      tile.h1[g1 * H + n1] =
+          swiglu_d01_f4(g_11, v_11, dg1_m[1][1], dv1_m[1][1]);
     }
     __syncwarp();
 
-    // Step 3: Layer 2 forward (pipelined) -> s_h2 + load s_gy.
+    // Pipeline the second projection and load its output adjoints.
     float4 dg2_m[2][2], dv2_m[2][2];
     if (e_base < E) {
       float4 g_00 = make_float4(0, 0, 0, 0), g_01 = make_float4(0, 0, 0, 0);
       float4 g_10 = make_float4(0, 0, 0, 0), g_11 = make_float4(0, 0, 0, 0);
       float4 v_00 = make_float4(0, 0, 0, 0), v_01 = make_float4(0, 0, 0, 0);
       float4 v_10 = make_float4(0, 0, 0, 0), v_11 = make_float4(0, 0, 0, 0);
-      float4 h0 = s_h1(g0 * H + 0), h1 = s_h1(g1 * H + 0);
-      float wg0 = s_w1[0 * W1_STRIDE + n0], wg1 = s_w1[0 * W1_STRIDE + n1];
-      float wv0 = s_w1[0 * W1_STRIDE + H + n0],
-            wv1 = s_w1[0 * W1_STRIDE + H + n1];
+      float4 h0 = tile.h1[g0 * H + 0], h1 = tile.h1[g1 * H + 0];
+      float wg0 = tile.hidden[0 * W1_STRIDE + n0],
+            wg1 = tile.hidden[0 * W1_STRIDE + n1];
+      float wv0 = tile.hidden[0 * W1_STRIDE + H + n0],
+            wv1 = tile.hidden[0 * W1_STRIDE + H + n1];
 #pragma unroll 8
       for (int i = 0; i < H; ++i) {
-        float4 nh0, nh1;
-        float nwg0, nwg1, nwv0, nwv1;
+        float4 nh0 = h0, nh1 = h1;
+        float nwg0 = wg0, nwg1 = wg1, nwv0 = wv0, nwv1 = wv1;
         if (i + 1 < H) {
-          nh0 = s_h1(g0 * H + i + 1);
-          nh1 = s_h1(g1 * H + i + 1);
-          nwg0 = s_w1[(i + 1) * W1_STRIDE + n0];
-          nwg1 = s_w1[(i + 1) * W1_STRIDE + n1];
-          nwv0 = s_w1[(i + 1) * W1_STRIDE + H + n0];
-          nwv1 = s_w1[(i + 1) * W1_STRIDE + H + n1];
+          nh0 = tile.h1[g0 * H + i + 1];
+          nh1 = tile.h1[g1 * H + i + 1];
+          nwg0 = tile.hidden[(i + 1) * W1_STRIDE + n0];
+          nwg1 = tile.hidden[(i + 1) * W1_STRIDE + n1];
+          nwv0 = tile.hidden[(i + 1) * W1_STRIDE + H + n0];
+          nwv1 = tile.hidden[(i + 1) * W1_STRIDE + H + n1];
         }
         g_00.x += h0.x * wg0;
         g_00.y += h0.y * wg0;
@@ -1151,10 +1006,14 @@ __global__ void __launch_bounds__(256, 1)
         wv0 = nwv0;
         wv1 = nwv1;
       }
-      s_h2(g0 * H + n0) = swiglu_d01_f4(g_00, v_00, dg2_m[0][0], dv2_m[0][0]);
-      s_h2(g1 * H + n0) = swiglu_d01_f4(g_01, v_01, dg2_m[0][1], dv2_m[0][1]);
-      s_h2(g0 * H + n1) = swiglu_d01_f4(g_10, v_10, dg2_m[1][0], dv2_m[1][0]);
-      s_h2(g1 * H + n1) = swiglu_d01_f4(g_11, v_11, dg2_m[1][1], dv2_m[1][1]);
+      tile.h2[g0 * H + n0] =
+          swiglu_d01_f4(g_00, v_00, dg2_m[0][0], dv2_m[0][0]);
+      tile.h2[g1 * H + n0] =
+          swiglu_d01_f4(g_01, v_01, dg2_m[0][1], dv2_m[0][1]);
+      tile.h2[g0 * H + n1] =
+          swiglu_d01_f4(g_10, v_10, dg2_m[1][0], dv2_m[1][0]);
+      tile.h2[g1 * H + n1] =
+          swiglu_d01_f4(g_11, v_11, dg2_m[1][1], dv2_m[1][1]);
 
       const float* __restrict__ gy = pack.br[blockIdx.y].value_grad;
       if constexpr (C_OUT <= 16) {
@@ -1165,7 +1024,7 @@ __global__ void __launch_bounds__(256, 1)
             const int64_t e = e_base + half * 4 + m;
             gyv[m] = (e < E) ? gy[e * C_OUT + lane16] : 0.0f;
           }
-          s_gy((g0 + half) * C_OUT + lane16) =
+          tile.gy[(g0 + half) * C_OUT + lane16] =
               make_float4(gyv[0], gyv[1], gyv[2], gyv[3]);
         }
       } else {
@@ -1178,29 +1037,31 @@ __global__ void __launch_bounds__(256, 1)
             gy0[m] = (e0 < E) ? gy[e0 * C_OUT + lane] : 0.0f;
             gy1[m] = (e1 < E) ? gy[e1 * C_OUT + lane] : 0.0f;
           }
-          s_gy(g0 * C_OUT + lane) = make_float4(gy0[0], gy0[1], gy0[2], gy0[3]);
-          s_gy(g1 * C_OUT + lane) = make_float4(gy1[0], gy1[1], gy1[2], gy1[3]);
+          tile.gy[g0 * C_OUT + lane] =
+              make_float4(gy0[0], gy0[1], gy0[2], gy0[3]);
+          tile.gy[g1 * C_OUT + lane] =
+              make_float4(gy1[0], gy1[1], gy1[2], gy1[3]);
         }
       }
     }
     __syncthreads();
 
-    // Stage A1: Accumulate dW2 (2-way split-K when C_OUT <= 16) + hbar2.
+    // Accumulate dW2 and hbar2. Up to 16 channels use a two-way split.
     if constexpr (C_OUT <= 16) {
       if (lane16 < C_OUT) {
         const int row_base = warp_id * 8;
         if (full_tile) {
-          float4 gy4 = s_gy((half * 8) * C_OUT + lane16);
+          float4 gy4 = tile.gy[(half * 8) * C_OUT + lane16];
 #pragma unroll 2
           for (int k = 0; k < 8; ++k) {
             const int g = half * 8 + k;
-            float4 ngy;
+            float4 ngy = gy4;
             if (k + 1 < 8) {
-              ngy = s_gy((g + 1) * C_OUT + lane16);
+              ngy = tile.gy[(g + 1) * C_OUT + lane16];
             }
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
-              const float4 h2r = s_h2(g * H + row_base + r);
+              const float4 h2r = tile.h2[g * H + row_base + r];
               acc_w2[r] +=
                   h2r.x * gy4.x + h2r.y * gy4.y + h2r.z * gy4.z + h2r.w * gy4.w;
             }
@@ -1208,10 +1069,10 @@ __global__ void __launch_bounds__(256, 1)
           }
         } else {
           for (int g = half; g < valid_g4; g += 2) {
-            const float4 gy4 = s_gy(g * C_OUT + lane16);
+            const float4 gy4 = tile.gy[g * C_OUT + lane16];
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
-              const float4 h2r = s_h2(g * H + row_base + r);
+              const float4 h2r = tile.h2[g * H + row_base + r];
               acc_w2[r] +=
                   h2r.x * gy4.x + h2r.y * gy4.y + h2r.z * gy4.z + h2r.w * gy4.w;
             }
@@ -1222,16 +1083,16 @@ __global__ void __launch_bounds__(256, 1)
       if (lane < C_OUT) {
         const int row_base = warp_id * 8;
         if (full_tile) {
-          float4 gy4 = s_gy(0 * C_OUT + lane);
+          float4 gy4 = tile.gy[0 * C_OUT + lane];
 #pragma unroll 2
           for (int g = 0; g < N_G4; ++g) {
-            float4 ngy;
+            float4 ngy = gy4;
             if (g + 1 < N_G4) {
-              ngy = s_gy((g + 1) * C_OUT + lane);
+              ngy = tile.gy[(g + 1) * C_OUT + lane];
             }
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
-              const float4 h2r = s_h2(g * H + row_base + r);
+              const float4 h2r = tile.h2[g * H + row_base + r];
               acc_w2[r] +=
                   h2r.x * gy4.x + h2r.y * gy4.y + h2r.z * gy4.z + h2r.w * gy4.w;
             }
@@ -1239,10 +1100,10 @@ __global__ void __launch_bounds__(256, 1)
           }
         } else {
           for (int g = 0; g < valid_g4; ++g) {
-            const float4 gy4 = s_gy(g * C_OUT + lane);
+            const float4 gy4 = tile.gy[g * C_OUT + lane];
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
-              const float4 h2r = s_h2(g * H + row_base + r);
+              const float4 h2r = tile.h2[g * H + row_base + r];
               acc_w2[r] +=
                   h2r.x * gy4.x + h2r.y * gy4.y + h2r.z * gy4.z + h2r.w * gy4.w;
             }
@@ -1256,10 +1117,10 @@ __global__ void __launch_bounds__(256, 1)
     if (e_base < E) {
 #pragma unroll 2
       for (int c = 0; c < C_OUT; ++c) {
-        const float4 gy0 = s_gy(g0 * C_OUT + c);
-        const float4 gy1 = s_gy(g1 * C_OUT + c);
-        const float w0 = s_w2[n0 * W2_STRIDE + c];
-        const float w1 = s_w2[n1 * W2_STRIDE + c];
+        const float4 gy0 = tile.gy[g0 * C_OUT + c];
+        const float4 gy1 = tile.gy[g1 * C_OUT + c];
+        const float w0 = tile.down[n0 * W2_STRIDE + c];
+        const float w1 = tile.down[n1 * W2_STRIDE + c];
         hb2_00.x += gy0.x * w0;
         hb2_00.y += gy0.y * w0;
         hb2_00.z += gy0.z * w0;
@@ -1280,33 +1141,33 @@ __global__ void __launch_bounds__(256, 1)
     }
     __syncthreads();
 
-    // Step 4: Layer 2 SwiGLU reverse -> s_gv.
+    // The second gate adjoint replaces the output projection.
     if (e_base < E) {
-      s_gv(g0 * (2 * H) + n0) = mul4(hb2_00, dg2_m[0][0]);
-      s_gv(g1 * (2 * H) + n0) = mul4(hb2_01, dg2_m[0][1]);
-      s_gv(g0 * (2 * H) + n1) = mul4(hb2_10, dg2_m[1][0]);
-      s_gv(g1 * (2 * H) + n1) = mul4(hb2_11, dg2_m[1][1]);
-      s_gv(g0 * (2 * H) + H + n0) = mul4(hb2_00, dv2_m[0][0]);
-      s_gv(g1 * (2 * H) + H + n0) = mul4(hb2_01, dv2_m[0][1]);
-      s_gv(g0 * (2 * H) + H + n1) = mul4(hb2_10, dv2_m[1][0]);
-      s_gv(g1 * (2 * H) + H + n1) = mul4(hb2_11, dv2_m[1][1]);
+      tile.gv[g0 * (2 * H) + n0] = mul4(hb2_00, dg2_m[0][0]);
+      tile.gv[g1 * (2 * H) + n0] = mul4(hb2_01, dg2_m[0][1]);
+      tile.gv[g0 * (2 * H) + n1] = mul4(hb2_10, dg2_m[1][0]);
+      tile.gv[g1 * (2 * H) + n1] = mul4(hb2_11, dg2_m[1][1]);
+      tile.gv[g0 * (2 * H) + H + n0] = mul4(hb2_00, dv2_m[0][0]);
+      tile.gv[g1 * (2 * H) + H + n0] = mul4(hb2_01, dv2_m[0][1]);
+      tile.gv[g0 * (2 * H) + H + n1] = mul4(hb2_10, dv2_m[1][0]);
+      tile.gv[g1 * (2 * H) + H + n1] = mul4(hb2_11, dv2_m[1][1]);
     }
     __syncthreads();
 
-    // Step 5: Interleaved g0/g1 Layer 2 linear reverse (float4 sw1_f4).
+    // Interleave the two second-layer gradients using float4 weight loads.
     float4 hb1_00 = make_float4(0, 0, 0, 0), hb1_01 = make_float4(0, 0, 0, 0);
     float4 hb1_10 = make_float4(0, 0, 0, 0), hb1_11 = make_float4(0, 0, 0, 0);
     if (e_base < E) {
-      float4 g0a = s_gv(g0 * (2 * H) + 0), g0b = s_gv(g0 * (2 * H) + 1);
-      float4 g0c = s_gv(g0 * (2 * H) + 2), g0d = s_gv(g0 * (2 * H) + 3);
+      float4 g0a = tile.gv[g0 * (2 * H) + 0], g0b = tile.gv[g0 * (2 * H) + 1];
+      float4 g0c = tile.gv[g0 * (2 * H) + 2], g0d = tile.gv[g0 * (2 * H) + 3];
       float4 w0 = sw1_f4[n0 * W1_F4 + 0], w1 = sw1_f4[n1 * W1_F4 + 0];
 #pragma unroll 8
       for (int j4 = 0; j4 < 32; ++j4) {
         const int j = j4 * 4;
-        const float4 g1a = s_gv(g1 * (2 * H) + j + 0);
-        const float4 g1b = s_gv(g1 * (2 * H) + j + 1);
-        const float4 g1c = s_gv(g1 * (2 * H) + j + 2);
-        const float4 g1d = s_gv(g1 * (2 * H) + j + 3);
+        const float4 g1a = tile.gv[g1 * (2 * H) + j + 0];
+        const float4 g1b = tile.gv[g1 * (2 * H) + j + 1];
+        const float4 g1c = tile.gv[g1 * (2 * H) + j + 2];
+        const float4 g1d = tile.gv[g1 * (2 * H) + j + 3];
         hb1_00.x += g0a.x * w0.x + g0b.x * w0.y + g0c.x * w0.z + g0d.x * w0.w;
         hb1_00.y += g0a.y * w0.x + g0b.y * w0.y + g0c.y * w0.z + g0d.y * w0.w;
         hb1_00.z += g0a.z * w0.x + g0b.z * w0.y + g0c.z * w0.z + g0d.z * w0.w;
@@ -1315,13 +1176,13 @@ __global__ void __launch_bounds__(256, 1)
         hb1_10.y += g0a.y * w1.x + g0b.y * w1.y + g0c.y * w1.z + g0d.y * w1.w;
         hb1_10.z += g0a.z * w1.x + g0b.z * w1.y + g0c.z * w1.z + g0d.z * w1.w;
         hb1_10.w += g0a.w * w1.x + g0b.w * w1.y + g0c.w * w1.z + g0d.w * w1.w;
-        float4 nw0, nw1;
+        float4 nw0 = w0, nw1 = w1;
         if (j4 + 1 < 32) {
           const int nj = (j4 + 1) * 4;
-          g0a = s_gv(g0 * (2 * H) + nj + 0);
-          g0b = s_gv(g0 * (2 * H) + nj + 1);
-          g0c = s_gv(g0 * (2 * H) + nj + 2);
-          g0d = s_gv(g0 * (2 * H) + nj + 3);
+          g0a = tile.gv[g0 * (2 * H) + nj + 0];
+          g0b = tile.gv[g0 * (2 * H) + nj + 1];
+          g0c = tile.gv[g0 * (2 * H) + nj + 2];
+          g0d = tile.gv[g0 * (2 * H) + nj + 3];
           nw0 = sw1_f4[n0 * W1_F4 + j4 + 1];
           nw1 = sw1_f4[n1 * W1_F4 + j4 + 1];
         }
@@ -1338,25 +1199,25 @@ __global__ void __launch_bounds__(256, 1)
       }
     }
 
-    // Stage A2: Column-pipelined dW1 (R=8, C=4).
+    // Pipeline the columns of an 8-by-4 tile of dW1.
     {
       const int row_base = warp_id * 8;
       if (full_tile) {
-        float4 gv_cur = s_gv(0 * (2 * H) + lane);
+        float4 gv_cur = tile.gv[0 * (2 * H) + lane];
 #pragma unroll 2
         for (int g = 0; g < N_G4; ++g) {
           float4 hr[8];
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
-            hr[r] = s_h1(g * H + row_base + r);
+            hr[r] = tile.h1[g * H + row_base + r];
           }
 #pragma unroll
           for (int c = 0; c < 4; ++c) {
-            float4 gv_nxt;
+            float4 gv_nxt = gv_cur;
             if (c + 1 < 4) {
-              gv_nxt = s_gv(g * (2 * H) + (c + 1) * WARP_SIZE + lane);
+              gv_nxt = tile.gv[g * (2 * H) + (c + 1) * WARP_SIZE + lane];
             } else if (g + 1 < N_G4) {
-              gv_nxt = s_gv((g + 1) * (2 * H) + lane);
+              gv_nxt = tile.gv[(g + 1) * (2 * H) + lane];
             }
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
@@ -1371,11 +1232,11 @@ __global__ void __launch_bounds__(256, 1)
           float4 hr[8];
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
-            hr[r] = s_h1(g * H + row_base + r);
+            hr[r] = tile.h1[g * H + row_base + r];
           }
 #pragma unroll
           for (int c = 0; c < 4; ++c) {
-            const float4 gv = s_gv(g * (2 * H) + c * WARP_SIZE + lane);
+            const float4 gv = tile.gv[g * (2 * H) + c * WARP_SIZE + lane];
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
               acc_w1[r][c] += hr[r].x * gv.x + hr[r].y * gv.y + hr[r].z * gv.z +
@@ -1387,39 +1248,19 @@ __global__ void __launch_bounds__(256, 1)
     }
     __syncthreads();
 
-    // Stage B: Recompute RBF into s_b_re (at OFF_H1) + Layer 1 SwiGLU reverse.
-    float4 db_loc = make_float4(0, 0, 0, 0);
+    // Recompute the Gaussian basis in the expired first hidden plane.
     if (e_base < E) {
-      const float* __restrict__ x = pack.br[blockIdx.y].x;
-      const float coeff = pack.br[blockIdx.y].coeff;
-      const float x_in =
-          (lane < 8 && (e_base + lane) < E) ? x[e_base + lane] : 0.0f;
-      const float ck = s_c[lane16];
-      float bv[4];
-#pragma unroll
-      for (int m = 0; m < 4; ++m) {
-        const int idx = half * 4 + m;
-        const float xe = __shfl_sync(FULL_MASK, x_in, idx);
-        if (e_base + idx < E) {
-          const float d = xe - ck;
-          const float b = expf(coeff * d * d);
-          bv[m] = b;
+      tile.rbf[(g0 + half) * N_RBF + lane16] =
+          load_basis(pack.br[blockIdx.y], tile.center, e_base, E);
 
-        } else {
-          bv[m] = 0.0f;
-        }
-      }
-      s_b_re((g0 + half) * N_RBF + lane16) =
-          make_float4(bv[0], bv[1], bv[2], bv[3]);
-
-      s_gv(g0 * (2 * H) + n0) = mul4(hb1_00, dg1_m[0][0]);
-      s_gv(g1 * (2 * H) + n0) = mul4(hb1_01, dg1_m[0][1]);
-      s_gv(g0 * (2 * H) + n1) = mul4(hb1_10, dg1_m[1][0]);
-      s_gv(g1 * (2 * H) + n1) = mul4(hb1_11, dg1_m[1][1]);
-      s_gv(g0 * (2 * H) + H + n0) = mul4(hb1_00, dv1_m[0][0]);
-      s_gv(g1 * (2 * H) + H + n0) = mul4(hb1_01, dv1_m[0][1]);
-      s_gv(g0 * (2 * H) + H + n1) = mul4(hb1_10, dv1_m[1][0]);
-      s_gv(g1 * (2 * H) + H + n1) = mul4(hb1_11, dv1_m[1][1]);
+      tile.gv[g0 * (2 * H) + n0] = mul4(hb1_00, dg1_m[0][0]);
+      tile.gv[g1 * (2 * H) + n0] = mul4(hb1_01, dg1_m[0][1]);
+      tile.gv[g0 * (2 * H) + n1] = mul4(hb1_10, dg1_m[1][0]);
+      tile.gv[g1 * (2 * H) + n1] = mul4(hb1_11, dg1_m[1][1]);
+      tile.gv[g0 * (2 * H) + H + n0] = mul4(hb1_00, dv1_m[0][0]);
+      tile.gv[g1 * (2 * H) + H + n0] = mul4(hb1_01, dv1_m[0][1]);
+      tile.gv[g0 * (2 * H) + H + n1] = mul4(hb1_10, dv1_m[1][0]);
+      tile.gv[g1 * (2 * H) + H + n1] = mul4(hb1_11, dv1_m[1][1]);
     }
     __syncthreads();
 
@@ -1428,19 +1269,19 @@ __global__ void __launch_bounds__(256, 1)
       const int row_base = (warp_id >> 1) * 4;
       const int col_base = (warp_id & 1) * 64 + lane;
       if (full_tile) {
-        float4 gv0 = s_gv(0 * (2 * H) + col_base);
-        float4 gv1 = s_gv(0 * (2 * H) + col_base + 32);
+        float4 gv0 = tile.gv[0 * (2 * H) + col_base];
+        float4 gv1 = tile.gv[0 * (2 * H) + col_base + 32];
 #pragma unroll 2
         for (int g = 0; g < N_G4; ++g) {
           float4 br[4];
 #pragma unroll
           for (int r = 0; r < 4; ++r) {
-            br[r] = s_b_re(g * N_RBF + row_base + r);
+            br[r] = tile.rbf[g * N_RBF + row_base + r];
           }
-          float4 n0v, n1v;
+          float4 n0v = gv0, n1v = gv1;
           if (g + 1 < N_G4) {
-            n0v = s_gv((g + 1) * (2 * H) + col_base);
-            n1v = s_gv((g + 1) * (2 * H) + col_base + 32);
+            n0v = tile.gv[(g + 1) * (2 * H) + col_base];
+            n1v = tile.gv[(g + 1) * (2 * H) + col_base + 32];
           }
 #pragma unroll
           for (int r = 0; r < 4; ++r) {
@@ -1454,11 +1295,11 @@ __global__ void __launch_bounds__(256, 1)
         }
       } else {
         for (int g = 0; g < valid_g4; ++g) {
-          const float4 gv0 = s_gv(g * (2 * H) + col_base);
-          const float4 gv1 = s_gv(g * (2 * H) + col_base + 32);
+          const float4 gv0 = tile.gv[g * (2 * H) + col_base];
+          const float4 gv1 = tile.gv[g * (2 * H) + col_base + 32];
 #pragma unroll
           for (int r = 0; r < 4; ++r) {
-            const float4 br = s_b_re(g * N_RBF + row_base + r);
+            const float4 br = tile.rbf[g * N_RBF + row_base + r];
             acc_w0[r][0] +=
                 br.x * gv0.x + br.y * gv0.y + br.z * gv0.z + br.w * gv0.w;
             acc_w0[r][1] +=
@@ -1489,9 +1330,7 @@ void project(const Projections& pack,
   for (int b = 0; b < count; ++b) {
     width = std::max(width, pack.br[b].c_out);
   }
-  const size_t smem =
-      sizeof(float) * (N_RBF * 2 * H + H * 2 * H + warps * H * edges * planes +
-                       H * width + N_RBF);
+  const auto smem = ProjectionTile<H, warps, edges, Slopes>::bytes(width);
   auto kernel = [] {
     if constexpr (Slopes) {
       return radial_mlp_2l_jvp_fp32_kernel<H, warps, edges, blocks, unroll>;

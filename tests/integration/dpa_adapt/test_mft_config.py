@@ -1,16 +1,88 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+"""Joint training configuration and the inherited auxiliary potential."""
+
+import json
 from pathlib import (
     Path,
 )
 
 import pytest
 
+from deepmd.train.workflow import (
+    resolve_training,
+)
 from dpa_adapt.mft import (
     MFTFineTuner,
 )
 
 
-def test_training_systems_and_outputs(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("name", "width", "intensive", "embedding"),
+    [("total_charge", 1, False, None), ("homo_lumo", 2, True, 17)],
+)
+def test_property_config(
+    name: str, width: int, intensive: bool, embedding: int | None
+) -> None:
+    """The property task gets a fresh fitting network and the source descriptor."""
+    auxiliary = {"type": "ener", "neuron": [32, 32], "seed": 1}
+    if embedding is not None:
+        auxiliary["dim_case_embd"] = embedding
+    tuner = MFTFineTuner(
+        "model.pt",
+        aux_branch="SPICE2",
+        type_map=["H", "C", "N", "O"],
+        fitting_net_params=auxiliary,
+        property_name=name,
+        task_dim=width,
+        intensive=intensive,
+    )
+    tuner.train_data = ["qm9"]
+    tuner.aux_data = ["spice2"]
+    descriptor = {
+        "type": "dpa3",
+        "activation_function": "silu",
+        "repflow": {"fix_stat_std": 0.7},
+    }
+    params = {"type_map": tuner.type_map, "descriptor": descriptor}
+    config = json.loads(json.dumps(tuner._build_config(params)))
+    model = config["model"]
+    assert model["shared_dict"]["shared_descriptor"] == {
+        **descriptor,
+        "trainable": True,
+    }
+    heads = model["model_dict"]
+    assert set(heads) == {"SPICE2", "property"}
+    assert heads["SPICE2"]["finetune_head"] == "SPICE2"
+    assert heads["SPICE2"]["fitting_net"] == auxiliary
+    assert heads["property"]["finetune_head"] == "RANDOM"
+    fitting = heads["property"]["fitting_net"]
+    assert fitting["type"] == "property"
+    assert fitting["property_name"] == name
+    assert fitting["task_dim"] == width
+    assert fitting["intensive"] is intensive
+    assert fitting["neuron"] == [240, 240, 240]
+    assert fitting["activation_function"] == "tanh"
+    assert fitting["seed"] == 42
+    assert fitting["dim_case_embd"] == 31
+
+    assert config["loss_dict"]["property"] == {
+        "type": "property",
+        "loss_func": "mse",
+        "metric": ["mae", "rmse"],
+    }
+    assert config["loss_dict"]["SPICE2"]["type"] == "ener"
+    assert "start_pref_f" in config["loss_dict"]["SPICE2"]
+    assert config["learning_rate"]["decay_steps"] == 1000
+    training = config["training"]
+    assert training["gradient_max_norm"] == 5.0
+    assert training["model_prob"] == {"SPICE2": 0.5, "property": 0.5}
+    data = training["data_dict"]
+    assert data["SPICE2"]["training_data"]["batch_size"] == "auto:128"
+    assert data["property"]["training_data"]["batch_size"] == "auto:512"
+
+
+def test_energy_config(tmp_path: Path) -> None:
+    """Both energy tasks inherit the source potential in the target element order."""
     tuner = MFTFineTuner(
         "model.pt",
         aux_branch="auxiliary",
@@ -24,28 +96,72 @@ def test_training_systems_and_outputs(tmp_path: Path) -> None:
     tuner.valid_data = ["valid1", "valid2"]
     params = {
         "type_map": ["O", "Cu"],
-        "descriptor": {"type": "dpa3", "exclude_types": [[1, 1]]},
+        "descriptor": {
+            "type": "hybrid",
+            "list": [
+                {
+                    "type": "dpa4",
+                    "exclude_types": [[1, 1]],
+                    "moe": {"n_experts": 0, "element": True},
+                    "trainable": False,
+                },
+                {"type": "dpa4", "exclude_types": [[0, 0]]},
+            ],
+        },
         "pair_exclude_types": [[0, 0]],
         "atom_exclude_types": [0],
         "preset_out_bias": {"energy": [-4.5, -3.0]},
-        "fitting_net": {"vacuum_ref": True},
+        "fitting_net": {"vacuum_ref": True, "dim_case_embd": 31},
     }
     config = tuner._build_config(params)
     model = config["model"]
-    assert model["shared_dict"]["shared_descriptor"]["exclude_types"] == [[0, 0]]
+    assert set(model["model_dict"]) == {"auxiliary", "DOWNSTREAM"}
     for branch in model["model_dict"].values():
+        assert branch["finetune_head"] == "auxiliary"
+        assert branch["type_map"] == "type_map"
+        assert branch["descriptor"] == "shared_descriptor"
         assert branch["pair_exclude_types"] == [[1, 1]]
         assert branch["atom_exclude_types"] == [1]
         assert branch["preset_out_bias"]["energy"] == [[-3.0], [-4.5]]
-        assert branch["fitting_net"]["vacuum_ref"]
-    assert config["training"]["save_ckpt"] == str(tmp_path / "model.ckpt")
-    data = config["training"]["data_dict"]
+        assert branch["fitting_net"] == {
+            "type": "ener",
+            "neuron": [240, 240, 240],
+            "vacuum_ref": True,
+            "dim_case_embd": 31,
+        }
+    assert config["learning_rate"]["decay_steps"] == 5000
+    loss = config["loss_dict"]
+    assert loss["DOWNSTREAM"] == loss["auxiliary"]
+    assert loss["auxiliary"] == {
+        "type": "ener",
+        "start_pref_e": 0.2,
+        "limit_pref_e": 20,
+        "start_pref_f": 100,
+        "limit_pref_f": 60,
+        "start_pref_v": 0.02,
+        "limit_pref_v": 1,
+    }
+    training = config["training"]
+    assert training["model_prob"] == {"auxiliary": 0.5, "DOWNSTREAM": 1.0}
+    assert training["save_ckpt"] == str(tmp_path / "model.ckpt")
+    data = training["data_dict"]
+    for group in data.values():
+        assert group["training_data"]["batch_size"] == "auto:32"
     assert data["DOWNSTREAM"]["training_data"]["systems"] == ["d1", "d2"]
     assert data["auxiliary"]["training_data"]["systems"] == ["a1", "a2", "a3"]
     assert data["DOWNSTREAM"]["validation_data"] == {
         "systems": ["valid1", "valid2"],
         "batch_size": "auto:32",
     }
+
+    # Exclusions follow the target map, but element slots identify source weights.
+    normalized, _ = resolve_training(config)
+    descriptor = normalized["model"]["model_dict"]["auxiliary"]["descriptor"]
+    first, second = descriptor["list"]
+    assert first["trainable"] and second["trainable"]
+    assert first["exclude_types"] == [[0, 0]]
+    assert second["exclude_types"] == [[1, 1]]
+    assert first["moe"]["element"] == ["O", "Cu"]
 
 
 def test_energy_reference_overrides() -> None:
@@ -99,10 +215,7 @@ def test_auxiliary_potential(
     from deepmd.train.prepare.finetune import (
         transfer_finetune_weights,
     )
-    from deepmd.train.workflow import (
-        resolve_training,
-    )
-    from dpa_adapt.trainer import (
+    from dpa_adapt.training import (
         load_pretrained,
     )
 
@@ -164,12 +277,18 @@ def test_auxiliary_potential(
     tuner.train_data = tuner.aux_data = systems_npy
     config = tuner._build_config(params)
     assert "preset_out_bias" not in config["model"]["model_dict"]["property"]
-    config, _, rules = resolve_training(config, source)
+    config, bindings = resolve_training(config, source)
     heads = config["model"]["model_dict"]
-    assert interaction not in heads["property"]
+    if interaction == "atom_ener":
+        assert "atom_ener" not in heads["property"]["fitting_net"]
+        assert heads["Default"]["fitting_net"]["atom_ener"] == [0.0]
+    else:
+        assert interaction not in heads["property"]
     assert heads["property"]["preset_out_bias"] is None
     target = get_model(heads["Default"]).eval()
-    transfer_finetune_weights(source, target, heads["Default"], rules["Default"])
+    transfer_finetune_weights(
+        source, target, heads["Default"], bindings.finetune_links["Default"]
+    )
     coords = original.atomic_model.out_bias.new_tensor(
         [[[0.0, 0.0, 0.0], [1.15, 0.0, 0.0], [0.0, 1.4, 0.0]]]
     )
@@ -220,3 +339,36 @@ def test_check_shared_type_map(pretrained: str, systems_npy: list[str]) -> None:
     with pytest.raises(ValueError, match=r"Elements.*O"):
         explicit.fit(systems_npy[0], systems_npy[0])
     assert explicit.type_map == ["H"]
+
+
+@pytest.mark.parametrize("name", [None, "homo lumo"])
+def test_property_task_requires_identifier(name: str | None) -> None:
+    with pytest.raises(ValueError, match="property_name"):
+        MFTFineTuner(
+            pretrained="/does/not/exist.pt",
+            aux_branch="SPICE2",
+            downstream_task_type="property",
+            property_name=name,
+        )
+
+
+def test_invalid_downstream_task_type_raises() -> None:
+    with pytest.raises(ValueError, match="downstream_task_type"):
+        MFTFineTuner(
+            pretrained="/does/not/exist.pt",
+            aux_branch="SPICE2",
+            downstream_task_type="properties",
+        )
+
+
+@pytest.mark.parametrize("aux_prob", [-0.1, 1.2, "not-a-number"])
+def test_aux_prob_must_be_probability(aux_prob: float | str) -> None:
+    """Invalid MFT branch probabilities must fail at construction time."""
+    with pytest.raises(ValueError, match="aux_prob"):
+        MFTFineTuner(
+            pretrained="/does/not/exist.pt",
+            aux_branch="SPICE2",
+            downstream_task_type="property",
+            property_name="homo",
+            aux_prob=aux_prob,
+        )

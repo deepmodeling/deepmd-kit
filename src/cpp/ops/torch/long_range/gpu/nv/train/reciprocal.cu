@@ -11,14 +11,14 @@
 #include <memory>
 
 #include "jet.cuh"
-#include "long_range/gpu/nv/multipole.cuh"
+#include "long_range/gpu/nv/response.h"
 #include "spectrum.cuh"
 
 namespace deepmd::long_range::training {
 namespace {
 
 constexpr int kThreads = 128;
-constexpr int kWarps = kThreads / pme::kWarp;
+constexpr int kWarps = kThreads / kWarp;
 
 struct Lattice {
   const double* coord;
@@ -60,7 +60,7 @@ __device__ double product(double2 a, double2 b) {
 // The contact diagonal follows the mode weights. It remains present for a
 // periodic frame with every wave vector masked by the cutoff.
 __global__ void prepare(Lattice grid, Spectrum spec, double2* weights) {
-  __shared__ pme::KernelTerms<double> terms;
+  __shared__ KernelTerms<double> terms;
   spec.load(terms);
   const int64_t m = int64_t{blockIdx.x} * blockDim.x + threadIdx.x;
   const int64_t count = grid.modes * grid.frames;
@@ -109,8 +109,8 @@ struct Operand : JetView<double> {
 template <bool Dual, bool Reverse>
 __global__ void structure_factors(
     Lattice grid, Spectrum spec, Operand x, Operand primal, double2* density) {
-  const int64_t m = int64_t{blockIdx.x} * kWarps + threadIdx.x / pme::kWarp;
-  const int lane = threadIdx.x % pme::kWarp;
+  const int64_t m = int64_t{blockIdx.x} * kWarps + threadIdx.x / kWarp;
+  const int lane = threadIdx.x % kWarp;
   const int64_t count = grid.modes * grid.frames;
   if (m >= count || !grid.wave_mask[m]) {
     return;
@@ -123,7 +123,7 @@ __global__ void structure_factors(
   }
   constexpr int planes = Dual ? 2 : 1;
   double2 rho[Reverse ? 2 * planes : planes] = {};
-  for (int64_t i = lane; i < grid.slots; i += pme::kWarp) {
+  for (int64_t i = lane; i < grid.slots; i += kWarp) {
     const int64_t n = grid.node(f * grid.slots + i);
     if (n < 0) {
       continue;
@@ -139,7 +139,7 @@ __global__ void structure_factors(
   }
 #pragma unroll
   for (int j = 0; j < (Reverse ? 2 * planes : planes); ++j) {
-    const double2 sum = {pme::warp_sum(rho[j].x), pme::warp_sum(rho[j].y)};
+    const double2 sum = {warp_reduce(rho[j].x), warp_reduce(rho[j].y)};
     if (lane == 0) {
       density[m + count * j] = sum;
     }
@@ -155,7 +155,7 @@ __global__ void propagate(Lattice grid,
                           const double2* weights,
                           double2* density,
                           double* virial) {
-  __shared__ pme::KernelTerms<double> terms;
+  __shared__ KernelTerms<double> terms;
   if (Reverse && spec.grad) {
     spec.load(terms);
   }
@@ -231,8 +231,8 @@ __global__ void interpolate(Lattice grid,
                             const double2* density,
                             Response<Dual, Geometry>* partial) {
   using Row = Response<Dual, Geometry>;
-  const int64_t i = int64_t{blockIdx.x} * kWarps + threadIdx.x / pme::kWarp;
-  const int lane = threadIdx.x % pme::kWarp;
+  const int64_t i = int64_t{blockIdx.x} * kWarps + threadIdx.x / kWarp;
+  const int lane = threadIdx.x % kWarp;
   if (i >= grid.frames * grid.slots) {
     return;
   }
@@ -243,8 +243,8 @@ __global__ void interpolate(Lattice grid,
   const int64_t f = i / grid.slots;
   const int64_t count = grid.frames * grid.modes;
   Row row{};
-  for (int64_t j = blockIdx.y * pme::kWarp + lane; j < grid.modes;
-       j += gridDim.y * pme::kWarp) {
+  for (int64_t j = blockIdx.y * kWarp + lane; j < grid.modes;
+       j += gridDim.y * kWarp) {
     const int64_t m = f * grid.modes + j;
     if (!grid.wave_mask[m]) {
       continue;
@@ -287,7 +287,7 @@ __global__ void interpolate(Lattice grid,
   }
 #pragma unroll
   for (int a = 0; a < Row::width; ++a) {
-    row.values[a] = pme::warp_sum(row.values[a]);
+    row.values[a] = warp_reduce(row.values[a]);
   }
   if (lane == 0) {
     partial[n * gridDim.y + blockIdx.y] = row;
@@ -345,15 +345,13 @@ __global__ void collect(Lattice grid,
 #pragma unroll
   for (int a = 0; a < 4; ++a) {
     const int64_t j = base + a;
-    const double diag = a == 0 ? contact.x : contact.y;
-    result[j] = row.values[a] - diag * x.v[j];
+    double value = row.values[a];
+    double derivative = Dual ? row.values[4 + a] : 0.;
+    spec.subtract_contact(contact, a, j, x, primal, value,
+                          Dual ? &derivative : nullptr, charge, dipole);
+    result[j] = value;
     if constexpr (Dual) {
-      tangent[j] = row.values[4 + a] - diag * x.d[j];
-    }
-    if (primal.v && spec.grad) {
-      const double term = Dual ? x.d[j] * primal.v[j] + x.v[j] * primal.d[j]
-                               : x.v[j] * primal.v[j];
-      (a == 0 ? charge : dipole) -= term;
+      tangent[j] = derivative;
     }
   }
   if (primal.v) {

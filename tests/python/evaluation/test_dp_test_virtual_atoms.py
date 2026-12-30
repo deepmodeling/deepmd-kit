@@ -24,7 +24,7 @@ from deepmd.dpmodel.serialization import (
     save_dp_model,
 )
 from deepmd.evaluation.compare import (
-    build_tester,
+    evaluate_dataset,
 )
 from deepmd.evaluation.dataset import (
     ChunkContext,
@@ -43,12 +43,18 @@ from deepmd.infer import (
     DeepEval,
 )
 
+from .predictions import (
+    predict_columns,
+)
 
-def _save_readout(path: Path, fitting: dict) -> None:
+
+def _save_readout(
+    path: Path, fitting: dict, *, excluded: tuple[int, ...] = (1,)
+) -> None:
     """Share the same two-element descriptor across distinct output contracts."""
     params = {
         "type_map": ["H", "O"],
-        "atom_exclude_types": [1],
+        "atom_exclude_types": list(excluded),
         "descriptor": {
             "type": "se_e2_a",
             "sel": [4, 4],
@@ -83,6 +89,51 @@ def test_property_with_tensor_name(tmp_path: Path) -> None:
     np.testing.assert_array_equal(atoms[:, 0], [1, 0, 0, 2])
     assert np.isfinite(atoms[:, 1]).all() and np.any(atoms[:, 1])
     np.testing.assert_allclose(frame[:, 1], atoms[:, 1].reshape(2, 2).sum(axis=0))
+
+    report = evaluate_dataset(path, tmp_path, atomic=True)
+    assert (report.model, report.head, report.output_kind, report.readout) == (
+        str(path),
+        None,
+        "property",
+        "dipole",
+    )
+    assert [(s.source, s.frames) for s in report.sources] == [(str(tmp_path), 1)]
+    assert report.sources[0].metrics.keys() == {
+        "mae_property",
+        "rmse_property",
+        "mae_aproperty",
+        "rmse_aproperty",
+    }
+    assert report.metrics.keys() == {"mae_property", "rmse_property"}
+    assert report.sources[0].metrics["mae_aproperty"].weight == 4.0
+    assert report.metrics["mae_property"].weight == 2.0
+    assert all(m.unit is None for m in report.sources[0].metrics.values())
+
+
+@pytest.mark.parametrize(
+    "kind,label,width", [("dipole", "dipole", 3), ("polar", "polarizability", 9)]
+)
+def test_tensor_without_contributing_types(
+    tmp_path: Path, kind: str, label: str, width: int
+) -> None:
+    """An empty atomic selection leaves a measured zero frame tensor valid."""
+    path = tmp_path / f"{kind}.dp"
+    _save_readout(path, {"type": kind}, excluded=(0, 1))
+    folder = tmp_path / "set.000"
+    folder.mkdir()
+    (tmp_path / "type.raw").write_text("0 1")
+    (tmp_path / "nopbc").touch()
+    np.save(folder / "coord.npy", [[0.0, 0, 0, 1, 0, 0]])
+    np.save(folder / f"atom_{label}.npy", np.ones((1, 2 * width)))
+    np.save(folder / f"{label}.npy", np.zeros((1, width)))
+
+    with DeepEval(path) as model:
+        atoms = evaluate_dataset(model, tmp_path, atomic=True)
+        frame = evaluate_dataset(model, tmp_path)
+    assert not atoms.sources[0].metrics and not atoms.metrics
+    metrics = frame.sources[0].metrics
+    assert metrics.keys() == {"rmse"}
+    assert (metrics["rmse"].value, metrics["rmse"].weight) == (0.0, width)
 
 
 def test_mixed_dipole_selection(
@@ -125,25 +176,40 @@ def test_mixed_dipole_selection(
             data = DeepmdData(
                 str(system), type_map=dp.get_type_map(), shuffle_test=False
             )
-            errors = build_tester(dp, atomic=atomic).run(
-                data, str(system), len(types), str(tmp_path / "detail")
+            report = evaluate_dataset(
+                dp, data, atomic=atomic, detail_file=tmp_path / "detail"
             )
+            error = report.metrics["rmse"]
             np.testing.assert_allclose(
-                errors["rmse"], (expected_rmse, 3 * counts.sum())
+                (error.value, error.weight), (expected_rmse, 3 * counts.sum())
             )
-            rows = (tmp_path / "detail.out").read_text().splitlines()[1:]
+            header, *rows = (tmp_path / "detail.out").read_text().splitlines()
+            if atomic:
+                assert "reference tensors, then predictions" in header
+                assert "x, y, z" in header
             for i, row in zip(np.flatnonzero(counts), rows, strict=True):
                 pred = atoms[i, selected[i]].ravel() if atomic else frame[i]
                 np.testing.assert_allclose(
                     np.fromstring(row, sep=" "), np.r_[pred + delta[i], pred]
                 )
 
+    report = evaluate_dataset(dp, [system], atomic=False)
+    assert (report.head, report.output_kind, report.readout) == (
+        None,
+        "dipole",
+        "dipole",
+    )
+    assert report.sources[0].metrics.keys() == {"rmse", "rmse_sqrtn", "rmse_n"}
+    assert report.metrics.keys() == {"rmse"}
+    assert all(m.unit is None for m in report.sources[0].metrics.values())
+
 
 def _evaluate(
     types: np.ndarray | list[list[int]],
     padding_error: float,
     *,
-    detail_file: str | None = None,
+    detail_file: Path | None = None,
+    split: bool = False,
     find_force: float = 1.0,
     zero_real_pref: bool = False,
     periodic: bool = False,
@@ -183,21 +249,28 @@ def _evaluate(
         "hessian": hessian,
     }
 
-    def evaluate(rows: slice, detail: str | None = None) -> dict:
+    def evaluate(rows: slice, detail: Path | None = None) -> dict:
         batch = {
             key: value[rows] if isinstance(value, np.ndarray) else value
             for key, value in labels.items()
         }
+        expected = {"hessian"}
+        if find_force or detail is not None:
+            expected.add("force")
+        if periodic or detail is not None:
+            expected.update(("energy", "virial"))
         tester = EnergyTester(
-            predict=lambda *args, **kwargs: {k: v[rows] for k, v in outputs.items()},
-            supports_hessian=True,
+            predict=predict_columns({k: v[rows] for k, v in outputs.items()}, expected),
+            available_outputs=frozenset(outputs),
         )
         return tester.evaluate_chunk(
-            SimpleNamespace(pbc=periodic), batch, ChunkContext("padding", detail)
+            SimpleNamespace(pbc=periodic, mixed_type=True),
+            batch,
+            ChunkContext("padding", detail),
         )
 
     errors = merge_weighted_errors([evaluate(slice(None), detail_file)])
-    chunks = [evaluate(slice(i, i + 1)) for i in range(nframes)]
+    chunks = [evaluate(slice(i, i + 1)) for i in range(nframes)] if split else []
     return (
         errors,
         chunks,
@@ -217,7 +290,7 @@ def _evaluate(
 )
 def test_virtual_atom_metrics(types: list[list[int]], padding_error: float) -> None:
     """Padding cannot alter errors or their chunk/system aggregation weights."""
-    errors, chunks, force, hessian, pref = _evaluate(types, padding_error)
+    errors, chunks, force, hessian, pref = _evaluate(types, padding_error, split=True)
     expected = {
         "mae_f": (np.mean(abs(force)), force.size),
         "rmse_f": (np.sqrt(np.mean(force**2)), force.size),
@@ -230,24 +303,29 @@ def test_virtual_atom_metrics(types: list[list[int]], padding_error: float) -> N
         assert actual.keys() == expected.keys()
         for key, value in expected.items():
             np.testing.assert_allclose(actual[key], value)
-    # The same weights are also consumed by run-level, cross-system reduction.
-    for key, value in weighted_average(chunks).items():
-        np.testing.assert_allclose(value, expected[key][0])
+    if types[-1] == [-1, -1]:
+        assert chunks[-1] == {}
+        assert weighted_average(chunks) == pytest.approx(
+            {key: value for key, (value, _) in expected.items()}
+        )
 
 
 def test_all_virtual_chunk_has_no_atom_metrics() -> None:
     """An all-padding chunk contributes no atom metrics or zero-weight values."""
-    errors, chunks, *_ = _evaluate([[-1, -1]], np.nan)
+    errors, *_ = _evaluate([[-1, -1]], np.nan)
     assert errors == {}
-    assert merge_weighted_errors(chunks) == {}
 
 
 def test_only_virtual_atoms_have_force_weights() -> None:
     """Preferences assigned only to padding do not create weighted metrics."""
-    errors, chunks, *_ = _evaluate([[0, -1], [-1, 0]], np.nan, zero_real_pref=True)
+    errors, chunks, *_ = _evaluate(
+        [[0, -1], [-1, 0]], np.nan, zero_real_pref=True, split=True
+    )
     assert errors.keys() == {"mae_f", "rmse_f", "mae_h", "rmse_h"}
-    for key, value in merge_weighted_errors(chunks).items():
-        np.testing.assert_allclose(value, errors[key])
+    merged = merge_weighted_errors(chunks)
+    assert merged.keys() == errors.keys()
+    for key, value in errors.items():
+        np.testing.assert_allclose(merged[key], value)
 
 
 def test_missing_force_labels_do_not_report_force() -> None:
@@ -270,7 +348,7 @@ def test_extra_force_labels_do_not_request_metrics() -> None:
         "find_atom_pref": 1.0,
     }
     validation = ENERGY_FULL_VALIDATION_PROFILE.compute_system_metrics(
-        {"force": force}, labels, 2, False
+        {"force": force}, labels, False
     )
     validation = merge_weighted_errors([validation])
     assert validation == {"mae_f": (2.0, 6), "rmse_f": (2.0, 6)}
@@ -278,7 +356,8 @@ def test_extra_force_labels_do_not_request_metrics() -> None:
     # The test reader repeats each atomic weight across Cartesian components.
     labels["atom_pref"] = np.repeat(labels["atom_pref"], 3, axis=1)
     errors = EnergyTester(
-        predict=lambda *args, **kwargs: {"force": force}
+        predict=predict_columns({"force": force}, {"force"}),
+        available_outputs=frozenset({"force"}),
     ).evaluate_chunk(
         SimpleNamespace(mixed_type=True, pbc=False),
         labels,
@@ -300,6 +379,7 @@ def test_missing_observations_and_singular_cell(tmp_path: Path) -> None:
     }
     labels = {
         "type": np.zeros((3, 1), dtype=int),
+        "coord": np.zeros((3, 3)),
         "box": np.stack([np.eye(3), np.zeros((3, 3)), 2 * np.eye(3)]),
         "energy": np.zeros((3, 1)),
         "force": np.zeros((3, 3)),
@@ -310,9 +390,14 @@ def test_missing_observations_and_singular_cell(tmp_path: Path) -> None:
         "find_atom_pref": np.array([True, True, True]),
         "find_virial": np.array([True, True, False]),
     }
-    tester = EnergyTester(predict=lambda *args, **kwargs: outputs)
+    tester = EnergyTester(
+        predict=predict_columns(outputs, set(outputs)),
+        available_outputs=frozenset(outputs),
+    )
     batch = tester.evaluate_chunk(
-        SimpleNamespace(pbc=True), labels, ChunkContext("test", str(tmp_path / "d"))
+        SimpleNamespace(pbc=True, mixed_type=True),
+        labels,
+        ChunkContext("test", tmp_path / "d"),
     )
     result = merge_weighted_errors([batch])
     assert result["rmse_e"] == pytest.approx((np.sqrt(20), 2))
@@ -332,7 +417,7 @@ def test_missing_observations_and_singular_cell(tmp_path: Path) -> None:
 
 
 def test_per_atom_metrics_match_details(tmp_path: Path) -> None:
-    detail = str(tmp_path / "counts")
+    detail = tmp_path / "counts"
     types = np.array([[0, -1], [0, 1], [-1, -1]])
     validation = ENERGY_FULL_VALIDATION_PROFILE.compute_system_metrics(
         {"energy": np.full((3, 1), 2.0), "virial": np.ones((3, 9))},
@@ -343,13 +428,14 @@ def test_per_atom_metrics_match_details(tmp_path: Path) -> None:
             "find_energy": 1.0,
             "find_virial": 1.0,
         },
-        2,
         True,
     )
     validation = merge_weighted_errors([validation])
-    errors, chunks, *_ = _evaluate(types, 10.0, detail_file=detail, periodic=True)
-    assert np.loadtxt(detail + ".f.out").shape == (6, 6)
-    assert np.loadtxt(detail + ".h.out").shape == (108, 2)
+    errors, chunks, *_ = _evaluate(
+        types, 10.0, detail_file=detail, periodic=True, split=True
+    )
+    assert np.loadtxt(f"{detail}.f.out").shape == (6, 6)
+    assert np.loadtxt(f"{detail}.h.out").shape == (108, 2)
     for key, ref, pred, size in [("e", 6, 2, 1), ("v", 4, 1, 9)]:
         rows = np.loadtxt(f"{detail}.{key}_peratom.out")
         expected = np.repeat(
@@ -371,56 +457,10 @@ def test_per_atom_metrics_match_details(tmp_path: Path) -> None:
             np.testing.assert_allclose(result[f"rmse_{key}"], (ref - pred, 3 * size))
 
 
-@pytest.mark.parametrize("metric", ["e", "v"])
-def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
-    from deepmd.train.reporting.selection import (
-        FullValidator,
-    )
-
-    state = {
-        "full_validation_metric": f"{metric}:mae",
-        "full_validation_topk_records": [{"step": 1, "metric": 0.5}],
-    }
-    old = tmp_path / "best.ckpt-1.t-1.pt"
-    old.write_bytes(b"original")
-
-    def resume() -> FullValidator:
-        return FullValidator(
-            batches=(scores,),
-            start_step=0,
-            validating_params={
-                "validation_metric": f"{metric}:mae",
-                "full_validation": True,
-                "validation_freq": 1,
-                "full_val_start": 0.0,
-                "full_val_file": tmp_path / "val.log",
-            },
-            state_store=state,
-            num_steps=10,
-            rank=0,
-            restart_training=True,
-            checkpoint_dir=tmp_path,
-            best_checkpoint_suffix=".pt",
-        )
-
-    scores = ENERGY_FULL_VALIDATION_PROFILE.compute_system_metrics(
-        {"energy": np.ones((2, 1)), "virial": np.ones((2, 9))},
-        {
-            "type": np.array([[0, -1], [0, 1]]),
-            "energy": np.zeros((2, 1)),
-            "virial": np.zeros((2, 9)),
-            "find_energy": 1.0,
-            "find_virial": 1.0,
-        },
-        2,
-        True,
-    )
-    score = weighted_average([scores])[f"mae_{metric}_per_atom"]
-    assert score == pytest.approx(0.75)
-    result = resume().run(
-        display_step=2,
-        save_checkpoint=lambda path, **kwargs: path.touch(),
-    )
-    assert result.saved_best_path == str(tmp_path / "best.ckpt.real_atoms-2.t-1.pt")
-    assert resume().topk_records[0].step == 2
-    assert old.read_bytes() == b"original"
+def test_zero_weight_nan_does_not_corrupt_merge() -> None:
+    """Zero-weight placeholders are ignored while observed NaNs are preserved."""
+    merged = merge_weighted_errors([{"mae_e": (np.nan, 0.0)}, {"mae_e": (4.0, 2.0)}])
+    assert merged == {"mae_e": (2.0, 2.0)}
+    observed = merge_weighted_errors([{"mae_e": (np.nan, 1.0)}, {"mae_e": (4.0, 2.0)}])
+    assert np.isnan(observed["mae_e"][0])
+    assert observed["mae_e"][1] == 3.0

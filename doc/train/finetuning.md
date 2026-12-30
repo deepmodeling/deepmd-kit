@@ -10,9 +10,11 @@ Choose the starting point based on the training state you need.
 
 Use one option per run. Initialization and fine-tuning start with a fresh optimizer, schedule and sampling sequence.
 
+For `--init-model` or `--finetune`, start in a separate run directory. Check that the [checkpoint paths](training-advanced.md#keep-checkpoints) chosen by `save_ckpt` and `save_dir`, including numbered files, the latest link and the `checkpoint` pointer, cannot replace the source weights. Keep logs and the resolved input separate as well. Use `--restart` to continue writing the original run's checkpoints.
+
 ## Single-task fine-tuning
 
-First [train the water example](training.md). From `water/`, create a separate directory so the target run cannot replace the source checkpoint.
+First [train the water example](training.md). Run the following commands from `water/`.
 
 ```bash
 mkdir finetune
@@ -25,9 +27,11 @@ The log should report the energy bias adjustment and start at batch 1. Check for
 
 For a target dataset, set the system paths relative to the target directory. Supply the target `type_map` and verify each element name. A transferred energy head adjusts its per-element output biases using prediction errors on the target data. Changing the element set requires support from the descriptor and fitting network. Use compatible model dimensions and check the resolved definition in `out.json`.
 
-- To inherit the pretrained descriptor and fitting settings, add `--use-pretrain-script`. The target still supplies the data, loss and training schedule. For descriptors with `add_chg_spin_ebd`, an explicit target `default_chg_spin` takes precedence over the pretrained value.
+- To inherit the pretrained descriptor and fitting settings, add `--use-pretrain-script`. The target still supplies the data, loss and training schedule.
 - To train a fresh conventional fitting network on the transferred descriptor, add `--task RANDOM`. Configure the target fitting network in the input. Its energy bias is estimated from target labels.
 - To keep the original bias with a matching architecture, use `--init-model ../model.ckpt-2.pt` in place of `--finetune ../model.ckpt-2.pt`. With `--init-model`, the optional `--use-pretrain-script` takes the model definition from the checkpoint.
+
+For a descriptor with `add_chg_spin_ebd`, check `default_chg_spin` in `out.json`. A target value takes precedence over the pretrained default. Omitting this field in a DPA4.5 preset selects `[0, 1]`. Set it to `null` to inherit the source default when available.
 
 A frozen file must retain its `model_def_script` and network parameters. If either is missing, use the source training checkpoint.
 
@@ -50,13 +54,15 @@ Check the log for the selected task and the first training batch. The inherited 
 
 For a target with several tasks, omit the command-line `--task` and choose a source in each `model.model_dict` entry. Keep matching entries in `loss_dict` and `training.data_dict`.
 
-| Target branch                                                            | Initial weights and energy bias                                                           |
-| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| Same name as a pretrained task, no `finetune_head`                       | Continue that head with its existing bias.                                                |
-| Explicit `finetune_head` such as `"water_2"`                             | Transfer the selected head and adjust its bias to this task's data.                       |
-| `"finetune_head": "RANDOM"` or an unmatched name without `finetune_head` | Start a new task with the shared representation and a fresh conventional fitting network. |
+| Target branch                                                            | Initial weights and energy bias                                                          |
+| ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| Exact source task name, no `finetune_head`                               | Keep the bias of shared elements unless the target adds native spin.                     |
+| Explicit `finetune_head`, such as `"water_2"` or its alias `"Water2"`    | Transfer the selected head and adjust its bias to this task's data.                      |
+| `"finetune_head": "RANDOM"` or an unmatched name without `finetune_head` | Take the first source branch's descriptor and initialize the task without a source head. |
 
-A single-task source offers `Default` as its name. If its input specified `model.task`, that name also identifies the source. The target can name the branch differently and select the source with `finetune_head`. The name `RANDOM` is reserved.
+For an element absent from the source, check the target's [energy reference](../model/outputs/energy.md#isolated-atom-energy-reference). A new task can share a trained fitting network. Check its task code and energy bias separately. When assigning distinct one-hot codes, reserve enough columns in `dim_case_embd` for both inherited and new codes on that network.
+
+To select a source by alias, set `finetune_head` explicitly. A single-task source offers `Default` as its name. If its input specified `model.task`, that name also identifies the source. The target can name the branch differently and select the source with `finetune_head`. The name `RANDOM` is reserved.
 
 Choose [task probabilities](multi-task-training.md#allocate-the-training-steps) to control how often each target contributes. To keep the original optimizer and training progress, resume the complete multi-task run.
 
@@ -68,8 +74,18 @@ A model trained without experts, including a merged model, can initialize a comp
 
 ## Initializing native spin from a spin-free checkpoint
 
-For a [DPA4 or DPA4.5](../model/representations/dpa4.md#spin) or [DPA4C](../model/representations/dpa4c.md#native-spin) native-spin target, use a spin-free model of the same descriptor family and an identical ordered `type_map`. Set `model.spin.scheme` to `"native"` and configure `use_spin` for the magnetic elements. These target settings also apply with `--use-pretrain-script`. In a multi-task input, check each source and target pair.
+For a [DPA4 or DPA4.5](../model/representations/dpa4.md#spin) or [DPA4C](../model/representations/dpa4c.md#native-spin) native-spin target, use a spin-free model of the same descriptor family and an identical ordered `type_map`. Set `model.spin.use_spin` for the magnetic elements.
 
-Spin channels widen the first fitting layer's input. To transfer the layer, its residual connection must be inactive in both models. For a layer that supports residuals, check that the output width differs from both the input width and twice the input width before and after widening. Otherwise initialize a fresh fitting with `--task RANDOM` or a per-task `finetune_head` of `"RANDOM"`.
+Match the [spin representation](../model/outputs/spin.md#choose-the-spin-representation) to the reference calculations. Set `model.spin.scheme` to `"native:soc"` with spin–orbit coupling or `"native:nonsoc"` without it. These target settings also apply with `--use-pretrain-script`. In a multi-task input, check each source and target pair.
 
-For DPA4C with `dpa4_ener` or `sezm_ener`, automatic hidden widths (omitted `neuron` or zero entries) inherit the pretrained widths. Explicit widths must match. Fine-tuning retains geometric statistics. DPA4C calibrates magnetic inputs from target data before adjusting each task's energy bias. Tasks sharing a descriptor use a common calibration. Keep the set of magnetic elements unchanged on restart.
+For DPA4 and DPA4.5 (`dpa4`), keep `descriptor.use_env_seed` enabled. The fitting network transfers directly because its input width stays the same. Native spin always uses spatial inversion symmetry (`parity: true`). A DPA4.5 source already uses this symmetry, preserving its spin-free geometric weights at zero magnetic moments. For a DPA4 source with `parity: false`, conversion removes reflection-odd couplings from the SO(2) weights and applies the target parity constants. This can change the geometric energy.
+
+For DPA4C (`dpa4c`), magnetic channels widen the first fitting layer's input. Check that a residual-capable first layer has no active skip connection at either input width. Its output width must differ from the input width and twice the input width in both models. Check `ener` layers even when `resnet_dt` is `false`. If this fails, use `--task RANDOM` or set `finetune_head` to `"RANDOM"` for that task.
+
+With `dpa4_ener` or `sezm_ener`, automatic hidden widths (omitted `neuron` or zero entries) inherit the pretrained widths. Explicit widths and layer counts must match.
+
+Fine-tuning retains geometric statistics. DPA4C calibrates magnetic inputs from target data before adjusting each task's energy bias. Tasks sharing a descriptor use a common calibration.
+
+## Fine-tuning a native-spin checkpoint
+
+If the source already specifies a nonempty set of magnetic elements, keep that set unchanged. To continue the original task with its optimizer and training progress, use [`--restart`](training-advanced.md#resume-training).

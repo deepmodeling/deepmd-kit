@@ -2,22 +2,11 @@
 
 An energy model predicts the potential energy of a configuration. Its
 coordinate and strain derivatives give forces and the virial, so all
-three observables constrain the same energy surface. Start with the
-[water training example](../../train/training.md). The `dpa4c-nano-v20261111`
-preset fits energies and forces for periodic water. Oxygen is first in
-`type_map` and hydrogen second. After training, run the following check
-from the same directory.
+three observables constrain the same energy surface.
 
-```bash
-dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1 -d check
-```
-
-Compare the single frame in `check.e.out` with `check.e_peratom.out`.
-Dividing each total by 192 gives the corresponding per-atom value.
-`check.f.out` contains 192 rows of reference and predicted force vectors.
-The example has no virial labels, so the reference columns of `check.v.out`
-contain `nan`. This frame checks the workflow. Use separate configurations
-to estimate accuracy.
+The [water training example](../../train/training.md) fits energies and
+forces for 192 atoms per frame. Its [test files](../../test/test.md#read-the-detail-files)
+show both total and per-atom energies. The dataset has no virial labels.
 
 ## Choose the labels
 
@@ -33,9 +22,9 @@ the following units and ordering.
 | `atom_ener.npy` | $N$ atomic energy labels in coordinate order          | eV   | `ae`          |
 
 The energy and virial files hold frame totals even when the loss compares
-per-atom errors. Convert stress to virial using the reference calculation's
-sign and volume convention. Omit unavailable labels. A stored zero is a
-measurement and contributes to the loss.
+per-atom errors. Convert stress to the [virial convention](#forces-and-virials)
+below using the reference calculation's sign and volume conventions. Omit
+unavailable labels. A stored zero is a measurement and contributes to the loss.
 
 For magnetic configurations, supply the moments and use the
 [spin loss](spin.md). With reference second derivatives,
@@ -64,6 +53,8 @@ enabled a learned scale multiplies the residual branch. The fitting
 [training input reference](../../train/train-input.rst) for model-specific
 options.
 
+## Forces and virials
+
 For a periodic cell with lattice vectors stored as the rows of $h$, the
 force and virial conventions are
 
@@ -74,9 +65,9 @@ F_{i\alpha}=-\frac{\partial E}{\partial r_{i\alpha}},\qquad
 h_{\gamma\beta}.
 ```
 
-The cell derivative keeps fractional positions fixed. Include all energy
-terms, including [long-range interactions](../interactions/long-range.md), when checking
-derivatives against finite differences.
+The cell derivative keeps fractional positions fixed. Use the total
+energy, including any [long-range terms](../interactions/long-range.md),
+for finite-difference checks.
 
 ## Loss
 
@@ -101,7 +92,11 @@ L_f=\frac{1}{3N}\sum_{i,\alpha}(\Delta F_{i\alpha})^2,\quad
 L_v=\frac{1}{9N^q}\sum_{\alpha,\beta}(\Delta\Xi_{\alpha\beta})^2.
 ```
 
-The default is $q=1$. Set `intensive_ener_virial` to `true` for $q=2$.
+The `ae` term averages squared residuals against `atom_ener.npy` over
+the included atoms, $L_{ae}=N^{-1}\sum_i (\Delta E_i)^2$.
+
+For total energy and virial, the default is $q=1$. Set
+`intensive_ener_virial` to `true` for $q=2$.
 This squares the error **after** division by $N$. Two frames with the
 same per-atom energy error then contribute equally, even if one has
 twice as many atoms. The default gives that larger frame twice the
@@ -117,23 +112,27 @@ on the chosen weights.
 
 ### Alternatives to squared errors
 
-Set `loss_func` to `mae` for absolute errors. Energy and virial errors
-are divided by $N$. The diagnostics use the `mae_` prefix. For a loss
-that is quadratic near zero and linear beyond a threshold, use
-`use_huber` with `loss_func` set to `mse`. If both MAE and Huber are
-selected, MAE takes precedence.
+Set `loss_func` to `mae` for absolute errors and leave `use_huber` off.
+Energy and virial errors are divided by $N$. In the learning curve, `e`,
+`f`, `v`, `ae` and `pf` diagnostics use the `mae_` prefix. The `gf`, `h`
+and `hvp` diagnostics retain `rmse_`. The combined `rmse` is the square
+root of the weighted objective.
 
-`huber_delta` accepts a single threshold or a list of three thresholds in
-energy, force, virial order, including entries for disabled terms. The
-energy and virial thresholds apply to per-atom residuals. Atomic energy
-uses the energy threshold. For MAE or Huber, set `f_use_norm` to `true`
-to apply the force penalty to the Euclidean length of each atom's force
-error. The default treats each Cartesian component separately.
+For a penalty that is quadratic near zero and linear beyond a threshold,
+set `use_huber` to `true` with `loss_func` set to `mse`. `huber_delta`
+accepts one threshold or three thresholds in energy, force, virial order,
+including entries for disabled terms. Energy and virial thresholds apply
+to per-atom residuals. Atomic energy uses the energy threshold.
 
-Huber loss cannot be combined with `relative_f`, the `pf` or `gf` terms
-below, or a full Hessian loss. [Hessian-vector
-products](hessian.md#hessian-vector-products) use their own
-squared error.
+Huber loss excludes `relative_f`, the `pf` and `gf` terms below and full
+Hessian supervision. These restrictions still apply if both MAE and Huber
+are selected, even though MAE takes precedence. [Hessian-vector products](hessian.md#hessian-vector-products)
+use their own squared error.
+
+For MAE or Huber, set `f_use_norm` to `true` to apply the `f` penalty to
+the Euclidean length of each atom's force error. The default treats components
+separately. The `pf` term always uses components and `gf` uses squared
+errors in projected forces.
 
 ### Relative and weighted forces
 
@@ -148,6 +147,7 @@ and provide one nonnegative weight $w_i$ per atom in `atom_pref.npy`.
 For MSE the additional term is
 $L_{pf}=\sum_{i,\alpha}w_i(\Delta F_{i\alpha})^2/(3N)$.
 A larger weight increases the penalty without changing the denominator.
+Supply finite force labels even for atoms with zero weight.
 Set `use_default_pf` to `true` for unit weights where the file is absent.
 The ordinary `f` term remains active unless both its weights are zero.
 
@@ -158,7 +158,7 @@ forces $J^{\mathsf T}F$ by MSE with
 $J_{i\alpha,k}=\partial r_{i\alpha}/\partial q_k$. It uses unscaled
 Cartesian residuals. Use the same number of atoms within each batch.
 
-### Relative energies
+### Weighted sums of atomic energies
 
 For a signed combination of atomic contributions, enable
 `loss.enable_atom_ener_coeff` and put one coefficient $c_i$ per atom
@@ -195,7 +195,9 @@ E_i=b_t+\mathcal F(D_i,P_i,Q)
        -\mathcal F(D_t^{\rm isolated},P_i,Q).
 ```
 
-The two evaluations share the fitting parameters and case embedding.
+Both evaluations use the same fitting weights, atomic parameters and frame
+parameters. If the fitting network uses a [case embedding](../../train/multi-task-training.md#share-only-part-of-the-model)
+to identify the task, both evaluations use the same embedding.
 An isolated atom in its reference state then contributes exactly $b_t$
 through this fitting network. With a preset alone the learned contribution
 can still be nonzero. Without an assigned energy bias the model fits the
@@ -226,10 +228,11 @@ The OpenMD table uses `ABACUS_PBE_PW_atom_E0.json`, with ABACUS 3.9.0
 `!FINAL_ETOT_IS` energies, OpenMD UPF pseudopotentials, a 100 Ry cutoff,
 a 30 Å cubic cell, Gamma-point sampling, `nspin=1`, no spin–orbit coupling
 and Gaussian smearing of 0.01 Ry. These references describe non-spin-polarized
-atoms at finite smearing. For La the accepted value of $-950.8377156904378$
-eV is the final energy after 120 iterations. Its density residual was
-$1.2043\times10^{-7}$ against a target of $10^{-8}$. The other 82 elements
-met this threshold.
+atoms at finite smearing.
+
+La is the only OpenMD reference that missed the density convergence
+target. After 120 iterations its residual was $1.2043\times10^{-7}$ against
+a target of $10^{-8}$. The table uses that final energy.
 
 For a custom reference, supply a dictionary keyed by element symbol, a
 JSON file holding that dictionary, or a list in `type_map` order.

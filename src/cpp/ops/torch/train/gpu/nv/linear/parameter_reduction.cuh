@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <array>
 
-#include "math/gpu/nv/channels.cuh"
+#include "math/gpu/nv/dual.cuh"
 #include "train/gpu/nv/program.cuh"
 
 namespace deepmd::training {
@@ -18,7 +18,7 @@ struct ParameterSum {
   template <class S>
   __device__ void add(Index i, S contribution) const {
     if (data) {
-      atomicAdd(data + i, static_cast<double>(store_component(contribution)));
+      atomicAdd(data + i, static_cast<double>(component(contribution)));
     }
   }
 };

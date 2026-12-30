@@ -2,6 +2,7 @@
 """Offline access to packaged guides, data and runnable examples."""
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -67,14 +68,13 @@ def test_resource_locations(
     package.mkdir(parents=True)
     monkeypatch.setattr(resources, "__file__", str(package / "skills.py"))
     (tmp_path / "pyproject.toml").touch()
-    assert not skills.workflow_help("deepmd-train")
     for action in (["list"], ["read", "deepmd-train"], ["example", "water"]):
         with pytest.raises(SystemExit) as error:
             main(["skills", *action])
         assert error.value.code == 2
         captured = capsys.readouterr()
         assert not captured.out
-        assert "reinstall" in captured.err
+        assert "installation or source checkout" in captured.err
         assert "Traceback" not in captured.err
 
     for root, text in ((tmp_path / "skills", "source"), (package / "_skills", "wheel")):
@@ -82,7 +82,6 @@ def test_resource_locations(
         guide.mkdir(parents=True)
         (guide / "SKILL.md").write_text(text)
         assert skills.read_skill("guide") == text
-        assert not skills.workflow_help("absent")
 
 
 def test_reference_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -164,7 +163,15 @@ def test_water_restart_and_details(
     guide = skills.read_skill(
         "deepmd-python-inference", "references/held-out-evaluation.md"
     )
-    command = guide.split("```bash", 1)[1].split("```", 1)[0]
+    blocks = re.findall(
+        r"<!-- held-out-test -->\s*```bash\n(.*?)```\s*<!-- /held-out-test -->",
+        guide,
+        re.DOTALL,
+    )
+    assert len(blocks) == 1
+    command = blocks[0]
+    assert "selected.pt" in command and "held_out/system_000" in command
+    assert command.count("dp test") == 1
     command = command.replace("dp test", '"$1" -m deepmd test')
     system = Path("held_out/system_000")
     data = Path("datasets/water/tiny")

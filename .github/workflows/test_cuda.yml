@@ -9,27 +9,33 @@ on:
 # Unrelated label events must never cancel a requested run.
 concurrency:
   group: cuda-${{ github.event_name }}-${{ github.ref }}-${{ github.event.label.name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
   id-token: write
 
 jobs:
+  request:
+    if: github.repository_owner == 'deepmodeling' && (github.event_name != 'pull_request' || github.event.label.name == 'Test CUDA')
+    runs-on: ubuntu-slim
+    steps:
+      - run: echo "CUDA tests requested for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
   python:
-    if: &requested github.repository_owner == 'deepmodeling' && (github.event_name != 'pull_request' || github.event.label.name == 'Test CUDA')
+    needs: request
     uses: ./.github/workflows/test_python.yml
     with:
       device: cuda
 
   native:
-    if: *requested
+    needs: request
     uses: ./.github/workflows/test_cc.yml
     with:
       device: cuda
 
   compile:
-    if: *requested
+    needs: request
     name: Compiled training without native extensions
     runs-on: [self-hosted, gpu, linux-x64]
     timeout-minutes: 90
@@ -46,14 +52,16 @@ jobs:
         if: always()
         with:
           name: compiled-training
-          path: build/reports/compile.xml
+          path: |
+            build/reports/compile.xml
+            build/reports/neighbor-search.xml
           if-no-files-found: error
 
   pass:
-    name: ${{ (github.event_name != 'pull_request' || github.event.label.name == 'Test CUDA') && 'Pass testing on CUDA' || 'CUDA not requested' }}
-    needs: [python, native, compile]
+    name: ${{ needs.request.result == 'skipped' && 'CUDA not requested' || 'Pass testing on CUDA' }}
+    needs: [request, python, native, compile]
     runs-on: ubuntu-slim
-    if: always() && (github.event_name != 'pull_request' || github.event.label.name == 'Test CUDA')
+    if: always() && needs.request.result != 'skipped'
     steps:
       - uses: re-actors/alls-green@release/v1
         with:

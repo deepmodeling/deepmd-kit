@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """DPA1 type embeddings, neighborhood selection and atomic features."""
 
-import dataclasses
 import warnings
 from collections.abc import (
     Callable,
 )
 from typing import (
     TYPE_CHECKING,
-    NoReturn,
     Optional,
 )
 
@@ -21,18 +19,11 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_take_first_n,
 )
-from deepmd.dpmodel.binding import (
-    set_buffer,
-)
 from deepmd.dpmodel.compression.tables import (
     build_tables,
 )
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
-)
-from deepmd.dpmodel.elements.type_map import (
-    get_index_between_two_maps,
-    map_pair_exclude_types,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -45,13 +36,11 @@ from deepmd.dpmodel.nn.seed import (
 )
 from deepmd.dpmodel.nn.type_embed import (
     TypeEmbedNet,
-    remap_type_rows,
     take_type_embedding,
 )
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     cast_precision,
-    get_xp_precision,
 )
 from deepmd.dpmodel.serialization import (
     check_version_compatibility,
@@ -65,12 +54,14 @@ from .attention import (
 )
 from .base_descriptor import (
     BaseDescriptor,
-)
-from .descriptor import (
-    extend_descrpt_stat,
+    SelectableDescriptor,
 )
 from .features import (
     GraphFeatures,
+)
+from .se import (
+    refresh_type_table,
+    remap_type_embedding,
 )
 
 if TYPE_CHECKING:
@@ -80,60 +71,24 @@ if TYPE_CHECKING:
 
 
 @BaseDescriptor.register("se_atten")
-class DescrptDPA1(BaseDescriptor):
-    r"""Attention-based descriptor which is proposed in the pretrainable DPA-1[1] model.
+class DescrptDPA1(SelectableDescriptor):
+    r"""DPA1 descriptor with a type embedding and neighbor attention [1]_.
 
-    This descriptor, :math:`\mathcal{D}^i \in \mathbb{R}^{M \times M_{<}}`, is given by
-
-    .. math::
-        \mathcal{D}^i = \frac{1}{N_c^2}(\hat{\mathcal{G}}^i)^T \mathcal{R}^i (\mathcal{R}^i)^T \hat{\mathcal{G}}^i_<,
-
-    where :math:`\hat{\mathcal{G}}^i` represents the embedding matrix:math:`\mathcal{G}^i`
-    after additional self-attention mechanism and :math:`\mathcal{R}^i` is defined by the full case in the se_e2_a descriptor.
-    Note that we obtain :math:`\mathcal{G}^i` using the type embedding method by default in this descriptor.
-
-    To perform the self-attention mechanism, the queries :math:`\mathcal{Q}^{i,l} \in \mathbb{R}^{N_c\times d_k}`,
-    keys :math:`\mathcal{K}^{i,l} \in \mathbb{R}^{N_c\times d_k}`,
-    and values :math:`\mathcal{V}^{i,l} \in \mathbb{R}^{N_c\times d_v}` are first obtained:
+    For center :math:`i`, let :math:`N_c` denote the configured capacity
+    and :math:`\mathcal{R}^i` the normalized environment matrix. The
+    descriptor contracts the attention output :math:`\hat{\mathcal{G}}^i`
+    and its first ``axis_neuron`` channels:
 
     .. math::
-        \left(\mathcal{Q}^{i,l}\right)_{j}=Q_{l}\left(\left(\mathcal{G}^{i,l-1}\right)_{j}\right),
+        \mathcal{D}^i = \frac{1}{N_c^2}(\hat{\mathcal{G}}^i)^T
+        \mathcal{R}^i (\mathcal{R}^i)^T \hat{\mathcal{G}}^i_<.
 
-    .. math::
-        \left(\mathcal{K}^{i,l}\right)_{j}=K_{l}\left(\left(\mathcal{G}^{i,l-1}\right)_{j}\right),
-
-    .. math::
-        \left(\mathcal{V}^{i,l}\right)_{j}=V_{l}\left(\left(\mathcal{G}^{i,l-1}\right)_{j}\right),
-
-    where :math:`Q_{l}`, :math:`K_{l}`, :math:`V_{l}` represent three trainable linear transformations
-    that output the queries and keys of dimension :math:`d_k` and values of dimension :math:`d_v`, and :math:`l`
-    is the index of the attention layer.
-    The input embedding matrix to the attention layers,  denoted by :math:`\mathcal{G}^{i,0}`,
-    is chosen as the two-body embedding matrix.
-
-    Then the scaled dot-product attention method is adopted:
-
-    .. math::
-        A(\mathcal{Q}^{i,l}, \mathcal{K}^{i,l}, \mathcal{V}^{i,l}, \mathcal{R}^{i,l})=\varphi\left(\mathcal{Q}^{i,l}, \mathcal{K}^{i,l},\mathcal{R}^{i,l}\right)\mathcal{V}^{i,l},
-
-    where :math:`\varphi\left(\mathcal{Q}^{i,l}, \mathcal{K}^{i,l},\mathcal{R}^{i,l}\right) \in \mathbb{R}^{N_c\times N_c}` is attention weights.
-    In the original attention method,
-    one typically has :math:`\varphi\left(\mathcal{Q}^{i,l}, \mathcal{K}^{i,l}\right)=\mathrm{softmax}\left(\frac{\mathcal{Q}^{i,l} (\mathcal{K}^{i,l})^{T}}{\sqrt{d_{k}}}\right)`,
-    with :math:`\sqrt{d_{k}}` being the normalization temperature.
-    This is slightly modified to incorporate the angular information:
-
-    .. math::
-        \varphi\left(\mathcal{Q}^{i,l}, \mathcal{K}^{i,l},\mathcal{R}^{i,l}\right) = \mathrm{softmax}\left(\frac{\mathcal{Q}^{i,l} (\mathcal{K}^{i,l})^{T}}{\sqrt{d_{k}}}\right) \odot \hat{\mathcal{R}}^{i}(\hat{\mathcal{R}}^{i})^{T},
-
-    where :math:`\hat{\mathcal{R}}^{i} \in \mathbb{R}^{N_c\times 3}` denotes normalized relative coordinates,
-     :math:`\hat{\mathcal{R}}^{i}_{j} = \frac{\boldsymbol{r}_{ij}}{\lVert \boldsymbol{r}_{ij} \lVert}`
-     and :math:`\odot` means element-wise multiplication.
-
-    Then layer normalization is added in a residual way to finally obtain the self-attention local embedding matrix
-     :math:`\hat{\mathcal{G}}^{i} = \mathcal{G}^{i,L_a}` after :math:`L_a` attention layers:[^1]
-
-    .. math::
-        \mathcal{G}^{i,l} = \mathcal{G}^{i,l-1} + \mathrm{LayerNorm}(A(\mathcal{Q}^{i,l}, \mathcal{K}^{i,l}, \mathcal{V}^{i,l}, \mathcal{R}^{i,l})).
+    Each :class:`~deepmd.dpmodel.descriptor.attention.NeighborGatedAttentionLayer`
+    returns ``LayerNorm(H + Attention(H))``. The logit multiplier is
+    :math:`1/\sqrt{d\,s}`, where :math:`d` is the single head's width
+    and :math:`s` is ``scaling_factor``. A specified ``temperature`` replaces
+    this multiplier. See :class:`~deepmd.dpmodel.descriptor.attention.GatedAttentionLayer`
+    for the cutoff switch and angular weights.
 
     Parameters
     ----------
@@ -142,12 +97,13 @@ class DescrptDPA1(BaseDescriptor):
     rcut_smth: float
             From where the environment matrix should be smoothed :math:`r_s`
     sel : list[int], int
-            list[int]: sel[i] specifies the maxmum number of type i atoms in the cut-off radius
-            int: the total maxmum number of atoms in the cut-off radius
+            All atom types share one neighbor limit. A list contributes
+            its sum. Ranked neighborhoods truncate at this capacity while
+            full graphs use it only for normalization.
     ntypes : int
             Number of element types
     neuron : list[int]
-            Number of neurons in each hidden layers of the embedding net :math:`\mathcal{N}`
+            Widths of the embedding layers.
     axis_neuron: int
             Number of the axis neuron :math:`M_2` (number of columns of the sub-matrix of the embedding matrix)
     tebd_dim: int
@@ -160,7 +116,7 @@ class DescrptDPA1(BaseDescriptor):
             Time-step `dt` in the resnet construction:
             y = x + dt * \phi (Wx + b)
     trainable: bool
-            If the weights of this descriptors are trainable.
+            Whether to train the descriptor weights.
     trainable_ln: bool
             Whether to use trainable shift and scale weights in layer normalization.
     ln_eps: float, Optional
@@ -186,12 +142,11 @@ class DescrptDPA1(BaseDescriptor):
     set_davg_zero: bool
             Set the shift of embedding net input to zero.
     activation_function: str
-            The activation function in the embedding net. Supported options are |ACTIVATION_FN|
+            Activation function of the embedding network.
     precision: str
-            The precision of the embedding net parameters. Supported options are |PRECISION|
+            Precision of the embedding network parameters.
     scaling_factor: float
-            The scaling factor of normalization in calculations of attention weights.
-            If `temperature` is None, the scaling of attention weights is (N_dim * scaling_factor)**0.5
+            Factor in the denominator of the logit multiplier.
     normalize: bool
             Whether to normalize the hidden vectors in attention weights calculation.
     temperature: float
@@ -211,7 +166,7 @@ class DescrptDPA1(BaseDescriptor):
     use_tebd_bias : bool, Optional
             Whether to use bias in the type embedding layer.
     type_map: list[str], Optional
-            A list of strings. Give the name to each type of atoms.
+            Element names in type-map order.
     lmax: int
             Maximum angular degree of the Cartesian moment basis. Supported
             values are 1 through 4.
@@ -269,11 +224,7 @@ class DescrptDPA1(BaseDescriptor):
         if stripped_type_embedding is not None:
             tebd_input_mode = "strip" if stripped_type_embedding else "concat"
         if spin is not None:
-            raise NotImplementedError("old implementation of spin is not supported.")
-        if attn_mask:
-            raise NotImplementedError(
-                "old implementation of attn_mask is not supported."
-            )
+            raise NotImplementedError("DPA1 requires spin=None.")
         if ln_eps is None:
             ln_eps = 1e-5
 
@@ -290,7 +241,7 @@ class DescrptDPA1(BaseDescriptor):
             attn=attn,
             attn_layer=attn_layer,
             attn_dotr=attn_dotr,
-            attn_mask=False,
+            attn_mask=attn_mask,
             activation_function=activation_function,
             precision=precision,
             resnet_dt=resnet_dt,
@@ -329,7 +280,6 @@ class DescrptDPA1(BaseDescriptor):
         self.type_embd_data = None
         self.geo_compress = False
         self.compress = False
-        self._graph_lower_disabled = False
 
     def get_rcut(self) -> float:
         """Returns the cut-off radius."""
@@ -339,20 +289,16 @@ class DescrptDPA1(BaseDescriptor):
         """Returns the radius where the neighbor information starts to smoothly decay to 0."""
         return self.se_atten.get_rcut_smth()
 
-    def get_nsel(self) -> int:
-        """Returns the number of selected atoms in the cut-off radius."""
-        return self.se_atten.get_nsel()
-
     def get_sel(self) -> list[int]:
-        """Returns the number of selected atoms for each type."""
+        """Return the capacities whose sum limits the mixed neighborhood."""
         return self.se_atten.get_sel()
 
     def get_ntypes(self) -> int:
         """Returns the number of element types."""
         return self.se_atten.get_ntypes()
 
-    def get_type_map(self) -> list[str]:
-        """Get the name to each type of atoms."""
+    def get_type_map(self) -> list[str] | None:
+        """Return the element names in type-index order, if available."""
         return self.type_map
 
     def get_dim_out(self) -> int:
@@ -366,24 +312,12 @@ class DescrptDPA1(BaseDescriptor):
         return self.se_atten.dim_emb
 
     def mixed_types(self) -> bool:
-        """If true, the descriptor
-        1. assumes total number of atoms aligned across frames;
-        2. requires a neighbor list that does not distinguish different atomic types.
-
-        If false, the descriptor
-        1. assumes total number of atoms of each atom type aligned across frames;
-        2. requires a neighbor list that distinguishes different atomic types.
-
-        """
+        """All atom types share one neighbor list."""
         return self.se_atten.mixed_types()
 
     def has_message_passing(self) -> bool:
         """Returns whether the descriptor has message passing."""
         return self.se_atten.has_message_passing()
-
-    def has_message_passing_across_ranks(self) -> bool:
-        """Neighbor attention uses local edges without exchanging node features."""
-        return False
 
     def graph_edge_dtype(self) -> str:
         """Accept single-precision edges for radial tables in that precision."""
@@ -405,67 +339,9 @@ class DescrptDPA1(BaseDescriptor):
         """Returns the number of se_atten attention layers."""
         return self.se_atten.attn_layer
 
-    def uses_graph_lower(self) -> bool:
-        """Return whether the descriptor uses full neighborhoods."""
-        return not self._graph_lower_disabled and self.supports_graph_lower()
-
     def supports_graph_lower(self) -> bool:
-        """Type and radial embeddings act on each edge independently of selection."""
-        return self.se_atten.tebd_input_mode in ("concat", "strip")
-
-    @property
-    def uses_neighbor_slots(self) -> bool:
-        """Whether the model uses a finite set of ranked neighbor slots."""
-        return not self.uses_graph_lower()
-
-    def supports_ranked_graph(self) -> bool:
-        """Evaluate the same descriptor with explicit neighbor ranks."""
+        """Both embedding modes can operate on the full neighborhood."""
         return True
-
-    def supports_graph_vacuum(self) -> bool:
-        """Only a selected graph includes the normalized vacant rows."""
-        return self.uses_neighbor_slots
-
-    def graph_type_embedding_table(self) -> Array:
-        """Full type-embedding table consumed by the graph-route forward.
-
-        Returns
-        -------
-        Array
-            The ``(ntypes + 1, tebd_dim)`` table from ``type_embedding``.
-        """
-        return self.type_embedding()
-
-    def uses_compact_edge_pairs(self) -> bool:
-        """Returns whether the graph lower traces compact edge pairs.
-
-        The transformer attention lower (``attn_layer > 0``) enumerates
-        neighbor pairs via the compact ``center_edge_pairs`` realization
-        (unbacked-SymInt ``nonzero``/``repeat`` sizes, ``pairs.py``);
-        the factorizable lower (``attn_layer == 0``) traces with backed
-        symbols only.  ``check_graph_trace_torch_version`` keys its
-        torch >= 2.6 requirement on this capability.
-
-        Returns
-        -------
-        bool
-            Whether tracing :meth:`call_graph` runs ``center_edge_pairs``.
-        """
-        return self.se_atten.attn_layer > 0
-
-    def disable_graph_lower(self) -> None:
-        """Retain bounded neighbor ranks across serialization."""
-        self._graph_lower_disabled = True
-
-    def share_params(
-        self, base_class: "DescrptDPA1", shared_level: int, resume: bool = False
-    ) -> NoReturn:
-        """
-        Share the parameters of self to the base_class with shared_level during multitask training.
-        If not start from checkpoint (resume is False),
-        some separated parameters (e.g. mean and stddev) will be re-calculated across different classes.
-        """
-        raise NotImplementedError
 
     @property
     def dim_out(self) -> int:
@@ -480,22 +356,7 @@ class DescrptDPA1(BaseDescriptor):
         merged: Callable[[], list[dict]] | list[dict],
         path: DPPath | None = None,
     ) -> None:
-        """
-        Compute the input statistics (e.g. mean and stddev) for the descriptors from packed data.
-
-        Parameters
-        ----------
-        merged : Union[Callable[[], list[dict]], list[dict]]
-            - list[dict]: A list of data samples from various data systems.
-                Each element, `merged[i]`, is a data dictionary containing `keys`: `torch.Tensor`
-                originating from the `i`-th data system.
-            - Callable[[], list[dict]]: A lazy function that returns data samples in the above format
-                only when needed. Since the sampling process can be slow and memory-intensive,
-                the lazy function helps by only sampling once.
-        path : Optional[DPPath]
-            The path to the stat file.
-
-        """
+        """Estimate the attention block's environment statistics on demand."""
         return self.se_atten.compute_input_stats(merged, path)
 
     def set_stat_mean_and_stddev(
@@ -504,41 +365,22 @@ class DescrptDPA1(BaseDescriptor):
         stddev: Array,
     ) -> None:
         """Update mean and stddev for descriptor."""
-        self.se_atten["davg"] = mean
-        self.se_atten["dstd"] = stddev
+        self.se_atten.set_stat_mean_and_stddev(mean, stddev)
 
     def get_stat_mean_and_stddev(self) -> tuple[Array, Array]:
         """Get mean and stddev for descriptor."""
-        return self.se_atten.mean, self.se_atten.stddev
+        return self.se_atten.get_stat_mean_and_stddev()
+
+    def _environment_blocks(self) -> tuple[DescrptBlockSeAtten]:
+        return (self.se_atten,)
 
     def change_type_map(
         self,
         type_map: list[str],
         model_with_new_type_stat: Optional["DescrptDPA1"] = None,
     ) -> None:
-        """Change the type related params to new ones, according to `type_map` and the original one in the model.
-        If there are new types in `type_map`, statistics will be updated accordingly to `model_with_new_type_stat` for these new types.
-        """
-        assert self.type_map is not None, (
-            "'type_map' must be defined when performing type changing!"
-        )
-        remap_index, has_new_type = get_index_between_two_maps(self.type_map, type_map)
-        obj = self.se_atten
-        obj.ntypes = len(type_map)
-        self.type_map = type_map
-        self.type_embedding.change_type_map(type_map=type_map)
-        obj.reinit_exclude(map_pair_exclude_types(obj.exclude_types, remap_index))
-        if has_new_type:
-            # the avg and std of new types need to be updated
-            extend_descrpt_stat(
-                obj,
-                type_map,
-                des_with_stat=model_with_new_type_stat.se_atten
-                if model_with_new_type_stat is not None
-                else None,
-            )
-        obj["davg"] = remap_type_rows(obj["davg"], remap_index)
-        obj["dstd"] = remap_type_rows(obj["dstd"], remap_index)
+        """Remap statistics and rebuild compressed single-type or pair gates."""
+        remap_type_embedding(self, type_map, self.se_atten, model_with_new_type_stat)
 
     @cast_precision
     def call(
@@ -580,16 +422,8 @@ class DescrptDPA1(BaseDescriptor):
             Smooth switch values with shape (nf, nloc, nnei, 1).
         """
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
-        nf, nloc = nlist.shape[:2]
-        nall = xp.reshape(coord_ext, (nf, -1)).shape[1] // 3
         type_embedding = self.type_embedding()
-        # nf x nall x tebd_dim
-        atype_embd_ext = xp.reshape(
-            take_type_embedding(type_embedding, xp.reshape(atype_ext, (-1,))),
-            (nf, nall, self.tebd_dim),
-        )
-        # nfnl x tebd_dim
-        atype_embd = xp_take_first_n(atype_embd_ext, 1, nloc)
+        atype_embd_ext = take_type_embedding(type_embedding, atype_ext)
         grrg, _, _, rot_mat, sw = self.se_atten(
             nlist,
             coord_ext,
@@ -599,11 +433,9 @@ class DescrptDPA1(BaseDescriptor):
             type_embedding=type_embedding,
             compression=attention_tables(self),
         )
-        # nf x nloc x (ng x ng1 + tebd_dim)
         if self.concat_output_tebd:
-            grrg = xp.concat(
-                [grrg, xp.reshape(atype_embd, (nf, nloc, self.tebd_dim))], axis=-1
-            )
+            atype_embd = xp_take_first_n(atype_embd_ext, 1, nlist.shape[1])
+            grrg = xp.concat([grrg, atype_embd], axis=-1)
         return grrg, rot_mat, None, None, sw
 
     def call_graph(
@@ -649,11 +481,8 @@ class DescrptDPA1(BaseDescriptor):
         """
         xp = array_api_compat.array_namespace(graph.edge_vec)
         dev = array_api_compat.device(graph.edge_vec)
-        # Edge displacements are nested in the graph, outside cast_precision.
         edge_dtype = graph.edge_vec.dtype
-        prec = get_xp_precision(xp, self.precision)
-        if edge_dtype != prec:
-            graph = dataclasses.replace(graph, edge_vec=xp.astype(graph.edge_vec, prec))
+        graph = self._cast_graph_edges(graph, xp)
         if type_embedding is None:
             type_embedding = self.graph_type_embedding_table()
         slots = None
@@ -677,17 +506,17 @@ class DescrptDPA1(BaseDescriptor):
             atype_local = xp.asarray(atype, device=dev)
             atype_embd = take_type_embedding(type_embedding, atype_local)
             grrg = xp.concat([grrg, atype_embd], axis=-1)
-        if graph.selection is not None:
-            return GraphFeatures.for_fitting(grrg, rot_mat)
-        output_dtype = self.graph_output_dtype(xp, edge_dtype)
-        if output_dtype != prec:
-            grrg = xp.astype(grrg, output_dtype)
-            rot_mat = xp.astype(rot_mat, output_dtype)
-        return GraphFeatures(grrg, rot_mat)
+        return self._graph_features(graph, grrg, rot_mat, edge_dtype)
 
     def compression_needs_min_nbor_dist(self) -> bool:
         """Only the radial table depends on the minimum neighbor distance."""
-        return self.se_atten.attn_layer == 0
+        return self.se_atten.tabulates_radial_embedding()
+
+    def validate_compression(self) -> None:
+        """Check the tabulation prerequisites without binding weights."""
+        if self.compress:
+            raise ValueError("Compression is already enabled.")
+        self.se_atten.validate_compression(check_exclusions=True)
 
     def enable_compression(
         self,
@@ -703,10 +532,7 @@ class DescrptDPA1(BaseDescriptor):
         type gate is precomputed for every pair. The radial embedding uses a
         spline table only when the descriptor has no attention layers.
         """
-        if self.compress:
-            raise ValueError("Compression is already enabled.")
-        self.se_atten.validate_compression()
-        self.se_atten.validate_compression_exclusions()
+        self.validate_compression()
 
         if self.compression_needs_min_nbor_dist():
             self.compress_data, self.compress_info = build_tables(
@@ -720,15 +546,13 @@ class DescrptDPA1(BaseDescriptor):
             self.geo_compress = True
         else:
             warnings.warn(
-                "Attention layer is not 0, only type embedding is compressed. "
-                "Geometric part is not compressed.",
+                "When attn_layer > 0, only type embedding is compressed.",
                 UserWarning,
                 stacklevel=2,
             )
 
-        gates = self.se_atten.strip_type_table(self.type_embedding())
-        set_buffer(self, "type_embd_data", gates)
         self.compress = True
+        refresh_type_table(self, self.se_atten)
 
     def serialize(self) -> dict:
         """Serialize the descriptor to dict."""
@@ -760,23 +584,18 @@ class DescrptDPA1(BaseDescriptor):
         check_version_compatibility(data.pop("@version"), 4, 1)
         data.pop("@class")
         data.pop("type")
-        variables = data.pop("@variables")
-        embeddings = data.pop("embeddings")
+        bounded = data["@variables"].get("graph_lower_disabled", False)
+        state = cls._block_cls.pop_state(data)
         type_embedding = data.pop("type_embedding")
-        attention_layers = data.pop("attention_layers")
-        data.pop("env_mat")
         compress = data.pop("compress", None)
-        embeddings_strip = data.pop("embeddings_strip", None)
         # Version 1 type embeddings always include the bias.
         data.setdefault("use_tebd_bias", True)
         data.setdefault("lmax", 1)
         obj = cls(**data)
 
-        if variables.get("graph_lower_disabled", False):
+        if bounded:
             obj.disable_graph_lower()
-        block = obj.se_atten
-        block._restore_embeddings(variables, embeddings, embeddings_strip)
-        block.dpa1_attention = block._attention_cls.deserialize(attention_layers)
+        obj.se_atten.restore_state(*state)
         obj.type_embedding = cls._type_embedding_cls.deserialize(type_embedding)
         if compress is not None:
             load_attention_tables(obj, compress)

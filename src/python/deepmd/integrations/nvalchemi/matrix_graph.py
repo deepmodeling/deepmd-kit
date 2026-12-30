@@ -7,7 +7,6 @@ from __future__ import (
 
 from dataclasses import (
     dataclass,
-    field,
 )
 from typing import (
     TYPE_CHECKING,
@@ -32,7 +31,7 @@ if TYPE_CHECKING:
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class GraphBatch:
     """A packed batch with global neighbor indices and row lattice vectors."""
 
@@ -51,7 +50,7 @@ class GraphBatch:
     moments: torch.Tensor | None = None
     # Packed single systems and regrouped frames rebuild their matrices per call.
     transient_neighbors: bool = False
-    active_outputs: frozenset[str] = field(kw_only=True)
+    active_outputs: tuple[str, ...]
 
     @property
     def frames(self) -> int:
@@ -75,9 +74,12 @@ class MatrixGraph:
                 return value.to(dtype).contiguous()
             return session.upload(name, value, dtype=dtype, borrow=borrow)
 
-        self.types = session.stage_device_types(batch.types) if session else batch.types
+        if session is None:
+            self.types = batch.types
+            self.count = batch.ptr.diff().long()
+        else:
+            self.types, self.count = session.stage_device_batch(batch.types, batch.ptr)
         self.positions = stage("positions", batch.positions, torch.float64)
-        self.count = stage("n_local", batch.ptr.diff(), torch.long)
         cell = (
             stage("cell", batch.cell, torch.float64) if batch.cell is not None else None
         )
@@ -113,7 +115,7 @@ class MatrixGraph:
             for t in (self.count, *self.args[:-1])
         )
 
-    def live_count(self) -> int:
+    def initial_edge_count(self) -> int:
         return self.capacity
 
     def compact(

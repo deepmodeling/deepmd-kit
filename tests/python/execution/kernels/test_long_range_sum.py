@@ -21,6 +21,7 @@ from __future__ import (
 )
 
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -41,15 +42,40 @@ from deepmd.execution.interactions.kernel import (
     LESKernel,
     SOGKernel,
 )
+from deepmd.execution.kernels.dispatch import (
+    backend_device_type,
+    operator_available,
+)
 from deepmd.execution.kernels.long_range import (
     _reference,
     kernel_operator_arguments,
     latent_charge_sum,
-    op_available,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
 )
 
-pytestmark = pytest.mark.skipif(
-    not op_available(), reason="the long-range operator is not available"
+from .process import (
+    run_in_process,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
+
+_CUDA = is_nvidia(backend_device_type())
+_requires_cuda = pytest.mark.skipif(
+    not _CUDA or not operator_available("latent_charge_sum", device="cuda"),
+    reason="Requires the CUDA latent charge operator",
+)
+_requires_cpu = pytest.mark.skipif(
+    not operator_available("latent_charge_sum", device="cpu"),
+    reason="Requires the CPU latent charge operator",
+)
+_requires_multipoles = pytest.mark.skipif(
+    not _CUDA or not operator_available("multipole_sum", device="cuda"),
+    reason="Requires the CUDA multipole operator",
 )
 
 KERNELS = {
@@ -73,8 +99,6 @@ def _system(
 
     Every seventh node carries no charge, and every frame a total charge.
     """
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("the pair and mesh kernel comparisons require CUDA")
     rng = np.random.default_rng(seed)
     total = sum(n_node) + padding
     coord = offset + rng.uniform(0.0, 4.0 * max(n_node) ** (1 / 3), (total, 3))
@@ -158,6 +182,7 @@ NAMES = ("atom_energy", "charge_gradient", "force", "atom_virial", "virial")
         ("sog", [6000], 2, 4, 1),
     ],
 )
+@_requires_cuda
 def test_matches_float64_pair_sum(
     kernel_name: str, n_node: list[int], channels: int, padding: int, channel: int
 ) -> None:
@@ -167,14 +192,11 @@ def test_matches_float64_pair_sum(
         # Distinct charged nodes at contact interact through the finite K(0).
         system[0][2] = system[0][1]
     actual, expected = _evaluate(system, KERNELS[kernel_name](), channel)
-    _assert_close(actual, expected)
-    # Padding nodes join no frame.
-    if padding:
-        for value in actual[:4]:
-            assert torch.all(value[-padding:] == 0)
+    _assert_close(actual, expected, padding=padding)
 
 
 @pytest.mark.parametrize(("alpha", "channel"), [(1e-3, 0), (0.03, -1), (0.3, 0)])
+@_requires_cuda
 def test_les_matches_float64_pair_sum_at_small_alpha_r(
     alpha: float, channel: int
 ) -> None:
@@ -192,6 +214,8 @@ def _assert_close(
     actual: tuple[torch.Tensor, ...],
     expected: tuple[torch.Tensor, ...],
     tolerance: float = 2e-5,
+    *,
+    padding: int = 0,
 ) -> None:
     """Every output agrees with the float64 reference, relative to its largest entry."""
     for name, value, reference in zip(NAMES, actual, expected, strict=True):
@@ -201,6 +225,37 @@ def _assert_close(
         scale = reference.abs().max().item()
         error = (value.double() - reference.double()).abs().max().item()
         assert error <= tolerance * scale, (name, error, scale)
+        if padding and name != "virial":
+            assert torch.all(value[-padding:] == 0), name
+
+
+def _check_first_frame(
+    system: tuple[torch.Tensor, ...],
+    kernel: torch.nn.Module,
+    first: int,
+    box: torch.Tensor | None = None,
+    spacing: float = 1.0,
+) -> tuple[torch.Tensor, ...]:
+    """Compare the leading frame with a separate call to the same operator."""
+    coord, charge, node_mask, counts, total_charge = system
+    together = latent_charge_sum(
+        *system, kernel, 1, COULOMB_CONSTANT, box=box, spacing=spacing
+    )
+    alone = latent_charge_sum(
+        coord[:first],
+        charge[:first],
+        node_mask[:first],
+        counts[:1],
+        total_charge[:1],
+        kernel,
+        1,
+        COULOMB_CONSTANT,
+        box=None if box is None else box[:1],
+        spacing=spacing,
+    )
+    for both, single in zip(together, alone, strict=True):
+        torch.testing.assert_close(both[: single.shape[0]], single, rtol=0, atol=0)
+    return together
 
 
 @pytest.mark.parametrize(
@@ -215,35 +270,14 @@ def _assert_close(
         ("sog", [150, 200]),
     ],
 )
+@_requires_cuda
 def test_invariants(kernel_name: str, n_node: list[int]) -> None:
     """Frames are independent, forces cancel, and the virial is the pair virial."""
     system = _system(n_node, 2, 0, 11, 0.0)
-    coord, charge, node_mask, n_node_t, total_charge = system
-    together = latent_charge_sum(
-        coord,
-        charge,
-        node_mask,
-        n_node_t,
-        total_charge,
-        KERNELS[kernel_name](),
-        1,
-        COULOMB_CONSTANT,
-    )
-    _, _, force, atom_virial, virial = together
-    # The first frame alone gives the same result.
+    coord = system[0]
     first = n_node[0]
-    alone = latent_charge_sum(
-        coord[:first],
-        charge[:first],
-        node_mask[:first],
-        n_node_t[:1],
-        total_charge[:1],
-        KERNELS[kernel_name](),
-        1,
-        COULOMB_CONSTANT,
-    )
-    for both, single in zip(together, alone, strict=True):
-        torch.testing.assert_close(both[: single.shape[0]], single, rtol=0, atol=0)
+    together = _check_first_frame(system, KERNELS[kernel_name](), first)
+    _, _, force, atom_virial, virial = together
     # Internal forces sum to zero per frame, and the virial of a frame is
     # sum_i r_i (x) f_i.
     for frame, (begin, end) in enumerate(((0, first), (first, sum(n_node)))):
@@ -281,6 +315,7 @@ def test_reference_outputs_are_energy_derivatives(
     )
 
 
+@_requires_cuda
 def test_bitwise_reproducible() -> None:
     """Two evaluations of the same input agree bit for bit, with or without cells."""
     system = _system([3000], 1, 0, 5, 0.0)
@@ -320,6 +355,7 @@ def _cells(frame_count: int, length: float, seed: int = 3) -> torch.Tensor:
         ("sog", [5, 129], 8, 3, 2, 8),
     ],
 )
+@_requires_cuda
 def test_mesh_matches_float64_reference(
     kernel_name: str,
     n_node: list[int],
@@ -338,13 +374,11 @@ def test_mesh_matches_float64_reference(
     actual, expected = _evaluate(
         system, KERNELS[kernel_name](), channel, box, order, 0.6
     )
-    _assert_close(actual, expected, 1e-6)
-    if padding:
-        for value in actual[:4]:
-            assert torch.all(value[-padding:] == 0)
+    _assert_close(actual, expected, 1e-6, padding=padding)
 
 
 @pytest.mark.parametrize("kernel_name", ["les", "sog"])
+@_requires_cuda
 def test_mesh_virial_is_the_strain_derivative(kernel_name: str) -> None:
     """The virial of a periodic frame is the strain derivative of its energy.
 
@@ -398,6 +432,7 @@ def test_mesh_virial_is_the_strain_derivative(kernel_name: str) -> None:
 
 
 @pytest.mark.parametrize("order", [2, 3, 5, 7, 9, 10, 11, 12])
+@_requires_cuda
 def test_mesh_orders(order: int) -> None:
     """Every B-spline order agrees with the mesh evaluation of training.
 
@@ -422,8 +457,37 @@ def test_mesh_orders(order: int) -> None:
         )
 
 
-@pytest.mark.parametrize(("order", "size"), [(None, 0), (2, 8), (5, 10), (5, 54)])
-def test_external_multipoles(order: int | None, size: int) -> None:
+@pytest.mark.parametrize(
+    ("order", "cell", "spacing", "mesh_shape", "knot"),
+    [
+        pytest.param(5, None, 0.8, None, None, id="nonperiodic"),
+        pytest.param(5, _cells(1, 7.5), 0.8, (8, 10, 12), None, id="triclinic"),
+        pytest.param(
+            2,
+            torch.tensor([[9, 0, 0, 5, 8, 0, 0, 0, 8]], dtype=torch.float64),
+            1.2,
+            (8, 8, 8),
+            (4.25, 5.0, 3.25),
+            id="linear-spline-knot",
+        ),
+        pytest.param(
+            5,
+            torch.tensor([[53, 0, 0, 3, 53, 0, -1, 2, 53]], dtype=torch.float64),
+            1.0,
+            (54, 54, 54),
+            None,
+            id="factored-transform",
+        ),
+    ],
+)
+@_requires_multipoles
+def test_external_multipoles(
+    order: int,
+    cell: torch.Tensor | None,
+    spacing: float,
+    mesh_shape: tuple[int, int, int] | None,
+    knot: tuple[float, float, float] | None,
+) -> None:
     """Check both forms of the charge-dipole interaction by differentiating the energy."""
     from deepmd.dpmodel.long_range.multipole import (
         MultipoleOperator,
@@ -439,23 +503,12 @@ def test_external_multipoles(order: int | None, size: int) -> None:
 
     coord, moments, valid, counts, _ = _system([9], 4, 0, 15, 0.0)
     coord[2] = coord[1]
-    periodic = order is not None
-    spacing = 0.8
-    cell = _cells(1, 7.5) if periodic else None
-    if size == 54:
-        # Each reciprocal axis of this skew grid admits a factored transform.
-        cell = torch.tensor(
-            [[53.0, 0.0, 0.0, 3.0, 53.0, 0.0, -1.0, 2.0, 53.0]], dtype=torch.float64
-        )
-        spacing = 1.0
-    if order == 2:
-        # Fractional x is 1/8 on this skew cell. Rounding below the first
-        # knot selects the opposite linear-spline derivative.
-        cell = torch.tensor(
-            [[9.0, 0.0, 0.0, 5.0, 8.0, 0.0, 0.0, 0.0, 8.0]], dtype=torch.float64
-        )
-        coord[1] = coord.new_tensor([4.25, 5.0, 3.25])
-        spacing = 1.2
+    periodic = cell is not None
+    if periodic:
+        assert mesh_dims_of_cells(cell, spacing) == mesh_shape
+    if knot is not None:
+        # Fractional x is 1/8. Rounding below the knot changes the derivative.
+        coord[1] = coord.new_tensor(knot)
     coord.requires_grad_()
     source = moments.double().requires_grad_()
     kernel = LESKernel(alpha=0.8, precision="float64").to(coord.device)
@@ -483,6 +536,17 @@ def test_external_multipoles(order: int | None, size: int) -> None:
         topologies[ALL_PAIRS], frame, kernel, source.dtype, mesh, valid
     )
 
+    # Spread the same sources over 129 warp tiles to exercise both the
+    # directed and triangular pair sums with a nine-row autograd reference.
+    rows = torch.tensor([1, 0, 32, 2080, 33, 2081, 4064, 65, 4096], device=coord.device)
+
+    def expand(value: torch.Tensor, size: int) -> torch.Tensor:
+        if size == len(value):
+            return value.detach()
+        return value.new_zeros((size, *value.shape[1:])).index_copy_(
+            0, rows, value.detach()
+        )
+
     for left in (None, source.detach().roll(1, 0).requires_grad_()):
         energy = operator.interaction(source, left)
         if left is None:
@@ -494,27 +558,37 @@ def test_external_multipoles(order: int | None, size: int) -> None:
             energy.sum(), inputs, retain_graph=True
         )
         virial = -stress[0] if periodic else -gradient.mT @ coord
-        values, response, force, atom_virial, total = torch.ops.deepmd.multipole_sum(
-            coord.detach(),
-            source.detach(),
-            valid,
-            counts,
-            cell,
-            coefficient,
-            torch.zeros(1, dtype=torch.int64, device="cpu"),
-            code,
-            order or 5,
-            spacing,
-            None if left is None else left.detach(),
-        )
-        torch.testing.assert_close(
-            (values.flatten(), response, force, total.flatten(), atom_virial.sum(0)),
-            (energy, field, -gradient, virial.flatten(), virial.flatten()),
-            atol=2e-10,
-            rtol=2e-10,
-        )
+        for size in (9,) if periodic else (9, 4097):
+            mask = expand(valid, size)
+            values, response, force, atomic, total = torch.ops.deepmd.multipole_sum(
+                expand(coord, size),
+                expand(source, size),
+                mask,
+                counts.new_tensor([size]),
+                cell,
+                coefficient,
+                torch.zeros(1, dtype=torch.int64, device="cpu"),
+                code,
+                order,
+                spacing,
+                None if left is None else expand(left, size),
+            )
+            torch.testing.assert_close(
+                (values.flatten(), response, force, total.flatten(), atomic.sum(0)),
+                (
+                    expand(energy, size),
+                    expand(field, size),
+                    expand(-gradient, size),
+                    virial.flatten(),
+                    virial.flatten(),
+                ),
+                atol=2e-10,
+                rtol=2e-10,
+            )
+            assert not torch.count_nonzero(atomic[~mask])
 
 
+@_requires_cpu
 def test_cpu_mesh_self_energy_derivatives() -> None:
     """A periodic mesh without spectral modes retains only the charge derivative."""
     alpha = 0.03
@@ -542,6 +616,7 @@ def test_cpu_mesh_self_energy_derivatives() -> None:
 
 
 @pytest.mark.parametrize("kernel_name", ["les", "sog"])
+@_requires_cuda
 def test_mesh_stencil_wider_than_the_axis(kernel_name: str) -> None:
     """A stencil wider than an axis of the mesh wraps around it more than once."""
     system = _system([12], 1, 0, 9, 0.0)
@@ -553,6 +628,7 @@ def test_mesh_stencil_wider_than_the_axis(kernel_name: str) -> None:
 
 
 @pytest.mark.parametrize("periodic", [False, True])
+@_requires_cuda
 def test_frame_without_charged_nodes(periodic: bool) -> None:
     """A frame whose nodes carry no charge contributes zeros, the others are unaffected."""
     n_node = [40, 6, 50]
@@ -569,31 +645,12 @@ def test_frame_without_charged_nodes(periodic: bool) -> None:
     assert torch.all(actual[4][1] == 0)
 
 
+@_requires_cuda
 def test_mesh_frames_are_independent() -> None:
     """Every periodic frame is evaluated on its own mesh, bit for bit."""
     n_node = [64, 200]
     system = _system(n_node, 2, 0, 11, 0.0)
-    coord, charge, node_mask, n_node_t, total_charge = system
-    box = _cells(2, 9.0)
-    kernel = KERNELS["sog"]()
-    together = latent_charge_sum(
-        *system, kernel, 1, COULOMB_CONSTANT, box=box, spacing=0.5
-    )
-    first = n_node[0]
-    alone = latent_charge_sum(
-        coord[:first],
-        charge[:first],
-        node_mask[:first],
-        n_node_t[:1],
-        total_charge[:1],
-        kernel,
-        1,
-        COULOMB_CONSTANT,
-        box=box[:1],
-        spacing=0.5,
-    )
-    for both, single in zip(together, alone, strict=True):
-        torch.testing.assert_close(both[: single.shape[0]], single, rtol=0, atol=0)
+    _check_first_frame(system, KERNELS["sog"](), n_node[0], _cells(2, 9.0), spacing=0.5)
 
 
 def _mesh_sizes(box: torch.Tensor, spacing: float) -> list[tuple[int, int, int]]:
@@ -601,15 +658,10 @@ def _mesh_sizes(box: torch.Tensor, spacing: float) -> list[tuple[int, int, int]]
     return [mesh_dims_of_cells(cell.reshape(1, 9).numpy(), spacing) for cell in box]
 
 
-def test_captured_meshes_read_the_cells_at_replay() -> None:
-    """A CUDA graph of periodic frames evaluates the cells of its box at every replay.
-
-    The graph reads the cells where they lie in pinned memory, so that a
-    replay after a strain that keeps the sizes of the meshes agrees bit for
-    bit with an eager evaluation of the strained cells; cells in pageable
-    memory cannot be captured.
-    """
-    system = _system([64, 200], 2, 0, 11, 0.0)
+def _mesh_evaluator(
+    counts: list[int],
+) -> Callable[[torch.Tensor], tuple[torch.Tensor, ...]]:
+    system = _system(counts, 2, 0, 11, 0.0)
     kernel = KERNELS["sog"]().to("cuda")
 
     def evaluate(box: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -617,7 +669,20 @@ def test_captured_meshes_read_the_cells_at_replay() -> None:
             *system, kernel, 1, COULOMB_CONSTANT, box=box, spacing=0.5
         )
 
+    return evaluate
+
+
+@_requires_cuda
+def test_captured_meshes_read_the_cells_at_replay() -> None:
+    """A CUDA graph of periodic frames evaluates the cells of its box at every replay.
+
+    The graph reads the cells where they lie in pinned memory, so that a
+    replay after a strain that keeps the sizes of the meshes agrees bit for
+    bit with an eager evaluation of the strained cells. Capture requires
+    pinned memory.
+    """
     cells = _cells(2, 9.0)
+    evaluate = _mesh_evaluator([64, 200])
     strained = cells * 1.005
     assert _mesh_sizes(strained, 0.5) == _mesh_sizes(cells, 0.5)
     expected = {"first": evaluate(cells), "strained": evaluate(strained)}
@@ -638,54 +703,46 @@ def test_captured_meshes_read_the_cells_at_replay() -> None:
             )
 
 
+@_requires_cuda
 def test_captured_meshes_outlive_other_shapes() -> None:
-    """A CUDA graph of periodic frames replays after 17 other mesh shapes, bit for bit.
-
-    The operator keeps the transforms of 16 mesh shapes and releases the least
-    recently used past them, except those of a live graph, which runs them at
-    every replay.
-    """
-    system = _system([64, 200], 2, 0, 11, 0.0)
-    kernel = KERNELS["sog"]().to("cuda")
-
-    def evaluate(box: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return latent_charge_sum(
-            *system, kernel, 1, COULOMB_CONSTANT, box=box, spacing=0.5
-        )
-
-    box = _cells(2, 9.0).pin_memory()
+    """A batch exceeding the 16-plan cache survives warm-up and later eviction."""
+    lengths = [(4 + i % 5, 4 + i // 5, 4) for i in range(17)]
+    cells = torch.diag_embed(torch.tensor(lengths, dtype=torch.float64))
+    box = cells.reshape(-1, 9).pin_memory()
+    evaluate = _mesh_evaluator([3] * len(box))
+    assert len(set(_mesh_sizes(box, 0.5))) == 17
     expected = evaluate(box)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = evaluate(box)
-    others: set[tuple[int, int, int]] = set()
-    length = 9.0
-    while len(others) < 17:
-        length += 0.5
-        cells = _cells(2, length)
-        evaluate(cells)
-        others |= set(_mesh_sizes(cells, 0.5)) - set(_mesh_sizes(box, 0.5))
+    cells[:, 2, 2] = 6
+    evaluate(cells.reshape(-1, 9))
     graph.replay()
     for value, reference in zip(captured, expected, strict=True):
         torch.testing.assert_close(value, reference, rtol=0, atol=0)
 
 
+@_requires_cuda
 def test_a_capture_needs_an_eager_call_for_its_meshes() -> None:
     """A CUDA graph captures only meshes that an eager call has evaluated."""
+    run_in_process(_capture_without_warmup)
+
+
+def _capture_without_warmup() -> None:
     system = _system([12], 1, 0, 9, 0.0)
     kernel = KERNELS["les"]().to("cuda")
-    # A cell whose mesh of 16 x 16 x 240 points no other test evaluates.
     box = torch.tensor(
         [[4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 60.0]], dtype=torch.float64
     ).pin_memory()
     graph = torch.cuda.CUDAGraph()
-    with pytest.raises(RuntimeError, match="none has evaluated the mesh of 16 x 16"):
+    with pytest.raises(RuntimeError, match=r"no cached FFT plan.*mesh 16 x 16 x 240"):
         with torch.cuda.graph(graph):
             latent_charge_sum(
                 *system, kernel, 0, COULOMB_CONSTANT, box=box, spacing=0.25
             )
 
 
+@_requires_cuda
 def test_mixed_frames_are_rejected() -> None:
     """A call holds periodic frames or non-periodic ones, not both."""
     system = _system([10, 10], 1, 0, 1, 0.0)

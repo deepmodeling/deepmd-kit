@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from collections.abc import (
     Callable,
+    Iterator,
     Sequence,
 )
 from dataclasses import (
     replace,
+)
+from numbers import (
+    Real,
 )
 from typing import (
     Any,
@@ -25,6 +29,12 @@ from deepmd.dpmodel.binding import (
     buffer_list,
     module_list,
 )
+from deepmd.dpmodel.descriptor.base_descriptor import (
+    common_default,
+)
+from deepmd.dpmodel.elements.type_map import (
+    type_indices,
+)
 from deepmd.dpmodel.neighbor.env_mat import (
     compute_smooth_weight,
 )
@@ -38,12 +48,13 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     full_graph_views,
     needs_ranked_view,
+    ranked_edge_precision,
     ranked_graph_view,
+    supports_ranked_graph,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     apply_pair_exclusion_nlist,
     build_multiple_neighbor_list,
-    get_multiple_nlist_key,
 )
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_SMIN_ALPHA,
@@ -54,10 +65,14 @@ from deepmd.dpmodel.serialization import (
 from deepmd.dpmodel.stats.env_mat import (
     pair_exclusion_stat_path,
 )
+from deepmd.dpmodel.stats.samples import (
+    StatSampler,
+    map_stat_sampler,
+)
 
 from ..output_def import (
     FittingOutputDef,
-    OutputVariableDef,
+    scalar_energy_output_def,
 )
 from .base_atomic_model import (
     BaseAtomicModel,
@@ -67,8 +82,39 @@ from .dp_atomic_model import (
 )
 from .pairtab_atomic_model import (
     PairTabAtomicModel,
+    neighbor_distances,
     pair_distances,
 )
+
+
+def resolve_linear_weights(weights: str | list[float], count: int) -> list[float]:
+    """Resolve the portable weight specification once for both evaluation paths."""
+    if not count:
+        raise ValueError("A linear energy model requires at least one component.")
+    if isinstance(weights, str):
+        if weights == "sum":
+            return [1.0] * count
+        if weights == "mean":
+            return [1.0 / count] * count
+    elif (
+        isinstance(weights, list)
+        and len(weights) == count
+        and all(isinstance(value, Real) for value in weights)
+    ):
+        return [float(value) for value in weights]
+    raise ValueError(
+        "Expected weights='sum', 'mean' or one numeric weight per "
+        f"component ({count} total), got {weights!r}."
+    )
+
+
+def learned_atomic_models(atomic_model: BaseAtomicModel | None) -> list[DPAtomicModel]:
+    """List learned contributions in the order used by portable bias records."""
+    if isinstance(atomic_model, DPAtomicModel):
+        return [atomic_model]
+    if isinstance(atomic_model, LinearEnergyAtomicModel):
+        return [child for _, child in atomic_model.learned_children()]
+    return []
 
 
 def _excluded_pair_names(
@@ -87,13 +133,8 @@ def _remap_types(atype: Array, lookup: Array) -> Array:
     return xp.where(valid, mapped, atype)
 
 
-def _remap_input_samples(
-    sampler: Callable[[], list[dict]], type_ids: list[int]
-) -> Callable[[], list[dict]]:
+def _remap_input_samples(sampler: StatSampler, type_ids: list[int]) -> StatSampler:
     """Translate the atom types and inherited masks read by input statistics."""
-    from deepmd.dpmodel.stats.samples import (
-        map_stat_sampler,
-    )
 
     def remap(sample: dict) -> dict:
         row = sample.copy()
@@ -119,28 +160,24 @@ def _remap_input_samples(
 @BaseAtomicModel.register("linear")
 @BaseAtomicModel.register("linear_ener")  # accepted alias, never emitted
 class LinearEnergyAtomicModel(BaseAtomicModel):
-    r"""Linear model makes linear combinations of several existing models.
+    r"""Combine per-atom energies from mixed-type models.
 
-    The linear model combines predictions from multiple atomic models:
-
-    .. math::
-        E^i = \sum_{k=1}^{K} w_k \cdot E_k^i,
-
-    where :math:`E_k^i` is the energy predicted by the :math:`k`-th sub-model
-    for atom :math:`i`, and :math:`w_k` is the corresponding weight.
-
-    This is useful for combining different interaction types, e.g., DP + ZBL
-    for short-range repulsion, or DP + D3 for dispersion corrections.
+    For atom :math:`i`, the atomic energy is :math:`E_i=\sum_k w_k E_{ik}`.
 
     Parameters
     ----------
-    models : list[DPAtomicModel or PairTabAtomicModel]
-        A list of models to be combined. PairTabAtomicModel must be used together with a DPAtomicModel.
-    type_map : list[str]
-        Mapping atom type to the name (str) of the type.
-        For example `type_map[1]` gives the name of the type 1.
+    models
+        Learned atomic energies, pair tables or analytical inner potentials.
+        All terms must agree on whether the output is intensive.
+    type_map
+        Shared element order. Each component must cover all these elements
+        but may use a different order or contain additional elements.
+    weights
+        Use ``"sum"``, ``"mean"`` or one numeric coefficient per component in
+        model order. An analytical bridge uses ``"sum"``.
     """
 
+    _resolve_weights = staticmethod(resolve_linear_weights)
     _record_version = 3
     _unversioned_record = 2
 
@@ -165,8 +202,6 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                     f"linear_ener sub-model {index} must support mixed types."
                 )
 
-        # Fail fast: a sum mixing an intensive with an extensive term is not
-        # physically meaningful, so such a composition must not exist.
         intensive_flags = {m.get_intensive() for m in models}
         if len(intensive_flags) > 1:
             raise ValueError(
@@ -175,16 +210,12 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                 + ", ".join(f"{type(m).__name__}={m.get_intensive()}" for m in models)
             )
 
-        # Fail fast: the composition feeds ONE external fparam/aparam tensor to
-        # every child, so all children that actually consume it must agree on
-        # its dimension. Children with dimension 0 do not consume it and are
-        # ignored, so a learned model composed with an analytical term (ZBL)
-        # simply inherits the learned dimension.
+        # Only consumers of the shared tensor constrain its width.
         for name, dim_of in (
             ("fparam", lambda m: m.get_dim_fparam()),
             ("aparam", lambda m: m.get_dim_aparam()),
         ):
-            dims = {dim_of(m) for m in models if dim_of(m) > 0}
+            dims = {dim_of(m) for m in models} - {0}
             if len(dims) > 1:
                 raise ValueError(
                     f"LinearAtomicModel sub-models disagree on the {name} "
@@ -198,15 +229,19 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         if self._topology_owner is not None:
             self._check_long_range_geometry()
         self._rebuild_mapping_state()
-        if isinstance(weights, str):
-            assert weights in ["sum", "mean"]
-        elif isinstance(weights, list):
-            assert len(weights) == len(models)
-        else:
-            raise ValueError(
-                f"'weights' must be a string ('sum' or 'mean') or a list of float of length {len(models)}."
-            )
-        self.weights = weights
+        coefficients = self._resolve_weights(weights, len(models))
+        self._coefficients = None if coefficients is None else tuple(coefficients)
+        self._weight_spec = (
+            weights
+            if isinstance(weights, str)
+            else self._coefficients or tuple(weights)
+        )
+
+    @property
+    def weights(self) -> str | list[float]:
+        """Return the weight specification without exposing mutable model state."""
+        spec = self._weight_spec
+        return list(spec) if isinstance(spec, tuple) else spec
 
     def _shared_topology_owner(self) -> int | None:
         """Select the child supplying the shared topology and its live parameters.
@@ -264,30 +299,33 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         errors = []
         for model in self.models:
             child_types = model.get_type_map()
-            missing = [name for name in self.type_map if name not in child_types]
+            ids = self._child_type_indices(child_types)
+            missing = [
+                name for name, i in zip(self.type_map, ids, strict=True) if i < 0
+            ]
             if missing:
                 errors.append(
                     f"type_map {self.type_map} contains types {missing} "
                     f"not supported by submodel type_map {child_types}"
                 )
                 continue
-            mappings.append(self.remap_atype(child_types, self.type_map))
+            mappings.append(np.asarray(ids, dtype=np.int64))
             identical.append(child_types == self.type_map)
         if errors:
             raise ValueError("\n".join(errors))
         self._identity_mappings = tuple(identical)
         self.mapping_list = buffer_list(self, mappings)
 
+    def _child_type_indices(self, child_types: list[str]) -> list[int]:
+        """Return child rows in the composition's element order."""
+        if len(set(child_types)) == len(child_types):
+            return type_indices(child_types, self.type_map)
+        # Repeated names in a component refer to its last matching row.
+        last = {name: index for index, name in enumerate(child_types)}
+        return [last.get(name, -1) for name in self.type_map]
+
     def mixed_types(self) -> bool:
-        """If true, the model
-        1. assumes total number of atoms aligned across frames;
-        2. uses a neighbor list that does not distinguish different atomic types.
-
-        If false, the model
-        1. assumes total number of atoms of each atom type aligned across frames;
-        2. uses a neighbor list that distinguishes different atomic types.
-
-        """
+        """All children consume mixed-type neighbor rows."""
         return True
 
     def has_message_passing(self) -> bool:
@@ -303,24 +341,20 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             )
 
     def has_message_passing_across_ranks(self) -> bool:
-        """ANY child needing the exchange makes the composition need it."""
+        """Exchange features when a child communicates across ranks."""
         return any(m.has_message_passing_across_ranks() for m in self.models)
 
     def supports_edge_parallel(self) -> bool:
-        """EVERY child must tolerate decomposition; one veto vetoes all."""
+        """All terms must accept the same edge decomposition."""
         return all(m.supports_edge_parallel() for m in self.models)
 
-    def uses_compact_edge_pairs(self) -> bool:
-        """The export guard fires if ANY child emits compact pairs."""
-        return any(m.uses_compact_edge_pairs() for m in self.models)
-
     def graph_edge_dtype(self) -> str:
-        """One shared edge tensor: float32 only if EVERY child accepts it."""
+        """All terms share one edge tensor, so float32 requires unanimous support."""
         dtypes = {m.graph_edge_dtype() for m in self.models}
         return "float32" if dtypes == {"float32"} else "float64"
 
     def supports_graph_export(self) -> bool:
-        """All children trace into one artifact; each must be exportable."""
+        """All terms must be traceable into the same graph."""
         return all(m.supports_graph_export() for m in self.models)
 
     def supports_canonical_graph(self) -> bool:
@@ -338,60 +372,48 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         """Get the cut-off radius."""
         return max(self.get_model_rcuts())
 
-    def get_type_map(self) -> list[str]:
-        """Get the type map."""
-        return self.type_map
-
     def fold_vacuum_reference(self) -> None:
         """Fold the vacuum reference of every sub-model into its bias."""
         for model in self.models:
             model.fold_vacuum_reference()
 
+    def validate_type_map(self, type_map: list[str]) -> None:
+        """Require every term to cover the requested elements before remapping."""
+        for model in self.models:
+            model.validate_type_map(type_map)
+
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
     ) -> None:
-        """Change the type related params to new ones, according to `type_map` and the original one in the model.
-        If there are new types in `type_map`, statistics will be updated accordingly to `model_with_new_type_stat` for these new types.
-        """
-        super().change_type_map(
-            type_map=type_map, model_with_new_type_stat=model_with_new_type_stat
-        )
-        for ii, model in enumerate(self.models):
-            model.change_type_map(
-                type_map=type_map,
-                model_with_new_type_stat=model_with_new_type_stat.models[ii]
+        """Remap learned rows while retaining the column order of fixed pair tables."""
+        self.validate_type_map(type_map)
+        for index, model in enumerate(self.models):
+            if isinstance(model, PairTabAtomicModel):
+                continue
+            reference = (
+                model_with_new_type_stat.models[index]
                 if model_with_new_type_stat is not None
-                else None,
+                else None
             )
-        # Submodels may reorder existing species or add new ones.
+            model.change_type_map(type_map, reference)
+        super().change_type_map(type_map, model_with_new_type_stat)
         self._rebuild_mapping_state()
 
     def get_model_rcuts(self) -> list[float]:
-        """Get the cut-off radius for each individual models."""
+        """Return component cutoffs in model order."""
         return [model.get_rcut() for model in self.models]
 
     def get_sel(self) -> list[int]:
-        return [max([model.get_nsel() for model in self.models])]
+        return [max(self.get_model_nsels())]
 
     def set_case_embd(self, case_idx: int) -> None:
-        """
-        Set the case embedding of this atomic model by the given case_idx,
-        typically concatenated with the output of the descriptor and fed into the fitting net.
-        """
+        """Select the same case embedding for every component."""
         for model in self.models:
             model.set_case_embd(case_idx)
 
     def get_model_nsels(self) -> list[int]:
-        """Get the processed sels for each individual models. Not distinguishing types."""
+        """Return total neighbor capacities in model order."""
         return [model.get_nsel() for model in self.models]
-
-    def _sort_rcuts_sels(self) -> tuple[list[float], list[int]]:
-        # sort the pair of rcut and sels in ascending order, first based on sel, then on rcut.
-        zipped = sorted(
-            zip(self.get_model_rcuts(), self.get_model_nsels(), strict=True),
-            key=lambda x: (x[1], x[0]),
-        )
-        return [p[0] for p in zipped], [p[1] for p in zipped]
 
     def compression_feature_error(self) -> str | None:
         """Check every term, including compositions without a fused evaluator."""
@@ -408,21 +430,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         table_stride_2: float = 0.1,
         check_frequency: int = -1,
     ) -> None:
-        """Compress model.
-
-        Parameters
-        ----------
-        min_nbor_dist
-            The nearest distance between atoms
-        table_extrapolate
-            The scale of model extrapolation
-        table_stride_1
-            The uniform stride of the first table
-        table_stride_2
-            The uniform stride of the second table
-        check_frequency
-            The overflow check frequency
-        """
+        """Tabulate each component with the shared distance and grid settings."""
         self.check_compression_features()
         for model in self.models:
             model.enable_compression(
@@ -434,12 +442,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             )
 
     def compression_needs_min_nbor_dist(self) -> bool:
-        """Required as soon as ANY child consumes it.
-
-        The statistic is measured once and handed to every child, so a single
-        child that tabulates from the shortest observed distance keeps the
-        neighbor-statistics pass for the whole composition.
-        """
+        """Measure the minimum distance once if any child needs it."""
         return any(m.compression_needs_min_nbor_dist() for m in self.models)
 
     def requires_full_neighbor_list(self) -> bool:
@@ -471,17 +474,11 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
 
     def supports_ranked_graph(self) -> bool:
         """Every local term must accept a prefix of the parent's ranked edges."""
-        local = [model for model in self.models if needs_ranked_view(model)]
-        return bool(local) and all(model.supports_ranked_graph() for model in local)
+        return supports_ranked_graph(self.models)
 
     def ranked_edge_precision(self) -> str | None:
-        """Share one working precision or retain endpoints for distinct precisions."""
-        precisions = {
-            model.ranked_edge_precision()
-            for model in self.models
-            if needs_ranked_view(model)
-        }
-        return precisions.pop() if len(precisions) == 1 else None
+        """Return the shared precision of components consuming local edges."""
+        return ranked_edge_precision(self.models)
 
     def uses_multihop_geometry(self) -> bool:
         """The atomic virial must include message paths of every term."""
@@ -499,7 +496,11 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         both energy and force vanish before that cutoff, so the additional
         edges contribute zero. Its output statistics also remain zero.
         """
-        if self.weights != "sum" or not all(self._identity_mappings):
+        if (
+            self._coefficients is None
+            or self._weight_spec != "sum"
+            or not all(self._identity_mappings)
+        ):
             return None
         if any(
             model.atom_excl is not None or model.pair_excl is not None
@@ -525,14 +526,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             model.compute_fitting_input_stats(sampled_func)
 
     def supports_native_spin(self) -> bool:
-        """Spin-capable when ANY child consumes the spin input.
-
-        Unlike :meth:`uses_graph_lower` (every child must run on the shared
-        graph), spin only has to reach ONE consumer: analytical terms accept
-        and ignore it, so a composition of a spin-aware learned model with a
-        ZBL term is a valid native-spin model.  With no consumer at all the
-        magnetic force would be identically zero, which is not a spin model.
-        """
+        """At least one term must couple the energy to the magnetic moments."""
         return any(m.supports_native_spin() for m in self.models)
 
     @property
@@ -540,8 +534,13 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         """A shared graph supplies the counts required by any term."""
         return any(model.requires_global_count for model in self.models)
 
+    @property
+    def neutral_requires_global_count(self) -> bool:
+        """A neutral frame still needs a count if any reference depends on it."""
+        return any(model.neutral_requires_global_count for model in self.models)
+
     def has_long_range(self) -> bool:
-        """ANY child carrying a long-range module makes the composition carry one."""
+        """Return whether a component evaluates a long-range interaction."""
         return any(m.has_long_range() for m in self.models)
 
     def required_topologies(self) -> tuple[str, ...]:
@@ -558,14 +557,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
 
     def constant_weights(self) -> list[float] | None:
         """Return constant per-child weights, or ``None`` when weights vary with geometry."""
-        nmodels = len(self.models)
-        if self.weights == "sum":
-            return [1.0] * nmodels
-        if self.weights == "mean":
-            return [1.0 / nmodels] * nmodels
-        if isinstance(self.weights, list):
-            return [float(w) for w in self.weights]
-        return None
+        return None if self._coefficients is None else list(self._coefficients)
 
     def _child_types(self, index: int, atype: Array) -> Array:
         """Express the supplied sites in a child's species order."""
@@ -615,9 +607,9 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
 
     def _constant_weight_arrays(self, coordinates: Array) -> list[Array]:
         """Broadcast coefficients in coordinate precision over the atomic axes."""
-        weights = self.constant_weights()
+        weights = self._coefficients
         if weights is None:
-            raise ValueError("Expected 'sum', 'mean' or a weight for each energy term.")
+            raise ValueError("Distance-dependent weights require local geometry.")
         xp = array_api_compat.array_namespace(coordinates)
         device = array_api_compat.device(coordinates)
         shape = (1,) * coordinates.ndim
@@ -651,10 +643,10 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         topologies: dict[str, Any] | None = None,
         node_mask: Array | None = None,
     ) -> dict[str, Array]:
-        """Graph-route linear combination on the flat node axis.
+        """Combine atomic energies on the flat node axis.
 
-        A single backward pass through the shared geometry differentiates
-        the child energies and any distance-dependent mixing weights.
+        Differentiation through the shared geometry includes the component
+        energies and any distance-dependent mixing weights.
 
         Parameters
         ----------
@@ -663,35 +655,32 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         atype
             Types of all nodes with shape (N,).
         fparam
-            frame parameter. nf x ndf
+            Frame parameters with shape (nf, ndf).
         aparam
-            atomic parameter. N x nda
+            Atomic parameters with shape (N, nda).
         charge_spin
-            frame-level conditioning, forwarded to every child (children
-            gate it on their own capabilities).
+            Frame-level charge and spin conditions for the terms that use them.
         spin
-            flat (N, 3) per-node spin, forwarded to every child.
+            Per-node magnetic moments with shape (N, 3).
         comm_dict
-            MPI communication metadata, forwarded to every child.
+            MPI communication metadata shared by the terms.
         topologies
-            the topologies of :meth:`required_topologies`, forwarded to every
-            child.
+            Additional interaction graphs from :meth:`required_topologies`.
         node_mask
-            flat mask of the nodes whose outputs count, forwarded to every
-            child, which combines it with its own exclusions.
+            Mask of contributing nodes. Each component also applies its own
+            exclusions.
 
         Returns
         -------
         dict
-            ``{"energy": (N, 1)}`` -- the weighted sum of the children's
-            per-atom energies.
+            Weighted atomic energies under ``"energy"`` with shape (N, 1).
         """
         inputs = self._child_inputs(graph, atype, range(len(self.models)))
         # Full-neighborhood models accumulate each term in its native
         # precision. Ranked models combine promoted terms with weights
         # defined at the precision of the input coordinates.
         full = graph.selection is None and graph.coord is None
-        constants = self.constant_weights() if full else None
+        constants = self._coefficients if full else None
         energy = None
         terms = []
         for index, (child_graph, types) in enumerate(inputs):
@@ -716,15 +705,20 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             energy = self._weighted_sum(terms, self._graph_weights(inputs))
         return {"energy": energy}
 
-    def _embedding_child(self) -> tuple[int, DPAtomicModel]:
-        """Select the descriptor that supplies this composition's embeddings."""
+    def learned_children(self) -> Iterator[tuple[int, DPAtomicModel]]:
+        """Yield learned terms with their positions among all energy contributions."""
         for index, model in enumerate(self.models):
             if isinstance(model, DPAtomicModel):
-                return index, model
-        raise NotImplementedError(
-            "this linear model has no descriptor-fitting child, so it provides "
-            "no embedding."
-        )
+                yield index, model
+
+    def _embedding_child(self) -> tuple[int, DPAtomicModel]:
+        """Select the first learned term and the matching neighborhood."""
+        child = next(self.learned_children(), None)
+        if child is None:
+            raise NotImplementedError(
+                "A linear model without a learned component has no embedding."
+            )
+        return child
 
     def get_embedding_spec(self, xp: Any, edge_dtype: Any) -> tuple[int, Any]:
         """Use the same learned child for the buffer and its contents."""
@@ -750,17 +744,17 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         Parameters
         ----------
         graph
-            neighbor graph for the local atoms (ghost-free).
+            Neighbor graph for local atoms without ghost images.
         atype
-            flat local atom types, clamped to valid types. N
+            Valid local atom types with shape (N,).
         node_mask
-            flat mask of the nodes the composition counts. N
+            Mask of contributing nodes with shape (N,).
         fparam
-            frame parameter. nf x ndf
+            Frame parameters with shape (nf, ndf).
         aparam
-            atomic parameter. N x nda
+            Atomic parameters with shape (N, nda).
         charge_spin
-            frame-level conditioning, forwarded to the child.
+            Charge and spin conditions for the learned term.
         output
             The node descriptor, the last hidden fitting activation
             (``"atomic_feature"``), or ``"all"`` including their frame sum.
@@ -799,22 +793,23 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
     ) -> dict[str, Array]:
-        """Return atomic prediction.
+        """Combine component energies on distance-ordered neighbor rows.
 
         Parameters
         ----------
         extended_coord
-            coordinates in extended region, (nframes, nall * 3)
+            Extended coordinates with shape (nframes, nall * 3) or
+            (nframes, nall, 3).
         extended_atype
-            atomic type in extended region, (nframes, nall)
+            Extended atom types with shape (nframes, nall).
         nlist
-            neighbor list, (nframes, nloc, nsel).
+            Neighbor rows with shape (nframes, nloc, nsel).
         mapping
             Mapping of extended indices to local indices.
         fparam
-            frame parameter. (nframes, ndf)
+            Frame parameters with shape (nframes, ndf).
         aparam
-            atomic parameter. (nframes, nloc, nda)
+            Atomic parameters with shape (nframes, nloc, nda).
         comm_dict
             MPI communication metadata. Forwarded to each sub-model so GNN
             sub-descriptors can perform parallel ghost exchange. ``None`` for
@@ -824,29 +819,22 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
 
         Returns
         -------
-        result_dict
-            the result dict, defined by the fitting net output def.
+        dict
+            Weighted atomic energies under ``"energy"`` with shape (nframes, nloc, 1).
         """
         self.check_bounded_neighbors()
         xp = array_api_compat.array_namespace(extended_coord, extended_atype, nlist)
-        nframes, _nloc, _nnei = nlist.shape
-        extended_coord = xp.reshape(extended_coord, (nframes, -1, 3))
-        sorted_rcuts, sorted_sels = self._sort_rcuts_sels()
-        nlists = build_multiple_neighbor_list(
-            extended_coord,
-            nlist,
-            sorted_rcuts,
-            sorted_sels,
-        )
+        extended_coord = xp.reshape(extended_coord, (nlist.shape[0], -1, 3))
+        requests = [(model.get_rcut(), model.get_nsel()) for model in self.models]
+        nlists = build_multiple_neighbor_list(extended_coord, nlist, requests)
         # Child masks use child type IDs. Models with equal cutoffs and widths
         # share the same geometric list but may exclude different pairs.
         child_nlists = []
         ener_list = []
         for index, model in enumerate(self.models):
             child_types = self._child_types(index, extended_atype)
-            key = get_multiple_nlist_key(model.get_rcut(), model.get_nsel())
             child_nlist = apply_pair_exclusion_nlist(
-                nlists[key], child_types, model.pair_excl
+                nlists[requests[index]], child_types, model.pair_excl
             )
             result = model.forward_common_atomic(
                 extended_coord,
@@ -864,41 +852,8 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
 
         return {"energy": self._weighted_sum(ener_list, weights)}
 
-    @staticmethod
-    def remap_atype(ori_map: list[str], new_map: list[str]) -> Array:
-        """
-        This method is used to map the atype from the common type_map to the original type_map of
-        indivial AtomicModels.
-
-        Parameters
-        ----------
-        ori_map : list[str]
-            The original type map of an AtomicModel.
-        new_map : list[str]
-            The common type map of the DPZBLLinearEnergyAtomicModel, created by the `get_type_map` method,
-            must be a subset of the ori_map.
-
-        Returns
-        -------
-        np.ndarray
-        """
-        type_2_idx = {atp: idx for idx, atp in enumerate(ori_map)}
-        # this maps the atype in the new map to the original map
-        mapping = np.array([type_2_idx[new_map[idx]] for idx in range(len(new_map))])
-        return mapping
-
     def fitting_output_def(self) -> FittingOutputDef:
-        return FittingOutputDef(
-            [
-                OutputVariableDef(
-                    name="energy",
-                    shape=[1],
-                    reducible=True,
-                    r_differentiable=True,
-                    c_differentiable=True,
-                )
-            ]
-        )
+        return scalar_energy_output_def()
 
     def serialize(self) -> dict:
         dd = super().serialize()
@@ -910,7 +865,6 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                 # names the same model "linear_ener".
                 "type": "linear",
                 "models": [model.serialize() for model in self.models],
-                "type_map": self.type_map,
                 "weights": self.weights,
             }
         )
@@ -934,62 +888,42 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         data.update(cls._child_arguments(models))
         return super().deserialize(data)
 
-    def child_stat_sampler(
-        self, child: BaseAtomicModel, sampler: Callable[[], list[dict]]
-    ) -> tuple[Callable[[], list[dict]], list[tuple[int, int]]]:
-        """Translate the parent's wrapped samples and mask to the child's types."""
+    def _child_stat_sampler(
+        self, child: BaseAtomicModel, sampler: StatSampler
+    ) -> tuple[StatSampler, list[tuple[int, int]]]:
+        """Translate samples and exclusion pairs into a child's element order."""
         pairs = self.pair_exclude_types
         if child.get_type_map() == self.type_map:
             return sampler, pairs
-        ids = self.remap_atype(child.get_type_map(), self.type_map).tolist()
+        ids = self._child_type_indices(child.get_type_map())
         return _remap_input_samples(sampler, ids), [(ids[i], ids[j]) for i, j in pairs]
 
-    def compute_or_load_stat(
+    def prepare_stat_sampler(
         self,
-        sampled_func: Callable[[], list[dict]],
-        stat_file_path: DPPath | None = None,
-        compute_or_load_out_stat: bool = True,
-        preset_observed_type: list[str] | None = None,
+        sampled_func: Callable[[], list[dict]] | list[dict],
+        target: BaseAtomicModel | None = None,
+    ) -> StatSampler:
+        """Apply parent exclusions before the target's type mapping and defaults."""
+        sampler = super().prepare_stat_sampler(sampled_func)
+        if target is None or target is self:
+            return sampler
+        if not any(child is target for child in self.models):
+            raise ValueError("The requested component is not part of this model.")
+        mapped, _ = self._child_stat_sampler(target, sampler)
+        return target.prepare_stat_sampler(mapped)
+
+    def _compute_input_stats(
+        self, sampler: StatSampler, *, root: DPPath | None, path: DPPath | None
     ) -> None:
-        """Compute or load the statistics parameters of the model.
-
-        For LinearEnergyAtomicModel, this first computes input stats for each
-        sub-model (without output stats), then computes its own output stats.
-
-        Parameters
-        ----------
-        sampled_func
-            The lazy sampled function to get data frames from different data systems.
-        stat_file_path
-            The path to the stat file.
-        compute_or_load_out_stat : bool
-            Whether to compute the output statistics.
-        """
-        parent_path = stat_file_path
-        if parent_path is not None:
-            parent_path /= " ".join(self.type_map)
-        wrapped_sampler = self._make_wrapped_sampler(sampled_func)
-        data_types = self._collect_and_set_observed_type(
-            wrapped_sampler,
-            parent_path,
-            preset_observed_type,
-            compute_or_load_out_stat,
-        )
-
-        for md in self.models:
-            child_sampler, pairs = self.child_stat_sampler(md, wrapped_sampler)
-            md.compute_or_load_stat(
+        for child in self.models:
+            child_sampler, pairs = self._child_stat_sampler(child, sampler)
+            child.compute_or_load_stat(
                 child_sampler,
                 pair_exclusion_stat_path(
-                    stat_file_path, [*pairs, *md.get_pair_exclude_types()]
+                    root, [*pairs, *child.get_pair_exclude_types()]
                 ),
                 compute_or_load_out_stat=False,
                 preset_observed_type=self.observed_type,
-            )
-
-        if compute_or_load_out_stat:
-            self.compute_or_load_out_stat(
-                wrapped_sampler, parent_path, data_types=data_types
             )
 
     def _compute_weight(
@@ -1002,153 +936,86 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         return self._constant_weight_arrays(extended_coord)
 
     def get_dim_fparam(self) -> int:
-        """Get the number (dimension) of frame parameters of this atomic model.
-
-        ``max`` is exact here, not a guess: ``__init__`` rejects consumers
-        that disagree, so the only other value present is 0 from a
-        non-consumer.
-        """
-        return max([model.get_dim_fparam() for model in self.models])
+        """Return the shared frame width, ignoring terms with no frame parameters."""
+        return max(model.get_dim_fparam() for model in self.models)
 
     def get_dim_aparam(self) -> int:
-        """Get the number (dimension) of atomic parameters of this atomic model.
-
-        ``max`` is exact for the same reason as :meth:`get_dim_fparam`.
-        """
-        return max([model.get_dim_aparam() for model in self.models])
-
-    # --- conditioning-input capabilities owned by the children -----------
-    # A composition must FORWARD every capability its children own, exactly
-    # like get_dim_fparam/get_dim_aparam above.  Falling through to
-    # BaseAtomicModel's False/0 is silently wrong: eager forward still
-    # conditions on the input (the learned child consumes it), but the
-    # freeze reads these accessors, so a 0 here drops the charge_spin slot
-    # from the exported ABI and from the metadata the C++ feeder uses --
-    # the artifact then disagrees with its own eager model.
+        """Return the shared atomic width, ignoring terms with no atomic parameters."""
+        return max(model.get_dim_aparam() for model in self.models)
 
     def has_chg_spin_ebd(self) -> bool:
-        """Whether ANY child consumes the frame-level charge/spin FiLM input."""
+        """Expose the charge and spin condition of any child in export metadata."""
         return any(model.has_chg_spin_ebd() for model in self.models)
 
     def get_intensive(self) -> bool:
-        """Whether the composed property is intensive.
-
-        All children agree by construction (validated in ``__init__``).
-        """
-        return self.models[0].get_intensive() if self.models else False
+        """All components agree on the reduction at construction."""
+        return self.models[0].get_intensive()
 
     def get_compute_stats_distinguish_types(self) -> bool:
-        """Needed if ANY child needs them; the stricter rule is safe for
-        children that do not distinguish types.
-        """
+        """Separate types if any component needs per-element statistics."""
         return any(model.get_compute_stats_distinguish_types() for model in self.models)
 
     def get_dim_chg_spin(self) -> int:
-        """Dimension of the charge_spin input (max over children, like fparam)."""
-        return max([model.get_dim_chg_spin() for model in self.models])
+        """Return the width of the shared charge and spin input."""
+        return max(model.get_dim_chg_spin() for model in self.models)
 
-    @staticmethod
-    def _agreed_default(
-        actives: "list[BaseAtomicModel]",
-        has: "Callable[[BaseAtomicModel], bool]",
-        get: "Callable[[BaseAtomicModel], Any]",
-    ) -> "tuple[bool, Any]":
-        """Shared default of the ACTIVE children, or none if they disagree.
-
-        The composition exposes ONE external tensor to all children, so a
-        parent default is only meaningful when every active consumer would
-        have used the same value anyway. Otherwise omitting the input must
-        stay omitted, letting each child apply its own default, rather than
-        silently broadcasting one child's value to the others.
-
-        Children without the conditioning (e.g. an analytical bridging term)
-        are excluded by the caller, so a learned model composed with ZBL still
-        inherits the learned default.
-        """
-        if not actives or not all(has(m) for m in actives):
-            return False, None
-        values = [np.asarray(get(m), dtype=float).reshape(-1) for m in actives]
-        first = values[0]
-        if any(v.shape != first.shape or not np.allclose(v, first) for v in values[1:]):
-            return False, None
-        return True, get(actives[0])
-
-    def _chg_spin_consumers(self) -> list:
-        """Children conditioned on ``charge_spin``.
-
-        A compressed child carries its condition folded into frozen tables and
-        reads no input, yet it keeps the default that those tables hold.
-        """
-        return [m for m in self.models if m.has_chg_spin_ebd()]
-
-    def _fparam_consumers(self) -> list:
-        """Children that actually consume ``fparam``."""
-        return [m for m in self.models if m.get_dim_fparam() > 0]
-
-    def get_default_chg_spin(self) -> "Array | None":
-        """The shared default charge/spin conditions, if the children agree."""
-        return self._agreed_default(
-            self._chg_spin_consumers(),
-            lambda m: m.get_default_chg_spin() is not None,
-            lambda m: m.get_default_chg_spin(),
-        )[1]
+    def get_default_chg_spin(self) -> Array | list[float] | None:
+        """Return the common condition, including defaults folded into tables."""
+        return common_default(
+            (m.get_default_chg_spin() for m in self.models if m.has_chg_spin_ebd()),
+            continuous=True,
+        )
 
     def has_default_fparam(self) -> bool:
-        """Whether every active child shares one default frame parameter."""
-        return self._agreed_default(
-            self._fparam_consumers(),
-            lambda m: m.has_default_fparam(),
-            lambda m: m.get_default_fparam(),
-        )[0]
+        """Return whether all frame-parameter consumers agree on a default."""
+        return self.get_default_fparam() is not None
 
-    def get_default_fparam(self) -> "list[float] | None":
-        """The shared default frame parameters, if the children agree."""
-        return self._agreed_default(
-            self._fparam_consumers(),
-            lambda m: m.has_default_fparam(),
-            lambda m: m.get_default_fparam(),
-        )[1]
+    def get_default_fparam(self) -> list[float] | None:
+        """Return the common default or let each component handle omitted inputs."""
+        return common_default(
+            (m.get_default_fparam() for m in self.models if m.get_dim_fparam() > 0),
+            continuous=True,
+        )
+
+    def contributing_types(self) -> set[int] | None:
+        """Map contributing child types to the external element order."""
+        selected: set[int] = set()
+        for model in self.models:
+            active = model.contributing_types()
+            if active is None:
+                # Every component covers the entire parent type map.
+                if not self.atom_exclude_types:
+                    return None
+                selected = set(range(self.get_ntypes()))
+                break
+            ids = self._child_type_indices(model.get_type_map())
+            selected.update(i for i, child_id in enumerate(ids) if child_id in active)
+        return selected.difference(self.atom_exclude_types)
 
     def get_sel_type(self) -> list[int]:
-        """Get the selected atom types of this model.
-
-        Only atoms with selected atom types have atomic contribution
-        to the result of the model.
-        If returning an empty list, all atom types are selected.
-        """
-        if any(model.get_sel_type() == [] for model in self.models):
-            return []
-        # join all the selected types
-        return list(set().union(*[model.get_sel_type() for model in self.models]))
-
-    def is_aparam_nall(self) -> bool:
-        """Check whether the shape of atomic parameters is (nframes, nall, ndim).
-
-        If False, the shape is (nframes, nloc, ndim).
-        """
-        return False
+        """Preserve the all-types shorthand of unrestricted components."""
+        selected = self.contributing_types()
+        return [] if selected is None else sorted(selected)
 
 
 @BaseAtomicModel.register("zbl")
 class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
-    """Model linearly combine a list of AtomicModels.
+    """Interpolate learned and tabulated pair energies by soft minimum distance.
 
     Parameters
     ----------
     dp_model
-        The DPAtomicModel being combined.
+        Learned atomic energy.
     zbl_model
-        The PairTable model being combined.
+        Tabulated pair energy for short distances.
     sw_rmin
-        The lower boundary of the interpolation between short-range tabulated interaction and DP.
+        Lower end of the switching interval in Å.
     sw_rmax
-        The upper boundary of the interpolation between short-range tabulated interaction and DP.
+        Upper end of the switching interval in Å.
     type_map
-        Mapping atom type to the name (str) of the type.
-        For example `type_map[1]` gives the name of the type 1.
+        Element order shared by both contributions.
     smin_alpha
-        The short-range tabulated interaction will be switched according to the distance of the nearest neighbor.
-        This distance is calculated by softmin.
+        Smoothing length in Å for the soft minimum neighbor distance.
     """
 
     _record_version = 2
@@ -1161,13 +1028,18 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         sw_rmin: float,
         sw_rmax: float,
         type_map: list[str],
-        smin_alpha: float | None = DEFAULT_SMIN_ALPHA,
+        smin_alpha: float = DEFAULT_SMIN_ALPHA,
         **kwargs: Any,
     ) -> None:
-        models = [dp_model, zbl_model]
-        kwargs["models"] = models
-        kwargs["type_map"] = type_map
-        super().__init__(**kwargs)
+        if not np.isfinite(smin_alpha) or smin_alpha <= 0:
+            raise ValueError(
+                f"smin_alpha must be finite and positive, got {smin_alpha}."
+            )
+        if not 0 <= sw_rmin < sw_rmax < np.inf:
+            raise ValueError(
+                f"Expected finite radii 0 <= sw_rmin < sw_rmax, got {sw_rmin} and {sw_rmax}."
+            )
+        super().__init__(models=[dp_model, zbl_model], type_map=type_map, **kwargs)
 
         self.sw_rmin = sw_rmin
         self.sw_rmax = sw_rmax
@@ -1192,15 +1064,12 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         return {"dp_model": learned, "zbl_model": table}
 
     def set_case_embd(self, case_idx: int) -> None:
-        """
-        Set the case embedding of this atomic model by the given case_idx,
-        typically concatenated with the output of the descriptor and fed into the fitting net.
-        """
-        # only set case_idx for dpmodel
+        """Select the case embedding of the learned term."""
         self.models[0].set_case_embd(case_idx)
 
-    def constant_weights(self) -> list[float] | None:
-        """Distance-switched ZBL interpolation weights depend on local geometry."""
+    @staticmethod
+    def _resolve_weights(weights: str | list[float], count: int) -> None:
+        """Keep the recorded weights as metadata. Geometry determines both fractions."""
         return None
 
     def _switch_index(self) -> int:
@@ -1211,11 +1080,7 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         """Evaluate the ZBL fraction, retaining only DP for empty environments."""
         xp = array_api_compat.array_namespace(sigma)
         weight = compute_smooth_weight(sigma, self.sw_rmin, self.sw_rmax)
-        # A narrow interval can lose precision in (rmax - rmin) at the
-        # clipped upper endpoint. Enforce both branches in distance space.
-        weight = xp.where(sigma <= self.sw_rmin, xp.ones_like(weight), weight)
-        active = (sigma != 0) & (sigma < self.sw_rmax)
-        return xp.where(active, weight, xp.zeros_like(weight))
+        return xp.where(sigma == 0, xp.zeros_like(weight), weight)
 
     def _graph_weights(self, inputs: list[tuple[NeighborGraph, Array]]) -> list[Array]:
         """Differentiate the switch through distances in coordinate precision."""
@@ -1243,7 +1108,7 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         xp = array_api_compat.array_namespace(extended_coord, extended_atype)
         nlist = nlists_[self._switch_index()]
         valid = nlist >= 0
-        distance = PairTabAtomicModel._get_pairwise_dist(
+        distance = neighbor_distances(
             extended_coord, xp.maximum(nlist, xp.zeros_like(nlist))
         )
         # Shift before exponentiation even for a single very distant neighbor.
@@ -1254,7 +1119,5 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
             logits = xp.where(xp.any(valid, axis=-1, keepdims=True), logits, 0.0)
             distance = distance * xp_softmax(logits)
         sigma = xp.sum(distance, axis=-1)
-        coefficient = self._switch_coefficient(sigma)
-        self.zbl_weight = coefficient
-        weight = coefficient[..., None]
+        weight = self._switch_coefficient(sigma)[..., None]
         return [1 - weight, weight]

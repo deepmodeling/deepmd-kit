@@ -130,28 +130,31 @@ class _StoredAvailability:
         ):
             raise ValueError("unsupported LMDB label_availability version")
         rows = index.get("signatures")
-        if (
-            not isinstance(rows, list)
-            or (not rows and nframes != 0)
-            or not all(
-                isinstance(row, list)
-                and all(
-                    isinstance(k, str)
-                    and k
-                    and not k.startswith("find_")
-                    # An atomic_ name may denote a literal frame property.
-                    # Only structural aliases are unambiguous before binding.
-                    and k not in _KEY_REMAP
-                    for k in row
-                )
-                and len(set(row)) == len(row)
-                for row in rows
+        if not isinstance(rows, list) or (not rows and nframes != 0):
+            raise ValueError(
+                f"Expected LMDB label_availability signatures for {nframes} frames"
             )
-        ):
-            raise ValueError("invalid LMDB label_availability signatures")
-        signatures = tuple(frozenset(row) for row in rows)
-        if len(set(signatures)) != len(rows):
-            raise ValueError("duplicate LMDB label_availability signatures")
+        seen: dict[frozenset[str], int] = {}
+        for position, row in enumerate(rows):
+            label = f"LMDB label_availability signature {position}"
+            if not isinstance(row, list):
+                raise ValueError(f"{label} must be a list of field names")
+            for name in row:
+                # An atomic_ name may denote a literal frame property.
+                if (
+                    not isinstance(name, str)
+                    or not name
+                    or name.startswith("find_")
+                    or name in _KEY_REMAP
+                ):
+                    raise ValueError(f"{label} has invalid field name {name!r}")
+            signature = frozenset(row)
+            if len(signature) != len(row):
+                raise ValueError(f"{label} must contain distinct field names")
+            if signature in seen:
+                raise ValueError(f"{label} duplicates signature {seen[signature]}")
+            seen[signature] = position
+        signatures = tuple(seen)
         if len(rows) == 1 and "frame_ids" not in index:
             return cls(signatures, None)
         # The signature count fixes the width; the wire representation is little endian.

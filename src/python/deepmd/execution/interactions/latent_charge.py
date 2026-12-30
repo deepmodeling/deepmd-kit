@@ -7,9 +7,6 @@ from typing import (
 import torch
 
 from deepmd.dpmodel.long_range import BaseLongRange as BaseLongRangeDP
-from deepmd.dpmodel.long_range.kernel import (
-    COULOMB_CONSTANT,
-)
 from deepmd.dpmodel.long_range.latent_charge import (
     LatentChargeLongRange as LatentChargeLongRangeDP,
 )
@@ -133,7 +130,7 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
     ) -> tuple["ReadoutMode", tuple[torch.nn.Module, ...]] | str:
         """Choose a fused scalar projection or the explicit charge-network pullback."""
         from deepmd.execution.kernels.fitting.graph import (
-            fitting_eligible,
+            fitting_rejection,
         )
         from deepmd.execution.kernels.long_range import (
             MAX_CHANNELS,
@@ -159,18 +156,20 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
                 f"channels, B-spline order at most {MAX_ORDER}, and a charge "
                 "network without frame or atomic parameters"
             )
-        if fused and fitting_eligible(self.charge_net, gated=False):
-            return ReadoutMode.FUSED, (self.charge_net,)
-        if composed:
-            if not op_available():
-                return "the loaded library lacks the latent-charge operator"
-            return ReadoutMode.COMPOSED, ()
-        return (
-            "this model requires the fused long-range operator and a "
-            "single-channel float32 charge network with tanh or SiLU hidden "
-            "layers of widths divisible by four, without width-doubling "
-            "residuals or resnet_dt"
-        )
+        if fused:
+            reason = fitting_rejection(self.charge_net, gated=False)
+            if reason is None:
+                return ReadoutMode.FUSED, (self.charge_net,)
+            if not composed:
+                return (
+                    "the fused long-range operator cannot use this charge "
+                    f"network: {reason}"
+                )
+        elif not composed:
+            return "the loaded library lacks the required fused long-range operator"
+        if not op_available():
+            return "the loaded library lacks the latent-charge operator"
+        return ReadoutMode.COMPOSED, ()
 
     def canonical_head(self) -> tuple[Any, ...]:
         """Pack the charge projection in the scalar fitting layout."""
@@ -179,15 +178,7 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
         )
 
         net = fitting_operator_arguments(self.charge_net, gated=False)
-        return (
-            net.canonical_weights(),
-            net.biases,
-            net.residuals,
-            net.head_weight,
-            net.head_bias,
-            self.charge_net.bias_atom_e[:, 0].to(torch.float64).contiguous(),
-            net.activation,
-        )
+        return net.canonical_head(self.charge_net.bias_atom_e[:, 0])
 
     def energy_force_from_coord(
         self,
@@ -201,14 +192,12 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Evaluate the module for inference from the positions of the nodes.
 
-        The operator sums a non-periodic frame directly over its pairs, which
-        it enumerates itself, so that the memory is linear in the node count,
-        and a periodic frame on the mesh of its cell. It applies the
-        constraint and returns the force at fixed charges and the derivative
-        of the energy with respect to the charges the network predicts;
-        pulled back through the charge network, that derivative is the
-        derivative of the energy with respect to the descriptor, through which
-        the caller adds the response of the charges to the positions.
+        The CUDA kernel sums nonperiodic pairs without storing the pair list.
+        The CPU reference enumerates pairs explicitly. Periodic frames use a
+        mesh sized by the cell. The operator applies the charge constraint and
+        returns the force at fixed charges and the gradient with respect to the
+        predicted charges. The charge network propagates that gradient back to
+        the descriptor so the caller can add the charge response to the force.
 
         Parameters
         ----------
@@ -227,12 +216,13 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
             The MPI communicator of a frame decomposed into domains, one per
             rank, whose charged nodes are those of every rank, in the form of
             :func:`~deepmd.execution.kernels.long_range.latent_charge_sum`;
-            ``None`` for a single domain.
+            ``None`` for a single domain. The CPU reference accepts only
+            ``None`` or a zero handle.
         box
             The cells of the frames with shape ``(nf, 9)``, float64 on the
             CPU, a zero row marking a non-periodic frame, or ``None`` when no
-            frame is periodic. A module that does not serve periodic systems
-            evaluates every frame as non-periodic.
+            frame is periodic. Pass periodic and nonperiodic frames in
+            separate calls. A nonperiodic module ignores the cells.
 
         Returns
         -------
@@ -245,37 +235,31 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
             Force at fixed charges with shape ``(N, 3)`` in eV/Å, float32.
         atom_virial
             Per-node virial at fixed charges with shape ``(N, 9)`` in eV,
-            float32, each pair term split half to each of its nodes.
+            float32. Nonperiodic pairs split their virial equally between
+            endpoints. Periodic frames use Fᵢ ⊗ rᵢ and share the remaining
+            cell virial equally among charged nodes.
         virial
             Per-frame virial at fixed charges with shape ``(nf, 9)`` in eV,
             float32; across domains, the share of the nodes of this rank.
         """
         from deepmd.execution.kernels.long_range import (
-            latent_charge_sum,
+            interaction_arguments,
+            latent_charge_sum_prepared,
         )
 
         leaf = descriptor.detach().requires_grad_(True)
         with torch.enable_grad():
-            # The pullback includes the cast from the compact descriptor precision.
-            features = self._charge_descriptor(leaf)
-            charge = self.charge_net.call_graph(features, atype)["latent_charge"]
-        total_charge, channel = self.operator_constraint(n_node.shape[0], coord)
-        atom_energy, charge_gradient, force, atom_virial, virial = latent_charge_sum(
-            coord.to(torch.float64).contiguous(),
+            charge = self.charge_net.call_graph(leaf, atype)["latent_charge"]
+        # The composed readout folds any charge state into the module.
+        field = interaction_arguments(self, coord, box, None, n_node.shape[0])
+        result = latent_charge_sum_prepared(
+            field,
             charge.detach().to(torch.float32).contiguous(),
             node_mask.contiguous(),
             n_node,
-            total_charge,
-            self.kernel,
-            channel,
-            COULOMB_CONSTANT,
             communicator,
-            # A module that does not serve periodic systems sums every frame
-            # directly.
-            box if self.periodic else None,
-            self.pme_order,
-            self.mesh_spacing() if self.periodic else 1.0,
         )
+        atom_energy, charge_gradient, force, atom_virial, virial = result
         (descriptor_gradient,) = torch.autograd.grad(
             charge, leaf, charge_gradient.to(charge.dtype)
         )

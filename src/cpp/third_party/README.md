@@ -1,8 +1,5 @@
-# 3rd-party source codes
+# Third-party sources
 
-| Name      | Repository                        | Version | License |
-| --------- | --------------------------------- | ------- | ------- |
-| json      | https://github.com/nlohmann/json  | 3.9.1   | MIT     |
-| Implib.so | https://github.com/yugr/Implib.so | 0ddaa71 | MIT     |
-
-The CUDA runtime loader uses the x86-64, AArch64 and ARM templates from Implib.so. CMake selects the host architecture for the generator and its input dependencies.
+The model runtime and i-PI driver use [JSON for Modern C++ 3.9.1](https://github.com/nlohmann/json/releases/tag/v3.9.1).
+The [single header](json.hpp) contains the MIT license distributed with the
+library in [json.LICENSE](json.LICENSE).

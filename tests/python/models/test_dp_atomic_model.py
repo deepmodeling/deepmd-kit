@@ -39,7 +39,7 @@ class TestDPAtomicModel(unittest.TestCase, TestCaseSingleFrameWithNlist):
         self.model = DPAtomicModel(descriptor, fitting, type_map=["foo", "bar"])
 
     def test_output_and_capabilities(self) -> None:
-        outputs = self.model.atomic_output_def().get_data()
+        outputs = self.model.atomic_output_def()
         self.assertEqual(list(outputs), ["energy", "mask"])
         mask = outputs["mask"]
         self.assertEqual(mask.shape, [1])
@@ -73,41 +73,19 @@ class TestDPAtomicModel(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 np.testing.assert_allclose(actual["energy"], expected["energy"])
                 np.testing.assert_array_equal(actual["mask"], mask)
 
-
-class TestDPAtomicModelVirtualConsistency(unittest.TestCase):
-    def setUp(self) -> None:
-        self.case0 = TestCaseSingleFrameWithNlist()
-        self.case1 = TestCaseSingleFrameWithNlistWithVirtual()
-        self.case0.setUp()
-        self.case1.setUp()
-
     def test_virtual_consistency(self) -> None:
-        nf, _, _ = self.case0.nlist.shape
-        ds = DescrptSeA(
-            self.case0.rcut,
-            self.case0.rcut_smth,
-            self.case0.sel,
+        virtual = TestCaseSingleFrameWithNlistWithVirtual()
+        virtual.setUp()
+        ret0 = self.model.forward_common_atomic(
+            self.coord_ext, self.atype_ext, self.nlist
         )
-        ft = InvarFitting(
-            "energy",
-            self.case0.nt,
-            ds.get_dim_out(),
-            1,
-            mixed_types=ds.mixed_types(),
+        ret1 = self.model.forward_common_atomic(
+            virtual.coord_ext, virtual.atype_ext, virtual.nlist
         )
-        type_map = ["foo", "bar"]
-        md1 = DPAtomicModel(ds, ft, type_map=type_map)
-
-        args0 = [self.case0.coord_ext, self.case0.atype_ext, self.case0.nlist]
-        args1 = [self.case1.coord_ext, self.case1.atype_ext, self.case1.nlist]
-
-        ret0 = md1.forward_common_atomic(*args0)
-        ret1 = md1.forward_common_atomic(*args1)
-
-        for dd in range(self.case0.nf):
+        for dd in range(self.nf):
             np.testing.assert_allclose(
                 ret0["energy"][dd],
-                ret1["energy"][dd, self.case1.get_real_mapping[dd], :],
+                ret1["energy"][dd, virtual.get_real_mapping[dd], :],
             )
         expected_mask = np.array(
             [

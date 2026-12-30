@@ -30,7 +30,7 @@ struct FieldBatch {
   at::Tensor wave, wave_mask, slot;
   at::Tensor box, periodic;
   std::array<int, 3> mesh{};
-  int kernel, order;
+  int kernel, gaussians, order;
   cudaStream_t stream;
   // Geometry seeds are dL/dF and dL/dV. Both contract negative derivatives.
   at::Tensor force_seed, virial_seed;

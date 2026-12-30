@@ -36,7 +36,7 @@ def test_projected_hessian_matches_full_mse() -> None:
         hvp={"num_probes": 8},
     )
     assert {r.key for r in loss.label_requirement} == {"energy", "hvp_probe", "hvp"}
-    assert loss.training_metric_names == ("rmse", "mae_e", "rmse_hvp")
+    assert tuple(loss.training_metrics) == ("rmse", "mae_e", "rmse_hvp")
     h = torch.arange(72, dtype=torch.float64).reshape(2, 6, 6).requires_grad_()
     mask = torch.tensor([[False, True], [True, True]])
     signs = h.new_tensor(hadamard(8)[:6])
@@ -103,7 +103,10 @@ def test_full_hessian_data_contract() -> None:
     data = DeepmdData(str(system), type_map=["C", "H", "N", "O"])
     data.add_data_requirements(EnergyLoss(1.0, start_pref_h=1.0).label_requirement)
     assert data.get_batch(2)["hessian"].shape == (2, (3 * data.natoms) ** 2)
+
+
+def test_invalid_energy_loss_options() -> None:
     with pytest.raises(RuntimeError, match="Huber loss is not implemented"):
         EnergyLoss(1.0, start_pref_h=1.0, use_huber=True)
     with pytest.raises(ValueError, match="loss_func"):
-        EnergyLoss(1.0, start_pref_h=1.0, loss_func="unknown")
+        EnergyLoss(1.0, loss_func="unknown")

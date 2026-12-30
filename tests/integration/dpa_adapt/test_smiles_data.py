@@ -1,46 +1,25 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from __future__ import (
-    annotations,
-)
+"""Molecular records, row selection and coordinate provenance."""
 
-from typing import (
-    TYPE_CHECKING,
+from pathlib import (
+    Path,
 )
-from unittest import (
-    mock,
+from unittest.mock import (
+    call,
+    patch,
 )
-
-if TYPE_CHECKING:
-    from pathlib import (
-        Path,
-    )
 
 import numpy as np
+import pytest
 
-from dpa_adapt.data import smiles as mol_module
+from dpa_adapt.data import (
+    smiles,
+)
 from dpa_adapt.data.smiles import (
-    _build_type_map_from_elements,
-    _has_overlapping_atoms,
-    _parse_property_value,
     _records_from_table,
     predict_records_from_data,
-    read_mol_coords,
     records_from_direct_data,
 )
-
-
-def test__parse_property_value_accepts_text_with_units() -> None:
-    assert _parse_property_value("gap = -1.25 eV") == -1.25
-
-
-def test_overlap_detection() -> None:
-    coords = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32)
-
-    assert _has_overlapping_atoms(coords, 1e-6)
-
-
-def test_type_map_uses_periodic_table_order() -> None:
-    assert _build_type_map_from_elements({"O", "C", "H"}) == ["H", "C", "O"]
 
 
 def test_records_from_direct_data() -> None:
@@ -51,124 +30,79 @@ def test_records_from_direct_data() -> None:
             "target": [1.5],
         }
     )
-
     assert records[0][0] == ["O", "H", "H"]
     assert records[0][2] == 1.5
     assert rows == [{"sample_id": 0, "target": 1.5}]
-
-
-def test_records_from_csv_smiles_generates_coordinates(tmp_path: Path) -> None:
-    dataset = tmp_path / "dataset.csv"
-    dataset.write_text("SMILES,Property\nO,1.5\n", encoding="utf-8")
-
-    with mock.patch.object(
-        mol_module,
-        "smiles_to_3d_coords",
-        return_value=(
-            ["O", "H", "H"],
-            np.array(
-                [[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [-0.2, 0.9, 0.0]],
-                dtype=np.float32,
-            ),
-        ),
-    ) as smiles_mock:
-        records, failed_rows, skipped_zero, skipped_overlap, rows = _records_from_table(
-            dataset=dataset,
-            property_col="Property",
+    with pytest.raises(ValueError, match="finite target at row 0"):
+        records_from_direct_data(
+            {"atoms": [["C"]], "coordinates": [np.zeros((1, 3))], "target": [np.inf]}
         )
 
-    smiles_mock.assert_called_once_with("O", random_seed=42)
-    assert records[0][0] == ["O", "H", "H"]
-    assert records[0][2] == 1.5
-    assert failed_rows == []
-    assert skipped_zero == 0
-    assert skipped_overlap == 0
-    assert rows == [{"SMILES": "O", "Property": "1.5"}]
 
-
-def test_records_from_csv_smiles_collects_failed_rows(tmp_path: Path) -> None:
-    dataset = tmp_path / "dataset.csv"
-    dataset.write_text("SMILES,Property\nbad,1.5\n", encoding="utf-8")
-
-    with mock.patch.object(
-        mol_module,
-        "smiles_to_3d_coords",
-        side_effect=ValueError("bad smiles"),
-    ):
-        records, failed_rows, skipped_zero, skipped_overlap, rows = _records_from_table(
-            dataset=dataset,
-            property_col="Property",
-        )
-
-    assert records == []
-    assert failed_rows == [(0, "bad", "bad smiles")]
-    assert skipped_zero == 0
-    assert skipped_overlap == 0
-    assert rows == []
-
-
-def test_csv_mol_path_does_not_use_smiles_generation(tmp_path: Path) -> None:
-    dataset = tmp_path / "dataset.csv"
-    dataset.write_text("SMILES,Property\nbad,1.5\n", encoding="utf-8")
-    mol_dir = tmp_path / "mol"
-    mol_dir.mkdir()
-    mol_path = mol_dir / "id0.mol"
-    mol_path.write_text(
-        "\n".join(
-            [
-                "methane",
-                "",
-                "",
-                "  1  0  0  0  0  0            999 V2000",
-                "    0.1000    0.2000    0.3000 C   0  0  0  0  0  0  0  0  0  0  0  0",
-                "M  END",
-            ]
-        ),
-        encoding="utf-8",
+def test_table_filters_preserve_original_rows(tmp_path: Path) -> None:
+    table = tmp_path / "data.csv"
+    table.write_text(
+        "SMILES,Property\nO,gap = -1.25 eV\nbad,0\nCC,1\nCO,2\nCN,3\nN,4\n"
     )
+    water = np.array([[0.0, 0, 0], [0.9, 0, 0], [-0.2, 0.9, 0]])
+    nitrogen = np.array([[1.0, 2, 3]])
+    coordinates = [
+        (["O", "H", "H"], water),
+        ValueError("invalid SMILES"),
+        (["C", "C"], np.zeros((2, 3))),
+        (["C", "O"], np.ones((2, 3))),
+        (["C", "N"], np.full((2, 3), 2.0)),
+        (["N"], nitrogen),
+    ]
+    with patch.object(
+        smiles, "smiles_to_3d_coords", side_effect=coordinates
+    ) as generate:
+        records, failures, zero, overlap = _records_from_table(table, "Property")
+    assert generate.call_args_list == [
+        call(source, random_seed=42 + index)
+        for index, source in enumerate(["O", "bad", "CC", "CO", "CN", "N"])
+    ]
+    assert failures == [(1, "bad", "invalid SMILES")]
+    assert (zero, overlap) == (1, 2)
+    assert [(symbols, value, row) for symbols, _, value, row in records] == [
+        (["O", "H", "H"], -1.25, 0),
+        (["N"], 4.0, 5),
+    ]
+    np.testing.assert_array_equal(records[0][1], water)
+    np.testing.assert_array_equal(records[1][1], nitrogen)
 
-    with mock.patch.object(
-        mol_module,
-        "smiles_to_3d_coords",
-        side_effect=AssertionError("SMILES generation should not be used"),
-    ):
-        records, failed_rows, skipped_zero, skipped_overlap, rows = _records_from_table(
-            dataset=dataset,
-            mol_dir=mol_dir,
-            property_col="Property",
-        )
-        atoms, coords, pred_rows = predict_records_from_data(
-            {"dataset": dataset, "mol_dir": mol_dir},
-            property_col=None,
-        )
 
-    assert records[0][0] == ["C"]
-    assert failed_rows == []
-    assert skipped_zero == 0
-    assert skipped_overlap == 0
-    assert rows == [{"SMILES": "bad", "Property": "1.5"}]
+def test_mol_coordinates_for_training_and_prediction(tmp_path: Path) -> None:
+    dataset = tmp_path / "dataset.csv"
+    dataset.write_text("SMILES,Property\nbad,1.5\n")
+    (tmp_path / "id0.mol").write_text(
+        "Carbon\n\n\n"
+        "  1  0  0  0  0  0            999 V2000\n"
+        "    0.1000    0.2000    0.3000 C   0  0  0  0  0  0  0  0  0  0  0  0\n"
+        "M  END\n"
+    )
+    with patch.object(smiles, "smiles_to_3d_coords") as generate:
+        records, failures, zero, overlap = _records_from_table(
+            dataset, "Property", mol_dir=tmp_path
+        )
+        atoms, coords, rows = predict_records_from_data(
+            {"dataset": dataset, "mol_dir": tmp_path}, property_col=None
+        )
+    generate.assert_not_called()
+    assert (failures, zero, overlap) == ([], 0, 0)
+    ((symbols, positions, value, row),) = records
+    assert symbols == ["C"] and (value, row) == (1.5, 0)
+    np.testing.assert_allclose(positions, [[0.1, 0.2, 0.3]])
     assert atoms == [["C"]]
-    assert coords[0].shape == (1, 3)
-    assert pred_rows == [{"SMILES": "bad", "Property": "1.5"}]
-
-
-def test_read_mol_coords(tmp_path: Path) -> None:
-    mol_path = tmp_path / "id0.mol"
-    mol_path.write_text(
-        "\n".join(
-            [
-                "methane",
-                "",
-                "",
-                "  1  0  0  0  0  0            999 V2000",
-                "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
-                "M  END",
-            ]
-        ),
-        encoding="utf-8",
-    )
-
-    symbols, coords = read_mol_coords(mol_path)
-
-    assert symbols == ["C"]
-    assert coords.shape == (1, 3)
+    np.testing.assert_allclose(coords, [[[0.1, 0.2, 0.3]]])
+    assert rows == [{"SMILES": "bad", "Property": "1.5"}]
+    with pytest.raises(KeyError, match=r"LUMO.*Property"):
+        _records_from_table(dataset, "LUMO", mol_dir=tmp_path)
+    dataset.write_text("SMILES,Property, property \nbad,1.0,1.5\n")
+    with pytest.raises(ValueError, match="Ambiguous column"):
+        _records_from_table(dataset, "Property", mol_dir=tmp_path)
+    dataset.write_text("SMILES, Gap \nC,H2O = -76.24 eV\nO,<0.05 eV\nN,1.2 ± 0.5\n")
+    records, failures, _, _ = _records_from_table(dataset, "gap", mol_dir=tmp_path)
+    assert records[0][2] == -76.24
+    assert [index for index, _, _ in failures] == [1, 2]
+    assert all("finite scalar" in error for _, _, error in failures)

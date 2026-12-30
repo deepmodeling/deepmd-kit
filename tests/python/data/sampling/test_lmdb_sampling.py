@@ -10,9 +10,6 @@ from itertools import (
 from pathlib import (
     Path,
 )
-from types import (
-    SimpleNamespace,
-)
 
 import lmdb
 import msgpack
@@ -39,33 +36,15 @@ from deepmd.data.lmdb.validation import (
 from ....cases.data.lmdb import (
     _create_lmdb_with_system_ids,
     _create_mixed_nloc_lmdb,
-    _make_frame,
 )
+from ...support.sampling import preserve_data_rng as preserve_data_rng
+
+pytestmark = pytest.mark.usefixtures("preserve_data_rng")
 
 
 @pytest.fixture(scope="module")
 def mixed(tmp_path_factory: pytest.TempPathFactory) -> str:
     return _create_mixed_nloc_lmdb(str(tmp_path_factory.mktemp("groups") / "mixed"))
-
-
-def _systems(path: Path, sizes: list[tuple[int, int]]) -> str:
-    """Write systems specified by frame count and atoms per frame."""
-    counts, widths = zip(*sizes, strict=True)
-    nlocs = np.repeat(widths, counts)
-    meta = {
-        "nframes": len(nlocs),
-        "frame_idx_fmt": "012d",
-        "system_info": {"natoms": [widths[0] // 3, widths[0] - widths[0] // 3]},
-        "frame_system_ids": np.repeat(np.arange(len(sizes)), counts).tolist(),
-        "frame_nlocs": nlocs.tolist(),
-        "type_map": ["O", "H"],
-    }
-    with lmdb.open(str(path)) as db, db.begin(write=True) as txn:
-        txn.put(b"__metadata__", msgpack.packb(meta))
-        for index, nloc in enumerate(nlocs.tolist()):
-            frame = _make_frame(nloc, seed=index)
-            txn.put(f"{index:012d}".encode(), msgpack.packb(frame))
-    return str(path)
 
 
 def test_batch_coverage_and_epoch_order(mixed: str) -> None:
@@ -76,6 +55,12 @@ def test_batch_coverage_and_epoch_order(mixed: str) -> None:
             sampler = LmdbBatchSampler(reader, shuffle=True, seed=5)
             replay = LmdbBatchSampler(reader, shuffle=True, seed=5)
             previous = None
+            plan = sampler.batches()
+            assert all(
+                isinstance(block, np.ndarray) and np.issubdtype(block.dtype, np.integer)
+                for block in (plan._order, *plan._batches)
+            )
+            assert list(plan[::3]) == list(plan)[::3]
             for _ in range(2):
                 length = len(sampler)
                 batches = list(sampler)
@@ -93,37 +78,6 @@ def test_batch_coverage_and_epoch_order(mixed: str) -> None:
                 for nloc, indices in groups.items():
                     np.testing.assert_array_equal(reader.nloc_groups[nloc], indices)
                 previous = batches
-
-
-def test_sampler_cache_retains_no_per_frame_python_lists() -> None:
-    """A cached pass exposes list batches without an epoch-sized GC traversal."""
-    nframes = 10_000
-    reader = SimpleNamespace(
-        data_requirements_revision=0,
-        mixed_nloc=False,
-        nloc_groups={2: np.arange(nframes, dtype=np.int64)},
-        frame_nlocs=np.full(nframes, 2, dtype=np.int32),
-        frame_system_ids=None,
-        availability_groups=lambda group: [group],
-        get_batch_size_for_nloc=lambda _nloc: 100,
-    )
-    batches = LmdbBatchSampler(reader, shuffle=True, seed=42).batches()
-
-    def retained_sequence_slots(value: object) -> int:
-        if isinstance(value, (list, tuple)):
-            return len(value) + sum(retained_sequence_slots(item) for item in value)
-        if isinstance(value, dict):
-            return sum(retained_sequence_slots(item) for item in value.values())
-        if not isinstance(value, np.ndarray) and hasattr(value, "__dict__"):
-            return retained_sequence_slots(vars(value))
-        return 0
-
-    assert retained_sequence_slots(batches) <= 2 * len(batches)
-    yielded = list(batches)
-    assert all(isinstance(batch, list) for batch in yielded)
-    assert all(type(index) is int for batch in yielded for index in batch)
-    assert sorted(index for batch in yielded for index in batch) == list(range(nframes))
-    assert list(batches[::3]) == yielded[::3]
 
 
 def test_mixed_packing(mixed: str) -> None:
@@ -160,9 +114,11 @@ def test_mixed_packing(mixed: str) -> None:
 
 def test_mix_tracks_the_atom_proportional_weighting(tmp_path: Path) -> None:
     """Mixing diminishes the excess weight of rare, underfilled size groups."""
-    path = _systems(
-        tmp_path / "skewed",
-        [(120, 6), (80, 8), (60, 10), (3, 12), (2, 14), (2, 16), (1, 20)],
+    path = _create_lmdb_with_system_ids(
+        str(tmp_path / "skewed"),
+        [120, 80, 60, 3, 2, 2, 1],
+        natoms=[6, 8, 10, 12, 14, 16, 20],
+        type_map=["O", "H"],
     )
 
     def weighting_error(spec: str) -> tuple[float, float, float]:
@@ -173,7 +129,7 @@ def test_mix_tracks_the_atom_proportional_weighting(tmp_path: Path) -> None:
             for batch in LmdbBatchSampler(reader, shuffle=True, seed=0):
                 # A frame-averaged loss assigns 1 / batch size to each frame.
                 weight[batch] = 1.0 / len(batch)
-                slots += len(batch) * reader.batch_pad_nloc(batch)
+                slots += len(batch) * max(nlocs[batch])
             ratio = (weight / weight.mean()) / (nlocs / nlocs.mean())
             return np.std(np.log(ratio)), ratio.max(), nlocs.sum() / slots
 
@@ -185,18 +141,8 @@ def test_mix_tracks_the_atom_proportional_weighting(tmp_path: Path) -> None:
     assert mix_worst < 0.5 * same_worst
 
 
-def test_mix_merges_small_neighbouring_atom_count_groups(tmp_path: Path) -> None:
-    path = _systems(tmp_path / "graded", [(2, 6), (2, 7), (2, 8)])
-    for spec, expected in (("max:72", [12, 14, 16]), ("mix:72", [48])):
-        with closing(LmdbDataReader(path, ["O", "H"], batch_size=spec)) as reader:
-            costs = [
-                len(b) * reader.batch_pad_nloc(b)
-                for b in LmdbBatchSampler(reader, shuffle=False)
-            ]
-            assert costs == expected
-
-
-def test_mix_distributed_partition_is_disjoint_and_complete(mixed: str) -> None:
+def test_divisible_mix_partition_is_disjoint_and_complete(mixed: str) -> None:
+    """No rank needs padding when the number of batches is divisible by two."""
     with closing(LmdbDataReader(mixed, ["O", "H"], batch_size="mix:24")) as reader:
         indices = []
         for rank in range(2):
@@ -238,7 +184,12 @@ def test_filter_preserves_frame_and_system_ids(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Filtering a middle and trailing system leaves holes in source keys only."""
-    path = _systems(tmp_path / "systems", [(2, 6), (1, 20), (6, 9), (2, 20)])
+    path = _create_lmdb_with_system_ids(
+        str(tmp_path / "systems"),
+        [2, 1, 6, 2],
+        natoms=[6, 20, 9, 20],
+        type_map=["O", "H"],
+    )
     with closing(LmdbDataReader(path, ["O", "H"], "filter:10")) as reader:
         keys = [0, 1, 3, 4, 5, 6, 7, 8]
         assert len(reader) == len(keys)
@@ -252,7 +203,7 @@ def test_filter_preserves_frame_and_system_ids(
             with pytest.raises(IndexError):
                 reader[i]
 
-        with caplog.at_level("INFO", logger="deepmd.data.lmdb.sampling"):
+        with caplog.at_level("INFO", logger="deepmd.data.sampling"):
             assert (
                 compute_block_targets(
                     "prob_sys_size;0:3:0.8;3:4:0.2", 4, reader.system_nframes
@@ -274,45 +225,52 @@ def test_filter_preserves_frame_and_system_ids(
         )
 
 
-def test_stored_index_uses_original_frame_positions(tmp_path: Path) -> None:
-    """A stored label index stays aligned through filtering and subsampling."""
-    path = _systems(tmp_path / "indexed", [(2, 6), (2, 12), (2, 6)])
-    ids = bytes([0, 1, 0, 0, 1, 0])
+def _index_force_availability(path: str, available: list[bool]) -> None:
+    """Order signatures by first occurrence and omit missing frame payloads."""
+    states = list(dict.fromkeys(available))
     with lmdb.open(path) as env, env.begin(write=True) as txn:
         meta = msgpack.unpackb(txn.get(b"__metadata__"))
         meta["label_availability"] = {
             "version": 1,
-            "signatures": [[], ["force"]],
-            "frame_ids": ids,
+            "signatures": [["force"] if present else [] for present in states],
+            "frame_ids": bytes(states.index(present) for present in available),
         }
         txn.put(b"__metadata__", msgpack.packb(meta))
-        for index, present in enumerate(ids):
+        for index, present in enumerate(available):
             if not present:
                 key = f"{index:012d}".encode()
                 frame = msgpack.unpackb(txn.get(key))
                 del frame["forces"]
                 txn.put(key, msgpack.packb(frame))
+
+
+def test_stored_index_uses_original_frame_positions(tmp_path: Path) -> None:
+    """A stored label index stays aligned through filtering and subsampling."""
+    path = _create_lmdb_with_system_ids(
+        str(tmp_path / "indexed"), [2, 2, 2], natoms=[6, 12, 6], type_map=["O", "H"]
+    )
+    available = [False, True, False, False, True, False]
+    _index_force_availability(path, available)
     req = [DataRequirementItem("force", 3, atomic=True)]
     with closing(LmdbDataReader(path, ["O", "H"], "filter:10")) as train:
-        train.add_data_requirement(req)
+        train.add_data_requirements(req)
         groups = train.availability_groups(np.arange(4))
         assert [group.tolist() for group in groups] == [[0, 3], [1, 2]]
         np.testing.assert_array_equal(
             train.decode_batch([3, 2, 1, 0])["find_force"], [0, 1, 1, 0]
         )
-    state = dp_random.get_state()
-    try:
-        dp_random.seed(124)
-        test = LmdbTestData(path, ["O", "H"], shuffle_test=True, max_frames=3)
-    finally:
-        dp_random.set_state(state)
-    test.add_data_requirement(req)
+    dp_random.seed(124)
+    test = LmdbTestData(path, ["O", "H"], shuffle_test=True, max_frames=3)
+    test.add_data_requirements(req)
     assert sum(map(len, test.nloc_groups.values())) == 5
-    for indices in test.nloc_groups.values():
-        groups = test.availability_groups(indices)
-        np.testing.assert_array_equal(np.sort(np.concatenate(groups)), np.sort(indices))
-        for group in groups:
-            assert len({ids[i] for i in group}) == 1
+    for nloc, indices in test.nloc_groups.items():
+        chunks = test.iter_test(nloc=nloc, chunk_atoms=100)
+        flags = [
+            bool(chunk["find_force"])
+            for chunk in chunks
+            for _ in range(len(chunk["type"]))
+        ]
+        assert flags == [available[i] for i in indices]
 
 
 def test_uniform_targets_balance_retained_systems() -> None:
@@ -384,19 +342,9 @@ def test_block_sampling_preserves_unassigned_frames(tmp_path: Path) -> None:
 def test_sampler_allocates_block_target_across_find_signatures(tmp_path: Path) -> None:
     """The two label groups of one system share a single integer quota."""
     path = _create_lmdb_with_system_ids(str(tmp_path / "split"), [2])
-    with lmdb.open(path) as db, db.begin(write=True) as txn:
-        meta = msgpack.unpackb(txn.get(b"__metadata__"))
-        meta["label_availability"] = {
-            "version": 1,
-            "signatures": [["force"], []],
-            "frame_ids": bytes([0, 1]),
-        }
-        txn.put(b"__metadata__", msgpack.packb(meta))
-        frame = msgpack.unpackb(txn.get(b"000000000001"))
-        del frame["forces"]
-        txn.put(b"000000000001", msgpack.packb(frame))
+    _index_force_availability(path, [True, False])
     with closing(LmdbDataReader(path, ["O", "H"], batch_size=3)) as reader:
-        reader.add_data_requirement([DataRequirementItem("force", 3, atomic=True)])
+        reader.add_data_requirements([DataRequirementItem("force", 3, atomic=True)])
         sampler = LmdbBatchSampler(reader, shuffle=False, block_targets=[([0], 3)])
         batches = list(sampler)
         assert len(sampler) == len(batches) == 2

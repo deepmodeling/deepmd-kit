@@ -31,16 +31,17 @@ def compute_smooth_weight(
     at both boundaries.
     """
     if rmin >= rmax:
-        raise ValueError("rmin should be less than rmax.")
+        raise ValueError(
+            f"The smooth switch requires rmin < rmax, got rmin={rmin} and rmax={rmax}."
+        )
     xp = array_api_compat.array_namespace(distance)
-    # Use where instead of clip so that make_fx tracing does not
-    # decompose it into boolean-indexed ops with data-dependent sizes.
-    distance = xp.where(distance < rmin, xp.full_like(distance, rmin), distance)
-    distance = xp.where(distance > rmax, xp.full_like(distance, rmax), distance)
-    uu = (distance - rmin) / (rmax - rmin)
-    uu2 = uu * uu
-    vv = uu2 * uu * (-6.0 * uu2 + 15.0 * uu - 10.0) + 1.0
-    return vv
+    # Evaluate the smaller tail directly. Subtracting a near-unit
+    # polynomial from one can produce a negative weight at the cutoff.
+    lower = distance <= 0.5 * (rmin + rmax)
+    offset = xp.where(lower, distance - rmin, rmax - distance)
+    u = xp.where(offset < 0.0, xp.zeros_like(offset), offset) / (rmax - rmin)
+    tail = u * u * u * (10.0 + u * (6.0 * u - 15.0))
+    return xp.where(lower, 1.0 - tail, tail)
 
 
 def compute_exp_sw(
@@ -58,7 +59,10 @@ def compute_exp_sw(
        (\bar r-r_s)\right)\right].
     """
     if not 0 < rmin < rmax:
-        raise ValueError("The exponential switch requires 0 < rmin < rmax.")
+        raise ValueError(
+            f"The exponential switch requires 0 < rmin < rmax, "
+            f"got rmin={rmin} and rmax={rmax}."
+        )
     xp = array_api_compat.array_namespace(distance)
     slope = 20.0 / rmin
     # exp(-exp(7)) and its derivatives underflow even in float64. Bounding
@@ -85,13 +89,33 @@ def raw_edge_env_mat(
     same leading axes. The caller protects the lengths of padded edges.
     """
     xp = array_api_compat.array_namespace(edge_vec)
+    dtype = length.dtype
+    promote = dtype == getattr(xp, "float16", None)
+    if promote:
+        # The squared denominator can underflow before the displacement
+        # cancels one power of the distance.
+        length = xp.astype(length, xp.float32)
     denom = length + protection
     rows = 1.0 / denom
     if not radial_only:
         rows = xp.concat([rows, edge_vec / (denom**2)], axis=-1)
     switch = compute_exp_sw if use_exp_switch else compute_smooth_weight
     sw = switch(length, rcut_smth, rcut)
-    return rows * sw, sw
+    rows = rows * sw
+    if promote:
+        return xp.astype(rows, dtype), xp.astype(sw, dtype)
+    return rows, sw
+
+
+def normalize_slot_rows(rows: Array, avg: Array | None, std: Array | None) -> Array:
+    """Round to the geometry dtype after each step of slot normalization."""
+    xp = array_api_compat.array_namespace(rows)
+    dtype = rows.dtype
+    if avg is not None:
+        rows = xp.astype(rows - avg, dtype, copy=False)
+    if std is not None:
+        rows = xp.astype(rows / std, dtype, copy=False)
+    return rows
 
 
 class EnvMat(NativeOP):
@@ -134,40 +158,32 @@ class EnvMat(NativeOP):
         dstd: Array | None = None,
         radial_only: bool = False,
     ) -> tuple[Array, Array, Array]:
-        r"""Compute the environment matrix.
+        """Mask padded geometry before normalizing each slot.
 
-        This evaluates the :class:`EnvMat` equation for every neighbor-list
-        entry, masks padded neighbors, and applies the optional normalization
-        :math:`(\mathcal R-\mathrm{davg})/\mathrm{dstd}`.
+        The row width D is 1 for radial rows and 4 for full rows.
 
         Parameters
         ----------
-        nlist
-            The neighbor list. shape: nf x nloc x nnei.  Entries equal to ``-1``
-            mark empty neighbor slots, and a virtual center (whose atom type is
-            negative) must have an entire neighbor row of ``-1``; the in-tree
-            builder (``deepmd.dpmodel.neighbor.nlist.build_neighbor_list``) fills
-            the full row of a virtual atom with ``-1`` by construction.
         coord_ext
-            The extended coordinates of atoms. shape: nf x (nallx3)
+            Extended coordinates with shape (nf, nall, 3) or (nf, 3 * nall).
         atype_ext
             Extended atom types with shape (nf, nall).
+        nlist
+            Neighbor indices with shape (nf, nloc, nnei). A vacant slot
+            contains -1. Every slot of a negative-type center must be vacant.
         davg
-            The data avg. shape: nt x nnei x (4 or 1)
+            Optional means with shape (ntypes, nnei, D).
         dstd
-            Standard deviations with shape (nt, nnei, 4 or 1).
+            Optional standard deviations with shape (ntypes, nnei, D).
         radial_only
-            Whether to only compute radial part of the environment matrix.
-            If True, the output will be of shape nf x nloc x nnei x 1.
-            Otherwise, the output will be of shape nf x nloc x nnei x 4.
-            Default: False.
+            Whether to return only the radial component.
 
         Returns
         -------
         env_mat
-            The environment matrix. shape: nf x nloc x nnei x (4 or 1)
+            Normalized environment rows with shape (nf, nloc, nnei, D).
         diff
-            The relative coordinate of neighbors. shape: nf x nloc x nnei x 3
+            Neighbor displacements with shape (nf, nloc, nnei, 3).
         switch
             Smooth cutoff weights with shape (nf, nloc, nnei, 1).
         """
@@ -211,12 +227,12 @@ class EnvMat(NativeOP):
         # A virtual center has an empty neighbor row and needs only a neutral
         # offset and scale. A second mask on the outputs introduces a type
         # dependency that can corrupt forces in compiled DPA2 evaluation.
+        center_avg = center_std = None
         if davg is not None:
             center_avg = xp.reshape(
                 xp.take(davg, xp.reshape(safe_atype, (-1,)), axis=0), em.shape
             )
             center_avg = xp.where(center_mask, center_avg, xp.zeros_like(center_avg))
-            em -= center_avg
         if dstd is not None:
             center_std = xp.reshape(
                 xp.take(dstd, xp.reshape(safe_atype, (-1,)), axis=0), em.shape
@@ -224,8 +240,7 @@ class EnvMat(NativeOP):
             # A neutral scale avoids hidden divide-by-zero/NaN values in the
             # masked branch, which is important for differentiable backends.
             center_std = xp.where(center_mask, center_std, xp.ones_like(center_std))
-            em /= center_std
-        return em, diff, sw
+        return normalize_slot_rows(em, center_avg, center_std), diff, sw
 
     def serialize(
         self,

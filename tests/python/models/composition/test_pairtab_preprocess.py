@@ -13,13 +13,8 @@ from deepmd.dpmodel.pair_tab import (
     PairTab,
 )
 
-TABLE = np.array(
-    [
-        [0.005, 1.0, 2.0, 3.0],
-        [0.010, 0.8, 1.6, 2.4],
-        [0.015, 0.5, 1.0, 1.5],
-        [0.020, 0.25, 0.4, 0.75],
-    ]
+from .terms import (
+    TABLE,
 )
 
 
@@ -56,10 +51,10 @@ def test_decayed_and_mixed_endpoints(tmp_path: Path) -> None:
     np.testing.assert_array_equal(PairTab(str(path), 0.025).vdata, mixed)
     padded = np.vstack([mixed, [0.030, 0.0, 0.0, 0.0]])
     np.testing.assert_allclose(PairTab(str(path), 0.028).vdata, padded, atol=1e-14)
-    expected = np.vstack([mixed, [0.030, 0.0, 0.04963, 0.0], [0.035, 0.0, 0.0, 0.0]])
-    np.testing.assert_allclose(
-        PairTab(str(path), 0.037).vdata, expected, rtol=1e-3, atol=1e-3
-    )
+    # The nonzero endpoint extends every pair with the same cubic basis.
+    midpoint = [0.030, -0.0003125, 0.049625, -0.0009375]
+    expected = np.vstack([mixed, midpoint, [0.035, 0.0, 0.0, 0.0]])
+    np.testing.assert_allclose(PairTab(str(path), 0.037).vdata, expected, atol=1e-14)
 
 
 def test_invalid_grid_keeps_loaded_table(tmp_path: Path) -> None:
@@ -79,6 +74,11 @@ def test_invalid_grid_keeps_loaded_table(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match=message):
             table.reinit(str(invalid))
         np.testing.assert_equal(table.serialize(), original)
+
+    np.savetxt(invalid, [[0.0, 1.0], [0.5, np.nan], [1.0, 0.0]])
+    with pytest.raises(ValueError, match="finite"):
+        table.reinit(str(invalid))
+    np.testing.assert_equal(table.serialize(), original)
 
 
 def test_grid_spacing_uses_the_whole_interval(tmp_path: Path) -> None:

@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <limits>
 
+#include "tensor.h"
+
 #ifdef __CUDACC__
 #define DP_MATRIX_INLINE __host__ __device__ __forceinline__
 #else
@@ -165,13 +167,10 @@ struct Conversion {
              const Optional& mask,
              const Optional& src_row,
              const Optional& order) {
-    auto check = [&](const Tensor& t, at::ScalarType dtype,
-                     at::IntArrayRef shape) {
-      TORCH_CHECK(t.device() == pos.device() && t.scalar_type() == dtype &&
-                      t.sizes() == shape && t.is_contiguous(),
-                  "Expected contiguous ", dtype, " ", shape, " on ",
-                  pos.device(), ", got ", t.scalar_type(), " ", t.sizes(),
-                  " on ", t.device());
+    const auto check = [&](const char* name, const Tensor& t,
+                           at::ScalarType dtype, at::IntArrayRef shape) {
+      graph::check_tensor("nv_matrix_to_canonical_into", name, t, pos.device(),
+                          dtype, shape);
     };
     TORCH_CHECK(
         matrix.dim() == 2 && vectors.dim() == 2 && cutoff > 0,
@@ -182,48 +181,48 @@ struct Conversion {
     TORCH_CHECK(n <= std::numeric_limits<int32_t>::max() &&
                     k <= std::numeric_limits<int32_t>::max(),
                 "Neighbor matrix dimensions exceed int32");
-    check(pos, at::kDouble, {n, 3});
-    check(matrix, at::kInt, {n, k});
-    check(batch, at::kInt, {n});
+    check("positions", pos, at::kDouble, {n, 3});
+    check("matrix", matrix, at::kInt, {n, k});
+    check("batch_idx", batch, at::kInt, {n});
     const bool wide_counts = counts.scalar_type() == at::kLong;
-    check(counts, wide_counts ? at::kLong : at::kInt, {n});
-    check(types, at::kLong, {n});
+    check("counts", counts, wide_counts ? at::kLong : at::kInt, {n});
+    check("types", types, at::kLong, {n});
     if (shifts) {
-      check(*shifts, at::kInt, {n, k, 3});
+      check("shifts", *shifts, at::kInt, {n, k, 3});
     }
     if (cell) {
-      check(*cell, at::kDouble, {frames, 3, 3});
+      check("cell", *cell, at::kDouble, {frames, 3, 3});
     }
     if (pbc) {
-      check(*pbc, at::kBool, {frames, 3});
+      check("pbc", *pbc, at::kBool, {frames, 3});
     }
     if (keep) {
-      check(*keep, at::kBool, {nt, nt});
+      check("keep", *keep, at::kBool, {nt, nt});
     }
-    check(row, at::kLong, {n + 1});
-    check(total, at::kLong, {});
+    check("row", row, at::kLong, {n + 1});
+    check("total", total, at::kLong, {});
     const bool narrow = source.scalar_type() == at::kByte;
     if (narrow) {
-      check(source, at::kByte, {s, 4});
+      check("source", source, at::kByte, {s, 4});
     } else {
-      check(source, at::kLong, {s});
+      check("source", source, at::kLong, {s});
     }
     TORCH_CHECK(!narrow || reinterpret_cast<uintptr_t>(source.data_ptr()) %
                                    alignof(int32_t) ==
                                0,
                 "Canonical source words must be int32 aligned");
     const bool single = vectors.scalar_type() == at::kFloat;
-    check(vectors, single ? at::kFloat : at::kDouble, {s, 3});
+    check("vectors", vectors, single ? at::kFloat : at::kDouble, {s, 3});
     TORCH_CHECK(
         bool(dst) == bool(mask) && bool(src_row) == bool(order),
         "Destination and mask, and source offsets and order, must be paired");
     if (dst) {
-      check(*dst, at::kLong, {s});
-      check(*mask, at::kBool, {s});
+      check("dst", *dst, at::kLong, {s});
+      check("mask", *mask, at::kBool, {s});
     }
     if (order) {
-      check(*src_row, at::kLong, {n + 1});
-      check(*order, at::kLong, {s});
+      check("src_row", *src_row, at::kLong, {n + 1});
+      check("order", *order, at::kLong, {s});
     }
     input = {n,
              k,

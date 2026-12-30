@@ -38,6 +38,10 @@ requires_nv = pytest.mark.skipif(
     not is_nv_available("cuda"),
     reason="CUDA and nvalchemi-toolkit-ops are required",
 )
+requires_cell = pytest.mark.skipif(
+    not cell_graph_builder.is_cell_search_available(),
+    reason="The native CPU cell-list search is unavailable",
+)
 
 
 searches = pytest.mark.parametrize(
@@ -46,10 +50,7 @@ searches = pytest.mark.parametrize(
         pytest.param(
             cell_graph_builder.build_neighbor_graph_cell,
             "cpu",
-            marks=pytest.mark.skipif(
-                not cell_graph_builder.is_cell_search_available(),
-                reason="The native CPU cell-list search is unavailable",
-            ),
+            marks=requires_cell,
             id="cell",
         ),
         pytest.param(
@@ -65,6 +66,33 @@ searches = pytest.mark.parametrize(
         ),
     ],
 )
+
+
+@requires_cell
+def test_cell_pair_identity() -> None:
+    """Only the unshifted image of the same atom is a self pair."""
+    xyz = torch.zeros((3, 3), dtype=torch.float64)
+    xyz[2, 0] = 5e-6
+    types = torch.zeros(3, dtype=torch.int64)
+    for graph in (
+        cell_graph_builder.build_neighbor_graph_cell(xyz[None], types[None], None, 4.0),
+        cell_graph_builder.build_neighbor_graph_fused(xyz, types, None, 4.0),
+    ):
+        assert edge_multiset(graph) == [
+            (i, j, tuple((xyz[i] - xyz[j]).tolist()))
+            for i in range(3)
+            for j in range(3)
+            if i != j
+        ]
+
+    # The second image along x lies just inside the cutoff. Rounding the
+    # search reach down to one cell loses this pair in both directions.
+    box = torch.eye(3, dtype=xyz.dtype) * 32
+    xyz[0, :2] = xyz.new_tensor([32 - 2**-37, 2**-16])
+    dst, src, shifts = cell_graph_builder.cell_search_ijs(xyz[:2], box, 32 + 2**-36)
+    assert [2, 0, 0] in shifts[(dst == 0) & (src == 1)].tolist()
+    assert [-2, 0, 0] in shifts[(dst == 1) & (src == 0)].tolist()
+    assert [1, 0, 0] in shifts[(dst == 0) & (src == 0)].tolist()
 
 
 @searches

@@ -2,45 +2,82 @@
 """Commands for training and editing checkpoints."""
 
 import argparse
+from itertools import (
+    chain,
+)
+
+from deepmd.config.branches import (
+    RANDOM_HEAD_DOC,
+)
+from deepmd.pretrained import (
+    resolve_model_path,
+)
 
 from .arguments import (
     command,
+    configure_logging,
     data_options,
+    deferred_logging,
     task_option,
 )
 
 
 def _train(args: argparse.Namespace) -> None:
+    from deepmd.train.progress.checkpoint import (
+        FINETUNE_SUFFIXES,
+    )
     from deepmd.train.workflow import (
         train,
     )
 
-    train(
-        args.INPUT,
-        init_model=args.init_model,
-        restart=args.restart,
-        finetune=args.finetune,
-        model_branch=args.model_branch,
-        use_pretrain_script=args.use_pretrain_script,
-        skip_neighbor_stat=args.skip_neighbor_stat,
-        output=args.output,
-    )
+    source = args.init_model or args.restart or args.finetune
+    if source is not None and args.log_path:
+        suffixes = FINETUNE_SUFFIXES if args.finetune is not None else (".pt",)
+        source = resolve_model_path(source, suffixes=suffixes)
+    with deferred_logging(args, [args.INPUT, source, args.output]):
+        train(
+            args.INPUT,
+            init_model=args.init_model,
+            restart=args.restart,
+            finetune=args.finetune,
+            model_branch=args.model_branch,
+            use_pretrain_script=args.use_pretrain_script,
+            skip_neighbor_stat=args.skip_neighbor_stat,
+            output=args.output,
+        )
 
 
 def _change_bias(args: argparse.Namespace) -> None:
+    from deepmd.data.paths import (
+        process_systems,
+        read_system_list,
+        system_files,
+    )
     from deepmd.train.prepare.bias import (
+        bias_output_path,
         change_bias,
     )
 
+    source, output = args.INPUT, args.output
+    systems = []
+    if args.log_path:
+        source = resolve_model_path(source, suffixes=(".pt",))
+        output = bias_output_path(source, output)
+        if args.bias_value is None:
+            paths = read_system_list(args.datafile) if args.datafile else args.system
+            systems = process_systems(paths, formats=("deepmd",))
+    configure_logging(
+        args, chain([source, output, args.datafile], system_files(systems))
+    )
     change_bias(
-        args.INPUT,
+        source,
         mode=args.mode,
         bias_value=args.bias_value,
         datafile=args.datafile,
         system=args.system,
         numb_batch=args.numb_batch,
         model_branch=args.model_branch,
-        output=args.output,
+        output=output,
     )
 
 
@@ -49,8 +86,12 @@ def _merge(args: argparse.Namespace) -> None:
         moe_merge,
     )
 
+    source = args.INPUT
+    if args.log_path:
+        source = resolve_model_path(source, suffixes=(".pt",))
+    configure_logging(args, [source, args.output])
     moe_merge(
-        args.INPUT,
+        source,
         args.output,
         elements=args.elements,
         charge_spin=args.charge_spin,
@@ -60,10 +101,6 @@ def _merge(args: argparse.Namespace) -> None:
 
 def add_commands(commands: argparse._SubParsersAction) -> None:
     """Bind the training and checkpoint operations."""
-    from deepmd.cli.skills import (
-        workflow_help,
-    )
-
     train = command(
         commands,
         "train",
@@ -72,7 +109,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         example=(
             "dp train quickstart/dpa4c.json\n"
             "dp train quickstart/dpa4c.json --restart model.ckpt-1.pt\n"
-            + workflow_help("deepmd-train")
+            "For training and restart instructions, run 'dp skills read deepmd-train'."
         ),
     )
     train.add_argument(
@@ -131,7 +168,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         dest="model_branch",
         default="",
         help="With --finetune, choose a source task by name or alias. "
-        "Use RANDOM to initialize a fresh fitting network.",
+        + RANDOM_HEAD_DOC,
     )
 
     bias = command(
@@ -142,7 +179,10 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         example="dp change-bias model.ckpt-2.pt -s datasets/water/tiny -o adjusted.pt",
     )
     bias.add_argument("INPUT", help="Training checkpoint (.pt).")
-    data_options(bias).add_argument(
+    data_options(
+        bias,
+        datafile_help="Search each listed path recursively, one path per line.",
+    ).add_argument(
         "-b",
         "--bias-value",
         type=float,
@@ -185,15 +225,17 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     merge.add_argument(
         "--elements",
         nargs="+",
-        help="Keep individual weights for these elements. Use 'all' for all experts "
-        "or omit this option to keep only shared weights.",
+        help="Keep individual weights for the listed elements. Use 'all' to keep "
+        "every available element-specific contribution. Omit this option to use "
+        "only shared weights if the model supports it.",
     )
     merge.add_argument(
         "--charge-spin",
         nargs=2,
         type=float,
         metavar=("CHARGE", "MULTIPLICITY"),
-        help="Set the frame charge and spin multiplicity. Defaults to the model state.",
+        help="Set the frame charge and spin multiplicity for descriptors that "
+        "route experts by these values. Omit to use the model defaults.",
     )
     merge.add_argument(
         "-o",

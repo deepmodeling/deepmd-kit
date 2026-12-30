@@ -3,6 +3,7 @@
 
 namespace deepmd {
 
+// See soft_min_switch.h for the frame layout and derivative conventions.
 template <typename FPTYPE>
 void soft_min_switch_virial_grad_cpu(FPTYPE* grad_net,
                                      const FPTYPE* grad,
@@ -12,4 +13,4 @@ void soft_min_switch_virial_grad_cpu(FPTYPE* grad_net,
                                      const int nloc,
                                      const int nnei);
 
-}
+}  // namespace deepmd

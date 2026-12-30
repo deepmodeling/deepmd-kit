@@ -1,22 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Reciprocal-space topologies of the periodic frames of a batch.
+"""Reciprocal-space topologies for periodic interactions.
 
-A long-range module that serves periodic systems evaluates the lattice sum of
-its pair kernel in reciprocal space, which needs the cell of every frame and
-the absolute node positions rather than pair displacements. It declares one of
-two topologies beside
-:data:`~deepmd.dpmodel.neighbor.graph.pair_graph.ALL_PAIRS`:
-
-- :data:`K_GRID` lists the wave numbers of every frame explicitly, ragged over
-  the frames, for a direct sum over them;
-- :data:`PME_MESH` carries the cells and the mode indices of a real-space mesh
-  shared by the frames, for a smooth particle-mesh evaluation.
-
-Both carry the node positions and a zero strain as geometry: an autograd
-backend makes them leaves, whose gradients are the force and the negative
-virial of the reciprocal-space energy. A batch without cells comes back with
-masked topologies, so a module serving periodic systems also serves
-non-periodic batches through its pair topology.
+K_GRID stores each frame's wave vectors in padded blocks with a validity
+mask. PME_MESH stores cells and the mode indices of a shared real-space
+mesh. Both carry node positions and an initial zero strain. The negative
+energy gradients with respect to positions and strain give the forces and
+virial, respectively. For nonperiodic batches a masked topology allows the
+same module to evaluate its free-space pair interaction.
 """
 
 from __future__ import (
@@ -39,6 +29,9 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
+)
+from deepmd.dpmodel.neighbor.region import (
+    cell_volume,
 )
 
 if TYPE_CHECKING:
@@ -197,22 +190,10 @@ class MeshGrid:
 
 
 def check_periodic_cells(box: Array) -> None:
-    """Reject a cell that spans no lattice.
+    """Require finite cells with relative volume greater than 1e-6.
 
-    A cell whose volume is a vanishing fraction of the product of the lengths
-    of its lattice vectors, or that is not finite, spans no lattice; an
-    all-zero cell is no marker of a non-periodic frame, which takes no cell.
-
-    Parameters
-    ----------
-    box
-        Simulation cells with shape ``(nf, 9)`` or ``(nf, 3, 3)``; rows are
-        the lattice vectors.
-
-    Raises
-    ------
-    ValueError
-        If a cell spans no lattice.
+    Relative volume is the absolute determinant divided by the product of
+    the three lattice vector lengths.
     """
     cells = np.asarray(to_numpy_array(box), dtype=np.float64).reshape(-1, 3, 3)
     volume = np.abs(np.linalg.det(cells))
@@ -220,9 +201,8 @@ def check_periodic_cells(box: Array) -> None:
     if not np.all(spanned):
         f = int(np.argmin(spanned))
         raise ValueError(
-            f"the cell of periodic frame {f} has no volume; a periodic frame "
-            "needs three independent lattice vectors, and a non-periodic "
-            "system takes no cell"
+            f"The cell in frame {f} is nonfinite or nearly singular. Check "
+            "the three lattice vectors, or omit the cell for a nonperiodic system."
         )
 
 
@@ -230,13 +210,6 @@ def _cells(box: Array) -> Array:
     """The cells with shape ``(nf, 3, 3)``, from a ``(nf, 9)`` or ``(nf, 3, 3)`` array."""
     xp = array_api_compat.array_namespace(box)
     return xp.reshape(box, (box.shape[0], 3, 3))
-
-
-def _volume(box: Array) -> Array:
-    """The cell volumes |a_1 . (a_2 x a_3)| with shape ``(nf,)``."""
-    xp = array_api_compat.array_namespace(box)
-    triple = box[:, 0, :] * xp.linalg.cross(box[:, 1, :], box[:, 2, :])
-    return xp.abs(xp.sum(triple, axis=-1))
 
 
 def _zero_strain(box: Array) -> Array:
@@ -268,8 +241,27 @@ def k_grid_bounds_of_cells(box: Array, k_max: float) -> np.ndarray:
         The per-frame, per-axis integer bounds with shape ``(nf, 3)``.
     """
     cell = np.asarray(to_numpy_array(box), dtype=np.float64).reshape(-1, 3, 3)
-    length = np.linalg.norm(cell, axis=-1)
-    return np.ceil(k_max * length / (2.0 * math.pi)).astype(np.int64)
+    return np.ceil(_mode_limits(cell, k_max)).astype(np.int64)
+
+
+def _mode_limits(cells: np.ndarray, k_max: float) -> np.ndarray:
+    """Bound continuous lattice indices by projection onto each cell vector."""
+    return k_max * np.linalg.norm(cells, axis=-1) / (2.0 * math.pi)
+
+
+def validate_k_grid_bounds(bounds: Array | list[int]) -> np.ndarray:
+    """Validate the three integer bounds before converting to int64."""
+    values = bounds if isinstance(bounds, (list, tuple)) else to_numpy_array(bounds)
+    if np.shape(values) != (3,) or not all(
+        isinstance(value, (int, np.integer))
+        and not isinstance(value, bool)
+        and 0 <= value <= np.iinfo(np.int64).max
+        for value in values
+    ):
+        raise ValueError(
+            f"`k_grid_bounds` must be three non-negative integers, got {values}"
+        )
+    return np.asarray(values, dtype=np.int64)
 
 
 def enumerate_k_grid_bounds(bounds: Array | list[int]) -> np.ndarray:
@@ -295,11 +287,10 @@ def enumerate_k_grid_bounds(bounds: Array | list[int]) -> np.ndarray:
     ValueError
         If the bounds are not three non-negative integers.
     """
-    bounds = np.asarray(to_numpy_array(bounds), dtype=np.int64).reshape(-1)
-    if bounds.shape != (3,) or np.any(bounds < 0):
-        raise ValueError(
-            f"k-grid bounds must be three non-negative integers, got {bounds}"
-        )
+    return _enumerate_grid(validate_k_grid_bounds(bounds))
+
+
+def _enumerate_grid(bounds: np.ndarray) -> np.ndarray:
     grids = np.meshgrid(
         *[np.arange(-n, n + 1, dtype=np.int64) for n in bounds], indexing="ij"
     )
@@ -356,7 +347,7 @@ def _k_grid(
         vec=xp.astype(xp.asarray(vec, device=device), box.dtype),
         mask=xp.asarray(mask, device=device),
         slot=xp.asarray(slot, device=device),
-        volume=xp.astype(_volume(box), box.dtype),
+        volume=xp.astype(cell_volume(box), box.dtype),
         coord=coord,
         strain=_zero_strain(box),
     )
@@ -416,11 +407,10 @@ def build_fixed_k_grid(
     :math:`|\mathbf{k}| \le k_{max}` and the guard points that complete the
     last block are masked out.
 
-    A frame whose cell needs indices beyond the grid, a larger cell than the
-    grid was sized for or a kernel whose cutoff has grown since, is evaluated
-    on the grid alone: its sum is truncated to the points of the grid, which
-    is issued as a warning. Its forces and virial remain the derivatives of
-    that energy.
+    The sum is restricted to the fixed grid. Warn when the projection of
+    the cutoff sphere onto a lattice axis reaches the next omitted index.
+    For skew cells this bound can be conservative. Forces and virials
+    remain the derivatives of the energy on the fixed grid.
 
     Parameters
     ----------
@@ -445,16 +435,16 @@ def build_fixed_k_grid(
     """
     box = _cells(box)
     cells = np.asarray(to_numpy_array(box), dtype=np.float64)
-    n_grid = enumerate_k_grid_bounds(bounds)
-    bounds = np.asarray(to_numpy_array(bounds), dtype=np.int64).reshape(3)
-    required = k_grid_bounds_of_cells(cells, k_max)
-    beyond = np.any(required > bounds[None, :], axis=1)
+    bounds = validate_k_grid_bounds(bounds)
+    n_grid = _enumerate_grid(bounds)
+    limits = _mode_limits(cells, k_max)
+    beyond = np.any(limits >= bounds[None, :] + 1, axis=1)
     if np.any(beyond):
         f = int(np.argmax(beyond))
         warnings.warn(
-            f"frame {f} needs integer k-grid bounds {required[f].tolist()}, "
-            f"beyond the fixed grid {bounds.tolist()}: its k-space sum is "
-            "truncated to the grid; enlarge `k_grid_bounds` for the full sum",
+            f"The k-space sum for frame {f} may be truncated by the fixed "
+            f"grid {bounds.tolist()}. Increase `k_grid_bounds` to "
+            f"{np.ceil(limits[f]).astype(np.int64).tolist()} to guarantee coverage.",
             stacklevel=2,
         )
     rec = 2.0 * math.pi * np.linalg.inv(cells)
@@ -557,7 +547,7 @@ def mesh_grid_of_dims(
     mode_1, mode_2, mode_3 = (_mesh_modes(xp, n, box.dtype, device) for n in dims)
     return MeshGrid(
         box=box,
-        volume=xp.astype(_volume(box), box.dtype),
+        volume=xp.astype(cell_volume(box), box.dtype),
         coord=coord,
         strain=_zero_strain(box),
         mask=mask,

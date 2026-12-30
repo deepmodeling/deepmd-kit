@@ -17,13 +17,18 @@ from torch.utils._pytree import (
     tree_map_only,
 )
 
+from .hybrid_muon import (
+    HybridMuonOptimizer,
+)
+
 if TYPE_CHECKING:
     from torch.distributed.optim import (
         ZeroRedundancyOptimizer,
     )
 
 
-# The total receive allocation is bounded independently of rank count and skew.
+# Each rank allocates at most 64 MiB for its transfer buffer. The writer
+# also accumulates each incoming archive until it can be deserialized.
 _RECEIVE_BYTES = 64 << 20
 
 
@@ -139,7 +144,8 @@ def collect_optimizer_state(optimizer: ZeroRedundancyOptimizer) -> dict[str, Any
     # group options, including scheduler and optimizer-specific scalars.
     groups = torch.optim.Optimizer.state_dict(optimizer)["param_groups"]
     indices = _parameter_indices(optimizer, groups)
-    state = {indices[p]: value for p, value in optimizer.optim.state.items()}
+    local = optimizer.optim
+    state = {indices[p]: value for p, value in local.state.items()}
     device = next(iter(indices)).device
     cpu, groups = tree_map_only(
         torch.Tensor, lambda t: t.detach().to("cpu", non_blocking=True), (state, groups)
@@ -148,5 +154,11 @@ def collect_optimizer_state(optimizer: ZeroRedundancyOptimizer) -> dict[str, Any
         torch.cuda.current_stream(device).synchronize()
     if dist.get_backend(group) == "gloo":
         device = torch.device("cpu")
+    if isinstance(local, HybridMuonOptimizer):
+        local.attach_shard_clocks(cpu, groups)
     full = _gather_shards(cpu, group, device)
-    return {"state": full, "param_groups": groups} if dist.get_rank(group) == 0 else {}
+    if dist.get_rank(group) != 0:
+        return {}
+    if isinstance(local, HybridMuonOptimizer):
+        local.merge_shard_clocks(full, groups)
+    return {"state": full, "param_groups": groups}

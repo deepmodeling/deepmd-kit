@@ -3,15 +3,14 @@ import unittest
 
 from deepmd.dpmodel.elements.configuration import (
     electronic_configuration_embedding,
-    make_econf_embedding,
     normalized_electronic_configuration_embedding,
-    transform_to_spin_rep,
+    orbital_populations,
 )
 
 
 class TestEConfEmbd(unittest.TestCase):
     def test_fe(self) -> None:
-        res = make_econf_embedding(["Fe"], flatten=False)["Fe"]
+        res = orbital_populations("Fe")
         expected_res = {
             (1, "s"): [2],
             (2, "s"): [2],
@@ -35,28 +34,10 @@ class TestEConfEmbd(unittest.TestCase):
         }
         self.assertDictEqual({kk: list(vv) for kk, vv in res.items()}, expected_res)
 
-    def test_fe_flatten(self) -> None:
-        res = make_econf_embedding(["Fe"], flatten=True)["Fe"]
-        # fmt: off
-        expected_res = [2,2,2,2,2,2,2,2,2,2,1,1,1,1,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
-        # fmt: on
-        self.assertEqual(list(res), expected_res)
-
-    def test_fe_spin(self) -> None:
-        res = make_econf_embedding(["Fe"], flatten=True)
-        res = transform_to_spin_rep(res)["Fe"]
-        # fmt: off
-        expected_res = [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,-1,1,-1,1,-1,1,-1,1,1,1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]
-        # fmt: on
-        self.assertEqual(list(res), expected_res)
-
-    def test_dict(self) -> None:
-        res = electronic_configuration_embedding["Fe"]
-        # fmt: off
-        expected_res = [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,-1,1,-1,1,-1,1,-1,1,1,1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]
-        # fmt: on
-        self.assertEqual(list(res), expected_res)
-        res = normalized_electronic_configuration_embedding["Fe"]
+        # Four singly occupied 3d orbitals precede the filled 4s orbital.
+        spin = [1, 1] * 10 + [-1, 1] * 4 + [1, 1] + [-1, -1] * 44
+        self.assertEqual(list(electronic_configuration_embedding["Fe"]), spin)
         self.assertEqual(
-            list(res), [ii / len(expected_res) ** 0.5 for ii in expected_res]
+            list(normalized_electronic_configuration_embedding["Fe"]),
+            [value / len(spin) ** 0.5 for value in spin],
         )

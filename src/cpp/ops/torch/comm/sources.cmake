@@ -17,8 +17,9 @@ if(DEEPMD_PT_CUDA AND MPI_FOUND)
     NAMES nccl libnccl.so.2
     HINTS "${_wheel_nccl}/lib" NO_CACHE)
   if(NCCL_INCLUDE_DIR AND NCCL_LIBRARY)
+    target_sources(deepmd_op_pt PRIVATE comm/gpu/nv/border_transport.cc)
     set_source_files_properties(
-      comm/border_exchange.cc
+      comm/border_exchange.cc comm/gpu/nv/border_transport.cc
       PROPERTIES COMPILE_DEFINITIONS DEEPMD_HAS_NCCL INCLUDE_DIRECTORIES
                                                      "${NCCL_INCLUDE_DIR}")
     target_link_libraries(deepmd_op_pt PRIVATE "${NCCL_LIBRARY}")

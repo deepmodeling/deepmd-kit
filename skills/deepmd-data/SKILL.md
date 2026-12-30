@@ -10,9 +10,9 @@ Start with one frame you can check against the original calculation. Keep a reco
 
 ## Choose a layout
 
-- For a fixed atom list, use a NumPy (NPY) system per composition. For variable compositions, use several systems, a mixed-type array with padding, or LMDB records of different lengths.
-- Keep periodic and isolated frames in separate systems. For periodic NPY data, write `box.npy` in every set. For molecules, create an empty `nopbc` file **beside `type.raw`** and omit the box.
-- For a charge-conditioned model, write `set.000/charge_spin.npy` and the corresponding file in every other set. Each row is `[total charge in e, spin multiplicity]`. The DPA4.5 Nano preset uses a neutral singlet when this input is missing. The molecule guide shows how to require it and verify its effect.
+Use one ordinary NumPy (NPY) system per ordered atom list and boundary condition. For periodic frames, include `box.npy` in every set. For isolated frames, put an empty `nopbc` beside `type.raw` and omit `box.npy`. For variable compositions, use several systems, a mixed-type array with padding, or LMDB records of different lengths.
+
+For a charge-conditioned model, supply `[total charge in e, spin multiplicity]` for each frame. Store the pairs in `charge_spin.npy` in each NPY `set.*` directory, in a dataset of the same name in each HDF5 `set.*` group or in the `charge_spin` field of each LMDB record. DPA4.5 Nano assumes a neutral singlet when this input is missing. The molecule guide shows how to require explicit states and verify their effect.
 
 ```sh
 dp skills read deepmd-data references/arrays.md
@@ -20,7 +20,7 @@ dp skills read deepmd-data references/molecules.md
 dp skills read deepmd-data references/lmdb.md
 ```
 
-The array guide covers NPY, HDF5, raw text conversion with dpdata and mixed frames. The molecule guide trains and tests DPA4.5 on four electronic states. The LMDB guide writes a database and checks predictions against NPY.
+The array guide covers NPY, HDF5, raw text conversion with dpdata and mixed frames. The molecule guide trains and tests DPA4.5 or DPA4C on four electronic states. The LMDB guide writes a database and checks predictions against NPY.
 
 ## Check a periodic system
 

@@ -6,12 +6,14 @@ from __future__ import (
 )
 
 import logging
+from itertools import (
+    chain,
+)
 from pathlib import (
     Path,
 )
 from typing import (
     TYPE_CHECKING,
-    TypeVar,
 )
 
 import h5py
@@ -20,18 +22,22 @@ import numpy as np
 from deepmd.data.array.reader import (
     DeepmdData,
 )
-from deepmd.data.sampling import (
-    test_chunk_atoms,
+from deepmd.data.paths import (
+    system_files,
 )
 from deepmd.evaluation.inputs import (
-    add_model_conditions,
     evaluate_batch,
+    evaluation_batches,
     model_conditions,
+)
+from deepmd.files import (
+    check_output_paths,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterable,
         Iterator,
         Sequence,
     )
@@ -39,8 +45,6 @@ if TYPE_CHECKING:
     from deepmd.infer import (
         DeepEval,
     )
-
-_Features = TypeVar("_Features")
 
 log = logging.getLogger(__name__)
 
@@ -51,16 +55,17 @@ def write_descriptors(
     systems: Sequence[str],
     output: str,
     dtype: str,
+    datafile: str | None = None,
 ) -> None:
     """Save one NumPy array per system in the output directory.
 
     Each array has shape (nframes, natoms, descriptor_dim). Repeated system
     names receive consecutive suffixes, starting at ``_1``.
     """
-    directory = Path(output)
-    directory.mkdir(parents=True, exist_ok=True)
-    for name, path in _feature_systems(systems).items():
-        target = directory / f"{name}.npy"
+    targets = descriptor_files(systems, output)
+    _check_files(model, systems, datafile, targets)
+    Path(output).mkdir(parents=True, exist_ok=True)
+    for target, path in targets.items():
         np.save(target, _descriptors(model, path, dtype))
         log.info("Saved descriptors for %s to %s", path, target)
 
@@ -71,6 +76,7 @@ def write_embeddings(
     systems: Sequence[str],
     output: str,
     dtype: str,
+    datafile: str | None = None,
 ) -> None:
     """Save model features in one HDF5 group per system.
 
@@ -80,6 +86,7 @@ def write_embeddings(
     and the atom types in model order.
     """
     target = Path(output)
+    _check_files(model, systems, datafile, [target])
     target.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(target, "w") as h5file:
         h5file.attrs["type_map"] = np.array(
@@ -93,8 +100,32 @@ def write_embeddings(
     log.info("Embeddings saved to %s", target)
 
 
+def _check_files(
+    model: DeepEval,
+    systems: Sequence[str],
+    datafile: str | None,
+    targets: Iterable[Path],
+) -> None:
+    """Check the entire operation before writing the first system."""
+    if model.has_spin:
+        raise NotImplementedError(
+            "Feature extraction is not supported for spin models."
+        )
+    sources = (p for p in (model.model_path, datafile) if p is not None)
+    check_output_paths(targets, chain(sources, system_files(systems)))
+
+
+def descriptor_files(systems: Sequence[str], output: str) -> dict[Path, str]:
+    """Map each descriptor output to its input system in discovery order."""
+    directory = Path(output)
+    return {
+        directory / f"{name}.npy": path
+        for name, path in _feature_systems(systems).items()
+    }
+
+
 def _feature_systems(paths: Sequence[str]) -> dict[str, str]:
-    """Assign a unique output name to each system in input order."""
+    """Give repeated source names distinct output names."""
     systems = {}
     for path in paths:
         base = Path(path).name or "system"
@@ -107,19 +138,21 @@ def _feature_systems(paths: Sequence[str]) -> dict[str, str]:
     return systems
 
 
-def _feature_batches(
+def _feature_batches[Features](
     model: DeepEval,
     path: str,
-    evaluate: Callable[..., _Features],
+    evaluate: Callable[..., Features],
     dtype: str,
-) -> Iterator[tuple[int, np.ndarray, _Features]]:
+) -> Iterator[tuple[int, np.ndarray, Features]]:
     """Yield the frame count, batch atom types and requested features."""
     data = DeepmdData(
         path, shuffle_test=False, type_map=model.get_type_map(), sort_atoms=False
     )
     conditions = model_conditions(model)
-    add_model_conditions(data, conditions)
-    for batch in data.iter_test(chunk_atoms=test_chunk_atoms()):
+    data.add_data_requirements(list(conditions))
+    for batch in evaluation_batches(
+        data, uniform_charge_spin=model.requires_uniform_charge_spin
+    ):
         yield (
             data.nframes,
             batch["type"],

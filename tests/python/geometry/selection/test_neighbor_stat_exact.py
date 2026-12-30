@@ -48,6 +48,7 @@ def stat_type(request: pytest.FixtureRequest) -> type:
         pytest.param(16, 1, True, id="free-then-periodic"),
         pytest.param(17, 8, False, id="multiple-batches"),
         pytest.param(18, 3, True, id="self-images"),
+        pytest.param(21, 8, False, id="nearest-outside-counting-radius"),
     ],
 )
 def test_matches_independent_integer_oracle(
@@ -89,6 +90,8 @@ def test_frame_atom_order_and_translation(
             "type": arrays["type"][frames][:, atoms],
             "cell": arrays["cell"][frames],
         }
+        if periodic:
+            changed["coord"][:, 1] += 2 * changed["cell"][:, 0]
         transformed.append((periodic, changed))
     monkeypatch.delenv("DP_NEIGHBOR_STAT_BATCH_SIZE", raising=False)
     monkeypatch.delenv("DP_INFER_BATCH_SIZE", raising=False)
@@ -108,6 +111,8 @@ def test_cutoff_boundary_and_virtual_overlap(
     separation: int,
 ) -> None:
     coords = np.tile([[0, 0, 0], [separation, 0, 0], [0, 0, 0]], (9, 1, 1))
+    if periodic:
+        coords[:, 1, 0] += 8 * SCALE
     records = [
         (
             periodic,

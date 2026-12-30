@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// MPI exchanges of the latent-charge long range (contract in
-// domain_exchange.h).
-//
-// A prepared device transport exchanges fixed row ranges on the current
-// stream. With an MPI library that reads device memory
-// (MPIX_Query_cuda_support), the rows travel between device buffers once the
-// current stream has finished writing them, those of a gather as one
-// point-to-point message between every pair of ranks, which the library
-// transfers between the device buffers of the two ranks; otherwise they are
-// staged through pinned host buffers, which a collective gathers. Either way
-// the host waits for the device once per exchange, before MPI reads the data;
-// the results return to the device without a further wait.
+// Prepared NCCL transports exchange fixed row ranges on the current CUDA
+// stream. The MPI fallback waits for the stream before reading the data.
+// CUDA-aware MPI gathers rows by point-to-point device transfers. Other
+// MPI libraries use a collective through pinned host buffers and enqueue
+// the copy back to the device without another host wait.
 
 #include "domain_exchange.h"
 
@@ -29,8 +22,7 @@
 namespace deepmd {
 namespace long_range {
 
-/// The operator that names an exchange in its diagnostics.
-constexpr const char* kOperator = "latent_charge_sum";
+constexpr const char* kOperator = "long-range domain exchange";
 
 #ifdef USE_MPI
 /// Tag of the rows of a gather. Messages between two ranks are received in
@@ -68,13 +60,18 @@ std::vector<int64_t> row_offsets(MPI_Comm comm, int size, int64_t local) {
 torch::Tensor prepare(const torch::Tensor& communicator,
                       const torch::Tensor& swaps,
                       int64_t local) {
+  if (!border_fixed_domain(swaps)) {
+    return communicator;
+  }
 #ifdef USE_MPI
-  const auto comm = communicator_handle(communicator, kOperator);
+  const auto address = communicator_address(communicator, kOperator);
+  const auto comm = communicator_from_address(address, kOperator);
   auto domain = std::make_unique<Domain>();
-  domain->address = communicator_address(communicator, kOperator);
+  domain->address = address;
   domain->swaps = swaps;
   MPI_Comm_rank(comm, &domain->rank);
-  const int size = domain_count(communicator);
+  int size;
+  MPI_Comm_size(comm, &size);
   domain->offsets = row_offsets(comm, size, local);
   auto* data = &domain->address;
   return at::for_blob(data, {1})
@@ -114,12 +111,13 @@ int domain_rank(const torch::Tensor& communicator) {
   if (const auto* plan = prepared(communicator)) {
     return plan->rank;
   }
-  if (communicator_address(communicator, kOperator) == 0) {
+  const auto address = communicator_address(communicator, kOperator);
+  if (address == 0) {
     return 0;
   }
 #ifdef USE_MPI
   int rank;
-  MPI_Comm_rank(communicator_handle(communicator, kOperator), &rank);
+  MPI_Comm_rank(communicator_from_address(address, kOperator), &rank);
   return rank;
 #else
   TORCH_CHECK(false, "Distributed fields require an MPI-enabled build.");
@@ -130,17 +128,16 @@ int domain_count(const torch::Tensor& communicator) {
   if (const auto* plan = prepared(communicator)) {
     return static_cast<int>(plan->offsets.size() - 1);
   }
-  if (communicator_address(communicator, kOperator) == 0) {
+  const auto address = communicator_address(communicator, kOperator);
+  if (address == 0) {
     return 1;
   }
 #ifdef USE_MPI
   int size = 1;
-  MPI_Comm_size(communicator_handle(communicator, kOperator), &size);
+  MPI_Comm_size(communicator_from_address(address, kOperator), &size);
   return size;
 #else
-  TORCH_CHECK(false,
-              "latent_charge_sum: an evaluation across MPI ranks "
-              "requires DeePMD-kit built with MPI");
+  TORCH_CHECK(false, "Distributed fields require an MPI-enabled build.");
 #endif
 }
 
@@ -154,18 +151,23 @@ std::pair<torch::Tensor, std::int64_t> gather_domain_rows(
               "gather_domain_rows: rows must be a contiguous float64 CUDA "
               "matrix");
   const auto* plan = prepared(communicator);
-  const auto comm = communicator_handle(communicator, kOperator);
-  const int size = domain_count(communicator);
-  const int rank = domain_rank(communicator);
+  const auto address = communicator_address(communicator, kOperator);
+  const auto comm = communicator_from_address(address, kOperator);
+  int rank;
   const int64_t local = rows.size(0), width = rows.size(1);
   std::vector<int64_t> dynamic;
   if (plan) {
-    TORCH_CHECK(local == domain_rows(communicator),
+    rank = plan->rank;
+    TORCH_CHECK(local == plan->offsets[rank + 1] - plan->offsets[rank],
                 "The owner extent differs from the prepared partition.");
   } else {
+    int size;
+    MPI_Comm_size(comm, &size);
+    MPI_Comm_rank(comm, &rank);
     dynamic = row_offsets(comm, size, local);
   }
   const auto& offsets = plan ? plan->offsets : dynamic;
+  const int size = static_cast<int>(offsets.size() - 1);
   const auto total = offsets.back();
   const auto offset = offsets[rank];
   TORCH_CHECK(width > 0 && total <= std::numeric_limits<int>::max() / width,
@@ -174,6 +176,7 @@ std::pair<torch::Tensor, std::int64_t> gather_domain_rows(
     gathered = torch::empty({total, width}, rows.options());
   }
   TORCH_CHECK(gathered.sizes() == at::IntArrayRef({total, width}) &&
+                  gathered.scalar_type() == torch::kFloat64 &&
                   gathered.device() == rows.device() &&
                   gathered.is_contiguous(),
               "Invalid destination for gathered domain rows");
@@ -189,7 +192,7 @@ std::pair<torch::Tensor, std::int64_t> gather_domain_rows(
     receive_counts[r] = static_cast<int>((offsets[r + 1] - offsets[r]) * width);
   }
   const int send_count = receive_counts[rank];
-  if (plan ? border_device_mpi(plan->swaps) : mpi_reads_device_memory()) {
+  if (plan && border_device_mpi(plan->swaps)) {
     // Every rank sends its rows to every other rank and receives theirs into
     // their place; a rank of no rows sends nothing, which every rank knows
     // from the counts. MPI reads the rows of the device once the stream has
@@ -256,6 +259,7 @@ torch::Tensor sum_over_domains(const torch::Tensor& communicator,
     result = at::empty_like(values);
   }
   TORCH_CHECK(result.sizes() == values.sizes() &&
+                  result.scalar_type() == torch::kFloat64 &&
                   result.device() == values.device() &&
                   result.is_contiguous() && values.is_contiguous(),
               "Invalid domain sum buffers");
@@ -265,20 +269,23 @@ torch::Tensor sum_over_domains(const torch::Tensor& communicator,
       return result;
     }
   }
-  const auto comm = communicator_handle(communicator, kOperator);
+  const auto address = communicator_address(communicator, kOperator);
+  const auto comm = communicator_from_address(address, kOperator);
   TORCH_CHECK(values.numel() <= std::numeric_limits<int>::max(),
               "The domain reduction exceeds the MPI count range");
   const int count = static_cast<int>(values.numel());
-  // Preserve rank order for frame statistics. Node fields use a collective
-  // reduction so the host holds one vector independently of the rank count.
+  // MPI sums short vectors in rank order. Allreduce bounds host storage
+  // for larger vectors independently of the number of ranks.
+  constexpr int kRankOrderLimit = 32;
   auto total = torch::empty(
       {count}, values.options().device(torch::kCPU).pinned_memory(true));
   total.copy_(values);
   auto* data = total.data_ptr<double>();
-  if (count > 32) {
+  if (count > kRankOrderLimit) {
     MPI_Allreduce(MPI_IN_PLACE, data, count, MPI_DOUBLE, MPI_SUM, comm);
   } else {
-    const int size = domain_count(communicator);
+    int size;
+    MPI_Comm_size(comm, &size);
     std::vector<double> every(static_cast<std::size_t>(size) * count);
     MPI_Allgather(data, count, MPI_DOUBLE, every.data(), count, MPI_DOUBLE,
                   comm);

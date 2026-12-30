@@ -13,9 +13,11 @@ def resource(name: str) -> Path:
     if bundled.exists():
         return bundled.resolve()
     checkout = package.parents[2]
-    source = checkout / name.removeprefix("_")
+    resource_name = name.removeprefix("_")
+    source = checkout / resource_name
     if (checkout / "pyproject.toml").is_file() and source.exists():
         return source.resolve()
     raise ValueError(
-        f"Bundled {name.lstrip('_')} are missing. Please reinstall the package."
+        f"Could not find {resource_name} in the package or source tree. "
+        "Check the installation or source checkout."
     )

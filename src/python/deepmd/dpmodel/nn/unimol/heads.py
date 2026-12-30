@@ -10,14 +10,18 @@ MIT licensed:
 
 ``MaskLMHead`` predicts the element of every corrupted atom, ``coord_update``
 denoises the coordinates through the pair channel, and ``DistanceHead``
-predicts the clean pairwise distances. Together with the two norm regularisers
+predicts the clean pairwise distances. Together with the two norm regularizers
 of the encoder these make up the five pretraining objectives.
 """
+
+from collections.abc import (
+    Callable,
+)
 
 import array_api_compat
 
 from deepmd.dpmodel.array_api import (
-    NativeOP,
+    Array,
 )
 from deepmd.dpmodel.binding import (
     layers,
@@ -26,16 +30,59 @@ from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 
+from .encoder import (
+    _LayerGroup,
+)
+
 __all__ = ["DistanceHead", "MaskLMHead", "coord_update"]
 
 
-class MaskLMHead(NativeOP):
-    """Element prediction for the corrupted atoms.
+class _ProjectionHead(_LayerGroup):
+    """Project node or pair features through a normalized hidden layer."""
 
-    Mirrors unimol/models/unimol.py:292. The output projection is a free
-    parameter, not tied to the token embedding: upstream takes the weight of a
-    throw-away ``nn.Linear`` and keeps it (``:301-303``).
-    """
+    _layer_names = ("dense", "layer_norm", "out_proj")
+
+    def __init__(
+        self,
+        width: int,
+        output_dim: int,
+        activation_function: str,
+        precision: str,
+        seed: int | list[int] | None,
+        layer_records: dict | None,
+    ) -> None:
+        self.activation_function = activation_function
+        self.precision = precision
+        if layer_records is not None:
+            self._restore_layers(layer_records, layer_norm=layers(self).LayerNorm)
+            return
+        self.dense = layers(self).NativeLayer(
+            width,
+            width,
+            activation_function=activation_function,
+            precision=precision,
+            seed=child_seed(seed, 0),
+        )
+        self.layer_norm = layers(self).LayerNorm(
+            width, precision=precision, seed=child_seed(seed, 1)
+        )
+        self.out_proj = layers(self).NativeLayer(
+            width, output_dim, bias=True, precision=precision, seed=child_seed(seed, 2)
+        )
+
+    def _project(self, features: Array) -> Array:
+        return self.out_proj(self.layer_norm(self.dense(features)))
+
+    def _serialize_projection(self) -> dict:
+        return {
+            "activation_function": self.activation_function,
+            "precision": self.precision,
+            **self._serialize_layers(),
+        }
+
+
+class MaskLMHead(_ProjectionHead):
+    """Predict elements with an output projection untied from token embeddings."""
 
     def __init__(
         self,
@@ -44,79 +91,46 @@ class MaskLMHead(NativeOP):
         activation_function: str = "gelu_erf",
         precision: str = "float64",
         seed: int | list[int] | None = None,
+        *,
+        _layer_records: dict | None = None,
     ) -> None:
         self.embed_dim = embed_dim
         self.output_dim = output_dim
-        self.activation_function = activation_function
-        self.precision = precision
-        self.dense = layers(self).NativeLayer(
-            embed_dim,
-            embed_dim,
-            activation_function=activation_function,
-            precision=precision,
-            seed=child_seed(seed, 0),
-        )
-        self.layer_norm = layers(self).LayerNorm(
-            embed_dim, precision=precision, seed=child_seed(seed, 1)
-        )
-        self.out_proj = layers(self).NativeLayer(
-            embed_dim,
-            output_dim,
-            bias=True,
-            precision=precision,
-            seed=child_seed(seed, 2),
+        super().__init__(
+            embed_dim, output_dim, activation_function, precision, seed, _layer_records
         )
 
-    def call(self, features, masked_tokens=None):  # noqa: ANN001, ANN201
+    def call(self, features: Array, masked_tokens: Array | None = None) -> Array:
         """Project the selected positions onto the vocabulary.
 
         Parameters
         ----------
         features
-            nf x nt x embed_dim node representation.
+            Node representation with shape (nf, nt, embed_dim).
         masked_tokens
-            nf x nt boolean mask; only these positions are projected, which is
-            what upstream does to save memory.
+            Optional boolean mask with shape (nf, nt).
 
         Returns
         -------
         Array
-            n_masked x output_dim logits, or nf x nt x output_dim if no mask.
+            Logits with shape (n_masked, output_dim) for a mask or
+            (nf, nt, output_dim) for the full sequence.
         """
-        xp = array_api_compat.array_namespace(features)
         if masked_tokens is not None:
-            # sole index: the array API allows a boolean mask only on its own
+            xp = array_api_compat.array_namespace(features)
             features = features[xp.astype(masked_tokens, xp.bool)]
-        return self.out_proj(self.layer_norm(self.dense(features)))
+        return self._project(features)
 
     def serialize(self) -> dict:
         return {
             "embed_dim": self.embed_dim,
             "output_dim": self.output_dim,
-            "activation_function": self.activation_function,
-            "precision": self.precision,
-            "dense": self.dense.serialize(),
-            "layer_norm": self.layer_norm.serialize(),
-            "out_proj": self.out_proj.serialize(),
+            **self._serialize_projection(),
         }
 
-    @classmethod
-    def deserialize(cls, data: dict) -> "MaskLMHead":
-        data = data.copy()
-        parts = {k: data.pop(k) for k in ("dense", "layer_norm", "out_proj")}
-        obj = cls(**data)
-        obj.dense = layers(cls).NativeLayer.deserialize(parts["dense"])
-        obj.layer_norm = layers(cls).LayerNorm.deserialize(parts["layer_norm"])
-        obj.out_proj = layers(cls).NativeLayer.deserialize(parts["out_proj"])
-        return obj
 
-
-class DistanceHead(NativeOP):
-    """Pairwise distance prediction from the pair representation.
-
-    Mirrors unimol/models/unimol.py:370. It reads the final attention logits,
-    not the pair delta, and symmetrises its output.
-    """
+class DistanceHead(_ProjectionHead):
+    """Predict symmetric distances from the final pair logits."""
 
     def __init__(
         self,
@@ -124,58 +138,33 @@ class DistanceHead(NativeOP):
         activation_function: str = "gelu_erf",
         precision: str = "float64",
         seed: int | list[int] | None = None,
+        *,
+        _layer_records: dict | None = None,
     ) -> None:
         self.heads = heads
-        self.activation_function = activation_function
-        self.precision = precision
-        self.dense = layers(self).NativeLayer(
-            heads,
-            heads,
-            activation_function=activation_function,
-            precision=precision,
-            seed=child_seed(seed, 0),
-        )
-        self.layer_norm = layers(self).LayerNorm(
-            heads, precision=precision, seed=child_seed(seed, 1)
-        )
-        self.out_proj = layers(self).NativeLayer(
-            heads, 1, bias=True, precision=precision, seed=child_seed(seed, 2)
-        )
+        super().__init__(heads, 1, activation_function, precision, seed, _layer_records)
 
-    def call(self, pair_rep):  # noqa: ANN001, ANN201
+    def call(self, pair_rep: Array) -> Array:
         """Map nf x nt x nt x heads onto a symmetric nf x nt x nt matrix."""
         xp = array_api_compat.array_namespace(pair_rep)
-        x = self.out_proj(self.layer_norm(self.dense(pair_rep)))
+        x = self._project(pair_rep)
         x = xp.reshape(x, x.shape[:3])
         return (x + xp.matrix_transpose(x)) * 0.5
 
     def serialize(self) -> dict:
-        return {
-            "heads": self.heads,
-            "activation_function": self.activation_function,
-            "precision": self.precision,
-            "dense": self.dense.serialize(),
-            "layer_norm": self.layer_norm.serialize(),
-            "out_proj": self.out_proj.serialize(),
-        }
-
-    @classmethod
-    def deserialize(cls, data: dict) -> "DistanceHead":
-        data = data.copy()
-        parts = {k: data.pop(k) for k in ("dense", "layer_norm", "out_proj")}
-        obj = cls(**data)
-        obj.dense = layers(cls).NativeLayer.deserialize(parts["dense"])
-        obj.layer_norm = layers(cls).LayerNorm.deserialize(parts["layer_norm"])
-        obj.out_proj = layers(cls).NativeLayer.deserialize(parts["out_proj"])
-        return obj
+        return {"heads": self.heads, **self._serialize_projection()}
 
 
-def coord_update(coord, delta_pair_rep, padding_mask, pair2coord_proj):  # noqa: ANN001, ANN201
+def coord_update(
+    coord: Array,
+    delta_pair_rep: Array,
+    padding_mask: Array,
+    pair2coord_proj: Callable[[Array], Array],
+) -> Array:
     r"""Denoise coordinates through the pair channel.
 
-    Mirrors unimol/models/unimol.py:229-245, the form introduced by upstream
-    #211: the normaliser counts every non-padding token, BOS and EOS included,
-    and pairs touching padding are zeroed before the sum.
+    The normalization count includes all non-padding tokens, including BOS
+    and EOS. Pairs touching padding contribute zero to the sum.
 
     .. math::
 

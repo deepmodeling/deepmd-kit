@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Native-spin DPA4C inference preserves the order of coordinates and moments
-// across frames. Separate calls provide the reference for a batched call.
+// Distinct geometries test frame order. At fixed geometry only the charge
+// and multiplicity distinguish the two rows of a per-frame condition.
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -8,156 +8,135 @@
 #include <vector>
 
 #include "DeepSpin.h"
-#include "expected_ref.h"
-#include "test_utils.h"
+#include "deeppot_multiframe_test_common.h"
+#include "spin_reference.h"
 
 namespace {
-constexpr const char* kRefPath =
-    DP_TEST_MODELS "/deeppot_dpa4c_spin_graph.expected";
-constexpr const char* kModelPath =
-    DP_TEST_MODELS "/deeppot_dpa4c_spin_graph.pt2";
-}  // namespace
+using namespace deepmd_test;
 
-template <class VALUETYPE>
+template <typename T>
 class TestInferNativeSpinDpa4c : public ::testing::Test {
  protected:
-  // 6-atom system (3 Ni, magnetic; 3 O, not), verbatim from the gen script.
-  std::vector<VALUETYPE> coord = {1.0, 1.0, 1.0, 3.2, 1.4, 1.1, 1.3, 1.8, 1.0,
-                                  0.4, 1.2, 1.6, 3.6, 2.0, 1.3, 3.4, 0.7, 1.7};
-  std::vector<VALUETYPE> coord_alt = {1.2, 0.9, 1.3, 3.0, 1.6, 0.9,
-                                      1.5, 2.0, 1.2, 0.6, 1.0, 1.4,
-                                      3.4, 2.2, 1.5, 3.6, 0.5, 1.9};
-  std::vector<VALUETYPE> spin = {0.11,  0.05,  -0.02, -0.07, 0.09,  0.03,
-                                 0.02,  -0.06, 0.08,  0.01,  -0.01, 0.02,
-                                 -0.02, 0.03,  -0.01, 0.015, 0.02,  -0.03};
-  std::vector<int> atype = {0, 0, 0, 1, 1, 1};
-  std::vector<VALUETYPE> box = {6., 0., 0., 0., 6., 0., 0., 0., 6.};
-  std::vector<VALUETYPE> fparam = {0.3, -0.2};
-  std::vector<VALUETYPE> aparam = {0.1, -0.4, 0.7, -0.3, 0.5, 0.2};
-  std::vector<double> charge_spin_default = {0.0, 1.0};
-  std::vector<double> charge_spin_other = {1.0, 2.0};
-
-  int natoms;
-  double expected_e_frame0, expected_e_frame1, expected_e_other_state;
-  std::vector<VALUETYPE> expected_f_frame0, expected_f_frame1;
-  std::vector<VALUETYPE> expected_fm_frame0, expected_fm_frame1;
-
   deepmd::DeepSpin dp;
-
-  double total_energy(const deepmd_test::ExpectedRef& ref,
-                      const char* section) {
-    const std::vector<VALUETYPE> atom_energy =
-        ref.template get<VALUETYPE>(section, "expected_e");
-    double total = 0.;
-    for (std::size_t ii = 0; ii < atom_energy.size(); ++ii) {
-      total += atom_energy[ii];
-    }
-    return total;
-  }
+  SpinFrame<T> frame;
+  std::vector<T> coord_alt, fparam, aparam;
+  std::vector<double> state, other;
+  SpinOutput<T> first, second, changed;
 
   void SetUp() override {
 #ifndef DEEPMD_TORCH_HAS_CUDA
     GTEST_SKIP() << "Native-spin DPA4C requires CUDA operators";
 #endif
-    dp.init(kModelPath);
-    deepmd_test::ExpectedRef ref;
-    ref.load(kRefPath);
-    expected_f_frame0 = ref.template get<VALUETYPE>("frame0", "expected_f");
-    expected_f_frame1 = ref.template get<VALUETYPE>("frame1", "expected_f");
-    expected_fm_frame0 = ref.template get<VALUETYPE>("frame0", "expected_fm");
-    expected_fm_frame1 = ref.template get<VALUETYPE>("frame1", "expected_fm");
-    expected_e_frame0 = total_energy(ref, "frame0");
-    expected_e_frame1 = total_energy(ref, "frame1");
-    expected_e_other_state = total_energy(ref, "frame0_other_state");
-    natoms = static_cast<int>(atype.size());
-  }
-
-  /** @brief Lay two frames' worth of a per-frame input end to end. */
-  template <typename T>
-  static std::vector<T> two(const std::vector<T>& first,
-                            const std::vector<T>& second) {
-    std::vector<T> both(first);
-    both.insert(both.end(), second.begin(), second.end());
-    return both;
-  }
-
-  void type_map() {
-    std::string type_map;
-    dp.get_type_map(type_map);
-    EXPECT_EQ(type_map, "Ni O");
+    dp.init(DP_TEST_MODELS "/deeppot_dpa4c_spin_graph.pt2");
+    ExpectedRef file;
+    file.load(DP_TEST_MODELS "/deeppot_dpa4c_spin_graph.expected");
+    frame = native_frame<T>(file);
+    coord_alt = file.get<T>("system", "coord_alt");
+    fparam = file.get<T>("system", "fparam");
+    aparam = file.get<T>("system", "aparam");
+    state = file.get("system", "charge_spin");
+    other = file.get("system", "other_charge_spin");
+    const auto atoms = frame.types.size();
+    ASSERT_NO_FATAL_FAILURE(read_spin_reference(first, file, "frame0", atoms));
+    ASSERT_NO_FATAL_FAILURE(read_spin_reference(second, file, "frame1", atoms));
+    ASSERT_NO_FATAL_FAILURE(
+        read_spin_reference(changed, file, "frame0_other_state", atoms));
+    ASSERT_GT(std::abs(first.energy - changed.energy),
+              std::max(1e-6, 2 * epsilon<T>));
   }
 
   void check_frames() {
-    const auto coords = two(coord, coord_alt);
-    const auto spins = two(spin, spin);
-    const auto cells = two(box, box);
-    std::vector<double> energy, shared;
-    std::vector<VALUETYPE> force, magnetic, virial;
-    dp.compute(energy, force, magnetic, virial, coords, spins, atype, cells,
-               two(fparam, fparam), two(aparam, aparam),
-               two(charge_spin_default, charge_spin_default));
-    ASSERT_EQ(energy.size(), 2u);
-    ASSERT_EQ(force.size(), 2 * natoms * 3);
-    ASSERT_EQ(magnetic.size(), 2 * natoms * 3);
-    EXPECT_EQ(virial.size(), 18u);
-    EXPECT_LT(fabs(energy[0] - expected_e_frame0), EPSILON);
-    EXPECT_LT(fabs(energy[1] - expected_e_frame1), EPSILON);
-    for (int i = 0; i < natoms * 3; ++i) {
-      EXPECT_LT(fabs(force[i] - expected_f_frame0[i]), EPSILON);
-      EXPECT_LT(fabs(force[natoms * 3 + i] - expected_f_frame1[i]), EPSILON);
-      EXPECT_LT(fabs(magnetic[i] - expected_fm_frame0[i]), EPSILON);
-      EXPECT_LT(fabs(magnetic[natoms * 3 + i] - expected_fm_frame1[i]),
-                EPSILON);
-    }
-
-    // A single parameter block applies to both frames.
-    dp.compute(shared, force, magnetic, virial, coords, spins, atype, cells,
-               fparam, aparam, charge_spin_default);
+    using multiframe::join;
+    const auto spins = join(frame.spin, frame.spin);
+    const auto cells = join(frame.box, frame.box);
+    const auto batch = [&](const std::vector<T>& next, const std::vector<T>& fp,
+                           const std::vector<T>& ap,
+                           const std::vector<double>& conditions,
+                           const SpinOutput<T>& ref) {
+      std::vector<double> energy;
+      std::vector<T> force, magnetic, virial;
+      dp.compute(energy, force, magnetic, virial, join(frame.coord, next),
+                 spins, frame.types, cells, fp, ap, conditions);
+      compare_field("energy", energy,
+                    std::vector<double>{first.energy, ref.energy},
+                    {epsilon<T>});
+      compare_field("force", force, join(first.force, ref.force), {epsilon<T>});
+      compare_field("magnetic force", magnetic,
+                    join(first.magnetic, ref.magnetic), {epsilon<T>});
+      compare_field("virial", virial, join(first.virial, ref.virial),
+                    {epsilon<T>});
+      return energy;
+    };
+    const auto repeated =
+        batch(coord_alt, join(fparam, fparam), join(aparam, aparam),
+              join(state, state), second);
+    const auto shared = batch(coord_alt, fparam, aparam, state, second);
+    ASSERT_EQ(repeated.size(), 2u);
     ASSERT_EQ(shared.size(), 2u);
-    EXPECT_DOUBLE_EQ(shared[0], energy[0]);
-    EXPECT_DOUBLE_EQ(shared[1], energy[1]);
-
-    dp.compute(energy, force, magnetic, virial, two(coord, coord), spins, atype,
-               cells, two(fparam, fparam), two(aparam, aparam),
-               two(charge_spin_other, charge_spin_other));
-    ASSERT_EQ(energy.size(), 2u);
-    EXPECT_LT(fabs(energy[0] - expected_e_other_state), EPSILON);
-    EXPECT_LT(fabs(energy[1] - expected_e_other_state), EPSILON);
+    EXPECT_DOUBLE_EQ(shared[0], repeated[0]);
+    EXPECT_DOUBLE_EQ(shared[1], repeated[1]);
+    batch(frame.coord, join(fparam, fparam), join(aparam, aparam),
+          join(state, other), changed);
   }
 
   void check_charge_spin() {
-    double energy;
-    std::vector<VALUETYPE> force, magnetic, virial;
-    dp.compute(energy, force, magnetic, virial, coord, spin, atype, box, fparam,
-               aparam, charge_spin_default);
-    EXPECT_LT(fabs(energy - expected_e_frame0), EPSILON);
-    ASSERT_EQ(force.size(), natoms * 3);
-    ASSERT_EQ(magnetic.size(), natoms * 3);
-    for (int i = 0; i < natoms * 3; ++i) {
-      EXPECT_LT(fabs(force[i] - expected_f_frame0[i]), EPSILON);
-      EXPECT_LT(fabs(magnetic[i] - expected_fm_frame0[i]), EPSILON);
+    const auto check = [&](const SpinOutput<T>& ref, const auto&... condition) {
+      SpinOutput<T> output;
+      dp.compute(output.energy, output.force, output.magnetic, output.virial,
+                 frame.coord, frame.spin, frame.types, frame.box, fparam,
+                 aparam, condition...);
+      output.check(ref);
+    };
+    check(first, state);
+    check(changed, other);
+    check(first);
+    dp.set_charge_spin(other);
+    check(changed);
+  }
+  void check_filtered_empty_fparam() {
+    const std::vector<int> types{-1};
+    const std::vector<T> coords(3, T{});
+    const std::vector<T> spins(3, T{});
+    const std::vector<T> box;
+    const std::vector<T> atomic(dp.dim_aparam(), T{});
+    deepmd::InputNlist list;
+    for (const std::size_t width :
+         {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
+      const std::vector<T> fp(width, T{});
+      for (const bool external : {false, true}) {
+        std::vector<double> energy;
+        std::vector<T> force, magnetic, virial;
+        const auto run = [&] {
+          if (external) {
+            dp.compute(energy, force, magnetic, virial, coords, spins, types,
+                       box, 0, list, 0, fp, atomic);
+          } else {
+            dp.compute(energy, force, magnetic, virial, coords, spins, types,
+                       box, fp, atomic);
+          }
+        };
+        if (width == static_cast<std::size_t>(dp.dim_fparam())) {
+          ASSERT_NO_THROW(run());
+          EXPECT_EQ(energy, (std::vector<double>{0.0}));
+          EXPECT_EQ(force, (std::vector<T>(3, T{})));
+          EXPECT_EQ(magnetic, (std::vector<T>(3, T{})));
+          EXPECT_EQ(virial, (std::vector<T>(9, T{})));
+        } else {
+          EXPECT_THROW(run(), deepmd::deepmd_exception);
+        }
+      }
     }
-
-    // An explicit condition applies only to this call. Installing it changes
-    // the fallback for every subsequent call that omits the condition.
-    ASSERT_GT(fabs(expected_e_other_state - expected_e_frame0), 1e-6);
-    dp.compute(energy, force, magnetic, virial, coord, spin, atype, box, fparam,
-               aparam, charge_spin_other);
-    EXPECT_LT(fabs(energy - expected_e_other_state), EPSILON);
-    dp.compute(energy, force, magnetic, virial, coord, spin, atype, box, fparam,
-               aparam);
-    EXPECT_LT(fabs(energy - expected_e_frame0), EPSILON);
-    dp.set_charge_spin(charge_spin_other);
-    dp.compute(energy, force, magnetic, virial, coord, spin, atype, box, fparam,
-               aparam);
-    EXPECT_LT(fabs(energy - expected_e_other_state), EPSILON);
   }
 };
 
 TYPED_TEST_SUITE(TestInferNativeSpinDpa4c, ValueTypes);
 
 TYPED_TEST(TestInferNativeSpinDpa4c, Inference) {
-  ASSERT_NO_FATAL_FAILURE(this->type_map());
+  std::string type_map;
+  this->dp.get_type_map(type_map);
+  EXPECT_EQ(type_map, "Ni O");
   ASSERT_NO_FATAL_FAILURE(this->check_frames());
-  ASSERT_NO_FATAL_FAILURE(this->check_charge_spin());
+  this->check_charge_spin();
+  this->check_filtered_empty_fparam();
 }
+}  // namespace

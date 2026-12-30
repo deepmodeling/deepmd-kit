@@ -8,9 +8,10 @@ threshold for labeling. Shared systematic errors can give small spread.
 
 ## Check one trajectory
 
-From `water/` after `dp skills read deepmd-train`, use both checkpoints to
-check the output format. They are consecutive steps from the same run
-and cannot represent an independently trained ensemble. Use fresh paths
+In `water/`, use `datasets/water/tiny` and the DPA4C Nano checkpoints
+`model.ckpt-1.pt` and `model.ckpt-2.pt` from the first training run in
+`dp skills read deepmd-train`. These consecutive checkpoints
+cannot represent an independently trained ensemble. Use fresh paths
 because `dp model-devi` appends to the output files.
 
 ```bash
@@ -53,7 +54,10 @@ np.testing.assert_array_equal(spread[:, 0], errors[:, 0])
 np.testing.assert_allclose(spread[:, 4], spread[:, 8:].max(axis=1))
 frame = spread[:, 4].argmax()
 atom = spread[frame, 8:].argmax()
-print(int(spread[frame, 0]), atom, spread[frame, 4], errors[frame, 4])
+print("Step", int(spread[frame, 0]))
+print("Atom with largest force deviation", atom)
+print("Force deviation of that atom (eV/Å)", spread[frame, 4])
+print("Maximum RMS force error over all atoms in this frame (eV/Å)", errors[frame, 4])
 ```
 
 Expect step 10, atom 59 (zero-based), a maximum force deviation near
@@ -82,7 +86,8 @@ uses individual components.
 
 ## Use open models in Python
 
-Reuse `coords`, `cells` and `types` from `dp skills read deepmd-python-inference`.
+Continue in the Python session from “Predict the first water frame” in
+`dp skills read deepmd-python-inference`.
 The Python result has the same columns. This comparison accounts for the
 precision of the text file.
 

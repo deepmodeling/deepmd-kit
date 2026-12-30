@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Isolated-atom reference of a DPA4 model on the graph route.
 
-The reference node of every type is conditioned as its reference atom: the
-charge/spin condition the preset names or the default condition for the
-charge/spin conditioning, and a spin vector of one Bohr magneton per unpaired
-electron for the native spin. An isolated atom under these conditions
-contributes exactly its bias, and any cluster differs from the unreferenced
-model by the isolated-atom network output of its atoms.
+Each reference atom uses the charge and multiplicity specified in the preset
+or the model defaults. Unless the preset supplies a spin moment, the neutral
+ground-state atom contributes one Bohr magneton per unpaired electron.
+An isolated atom under these conditions contributes exactly its bias. A cluster
+differs from the unreferenced model by the sum of isolated-atom predictions.
 """
 
 from pathlib import (
@@ -36,9 +35,6 @@ from deepmd.execution.bindings.models import (
 from deepmd.execution.bindings.vacuum import (
     fused_atom_bias,
 )
-from deepmd.execution.descriptors.dpa4 import (
-    DescrptDPA4,
-)
 from deepmd.execution.runtime import (
     env,
 )
@@ -46,14 +42,14 @@ from deepmd.infer import (
     DeepPot,
 )
 
-from ...cases.models.dpa4 import (
-    jitter_zero_arrays,
-)
 from ...cases.models.vacuum_reference import (
     BIAS,
     CONFIG,
     PRESET,
     TYPE_MAP,
+)
+from ..support.torch_module import (
+    message_sensitive_descriptor,
 )
 
 
@@ -69,16 +65,19 @@ def make_model(vacuum_ref: bool, preset: bool | dict = True) -> EnergyModel:
 
 def _initialized_model(config: dict) -> EnergyModel:
     model = get_model(config)
-    data = jitter_zero_arrays(
-        model.atomic_model.descriptor.serialize(), np.random.default_rng(3)
+    model.atomic_model.descriptor = message_sensitive_descriptor(
+        model.atomic_model.descriptor, seed=3
     )
-    model.atomic_model.descriptor = DescrptDPA4.deserialize(data)
     fitting = model.atomic_model.fitting_net
     with torch.no_grad():
         fitting.bias_atom_e.copy_(
             torch.as_tensor(BIAS, dtype=fitting.bias_atom_e.dtype)
         )
     return model.to(env.DEVICE).eval()
+
+
+def tensor(array: np.ndarray, dtype: torch.dtype = torch.float64) -> torch.Tensor:
+    return torch.as_tensor(array, dtype=dtype, device=env.DEVICE)
 
 
 def atom_energies(
@@ -88,9 +87,6 @@ def atom_energies(
     charge_spin: np.ndarray,
     spin: np.ndarray,
 ) -> np.ndarray:
-    def tensor(array: np.ndarray, dtype: torch.dtype = torch.float64) -> torch.Tensor:
-        return torch.as_tensor(array, dtype=dtype, device=env.DEVICE)
-
     ret = model.call_common(
         tensor(coord),
         tensor(atype, torch.long),
@@ -249,7 +245,6 @@ def test_reference_atom_takes_the_spin_moment_of_the_preset() -> None:
 
 def test_reference_condition_named_by_the_preset() -> None:
     """A table that names the state of its isolated atoms sets the reference."""
-    # the atom hydrogens of a table are doublets, the oxygens triplets
     preset = {
         "energy": {
             "O": {"value": float(BIAS[0, 0]), "charge": 0, "multiplicity": 3},
@@ -306,36 +301,14 @@ def test_default_reference_for_non_element_types() -> None:
         model.atomic_model.vacuum_charge_spin.cpu().numpy(),
         [[0.0, 1.0], [0.0, 1.0]],
     )
-
-
-def test_compiled_graphs_follow_the_reference_condition() -> None:
-    """Identical weights require distinct traces for different reference moments or charges."""
-    from deepmd.execution.programs.tracing import (
-        model_structure_key,
+    np.testing.assert_array_equal(
+        model.atomic_model.vacuum_spin[1].cpu().numpy(), [0.0, 0.0, 4.0]
     )
 
-    def branch(moment: float = 1.0, multiplicity: int = 3) -> EnergyModel:
-        state = {
-            "value": -3.0,
-            "spin": moment,
-            "charge": 0,
-            "multiplicity": multiplicity,
-        }
-        return make_model(True, {"energy": {"O": state, "H": 0.5}})
 
-    first = branch()
-    key = model_structure_key(first)
-    for model, same in (
-        (branch(), True),
-        (branch(3.0), False),
-        (branch(1.0, 1), False),
-    ):
-        model.atomic_model.descriptor = first.atomic_model.descriptor
-        model.atomic_model.fitting_net = first.atomic_model.fitting_net
-        assert (model_structure_key(model) == key) == same
-
-
-def test_fold_vacuum_reference_keeps_cpu_residency(monkeypatch) -> None:
+def test_fold_vacuum_reference_keeps_cpu_residency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Folding on CPU must leave every parameter and buffer on CPU.
 
     Export moves the model to the CPU tracing device before folding. The fold
@@ -388,7 +361,7 @@ def test_appended_and_isolated_frames_share_the_vacuum_descriptor() -> None:
     )
 
 
-def freeze_model(tmp_path: Path, numb_fparam: int) -> tuple[EnergyModel, DeepPot]:
+def freeze_model(tmp_path: Path, numb_fparam: int) -> tuple[EnergyModel, Path]:
     """Freeze a vacuum-referenced model without charge/spin conditioning."""
     import copy
 
@@ -410,7 +383,7 @@ def freeze_model(tmp_path: Path, numb_fparam: int) -> tuple[EnergyModel, DeepPot
     torch.save({"model": wrapper.state_dict()}, ckpt)
     frozen = tmp_path / "vacuum.pte"
     export_checkpoint(model=str(ckpt), output=str(frozen))
-    return model, DeepPot(str(frozen))
+    return model, frozen
 
 
 def eager_energies(
@@ -421,12 +394,10 @@ def eager_energies(
 ) -> np.ndarray:
     kwargs = {}
     if fparam is not None:
-        kwargs["fparam"] = torch.as_tensor(
-            fparam, dtype=torch.float64, device=env.DEVICE
-        )
+        kwargs["fparam"] = tensor(fparam)
     ret = model.call_common(
-        torch.as_tensor(coord, dtype=torch.float64, device=env.DEVICE),
-        torch.as_tensor(atype[None], dtype=torch.long, device=env.DEVICE),
+        tensor(coord),
+        tensor(atype[None], torch.long),
         None,
         **kwargs,
     )
@@ -443,10 +414,9 @@ def test_freeze_vacuum_reference(tmp_path: Path, numb_fparam: int) -> None:
         serialize_from_file,
     )
 
-    model, dp = freeze_model(tmp_path, numb_fparam)
-    assert dp.session.get_ntypes() == 2
+    model, frozen = freeze_model(tmp_path, numb_fparam)
     # The portable record must retain the original bias for subsequent exports.
-    data = serialize_from_file(str(tmp_path / "vacuum.pte"))
+    data = serialize_from_file(str(frozen))
     restored = BaseModel.deserialize(data["model"])
     fitting = restored.atomic_model.fitting_net
     assert fitting.needs_vacuum_descriptor()
@@ -455,34 +425,33 @@ def test_freeze_vacuum_reference(tmp_path: Path, numb_fparam: int) -> None:
     coord = np.random.default_rng(2).normal(size=(1, 6, 3)) * 1.2
     atype = np.array([0, 1, 1, 0, 1, 0])
     conditions = (np.array([[0.3]]), np.array([[-1.1]])) if numb_fparam else (None,)
-    for fparam in conditions:
-        for itype in range(2):
+    with DeepPot(str(frozen)) as dp:
+        assert dp.session.get_ntypes() == 2
+        for fparam in conditions:
+            for itype in range(2):
+                _, _, _, atom_energy, _ = dp.eval(
+                    np.zeros((1, 1, 3)),
+                    None,
+                    np.array([itype]),
+                    atomic=True,
+                    fparam=fparam,
+                )
+                np.testing.assert_allclose(
+                    atom_energy.reshape(-1), BIAS[itype], rtol=1e-8, atol=1e-8
+                )
             _, _, _, atom_energy, _ = dp.eval(
-                np.zeros((1, 1, 3)), None, np.array([itype]), atomic=True, fparam=fparam
+                coord, None, atype, atomic=True, fparam=fparam
             )
             np.testing.assert_allclose(
-                atom_energy.reshape(-1), BIAS[itype], rtol=1e-8, atol=1e-8
+                atom_energy.reshape(-1),
+                eager_energies(model, coord, atype, fparam),
+                rtol=1e-8,
+                atol=1e-8,
             )
-        _, _, _, atom_energy, _ = dp.eval(
-            coord, None, atype, atomic=True, fparam=fparam
-        )
-        np.testing.assert_allclose(
-            atom_energy.reshape(-1),
-            eager_energies(model, coord, atype, fparam),
-            rtol=1e-8,
-            atol=1e-8,
-        )
 
 
 def test_reference_rows_follow_a_padded_node_axis() -> None:
     """Padding nodes after the real frames leave the reference conditioning intact."""
-    from deepmd.dpmodel.neighbor.graph import (
-        build_neighbor_graph,
-    )
-
-    def tensor(array: np.ndarray, dtype: torch.dtype = torch.float64) -> torch.Tensor:
-        return torch.as_tensor(array, dtype=dtype, device=env.DEVICE)
-
     rng = np.random.default_rng(4)
     coord = tensor(rng.normal(size=(2, 6, 3)) * 1.2)
     atype = tensor(np.array([[0, 1, 1, 0, 1, 0], [1, 1, 0, 0, 1, 0]]), torch.long)

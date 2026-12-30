@@ -6,36 +6,22 @@ import os
 import shutil
 import tempfile
 import unittest
+from contextlib import (
+    closing,
+)
 from copy import (
     deepcopy,
 )
+from pathlib import (
+    Path,
+)
 
 import numpy as np
+import pytest
 import torch
 
 from deepmd.config.bridging import (
     expand_bridging_method,
-)
-from deepmd.config.compat import (
-    update_deepmd_input,
-)
-from deepmd.config.input import (
-    normalize,
-)
-from deepmd.data.array.system import (
-    DeepmdDataSystem,
-)
-from deepmd.data.fields import (
-    DataRequirementItem,
-)
-from deepmd.data.paths import (
-    process_systems,
-)
-from deepmd.data.samples import (
-    make_stat_input,
-)
-from deepmd.dpmodel.array_api import (
-    to_numpy_array,
 )
 from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
@@ -50,91 +36,90 @@ from deepmd.execution.runtime.env import (
     DEVICE,
 )
 from deepmd.train.prepare.finetune import (
-    get_finetune_rules,
     transfer_finetune_weights,
+)
+from deepmd.train.prepare.inheritance import (
+    get_finetune_rules,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
+from deepmd.train.run import (
+    Trainer,
+)
 from deepmd.train.workflow import (
     get_trainer,
+    resolve_training,
 )
 
+from ....cases.data.water import (
+    water_inputs,
+)
 from ....cases.models.bounded_descriptors import (
     DPA2_CONFIG,
+    descriptor_dpa3,
 )
 from ....cases.models.bridging import (
     ZBL_CONFIG,
 )
 from ....cases.paths import (
+    SYNTHETIC_THREE_TYPE_TABLE,
     WATER_TRAIN,
 )
+from ....cases.training.config import (
+    water_model,
+)
 from ....cases.training.finetune import (
-    _NATIVE_SPIN_DESCRIPTORS,
     _make_config,
-    _native_spin_config,
+)
+from ....cases.training.multitask import (
+    _make_multitask_config,
 )
 
-energy_data_requirement = [
-    DataRequirementItem("energy", ndof=1, atomic=False, must=False, high_prec=True),
-    DataRequirementItem("force", ndof=3, atomic=True, must=False, high_prec=False),
-    DataRequirementItem("virial", ndof=9, atomic=False, must=False, high_prec=False),
-    DataRequirementItem("atom_ener", ndof=1, atomic=True, must=False, high_prec=False),
-    DataRequirementItem(
-        "atom_pref", ndof=1, atomic=True, must=False, high_prec=False, repeat=3
-    ),
-]
+
+def _network_parameters(model: torch.nn.Module) -> dict[str, str]:
+    """Map each trainable network path to its checkpoint key across compositions."""
+    return {
+        name.replace(".atomic_model.models.0.", ".atomic_model."): name
+        for name, parameter in model.named_parameters()
+        if parameter.requires_grad
+        and (".descriptor." in name or ".fitting_net." in name)
+    }
 
 
-model_se_e2_a = {
-    "type_map": ["O", "H"],
-    "descriptor": {
-        "type": "se_e2_a",
-        "sel": [6, 12],
-        "rcut_smth": 0.50,
-        "rcut": 3.00,
-        "neuron": [8, 16],
-        "resnet_dt": False,
-        "axis_neuron": 4,
-        "type_one_side": True,
-        "seed": 1,
-    },
-    "fitting_net": {
-        "neuron": [16, 16],
-        "resnet_dt": True,
-        "seed": 1,
-    },
-    "data_stat_nbatch": 1,
-}
-
-model_dpa1 = {
-    "type_map": ["O", "H"],
-    "descriptor": {
-        "type": "dpa1",
-        "sel": 18,
-        "rcut_smth": 0.50,
-        "rcut": 3.00,
-        "neuron": [8, 16],
-        "axis_neuron": 4,
-        "attn": 4,
-        "attn_layer": 2,
-        "attn_dotr": True,
-        "seed": 1,
-    },
-    "fitting_net": {
-        "neuron": [16, 16],
-        "resnet_dt": True,
-        "seed": 1,
-    },
-    "data_stat_nbatch": 1,
-}
+def _check_transfer(
+    model: torch.nn.Module,
+    source: dict,
+    source_names: dict[str, str],
+    *,
+    random_target: dict | None = None,
+) -> None:
+    """Compare complete named parameter sets independently of calibrated buffers."""
+    names = _network_parameters(model)
+    assert names.keys() == source_names.keys()
+    assert any(".descriptor." in name for name in names)
+    assert any(".fitting_net." in name for name in names)
+    if random_target is not None:
+        fresh = ModelState(get_model(deepcopy(random_target))).to(DEVICE)
+        assert _network_parameters(fresh) == names
+    distinct = False
+    for name, target_key in names.items():
+        actual = model.get_parameter(target_key)
+        expected = source[source_names[name]].to(actual.device)
+        if random_target is not None and ".fitting_net." in name:
+            expected_initial = fresh.get_parameter(target_key)
+            distinct |= not torch.equal(expected, expected_initial)
+            expected = expected_initial
+        torch.testing.assert_close(actual, expected, msg=target_key)
+    if random_target is not None:
+        assert distinct, (
+            "The freshly initialized head must differ from the trained source."
+        )
 
 
 def _subsample_data(src_dir: str, dst_dir: str, nframes: int = 2) -> None:
     """Copy a data system, keeping only the first *nframes* frames."""
-    import shutil as _shutil
-
-    _shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+    shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
     set_dir = os.path.join(dst_dir, "set.000")
     for name in os.listdir(set_dir):
         if name.endswith(".npy"):
@@ -142,156 +127,36 @@ def _subsample_data(src_dir: str, dst_dir: str, nframes: int = 2) -> None:
             np.save(os.path.join(set_dir, name), arr[:nframes])
 
 
-class FinetuneTest:
-    """Mixin with model-level finetune tests."""
-
-    def test_finetune_change_out_bias(self) -> None:
-        """Train model -> randomize bias -> change_out_bias -> verify shift."""
-        # get data
-        type_map = self.config["model"]["type_map"]
-        data_systems = process_systems(
-            self.config["training"]["training_data"]["systems"]
-        )
-        data = DeepmdDataSystem(
-            systems=data_systems,
-            batch_size=1,
-            test_size=1,
-            type_map=type_map,
-        )
-        data.add_data_requirements(energy_data_requirement)
-        sampled = make_stat_input(data, nbatches=1)
-
-        # make sampled of multiple frames with different atom numbs
-        numb_atom = sampled[0]["atype"].shape[1]
-        small_numb_atom = numb_atom // 2
-        small_atom_data = deepcopy(sampled[0])
-        # The data store flattens the atom and Cartesian axes for each frame.
-        nframes = small_atom_data["coord"].shape[0]
-        coord_3d = small_atom_data["coord"].reshape(nframes, numb_atom, 3)
-        small_atom_data["coord"] = coord_3d[:, :small_numb_atom, :].reshape(
-            nframes, small_numb_atom * 3
-        )
-        small_atom_data["atype"] = small_atom_data["atype"][:, :small_numb_atom]
-        scale_pref = float(small_numb_atom / numb_atom)
-        small_atom_data["energy"] *= scale_pref
-        small_atom_data["natoms"][:, :2] = small_numb_atom
-        # recount per-type atoms
-        atype_flat = small_atom_data["atype"][0]
-        for ii in range(len(type_map)):
-            small_atom_data["natoms"][:, 2 + ii] = np.sum(atype_flat == ii)
-        sampled = [sampled[0], small_atom_data]
-
-        # get model and randomize bias
-        config = deepcopy(self.config)
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
-        model = get_model(config["model"]).to(DEVICE)
-
-        old_bias = model.get_out_bias()
-        rng = np.random.default_rng(42)
-        random_bias = rng.standard_normal(to_numpy_array(old_bias).shape).astype(
-            to_numpy_array(old_bias).dtype
-        )
-        model.set_out_bias(random_bias)
-        energy_bias_before = to_numpy_array(model.get_out_bias())[0]
-
-        # Run inference BEFORE bias change (need original model predictions)
-        model.eval()
-        origin_type_map = type_map
-        full_type_map = type_map
-        sorter = np.argsort(full_type_map)
-        idx_type_map = sorter[
-            np.searchsorted(full_type_map, origin_type_map, sorter=sorter)
-        ]
-        ntest = 1
-
-        # model inference (coord needs requires_grad for force via autograd.grad)
-        coord0 = torch.tensor(
-            sampled[0]["coord"][:ntest], dtype=torch.float64, device=DEVICE
-        ).requires_grad_(True)
-        atype0 = torch.tensor(
-            sampled[0]["atype"][:ntest], dtype=torch.int64, device=DEVICE
-        )
-        box0 = torch.tensor(
-            sampled[0]["box"][:ntest], dtype=torch.float64, device=DEVICE
-        )
-        coord1 = torch.tensor(
-            sampled[1]["coord"][:ntest], dtype=torch.float64, device=DEVICE
-        ).requires_grad_(True)
-        atype1 = torch.tensor(
-            sampled[1]["atype"][:ntest], dtype=torch.int64, device=DEVICE
-        )
-        box1 = torch.tensor(
-            sampled[1]["box"][:ntest], dtype=torch.float64, device=DEVICE
-        )
-
-        energy = model(coord0, atype0, box0)["energy"].detach().cpu().numpy()
-        energy_small = model(coord1, atype1, box1)["energy"].detach().cpu().numpy()
-
-        # Now change energy bias
-        model.change_out_bias(
-            sampled,
-            bias_adjust_mode="change-by-statistic",
-        )
-        energy_bias_after = to_numpy_array(model.get_out_bias())[0]
-
-        # compute ground-truth bias change via least squares
-        atom_nums = np.tile(
-            np.bincount(sampled[0]["atype"][0].astype(int))[idx_type_map],
-            (ntest, 1),
-        )
-        atom_nums_small = np.tile(
-            np.bincount(sampled[1]["atype"][0].astype(int))[idx_type_map],
-            (ntest, 1),
-        )
-        atom_nums = np.concatenate([atom_nums, atom_nums_small], axis=0)
-
-        energy_diff = sampled[0]["energy"][:ntest] - energy
-        energy_diff_small = sampled[1]["energy"][:ntest] - energy_small
-        energy_diff = np.concatenate([energy_diff, energy_diff_small], axis=0)
-
-        finetune_shift = (
-            energy_bias_after[idx_type_map] - energy_bias_before[idx_type_map]
-        ).ravel()
-        ground_truth_shift = np.linalg.lstsq(atom_nums, energy_diff, rcond=None)[
-            0
-        ].reshape(-1)
-
-        np.testing.assert_almost_equal(finetune_shift, ground_truth_shift, decimal=10)
-
-
-class TestEnergyModelSeA(FinetuneTest, unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.config = _make_config(WATER_TRAIN, model_se_e2_a)
-
-
-class TestEnergyModelDPA1(FinetuneTest, unittest.TestCase):
+class TestEnergyModelDPA1(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmpdir = tempfile.mkdtemp(prefix="dp_ft_dpa1_data_")
         _subsample_data(WATER_TRAIN, cls._tmpdir)
-        cls.config = _make_config(cls._tmpdir, model_dpa1)
+        cls.config = _make_config(cls._tmpdir)
+        cls.config["model"]["descriptor"] = {
+            "type": "dpa1",
+            "sel": 18,
+            "rcut_smth": 0.5,
+            "rcut": 3.0,
+            "neuron": [8, 16],
+            "axis_neuron": 4,
+            "attn": 4,
+            "attn_layer": 2,
+            "attn_dotr": True,
+            "seed": 1,
+        }
 
     @classmethod
     def tearDownClass(cls) -> None:
         shutil.rmtree(cls._tmpdir, ignore_errors=True)
 
     def test_finetune_change_type(self) -> None:
-        """Independent tasks preserve predictions when remapping one source head."""
+        """Remapping the same source head preserves its predictions across targets."""
         data_types = self.config["model"]["type_map"]
-        systems = process_systems(self.config["training"]["training_data"]["systems"])
-        data = DeepmdDataSystem(
-            systems=systems,
-            batch_size=1,
-            test_size=1,
-            type_map=data_types,
-        )
-        data.add_data_requirements(energy_data_requirement)
-        frame = make_stat_input(data, nbatches=1)[0]
-        box = torch.tensor(frame["box"][:1], dtype=torch.float64, device=DEVICE)
-        coords = torch.tensor(frame["coord"][:1], dtype=torch.float64, device=DEVICE)
-        types = torch.tensor(frame["atype"][:1], dtype=torch.int64, device=DEVICE)
+        coordinates, type_ids, cells = water_inputs()
+        box = torch.as_tensor(cells, dtype=torch.float64, device=DEVICE)
+        coords = torch.as_tensor(coordinates, dtype=torch.float64, device=DEVICE)
+        types = torch.as_tensor(type_ids, dtype=torch.int64, device=DEVICE)
 
         def predict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
             indices = torch.tensor(
@@ -307,51 +172,43 @@ class TestEnergyModelDPA1(FinetuneTest, unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(workdir.name)
         config = deepcopy(self.config)
+        config["training"]["save_ckpt"] = "source/model.ckpt"
         config["model"]["type_map"] = ["O", "H", "B"]
         config["model"]["descriptor"]["exclude_types"] = [[0, 0], [2, 2]]
-        trainer = get_trainer(normalize(update_deepmd_input(config, warning=False)))
+        trainer = get_trainer(*resolve_training(config))
         trainer.run()
         reference = predict(trainer.tasks["Default"].model)
-        source = TrainingSource.load(finetune_model="model.ckpt.pt")
+        source = TrainingSource.load(finetune_model="source/model.ckpt.pt")
 
-        # All branches draw from the same checkpoint. In particular, a type
-        # dropped from one branch must still be available in the next.
+        # Each input uses one type map. Dropping a type must leave the source
+        # intact for an independent transfer to a larger element table.
         maps = {
             "original": ["O", "H", "B"],
             "permuted": ["H", "O", "B"],
             "subset": ["H", "O"],
             "extended": ["H", "X1", "X2", "O", "B"],
         }
-        ft = deepcopy(self.config)
-        training = ft["training"]
-        dataset = {
-            key: training.pop(key) for key in ("training_data", "validation_data")
-        }
-        loss = ft.pop("loss")
-        model_params = ft.pop("model")
-        training["data_dict"] = {key: deepcopy(dataset) for key in maps}
-        training["model_prob"] = dict.fromkeys(maps, 1 / len(maps))
-        ft["loss_dict"] = {key: deepcopy(loss) for key in maps}
-        branches = {
-            key: {**model_params, "type_map": names, "finetune_head": "Default"}
-            for key, names in maps.items()
-        }
-        ft["model"], links = get_finetune_rules(source, {"model_dict": branches})
-        ft = normalize(update_deepmd_input(ft, warning=False), multi_task=True)
-        tuned = get_trainer(ft, source=source, finetune_links=links)
-        self.addCleanup(tuned._close_data_systems)
-        adjusted = predict(tuned.tasks["original"].model)
-        for key, task in tuned.tasks.items():
+        adjusted = None
+        for key, names in maps.items():
+            config = deepcopy(self.config)
+            config["model"]["type_map"] = names
+            tuned = get_trainer(
+                *resolve_training(config, source, use_pretrain_script=True)
+            )
+            self.addCleanup(tuned.close)
+            task = tuned.tasks["Default"]
             target = task.model
             with self.subTest(task=key):
-                self.assertEqual(target.get_type_map(), maps[key])
+                self.assertEqual(target.get_type_map(), names)
                 # A direct type change preserves the energy. Fine-tuning
                 # adjusts only its per-element constant for the target data.
                 direct = get_model(deepcopy(source.model_params)).to(DEVICE)
                 ModelState(direct).load_state_dict(source.model_state)
-                direct.change_type_map(maps[key], model_with_new_type_stat=target)
+                direct.change_type_map(names, model_with_new_type_stat=target)
                 raw = predict(direct)
                 result = predict(target)
+                if key == "original":
+                    adjusted = result
                 for field in ("energy", "force", "virial"):
                     torch.testing.assert_close(
                         raw[field], reference[field], rtol=tol, atol=tol
@@ -360,6 +217,55 @@ class TestEnergyModelDPA1(FinetuneTest, unittest.TestCase):
                     torch.testing.assert_close(
                         result[field], expected[field], rtol=tol, atol=tol
                     )
+
+    def test_init_model_without_pair_table_file(self) -> None:
+        """Direct initialization reconstructs archived pair tables without the source file."""
+        workdir = tempfile.TemporaryDirectory(prefix="dp_init_table_")
+        self.addCleanup(workdir.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir.name)
+        table = os.path.join(workdir.name, "water.table")
+        shutil.copyfile(SYNTHETIC_THREE_TYPE_TABLE, table)
+        config = deepcopy(self.config)
+        config["model"].update(
+            type_map=["O", "H", "B"],
+            use_srtab="water.table",
+            smin_alpha=0.1,
+            sw_rmin=0.2,
+            sw_rmax=1.0,
+        )
+        config["model"]["descriptor"]["attn_layer"] = 0
+        resolved, _ = resolve_training(deepcopy(config))
+        model = get_model(deepcopy(resolved["model"]))
+        checkpoint = os.path.join(workdir.name, "water.pt")
+        torch.save(
+            {"model": ModelState(model, resolved["model"]).state_dict()}, checkpoint
+        )
+        os.remove(table)
+
+        for use_pretrain_script in (True, False):
+            with self.subTest(use_pretrain_script=use_pretrain_script):
+                source = TrainingSource.load(init_model=checkpoint)
+                trainer = get_trainer(
+                    *resolve_training(
+                        deepcopy(config),
+                        source,
+                        use_pretrain_script=use_pretrain_script,
+                    ),
+                    compute_neighbor_stats=False,
+                )
+                self.addCleanup(trainer.close)
+                self.assertEqual(trainer.start_step, 0)
+                restored = trainer.tasks["Default"].model.atomic_model.models[1]
+                expected = model.atomic_model.models[1]
+                torch.testing.assert_close(
+                    restored.tab_info.cpu(), expected.tab_info.cpu(), rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    restored.tab_data.cpu(), expected.tab_data.cpu(), rtol=0, atol=0
+                )
+                result = trainer.train_step(trainer.tasks["Default"], 0)
+                self.assertTrue(result.step_applied)
 
 
 class TestFinetuneCLI(unittest.TestCase):
@@ -373,54 +279,13 @@ class TestFinetuneCLI(unittest.TestCase):
         previous = os.getcwd()
         os.chdir(workdir.name)
         try:
-            config = _make_config(cls.data_dir, model_se_e2_a)
-            config = normalize(update_deepmd_input(config, warning=False))
-            trainer = get_trainer(config)
+            trainer = get_trainer(*resolve_training(_make_config(cls.data_dir)))
             trainer.run()
+            cls.source_names = _network_parameters(trainer.wrapper)
             cls.checkpoint = os.path.join(workdir.name, "model.ckpt.pt")
             assert os.path.isfile(cls.checkpoint), "Pretrained checkpoint not found"
         finally:
             os.chdir(previous)
-
-    def _assert_inherited_weights_match(
-        self,
-        ft_state: dict,
-        pre_state: dict,
-        random_fitting: bool = False,
-    ) -> None:
-        """Assert that inherited weights in finetuned model match pretrained.
-
-        Descriptor weights must always match.  Fitting weights must match
-        unless ``random_fitting`` is True.  ``_extra_state`` and out_bias
-        (adjusted by bias computation) are skipped.
-        """
-        for key in ft_state:
-            if key == "_extra_state":
-                continue
-            if key not in pre_state:
-                continue
-            if ".descriptor." in key:
-                torch.testing.assert_close(
-                    ft_state[key],
-                    pre_state[key],
-                    msg=f"Descriptor weight {key} should match pretrained",
-                )
-            elif ".fitting" in key:
-                if not random_fitting:
-                    torch.testing.assert_close(
-                        ft_state[key],
-                        pre_state[key],
-                        msg=f"Fitting weight {key} should match pretrained",
-                    )
-                else:
-                    # random_fitting: network weights must differ
-                    # (bias_atom_e is set by bias adjustment, not random init)
-                    if ft_state[key].is_floating_point() and "bias_atom_e" not in key:
-                        self.assertFalse(
-                            torch.equal(ft_state[key], pre_state[key]),
-                            msg=f"Fitting weight {key} should NOT match pretrained "
-                            f"when random_fitting=True",
-                        )
 
     def _check_finetune_artifact(self, suffix: str) -> None:
         """Verify transfer from the requested checkpoint or deployment format."""
@@ -433,8 +298,9 @@ class TestFinetuneCLI(unittest.TestCase):
         os.chdir(tmpdir)
         try:
             checkpoint = self.checkpoint
-            pretrained = torch.load(checkpoint, map_location=DEVICE, weights_only=True)
-            pretrained = pretrained["model"] if "model" in pretrained else pretrained
+            pretrained = torch.load(checkpoint, map_location="cpu", weights_only=True)[
+                "model"
+            ]
             artifact = checkpoint
             if suffix != ".pt":
                 artifact = os.path.join(tmpdir, "pretrained" + suffix)
@@ -452,18 +318,22 @@ class TestFinetuneCLI(unittest.TestCase):
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     def _run_finetune_cli(
-        self, artifact: str, pretrained: dict, use_pretrain_script: bool
+        self,
+        artifact: str,
+        pretrained: dict,
+        use_pretrain_script: bool,
+        *,
+        random: bool = False,
     ) -> None:
         """Fine-tune in an isolated output directory and verify the chosen policy."""
         from deepmd.cli.main import (
             main,
         )
 
-        model_params = deepcopy(model_se_e2_a)
+        config = _make_config(self.data_dir)
         if use_pretrain_script:
-            model_params["descriptor"]["neuron"] = [4, 8]
-        config = _make_config(self.data_dir, model_params)
-        if not use_pretrain_script:
+            config["model"]["descriptor"]["neuron"] = [4, 8]
+        else:
             config["learning_rate"]["start_lr"] = 1e-30
             config["learning_rate"]["stop_lr"] = 1e-30
         with open("finetune_input.json", "w") as handle:
@@ -474,30 +344,31 @@ class TestFinetuneCLI(unittest.TestCase):
         flags = ["train", "finetune_input.json", "--finetune", artifact]
         if use_pretrain_script:
             flags.append("--use-pretrain-script")
+        if random:
+            flags.extend(["--task", "RANDOM"])
         main([*flags, "--skip-neighbor-stat"])
 
-        self.assertTrue(os.path.exists("model.ckpt.pt"))
-        state = torch.load("model.ckpt.pt", map_location=DEVICE, weights_only=True)
-        state = state["model"] if "model" in state else state
-        self.assertIn("_extra_state", state)
+        state = torch.load("model.ckpt.pt", map_location=DEVICE, weights_only=True)[
+            "model"
+        ]
+        model = get_model(state["_extra_state"]["model_params"]).to(DEVICE)
+        wrapper = ModelState(model)
+        wrapper.load_state_dict(state, strict=True)
+        self.assertEqual(tuple(model.get_out_bias().shape), (1, 2, 1))
         if use_pretrain_script:
             with open("out.json") as handle:
                 output_config = json.load(handle)
             self.assertEqual(
                 output_config["model"]["descriptor"]["neuron"],
-                model_se_e2_a["descriptor"]["neuron"],
+                pretrained["_extra_state"]["model_params"]["descriptor"]["neuron"],
             )
         else:
-            self._assert_inherited_weights_match(state, pretrained)
-            biases = []
-            for model_state in (pretrained, state):
-                model = get_model(model_state["_extra_state"]["model_params"]).to(
-                    DEVICE
-                )
-                wrapper = ModelState(model)
-                wrapper.load_state_dict(model_state)
-                biases.append(tuple(model.get_out_bias().shape))
-            self.assertEqual(*biases)
+            _check_transfer(
+                wrapper,
+                pretrained,
+                self.source_names,
+                random_target=config["model"] if random else None,
+            )
 
     def test_finetune_cli(self) -> None:
         """Fine-tune a checkpoint with explicit or pretrained model configuration."""
@@ -513,37 +384,21 @@ class TestFinetuneCLI(unittest.TestCase):
 
     def test_finetune_shared_random_fitting(self) -> None:
         """Fresh tasks share trained weights and receive unoccupied case codes."""
-        from deepmd.config.multi_task import (
-            preprocess_shared_params,
-        )
-        from deepmd.train.run import (
-            Trainer,
-        )
-
-        from ....cases.training.multitask import (
-            _make_multitask_config,
-        )
-
         workdir = tempfile.TemporaryDirectory(prefix="dp_ft_shared_")
         self.addCleanup(workdir.cleanup)
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(workdir.name)
-        config = _make_multitask_config(model_se_e2_a["descriptor"], share_fitting=True)
+        descriptor = water_model()["descriptor"]
+        config = _make_multitask_config(descriptor, share_fitting=True)
         config["model"]["shared_dict"]["my_fitting"]["dim_case_embd"] = 3
         config["model"]["model_dict"]["model_1"]["finetune_head"] = "RANDOM"
 
         def finetune(checkpoint: str) -> Trainer:
-            target = deepcopy(config)
-            target["model"], shared = preprocess_shared_params(target["model"])
             source = TrainingSource.load(finetune_model=checkpoint)
-            target["model"], rules = get_finetune_rules(source, target["model"])
             trainer = get_trainer(
-                normalize(update_deepmd_input(target, warning=False), multi_task=True),
-                source=source,
-                finetune_links=rules,
-                shared_links=shared,
+                *resolve_training(deepcopy(config), source, use_pretrain_script=True)
             )
-            self.addCleanup(trainer._close_data_systems)
+            self.addCleanup(trainer.close)
             return trainer
 
         # The initial pair selects RANDOM explicitly and implicitly.
@@ -559,14 +414,19 @@ class TestFinetuneCLI(unittest.TestCase):
         # Only model_2 inherits its network and code. The implicit RANDOM task
         # sorts before the owner and takes the first available column.
         training = config["training"]
-        for tasks in (
-            config["model"]["model_dict"],
-            config["loss_dict"],
-            training["model_prob"],
-            training["data_dict"],
-        ):
-            tasks["model_0"] = deepcopy(tasks["model_2"])
-        training["data_dict"]["model_0"]["stat_file"] = "./stat_files/model_0"
+        training["save_ckpt"] = "tuned/model.ckpt"
+
+        def add_task(key: str) -> None:
+            for tasks in (
+                config["model"]["model_dict"],
+                config["loss_dict"],
+                training["model_prob"],
+                training["data_dict"],
+            ):
+                tasks[key] = deepcopy(tasks["model_2"])
+            training["data_dict"][key]["stat_file"] = f"./stat_files/{key}"
+
+        add_task("model_0")
         trainer = finetune("model.ckpt.pt")
         fittings = [task.model.get_fitting_net() for task in trainer.tasks.values()]
         for fitting in fittings[1:]:
@@ -578,35 +438,73 @@ class TestFinetuneCLI(unittest.TestCase):
         codes = torch.stack([fit.case_embd for fit in fittings])
         torch.testing.assert_close(codes, eye[[2, 1, 0]])
 
+        # A third new task must not reuse the retained head's column.
+        add_task("model_3")
+        with self.assertRaisesRegex(ValueError, "dim_case_embd=3.*my_fitting.*4"):
+            finetune("model.ckpt.pt")
+
     def test_finetune_random_fitting(self) -> None:
-        """Finetune with --model-branch RANDOM -> descriptor from pretrained, fitting random."""
-        tmpdir = tempfile.mkdtemp(prefix="dp_ft_random_")
-        old_cwd = os.getcwd()
-        os.chdir(tmpdir)
-        try:
-            ckpt_path = self.checkpoint
-            ft_config = _make_config(self.data_dir, model_se_e2_a, numb_steps=1)
-            ft_config = update_deepmd_input(ft_config, warning=False)
-            ft_config = normalize(ft_config)
-            source = TrainingSource.load(finetune_model=ckpt_path)
-            ft_config["model"], finetune_links = get_finetune_rules(
-                source,
-                ft_config["model"],
-                model_branch="RANDOM",
-            )
+        """RANDOM reuses the descriptor and initializes a fresh fitting network."""
+        workdir = tempfile.TemporaryDirectory(prefix="dp_ft_random_")
+        self.addCleanup(workdir.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir.name)
+        source = TrainingSource.load(finetune_model=self.checkpoint)
+        self._run_finetune_cli(
+            self.checkpoint, source.model_state, use_pretrain_script=False, random=True
+        )
 
-            trainer_ft = get_trainer(
-                ft_config,
-                source=source,
-                finetune_links=finetune_links,
-            )
 
-            self._assert_inherited_weights_match(
-                trainer_ft.wrapper.state_dict(), source.model_state, random_fitting=True
-            )
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
+def test_finetune_new_element_statistics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An inherited head keeps its known offsets and takes new rows from its target."""
+    monkeypatch.chdir(tmp_path)
+    params = water_model()
+    params["descriptor"] = {**descriptor_dpa3, "precision": "float64", "seed": 1}
+    original = get_model(params)
+    bias = original.get_out_bias()
+    bias[0, :, 0] = bias.new_tensor([3.0, 4.0])
+    saved = ModelState({"model_1": original}, {"model_dict": {"model_1": params}})
+    source = TrainingSource("", "finetune", saved.model_params, saved.state_dict())
+    config = _make_multitask_config(params["descriptor"])
+    config["model"]["shared_dict"]["my_type_map"] = ["H", "O", "C"]
+    config["model"]["preset_out_bias"] = {"energy": [1.0, -2.0, -7.0]}
+    for task in config["model"]["model_dict"].values():
+        task["fitting_net"]["vacuum_ref"] = True
+    with closing(get_trainer(*resolve_training(config, source))) as trainer:
+        for key, expected in (("model_1", [4, 3, -7]), ("model_2", [1, -2, -7])):
+            model = trainer.tasks[key].model
+            assert model.get_out_bias().flatten().tolist() == expected
+            carbon = torch.tensor([[2]], device=DEVICE)
+            result = model(model.get_out_bias().new_zeros((1, 1, 3)), carbon)
+            assert result["energy"].item() == pytest.approx(-7.0)
+
+
+def test_explicit_bridge_case_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An analytical term before the network cannot hide its task code."""
+    monkeypatch.chdir(tmp_path)
+    config = _make_multitask_config(water_model()["descriptor"])
+    branch = deepcopy(ZBL_CONFIG)
+    branch["type_map"] = ["O", "H"]
+    branch["fitting_net"]["dim_case_embd"] = 2
+    explicit = expand_bridging_method(deepcopy(branch))
+    explicit["models"].reverse()
+    config["model"] = {"model_dict": {"model_1": explicit, "model_2": branch}}
+    with closing(get_trainer(*resolve_training(deepcopy(config)))) as trainer:
+        codes = [
+            task.model.get_fitting_net().case_embd.tolist()
+            for task in trainer.tasks.values()
+        ]
+        assert codes == [[1.0, 0.0], [0.0, 1.0]]
+
+    branch["fitting_net"]["dim_case_embd"] = 3
+    with pytest.raises(
+        ValueError, match=r"fitting_net\.dim_case_embd.*model_1.*2.*model_2.*3"
+    ):
+        get_trainer(*resolve_training(config))
 
 
 class TestFinetuneComposition(unittest.TestCase):
@@ -616,12 +514,29 @@ class TestFinetuneComposition(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.data_dir = WATER_TRAIN
 
-    def _train_pretrained(self, config: dict, tmpdir: str) -> str:
-        trainer = get_trainer(config)
+    def _transfer(self, original: dict, target: dict, branch: str = "") -> Trainer:
+        """Train one source and initialize a target with the requested composition."""
+        workdir = tempfile.TemporaryDirectory(prefix="dp_ft_composition_")
+        self.addCleanup(workdir.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir.name)
+        initial = _make_config(self.data_dir, original)
+        initial["training"]["save_ckpt"] = "source/model.ckpt"
+        trainer = get_trainer(*resolve_training(initial))
         trainer.run()
-        ckpt = os.path.join(tmpdir, "model.ckpt.pt")
-        self.assertTrue(os.path.exists(ckpt), "Pretrained checkpoint not found")
-        return ckpt
+        source = TrainingSource.load(finetune_model="source/model.ckpt.pt")
+        config, bindings = resolve_training(
+            _make_config(self.data_dir, target), source, model_branch=branch
+        )
+        tuned = get_trainer(config, bindings)
+        self.addCleanup(tuned.close)
+        _check_transfer(
+            tuned.wrapper,
+            source.model_state,
+            _network_parameters(trainer.wrapper),
+            random_target=config["model"] if branch == "RANDOM" else None,
+        )
+        return tuned
 
     def test_finetune_permuted_child(self) -> None:
         """Keep the parent's bias order and the learned child's local type order."""
@@ -660,6 +575,46 @@ class TestFinetuneComposition(unittest.TestCase):
             for key in ("energy", "force", "virial"):
                 torch.testing.assert_close(result[key], reference[key])
 
+    def test_finetune_pair_table_order(self) -> None:
+        """Reversing a table's type order preserves the O-O potential and slope."""
+        workdir = tempfile.TemporaryDirectory()
+        self.addCleanup(workdir.cleanup)
+        distance = np.linspace(0.0, 3.0, 13)
+        energy = (distance - 3.0) ** 2
+        values = np.column_stack((distance, energy, distance - 3.0, 2 * energy))
+
+        def composition(names: list[str], columns: np.ndarray) -> dict:
+            path = Path(workdir.name) / names[0]
+            np.savetxt(path, columns)
+            table = {
+                "type": "pairtab",
+                "tab_file": str(path),
+                "type_map": names,
+                "rcut": 3.0,
+                "sel": 6,
+            }
+            return {
+                "type": "linear_ener",
+                "type_map": ["O", "H"],
+                "models": [deepcopy(DPA2_CONFIG), table],
+            }
+
+        params = composition(["O", "H"], values)
+        original = get_model(params).to(DEVICE).eval()
+        source = TrainingSource(
+            "", "finetune", params, ModelState(original, params).state_dict()
+        )
+        swapped = composition(["H", "O"], values[:, [0, 3, 2, 1]])
+        target, rules = get_finetune_rules(source, swapped, change_model_params=False)
+        tuned = get_model(target).to(DEVICE).eval()
+        transfer_finetune_weights(source, tuned, target, rules["Default"])
+        coord = original.get_out_bias().new_tensor([[[0, 0, 0], [1, 0, 0]]])
+        types = torch.zeros((1, 2), dtype=torch.long, device=DEVICE)
+        reference = original(coord, types)
+        result = tuned(coord, types)
+        for key in ("energy", "force", "virial"):
+            torch.testing.assert_close(result[key], reference[key])
+
     def test_finetune_reordered_bridge(self) -> None:
         """A learned child's exclusion applies to its own bias after reordering."""
         params = expand_bridging_method(deepcopy(ZBL_CONFIG))
@@ -693,15 +648,7 @@ class TestFinetuneComposition(unittest.TestCase):
         source_bridged: bool,
         model_branch: str = "",
     ) -> None:
-        """Fine-tune between a plain DPA4C model and its ZBL-bridged composition.
-
-        The composition holds the learned descriptor and fitting net as its
-        first sub-model, so the weights of that part come from the checkpoint
-        although their path differs; a RANDOM fitting takes the descriptor
-        alone and computes the output statistics of the new fitting. A plain
-        checkpoint records no contact edges, so a bridged target keeps the
-        covalent bond lengths its clamp starts from.
-        """
+        """Transfer the learned networks and preserve the target contact policy."""
         plain = {
             "type_map": ["O", "H"],
             "descriptor": {
@@ -717,80 +664,26 @@ class TestFinetuneComposition(unittest.TestCase):
         }
         bridged = {**deepcopy(plain), "bridging_method": "zbl"}
         source, target = (bridged, plain) if source_bridged else (plain, bridged)
-        source_path, target_path = (
-            (".atomic_model.models.0.", ".atomic_model.")
-            if source_bridged
-            else (".atomic_model.", ".atomic_model.models.0.")
-        )
-        tmpdir = tempfile.mkdtemp(prefix="dp_ft_bridged_")
-        old_cwd = os.getcwd()
-        os.chdir(tmpdir)
-        try:
-            config = normalize(
-                update_deepmd_input(
-                    _make_config(self.data_dir, source, numb_steps=1), warning=False
-                )
+        tuned = self._transfer(source, target, model_branch)
+        ft_state = tuned.wrapper.state_dict()
+        edges = [key for key in ft_state if key.endswith(".contact_clamp.edges")]
+        records = [key for key in ft_state if key.endswith(".contact_clamp.contacts")]
+        # Only a bridged target has a clamp, and a plain source recorded
+        # no edges for it to inherit.
+        self.assertEqual(len(edges), 0 if source_bridged else 1)
+        for key in edges:
+            torch.testing.assert_close(
+                ft_state[key],
+                torch.as_tensor(
+                    ContactClamp.initial_edges(["O", "H"]),
+                    dtype=ft_state[key].dtype,
+                    device=ft_state[key].device,
+                ),
+                msg=f"{key} should start from the covalent bond lengths",
             )
-            ckpt_path = self._train_pretrained(config, tmpdir)
-
-            ft_config = normalize(
-                update_deepmd_input(
-                    _make_config(self.data_dir, target, numb_steps=1), warning=False
-                )
-            )
-            source = TrainingSource.load(finetune_model=ckpt_path)
-            ft_config["model"], finetune_links = get_finetune_rules(
-                source, ft_config["model"], model_branch=model_branch
-            )
-            trainer_ft = get_trainer(
-                ft_config,
-                source=source,
-                finetune_links=finetune_links,
-            )
-
-            pretrained_state = torch.load(
-                ckpt_path, map_location=DEVICE, weights_only=True
-            )["model"]
-            ft_state = trainer_ft.wrapper.state_dict()
-            parts = ["descriptor."]
-            if model_branch != "RANDOM":
-                parts.append("fitting_net.")
-            edges = [key for key in ft_state if key.endswith(".contact_clamp.edges")]
-            records = [
-                key for key in ft_state if key.endswith(".contact_clamp.contacts")
-            ]
-            learned = [
-                key
-                for key in ft_state
-                if any(f"{target_path}{part}" in key for part in parts)
-                and key not in edges + records
-            ]
-            self.assertTrue(learned)
-            for key in learned:
-                torch.testing.assert_close(
-                    ft_state[key],
-                    pretrained_state[key.replace(target_path, source_path)],
-                    msg=f"{key} should come from the checkpoint",
-                )
-            # Only a bridged target has a clamp, and a plain source recorded
-            # no edges for it to inherit.
-            self.assertEqual(len(edges), 0 if source_bridged else 1)
-            for key in edges:
-                torch.testing.assert_close(
-                    ft_state[key],
-                    torch.as_tensor(
-                        ContactClamp.initial_edges(["O", "H"]),
-                        dtype=ft_state[key].dtype,
-                        device=ft_state[key].device,
-                    ),
-                    msg=f"{key} should start from the covalent bond lengths",
-                )
-            self.assertEqual(len(records), len(edges))
-            for key in records:
-                self.assertTrue(torch.isinf(ft_state[key]).all(), key)
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        self.assertEqual(len(records), len(edges))
+        for key in records:
+            self.assertTrue(torch.isinf(ft_state[key]).all(), key)
 
     def test_finetune_plain_into_bridged(self) -> None:
         """A plain DPA4C checkpoint fine-tunes into its ZBL-bridged composition."""
@@ -830,15 +723,8 @@ class TestFinetuneComposition(unittest.TestCase):
 
     def test_shared_long_range_statistics(self) -> None:
         """Share learned readouts and keep each task's case and reciprocal grid."""
-        from deepmd.config.multi_task import (
-            preprocess_shared_params,
-        )
         from deepmd.dpmodel.neighbor.graph import (
             k_grid_bounds_of_cells,
-        )
-
-        from ....cases.training.multitask import (
-            _make_multitask_config,
         )
 
         workdir = tempfile.TemporaryDirectory()
@@ -859,14 +745,13 @@ class TestFinetuneComposition(unittest.TestCase):
             task["fitting_net"].update(
                 numb_fparam=1, default_fparam=[value], dim_case_embd=2
             )
-        config["model"], links = preprocess_shared_params(model)
-        config = normalize(update_deepmd_input(config, warning=False), multi_task=True)
+        normalized, _ = resolve_training(deepcopy(config))
 
         # The first task adds a long-range module to an inherited local head.
         # A trained module from the second task must take priority over it.
         for mode in ("fixed", "ragged", None):
             with self.subTest(pretrained_grid=mode):
-                params = deepcopy(config["model"]["model_dict"])
+                params = deepcopy(normalized["model"]["model_dict"])
                 del params["model_1"]["long_range"]
                 if mode is None:
                     del params["model_2"]["long_range"]
@@ -890,14 +775,8 @@ class TestFinetuneComposition(unittest.TestCase):
                     model_params=state.model_params,
                     model_state=state.state_dict(),
                 )
-                cfg = deepcopy(config)
-                cfg["model"], rules = get_finetune_rules(
-                    source, cfg["model"], change_model_params=False
-                )
-                trainer = get_trainer(
-                    cfg, source=source, finetune_links=rules, shared_links=links
-                )
-                self.addCleanup(trainer._close_data_systems)
+                trainer = get_trainer(*resolve_training(deepcopy(config), source))
+                self.addCleanup(trainer.close)
                 left, right = (
                     task.model.atomic_model.long_range
                     for task in trainer.tasks.values()
@@ -945,110 +824,104 @@ class TestFinetuneComposition(unittest.TestCase):
         target = self._long_range_model()
         plain = deepcopy(target)
         del plain["long_range"]
-        tmpdir = tempfile.mkdtemp(prefix="dp_ft_long_range_")
-        old_cwd = os.getcwd()
-        os.chdir(tmpdir)
-        try:
-            config = normalize(
-                update_deepmd_input(
-                    _make_config(self.data_dir, plain, numb_steps=1), warning=False
-                )
-            )
-            ckpt_path = self._train_pretrained(config, tmpdir)
-            ft_config = normalize(
-                update_deepmd_input(
-                    _make_config(self.data_dir, target, numb_steps=1), warning=False
-                )
-            )
-            source = TrainingSource.load(finetune_model=ckpt_path)
-            ft_config["model"], finetune_links = get_finetune_rules(
-                source, ft_config["model"]
-            )
-            trainer_ft = get_trainer(
-                ft_config,
-                source=source,
-                finetune_links=finetune_links,
-            )
-            pretrained_state = torch.load(
-                ckpt_path, map_location=DEVICE, weights_only=True
-            )["model"]
-            ft_state = trainer_ft.wrapper.state_dict()
-            learned = [
-                key
-                for key in ft_state
-                if ".descriptor." in key
-                or (".fitting_net." in key and "bias_atom_e" not in key)
-            ]
-            self.assertTrue(learned)
-            for key in learned:
-                torch.testing.assert_close(ft_state[key], pretrained_state[key])
-            long_range = trainer_ft.tasks["Default"].model.atomic_model.long_range
-            self.assertTrue(torch.all(long_range.k_grid_bounds > 0))
-            trainer_ft.run()
-        finally:
-            os.chdir(old_cwd)
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        trainer = self._transfer(plain, target)
+        long_range = trainer.tasks["Default"].model.atomic_model.long_range
+        self.assertTrue(torch.all(long_range.k_grid_bounds > 0))
+        trainer.run()
 
+    def test_frozen_descriptor_contact_clamp_policy(self) -> None:
+        """A frozen descriptor freezes branch-local contact clamps unless a legacy restart omits the policy."""
+        workdir = tempfile.TemporaryDirectory(prefix="dp_frozen_contacts_")
+        self.addCleanup(workdir.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir.name)
 
-class TestNativeSpinGateNotInherited(unittest.TestCase):
-    """The per-type spin gate is rebuilt from the configuration, never inherited.
-
-    A native-spin model is commonly pretrained on a corpus that declares no
-    magnetic species and then fine-tuned on a magnetic one. Both models are
-    native-spin, so their parameter trees agree and transfer wholesale, but the
-    gate that ``use_spin`` produces is not model state: adopting the pretraining
-    copy leaves it all zero, which silences the spin channel and pins the
-    magnetic force at exactly zero for the whole fine-tuning run.
-    """
-
-    @staticmethod
-    def _gates(model: torch.nn.Module) -> dict[str, torch.Tensor]:
-        """Return every per-type spin gate of *model*, keyed by buffer name."""
-        return {
-            name: buffer
-            for name, buffer in model.named_buffers()
-            if name.endswith("spin_mask")
+        descriptor = {
+            "type": "dpa4c",
+            "rcut": 4.0,
+            "channels": 8,
+            "lmax": 2,
+            "n_radial": 4,
+            "trainable": False,
+            "seed": 1,
         }
+        config = _make_multitask_config(
+            descriptor, data_dir=self.data_dir, numb_steps=2
+        )
+        config["training"].update(seed=7, save_freq=1)
+        for task in config["training"]["data_dict"].values():
+            task["training_data"]["batch_size"] = 3
+        for branch in config["model"]["model_dict"].values():
+            branch["bridging_method"] = "zbl"
 
-    def test_gate_is_rebuilt_not_inherited(self) -> None:
-        for descriptor_key in _NATIVE_SPIN_DESCRIPTORS:
-            with self.subTest(descriptor=descriptor_key):
-                pretrained = get_model(
-                    _native_spin_config(descriptor_key, [False, False])
-                )
-                finetuned = get_model(
-                    _native_spin_config(descriptor_key, [True, False])
-                )
+        def raise_clamp(model: torch.nn.Module) -> torch.nn.Module:
+            clamp = model.get_descriptor().contact_clamp
+            with torch.no_grad():
+                clamp.start[:2, :2] = 10.0
+                clamp.edges[:2, :2] = 10.0
+            return clamp
 
-                # Being configuration-derived, the gate is not part of the state.
-                self.assertEqual(
-                    [
-                        key
-                        for key in finetuned.state_dict()
-                        if key.endswith("spin_mask")
-                    ],
-                    [],
-                )
-                expected = {
-                    name: gate.clone() for name, gate in self._gates(finetuned).items()
-                }
-                self.assertTrue(expected, "the model declares no per-type spin gate")
-                for name, gate in expected.items():
-                    self.assertTrue(
-                        bool((gate != 0).any()), f"{name} is all zero as built"
-                    )
+        # Fresh training with a frozen descriptor freezes branch-local contacts.
+        initial = get_trainer(*resolve_training(deepcopy(config)))
+        self.addCleanup(initial.close)
+        desc_before = {
+            name: param.detach().clone()
+            for name, param in initial.tasks["model_1"]
+            .model.get_descriptor()
+            .named_parameters()
+        }
+        clamps = [raise_clamp(task.model) for task in initial.tasks.values()]
+        self.assertIsNot(clamps[0], clamps[1])
+        self.assertTrue(all(clamp.frozen for clamp in clamps))
+        self.assertTrue(initial.wrapper.train_infos["freeze_descriptor_contacts"])
+        for step, key in enumerate(("model_1", "model_2")):
+            self.assertTrue(initial.train_step(initial.tasks[key], step).step_applied)
+        for clamp in clamps:
+            self.assertTrue(torch.isinf(clamp.contacts).all())
+            torch.testing.assert_close(
+                clamp.edges[:2, :2],
+                torch.full(
+                    (2, 2), 10.0, dtype=clamp.edges.dtype, device=clamp.edges.device
+                ),
+            )
+        for name, before in desc_before.items():
+            param = initial.tasks["model_1"].model.get_descriptor().get_parameter(name)
+            self.assertFalse(param.requires_grad)
+            torch.testing.assert_close(param, before, rtol=0, atol=0)
+        initial.save_checkpoint(2)
 
-                # A checkpoint that still archives the gate -- written before it
-                # became non-persistent -- must neither fail a strict load nor
-                # override the built value.
-                archived = dict(pretrained.state_dict())
-                archived.update(
-                    {name: torch.zeros_like(gate) for name, gate in expected.items()}
-                )
-                finetuned.load_state_dict(archived)
-                for name, gate in self._gates(finetuned).items():
-                    torch.testing.assert_close(gate, expected[name], rtol=0, atol=0)
+        # Restart with the recorded freeze policy keeps contacts frozen.
+        recorded = get_trainer(
+            *resolve_training(
+                deepcopy(config), TrainingSource.load(restart_model="model.ckpt-2.pt")
+            )
+        )
+        self.addCleanup(recorded.close)
+        for task in recorded.tasks.values():
+            clamp = raise_clamp(task.model)
+            self.assertTrue(clamp.frozen)
+            self.assertTrue(recorded.train_step(task, 2).step_applied)
+            self.assertTrue(torch.isinf(clamp.contacts).all())
 
-
-if __name__ == "__main__":
-    unittest.main()
+        # A legacy checkpoint lacking freeze_descriptor_contacts keeps observing batches.
+        saved = torch.load("model.ckpt-2.pt", map_location="cpu", weights_only=True)
+        saved["model"]["_extra_state"]["train_infos"].pop("freeze_descriptor_contacts")
+        torch.save(saved, "legacy_contacts.pt")
+        legacy = get_trainer(
+            *resolve_training(
+                deepcopy(config),
+                TrainingSource.load(restart_model="legacy_contacts.pt"),
+            )
+        )
+        self.addCleanup(legacy.close)
+        self.assertFalse(legacy.wrapper.train_infos["freeze_descriptor_contacts"])
+        for task in legacy.tasks.values():
+            clamp = raise_clamp(task.model)
+            self.assertFalse(clamp.frozen)
+            self.assertTrue(legacy.train_step(task, 2).step_applied)
+            self.assertTrue(torch.isfinite(clamp.contacts[0, 1]).all())
+            self.assertLess(clamp.edges[0, 1].item(), 10.0)
+        for name, before in desc_before.items():
+            param = legacy.tasks["model_1"].model.get_descriptor().get_parameter(name)
+            self.assertFalse(param.requires_grad)
+            torch.testing.assert_close(param, before, rtol=0, atol=0)

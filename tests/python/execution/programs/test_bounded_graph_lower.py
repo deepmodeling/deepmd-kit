@@ -26,6 +26,9 @@ from deepmd.execution.geometry.batch import (
     BatchGraph,
     build_batch_graph,
 )
+from deepmd.execution.graph import (
+    forward_graph,
+)
 from deepmd.execution.programs.executor import (
     ModelExecutor,
 )
@@ -44,11 +47,9 @@ from ....cases.seed import (
 )
 from .bounded_graph import (
     _assert_bounded_physics,
+    _assert_compressed_physics,
     _energy_model,
     _weighted_virial,
-)
-from .compile_utils import (
-    REQUIRES_SUPPORTED_COMPILE,
 )
 
 _COMPRESSIBLE_SE = [
@@ -75,8 +76,8 @@ def _se_system(
     # A mixed cap of two leaves the other species absent even after exclusions.
     # Site 3 loses its first neighbor but retains the second in its original
     # slot for SE-T-Tebd.
-    # Site 0 is isolated in one frame and padding in the other. Its type
-    # determines the embedding of vacant slots in SE-T-Tebd.
+    # Site 0 is isolated in the first frame and padding in the second, while
+    # vacant slots in SE-T-Tebd use the dedicated padding embedding.
     coord = torch.tensor(
         [[5, 0, 0], [0, 0, 0], [0.9, 0.1, 0.2], [0, 1.2, 0.3], [-1.3, 1.2, 0.3]],
         dtype=torch.float64,
@@ -124,7 +125,6 @@ def _reversed_center_blocks(
     return batch._replace(graph=attach_edge_csr(shuffled, atype.numel()))
 
 
-@REQUIRES_SUPPORTED_COMPILE
 def test_se_r_compiled_force_training() -> None:
     """Reuse one trace for force and atomic virial losses at different edge counts."""
     model, coord, atype = _se_system(DescrptSeR, {}, [1, 1], [[0, 0]], [[1, 1]])
@@ -155,9 +155,11 @@ def test_se_r_compiled_force_training() -> None:
         # Each training step uses one backward pass on the same compiled graph.
         for field in ("force", "atom_virial"):
             expected = model(positions, atype, request=request, do_atomic_virial=True)
-            actual = executor(
+            actual = forward_graph(
+                model,
                 positions,
                 atype,
+                executor=executor,
                 request=request,
                 do_atomic_virial=True,
                 prepared_batch=batch,
@@ -197,8 +199,7 @@ def test_se_compressed_graph_energy(
     model, coord, atype = _se_system(descriptor_cls, options, [2, 2], [], [])
     model.min_nbor_dist = 0.5
     model.enable_compression(2, 0.02, 0.2)
-    assert model.atomic_model.descriptor.compress
-    _assert_bounded_physics(model, coord, atype)
+    _assert_compressed_physics(model, coord, atype)
 
 
 @pytest.mark.parametrize(
@@ -372,6 +373,6 @@ def test_dpa3_exponential_cutoff_force() -> None:
     result = model(coord, atype)
     torch.testing.assert_close(result["force"], torch.zeros_like(coord))
     result["force"].square().sum().backward()
-    assert all(
-        torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None
-    )
+    gradients = [p.grad for p in model.parameters() if p.grad is not None]
+    assert gradients
+    assert all(torch.isfinite(gradient).all() for gradient in gradients)

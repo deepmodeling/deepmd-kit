@@ -47,11 +47,16 @@ times the atoms per frame for a uniform system. The default starts at
 1024 atoms. Automatic sizing can grow successful batches on GPUs. A
 positive value disables growth. Recoverable GPU memory errors can still
 reduce a batch to one frame. This also applies to full validation.
+
+For density predictions, each grid point in the current block counts as
+one additional atom per frame. If one frame exceeds device memory,
+reduce `grid_batch_size`.
 :::
 
 :::{envvar} DP_TEST_CHUNK_ATOMS
 
-Set the host-side budget per `dp test` chunk. The default is `1000000`.
+Set the host-side chunk budget for `dp test` and full validation.
+The default is `1000000`.
 A frame counts by its largest extent in atoms, grid points or Cartesian
 Hessian entries. For a system of `N` atoms the full Hessian contributes
 `(3N)²` entries.
@@ -113,9 +118,11 @@ of these settings.
 
 :::{envvar} DP_CUDA_TRAIN
 
-Set `1` to enable individual CUDA training operators. Level `2` also
-allows whole-model execution where the required outputs and derivatives
-are supported. The default `0` disables these optional kernels.
+The default `0` disables optional CUDA training kernels. Level `1` enables
+individual operators. Level `2` also allows whole-model execution when
+the descriptor provides a training engine that supports the requested
+outputs and derivatives. For built-in models, levels `1` and `2` enable
+the same operators.
 :::
 
 :::{envvar} DP_TRITON_TRAIN
@@ -141,16 +148,20 @@ application before changing a production run.
 
 :::{envvar} DP_COMPILE_INFER
 
-Set `1` to use compiled evaluation during compiled training. This
-corresponds to `validating.compiled_infer` and requires
-`training.enable_compile`.
+Set `1` before opening a `.pt` checkpoint to allow compiled predictions.
+During training this setting overrides `validating.compiled_infer`
+and takes effect only when `training.enable_compile` is enabled.
 :::
 
 :::{envvar} DP_TF32_INFER
 
-Control PyTorch float32 matrix multiplication precision. Values `0`,
-`1` and `2` select `highest`, `high` and `medium`. Setting
-`validating.tf32_infer` to true selects level `1`.
+Set the precision of float32 matrix multiplications controlled by
+PyTorch. Values `0`, `1` and `2` select `highest`, `high` and `medium`.
+Setting `validating.tf32_infer` to true selects level `1`. Choose the
+level before opening a `.pt` checkpoint or a `.pte` program. For a
+compiled `.pt2` package, choose the level before freezing. Loading the
+package preserves that choice. PyTorch applies this setting process-wide,
+so run different policies in separate processes.
 :::
 
 :::{envvar} DP_AMP_INFER
@@ -161,15 +172,20 @@ evaluation operations. This corresponds to `validating.amp_infer`.
 
 Select inference kernels before opening the checkpoint or
 [freezing a model](freeze/freeze.md). A compiled artifact retains the
-choices made during export. Export defaults depend on the model, format
-and target device.
+choices made during export.
 
 :::{envvar} DP_CUDA_INFER
 
-For GPU inference, `0` disables optional CUDA kernels, `1` enables
-individual operators and `2` allows additional fused operations,
-including whole-model energy, force and virial evaluation for eligible
-models. Eager inference defaults to `0`.
+For eager GPU inference, `0` (default) disables optional CUDA kernels,
+`1` enables individual operators and `2` allows additional fused
+operations, including whole-model energy, force and virial evaluation
+for eligible models.
+
+On NVIDIA GPUs, full-neighborhood exports use level `2` even if you set
+a lower value. The exception is a DPA4 or DPA4.5 `.pt2` export, which
+honors explicit settings and defaults both `DP_CUDA_INFER` and
+{envvar}`DP_TRITON_INFER` to `2`. A combination containing DPA4C follows
+the DPA4C rule. Bounded-neighborhood `.pt2` exports default to level `1`.
 :::
 
 :::{envvar} DP_TRITON_INFER
@@ -208,7 +224,7 @@ on Linux). The SDK searches them before the directory containing
 :::{envvar} DP_PLUGIN_PATH
 
 List the full filenames of additional operator libraries. To load the
-LAMMPS pair styles, use [LAMMPS plugin discovery](install/install-lammps.md#install-lammps-plugin-mode).
+LAMMPS pair styles, use [LAMMPS plugin discovery](install/install-lammps.md#load-the-pair-styles).
 :::
 
 ## Diagnose execution
@@ -216,8 +232,9 @@ LAMMPS pair styles, use [LAMMPS plugin discovery](install/install-lammps.md#inst
 :::{envvar} TORCH_CPP_LOG_LEVEL
 
 Select the minimum severity of PyTorch C++ messages. Choose `INFO`,
-`WARNING`, `ERROR` or `FATAL`. The Python runtime defaults to `ERROR`
-when it initializes PyTorch. Set this before importing PyTorch to
+`WARNING`, `ERROR` or `FATAL`. The PyTorch execution layer defaults to
+`ERROR` when imported. Importing `deepmd` or running a NumPy prediction
+alone leaves this setting unchanged. Set this before importing PyTorch to
 include lower-severity messages. Python warnings and exceptions are
 independent.
 :::

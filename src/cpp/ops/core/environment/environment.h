@@ -13,8 +13,13 @@ template <int Components, typename T>
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__
 #endif
-    inline void evaluate_neighbor(
-        T* value, T* deriv, const T* d, T r2, T inv_r, float rmin, float rmax) {
+    inline void evaluate_neighbor(T* value,
+                                  T* deriv,
+                                  const T* d,
+                                  T r2,
+                                  T inv_r,
+                                  detail::type_identity_t<T> rmin,
+                                  detail::type_identity_t<T> rmax) {
   const T r = r2 * inv_r;
   const T inv_r2 = inv_r * inv_r;
   const T inv_r4 = inv_r2 * inv_r2;

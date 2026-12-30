@@ -22,7 +22,7 @@ fi
 
 cmake -S "$source_dir/cmake" -B "$build" -C "$source_dir/cmake/presets/all_off.cmake" \
 	-DPKG_PLUGIN=ON -DPKG_SPIN=ON -DPKG_MOLECULE=ON \
-	-DLAMMPS_EXCEPTIONS=ON -DBUILD_SHARED_LIBS=ON -DLAMMPS_INSTALL_RPATH=ON \
+	-DBUILD_SHARED_LIBS=ON -DLAMMPS_INSTALL_RPATH=ON \
 	-DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib "$@"
 cmake --build "$build"
 cmake --install "$build"

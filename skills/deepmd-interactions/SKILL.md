@@ -7,7 +7,8 @@ description: Train and check LES or SOG long-range potentials, native and virtua
 
 Start with the quantity you have. Each guide includes a two-step run
 using the installed package and a check on a reloaded checkpoint. Start
-each run in a fresh directory so the logs and checkpoints stay separate.
+each guide in a fresh directory. Run its commands in order unless a
+step calls for a separate copy.
 
 | Goal                                                                         | What to supply                                                                            | Guide                                                         |
 | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------- |

@@ -5,6 +5,8 @@ set(cmake_files_install_dir "lib/cmake/${PROJECT_NAME}")
 set(version_name "${PROJECT_NAME}ConfigVersion.cmake")
 set(version_file "${generated_dir}/${version_name}")
 set(config_file "${generated_dir}/${PROJECT_NAME}Config.cmake")
+set(licenses "${PROJECT_SOURCE_DIR}/LICENSE"
+             "${DEEPMD_CPP_SOURCE_DIR}/third_party/json.LICENSE")
 configure_package_config_file(cmake/Config.cmake.in "${config_file}"
                               INSTALL_DESTINATION "${cmake_files_install_dir}")
 
@@ -59,20 +61,15 @@ if(DEEPMD_INSTALL_SDK)
       DESTINATION "${cmake_files_install_dir}"
       ${DEEPMD_SDK_COMPONENT})
     install(
+      FILES ${licenses}
+      DESTINATION share/licenses/DeePMD
+      ${DEEPMD_SDK_COMPONENT})
+    install(
       DIRECTORY "${DEEPMD_PUBLIC_HEADERS_DIR}"
       DESTINATION include
       ${DEEPMD_SDK_COMPONENT} FILES_MATCHING
       PATTERN "*.h"
-      PATTERN "*.hpp"
-      PATTERN "cuda_execution_stream.h" EXCLUDE
-      PATTERN "graph_replay.h" EXCLUDE)
-    if(ENABLE_PYTORCH)
-      install(
-        FILES "${DEEPMD_PUBLIC_HEADERS_DIR}/cuda_execution_stream.h"
-              "${DEEPMD_PUBLIC_HEADERS_DIR}/graph_replay.h"
-        DESTINATION include/deepmd
-        ${DEEPMD_SDK_COMPONENT})
-    endif()
+      PATTERN "*.hpp")
     set(DEEPMD_RUNTIME_PREFIX "@CMAKE_INSTALL_PREFIX@")
     deepmd_install_config(
       "${DEEPMD_PUBLIC_HEADERS_DIR}/version.h.in" "${generated_dir}/version.h"
@@ -144,6 +141,10 @@ if(PACKAGE_C)
   install(
     FILES ${DEEPMD_C_HEADERS}
     DESTINATION "${package_root}/include/deepmd"
+    COMPONENT package_c)
+  install(
+    FILES ${licenses}
+    DESTINATION "${package_root}/share/licenses/DeePMD"
     COMPONENT package_c)
   install(
     TARGETS ${runtime_targets} RUNTIME_DEPENDENCY_SET package_deps

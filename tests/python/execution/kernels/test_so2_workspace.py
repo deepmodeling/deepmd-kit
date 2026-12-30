@@ -8,31 +8,57 @@ from unittest.mock import (
 import pytest
 import torch
 
-from deepmd.execution.kernels.dpa4.gpu.nv.triton import so2_value_path as vp
+from deepmd.execution.kernels.dispatch import (
+    backend_device_type,
+)
+from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+    TRITON_AVAILABLE,
+    so2_stack,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
+)
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not vp.SO2_VALUE_PATH_TRITON_AVAILABLE,
+requires_triton = pytest.mark.skipif(
+    not is_nvidia(backend_device_type()) or not TRITON_AVAILABLE,
     reason="CUDA and the SO2 Triton value path are required",
 )
+
+
+def _operands(
+    edges: int,
+    gates: int,
+    lmax: int,
+    focus: int,
+    width: int,
+    generator: torch.Generator,
+) -> tuple:
+    """Make well-conditioned operands with nonzero residual and matrix terms."""
+    draw = {"device": generator.device, "generator": generator}
+    row = (3 * lmax + 1) * width
+    m0, m1 = (lmax + 1) * width, 2 * lmax * width
+    initial = torch.randn(focus, edges, row, **draw) * 0.1
+    alpha = torch.rand(edges, focus, **draw) + 0.2
+    weight0 = torch.randn(gates + 1, focus, m0, m0, **draw) * 0.02
+    weight1 = torch.randn(gates + 1, focus, m1, m1, **draw) * 0.02
+    gate = torch.randn(gates, focus, width, lmax * width, **draw) * 0.02
+    return initial, alpha, weight0, weight1, gate
 
 
 def _inputs(
     edges: int, gates: int, lmax: int, focus: int, width: int, apply_alpha: bool
 ) -> tuple:
-    """Make well-conditioned operands with nonzero residual and matrix terms."""
-    torch.manual_seed(42)
-    row = (3 * lmax + 1) * width
-    m0, m1 = (lmax + 1) * width, 2 * lmax * width
-    initial = torch.randn(focus, edges, row, device="cuda") * 0.1
-    alpha = torch.rand(edges, focus, device="cuda") + 0.2
-    weight0 = torch.randn(gates + 1, focus, m0, m0, device="cuda") * 0.02
-    weight1 = torch.randn(gates + 1, focus, m1, m1, device="cuda") * 0.02
-    gate = torch.randn(gates, focus, width, lmax * width, device="cuda") * 0.02
-    output, saved, final = vp._mixing_stack_impl(
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    initial, alpha, weight0, weight1, gate = _operands(
+        edges, gates, lmax, focus, width, generator
+    )
+    output, saved, final = so2_stack._mixing_stack_impl(
         initial, alpha, weight0, weight1, gate, lmax, width, apply_alpha
     )
-    return (
-        torch.randn_like(output),
+    return initial, (
+        torch.randn(
+            output.shape, device=output.device, dtype=output.dtype, generator=generator
+        ),
         output,
         saved,
         final,
@@ -56,17 +82,18 @@ def _inputs(
         pytest.param(6, 3, 128, 129, 1, True, id="bmm-multiple-focuses"),
     ],
 )
+@requires_triton
 def test_backward_matches_reference_without_mutation(
     lmax: int, focus: int, width: int, edges: int, gates: int, apply_alpha: bool
 ) -> None:
     """Cover empty edges, partial tiles, wide channels and residual recurrences."""
-    inputs = _inputs(edges, gates, lmax, focus, width, apply_alpha)
+    _, inputs = _inputs(edges, gates, lmax, focus, width, apply_alpha)
     snapshots = [value.clone() for value in inputs]
-    actual = vp._mixing_stack_bwd_impl(*inputs, lmax, width, apply_alpha)
+    actual = so2_stack._mixing_stack_bwd_impl(*inputs, lmax, width, apply_alpha)
     assert actual[0].shape == (focus, edges, (3 * lmax + 1) * width)
     assert actual[1].shape == (edges, focus)
     if edges:
-        expected = vp._mixing_stack_backward_reference(
+        expected = so2_stack._mixing_stack_backward_reference(
             *inputs, None, None, lmax, width, apply_alpha
         )
         torch.testing.assert_close(actual[0], expected[0], atol=5e-5, rtol=1e-4)
@@ -79,12 +106,13 @@ def test_backward_matches_reference_without_mutation(
 @pytest.mark.parametrize(
     "with_weights,keep", [(False, False), (True, False), (False, True)]
 )
+@requires_triton
 def test_reuse_only_without_weights_or_saved_state(
     with_weights: bool, keep: bool
 ) -> None:
     """Check allocation identity at real GEMM launches, including training paths."""
-    inputs = _inputs(37, 2, 3, 2, 32, True)
-    original_wrap = vp.wrap_triton
+    initial, inputs = _inputs(37, 2, 3, 2, 32, True)
+    original_wrap = so2_stack.wrap_triton
     aliases = []
 
     class LaunchProbe:
@@ -108,10 +136,14 @@ def test_reuse_only_without_weights_or_saved_state(
 
     def observed_wrap(kernel):
         wrapped = original_wrap(kernel)
-        return LaunchProbe(wrapped) if kernel is vp._stack_gemm_bwd_kernel else wrapped
+        return (
+            LaunchProbe(wrapped)
+            if kernel is so2_stack._stack_gemm_bwd_kernel
+            else wrapped
+        )
 
-    with patch.object(vp, "wrap_triton", observed_wrap):
-        actual = vp._stack_backward_traversal(
+    with patch.object(so2_stack, "wrap_triton", observed_wrap):
+        actual = so2_stack._stack_backward_traversal(
             *inputs,
             None,
             None,
@@ -120,6 +152,7 @@ def test_reuse_only_without_weights_or_saved_state(
             True,
             with_weights=with_weights,
             keep=keep,
+            u0=initial,
         )
     assert len(aliases) == 3
     assert aliases[0] == (False, False)
@@ -132,18 +165,28 @@ def test_reuse_only_without_weights_or_saved_state(
     ("dtype", "apply_alpha"),
     [(torch.float32, True), (torch.float16, False), (torch.bfloat16, True)],
 )
+@requires_triton
 def test_reuse_matches_separate_workspace(
     dtype: torch.dtype, apply_alpha: bool
 ) -> None:
     """Reuse must not change arithmetic in any supported working precision."""
-    inputs = tuple(value.to(dtype) for value in _inputs(129, 3, 3, 2, 32, apply_alpha))
+    initial, values = _inputs(129, 3, 3, 2, 32, apply_alpha)
+    inputs = tuple(value.to(dtype) for value in values)
     snapshots = [value.clone() for value in inputs]
-    actual = vp._stack_backward_traversal(
+    actual = so2_stack._stack_backward_traversal(
         *inputs, None, None, 3, 32, apply_alpha, with_weights=False, keep=False
     )
     # Keeping per-layer state uses distinct buffers and identical GEMM arithmetic.
-    expected = vp._stack_backward_traversal(
-        *inputs, None, None, 3, 32, apply_alpha, with_weights=False, keep=True
+    expected = so2_stack._stack_backward_traversal(
+        *inputs,
+        None,
+        None,
+        3,
+        32,
+        apply_alpha,
+        with_weights=False,
+        keep=True,
+        u0=initial.to(dtype),
     )
     count = 2 if apply_alpha else 1
     for result, reference in zip(actual[:count], expected[:count], strict=True):
@@ -154,92 +197,76 @@ def test_reuse_matches_separate_workspace(
 
 def _differentiable_inputs(trainable_weights: tuple[bool, bool, bool]) -> list:
     """Small direct-stack operands shared by dispatch and frozen-force checks."""
-    torch.manual_seed(19)
-    lmax, width = 2, 32
-    edges, focus, gates = 7, 2, 2
-    row, m0, m1 = (3 * lmax + 1) * width, (lmax + 1) * width, 2 * lmax * width
-    values = (
-        torch.randn(focus, edges, row, device="cuda") * 0.1,
-        torch.rand(edges, focus, device="cuda") + 0.2,
-        torch.randn(gates + 1, focus, m0, m0, device="cuda") * 0.02,
-        torch.randn(gates + 1, focus, m1, m1, device="cuda") * 0.02,
-        torch.randn(gates, focus, width, lmax * width, device="cuda") * 0.02,
-    )
+    generator = torch.Generator(device="cuda").manual_seed(19)
+    values = _operands(7, 2, 2, 2, 32, generator)
     requires = (True, True, *trainable_weights)
     return [
-        value.clone().requires_grad_(enabled)
+        value.requires_grad_(enabled)
         for value, enabled in zip(values, requires, strict=True)
     ]
 
 
 @pytest.mark.parametrize(
-    ("trainable_weights", "create_graph"),
+    ("output_index", "trainable_weights"),
     [
-        pytest.param((True, True, True), False, id="trainable"),
-        pytest.param((True, False, False), False, id="partially-frozen"),
-        pytest.param((False, False, False), False, id="inference"),
-        pytest.param((False, False, False), True, id="force-loss"),
+        pytest.param(0, (True, True, True), id="trainable"),
+        pytest.param(0, (True, False, False), id="partially-frozen"),
+        pytest.param(0, (False, False, False), id="inference"),
+        pytest.param(1, (False, False, False), id="pre-activation"),
+        pytest.param(2, (False, False, False), id="final-activation"),
     ],
 )
+@requires_triton
 def test_backward_dispatch_protects_training(
-    trainable_weights: tuple[bool, bool, bool], create_graph: bool
+    output_index: int, trainable_weights: tuple[bool, bool, bool]
 ) -> None:
-    """Check real autograd routing without executing a training traversal.
-
-    Mocked gradient operators test selection only, not numerical correctness.
-    Existing model training tests cover ordinary trainable weights; the frozen
-    direct-stack numerical gap is covered by the single force-loss check below.
-    """
+    """Check actual dispatch and gradients, including broadcast auxiliary seeds."""
     operands = _differentiable_inputs(trainable_weights)
-    output = vp._mixing_stack_op(*operands, 2, 32, True)[0]
-    gradients = tuple(torch.zeros_like(value) for value in operands)
+    output = so2_stack._mixing_stack_op(*operands, 2, 32, True)[output_index]
+    reference = so2_stack._mixing_stack_reference(*operands, 2, 32, True)[output_index]
+    # The saved activations precede the attention weighting.
+    leaves = [operands[0]] if output_index else [v for v in operands if v.requires_grad]
     with (
         patch.object(
-            vp, "_mixing_stack_train_bwd_op", return_value=gradients
+            so2_stack,
+            "_mixing_stack_train_bwd_op",
+            wraps=so2_stack._mixing_stack_train_bwd_op,
         ) as training,
         patch.object(
-            vp, "_mixing_stack_bwd_op", return_value=gradients[:2]
+            so2_stack, "_mixing_stack_bwd_op", wraps=so2_stack._mixing_stack_bwd_op
         ) as inference,
     ):
-        torch.autograd.grad(
-            output.sum(),
-            [v for v in operands if v.requires_grad],
-            create_graph=create_graph,
-        )
-    protected = any(trainable_weights) or create_graph
-    assert training.call_count == int(protected)
-    assert inference.call_count == int(not protected)
+        actual = torch.autograd.grad(output.sum(), leaves)
+    expect_training = bool(output_index or any(trainable_weights))
+    assert training.call_count == int(expect_training)
+    assert inference.call_count == int(not expect_training)
+    expected = torch.autograd.grad(reference.sum(), leaves)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
 
 
-@pytest.mark.parametrize(
-    "saved_output", [1, 2], ids=["pre-activation", "final-activation"]
-)
-def test_saved_output_cotangent_selects_training(saved_output: int) -> None:
-    """Frozen operands still require protected handling of saved-output cotangents."""
-    operands = _differentiable_inputs((False, False, False))
-    output = vp._mixing_stack_op(*operands, 2, 32, True)[saved_output]
-    gradients = tuple(torch.zeros_like(value) for value in operands)
-    with (
-        patch.object(
-            vp, "_mixing_stack_train_bwd_op", return_value=gradients
-        ) as training,
-        patch.object(
-            vp, "_mixing_stack_bwd_op", return_value=gradients[:2]
-        ) as inference,
-    ):
-        torch.autograd.grad(output.sum(), operands[0])
-    training.assert_called_once()
-    inference.assert_not_called()
-    args = training.call_args.args
-    assert args[10 if saved_output == 1 else 11] is not None
+def test_fp16x3_fallback_gradients() -> None:
+    """On CPU the fp16x3 binding differentiates both features and competition weights."""
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_stack_fp16x3 import (
+        mixing_stack_fp16x3,
+    )
+
+    generator = torch.Generator().manual_seed(19)
+    values = _operands(7, 2, 2, 2, 32, generator)
+    operands = tuple(value.double() for value in values)
+    features, alpha = operands[:2]
+    features.requires_grad_()
+    alpha.requires_grad_()
+    expected = so2_stack._mixing_stack_reference(*operands, 2, 32, True)[0]
+    actual = mixing_stack_fp16x3(*operands, 2, 32, True)[0]
+    seed = torch.randn(expected.shape, dtype=expected.dtype, generator=generator)
+    gradients = torch.autograd.grad(actual, (features, alpha), seed)
+    reference = torch.autograd.grad(expected, (features, alpha), seed)
+    torch.testing.assert_close(gradients, reference, atol=1e-12, rtol=1e-12)
 
 
+@requires_triton
 def test_frozen_force_loss_second_derivative() -> None:
-    """Retain the unique frozen-weight direct-stack force-loss numerical path.
-
-    One small case checks first and second derivatives without repeating
-    optimizer updates or crossing all freezing modes with both gate widths.
-    """
+    """Compare gradients of a combined energy and force loss with frozen weights."""
     actual_inputs = _differentiable_inputs((False, False, False))
     reference_inputs = [
         value.detach().clone().requires_grad_(value.requires_grad)
@@ -247,8 +274,8 @@ def test_frozen_force_loss_second_derivative() -> None:
     ]
     results = []
     for operation, operands in (
-        (vp._mixing_stack_op, actual_inputs),
-        (vp._mixing_stack_reference, reference_inputs),
+        (so2_stack._mixing_stack_op, actual_inputs),
+        (so2_stack._mixing_stack_reference, reference_inputs),
     ):
         output = operation(*operands, 2, 32, True)[0]
         energy = output.square().sum() / 7

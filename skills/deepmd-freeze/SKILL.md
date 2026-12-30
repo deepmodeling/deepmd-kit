@@ -15,19 +15,16 @@ target machine and output suffix before freezing.
 | `.pt2` | Compiled package for Python, LAMMPS or the native SDK | C++ compiler at export and compatible libraries and hardware at runtime |
 | `.pte` | Exported PyTorch program for Python                   | PyTorch and the required DeePMD-kit operators                           |
 
-For a compressed DPA4C model on a specific NVIDIA GPU, go directly to
-the GPU instructions. For descriptor support and table settings, read
-the compression guide.
-
-```sh
-dp skills read deepmd-freeze references/gpu.md
-dp skills read deepmd-freeze references/compression.md
-```
+For compressed DPA4C on a specific NVIDIA GPU, go directly to
+`dp skills read deepmd-freeze references/gpu.md`. To check descriptor
+support or table settings, read
+`dp skills read deepmd-freeze references/compression.md`.
 
 ## Check the water example on CPU
 
-Follow `dp skills read deepmd-train` through the restart. In `water/`,
-use the checkpoint from step 2. Inspect the type order and precision.
+In `water/`, use `datasets/water/tiny/` and the DPA4C Nano checkpoint
+`model.ckpt-2.pt`. If either is missing, follow the first training run
+in `dp skills read deepmd-train`. Inspect the type order and precision.
 
 ```sh
 export DEVICE=cpu
@@ -35,30 +32,23 @@ dp show model.ckpt-2.pt type-map descriptor fitting-net --json
 ```
 
 Expect O then H and `float32` for the DPA4C descriptor and energy
-network. If you already have the matching CPU `model.pt2`, reuse it.
-Otherwise run the following command. Compilation can take several minutes.
+network. Reuse an export only if the checkpoint and target match.
+Otherwise choose a fresh filename. Check that the command succeeded
+before testing the file. A failed export can leave an older file in place.
 
-```sh
-dp freeze -c model.ckpt-2.pt -o model.pt2
-```
+Follow “Export and check the first frame” in `quickstart/README.md`.
 
-Use a fresh output name for each export. The exporter replaces the
-destination atomically after writing the complete file. If compilation
-fails, the previous file can remain. Check the exit status before use.
-
-```sh
-dp show model.pt2 type-map
-dp test -m model.pt2 -s datasets/water/tiny -n 1
-```
-
-Expect one frame, an energy RMSE near 0.29 eV per atom and a force RMSE
-near 0.89 eV/Å. These errors compare predictions to training labels.
-The data have no virial labels. Run the Python block in the bundled
-`quickstart/README.md` under “Export and check the first frame” to compare
-the checkpoint and archive directly. It checks total energy, all forces
-and all nine virial components. Stop if any component fails.
+1. Skip `dp freeze` if you have the matching CPU `model.pt2`. Compare the
+   one-frame `dp test` errors with the table under “Check the checkpoint”.
+   These are errors against training labels. Water has no virial labels.
+1. Run both Python blocks in one session. They compare the checkpoint
+   and the reloaded archive on the same frame, including total energy,
+   every force and all nine virial components. Stop if a check fails.
 
 ## Adapt the export
+
+For a single-task checkpoint, run `dp freeze -c model.pt -o model.pt2`
+with your filenames and the intended `DEVICE`.
 
 - Pass a numbered checkpoint for a specific step. With a directory,
   `-c` reads its `model.ckpt.pt`. For multiple tasks inspect
@@ -75,9 +65,9 @@ and all nine virial components. Stop if any component fails.
   `graph` keeps the neighborhood and requests the standard layout.
   The `nlist` option imposes neighbor limits where supported and can
   change predictions. DPA4, DPA4.5 and DPA4C require full neighborhoods.
-- For MPI, keep the default communication settings. Use `--single-rank`
-  only when a separate communication program can be omitted. Repeat
-  the comparison with the intended rank count before dynamics.
+- Keep the defaults for multi-rank MPI. Use `--single-rank` only for a
+  package that will run on one rank. Verify the export at the intended
+  rank count before dynamics.
 
 Check representative frames with the same cell, species order and physical
 conditions, including any per-frame charge and spin. Compare per-atom

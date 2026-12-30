@@ -11,7 +11,6 @@ import unittest
 import numpy as np
 
 from deepmd.dpmodel.descriptor.unimol import (
-    UNIMOL_ELEMENTS,
     DescrptUniMol,
     unimol_vocabulary,
 )
@@ -23,8 +22,12 @@ from deepmd.dpmodel.nn.unimol import (
     GaussianLayer,
     MaskLMHead,
     NonLinearHead,
+    SelfMultiheadAttention,
     TransformerEncoderWithPair,
     coord_update,
+)
+from deepmd.execution.bindings.unimol import (
+    apply_unimol_backbone,
 )
 from deepmd.train.loss.unimol import (
     UniMolLoss,
@@ -34,39 +37,31 @@ from deepmd.train.loss.unimol_transform import (
     mask_points,
 )
 
-from ...cases.paths import (
-    REFERENCE,
+from ...cases.models.unimol import (
+    LOSS_TERMS,
+    SMALL,
+    TYPE_MAP,
+    atom_counts,
+    corruption_sample,
+    load_heads,
+    load_reference,
+    molecular_inputs,
+    reference_weights,
+    set_layer_norm,
+    set_linear,
 )
-
-GOLDEN = REFERENCE / "unimol_v1_golden.npz"
-SEED, EPOCH, INDICES = 1, 1, [0, 1]
-SMALL = {"layers": 2, "dim": 32, "ffn": 64, "heads": 4, "k": 128, "vocab": 31}
-
-
-def _set_linear(layer, weights, prefix, weight_key=None, bias_key=None):
-    layer.w = np.ascontiguousarray(weights[weight_key or prefix + ".weight"].T)
-    key = bias_key or prefix + ".bias"
-    if key in weights and layer.b is not None:
-        layer.b = weights[key].copy()
-
-
-def _set_layer_norm(layer, weights, prefix):
-    layer.w = weights[prefix + ".weight"].copy()
-    layer.b = weights[prefix + ".bias"].copy()
 
 
 class UniMolGoldenMixin:
+    groups: tuple[str, ...]
+
     @classmethod
     def setUpClass(cls) -> None:
-        cls.golden = np.load(GOLDEN)
-        cls.weights = {
-            k[len("small_weights/") :]: v
-            for k, v in cls.golden.items()
-            if k.startswith("small_weights/")
-        }
-        cls.n_real = (cls.golden["input/src_tokens"] != 0).sum(axis=1) - 2
+        cls.golden = load_reference(*cls.groups)
+        cls.weights = reference_weights(cls.golden)
+        cls.n_real = atom_counts(cls.golden)
 
-    def build_encoder(self):
+    def build_encoder(self) -> TransformerEncoderWithPair:
         enc = TransformerEncoderWithPair(
             encoder_layers=SMALL["layers"],
             embed_dim=SMALL["dim"],
@@ -75,22 +70,22 @@ class UniMolGoldenMixin:
             activation_function="gelu_erf",
         )
         w = self.weights
-        _set_layer_norm(enc.emb_layer_norm, w, "encoder.emb_layer_norm")
-        _set_layer_norm(enc.final_layer_norm, w, "encoder.final_layer_norm")
-        _set_layer_norm(enc.final_head_layer_norm, w, "encoder.final_head_layer_norm")
+        set_layer_norm(enc.emb_layer_norm, w, "encoder.emb_layer_norm")
+        set_layer_norm(enc.final_layer_norm, w, "encoder.final_layer_norm")
+        set_layer_norm(enc.final_head_layer_norm, w, "encoder.final_head_layer_norm")
         for i, layer in enumerate(enc.layers):
             p = f"encoder.layers.{i}."
-            _set_linear(layer.self_attn.in_proj, w, p + "self_attn.in_proj")
-            _set_linear(layer.self_attn.out_proj, w, p + "self_attn.out_proj")
-            _set_layer_norm(layer.self_attn_layer_norm, w, p + "self_attn_layer_norm")
-            _set_linear(layer.fc1, w, p + "fc1")
-            _set_linear(layer.fc2, w, p + "fc2")
-            _set_layer_norm(layer.final_layer_norm, w, p + "final_layer_norm")
+            set_linear(layer.self_attn.in_proj, w, p + "self_attn.in_proj")
+            set_linear(layer.self_attn.out_proj, w, p + "self_attn.out_proj")
+            set_layer_norm(layer.self_attn_layer_norm, w, p + "self_attn_layer_norm")
+            set_linear(layer.fc1, w, p + "fc1")
+            set_linear(layer.fc2, w, p + "fc2")
+            set_layer_norm(layer.final_layer_norm, w, p + "final_layer_norm")
         return enc
 
-    def build_descriptor(self, **overrides):
+    def build_descriptor(self) -> DescrptUniMol:
         kwargs = {
-            "type_map": [*UNIMOL_ELEMENTS, "[MASK]"],
+            "type_map": list(TYPE_MAP),
             "encoder_layers": SMALL["layers"],
             "encoder_embed_dim": SMALL["dim"],
             "encoder_ffn_embed_dim": SMALL["ffn"],
@@ -99,50 +94,30 @@ class UniMolGoldenMixin:
             "activation_function": "gelu_erf",
             "virtual_token_position": "origin",
         }
-        kwargs.update(overrides)
         desc = DescrptUniMol(**kwargs)
-        w = self.weights
-        desc.embed_tokens.w = w["embed_tokens.weight"].copy()
-        for key in ("means", "stds", "mul", "bias"):
-            getattr(desc.gbf, key).w = w[f"gbf.{key}.weight"].copy()
-        _set_linear(desc.gbf_proj.linear1, w, "gbf_proj.linear1")
-        _set_linear(desc.gbf_proj.linear2, w, "gbf_proj.linear2")
-        enc = self.build_encoder()
-        desc.encoder = enc
+        apply_unimol_backbone(desc, self.weights)
         return desc
 
-    def deepmd_inputs(self):
-        """Rebuild the deepmd-side inputs for the molecules in the golden batch."""
-        vocab = unimol_vocabulary()
-        type_map = [*UNIMOL_ELEMENTS, "[MASK]"]
-        type_of = {sym: i for i, sym in enumerate(type_map)}
-        src_tokens = self.golden["input/src_tokens"]
-        src_coord = self.golden["input/src_coord"].astype(np.float64)
-        nf, nloc = len(self.n_real), int(self.n_real.max())
-        coord = np.zeros((nf, nloc, 3))
-        atype = np.full((nf, nloc), -1, dtype=np.int64)
-        nlist = np.full((nf, nloc, nloc - 1), -1, dtype=np.int64)
-        for f in range(nf):
-            n = int(self.n_real[f])
-            coord[f, :n] = src_coord[f, 1 : n + 1]
-            atype[f, :n] = [type_of[vocab[t]] for t in src_tokens[f, 1 : n + 1]]
-            for i in range(n):
-                others = [j for j in range(n) if j != i]
-                nlist[f, i, : len(others)] = others
+    def deepmd_inputs(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        coord, atype = molecular_inputs(self.golden)
+        # Molecular attention only reads the frame and local axes of the list.
+        nlist = np.full((*atype.shape, atype.shape[1] - 1), -1, dtype=np.int64)
         return coord, atype, nlist
 
 
-class TestUniMolTransform(UniMolGoldenMixin, unittest.TestCase):
-    """The data-side corruption must reproduce upstream's random stream."""
+class TestUniMolTransform(unittest.TestCase):
+    """The data-side corruption must reproduce the upstream random stream."""
 
     def test_frame_transform_matches_upstream(self) -> None:
         vocab = {sym: i for i, sym in enumerate(unimol_vocabulary())}
         specials = [vocab[s] for s in ("[PAD]", "[CLS]", "[SEP]", "[UNK]", "[MASK]")]
-        for row, index in enumerate(INDICES):
-            atoms = self.golden[f"raw/{index}/atoms"]
-            conformers = self.golden[f"raw/{index}/conformers"]
+        seed, epoch, indices, golden = corruption_sample()
+        counts = atom_counts(golden)
+        for row, index in enumerate(indices):
+            atoms = golden[f"raw/{index}/atoms"]
+            conformers = golden[f"raw/{index}/conformers"]
             # The reference pool is already filtered and below the size cap.
-            rng = np.random.RandomState(int(hash((SEED, EPOCH, index)) % 1e6))
+            rng = np.random.RandomState(int(hash((seed, epoch, index)) % 1e6))
             clean = center_coordinates(conformers[rng.randint(len(conformers))])
             tokens = np.asarray([vocab[atom] for atom in atoms])
             got = mask_points(
@@ -152,24 +127,24 @@ class TestUniMolTransform(UniMolGoldenMixin, unittest.TestCase):
                 special_indices=specials,
                 pad_idx=vocab["[PAD]"],
                 mask_idx=vocab["[MASK]"],
-                seed=SEED,
-                epoch=EPOCH,
+                seed=seed,
+                epoch=epoch,
                 index=index,
             )
             # Labels refer to real atoms, between the BOS and EOS columns.
-            sites = slice(1, int(self.n_real[row]) + 1)
+            sites = slice(1, int(counts[row]) + 1)
             with self.subTest(molecule=index):
                 np.testing.assert_array_equal(
-                    got["tokens"], self.golden["input/src_tokens"][row, sites]
+                    got["tokens"], golden["input/src_tokens"][row, sites]
                 )
                 np.testing.assert_array_equal(
-                    got["targets"], self.golden["target/tokens_target"][row, sites]
+                    got["targets"], golden["target/tokens_target"][row, sites]
                 )
                 np.testing.assert_array_equal(
-                    got["coordinates"], self.golden["input/src_coord"][row, sites]
+                    got["coordinates"], golden["input/src_coord"][row, sites]
                 )
                 np.testing.assert_array_equal(
-                    clean, self.golden["target/coord_target"][row, sites]
+                    clean, golden["target/coord_target"][row, sites]
                 )
 
     def test_absent_atoms_do_not_change_a_sampled_visit(self) -> None:
@@ -193,43 +168,62 @@ class TestUniMolTransform(UniMolGoldenMixin, unittest.TestCase):
                 compact[key], np.delete(padded[key], 2, axis=0)
             )
 
-    def test_masking_statistics(self) -> None:
-        """About 15% of atoms are selected, and only replaced ones move."""
+    def test_mask_count_and_replacements(self) -> None:
+        """Each corruption policy predicts exactly six of forty atoms."""
         vocab = {sym: i for i, sym in enumerate(unimol_vocabulary())}
-        specials = [vocab[s] for s in ("[PAD]", "[CLS]", "[SEP]", "[UNK]", "[MASK]")]
-        rng = np.random.default_rng(0)
-        selected_counts = []
-        for index in range(24):
-            size = 40
-            tokens = rng.integers(4, 30, size=size)
-            coords = rng.normal(size=(size, 3)).astype(np.float32)
-            out = mask_points(
+        special = [vocab[s] for s in ("[PAD]", "[CLS]", "[SEP]", "[UNK]", "[MASK]")]
+        allowed = sorted(set(vocab.values()) - set(special))
+        tokens = np.resize(allowed, 40)
+        coords = np.random.default_rng(0).normal(size=(40, 3)).astype(np.float32)
+        for leave, random in ((1.0, 0.0), (0.0, 0.0), (0.0, 1.0)):
+            result = mask_points(
                 tokens,
                 coords,
                 num_types=len(vocab),
-                special_indices=specials,
-                pad_idx=0,
+                special_indices=special,
+                pad_idx=vocab["[PAD]"],
                 mask_idx=vocab["[MASK]"],
                 seed=1,
                 epoch=1,
-                index=index,
+                index=0,
+                leave_unmasked_prob=leave,
+                random_token_prob=random,
             )
-            picked = out["targets"] != 0
-            selected_counts.append(int(picked.sum()))
-            moved = np.abs(out["coordinates"] - coords).max(axis=-1) > 0
-            # Only selected atoms move, and an atom left with its own element
-            # is still predicted.
-            self.assertTrue(bool(np.all(~moved | picked)))
-            np.testing.assert_array_equal(
-                out["targets"][picked], np.asarray(tokens)[picked]
-            )
-        mean_fraction = float(np.mean(selected_counts)) / 40
-        self.assertGreater(mean_fraction, 0.10)
-        self.assertLess(mean_fraction, 0.20)
+            picked = result["targets"] != vocab["[PAD]"]
+            assert picked.sum() == 6
+            np.testing.assert_array_equal(result["targets"][picked], tokens[picked])
+            np.testing.assert_array_equal(result["tokens"][~picked], tokens[~picked])
+            moved = np.any(result["coordinates"] != coords, axis=1)
+            np.testing.assert_array_equal(moved, picked & (leave == 0))
+            replaced = result["tokens"][picked]
+            if leave:
+                np.testing.assert_array_equal(replaced, tokens[picked])
+            elif random:
+                assert np.isin(replaced, allowed).all()
+                assert np.any(replaced != tokens[picked])
+            else:
+                np.testing.assert_array_equal(replaced, vocab["[MASK]"])
 
 
 class TestUniMolEncoder(UniMolGoldenMixin, unittest.TestCase):
     """The backbone, isolated from upstream's fp32 choices."""
+
+    groups = (
+        "input/",
+        "small_fp64/enc_",
+        "small_weights/encoder.",
+        "small_weights/gbf",
+    )
+
+    def test_scaled_queries_round_trip(self) -> None:
+        layer = SelfMultiheadAttention(4, 2, scaling_factor=4, seed=17)
+        query = np.arange(12.0).reshape(1, 3, 4) / 12
+        bias = np.zeros((2, 3, 3))
+        restored = SelfMultiheadAttention.deserialize(layer.serialize())
+        for expected, actual in zip(
+            layer(query, bias), restored(query, bias), strict=True
+        ):
+            np.testing.assert_array_equal(actual, expected)
 
     def test_encoder_matches_upstream_in_fp64(self) -> None:
         enc = self.build_encoder()
@@ -272,8 +266,8 @@ class TestUniMolEncoder(UniMolGoldenMixin, unittest.TestCase):
         for key in ("means", "stds", "mul", "bias"):
             getattr(gbf, key).w = self.weights[f"gbf.{key}.weight"].copy()
         proj = NonLinearHead(SMALL["k"], SMALL["heads"], "gelu_erf", hidden=SMALL["k"])
-        _set_linear(proj.linear1, self.weights, "gbf_proj.linear1")
-        _set_linear(proj.linear2, self.weights, "gbf_proj.linear2")
+        set_linear(proj.linear1, self.weights, "gbf_proj.linear1")
+        set_linear(proj.linear2, self.weights, "gbf_proj.linear2")
         dist = self.golden["input/src_distance"].astype(np.float64)
         bias = proj(gbf(dist, self.golden["input/src_edge_type"]))
         nt = dist.shape[1]
@@ -287,12 +281,7 @@ class TestUniMolEncoder(UniMolGoldenMixin, unittest.TestCase):
 
 
 class TestUniMolNormRegularisers(unittest.TestCase):
-    """The hinge itself, which the golden values cannot constrain.
-
-    On the small random model both regularisers sit at exactly zero, because
-    the node norms happen to fall inside the tolerance. Comparing against zero
-    says nothing about the formula, so it is checked directly here.
-    """
+    """Check both sides of the norm tolerance and reduction over valid and empty rows."""
 
     def test_hinge_is_zero_inside_the_tolerance_and_grows_outside(self) -> None:
         from deepmd.dpmodel.nn.unimol.encoder import (
@@ -329,25 +318,21 @@ class TestUniMolNormRegularisers(unittest.TestCase):
 class TestUniMolHeads(UniMolGoldenMixin, unittest.TestCase):
     """The three pretraining heads."""
 
+    groups = (
+        "input/",
+        "small_fp64/enc_",
+        "small_fp64/model/",
+        "small_weights/lm_head.",
+        "small_weights/dist_head.",
+        "small_weights/pair2coord_proj.",
+    )
+
     def test_heads_match_upstream(self) -> None:
         w = self.golden
         lm = MaskLMHead(SMALL["dim"], SMALL["vocab"], "gelu_erf")
-        _set_linear(lm.dense, self.weights, "lm_head.dense")
-        _set_layer_norm(lm.layer_norm, self.weights, "lm_head.layer_norm")
-        _set_linear(
-            lm.out_proj,
-            self.weights,
-            None,
-            weight_key="lm_head.weight",
-            bias_key="lm_head.bias",
-        )
         dist_head = DistanceHead(SMALL["heads"], "gelu_erf")
-        _set_linear(dist_head.dense, self.weights, "dist_head.dense")
-        _set_layer_norm(dist_head.layer_norm, self.weights, "dist_head.layer_norm")
-        _set_linear(dist_head.out_proj, self.weights, "dist_head.out_proj")
         p2c = NonLinearHead(SMALL["heads"], 1, "gelu_erf", hidden=SMALL["heads"])
-        _set_linear(p2c.linear1, self.weights, "pair2coord_proj.linear1")
-        _set_linear(p2c.linear2, self.weights, "pair2coord_proj.linear2")
+        load_heads(lm, dist_head, p2c, self.weights)
 
         x = w["small_fp64/enc_out/x"].astype(np.float64)
         pair = w["small_fp64/enc_out/pair_rep"].astype(np.float64)
@@ -380,17 +365,40 @@ class TestUniMolHeads(UniMolGoldenMixin, unittest.TestCase):
 class TestUniMolDescriptor(UniMolGoldenMixin, unittest.TestCase):
     """The descriptor, driven through deepmd-shaped inputs."""
 
+    groups = (
+        "input/src_coord",
+        "small_fp64/enc_out/x",
+        "small_weights/encoder.",
+        "small_weights/gbf",
+        "small_weights/embed_tokens.",
+    )
+
     def test_forward_matches_upstream(self) -> None:
         desc = self.build_descriptor()
         coord, atype, nlist = self.deepmd_inputs()
+        # Move padding inside the shorter molecules without permuting real atoms.
+        for frame, count in enumerate(self.n_real):
+            if count < atype.shape[1]:
+                coord[frame, 1:] = np.roll(coord[frame, 1:], 1, axis=0)
+                atype[frame, 1:] = np.roll(atype[frame, 1:], 1)
+        self.assertTrue(np.any(atype[:, 1] < 0))
         out = desc.forward_tokens(coord, atype, nlist)
         molecular = desc.forward_tokens(coord, atype)
         np.testing.assert_array_equal(molecular["tokens"], out["tokens"])
         np.testing.assert_allclose(molecular["node_ebd"], out["node_ebd"])
+        node, rot, g2, h2, sw = desc.call(coord, atype, nlist)
+        self.assertEqual(node.shape, (*atype.shape, SMALL["dim"]))
+        self.assertEqual((rot, g2, h2, sw), (None, None, None, None))
         ref = self.golden["small_fp64/enc_out/x"].astype(np.float64)
         for f in range(len(self.n_real)):
             n = int(self.n_real[f])
             with self.subTest(molecule=f):
+                np.testing.assert_allclose(
+                    node[f, atype[f] >= 0],
+                    ref[f, 1 : n + 1],
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
                 np.testing.assert_allclose(
                     out["node_ebd"][f, 1 : n + 1],
                     ref[f, 1 : n + 1],
@@ -401,21 +409,6 @@ class TestUniMolDescriptor(UniMolGoldenMixin, unittest.TestCase):
                     out["tokens"][f, : n + 2],
                     self.golden["input/src_tokens"][f, : n + 2],
                 )
-
-    def test_call_drops_the_virtual_tokens(self) -> None:
-        desc = self.build_descriptor()
-        coord, atype, nlist = self.deepmd_inputs()
-        node, rot, g2, h2, sw = desc.call(coord, atype, nlist)
-        self.assertEqual(node.shape, (coord.shape[0], coord.shape[1], SMALL["dim"]))
-        # The values must be the token-level ones with BOS and EOS removed,
-        # not merely an array of the right shape.
-        tokens = desc.forward_tokens(coord, atype, nlist)["node_ebd"]
-        np.testing.assert_allclose(node, tokens[:, 1 : coord.shape[1] + 1, :], atol=0)
-        self.assertGreater(float(np.abs(np.asarray(node)).max()), 0.0)
-        self.assertIsNone(rot)
-        self.assertIsNone(g2)
-        self.assertIsNone(h2)
-        self.assertIsNone(sw)
 
     def test_rejects_periodic_and_tiny_frames(self) -> None:
         desc = self.build_descriptor()
@@ -441,7 +434,14 @@ class TestUniMolDescriptor(UniMolGoldenMixin, unittest.TestCase):
 class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
     """The five-term objective."""
 
-    def _labels(self, nloc, ncol):
+    groups = (
+        "input/src_coord",
+        "target/",
+        "small_fp64/loss/",
+        "small_weights/",
+    )
+
+    def _labels(self, nloc: int, ncol: int) -> dict[str, np.ndarray]:
         nf = len(self.n_real)
         labels = {
             "unimol_token_target": np.zeros((nf, nloc), dtype=np.int64),
@@ -473,35 +473,19 @@ class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
             max_atoms=desc.max_atoms,
             activation_function="gelu_erf",
         )
-        w = self.weights
-        _set_linear(fitting.lm_head.dense, w, "lm_head.dense")
-        _set_layer_norm(fitting.lm_head.layer_norm, w, "lm_head.layer_norm")
-        _set_linear(
-            fitting.lm_head.out_proj,
-            w,
-            None,
-            weight_key="lm_head.weight",
-            bias_key="lm_head.bias",
+        fitting.reinit_exclude([])
+        with self.assertRaisesRegex(NotImplementedError, "excluded types"):
+            fitting.reinit_exclude([0])
+        load_heads(
+            fitting.lm_head, fitting.dist_head, fitting.pair2coord_proj, self.weights
         )
-        _set_linear(fitting.pair2coord_proj.linear1, w, "pair2coord_proj.linear1")
-        _set_linear(fitting.pair2coord_proj.linear2, w, "pair2coord_proj.linear2")
-        _set_linear(fitting.dist_head.dense, w, "dist_head.dense")
-        _set_layer_norm(fitting.dist_head.layer_norm, w, "dist_head.layer_norm")
-        _set_linear(fitting.dist_head.out_proj, w, "dist_head.out_proj")
 
         coord, atype, nlist = self.deepmd_inputs()
         pred = fitting(desc.forward_tokens(coord, atype, nlist))
         labels = self._labels(coord.shape[1], fitting.max_atoms + 2)
         total, more = UniMolLoss()(1.0, 0, pred, labels)
 
-        expected = {
-            "token_loss": "loss_token",
-            "coord_loss": "loss_coord",
-            "dist_loss": "loss_dist",
-            "x_norm_loss": "loss_x_norm",
-            "delta_pair_norm_loss": "loss_delta_pair_norm",
-        }
-        for mine, ref in expected.items():
+        for mine, ref in LOSS_TERMS.items():
             with self.subTest(term=mine):
                 np.testing.assert_allclose(
                     float(more[mine]),
@@ -517,29 +501,25 @@ class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
         )
 
     def test_an_empty_selection_stays_finite(self) -> None:
-        """A frame can draw no corrupted atom, and then there is nothing to average.
-
-        The count is rounded stochastically, so a small molecule in a batch of
-        one reaches this. Every term would be a mean over an empty set; NaN
-        there would spread to every weight at the next backward pass.
-        """
+        """Real atoms can have no selected tokens. Masked losses must remain finite."""
         nf, nloc, ncol = 1, 4, 8
         rng = np.random.default_rng(0)
         pred = {
             "token_logits": rng.normal(size=(nf, nloc, SMALL["vocab"])),
             "coord_update": rng.normal(size=(nf, nloc, 3)),
             "pair_dist": rng.normal(size=(nf, nloc, ncol)),
-            "x_norm": np.zeros((nf, nloc, 1)),
-            "delta_pair_norm": np.zeros((nf, nloc, 1)),
+            "x_norm": np.full((nf, nloc, 1), 1.25),
+            "delta_pair_norm": np.full((nf, nloc, 1), 2.5),
             "mask": np.ones((nf, nloc), dtype=np.int64),
         }
         labels = {
-            # every position is padding, which is what "nothing selected" means
             "unimol_token_target": np.zeros((nf, nloc), dtype=np.int64),
             "unimol_coord_target": rng.normal(size=(nf, nloc, 3)),
         }
         total, more = UniMolLoss()(1.0, 0, pred, labels)
         self.assertTrue(np.isfinite(float(total)))
+        self.assertAlmostEqual(float(more["x_norm_loss"]), 1.25)
+        self.assertAlmostEqual(float(more["delta_pair_norm_loss"]), 2.5)
         for name, term in more.items():
             with self.subTest(term=name):
                 self.assertTrue(np.isfinite(float(term)))
@@ -580,6 +560,5 @@ class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
                 if k not in ("unimol_dist_target", "unimol_token_mask")
             },
         )
-        # The explicit target is upstream's, stored in fp32; the derived one is
-        # computed in the working precision, so they part company there.
+        # The upstream distances are stored in float32 before comparison.
         np.testing.assert_allclose(float(derived), float(explicit), rtol=1e-7)

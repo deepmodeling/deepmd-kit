@@ -22,22 +22,15 @@ validity separately.
 
 ## Trace one pair
 
-Let $i$ be the center, $j$ the neighbor, $T_i$ and $T_j$ their type
-vectors and $s_{ij}$ the radial input. The descriptor combines geometry
-and species according to `tebd_input_mode`.
+Trace the [DPA-1 pair input](../model/representations/dpa1.md#type-embedding)
+in `src/python/deepmd/dpmodel/descriptor/attention.py`. In `concat` mode,
+the neighbor vector precedes the center vector. Enabling `type_one_side`
+omits the center vector. In `strip` mode, follow the gate lookup in
+`_strip_embedding`. With `smooth_type_embedding` enabled, the cutoff
+weight multiplies the selected gate before it modulates the radial features.
 
-- In `concat` mode the embedding network receives $[s_{ij}, T_j, T_i]$.
-  With `type_one_side` enabled, the last vector is omitted.
-- In `strip` mode a radial network produces $R_{ij}$ and a separate
-  network maps the types to a gate $G_{ij}$. With
-  `smooth_type_embedding` enabled, the switch multiplies the gate.
-  The edge feature before attention is
-  $R_{ij} + R_{ij} \odot G_{ij}$, where $\odot$ denotes elementwise
-  multiplication.
-
-In `src/python/deepmd/dpmodel/descriptor/attention.py`, `strip_type_table`
-constructs the type gates for DPA-1 and DPA-2. In the two-sided table,
-the neighbor index varies fastest. For zero-based type indices $a$ at
+`strip_type_table` constructs the type gates for DPA-1 and DPA-2. In the
+two-sided table, the neighbor index varies fastest. For zero-based type indices $a$ at
 the center and $b$ at the neighbor, `strip_type_index` selects $a(n+1)+b$
 after mapping virtual types to the padding row. With the example above,
 O–H uses row 1 and H–O uses row 3. The one-sided table uses $b$ alone.

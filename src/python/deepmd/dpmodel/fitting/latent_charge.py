@@ -24,24 +24,14 @@ class LatentChargeFitting(InvarFitting):
     pairs them, and the potential energy is the only quantity they are
     trained through.
 
-    The constructor arguments are those of :class:`InvarFitting` with the
-    output variable fixed to ``latent_charge``.
+    :meth:`LatentChargeLongRange.from_config` constructs this head with
+    ``var_name="latent_charge"`` and the inputs of :class:`InvarFitting`.
     """
 
     output_kind: ClassVar[str] = "latent_charge"
 
     def output_def(self) -> FittingOutputDef:
-        return FittingOutputDef(
-            [
-                OutputVariableDef(
-                    self.var_name,
-                    [self.dim_out],
-                    reducible=False,
-                    r_differentiable=False,
-                    c_differentiable=False,
-                ),
-            ]
-        )
+        return FittingOutputDef([OutputVariableDef(self.var_name, [self.dim_out])])
 
     def serialize(self) -> dict:
         data = super().serialize()

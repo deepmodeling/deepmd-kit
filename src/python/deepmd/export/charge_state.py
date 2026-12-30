@@ -25,11 +25,7 @@ class ChargeStateRebuild(torch.nn.Module):
         self, descriptor: torch.nn.Module, long_range: torch.nn.Module | None
     ) -> None:
         super().__init__()
-        from deepmd.execution.kernels.dpa4c.graph_compress import (
-            ChargeStateFold,
-        )
-
-        self.fold = ChargeStateFold(descriptor)
+        self.descriptor = descriptor
         self.long_range = long_range
 
     @classmethod
@@ -48,15 +44,14 @@ class ChargeStateRebuild(torch.nn.Module):
             return None
         learned, _ = parts
         descriptor = learned.descriptor
-        if not (
-            getattr(descriptor, "compress", False)
-            and getattr(descriptor, "charge_spin_embedding", None) is not None
-        ):
+        constants = getattr(descriptor, "charge_state_constants", None)
+        if constants is None or not constants():
             return None
         if metadata["has_comm_artifact"]:
             raise ValueError(
-                "a charge-state fold cannot be packaged with a with-comm lower "
-                "because each compiled lower owns independent constants"
+                "A separate MPI program has independent constants and cannot "
+                "share charge-state updates. For single-rank inference, "
+                "use dp freeze --single-rank."
             )
         long_range = learned.long_range
         if long_range is not None and not long_range.charge_state_constants():
@@ -64,30 +59,23 @@ class ChargeStateRebuild(torch.nn.Module):
         return cls(descriptor, long_range)
 
     def forward(self, charge_spin: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        tables = self.fold(charge_spin)
+        """Return descriptor tables followed by any long-range constants."""
+        tables = self.descriptor.rebuild_charge_state(charge_spin)
         if self.long_range is None:
             return tables
         return (*tables, *self.long_range.rebuild_charge_state(charge_spin))
 
     def constants(self, program: torch.export.ExportedProgram) -> list[str]:
-        """Map fold outputs to lifted constants by identity before device transfer.
+        """Map rebuild outputs to lifted constants by identity before device transfer.
 
         Independently mutable tables can have identical shape and contents.
         make_fx retains the tensors of the tracing model, including buffers
-        lifted positionally. Empty fold outputs do not update a constant.
+        lifted positionally. Empty outputs do not update a constant.
         """
-        from deepmd.execution.kernels.dpa4c.graph_compress import (
-            charge_state_artifact_names,
-        )
-
-        descriptor, long_range = self.fold.descriptor, self.long_range
         names = {id(tensor): name for name, tensor in program.state_dict.items()}
-        artifacts = [
-            getattr(descriptor, f"compress_{key}")
-            for key in charge_state_artifact_names(descriptor)
-        ]
-        if long_range is not None:
-            artifacts.extend(long_range.charge_state_constants())
+        artifacts = list(self.descriptor.charge_state_constants())
+        if self.long_range is not None:
+            artifacts.extend(self.long_range.charge_state_constants())
         result = []
         for i, tensor in enumerate(artifacts):
             if not tensor.numel():
@@ -103,7 +91,7 @@ class ChargeStateRebuild(torch.nn.Module):
     def export(self, device: torch.device) -> torch.export.ExportedProgram:
         """Trace the independent rebuild program on the primary lower's host tensors."""
         sample = torch.tensor(
-            [self.fold.descriptor.get_default_chg_spin()],
+            [self.descriptor.get_default_chg_spin()],
             dtype=torch.float32,
             device="cpu",
         )

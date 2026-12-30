@@ -10,13 +10,14 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     attach_edge_csr,
 )
-from deepmd.execution.kernels.dpa4c.graph_compress import (
-    _reference_backward,
-    _reference_descriptor,
-    build_compression_artifacts,
-)
 from deepmd.execution.kernels.dpa4c.profile import (
     descriptor_profile,
+)
+from deepmd.execution.kernels.dpa4c.reference import (
+    from_graph,
+)
+from deepmd.execution.kernels.dpa4c.tables import (
+    build_compression_artifacts,
 )
 
 from .support import (
@@ -29,7 +30,7 @@ from .support import (
     _contact_zones,
     _cotangent,
     _descriptor_backward,
-    _spin_free,
+    _graph_slots,
 )
 
 
@@ -71,6 +72,12 @@ def test_forward_backward_parity(
     partial = device == "cuda" and channels >= 64
     graph, atype = _build_graph(descriptor, canonical, node_count=23 if partial else 24)
     arguments = _arguments(descriptor, graph, atype)
+    if device == "cpu" and channels == 8:
+        slot = _graph_slots()["type_embedding"]
+        values = list(arguments)
+        values[slot] = values[slot].T.contiguous().T
+        assert not values[slot].is_contiguous()
+        arguments = tuple(values)
     edge = graph.edge_vec.detach().requires_grad_(device == "cuda")
     output, state = torch.ops.deepmd.dpa4c_graph_compress(edge, *arguments)
     assert state.shape == (
@@ -78,7 +85,7 @@ def test_forward_backward_parity(
         descriptor_profile(channels, lmax).state_width,
     )
     reference_edge = edge.detach().requires_grad_(True)
-    reference = _reference_descriptor(reference_edge, *_spin_free(arguments))
+    reference = from_graph(reference_edge, *arguments).descriptor()
     if clamped:
         assert min(_contact_zones(descriptor, graph, atype)) > 8
         portable = descriptor.call_graph(
@@ -106,13 +113,8 @@ def test_forward_backward_parity(
 
 
 @_CPU
-def test_masked_edges_are_ignored() -> None:
-    """A masked edge contributes nothing and receives a zero cotangent.
-
-    The mask is the only reason a CSR row may address an edge the descriptor
-    must not read, so the two paths through it are asserted directly rather
-    than left to the size of a tolerance.
-    """
+def test_uncovered_edge_slots_have_zero_gradient() -> None:
+    """Trailing slots outside every CSR row contribute no values or gradients."""
     descriptor = _build_descriptor(32, device="cpu")
     graph, atype = _build_graph(descriptor, canonical=False)
     arguments = _arguments(descriptor, graph, atype)
@@ -124,7 +126,11 @@ def test_masked_edges_are_ignored() -> None:
     order = torch.cat(
         [graph.destination_order, torch.arange(8) + graph.edge_vec.shape[0]]
     )
-    extended = (index, mask, order, *arguments[3:])
+    extended = list(arguments)
+    slots = _graph_slots()
+    extended[slots["edge_index"]] = index
+    extended[slots["edge_mask"]] = mask
+    extended[slots["destination_order"]] = order
     output, state = torch.ops.deepmd.dpa4c_graph_compress(padded, *extended)
     torch.testing.assert_close(output, reference)
 
@@ -144,10 +150,11 @@ def test_empty_graph_produces_the_isolated_atom_descriptor() -> None:
     descriptor = _build_descriptor(32, device="cpu")
     graph, atype = _build_graph(descriptor, canonical=True)
     arguments = _arguments(descriptor, graph, atype)
-    empty_rows = torch.zeros_like(graph.destination_row_ptr)
-    output, state = torch.ops.deepmd.dpa4c_graph_compress(
-        graph.edge_vec, *arguments[:3], empty_rows, *arguments[4:]
+    empty = list(arguments)
+    empty[_graph_slots()["destination_row_ptr"]] = torch.zeros_like(
+        graph.destination_row_ptr
     )
+    output, state = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *empty)
     assert torch.isfinite(output).all()
     assert torch.isfinite(state).all()
     torch.testing.assert_close(state[:, 0], torch.full_like(state[:, 0], 0.5))
@@ -209,7 +216,7 @@ def test_compressed_matches_uncompressed_descriptor(
     )
 
 
-def _pair_graph(edge_vec: torch.Tensor) -> NeighborGraph:
+def _pair_graph(edge_vec: torch.Tensor, *, sorted_rows: bool = False) -> NeighborGraph:
     """Give each atom a row, with one or both directed edges present."""
     edge_index = torch.tensor([[1, 0], [0, 1]], device=edge_vec.device)
     graph = NeighborGraph(
@@ -218,7 +225,30 @@ def _pair_graph(edge_vec: torch.Tensor) -> NeighborGraph:
         edge_vec=edge_vec,
         edge_mask=torch.ones(len(edge_vec), dtype=torch.bool, device=edge_vec.device),
     )
-    return attach_edge_csr(graph, 2, canonicalize=False)
+    return attach_edge_csr(graph, 2, canonicalize=sorted_rows)
+
+
+@pytest.mark.parametrize(
+    ("device", "channels", "lmax"),
+    [pytest.param("cpu", 32, 4, marks=_CPU), pytest.param("cuda", 64, 3, marks=_GPU)],
+)
+def test_regularized_direction(device: str, channels: int, lmax: int) -> None:
+    """The direction shrinks at contact, including in the angular derivative."""
+    descriptor = _build_descriptor(channels, lmax, device=device)
+    vectors = descriptor._EPS * torch.tensor(
+        [[0.36, 0.48, 0.8], [0.0, 0.0, 0.0]], device=device
+    )
+    graph = _pair_graph(vectors, sorted_rows=True)
+    types = torch.zeros(2, dtype=torch.long, device=device)
+    arguments = _arguments(descriptor, graph, types)
+    output, state = torch.ops.deepmd.dpa4c_graph_compress(vectors, *arguments)
+    leaf = vectors.detach().requires_grad_(True)
+    reference = from_graph(leaf, *arguments).descriptor()
+    torch.testing.assert_close(output, reference, atol=2e-6, rtol=2e-6)
+    seed = _cotangent(output)
+    gradient = _descriptor_backward(seed, state, vectors, *arguments)[0]
+    (expected,) = torch.autograd.grad(reference, leaf, seed)
+    torch.testing.assert_close(gradient, expected, atol=8e-6, rtol=1e-4)
 
 
 @_GPU
@@ -239,11 +269,8 @@ def test_compressed_cutoff_matches_removed_topology(channels: int) -> None:
     )
     (gradient,) = torch.autograd.grad(retained.sum(), edge_vec)
 
-    removed_arguments = (
-        arguments[0],
-        torch.zeros_like(graph.edge_mask),
-        *arguments[2:],
-    )
+    removed_arguments = list(arguments)
+    removed_arguments[_graph_slots()["edge_mask"]] = torch.zeros_like(graph.edge_mask)
     removed_edge = edge_vec.detach().clone().requires_grad_(True)
     removed, _removed_state = torch.ops.deepmd.dpa4c_graph_compress(
         removed_edge,
@@ -265,38 +292,45 @@ def test_compressed_cutoff_matches_removed_topology(channels: int) -> None:
     )
 
 
-@_GPU
-@pytest.mark.parametrize("channels", [8, 64])
-def test_in_row_mask_matches_removed_edge(channels: int) -> None:
+@pytest.mark.parametrize(
+    ("device", "channels", "sorted_rows"),
+    [
+        pytest.param("cpu", 32, False, marks=_CPU),
+        pytest.param("cpu", 32, True, marks=_CPU),
+        pytest.param("cuda", 8, False, marks=_GPU),
+        pytest.param("cuda", 64, True, marks=_GPU),
+    ],
+)
+def test_in_row_mask_matches_removed_edge(
+    device: str, channels: int, sorted_rows: bool
+) -> None:
     """An edge switched off in its row equals an edge absent from the graph."""
-    descriptor = _build_descriptor(channels)
+    descriptor = _build_descriptor(channels, device=device)
     edge_vec = torch.tensor(
-        [[1.0, 1.4, -0.1], [-0.7, 0.3, 0.4]],
-        dtype=torch.float32,
-        device="cuda",
+        [[1.0, 1.4, -0.1], [-0.7, 0.3, 0.4]], dtype=torch.float32, device=device
     )
-    graph = _pair_graph(edge_vec)
-    atype = torch.zeros(2, dtype=torch.long, device="cuda")
-
+    graph = _pair_graph(edge_vec, sorted_rows=sorted_rows)
+    atype = torch.zeros(2, dtype=torch.long, device=device)
     artifacts = build_compression_artifacts(descriptor)
     operator = torch.ops.deepmd.dpa4c_graph_compress
     full, _ = operator(edge_vec, *_arguments(descriptor, graph, atype, artifacts))
-    masked_graph = dataclasses.replace(
-        graph, edge_mask=torch.tensor([True, False], device=edge_vec.device)
-    )
-    masked_edge = edge_vec.detach().requires_grad_(True)
-    masked, _ = operator(
-        masked_edge, *_arguments(descriptor, masked_graph, atype, artifacts)
-    )
-    cotangent = _cotangent(masked)
-    (masked_gradient,) = torch.autograd.grad(masked, masked_edge, cotangent)
+    cotangent = _cotangent(full)
 
-    removed_edge = edge_vec[:1].detach().requires_grad_(True)
-    removed, _ = operator(
-        removed_edge,
-        *_arguments(descriptor, _pair_graph(removed_edge), atype, artifacts),
+    def evaluate(topology: NeighborGraph) -> tuple[torch.Tensor, torch.Tensor]:
+        edge = topology.edge_vec.detach().requires_grad_(device == "cuda")
+        arguments = _arguments(descriptor, topology, atype, artifacts)
+        output, state = operator(edge, *arguments)
+        if edge.is_cuda:
+            (gradient,) = torch.autograd.grad(output, edge, cotangent)
+        else:
+            gradient = _descriptor_backward(cotangent, state, edge, *arguments)[0]
+        return output, gradient
+
+    mask = torch.tensor([True, False], device=device)
+    masked, masked_gradient = evaluate(dataclasses.replace(graph, edge_mask=mask))
+    removed, removed_gradient = evaluate(
+        _pair_graph(edge_vec[:1], sorted_rows=sorted_rows)
     )
-    (removed_gradient,) = torch.autograd.grad(removed, removed_edge, cotangent)
     assert not torch.allclose(full, masked)
     torch.testing.assert_close(masked, removed, atol=2e-6, rtol=2e-6)
     torch.testing.assert_close(
@@ -400,6 +434,7 @@ def test_pair_potential_matches_the_portable_term(
     """
     from deepmd.dpmodel.atomic_model.inner_potential import (
         InnerPotential,
+        atomic_pair_energies,
     )
 
     descriptor = _build_descriptor(
@@ -414,27 +449,32 @@ def test_pair_potential_matches_the_portable_term(
     source, destination = graph.edge_index
     end = pair_table[atype[destination] * 3 + atype[source], 8]
     vectors = graph.edge_vec.clone()
-    backwards = [torch.ops.deepmd.dpa4c_graph_compress_backward]
     if device == "cpu":
-        backwards.append(_reference_backward)
         near, close = torch.nonzero(graph.edge_mask & seed[destination].bool())[:2, 0]
         vectors[near] = vectors[close] = 0
         vectors[near, 0] = end[near] * 0.999
         vectors[close, 0] = 1e-8
     output, state = torch.ops.deepmd.dpa4c_graph_compress(vectors, *arguments)
     edge = vectors.double().requires_grad_(True)
-    reference = potential.call(
-        edge, graph.edge_index, atype, graph.edge_mask, atype.numel()
-    )[0]
+    reference = atomic_pair_energies(
+        edge, graph.edge_index, atype, graph.edge_mask, pair_table, atype.numel()
+    )
     (reference_gradient,) = torch.autograd.grad((reference[:, 0] * seed).sum(), edge)
     assert reference.max() > 1.0
     length = vectors.norm(dim=-1)
     assert ((length < end) & graph.edge_mask).sum() > 8
     assert ((length >= end) & graph.edge_mask).sum() > 8
-    for backward in backwards:
-        edge_gradient, _, _, pair_energy = backward(
-            torch.zeros_like(output), state, vectors, *arguments, pair_table, seed
+    zero = torch.zeros_like(output)
+    results = [
+        torch.ops.deepmd.dpa4c_graph_compress_backward(
+            zero, state, vectors, *arguments, pair_table, seed
         )
+    ]
+    if device == "cpu":
+        results.append(
+            from_graph(vectors, *arguments).cotangents(zero, pair_table, seed)
+        )
+    for edge_gradient, _, _, pair_energy in results:
         if device == "cpu":
             assert reference_gradient[near, 0] < 0
             torch.testing.assert_close(
@@ -489,13 +529,7 @@ def test_padding_type_edge_has_zero_gradient(channels: int, bridged: bool) -> No
         device="cuda",
         requires_grad=True,
     )
-    graph = NeighborGraph(
-        n_node=torch.tensor([2], dtype=torch.long, device="cuda"),
-        edge_index=torch.tensor([[1], [0]], dtype=torch.long, device="cuda"),
-        edge_vec=edge_vec,
-        edge_mask=torch.ones(1, dtype=torch.bool, device="cuda"),
-    )
-    graph = attach_edge_csr(graph, 2, canonicalize=False)
+    graph = _pair_graph(edge_vec)
     atype = torch.tensor([0, descriptor.ntypes], dtype=torch.long, device="cuda")
 
     output, _state = torch.ops.deepmd.dpa4c_graph_compress(

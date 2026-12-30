@@ -10,11 +10,16 @@ if(DEEPMD_PT_CUDA)
             graph/gpu/nv/canonical_rows.cu
             graph/gpu/nv/contact_clamp.cu
             graph/gpu/nv/edge_force_virial.cu
+            graph/gpu/nv/frame.cu
+            graph/gpu/nv/exclusive_scan.cu
+            graph/gpu/nv/nv_matrix.cu
             graph/gpu/nv/ragged_nv_graph.cu
+            graph/gpu/nv/verlet.cu
             graph/gpu/nv/graph_session.cc
             graph/gpu/nv/species_tables.cc)
   set_property(
-    SOURCE graph/gpu/nv/ragged_nv_graph.cu
+    SOURCE graph/gpu/nv/exclusive_scan.cu graph/gpu/nv/nv_matrix.cu
+           graph/gpu/nv/ragged_nv_graph.cu graph/gpu/nv/verlet.cu
     APPEND
     PROPERTY COMPILE_OPTIONS "--expt-relaxed-constexpr")
 endif()

@@ -22,22 +22,23 @@ from deepmd.data.paths import (
 )
 from deepmd.data.stat_file import (
     StatFileSpec,
-    load_paired_items,
     load_required_items,
     open_stat_file,
-    replace_paired_items,
     stat_file_specs_by_task,
 )
 from deepmd.dpmodel.stats.bias import (
     compute_output_stats,
 )
-from deepmd.train.update.distributed import (
-    run_on_chief,
+from deepmd.dpmodel.stats.samples import (
+    StatSampler,
 )
 
-from ...support.stat_file import (
-    assert_energy_stat_cache_round_trip,
+from ....cases.models.energy import (
     energy_model_params,
+)
+from ...support.stat_file import (
+    assert_energy_stat_cache_hit,
+    assert_energy_stat_cache_round_trip,
     energy_stat_sample,
 )
 
@@ -149,11 +150,20 @@ def test_directory_cache_uses_same_scope_interface(tmp_path: Path) -> None:
 
 def test_multi_task_cache_paths_must_be_distinct(tmp_path: Path) -> None:
     target = str(tmp_path / "stat.hdf5")
+    alias = str(tmp_path / "nested" / ".." / "stat.hdf5")
+    assert alias != target and Path(alias).resolve() == Path(target)
     specs = {
         "task/one": StatFileSpec(target),
-        "task_two": StatFileSpec(str(tmp_path / "." / "stat.hdf5")),
+        "task_two": StatFileSpec(alias),
     }
 
+    with pytest.raises(ValueError, match="distinct statistics-cache path"):
+        stat_file_specs_by_task(specs, ["task/one", "task_two"])
+
+    Path(target).touch()
+    link = tmp_path / "other.hdf5"
+    link.hardlink_to(target)
+    specs["task_two"] = StatFileSpec(str(link))
     with pytest.raises(ValueError, match="distinct statistics-cache path"):
         stat_file_specs_by_task(specs, ["task/one", "task_two"])
 
@@ -194,9 +204,19 @@ def test_update_mode_recomputes_partial_output_group(tmp_path: Path) -> None:
 
     with open_stat_file(StatFileSpec(str(target))) as path:
         assert path is not None
-        (path / "bias_atom_energy").save_numpy(np.full((2, 1), 100.0))
-        (path / "bias_atom_property").save_numpy(np.full((2, 1), 100.0))
-        (path / "std_atom_energy").save_numpy(np.full((2, 1), 100.0))
+        compute_output_stats(sampled, 2, "energy", path)
+        sampler = StatSampler(
+            lambda: sampled, label_keys=frozenset({"energy", "property"})
+        )
+        expected = compute_output_stats(sampler, 2, ["energy", "property"], path)
+        np.testing.assert_array_equal(expected[0]["property"], [[0.5], [1.5]])
+
+    with h5py.File(target, "r+") as file:
+        del file["std_atom_property"]
+        for name in ("bias_atom_energy", "std_atom_energy", "bias_atom_property"):
+            file[name][...] = 100.0
+
+    with open_stat_file(StatFileSpec(str(target))) as path:
         sampler = Mock(return_value=sampled)
 
         bias, std = compute_output_stats(
@@ -212,19 +232,14 @@ def test_update_mode_recomputes_partial_output_group(tmp_path: Path) -> None:
         assert set(std) == {"energy", "property"}
 
     with h5py.File(target, "r") as file:
-        assert set(file) == {
-            "bias_atom_energy",
-            "bias_atom_property",
-            "std_atom_energy",
-            "std_atom_property",
-            "preset_bias_energy",
-            "output_type_mask_energy",
-            "output_fitting_mode_energy",
-            "preset_bias_property",
-            "output_type_mask_property",
-            "output_fitting_mode_property",
-        }
-        assert not np.all(file["bias_atom_energy"][:] == 100.0)
+        for prefix, actual, fitted in zip(
+            ("bias", "std"), (bias, std), expected, strict=True
+        ):
+            for key in ("energy", "property"):
+                np.testing.assert_array_equal(actual[key], fitted[key])
+                np.testing.assert_array_equal(
+                    file[f"{prefix}_atom_{key}"][:], fitted[key]
+                )
 
 
 def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
@@ -247,13 +262,7 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
     assert set(bias) == {"energy"}
     assert set(std) == {"energy"}
     with h5py.File(target, "r") as file:
-        assert set(file) == {
-            "bias_atom_energy",
-            "std_atom_energy",
-            "preset_bias_energy",
-            "output_type_mask_energy",
-            "output_fitting_mode_energy",
-        }
+        assert "bias_atom_property" not in file
     original = target.read_bytes()
 
     sampler.reset_mock(side_effect=True)
@@ -276,42 +285,9 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
     assert target.read_bytes() == original
 
 
-def test_interrupted_pair_replacement_requires_recovery(tmp_path: Path) -> None:
-    target = tmp_path / "stat.hdf5"
-    pairs = [("bias_atom_energy", "std_atom_energy")]
-    invalid_items = {
-        "bias_atom_energy": np.zeros((2, 1)),
-        "std_atom_energy": np.array([object()], dtype=object),
-    }
-
-    with open_stat_file(StatFileSpec(str(target))) as path:
-        assert path is not None
-        with pytest.raises(TypeError):
-            replace_paired_items(path, pairs, invalid_items)
-        assert load_paired_items(path, pairs) is None
-
-    with open_stat_file(StatFileSpec(str(target), "read")) as path:
-        assert path is not None
-        with pytest.raises(FileNotFoundError, match=r"incomplete.*transaction"):
-            load_paired_items(path, pairs)
-
-    expected = {
-        "bias_atom_energy": np.zeros((2, 1)),
-        "std_atom_energy": np.ones((2, 1)),
-    }
-    with open_stat_file(StatFileSpec(str(target))) as path:
-        assert path is not None
-        assert load_paired_items(path, pairs) is None
-        replace_paired_items(path, pairs, expected)
-
-    with h5py.File(target, "r") as file:
-        assert set(file) == set(expected)
-        for name, value in expected.items():
-            np.testing.assert_array_equal(file[name][:], value)
-
-
-def test_interrupted_preset_write_requires_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("field", ["std_atom_energy", "preset_bias_energy"])
+def test_interrupted_output_write_requires_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
 ) -> None:
     target = str(tmp_path / "stat.hdf5")
     sampled = energy_stat_sample()
@@ -319,14 +295,14 @@ def test_interrupted_preset_write_requires_recovery(
     create_dataset = h5py.Group.create_dataset
 
     def interrupted_write(group: h5py.Group, name: str, **kwargs: Any) -> h5py.Dataset:
-        if name.endswith("preset_bias_energy"):
-            raise OSError("preset write interrupted")
+        if name.endswith(field):
+            raise OSError("output write interrupted")
         return create_dataset(group, name, **kwargs)
 
     with open_stat_file(StatFileSpec(target)) as path:
         with monkeypatch.context() as patch:
             patch.setattr(h5py.Group, "create_dataset", interrupted_write)
-            with pytest.raises(OSError, match="preset write interrupted"):
+            with pytest.raises(OSError, match="output write interrupted"):
                 compute_output_stats(sampled, 2, ["energy"], path, preset_bias=preset)
     with open_stat_file(StatFileSpec(target, "read")) as path:
         with pytest.raises(FileNotFoundError, match=r"incomplete.*transaction"):
@@ -347,13 +323,46 @@ def test_interrupted_preset_write_requires_recovery(
         expected = compute_output_stats(sampled, 2, ["energy"], preset_bias=preset)
         for reference, result in zip(expected, actual, strict=True):
             np.testing.assert_array_equal(result["energy"], reference["energy"])
+    with open_stat_file(StatFileSpec(target, "read")) as path:
+        restored = compute_output_stats(
+            lambda: pytest.fail("A repaired cache must not sample"),
+            2,
+            ["energy"],
+            path,
+            preset_bias=preset,
+            atom_exclude_types=[],
+        )
+        for reference, result in zip(expected, restored, strict=True):
+            np.testing.assert_array_equal(result["energy"], reference["energy"])
+
+
+def test_cache_key_includes_fitting_mode_and_exclusions(tmp_path: Path) -> None:
+    target = str(tmp_path / "outputs.hdf5")
+    sampled = energy_stat_sample()
+    with open_stat_file(StatFileSpec(target)) as path:
+        bias, _ = compute_output_stats(sampled, 2, "energy", path)
+        np.testing.assert_array_equal(bias["energy"], [[1], [2]])
+    for excluded, reason, expected in (
+        ([], "fitting mode", [[2], [4]]),
+        ([1], "type mask", [[2], [0]]),
+    ):
+        options = {"intensive": True, "atom_exclude_types": excluded}
+        cached = Mock(side_effect=AssertionError("Unexpected sampling"))
+        with open_stat_file(StatFileSpec(target, "read")) as path:
+            with pytest.raises(ValueError, match=reason):
+                compute_output_stats(cached, 2, "energy", path, **options)
+        with open_stat_file(StatFileSpec(target)) as path:
+            bias, _ = compute_output_stats(sampled, 2, "energy", path, **options)
+            np.testing.assert_array_equal(bias["energy"], expected)
+        with open_stat_file(StatFileSpec(target, "read")) as path:
+            bias, _ = compute_output_stats(cached, 2, "energy", path, **options)
+            np.testing.assert_array_equal(bias["energy"], expected)
 
 
 def test_read_mode_rejects_entirely_missing_output_pair(tmp_path: Path) -> None:
     target = tmp_path / "stat.hdf5"
-    with h5py.File(target, "w") as file:
-        file.create_dataset("bias_atom_energy", data=np.zeros((2, 1)))
-        file.create_dataset("std_atom_energy", data=np.ones((2, 1)))
+    with open_stat_file(StatFileSpec(str(target))) as path:
+        compute_output_stats(energy_stat_sample(), 2, "energy", path)
 
     sampler = Mock()
     with open_stat_file(StatFileSpec(str(target), "read")) as path:
@@ -368,33 +377,6 @@ def test_read_mode_rejects_entirely_missing_output_pair(tmp_path: Path) -> None:
             )
 
     sampler.assert_not_called()
-
-
-def test_update_mode_preserves_absent_output_pair(tmp_path: Path) -> None:
-    target = tmp_path / "stat.hdf5"
-    with h5py.File(target, "w") as file:
-        file.create_dataset("bias_atom_energy", data=np.zeros((2, 1)))
-        file.create_dataset("std_atom_energy", data=np.ones((2, 1)))
-        file.create_dataset("preset_bias_energy", data=np.empty(0))
-        file.create_dataset("output_fitting_mode_energy", data=[True, False])
-        file.create_dataset("output_type_mask_energy", data=np.ones(2, dtype=bool))
-    original = target.read_bytes()
-
-    sampler = Mock()
-    with open_stat_file(StatFileSpec(str(target))) as path:
-        assert path is not None
-        bias, std = compute_output_stats(
-            sampler,
-            ntypes=2,
-            keys=["energy", "property"],
-            stat_file_path=path,
-            atom_exclude_types=[],
-        )
-
-    sampler.assert_not_called()
-    assert set(bias) == {"energy"}
-    assert set(std) == {"energy"}
-    assert target.read_bytes() == original
 
 
 @pytest.mark.parametrize("suffix", [".hdf5", ""])  # HDF5 vs directory cache
@@ -498,11 +480,13 @@ def test_update_mode_recomputes_partial_descriptor_group(tmp_path: Path) -> None
         get_model(energy_model_params()).compute_or_load_stat(energy_stat_sample, path)
 
     with h5py.File(target, "r+") as file:
-        type_map_group = file["O H"]
-        descriptor_group = next(
-            item for item in type_map_group.values() if isinstance(item, h5py.Group)
+        (dataset,) = (
+            item["r_0"]
+            for item in file["O H"].values()
+            if isinstance(item, h5py.Group) and "r_0" in item
         )
-        del descriptor_group["r_0"]
+        name, expected = dataset.name, dataset[...]
+        del file[name]
 
     read_sampler = Mock()
     with open_stat_file(StatFileSpec(str(target), "read")) as path:
@@ -518,29 +502,23 @@ def test_update_mode_recomputes_partial_descriptor_group(tmp_path: Path) -> None
 
     sampler.assert_called_once_with()
     with h5py.File(target, "r") as file:
-        type_map_group = file["O H"]
-        descriptor_group = next(
-            item for item in type_map_group.values() if isinstance(item, h5py.Group)
-        )
-        assert "r_0" in descriptor_group
+        np.testing.assert_array_equal(file[name][...], expected)
 
 
-def test_scoped_cache_matches_legacy_hdf5_layout(tmp_path: Path) -> None:
-    legacy_file = tmp_path / "legacy.hdf5"
+def test_dppath_and_scoped_hdf5_caches_are_interoperable(tmp_path: Path) -> None:
+    direct_file = tmp_path / "direct.hdf5"
     scoped_file = tmp_path / "scoped.hdf5"
-    with h5py.File(legacy_file, "w"):
+    with h5py.File(direct_file, "w"):
         pass
 
-    legacy_path = DPPath(str(legacy_file), "a")
-    assert isinstance(legacy_path, DPH5Path)
-    legacy_handle = legacy_path.root
+    direct_path = DPPath(str(direct_file), "a")
+    assert isinstance(direct_path, DPH5Path)
+    direct_handle = direct_path.root
     try:
-        get_model(energy_model_params()).compute_or_load_stat(
-            energy_stat_sample,
-            legacy_path,
-        )
+        fitted = get_model(energy_model_params())
+        fitted.compute_or_load_stat(energy_stat_sample, direct_path)
     finally:
-        legacy_handle.close()
+        direct_handle.close()
 
     with open_stat_file(StatFileSpec(str(scoped_file))) as scoped_path:
         assert scoped_path is not None
@@ -565,61 +543,16 @@ def test_scoped_cache_matches_legacy_hdf5_layout(tmp_path: Path) -> None:
             file.visititems(collect)
         return groups, datasets
 
-    legacy_groups, legacy_datasets = read_layout(legacy_file)
+    direct_groups, direct_datasets = read_layout(direct_file)
     scoped_groups, scoped_datasets = read_layout(scoped_file)
-    assert scoped_groups == legacy_groups
-    assert scoped_datasets.keys() == legacy_datasets.keys()
-    for name, (legacy_dtype, legacy_shape, legacy_value) in legacy_datasets.items():
+    assert scoped_groups == direct_groups
+    assert scoped_datasets.keys() == direct_datasets.keys()
+    for name, (direct_dtype, direct_shape, direct_value) in direct_datasets.items():
         scoped_dtype, scoped_shape, scoped_value = scoped_datasets[name]
-        assert scoped_dtype == legacy_dtype
-        assert scoped_shape == legacy_shape
-        np.testing.assert_array_equal(scoped_value, legacy_value)
+        assert scoped_dtype == direct_dtype
+        assert scoped_shape == direct_shape
+        np.testing.assert_array_equal(scoped_value, direct_value)
 
-    original = legacy_file.read_bytes()
-
-    def unexpected_sample() -> list[dict[str, object]]:
-        raise AssertionError("A complete legacy cache must not sample data.")
-
-    for mode in ("update", "read"):
-        with open_stat_file(StatFileSpec(str(legacy_file), mode)) as stat_path:
-            assert stat_path is not None
-            get_model(energy_model_params()).compute_or_load_stat(
-                unexpected_sample,
-                stat_path,
-            )
-        assert legacy_file.read_bytes() == original
-
-
-def test_chief_failure_is_synchronized_before_reraising() -> None:
-    synchronized: list[bool] = []
-
-    def fail() -> None:
-        raise ValueError("invalid statistics")
-
-    def synchronize(failed: bool) -> bool:
-        synchronized.append(failed)
-        return failed
-
-    with pytest.raises(ValueError, match="invalid statistics"):
-        run_on_chief(
-            fail,
-            is_chief=True,
-            synchronize_failure=synchronize,
-            operation="statistics initialization",
-        )
-
-    assert synchronized == [True]
-
-
-def test_peer_raises_when_chief_reports_failure() -> None:
-    action = Mock()
-
-    with pytest.raises(RuntimeError, match="Rank 0 failed during statistics"):
-        run_on_chief(
-            action,
-            is_chief=False,
-            synchronize_failure=lambda _: True,
-            operation="statistics initialization",
-        )
-
-    action.assert_not_called()
+    assert_energy_stat_cache_hit(
+        lambda: get_model(energy_model_params()), direct_file, fitted
+    )

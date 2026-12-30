@@ -106,15 +106,15 @@ def test_model_deviation(style: str, ranks: int, tmp_path: Path) -> None:
     result = _run(style, ranks, tmp_path)
     _check_single_point(result, style)
 
-    # The steps of the six-step run, of the one-step run that follows, and of
-    # the one-step run after the reset of the step to one; every second step
-    # writes the rows of the even steps.
+    # Both a second run and a timestep reset repeat earlier step numbers.
+    steps = np.array([*range(7), 6, 7, 1, 2])
+    even = steps % 2 == 0
     every_step = np.array(result["every_step"]["rows"])
     every_second = np.array(result["every_second_step"]["rows"])
-    np.testing.assert_array_equal(every_step[:, 0], [*range(7), 6, 7, 1, 2])
-    np.testing.assert_array_equal(every_second[:, 0], [0, 2, 4, 6, 6, 2])
+    np.testing.assert_array_equal(every_step[:, 0], steps)
+    np.testing.assert_array_equal(every_second[:, 0], steps[even])
     np.testing.assert_allclose(
-        every_second, every_step[[0, 2, 4, 6, 7, 10]], rtol=1e-4, atol=1e-6
+        every_second[:, 1:], every_step[even, 1:], rtol=1e-4, atol=1e-6
     )
     counts = result["every_step"]["local_counts"]
     assert all(min(step) > 0 for step in counts)

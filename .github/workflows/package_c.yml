@@ -2,10 +2,16 @@ name: Build C library
 
 on:
   workflow_call:
+    outputs:
+      artifact_id:
+        description: Validated C library archive
+        value: ${{ jobs.build_c.outputs.artifact_id }}
 
 jobs:
   build_c:
     name: Build C library
+    outputs:
+      artifact_id: ${{ steps.archive.outputs.artifact-id }}
     runs-on: ubuntu-22.04
     steps:
       - name: Free Disk Space (Ubuntu)
@@ -43,31 +49,43 @@ jobs:
             echo "Or run ./download_libtorch.sh after extracting libdeepmd_c.tar.gz."
             echo "Use the exact PyTorch build version and a compatible CUDA variant."
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Test the archived C library with the supplied runtime installer
+        run: ./tools/release/docker_package_c.sh test
       - name: Upload artifact
+        id: archive
         uses: actions/upload-artifact@v7
         with:
           # The nightly download URL includes the artifact name.
-          name: &c-package libdeepmd_c-0-libdeepmd_c.tar.gz
+          name: libdeepmd_c-0-libdeepmd_c.tar.gz
           path: build/release/libdeepmd_c.tar.gz
-      - name: Test C library
-        run: ./tools/release/docker_package_c.sh test
-      - name: Release
-        uses: softprops/action-gh-release@v3
-        if: startsWith(github.ref, 'refs/tags/')
-        with:
-          files: build/release/libdeepmd_c.tar.gz
+          if-no-files-found: error
+
   test_c:
     name: Test building from C library
     needs: [build_c]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
+      - id: versions
+        run: cat tools/build/versions.env >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ steps.versions.outputs.PYTHON_VERSION }}
       - name: Download artifact
         uses: actions/download-artifact@v8
         with:
-          name: *c-package
+          artifact-ids: ${{ needs.build_c.outputs.artifact_id }}
+          merge-multiple: true
       - run: tar -vxzf ./libdeepmd_c.tar.gz
-      - name: Test C library
-        run: ./tools/build/build_from_c.sh
+      - name: Build clients with the extracted C library
         env:
           DEEPMD_C_ROOT: ${{ github.workspace }}/libdeepmd_c
+        run: |
+          tools/build/build_cc.sh
+          cmake --build build/sdk --target lammps
+      - name: Compile and run an independent C consumer
+        run: |
+          cmake -S tests/integration/packaging/c_consumer -B build/c-consumer \
+            -DDeePMD_DIR="$PWD/build/install/lib/cmake/DeePMD"
+          cmake --build build/c-consumer
+          build/c-consumer/deepmd_c_consumer

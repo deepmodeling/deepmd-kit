@@ -149,18 +149,11 @@ _DPA4_VERSIONS: dict[str, dict[str, Any]] = {
 }
 
 # === DPA4.5 ===
-# DPA4 with bounded extrapolation and reallocated capacity, set through DPA4
-# options alone. The density floor and the read-out normalization bound the
-# response of the network where the geometry leaves the training data; the
-# density floor is eight times the mean neighborhood density that training
-# measures on its data, so an atom with a single neighbor weighs about as much
-# as one neighbor of a bulk shell on any dataset. The grid nets work on the
-# sphere slice of the rotation-group grid (``kmax`` 0) without the
-# post-aggregation message branch, and the time saved pays for added blocks.
-# The atoms carry wider features than the messages between neighbors
-# (``focus_dim``), the early blocks run at a lower degree and with a shallower
-# message core than the last, which reads out. The model is invariant under
-# spatial inversion as well as rotation (``parity``).
+# The density floor is measured in units of the mean envelope mass over
+# training environments. With kmax=0, the rotation grid reduces to a sphere.
+# Parity enforces inversion symmetry in addition to rotational symmetry.
+# For both DPA4.5 and DPA4C, vacuum_ref applies to outputs whose isolated
+# atom references are supplied in preset_out_bias.
 _DPA45_GRADES: dict[str, dict[str, dict[str, Any]]] = {
     "nano": {
         "descriptor": {
@@ -234,11 +227,7 @@ _DPA45_GRADES: dict[str, dict[str, dict[str, Any]]] = {
         },
     },
 }
-# The charge/spin embedding belongs to the architecture of this family, which
-# conditions the descriptor on the state of the frame. The neutral singlet is
-# the state of a frame whose data carries none. The fitting references every
-# atom to the isolated atom of its type, which takes effect on a model whose
-# input gives the isolated-atom energies (``preset_out_bias``).
+# Frames without an explicit charge and spin multiplicity use a neutral singlet.
 _DPA45_VERSIONS: dict[str, dict[str, Any]] = {
     "v20261111": {
         "descriptor": {
@@ -316,10 +305,6 @@ _DPA4C_VERSIONS: dict[str, dict[str, Any]] = {
         "descriptor": {"basis_type": "gaussian/fix"},
         "grades": tuple(_DPA4C_GRADES),
     },
-    # The neighborhood floor of DPA4.5, set in units of the mean envelope mass
-    # of the training data, and its fitting, which references every atom to
-    # the isolated atom of its type and takes effect on a model whose input
-    # gives the isolated-atom energies (``preset_out_bias``).
     "v20261111": {
         "descriptor": {"basis_type": "gaussian/fix", "density_floor": 8.0},
         "fitting_net": {"vacuum_ref": True},

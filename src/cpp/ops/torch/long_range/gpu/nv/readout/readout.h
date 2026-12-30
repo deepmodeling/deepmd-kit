@@ -2,7 +2,6 @@
 #pragma once
 
 #include <ATen/core/Tensor.h>
-#include <ATen/ops/from_blob.h>
 #include <c10/cuda/CUDAStream.h>
 
 #include <algorithm>
@@ -11,19 +10,9 @@
 #include <optional>
 
 #include "local_node_extent.h"
+#include "long_range/gpu/nv/response.h"
 
 namespace deepmd::long_range {
-
-// A zero-row domain can supply a null pointer. Its device is determined
-// by the caller's workspace, never inferred from the borrowed address.
-inline at::Tensor workspace_view(void* data,
-                                 at::IntArrayRef size,
-                                 const at::TensorOptions& options) {
-  return at::for_blob(data, size)
-      .options(options)
-      .target_device(options.device())
-      .make_tensor();
-}
 
 // Types, coordinates and validity bits span the extended domain. Only the
 // owned prefix supplies sources to the interaction. The submitting stream
@@ -114,19 +103,6 @@ struct FeatureReadout {
   std::function<void(const Features&, const Gradient&)> accumulate;
   std::function<void(const Gradient&)> inject_vector;
   FeatureRequest request{};
-};
-
-// The total strain derivative is reduced before rounding the atomic
-// shares. Its value is independent of the requested atomic outputs.
-struct InteractionTerms {
-  at::Tensor atom_energy, force, atom_virial, frame_virial;
-};
-
-// The explicit terms enter the epilogue. The derivative with respect to the
-// projected sources feeds the descriptor pullback when forces are requested.
-struct FieldResponse {
-  InteractionTerms terms;
-  at::Tensor derivative;
 };
 
 // The sources are ready on the compute stream. The local work may consume

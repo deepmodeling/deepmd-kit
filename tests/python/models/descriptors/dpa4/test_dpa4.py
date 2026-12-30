@@ -2,9 +2,6 @@
 
 import copy
 import os
-from contextlib import (
-    nullcontext,
-)
 from unittest import (
     mock,
 )
@@ -26,8 +23,8 @@ from deepmd.execution.descriptors.dpa4 import (
 from deepmd.execution.runtime import (
     env,
 )
-from deepmd.execution.runtime.env import (
-    PRECISION_DICT,
+from deepmd.execution.runtime.precision import (
+    precision_scope,
 )
 
 from .....cases.data.neighbor_lists import (
@@ -38,7 +35,9 @@ from .....cases.models.dpa4 import (
 )
 
 
-def make_descriptor(nt, sel, rcut, **overrides) -> DescrptDPA4:
+def make_descriptor(
+    nt: int, sel: int | list[int], rcut: float | list[float], **overrides: object
+) -> DescrptDPA4:
     kwargs = {
         "ntypes": nt,
         "sel": sel,
@@ -58,7 +57,9 @@ def make_descriptor(nt, sel, rcut, **overrides) -> DescrptDPA4:
     return DescrptDPA4(**kwargs)
 
 
-def active_descriptor(nt, sel, rcut, **overrides) -> DescrptDPA4:
+def active_descriptor(
+    nt: int, sel: int | list[int], rcut: float | list[float], **overrides: object
+) -> DescrptDPA4:
     """Return a descriptor whose zero-initialized residual projections are set.
 
     A fresh descriptor reads out the type embedding alone, so outputs that
@@ -101,20 +102,6 @@ DPA45_OPTIONS = [
         id="o3_node_cartesian",
     ),
 ]
-
-
-@pytest.fixture(scope="module")
-def plain_features() -> torch.Tensor:
-    """Share only the detached reference features across architecture cases."""
-    inputs = TestCaseSingleFrameWithNlist()
-    inputs.setUp()
-    plain = active_descriptor(inputs.nt, inputs.sel_mix, inputs.rcut).to(env.DEVICE)
-    with torch.no_grad():
-        return plain(
-            torch.tensor(inputs.coord_ext, dtype=torch.float64, device=env.DEVICE),
-            torch.tensor(inputs.atype_ext, device=env.DEVICE),
-            torch.tensor(inputs.nlist, device=env.DEVICE),
-        )[0]
 
 
 class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
@@ -191,17 +178,24 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         )
 
     @pytest.mark.parametrize("options", DPA45_OPTIONS)
-    def test_consistency_with_options(
-        self, options: dict, plain_features: torch.Tensor
-    ) -> None:
-        """Each option matches dpmodel, survives the record and changes the output."""
+    def test_consistency_with_options(self, options: dict) -> None:
+        """Each configuration survives serialization and agrees with dpmodel."""
         options = {"rcut": self.rcut, **options}
         dd0 = active_descriptor(self.nt, self.sel_mix, **options).to(self.device)
         config = dd0.serialize()["config"]
         for key, value in options.items():
             assert config[key] == value, key
-        features = self._assert_consistent(dd0, True, str(options))
-        assert (features - plain_features).abs().max() > 1e-6
+        if "mixing_layers" in options:
+            assert [len(block.so2_conv.so2_linears) for block in dd0.blocks] == options[
+                "mixing_layers"
+            ]
+        if "readout_layers" in options:
+            assert len(dd0.readout_pre_layers) + 1 == options["readout_layers"]
+        if "use_env_seed" in options:
+            assert (dd0.env_seed_embedding is not None) is options["use_env_seed"]
+        if "readout_norm" in options:
+            assert (dd0.readout_norm is not None) is options["readout_norm"]
+        self._assert_consistent(dd0, True, str(options))
 
     def test_environment_seed_width_is_independent_of_node_width(self) -> None:
         """The environment seed keeps its FiLM output width with a narrower edge MLP."""
@@ -240,16 +234,20 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         for cls in (DescrptDPA4, DPDescrptDPA4):
             assert cls.deserialize(copy.deepcopy(record)).parity == native
 
+    def _inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            torch.tensor(self.coord_ext, dtype=torch.float64, device=self.device),
+            torch.tensor(self.atype_ext, dtype=torch.int64, device=self.device),
+            torch.tensor(self.nlist, dtype=torch.int64, device=self.device),
+        )
+
     def _assert_consistent(
         self, dd0: DescrptDPA4, use_mapping: bool, err_msg: str
-    ) -> torch.Tensor:
+    ) -> None:
         """Compare a descriptor with its round-trip copy and the dpmodel one."""
-        dtype = PRECISION_DICT["float64"]
-        coord_ext = torch.tensor(self.coord_ext, dtype=dtype, device=self.device)
-        atype_ext = torch.tensor(self.atype_ext, dtype=int, device=self.device)
-        nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
+        coord_ext, atype_ext, nlist = self._inputs()
         mapping = (
-            torch.tensor(self.mapping, dtype=int, device=self.device)
+            torch.tensor(self.mapping, dtype=torch.int64, device=self.device)
             if use_mapping
             else None
         )
@@ -271,8 +269,8 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
             self.nlist,
             mapping=self.mapping if use_mapping else None,
         )[0]
-        # CPU: strict same-math parity; CUDA: ULP / nondeterministic reduction slack
-        if self.device == "cpu" or str(self.device) == "cpu":
+        # Parallel GPU reductions can accumulate in a different order.
+        if self.device.type == "cpu":
             rtol, atol = 1e-12, 1e-14
         else:
             rtol, atol = 1e-10, 1e-12
@@ -284,21 +282,16 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
             err_msg=err_msg,
         )
 
-        return rd0.detach()
-
     def test_default_charge_spin_uses_model_namespace(self) -> None:
         """A device buffer supplies the default without a NumPy round trip."""
-        dtype = PRECISION_DICT["float64"]
-        descriptor = make_descriptor(
+        descriptor = active_descriptor(
             self.nt,
             self.sel_mix,
             self.rcut,
             add_chg_spin_ebd=True,
             default_chg_spin=[-1.0, 3.0],
         ).to(self.device)
-        coord_ext = torch.tensor(self.coord_ext, dtype=dtype, device=self.device)
-        atype_ext = torch.tensor(self.atype_ext, dtype=int, device=self.device)
-        nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
+        coord_ext, atype_ext, nlist = self._inputs()
 
         with mock.patch.object(
             torch.Tensor,
@@ -308,88 +301,52 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
             output = descriptor(coord_ext, atype_ext, nlist)[0]
 
         assert output.device == self.device
-        assert torch.isfinite(output).all()
+        explicit = coord_ext.new_tensor([[-1.0, 3.0]])
+        expected = descriptor(coord_ext, atype_ext, nlist, charge_spin=explicit)[0]
+        alternate = descriptor(
+            coord_ext, atype_ext, nlist, charge_spin=coord_ext.new_tensor([[0.0, 1.0]])
+        )[0]
+        torch.testing.assert_close(output, expected)
+        assert not torch.allclose(output, alternate)
 
-    def test_train_and_eval_amp_switches_are_independent(self) -> None:
-        """Training follows ``use_amp``, evaluation follows ``DP_AMP_INFER``.
+    @pytest.mark.skipif(env.DEVICE.type != "cuda", reason="Autocast requires CUDA.")
+    @pytest.mark.parametrize("infer_amp", [False, True])
+    def test_train_and_eval_amp_switches_are_independent(self, infer_amp: bool) -> None:
+        """Only the interaction blocks use the active training or inference precision."""
+        with mock.patch.dict(os.environ, {"DP_AMP_INFER": str(int(infer_amp))}):
+            descriptor = make_descriptor(
+                self.nt,
+                self.sel_mix,
+                self.rcut,
+                precision="float32",
+                so3_readout="none",
+            ).to(self.device)
+        coord, atype, nlist = self._inputs()
+        modes = []
 
-        The block implementation is stubbed so a CUDA-device test double can
-        exercise the policy on CPU without constructing or executing a CUDA
-        tensor. Neither switch may leak into the other's mode.
-        """
-        block_input = mock.Mock(device=mock.Mock(type="cuda"))
-        block_output = object()
+        def observe(module: torch.nn.Module, args: tuple) -> None:
+            modes.append(
+                torch.get_autocast_dtype("cuda")
+                if torch.is_autocast_enabled("cuda")
+                else None
+            )
 
-        for amp_infer in (False, True):
-            with mock.patch.dict(
-                os.environ, {"DP_AMP_INFER": "1" if amp_infer else "0"}, clear=False
-            ):
-                for use_amp in (False, True):
-                    dd = make_descriptor(
-                        self.nt, self.sel_mix, self.rcut, use_amp=use_amp
-                    )
-                    for training in (False, True):
-                        dd.train(training)
-                        expected = use_amp if training else amp_infer
-                        with (
-                            mock.patch.object(
-                                DPDescrptDPA4,
-                                "_forward_blocks",
-                                return_value=block_output,
-                            ),
-                            mock.patch(
-                                "torch.autocast", return_value=nullcontext()
-                            ) as autocast_mock,
-                        ):
-                            actual = dd._forward_blocks(block_input)
-                        assert actual is block_output
-                        assert autocast_mock.called is expected, (
-                            f"amp_infer={amp_infer} use_amp={use_amp} "
-                            f"training={training}"
-                        )
-
-    def test_random_gamma_train_eval_gate(self) -> None:
-        """Only a training forward pass enables random local rotations.
-
-        The descriptor is roll-equivariant, so the edge-cache builder's
-        argument exposes the augmentation even when the output is unchanged.
-        """
-        import deepmd.dpmodel.descriptor.dpa4 as dpa4_mod
-
-        dtype = PRECISION_DICT["float64"]
-        dd0 = make_descriptor(
-            self.nt,
-            self.sel_mix,
-            self.rcut,
-            random_gamma=True,  # the default in production configs
-        ).to(self.device)
-        coord_ext = torch.tensor(self.coord_ext, dtype=dtype, device=self.device)
-        atype_ext = torch.tensor(self.atype_ext, dtype=int, device=self.device)
-        nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
-
-        captured: list[bool] = []
-        orig = dpa4_mod._edge_cache_from_arrays
-
-        def spy(*args, **kwargs):
-            captured.append(kwargs["random_gamma"])
-            return orig(*args, **kwargs)
-
-        with mock.patch.object(dpa4_mod, "_edge_cache_from_arrays", spy):
-            dd0.train()
-            dd0(coord_ext, atype_ext, nlist)
-            assert captured[-1] is True
-            # Eval mode: fixed gamma, deterministic forwards.
-            dd0.eval()
-            r1 = dd0(coord_ext, atype_ext, nlist)[0]
-            r2 = dd0(coord_ext, atype_ext, nlist)[0]
-            assert captured[-1] is False
-            assert torch.equal(r1, r2)
-            # dpmodel reference: no training mode, never rolls even with
-            # random_gamma=True.
-            dd2 = DPDescrptDPA4.deserialize(dd0.serialize())
-            assert dd2._in_training_mode() is False
-            dd2.call(self.coord_ext, self.atype_ext, self.nlist)
-            assert captured[-1] is False
+        layers = [descriptor.blocks[0], descriptor.output_ffn]
+        handles = [layer.register_forward_pre_hook(observe) for layer in layers]
+        try:
+            for training in (True, False):
+                descriptor.train(training)
+                modes.clear()
+                with precision_scope(torch.float32 if infer_amp else torch.bfloat16):
+                    output = descriptor(coord.float(), atype, nlist)[0]
+                assert torch.isfinite(output).all()
+                assert modes == [
+                    torch.bfloat16 if training != infer_amp else None,
+                    None,
+                ]
+        finally:
+            for handle in handles:
+                handle.remove()
 
     def test_random_gamma_draw_obeys_torch_rng_state(self) -> None:
         """The train-mode roll must be drawn by torch, on the edge device.
@@ -399,21 +356,18 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         """
         import deepmd.dpmodel.descriptor.dpa4_nn.edge_cache as ec_mod
 
-        dtype = PRECISION_DICT["float64"]
         dd0 = make_descriptor(self.nt, self.sel_mix, self.rcut, random_gamma=True).to(
             self.device
         )
         dd0.train()
-        coord_ext = torch.tensor(self.coord_ext, dtype=dtype, device=self.device)
-        atype_ext = torch.tensor(self.atype_ext, dtype=int, device=self.device)
-        nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
+        coord_ext, atype_ext, nlist = self._inputs()
 
         def _rolled_quat() -> torch.Tensor:
             """One train-mode forward's post-roll edge quaternion."""
             captured: list[torch.Tensor] = []
             orig = ec_mod.quaternion_multiply
 
-            def spy(a, b):
+            def spy(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
                 out = orig(a, b)
                 captured.append(out)
                 return out
@@ -423,28 +377,33 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
             assert captured, "the random roll never ran"
             return captured[0].detach().clone()
 
-        torch.manual_seed(20260725)
-        q_a = _rolled_quat()
-        torch.manual_seed(20260725)
-        q_b = _rolled_quat()
-        torch.testing.assert_close(q_a, q_b, rtol=0.0, atol=0.0)
+        with torch.random.fork_rng():
+            torch.manual_seed(20260725)
+            q_a = _rolled_quat()
+            torch.manual_seed(20260725)
+            q_b = _rolled_quat()
+            torch.testing.assert_close(q_a, q_b, rtol=0.0, atol=0.0)
 
-        # anti-vacuity: a constant gamma would satisfy the replay check alone
-        torch.manual_seed(20260726)
-        assert not torch.allclose(q_a, _rolled_quat())
-        # drawn on the edge device, no host round-trip
-        assert q_a.device.type == self.device.type
+            # A second seed distinguishes a replayable draw from a fixed angle.
+            torch.manual_seed(20260726)
+            assert not torch.allclose(q_a, _rolled_quat())
+            assert q_a.device.type == self.device.type
+        with mock.patch.object(
+            ec_mod, "quaternion_multiply", wraps=ec_mod.quaternion_multiply
+        ) as roll:
+            dd0.eval()
+            first = dd0(coord_ext, atype_ext, nlist)[0]
+            assert torch.equal(first, dd0(coord_ext, atype_ext, nlist)[0])
+            reference = DPDescrptDPA4.deserialize(dd0.serialize())
+            reference.call(self.coord_ext, self.atype_ext, self.nlist)
+            assert not roll.called
 
     def test_exported_features_and_traced_gradients(self) -> None:
         """Graph capture preserves both a geometry-dependent readout and its derivative."""
         descriptor = (
             active_descriptor(self.nt, self.sel_mix, self.rcut).to(self.device).eval()
         )
-        inputs = (
-            torch.tensor(self.coord_ext, dtype=torch.float64, device=self.device),
-            torch.tensor(self.atype_ext, device=self.device),
-            torch.tensor(self.nlist, device=self.device),
-        )
+        inputs = self._inputs()
 
         def evaluate(
             coord: torch.Tensor, types: torch.Tensor, neighbors: torch.Tensor

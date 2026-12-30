@@ -20,19 +20,25 @@ In the CPU example with `quickstart/dpa4c.json`, it falls from about 0.286 eV to
 This example reuses training frames to demonstrate the operation. Use separate calibration and validation sets to estimate transfer accuracy.
 
 The input must be a training checkpoint (`.pt`). For a multi-task checkpoint, supply `--task` with a [stored name or alias](../selection/inspect.md).
-By default the fit uses all frames. Use `-n` to limit the number per system.
+Provide NumPy or HDF5 systems for a data fit. By default the fit makes one pass with the [frame copy counts](../../data/system.md#inputs-and-labels). Use `-n` to limit the number of samples per system.
 [Freeze](../../freeze/freeze.md) the calibrated checkpoint again for deployment.
 
 ## Choose what to fit
 
-For total-energy labels, let $C_{ft}$ count atoms of type $t$ in frame $f$, $b_t$ be the current bias in eV and $E_f$ the complete prediction, including the bias.
+For total-energy labels alone, let $C_{ft}$ count atoms of type $t$ in frame $f$, $b_t$ be the current bias in eV and $E_f$ the complete prediction, including the bias.
 The least-squares targets differ.
 
 | Operation                 | Fitted quantity                                                                                                                                          |
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--mode change` (default) | Fit $C\,\Delta b$ to $E^{\rm ref}-E$ and add $\Delta b$ to $b$. Use this for a trained potential, including analytical or [tabulated](pairtab.md) terms. |
 | `--mode set`              | Fit $C\,b$ to the labels $E^{\rm ref}$ directly. The learned and analytical contributions remain in the resulting prediction.                            |
-| `-b`                      | Assign one absolute energy in eV per type, in `type_map` order. No dataset is required.                                                                  |
+| `-b`                      | Set one bias in eV per type in `type_map` order. No dataset is required.                                                                                 |
 
-With only water stoichiometries, a fit determines $b_{\rm O}+2b_{\rm H}$ per molecule. Independent elemental references require independent compositions or known offsets.
+Atomic labels in `atom_ener.npy` take precedence for each observed type, even if training omitted the atomic energy loss.
+For those types, `change` adds the mean atomic residual to the existing bias and `set` replaces the bias with the mean atomic label.
+To fit composition offsets alone, use a separate calibration dataset with only frame energies.
+
+When fitting a DP model with `--mode set`, DeePMD-kit also recalculates the normalization of fitting inputs such as `fparam` and `aparam`. If their normalization changes, recheck forces and virials as well as energies.
+
+For water with only frame energies, the fit determines $b_{\rm O}+2b_{\rm H}$ per molecule. Independent elemental references require independent compositions or known offsets.
 For a model with `vacuum_ref`, changing the bias also changes the isolated-atom energy. Verify any prescribed references after calibration.

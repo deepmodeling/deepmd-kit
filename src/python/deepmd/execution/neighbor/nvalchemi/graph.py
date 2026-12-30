@@ -12,7 +12,6 @@ from __future__ import (
 
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
 
 if TYPE_CHECKING:
@@ -74,14 +73,10 @@ def nv_matrix_to_ijs(
     frame_idx
         (E,) int64 frame of each edge.
     """
-    _, dst, src, shift = neighbor_matrix_edges(neighbor_matrix, num_neighbors, shifts)
+    dst, src, shift = neighbor_matrix_edges(
+        neighbor_matrix, num_neighbors, shifts, node_index
+    )
     shift = shift.to(torch.int64)
-    if node_index is not None:
-        # Lift both endpoints from the search axis back onto the rectangular
-        # batch, so that the frame and local indices below are the ones every
-        # other builder reports and the caller needs no special case.
-        dst = node_index.index_select(0, dst)
-        src = node_index.index_select(0, src)
     frame_idx = (dst // nloc).to(torch.int64)  # frame of the edge
     center_local = (dst % nloc).to(torch.int64)  # i = center
     src_local = (src % nloc).to(torch.int64)  # j = neighbor
@@ -89,9 +84,9 @@ def nv_matrix_to_ijs(
 
 
 def build_neighbor_graph_nv(
-    coord: Any,
-    atype: Any,
-    box: Any | None,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None,
     rcut: float,
     layout: GraphLayout | None = None,
     *,
@@ -121,19 +116,18 @@ def build_neighbor_graph_nv(
         Whether to reorder every edge field into destination-major form. Implies
         ``with_csr=True``.
     pair_excl
-        Optional :class:`~deepmd.dpmodel.neighbor.graph.graph.PairExcludeMask`
-        for model-level ``pair_exclude_types``. When given,
-        :func:`apply_pair_exclusion` is applied after the geometric search. ``None``
-        (default) leaves all geometrically valid edges present.
+        Optional :class:`~deepmd.dpmodel.neighbor.exclusions.PairExcludeMask`
+        applied after the search. By default all geometrically valid edges
+        are retained.
     compact
-        Passed to :func:`apply_pair_exclusion`; see that function for details.
-        Ignored when ``pair_excl`` is ``None``.
+        With a nonempty exclusion list, remove masked edges from storage
+        if True. If False, retain the slots and mark excluded pairs inactive.
 
     Returns
     -------
     graph
-        The carry-all :class:`NeighborGraph` over the LOCAL atoms, ``edge_vec``
-        recomputed differentiably from the (normalized) ``coord``/``box``.
+        The local graph with displacements differentiable with respect to
+        the coordinates and cell.
 
     Raises
     ------
@@ -144,35 +138,26 @@ def build_neighbor_graph_nv(
     nf, nloc = atype.shape[:2]
     coord = coord.reshape(nf, nloc, 3)
 
-    if nloc == 0:
-        empty_i = torch.zeros((0,), dtype=torch.int64, device=device)
-        empty_S = torch.zeros((0, 3), dtype=torch.int64, device=device)
-        return neighbor_graph_from_ijs(
-            empty_i,
-            empty_i,
-            empty_S,
-            coord,
-            box,
-            empty_i,
-            torch.full((nf,), nloc, dtype=torch.int64, device=device),
-            layout=layout,
-            with_csr=with_csr,
-            canonicalize=canonicalize,
-        )
-
     # Exclude padded centers and neighbors before the search. Otherwise a
     # single padded frame can widen every row of the candidate matrix.
     atype_flat = torch.as_tensor(atype, device=device).reshape(nf * nloc)
     node_index = torch.nonzero(atype_flat >= 0, as_tuple=False).flatten()
-    coord, cell, neighbor_matrix, num_neighbors, shifts = nv_search_matrix(
-        coord, box, rcut, node_index=node_index
-    )
-
-    # The geometric search and differentiable displacements use the same
-    # in-cell images, indexed on the original rectangular batch.
-    center_local, src_local, shift, frame_idx = nv_matrix_to_ijs(
-        neighbor_matrix, num_neighbors, shifts, nloc, node_index=node_index
-    )
+    if node_index.numel():
+        # An unpadded batch already has the search layout. Its frame offsets
+        # and width are known without a device reduction.
+        if node_index.numel() == atype_flat.numel():
+            node_index = None
+        coord, cell, matrix, counts, shifts = nv_search_matrix(
+            coord, box, rcut, node_index=node_index
+        )
+        # Use the search images on the original rectangular batch.
+        center_local, src_local, shift, frame_idx = nv_matrix_to_ijs(
+            matrix, counts, shifts, nloc, node_index=node_index
+        )
+    else:
+        center_local = src_local = frame_idx = node_index
+        shift = node_index.reshape(0, 3)
+        cell = None if box is None else box.to(coord)
 
     graph = neighbor_graph_from_ijs(
         center_local,

@@ -2,8 +2,6 @@ find_package(SWIG REQUIRED COMPONENTS javascript)
 include(UseSWIG)
 
 set(node_package_dir "${CMAKE_CURRENT_BINARY_DIR}/package")
-set(node_headers
-    "$<TARGET_PROPERTY:${LIB_DEEPMD_C},INTERFACE_INCLUDE_DIRECTORIES>")
 set_source_files_properties(deepmd.i PROPERTIES CPLUSPLUS ON
                                                 USE_SWIG_DEPENDENCIES ON)
 swig_add_library(
@@ -24,16 +22,17 @@ set_target_properties(
              SUFFIX ".node"
              LIBRARY_OUTPUT_DIRECTORY "$<1:${node_package_dir}/build/Release>"
              SWIG_COMPILE_OPTIONS -node
-             SWIG_INCLUDE_DIRECTORIES "${node_headers}")
+             SWIG_USE_TARGET_INCLUDE_DIRECTORIES TRUE)
 if(APPLE)
   target_link_options(deepmd_nodejs PRIVATE "LINKER:-undefined,dynamic_lookup")
 endif()
 
-foreach(file IN ITEMS package.json index.js README.md yarn.lock prepublish.py)
+foreach(file IN ITEMS package.json index.js README.md prepublish.py)
   configure_file("${file}" "${node_package_dir}/${file}" COPYONLY)
 endforeach()
 
-# Published packages unpack the release library below the application module.
+# Run python package/prepublish.py <version> to stage the npm release in
+# release/. Its C library is unpacked inside the installed module.
 set(node_includes "./libdeepmd_c/include")
 set(node_library
     "<(module_root_dir)/libdeepmd_c/lib/${CMAKE_SHARED_LIBRARY_PREFIX}${LIB_DEEPMD_C}${CMAKE_SHARED_LIBRARY_SUFFIX}"
@@ -50,7 +49,8 @@ if(DEEPMD_INSTALL_SDK AND NOT DEEPMD_C_ROOT)
       "\${CMAKE_INSTALL_PREFIX}/lib/$<TARGET_FILE_NAME:${LIB_DEEPMD_C}>")
   install(SCRIPT "${node_binding}" ${DEEPMD_SDK_COMPONENT})
 else()
-  set(node_includes "${node_headers}")
+  set(node_includes
+      "$<TARGET_PROPERTY:${LIB_DEEPMD_C},INTERFACE_INCLUDE_DIRECTORIES>")
   set(node_library "$<TARGET_FILE:${LIB_DEEPMD_C}>")
   add_custom_command(
     OUTPUT "${node_package_dir}/binding.gyp"

@@ -2,6 +2,9 @@
 """Training input parsing, normalization and reference documentation."""
 
 import json
+from collections.abc import (
+    Mapping,
+)
 from copy import (
     copy,
     deepcopy,
@@ -45,19 +48,38 @@ from deepmd.config.arguments.plugin import (
     argument_scope,
 )
 from deepmd.config.arguments.training import (
-    _check_enable_amp,
     training_args,
 )
 from deepmd.config.arguments.validation import (
     validate_full_validation_config,
     validating_args,
 )
+from deepmd.config.branches import (
+    task_aliases,
+)
+from deepmd.config.bridging import (
+    resolve_task_options,
+)
 from deepmd.config.compat import (
     drop_retired_defaults,
 )
+from deepmd.config.learning_rate import (
+    training_stop_lr,
+)
+from deepmd.config.precision import (
+    AmpSchedule,
+)
+from deepmd.config.presets import (
+    MODEL_PRESETS,
+)
 from deepmd.config.schema import (
     with_data_groups,
+    with_loss_schema,
     with_model_presets,
+)
+from deepmd.config.training import (
+    check_task_names,
+    validate_task_choices,
 )
 
 
@@ -69,7 +91,9 @@ def j_loader(filename: str | Path) -> dict[str, Any]:
     elif path.suffix.endswith(("yml", "yaml")):
         load = yaml.safe_load
     else:
-        raise TypeError("config file must be json, or yaml/yml")
+        raise TypeError(
+            f"Unsupported input file {str(path)!r}. Use a .json, .yaml or .yml file."
+        )
     with path.open() as stream:
         return load(stream)
 
@@ -95,21 +119,12 @@ def _multi_model_args(model: Argument) -> Argument:
     )
 
 
-def _multi_loss_args() -> Argument:
-    loss_dict = loss_args()
-    loss_dict.name = "loss_dict"
-    loss_dict.repeat = True
-    loss_dict.fold_subdoc = True
-    loss_dict.doc = "Loss definitions keyed by task name."
-    return loss_dict
-
-
 def _sections(model: Argument, multi_task: bool) -> list[Argument]:
     return [
         _multi_model_args(model) if multi_task else model,
         learning_rate_args(fold_subdoc=multi_task),
         optimizer_args(fold_subdoc=multi_task),
-        _multi_loss_args() if multi_task else loss_args(),
+        loss_args(multi_task=multi_task),
         training_args(multi_task=multi_task),
         validating_args(),
     ]
@@ -131,6 +146,24 @@ def gen_args_multi_task() -> Argument:
     )
 
 
+def gen_preset_doc() -> str:
+    """Describe model presets and overrides for online and offline references."""
+    names = ", ".join(f"``{name}``" for name in MODEL_PRESETS)
+    return (
+        "Set ``model.preset`` to select an architecture by case-insensitive name. "
+        "A preset supplies model settings only. Explicit lists, including "
+        "``type_map``, replace entire lists. Override individual ``descriptor`` and "
+        "``fitting_net`` fields by keeping the component type or using an alias "
+        "of that type. Changing the type replaces the entire component. "
+        "A preset beside ``model_dict`` supplies defaults for all tasks and for "
+        "descriptors and fitting networks referenced in ``shared_dict``. "
+        "Individual tasks can select their own presets. On restart, "
+        "each task uses the architecture recorded in the checkpoint. "
+        "Check ``out.json`` for the resolved settings. "
+        f"Installed presets are {names}."
+    )
+
+
 def gen_doc(
     *,
     make_anchor: bool = True,
@@ -139,12 +172,13 @@ def gen_doc(
     **kwargs: Any,
 ) -> str:
     """Render the input argument documentation as reStructuredText."""
-    return "\n\n".join(
+    sections = (
         section.gen_doc(
             make_anchor=make_anchor or make_link, make_link=make_link, **kwargs
         )
         for section in gen_args(multi_task=multi_task)
     )
+    return "\n\n".join((gen_preset_doc(), *sections))
 
 
 def gen_json(multi_task: bool = False) -> str:
@@ -154,13 +188,7 @@ def gen_json(multi_task: bool = False) -> str:
 
 @argument_scope()
 def gen_json_schema(multi_task: bool = False) -> str:
-    """Generate JSON schema.
-
-    Returns
-    -------
-    str
-        JSON schema.
-    """
+    """Generate a JSON Schema that accepts unexpanded presets and data groups."""
     model = model_args()
     arg = Argument(
         "DeePMD-kit",
@@ -168,7 +196,10 @@ def gen_json_schema(multi_task: bool = False) -> str:
         _sections(model, multi_task),
         doc=f"DeePMD-kit {__version__}",
     )
-    schema = with_data_groups(generate_json_schema(arg), multi_task)
+    schema = with_loss_schema(
+        with_data_groups(generate_json_schema(arg), multi_task),
+        multi_task,
+    )
     model_schema = (
         generate_json_schema(model) if multi_task else schema["properties"]["model"]
     )
@@ -182,34 +213,81 @@ def _copy_default(argument: Argument, record: dict[str, Any], path: list[str]) -
         record[argument.name] = deepcopy(value)
 
 
+def _copy_input(value: Any) -> Any:
+    """Copy each occurrence of a YAML alias before adding context-specific defaults."""
+    if isinstance(value, dict):
+        return {key: _copy_input(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_input(item) for item in value]
+    return value
+
+
 @argument_scope()
 def normalize(
     data: dict[str, Any],
     multi_task: bool = False,
     *,
     check: bool = True,
+    pretrained: bool = False,
 ) -> dict[str, Any]:
-    """Normalize config values and optionally run strict schema checks."""
-    training = data.get("training", {})
-    _check_enable_amp(training.get("enable_amp"))
-    if "model_prob_policy" in training and (
-        not multi_task or len(data.get("model", {}).get("model_dict", {})) < 2
-    ):
-        raise ValueError("training.model_prob_policy requires at least two tasks")
+    """Normalize training options, preserving pretrained expert slots on transfer."""
+    raw_training = data.get("training")
+    if isinstance(raw_training, Mapping):
+        AmpSchedule.parse(raw_training.get("enable_amp"))
     base = Argument("base", dict, gen_args(multi_task=multi_task))
-    data = base.normalize_value(data, trim_pattern="_*")
+    # Model and data checks can run without a training schedule. The training
+    # entry point requires the starting rate before opening any datasets.
+    base.sub_fields["learning_rate"].optional = True
+    data = _copy_input(data)
+    model = data.get("model")
+    if isinstance(model, dict):
+        if multi_task and isinstance(model.get("model_dict"), dict):
+            for task in model["model_dict"].values():
+                resolve_task_options(task)
+        else:
+            resolve_task_options(model)
+    data = base.normalize_value(data, inplace=True, trim_pattern="_*")
+    model = data.get("model")
+    tasks = model.get("model_dict", {}) if isinstance(model, Mapping) else {}
+    if multi_task:
+        if "loss_dict" not in data and isinstance(tasks, Mapping):
+            data["loss_dict"] = base.sub_fields["loss_dict"].normalize_value(
+                {key: {} for key in tasks}
+            )
+    elif "loss" not in data:
+        data["loss"] = base.sub_fields["loss"].normalize_value({})
     # Repeated sections reuse one Argument. dargs inserts its mutable
     # defaults by reference, even across otherwise independent branches.
     base.traverse_value(data, key_hook=_copy_default)
     drop_retired_defaults(data)
+    learning_rate = data.get("learning_rate")
+    if isinstance(learning_rate, dict):
+        learning_rate["stop_lr"] = training_stop_lr(learning_rate)
+
+    training = data.get("training", {})
+    if multi_task and check and isinstance(tasks, Mapping):
+        check_task_names(
+            tasks,
+            "training.data_dict",
+            training.get("data_dict", {}) if isinstance(training, Mapping) else None,
+        )
+        if "loss_dict" in data:
+            check_task_names(tasks, "loss_dict", data["loss_dict"])
+    if not check:
+        validate_task_choices(
+            training if isinstance(training, Mapping) else {},
+            len(tasks) if multi_task and isinstance(tasks, Mapping) else 1,
+        )
     normalize_training_groups(
-        data.get("training", {}),
+        training,
         base.sub_fields["training"],
         multi_task=multi_task,
         check=check,
     )
     if check:
         base.check_value(data, strict=True)
+        if multi_task:
+            task_aliases(tasks)
     validate_full_validation_config(data, multi_task=multi_task)
-    check_model_config(data)
+    check_model_config(data, pretrained=pretrained)
     return data

@@ -1,35 +1,32 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""
-Autograd operator and entry point wiring the fused CuTe kernels into the SeZM
-SO(2) convolution value path.
+"""CuTe-DSL SO(2) value path for inference and coordinate gradients.
 
-:class:`_SO2ValuePathFunction` runs the fused forward kernel (saving only the
-small inputs ``x``, ``D_to_m``, ``Kc``) and, on the force path, recomputes the
-value path in the fused backward kernel -- so the per-edge ``E x D_m x C``
-intermediates stay off DRAM across the whole autograd graph. :func:`make_cute_value_path`
-builds the per-convolution entry :class:`_CuteSO2ValuePath`, which computes the
-radial-/scalar-only tensors (``D_to_m``, ``Kc``, ``rad_feat``) in ordinary
-autograd, invokes the operator to produce the pre-focus-compete local features
-and the pre-mixing ``l = 0`` scalar, and applies the focus competition -- exactly
-as the reference path does. The two runners share a packed layout
-whose lifetime follows the convolution parameters and their device.
+The backward pass recomputes the value path from x, src, D_to_m and Kc.
+The two runners share frozen weights whose lifetime follows the convolution
+parameters and device. Ordinary autograd handles the radial projection,
+Wigner row selection and focus competition outside the fused operator.
 """
 
 from __future__ import (
     annotations,
 )
 
-from dataclasses import (
-    dataclass,
-)
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
+    project_wigner,
+)
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import SO2Convolution as SO2ConvolutionDP
 from deepmd.execution.bindings.module import (
     cached_inference_weights,
+)
+from deepmd.execution.kernels.dispatch import (
+    backend_device,
 )
 from deepmd.execution.kernels.dpa4.so2 import (
     gate_weights,
@@ -37,8 +34,13 @@ from deepmd.execution.kernels.dpa4.so2 import (
     uniform_mixer,
 )
 
-from .forward import (
+from .program import (
+    LMAX,
+    MMAX,
+    N_GATED,
     SEZM_CUTE_AVAILABLE,
+    PackedWeights,
+    value_path_supported_on_device,
 )
 
 if TYPE_CHECKING:
@@ -57,32 +59,15 @@ if SEZM_CUTE_AVAILABLE:
         ForwardRunner,
     )
 
-# Validated configuration of the fused operator: the deployed three-layer
-# ``[gated, gated, identity]`` mixing stack in the ``lmax = 3, mmax = 1`` layout.
-_SUPPORTED_LMAX = 3
-_SUPPORTED_MMAX = 1
-_SUPPORTED_LAYERS = 3
-
-
-@dataclass(frozen=True)
-class _PackedWeights:
-    """Contiguous operands shared by both directions of the CuTe value path."""
-
-    so2_w: torch.Tensor  # (L, F, D_m*Cf, D_m*Cf)
-    gate_w: torch.Tensor  # (L, F, Cf, lmax*Cf)
-    channel_basis: torch.Tensor  # (C_wide,)
-    expand: torch.Tensor  # (D_m - 1,)
-
 
 @torch.no_grad()
-def _pack_weights(conv: SO2Convolution) -> _PackedWeights:
-    """Pack dense SO(2) weights and the zero gate of the final identity layer."""
-    gates = gate_weights(conv, differentiable=False)
-    return _PackedWeights(
+def _pack_weights(conv: SO2Convolution) -> PackedWeights:
+    """Pack the three linear maps and the two gate projections."""
+    return PackedWeights(
         so2_w=torch.stack(
             [linear._build_so2_weight().permute(1, 0, 2) for linear in conv.so2_linears]
         ).contiguous(),
-        gate_w=torch.cat((gates, torch.zeros_like(gates[:1]))),
+        gate_w=gate_weights(conv, differentiable=False),
         channel_basis=conv.radial_degree_mixer.channel_basis.detach()
         .reshape(-1)
         .contiguous(),
@@ -95,23 +80,32 @@ class _SO2ValuePathFunction(torch.autograd.Function):
     """Fused CuTe forward with a recompute backward for the force path."""
 
     @staticmethod
-    def forward(ctx, x, d_to_m, kc, src, fwd_runner, bwd_runner):  # noqa: ANN001, ANN205
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        d_to_m: torch.Tensor,
+        kc: torch.Tensor,
+        src: torch.Tensor,
+        fwd_runner: ForwardRunner,
+        bwd_runner: BackwardRunner,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         with torch.no_grad():
             x_local, focus_gate = fwd_runner(
                 x.detach(), src, d_to_m.detach(), kc.detach()
             )
-        ctx.save_for_backward(x, d_to_m, kc)
-        ctx.src = src
+        ctx.save_for_backward(x, src, d_to_m, kc)
         ctx.bwd_runner = bwd_runner
         return x_local, focus_gate
 
     @staticmethod
-    def backward(ctx, grad_local, grad_focus_gate):  # noqa: ANN001, ANN205
-        x, d_to_m, kc = ctx.saved_tensors
+    def backward(
+        ctx: Any, grad_local: torch.Tensor, grad_focus_gate: torch.Tensor
+    ) -> tuple[torch.Tensor | None, ...]:
+        x, src, d_to_m, kc = ctx.saved_tensors
         need = ctx.needs_input_grad
         grad_x, grad_d_to_m, grad_kc = ctx.bwd_runner(
             x.detach(),
-            ctx.src,
+            src,
             d_to_m.detach(),
             kc.detach(),
             grad_local.detach().contiguous(),
@@ -133,58 +127,38 @@ class _CuteSO2ValuePath:
     The convolution is held by reference so the packed weights are extracted
     lazily on the first call (after the checkpoint is loaded) and the kernels are
     compiled on first use.
-
-    Parameters
-    ----------
-    conv : SO2Convolution
-        The owning convolution block.
-    bucket_fwd, threads_fwd, bucket_bwd, threads_bwd, rb, rn : int
-        Fused-kernel launch configuration.
     """
 
-    def __init__(
-        self,
-        conv: SO2Convolution,
-        *,
-        bucket_fwd: int = 32,
-        threads_fwd: int = 1024,
-        bucket_bwd: int = 16,
-        threads_bwd: int = 512,
-        rb: int = 4,
-        rn: int = 4,
-    ) -> None:
+    def __init__(self, conv: SO2Convolution) -> None:
         self._conv = conv
-        self._cfg = {
-            "lmax": conv.lmax,
-            "mmax": conv.mmax,
-            "cf": conv.so2_focus_dim,
-            "n_focus": conv.n_focus,
-            "n_layers": conv.mixing_layers,
-            "rb": rb,
-            "rn": rn,
-        }
-        self._launch = {
-            "bucket_fwd": bucket_fwd,
-            "threads_fwd": threads_fwd,
-            "bucket_bwd": bucket_bwd,
-            "threads_bwd": threads_bwd,
-        }
 
     def _build(self) -> tuple[ForwardRunner, BackwardRunner]:
         weights = _pack_weights(self._conv)
-        forward = ForwardRunner(
-            weights,
-            bucket=self._launch["bucket_fwd"],
-            threads=self._launch["threads_fwd"],
-            **self._cfg,
+        cf, nf = self._conv.so2_focus_dim, self._conv.n_focus
+        return ForwardRunner(weights, cf, nf), BackwardRunner(weights, cf, nf)
+
+    def _runtime_supported(
+        self,
+        x: torch.Tensor,
+        edge_cache: EdgeCache,
+        radial_feat: torch.Tensor,
+    ) -> bool:
+        """Verify runtime device, precision and layout before launching CuTe."""
+        conv = self._conv
+        if (
+            x.dtype != torch.float32
+            or radial_feat.ndim != 3
+            or radial_feat.dtype != torch.float32
+            or edge_cache.D_full is None
+            or edge_cache.D_full.dtype != torch.float32
+            or conv.so2_linears[0].weight_m0.dtype != torch.float32
+            or conv.radial_degree_mixer.channel_basis.dtype != torch.float32
+            or torch.is_autocast_enabled(x.device.type)
+        ):
+            return False
+        return value_path_supported_on_device(
+            conv.so2_focus_dim, conv.n_focus, x.device
         )
-        backward = BackwardRunner(
-            weights,
-            bucket=self._launch["bucket_bwd"],
-            threads=self._launch["threads_bwd"],
-            **self._cfg,
-        )
-        return forward, backward
 
     def __call__(
         self,
@@ -212,31 +186,36 @@ class _CuteSO2ValuePath:
             slice is consumed by the attention aggregation.
         """
         conv = self._conv
+        if not self._runtime_supported(x, edge_cache, radial_feat):
+            return SO2ConvolutionDP._local_message(conv, x, edge_cache, radial_feat)
         forward, backward = cached_inference_weights(
             conv, self._build, device=x.device, layout=("cute",)
         )
         src = edge_cache.src
 
-        # === Step 1. Radial-/scalar-only tensors (kept in ordinary autograd) ===
-        d_to_m = edge_cache.D_full[
-            :, : conv.ebed_dim_full, : conv.ebed_dim_full
-        ].index_select(
-            1,
+        # === Step 1. Project Wigner rows and assemble the radial kernel ===
+        d_to_m = project_wigner(
+            edge_cache.D_full,
             conv.coeff_index_m,
-        )
-        rad_feat = radial_feat[:, conv.degree_index_m, :]
-        rad_feat = conv.radial_hidden_proj(rad_feat)
+            edge_cache.D_to_m_cache,
+            conv.lmax,
+            conv.mmax,
+            axis=1,
+        ).contiguous()
+        rad_feat = conv.radial_hidden_proj(radial_feat)
         mixer = conv.radial_degree_mixer
         kernel_flat = mixer._project_radial(rad_feat)
         compact = kernel_flat.view(src.shape[0], mixer.degree_kernel_size, mixer.rank)
-        kc = mixer._scatter_rank_kernel(compact).squeeze(-1)
+        # The scatter places edges on the unit-stride axis. CuTe marks the
+        # final degree axis as unit-stride for every bucket size.
+        kc = mixer._scatter_degree_kernel(compact).squeeze(-1).contiguous()
 
-        # === Step 2. Fused value path -> pre-focus-compete local + l=0 scalar ===
+        # === Step 2. Compute local features and the scalar for focus competition ===
         x_local, focus_gate = _SO2ValuePathFunction.apply(
             x, d_to_m, kc, src, forward, backward
         )
 
-        # === Step 3. Cross-focus softmax competition (rotation-free scalars) ===
+        # === Step 3. Apply cross-focus softmax weights ===
         if conv.focus_compete and conv.n_focus > 1:
             alpha = conv._focus_alpha(focus_gate)
             x_local = x_local * alpha.to(dtype=x_local.dtype).unsqueeze(-1).unsqueeze(
@@ -245,13 +224,29 @@ class _CuteSO2ValuePath:
         return x_local, rad_feat
 
 
-def _is_supported(conv: SO2Convolution) -> bool:
+def _target_device(
+    conv: SO2Convolution, device: torch.device | str | None = None
+) -> torch.device:
+    """Resolve the execution device used to validate CuTe CTA resources."""
+    if device is not None:
+        return backend_device(device)
+    if conv.so2_linears:
+        param_device = conv.so2_linears[0].weight_m0.device
+        if param_device.type == "cuda":
+            return param_device
+    return backend_device()
+
+
+def _is_supported(
+    conv: SO2Convolution, *, device: torch.device | str | None = None
+) -> bool:
     """Return whether ``conv`` matches the validated fused-operator configuration."""
     if (
-        conv.lmax != _SUPPORTED_LMAX
-        or conv.mmax != _SUPPORTED_MMAX
-        or conv.mixing_layers != _SUPPORTED_LAYERS
+        conv.lmax != LMAX
+        or conv.mmax != MMAX
+        or conv.mixing_layers != N_GATED + 1
         or conv.edge_cartesian
+        or not conv.needs_local_frame
         or conv.node_wise_grid_product is not None
         # The fused operator gathers only the source rows.
         or conv.two_source_message
@@ -265,6 +260,10 @@ def _is_supported(conv: SO2Convolution) -> bool:
         and conv.radial_hidden_proj is not None
         and mixing_stack_supported(conv)
         and conv.so2_linears[0].weight_m0.dtype == torch.float32
+        and mixer.channel_basis.dtype == torch.float32
+        and value_path_supported_on_device(
+            conv.so2_focus_dim, conv.n_focus, _target_device(conv, device)
+        )
     )
 
 

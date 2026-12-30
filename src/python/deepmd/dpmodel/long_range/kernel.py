@@ -150,7 +150,7 @@ class BaseInteractionKernel(NativeOP, PluginRegistry, registry="interaction kern
         Returns
         -------
         Array
-            The transformed kernel with the shape of ``k_sq``, in Å³.
+            The transformed kernel with the shape of ``k_sq``, in Å².
         """
         raise NotImplementedError
 
@@ -342,18 +342,16 @@ class LESKernel(BaseInteractionKernel):
         # erf(alpha r)/r is the interaction of two Gaussian charge clouds of
         # width 1/(sqrt(2) alpha); its transform is the damped Coulomb
         # 4 pi exp(-k^2 / 4 alpha^2) / k^2.
-        alpha = self._row_values(xp.exp(self._parameter("log_alpha", k_sq)), k_sq)
+        alpha = self._row_values(self.coefficients(k_sq)["alpha"], k_sq)
         return 4.0 * np.pi * xp.exp(-k_sq / (4.0 * alpha * alpha)) / k_sq
 
     def contact_value(self, like: Array) -> Array:
-        xp = array_api_compat.array_namespace(like)
-        alpha = xp.exp(self._parameter("log_alpha", like))
+        alpha = self.coefficients(like)["alpha"]
         return 2.0 * alpha / np.sqrt(np.pi)
 
     def dipole_contact_value(self, like: Array) -> Array:
         """Return the isotropic dipole self-interaction -K''(0) in Å⁻³."""
-        xp = array_api_compat.array_namespace(like)
-        alpha = xp.exp(self._parameter("log_alpha", like))
+        alpha = self.coefficients(like)["alpha"]
         return (4.0 / (3.0 * math.sqrt(math.pi))) * alpha**3
 
     def kspace_cutoff(self, tolerance: float = 1e-8) -> float:

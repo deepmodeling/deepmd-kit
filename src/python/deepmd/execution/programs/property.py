@@ -12,8 +12,8 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-    _extend_graph_aparam,
+from deepmd.dpmodel.atomic_model.geometry import (
+    extend_graph_aparam,
 )
 from deepmd.dpmodel.model.edge_transform_output import (
     reduce_atomic_outputs,
@@ -59,10 +59,7 @@ def evaluate_property(
     compiler: CompiledRegion | None = None,
 ) -> dict[str, torch.Tensor]:
     """Evaluate a task's property head without differentiating physical coordinates."""
-    if aparam is not None and graph.n_local is not None and aparam.ndim == 3:
-        aparam = _extend_graph_aparam(
-            aparam, graph.n_node, graph.n_local, atype.shape[0]
-        )
+    aparam = extend_graph_aparam(aparam, graph.n_node, graph.n_local, atype.shape[0])
     inputs = _Inputs(descriptor, atype, live, graph.n_node, fparam, aparam)
     if compiler is None:
         return _readout(learned, inputs, request)

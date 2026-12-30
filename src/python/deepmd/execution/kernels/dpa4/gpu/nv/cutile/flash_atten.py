@@ -10,20 +10,8 @@ value is written to DRAM.
 
 The forward grid is one block per destination node walking that node's CSR
 segment, which is deterministic and avoids the atomic scatter that would
-serialize on the order of a hundred colliding edges per atom. The backward is
-edge major -- every gradient it produces is per edge -- so it needs no topology
-at all.
-
-Operator boundary
------------------
-The kernel is exposed as a functional ``custom_op`` paired with an explicit
-closed-form backward operator, so it survives the ``make_fx`` force-autograd
-trace and can be replayed under :func:`torch.no_grad` when the frozen inference
-graph runs. A closed form -- rather than a nested :func:`torch.autograd.grad` --
-is required because the backward operator is dispatched below autograd during
-that replay. A ``custom_op`` is opaque to Inductor: nothing inside it fuses with
-the surrounding graph and its buffers are invisible to the memory planner, so
-only tensors that must cross the boundary do.
+serialize on the order of a hundred colliding edges per atom. The backward
+pass reads the destination index of each edge and needs no CSR traversal.
 """
 
 from __future__ import (
@@ -31,6 +19,9 @@ from __future__ import (
 )
 
 import math
+from functools import (
+    lru_cache,
+)
 from typing import (
     TYPE_CHECKING,
 )
@@ -49,11 +40,11 @@ from .codegen import (
     Emitter,
     generated_module,
     kernel_variant,
+    next_pow2,
 )
 from .indexing import (
+    Rotation,
     SO2TileLayout,
-    m_major_index,
-    rotation_pairs,
 )
 
 if TYPE_CHECKING:
@@ -64,37 +55,17 @@ if TYPE_CHECKING:
 if CUTILE_AVAILABLE:
     import cuda.tile as ct
 
-__all__ = ["build_row_ptr", "flash_atten_aggregate"]
+__all__ = ["flash_atten_aggregate", "flash_layout_supported"]
 
 
-def build_row_ptr(sorted_key: Tensor, n_nodes: int) -> Tensor:
-    """Build CSR row offsets ``(N + 1,)`` from an ascending segment key.
-
-    Parameters
-    ----------
-    sorted_key : Tensor
-        Segment key of each edge in ascending order, ``(E,)``.
-    n_nodes
-        Number of segments. May be a ``SymInt``, which keeps the node axis
-        unspecialized under ``make_fx``.
-
-    Returns
-    -------
-    Tensor
-        Segment offsets in int32.
-
-    Notes
-    -----
-    ``searchsorted`` on the sorted key is the traceable, allocation-light way to
-    obtain segment boundaries: it lowers cleanly under ``make_fx`` and needs no
-    data-dependent control flow. The offsets are int32 because a ``range`` whose
-    bounds and step disagree in width fails tile-compiler verification, and every
-    kernel here derives its segment loop bounds from these offsets.
-    """
-    boundaries = torch.arange(
-        n_nodes + 1, device=sorted_key.device, dtype=sorted_key.dtype
+def flash_layout_supported(focus_dim: int, n_head: int) -> bool:
+    """Each tile holds one full focus divided into equal attention heads."""
+    return (
+        focus_dim > 0
+        and focus_dim == next_pow2(focus_dim)
+        and n_head > 0
+        and focus_dim % n_head == 0
     )
-    return torch.searchsorted(sorted_key, boundaries).to(torch.int32)
 
 
 _HEADER = '''# SPDX-License-Identifier: LGPL-3.0-or-later
@@ -119,21 +90,13 @@ def _generate(
     n_head: int,
     block_edges: int,
     segment_edges: int,
-    rescale: list[float],
 ) -> str:
     """Return the source of the aggregation forward and backward kernels."""
     cf = layout.focus_dim
     c_wide = n_focus * cf
     head_dim = cf // n_head
     n_row = layout.n_m0 + layout.n_m1
-    pairs = rotation_pairs(layout.lmax)
-    coeff = m_major_index(layout.lmax)
-    by_full: dict[int, list[tuple[int, int]]] = {}
-    by_row: dict[int, list[tuple[int, int]]] = {}
-    for slot, (reduced, full) in enumerate(pairs):
-        by_full.setdefault(full, []).append((slot, reduced))
-        by_row.setdefault(reduced, []).append((slot, full))
-    full_rows = sorted(by_full)
+    rotation = Rotation(layout.lmax)
 
     source = [
         _HEADER.format(
@@ -148,41 +111,25 @@ def _generate(
         )
     ]
 
-    def emit_coefficients(emit: Emitter, index: str) -> None:
+    def emit_coefficients(emit: Emitter, width: str, *, contiguous: bool) -> None:
         """Load the transposed rotation coefficients of one edge tile."""
-        for slot, (reduced, full) in enumerate(pairs):
-            emit(
-                f"d{slot} = ct.reshape(ct.load_advanced_indexing(wigner_t,"
-                f" ({index}, ct.Slice({full * layout.dim + coeff[reduced]}, 1)),"
-                " padding_mode=ct.PaddingMode.ZERO), (BE, 1))"
-            )
+        for slot, (_, dense, full) in enumerate(rotation.entries):
+            if contiguous:
+                emit(
+                    f"d{slot} = ct.reshape(ct.load(wigner_t, (edge, {full}, {dense}),"
+                    f" ({width}, 1, 1), padding_mode=ct.PaddingMode.ZERO),"
+                    f" ({width}, 1))"
+                )
+            else:
+                emit(
+                    f"d{slot} = ct.reshape(ct.load_advanced_indexing(wigner_t,"
+                    f" (entry, ct.Slice({full}, 1), ct.Slice({dense}, 1)),"
+                    f" padding_mode=ct.PaddingMode.ZERO), ({width}, 1))"
+                )
 
-    def head_weight(focus: int) -> str:
-        """Return the per-edge attention weight of one focus stream.
-
-        The weight is one scalar per attention head, broadcast over that head's
-        channels; with a single head the broadcast is over the whole stream.
-        """
+    def emit_head_masks(emit: Emitter) -> None:
         if n_head == 1:
-            return (
-                f"ct.reshape(ct.load_advanced_indexing(alpha, (entry,"
-                f" ct.Slice({focus * n_head}, 1)),"
-                " padding_mode=ct.PaddingMode.ZERO), (BE, 1))"
-            )
-        parts = [
-            f"ct.reshape(ct.load_advanced_indexing(alpha, (entry,"
-            f" ct.Slice({focus * n_head + head}, 1)),"
-            " padding_mode=ct.PaddingMode.ZERO), (BE, 1))"
-            for head in range(n_head)
-        ]
-        return " + ".join(f"{part} * head{head}" for head, part in enumerate(parts))
-
-    # === Forward: one block per destination node ===
-    emit = Emitter()
-    emit("node = ct.bid(0)")
-    emit("start = ct.load(row_ptr, (node,), (1,)).item()")
-    emit("stop = ct.load(row_ptr, (node + 1,), (1,)).item()")
-    if n_head > 1:
+            return
         for head in range(n_head):
             lo, hi = head * head_dim, (head + 1) * head_dim
             emit(
@@ -191,51 +138,69 @@ def _generate(
                 f" & (ct.arange(CF, dtype=ct.int32) < {hi}), 1.0, 0.0"
                 ").reshape((1, CF))"
             )
+
+    def head_weight(focus: int, width: str) -> str:
+        """Broadcast a single head or restrict each weight to its channels."""
+        parts = [
+            f"ct.reshape(ct.load_advanced_indexing(alpha, (entry,"
+            f" ct.Slice({focus * n_head + head}, 1)),"
+            f" padding_mode=ct.PaddingMode.ZERO), ({width}, 1))"
+            for head in range(n_head)
+        ]
+        if n_head == 1:
+            return parts[0]
+        return " + ".join(f"{part} * head{head}" for head, part in enumerate(parts))
+
+    def emit_local_rows(emit: Emitter, focus: int) -> None:
+        for reduced in range(n_row):
+            emit(
+                f"v{reduced} = ct.load_advanced_indexing(xlocal,"
+                f" (entry, ct.Slice({focus * n_row * cf + reduced * cf}, CF)),"
+                " padding_mode=ct.PaddingMode.ZERO)"
+            )
+
+    # === Forward: one block per destination node ===
+    emit = Emitter()
+    emit("node = ct.bid(0)")
+    emit("start = ct.load(row_ptr, (node,), (1,)).item()")
+    emit("stop = ct.load(row_ptr, (node + 1,), (1,)).item()")
+    emit_head_masks(emit)
+    for full in range(layout.dim):
+        emit(f"scale{full} = ct.load(rescale, ({full},), (1,)).item()")
     for focus in range(n_focus):
-        for full in full_rows:
+        for full in range(layout.dim):
             emit(f"acc{focus}_{full} = ct.zeros((CF,), dtype=ct.float32)")
     emit("for position in range(start, stop, BS):")
-    inner = Emitter(indent="        ")
+    inner = Emitter(emit)
     inner("slot = position + ct.arange(BS, dtype=ct.int32)")
     inner("live = slot < stop")
     inner(
         "entry = ct.gather(order, ct.where(live, slot, stop - 1), check_bounds=False)"
     )
-    emit_coefficients(inner, "entry")
+    emit_coefficients(inner, "BS", contiguous=False)
     for focus in range(n_focus):
-        inner(f"weight = ct.where(live.reshape((BS, 1)), {head_weight(focus)}, 0.0)")
-        for reduced in range(n_row):
-            inner(
-                f"v{reduced} = ct.load_advanced_indexing(xlocal,"
-                f" (entry, ct.Slice({focus * n_row * cf + reduced * cf}, CF)),"
-                " padding_mode=ct.PaddingMode.ZERO)"
-            )
-        for full in full_rows:
+        weight = head_weight(focus, "BS")
+        inner(f"weight = ct.where(live.reshape((BS, 1)), {weight}, 0.0)")
+        emit_local_rows(inner, focus)
+        for full in range(layout.dim):
             terms = " + ".join(
-                f"d{slot} * v{reduced}" for slot, reduced in by_full[full]
+                f"d{slot} * v{reduced}" for slot, reduced in rotation.by_full[full]
             )
             inner(
                 f"acc{focus}_{full} = acc{focus}_{full} + ct.sum(({terms}) * weight,"
-                f" axis=0) * {rescale[full]!r}"
+                f" axis=0) * scale{full}"
             )
-    emit.extend([line[4:] for line in inner.lines])
     for focus in range(n_focus):
         for full in range(layout.dim):
-            if full in by_full:
-                emit(
-                    f"ct.store(out, (node, {full}, {focus}, 0),"
-                    f" ct.reshape(acc{focus}_{full}, (1, 1, 1, CF)))"
-                )
-            else:
-                emit(
-                    f"ct.store(out, (node, {full}, {focus}, 0),"
-                    " ct.reshape(ct.zeros((CF,), dtype=ct.float32), (1, 1, 1, CF)))"
-                )
+            emit(
+                f"ct.store(out, (node, {full}, {focus}, 0),"
+                f" ct.reshape(acc{focus}_{full}, (1, 1, 1, CF)))"
+            )
     source.append(
         emit.render(
             "\n@ct.kernel",
             [
-                "def flash_forward(xlocal: BigArray, wigner_t: BigArray, alpha,",
+                "def flash_forward(xlocal: BigArray, wigner_t: BigArray, rescale, alpha,",
                 "                  order, row_ptr, out: BigArray):",
                 '    """Rotate back, weight and reduce one destination node."""',
             ],
@@ -247,43 +212,34 @@ def _generate(
     emit("edge = ct.bid(0)")
     emit("entry = edge * BE + ct.arange(BE, dtype=ct.int32)")
     emit("dstn = ct.load(dsts, (edge,), (BE,), padding_mode=ct.PaddingMode.ZERO)")
-    if n_head > 1:
-        for head in range(n_head):
-            lo, hi = head * head_dim, (head + 1) * head_dim
-            emit(
-                f"head{head} = ct.where("
-                f"(ct.arange(CF, dtype=ct.int32) >= {lo})"
-                f" & (ct.arange(CF, dtype=ct.int32) < {hi}), 1.0, 0.0"
-                ").reshape((1, CF))"
-            )
-    emit_coefficients(emit, "entry")
+    emit_head_masks(emit)
+    for full in range(layout.dim):
+        emit(f"scale{full} = ct.load(rescale, ({full},), (1,)).item()")
+    emit_coefficients(emit, "BE", contiguous=True)
     for focus in range(n_focus):
         emit("")
         emit(f"# === Focus stream {focus} ===")
-        emit(f"weight = {head_weight(focus)}")
-        for full in full_rows:
+        emit(f"weight = {head_weight(focus, 'BE')}")
+        for full in range(layout.dim):
             emit(
                 f"g{full} = ct.load_advanced_indexing(gout,"
                 f" (dstn, ct.Slice({(full * n_focus + focus) * cf}, CF)),"
-                f" padding_mode=ct.PaddingMode.ZERO) * {rescale[full]!r}"
+                f" padding_mode=ct.PaddingMode.ZERO) * scale{full}"
             )
-        for reduced in range(n_row):
-            emit(
-                f"v{reduced} = ct.load_advanced_indexing(xlocal,"
-                f" (entry, ct.Slice({focus * n_row * cf + reduced * cf}, CF)),"
-                " padding_mode=ct.PaddingMode.ZERO)"
-            )
+        emit_local_rows(emit, focus)
         # The message is linear in the local feature, in the rotation and in the
         # weight, so each gradient is the product of the other two contracted
         # over the axes it does not carry.
         for reduced in range(n_row):
-            terms = " + ".join(f"d{slot} * g{full}" for slot, full in by_row[reduced])
+            terms = " + ".join(
+                f"d{slot} * g{full}" for slot, full in rotation.by_row[reduced]
+            )
             emit(
                 f"ct.store_advanced_indexing(gxlocal,"
                 f" (entry, ct.Slice({focus * n_row * cf + reduced * cf}, CF)),"
                 f" weight * ({terms}))"
             )
-        for slot, (reduced, full) in enumerate(pairs):
+        for slot, (reduced, _, full) in enumerate(rotation.entries):
             emit(f"gd{slot}_{focus} = ct.sum(weight * g{full} * v{reduced}, axis=1)")
         for head in range(n_head):
             # The weight gradient contracts the rotated-back message against the
@@ -293,11 +249,12 @@ def _generate(
                 "ct.sum(g{} * ({}){}, axis=1)".format(
                     full,
                     " + ".join(
-                        f"d{slot} * v{reduced}" for slot, reduced in by_full[full]
+                        f"d{slot} * v{reduced}"
+                        for slot, reduced in rotation.by_full[full]
                     ),
                     span,
                 )
-                for full in full_rows
+                for full in range(layout.dim)
             )
             emit(
                 f"ct.store(galpha, (edge, {focus}, {head}),"
@@ -305,17 +262,17 @@ def _generate(
             )
     emit("")
     emit("# === Rotation gradient, summed over the focus streams that share it ===")
-    for slot, (reduced, full) in enumerate(pairs):
+    for slot, (_, dense, full) in enumerate(rotation.entries):
         total = " + ".join(f"gd{slot}_{focus}" for focus in range(n_focus))
         emit(
-            f"ct.store(gwigner_t, (edge, {full}, {coeff[reduced]}),"
+            f"ct.store(gwigner_t, (edge, {full}, {dense}),"
             f" ct.reshape({total}, (BE, 1, 1)))"
         )
     source.append(
         emit.render(
             "\n@ct.kernel",
             [
-                "def flash_backward(xlocal: BigArray, wigner_t: BigArray, alpha,",
+                "def flash_backward(xlocal: BigArray, wigner_t: BigArray, rescale, alpha,",
                 "                   dsts, gout: BigArray, gxlocal: BigArray,",
                 "                   gwigner_t: BigArray, galpha):",
                 '    """Emit the local-feature, rotation and attention-weight gradients."""',
@@ -325,11 +282,11 @@ def _generate(
     return "".join(source)
 
 
+@lru_cache
 def _module(
     layout: SO2TileLayout,
     n_focus: int,
     n_head: int,
-    rescale: tuple[float, ...],
     block_edges: int,
     segment_edges: int,
 ) -> ModuleType:
@@ -344,14 +301,27 @@ def _module(
     )
     return generated_module(
         stem,
-        _generate(layout, n_focus, n_head, block_edges, segment_edges, list(rescale)),
+        _generate(layout, n_focus, n_head, block_edges, segment_edges),
     )
+
+
+def _validate_wigner(wigner_t: Tensor, layout: SO2TileLayout) -> None:
+    """Check that ``wigner_t`` carries dense blocks covering ``layout.dim``."""
+    if (
+        wigner_t.ndim != 3
+        or wigner_t.shape[1] < layout.dim
+        or wigner_t.shape[2] < layout.dim
+    ):
+        raise ValueError(
+            "expected transposed Wigner blocks with shape (E, D_w, D_w) and "
+            f"D_w >= {layout.dim}, got {tuple(wigner_t.shape)}"
+        )
 
 
 def _launch_forward(
     x_local: Tensor,
     wigner_t: Tensor,
-    rescale: tuple[float, ...],
+    rescale: Tensor,
     alpha: Tensor,
     order: Tensor,
     row_ptr: Tensor,
@@ -366,10 +336,10 @@ def _launch_forward(
     x_local : Tensor
         Per-focus local features, ``(E, F, D_m, Cf)``.
     wigner_t : Tensor
-        Transposed block-diagonal Wigner-D per edge, ``(E, D, D)``.
-    rescale : tuple[float, ...]
-        Inverse-rotation degree rescale, one entry per full-basis row. Baked into
-        the kernel, so a configuration change regenerates it.
+        Transposed block-diagonal Wigner-D per edge, ``(E, D_w, D_w)`` with
+        ``D_w >= D``.
+    rescale : Tensor
+        Inverse-rotation scale on the compute device, one per full-basis row.
     alpha : Tensor
         Envelope-gated softmax weight, ``(E, F, H)``.
     order : Tensor
@@ -386,19 +356,24 @@ def _launch_forward(
     Tensor
         Ungated aggregate ``(N, D, C_wide)``.
     """
+    _validate_wigner(wigner_t, layout)
     n_node = row_ptr.shape[0] - 1
+    n_edge = x_local.shape[0]
+    if n_node == 0 or n_edge == 0:
+        return x_local.new_zeros((n_node, layout.dim, n_focus * layout.focus_dim))
     out = x_local.new_empty((n_node, layout.dim, n_focus, layout.focus_dim))
     config = tile_config("flash_fwd", layout.key, device=x_local.device)
     block_edges = tile_config("flash_bwd", layout.key, device=x_local.device).tile
-    module = _module(layout, n_focus, n_head, rescale, block_edges, config.tile)
+    module = _module(layout, n_focus, n_head, block_edges, config.tile)
     ct.launch(
         torch.cuda.current_stream(x_local.device),
         (n_node,),
         kernel_variant(module.flash_forward, **config.hints),
         (
-            x_local.reshape(x_local.shape[0], -1),
-            wigner_t.reshape(wigner_t.shape[0], -1),
-            alpha.reshape(alpha.shape[0], -1),
+            x_local.reshape(n_edge, -1),
+            wigner_t,
+            rescale,
+            alpha.reshape(n_edge, -1),
             order.to(torch.int32),
             row_ptr.to(torch.int32),
             out,
@@ -411,7 +386,7 @@ def _launch_backward(
     grad_out: Tensor,
     x_local: Tensor,
     wigner_t: Tensor,
-    rescale: tuple[float, ...],
+    rescale: Tensor,
     alpha: Tensor,
     dst: Tensor,
     layout: SO2TileLayout,
@@ -419,20 +394,24 @@ def _launch_backward(
     n_head: int,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Return the local-feature, rotation and attention-weight gradients."""
+    _validate_wigner(wigner_t, layout)
     n_edge = x_local.shape[0]
     grad_local = torch.empty_like(x_local)
     grad_wigner = torch.zeros_like(wigner_t)
     grad_alpha = torch.empty_like(alpha)
+    if n_edge == 0:
+        return grad_local, grad_wigner, grad_alpha
     config = tile_config("flash_bwd", layout.key, device=x_local.device)
     segment_edges = tile_config("flash_fwd", layout.key, device=x_local.device).tile
-    module = _module(layout, n_focus, n_head, rescale, config.tile, segment_edges)
+    module = _module(layout, n_focus, n_head, config.tile, segment_edges)
     ct.launch(
         torch.cuda.current_stream(x_local.device),
         (math.ceil(n_edge / config.tile),),
         kernel_variant(module.flash_backward, **config.hints),
         (
             x_local.reshape(n_edge, -1),
-            wigner_t.reshape(n_edge, -1),
+            wigner_t,
+            rescale,
             alpha.reshape(n_edge, -1),
             dst.to(torch.int32),
             grad_out.reshape(grad_out.shape[0], -1),
@@ -457,11 +436,11 @@ def _flash_op(
     n_head: int,
 ) -> Tensor:
     n_focus, focus_dim = x_local.shape[1], x_local.shape[3]
-    layout = SO2TileLayout(lmax=lmax, focus_dim=focus_dim, n_layers=2)
+    layout = SO2TileLayout(lmax=lmax, focus_dim=focus_dim)
     return _launch_forward(
         x_local.contiguous(),
         wigner_dt,
-        tuple(rescale.tolist()),
+        rescale,
         alpha.contiguous(),
         order.contiguous(),
         row_ptr.contiguous(),
@@ -491,12 +470,12 @@ def _flash_bwd_op(
     n_head: int,
 ) -> tuple[Tensor, Tensor, Tensor]:
     n_focus, focus_dim = x_local.shape[1], x_local.shape[3]
-    layout = SO2TileLayout(lmax=lmax, focus_dim=focus_dim, n_layers=2)
+    layout = SO2TileLayout(lmax=lmax, focus_dim=focus_dim)
     return _launch_backward(
         grad_out.contiguous(),
         x_local.contiguous(),
         wigner_dt,
-        tuple(rescale.tolist()),
+        rescale,
         alpha.contiguous(),
         dst,
         layout,

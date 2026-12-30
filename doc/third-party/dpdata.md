@@ -4,6 +4,11 @@ Install [dpdata](https://github.com/deepmodeling/dpdata) 0.2.7 or later in
 the DeePMD-kit environment. Use `System.predict` to make a separate labeled
 system while keeping the input frames and any reference labels intact.
 
+The `dp` driver passes only coordinates, the cell and fixed atom types.
+Use it when any model defaults describe every frame. For per-frame
+types, charge and multiplicity, magnetic moments or other model inputs,
+use [`DeepPot.predict`](../inference/python.md#supply-model-conditions).
+
 ## Predict the water frames
 
 Run this in the `water` directory from the {doc}`quick start <../getting-started/quick_start>`.
@@ -32,15 +37,18 @@ prediction, especially if two data sources number elements differently.
 For an isolated system, set `nopbc` in the input system so the driver ignores
 the cell.
 
+Pass each complete `System` to the same open predictor to allow batching.
+Add other `dpdata.System` instances to `systems` for additional trajectories.
+
 ```python
 from deepmd.infer import DeepPot
 
+systems = [frames]
 with DeepPot("model.pt2") as potential:
-    for frame in frames:
-        result = frame.predict(potential, driver="dp")
-        print(result["energies"][0])
+    for system in systems:
+        result = system.predict(potential, driver="dp")
+        print(result["energies"])
 ```
 
-For frames from one trajectory, pass the entire system to `predict` to
-allow batching. To compare against reference labels and compute errors,
+To compare against reference labels and compute errors,
 use [`dp test`](../test/test.md).

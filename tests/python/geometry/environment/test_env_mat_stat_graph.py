@@ -17,6 +17,9 @@ from deepmd.dpmodel.descriptor import (
     DescrptSeA,
     DescrptSeR,
 )
+from deepmd.dpmodel.descriptor.repflows import (
+    DescrptBlockRepflows,
+)
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
@@ -26,11 +29,12 @@ from deepmd.dpmodel.neighbor.exclusions import (
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
-from deepmd.dpmodel.stats.env_mat import (
-    EnvMatStatSe,
-)
-from deepmd.dpmodel.stats.environment import (
+from deepmd.dpmodel.stats import (
     StatItem,
+)
+from deepmd.dpmodel.stats.env_mat import (
+    EnvMatStat,
+    merge_env_stat,
 )
 
 
@@ -55,30 +59,19 @@ def _assert_moments(item: StatItem, values: np.ndarray) -> None:
     )
 
 
-@pytest.mark.parametrize(
-    ("descriptor_type", "exclude_types", "pair_exclude_types"),
-    [
-        (DescrptSeA, [], []),
-        (DescrptSeA, [], [(0, 1)]),
-        (DescrptSeA, [(0, 1)], []),
-        (DescrptSeR, [(0, 0)], [(1, 1)]),
-        (DescrptDPA1, [], []),
-        (DescrptDPA1, [], [(0, 1)]),
-    ],
-)
-def test_input_stats_match_dense_environment(
+def _check_input_stats(
     descriptor_type: type[DescrptSeA | DescrptSeR | DescrptDPA1],
     exclude_types: list[tuple[int, int]],
     pair_exclude_types: list[tuple[int, int]],
-) -> None:
+) -> tuple[np.ndarray, np.ndarray]:
     """Check raw moments and stored normalization against explicit padded rows."""
     sample = _sample()
     atype = sample["atype"]
     radial_only = descriptor_type is DescrptSeR
     if descriptor_type is DescrptDPA1:
         descriptor = DescrptDPA1(
-            6.0, 0.5, 2, ntypes=2, attn_layer=0, exclude_types=exclude_types
-        ).se_atten
+            6.0, 0.5, [1, 1], ntypes=2, attn_layer=0, exclude_types=exclude_types
+        )
     else:
         sel = [10, 10] if radial_only else [1, 1]
         descriptor = descriptor_type(6.0, 0.5, sel, exclude_types=exclude_types)
@@ -86,6 +79,13 @@ def test_input_stats_match_dense_environment(
         [{**sample, "pair_exclude_types": pair_exclude_types}]
     )
     mean, stddev = descriptor.get_stat_mean_and_stddev()
+
+    if descriptor_type is DescrptDPA1:
+        for values in (mean, stddev):
+            np.testing.assert_array_equal(
+                values, np.broadcast_to(values[:, :1], values.shape)
+            )
+        descriptor = descriptor.se_atten
 
     coord_ext, atype_ext, _, nlist = extend_input_and_build_neighbor_list(
         sample["coord"],
@@ -117,6 +117,32 @@ def test_input_stats_match_dense_environment(
             np.testing.assert_allclose(
                 stddev[i, :, 1:], angular.std(), rtol=1e-15, atol=1e-15
             )
+    return mean, stddev
+
+
+def test_exclusion_levels_match_dense_environment() -> None:
+    """Model and descriptor exclusions remove the same nonzero contributions."""
+    control = _check_input_stats(DescrptSeA, [], [])
+    model = _check_input_stats(DescrptSeA, [], [(0, 1)])
+    descriptor = _check_input_stats(DescrptSeA, [(0, 1)], [])
+    np.testing.assert_allclose(model, descriptor, rtol=1e-14, atol=1e-14)
+    assert not np.allclose(control[1], model[1])
+
+
+@pytest.mark.parametrize(
+    ("descriptor_type", "exclude_types", "pair_exclude_types"),
+    [
+        (DescrptSeR, [(0, 0)], [(1, 1)]),
+        (DescrptDPA1, [], []),
+        (DescrptDPA1, [], [(0, 1)]),
+    ],
+)
+def test_input_stats_match_dense_environment(
+    descriptor_type: type[DescrptSeR | DescrptDPA1],
+    exclude_types: list[tuple[int, int]],
+    pair_exclude_types: list[tuple[int, int]],
+) -> None:
+    _check_input_stats(descriptor_type, exclude_types, pair_exclude_types)
 
 
 def test_cached_statistics_distinguish_radial_parameters(tmp_path: Path) -> None:
@@ -152,9 +178,9 @@ def test_dpa1_block_accepts_missing_box_for_nonperiodic_sample() -> None:
         for key, value in _sample().items()
         if key != "box"
     }
-    missing = EnvMatStatSe(descriptor)
+    missing = EnvMatStat(descriptor)
     missing.load_or_compute_stats([sample])
-    explicit = EnvMatStatSe(descriptor)
+    explicit = EnvMatStat(descriptor)
     explicit.load_or_compute_stats([{**sample, "box": None}])
     np.testing.assert_array_equal(missing(), explicit())
 
@@ -171,3 +197,53 @@ def test_isolated_center_and_absent_type() -> None:
     np.testing.assert_array_equal(block.mean, 0.0)
     np.testing.assert_array_equal(block.stddev[0], 1e-2)
     np.testing.assert_array_equal(block.stddev[1], 1e-1)
+
+
+def test_merge_excluded_slots_with_fixed_scale() -> None:
+    """Excluded slots affect the weighted mean but leave the fixed scale intact."""
+
+    def block() -> DescrptBlockRepflows:
+        return DescrptBlockRepflows(
+            e_rcut=4.0,
+            e_rcut_smth=2.5,
+            e_sel=2,
+            a_rcut=3.0,
+            a_rcut_smth=2.5,
+            a_sel=1,
+            ntypes=1,
+            nlayers=1,
+            n_dim=8,
+            e_dim=8,
+            a_dim=8,
+            set_davg_zero=False,
+            fix_stat_std=0.3,
+        )
+
+    sample = {
+        "atype": np.array([[0, 0]]),
+        "coord": np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]]),
+    }
+    base, link = block(), block()
+    base.compute_input_stats([sample])
+    link.compute_input_stats([{**sample, "pair_exclude_types": [(0, 0)]}])
+    merge_env_stat(base, link, model_prob=0.5)
+    # Each sample has four slots. Only the base contributes two unit values.
+    assert base.stats["r_0"].number == 6
+    np.testing.assert_allclose(base.mean[0, :, 0], 2.0 / 6)
+    np.testing.assert_array_equal(base.stddev, 0.3)
+
+
+def test_duplicate_sample_doubles_counts() -> None:
+    """Duplicating a periodic sample leaves its population mean and variance unchanged."""
+    base, link = [DescrptSeA(6.0, 0.5, [10, 10], seed=seed) for seed in (1, 2)]
+    sample = _sample()
+    base.compute_input_stats([sample])
+    link.compute_input_stats([sample])
+    mean, std = base.get_stat_mean_and_stddev()
+    expected = mean.copy(), std.copy()
+    counts = {key: stat.number for key, stat in base.stats.items()}
+    merge_env_stat(base, link)
+    assert counts
+    for key, count in counts.items():
+        assert base.stats[key].number == 2 * count
+    np.testing.assert_allclose(base.get_stat_mean_and_stddev(), expected)

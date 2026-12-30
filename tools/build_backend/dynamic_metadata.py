@@ -10,13 +10,10 @@ from typing import (
     Any,
 )
 
-from packaging.version import (
-    Version,
-)
-
 from .config import (
     active_wheel,
     read_pyproject,
+    torch_runtime,
 )
 
 if TYPE_CHECKING:
@@ -56,15 +53,6 @@ def dynamic_metadata(
     dependencies = [
         *project["dependency-groups"]["numpy-reference"],
         backend_cfg["nvalchemi"],
+        *(config.runtime_requires if config else torch_runtime()),
     ]
-    if config and config.runtime_requires:
-        dependencies.extend(config.runtime_requires)
-    else:
-        dependencies.append(backend_cfg["torch"])
-    if (
-        config is None
-        or config.torch_version is None
-        or config.torch_version >= Version("2.3")
-    ):
-        dependencies.extend((backend_cfg["vesin"], backend_cfg["vesin-torch"]))
     return {"dependencies": dependencies}

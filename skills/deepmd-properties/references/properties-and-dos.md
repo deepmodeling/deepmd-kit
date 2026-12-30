@@ -1,7 +1,11 @@
 # Fit frame properties or a density of states
 
 For either example, run the preparation block in
-`dp skills read deepmd-properties` in a fresh directory.
+`dp skills read deepmd-properties` in a fresh directory. With `dp test -a`,
+provide both frame and site labels. The atomic comparison includes
+every real atom and is reported per system. To restrict it to selected
+sites, apply the same Boolean mask to predictions and references in
+Python.
 
 ## Fit a scalar or several independent scalar columns
 
@@ -17,6 +21,27 @@ the actual frame target in both cases. For example, use a mean for a
 gap and a sum for a total electron count. Every column uses the same
 reduction. Fitting orbital energies and a gap as three columns imposes
 no exact relation between them.
+
+### Prepare the scalar labels and input
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+import numpy as np
+
+np.save("molecule/set.000/gap.npy", [[4.5], [4.3]])
+config = json.loads(Path("base.json").read_text())
+config["model"]["fitting_net"] = {
+    "type": "property", "property_name": "gap", "task_dim": 1,
+    "intensive": True, "neuron": [16, 16], "seed": 2,
+}
+config["loss"] = {"type": "property"}
+Path("property.json").write_text(json.dumps(config, indent=2))
+PY
+```
+
+### Check the scalar prediction
 
 ```bash
 dp train property.json
@@ -44,10 +69,7 @@ The loss supervises frame values. The decomposition into site values
 need not match a separate partition of the observable. Use `dp test -a`
 only with independent atomic references such as `atom_gap.npy` of shape
 `(F, N, K)` in addition to the frame labels. Check
-`check.aproperty.out.0` for one pair per real atom and component. The
-atomic property and DOS tests omit padding and compare every real atom.
-To restrict this comparison to a subset of real atoms, apply the same
-mask to the predictions and references in Python.
+`check.aproperty.out.0` for one pair per real atom and component.
 
 For extensive properties, training divides both prediction and reference
 by the included atom count. The `dp test` comparison uses frame totals.
@@ -88,7 +110,7 @@ sites = np.array([
 ])
 np.save(data / "atom_dos.npy", sites)
 np.save(data / "dos.npy", sites.sum(axis=1))
-config = json.loads(Path("property.json").read_text())
+config = json.loads(Path("base.json").read_text())
 config["model"]["fitting_net"] = {
     "type": "dos", "numb_dos": 4, "neuron": [16, 16], "seed": 2,
 }

@@ -11,6 +11,7 @@ import numpy as np
 from deepmd.data.paths import (
     DPH5Path,
     DPPath,
+    is_lmdb,
     process_systems,
 )
 
@@ -46,32 +47,26 @@ class TestOSPath(PathTest, unittest.TestCase):
         self.tempdir.cleanup()
 
 
-class TestH5Path(PathTest, unittest.TestCase):
+class H5PathTest(unittest.TestCase):
+    mode = "a"
+
     def setUp(self) -> None:
-        self.tempdir = tempfile.TemporaryDirectory()
-        h5file = str((Path(self.tempdir.name) / "testcase.h5").resolve())
-        with h5py.File(h5file, "w"):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        filename = str(Path(tempdir.name) / "testcase.h5")
+        with h5py.File(filename, "w"):
             pass
-        self.path = DPPath(h5file, "a")
-
-    def tearDown(self) -> None:
+        self.path = DPPath(filename, self.mode)
         assert isinstance(self.path, DPH5Path)
-        self.path.root.close()
-        self.tempdir.cleanup()
+        self.addCleanup(self.path.root.close)
 
 
-class TestH5PathReadOnly(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tempdir = tempfile.TemporaryDirectory()
-        h5file = str((Path(self.tempdir.name) / "testcase.h5").resolve())
-        with h5py.File(h5file, "w"):
-            pass
-        self.path = DPPath(h5file, "r")
+class TestH5Path(PathTest, H5PathTest):
+    pass
 
-    def tearDown(self) -> None:
-        assert isinstance(self.path, DPH5Path)
-        self.path.root.close()
-        self.tempdir.cleanup()
+
+class TestH5PathReadOnly(H5PathTest):
+    mode = "r"
 
     def test_write_operations_are_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "read-only"):
@@ -85,6 +80,8 @@ class TestSystemDiscovery(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             direct = root / "direct.lmdb"
+            self.assertTrue(is_lmdb(str(direct)))
+            self.assertFalse(is_lmdb(str(root)))
             direct.mkdir()
             parent = root / "collection"
             nested = parent / "nested" / "frames"

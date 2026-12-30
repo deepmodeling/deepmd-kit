@@ -1,9 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import unittest
-from copy import (
-    deepcopy,
-)
-
 import numpy as np
 
 from deepmd.dpmodel.descriptor.se_e2_a import (
@@ -17,87 +12,28 @@ from deepmd.dpmodel.model.dp_model import (
 )
 
 
-class TestCaseSingleFrameWithoutNlist:
-    def setUp(self) -> None:
-        # nf=2, nloc == 3
-        self.nloc = 3
-        self.nt = 2
-        self.coord = np.array(
-            [
-                [
-                    [0, 0, 0],
-                    [0, 1, 0],
-                    [0, 0, 1],
-                ],
-                [
-                    [1, 0, 1],
-                    [0, 1, 1],
-                    [1, 1, 0],
-                ],
-            ],
-            dtype=np.float64,
+def test_padding_atoms_consistency() -> None:
+    """The mean intensive property only includes real atoms in each frame."""
+    coord = np.array(
+        [
+            [[0, 0, 0], [0, 1, 0], [0, 0, 1]],
+            [[1, 0, 1], [0, 1, 1], [1, 1, 0]],
+        ],
+        dtype=np.float64,
+    )
+    atype = np.array([[0, 0, 1], [1, 1, -1]])
+    cell = np.tile(2.0 * np.eye(3).reshape(1, 9), (2, 1))
+    ds = DescrptSeA(2.2, 0.4, [16, 8], seed=1)
+    ft = PropertyFittingNet(
+        2, ds.get_dim_out(), mixed_types=ds.mixed_types(), intensive=True, seed=2
+    )
+    model = DPModel(ds, ft, type_map=["foo", "bar"])
+    name = model.get_var_name()
+    result = model.call(coord, atype, cell)
+    for i, size in enumerate((3, 2)):
+        single = model.call(
+            coord[i : i + 1, :size], atype[i : i + 1, :size], cell[i : i + 1]
         )
-        self.atype = np.array([[0, 0, 1], [1, 1, 0]], dtype=int).reshape([2, self.nloc])
-        self.cell = 2.0 * np.eye(3).reshape([1, 9])
-        self.cell = np.array([self.cell, self.cell]).reshape(2, 9)
-        self.sel = [16, 8]
-        self.rcut = 2.2
-        self.rcut_smth = 0.4
-        self.atol = 1e-12
-
-
-class TestPaddingAtoms(unittest.TestCase, TestCaseSingleFrameWithoutNlist):
-    def setUp(self):
-        TestCaseSingleFrameWithoutNlist.setUp(self)
-
-    def test_padding_atoms_consistency(self):
-        ds = DescrptSeA(
-            self.rcut,
-            self.rcut_smth,
-            self.sel,
-        )
-        ft = PropertyFittingNet(
-            self.nt,
-            ds.get_dim_out(),
-            mixed_types=ds.mixed_types(),
-            intensive=True,
-        )
-        type_map = ["foo", "bar"]
-        model = DPModel(ds, ft, type_map=type_map)
-        var_name = model.get_var_name()
-        args = [self.coord, self.atype, self.cell]
-        result = model.call(*args)
-        # test intensive
-        np.testing.assert_allclose(
-            result[var_name],
-            np.mean(result[f"atom_{var_name}"], axis=1),
-            atol=self.atol,
-        )
-        # test padding atoms
-        padding_atoms_list = [1, 5, 10]
-        for padding_atoms in padding_atoms_list:
-            coord = deepcopy(self.coord)
-            atype = deepcopy(self.atype)
-            atype_padding = np.pad(
-                atype,
-                pad_width=((0, 0), (0, padding_atoms)),
-                mode="constant",
-                constant_values=-1,
-            )
-            coord_padding = np.pad(
-                coord,
-                pad_width=((0, 0), (0, padding_atoms), (0, 0)),
-                mode="constant",
-                constant_values=0,
-            )
-            args = [coord_padding, atype_padding, self.cell]
-            result_padding = model.call(*args)
-            np.testing.assert_allclose(
-                result[var_name],
-                result_padding[var_name],
-                atol=self.atol,
-            )
-
-
-if __name__ == "__main__":
-    unittest.main()
+        expected = single[f"atom_{name}"][0].mean(axis=0)
+        np.testing.assert_allclose(single[name][0], expected, atol=1e-12)
+        np.testing.assert_allclose(result[name][i], expected, atol=1e-12)

@@ -86,43 +86,14 @@ def test_strided_layouts(layout: str, device: str) -> None:
 
 @pytest.mark.parametrize("sparse_layout", ["coo", "csr"])
 def test_sparse_parameters_rejected_at_bind(sparse_layout: str) -> None:
-    """Unsupported layouts fail clearly at construction and atomic rebind."""
-    first = torch.nn.Linear(2, 2, bias=False)
-    ema = ModelEMA(first, decay=0.5)
-    second = torch.nn.Linear(2, 2, bias=False)
+    """Unsupported layouts fail before any updates."""
+    model = torch.nn.Linear(2, 2, bias=False)
     value = torch.ones(2, 2)
     value = value.to_sparse() if sparse_layout == "coo" else value.to_sparse_csr()
-    second.weight = torch.nn.Parameter(value)
+    model.weight = torch.nn.Parameter(value)
     match = f"weight.*torch.sparse_{sparse_layout}"
     with pytest.raises(ValueError, match=match):
-        ModelEMA(second, decay=0.5)
-    old_plan = ema._update_groups
-    with pytest.raises(ValueError, match=match):
-        ema.rebind(second)
-    assert ema._update_groups is old_plan
-    with torch.no_grad():
-        first.weight.fill_(5.0)
-    expected = ema.shadow_params["weight"].lerp(first.weight.detach(), 0.5)
-    ema.update()
-    torch.testing.assert_close(ema.shadow_params["weight"], expected)
-
-
-@pytest.mark.parametrize("mismatch", ["names", "dtype"])
-def test_rejected_rebind_preserves_plan(mismatch: str) -> None:
-    """Reject changed structure before committing any new parameter references."""
-    first = torch.nn.Linear(2, 2, bias=False)
-    ema = ModelEMA(first, decay=0.5)
-    second = torch.nn.Linear(2, 2, bias=mismatch == "names")
-    if mismatch == "dtype":
-        second.double()
-    expected_error = KeyError if mismatch == "names" else ValueError
-    with pytest.raises(expected_error, match=r"keys|weight"):
-        ema.rebind(second)
-    with torch.no_grad():
-        first.weight.add_(2.0)
-    expected = ema.shadow_params["weight"].lerp(first.weight.detach(), 0.5)
-    ema.update()
-    torch.testing.assert_close(ema.shadow_params["weight"], expected)
+        ModelEMA(model, decay=0.5)
 
 
 def test_multitask_shared_parameters_and_checkpoint() -> None:
@@ -154,8 +125,10 @@ def test_multitask_shared_parameters_and_checkpoint() -> None:
     assert ids == {name: id(tensor) for name, tensor in ema.shadow_params.items()}
     resumed = ModelEMA(models, decay=0.5, state=state)
     before = left.weight.detach().clone()
-    with ema.apply_shadow(models):
+    with pytest.raises(RuntimeError, match="validation failed"), ema.apply_shadow():
         torch.testing.assert_close(left.weight, expected["left.weight"])
+        torch.testing.assert_close(right.bias, expected["right.bias"])
+        raise RuntimeError("validation failed")
     torch.testing.assert_close(left.weight, before)
     ema.update()
     resumed.update()
@@ -174,128 +147,12 @@ def test_multitask_shared_parameters_and_checkpoint() -> None:
 def test_singleton_strides_do_not_disable_foreach() -> None:
     """Size-one strides do not affect dense tensor traversal in foreach."""
     model = torch.nn.Module()
-    model.register_parameter("weight", torch.nn.Parameter(torch.ones(2, 1, 3)))
-    ema = ModelEMA(model, decay=0.5)
     model.weight = torch.nn.Parameter(
-        torch.full((2, 3), 5.0).as_strided((2, 1, 3), (3, 123, 1))
+        torch.ones(2, 3).as_strided((2, 1, 3), (3, 123, 1))
     )
-    ema.rebind(model)
+    ema = ModelEMA(model, decay=0.5)
     assert not ema._update_fallback
+    with torch.no_grad():
+        model.weight.fill_(5.0)
     ema.update()
     torch.testing.assert_close(ema.shadow_params["weight"], torch.full((2, 1, 3), 3.0))
-
-
-def test_rejected_rebind_after_compatible_parameter() -> None:
-    """A late validation error must not partially replace the update plan."""
-    first = torch.nn.Linear(2, 2)
-    second = torch.nn.Linear(2, 2)
-    second.bias = torch.nn.Parameter(torch.ones(1))
-    ema = ModelEMA(first, decay=0.5)
-    with pytest.raises(ValueError, match=r"bias.*shape mismatch"):
-        ema.rebind(second)
-    with torch.no_grad():
-        first.weight.fill_(3.0)
-        first.bias.fill_(5.0)
-        second.weight.fill_(7.0)
-        second.bias.fill_(9.0)
-    expected = {
-        name: ema.shadow_params[name].lerp(param.detach(), 0.5)
-        for name, param in first.named_parameters()
-    }
-    ema.update()
-    for name, tensor in expected.items():
-        torch.testing.assert_close(ema.shadow_params[name], tensor)
-
-
-@pytest.mark.parametrize(
-    "device",
-    [
-        "cpu",
-        pytest.param(
-            "cuda",
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available(), reason="CUDA unavailable"
-            ),
-        ),
-    ],
-)
-def test_colliding_multitask_names_preserve_scalar_order(device: str) -> None:
-    """Colliding flattened keys retain sequential EMA semantics without races."""
-    nested = torch.nn.Module()
-    nested.add_module("b", torch.nn.Linear(3, 2, bias=False, device=device))
-    direct = torch.nn.Linear(3, 2, bias=False, device=device)
-    unique = torch.nn.Linear(3, 2, bias=False, device=device)
-    # Deliberately reverse dictionary insertion order: binding sorts task names.
-    models = {"z": unique, "a.b": direct, "a": nested}
-    ema = ModelEMA(models, decay=0.5)
-    collision = ema.shadow_params["a.b.weight"]
-    assert len(ema._update_fallback) == 2
-    assert all(shadow is collision for shadow, _ in ema._update_fallback)
-    grouped_shadows = [
-        shadow for shadows, _ in ema._update_groups for shadow in shadows
-    ]
-    assert len(grouped_shadows) == 1
-    assert grouped_shadows[0] is ema.shadow_params["z.weight"]
-    expected = {name: shadow.clone() for name, shadow in ema.shadow_params.items()}
-    values = torch.arange(6, dtype=torch.float32, device=device).reshape(2, 3)
-    for step in range(3):
-        if step == 1:
-            nested.b = torch.nn.Linear(3, 2, bias=False, device=device)
-            direct = torch.nn.Linear(3, 2, bias=False, device=device)
-            models["a.b"] = direct
-            ema.rebind(models)
-        with torch.no_grad():
-            nested.b.weight.copy_(values + step)
-            direct.weight.copy_(values * 3 - step)
-            unique.weight.copy_(values * 2 + step)
-            for key in sorted(models):
-                for name, param in models[key].named_parameters():
-                    expected[f"{key}.{name}"].lerp_(param, 0.5)
-        ema.update()
-        for name, shadow in ema.shadow_params.items():
-            torch.testing.assert_close(shadow, expected[name])
-    state = ema.state_dict()
-    torch.testing.assert_close(
-        state["model"]["a.b.weight"], expected["a.b.weight"].cpu()
-    )
-
-
-@pytest.mark.parametrize(("shared", "raise_inside"), [(True, False), (False, True)])
-def test_apply_shadow_restores_colliding_names(
-    shared: bool, raise_inside: bool
-) -> None:
-    """Restore distinct or shared parameters even after an exceptional exit."""
-    nested = torch.nn.Module()
-    nested.add_module("b", torch.nn.Linear(3, 2, bias=False))
-    direct = torch.nn.Linear(3, 2, bias=False)
-    if shared:
-        direct.weight = nested.b.weight
-    with torch.no_grad():
-        nested.b.weight.copy_(torch.arange(6, dtype=torch.float32).reshape(2, 3))
-        if not shared:
-            direct.weight.copy_(nested.b.weight + 10.0)
-    models = {"a": nested, "a.b": direct}
-    original_nested = nested.b.weight.detach().clone()
-    original_direct = direct.weight.detach().clone()
-    ema = ModelEMA(models, decay=0.5)
-    ema.shadow_params["a.b.weight"].fill_(-1.0)
-
-    def apply() -> None:
-        with ema.apply_shadow(models):
-            torch.testing.assert_close(
-                nested.b.weight, torch.full_like(original_nested, -1.0)
-            )
-            torch.testing.assert_close(
-                direct.weight, torch.full_like(original_direct, -1.0)
-            )
-            if raise_inside:
-                raise RuntimeError("validation failed")
-
-    if raise_inside:
-        with pytest.raises(RuntimeError, match="validation failed"):
-            apply()
-    else:
-        apply()
-    torch.testing.assert_close(nested.b.weight, original_nested)
-    torch.testing.assert_close(direct.weight, original_direct)
-    assert (nested.b.weight is direct.weight) == shared

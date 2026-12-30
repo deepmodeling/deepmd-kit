@@ -6,10 +6,6 @@ therefore need updating between blocks, and image forces must return to their
 owners. The folded periodic graph needs neither operation.
 """
 
-from copy import (
-    deepcopy,
-)
-
 import numpy as np
 import pytest
 import torch
@@ -23,20 +19,11 @@ from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
     extend_coord_with_ghosts,
 )
-from deepmd.execution.bindings.factory import (
-    get_model,
-)
-from deepmd.execution.descriptors.dpa4 import (
-    DescrptDPA4,
-)
 from deepmd.execution.geometry.communication import (
-    ensure_comm_registered,
+    BorderPlan,
 )
 from deepmd.execution.graph import (
     GraphInputs,
-)
-from deepmd.execution.neighbor.canonical_graph import (
-    BorderPlan,
 )
 from deepmd.export.graph import (
     trace_graph,
@@ -44,22 +31,13 @@ from deepmd.export.graph import (
 from deepmd.export.inputs import (
     graph_inputs,
 )
-from deepmd.export.metadata import (
-    Communication,
-    communication,
-)
 
 from ....cases.data.exchange import (
     _self_comm_dict,
 )
-from ....cases.models.bridging import (
-    ZBL_CONFIG,
-)
-from ....cases.models.dpa4 import (
-    jitter_zero_arrays,
-)
-from ...export.export_helpers import (
-    trace_model,
+from ...support.bridged import (
+    _bridged_model,
+    _dpa4c_model,
 )
 
 _BOX = np.eye(3).reshape(1, 3, 3) * 6.0
@@ -139,18 +117,6 @@ def _check_outputs(
         )
 
 
-def _bridged_model(spin: bool = False) -> torch.nn.Module:
-    """Activate zero-initialized residuals so stale ghost features affect energy."""
-    config = deepcopy(ZBL_CONFIG)
-    if spin:
-        config["spin"] = {"use_spin": [True, False], "scheme": "native"}
-    model = get_model(config)
-    learned = model.atomic_model.models[0]
-    data = jitter_zero_arrays(learned.descriptor.serialize(), np.random.default_rng(99))
-    learned.descriptor = DescrptDPA4.deserialize(data)
-    return model.to(torch.float64).cpu().eval()
-
-
 def _contact(gap: float) -> np.ndarray:
     # The Ni pair spans the periodic boundary. The O pair is inside the cell.
     half = gap / 2
@@ -164,7 +130,6 @@ def test_bridged_exchange(gap: float, monkeypatch: pytest.MonkeyPatch) -> None:
         block,
     )
 
-    ensure_comm_registered()
     model = _bridged_model()
     folded, images, owner = _graphs(_contact(gap))
     reference = folded.evaluate(model, {})
@@ -179,7 +144,6 @@ def test_bridged_exchange(gap: float, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_bridged_spin_exchange() -> None:
     """The same traced exchange handles both contact regimes and magnetic forces."""
-    ensure_comm_registered()
     model = _bridged_model(spin=True)
     spin = torch.tensor(np.random.default_rng(11).normal(size=(4, 3)))
     spin = spin / spin.norm(dim=-1, keepdim=True)
@@ -204,36 +168,6 @@ def test_bridged_spin_exchange() -> None:
         _check_outputs(reference, traced(*inputs.args), owner)
 
 
-def _dpa4c_model(*, bridged: bool, blocks: int) -> torch.nn.Module:
-    config = {
-        "type_map": ["O", "He"] if bridged else ["O", "H"],
-        "descriptor": {
-            "type": "dpa4c",
-            "rcut": [_RCUT] + [3.5] * (blocks - 1),
-            "n_blocks": blocks,
-            "channels": 16,
-            "lmax": 3,
-            "n_radial": 8,
-            "radial_modes": 2,
-            "precision": "float64",
-            "seed": 7,
-        },
-        "fitting_net": {"neuron": [16, 16], "precision": "float64", "seed": 7},
-    }
-    if bridged:
-        config.update(bridging_method="zbl", bridging_clamp=0.75)
-    model = get_model(config).cpu().eval()
-    generator = torch.Generator(device="cpu").manual_seed(11)
-    with torch.no_grad():
-        for parameter in model.parameters():
-            if parameter.is_floating_point():
-                noise = torch.randn(
-                    parameter.shape, generator=generator, dtype=parameter.dtype
-                )
-                parameter.add_(0.3 * noise)
-    return model
-
-
 @pytest.mark.parametrize(
     ("bridged", "blocks", "plan"),
     [(False, 2, False), (True, 2, True), (True, 3, False), (True, 3, True)],
@@ -246,7 +180,6 @@ def test_dpa4c_exchange(
         DescrptDPA4C,
     )
 
-    ensure_comm_registered()
     model = _dpa4c_model(bridged=bridged, blocks=blocks)
     coord = np.array(
         [[[0.3, 3, 3], [5.4, 3.1, 2.8], [2.5, 3, 3.2], [3.6, 4.2, 3], [1.4, 1.1, 4.7]]]
@@ -267,17 +200,3 @@ def test_dpa4c_exchange(
         )
         stale = images.evaluate(model, {}, comm_dict=comm)
         assert (stale["energy"] - reference["energy"]).abs().max() > 1e-6
-
-
-@pytest.mark.parametrize("kind", ["dpa4", "dpa4c"])
-def test_bridged_export_traces_exchange(kind: str) -> None:
-    """Both directions of the halo exchange survive the distributed trace."""
-    ensure_comm_registered()
-    model = _bridged_model() if kind == "dpa4" else _dpa4c_model(bridged=True, blocks=2)
-    assert communication(model, "graph") is Communication.SEPARATE
-    lower = trace_model(
-        {"model": model.serialize()}, with_comm=True, lower_kind="graph"
-    )
-    targets = {str(node.target) for node in lower.program.graph.nodes}
-    assert "deepmd_export.border_op_backward.default" in targets
-    assert "deepmd_export.border_op.default" in targets

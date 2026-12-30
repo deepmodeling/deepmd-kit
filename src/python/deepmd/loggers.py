@@ -7,20 +7,38 @@ from __future__ import (
 
 import logging
 import os
+import shutil
+import tempfile
 from dataclasses import (
     dataclass,
     replace,
+)
+from pathlib import (
+    Path,
 )
 from typing import (
     TYPE_CHECKING,
 )
 
+from deepmd.files import (
+    check_output_paths,
+)
+
 if TYPE_CHECKING:
-    from pathlib import (
-        Path,
+    from collections.abc import (
+        Iterable,
+    )
+    from contextlib import (
+        ExitStack,
     )
 
-__all__ = ["WorkerLogConfig", "is_node_main_process", "set_log_handles"]
+__all__ = [
+    "WorkerLogConfig",
+    "activate_file_logging",
+    "is_node_main_process",
+    "log_destinations",
+    "set_log_handles",
+]
 
 _FILE = logging.Formatter(
     "[%(asctime)s] DEEPMD %(levelname)-7s %(name)-45s %(message)s"
@@ -69,10 +87,9 @@ def is_node_main_process(rank: int | None = None) -> bool:
     Configured rank metadata takes precedence over the environment so spawned
     workers use the context captured from their owning training process.
     """
-    for handler in logging.getLogger("deepmd").handlers:
-        for log_filter in handler.filters:
-            if isinstance(log_filter, _DistributedLogFilter):
-                return log_filter.context.is_node_main
+    for config in WorkerLogConfig.capture().handlers:
+        if config.context is not None:
+            return config.context.is_node_main
     return _DistributedLogContext.from_environment(rank).is_node_main
 
 
@@ -138,7 +155,7 @@ class _MPIRankFilter(logging.Filter):
 
 
 class _MPIHandler(logging.Handler):
-    """Write one complete UTF-8 record per atomic MPI shared-file write."""
+    """Append complete UTF-8 records through atomic MPI shared-file writes."""
 
     def __init__(self, filename: Path, level: int) -> None:
         from mpi4py import (
@@ -156,8 +173,11 @@ class _MPIHandler(logging.Handler):
         self.file.Set_atomicity(True)
 
     def emit(self, record: logging.LogRecord) -> None:
-        message = self.format(record) + "\n"
-        self.file.Write_shared(message.encode("utf-8"))
+        self.write(self.format(record) + "\n")
+
+    def write(self, text: str) -> None:
+        """Append a complete record or startup block atomically."""
+        self.file.Write_shared(text.encode("utf-8"))
 
     def close(self) -> None:
         """Release the collectively opened file once on each rank."""
@@ -191,7 +211,7 @@ class _LogHandlerConfig:
     mpi_rank: int | None = None
     mpi_master: bool = False
 
-    def create_handler(self, *, mode: str = "a") -> logging.Handler:
+    def create_handler(self, *, mode: str = "a") -> logging.StreamHandler:
         """Construct a local handler from its rank and destination policy."""
         handler = (
             logging.FileHandler(self.filename, mode=mode)
@@ -254,8 +274,106 @@ class WorkerLogConfig:
         )
 
 
+class _PendingFileLog(logging.Handler):
+    """Reserve a log until data-dependent outputs have been validated."""
+
+    def __init__(
+        self, path: Path, config: _LogHandlerConfig, mpi_log: str | None
+    ) -> None:
+        super().__init__(config.level)
+        self.path = path.absolute()
+        self.config = config
+        self.mpi_log = mpi_log
+        self.setFormatter(_MPI_FILE if mpi_log == "collect" else _FILE)
+        self.records: tempfile.SpooledTemporaryFile[str] | None = None
+
+    def destination(self, rank: int | None = None) -> Path:
+        path = self.path
+        if self.mpi_log == "workers":
+            rank = self.config.mpi_rank if rank is None else rank
+            return (
+                path.with_name(f"{path.stem}_{rank}{path.suffix}")
+                if path.suffix
+                else path.with_suffix(f".{rank}")
+            )
+        if self.config.context is not None:
+            rank = self.config.context.rank if rank is None else rank
+            return path.with_name(f"{path.stem}.rank{rank}{path.suffix}")
+        return path
+
+    def destinations(self, world_size: int) -> list[Path]:
+        """Check all ranks together before any rank opens its file."""
+        if world_size > 1 and (
+            self.config.context is not None or self.mpi_log == "workers"
+        ):
+            return [self.destination(rank) for rank in range(world_size)]
+        return [self.destination()]
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # A large evaluation may resolve its final detail file on the last
+        # frame. Spool formatted text without retaining the model arguments.
+        if self.records is None:
+            self.records = tempfile.SpooledTemporaryFile(
+                max_size=1 << 20, mode="w+", encoding="utf-8", newline=""
+            )
+        self.records.write(self.format(record) + "\n")
+
+    def close(self) -> None:
+        if self.records is not None:
+            self.records.close()
+            self.records = None
+        super().close()
+
+    def open(self) -> logging.Handler:
+        """Publish the checked log and continue with its live handler."""
+        path = self.destination()
+        path.parent.mkdir(exist_ok=True, parents=True)
+        if self.records is not None:
+            self.records.seek(0)
+        if self.mpi_log == "collect":
+            collective = _MPIHandler(path, self.level)
+            if self.records is not None:
+                collective.write(self.records.read())
+            return collective
+        config = replace(self.config, filename=str(path))
+        handler = config.create_handler(mode="a" if config.context is not None else "w")
+        if self.records is not None:
+            shutil.copyfileobj(self.records, handler.stream)
+            handler.flush()
+        return handler
+
+
+def log_destinations(world_size: int) -> list[Path]:
+    """List the log files reserved by the running workflow."""
+    paths = [
+        Path(config.filename)
+        for config in WorkerLogConfig.capture().handlers
+        if config.filename is not None
+    ]
+    for handler in logging.getLogger("deepmd").handlers:
+        if isinstance(handler, _PendingFileLog):
+            paths.extend(handler.destinations(world_size))
+    return paths
+
+
+def activate_file_logging() -> None:
+    """Open the checked log and publish its startup records once."""
+    logger = logging.getLogger("deepmd")
+    for handler in logger.handlers[:]:
+        if isinstance(handler, _PendingFileLog):
+            destination = handler.open()
+            logger.removeHandler(handler)
+            handler.close()
+            logger.addHandler(destination)
+
+
 def set_log_handles(
-    level: int, log_path: Path | None = None, mpi_log: str | None = None
+    level: int,
+    log_path: Path | None = None,
+    mpi_log: str | None = None,
+    *,
+    protected_paths: Iterable[str | Path] = (),
+    startup: ExitStack | None = None,
 ) -> None:
     """Configure console and optional file logging for the package.
 
@@ -272,6 +390,11 @@ def set_log_handles(
         limits console and file output to rank zero. ``collect`` appends all
         ranks to one shared file. ``workers`` writes one file per rank.
         Both multi-rank modes label console records with the MPI rank.
+    protected_paths : iterable of str or Path, optional
+        Input and output files that the effective rank log must not modify.
+    startup : ExitStack or None, optional
+        Hold startup records until the workflow validates all outputs. Leaving
+        the stack before activation discards the unverified file destination.
 
     Raises
     ------
@@ -282,21 +405,17 @@ def set_log_handles(
     -----
     When ``RANK`` is present and MPI logging is not requested, console INFO
     records default to ``LOCAL_RANK == 0``. DEBUG and WARNING records default
-    to every rank. ``extra={"rank_scope": "node" | "global" | "all"}``
-    overrides this selection; ERROR records and higher always pass. Without
-    ``LOCAL_RANK``, node scope falls back to global rank zero. File handlers
-    retain all emitted records at the selected level. Native stderr output
-    and Python warnings are not redirected or suppressed.
+    to every rank. Pass ``extra={"rank_scope": "global"}`` to log only on
+    rank zero. Other scopes are ``"node"`` and ``"all"``. Each rank reports
+    its own errors regardless of scope. Without ``LOCAL_RANK``, node scope
+    falls back to global rank zero. File handlers retain all emitted records
+    at the selected level. Native stderr output and Python warnings are not
+    redirected or suppressed.
 
     Console records emitted by every rank carry a compact ``[rank=N]`` label.
     Node and global summaries keep the single-process format. Per-rank files
     identify their owner by filename and keep the standard file format.
-
-    Logging levels follow the standard Python logging values.
     """
-    if level <= logging.DEBUG:
-        os.environ["KMP_WARNINGS"] = "FALSE"
-
     rank = context = None
     if mpi_log:
         try:
@@ -317,23 +436,19 @@ def set_log_handles(
     )
     handlers = [config.create_handler()]
     if log_path is not None:
-        log_path.parent.mkdir(exist_ok=True, parents=True)
-        if mpi_log == "collect":
-            handlers.append(_MPIHandler(log_path, level))
-        elif not config.mpi_master or rank == 0:
-            if mpi_log == "workers":
-                log_path = (
-                    log_path.with_name(f"{log_path.stem}_{rank}{log_path.suffix}")
-                    if log_path.suffix
-                    else log_path.with_suffix(f".{rank}")
-                )
-            elif context is not None:
-                log_path = log_path.with_name(
-                    f"{log_path.stem}.rank{context.rank}{log_path.suffix}"
-                )
-            file_config = replace(config, filename=str(log_path.absolute()))
-            handlers.append(
-                file_config.create_handler(mode="a" if context is not None else "w")
-            )
+        file = _PendingFileLog(log_path, config, mpi_log)
+        world_size = 1
+        if mpi_log == "workers":
+            world_size = MPI.COMM_WORLD.Get_size()
+        elif context is not None:
+            world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        check_output_paths(file.destinations(world_size), protected_paths)
+        if not config.mpi_master or rank == 0:
+            if startup is None:
+                handlers.append(file.open())
+            else:
+                startup.callback(file.close)
+                startup.callback(logging.getLogger("deepmd").removeHandler, file)
+                handlers.append(file)
 
     _replace_handlers(level, handlers)

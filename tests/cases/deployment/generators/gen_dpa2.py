@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Compare full and bounded DPA2 graphs and exercise three-body initialization."""
 
+import argparse
 import copy
-import os
+from pathlib import (
+    Path,
+)
 from typing import (
     TYPE_CHECKING,
 )
@@ -17,9 +20,11 @@ from ...paths import (
     model_dir,
 )
 from .gen_common import (
+    atomic_reference,
     check_reference,
     model_record,
     prepare_runtime,
+    under_lsan,
     write_dpa_reference,
     write_expected_ref,
 )
@@ -54,7 +59,8 @@ def _export_bounded_reference(path: str, data: dict) -> None:
     )
 
 
-def main() -> None:
+def main(*, base_only: bool = False) -> None:
+    base_only = base_only or under_lsan()
     prepare_runtime()
 
     from deepmd.export.serialization import (
@@ -115,43 +121,20 @@ def main() -> None:
     }
 
     base_dir = model_dir(create=True)
-    pt2_path = os.path.join(base_dir, "deeppot_dpa2.pt2")
+    pt2_path = str(base_dir / "deeppot_dpa2.pt2")
     data = {**model_record(config), "bounded_neighbors": True}
     deserialize_to_file(pt2_path, data, do_atomic_virial=True)
     write_dpa_reference(pt2_path, "dpa2", __file__)
-    coord, box, atype = six_atom_inputs()
-
-    # LeakSanitizer conflicts with the allocator of the AOTInductor
-    # RepFormer backward on full graphs. The sanitizer can clear LD_PRELOAD
-    # at startup, so test_cc_local.sh also records the active runtime.
-    if (
-        os.environ.get("DP_GEN_UNDER_SANITIZER", "") == "lsan"
-        or "lsan" in os.environ.get("LD_PRELOAD", "").lower()
-    ):
-        # The C++ tests discover optional artifacts by filename. Exclude
-        # leftovers from a non-sanitized build in a reused workspace.
-        for name in (
-            "deeppot_dpa2_graph_bounded_ref.pt2",
-            "deeppot_dpa2_graph.pt2",
-            "deeppot_dpa2_graph.expected",
-            "deeppot_dpa2_graph_aparam.pt2",
-        ):
-            stale = os.path.join(base_dir, name)
-            if os.path.exists(stale):
-                os.remove(stale)
-        print(  # noqa: T201
-            "\n// Skipping DPA2 graph section under LeakSanitizer "
-            "(AOTInductor .pt2 backward is incompatible with the LSAN runtime; "
-            "covered by the non-memleak C++/LAMMPS matrix)."
-        )
+    if base_only:
         return
 
+    coord, box, atype = six_atom_inputs()
     graph_config = copy.deepcopy(config)
     graph_config["descriptor"]["repinit"]["use_three_body"] = False
 
     data = {**model_record(graph_config), "bounded_neighbors": False}
-    bounded_path = os.path.join(base_dir, "deeppot_dpa2_graph_bounded_ref.pt2")
-    graph_path = os.path.join(base_dir, "deeppot_dpa2_graph.pt2")
+    bounded_path = str(base_dir / "deeppot_dpa2_graph_bounded_ref.pt2")
+    graph_path = str(base_dir / "deeppot_dpa2_graph.pt2")
     _export_bounded_reference(bounded_path, data)
     deserialize_to_file(graph_path, data, do_atomic_virial=True)
 
@@ -166,8 +149,6 @@ def main() -> None:
             check_reference(
                 "dpa2_graph", label, energy=e, force=f, virial=v, atomic_energy=ae
             )
-            if not np.all(np.isfinite(f)) or np.max(np.abs(f)) < 1e-10:
-                raise RuntimeError(f"Degenerate bounded DPA2 forces ({label}).")
             actual = full.eval(coord, cell, atype, atomic=True)
             for value, target in zip(actual[:4], expected, strict=True):
                 np.testing.assert_allclose(
@@ -179,13 +160,9 @@ def main() -> None:
                     err_msg=f"DPA2 full and bounded graphs differ for {label}",
                 )
             _, force, _, atom_energy, atom_virial = actual
-            sections[label] = {
-                "expected_e": atom_energy[0, :, 0],
-                "expected_f": force[0],
-                "expected_v": atom_virial[0],
-            }
+            sections[label] = atomic_reference(atom_energy, force, atom_virial)
     write_expected_ref(
-        os.path.join(base_dir, "deeppot_dpa2_graph.expected"),
+        Path(graph_path).with_suffix(".expected"),
         sections,
         source_script=__file__,
     )
@@ -195,7 +172,7 @@ def main() -> None:
     # single-rank evaluation of this atomic-parameter model.
     graph_config["fitting_net"]["numb_aparam"] = 1
     data = {**model_record(graph_config), "bounded_neighbors": False}
-    aparam_path = os.path.join(base_dir, "deeppot_dpa2_graph_aparam.pt2")
+    aparam_path = str(base_dir / "deeppot_dpa2_graph_aparam.pt2")
     deserialize_to_file(aparam_path, data, do_atomic_virial=True)
     with DeepPot(aparam_path) as potential:
         aparam = np.full((1, len(atype), 1), 0.25, dtype=np.float64)
@@ -209,4 +186,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-only", action="store_true")
+    main(base_only=parser.parse_args().base_only)

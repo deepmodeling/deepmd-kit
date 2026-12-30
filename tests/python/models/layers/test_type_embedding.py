@@ -3,6 +3,9 @@ import unittest
 from collections.abc import (
     Callable,
 )
+from copy import (
+    deepcopy,
+)
 from typing import (
     Any,
 )
@@ -18,10 +21,12 @@ from deepmd.dpmodel.nn.type_embed import TypeEmbedNet as TypeEmbedNetDP
 from ....cases.seed import (
     GLOBAL_SEED,
 )
+from ...support.parameterized import (
+    parameterized_cases,
+)
 from ...support.serialization import (
     INSTALLED_TORCH,
     PortableRecordTest,
-    parameterized_cases,
 )
 
 if INSTALLED_TORCH:
@@ -96,9 +101,9 @@ class TestDpmodelElectronicConfigurationBackend(unittest.TestCase):
             for name in ("w", "b", "idt"):
                 value = getattr(layer, name)
                 if isinstance(value, np.ndarray):
-                    setattr(layer, name, torch.as_tensor(value))
+                    layer.set_weight(name, torch.as_tensor(value))
 
-        sample_weight = type_embedding.embedding_net[0]["w"]
+        sample_weight = type_embedding.embedding_net[0].w
         result = type_embedding()
 
         self.assertIsInstance(result, torch.Tensor)
@@ -134,19 +139,20 @@ class TestDpmodelElectronicConfigurationBackend(unittest.TestCase):
     ],
 )
 @pytest.mark.parametrize(
-    ("old_size", "new_size", "hidden", "activation", "electronic"),
+    ("old_size", "new_size", "hidden", "activation", "electronic", "resnet_dt"),
     [
         # A one-hot input adds a residual when the layer width is N or 2N.
-        (4, 4, [4], "Linear", False),
-        (2, 4, [4, 8], "Linear", False),
-        (4, 2, [4], "Linear", False),
-        (3, 4, [4], "Linear", False),
-        (4, 3, [4, 8], "Linear", False),
-        (3, 5, [4, 8], "tanh", False),
+        (4, 4, [4], "linear", False, False),
+        (2, 2, [4], "linear", False, True),
+        (2, 4, [4, 8], "linear", False, False),
+        (4, 2, [4], "linear", False, False),
+        (3, 4, [4], "linear", False, False),
+        (4, 3, [4, 8], "linear", False, False),
+        (3, 5, [4, 8], "tanh", False, False),
         # Electronic input width is independent of the type count.
-        (3, 3, [4], "tanh", True),
-        (2, 4, [4, 8], "tanh", True),
-        (4, 2, [4], "Linear", True),
+        (3, 3, [4], "tanh", True, False),
+        (2, 4, [4, 8], "tanh", True, False),
+        (4, 2, [4], "linear", True, False),
     ],
 )
 def test_change_type_map(
@@ -156,6 +162,7 @@ def test_change_type_map(
     hidden: list[int],
     activation: str,
     electronic: bool,
+    resnet_dt: bool,
 ) -> None:
     """All retained elements keep their embeddings through a type-map change."""
     elements = ["O", "H", "C", "N", "Fe"]
@@ -166,13 +173,43 @@ def test_change_type_map(
         type_map=initial,
         neuron=hidden,
         activation_function=activation,
+        resnet_dt=resnet_dt,
         use_econf_tebd=electronic,
         seed=GLOBAL_SEED,
     )
     expected = to_numpy_array(model())
+    width = model.serialize()["embedding"]["in_dim"] if electronic else new_size
     model.change_type_map(updated)
+    assert model.serialize()["embedding"]["in_dim"] == width
     actual = to_numpy_array(model())
     assert actual.shape == (new_size, hidden[-1])
     for index, element in enumerate(initial):
         if element in updated:
             np.testing.assert_allclose(actual[updated.index(element)], expected[index])
+
+
+def test_zero_timestep_preserves_the_original_type_map() -> None:
+    """A zero residual scale cannot absorb a change of one-hot skip rows."""
+    model = TypeEmbedNetDP(
+        ntypes=2,
+        type_map=["O", "H"],
+        neuron=[4],
+        activation_function="linear",
+        resnet_dt=True,
+        seed=GLOBAL_SEED,
+    )
+    model.embedding_net[0].idt[0] = 0.0
+    original = deepcopy(model.serialize())
+    with pytest.raises(ValueError, match="zero timestep"):
+        model.change_type_map(["H", "O"])
+    np.testing.assert_equal(model.serialize(), original)
+
+
+def test_type_extension_follows_initialization_seed() -> None:
+    def extend(seed: int) -> np.ndarray:
+        model = TypeEmbedNetDP(ntypes=2, type_map=["O", "H"], neuron=[7], seed=seed)
+        model.change_type_map(["O", "H", "C"])
+        return model.embedding_net[0].w[2]
+
+    np.testing.assert_array_equal(extend(17), extend(17))
+    assert not np.array_equal(extend(17), extend(18))

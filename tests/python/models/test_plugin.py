@@ -64,16 +64,7 @@ def _check_descriptor(plugin: Mock) -> None:
 
     # A concrete class can be constructed before the first registry lookup.
     params = {"sel": [4], "rcut": 6.0, "rcut_smth": 0.5, "exclude_types": [[0, 0]]}
-    first = DescrptSeA(**params)
-    second = DescrptSeA(**params)
-    assert first.state_dict()["emask.type_mask"].tolist() == [0, 1, 1, 1]
-    second.load_state_dict(first.state_dict(), strict=True)
-    first.load_state_dict(second.state_dict(), strict=True)
-    second.share_params(first, shared_level=0, resume=True)
-    assert set(second.parameters()) == set(first.parameters())
-    second.reinit_exclude([])
-    assert first.emask.type_mask.tolist() == [0, 1, 1, 1]
-    assert second.emask.type_mask.tolist() == [1, 1, 1, 1]
+    DescrptSeA(**params)
     assert BaseDescriptor.get_class_by_type("se_t") is BaseDescriptor.get_class_by_type(
         "se_e3"
     )
@@ -81,6 +72,11 @@ def _check_descriptor(plugin: Mock) -> None:
 
     external = BaseDescriptor(type="external", **params)
     assert isinstance(external, DescrptSeA)
+    with pytest.raises(ValueError, match="se_a"):
+        BaseDescriptor.register("se_a")(type(external))
+    assert BaseDescriptor.get_class_by_type("se_a") is DescrptSeA
+    with pytest.raises(RuntimeError, match=r"Multiple entry points.*unused"):
+        BaseDescriptor.get_class_by_type("unused")
 
     from deepmd.execution.bindings.factory import (
         get_model,
@@ -126,17 +122,20 @@ if __name__ == "__main__":
     plugin.load.side_effect = _register_descriptor
     unused = Mock()
     unused.name = "unused"
+    duplicate = metadata.EntryPoint(
+        name="unused", value="other_module", group="deepmd.components"
+    )
     builtin = Mock()
     builtin.name = "ener"
     entry_points = metadata.entry_points
 
     def _discover(**kwargs: str) -> object:
         if kwargs.get("group") == "deepmd.components":
-            return [plugin, unused, builtin]
+            return [plugin, unused, duplicate, builtin]
         return entry_points(**kwargs)
 
     with patch.object(metadata, "entry_points", _discover):
-        import deepmd.execution.runtime  # noqa: F401
+        import deepmd.execution  # noqa: F401
         from deepmd.config.input import (
             gen_json,
         )

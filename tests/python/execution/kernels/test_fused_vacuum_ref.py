@@ -8,7 +8,7 @@ isolated atom gives its bias and a cluster gives the referenced energies.
 """
 
 from unittest.mock import (
-    Mock,
+    patch,
 )
 
 import numpy as np
@@ -18,20 +18,20 @@ import torch
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
-from deepmd.execution.bindings.forward import (
-    _fused_energy_force_graph,
-)
 from deepmd.execution.bindings.models import (
     EnergyModel,
 )
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
+from deepmd.execution.graph import (
+    GraphInputs,
+)
 from deepmd.execution.heads.ener_fitting import (
     EnergyFittingNet,
 )
-from deepmd.execution.kernels.dpa4c.graph_compress import (
-    ef_op_available,
+from deepmd.execution.kernels.dpa4c import (
+    graph_compress,
 )
 from deepmd.execution.runtime import (
     env,
@@ -84,9 +84,15 @@ def fused_and_autograd(
     graph = build_neighbor_graph(
         coord_t, atype_t, None, RCUT, with_csr=True, canonicalize=True
     )
-    fields = model.atomic_output_def().request(None, model.output_kind)
-    fused = _fused_energy_force_graph(model, graph, atype_t.reshape(-1), fields)
-    assert fused is not None, "the fused energy/force route was not taken"
+    with patch.object(
+        graph_compress,
+        "dpa4c_graph_compress_energy_force",
+        wraps=graph_compress.dpa4c_graph_compress_energy_force,
+    ) as operator:
+        fused = model.forward_common_lower_graph(
+            GraphInputs(graph, atype_t.reshape(-1))
+        )
+        operator.assert_called_once()
     autograd = model.atomic_model.forward_common_atomic_graph(
         graph, atype_t.reshape(-1)
     )
@@ -97,13 +103,12 @@ def fused_and_autograd(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="the fused operators need CUDA"
+    not graph_compress.ef_op_available(),
+    reason="Requires native DPA4C energy and forces",
 )
 def test_fused_route_matches_autograd_with_vacuum_ref(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if not ef_op_available():
-        pytest.skip("the fused operator library is unavailable")
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     model = make_dpa4c()
     model.get_descriptor().enable_compression(0.5)
@@ -119,15 +124,25 @@ def test_fused_route_matches_autograd_with_vacuum_ref(
 def test_fused_route_yields_to_autograd_with_fparam(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A variable reference precludes fusion before any device-specific checks."""
+    """Equal structures with distinct frame conditions need distinct references."""
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
     model = make_dpa4c(numb_fparam=1)
-    fused = Mock(return_value=None)
-    monkeypatch.setattr(model.get_descriptor(), "fused_energy_force_graph", fused)
-    coord_t = torch.zeros((1, 1, 3), dtype=torch.float64, device=env.DEVICE)
-    atype_t = torch.zeros((1, 1), dtype=torch.long, device=env.DEVICE)
-    graph = build_neighbor_graph(
-        coord_t, atype_t, None, RCUT, with_csr=True, canonicalize=True
+    descriptor = model.get_descriptor()
+    descriptor.enable_compression(0.5)
+    coords = torch.tensor(
+        [[[0, 0, 0], [1, 0, 0]]], dtype=torch.float64, device=env.DEVICE
     )
-    fields = model.atomic_output_def().request(None, model.output_kind)
-    assert _fused_energy_force_graph(model, graph, atype_t.reshape(-1), fields) is None
-    fused.assert_not_called()
+    types = torch.tensor([[0, 1]], device=env.DEVICE)
+    condition = coords.new_tensor([[0.0], [2.0]])
+    with patch.object(
+        descriptor,
+        "fused_energy_force_graph",
+        wraps=descriptor.fused_energy_force_graph,
+    ) as fused:
+        result = model(coords.repeat(2, 1, 1), types.repeat(2, 1), fparam=condition)
+        fused.assert_not_called()
+    assert not torch.equal(result["energy"][0], result["energy"][1])
+    for i, row in enumerate(condition):
+        single = model(coords, types, fparam=row[None])
+        for field in ("energy", "force"):
+            torch.testing.assert_close(result[field][i], single[field][0])

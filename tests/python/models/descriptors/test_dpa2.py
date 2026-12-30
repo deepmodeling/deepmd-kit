@@ -2,9 +2,6 @@
 
 import pytest
 
-from deepmd.citation import (
-    model_citation_keys,
-)
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -91,37 +88,72 @@ def _descriptor(
 
 
 @pytest.mark.parametrize(
-    ("mode", "conv", "drrd", "grrg", "attention", "style", "econf", "split_g1"),
+    "options",
     [
-        ("concat", True, True, True, True, "res_avg", False, True),
-        ("concat", False, False, False, False, "res_residual", True, False),
-        ("strip", True, False, False, True, "res_avg", True, False),
-        ("strip", False, True, True, False, "res_residual", False, True),
-        ("strip", True, False, True, False, "res_residual", True, True),
-        ("strip", False, True, False, True, "res_avg", False, False),
+        pytest.param({}, id="default"),
+        pytest.param(
+            {
+                "conv": False,
+                "drrd": False,
+                "grrg": False,
+                "attention": False,
+                "style": "res_residual",
+                "econf": True,
+                "split_g1": False,
+            },
+            id="residual-no-updates",
+        ),
+        pytest.param(
+            {
+                "mode": "strip",
+                "drrd": False,
+                "grrg": False,
+                "econf": True,
+                "split_g1": False,
+            },
+            id="strip-attention",
+        ),
+        pytest.param(
+            {
+                "mode": "strip",
+                "conv": False,
+                "attention": False,
+                "style": "res_residual",
+            },
+            id="strip-distances",
+        ),
+        pytest.param(
+            {
+                "mode": "strip",
+                "drrd": False,
+                "attention": False,
+                "style": "res_residual",
+                "econf": True,
+            },
+            id="strip-convolution",
+        ),
+        pytest.param(
+            {"mode": "strip", "conv": False, "grrg": False, "split_g1": False},
+            id="strip-joint",
+        ),
+        pytest.param(
+            {"drrd": False, "grrg": False, "style": "res_residual"},
+            id="no-symmetrization-residual",
+        ),
+        pytest.param(
+            {"conv": False, "drrd": False, "grrg": False, "attention": False},
+            id="self-mlp-only",
+        ),
     ],
 )
-def test_consistency(
-    mode: str,
-    conv: bool,
-    drrd: bool,
-    grrg: bool,
-    attention: bool,
-    style: str,
-    econf: bool,
-    split_g1: bool,
-) -> None:
-    descriptor = _descriptor(
-        "float64",
-        mode=mode,
-        conv=conv,
-        drrd=drrd,
-        grrg=grrg,
-        attention=attention,
-        style=style,
-        econf=econf,
-        split_g1=split_g1,
-    )
+def test_consistency(options: dict) -> None:
+    descriptor = _descriptor("float64", **options)
+    if (
+        not options.get("drrd", True)
+        and not options.get("grrg", True)
+        and options.get("split_g1", True)
+    ):
+        assert all(layer.linear1 is None for layer in descriptor.repformers.layers)
     check_consistency(descriptor, atol=1e-8)
 
 
@@ -134,10 +166,9 @@ def test_exportable(prec: str) -> None:
 def test_compressed_forward(prec: str) -> None:
     descriptor = _descriptor(prec, mode="strip")
     set_statistics(descriptor)
-    references = model_citation_keys({"descriptor": descriptor.serialize()})
-    assert references == ["Zhang_npjComputMater_2024_v10_p293"]
+    assert descriptor.serialize()["type"] == "dpa2"
     check_compression(descriptor, prec, atol=1e-5 if prec == "float32" else 1e-10)
-    assert model_citation_keys({"descriptor": descriptor.serialize()}) == references
+    assert descriptor.serialize()["type"] == "dpa2"
 
 
 def test_make_fx() -> None:

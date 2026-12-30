@@ -22,10 +22,8 @@ COVALENT_RADII: tuple[float, ...] = (
 )
 """Molecular single-bond covalent radii in Å, indexed by atomic number minus one.
 
-Pyykkö and Atsumi, *Chem. Eur. J.* **15**, 186 (2009), the one published set that
-covers all 118 elements. The sum of two of these radii estimates the covalent
-bond length of the corresponding pair, the length scale that pair-wise lengths
-expressed as a fraction of the pair's own size are measured against.
+Source: Pyykkö and Atsumi, *Chem. Eur. J.* **15**, 186 (2009).
+The sum of two radii estimates the pair's single-bond length.
 """
 # fmt: on
 

@@ -1,10 +1,7 @@
 #!/bin/bash
 
-# Retry a command only when it was terminated by SIGTERM (128 + SIGTERM = 143).
-#
-# GitHub-hosted runners have intermittently terminated the LAMMPS pytest
-# process without a Python, LAMMPS, or MPI error.  Retrying only exit code 143
-# masks that external transient while preserving every actionable test failure.
+# Retry only exit status 143, the conventional shell status for SIGTERM.
+# Return all other statuses immediately.
 
 set -u
 
@@ -27,14 +24,11 @@ while true; do
 	"$@"
 	status=$?
 
-	if [ "$status" -eq 0 ]; then
-		exit 0
-	fi
 	if [ "$status" -ne 143 ] || [ "$attempt" -ge "$max_attempts" ]; then
 		exit "$status"
 	fi
 
-	echo "Command received SIGTERM (exit 143); retrying after 2 seconds." >&2
+	echo "Command exited with status 143. Retrying in 2 seconds." >&2
 	sleep 2
 	attempt=$((attempt + 1))
 done

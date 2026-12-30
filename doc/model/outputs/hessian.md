@@ -21,11 +21,16 @@ Use the same atom order as `coord` on **both** axes. A packed triangle or
 a mass-weighted dynamical matrix has different semantics.
 
 For full-matrix training, store `set.*/hessian.npy` with shape
-`(nframes, d * d)` or use a flattened `hessian` field in each
-[LMDB frame](../../data/system.md). For projected training use LMDB with
-the same full matrices. Supply a matrix for every training and validation
-frame of the supervised task. Other tasks may use energy and force labels
-alone.
+`(nframes, d * d)` for unpadded NumPy or HDF5 frames. In a [mixed-type
+system](../../data/system.md#mixed-type) with padding, allocate three rows
+and columns per atom slot and fill the padded rows and columns with zeros.
+The loss counts only real atoms when computing $d$.
+
+Alternatively, store a flattened `hessian` field in each [LMDB frame](../../data/system.md#lmdb-datasets).
+LMDB also accepts a matrix for the real atoms alone. For projected training,
+use LMDB with the same full matrices. Supply a matrix for every training
+and validation frame of the supervised task. Other tasks may use energy
+and force labels alone.
 
 ## Train on all entries
 
@@ -44,9 +49,11 @@ term does not support Huber loss.
 Run this DPA4C Nano example from a fresh copy of the source `examples/`
 directory.
 
-```bash
-dp train training/hessian/single.json -o hessian-single.out.json
-dp test -m hessian-single/model.ckpt-2.pt -s datasets/hessian/H10C5N2O -n 1 -d hessian-single/check
+```{include} ../../../examples/training/hessian/README.md
+---
+start-after: <!-- hessian-single -->
+end-before: <!-- /hessian-single -->
+---
 ```
 
 Look for `rmse_h` in `hessian-single.out`. The test frame has 18 atoms.
@@ -86,6 +93,8 @@ For exact products its expectation equals the full-matrix MSE, since
 $\mathbb E[zz^{\mathsf T}]=I$. The projected term always uses squared
 errors, including when the other targets use MAE or Huber loss. The
 `rmse_hvp` diagnostic takes the square root after averaging over frames.
+With Hessian labels and a compatible checkpoint, `dp test` compares the
+full matrix even after HVP training.
 
 For centered differences of forces, use the following value instead.
 
@@ -134,5 +143,6 @@ The final array has shape `(nframes, 3 * natoms, 3 * natoms)`, here
 `(1, 54, 54)`. With `atomic=True` the Hessian still comes last. Padded
 rows and columns are zero. On-demand matrices require a differentiable
 training checkpoint. Frozen `.pt2` and `.pte` models cannot add this
-output at evaluation time. Use eager execution for two-sided SE-A
-embeddings when a compiled evaluation cannot trace the model.
+output at evaluation time. If tracing fails for SE-A with `type_one_side`
+set to `false`, set {envvar}`DP_COMPILE_INFER` to `0` before opening the
+checkpoint.

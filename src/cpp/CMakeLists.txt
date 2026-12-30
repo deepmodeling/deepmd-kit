@@ -7,8 +7,9 @@ if(ENABLE_PYTORCH)
 endif()
 
 if(BUILD_CPP_IF)
-  configure_file("${DEEPMD_PUBLIC_HEADERS_DIR}/version.h.in"
-                 "${PROJECT_BINARY_DIR}/include/deepmd/version.h" @ONLY)
+  configure_file(
+    "${DEEPMD_PUBLIC_HEADERS_DIR}/version.h.in"
+    "${PROJECT_BINARY_DIR}/include/deepmd/version.h" @ONLY ESCAPE_QUOTES)
   add_subdirectory(api/cc)
   add_subdirectory(api/c)
   if(ENABLE_PYTORCH)

@@ -19,6 +19,7 @@ struct ScalarPairs {
     return 6 * count + 1 + (count + tile - 1) / tile;
   }
 
+  // first must be a multiple of the tile size used by group_scalar_pairs.
   ScalarPairs slice(int64_t first, int64_t tile) const {
     return rows ? ScalarPairs{rows + first, count + first / tile}
                 : ScalarPairs{};

@@ -12,11 +12,8 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-    DPAtomicModel,
-)
-from deepmd.dpmodel.model.make_model import (
-    ModelBase,
+from deepmd.dpmodel.model.atomic_binding import (
+    AtomicModelBinding,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -32,8 +29,6 @@ from deepmd.execution.bindings.module import (
 )
 from deepmd.execution.bindings.vacuum import (
     fused_atom_bias,
-    static_vacuum_bias,
-    uses_fp64_vacuum,
 )
 from deepmd.execution.geometry.batch import (
     check_owned_frames,
@@ -61,7 +56,7 @@ from deepmd.execution.runtime.precision import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.execution.neighbor.canonical_graph import (
+    from deepmd.execution.geometry.communication import (
         BorderPlan,
     )
 
@@ -85,8 +80,8 @@ def _fused_energy_force_graph(
     if fused is None:
         return None
     if fit.vacuum_ref and not fit.uniform_conditioning():
-        # The reference varies between atoms while the operators take a
-        # per-type bias only, so such a model uses the autograd lower.
+        # A site-dependent vacuum reference requires autograd because
+        # the fused operator accepts only per-type biases.
         return None
     graph, atype, output_mask = am._prepare_graph_inputs(graph, atype)
     # A rejected kernel needs no isolated-site evaluation or weight packing.
@@ -144,11 +139,10 @@ class GraphModel(Module):
     """Apply one derivative contract to ordinary and paired-site predictions."""
 
     def observe_contacts(self, graph: NeighborGraph, atype: torch.Tensor) -> None:
-        """Record the contacts of a training graph before it is evaluated.
+        """Update active contact limits before evaluating a training graph.
 
-        A bridged learned part clamps the separations it reads below the
-        data edges of its training data; recording every training graph
-        first reads each batch with the edges that include its contacts.
+        In a bridged model, the current batch contributes to the distance
+        thresholds applied to its own learned energy term.
 
         Parameters
         ----------
@@ -224,6 +218,7 @@ class GraphModel(Module):
             Whether to also return the per-atom virial ``<var>_derv_c``.
         comm_dict
             Border plan or communication tensors for cross-rank exchange.
+            Virtual sites require a tensor dictionary indexed by physical atoms.
         topologies
             The topologies the atomic model declares by
             ``required_topologies()``, built on the node axis of the
@@ -254,22 +249,16 @@ class GraphModel(Module):
             ``<var>_derv_c`` (N, *shape, 9).
         """
         graph, atype, spin = inputs.graph, inputs.atype, inputs.spin
-        if graph.coord is not None:
-            check_owned_frames(graph.n_node, graph.n_local)
-        if topologies:
-            if comm_dict is not None:
-                raise NotImplementedError(
-                    "Long-range topologies require complete systems on a single domain."
-                )
-            periodic = next(
-                (
-                    topology.mask
-                    for topology in topologies.values()
-                    if topology.PERIODIC
-                ),
-                None,
+        if topologies and comm_dict is not None:
+            raise NotImplementedError(
+                "Long-range topologies require complete systems on a single domain."
             )
-            check_owned_frames(graph.n_node, graph.n_local, periodic_marks=periodic)
+        if graph.coord is not None or topologies:
+            check_owned_frames(
+                graph.n_node,
+                graph.n_local,
+                topologies=topologies if graph.coord is None else None,
+            )
         definition = self.atomic_output_def()
         fields = definition.request(
             request,
@@ -323,7 +312,6 @@ class GraphModel(Module):
                     compute_virial=fields.virial,
                     spin_leaf=prediction.spin if fields.magnetic else None,
                     compute_force=fields.force,
-                    force_precision=graph.edge_vec.dtype,
                     node_capacity=prediction.node_capacity,
                     topologies=topologies,
                 )
@@ -332,16 +320,8 @@ class GraphModel(Module):
         return values
 
 
-class TorchModel(GraphModel, ModelBase):
-    """Evaluate atomic models with PyTorch autograd and deployment lowers."""
-
-    def fold_vacuum_reference(self) -> None:
-        """Fold static deployment biases before resolving conditioned tables."""
-        for atomic in self.modules():
-            if isinstance(atomic, DPAtomicModel) and uses_fp64_vacuum(atomic):
-                atomic.fitting_net.bias_atom_e = static_vacuum_bias(atomic)
-                atomic.fitting_net.vacuum_ref = False
-        super().fold_vacuum_reference()
+class TorchModel(GraphModel, AtomicModelBinding):
+    """Evaluate atomic models with autograd or fused inference operators."""
 
     @property  # type: ignore[override]
     def min_nbor_dist(self) -> float | None:
@@ -408,5 +388,3 @@ class TorchModel(GraphModel, ModelBase):
             grid=grid,
             request=request,
         )
-
-    forward_common = call_common

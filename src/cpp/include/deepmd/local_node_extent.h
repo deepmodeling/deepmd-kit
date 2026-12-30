@@ -14,7 +14,8 @@ class LocalNodeExtent {
  public:
   // The first three requests include forces. Energy-only evaluations have
   // no coordinate adjoints. An unbound caller receives the archive outputs.
-  enum class Tally { None, Global, Atomic, EnergyOnly };
+  // None requests forces without virials.
+  enum class Tally { None = 0, Global = 1, Atomic = 2, EnergyOnly = 3 };
 
   static constexpr bool forces(Tally request) {
     return request != Tally::EnergyOnly;
@@ -49,13 +50,12 @@ class LocalNodeExtent {
 
  private:
   struct Bound {
-    const void* counts;
     std::int64_t rows;
     Tally tally;
     Species* species;
   };
-  const Bound previous_;
-  static thread_local Bound current_;
+  using Binding = detail::BindingScope<Bound>;
+  Binding binding_;
 };
 
 // Canonical storage has an independent lifetime from the node bound.
@@ -78,6 +78,13 @@ struct CanonicalWorkspace {
   bool replayable = true;
 
   bool allocated() const { return storage || field; }
+
+  // Retain the allocation and its row bound across geometry changes.
+  void invalidate_layout() {
+    ready = false;
+    panel_bytes = 0;
+    replayable = true;
+  }
 
   using Binding = CanonicalBinding<CanonicalWorkspace*>;
 };
