@@ -1,0 +1,157 @@
+name: Validate DeePMD-kit
+
+on:
+  push:
+    branches-ignore:
+      - "gh-readonly-queue/**"
+      - "copilot/**"
+      - "dependabot/**"
+      - "pre-commit-ci-update-config"
+    tags:
+      - "v*"
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    outputs:
+      full: ${{ steps.plan.outputs.full }}
+      cuda: ${{ steps.plan.outputs.cuda }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 64
+          persist-credentials: false
+      - name: Select the validation suites
+        id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          GPU_EVENT: ${{ github.repository_owner == 'deepmodeling' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') }}
+        run: |
+          selection=$(python3 tools/ci/changes.py "$BASE" "$GITHUB_SHA")
+          cuda=false
+          if [[ $selection == full=true && $GPU_EVENT == true ]]; then cuda=true; fi
+          printf '%s\ncuda=%s\n' "$selection" "$cuda" >> "$GITHUB_OUTPUT"
+          echo "Candidate $GITHUB_SHA, $selection, cuda=$cuda" >> "$GITHUB_STEP_SUMMARY"
+
+  python:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.10"]' || '["3.10", "3.13"]') }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/test_python.yml
+    with:
+      python: ${{ matrix.python }}
+
+  native:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/test_cc.yml
+
+  sdk:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    uses: ./.github/workflows/build_cc.yml
+
+  library:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/package_c.yml
+
+  wheels:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      pages: write
+    uses: ./.github/workflows/build_wheel.yml
+
+  cuda:
+    needs: plan
+    if: needs.plan.outputs.cuda == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/test_cuda.yml
+
+  pass_python:
+    name: Pass testing Python
+    needs: [plan, python]
+    runs-on: ubuntu-slim
+    if: always()
+    steps: &check
+      - name: Verify the selected job
+        env:
+          PLAN: ${{ needs.plan.result }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          test "$PLAN" = success
+          python3 - <<'PY'
+          import json
+          import os
+
+          results = json.loads(os.environ["RESULTS"])
+          plan = results.pop("plan")["outputs"]
+          for job, result in results.items():
+              required = plan["cuda" if job == "cuda" else "full"]
+              status = result["result"]
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  print(f"{os.environ['GITHUB_SHA']} {job}, required={required}, status={status}", file=summary)
+              if (required, status) not in {("true", "success"), ("false", "skipped")}:
+                  raise SystemExit(f"Unexpected {job} result: {status}")
+          PY
+
+  pass_native:
+    name: Pass testing C++
+    needs: [plan, native]
+    runs-on: ubuntu-slim
+    if: always()
+    steps: *check
+
+  pass_sdk:
+    name: Pass building C++
+    needs: [plan, sdk]
+    runs-on: ubuntu-slim
+    if: always()
+    steps: *check
+
+  pass_library:
+    name: Pass building c library
+    needs: [plan, library]
+    runs-on: ubuntu-slim
+    if: always()
+    steps: *check
+
+  pass_wheels:
+    name: Pass testing build wheels
+    needs: [plan, wheels]
+    runs-on: ubuntu-slim
+    if: always()
+    steps: *check
+
+  pass_cuda:
+    name: Check CUDA selection
+    needs: [plan, cuda]
+    runs-on: ubuntu-slim
+    if: always()
+    steps: *check

@@ -1,0 +1,300 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Detached step results and the per-task learning curve."""
+
+from __future__ import (
+    annotations,
+)
+
+import datetime
+import logging
+import time
+from dataclasses import (
+    dataclass,
+)
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    TextIO,
+)
+
+from deepmd.loggers.training import (
+    format_training_message,
+    format_training_message_per_task,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Mapping,
+        Sequence,
+    )
+    from pathlib import (
+        Path,
+    )
+
+log = logging.getLogger(__name__)
+
+LossResults = dict[str, float]
+TaskResults = dict[str, LossResults | None]
+
+
+@dataclass(frozen=True)
+class DisplayInterval:
+    """Wall-clock summary of the steps since the previous display.
+
+    Attributes
+    ----------
+    display_step : int
+        One-based index of the step the interval ends at.
+    wall_time : float
+        Time elapsed since the previous display, in s.
+    steps : int
+        Number of training steps performed during the interval.
+    eta : int or None
+        Estimated time left in the run, in s. ``None`` for the opening
+        interval, whose rate carries the one-off costs of starting the run and
+        so forecasts nothing.
+    timestamp : datetime.datetime
+        Local time at the end of the interval.
+    """
+
+    display_step: int
+    wall_time: float
+    steps: int
+    eta: int | None
+    timestamp: datetime.datetime
+
+
+class TrainingTimer:
+    """Timer producing per-interval progress and a run-level average.
+
+    The remaining time is extrapolated from the rate of the interval that just
+    ended rather than from the average since the run began, because the start
+    of a run also carries one-off costs -- data preparation, graph compilation,
+    autotuning -- that never recur and would otherwise inflate every estimate.
+
+    The reported average deliberately omits the first ``disp_freq`` steps for
+    the same reason, unless the run is too short for the exclusion to leave a
+    meaningful sample.
+
+    Parameters
+    ----------
+    start_step : int
+        Step the run starts from, non-zero when restarting.
+    num_steps : int
+        Step the run ends at.
+    disp_freq : int
+        Number of steps between two displays.
+    """
+
+    def __init__(self, *, start_step: int, num_steps: int, disp_freq: int) -> None:
+        self._start_step = int(start_step)
+        self._num_steps = int(num_steps)
+        self._disp_freq = max(1, int(disp_freq))
+        self._interval_start = time.monotonic()
+        self._last_display_step = self._start_step
+        self._timed_time = 0.0
+        self._timed_steps = 0
+        self._recorded_any = False
+
+    def record(self, display_step: int) -> DisplayInterval:
+        """Close the current interval and open the next one.
+
+        Parameters
+        ----------
+        display_step : int
+            One-based index of the step that just completed.
+
+        Returns
+        -------
+        DisplayInterval
+            Wall-clock summary of the interval that just ended.
+        """
+        interval_end = time.monotonic()
+        wall_time = interval_end - self._interval_start
+        steps = max(1, display_step - self._last_display_step)
+        self._interval_start = interval_end
+        self._last_display_step = display_step
+        if self._counts_toward_average(display_step):
+            self._timed_time += wall_time
+            self._timed_steps += steps
+        # The opening interval absorbs the one-off costs of the run -- data
+        # preparation, graph compilation, autotuning -- and its rate would
+        # forecast a run many times longer than the real one.
+        forecasts = self._recorded_any
+        self._recorded_any = True
+        return DisplayInterval(
+            display_step=display_step,
+            wall_time=wall_time,
+            steps=steps,
+            eta=int((self._num_steps - display_step) * wall_time / steps)
+            if forecasts
+            else None,
+            timestamp=datetime.datetime.now(datetime.timezone.utc).astimezone(),
+        )
+
+    def format_average(self) -> str | None:
+        """Report the average step time of the run.
+
+        Returns
+        -------
+        str or None
+            The average time per step over the representative intervals, or
+            ``None`` when no interval was representative.
+        """
+        if not self._timed_steps:
+            return None
+        message = (
+            f"average training time: {self._timed_time / self._timed_steps:.4f} s/batch"
+        )
+        excluded = self._num_steps - self._start_step - self._timed_steps
+        if excluded > 0:
+            message += f" ({excluded} batches excluded)"
+        return message
+
+    def _counts_toward_average(self, display_step: int) -> bool:
+        """Whether an interval ending at ``display_step`` is representative."""
+        if self._num_steps - self._start_step <= 2 * self._disp_freq:
+            return True
+        return display_step - 1 - self._start_step >= self._disp_freq
+
+
+@dataclass
+class TrainStepResult:
+    """Outcome of one training batch.
+
+    The zero-based step counts consumed batches. A rejected update advances
+    this clock but contributes no training metrics. The detached scalar
+    ``train_results`` describe the forward pass before the parameter update.
+    Interval averaging uses ``labels`` for per-metric availability. Neither
+    requires a host read until display.
+    """
+
+    task_key: str
+    step: int
+    train_results: Mapping[str, Any] | None = None
+    step_applied: bool = True
+    labels: Mapping[str, Any] | None = None
+
+    def display_metrics(self) -> Mapping[str, Any]:
+        """Return detached metrics when the current batch needs reporting."""
+        if self.train_results is None:
+            raise RuntimeError("train_step did not return the metrics for display.")
+        return self.train_results
+
+
+class LearningCurveWriter:
+    """Keep metric order and column names consistent in the log and data file."""
+
+    def __init__(self, *, symm_virial_tasks: Sequence[str] = ()) -> None:
+        self.symm_virial_tasks = frozenset(symm_virial_tasks)
+        self._previous_header: str | None = None
+
+    def open(self, path: Path, *, append: bool) -> TextIO:
+        """Compare the first row with the last header when continuing a run."""
+        self._previous_header = ""
+        if append and path.exists():
+            with path.open() as previous:
+                for line in previous:
+                    if line.startswith("# step"):
+                        self._previous_header = line.rstrip()
+        return path.open("a" if append else "w")
+
+    def _display_metrics(self, metrics: LossResults, task_key: str) -> LossResults:
+        if task_key not in self.symm_virial_tasks:
+            return metrics
+        return {
+            key.replace("_v", "_symm_v") if key in {"rmse_v", "mae_v"} else key: value
+            for key, value in metrics.items()
+        }
+
+    def log_results(
+        self,
+        *,
+        step: int,
+        learning_rate: float,
+        train_results: TaskResults,
+        valid_results: TaskResults,
+        unsampled_tasks: Sequence[str],
+    ) -> None:
+        """Report successful updates and each task's independent validation."""
+        for key, train in train_results.items():
+            if train is None:
+                continue
+            prefix = f"{key}_" if len(train_results) > 1 else ""
+            log.info(
+                format_training_message_per_task(
+                    batch=step,
+                    task_name=f"{prefix}trn",
+                    rmse=self._display_metrics(train, key),
+                    learning_rate=learning_rate,
+                    check_total_rmse_nan=key not in unsampled_tasks,
+                )
+            )
+            valid = valid_results[key]
+            if valid:
+                log.info(
+                    format_training_message_per_task(
+                        batch=step,
+                        task_name=f"{prefix}val",
+                        rmse=self._display_metrics(valid, key),
+                        learning_rate=None,
+                    )
+                )
+
+    def format_header(
+        self, train_results: TaskResults, valid_results: TaskResults
+    ) -> str:
+        """Name validation and training columns in the objective's metric order."""
+        header = "# {:5s}".format("step")
+        for task, train in train_results.items():
+            if not train:
+                continue
+            suffix = f"_{task}" if len(train_results) > 1 else ""
+            for name in self._display_metrics(train, task):
+                header += "   "
+                if valid_results[task]:
+                    header += f"{name + '_val' + suffix:>11s} "
+                header += f"{name + '_trn' + suffix:>11s}"
+        header += "   {:8s}\n".format("lr")
+        header += "# If there is no available reference data, rmse_*_{val,trn} will print nan\n"
+        return header
+
+    def write_row(
+        self,
+        fp: TextIO,
+        *,
+        step: int,
+        learning_rate: float,
+        train_results: TaskResults,
+        valid_results: TaskResults,
+    ) -> None:
+        """Write values in header order, filling missing metrics with NaN."""
+        if self._previous_header is not None:
+            header = self.format_header(train_results, valid_results)
+            if header.splitlines()[0].rstrip() != self._previous_header:
+                fp.write(header)
+            self._previous_header = None
+        row = f"{step:7d}"
+        for key, train in train_results.items():
+            if not train:
+                continue
+            valid = valid_results[key]
+            for name, value in train.items():
+                row += "   "
+                if valid:
+                    row += f"{float(valid.get(name, float('nan'))):11.2e} "
+                row += f"{float(value):11.2e}"
+        fp.write(f"{row}   {learning_rate:8.1e}\n")
+        fp.flush()
+
+
+def log_interval(interval: DisplayInterval, *, timing: bool) -> None:
+    """Report elapsed time and optional estimated completion time."""
+    log.info(
+        format_training_message(
+            batch=interval.display_step,
+            wall_time=interval.wall_time,
+            eta=interval.eta if timing else None,
+            current_time=interval.timestamp if timing else None,
+        )
+    )

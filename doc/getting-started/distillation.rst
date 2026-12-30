@@ -1,0 +1,75 @@
+Distill a potential from model predictions
+==========================================
+
+In distillation, a teacher potential predicts labels for a set of
+structures. A student potential learns to reproduce those predictions.
+The student can use a different descriptor and a smaller network.
+Use :doc:`fine-tuning <../train/finetuning>` if you want to initialize
+the model with the teacher's weights instead.
+
+Prepare a teacher
+-----------------
+
+Use a fresh copy of the :doc:`water example <quick_start>` with
+:doc:`dpdata <../third-party/dpdata>` installed. Train a :doc:`DPA4.5
+<../model/dpa4>` teacher for two steps and check that its type map is
+``['O', 'H']``.
+
+.. code-block:: bash
+
+   dp skills example water
+   cd water
+   export DEVICE=cpu
+   dp train quickstart/dpa4.5.json
+   dp show dpa4.5/model.ckpt-2.pt type-map
+
+This short run checks the procedure. For a scientific calculation,
+use a validated teacher that covers the structures of interest.
+
+Generate labels
+---------------
+
+Run the following Python code once. It reads the structures from the
+original system and writes new labels under ``student/``. The student
+directory preserves the relative paths in the DPA4C training input.
+
+.. code-block:: python
+
+   from pathlib import Path
+   from shutil import copyfile
+
+   import dpdata
+
+   frames = dpdata.System("datasets/water/tiny", fmt="deepmd/npy")
+   labels = frames.predict("dpa4.5/model.ckpt-2.pt", driver="dp")
+   print(labels["energies"].shape, labels["forces"].shape)
+   Path("student/quickstart").mkdir(parents=True)
+   labels.to("deepmd/npy", "student/datasets/water/tiny")
+   copyfile("quickstart/dpa4c.json", "student/quickstart/dpa4c.json")
+
+The two frames give energy and force arrays of shapes ``(2,)`` and
+``(2, 192, 3)``. The student input fits these two quantities.
+
+Train and assess the student
+----------------------------
+
+.. code-block:: bash
+
+   cd student
+   dp train quickstart/dpa4c.json
+   dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 2
+
+The errors measure agreement with the teacher on the two training frames.
+For a production dataset, collect representative structures from several
+trajectories, for example with :doc:`ASE <../third-party/ase>`.
+A short trajectory confined to one conformation cannot establish accuracy
+for transitions to other conformations.
+
+Keep separate trajectories for validation. Compare the student with
+the teacher on those trajectories and with independent reference
+calculations to detect errors shared by both models. Check the exported
+student on the same structures before using it in a simulation.
+
+This exercise draws on the cyclohexane distillation tutorial from the
+*Artificial Intelligence and Molecular Science* course at the University
+of Science and Technology of China.

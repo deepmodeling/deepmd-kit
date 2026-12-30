@@ -1,16 +1,15 @@
 {
   "name": "DeePMD-kit",
   "build": {
+    "context": "..",
     "dockerfile": "Dockerfile"
   },
   "features": {
     "ghcr.io/devcontainers/features/github-cli:1": {}
   },
-  "postCreateCommand": ".devcontainer/build_py.sh && .devcontainer/build_cxx.sh && prek install-hooks",
+  "postCreateCommand": ".devcontainer/setup.sh && .venv/bin/prek install --install-hooks",
   "remoteEnv": {
     "PATH": "${containerWorkspaceFolder}/.venv/bin:${containerEnv:PATH}",
-    "DP_ENABLE_PYTORCH": "1",
-    "DP_VARIANT": "cpu",
     "UV_TORCH_BACKEND": "cpu"
   }
 }

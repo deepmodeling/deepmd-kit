@@ -1,76 +1,58 @@
 ---
 name: design-principles
-description: Choose or review a DeePMD-kit implementation when ownership, API design, code duplication, performance, or extension cost is at stake. Use for refactors, new model components and kernel integration.
+description: Locate the owner of a DeePMD-kit rule and decide what to share, specialize or remove.
 ---
 
-# Design decisions in DeePMD-kit
+# Design principles
 
-Start with the disputed behavior. Trace one real input through all affected
-consumers. Identify the earliest point where their requirements genuinely
-differ. Share the part before that point. Keep each difference with its owner.
+Trace a real command or API call to its observable result. Compare an
+ordinary input with one that needs different behavior. Find where the
+meaning changes, who owns the state and how long it must remain valid.
 
-## Find the owner
+## Put the rule with its owner
 
-| Question                                                                                   | Owner                                                                              |
-| ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
-| What does an omitted setting or an explicit override mean?                                 | Configuration resolution. A restored model uses its recorded definition.           |
-| Which neighbors count, what features are required and how do atomic contributions combine? | Model and geometry definitions in `dpmodel`.                                       |
-| Which tensors train, persist or share identity?                                            | Explicit module construction and the checkpoint boundary.                          |
-| Which implementation satisfies this request on this device?                                | Execution and device code, using actual fields, derivatives, precision and layout. |
-| Who owns a buffer, a stream or a halo exchange?                                            | The native caller and runtime at their interface.                                  |
+Follow the input through the relevant modules in `python/deepmd/`.
 
-Keep NumPy reference execution independent of Torch. Ordinary training and
-inference consume the same physical graph. Preserve the graph's information
-when lowering to a device layout. Flatten tensor arguments at the boundary
-that requires it. Keep device-resident data on the device.
+- `cli/` parses commands, `config/` resolves inputs and `data/` supplies
+  batches with label availability.
+- `dpmodel/` defines the physics, outputs and independent NumPy reference.
+  `execution/` binds PyTorch state, derivatives, compilation and kernels.
+- `checkpoint.py` reads weights and selects a task. `train/` owns updates
+  and restart. `evaluation/` aggregates errors. `infer/` runs predictions
+  and `export/` produces deployment programs.
 
-Discover an external component when its name is selected. Check discovery
-from a fresh process, with an unrelated component also installed. An import
-that initializes every component can silently make a lightweight operation
-depend on device libraries.
+For a new scalar property, check the [property head](../../../python/deepmd/dpmodel/fitting/property_fitting.py)
+for the label, width and reduction. A different readout can reuse the
+features and training loop. A grid density also changes the evaluation
+points. Keep that distinction in the geometry and model.
 
-## Choose the shape of the change
+## Decide what to share
 
-- Identify the incorrect invariant or duplicated decision. Fix it once and
-  remove the conflicting implementation. A real input constraint belongs
-  at its boundary. Repeated caller checks usually indicate misplaced ownership.
-- Express meaningful options at construction. Preserve distinctions such as
-  missing versus zero labels and omitted versus explicitly disabled bridging.
-  Resolve a named component once. Keep string dispatch out of repeated calls.
-  Match tasks by their resolved identities across data and model definitions.
-  A shared alias can identify different tasks in two files.
-- Prefer a small explicit function to forwarding layers or a speculative
-  plugin hierarchy. Introduce an interface when actual consumers vary along
-  that dimension. Use the next real component as the design test.
-- Keep the public contract at the edge. Retire redundant internals and update
-  their tests and callers together. Resolve stored names at the checkpoint
-  boundary. Bind shared parameters and optimizer roles by object identity
-  so a module rename cannot redirect an update.
-- Choose the simplest implementation that meets measured performance needs.
-  Preserve parallelism, fusion and reuse. Isolate a justified specialization
-  behind the same numerical contract and document its preconditions.
+If changing one physical convention requires two callers to change together,
+define it once. Keep similar calculations separate when their rules evolve
+independently. Extract an interface for concrete differences between real
+consumers. Remove redundant state, branches, forwarding and switches first.
 
-## Review by changing one thing
+Favor better algorithms, memory layout, batching and parallelism. Isolate
+device-specific code where measurements justify it. Preserve the same
+numerical contract, including the derivatives the workload requires.
+For equivalent behavior, speed, clarity and extensibility, prefer less
+code in the finished design.
 
-For a new scalar property, identify the existing feature, reduction and loss
-that can be reused. A distinct output head should not require edits to the
-trainer, freezer and device selector. A grid-density task genuinely changes
-the centers at which predictions are made. Put that geometry at graph
-construction and keep the training loop general.
+Native operators belong in `cpp/ops/`, runtime resources in `cpp/runtime/`
+and public C and C++ entry points in `cpp/api/`. Keep Python adapters in
+`deepmd.integrations` and host code such as LAMMPS in the top-level
+`integrations/`. Group numerical implementations by function. Keep
+CPU code in `cpu/`, NVIDIA-specific code in `gpu/nv/` and kernels
+used across GPU vendors in `gpu/shared/`. Check the runtime and the
+registered operator before selecting a vendor implementation. PyTorch
+uses the `cuda` device type for ROCm as well.
 
-For a new device kernel, ask what works if only that operator is available.
-A device can accelerate energy without supporting the derivatives of a force
-loss. Check the requested operation when selecting an implementation.
-Avoid a device whitelist in every model.
+## Complete the change
 
-## Leave a coherent result
-
-Place related definitions and helpers together. Use names that describe
-their role. Delete abandoned branches, duplicate registration, dead imports
-and revision labels introduced by the change. Preserve important derivations.
-Explain a non-obvious ordering, numerical assumption or shape in a declarative
-comment. Keep user instructions concise and free of implementation history.
-
-In review, lead with the most consequential demonstrated failure, its
-trigger, user impact and source location. Separate verified defects from
-optional simplifications. A smaller diff alone does not justify a second path.
+Repair the underlying representation or control flow. Update callers,
+documentation and tests together. Remove obsolete internal paths even
+when old tests relied on them. Group code by responsibility and keep
+names and abstraction levels consistent. Use formal English for code,
+comments and documentation. Explain current mathematics, dimensions,
+precision and ownership where they affect the result. Omit revision history.

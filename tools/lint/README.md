@@ -1,0 +1,12 @@
+# Array construction checks
+
+Run the Pylint hook from the repository root to check both Python packages.
+
+```sh
+pre-commit run pylint --all-files
+```
+
+For calls such as `torch.zeros`, `xp.ones` and `np.empty`, specify the intended precision and placement. Use the input array as the reference when the result should share its dtype and device.
+
+- `E8001` requires a `device` keyword for PyTorch (`torch`) and Array API (`xp`) constructors.
+- `E8002` requires a `dtype` keyword for those constructors and NumPy (`np`).

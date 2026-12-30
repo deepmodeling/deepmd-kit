@@ -1,13 +1,10 @@
-# See https://pre-commit.com for more information
-# See https://pre-commit.com/hooks.html for more hooks
-exclude: ^source/3rdparty/.+/
+exclude: ^cpp/third_party/(?!README\.md$)
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer
-        exclude: "deeppot_sea.*\\.json$"
       - id: check-yaml
       - id: check-json
       - id: check-added-large-files
@@ -21,17 +18,13 @@ repos:
     hooks:
       - id: isort
         files: \.py$
-        exclude: ^source/3rdparty
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    # Ruff version.
     rev: v0.16.0
     hooks:
       - id: ruff
         args: ["--fix"]
-        exclude: ^source/3rdparty
         types_or: [python, pyi, jupyter]
       - id: ruff-format
-        exclude: ^source/3rdparty
         types_or: [python, pyi, jupyter]
   # numpydoc
   - repo: https://github.com/Carreau/velin
@@ -39,14 +32,12 @@ repos:
     hooks:
       - id: velin
         args: ["--write"]
-        exclude: ^source/3rdparty
   # markdown
   - repo: https://github.com/hukkin/mdformat
     rev: 1.0.0
     hooks:
       - id: mdformat
         additional_dependencies:
-          # - mdformat-myst==0.3.0
           # See https://github.com/executablebooks/mdformat-myst/issues/13
           - "git+https://github.com/njzjz-bothub/mdformat-myst@d9c414e#egg=mdformat-myst"
           - mdformat-ruff==0.1.3
@@ -59,15 +50,14 @@ repos:
     rev: v22.1.8
     hooks:
       - id: clang-format
-        exclude: ^(source/3rdparty|source/lib/src/gpu/cudart/.+\.inc|.+\.ipynb$|source/tests/infer/.+\.json$)
-  # yaml, CSS, javascript
+        exclude: \.ipynb$
+  # YAML and CSS
   - repo: https://github.com/pre-commit/mirrors-prettier
     rev: v4.0.0-alpha.8
     hooks:
       - id: prettier
         types_or: [yaml, css]
-        # workflow files cannot be modified by pre-commit.ci
-        exclude: ^(source/3rdparty|\.clang-format)
+        exclude: ^\.clang-format$
   # Shell
   - repo: https://github.com/scop/pre-commit-shfmt
     rev: v3.13.1-1
@@ -78,7 +68,6 @@ repos:
     rev: v0.6.13
     hooks:
       - id: cmake-format
-      #- id: cmake-lint
   - repo: https://github.com/njzjz/mirrors-bibtex-tidy
     rev: v1.14.0
     hooks:
@@ -88,12 +77,9 @@ repos:
           - --numeric
           - --align=13
           - --blank-lines
-          # disable sort: the order of keys and fields has explict meanings
-          #- --sort=key
+          # Preserve the order of citation keys and fields.
           - --duplicates=key,doi,citation,abstract
           - --merge=combine
-          #- --sort-fields
-          #- --strip-comments
           - --trailing-commas
           - --encode-urls
           - --remove-empty-fields
@@ -102,7 +88,7 @@ repos:
   - repo: https://github.com/Lucas-C/pre-commit-hooks
     rev: v1.5.6
     hooks:
-      # C++, js
+      # C, C++, JavaScript and TypeScript
       - id: insert-license
         files: \.(c|cc|cpp|js|ts|h|hpp)$
         args:
@@ -111,7 +97,6 @@ repos:
           - --comment-style
           - //
           - --no-extra-eol
-        exclude: ^source/3rdparty|source/lib/src/gpu/cudart/.+\.inc
       # CSS
       - id: insert-license
         files: \.(css|scss)$
@@ -130,7 +115,6 @@ repos:
           - --comment-style
           - "#"
           - --no-extra-eol
-        exclude: ^source/3rdparty
       # HTML
       - id: insert-license
         files: \.(html|vue|xml)$
@@ -145,13 +129,13 @@ repos:
       - id: disallow-caps
         name: Disallow improper capitalization
         language: pygrep
-        entry: DeepMD|DeepMd|Pytorch|Tensorflow|Numpy|Github|Lammps|I-Pi|I-PI|i-Pi
-        # unclear why PairDeepMD is used instead of PairDeePMD
-        exclude: .pre-commit-config.yaml|source/lmp
-  # customized pylint rules
+        entry: DeepMD|DeepMd|Pytorch|Numpy|Github|Lammps|I-Pi|I-PI|i-Pi
+        # The host and its tests use the PairDeepMD and Lammps identifiers.
+        exclude: ^(\.pre-commit-config\.yaml|integrations/lammps/.*\.(cpp|h)|tests/integration/lammps/.*\.py)$
+  # Tensor and array construction
   - repo: https://github.com/pylint-dev/pylint/
     rev: v4.0.6
     hooks:
       - id: pylint
-        entry: env PYTHONPATH=source/checker pylint
-        files: ^deepmd/
+        entry: env PYTHONPATH=tools/lint pylint
+        files: ^python/

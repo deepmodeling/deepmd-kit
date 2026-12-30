@@ -1,6 +1,6 @@
 ignore:
-  - "source/**/tests"
-  - "source/3rdparty"
+  - "tests/**"
+  - "cpp/third_party/**"
 coverage:
   status:
     project:
@@ -19,32 +19,37 @@ component_management:
     - component_id: module_python
       name: Python
       paths:
-        - deepmd/**
+        - python/**
     - component_id: module_op
-      name: OP
+      name: PyTorch operators
       paths:
-        - source/op/**
+        - cpp/ops/torch/**
     - component_id: module_core
       name: Core
       paths:
-        - source/lib/**
+        - cpp/ops/core/**
+        - cpp/ops/runtime/**
+    - component_id: module_runtime
+      name: Runtime
+      paths:
+        - cpp/runtime/**
+    - component_id: module_headers
+      name: SDK headers
+      paths:
+        - cpp/include/deepmd/**
     - component_id: module_cpp
       name: C++ API
       paths:
-        - source/api_cc/**
+        - cpp/api/cc/**
     - component_id: module_c
       name: C API
       paths:
-        - source/api_c/**
+        - cpp/api/c/**
     - component_id: module_lammps
       name: LAMMPS
       paths:
-        - source/lmp/**
+        - integrations/lammps/**
     - component_id: module_ipi
       name: i-PI
       paths:
-        - source/ipi/**
-codecov:
-  notify:
-    # 12 Python + 2 C++
-    after_n_builds: 14
+        - integrations/ipi/**

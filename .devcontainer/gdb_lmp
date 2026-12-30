@@ -1,5 +1,0 @@
-#!/bin/bash
-set -e
-
-. "$(dirname "$0")/lammps_env.sh"
-exec gdb --args "${site_packages}/lammps/lmp" "$@"

@@ -1,37 +1,35 @@
-# Install the Node.js interface
+# Build the Node.js interface
 
-The Node.js interface uses the header-only C++ wrapper of the DeePMD-kit C API.
+The Node.js module loads the DeePMD-kit C library. Start with a
+[native SDK](install-from-source.md#install-deepmd-kits-c-interface) or
+[installed C library](install-from-c-library.md). Set `deepmd_root` to
+that prefix and ensure the [model runtime](../inference/cxx.md#model-runtime)
+is available on the execution host.
 
-## Install from npm
+Use Node.js and its matching headers, npm, Python for `node-gyp`, a C++
+compiler and a SWIG release supporting your Node.js version. For
+example, Node.js 26 can use SWIG 4.5.1 and C++20. Set
+`NODEJS_INCLUDE_DIRS` to the directory containing `node.h`. Run the build
+from the DeePMD-kit repository root.
 
-```sh
-npm install deepmd-kit
+```bash
+cmake -S . -B build/node \
+    -DDEEPMD_C_ROOT="$deepmd_root" \
+    -DBUILD_NODEJS_IF=ON \
+    -DNODEJS_INCLUDE_DIRS="$NODEJS_INCLUDE_DIRS" \
+    -DCMAKE_CXX_STANDARD=20
+cmake --build build/node --target deepmd_nodejs
+export NODE_PACKAGE="$PWD/build/node/integrations/nodejs/package"
 ```
 
-## Build from source
+The build produces a local npm package. In the application directory
+containing your `package.json`, install the module and check that Node.js
+can load it.
 
-Install [Node.js](https://nodejs.org/), [SWIG](https://www.swig.org) with support for your Node.js version, and [node-gyp](https://github.com/nodejs/node-gyp). Set `NODEJS_INCLUDE_DIRS` to the directory containing `node.h`. Set `CMAKE_CXX_STANDARD` if the Node.js headers require a newer C++ standard than the configured build.
-
-From the repository root, add the Node.js interface to a [configured C++ build](./install-from-source.md). This example uses `build` as the build directory and `deepmd_root` as the SDK installation prefix.
-
-```sh
-cmake -S source -B build -DBUILD_NODEJS_IF=ON \
-    -DNODEJS_INCLUDE_DIRS=/path/to/node/include/node
-cmake --build build
-cmake --install build --component sdk --prefix "$deepmd_root"
+```bash
+npm install --prefix . --install-links "$NODE_PACKAGE"
+node -e 'const {DeepPot} = require("deepmd-kit"); console.log(typeof DeepPot)'
 ```
 
-To use an existing C API installation, pass `-DDEEPMD_C_ROOT=/path/to/prefix` when configuring the build. The Node.js package uses that installation's headers and library.
-
-The generated npm package is in `build/nodejs/package`. To work in `source/nodejs` instead, copy `binding.gyp` and `deepmdJAVASCRIPT_wrap.cxx` from the generated package into that directory. Run the following commands in the chosen package directory.
-
-```sh
-npm install
-npm link
-```
-
-In your application directory, run `npm link deepmd-kit` and load the package.
-
-```js
-const deepmd = require("deepmd-kit");
-```
+Expect `function`. Run the [Node.js example](../inference/nodejs.md) with
+the water `model.pt2` to check energy, force and virial evaluation.

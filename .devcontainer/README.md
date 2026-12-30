@@ -1,22 +1,33 @@
-# DeePMD-kit development container
+# Develop in a container
 
 Open the repository in a [development container](https://code.visualstudio.com/docs/devcontainers/containers) or [GitHub Codespaces](https://docs.github.com/en/codespaces).
+Setup installs CPU PyTorch, MPICH, LAMMPS, CMake, prek, and the test and documentation dependencies in `.venv`.
+The editable Python package and native SDK in `build/install` use the same debug build in `build/dev`.
+See [versions.env](../tools/build/versions.env) for the default tool versions.
 
-The container installs DeePMD-kit in editable mode in `.venv` with CPU PyTorch, LAMMPS, MPICH, CMake, prek, and the test and documentation dependencies.
-The native SDK in `dp` uses the same PyTorch installation.
+From the repository root, check the CLI and list the plugins discovered by the LAMMPS wheel.
 
-## Run LAMMPS
+```bash
+dp --version
+echo 'plugin list' | lmp -log none
+```
 
-The launchers load the LAMMPS plugin from the SDK.
+Look for the `deepmd`, `deepspin` and `dpa4spin` pair styles.
+To test the SDK plugin, set the plugin directory before starting Python.
+The test checks registration of the pair and compute styles.
 
-| Task             | Command                    | Debug with GDB                 |
-| ---------------- | -------------------------- | ------------------------------ |
-| Run a simulation | `.devcontainer/lmp`        | `.devcontainer/gdb_lmp`        |
-| Run tests        | `.devcontainer/pytest_lmp` | `.devcontainer/gdb_pytest_lmp` |
+```bash
+export LAMMPS_PLUGIN_PATH="$PWD/build/install/lib/deepmd_lmp"
+python -m pytest tests/integration/lammps/test_lammps_plugin.py
+```
 
-Append the usual LAMMPS or pytest arguments to the command.
+Use the same environment to debug the native executable or test with GDB.
 
-## Rebuild
+```bash
+site=$(python -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
+gdb --args "$site/lammps/lmp" -log none
+gdb --args python -m pytest -s tests/integration/lammps/test_lammps_plugin.py
+```
 
-Run `.devcontainer/build_py.sh` to refresh the Python environment.
-Run `.devcontainer/build_cxx.sh` to rebuild the native SDK after changing its source or PyTorch version.
+Run `.devcontainer/setup.sh` after changing native code or dependencies.
+Python source edits take effect in the next process.

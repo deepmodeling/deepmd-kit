@@ -2,7 +2,7 @@ on:
   pull_request_target:
     types:
       - "labeled"
-name: Test CUDA
+name: Remove the CUDA request label
 jobs:
   remove_label:
     permissions:

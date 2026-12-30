@@ -1,146 +1,88 @@
-# Input Formats
+# Prepare structures and property labels
 
-> **Project/package name:** `dpa-adapt`
-> **Python import:** `dpa_adapt`
-> **Main CLI:** `dpa-adapt`
-> **Optional short alias:** `dpaad`
-> **Display name:** DPA-ADAPT — Atomistic DPA Adaptation for Property Tasks
+## Use DeePMD systems
 
-`dpa-adapt data convert` and the Python `dpa_adapt.convert()` helper
-auto-detect the input type and route it to the correct pipeline:
-**SMILES table** → RDKit 3D conformer generation,
-**structure files** → dpdata (auto-detect or explicit `--fmt`).
+Pass system directories or quoted globs. For example, `'datasets/qm9/gap/train/*'`
+selects the five training systems in `examples/`. A parent
+directory containing multiple systems needs the wildcard. Check the
+structures before fitting.
 
-## SMILES Tables (CSV)
-
-**Trigger:** file extension `.csv` **and** a SMILES column.
-By default, the converter reads `SMILES`/`smiles`; use `--smiles-col` for
-other column names such as `smi` or `mol`. Or pass `--fmt smiles` explicitly.
-
-| Parameter          | Default       | Description                                                                                                        |
-| ------------------ | ------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `--smiles-col`     | `SMILES`      | Column name for SMILES strings                                                                                     |
-| `--property-col`   | `Property`    | Input table column to read target values from; also used as the output label name                                  |
-| `--train-ratio`    | `0.9`         | Fraction of samples used for training set                                                                          |
-| `--mol-dir`        | —             | Directory of pre-generated `.mol`, `.sdf`, `.xyz`, or `.pdb` structure files (skips RDKit 3D conformer generation) |
-| `--mol-template`   | `id{row}.mol` | Filename template under `--mol-dir`; use `{row}` for the CSV row index                                             |
-| `--split-seed`     | `42`          | Random seed for train/valid splitting                                                                              |
-| `--conformer-seed` | `42`          | Random seed for RDKit 3D conformer generation                                                                      |
-
-```bash
-# Auto-detected via SMILES column
-dpa-adapt data convert --input molecules.csv --output ./npy \
-    --property-col homo
-# Short alias
-dpaad data convert --input molecules.csv --output ./npy \
-    --property-col homo
-
-# Explicit fmt + custom column names
-dpa-adapt data convert --input data.csv --output ./npy --fmt smiles \
-    --smiles-col smi --property-col GAP --train-ratio 0.85 \
-    --split-seed 42 --conformer-seed 43
-# Short alias
-dpaad data convert --input data.csv --output ./npy --fmt smiles \
-    --smiles-col smi --property-col GAP --train-ratio 0.85 \
-    --split-seed 42 --conformer-seed 43
+```sh
+dpa-adapt data validate --data 'datasets/qm9/gap/train/*' 'datasets/qm9/gap/test/*'
 ```
 
-## Structure Files via dpdata
+The check reports nonfinite values, inconsistent frame counts, singular
+periodic cells and unusually large energies or forces. `--strict` also
+treats warnings as failures. Check custom label units and atom order
+against the calculation that produced the data.
 
-**Trigger:** inputs not routed to the SMILES pipeline. This means `--fmt` is
-not `smiles`; when `--fmt` is omitted, CSV inputs are routed here only if they
-do not contain a recognized SMILES column.
-Calls dpdata for format auto-detection or explicit conversion.
+| File                          | Meaning                                                                                                  |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `type_map.raw` and `type.raw` | Element symbols in local index order and one zero-based index per atom                                   |
+| `set.*/coord.npy`             | Cartesian coordinates in Å with one row per frame                                                        |
+| `set.*/box.npy`               | Three cell vectors per frame in Å, flattened to nine columns. A `nopbc` file identifies isolated systems |
+| `set.*/real_atom_types.npy`   | Per-frame types for mixed systems, including `-1` for virtual sites                                      |
+| `set.*/gap.npy`               | Example label, one value per frame in eV. Select it with `--target-key gap`                              |
 
-### Common Formats
+A scalar label has shape `(n_frames,)` or `(n_frames, 1)`. A vector label
+has shape `(n_frames, task_dim)`. Store labels alongside the coordinates
+of the same set and in the same order. Multiple scalar labels can be
+fitted together with `--target-key homo,lumo` for `frozen_sklearn`.
+The prediction columns follow the requested order.
 
-| `--fmt` value                                            | Typical file(s)               | Notes                                  |
-| -------------------------------------------------------- | ----------------------------- | -------------------------------------- |
-| `xyz`                                                    | `*.xyz`                       | Plain XYZ                              |
-| `vasp/poscar` / `vasp/contcar`                           | `POSCAR`, `CONTCAR`           | VASP input/final structure             |
-| `vasp/outcar`                                            | `OUTCAR`                      | VASP output (energies, forces, stress) |
-| `vasp/xml`                                               | `vasprun.xml`                 | VASP XML output                        |
-| `vasp/string`                                            | VASP structure string         | VASP structure from a string           |
-| `abacus/stru` / `stru`                                   | `STRU`                        | ABACUS input structure                 |
-| `abacus/scf` / `abacus/pw/scf` / `abacus/lcao/scf`       | SCF output                    | ABACUS SCF calculation                 |
-| `abacus/md` / `abacus/pw/md` / `abacus/lcao/md`          | MD output                     | ABACUS molecular dynamics              |
-| `abacus/relax` / `abacus/pw/relax` / `abacus/lcao/relax` | Relax output                  | ABACUS relaxation                      |
-| `cp2k/aimd_output`                                       | CP2K MD output                | CP2K AIMD output file                  |
-| `cp2k/output`                                            | CP2K SCF output               | CP2K single-point output               |
-| `deepmd/raw`                                             | `set.*/` dirs                 | DeePMD-kit raw format                  |
-| `deepmd/comp` / `deepmd/npy`                             | `set.*/` dirs                 | DeePMD-kit compressed/npy format       |
-| `deepmd/npy/mixed`                                       | mixed `deepmd/npy` dir        | DeePMD-kit mixed npy format            |
-| `deepmd/hdf5`                                            | `*.hdf5`                      | DeePMD-kit HDF5 format                 |
-| `lammps/dump` / `dump`                                   | `dump.*`                      | LAMMPS dump trajectory                 |
-| `lammps/lmp` / `lmp`                                     | `*.lmp`                       | LAMMPS data file                       |
-| `qe/cp/traj`                                             | CP trajectory                 | Quantum ESPRESSO Car-Parrinello MD     |
-| `qe/pw/scf`                                              | PWscf output                  | Quantum ESPRESSO PWscf                 |
-| `siesta/output`                                          | Siesta output                 | SIESTA SCF output                      |
-| `siesta/aimd_output`                                     | Siesta MD output              | SIESTA AIMD output                     |
-| `gaussian/log`                                           | `*.log`                       | Gaussian log file                      |
-| `gaussian/fchk`                                          | `*.fchk`                      | Gaussian formatted checkpoint          |
-| `gaussian/md`                                            | Gaussian MD output            | Gaussian MD trajectory                 |
-| `gaussian/gjf`                                           | `*.gjf`                       | Gaussian input file                    |
-| `amber/md`                                               | Amber MD output               | Amber MD trajectory                    |
-| `gromacs/gro` / `gro`                                    | `*.gro`                       | GROMACS coordinate file                |
-| `pwmat/output` / `pwmat/movement` / `pwmat/mlmd`         | `REPORT`, `MOVEMENT`, `MLMD`  | PWmat output / movement / MLMD         |
-| `pwmat/final.config` / `pwmat/atom.config`               | `final.config`, `atom.config` | PWmat final/input structure            |
-| `fhi_aims/output` / `fhi_aims/md`                        | FHI-aims output/MD            | FHI-aims calculation or MD trajectory  |
-| `fhi_aims/scf`                                           | FHI-aims SCF output           | FHI-aims SCF                           |
-| `psi4/out`                                               | Psi4 output                   | Psi4 calculation output                |
-| `psi4/inp`                                               | Psi4 input                    | Psi4 input file                        |
-| `orca/spout`                                             | ORCA output                   | ORCA single-point output               |
-| `sqm/out`                                                | SQM output                    | SQM output                             |
-| `sqm/in`                                                 | SQM input                     | SQM input                              |
-| `openmx/md`                                              | OpenMX MD output              | OpenMX MD trajectory                   |
-| `n2p2`                                                   | n2p2 output                   | n2p2/NNPack output                     |
-| `dftbplus`                                               | DFTB+ output                  | DFTB+ detailed.xml                     |
-| `mol` / `mol_file`                                       | `*.mol`                       | MDL Molfile                            |
-| `sdf` / `sdf_file`                                       | `*.sdf`                       | MDL SDFile                             |
-| `ase/structure`                                          | Any ASE format                | ASE structure (single frame)           |
-| `ase/traj`                                               | Any ASE trajectory            | ASE trajectory (multi-frame)           |
-| `pymatgen/structure`                                     | pymatgen objects              | pymatgen Structure                     |
-| `pymatgen/molecule`                                      | pymatgen objects              | pymatgen Molecule                      |
-| `pymatgen/computedstructureentry`                        | pymatgen objects              | pymatgen ComputedStructureEntry        |
-| `lmdb`                                                   | LMDB dir                      | DeePMD-kit LMDB format                 |
-| `list`                                                   | List-format dir               | List of system directories             |
-| `3dmol`                                                  | 3Dmol format                  | 3Dmol.js format                        |
+To attach labels to existing data, work on a copy. The following example
+uses the supplied training array in sorted system order. The command
+replaces a file with the same label name.
 
-You can omit `--fmt` and let dpdata infer the input format from the file name
-or content. For example, files named `POSCAR`, `OUTCAR`, or `*.xyz` are often
-recognized automatically. Use `--fmt` when the file name is ambiguous or
-auto-detection fails.
-
-### Single file
-
-```bash
-dpa-adapt data convert --input POSCAR --output ./npy
-dpaad data convert --input POSCAR --output ./npy
-
-dpa-adapt data convert --input OUTCAR --output ./npy --fmt vasp/outcar
-dpaad data convert --input OUTCAR --output ./npy --fmt vasp/outcar
-
-dpa-adapt data convert --input traj.xyz --output ./npy --fmt xyz
-dpaad data convert --input traj.xyz --output ./npy --fmt xyz
+```sh
+cp -R datasets/qm9/gap/train labeled
+dpa-adapt data attach-labels --data labeled --head gap --values datasets/qm9/gap/train_labels.npy
 ```
 
-### Glob patterns
+Each destination must have one `set.*` directory. For one system the first
+axis indexes frames. For a parent directory it indexes sorted systems.
+Use `(n_systems, n_frames, task_dim)` for multiple vector-valued frames
+per system.
 
-When `--input` contains wildcards (`*`, `?`, `[`), conversion uses mirrored
-batch output:
+## Supply conditions
 
-- **1 or more matches** → each matched file is converted into an output
-  directory that mirrors its path relative to the non-wildcard prefix.
-- **0 matches** → `FileNotFoundError`.
-- A `manifest.json` is written into the output root, recording converted and
-  skipped files.
+Use each checkpoint's declared inputs. `charge_spin.npy` has two columns,
+charge and spin multiplicity. `fparam.npy` contains one row of frame
+parameters per frame. `aparam.npy` contains per-atom parameters in coordinate
+order. An omitted optional input uses the model default for that set.
+An explicit zero supplies a measured value.
 
-```bash
-# Glob output mirrors the input tree under ./npy_root
-dpa-adapt data convert --input "calcs/**/OUTCAR" --output ./npy_root --fmt vasp/outcar
-dpaad data convert --input "calcs/**/OUTCAR" --output ./npy_root --fmt vasp/outcar
+To include context such as temperature in the downstream fit, set
+`--fparam-dim` to the column count of `set.*/fparam.npy`. Supply the same
+columns, units and order for training and prediction. Scikit-learn fits
+standardize them using the training systems. A neural property model
+passes them to the fitting network. For joint energy training a positive
+width must equal the source fitting network's `numb_fparam`.
+
+## Convert external data
+
+Use `data convert` with a structure format supported by dpdata. For
+example, choose `--fmt vasp/poscar` for a POSCAR. A quoted input glob
+such as `'calcs/**/OUTCAR'` with `--fmt vasp/outcar` writes one system per
+file and a `manifest.json` listing successful and skipped inputs. Use
+`--strict` to stop on a failed conversion.
+
+For molecules, provide a CSV with one SMILES string and one scalar target
+per row. RDKit generates the three-dimensional structures. This example
+uses illustrative labels in eV. Replace them with measured or computed
+values before fitting.
+
+```sh
+printf 'SMILES,gap\nCCO,1.5\nCN,2.0\n' > molecules.csv
+dpa-adapt data convert --input molecules.csv --output molecules \
+    --fmt smiles --property-col gap --split-seed 42 --conformer-seed 42
+dpa-adapt data validate --data 'molecules/train/*' 'molecules/valid/*'
 ```
 
-For example, `calcs/run1/OUTCAR` is written as `npy_root/run1/OUTCAR/`.
-When `--strict` is set, the first conversion error fails immediately. Without
-it, errors are skipped and logged in the manifest.
+The converter writes `gap.npy` and the original zero-based row indices in
+`stru_id.npy`. Review the counts of failed, overlapping and zero-coordinate
+structures before using the split. At least two usable molecules are
+required. To use existing coordinates, supply `--mol-dir` and a template
+such as `--mol-template 'id{row}.xyz'`. The row number excludes the header.
+Use a fresh output directory. `--overwrite` removes an existing molecular
+output directory.

@@ -1,0 +1,203 @@
+# Fit long-range interactions with latent charges
+
+Use `model.long_range` with a DPA4, DPA4.5 or DPA4C scalar energy
+model. A charge network reads each atom's local features. Its learned
+charges interact beyond the descriptor cutoff. Train against the total
+energy in eV, forces in eV/Å and, when available, virial in eV.
+The usual `ener` loss applies. No atomic charge labels are required.
+
+## Run periodic water
+
+Start in a fresh directory. This example adds latent Ewald summation
+(LES) to DPA4C Nano. The cell in each water frame selects periodic
+boundary conditions. The constraint makes the single charge channel
+neutral in every frame.
+
+```sh
+dp skills example water
+cd water
+python - <<'PY'
+import json
+from pathlib import Path
+
+cfg = json.loads(Path("quickstart/dpa4c.json").read_text())
+cfg["model"]["long_range"] = {
+    "type": "latent_charge",
+    "periodic": True,
+    "kernel": {"type": "les", "alpha": 1.0},
+    "charge_constraint": {"source": "neutral"},
+}
+cfg["training"]["enable_compile"] = False
+Path("periodic.json").write_text(json.dumps(cfg, indent=2))
+PY
+dp train periodic.json
+dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
+```
+
+Expect two steps in `lcurve.out` and finite energy and force errors.
+This tests the input and execution on a training frame. For a comparison
+with a sum of Gaussians (SOG), run the example in another fresh directory
+with the entire `kernel` value replaced by `{"type": "sog"}`. Remove
+`alpha` because it belongs to LES.
+
+Inspect the settings saved in the checkpoint, then translate one atom by
+the first lattice vector. This leaves the physical periodic configuration
+unchanged.
+
+```sh
+python - <<'PY'
+from pathlib import Path
+
+import numpy as np
+from deepmd.infer import DeepPot
+
+system = Path("datasets/water/tiny")
+data = system / "set.000"
+x = np.load(data / "coord.npy")[:1].reshape(1, -1, 3)
+box = np.load(data / "box.npy")[:1].reshape(1, 9)
+types = np.loadtxt(system / "type.raw", dtype=int)
+with DeepPot("model.ckpt-2.pt") as pot:
+    assert pot.get_type_map() == ["O", "H"]
+    print(pot.get_model_def_script()["long_range"])
+    e, f, v = pot.eval(x, box, types)
+    for array in (e, f, v):
+        assert np.isfinite(array).all()
+    print(e.shape, f.shape, v.shape)
+    shifted = x.copy()
+    shifted[0, 0] += box[0, :3]
+    for a, b in zip((e, f, v), pot.eval(shifted, box, types)):
+        print(np.abs(a - b).max())
+PY
+```
+
+The three shapes are `(1, 1)`, `(1, 192, 3)` and `(1, 9)`. The last
+three numbers are the largest absolute differences in energy, force and
+virial, respectively. Expect small differences at the evaluation
+precision. Large changes warrant checking the cell vectors, coordinate
+units and periodic input. The model definition records initial settings.
+Trainable kernel parameters may differ after fitting.
+
+## Choose a kernel and charge model
+
+For an isolated system the long-range term adds
+`14.3996 × sum(q_i,c q_j,c K(r_ij))` in eV, summed over distinct pairs
+`i < j` and charge channels `c`. Charges are in elementary charges,
+distances in Å and the kernel in Å⁻¹. Each atom receives half of each
+pair energy. Forces and virials include the response of the charges
+to changes of geometry. Treat the charges as learned variables.
+Total energy labels alone cannot identify a unique atomic charge partition.
+
+| `model.long_range.kernel.type` | Distance dependence and inputs                                                                                                                                                                               |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `les` (default)                | `erf(alpha × r) / r` approaches `1/r` at large separation. Positive `alpha` defaults to 1 Å⁻¹.                                                                                                               |
+| `sog`                          | `sum(a × exp(-r² / (2σ²)))` can represent a finite-range approximation to `1/r`. Provide positive `width` values σ in Å and one shared `amplitude` or one per width in Å⁻¹. Amplitudes may have either sign. |
+
+Omit both SOG lists to start with 12 Gaussian widths in a geometric
+sequence. Set `n_gaussian`, `base_width` in Å and `width_ratio` greater
+than one to choose that sequence. For example, a fixed two-term kernel
+is `{"type":"sog","width":[1.5,3.0],"amplitude":[0.4,0.2],"trainable":false}`.
+Kernel parameters train by default. `kernel.trainable` and
+`charge_net.trainable` control different parameters.
+
+Set `channels` to the number of independent charges per atom (default 1).
+All channels use the same kernel. The charge network has hidden widths
+`charge_net.neuron: [64, 64]` by default. It uses the energy fitting's
+frame and atomic inputs and inherits its activation, `resnet_dt` and
+precision unless overridden.
+
+### Specify a total charge only when justified
+
+Omitting `charge_constraint` leaves **all** channels unconstrained.
+An empty constraint object selects neutrality. A supplied constraint
+shifts every real atom in one zero-based `channel` (default 0) by
+`(Q - sum(q)) / N` for `N` real atoms and prescribed total charge `Q`.
+Other channels remain free.
+
+| `charge_constraint.source` | How to supply `Q` in elementary charges                                                                                                                                                                                                         |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `neutral`                  | Use zero for every frame.                                                                                                                                                                                                                       |
+| `charge_spin`              | Enable `model.descriptor.add_chg_spin_ebd` and provide `set.*/charge_spin.npy` of shape `(frames, 2)`. Its columns are charge and spin multiplicity. Pass the same pair as `charge_spin=` to Python prediction. Only the first column sets `Q`. |
+| `fparam`                   | Set `model.fitting_net.numb_fparam` to the number of frame parameters. Put `Q` in the zero-based column `fparam_index` (default 0) of `set.*/fparam.npy`. Pass these same parameters as `fparam=` at prediction.                                |
+
+Embedding a frame charge in the descriptor alone does not constrain
+the total latent charge. A default electronic state can hide a missing
+file. For charged systems verify each frame against the original records.
+
+```sh
+dp skills read deepmd-data references/molecules.md
+```
+
+## Match the boundary conditions
+
+For an isolated system put an empty `nopbc` beside `type.raw`, omit
+`box.npy` and pass `cells=None` to Python. The direct sum visits all
+pairs and has quadratic cost. `periodic` defaults to `false` and rejects
+cells. With `periodic: true`, frames without a cell still use the direct
+sum. Keep different boundary conditions in separate batches.
+
+For periodic data supply a nonsingular `set.*/box.npy` of shape
+`(frames, 9)` with the three lattice vectors as rows in Å. The
+reciprocal sum removes the free-space self interaction and omits the
+zero mode. A uniform background then compensates a net charge. This
+convention leaves the predicted charge sum unchanged.
+
+Set `k_grid_mode` inside `model.long_range` for periodic training.
+
+| Mode            | Choice and checks                                                                                                                                                                                                                               |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pme` (default) | Smooth particle-mesh Ewald. `pme_order` is the B-spline order, at least 2, default 8. Positive `pme_spacing` sets maximum mesh spacing in Å. Decrease it to check convergence.                                                                  |
+| `ragged`        | Sum the reciprocal vectors within the cutoff for each cell separately. Use as a direct check of the mesh on small systems.                                                                                                                      |
+| `fixed`         | Use one integer grid for the batch. Statistics determine its bounds unless `k_grid_bounds` gives three nonnegative integers, at least one positive. A truncation warning means a cell needs a larger grid. Increase its bounds or use `ragged`. |
+
+`kspace_tolerance` lies strictly between 0 and 1 (default `1e-8`).
+It sets the relative weight at the wave-number cutoff `k_max`. The
+default mesh spacing is `0.75 π / k_max`. Set `decouple_k_grid: true`
+to keep the initial cutoff as the kernel trains. Check convergence on
+your largest and most skewed cells as well as at typical dimensions.
+
+## Check combinations and deployment
+
+- Atomic spin models, property heads, tabulated ZBL switching and
+  `atom_exclude_types` are incompatible with this long-range term. Use
+  zone bridging for short-range repulsion. `descriptor.exclude_types`
+  removes local interactions while retaining long-range pairs. Model
+  `pair_exclude_types` affects both contributions and requires
+  `periodic: false`.
+- For `linear_ener` put `long_range` on a learned submodel and pair
+  exclusions on the composition. A periodic long-range term must be
+  the only long-range term in the combination.
+- CPU training with compiled PME requires PyTorch 2.13 or later.
+  Use `training.enable_compile: false` for earlier versions. Periodic
+  `.pt2` export without the CUDA long-range operator requires PyTorch
+  2.12 or later. A frozen model uses PME for periodic frames even
+  after `fixed` or `ragged` training. Check the reloaded energy, forces
+  and virial against the same checkpoint on the same cells.
+- In LAMMPS use `pair_style deepmd` with a `.pt2` model, enable
+  `atom_modify map yes` before reading the system, and select three
+  periodic axes or none. A separate electrostatic solver for these
+  charges would double count the interaction. In a nonperiodic model
+  deviation run, include a long-range term in every model.
+
+For a periodic `deepmd/kk` run or multi-rank long-range simulation, use
+a compatible compressed DPA4C CUDA package. The long-range operator
+requires an NVIDIA target, at most 32 SOG terms, spline order at most
+12, no pair exclusions and a charge network without frame or atomic
+parameters. A single block without bridging allows up to eight channels.
+For bridging or multiple blocks use one channel and a `float32` charge
+network with `tanh` or `silu` layers of widths divisible by four, with
+`resnet_dt` off and no width-doubling residuals. Check the first hidden
+layer against the input width too. Use `--lower-kind auto`, keep
+`DP_AMP_INFER=0` and `DP_TF32_INFER=0` and verify the selected execution
+path. Without this operator use a single rank and host `deepmd` for
+periodic systems.
+
+```sh
+dp skills read deepmd-model references/short-range.md
+dp skills read deepmd-freeze
+dp skills read lammps-deepmd
+```
+
+To assess the benefit of a long-range term, compare with an otherwise
+matched local fit. Hold out separations beyond the local cutoff or
+cell sizes absent from training. Evaluate all terms in the same units
+and check sensitivity to mesh resolution before interpreting differences.

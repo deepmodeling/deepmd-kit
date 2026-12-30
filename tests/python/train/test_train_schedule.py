@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Training budgets, native task sizes and sampling probabilities."""
+
+import numpy as np
+import pytest
+
+from deepmd.train.schedule import (
+    resolve_step_schedule,
+)
+from deepmd.train.tasks import (
+    TrainingTask,
+)
+
+
+class SamplingData:
+    def __init__(self, size: int) -> None:
+        self.size = size
+
+    def get_model_sampling_size(self) -> int:
+        return self.size
+
+    def __len__(self) -> int:
+        return 99
+
+
+def _tasks(*keys: str) -> dict[str, TrainingTask]:
+    return {key: TrainingTask(key, None, None) for key in keys}
+
+
+def _unreachable_epoch_length(model_key: str) -> int:
+    raise AssertionError(f"epoch length of '{model_key}' must not be needed")
+
+
+def test_explicit_steps_bypass_the_data() -> None:
+    schedule = resolve_step_schedule(
+        {"numb_steps": 7},
+        multi_task=False,
+        tasks=_tasks("Default"),
+        epoch_length=_unreachable_epoch_length,
+    )
+
+    assert schedule.num_steps == 7
+    assert schedule.model_prob is None
+
+
+def test_single_task_rejects_steps_and_epochs() -> None:
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        resolve_step_schedule(
+            {"numb_steps": 7, "numb_epoch": 1.0},
+            multi_task=False,
+            tasks=_tasks("Default"),
+            epoch_length=_unreachable_epoch_length,
+        )
+
+
+@pytest.mark.parametrize(
+    ("num_epoch", "expected"),
+    [(2.5, 100), (1.0 / 3.0, 14)],
+)
+def test_single_task_epochs_round_up(num_epoch: float, expected: int) -> None:
+    schedule = resolve_step_schedule(
+        {"numb_epoch": num_epoch},
+        multi_task=False,
+        tasks=_tasks("Default"),
+        epoch_length=lambda _: 40,
+    )
+
+    assert schedule.num_steps == expected
+    assert schedule.model_prob is None
+
+
+def test_single_task_requires_a_run_length() -> None:
+    with pytest.raises(ValueError, match=r"numb_steps or training\.numb_epoch"):
+        resolve_step_schedule(
+            {},
+            multi_task=False,
+            tasks=_tasks("Default"),
+            epoch_length=_unreachable_epoch_length,
+        )
+
+
+@pytest.mark.parametrize("epochs", [0.0, np.nan, np.inf])
+def test_single_task_rejects_invalid_epochs(epochs: float) -> None:
+    with pytest.raises(
+        ValueError, match=r"training\.numb_epoch must be finite and positive"
+    ):
+        resolve_step_schedule(
+            {"numb_epoch": epochs},
+            multi_task=False,
+            tasks=_tasks("Default"),
+            epoch_length=_unreachable_epoch_length,
+        )
+
+
+def test_empty_training_data_is_rejected() -> None:
+    with pytest.raises(ValueError, match="positive for task 'Default'"):
+        resolve_step_schedule(
+            {"numb_epoch": 1.0},
+            multi_task=False,
+            tasks=_tasks("Default"),
+            epoch_length=lambda _: 0,
+        )
+
+
+def test_epoch_lengths_are_pinned_to_rank_zero() -> None:
+    """A rank derives its run length from the broadcast value, not its own."""
+    schedule = resolve_step_schedule(
+        {"numb_epoch": 2.0},
+        multi_task=False,
+        tasks=_tasks("Default"),
+        epoch_length=lambda _: 41,
+        broadcast=lambda lengths: [40] * len(lengths),
+    )
+
+    assert schedule.num_steps == 80
+
+
+def test_multi_task_budgets_use_epoch_lengths_from_rank_zero() -> None:
+    """Task weights include both the requested epochs and each epoch's batch count."""
+    schedule = resolve_step_schedule(
+        {
+            "num_epoch_dict": {"model_1": 1.0, "model_2": 2.0},
+            "model_prob_policy": "epoch_length",
+        },
+        multi_task=True,
+        tasks=_tasks("model_1", "model_2"),
+        epoch_length=lambda _: 11,
+        broadcast=lambda lengths: [40, 10],
+    )
+    assert schedule.num_steps == 60
+    np.testing.assert_allclose(schedule.model_prob, [2 / 3, 1 / 3])
+
+
+def test_multi_task_epoch_dict_rejects_explicit_steps() -> None:
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        resolve_step_schedule(
+            {"numb_steps": 10, "num_epoch_dict": {"model_1": 1.0}},
+            multi_task=True,
+            tasks=_tasks("model_1"),
+            epoch_length=lambda _: 40,
+        )
+
+
+@pytest.mark.parametrize("model_prob", [None, {}])
+def test_native_sampling_weights(model_prob: dict[str, float] | None) -> None:
+    """Readers set the sampling size independently of their container length."""
+    tasks = _tasks("systems", "frames", "group")
+    for task, size in zip(tasks.values(), (5, 3, 1), strict=True):
+        task.training_data = SamplingData(size)
+    schedule = resolve_step_schedule(
+        {"numb_steps": 12, "model_prob": model_prob},
+        multi_task=True,
+        tasks=tasks,
+        epoch_length=_unreachable_epoch_length,
+    )
+    assert schedule.num_steps == 12
+    np.testing.assert_allclose(schedule.model_prob, [5 / 9, 3 / 9, 1 / 9])
+
+
+def test_multi_task_requires_a_run_length() -> None:
+    with pytest.raises(ValueError, match="num_epoch_dict must be set"):
+        resolve_step_schedule(
+            {},
+            multi_task=True,
+            tasks=_tasks("model_1"),
+            epoch_length=_unreachable_epoch_length,
+        )
+
+
+def test_fixed_step_epoch_weighting_uses_broadcast_batch_counts() -> None:
+    schedule = resolve_step_schedule(
+        {"numb_steps": 12, "model_prob_policy": "epoch_length"},
+        multi_task=True,
+        tasks=_tasks("a", "b"),
+        epoch_length=lambda key: 1,
+        broadcast=lambda counts: [6, 2],
+    )
+    assert schedule.num_steps == 12
+    np.testing.assert_allclose(schedule.model_prob, [0.75, 0.25])
+
+
+def test_explicit_prob_overrides_epoch_policy() -> None:
+    schedule = resolve_step_schedule(
+        {
+            "numb_steps": 12,
+            "model_prob_policy": "epoch_length",
+            "model_prob": {"a": 1, "b": 3},
+        },
+        multi_task=True,
+        tasks=_tasks("a", "b"),
+        epoch_length=_unreachable_epoch_length,
+    )
+    np.testing.assert_allclose(schedule.model_prob, [0.25, 0.75])
+
+
+@pytest.mark.parametrize("policy", ["unknown", None])
+def test_invalid_fixed_step_policy(policy: str | None) -> None:
+    with pytest.raises(ValueError, match="model_prob_policy"):
+        resolve_step_schedule(
+            {"numb_steps": 1, "model_prob_policy": policy},
+            multi_task=True,
+            tasks=_tasks("a", "b"),
+            epoch_length=lambda _: 1,
+        )
+
+
+def test_step_count_overflow() -> None:
+    with pytest.raises(ValueError, match="Training step count must be finite"):
+        resolve_step_schedule(
+            {"numb_epoch": 1e308},
+            multi_task=False,
+            tasks=_tasks("a"),
+            epoch_length=lambda _: 2,
+        )
+
+
+@pytest.mark.parametrize("key", ["model_prob", "num_epoch_dict"])
+def test_multitask_overflow(key: str) -> None:
+    params = {key: {"a": 1e308, "b": 1e308}}
+    if key == "model_prob":
+        params["numb_steps"] = 10
+    with pytest.raises(ValueError, match="finite"):
+        resolve_step_schedule(
+            params,
+            multi_task=True,
+            tasks=_tasks("a", "b"),
+            epoch_length=lambda _: 1,
+        )

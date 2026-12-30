@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Task selection and recovery of synchronized or rank-local random streams."""
+
+from __future__ import (
+    annotations,
+)
+
+from bisect import (
+    bisect_right,
+)
+from collections.abc import (
+    Callable,
+    Mapping,
+)
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
+
+import numpy as np
+
+if TYPE_CHECKING:
+    import torch
+
+    from deepmd.train.tasks import (
+        TrainingTask,
+    )
+
+
+def bind_task_selection(
+    tasks: Mapping[str, TrainingTask],
+    probabilities: np.ndarray | None,
+    rng: np.random.Generator,
+) -> Callable[[], TrainingTask]:
+    """Bind the task order and the restored random stream for this run."""
+    choices = tuple(tasks.values())
+    if not choices:
+        raise ValueError("At least one training task is required.")
+    if len(choices) == 1:
+        task = choices[0]
+        return lambda: task
+
+    assert probabilities is not None
+    for choice, probability in zip(choices, probabilities, strict=True):
+        choice.probability = float(probability)
+    # Match Generator.choice's normalization and right-open intervals,
+    # including zero-weight tasks, without rebuilding the CDF on every draw.
+    cumulative = np.cumsum(probabilities / probabilities.sum())
+    thresholds = (cumulative / cumulative[-1]).tolist()
+
+    def select() -> TrainingTask:
+        return choices[bisect_right(thresholds, rng.random())]
+
+    return select
+
+
+def task_sampling_mode(training: Mapping[str, Any], num_tasks: int) -> str:
+    """Resolve the default while rejecting explicit options without task choices."""
+    if "task_sampling" in training and num_tasks < 2:
+        raise ValueError("training.task_sampling requires at least two tasks.")
+    mode = training.get("task_sampling", "synchronized")
+    if mode not in ("synchronized", "independent"):
+        raise ValueError("training.task_sampling must be synchronized or independent")
+    return mode
+
+
+def make_task_rng(mode: str, seed: int | None, rank: int) -> np.random.Generator:
+    """Keep the established seeded task sequence for each sampling mode."""
+    task_seed = None if seed is None else seed % (2**32)
+    if mode == "independent" and task_seed is not None:
+        task_seed = [task_seed, rank]
+    return np.random.default_rng(task_seed)
+
+
+def task_rng_rank_state(mode: str, rng: np.random.Generator) -> dict[str, Any]:
+    """Return the selection state to gather with each rank's data cursors."""
+    return {"task_rng": rng.bit_generator.state} if mode == "independent" else {}
+
+
+def task_rng_checkpoint(
+    mode: str,
+    seed: int | None,
+    rng: np.random.Generator,
+    ranks: list[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Record one synchronized task stream or an independent stream per rank."""
+    if mode == "independent":
+        return {
+            "format": "per_rank_task_rng",
+            "task_sampling": mode,
+            "world_size": len(ranks),
+            "configured_seed": seed,
+            "ranks": ranks,
+        }
+    return {
+        "version": 1,
+        "world_size": len(ranks),
+        "configured_seed": seed,
+        "task_rng": rng.bit_generator.state,
+        "ranks": ranks,
+    }
+
+
+def validate_task_rng_checkpoint(
+    progress: Mapping[str, Any], *, sampling: str, reset: bool
+) -> tuple[int, list[Mapping[str, Any]]]:
+    """Validate the layout and policy before reset or topology fallbacks."""
+    if not isinstance(progress, Mapping):
+        raise ValueError("Data-progress checkpoint must be a mapping.")
+    if "format" in progress:
+        valid = (
+            progress["format"] == "per_rank_task_rng"
+            and "version" not in progress
+            and progress.get("task_sampling") == "independent"
+        )
+    else:
+        valid = (
+            type(progress.get("version")) is int
+            and progress["version"] == 1
+            and progress.get("task_sampling", "synchronized") == "synchronized"
+        )
+    if not valid:
+        raise ValueError("Unsupported distributed data-progress version or format.")
+    world_size = progress.get("world_size")
+    if type(world_size) is not int or world_size < 1:
+        raise ValueError("Data-progress checkpoint world size must be positive.")
+    ranks = progress.get("ranks")
+    if not isinstance(ranks, list) or len(ranks) != world_size:
+        raise ValueError("Data-progress checkpoint must contain every rank.")
+    if not all(isinstance(state, Mapping) for state in ranks):
+        raise ValueError("Data-progress checkpoint rank states must be mappings.")
+    if not reset and progress.get("task_sampling", "synchronized") != sampling:
+        raise ValueError(
+            "Task sampling changed; set training.reset_data_progress=true."
+        )
+    return world_size, ranks
+
+
+def restore_task_rng(
+    progress: Mapping[str, Any], *, seed: int | None, rank: int
+) -> np.random.Generator:
+    """Rebuild the stream without applying any state to a running trainer."""
+    per_rank = progress.get("format") == "per_rank_task_rng"
+    if "configured_seed" not in progress or (
+        not per_rank and "task_rng" not in progress
+    ):
+        raise ValueError(
+            "Data-progress checkpoint lacks its seed or task RNG identity; "
+            "set training.reset_data_progress=true to restart data sampling."
+        )
+    if progress["configured_seed"] != seed:
+        raise ValueError(
+            "Training data progress is incompatible: training.seed changed; "
+            "set training.reset_data_progress=true to restart data sampling."
+        )
+    if per_rank:
+        if any("task_rng" not in state for state in progress["ranks"]):
+            raise ValueError(
+                "Independent task sampling requires every rank's RNG state."
+            )
+        state = progress["ranks"][rank]["task_rng"]
+    else:
+        state = progress["task_rng"]
+    rng = np.random.default_rng(0)
+    rng.bit_generator.state = state
+    return rng
+
+
+def capture_model_rng(device: torch.device) -> dict[str, torch.Tensor]:
+    """Snapshot the default generators used by this rank's training forwards."""
+    import torch
+
+    state = {"cpu": torch.get_rng_state()}
+    if device.type == "cuda":
+        state["cuda"] = torch.cuda.get_rng_state(device)
+    return state
+
+
+def restore_model_rng(
+    progress: Mapping[str, Any] | None,
+    device: torch.device,
+    *,
+    rank: int,
+    world_size: int,
+) -> None:
+    """Resume stochastic forwards independently of any data cursor reset.
+
+    The validated rank records carry generator states alongside their cursors
+    in a single collective. A changed topology has no rank-wise continuation.
+    Checkpoints predating these records keep the initialized generators.
+    """
+    import torch
+
+    if progress is None or progress["world_size"] != world_size:
+        return
+    ranks = progress["ranks"]
+    if not any("model_rng" in record for record in ranks):
+        return
+    # All ranks inspect the complete record before changing a generator.
+    # A missing rank cannot silently continue from its setup-time stream.
+    for index, record in enumerate(ranks):
+        saved = record.get("model_rng")
+        if not isinstance(saved, dict) or not isinstance(
+            saved.get("cpu"), torch.Tensor
+        ):
+            raise ValueError(f"Missing model RNG state for rank {index}.")
+    state = ranks[rank]["model_rng"]
+    torch.set_rng_state(state["cpu"])
+    if device.type == "cuda" and "cuda" in state:
+        torch.cuda.set_rng_state(state["cuda"], device)

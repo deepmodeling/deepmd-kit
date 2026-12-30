@@ -1,0 +1,46 @@
+name: Prepare an isolated test environment
+description: Select the Python ABI, build tools and MPI prefix.
+inputs:
+  python:
+    description: Python version override
+    default: ""
+  device:
+    description: CPU or CUDA runtime
+    default: cpu
+  toolkit:
+    description: Install the native CUDA toolchain
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - id: versions
+      shell: bash
+      run: cat tools/build/versions.env >> "$GITHUB_OUTPUT"
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python || steps.versions.outputs.PYTHON_VERSION }}
+    - uses: astral-sh/setup-uv@v7
+      with:
+        version: ${{ steps.versions.outputs.UV_VERSION }}
+    - name: Create the test environment
+      shell: bash
+      run: |
+        venv="$RUNNER_TEMP/deepmd"
+        uv venv --python "$(command -v python)" "$venv"
+        {
+          echo "VIRTUAL_ENV=$venv"
+          echo "MPI_HOME=$venv"
+          echo "MPICC=$venv/bin/mpicc"
+          echo "LD_LIBRARY_PATH=$venv/lib:${LD_LIBRARY_PATH:-}"
+          echo "DP_VARIANT=${{ inputs.device }}"
+          echo "DEVICE=${{ inputs.device }}"
+          echo "OMP_NUM_THREADS=1"
+          echo "NUM_WORKERS=0"
+        } >> "$GITHUB_ENV"
+        echo "$venv/bin" >> "$GITHUB_PATH"
+    - name: Install the host compiler for extension builds and Inductor
+      if: inputs.device == 'cuda'
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y build-essential
+    - uses: ./.github/actions/setup-cuda
+      if: inputs.toolkit == 'true'

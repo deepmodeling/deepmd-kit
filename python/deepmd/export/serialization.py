@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Portable model records and entry points for PyTorch Export deployment."""
+
+import logging
+from pathlib import (
+    Path,
+)
+
+from deepmd.dpmodel.serialization import (
+    staged_model_path,
+)
+from deepmd.export.archive import (
+    archive_extra_files,
+    read_archive,
+    serialize_model,
+    write_pt2_entries,
+)
+from deepmd.pretrained.registry import (
+    resolve_model_path,
+)
+
+log = logging.getLogger(__name__)
+
+
+def serialize_from_file(model_file: str) -> dict:
+    """Read portable weights from a training checkpoint or deployment archive.
+
+    A checkpoint supplies the live model's neighborhood semantics. An exported
+    program records its concrete lower ABI and atomic virial support in metadata.
+    """
+    model_file = resolve_model_path(model_file, suffixes=(".pt", ".pt2", ".pte"))
+    if model_file.endswith(".pt"):
+        from deepmd.checkpoint import (
+            load_model_state,
+            select_checkpoint_head,
+        )
+        from deepmd.model import (
+            restore_model_state,
+        )
+
+        selected = select_checkpoint_head(
+            load_model_state(model_file), require_head=True
+        )
+        model = restore_model_state(selected.state).eval()
+        return serialize_model(model, selected.params)
+    return read_archive(model_file).model_record()
+
+
+def deserialize_to_file(
+    model_file: str,
+    data: dict,
+    do_atomic_virial: bool = True,
+    lower_kind: str | None = None,
+    *,
+    with_comm: bool = True,
+) -> list[str]:
+    """Export a portable model record as a dynamic program or a compiled package.
+
+    Parameters
+    ----------
+    model_file : str
+        The model file to be saved (.pte or .pt2).
+    data : dict
+        A portable record with weights in ``model``. Include ``model_def_script``
+        to retain the selected training configuration for fine-tuning.
+    do_atomic_virial : bool
+        Include per-atom virial corrections by default. Only bounded
+        neighborhoods support export without these corrections.
+    lower_kind : str or None
+        ``"auto"`` preserves the recorded neighborhood and selects the compact
+        graph layout for eligible ``.pt2`` models. ``"graph"`` selects the
+        ordinary graph layout. ``"nlist"`` requests a graph with bounded
+        neighbors on models that support selection.
+    with_comm : bool, optional
+        Include a communication artifact in ``.pt2`` exports for models with
+        cross-rank message passing, by default True. Disable for
+        single-process inference.
+
+    Returns
+    -------
+    list[str]
+        Ordered method citation keys embedded in the exported artifact.
+    """
+    if not model_file.endswith((".pt2", ".pte")):
+        raise ValueError(f"Expected a .pt2 or .pte export path, got {model_file!r}.")
+    if "model_dict" in data["model"]:
+        raise ValueError(
+            "Export requires a single model. Use freeze --task to select a branch."
+        )
+
+    import torch
+
+    from deepmd.dpmodel.model.base_model import (
+        model_uses_bounded_neighbors,
+    )
+    from deepmd.export.package import (
+        compile_programs,
+    )
+    from deepmd.export.snapshot import (
+        prepare_model,
+        resolve_export,
+    )
+    from deepmd.export.tracing import (
+        trace_lower,
+    )
+
+    snapshot = resolve_export(model_file, data, lower_kind)
+    log.info(
+        "Preparing model export to %s (descriptor=%s, lower=%s)...",
+        model_file,
+        ", ".join(snapshot.descriptors) or "none",
+        snapshot.lower_kind,
+    )
+    log.debug("Exporting %s with the %s lower", model_file, snapshot.lower_kind)
+    with snapshot.kernel_policy():
+        prepared = prepare_model(
+            snapshot,
+            do_atomic_virial=do_atomic_virial
+            or not model_uses_bounded_neighbors(snapshot.model),
+            with_comm=with_comm,
+        )
+        lower = trace_lower(prepared)
+        # PyTorch derives its ZIP root from the staged filename. The primary
+        # program and all supplemental entries must share the same root.
+        with staged_model_path(model_file, filename="model.pt2") as path:
+            programs = (
+                compile_programs(Path(path), prepared, lower) if snapshot.aoti else {}
+            )
+            records, keys = archive_extra_files(data, lower.metadata)
+            if snapshot.aoti:
+                write_pt2_entries(path, records, programs)
+            else:
+                torch.export.save(lower.program, path, extra_files=records)
+    return keys

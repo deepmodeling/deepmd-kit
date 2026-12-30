@@ -1,8 +1,10 @@
-Inference
-=========
+Predict with a trained model
+============================
 
-See :doc:`Model compatibility <../troubleshooting/model-compatability>`
-for supported files and deployment requirements.
+Use a training checkpoint directly in Python. For a native application,
+:doc:`freeze the selected task <../freeze/freeze>` to a ``.pt2`` package for the
+target device. Check the element order and boundary conditions before
+comparing predictions across programs.
 
 .. toctree::
    :maxdepth: 1

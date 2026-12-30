@@ -1,28 +1,76 @@
-# Link a C or C++ application with CMake
+# Build and test a native change
 
-Install the [native SDK](../install/install-from-source.md#install-deepmd-kits-c-interface).
-When configuring your application, add the SDK prefix to `CMAKE_PREFIX_PATH`.
+Configure DeePMD-kit from the repository root. Choose the smallest target
+that exercises the change. Code under `cpp/ops/core/` can run independently
+of PyTorch. Testing model execution also requires the operators under
+`cpp/ops/torch/` and the loader in `cpp/runtime/`.
+
+Each operator family groups its device implementations together.
+For example, `cpp/ops/core/tabulation/` contains CPU code in `cpu/` and
+kernels shared by CUDA and HIP builds in `gpu/shared/`.
+NVIDIA-specific code goes in `gpu/nv/`, as in `cpp/ops/torch/graph/`.
+The same convention applies in `python/deepmd/execution/kernels/`.
+
+## Run the algorithm tests
+
+With CMake, Ninja and a C++ toolchain, build the CPU algorithm tests in a
+separate directory. CMake looks for GoogleTest and can fetch it when
+missing. For an offline build, point `GTest_DIR` at the directory containing
+`GTestConfig.cmake` if it is outside the normal search path.
 
 ```bash
-cmake -S . -B build -DCMAKE_PREFIX_PATH="$deepmd_root"
+build=$(mktemp -d)
+cmake -S . -B "$build" -G Ninja -DBUILD_TESTING=ON \
+    -DCMAKE_BUILD_TYPE=Debug -DENABLE_PYTORCH=OFF
+cmake --build "$build" --target runUnitTests_lib
+ctest --test-dir "$build" -R '^runUnitTests_lib$' --no-tests=error --output-on-failure
 ```
 
-In the application's `CMakeLists.txt`, link a C client or a client using
-the header-only C++ wrapper to the C library.
+The single CTest entry runs the GoogleTest cases in `tests/cpp/lib/`.
+Use `ctest --test-dir "$build" -V` with the same filter to see individual
+case results. After editing an operator, repeat the build and test commands
+in the same directory.
 
-```cmake
-find_package(DeePMD REQUIRED)
-target_link_libraries(my_app PRIVATE DeePMD::deepmd_c)
+## Test model execution
+
+Prepare the [native SDK build dependencies](../install/install-from-source.md)
+and the Python package from the same checkout. In a fresh build directory,
+enable the runtime and tests. This example uses the PyTorch libraries from
+the active Python environment.
+
+```bash
+build=$(mktemp -d)
+cmake -S . -B "$build" -G Ninja -DBUILD_TESTING=ON \
+    -DCMAKE_BUILD_TYPE=Debug -DUSE_PT_PYTHON_LIBS=ON
+cmake --build "$build" --target runUnitTests_c runUnitTests_cc
+ctest --test-dir "$build" -R '^runUnitTests_(c|cc)$' --no-tests=error --output-on-failure
 ```
 
-For the C++ interface provided by the full SDK, link the C++ library.
+The C and C++ suites live in `tests/cpp/api_c/` and `tests/cpp/api_cc/`.
+CTest prepares their model fixtures from `tests/cases/infer/`. They go
+under `$build/tests/models` by default. To prepare just the SE-A model
+for a debugger, build the `deepmd_test_model_sea` target. Use a separate
+fixture directory for each incompatible build.
 
-```cmake
-find_package(DeePMD REQUIRED)
-target_link_libraries(my_app PRIVATE DeePMD::deepmd_cc)
-```
+For a GPU operator, check the selected toolkit, the linked PyTorch build
+and the actual device of the test tensors. A CPU build of PyTorch can
+accompany a GPU build of the core library. PyTorch also uses the `cuda`
+device type for ROCm. Verify that the intended kernel ran and compare its
+outputs and required derivatives with the reference implementation.
 
-Clients link to the chosen DeePMD-kit library without depending on
-PyTorch headers. At execution time, make the
-[model runtime and operator libraries](../inference/cxx.md#model-runtime)
-available on the target system.
+## Verify an installed SDK
+
+Install the [SDK](../install/install-from-source.md#install-deepmd-kits-c-interface)
+into an empty prefix. Build the [water clients](../inference/cxx.md#build-and-run-the-examples)
+outside the build tree. Their `find_package(DeePMD REQUIRED)` call should
+resolve to the installed prefix. Check `DeePMD_DIR` in the client's
+`CMakeCache.txt` and confirm that each executable loads its libraries
+from that prefix.
+
+For a relocation check, move the test installation, configure the
+clients in a fresh build directory with the new prefix and repeat the
+predictions. Compare all force components in input order, the energy
+and the virial. A successful link checks the exported CMake targets.
+Opening the model also exercises [runtime discovery](../inference/cxx.md#model-runtime).
+When [Python and the SDK share a process](../install/install-from-source.md#use-python-and-the-sdk-in-one-process),
+verify that both clients load operators from the same build.

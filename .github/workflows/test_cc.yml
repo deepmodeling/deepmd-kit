@@ -1,209 +1,125 @@
-on:
-  push:
-    branches-ignore:
-      - "gh-readonly-queue/**"
-      - "copilot/**"
-      - "dependabot/**"
-      - "pre-commit-ci-update-config"
-  pull_request:
-  merge_group:
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
-  cancel-in-progress: true
 name: Test C++
-jobs:
-  changes:
-    uses: ./.github/workflows/docs_only.yml
-    permissions:
-      contents: read
 
-  testcc:
-    needs: changes
-    if: ${{ needs.changes.outputs.docs_only != 'true' }}
-    name: Test C++
-    runs-on: ${{ matrix.check_memleak == false && github.repository_owner == 'deepmodeling' && 'cpu' || 'ubuntu-22.04' }}
+on:
+  workflow_call:
+    inputs:
+      device:
+        type: string
+        default: cpu
+
+jobs:
+  native:
+    name: Native ${{ inputs.device }} (${{ matrix.variant }})
+    runs-on: ${{ fromJSON(inputs.device == 'cuda' && '["self-hosted","gpu","linux-x64"]' || (matrix.variant == 'regular' && github.repository_owner == 'deepmodeling' && '["cpu"]' || '["ubuntu-22.04"]')) }}
+    timeout-minutes: 480
     strategy:
       fail-fast: false
       matrix:
-        check_memleak: [true, false]
+        variant: ${{ fromJSON(inputs.device == 'cuda' && '["regular"]' || '["regular","lsan"]') }}
     env:
-      OMP_NUM_THREADS: 1
+      CMAKE_GENERATOR: Ninja
+      CUDA_VISIBLE_DEVICES: ${{ inputs.device == 'cuda' && '0' || '' }}
+      CXXFLAGS: ${{ matrix.variant == 'lsan' && '-fsanitize=leak' || '' }}
+      TORCHINDUCTOR_CACHE_DIR: ${{ github.workspace }}/build/torchinductor
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
-      - name: Install GCC
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes build-essential
-        if: ${{ matrix.check_memleak == false && github.repository_owner == 'deepmodeling' }}
-      - uses: actions/setup-python@v7
+      - uses: ./.github/actions/setup-tests
         with:
-          python-version: "3.11"
-          cache: "pip"
+          device: ${{ inputs.device }}
+          toolkit: ${{ inputs.device == 'cuda' }}
       - uses: lukka/get-cmake@latest
-      - run: python -m pip install uv
-      - name: Install Python dependencies
+        if: inputs.device == 'cpu'
+      - name: Install the host compiler
+        if: inputs.device == 'cpu' && matrix.variant == 'regular' && github.repository_owner == 'deepmodeling'
+        run: sudo apt-get update && sudo apt-get install --yes build-essential
+      - name: Set the virtual address layout for LeakSanitizer
+        if: matrix.variant == 'lsan'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Install the wheel and SDK from one native build
+        run: tools/ci/wheel.sh native
+      - name: Identify the CPU fixture inputs and toolchain
+        if: inputs.device == 'cpu'
+        id: fingerprint
         run: |
-          source/install/uv_with_retry.sh pip install --system --group pin_pytorch_cpu --torch-backend cpu
-          export PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')
-          . source/install/build_parallel.sh
-          source/install/uv_with_retry.sh pip install --system -e '.[test,lmp,mpi,torch]' mpich --group pin_pytorch_cpu --torch-backend cpu
-      # PT2 fixtures and TorchInductor caches contain native code. PyTorch
-      # documents AOTInductor packages as non-portable, so scope cache reuse
-      # to the CPU ISA, libc, compiler, Python, and installed dependencies.
-      # Fingerprint resolved versions after installation. Runners with the
-      # same ISA can reuse compiled code across processor models.
-      - name: Compute native cache fingerprint
-        id: native-cache
-        shell: bash
-        run: |
-          {
-            echo "arch=$(uname -m)"
-            lscpu | sed -n -e 's/^Flags:[[:space:]]*/flags=/p' -e 's/^Features:[[:space:]]*/features=/p'
-            echo "glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null || ldd --version | head -n1)"
-            if command -v c++ >/dev/null 2>&1; then
-              echo "cxx=$(c++ -dumpfullversion -dumpversion 2>/dev/null || c++ --version | head -n1)"
-            else
-              echo "cxx=missing"
-            fi
-            python - <<'PYTHON'
-          import importlib.metadata
-          import platform
-          import re
-
-          print(f"python={platform.python_implementation()}-{platform.python_version()}")
-          distributions = {
-              (re.sub(r"[-_.]+", "-", dist.metadata["Name"]).lower(), dist.version)
-              for dist in importlib.metadata.distributions()
-          }
-          # The editable project's commit-derived version also changes for
-          # unrelated edits; its fixture inputs are covered by the source hash.
-          for name, version in sorted(distributions):
-              if name != "deepmd-kit":
-                  print(f"distribution={name}=={version}")
-          PYTHON
-          } > "${RUNNER_TEMP}/native-cache-env.txt"
-          cat "${RUNNER_TEMP}/native-cache-env.txt"
-          fingerprint=$(sha256sum "${RUNNER_TEMP}/native-cache-env.txt" | cut -c1-16)
-          # Include the generators, their Python dependencies, and the native
-          # libraries they load while exporting models and reference values.
-          # Keep unrelated C++ tests outside this dependency fingerprint.
-          source_fingerprint=$(git ls-files -s -- \
-            pyproject.toml \
-            backend source/CMakeLists.txt source/cmake source/config \
-            source/install/build_native.sh source/install/build_parallel.sh source/install/test_cc_local.sh \
-            source/tests/dpa4_fixtures.py \
-            'source/tests/infer/gen_*.py' \
-            'source/tests/infer/*.yaml' \
-            'source/tests/reference/tensor/*.json' \
-            deepmd \
-            source/op/pt \
-            source/lib/CMakeLists.txt source/lib/include source/lib/src \
-            | sha256sum | cut -c1-16)
-          echo "fingerprint=${fingerprint}" >> "${GITHUB_OUTPUT}"
-          echo "source_fingerprint=${source_fingerprint}" >> "${GITHUB_OUTPUT}"
-      - name: Cache generated PyTorch C++ fixtures
-        id: pt-fixture-cache
-        uses: actions/cache@v6.1.0
+          key=$(python tools/ci/fixture_key.py)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6.1.0
+        id: fixtures
+        if: inputs.device == 'cpu'
         with:
           path: |
-            source/tests/infer/*.pt2
-            source/tests/infer/*.pte
-            source/tests/infer/*.expected
-            source/tests/infer/.pt-fixture-cache-manifest
-          key: pt-cxx-fixtures-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cache.outputs.fingerprint }}-py311-${{ matrix.check_memleak && 'lsan' || 'regular' }}-${{ steps.native-cache.outputs.source_fingerprint }}
-      - name: Cache TorchInductor
-        uses: actions/cache@v6.1.0
-        with:
-          path: .cache/torchinductor
-          key: torchinductor-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cache.outputs.fingerprint }}-py311-${{ matrix.check_memleak && 'lsan' || 'regular' }}-${{ steps.native-cache.outputs.source_fingerprint }}
-      # https://github.com/actions/runner-images/issues/9491
-      - name: Fix kernel mmap rnd bits
-        run: sudo sysctl vm.mmap_rnd_bits=28
-        if: ${{ matrix.check_memleak }}
-      - name: Build and test C++
-        run: source/install/test_cc_local.sh
+            build/native/tests/models/
+            build/torchinductor/
+          key: models-${{ matrix.variant }}-${{ steps.fingerprint.outputs.key }}
+      - name: Run default CUDA dtype and selective-shape tests
+        if: inputs.device == 'cuda'
+        run: tools/ci/python_tests.sh default
+      - name: Check four-rank border exchange and distributed training
+        if: matrix.variant == 'regular'
         env:
-          CMAKE_GENERATOR: Ninja
-          CXXFLAGS: ${{ matrix.check_memleak && '-fsanitize=leak' || '' }}
-          DP_REUSE_GENERATED_PT_MODELS: ${{ steps.pt-fixture-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          TORCHINDUCTOR_CACHE_DIR: ${{ github.workspace }}/.cache/torchinductor
-          TORCHINDUCTOR_FX_GRAPH_CACHE: 1
-          TORCHINDUCTOR_AUTOGRAD_CACHE: 1
-      - name: Check out LAMMPS for the built-in registry test
-        if: ${{ !matrix.check_memleak }}
-        uses: actions/checkout@v7
+          CUDA_VISIBLE_DEVICES: ${{ inputs.device == 'cuda' && '0,1,2,3' || '' }}
+        run: tools/ci/python_tests.sh distributed
+      - name: Generate deployment fixtures and run CTest
+        env:
+          DP_REUSE_GENERATED_PT_MODELS: ${{ steps.fixtures.outputs.cache-hit == 'true' && '1' || '0' }}
+        run: tools/ci/test_cc_local.sh --installed
+      - name: Test LAMMPS and i-PI
+        if: matrix.variant == 'regular'
+        run: tools/ci/hosts.sh
+      - uses: actions/checkout@v7
+        if: matrix.variant == 'regular'
         with:
           repository: lammps/lammps
-          ref: 8de817dd79bfe4525d5d39246a212d833e6dee07 # stable_30Sep2026
-          path: lammps-builtin
-          sparse-checkout: |
-            cmake
-            src
-            lib/kokkos
-            tools
+          ref: ${{ inputs.device == 'cuda' && 'patch_4Jul2026' || '8de817dd79bfe4525d5d39246a212d833e6dee07' }}
+          path: build/lammps
       - name: Check built-in Kokkos pair style registration
-        if: ${{ !matrix.check_memleak }}
+        if: matrix.variant == 'regular' && inputs.device == 'cpu'
+        run: tools/ci/test_builtin.sh
+      - uses: actions/setup-node@v6
+        if: matrix.variant == 'regular' && inputs.device == 'cpu'
+        with:
+          node-version: "26.6.0"
+          package-manager-cache: false
+      - name: Test the Node.js binding against the installed C library
+        if: matrix.variant == 'regular' && inputs.device == 'cpu'
         run: |
-          echo "include(\"$PWD/source/lmp/builtin.cmake\")" >> lammps-builtin/cmake/CMakeLists.txt
-          build="$RUNNER_TEMP/lammps-builtin-build"
-          cmake -S lammps-builtin/cmake -B "$build" -D CMAKE_PREFIX_PATH="$PWD/dp_test" \
-            -D BUILD_MPI=OFF -D PKG_KOKKOS=ON -D Kokkos_ENABLE_SERIAL=ON
-          # The registration pass must work without class-definition headers or version macros.
-          for header in source/lmp/pair_{deepmd,dpa4spin}_kokkos.h; do
-            c++ -E -P -x c++ -DPAIR_CLASS -DLMP_KOKKOS "$header" > /dev/null
-          done
-          registry="$build/styles/style_pair.cpp"
-          for style in {deepmd,dpa4spin}/kk{,/host,/device}; do
-            if ! sed -n '/^#ifdef LMP_KOKKOS$/,/^#endif/p' "$registry" | grep -F "add_builtin(\"$style\","; then
-              echo "Missing Kokkos-guarded registration for $style" >&2
-              exit 1
-            fi
-          done
-      - name: Test LAMMPS
-        run: |
-          export LD_LIBRARY_PATH=${{ github.workspace }}/dp_test/lib:$LD_LIBRARY_PATH
-          source/install/retry_on_sigterm.sh 3 source/install/pytest_with_junit.sh lammps pytest --cov=deepmd source/lmp/tests
+          uv pip install swig==4.5.1
+          tools/ci/test_nodejs.sh
+      - name: Check SDK uninstall ownership
+        if: matrix.variant == 'regular' && inputs.device == 'cpu'
+        run: tools/ci/test_sdk_install.sh build/install
+      - name: Run Kokkos with two visible devices
+        if: inputs.device == 'cuda'
         env:
-          LAMMPS_PLUGIN_PATH: ${{ github.workspace }}/dp_test/lib/deepmd_lmp
-          DPA4SPIN_LMP_REQUIRED: 1
-        if: ${{ !matrix.check_memleak }}
-      - name: Test i-PI
+          CUDA_VISIBLE_DEVICES: "0,1"
+          DEEPMD_KOKKOS_TWO_GPUS_REQUIRED: "1"
+          LAMMPS_SOURCE_ROOT: ${{ github.workspace }}/build/lammps
+        run: tools/ci/test_lammps_kokkos.sh
+      - name: Verify host test reports
+        if: matrix.variant == 'regular'
         run: |
-          export PATH=${{ github.workspace }}/dp_test/bin:$PATH
-          source/install/pytest_with_junit.sh ipi pytest --cov=deepmd source/ipi/tests
-        env:
-          LD_LIBRARY_PATH: ${{ github.workspace }}/dp_test/lib
-        if: ${{ !matrix.check_memleak }}
-      - name: Check SDK uninstall ownership across CMake configurations
-        if: ${{ !matrix.check_memleak }}
-        run: source/install/test_sdk_install.sh dp_test
-      - name: Upload coverage to Codecov (non-blocking)
-        uses: codecov/codecov-action@v7
+          python tools/ci/check_reports.py build/reports/run.*/lammps.xml
+          python tools/ci/check_reports.py --strict build/reports/run.*/ipi.xml
+          if [[ $DEVICE == cuda ]]; then
+            python tools/ci/check_reports.py --strict build/reports/run.*/kokkos.xml
+          else
+            tools/ci/coverage.sh
+          fi
+      - uses: codecov/codecov-action@v7
+        if: inputs.device == 'cpu' && matrix.variant == 'regular'
         continue-on-error: true
         with:
           use_oidc: true
-      - name: Upload C++ test reports
-        if: ${{ always() && hashFiles('source/build_tests/generator-reports/**', 'source/build_tests/gtest-reports/**', 'source/build_tests/pytest-reports/**') != '' }}
-        uses: actions/upload-artifact@v7
-        continue-on-error: true
+      - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          name: cpp-cpu-lsan-${{ matrix.check_memleak }}
+          name: native-${{ inputs.device }}-${{ matrix.variant }}
           path: |
-            source/build_tests/generator-reports/**
-            source/build_tests/gtest-reports/**
-            source/build_tests/pytest-reports/**
-          if-no-files-found: ignore
-          retention-days: 14
-    permissions:
-      id-token: write
-  pass:
-    name: Pass testing C++
-    needs: [changes, testcc]
-    runs-on: ubuntu-slim
-    if: always()
-    steps:
-      - name: Decide whether the needed jobs succeeded or failed
-        uses: re-actors/alls-green@release/v1
-        with:
-          jobs: ${{ toJSON(needs) }}
-          allowed-skips: ${{ needs.changes.outputs.docs_only == 'true' && 'testcc' || '' }}
+            build/native/reports/
+            build/reports/
+            build/native/.ninja_log
+          include-hidden-files: true
+          if-no-files-found: error

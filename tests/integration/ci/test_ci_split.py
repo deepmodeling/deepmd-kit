@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Unit tests for fixture-aware CI test splitting."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import (
+    Path,
+)
+
+import pytest
+
+from tools.ci.ci_split import (
+    _merge,
+    _split_items,
+)
+
+pytest_plugins = ("pytester",)
+
+
+def test_fixture_sharing_and_independent_functions(pytester: pytest.Pytester) -> None:
+    items = pytester.getitems(
+        """
+        import pytest
+
+        @pytest.fixture(scope="module")
+        def model() -> object:
+            return object()
+
+        @pytest.fixture
+        def inputs(model: object) -> object:
+            return model
+
+        class TestModel:
+            def test_first(self, model: object) -> None: ...
+            def test_second(self) -> None: ...
+
+        def test_shared(inputs: object) -> None: ...
+
+        @pytest.mark.parametrize("value", [1, 2], ids=["left::one", "right::two"])
+        def test_independent(value: int) -> None: ...
+
+        def test_other() -> None: ...
+        """
+    )
+    groups = _split_items(items, {}, splits=3)
+    assert [group.items for group in groups] == [items[:3], items[3:5], items[5:]]
+    assert [group.unit_count for group in groups] == [1, 1, 1]
+
+
+def test_lpt_respects_durations_and_collection_order(pytester: pytest.Pytester) -> None:
+    items = pytester.getitems(
+        """
+        def test_first() -> None: ...
+        def test_second() -> None: ...
+        def test_third() -> None: ...
+        def test_fourth() -> None: ...
+        """
+    )
+    durations = {item.nodeid: 9.0 - i for i, item in enumerate(items)}
+    groups = _split_items(items, durations, splits=2)
+    assert [group.estimated_duration for group in groups] == [15.0, 15.0]
+    assert [group.items for group in groups] == [[items[0], items[3]], items[1:3]]
+
+    for cache in ({}, dict.fromkeys(durations, 0.0)):
+        forward = _split_items(items, cache, splits=2)
+        reverse = _split_items(items[::-1], cache, splits=2)
+        assert [len(group.items) for group in forward] == [2, 2]
+        assert [group.items for group in forward] == [
+            group.items[::-1] for group in reverse
+        ]
+    with pytest.raises(pytest.UsageError, match="duplicate CI test node ID"):
+        _split_items(items * 2, durations, splits=2)
+
+
+def test_partition_reports(tmp_path: Path) -> None:
+    """Check the collected union, skipped cases and exit status through pytest."""
+    script = Path(__file__).parents[3] / "tools/ci/ci_split.py"
+    suite = tmp_path / "test_sample.py"
+    suite.write_text(
+        "import pytest\n"
+        "def test_one(): pass\n"
+        "def test_two(): pass\n"
+        "def test_zero(): pytest.skip('no device')\n"
+    )
+
+    def invoke(mode: str, number: int) -> int:
+        return subprocess.run(
+            [
+                sys.executable,
+                script,
+                mode,
+                tmp_path,
+                str(number),
+                "--rootdir",
+                tmp_path,
+                "-q",
+                suite,
+            ],
+            cwd=tmp_path,
+            env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+            check=False,
+        ).returncode
+
+    assert invoke("collect", 2) == 0
+    assert invoke("run", 1) == 0
+    with pytest.raises(ValueError, match="missing"):
+        _merge(tmp_path)
+    assert invoke("run", 2) == 0
+    _merge(tmp_path)
+    timings = json.loads((tmp_path / "durations.json").read_text())
+    assert set(timings) == {
+        f"test_sample.py::test_{name}" for name in ("one", "two", "zero")
+    }
+    first = tmp_path / "shard-1.json"
+    assert "no device" in next(iter(json.loads(first.read_text())["skipped"].values()))
+    (tmp_path / "shard-2.json").write_bytes(first.read_bytes())
+    with pytest.raises(ValueError, match="incomplete"):
+        _merge(tmp_path)
+    suite.write_text("import pytest\ndef test_one(): pytest.skip('no device')\n")
+    assert invoke("run", 1) == pytest.ExitCode.USAGE_ERROR
+    assert invoke("collect", 1) == 0
+    assert invoke("run", 1) != 0
+    suite.write_text("def test_one(): assert False\n")
+    assert invoke("run", 1) == pytest.ExitCode.TESTS_FAILED

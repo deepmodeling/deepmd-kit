@@ -1,0 +1,43 @@
+{
+  "model": {
+    "preset": "dpa4c-nano-v20261111",
+    "type_map": [
+      "Be"
+    ],
+    "descriptor": {
+      "use_amp": false,
+      "seed": 1
+    },
+    "fitting_net": {
+      "numb_fparam": 1,
+      "seed": 2
+    }
+  },
+  "learning_rate": {
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "ener",
+    "start_pref_e": 1,
+    "limit_pref_e": 1,
+    "start_pref_f": 1,
+    "limit_pref_f": 1
+  },
+  "training": {
+    "training_data": {
+      "systems": [
+        "datasets/electronic_temperature/e3000_i2000",
+        "datasets/electronic_temperature/e8000_i2000"
+      ],
+      "batch_size": 1
+    },
+    "numb_steps": 2,
+    "disp_file": "frame.out",
+    "disp_freq": 1,
+    "save_ckpt": "frame/model.ckpt",
+    "save_freq": 2,
+    "seed": 3
+  }
+}

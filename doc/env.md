@@ -1,181 +1,231 @@
 # Runtime environment variables
 
-> [!NOTE]
-> For build-time environment variables, see [Install from source code](./install/install-from-source.md).
+Set these variables in the shell or job script before starting the process.
+For compiler and toolkit selection, see [Build from source](install/install-from-source.md).
 
-## All interfaces
+## Select devices and CPU threads
 
-:::{envvar} DP_INTER_OP_PARALLELISM_THREADS
+:::{envvar} DEVICE
 
-**Default**: `0`
+By default, Python uses a visible GPU when available and the CPU otherwise.
+Set `DEVICE=cpu` to select the CPU or `DEVICE=cuda` to require a GPU.
+PyTorch uses the name `cuda` for both CUDA and ROCm devices.
 
-Set the number of CPU threads PyTorch uses to run independent operators.
-Leave this at `0` to keep the PyTorch setting.
-See [How to control the parallelism of a job](./troubleshooting/howtoset_num_nodes.md).
+The default GPU index is `LOCAL_RANK` in a distributed job and 0 otherwise.
+Set `DEVICE=cuda:1`, for example, to select the second visible GPU.
+An unavailable device or an out-of-range index raises an error.
+A compiled `.pt2` file requires its target device.
 :::
+
+Use `CUDA_VISIBLE_DEVICES` or `HIP_VISIBLE_DEVICES` to limit the devices
+visible to each job. `OMP_NUM_THREADS` sets the OpenMP thread count.
+Allocate threads per process when sharing a node. See
+[CPU threads and distributed jobs](troubleshooting/howtoset_num_nodes.md).
 
 :::{envvar} DP_INTRA_OP_PARALLELISM_THREADS
 
-**Default**: `0`
-
-Set the number of CPU threads used within a PyTorch operator.
-Leave this at `0` to keep the PyTorch setting.
+Set the number of CPU threads for work within a PyTorch operator.
+The default `0` keeps the PyTorch setting.
 :::
 
-## Environment variables of dependencies
+:::{envvar} DP_INTER_OP_PARALLELISM_THREADS
 
-- If OpenMP is used, [OpenMP environment variables](https://www.openmp.org/spec-html/5.0/openmpch6.html) can be used to control OpenMP threads, such as [`OMP_NUM_THREADS`](https://www.openmp.org/spec-html/5.0/openmpse50.html#x289-20540006.2).
-- If CUDA is used, [CUDA environment variables](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#cuda-environment-variables) can be used to control CUDA devices, such as `CUDA_VISIBLE_DEVICES`.
-- If ROCm is used, [ROCm environment variables](https://rocm.docs.amd.com/en/latest/conceptual/gpu-isolation.html#environment-variables) can be used to control ROCm devices.
-- [PyTorch environment variables](https://pytorch.org/docs/stable/torch_environment_variables.html) control logging, memory allocation and device behavior.
-
-## Python interface only
-
-:::{envvar} TORCH_CPP_LOG_LEVEL
-
-**Choices**: `INFO`, `WARNING`, `ERROR`, `FATAL`; **Default**: `ERROR`
-
-Minimum severity of PyTorch C++ log messages. The model runtime sets
-this default before importing PyTorch, suppressing recoverable CUDA allocator
-retry warnings and other C++ INFO/WARNING messages. C++ errors, Python warnings,
-DeePMD-kit logs, and out-of-memory exceptions retain their usual behavior.
-An explicitly set value takes precedence. PyTorch reads this setting during
-initialization. If your program imports PyTorch first, set this variable
-before starting Python.
+Set the number of CPU threads for independent PyTorch operators.
+The default `0` keeps the PyTorch setting. Set this before the host
+application initializes its thread pool.
 :::
 
-:::{envvar} DP_INTERFACE_PREC
+## Limit memory use
 
-**Choices**: `high`, `low`; **Default**: `high`
-
-Use double (`high`) or single (`low`) precision for the model interface.
-See [model precision](./model/precision.md) for component-level settings.
-:::
-
-:::{envvar} DP_CUDA_TRAIN
-
-**Choices**: `0`, `1`, `2`. **Default**: `0`
-
-Select CUDA training acceleration for `dp train`.
-
-- `0` disables the optional CUDA training operators.
-- `1` enables individual CUDA operators for supported configurations.
-- `2` also allows whole-model execution when an implementation supports
-  the task's outputs and derivatives. The built-in models use the same
-  operators at levels `1` and `2`.
-
-See [CUDA training](train/training-advanced.md#cuda-training) for a DPA4.5
-example and [mixed precision](train/training-advanced.md#mixed-precision)
-for BF16 and FP16 settings.
-:::
+Adjust the budget for the stage that exceeds available memory. Each
+budget applies to a single process. A single frame must still fit.
 
 :::{envvar} DP_INFER_BATCH_SIZE
 
-**Default**: `1024` on CPUs; automatically sized on GPUs
-
-The inference batch size is the number of frames times the number of atoms per
-frame. A positive value sets the initial atom budget and disables automatic
-growth. An out-of-memory error can still reduce the batch to as few as one frame.
-
-On GPUs, automatic sizing grows successful full batches when memory permits.
-After an out-of-memory error, inference retries the same input at a smaller
-batch size, preferring a size that has already succeeded. Repeated failures
-increase the interval between attempts to grow again. Short final batches
-do not trigger growth.
-
-This setting applies to `dp test` and full validation. Feature extraction that
-retries an entire input defers recovery probes until the evaluation succeeds.
+Set the initial inference budget in atoms, equal to the number of frames
+times the atoms per frame for a uniform system. The default starts at
+1024 atoms. Automatic sizing can grow successful batches on GPUs. A
+positive value disables growth. Recoverable GPU memory errors can still
+reduce a batch to one frame. This also applies to full validation.
 :::
 
 :::{envvar} DP_TEST_CHUNK_ATOMS
 
-**Default**: `1000000`
-
-Set the host-side work budget per `dp test` chunk. Each frame counts by its
-largest field extent in atoms or Hessian entries. A Cartesian
-Hessian for `N` atoms counts as `(3N)²` entries. Each chunk holds at least
-one frame.
+Set the host-side budget per `dp test` chunk. The default is `1000000`.
+A frame counts by its largest extent in atoms, grid points or Cartesian
+Hessian entries. For a system of `N` atoms the full Hessian contributes
+`(3N)²` entries.
 :::
 
 :::{envvar} DP_NEIGHBOR_STAT_BATCH_SIZE
 
-**Type**: positive integer; **Default**: `8`
-
-Maximum number of frames per neighbor-statistics calculation in the NumPy and
-PyTorch implementations. This is independent of the training `batch_size`.
-All frames are included; per-batch minima and maxima are reduced over all sets.
-PyTorch also uses `DP_INFER_BATCH_SIZE` and automatic
-out-of-memory recovery, which may reduce the actual batch below this frame cap.
-
-DPA4C energy-model training with `dp train` uses the PyTorch
-statistics implementation on the selected device. CUDA is used when available,
-unless `DEVICE=cpu` is set; the selected device is logged before statistics.
-
-The cap bounds pair-distance intermediates, not disk loading: each `set.*` is
-still loaded completely into host memory. A single frame must fit in memory.
-For periodic systems, image bounds are determined once from all cells in each
-`set.*` and reused by every frame batch, including out-of-memory retries. Each
-frame therefore uses the same image candidates as the original full-set
-calculation. This preserves its statistics independently of the frame cap or
-frame order within a set, apart from floating-point effects. Distances, cutoffs,
-and precision settings are unchanged; results across devices are not guaranteed
-to be bitwise equal.
+Set the maximum number of frames per neighbor-statistics calculation.
+Use a positive integer, default `8`. Smaller batches reduce temporary
+distance storage. All frames still contribute and each `set.*` directory
+must fit in host memory. The training batch size is independent.
 :::
 
 :::{envvar} DP_LMDB_NUM_WORKERS
 
-**Type**: non-negative integer
-
-**Default**: automatically selected from the process CPU affinity and the
-number of local training ranks, with limits of 32 workers per rank and
-approximately 64 workers per node
-
-Number of worker processes used to read, decode, and assemble one LMDB batch
-during training. Each process owns an independent read-only LMDB transaction.
-The loader prefetches at most one batch while the current batch is consumed. Batches with
-fewer frames than workers are decoded synchronously because process startup
-and IPC cost more than their small decode workload.
-
-Set this variable to `0` or `1` to use synchronous decoding. For multi-GPU
-training, this value applies to each rank. Independent jobs do not share their
-worker pools, so reduce it when the aggregate reader count across concurrent
-jobs would overload the storage service. The LMDB dataset must remain immutable
-while any job is reading it because readers intentionally disable LMDB locking.
+Set the number of LMDB reader processes per training rank. The default
+accounts for CPU affinity and local rank count, with limits of 32 per
+rank and approximately 64 per node. Set `0` or `1` for synchronous reads.
+Small batches with fewer frames than workers also run synchronously.
+Keep the database unchanged while training jobs read it.
 :::
 
-## Native interfaces
+:::{envvar} DP_NODE_TILE
 
-These settings apply to C and C++ clients, including [LAMMPS](./third-party/lammps-command.md).
-
-:::{envvar} DP_PLUGIN_PATH
-
-**Type**: List of paths, split by `:` on Unix and `;` on Windows
-
-List of customized OP plugin libraries to load, such as `/path/to/plugin1.so:/path/to/plugin2.so` on Linux and `/path/to/plugin1.dll;/path/to/plugin2.dll` on Windows.
+Set the maximum number of nodes per tile for supported inference
+kernels. The default is `131072`. Smaller tiles can reduce temporary
+memory use. Set `0` to process the entire node dimension at once.
 :::
+
+:::{envvar} DP_ACT_INFER
+
+Set `1` to recompute DPA4 activations during eager inference, trading
+additional computation for less memory. This option is off by default
+and does not apply to compiled evaluation.
+:::
+
+:::{envvar} DP_CPU_MALLOC_RETAIN
+
+On systems using glibc, the native PyTorch operators allow large CPU
+memory blocks to remain available for reuse. Set `0` before loading the
+library to keep the host allocator settings. The policy affects the
+whole process, including a simulator that loads the operators.
+:::
+
+## Choose precision and acceleration
+
+:::{envvar} DP_INTERFACE_PREC
+
+Use `high` (default) for a float64 Python model interface or `low` for
+float32. Total energy uses float64 in either case. See
+[model precision](model/precision.md) for individual components.
+:::
+
+The optional CUDA, Triton, CuTe and cuTile kernels described below
+target NVIDIA GPUs. Use {envvar}`DEVICE` to select the device independently
+of these settings.
+
+### Training
+
+:::{envvar} DP_CUDA_TRAIN
+
+Set `1` to enable individual CUDA training operators. Level `2` also
+allows whole-model execution where the required outputs and derivatives
+are supported. The default `0` disables these optional kernels.
+:::
+
+:::{envvar} DP_TRITON_TRAIN
+
+Set `1` to allow supported Triton training operators. The default is `0`.
+Training and inference kernels have separate controls.
+:::
+
+:::{envvar} DP_TUNE_TRAIN
+
+For compiled training, the default `0` favors shorter compilation.
+Level `1` compiles a C++ wrapper for the training graph. Level `2` also
+benchmarks matrix multiplication implementations. Include compilation
+time when comparing short jobs.
+:::
+
+### Validation and prediction
+
+The following three settings override the corresponding `validating`
+options during training. With no environment or input override, each
+defaults to `0`. Compare predictions at the precision required by your
+application before changing a production run.
+
+:::{envvar} DP_COMPILE_INFER
+
+Set `1` to use compiled evaluation during compiled training. This
+corresponds to `validating.compiled_infer` and requires
+`training.enable_compile`.
+:::
+
+:::{envvar} DP_TF32_INFER
+
+Control PyTorch float32 matrix multiplication precision. Values `0`,
+`1` and `2` select `highest`, `high` and `medium`. Setting
+`validating.tf32_infer` to true selects level `1`.
+:::
+
+:::{envvar} DP_AMP_INFER
+
+Set `1` to allow bfloat16 automatic mixed precision for supported
+evaluation operations. This corresponds to `validating.amp_infer`.
+:::
+
+Select inference kernels before opening the checkpoint or
+[freezing a model](freeze/freeze.md). A compiled artifact retains the
+choices made during export. Export defaults depend on the model, format
+and target device.
+
+:::{envvar} DP_CUDA_INFER
+
+For GPU inference, `0` disables optional CUDA kernels, `1` enables
+individual operators and `2` allows additional fused operations,
+including whole-model energy, force and virial evaluation for eligible
+models. Eager inference defaults to `0`.
+:::
+
+:::{envvar} DP_TRITON_INFER
+
+For GPU inference, `0` disables Triton operators, `1` allows general
+kernels and `2` adds shape-specific kernels. Level `3` also permits
+compensated float16 matrix products for supported shapes. Eager
+inference defaults to `0`.
+:::
+
+For DPA4 eager inference, `DP_CUTE_INFER=1` selects CuTe and
+`DP_CUTILE_INFER=1` selects cuTile. Both are off by default. Select
+at most one of Triton, CuTe and cuTile. To change where cuTile stores
+generated kernels, set `DP_CUTILE_CACHE_DIR` to a writable directory.
+
+:::{envvar} DP_FUSION_SIZE
+
+Set a positive integer to limit the number of operations the compiler
+can fuse into a kernel for training and inference. The default is `8`.
+:::
+
+## Load native libraries
+
+These settings apply to C and C++ clients, including
+[LAMMPS](third-party/lammps-command.md). Separate path entries with
+`:` on Unix and `;` on Windows.
 
 :::{envvar} DP_BACKEND_PLUGIN_PATH
 
-**Type**: List of directories, split by `:` on Unix and `;` on Windows
+List directories containing the model runtime (`libdeepmd_runtime.so`
+on Linux). The SDK searches them before the directory containing
+`libdeepmd_cc` and the system library path. See
+[model runtime](inference/cxx.md#model-runtime).
+:::
 
-The native interfaces search these directories for the PyTorch runtime
-library (`libdeepmd_runtime.so` on Linux) before checking the
-directory containing `libdeepmd_cc` and the system library path.
-Use {envvar}`DP_PLUGIN_PATH` for additional operator libraries.
+:::{envvar} DP_PLUGIN_PATH
+
+List the full filenames of additional operator libraries. To load the
+LAMMPS pair styles, use [LAMMPS plugin discovery](install/install-lammps.md#install-lammps-plugin-mode).
+:::
+
+## Diagnose execution
+
+:::{envvar} TORCH_CPP_LOG_LEVEL
+
+Select the minimum severity of PyTorch C++ messages. Choose `INFO`,
+`WARNING`, `ERROR` or `FATAL`. The Python runtime defaults to `ERROR`
+when it initializes PyTorch. Set this before importing PyTorch to
+include lower-severity messages. Python warnings and exceptions are
+independent.
 :::
 
 :::{envvar} DP_PROFILER
 
-**Default**: unset (disabled)
-
-Set an output filename prefix to log supported CUDA inference events,
+Set a writable filename prefix to log supported CUDA inference events,
 including graph capture, replay and communication. Each process appends
-records to `<prefix>.<host>.<pid>.gpu<device>.log`.
-
-```bash
-export DP_PROFILER=result
-mpirun -np 2 lmp -in in.lammps
-```
-
-Use a writable directory and a short run to inspect events for each rank.
+records to `<prefix>.<host>.<pid>.gpu<device>.log`. Leave the variable
+unset to disable profiling.
 :::

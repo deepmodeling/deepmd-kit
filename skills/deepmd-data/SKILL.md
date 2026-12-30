@@ -1,0 +1,69 @@
+---
+name: deepmd-data
+description: Prepare periodic or isolated systems for training and testing. Check NPY, HDF5 or LMDB data, units, atom order, missing labels, mixed compositions, nopbc and per-frame charge_spin.
+license: LGPL-3.0-or-later
+---
+
+# Prepare labeled structures for DeePMD-kit
+
+Start with one frame you can check against the original calculation. Keep a record of its element order, boundary conditions, electronic state, units and labels. Preserve distinct states at identical coordinates.
+
+## Choose a layout
+
+- For a fixed atom list, use a NumPy (NPY) system per composition. For variable compositions, use several systems, a mixed-type array with padding, or LMDB records of different lengths.
+- Keep periodic and isolated frames in separate systems. For periodic NPY data, write `box.npy` in every set. For molecules, create an empty `nopbc` file **beside `type.raw`** and omit the box.
+- For a charge-conditioned model, write `set.000/charge_spin.npy` and the corresponding file in every other set. Each row is `[total charge in e, spin multiplicity]`. The DPA4.5 Nano preset uses a neutral singlet when this input is missing. The molecule guide shows how to require it and verify its effect.
+
+```sh
+dp skills read deepmd-data references/arrays.md
+dp skills read deepmd-data references/molecules.md
+dp skills read deepmd-data references/lmdb.md
+```
+
+The array guide covers NPY, HDF5, raw text conversion with dpdata and mixed frames. The molecule guide trains and tests DPA4.5 on four electronic states. The LMDB guide writes a database and checks predictions against NPY.
+
+## Check a periodic system
+
+In a new working directory, copy the packaged example and run from `water/`.
+
+```sh
+export DEVICE=cpu
+dp skills example water
+cd water
+dp neighbor-stat -s datasets/water/tiny -r 3 -t O H
+```
+
+The two frames each contain 64 O and 128 H atoms. Expect a minimum separation near 0.91526 Å and maximum counts of 5 O and 9 H neighbors within 3 Å. For your own system, choose the model cutoff and list elements in model order after `-t`. Investigate unexpected distances or counts before training. Check length units, repeated atoms, cell vectors and boundary markers. Neighbor counts alone cannot check the forces or electronic states.
+
+## Split by physical origin
+
+Reserve separate trajectories, structures or conformer families for validation and final testing. Keep all states of a repeated geometry in one partition when testing generalization to unseen structures. If only one trajectory is available, use separated time blocks and allow for correlation between neighboring frames.
+
+Write each partition to a different path. `set.000` and `set.001` inside one system are storage blocks of the same partition. Paths are relative to the directory where you run `dp train`. A parent directory can include systems recursively, so point each split only at its own data.
+
+For two labeled partitions, put these entries inside `training`.
+
+```json
+{
+  "training_data": {
+    "systems": [
+      "data/train"
+    ],
+    "batch_size": 1
+  },
+  "validation_data": {
+    "systems": [
+      "data/valid"
+    ],
+    "batch_size": 1
+  }
+}
+```
+
+Check the reported system paths, atom counts and periodicity on the first run. Keep `data/test` out of both entries. Evaluate it after model selection with `dp test -m model.ckpt-2.pt -s data/test -n 0`, substituting the chosen checkpoint. Confirm the frame count and the presence of each expected metric.
+
+```sh
+dp skills read deepmd-model
+dp skills read deepmd-train
+dp skills read deepmd-python-inference
+```

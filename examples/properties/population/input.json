@@ -1,0 +1,43 @@
+{
+  "model": {
+    "preset": "dpa4c-nano-v20261111",
+    "type_map": [
+      "Ti",
+      "O"
+    ],
+    "descriptor": {
+      "use_amp": false,
+      "seed": 1
+    },
+    "fitting_net": {
+      "type": "population",
+      "numb_aparam": 1,
+      "seed": 2,
+      "precision": "float32"
+    }
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "population",
+    "loss_func": "mae"
+  },
+  "training": {
+    "training_data": {
+      "systems": [
+        "datasets/tio2"
+      ],
+      "batch_size": 1
+    },
+    "numb_steps": 2,
+    "disp_freq": 1,
+    "save_freq": 2,
+    "seed": 3,
+    "disp_file": "population.out",
+    "save_ckpt": "population/model.ckpt"
+  }
+}

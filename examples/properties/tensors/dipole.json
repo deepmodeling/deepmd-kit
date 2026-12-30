@@ -1,0 +1,68 @@
+{
+  "model": {
+    "type_map": [
+      "O",
+      "H"
+    ],
+    "atom_exclude_types": [
+      1
+    ],
+    "descriptor": {
+      "type": "se_e2_a",
+      "rcut": 4.0,
+      "rcut_smth": 3.5,
+      "sel": [
+        20,
+        32
+      ],
+      "neuron": [
+        8,
+        16
+      ],
+      "axis_neuron": 4,
+      "type_one_side": true,
+      "seed": 1
+    },
+    "fitting_net": {
+      "type": "dipole",
+      "neuron": [
+        16,
+        16
+      ],
+      "seed": 2
+    }
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "tensor",
+    "pref": 1,
+    "pref_atomic": 1
+  },
+  "training": {
+    "training_data": {
+      "systems": [
+        "datasets/water/dipole/train/atomic",
+        "datasets/water/dipole/train/global"
+      ],
+      "batch_size": "mixed:4"
+    },
+    "validation_data": {
+      "systems": [
+        "datasets/water/dipole/validation/atomic",
+        "datasets/water/dipole/validation/global"
+      ],
+      "batch_size": "mixed:4"
+    },
+    "numb_steps": 2,
+    "disp_freq": 1,
+    "save_freq": 2,
+    "seed": 8,
+    "disp_file": "dipole.out",
+    "save_ckpt": "dipole/model.ckpt"
+  }
+}

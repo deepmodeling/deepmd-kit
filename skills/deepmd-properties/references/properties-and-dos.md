@@ -1,0 +1,129 @@
+# Fit frame properties or a density of states
+
+For either example, run the preparation block in
+`dp skills read deepmd-properties` in a fresh directory.
+
+## Fit a scalar or several independent scalar columns
+
+Use `property` when rotating a frame leaves each target unchanged.
+The example fits a gap in eV. Set `property_name` to the filename stem
+(`gap` for `gap.npy`) and `task_dim` to the number of columns K. Store
+frame targets with shape `(F, K)`, including the final axis for K = 1.
+Keep units and column order consistent across systems.
+
+With `intensive: true`, the prediction averages the included site
+contributions. With `intensive: false` (default), it sums them. Give
+the actual frame target in both cases. For example, use a mean for a
+gap and a sum for a total electron count. Every column uses the same
+reduction. Fitting orbital energies and a gap as three columns imposes
+no exact relation between them.
+
+```bash
+dp train property.json
+dp test -m model.ckpt-2.pt -s molecule -n 1 -d check
+python - <<'PY'
+import numpy as np
+from deepmd.infer import DeepProperty
+
+xyz = np.load("molecule/set.000/coord.npy").reshape(2, 3, 3)
+with DeepProperty("model.ckpt-2.pt") as model:
+    gap, sites = model.eval(xyz, None, [0, 1, 1], atomic=True)
+    print(gap.shape, sites.shape)
+    np.testing.assert_allclose(gap, sites.mean(axis=1), rtol=1e-6, atol=1e-7)
+PY
+```
+
+Expect shapes `(2, 1)` and `(2, 3, 1)`. The data row in
+`check.property.out.0` pairs 4.5 with the first prediction.
+`model.eval(...)` alone returns a one-item tuple. Named outputs from
+`model.predict(..., atomic=True)` are `gap`, `atom_gap` and `mask`.
+For a masked mean divide the included sum by the included count in
+each frame. Check that the count is positive before interpreting it.
+
+The loss supervises frame values. The decomposition into site values
+need not match a separate partition of the observable. Use `dp test -a`
+only with independent atomic references such as `atom_gap.npy` of shape
+`(F, N, K)` in addition to the frame labels. Check
+`check.aproperty.out.0` for one pair per real atom and component. The
+atomic property and DOS tests omit padding and compare every real atom.
+To restrict this comparison to a subset of real atoms, apply the same
+mask to the predictions and references in Python.
+
+For extensive properties, training divides both prediction and reference
+by the included atom count. The `dp test` comparison uses frame totals.
+`distinguish_types` defaults to true for separate output statistics by
+element. Set it to false for shared statistics. The default objective
+`smooth_mae` uses a quadratic penalty near zero and a linear one above
+`loss.beta` (default 1). Other `loss.loss_func` choices are `mae`, `mse`,
+`rmse` and `mape`. The last divides by the label plus 0.001 and can be
+unstable near that denominator's zero. Set `loss.metric` to
+`["mae", "rmse"]` to track both errors.
+
+For a DPA4.5 or DPA4C preset, keep the preset and place the property
+`fitting_net` directly under `model`. Replace the energy loss with
+`{"type": "property"}`.
+
+## Fit an electronic density of states
+
+A DOS model predicts values at B fixed energy bins. Choose a common
+energy reference, spacing, broadening and bin order. For example, shift
+the Fermi energy to zero before interpolating onto the common grid.
+Save the energy axis separately for plotting. Set `numb_dos` to B.
+
+Store total spectra in `dos.npy` with shape `(F, B)` and site spectra in
+`atom_dos.npy` with shape `(F, N, B)`, usually in states per eV. Check
+that the site projections sum to the total at each bin before supervising
+both. The example uses B = 4.
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+import numpy as np
+
+data = Path("molecule/set.000")
+sites = np.array([
+    [[1., 2., 1., 0.], [0., 0., 1., 1.], [0., 0., 1., 1.]],
+    [[1., 2., 1., 0.], [0., 0., 0.9, 1.1], [0., 0., 1., 1.]],
+])
+np.save(data / "atom_dos.npy", sites)
+np.save(data / "dos.npy", sites.sum(axis=1))
+config = json.loads(Path("property.json").read_text())
+config["model"]["fitting_net"] = {
+    "type": "dos", "numb_dos": 4, "neuron": [16, 16], "seed": 2,
+}
+config["loss"] = {
+    "type": "dos", "start_pref_dos": 1, "limit_pref_dos": 1,
+    "start_pref_ados": 1, "limit_pref_ados": 1,
+}
+Path("dos.json").write_text(json.dumps(config, indent=2))
+PY
+dp train dos.json
+dp test -m model.ckpt-2.pt -s molecule -n 1 -a -d check
+python - <<'PY'
+import numpy as np
+from deepmd.infer import DeepDOS
+
+xyz = np.load("molecule/set.000/coord.npy").reshape(2, 3, 3)
+with DeepDOS("model.ckpt-2.pt") as model:
+    total, sites = model.eval(xyz, None, [0, 1, 1], atomic=True)
+    print(total.shape, sites.shape)
+    np.testing.assert_allclose(total, sites.sum(axis=1), rtol=1e-6, atol=1e-7)
+PY
+```
+
+Expect `(2, 4)` and `(2, 3, 4)`. Without `atomic=True`, unpack
+`(total,)`. Named outputs are `dos`, `atom_dos` and `mask`. The test
+requires `dos.npy` and writes four reference/prediction pairs in
+`check.dos.out.0`. Adding `-a` requires `atom_dos.npy` and writes
+12 pairs in `check.ados.out.0`. With only site labels, compare the
+site array to the real atoms in Python.
+
+Choose loss terms by setting `start_pref_*` and `limit_pref_*`.
+Only the atomic term `ados` is active by default. For total-only
+training, set both `ados` weights to zero and both `dos` weights to one.
+The optional `cdf` and `acdf` terms use running bin sums of the same
+total and site spectra. No energy spacing enters those sums. Multiply
+by the bin spacing for a rectangular integration on a uniform grid.
+The global training objective compares totals, while its RMSE diagnostic
+divides each residual by that frame's atom count.

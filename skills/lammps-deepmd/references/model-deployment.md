@@ -1,56 +1,110 @@
-# Deploy a DeePMD-kit model in LAMMPS
+# Load the pair style and verify the native runtime
 
-## Export the selected model
+Use `dp skills read deepmd-install references/native.md` when installing
+LAMMPS or building a plugin. Run these checks inside the same module,
+container or batch job used for simulation. Record the executable, package
+versions, launcher and archive name. The archive must be a compiled `.pt2`
+for the target device. To export a checkpoint and select one task, see
+`dp skills read deepmd-freeze`.
 
-Use a compiled `.pt2` archive built for the target device and compatible PyTorch and DeePMD-kit libraries. When upgrading to DeePMD-kit 4, freeze the original checkpoint again with the target installation. Inspect the checkpoint and select one task. For a single-head energy model, start with the following commands.
-
-```bash
-dp show model.pt descriptor fitting-net type-map
-dp freeze -c model.pt -o model.pt2
-dp test -m model.pt2 -s test_system -n 30
+```sh
+command -v python
+command -v dp
+command -v lmp
+dp --version
+lmp -h > lammps.help
 ```
 
-For a multi-task checkpoint, list branches with `dp show model.pt model-branch` and add `--task NAME` to the freeze command. Keep the default communication settings for distributed simulations. Verify the archive with the intended MPI rank count and a realistic partition of the actual system.
+## Choose one source of pair styles
 
-Choose the [DPA4 inference settings](../../deepmd-python-inference/references/dpa4-freeze-policy.md) before export. For a compatible DPA4C model, [compression](../../deepmd-train/models/dpa4c.md) is optional. The `.pt2` suffix alone does not indicate compression.
+**Installed wheels.** Use the `lmp` command from the matching environment.
+Its launcher can discover the plugin via the `lammps.plugins` entry point.
+Identify its directory with the entry point check in
+`dp skills read deepmd-install references/native.md`. Look for
+`libdeepmd_lmpplugin.so` there on Linux. An unrelated system `lmp`
+may use a different installation.
 
-## Select the pair style
+**Native plugin.** Use a shared LAMMPS build with the `PLUGIN` package.
+Match the LAMMPS release and build configuration, including MPI, integer
+sizes, C++ ABI and Kokkos settings. On Linux with LAMMPS 24 March 2022
+or later, set `plugin_root` to the absolute installation prefix containing
+`lib/libdeepmd_lmp.so`. Enable autoload in every job.
 
-Use `pair_style deepmd` for an ordinary energy model. This example assumes O and H are types 1 and 2 in `data.system`.
-
-```lammps
-units metal
-atom_style atomic
-atom_modify map yes
-read_data data.system
-pair_style deepmd model.pt2
-pair_coeff * * O H
+```sh
+test -f "$plugin_root/lib/deepmd_lmp/dpplugin.so"
+export LAMMPS_PLUGIN_PATH="$plugin_root/lib/deepmd_lmp"
 ```
 
-For virtual-spin models use `deepspin`. For native-spin DPA4 or DPA4C, use `units metal`, `atom_style spin` and `pair_style dpa4spin` with the required magnetic moments. Check the spin integration method separately.
+The directory contains a link to the library. For either plugin method,
+inspect registrations in a real process.
 
-The `deepmd/kk` pair style requires CUDA Kokkos and a CUDA archive with a full neighborhood. Use the ordinary `deepmd` pair style for bounded neighborhoods. For `dpa4spin/kk`, check the LAMMPS version, canonical graph layout and model restrictions in the matching pair-style documentation.
-
-## Atom-type mapping
-
-Use element names to connect the dataset, model and LAMMPS type orders. Inspect the model with `dp show model.pt type-map`. Decode zero-based `type.raw` indices using the dataset's `type_map.raw`. When the map is absent, verify the original index convention before conversion.
-
-Assign compact, one-based LAMMPS types and use the same order for masses, `pair_coeff` and dump labels. The example assigns type 1 to O and type 2 to H.
-
-```lammps
-mass            1 15.999
-mass            2 1.008
-pair_coeff      * * O H
-dump            1 all custom 100 traj.lammpstrj id type element x y z
-dump_modify     1 element O H sort id
+```sh
+printf 'plugin list\n' | lmp -log none
 ```
 
-The `sort id` setting keeps a stable per-frame order. Verify that each selected element exists in the model and each local type has a mass. Use implicit `pair_coeff * *` only if the model and LAMMPS orders match.
+Expect `pair style plugin deepmd`. Check `deepmd/kk` separately for Kokkos.
+For an older plugin host or to isolate loading errors, disable autoload
+and load the absolute library path before any pair command. The following
+creates an alternative input for the native Linux plugin and the CPU
+example from `dp skills read lammps-deepmd`.
 
-## LAMMPS data and box checks
+```sh
+(
+    unset LAMMPS_PLUGIN_PATH
+    printf 'plugin load "%s/lib/libdeepmd_lmp.so"\nplugin list\ninclude in.check\n' "$plugin_root" > in.explicit
+    lmp -var style deepmd -var model model.pt2 -var tag explicit \
+        -log explicit.log -in in.explicit > explicit.screen 2>&1
+) && DEVICE=cpu python check_water.py model.pt2 explicit
+```
 
-The first line of a LAMMPS data file is a title skipped by `read_data`. Put header counts after it. Set `atom_modify map yes` before reading the system. For a restricted triclinic box, preserve the tilt factors `xy = b_x`, `xz = c_x` and `yz = c_y`. Compare the atom count, species counts and box volume to the source structure.
+For other inputs using explicit loading, keep the `plugin load` line at
+the top of each input. With a **built-in** pair style, find `deepmd` in
+the pair styles of `lammps.help` and skip plugin commands and autoload.
 
-## Verify the archive
+## Identify the libraries actually used
 
-Follow the [staged validation procedure](commands-and-workflow.md). Compare the same geometry in Python and in LAMMPS, preserving atom IDs, element mapping, units and periodic boundaries. Check total energy and forces before integrating. Repeat the check on a different target when the hardware, software stack or process layout changes.
+A registered pair style still has to load the compiled program. On a
+glibc Linux host, trace the loader while evaluating the frame. Start with
+the files prepared by `dp skills read lammps-deepmd`. For a GPU job, use
+the same two `LD_DEBUG` settings on its actual `lmp` command instead.
+
+```sh
+LD_DEBUG=libs LD_DEBUG_OUTPUT="$PWD/loader" \
+    lmp -var style deepmd -var model model.pt2 -var tag trace \
+    -log trace.log -in in.check > trace.screen 2>&1
+grep -E 'calling init: .*(dpplugin|deepmd|liblammps|libmpi\.|libtorch\.)' loader.*
+```
+
+Inspect the initialized library paths for the process that opened the model.
+Look for the intended plugin, `libdeepmd_runtime`, `libdeepmd_op_pt`, LibTorch
+and MPI. A split install can have separate plugin and SDK prefixes. Confirm
+they belong to the same build set. Check `trace.screen` for the model name,
+target, cutoff and type count. A CUDA build can load a CPU model.
+
+| Symptom                                                              | Check first                                                                                                                                                                                                                                                     |
+| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Unknown pair style or missing registration                           | Check the executable and `PLUGIN` package. Use explicit loading to reveal a wrong directory or missing dependency.                                                                                                                                              |
+| Missing library, undefined symbol or duplicate operator registration | Check the initialized paths and `ldd "$plugin_root/lib/libdeepmd_lmp.so"`. Remove stale SDK or wheel overrides from the job environment. Match LibTorch, MPI and the host ABI.                                                                                  |
+| Style exists but model cannot load                                   | Check the archive in Python. `LAMMPS_PLUGIN_PATH` locates pair styles. For a separately installed model runtime, set `DP_BACKEND_PLUGIN_PATH` to the directory containing `libdeepmd_runtime.so`. Keep its operators and matching LibTorch on the library path. |
+| Unsupported archive, operator or device                              | Match the model producer, native runtime, device and precision. Regenerate the package from the original checkpoint on the target stack if necessary.                                                                                                           |
+
+## Test the CPU decomposition
+
+Use an MPI-enabled SDK, LAMMPS and plugin with the same MPI installation
+as the launcher. Retain the default communication support when freezing.
+Avoid `--single-rank` for a model that exchanges features. Start with
+`comm_style brick`, the default. Allocate enough CPU cores for each rank.
+
+```sh
+export DEVICE=cpu OMP_NUM_THREADS=1
+export DP_INTRA_OP_PARALLELISM_THREADS=1 DP_INTER_OP_PARALLELISM_THREADS=1
+mpiexec -n 2 lmp -var style deepmd -var model model.pt2 -var tag cpu2 \
+    -log cpu2.log -in in.check > cpu2.screen 2>&1 &&
+python check_water.py model.pt2 cpu2
+```
+
+Confirm two MPI tasks sharing one system in `cpu2.screen`. Compare both
+one- and two-rank outputs with Python, including the forces on atoms near
+partition boundaries. Multiple independent serial simulations indicate a
+launcher or MPI mismatch. For rank-to-GPU placement and device
+communication use `dp skills read lammps-deepmd references/gpu.md`.

@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//
+// CMake-generated compile shard of the rotation / degree-mixing training
+// kernels. One translation unit owns one (degree, rank, dtype) specialization.
+
+#define DPA4_RMT_L @_degree@
+#define DPA4_RMT_RANK @_rank@
+#define DPA4_RMT_TYPE @_type@
+
+#include "dpa4/gpu/nv/rotate_mix_train/instantiate.cuh"

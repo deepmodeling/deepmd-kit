@@ -1,0 +1,106 @@
+# Resume an interrupted run or start from weights
+
+## Choose the starting state
+
+| Goal                                                  | Option for `dp train input.json` | What to supply                                                    |
+| ----------------------------------------------------- | -------------------------------- | ----------------------------------------------------------------- |
+| Continue the same optimization                        | `--restart model.ckpt.pt`        | Full training checkpoint with optimizer and completed step        |
+| Start at step zero with compatible weights            | `--init-model source.pt`         | Matching model, task names, ordered elements and parameter shapes |
+| Adapt to a new task, head or supported element change | `--finetune source.pt`           | A source with a model definition and weights                      |
+
+Choose one option. Use `dp show source.pt --json` to inspect the
+architecture and tasks before choosing. Prediction alone cannot verify
+the optimizer state. Keep a new run in its own directory, including
+when using `--init-model`. With `--use-pretrain-script`, initialization
+or fine-tuning can inherit the source model definition. Check the
+resolved model, especially when you specified overrides.
+
+Use `dp skills read deepmd-finetune` for head selection, family-specific
+transfer rules and supported `.pte` or `.pt2` archives. Keep the original
+training `.pt` for resuming. A deployment archive lacks the optimizer.
+
+## Resume with the same samples
+
+Work from the original run directory. Retain the original input, data
+paths and contents, element and task order, shared references, spin
+settings, exclusions, trainable layers, optimizer, precision, schedule
+and process count. Preserve the seed, batching and sampling settings.
+Use the original launcher for a distributed run.
+
+```bash
+dp train input.json --restart model.ckpt.pt
+```
+
+The default link points to the latest saved step. Use a numbered file
+to choose a specific step. Before repeating earlier steps, preserve
+later checkpoints and logs outside the run directory. Saving can
+replace files and prune later steps. The learning curve appends rows
+and can contain duplicate step numbers after replay.
+
+Confirm that the log names the intended checkpoint. If it completed
+step 600 and `training.numb_steps` is 1,000, the next batch is 601 and
+400 batches remain. A display interval can hide the first resumed batch.
+A target equal to the saved step leaves no work. Increasing the target
+can change rate decay, warmup and mixed-precision boundaries calculated
+from the total length.
+
+The full checkpoint restores weights and buffers, optimizer, schedule
+position and applicable loss scaling and moving averages. Current
+checkpoints record sampling positions and random streams for the
+next batch. For a reproducibility check, replay the second step of
+`dp skills read deepmd-train`. Compare its rate and errors with the
+uninterrupted row, then compare saved predictions on identical frames.
+
+## Resolve a restart failure
+
+- **Missing optimizer or step.** Find the regular training checkpoint.
+  An EMA snapshot stores averaged weights for inference or initialization.
+  Using `--init-model` starts a separate optimization.
+- **Task, parameter or element mismatch.** Restore the original input.
+  Expanded model entries alone may lose the references that define
+  sharing. Restore all tasks together. To extract one task, use
+  `--finetune` or `dp freeze` with `--task`.
+- **Different data order.** Restore system paths, HDF5 groups, file
+  contents, seeds and sampling rules. Changing the number of processes
+  restarts the sampling streams. Older checkpoints without saved
+  positions can also repeat batches. Missing random states limit
+  reproducibility even with the same weights.
+- **Intentional change of data or task sampling.** Set
+  `training.reset_data_progress` to `true` for that restart only.
+  This retains the optimizer and step but restarts data and task
+  sampling across all tasks. Remove the setting for later restarts.
+  It cannot make incompatible parameters loadable.
+
+## Keep the right files
+
+`training.save_ckpt` sets the prefix, by default `model.ckpt`.
+A positive `save_freq` sets the interval in steps. Training also saves
+the last step when it falls between intervals. With a separate
+`save_dir`, numbered files move there and the latest link and
+`checkpoint` pointer stay beside the prefix. Archive the actual
+numbered checkpoint with the input and data record.
+
+`max_ckpt_keep` retains recent checkpoints, five by default.
+`ckpt_keep_ratio` sets the retention window to a fraction of scheduled
+saves, rounded up, overriding `max_ckpt_keep` and `ema_ckpt_keep`.
+Keep independent copies of milestones you want to retain indefinitely.
+
+## Evaluate averaged weights
+
+For an exponential moving average (EMA), set `training.enable_ema` to
+`true` with `training.zero_stage` 0 or 1. The default `ema_decay` of
+0.999 gives each successful update a weight of 0.001 and retains 0.999
+of the preceding average. With the default checkpoint prefix, evaluate
+on the same validation data as the ordinary weights.
+
+```bash
+dp test -m model.ckpt.pt --valid-data input.json -n 0
+dp test -m model_ema.ckpt.pt --valid-data input.json -n 0
+```
+
+For full validation of averaged weights, also enable
+`validating.ema_full_validation` with the schedule from
+`dp skills read deepmd-train references/own-data.md`.
+This produces `val_ema.log` and, with best-model saving enabled,
+`best_ema.ckpt` files. Resume from the regular checkpoint to continue
+updating its EMA.

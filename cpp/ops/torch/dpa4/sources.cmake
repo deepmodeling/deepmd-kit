@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+
+# Forward and backward groups can be scheduled independently. List the widest,
+# highest-degree kernels first and allow two concurrent device passes when
+# targeting multiple architectures.
+function(deepmd_dpa4_so2_sources direction)
+  set(_specs "${CMAKE_CURRENT_SOURCE_DIR}/dpa4/gpu/nv/so2_conv/shapes.def")
+  set_property(
+    DIRECTORY
+    APPEND
+    PROPERTY CMAKE_CONFIGURE_DEPENDS "${_specs}")
+  file(STRINGS "${_specs}" _shapes REGEX "^DPA4_CONV")
+  set(_backward 0)
+  if(direction STREQUAL "bwd")
+    set(_backward 1)
+  endif()
+  set(_shards)
+  foreach(_shape IN LISTS _shapes)
+    if(NOT _shape MATCHES "^DPA4_CONV\\(([0-9]+),[ \t]*([0-9]+)\\)$")
+      message(FATAL_ERROR "Invalid shape in ${_specs}: ${_shape}")
+    endif()
+    set(_degree "${CMAKE_MATCH_1}")
+    set(_width "${CMAKE_MATCH_2}")
+    set(_name "so2_conv_${direction}_c${_width}_l${_degree}.cu")
+    set(_shard "${CMAKE_CURRENT_BINARY_DIR}/dpa4/gpu/nv/so2_conv/${_name}")
+    configure_file(dpa4/gpu/nv/so2_conv/shard.cu.in "${_shard}" @ONLY)
+    list(APPEND _shards "${_shard}")
+  endforeach()
+  target_sources(deepmd_op_pt PRIVATE ${_shards})
+  set_property(
+    SOURCE ${_shards}
+    APPEND
+    PROPERTY COMPILE_OPTIONS "--threads=2")
+endfunction()
+
+function(deepmd_dpa4_sources)
+  target_sources(
+    deepmd_op_pt
+    PRIVATE dpa4/gpu/nv/so2_conv/so2_conv.cu dpa4/gpu/nv/grid_pair.cu
+            dpa4/gpu/nv/zonal_scatter.cu dpa4/gpu/nv/edge_radial.cu
+            dpa4/gpu/nv/wigner_dense.cu)
+
+  # Each training translation unit instantiates one degree and scalar type.
+  # Rotation mixing also specializes on the radial rank.
+  set(_dispatchers
+      dpa4/gpu/nv/mixing_train.cu dpa4/gpu/nv/rotate_mix_train/dispatch.cu
+      dpa4/gpu/nv/so2_conv_train/dispatch.cu)
+  set(_dtypes f32 bf16)
+  if(DEEPMD_ENABLE_DPA4_FP64)
+    list(APPEND _dtypes f64)
+    # Dispatchers enumerate every compiled type. Each generated shard selects
+    # its own explicit type independently of the dispatcher macro.
+    set_property(
+      SOURCE ${_dispatchers}
+      APPEND
+      PROPERTY COMPILE_DEFINITIONS DEEPMD_ENABLE_DPA4_FP64=1)
+  endif()
+  set(_type_f32 float)
+  set(_type_bf16 c10::BFloat16)
+  set(_type_f64 double)
+
+  set(_dir "${CMAKE_CURRENT_BINARY_DIR}/dpa4/gpu/nv")
+  set(_shards)
+  foreach(_degree RANGE 1 6)
+    foreach(_dtype IN LISTS _dtypes)
+      set(_type "${_type_${_dtype}}")
+      foreach(_rank RANGE 0 4)
+        set(_shard
+            "${_dir}/rotate_mix_train/l${_degree}_r${_rank}_${_dtype}.cu")
+        configure_file(dpa4/gpu/nv/rotate_mix_train/shard.cu.in "${_shard}"
+                       @ONLY)
+        list(APPEND _shards "${_shard}")
+      endforeach()
+      set(_shard "${_dir}/so2_conv_train/l${_degree}_${_dtype}.cu")
+      configure_file(dpa4/gpu/nv/so2_conv_train/shard.cu.in "${_shard}" @ONLY)
+      list(APPEND _shards "${_shard}")
+    endforeach()
+  endforeach()
+  target_sources(deepmd_op_pt PRIVATE ${_dispatchers} ${_shards})
+endfunction()

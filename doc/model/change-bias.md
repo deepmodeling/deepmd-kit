@@ -1,63 +1,38 @@
-# Change the output bias of a trained model
+# Calibrate the energy reference
 
-The output bias of a trained model typically originates from the statistical results of the training dataset.
+Use `dp change-bias` when the energy offset between a checkpoint and a reference dataset depends on composition.
+A constant per-type offset shifts the total energy by the number of atoms of each type times its offset.
+At fixed composition this shift has zero coordinate and strain derivatives. It cannot correct errors in forces or virials.
 
-There are several scenarios where one might want to adjust the output bias after the model is trained,
-such as zero-shot testing (similar to the procedure before the first step in fine-tuning)
-or manually setting the output bias.
+## Fit a residual
 
-## Choose a bias mode
+After training, run these commands from the `water/` directory created by the {ref}`quickstart <water-example>`.
 
-The model energy decomposes as `E = E_model + E_bias`, where `E_model` is
-whatever the model computes (a learned network, an analytical term such as
-ZBL bridging, or a `linear_ener` combination of models) and `E_bias` is the
-per-type output bias.
-
-- **`set` (`set-by-statistic`)** assigns `E_bias` directly: either the
-  user-given values (`-b`), or the per-type least-squares statistic of the
-  **raw data labels**. It is independent of `E_model` by definition — it
-  ignores a trained network, and it equally ignores an analytical
-  contribution such as the ZBL term of a bridged model. The result is
-  reproducible and idempotent for a given dataset, but it contains **no
-  compensation for `E_model`**: after `set`, the remaining error on the
-  calibration data is the configuration-dependent `E_model` itself, plus
-  any residual of the raw-label least-squares fit.
-- **`change` (`change-by-statistic`)** assigns `E_bias` from the residual:
-  the per-type statistic of the labels **minus the complete model
-  prediction** (including any analytical bridging term), added to the
-  existing bias. Use this mode for a self-consistent calibration of a
-  trained (or bridged) model.
-
-For a bridged model — or any model whose `E_model` is significantly nonzero
-on the calibration data — `set` leaves `E_model` uncompensated and can absorb
-its composition-correlated component into `E_bias`, so the forward pass may add
-that component again. Use `change` to fit the residual against the complete
-model prediction.
-
-A model with `vacuum_ref` references every atom to an isolated atom of its
-type (see [the isolated-atom energy
-reference](train-energy.md#isolated-atom-energy-reference)). Its prediction
-includes that reference, so `change` keeps the isolated atom at the adjusted
-bias; `set` assigns the bias from the raw labels alone and loses that
-meaning. Use `change` for such a model.
-
-## Update a checkpoint
-
-Supply the original `.pt` training checkpoint. For a deployed model, freeze the adjusted checkpoint again to create a new `.pt2` or `.pte` file.
-
-```sh
-dp change-bias model.pt -s data_dir --mode change -o model_updated.pt
-dp freeze -c model_updated.pt -o model_updated.pt2
+```bash
+dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 2
+dp change-bias model.ckpt-2.pt -s datasets/water/tiny --mode change -o calibrated.pt
+dp test -m calibrated.pt -s datasets/water/tiny -n 2
 ```
 
-To set the energy bias directly, provide one value per atom type in model order.
+The command reports the original and fitted biases in type order and writes a separate checkpoint.
+Compare the energy RMSE per atom over both frames before and after fitting.
+In the CPU example with `quickstart/dpa4c.json`, it falls from about 0.286 eV to 0.00524 eV. The force RMSE stays at about 0.859 eV/Å.
+This example reuses training frames to demonstrate the operation. Use separate calibration and validation sets to estimate transfer accuracy.
 
-```sh
-dp change-bias model.pt -b -92.523 -187.66 -o model_updated.pt
-```
+The input must be a training checkpoint (`.pt`). For a multi-task checkpoint, supply `--task` with a [stored name or alias](show-model-info.md).
+By default the fit uses all frames. Use `-n` to limit the number per system.
+[Freeze](../freeze/freeze.md) the calibrated checkpoint again for deployment.
 
-For a multi-task checkpoint, select the task with `--task`.
+## Choose what to fit
 
-```sh
-dp change-bias multi_model.pt -s data_dir --mode change -o model_updated.pt --task model_1
-```
+For total-energy labels, let $C_{ft}$ count atoms of type $t$ in frame $f$, $b_t$ be the current bias in eV and $E_f$ the complete prediction, including the bias.
+The least-squares targets differ.
+
+| Operation                 | Fitted quantity                                                                                                                                          |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--mode change` (default) | Fit $C\,\Delta b$ to $E^{\rm ref}-E$ and add $\Delta b$ to $b$. Use this for a trained potential, including analytical or [tabulated](pairtab.md) terms. |
+| `--mode set`              | Fit $C\,b$ to the labels $E^{\rm ref}$ directly. The learned and analytical contributions remain in the resulting prediction.                            |
+| `-b`                      | Assign one absolute energy in eV per type, in `type_map` order. No dataset is required.                                                                  |
+
+With only water stoichiometries, a fit determines $b_{\rm O}+2b_{\rm H}$ per molecule. Independent elemental references require independent compositions or known offsets.
+For a model with `vacuum_ref`, changing the bias also changes the isolated-atom energy. Verify any prescribed references after calibration.

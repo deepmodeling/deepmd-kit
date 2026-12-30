@@ -1,182 +1,132 @@
-# C/C++ interface
+# Predict with C and C++
 
-[Freeze the model](../freeze/freeze.md) to a `.pt2` file on the device type
-used for inference. Pass the path to the file on disk. The examples use
-`model.pt2` with the type map `["O", "H"]` and a water molecule in a periodic
-cell. Coordinates and cell vectors are in Å. Energy and virial are in eV,
-and forces are in eV/Å.
+Use a [compiled model](../freeze/freeze.md) for the deployment device and the [native SDK](../install/install-from-source.md). The examples below use `model.pt2` from the {ref}`water example <water-example>`. They evaluate one H–O–H molecule in a periodic 10 Å cube. The [Python example](python.md) uses the entire 192-atom training frame, so its total energy differs.
 
-Run the commands in [examples/infer_water](../../examples/infer_water/) with
-your model saved as `model.pt2`. Each program also accepts a model path as
-its first argument. The compilation commands assume a Linux [SDK installation](../install/install-from-source.md#install-deepmd-kits-c-interface)
-under `$deepmd_root`. See [Environment variables](../env.md) for runtime settings.
+## Build and run the examples
 
-## C++ interface
-
-In `infer_water.cpp`, the vectors `f` and `v` hold the
-forces in input atom order and the nine components of the virial.
-See {cpp:class}`deepmd::DeepPot` for details.
-
-```{literalinclude} ../../examples/infer_water/infer_water.cpp
----
-language: cpp
----
-```
+Set `deepmd_root` to the SDK installation prefix. Run from `examples/` in a copy of the source tree, with `model.pt2` in that directory. If you trained in the extracted `water` directory, copy the package to `examples/` first. The native client sources are in `deployment/native/`.
 
 ```sh
-c++ infer_water.cpp -L "$deepmd_root/lib" -I "$deepmd_root/include" -ldeepmd_cc -Wl,-rpath="$deepmd_root/lib" -o infer_water
-./infer_water
+cmake -S deployment/native -B native-build -DCMAKE_PREFIX_PATH="$deepmd_root"
+cmake --build native-build
+./native-build/infer_water_c model.pt2
+./native-build/infer_water_hpp model.pt2
+./native-build/infer_water_nlist model.pt2
 ```
 
-## Model runtime
+The full SDK also builds the native C++ client.
 
-Link your application to `libdeepmd_cc` or `libdeepmd_c`. The SDK loads the
-model runtime when you open the model. Install the runtime
-(`libdeepmd_runtime.so` on Linux) and its operator library
-(`libdeepmd_op_pt.so`) from the same build as the SDK. The client itself
-does not need to link against PyTorch.
+```sh
+./native-build/infer_water_cc model.pt2
+```
 
-The SDK searches for the runtime in this order.
+The programs should agree on the total energy in eV, three force vectors in eV/Å and the three rows of the virial in eV. For the DPA4C Nano CPU run, expect approximately −465.664 eV and a force on the first hydrogen near `[0.07158, 0.19909, 0]` eV/Å.
 
-1. Directories listed in {envvar}`DP_BACKEND_PLUGIN_PATH`, separated by
-   `:` on Unix and `;` on Windows.
-1. The directory containing `libdeepmd_cc`.
-1. The platform's dynamic library search path.
+The shared `water.h` supplies coordinates and cell vectors in Å. The model's 6 Å cutoff excludes all periodic images of these three atoms. The type map is O, H, so the H–O–H input order uses indices `1, 0, 1`.
 
-Native installations normally place the libraries together under `lib`.
-Python wheels with native clients use `deepmd/lib`. If the runtime is
-installed separately, set {envvar}`DP_BACKEND_PLUGIN_PATH` to its directory
-before starting your application. Use {envvar}`DP_PLUGIN_PATH` for custom
-operator libraries. When using both Python and the SDK in one process,
-load the operators from the same installation.
+```{literalinclude} ../../examples/deployment/native/water.h
+---
+language: c
+start-at: static const double xyz
+end-at: static const int types
+---
+```
 
-## C interface
+## Choose a client interface
 
-In `infer_water.c`, allocate output arrays before calling
-{cpp:func}`DP_DeepPotCompute2`. This example evaluates one frame of three
-atoms and passes `NULL` for the unused frame and atom parameters and
-per-atom outputs.
+| Client                               | Header              | CMake target        |
+| ------------------------------------ | ------------------- | ------------------- |
+| C                                    | `deepmd/c_api.h`    | `DeePMD::deepmd_c`  |
+| Header-only C++ wrapper of the C API | `deepmd/deepmd.hpp` | `DeePMD::deepmd_c`  |
+| Native C++                           | `deepmd/DeepPot.h`  | `DeePMD::deepmd_cc` |
 
-```{literalinclude} ../../examples/infer_water/infer_water.c
+### C interface
+
+Allocate output buffers before calling {c:func}`DP_DeepPotCompute2`. The two counts are the number of frames and the number of atoms per frame. This example has no frame or atomic parameters. It passes `NULL` for the optional per-atom outputs.
+
+```{literalinclude} ../../examples/deployment/native/infer_water.c
 ---
 language: c
 ---
 ```
 
-For per-atom energies and virials, supply arrays of length `natoms` and
-`natoms * 9` as the last two arguments. Frozen energy models include
-both outputs for bounded and full neighborhoods.
+For $B$ frames and $N$ atoms per frame, reserve $B$ energies, $3BN$ force components and $9B$ virial components. To obtain the atomic contributions, supply the last two buffers with lengths $BN$ and $9BN$. Check `DP_DeepPotCheckOK` after loading and computing. Release each returned message with `DP_DeleteChar`, including an empty message.
 
-```sh
-cc infer_water.c -L "$deepmd_root/lib" -I "$deepmd_root/include" -ldeepmd_c -Wl,-rpath="$deepmd_root/lib" -o infer_water
-./infer_water
-```
+### Header-only C++ interface
 
-## Header-only C++ library interface (recommended)
+Use {cpp:class}`deepmd::hpp::DeepPot` with either the full SDK or the standalone C package. The wrapper resizes output vectors.
 
-The header-only C++ interface uses the C library's ABI. Link
-`infer_water_hpp.cpp` against `libdeepmd_c`.
-See {cpp:class}`deepmd::hpp::DeepPot` for the available methods.
-
-```{literalinclude} ../../examples/infer_water/infer_water_hpp.cpp
+```{literalinclude} ../../examples/deployment/native/infer_water_hpp.cpp
 ---
 language: cpp
 ---
 ```
 
-```sh
-c++ infer_water_hpp.cpp -L "$deepmd_root/lib" -I "$deepmd_root/include" -ldeepmd_c -Wl,-rpath="$deepmd_root/lib" -o infer_water_hpp
-./infer_water_hpp
-```
+### Native C++ interface
 
-### Supply an external neighbor list
+Use {cpp:class}`deepmd::DeepPot` with the full SDK. Both C++ interfaces return forces in input atom order and the virial in row-major order, `xx xy xz yx yy yz zx zy zz`.
 
-In [`infer_water_nlist.cpp`](../../examples/infer_water/infer_water_nlist.cpp),
-each row lists the neighbors of one central atom. The first zero in the
-`compute` call specifies that there are no ghost atoms. The last zero
-tells the model that the list has been rebuilt.
-
-```{literalinclude} ../../examples/infer_water/infer_water_nlist.cpp
+```{literalinclude} ../../examples/deployment/native/infer_water.cpp
 ---
 language: cpp
-start-after: // neighbor list
-end-before: std::printf
+---
+```
+
+## Supply an external neighbor list
+
+With an external neighbor list, call `DeepPot` or `DeepSpin` once per frame, even if the neighbors stay the same. In C, pass `nframes = 1` to the corresponding `ComputeNList` functions that take a frame count. To evaluate a batch, omit the external list and let the model build the neighbors for each frame.
+
+Each row lists the neighbors of a central atom. In this example each atom has two neighbors. The first zero after `cell` specifies zero ghost atoms. The last zero indicates a rebuilt list.
+
+```{literalinclude} ../../examples/deployment/native/infer_water_nlist.cpp
+---
+language: cpp
+start-at: int centers
+end-at: dp.compute
 dedent: 2
 ---
 ```
 
-Keep the neighbor vectors alive while using the list. If atoms interact
-across a periodic boundary, include the required periodic images as
-ghost atoms and provide their mapping to real atoms.
+Keep the lists and their backing arrays alive while the model uses them. Include every candidate within the cutoff, even when their count exceeds a bounded model's `sel`. For model deviation, build the shared list using the ensemble's `cutoff()`, which returns the largest cutoff among its members. For interactions across a periodic boundary, supply the required image atoms as ghosts after the owned atoms and map them to their owners. Mark the list as rebuilt when its membership or indexing changes.
 
-For a bounded DPA-1 model without spin, supply all candidates within the
-cutoff, even when their count exceeds `sel`. The SDK applies
-`pair_exclude_types` before selecting the nearest `sel` neighbors, whether
-it builds the list or uses yours. In an external list, row order breaks
-distance ties.
+## Model runtime
 
-When comparing with the [native Python search](python.md#bounded-neighborhoods),
-use a model whose `sel` covers all neighbors within the cutoff.
-Python's native search applies `pair_exclude_types` after truncation,
-so an excluded pair can occupy a slot.
+An application links against the corresponding SDK target. The SDK loads the model runtime when opening the first model. On Linux, use `libdeepmd_runtime.so` and `libdeepmd_op_pt.so` from the same build as the SDK. The client can link without an explicit PyTorch dependency.
+
+The SDK searches for the runtime in order.
+
+1. Directories in {envvar}`DP_BACKEND_PLUGIN_PATH`, separated by `:` on Unix or `;` on Windows.
+1. The directory containing `libdeepmd_cc`.
+1. The platform's dynamic library search path.
+
+Native installations normally place the libraries together under `lib`. Python wheels with native clients use `deepmd/lib`. For a separate runtime installation, set {envvar}`DP_BACKEND_PLUGIN_PATH` to its directory before starting the application. Use {envvar}`DP_PLUGIN_PATH` for additional operator libraries. When using Python and the SDK in one process, load the operators from the same installation.
+
+## Manage GPU buffers
+
+The device interfaces `DP_DPA4ComputeCanonicalGraphGPU2` and `DP_DPA4SpinComputeCanonicalGraphGPU2` accept a CUDA stream. With `NULL`, the call waits for the current stream before returning. With a caller-supplied stream, evaluation may continue after the call returns. Keep the model and all borrowed buffers alive until the work completes.
+
+Calls on one model execute in call order even across streams. Updating the charge and spin condition waits for that model's earlier work. See the [native API](../native.rst) for graph layout, halo exchange and buffer requirements.
 
 ## Query the loaded model
 
-For a canonical graph, `DeepPot::canonical_slab()` or
-`DP_DeepPotGetCanonicalSlab` returns the subdivision plan.
-A zero `hops` value means subdivision is unavailable. Otherwise include
-`hops` neighbor shells around each owned node. Estimate the workspace in
-bytes as `fixed_bytes + node_bytes * node_count`, counting replicated
-nodes and budgeting separately for caller-owned graph buffers.
+For models that support graph subdivision, `DeepPot::canonical_slab()` or `DP_DeepPotGetCanonicalSlab` returns the subdivision plan. A zero `hops` value means subdivision is unavailable. Otherwise include `hops` neighbor shells around each owned node. Estimate workspace in bytes as `fixed_bytes + node_bytes * node_count`, counting replicated nodes and budgeting separately for caller-owned graph buffers.
 
-For a virtual-spin model, `DeepSpin::virtual_scale()` returns the displacement
-multipliers in type-map order. The C function `DP_DeepSpinGetVirtualScale`
-returns a borrowed array of `DP_DeepSpinGetNumbTypes` values. It remains
-valid until the model is destroyed. For native spin, the C++ vector is
-empty and the C function returns `NULL`.
+For a virtual-spin model, `DeepSpin::virtual_scale()` returns displacement multipliers in type-map order. The C function `DP_DeepSpinGetVirtualScale` returns a borrowed array of `DP_DeepSpinGetNumbTypes` values, valid until the model is destroyed. For native spin, the C++ vector is empty and the C function returns `NULL`.
 
 ## Dipoles and polarizabilities
 
-Use `deepmd::DeepTensor` to evaluate one frame of a [dipole or
-polarizability model](../model/train-fitting-tensor.md) frozen to `.pt2`.
-Choose a model without spin, frame parameters or atomic parameters.
-For example, evaluate a water molecule with type map `["O", "H"]`
-and an empty cell for nonperiodic boundaries.
+Use `deepmd::DeepTensor` or `deepmd::hpp::DeepTensor` with a [dipole or polarizability model](../model/train-fitting-tensor.md) frozen to `.pt2`. Choose a model without spin, frame parameters or atomic parameters.
 
-```cpp
-#include <deepmd/DeepTensor.h>
-#include <vector>
+For one frame of $N$ sites, call `compute(global, atomic, coord, atype, box)`. Use an empty `box` for a nonperiodic system. The output width $D$ is 3 for a dipole and 9 for a polarizability matrix. Arrays are flat in row-major order.
 
-int main() {
-  deepmd::DeepTensor model("dipole.pt2");
-  std::vector<double> coord{0, 0, 0, 0.96, 0, 0, -0.24, 0.93, 0};
-  std::vector<int> atype{0, 1, 1};
-  std::vector<double> box, global, atomic;
-  model.compute(global, atomic, coord, atype, box);
-}
-```
+| Output        | Shape       | Meaning                                                  |
+| ------------- | ----------- | -------------------------------------------------------- |
+| `global`      | `(D,)`      | Frame tensor                                             |
+| `atomic`      | `(N, D)`    | Site contributions                                       |
+| `force`       | `(D, N, 3)` | Negative coordinate derivatives of each tensor component |
+| `virial`      | `(D, 9)`    | Negative deformation derivatives                         |
+| `atom_virial` | `(D, N, 9)` | Site contributions to the deformation response           |
 
-The [header-only interface](#header-only-c-library-interface-recommended)
-provides the same calls through `deepmd::hpp::DeepTensor`.
+For differentiable models, call `compute(global, force, virial, atomic, atom_virial, coord, atype, box)` for all five outputs. With an external list, append `nghost` and the `InputNlist`. Atomic tensors are zero for excluded atoms and for the last `nghost` sites. Return derivative contributions on ghost sites to the owners by reverse communication.
 
-For `N` sites, `atomic` has shape `(N, D)` and `global` has shape `(D,)`.
-The width `D` is 3 for a dipole and 9 for a row-major polarizability matrix.
-For a differentiable model, use `compute(global, force, virial, atomic, atom_virial, coord, atype, box)` to include component-wise derivatives.
-The negative coordinate derivatives (`force`) have shape `(D, N, 3)`.
-The negative deformation derivatives (`virial`) have shape `(D, 9)`, with
-per-site contributions (`atom_virial`) of shape `(D, N, 9)`. All arrays
-are flat in row-major order.
-
-For an external neighbor list, append `nghost` and the `InputNlist` to the
-call. The last `nghost` sites are images. Their atomic tensors and those of
-excluded atoms are zero. Derivatives retain ghost contributions for reverse
-communication to the owners.
-
-In C, open the model with `DP_NewDeepTensor` and use
-`DP_DeepTensorComputeTensor` for atomic tensors or `DP_DeepTensorCompute`
-for global values and optional derivatives. Pass `NULL` for unwanted
-outputs. The library allocates the atomic tensor array. Supply the other
-output buffers yourself. Check `DP_DeepTensorCheckOK` before reading the
-results and free its message with `DP_DeleteChar`. Release the atomic
-array with `DP_DeleteDouble` or, for the single-precision functions ending
-in `f`, `DP_DeleteFloat`. Close the model with `DP_DeleteDeepTensor`.
+In C, open the model with `DP_NewDeepTensor` and use `DP_DeepTensorComputeTensor` for atomic tensors or `DP_DeepTensorCompute` for global values and optional derivatives. Pass `NULL` for unwanted outputs. The library allocates the atomic tensor array. Supply the other buffers yourself. Check `DP_DeepTensorCheckOK` before reading outputs and free the message with `DP_DeleteChar`. Release the atomic array with `DP_DeleteDouble` or, for functions ending in `f`, `DP_DeleteFloat`. Close the model with `DP_DeleteDeepTensor`.

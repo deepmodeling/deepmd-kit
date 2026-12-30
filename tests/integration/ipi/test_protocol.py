@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Check i-PI protocol state, initialization framing and failure diagnostics."""
+
+import socket
+import struct
+
+import pytest
+
+from .driver_session import (
+    driver_session,
+    receive,
+)
+
+
+def test_initialization_and_clean_exit() -> None:
+    with driver_session() as session:
+        connection = session.connection
+        connection.sendall(b"STATUS      ")
+        assert receive(connection, 12) == b"READY       "
+        # Empty, ordinary and multi-chunk payloads must preserve the next header.
+        for payload in (b"", b'{"temperature": 300}', b"x" * 4097):
+            connection.sendall(
+                b"INIT        " + struct.pack("=ii", 0, len(payload)) + payload
+            )
+            connection.sendall(b"STATUS      ")
+            assert receive(connection, 12) == b"READY       "
+        connection.sendall(b"EXIT        ")
+    assert session.returncode == 0, session.output
+
+
+def test_truncated_init_payload() -> None:
+    payload = b"partial-init-marker"
+    with driver_session(verbose=True) as session:
+        connection = session.connection
+        connection.sendall(b"STATUS      ")
+        assert receive(connection, 12) == b"READY       "
+        connection.sendall(b"INIT        " + struct.pack("=ii", 0, 64) + payload)
+        connection.shutdown(socket.SHUT_WR)
+    assert session.returncode == 255, session.output
+    assert "Error reading from socket" in session.stderr
+    assert payload.decode() not in session.stdout
+
+
+@pytest.mark.parametrize(
+    ("request_bytes", "error"),
+    [
+        pytest.param(
+            b"INIT        " + struct.pack("=ii", 0, -1),
+            "INIT payload length must be nonnegative.",
+            id="negative-init-length",
+        ),
+        pytest.param(
+            b"POSDATA     "
+            + struct.pack("=9d", 1, 0, 0, 0, 1, 0, 0, 0, 1) * 2
+            + struct.pack("=i", 2),
+            "POSDATA atom count 2 does not match configured atom count 1.",
+            id="atom-count-mismatch",
+        ),
+        pytest.param(
+            b"GETFORCE    ",
+            "GETFORCE requires pending POSDATA.",
+            id="force-before-positions",
+        ),
+    ],
+)
+def test_invalid_request(request_bytes: bytes, error: str) -> None:
+    with driver_session() as session:
+        connection = session.connection
+        connection.sendall(b"STATUS      ")
+        assert receive(connection, 12) == b"READY       "
+        connection.sendall(request_bytes)
+        assert connection.recv(1) == b""
+    assert session.returncode == 1, session.output
+    assert f"dp_ipi: {error}\n" in session.stderr

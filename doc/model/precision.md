@@ -1,7 +1,22 @@
-# Floating-point precision of the model
+# Choose numerical precision
 
-Set {envvar}`DP_INTERFACE_PREC` before importing DeePMD-kit or running `dp`. The default, `high`, selects `float64` for the model interface. Use `low` for `float32`. Total energy uses `float64` in both cases.
+Set {envvar}`DP_INTERFACE_PREC` before importing DeePMD-kit or starting `dp`.
+This controls the default floating-point interface for coordinates and other inputs.
+The total energy uses double precision in both modes.
 
-The descriptor and [fitting network](train-energy.md#the-fitting-network) can each specify their parameter precision. For components that accept `"precision": "default"`, this value follows the interface precision. Check the selected model or preset for its defaults. For example, the DPA4 descriptor defaults to `float32`.
+| `DP_INTERFACE_PREC` | Interface | Total energy |
+| ------------------- | --------- | ------------ |
+| `high` (default)    | `float64` | `float64`    |
+| `low`               | `float32` | `float64`    |
 
-To use single-precision networks with a double-precision interface, keep `DP_INTERFACE_PREC=high` and set `precision` to `"float32"` in both components. Check errors on the same validation frames after changing precision. See [mixed-precision training](../train/training-advanced.md#mixed-precision) and [inference settings](dpa4.md#inference-precision-and-performance) for controls that affect individual operations.
+The descriptor and fitting network can specify their parameter precision independently.
+Where supported, `"precision": "default"` follows the interface setting.
+Check the [input reference](../train/train-input.rst) and the chosen preset for explicit component defaults.
+
+The {ref}`water quickstart <water-example>` combines the default double-precision interface with single-precision networks. The {download}`explicit DPA4C example <../../examples/quickstart/dpa4c_explicit.json>` sets `precision` to `"float32"` in both `model.descriptor` and `model.fitting_net`.
+Inspect the resolved definitions with [`dp show`](show-model-info.md).
+[Mixed-precision training](../train/training-advanced.md#mixed-precision) controls individual operations during training.
+
+Compare energy per atom, force components and virial on the same validation frames after a precision change.
+Report the units and the maximum component error as well as the average.
+Recheck the [frozen model](../freeze/freeze.md) on the target device.

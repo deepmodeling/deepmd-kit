@@ -1,58 +1,55 @@
 ---
 name: project-goals
-description: Define success and assess readiness for a DeePMD-kit change, release or review. Select the affected scientific, user, checkpoint, performance and maintenance outcomes and the evidence each needs.
+description: Judge scientific correctness, compatibility, test value and readiness for a DeePMD-kit contribution or review.
 ---
 
-# Project goals for DeePMD-kit
+# Project goals
 
-A scientist can train, resume, adapt and deploy the same model with
-predictable physical meaning. A developer can change a model or device
-implementation without rewriting unrelated workflows.
+Correctness comes first. Identify the user operation, supported inputs
+and public behavior to preserve. Check the applicable outcomes.
 
-## Scope the decision
+## What must survive?
 
-Identify the real user operation, supported inputs, intended change and
-invariants. Name the reference implementation, released artifact, physical
-identity or independent calculation that can judge each disputed result.
-Use the applicable rows below. Keep unrelated validation out of the task.
+- **Data and predictions.** Preserve type and frame order, units, axes,
+  neighbor selection, reductions and required derivatives. Keep samples
+  distinct when conditions differ. The [NiO data](../../../examples/datasets/nio/)
+  include identical coordinates with different spins. Vary batch sizes,
+  include missing labels and real zeros, and compare valid counts and totals.
+- **Model records.** Load a genuine earlier `pt_expt` checkpoint directly
+  and test a new `.pt` round trip separately. Produce the old checkpoint
+  with the original release in a separate environment. Save its training
+  input and an uninterrupted next step with the same data. Verify [head selection](../../../python/deepmd/checkpoint.py),
+  per-task predictions, fine-tuning by element and reloaded frozen outputs.
+  Weights alone support initialization. Restart also needs the optimizer
+  and step. Check portable `.dp` predictions with NumPy alone.
+- **Continuation.** Check [shared parameters](../../../python/deepmd/execution/bindings/state.py)
+  by identity. Verify each trainable weight enters the optimizer once,
+  with its own state even when another weight has the same shape.
+  Compare continuous training with the first update after a [real restart](../../../python/deepmd/train/progress/checkpoint.py).
+  Let each run choose its task and batch. Compare sample identities, random
+  state, outputs, gradients, learning rate, updated weights, buffers,
+  optimizer and any scaler or moving averages. State which missing records
+  limit reproducibility in older files.
+  See [multi-task cases](../../../tests/python/train/test_multitask.py).
+- **Simulation.** Run the installed client. Check element mapping, units,
+  forces after ghost contributions return to their owners, and reduced
+  energies and virials. Repeat across runs and neighbor rebuilds. Verify
+  buffer lifetime and stream completion. Measure step time and peak memory
+  on affected devices.
 
-| Area                     | Observable success                                                                           | Evidence that can distinguish a failure                                                                                                        |
-| ------------------------ | -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Inputs and presets       | Defaults, explicit overrides, units and selected tasks have the intended meaning.            | Resolve a real input, including an explicit zero, empty list or disabled option where relevant. Check the constructed model.                   |
-| Data and evaluation      | Ordering, ownership, missing labels and per-frame normalization survive batching.            | Compare individual and mixed frames with different sizes. Check output order, valid counts and denominators.                                   |
-| Graphs and models        | Physical neighborhoods and requested observables survive changes to graph storage.           | Use hand-checkable neighbors or an independent reference. Exercise a relevant cutoff, vacancy, exclusion, image tie or empty partition.        |
-| Derivatives              | The selected energy, force, virial, magnetic response or curvature is physically consistent. | Check a directional energy or stress derivative. For force training, also check parameter gradients through the force term.                    |
-| Training and checkpoints | The same data and training state produce the same next update.                               | Resume a real checkpoint and compare the consumed batch, task, gradients, new weights and relevant optimizer state with an uninterrupted step. |
-| Export and deployment    | Each supported consumer gets the declared fields, shape, order, precision and layout.        | Reload the actual artifact in the affected consumer, including changed atom counts or strides when relevant.                                   |
-| Performance              | The intended path improves the target workload without hiding costs on other affected paths. | Compare matched runs. Separate startup, steady state, slow steps and peak memory. Include the unaffected fast path if dispatch changes.        |
-| Extensibility            | A local addition stays local.                                                                | Trace a normal new head or device operator. Identify any unrelated framework changes it would force.                                           |
+## Which tests belong?
 
-## Check model compatibility
+Keep a test when removing it would leave a credible failure undetected.
+Extend a case through a public interface where possible. Merge equivalent
+variants and discard checks of incidental structure. Preserve distinct
+failure modes. Never weaken an assertion or skip a failure to obtain a
+passing run.
 
-For each affected model, load an original `pt_expt` checkpoint directly in
-a clean installation. Check its producer and saved state. Legacy PT files
-share the `.pt` suffix but fall outside the [compatibility contract](../../../doc/troubleshooting/model-compatability.md).
-Use portable weights for NumPy reference predictions and a complete training
-checkpoint for restart. Freeze the same weights for the target environment.
+## How should a change be reviewed?
 
-When changing parameter structure, check names on disk, persistent buffers,
-shared parameter identity, element and expert order, trainability and
-optimizer group membership and order. Resolve these before sharding. Restore the
-state the source actually recorded, including inactive slots, scheduler,
-scaler, moving averages and consumed sample positions when present.
-When changing the type map, compare prior rows by element and preserve
-the table actually stored in the checkpoint. Use a probe that distinguishes
-the archived prior from a regenerated one. Equal predictions alone cannot
-establish successful restart.
-
-## Decide readiness
-
-Use the project's existing numerical tolerances, physical error budgets
-and measured variability. If none applies, justify a criterion from the
-observable and reference precision before comparing candidates. Do not
-invent a speed target, relax a threshold after seeing the result or treat
-a skipped device path as a pass.
-
-State which outcomes passed, which failed and which remain unverified.
-Recommend the smallest next check that could change a decision. Escalate
-a proposed change in scientific or compatibility scope to the maintainer.
+Check the integrated diff against its baseline and follow supported callers.
+Prioritize data loss, incorrect results and broken contracts. Examine
+duplication and avoidable costs by their consequences. Lead with verified
+findings in order of impact, giving the location, trigger, effect and
+simplest remedy. Separate existing issues, optional improvements and
+unverified claims. If no actionable defect remains, say so.

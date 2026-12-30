@@ -1,16 +1,17 @@
-Building the documentation requires Python 3.11 or newer, Doxygen and
-Inkscape. From the repository root in a separate virtual environment, run
+Build the documentation
 
-    DP_ENABLE_PYTORCH=0 python -m pip install -r doc/requirements.txt
+Use a separate environment with Python 3.11+ and pip 25.1+. Make sure
+Doxygen and Make are on PATH. Run these commands from the repository root.
+
+    python -m pip install --group docs
+    DP_ENABLE_PYTORCH=0 python -m pip install --no-deps .
     make -C doc html
 
-Alternatively, to create a conda environment from the doc directory, run
+Open build/doc/html/index.html. To check external links, run
 
-    DP_ENABLE_PYTORCH=0 conda env create -f environment.yml
-    conda activate RTD
-    make html
+    make -C doc linkcheck
 
-Sphinx reads notebook sources without executing cells. AutoAPI extracts
-Python API documentation statically. The documentation commands do not
-require a PyTorch runtime or compiled DeePMD-kit operators. Open
-doc/_build/html/index.html to preview the result.
+Sphinx reads commands, training options and Python API documentation from
+the installed package. Doxygen reads the headers in cpp/include. Reinstall
+the package after changing Python sources. Run examples separately in a
+training environment to verify the commands and predictions.

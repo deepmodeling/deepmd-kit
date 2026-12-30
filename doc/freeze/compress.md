@@ -1,112 +1,59 @@
 # Compress a model
 
-## Theory
+Compression tabulates eligible embedding networks so that an inference program can evaluate an interpolating polynomial for each scalar input {cite:p}`Lu_JChemTheoryComput_2022_v18_p5555`. The descriptor, device and output format determine whether the program uses the tables. Keep the original weights and compare predictions before timing a simulation.
 
-The compression of the DP model uses three techniques, tabulated inference, operator merging, and precise neighbor indexing, to improve the performance of model training and inference when the model parameters are properly trained.
+## Choose a compatible model
 
-For better performance, the NN inference can be replaced by tabulated function evaluations if the input of the NN is of dimension one.
-The idea is to approximate the output of the NN by a piece-wise polynomial fitting.
-The input domain (a compact domain in $\mathbb R$) is divided into $L_c$ equally spaced intervals, in which we apply a fifth-order polynomial $g^l_m(x)$ approximation of the $m$-th output component of the NN function:
+| Model and destination                                                                                    | Effect of compression                                                                                                                               |
+| -------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A portable model such as SE-A that supports tabulation in NumPy                                          | NumPy evaluates the tabulated embeddings                                                                                                            |
+| A bounded-neighborhood export (`.pte` or `.pt2`) or a [DPA-2](../model/dpa2.md#model-compression) export | The archive stores tables for conversion. Its inference program evaluates the original embedding networks                                           |
+| A full-neighborhood [DPA-1](../model/train-se-atten.md#model-compression) export                         | The program uses the tables with zero attention layers. With attention, it evaluates the original networks and stores the type table for conversion |
+| A [DPA4C](../model/dpa4c.md#model-compression) export                                                    | The program uses the radial tables. Check the model and target requirements before export                                                           |
 
-```math
-    g^l_m(x) = a^l_m x^5 + b^l_m x^4 + c^l_m x^3 + d^l_m x^2 + e^l_m x + f^l_m,\quad
-    x \in [x_l, x_{l+1}),
-```
+Compression preserves the selected neighborhood. [DPA4 and DPA4.5](../model/dpa4.md) do not support this operation. For eligible checkpoints, add `--compress` to [`dp freeze`](freeze.md) to tabulate while exporting. Select the task at freeze time for a multi-task checkpoint.
 
-where $l=1,2,\dots,L_c$ is the index of the intervals, $x_1, \dots, x_{L_c}, x_{L_c+1}$ are the endpoints of the intervals, and $a^l_m$, $b^l_m$, $c^l_m$, $d^l_m$, $e^l_m$, and $f^l_m$ are the fitting parameters.
-The fitting parameters can be computed by the equations below:
+## Tabulate an existing model
 
-```math
-    a^l_m = \frac{1}{2\Delta x_l^5}[12h_{m,l}-6(y'_{m,l+1}+y'_{m,l})\Delta x_l + (y''_{m,l+1}-y''_{m,l})\Delta x_l^2],
-```
+From the `water` directory of the {ref}`water example <water-example>`, use the uncompressed package from the DPA4C Nano run. The command writes a separate compiled package for the current device.
 
-```math
-    b^l_m = \frac{1}{2\Delta x_l^4}[-30h_{m,l} +(14y'_{m,l+1}+16y'_{m,l})\Delta x_l + (-2y''_{m,l+1}+3y''_{m,l})\Delta x_l^2],
-```
-
-```math
-    c^l_m = \frac{1}{2\Delta x_l^3}[20h_{m,l}-(8y'_{m,l+1}+12y'_{m,l})\Delta x_l + (y''_{m,l+1}-3y''_{m,l})\Delta x_l^2],
-```
-
-```math
-    d^l_m = \frac{1}{2}y''_{m,l},
-```
-
-```math
-    e^l_m = y_{m,l}',
-```
-
-```math
-    f^l_m = y_{m,l},
-```
-
-where $\Delta x_l=x_{l+1}-x_l$ denotes the size of the interval. $h_{m,l}=y_{m,l+1}-y_{m,l}$. $y_{m,l} = y_m(x_l)$, $y'_{m,l} = y'_m(x_l)$ and $y''_{m,l} = y''_m(x_l)$ are the value, the first-order derivative, and the second-order derivative of the $m$-th component of the target NN function at the interval point $x_l$, respectively.
-The first and second-order derivatives are easily calculated by the back-propagation of the NN functions.
-
-In the standard DP model inference, taking the [two-body embedding descriptor](../model/train-se-e2-a.md) as an example, the matrix product $(\mathcal G^i)^T \mathcal R$ requires the transfer of the tensor $\mathcal G^i$ between the register and the host/device memories, which usually becomes the bottle-neck of the computation due to the relatively small memory bandwidth of the GPUs.
-The compressed DP model merges the matrix multiplication $(\mathcal G^i)^T \mathcal R$ with the tabulated inference step.
-More specifically, once one column of the $(\mathcal G^i)^T$ is evaluated, it is immediately multiplied with one row of the environment matrix in the register, and the outer product is deposited to the result of $(\mathcal G^i)^T \mathcal R$.
-By the operator merging technique, the allocation of $\mathcal G^i$ and the memory movement between register and host/device memories is avoided.
-The operator merging of the three-body embedding can be derived analogously.
-
-The first dimension, $N_c$, of the environment ($\mathcal R^i$) and embedding ($\mathcal G^i$) matrices is the expected maximum number of neighbors.
-If the number of neighbors of an atom is smaller than $N_c$, the corresponding positions of the matrices are pad with zeros.
-In practice, if the real number of neighbors is significantly smaller than $N_c$, a notable operation is spent on the multiplication of padding zeros.
-In the compressed DP model, the number of neighbors is precisely indexed at the tabulated inference stage, further saving computational costs.[^1]
-
-## Instructions
-
-For a model with a descriptor that supports compression, tabulate the
-embedding networks during [freezing](freeze.md).
-
-```bash
-dp freeze -c model.pt -o compressed.pt2 --compress
-```
-
-To compress a frozen `.pt2` or `.pte` model, pass the input file with
-`-i` and the destination with `-o`. Use `.pt2` for C++ or LAMMPS.
-
-```bash
+```sh
 dp compress -i model.pt2 -o compressed.pt2
+dp test -m compressed.pt2 -s datasets/water/tiny -n 1
 ```
 
-Compression preserves the model's neighbor selection. For bounded
-neighborhoods, `.pt2` and `.pte` archives store the tables for conversion
-and evaluate the original network. For full neighborhoods, check the
-requirements for [DPA-1](../model/train-se-atten.md#model-compression)
-or [DPA4C](../model/dpa4c.md#model-compression) to use tabulated inference.
-Compare [test results](../test/test.md) on the same frames before and
-after compression.
+Compare the [test errors](../test/test.md) with those from the original archive. The first frame should still have energy and force RMSEs near 0.29 eV per atom and 0.89 eV/Å, respectively. Before deployment, compare energy, force and virial components directly on representative configurations, including short interatomic distances.
 
-To tabulate a portable model, use a portable file for both input and
-output. Supported extensions are `.dp`, `.yaml` and `.yml`.
+For portable files, use `.dp`, `.yaml` or `.yml` for both input and output. This requires a descriptor that supports tabulation in NumPy. For DPA4C, SE-T and SE-T with type embeddings, generate tables from a checkpoint or frozen archive.
 
-```bash
-dp compress -i model.dp -o compressed.dp
+## Set the table range and spacing
+
+DPA4C tabulates its radial functions from zero to the cutoff. The `--step` value gives the uniform spacing in Å. The default is 0.01 Å. No training data are needed.
+
+Some descriptors use the minimum neighbor distance in the training data to bound the embedding input. If the model lacks this statistic, pass the training configuration to `-t` and keep the training data accessible. For a multi-task run, use a single-task configuration with the data and type map of the exported task.
+
+For a `.pte` or `.pt2` source, combine `--recompute-min-nbor-dist` with `-t` to measure the distance again. Models with analytically bounded inputs do not need this measurement.
+
+For smooth edition descriptors, `--step` sets the base spacing $s$ in the scalar embedding input. A finer grid increases table memory. The coarse region extends the table past the training range. Its outer bound is set by `--extrapolate`. The defaults are $s=0.01$ and a factor of 5.
+
+| Embedding                                 | Fine spacing | Coarse spacing |
+| ----------------------------------------- | ------------ | -------------- |
+| Radial, including `se_e2_a` and `se_e2_r` | $s$          | $10s$          |
+| Angular, including `se_e3`                | $10s$        | $100s$         |
+
+For angular inputs the coarse grid extends both ends of the fine range. Consult the [command reference](../cli.rst) for compression options.
+
+## How interpolation works
+
+For each output component $y$ of the scalar embedding network, tabulation records a quintic polynomial on each interval $[x_l,x_{l+1})$. With $t=x-x_l$ and $h=x_{l+1}-x_l$, the polynomial is
+
+```math
+p_l(t) = y(x_l) + y'(x_l)t + \tfrac12 y''(x_l)t^2
+       + a_3 t^3 + a_4 t^4 + a_5 t^5.
 ```
 
-### Table range and spacing
+The remaining three coefficients solve $p_l(h)=y(x_{l+1})$, $p_l'(h)=y'(x_{l+1})$ and $p_l''(h)=y''(x_{l+1})$. Adjacent polynomials therefore match in value, slope and curvature. Between knots the interpolation is approximate.
 
-Some descriptors require the minimum neighbor distance to set the table
-range. If the model lacks this statistic, pass the training input with
-`-t` or `--training-script`. The training data must be accessible. For `.pte` or `.pt2`, add
-`--recompute-min-nbor-dist` to replace a stored distance with one
-measured on those data.
+A fused implementation can combine interpolation with the next matrix product. For [SE-A](../model/train-se-e2-a.md), the product $\mathcal G^\mathsf{T}\mathcal R$ is a sum of outer products of the embedding and environment rows. Accumulating a row as soon as it is evaluated avoids storing the entire embedding matrix. The performance benefit depends on the actual inference program and hardware.
 
-```bash
-dp compress -i model.pt2 -o compressed.pt2 -t input.json
-```
-
-For descriptors with a second table, the extrapolation region starts at
-the upper bound of the first table and extends to that bound multiplied
-by the extrapolation factor. For `se_e2_a`, the two table spacings are
-the specified stride and ten times the stride. For `se_e3`, they are
-ten and one hundred times the stride. Use `--step` to set the stride and
-`--extrapolate` to set the extrapolation factor. A smaller stride uses
-more memory for the tables.
-
-```{program-output} dp compress --help
-
-```
-
-[^1]: This section is built upon Jinzhe Zeng, Duo Zhang, Denghui Lu, Pinghui Mo, Zeyu Li, Yixiao Chen, Marián Rynik, Li'ang Huang, Ziyao Li, Shaochen Shi, Yingze Wang, Haotian Ye, Ping Tuo, Jiabin Yang, Ye Ding, Yifan Li, Davide Tisi, Qiyu Zeng, Han Bao, Yu Xia, Jiameng Huang, Koki Muraoka, Yibo Wang, Junhan Chang, Fengbo Yuan, Sigbjørn Løland Bore, Chun Cai, Yinnian Lin, Bo Wang, Jiayan Xu, Jia-Xin Zhu, Chenxing Luo, Yuzhi Zhang, Rhys E. A. Goodall, Wenshuo Liang, Anurag Kumar Singh, Sikai Yao, Jingchao Zhang, Renata Wentzcovitch, Jiequn Han, Jie Liu, Weile Jia, Darrin M. York, Weinan E, Roberto Car, Linfeng Zhang, Han Wang, [J. Chem. Phys. 159, 054801 (2023)](https://doi.org/10.1063/5.0155600) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).
+This explanation is adapted from Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

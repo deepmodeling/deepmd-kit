@@ -1,134 +1,75 @@
 # Fine-tune a pretrained model
 
-Fine-tuning transfers learned weights to a new training run. For an energy model, it adjusts the output bias to the target data. Choose [`--restart`](training-advanced.md#resume-training) to resume the optimizer and step count of an interrupted run.
+Choose the starting point based on the training state you need.
+
+| Goal                                                        | Option                                              | Input                                                                                                             |
+| ----------------------------------------------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| Continue the original run, including its optimizer and step | [`--restart`](training-advanced.md#resume-training) | Full training checkpoint (`.pt`)                                                                                  |
+| Start a new run with the same model weights                 | `--init-model`                                      | Compatible `.pt` weights, including EMA weights                                                                   |
+| Transfer weights to another dataset or task                 | `--finetune`                                        | Training checkpoint or a `.pte` or `.pt2` archive containing the model definition and recoverable network weights |
+
+Use one option per run. Initialization and fine-tuning start with a fresh optimizer, schedule and sampling sequence.
 
 ## Single-task fine-tuning
 
-Supply a `.pt` checkpoint or a frozen `.pte` or `.pt2` model with compatible weights. Choose one of the following commands, depending on your input file.
+First [train the water example](training.md). From `water/`, create a separate directory so the target run cannot replace the source checkpoint.
 
 ```bash
-dp train input.json --finetune pretrained.pt
-dp train input.json --finetune frozen_model.pte
+mkdir finetune
+cp -R quickstart datasets finetune/
+cd finetune
+dp train quickstart/dpa4c.json --finetune ../model.ckpt-2.pt
 ```
 
-Keep the descriptor and fitting network compatible with the pretrained model. To reuse its recorded model definition, pass `--use-pretrain-script`. This option requires a model containing the full `model_def_script`. If the frozen file lacks this metadata, use the original checkpoint.
+The log should report the energy bias adjustment and start at batch 1. Check for `finetune/model.ckpt-2.pt` under the original water directory. Reusing two training frames demonstrates weight transfer only.
 
-```bash
-dp train input.json --finetune pretrained.pt --use-pretrain-script
-```
+For a target dataset, set the system paths relative to the target directory. Supply the target `type_map` and verify each element name. A transferred energy head adjusts its per-element output biases using prediction errors on the target data. Changing the element set requires support from the descriptor and fitting network. Use compatible model dimensions and check the resolved definition in `out.json`.
 
-With or without `--use-pretrain-script`, a descriptor with `add_chg_spin_ebd`
-uses the `default_chg_spin` set in input.json; an unset one takes the value of
-the pretrained model.
+- To inherit the pretrained descriptor and fitting settings, add `--use-pretrain-script`. The target still supplies the data, loss and training schedule. For descriptors with `add_chg_spin_ebd`, an explicit target `default_chg_spin` takes precedence over the pretrained value.
+- To train a fresh conventional fitting network on the transferred descriptor, add `--task RANDOM`. Configure the target fitting network in the input. Its energy bias is estimated from target labels.
+- To keep the original bias with a matching architecture, use `--init-model ../model.ckpt-2.pt` in place of `--finetune ../model.ckpt-2.pt`. With `--init-model`, the optional `--use-pretrain-script` takes the model definition from the checkpoint.
 
-To initialize a new fitting network while reusing the descriptor, pass `--task RANDOM`.
-
-```bash
-dp train input.json --finetune pretrained.pt --task RANDOM
-```
+A frozen file must retain its `model_def_script` and network parameters. If either is missing, use the source training checkpoint.
 
 ## Fine-tuning from a multi-task pre-trained model
 
-List the available branches, then choose the source task with `--task`. Replace `PRE_DATA1` with a name from the model.
+For a single target, list the available heads, then select one with `--task`. A task name or its recorded alias selects the corresponding source weights. Without a selection, a multi-task source supplies its first descriptor and initializes a fresh conventional fitting network.
+
+Start at the source example root after [training the two water tasks](multi-task-training.md). Copy the offline example to a fresh `water/` directory as the target. This run takes the DPA4C weights and task code from `water_2`.
 
 ```bash
-dp show multitask_pretrained.pt model-branch
-dp train input.json --finetune multitask_pretrained.pt --task PRE_DATA1
+dp show multitask/model.ckpt-4.pt model-branch --json
+dp skills example water
+cd water
+dp train quickstart/dpa4c.json --finetune ../multitask/model.ckpt-4.pt --task water_2 --use-pretrain-script
 ```
 
-## Initializing native spin from a spin-free checkpoint
-
-For a native-spin target, start from a spin-free [DPA4 or DPA4.5
-model](../model/dpa4.md#spin) or [DPA4C model](../model/dpa4c.md#native-spin).
-The source and target must use the same
-descriptor family and identical ordered `type_map` values. Set the target's
-`spin.scheme` to `native` and configure `use_spin`; these settings are retained
-even with `--use-pretrain-script`. The same rule applies to each selected branch
-in multi-task fine-tuning.
-
-For DPA4C with `dpa4_ener` or `sezm_ener`, automatic hidden widths
-(an omitted `neuron` or zero entries) inherit the pretrained widths.
-Explicit widths must match the pretrained network.
-
-Adding spin channels widens the input to the first fitting layer. Transferring
-the fitting weights requires that this layer have no residual connection in
-either model. For a layer with residuals enabled, the output width must differ
-from both the input width and twice the input width, before and after widening.
-Otherwise, use `--task RANDOM` or set `"finetune_head": "RANDOM"` on the
-target branch to initialize a fresh fitting network.
-
-Fine-tuning preserves geometric statistics. DPA4C calibrates magnetic inputs
-from the fine-tuning data before adjusting each task's energy bias. Tasks that
-share a descriptor use a common calibration. When restarting, keep the same
-magnetic elements in `use_spin`.
+Check the log for the selected task and the first training batch. The inherited fitting network uses `dim_case_embd` equal to 2 in `out.json`. A frozen archive already contains one head. Use it directly without selecting a task again.
 
 ## Multi-task fine-tuning
 
-Prepare a [multi-task input](multi-task-training.md). For each target branch, set `finetune_head` to the name of the pretrained task supplying its weights. A branch with the same name as a source task can omit `finetune_head`. Use `"RANDOM"` for a new task.
+For a target with several tasks, omit the command-line `--task` and choose a source in each `model.model_dict` entry. Keep matching entries in `loss_dict` and `training.data_dict`.
 
-For example, to train on two original tasks and a downstream task, keep `PRE_DATA1` and `PRE_DATA2` in `model.model_dict`, `loss_dict` and `training.data_dict`. Add `DOWNSTREAM_DATA` to each dictionary and set `"finetune_head": "PRE_DATA1"` in its model definition to start with the first task's weights. Control the sampling weights with `training.model_prob`.
+| Target branch                                                            | Initial weights and energy bias                                                           |
+| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| Same name as a pretrained task, no `finetune_head`                       | Continue that head with its existing bias.                                                |
+| Explicit `finetune_head` such as `"water_2"`                             | Transfer the selected head and adjust its bias to this task's data.                       |
+| `"finetune_head": "RANDOM"` or an unmatched name without `finetune_head` | Start a new task with the shared representation and a fresh conventional fitting network. |
 
-```bash
-dp train multi_input.json --finetune multitask_pretrained.pt
-```
+A single-task source offers `Default` as its name. If its input specified `model.task`, that name also identifies the source. The target can name the branch differently and select the source with `finetune_head`. The name `RANDOM` is reserved.
 
-For distributed fine-tuning, launch the same command with [`torchrun`](parallel-training.md).
+Choose [task probabilities](multi-task-training.md#allocate-the-training-steps) to control how often each target contributes. To keep the original optimizer and training progress, resume the complete multi-task run.
 
-### Continuing a single-task model in a multi-task fine-tuning
+## New tasks of an MoE model
 
-Set `model.task` in the input of a single-task model to name its task. When
-that model is the pretrained model of a multi-task fine-tuning, the branch of
-`model_dict` whose key is that name continues it, and every other branch can
-start from it by setting `finetune_head` to the name. The new model does not
-need a branch with that name. Without `model.task` the task is named
-`Default`.
+A [mixture-of-experts model](../model/dpa4.md#mixture-of-experts-moe) shares some weights across tasks. A new task inherits those weights and starts without pretrained task-specific increments. With `fitting_net.moe` the fitting network is also shared and inherited. Retain the same order of elements with individual weights in `moe.element`.
 
-### New tasks of an MoE model
+A model trained without experts, including a merged model, can initialize a compatible model with `moe` enabled on the descriptor or fitting network. Added increments start at zero. Existing expert counts and element assignments must match. With `--use-pretrain-script`, a source network's `moe` settings take precedence when present. Otherwise the target can supply them.
 
-A branch whose key is no pretrained task and that sets no `finetune_head`, or
-sets it to `RANDOM`, is a new task. In an
-[MoE model](../model/dpa4.md#mixture-of-experts-moe), a new task starts from
-the weights shared by the pretrained tasks, with no weights of a task of its
-own yet. An MoE fitting network (`fitting_net.moe`) is shared by the tasks, so
-the new task takes it from the pretrained model; a fitting network without MoE
-is initialized anew, as for any new branch.
+## Initializing native spin from a spin-free checkpoint
 
-The elements with weights of their own are those of the pretrained model, so
-`moe.element` of the fine-tuned model names the same elements in the same
-order.
+For a [DPA4 or DPA4.5](../model/dpa4.md#spin) or [DPA4C](../model/dpa4c.md#native-spin) native-spin target, use a spin-free model of the same descriptor family and an identical ordered `type_map`. Set `model.spin.scheme` to `"native"` and configure `use_spin` for the magnetic elements. These target settings also apply with `--use-pretrain-script`. In a multi-task input, check each source and target pair.
 
-### Adding MoE to a model trained without it
+Spin channels widen the first fitting layer's input. To transfer the layer, its residual connection must be inactive in both models. For a layer that supports residuals, check that the output width differs from both the input width and twice the input width before and after widening. Otherwise initialize a fresh fitting with `--task RANDOM` or a per-task `finetune_head` of `"RANDOM"`.
 
-A model trained without MoE, or a model merged from an MoE model, has no
-weights of a task or of an element. Writing a `moe` section in the input of a
-fine-tuning or an initialization adds them, and every one of them starts at
-zero, so the training begins at the model it started from:
-
-```json
-{
-  "model": {
-    "preset": "dpa4.5-mini-v20261111",
-    "type_map": [
-      "O",
-      "H"
-    ],
-    "descriptor": {
-      "moe": {}
-    },
-    "fitting_net": {
-      "moe": {}
-    }
-  }
-}
-```
-
-The same holds for a model that already has MoE: adding `element` or more
-experts gives the new weights the same zero start. Wherever both models have a
-weight of the same name, the expert count and the elements have to agree,
-since MoE adds weights to a model and never removes them.
-
-`--init-model` takes a checkpoint without MoE as the start of an MoE model,
-which keeps the function of the checkpoint at the first step. `--finetune`
-does the same and adjusts the output bias to the new data. With
-`--use-pretrain-script`, a `moe` section written in the input is kept when the
-pretrained model has none; a pretrained model that has MoE keeps its own.
+For DPA4C with `dpa4_ener` or `sezm_ener`, automatic hidden widths (omitted `neuron` or zero entries) inherit the pretrained widths. Explicit widths must match. Fine-tuning retains geometric statistics. DPA4C calibrates magnetic inputs from target data before adjusting each task's energy bias. Tasks sharing a descriptor use a common calibration. Keep the set of magnetic elements unchanged on restart.

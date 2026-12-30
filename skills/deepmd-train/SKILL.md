@@ -1,132 +1,101 @@
 ---
 name: deepmd-train
-description: Choose a DeePMD-kit energy model, prepare labeled systems and a training input, train or resume a checkpoint, inspect learning curves, freeze and test the model.
-compatibility: Requires DeePMD-kit with PyTorch for training and export.
+description: Train a DeePMD-kit energy model on water or your own data, interpret learning curves, select and resume checkpoints, or configure mixed precision, distributed training and shared multi-task models.
 license: LGPL-3.0-or-later
 metadata:
   author: iProzd
-  version: '1.2'
   repository: https://github.com/deepmodeling/deepmd-kit
 ---
 
-# Train a DeePMD-kit potential
+# Train, resume and check an energy model
 
-Check whether the task is training from scratch, continuing an interrupted run or adapting a trained model to new data. For adaptation, inspect the checkpoint and use the matching fine-tuning guide.
+| Goal                                                                    | Read offline                                             |
+| ----------------------------------------------------------------------- | -------------------------------------------------------- |
+| Build an input for your data and select a checkpoint                    | `dp skills read deepmd-train references/own-data.md`     |
+| Set loss weights, sampling and precision or diagnose the learning curve | `dp skills read deepmd-train references/optimization.md` |
+| Recover a run, initialize weights or use moving averages                | `dp skills read deepmd-train references/restart.md`      |
+| Share a descriptor or fitting network between tasks                     | `dp skills read deepmd-train references/multitask.md`    |
+| Launch on multiple GPUs or nodes and shard training state               | `dp skills read deepmd-train references/distributed.md`  |
+| Transfer weights to another task or element set                         | `dp skills read deepmd-finetune`                         |
 
-```bash
-dp --version
-dp train --help
-dp doc-train-input --out-type json_schema > schema.json
-```
+## Train DPA4C Nano on water
 
-## Choose the model
-
-Use the requested family if specified. Otherwise consider the data diversity, neighbor counts, memory budget, target accuracy and intended deployment. Read the relevant model reference before writing `input.json`.
-
-| Family                            | When to consider it                                                    |
-| --------------------------------- | ---------------------------------------------------------------------- |
-| [DeepPot-SE](models/se-e2-a.md)   | Establish a local, type-resolved baseline with finite neighbor counts. |
-| [DPA3](models/dpa3.md)            | Model node, edge and angle features with message passing.              |
-| [DPA4 and DPA4.5](models/dpa4.md) | Use an equivariant model and a full cutoff neighborhood.               |
-| [DPA4C](models/dpa4c.md)          | Use a compact equivariant model with optional compression.             |
-
-For example, `dp skills read deepmd-train models/se-e2-a.md` reads the corresponding reference offline.
-
-## Prepare a run
-
-Use a fresh output directory. Resolve training, validation and held-out paths from the intended working directory. Keep correlated frames from one trajectory together when splitting data.
-
-For a fixed-composition DeePMD NumPy system, check `type.raw` against `type_map.raw`, coordinate and force widths against three times the atom count, and periodic cell widths against nine. Confirm that labels are finite, in the intended units and aligned with the correct frames. Missing labels and measured zeros differ. If no virial supervision is wanted, set both `start_pref_v` and `limit_pref_v` to zero.
-
-The following small input uses two example water systems named `train` and `valid`. Replace the system paths and type map with the dataset's values. The short run checks training and checkpoint creation. Set a suitable schedule and validation plan for the actual training run.
-
-```json
-{
-  "model": {
-    "type_map": [
-      "O",
-      "H"
-    ],
-    "descriptor": {
-      "type": "se_e2_a",
-      "sel": "auto",
-      "rcut": 6.0,
-      "rcut_smth": 0.5,
-      "neuron": [
-        8,
-        16
-      ],
-      "axis_neuron": 4,
-      "seed": 1
-    },
-    "fitting_net": {
-      "neuron": [
-        16,
-        16
-      ],
-      "seed": 2
-    }
-  },
-  "learning_rate": {
-    "type": "exp",
-    "start_lr": 0.001,
-    "stop_lr": 0.0001,
-    "decay_steps": 1
-  },
-  "loss": {
-    "type": "ener",
-    "start_pref_e": 1,
-    "limit_pref_e": 1,
-    "start_pref_f": 1,
-    "limit_pref_f": 1,
-    "start_pref_v": 0,
-    "limit_pref_v": 0
-  },
-  "training": {
-    "training_data": {
-      "systems": [
-        "train"
-      ],
-      "batch_size": 1
-    },
-    "validation_data": {
-      "systems": [
-        "valid"
-      ],
-      "batch_size": 1,
-      "numb_batch": 1
-    },
-    "numb_steps": 2,
-    "disp_freq": 1,
-    "save_freq": 1,
-    "seed": 3
-  }
-}
-```
-
-## Train and resume
+Start in a writable directory without a `water` entry. The installed
+example contains two periodic frames with energies and forces. Keep
+`water` as the working directory for all commands below. Relative data
+paths start there.
 
 ```bash
-dp train input.json
+export DEVICE=cpu
+dp skills example water
+cd water
+dp train quickstart/dpa4c.json
 ```
 
-Inspect `out.json` for the resolved descriptor, type map and schedule. Check `lcurve.out` for finite training and validation metrics, correct learning rates and signs of overfitting. Record the actual checkpoint path. The default latest checkpoint is `model.ckpt.pt`.
+Check for CPU execution, one system with 192 atoms and two batches of one
+frame. The DPA4C and DPA4.5 templates include all eligible neighbors
+within the cutoff. Training skips the preliminary scan for neighbor
+counts and minimum distances and still computes model statistics.
 
-To continue an interrupted run, use a full checkpoint containing training state. Keep the model, data and schedule consistent with that run. Check the restored step and first new update.
+Inspect `out.json` for the resolved model and `lcurve.out` for finite
+energy and force errors at steps 1 and 2. Keep both numbered `.pt`
+checkpoints and the original input.
+
+## Resume and check one frame
+
+To simulate an interruption, repeat step 2 from the first checkpoint.
+This replaces `model.ckpt-2.pt`. Keep an independent copy outside the
+run directory if you need the uninterrupted result.
 
 ```bash
-dp train input.json --restart model.ckpt.pt
+dp train quickstart/dpa4c.json --restart model.ckpt-1.pt
+dp show model.ckpt-2.pt descriptor type-map --json
+dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
 ```
 
-## Evaluate and deploy
+Check that the log loads step 1 and runs only batch 2. The two step 2
+rows in `lcurve.out` should agree on this CPU run. Expect `dpa4c`, the
+element order O, H and one tested frame. The root mean square errors (RMSE)
+are about 0.29 eV/atom for energy and 0.89 eV/Å for forces. The learning curve
+measures the batch before its update. The test uses the saved weights.
+This frame checks the workflow. Assess accuracy on independent systems.
 
-Choose the checkpoint by validation results. The following commands compare a single-head energy model and its compiled export on a small labeled sample.
+## Export the same checkpoint
+
+For compiled CPU deployment, use a C++ compiler and keep `DEVICE=cpu`.
+Reuse `model.pt2` if you already exported this checkpoint.
 
 ```bash
-dp show model.ckpt.pt descriptor fitting-net type-map --json
-dp test -m model.ckpt.pt -s test_system -n 30 -d checkpoint_sample
-dp freeze -c model.ckpt.pt -o model.pt2
-dp test -m model.pt2 -s test_system -n 30 -d exported_sample
+dp freeze -c model.ckpt-2.pt -o model.pt2
+dp test -m model.pt2 -s datasets/water/tiny -n 1
 ```
 
-For a multi-task checkpoint, inspect `dp show model.ckpt.pt model-branch` and specify `--task NAME` when testing the checkpoint and freezing. The export contains one head. Use the [artifact guide](../deepmd-python-inference/references/model-artifacts.md) for export options. Check [all held-out data](../deepmd-python-inference/references/held-out-evaluation.md) before reporting generalization errors.
+Expect the same one-frame errors to the precision above. The example
+has no virial labels. Compare energy, forces and virial directly on
+the same frame with `dp skills read deepmd-python-inference`. For
+compression or a different target, use `dp skills read deepmd-freeze`.
+
+## Choose another starting point
+
+Run either input from `water`. Each writes a separate learning curve
+and checkpoint directory.
+
+```bash
+dp train quickstart/dpa4.5.json -o dpa4.5.out.json
+dp train quickstart/dpa4c_explicit.json -o dpa4c_explicit.out.json
+```
+
+- DPA4.5 Nano writes `dpa4.5.out` and `dpa4.5/model.ckpt-2.pt`. The
+  preset assumes a neutral singlet when charge and multiplicity are
+  absent. For nonperiodic molecules and explicit `charge_spin`, follow
+  `dp skills read deepmd-data references/molecules.md`.
+- The explicit DPA4C input writes `dpa4c_explicit.out` and
+  `dpa4c_explicit/model.ckpt-2.pt`. Compare `model.type_map`,
+  `model.descriptor` and `model.fitting_net` in its resolved JSON
+  with `out.json`. They should agree.
+
+For model selection and reference energies, read `dp skills read deepmd-model`.
+For DPA3, read `dp skills read deepmd-model references/dpa3.md`.
+Use `dp skills read deepmd-interactions` for spin, long-range terms
+and second derivatives or `dp skills read deepmd-properties` for
+other targets.

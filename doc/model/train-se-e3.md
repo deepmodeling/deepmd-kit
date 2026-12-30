@@ -1,70 +1,56 @@
-# Descriptor `"se_e3"`
+# SE-T for explicit three-body embeddings
 
-The notation of `se_e3` is short for three-body embedding DeepPot-SE, which incorporates embedded bond-angle information.
-The embedding takes bond angles between a central atom and its two neighboring atoms as input (denoted by `e3`).
+Use {ref}`se_e3 <model[standard]/descriptor[se_e3]>` to apply a nonlinear embedding to the angle-dependent interaction of two neighbors around a center {cite:p}`Wang_NuclFusion_2022_v62_p126013`.
+The number of neighbor pairs grows quadratically with the neighbor count.
+For a long radial range, consider a shorter SE-T cutoff alongside [SE-R](train-se-e2-r.md) in a [hybrid](train-hybrid.md).
 
-## Theory
-
-The three-body embedding DeepPot-SE descriptor incorporates bond-angle information, making the model more accurate. The descriptor $\mathcal{D}^i$ can be represented as
-
-```math
-    \mathcal{D}^i = \frac{1}{N_c^2}(\mathcal{R}^i(\mathcal{R}^i)^T):\mathcal{G}^i,
-```
-
-where
-$N_c$ is the expected maximum number of neighboring atoms, which is the same constant for all atoms over all frames.
-$\mathcal{R}^i$ is constructed as
-
-```math
-    (\mathcal{R}^i)_j =
-    \{
-    \begin{array}{cccc}
-    s(r_{ij}) & \frac{s(r_{ij})x_{ij}}{r_{ij}} & \frac{s(r_{ij})y_{ij}}{r_{ij}} & \frac{s(r_{ij})z_{ij}}{r_{ij}}
-    \end{array}
-    \},
-```
-
-Currently, only the full information case of $\mathcal{R}^i$ is supported by the three-body embedding.
-Each element of $\mathcal{G}^i \in \mathbb{R}^{N_c \times N_c \times M}$ comes from $M$ nodes from the output layer of an NN $\mathcal{N}_{e,3}$ function:
-
-```math
-    (\mathcal{G}^i)_{jk}=\mathcal{N}_{e,3}((\theta_i)_{jk}),
-```
-
-where $(\theta_i)_ {jk} = (\mathcal{R}^i)_ {j,\\{2,3,4\\}}\cdot (\mathcal{R}^i)_ {k,\\{2,3,4\\}}$ considers the angle form of two neighbours ($j$ and $k$).
-The notation $:$ in the equation indicates the contraction between matrix $\mathcal{R}^i(\mathcal{R}^i)^T$ and the first two dimensions of tensor $\mathcal{G}^i$.[^1]
-
-## Instructions
-
-A complete training input script of this example can be found in the directory
-
-```bash
-$deepmd_source_dir/examples/water/se_e3/input.json
-```
-
-The training input script is very similar to that of [`se_e2_a`](train-se-e2-a.md). The only difference lies in the `descriptor <model[standard]/descriptor>` section
+Use this `model.descriptor` in the [water training task](overall.md#run-a-model-example). It uses a 3.5 Å cutoff and automatic [neighbor capacities](sel.md).
 
 ```json
-	"descriptor": {
-	    "type":		"se_e3",
-	    "sel":		[40, 80],
-	    "rcut_smth":	0.50,
-	    "rcut":		6.00,
-	    "neuron":		[2, 4, 8],
-	    "resnet_dt":	false,
-	    "seed":		1,
-	    "_comment":		" that's all"
-	},
+{
+  "type": "se_e3",
+  "rcut": 3.5,
+  "rcut_smth": 3.0,
+  "sel": "auto",
+  "neuron": [
+    2,
+    4,
+    8
+  ],
+  "seed": 1
+}
 ```
 
-The type of the descriptor is set by the key {ref}`type <model[standard]/descriptor/type>`.
+After training starts, check that `hybrid.out.json` reports `sel` as `[12, 20]`.
+The final width of `neuron` gives the number of features per center, eight in the example.
+
+## Angular features
+
+Let $\mathbf u_{ij}$ be the three directional entries of the normalized [SE-A environment row](train-se-e2-a.md#distances-and-the-cutoff).
+The scalar $z_{ijk}=\mathbf u_{ij}\cdot\mathbf u_{ik}$ contains both the cosine of the angle at $i$ and radial factors.
+Only the directional entries enter this dot product.
+
+Write $J_a$ for the slots of neighbor type $a$, $N_a$ for their configured count and $\mathcal N_{ab}$ for the network associated with a pair of types.
+The descriptor sums the averages of the nonempty type blocks,
+
+```math
+\mathcal D^i =
+\sum_{\substack{a\leq b\\N_a N_b>0}}
+\frac{1}{N_a N_b}
+\sum_{j\in J_a}\sum_{k\in J_b}
+z_{ijk}\,\mathcal N_{ab}(z_{ijk}).
+```
+
+Different types contribute one block per unordered type pair.
+Within a same-type block, both orders of each pair and the diagonal $j=k$ contribute.
+The output is rotationally invariant and has no rotation basis.
 
 ## Type embedding
 
-Use [`se_e3_tebd`](./train-se-e3-tebd.md) for type embedding support.
+For a shared network across species and one mixed neighbor capacity, use [SE-T with type embeddings](train-se-e3-tebd.md).
 
 ## Model compression
 
-Model compression is supported.
+To [tabulate](../freeze/compress.md) the scalar embedding of $z_{ijk}$, use `dp freeze --compress` on the checkpoint or `dp compress` on a frozen `.pte` or `.pt2` file. A portable `.dp` model can use existing angular tables but cannot build them.
 
-[^1]: This section is built upon Jinzhe Zeng, Duo Zhang, Denghui Lu, Pinghui Mo, Zeyu Li, Yixiao Chen, Marián Rynik, Li'ang Huang, Ziyao Li, Shaochen Shi, Yingze Wang, Haotian Ye, Ping Tuo, Jiabin Yang, Ye Ding, Yifan Li, Davide Tisi, Qiyu Zeng, Han Bao, Yu Xia, Jiameng Huang, Koki Muraoka, Yibo Wang, Junhan Chang, Fengbo Yuan, Sigbjørn Løland Bore, Chun Cai, Yinnian Lin, Bo Wang, Jiayan Xu, Jia-Xin Zhu, Chenxing Luo, Yuzhi Zhang, Rhys E. A. Goodall, Wenshuo Liang, Anurag Kumar Singh, Sikai Yao, Jingchao Zhang, Renata Wentzcovitch, Jiequn Han, Jie Liu, Weile Jia, Darrin M. York, Weinan E, Roberto Car, Linfeng Zhang, Han Wang, [J. Chem. Phys. 159, 054801 (2023)](https://doi.org/10.1063/5.0155600) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).
+The derivation adapts Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

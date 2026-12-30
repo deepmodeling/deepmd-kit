@@ -1,741 +1,94 @@
-# Descriptor DPA4C
+# Train and compress a DPA4C model
 
-DPA4C is a compact descriptor in the [DPA4](dpa4.md) family. It supports
-[compression](#model-compression) for CPU and CUDA inference. Start with a
-single-block [preset](#presets) for local environments. A second block
-includes information from the neighbors of each neighbor. Compare validation
-errors and simulation costs on the target system when choosing the depth.
+Use DPA4C {cite:p}`Li_2026_DPA4C` for compact local representations with tabulated radial functions at deployment. A single block describes each atom from the positions and species inside its cutoff. Use a second block when the environments of those neighbors also matter. Compare both choices on held-out structures, including any unusual coordination environments expected during simulation.
 
-For an energy model, use the standard model with `descriptor.type` set to
-`dpa4c` (alias `DPA4C`) and the standard energy fitting network.
+## Train and test a water model
 
-## Quick start
+Use the `water/` directory of the [offline example](../train/training.md) or a fresh copy of the source tree's `examples/` directory. The {download}`DPA4C Nano input <../../examples/quickstart/dpa4c.json>` uses the preset `dpa4c-nano-v20261111`.
 
 ```bash
-cd examples/water/dpa4c
-dp train input.json
+dp train quickstart/dpa4c.json
+dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
 ```
 
-Copy the [water input](../../examples/water/dpa4c/input.json) and adapt
-the element names and data paths to your system. See
-[training energy models](train-energy.md) for the general workflow.
+Check for two steps in `lcurve.out` and the type order `["O", "H"]` in `out.json`. Record the energy and force errors for comparison after compression. The example evaluates a training frame. For a production fit, prepare [energy and force labels](train-energy.md), adjust `type_map` to your elements and use separate training and validation systems.
 
-## How it works
+## Presets
 
-DPA4C predicts atomic energies and obtains forces and virials by
-differentiating the energy, the same conservative formulation used by every
-standard DeePMD energy model:
+Use `model.preset` to select a configuration from the {ref}`preset catalog <model-presets>`. For instance, `dpa4c-mini-v20261111` has one block and `dpa4c-mini-duo-v20261111` has two. These presets follow the [DPA4 override rules](dpa4.md#presets). An explicit `type_map` replaces the preset's periodic table. Select the version when reproducing an architecture because it also determines settings such as the radial basis and neighborhood normalization.
+
+The `v20261111` presets measure a neighborhood normalization scale from the training data. With `preset_out_bias` supplied, they also reference each atom to an [isolated atom](train-energy.md#isolated-atom-energy-reference) of its element. Check the reference energies when transferring weights to data computed with a different electronic structure method.
+
+The {download}`explicit water input <../../examples/quickstart/dpa4c_explicit.json>` defines the same Nano model without a preset. It sets `model.descriptor.type` to `dpa4c` and `model.fitting_net.type` to `ener`. The {ref}`DPA4C descriptor reference <model[standard]/descriptor[dpa4c]>` gives the defaults of omitted fields.
+
+Run the explicit version in a fresh copy of the example.
+
+```bash
+dp train quickstart/dpa4c_explicit.json -o dpa4c_explicit.out.json
+```
+
+Compare the `model` sections of `dpa4c_explicit.out.json` and the preset run's `out.json`. The radial basis, `density_floor`, `vacuum_ref` and both network precisions should agree. The explicit run writes its second checkpoint to `dpa4c_explicit/model.ckpt-2.pt`. Compare predictions using identical weights, frames and electronic states.
+
+## Choose the range and resolution
+
+For the first block, each neighbor $j$ contributes a type-dependent radial amplitude $w$ and a real spherical harmonic $Y_{\ell m}$ to an angular moment at atom $i$,
 
 ```math
-\mathbf{F}_i = -\frac{\partial E}{\partial \mathbf{r}_i}.
+M_{i,c}^{\ell m} =
+\sum_{j \in \mathcal N(i)} w_{Z_i Z_j,c}^{\ell}(r_{ij})
+\,Y_{\ell m}(\hat{\mathbf r}_{ij}).
 ```
 
-For each atom the descriptor accumulates angular moments of its neighbors up to
-degree {ref}`lmax <model[standard]/descriptor[dpa4c]/lmax>`, contracts them into
-rotationally invariant scalars, and passes only those scalars to the fitting
-network. With one message-passing block, the default, an atom's descriptor
-depends only on the atoms within
-{ref}`rcut <model[standard]/descriptor[dpa4c]/rcut>` of it, which keeps the
-cost of a step low.
+Here $Z_i,Z_j$ are the ordered atom types, $r_{ij}$ is the separation, $\hat{\mathbf r}_{ij}$ the bond direction, $\ell$ the degree, $m$ its angular component and $c$ a channel. The radial amplitude includes a smooth cutoff. Contractions within and across degrees produce rotation-invariant features for the fitting network. Further blocks use the neighbors' previous features to weight and orient the messages.
 
-{ref}`n_blocks <model[standard]/descriptor[dpa4c]/n_blocks>` adds further
-blocks. Each one reads the features that every neighbor computed in the
-previous block, reweights the message that the neighbor sends, and adds the
-directions of the neighbor's own environment to the moments of the atom, so
-two atoms of the same element at the same distance no longer send the same
-message. Every block extends the range of the descriptor by its cutoff.
+| Setting                  | What changes                                                                                                                                                                                         |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rcut`                   | One radius in Å for all blocks or one non-increasing radius per block. A two-block model with `[6.0, 5.0]` first gathers neighbors within 6 Å, then reads their environments along bonds within 5 Å. |
+| `n_blocks`               | Each additional block extends the range by one more neighbor exchange.                                                                                                                               |
+| `channels`, `lmax`       | Scalar width and maximum angular degree. Higher degrees resolve more angular components.                                                                                                             |
+| `basis_type`, `n_radial` | Radial basis family and size. Use `bessel/fix` or `gaussian/fix` to freeze the frequencies or centers.                                                                                               |
+| `radial_modes`           | With zero modes, ordered type pairs rescale the shared radial profile. Positive values let each pair mix several profiles.                                                                           |
 
-The radial functions vanish at `rcut` with continuous derivatives, and the
-effect of every further block fades out at its own cutoff in the same way, so
-the potential energy surface stays smooth as neighbors cross a cutoff.
-[Architecture details](#architecture-details) describes the descriptor more
-fully.
-
-## Configuration
-
-### Minimal input
-
-A minimal DPA4C descriptor needs nothing but its type; every option has a
-documented default.
-
-```json
-{
-  "model": {
-    "type_map": [
-      "O",
-      "H"
-    ],
-    "descriptor": {
-      "type": "dpa4c",
-      "rcut": 6.0
-    },
-    "fitting_net": {
-      "neuron": [
-        128,
-        128,
-        128
-      ],
-      "activation_function": "silu"
-    }
-  }
-}
-```
-
-DPA4C has no `sel` option: it always uses every neighbor within `rcut`, so
-there is no neighbor capacity to size and nothing is truncated.
-
-DPA4C defaults to `float32`
-({ref}`precision <model[standard]/descriptor[dpa4c]/precision>`), which
-compression requires. Double precision is neither necessary nor supported for
-compressed inference.
-
-### Options that matter
-
-Every option, with its default and full description, is listed in the
-{ref}`argument reference <model[standard]/descriptor[dpa4c]>`. Five of them
-carry the accuracy–cost trade-off:
-
-- **Depth** — {ref}`n_blocks <model[standard]/descriptor[dpa4c]/n_blocks>`.
-  A second block extends the range of the model and increases the cost of
-  each step. `rcut` takes either one cutoff for every block or a list of
-  non-increasing cutoffs, one per block, such as `[6.0, 5.0]`.
-- **Width** — {ref}`channels <model[standard]/descriptor[dpa4c]/channels>`.
-  More channels increase the size of the per-atom state and the cost of each
-  step.
-- **Angular degree** — {ref}`lmax <model[standard]/descriptor[dpa4c]/lmax>`, one
-  of 2, 3, or 4. Each additional degree adds angular components to the per-atom
-  state. Its absolute cost is fixed by the degree, so its *relative* cost is
-  largest at narrow widths.
-- **Radial resolution** —
-  {ref}`radial_modes <model[standard]/descriptor[dpa4c]/radial_modes>`. Zero
-  leaves every ordered atom-type pair with a rescaled copy of one shared radial
-  function; larger values let each pair select its own radial shape from several
-  shared profiles. It spends per-neighbor work without enlarging the per-atom
-  state, which makes it the lever to reach for when memory rather than
-  throughput is the binding constraint.
-- **Radial basis** —
-  {ref}`basis_type <model[standard]/descriptor[dpa4c]/basis_type>` and
-  {ref}`n_radial <model[standard]/descriptor[dpa4c]/n_radial>` select the
-  analytic basis that feeds the radial network; the `bessel/fix` and
-  `gaussian/fix` forms keep the frequencies or centres at their initial
-  values instead of training them.
-
-The fitting network is sized against the descriptor because the invariant
-output grows with `channels`. Unlike `radial_modes`, fitting width is not a free
-trade against memory: widening or deepening the network costs throughput and
-memory together. Widen it only when validation error is limited by fitting
-capacity rather than by the descriptor.
-
-> [!IMPORTANT]
-> Default CUDA builds compile compressed kernels for the union of all official
-> DPA4C presets (`v20260901`, `v20260911`, and `v20261111`). To
-> deploy compressed custom non-preset shapes (`channels` in `{8, 16, 32, 64, 128}`,
-> `lmax` in `{2, 3, 4}`, `radial_modes` in `{0, 2, 4, 8}`) on CUDA, build with
-> `CMAKE_ARGS="-DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON"`. Other non-negative integer
-> values of `radial_modes` can train and evaluate uncompressed. Choose these
-> values with deployment in mind.
-
-### Presets
-
-DPA4C preset names use `dpa4c-<size>-<version>`. The single-block sizes are
-listed in ascending computational cost, followed by the two-block sizes; `neo`
-is the general-purpose starting point:
-
-| Version     | Available sizes                                                                    |
-| ----------- | ---------------------------------------------------------------------------------- |
-| `v20261111` | `nano`, `mini`, `neo`, `air`, `plus`, `mini-duo`, `neo-duo`, `air-duo`, `plus-duo` |
-| `v20260911` | `nano`, `mini`, `neo`, `air`, `plus`, `mini-duo`, `neo-duo`, `air-duo`, `plus-duo` |
-| `v20260901` | `nano`, `mini`, `neo`, `air`, `plus`                                               |
-
-A `duo` size is the size of the same name with two message-passing blocks, for
-example `dpa4c-air-duo-v20260911`. It is more accurate than the single-block
-size one or two steps up. Uncompressed, it costs about twice as much per step
-as its single-block size; compressed, roughly five to ten times as much on
-large systems, because compression speeds up the second block far less than
-the first. There is no `nano-duo`, because the single-block `mini` is more
-accurate at the same cost.
-
-`v20261111` adds a measured neighborhood floor and the reference of every atom
-to the isolated atom of its type, which takes effect on a model whose input
-gives the isolated-atom energies (`preset_out_bias`), for example
-`dpa4c-neo-v20261111`.
-
-Setting `model.preset` supplies `type_map` (all 118 elements), `descriptor`
-and `fitting_net`. Run-specific settings are written alongside the preset:
-
-```json
-{
-  "model": {
-    "preset": "dpa4c-neo-v20260911",
-    "type_map": [
-      "O",
-      "H"
-    ],
-    "descriptor": {
-      "seed": 42
-    },
-    "fitting_net": {
-      "seed": 42
-    }
-  }
-}
-```
-
-An explicit `type_map` replaces the full list. Within `descriptor` or
-`fitting_net`, settings override individual keys. Changing the component's
-`type` replaces its entire configuration. See the
-[DPA4 preset rules](dpa4.md#presets) for aliases, lists and multi-task use.
-
-## Training
-
-The recommended objective is the standard conservative energy loss:
-
-```json
-{
-  "loss": {
-    "type": "ener"
-  }
-}
-```
-
-See [training energy models](train-energy.md) for the general workflow.
-
-### Mixed precision
-
-Set {ref}`use_amp <model[standard]/descriptor[dpa4c]/use_amp>` to `true` for
-bfloat16 edge computations on CUDA devices with native BF16 support.
-Per-atom results retain the descriptor precision. Native-spin DPA4C uses
-full precision for training.
-
-See [mixed precision](../train/training-advanced.md#mixed-precision) for
-training overrides. Inference uses a separate [`DP_AMP_INFER` setting](#inference-settings).
+DPA4C takes every eligible neighbor within the cutoff. It has no `sel` setting. Use the default neighborhood when [freezing](../freeze/freeze.md). Bounded export with `--lower-kind nlist` is unsupported.
 
 ## Zone bridging
 
-DPA4C can add an analytical short-range repulsion to the learned energy, so that
-close approaches in high-temperature, high-pressure or collision simulations meet
-a physical repulsive wall instead of an extrapolated network output:
+For collisions or strongly compressed structures, use the {download}`water input with ZBL repulsion <../../examples/training/bridging/input.json>`. The analytical potential uses the physical separation, and a smooth transformation limits short separations in the learned descriptor. Both the ZBL and NLH options follow the [zone bridging rules](dpa4.md#zone-bridging). Test the repulsive wall with short-distance configurations. A model trained without bridging needs [fine-tuning](../train/finetuning.md) when you add the analytical energy.
 
-```math
-E_i = E_i^{\mathrm{DPA4C}} + E_i^{\mathrm{pair}}.
-```
-
-The pair term follows the descriptor precision: FP64 for a double-precision
-descriptor, FP32 otherwise.
-
-A model with several message-passing blocks needs it most: in contacts closer
-than about 0.45 of the covalent bond length, which no training set samples, it
-extrapolates worse than a single block.
-
-Two potentials are available. `bridging_method: "zbl"` uses the
-Ziegler–Biersack–Littmark universal screened nuclear potential, with a single
-screening curve scaled by atomic number. `bridging_method: "nlh"` uses a
-Nordlund–Lehtola–Hobler screening curve fitted to repulsive energies for each
-element pair. Use it for close collisions where pair-specific repulsion
-matters. Bridging is disabled unless you select a potential.
-
-> [!NOTE]
-> The `nlh` coefficients shipped with DeePMD-kit are this project's own refit
-> for cubic-Taylor truncated zone bridging and are **not** the coefficients
-> published by Nordlund, Lehtola and Hobler. They are fitted independently to
-> the same open reference data — K. Nordlund, G. Hobler and S. Lehtola, Zenodo
-> [10.5281/zenodo.14172633](https://doi.org/10.5281/zenodo.14172633) v1.0
-> (2024), CC BY 4.0 — under physical conditions that guarantee complete
-> monotonicity and smooth $C^3$ truncation, and are therefore modified material.
-> The functional form is that of
-> [Phys. Rev. A **111**, 032818 (2025)](https://doi.org/10.1103/PhysRevA.111.032818).
-> Pairs containing an element heavier than uranium, which the reference data
-> does not cover, use normalized ZBL coefficients.
-
-The analytical potential ends at `bridging_truncation` times the pair's
-covalent bond length (default 1.1). Subtracting its cubic Taylor polynomial
-there makes the energy and its first three derivatives vanish at that radius.
-The learned part reads the physical distance down to the pair's data edge,
-set by default from the third smallest distinct per-frame closest contact,
-capped at the covalent bond length. Below that edge the read distance changes
-smoothly and becomes constant at `bridging_clamp` times the edge (default
-0.75). The analytical potential always reads the physical separation.
-
-Enable bridging on the model:
-
-```json
-{
-  "model": {
-    "type_map": [
-      "O",
-      "H"
-    ],
-    "descriptor": {
-      "type": "dpa4c",
-      "rcut": 6.0
-    },
-    "bridging_method": "zbl"
-  }
-}
-```
-
-Choose `zbl` for the Ziegler–Biersack–Littmark universal potential or `nlh` for
-the pair-specific Nordlund–Lehtola–Hobler potential. `type_map` must contain
-chemical element names. See [zone bridging](dpa4.md#zone-bridging) for
-configuration options and the provenance of the refitted NLH table.
-
-Training keeps every frame. Bridging alone does not ensure accurate forces at
-short range without training data there. Include short-range configurations,
-such as dimer scans, to constrain the learned energy between the training
-bond lengths and the frozen close-contact region.
-
-The same model can be written explicitly as a `linear_ener` model over the
-DPA4C model and an `inner_potential` sub-model with `weights: "sum"`; the
-concise form above expands to it.
-
-Bridging changes nothing after training: a bridged model freezes, compresses
-and runs in LAMMPS, on one GPU or several, like the plain DPA4C model of the
-same depth. Native spin and the frame charge state combine with bridging; the
-analytical term depends on the separation alone and leaves the magnetic force
-to the learned model.
-
-A model trained without bridging fine-tunes into its bridged form, and the
-other way round. Add the bridging keys above to the input, keep the
-architecture, and start from the earlier checkpoint:
-
-```bash
-dp train input-zbl.json --finetune model.ckpt.pt
-```
-
-The descriptor and fitting weights carry over. Fine-tune them because the
-contact clamp changes the short-range distances the descriptor reads and the
-analytical term changes the energy that the learned part must fit.
-
-## Model compression
-
-Compression tabulates the radial functions for inference. Freeze and
-compress a checkpoint in one operation.
-
-```bash
-dp train input.json
-dp freeze -c model.ckpt.pt -o compressed_model --compress
-```
-
-This writes `compressed_model.pt2` with the default compression settings. Set
-the [inference settings](#inference-settings) before running it.
-
-A branch of a multi-task model is frozen by naming it with `--task` (aliases: `--head`, `--model-branch`):
-
-```bash
-dp freeze -c model.ckpt.pt -o compressed_branch --task CHOSEN_BRANCH --compress
-```
-
-A branch whose fitting network is shared with the other branches compresses
-like a single-task model, unless the widths of the descriptor and the case
-embedding add up to the width of the first fitting layer or to half of it.
-Such a branch is exported in a slower form, and the export reports it with a
-warning.
-
-For CUDA deployment, compress on the intended GPU model so the exporter can
-tune the archive for that hardware. Compare energies, forces and virials
-against the original checkpoint on representative frames.
-
-To compress an existing frozen archive or choose the spline spacing, use the
-compression command:
-
-```bash
-dp compress -i frozen_model.pt2 -o compressed_model.pt2 --step 0.01
-```
-
-`-s, --step` sets the uniform spline spacing in Å; a smaller value means a
-finer table and a larger archive. DPA4C ignores `--extrapolate`, `--frequency`
-and `--training-script`.
-
-For ASE, `DP(model="model.pt", freeze=True)` automatically compresses supported
-DPA4C checkpoints and exports a single-process `.pt2`. If compression is not
-supported, ASE warns and retains the ordinary freeze path. See the
-[ASE interface](../third-party/ase.md).
-
-Compression requires:
-
-- `precision: "float32"`;
-- a supported [descriptor shape](#options-that-matter);
-- `default_chg_spin` if `add_chg_spin_ebd` is enabled;
-- an empty
-  {ref}`exclude_types <model[standard]/descriptor[dpa4c]/exclude_types>`.
-
-`dp compress` and `freeze --compress` report an explicit error when
-any of these is not met. A model with excluded type pairs still trains and
-runs; deploy it as an uncompressed archive.
-
-A model with several message-passing blocks compresses on the same terms and
-runs compressed on one GPU or several, also with zone bridging, native spin or
-a [latent-charge long-range module](long-range.md). For a GPU, its compressed
-export additionally requires:
-
-- a `float32` energy fitting network with `tanh` or `silu` hidden layers of
-  widths divisible by four, no residual connections that double the input
-  width (including in the first hidden layer), no `resnet_dt`, and no frame
-  or atomic parameters;
-- no `pair_exclude_types` or `atom_exclude_types`;
-- for a branch of a multi-task model, widths with which the branch compresses
-  like a single-task model, as described above;
-- a long-range module, if any, that meets the conditions given in
-  [Long-range latent charges](long-range.md#training-and-inference), such as a
-  single charge channel.
-
-The compressed GPU export of any such model that violates these conditions
-reports an error. For a multi-block model on a CPU, freeze without
-compression if the descriptor uses charge and spin multiplicity as inputs.
-Other multi-block models can use the general [CPU path](#cpu-hosts).
-
-## Running in LAMMPS
-
-DPA4C runs in LAMMPS from its `.pt2` archive through the `deepmd` pair style:
-
-```lammps
-pair_style deepmd compressed_model.pt2
-pair_coeff * * O H
-```
-
-Use `atom_modify map yes` for `deepmd/kk` or for a model with several
-message-passing blocks on a single MPI rank.
-
-### Choosing a pair style
-
-For GPU inference, export a compressed archive on CUDA and run the `/kk` pair
-styles with the KOKKOS CUDA backend. Export selects CUDA acceleration
-automatically. See [Inference settings](#inference-settings) for precision
-options. The host pair styles copy data through host memory at every step.
-For a host without a GPU, see [CPU hosts](#cpu-hosts).
-
-| Pair style    | LAMMPS build                            | Archive                    | Use                                               |
-| ------------- | --------------------------------------- | -------------------------- | ------------------------------------------------- |
-| `deepmd`      | any                                     | uncompressed or compressed | CPU hosts, and GPUs without KOKKOS                |
-| `deepmd/kk`   | KOKKOS on a GPU                         | uncompressed or compressed | GPUs                                              |
-| `dpa4spin`    | any, with `atom_style spin`             | uncompressed or compressed | spin models on CPU hosts, and GPUs without KOKKOS |
-| `dpa4spin/kk` | KOKKOS on a GPU, with `atom_style spin` | compressed                 | spin models on GPUs                               |
-
-Run under Kokkos with one GPU:
-
-```bash
-lmp -k on g 1 -sf kk -in in.lammps
-```
-
-Steps that compute the per-atom virial, which `compute centroid/stress/atom`
-requests, are slower than the steps around them, so request it at a coarse
-interval. The Kokkos pair styles provide the nine-component per-atom virial
-only.
-
-### CPU hosts
-
-For CPU inference, freeze and compress on a CPU. On a host with GPUs, set
-`DEVICE=cpu` during export. Start with one thread per physical core
-allocated to each MPI rank. This example assumes eight cores per rank.
-
-```bash
-export OMP_NUM_THREADS=8
-export DP_INTRA_OP_PARALLELISM_THREADS=$OMP_NUM_THREADS
-export DP_INTER_OP_PARALLELISM_THREADS=1
-lmp -in in.lammps
-```
-
-The optimized CPU path supports compressed single-block models without
-native spin. Multi-block and native-spin models use the general CPU path.
-Use `deepmd` for models without
-native spin, or `dpa4spin` with `atom_style spin` for native-spin models.
-The `/kk` pair styles require CUDA.
-
-Keep the process affinity mask wide enough for the selected thread count.
-A LAMMPS process launched from a threaded Python driver may inherit a mask
-restricted to one core. Check the launcher binding if CPU utilization is low.
-
-On systems using glibc, the operator library retains heap blocks for reuse
-between steps. If resident memory is limited, set `DP_CPU_MALLOC_RETAIN=0`
-before starting the application to use the system allocator defaults.
-
-### Multiple GPUs
-
-Run one MPI rank per GPU and make every GPU visible:
-
-```bash
-CUDA_VISIBLE_DEVICES=0,1,2,3 mpirun -np 4 lmp -k on g 4 -sf kk -in in.lammps
-```
-
-Use an MPI library that can access GPU memory (CUDA-aware MPI), and launch it
-with the options given in
-[Install LAMMPS](../install/install-lammps.md#mpi-for-runs-on-several-gpus).
-With an MPI library without that support, LAMMPS prints a warning and the run
-proceeds, but noticeably more slowly. A model with several message-passing
-blocks exchanges data between the GPUs at every step and depends most on these
-options; it needs no other settings of its own.
-
-Use a non-zero neighbor skin, for example `neighbor 2.0 bin`, to keep the GPU
-memory of every step stable; a zero skin rebuilds the neighbor list every step.
-
-For a model with several message-passing blocks, keep the default CUDA memory
-allocator: under `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, Open MPI
-over UCX aborts the run at its first step.
-
-## Inference settings
-
-Environment variables control inference:
-
-| Environment variable   | Default | Effect                                                                                                                                |
-| ---------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `DP_CUDA_INFER`        | `0`     | Select CUDA acceleration. Level `1` enables individual operators and level `2` enables fused energy, force and virial evaluation.     |
-| `DP_AMP_INFER`         | off     | bfloat16 automatic mixed precision over the per-neighbor computations during inference. Independent of the training option `use_amp`. |
-| `DP_TF32_INFER`        | `0`     | float32 matrix-multiplication precision: `0` highest, `1` high, `2` medium.                                                           |
-| `DP_CPU_MALLOC_RETAIN` | `1`     | Whether the CPU path keeps the memory it reuses from step to step. See [CPU hosts](#cpu-hosts).                                       |
-
-For eager inference on a GPU, set `DP_CUDA_INFER` to at least `1` to
-accelerate compressed models. CUDA export automatically selects level `2`,
-even with `DP_CUDA_INFER=0` or `1`. A CPU host needs no such setting.
-
-> [!IMPORTANT]
-> Set `DP_AMP_INFER` and `DP_TF32_INFER` before running `dp freeze`
-> or `dp compress`. For molecular dynamics, keep both at `0` when
-> force smoothness matters. The `.pt2` file retains the settings used during
-> export. `DP_CPU_MALLOC_RETAIN` is read when the model runs.
-
-### Multi-block graph inputs
-
-The compact CUDA path for `n_blocks > 1` requires a globally bidirectional
-neighbor graph: every edge has a reverse edge with the opposite displacement,
-including periodic images. Python graph preparation checks this condition;
-the single-domain C++ neighbor-list path checks it when the list is rebuilt.
-A domain-decomposed list may be asymmetric locally because the reverse edge
-belongs to another rank. Its producer must preserve the global condition.
-
-The zero-copy C GPU interface also relies on the producer to establish this
-condition when building or updating its buffers. It does not copy or sort
-those buffers on every evaluation. Concurrent distributed evaluations must
-use distinct MPI communicators, with the threading support required by MPI.
-Malformed device-resident halo indices or block cutoffs trigger asynchronous
-CUDA assertions; these are not recoverable C API errors and may invalidate
-the CUDA context. Validate distributed inputs before entering collective work.
+Bridging works with native spin or with a [long-range energy](long-range.md). Native spin and a long-range energy cannot be used together.
 
 ## Native spin
 
-DPA4C accepts a per-atom magnetic moment as an equivariant descriptor input.
-The moment is not represented by a virtual atom: the atom count of the model
-equals the number of physical atoms, and the magnetic force is the negative
-spin gradient of the same energy that yields the conservative force,
+The {download}`magnetic example <../../examples/properties/spin/native.json>` uses a moment for each magnetic atom and the [spin energy loss](train-energy-spin.md). Set `model.spin.use_spin` in `type_map` order, or name the magnetic elements. Supply all moment vectors at inference, including explicit zero vectors for demagnetized configurations. Nonmagnetic types do not contribute magnetic moments. DPA4C uses the real atom count and does not support virtual spin atoms.
 
-```math
-\mathbf{F}_i = -\frac{\partial E}{\partial \mathbf{r}_i},
-\qquad
-\mathbf{F}^{m}_i = -\frac{\partial E}{\partial \mathbf{s}_i} .
-```
+Choose the [spin scheme](train-energy-spin.md#choose-the-spin-representation) from the reference calculation. In `native:nonsoc`, energy is invariant to an independent rotation of all spins. In `native:soc`, bond-projected moments also describe anisotropic interactions. Products of projections on two different bonds can contribute a geometry-dependent Dzyaloshinskii–Moriya term. Its coefficient is constrained by the shared projections, so the model cannot independently set an arbitrary antisymmetric exchange tensor.
 
-### What the descriptor represents
+In both schemes, reversing all moments preserves the energy and reverses the magnetic forces. Check these symmetries with a pair of zero-field configurations related by moment reversal. A [frame charge and multiplicity](train-energy-spin.md#frame-charge-and-spin-multiplicity) conditions the entire structure and cannot replace the moment vectors.
 
-The magnetic moment is an axial vector: it is even under spatial inversion and
-odd under time reversal, whereas a displacement is odd under inversion and even
-under time reversal. The descriptor is invariant under rotations and
-reflections acting jointly on positions and moments, and under time reversal:
-reversing every moment leaves the energy unchanged and reverses the magnetic
-force.
+## Model compression
 
-With `native:soc`, it represents two-body Heisenberg exchange, biquadratic exchange and
-single-ion anisotropy exactly, together with symmetric anisotropic exchange and
-longitudinal terms in the magnitude of the moments. The
-Dzyaloshinskii-Moriya interaction is not representable at any order.
-
-The spin part of the descriptor has no options of its own; its width follows
-{ref}`channels <model[standard]/descriptor[dpa4c]/channels>`.
-
-### Enabling native spin
-
-Choose `model.spin.scheme` based on whether spin–orbit coupling (SOC) was
-enabled in the DFT calculations that generated your training labels:
-
-| DFT calculations | Recommended `model.spin.scheme` | Equivalent spellings     |
-| ---------------- | ------------------------------- | ------------------------ |
-| SOC enabled      | `native:soc`                    | `native`, `native:orbit` |
-| SOC not enabled  | `native:nonsoc`                 | `native:exchange`        |
-
-With `native:soc`, the energy can depend on the directions of the magnetic
-moments relative to the lattice. With `native:nonsoc`, rotating all moments
-together while holding the lattice fixed leaves the energy unchanged.
-
-The spellings in each row are interchangeable; none is deprecated. `native`
-remains shorthand for `native:soc`.
-
-Both modes describe energies without an external magnetic field, and reversing
-all moments leaves the energy unchanged. DPA4C does not support the `deepspin`
-virtual-atom scheme.
-
-The `use_spin` list marks the magnetic types, either as booleans over the type
-map or by element name. For example, with SOC-enabled training data:
-
-```json
-{
-  "model": {
-    "type_map": [
-      "Ni",
-      "O"
-    ],
-    "spin": {
-      "scheme": "native:soc",
-      "use_spin": [
-        true,
-        false
-      ]
-    },
-    "descriptor": {
-      "type": "dpa4c",
-      "rcut": 6.0,
-      "channels": 32,
-      "lmax": 2,
-      "precision": "float32"
-    }
-  }
-}
-```
-
-Training uses the `ener_spin` loss, whose
-`start_pref_fm` and `limit_pref_fm` weight the magnetic force. A complete
-example is provided in `examples/spin/dpa4c/input.json`.
-
-A non-magnetic type contributes nothing to the spin part of the descriptor,
-and the moments of each magnetic type are normalized by a reference magnitude
-measured from the training data. A model with a magnetic type requires the
-moments as input: evaluating it without them is an error, not an evaluation at
-zero moments.
-
-### Running a spin model in LAMMPS
-
-Freeze and compress exactly as for any other DPA4C model, then select a spin
-pair style from the table under [Choosing a pair style](#choosing-a-pair-style).
-Both spin styles require `atom_style spin` and, on a single MPI rank, an atom
-map; the
-[LAMMPS command reference](../third-party/lammps-command.md#pair_style-dpa4spin)
-describes their keywords. A minimal input reads:
-
-```lammps
-atom_style        spin
-atom_modify       map yes
-pair_style        dpa4spin compressed_model.pt2
-pair_coeff        * * Ni O
-```
-
-The host pair style `dpa4spin` supports MPI domain decomposition. The GPU pair
-style `dpa4spin/kk` requires LAMMPS 4 Jul 2026 or newer for correct spin-field
-communication and host/device synchronization. Build the DeePMD-kit plugin
-against the same LAMMPS and Kokkos build used to run it; see the
-[Kokkos build instructions](../install/install-lammps.md#install-lammps-plugin-mode).
-
-Both pair styles require `units metal`. The pair styles store the magnetic force in the convention of the LAMMPS SPIN
-package: the negative energy gradient `-dE/dS` with respect to the moment, all
-three components of it, scaled by the moment magnitude over `hbar`.
-`min_style spin` reads this force and relaxes the moment directions. The TSPIN
-fixes of the SPIN package, `fix nve/tspin` and its thermostats, which LAMMPS
-provides in its releases after 30 Sep 2026, integrate the direction and the
-magnitude of every moment from it:
-
-```lammps
-fix               integrate all nve/tspin spinmass 0.0075
-```
-
-The `fix nve/spin` of the SPIN package does not use this force: the fix
-evaluates the magnetic force itself, through the pair styles whose names begin
-with `spin`, and `dpa4spin` and `dpa4spin/kk` are not among them. With no such
-pair style, the fix runs silently on a single MPI rank and stops with a
-sectoring error on several.
-
-A worked example, a rocksalt NiO cell in its type-II antiferromagnetic order,
-is provided in `examples/spin/dpa4c/lmp/`.
-
-## Embedding extraction
-
-A DPA4C model without native spin exports learned representations
-with `dp embed`. A single forward pass (no force or virial) produces the per-atom
-`descriptor`, the per-atom `atomic_feature` (the input to the output
-projection), and the per-frame `structural_feature` (the sum of
-`atomic_feature` over real atoms not excluded by `atom_exclude_types`):
+In the directory of the preset water run, tabulate the radial functions and evaluate the resulting archive.
 
 ```bash
-dp embed -m model.ckpt.pt -s /path/to/system -o embedding.hdf5
+dp freeze -c model.ckpt-2.pt -o compressed.pt2 --compress
+dp test -m compressed.pt2 -s datasets/water/tiny -n 1
 ```
 
-Atoms excluded by `atom_exclude_types` retain their per-atom `descriptor` and
-`atomic_feature`; only the structural sum leaves them out.
+Export on the intended device type. For a multi-task checkpoint, select a single task with `--task`. To tune the radial spline spacing in Å for an existing uncompressed archive, use [`dp compress`](../freeze/compress.md) with `--step`. Smaller spacing makes the table finer and the archive larger.
 
-The command reads the training checkpoint (`.pt`) or the frozen model (`.pt2`),
-compressed or not, and a ZBL-bridged model reports the embeddings of its learned
-model. Unlike a LAMMPS run, `dp embed` reads the
-[inference settings](#inference-settings) when it runs rather than at export: on
-a GPU, a compressed model computes its descriptor fast only when
-`DP_CUDA_INFER` is at least `1` for the command. See
-[model embeddings](../inference/embedding.md) for the output format and the
-Python interface.
+Compare predictions from the checkpoint and archive on identical frames. Similar aggregate errors alone can hide differences in individual force components. Include virials when validating a model for variable-cell simulations. Keep the checkpoint for [feature extraction](../inference/embedding.md) and retraining.
 
-## Data format
+### Check whether the model can be compressed
 
-DPA4C supports both the [standard DeePMD-kit data format](../data/system.md)
-and the [mixed-type data format](../data/system.md#mixed-type). Keep the
-`type_map` order consistent across the dataset, the input file, and any
-downstream `pair_coeff` mapping.
+- Use a `float32` descriptor with the standard degree profile. Supported `channels` values are 8, 16, 32, 64 and 128, `lmax` is 2, 3 or 4, and `radial_modes` is 0, 2, 4 or 8. Keep `descriptor.exclude_types` empty.
+- If `add_chg_spin_ebd` is enabled, provide `default_chg_spin` for the initial state of the tables. Group frames by state when using compressed tables. For a multi-block model with frame charge and multiplicity on CPU, freeze without compression.
+- Default CUDA builds cover the official preset shapes. For other supported combinations, build with `-DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON`.
+- For multi-block CUDA compression, use a shared `float32` energy network with `tanh` or `silu`, hidden widths divisible by four, `resnet_dt` false and no width-doubling residuals. Exclude neither atom nor pair types. The exported network must have no frame or atomic parameters and no remaining case embedding. Any long-range term must meet the [CUDA deployment conditions](long-range.md#cuda-deployment).
 
-## Limitations
+For unsupported combinations, export the uncompressed model. Preserve the exclusions and conditioning required by the training data.
 
-- Freezing defaults to `.pt2` on CPU and CUDA. Keep `--lower-kind auto`.
-  DPA4C requires the full neighbor graph and rejects
-  `--lower-kind nlist`.
-- [Model compression](#model-compression) requires `float32` and a supported
-  descriptor shape.
-- The fastest GPU runs require a LAMMPS build with the KOKKOS package on its
-  GPU backend.
-- The short-range descriptor covers `rcut` for one block. Each further block
-  extends its range by its own cutoff.
-- Enable [zone bridging](#zone-bridging) wherever close contacts can occur.
-- Native spin requires the `native` scheme; the virtual-atom `deepspin` scheme
-  is not supported. The Dzyaloshinskii-Moriya interaction is not representable,
-  as explained under [Native spin](#native-spin).
+## Run a simulation
 
-## Architecture details
+Use the [LAMMPS interface](../third-party/lammps-command.md) with the `.pt2` compiled for the target device. Map LAMMPS types to elements by name. Use `deepmd` for ordinary energy models and `dpa4spin` with `units metal` and `atom_style spin` for native spin. The `/kk` variants require Kokkos with CUDA, and `dpa4spin/kk` requires a compressed DPA4C archive.
 
-Background on how the descriptor works, linking each part to the options that
-control it. Skip it unless you are tuning those options.
-
-For every neighbor pair within `rcut`, the interatomic distance is expanded on
-an analytic radial basis (`basis_type`, with `n_radial` functions) and passed
-through a radial network that produces one amplitude per channel. The ordered
-pair of atom types modulates that amplitude with a learned scale and shift, so
-the radial shape depends on which species face each other without instantiating
-a separate network per pair. With `radial_modes` greater than zero, each ordered
-pair additionally mixes several shared radial profiles with its own
-coefficients, which lets pairs differ in shape rather than only in scale.
-
-Each amplitude is multiplied by a smooth cutoff envelope whose value and first
-derivatives vanish at `rcut`, and by the real spherical harmonics of the
-neighbor direction up to degree `lmax`.
-
-The per-atom state is the sum of these neighbor contributions, held separately
-for each angular degree. Degree zero carries `channels` scalar values; higher
-degrees carry progressively fewer channels, each with `2l + 1` angular
-components. This tapering keeps the state small, which is what bounds both the
-per-step cost and the memory per atom.
-
-The read-out contracts the moments into rotationally invariant scalars — norms
-and cross-channel products within each degree, together with couplings across
-degrees — and appends two measures of neighborhood density. Only these scalars
-reach the fitting network:
-
-```math
-\mathcal{D}_i = \mathrm{Invariants}\left(\{\mathbf{M}_i^{(l)}\}_{l=0}^{l_{\max}}\right).
-```
-
-Because the contraction is exactly rotationally invariant, the descriptor and
-hence the energy are invariant under global rotation, and the forces obtained by
-differentiation are equivariant.
-
-A further block starts from the invariants and moments that every atom holds
-after the previous block. Each neighbor turns them into a few saturated
-features: equivariant keys, which describe how its own environment is oriented,
-and an invariant state. For every neighbor pair an attention logit combines the
-state of the neighbor, the orientation of its keys relative to the bond, and
-the amplitude of the pair in one small hidden layer, so the effect of a
-neighbor depends on its chemical environment and on the distance together. The
-logit rescales the amplitude of the pair by a factor between zero and two, and
-a softmax over the neighbors adds their keys to the moments of the atom. The
-block then sums the neighbor contributions again and reads out the invariants
-as before. Every map that produces the output of a block starts at zero, so a
-model with several blocks starts out as its single-block counterpart, and every
-block vanishes smoothly at its own cutoff.
+Keep communication enabled when freezing for multiple MPI ranks. Multi-block CUDA inference requires a globally bidirectional neighbor list. Every directed bond must have a reverse bond with the opposite displacement, including across periodic boundaries. For distributed neighbor lists, the reverse bond can be on a different rank.

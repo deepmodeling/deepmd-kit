@@ -1,11 +1,20 @@
-Data
-====
+Prepare training data
+=====================
 
-DeePMD-kit groups atomic configurations (frames) into systems. A frame contains coordinates, atom types, cell vectors for periodic systems and labels for the selected tasks. Use the standard format for a fixed composition or the mixed type format for varying compositions.
+A frame is one atomic configuration. A system groups frames that share
+a data layout and boundary conditions. Choose the labels for the quantities
+you want to fit, then keep separate systems for training and validation.
+
+Start with :doc:`a VASP calculation <dpdata>` to convert a labeled frame
+and verify it. If you already have arrays, check their
+:doc:`units, atom order and shapes <system>` and choose a
+:doc:`storage format <data-conv>`.
+Once the data pass these checks, :doc:`choose a model </model/index>` and
+:doc:`train it </train/training>`.
 
 .. toctree::
    :maxdepth: 1
 
+   dpdata
    system
    data-conv
-   dpdata

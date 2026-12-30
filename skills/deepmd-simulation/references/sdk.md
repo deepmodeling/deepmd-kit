@@ -1,0 +1,112 @@
+# Call a deployed model from C or C++
+
+Use `dp skills read deepmd-install references/native.md` to set
+`deepmd_root` to the SDK prefix and prepare the matching runtime.
+Use `dp skills read deepmd-freeze` to export for the execution device.
+Start in `water/` with the CPU `model.pt2` from
+`dp skills read deepmd-simulation`. The example sources, shared
+`water.h` and `CMakeLists.txt` are under `deployment/native/`.
+
+## Build the packaged clients
+
+Use CMake 3.25.2 or newer and C and C++ compilers. Run these commands
+with either a full SDK or a standalone C package.
+
+```sh
+cmake -S deployment/native -B native-build -DCMAKE_PREFIX_PATH="$deepmd_root"
+cmake --build native-build
+./native-build/infer_water_c model.pt2
+./native-build/infer_water_hpp model.pt2
+./native-build/infer_water_nlist model.pt2
+```
+
+A full SDK also provides the native C++ target.
+
+```sh
+./native-build/infer_water_cc model.pt2
+```
+
+Compare the total energy, all three force vectors and the three virial
+rows. For this CPU example expect about −465.664 eV and a first force
+near `[0.07158, 0.19909, 0]` eV/Å. The programs use one H–O–H molecule
+in a periodic 10 Å cube. With model order O, H, the molecule's type
+indices are `[1, 0, 1]`. Use this Python calculation on the same
+molecule to check the clients, including Node.js.
+
+```python
+import numpy as np
+from deepmd.infer import DeepPot
+
+xyz = np.array([[5.9572, 5, 5], [5, 5, 5], [4.76, 5.927, 5]])
+with DeepPot("model.pt2") as model:
+    print(model.get_type_map())
+    e, f, w = model.eval(xyz[None], (10 * np.eye(3))[None], [1, 0, 1])
+print(e.item(), f[0], w.reshape(3, 3))
+```
+
+If configuration fails, check the installed CMake package and start
+with a fresh build directory after switching SDKs. If the program links
+but cannot load a model, check `libdeepmd_runtime`, `libdeepmd_op_pt` and
+their dependencies as described in the installation guide. The load
+message identifies the CPU or the process-local GPU index. A GPU export
+requires a compatible device. Select a visible device with the constructor's
+GPU rank or expose one GPU per process before launch. The default rank
+is zero.
+
+## Choose an interface
+
+Use `find_package(DeePMD REQUIRED)` and link the target for your interface.
+The examples pass flat arrays in row-major order. Reuse a loaded model
+for repeated calls.
+
+| Example               | Header              | Interface              | CMake target        |
+| --------------------- | ------------------- | ---------------------- | ------------------- |
+| `infer_water.c`       | `deepmd/c_api.h`    | `DP_DeepPotCompute2`   | `DeePMD::deepmd_c`  |
+| `infer_water_hpp.cpp` | `deepmd/deepmd.hpp` | `deepmd::hpp::DeepPot` | `DeePMD::deepmd_c`  |
+| `infer_water.cpp`     | `deepmd/DeepPot.h`  | `deepmd::DeepPot`      | `DeePMD::deepmd_cc` |
+
+For `B` frames of `N` atoms with the same type sequence, pass `3BN`
+Cartesian coordinates in Å, `N` integer types and `9B` cell components in
+Å with lattice vectors as rows. For open systems pass a null cell in C
+or an empty vector in C++. Force components follow input atom order
+with `x y z` for each atom. Virials use `xx xy xz yx yy yz zx zy zz`.
+
+The C++ clients resize output vectors. In C, allocate space for `B`
+energies in eV, `3BN` force components in eV/Å and `9B` virial components
+in eV. Optional atomic energy and atomic virial buffers take `BN` and
+`9BN` values. Pass `NULL` for each unwanted atomic field. Request atomic
+virials only if the export includes them. After loading and computing,
+inspect `DP_DeepPotCheckOK` before using results. Free each returned
+string with `DP_DeleteChar`, including an empty success message, and
+release the model with `DP_DeleteDeepPot`.
+
+Read `DP_DeepPotGetTypeMap` before assigning indices and release the
+returned string with `DP_DeleteChar`. For extra inputs,
+query `DP_DeepPotGetDimFParam` and `DP_DeepPotGetDimAParam`
+and pass a vector of the corresponding width per frame or per atom per
+frame. For charge-conditioned models, query `DP_DeepPotGetDimChgSpin`
+and set a shared charge and multiplicity with `DP_DeepPotSetChargeSpin`,
+or pass per-frame conditions to `DP_DeepPotCompute3`. Magnetic models
+use `DeepSpin` with one moment vector per atom, including zeros on
+nonmagnetic atoms. See `dp skills read deepmd-interactions`.
+
+## Supply neighbors or device buffers
+
+`infer_water_nlist.cpp` provides two neighbors per center. With this
+geometry and a 6 Å cutoff no periodic image is in range. In the
+`compute` call the zero before the neighbor list is the ghost count.
+The final zero, `ago`, signals a rebuilt list.
+
+For an external list, evaluate one frame per call. Keep the center indices,
+counts and neighbor rows alive. Include every candidate within the cutoff,
+even if a model applies a smaller quota. Append any required image atoms
+as ghosts, supply their owner mapping and return ghost force contributions
+to their owners. Use `ago=0` whenever membership or indexing changes.
+To batch frames, let the model build the lists internally. For distributed
+dynamics, see `dp skills read lammps-deepmd`.
+
+For the device interfaces `DP_DPA4ComputeCanonicalGraphGPU2` and
+`DP_DPA4SpinComputeCanonicalGraphGPU2`, passing a null stream waits for
+the current stream before return. With an external stream, keep the
+model and borrowed buffers alive until the submitted work finishes.
+Calls on one model execute in call order across streams.

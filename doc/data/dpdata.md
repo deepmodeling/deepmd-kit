@@ -1,30 +1,60 @@
-# Prepare data with dpdata
+# Convert a labeled calculation with dpdata
 
-One can use a convenient tool [`dpdata`](https://github.com/deepmodeling/dpdata) to convert data directly from the output of first principle packages to the DeePMD-kit format.
+Use [dpdata](https://github.com/deepmodeling/dpdata) to read a reference
+calculation. A `LabeledSystem` retains labels such as energy and forces
+along with the geometry. Select the reader for the code that produced
+your data.
 
-To install one can execute
+## Inspect one VASP frame
 
-```bash
-pip install dpdata
+Install dpdata in the environment where you run DeePMD-kit. From the root
+of a fresh source checkout, convert `examples/datasets/vasp/OUTCAR`.
+
+```sh
+python -m pip install dpdata
+cd examples
+python training/conversion/convert.py
 ```
 
-An example of converting data [VASP](https://www.vasp.at/) data in `OUTCAR` format to DeePMD-kit data can be found at
+The script writes the same frame to a NumPy directory and an HDF5 group.
+It reads back both systems and checks their element tables, atom order,
+geometry and labels against the VASP calculation. Each output should report
+one frame with six atoms. Choose a fresh destination for another conversion.
 
-```
-$deepmd_source_dir/examples/data_conv
-```
-
-Switch to that directory, then one can convert data by using the following python script
-
-```python
-import dpdata
-
-dsys = dpdata.LabeledSystem("OUTCAR")
-dsys.to("deepmd/npy", "deepmd_data", set_size=dsys.get_nframes())
+```{literalinclude} ../../examples/training/conversion/convert.py
+---
+language: python
+start-at: from pathlib
+---
 ```
 
-`get_nframes()` method gets the number of frames in the `OUTCAR`, and the argument `set_size` enforces that the set size is equal to the number of frames in the system, viz. only one `set` is created in the `system`.
+From the same directory, check that DeePMD-kit sees the same neighbors
+within 3 Å in both systems. Quote the HDF5 path to keep the group name
+with the file.
 
-The data in DeePMD-kit format is stored in the folder `deepmd_data`.
+```sh
+dp neighbor-stat -s converted/water -r 3 -t O H
+dp neighbor-stat -s 'converted/water.hdf5#/H2O' -r 3 -t O H
+```
 
-A list of all [supported data format](https://github.com/deepmodeling/dpdata#load-data) and more nice features of `dpdata` can be found on the [official website](https://github.com/deepmodeling/dpdata).
+Expect a minimum distance of about 1.0065 Å and maximum neighbor counts
+of 1 O and 2 H. If the counts change order, compare `type_map.raw` with the
+order after `-t`. If the minimum distance is implausible, check coordinate
+units, duplicate atoms and the cell before training.
+
+## Split a trajectory
+
+Collect enough configurations to cover the conditions in which you will use
+the model. Reserve independent trajectories for validation. If only one
+trajectory is available, split it into contiguous blocks and leave a gap
+long enough to reduce correlation between the training and validation
+frames. Randomly assigning adjacent frames to different sets can make the
+error look too small.
+
+Convert each partition to its own [system](system.md). Set
+`training.training_data.systems` and `training.validation_data.systems`
+to the corresponding paths. The `set_size` argument of
+`system.to("deepmd/npy", path, set_size=2000)` limits the number of frames
+in each on-disk set. Splitting one system into sets alone does not create
+an independent validation sample. Check [storage and paths](data-conv.md)
+before [starting training](../train/training.md).

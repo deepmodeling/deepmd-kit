@@ -16,8 +16,8 @@ concurrency:
 jobs:
   analyze:
     name: Analyze
-    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-22.04' }}
-    timeout-minutes: ${{ (matrix.language == 'swift' && 120) || 360 }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
     permissions:
       actions: read
       contents: read
@@ -31,19 +31,24 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+      - id: versions
+        run: cat tools/build/versions.env >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: ${{ steps.versions.outputs.PYTHON_VERSION }}
           cache: "pip"
         if: matrix.language == 'c-cpp'
       - name: "Setup dependencies"
         if: matrix.language == 'c-cpp'
         run: |
+          . tools/build/versions.env
           wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.0-1_all.deb \
            && sudo dpkg -i cuda-keyring_1.0-1_all.deb \
            && sudo apt-get update \
-           && sudo apt-get -y install cuda-cudart-dev-12-2 cuda-nvcc-12-2
-          python -m pip install uv
+           && sudo apt-get -y install "cuda-cudart-dev-${CUDA_VERSION/./-}" "cuda-nvcc-${CUDA_VERSION/./-}"
+          echo "CUDA_HOME=/usr/local/cuda-$CUDA_VERSION" >> "$GITHUB_ENV"
+          echo "/usr/local/cuda-$CUDA_VERSION/bin" >> "$GITHUB_PATH"
+          python -m pip install "uv==$UV_VERSION"
           uv pip install --system --group pin_pytorch_cpu --torch-backend cpu
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -55,7 +60,7 @@ jobs:
           queries: security-extended,security-and-quality
       - name: "Run, Build Application using script"
         run: |
-          source/install/build_cc.sh
+          tools/build/build_cc.sh
         env:
           DP_VARIANT: cuda
         if: matrix.language == 'c-cpp'

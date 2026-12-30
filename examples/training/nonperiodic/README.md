@@ -1,0 +1,23 @@
+# Batch isolated molecules of different sizes
+
+Run from `examples/`. Each system in `datasets/combustion` contains an
+empty `nopbc` file beside `type.raw` and `type_map.raw`. This tells
+DeePMD-kit to compute distances without periodic images. The sets
+contain coordinates, energies and forces and need no cell.
+
+```sh
+dp train training/nonperiodic/input.json -o nonperiodic.out.json
+dp test -m nonperiodic/model.ckpt-2.pt -s datasets/combustion -n 1
+```
+
+[The DPA4C Nano input](input.json) uses `mixed:4` to draw four frames
+per batch. The three systems have equal sampling probabilities and
+contain 7, 8 and 10 atoms per frame. A batch can include more than one
+atom count. Check that the training summary lists all three systems with
+periodicity disabled. The test should report finite energy and force
+errors on the first frame of each system.
+
+The data are a small subset from J. Zeng, L. Cao, M. Xu et al.,
+[Complex reaction processes in combustion unraveled by neural network-based molecular dynamics simulation](https://doi.org/10.1038/s41467-020-19497-z),
+*Nature Communications* 11, 5713 (2020). Use the full dataset and
+independent validation for scientific work.

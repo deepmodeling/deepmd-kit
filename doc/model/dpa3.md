@@ -1,133 +1,69 @@
-# Descriptor DPA3
+# Train DPA3 with bond and angle features
 
-DPA3 is an advanced interatomic potential based on message passing.
-As a large atomic model (LAM), it is designed to integrate and jointly train on datasets from different domains,
-covering diverse chemical and materials systems.
-Its architecture provides high fitting accuracy and robust generalization both within and beyond the training domain.
-DPA3 also preserves energy conservation and the physical symmetries of the potential energy surface,
-making it a reliable model for a wide range of scientific applications.
+Choose DPA3 {cite:p}`Zhang_npjComputMater_2026_DPA3` to control which bonds contribute angular information as well as which atoms exchange messages. Use `model.descriptor.type` equal to `dpa3` with [standard or mixed-type data](../data/system.md).
 
-Reference: {ref}`DPA3 paper <cite-dpa3>` in the canonical citation guide.
+## Train a water model
 
-Training example: `examples/water/dpa3/input_torch.json`.
+Work in a fresh copy of the source tree's `examples/` directory. Copy the {download}`water training input <../../examples/training/hybrid/input.json>` to `dpa3.json` there. Replace the entire `model.descriptor` object with this definition.
 
-## Theory
-
-DPA3 is a graph neural network operating on the Line Graph Series (LiGS) constructed from atomic configurations.
-
-### Line Graph Series (LiGS)
-
-Given an initial graph $G^{(1)}$ representing the atomic system, where atoms are vertices and pairs of neighboring atoms within a cutoff radius $r_c$ are edges, the line graph transform $\mathcal{L}$ constructs a new graph $G^{(2)} = \mathcal{L}(G^{(1)})$ by:
-
-1. Converting each edge in $G^{(1)}$ to a vertex in $G^{(2)}$
-1. Creating edges in $G^{(2)}$ between vertices whose corresponding edges in $G^{(1)}$ share a common vertex
-
-Recursively applying this transform generates a series of graphs $\{G^{(1)}, G^{(2)}, \ldots, G^{(K)}\}$, where $G^{(k)} = \mathcal{L}(G^{(k-1)})$. This sequence is called the Line Graph Series (LiGS) of order $K$.
-
-Geometrically, vertices in $G^{(1)}$, $G^{(2)}$, $G^{(3)}$, and $G^{(4)}$ correspond to atoms, bonds (pairs of atoms), angles (three atoms with two bonds sharing a common atom), and dihedral angles (four atoms with two angles sharing a common bond), respectively.
-
-### Message Passing on LiGS
-
-DPA3 performs message passing across all graphs in the LiGS. At layer $l$, the vertex and edge features on graph $G^{(k)}$ are denoted as $\mathbf{v}_\alpha^{(k,l)} \in \mathbb{R}^{d_v^{(k)}}$ and $\mathbf{e}_{\alpha\beta}^{(k,l)} \in \mathbb{R}^{d_e^{(k)}}$, where $\alpha$ and $\alpha\beta$ denote vertex and edge indices, and $d_v^{(k)}$, $d_e^{(k)}$ are per-graph feature dimensions (for example, in `RepFlowArgs`: $d_v^{(1)}=n_\text{dim}$, $d_e^{(1)}=e_\text{dim}$, $d_v^{(2)}=e_\text{dim}$, and $d_e^{(2)}=a_\text{dim}$).
-
-The feature update follows a recursive formulation with residual connections. We use $\text{Update}_V$ and $\text{Update}_E$ to distinguish vertex and edge update modules, respectively:
-
-**Edge updates (all graphs $G^{(k)}$):**
-Edge features are updated based on messages from connected vertices:
-
-```math
-\mathbf{e}_{\alpha\beta}^{(k,l+1)} = \mathbf{e}_{\alpha\beta}^{(k,l)} + \text{Update}_E^{(k)}\left(\mathbf{e}_{\alpha\beta}^{(k,l)}, \mathbf{v}_\alpha^{(k,l)}, \mathbf{v}_\beta^{(k,l)}\right)
+```json
+{
+  "type": "dpa3",
+  "repflow": {
+    "n_dim": 32,
+    "e_dim": 16,
+    "a_dim": 8,
+    "nlayers": 2,
+    "e_rcut": 4.0,
+    "e_rcut_smth": 3.5,
+    "e_sel": 48,
+    "a_rcut": 3.0,
+    "a_rcut_smth": 2.5,
+    "a_sel": 24,
+    "smooth_edge_update": true
+  },
+  "seed": 1
+}
 ```
 
-**For $G^{(1)}$ (initial graph, vertex update):**
-Vertex features are updated through self-message and symmetrization:
+Set `training.save_ckpt` to `dpa3/model.ckpt` and `training.disp_file` to `dpa3.out` to keep the results separate. Run both commands from `examples/`.
 
-```math
-\mathbf{v}_\alpha^{(1,l+1)} = \mathbf{v}_\alpha^{(1,l)} + \text{Update}_V^{(1)}\left(\mathbf{v}_\alpha^{(1,l)}, \{\mathbf{e}_{\alpha\beta}^{(1,l)}\}_{\beta \in \mathcal{N}(\alpha)}\right)
+```bash
+dp train dpa3.json
+dp test -m dpa3/model.ckpt-2.pt -s datasets/water/validation -n 1
 ```
 
-**For $G^{(k)}$ with $k > 1$ (vertex identity):**
-The vertex feature of $G^{(k)}$ is identical to the edge feature of $G^{(k-1)}$:
+Check the resolved settings in `out.json` and the energy and force errors on one validation frame. Two training steps check the workflow. Assess accuracy on independent structures spanning the densities and compositions of interest.
+
+## Set bond and angle neighborhoods
+
+DPA3 uses two graphs in a line graph series. Atoms form the first graph, with a directed edge for each selected neighbor. The edges become vertices in the second graph. Two bonds from the same central atom define an angle. For a center $i$ and neighbors $j,k$, the angle feature uses a regularized form of the geometric cosine
 
 ```math
-\mathbf{v}_\alpha^{(k,l)} = \mathbf{e}_{\alpha\beta}^{(k-1,l)}
+\cos\theta_{jik} =
+\frac{\mathbf r_{ij}\cdot\mathbf r_{ik}}
+     {|\mathbf r_{ij}|\,|\mathbf r_{ik}|},
+\qquad
+\mathbf r_{ij} = \mathbf r_j - \mathbf r_i .
 ```
 
-where $(\alpha,\beta)$ denotes the edge in $G^{(k-1)}$ corresponding to vertex $\alpha$ in $G^{(k)}$. This identity eliminates redundant storage.
+Use {ref}`repflow <model[standard]/descriptor[dpa3]/repflow>` to select both neighborhoods. Distances are in Å. Each selection counts neighbors across all types, in order of increasing distance.
 
-The same edge update rule also applies to $G^{(1)}$ edge features $\mathbf{e}_{\alpha\beta}^{(1,l)}$ (i.e., with $k=1$ in $\text{Update}_E^{(k)}$). Therefore, these features evolve across layers and, via the $\mathbf{v}^{(2,l)}$-$\mathbf{e}^{(1,l)}$ identity, drive the updates on $G^{(2)}$.
+| Settings                         | Meaning                                                                    |
+| -------------------------------- | -------------------------------------------------------------------------- |
+| `e_rcut`, `e_rcut_smth`, `e_sel` | Bond cutoff, smoothing scale and maximum neighbors per atom.               |
+| `a_rcut`, `a_rcut_smth`, `a_sel` | Cutoff, smoothing scale and maximum neighbors per atom for forming angles. |
+| `n_dim`, `e_dim`, `a_dim`        | Widths of atom, bond and angle features.                                   |
+| `nlayers`                        | Number of message-passing layers.                                          |
 
-### Descriptor Construction
+Keep `a_rcut` at most `e_rcut` and `a_sel` at most `e_sel`. The angle count grows quadratically with the number of eligible bonds per center. Check [neighbor counts](sel.md) for both cutoffs before increasing `a_sel`. With the polynomial switch, smoothing starts at the corresponding `*_rcut_smth` value. With `use_exp_switch` enabled, that value sets the exponential decay scale. Choose it so the weight is negligible at the cutoff.
 
-The final vertex features of $G^{(1)}$ serve as the descriptor representing the local environment of each atom:
+To enable dynamic selection, set both `use_dynamic_sel` and `smooth_edge_update` to true. Dynamic selection still respects both upper bounds. It uses `e_sel / sel_reduce_factor` and `a_sel / sel_reduce_factor` as the neighbor counts for normalization. For the input above, raising the bounds from 48 and 24 to 480 and 240 and setting the reduction factor to 10 preserves the normalization scales.
 
-```math
-\mathcal{D}^\alpha = \mathbf{v}_\alpha^{(1,L)}
-```
+## Choose how features interact
 
-where $L$ is the total number of layers.
+A RepFlow layer updates bonds from their endpoint atoms and, with `update_angle` enabled, from the angles they form with nearby bonds. Atomic features combine messages from neighboring atoms and bonds. By default these updates all use the incoming features. With `sequential_update`, the layer updates bonds first, then angles, then bonds from angles, then atoms. Set `update_angle` to true and `update_style` to `res_residual` for sequential updates.
 
-The descriptor output is then consumed by downstream fitting/model components for property prediction (e.g., energy). See the model/fitting documentation for those equations and training objectives.
+The final invariant feature vector for each atom has width `n_dim`. Turning on `concat_output_tebd` appends the type embedding, also of width `n_dim`. To distinguish identical geometries in different electronic states, enable `add_chg_spin_ebd` and supply the [frame charge and spin multiplicity](train-energy-spin.md#frame-charge-and-spin-multiplicity). Supply `default_chg_spin` only when a missing state has a known interpretation.
 
-### Physical Symmetries and Conservative Forces
-
-DPA3 respects the physical symmetries of the potential energy surface:
-
-1. **Translational invariance**: The model depends only on relative coordinates $\mathbf{r}_{\alpha\beta} = \mathbf{r}_\beta - \mathbf{r}_\alpha$, not absolute positions.
-
-1. **Rotational invariance**: The final descriptor is rotationally invariant; intermediate equivariant representations are used internally and contracted to produce invariant atomic features.
-
-1. **Permutational invariance**: Atoms of the same chemical species are treated identically under permutation symmetry operations (re-labeling) of identical atoms.
-
-In addition, DPA3 is inherently conservative: forces are derived from energy gradients:
-
-```math
-\mathbf{F}_\alpha = -\frac{\partial E}{\partial \mathbf{r}_\alpha}
-```
-
-Virials are similarly derived from cell tensor gradients, ensuring the model is conservative and suitable for molecular dynamics simulations.
-
-### Default Configuration
-
-DPA3 uses LiGS order $K=2$ as the default configuration, which was found
-effective in the {ref}`DPA3 paper <cite-dpa3>`. The model supports scaling
-through increasing the number of layers $L$ (e.g., DPA3-L3, DPA3-L6,
-DPA3-L12, DPA3-L24).
-
-## Hyperparameter tests
-
-We systematically trained DPA3 on six representative DFT datasets (available at [AIS-Square](https://www.aissquare.com/datasets/detail?pageType=datasets&name=DPA3_hyperparameter_search&id=316)): metallic systems (`Alloy`, `AlMgCu`, `W`), a covalent material (`Boron`), a molecular system (`Drug`), and liquid water (`Water`).
-Under consistent training conditions (0.5M training steps, `batch_size` = `auto:128`),
-we evaluated the impact of key hyperparameters on validation accuracy.
-
-The comparative analysis focused on average RMSEs (Root Mean Square Error) for energy, force, and virial predictions across the six systems.
-The results are summarized below to guide scenario-specific hyperparameter selection:
-
-| Model            | comment         | nlayers | n_dim   | e_dim  | a_dim | e_sel   | a_sel  | start_lr | stop_lr  | loss prefactors           | rmse_e (meV/atom) | rmse_f (meV/Å) | rmse_v (meV/atom) | Training wall time (h) |
-| ---------------- | --------------- | ------- | ------- | ------ | ----- | ------- | ------ | -------- | -------- | ------------------------- | ----------------- | -------------- | ----------------- | ---------------------- |
-| DPA3-L3          | Default         | 3       | 256     | 128    | 32    | 120     | 30     | 1e-3     | 3e-5     | 0.2\|20, 100\|60, 0.02\|1 | 5.74              | 85.4           | 43.1              | 9.8                    |
-|                  | Small dimension | 3       | **128** | **64** | 32    | 120     | 30     | 1e-3     | 3e-5     | 0.2\|20, 100\|60, 0.02\|1 | 6.99              | 93.6           | 46.7              | 8.0                    |
-|                  | Large sel       | 3       | 256     | 128    | 32    | **154** | **48** | 1e-3     | 3e-5     | 0.2\|20, 100\|60, 0.02\|1 | 5.70              | 83.7           | 43.4              | 14.1                   |
-| DPA3-L6          | Default         | 6       | 256     | 128    | 32    | 120     | 30     | 1e-3     | 3e-5     | 0.2\|20, 100\|60, 0.02\|1 | 4.85              | 79.9           | 39.7              | 19.2                   |
-|                  | Small dimension | 6       | **128** | **64** | 32    | 120     | 30     | 1e-3     | 3e-5     | 0.2\|20, 100\|60, 0.02\|1 | 5.11              | 77.7           | 41.2              | 14.1                   |
-|                  | Large sel       | 6       | 256     | 128    | 32    | **154** | **48** | 1e-3     | 3e-5     | 0.2\|20, 100\|60, 0.02\|1 | 4.76              | 78.4           | 40.2              | 31.8                   |
-| DPA2-L6 (medium) | Default         | 6       | -       | -      | -     | -       | -      | 1e-3     | 3.51e-08 | 0.02\|1, 1000\|1, 0.02\|1 | 12.12             | 109.3          | 83.1              | 12.2                   |
-
-The loss prefactors (0.2|20, 100|60, 0.02|1) correspond to (`start_pref_e`|`limit_pref_e`, `start_pref_f`|`limit_pref_f`, `start_pref_v`|`limit_pref_v`), respectively.
-Virial RMSEs were averaged exclusively for systems containing virial labels (`Alloy`, `AlMgCu`, `W`, and `Boron`).
-
-Note that all DPA3 models use `float32`, while other models use `float64` by default.
-
-## Data format
-
-DPA3 supports both the [standard data format](../data/system.md) and the [mixed type data format](../data/system.md#mixed-type).
-
-## Type embedding
-
-Type embedding is within this descriptor with the same dimension as the node embedding: {ref}`n_dim <model[standard]/descriptor[dpa3]/repflow/n_dim>` argument.
-
-For systems with different total charges or spin multiplicities, see [frame charge and spin multiplicity](train-energy-spin.md#frame-charge-and-spin-multiplicity).
-
-## Model compression
-
-Model compression is not supported in this descriptor.
+The `a_compress_rate` setting reduces feature widths inside angular messages. For deployment, [freeze](../freeze/freeze.md) DPA3 without `--compress`. It does not support tabulated inference.

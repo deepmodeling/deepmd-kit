@@ -1,0 +1,332 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Field requirements and source availability shared by data readers."""
+
+from abc import (
+    ABC,
+    abstractmethod,
+)
+from collections.abc import (
+    Mapping,
+    Sequence,
+)
+from dataclasses import (
+    dataclass,
+)
+from typing import (
+    Any,
+    Literal,
+)
+
+import numpy as np
+
+from deepmd.env import (
+    GLOBAL_ENER_FLOAT_PRECISION,
+    GLOBAL_NP_FLOAT_PRECISION,
+)
+from deepmd.utils.path import (
+    DPPath,
+)
+
+DataRequirementSourcePolicy = Literal["tracked", "default", "derived"]
+
+
+@dataclass(frozen=True)
+class DataRequirementItem:
+    """The shape, precision and availability contract for a source field.
+
+    Parameters
+    ----------
+    key
+        Field name in the input or label dictionary.
+    ndof
+        Number of components per frame or atom.
+    atomic
+        Whether the field carries one value per atom within a frame.
+    must
+        Whether every selected frame must supply this field.
+        Optional tracked fields report missing data through ``find_<key>``.
+    high_prec
+        Use energy precision instead of the default floating-point precision.
+    type_sel
+        Atom types carrying a selected label.
+    repeat
+        Each component is repeated consecutively along the last axis.
+    default : float or np.ndarray, default=0.
+        Fill value for missing observations.
+    dtype : np.dtype, optional
+        Explicit dtype overriding the precision policy.
+    output_natoms_for_type_sel : bool, optional
+        Expand selected labels onto the full atom axis.
+    special_shape : str, optional
+        Name of a loader-defined non-standard shape contract. ``"hessian"``
+        stores one full-frame ``(3 * natoms) x (3 * natoms)`` matrix per frame.
+        ``"frame_major"`` stores one variable-length ``(npoints, ndof)`` array
+        per frame (e.g. grid/density), kept frame-major without natoms
+        reshaping.
+    source_policy : {"tracked", "default", "derived"}, optional
+        How source availability affects the consumer. ``"tracked"`` keeps
+        source presence in the ``find_*`` contract. ``"default"`` treats the
+        configured default as valid input and reports the resolved field
+        available. ``"derived"`` computes the value from structural frame
+        data. Only optional tracked fields can have mixed availability
+        within one batch.
+    """
+
+    key: str
+    ndof: int
+    atomic: bool = False
+    must: bool = False
+    high_prec: bool = False
+    type_sel: list[int] | None = None
+    repeat: int = 1
+    default: float | np.ndarray = 0.0
+    dtype: np.dtype | None = None
+    output_natoms_for_type_sel: bool = False
+    special_shape: str | None = None
+    source_policy: DataRequirementSourcePolicy = "tracked"
+
+    def __post_init__(self) -> None:
+        if self.source_policy not in {"tracked", "default", "derived"}:
+            raise ValueError(
+                "source_policy must be 'tracked', 'default', or 'derived', "
+                f"got {self.source_policy!r}"
+            )
+        if self.must and self.source_policy != "tracked":
+            raise ValueError(
+                f"mandatory data requirement {self.key!r} cannot use "
+                f"source_policy={self.source_policy!r}"
+            )
+
+    @property
+    def resolved_dtype(self) -> np.dtype:
+        """Resolve the storage precision of this field for both reader families."""
+        if self.dtype is not None:
+            return np.dtype(self.dtype)
+        return np.dtype(
+            GLOBAL_ENER_FLOAT_PRECISION if self.high_prec else GLOBAL_NP_FLOAT_PRECISION
+        )
+
+
+def canonical_data_key(key: str, *, atomic: bool = True) -> str:
+    """Resolve atomic label aliases while preserving literal frame field names."""
+    if not atomic:
+        return key
+    if key.startswith("atomic_"):
+        return "atom_" + key.removeprefix("atomic_")
+    if key.startswith("find_atomic_"):
+        return "find_atom_" + key.removeprefix("find_atomic_")
+    return key
+
+
+def atomic_source_names(
+    requirements: Mapping[str, DataRequirementItem],
+) -> dict[str, str]:
+    """Bind atomic_ source names, giving declared frame properties priority."""
+    names = {}
+    for key, field in requirements.items():
+        if key.startswith("atom_"):
+            source = f"atomic_{key[5:]}"
+        elif key.startswith("atomic_"):
+            source = key
+        else:
+            continue
+        names[source] = key if field.atomic and source not in requirements else source
+    return names
+
+
+def frame_point_count(shape: tuple[int, ...], ndof: int, source: DPPath | str) -> int:
+    """Read one frame's point axis without reinterpreting component order."""
+    if len(shape) not in (1, 2):
+        raise ValueError(
+            f"The frame-major data {source} must have shape (npoints * ndof,) "
+            f"or (npoints, ndof) per frame, got {shape}"
+        )
+    if (len(shape) == 2 and shape[-1] != ndof) or shape[-1] % ndof:
+        raise ValueError(
+            f"The data {source} has trailing dimension {shape[-1]} "
+            f"incompatible with the declared ndof {ndof}"
+        )
+    points = shape[0] if len(shape) == 2 else shape[0] // ndof
+    if not points:
+        raise ValueError(
+            f"The frame-major data {source} must contain at least one point per frame"
+        )
+    return points
+
+
+def frame_major_extent(
+    data: dict[str, Any],
+    requirements: Mapping[str, DataRequirementItem],
+    source: DPPath | str,
+    *,
+    batched: bool = False,
+) -> int:
+    """Check the shared point count of available grid and density fields.
+
+    Each frame stores either a flat array or a point axis followed by its
+    components. Missing fields have no extent and impose no shape constraint.
+    """
+    extents = {}
+    for key, requirement in requirements.items():
+        if requirement.special_shape != "frame_major":
+            continue
+        if not np.any(data.get(f"find_{key}", False)):
+            continue
+        shape = np.shape(data[key])
+        # A single LMDB record can retain a singleton frame axis.
+        if batched or (len(shape) > 1 and shape[0] == 1):
+            shape = shape[1:]
+        extents[key] = frame_point_count(shape, requirement.ndof, f"{key} in {source}")
+    if len(set(extents.values())) > 1:
+        raise ValueError(
+            f"The frame-major data in {source} have inconsistent extents {extents}. "
+            "Grid and density labels must share the same number of points."
+        )
+    return next(iter(extents.values()), 0)
+
+
+def batch_find_flag(values: Sequence[float] | np.ndarray) -> np.float32 | np.ndarray:
+    """Preserve frame order for mixed availability and scalar flags otherwise."""
+    flags = np.asarray(values, dtype=np.float32).reshape(-1)
+    if not flags.size:
+        return np.float32(0.0)
+    if np.all(flags == flags[0]):
+        return flags[0]
+    return flags
+
+
+def availability_requirement_keys(
+    requirements: Mapping[str, DataRequirementItem],
+) -> tuple[str, ...]:
+    """Only optional tracked fields need source-specific availability flags."""
+    return tuple(
+        sorted(
+            key
+            for key, requirement in requirements.items()
+            if requirement.source_policy == "tracked" and not requirement.must
+        )
+    )
+
+
+def type_remap(source: list[str] | None, target: list[str] | None) -> np.ndarray | None:
+    """Map source element indices to model rows, marking unsupported elements.
+
+    A missing or identical map preserves the stored indices. Negative atom
+    types denote vacant slots and never index the source element table.
+    """
+    if source is None or not target or source == target:
+        return None
+    return np.asarray(
+        [target.index(name) if name in target else -1 for name in source],
+        dtype=np.int32,
+    )
+
+
+def expand_atomic_labels(values: np.ndarray, selected: np.ndarray) -> np.ndarray:
+    """Scatter compact labels onto the full atom axis in source order.
+
+    Values have shape (..., nselected, ndof). The selection has shape
+    (natoms,) for a single frame or fixed types, or (nframes, natoms) for
+    mixed types. Excluded and unoccupied sites have zero components.
+    """
+    shape = (*values.shape[:-2], selected.shape[-1], values.shape[-1])
+    expanded = np.zeros(shape, dtype=values.dtype)
+    if selected.ndim == 1:
+        expanded[..., selected, :] = values
+    else:
+        expanded[selected] = values.reshape(-1, values.shape[-1])
+    return expanded
+
+
+def frame_type_counts(
+    types: np.ndarray,
+    ntypes: int,
+    sizes: np.ndarray,
+    dtype: Any,
+) -> np.ndarray:
+    """Count types over rectangular frames or a concatenated atom axis.
+
+    The type array has shape (F, N) or (sum(sizes),). The first two columns
+    count atom slots. The final bin of each frame
+    collects virtual and out-of-domain types and is omitted from the result.
+    """
+    frames = len(sizes)
+    offsets = np.arange(frames, dtype=np.int64) * (ntypes + 1)
+    bins = np.where((types >= 0) & (types < ntypes), types, ntypes)
+    bins = bins + (np.repeat(offsets, sizes) if types.ndim == 1 else offsets[:, None])
+    counts = np.bincount(bins.ravel(), minlength=frames * (ntypes + 1))
+    result = np.empty((frames, ntypes + 2), dtype=dtype)
+    result[:, :2] = sizes[:, None]
+    result[:, 2:] = counts.reshape(frames, ntypes + 1)[:, :ntypes]
+    return result
+
+
+class SampledFrameTransform(ABC):
+    """A pure frame transform keyed by the logical draw, safe to prefetch."""
+
+    @abstractmethod
+    def for_source(self, index: int) -> "SampledFrameTransform":
+        """Bind one native source's random stream in configuration order."""
+
+    @abstractmethod
+    def __call__(
+        self,
+        frame: dict[str, Any],
+        frame_index: int,
+        *,
+        dataset: str = "",
+        draw: tuple[int, ...] = (),
+    ) -> dict[str, Any]:
+        """Return transformed fields independently of the decoder process."""
+
+
+class DataBatch(dict[str, Any]):
+    """Carry source-specific execution context without adding model input fields."""
+
+    def __init__(
+        self,
+        values: Mapping[str, Any],
+        pair_filter_enabled: bool | None = None,
+        *,
+        per_atom_strides: Mapping[str, int] | None = None,
+        optional_labels: frozenset[str] = frozenset(),
+    ) -> None:
+        super().__init__(values)
+        self.pair_filter_enabled = pair_filter_enabled
+        if isinstance(values, DataBatch):
+            per_atom_strides = values.per_atom_strides
+            optional_labels = values.optional_labels
+        self.per_atom_strides = per_atom_strides
+        self.optional_labels = optional_labels
+
+
+def min_pair_dist_requirement(min_pair_dist: float) -> DataRequirementItem | None:
+    """
+    Build the frame-filter requirement of a dataset's ``min_pair_dist``.
+
+    Parameters
+    ----------
+    min_pair_dist : float
+        The ``training_data.min_pair_dist`` value, a distance in Å. Zero or
+        less leaves the dataset unfiltered.
+
+    Returns
+    -------
+    DataRequirementItem or None
+        The requirement of the derived ``pair_margin`` field, or None when no
+        filter applies.
+    """
+    if min_pair_dist <= 0.0:
+        return None
+    # The default carries the filter distance in Å. The field holds each frame's
+    # margin against that distance, a dimensionless ratio the filter compares
+    # against one.
+    return DataRequirementItem(
+        "pair_margin",
+        1,
+        atomic=False,
+        must=False,
+        high_prec=False,
+        default=min_pair_dist,
+        source_policy="derived",
+    )

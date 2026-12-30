@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+#define DPA4_CONV_L @_degree@
+#define DPA4_CONV_CF @_width@
+#define DPA4_CONV_BACKWARD @_backward@
+
+#include "dpa4/gpu/nv/so2_conv/instantiate.cuh"

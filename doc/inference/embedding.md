@@ -1,125 +1,69 @@
-# Model embeddings
+# Extract descriptors and fitting features
 
-A trained model can export learned representations ("embeddings") for downstream
-analysis, such as clustering, visualization, or training auxiliary models. A
-single forward pass produces the embeddings without computing forces or virials.
+Use `dp eval-desc` for [descriptors alone](../test/test.md#evaluate-descriptors). Use `dp embed` for the descriptor, the input to the final fitting projection and a feature vector for the whole structure. Neither command needs reference labels.
 
-Use a non-spin model with a learned descriptor and fitting network.
-Examples include SE-A, SE-R, SE-T, SE-T-Tebd, DPA-1, DPA-2, DPA3, DPA4,
-DPA4C and Uni-Mol with an energy fitting. Dipole, polarizability, DOS and
-property models can also expose embeddings. The structural sum has a
-physical interpretation only for energy models. A combination such as a
-ZBL-bridged model reports the embeddings of its first learned term.
-A table-only model has no embeddings. A Uni-Mol pretraining head exposes
-only the descriptor through `eval_descriptor`.
+Start from a training checkpoint (`.pt`) or a [frozen model](../freeze/freeze.md) (`.pte` or `.pt2`) that includes weights. For a multi-task checkpoint, select the task with `--task`. Compare features from the same model and head so that each column has the same meaning.
 
-Three embeddings are produced for each frame:
+## Save and read a feature file
 
-- `descriptor`: the per-atom local-environment representation, with shape
-  (nframes, natoms, dim_descriptor).
-- `atomic_feature`: the per-atom input to the final fitting projection, with
-  shape (nframes, natoms, dim_hidden). Without hidden layers, this is the
-  fitting network input.
-- `structural_feature`: a per-structure summary obtained by summing
-  `atomic_feature` over the real atoms of each frame not excluded by
-  `atom_exclude_types`, with shape (nframes, dim_hidden).
+From the `water` directory of the {ref}`water example <water-example>`, run the following command for both frames.
 
-Atoms excluded by `atom_exclude_types` retain their per-atom `descriptor` and
-`atomic_feature`; only the structural sum leaves them out.
-
-## Command line
-
-The embeddings of a model can be evaluated and saved using `dp embed`. A
-typical usage is
-
-```bash
-dp embed -m model.pt -s /path/to/system -o embedding.hdf5
+```sh
+dp embed -m model.ckpt-2.pt -s datasets/water/tiny -o embedding.hdf5
 ```
 
-where `-m` gives the model, `-s` the path to the system directory (or `-f` for a
-datafile listing system directories, one per line), and `-o` the output HDF5
-file. Use a training checkpoint (`.pt`) or a model [frozen](../freeze/freeze.md)
-with `dp freeze` (`.pt2` or `.pte`). A frozen model must contain its weights.
-Use `--dtype` to choose the output precision (`fp32`, `fp64`, or `native`; default
-`fp32`). Reading from a multi-task model additionally accepts `--task`
-(aliases: `--head`, `--model-branch`) to select the model branch.
-
-A model that takes frame parameters, atomic parameters, or the total charge and
-spin multiplicity of each frame reads them from the `fparam.npy`, `aparam.npy`,
-and `charge_spin.npy` files in the sets of the system, as `dp test` does. The
-first two follow the [system format](../data/system.md); `charge_spin.npy` holds
-one `[charge, multiplicity]` pair per frame, with shape (nframes, 2). The atomic
-parameters are always required. The frame parameters and the charge state may
-be left out when the model defines a default (`default_fparam` or
-`default_chg_spin`), which then applies to every frame. A compressed model
-serves one charge state at a time, so all frames of a system must share it.
-
-Several other command line options can be passed to `dp embed`, which can be
-checked with
-
-```bash
-dp embed --help
-```
-
-## Output format
-
-The output is a single HDF5 file. Each system is stored as a group named after
-the system directory, with the source directory recorded in the group's
-`system` attribute. Each group holds the datasets `descriptor`,
-`atomic_feature`, `structural_feature`, and `atom_types` (with shape
-(nframes, natoms); the frame axis follows the system's frame order), together
-with an `nframes` attribute. In a system whose frames are padded to a common
-atom count, a padding slot has type -1 in `atom_types`, and `structural_feature`
-leaves it out; its rows of `descriptor` and `atomic_feature` carry no meaning,
-so select the real atoms with `atom_types >= 0`.
-The model `type_map` is stored as a file-level attribute. The three embedding
-datasets are stored using the selected output dtype, and all datasets use gzip
-and byte-shuffle compression.
-
-The file can be read back with `h5py`:
+The command creates or replaces the HDF5 file. It names each group after its system directory. To process several systems, pass a parent directory to `-s` or replace `-s datasets/water/tiny` with `-f systems.txt` and list one directory per line. Repeated names receive suffixes such as `_1` and `_2`. Check each group's `system` attribute for the original path.
 
 ```python
 import h5py
 
-with h5py.File("embedding.hdf5", "r") as f:
-    type_map = f.attrs["type_map"]
-    for system_name in f:
-        group = f[system_name]
-        source = group.attrs["system"]
-        descriptor = group["descriptor"][:]
-        atomic_feature = group["atomic_feature"][:]
-        structural_feature = group["structural_feature"][:]
+with h5py.File("embedding.hdf5") as file:
+    group = file["tiny"]
+    print(file.attrs["type_map"], group.attrs["nframes"])
+    for key in ("descriptor", "atomic_feature", "structural_feature", "atom_types"):
+        print(key, group[key].shape)
 ```
 
-## Python interface
+The example has two frames and 192 atoms. All datasets preserve frame order. The atomic rows follow input atom order.
 
-The same embeddings are available from the Python inference interface:
+| Dataset              | Water example shape | Meaning                                             |
+| -------------------- | ------------------- | --------------------------------------------------- |
+| `descriptor`         | `(2, 192, 70)`      | Local environment vector for each atom              |
+| `atomic_feature`     | `(2, 192, 96)`      | Input to the final fitting projection for each atom |
+| `structural_feature` | `(2, 96)`           | Sum of the included atomic features in each frame   |
+| `atom_types`         | `(2, 192)`          | Indices into the file's `type_map`                  |
+
+The descriptor and fitting widths depend on the model. With no hidden fitting layers, `atomic_feature` is the fitting input. Excluded centers listed in `atom_exclude_types` retain their per-atom features but do not contribute to the sum. For padded systems select rows with `atom_types >= 0`. Features in padding slots have no physical meaning.
+
+## Extract features in Python
+
+Reuse the arrays from [predicting one frame](python.md#predict-one-periodic-frame). The three arrays returned by `eval_embedding` have the same order as the first three rows of the table. The method computes them in one pass without evaluating forces or virials.
 
 ```python
-from deepmd.infer import DeepPot
-import numpy as np
+with DeepPot("model.ckpt-2.pt") as model:
+    descriptor, atomic, structural = model.eval_embedding(coord, cell, atype)
 
-dp = DeepPot("model.pt")
-coord = np.array([[1, 0, 0], [0, 0, 1.5], [1, 0, 3]]).reshape([1, -1])
-cell = np.diag(10 * np.ones(3)).reshape([1, -1])
-atype = [1, 0, 1]
-descriptor, atomic_feature, structural_feature = dp.eval_embedding(coord, cell, atype)
+print(descriptor.shape, atomic.shape, structural.shape)
 ```
 
-The embeddings are returned as float32 by default (both from the Python interface
-and the `dp embed` command), which is ample for downstream analysis. Pass
-`dtype="fp64"` or `dtype="native"` to {meth}`DeepPot.eval_embedding` (or
-`--dtype fp64/native` to `dp embed`) when a different output precision is needed.
+The three shapes are `(1, 192, 70)`, `(1, 192, 96)` and `(1, 96)`. When comparing these values with the file, use the same frames and batch size. Floating-point reductions can differ slightly between batches. Set {envvar}`DP_TEST_CHUNK_ATOMS` to `192` for `dp embed` to process one water frame at a time.
 
-A model conditioned on the total charge and spin multiplicity of each frame takes
-them through `charge_spin`, one `[charge, multiplicity]` pair per frame with shape
-(nframes, 2); without the argument it uses its `default_chg_spin`. A compressed
-model serves one condition at a time, so all frames of a call must share the same
-pair.
+To change the output precision, set `dtype` in Python or `--dtype` on the command line. Both accept `fp32`, `fp64` and `native` (the model's output precision). Embeddings default to `fp32`. Descriptors requested alone default to `native`.
 
-For a linear combination with runtime charge/spin
-conditioning, omitting `charge_spin` requires all charge-conditioned sub-models
-to define matching `default_chg_spin` values, including compressed sub-models
-whose condition is folded into tables. If the defaults differ or any is missing,
-pass `charge_spin` explicitly. The inference interface does not apply each
-sub-model's default separately.
+## Supply model conditions
+
+Include the same [system fields](../data/system.md) used for prediction. In the table, $B$ is the number of frames, $N$ is the number of atoms, and the model reports the widths $P$ and $Q$ through `get_dim_fparam()` and `get_dim_aparam()`.
+
+| File in each set  | Python keyword | Shape       | When required                                                                    |
+| ----------------- | -------------- | ----------- | -------------------------------------------------------------------------------- |
+| `fparam.npy`      | `fparam`       | `(B, P)`    | The model takes frame parameters and has no `default_fparam`                     |
+| `aparam.npy`      | `aparam`       | `(B, N, Q)` | The model takes atomic parameters                                                |
+| `charge_spin.npy` | `charge_spin`  | `(B, 2)`    | The model takes total charge and spin multiplicity and has no `default_chg_spin` |
+
+Each `charge_spin` row is a pair `[charge, multiplicity]`. For a linear combination, all conditioned terms must agree on a default to use it implicitly. Otherwise supply the pair explicitly. For compressed tables that depend on this pair, use one state per call and group systems by state.
+
+## Check model support
+
+Use a non-spin model with a learned descriptor and a fitting network that exposes its final hidden features. Energy, dipole, polarizability, density-of-states and property models can provide these features. For non-energy tasks the structure sum is a summary of features and may differ from the model's physical reduction.
+
+A combined potential such as a ZBL-bridged model exposes the features of its first learned term. A table-only potential has no learned representation. For a Uni-Mol pretraining head, request only the descriptor with `eval_descriptor` or `dp eval-desc`.

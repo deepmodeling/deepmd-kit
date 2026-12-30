@@ -1,215 +1,105 @@
-*******************
-Authors and Credits
-*******************
+Citations and credits
+=====================
 
-Cite DeePMD-kit and methods
-===========================
 .. _cite:
 
-- For general purpose,
+Citing DeePMD-kit
+-----------------
 
-.. bibliography::
-   :filter: False
+Report the software version, model and methods used in your calculation.
+The software papers describe the initial release
+:cite:p:`Wang_ComputPhysCommun_2018_v228_p178`, version 2
+:cite:p:`Zeng_JChemPhys_2023_v159_p054801` and version 3
+:cite:p:`Zeng_JChemTheoryComput_2025_v21_p4375`. Select the relevant
+software and method papers from the :download:`BibTeX file <../CITATIONS.bib>`.
+When using pretrained weights or a published dataset, cite the source of
+those assets as well.
 
-   Wang_ComputPhysCommun_2018_v228_p178
-   Zeng_JChemPhys_2023_v159_p054801
-   Zeng_JChemTheoryComput_2025_v21_p4375
+Models and descriptors
+----------------------
 
 .. _cite-deep-potential:
 
-- If the original Deep Potential model is used,
-
-.. bibliography::
-   :filter: False
-
-   Han_CommunComputPhys_2018_v23_p629
+* Deep Potential :cite:p:`Han_CommunComputPhys_2018_v23_p629` and the
+  local frame formulation :cite:p:`Zhang_PhysRevLett_2018_v120_p143001`.
 
 .. _cite-deepcg:
 
-- If the DeePCG coarse-grained model is used,
-
-.. bibliography::
-   :filter: False
-
-   Zhang_JChemPhys_2018_v149_p34101
-
-- If GPU version is used,
-
-.. bibliography::
-   :filter: False
-
-   Lu_CompPhysCommun_2021_v259_p107624
-
-- If local frame (`loc_frame`) is used,
-
-.. bibliography::
-   :filter: False
-
-   Zhang_PhysRevLett_2018_v120_p143001
-
-- If DeepPot-SE (`se_e2_a`, `se_e2_r`, `se_e3`, `se_atten`) is used,
-
-.. bibliography::
-   :filter: False
-
-   Zhang_BookChap_NIPS_2018_v31_p4436
-
-- If three-body embedding DeepPot-SE (`se_e3`) is used,
-
-.. bibliography::
-   :filter: False
-
-   Wang_NuclFusion_2022_v62_p126013
-
-- If attention-based descriptor (`se_atten`, `se_atten_v2`) is used,
-
-.. bibliography::
-   :filter: False
-
-   Zhang_NpjComputMater_2024_v10_p94
-
-- If DPA-2 descriptor (`dpa2`) is used,
-
-.. bibliography::
-   :filter: False
-
-   Zhang_npjComputMater_2024_v10_p293
+* DeePCG coarse graining :cite:p:`Zhang_JChemPhys_2018_v149_p34101`.
+* DeepPot-SE :cite:p:`Zhang_BookChap_NIPS_2018_v31_p4436`, including
+  three-body embeddings :cite:p:`Wang_NuclFusion_2022_v62_p126013`
+  and hybrid descriptors with ``se_e2_r``
+  :cite:p:`Zhang_JChemPhys_2022_v156_p124107`.
+* DPA-1 attention :cite:p:`Zhang_NpjComputMater_2024_v10_p94` and
+  DPA-2 multi-task learning :cite:p:`Zhang_npjComputMater_2024_v10_p293`.
 
 .. _cite-dpa3:
 
-- If DPA-3 descriptor (`dpa3`) is used,
-
-.. bibliography::
-   :filter: False
-
-   Zhang_npjComputMater_2026_DPA3
+* DPA-3 :cite:p:`Zhang_npjComputMater_2026_DPA3`.
 
 .. _cite-dpa4:
 
-- If DPA-4 descriptor (`dpa4`, `sezm`) is used,
-
-.. bibliography::
-   :filter: False
-
-   Li_2026_DPA4
+* DPA4 :cite:p:`Li_2026_DPA4`.
 
 .. _cite-dpa4c:
 
-- If the DPA4C descriptor (`dpa4c`) is used,
+* DPA4C :cite:p:`Li_2026_DPA4C`.
+* Uni-Mol molecular representations :cite:p:`Zhou_ICLR_2023_UniMol`.
 
-.. bibliography::
-   :filter: False
+Interactions and physical properties
+------------------------------------
 
-   Li_2026_DPA4C
-
-- If frame-specific parameters (`fparam`, e.g. electronic temperature) is used,
-
-.. bibliography::
-   :filter: False
-
-   Zhang_PhysPlasmas_2020_v27_p122704
-
-- If atom-specific parameters (`aparam`, e.g. electronic temperature) is used,
-
-.. bibliography::
-   :filter: False
-
-   Zeng_2023_TTMDPMD
-
-- If fitting dipole,
-
-.. bibliography::
-   :filter: False
-
-   Zhang_PhysRevB_2020_v102_p41121
-
-- If fitting polarizability,
-
-.. bibliography::
-   :filter: False
-
-   Sommers_PhysChemChemPhys_2020_v22_p10592
+* Short-range repulsion from pair tables
+  :cite:p:`Wang_ApplPhysLett_2019_v114_p244101` and the NLH screening
+  function :cite:p:`Nordlund_PhysRevA_2025_v111_p32818,Nordlund_PhysRevA_2025_v112_p59901`.
+  DeePMD-kit fits its own coefficients to the reference data
+  :cite:p:`Nordlund_Zenodo_2024_v1`. See :doc:`model/dpa4` for attribution
+  and modifications.
+* DPRc range correction :cite:p:`Zeng_JChemTheoryComput_2021_v17_p6993`.
+* DeepSPIN with virtual atoms :cite:p:`Yang_PhysRevB_2024_v110_p64427`.
+* Frame parameters :cite:p:`Zhang_PhysPlasmas_2020_v27_p122704` and
+  atomic parameters :cite:p:`Zeng_2023_TTMDPMD`.
+* Dipoles :cite:p:`Zhang_PhysRevB_2020_v102_p41121` and polarizability
+  :cite:p:`Sommers_PhysChemChemPhys_2020_v22_p10592`.
 
 .. _cite-deeppopulation:
 
-- If fitting atomic charge populations with DeepPopulation,
+* DeepPopulation atomic charge populations :cite:p:`Ahart_2026_DeepPolaron`.
+* Electronic density of states :cite:p:`Zeng_PhysRevB_2022_v105_p174109`
+  and relative energies :cite:p:`Zeng_JChemTheoryComput_2023_v19_p1261`.
+
+Training, evaluation and simulation
+-----------------------------------
+
+* Property prediction and multi-task fine-tuning
+  :cite:p:`Zhang_2026_multitaskfinetuning`.
+* Model deviation :cite:p:`Zhang_PhysRevMater_2019_v3_p23804`, relative
+  and atomic model deviation :cite:p:`Zeng_EnergyFuels_2021_v35_p762`
+  and concurrent learning with DP-GEN
+  :cite:p:`Zhang_ComputPhysCommun_2020_v253_p107206`.
+* GPU acceleration :cite:p:`Lu_CompPhysCommun_2021_v259_p107624` and
+  model compression :cite:p:`Lu_JChemTheoryComput_2022_v18_p5555`.
+* Heat flux :cite:p:`Tisi_PhysRevB_2021_v104_p224202`.
+
+References
+----------
 
 .. bibliography::
-   :filter: False
+   :all:
 
-   Ahart_2026_DeepPolaron
-
-- If fitting density of states,
-
-.. bibliography::
-   :filter: False
-
-   Zeng_PhysRevB_2022_v105_p174109
-
-- If fitting relative energies,
-
-.. bibliography::
-   :filter: False
-
-   Zeng_JChemTheoryComput_2023_v19_p1261
-
-- If `se_e2_r` and `hybrid` are used,
-
-.. bibliography::
-   :filter: False
-
-   Zhang_JChemPhys_2022_v156_p124107
-
-- If DPRc is used,
-
-.. bibliography::
-   :filter: False
-
-   Zeng_JChemTheoryComput_2021_v17_p6993
-
-- If interpolation with a pair-wise potential is used,
-
-.. bibliography::
-   :filter: False
-
-   Wang_ApplPhysLett_2019_v114_p244101
-
-- If the model is compressed (`dp compress`),
-
-.. bibliography::
-   :filter: False
-
-   Lu_JChemTheoryComput_2022_v18_p5555
-
-- If model deviation is computed,
-
-.. bibliography::
-   :filter: False
-
-   Zhang_PhysRevMater_2019_v3_p23804
-
-- If relative or atomic model deviation is computed,
-
-.. bibliography::
-   :filter: False
-
-   Zeng_EnergyFuels_2021_v35_p762
-
-- If fitting properties (e.g. band gap) or multi-task fine-tuning is used,
-
-.. bibliography::
-   :filter: False
-
-   Zhang_2026_multitaskfinetuning
-
-Package Contributors
-=========================
+Contributors
+------------
 
 .. git-shortlog-authors::
 
+Acknowledgments
+---------------
 
-Other Credits
-=============
+Zhang ZiXuan designed the DeepModeling logo. Members of the DeepModeling
+mailing list contributed to discussions and project decisions.
 
-* Zhang ZiXuan for designing the Deepmodeling logo.
-* Everyone on the `Deepmodeling mailing list` for contributing to many discussions and decisions!
+The methane teaching materials credit the authors of the
+`Bohrium Getting Started Guide <https://nb.bohrium.dp.tech/detail/52879961357>`_
+(© 2024, `CC BY-NC-SA 4.0 <https://creativecommons.org/licenses/by-nc-sa/4.0/>`_).
+The :doc:`distillation exercise <getting-started/distillation>` adapts
+course material from the University of Science and Technology of China.

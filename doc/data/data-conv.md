@@ -1,69 +1,66 @@
-# Formats of a system
+# Choose a storage format
 
-DeePMD-kit reads NumPy and HDF5 systems for training. Convert raw frame data to a supported format before training.
+Use a NumPy directory to inspect individual fields, an HDF5 group to
+keep several systems in one file, or an LMDB database for frame records
+of different sizes. In `training.training_data.systems` and
+`training.validation_data.systems`, use a path or a list of paths relative
+to the directory where you launch `dp train`.
 
-## NumPy format
+## NumPy
 
-In a system with the NumPy format, the system properties are stored as text files ending with `.raw`, such as `type.raw` and `type_map.raw`, under the system directory. If one needs to train a non-periodic system, an empty `nopbc` file should be put under the system directory. Both input and labeled frame properties are saved as the [NumPy binary data (NPY) files](https://numpy.org/doc/stable/reference/generated/numpy.lib.format.html#npy-format) ending with `.npy` in each of the `set.*` directories. Take an example, a system may contain the following files:
+The [VASP conversion](dpdata.md) produces this periodic system.
 
-```
-type.raw
-type_map.raw
-nopbc
-set.000/coord.npy
-set.000/energy.npy
-set.000/force.npy
-set.001/coord.npy
-set.001/energy.npy
-set.001/force.npy
-```
-
-We assume that the atom types do not change in all frames. It is provided by `type.raw`, which has one line with the types of atoms written one by one. The atom types should be integers. For example the `type.raw` of a system that has 2 atoms with 0 and 1:
-
-```bash
-$ cat type.raw
-0 1
+```text
+converted/water/
+├── type.raw
+├── type_map.raw
+└── set.000/
+    ├── box.npy
+    ├── coord.npy
+    ├── energy.npy
+    ├── force.npy
+    └── virial.npy
 ```
 
-Sometimes one needs to map the integer types to atom names. The mapping can be given by the file `type_map.raw`. For example
+Point `systems` at `converted/water`. The root contains the shared type
+information and boundary marker, if any. Each `set.*` directory contains
+a block of frames in [NumPy binary files](https://numpy.org/doc/stable/reference/generated/numpy.lib.format.html).
+For the six-atom frame above, `coord.npy` and `force.npy` each have shape
+`(1, 18)`. Check the [array conventions](system.md) before adding
+`set.001` or further fields.
 
-```bash
-$ cat type_map.raw
-O H
+## HDF5
+
+Use the same names as for NumPy. Each system is an HDF5 group, each set
+a subgroup, and each file a dataset. Use `#` to join the filename to an
+absolute group path. The following training-data entry selects the
+`/H2O` group from the [converted file](dpdata.md).
+
+```json
+{
+  "systems": [
+    "converted/water.hdf5#/H2O"
+  ],
+  "batch_size": 1
+}
 ```
 
-The type `0` is named by `"O"` and the type `1` is named by `"H"`.
+The atom types are in `/H2O/type.raw` and the forces in
+`/H2O/set.000/force.npy`. Providing the file path alone lets DeePMD-kit
+find the systems in the file. Select groups explicitly when the same file
+also contains validation data.
 
-For descriptors that support [mixed types](system.md#mixed-type), frames with different compositions can share one system.
+## Raw text
 
-## HDF5 format
+Convert raw text before training. Keep the system files `type.raw`,
+`type_map.raw` and, for isolated systems, `nopbc` at the root. Put one
+line per frame in each field file, for example `coord.raw`, `box.raw`,
+`energy.raw`, `force.raw` and `virial.raw`. Use the same order, frame count
+and units in every field. Each line of `force.raw` has three entries per
+atom, so two atoms have six entries.
 
-A system with the HDF5 format has the same structure as the NumPy format, but in an HDF5 file, a system is organized as an [HDF5 group](https://docs.h5py.org/en/stable/high/group.html). The file name of a NumPy file is the key in an HDF5 file, and the data is the value of the key. One needs to use `#` in a DP path to divide the path to the HDF5 file and the HDF5 path:
-
-```
-/path/to/data.hdf5#/H2O
-```
-
-Here, `/path/to/data.hdf5` is the file path and `/H2O` is the HDF5 path. All HDF5 paths should start with `/`. There should be some data in the `H2O` group, such as `/H2O/type.raw` and `/H2O/set.000/force.npy`.
-
-An HDF5 file with a large number of systems has better performance than multiple NumPy files in a large cluster.
-
-## Raw format and data conversion
-
-A raw system stores each property in a separate text file, with one line per frame.
-
-In the raw format, the property of one frame is provided per line, ending with `.raw`. Take an example, the default files that provide box, coordinate, force, energy and virial are `box.raw`, `coord.raw`, `force.raw`, `energy.raw` and `virial.raw`, respectively. Here is an example of `force.raw`:
-
-```bash
-$ cat force.raw
--0.724  2.039 -0.951  0.841 -0.464  0.363
-6.737  1.554 -5.587 -2.803  0.062  2.222
--1.968 -0.163  1.020 -0.225 -0.789  0.343
-```
-
-This `force.raw` contains 3 frames with each frame having the forces of 2 atoms, thus it has 3 lines and 6 columns. Each line provides all the 3 force components of 2 atoms in 1 frame. The first three numbers are the 3 force components of the first atom, while the second three numbers are the 3 force components of the second atom. Other files are organized similarly. The number of lines of all raw files should be identical.
-
-To convert a labeled raw system to NumPy with [`dpdata`](https://docs.deepmodeling.com/projects/dpdata/en/latest/), read the source directory and choose a separate output directory. The following example groups up to 2,000 frames in each set.
+With [dpdata](dpdata.md) installed, run this from the parent of a labeled
+`raw_system` directory. Choose an unused output path.
 
 ```python
 import dpdata
@@ -72,9 +69,44 @@ system = dpdata.LabeledSystem("raw_system", fmt="deepmd/raw")
 system.to("deepmd/npy", "npy_system", set_size=2000)
 ```
 
-## Optional LMDB label-availability index
+Use `npy_system` as the system path. Each set holds at most 2,000 frames.
 
-The MessagePack `__metadata__` record may carry exact label availability for each committed frame. For example, a producer can store the following Python mapping with `msgpack.packb(..., use_bin_type=True)`:
+## LMDB
+
+Run the DPA4.5 example from `examples/` in a fresh source checkout.
+Its training and validation entries point at separate databases in
+`datasets/water/lmdb/`. Evaluate all 20 validation frames after training.
+
+```sh
+dp train training/lmdb/input.json -o lmdb.out.json
+dp test -m lmdb/model.ckpt-2.pt -s datasets/water/lmdb/validation.lmdb -n 0
+```
+
+### Write frame records
+
+Encode records using MessagePack. Store a metadata mapping at
+`b"__metadata__"` with the number of committed frames in `nframes`. Include
+`type_map` for the element names and `frame_nlocs` for the atom count of
+each frame. Use zero-based frame keys encoded as bytes. The default
+`frame_idx_fmt` is `"012d"`, so the first key is `b"000000000000"`.
+
+For each frame, store `atom_types` with shape `(N,)`, `coords` with shape
+`(N, 3)` and, for periodic systems, `cells` with shape `(3, 3)`. The water
+example includes a scalar `energies` and an `(N, 3)` array of `forces`.
+Each array is a mapping with `type` (the NumPy dtype name), `shape`
+(the list of dimensions) and `data` (the raw bytes in C order).
+Use the same [units](system.md#inputs-and-labels) as in NumPy files.
+
+### Record missing labels
+
+An optional label is available when its data are present and its
+`find_*` flag, if supplied, is true. A missing force and a measured zero
+force must remain distinguishable. You can omit `label_availability`
+from the metadata and let the reader check each frame.
+
+To index available labels, use distinct lists of canonical field names.
+For example, this value of `label_availability` describes three frames
+with energy on all three and force only on the first and third.
 
 ```python
 label_availability = {
@@ -84,6 +116,13 @@ label_availability = {
 }
 ```
 
-`frame_ids` is a binary field with one zero-based unsigned index per original frame. Use the smallest of 1, 2, 4 or 8 bytes that can represent the largest signature index, in little-endian order. A uniform dataset can omit the field. An empty dataset can use empty signatures and an empty byte string.
+Use `force` for `forces` and exclude the flags themselves. Pack the
+metadata with `msgpack.packb(metadata, use_bin_type=True)`. Each entry in
+`frame_ids` is a zero-based unsigned signature index in little-endian
+order. Use the smallest width of 1, 2, 4 or 8 bytes that can represent
+the largest index. For a single signature, `frame_ids` is optional.
+For zero frames, use empty signatures and an empty byte string.
 
-A label is available when its payload exists and an explicit `find_*` flag, if present, is true. Use the reader's canonical names, for example `force` for `forces`. Exclude the `find_*` flags themselves from signatures. Writers must update the index with the successful frame transaction. Filtering must use original frame IDs or rebuild the index; merging must rebuild it or omit it completely. The index lets readers group frames by the availability of requested labels. Without it, readers determine the usable labels as each frame is decoded.
+Keep the index consistent with committed records. When filtering, retain
+the original frame indices or rebuild the index. When merging databases,
+rebuild it or omit it.

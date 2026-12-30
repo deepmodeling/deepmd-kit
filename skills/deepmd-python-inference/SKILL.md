@@ -1,81 +1,101 @@
 ---
 name: deepmd-python-inference
-description: Evaluate a DeePMD-kit energy model with DeepPot or dp test. Check coordinates, type mapping, batches, energies, forces and virials. Extract supported descriptors and embeddings or calculate model deviation.
-compatibility: Requires a compatible model file and DeePMD-kit. Checkpoints and exported PyTorch programs require PyTorch.
+description: Predict energy, forces and virial in Python. Select a model task, check held-out errors with dp test, extract features and measure model deviation.
 license: LGPL-3.0-or-later
 metadata:
   author: iProzd
-  version: '1.1'
   repository: https://github.com/deepmodeling/deepmd-kit
 ---
 
-# Run Python inference
+# Predict and verify energy, forces and virial
 
-Identify the requested quantity, model file, head and system. Check [model artifacts](references/model-artifacts.md) if the format or deployment requirements are unclear. The examples below use a single-head energy model trained on oxygen and hydrogen with no additional input fields.
+Use a trusted training checkpoint (`.pt`) directly or load an exported
+program (`.pte` or `.pt2`). For the CPU example, follow
+`dp skills read deepmd-train` through the restart. Run the commands and
+Python blocks from the resulting `water/` directory.
 
-## Predict a frame
+## Predict the first water frame
+
+```bash
+export DEVICE=cpu
+dp show model.ckpt-2.pt type-map observed-type --json
+```
+
+Check `tasks.Default.type-map`. The model assigns O to 0 and H to 1.
+`observed-type` lists elements seen during statistics collection and can
+have a different order. For a multi-task checkpoint, select the task
+before mapping the atoms. Read
+`dp skills read deepmd-python-inference references/model-artifacts.md`
+for task selection, input conditions, batches and atomic outputs.
 
 ```python
+from pathlib import Path
+
 import numpy as np
 from deepmd.infer import DeepPot
 
-coord = np.array([[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]]])
-cell = np.diag([10.0, 10.0, 10.0]).reshape(1, 9)
+data = Path("datasets/water/tiny")
+cells = np.load(data / "set.000/box.npy").reshape(-1, 9)
+coords = np.load(data / "set.000/coord.npy").reshape(len(cells), -1, 3)
+names = (data / "type_map.raw").read_text().split()
+indices = np.loadtxt(data / "type.raw", dtype=int, ndmin=1)
+assert indices.shape == (coords.shape[1],)
+assert np.all((0 <= indices) & (indices < len(names)))
 
-with DeepPot("model.ckpt.pt") as model:
-    type_map = model.get_type_map()
-    atype = np.array([type_map.index(symbol) for symbol in ("O", "H", "H")])
-    energy, force, virial = model.eval(coord, cell, atype)
+with DeepPot("model.ckpt-2.pt") as model:
+    order = model.get_type_map()
+    types = np.array([order.index(names[i]) for i in indices])
+    result = model.predict(coords[:1], cells[:1], types)
 
-print(energy, force, virial)
+energy, force, virial = result["energy"], result["force"], result["virial"]
+assert all(np.isfinite(x).all() for x in (energy, force, virial))
+print(energy.item(), force[0, 0], virial[0, 0])
 ```
 
-Use `None` in place of `cell` for a nonperiodic system. Coordinates and cell vectors are in Å. A periodic cell contains the three vectors in row-major order. Translate dataset type IDs through the dataset's element names into the model's ordered type map. Keep the original atom order.
+The script reads both frames and predicts only the first. It preserves
+atom order and maps each type by element name. A missing name means the
+model does not cover that species. For this two-step DPA4C Nano checkpoint,
+expect approximately the following values.
 
-| Output       | Shape                  | Unit |
-| ------------ | ---------------------- | ---- |
-| Total energy | `(nframes, 1)`         | eV   |
-| Force        | `(nframes, natoms, 3)` | eV/Å |
-| Virial       | `(nframes, 9)`         | eV   |
+| Field    | Shape for one frame | Printed value                                     |
+| -------- | ------------------- | ------------------------------------------------- |
+| `energy` | `(1, 1)`            | Total −29888.07 eV                                |
+| `force`  | `(1, 192, 3)`       | First oxygen `[0.09788, -0.07274, -0.01446]` eV/Å |
+| `virial` | `(1, 9)`            | First component (`xx`) −71.12 eV                  |
 
-Check finite values and dimensions. When the model provides them, `atomic=True` appends atomic energies and virials. A virial is an energy-valued tensor. Converting to stress requires the cell volume and the sign convention of the receiving interface.
+## Check the compiled model
 
-## Evaluate a batch
-
-Stack coordinates as `(nframes, natoms, 3)` and periodic cells as `(nframes, 9)`. A shared type vector has shape `(natoms,)`. For frame-dependent types, pass an array of shape `(nframes, natoms)` and `mixed_type=True` on a supporting model. Supply required frame and atomic parameters for the corresponding frames. Compare a frame evaluated alone with the same row of the batch.
-
-Open the model once per workload. For a multi-task checkpoint, pass the selected branch as `head="NAME"` when constructing `DeepPot`.
-
-## Extract features
-
-Use `model.eval_descriptor(coord, cell, atype)` inside the model context to obtain one descriptor per atom. The [training example](../deepmd-train/SKILL.md) produces a DeepPot-SE checkpoint that supports both commands below. Replace `system` with the path to an evaluation system.
-
-```bash
-dp eval-desc -m model.ckpt.pt -s system -o descriptors
-dp embed -m model.ckpt.pt -s system -o embedding.hdf5
-```
-
-`eval-desc` writes one NumPy array per system with shape `(nframes, natoms, ndesc)`. For a non-spin model with stored weights and a compatible fitting network, `embed` saves descriptors, atomic features, structural features and atom types to HDF5. Use `--task NAME` for multi-task checkpoints.
-
-## Calculate model deviation
-
-Use independently trained energy models with the same ordered type map and compatible labels. With the arrays above, compare two models as follows.
+If you have already frozen `model.pt2` from this checkpoint on CPU,
+continue in the same session. Otherwise follow `dp skills read deepmd-freeze`
+first. The tolerances below apply to this single-precision water example.
 
 ```python
-from deepmd.infer import DeepPot, calc_model_devi
+with DeepPot("model.pt2") as archive:
+    assert archive.get_type_map() == order
+    frozen = archive.predict(coords[:1], cells[:1], types)
 
-with DeepPot("model_0.pt") as first, DeepPot("model_1.pt") as second:
-    assert first.get_type_map() == second.get_type_map() == type_map
-    deviation = calc_model_devi(coord, cell, atype, [first, second])
-print(deviation)
+for key, atol in (("energy", 1e-4), ("force", 1e-5), ("virial", 1e-4)):
+    print(key, np.max(np.abs(frozen[key] - result[key])))
+    np.testing.assert_allclose(
+        frozen[key], result[key], rtol=0, atol=atol, equal_nan=False
+    )
 ```
 
-Each row contains the step index, maximum, minimum and average virial deviation, the corresponding force statistics and the energy deviation. Ensemble agreement measures model spread. Use independent labels to estimate prediction errors.
+Expect all three checks to pass. If one fails, verify the checkpoint
+step, task, input conditions, precision and target device. The printed
+values are maximum absolute differences in eV, eV/Å and eV respectively.
+The two frames are training examples. Use independent data for accuracy.
 
-## Compare with labels
+## Choose the next operation
 
-```bash
-dp test -m model.ckpt.pt -s test_system -n 30 -d sample
-```
-
-Check the number of frames and the labels actually present. A bounded sample checks the interface. For final metrics, follow the [held-out evaluation guide](references/held-out-evaluation.md).
+| Task                                                                   | Read in the installed environment                                          |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| Run `dp test` on held-out systems, verify coverage and diagnose errors | `dp skills read deepmd-python-inference references/held-out-evaluation.md` |
+| Extract descriptors, atomic features or frame sums                     | `dp skills read deepmd-python-inference references/features.md`            |
+| Find structures where models disagree and compare with labels          | `dp skills read deepmd-python-inference references/model-deviation.md`     |
+| Verify charge and spin multiplicity on isolated molecules              | `dp skills read deepmd-data references/molecules.md`                       |
+| Evaluate magnetic, long-range or curvature models                      | `dp skills read deepmd-interactions`                                       |
+| Predict tensors, properties or electronic quantities                   | `dp skills read deepmd-properties`                                         |
+| Compare the checkpoint with a CPU export on the same frame             | `dp skills read deepmd-freeze`                                             |
+| Check a compressed GPU export and its target                           | `dp skills read deepmd-freeze references/gpu.md`                           |
+| Check a simulator against the Python result                            | `dp skills read deepmd-simulation` or `dp skills read lammps-deepmd`       |

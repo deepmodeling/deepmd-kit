@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Reduce fitting outputs on a flat, optionally padded graph node axis."""
+
+from __future__ import (
+    annotations,
+)
+
+from typing import (
+    TYPE_CHECKING,
+)
+
+import array_api_compat
+
+from deepmd.dpmodel.common import (
+    GLOBAL_ENER_FLOAT_PRECISION,
+    RESERVED_PRECISION_DICT,
+    get_xp_precision,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    frame_id_from_n_node,
+    node_ownership_mask,
+    node_validity_mask,
+    segment_sum,
+)
+from deepmd.dpmodel.output_def import (
+    ModelOutputDef,
+    check_deriv,
+    get_reduce_name,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
+
+    from deepmd.dpmodel.array_api import (
+        Array,
+    )
+    from deepmd.dpmodel.neighbor.graph import (
+        NeighborGraph,
+    )
+    from deepmd.dpmodel.output_def import (
+        FittingOutputDef,
+    )
+
+
+def reduce_atomic_outputs(
+    fit_ret: dict[str, Array],
+    fit_output_def: FittingOutputDef,
+    n_node: Array,
+    *,
+    node_capacity: int,
+    mask: Array | None = None,
+    n_local: Array | None = None,
+    scalar_sum: Callable[[Array, Array], Array] | None = None,
+) -> dict[str, Array]:
+    """Reduce only the participating owned nodes of each frame.
+
+    The per-node outputs retain their input layout. A halo node contributes
+    no local energy but may receive a force from an owned center. Intensive
+    means count the same sites as the numerator. An empty frame contributes
+    zero, with a zero pullback to every input row.
+
+    Parameters
+    ----------
+    fit_ret
+        Node predictions with shape (N, *shape) on a shared node axis.
+        An atomic model has already zeroed every row excluded by its
+        ``mask`` output. The mask supplies the denominator of a mean.
+    fit_output_def
+        Fitting fields, component shapes and reductions.
+    n_node
+        Counts with shape (nf,), including halo nodes and excluding padding.
+    node_capacity
+        Input node-axis extent N, including padding.
+    mask
+        Optional selection with shape (N,) to apply to raw fitting rows.
+    n_local
+        Optional lengths of the owned prefixes with shape (nf,).
+    scalar_sum
+        Optional segmented reduction of scalar rows with shape (N, 1).
+        It consumes the frame counts directly and ignores trailing padding.
+    """
+    result = dict(fit_ret)
+    fields = [field for field in fit_output_def.get_data().values() if field.reducible]
+    if not fields:
+        return result
+
+    xp = array_api_compat.array_namespace(n_node)
+    dtype = get_xp_precision(xp, RESERVED_PRECISION_DICT[GLOBAL_ENER_FLOAT_PRECISION])
+    nf = n_node.shape[0]
+    # Counts and scalar predictions share the same frame reduction. Explicit
+    # node indices are needed only for halo ownership or an indexed scatter.
+    if any(field.shape != [1] for field in fields):
+        scalar_sum = None
+    frame = None
+    valid = None
+    if n_local is not None or scalar_sum is None:
+        frame = frame_id_from_n_node(n_node, n_total=node_capacity)
+        valid = (
+            node_validity_mask(n_node, node_capacity)
+            if n_local is None
+            else node_ownership_mask(n_node, n_local, node_capacity, frame_id=frame)
+        )
+    # A raw selection filters both values and counts. Finalized atomic
+    # predictions need their participation mask only to count a mean.
+    participants = mask
+    if participants is None and any(field.intensive for field in fields):
+        participants = fit_ret.get("mask")
+    if participants is not None:
+        live = xp.reshape(
+            xp.astype(participants, xp.bool, copy=False), (node_capacity,)
+        )
+        participants = live if valid is None else valid & live
+        if mask is not None:
+            valid = participants
+
+    def sum_rows(data: Array) -> Array:
+        if scalar_sum is not None:
+            total = scalar_sum(xp.reshape(data, (node_capacity, 1)), n_node)
+            return xp.reshape(total, (nf, *data.shape[1:]))
+        return segment_sum(data, frame, nf)
+
+    count = None
+    for field in fields:
+        values = xp.astype(fit_ret[field.name], dtype, copy=False)
+        trailing = (1,) * (values.ndim - 1)
+        if valid is not None:
+            keep = xp.reshape(valid, (node_capacity, *trailing))
+            values = xp.where(keep, values, 0.0)
+        total = sum_rows(values)
+        if field.intensive:
+            if count is None:
+                if participants is None:
+                    sizes = n_node if n_local is None else n_local
+                    count = xp.astype(sizes, dtype)
+                else:
+                    count = sum_rows(xp.astype(participants, dtype))
+                count = xp.clip(count, min=1.0)
+            total = total / xp.reshape(count, (nf, *trailing))
+        result[get_reduce_name(field.name)] = total
+    return result
+
+
+def fit_output_to_model_output_graph(
+    fit_ret: dict[str, Array],
+    fit_output_def: FittingOutputDef,
+    graph: NeighborGraph,
+    mask: Array | None = None,
+    n_local: Array | None = None,
+) -> dict[str, Array]:
+    """Return reference predictions with unavailable derivatives set to None."""
+    if n_local is None and (mask is not None or "mask" not in fit_ret):
+        n_local = graph.n_local
+    result = reduce_atomic_outputs(
+        fit_ret,
+        fit_output_def,
+        graph.n_node,
+        node_capacity=next(iter(fit_ret.values())).shape[0],
+        mask=mask,
+        n_local=n_local,
+    )
+    for field in ModelOutputDef(fit_output_def).get_data().values():
+        if check_deriv(field):
+            result[field.name] = None
+    return result

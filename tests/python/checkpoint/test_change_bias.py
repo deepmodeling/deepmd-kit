@@ -1,0 +1,410 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+import os
+import shutil
+import tempfile
+import unittest
+from copy import (
+    deepcopy,
+)
+from pathlib import (
+    Path,
+)
+
+import numpy as np
+import pytest
+import torch
+
+from deepmd.checkpoint import (
+    load_model_state,
+    select_checkpoint_head,
+)
+from deepmd.cli.main import (
+    main,
+)
+from deepmd.dpmodel.common import (
+    to_numpy_array,
+)
+from deepmd.execution.runtime.env import (
+    DEVICE,
+)
+from deepmd.infer import (
+    DeepPot,
+)
+from deepmd.model import (
+    get_model,
+    restore_model_state,
+)
+from deepmd.train.prepare.bias import (
+    change_model_out_bias,
+    change_model_out_bias_by_task,
+)
+from deepmd.train.tasks import (
+    TrainingTask,
+)
+from deepmd.train.workflow import (
+    get_trainer,
+    resolve_training,
+)
+
+from ...cases.paths import (
+    EXAMPLES,
+)
+from ...cases.training import (
+    _make_config,
+)
+
+_WATER = EXAMPLES / "datasets" / "water" / "tiny"
+
+
+def _water_config() -> dict:
+    """Fit a small SE-A model to two periodic frames of water."""
+    config = _make_config(str(_WATER), numb_steps=1)
+    config["training"].pop("validation_data")
+    return config
+
+
+def _make_multitask_config() -> dict:
+    """Split the single-task config into two branches that share its descriptor."""
+    config = _water_config()
+    model = config.pop("model")
+    loss = config.pop("loss")
+    training = config["training"]
+    data = {"training_data": training.pop("training_data")}
+    branches = ("model_1", "model_2")
+    config["model"] = {
+        "shared_dict": {
+            "type_map": model["type_map"],
+            "descriptor": model["descriptor"],
+        },
+        "model_dict": {
+            branch: {
+                "type_map": "type_map",
+                "descriptor": "descriptor",
+                "fitting_net": deepcopy(model["fitting_net"]),
+                "data_stat_nbatch": 1,
+            }
+            for branch in branches
+        },
+    }
+    config["loss_dict"] = {branch: deepcopy(loss) for branch in branches}
+    training["model_prob"] = dict.fromkeys(branches, 1.0)
+    training["data_dict"] = {branch: deepcopy(data) for branch in branches}
+    return config
+
+
+def _train(config: dict, directory: str) -> None:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(directory)
+        config, links, _ = resolve_training(config)
+        get_trainer(config, shared_links=links).run()
+
+
+def _load_model(path: str) -> torch.nn.Module:
+    selected = select_checkpoint_head(load_model_state(path))
+    return restore_model_state(selected.state)
+
+
+class TestChangeBias(unittest.TestCase):
+    """Verify output corrections from ``dp change-bias``."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmpdir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.tmpdir)
+        config = _water_config()
+        config["model"]["preset_out_bias"] = {"energy": [-10.0, -13.6]}
+        _train(config, cls.tmpdir)
+        cls.model_path = os.path.join(cls.tmpdir, "model.ckpt.pt")
+
+        # A checkpoint may already carry a downstream-adjusted finite bias.
+        checkpoint = torch.load(cls.model_path, map_location="cpu", weights_only=True)
+        bias = checkpoint["model"]["model.Default.atomic_model.out_bias"]
+        cls.original_bias = np.array([7.0, 8.0]).reshape(bias.shape)
+        bias.copy_(torch.as_tensor(cls.original_bias))
+        torch.save(checkpoint, cls.model_path)
+
+    def test_default_bias_helper_preserves_preset_behavior(self) -> None:
+        model = _load_model(self.model_path)
+        np.testing.assert_allclose(
+            to_numpy_array(model.get_out_bias()), self.original_bias
+        )
+        sampled = [{"atype": np.array([[0, 1]], dtype=np.int32)}]
+        change_model_out_bias(model, sampled)
+        np.testing.assert_allclose(
+            to_numpy_array(model.get_out_bias()).reshape(-1), [-10.0, -13.6]
+        )
+
+    def test_change_bias_with_data(self) -> None:
+        """Refit the stored offsets to the energy residuals of both frames."""
+        data = _WATER
+        types = np.loadtxt(data / "type.raw", dtype=int)
+        coords = np.load(data / "set.000" / "coord.npy")
+        boxes = np.load(data / "set.000" / "box.npy")
+        labels = np.load(data / "set.000" / "energy.npy").reshape(-1, 1)
+        with DeepPot(self.model_path) as potential:
+            energies = potential.eval(coords, boxes, types)[0]
+        counts = np.tile(np.bincount(types), (len(labels), 1))
+        shift, *_ = np.linalg.lstsq(counts, labels - energies, rcond=None)
+        expected = self.original_bias + shift.reshape(self.original_bias.shape)
+        self.assertFalse(np.allclose(expected, self.original_bias))
+
+        systems = Path(self.tmpdir) / "systems.txt"
+        systems.write_text(f"{data}\n")
+        for option, path in (("-s", data), ("-f", systems)):
+            output = os.path.join(self.tmpdir, f"bias{option}.pt")
+            main(["change-bias", self.model_path, option, str(path), "-o", output])
+            model = _load_model(output)
+            np.testing.assert_allclose(
+                to_numpy_array(model.get_out_bias()), expected, rtol=1e-10, atol=1e-10
+            )
+            self.assertEqual(
+                model.atomic_model.preset_out_bias, {"energy": [[-10.0], [-13.6]]}
+            )
+
+    def test_set_bias_uses_all_copies_per_system(self) -> None:
+        """Each single-atom system fits its own copy-weighted mean energy."""
+        root = Path(self.tmpdir) / "weighted"
+        for atype, copies in enumerate(([2, 1], [4, 1])):
+            system = root / str(atype)
+            folder = system / "set.000"
+            folder.mkdir(parents=True)
+            (system / "type.raw").write_text(f"{atype}\n")
+            (system / "type_map.raw").write_text("O H\n")
+            (system / "nopbc").touch()
+            np.save(folder / "coord.npy", np.zeros((2, 3)))
+            np.save(folder / "energy.npy", [0.0, 3.0])
+            np.save(folder / "numb_copy.npy", copies)
+
+        output = Path(self.tmpdir) / "weighted.pt"
+        args = ["change-bias", self.model_path, "-m", "set", "-n", "0"]
+        main([*args, "-s", str(root), "-o", str(output)])
+        model = _load_model(str(output))
+        np.testing.assert_allclose(
+            to_numpy_array(model.get_out_bias()).ravel(), [1.0, 0.6]
+        )
+
+    def test_change_bias_with_user_defined(self) -> None:
+        user_bias = [0.1, 3.2]
+        output_path = os.path.join(self.tmpdir, "model_user_bias.pt")
+        main(
+            [
+                "change-bias",
+                self.model_path,
+                "-b",
+                *map(str, user_bias),
+                "-o",
+                output_path,
+            ]
+        )
+        updated_model = _load_model(output_path)
+        updated_bias = to_numpy_array(updated_model.get_out_bias())
+        expected_bias = np.array(user_bias).reshape(updated_bias.shape)
+        np.testing.assert_allclose(updated_bias, expected_bias)
+
+        coords = np.array([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+        types = [0, 1, 1]
+        energies = []
+        for checkpoint in (self.model_path, output_path):
+            frozen = checkpoint + ".pte"
+            main(["freeze", "-c", checkpoint, "-o", frozen])
+            energy, _, _ = DeepPot(frozen).eval(coords, None, types)
+            energies.append(energy)
+        shift = (expected_bias - self.original_bias).ravel()[types].sum()
+        np.testing.assert_allclose(energies[1] - energies[0], shift, atol=1e-6)
+
+    def test_change_bias_rejects_frozen_output(self) -> None:
+        for suffix in (".pte", ".pt2"):
+            with self.subTest(suffix=suffix):
+                output = Path(self.tmpdir) / ("existing" + suffix)
+                output.write_bytes(b"existing deployment")
+                with self.assertRaisesRegex(ValueError, "dp freeze"):
+                    main(
+                        [
+                            "change-bias",
+                            self.model_path,
+                            "-b",
+                            "0.1",
+                            "3.2",
+                            "-o",
+                            str(output),
+                        ]
+                    )
+                self.assertEqual(output.read_bytes(), b"existing deployment")
+
+    def test_change_bias_preserves_checkpoint_storage_aliases(self) -> None:
+        alias_path = os.path.join(self.tmpdir, "model_alias.pt")
+        output_path = os.path.join(self.tmpdir, "model_alias_user_bias.pt")
+        state_dict = torch.load(self.model_path, map_location=DEVICE, weights_only=True)
+        model_state = state_dict["model"]
+        key = "model.Default.atomic_model.descriptor.davg"
+        peer_key = "model.Default.atomic_model.descriptor.dstd"
+        self.assertIn(key, model_state)
+        self.assertIn(peer_key, model_state)
+        model_state[peer_key] = model_state[key]
+        # An auxiliary view of the changed tensor must follow the in-place
+        # edit, including when calibration runs on an accelerator.
+        state_dict["bias_view"] = model_state[
+            "model.Default.atomic_model.out_bias"
+        ].view(-1)
+        torch.save(state_dict, alias_path)
+
+        user_bias = [0.1, 3.2]
+        main(["change-bias", alias_path, "-b", *map(str, user_bias), "-o", output_path])
+        updated = torch.load(output_path, weights_only=True)
+        updated_state = updated["model"]
+        self.assertEqual(
+            updated_state[key].untyped_storage().data_ptr(),
+            updated_state[peer_key].untyped_storage().data_ptr(),
+        )
+        updated_bias = updated_state["model.Default.atomic_model.out_bias"]
+        self.assertEqual(updated_bias.device.type, "cpu")
+        self.assertEqual(updated_bias.data_ptr(), updated["bias_view"].data_ptr())
+        expected_bias = torch.as_tensor(
+            user_bias, dtype=updated_bias.dtype, device=updated_bias.device
+        ).view(updated_bias.shape)
+        torch.testing.assert_close(updated_bias, expected_bias)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "output_suffix", "exists"),
+    [(".pte", ".pt", False), (".pt2", ".pt", True), (".pte", ".pt2", True)],
+)
+def test_change_bias_rejects_frozen_input(
+    tmp_path: Path, suffix: str, output_suffix: str, exists: bool
+) -> None:
+    frozen = tmp_path / f"input{suffix}"
+    frozen.write_bytes(b"invalid archive")
+    output = tmp_path / f"output{output_suffix}"
+    if exists:
+        output.write_bytes(b"existing content")
+    with pytest.raises(ValueError, match=r"original \.pt checkpoint.*dp freeze"):
+        main(
+            [
+                "change-bias",
+                str(frozen),
+                "-f",
+                str(tmp_path / "missing-data"),
+                "-o",
+                str(output),
+            ]
+        )
+    if exists:
+        assert output.read_bytes() == b"existing content"
+    else:
+        assert not output.exists()
+
+
+def test_bias_adjustment_with_frame_parameters() -> None:
+    """Only absolute bias fitting recomputes the frame parameter statistics."""
+    config = _water_config()["model"]
+    config["descriptor"]["sel"] = [1, 1]
+    config["fitting_net"]["numb_fparam"] = 1
+    model = get_model(config).to(DEVICE).eval()
+    fitting = model.get_fitting_net()
+    # Both H atoms compete for one slot at O in the first frame.
+    # Both O atoms compete for one slot at H in the second.
+    coord = np.array([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [0.0, 1.2, 0.0]]] * 2)
+    atype = np.array([[0, 1, 1], [0, 0, 1]])
+    sample = {
+        "coord": coord,
+        "atype": atype,
+        "natoms": np.array([[3, 3, 1, 2], [3, 3, 2, 1]]),
+        "fparam": np.array([[1.0], [5.0]]),
+        "find_fparam": True,
+        "energy": np.array([[5.0], [4.0]]),
+        "find_energy": True,
+    }
+    change_model_out_bias(model, [sample], "set-by-statistic")
+    np.testing.assert_allclose(to_numpy_array(fitting.fparam_avg), [3.0])
+    np.testing.assert_allclose(to_numpy_array(model.get_out_bias()).ravel(), [1.0, 2.0])
+
+    # Opposite residuals require opposite changes of 2 eV per O and -1 eV per H.
+    sample["fparam"] = np.array([[2.0], [8.0]])
+    prediction = model(
+        torch.as_tensor(coord, device=DEVICE),
+        torch.as_tensor(atype, device=DEVICE),
+        fparam=torch.as_tensor(sample["fparam"], device=DEVICE),
+    )
+    energy = to_numpy_array(prediction["energy"])
+    residual = np.array([[0.0], [3.0]])
+    first = TrainingTask("first", model, None)
+    second = TrainingTask("second", deepcopy(model), None)
+    first.sample = lambda: [{**sample, "energy": energy + residual}]
+    second.sample = lambda: [{**sample, "energy": energy - residual}]
+    change_model_out_bias_by_task([first, second])
+    for task, bias in ((first, [3.0, 1.0]), (second, [-1.0, 3.0])):
+        fitting = task.model.get_fitting_net()
+        np.testing.assert_allclose(to_numpy_array(fitting.fparam_avg), [3.0])
+        np.testing.assert_allclose(
+            to_numpy_array(task.model.get_out_bias()).ravel(), bias
+        )
+
+
+class TestChangeBiasMultiTask(unittest.TestCase):
+    """Test dp change-bias on one branch of a multi-task checkpoint."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmpdir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.tmpdir)
+        cls.data_file = str(_WATER)
+        _train(_make_multitask_config(), cls.tmpdir)
+        cls.model_path = os.path.join(cls.tmpdir, "model.ckpt.pt")
+        cls.state = load_model_state(cls.model_path)
+
+    @staticmethod
+    def _shared_storage(state: dict) -> list[list[str]]:
+        """The groups of tensors of a state that share their storage."""
+        groups: dict[int, list[str]] = {}
+        for key, value in state.items():
+            if torch.is_tensor(value):
+                groups.setdefault(value.untyped_storage().data_ptr(), []).append(key)
+        return sorted(sorted(keys) for keys in groups.values() if len(keys) > 1)
+
+    def _changed(self, output_path: str) -> dict[str, torch.Tensor]:
+        """The tensors that a changed checkpoint does not share with the input."""
+        updated = load_model_state(output_path)
+        self.assertEqual(set(updated), set(self.state))
+        self.assertEqual(updated["_extra_state"], self.state["_extra_state"])
+        # The branches keep the tensors they share.
+        shared = self._shared_storage(self.state)
+        self.assertTrue(shared)
+        self.assertEqual(self._shared_storage(updated), shared)
+        return {
+            key: value
+            for key, value in updated.items()
+            if key != "_extra_state" and not torch.equal(value, self.state[key])
+        }
+
+    def test_user_defined_bias_changes_one_branch(self) -> None:
+        output_path = os.path.join(self.tmpdir, "model_user_bias.pt")
+        user_bias = [0.1, 3.2]
+        args = ["change-bias", self.model_path, "--task", "model_1"]
+        main([*args, "-b", *map(str, user_bias), "-o", output_path])
+        changed = self._changed(output_path)
+        self.assertEqual(list(changed), ["model.model_1.atomic_model.out_bias"])
+        np.testing.assert_allclose(
+            to_numpy_array(changed["model.model_1.atomic_model.out_bias"]).reshape(-1),
+            user_bias,
+        )
+
+    def test_data_changes_one_branch(self) -> None:
+        output_path = os.path.join(self.tmpdir, "model_data_bias.pt")
+        # ``--model-branch`` and ``--head`` are aliases of ``--task``.
+        args = ["change-bias", self.model_path, "--model-branch", "model_2"]
+        main([*args, "-s", self.data_file, "-o", output_path])
+        changed = self._changed(output_path)
+        self.assertIn("model.model_2.atomic_model.out_bias", changed)
+        for key in changed:
+            self.assertTrue(key.startswith("model.model_2.atomic_model.out_"), key)
+
+    def test_branch_is_required(self) -> None:
+        output_path = os.path.join(self.tmpdir, "model_refused.pt")
+        for branch in ([], ["--head", "model_3"]):
+            args = ["change-bias", self.model_path, *branch]
+            with self.assertRaisesRegex(ValueError, "--task"):
+                main([*args, "-b", "0.1", "3.2", "-o", output_path])
+
+
+if __name__ == "__main__":
+    unittest.main()

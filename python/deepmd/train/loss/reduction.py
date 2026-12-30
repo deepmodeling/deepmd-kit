@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Label availability and reductions for frame, atom and pair objectives.
+
+Optional labels carry a scalar availability flag for a homogeneous batch or
+a boolean vector for a mixed batch. A term requiring several labels uses
+their intersection, restricted to real frames. Each objective keeps its own
+count. Missing data is masked before nonlinear operations so placeholders
+cannot affect values or gradients.
+
+* Frame labels (energy, virial, generalized force) have a fixed component
+  count. Each valid frame contributes one component mean.
+* Atomic labels (force, atomic energy, local spectra and tensors) are pooled
+  across frames. For ``d`` components per site and frame sums ``S_f``, the
+  denominator is ``d * sum_f(N_f)``. Averaging individual frame means would
+  instead overweight atoms in smaller frames. The conventions coincide when
+  all frame sizes agree.
+* A Cartesian Hessian labels pairs of atoms. Each matrix is normalized by
+  its own number of entries before averaging over frames, avoiding a
+  quadratic dependence of the frame weight on its size.
+
+The Array API implementation preserves device placement and differentiation.
+"""
+
+from collections.abc import (
+    Mapping,
+)
+from typing import (
+    Any,
+)
+
+import array_api_compat
+
+from deepmd.dpmodel.array_api import (
+    Array,
+)
+from deepmd.dpmodel.neighbor.graph.graph import (
+    frame_id_from_n_node,
+)
+from deepmd.dpmodel.neighbor.graph.segment import (
+    segment_sum,
+)
+from deepmd.evaluation.reduction import (
+    as_mask,
+)
+
+
+def frame_atom_counts(
+    model: Mapping[str, Array], dtype: Any, frame_id: Array | None = None
+) -> Array | None:
+    """Count included sites per frame, or return None for a uniform dense batch."""
+    mask = model.get("mask")
+    n_node = model.get("n_node")
+    if mask is None:
+        if n_node is None:
+            return None
+        xp = array_api_compat.array_namespace(n_node)
+        return xp.astype(n_node, dtype, copy=False)
+    xp = array_api_compat.array_namespace(mask)
+    included = xp.astype(mask, dtype, copy=False)
+    if n_node is None:
+        return xp.sum(included, axis=-1)
+    if frame_id is None:
+        frame_id = frame_id_from_n_node(n_node, n_total=mask.shape[0])
+    return segment_sum(xp.reshape(included, (-1,)), frame_id, n_node.shape[0])
+
+
+def label_atoms(
+    frames: Array | bool,
+    mask: Array | None,
+    natoms: int,
+    frame_id: Array | None = None,
+) -> Array | bool:
+    """Map frame availability to the flat node axis and intersect site validity.
+
+    A rectangular frame occupies ``natoms`` consecutive rows. In a ragged
+    batch each row carries the index of its source frame in ``frame_id``.
+    Homogeneous labels require neither a gather nor an expanded frame mask.
+    """
+    nodes = frames
+    if getattr(frames, "ndim", 0):
+        xp = array_api_compat.array_namespace(frames)
+        if frame_id is None:
+            if mask is not None:
+                active = xp.reshape(as_mask(mask), (frames.shape[0], -1))
+                return xp.reshape(active & frames[:, None], (-1,))
+            nodes = xp.reshape(
+                xp.broadcast_to(frames[:, None], (frames.shape[0], natoms)), (-1,)
+            )
+        else:
+            nodes = xp.take(frames, frame_id, axis=0)
+    if mask is None:
+        return nodes
+    xp = array_api_compat.array_namespace(mask)
+    active = xp.reshape(as_mask(mask), (-1,))
+    return active if nodes is True else active & nodes
+
+
+def mask_rows(values: Array, mask: Array | bool | None, *, fill: float = 0.0) -> Array:
+    """Fill unobserved rows before nonlinear operations and differentiation.
+
+    A scalar mask applies to every row. Selecting the residual before squaring
+    prevents a nonfinite placeholder from entering the derivative of a square.
+    """
+    if mask is None or mask is True:
+        return values
+    xp = array_api_compat.array_namespace(values)
+    if mask is False:
+        mask = xp.zeros((), dtype=xp.bool, device=array_api_compat.device(values))
+    if mask.ndim:
+        mask = xp.reshape(mask, (-1,) + (1,) * (values.ndim - 1))
+    return xp.where(mask, values, fill)
+
+
+def observed_mean(elem: Array, rows: Array | bool | None) -> Array:
+    """Average errors whose missing rows are already zero.
+
+    ``elem`` has shape (N,) or (N, d). Nonlinear errors are evaluated on
+    selected residuals, so the mask is needed only for the denominator.
+    """
+    xp = array_api_compat.array_namespace(elem)
+    if 0 in elem.shape:
+        return xp.sum(elem)
+    if not getattr(rows, "ndim", 0):
+        return xp.mean(elem)
+    # A single force batch can exceed the finite FP16 range in its
+    # component count alone. Accumulate the numerator at the same precision.
+    dtype = xp.float32 if xp.finfo(elem.dtype).bits < 32 else elem.dtype
+    # A single scalar has denominator one even for an empty selection.
+    if elem.shape == (1,):
+        return xp.reshape(xp.astype(elem, dtype, copy=False), ())
+    count = xp.sum(xp.astype(rows, dtype, copy=False))
+    if elem.ndim > 2:
+        elem = xp.reshape(elem, (elem.shape[0], -1))
+    if elem.ndim == 2:
+        count = count * elem.shape[1]
+    # Empty selections have a zero numerator. The denominator stays positive
+    # even in reverse-mode differentiation of an empty selection.
+    return xp.sum(elem, dtype=dtype) / xp.clip(count, 1.0, None)
+
+
+def safe_vector_norm(value: Array, axis: int = -1) -> Array:
+    """Return the Euclidean norm with the zero subgradient at the origin.
+
+    The square root sees a strictly positive argument even for a zero vector,
+    keeping masked padding differentiable under nested reverse-mode transforms.
+    Nonzero vectors retain the exact Euclidean norm without an epsilon offset.
+    """
+    xp = array_api_compat.array_namespace(value)
+    return safe_sqrt(xp.sum(value * value, axis=axis))
+
+
+def safe_sqrt(squared: Array) -> Array:
+    """Take the square root with a finite zero derivative at the origin."""
+    xp = array_api_compat.array_namespace(squared)
+    zero = squared == 0
+    safe_squared = xp.where(zero, xp.ones_like(squared), squared)
+    return xp.where(zero, xp.zeros_like(squared), xp.sqrt(safe_squared))
+
+
+def absolute_error(value: Array) -> Array:
+    """Return absolute real residuals with the zero subgradient at exact fits.
+
+    Strict signs make the derivative convention independent of the backend's
+    ``abs`` implementation. An exactly fitted label contributes no gradient.
+    """
+    xp = array_api_compat.array_namespace(value)
+    return xp.where(
+        value == 0, xp.zeros_like(value), xp.where(value > 0, value, -value)
+    )
+
+
+def smooth_l1_error(residual: Array, beta: float) -> Array:
+    """Evaluate smooth L1 elementwise with a nonnegative transition point.
+
+    At beta zero, the loss is the absolute error with zero subgradient at
+    an exact fit. Branching on the scalar beta keeps division by zero out
+    of the gradient graph even for an unselected quadratic branch.
+    """
+    if beta == 0:
+        return absolute_error(residual)
+    xp = array_api_compat.array_namespace(residual)
+    magnitude = xp.abs(residual)
+    return xp.where(magnitude < beta, 0.5 * residual**2 / beta, magnitude - 0.5 * beta)
+
+
+def mask_pairs(elem: Array, mask: Array, ncomp: int) -> Array:
+    """Exclude rows and columns belonging to absent sites of a pair matrix."""
+    xp = array_api_compat.array_namespace(elem)
+    nf, natoms = mask.shape
+    active = as_mask(mask)
+    pairs = active[:, :, None, None, None] & active[:, None, None, :, None]
+    matrix = xp.reshape(elem, (nf, natoms, ncomp, natoms, ncomp))
+    return xp.reshape(xp.where(pairs, matrix, 0.0), elem.shape)

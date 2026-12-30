@@ -1,0 +1,156 @@
+# Adapt fixed DPA features or train a property head
+
+Install the optional dependencies in the environment that runs DeePMD-kit.
+
+```bash
+python -m pip install 'deepmd-kit[dpa-adapt]'
+```
+
+The command `dpa-adapt` and the Python package `dpa_adapt` use the same
+workflows. Inspect the source with `dp show source.pt --json`. Choose a
+checkpoint with a descriptor covering the data elements and conditions.
+Use `--model-branch NAME` for a multi-task source, or `--aux-branch NAME`
+for joint training.
+
+| `fit --strategy`           | What is trained                                                      | Output and evaluation                                |
+| -------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------- |
+| `frozen_sklearn` (default) | Regressor on pooled, fixed features                                  | `.pth` bundle for `dpa-adapt predict` and `evaluate` |
+| `frozen_head`              | New property fitting with a fixed descriptor                         | `.pt` checkpoint for `dp test`                       |
+| `finetune`                 | New property fitting and the descriptor together                     | `.pt` checkpoint for `dp test`                       |
+| `mft`                      | Joint downstream and auxiliary energy tasks with a shared descriptor | Multi-task `.pt` for `dp test --task`                |
+
+For ordinary energy and force fine-tuning use `dp train --finetune`.
+Regressing a scalar energy from pooled features does not provide a force
+field. Only load trusted predictor bundles, since loading a serialized
+estimator can execute Python code. Preserve the referenced source
+checkpoint at the same path.
+
+## Fit and check a regressor offline
+
+In `water/` after `dp skills read deepmd-train`, use total energies in
+eV as an example scalar label. The two training frames serve only to
+check the data flow. A research evaluation needs independent systems.
+
+```bash
+dpa-adapt data validate --data datasets/water/tiny
+dpa-adapt fit --pretrained model.ckpt-2.pt --train-data datasets/water/tiny \
+    --target-key energy --predictor rf --pooling sum --output total.pth
+dpa-adapt predict --model total.pth --data datasets/water/tiny --output total.npy
+dpa-adapt evaluate --model total.pth --data datasets/water/tiny
+python - <<'PY'
+import numpy as np
+
+y = np.load("datasets/water/tiny/set.000/energy.npy").reshape(-1, 1)
+pred = np.load("total.npy")
+assert pred.shape == y.shape == (2, 1) and np.isfinite(pred).all()
+print("RMSE in eV", np.sqrt(np.mean((pred - y) ** 2)))
+PY
+```
+
+Check that the error matches the reported RMSE at the printed precision.
+MAE and RMSE have label units. R² is dimensionless and undefined for
+constant reference labels.
+
+Use `rf` for a random forest, `ridge` or `linear` for Ridge regression,
+and `mlp` for a multilayer perceptron. For `d` features per real atom,
+`mean` and `sum` give `d` columns per frame. `mean+std` appends sample
+standard deviations, zero for a single atom. `mean+std+max+min` returns
+`4d` columns. Virtual sites are excluded. To inspect the features without
+a cached result, run the extraction with the same task and pooling.
+
+```bash
+dpa-adapt extract-descriptors --pretrained model.ckpt-2.pt \
+    --data datasets/water/tiny --pooling sum --no-cache --output features.npy
+```
+
+Expect two rows. Cached features depend on the checkpoint, task, element
+order, geometry, conditions and pooling. Keep system order fixed when
+comparing to a separate labels array.
+
+## Train on your property labels
+
+Use DeePMD NPY systems as in `dp skills read deepmd-data`. The example
+paths below assume `train/`, `valid/` and `test/` each contain individual
+systems and `source.pt` is a local checkpoint. Quote globs so the command
+can expand them in sorted order. For an intensive molecular gap in eV,
+put `gap.npy` next to each `coord.npy` with one value per frame in the
+same order. Use a valid identifier as the name. Check units and label
+coverage separately from `data validate`.
+
+Neural adaptation requires a descriptor. For a composite `linear_ener`
+source, use a sum of one DPA term and one `inner_potential` with the
+same ordered type map. Define exclusions on the composition.
+
+```bash
+dpa-adapt data validate --data 'train/*' 'valid/*' 'test/*'
+dpa-adapt fit --strategy frozen_head --pretrained source.pt \
+    --train-data 'train/*' --valid-data 'valid/*' --target-key gap \
+    --batch-size 1 --max-steps 2 --disp-freq 1 --output-dir gap-head
+dp test -m gap-head/model.ckpt-2.pt -s test -n 0
+```
+
+Inspect `gap-head/input.json`, the training and validation manifests,
+`gap-head/lcurve.out` and the number of test frames. For a full update repeat
+with `--strategy finetune` in a new output directory. Both strategies
+require validation data. They reuse an existing numbered checkpoint at
+or beyond `--max-steps`. Raising the limit above the last checkpoint
+starts again from the source. Use a fresh directory when changing data,
+settings or source weights.
+
+- Use `--no-intensive` for an extensive property summed over atoms.
+  For a vector label, supply one array with shape `(n_frames, task_dim)`
+  and set `--task-dim` for the neural head. Only `frozen_sklearn` accepts
+  a list such as `--target-key homo,lumo` for separate scalar files.
+- To include frame context, set `--fparam-dim N` and supply `fparam.npy`
+  with shape `(n_frames, N)` and identical column order and units in
+  every set. Fixed-feature regressors standardize context using training
+  statistics. Neural heads take the columns as fitting inputs.
+  Supply any source-required `charge_spin.npy` or `aparam.npy` as well.
+- Compare fixed descriptors with `dpa_adapt.extract_descriptors` on the
+  same systems using `cache=False`, the source task and identical pooling.
+  A frozen head fit should preserve these features to numerical precision.
+
+## Share the descriptor with an auxiliary potential
+
+For `mft` supply an energy checkpoint and auxiliary systems with energy
+and force labels. A property-only source cannot supply this task.
+The following fit starts from a single-task energy model.
+
+```bash
+dpa-adapt fit --strategy mft --pretrained source.pt --aux-data 'aux/*' \
+    --train-data 'train/*' --valid-data 'valid/*' --target-key gap \
+    --aux-prob 0.5 --aux-batch-size 1 --downstream-batch-size 1 \
+    --max-steps 4 --disp-freq 1 --output-dir joint-gap
+dp show joint-gap/model.ckpt-4.pt model-branch --json
+dp test -m joint-gap/model.ckpt-4.pt --task property -s test -n 0
+```
+
+Use one type map covering both datasets. It defaults to the energy
+head's map and can be specified with `--mft-type-map H,C,N,O` for those
+elements. A switched pair table requires the original order. The property
+task uses a new head. For `--aux-prob p` the sampling weights are `p`
+and `1 - p`. Check both tasks received updates.
+
+For `--downstream-task-type ener` the task is `DOWNSTREAM` and inherits
+the energy fitting. Provide energy, force and virial labels according
+to the objective. The weights are `p` and `1`, so the auxiliary fraction
+is `p / (1 + p)`. A positive `--fparam-dim` must match the source energy
+fitting's `numb_fparam`. Evaluate both the downstream and auxiliary
+tasks against independent labels.
+
+## Estimate generalization across systems
+
+For a fixed-feature baseline on independent systems, use at least one
+group per fold.
+
+```bash
+dpa-adapt cv --pretrained source.pt --data 'train/*' --label-key gap \
+    --predictor rf --group-by system --granularity frame --cv 3
+```
+
+For related structures, put runs in one directory per group and use
+`--data 'train/*/*' --group-by formula`. The parent directory name
+defines the group. `frame` scores individual frames. The default
+`composition` averages features and scalar labels within each group.
+Check the reported independent group count before interpreting fold
+scores. Keep the final test systems out of this selection.

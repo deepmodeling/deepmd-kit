@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Fixed type-indexed SeA weights and parameter derivatives."""
+
+from __future__ import (
+    annotations,
+)
+
+from typing import (
+    TYPE_CHECKING,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
+    import torch
+
+    from deepmd.execution.bindings.models import (
+        DPModel,
+    )
+
+
+def reference_parameters(
+    model: DPModel, values: dict
+) -> Iterator[tuple[torch.Tensor, list]]:
+    """Pair the parameters with recorded values in type and layer order."""
+    for key, nets in (
+        ("descriptor", model.get_descriptor().embeddings),
+        ("fitting_net", model.get_fitting_net().nets),
+    ):
+        for index, layers in enumerate(values[key]):
+            for layer, record in zip(nets[index].layers, layers, strict=True):
+                yield layer.w, record["matrix"]
+                yield layer.b, record["bias"]
+
+
+def reference_model(reference: dict) -> DPModel:
+    """Construct a model with the weights of the independent calculation."""
+    import torch
+
+    from deepmd.execution.runtime.env import (
+        DEVICE,
+    )
+    from deepmd.model import (
+        get_model,
+    )
+
+    model = get_model(reference["model"]).to(DEVICE)
+    with torch.no_grad():
+        for parameter, values in reference_parameters(model, reference["weights"]):
+            parameter.copy_(parameter.new_tensor(values))
+    return model

@@ -1,30 +1,37 @@
-# Inspect a model with `dp show`
+# Inspect a checkpoint or frozen model
 
-Pass a model file followed by one or more attributes. For a multi-task checkpoint, list the available tasks with `model-branch`. Use `--task` with a name or alias to inspect one task before [fine-tuning](../train/finetuning.md) or [freezing](../freeze/freeze.md).
-
-```bash
-dp show multi_model.pt model-branch type-map
-dp show model.pt descriptor fitting-net size
-dp show frozen_model.pt2 type-map
-```
-
-| Attribute            | Output                                                                                                       |
-| -------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `model-branch`       | Task names for a multi-task model. `RANDOM` requests a freshly initialized fitting network when fine-tuning. |
-| `type-map`           | Type names in model order.                                                                                   |
-| `descriptor`         | Descriptor parameters, when stored in the model.                                                             |
-| `fitting-net`        | Fitting network parameters, when stored in the model.                                                        |
-| `size`               | Parameter counts by component for a single branch.                                                           |
-| `observed-type`      | Element types observed during data statistics. This set can be smaller than the type map.                    |
-| `serialization-tree` | Structure of the serialized model, labeled by branch for a multi-task checkpoint.                            |
-
-## JSON output
-
-Use `--json` to write one JSON object to standard output. Omit the attributes to read the stored model definition. A frozen model without its training configuration still reports its type map.
+Run `dp show` before preparing type indices, selecting a task or reusing a fitting network.
+From the `water/` directory created by the {ref}`quickstart <water-example>`, inspect the second checkpoint and compare its type order with the frozen model.
 
 ```bash
-dp show model.pt --json
-dp show multi_model.pt type-map size --task water --json
+dp show model.ckpt-2.pt type-map descriptor fitting-net size --json
+dp show model.pt2 type-map
 ```
 
-The `multitask` field identifies multi-task checkpoints. The `tasks` object maps each selected task's name to its definition or requested attributes. A single-task model uses the key `Default`. Aliases resolve to the stored task name. For example, the second command reports the selected task's `type-map` and `size`. The report describes the stored model. It does not run a prediction.
+Both should report oxygen first and hydrogen second.
+In the JSON report, `tasks.Default` contains the requested attributes. For `quickstart/dpa4c.json`, the descriptor is `dpa4c` and the fitting type is `ener`.
+Omit the attributes with `--json` to read the stored definition in training-input form, with keys such as `type_map`.
+
+## Select a task
+
+For a multi-task checkpoint, request `model-branch` to list the task names and aliases.
+Pass `--task` with one of those names when checking a specific fitting network or parameter count.
+For example, after [training the two water tasks](../train/multi-task-training.md), inspect the second task by alias from `examples/`.
+
+```sh
+dp show multitask/model.ckpt-4.pt type-map size observed-type --task Water2 --json
+```
+
+The JSON result has `multitask` set to `true`. The selected definition appears under `tasks.water_2` because the keys use stored names.
+`RANDOM` is a [fine-tuning](../train/finetuning.md) choice for a fresh fitting network.
+
+| Attribute                   | What to check                                                                          |
+| --------------------------- | -------------------------------------------------------------------------------------- |
+| `type-map`                  | Type names in model order. Use this order when passing integer type IDs.               |
+| `observed-type`             | Types observed during data statistics. The model can define additional types.          |
+| `descriptor`, `fitting-net` | Stored definitions, when present. Check cutoff, type embedding and predicted quantity. |
+| `size`                      | Parameter counts by component and total. Select a task for a single-branch count.      |
+| `serialization-tree`        | Structure of the serialized model, where serialization is supported.                   |
+
+[Freezing](../freeze/freeze.md) selects a single task. A deployment archive can report its type map even if it omits the training configuration.
+To check predictions, use `dp test` with a matching dataset.

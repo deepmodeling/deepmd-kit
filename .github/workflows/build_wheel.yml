@@ -1,31 +1,11 @@
 name: Build and upload to PyPI
 
 on:
-  push:
-    branches-ignore:
-      - "gh-readonly-queue/**"
-      - "copilot/**"
-      - "dependabot/**"
-      - "pre-commit-ci-update-config"
-    tags:
-      - "v*"
-  pull_request:
-  merge_group:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
-  cancel-in-progress: true
+  workflow_call:
 
 jobs:
-  changes:
-    uses: ./.github/workflows/docs_only.yml
-    permissions:
-      contents: read
-
   build_wheels:
-    needs: changes
-    if: ${{ needs.changes.outputs.docs_only != 'true' }}
-    name: Build wheels for cp${{ matrix.python }}-${{ matrix.platform_id }}
+    name: Build ${{ matrix.platform_id }} wheels (${{ matrix.cuda_version || matrix.dp_variant }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -33,18 +13,19 @@ jobs:
         include:
           # linux-64
           - os: ubuntu-latest
-            python: 311
             platform_id: manylinux_x86_64
             dp_variant: cuda
-            cuda_version: &cuda-version "12.8"
+          # The CUDA 12 test wheel has the same filename as the release wheel.
+          - os: ubuntu-latest
+            platform_id: manylinux_x86_64
+            dp_variant: cuda
+            cuda_version: "12.8"
           # macos-arm64
           - os: macos-15
-            python: 311
             platform_id: macosx_arm64
             dp_variant: cpu
           # win-64
           - os: windows-2022
-            python: 311
             platform_id: win_amd64
             dp_variant: cpu
           # linux-aarch64
@@ -57,10 +38,16 @@ jobs:
         with:
           # https://github.com/pypa/setuptools_scm/issues/480
           fetch-depth: 0
+      - id: versions
+        shell: bash
+        run: |
+          . tools/build/versions.env
+          cat tools/build/versions.env >> "$GITHUB_OUTPUT"
+          echo "abi=${PYTHON_VERSION/./}" >> "$GITHUB_OUTPUT"
       - name: Install uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
-          version: "0.12.0"
+          version: ${{ steps.versions.outputs.UV_VERSION }}
         if: runner.os != 'Linux'
       - name: Install OpenMP for the AOTInductor wheel test
         if: runner.os == 'macOS'
@@ -68,35 +55,42 @@ jobs:
       - name: Set the Linux wheel build budget
         if: runner.os == 'Linux'
         run: |
-          . source/install/build_parallel.sh
+          . tools/build/build_parallel.sh
           echo "CMAKE_BUILD_PARALLEL_LEVEL=$CMAKE_BUILD_PARALLEL_LEVEL" >> "$GITHUB_ENV"
       - name: Build wheels
         uses: pypa/cibuildwheel@v4.4
         env:
           CIBW_BUILD_VERBOSITY: 1
           CIBW_ARCHS: all
-          CIBW_BUILD: cp${{ matrix.python }}-${{ matrix.platform_id }}
+          CIBW_BUILD: cp${{ matrix.python || steps.versions.outputs.abi }}-${{ matrix.platform_id }}
           DP_VARIANT: ${{ matrix.dp_variant }}
-          CUDA_VERSION: ${{ matrix.cuda_version }}
+          DP_LAMMPS_VERSION: ${{ runner.os != 'Windows' && steps.versions.outputs.LAMMPS_VERSION || '' }}
+          CUDA_VERSION: ${{ matrix.dp_variant == 'cuda' && (matrix.cuda_version || steps.versions.outputs.CUDA_VERSION) || '' }}
           CIBW_BUILD_FRONTEND: "build[uv]"
           # uv defaults to 50 concurrent downloads, which can exhaust the
           # macOS runner's socket buffers while installing wheel test extras.
           UV_CONCURRENT_DOWNLOADS: ${{ startsWith(matrix.platform_id, 'macosx_') && '8' || '50' }}
       - uses: actions/upload-artifact@v7
+        if: matrix.cuda_version == null
         with:
-          name: cibw-cp${{ matrix.python }}-${{ matrix.platform_id }}-cu${{ matrix.cuda_version }}-${{ strategy.job-index }}
+          name: cibw-cp${{ matrix.python || steps.versions.outputs.abi }}-${{ matrix.platform_id }}-${{ matrix.dp_variant }}
           path: ./wheelhouse/*.whl
   build_sdist:
-    needs: changes
-    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     name: Build source distribution
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Build sdist
-        run: pipx run uv tool run --with build[uv] --from build python -m build --installer uv --sdist
+      - uses: ./.github/actions/setup-tests
+      - name: Build the source distribution and verify independent NumPy evaluation
+        env:
+          DP_ENABLE_PYTORCH: "0"
+        run: |
+          uv build --sdist
+          uv pip install --group numpy-reference pytest pytest-timeout
+          uv pip install --no-deps dist/*.tar.gz
+          tools/ci/python_tests.sh numpy
 
       - uses: actions/upload-artifact@v7
         with:
@@ -122,8 +116,6 @@ jobs:
     # use the already built wheels to build docker
     needs: [build_wheels]
     runs-on: ubuntu-latest
-    env:
-      CUDA_VERSION: *cuda-version
     steps:
       - name: Free Disk Space (Ubuntu)
         uses: insightsengineering/disk-space-reclaimer@v1
@@ -138,9 +130,10 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          path: source/install/docker/dist
-          pattern: cibw-*-manylinux_x86_64-cu${{ env.CUDA_VERSION }}*
+          path: build/docker/dist
+          pattern: cibw-*-manylinux_x86_64-cuda
           merge-multiple: true
+      - run: cat tools/build/versions.env >> "$GITHUB_ENV"
       - name: Log in to the Container registry
         uses: docker/login-action@v4
         with:
@@ -157,12 +150,15 @@ jobs:
       - name: Build and push Docker image
         uses: docker/build-push-action@v7
         with:
-          context: source/install/docker
+          context: build/docker
+          file: tools/release/docker/Dockerfile
           push: ${{ github.repository_owner == 'deepmodeling' && github.event_name == 'push' && github.actor != 'dependabot[bot]' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             CUDA_VERSION=${{ env.CUDA_VERSION }}
+            PYTHON_VERSION=${{ env.PYTHON_VERSION }}
+            UV_VERSION=${{ env.UV_VERSION }}
 
   build_pypi_index:
     needs: [build_wheels, build_sdist]
@@ -199,15 +195,3 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
-
-  pass:
-    name: Pass testing build wheels
-    needs: [changes, build_wheels, build_sdist, build_docker, build_pypi_index]
-    runs-on: ubuntu-slim
-    if: always()
-    steps:
-      - name: Decide whether the needed jobs succeeded or failed
-        uses: re-actors/alls-green@release/v1
-        with:
-          jobs: ${{ toJSON(needs) }}
-          allowed-skips: ${{ needs.changes.outputs.docs_only == 'true' && 'build_wheels, build_sdist, build_docker, build_pypi_index' || '' }}

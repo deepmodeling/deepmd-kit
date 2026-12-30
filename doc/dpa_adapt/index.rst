@@ -1,11 +1,10 @@
-DPA-ADAPT
-=========
+Adapt a DPA model
+=================
 
-DPA-ADAPT adapts pretrained DPA models to downstream atomistic property
-prediction tasks through Python APIs and the standalone ``dpa-adapt`` CLI.
-It supports frozen-descriptor scikit-learn heads, frozen property-head
-training, full fine-tuning, and multi-task fine-tuning with an auxiliary
-force-field task.
+Use DPA-ADAPT to predict a property from a trained descriptor. Start with
+a small regression problem, then decide whether to train a neural head or
+update the descriptor itself. The QM9 example in ``examples/training/adaptation/``
+provides a two-step source model and labeled molecules for an offline run.
 
 .. toctree::
    :maxdepth: 2

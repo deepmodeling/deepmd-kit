@@ -1,47 +1,45 @@
-# Linear energy model
+# Combine energy predictions with fixed weights
 
-Set `model.type` to `"linear_ener"` to combine atomic energy contributions. The {ref}`weights <model[linear_ener]/weights>` follow the order of `models`. Use one number per component, `"mean"` for the arithmetic mean or `"sum"` for the sum.
+Set `model.type` to `"linear_ener"` when several energy terms contribute to one potential.
+For a [hybrid descriptor](train-hybrid.md), the fitting network acts on concatenated features.
+Here each learned component has its own fitting network. The model combines its predictions with those of the other components before evaluating the loss.
 
-Each component must support mixed atom types. For example, the following model averages two learned contributions for water with different cutoff radii.
+The {download}`water input <../../examples/training/linear/input.json>` adds two [DPA-1](train-se-atten.md) energy models with cutoffs of 4 and 6 Å.
+Run it from `examples/` and check that both energy and force errors are finite on a validation frame.
 
-```json
-{
-  "model": {
-    "type": "linear_ener",
-    "type_map": [
-      "O",
-      "H"
-    ],
-    "models": [
-      {
-        "descriptor": {
-          "type": "se_atten",
-          "sel": 120,
-          "rcut": 6.0,
-          "attn_layer": 0
-        },
-        "fitting_net": {
-          "type": "ener"
-        }
-      },
-      {
-        "descriptor": {
-          "type": "se_atten",
-          "sel": 48,
-          "rcut": 4.0,
-          "attn_layer": 0
-        },
-        "fitting_net": {
-          "type": "ener"
-        }
-      }
-    ],
-    "weights": [
-      0.5,
-      0.5
-    ]
-  }
-}
+```sh
+dp train training/linear/input.json -o linear.out.json
+dp test -m linear/model.ckpt-2.pt -s datasets/water/validation -n 1
 ```
 
-See the [complete training input](../../examples/water/linear/input.json) for a sum of two learned models. A component can also supply a [tabulated pair potential](pairtab.md#combination-with-a-pairwise-potential).
+The resulting potential needs neighbors out to 6 Å.
+Train it against the energy and forces of the combined interaction. Labels for the total alone do not uniquely determine how the two terms divide the energy.
+
+## Set the weights
+
+List the components in `model.models`. For atomic contributions $E_{ik}$ from component $k$ at center $i$, the weighted contribution is
+
+```math
+E_i^{\rm mix}=\sum_{k=1}^{K} w_k E_{ik}.
+```
+
+Choose {ref}`weights <model[linear_ener]/weights>` explicitly.
+
+| Input           | Coefficients for $K$ components                                                                                |
+| --------------- | -------------------------------------------------------------------------------------------------------------- |
+| `"sum"`         | All $w_k=1$. Use this to add a [tabulated pair interaction](pairtab.md#combination-with-a-pairwise-potential). |
+| `"mean"`        | All $w_k=1/K$.                                                                                                 |
+| List of numbers | One value per component in list order. Values are used as given.                                               |
+
+The model applies its [output bias](change-bias.md) to the combination.
+For constant weights, the derivative of the weighted sum is the weighted sum of derivatives.
+
+## Check compatibility
+
+- Each component must predict a differentiable scalar energy and accept mixed atom types. Use the same extensive or intensive convention throughout.
+- Components inherit the outer `type_map` unless given their own. Each must cover every type in the outer map. Use its own ordering for a component's pair table.
+- Components that consume `fparam` or `aparam` share the corresponding input. Their dimensions and physical interpretation must agree.
+- Put a [long-range term](long-range.md) on its learned component. For a periodic long-range model, use only one long-range component and leave `atom_exclude_types` and `pair_exclude_types` empty.
+
+For analytical short-range bridging with [DPA4](dpa4.md#zone-bridging) or [DPA4C](dpa4c.md#zone-bridging), use the model's bridging settings.
+An explicit `inner_potential` component requires exactly one learned sibling, matching type maps and `"sum"` weights.

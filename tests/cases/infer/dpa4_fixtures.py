@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Shared DPA4 fixtures for the Python tests and native inference generators."""
+
+from collections.abc import (
+    Callable,
+)
+from typing import (
+    Any,
+)
+
+import numpy as np
+
+
+def four_atom_spin_inputs() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return coordinates, types, spins and complete non-self neighbour rows.
+
+    Coordinates and spins have shape (1, 4, 3), types have shape (1, 4),
+    and neighbour indices have shape (1, 4, 3). Floating arrays use float64;
+    integer arrays use int64. Type 0 carries active magnetic moments.
+    """
+    coord = np.array(
+        [[[0.0, 0.0, 0.0], [1.2, 0.3, 0.2], [-0.2, 1.5, 0.4], [0.1, -0.4, 1.3]]],
+        dtype=np.float64,
+    )
+    atype = np.array([[0, 0, 1, 0]], dtype=np.int64)
+    spin = np.array(
+        [[[0.5, 0.3, -0.2], [-0.4, 0.7, 0.2], [0.1, 0.2, 0.3], [0.3, -0.7, 0.9]]],
+        dtype=np.float64,
+    )
+    nlist = np.array([[[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]]], dtype=np.int64)
+    return coord, atype, spin, nlist
+
+
+def tetrahedral_spin_configurations() -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]:
+    """Return a tetrahedral star and two zero-total-moment configurations.
+
+    The coordinates have shape (1, 5, 3), in angstrom. The centre has type 1
+    and its four neighbours have type 0, with types of shape (1, 5). A cutoff
+    of 4 angstrom includes the centre-neighbour bonds of length 3 angstrom
+    and excludes the neighbour-neighbour bonds. The two spin arrays have
+    shape (1, 5, 3), with a non-magnetic centre and unit neighbour moments.
+    Their neighbour quadrupole sums have squared norms 4 and 16.
+    """
+    vertices = np.array(
+        [[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]],
+        dtype=np.float64,
+    )
+    coord = np.concatenate([np.zeros((1, 3)), np.sqrt(3.0) * vertices])[None]
+    atype = np.array([[1, 0, 0, 0, 0]], dtype=np.int64)
+    spin_a = np.array(
+        [[[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]]],
+        dtype=np.float64,
+    )
+    spin_b = spin_a.copy()
+    spin_b[0, 3:] = [[1, 0, 0], [-1, 0, 0]]
+    return coord, atype, spin_a, spin_b
+
+
+def dpa4_model_config() -> dict:
+    """Return the small float64 DPA4 energy model configuration shared by tests.
+
+    Returns
+    -------
+    dict
+        A fresh model section with the DPA4 descriptor and the ``dpa4_ener``
+        fitting, small enough to keep export compiles bounded.
+    """
+    return {
+        "type": "dpa4",
+        "type_map": ["O", "H"],
+        "descriptor": {
+            "type": "dpa4",
+            "sel": 20,
+            "rcut": 4.0,
+            "channels": 16,
+            "n_radial": 8,
+            "lmax": 2,
+            "mmax": 1,
+            "n_blocks": 2,
+            "precision": "float64",
+            "seed": 1,
+        },
+        "fitting_net": {
+            "type": "dpa4_ener",
+            "neuron": [16],
+            "precision": "float64",
+            "seed": 1,
+        },
+    }
+
+
+def nio_model_config() -> dict:
+    """Return the two-block DPA4 definition for NiO bridging and spin tests."""
+    return {
+        "type_map": ["Ni", "O"],
+        "descriptor": {
+            "type": "dpa4",
+            "rcut": 4.0,
+            "sel": 8,
+            "channels": 16,
+            "n_radial": 8,
+            "lmax": 2,
+            "mmax": 1,
+            "n_blocks": 2,
+            "precision": "float64",
+            "seed": 7,
+            "random_gamma": False,
+        },
+        "fitting_net": {
+            "type": "dpa4_ener",
+            "neuron": [8, 8],
+            "precision": "float64",
+            "seed": 7,
+        },
+    }
+
+
+def native_spin_config() -> dict:
+    """Only nickel carries a moment, so oxygen rows exercise the type mask."""
+    return {
+        **nio_model_config(),
+        "spin": {"use_spin": [True, False], "scheme": "native"},
+    }
+
+
+def jitter_zero_arrays(node: Any, rng: np.random.Generator) -> Any:
+    """Return a parameter tree with seeded noise in every zero floating array.
+
+    The residual projections of a fresh descriptor start at zero. Its initial
+    readout can depend only on element type, making changes in geometry and
+    excluded pairs undetectable. A depth-first traversal gives the same draws
+    for identical seeds without mutating the source record.
+    """
+    if isinstance(node, dict):
+        return {key: jitter_zero_arrays(value, rng) for key, value in node.items()}
+    if isinstance(node, list):
+        return [jitter_zero_arrays(value, rng) for value in node]
+    if (
+        isinstance(node, np.ndarray)
+        and node.dtype.kind == "f"
+        and node.size > 0
+        and np.all(node == 0.0)
+    ):
+        return rng.normal(0.0, 0.05, size=node.shape).astype(node.dtype)
+    return node
+
+
+def check_reordered_child_exclusion(child: dict, get_model: Callable) -> None:
+    """Check exclusions in the child type map and in a projected parent map."""
+    import copy
+    import warnings
+
+    import pytest
+
+    child["type_map"] = ["O", "C", "H"]
+    model = {
+        "type": "linear_ener",
+        "type_map": ["O", "H", "C"],
+        "weights": "sum",
+        "models": [child],
+        "pair_exclude_types": [[0, 1]],
+    }
+    child["descriptor"]["exclude_types"] = [[0, 1]]
+    with pytest.warns(FutureWarning, match="pair_exclude_types"):
+        get_model(copy.deepcopy(model))
+    child["descriptor"]["exclude_types"] = [[0, 2]]
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "error", "Using descriptor.exclude_types", FutureWarning
+        )
+        get_model(copy.deepcopy(model))
+        model["type_map"] = ["O", "H"]
+        get_model(copy.deepcopy(model))

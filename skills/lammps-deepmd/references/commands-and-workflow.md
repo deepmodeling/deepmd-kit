@@ -1,19 +1,188 @@
-# Validate the simulation
+# Prepare a system and choose an ensemble
 
-Keep shell environment settings separate from LAMMPS input variables. Use the verified executable, selected model archive and intended process count throughout the comparison. Preserve the source structure and perform checks in a fresh run directory.
+Work in a fresh run directory. Collect the structure, potential, boundary
+conditions, atom types, masses and any extra model inputs. For dynamics
+also specify the ensemble, initial state, timestep, duration and any
+temperature or pressure targets. Use `dp skills read lammps-deepmd` for
+the worked CPU check and `dp skills read lammps-deepmd references/gpu.md`
+for GPU execution.
 
-## Initial configuration
+## Set up one configuration
 
-Check the data-file title, box, tilt factors, atom and species counts, masses and [element mapping](model-deployment.md). Confirm that `pair_style` points to the intended `.pt2` file and that all required frame or atomic input values are supplied.
+For an ordinary energy model, adapt this input to your own structure.
+The example assumes a periodic system of O and H without explicit bonds.
+Inspect the model first with `dp show model.pt2 type-map`.
 
-Set `run 0` in the adapted script. Inspect the full exit status and log, confirm the model loads and check the reported potential energy, forces and atom count. Reject non-finite outputs and mismatches in the element order or box. Verify against a representative reference configuration.
+```lammps
+units metal
+boundary p p p
+atom_style atomic
+atom_modify map yes
+read_data data.system
+mass 1 15.999
+mass 2 1.008
+pair_style deepmd model.pt2
+pair_coeff * * O H
+compute p all pressure NULL pair
+thermo_style custom step atoms pe vol c_p[1] c_p[2] c_p[3] c_p[4] c_p[5] c_p[6]
+thermo_modify norm no format float %.15g
+run 0
+write_dump all custom initial.dump id type x y z fx fy fz modify sort id format float %.17g
+```
 
-## Short trajectories
+- `units` applies to the structure and dynamics. `boundary p p p` repeats
+  all three axes. For an isolated molecule, use `boundary f f f` with a
+  box enclosing every atom and a model compatible with open boundaries.
+  Long-range models require three periodic axes or none.
+- `atom_style atomic` reads rows of `id type x y z`. Enable the ID map
+  before `read_data` so periodic images can be associated with their
+  owners. The data file's first line is a title. Put counts, box bounds
+  and any tilt factors below it. Keep atom IDs unique.
+- Check the atom and species counts and volume against the original.
+  A restricted triclinic cell has lattice rows `(lx,0,0)`, `(xy,ly,0)`,
+  `(xz,yz,lz)`. If conversion rotates the cell, rotate positions, forces
+  and the virial to the same basis before comparing them.
+- `mass` supplies the mass of each LAMMPS type. Omit those commands when
+  the data file already has correct `Masses`. Decode dataset indices
+  through `type_map.raw` or a verified ordering. Give `pair_coeff` one
+  model element name per **LAMMPS type** in increasing order. If type 1
+  is H, put H first in `pair_coeff`, masses and dump labels. Omitting
+  element names assumes model index `i-1` for LAMMPS type `i`.
+- `pair_style` loads the compiled model. `run 0` evaluates it without
+  advancing time. `thermo_style` selects the totals, and `thermo_modify`
+  keeps total energy unnormalized with sufficient digits. `write_dump`
+  writes one high-precision frame in ID order. Match to Python by atom
+  identity, including any reordering during conversion.
 
-If suitable for the system, run a short NVE segment to identify excessive drift or unstable contacts. Then run a bounded segment with the requested ensemble. Check temperature, pressure, volume, energy and controlled variables against the initial conditions and ensemble. Inspect warnings and lost atoms even if the command exited successfully.
+## Compare physical quantities
 
-Choose reporting and dump frequencies short enough to observe the test. When continuing a saved trajectory, preserve its existing velocities and integration state. Keep trial trajectories separate from production results.
+| Unit style | Distance | Energy   | Force        | Time | Pressure |
+| ---------- | -------- | -------- | ------------ | ---- | -------- |
+| `metal`    | Å        | eV       | eV/Å         | ps   | bar      |
+| `real`     | Å        | kcal/mol | kcal/(mol Å) | fs   | atm      |
+| `si`       | m        | J        | N            | s    | Pa       |
 
-## Production
+The ordinary pair style converts model outputs. Reduced `lj` units are
+unsupported. Use `metal` for direct comparisons with `DeepPot`. See
+`dp skills read deepmd-python-inference` for Python inputs and output axes.
 
-Before the requested production run, verify the step count, output paths, restart policy and available resources. Record the model identity, executable or container, MPI layout, launch command and exit status. Preserve the LAMMPS log, trajectory and restart files. Report the actual last completed step.
+Compare total `pe` for a system with only this potential and all Cartesian
+force components. `compute p all pressure NULL pair` excludes kinetic
+pressure and contributions from other interaction classes. The water
+example starts at rest with only one potential, so its ordinary pressure
+tensor gives the same result. In `metal` units, multiply each component
+in bar by the volume in Å³ and divide by `1.6021765e6` to recover eV.
+LAMMPS reports `xx yy zz xy xz yz`. The pair style takes these from the
+row-major Python virial at zero-based indices `0 4 8 3 6 7`. Six pressure
+components cannot verify all nine entries independently.
+
+For atomic virials use `compute cv all centroid/stress/atom NULL pair`,
+then include `c_cv[*]` in a custom dump during a run. The nine columns
+correspond to model indices `0 4 8 3 6 7 1 2 5`. Divide by
+`-1.6021765e6` in `metal` units because this stress has the opposite sign.
+Check sums against the global virial and compare atoms only within the
+same decomposition convention. The six-component `stress/atom` request
+is unsupported.
+
+For your own model, compare several frames against the same export and
+the original checkpoint. Use tolerances appropriate to each quantity,
+system size and numerical precision. Inspect the largest error and its
+atom or component. Check units, mapping, coordinates, boundary conditions
+and model inputs before investigating numerical precision.
+
+## Supply extra inputs
+
+List the model files first, then the options. For a model conditioned on
+total charge and spin multiplicity, the following specifies a cationic
+doublet for the whole system.
+
+```lammps
+pair_style deepmd charged.pt2 charge_spin 1 2
+pair_coeff * * O H
+```
+
+Set the condition once for the whole run and compare with a Python
+evaluation at the same state, e.g. `charge_spin=np.array([[1, 2]])`.
+See `dp skills read deepmd-python-inference references/model-artifacts.md`.
+Omission can select a stored default such as the neutral singlet `0 1`.
+Omit this option for an unconditioned model.
+
+For per-atom magnetic moments read
+`dp skills read deepmd-interactions`. Use the SPIN package, `atom_style spin`,
+and `deepspin` for virtual atoms or `dpa4spin` with `units metal` for
+native moments. Supply the physical atoms and their moments. Lattice
+integration alone leaves the moments fixed.
+
+For other model parameters, use the dimensions, order and units used in
+training. Choose one source per parameter. For instance, if the scalar
+frame input is instantaneous temperature in K, define `compute bath all temp`
+before `pair_style deepmd temperature.pt2 fparam_from_compute bath`.
+
+| Option                                               | Supplied values                                                                           |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `fparam values...` or `aparam values...`             | Fixed frame vector or the same fixed vector on every atom                                 |
+| `fparam_from_compute ID` or `aparam_from_compute ID` | Global scalar or vector, or a per-atom vector or array                                    |
+| `fparam_from_fix ID [index]`                         | Global scalar or a vector with a one-based starting index for `deepmd` or host `dpa4spin` |
+| `aparam_from_fix ID`                                 | Per-atom values for host `dpa4spin`                                                       |
+| `ttm ID`                                             | Electronic temperature from a replicated `fix ttm` grid in a TTM-enabled build            |
+
+Avoid compute-derived parameters during minimization. Fix values must
+already be available at force evaluation. For `ttm` use a scalar per-atom
+input, or a scalar frame input for the mean over nonzero grid cells.
+
+## Monitor disagreement during dynamics
+
+Use independently trained models with matching element indices and
+conditions. Replace the single-model pair commands with
+
+```lammps
+pair_style deepmd m0.pt2 m1.pt2 m2.pt2 out_file devi.out out_freq 10 atomic
+pair_coeff * * O H
+```
+
+The first model supplies the forces for dynamics. Every ten steps
+`devi.out` reports the step, virial deviations per atom (maximum,
+minimum, root mean square over components), force deviations (maximum,
+minimum, mean over atoms) and, with `atomic`, individual force deviations
+in ID order. Model disagreement can flag unusual frames. Check flagged
+structures against independent labels.
+
+## Test the integrator
+
+For a two-step CPU interface test, run inside `water/` with `model.pt2`.
+Use a fresh trajectory filename if one already exists.
+
+```sh
+dp skills read lammps-deepmd assets/input.nvt.lammps > input.nvt.lammps
+lmp -log nvt.log -in input.nvt.lammps > nvt.screen 2>&1
+```
+
+The input includes the static check and initializes velocities at 300 K
+with a fixed seed. Changing the thermodynamic columns resets their format.
+A warning about the reset is expected here. The input reapplies the
+precision setting before advancing the atoms.
+
+`fix integrate all nvt temp 300.0 300.0 0.1` integrates
+all atoms with a 300 K target and 0.1 ps thermostat damping.
+`timestep 0.0005` advances time by 0.5 fs per step. `thermo 1` reports
+each step's temperature, potential, kinetic and total energies, pressure
+and volume. `dump` and `dump_modify` write `trajectory.lammpstrj` with
+type labels and ID-sorted positions and forces. Expect steps 0–2 and
+192 atoms in each frame. This short test cannot establish equilibration.
+
+Choose one integrator per group. Replace the NVT fix for other ensembles.
+
+- For NVE use `fix integrate all nve`. Check total energy drift over
+  a representative interval and repeat with a shorter timestep.
+- For periodic isotropic NPT an example is
+  `fix integrate all npt temp 300 300 0.1 iso 1 1 1.0`. This adds a 1 bar
+  target and 1 ps barostat damping. Monitor pressure and volume. Keep
+  vacuum or nonperiodic axes fixed for slabs.
+
+Choose timestep and damping from the intended system's timescales. Check
+short runs for finite observables, stable atom count and physically
+reasonable changes before extending the run. Stop on lost atoms or
+unexplained warnings. For continuation use the restart state, restore
+the same model, mapping and applicable fixes with matching IDs, and
+preserve saved velocities. Keep input, structure, model checksum, run
+command, exit status, full screen output, log, trajectory and restarts.

@@ -1,61 +1,79 @@
-# Test a model
+# Test a model against reference data
 
-Use `dp test` to compare predictions from a training checkpoint (`.pt`) or a frozen model (`.pt2` or `.pte`) with reference labels in a [system](../data/system.md). The following command evaluates up to 30 frames per system.
+Use `dp test` with a training checkpoint (`.pt`) or a [frozen model](../freeze/freeze.md) (`.pte` or `.pt2`). To assess generalization, use [systems](../data/system.md) excluded from training with consistent units, element names and energy references.
 
-```bash
-dp test -m model.pt -s system -n 30
+## Check one frame
+
+From the `water` directory of the {ref}`water example <water-example>`, test the checkpoint and the compiled package on the same first frame.
+
+```sh
+dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1 -d checkpoint
+dp test -m model.pt2 -s datasets/water/tiny -n 1 -d frozen
 ```
 
-For a multi-task checkpoint, select the branch with `--task`.
+Both reports should show one frame. For DPA4C Nano on a CPU, expect about 0.29 eV per atom for the energy RMSE and 0.89 eV/Å for the force RMSE. The two-step model uses these frames for training, so the numbers only check the workflow. The example has no virial labels. To compare all predicted components directly, including the virial, use the [Python export check](../inference/python.md#check-the-export).
 
-```{program-output} dp test -h
+## Select systems, frames and tasks
 
-```
+Use one data source per command.
 
-Add `--symm-virial` for an energy or spin-energy model with symmetric virial labels.
+| Option                                          | Data source                                               |
+| ----------------------------------------------- | --------------------------------------------------------- |
+| `-s datasets/water/tiny`                        | One system or a directory to search recursively           |
+| `-f systems.txt`                                | A text file with one system path per line                 |
+| `--train-data quickstart/dpa4c.json`            | Training systems from a configuration                     |
+| `--valid-data` followed by a configuration path | Validation systems from a configuration that defines them |
 
-```bash
-dp test -m model.pt2 -s /path/to/system --symm-virial
-```
+Run configuration-based tests from the same working directory as `dp train`. Relative system paths are resolved from that directory.
 
-The command compares symmetric virials and the corresponding stresses in both
-metrics and detail files. Logs and detail headers include `# symm_v=1`; metric
-columns and filenames are unchanged. The option is off by default and is not
-inferred from the model or its training input.
+Omit `-n` or use `-n 0` for all frames. A positive `-n` limits frames per system. For LMDB data with several atom counts, the limit applies separately to each atom-count group. Use `--shuffle-test --rand-seed 7` to sample frames reproducibly. Keep periodic and nonperiodic data in separate systems.
 
-## Compare energy and force errors across systems
+For a [multi-task model](../train/multi-task-training.md), use `--task` with the checkpoint task name or alias. With a multi-task training or validation configuration, use `--data-task` to select a different data task. If omitted, the data selection follows `--task`. A single-head export already fixes the model task, so only the data need selection.
 
-```bash
-dp test -m model.pt -s /path/to/system -d run_sysA
-```
+## Interpret energy and force errors
 
-Plot only frames with reference labels. A zero can be a real value or a placeholder. Match labels and atom counts to the output rows. Store periodic and nonperiodic frames in separate LMDB datasets, even when their atom counts differ. Each dataset uses the periodicity of its first retained frame for all atom-count groups.
+Mean absolute error (MAE) averages absolute residuals. Root mean square error (RMSE) takes the square root of the mean of squared residuals. Each quantity uses its own labeled samples. The summary pools those samples across systems.
 
-For mixed atom counts, `dp test` appends groups to the same energy and force files in increasing order of atom count. Without `--shuffle-test`, frames within each group retain their input order.
+- Energy errors use frame totals in eV. For `Energy RMSE/Natoms`, each residual is divided by the frame's real atom count before squaring. The same rule applies to the virial per atom.
+- Force errors pool the three Cartesian components of all real atoms in eV/Å. A padded slot with type `-1` contributes no components. For [spin models](../model/train-energy-spin.md), magnetic force errors use the model's magnetic-site mask.
+- Use `--atomic` for an energy model only when atomic energy labels (`atom_ener`) are available. The resulting errors measure the model's atomic contributions against those labels.
 
-- **Energy:** Plot column 2 (predicted total energy) against column 1 (reference) in `run_sysA.e.out`. Compare offsets from the equality line within each system. Use `run_sysA.e_peratom.out` to compare energies per atom.
-- **Force (non-spin models):** In `run_sysA.f.out`, plot each predicted component (columns 4–6) against its reference (columns 1–3). Exclude atoms with input type `-1` (padding).
-- **Per-atom values:** `run_sysA.e_peratom.out` and `run_sysA.v_peratom.out` divide each frame’s totals by its real atom count, excluding padding. Frames with no real atoms have `NaN` rows and do not contribute to per-atom errors.
-- **Multiple systems:** One invocation appends all systems to the same files. Use distinct suffix-free prefixes such as `run_sysA` and `run_sysB` for separate invocations. Both `run.A` and `run.B` write to `run.e.out`.
+## Read the detail files
+
+With `-d frozen`, the reference columns come first, followed by the predictions. Use distinct prefixes without filename extensions. For example, `run.A` and `run.B` both produce `run.e.out`.
+
+| File                   | One row per | Columns                                               |
+| ---------------------- | ----------- | ----------------------------------------------------- |
+| `frozen.e.out`         | Frame       | Reference and predicted total energy                  |
+| `frozen.e_peratom.out` | Frame       | The same two totals divided by the real atom count    |
+| `frozen.f.out`         | Atom slot   | Reference $x,y,z$ force, then predicted $x,y,z$ force |
+| `frozen.v.out`         | Frame       | Nine reference and nine predicted virial components   |
+| `frozen.v_peratom.out` | Frame       | The same components divided by the real atom count    |
+
+The water example gives one energy row and 192 force rows per command. Check column 2 of each energy file and columns 4–6 of each force file to compare predictions. Restrict error plots to labeled rows and real atoms. Missing reference labels are reported as `NaN`. A measured zero remains a valid label. Frames with no real atoms have undefined per-atom values.
+
+Energy-model detail files combine systems in processing order. For mixed-size LMDB data, groups appear in increasing order of atom count. Within a group, unshuffled frames follow input order. Spin tests write real-space forces to `.fr.out` and labeled magnetic forces on selected sites to `.fm.out`.
 
 ## Evaluate stress
 
-For periodic energy-model test systems with reference virials, `dp test` reports stress MAE and RMSE in eV/Å³. It computes both tensors as $\sigma=-\mathrm{virial}/V$ using each frame's cell volume, with positive stress in tension. The final summary pools the component errors across systems. Each nonsingular frame contributes nine components: MAE averages their absolute errors, and RMSE takes the square root of their mean squared error.
+For periodic systems with virial labels, `dp test` reports virial errors in eV and stress errors in eV/Å³. It uses $\sigma=-\Xi/V$, where $\Xi$ is the virial and $V$ is the absolute cell volume. Positive stress denotes tension. A singular cell contributes no stress components.
 
-With `-d detail`, `dp test` writes `detail.s.out` only when it has both reference and predicted stresses. Each row describes one frame. The first nine columns are the reference stress and the next nine are the prediction. Both use the order `xx xy xz yx yy yz zx zy zz`.
+For periodic systems, `-d frozen` writes stress to `frozen.s.out`. The water example has nine `NaN` reference entries followed by nine predicted components. The virial and stress files use `xx xy xz yx yy yz zx zy zz` for each tensor. All nine components count in the errors.
+
+For symmetric virial labels, pass `--symm-virial` to compare $(\Xi+\Xi^\mathsf{T})/2$ and the corresponding stress. The option applies to energy and spin-energy models. It affects both metrics and detail files. Look for `symm_v=1` in the log and headers. The option is off by default, independently of training settings.
+
+## Test other outputs
+
+The selected model determines the labels and units used by `dp test`. Supply the corresponding [tensor](../model/train-fitting-tensor.md), [density of states](../model/train-fitting-dos.md), [property](../model/train-fitting-property.md), [electron density](../model/train-fitting-density.md) or [population](../model/train-fitting-population.md) data. For electron density, each reference value corresponds to a grid point. For populations, the two channels correspond to a selected atom.
 
 ## Evaluate descriptors
 
-Use `dp eval-desc` with a non-spin model that exposes per-atom descriptors.
+Use `dp eval-desc` with a non-spin model that exposes per-atom descriptors. The command needs only geometry, atom types and any [model conditions](../inference/embedding.md#supply-model-conditions).
 
-```bash
-dp eval-desc -m model.pt -s /path/to/system -o desc
+```sh
+dp eval-desc -m model.ckpt-2.pt -s datasets/water/tiny -o desc
 ```
 
-where `-m` gives the model file, `-s` the path to the system directory (or `-f` for a datafile containing paths to systems), and `-o` the output directory where descriptor files will be saved. Use `--dtype` to choose the output precision (`fp32`, `fp64`, or `native`; default `native`). The descriptors for each system will be saved as `.npy` files with the format `desc/(system_name).npy`. Each descriptor file contains a 3D array with shape (nframes, natoms, ndesc).
+This writes `desc/tiny.npy` with shape `(2, 192, 70)` for the water example. The axes are frame, atom and descriptor component. Use `--dtype` to choose `native` (default), `fp32` or `fp64`. In Python call `model.eval_descriptor(coord, cell, atype)`. For fitting features as well, use [`dp embed`](../inference/embedding.md).
 
-Use [`dp embed`](../inference/embedding.md) to save descriptors and fitting features together for supported models.
-
-```{program-output} dp eval-desc -h
-
-```
+See the [command reference](../cli.rst) for all evaluation options.

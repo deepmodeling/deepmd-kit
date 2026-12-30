@@ -1,91 +1,69 @@
-# Descriptor DPA-2
+# Train DPA-2 with local attention
 
-The DPA-2 model implementation. See [DPA-2 paper](https://doi.org/10.1038/s41524-024-01493-2) for more details.
+Choose DPA-2 {cite:p}`Zhang_npjComputMater_2024_v10_p293` to initialize each atom from a larger neighborhood and then exchange information over shorter bonds. In the water example, a neighbor 3.6 Å from an oxygen contributes to its initial environment within 4 Å. The two subsequent layers exchange messages along bonds within 3 Å.
 
-Training example: `examples/water/dpa2/input_torch_medium.json`, see [README](../../examples/water/dpa2/README.md) for inputs in different levels.
+## Train a water model
 
-## Theory
+Work in a fresh copy of the source tree's `examples/` directory. Copy the {download}`water training input <../../examples/training/hybrid/input.json>` to `dpa2.json` there. Replace the entire `model.descriptor` object with this definition.
 
-DPA-2 is an attention-based descriptor architecture proposed for large atomic models (LAMs); see the [DPA-2 paper](https://doi.org/10.1038/s41524-024-01493-2).
-
-At a high level, DPA-2 builds local representations with three coupled channels (paper notation):
-
-- **Single-atom channel** $\mathbf{f}_\alpha$
-- **Rotationally invariant pair channel** $\mathbf{g}_{\alpha\beta}$
-- **Rotationally equivariant pair channel** $\mathbf{h}_{\alpha\beta}$
-
-for neighbors $\beta\in\mathcal{N}(\alpha)$ within cutoffs.
-
-### Descriptor pipeline
-
-The descriptor follows two main stages:
-
-1. **repinit (representation initializer)**
-   - Initializes and fuses type and geometry information from local environments.
-1. **repformer (representation transformer)**
-   - Stacked message-passing layers that update $\mathbf{f}$, $\mathbf{g}$, and per-atom representations $\mathbf{h}$ through convolution/symmetrization/MLP and attention-style interactions.
-
-The final descriptor is formed from learned single-atom representations and then passed to downstream fitting/model components.
-
-### Message-passing intuition
-
-DPA-2 updates local features layer-by-layer with residual connections. Conceptually, each layer performs neighborhood aggregation using geometry-conditioned interactions:
-
-```math
-\mathbf{h}_\alpha^{(l+1)} = \mathbf{h}_\alpha^{(l)} + \mathrm{MP}^{(l)}\left(\mathbf{h}_\alpha^{(l)}, \{\mathbf{h}_\beta^{(l)}\}_{\beta\in\mathcal{N}(\alpha)}, \{\mathbf{g}_{\alpha\beta}\}_{\beta\in\mathcal{N}(\alpha)}\right)
+```json
+{
+  "type": "dpa2",
+  "repinit": {
+    "rcut": 4.0,
+    "rcut_smth": 3.5,
+    "nsel": 48,
+    "neuron": [
+      8,
+      16
+    ],
+    "axis_neuron": 4,
+    "use_three_body": true,
+    "three_body_rcut": 3.0,
+    "three_body_rcut_smth": 2.5,
+    "three_body_sel": 24
+  },
+  "repformer": {
+    "rcut": 3.0,
+    "rcut_smth": 2.5,
+    "nsel": 24,
+    "nlayers": 2,
+    "g1_dim": 32,
+    "update_g1_has_attn": false,
+    "update_g2_has_attn": true,
+    "update_h2": false
+  },
+  "seed": 1
+}
 ```
 
-where $\mathrm{MP}^{(l)}$ denotes the layer-specific message-passing operator.
+Set `training.save_ckpt` to `dpa2/model.ckpt` and `training.disp_file` to `dpa2.out` to keep the results separate. Run both commands from `examples/`.
 
-### Physical properties
+```bash
+dp train dpa2.json
+dp test -m dpa2/model.ckpt-2.pt -s datasets/water/validation -n 1
+```
 
-Consistent with the DPA-2 design goals in the paper, the model family is built to satisfy:
+Check the resolved settings in `out.json` and the energy and force errors on one validation frame. Two training steps check the workflow. Assess accuracy on independent structures spanning the densities and compositions of interest.
 
-1. **Translational invariance** (depends on relative coordinates)
-1. **Rotational and permutational symmetry requirements**
-1. **Conservative formulation** when used in energy models (forces/virials from energy gradients)
-1. **Smoothness up to second-order derivatives**
+For your own [energy model](train-energy.md), set `model.descriptor.type` to `dpa2`. Use [standard or mixed-type data](../data/system.md) and specify the element order in `model.type_map`. The descriptor needs two blocks.
 
-### Multi-task training context
+- {ref}`repinit <model[standard]/descriptor[dpa2]/repinit>` combines interatomic distances, directions and element embeddings. Set `tebd_dim` for the embedding width. Enable `use_three_body` to add an explicit three-body contribution to the initial atomic features.
+- {ref}`repformer <model[standard]/descriptor[dpa2]/repformer>` uses invariant atomic features, invariant pair features and directional pair vectors over `nlayers` layers. The water input enables pair attention with `update_g2_has_attn` and keeps the directional vectors fixed with `update_h2` set to false. The energy fitting network reads the final atomic features. With `concat_output_tebd` enabled it also receives the atom's element embedding.
 
-DPA-2 is designed for multi-task pre-training with a shared descriptor and task-specific downstream heads. See [Multi-task training](../train/multi-task-training.md) for workflow details.
-
-## Data format
-
-DPA-2 supports both the [standard data format](../data/system.md) and the [mixed type data format](../data/system.md#mixed-type).
-
-## Type embedding
-
-Set {ref}`repinit.tebd_dim <model[standard]/descriptor[dpa2]/repinit/tebd_dim>` to choose the type embedding dimension.
-
-## Model compression
-
-Use `"strip"` for {ref}`repinit.tebd_input_mode <model[standard]/descriptor[dpa2]/repinit/tebd_input_mode>` to tabulate the type embedding and geometric parts of `repinit`. See the [compression example](../../examples/water/dpa2/input_torch_compressible.json). Compression stores tables in the model file. The exported DPA-2 program still evaluates the original network.
+Share the descriptor across [training tasks](../train/multi-task-training.md) when learning common atomic environments from datasets with separate energy fits.
 
 ## Neighbor selection
 
-Uncompressed DPA-2 energy models trained without spin
-default to a full neighborhood when `repinit.use_three_body` is `false`,
-`repinit.tebd_input_mode` is `"concat"` or `"strip"`, and `set_davg_zero` is
-`true` in both `repinit` and `repformer`. The `input_torch_medium.json`
-example enables three-body interactions and uses a bounded neighborhood.
+Set `rcut` and `rcut_smth` in Å in both blocks. Smoothing starts at `rcut_smth` and ends at `rcut`. Set `nsel` to a total neighbor count across elements or use `"auto"` for an estimate from the training data. Both `repinit.rcut` and `repinit.nsel` must exceed their `repformer` counterparts after automatic selection. Check the resolved values in `out.json`, especially for sparse data where the two estimates can coincide.
 
-With a full neighborhood, each block includes every eligible neighbor inside
-its cutoff. The `repformer` block still uses `nsel` to normalize smooth
-attention as neighbors cross the cutoff. With a bounded neighborhood, each
-block keeps at most `nsel` neighbors per atom. Truncation can change
-energies, forces and virials. The two choices can also assign different
-per-atom virials even when they include the same neighbors.
+The neighborhood depends on the model.
 
-[Freezing](../freeze/freeze.md) preserves the checkpoint's neighbor
-selection by default. Use `--lower-kind nlist` to request a bounded
-neighborhood even for a checkpoint trained with a full neighborhood.
+- An ordinary spin-free energy model uses every eligible neighbor within each cutoff when `repinit.use_three_body` is false, `repinit.tebd_input_mode` is `concat` or `strip` and both blocks set `set_davg_zero` to true. Keep `nsel` fixed when reproducing a model. It still enters the normalization of Repformer messages.
+- The three-body water example uses bounded neighborhoods. Each block keeps at most `nsel` neighbors in distance order. The three-body term has its own `three_body_rcut`, `three_body_rcut_smth` and `three_body_sel`. Choose capacities that do not decrease as the corresponding cutoffs increase. Check [neighbor counts](sel.md) on dense configurations to detect truncation.
 
-```bash
-dp freeze -c model.ckpt.pt -o model.pt2 --lower-kind nlist
-```
+[Freezing](../freeze/freeze.md) preserves the trained neighborhood by default. Requesting `--lower-kind nlist` bounds neighbor counts even for a full-neighborhood model. Truncation can change energies, forces and virials. Check atomic virials separately if you use them, because their allocation can change even when the same neighbors are retained.
 
-For multi-rank LAMMPS, freeze to `.pt2` without `--single-rank` so the model
-can exchange atomic features between ranks. For a full neighborhood, choose a
-domain decomposition in which each rank has at least one owned or ghost
-atom.
+## Model compression
+
+To prepare the example for compression, set `repinit.tebd_input_mode` to `strip` before training. This separates type and radial embeddings so the type contribution can be precomputed and the radial function tabulated. Keep `repinit.resnet_dt` false. The [compressed archive](../freeze/compress.md) stores the tables, but the exported DPA-2 program evaluates the original network.

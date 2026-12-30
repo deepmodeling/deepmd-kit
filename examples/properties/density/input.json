@@ -1,0 +1,76 @@
+{
+  "model": {
+    "type_map": [
+      "Li",
+      "Ni",
+      "Co",
+      "Mn",
+      "O",
+      "C",
+      "H",
+      "N",
+      "F",
+      "X"
+    ],
+    "descriptor": {
+      "type": "dpa2",
+      "repinit": {
+        "rcut": 4.0,
+        "rcut_smth": 3.5,
+        "nsel": 32,
+        "neuron": [
+          8,
+          16
+        ],
+        "axis_neuron": 4
+      },
+      "repformer": {
+        "rcut": 3.0,
+        "rcut_smth": 2.5,
+        "nsel": 24,
+        "nlayers": 1,
+        "g1_dim": 32,
+        "g2_dim": 8
+      },
+      "seed": 1,
+      "env_protection": 0.1
+    },
+    "fitting_net": {
+      "type": "density",
+      "neuron": [
+        16,
+        16
+      ],
+      "seed": 2
+    }
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "grid_density"
+  },
+  "training": {
+    "training_data": {
+      "systems": [
+        "datasets/qm9/density/train"
+      ],
+      "batch_size": 1
+    },
+    "validation_data": {
+      "systems": [
+        "datasets/qm9/density/validation"
+      ],
+      "batch_size": 1
+    },
+    "numb_steps": 2,
+    "disp_freq": 1,
+    "save_freq": 2,
+    "seed": 3,
+    "disp_file": "density.out",
+    "save_ckpt": "density/model.ckpt"
+  }
+}

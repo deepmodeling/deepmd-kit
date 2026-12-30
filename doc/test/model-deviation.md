@@ -1,79 +1,77 @@
-# Calculate Model Deviation
+# Measure disagreement between models
 
-## Theory
+An ensemble of independently initialized potentials can help identify structures for labeling {cite:p}`Zhang_PhysRevMater_2019_v3_p23804,Zhang_ComputPhysCommun_2020_v253_p107206`. Train the models on the same data with different seeds. Use the same element order, units, input conditions and energy reference for every model. Agreement alone cannot establish accuracy because all models may share a systematic error.
 
-Model deviation $\epsilon_y$ is the standard deviation of properties $\boldsymbol y$ inferred by an ensemble of models $\mathcal{M}_ 1, \dots, \mathcal{M}_{n_m}$ that are trained by the same dataset(s) with the model parameters initialized independently.
-The DeePMD-kit supports $\boldsymbol y$ to be the atomic force $\boldsymbol F_i$ and the virial tensor $\boldsymbol \Xi$.
-The model deviation is used to estimate the error of a model at a certain data frame, denoted by $\boldsymbol x$, containing the coordinates and chemical species of all atoms.
-We present the model deviation of the atomic force and the virial tensor
+## Evaluate a trajectory
+
+From the `water` directory of the {ref}`water example <water-example>`, use the two checkpoints to check the command and output layout. The two steps belong to one training run. Use independent models for scientific selection.
+
+```sh
+dp model-devi -m model.ckpt-1.pt model.ckpt-2.pt -s datasets/water/tiny -o spread.out --atomic
+```
+
+Use `-m` to list energy models with the same type map. For a multi-task checkpoint, [export each selected task](../freeze/freeze.md) first. If the models require frame or atom parameters, include them in the [system](../data/system.md). Use a fresh output filename for each comparison because the command appends results.
+
+The example produces two data rows in `spread.out`. The first eight columns have fixed meanings. With `--atomic`, another 192 columns give force deviations in atom order.
+
+| Column | Name                                     | Interpretation                                                                       |
+| ------ | ---------------------------------------- | ------------------------------------------------------------------------------------ |
+| 1      | `step`                                   | Frame index starting at zero in each system, multiplied by `--frequency`             |
+| 2–4    | `max_devi_v`, `min_devi_v`, `avg_devi_v` | Maximum, minimum and root mean square over the nine virial deviations in eV per atom |
+| 5–7    | `max_devi_f`, `min_devi_f`, `avg_devi_f` | Maximum, minimum and arithmetic mean over real atoms' force deviations in eV/Å       |
+| 8      | `devi_e`                                 | Deviation of the total energy divided by the real atom count, in eV per atom         |
+
+Set `--frequency` to the number of simulation steps between stored frames. It changes the step labels only. Padding has type `-1` and contributes neither to the atom count nor to the statistics. Its optional force columns contain zeros. Frames with no real atoms have undefined statistics (`NaN`).
+
+In Python, reuse the arrays from [predicting one frame](../inference/python.md#predict-one-periodic-frame). The result has the same columns.
+
+```python
+from deepmd.evaluation.model_devi import calc_model_devi
+from deepmd.infer import DeepPot
+
+with DeepPot("model.ckpt-1.pt") as first, DeepPot("model.ckpt-2.pt") as second:
+    spread = calc_model_devi(coord, cell, atype, [first, second], atomic=True)
+
+print(spread.shape, spread[0, 4])
+```
+
+This prints `(1, 200)` and the largest force deviation in the first frame.
+
+## Interpret the statistics
+
+For a frame with $N$ real atoms, consider each model's energy per atom $E/N$, force vector $\mathbf F_i$ on atom $i$, and virial per atom $\Xi/N$. Write $\langle\cdot\rangle$ for the arithmetic mean over all models. The component deviations and the vector force deviation are
 
 ```math
-    \epsilon_{\boldsymbol{F},i} (\boldsymbol x)=
-    \sqrt{\langle \lVert \boldsymbol F_i(\boldsymbol x; \boldsymbol \theta_k)-\langle \boldsymbol F_i(\boldsymbol x; \boldsymbol \theta_k) \rangle \rVert^2 \rangle},
+\begin{aligned}
+d_E &= \sqrt{\left\langle (E/N-\langle E/N\rangle)^2\right\rangle},\\
+d_{F,i} &= \sqrt{\left\langle \|\mathbf F_i-\langle\mathbf F_i\rangle\|_2^2\right\rangle},\\
+d_{V,\alpha\beta} &= \sqrt{\left\langle
+(\Xi_{\alpha\beta}/N-\langle\Xi_{\alpha\beta}/N\rangle)^2
+\right\rangle}.
+\end{aligned}
 ```
 
-```math
-    \epsilon_{\boldsymbol{\Xi},{\alpha \beta}} (\boldsymbol x)=
-    \frac{1}{N} \sqrt{\langle ( {\Xi}_{\alpha \beta}(\boldsymbol x; \boldsymbol \theta_k)-\langle {\Xi}_{\alpha \beta}(\boldsymbol x; \boldsymbol \theta_k) \rangle )^2 \rangle},
-```
-
-where $\boldsymbol \theta_k$ is the parameters of the model $\mathcal M_k$, and the ensemble average $\langle\cdot\rangle$ is estimated by
-
-```math
-    \langle \boldsymbol y(\boldsymbol x; \boldsymbol \theta_k) \rangle
-    =
-    \frac{1}{n_m} \sum_{k=1}^{n_m} \boldsymbol y(\boldsymbol x; \boldsymbol \theta_k).
-```
-
-Small $\epsilon_{\boldsymbol{F},i}$ means the model has learned the given data; otherwise, it is not covered, and the training data needs to be expanded.
-If the magnitude of $\boldsymbol F_i$ or $\boldsymbol \Xi$ is quite large,
-a relative model deviation $\epsilon_{\boldsymbol{F},i,\text{rel}}$ or $\epsilon_{\boldsymbol{\Xi},\alpha\beta,\text{rel}}$ can be used instead of the absolute model deviation:
-
-```math
-    \epsilon_{\boldsymbol{F},i,\text{rel}}  (\boldsymbol x)
-    =
-    \frac{\lvert \epsilon_{\boldsymbol{F},i} (\boldsymbol x) \lvert}
-    {\lvert \langle \boldsymbol F_i (\boldsymbol x; \boldsymbol \theta_k) \rangle \lvert + \nu},
-```
-
-```math
-    \epsilon_{\boldsymbol{\Xi},\alpha\beta,\text{rel}}  (\boldsymbol x)
-    =
-    \frac{ \epsilon_{\boldsymbol{\Xi},\alpha\beta} (\boldsymbol x) }
-    {\lvert \langle \boldsymbol \Xi (\boldsymbol x; \boldsymbol \theta_k) \rangle \lvert + \nu},
-```
-
-where $\nu$ is a small constant used to protect
-an atom where the magnitude of $\boldsymbol{F}_i$ or $\boldsymbol{\Xi}$ is small from having a large model deviation.
-
-Statistics of $\epsilon_{\boldsymbol{F},i}$ and $\epsilon_{\boldsymbol{\Xi},{\alpha \beta}}$ can be provided, including the maximum, average, and minimal model deviation over the atom index $i$ and over the component index $\alpha,\beta$, respectively.
-The maximum model deviation of forces $\epsilon_{\boldsymbol F,\text{max}}$ in a frame was found to be the best error indicator in a concurrent or active learning algorithm.[^1]
-
-## Instructions
-
-One can also use a subcommand to calculate the deviation of predicted forces or virials for a bunch of models in the following way:
-
-```bash
-dp model-devi -m model.000.pt model.001.pt model.002.pt model.003.pt -s ./data -o model_devi.out
-```
-
-where `-m` specifies model files to be calculated, `-s` gives the data to be evaluated, `-o` the file to which model deviation results are dumped. Here is more information on this sub-command:
-
-```{program-output} dp model-devi -h
-
-```
-
-For more details concerning the definition of model deviation and its application, please refer to [Yuzhi Zhang, Haidi Wang, Weijie Chen, Jinzhe Zeng, Linfeng Zhang, Han Wang, and Weinan E, DP-GEN: A concurrent learning platform for the generation of reliable deep learning based potential energy models, Computer Physics Communications, 2020, 253, 107206.](https://doi.org/10.1016/j.cpc.2020.107206)
+The average over models uses the ensemble size as the denominator. The force norm sums three squared Cartesian components. The virial summary `avg_devi_v` is $\sqrt{\sum_{\alpha,\beta} d_{V,\alpha\beta}^2/9}$.
 
 ## Relative model deviation
 
-By default, the model deviation is output in absolute value. If the argument `--relative` is passed, then the relative model deviation of the force will be output, including values output by the argument `--atomic`. The relative model deviation of the force on atom $i$ is defined by
+For a trajectory spanning a wide range of forces, choose positive reference levels in the same units as the absolute quantities {cite:p}`Zeng_EnergyFuels_2021_v35_p762`. The normalized deviations are dimensionless.
 
-$$E_{f_i}=\frac{\left|D_{f_i}\right|}{\left|f_i\right|+l}$$
+- `--relative` supplies the force level $l_F$ in eV/Å. Divide each $d_{F,i}$ by $\|\langle\mathbf F_i\rangle\|_2 + l_F$, including the optional atom columns.
+- `--relative_v` supplies the virial level $l_V$ in eV per atom. Divide all nine $d_{V,\alpha\beta}$ in one frame by the same denominator $\|\langle\Xi/N\rangle\|_\mathrm{F} + l_V$. The Frobenius norm uses all nine components.
 
-where $D_{f_i}$ is the absolute model deviation of the force on atom $i$, $f_i$ is the norm of the force and $l$ is provided as the parameter of the keyword `relative`.
-If the argument `--relative_v` is set, then the relative model deviation of the virial will be output instead of the absolute value, with the same definition of that of the force:
+Both options apply before taking the maximum, minimum and average. Energy deviations retain their units.
 
-$$E_{v_i}=\frac{\left|D_{v_i}\right|}{\left|v_i\right|+l}$$
+Set thresholds separately for the [LAMMPS monitor](../third-party/lammps-command.md#monitor-model-deviation). Its `relative_v` uses the absolute mean of each component separately. LAMMPS also applies its output unit factors to relative deviations.
 
-[^1]: This section is built upon Jinzhe Zeng, Duo Zhang, Denghui Lu, Pinghui Mo, Zeyu Li, Yixiao Chen, Marián Rynik, Li'ang Huang, Ziyao Li, Shaochen Shi, Yingze Wang, Haotian Ye, Ping Tuo, Jiabin Yang, Ye Ding, Yifan Li, Davide Tisi, Qiyu Zeng, Han Bao, Yu Xia, Jiameng Huang, Koki Muraoka, Yibo Wang, Junhan Chang, Fengbo Yuan, Sigbjørn Løland Bore, Chun Cai, Yinnian Lin, Bo Wang, Jiayan Xu, Jia-Xin Zhu, Chenxing Luo, Yuzhi Zhang, Rhys E. A. Goodall, Wenshuo Liang, Anurag Kumar Singh, Sikai Yao, Jingchao Zhang, Renata Wentzcovitch, Jiequn Han, Jie Liu, Weile Jia, Darrin M. York, Weinan E, Roberto Car, Linfeng Zhang, Han Wang, [J. Chem. Phys. 159, 054801 (2023)](https://doi.org/10.1063/5.0155600) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).
+## Compare with labels
+
+With `--real_error`, the command uses each available reference label in place of the ensemble mean. This gives the root mean square error of the individual predictions about the reference. Relative errors also use the label in the denominator.
+
+```sh
+dp model-devi -m model.ckpt-1.pt model.ckpt-2.pt -s datasets/water/tiny -o errors.out --real_error
+```
+
+The water data have force and energy labels, so the virial columns are `NaN`. Each system needs at least one energy, force or virial label. Use [`dp test`](test.md) for a single model's error report.
+
+The definitions are adapted from Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

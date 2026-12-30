@@ -1,156 +1,138 @@
-# Descriptor Uni-Mol
+# Pretrain Uni-Mol on molecular conformations
 
-Uni-Mol is a molecular representation model: a transformer over all atom pairs,
-in which geometry enters only through pairwise distances. It was pretrained on
-about 209 million RDKit conformers with three self-supervised objectives and no
-energies or forces at all.
+Uni-Mol {cite:p}`Zhou_ICLR_2023_UniMol` learns from element identities
+and Cartesian coordinates. It predicts masked elements, clean coordinates
+and pair distances without energy or force labels. For a labeled
+molecular task, the same descriptor can feed an
+[invariant property model](train-fitting-property.md).
 
-This is a port of Uni-Mol v1, faithful enough to load the released weights and
-to reproduce the published objective. It exists for two reasons: to make
-Uni-Mol's data and objectives available to multi-task training alongside
-DFT-labelled data, and to give molecular property work a pretrained backbone.
+Use complete, nonperiodic molecules with at least two real atoms and at
+most `max_atoms` per frame. Omit the cell and keep a molecule on one rank.
+Every atom attends to every other atom. Memory for the pair representation
+therefore grows quadratically with molecule size. There is no finite
+interaction cutoff or guarantee that separated molecules have additive
+energies. Do not use this descriptor for periodic molecular dynamics or
+combine it with a full-neighborhood descriptor such as DPA4 or DPA4C.
 
-> [!IMPORTANT]
-> Uni-Mol requires complete, nonperiodic molecules with at least two real atoms
-> and at most `max_atoms` atoms per frame. Keep each molecule on a single rank.
-> A model cannot combine Uni-Mol with a descriptor that requires every
-> neighbor within a cutoff, such as DPA4 or DPA4C.
+## Run the molecular example
 
-Uni-Mol attends to all atom pairs. An energy fitting can predict molecular
-energies and forces, but the model has no finite interaction cutoff and does
-not support periodic molecular dynamics.
+Install [dpdata](../data/dpdata.md) with support for the `deepmd/npy/mixed`
+and `lmdb` formats. Use a fresh copy of the source `examples/` directory,
+including `datasets/qm9/bands`. From `examples/`, prepare the data once
+and train the two-layer model.
 
-By default, the two special tokens sit at the centroid of the real atoms.
-Set `virtual_token_position` to `origin` for the original Uni-Mol pretraining
-objective on centered molecules.
-
-Use `training.enable_compile` for compiled training. Models with an energy
-fitting support export to `.pte` and `.pt2`.
-Use a complete molecule for inference and omit the simulation cell.
-
-## Architecture
-
-The backbone is a 15-layer pre-layer-norm transformer of width 512 with 64
-attention heads. Distances are expanded in 128 Gaussians whose affine
-parameters depend on the ordered element pair, projected to one bias per head,
-and added to the attention logits. Each layer's pre-softmax logits become the
-next layer's bias, so the running sum of logits is a pair representation that
-the pretraining heads read. Two virtual tokens wrap each molecule.
-
-Uni-Mol's own 31-token vocabulary is kept, because the released weights are
-indexed by it: four special tokens, 26 elements, then `[MASK]`. A `type_map` is
-mapped onto those ids, and an element outside the vocabulary becomes `[UNK]`.
-
-## Pretraining objective
-
-Fifteen percent of the atoms are selected. Of those, 90% become `[MASK]`, 5%
-become a random element and 5% are left alone; all three are predicted. The
-masked and randomly replaced atoms also have uniform noise of ±1 Å added to
-each coordinate component. Five terms are minimized:
-
-| Term            | Weight | What it predicts                                |
-| --------------- | ------ | ----------------------------------------------- |
-| element         | 1      | the true element of every selected atom         |
-| coordinate      | 5      | the clean coordinates, through the pair channel |
-| distance        | 10     | the clean pairwise distances                    |
-| node norm       | 0.01   | keeps node norms near $\sqrt{512}$              |
-| pair-delta norm | 0.01   | keeps pair-delta norms near $\sqrt{64}$         |
-
-Configure the masking rate, the 90/5/5 split, the noise and the seed under `loss`. The trainer corrupts the inputs before evaluating the model.
-
-A masked atom is carried as a `[MASK]` pseudo-element, so the model's
-`type_map` has to declare it alongside the elements.
-
-Each dataset gets its own corruption, and the validation set is corrupted afresh
-on every pass, as upstream does. The validation loss therefore measures the model
-against a different set of masked atoms each time and is not comparable
-step-to-step the way a fixed validation set would be; read it as a trend.
-
-## Training
-
-```sh
-dp train examples/unimol/pretrain/input.json
+```bash
+python training/unimol/prepare.py
+dp train training/unimol/input.json -o unimol.out.json
 ```
 
-Use [LMDB datasets](../data/system.md#lmdb-datasets) for pretraining. Set `training_data.systems` and `validation_data.systems` to the paths created by [the data converter](#converting-the-pretraining-data).
+The preparation script reads the bundled QM9 coordinates without their
+property labels. It creates `train.lmdb` and `validation.lmdb` under
+`datasets/qm9/unimol/`. Check that the data summary reports 80 frames
+for each split. Reuse those directories for later runs.
 
-## Using the released weights
+The two steps should produce `unimol/model.ckpt-2.pt` and finite values for
+`token_loss`, `coord_loss` and `dist_loss` in `unimol.out`. Each pass
+draws fresh validation masks. Compare trends over many batches because
+two successive validation values can measure different masked sites.
 
-The released checkpoints, `mol_pre_all_h_220816.pt` and
-`mol_pre_no_h_220816.pt`, hold weights only and load with `weights_only=True`:
+## Configure pretraining
 
-```py
-from deepmd.utils.unimol_checkpoint import descriptor_from_unimol_checkpoint
+Use [LMDB data](../data/system.md) with one conformation per frame,
+coordinates in Å and element names that match `model.type_map`.
+The model must include the pseudo-element `[MASK]`. Leave the source atoms
+unchanged. The training procedure selects and corrupts sites itself.
 
-descriptor = descriptor_from_unimol_checkpoint("mol_pre_all_h_220816.pt")
+| Setting                                   | Required relationship                                                               |
+| ----------------------------------------- | ----------------------------------------------------------------------------------- |
+| `model.descriptor.type`                   | `unimol`                                                                            |
+| `model.fitting_net.type`                  | `unimol_pretrain`                                                                   |
+| `loss.type`                               | `unimol`                                                                            |
+| `max_atoms`                               | Set the same capacity on the descriptor and the distance head. The example uses 24. |
+| `model.fitting_net.attention_heads`       | Match `model.descriptor.encoder_attention_heads`. The example uses 8.               |
+| `model.descriptor.virtual_token_position` | Set to `origin` for pretraining.                                                    |
+
+The two virtual tokens mark the beginning and end of a molecule.
+Pretraining centers the clean coordinates before adding noise. Their
+distance targets put the virtual tokens at that clean origin. The
+centroid of the noisy coordinates can move, so it would give inconsistent
+targets. For ordinary molecular predictions, the default `centroid`
+keeps the representation invariant to translations of the input.
+
+The Uni-Mol v1 vocabulary has 31 entries, including four special tokens,
+26 elements and `[MASK]`. The descriptor maps element symbols to this
+fixed vocabulary. The pretraining data must use supported elements.
+Random replacements draw only from elements in the model's `type_map`.
+
+## Interpret the loss
+
+With the default settings, `mask_prob` selects 15% of the atoms in
+expectation. Of those selected, 90% receive `[MASK]`, 5% receive a random
+element and 5% keep their original element. All selected sites contribute
+targets. Masked and randomly replaced atoms also receive independent
+uniform noise from $-1$ to $1$ Å in each coordinate. Set
+`leave_unmasked_prob`, `random_token_prob`, `noise_type`, `noise` and
+`data_seed` under `loss` to control these draws.
+
+| Weight field                | Default | Objective                                                                                         |
+| --------------------------- | ------- | ------------------------------------------------------------------------------------------------- |
+| `masked_token_loss`         | 1       | Recover each selected atom's element                                                              |
+| `masked_coord_loss`         | 5       | Recover its clean Cartesian coordinates                                                           |
+| `masked_dist_loss`          | 10      | Recover standardized distances to all nonpadding tokens, including itself and both virtual tokens |
+| `x_norm_loss`               | 0.01    | Regularize the node feature norm                                                                  |
+| `delta_pair_repr_norm_loss` | 0.01    | Regularize the norm of the change in pair features                                                |
+
+The distance channel starts from a Gaussian expansion of each pair
+distance with an affine transform for the ordered pair of elements.
+Projection gives an attention bias for each head. Each layer passes its
+attention scores before softmax to the next layer as the pair bias.
+This lets the coordinate and distance objectives use the accumulated
+pair information.
+
+## Convert a Uni-Mol v1 dataset
+
+If you already have the original `train.lmdb` and `valid.lmdb` files in
+`ligands/`, convert them separately. The source files contain Python
+pickles. Use only trusted data, since loading a pickle can execute code.
+Choose fresh output directories.
+
+```bash
+python -m deepmd.utils.unimol_data ligands/train.lmdb molecular_train
+python -m deepmd.utils.unimol_data ligands/valid.lmdb molecular_valid
 ```
 
-Parameter names line up one to one with the ported modules, but the arrays do
-not: deepmd stores a linear weight as `(num_in, num_out)` and applies it as
-`x @ w`, the transpose of `torch.nn.Linear.weight`. The converter renames and
-transposes every weight, so there is no "just add a prefix" path.
+Set `training.training_data.systems` and `training.validation_data.systems`
+to the resulting directories. Check the reported frame and skipped-record
+counts. Each conformer becomes one frame. The converter skips unsupported
+elements and molecules with fewer than two atoms. For molecules larger
+than 256 atoms it keeps a sampled subset of 256 atoms. Set both model
+capacities and the element list to cover the converted data. The small
+QM9 example covers only H, C, N and O and at most 24 atoms.
 
-## Converting the pretraining data
+Add `--add-2d-conformer` during conversion to include the additional
+two-dimensional conformer generated by RDKit. This option requires RDKit
+only at conversion time.
 
-The released archive holds `train.lmdb` and `valid.lmdb`; the example
-configuration expects both, converted separately:
+## Use released weights
 
-```sh
-python -m deepmd.utils.unimol_data ligands/train.lmdb ./unimol_train --add-2d-conformer
-python -m deepmd.utils.unimol_data ligands/valid.lmdb ./unimol_valid --add-2d-conformer
-```
+The released Uni-Mol v1 encoder has 15 layers, width 512, 64 attention
+heads and 128 Gaussian functions. Its weights do not fit the two-layer
+example. To read a local `mol_pre_all_h_220816.pt` or
+`mol_pre_no_h_220816.pt` file, use
+`deepmd.utils.unimol_checkpoint.descriptor_from_unimol_checkpoint` with
+the file path. Match the presence of hydrogens to the chosen weights.
+The function returns the descriptor. It does not restore a DeePMD-kit
+training run or supply a trained property head.
 
-Upstream stores each molecule as a Python pickle, so the converter unpickles
-whatever the file contains; run it only on data from a source you trust. What it
-writes is msgpack, which carries no such risk, and the conversion happens once.
-
-The result is an LMDB dataset in the same layout as the other datasets
-published in this format: zero-padded twelve-digit keys, one msgpack frame each,
-and a `__metadata__` entry. Coordinates are stored as `float32` and types as
-`int32`, which is both what that format uses and what the source holds, since
-upstream generated these conformers in single precision; the reader casts to
-whatever precision the model asks for. Molecules carry no cell at all.
-
-One conformer becomes one frame, so ordinary frame sampling stands in for
-upstream's per-epoch conformer draw. The two-dimensional RDKit conformer that
-upstream appends while loading is added at conversion time, behind that flag,
-so the training data path never needs RDKit.
-
-## How closely this matches upstream
-
-Every component is checked against tensors dumped from upstream running
-unmodified on the same inputs. The data-side transforms agree bitwise, which
-means the random stream itself is reproduced, down to which atoms are masked
-and what noise each one receives. The encoder, fed upstream's own attention
-bias, agrees to fp64 rounding.
-
-What remains is upstream's own use of fp32 in three places, which sets the
-floor at about 1e-7 relative on the whole objective:
-
-- the Gaussian basis is evaluated in fp32, reproduced by default and
-  switchable with `single_precision_basis`;
-- the distance matrix is precomputed in fp32 by upstream's data pipeline,
-  while the descriptor computes distances in the working precision, which is
-  more accurate and is what gradients flow through; `single_precision_distance`
-  reproduces upstream's numbers instead;
-- `log_softmax` and both norm regularisers are evaluated in fp32, which is
-  reproduced.
-
-The example trains in single precision.
-
-Training trajectories cannot be reproduced exactly in any case: upstream
-pretrained a pure fp16 model with fused kernels and its own Adam variant, which
-places epsilon differently from PyTorch's. The example carries upstream's
-optimizer values, including `adam_eps`, so the recipe matches even though the
-trajectory cannot.
-
-Uni-Mol uses the exact error-function GELU, available here as `gelu_erf`.
-deepmd's `gelu` and `gelu_tf` are the tanh approximation, which differs by up
-to 4.7e-4 per element.
+Use `gelu_erf` for the exact GELU activation. The default
+`single_precision_basis` evaluates the Gaussian basis in single
+precision. Set `single_precision_distance` to `true` to reproduce the
+single-precision distance inputs of the original training recipe.
+Otherwise, pair distances use the working precision.
 
 ## Attribution
 
-The ported code follows Uni-Mol (commit `90f52c4`) and the Uni-Core modules it
-builds on (commit `ace6fae`), both MIT licensed, Copyright (c) DP Technology.
-Parts of Uni-Core derive in turn from fairseq, Copyright (c) Facebook, Inc. and
-its affiliates, also MIT licensed. Each ported file records its provenance.
+The Uni-Mol implementation derives from Uni-Mol commit `90f52c4` and
+Uni-Core commit `ace6fae`, both MIT licensed, copyright (c) DP Technology.
+Portions of Uni-Core derive from fairseq, MIT licensed, copyright (c)
+Facebook, Inc. and its affiliates.

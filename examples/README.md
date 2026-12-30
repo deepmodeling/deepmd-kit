@@ -1,0 +1,63 @@
+# Choose a DeePMD-kit example
+
+Start with [periodic water](quickstart/README.md). Train DPA4C Nano for
+two steps, restart from the first checkpoint, freeze the model and compare
+one frame in Python and LAMMPS. The same data also work with DPA4.5 Nano
+and an explicit DPA4C definition. All three inputs use the
+`v20261111` model settings.
+
+## Run from the example root
+
+With DeePMD-kit installed, start in an empty working directory to get
+the offline example.
+
+```sh
+dp skills example water
+cd water
+export DEVICE=cpu
+dp train quickstart/dpa4c.json
+```
+
+Check for `model.ckpt-1.pt` and `model.ckpt-2.pt`. Continue with the
+restart and export instructions in `quickstart/README.md`.
+
+For the full collection, use a writable copy of `examples/` from the source
+checkout. Run the commands from its root, where `datasets/` and `training/`
+are siblings. Start independent runs in fresh copies to keep their results
+separate. These short runs check the workflow. Use larger datasets and
+independent validation to assess predictive accuracy.
+
+## Reuse the water data
+
+The type order is O, H. The two frames in `datasets/water/tiny` also
+appear in `datasets/water/train/0`. Both [LMDB databases](training/lmdb/README.md)
+draw from the NumPy training systems. Use `datasets/water/validation` as
+a separate evaluation set when training on all of `datasets/water/train`.
+
+## Prepare data and train
+
+| Goal                                                                                       | Example                                               |
+| ------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
+| Convert VASP output and check NumPy and HDF5 systems                                       | [Data conversion](training/conversion/README.md)      |
+| Train DPA4.5 from two LMDB databases                                                       | [Water in LMDB](training/lmdb/README.md)              |
+| Batch isolated molecules of different sizes                                                | [Nonperiodic systems](training/nonperiodic/README.md) |
+| Supply a temperature per frame or per atom                                                 | [Additional inputs](training/parameters/README.md)    |
+| Share a descriptor and fitting network across tasks                                        | [Two water tasks](training/multitask/README.md)       |
+| Choose a short-range bridge, reference energies, expert routing or long-range interactions | [Water models](training/water.md)                     |
+| Fit second derivatives of the energy                                                       | [Hessians](training/hessian/README.md)                |
+| Adapt a model to a molecular energy gap                                                    | [DPA-Adapt](training/adaptation/README.md)            |
+| Pretrain on molecular structures                                                           | [Uni-Mol](training/unimol/README.md)                  |
+
+## Choose a property or a client
+
+| Goal                                           | Example                                            |
+| ---------------------------------------------- | -------------------------------------------------- |
+| Include magnetic moments and magnetic forces   | [Spin](properties/spin/README.md)                  |
+| Predict molecular energy levels and gaps       | [Molecular properties](properties/bands/README.md) |
+| Predict dipoles or polarizabilities            | [Water tensors](properties/tensors/README.md)      |
+| Predict the electronic density of states       | [Spectra](properties/dos/README.md)                |
+| Predict electron density on a grid             | [Grid values](properties/density/README.md)        |
+| Resolve atomic electron populations by spin    | [Populations](properties/population/README.md)     |
+| Evaluate a frozen water potential with the SDK | [C and C++ inference](deployment/native/README.md) |
+| Evaluate a magnetic NiO model in LAMMPS        | [NiO in LAMMPS](deployment/lammps/spin/README.md)  |
+| Run an i-PI simulation                         | [i-PI](deployment/ipi/README.md)                   |

@@ -1,5 +1,0 @@
-#!/bin/bash
-set -e
-
-. "$(dirname "$0")/lammps_env.sh"
-exec gdb --args python -m pytest -s "$@"

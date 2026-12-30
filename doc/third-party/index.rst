@@ -1,16 +1,19 @@
-Integrate with third-party packages
-===================================
+Simulate and label structures
+=============================
 
-See :doc:`Model compatibility <../troubleshooting/model-compatability>`
-for supported files and deployment requirements.
+Start with a single configuration. Check the cell, element order, energy and
+one force vector against a :doc:`Python prediction <../inference/python>`
+before moving the atoms. The :doc:`water quick start <../getting-started/quick_start>`
+provides a DPA4C Nano potential and a periodic cell. Use the same frozen
+``model.pt2`` with LAMMPS, ASE, dpdata, i-PI and nvalchemi. Its two training
+steps serve only to test the workflow.
 
 .. toctree::
    :maxdepth: 1
 
-   dpdata
-   ase
    lammps-command
+   ase
+   dpdata
    ipi
-   gromacs
    nvalchemi
    out-of-deepmd-kit

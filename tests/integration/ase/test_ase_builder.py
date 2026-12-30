@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Geometry, image selection and derivatives of ASE neighbor searches."""
+
+import numpy as np
+import pytest
+
+pytest.importorskip("ase")
+from ase.neighborlist import (
+    NewPrimitiveNeighborList,
+)
+
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    build_bounded_graph,
+    build_neighbor_graph,
+    build_neighbor_graph_ase,
+)
+from deepmd.dpmodel.neighbor.graph.ase_builder import (
+    ase_candidates,
+    ase_image_edges,
+)
+from deepmd.dpmodel.neighbor.graph.graph import (
+    compact_nodes,
+)
+
+
+def test_packed_frame_offsets_and_images() -> None:
+    """Edges cannot span frames, even for overlapping Cartesian coordinates."""
+    xyz = np.zeros((5, 3))
+    types = np.array([0, 0, 0, 0, -1])
+    boxes = np.array([np.eye(3) * length for length in (2, 4, 3)])
+    for cell, x, sign in (
+        (None, [0.1, 0.3, 0.1, 0.4, 0.2], 1),
+        (boxes, [0.1, 1.9, 0.1, 2.8, 0.2], -1),
+    ):
+        xyz[:, 0] = x
+        graph = build_neighbor_graph_ase(
+            xyz, types, cell, 0.5, n_node=np.array([2, 0, 3]), canonicalize=True
+        )
+        np.testing.assert_array_equal(graph.n_node, [2, 0, 3])
+        np.testing.assert_array_equal(
+            graph.edge_index[:, graph.edge_mask], [[1, 0, 3, 2], [0, 1, 2, 3]]
+        )
+        vectors = np.zeros((4, 3))
+        vectors[:, 0] = sign * np.array([0.2, -0.2, 0.3, -0.3])
+        np.testing.assert_allclose(graph.edge_vec[graph.edge_mask], vectors)
+        for ptr in (graph.destination_row_ptr, graph.source_row_ptr):
+            np.testing.assert_array_equal(ptr, [0, 1, 2, 3, 4, 4])
+        np.testing.assert_array_equal(graph.source_order[:4], [1, 0, 3, 2])
+
+
+def test_packed_invalid_axes() -> None:
+    for counts, types in [
+        (None, [0, 0]),
+        ([-1, 3], [0, 0]),
+        ([1], [0, 0]),
+        ([2.0], [0, 0]),
+        ([[2]], [0, 0]),
+        ([2], [0]),
+    ]:
+        with pytest.raises(ValueError):
+            build_neighbor_graph_ase(
+                np.zeros((2, 3)),
+                np.asarray(types),
+                None,
+                0.5,
+                n_node=None if counts is None else np.asarray(counts),
+            )
+    with pytest.raises(ValueError, match="n_node"):
+        build_neighbor_graph_ase(
+            np.empty((0, 3)),
+            np.empty(0, dtype=np.int64),
+            None,
+            1.0,
+            n_node=np.array([2**63, 2**63], dtype=np.uint64),
+        )
+
+
+def test_virtual_atoms_and_exclusions() -> None:
+    """Virtual sites are absent from both endpoints before pair exclusion."""
+    torch = pytest.importorskip("torch")
+    types = np.array([-3, 0, 1])
+    coord = np.arange(9, dtype=float).reshape(3, 3) / 10
+    exclude = PairExcludeMask(2, [(0, 1)])
+    for positions, atype, counts, edges in (
+        (coord[:1], types[:1], np.array([1]), 0),
+        (coord, types, np.array([3]), 2),
+        (torch.from_numpy(coord), torch.from_numpy(types), torch.tensor([3]), 2),
+        (torch.from_numpy(coord[None]), torch.from_numpy(types[None]), None, 2),
+    ):
+        native = build_neighbor_graph_ase(positions, atype, None, 1.0, n_node=counts)
+        masked = build_neighbor_graph_ase(
+            positions, atype, None, 1.0, pair_excl=exclude, n_node=counts
+        )
+        assert native.edge_mask.sum().item() == edges
+        assert not masked.edge_mask.any()
+
+
+def test_empty_graphs() -> None:
+    """Empty frames preserve valid CSR pointers and packed node offsets."""
+    torch = pytest.importorskip("torch")
+    for packed in (False, True):
+        shape = (0,) if packed else (2, 0)
+        graph = build_neighbor_graph_ase(
+            np.empty((*shape, 3)),
+            np.empty(shape, dtype=int),
+            None,
+            1.0,
+            n_node=np.array([0, 0]) if packed else None,
+            pair_excl=PairExcludeMask(2, exclude_types=[(0, 1)]),
+            compact=packed,
+            canonicalize=True,
+        )
+        assert not graph.edge_mask.any()
+        np.testing.assert_array_equal(graph.destination_row_ptr, [0])
+        np.testing.assert_array_equal(graph.source_row_ptr, [0])
+
+    for size in (0, 2):
+        counts = torch.tensor([0, size])
+        graph = build_neighbor_graph_ase(
+            torch.zeros((size, 3)),
+            torch.zeros(size, dtype=torch.int64),
+            None,
+            1.0,
+            n_node=counts,
+        )
+        compacted, kept = compact_nodes(graph, torch.ones(size, dtype=torch.bool))
+        torch.testing.assert_close(compacted.n_node, counts)
+        torch.testing.assert_close(kept, torch.arange(size))
+        if size:
+            torch.testing.assert_close(compacted.edge_index, graph.edge_index)
+        else:
+            assert compacted.edge_index.shape == (2, 0)
+            assert compacted.edge_vec.shape == (0, 3)
+        assert compacted.edge_mask.sum().item() == size
+
+
+def test_full_neighbors_match_dense_search() -> None:
+    """Compare every edge including ownership, image displacement and multiplicity."""
+    coord = np.random.default_rng(5).normal(size=(1, 8, 3)) * 2.0
+    types = np.array([[0, 1, -1, 0, 1, -1, 0, 1]], dtype=np.int64)
+    for box in (None, np.eye(3)[None] * 8.0):
+        records = []
+        for builder in (build_neighbor_graph_ase, build_neighbor_graph):
+            graph = builder(coord, types, box, rcut=4.0)
+            edges = graph.edge_index[:, graph.edge_mask].T
+            assert np.all(types.ravel()[edges] >= 0)
+            vectors = graph.edge_vec[graph.edge_mask]
+            records.append(sorted(map(tuple, np.column_stack((edges, vectors)))))
+        np.testing.assert_allclose(*records, rtol=0, atol=1e-12)
+
+
+def test_ase_reuses_complete_neighborhoods() -> None:
+    """Cached images retain ASE row order and screen current distances."""
+
+    def neighbors(
+        search: NewPrimitiveNeighborList,
+        positions: np.ndarray,
+        types: np.ndarray,
+        cell: np.ndarray | None = None,
+    ) -> np.ndarray:
+        dst, src, _, _, distance = ase_candidates(search, positions, types, cell, 2.0)
+        return np.stack((dst, src))[:, np.isfinite(distance)]
+
+    nl = NewPrimitiveNeighborList(2.0, skin=0.3)
+    coords = np.array([[0.0, 0, 0], [0.5, 0, 0], [1.0, 0, 0]])
+    types = np.array([0, -1, 0])
+    nl.update(np.zeros(3, dtype=bool), np.zeros((3, 3)), coords)
+    np.testing.assert_array_equal(neighbors(nl, coords, types), [[0, 2], [2, 0]])
+
+    # Both atoms can move within the skin and close a gap larger than it.
+    pair = np.array([[0.0, 0, 0], [2.4, 0, 0]])
+    types = np.array([0, 0])
+    assert neighbors(nl, pair, types).shape == (2, 0)
+    builds = nl.nupdates
+    pair[:, 0] += [0.25, -0.25]
+    np.testing.assert_array_equal(neighbors(nl, pair, types), [[0, 1], [1, 0]])
+    assert nl.nupdates == builds
+
+    # Evaluators supply Cartesian positions even when the caller configured
+    # ASE for fractional coordinates.
+    scaled = NewPrimitiveNeighborList(2.0, skin=0.1, use_scaled_positions=True)
+    pair = np.array([[1.0, 0.0, 0.0], [1.8, 0.0, 0.0]])
+    np.testing.assert_array_equal(
+        neighbors(scaled, pair, types, np.eye(3) * 5), [[0, 1], [1, 0]]
+    )
+
+    # With fewer pairs than atoms, ASE sorting may interleave centers.
+    sparse = np.zeros((8, 3))
+    sparse[:, 0] = [0, 5, 5.25, 15, 20, 25, 30, 0.25]
+    nl = NewPrimitiveNeighborList(2.0, sorted=True)
+    np.testing.assert_array_equal(
+        neighbors(nl, sparse, np.zeros(8, dtype=int)), [[0, 1, 2, 7], [7, 2, 1, 0]]
+    )
+
+
+def test_bounded_ase_distance_ties() -> None:
+    """The last slot follows image and owner order across ASE list rebuilds."""
+    search = NewPrimitiveNeighborList(1.0, skin=0.1)
+    types = np.array([[0, 1, 0, 1, 0]])
+    box = np.diag([9.0, 8.0, 7.0])[None]
+    coords = np.array([[0, 0, 0], [0, 0.45, 0], [0, 0, 0.75], [1, 0, 0], [-1, 0, 0]])
+    # At x=2 and x=3 both tied atoms are local. At x=8 atom 3 is an
+    # image, so local atom 4 precedes it despite its larger owner index.
+    for shift, dx, last in (
+        (2, 0, 3),
+        (3, 0, 3),
+        (3, -(2**-20), 3),
+        (3, 2**-20, 4),
+        (8, 0, 4),
+    ):
+        positions = coords[None] + shift
+        positions[0, 3, 0] += dx
+        edges = ase_image_edges(search, positions, types, box, 3.0, limit=3)
+        expected = build_bounded_graph(
+            positions, types, box, 3.0, 3, edge_dtype=positions.dtype
+        )
+        np.testing.assert_array_equal(edges.src[edges.dst == 0], [1, 2, last])
+        np.testing.assert_array_equal([edges.src, edges.dst], expected.edge_index)
+        np.testing.assert_array_equal(
+            edges.images - edges.centers[edges.dst], expected.edge_vec
+        )
+
+    # Each row has six equidistant self-images. The four single-axis
+    # translations precede the two diagonals in integer shell order.
+    a, b, c = np.array([[1, 1, 0], [1, 0, 1], [4, -4, -4]], dtype=float)
+    positions = np.array([[0, 0, 0], c / 2])[None]
+    box = np.stack((a, b, c))[None]
+    edges = ase_image_edges(search, positions, types[:, :2], box, np.sqrt(2), limit=5)
+    np.testing.assert_array_equal(edges.dst, np.repeat([0, 1], 5))
+    np.testing.assert_array_equal(edges.src, edges.dst)
+    np.testing.assert_array_equal(
+        edges.images - edges.centers[edges.dst], np.tile([-a, -b, b, a, b - a], (2, 1))
+    )
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_periodic_cell_gradient(packed: bool) -> None:
+    torch = pytest.importorskip("torch")
+
+    coord = torch.tensor([[0.1, 0.0, 0.0], [1.9, 0.0, 0.0]], dtype=torch.float64)
+    box = torch.eye(3, dtype=coord.dtype)[None] * 2
+    if packed:
+        box = torch.cat([box, 1.5 * box])
+    else:
+        coord = coord[None]
+    types = torch.zeros(coord.shape[:-1], dtype=torch.int64)
+    strain = torch.zeros((), dtype=coord.dtype, requires_grad=True)
+    scale = 1 + strain * coord.new_tensor([1.0, 0.0, 0.0])
+    graph = build_neighbor_graph_ase(
+        coord * scale,
+        types,
+        box * scale,
+        0.5,
+        n_node=torch.tensor([2, 0]) if packed else None,
+    )
+    loss = graph.edge_vec[graph.edge_mask].square().sum()
+    loss.backward()
+    assert loss.item() == pytest.approx(0.08)
+    assert strain.grad.item() == pytest.approx(0.16)

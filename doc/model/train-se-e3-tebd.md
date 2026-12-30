@@ -1,82 +1,48 @@
-# Descriptor `"se_e3_tebd"`
+# SE-T with type embeddings
 
-The notation of `se_e3_tebd` is short for the three-body embedding descriptor with type embeddings, where the notation `se` denotes the Deep Potential Smooth Edition (DeepPot-SE).
-The embedding takes bond angles between a central atom and its two neighboring atoms (denoted by `e3`) and their type embeddings (denoted by `tebd`) as input.
-
-## Theory
-
-The three-body embedding DeepPot-SE descriptor with type embeddings incorporates bond-angle and type information, making the model more accurate. The descriptor $\mathcal{D}^i$ can be represented as
-
-```math
-    \mathcal{D}^i = \frac{1}{N_c^2}(\mathcal{R}^i(\mathcal{R}^i)^T):\mathcal{G}^i,
-```
-
-where
-$N_c$ is the expected maximum number of neighboring atoms, which is the same constant for all atoms over all frames.
-$\mathcal{R}^i$ is constructed as
-
-```math
-    (\mathcal{R}^i)_j =
-    \{
-    \begin{array}{cccc}
-    s(r_{ij}) & \frac{s(r_{ij})x_{ij}}{r_{ij}} & \frac{s(r_{ij})y_{ij}}{r_{ij}} & \frac{s(r_{ij})z_{ij}}{r_{ij}}
-    \end{array}
-    \},
-```
-
-where $s(r_{ij})$ is the switch function between central atom $i$ and neighbor atom $j$, which is the same as that in `se_e2_a`.
-
-Currently, only the full information case of $\mathcal{R}^i$ is supported by the three-body embedding.
-Each element of $\mathcal{G}^i \in \mathbb{R}^{N_c \times N_c \times M}$ comes from $M$ nodes from the output layer of an NN function $\mathcal{N}_{e,3}$.
-If `tebd_input_mode` is set to `concat`, the formulation is:
-
-```math
-    (\mathcal{G}^i)_{jk}=\mathcal{N}_{e,3}((\theta_i)_{jk}, \mathcal{A}^j, \mathcal{A}^k)
-```
-
-Otherwise, if `tebd_input_mode` is set to `strip`, the angular and type information will be taken into two separate NNs $\mathcal{N}_{e,3}^{s}$ and $\mathcal{N}_{e,3}^{t}$. The formulation is:
-
-```math
-    (\mathcal{G}^i)_{jk}=\mathcal{N}_{e,3}^{s}((\theta_i)_{jk}) + \mathcal{N}_{e,3}^{s}((\theta_i)_{jk}) \odot ( \mathcal{N}_{e,3}^{t}(\mathcal{A}^j, \mathcal{A}^k) \odot s(r_{ij}) \odot s(r_{ik}))
-```
-
-where $(\theta_i)_ {jk} = (\mathcal{R}^i)_ {j,\\{2,3,4\\}}\cdot (\mathcal{R}^i)_ {k,\\{2,3,4\\}}$ considers the angle form of two neighbours ($j$ and $k$).
-The type embeddings of neighboring atoms $\mathcal{A}^j$ and $\mathcal{A}^k$ are added as an extra input of the embedding network.
-The notation $:$ in the equation indicates the contraction between matrix $\mathcal{R}^i(\mathcal{R}^i)^T$ and the first two dimensions of tensor $\mathcal{G}^i$.
-
-## Instructions
-
-A complete training input script of this example can be found in the directory
-
-```bash
-$deepmd_source_dir/examples/water/se_e3_tebd/input_torch.json
-```
-
-The training input script is very similar to that of [`se_e2_a`](train-se-e2-a.md). The only difference lies in the {ref}`descriptor <model[standard]/descriptor>` section
+Choose {ref}`se_e3_tebd <model[standard]/descriptor[se_e3_tebd]>` to share a three-body embedding across types.
+Use this `model.descriptor` in the [water training task](overall.md#run-a-model-example) for a 3.5 Å cutoff and 32 [mixed neighbor slots](sel.md).
 
 ```json
-	"descriptor": {
-      "type": "se_e3_tebd",
-      "sel": 40,
-      "rcut_smth": 0.5,
-      "rcut": 4.0,
-      "neuron": [
-        2,
-        4,
-        8
-      ],
-      "tebd_dim": 8,
-      "tebd_input_mode": "concat",
-      "activation_function": "tanh"
-	},
+{
+  "type": "se_e3_tebd",
+  "rcut": 3.5,
+  "rcut_smth": 3.0,
+  "sel": 32,
+  "neuron": [
+    2,
+    4,
+    8
+  ],
+  "tebd_dim": 8,
+  "seed": 1
+}
 ```
 
-The type of the descriptor is set by the key {ref}`type <model[standard]/descriptor/type>`.
+A list for `sel` contributes its sum as one capacity. There are no fixed slots per species.
 
 ## Type embedding
 
-Type embedding is within this descriptor with the {ref}`tebd_dim <model[standard]/descriptor[se_e3_tebd]/tebd_dim>` argument.
+Let $T_j$ and $T_k$ be the [type vectors](train-se-e2-a-tebd.md) of the neighbors, and $z_{ijk}$ the directional dot product from [SE-T](train-se-e3.md#angular-features).
+For mixed capacity $N_c$, the descriptor includes every ordered pair of slots, including $j=k$,
+
+```math
+\mathcal D^i = \frac{1}{N_c^2}\sum_{j,k=1}^{N_c}z_{ijk}G_{ijk}.
+```
+
+With `tebd_input_mode` set to `"concat"`, a single network computes $G_{ijk}=\mathcal N([z_{ijk},T_j,T_k])$.
+With `"strip"`, an angular network and a type-pair network contribute separately,
+
+```math
+G_{ijk}=\mathcal N_s(z_{ijk})\odot
+\left[1+w(r_{ij})w(r_{ik})\mathcal N_t([T_j,T_k])\right].
+```
+
+Here $\odot$ denotes elementwise multiplication.
+The two [cutoff weights](train-se-e2-a.md#distances-and-the-cutoff) multiply the type term when `smooth` is enabled. Otherwise that factor is one.
+With `concat_output_tebd` enabled, the fitting network receives the final angular width plus `tebd_dim`, or $8+8=16$ features per center in the example.
 
 ## Model compression
 
-Model compression is supported only when `tebd_input_mode` is `strip`.
+[Compression](../freeze/compress.md) requires `"strip"` so the angular network has only one scalar input.
+Set `tebd_input_mode` before training and [build the angular tables](train-se-e3.md#model-compression) from the trained checkpoint or frozen model.

@@ -1,67 +1,75 @@
 ---
 name: deepmd-install
-description: Install DeePMD-kit from a release or source checkout and verify Python training, NumPy model evaluation, the native SDK or LAMMPS on the requested device.
+description: Install DeePMD-kit online or offline, verify CPU or GPU execution, and diagnose Python, PyTorch, MPI, native library and simulator plugin failures.
+license: LGPL-3.0-or-later
 ---
 
-# Install DeePMD-kit
+# Install DeePMD-kit and check a calculation
 
-Identify the requested release or commit, target environment, device and interface. Check the operating system, architecture and Python version. Use the selected interpreter for both installation and verification. Keep an existing environment intact when the request concerns a separate installation.
+Choose the environment that will run the job. Check the Python version,
+operating system, processor architecture and target device there. For a
+container or batch job, repeat the checks inside the image or allocation.
 
-Read [the matching installation instructions](references/official-docs.md) before choosing package versions, accelerator dependencies or CMake options. Prefer local documentation at the requested commit. When using a package mirror or an offline wheel collection, check the version and platform tags of every required package.
+## Choose the installation
 
-## Python training and inference
+Use Python 3.10 or later with wheels for the selected platform. The
+standard package includes PyTorch and the applicable neighbor search
+dependencies for training, prediction and export. For a particular device
+build, install a matching PyTorch wheel first and check the proposed
+changes before installing DeePMD-kit.
 
-Use Python 3.10 or newer within the supported range for the selected release. Choose a PyTorch distribution compatible with the target device and driver. Verify the release supplies the `torch` extra. In the target environment, install the release, pinning its exact package version when requested.
+In a POSIX shell, start in an empty directory. For a published 4.x wheel
+on the configured package index, run
 
 ```bash
-python -m pip install 'deepmd-kit[torch]'
+python -m venv deepmd-env
+. deepmd-env/bin/activate
+python -m pip install --upgrade pip
+python -m pip install --only-binary=deepmd-kit 'deepmd-kit>=4,<5'
 ```
 
-For a specific source revision, record its identity and install from its root.
+Use an exact version constraint for a requested release. For a supplied
+build, replace the last command with `python -m pip install ./deepmd_kit-*.whl`
+in a directory containing just the chosen wheel. If disconnected, skip
+the pip upgrade and install from a complete local wheel collection.
+
+| Need                                                                   | Guide                                           | Read from an installed copy                               |
+| ---------------------------------------------------------------------- | ----------------------------------------------- | --------------------------------------------------------- |
+| Device-specific wheels, mirrors, offline installation or source builds | [Choose packages](references/packages.md)       | `dp skills read deepmd-install references/packages.md`    |
+| C/C++ SDK, LAMMPS plugin, i-PI or MPI                                  | [Install native clients](references/native.md)  | `dp skills read deepmd-install references/native.md`      |
+| Wrong package, missing GPU, unresolved symbols or library errors       | [Identify a failure](references/diagnostics.md) | `dp skills read deepmd-install references/diagnostics.md` |
+
+## Verify Python and the selected device
+
+Run outside the source tree. Expect the interpreter, package and `dp` to
+belong to the same environment, matching versions, no broken requirements
+and a list of offline guides.
 
 ```bash
-git rev-parse HEAD
-python -m pip install '.[torch]'
-```
-
-The native PyTorch operators are enabled by default in a source build. Check the supported PyTorch versions for the intended training, compilation or export path. For a CUDA or ROCm build, select the matching toolkit and set `DP_VARIANT=cuda` or `DP_VARIANT=rocm` in the installation command. Add optional packages such as `lmp` or `ipi` only for the interfaces being installed.
-
-## NumPy reference installation
-
-For configuration checks and NumPy reference calculations without PyTorch, install from source with native operators disabled.
-
-```bash
-DP_ENABLE_PYTORCH=0 python -m pip install .
-```
-
-Check the CLI and load a portable `.dp` model when one is available. Training and compiled deployment require the PyTorch installation.
-
-## Native SDK and LAMMPS
-
-Use `doc/install/install-from-source.md` from the chosen source to build the SDK into a dedicated prefix. Keep source, build and install directories distinct. A client can link to the C interface without linking directly against PyTorch. To run a compiled model, verify that the matching runtime and its dependencies are installed and loadable.
-
-For LAMMPS, follow `doc/install/install-lammps.md` from the same revision. Match the plugin and executable versions, MPI libraries and accelerator settings. Confirm the exact pair style in the executable or loaded plugins. Test a real model with `run 0` and the intended process count before dynamics.
-
-## Verify the target
-
-Run from outside the checkout. Check the package path, version, command location and dependencies.
-
-```bash
-python -c "import sys, deepmd; print(sys.executable, sys.prefix, deepmd.__version__, deepmd.__file__)"
-python -m pip check
 command -v dp
+python -m pip check
+python -c 'import sys, deepmd; print(sys.executable, deepmd.__file__, deepmd.__version__)'
 dp --version
 dp skills list
-dp doc-train-input --out-type json_schema > schema.json
 ```
 
-For training or compiled inference, run a tensor operation on the requested device. Replace `cpu` with the intended PyTorch device for an accelerator installation.
+Use a fresh working directory with no `water` entry. For a GPU check,
+replace `cpu` with `cuda:0` for the first visible GPU, including on ROCm.
+Keep the same setting for training and prediction.
 
-```python
-import torch
-
-x = torch.ones(2, device="cpu")
-print(torch.__version__, x.device, x.sum().item())
+```bash
+export DEVICE=cpu
+dp skills example water
+cd water
+dp train quickstart/dpa4c.json
+dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 1
 ```
 
-Check the requested operation with a matching artifact, for example `dp test -m model.pt -s system -n 1`. For C or C++, compile and run a client against the installed prefix. For a container, perform these checks inside the selected image. Report the observed paths, device, version and successful interfaces. Use the [failure guide](references/failure-modes.md) if a check fails.
+Check the computing device in the training log, two checkpoints and
+finite errors on one 192-atom frame. On CPU expect about 0.29 eV per atom
+for the energy RMSE and 0.89 eV/Å for the force RMSE. This checks execution
+on a training frame. Use independent data to assess prediction accuracy.
+
+For restart and deployment checks, continue with `dp skills read deepmd-train`
+and `dp skills read deepmd-freeze`. Compiling a `.pt2` package requires a
+C++ compiler. Verify each requested simulator with a real model as well.

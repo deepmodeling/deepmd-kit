@@ -1,0 +1,288 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+import json
+import logging
+from copy import (
+    deepcopy,
+)
+from pathlib import (
+    Path,
+)
+from unittest.mock import (
+    patch,
+)
+
+import numpy as np
+import pytest
+
+from deepmd.checkpoint import (
+    load_model_state,
+    select_checkpoint_head,
+)
+from deepmd.cli.main import (
+    main,
+)
+from deepmd.model import (
+    restore_model_state,
+)
+from deepmd.train.prepare.initialization import (
+    prepare_task_configs,
+)
+from deepmd.train.workflow import (
+    _training_process_group,
+    resolve_training,
+    train,
+)
+
+from ...cases.data_files import (
+    WATER_SINGLE,
+)
+from ...python.support.stat_file import (
+    energy_model_params,
+)
+
+
+@pytest.mark.parametrize("args", [["--init-frz-model", "model.pte"], ["--force-load"]])
+def test_unsupported_training_options_fail_before_reading_input(
+    args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as error:
+        main(["train", "missing.json", *args])
+    assert error.value.code == 2
+    assert args[0] in capsys.readouterr().err
+
+
+def test_training_source_options_precede_file_access() -> None:
+    with pytest.raises(ValueError, match="Choose only one"):
+        train("missing.json", init_model="init", restart="restart")
+    with pytest.raises(ValueError, match="--task requires"):
+        train("missing.json", model_branch="water")
+    with pytest.raises(ValueError, match="--use-pretrain-script requires"):
+        train("missing.json", use_pretrain_script=True)
+
+
+def test_train_and_resume_from_prefix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The resolved input and checkpoint preserve the selected neighborhood."""
+    monkeypatch.chdir(tmp_path)
+    model = energy_model_params()
+    model["descriptor"]["sel"] = "auto"
+    model["fitting_net"] = {"type": "ener", "neuron": [8]}
+    config = {
+        "model": model,
+        "learning_rate": {"start_lr": 1e-3, "stop_lr": 1e-6, "decay_steps": 50},
+        "loss": {"type": "ener"},
+        "training": {
+            "training_data": {"systems": [WATER_SINGLE], "batch_size": 1},
+            "numb_steps": 1,
+            "save_freq": 1,
+            "enable_compile": False,
+            "seed": 4,
+        },
+    }
+    Path("input.json").write_text(json.dumps(config))
+    main(["train", "input.json", "-o", "resolved.json"])
+    resolved = json.loads(Path("resolved.json").read_text())
+    first = select_checkpoint_head(load_model_state("model.ckpt-1.pt"))
+    selection = resolved["model"]["descriptor"]["sel"]
+    assert (
+        isinstance(selection, list) and selection == first.params["descriptor"]["sel"]
+    )
+    minimum = restore_model_state(first.state).get_min_nbor_dist()
+    assert minimum is not None and minimum > 0
+
+    # A restart reads the saved definition even if the named preset is absent.
+    resolved["model"] = {"preset": "archived-model"}
+    resolved["training"]["numb_steps"] = 2
+    Path("resume.json").write_text(json.dumps(resolved))
+    main(["train", "resume.json", "--restart", "model.ckpt-1", "--skip-neighbor-stat"])
+    resumed = select_checkpoint_head(load_model_state("model.ckpt-2.pt"))
+    assert resumed.params == first.params
+    assert restore_model_state(resumed.state).get_min_nbor_dist() == minimum
+
+
+def test_training_process_group_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the owner releases a process group, including on failure."""
+    import torch
+    import torch.distributed as dist
+
+    from deepmd.execution.runtime import (
+        env,
+    )
+
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("The CPU process group requires Gloo.")
+    initialize = dist.init_process_group
+
+    def local_group(*, backend: str) -> None:
+        initialize(backend, store=dist.HashStore(), rank=0, world_size=1)
+
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
+    monkeypatch.setattr(dist, "init_process_group", local_group)
+    with (
+        pytest.raises(RuntimeError, match="training failed"),
+        _training_process_group(),
+    ):
+        with _training_process_group():
+            assert dist.get_world_size() == 1
+        assert dist.is_initialized()
+        raise RuntimeError("training failed")
+    assert not dist.is_initialized()
+
+
+def test_reserved_model_key() -> None:
+    with pytest.raises(ValueError, match="RANDOM"):
+        model = {"model_dict": {"RANDOM": {"type_map": ["O", "H"]}}}
+        resolve_training({"model": model})
+
+
+@pytest.mark.parametrize(
+    ("preset", "overrides"),
+    [
+        ("dpa4.5-nano-v20261111", {}),
+        ("dpa4.5-nano-v20261111", {"sel": "auto"}),
+        ("dpa4.5-nano-v20261111", {"sel": "auto:1.2"}),
+        ("dpa4c-nano-v20261111", {}),
+    ],
+)
+def test_full_neighbor_presets_need_no_survey(
+    preset: str,
+    overrides: dict,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A full neighborhood needs neither a statistics reader nor a measured minimum."""
+    config, _, _ = resolve_training(
+        {
+            "model": {
+                "preset": preset,
+                "type_map": ["O", "H"],
+                "descriptor": overrides,
+            },
+            "learning_rate": {"start_lr": 0.001, "decay_steps": 1},
+            "loss": {"type": "ener"},
+            "training": {
+                "training_data": {"systems": [WATER_SINGLE], "batch_size": 1},
+                "numb_steps": 1,
+            },
+        }
+    )
+    original = deepcopy(config)
+    with (
+        caplog.at_level(logging.INFO),
+        patch("deepmd.train.prepare.initialization.get_neighbor_stat_data") as reader,
+    ):
+        tasks = prepare_task_configs(config, compute_neighbor_stats=True)
+    reader.assert_not_called()
+    assert "neighbor statistics" not in caplog.text.lower()
+    assert config == original
+    assert tasks["Default"].min_nbor_dist is None
+
+
+@pytest.mark.parametrize("model_type", [None, "standard", "ener"])
+def test_auto_selection_uses_selected_device(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    model_type: str | None,
+) -> None:
+    import torch
+
+    from deepmd.dpmodel.neighbor.neighbor_stat import (
+        NeighborStatOP,
+    )
+    from deepmd.execution.runtime.env import (
+        DEVICE,
+    )
+
+    from ...python.geometry.neighbor_batches import (
+        make_data,
+    )
+
+    make_data(tmp_path / "system")
+    # The shortest pair is in the final frame of the second set.
+    expected = 0.03125
+    monkeypatch.setenv("DP_NEIGHBOR_STAT_BATCH_SIZE", "3")
+    monkeypatch.setenv("DP_INFER_BATCH_SIZE", "1000000")
+    config = {
+        "model": {
+            "descriptor": {"type": "dpa1", "rcut": 1.0, "sel": "auto"},
+            "type_map": ["A", "B"],
+            "fitting_net": {"type": "ener"},
+        },
+        "training": {
+            "training_data": {"systems": [str(tmp_path / "system")], "batch_size": 1}
+        },
+    }
+    if model_type is not None:
+        config["model"]["type"] = model_type
+    with pytest.raises(ValueError, match="--skip-neighbor-stat"):
+        prepare_task_configs(config, compute_neighbor_stats=False)
+
+    evaluate = NeighborStatOP.call
+    sizes = []
+
+    def record(
+        op: NeighborStatOP,
+        coord: torch.Tensor,
+        atype: torch.Tensor,
+        cell: torch.Tensor | None,
+        nbuff: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert isinstance(coord, torch.Tensor) and coord.device == DEVICE
+        assert nbuff is not None and nbuff.device == coord.device
+        sizes.append(coord.shape[0])
+        return evaluate(op, coord, atype, cell, nbuff)
+
+    monkeypatch.setattr(NeighborStatOP, "call", record)
+    tasks = prepare_task_configs(config, compute_neighbor_stats=True)
+    assert isinstance(config["model"]["descriptor"]["sel"], int)
+    assert tasks["Default"].min_nbor_dist == pytest.approx(
+        expected, rel=1e-12, abs=1e-12
+    )
+    assert sum(sizes) == 17 and max(sizes) <= 3
+
+
+def test_multitask_neighbor_statistics_keep_each_result(tmp_path: Path) -> None:
+    """Only components with finite slots consult their training systems."""
+    distances = {"estimate": 0.125, "bounded": 0.75}
+    data = {}
+    for key, distance in distances.items():
+        system = tmp_path / key
+        directory = system / "set.000"
+        directory.mkdir(parents=True)
+        (system / "type.raw").write_text("0 0\n")
+        (system / "type_map.raw").write_text("H\n")
+        (system / "nopbc").touch()
+        np.save(directory / "coord.npy", [[0, 0, 0, distance, 0, 0]])
+        data[key] = {"training_data": {"systems": [str(system)], "batch_size": 1}}
+
+    data["full"] = {"training_data": {"systems": ["unopened"], "batch_size": 1}}
+    config = {
+        "model": {
+            "model_dict": {
+                "estimate": {
+                    "type_map": ["H"],
+                    "descriptor": {"type": "dpa1", "rcut": 2.0, "sel": "auto:2"},
+                },
+                "full": {
+                    "type_map": ["H"],
+                    "descriptor": {"type": "dpa4c", "rcut": 2.0},
+                },
+                "bounded": {
+                    "type_map": ["H"],
+                    "descriptor": {"type": "se_e2_a", "rcut": 2.0, "sel": "auto"},
+                },
+            }
+        },
+        "loss_dict": {key: {"type": "ener"} for key in data},
+        "training": {"data_dict": data},
+    }
+    tasks = prepare_task_configs(config, compute_neighbor_stats=True)
+    assert tasks["full"].min_nbor_dist is None
+    for key, distance in distances.items():
+        assert tasks[key].min_nbor_dist == pytest.approx(distance)
+    models = config["model"]["model_dict"]
+    assert models == {key: task.model_params for key, task in tasks.items()}
+    assert "sel" not in models["full"]["descriptor"]
+    assert models["estimate"]["descriptor"]["sel"] == 4
+    assert models["bounded"]["descriptor"]["sel"] == [4]

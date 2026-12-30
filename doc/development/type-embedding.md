@@ -1,48 +1,60 @@
-# Atom type embedding
+# Check atom type embeddings
 
-A [type embedding](../model/train-se-e2-a-tebd.md) assigns a vector to each
-chemical species. A shared network can use these vectors to distinguish
-species without storing a separate network for each pair of types.
+A [type embedding](../model/train-se-e2-a-tebd.md) assigns a vector to
+each chemical species. When two calculations agree for one element but
+differ for a mixture, check the table order, the order of each pair and
+the treatment of virtual atoms.
 
-## Construct and index the table
+## Trace the DPA-1 table
 
-[DPA-1](../model/train-se-atten.md) builds the embedding table in
-`DescrptDPA1` using `TypeEmbedNet` from `deepmd/dpmodel/nn/type_embed.py`.
-The input for each species is a one-hot vector or, with `use_econf_tebd`,
-an electronic-configuration vector. The network maps each input to a
-vector of length `tebd_dim`.
+[DPA-1](../model/train-se-atten.md) constructs `TypeEmbedNet` in
+`python/deepmd/dpmodel/descriptor/dpa1.py`. The input to the network is
+a one-hot vector per species or, with `use_econf_tebd`, its electronic
+configuration. Each output vector has length `tebd_dim`.
 
-For a model with `ntypes` species, the padded table has shape
-`(ntypes + 1, tebd_dim)`. The first `ntypes` rows follow `type_map` order.
-The last row contains zeros. The `take_type_embedding` helper maps negative
-placeholder types to that row before gathering. Keep padding separate
-from real species when changing the type map.
+DPA-1 enables padding. For $n$ species the first $n$ rows follow
+`type_map` and row $n$ is zero. In `python/deepmd/dpmodel/nn/type_embed.py`,
+`take_type_embedding` maps negative types to this final row before
+gathering. With `type_map` equal to `["O", "H"]`, indices `[1, -1, 0]`
+therefore select hydrogen, padding and oxygen, in that order. A zero type
+vector alone cannot mask a nonlinear network with a bias. Check neighbor
+validity separately.
 
-## Combine geometry and species
+## Trace one pair
 
-Let $i$ index a central atom and $j$ a neighbor. Write $s_{ij}$ for the
-radial input and $T_i$ and $T_j$ for their type vectors.
-`DescrptDPA1` supports two ways to combine them.
+Let $i$ be the center, $j$ the neighbor, $T_i$ and $T_j$ their type
+vectors and $s_{ij}$ the radial input. The descriptor combines geometry
+and species according to `tebd_input_mode`.
 
-- With `tebd_input_mode: "concat"`, the embedding network takes
-  $[s_{ij}, T_j, T_i]$ as its input. Setting `type_one_side` to `true`
-  omits $T_i$ from this input.
-- With `tebd_input_mode: "strip"`, a radial network produces $R_{ij}$
-  and a separate type network supplies a gate $G_{ij}$. The edge feature
-  is $R_{ij} + R_{ij} \odot G_{ij}$, where $\odot$ denotes elementwise
-  multiplication. The `se_atten_v2` descriptor uses this mode.
+- In `concat` mode the embedding network receives $[s_{ij}, T_j, T_i]$.
+  With `type_one_side` enabled, the last vector is omitted.
+- In `strip` mode a radial network produces $R_{ij}$ and a separate
+  network maps the types to a gate $G_{ij}$. With
+  `smooth_type_embedding` enabled, the switch multiplies the gate.
+  The edge feature before attention is
+  $R_{ij} + R_{ij} \odot G_{ij}$, where $\odot$ denotes elementwise
+  multiplication.
 
-With `concat_output_tebd` enabled, the descriptor appends the central
-atom's vector $T_i$ to its invariant features before fitting. This option
-controls the output independently of `type_one_side`.
+In `python/deepmd/dpmodel/descriptor/attention.py`, `strip_type_table`
+constructs the type gates for DPA-1 and DPA-2. In the two-sided table,
+the neighbor index varies fastest. For zero-based type indices $a$ at
+the center and $b$ at the neighbor, `strip_type_index` selects $a(n+1)+b$
+after mapping virtual types to the padding row. With the example above,
+O–H uses row 1 and H–O uses row 3. The one-sided table uses $b$ alone.
+Independently, `concat_output_tebd` appends the center vector to the
+invariant features passed to the head.
 
-## Verify a change
+## Test a change
 
-For a mixed-species system, compare the NumPy and PyTorch descriptors
-with identical weights. Permute the atoms, undo the permutation on the
-outputs and check the per-atom features. Include a masked neighbor and
-verify that its placeholder does not contribute. Check gradients with
-respect to both the coordinates and the embedding weights.
+Run the virtual-type checks from the repository root.
 
-For the restrictions on tabulating the radial network, see
-[DPA-1 model compression](../model/train-se-atten.md#model-compression).
+```bash
+python -m pytest -q -rs tests/python/layers/test_type_embedding_virtual.py
+```
+
+For changes to pair indexing, compare both orders of an unlike pair
+using distinct type vectors. Include a negative type and its explicit
+padding index. For a supported change of `type_map`, reorder the atom
+types and model state together, then compare outputs for the same
+physical atoms. Check the coordinate and embedding gradients if the
+table participates in training.

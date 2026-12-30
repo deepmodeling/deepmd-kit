@@ -1,63 +1,78 @@
 ---
 name: lammps-deepmd
-description: Prepare or run LAMMPS molecular dynamics using a compiled DeePMD-kit model. Verify the pair style, atom mapping and target runtime, and configure NVE, NVT or NPT.
-compatibility: Requires LAMMPS with the matching DeePMD-kit runtime and a compatible .pt2 model.
+description: Load a matching LAMMPS plugin, verify energy, forces and virial on CPU or GPU, bind MPI ranks with Kokkos, and prepare NVE, NVT or NPT dynamics.
+compatibility: Requires LAMMPS with the matching DeePMD-kit pair style and a compatible .pt2 archive.
 license: LGPL-3.0-or-later
 metadata:
   author: OpenClaw
-  version: '1.1'
   repository: https://github.com/deepmodeling/deepmd-kit
   lammps_docs: https://docs.lammps.org/
 ---
 
-# Run LAMMPS with DeePMD-kit
+# Check a potential in LAMMPS before running dynamics
 
-Identify the executable or container, structure, model, type mapping and requested ensemble. Check the target temperature, pressure if applicable, timestep, duration and whether the initial state contains velocities. Use [model deployment](references/model-deployment.md) to prepare the archive and verify the element mapping.
+Start with a single frame and the exact executable, model and devices for
+the simulation. The water example checks the interface. Use an independently
+validated potential for physical predictions.
 
-Inspect the selected LAMMPS executable with `-h` for built-in styles. For a plugin, check `plugin list` after loading it. Confirm the specific pair style, accelerator and MPI setup with a real model. A model that loads with one process can still fail with domain decomposition.
+## Select the model and LAMMPS installation
 
-## Prepare an input
+- For the worked example, use `dp skills read deepmd-train` to get the
+  offline `water/` directory and checkpoint. Run the commands below inside
+  `water/`. For a CPU `model.pt2`, follow `dp skills read deepmd-freeze`.
+  For compressed DPA4C on NVIDIA GPUs, use
+  `dp skills read deepmd-freeze references/gpu.md` to make `water-gpu.pt2`.
+- Use the LAMMPS executable matched to the plugin or a build with the pair
+  style included. See `dp skills read deepmd-install references/native.md`
+  for installation and
+  `dp skills read lammps-deepmd references/model-deployment.md` for loading,
+  library diagnostics and CPU MPI runs. For a plugin, run the following in
+  the job environment and confirm `pair style plugin deepmd`.
 
-The [NVT example](assets/input.nvt.lammps) starts a periodic Si/O system from `data.system` and loads `model.pt2`. Retrieve the template offline with the following command.
-
-```bash
-dp skills read lammps-deepmd assets/input.nvt.lammps
+```sh
+command -v lmp
+lmp -h
+printf 'plugin list\n' | lmp -log none
 ```
 
-Copy it to a fresh run directory and adapt the inputs. The values illustrate the syntax. Choose the timestep and damping constants for the physical system and validate them before a long trajectory.
+## Prepare one frame for CPU or GPU
 
-- `variable` defines the step count, output intervals, temperature in kelvin and thermostat damping in picoseconds. LAMMPS expands these variables inside the input script.
-- `units metal` sets distances in Å, time in ps, energy in eV and pressure in bar. `boundary p p p` makes all three directions periodic. `atom_style atomic` suits atoms without explicit molecular topology.
-- `atom_modify map yes` creates an atom-ID map before `read_data` reads the box, types and coordinates. `neighbor 1.0 bin` selects binned lists with a 1 Å skin.
-- `mass` assigns each type's mass. Here type 1 is Si and type 2 is O. `pair_style deepmd` loads the archive and `pair_coeff * * Si O` maps the local types to elements in that order.
-- `thermo_style` selects step, temperature, potential, kinetic and total energies, pressure, volume, lengths and tilt factors. `thermo` sets the reporting interval. `dump` writes atom IDs, types, elements and coordinates. `dump_modify` assigns the element labels and sorts by atom ID.
-- `velocity all create` initializes a fresh trajectory with a fixed seed. Preserve the stored velocities when continuing a run. `fix ... nvt` integrates with a Nosé–Hoover thermostat.
-- `timestep 0.0005` sets a 0.5 fs step. `run` advances the system for the specified number of steps. Begin with `run 0` for the [initial checks](references/commands-and-workflow.md).
+The supplied `run 0` input reads the first periodic water frame. Make a
+copy with selectable pair style and archive, then add a force dump. Keep
+the single quotes so LAMMPS expands the variables supplied by `-var`.
+Use fresh output names for each run.
 
-## Select the ensemble
-
-For NVE, replace the NVT fix with the microcanonical integrator. Check total-energy drift over a short trajectory.
-
-```lammps
-fix 1 all nve
+```sh
+sed 's|^pair_style .*|pair_style ${style} ${model}|' deployment/lammps/in.lammps > in.check
+echo 'write_dump all custom ${tag}.dump id type x y z fx fy fz modify sort id format float %.17g' >> in.check
+dp skills read lammps-deepmd assets/check_water.py > check_water.py
 ```
 
-For isotropic NPT in a bulk periodic cell, replace the NVT fix with an NPT fix. Here `PRESS` is in bar and `TAU_P` is the barostat damping time in ps.
+For GPU or Kokkos execution continue with
+`dp skills read lammps-deepmd references/gpu.md`. For CPU run
 
-```lammps
-variable PRESS equal 1.0
-variable TAU_P equal 1.0
-fix 1 all npt temp ${TEMP} ${TEMP} ${TAU_T} iso ${PRESS} ${PRESS} ${TAU_P}
+```sh
+export DEVICE=cpu
+dp show model.pt2 type-map
+lmp -var style deepmd -var model model.pt2 -var tag cpu -log cpu.log -in in.check > cpu.screen 2>&1 &&
+python check_water.py model.pt2 cpu
 ```
 
-Keep a slab's vacuum direction fixed unless the scientific setup explicitly calls for changing it. Use only one time integrator for a given group.
+Check `cpu.screen` for `load model from: model.pt2 to cpu` and `pair deepmd`.
+The warning that atoms will not move is expected for `run 0`. Expect 192
+atoms, `PotEng` near −29888.07 eV for the two-step CPU example, and types
+1 and 2 mapped to O and H in `pair_coeff * * O H`.
 
-## Execute and report
+`check_water.py` compares `cpu.log` and `cpu.dump` with `DeepPot` on the same
+frame and archive. It checks the cell, IDs, types, coordinates, total energy,
+all forces and six pressure-derived virial components. It reports the largest
+absolute errors and zero-based component indices. The single-precision
+example uses limits of 0.0001 eV for energy and virial and 0.00001 eV/Å
+for force. Stop on a failed check and inspect the first discrepancy.
 
-Use the verified command for the target allocation. For example, with a local `lmp` executable and an adapted input, run the following command.
+## Continue to dynamics
 
-```bash
-lmp -in input.lammps
-```
-
-Inspect the complete log and process exit status. Report the runtime, model identity, input files, completed steps, thermodynamic checks, trajectory and any warnings. Keep template preparation separate from executing a production run.
+Use `dp skills read lammps-deepmd references/commands-and-workflow.md` for
+your own data, units, tensor conventions, model conditions, deviation,
+spin and ensemble settings. Repeat the single-point check at the intended
+MPI rank count. Then test a short trajectory before a production run.

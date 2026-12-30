@@ -1,0 +1,32 @@
+<!--
+  ~ SPDX-License-Identifier: LGPL-3.0-or-later
+  -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+<simulation>
+  <output prefix="simulation">
+    <properties stride="1" filename="out">
+      [ step, potential{electronvolt}, temperature{kelvin} ]
+    </properties>
+  </output>
+  <total_steps>2</total_steps>
+  <prng>
+    <seed>31415</seed>
+  </prng>
+  <ffsocket name="water" mode="unix">
+    <address>deepmd-water</address>
+  </ffsocket>
+  <system>
+    <initialize nbeads="1">
+      <file mode="xyz">deployment/ipi/conf.xyz</file>
+      <velocities mode="thermal" units="kelvin">300</velocities>
+    </initialize>
+    <forces>
+      <force forcefield="water"/>
+    </forces>
+    <motion mode="dynamics">
+      <dynamics mode="nve">
+        <timestep units="femtosecond">0.5</timestep>
+      </dynamics>
+    </motion>
+  </system>
+</simulation>

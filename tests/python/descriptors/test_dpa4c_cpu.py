@@ -1,0 +1,1152 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Numerical contract of the compressed DPA4C CPU operators.
+
+The CPU kernels evaluate the same compressed equations as the CUDA ones and
+reduce in a different order, so the contract is a tolerance against the
+portable reference rather than a bitwise identity. Every structural parameter
+the kernels specialize on -- the scalar width, the angular degree, the mode
+rank, and the two topology forms -- is covered, because each selects a
+different compiled body or a different addressing mode.
+"""
+
+from typing import (
+    Any,
+)
+
+import pytest
+import torch
+
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    attach_edge_csr,
+    graph_from_dense_quartet,
+)
+from deepmd.dpmodel.neighbor.nlist import (
+    extend_input_and_build_neighbor_list,
+)
+from deepmd.execution.descriptors.dpa4c import (
+    DescrptDPA4C,
+)
+from deepmd.execution.kernels.dispatch import (
+    backend_device_type,
+)
+from deepmd.execution.kernels.dpa4c.graph_compress import (
+    _portable_inputs,
+    _radial_knots,
+    _reference_backward,
+    _reference_descriptor,
+    _reference_forward,
+    build_compression_artifacts,
+    build_low_rank_table,
+    build_radial_table,
+    compressed_operator_arguments,
+    contact_edges_input,
+    dpa4c_graph_compress,
+    op_available,
+)
+from deepmd.execution.kernels.dpa4c.profile import (
+    descriptor_profile,
+)
+from deepmd.execution.kernels.fitting.graph import op_available as fitting_op_available
+from deepmd.execution.kernels.graph.edge_force_virial import (
+    edge_force_virial,
+)
+from deepmd.execution.kernels.graph.edge_force_virial import (
+    op_available as force_op_available,
+)
+from deepmd.train.update.hybrid_muon import (
+    parameter_roles,
+)
+
+from ..kernels.scalar_rank import (
+    _restrict_scalar_rank,
+)
+
+_CPU = pytest.mark.skipif(
+    backend_device_type() != "cpu" or not op_available(),
+    reason="the CPU backend and the compiled DPA4C CPU operator are required",
+)
+_CPU_FORCE = pytest.mark.skipif(
+    backend_device_type() != "cpu" or not force_op_available(),
+    reason="the CPU backend and the compiled force operator are required",
+)
+_CPU_FITTING = pytest.mark.skipif(
+    backend_device_type() != "cpu" or not fitting_op_available(),
+    reason="the CPU backend and the compiled fitting operator are required",
+)
+
+
+#: Element symbols of the two test types.
+_TYPE_MAP = ["O", "H"]
+
+#: Data edges of the three type pairs in Å, in the order OO, OH, HH, wide
+#: enough that the random test cluster populates the frozen zone, the
+#: transition zone and the plain zone of the contact clamp of every pair.
+#: The pairs differ, so a kernel that gathered the edge of the wrong pair would
+#: misplace the window.
+_EDGES = {(0, 0): 2.4, (0, 1): 2.0, (1, 1): 1.6}
+
+#: Inner fraction of the contact clamp of the test descriptors.
+_CLAMP = {"contact_clamp": 0.6}
+
+
+def _set_contact_edges(descriptor: DescrptDPA4C) -> None:
+    """Replace the data edges of the clamp of a descriptor by ``_EDGES``.
+
+    The edges are a runtime buffer of the clamp, updated in place during
+    training; the test cluster is random, so its shortest contacts are not the
+    covalent bond lengths a fresh clamp starts from.
+    """
+    edges = descriptor.contact_clamp.edges
+    with torch.no_grad():
+        for (center, neighbor), value in _EDGES.items():
+            edges[center, neighbor] = value
+            edges[neighbor, center] = value
+
+
+def _build_descriptor(
+    channels: int,
+    lmax: int = 2,
+    radial_modes: int = 0,
+    **clamp: float,
+) -> DescrptDPA4C:
+    descriptor = DescrptDPA4C(
+        rcut=3.0,
+        ntypes=2,
+        channels=channels,
+        lmax=lmax,
+        n_radial=8,
+        radial_modes=radial_modes,
+        precision="float32",
+        seed=17,
+        type_map=_TYPE_MAP,
+        **clamp,
+    ).eval()
+    if descriptor.contact_clamp is not None:
+        _set_contact_edges(descriptor)
+    return descriptor
+
+
+def _contact_zones(
+    descriptor: DescrptDPA4C,
+    graph: Any,
+    atype: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Count the valid edges frozen, in transition and beyond the data edge.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        The number of valid edges at or below ``a e``, between ``a e`` and
+        ``e``, and at or beyond ``e``, for the data edge ``e`` of each pair.
+    """
+    source, destination = graph.edge_index[0], graph.edge_index[1]
+    distance = graph.edge_vec.norm(dim=-1)
+    edge = descriptor.contact_clamp.edges.to(distance.dtype)[
+        atype[destination], atype[source]
+    ]
+    inner = descriptor.contact_clamp.inner
+    valid = graph.edge_mask
+    frozen = (distance <= inner * edge) & valid
+    plain = (distance >= edge) & valid
+    return frozen.sum(), (valid & ~frozen & ~plain).sum(), plain.sum()
+
+
+def test_fixed_basis_types_freeze_the_basis() -> None:
+    """``/fix`` basis types keep the DPA4C basis parameters out of training."""
+    for family in ("bessel", "gaussian"):
+        fixed = DescrptDPA4C(
+            rcut=3.0,
+            ntypes=2,
+            channels=8,
+            lmax=2,
+            n_radial=8,
+            precision="float32",
+            seed=17,
+            type_map=_TYPE_MAP,
+            basis_type=f"{family}/fix",
+        )
+        assert fixed.radial_basis.basis_family == family
+        assert not fixed.radial_basis.adam_freqs.requires_grad
+        frozen = [name for name, p in fixed.named_parameters() if not p.requires_grad]
+        assert frozen == ["radial_basis.adam_freqs"]
+        assert fixed.serialize()["basis_type"] == f"{family}/fix"
+
+
+def test_first_radial_layer_uses_adamw() -> None:
+    """The descriptor routes the layer that reads the radial basis to AdamW.
+
+    The attention of a multi-block descriptor stays on the default route.
+    """
+    descriptor = DescrptDPA4C(
+        rcut=[3.0, 2.5],
+        n_blocks=2,
+        ntypes=2,
+        channels=8,
+        lmax=2,
+        n_radial=8,
+        radial_modes=2,
+        precision="float32",
+        seed=17,
+        type_map=_TYPE_MAP,
+    )
+    roles = zip(descriptor.parameters(), parameter_roles(descriptor), strict=True)
+    assert {p for p, role in roles if role == "adamw"} == {
+        descriptor.radial_embedding.layers[0].w
+    }
+
+
+def _build_graph(descriptor: DescrptDPA4C, canonical: bool, node_count: int = 24):
+    generator = torch.Generator().manual_seed(23)
+    coordinate = 5.0 * torch.rand(
+        1,
+        node_count,
+        3,
+        dtype=torch.float32,
+        generator=generator,
+    )
+    atype = torch.arange(node_count).reshape(1, -1) % 2
+    coord_ext, atype_ext, mapping, nlist = extend_input_and_build_neighbor_list(
+        coordinate,
+        atype,
+        descriptor.rcut,
+        [48],
+        mixed_types=True,
+        box=None,
+    )
+    graph, flat_type = graph_from_dense_quartet(coord_ext, atype_ext, nlist, mapping)
+    return attach_edge_csr(graph, flat_type.shape[0], canonicalize=canonical), flat_type
+
+
+def _arguments(descriptor: DescrptDPA4C, graph, atype: torch.Tensor) -> tuple:
+    artifacts = build_compression_artifacts(descriptor, stride=0.01)
+    return (
+        graph.edge_index,
+        graph.edge_mask,
+        graph.destination_order,
+        graph.destination_row_ptr,
+        atype,
+        artifacts["data"],
+        artifacts["basis_table"],
+        artifacts["basis_matrix"],
+        artifacts["pair_film"],
+        artifacts["pair_mixing"],
+        artifacts["type_embedding"],
+        artifacts["readout_matrices"],
+        artifacts["coupling_meta"],
+        artifacts["coupling_entry"],
+        artifacts["coupling_value"],
+        artifacts["output_mean"],
+        artifacts["output_inv_std"],
+        artifacts["spin_type"][:0],
+        artifacts["spin_pair"],
+        artifacts["spin_type"],
+        contact_edges_input(descriptor),
+        bool(graph.destination_sorted),
+        int(descriptor.lmax),
+        *(float(value) for value in artifacts["info"]),
+        0.0 if descriptor.contact_clamp is None else descriptor.contact_clamp.inner,
+    )
+
+
+def _descriptor_backward(
+    cotangent: torch.Tensor,
+    state: torch.Tensor,
+    edge_vec: torch.Tensor,
+    *arguments: Any,
+) -> tuple[torch.Tensor, ...]:
+    """Differentiate the descriptor alone, without an analytical pair potential."""
+    no_pair = edge_vec.new_empty(0)
+    return torch.ops.deepmd.dpa4c_graph_compress_backward(
+        cotangent, state, edge_vec, *arguments, no_pair, no_pair
+    )[:3]
+
+
+def _spin_free(arguments: tuple) -> tuple:
+    """Drop the low-rank table and the native spin block for the CPU reference.
+
+    The reference reads the radial table itself, and the CPU kernel implements
+    no spin.
+    """
+    portable = _portable_inputs(arguments)
+    return (*portable[:15], *portable[18:])
+
+
+def _check_parity(descriptor: DescrptDPA4C, canonical: bool) -> None:
+    graph, atype = _build_graph(descriptor, canonical)
+    arguments = _arguments(descriptor, graph, atype)
+    output, state = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+    assert state.shape == (
+        atype.shape[0],
+        descriptor_profile(descriptor.channels, descriptor.lmax).state_width,
+    )
+
+    reference_edge = graph.edge_vec.detach().clone().requires_grad_(True)
+    with torch.enable_grad():
+        reference = _reference_descriptor(reference_edge, *_spin_free(arguments))
+    torch.testing.assert_close(output, reference, atol=3.0e-5, rtol=3.0e-5)
+
+    cotangent = torch.linspace(-0.7, 1.3, output.numel()).reshape_as(output)
+    (reference_gradient,) = torch.autograd.grad(
+        (reference * cotangent).sum(), reference_edge
+    )
+    gradient = _descriptor_backward(cotangent, state, graph.edge_vec, *arguments)[0]
+    torch.testing.assert_close(gradient, reference_gradient, atol=8.0e-6, rtol=1.0e-4)
+
+
+@_CPU
+@pytest.mark.parametrize(
+    ("channels", "lmax", "radial_modes", "canonical"),
+    [
+        (8, 2, 0, False),
+        (16, 2, 0, True),
+        (32, 2, 0, False),
+        (32, 2, 4, True),
+        (32, 3, 2, True),
+        (32, 4, 8, True),
+        (64, 2, 0, True),
+        (128, 2, 0, False),
+    ],
+)
+def test_forward_backward_parity(
+    channels: int, lmax: int, radial_modes: int, canonical: bool
+) -> None:
+    """Both topologies cover the compiled channel widths, degrees and radial ranks."""
+    descriptor = _build_descriptor(channels, lmax=lmax, radial_modes=radial_modes)
+    _check_parity(descriptor, canonical)
+
+
+@_CPU
+@pytest.mark.parametrize("canonical", [False, True])
+def test_contact_clamp_parity(canonical: bool) -> None:
+    """The clamped separation reproduces the portable descriptor.
+
+    The reference evaluates the clamp in its own form, so it is first pinned
+    to the descriptor equations and then serves the kernel comparison. The
+    test cluster populates the frozen zone, the transition zone and the plain
+    zone of the clamp.
+    """
+    descriptor = _build_descriptor(32, lmax=3, radial_modes=2, **_CLAMP)
+    graph, atype = _build_graph(descriptor, canonical)
+    frozen, transition, plain = _contact_zones(descriptor, graph, atype)
+    assert frozen > 8 and transition > 8 and plain > 8
+    reference = _reference_descriptor(
+        graph.edge_vec, *_spin_free(_arguments(descriptor, graph, atype))
+    )
+    portable = descriptor.call_graph(
+        graph, atype, type_embedding=descriptor.type_embedding.call()
+    ).invariant
+    torch.testing.assert_close(reference, portable, atol=3.0e-5, rtol=3.0e-5)
+    _check_parity(descriptor, canonical)
+
+
+@_CPU
+@pytest.mark.parametrize(
+    ("mode", "clamped", "canonical"),
+    [
+        ("zbl", True, False),
+        ("zbl", False, True),
+        ("nlh", True, True),
+        ("nlh", False, False),
+    ],
+)
+def test_pair_potential_matches_the_portable_term(
+    canonical: bool,
+    clamped: bool,
+    mode: str,
+) -> None:
+    """The backward scan evaluates the truncated pair potential of a bridged model.
+
+    A vanishing descriptor cotangent isolates the term: the edge gradient is
+    then the pair slope alone, weighted by the energy cotangent of the
+    destination, and the scan returns the pair energy of every node. The
+    portable reference backs the traced form of the fused operator. Without a
+    contact clamp the pair table alone selects the bridged backward, behind a
+    plain forward. The scan reads the coefficients of whichever potential
+    filled the table, so both supported modes ride the same kernel.
+
+    The end radii of the pairs lie inside the cluster, so the test covers
+    bonds on both sides of the truncation.
+    """
+    from deepmd.dpmodel.atomic_model.inner_potential import (
+        InnerPotential,
+    )
+    from deepmd.execution.kernels.dpa4c.graph_compress import (
+        _reference_backward,
+    )
+
+    descriptor = _build_descriptor(32, **(_CLAMP if clamped else {}))
+    graph, atype = _build_graph(descriptor, canonical)
+    arguments = _arguments(descriptor, graph, atype)
+    potential = InnerPotential(type_map=["O", "H"], mode=mode, precision="float32")
+    pair_table = torch.as_tensor(potential.pair_table)
+    # Ghost nodes carry no energy, so their cotangent vanishes.
+    seed = (torch.arange(atype.shape[0], device="cpu") % 3 != 0).to(torch.float64)
+
+    source, destination = graph.edge_index
+    end = pair_table[atype[destination] * 3 + atype[source], 8]
+    # Isolate the small radial force just inside one pair's cutoff.
+    near = torch.nonzero(graph.edge_mask & seed[destination].bool())[0, 0]
+    vectors = graph.edge_vec.clone()
+    vectors[near] = 0
+    vectors[near, 0] = end[near] * 0.999
+    close = torch.nonzero(graph.edge_mask & seed[destination].bool())[1, 0]
+    vectors[close] = 0
+    vectors[close, 0] = 1e-8
+    output, state = torch.ops.deepmd.dpa4c_graph_compress(vectors, *arguments)
+    edge = vectors.double().requires_grad_(True)
+    reference = potential.call(
+        edge, graph.edge_index, atype, graph.edge_mask, atype.shape[0]
+    )[0]
+    (reference_gradient,) = torch.autograd.grad((reference[:, 0] * seed).sum(), edge)
+    assert reference.max() > 1.0
+    length = vectors.norm(dim=-1)
+    assert ((length < end) & graph.edge_mask).sum() > 8
+    assert ((length >= end) & graph.edge_mask).sum() > 8
+    for backward in (
+        torch.ops.deepmd.dpa4c_graph_compress_backward,
+        _reference_backward,
+    ):
+        edge_gradient, _, _, pair_energy = backward(
+            torch.zeros_like(output),
+            state,
+            vectors,
+            *arguments,
+            pair_table,
+            seed,
+        )
+        assert reference_gradient[near, 0] < 0
+        torch.testing.assert_close(
+            edge_gradient[near].double(), reference_gradient[near], atol=0, rtol=1e-3
+        )
+        torch.testing.assert_close(pair_energy, reference, atol=3e-5, rtol=3e-5)
+        torch.testing.assert_close(
+            edge_gradient.double(), reference_gradient, atol=3e-5, rtol=3e-5
+        )
+
+    no_pair = graph.edge_vec.new_empty(0)
+    plain_gradient, _, _, absent = torch.ops.deepmd.dpa4c_graph_compress_backward(
+        torch.zeros_like(output), state, vectors, *arguments, no_pair, no_pair
+    )
+    assert absent.numel() == 0
+    assert torch.count_nonzero(plain_gradient).item() == 0
+
+
+@_CPU
+def test_masked_edges_are_ignored() -> None:
+    """A masked edge contributes nothing and receives a zero cotangent.
+
+    The mask is the only reason a CSR row may address an edge the descriptor
+    must not read, so the two paths through it are asserted directly rather
+    than left to the size of a tolerance.
+    """
+    descriptor = _build_descriptor(32)
+    graph, atype = _build_graph(descriptor, canonical=False)
+    arguments = _arguments(descriptor, graph, atype)
+    reference, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+
+    padded = torch.cat([graph.edge_vec, graph.edge_vec[:8]])
+    mask = torch.cat([graph.edge_mask, torch.zeros(8, dtype=torch.bool)])
+    index = torch.cat([graph.edge_index, graph.edge_index[:, :8]], dim=1)
+    order = torch.cat(
+        [graph.destination_order, torch.arange(8) + graph.edge_vec.shape[0]]
+    )
+    extended = (index, mask, order, *arguments[3:])
+    output, state = torch.ops.deepmd.dpa4c_graph_compress(padded, *extended)
+    torch.testing.assert_close(output, reference)
+
+    cotangent = torch.ones_like(output)
+    gradient = _descriptor_backward(cotangent, state, padded, *extended)[0]
+    assert torch.all(gradient[graph.edge_vec.shape[0] :] == 0.0)
+
+
+@_CPU_FORCE
+def test_force_virial_matches_the_scatter_reference() -> None:
+    """The CSR assembly reproduces the array-API scatter it replaces."""
+    from deepmd.dpmodel.neighbor.graph import edge_force_virial as reference_assembly
+
+    descriptor = _build_descriptor(16)
+    graph, atype = _build_graph(descriptor, canonical=True)
+    generator = torch.Generator().manual_seed(11)
+    edge_gradient = torch.randn(
+        graph.edge_vec.shape, dtype=torch.float64, generator=generator
+    )
+    edge_vec = graph.edge_vec.to(torch.float64)
+
+    force, atom_virial, virial, _ = edge_force_virial(
+        edge_gradient,
+        edge_vec,
+        graph.edge_index,
+        graph.edge_mask,
+        graph.destination_order,
+        graph.destination_row_ptr,
+        graph.source_order,
+        graph.source_row_ptr,
+        graph.n_node,
+        edge_gradient.new_empty(0),
+        atype.shape[0],
+        True,
+    )
+    expected_force, expected_atom_virial, expected_virial = reference_assembly(
+        edge_gradient,
+        edge_vec,
+        graph.edge_index,
+        graph.edge_mask,
+        graph.n_node,
+        node_capacity=atype.shape[0],
+    )
+    torch.testing.assert_close(force, expected_force)
+    torch.testing.assert_close(atom_virial, expected_atom_virial)
+    torch.testing.assert_close(virial, expected_virial)
+
+
+@_CPU_FORCE
+def test_build_graph_csr_rejects_unsorted_destinations() -> None:
+    """The optimized CSR builder rejects an invalid destination ordering."""
+    edge_index = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64)
+    with pytest.raises(RuntimeError, match="destinations must be sorted"):
+        torch.ops.deepmd.build_graph_csr(edge_index, 2, 2)
+
+
+@_CPU_FITTING
+@pytest.mark.parametrize("activation", ["tanh", "silu"])
+def test_fitting_matches_the_dense_network(activation: str) -> None:
+    """The fused fitting reproduces the plain MLP, forward and backward.
+
+    Both activations are covered because they differ in what the forward
+    leaves for the backward: tanh's derivative is algebraic in its output, so
+    the state is the activation, while silu's needs its argument.
+    """
+    from deepmd.dpmodel.fitting.ener_fitting import (
+        EnergyFittingNet as EnergyFittingNetDP,
+    )
+    from deepmd.execution.heads.ener_fitting import (
+        EnergyFittingNet,
+    )
+    from deepmd.execution.kernels.fitting.graph import (
+        fitting_operator_arguments,
+    )
+
+    torch.manual_seed(5)
+    fitting = EnergyFittingNet(
+        ntypes=2,
+        dim_descrpt=24,
+        neuron=[32, 32, 32],
+        resnet_dt=False,
+        activation_function=activation,
+        precision="float32",
+        mixed_types=True,
+        seed=3,
+    ).eval()
+    arguments = fitting_operator_arguments(fitting)
+    descriptor = torch.randn(19, 24, dtype=torch.float32)
+    atype = torch.arange(19) % 2
+    bias = torch.zeros(2, dtype=torch.float64)
+
+    leaf = descriptor.clone().requires_grad_(True)
+    with torch.enable_grad():
+        reference = EnergyFittingNetDP.call_graph(fitting, leaf, atype)["energy"]
+    energy, saved = torch.ops.deepmd.graph_fitting(
+        descriptor,
+        atype,
+        arguments.weights,
+        arguments.biases,
+        arguments.residuals,
+        arguments.head_weight,
+        arguments.head_bias,
+        bias,
+        arguments.activation,
+    )
+    torch.testing.assert_close(
+        energy.reshape(-1),
+        reference.detach().double().reshape(-1),
+        atol=2e-5,
+        rtol=2e-5,
+    )
+
+    cotangent = torch.linspace(-1.0, 1.0, 19, dtype=torch.float64).reshape(-1, 1)
+    gradient = torch.ops.deepmd.graph_fitting_backward(
+        cotangent,
+        saved,
+        arguments.weights,
+        arguments.biases,
+        arguments.residuals,
+        arguments.head_weight,
+        arguments.activation,
+    )
+    (expected,) = torch.autograd.grad((reference.double() * cotangent).sum(), leaf)
+    torch.testing.assert_close(gradient, expected.float(), atol=2e-5, rtol=2e-5)
+
+    with pytest.raises(RuntimeError, match="atype must be contiguous CPU int64"):
+        torch.ops.deepmd.graph_fitting(
+            descriptor,
+            atype[:-1],
+            arguments.weights,
+            arguments.biases,
+            arguments.residuals,
+            arguments.head_weight,
+            arguments.head_bias,
+            bias,
+            arguments.activation,
+        )
+    with pytest.raises(RuntimeError, match="bias_atom_e must be contiguous CPU fp64"):
+        torch.ops.deepmd.graph_fitting(
+            descriptor,
+            atype,
+            arguments.weights,
+            arguments.biases,
+            arguments.residuals,
+            arguments.head_weight,
+            arguments.head_bias,
+            bias.reshape(1, -1),
+            arguments.activation,
+        )
+
+    for invalid_type in (-1, bias.numel()):
+        with pytest.raises(
+            IndexError, match=r"atype values must satisfy 0 <= atype < 2"
+        ):
+            torch.ops.deepmd.graph_fitting(
+                descriptor[:1],
+                torch.tensor([invalid_type], dtype=torch.int64),
+                arguments.weights,
+                arguments.biases,
+                arguments.residuals,
+                arguments.head_weight,
+                arguments.head_bias,
+                bias,
+                arguments.activation,
+            )
+
+    empty_energy, empty_saved = torch.ops.deepmd.graph_fitting(
+        descriptor[:0],
+        atype[:0],
+        arguments.weights,
+        arguments.biases,
+        arguments.residuals,
+        arguments.head_weight,
+        arguments.head_bias,
+        bias,
+        arguments.activation,
+    )
+    assert empty_energy.shape == (0, 1)
+    assert empty_saved.numel() == 0
+
+
+@_CPU_FITTING
+def test_fitting_tanh_saturates_for_large_inputs() -> None:
+    """The vectorized tanh remains finite when the unused series would overflow."""
+    from deepmd.execution.heads.ener_fitting import (
+        EnergyFittingNet,
+    )
+    from deepmd.execution.kernels.fitting.graph import (
+        fitting_operator_arguments,
+    )
+
+    fitting = EnergyFittingNet(
+        ntypes=1,
+        dim_descrpt=12,
+        neuron=[16],
+        resnet_dt=False,
+        activation_function="tanh",
+        precision="float32",
+        mixed_types=True,
+        seed=3,
+    ).eval()
+    arguments = fitting_operator_arguments(fitting)
+    descriptor = torch.full((4, 12), 1.0e8, dtype=torch.float32)
+    energy, _ = torch.ops.deepmd.graph_fitting(
+        descriptor,
+        torch.zeros(4, dtype=torch.int64),
+        arguments.weights,
+        arguments.biases,
+        arguments.residuals,
+        arguments.head_weight,
+        arguments.head_bias,
+        torch.zeros(1, dtype=torch.float64),
+        arguments.activation,
+    )
+
+    assert torch.isfinite(energy).all()
+
+
+@_CPU
+def test_prepared_table_is_reused_across_calls() -> None:
+    """A second call on the same artifacts reuses the re-laid-out tables.
+
+    The re-layout costs a pass over a few megabytes, which is amortized only
+    if it happens once per model rather than once per step. The observable
+    consequence is that two calls agree exactly, since a rebuilt table would
+    still agree; the assertion here is on the cost, measured as the ratio of
+    the second call to the first on a system small enough that the table
+    dominates.
+    """
+    import time
+
+    descriptor = _build_descriptor(128)
+    graph, atype = _build_graph(descriptor, canonical=True, node_count=8)
+    arguments = _arguments(descriptor, graph, atype)
+
+    start = time.perf_counter()
+    first, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+    first_seconds = time.perf_counter() - start
+
+    start = time.perf_counter()
+    second, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+    second_seconds = time.perf_counter() - start
+
+    torch.testing.assert_close(first, second)
+    assert second_seconds < 0.5 * first_seconds
+
+
+@_CPU
+@pytest.mark.parametrize("canonical", [False, True])
+def test_leading_table_views_keep_their_interval_count(canonical: bool) -> None:
+    """A short leading view must not supply the prepared table for a full one."""
+    descriptor = _build_descriptor(16, radial_modes=2)
+    graph, atype = _build_graph(descriptor, canonical=canonical)
+    arguments = _arguments(descriptor, graph, atype)
+    table = arguments[5]
+    short_arguments = (*arguments[:5], table[:1], *arguments[6:])
+    assert short_arguments[5].data_ptr() == table.data_ptr()
+    # Populate the cache using only the first interval. The subsequent call
+    # needs later intervals from the same storage and the same data address.
+    torch.ops.deepmd.dpa4c_graph_compress(
+        torch.zeros_like(graph.edge_vec), *short_arguments
+    )
+    output, state = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+
+    reference_edge = graph.edge_vec.detach().clone().requires_grad_(True)
+    reference = _reference_descriptor(reference_edge, *_spin_free(arguments))
+    torch.testing.assert_close(output, reference, atol=3.0e-5, rtol=3.0e-5)
+    cotangent = torch.linspace(-0.7, 1.3, output.numel()).reshape_as(output)
+    (reference_gradient,) = torch.autograd.grad(
+        (reference * cotangent).sum(), reference_edge
+    )
+    gradient = _descriptor_backward(cotangent, state, graph.edge_vec, *arguments)[0]
+    torch.testing.assert_close(gradient, reference_gradient, atol=8.0e-6, rtol=1.0e-4)
+
+
+def _check_cached_table_views(graph: Any, arguments: tuple) -> None:
+    """Compare shared-storage views with freshly prepared native tables."""
+    output, state = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+    fresh = tuple(
+        argument.clone() if index in (5, 8, 9) else argument
+        for index, argument in enumerate(arguments)
+    )
+    reference, reference_state = torch.ops.deepmd.dpa4c_graph_compress(
+        graph.edge_vec, *fresh
+    )
+    torch.testing.assert_close(output, reference, atol=0, rtol=0)
+    torch.testing.assert_close(state, reference_state, atol=0, rtol=0)
+    cotangent = torch.linspace(-0.7, 1.3, output.numel()).reshape_as(output)
+    gradient = _descriptor_backward(cotangent, state, graph.edge_vec, *arguments)[0]
+    reference_gradient = _descriptor_backward(
+        cotangent, reference_state, graph.edge_vec, *fresh
+    )[0]
+    torch.testing.assert_close(gradient, reference_gradient, atol=0, rtol=0)
+
+
+@_CPU
+@pytest.mark.parametrize("radial_modes", [0, 2])
+def test_leading_pair_table_views_keep_their_type_count(radial_modes: int) -> None:
+    """The full type table needs pair rows absent from a shorter leading view."""
+    descriptor = _build_descriptor(16, radial_modes=radial_modes)
+    graph, atype = _build_graph(descriptor, canonical=True)
+    arguments = _arguments(descriptor, graph, atype)
+    short = list(arguments)
+    # The smaller configuration has one real type and one padding type.
+    # Its warm-up graph contains only the real type, so every read is valid.
+    short[4] = torch.zeros_like(atype)
+    short[8] = arguments[8][:4]
+    short[9] = arguments[9][:4]
+    short[10] = arguments[10][:2]
+    short[20] = arguments[20][:2]
+    for index in (5, 8, 9):
+        assert short[index].is_contiguous()
+        assert short[index].data_ptr() == arguments[index].data_ptr()
+    torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *short)
+
+    _check_cached_table_views(graph, arguments)
+
+
+@_CPU
+@pytest.mark.parametrize(
+    ("channels", "radial_modes"), [(8, 4), (16, 2)], ids=["channels", "modes"]
+)
+def test_reshaped_table_views_keep_their_layout(
+    channels: int, radial_modes: int
+) -> None:
+    """Identical storage addresses do not imply identical coefficient packing."""
+    descriptor = _build_descriptor(16, radial_modes=4)
+    graph, atype = _build_graph(descriptor, canonical=True)
+    arguments = _arguments(descriptor, graph, atype)
+    smaller = list(
+        _arguments(_build_descriptor(channels, radial_modes=radial_modes), graph, atype)
+    )
+    for index in (5, 8, 9):
+        original = arguments[index]
+        target = smaller[index]
+        smaller[index] = original.flatten()[: target.numel()].view(target.shape)
+        assert smaller[index].is_contiguous()
+        assert smaller[index].data_ptr() == original.data_ptr()
+    assert smaller[5].shape[0] == arguments[5].shape[0]
+    # Warm the larger layout first: even a stale cache leaves sufficient
+    # buffer space for the smaller call, but its coefficient packing is wrong.
+    torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+
+    _check_cached_table_views(graph, tuple(smaller))
+
+
+@_CPU
+@pytest.mark.parametrize("rewrite", ["rebound", "in_place"])
+@pytest.mark.parametrize("table", [8, 9], ids=["pair_film", "pair_mixing"])
+def test_new_pair_tables_reach_the_kernel(table: int, rewrite: str) -> None:
+    """New ordered pair tables reach the kernel beside the same radial table.
+
+    A charge-state rebuild leaves the radial table bound and brings new
+    ordered pair tables in one of two ways: the eager descriptor binds new
+    tensors, while a frozen lower has its constants rewritten in place, after
+    which AOTInductor wraps the same bytes in a new tensor, as the DLPack
+    import does here. In neither case may the call be served the tables
+    prepared for the previous contents. The FiLM and mode-mixing tables
+    follow the radial and low-rank tables among the operator arguments.
+    """
+    descriptor = _build_descriptor(16, radial_modes=2)
+    graph, atype = _build_graph(descriptor, canonical=False)
+    arguments = list(_arguments(descriptor, graph, atype))
+    first, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+    contents = 1.5 * arguments[table] + 0.2
+    if rewrite == "in_place":
+        arguments[table] = torch.from_dlpack(arguments[table].copy_(contents))
+    else:
+        arguments[table] = contents
+    second, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+
+    reference = _reference_descriptor(graph.edge_vec, *_spin_free(tuple(arguments)))
+    torch.testing.assert_close(second, reference, atol=3.0e-5, rtol=3.0e-5)
+    assert (second - first).abs().max() > 1.0e-3
+
+
+@_CPU
+@pytest.mark.parametrize(
+    ("table", "load", "inference"),
+    [
+        ("data", "copy", False),
+        ("data", "assign", True),
+        ("data", "assign_alias", True),
+        ("pair_film", "copy", True),
+        ("pair_film", "assign", False),
+        ("pair_film", "assign_alias", True),
+        ("pair_mixing", "copy", True),
+        ("pair_mixing", "assign", True),
+        ("pair_mixing", "assign_alias", False),
+    ],
+)
+def test_loaded_compression_tables_replace_prepared_tables(
+    table: str, load: str, inference: bool
+) -> None:
+    """Loading a snapshot must not reuse tables prepared before the load."""
+    descriptor = _build_descriptor(16, radial_modes=2)
+    artifacts = build_compression_artifacts(descriptor, stride=0.01)
+    graph, atype = _build_graph(descriptor, canonical=True)
+    with torch.inference_mode(inference):
+        # Cloning here also covers inference tensors, which have no version
+        # counters for a native cache to consult.
+        descriptor._set_compression(
+            {name: value.clone() for name, value in artifacts.items()}
+        )
+        assert descriptor.compress_data.is_inference() == inference
+
+        def arguments() -> tuple:
+            return (
+                graph.edge_index,
+                graph.edge_mask,
+                graph.destination_order,
+                graph.destination_row_ptr,
+                atype,
+                *compressed_operator_arguments(descriptor),
+                bool(graph.destination_sorted),
+                descriptor.lmax,
+                *descriptor._compression_scalars,
+            )
+
+        before, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments())
+        state = descriptor.state_dict()
+        if load != "assign_alias":
+            state = {name: value.clone() for name, value in state.items()}
+        # The alias case retains the state dict's original shared storage,
+        # including when assign=True restores those very tensors.
+        state[f"compress_{table}"].mul_(1.5).add_(0.2)
+        descriptor.load_state_dict(state, assign=load != "copy")
+        after, _ = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments())
+        _check_cached_table_views(graph, arguments())
+        assert (after - before).abs().max() > 1.0e-3
+
+
+@_CPU
+@pytest.mark.parametrize("assign", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+def test_loaded_compression_metadata_reaches_the_kernel(
+    assign: bool, partial: bool
+) -> None:
+    """A same-shaped replacement table must use its own radial stride."""
+    descriptor = _build_descriptor(16, radial_modes=2, **_CLAMP)
+    replacement = _build_descriptor(16, radial_modes=2, **_CLAMP)
+    # Both valid strides need twelve rows, so an ordinary state load can
+    # replace the coefficients without changing the buffer's shape.
+    descriptor.enable_compression(0.5, table_stride_1=0.25)
+    replacement.enable_compression(0.5, table_stride_1=0.26)
+    assert descriptor.compress_data.shape == replacement.compress_data.shape
+    graph, atype = _build_graph(descriptor, canonical=True)
+    expected = dpa4c_graph_compress(replacement, graph, atype)
+    dpa4c_graph_compress(descriptor, graph, atype)
+    clamp = descriptor._compression_scalars[descriptor.compress_info.numel() :]
+
+    # A parent exercises the state-key prefix for full and partial loads.
+    parent = torch.nn.ModuleList([descriptor])
+    state = torch.nn.ModuleList([replacement]).state_dict()
+    if partial:
+        state = {
+            name: value
+            for name, value in state.items()
+            if name in ("0.compress_data", "0.compress_info")
+        }
+    parent.load_state_dict(state, assign=assign, strict=not partial)
+    output = dpa4c_graph_compress(descriptor, graph, atype)
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    assert descriptor._compression_scalars == (
+        *replacement.compress_info.tolist(),
+        *clamp,
+    )
+
+
+def test_loaded_contact_edges_reach_the_compressed_kernel() -> None:
+    """A state load moves the frozen copy of the contact edges with the clamp."""
+    descriptor = _build_descriptor(16, radial_modes=2, **_CLAMP)
+    replacement = _build_descriptor(16, radial_modes=2, **_CLAMP)
+    with torch.no_grad():
+        replacement.contact_clamp.edges.mul_(0.5)
+    descriptor.enable_compression(0.5, table_stride_1=0.25)
+    before = descriptor.compress_contact_edges.clone()
+    # The replacement is not compressed, so only the shared weights and the
+    # clamp are loaded.
+    descriptor.load_state_dict(replacement.state_dict(), strict=False)
+    loaded = contact_edges_input(descriptor)
+    assert not torch.equal(loaded, before)
+    torch.testing.assert_close(
+        descriptor.compress_contact_edges, loaded, atol=0, rtol=0
+    )
+
+
+@pytest.mark.parametrize("assign", [False, True])
+def test_compression_state_can_load_after_inference_mode(assign: bool) -> None:
+    """An inference-mode load must not prevent a later ordinary state load."""
+    descriptor = _build_descriptor(16, radial_modes=2)
+    descriptor.enable_compression(0.5, table_stride_1=0.01)
+    # Load through a parent to exercise the descriptor's state-key prefix.
+    parent = torch.nn.ModuleList([descriptor])
+    # Keep the input ordinary to isolate whether rebinding under the caller's
+    # inference mode creates buffers that the next ordinary load cannot update.
+    # Loading inference tensors themselves is covered by the cache tests above.
+    state = {name: value.clone() for name, value in parent.state_dict().items()}
+    with torch.inference_mode():
+        parent.load_state_dict(state, assign=assign)
+    parent.load_state_dict(state)
+    for name, value in parent.state_dict().items():
+        torch.testing.assert_close(value, state[name], atol=0, rtol=0)
+
+
+@_CPU
+def test_spin_descriptor_keeps_the_reference_path() -> None:
+    """A spin-conditioned descriptor is declined rather than mis-evaluated.
+
+    The CPU kernels carry no magnetic branch, so the decline has to come from
+    the availability gate. Structural eligibility is unaffected: the tables
+    still belong to the snapshot, which a CUDA host can consume.
+    """
+    from deepmd.execution.kernels.dpa4c.graph_compress import (
+        ef_op_available,
+        mega_eligible,
+        op_available,
+    )
+
+    with_spin = DescrptDPA4C(
+        rcut=3.0,
+        ntypes=2,
+        channels=32,
+        lmax=2,
+        n_radial=8,
+        precision="float32",
+        seed=17,
+        type_map=_TYPE_MAP,
+        use_spin=[True, False],
+    ).eval()
+    assert mega_eligible(with_spin)
+    assert op_available()
+    assert not op_available(spin=True)
+    assert not ef_op_available(spin=True)
+
+
+@_CPU
+def test_empty_graph_produces_the_isolated_atom_descriptor() -> None:
+    """A node with no edge reduces to the moment floor rather than to a NaN.
+
+    The normalizer is ``sqrt(mass + 1/4)``, so an isolated atom is finite by
+    construction; the guard matters because a deployed system routinely
+    carries padding nodes that own no edge at all.
+    """
+    descriptor = _build_descriptor(32)
+    graph, atype = _build_graph(descriptor, canonical=True)
+    arguments = _arguments(descriptor, graph, atype)
+    empty_rows = torch.zeros_like(graph.destination_row_ptr)
+    output, state = torch.ops.deepmd.dpa4c_graph_compress(
+        graph.edge_vec, *arguments[:3], empty_rows, *arguments[4:]
+    )
+    assert torch.isfinite(output).all()
+    assert torch.isfinite(state).all()
+    torch.testing.assert_close(state[:, 0], torch.full_like(state[:, 0], 0.5))
+    torch.testing.assert_close(state[:, 1], torch.full_like(state[:, 1], 0.5))
+
+
+@pytest.mark.parametrize("node_count", [0, 2])
+def test_empty_multiblock_reference_preserves_feature_width(node_count: int) -> None:
+    """Zero-edge graphs retain the declared node and feature axes through backward."""
+    descriptor = _build_descriptor(8, n_blocks=2).cpu()
+    counts = torch.tensor([node_count], dtype=torch.int64, device="cpu")
+    order = torch.empty(0, dtype=torch.int64, device="cpu")
+    rows = torch.zeros(node_count + 1, dtype=torch.int64, device="cpu")
+    graph = NeighborGraph(
+        n_node=counts,
+        n_local=counts,
+        edge_index=torch.empty(2, 0, dtype=torch.int64, device="cpu"),
+        edge_vec=torch.empty(0, 3, dtype=torch.float32, device="cpu"),
+        edge_mask=torch.empty(0, dtype=torch.bool, device="cpu"),
+        destination_order=order,
+        destination_row_ptr=rows,
+        source_order=order,
+        source_row_ptr=rows,
+    )
+    atype = torch.arange(node_count, dtype=torch.int64, device="cpu") % 2
+    expected = descriptor.call_graph(graph, atype).invariant
+    artifacts = build_compression_artifacts(descriptor)
+    arguments = _arguments(descriptor, graph, atype)
+    output, state = _reference_forward(
+        graph.edge_vec, *arguments, blocks_record=artifacts["blocks"]
+    )
+    assert output.shape == (node_count, descriptor.get_dim_out())
+    torch.testing.assert_close(output, expected)
+    gradients = _reference_backward(
+        torch.ones_like(output),
+        state,
+        graph.edge_vec,
+        *arguments,
+        graph.edge_vec.new_empty(0),
+        graph.edge_vec.new_empty(0),
+        blocks_record=artifacts["blocks"],
+    )
+    assert gradients[0].shape == (0, 3)
+    for gradient in gradients:
+        assert torch.isfinite(gradient).all()
+
+
+def _channel_coefficients(table: torch.Tensor, width: int) -> torch.Tensor:
+    """Return the quintic coefficients of a table with shape ``(S, width, 6)``.
+
+    A table row holds the leading four coefficients of every channel, then the
+    trailing two.
+    """
+    quartets = table[:, : 4 * width].reshape(table.shape[0], width, 4)
+    pairs = table[:, 4 * width :].reshape(table.shape[0], width, 2)
+    return torch.cat([quartets, pairs], dim=-1)
+
+
+@pytest.mark.parametrize(
+    ("channels", "lmax", "radial_modes"),
+    [(64, 2, 0), (64, 3, 4), (128, 3, 4)],
+)
+def test_low_rank_table_reconstructs_the_radial_table(
+    channels: int,
+    lmax: int,
+    radial_modes: int,
+) -> None:
+    """The low-rank basis and its expansion reproduce the scalar-only channels.
+
+    The quintic coefficients are linear in the knot data, so the expansion of
+    the basis coefficients reproduces the coefficients of every scalar-only
+    channel of the radial table up to the rounding of their fp32 storage, and
+    the degree-one channels and the mode profiles are tabulated unchanged.
+    """
+    descriptor = _build_descriptor(channels, lmax, radial_modes)
+    _restrict_scalar_rank(descriptor, rank=8)
+    # Both representations interpolate the same values and derivatives.
+    knots = _radial_knots(descriptor, 0.002)
+    basis_table, basis_matrix = build_low_rank_table(descriptor, knots=knots)
+    direct, _info = build_radial_table(descriptor, knots=knots)
+    first = descriptor_profile(channels, lmax).degree_channels[1]
+    basis = basis_matrix.shape[0]
+    assert basis_matrix.shape == (32, channels - first)
+    direct_coefficients = _channel_coefficients(
+        direct.double(), channels + radial_modes
+    )
+    basis_coefficients = _channel_coefficients(
+        basis_table.double(), first + basis + radial_modes
+    )
+    assert torch.equal(basis_coefficients[:, :first], direct_coefficients[:, :first])
+    assert torch.equal(
+        basis_coefficients[:, first + basis :], direct_coefficients[:, channels:]
+    )
+    expanded = torch.einsum(
+        "skj,kc->scj",
+        basis_coefficients[:, first : first + basis],
+        basis_matrix.double(),
+    )
+    scalar = direct_coefficients[:, first:channels]
+    scale = scalar.abs().amax(dim=0, keepdim=True).clamp_min(1e-30)
+    torch.testing.assert_close(expanded / scale, scalar / scale, atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("channels", [64, 128])
+def test_full_rank_radial_map_keeps_the_direct_table(channels: int) -> None:
+    """A basis narrower than the scalar subspace must be rejected."""
+    descriptor = _build_descriptor(channels)
+    profile = descriptor_profile(channels, descriptor.lmax)
+    assert 0 < profile.basis < channels - profile.degree_channels[1]
+    # An orthogonal set of knot values gives the scalar columns full rank
+    # independently of the learned radial map or the slope weight.
+    values = torch.eye(channels, dtype=torch.float64, device=descriptor.stddev.device)
+    knots = (values, torch.zeros_like(values), torch.zeros_like(values))
+    basis_table, basis_matrix = build_low_rank_table(descriptor, knots=knots)
+    assert basis_table.numel() == 0
+    assert basis_matrix.numel() == 0
+
+
+def test_coarse_knots_keep_the_direct_table() -> None:
+    """Knots too few to determine the basis leave the direct table in place.
+
+    A stride so coarse that the knots give no more samples than the basis has
+    functions would let any channels pass the reproduction check, so no basis
+    is adopted, while the same descriptor adopts one at the default stride.
+    """
+    descriptor = _build_descriptor(64)
+    _restrict_scalar_rank(descriptor, rank=8)
+    assert build_low_rank_table(descriptor)[1].shape[0] == 32
+    basis_table, basis_matrix = build_low_rank_table(
+        descriptor, stride=descriptor.rcut / 8
+    )
+    assert basis_table.numel() == 0
+    assert basis_matrix.numel() == 0
+
+
+def test_unfolded_mode_counts_keep_the_direct_table() -> None:
+    """A descriptor with more modes than the folded scans carry keeps none.
+
+    Its single-type scans read the ordered pair of every edge, so they never
+    read a low-rank table, which compression therefore does not build even
+    for scalar-only channels of low rank.
+    """
+    descriptor = _build_descriptor(64, radial_modes=8)
+    _restrict_scalar_rank(descriptor, rank=8)
+    basis_table, basis_matrix = build_low_rank_table(descriptor)
+    assert basis_table.numel() == 0
+    assert basis_matrix.numel() == 0

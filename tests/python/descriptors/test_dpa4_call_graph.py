@@ -1,0 +1,716 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Graph-route regression tests for the dpmodel DPA4 descriptor."""
+
+import dataclasses
+
+import numpy as np
+import pytest
+
+from deepmd.dpmodel.atomic_model import (
+    DPAtomicModel,
+)
+from deepmd.dpmodel.descriptor.dpa4 import (
+    DescrptDPA4,
+)
+from deepmd.dpmodel.fitting.dpa4_ener import (
+    SeZMEnergyFittingNet,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.nlist import (
+    extend_input_and_build_neighbor_list,
+)
+
+from ...cases.dpa4 import (
+    build_neighbor_list_np,
+    make_inputs,
+)
+from ...cases.infer.dpa4_fixtures import (
+    jitter_zero_arrays,
+)
+
+
+def make_descriptor(**overrides: object) -> DescrptDPA4:
+    config = {
+        "ntypes": 3,
+        "sel": 8,
+        "rcut": 4.0,
+        "channels": 16,
+        "n_radial": 8,
+        "lmax": 2,
+        "mmax": 1,
+        "n_blocks": 2,
+        "precision": "float64",
+        "seed": 7,
+        "random_gamma": False,
+    }
+    config.update(overrides)
+    return DescrptDPA4(**config)
+
+
+def make_graph_from_nlist(coord: np.ndarray, nlist: np.ndarray) -> NeighborGraph:
+    """Pack real neighbors in frame, center and slot order with local node offsets."""
+    nf, nloc, _ = coord.shape
+    frame, center, slot = np.nonzero(nlist >= 0)
+    neighbor = nlist[frame, center, slot]
+    offset = frame * nloc
+    return NeighborGraph(
+        n_node=np.full((nf,), nloc, dtype=np.int64),
+        edge_index=np.stack((neighbor + offset, center + offset)),
+        edge_vec=coord[frame, neighbor] - coord[frame, center],
+        edge_mask=np.ones(len(frame), dtype=bool),
+    )
+
+
+def _run_graph(dd, coord, atype, nlist, permute_seed=None):
+    graph = make_graph_from_nlist(coord, nlist)
+    if permute_seed is not None:
+        perm = np.random.default_rng(permute_seed).permutation(
+            graph.edge_index.shape[1]
+        )
+        graph = dataclasses.replace(
+            graph,
+            edge_index=graph.edge_index[:, perm],
+            edge_vec=graph.edge_vec[perm],
+            edge_mask=graph.edge_mask[perm],
+        )
+    features = dd.call_graph(graph, atype.reshape(-1))
+    out, rot_mat = features.invariant, features.rot_mat
+    assert rot_mat is None
+    return np.asarray(out)
+
+
+def make_message_sensitive_descriptor(**overrides: object) -> DescrptDPA4:
+    """Perturb zero projections deterministically so the output depends on edges."""
+    data = make_descriptor(**overrides).serialize()
+    return DescrptDPA4.deserialize(jitter_zero_arrays(data, np.random.default_rng(99)))
+
+
+@pytest.mark.parametrize("condition", ["spin", "charge_spin"])
+def test_conditioned_features_match_dense(condition: str) -> None:
+    """Per-atom spin and per-frame charge/spin retain their respective axes."""
+    coord, atype, nlist = make_inputs(seed=7)
+    nf, nloc = atype.shape
+    graph = make_graph_from_nlist(coord, nlist)
+    if condition == "spin":
+        descriptor = make_message_sensitive_descriptor(use_spin=[True, False, False])
+        values = np.random.default_rng(3).normal(size=(nf, nloc, 3))
+        flat = values.reshape(-1, 3)
+        control = {}
+    else:
+        descriptor = make_message_sensitive_descriptor(add_chg_spin_ebd=True)
+        values = np.array([[0.3, -0.7], [1.0, 0.2]])
+        flat = values
+        control = {"charge_spin": values + np.array([1.0, 0.0])}
+    expected = descriptor.call(
+        coord.reshape(nf, -1), atype, nlist, **{condition: values}
+    )[0]
+    actual = descriptor.call_graph(
+        graph, atype.reshape(-1), **{condition: flat}
+    ).invariant
+    plain = descriptor.call_graph(graph, atype.reshape(-1), **control).invariant
+    assert not np.allclose(actual, plain)
+    np.testing.assert_allclose(
+        actual.reshape(nf, nloc, -1), expected, rtol=1e-12, atol=1e-12
+    )
+
+
+def test_call_graph_matches_dense() -> None:
+    """The flat graph result matches dense values independently of edge order."""
+    dd = make_message_sensitive_descriptor()
+    coord, atype, nlist = make_inputs(seed=7)
+    nf, nloc = atype.shape
+    expected = dd.call(coord.reshape(nf, -1), atype, nlist)[0]
+    for seed in (None, 31):
+        actual = _run_graph(dd, coord, atype, nlist, permute_seed=seed)
+        assert actual.shape == (nf * nloc, dd.get_dim_out())
+        np.testing.assert_allclose(
+            actual.reshape(nf, nloc, -1), expected, rtol=1e-10, atol=1e-12
+        )
+
+    graph = make_graph_from_nlist(coord, nlist)
+    masked = dataclasses.replace(graph, edge_mask=np.zeros_like(graph.edge_mask))
+    isolated = dd.call_graph(masked, atype.reshape(-1)).invariant
+    assert np.max(np.abs(expected.reshape(isolated.shape) - isolated)) > 1e-6
+
+
+def test_call_graph_exclude_types_matches_dense() -> None:
+    dd = make_message_sensitive_descriptor()
+    dd.reinit_exclude([(0, 1)])
+    coord, atype, nlist = make_inputs(seed=7)
+    nf, nloc = atype.shape
+    out_dense = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
+    out_graph = _run_graph(dd, coord, atype, nlist)
+    np.testing.assert_allclose(
+        out_graph.reshape(nf, nloc, -1), out_dense, rtol=1e-10, atol=1e-12
+    )
+    dd.reinit_exclude([])
+    out_noexcl = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
+    assert not np.allclose(out_dense, out_noexcl, rtol=1e-6, atol=1e-8)
+
+
+def test_capability_flags() -> None:
+    dd = make_descriptor()
+    assert dd.requires_full_neighbor_list()
+    assert dd.uses_graph_lower() is True
+    assert dd.uses_compact_edge_pairs() is False
+    assert dd.graph_type_embedding_table() is None
+    with pytest.raises(NotImplementedError, match="full neighbor list"):
+        dd.disable_graph_lower()
+    assert dd.uses_graph_lower()
+
+
+def test_supports_native_spin_capability_gate() -> None:
+    """The atomic model inherits both spin capabilities from DPA4."""
+    dd = make_descriptor()
+    assert dd.supports_native_spin() is True
+    assert dd.supports_charge_spin() is True
+    ft = SeZMEnergyFittingNet(
+        ntypes=3,
+        dim_descrpt=dd.get_dim_out(),
+        neuron=[16],
+        precision="float64",
+        seed=5,
+    )
+    dpa4_model = DPAtomicModel(dd, ft, type_map=["A", "B", "C"])
+    assert dpa4_model.supports_native_spin() is True
+    assert dpa4_model.supports_charge_spin is True
+
+
+def test_dpa4_ener_fitting_call_graph_matches_dense() -> None:
+    # The inherited flat-N call_graph must be bit-identical to the dense
+    # call for the custom GLU fitting nets.
+    rng = np.random.default_rng(11)
+    ntypes, nf, nloc, nd = 3, 2, 6, 16
+    ft = SeZMEnergyFittingNet(
+        ntypes=ntypes,
+        dim_descrpt=nd,
+        neuron=[24, 24],
+        precision="float64",
+        seed=5,
+    )
+    dd = rng.standard_normal((nf, nloc, nd))
+    atype = rng.integers(0, ntypes, size=(nf, nloc))
+    ref = np.asarray(ft(dd, atype)["energy"])
+    got = np.asarray(
+        ft.call_graph(dd.reshape(nf * nloc, nd), atype.reshape(-1))["energy"]
+    )
+    np.testing.assert_allclose(got.reshape(ref.shape), ref, rtol=1e-12, atol=1e-14)
+
+
+def test_output_stat_graph_wrapper_flattens_aparam() -> None:
+    """The output-stat graph route passes atomic parameters on the flat node axis."""
+    descriptor = make_descriptor()
+    fitting = SeZMEnergyFittingNet(
+        ntypes=3,
+        dim_descrpt=descriptor.get_dim_out(),
+        neuron=[16],
+        numb_aparam=2,
+        precision="float64",
+        seed=5,
+    )
+    model = DPAtomicModel(descriptor, fitting, type_map=["A", "B", "C"])
+    coord, atype, _ = make_inputs(seed=7)
+    aparam = np.random.default_rng(17).normal(size=(*atype.shape, 2))
+
+    output = model._get_forward_wrapper_func()(
+        coord,
+        atype,
+        box=None,
+        aparam=aparam,
+    )
+
+    assert output["energy"].shape == (*atype.shape, 1)
+
+
+def make_bridging_descriptor() -> DescrptDPA4:
+    return make_message_sensitive_descriptor(
+        ntypes=2, type_map=["Ni", "O"], contact_clamp=0.75
+    )
+
+
+def _closing_pair_descriptor_outputs(
+    dd: DescrptDPA4, separations: np.ndarray
+) -> np.ndarray:
+    """3-atom probe (A, B, C) with the A-B pair closing along a fixed axis.
+
+    A sits at the origin, B on the x axis at each separation, and C is an
+    ordinary neighbor of both. Returns the flat call_graph descriptor reshaped
+    to ``(len(separations), 3, channels)``.
+    """
+    n_points = separations.shape[0]
+    coord = np.zeros((n_points, 3, 3), dtype=np.float64)
+    coord[:, 1, 0] = separations
+    coord[:, 2, :] = np.array([0.3, 2.4, 0.2])
+    atype = np.tile(np.array([[0, 1, 0]], dtype=np.int64), (n_points, 1))
+    nlist = build_neighbor_list_np(coord, dd.get_rcut(), nnei=4)
+    graph = make_graph_from_nlist(coord, nlist)
+    out = dd.call_graph(graph, atype.reshape(-1)).invariant
+    return np.asarray(out).reshape(n_points, 3, -1)
+
+
+def test_call_graph_clamp_freezes_every_descriptor_below_the_freeze() -> None:
+    """Below the frozen read separation, no descriptor depends on the pair.
+
+    Only the two edges of the A-B pair are shortened, along their own
+    directions, while every other edge of the graph stays as it is. The clamp
+    freezes what every message reads of that separation, so the descriptors of
+    the pair and of the third atom, which hears of it only through messages,
+    stop changing with it; above the freeze they still follow it.
+    """
+    dd = make_bridging_descriptor()
+    edge = float(np.asarray(dd.contact_clamp.edges)[0, 1])
+    coord = np.array([[[0.0, 0.0, 0.0], [edge, 0.0, 0.0], [0.3, 2.4, 0.2]]])
+    atype = np.array([0, 1, 0], dtype=np.int64)
+    nlist = build_neighbor_list_np(coord, dd.get_rcut(), nnei=4)
+    graph = make_graph_from_nlist(coord, nlist)
+    src, dst = np.asarray(graph.edge_index)
+    pair = ((src == 0) & (dst == 1)) | ((src == 1) & (dst == 0))
+    assert pair.sum() == 2
+
+    def descriptor_at(separation: float) -> np.ndarray:
+        edge_vec = np.asarray(graph.edge_vec).copy()
+        edge_vec[pair] *= separation / edge
+        out = dd.call_graph(
+            dataclasses.replace(graph, edge_vec=edge_vec), atype
+        ).invariant
+        return np.asarray(out)
+
+    frozen = [descriptor_at(f * edge) for f in (0.2, 0.4, 0.6, 0.75)]
+    span = max(np.max(np.abs(out - frozen[0])) for out in frozen)
+    assert span < 1e-12, span
+    assert np.max(np.abs(descriptor_at(0.9 * edge) - frozen[0])) > 1e-8
+
+
+def test_call_graph_clamp_is_the_identity_above_the_edge() -> None:
+    """At and above the data edge the bridged descriptor is the unbridged one."""
+    bridged = make_bridging_descriptor()
+    plain_data = bridged.serialize()
+    plain_data["config"]["contact_clamp"] = None
+    plain_data["@variables"].pop("contact_clamp.edges")
+    plain = DescrptDPA4.deserialize(plain_data)
+    edge = float(np.asarray(bridged.contact_clamp.edges)[0, 1])
+    separations = edge * np.array([1.0, 1.2, 1.6])
+    np.testing.assert_array_equal(
+        _closing_pair_descriptor_outputs(bridged, separations),
+        _closing_pair_descriptor_outputs(plain, separations),
+    )
+    # Inside the ramp the two differ.
+    inside = edge * np.array([0.85])
+    assert not np.allclose(
+        _closing_pair_descriptor_outputs(bridged, inside),
+        _closing_pair_descriptor_outputs(plain, inside),
+    )
+
+
+def test_charge_spin_model_routes_through_graph_lower() -> None:
+    """The graph lower evaluates DPA4 once and responds to the frame charge."""
+    from unittest.mock import (
+        patch,
+    )
+
+    from deepmd.dpmodel.model import (
+        get_model,
+    )
+    from deepmd.dpmodel.neighbor.default import (
+        DefaultNeighborList,
+    )
+
+    config = {
+        "type_map": ["Ni", "O"],
+        "descriptor": {
+            "type": "dpa4",
+            "rcut": 4.0,
+            "sel": 8,
+            "channels": 16,
+            "n_radial": 8,
+            "lmax": 2,
+            "mmax": 1,
+            "n_blocks": 2,
+            "precision": "float64",
+            "seed": 7,
+            "random_gamma": False,
+            "add_chg_spin_ebd": True,
+        },
+        "fitting_net": {"type": "dpa4_ener", "neuron": [8, 8]},
+    }
+    model = get_model(config)
+    data = model.serialize()
+    data = jitter_zero_arrays(data, np.random.default_rng(17))
+    model = type(model).deserialize(data)
+
+    rng = np.random.default_rng(23)
+    nf, nloc = 1, 6
+    coord = rng.uniform(0.5, 3.5, size=(nf, nloc, 3))
+    atype = rng.integers(0, 2, size=(nf, nloc))
+    box = 8.0 * np.eye(3, dtype=np.float64)[None]
+    cs0 = np.array([[0.0, 1.0]])
+    cs1 = np.array([[1.0, 1.0]])
+    reference = model.call_common(
+        coord, atype, box, charge_spin=cs0, neighbor_graph_method="dense"
+    )
+    data["descriptor"]["config"]["sel"] = [1]
+    model = type(model).deserialize(data)
+    assert model.get_sel() == [1]
+
+    descriptor = model.atomic_model.descriptor
+    with patch.object(
+        descriptor,
+        "call_graph",
+        wraps=descriptor.call_graph,
+    ) as spy:
+        out0 = model.call_common(coord, atype, box, charge_spin=cs0)
+        spy.assert_called_once()
+    np.testing.assert_allclose(
+        out0["energy"], reference["energy"], rtol=1e-12, atol=1e-12
+    )
+    out1 = model.call_common(coord, atype, box, charge_spin=cs1)
+    assert not np.allclose(out0["energy_redu"], out1["energy_redu"])
+    with pytest.raises(NotImplementedError, match="neighbor_list"):
+        model(coord, atype, box, neighbor_list=DefaultNeighborList())
+
+
+# Independent reference values for local edges and periodic images. The
+# residuals are nonzero so that missing edges and invalid owners affect them.
+_GOLDEN_CALL_DENSE_A = np.array(
+    [
+        -0.08188957220398312,
+        -1.640109878466157,
+        0.8980097395843406,
+        0.6061720338823796,
+        0.0369348802764473,
+        -0.4605616073317207,
+        0.2663720748033271,
+        -1.0019825204289972,
+        0.9408144687458523,
+        -0.6099639089284248,
+        2.4055685430467664,
+        0.6359644283661099,
+        0.6903588394569702,
+        -0.9224964930776121,
+        0.4990734769035464,
+        -1.0289550441210629,
+        -0.052560049562915594,
+        -1.17182802800252,
+        -0.4399327261943537,
+        0.9966067341202732,
+        1.5687440250412155,
+        -3.0306808891197763,
+        1.3242653552348236,
+        -0.9019250803105836,
+        1.252395311571487,
+        -0.514322347326694,
+        3.040128995033731,
+        0.45798849935105596,
+        -1.3940405513593772,
+        0.8850637923045088,
+        1.0372907246516128,
+        -0.4515792038039226,
+        -1.6828699160972829,
+        -0.01753501653910832,
+        1.3975042415458003,
+        0.8305783891840123,
+        0.017013409258949445,
+        -0.047541417689215784,
+        1.7317295338479273,
+        0.2646210000936154,
+        1.7083324210702961,
+        -0.458134646915977,
+        2.59754428069986,
+        -0.12463014845722649,
+        -0.6443660208642956,
+        -2.071356246344078,
+        2.5475184391276517,
+        -3.261424696743016,
+        0.7055742966569417,
+        0.5939618410270757,
+        -0.56485826918787,
+        1.0694437511308956,
+        0.37928349246064613,
+        -1.5092229530421246,
+        1.693119227855766,
+        -0.11732801749609194,
+        -0.3825884526212911,
+        -0.4160475055486212,
+        0.6259876087807682,
+        0.7919342525125217,
+        -0.927223820144914,
+        -0.5152672801477078,
+        -0.23177697201360192,
+        -0.6026480324401201,
+        -0.7302717757588707,
+        -2.0898379534230243,
+        -0.24268458779685936,
+        1.0001761022724518,
+        1.6824564427885655,
+        -2.6335349596487907,
+        0.8333379970412093,
+        -1.10986823930664,
+        1.96965257621882,
+        -1.2096194291700268,
+        3.8541594037592026,
+        0.6124194446383112,
+        -0.9192570952710638,
+        0.6938046842943415,
+        1.846103645926,
+        -1.0138859880807036,
+        -0.28339562628465337,
+        -1.217166056202735,
+        1.1321978569539521,
+        0.3540199393504897,
+        -0.010795152497377874,
+        -0.43097091905968254,
+        -0.17835626273011676,
+        -0.5311505123026412,
+        1.3411564031588632,
+        -0.6627921275277259,
+        1.943570693424962,
+        0.4319364830723235,
+        1.255200508583198,
+        -1.3657297839233669,
+        -0.01336199019878765,
+        -0.3393069462873377,
+        0.10884694751201296,
+        -0.8166380331391334,
+        -0.3706884901668285,
+        0.573737624799559,
+        0.8648002171342688,
+        -0.03232429463294054,
+        0.5307183066940667,
+        -0.8630078781729218,
+        0.6021562424905322,
+        -0.8453025461956412,
+        1.82658398151856,
+        0.5628498724685331,
+        0.2439306013273806,
+        -0.07366398394503038,
+        1.2700613621652759,
+        -0.6369663434120979,
+        0.7182610420412423,
+        -1.2498111948276467,
+        0.11839550585559121,
+        0.6732055094305546,
+        0.8361026952993864,
+        0.060824890674981126,
+        -0.6875845134943815,
+        -0.7631834108102469,
+        0.9760045290068342,
+        -0.7764955885467189,
+        1.7629330045268279,
+        -0.35504472682736055,
+        0.21253553542145115,
+        -1.0526008881405187,
+        -0.16656267846511705,
+        0.4292512537198382,
+        1.0647348591723098,
+        -0.7031255947553559,
+        0.0727618965092522,
+        0.30766412122713804,
+        1.3224517746204512,
+        -1.3962031323934576,
+        0.3726355110942625,
+        -0.3339235817057772,
+        -0.16595633888865696,
+        0.040995004058702995,
+        1.898240920028487,
+        1.0099610840499202,
+        -1.4778201749113464,
+        1.3871987975207034,
+        -1.02136875967816,
+        0.6860076952082405,
+        -0.43995605826138,
+        0.114212679611265,
+        -0.07694607628767526,
+        0.6033915854223885,
+        0.2905546252040811,
+        -0.3512251163848229,
+        0.423545494803197,
+        0.34984439544936924,
+        0.6192799614319217,
+        -0.12000594508590802,
+        0.37638481745100344,
+        -0.07361656093975473,
+        0.1594170731485163,
+        -1.1853656577148597,
+        0.425584449110405,
+        -0.3040611152369916,
+        -0.3007913065612787,
+        -0.5506951605940389,
+        0.36012535729977696,
+        0.5901188186270819,
+        -0.11362249148148017,
+        0.06574730424045437,
+        -0.03934096367717334,
+        -0.20957253183767113,
+        0.5284990952855384,
+        0.3279675860082166,
+        0.6123515557513174,
+        0.5328126070541334,
+        0.32746026978870224,
+        -0.7679342108202849,
+        -0.032789070637326424,
+        0.2027203335513228,
+        -0.4361103109207129,
+        -1.611606821198701,
+        0.22342666473445216,
+        0.7715215838425302,
+        -0.14594054046534827,
+        -1.241469779704863,
+        -0.09136738204622909,
+        -1.2382383210774293,
+        1.5411714827503882,
+        -0.6890339762040898,
+        2.1760693406110523,
+        0.6673206230235658,
+        -0.1835656432982903,
+        1.0249648846349062,
+        -0.21393771509994333,
+        0.3847415726849628,
+    ]
+).reshape((2, 6, 16))
+
+_GOLDEN_CALL_DENSE_B = np.array(
+    [
+        -0.048464349831002264,
+        0.12578814100862684,
+        -0.5023540889336157,
+        0.10237461495825154,
+        0.9474244082687194,
+        0.6389273077690177,
+        -0.3750687372458193,
+        0.09538392495089612,
+        0.2057911146693594,
+        -0.32761325570956845,
+        -0.8137945977073056,
+        0.058104558306177854,
+        0.6878261146120073,
+        0.12799479249653034,
+        -0.13265034854586666,
+        -0.24167290953944234,
+        0.011129002879949498,
+        -1.2673340880838346,
+        0.21422018979845414,
+        0.2376226530727919,
+        1.0463862207314913,
+        0.19242216959898456,
+        -0.49840404243215153,
+        -0.6985139237420458,
+        0.6156564351614421,
+        -0.24904728503654996,
+        1.7735818867149378,
+        0.9364818091277682,
+        -0.10997363505719217,
+        0.5498063302746796,
+        0.24344482865921666,
+        -0.18352683867020564,
+        -0.5207070541287808,
+        -0.0005716822472628322,
+        0.43636630351918926,
+        0.5333429921068772,
+        -0.263417441450637,
+        -0.026220016900765974,
+        0.3660861465815261,
+        0.0543480783146649,
+        0.9332986431668936,
+        -0.3892111895434158,
+        0.9892755313166647,
+        -0.3914065926656158,
+        0.628957621557961,
+        -1.2955038838182076,
+        0.8427745190841428,
+        -0.11360380972926276,
+        -0.2606945801433464,
+        -0.2262084619051,
+        0.18969605423739705,
+        0.2615142011677701,
+        0.7136884709209146,
+        0.5763061230504399,
+        -0.7738108644417824,
+        0.49581954056878286,
+        0.21465715021208298,
+        0.2416302457608278,
+        -0.6015687398551549,
+        0.32567380127953915,
+        0.16315710937654773,
+        -0.02032387835522999,
+        -0.6476449833730196,
+        -0.1611926657032835,
+    ]
+).reshape((1, 4, 16))
+
+
+def test_call_dense_golden() -> None:
+    """Check dense local and periodic calls and the masking of invalid owners."""
+    # Fixture A: mapping=None local indices
+    descriptor = make_message_sensitive_descriptor()
+    coord, atype, nlist = make_inputs(seed=7)
+    nf, nloc = atype.shape
+    outA = np.asarray(descriptor.call(coord.reshape(nf, -1), atype, nlist)[0])
+    np.testing.assert_allclose(outA, _GOLDEN_CALL_DENSE_A, rtol=1e-10, atol=1e-12)
+
+    # Fixture B: real periodic ghosts + explicit mapping
+    box = np.eye(3, dtype=np.float64)[None] * 6.0
+    rng = np.random.default_rng(3)
+    coord_b = rng.uniform(0.0, 6.0, size=(1, 4, 3))
+    atype_b = np.array([[0, 1, 2, 0]], dtype=np.int64)
+    ext_coord, ext_atype, mapping, nlist_b = extend_input_and_build_neighbor_list(
+        coord_b,
+        atype_b,
+        descriptor.get_rcut(),
+        descriptor.get_sel(),
+        mixed_types=descriptor.mixed_types(),
+        box=box,
+    )
+    nloc = nlist_b.shape[1]
+    ghost = nlist_b >= nloc
+    assert ghost.any()
+    outB = np.asarray(
+        descriptor.call(ext_coord, ext_atype, nlist_b, mapping=mapping)[0]
+    )
+    np.testing.assert_allclose(outB, _GOLDEN_CALL_DENSE_B, rtol=1e-10, atol=1e-12)
+
+    # Invalid owners must have exactly the same effect as padding the
+    # corresponding neighbors. The valid periodic images affect the output.
+    padded = np.where(ghost, -1, nlist_b)
+    reference = descriptor.call(ext_coord, ext_atype, padded, mapping=mapping)[0]
+    assert np.max(np.abs(reference - outB)) > 1e-6
+    for owner in (-1, nloc):
+        broken = mapping.copy()
+        broken[:, nloc:] = owner
+        result = descriptor.call(ext_coord, ext_atype, nlist_b, mapping=broken)[0]
+        np.testing.assert_array_equal(result, reference)
+
+    # Without a mapping only local indices can identify an owner.
+    local = descriptor.call(ext_coord, ext_atype, nlist_b)[0]
+    np.testing.assert_array_equal(local, reference)
+
+
+def test_dense_call_comm_dict_raises() -> None:
+    """Only a graph with explicit halo ownership can exchange features."""
+    dd = make_descriptor()
+    coord, atype, nlist = make_inputs(seed=7)
+    nf = atype.shape[0]
+    with pytest.raises(NotImplementedError, match="halo features"):
+        dd.call(coord.reshape(nf, -1), atype, nlist, comm_dict={"dummy": None})
+
+
+def test_call_graph_comm_dict_reaches_leaf_stub() -> None:
+    """The graph backend rejects communication at the block exchange."""
+    dd = make_descriptor()
+    coord, atype, nlist = make_inputs(seed=7)
+    graph = make_graph_from_nlist(coord, nlist)
+    fake_comm = dict.fromkeys(
+        (
+            "send_list",
+            "send_proc",
+            "recv_proc",
+            "send_num",
+            "recv_num",
+            "communicator",
+            "nlocal",
+            "nghost",
+        )
+    )
+    with pytest.raises(NotImplementedError, match="dpmodel backend"):
+        dd.call_graph(graph, atype.reshape(-1), comm_dict=fake_comm)

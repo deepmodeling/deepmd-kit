@@ -1,0 +1,400 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Ensemble deviation and reference errors for energy models."""
+
+from __future__ import (
+    annotations,
+)
+
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
+
+import numpy as np
+
+from deepmd.data.array.reader import (
+    DeepmdData,
+)
+from deepmd.data.sampling import (
+    test_chunk_atoms,
+)
+from deepmd.evaluation.inputs import (
+    add_model_conditions,
+    evaluate_batch,
+    model_conditions,
+)
+from deepmd.evaluation.metrics import (
+    real_atom_mask,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Mapping,
+        Sequence,
+    )
+
+    from deepmd.infer import (
+        DeepPot,
+    )
+
+
+def _component_deviation(
+    values: np.ndarray, reference: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the componentwise RMS over models and its reference."""
+    if reference is None:
+        reference = np.mean(values, axis=0)
+    residual = values - reference
+    np.square(residual, out=residual)
+    return np.sqrt(np.mean(residual, axis=0)), reference
+
+
+def calc_model_devi_f(
+    fs: np.ndarray,
+    real_f: np.ndarray | None = None,
+    relative: float | None = None,
+    atomic: bool = False,
+    *,
+    mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, ...]:
+    """Reduce force deviations over the real atoms of each populated frame.
+
+    Parameters
+    ----------
+    fs : np.ndarray
+        Predicted forces in eV/Å with shape (nmodels, nframes, natoms, 3).
+    real_f : np.ndarray, optional
+        Reference forces with shape (nframes, natoms, 3). The default is
+        the ensemble mean.
+    relative : float, optional
+        Divide by the norm of the reference force plus this value in eV/Å.
+    atomic : bool, optional
+        Include individual deviations in input atom order.
+    mask : np.ndarray, optional
+        Boolean selection with shape (nframes, natoms). Padding is excluded
+        before evaluating differences or relative norms.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        Maximum, minimum and arithmetic mean per frame, followed by the
+        individual deviations when requested. Padded entries contain zero.
+    """
+    if mask is not None:
+        fs = fs[:, mask]
+        if real_f is not None:
+            real_f = real_f[mask]
+    components, center = _component_deviation(fs, real_f)
+    deviation = np.linalg.norm(components, axis=-1)
+    if relative is not None:
+        deviation /= np.linalg.norm(center, axis=-1) + relative
+
+    if mask is not None:
+        # Keep the original atom columns in the detail file.
+        detail = np.zeros(mask.shape, dtype=deviation.dtype)
+        detail[mask] = deviation
+        deviation = detail
+    keep = True if mask is None else mask
+    stats = (
+        deviation.max(axis=-1, where=keep, initial=-np.inf),
+        deviation.min(axis=-1, where=keep, initial=np.inf),
+        deviation.mean(axis=-1, where=keep),
+    )
+    return (*stats, deviation) if atomic else stats
+
+
+def calc_model_devi_e(es: np.ndarray, real_e: np.ndarray | None = None) -> np.ndarray:
+    """Return the deviation of energy per real atom in each frame.
+
+    Energies have shape (nmodels, nframes, 1). The reference has shape
+    (nframes, 1) and defaults to the ensemble mean. Both inputs use the
+    frame total divided by the number of real atoms because decomposition
+    into individual atomic contributions is nonunique.
+    """
+    deviation, _ = _component_deviation(es, real_e)
+    return np.squeeze(deviation, axis=-1)
+
+
+def calc_model_devi_v(
+    vs: np.ndarray,
+    real_v: np.ndarray | None = None,
+    relative: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the maximum, minimum and RMS over nine virial components.
+
+    Virials per real atom have shape (nmodels, nframes, 9). The reference
+    has shape (nframes, 9) and defaults to the ensemble mean. For relative
+    deviations, divide by each frame's reference norm plus ``relative``.
+    """
+    vs_devi, center = _component_deviation(vs, real_v)
+    if relative is not None:
+        # All nine components share the norm of their own frame.
+        vs_devi /= np.linalg.norm(center, axis=-1, keepdims=True) + relative
+    max_devi_v = np.max(vs_devi, axis=-1)
+    min_devi_v = np.min(vs_devi, axis=-1)
+    avg_devi_v = np.linalg.norm(vs_devi, axis=-1) / 3
+    return max_devi_v, min_devi_v, avg_devi_v
+
+
+def write_model_devi_out(
+    devi: np.ndarray, fname: str, header: str = "", atomic: bool = False
+) -> np.ndarray:
+    """Append the frame statistics and optional per-atom columns to a file."""
+    if devi.ndim != 2 or devi.shape[1] < 8 or (not atomic and devi.shape[1] != 8):
+        raise ValueError(
+            f"Expected eight columns plus optional atomic deviations, got {devi.shape}."
+        )
+    header = f"{header}\n{'step':10s}"
+    for item in "vf":
+        header += "{:19s}{:19s}{:19s}".format(
+            f"max_devi_{item}",
+            f"min_devi_{item}",
+            f"avg_devi_{item}",
+        )
+    header += f"{'devi_e':19s}"
+    if atomic:
+        header += f"{'atm_devi_f(N)':19s}"
+    with open(fname, "ab") as fp:
+        np.savetxt(
+            fp,
+            devi,
+            fmt=["%12d"] + ["%19.6e" for _ in range(devi.shape[1] - 1)],
+            delimiter="",
+            header=header,
+        )
+    return devi
+
+
+def calc_model_devi(
+    coord: np.ndarray,
+    box: np.ndarray | None,
+    atype: np.ndarray | list[int],
+    models: Sequence[DeepPot],
+    fname: str | None = None,
+    frequency: int = 1,
+    mixed_type: bool = False,
+    fparam: np.ndarray | None = None,
+    aparam: np.ndarray | None = None,
+    real_data: Mapping[str, np.ndarray | None] | None = None,
+    atomic: bool = False,
+    relative: float | None = None,
+    relative_v: float | None = None,
+    *,
+    charge_spin: np.ndarray | None = None,
+    spin: np.ndarray | None = None,
+) -> np.ndarray:
+    """Evaluate ensemble deviations or errors against reference data.
+
+    Parameters
+    ----------
+    coord : np.ndarray
+        Cartesian coordinates in Å with shape (nframes, natoms, 3).
+    box : np.ndarray or None
+        Cell vectors in Å with shape (nframes, 3, 3), or None without PBC.
+    atype : np.ndarray or list of int
+        Shared types with shape (natoms,) or mixed types with shape
+        (nframes, natoms). A type of -1 denotes a padding slot.
+    models : sequence of DeepPot
+        Open energy models with the same element order.
+    fname : str, optional
+        Append results to this file.
+    frequency : int, optional
+        Simulation steps between successive frames.
+    mixed_type : bool, optional
+        Whether the types depend on the frame.
+    fparam, aparam : np.ndarray, optional
+        Frame and atomic parameters, shared by all models.
+    real_data : mapping, optional
+        Reference energy and virial per real atom and atomic forces, keyed
+        by ``energy``, ``virial`` and ``force``. Omitted fields yield NaN.
+        A value of None selects the ensemble mean.
+    atomic : bool, optional
+        Include each atom's force deviation in input order.
+    relative, relative_v : float, optional
+        Add these levels to the force and per-atom virial norms when
+        computing relative deviations.
+    charge_spin : np.ndarray, optional
+        Charge and multiplicity with shape (nframes, 2).
+    spin : np.ndarray, optional
+        Magnetic moments with shape (nframes, natoms, 3).
+
+    Returns
+    -------
+    np.ndarray
+        Rows contain the step, maximum, minimum and RMS virial deviations,
+        maximum, minimum and mean force deviations, and energy deviation.
+        Frames without real atoms have NaN statistics. Optional force
+        columns have zeros at padding slots.
+
+    Examples
+    --------
+    >>> from deepmd.evaluation.model_devi import calc_model_devi
+    >>> from deepmd.infer import DeepPot
+    >>> import numpy as np
+    >>> coord = np.array([[1, 0, 0], [0, 0, 1.5], [1, 0, 3]]).reshape([1, -1])
+    >>> cell = np.diag(10 * np.ones(3)).reshape([1, -1])
+    >>> atype = [1, 0, 1]
+    >>> with DeepPot("model.000.pt2") as first, DeepPot("model.001.pt2") as second:
+    ...     model_devi = calc_model_devi(coord, cell, atype, [first, second])
+    """
+    if not models:
+        raise ValueError("Model deviation requires at least one energy model.")
+    atype = np.asarray(atype)
+    natoms = atype.shape[-1]
+    fields = tuple(
+        key
+        for key in ("energy", "force", "virial")
+        if real_data is None or key in real_data
+    )
+    if fields:
+        predictions = [
+            model.predict(
+                coord,
+                box,
+                atype,
+                fparam=fparam,
+                aparam=aparam,
+                charge_spin=charge_spin,
+                spin=spin,
+                mixed_type=mixed_type,
+                output=fields,
+            )
+            for model in models
+        ]
+        nframes = len(predictions[0][fields[0]])
+    else:
+        # No label requests a prediction. Keep a row for each trajectory frame.
+        predictions = []
+        nframes = (
+            len(np.asarray(coord).reshape(-1, natoms, 3)) if natoms else len(coord)
+        )
+    mask = real_atom_mask(atype, nframes, natoms)
+    counts = mask.sum(axis=1, keepdims=True)
+    valid = slice(None) if counts.all() else counts[:, 0] > 0
+    devi = np.full((nframes, 8 + (natoms if atomic else 0)), np.nan, dtype=np.float64)
+    devi[:, 0] = np.arange(nframes, dtype=np.int64) * frequency
+    # A missing key has no measurement. A present key with value None
+    # requests deviation from the ensemble mean.
+    reference = {
+        key: None
+        if real_data is None or real_data[key] is None
+        else real_data[key][valid]
+        for key in fields
+    }
+    if "virial" in reference:
+        virials = np.stack([pred["virial"][valid] for pred in predictions])
+        virials /= counts[valid]
+        devi[valid, 1:4] = np.column_stack(
+            calc_model_devi_v(virials, reference["virial"], relative_v)
+        )
+    if "force" in reference and natoms > 0:
+        forces = np.stack([pred["force"][valid] for pred in predictions])
+        atom_mask = mask[valid] if np.any(counts != natoms) else None
+        stats = calc_model_devi_f(
+            forces, reference["force"], relative, atomic=atomic, mask=atom_mask
+        )
+        devi[valid, 4:7] = np.column_stack(stats[:3])
+        if atomic:
+            devi[:, 8:] = 0
+            devi[valid, 8:] = stats[3]
+    if "energy" in reference:
+        energies = np.stack([pred["energy"][valid] for pred in predictions])
+        energies /= counts[valid]
+        devi[valid, 7] = calc_model_devi_e(energies, reference["energy"])
+    if fname:
+        write_model_devi_out(devi, fname, atomic=atomic)
+    return devi
+
+
+def _references(data: dict[str, Any]) -> dict[str, np.ndarray]:
+    """Convert only measured labels to the public per-atom convention."""
+    types = data["type"]
+    counts = real_atom_mask(types, *types.shape).sum(axis=1, keepdims=True)
+    refs = {}
+    for key in ("energy", "virial"):
+        if data["find_" + key]:
+            values = data[key]
+            refs[key] = np.divide(
+                values, counts, where=counts > 0, out=np.full_like(values, np.nan)
+            )
+    if data["find_force"]:
+        refs["force"] = data["force"].reshape(*types.shape, 3)
+    return refs
+
+
+def make_model_devi(
+    *,
+    models: Sequence[DeepPot],
+    systems: Sequence[str],
+    output: str,
+    frequency: int,
+    real_error: bool = False,
+    atomic: bool = False,
+    relative: float | None = None,
+    relative_v: float | None = None,
+) -> list[np.ndarray]:
+    """Append one block of deviations per system in trajectory order.
+
+    The open models must share the element order and input conditions.
+    Each system starts at step zero with ``frequency`` steps between frames.
+    With ``real_error``, compute RMS errors against available measurements.
+    Missing labels yield NaN. Each system must provide at least one energy,
+    force or virial label. The remaining options follow :func:`calc_model_devi`.
+
+    Returns
+    -------
+    list of np.ndarray
+        One array of statistics per system, in file order.
+    """
+    if not models:
+        raise ValueError("Model deviation requires at least one energy model.")
+    first = models[0]
+    tmap = first.get_type_map()
+    if any(model.get_type_map() != tmap for model in models[1:]):
+        raise RuntimeError("The models do not have the same type map.")
+    conditions = model_conditions(first)
+
+    results = []
+    for path in systems:
+        dataset = DeepmdData(path, shuffle_test=False, type_map=tmap, sort_atoms=False)
+        add_model_conditions(dataset, conditions)
+        if real_error:
+            dataset.add("energy", 1, high_prec=True)
+            dataset.add("force", 3, atomic=True)
+            dataset.add("virial", 9)
+
+        # Consecutive chunks have uniform label availability and preserve
+        # trajectory order, including frames with no available reference.
+        width = 8 + (dataset.get_natoms() if atomic else 0)
+        output_rows = np.full((dataset.nframes, width), np.nan, dtype=np.float64)
+        output_rows[:, 0] = np.arange(dataset.nframes, dtype=np.int64) * frequency
+        offset = 0
+        has_labels = False
+        for data in dataset.iter_test(chunk_atoms=test_chunk_atoms()):
+            rows = slice(offset, offset + len(data["coord"]))
+            offset = rows.stop
+            real_data = None
+            if real_error:
+                real_data = _references(data)
+                if not real_data:
+                    continue
+                has_labels = True
+            devi = evaluate_batch(
+                calc_model_devi,
+                dataset,
+                data,
+                models=models,
+                conditions=conditions,
+                real_data=real_data,
+                atomic=atomic,
+                relative=relative,
+                relative_v=relative_v,
+            )
+            output_rows[rows, 1:] = devi[:, 1:]
+        if real_error and not has_labels:
+            raise ValueError(
+                f"--real_error requires energy, force or virial labels in {path}."
+            )
+        write_model_devi_out(output_rows, output, header=path, atomic=atomic)
+        results.append(output_rows)
+    return results

@@ -1,91 +1,96 @@
-# Atomic electron populations
+# Fit atomic electron populations
 
-Predict the number of electrons in each spin channel of every atom.
-See the {ref}`DeepPopulation paper <cite-deeppopulation>` for an application
-to small-polaron transport. From the source directory, train and test
-the [titanium dioxide model](../../examples/population/train/input_torch.json).
+DeepPopulation predicts the number of electrons in the $\alpha$ and
+$\beta$ channels of each atom. Their difference gives the local spin
+population used in studies of polaron transport
+{cite:p}`Ahart_2026_DeepPolaron`. For energies and magnetic forces as
+functions of spin vectors, see [spin energy](train-energy-spin.md).
 
-```bash
-cd examples/population/train
-dp train input_torch.json
-dp test -m model.ckpt.pt -s ../data -d sample
-```
+## Prepare the two channels
 
-This checks the training data. Use a separate system to measure prediction
-errors on unseen frames. The test reports MAE and RMSE over both channels
-of the included atoms. Each row of `sample.population.out` gives the
-reference α and β values followed by the predicted α and β values.
+Set `model.fitting_net.type` and `loss.type` to `population`. In each
+`set.*` directory provide `atomic_population.npy` with shape
+`(nframes, natoms, 2)` in coordinate order. Store $\alpha$ first and
+$\beta$ second, in electrons. Use the same population analysis for all
+reference calculations.
 
-## Data format
+The titanium dioxide example uses `type_map` ordered as `Ti`, `O` and
+`numb_aparam` set to 1. It needs one additional input per atom in
+`aparam.npy` for both training and prediction.
 
-Store `atomic_population.npy` in each `set.*` directory with shape `(nframes, natoms, 2)`. The last dimension holds the $\alpha$ and $\beta$ populations in that order. Keep atoms in coordinate order. The titanium dioxide example sets `numb_aparam` to 1 and supplies one value per atom in `aparam.npy`.
+## Choose local and total constraints
 
-## Fitting network and loss
+Let $\sigma_i=(n_{i\alpha},n_{i\beta})$ and
+$s_i=n_{i\alpha}-n_{i\beta}$. The model forms totals over included atoms
+in each frame. The labels for all five loss terms come from the same pair
+of channels.
 
-The `population` fitting network predicts two channels per atom. Use `population` for the loss as well. For atom $i$, let $\sigma_i=(n_{i\alpha}, n_{i\beta})$ be the channel populations and $s_i=n_{i\alpha}-n_{i\beta}$ their difference. Each frame has totals $N_\alpha=\sum_i n_{i\alpha}$, $N_\beta=\sum_i n_{i\beta}$ and $S=\sum_i s_i$. Exclude virtual and masked atoms from these sums.
+| Prefactor suffix  | Target                        |
+| ----------------- | ----------------------------- |
+| `pop`             | Both components of $\sigma_i$ |
+| `spin`            | $s_i$                         |
+| `pop_alpha_total` | $N_\alpha=\sum_i n_{i\alpha}$ |
+| `pop_beta_total`  | $N_\beta=\sum_i n_{i\beta}$   |
+| `spin_total`      | $S=\sum_i s_i$                |
 
-For one frame with $N$ contributing atoms, the absolute-error objective is
+Set the corresponding `start_pref_*` and `limit_pref_*` weights. The total
+terms penalize errors that accumulate across sites. The atomic terms
+can detect errors that cancel in the sum. None of the terms enforces
+exact conservation. For one frame of $N$ included atoms, `loss_func`
+set to `mae` gives the following objective, where $\Delta$ denotes
+prediction minus reference and each $\lambda$ is the weight of its term.
 
 ```math
-\mathcal{L} =
-\lambda_\alpha |\Delta N_\alpha| + \lambda_\beta |\Delta N_\beta|
-+ \lambda_S |\Delta S|
-+ \frac{1}{N}\sum_i\left(\lambda_s |\Delta s_i|+
-\lambda_\sigma \|\Delta \sigma_i\|_1\right).
+L = \frac{1}{N}\sum_i\left(
+\lambda_{\rm pop}\|\Delta\sigma_i\|_1+\lambda_{\rm spin}|\Delta s_i|\right)
++\lambda_\alpha|\Delta N_\alpha|+\lambda_\beta|\Delta N_\beta|
++\lambda_S|\Delta S|.
 ```
 
-Here $\Delta$ denotes prediction minus reference. The prefactor suffixes `pop_alpha_total`, `pop_beta_total`, `spin_total`, `spin` and `pop` correspond to the five terms in order. `start_pref_*` and `limit_pref_*` specify their initial and limiting weights. The `loss_func` field accepts `mae`, `smooth_mae` or `rmse`.
+For a batch the atomic sums are divided by the mean number of included
+atoms per frame. Total errors are summed over frames. Other objectives are
+`smooth_mae` and `rmse`. For `rmse` each term with $m$ observed components
+uses $m$ times their RMSE in place of the absolute-error sum. The `metric`
+list controls the unweighted `mae` and `rmse` diagnostics across the two
+channels.
 
-```json
-{
-  "model": {
-    "fitting_net": {
-      "type": "population",
-      "numb_aparam": 1
-    }
-  },
-  "loss": {
-    "type": "population",
-    "start_pref_spin": 1,
-    "limit_pref_spin": 1,
-    "start_pref_spin_total": 1,
-    "limit_pref_spin_total": 1,
-    "start_pref_pop": 1000,
-    "limit_pref_pop": 1,
-    "start_pref_pop_alpha_total": 1,
-    "limit_pref_pop_alpha_total": 1,
-    "start_pref_pop_beta_total": 1,
-    "limit_pref_pop_beta_total": 1,
-    "loss_func": "mae",
-    "metric": [
-      "mae"
-    ]
-  }
-}
+## Check the titanium dioxide example
+
+Run from a fresh copy of the source `examples/` directory. This DPA4C Nano
+example checks one training frame. Use an independent system to assess
+generalization.
+
+```bash
+dp train properties/population/input.json -o population.out.json
+dp test -m population/model.ckpt-2.pt -s datasets/tio2 -n 1 -d population/check
 ```
+
+Each row of `population/check.population.out` contains the reference $\alpha$ and
+$\beta$ values followed by the predicted $\alpha$ and $\beta$ values.
+The example includes all 288 atoms.
 
 ## Predict populations
 
-Use the [Python input conventions](../inference/python.md) for coordinates,
-cells and atom types. For the titanium dioxide model, pass `aparam` with
-shape `(nframes, natoms, 1)`. Omit it for a model without atomic parameters.
+From the same directory, read one frame and restore the parameter axis of
+`aparam`.
 
 ```python
 from pathlib import Path
 
 import numpy as np
 
-from deepmd.infer.deep_population import DeepPopulation
+from deepmd.infer import DeepPopulation
 
-data = Path("../data/set.000")
-atype = np.loadtxt(data.parent / "type.raw", dtype=int)
-coord = np.load(data / "coord.npy")
-cell = np.load(data / "box.npy")
-aparam = np.load(data / "aparam.npy")[..., None]
-with DeepPopulation("model.ckpt.pt") as model:
-    (population,) = model.eval(coord, cell, atype, aparam=aparam)
+data = Path("datasets/tio2/set.000")
+types = np.loadtxt(data.parent / "type.raw", dtype=int)
+coord = np.load(data / "coord.npy")[:1]
+cell = np.load(data / "box.npy")[:1]
+aparam = np.load(data / "aparam.npy")[:1, :, None]
+with DeepPopulation("population/model.ckpt-2.pt") as model:
+    (population,) = model.eval(coord, cell, types, aparam=aparam)
+print(population.shape)
 ```
 
-The returned tuple contains one array with shape `(nframes, natoms, 2)`
-in the original atom order, `(50, 288, 2)` in this example. The last axis
-follows the α, β label order.
+The returned tuple contains one array of shape `(nframes, natoms, 2)`,
+here `(1, 288, 2)`, in the original atom and channel order. For a model
+without atomic parameters, omit `aparam`.

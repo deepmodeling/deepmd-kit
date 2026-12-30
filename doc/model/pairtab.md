@@ -1,101 +1,83 @@
-# Interpolation or combination with a pairwise potential
+# Add or switch to a tabulated pair potential
 
-## Theory
-
-In applications like the radiation damage simulation, the interatomic distance may become too close, so that the DFT calculations fail.
-In such cases, the DP model that is an approximation of the DFT potential energy surface is usually replaced by an empirical potential, like the Ziegler-Biersack-Littmark (ZBL) screened nuclear repulsion potential in the radiation damage simulations.
-The DeePMD-kit package supports the interpolation between DP and an empirical pairwise potential
-
-```math
-  E_i = (1-w_i) E_i^{\mathrm{DP}} + w_i (E_i^0 + E_i^{\mathrm{pair}}),
-```
-
-where the $w_i$ is the interpolation weight and the $E_i^{\mathrm{pair}}  $ is the atomic contribution due to the pairwise potential $u^{\mathrm{pair}}(r)$, i.e.
-
-```math
-  E_i^{\mathrm{pair}} = \sum_{j\in n(i)} u^{\mathrm{pair}}(r_{ij}).
-```
-
-The interpolation weight $w_i$ is defined by
-
-```math
-    w_i =
-    \begin{cases}
-    1, & \sigma_i \lt r_a, \\
-    u_i^3 (-6 u_i^2 +15 u_i -10) +1, & r_a \leq \sigma_i \lt r_b, \\
-    0, & \sigma_i \geq r_b,
-    \end{cases}
-```
-
-where $u_i = (\sigma_i - r_a ) / (r_b - r_a)$.
-$E_i^0$ is the atom energy bias.
-In the range $[r_a, r_b]$, the DP model smoothly switched off and the pairwise potential smoothly switched on from $r_b$ to $r_a$. The $\sigma_i$ is the softmin of the distance between atom $i$ and its neighbors,
-
-```math
-  \sigma_i =
-  \dfrac
-  {\sum\limits_{j\in n(i)} r_{ij} e^{-r_{ij} / \alpha_s}}
-  {\sum\limits_{j\in n(i)} e^{-r_{ij} / \alpha_s}},
-```
-
-where the scale $\alpha_s$ is a tunable scale of the interatomic distance $r_{ij}$.
-The pairwise potential $u^{\textrm{pair}}(r)$ is defined by a user-defined table that provides the value of $u^{\textrm{pair}}$ on an evenly discretized grid from 0 to the cutoff distance.[^1]
-
-A linear model can also add a pairwise potential to the learned energy.
-
-```math
-  E_i = E_i^{\mathrm{DP}} + E_i^{\mathrm{pair}},
-```
+Choose the operation by deciding what should happen as two atoms approach.
+Use `use_srtab` to replace the learned contribution at close contact, for example with a Ziegler–Biersack–Littmark (ZBL) repulsion.
+Use a `pairtab` component in a [linear model](linear.md) when the pair energy should contribute throughout its range.
 
 ## Table file
 
-The table file should be a text file that can be read by {py:meth}`numpy.loadtxt`.
-The first column is the distance between two atoms, where upper range should be larger than the cutoff radius.
-It must be strictly increasing and evenly spaced: every distance has to sit within one percent of a grid step of `rmin + i * hh`,
-where `rmin` is the first distance and `hh` is the constant step inferred from the first and last distances.
-A table that violates this raises a `ValueError` when the model is constructed, because the spline coefficients and both
-evaluators index the table by that constant step and cannot represent a non-uniform grid.
-Other columns are two-body interaction energies for pairs of certain types,
-in the order of Type_0-Type_0, Type_0-Type_1, ..., Type_0-Type_N, Type_1-Type_1, ..., Type_1-Type_N, ..., and Type_N-Type_N.
+Supply a whitespace-delimited text file with a distance column in Å followed by pair energies in eV.
+For $T$ types there are $T(T+1)/2$ energy columns, ordered by the upper triangle of the type map, row by row.
+For `["O", "H"]` the columns are distance, O–O, O–H and H–H.
 
-The interaction should be smooth at the cut-off distance.
+Use strictly increasing distances on a uniform grid.
+With $n$ rows and step $h=(r_{\max}-r_{\min})/(n-1)$, every distance at zero-based index $k$ must be within $0.01h$ of $r_{\min}+kh$.
+Cover the smallest separation you expect. Supply a smooth decay of energy and force at the cutoff.
+When the table ends before the cutoff, the model can extend a zero tail or extrapolate towards zero.
+Check the resulting interaction near both ends of the table.
 
-> [!NOTE]
-> In instances where the interaction at the cut-off distance is not delineated within the table file, extrapolation will be conducted utilizing the available interaction data. This extrapolative procedure guarantees a smooth transition from the table-provided value to `0` whenever feasible.
+The model interpolates each pair energy $u_{ab}(r)$ with a cubic spline and assigns half of each directed pair contribution to its center,
+
+```math
+U_i=\frac{1}{2}\sum_{j\in n(i)}u_{\alpha_i\alpha_j}(r_{ij}).
+```
+
+With both directions present, the two halves count the pair once in the total.
+Allow enough [neighbor slots](sel.md) to retain the interaction in both directions.
 
 ## Interpolation with a short-range pairwise potential
 
-```json
-"model": {
-  "use_srtab": "H2O_tab_potential.txt",
-  "smin_alpha": 0.1,
-  "sw_rmin": 0.8,
-  "sw_rmax": 1.0,
-  "_comment": "Below uses a normal DP model"
-}
+The {download}`ZBL input <../../examples/training/zbl/input.json>` reads {download}`H2O_tab_potential.txt <../../examples/training/zbl/H2O_tab_potential.txt>`. Run `dp train training/zbl/input.json -o zbl.out.json` from `examples/`.
+Keep the table at the path named in `use_srtab` when training from the input file.
+Use an `ener` fitting network and a descriptor that supports mixed types.
+The table uses the descriptor cutoff $r_c$. This switch cannot be combined with `long_range`.
+
+Choose positive `smin_alpha` ($\alpha$) and switch distances `sw_rmin` ($r_a$) and `sw_rmax` ($r_b$), all in Å, with $0<r_a<r_b<r_c$.
+The switch depends on an exponentially weighted mean neighbor distance {cite:p}`Wang_ApplPhysLett_2019_v114_p244101`,
+
+```math
+\sigma_i =
+\frac{\sum_j r_{ij}\exp(-r_{ij}/\alpha)}
+     {\sum_j \exp(-r_{ij}/\alpha)}.
 ```
 
-{ref}`sw_rmin <model/sw_rmin>` and {ref}`sw_rmax <model/sw_rmax>` must be smaller than the cutoff radius of the DP model.
+Smaller $\alpha$ puts more weight on the closest neighbor.
+The table fraction $w_i$ is one below $r_a$, zero above $r_b$ and follows the [quintic switch](train-se-e2-a.md#distances-and-the-cutoff) between those radii.
+An empty environment uses the learned contribution.
+With $D_i$ the learned atomic energy before the composition's output bias $b_{\alpha_i}$,
+
+```math
+E_i=b_{\alpha_i}+(1-w_i)D_i+w_i U_i.
+```
+
+The example transitions from the table to the learned term between 0.5 and 0.8 Å in $\sigma_i$, below the shortest separation in the water data.
+Compare the force with the negative derivative of the total energy. That derivative includes the distance dependence of the switch.
+After training, check an isolated O–H pair in double precision from the same directory.
+
+```python
+import numpy as np
+from deepmd.infer import DeepPot
+
+r = 0.65
+h = 1e-5
+coords = np.zeros((3, 2, 3))
+coords[:, 1, 0] = [r - h, r, r + h]
+with DeepPot("zbl/model.ckpt-2.pt") as model:
+    energy, force, _ = model.eval(coords, None, np.array([0, 1]))
+force_fd = (energy[0, 0] - energy[2, 0]) / (2 * h)
+np.testing.assert_allclose(force[1, 1, 0], force_fd, rtol=1e-6, atol=1e-6)
+```
+
+The assertion compares the hydrogen force in eV/Å along the bond to a central difference with oxygen fixed.
+Repeat the check below and above the transition and for each species pair you plan to simulate.
 
 ## Combination with a pairwise potential
 
-Set `weights` to `"sum"` in a [linear model](./linear.md) and include a `pairtab` component alongside the learned model. The [water example](../../examples/water/d3/input.json) uses the following component.
+From `examples/`, run `dp train training/pairtab/input.json -o pairtab.out.json`. The {download}`dispersion input <../../examples/training/pairtab/input.json>` adds {download}`dftd3.txt <../../examples/training/pairtab/dftd3.txt>` with `weights` set to `"sum"`.
+The `pairtab` component uses its own `tab_file`, `rcut` and mixed `sel`.
+Here the table acts out to 10 Å while the learned term has a shorter cutoff.
 
-```json
-{
-  "type": "pairtab",
-  "tab_file": "dftd3.txt",
-  "rcut": 10.0,
-  "sel": 534
-}
-```
+The supplied water labels omit dispersion. This short example checks that the two terms run together. Training their sum against these labels makes the learned term compensate for the table.
+For a physical fit, either include the desired interaction in the total labels or fit the uncorrected labels without the table and add the correction once during simulation.
 
-The `rcut` can be larger than that of the DP model.
-
-> [!NOTE]
-> The above example shows an example of combining D3 dispersion.
-> However, it is more efficient to train a model using plain DFT calculations without the dispersion correction, and add the dispersion correction during the simulation via the LAMMPS [`pair_style dispersion/d3` command](https://docs.lammps.org/pair_dispersion_d3.html#pair-style-dispersion-d3-command).
-> Training against data with dispersion directly is discouraged.
-> See the [D3 dispersion section](../third-party/lammps-command.md#d3-dispersion) for details.
-
-[^1]: This section is built upon Jinzhe Zeng, Duo Zhang, Denghui Lu, Pinghui Mo, Zeyu Li, Yixiao Chen, Marián Rynik, Li'ang Huang, Ziyao Li, Shaochen Shi, Yingze Wang, Haotian Ye, Ping Tuo, Jiabin Yang, Ye Ding, Yifan Li, Davide Tisi, Qiyu Zeng, Han Bao, Yu Xia, Jiameng Huang, Koki Muraoka, Yibo Wang, Junhan Chang, Fengbo Yuan, Sigbjørn Løland Bore, Chun Cai, Yinnian Lin, Bo Wang, Jiayan Xu, Jia-Xin Zhu, Chenxing Luo, Yuzhi Zhang, Rhys E. A. Goodall, Wenshuo Liang, Anurag Kumar Singh, Sikai Yao, Jingchao Zhang, Renata Wentzcovitch, Jiequn Han, Jie Liu, Weile Jia, Darrin M. York, Weinan E, Roberto Car, Linfeng Zhang, Han Wang, [J. Chem. Phys. 159, 054801 (2023)](https://doi.org/10.1063/5.0155600) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).
+The interpolation description adapts Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

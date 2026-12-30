@@ -1,0 +1,145 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Neighborhood and output contracts when resolving a frozen model reference."""
+
+import json
+from pathlib import (
+    Path,
+)
+
+import numpy as np
+import pytest
+
+from ..support.serialization import (
+    INSTALLED_TORCH,
+)
+
+
+@pytest.mark.skipif(not INSTALLED_TORCH, reason="PyTorch is not installed")
+@pytest.mark.parametrize(
+    ("bounded", "kind"), [(False, "ener"), (True, "ener"), (True, "property")]
+)
+def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
+    """Portable records and checkpoints preserve the source neighborhood and outputs."""
+    import torch
+
+    from deepmd.dpmodel.model import get_model as reference_model
+    from deepmd.dpmodel.model.base_model import (
+        model_output_kind,
+        model_uses_bounded_neighbors,
+    )
+    from deepmd.dpmodel.serialization import (
+        model_constants,
+        save_dp_model,
+    )
+    from deepmd.execution.bindings.state import (
+        ModelState,
+    )
+    from deepmd.execution.programs.contract import (
+        model_exports_graph_lower,
+    )
+    from deepmd.execution.runtime.env import (
+        DEVICE,
+    )
+    from deepmd.infer.session.torch import (
+        InferenceSession,
+    )
+    from deepmd.model import (
+        get_model,
+    )
+
+    from ...cases.dpa1 import (
+        DPA1_CONFIG,
+    )
+
+    config = {
+        **DPA1_CONFIG,
+        "descriptor": {**DPA1_CONFIG["descriptor"], "sel": 1},
+        "info": {"observed_type": ["H", "O"]},
+    }
+    if kind == "property":
+        config["fitting_net"] = {
+            **config["fitting_net"],
+            "type": kind,
+            "property_name": "foo",
+            "task_dim": 2,
+            "intensive": True,
+        }
+    model = get_model(config).eval()
+    model.min_nbor_dist = 0.5
+    # Hydrogen is observed but has zero bias, so only the recorded metadata
+    # distinguishes it from an unobserved type.
+    model.atomic_model.out_bias[:, 0].fill_(1.25)
+    portable = tmp_path / "model.dp"
+    save_dp_model(
+        str(portable),
+        {
+            "model": model.serialize(),
+            "model_def_script": config,
+            "lower_input_kind": "graph",
+            "bounded_neighbors": bounded,
+            "min_nbor_dist": model.get_min_nbor_dist(),
+        },
+    )
+    if bounded:
+        model.atomic_model.descriptor.disable_graph_lower()
+    checkpoint = tmp_path / "model.pt"
+    torch.save(ModelState(model, config).state_dict(), checkpoint)
+
+    # Each site has two neighbors within the cutoff, exceeding the single slot.
+    coord = torch.tensor(
+        [[[0, 0, 0], [1, 0, 0], [0, 1.5, 0]]], dtype=torch.float64, device=DEVICE
+    )
+    atype = torch.tensor([[0, 1, 1]], device=DEVICE)
+    expected = model(coord, atype, do_atomic_virial=True)
+    numpy_model = reference_model({"type": "frozen", "model_file": str(portable)})
+    assert numpy_model.get_min_nbor_dist() == model.get_min_nbor_dist()
+    assert json.loads(numpy_model.get_model_def_script()) == config
+    field = "energy" if kind == "ener" else "foo"
+    coords = coord.detach().cpu().numpy()
+    types = atype.cpu().numpy()
+    numpy_result = numpy_model(coords, types)
+    np.testing.assert_allclose(
+        numpy_result[field], expected[field].detach().cpu().numpy()
+    )
+    reference = InferenceSession(str(checkpoint))
+    observations = {"type_num": 2, "observed_type": ["H", "O"]}
+    assert reference.get_observed_types() == observations
+    outputs = reference.eval(coords, None, types, atomic=True)
+    for path in (portable, checkpoint):
+        frozen = get_model({"type": "frozen", "model_file": str(path)}).eval()
+        assert not any(parameter.requires_grad for parameter in frozen.parameters())
+        assert frozen.get_min_nbor_dist() == model.get_min_nbor_dist()
+        script = json.loads(frozen.get_model_def_script())
+        assert script["descriptor"] == config["descriptor"]
+        assert model_exports_graph_lower(frozen)
+        assert model_uses_bounded_neighbors(frozen) == bounded
+        assert frozen.get_var_name() == model.get_var_name()
+        assert model_output_kind(frozen) == kind
+        assert model_constants(frozen) == model_constants(model)
+        assert frozen.model_output_def().keys() == model.model_output_def().keys()
+        assert (
+            frozen.atomic_model.fitting_output_def().keys()
+            == model.atomic_model.fitting_output_def().keys()
+        )
+        actual = frozen(coord, atype, do_atomic_virial=True)
+        torch.testing.assert_close(actual, expected)
+
+        evaluator = InferenceSession(frozen)
+        assert evaluator.get_model_def_script() == script
+        assert evaluator.get_observed_types() == observations
+        assert (
+            evaluator.metadata["lower_input_kind"]
+            == reference.metadata["lower_input_kind"]
+        )
+        assert evaluator.metadata["bounded_neighbors"] == bounded
+        result = evaluator.eval(coords, None, types, atomic=True)
+        assert result.keys() == outputs.keys()
+        for name, value in outputs.items():
+            np.testing.assert_allclose(
+                result[name],
+                value,
+                rtol=1e-10,
+                atol=1e-10,
+                equal_nan=False,
+                err_msg=name,
+            )

@@ -1,76 +1,82 @@
-# Multi-task training
+# Train and select multiple tasks
 
-## Theory
+Use separate tasks when datasets have different targets for the same geometry, for example energies computed with different density functionals. A shared descriptor learns from all tasks. Each task can have its own fitting network and energy reference.
 
-The multi-task training process can simultaneously handle different datasets with properties that cannot be fitted in one network (e.g. properties from DFT calculations under different exchange-correlation functionals or different basis sets).
-These datasets are denoted by $\boldsymbol x^{(1)}, \dots, \boldsymbol x^{(n_t)}$.
-For each dataset, a training task is defined as
+## Train two water tasks
 
-```math
-    \min_{\boldsymbol \theta}   L^{(t)} (\boldsymbol x^{(t)}; \boldsymbol  \theta^{(t)}, \tau), \quad t=1, \dots, n_t.
+Work from the root of a fresh copy of `examples/` in the source repository. The DPA4C Nano example assigns `datasets/water/train/0` to `water_1` and `datasets/water/train/2` to `water_2`.
+
+```bash
+dp train training/multitask/input.json -o multitask.out.json
+dp show multitask/model.ckpt-4.pt model-branch --json
+dp test -m multitask/model.ckpt-4.pt --task water_2 --train-data training/multitask/input.json -n 1
 ```
 
-Tasks can share a descriptor with trainable parameters $\boldsymbol{\theta}_ {d}$, while each has its own fitting network with trainable parameters $\boldsymbol{\theta}_ f^{(t)}$, thus
-$\boldsymbol{\theta}^{(t)} = \{ \boldsymbol{\theta}_ {d} , \boldsymbol{\theta}_ {f}^{(t)} \}$.
-At each step the optimizer updates the parameters of the selected task, including shared parameters. DPA-2 uses this approach.[^1]
+The four-step run saves the resolved input in `multitask.out.json` and writes `multitask/model.ckpt-2.pt` and `multitask/model.ckpt-4.pt`. Look for `water_1` and `water_2` in the inspection report. The test selects the second head and reads one frame from its training system. To test that head on the first task's system, add `--data-task water_1`. With a single-head archive, use `--data-task` alone to choose data from a multi-task input.
 
-## Configure the tasks
+The learning curve `multitask.out` adds a task name to each metric, for example `rmse_f_trn_water_2`. By default a task without an update at the displayed step has `nan` in its training columns. Set `training.disp_avg` to `true` to average the available step metrics over each display interval. An unsampled task still has no training metric for that interval.
 
-Give each task a name. Use the same names in {ref}`model.model_dict <model/model_dict>`, {ref}`loss_dict <loss_dict>` and {ref}`training.data_dict <training/data_dict>`. Each task has its own model definition, loss and data settings. The fields within each branch follow the corresponding single-task definitions.
+## Define the tasks
 
-### Share model components
+Use the same keys in three dictionaries.
 
-Define common entries in {ref}`model.shared_dict <model/shared_dict>`. Refer to them by name in each branch. For example, `"descriptor": "my_descriptor"` shares the full descriptor. Type maps, `spin` and `preset_out_bias` can also be defined once and reused by name.
+| Entry                                                                | What each task supplies                                          |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| {dargs:argument}`model.model_dict <multi-task/model/model_dict>`     | The model components or references to shared components          |
+| {dargs:argument}`loss_dict <multi-task/loss_dict>`                   | The loss and label weights                                       |
+| {dargs:argument}`training.data_dict <multi-task/training/data_dict>` | Training data, optional validation data and any statistics cache |
 
-- A shared descriptor defaults to level 0, which shares all parameters. With DPA-1, DPA-2 or DPA3, `"descriptor": "my_descriptor:1"` shares only the type embedding. DPA4 and DPA4C support level 0.
-- A shared fitting network uses level 0. Output biases and case embeddings remain task-specific. To distinguish tasks with a one-hot embedding in a fresh model, set {ref}`dim_case_embd <model[standard]/fitting_net[ener]/dim_case_embd>` to the number of tasks in each fitting network.
+The {download}`example input <../../examples/training/multitask/input.json>` defines `elements`, the descriptor `environment` and the fitting network `energy` in {dargs:argument}`model.shared_dict <multi-task/model/shared_dict>`. Both tasks refer to all three entries. The `dpa4c-nano-v20261111` preset supplies their common architecture.
 
-The two water examples share [only the descriptor](../../examples/water_multi_task/pytorch_example/input_torch.json) or [both descriptor and fitting network](../../examples/water_multi_task/pytorch_example/input_torch_sharefit.json).
+:::{dropdown} Two-task water input
 
-### Sample tasks
+```{literalinclude} ../../examples/training/multitask/input.json
+:language: json
+```
+:::
 
-- Set {ref}`training/model_prob_policy <training/model_prob_policy>` to `epoch_length` with a fixed step budget to give each task the same expected number of nominal epochs. The trainer uses per-rank epoch batch counts, including filtering, batching and group probabilities, and applies rank zero's counts to every rank. Changing a system or group probability can therefore change task weights even at fixed frame counts. Set explicit `model_prob` to hold them fixed. This selects the task; sampling groups and systems within that task follows the data configuration. Omit the option to keep native-size weighting. Explicit `model_prob` or `num_epoch_dict` retains precedence.
+Every task must use the same ordered `type_map`. A named `type_map`, `spin` or `preset_out_bias` reuses settings. A shared `descriptor`, `fitting_net` or supported `long_range` component ties trainable weights. Copying identical network settings into separate tasks creates separate parameters.
 
-- (Optional) {ref}`training/model_prob <training/model_prob>`: The sampling weight settings corresponding to each `model_key`, i.e., the probability weight in the training step.
-  You can specify any positive real number weight for each task. The higher the weight, the higher the probability of being sampled in each training.
-  This setting is optional and is only used when `num_epoch_dict` is not set. The default weights use each task's native data size: the number of NPY/HDF5 systems, or the number of retained LMDB frames. Grouped inputs add these native sizes, without applying within-task group probabilities. Default task weights do not depend on batch size or nominal epoch length.
+For independent fitting networks, replace the `"energy"` reference in each branch with a `fitting_net` object, for example `{"seed": 2}` in the first branch and `{"seed": 3}` in the second. Remove the unused `energy` entry from `shared_dict`.
 
-- (Optional) {ref}`training/num_epoch_dict <training/num_epoch_dict>`: The number of training epochs for each model branch, specified as a dictionary mapping `model_key` to epoch values (can be fractional).
-  This allows different tasks to train for different numbers of epochs, which is particularly useful for multi-task fine-tuning scenarios
-  where a data-rich pretrained model is jointly trained with a data-scarce downstream task.
-  When set, `model_prob` is derived from the epoch targets and per-task totals:
-  `model_prob[i] = num_epoch_dict[i] * per_task_total[i] / sum_j(num_epoch_dict[j] * per_task_total[j])`.
-  The total training steps are computed as `ceil(sum_i(num_epoch_dict[i] * per_task_total[i]))`.
-  This parameter is mutually exclusive with `training/model_prob` and `training/numb_steps`.
+For a shared descriptor with parameters $\theta_d$ and task-specific fitting weights $\theta_t$, a step for task $t$ evaluates its loss $L_t(x_t;\theta_d,\theta_t)$ on batch $x_t$. The gradients update the shared descriptor and that task's fitting network. This description of DPA-2 training is adapted from Zhang et al. {cite:p}`Zhang_npjComputMater_2024_v10_p293` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
-- (Optional) {ref}`training/task_sampling <training/task_sampling>` controls task selection across distributed ranks.
-  This option requires at least two tasks; omit it for single-task training.
-  The default, `"synchronized"`, selects the same task on every rank at each step.
-  With `"independent"`, each rank samples its own task using the same task probabilities; one distributed update can therefore combine gradients from different tasks.
-  Task probabilities and within-task data sampling are unchanged. These modes have the same expected task proportions but need not produce equivalent optimizer updates.
-  Independent task random streams are derived from `training/seed` and the rank, and each rank's stream is saved in checkpoints for restart.
-  Changing the mode when restarting requires `training/reset_data_progress: true`, which resets data progress as well as task selection.
+### Share only part of the model
 
-The water example trains two tasks with a shared descriptor.
+A descriptor reference such as `"environment"` shares the full descriptor (level 0). DPA-1, DPA-2, DPA-3 and [SE-T with type embeddings](../model/train-se-e3-tebd.md) also accept `"environment:1"` to share only the type embedding. Use level 0 with DPA4 and DPA4C.
 
-```{literalinclude} ../../examples/water_multi_task/pytorch_example/input_torch.json
----
-language: json
-linenos:
----
+To share a fitting network, refer to one `shared_dict` entry from both tasks. Output biases and case embeddings remain task-specific. In a fresh model, set `dim_case_embd` to the number of tasks to assign distinct one-hot task codes. The example uses two codes and provides `Water2` as an alias for `water_2`. Omitting the task during testing selects `water_1` through its `Default` alias.
+
+For [latent-charge interactions](../model/long-range.md), reference a complete `long_range` entry in `shared_dict`. This shares the charge network and kernel parameters. Each task retains its own case code and reciprocal grid limits.
+
+## Allocate the training steps
+
+With a fixed `training.numb_steps`, choose how to sample a task before selecting a [batch within that task](training-advanced.md#choose-batches).
+
+- For fixed proportions, set {dargs:argument}`training.model_prob <multi-task/training/model_prob>` to a weight for every task. Weights must be nonnegative with a positive sum. The example gives both tasks equal probability. A short run can still select them an unequal number of times.
+- For the same expected number of passes, omit `model_prob` and set `model_prob_policy` to `"epoch_length"`. The per-process batch counts, filtering and within-task sampling probabilities determine the nominal epoch lengths.
+- With neither setting, task weights count NPY or HDF5 systems and retained LMDB frames. Group sizes add without weighting by group probability.
+
+To set a different target number of epochs for each task, use {dargs:argument}`training.num_epoch_dict <multi-task/training/num_epoch_dict>` in place of `numb_steps` and `model_prob`. For task $t$ let $e_t$ be its positive epoch target and $b_t$ its nominal batches per epoch. The total run length is $\lceil\sum_t e_t b_t\rceil$ steps and the sampling probability is $e_t b_t/\sum_j e_j b_j$.
+
+For synchronized or independent task selection across processes, see [distributed training](parallel-training.md).
+
+## Resume the run or take one head
+
+To repeat steps 3 and 4 of the example, run the following command in the same directory. It replaces the step 4 checkpoint.
+
+```bash
+dp train training/multitask/input.json -o multitask.out.json --restart multitask/model.ckpt-2.pt
 ```
 
-To reuse the trained checkpoint, see [fine-tuning from a multi-task model](./finetuning.md#fine-tuning-from-a-multi-task-pre-trained-model).
+Use the original input to preserve all sharing and sampling choices. Restart restores the entire run. For a single output, select the task by name or alias when [fine-tuning](finetuning.md#fine-tuning-from-a-multi-task-pre-trained-model) or [freezing](../freeze/freeze.md). A frozen single-head model already identifies the selected weights.
 
-## Multi-task specific parameters
+## Multi-task input reference
 
-> [!NOTE]
-> Details of some parameters that are the same as [the regular parameters](./train-input.rst) are not shown below.
+See the [single-task fields](train-input.rst) for settings shared with an ordinary run.
 
 ```{eval-rst}
 .. dargs::
    :module: deepmd.utils.argcheck
    :func: gen_args_multi_task
 ```
-
-[^1]: Duo Zhang, Xinzijian Liu, Xiangyu Zhang, Chengqian Zhang, Chun Cai, Hangrui Bi, Yiming Du, Xuejian Qin, Anyang Peng, Jiameng Huang, Bowen Li, Yifan Shan, Jinzhe Zeng, Yuzhi Zhang, Siyuan Liu, Yifan Li, Junhan Chang, Xinyan Wang, Shuo Zhou, Jianchuan Liu, Xiaoshan Luo, Zhenyu Wang, Wanrun Jiang, Jing Wu, Yudi Yang, Jiyuan Yang, Manyi Yang, Fu-Qiang Gong, Linshuang Zhang, Mengchao Shi, Fu-Zhi Dai, Darrin M. York, Shi Liu, Tong Zhu, Zhicheng Zhong, Jian Lv, Jun Cheng, Weile Jia, Mohan Chen, Guolin Ke, Weinan E, Linfeng Zhang, Han Wang, DPA-2: a large atomic model as a multi-task learner. npj Comput Mater 10, 293 (2024). [DOI: 10.1038/s41524-024-01493-2](https://doi.org/10.1038/s41524-024-01493-2) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).

@@ -1,88 +1,68 @@
-# Fit other properties
+# Fit invariant frame properties
 
-Use `property` to fit one or more invariant quantities per frame, such as the band gap or bulk modulus. The [DPA-1](../../examples/property/train/input_torch.json) and [DPA4](../../examples/property/train/input_dpa4.json) examples predict the HOMO energy, LUMO energy and band gap.
+Use `property` for one or more scalar quantities per configuration. Each
+component must be unchanged by rotating the system. A list of orbital energies
+fits this definition. Use a [tensor model](train-fitting-tensor.md)
+for the three Cartesian components of a dipole.
 
-## Fitting network
+## Choose the reduction and labels
 
-Set `fitting_net.type` and `loss.type` to `"property"`. For a standard model,
-choose the descriptor with `descriptor.type`. With a [DPA4 or DPA4.5](dpa4.md#presets)
-or [DPA4C](dpa4c.md#presets) preset, specify `fitting_net` alongside `model.preset`.
-Selecting `property` replaces the preset's energy fitting settings.
+Set `model.fitting_net.type` and `loss.type` to `property`. Choose one
+reduction for all `task_dim` components. For atomic contributions $p_i$ and
+$N$ included atoms, the frame prediction is
 
-```json
-{
-  "fitting_net": {
-    "type": "property",
-    "intensive": true,
-    "property_name": "band_prop",
-    "task_dim": 3,
-    "neuron": [
-      240,
-      240,
-      240
-    ],
-    "resnet_dt": true,
-    "seed": 1
-  }
-}
-```
+| `model.fitting_net.intensive` | Prediction     | Example                   |
+| ----------------------------- | -------------- | ------------------------- |
+| `true`                        | $\sum_i p_i/N$ | Band gap                  |
+| `false` (default)             | $\sum_i p_i$   | Total number of electrons |
 
-With `intensive: true`, the model averages the atomic contributions. With `false`, it sums them. Store the labels in `set.*/{property_name}.npy` with shape `(nframes, task_dim)`. For this example, `band_prop.npy` has three values per frame.
+Provide the **frame value** in both cases. Set `property_name` to the file
+stem and store `set.*/{property_name}.npy` with shape `(nframes, task_dim)`.
+Keep the same units and column order across all systems. A single scalar
+still needs one value per frame.
 
-## Loss
+The DPA4.5 Nano example in `examples/properties/bands` uses the QM9 data
+with `property_name` set to `band_prop`, `task_dim` set to 3 and `intensive`
+set to `true`. Each row contains the highest occupied orbital energy, the
+lowest unoccupied orbital energy and the gap, in that order. The gap is
+the second energy minus the first, up to rounding. The model fits these
+three labels independently, so check this relation on predictions too.
 
-Set `loss_func` to choose the objective and `metric` to choose the values reported in `lcurve.out`. Both accept `mae`, `smooth_mae`, `mse` and `rmse`.
+When using a [DPA4 or DPA4.5](dpa4.md#presets) or [DPA4C](dpa4c.md#presets)
+preset, put `fitting_net` alongside `preset` in `model`. The property head
+replaces the preset's energy fitting settings.
 
-```json
-{
-  "loss": {
-    "type": "property",
-    "metric": [
-      "mae"
-    ],
-    "loss_func": "smooth_mae"
-  }
-}
-```
+## Interpret the objective
 
-## Prepare labels
+The model scales and shifts the atomic outputs using statistics estimated
+from the training data. By default `distinguish_types` is `true`, with
+separate output statistics for each type. Set it to `false` to share them.
 
-This [dpdata](../data/dpdata.md) example adds three labels to a single structure from a `POSCAR` file. Replace the example row with the values for your configuration.
+Use `loss.loss_func` to choose the objective and `loss.metric` to select
+diagnostics in `bands.out`. For extensive quantities the training loss
+and diagnostics first divide each prediction and label by the frame's atom
+count. Intensive properties already describe one frame and require no
+additional atom-count normalization.
 
-```py
-import dpdata
-import numpy as np
-from dpdata.data_type import Axis, DataType
+The `mae` and `mse` objectives sum absolute and squared residuals,
+respectively. `rmse` takes the square root of the mean squared residual.
+The default `smooth_mae` sums a smooth absolute error. For a positive
+`beta` the penalty is $e^2/(2\beta)$ for $|e|<\beta$ and
+$|e|-\beta/2$ otherwise. A zero `beta` gives the absolute error.
+The `mape` option averages $|(y-\hat y)/(y+10^{-3})|$ for labels $y$
+and predictions $\hat y$. The offset is in label units, so check the scale
+of small or negative targets before using this option.
 
-dpdata.System.register_data_type(
-    DataType("band_prop", np.ndarray, shape=(Axis.NFRAMES, 3), required=False)
-)
-frame = dpdata.System("POSCAR", fmt="vasp/poscar")
-frame.data["band_prop"] = np.array([[-0.236, 0.056, 0.292]], dtype=np.float32)
-dpdata.MultiSystems(frame).to_deepmd_npy_mixed("property_data")
-```
+## Check a prediction
 
-## Train and test the model
-
-From the source directory, run the DPA-1 example.
+Run from a fresh copy of `examples/` in the source tree.
 
 ```bash
-cd examples/property/train
-dp train input_torch.json
-dp test -m model.ckpt.pt -s ../data/data_2 -d results -n 1
+dp train properties/bands/input.json -o bands.out.json
+dp test -m bands/model.ckpt-2.pt -s datasets/qm9/bands/validation -n 1 -d bands/check
 ```
 
-For the first frame, `results.property.out.0` contains one row per component, with the reference and prediction in separate columns.
-
-## Data normalization
-
-The property model scales each output by its standard deviation and adds its mean.
-
-```math
-p_{bias} (MLP(D_i))= MLP(D_i) * std+ mean
-```
-
-1. `std`: The standard deviation of the property label
-1. `mean`: The average value of the property label
-
-By default, `fitting_net.distinguish_types` is `true`: each element has its own output bias and scale. Set it to `false` to share output statistics across element types.
+`bands/check.property.out.0` contains one row per component, with the label
+followed by the prediction. The three rows follow the column order of
+`band_prop.npy`. The test compares the frame values in the original label
+units, including for extensive properties.

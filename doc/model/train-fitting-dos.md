@@ -1,61 +1,53 @@
-# Fit the electronic density of states (DOS)
+# Fit the electronic density of states
 
-DeepDOS predicts the electronic density of states on a fixed energy grid. See the [DeepDOS paper](https://doi.org/10.1103/PhysRevB.105.174109) and the [silicon example](../../examples/dos/train/input.json).
+Use DeepDOS {cite:p}`Zeng_PhysRevB_2022_v105_p174109` to predict a spectrum
+on a fixed energy grid. The fitting network gives one spectrum $g_i$ per
+atom. The system spectrum at bin $k$ is $g_k=\sum_i g_{ik}$.
 
-## Fitting network and data
+## Prepare spectra
 
-Set `model.fitting_net.type` to `"dos"` and `numb_dos` to the number of energy bins (for example, `NEDOS` in VASP). Use the same grid for all frames and align the energy reference, for example by shifting each spectrum by its Fermi level.
+Choose a common energy origin, spacing and bin order before preparing the
+[systems](../data/system.md). For example, subtract each frame's Fermi energy
+and interpolate the spectra onto the same grid. Keep the grid for plotting.
+The model predicts the values at its bins and does not infer their energies.
 
-```json
-{
-  "fitting_net": {
-    "type": "dos",
-    "numb_dos": 250,
-    "neuron": [
-      120,
-      120,
-      120
-    ],
-    "resnet_dt": true,
-    "seed": 1
-  }
-}
-```
+Set `model.fitting_net.type` and `loss.type` to `dos`. Set `numb_dos` in the
+fitting network to the number of bins $B$. Use consistent units, conventionally
+states per eV. For $N$ atoms, each frame in a `set.*` directory has these
+possible labels.
 
-In each `set.*` directory, store the total DOS in `dos.npy` with `numb_dos` values per frame and the site-projected DOS in `atom_dos.npy` with `numb_dos` values per atom in frame order.
+| Label file     | Values per frame                                              | Direct loss | Cumulative loss |
+| -------------- | ------------------------------------------------------------- | ----------- | --------------- |
+| `dos.npy`      | $B$ total values                                              | `dos`       | `cdf`           |
+| `atom_dos.npy` | $N \times B$ values in coordinate order, bins varying fastest | `ados`      | `acdf`          |
 
-## Loss
+Each column of loss names gives suffixes for `start_pref_*` and
+`limit_pref_*`. Set both weights to zero to omit a term. Keep at least one
+term active and provide the corresponding labels. For example, the silicon
+input fits both the total and site-projected DOS directly.
 
-Use `dos` and `ados` for the global and atomic spectra. The `cdf` and `acdf` terms compare their cumulative distributions, defined for a density of states $g$ by
+The direct terms compare the spectra bin by bin. The cumulative terms
+compare the running sums $C_k=\sum_{q=0}^k g_q$ along each spectrum.
+For a uniform spacing $\Delta E$, a rectangular approximation to the
+integrated DOS is $\Delta E\,C_k$. The loss uses $C_k$ itself, so changing
+the grid spacing also changes the relative scale of the two objectives.
 
-$$D(\epsilon) = \int_{e_{min}}^{\epsilon} g(\epsilon')d\epsilon'$$
+Each term averages squared errors over the observed components. Atomic terms
+omit padded sites. In `dos.out` the global RMSE uses residuals divided
+by each frame's atom count, while the global objective uses total spectra.
 
-The `start_pref_*` and `limit_pref_*` options specify the initial and limiting weights of each term. Set both to zero to omit a term. This example fits only the site-projected DOS.
+## Check a silicon spectrum
 
-```json
-{
-  "loss": {
-    "type": "dos",
-    "start_pref_dos": 0.0,
-    "limit_pref_dos": 0.0,
-    "start_pref_cdf": 0.0,
-    "limit_pref_cdf": 0.0,
-    "start_pref_ados": 1.0,
-    "limit_pref_ados": 1.0,
-    "start_pref_acdf": 0.0,
-    "limit_pref_acdf": 0.0
-  }
-}
-```
-
-## Train and test the model
-
-Run the silicon example from the source directory.
+Run from a fresh copy of the source `examples/` directory. This DPA4C Nano
+example checks one training frame. Use a separate system to measure
+generalization.
 
 ```bash
-cd examples/dos/train
-dp train input.json
-dp test -m model.ckpt.pt -s ../data/heat-221 -d results -a -n 1
+dp train properties/dos/input.json -o dos.out.json
+dp test -m dos/model.ckpt-2.pt -s datasets/silicon -n 1 -a -d dos/check
 ```
 
-`dp test` requires the total DOS. The `-a` option additionally compares the atomic DOS and requires both labels. For the first frame, `results.dos.out.0` has `numb_dos` rows and `results.ados.out.0` has `natoms * numb_dos` rows. The columns contain the reference and predicted values, respectively.
+`dp test` requires `dos.npy`. Adding `-a` also requires `atom_dos.npy`.
+The first frame has 32 atoms and 250 bins. Expect 250 data rows in
+`dos/check.dos.out.0` and 8,000 in `dos/check.ados.out.0`. Each row pairs the
+reference value with its prediction.

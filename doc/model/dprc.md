@@ -1,135 +1,156 @@
-# Deep Potential - Range Correction (DPRc)
+# Fit a QM/MM range correction
 
-Deep Potential - Range Correction (DPRc) is designed to combine with QM/MM method, and corrects energies from a low-level QM/MM method to a high-level QM/MM method:
+Deep Potential Range Correction (DPRc) learns a local change to an existing quantum mechanics/molecular mechanics (QM/MM) potential {cite:p}`Zeng_JChemTheoryComput_2021_v17_p6993`.
+Use it when the high- and low-level methods share the MM force field and the change in the QM region and its short-range environment is the quantity of interest.
+Retain the baseline calculation, including long-range electrostatics, during simulation.
 
-```math
-E=E_\text{QM}(\mathbf R; \mathbf P)  + E_\text{QM/MM}(\mathbf R; \mathbf P) + E_\text{MM}(\mathbf R) + E_\text{DPRc}(\mathbf R)
-```
+## Prepare paired labels
 
-## Theory
-
-Deep Potential - Range Correction (DPRc) was initially designed to correct the potential energy from a fast, linear-scaling low-level semiempirical QM/MM theory to a high-level ''ab initio'' QM/MM theory in a range-correction way to quantitatively correct short and mid-range non-bonded interactions leveraging the non-bonded lists routinely used in molecular dynamics simulations using molecular mechanical force fields such as AMBER.
-In this way, long-ranged electrostatic interactions can be modeled efficiently using the particle mesh Ewald method or its extensions for multipolar and QM/MM potentials.
-In a DPRc model, the switch function is modified to disable MM-MM interaction:
+Evaluate the same structures at both levels with the same QM region, atom order, periodic cell and MM parameters.
+Store the differences as the [training labels](../data/system.md),
 
 ```math
-  s_\text{DPRc}(r_{ij}) =
-  \begin{cases}
-  0, &\text{if $i \in \text{MM} \land j \in \text{MM}$}, \\
-  s(r_{ij}), &\text{otherwise},
-  \end{cases}
+\Delta E=E_{\rm high}-E_{\rm low},\qquad
+\Delta \mathbf F_i=\mathbf F_{i,\rm high}-\mathbf F_{i,\rm low}.
 ```
 
-where $s_\text{DPRc}(r_{ij})$ is the new switch function and $s(r_{ij})$ is the old one.
-This ensures the forces between MM atoms are zero, i.e.
+Use eV for energy and eV/Å for forces. If training on virials, subtract them in the same order and convention.
+A shared MM energy cancels. A change to the MM force field would leave a contribution that the local exclusions below cannot generally represent.
 
-```math
-{\boldsymbol F}_{ij} = - \frac{\partial E}{\partial \boldsymbol r_{ij}} = 0, \quad i \in \text{MM} \land j \in \text{MM}.
-```
+## Separate the two regions
 
-The fitting network is revised to remove energy bias from MM atoms:
+Give a species distinct names in the two regions. In this water example, `O` and `H` belong to the QM region and `OW` and `HW` to the MM region.
+The first [hybrid](train-hybrid.md) component keeps QM–QM neighbors.
+The second keeps only QM–MM neighbors, in either direction.
+Each `exclude_types` entry is an unordered pair of indices in `type_map`.
 
-```math
-  E_i=
-  \begin{cases}
-  \mathcal{F}_0(\mathcal{D}^i),  &\text{if $i \in \text{QM}$}, \\
-  \mathcal{F}_0(\mathcal{D}^i) - \mathcal{F}_0(\mathbf{0}), &\text{if $i \in \text{MM}$},
-  \end{cases}
-```
-
-where $\mathbf{0}$ is a zero matrix.
-It is worth mentioning that usage of DPRc is not limited to its initial design for QM/MM correction and can be expanded to any similar interaction.[^1]
-
-See the [JCTC paper](https://doi.org/10.1021/acs.jctc.1c00201) for details.
-
-## Training data
-
-Instead the normal _ab initio_ data, one needs to provide the correction from a low-level QM/MM method to a high-level QM/MM method:
-
-```math
-E = E_\text{high-level QM/MM} - E_\text{low-level QM/MM}
-```
-
-Two levels of data use the same MM method, so $E_\text{MM}$ is eliminated.
-
-## Training the DPRc model
-
-In a DPRc model, QM atoms and MM atoms have different atom types. Assuming we have 4 QM atom types (C, H, O, P) and 2 MM atom types (HW, OW):
+Replace the complete `model` section of an [energy training input](train-energy.md) with the one below and point `training.training_data.systems` to your paired data.
+Choose [capacities](sel.md) for the sizes and densities in your own system.
+The counts here allow one QM water molecule and a surrounding MM solvent.
 
 ```json
-"type_map": ["C", "H", "HW", "O", "OW", "P"]
-```
-
-As described in the paper, the DPRc model only corrects $E_\text{QM}$ and $E_\text{QM/MM}$ within the cutoff, so we use a hybrid descriptor to describe them separately:
-
-```json
-"descriptor" :{
-    "type":             "hybrid",
-    "list" : [
+{
+  "model": {
+    "type_map": [
+      "O",
+      "H",
+      "OW",
+      "HW"
+    ],
+    "descriptor": {
+      "type": "hybrid",
+      "list": [
         {
-            "type":     "se_e2_a",
-            "sel":              [6, 11, 0, 6, 0, 1],
-            "rcut_smth":        1.00,
-            "rcut":             9.00,
-            "neuron":           [12, 25, 50],
-            "exclude_types":    [[2, 2], [2, 4], [4, 4], [0, 2], [0, 4], [1, 2], [1, 4], [3, 2], [3, 4], [5, 2], [5, 4]],
-            "axis_neuron":      12,
-            "type_one_side":    true,
-            "_comment": " QM/QM interaction"
+          "type": "se_e2_a",
+          "rcut": 4.0,
+          "sel": [
+            1,
+            2,
+            0,
+            0
+          ],
+          "exclude_types": [
+            [
+              0,
+              2
+            ],
+            [
+              0,
+              3
+            ],
+            [
+              1,
+              2
+            ],
+            [
+              1,
+              3
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              3
+            ],
+            [
+              3,
+              3
+            ]
+          ],
+          "set_davg_zero": true
         },
         {
-            "type":     "se_e2_a",
-            "sel":              [6, 11, 100, 6, 50, 1],
-            "rcut_smth":        0.50,
-            "rcut":             6.00,
-            "neuron":           [12, 25, 50],
-            "exclude_types":    [[0, 0], [0, 1], [0, 3], [0, 5], [1, 1], [1, 3], [1, 5], [3, 3], [3, 5], [5, 5], [2, 2], [2, 4], [4, 4]],
-            "axis_neuron":      12,
-            "set_davg_zero":    true,
-            "type_one_side":    true,
-            "_comment": " QM/MM interaction"
+          "type": "se_e2_a",
+          "rcut": 3.0,
+          "sel": [
+            1,
+            2,
+            8,
+            16
+          ],
+          "exclude_types": [
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              1
+            ],
+            [
+              1,
+              1
+            ],
+            [
+              2,
+              2
+            ],
+            [
+              2,
+              3
+            ],
+            [
+              3,
+              3
+            ]
+          ],
+          "set_davg_zero": true
         }
-    ]
+      ]
+    },
+    "fitting_net": {
+      "type": "ener",
+      "atom_ener": [
+        null,
+        null,
+        0.0,
+        0.0
+      ]
+    },
+    "preset_out_bias": {
+      "energy": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  }
 }
 ```
 
-{ref}`exclude_types <model[standard]/descriptor[se_e2_a]/exclude_types>` can be generated by the following Python script:
+The zero means ensure that an MM atom with no QM neighbors has a zero descriptor.
+For each MM type $t$, `atom_ener` selects the difference $\mathcal F_t(D_i)-\mathcal F_t(0)$.
+The output bias is a separate constant. This example fixes it to zero for all four types so that an isolated MM atom contributes zero correction.
+The QM networks can learn a constant shift.
+Neither descriptor includes a direct MM–MM pair. MM atoms can still feel a correction through their QM neighbors.
 
-```py
-from itertools import combinations_with_replacement, product
+## Check the corrected potential
 
-qm = (0, 1, 3, 5)
-mm = (2, 4)
-print(
-    "QM/QM:",
-    list(map(list, list(combinations_with_replacement(mm, 2)) + list(product(qm, mm)))),
-)
-print(
-    "QM/MM:",
-    list(
-        map(
-            list,
-            list(combinations_with_replacement(qm, 2))
-            + list(combinations_with_replacement(mm, 2)),
-        )
-    ),
-)
-```
+On held-out structures, compare $E_{\rm low}+\Delta E_{\rm model}$ with $E_{\rm high}$ and add the predicted force correction to the low-level force on each atom.
+Move an MM molecule outside the correction cutoff. Its contribution and its force from the correction should vanish.
+Check this limit again after any [bias change](change-bias.md).
 
-Also, DPRc assumes MM atom energies ({ref}`atom_ener <model[standard]/fitting_net[ener]/atom_ener>`) are zero:
-
-```json
-"fitting_net": {
-   "neuron": [240, 240, 240],
-   "resnet_dt": true,
-   "atom_ener": [null, null, 0.0, null, 0.0, null]
-}
-```
-
-Note that {ref}`atom_ener <model[standard]/fitting_net[ener]/atom_ener>` only works when {ref}`descriptor/set_davg_zero <model[standard]/descriptor[se_e2_a]/set_davg_zero>` of the QM/MM part is `true`.
-
-## Run MD simulations
-
-The DPRc model has the best practices with the [AMBER](../third-party/out-of-deepmd-kit.md#amber-interface-to-deepmd-kit) QM/MM module. An example is given by [GitLab RutgersLBSR/AmberDPRc](https://gitlab.com/RutgersLBSR/AmberDPRc/). In theory, DPRc is able to be used with any QM/MM package, as long as the DeePMD-kit package accepts QM atoms and MM atoms within the cutoff range and returns energies and forces.
-
-[^1]: This section is built upon Jinzhe Zeng, Duo Zhang, Denghui Lu, Pinghui Mo, Zeyu Li, Yixiao Chen, Marián Rynik, Li'ang Huang, Ziyao Li, Shaochen Shi, Yingze Wang, Haotian Ye, Ping Tuo, Jiabin Yang, Ye Ding, Yifan Li, Davide Tisi, Qiyu Zeng, Han Bao, Yu Xia, Jiameng Huang, Koki Muraoka, Yibo Wang, Junhan Chang, Fengbo Yuan, Sigbjørn Løland Bore, Chun Cai, Yinnian Lin, Bo Wang, Jiayan Xu, Jia-Xin Zhu, Chenxing Luo, Yuzhi Zhang, Rhys E. A. Goodall, Wenshuo Liang, Anurag Kumar Singh, Sikai Yao, Jingchao Zhang, Renata Wentzcovitch, Jiequn Han, Jie Liu, Weile Jia, Darrin M. York, Weinan E, Roberto Car, Linfeng Zhang, Han Wang, [J. Chem. Phys. 159, 054801 (2023)](https://doi.org/10.1063/5.0155600) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).
+The derivation adapts Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "@_header@"
+
+namespace deepmd_dpa4c {
+@_instances@}  // namespace deepmd_dpa4c

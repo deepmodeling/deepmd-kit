@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// A corrupt nested communication program leaves the independent single-rank
+// program available. Every distributed evaluation must reject the missing
+// feature exchange, including ranks with no neighbor swaps.
+#include <gtest/gtest.h>
+
+#include <vector>
+
+#include "DeepPot.h"
+#include "DeepSpin.h"
+#include "common.h"
+#include "neighbor_list.h"
+#include "test_utils.h"
+
+namespace {
+constexpr const char* kPotCorrupt =
+    DP_TEST_MODELS "/deeppot_dpa3_mpi_corrupt_with_comm.pt2";
+constexpr const char* kSpinCorrupt =
+    DP_TEST_MODELS "/deeppot_dpa3_spin_mpi_corrupt_with_comm.pt2";
+}  // namespace
+
+// The local-mapping model cannot exchange features across domains. A rank
+// with no ghosts must make the same dispatch decision as its neighbors.
+TEST(TestPotentialModelCommunication, local_mapping_without_ghosts) {
+  deepmd::DeepPot model(DP_TEST_MODELS "/deeppot_dpa3.pt2");
+  std::vector<double> coord{1, 1, 1, 2, 2, 2, 3, 2, 3};
+  std::vector<int> types{0, 1, 1};
+  std::vector<std::vector<int>> rows{{1, 2}, {0, 2}, {0, 1}};
+  int centers[3], counts[3];
+  int* pointers[3];
+  deepmd::InputNlist list(3, centers, counts, pointers);
+  convert_nlist(list, rows);
+  double energy;
+  std::vector<double> force, virial;
+  model.compute(energy, force, virial, coord, types, {}, 0, list, 0);
+  const double reference = energy;
+  list.nprocs = 2;
+  EXPECT_THROW(
+      model.compute(energy, force, virial, coord, types, {}, 0, list, 0),
+      deepmd::deepmd_exception);
+
+  // Even a rank with no ghosts must supply the exchange communicator.
+  deepmd::DeepPot distributed(DP_TEST_MODELS "/deeppot_dpa3_mpi.pt2");
+  ASSERT_EQ(list.world, nullptr);
+  EXPECT_THROW(
+      distributed.compute(energy, force, virial, coord, types, {}, 0, list, 0),
+      deepmd::deepmd_exception);
+
+  // A discarded ghost needs no owner on a single rank.
+  list.nprocs = 1;
+  coord.insert(coord.end(), {1.2, 1, 1});
+  types.push_back(-1);
+  model.compute(energy, force, virial, coord, types, {}, 1, list, 0);
+  EXPECT_NEAR(energy, reference, 1e-10);
+
+  // A retained image must address an owned feature row on this rank.
+  types.back() = 0;
+  int owners[] = {0, 1, 2, 3};
+  list.mapping = owners;
+  EXPECT_THROW(
+      model.compute(energy, force, virial, coord, types, {}, 1, list, 0),
+      deepmd::deepmd_exception);
+}
+
+// ============================================================================
+// DeepPot (non-spin) — corrupted with-comm artifact
+// ============================================================================
+
+class TestPotentialModelWithCommLoadFailure : public ::testing::Test {
+ protected:
+  // Coordinates / atype / box copied from gen_dpa3.py so the regular
+  // forward_lower artifact has well-formed inputs to evaluate.
+  std::vector<double> coord = {12.83, 2.56, 2.18, 12.09, 2.87, 2.74,
+                               00.25, 3.32, 1.68, 3.36,  3.00, 1.81,
+                               3.51,  2.51, 2.60, 4.27,  3.22, 1.56};
+  std::vector<int> atype = {0, 1, 1, 0, 1, 1};
+  std::vector<double> box = {13., 0., 0., 0., 13., 0., 0., 0., 13.};
+
+  deepmd::DeepPot dp;
+
+  void SetUp() override {
+    // Init must succeed: the with-comm loader fails internally and the
+    // catch block keeps the regular single-rank artifact usable.
+    ASSERT_NO_THROW(dp.init(kPotCorrupt));
+  }
+};
+
+TEST_F(TestPotentialModelWithCommLoadFailure, single_rank_compute_succeeds) {
+  // nswap == 0 (default InputNlist) routes through the regular
+  // forward_lower artifact; the broken with-comm artifact is not
+  // consulted, so compute must succeed.
+  float rc = dp.cutoff();
+  int nloc = coord.size() / 3;
+  std::vector<double> coord_cpy;
+  std::vector<int> atype_cpy, mapping;
+  std::vector<std::vector<int>> nlist_data;
+  _build_nlist<double>(nlist_data, coord_cpy, atype_cpy, mapping, coord, atype,
+                       box, rc);
+  int nall = coord_cpy.size() / 3;
+  std::vector<int> ilist(nloc), numneigh(nloc);
+  std::vector<int*> firstneigh(nloc);
+  deepmd::InputNlist inlist(nloc, ilist.data(), numneigh.data(),
+                            firstneigh.data());
+  convert_nlist(inlist, nlist_data);
+  inlist.mapping = mapping.data();
+  ASSERT_EQ(inlist.nswap, 0);  // pre-condition: single-rank dispatch
+
+  double ener;
+  std::vector<double> force_, virial;
+  EXPECT_NO_THROW(dp.compute(ener, force_, virial, coord_cpy, atype_cpy, box,
+                             nall - nloc, inlist, 0));
+  EXPECT_EQ(force_.size(), nall * 3);
+  EXPECT_EQ(virial.size(), 9);
+}
+
+TEST_F(TestPotentialModelWithCommLoadFailure, multi_rank_compute_throws) {
+  // The dispatch guard must reject an unavailable communication program
+  // before reading any of the null send and receive arrays.
+  float rc = dp.cutoff();
+  int nloc = coord.size() / 3;
+  std::vector<double> coord_cpy;
+  std::vector<int> atype_cpy, mapping;
+  std::vector<std::vector<int>> nlist_data;
+  _build_nlist<double>(nlist_data, coord_cpy, atype_cpy, mapping, coord, atype,
+                       box, rc);
+  int nall = coord_cpy.size() / 3;
+  std::vector<int> ilist(nloc), numneigh(nloc);
+  std::vector<int*> firstneigh(nloc);
+  deepmd::InputNlist inlist(nloc, ilist.data(), numneigh.data(),
+                            firstneigh.data());
+  convert_nlist(inlist, nlist_data);
+  inlist.mapping = mapping.data();
+  inlist.nprocs = 2;  // simulate multi-rank without populating send/recv
+
+  double ener;
+  std::vector<double> force_, virial;
+  EXPECT_THROW(dp.compute(ener, force_, virial, coord_cpy, atype_cpy, box,
+                          nall - nloc, inlist, 0),
+               deepmd::deepmd_exception);
+}
+
+// ============================================================================
+// DeepSpin — corrupted with-comm artifact
+// ============================================================================
+
+class TestVirtualSpinModelWithCommLoadFailure : public ::testing::Test {
+ protected:
+  std::vector<double> coord = {12.83, 2.56, 2.18, 12.09, 2.87, 2.74,
+                               00.25, 3.32, 1.68, 3.36,  3.00, 1.81,
+                               3.51,  2.51, 2.60, 4.27,  3.22, 1.56};
+  // Match deeppot_dpa3_spin_mpi.pt2 spin layout (type 0 has spin, types
+  // 1+ do not) — spin vector packed alongside coord.
+  std::vector<double> spin = {0.13, 0.02, 0.03, 0., 0., 0., 0., 0., 0.,
+                              0.14, 0.10, 0.12, 0., 0., 0., 0., 0., 0.};
+  std::vector<int> atype = {0, 1, 1, 0, 1, 1};
+  std::vector<double> box = {13., 0., 0., 0., 13., 0., 0., 0., 13.};
+
+  deepmd::DeepSpin dp;
+
+  void SetUp() override { ASSERT_NO_THROW(dp.init(kSpinCorrupt)); }
+};
+
+TEST_F(TestVirtualSpinModelWithCommLoadFailure, single_rank_compute_succeeds) {
+  // The isolated cluster requires no ghosts or communication.
+  const int natoms = static_cast<int>(atype.size());
+  std::vector<double> empty_box;
+  std::vector<std::vector<int>> nlist_data = {{1, 2, 3, 4, 5}, {0, 2, 3, 4, 5},
+                                              {0, 1, 3, 4, 5}, {0, 1, 2, 4, 5},
+                                              {0, 1, 2, 3, 5}, {0, 1, 2, 3, 4}};
+  std::vector<int> ilist(natoms), numneigh(natoms);
+  std::vector<int*> firstneigh(natoms);
+  deepmd::InputNlist inlist(natoms, ilist.data(), numneigh.data(),
+                            firstneigh.data());
+  convert_nlist(inlist, nlist_data);
+  ASSERT_EQ(inlist.nswap, 0);
+
+  double ener;
+  std::vector<double> force_, force_mag, virial;
+  // The fixture is built with numb_aparam=1; supply a uniform per-atom aparam.
+  std::vector<double> fparam, aparam(natoms, 1.0);
+  EXPECT_NO_THROW(dp.compute(ener, force_, force_mag, virial, coord, spin,
+                             atype, empty_box, 0, inlist, 0, fparam, aparam));
+}
+
+TEST_F(TestVirtualSpinModelWithCommLoadFailure, multi_rank_compute_throws) {
+  const int natoms = static_cast<int>(atype.size());
+  std::vector<double> empty_box;
+  std::vector<std::vector<int>> nlist_data = {{1, 2, 3, 4, 5}, {0, 2, 3, 4, 5},
+                                              {0, 1, 3, 4, 5}, {0, 1, 2, 4, 5},
+                                              {0, 1, 2, 3, 5}, {0, 1, 2, 3, 4}};
+  std::vector<int> ilist(natoms), numneigh(natoms);
+  std::vector<int*> firstneigh(natoms);
+  deepmd::InputNlist inlist(natoms, ilist.data(), numneigh.data(),
+                            firstneigh.data());
+  convert_nlist(inlist, nlist_data);
+  // Multi-rank is keyed on nprocs (VirtualSpinModel.cc), not nswap; with
+  // has_comm_artifact_ true but the with-comm loader failed to load, the
+  // dispatch must throw.
+  inlist.nprocs = 2;
+
+  double ener;
+  std::vector<double> force_, force_mag, virial;
+  // The fixture is built with numb_aparam=1; supply a uniform per-atom aparam
+  // so the throw comes from the multi-rank dispatch, not a missing aparam.
+  std::vector<double> fparam, aparam(natoms, 1.0);
+  EXPECT_THROW(dp.compute(ener, force_, force_mag, virial, coord, spin, atype,
+                          empty_box, 0, inlist, 0, fparam, aparam),
+               deepmd::deepmd_exception);
+}

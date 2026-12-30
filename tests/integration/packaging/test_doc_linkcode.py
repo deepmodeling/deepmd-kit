@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Source links for objects documented through their public import paths."""
+
+import pytest
+
+from deepmd.infer import (
+    DeepPot,
+)
+from doc import (
+    conf,
+)
+
+
+def test_source_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    revision = "1f94e04b7f596c309b7efab4e7630ed78e85a1f1"
+    monkeypatch.setattr(conf, "_revision", lambda: revision)
+    prefix = f"https://github.com/deepmodeling/deepmd-kit/blob/{revision}/python/"
+    for name, method in (("eval", DeepPot.eval), ("has_spin", DeepPot.has_spin.fget)):
+        info = {"module": "deepmd.infer", "fullname": f"DeepPot.{name}"}
+        url = conf.linkcode_resolve("py", info)
+        assert url is not None
+        path = method.__module__.replace(".", "/")
+        assert url.startswith(f"{prefix}{path}.py#L{method.__code__.co_firstlineno}-L")
+    missing = {"module": "deepmd.infer", "fullname": "unknown"}
+    assert conf.linkcode_resolve("py", missing) is None

@@ -1,35 +1,77 @@
+# Public workflows and the resources that they ship.
 Python:
   - changed-files:
       - any-glob-to-any-file:
-          - deepmd/**/*
-          - source/tests/**/*
+          - python/**/*
+          - tests/**/*.py
+          - benchmarks/**/*.py
 Docs:
   - changed-files:
-      - any-glob-to-any-file: doc/**/*
+      - any-glob-to-any-file:
+          - "{README,CONTRIBUTING,AGENTS}.md"
+          - "{doc,skills,.agents/skills}/**/*"
 Examples:
   - changed-files:
       - any-glob-to-any-file: examples/**/*
-Core:
+build:
   - changed-files:
-      - any-glob-to-any-file: source/lib/**/*
-CUDA:
-  - changed-files:
-      - any-glob-to-any-file: source/lib/src/gpu/**/*
-ROCM:
-  - changed-files:
-      - any-glob-to-any-file: source/lib/src/gpu/**/*
-OP:
-  - changed-files:
-      - any-glob-to-any-file: source/op/**/*
-C++:
-  - changed-files:
-      - any-glob-to-any-file: source/api_cc/**/*
+      - any-glob-to-any-file:
+          - CMakeLists.txt
+          - cmake/**/*
+          - "{cpp,integrations,tests}/**/{CMakeLists.txt,*.cmake,*.cmake.in}"
+          - pyproject.toml
+          - tools/{build,build_backend,release}/**/*
+          - tools/ci/wheel.sh
+          - .devcontainer/**/*
+          - .github/workflows/{build_cc,build_wheel,package_c}.yml
+
+# The C SDK includes the header-only C++ client.
 C:
   - changed-files:
-      - any-glob-to-any-file: source/api_c/**/*
+      - any-glob-to-any-file:
+          - cpp/api/c/**/*
+          - cpp/include/deepmd/{atomic_outputs.h,c_api.h,canonical_graph.h,deepmd.hpp,tensor.h}
+          - tests/cpp/api_c/**/*
+          - tests/cpp/*.h
+C++:
+  - changed-files:
+      - any-glob-to-any-file:
+          - cpp/{api/cc,include,runtime}/**/*
+          - tests/cpp/api_cc/**/*
+          - tests/cpp/*.h
+Core:
+  - changed-files:
+      - any-glob-to-any-file:
+          - cpp/ops/core/**/*
+          - tests/cpp/lib/**/*
+OP:
+  - changed-files:
+      - any-glob-to-any-file: cpp/ops/torch/**/*
+
+# The shared sources build with CUDA and HIP. Each device directory also
+# contains host dispatch code, headers and template instantiations.
+CUDA:
+  - changed-files:
+      - any-glob-to-any-file:
+          - cpp/ops/**/gpu/{nv,shared}/**/*
+          - cpp/include/deepmd/{device,gpu_cuda,gpu_common,cuda_execution_stream,graph_replay}.h
+          - python/deepmd/execution/kernels/**/gpu/nv/**/*
+          - tests/python/kernels/*cuda*.py
+ROCM:
+  - changed-files:
+      - any-glob-to-any-file:
+          - cpp/ops/**/gpu/shared/**/*
+          - cpp/include/deepmd/{device,gpu_common,gpu_rocm}.h
+
 LAMMPS:
   - changed-files:
-      - any-glob-to-any-file: source/lmp/**/*
+      - any-glob-to-any-file:
+          - integrations/lammps/**/*
+          - python/deepmd/integrations/lammps.py
+          - tests/integration/lammps/**/*
 i-PI:
   - changed-files:
-      - any-glob-to-any-file: source/ipi/**/*
+      - any-glob-to-any-file:
+          - integrations/ipi/**/*
+          - python/deepmd/cli/ipi.py
+          - tests/integration/ipi/**/*

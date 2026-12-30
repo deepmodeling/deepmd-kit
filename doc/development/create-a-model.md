@@ -1,129 +1,219 @@
 # Develop a model component
 
-Begin with a small training input and a prediction you can check
-independently. Decide which part of the model changes.
+Start with the quantity that should change. The [water example](../../examples/quickstart/dpa4c.json)
+uses [DPA4C](../model/dpa4c.md) to represent each local environment.
+The energy head maps the resulting features to atomic energies. Changing
+the features can leave the head, energy reduction, derivatives and training
+loop intact.
 
-- For a different representation of the local environment, implement a
-  descriptor. See `DescrptSeA` in `deepmd/dpmodel/descriptor/se_e2_a.py`.
-- For a different mapping from features to per-atom outputs, start with
-  `PropertyFittingNet` in `deepmd/dpmodel/fitting/property_fitting.py`.
-  Check whether the existing [property fitting options](../model/train-fitting-property.md)
-  already express the target.
-- For a different physical composition, inspect the atomic models in
-  `deepmd/dpmodel/atomic_model/` and how `deepmd/dpmodel/model/` reduces
-  atomic contributions and defines derivatives.
+If the features already express the information you need, check the
+[fitting options](../model/train-fitting-property.md) first. For example,
+a scalar averaged over valid atoms can use the property head with
+`task_dim` set to 1 and `intensive` enabled. A distinct head declares its shape
+and reduction in `output_def`. See `PropertyFittingNet` in
+`python/deepmd/dpmodel/fitting/property_fitting.py`.
 
-## Share the model definition
+## Add a built-in descriptor
 
-Write model mathematics with the Array API in `deepmd.dpmodel`. Keep the
-NumPy reference importable without PyTorch. Define the component's inputs,
-outputs, units and handling of padding or exclusions. Follow the
-[precision conventions](../model/precision.md) for parameters and outputs.
+Follow the [explicit DPA4C input](../../examples/quickstart/dpa4c_explicit.json)
+from `model.descriptor.type` to the energy head. Python source paths in this
+section are relative to `python/deepmd/`.
 
-For a built-in descriptor, register the input type on the shared class
-with `BaseDescriptor.register` from `deepmd.dpmodel.descriptor`. Export
-the class from that package. Define aliases in `DESCRIPTOR_TYPE_ALIASES`
-in `deepmd/config/model.py` so the registry and argument schema share
-the same names. For example, `DescrptSeA` accepts `se_e2_a` and `se_a`.
+1. Use `DescrptDPA4C` in `dpmodel/descriptor/dpa4c.py` as a guide. Register
+   the canonical name with `BaseDescriptor.register` and import the class
+   in the package's `__init__.py`. For an alias, map the alternative name to
+   the canonical name in `config/model.py`. Register the argument function with
+   `descrpt_args_plugin` in `config/arguments/descriptor/__init__.py`.
+   Use the same aliases there. Check defaults, explicit overrides and
+   invalid combinations against the [generated input reference](../train/train-input.rst).
+1. Implement the contract of `BaseDescriptor` and `DescriptorOp` in
+   `dpmodel/descriptor/`. The model factory supplies `ntypes` and
+   `type_map`. Use the same element order for parameter rows, exclusions
+   and statistics. Override `update_sel` only when the descriptor needs a neighbor survey. Implement
+   `compute_input_stats` for calibration. A descriptor with no input
+   statistics can return from calibration without modifying its state.
+1. Implement `call_graph` on the shared definition. It receives a
+   `NeighborGraph` and the flat array of atom types. The atomic model
+   also passes `type_embedding` and `comm_dict` as keywords, even when
+   they are `None`, and passes any declared physical conditions. The returned
+   `GraphFeatures.invariant` has one row per node and `get_dim_out()`
+   columns. A rotation matrix for the fitting network and Cartesian vector
+   features have different consumers. Supply each only when the descriptor
+   defines it. Call the component through its module interface so hooks run.
+1. Express shared array operations using the input array namespace and
+   device. Keep the NumPy calculation independent of PyTorch. In
+   `dpmodel/binding.py`, `layers(self)` selects network constructors,
+   `set_parameter` declares a weight and `set_buffer` stores state such
+   as DPA4C's feature means and standard deviations.
+1. Bind the definition to its PyTorch class in `BaseDescriptor._implementations`
+   in `execution/descriptors/__init__.py`. The PyTorch class in
+   `execution/descriptors/dpa4c.py` inherits the shared equations and
+   supplies tensor operations and mixed precision. Register the input
+   name once on the shared definition.
+1. Preserve the type, version, configuration, element order, networks and
+   statistics in the portable record. Read `DescrptDPA4C.serialize` and
+   `deserialize` together. A reload must select the same descriptor type
+   and reconstruct all trained layers and persistent buffers.
 
-Implement `call_graph` on the shared descriptor. It reads a `NeighborGraph`
-and returns `GraphFeatures` for the fitting network. Define which neighbors
-the model needs independently of how they are found. For example, SE-A
-uses per-species slots, DPA4 uses every neighbor within the cutoff and
-Uni-Mol needs a complete molecule. For a bounded neighborhood, test both
-a missing neighbor and a count above the selection limit.
+### Specify which neighbors contribute
 
-For a new readout, declare the output shape and reduction in `output_def`.
-For example, a scalar averaged over valid atoms can use `PropertyFittingNet`
-with `task_dim=1`, `intensive=True` and `property_name` set to the label name.
-The existing property loss uses that label.
+Use `dpmodel/neighbor/graph/` for periodic images, ownership and selection.
+A cutoff in Å defines the candidate region. The descriptor determines which
+candidates contribute.
 
-## Bind trainable state
+- DPA4C uses every eligible neighbor inside the cutoff. Verify that
+  changing storage capacity leaves the result unchanged. For message
+  passing, include an image whose force must return to its owner.
+- [SE-A](../model/train-se-e2-a.md) uses distance-ranked slots per element.
+  Check the order of exclusions and truncation. Use the same slot order
+  for statistics. An empty slot can contribute after normalization and a
+  nonlinear embedding. Test both a vacancy and an excess of neighbors.
 
-Use `set_parameter` and `set_buffer` from `deepmd.dpmodel.binding` to
-distinguish weights from arrays such as input statistics. Construct shared
-network layers with `layers(self)`. See `deepmd/dpmodel/descriptor/se.py`
-for the embedding networks and their normalization buffers.
+Set `mixed_types`, `requires_full_neighbor_list` and the graph capability
+methods to match the algorithm. The water input uses a vacuum reference.
+For a full neighborhood, implement and check the isolated-atom path before
+declaring `supports_graph_vacuum`.
 
-Map the shared class to its PyTorch module in
-`deepmd/model/descriptor/__init__.py`. Use the same class name in both
-modules. For example, `DescrptSeA` in `deepmd/model/descriptor/se_e2_a.py`
-combines `SECommon` with the shared descriptor. It inherits the graph
-calculation and uses PyTorch operators for tabulated embeddings.
-
-Implement `serialize` and `deserialize` for a portable representation of
-the model definition and weights. Preserve parameter names, type order,
-persistent buffers and shared parameters across checkpoint reloads.
-
-## Add a device implementation
-
-For an existing operator, register the device kernel against its PyTorch
-schema. See `source/op/pt/` for native implementations and `deepmd/kernels/`
-for Python bindings. Check the forward calculation and the derivatives
-needed by each task. Force training can require a second derivative.
-For native deployment, make any external operator libraries available
-through {envvar}`DP_PLUGIN_PATH`.
-
-## Register input options
-
-Register the descriptor arguments with `descrpt_args_plugin` under the
-same type name as the component. For built-in descriptors, see
-`deepmd/config/arguments/descriptor/`. A schema function describes the
-arguments without constructing a model. Check omitted options and explicit
-overrides against the [generated input reference](../train/train-input.rst)
-or run `dp doc-train-input --out-type json_schema`.
+The explicit neighbor table passed to `call` uses `-1` for a vacancy.
+Select the slots by hand for a small system and compare the result to
+graph evaluation with identical weights and nonuniform statistics.
+See `tests/python/descriptors/descriptor_cases.py` in the repository.
 
 ## Package an external component
 
-In a separately distributed package, expose a registration module in
-`pyproject.toml`. The entry point name matches the component's `type` in
-the input.
+This CPU example bounds the center atom's type features with `tanh`
+before the DPA4C readout. The zero padding row remains zero. The pair
+network still reads the original type table. This change preserves the
+invariant feature width and uses the existing energy head and loss.
+
+The extension supports the uncompressed PyTorch calculation in this
+example. Compressed kernels can bypass the center feature method.
+The example declines both automatic compression (including during an
+ASE freeze) and an explicit compression request.
+
+In an empty working directory, create `extension/pyproject.toml`. The
+`deepmd.components` entry point name matches the descriptor type in
+the training input.
 
 ```toml
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bounded-center"
+version = "0.1"
+dependencies = ["deepmd-kit"]
+
 [project.entry-points."deepmd.components"]
-example_descriptor = "my_package.registration"
+bounded_center = "bounded_center"
+
+[tool.setuptools]
+py-modules = ["bounded_center"]
 ```
 
-For example, `my_package/registration.py` can register a PyTorch
-descriptor that reuses the SE-A calculation and schema while retaining
-its own type in saved models.
+Save the following module as `extension/bounded_center.py`. It reuses
+the DPA4C input schema and deserializer. The serialized type identifies
+the extension on reload.
 
 ```python
-from deepmd.model.descriptor import BaseDescriptor, DescrptSeA
-from deepmd.utils.argcheck import descrpt_args_plugin, descrpt_se_a_args
+import torch
+
+from deepmd.config.arguments.descriptor import descrpt_args_plugin, descrpt_dpa4c_args
+from deepmd.execution.descriptors import BaseDescriptor, DescrptDPA4C
 
 
-@BaseDescriptor.register("example_descriptor")
-class ExampleDescriptor(DescrptSeA):
+@BaseDescriptor.register("bounded_center")
+class BoundedCenter(DescrptDPA4C):
+    def build_center_type_features(
+        self,
+        type_embedding: torch.Tensor,
+        atype: torch.Tensor,
+        type_shift: torch.Tensor | None,
+    ) -> torch.Tensor:
+        centers = super().build_center_type_features(type_embedding, atype, type_shift)
+        return torch.tanh(centers)
+
+    def auto_compression_ineligibility_reason(self) -> str:
+        return "The compressed readout omits the center feature transform."
+
+    def enable_compression(self, *args: object, **kwargs: object) -> None:
+        raise NotImplementedError(self.auto_compression_ineligibility_reason())
+
     def serialize(self) -> dict:
-        return {**super().serialize(), "type": "example_descriptor"}
+        return {**super().serialize(), "type": "bounded_center"}
 
 
-descrpt_args_plugin.register("example_descriptor")(descrpt_se_a_args)
+descrpt_args_plugin.register("bounded_center")(descrpt_dpa4c_args)
 ```
 
-Install the package in the same environment as DeePMD-kit. In a fresh
-process, select `"type": "example_descriptor"` in an SE-A input. The
-registration module loads before validation. See
-`source/tests/production/test_plugin.py` for discovery and reload checks.
+Install the extension from its parent directory in the environment with
+DeePMD-kit installed. Extract a fresh example so the training outputs
+have their own directory.
+
+```bash
+python -m pip install ./extension
+dp skills example water
+cd water
+cp quickstart/dpa4c_explicit.json bounded.json
+```
+
+In `bounded.json`, change only `model.descriptor.type` from `dpa4c` to
+`bounded_center`. Use the explicit input because it lists the arguments
+needed to construct the descriptor. Keep the paths relative to `water/`
+and run the following there. Each command starts a fresh process to
+exercise plugin discovery.
+
+```bash
+export DEVICE=cpu
+dp train bounded.json
+model=dpa4c_explicit/model.ckpt-2.pt
+dp show "$model" descriptor --json
+dp test -m "$model" -s datasets/water/tiny -n 1
+dp eval-desc -m "$model" -s datasets/water/tiny -o features
+```
+
+After two updates, `dp show` should report `bounded_center`. The
+evaluator should report energy and force errors for one frame.
+`features/tiny.npy` contains both frames in input atom order. This
+short run checks integration. It cannot establish the accuracy of the
+potential.
 
 ## Verify the implementation
 
-Compare NumPy and PyTorch predictions for the same weights and inputs.
-Check permutation, translation and rotation behavior according to the
-physical quantity. For an energy model, compare forces with negative energy
-derivatives and verify the parameter gradients through a force loss.
-For SE-A, start with the following tests from the repository root.
+From the checkout root, run the DPA4C and plugin tests in a scratch
+directory. The DPA4C test compares NumPy and PyTorch features and checks
+that the loss reaches each trainable parameter. Check
+`train.schema.json` for the built-in arguments. External components load
+when selected, so generating the schema alone does not exercise discovery.
 
 ```bash
-python -m pytest -q source/tests/common/dpmodel/test_descriptor_se_e2_a.py
-python -m pytest -q source/tests/production/descriptor/test_se_e2_a.py -k consistency
+root="$PWD"
+work=$(mktemp -d)
+cd "$work"
+dp doc-train-input --out-type json_schema > train.schema.json
+suite="$root/tests/python/descriptors/test_dpa4c.py"
+python -m pytest -q -rs \
+    "${suite}::TestDPA4C::test_numpy_pytorch_parity_and_parameter_gradients" \
+    "$root/tests/python/models/test_plugin.py"
 ```
 
-See `source/tests/universal/` for physical checks and `source/tests/reference/`
-for independent reference cases.
+Check the extension's equation separately. In this one-block input, the
+last `channels` entries per atom are the center type features. Evaluate
+the DPA4C type table with the saved weights, gather rows in the order of
+`datasets/water/tiny/type.raw` and apply `numpy.tanh`. Compare those values
+with the final columns of `features/tiny.npy` in both frames.
 
-For a trainable component, compare a resumed step with uninterrupted
-training. Test each supported deployment format by reloading it and
-evaluating the same system through the public interface. Include a change
-in atom count or a neighbor-list rebuild when relevant.
+- **Forces and virials.** Compare a force component with the negative
+  central difference of the total energy away from selection ties. For
+  virials, strain the cell and coordinates together at fixed fractional
+  positions. For force training, also perturb a parameter with a nonzero
+  response and compare the derivative of the force loss.
+- **State and deployment.** Compare the next update after restart to an
+  uninterrupted step, including optimizer state and shared parameter
+  identity. Freeze and reload each supported artifact and compare the
+  requested outputs for the same configuration.
+- **Device implementations.** Check which operator ran and compare values
+  and required derivatives before timing. Match weights, graph, precision
+  and requests. Separate compilation from steady execution and report
+  variation across runs and peak memory.

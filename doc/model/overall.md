@@ -1,64 +1,75 @@
-# Overall
+# Match a model to your data
 
-The original Deep Potential formulation is listed in the
-{ref}`canonical citation guide <cite-deep-potential>`.
+For a first interatomic potential, follow the {ref}`water quickstart <water-example>`.
+If you already have weights, [inspect the checkpoint](show-model-info.md) to identify the task and type order before changing the training input.
 
-## Theory
+## Choose the prediction
 
-A Deep Potential (DP) model, denoted by $\mathcal{M}$, can be generally represented as
+| What you want to predict                         | Model and data requirements                                                                                                                                                                               |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Potential energy, forces and virial              | [Fit an energy](train-energy.md) and differentiate it with respect to atomic coordinates and cell deformation. Use [spin energy](train-energy-spin.md) for magnetic degrees of freedom.                   |
+| Energy curvature or its action on a displacement | Use [Hessian or Hessian-vector targets](train-energy-hessian.md). Keep the differentiable checkpoint for on-demand derivatives.                                                                           |
+| A dipole or polarizability                       | Use a [tensor fitting](train-fitting-tensor.md) and a descriptor with a rotation basis, such as SE-A.                                                                                                     |
+| An invariant property                            | Match the [property](train-fitting-property.md) dimension and atomic or frame reduction to the labels.                                                                                                    |
+| Electronic structure                             | Choose [density of states](train-fitting-dos.md) for an energy grid, [populations](train-fitting-population.md) for atom labels or [electron density](train-fitting-density.md) for spatial query points. |
+| A molecular representation from conformations    | See the [Uni-Mol workflow](unimol.md) for its input and training objectives.                                                                                                                              |
+
+## Read the model definition
+
+The quickstart selects a [DPA4C](dpa4c.md) energy model in `quickstart/dpa4c.json`.
+The `preset` supplies the architecture. Fields written alongside it override its settings.
+
+```{literalinclude} ../../examples/quickstart/dpa4c.json
+---
+language: json
+start-at: model
+end-before: learning_rate
+dedent: 2
+---
+```
+
+Compare the {download}`explicit DPA4C input <../../examples/quickstart/dpa4c_explicit.json>` to see the descriptor and fitting parameters specified individually.
+The {download}`DPA4.5 input <../../examples/quickstart/dpa4.5.json>` changes the architecture while keeping the same water data and element order.
+
+The {ref}`type map <model/type_map>` assigns integer IDs in order.
+Here oxygen is type 0 and hydrogen is type 1. Use this order for per-type fields, pair exclusions and type indices supplied directly to the model.
+When [preparing data](../data/system.md), include the system's own type names so that different local orders can be mapped by name.
+
+For atom $i$ at position $\mathbf r_i$ with type $\alpha_i$, the {ref}`descriptor <model[standard]/descriptor>` represents the local environment.
+The {ref}`fitting network <model[standard]/fitting_net>` maps this representation to the requested atomic quantity.
+For an additive energy model with $N$ atoms,
 
 ```math
-\boldsymbol y_i = \mathcal M (\boldsymbol x_i, \{\boldsymbol x_j\}_{j\in n(i)}; \boldsymbol \theta)
-= \mathcal{F} \big( \mathcal{D} (\boldsymbol x_i, \{\boldsymbol x_j\}_{j\in n(i)}; \boldsymbol \theta_d) ; \boldsymbol \theta_f \big),
+D_i = \mathcal D\!\left(\alpha_i,\{(\mathbf r_j-\mathbf r_i,\alpha_j)\}_{j\in n(i)}\right),
+\qquad E = \sum_{i=1}^{N}\mathcal F(D_i,\alpha_i).
 ```
 
-where $\boldsymbol{y}_i$ is the fitting properties, $\mathcal{F}$ is the fitting network, $\mathcal{D}$ is the descriptor.
-$\boldsymbol{x} = (\boldsymbol r_i, \alpha_i)$, with $\boldsymbol r_i$ being the Cartesian coordinates and $\alpha_i$ being the chemical species, denotes the degrees of freedom of the atom $i$.
+The neighborhood $n(i)$ can include periodic images. The frame energy is in eV.
+A different fitting task can change the reduction or even the set of points on which the model predicts.
+The [training input reference](../train/train-input.rst) lists the accepted fields and defaults.
 
-The indices of the neighboring atoms (i.e. atoms within a certain cutoff radius) of atom $i$ are given by the notation $n(i)$.
-Note that the Cartesian coordinates can be either under the periodic boundary condition (PBC) or in vacuum (under the open boundary condition).
-The network parameters are denoted by $\boldsymbol \theta = \{\boldsymbol \theta_d, \boldsymbol \theta_f\}$, where $\boldsymbol \theta_d$ and $\boldsymbol\theta_f$ yield the network parameters of the descriptor (if any) and those of the fitting network, respectively.
-From the above equation, one may compute the global property of the system by
+## Choose the representation and interactions
 
-```math
-    \boldsymbol y = \sum_{i=1}^N \boldsymbol y_i,
+- For a local model with separate neighbor counts by type, choose [SE-A](train-se-e2-a.md) for distances and angles. Use [SE-R](train-se-e2-r.md) for radial features or [SE-T](train-se-e3.md) to embed pairs of neighbors explicitly. A [hybrid](train-hybrid.md) can use a shorter cutoff for angular information.
+- To share networks across species, consider [type embeddings](train-se-e2-a-tebd.md) and [DPA-1](train-se-atten.md). For learned representations with multiple interaction layers, see [DPA-2](dpa2.md), [DPA3](dpa3.md), [DPA4](dpa4.md) and [DPA4C](dpa4c.md). To reuse learned parameters, start with a [pretrained model](pretrained.md).
+- For additional physical interactions, choose a [long-range term](long-range.md), a [sum of energies](linear.md), a [short-range switch](pairtab.md) or a [QM/MM correction](dprc.md) according to what is already included in the labels.
+
+Check [neighbor counts](sel.md) and [precision](precision.md) before [training](../train/training.md).
+
+## Run a model example
+
+The source tree includes training tasks beyond the packaged quickstart.
+Start in a fresh copy of `examples/`. The [hybrid example](train-hybrid.md) combines two descriptors using the same water data as the quickstart.
+
+```sh
+dp train training/hybrid/input.json -o hybrid.out.json
+dp test -m hybrid/model.ckpt-2.pt -s datasets/water/validation -n 1
 ```
 
-where $N$ is the number of atoms in a frame.
-For example, if $y_i$ represents the potential energy contribution of atom $i$, then $y$ gives the total potential energy of the frame.[^1]
+Check that `hybrid.out` reaches step 2 and that the test reports finite energy and force errors on a separate frame.
+Use this task to try another local descriptor. In a fresh copy of `examples/`, replace only `model.descriptor` in `training/hybrid/input.json` with the object specified on the descriptor page.
+Repeat the two commands. The file names come from the training settings, so they keep the `hybrid` prefix.
+A short run checks data and model compatibility. Evaluate accuracy on an independent set of representative structures.
 
-## Instructions
-
-A model has two parts, a descriptor that maps atomic configuration to a set of invariant or equivariant features, and a fitting net that takes descriptor as input and predicts the atomic contribution to the target physical property. It's defined in the {ref}`model <model>` section of the `input.json`, for example,
-
-```json
-    "model": {
-        "type_map":	["O", "H"],
-        "descriptor" :{
-            "...": "..."
-        },
-        "fitting_net" : {
-            "...": "..."
-        }
-    }
-```
-
-The two subsections, {ref}`descriptor <model[standard]/descriptor>` and {ref}`fitting_net <model[standard]/fitting_net>`, define the descriptor and the fitting net, respectively.
-
-The {ref}`type_map <model/type_map>` provides the element names (but not necessarily same as the actual name of the element) of the corresponding atom types. A water model, as in this example, has two kinds of atoms. The atom types are internally recorded as integers, e.g., `0` for oxygen and `1` for hydrogen here. A mapping from the atom type to their names is provided by {ref}`type_map <model/type_map>`.
-
-Some model families ship named presets of their released architectures. Setting `preset` in the {ref}`model <model>` section fills in `type`, `type_map`, `descriptor` and `fitting_net` from the named architecture, and entries written next to it take precedence. See [DPA4](dpa4.md#presets) and [DPA4C](dpa4c.md#presets) for the available presets and the merge rules.
-
-## Choose a descriptor
-
-- DeepPot-SE descriptors use [radial information](train-se-e2-r.md), [radial and angular information](train-se-e2-a.md) or [three-body embeddings](train-se-e3.md). See also [type embeddings](train-se-e2-a-tebd.md) and [hybrid descriptors](train-hybrid.md).
-- [DPA-1](train-se-atten.md), [DPA-2](dpa2.md), [DPA3](dpa3.md), [DPA4](dpa4.md) and [DPA4C](dpa4c.md) learn atomic representations from neighboring atoms.
-- [Uni-Mol](unimol.md) uses molecular conformations for representation learning.
-
-## Choose a fitting task
-
-[Energy models](train-energy.md) predict a scalar energy. Its derivatives give forces, virials and [Hessians](train-energy-hessian.md). A differentiable `.pt` checkpoint supports on-demand Hessian evaluation. Frozen `.pt2` and `.pte` models do not provide on-demand Hessians. For magnetic moments and magnetic forces, see [spin energy](train-energy-spin.md).
-
-For electronic properties, choose [dipoles and polarizabilities](train-fitting-tensor.md), [density of states](train-fitting-dos.md), [atomic electron populations](train-fitting-population.md) or [electron density on a grid](train-fitting-density.md). For custom scalar or vector labels that are unchanged by rotations, see [invariant properties](train-fitting-property.md).
-
-[^1]: This section is built upon Jinzhe Zeng, Duo Zhang, Denghui Lu, Pinghui Mo, Zeyu Li, Yixiao Chen, Marián Rynik, Li'ang Huang, Ziyao Li, Shaochen Shi, Yingze Wang, Haotian Ye, Ping Tuo, Jiabin Yang, Ye Ding, Yifan Li, Davide Tisi, Qiyu Zeng, Han Bao, Yu Xia, Jiameng Huang, Koki Muraoka, Yibo Wang, Junhan Chang, Fengbo Yuan, Sigbjørn Løland Bore, Chun Cai, Yinnian Lin, Bo Wang, Jiayan Xu, Jia-Xin Zhu, Chenxing Luo, Yuzhi Zhang, Rhys E. A. Goodall, Wenshuo Liang, Anurag Kumar Singh, Sikai Yao, Jingchao Zhang, Renata Wentzcovitch, Jiequn Han, Jie Liu, Weile Jia, Darrin M. York, Weinan E, Roberto Car, Linfeng Zhang, Han Wang, [J. Chem. Phys. 159, 054801 (2023)](https://doi.org/10.1063/5.0155600) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).
+The local energy formulation follows {cite:p}`Han_CommunComputPhys_2018_v23_p629`.
+The explanation adapts Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

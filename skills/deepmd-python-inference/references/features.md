@@ -1,0 +1,92 @@
+# Extract atomic descriptors and fitting features
+
+Use the same model, task, type mapping and physical conditions for all
+frames that you intend to compare. A feature column depends on the learned
+weights. Changing checkpoints can change its meaning. Reference labels are
+optional.
+
+## Choose a representation
+
+Use a nonmagnetic model with a learned descriptor. A `.pt` checkpoint is
+the simplest source. A `.pte` or `.pt2` archive must retain the weights.
+If the fitting network has no accessible shared output projection,
+request only descriptors. For multi-task checkpoints add `--task NAME`.
+
+- `dp eval-desc` saves the local environment vector for each atom.
+- `dp embed` saves the descriptor, the input to the final fitting
+  projection per atom, the masked sum per frame and the model type IDs.
+  The frame sum retains a dependence on system size. A non-energy task
+  may use a different physical reduction.
+
+Use the two-step CPU example in `water/` from `dp skills read deepmd-train`.
+Choose unused output paths because the commands replace existing files.
+
+```bash
+dp eval-desc -m model.ckpt-2.pt -s datasets/water/tiny -o descriptors
+dp embed -m model.ckpt-2.pt -s datasets/water/tiny -o embedding.hdf5
+```
+
+For several systems, give `-s` a parent directory or supply one system
+per line with `-f systems.txt`. Use DeePMD array systems. Group names
+and NumPy filenames use the system basename with suffixes such as `_1`
+for repeated names. For model conditions such as `fparam`, `aparam`
+and `charge_spin`, see
+`dp skills read deepmd-python-inference references/model-artifacts.md`.
+
+## Verify the saved axes
+
+```python
+import h5py
+import numpy as np
+
+desc = np.load("descriptors/tiny.npy")
+with h5py.File("embedding.hdf5") as file:
+    group = file["tiny"]
+    print(file.attrs["type_map"], group.attrs["system"], group.attrs["nframes"])
+    for name, values in group.items():
+        print(name, values.shape, values.dtype)
+    np.testing.assert_allclose(group["descriptor"][:], desc, equal_nan=False)
+    atom = group["atomic_feature"][:]
+    frame = group["structural_feature"][:]
+    np.testing.assert_allclose(atom.sum(axis=1), frame, atol=5e-4, equal_nan=False)
+```
+
+The example has two frames, 192 atoms and no masked centers. The sum
+check allows for different single-precision summation orders.
+
+| HDF5 dataset         | Water shape    | Axes                                             |
+| -------------------- | -------------- | ------------------------------------------------ |
+| `descriptor`         | `(2, 192, 70)` | Frame, atom, descriptor component                |
+| `atomic_feature`     | `(2, 192, 96)` | Frame, atom, fitting component                   |
+| `structural_feature` | `(2, 96)`      | Frame, fitting component                         |
+| `atom_types`         | `(2, 192)`     | Frame, atom. Values index the file's `type_map`. |
+
+Frame and atom order follow the input. Exclude padding (`atom_types < 0`)
+from analyses. Centers listed in `atom_exclude_types` can retain individual
+features while contributing nothing to the frame sum. Account for these
+masks before checking sums on other systems.
+
+## Extract features in memory
+
+Reuse the input arrays from `dp skills read deepmd-python-inference`.
+
+```python
+with DeepPot("model.ckpt-2.pt") as model:
+    descriptor, atomic, structural = model.eval_embedding(coords, cells, types)
+print(descriptor.shape, atomic.shape, structural.shape)
+```
+
+Use `model.eval_descriptor(coords, cells, types)` or
+`model.eval_fitting_last_layer(coords, cells, types)` to request one
+array. These default to `native` precision. The combined call and
+`dp embed` default to `fp32`. Set `dtype` in Python or `--dtype` on the
+command line to `native`, `fp32` or `fp64` for the output arrays. Converting
+the output cannot recover precision lost in the network. Compare identical
+batches when investigating small numerical differences.
+
+`model.eval_typeebd()` reads a learned embedding table for species on
+models with a type embedding network. The DPA4C water example has no
+such network. Use `eval_descriptor` for geometry-dependent representations.
+For a combined potential, check which term provides the features. A
+ZBL bridge exposes the first learned term. A table-only potential lacks
+learned features. For Uni-Mol pretraining, request descriptors alone.

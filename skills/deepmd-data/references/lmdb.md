@@ -1,0 +1,113 @@
+# Write and verify an LMDB dataset
+
+Use one LMDB directory per data split and boundary condition. Each record describes a single frame, so records can have different numbers of atoms. Point `systems` at the directory containing `data.mdb`. Keep the type names and units consistent with your NPY systems.
+
+## Record layout
+
+Store a MessagePack mapping at key `b"__metadata__"`. Include `nframes`, the ordered `type_map` and `frame_nlocs`, a list of the number of atoms in each record. Use contiguous frame keys starting at `b"000000000000"`. The default `frame_idx_fmt` is `"012d"`. Commit exactly the number of records the metadata advertises.
+
+Each record is a MessagePack mapping. Store arrays as a mapping of `type` (NumPy dtype string), `shape` (dimensions) and `data` (bytes in C order). For `N` atoms use these fields.
+
+| Field         | Shape    | Quantity                                                                    |
+| ------------- | -------- | --------------------------------------------------------------------------- |
+| `atom_types`  | `(N,)`   | Zero-based indices into the database type map                               |
+| `coords`      | `(N, 3)` | Cartesian positions in Å                                                    |
+| `cells`       | `(3, 3)` | Periodic cell vectors in Å, one vector per row. Omit for isolated molecules |
+| `charge_spin` | `(2,)`   | Total charge in e and spin multiplicity for a conditioned model             |
+| `energies`    | scalar   | Total energy in eV                                                          |
+| `forces`      | `(N, 3)` | Forces in eV/Å                                                              |
+| `virials`     | `(3, 3)` | Total virial in eV                                                          |
+
+Use the same atom order for all per-atom fields. For isolated molecules the absence of `cells` specifies the boundary. The `nopbc` file belongs to the NPY system. Do not put periodic and isolated frames in one database, since evaluation determines periodicity for the database from a sampled cell.
+
+## Convert a small system and compare the same checkpoint
+
+First complete `dp skills read deepmd-data references/molecules.md`. From its `water/` directory, convert each four-frame system. This example assumes one fixed atom list and one set per split with energy, forces and electronic states. It uses the `lmdb` and `msgpack` modules installed with DeePMD-kit.
+
+```sh
+python - <<'PY'
+import json
+from pathlib import Path
+
+import lmdb
+import msgpack
+import numpy as np
+
+def encode(array: np.ndarray) -> dict:
+    return {"type": array.dtype.str, "shape": list(array.shape),
+            "data": array.tobytes(order="C")}
+
+for split in ("train", "test"):
+    root = Path("molecules") / split
+    out = Path(f"{split}.lmdb")
+    out.mkdir()
+    block = root / "set.000"
+    types = np.loadtxt(root / "type.raw", dtype=np.int64, ndmin=1)
+    xyz = np.load(block / "coord.npy")
+    states = np.load(block / "charge_spin.npy")
+    energy = np.load(block / "energy.npy").reshape(-1)
+    force = np.load(block / "force.npy")
+    n = len(xyz)
+    assert (root / "nopbc").is_file()
+    assert xyz.shape == force.shape == (n, 3 * len(types))
+    assert states.shape == (n, 2) and energy.shape == (n,)
+    meta = {"nframes": n, "frame_nlocs": [len(types)] * n,
+            "type_map": (root / "type_map.raw").read_text().split()}
+    with lmdb.open(str(out), map_size=16 << 20) as env:
+        with env.begin(write=True) as txn:
+            for i in range(n):
+                frame = {
+                    "atom_types": encode(types),
+                    "coords": encode(xyz[i].reshape(-1, 3)),
+                    "charge_spin": encode(states[i]),
+                    "energies": float(energy[i]),
+                    "forces": encode(force[i].reshape(-1, 3)),
+                }
+                txn.put(f"{i:012d}".encode(), msgpack.packb(frame, use_bin_type=True))
+            txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+
+config = json.loads(Path("molecules.json").read_text())
+config["training"].update(
+    training_data={"systems": ["train.lmdb"], "batch_size": 4},
+    disp_file="lmdb.out",
+    save_ckpt="lmdb/model.ckpt",
+)
+Path("lmdb.json").write_text(json.dumps(config, indent=2))
+PY
+
+dp test -m molecules/model.ckpt-2.pt -s test.lmdb -n 0 -d molecules/db
+python - <<'PY'
+import numpy as np
+
+for suffix in ("e", "f"):
+    a = np.loadtxt(f"molecules/check.{suffix}.out")
+    b = np.loadtxt(f"molecules/db.{suffix}.out")
+    np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-6)
+    print(suffix, a.shape, "max difference", np.abs(a - b).max())
+PY
+
+dp train lmdb.json -o lmdb.expanded.json
+dp test -m lmdb/model.ckpt-2.pt -s test.lmdb -n 0
+```
+
+The comparison checks both reference and prediction columns for four energies and eight force vectors. The subsequent commands exercise training and evaluation directly from LMDB. For periodic data, replace the boundary assertion with a check of `box.npy`, include `cells` for each frame and carry through any virial labels. Increase `map_size` for larger datasets. Use one sample's own `atom_types` and atom count per record when atom lists vary.
+
+## Missing labels and variable sizes
+
+Omit unavailable optional labels. A stored zero force counts as an observation. An explicit `find_force` of zero marks a force unavailable. A required input such as `charge_spin` with no model default must be supplied for every frame. To let the reader discover available labels, omit `label_availability` from metadata.
+
+An optional availability index can avoid a scan of a large database. For example, if all three records have energy and only the first and last have forces, the corresponding metadata entry is
+
+```python
+meta["label_availability"] = {
+    "version": 1,
+    "signatures": [["energy", "force"], ["energy"]],
+    "frame_ids": bytes([0, 1, 0]),
+}
+```
+
+Include every available label in each signature. Use canonical names (`energy`, `force`, `virial`) and omit `find_*` flags. Encode zero-based signature indices in frame order as little-endian unsigned integers of the smallest sufficient width (1, 2, 4 or 8 bytes). A single signature needs no `frame_ids`. Rebuild the index or omit it after filtering or merging records.
+
+A positive integer `batch_size` draws that many frames of a common atom count, subject to available records. For different atom counts in one batch, use `"mix:256"` for a budget of 256 atom slots, including any padding needed by the model. An oversized frame forms a batch by itself. Use `"filter:256"` only if you intend to drop larger frames. The NPY rule `"mixed:4"` counts frames and is unavailable for LMDB.
+
+For a variable-size database, `dp test` groups frames by atom count. `-n 0` tests all groups in full. A positive limit applies to each group. Match reference identities within groups before comparing detail rows to another layout.

@@ -1,67 +1,50 @@
-# Interfaces out of DeePMD-kit
+# Find an externally maintained interface
 
-The codes of the following interfaces are not a part of the DeePMD-kit package and maintained by other repositories. We list these interfaces here for user convenience.
+The projects below distribute their own interfaces. Check the host's
+supported DeePMD-kit releases, accepted model formats and device requirements
+before choosing a build. In particular, confirm support for a [frozen
+`.pt2` model](../freeze/freeze.md) before preparing a production simulation.
+Compare one structure with [Python](../inference/python.md) using the same
+periodic cell, element assignments and interaction terms.
 
-## Plugins
+## Third-party GROMACS interface to DeePMD-kit
 
-### External GNN models (MACE/NequIP)
+The [GROMACS NNPot integration](https://github.com/HuXioAn/gromacs/tree/deepmd-oneModel)
+is maintained in a separate GROMACS fork. Use its build instructions. In
+a hybrid simulation, check which atom groups receive the learned interaction
+and which terms the classical force field still supplies. The
+[method and examples](https://arxiv.org/abs/2602.02234) describe a
+protein in water.
 
-[DeePMD-GNN](https://gitlab.com/RutgersLBSR/deepmd-gnn) is DeePMD-kit plugin for various graph neural network (GNN) models.
-It has interfaced with [MACE](https://github.com/ACEsuit/mace) (PyTorch version) and [NequIP](https://github.com/mir-group/nequip) (PyTorch version).
-Consult the plugin's installation guide for compatible versions of DeePMD-kit.
+## Amber interface to DeePMD-kit
 
-## C/C++ interface used by other packages
+The York Lab at Rutgers University developed the [DPRc](../model/dprc.md)
+correction and the `sander` interface {cite:p}`Zeng_JChemTheoryComput_2021_v17_p6993`.
+Check the [Amber manuals](https://ambermd.org/Manuals.php) for `&dprc`
+and the [AmberDPRc examples](https://gitlab.com/RutgersLBSR/AmberDPRc/)
+for input files. [DP-Amber](https://github.com/njzjz/dpamber/) converts
+Amber trajectories to DPRc training data.
 
-### Third-party GROMACS interface to DeePMD-kit
+## Other simulation packages
 
-A third-party GROMACS interface to DeePMD-kit is available outside this repository at [HuXioAn/gromacs/tree/deepmd-oneModel](https://github.com/HuXioAn/gromacs/tree/deepmd-oneModel). It is based on the GROMACS Neural Network Potentials (NNPot) infrastructure and is described in [Enabling AI Deep Potentials for Ab Initio-quality Molecular Dynamics Simulations in GROMACS](https://arxiv.org/abs/2602.02234).
+| Host   | Where to check the integration                                                                                           |
+| ------ | ------------------------------------------------------------------------------------------------------------------------ |
+| OpenMM | [Huang Lab plugin](https://github.com/JingHuangLab/openmm_deepmd_plugin) from Westlake University                        |
+| CP2K   | [Machine learning potentials in the CP2K manual](https://manual.cp2k.org/trunk/methods/machine_learning/deepmd.html)     |
+| ABACUS | [Building ABACUS with DeePMD-kit](https://abacus.deepmodeling.com/en/latest/advanced/install.html#build-with-deepmd-kit) |
 
-According to that implementation and paper, this interface supports
+## DP-GEN
 
-- DeePMD-kit inference through the C++/CUDA backend;
-- multiple DeePMD model families, including `se_e2_a`, `DPA`, `DPA2`, and `DPA3`;
-- hybrid workflows where DeePMD-kit is applied to selected atom groups inside a GROMACS simulation.
+[DP-GEN](https://github.com/deepmodeling/dpgen) coordinates model training,
+exploration and reference calculations {cite:p}`Zhang_ComputPhysCommun_2020_v253_p107206`.
+Check the `dp` command on each execution host and verify the
+[model deviation output](lammps-command.md#monitor-model-deviation)
+before setting selection thresholds.
 
-The reported examples use protein-in-water systems, where DeePMD-kit is applied to the protein internal interactions while water and protein-water interactions remain classical.
+## Other modeling tools
 
-Users should also be aware of the current scope reported by the third-party project:
-
-- the published benchmarks enable DeePMD only in the production MD stage, not in EM/NVT/NPT;
-- the reported implementation uses single-rank inference in the current GROMACS NNPot workflow;
-- scalability and domain-decomposed inference are described as future optimization targets;
-- some DPA3 benchmark cases run out of GPU memory on the tested hardware.
-
-This interface is maintained outside DeePMD-kit. Please refer to the corresponding third-party repository for installation instructions, supported GROMACS versions, and runtime details.
-
-### OpenMM plugin for DeePMD-kit
-
-An [OpenMM](https://github.com/openmm/openmm) plugin is provided from [JingHuangLab/openmm_deepmd_plugin](https://github.com/JingHuangLab/openmm_deepmd_plugin), written by the [Huang Lab](http://www.compbiophysics.org/) at Westlake University.
-
-### Amber interface to DeePMD-kit
-
-Starting from [AmberTools24](https://ambermd.org/), `sander` includes an interface to the DeePMD-kit, which implements the [Deep Potential Range Corrected (DPRc) correction](../model/dprc.md).
-The DPRc model and the interface were developed by the [York Lab](https://theory.rutgers.edu/) from Rutgers University.
-More details are available in
-
-- [Amber Reference Manuals](https://ambermd.org/Manuals.php), providing documentation for how to enable the interface and the `&dprc` namelist;
-- [GitLab RutgersLBSR/AmberDPRc](https://gitlab.com/RutgersLBSR/AmberDPRc/), providing examples mdin files;
-- [DP-Amber](https://github.com/njzjz/dpamber/), a tiny tool to convert Amber trajectory to DPRc training data;
-- [The original DPRc paper](https://doi.org/10.1021/acs.jctc.1c00201).
-
-### CP2K interface to DeePMD-kit
-
-[CP2K](https://github.com/cp2k/cp2k/) v2024.2 adds an interface to the DeePMD-kit for molecular dynamics. Read the [CP2K manual](https://manual.cp2k.org/trunk/methods/machine_learning/deepmd.html#deepmd-kit) for details.
-
-### ABACUS
-
-[ABACUS](https://github.com/deepmodeling/abacus-develop/) can run molecular dynamics with a DP model. User is required to [build ABACUS with DeePMD-kit](https://abacus.deepmodeling.com/en/latest/advanced/install.html#build-with-deepmd-kit).
-
-## Command line interface used by other packages
-
-### DP-GEN
-
-[DP-GEN](https://github.com/deepmodeling/dpgen) provides a workflow to generate accurate DP models by calling DeePMD-kit's command line interface (CLI) in the local or remote server. Details can be found in [this paper](https://doi.org/10.1016/j.cpc.2020.107206).
-
-### MLatom
-
-[Mlatom](http://mlatom.com/) provides an interface to the DeePMD-kit within MLatom's workflow by calling DeePMD-kit's CLI. Details can be found in [this paper](https://doi.org/10.1007/s41061-021-00339-5).
+[DeePMD-GNN](https://gitlab.com/RutgersLBSR/deepmd-gnn) provides a plugin
+for graph models such as MACE and NequIP. The
+[MLatom interface](https://aitomistic.com/mlatom/_modules/mlatom/interfaces/dpmd_interface.html)
+invokes the DeePMD-kit command line. Check each project's installation and
+model requirements independently.

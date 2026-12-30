@@ -1,0 +1,31 @@
+# Training and prediction from the examples directory
+/checkpoint
+/model.ckpt*.pt
+/*/checkpoint
+/*/model.ckpt*.pt
+/experts/water_1.pt
+/out.json
+/*.out.json
+/*.out
+/*.out.[0-9]*
+
+# Data conversion and molecular gap prediction
+/converted/
+/datasets/qm9/unimol/train.lmdb/
+/datasets/qm9/unimol/validation.lmdb/
+/adapt-source*.pt
+/adapt-gap.pth
+/adapt-gap.pte
+/adapt-gaps.npy
+/adapt-head/
+
+# Native clients, LAMMPS and i-PI
+/native-build/
+/model.pt2
+/frame.pt2
+/spin-native.pt2
+/spin-virtual.pt2
+/log.lammps
+/nio.dump
+/spin.dump
+/RESTART

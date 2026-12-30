@@ -1,0 +1,230 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+
+from collections.abc import (
+    Callable,
+)
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+)
+
+from deepmd.config.model import (
+    DPA4_TYPES,
+)
+from deepmd.dpmodel.array_api import (
+    Array,
+)
+from deepmd.dpmodel.atomic_model.dp_atomic_model import (
+    DPAtomicModel,
+)
+from deepmd.dpmodel.common import (
+    NativeOP,
+)
+from deepmd.dpmodel.descriptor.base_descriptor import (
+    BaseDescriptor,
+)
+from deepmd.dpmodel.fitting.base_fitting import (
+    BaseFitting,
+)
+from deepmd.dpmodel.model.base_model import (
+    BaseModel,
+    model_output_kind,
+)
+from deepmd.dpmodel.model.make_model import (
+    Model,
+)
+from deepmd.dpmodel.neighbor.neighbor_list import (
+    NeighborList,
+)
+from deepmd.dpmodel.output_def import (
+    OutputVariableDef,
+    translate_output,
+)
+from deepmd.dpmodel.sharing import (
+    get_atomic_model_attr,
+)
+
+if TYPE_CHECKING:
+    from deepmd.dpmodel.neighbor.update_sel import (
+        UpdateSel,
+    )
+
+
+class DPModelBase:
+    """Public predictions and fitting statistics shared by the backend models."""
+
+    full_graph_head = False
+    output_kind: str | None = None
+    fitting_type: ClassVar[type[BaseFitting] | None] = None
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        atomic = self.atomic_model
+        if self.output_kind is None and isinstance(atomic, DPAtomicModel):
+            self.output_kind = atomic.fitting_net.output_kind
+        # A full neighbor search uses the shared cutoff. A molecular descriptor
+        # reports a nominal radius for its complete frame of coordinates.
+        if atomic.requires_complete_frames() and atomic.requires_full_neighbor_list():
+            raise ValueError(
+                "A model cannot combine complete molecular frames with a full "
+                "neighbor list. Choose local terms that support a bounded "
+                "neighbor selection."
+            )
+        if atomic.requires_full_neighbor_list() and not (
+            atomic.mixed_types() and atomic.uses_graph_lower()
+        ):
+            raise ValueError(
+                "A model requiring a full neighbor list cannot include a "
+                "component that requires bounded neighbor selection."
+            )
+        # A native-spin energy may own a linear composition with no single
+        # fitting. Its learned components are validated when assembled.
+        if (
+            self.fitting_type is not None
+            and isinstance(atomic, DPAtomicModel)
+            and not isinstance(atomic.fitting_net, self.fitting_type)
+        ):
+            raise TypeError(
+                f"{self.output_kind} requires a {self.fitting_type.__name__} "
+                f"fitting, got {type(atomic.fitting_net).__name__}"
+            )
+        if self.output_kind == "ener" and not atomic.fitting_output_def().is_energy(
+            scalar=False
+        ):
+            raise ValueError(
+                "An energy model requires differentiable energy predictions."
+            )
+
+    def get_numb_dos(self) -> int:
+        """Return the spectral width, or zero for a non-DOS model."""
+        if model_output_kind(self) == "dos":
+            return self.get_fitting_net().dim_out
+        return 0
+
+    def get_var_name(self) -> str | None:
+        """Return the configured name of a property, independent of its spelling."""
+        if self.output_kind == "property":
+            return self.get_fitting_net().var_name
+        return None
+
+    def get_task_dim(self) -> int:
+        """Return the number of components of a property."""
+        if model_output_kind(self) != "property":
+            return super().get_task_dim()
+        return self.get_fitting_net().dim_out
+
+    def get_intensive(self) -> bool:
+        """Return whether the property is normalized by the number of atoms."""
+        name = self.get_var_name()
+        return name is not None and self.model_output_def()[name].intensive
+
+    def translated_output_def(self) -> dict[str, OutputVariableDef]:
+        """Return definitions keyed by the public names of this model."""
+        return self.model_output_def().translated(model_output_kind(self))
+
+    def _translate_eager_call(
+        self,
+        model_ret: dict[str, Array],
+        atype: Array,
+        do_atomic_virial: bool = False,
+        *,
+        request: frozenset[str] | None = None,
+    ) -> dict[str, Array]:
+        """Expose local predictions, including any model-specific atom masks."""
+        return translate_output(
+            self.model_output_def(),
+            model_ret,
+            model_output_kind(self),
+            do_atomic_virial=do_atomic_virial,
+            request=request,
+        )
+
+    def call(
+        self,
+        coord: Array,
+        atype: Array,
+        box: Array | None = None,
+        fparam: Array | None = None,
+        aparam: Array | None = None,
+        do_atomic_virial: bool = False,
+        charge_spin: Array | None = None,
+        neighbor_list: NeighborList | None = None,
+        *,
+        request: frozenset[str] | None = None,
+    ) -> dict[str, Array]:
+        """Evaluate local atoms using the model's neighborhood contract.
+
+        A backend may accept a custom neighbor builder for models with a
+        bounded neighborhood.
+        """
+        result = self.call_common(
+            coord,
+            atype,
+            box,
+            fparam=fparam,
+            aparam=aparam,
+            do_atomic_virial=do_atomic_virial,
+            charge_spin=charge_spin,
+            neighbor_list=neighbor_list,
+            request=request,
+        )
+        return self._translate_eager_call(
+            result, atype, do_atomic_virial=do_atomic_virial, request=request
+        )
+
+    @classmethod
+    def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
+        """Resolve the learned and tabulated terms of one task."""
+        if "models" in config:
+            children = [cls.update_sel(child, selector) for child in config["models"]]
+            return {**config, "models": children}
+
+        if "descriptor" not in config:
+            # A standalone pair table bounds its mixed neighborhood. An
+            # analytical interaction uses its learned sibling's geometry.
+            if "sel" not in config:
+                return config
+            sel = selector.update_one_sel(
+                config["rcut"], config["sel"], mixed_type=True
+            )
+            return {**config, "sel": sel}
+
+        descriptor = config["descriptor"]
+        if "type" not in descriptor and config.get("type") in DPA4_TYPES:
+            descriptor = {"type": "dpa4", **descriptor}
+        descriptor = cls._descriptor_base.resolve_selection(descriptor, selector)
+        return {**config, "descriptor": descriptor}
+
+    def get_fitting_net(self) -> BaseFitting:
+        """Get the fitting network."""
+        fitting = get_atomic_model_attr(self, "fitting_net")
+        if fitting is None:
+            raise ValueError("The model has no learned fitting network.")
+        return fitting
+
+    def get_descriptor(self) -> BaseDescriptor:
+        """Get the descriptor."""
+        descriptor = get_atomic_model_attr(self, "descriptor")
+        if descriptor is None:
+            raise ValueError("The model has no learned descriptor.")
+        return descriptor
+
+    def compute_fitting_input_stats(
+        self, sampled_func: Callable[[], list[dict]]
+    ) -> None:
+        """Recompute the input statistics of the fitting network from a sample.
+
+        Parameters
+        ----------
+        sampled_func
+            The lazy sampled function to get data frames from different data systems.
+        """
+        self.atomic_model.compute_fitting_input_stats(sampled_func)
+
+
+@BaseModel.register("standard")
+class DPModel(DPModelBase, Model, NativeOP, BaseModel):
+    """Bind the shared model interface to the Array API implementation."""
+
+    atomic_model_cls = DPAtomicModel
